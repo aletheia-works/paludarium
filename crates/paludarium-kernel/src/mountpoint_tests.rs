@@ -15,6 +15,7 @@ const GETCWD: u64 = 79;
 const CHDIR: u64 = 80;
 const RENAME: u64 = 82;
 const READLINK: u64 = 89;
+const PIVOT_ROOT: u64 = 155;
 const UMOUNT2: u64 = 166;
 const MKDIR: u64 = 83;
 const RMDIR: u64 = 84;
@@ -439,6 +440,48 @@ fn a_file_under_a_covering_mount_keeps_its_name() {
             if found != name || unlinked {
                 failed.push(format!(
                     "mounted {mounted}: {name} is {found}, unlinked {unlinked}"
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+/// Nor does a file opened with only the mounts from start-up take the name
+/// of one on a mount since put over it, once `pivot_root` made those from
+/// start-up movable.
+#[test]
+fn a_file_from_start_up_keeps_its_name_after_a_pivot() {
+    let mut failed = Vec::new();
+    for pivots in [false, true] {
+        let mut e = Env::new();
+        for dir in ["/tmp/d", "/tmp/n"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        let mut child = elsewhere(&mut e);
+        let under = child.on(OPEN, "/tmp/d/f", [0o102, 0o644]) as u64;
+        assert_eq!(child.mount("/tmp/d", 0), 0);
+        child.make("/tmp/d/f");
+        child.make("/tmp/d/g");
+        let on = child.on(OPEN, "/tmp/d/g", [0, 0]) as u64;
+        let mut other = elsewhere(&mut child);
+        // Which hides the first from its own namespace's paths.
+        assert_eq!(child.mount("/tmp/d", 0), 0);
+        // There and back, as an open file keeps the path it was opened at.
+        if pivots {
+            assert_eq!(child.mount("/tmp/n", 0), 0);
+            assert_eq!(child.on(MKDIR, "/tmp/n/old", [0o755, 0]), 0);
+            assert_eq!(child.two(PIVOT_ROOT, "/tmp/n", "/tmp/n/old"), 0);
+            assert_eq!(child.two(PIVOT_ROOT, "/old", "/old/tmp/n"), 0);
+        }
+        assert_eq!(other.on(UNLINK, "/tmp/d/f", [0, 0]), 0);
+        assert_eq!(other.on(UNLINK, "/tmp/d/g", [0, 0]), 0);
+        for (fd, name, gone) in [(under, "f", false), (on, "g", true)] {
+            let open = child.k.files.descriptor(fd).unwrap();
+            let (found, unlinked) = open.file.dentry_path().unwrap();
+            let found = String::from_utf8(found).unwrap();
+            if found != format!("/tmp/d/{name}") || unlinked != gone {
+                failed.push(format!(
+                    "pivots {pivots}: {name} is {found}, unlinked {unlinked}"
                 ));
             }
         }

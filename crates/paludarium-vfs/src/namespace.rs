@@ -577,6 +577,11 @@ struct Entry {
     /// of a mount from start-up leave (Linux's rootfs): the lower
     /// filesystem from its root, which no list shows and no walk enters.
     hidden: bool,
+    /// One the first namespace had from start-up, or its copy in another,
+    /// whose files are opened with no [`MountPin`] while no other mount is
+    /// on their way; still so once [`NamespacedFs::materialize`] makes it
+    /// movable.
+    start_up: bool,
 }
 impl Entry {
     fn id(&self) -> u64 {
@@ -658,6 +663,7 @@ impl Entry {
             root,
             group,
             master,
+            start_up: false,
             ..self.clone()
         }
     }
@@ -978,6 +984,7 @@ impl MountTable {
                     master: 0,
                     unbindable: false,
                     hidden: false,
+                    start_up: true,
                 }
             })
             .collect();
@@ -1160,6 +1167,7 @@ impl MountTable {
             master: 0,
             unbindable: false,
             hidden: false,
+            start_up: false,
         };
         Self::registered(Self {
             entries: RwLock::new(Arc::new(vec![root])),
@@ -2192,6 +2200,7 @@ impl NamespacedFs {
                 master: 0,
                 unbindable: false,
                 hidden: true,
+                start_up: false,
             },
         );
     }
@@ -2300,8 +2309,6 @@ impl NamespacedFs {
                 && within(&at.path, &e.root))
             .then(|| joined(&e.point, &relative(&e.root, &at.path)))
         };
-        // Once the mounts from start-up are movable, none is one of those.
-        let movable = entries.iter().all(|e| e.runtime());
         // The mounts at `at` on `e` or below it, and those on them.
         let along = |e: &Entry, at: &[u8]| {
             let mut on_it: Vec<&Entry> = Vec::new();
@@ -2319,7 +2326,7 @@ impl NamespacedFs {
             }
             Along {
                 mount: e.token.unique,
-                start_up: movable || !e.runtime(),
+                start_up: e.start_up,
                 on_it: on_it.iter().map(|e| e.token.unique).collect(),
             }
         };
@@ -2520,6 +2527,7 @@ impl NamespacedFs {
             master: 0,
             unbindable: false,
             hidden: false,
+            start_up: false,
         }
     }
     /// The copies `__do_loopback` makes of the mount at `from` to go at `at`
@@ -2790,6 +2798,7 @@ impl NamespacedFs {
             master: 0,
             unbindable: false,
             hidden: true,
+            start_up: false,
         };
         new.insert(0, hidden);
         let table = MountTable::registered(MountTable {

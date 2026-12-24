@@ -806,6 +806,7 @@ impl NamespacedFs {
             master: 0,
             unbindable: false,
             hidden: false,
+            start_up: false,
             backing: Backing::Generated(Arc::new(GeneratedFs(source))),
         }
     }

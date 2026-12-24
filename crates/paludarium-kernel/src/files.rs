@@ -189,6 +189,10 @@ pub struct Files {
     /// ([`crate::permissions::may_follow_links`]).
     pub(crate) protected_symlinks: Arc<std::sync::atomic::AtomicI32>,
     cwd: Arc<Mutex<Vec<u8>>>,
+    /// Held while a call sets the working directory or the root, each with
+    /// its mount, hold and task, or copies or reads them together, as
+    /// `fs->seq` is; shared with the cwd ([`Self::entering`]).
+    entering: Arc<Mutex<()>>,
     /// Whether the working directory is failfs's root ([`InFailfs`]);
     /// shared with the cwd.
     failfs: Arc<Mutex<InFailfs>>,
@@ -582,6 +586,7 @@ impl Default for Files {
             cwd: Arc::new(Mutex::new(b"/".to_vec())),
             failfs: Arc::default(),
             home: Arc::default(),
+            entering: Arc::default(),
             cwd_task: Arc::default(),
             root_task: Arc::default(),
             umask: Arc::new(AtomicU32::new(0o022)),
@@ -1247,6 +1252,7 @@ impl Files {
     /// `mntns_install` move `fs->root` and `fs->pwd`.
     pub(crate) fn set_mount_table(&self, table: Arc<paludarium_vfs::MountTable>) {
         let _setting = self.caches.setting_path();
+        let _entering = self.entering();
         // Each stays out of the copy of the mount it left.
         let left = self
             .left
@@ -1346,6 +1352,14 @@ impl Files {
     pub(crate) fn seen_from_root(&self, path: &[u8]) -> Option<Vec<u8>> {
         seen_from(&self.root(), path)
     }
+    /// Keeps the other tasks that share the working directory and the root
+    /// from setting or copying either: taken after
+    /// [`crate::page_cache::PageCaches::setting_path`], which keeps renames
+    /// from moving them, and with nothing looked up meanwhile that can wait
+    /// for the guest.
+    fn entering(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.entering.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     /// Makes the directory at the resolved `path` the root, for every task
     /// that shares it (`set_fs_root`); `EINVAL` where the filesystem cannot
     /// keep to one.
@@ -1404,6 +1418,7 @@ impl Files {
         if self.fs().metadata(&path, true)?.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
+        let _entering = self.entering();
         self.change_directory(path);
         Ok(())
     }
@@ -1448,10 +1463,23 @@ impl Files {
         );
         drop(last);
     }
+    /// [`Self::change_directory_out`] with the directory's task
+    /// ([`Self::set_cwd_task`]), as `chdir` and `fchdir` do.
+    fn enter_directory(
+        &self,
+        path: Vec<u8>,
+        out: Option<Option<Left>>,
+        task: Option<crate::proc::Held>,
+    ) {
+        let _entering = self.entering();
+        self.change_directory_out(path, out);
+        self.set_cwd_task(task);
+    }
     /// Makes failfs's root the working directory, for every task that
     /// shares it, as `fchdir(FD_FAILFS_ROOT)` does: the last one's file,
     /// task and mount are let go of ([`InFailfs`]).
     fn enter_failfs_cwd(&self) {
+        let _entering = self.entering();
         // Locked as [`Self::change_directory_out`] locks them.
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
         let cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1507,13 +1535,16 @@ impl Files {
     pub(crate) fn cwd_place(&self) -> Result<(Vec<u8>, Option<u64>), Errno> {
         // `pivot_root` sets one after the other.
         let _setting = self.caches.setting_path();
-        // Locked as [`Self::change_directory_out`] locks them.
-        let cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.cwd_in_failfs() {
-            return Err(Errno::EOPNOTSUPP);
-        }
+        let _entering = self.entering();
+        let cwd = self.cwd_path()?;
         let on = self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd;
-        Ok((cwd.clone(), on))
+        Ok((cwd, on))
+    }
+    /// The file the working directory holds.
+    #[cfg(test)]
+    pub(crate) fn held_home(&self) -> Option<(u64, u64)> {
+        let home = self.home.lock().unwrap_or_else(PoisonError::into_inner);
+        home.as_ref().map(crate::page_cache::Hold::key)
     }
     /// What the mappings of the ELF interpreter at `path` keep: a hold on
     /// its file, as each of Linux's mappings holds its file (`vm_file`).
@@ -2474,6 +2505,7 @@ impl Files {
     /// Linux's `mntns_install` sets it.
     pub(crate) fn enter_root(&self) {
         let _setting = self.caches.setting_path();
+        let _entering = self.entering();
         *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.failfs
             .lock()
@@ -2537,6 +2569,8 @@ impl Files {
         }
         if !share_fs {
             let _setting = self.caches.setting_path();
+            let _entering = self.entering();
+            child.entering = Arc::default();
             child.cwd = Arc::new(Mutex::new(
                 self.cwd
                     .lock()
@@ -10032,8 +10066,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(inode) = end.inode(c)
             {
                 end.permission(c, &inode, crate::permissions::MAY_EXEC)?;
-                c.files.change_directory(end.path);
-                c.files.set_cwd_task(Some(end.task));
+                c.files.enter_directory(end.path, None, Some(end.task));
                 return Ok(0);
             }
             // The mount the descriptor `fchdir` takes left, if it did.
@@ -10115,8 +10148,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 held_task(c, &p)
             };
-            c.files.change_directory_out(p, out);
-            c.files.set_cwd_task(task);
+            c.files.enter_directory(p, out, task);
             Ok(0)
         }
         161 => {
@@ -10185,6 +10217,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         return Err(Errno::EPERM);
                     }
                 }
+                let _entering = c.files.entering();
                 c.files.enter_failfs_root()?;
                 return Ok(0);
             }
@@ -15825,6 +15858,7 @@ fn enter_root(c: &mut Context<'_>, p: &[u8]) -> Result<u64, Errno> {
         }
     };
     let task = held_task(c, &root);
+    let _entering = c.files.entering();
     // The new root and its cleared mark are seen together, locked as
     // [`Renaming::apply`] locks them.
     let mut left = c.files.left.lock().unwrap_or_else(PoisonError::into_inner);

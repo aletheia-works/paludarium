@@ -108,6 +108,11 @@ impl Hold {
         hold.pin.clone_from(&self.pin);
         hold
     }
+    /// The file it holds.
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> Key {
+        self.key
+    }
     /// The hold with its file on the mount of `pin`.
     pub(crate) fn on_mount(mut self, pin: paludarium_vfs::MountPin) -> Hold {
         self.pin = Some(pin);

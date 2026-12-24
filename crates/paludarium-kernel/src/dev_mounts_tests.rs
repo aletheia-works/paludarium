@@ -701,3 +701,35 @@ fn the_working_directory_is_read_with_its_mount() {
         assert_eq!(torn, None);
     });
 }
+/// A copy of the file-system state has the working directory with the file
+/// it holds, while another thread that shares them changes directory.
+#[test]
+fn the_working_directory_is_copied_with_its_hold() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const CHDIR: u64 = 80;
+    let mut e = made();
+    assert_eq!(e.on(MKDIR, "/tmp/other", [0o755, 0]), 0);
+    let mut state = |at: &str| {
+        assert_eq!(e.on(CHDIR, at, [0, 0]), 0);
+        (e.k.files.cwd_path().unwrap(), e.k.files.held_home())
+    };
+    let states = [state("/tmp/d"), state("/tmp/other")];
+    assert_ne!(states[0].1, states[1].1);
+    let mut other = e.k.files.for_clone(true, true).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                for (path, _) in &states {
+                    other.set_current_directory(path).unwrap();
+                }
+            }
+        });
+        let torn = (0..50_000)
+            .map(|_| e.k.files.for_clone(true, false).unwrap())
+            .map(|copy| (copy.cwd_path().unwrap(), copy.held_home()))
+            .find(|state| !states.contains(state));
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(torn, None);
+    });
+}

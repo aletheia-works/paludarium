@@ -3630,7 +3630,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 
 - `umount2` は、ターゲットを探す前にフラグを確かめます（`EINVAL`）。最後のリンクは
   `UMOUNT_NOFOLLOW` がなければたどり、パスの始まりの上のマウントにも入ります
-  （`LOOKUP_MOUNTPOINT`）。そのあと Linux の `can_umount` と `do_umount`
+  （`LOOKUP_MOUNTPOINT`）。`/proc/<pid>/cwd`、`root`、`fd/<n>` など `/proc` のリンクは、
+  `mount` のパスでも、そのファイルのマウントにつながり、別のマウント名前空間へのリンクは
+  `EINVAL`（マウントを変える権限がなければ `EPERM`）です。そのあと Linux の `can_umount` と `do_umount`
   と同じく、マウント名前空間に対する `CAP_SYS_ADMIN`（`EPERM`）、その名前空間のマウントの
   ルートで、ロックされていないこと（`EINVAL`）、`MNT_FORCE` にはスーパーブロックのユーザー
   名前空間での `CAP_SYS_ADMIN`（`EPERM`）、ファイルへのアクセスを扱う Landlock のドメインが

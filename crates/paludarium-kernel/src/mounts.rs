@@ -313,8 +313,9 @@ fn mount_setattr(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Ok(0);
     };
     let empty = flags & AT_EMPTY_PATH != 0;
-    let raw = maybe_empty(c, a[1], empty)?;
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let raw = maybe_empty_mount(c, (a[0], a[1]), empty, follow)
+        .map_err(|e| no_root(c, (a[0], a[1]), follow, e))?;
     let path = crate::files::mount_at(c, a[0], raw, follow, empty)?.ok_or(Errno::EOPNOTSUPP)?;
     apply_change(c, &path, &change)?;
     Ok(0)
@@ -382,6 +383,29 @@ fn maybe_empty(c: &Context<'_>, ptr: u64, empty: bool) -> Result<Vec<u8>, Errno>
     }
     crate::files::path(c, ptr)
 }
+/// The errno of a call that changes the mount whose root the path at `ptr`
+/// from `dir` is, where its lookup gave `e`: a removed program is found, and
+/// is no mount's root.
+fn no_root(c: &Context<'_>, (dir, ptr): (u64, u64), follow: bool, e: Errno) -> Errno {
+    if crate::files::names_removed(c, dir, ptr, follow) {
+        Errno::EINVAL
+    } else {
+        e
+    }
+}
+/// [`maybe_empty`] of the path of a mount from `dir`, its last link followed
+/// with `follow` ([`crate::files::mount_name`]).
+fn maybe_empty_mount(
+    c: &Context<'_>,
+    (dir, ptr): (u64, u64),
+    empty: bool,
+    follow: bool,
+) -> Result<Vec<u8>, Errno> {
+    if empty && ptr == 0 {
+        return Ok(Vec::new());
+    }
+    crate::files::mount_name(c, dir, crate::files::string(c, ptr)?, follow)
+}
 
 /// `open_tree(dfd, path, flags)`, as Linux master's `vfs_open_tree`: the
 /// flags first (`EINVAL` for an unknown one, `OPEN_TREE_DROP_MNTNS_MOUNTS`
@@ -431,12 +455,13 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let empty = flags & AT_EMPTY_PATH != 0;
-    let raw = maybe_empty(c, ptr, empty)?;
     let cloexec = flags & O_CLOEXEC;
     if copies == 0 {
         // The file itself, as `dentry_open(O_PATH)` gives it.
+        let raw = maybe_empty(c, ptr, empty)?;
         return crate::files::open_tree_path(c, dfd, raw, !follow, cloexec);
     }
+    let raw = maybe_empty_mount(c, (dfd, ptr), empty, follow)?;
     // A file no path names: a namespace needs a directory (`ENOTDIR`), and
     // the kernel's internal mounts copy none (`EINVAL`). A removed file or
     // directory is the root of the copy of its mount, which stays detached.
@@ -452,6 +477,11 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         }
     }
     let found = crate::files::mount_at(c, dfd, raw.clone(), follow, empty)?;
+    // A mount that was unmounted and is only held is in no namespace.
+    let held = |found: &Vec<u8>| c.files.namespaced().on_unmounted(found);
+    if found.as_ref().is_some_and(held) {
+        return Err(Errno::EINVAL);
+    }
     if flags & OPEN_TREE_NAMESPACE != 0 {
         let found = found.ok_or(Errno::EOPNOTSUPP)?;
         let recurse = flags & AT_RECURSIVE != 0;
@@ -558,11 +588,17 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     let follow_to = flags & MOVE_MOUNT_T_SYMLINKS != 0;
     let empty_to = flags & MOVE_MOUNT_T_EMPTY_PATH != 0;
-    let raw_to = maybe_empty(c, a[3], empty_to)?;
+    let raw_to = maybe_empty_mount(c, (a[2], a[3]), empty_to, follow_to)?;
     let to = crate::files::mount_at(c, a[2], raw_to.clone(), follow_to, empty_to)?;
     let follow_from = flags & MOVE_MOUNT_F_SYMLINKS != 0;
     let empty_from = flags & MOVE_MOUNT_F_EMPTY_PATH != 0;
-    let raw = maybe_empty(c, a[1], empty_from)?;
+    let raw =
+        maybe_empty_mount(c, (a[0], a[1]), empty_from, follow_from).map_err(|e| {
+            match no_root(c, (a[0], a[1]), follow_from, e) {
+                Errno::EINVAL if c.process.credentials.landlock.handles_fs() => Errno::EPERM,
+                e => e,
+            }
+        })?;
     let unmovable = raw.is_empty()
         && empty_from
         && a[0] as i32 != -100
@@ -703,6 +739,15 @@ fn mount_options(c: &Context<'_>, addr: u64) -> Result<Option<Vec<u8>>, Errno> {
 fn may_mount(c: &Context<'_>, ns: &Namespace) -> bool {
     c.process.credentials.capable_in(CAP_SYS_ADMIN, ns.owner())
 }
+/// What a call that changes mounts gives for a file of another mount
+/// namespace: `EPERM` without the privilege to change any, else `EINVAL`.
+pub(crate) fn refused_elsewhere(c: &Context<'_>) -> Errno {
+    if may_mount(c, &c.group.namespaces(c.tid).mnt) {
+        Errno::EINVAL
+    } else {
+        Errno::EPERM
+    }
+}
 /// `check_mnt`: the caller's root and working directory are on the
 /// mounts of its own mount namespace (they may not be after a `setns` of
 /// more than one namespace by a thread sharing them).
@@ -732,6 +777,28 @@ fn lock_moved(c: &Context<'_>, source: &[u8], refused: bool) -> Result<(), Errno
     lock_mount(refused)
 }
 
+/// The errno of a `mount` with `flags` on the path at `ptr`, whose lookup gave
+/// `e`: a removed program there is found, so what is asked before the target
+/// is used comes first, and a change of a mount finds none (`EINVAL`).
+fn refused_target(c: &Context<'_>, ptr: u64, flags: u64, e: Errno) -> Errno {
+    if !crate::files::names_removed(c, AT_FDCWD, ptr, true) {
+        return e;
+    }
+    let mut flags = flags & 0xffff_ffff;
+    if flags & MS_MGC_MSK == MS_MGC_VAL {
+        flags &= !MS_MGC_MSK;
+    }
+    if flags & MS_NOUSER != 0 {
+        return Errno::EINVAL;
+    }
+    let namespaces = c.group.namespaces(c.tid);
+    if c.process.credentials.landlock.handles_fs() || !may_mount(c, &namespaces.mnt) {
+        return Errno::EPERM;
+    }
+    let changes = flags & MS_REMOUNT != 0
+        || flags & MS_BIND == 0 && flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE) != 0;
+    if changes { Errno::EINVAL } else { e }
+}
 /// `mount(source, target, type, flags, data)`, as Linux's `SYSCALL_DEFINE5(mount)`,
 /// `do_mount` and `path_mount`: the type, the source and the options are
 /// copied first (`EFAULT`, `EINVAL`), then the target is looked up with its
@@ -743,7 +810,8 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let kind = mount_string(c, a[2])?;
     let source = mount_string(c, a[0])?;
     let data = mount_options(c, a[4])?;
-    let target = crate::files::mount_target(c, a[1], true)?;
+    let target =
+        crate::files::mount_target(c, a[1], true).map_err(|e| refused_target(c, a[1], a[3], e))?;
     // Only the low 32 bits are flags (`do_change_type` takes an int).
     let mut flags = a[3] & 0xffff_ffff;
     if flags & MS_MGC_MSK == MS_MGC_VAL {
@@ -786,7 +854,11 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let new_proc = flags & changes == 0 && kind.as_deref() == Some(procfs::KIND.as_bytes());
     let new_dev = flags & changes == 0 && kind.as_deref() == Some(DEVTMPFS.as_bytes());
     let new_sys = flags & changes == 0 && kind.as_deref() == Some(sysfs::KIND.as_bytes());
-    let place = (AT_FDCWD, crate::files::path(c, a[1])?);
+    let place = crate::files::string(c, a[1])?;
+    let place = (
+        AT_FDCWD,
+        crate::files::mount_name(c, AT_FDCWD, place, true)?,
+    );
     let refused = crate::files::takes_no_mount(c, target.as_deref(), place, true)?;
     let target = match target {
         Some(target) => target,
@@ -938,7 +1010,7 @@ fn bind(
     ns: &Namespace,
 ) -> Result<u64, Errno> {
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
-    let source = crate::files::single_slashes(source);
+    let source = crate::files::mount_name(c, AT_FDCWD, source, true)?;
     // A memfd's, a pipe's or a socket's link: the kernel's internal mounts
     // bind none (`__do_loopback`), once the target takes a mount; nor does
     // the mount of another namespace that holds a removed file.
@@ -966,6 +1038,10 @@ fn bind(
     if !check_mnt(c, ns) {
         return Err(Errno::EINVAL);
     }
+    // A mount that was unmounted and is only held is in no namespace.
+    if c.files.namespaced().on_unmounted(&found) {
+        return Err(Errno::EINVAL);
+    }
     let telling = crate::files::telling_types(c, &[&found, target]);
     if telling.directory(&found)? != telling.directory(target)? {
         return Err(Errno::ENOTDIR);
@@ -989,7 +1065,7 @@ fn move_mount(
     ns: &Namespace,
 ) -> Result<u64, Errno> {
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
-    let source = crate::files::single_slashes(source);
+    let source = crate::files::mounted_name(c, AT_FDCWD, source, true)?;
     let source = crate::files::mount_path(c, source, true)?.ok_or(Errno::EOPNOTSUPP)?;
     lock_moved(c, &source, refused)?;
     if !check_mnt(c, ns) {
@@ -2082,10 +2158,13 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
     if flags & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0 {
         return Err(Errno::EINVAL);
     }
-    let target = paludarium_vfs::keeping_expiry(|| {
-        crate::files::mount_target(c, ptr, flags & UMOUNT_NOFOLLOW == 0)
-    })?;
     let namespaces = c.group.namespaces(c.tid);
+    let follow = flags & UMOUNT_NOFOLLOW == 0;
+    let target = paludarium_vfs::keeping_expiry(|| crate::files::mount_target(c, ptr, follow))
+        .map_err(|e| match no_root(c, (AT_FDCWD, ptr), follow, e) {
+            Errno::EINVAL if !may_mount(c, &namespaces.mnt) => Errno::EPERM,
+            e => e,
+        })?;
     if !may_mount(c, &namespaces.mnt) {
         return Err(Errno::EPERM);
     }

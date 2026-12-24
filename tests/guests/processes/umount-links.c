@@ -1,0 +1,658 @@
+/* umount2 of a mount named by a link in /proc: a working directory's, a
+   root's and a descriptor's. All of it is in a mount namespace of its own, so
+   it needs CAP_SYS_ADMIN. Each result is 0 or the errno, then whether the
+   mount is still there. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static char base[] = "/tmp/umount-links-XXXXXX";
+static char point[64], file[64], link_[64];
+static int failed(long r) { return r < 0 ? errno : 0; }
+static void need(long r, const char *what) {
+    if (r < 0) {
+        printf("%s: %s\n", what, strerror(errno));
+        exit(1);
+    }
+}
+/* How many mounts there are on `place`. */
+static int mounts(const char *place) {
+    char line[1024], at[256];
+    int n = 0;
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "%*d %*d %*s %*s %255s", at) == 1) n += !strcmp(at, place);
+    if (f) fclose(f);
+    return n;
+}
+static const struct {
+    const char *name;
+    int flags;
+} ways[] = {{"plain", 0},
+            {"nofollow", UMOUNT_NOFOLLOW},
+            {"expire", MNT_EXPIRE},
+            {"nofollow detach", UMOUNT_NOFOLLOW | MNT_DETACH},
+            {"detach", MNT_DETACH}};
+/* Unmounts by `path` each way, `place` being where the mount is. */
+static void by(const char *label, const char *path, const char *place) {
+    printf("%s:", label);
+    for (int i = 0; i < 5; i++) {
+        int result = failed(umount2(path, ways[i].flags));
+        printf(" %s=%d", ways[i].name, result);
+        printf(" %d", mounts(place));
+    }
+    printf("\n");
+}
+static void mounted(void) {
+    need(mount("none", point, "tmpfs", 0, NULL), "tmpfs");
+    char below[80];
+    snprintf(below, sizeof below, "%s/below", point);
+    need(mkdir(below, 0755), "below");
+}
+static void away(const char *place) {
+    while (mounts(place)) need(umount2(place, MNT_DETACH), "away");
+}
+static void descriptor(const char *label, const char *path, int flags, const char *place) {
+    char name[64];
+    int fd = open(path, flags);
+    need(fd, path);
+    snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+    by(label, name, place);
+    printf("  once more=%d\n", failed(umount2(name, MNT_DETACH)));
+    close(fd);
+    away(place);
+}
+
+/* Keeps CAP_SYS_ADMIN and those in `more` only, as user `user`. */
+static void lower(int user, unsigned more) {
+    struct {
+        unsigned version;
+        int pid;
+    } head = {0x20080522, 0};
+    struct {
+        unsigned effective, permitted, inheritable;
+    } sets[2] = {{1u << 21 | more, 1u << 21 | more, 0}, {0, 0, 0}};
+    need(prctl(PR_SET_KEEPCAPS, 1), "keep");
+    if (user) need(syscall(SYS_setresuid, user, user, user), "setresuid");
+    need(syscall(SYS_capset, &head, sets), "capset");
+}
+/* Which of the test's files `path` is, by what it holds. */
+static void holds(const char *path) {
+    char text[16] = "";
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, text, 15);
+    printf(" %s", n < 0 ? strerror(errno) : !strncmp(text, "\177ELF", 4) ? "program" : text);
+    if (fd >= 0) close(fd);
+}
+static void write_file(const char *path, const char *text) {
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0755);
+    need(fd, path);
+    need(write(fd, text, strlen(text)), path);
+    close(fd);
+}
+static int bound(const char *from, const char *to) { return failed(mount(from, to, NULL, MS_BIND, NULL)); }
+/* What this program is after it ran from `path`: its `exe` link as the source
+   of a bind, with its name there, gone, and taken by another file. */
+static int as_program(const char *path) {
+    char gone[128], target[128];
+    snprintf(gone, sizeof gone, "%s (deleted)", path);
+    snprintf(target, sizeof target, "%s-target", path);
+    write_file(target, "target");
+    printf("exe bind=%d", bound("/proc/self/exe", target));
+    holds(target);
+    umount2(target, MNT_DETACH);
+    printf(" umount=%d", failed(umount2("/proc/self/exe", MNT_DETACH)));
+    need(unlink(path), "unlink");
+    /* It is a file still, which is no mount's root and takes no mount. */
+    unsigned long long attributes[4] = {1, 0, 0, 0};
+    const char *exe = "/proc/self/exe";
+    printf(" removed umount=%d", failed(umount2(exe, MNT_DETACH)));
+    printf(" remount=%d", failed(mount(NULL, exe, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL)));
+    printf(" private=%d", failed(mount(NULL, exe, NULL, MS_PRIVATE, NULL)));
+    printf(" move=%d", failed(mount(exe, target, NULL, MS_MOVE, NULL)));
+    printf(" move_mount=%d", failed(syscall(429, AT_FDCWD, exe, AT_FDCWD, target, 1)));
+    printf(" mount_setattr=%d", failed(syscall(442, AT_FDCWD, exe, 0, attributes, 32)));
+    printf(" fspick=%d", failed(syscall(433, AT_FDCWD, exe, 0)));
+    printf(" pivot_root=%d", failed(syscall(SYS_pivot_root, exe, exe)));
+    printf(" a name in it=%d", failed(umount2("/proc/self/exe/x", MNT_DETACH)));
+    printf(" on it=%d", bound(target, exe));
+    printf(" bind=%d", bound("/proc/self/exe", target));
+    holds(target);
+    umount2(target, MNT_DETACH);
+    write_file(gone, "other");
+    printf(" named so bind=%d", bound("/proc/self/exe", target));
+    holds(target);
+    umount2(target, MNT_DETACH);
+    write_file(path, "new");
+    printf(" replaced bind=%d", bound("/proc/self/exe", target));
+    holds(target);
+    umount2(target, MNT_DETACH);
+    printf(" on it=%d", bound(target, "/proc/self/exe"));
+    holds(path);
+    umount2(path, MNT_DETACH);
+    need(unshare(CLONE_NEWNS), "unshare");
+    printf(" elsewhere bind=%d", bound("/proc/self/exe", target));
+    printf(" umount=%d\n", failed(umount2("/proc/self/exe", MNT_DETACH)));
+    unlink(gone);
+    unlink(path);
+    unlink(target);
+    return 0;
+}
+static int go[2], done[2];
+/* A child with a mount and a directory on it in its own mount namespace,
+   whose working directory is the mount. */
+static pid_t holder(int own, int user) {
+    char c;
+    need(pipe(go), "pipe");
+    need(pipe(done), "pipe");
+    fflush(stdout);
+    pid_t child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        if (own) need(unshare(CLONE_NEWNS), "unshare");
+        mounted();
+        char path[80];
+        snprintf(path, sizeof path, "%s/shut", point);
+        need(mkdir(path, 0700), "shut");
+        need(chown(path, 1234, 1234), "chown");
+        snprintf(path, sizeof path, "%s/shut/in", point);
+        need(mkdir(path, 0755), "in");
+        need(chdir(point), "chdir");
+        if (user) lower(user, 0);
+        if (write(done[1], "x", 1) != 1 || read(go[0], &c, 1) != 1) _exit(1);
+        _exit(0);
+    }
+    if (read(done[0], &c, 1) != 1) exit(1);
+    return child;
+}
+static void let_go(pid_t child) {
+    if (write(go[1], "x", 1) != 1) exit(1);
+    waitpid(child, NULL, 0);
+    for (int i = 0; i < 2; i++) {
+        close(go[i]);
+        close(done[i]);
+    }
+}
+/* Links on the way of a path, and what a walk past them gives. */
+static void on_the_way(void) {
+    char name[128], to[80], proc[64];
+    snprintf(to, sizeof to, "%s/onto", base);
+    snprintf(proc, sizeof proc, "%s/proc", base);
+    need(mkdir(to, 0755), "onto");
+    need(mkdir(proc, 0755), "proc");
+    need(mount("proc", proc, "proc", 0, NULL), "mount proc");
+    static const char *rest[] = {"cwd/.", "cwd/below", "cwd/below/..", "cwd/none", "cwd/below/none/..", "root/tmp"};
+    for (int i = 0; i < 6; i++) {
+        mounted();
+        need(chdir(point), "chdir");
+        snprintf(name, sizeof name, "%s/self/%s", proc, rest[i]);
+        printf("another proc's %s", rest[i]);
+        printf(" bind=%d", bound(name, to));
+        printf(" %d", mounts(to));
+        umount2(to, MNT_DETACH);
+        printf(" umount=%d", failed(umount2(name, MNT_DETACH)));
+        printf(" %d\n", mounts(point));
+        need(chdir("/"), "chdir");
+        away(point);
+    }
+    mounted();
+    int fd = open(point, O_PATH);
+    need(fd, "open");
+    snprintf(name, sizeof name, "%s/self/fd/%d/below", proc, fd);
+    printf("another proc's descriptor's below bind=%d", bound(name, to));
+    umount2(to, MNT_DETACH);
+    snprintf(name, sizeof name, "%s/self/fd/%d/.", proc, fd);
+    printf(" umount=%d", failed(umount2(name, MNT_DETACH)));
+    printf(" %d\n", mounts(point));
+    close(fd);
+    away(point);
+    need(umount2(proc, MNT_DETACH), "proc");
+    need(rmdir(proc), "proc");
+
+    /* Into another mount namespace. */
+    pid_t child = holder(1, 0);
+    static const char *there[] = {"cwd/none", "cwd/below", "cwd/below/none/x", "cwd/shut/in", "cwd/shut", "cwd/../m", "root/none"};
+    for (int as = 0; as < 2; as++) {
+        fflush(stdout);
+        pid_t asking = fork();
+        need(asking, "fork");
+        if (asking == 0) {
+            if (as) lower(0, 1u << 19); /* CAP_SYS_PTRACE */
+            for (int i = 0; i < 7; i++) {
+                snprintf(name, sizeof name, "/proc/%d/%s", child, there[i]);
+                printf("%s's %s umount=%d", as ? "refused" : "another", there[i], failed(umount2(name, MNT_DETACH)));
+                printf(" bind=%d", bound(name, to));
+                printf(" on=%d\n", bound(to, name));
+            }
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(asking, NULL, 0);
+    }
+    let_go(child);
+
+    /* Past the link of a process the caller may not look at. */
+    child = holder(0, 0);
+    fflush(stdout);
+    pid_t asking = fork();
+    need(asking, "fork");
+    if (asking == 0) {
+        lower(65534, 0);
+        static const char *of[] = {"cwd", "cwd/below", "cwd/.", "root/tmp", "exe"};
+        for (int i = 0; i < 5; i++) {
+            snprintf(name, sizeof name, "/proc/%d/%s", child, of[i]);
+            printf("may not look %s bind=%d", of[i], bound(name, to));
+            printf(" umount=%d", failed(umount2(name, 0)));
+            printf(" tree=%d\n", failed(syscall(428, AT_FDCWD, name, 1)));
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(asking, NULL, 0);
+    let_go(child);
+    away(point);
+
+    /* A descriptor from before the process had a namespace of its own, whose
+       place another mount has taken there. */
+    mounted();
+    fd = open(point, O_PATH);
+    need(fd, "open");
+    fflush(stdout);
+    child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        need(unshare(CLONE_NEWNS), "unshare");
+        away(point);
+        mounted();
+        snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+        printf("replaced elsewhere umount=%d", failed(umount2(name, MNT_DETACH)));
+        printf(" %d", mounts(point));
+        printf(" bind=%d", bound(name, to));
+        printf(" on=%d", bound(to, name));
+        printf(" %d\n", mounts(point));
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
+    close(fd);
+    away(point);
+    away(to);
+    need(rmdir(to), "onto");
+
+    /* The program's own file. */
+    char program[80];
+    snprintf(program, sizeof program, "%s/program", base);
+    int from = open("/proc/self/exe", O_RDONLY), copy = open(program, O_CREAT | O_WRONLY, 0755);
+    need(from, "exe");
+    need(copy, "program");
+    char part[4096];
+    for (ssize_t n; (n = read(from, part, sizeof part)) > 0;) need(write(copy, part, n), "copy");
+    close(from);
+    close(copy);
+    fflush(stdout);
+    child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        execl(program, "program", "as-program", program, NULL);
+        exit(1);
+    }
+    waitpid(child, NULL, 0);
+    unlink(program);
+}
+
+/* What the calls that change mounts give for `path`: as the source of a bind
+   on `to`, as the place of one, as the tree to copy and to unmount. */
+static void changes(const char *label, const char *path, const char *to) {
+    printf("%s bind=%d", label, bound(path, to));
+    printf(" %d", mounts(to));
+    umount2(to, MNT_DETACH);
+    int before = mounts(point), on = failed(mount("none", path, "tmpfs", 0, NULL));
+    printf(" on=%d %+d", on, mounts(point) - before);
+    if (mounts(point) > before) umount2(point, MNT_DETACH);
+    int tree = syscall(428, AT_FDCWD, path, 1);
+    printf(" tree=%d", failed(tree));
+    if (tree >= 0) close(tree);
+    printf(" umount=%d", failed(umount2(path, MNT_DETACH)));
+    printf(" %+d\n", mounts(point) - before);
+}
+/* Links that lead to a link of /proc, what is past one, and one in a
+   directory the caller may not search. */
+static void past_the_links(void) {
+    char to[80], shut[80], proc[96], name[160], target[96];
+    static const char *in_proc[] = {"cwd", "cwd/below", "cwd/."};
+    snprintf(to, sizeof to, "%s/onto", base);
+    snprintf(shut, sizeof shut, "%s/shut", base);
+    snprintf(proc, sizeof proc, "%s/proc", shut);
+    need(mkdir(to, 0755), "onto");
+    need(mkdir(shut, 0755), "shut");
+    need(mkdir(proc, 0755), "proc");
+    need(chmod(base, 0755), "chmod");
+    need(mount("proc", proc, "proc", 0, NULL), "mount proc");
+    need(chmod(shut, 0700), "chmod");
+    mounted();
+    fflush(stdout);
+    pid_t child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        need(chdir(point), "chdir");
+        lower(1234, 0);
+        for (int i = 0; i < 3; i++) {
+            snprintf(name, sizeof name, "%s/self/%s", proc, in_proc[i]);
+            printf("shut %s", in_proc[i]);
+            changes("", name, to);
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
+    away(point);
+    need(umount2(proc, MNT_DETACH), "proc");
+    need(rmdir(proc), "proc");
+    need(rmdir(shut), "shut");
+
+    static const char *ends[] = {"pid/cwd", "pid/cwd/below", "pid/cwd/.", "cwd", "cwd/", "cwd/below", "cwd/none",
+                                 "below", "below/..", "root", "root/below"};
+    static const char *roots[] = {"/proc", "/proc/self", "/proc/self/none", "/proc/version", "/proc/none", "/dev/null",
+                                  "/dev/none", "/tmp"};
+    static const char *links[] = {"pid", "cwd", "below", "root"};
+    for (int own = 0; own < 2; own++) {
+        const char *where = own ? "elsewhere" : "detached";
+        mounted();
+        child = holder(own, 0);
+        /* Without a namespace of its own, the holder's mount is on the
+           first; once it is detached, only the holder keeps it. */
+        if (!own) need(umount2(point, MNT_DETACH), "detach");
+        for (int i = 0; i < 4; i++) {
+            static const char *rest[] = {"", "/cwd", "/cwd/below", "/root"};
+            snprintf(target, sizeof target, "/proc/%d%s%s", child, rest[i], i == 3 ? point : "");
+            snprintf(name, sizeof name, "%s/%s", base, links[i]);
+            need(symlink(target, name), "symlink");
+        }
+        for (int i = 0; i < 11; i++) {
+            if (!own && i > 8) continue;
+            snprintf(name, sizeof name, "%s/%s", base, ends[i]);
+            snprintf(target, sizeof target, "%s, to %s", where, ends[i]);
+            changes(target, name, to);
+        }
+        for (int i = 0; own && i < 8; i++) {
+            snprintf(name, sizeof name, "/proc/%d/root%s", child, roots[i]);
+            snprintf(target, sizeof target, "%s root%s", where, roots[i]);
+            changes(target, name, to);
+        }
+        /* From the directory of the process, by a relative path. */
+        snprintf(name, sizeof name, "/proc/%d", child);
+        need(chdir(name), "chdir");
+        snprintf(target, sizeof target, "%s, relative", where);
+        changes(target, "cwd/..", to);
+        need(chdir("/"), "chdir");
+        for (int i = 0; i < 4; i++) {
+            snprintf(name, sizeof name, "%s/%s", base, links[i]);
+            unlink(name);
+        }
+        let_go(child);
+        away(point);
+    }
+    need(rmdir(to), "onto");
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "as-program")) return as_program(argv[2]);
+    char below[80], name[64];
+    need(unshare(CLONE_NEWNS), "unshare");
+    need(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), "private");
+    if (!mkdtemp(base)) return 1;
+    snprintf(point, sizeof point, "%s/m", base);
+    snprintf(file, sizeof file, "%s/file", base);
+    snprintf(link_, sizeof link_, "%s/link", base);
+    snprintf(below, sizeof below, "%s/below", point);
+    need(mkdir(point, 0755), "point");
+    close(open(file, O_CREAT | O_WRONLY, 0644));
+
+    /* The working directory: the mount's root, in each spelling, then a
+       directory below it. */
+    const char *cwd[] = {"/proc/self/cwd",  "/proc/thread-self/cwd", "/proc/self/cwd/",
+                         "/proc/self/cwd/.", "/proc/self/cwd/below/..", "."};
+    for (int i = 0; i < 6; i++) {
+        mounted();
+        need(chdir(point), "chdir");
+        by(cwd[i], cwd[i], point);
+        need(chdir("/"), "chdir");
+        away(point);
+    }
+    need(symlink("/proc/self/cwd", link_), "symlink");
+    mounted();
+    need(chdir(point), "chdir");
+    by("a link to the link", link_, point);
+    need(chdir("/"), "chdir");
+    away(point);
+    mounted();
+    need(chdir(below), "chdir");
+    by("below the root", "/proc/self/cwd", point);
+    by("up from below", "/proc/self/cwd/..", point);
+    need(chdir("/"), "chdir");
+    away(point);
+
+    /* Mounted on after it was entered, so that nothing uses the mount. */
+    need(chdir(point), "chdir");
+    mounted();
+    by("entered before", "/proc/self/cwd", point);
+    away(point);
+    mounted();
+    by("entered before, a slash", "/proc/self/cwd/", point);
+    away(point);
+    mounted();
+    by("entered before, a dot", ".", point);
+    away(point);
+    /* The mount is a name in the working directory. */
+    need(chdir(base), "chdir");
+    mounted();
+    by("a name in it", "/proc/self/cwd/m", point);
+    away(point);
+    need(chdir("/"), "chdir");
+
+    /* Descriptors. */
+    mounted();
+    descriptor("directory", point, O_RDONLY | O_DIRECTORY, point);
+    mounted();
+    descriptor("O_PATH", point, O_PATH, point);
+    mounted();
+    descriptor("directory below", below, O_PATH, point);
+    need(mount(file, file, NULL, MS_BIND, NULL), "bind");
+    descriptor("file", file, O_RDONLY, file);
+    need(mount(file, file, NULL, MS_BIND, NULL), "bind");
+    descriptor("O_PATH of a file", file, O_PATH, file);
+    int fd = open(point, O_PATH);
+    need(fd, "before");
+    mounted();
+    snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+    by("descriptor from before", name, point);
+    away(point);
+    close(fd);
+
+    /* Another process's root and working directory, and its own root, by a
+       relative path from a directory in /proc outside of it. The root is a
+       tmpfs's, as a plain umount2 of it makes the file system read-only. */
+    mounted();
+    need(pipe(go), "pipe");
+    need(pipe(done), "pipe");
+    fflush(stdout);
+    pid_t child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        char c = 0;
+        need(chdir(point), "chdir");
+        need(chroot("."), "chroot");
+        if (write(done[1], "x", 1) != 1 || read(go[0], &c, 1) != 1) _exit(1);
+        _exit(0);
+    }
+    char c;
+    if (read(done[0], &c, 1) != 1) return 1;
+    snprintf(name, sizeof name, "/proc/%d/cwd", child);
+    printf("another's cwd plain=%d", failed(umount2(name, 0)));
+    snprintf(name, sizeof name, "/proc/%d/root", child);
+    printf(" root plain=%d", failed(umount2(name, 0)));
+    printf(" nofollow=%d", failed(umount2(name, UMOUNT_NOFOLLOW)));
+    printf(" detach=%d", failed(umount2(name, MNT_DETACH)));
+    printf(" %d\n", mounts(point));
+    if (write(go[1], "x", 1) != 1) return 1;
+    waitpid(child, NULL, 0);
+    away(point);
+    mounted();
+    fflush(stdout);
+    child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        need(chdir("/proc/self"), "chdir");
+        need(chroot(point), "chroot");
+        printf("own root nofollow=%d", failed(umount2("root", UMOUNT_NOFOLLOW)));
+        printf(" expire=%d", failed(umount2("root", MNT_EXPIRE)));
+        printf(" plain=%d", failed(umount2("root", 0)));
+        printf(" then mkdir=%d", failed(mkdir("/new", 0755)));
+        printf(" detach=%d", failed(umount2("root", MNT_DETACH)));
+        printf(" again=%d\n", failed(umount2("root", MNT_DETACH)));
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
+    printf("left=%d\n", mounts(point));
+    away(point);
+
+    /* The same place in another mount namespace, which has a mount of its
+       own there: neither goes. */
+    mounted();
+    need(pipe(go), "pipe");
+    need(pipe(done), "pipe");
+    fflush(stdout);
+    child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        need(unshare(CLONE_NEWNS), "unshare");
+        mounted();
+        need(chdir(point), "chdir");
+        if (write(done[1], "x", 1) != 1 || read(go[0], &c, 1) != 1) _exit(1);
+        printf("in it: %d mounts\n", mounts(point));
+        fflush(stdout);
+        _exit(0);
+    }
+    if (read(done[0], &c, 1) != 1) return 1;
+    snprintf(name, sizeof name, "/proc/%d/cwd", child);
+    by("in another namespace", name, point);
+    snprintf(name, sizeof name, "/proc/%d/cwd/.", child);
+    by("in another namespace, a dot", name, point);
+    fflush(stdout);
+    if (write(go[1], "x", 1) != 1) return 1;
+    waitpid(child, NULL, 0);
+    away(point);
+
+    /* A descriptor from before the process had a namespace of its own. */
+    mounted();
+    fd = open(point, O_PATH);
+    need(fd, "open");
+    fflush(stdout);
+    child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        need(unshare(CLONE_NEWNS), "unshare");
+        snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+        by("descriptor from another namespace", name, point);
+        printf("  bind of it=%d", failed(mount(name, base, NULL, MS_BIND, NULL)));
+        snprintf(name, sizeof name, "/proc/self/fd/%d/.", fd);
+        printf(" with a dot=%d\n", failed(umount2(name, MNT_DETACH)));
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
+    close(fd);
+    away(point);
+
+    /* By the links of a proc file system mounted elsewhere. */
+    char proc[64];
+    snprintf(proc, sizeof proc, "%s/proc", base);
+    need(mkdir(proc, 0755), "proc");
+    need(mount("proc", proc, "proc", 0, NULL), "mount proc");
+    mounted();
+    need(chdir(point), "chdir");
+    snprintf(name, sizeof name, "%s/self/cwd", proc);
+    by("another proc's cwd", name, point);
+    need(chdir("/"), "chdir");
+    away(point);
+    mounted();
+    fd = open(point, O_PATH);
+    need(fd, "open");
+    snprintf(name, sizeof name, "%s/self/fd/%d", proc, fd);
+    by("another proc's descriptor", name, point);
+    close(fd);
+    away(point);
+    need(umount2(proc, MNT_DETACH), "proc");
+    need(rmdir(proc), "proc");
+
+    /* mount by the links: on the directory one leads to, and from it. */
+    need(chdir(point), "chdir");
+    printf("mount on cwd=%d", failed(mount("none", "/proc/self/cwd", "tmpfs", 0, NULL)));
+    printf(" %d", mounts(point));
+    printf(" bind of cwd=%d", failed(mount("/proc/self/cwd", file, NULL, MS_BIND, NULL)));
+    away(point);
+    snprintf(name, sizeof name, "%s/to", base);
+    need(mkdir(name, 0755), "to");
+    printf(" %d", failed(mount("/proc/self/cwd", name, NULL, MS_BIND, NULL)));
+    printf(" %d", mounts(name));
+    away(name);
+    printf(" bind on a link=%d", failed(mount(name, link_, NULL, MS_BIND, NULL)));
+    printf(" %d\n", mounts(point));
+    away(point);
+    /* A link on the way of the source. */
+    need(chdir(base), "chdir");
+    printf("bind from below cwd=%d", failed(mount("/proc/self/cwd/m", name, NULL, MS_BIND, NULL)));
+    printf(" %d", mounts(name));
+    away(name);
+    mounted();
+    printf(" move=%d", failed(mount("/proc/self/cwd/m", name, NULL, MS_MOVE, NULL)));
+    printf(" %d", mounts(point));
+    printf(" %d\n", mounts(name));
+    away(name);
+    away(point);
+    need(chdir("/"), "chdir");
+    need(rmdir(name), "to");
+
+    /* What else takes a mount by such a link into another namespace. */
+    mounted();
+    need(pipe(go), "pipe");
+    need(pipe(done), "pipe");
+    fflush(stdout);
+    child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        need(unshare(CLONE_NEWNS), "unshare");
+        need(chdir(point), "chdir");
+        if (write(done[1], "x", 1) != 1 || read(go[0], &c, 1) != 1) _exit(1);
+        _exit(0);
+    }
+    if (read(done[0], &c, 1) != 1) return 1;
+    snprintf(name, sizeof name, "/proc/%d/cwd", child);
+    unsigned long long attributes[4] = {1, 0, 0, 0};
+    printf("open_tree clone=%d", failed(syscall(428, AT_FDCWD, name, 1)));
+    printf(" mount_setattr=%d", failed(syscall(442, AT_FDCWD, name, 0, attributes, 32)));
+    printf(" open_tree=%d\n", failed(syscall(428, AT_FDCWD, name, 0)));
+    if (write(go[1], "x", 1) != 1) return 1;
+    waitpid(child, NULL, 0);
+    away(point);
+
+    on_the_way();
+    past_the_links();
+
+    unlink(link_);
+    unlink(file);
+    printf("rmdir=%d", failed(rmdir(point)));
+    printf(" %d\n", failed(rmdir(base)));
+    return 0;
+}

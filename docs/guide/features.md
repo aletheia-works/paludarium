@@ -4311,7 +4311,10 @@ kernel.
 
 - `umount2` checks its flags (`EINVAL`) before it looks the target up, its
   last link followed unless `UMOUNT_NOFOLLOW`, stepping into a mount on
-  where the path starts too (`LOOKUP_MOUNTPOINT`); then, as Linux's
+  where the path starts too (`LOOKUP_MOUNTPOINT`). A link in `/proc`, as
+  `/proc/<pid>/cwd`, `root` or `fd/<n>`, leads to the mount of its file, as it
+  does in the paths of `mount`; one into another mount namespace is `EINVAL`
+  (`EPERM` without the privilege to change mounts). Then, as Linux's
   `can_umount` and `do_umount`, it needs `CAP_SYS_ADMIN` over the mount
   namespace (`EPERM`), the root of a mount of that namespace that is not
   locked (`EINVAL`), for `MNT_FORCE` `CAP_SYS_ADMIN` over the superblock's

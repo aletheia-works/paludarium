@@ -3060,6 +3060,13 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
+    /// The program's name, which its file's renames and removal change.
+    pub(crate) fn program(&self) -> crate::program_name::ProgramName {
+        self.executable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
     /// Keeps the denial of writes to the program's file, giving back the
     /// one of the program before.
     pub(crate) fn set_exe_file(&self, denied: Option<Arc<crate::page_cache::WriteAccess>>) {

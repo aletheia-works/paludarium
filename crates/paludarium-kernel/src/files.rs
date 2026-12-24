@@ -2,6 +2,7 @@
 use crate::syscalls::{Context, Outcome};
 pub(crate) mod attributes;
 mod generated_names;
+mod mount_walk;
 pub(crate) mod splice;
 mod tasks;
 pub(crate) use tasks::namespace_of;
@@ -2800,9 +2801,61 @@ pub(crate) fn single_slashes(mut p: Vec<u8>) -> Vec<u8> {
 /// `/proc/self/exe`, `/dev/fd`) before its last component taken to where it
 /// leads ([`through_magic_links`]).
 pub(crate) fn path(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
-    let p = single_slashes(string(c, addr)?);
+    path_read(c, string(c, addr)?)
+}
+/// [`path`] of `p`, which was read before.
+fn path_read(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
+    let p = single_slashes(p);
     no_generated_link_followed(c, AT_FDCWD, &p, false)?;
     through_magic_links(c, p)
+}
+/// [`path`] for a call that changes mounts, of `raw` from `dir`, its last
+/// link followed with `follow`: where it leads when a link of `/proc` on
+/// the way jumps to a file ([`mount_walk::led`]), which names the mount
+/// that file is on.
+pub(crate) fn mount_name(
+    c: &Context<'_>,
+    dir: u64,
+    raw: Vec<u8>,
+    follow: bool,
+) -> Result<Vec<u8>, Errno> {
+    let raw = single_slashes(raw);
+    let Some(led) = mount_walk::led(c, dir, &raw, follow)? else {
+        return path_read(c, raw);
+    };
+    // The walk went on from where the link led, and searched the rest.
+    c.files
+        .jumps
+        .borrow_mut()
+        .push((led.clone(), Some(led.len())));
+    Ok(led)
+}
+/// [`mount_name`] for a call that takes the mount whose root `raw` is, which
+/// a removed program is not ([`names_removed`]).
+pub(crate) fn mounted_name(
+    c: &Context<'_>,
+    dir: u64,
+    raw: Vec<u8>,
+    follow: bool,
+) -> Result<Vec<u8>, Errno> {
+    mount_name(c, dir, raw.clone(), follow).map_err(|e| {
+        if mount_walk::to_removed(c, dir, &single_slashes(raw), follow) {
+            Errno::EINVAL
+        } else {
+            e
+        }
+    })
+}
+/// Whether the path at `ptr` from `dir` leads, by a process's `exe` link, to
+/// a program that is removed, which [`mount_name`] refuses with `ENOENT`, as
+/// a mount there or a bind of it is refused. A call that looks for a mount's
+/// root finds a file there that is none (`EINVAL`).
+pub(crate) fn names_removed(c: &Context<'_>, dir: u64, ptr: u64, follow: bool) -> bool {
+    string(c, ptr).is_ok_and(|raw| mount_walk::to_removed(c, dir, &single_slashes(raw), follow))
+}
+/// [`mount_name`] of the path at `ptr`, its last link followed.
+fn mount_name_at(c: &Context<'_>, ptr: u64) -> Result<Vec<u8>, Errno> {
+    mount_name(c, AT_FDCWD, string(c, ptr)?, true)
 }
 /// [`path`] for a call that makes or removes the last name (or, for
 /// `rename`, takes it away): only the magic links before it are jumped
@@ -3517,7 +3570,8 @@ pub(crate) fn mount_target(
     ptr: u64,
     follow: bool,
 ) -> Result<Option<Vec<u8>>, Errno> {
-    mount_path(c, path(c, ptr)?, follow)
+    let raw = mount_name(c, AT_FDCWD, string(c, ptr)?, follow)?;
+    mount_path(c, raw, follow)
 }
 /// `statfs`'s `ST_NOSUID`, `ST_NODEV` and `ST_NOEXEC`: the mount flags
 /// [`mount_says`] asks of.
@@ -3564,7 +3618,13 @@ pub(crate) fn runs_nothing(files: &Files, file: &dyn FileHandle, path: &[u8]) ->
 /// [`mount_target`] of a directory, its links followed (`LOOKUP_FOLLOW |
 /// LOOKUP_DIRECTORY`, `ENOTDIR` for another file).
 pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<Option<Vec<u8>>, Errno> {
-    let raw = path(c, ptr)?;
+    let raw = mount_name_at(c, ptr).map_err(|e| {
+        if names_removed(c, AT_FDCWD, ptr, true) {
+            Errno::ENOTDIR
+        } else {
+            e
+        }
+    })?;
     let found = mount_path(c, raw.clone(), true)?;
     let directory = match &found {
         Some(p) => mounts_directory(c, p)?,
@@ -3908,7 +3968,8 @@ pub(crate) fn proc_root(
 /// the kernel's own `/proc`, which a proc file system may be mounted on
 /// and unmounted from, unlike the files below it.
 pub(crate) fn names_proc(c: &Context<'_>, ptr: u64, follow: bool) -> Result<bool, Errno> {
-    names_proc_at(c, (-100i32) as u64, path(c, ptr)?, follow, false)
+    let raw = mount_name(c, AT_FDCWD, string(c, ptr)?, follow)?;
+    names_proc_at(c, AT_FDCWD, raw, follow, false)
 }
 /// [`names_proc`] of the path `raw` from the directory `dir` (a
 /// descriptor or `AT_FDCWD`). An empty path with `empty` names `dir`
@@ -3947,7 +4008,7 @@ fn place_at(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec
 /// Whether the path at `ptr`, its last link followed, names `/dev` itself,
 /// the kernel's own devtmpfs, which a remount reconfigures.
 pub(crate) fn names_dev(c: &Context<'_>, ptr: u64) -> Result<bool, Errno> {
-    let raw = path(c, ptr)?;
+    let raw = mount_name_at(c, ptr)?;
     if raw.is_empty() {
         return Ok(false);
     }
@@ -4001,7 +4062,7 @@ fn generated_mount(p: &[u8]) -> Option<(&'static str, &'static [u8], u32)> {
 /// `ENOENT` for a path at `ptr`, its last link followed, that would name a
 /// file the kernel makes and names none.
 pub(crate) fn generated_there(c: &Context<'_>, ptr: u64) -> Result<(), Errno> {
-    let p = place_at(c, (-100i32) as u64, path(c, ptr)?, true)?;
+    let p = place_at(c, (-100i32) as u64, mount_name_at(c, ptr)?, true)?;
     generated_stat(c, &p, true)?
         .map(|_| ())
         .ok_or(Errno::ENOENT)
@@ -4013,7 +4074,12 @@ pub(crate) fn names_node(
     ptr: u64,
     entry: crate::devices::Entry,
 ) -> Result<bool, Errno> {
-    names_node_at(c, ((-100i32) as u64, path(c, ptr)?), (true, false), entry)
+    names_node_at(
+        c,
+        ((-100i32) as u64, mount_name_at(c, ptr)?),
+        (true, false),
+        entry,
+    )
 }
 /// [`names_node`] of the path `raw` from `dir`, as [`names_proc_at`] takes
 /// them, its last link followed with `follow`.
@@ -8545,11 +8611,12 @@ const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 /// `vfs_statx_path`'s `STATX_ATTR_MOUNT_ROOT`.
 const STATX_ATTR_KNOWN: u64 = 0x1000 | STATX_ATTR_MOUNT_ROOT | 0x0010_0000 | 0x0020_0000;
 /// The status and the device of the working directory `cwd` itself, on the
-/// mount `on` ([`Files::cwd_place`]), as an empty path names it: that of the kernel's own file where the mount it is
-/// on shows those, as such a mount may not have what the file has now, or
-/// not hold it at all (`/proc/sys`). The mount tells, and not the path: a
-/// tmpfs may have a `/dev` of its own, whose removal leaves none, and
-/// another mount may be on top of the one it is on.
+/// mount `on` ([`Files::cwd_place`]), as an empty path names it: that of the
+/// kernel's own file where the mount it is on shows those, as such a mount
+/// may not have what the file has now, or not hold it at all (`/proc/sys`).
+/// The mount tells, and not the path: a tmpfs may have a `/dev` of its own,
+/// whose removal leaves none, and another mount may be on top of the one it
+/// is on.
 fn cwd_stat(c: &Context<'_>, cwd: &[u8], on: Option<u64>) -> Result<(FileStat, u64), Errno> {
     let namespaced = c.files.namespaced();
     let entered = on

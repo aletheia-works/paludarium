@@ -15,6 +15,9 @@ pub(crate) struct ProgramName {
     path: Vec<u8>,
     place: Option<Arc<Mutex<crate::page_cache::Place>>>,
     file: Option<Arc<dyn FileHandle>>,
+    /// The number of the mount namespace it was opened in; none for a name
+    /// that does not change.
+    namespace: Option<u64>,
 }
 
 impl std::fmt::Debug for ProgramName {
@@ -33,6 +36,7 @@ impl ProgramName {
             path,
             place: None,
             file: None,
+            namespace: None,
         }
     }
     /// The program at `path`, resolved, as exec opened it: a place the
@@ -53,24 +57,53 @@ impl ProgramName {
         let file =
             crate::inotify::unnoticed(|| crate::page_cache::nonotify(0, || fs.open(&path, 0, 0)))
                 .ok();
-        Self { path, place, file }
+        Self {
+            path,
+            place,
+            file,
+            namespace: Some(files.mount_table().namespace_id()),
+        }
     }
-    /// The program `file`, which exec opened at `place` and which that place's
-    /// name may no longer lead to.
+    /// The program `file`, which exec opened at `place`, in the mount
+    /// namespace numbered `namespace`, and which that place's name may no
+    /// longer lead to.
     pub(crate) fn opened(
         place: Arc<Mutex<crate::page_cache::Place>>,
         file: Arc<dyn FileHandle>,
+        namespace: u64,
     ) -> Self {
         Self {
             path: Vec::new(),
             place: Some(place),
             file: Some(file),
+            namespace: Some(namespace),
         }
     }
     /// The name as Linux's `d_path` gives it now: where its place is,
     /// marked once that name is removed (`d_unlinked`) or nothing links the
     /// file.
     pub(crate) fn get(&self) -> Vec<u8> {
+        let (path, unlinked) = self.now();
+        if unlinked {
+            [&path[..], b" (deleted)"].concat()
+        } else {
+            path
+        }
+    }
+    /// Where a path that follows the link to the program goes on, and the
+    /// number of the mount namespace that path is in: none once the name is
+    /// removed, or for a file no path names.
+    pub(crate) fn followed(&self) -> Option<(Vec<u8>, u64)> {
+        let (path, unlinked) = self.now();
+        Some((path, self.namespace.filter(|_| !unlinked)?))
+    }
+    /// The number of the mount namespace the program was opened in.
+    pub(crate) fn namespace(&self) -> Option<u64> {
+        self.namespace
+    }
+    /// The path its place has, and whether that name is removed or nothing
+    /// links the file.
+    fn now(&self) -> (Vec<u8>, bool) {
         let (path, removed) = match &self.place {
             Some(place) => crate::page_cache::Place::name(place),
             None => (self.path.clone(), false),
@@ -81,11 +114,7 @@ impl ProgramName {
                 .as_ref()
                 .and_then(|file| file.stat().ok())
                 .is_some_and(|stat| stat.links == 0);
-        if unlinked {
-            [&path[..], b" (deleted)"].concat()
-        } else {
-            path
-        }
+        (path, unlinked)
     }
     /// What the program's segments keep while they last, naming them as
     /// this does, with `keep` besides ([`paludarium_loader::Named`]).

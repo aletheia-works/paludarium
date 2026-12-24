@@ -527,6 +527,11 @@ still follow 7.0 and are moving to master
   `..` in the generated files such a bind mount shows is taken from the
   names as written, where Linux takes a `..` after a link in `/proc` (such
   as `/proc/self/cwd`) from its target.
+  By a path relative to a process's directory in `/proc`, `access` of
+  `cwd/.` and `cwd/..` is `ENOENT`, and so is every call that does not change
+  mounts for `cwd/NAME/..`; Linux finds them. `readlink` of a symbolic link
+  to such a link followed by `/` gives the target of the link in `/proc`,
+  where Linux gives `EINVAL`.
   `fchroot` of a removed directory's descriptor is `ENOENT`, where Linux
   makes it the root.
 - **The program of a removed file, in part**: being implemented is what
@@ -2181,6 +2186,9 @@ still follow 7.0 and are moving to master
   elsewhere, where Linux's holds the superblock itself (in progress). Not
   supported either is an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
   `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
+  `fspick` through a link of `/proc` into another mount namespace
+  (`/proc/PID/cwd`) is `EINVAL`, where Linux gives a context of that mount's
+  superblock; this is being implemented.
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
   the latest kernel alone ([The latest
   kernel](../design/quality#the-latest-kernel)). Unique mount IDs and

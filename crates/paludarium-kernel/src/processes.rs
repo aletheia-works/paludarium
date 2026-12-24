@@ -8182,7 +8182,9 @@ impl ExecOpens {
         }
         let name = match place {
             Some(place) => {
-                crate::program_name::ProgramName::opened(Arc::clone(place), Arc::clone(&file))
+                let namespace = c.files().mount_table().namespace_id();
+                let place = Arc::clone(place);
+                crate::program_name::ProgramName::opened(place, Arc::clone(&file), namespace)
             }
             None => {
                 let name = [&now[..], b" (deleted)"].concat();

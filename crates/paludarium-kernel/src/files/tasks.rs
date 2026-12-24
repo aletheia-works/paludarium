@@ -2030,6 +2030,12 @@ pub(super) fn comm(task: &Task) -> (std::sync::Arc<crate::threads::ThreadGroup>,
     (std::sync::Arc::clone(&task.view.group), task.pid, task.tid)
 }
 
+/// The program a task's `exe` link leads to: none once the process has
+/// ended.
+pub(super) fn program(task: &Task) -> Option<crate::program_name::ProgramName> {
+    task.holds().then(|| task.view.group.program())
+}
+
 /// Where `exe` or `cwd` leads: the program and the current directory, or
 /// ENOENT once the process has ended; `thread-self`, the thread's
 /// directory, relative to /proc as Linux's link reads; what a link of

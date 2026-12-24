@@ -297,8 +297,8 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
         return Err(Errno::EINVAL);
     }
     let empty = flags & FSPICK_EMPTY_PATH != 0;
-    let raw = crate::files::path(c, ptr)?;
     let follow = flags & FSPICK_SYMLINK_NOFOLLOW == 0;
+    let raw = crate::files::mounted_name(c, dfd, crate::files::string(c, ptr)?, follow)?;
     let found = match crate::files::mount_at(c, dfd, raw.clone(), follow, empty)? {
         Some(found) => found,
         None if crate::files::names_node_at(

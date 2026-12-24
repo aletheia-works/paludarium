@@ -1099,6 +1099,17 @@ void _start(void) {
   m[2]=(long)v3;m[3]=2;results[x++]=S(46,sv[0],m,0x40);results[x++]=S(47,sv[1],m,0x40);
   S(3,pf[0],0,0);S(3,pf[1],0,0);S(3,sv[0],0,0);S(3,sv[1],0,0);
  }
+ if(CASE==82){ /* O_TRUNC|O_APPEND by each access mode, of a file there and a new one, with neither, O_CREAT and O_EXCL too: the
+     open, its flags and the file's size; then two writes, the second from the start, and the size and the first byte. */
+  static const int make[3]={0,0100,0300};
+  for(int access=0;access<4;access++)for(int i=0;i<3;i++)for(int there=0;there<2;there++){
+   S(87,q,0,0);if(there){long o=S(2,q,0101,0600);S(1,o,"bytes",5);S(3,o,0,0);}
+   long d=S(2,q,access|make[i]|03000,0600);results[x]=d<0?d:S(72,d,3,0)&02003;
+   st[48]=99;S(4,q,st,0);results[x]=results[x]*100+st[48];x++;
+   long one=S(1,d,"ab",2),at=S(8,d,0,0),two=S(1,d,"c",1);S(3,d,0,0);
+   long o=S(2,q,0,0);buf[0]=0;long n=S(0,o,buf,16);S(3,o,0,0);
+   results[x++]=((one*100+at)*100+two)*100+n;results[x++]=buf[0];}
+ }
  S(3,fd,0,0);S(87,p,0,0);S(87,q,0,0);S(87,r,0,0);
  }
  S(1,1,results,x*8);if(CASE==3||CASE==9)S(1,1,buf,3);if(CASE==23||CASE==24||CASE==27||CASE==59)S(1,1,buf,2);if(CASE==5||CASE==15)S(1,1,buf,sizeof(p)-1);S(60,0,0,0);

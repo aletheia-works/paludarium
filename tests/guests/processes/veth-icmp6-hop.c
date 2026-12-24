@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -591,6 +592,15 @@ static void datagram(int s, const char *ip, size_t len, const char *label) {
     printf("%s: sent=%ld\n", label,
            result(sendto(s, payload, len, 0, (struct sockaddr *)&to, sizeof to)));
 }
+/* After a poll that an error ended, waits until the kernel is done with that
+   error. __udp6_lib_err queues it, which wakes the poll, and only then makes
+   it the pending error, so that SO_ERROR read at once on another CPU could
+   still be 0. Both are in one softirq, and MEMBARRIER_CMD_GLOBAL waits for the
+   softirqs that run to end (synchronize_rcu). */
+static void settle(void) {
+    long r = result(syscall(SYS_membarrier, 1, 0, 0));
+    if (r) printf("membarrier=%ld\n", r);
+}
 /* Polls `s` for up to 5 seconds, giving the whole seconds waited. */
 static void waited(int s, const char *label) {
     struct timespec t;
@@ -598,6 +608,7 @@ static void waited(int s, const char *label) {
     struct pollfd p = {s, POLLIN, 0};
     int polled = poll(&p, 1, 5000);
     printf("  %s: poll=%d revents=%#x after %lds\n", label, polled, p.revents, since(&t) / 1000);
+    settle();
 }
 static void pending_error(int s) {
     int e = 0;

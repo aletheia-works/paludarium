@@ -10133,6 +10133,142 @@ fn the_log_has_the_trace_of_the_refused_path_alone() {
     }
 }
 
+/// What a slot shows once nothing reads one of its halves: a number known to
+/// be 0 stays while its high half is read. The lines are master's.
+#[test]
+fn a_slot_shows_what_is_left_of_its_halves() {
+    let mut e = Env::new();
+    let rows: [(&str, Vec<Insn>, &str); 8] = [
+        (
+            "0, its high half read",
+            vec![
+                mov(6, 0),
+                i(0x7b, 10, 6, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -4, 0),
+                mov_reg(4, 3),
+                mov(0, 0),
+                exit(),
+            ],
+            "3: (15) if r0 == 0x1 goto pc+1 5: R10=fp0 fp-8=0",
+        ),
+        (
+            "5, its high half read",
+            vec![
+                mov(6, 5),
+                i(0x7b, 10, 6, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -4, 0),
+                mov_reg(4, 3),
+                mov(0, 0),
+                exit(),
+            ],
+            "3: (15) if r0 == 0x1 goto pc+1 5: R10=fp0 fp-8=mmmmpppp",
+        ),
+        (
+            "5, its low half read",
+            vec![
+                mov(6, 5),
+                i(0x7b, 10, 6, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -8, 0),
+                mov_reg(4, 3),
+                mov(0, 0),
+                exit(),
+            ],
+            "3: (15) if r0 == 0x1 goto pc+1 5: R10=fp0 fp-8=pppp5",
+        ),
+        (
+            "4 bytes of 0, the other half read",
+            vec![
+                i(0x62, 10, 0, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -4, 0),
+                mov_reg(4, 3),
+                mov(0, 0),
+                exit(),
+            ],
+            "2: (15) if r0 == 0x1 goto pc+1 4: R10=fp0 fp-8=????0",
+        ),
+        (
+            "4 bytes of 5, the other half read",
+            vec![
+                i(0x62, 10, 0, -8, 5),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -4, 0),
+                mov_reg(4, 3),
+                mov(0, 0),
+                exit(),
+            ],
+            "2: (15) if r0 == 0x1 goto pc+1 4: R10=fp0",
+        ),
+        (
+            "a number of 32 bits, its low half read",
+            vec![
+                call(7),
+                i(0xbc, 6, 0, 0, 0),
+                i(0x7b, 10, 6, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -8, 0),
+                mov_reg(4, 3),
+                mov(0, 0),
+                exit(),
+            ],
+            "4: (15) if r0 == 0x1 goto pc+1 6: R10=fp0 fp-8=ppppscalar(smin=0,smax=umax=0xffffffff,var_off=(0x0; 0xffffffff))",
+        ),
+        (
+            "0 with a byte written, its high half read",
+            vec![
+                i(0x7a, 10, 0, -8, 0),
+                i(0x72, 10, 0, -8, 5),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -4, 0),
+                mov_reg(4, 3),
+                mov(0, 0),
+                exit(),
+            ],
+            "3: (15) if r0 == 0x1 goto pc+1 5: R10=fp0 fp-8=mmmmpppp",
+        ),
+        (
+            "0, its high half gone through",
+            vec![
+                mov(6, 0),
+                i(0x7b, 10, 6, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -4, 0),
+                i(0x61, 0, 5, 0, 0),
+                exit(),
+            ],
+            "5: (61) r5 = *(u32 *)(r10 -4)         ; R5=0 R10=fp0 fp-8=0",
+        ),
+    ];
+    for (name, insns, line) in rows {
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        let got = e.load_with(&insns, &ProgAttr::logged(insns.len() as u32));
+        assert_eq!(got, -13, "{name}");
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        assert!(text.lines().any(|l| l == line), "{name}: {text}");
+    }
+}
+
 /// The trace decides nothing, whatever the ways do; the log's length is
 /// the longest the text was, ways that end where another was before them
 /// included; and what is written stays in the buffer, up to a page that

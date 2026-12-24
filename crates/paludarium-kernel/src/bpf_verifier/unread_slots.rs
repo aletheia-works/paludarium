@@ -6,8 +6,10 @@
 //! 2026-12-23, run on 7.4), not from its code: what an instruction reads
 //! or writes of a slot follows from the places its pointer may be at; a
 //! function called is asked about for the arguments it is called with; and
-//! a slot of a caller is read on after the return too. It is only asked
-//! once a program is refused, about the slots its explanation comes by.
+//! a slot of a caller is read on after the return too. The walk asks it
+//! about the slots that hold a number, for each half, and a refusal about
+//! those its explanation comes by. The halves of 512 bytes of a frame are
+//! looked at together, a bit for each, so a walk only looks up the bits.
 use super::unread::{self, Landings, atomic_target};
 use super::{FP, Insn, REGS, alu, atomic, class, constant, func, jmp, mode, size};
 use std::collections::HashMap;
@@ -285,22 +287,48 @@ fn width(insn: Insn) -> i64 {
 /// what its callers keep.
 type Call = (usize, u8, [At; 5], Vec<(Place, At)>);
 
-/// What a call of a function does with the slot asked about.
+/// The halves of the slots of a [`Block`], a bit for each from the highest
+/// down: the high half of a slot, then its low one.
+pub(super) type Halves = u128;
+
+/// How many halves a block has.
+const BLOCK: usize = Halves::BITS as usize;
+
+/// 512 bytes of a frame: which frame, and how many such are above it.
+pub(super) type Block = (u8, usize);
+
+/// The block of the 4 bytes at `at` of `frame`, and their bit.
+pub(super) fn half(frame: u8, at: i64) -> (Block, Halves) {
+    let half = (-at / 4 - 1) as usize;
+    ((frame, half / BLOCK), 1 << (half % BLOCK))
+}
+
+/// The bits from `from` on that are before `to`.
+fn between(from: i64, to: i64) -> Halves {
+    let below = |bit: i64| match u32::try_from(bit) {
+        Ok(bit) => Halves::checked_shl(1, bit).map_or(Halves::MAX, |bit| bit - 1),
+        Err(_) if bit < 0 => 0,
+        Err(_) => Halves::MAX,
+    };
+    below(to) & !below(from)
+}
+
+/// What a call of a function does with the block asked about.
 #[derive(Default)]
 struct Ran {
     start: usize,
-    /// Whether the slot is read from each instruction on, before it is
-    /// written and before the function returns.
-    read: Vec<bool>,
+    /// The halves read from each instruction on, before they are written
+    /// and before the function returns.
+    read: Vec<Halves>,
     /// The calls it makes, by where.
     calls: HashMap<usize, Call>,
 }
 
 impl Ran {
-    fn reads(&self, at: usize) -> bool {
-        at.checked_sub(self.start)
-            .and_then(|i| self.read.get(i))
-            .is_none_or(|&read| read)
+    fn reads(&self, at: usize) -> Halves {
+        let i = at.checked_sub(self.start);
+        let read = i.and_then(|i| self.read.get(i));
+        read.copied().unwrap_or(Halves::MAX)
     }
 }
 
@@ -312,17 +340,16 @@ pub(super) struct Program<'a> {
     /// most of all.
     map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
     /// The numbers known beforehand, which are the lengths a helper is given.
-    numbers: constant::Numbers,
+    numbers: Rc<constant::Numbers>,
     /// Where paths may meet.
     meets: &'a [bool],
     pub(super) effort: usize,
 }
 
-/// One slot of one frame asked about: `frame`, and its low end.
+/// One block of one frame asked about.
 struct Question<'p, 'a> {
     program: &'p mut Program<'a>,
-    frame: u8,
-    at: i64,
+    block: Block,
     /// Whether a load from a stack may give a pointer into one, as the
     /// program stores one somewhere.
     kept: bool,
@@ -339,30 +366,110 @@ pub(super) enum Turn {
     Back,
 }
 
-/// Where each call of a function reads the 4 bytes asked about, and what
-/// the main program does.
+/// Where each call of a function reads the block asked about, and what the
+/// main program does.
 #[derive(Clone)]
 pub(super) struct Read {
     ran: HashMap<Call, Rc<Ran>>,
     first: Rc<Ran>,
 }
 
-impl Read {
-    /// Whether a way on from `at` reads them, in the frame they are of or
-    /// one it called: the functions the path is in were called at `calls`.
-    pub(super) fn from(&self, frame: usize, calls: impl Iterator<Item = usize>, at: usize) -> bool {
-        let mut ran = &self.first;
-        for (f, call) in calls.enumerate() {
-            // Read after the return.
-            if f >= frame && ran.reads(call + 1) {
-                return true;
-            }
-            match ran.calls.get(&call).and_then(|call| self.ran.get(call)) {
-                Some(called) => ran = called,
-                None => return true,
-            }
+/// What a call the path is in does with a block.
+#[derive(Clone)]
+enum Here {
+    Runs(Rc<Ran>, Halves),
+    /// That is not known: all is taken as read.
+    Unknown,
+}
+
+impl Here {
+    fn reads(&self, insn: usize) -> Halves {
+        match self {
+            Here::Runs(ran, after) => ran.reads(insn) | after,
+            Here::Unknown => Halves::MAX,
         }
-        ran.reads(at)
+    }
+}
+
+/// How many times [`Reads`] may look for what a call does, which a program
+/// made of calls could else make grow with the path. Past it a block is
+/// taken as read.
+const FOUND: usize = 4_000_000;
+
+/// Where the slots asked about along a walk are read, kept so that an
+/// answer at an instruction costs next to nothing: a walk asks it wherever
+/// paths may meet.
+#[derive(Clone, Default)]
+pub(super) struct Reads {
+    asked: HashMap<Block, Option<Read>>,
+    /// Where the functions the path is in were called.
+    calls: Vec<usize>,
+    /// For no call, the first of `calls`, the first two and so on: what the
+    /// last of them does with each block asked about, and which halves are
+    /// read once it returned.
+    here: Vec<Vec<(Block, Here)>>,
+    found: usize,
+}
+
+impl Reads {
+    /// The path is in the functions called at `calls`.
+    pub(super) fn within(&mut self, calls: impl Iterator<Item = usize>) {
+        let mut depth = 0;
+        for call in calls {
+            if self.calls.get(depth) != Some(&call) {
+                self.calls.truncate(depth);
+                self.here.truncate(depth + 1);
+                self.calls.push(call);
+            }
+            depth += 1;
+        }
+        self.calls.truncate(depth);
+        self.here.resize_with(depth + 1, Vec::new);
+    }
+
+    /// The halves of `block` a way on from `insn` reads, in its frame or in
+    /// one it called. `ask` gives where they are read.
+    pub(super) fn read(
+        &mut self,
+        block: Block,
+        insn: usize,
+        ask: impl FnOnce() -> Option<Read>,
+    ) -> Halves {
+        let depth = self.calls.len();
+        if let Some((_, here)) = self.here[depth].iter().find(|(of, _)| *of == block) {
+            return here.reads(insn);
+        }
+        self.asked.entry(block).or_insert_with(ask);
+        self.find(depth, block).reads(insn)
+    }
+
+    /// What the last of the first `depth` calls does with `block`.
+    fn find(&mut self, depth: usize, block: Block) -> Here {
+        if let Some((_, here)) = self.here[depth].iter().find(|(of, _)| *of == block) {
+            return here.clone();
+        }
+        if self.found >= FOUND {
+            return Here::Unknown;
+        }
+        self.found += 1;
+        let before = depth.checked_sub(1);
+        let before = before.map(|before| (before, self.find(before, block)));
+        let here = match (before, &self.asked[&block]) {
+            (None, Some(read)) => Here::Runs(read.first.clone(), 0),
+            (Some((before, Here::Runs(ran, after))), Some(read)) => {
+                let call = self.calls[before];
+                let called = ran.calls.get(&call).and_then(|call| read.ran.get(call));
+                called.map_or(Here::Unknown, |called| {
+                    // Of a frame that is there, read after the return too.
+                    let there = before >= usize::from(block.0);
+                    let then = if there { ran.reads(call + 1) } else { 0 };
+                    Here::Runs(called.clone(), after | then)
+                })
+            }
+            _ => Here::Unknown,
+        };
+        self.here[depth].push((block, here.clone()));
+        here
     }
 }
 
@@ -372,6 +479,8 @@ pub(super) struct Along {
     /// Each frame's call, and where its caller goes on.
     frames: Vec<(Rc<Ran>, usize)>,
     frame: usize,
+    /// Its bit.
+    half: Halves,
     pub(super) at: usize,
     pub(super) forgotten: bool,
 }
@@ -383,22 +492,25 @@ impl<'a> Program<'a> {
         meets: &'a [bool],
         map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
     ) -> Program<'a> {
-        Program::with(insns, starts, meets, map_sizes, EFFORT)
+        let numbers = Rc::new(constant::Numbers::new(insns, starts));
+        Program::with(insns, starts, meets, map_sizes, numbers, EFFORT)
     }
 
-    /// The same, looking at `effort` instructions at most.
+    /// The same with its `numbers` known, looking at `effort` instructions
+    /// at most.
     pub(super) fn with(
         insns: &'a [Insn],
         starts: &'a [usize],
         meets: &'a [bool],
         map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
+        numbers: Rc<constant::Numbers>,
         effort: usize,
     ) -> Program<'a> {
         Program {
             insns,
             starts,
             map_sizes,
-            numbers: constant::Numbers::new(insns, starts),
+            numbers,
             meets,
             effort,
         }
@@ -413,24 +525,24 @@ impl<'a> Program<'a> {
     /// The path's start, for the slot of `frame` whose low end is at `at`;
     /// none if that takes too long.
     pub(super) fn along(&mut self, frame: u8, at: i64) -> Option<Along> {
-        let Read { ran, first } = self.read(frame, at)?;
+        let (block, half) = half(frame, at);
+        let Read { ran, first } = self.read(block)?;
         Some(Along {
             ran,
             frames: vec![(first, 0)],
             frame: usize::from(frame),
+            half,
             at: 0,
             forgotten: false,
         })
     }
 
-    /// Where the 4 bytes at `at` of `frame` are read; none if that takes too
-    /// long.
-    pub(super) fn read(&mut self, frame: u8, at: i64) -> Option<Read> {
+    /// Where `block` is read; none if that takes too long.
+    pub(super) fn read(&mut self, block: Block) -> Option<Read> {
         let main = (0, 0, [At::Elsewhere; 5], Vec::new());
         let mut question = Question {
             program: self,
-            frame,
-            at,
+            block,
             kept: false,
             keeps: false,
             ran: HashMap::new(),
@@ -456,7 +568,7 @@ impl<'a> Program<'a> {
             let mut read = false;
             let mut from = at;
             for (ran, back) in along.frames[along.frame..].iter().rev() {
-                read |= ran.reads(from);
+                read |= ran.reads(from) & along.half != 0;
                 from = *back;
             }
             along.forgotten |= !read;
@@ -499,33 +611,44 @@ impl Along {
 const LOOKED_AT: i64 = 512;
 
 impl Question<'_, '_> {
-    /// Whether `bytes` at `at` of a frame have some of the slot's low half,
-    /// and whether all of it.
-    fn covers(&self, frame: u8, at: i64, bytes: i64) -> (bool, bool) {
-        let its = frame == self.frame;
+    /// The halves that `bytes` at `at` of a frame have some of, and those
+    /// they have all of.
+    fn covers(&self, frame: u8, at: i64, bytes: i64) -> (Halves, Halves) {
+        if frame != self.block.0 {
+            return (0, 0);
+        }
+        // Counted from the frame's top down, and from the block's.
+        let (first, last) = (-(at + bytes), -at);
+        let down = |to: i64| to.div_euclid(4) - (self.block.1 * BLOCK) as i64;
+        let up = |to: i64| down(to + 3);
         (
-            its && at < self.at + 4 && at + bytes > self.at,
-            its && at <= self.at && at + bytes >= self.at + 4,
+            between(down(first), up(last)),
+            between(up(first), down(last)),
         )
     }
 
-    fn reads(&self, from: At, off: i64, bytes: i64) -> bool {
+    fn reads(&self, from: At, off: i64, bytes: i64) -> Halves {
         match from {
-            At::Frame(frame, places) | At::Perhaps(frame, places) => places
-                .iter()
-                .any(|&at| self.covers(frame, i64::from(at) + off, bytes).0),
-            At::Somewhere(frame) => frame == self.frame,
-            At::Anywhere => true,
-            _ => false,
+            At::Frame(frame, places) | At::Perhaps(frame, places) => {
+                let of = |&at: &i32| self.covers(frame, i64::from(at) + off, bytes).0;
+                places.iter().map(of).fold(0, |all, some| all | some)
+            }
+            At::Somewhere(frame) if frame == self.block.0 => Halves::MAX,
+            At::Anywhere => Halves::MAX,
+            _ => 0,
         }
     }
 
-    fn writes(&self, to: At, off: i64, bytes: i64) -> bool {
+    fn writes(&self, to: At, off: i64, bytes: i64) -> Halves {
         match to {
-            At::Frame(frame, places) => places
-                .iter()
-                .all(|&at| self.covers(frame, i64::from(at) + off, bytes).1),
-            _ => false,
+            At::Frame(frame, places) => {
+                let of = |&at: &i32| self.covers(frame, i64::from(at) + off, bytes).1;
+                places
+                    .iter()
+                    .map(of)
+                    .fold(Halves::MAX, |all, some| all & some)
+            }
+            _ => 0,
         }
     }
 
@@ -615,26 +738,25 @@ impl Question<'_, '_> {
         }
     }
 
-    /// Whether the instruction at `i` reads the slot's low half, and
-    /// whether it writes all of it. A function called writes nothing its
-    /// caller could tell.
-    fn uses(&mut self, i: usize, s: &[At; REGS], call: Option<Call>) -> Option<(bool, bool)> {
+    /// The halves the instruction at `i` reads some of, and those it writes
+    /// all of. A function called writes nothing its caller could tell.
+    fn uses(&mut self, i: usize, s: &[At; REGS], call: Option<Call>) -> Option<(Halves, Halves)> {
         let insn = self.program.insns[i];
         let bytes = width(insn);
         let (dst, src) = (s[usize::from(insn.dst)], s[usize::from(insn.src)]);
         let off = i64::from(insn.off);
         Some(match insn.class() {
-            class::LDX => (self.reads(src, off, bytes), false),
+            class::LDX => (self.reads(src, off, bytes), 0),
             class::STX if insn.mode() == mode::ATOMIC => match insn.imm {
-                atomic::LOAD_ACQ => (self.reads(src, off, bytes), false),
-                atomic::STORE_REL => (false, self.writes(dst, off, bytes)),
-                _ => (self.reads(dst, off, bytes), false),
+                atomic::LOAD_ACQ => (self.reads(src, off, bytes), 0),
+                atomic::STORE_REL => (0, self.writes(dst, off, bytes)),
+                _ => (self.reads(dst, off, bytes), 0),
             },
-            class::ST | class::STX => (false, self.writes(dst, off, bytes)),
+            class::ST | class::STX => (0, self.writes(dst, off, bytes)),
             class::JMP if insn.op() == jmp::CALL => match call {
                 Some(call) => {
                     let ran = self.run(call)?;
-                    (ran.reads(ran.start), false)
+                    (ran.reads(ran.start), 0)
                 }
                 None => {
                     let named = match s[1] {
@@ -646,10 +768,10 @@ impl Question<'_, '_> {
                     let read = match insn.imm {
                         func::MAP_LOOKUP_ELEM | func::MAP_DELETE_ELEM => self.reads(s[2], 0, key),
                         func::MAP_UPDATE_ELEM => {
-                            self.reads(s[2], 0, key) || self.reads(s[3], 0, value)
+                            self.reads(s[2], 0, key) | self.reads(s[3], 0, value)
                         }
                         func::MAP_PUSH_ELEM => self.reads(s[2], 0, value),
-                        _ => false,
+                        _ => 0,
                     };
                     let (to, bytes) = match insn.imm {
                         func::SKB_LOAD_BYTES | func::SKB_LOAD_BYTES_RELATIVE => {
@@ -666,7 +788,7 @@ impl Question<'_, '_> {
                     (read, self.writes(to, 0, bytes))
                 }
             },
-            _ => (false, false),
+            _ => (0, 0),
         })
     }
 
@@ -679,7 +801,7 @@ impl Question<'_, '_> {
         let start = (i as i64 + i64::from(insn.imm) + 1) as usize;
         let callee = self.program.starts.binary_search(&start).ok()?;
         let arguments = std::array::from_fn(|n| match held.regs[n + 1] {
-            // Alike to the slot.
+            // Alike to the block.
             at if at.in_a_stack() => at,
             _ => At::Elsewhere,
         });
@@ -688,7 +810,7 @@ impl Question<'_, '_> {
         Some((callee, frame + 1, arguments, kept.collect()))
     }
 
-    /// What `call` does with the slot; none if that takes too long. The
+    /// What `call` does with the block; none if that takes too long. The
     /// calls form no circle, which the checks of the structure refuse, and
     /// go no deeper than the frames.
     fn run(&mut self, call: Call) -> Option<Rc<Ran>> {
@@ -717,18 +839,25 @@ impl Question<'_, '_> {
         first[FP] = At::Frame(frame, [0; PLACES]);
         let first = Held { regs: first, kept };
         // What is held where a jump lands, until no way there tells more.
-        let mut lands: HashMap<usize, Held> = HashMap::new();
+        // `lands` has the number of each in `helds`, which are in the order
+        // they are come to, so that a long program's are near each other.
+        const NEVER: u32 = u32::MAX;
+        let mut lands = vec![NEVER; own.len()];
+        let mut helds: Vec<Held> = Vec::new();
         let mut work = vec![(0, first)];
         while let Some((mut i, mut s)) = work.pop() {
             while i < own.len() {
                 if i == 0 || !landings.at(i).is_empty() {
-                    let known = lands.get(&i);
-                    let joined = known.map_or_else(|| s.clone(), |known| known.or(&s));
-                    if known == Some(&joined) {
-                        break;
+                    if let Some(known) = helds.get_mut(lands[i] as usize) {
+                        s = known.or(&s);
+                        if *known == s {
+                            break;
+                        }
+                        *known = s.clone();
+                    } else {
+                        lands[i] = helds.len() as u32;
+                        helds.push(s.clone());
                     }
-                    lands.insert(i, joined.clone());
-                    s = joined;
                 }
                 if !self.program.spend(1 + s.kept.len()) {
                     return None;
@@ -748,10 +877,10 @@ impl Question<'_, '_> {
             }
         }
         let mut calls = HashMap::new();
-        let mut uses = vec![(false, false); own.len()];
+        let mut uses = vec![(0, 0); own.len()];
         let mut s = None;
         for i in 0..own.len() {
-            if let Some(known) = lands.get(&i) {
+            if let Some(known) = helds.get(lands[i] as usize) {
                 s = Some(known.clone());
             }
             // No path comes here otherwise.
@@ -771,12 +900,54 @@ impl Question<'_, '_> {
                 s = None;
             }
         }
-        let (read, _) = unread::solve(own, &landings, None, false, |read: &[bool], i| {
+        let (read, looked) = unread::solve(own, &landings, None, 0, |read: &[Halves], i| {
             let (reads, writes) = uses[i];
-            reads || !writes && unread::after(own, read, i)
+            reads | unread::after(own, read, i) & !writes
         });
+        // More than once each only where jumps go back.
+        if !self.program.spend(looked - own.len()) {
+            return None;
+        }
         let ran = Rc::new(Ran { start, read, calls });
         self.ran.insert(call, ran.clone());
         Some(ran)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_cover_the_halves_they_have_some_or_all_of() {
+        let map_sizes = |_| MapSizes { key: 0, value: 0 };
+        for block in [0, 1] {
+            let mut program = Program::new(&[], &[], &[], &map_sizes);
+            let question = Question {
+                program: &mut program,
+                block: (1, block),
+                kept: false,
+                keeps: false,
+                ran: HashMap::new(),
+            };
+            for at in -1040..8 {
+                for bytes in [0, 1, 2, 4, 5, 8, 13, 600] {
+                    let (some, all) = question.covers(1, at, bytes);
+                    for i in 0..BLOCK {
+                        let low = -4 * (block * BLOCK + i + 1) as i64;
+                        assert_eq!(half(1, low), ((1, block), 1 << i));
+                        let has = |halves: Halves| halves >> i & 1 != 0;
+                        let some_of = at < low + 4 && at + bytes > low;
+                        let all_of = at <= low && at + bytes >= low + 4;
+                        assert_eq!(
+                            (has(some), has(all)),
+                            (some_of, all_of),
+                            "{at} {bytes} {low}"
+                        );
+                    }
+                    assert_eq!(question.covers(0, at, bytes), (0, 0));
+                }
+            }
+        }
     }
 }

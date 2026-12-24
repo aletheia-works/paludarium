@@ -1211,10 +1211,16 @@ still follow 7.0 and are moving to master
   master (7.0 makes one). A narrower spill or fill is a copy, as in
   Linux, when the value fits in it (a 4-byte fill of a 4-byte spill
   makes one if the spill was none), and otherwise none. A copy nothing
-  reads any more is not among the five, as in master; for the slots of the
-  stack, at most 32 million instructions are looked at to tell, and past
-  that, which only a very long program may reach, a slot stays among them,
-  so a program master takes may be refused. A sign-extending fill is a copy only when the sign bit is clear, as in
+  reads any more is not among the five, as in master. Where ways may meet,
+  a slot whose low 4 bytes nothing on from there reads has forgotten its
+  number, unless that is known to be 0, and one of which only the high 4
+  are not read holds it as a spill of 4 bytes, as in master: so a key that
+  is only the low half of a number spilled whole is known from there on.
+  At most 32 million instructions are looked at to tell, and what a call
+  does at most 4 million times; past that, which only a very long program
+  or path may reach, a slot keeps what it holds, so a program may be
+  refused that master takes, or taken that it refuses. A sign-extending
+  fill is a copy only when the sign bit is clear, as in
   master (7.0 makes one whenever the value fits). It also prunes no
   states: a path that reaches a state another was in is not walked
   again, but its instructions are counted all the same, so a program
@@ -1222,12 +1228,7 @@ still follow 7.0 and are moving to master
   may be null until a 64-bit `BPF_JEQ` or `BPF_JNE` with 0, the
   immediate or a register known to be 0, or with a value's or a map's
   pointer it equals, tells, or an array's key is one the stack holds
-  ([System calls](./features#system-calls)), as in master. One thing is
-  being added: master forgets, where nothing on from there reads them, the
-  low 4 bytes of a slot with all it held, and the high 4 alone. So of a
-  number spilled whole it does not know a key that is only the slot's high
-  4 bytes, which is taken here, and knows one that is only its low 4 bytes,
-  which is refused here. Linux 7.0
+  ([System calls](./features#system-calls)), as in master. Linux 7.0
   learns nothing from a register known to be 0, and learns that the
   result is not null from equality with the stack's or the context's
   pointer too, so unit tests and `bpf_prog_null_checks` check it. A read of the
@@ -1347,8 +1348,9 @@ still follow 7.0 and are moving to master
   ("spilled: stack slot") and from there to the register it came from; so
   is a write that broke it, and a store at an offset not known that may
   have. A slot's value is forgotten as a register's is, by whether its
-  low 4 bytes are read. This is worked out only once a program is
-  refused, from at most 32 million instructions looked at: past that, and
+  low 4 bytes are read, or any of it if it is known to be 0. For the
+  explanation this is worked out only once a program is refused, from at
+  most 32 million instructions looked at: past that, and
   on a path with more events than are kept (below), the value before a
   write may be one that master has forgotten.
   Before the walk, master writes each conditional jump whose way the

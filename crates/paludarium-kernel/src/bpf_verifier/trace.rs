@@ -8,7 +8,7 @@
 //! left out from where paths may meet ([`super::unread`]).
 use super::history::Touched;
 use super::unread::{self, Landings, Mask, atomic_target};
-use super::unread_slots::{Program, Read};
+use super::unread_slots::{self, Program, Reads};
 use super::{
     Add, Caller, FP, INNER, Insn, Kept, Link, MapShape, Ptr, REGS, Reg, Scalar, Slot, Stack, State,
     UNUM_MAX_DECIMAL, alu, class, jmp, known_value, mode, moved_by, shape_of, slot_byte,
@@ -108,7 +108,7 @@ pub(super) struct Trace<'a> {
     forgotten: Vec<Mask>,
     /// Where something is.
     meets: Vec<bool>,
-    halves: HashMap<(u8, i64), Option<Read>>,
+    halves: Reads,
     /// The jumps gone through on every way, calls and exits too.
     jumps: u32,
     /// How many instructions and jumps there were where master last kept
@@ -186,7 +186,7 @@ impl<'a> Trace<'a> {
             program,
             forgotten,
             meets,
-            halves: HashMap::new(),
+            halves: Reads::default(),
             jumps: 0,
             kept: (0, 0),
         }
@@ -224,20 +224,26 @@ impl<'a> Trace<'a> {
         shown.frames.resize_with(depth + 1, Frame::default);
         shown.frames[depth].hidden |= self.forgotten[at];
         if self.meets[at] {
+            let calls = state.callers.iter().map(|caller| caller.ret - 1);
+            self.halves.within(calls);
             for (f, frame) in shown.frames.iter_mut().enumerate() {
                 for (index, kinds) in frame.slots.iter_mut().enumerate() {
                     if kinds.iter().all(|&k| k == NEVER) {
                         continue;
                     }
-                    for high in [false, true] {
-                        let half = if high { 0..4 } else { 4..8 };
-                        if kinds[half.clone()].iter().all(|&k| k == UNREAD) {
-                            continue;
-                        }
-                        let low = -8 * (index as i64 + 1) + if high { 4 } else { 0 };
-                        if !self.read(state, f as u8, low) {
-                            kinds[half].fill(UNREAD);
-                        }
+                    let low = -8 * (index as i64 + 1);
+                    let mut read = |high: bool| {
+                        let gone = kinds[half(high)].iter().all(|&k| k == UNREAD);
+                        !gone && self.read(state, f as u8, low + if high { 4 } else { 0 })
+                    };
+                    let (low_read, high_read) = (read(false), read(true));
+                    // A number known to be 0 stays while any of it is read.
+                    let zero = high_read && stack_of(state, f as u8).slot(low).holds_zero();
+                    if !low_read && !zero {
+                        kinds[half(false)].fill(UNREAD);
+                    }
+                    if !high_read {
+                        kinds[half(true)].fill(UNREAD);
                     }
                 }
             }
@@ -297,15 +303,9 @@ impl<'a> Trace<'a> {
 
     /// Whether some way on reads of the 4 bytes at `low` of a frame.
     fn read(&mut self, state: &State, frame: u8, low: i64) -> bool {
-        let read = match self.halves.entry((frame, low)) {
-            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
-            std::collections::hash_map::Entry::Vacant(new) => {
-                new.insert(self.program.read(frame, low))
-            }
-        };
-        let calls = state.callers.iter().map(|caller| caller.ret - 1);
-        read.as_ref()
-            .is_none_or(|read| read.from(usize::from(frame), calls, state.insn))
+        let (block, half) = unread_slots::half(frame, low);
+        let ask = || self.program.read(block);
+        self.halves.read(block, state.insn, ask) & half != 0
     }
 
     /// The instruction did its work, and the path goes on in its frame:
@@ -491,6 +491,11 @@ impl<'a> Trace<'a> {
         self.written.sink.back_to(mark.at);
         self.written.end = mark;
     }
+}
+
+/// The kinds of a slot's high 4 bytes, or of its low ones.
+fn half(high: bool) -> std::ops::Range<usize> {
+    if high { 0..4 } else { 4..8 }
 }
 
 fn stack_of(state: &State, frame: u8) -> &Stack {

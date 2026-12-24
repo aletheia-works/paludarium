@@ -4918,6 +4918,14 @@ static int case_trace(void) {
             if (!log[n]) log[n] = '@';
         say("  %.*s", (int)mapped, log);
     }
+    TRACE("0, its high half read", MOV(6, 0), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), MOV_REG(4, 3), MOV(0, 0), EXIT());
+    TRACE("5, its high half read", MOV(6, 5), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), MOV_REG(4, 3), MOV(0, 0), EXIT());
+    TRACE("5, its low half read", MOV(6, 5), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -8), MOV_REG(4, 3), MOV(0, 0), EXIT());
+    TRACE("4 bytes of 0, the other half read", I(0x62, 10, 0, -8, 0), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), MOV_REG(4, 3), MOV(0, 0), EXIT());
+    TRACE("4 bytes of 5, the other half read", I(0x62, 10, 0, -8, 5), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), MOV_REG(4, 3), MOV(0, 0), EXIT());
+    TRACE("a number of 32 bits, its low half read", CALL(7), I(0xbc, 6, 0, 0, 0), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -8), MOV_REG(4, 3), MOV(0, 0), EXIT());
+    TRACE("0 with a byte written, its high half read", ST_DW(10, -8, 0), I(0x72, 10, 0, -8, 5), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), MOV_REG(4, 3), MOV(0, 0), EXIT());
+    TRACE("0, its high half gone through", MOV(6, 0), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), LDX_W(0, 5, 0), EXIT());
     return 0;
 }
 #undef FN
@@ -6975,6 +6983,20 @@ static int case_copies(void) {
     LOAD_MAPS("wider map named, the map given to a function, the fifth read after", LD_MAP(4, wide), CALL(7), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6), MOV_REG(8, 6), MOV_REG(9, 6), I(0x63, 10, 6, -8, 0), I(0x63, 10, 6, -16, 0), I(0x55, 6, 0, 6, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -16), I(0x85, 0, 1, 0, 6), LDX_W(3, 10, -8), MOV_REG(3, 7), MOV_REG(3, 8), MOV_REG(3, 9), MOV(0, 0), EXIT(), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
     LOAD_MAPS("a key in the slot of a sixth, the map from a slot a function put it in", CALL(7), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6), MOV_REG(8, 6), MOV_REG(9, 6), I(0x63, 10, 6, -8, 0), I(0x63, 10, 6, -16, 0), I(0x55, 6, 0, 10, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -24), I(0x85, 0, 1, 0, 10), LDX_DW(1, 10, -24), MOV_REG(2, 10), ADD(2, -16), CALL(1), LDX_W(0, 0, 0), MOV_REG(3, 7), MOV_REG(3, 8), MOV_REG(3, 9), MOV(0, 0), EXIT(), STX_DW(2, 1, 0), MOV(0, 0), EXIT());
     LOAD_MAPS("a key in the slot of a sixth, the fifth's a wider key, of a map a function's function put in a slot", CALL(7), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6), MOV_REG(8, 6), MOV_REG(9, 6), ST_DW(10, -8, 0), ST_DW(10, -16, 0), LD_MAP(1, array), STX_DW(10, 1, -24), I(0x63, 10, 6, -8, 0), I(0x63, 10, 6, -16, 0), I(0x55, 6, 0, 13, 0), MOV_REG(1, 10), ADD(1, -24), I(0x85, 0, 1, 0, 15), LDX_DW(1, 10, -24), MOV_REG(2, 10), ADD(2, -16), CALL(1), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -16), CALL(1), LDX_W(0, 0, 0), MOV_REG(3, 7), MOV_REG(3, 8), MOV_REG(3, 9), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), LD_MAP(2, wide), STX_DW(1, 2, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("all of a 0, a key in its low half", MOV(6, 0), STX_DW(10, 6, -8), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("the same, once ways meet", MOV(6, 0), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("the same of an immediate", ST_DW(10, -8, 0), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("all of a 0, a key in its high half, once ways meet", MOV(6, 0), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -4), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("all of 1 << 32, a key in its low half, once ways meet", MOV(6, 1), I(0x67, 6, 0, 0, 32), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("all of a number told to be 0, a key in its low half", CALL(7), I(0xbc, 6, 0, 0, 0), STX_DW(10, 6, -8), I(0x55, 6, 0, 6, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("the same, a key in its high half", CALL(7), I(0xbc, 6, 0, 0, 0), STX_DW(10, 6, -8), I(0x55, 6, 0, 6, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -4), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("the same, its high half read", CALL(7), I(0xbc, 6, 0, 0, 0), STX_DW(10, 6, -8), I(0x55, 6, 0, 3, 0), LDX_W(1, 10, -4), JEQ(1, 0, 1), MOV_REG(3, 9), MOV(0, 0), EXIT());
+    LOAD_MAPS("all of a number of 64 bits told to be 0, a key in its low half", CALL(5), MOV_REG(6, 0), STX_DW(10, 6, -8), I(0x55, 6, 0, 6, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("the same, its high half read", CALL(5), MOV_REG(6, 0), STX_DW(10, 6, -8), I(0x55, 6, 0, 3, 0), LDX_W(1, 10, -4), JEQ(1, 0, 1), MOV_REG(3, 9), MOV(0, 0), EXIT());
+    LOAD_MAPS("the high half of a pointer read, once ways meet", STX_DW(10, 10, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(3, 10, -4), MOV(0, 0), EXIT());
+    LOAD_MAPS("a key in a caller's low half, where ways meet", MOV(6, 0), STX_DW(10, 6, -8), MOV_REG(1, 10), ADD(1, -8), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), MOV_REG(6, 1), CALL(7), JEQ(0, 1, 1), MOV(3, 1), MOV_REG(2, 6), LD_MAP(1, array), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("the same, its high half read after the return", MOV(6, 0), STX_DW(10, 6, -8), MOV_REG(1, 10), ADD(1, -8), I(0x85, 0, 1, 0, 3), LDX_W(3, 10, -4), MOV(0, 0), EXIT(), MOV_REG(6, 1), CALL(7), JEQ(0, 1, 1), MOV(3, 1), MOV_REG(2, 6), LD_MAP(1, array), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    LOAD_MAPS("a number of 64 bits, its low half read back", CALL(5), MOV_REG(6, 0), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(1, 10, -8), I(0x55, 1, 0, 2, 0), JEQ(6, 0, 1), MOV_REG(3, 9), MOV(0, 0), EXIT());
     return 0;
 }
 

@@ -424,7 +424,8 @@ impl NativeFs {
     #[cfg(unix)]
     fn open_for_neither(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         const O_RDWR: u32 = 2;
-        let to_read = f & !(3 | 64 | 128 | 512);
+        // Without O_APPEND, which would open it for writing (`append`).
+        let to_read = f & !(3 | 64 | 128 | 512 | 1024);
         let asked = match self.open_file(p, f & !3 | O_RDWR, m) {
             // A program that runs refuses writers alone.
             Err(ETXTBSY) if f & 512 == 0 => None,
@@ -434,7 +435,8 @@ impl NativeFs {
             (Ok(file), None) => file,
             (Err(e), None) => return Err(e),
             (Ok(file), Some(asked)) if file.same_as(&asked)? => file,
-            // Its mode does not let this process read it, or its name went.
+            // Its mode does not let this process read it, or its name went:
+            // the guest has its file, which the host cannot run meanwhile.
             (_, Some(asked)) => asked,
         };
         *kept.flags.lock().unwrap_or_else(PoisonError::into_inner) = f;
@@ -695,12 +697,20 @@ impl FileHandle for NativeFile {
         };
         // O_TRUNC empties the file even for a read-only open, which then
         // stays read-only: the truncation goes through a handle of its own.
-        // So does the question whether mode 3 may write it.
+        // So does the question whether mode 3 may read and write it, asked
+        // with O_APPEND, without which no append-only file opens to write.
         let neither = flags & 3 == 3;
+        let append = if flags & 1024 != 0 {
+            rustix::fs::OFlags::APPEND.bits() as i32
+        } else {
+            0
+        };
         if neither || flags & 512 != 0 && flags & 3 == 0 {
             let asked = std::fs::OpenOptions::new()
+                .read(neither)
                 .write(true)
                 .truncate(flags & 512 != 0)
+                .custom_flags(append)
                 .open(&link)
                 .map_err(err);
             match asked {
@@ -715,11 +725,7 @@ impl FileHandle for NativeFile {
             .read(flags & 3 != 1)
             .write(writes)
             .truncate(flags & 512 != 0 && writes)
-            .custom_flags(if flags & 1024 != 0 {
-                rustix::fs::OFlags::APPEND.bits() as i32
-            } else {
-                0
-            })
+            .custom_flags(append)
             .open(link)
             .map_err(err)?;
         if flags & 65536 != 0 && !file.metadata().map_err(err)?.is_dir() {
@@ -1094,11 +1100,11 @@ impl HostFs for NativeFs {
                 .map_err(|e| err(e.into()))?
         };
         // Mode 3 does neither, so it holds the file only to read, as
-        // `open_for_neither` does.
+        // `open_for_neither` does, if the host's umask lets it be read.
         #[cfg(target_os = "linux")]
         let file = if flags & 3 == 3 {
             use std::os::fd::AsRawFd;
-            std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(err)?
+            std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap_or(file)
         } else {
             file
         };
@@ -1805,6 +1811,7 @@ mod files_tests {
         };
         let plain = fs.open(b"f", 3, 0).unwrap();
         to_read(&plain, "plain");
+        to_read(&fs.open(b"f", 3 | 1024, 0).unwrap(), "appending");
         to_read(&fs.open(b"new", 3 | 64 | 128, 0o600).unwrap(), "new");
         assert!(root.join("new").exists());
         assert_eq!(
@@ -1814,6 +1821,15 @@ mod files_tests {
         #[cfg(target_os = "linux")]
         {
             to_read(&plain.reopen(3).unwrap(), "again");
+            to_read(&plain.reopen(3 | 1024).unwrap(), "again, appending");
+            // One this process may only write is refused before it is emptied.
+            std::fs::write(root.join("w"), b"bytes").unwrap();
+            let held = fs.open(b"w", 1, 0).unwrap();
+            std::fs::set_permissions(root.join("w"), PermissionsExt::from_mode(0o200)).unwrap();
+            let readable = std::fs::File::open(root.join("w")).is_ok();
+            assert_eq!(held.reopen(3 | 512).is_ok(), readable);
+            let len = std::fs::metadata(root.join("w")).unwrap().len();
+            assert_eq!(len, if readable { 0 } else { 5 });
             to_read(&fs.tmpfile(b"dir", TMPFILE | 3, 0o600).unwrap(), "unnamed");
         }
         let _ = TMPFILE;

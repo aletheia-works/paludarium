@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #ifndef SCM_TS_OPT_ID
@@ -265,8 +266,14 @@ int main(int argc, char **argv) {
     /* An empty receive buffer takes one datagram of any size; its sender's
        own stamp, which goes there first, leaves it no longer empty. */
     printf("IPv4, to itself, past SO_RCVBUF\n");
-    s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    s = socket(AF_INET, SOCK_DGRAM, 0);
     bind_lo(s, AF_INET, 9006);
+    /* Each read waits for what comes: the large one, or, where that is
+       dropped, the small one another socket sends after it. */
+    int other = socket(AF_INET, SOCK_DGRAM, 0);
+    bind_lo(other, AF_INET, 9007);
+    struct timeval most = {.tv_sec = 10};
+    printf("  SO_RCVTIMEO=%ld\n", result(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof most)));
     printf("  SO_RCVBUF=%ld\n", result(setsockopt(s, SOL_SOCKET, SO_RCVBUF, &one, sizeof one)));
     static char large[8000];
     struct sockaddr_in self = {.sin_family = AF_INET, .sin_port = htons(9006)};
@@ -276,9 +283,11 @@ int main(int argc, char **argv) {
             stamping(s, SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_OPT_TSONLY, "flags");
         printf("  sent=%ld\n",
                result(sendto(s, large, sizeof large, 0, (struct sockaddr *)&self, sizeof self)));
+        if (stamped) printf("  the other's sent=%ld\n", send_lo(other, AF_INET, 9006, 4, NULL, 0));
         printf("  received=%ld\n", result(recv(s, large, sizeof large, 0)));
     }
     read_error(s, AF_INET, 256, "stamp");
+    close(other);
     close(s);
 
     printf("IPv4, per message, TSONLY\n");

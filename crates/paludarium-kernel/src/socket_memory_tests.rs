@@ -162,15 +162,24 @@ fn a_segment_the_memory_limit_refuses_leaves_the_ones_before_it_heard_of() {
     assert_eq!(first.readiness().unwrap().0 & 1, 1);
 }
 
+/// A stamp that is dropped signals nobody (`O_ASYNC`), nor does one that a
+/// UDP datagram leaves no room for.
 #[test]
 fn a_transmit_stamp_the_memory_limit_drops_signals_nobody() {
-    for (max, signalled) in [(PLENTY, true), (500, false)] {
+    let (mut f, meter) = limited(&[], PLENTY);
+    let (from, _to) = connected(&mut f, Kind::Udp);
+    assert_eq!(send(&mut f, from, 1000), 1000);
+    let one = meter.used();
+    for (kind, max, signalled) in [
+        (Kind::Tcp, PLENTY, true),
+        (Kind::Tcp, 500, false),
+        (Kind::Udp, PLENTY, true),
+        (Kind::Udp, 2 * one, true),
+        (Kind::Udp, one, false),
+    ] {
         let (mut f, _) = limited(&[], max);
-        let (from, _to) = connected(&mut f, Kind::Tcp);
-        f.mem
-            .write(GuestAddr(DATA + 0x80), &0x12u32.to_le_bytes())
-            .unwrap();
-        assert_eq!(f.ret(54, [from, 1, 37, DATA + 0x80, 4, 0]), 0);
+        let (from, _to) = connected(&mut f, kind);
+        set(&mut f, from, SO_TIMESTAMPING, 0x12);
         // SIGIO, blocked, is seen pending.
         const SIGIO: u64 = 1 << 28;
         f.mem.write_u64(GuestAddr(DATA + 0x88), SIGIO).unwrap();
@@ -181,7 +190,7 @@ fn a_transmit_stamp_the_memory_limit_drops_signals_nobody() {
         assert_eq!(send(&mut f, from, 1000), 1000);
         assert_eq!(f.ret(127, [DATA + 0x90, 8, 0, 0, 0, 0]), 0);
         let pending = f.mem.read_u64(GuestAddr(DATA + 0x90)).unwrap();
-        assert_eq!(pending & SIGIO != 0, signalled, "{max}");
+        assert_eq!(pending & SIGIO != 0, signalled, "{kind:?} {max}");
     }
 }
 

@@ -2426,8 +2426,8 @@ struct Walk {
     /// read, and keeps what it holds.
     slot_reads: unread_slots::Reads,
     slot_effort: usize,
-    /// The numbers known beforehand, once a slot is asked about.
-    numbers: Option<Rc<constant::Numbers>>,
+    /// What is known of the program, once a slot is asked about.
+    known: Option<unread_slots::Known>,
     /// Where paths may meet ([`unread::meets`]).
     meets: Vec<bool>,
 }
@@ -2442,6 +2442,8 @@ impl Walk {
     // Apart from the walk's loop, whose every step it would slow.
     #[inline(never)]
     fn forget_slots(&mut self, insns: &[Insn], s: &mut State) {
+        /// How many slots a block has.
+        const SLOTS: usize = unread_slots::BLOCK / 2;
         let (at, last) = (s.insn, s.frame());
         let (starts, meets) = (&self.starts, &self.meets);
         let (loads, maps) = (&self.loads, &self.maps);
@@ -2450,57 +2452,60 @@ impl Walk {
         self.slot_reads.within(calls);
         for frame in 0..=last {
             let stack = s.stack_of(frame).0;
-            // The halves read of the slots of this block.
-            let mut known = None;
-            for index in 0..stack.0.len() {
-                if !stack.0[index].holds_a_number() {
-                    continue;
-                }
-                let low = -8 * (index as i64 + 1);
-                let (block, low_half) = unread_slots::half(frame, low);
-                let read = match known {
-                    Some((of, read)) if of == block => read,
-                    _ => {
+            for (n, first) in (0..stack.0.len()).step_by(SLOTS).enumerate() {
+                let slots = &stack.0[first..stack.0.len().min(first + SLOTS)];
+                let block = (frame, n);
+                let read = match self.slot_reads.known(block, at) {
+                    Some(read) => read,
+                    None if !slots.iter().any(Slot::holds_a_number) => continue,
+                    None => {
                         let ask = || {
-                            let numbers = self.numbers.get_or_insert_with(|| {
-                                Rc::new(constant::Numbers::new(insns, starts))
-                            });
+                            let known = self.known.take();
+                            let known =
+                                known.unwrap_or_else(|| unread_slots::Known::new(insns, starts));
                             let mut program = unread_slots::Program::with(
                                 insns,
                                 starts,
                                 meets,
                                 &map_sizes,
-                                numbers.clone(),
+                                known,
                                 self.slot_effort,
                             );
                             let read = program.read(block);
                             self.slot_effort = program.effort;
+                            self.known = Some(program.known);
                             read
                         };
-                        let read = self.slot_reads.read(block, at, ask);
-                        known = Some((block, read));
-                        read
+                        self.slot_reads.read(block, at, ask)
                     }
                 };
-                let (low_read, high_read) = (read & low_half != 0, read & low_half >> 1 != 0);
-                if low_read && high_read {
-                    continue;
+                // Of each slot some of which is not read, two bits: its
+                // high half's, then its low one's.
+                let mut unread = !read;
+                while unread != 0 {
+                    let nth = unread.trailing_zeros() as usize / 2;
+                    let halves = unread >> (2 * nth) & 3;
+                    unread &= !(3 << (2 * nth));
+                    let Some(&slot) = stack.0.get(first + nth) else {
+                        break;
+                    };
+                    let (low_read, high_read) = (halves & 2 == 0, halves & 1 == 0);
+                    let left = match slot {
+                        _ if !slot.holds_a_number() => continue,
+                        _ if !low_read && !(high_read && slot.holds_zero()) => {
+                            Slot::Bytes(slot.zeros() & !spill_bytes(4))
+                        }
+                        // Its copies' link goes with it.
+                        Slot::Spill(Reg::Scalar(value, link)) if !high_read => Slot::Narrow {
+                            value,
+                            size: 4,
+                            zeros: 0,
+                            link,
+                        },
+                        _ => continue,
+                    };
+                    *stack.slot_mut(-8 * ((first + nth) as i64 + 1)) = left;
                 }
-                let slot = stack.0[index];
-                let left = match slot {
-                    _ if !low_read && !(high_read && slot.holds_zero()) => {
-                        Slot::Bytes(slot.zeros() & !spill_bytes(4))
-                    }
-                    // Its copies' link goes with it.
-                    Slot::Spill(Reg::Scalar(value, link)) if !high_read => Slot::Narrow {
-                        value,
-                        size: 4,
-                        zeros: 0,
-                        link,
-                    },
-                    _ => continue,
-                };
-                *stack.slot_mut(low) = left;
             }
         }
     }

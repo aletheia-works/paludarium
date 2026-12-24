@@ -292,7 +292,7 @@ type Call = (usize, u8, [At; 5], Vec<(Place, At)>);
 pub(super) type Halves = u128;
 
 /// How many halves a block has.
-const BLOCK: usize = Halves::BITS as usize;
+pub(super) const BLOCK: usize = Halves::BITS as usize;
 
 /// 512 bytes of a frame: which frame, and how many such are above it.
 pub(super) type Block = (u8, usize);
@@ -313,20 +313,65 @@ fn between(from: i64, to: i64) -> Halves {
     below(to) & !below(from)
 }
 
-/// What a call of a function does with the block asked about.
-#[derive(Default)]
-struct Ran {
+/// Bytes an instruction reads or writes: from where on, how far from
+/// there, and how many.
+type Access = (At, i64, i64);
+
+/// What an instruction does with the stacks.
+struct Uses {
+    reads: [Access; 2],
+    writes: Access,
+    call: Option<Call>,
+}
+
+/// What a call of a function does with the stacks, whichever block is asked
+/// about.
+struct Does {
     start: usize,
+    landings: Landings,
+    /// For each instruction the number of its [`Uses`], or [`NEVER`].
+    which: Vec<u32>,
+    uses: Vec<Uses>,
+    /// The calls it makes, by where.
+    calls: HashMap<usize, Call>,
+    /// Whether it stores a pointer into a stack.
+    keeps: bool,
+}
+
+/// The number of none.
+const NEVER: u32 = u32::MAX;
+
+/// What is known of a program whichever block is asked about, so that it
+/// is found once.
+#[derive(Clone)]
+pub(super) struct Known {
+    /// The numbers known beforehand, which are the lengths a helper is given.
+    numbers: Rc<constant::Numbers>,
+    /// What each call does, by whether a load from a stack may give a
+    /// pointer into one.
+    does: HashMap<(Call, bool), Rc<Does>>,
+}
+
+impl Known {
+    pub(super) fn new(insns: &[Insn], starts: &[usize]) -> Known {
+        Known {
+            numbers: Rc::new(constant::Numbers::new(insns, starts)),
+            does: HashMap::new(),
+        }
+    }
+}
+
+/// What a call of a function does with the block asked about.
+struct Ran {
+    does: Rc<Does>,
     /// The halves read from each instruction on, before they are written
     /// and before the function returns.
     read: Vec<Halves>,
-    /// The calls it makes, by where.
-    calls: HashMap<usize, Call>,
 }
 
 impl Ran {
     fn reads(&self, at: usize) -> Halves {
-        let i = at.checked_sub(self.start);
+        let i = at.checked_sub(self.does.start);
         let read = i.and_then(|i| self.read.get(i));
         read.copied().unwrap_or(Halves::MAX)
     }
@@ -339,8 +384,7 @@ pub(super) struct Program<'a> {
     /// Those of the map the BPF_LD_IMM64 at an instruction names, or the
     /// most of all.
     map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
-    /// The numbers known beforehand, which are the lengths a helper is given.
-    numbers: Rc<constant::Numbers>,
+    pub(super) known: Known,
     /// Where paths may meet.
     meets: &'a [bool],
     pub(super) effort: usize,
@@ -427,6 +471,13 @@ impl Reads {
         self.here.resize_with(depth + 1, Vec::new);
     }
 
+    /// The halves of `block` a way on from `insn` reads, if it was asked
+    /// about before.
+    pub(super) fn known(&mut self, block: Block, insn: usize) -> Option<Halves> {
+        let asked = self.asked.contains_key(&block);
+        asked.then(|| self.read(block, insn, || None))
+    }
+
     /// The halves of `block` a way on from `insn` reads, in its frame or in
     /// one it called. `ask` gives where they are read.
     pub(super) fn read(
@@ -458,7 +509,11 @@ impl Reads {
             (None, Some(read)) => Here::Runs(read.first.clone(), 0),
             (Some((before, Here::Runs(ran, after))), Some(read)) => {
                 let call = self.calls[before];
-                let called = ran.calls.get(&call).and_then(|call| read.ran.get(call));
+                let called = ran
+                    .does
+                    .calls
+                    .get(&call)
+                    .and_then(|call| read.ran.get(call));
                 called.map_or(Here::Unknown, |called| {
                     // Of a frame that is there, read after the return too.
                     let there = before >= usize::from(block.0);
@@ -492,25 +547,25 @@ impl<'a> Program<'a> {
         meets: &'a [bool],
         map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
     ) -> Program<'a> {
-        let numbers = Rc::new(constant::Numbers::new(insns, starts));
-        Program::with(insns, starts, meets, map_sizes, numbers, EFFORT)
+        let known = Known::new(insns, starts);
+        Program::with(insns, starts, meets, map_sizes, known, EFFORT)
     }
 
-    /// The same with its `numbers` known, looking at `effort` instructions
+    /// The same with what is `known` of it, looking at `effort` instructions
     /// at most.
     pub(super) fn with(
         insns: &'a [Insn],
         starts: &'a [usize],
         meets: &'a [bool],
         map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
-        numbers: Rc<constant::Numbers>,
+        known: Known,
         effort: usize,
     ) -> Program<'a> {
         Program {
             insns,
             starts,
             map_sizes,
-            numbers,
+            known,
             meets,
             effort,
         }
@@ -586,7 +641,7 @@ impl Along {
                 let call = self
                     .frames
                     .last()
-                    .and_then(|(ran, _)| ran.calls.get(&self.at));
+                    .and_then(|(ran, _)| ran.does.calls.get(&self.at));
                 let Some(ran) = call.and_then(|call| self.ran.get(call)) else {
                     return false;
                 };
@@ -627,7 +682,7 @@ impl Question<'_, '_> {
         )
     }
 
-    fn reads(&self, from: At, off: i64, bytes: i64) -> Halves {
+    fn reads(&self, (from, off, bytes): Access) -> Halves {
         match from {
             At::Frame(frame, places) | At::Perhaps(frame, places) => {
                 let of = |&at: &i32| self.covers(frame, i64::from(at) + off, bytes).0;
@@ -639,7 +694,7 @@ impl Question<'_, '_> {
         }
     }
 
-    fn writes(&self, to: At, off: i64, bytes: i64) -> Halves {
+    fn writes(&self, (to, off, bytes): Access) -> Halves {
         match to {
             At::Frame(frame, places) => {
                 let of = |&at: &i32| self.covers(frame, i64::from(at) + off, bytes).1;
@@ -738,58 +793,54 @@ impl Question<'_, '_> {
         }
     }
 
-    /// The halves the instruction at `i` reads some of, and those it writes
-    /// all of. A function called writes nothing its caller could tell.
-    fn uses(&mut self, i: usize, s: &[At; REGS], call: Option<Call>) -> Option<(Halves, Halves)> {
+    /// What the instruction at `i` does with the stacks. A function called
+    /// writes nothing its caller could tell.
+    fn uses(&self, i: usize, s: &[At; REGS], call: Option<Call>) -> Uses {
+        const NONE: Access = (At::Elsewhere, 0, 0);
         let insn = self.program.insns[i];
         let bytes = width(insn);
         let (dst, src) = (s[usize::from(insn.dst)], s[usize::from(insn.src)]);
         let off = i64::from(insn.off);
-        Some(match insn.class() {
-            class::LDX => (self.reads(src, off, bytes), 0),
+        let (reads, writes) = match insn.class() {
+            class::LDX => ([(src, off, bytes), NONE], NONE),
             class::STX if insn.mode() == mode::ATOMIC => match insn.imm {
-                atomic::LOAD_ACQ => (self.reads(src, off, bytes), 0),
-                atomic::STORE_REL => (0, self.writes(dst, off, bytes)),
-                _ => (self.reads(dst, off, bytes), 0),
+                atomic::LOAD_ACQ => ([(src, off, bytes), NONE], NONE),
+                atomic::STORE_REL => ([NONE; 2], (dst, off, bytes)),
+                _ => ([(dst, off, bytes), NONE], NONE),
             },
-            class::ST | class::STX => (0, self.writes(dst, off, bytes)),
-            class::JMP if insn.op() == jmp::CALL => match call {
-                Some(call) => {
-                    let ran = self.run(call)?;
-                    (ran.reads(ran.start), 0)
-                }
-                None => {
-                    let named = match s[1] {
-                        At::Map(at) => Some(at as usize),
-                        _ => None,
-                    };
-                    let sizes = (self.program.map_sizes)(named);
-                    let (key, value) = (i64::from(sizes.key), i64::from(sizes.value));
-                    let read = match insn.imm {
-                        func::MAP_LOOKUP_ELEM | func::MAP_DELETE_ELEM => self.reads(s[2], 0, key),
-                        func::MAP_UPDATE_ELEM => {
-                            self.reads(s[2], 0, key) | self.reads(s[3], 0, value)
+            class::ST | class::STX => ([NONE; 2], (dst, off, bytes)),
+            class::JMP if insn.op() == jmp::CALL && call.is_none() => {
+                let named = match s[1] {
+                    At::Map(at) => Some(at as usize),
+                    _ => None,
+                };
+                let sizes = (self.program.map_sizes)(named);
+                let (key, value) = (i64::from(sizes.key), i64::from(sizes.value));
+                let reads = match insn.imm {
+                    func::MAP_LOOKUP_ELEM | func::MAP_DELETE_ELEM => [(s[2], 0, key), NONE],
+                    func::MAP_UPDATE_ELEM => [(s[2], 0, key), (s[3], 0, value)],
+                    func::MAP_PUSH_ELEM => [(s[2], 0, value), NONE],
+                    _ => [NONE; 2],
+                };
+                let writes = match insn.imm {
+                    func::SKB_LOAD_BYTES | func::SKB_LOAD_BYTES_RELATIVE => {
+                        match self.program.known.numbers.at(i, 4) {
+                            Some(bytes) => (s[3], 0, i64::from(bytes)),
+                            None => NONE,
                         }
-                        func::MAP_PUSH_ELEM => self.reads(s[2], 0, value),
-                        _ => 0,
-                    };
-                    let (to, bytes) = match insn.imm {
-                        func::SKB_LOAD_BYTES | func::SKB_LOAD_BYTES_RELATIVE => {
-                            match self.program.numbers.at(i, 4) {
-                                Some(bytes) => (s[3], i64::from(bytes)),
-                                None => (At::Elsewhere, 0),
-                            }
-                        }
-                        func::MAP_POP_ELEM | func::MAP_PEEK_ELEM if named.is_some() => {
-                            (s[2], value)
-                        }
-                        _ => (At::Elsewhere, 0),
-                    };
-                    (read, self.writes(to, 0, bytes))
-                }
-            },
-            _ => (0, 0),
-        })
+                    }
+                    func::MAP_POP_ELEM | func::MAP_PEEK_ELEM if named.is_some() => (s[2], 0, value),
+                    _ => NONE,
+                };
+                (reads, writes)
+            }
+            _ => ([NONE; 2], NONE),
+        };
+        Uses {
+            reads,
+            writes,
+            call,
+        }
     }
 
     /// The call of a function at `i`, if it is one.
@@ -817,7 +868,44 @@ impl Question<'_, '_> {
         if let Some(ran) = self.ran.get(&call) {
             return Some(ran.clone());
         }
-        let (f, frame, arguments, kept) = call.clone();
+        let does = self.does(&call)?;
+        self.keeps |= does.keeps;
+        let own = &self.program.insns[does.start..][..does.which.len()];
+        if !self.program.spend(own.len()) {
+            return None;
+        }
+        let mut uses = Vec::with_capacity(does.uses.len());
+        for used in &does.uses {
+            let mut reads = self.reads(used.reads[0]) | self.reads(used.reads[1]);
+            if let Some(call) = &used.call {
+                let ran = self.run(call.clone())?;
+                reads |= ran.reads(ran.does.start);
+            }
+            uses.push((reads, self.writes(used.writes)));
+        }
+        let (read, looked) = unread::solve(own, &does.landings, None, 0, |read: &[Halves], i| {
+            let after = unread::after(own, read, i);
+            match uses.get(does.which[i] as usize) {
+                Some((reads, writes)) => reads | after & !writes,
+                None => after,
+            }
+        });
+        // More than once each only where jumps go back.
+        if !self.program.spend(looked - own.len()) {
+            return None;
+        }
+        let ran = Rc::new(Ran { does, read });
+        self.ran.insert(call, ran.clone());
+        Some(ran)
+    }
+
+    /// What `call` does with the stacks; none if that takes too long.
+    fn does(&mut self, call: &Call) -> Option<Rc<Does>> {
+        let key = (call.clone(), self.kept);
+        if let Some(does) = self.program.known.does.get(&key) {
+            return Some(does.clone());
+        }
+        let (f, frame, arguments, kept) = key.0.clone();
         if usize::from(frame) >= super::MAX_CALL_FRAMES {
             return None;
         }
@@ -841,7 +929,6 @@ impl Question<'_, '_> {
         // What is held where a jump lands, until no way there tells more.
         // `lands` has the number of each in `helds`, which are in the order
         // they are come to, so that a long program's are near each other.
-        const NEVER: u32 = u32::MAX;
         let mut lands = vec![NEVER; own.len()];
         let mut helds: Vec<Held> = Vec::new();
         let mut work = vec![(0, first)];
@@ -877,7 +964,9 @@ impl Question<'_, '_> {
             }
         }
         let mut calls = HashMap::new();
-        let mut uses = vec![(0, 0); own.len()];
+        let mut which = vec![NEVER; own.len()];
+        let mut uses = Vec::new();
+        let mut keeps = false;
         let mut s = None;
         for i in 0..own.len() {
             if let Some(known) = helds.get(lands[i] as usize) {
@@ -886,13 +975,18 @@ impl Question<'_, '_> {
             // No path comes here otherwise.
             let Some(now) = &mut s else { continue };
             let to = self.call(start + i, frame, now);
-            uses[i] = self.uses(start + i, &now.regs, to.clone())?;
-            if let Some(to) = to {
-                calls.insert(start + i, to);
+            if let Some(to) = &to {
+                calls.insert(start + i, to.clone());
+            }
+            let used = self.uses(start + i, &now.regs, to);
+            let of = |(at, _, _): &Access| at.in_a_stack();
+            if used.call.is_some() || used.reads.iter().any(of) || of(&used.writes) {
+                which[i] = uses.len() as u32;
+                uses.push(used);
             }
             let insn = own[i];
             // An atomic operation keeps no pointer, but for a store-release.
-            self.keeps |= insn.class() == class::STX
+            keeps |= insn.class() == class::STX
                 && (insn.mode() != mode::ATOMIC || insn.imm == atomic::STORE_REL)
                 && now.regs[usize::from(insn.src)].in_a_stack();
             self.after(start + i, frame, now);
@@ -900,17 +994,16 @@ impl Question<'_, '_> {
                 s = None;
             }
         }
-        let (read, looked) = unread::solve(own, &landings, None, 0, |read: &[Halves], i| {
-            let (reads, writes) = uses[i];
-            reads | unread::after(own, read, i) & !writes
+        let does = Rc::new(Does {
+            start,
+            landings,
+            which,
+            uses,
+            calls,
+            keeps,
         });
-        // More than once each only where jumps go back.
-        if !self.program.spend(looked - own.len()) {
-            return None;
-        }
-        let ran = Rc::new(Ran { start, read, calls });
-        self.ran.insert(call, ran.clone());
-        Some(ran)
+        self.program.known.does.insert(key, does.clone());
+        Some(does)
     }
 }
 

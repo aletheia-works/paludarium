@@ -4651,8 +4651,12 @@ fn device_statfs(
 /// filesystem for a namespace file (nsfs), a /proc file (procfs), a
 /// terminal (devpts), a pipe, a socket, a pidfd (pidfs) or another file of
 /// no type (Linux's anonymous inodes), else the statistics of the
-/// filesystem holding its path.
+/// filesystem of the mount it was opened on, wherever that is now.
 fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host::FsStats, Errno> {
+    let on_mount = d.file.mount_statfs();
+    if let Some((Some(stats), _)) = on_mount {
+        return Ok(stats);
+    }
     if is_namespace(d) {
         return Ok(pseudo_fs(NSFS_MAGIC));
     }
@@ -4689,55 +4693,31 @@ fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host:
     {
         return Ok(pseudo_fs(PID_FS_MAGIC));
     }
-    let stat = d.file.stat()?;
-    if let Some(place) = fifo_place(c, d, &stat) {
-        return c.files.fs().statfs(&place);
+    // shmem's internal mount has no limit either.
+    if memfd.is_some() {
+        return Ok(pseudo_fs(paludarium_vfs::TMPFS_MAGIC));
     }
-    Ok(match stat.mode & 0o170000 {
-        0o010000 => pseudo_fs(0x5049_5045), // PIPEFS_MAGIC
-        0o140000 => pseudo_fs(0x534F_434B), // SOCKFS_MAGIC
-        0 if !is_namespace(d) => pseudo_fs(ANON_INODE_FS_MAGIC),
-        _ => c
-            .files
-            .fs()
-            .statfs(&d.path)
-            .or_else(|_| removed_statfs(c, d))?,
-    })
+    let kind = match d.file.stat()?.mode & 0o170000 {
+        _ if on_mount.is_some() => None,
+        0o010000 => Some(0x5049_5045), // PIPEFS_MAGIC
+        0o140000 => Some(0x534F_434B), // SOCKFS_MAGIC
+        0 => Some(ANON_INODE_FS_MAGIC),
+        _ => None,
+    };
+    kind.map_or_else(|| unheld_statfs(c, d), |kind| Ok(pseudo_fs(kind)))
 }
-/// What `fstatfs` reports for the file `d` holds, whose path names nothing any
-/// more: the statistics of a mount of the file system it is on, or the root's
-/// where none is left.
-fn removed_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host::FsStats, Errno> {
+/// What `fstatfs` reports for the file `d` holds, of a file system its mount
+/// does not tell of, as the machine's own: what its path is on, while that is
+/// still the same file system, else what a mount of it is on.
+fn unheld_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host::FsStats, Errno> {
     let device = descriptor_device(c, d);
     let fs = c.files.fs();
-    match fs.mounts().into_iter().find(|m| m.device == device) {
-        Some(mount) if mount.kind == "devtmpfs" => c.files.dev_names.0.statfs(b"/"),
-        Some(mount) => fs.statfs(&mount.path),
-        None => fs.statfs(b"/"),
-    }
-}
-/// Where the file system of a fifo `d` opened by its name is (`stat` its
-/// file's): its path while that still names it, else the mount of its
-/// device, as a removed or renamed fifo is still a file of that file
-/// system; only `pipe`'s fifos are pipefs's. `None` for any other file.
-fn fifo_place(c: &Context<'_>, d: &Descriptor, stat: &FileStat) -> Option<Vec<u8>> {
-    if stat.mode & 0o170000 != 0o010000 || d.path.first() != Some(&b'/') {
-        return None;
-    }
-    let fs = c.files.fs();
-    if fs
-        .metadata(&d.path, false)
-        .is_ok_and(|now| now.inode == stat.inode)
+    if fs.device(&d.path) == device
+        && let Ok(stats) = fs.statfs(&d.path)
     {
-        return Some(d.path.clone());
+        return Ok(stats);
     }
-    let device = descriptor_device(c, d);
-    Some(
-        fs.mounts()
-            .into_iter()
-            .find(|m| m.device == device)
-            .map_or_else(|| b"/".to_vec(), |m| m.path),
-    )
+    c.files.namespaced().statfs_on(device)
 }
 /// `statfs`'s `f_flags` for `path`, whose file system `stats` describes:
 /// the mount's ([`paludarium_vfs::FileSystem::statfs_flags`]) for one a
@@ -4829,8 +4809,9 @@ fn generated_statfs(
     Some(own.unwrap_or((first, paludarium_vfs::ReadOnly::default(), 0)))
 }
 /// `fstatfs`'s `f_flags` for `d`, whose file system `stats` describes: a
-/// memfd is on the kernel's own tmpfs mount, else [`mount_statfs_flags`]
-/// of its path.
+/// memfd is on the kernel's own tmpfs mount, and any other file on the one it
+/// was opened on, wherever that is now; [`mount_statfs_flags`] of its path
+/// tells for one that does not know its mount.
 fn descriptor_statfs_flags(
     c: &Context<'_>,
     d: &Descriptor,
@@ -4843,8 +4824,13 @@ fn descriptor_statfs_flags(
     if memfd {
         return 0x20;
     }
-    let place = d.file.stat().ok().and_then(|stat| fifo_place(c, d, &stat));
-    mount_statfs_flags(c, stats, place.as_deref().unwrap_or(&d.path), true)
+    if let Some(pin) = &d.keeps {
+        return pin.mount().statfs().1;
+    }
+    match d.file.mount_statfs() {
+        Some((stats, flags)) if stats.is_some() || !generated(&d.path) => flags,
+        _ => mount_statfs_flags(c, stats, &d.path, true),
+    }
 }
 /// Linux's 120-byte `struct statfs` of the file system on `device`, with
 /// `f_flags` and `f_fsid` [`crate::fanotify::fsid`]'s.
@@ -11490,6 +11476,9 @@ impl FileHandle for LinkPath {
     fn mount_flags(&self) -> Option<u32> {
         self.itself.as_ref()?.mount_flags()
     }
+    fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
+        self.itself.as_ref()?.mount_statfs()
+    }
     fn set_mode(&self, _: u32) -> Result<(), Errno> {
         Err(Errno::EOPNOTSUPP)
     }
@@ -11667,6 +11656,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
+        match &self.file {
+            Shown::File(file) => file.mount_statfs(),
+            Shown::Stat(_) => None,
+        }
+    }
     fn out_of_mount(&self) -> bool {
         match &self.file {
             Shown::File(file) => file.out_of_mount(),
@@ -11800,6 +11795,9 @@ impl FileHandle for DetachedRoot {
     }
     fn mount_flags(&self) -> Option<u32> {
         self.mount().map(paludarium_vfs::HeldMount::flags)
+    }
+    fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
+        self.mount().map(paludarium_vfs::HeldMount::statfs)
     }
     fn mount_copy(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         Some(Arc::new(self.mount()?.copy()))

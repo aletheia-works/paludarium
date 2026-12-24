@@ -9,7 +9,7 @@
 use super::{copy_struct, output, output_struct, xattrs::Target};
 use crate::credentials::Credentials;
 use crate::syscalls::Context;
-use paludarium_host::{FileHandle, FileStat};
+use paludarium_host::FileStat;
 use paludarium_types::{Errno, GuestAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -373,15 +373,15 @@ pub(super) fn call(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     }
 }
 
-/// The `FS_IOC_*` ioctls of `file`, or `None` for another command or a file
-/// that keeps no flags, which the ioctl's other handlers then get (ENOTTY).
-/// As Linux's `ioctl_setflags` and `ioctl_fssetxattr`, a change is read
-/// and checked (EFAULT, EOPNOTSUPP for an unknown `FS_XFLAG_*`) before
-/// the file is asked for its flags.
+/// The `FS_IOC_*` ioctls of the file `d` holds, or `None` for another
+/// command or a file that keeps no flags, which the ioctl's other handlers
+/// then get (ENOTTY). As Linux's `ioctl_setflags` and `ioctl_fssetxattr`, a
+/// change is read and checked (EFAULT, EOPNOTSUPP for an unknown
+/// `FS_XFLAG_*`), then its mount must be writable (EROFS), and only then is
+/// the file asked for its flags.
 pub(crate) fn ioctl(
     c: &Context<'_>,
-    file: &dyn FileHandle,
-    path: &[u8],
+    d: &super::Descriptor,
     cmd: u32,
     arg: u64,
 ) -> Option<Result<u64, Errno>> {
@@ -419,17 +419,20 @@ pub(crate) fn ioctl(
         }
         _ => return None,
     };
+    let file = &*d.file;
+    // `mnt_want_write_file`, before `vfs_fileattr_set`.
+    let want_write = || crate::permissions::want_write_opened(c.files, d);
     let with = |f: &mut dyn FnMut(&mut u32)| file.with_attributes(f);
     let current = match current(&with) {
-        Err(Errno::EOPNOTSUPP) => return None,
+        // A read-only mount refuses a change also of a file that has none.
+        Err(Errno::EOPNOTSUPP) => return change.and_then(|_| want_write().err()).map(Err),
         other => other,
     };
     Some((|| {
         let current = current?;
         match (cmd, change) {
             (_, Some(fa)) => {
-                // `mnt_want_write_file`, before `vfs_fileattr_set`.
-                crate::permissions::want_write(c.files, path, false)?;
+                want_write()?;
                 set(
                     (&c.process.credentials, &c.files.caches.flagged),
                     &file.stat()?,

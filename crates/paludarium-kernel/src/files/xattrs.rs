@@ -4,9 +4,8 @@
 use super::{Followed, O_PATH, copy_struct, generated_stat, output_struct, path};
 use crate::credentials::Credentials;
 use crate::syscalls::Context;
-use paludarium_host::{FileHandle, FileStat, Xattrs};
+use paludarium_host::{FileStat, Xattrs};
 use paludarium_types::{Errno, GuestAddr};
-use std::sync::Arc;
 
 const E2BIG: Errno = Errno(7);
 const ERANGE: Errno = Errno(34);
@@ -54,10 +53,9 @@ pub(super) enum Target {
         follow: bool,
         stat: FileStat,
     },
-    /// A descriptor's file, opened at `path`.
+    /// A descriptor's file.
     File {
-        file: Arc<dyn FileHandle>,
-        path: Vec<u8>,
+        d: super::Descriptor,
         stat: FileStat,
     },
     /// A file the kernel makes up, as under `/proc`: it holds none.
@@ -80,11 +78,7 @@ impl Target {
             Some(Followed::Path { path, follow }) => return Self::found(c, path, follow, None),
             Some(Followed::File(d)) => {
                 let stat = d.file.stat()?;
-                return Ok(Self::File {
-                    file: d.file,
-                    path: d.path,
-                    stat,
-                });
+                return Ok(Self::File { d, stat });
             }
             None => {}
         }
@@ -156,11 +150,7 @@ impl Target {
             return Err(Errno::EBADF);
         }
         let stat = d.file.stat()?;
-        Ok(Self::File {
-            file: d.file,
-            path: d.path,
-            stat,
-        })
+        Ok(Self::File { d, stat })
     }
     /// `mnt_want_write` of its mount: `EROFS` on a read-only one.
     pub(super) fn want_write(&self, c: &Context<'_>) -> Result<(), Errno> {
@@ -168,7 +158,7 @@ impl Target {
             Self::Path { path, follow, .. } | Self::Generated { path, follow, .. } => {
                 crate::permissions::want_write(c.files, path, *follow)
             }
-            Self::File { path, .. } => crate::permissions::want_write(c.files, path, false),
+            Self::File { d, .. } => crate::permissions::want_write_opened(c.files, d),
         }
     }
     pub(super) fn stat(&self) -> &FileStat {
@@ -186,7 +176,7 @@ impl Target {
     ) -> Result<(), Errno> {
         match self {
             Self::Path { path, follow, .. } => c.files.fs().with_attributes(path, *follow, f),
-            Self::File { file, .. } => file.with_attributes(f),
+            Self::File { d, .. } => d.file.with_attributes(f),
             Self::Generated { .. } => Err(Errno::EOPNOTSUPP),
         }
     }
@@ -195,26 +185,26 @@ impl Target {
     fn on_bpffs(&self, c: &Context<'_>) -> bool {
         match self {
             Self::Path { path, follow, .. } => crate::bpf_fs::holds(c, path, *follow),
-            Self::File { path, .. } => crate::bpf_fs::holds(c, path, false),
+            Self::File { d, .. } => crate::bpf_fs::holds(c, &d.path, false),
             Self::Generated { .. } => false,
         }
     }
     /// Whether it is a socket of sockfs, and not the file one is bound to,
     /// of which a descriptor is `O_PATH` (`/proc/self/fd` leads to it).
     fn on_sockfs(&self) -> bool {
-        matches!(self, Self::File { file, stat, .. }
-            if stat.mode & S_IFMT == S_IFSOCK && file.flags() & O_PATH == 0)
+        matches!(self, Self::File { d, stat }
+            if stat.mode & S_IFMT == S_IFSOCK && d.file.flags() & O_PATH == 0)
     }
     /// For a socket of sockfs, the name of the protocol it was made with
     /// (`sock_alloc_file`: its `sk_prot_creator`'s), with its NUL.
     fn protocol_name(&self) -> Option<Vec<u8>> {
-        let Self::File { file, .. } = self else {
+        let Self::File { d, .. } = self else {
             return None;
         };
         if !self.on_sockfs() {
             return None;
         }
-        let any = file.as_any()?;
+        let any = d.file.as_any()?;
         let name = if let Some(socket) = any.downcast_ref::<crate::inet::InetSocket>() {
             socket.protocol_name()
         } else if let Some(socket) = any.downcast_ref::<crate::unix::UnixSocket>() {
@@ -236,7 +226,7 @@ impl Target {
     fn with(&self, c: &Context<'_>, f: &mut dyn FnMut(&mut Xattrs)) -> Result<(), Errno> {
         match self {
             Self::Path { path, follow, .. } => c.files.fs().with_xattrs(path, *follow, f),
-            Self::File { file, .. } => file.with_xattrs(f),
+            Self::File { d, .. } => d.file.with_xattrs(f),
             Self::Generated { .. } => Err(Errno::EOPNOTSUPP),
         }
     }

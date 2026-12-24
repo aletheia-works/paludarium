@@ -2316,6 +2316,9 @@ impl FileHandle for CoherentFile {
     fn mount_flags(&self) -> Option<u32> {
         self.held_mount().map(paludarium_vfs::HeldMount::flags)
     }
+    fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
+        self.held_mount().map(paludarium_vfs::HeldMount::statfs)
+    }
     fn mount_device(&self) -> Option<u64> {
         match &self.device {
             Device::Mount(_, device, ..) => Some(*device),

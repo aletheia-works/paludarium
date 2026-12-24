@@ -462,6 +462,12 @@ pub trait FileHandle: Send + Sync {
     fn mount_flags(&self) -> Option<u32> {
         None
     }
+    /// What `fstatfs` reports of that mount, wherever it is: the statistics
+    /// of its file system, if the mount knows them, and its `f_flags`. None
+    /// if it does not know its mount.
+    fn mount_statfs(&self) -> Option<(Option<FsStats>, u64)> {
+        None
+    }
     /// A copy of that mount, which is in no namespace and has the flags the
     /// mount has now, for [`Self::reopen_on`]. None if it does not know its
     /// mount.

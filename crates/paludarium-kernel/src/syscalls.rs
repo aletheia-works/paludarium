@@ -5154,7 +5154,7 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         {
             crate::landlock::ioctl(descriptor.landlock, &stat, a[1] as u32)?;
         }
-        let file = descriptor.file;
+        let file = std::sync::Arc::clone(&descriptor.file);
         let read_int = |c: &Context<'_>| {
             let mut bytes = [0; 4];
             c.mem
@@ -5234,9 +5234,7 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // FS_IOC_GETFLAGS, FS_IOC_SETFLAGS, FS_IOC_FSGETXATTR and
         // FS_IOC_FSSETXATTR, which `do_vfs_ioctl` answers for a file whose
         // file system keeps inode flags.
-        if let Some(result) =
-            crate::files::attributes::ioctl(c, &*file, &descriptor.path, a[1] as u32, a[2])
-        {
+        if let Some(result) = crate::files::attributes::ioctl(c, &descriptor, a[1] as u32, a[2]) {
             return result;
         }
         // A pseudo-terminal's own requests.

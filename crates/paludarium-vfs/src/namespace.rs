@@ -232,9 +232,8 @@ struct Token {
     /// Its ID unique until the machine ends (`mnt_id_unique`).
     unique: u64,
     numbers: Arc<Numbers>,
-    /// The superblock of a tmpfs mount, which its open files keep (only
-    /// held).
-    _superblock: Option<Arc<Superblock>>,
+    /// The superblock of a tmpfs mount, which its open files keep.
+    superblock: Option<Arc<Superblock>>,
     /// How many [`MountPin`]s hold it: Linux's `mnt_count` less the
     /// parent's and the lookup's own references.
     pins: AtomicUsize,
@@ -295,7 +294,7 @@ impl Token {
             id,
             unique,
             numbers: Arc::clone(numbers),
-            _superblock: superblock,
+            superblock,
             pins: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
             state,
@@ -430,6 +429,15 @@ impl HeldMount {
         }
         flags
     }
+    /// What `statfs` reports of it, wherever it is: the statistics of its
+    /// file system, none for one that is no [`NewTmpfs`], and its `f_flags`.
+    #[must_use]
+    pub fn statfs(&self) -> (Option<FsStats>, u64) {
+        let token = self.0.token();
+        let stats = (token.superblock.as_ref()).and_then(|sb| sb.stats(sb.fs.statfs(b"/")).ok());
+        let common = token.state.common.load(Ordering::SeqCst);
+        (stats, statfs_bits(self.flags(), common))
+    }
     /// A copy of the mount, as `open_tree(OPEN_TREE_CLONE)` makes of one: a
     /// mount in no namespace, with the flags this one has now and the same
     /// superblock.
@@ -439,7 +447,7 @@ impl HeldMount {
         let copy = Token::new(
             Numbers::take(&token.numbers.ids, 21),
             &token.numbers,
-            token._superblock.clone(),
+            token.superblock.clone(),
             Arc::clone(&token.state),
         );
         let flags = token.flags.load(Ordering::SeqCst);
@@ -522,6 +530,46 @@ impl Superblock {
     fn device(&self) -> u64 {
         self.minor & 0xff | (self.minor & !0xff) << 12
     }
+    /// `stats` of its files, as `statfs` reports them: with the size and the
+    /// inodes it has now, and its own type.
+    fn stats(&self, stats: Result<FsStats, Errno>) -> Result<FsStats, Errno> {
+        let mut stats = stats?;
+        let used = stats.blocks - stats.blocks_free;
+        let files = stats.files - stats.files_free;
+        let settings = lock(&self.settings);
+        stats.blocks = settings.blocks;
+        stats.blocks_free = settings.blocks.saturating_sub(used);
+        stats.blocks_available = stats.blocks_free;
+        stats.files = settings.inodes;
+        stats.files_free = settings.inodes.saturating_sub(files);
+        // A BPF file system's `simple_statfs`, with no size or inodes.
+        if self.kind == "bpf" {
+            stats.kind = crate::BPF_FS_MAGIC;
+        }
+        // nullfs's `simple_statfs`.
+        if self.kind == "nullfs" {
+            stats.kind = crate::NULL_FS_MAGIC;
+        }
+        Ok(stats)
+    }
+}
+/// `statfs`'s `f_flags` for a mount with `flags` ([`mount_flags`]), whose
+/// superblock has the others `common`: `ST_VALID` and theirs.
+fn statfs_bits(flags: u32, common: u64) -> u64 {
+    use mount_flags::*;
+    [
+        (READONLY, 0x1),
+        (NOSUID, 0x2),
+        (NODEV, 0x4),
+        (NOEXEC, 0x8),
+        (NOATIME, 0x400),
+        (NODIRATIME, 0x800),
+        (RELATIME, 0x1000),
+        (NOSYMFOLLOW, 0x2000),
+    ]
+    .into_iter()
+    .filter(|(flag, _)| flags & flag != 0)
+    .fold(0x20 | common & ST_OF_SUPERBLOCK, |out, (_, bit)| out | bit)
 }
 
 /// A new tmpfs to mount, as the kernel parsed its options.
@@ -1864,6 +1912,22 @@ impl NamespacedFs {
         }
         let on = self.entry(entries, loc);
         Self::mounts_on(entries, on, &loc.path).any(|e| !detached(&e.point))
+    }
+    /// The statistics of the file system on `device`, whatever is mounted
+    /// over its mounts now: one of the lower filesystem's, or one the kernel
+    /// makes with files of its own; the machine's root's for another.
+    pub fn statfs_on(&self, device: u64) -> Result<FsStats, Errno> {
+        let entries = self.table.snapshot();
+        let generated = entries.iter().find_map(|e| match &e.backing {
+            Backing::Generated(fs) if fs.0.device == device => fs.statfs(b"/").ok(),
+            _ => None,
+        });
+        if let Some(stats) = generated {
+            return Ok(stats);
+        }
+        let mounts = self.lower.mounts();
+        let on = mounts.iter().find(|m| m.device == device);
+        self.lower.statfs(on.map_or(b"/", |m| &m.path))
     }
     /// The mounts among `entries`, a table's, on the file at `path` in the
     /// mount `on` of any table, wherever a mount there shows that file.
@@ -4581,30 +4645,16 @@ impl FileSystem for NamespacedFs {
     /// `ST_RDONLY`, and `ST_SYNCHRONOUS` and `ST_MANDLOCK`, whose bits are
     /// those of the flags `mount` takes.
     fn statfs_flags(&self, path: &[u8]) -> u64 {
-        use mount_flags::*;
         let entries = self.table.snapshot();
         let e = match self.walk(&entries, path, true, false, true) {
             Ok(loc) => self.entry(&entries, &loc),
             Err(_) => &entries[0],
         };
-        let mut out = 0x20 | e.token.state.common.load(Ordering::SeqCst) & ST_OF_SUPERBLOCK;
-        for (flag, bit) in [
-            (NOSUID, 0x2),
-            (NODEV, 0x4),
-            (NOEXEC, 0x8),
-            (NOATIME, 0x400),
-            (NODIRATIME, 0x800),
-            (RELATIME, 0x1000),
-            (NOSYMFOLLOW, 0x2000),
-        ] {
-            if e.flags & flag != 0 {
-                out |= bit;
-            }
-        }
+        let mut flags = e.flags;
         if e.read_only().mount {
-            out |= 1;
+            flags |= mount_flags::READONLY;
         }
-        out
+        statfs_bits(flags, e.token.state.common.load(Ordering::SeqCst))
     }
     fn any_read_only(&self) -> bool {
         self.table.snapshot().iter().any(|e| e.read_only().mount)
@@ -4877,26 +4927,11 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, true, false, true)?;
         let (fs, at) = self.backing(&entries, &loc);
-        let mut stats = fs.statfs(&at)?;
-        if let Some(sb) = loc.at.and_then(|i| entries[i].memory()) {
-            let used = stats.blocks - stats.blocks_free;
-            let files = stats.files - stats.files_free;
-            let settings = lock(&sb.settings);
-            stats.blocks = settings.blocks;
-            stats.blocks_free = settings.blocks.saturating_sub(used);
-            stats.blocks_available = stats.blocks_free;
-            stats.files = settings.inodes;
-            stats.files_free = settings.inodes.saturating_sub(files);
-            // A BPF file system's `simple_statfs`, with no size or inodes.
-            if sb.kind == "bpf" {
-                stats.kind = crate::BPF_FS_MAGIC;
-            }
-            // nullfs's `simple_statfs`.
-            if sb.kind == "nullfs" {
-                stats.kind = crate::NULL_FS_MAGIC;
-            }
+        let stats = fs.statfs(&at);
+        match loc.at.and_then(|i| entries[i].memory()) {
+            Some(sb) => sb.stats(stats),
+            None => stats,
         }
-        Ok(stats)
     }
     fn with_xattrs(
         &self,

@@ -171,6 +171,17 @@ pub(crate) fn want_write_held(
         None => want_write(files, path, false),
     }
 }
+/// [`want_write_held`] for the file `d` holds, one of the kernel's own too,
+/// of which the descriptor keeps the mount ([`Descriptor::keeps`]).
+///
+/// [`Descriptor::keeps`]: crate::files::Descriptor::keeps
+pub(crate) fn want_write_opened(files: &Files, d: &crate::files::Descriptor) -> Result<(), Errno> {
+    match &d.keeps {
+        Some(pin) if pin.mount().flags() & paludarium_vfs::mount_flags::READONLY != 0 => Err(EROFS),
+        Some(_) => Ok(()),
+        None => want_write_held(files, &*d.file, &d.path),
+    }
+}
 /// Whether the mount `file` was opened on, at `path`, is read-only: none for
 /// one that does not know its mount, and for one of the kernel's own files,
 /// whose mount its path gives.

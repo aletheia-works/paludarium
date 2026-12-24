@@ -571,6 +571,16 @@ fn the_directory_of_a_process_is_immutable() {
         assert_eq!(e.on(CHOWN, path, [11, 12]), wanted, "{path}");
         assert_eq!(e.on(132, path, [0, 0]), wanted, "{path}");
         assert_eq!(e.on(CHOWN, path, [u64::MAX, u64::MAX]), 0, "{path}");
+        // One time now and the other left out, either way round.
+        let (now, omit) = ((1u64 << 30) - 1, (1 << 30) - 2);
+        for (atime, mtime) in [(now, omit), (omit, now)] {
+            for (at, word) in [(0, 0), (8, atime), (16, 0), (24, mtime)] {
+                e.m.write(GuestAddr(OUT + at), &word.to_le_bytes()).unwrap();
+            }
+            let name = e.put(4, path);
+            let set = e.call(280, [(-100i64) as u64, name, OUT, 0, 0]);
+            assert_eq!(set, wanted, "{path}");
+        }
     }
 }
 /// A proc file system mounted on a directory of another one, entered from

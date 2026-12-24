@@ -552,7 +552,11 @@ still follow 7.0 and are moving to master
   A change of mode, owner or times, or a `truncate`, by the link of another
   process's descriptor (`/proc/<pid>/fd/3`) to a file on a read-only mount of
   `/proc` does not ask that mount, where Linux refuses it (`EROFS`); this is
-  being implemented.
+  being implemented. So are two more: `utimensat` with one time now
+  (`UTIME_NOW`) and the other left out (`UTIME_OMIT`) succeeds on an
+  immutable or append-only file, where Linux gives `EPERM`; and `statx` by the
+  link of the caller's own descriptor to a file in a `/proc` of a PID
+  namespace the caller is not in is `ENOENT`, where Linux shows the file.
 - **Access and change times**: `stat` and `statx` give 0 for both, whatever
   the file and its file system, a mounted host directory's too: neither
   `utimensat`, a read nor a change of the file's bytes, mode or owner shows

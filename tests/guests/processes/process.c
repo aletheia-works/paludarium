@@ -43686,13 +43686,27 @@ static int proc_modes_reached_case(void) {
             memset(to, 0, sizeof to);
             printf(" self=%d", procm_result(readlinkat(by, "self", to, sizeof to - 1) < 0));
             printf(" %s\n", to);
-            if (chdir("/")) _exit(1);
-            umount2(dir, MNT_DETACH);
-            rmdir(dir);
             fflush(stdout);
             _exit(0);
         }
         waitpid(first, NULL, 0);
+        /* From outside that namespace, by a link of the caller's own. */
+        struct stat st = {0};
+        snprintf(path, sizeof path, "%s-n/execdomains", a);
+        int held = open(path, O_RDONLY);
+        snprintf(path, sizeof path, "/proc/self/fd/%d", held);
+        printf("from outside: open=%d", held >= 0);
+        printf(" chmod=%d", procm_result(chmod(path, 0640)));
+        printf(" chown=%d", procm_result(chown(path, 11, 12)));
+        printf(" now=%d", procm_result(utimensat(AT_FDCWD, path, NULL, 0)));
+        printf(" fstat=%d", procm_result(fstat(held, &st)));
+        printf(" %o %d:%d", (unsigned)st.st_mode, (int)st.st_uid, (int)st.st_gid);
+        /* The mount of the rows below keeps the owner it saw first. */
+        printf(" back=%d\n", procm_result(chown(path, 0, 0)));
+        fflush(stdout);
+        close(held);
+        umount2(strcat(strcpy(dir, a), "-n"), MNT_DETACH);
+        rmdir(dir);
         _exit(0);
     }
     waitpid(asks, NULL, 0);
@@ -43714,7 +43728,10 @@ static int proc_modes_reached_case(void) {
         printf("%s: chown=%d", own[i], procm_result(chown(path, 7, 8)));
         printf(" none=%d", procm_result(chown(path, -1, -1)));
         printf(" chmod=%d", procm_result(chmod(path, 0555)));
-        printf(" now=%d\n", procm_result(utimensat(AT_FDCWD, path, NULL, 0)));
+        printf(" now=%d", procm_result(utimensat(AT_FDCWD, path, NULL, 0)));
+        const struct timespec one[] = {{0, UTIME_NOW}, {0, UTIME_OMIT}, {0, UTIME_NOW}};
+        printf(" atime=%d", procm_result(utimensat(AT_FDCWD, path, one, 0)));
+        printf(" mtime=%d\n", procm_result(utimensat(AT_FDCWD, path, one + 1, 0)));
     }
     /* One proc file system on a directory of another: the root it enters is
        the inner one's. */

@@ -10878,6 +10878,42 @@ mod pid_namespaces {
         assert_eq!(number, u64::from(init.1.tid));
         ((k, t, m), init)
     }
+    /// A link of the caller's descriptors leads to a file in the proc file
+    /// system of a PID namespace the caller has no number in.
+    #[test]
+    fn a_descriptor_link_changes_a_proc_file_of_a_namespace_without_the_caller() {
+        let ((mut k, mut t, m), (mut i, mut it, im)) = namespace();
+        let string = |m: &AddressSpace, at: u64, text: &str| {
+            m.write(GuestAddr(at), format!("{text}\0").as_bytes())
+                .unwrap();
+        };
+        string(&im, DATA, "/tmp/pp");
+        let made = syscall(&mut i, &mut it, &im, 83, [DATA, 0o755, 0, 0, 0, 0]);
+        assert_eq!(made, 0);
+        string(&im, DATA + 64, "proc");
+        let mount = [DATA + 64, DATA, DATA + 64, 0, 0, 0];
+        assert_eq!(syscall(&mut i, &mut it, &im, 165, mount), 0);
+        string(&m, DATA, "/tmp/pp/version");
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 0, 0, 0, 0, 0]);
+        assert!(fd < 1 << 12, "{}", fd as i64);
+        string(&m, DATA, &format!("/proc/self/fd/{fd}"));
+        let here = (-100i64) as u64;
+        // chmod, chown, fchmodat, fchownat, fchmodat2 and utimensat.
+        let got = [
+            (90, [DATA, 0o600, 0, 0, 0, 0]),
+            (92, [DATA, 11, 12, 0, 0, 0]),
+            (268, [here, DATA, 0o640, 0, 0, 0]),
+            (260, [here, DATA, 13, 14, 0, 0]),
+            (452, [here, DATA, 0o604, 0, 0, 0]),
+            (280, [here, DATA, 0, 0, 0, 0]),
+        ]
+        .map(|(n, a)| syscall(&mut k, &mut t, &m, n, a) as i64);
+        assert_eq!(got, [0; 6]);
+        let stat = syscall(&mut k, &mut t, &m, 5, [fd, DATA + 512, 0, 0, 0, 0]);
+        assert_eq!(stat, 0);
+        let word = |at| m.read_u64(GuestAddr(DATA + 512 + at)).unwrap() as u32;
+        assert_eq!((word(24), word(28), word(32)), (0o100_604, 13, 14));
+    }
     /// `/proc/locks` and the `lock:`, `Pid:` and `NSpid:` lines of `fdinfo`
     /// number processes as the PID namespace of the proc file system they
     /// are read in does, whoever reads them.

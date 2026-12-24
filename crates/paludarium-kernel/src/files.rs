@@ -3284,7 +3284,8 @@ fn change_generated_file(
     let fixed = match change {
         Change::Mode(_) => true,
         Change::Owner(uid, gid) => uid.is_some() || gid.is_some(),
-        Change::Times { touch, set, .. } => touch || set,
+        // Both times left out ask nothing before this.
+        Change::Times { .. } => true,
         Change::Size => false,
     };
     if fixed && entry.is_some_and(|(.., rest)| rest.is_empty()) {
@@ -15085,15 +15086,21 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
 }
 /// [`reached`] for a new mode or owner: an open file of `/proc/net` is
 /// reached through its descriptor, as its path may name that of another
-/// network namespace by now.
+/// network namespace by now. The link is looked up once: the proc file
+/// system its file is in may have no `self` for the caller.
 fn reached_inode(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, Errno> {
-    if follow
-        && let Some(d) = linked_descriptor(c, p)?
-        && crate::seq::keeps(&*d.file)
-    {
+    let Some(d) = follow
+        .then(|| linked_descriptor(c, p))
+        .transpose()?
+        .flatten()
+    else {
+        return reached(c, p, follow);
+    };
+    if crate::seq::keeps(&*d.file) {
         return Ok(Some(Followed::File(d)));
     }
-    reached(c, p, follow)
+    enter_own(&d);
+    descriptor_followed(c.files, d).map(Some)
 }
 /// What a link in `/proc/self/fd` reads: the path of a file on a mount
 /// (marked ` (deleted)` once removed), `pipe:[<inode>]`, `socket:[<inode>]`,

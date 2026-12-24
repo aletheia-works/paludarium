@@ -6538,7 +6538,7 @@ impl SocketPairEnd {
             .map_err(|_| Errno::ENOMEM)?;
         own.writes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
         own.wake_input();
-        own.bytes.extend(buf.iter().copied());
+        own.bytes.extend(buf);
         own.writes.push_back(Write {
             len: buf.len(),
             passed: std::mem::take(passed),
@@ -6645,7 +6645,7 @@ impl SocketPairEnd {
                 .map_err(|_| Errno::ENOMEM)?;
             peer.writes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
             peer.wake_input();
-            peer.bytes.extend(buf.iter().copied());
+            peer.bytes.extend(buf);
             peer.writes.push_back(Write {
                 len: buf.len(),
                 passed: std::mem::take(passed),
@@ -6720,7 +6720,7 @@ impl SocketPairEnd {
                 .map_err(|_| Errno::ENOMEM)?;
             peer.writes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
             peer.wake_input();
-            peer.bytes.extend(kept.iter().copied());
+            peer.bytes.extend(kept);
             peer.writes.push_back(Write {
                 len: kept.len(),
                 passed: std::mem::take(passed),
@@ -6824,7 +6824,7 @@ impl SocketPairEnd {
             went += chunk.len();
             // Additional bytes wake a readable peer's poll callback as well.
             peer.wake_input();
-            peer.bytes.extend(chunk.iter().copied());
+            peer.bytes.extend(chunk);
             peer.writes.push_back(Write {
                 len: chunk.len(),
                 passed: std::mem::take(passed),

@@ -142,7 +142,7 @@ pub(crate) fn want_write(files: &Files, path: &[u8], follow: bool) -> Result<(),
     if crate::files::Generated::of(path).kernels() {
         let read_only = files
             .generated_flags(path)
-            .is_some_and(|(_, read_only)| read_only);
+            .is_some_and(|(_, read_only)| read_only.mount);
         return if read_only && !(follow && crate::proc::leads_out(path)) {
             Err(EROFS)
         } else {

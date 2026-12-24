@@ -946,6 +946,9 @@ mod linux {
         ip_ttl => ("ip-ttl", "ip-options", root),
         // Opens files of /proc and /sys to write that only root may.
         kernel_files => ("kernel-files", "kernel-files", root),
+        // Remounts /proc in a mount namespace (so as root), and opens the
+        // files as a user too.
+        kernel_opens => ("kernel-opens", "kernel-opens", root),
         // Sets up keyrings as root and becomes other users.
         keys_calls => ("keys-calls", "keys", root),
         // Makes keys as root, as the other keys cases do.

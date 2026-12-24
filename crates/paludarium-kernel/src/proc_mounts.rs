@@ -258,7 +258,7 @@ pub(crate) enum Through {
     /// place there, as the walk found them.
     Mount {
         flags: u32,
-        read_only: bool,
+        read_only: paludarium_vfs::ReadOnly,
         common: u64,
         kind: &'static str,
         place: Vec<u8>,

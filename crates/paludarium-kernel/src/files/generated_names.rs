@@ -216,7 +216,7 @@ fn writable_mount(c: &Context<'_>, name: &Name) -> Result<(), Errno> {
         let _ = c.files.through_generated(&name.dir, true);
     }
     match c.files.generated_flags(&name.dir) {
-        Some((_, true)) => Err(EROFS),
+        Some((_, read_only)) if read_only.mount => Err(EROFS),
         _ => Ok(()),
     }
 }

@@ -7782,8 +7782,13 @@ kernel.
   only these: a file a guest makes under `/dev` can be
   opened and stat'ed but is not listed. Each entry has one inode number,
   which `stat` and `getdents` both report. `/dev` opens only for reading
-  (`EISDIR`), and a device not with `O_DIRECTORY` (`ENOTDIR`). `null`, `zero`, `full`, `random` and
-  `urandom` are character devices (mode 0666) with Linux's numbers in
+  (`EISDIR`), as do `/dev/pts` and the directories of `/proc`, and a device
+  not with `O_DIRECTORY` (`ENOTDIR`). A pseudo-terminal's slave, as every
+  file there, opens for whom its mode and owner let (`EACCES`), before
+  anything is asked of the terminal (`EIO`, `EBUSY`); a file of `/proc`
+  opened to write asks the same before its mount is read-only (`EROFS`),
+  but after its superblock is, or with `O_TRUNC`. `null`, `zero`,
+  `full`, `random` and `urandom` are character devices (mode 0666) with Linux's numbers in
   `st_rdev` (1:3, 1:5, 1:7, 1:8, 1:9): `null` reads nothing, `zero` and
   `full` read zeros, `random` and `urandom` read the host's random bytes,
   and `full` refuses writes with `ENOSPC` while the others take them. A

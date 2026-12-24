@@ -2571,7 +2571,7 @@ pub(crate) fn open(
     flags: u32,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
     let Some((value, writers)) = setting(c, entry) else {
-        if flags & 3 != 0 {
+        if crate::files::opens_to_write(flags) {
             return Err(Errno::EISDIR);
         }
         return Ok(Arc::new(crate::proc::OwnDirectory::opened(
@@ -2585,7 +2585,7 @@ pub(crate) fn open(
         return Err(Errno::EACCES);
     }
     let credentials = &c.process.credentials;
-    if flags & 3 != 0 && !writers.may_open(credentials) {
+    if crate::files::opens_to_write(flags) && !writers.may_open(credentials) {
         return Err(Errno::EACCES);
     }
     Ok(Arc::new(SettingFile {

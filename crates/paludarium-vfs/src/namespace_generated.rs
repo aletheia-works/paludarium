@@ -158,11 +158,11 @@ pub struct GeneratedAt {
     pub instance: u64,
     pub kept: Option<Kept>,
     /// The mount it is on: its ID, its flags ([`mount_flags`]), whether it
-    /// is read-only, and whether it is one the kernel itself has its files
+    /// or its superblock is read-only, and whether it is one the kernel itself has its files
     /// on from start-up ([`GeneratedSource::shallow`]).
     pub mount: u64,
     pub flags: u32,
-    pub read_only: bool,
+    pub read_only: ReadOnly,
     pub kernel_own: bool,
     /// Its superblock's other flags ([`CommonFlags::flags`]).
     pub common: u64,
@@ -878,7 +878,7 @@ impl NamespacedFs {
                 kept: fs.0.kept.clone(),
                 mount: e.id(),
                 flags: e.flags,
-                read_only: e.read_only().mount,
+                read_only: e.read_only(),
                 kernel_own: fs.0.shallow,
                 common: e.token.state.common.load(Ordering::SeqCst),
                 kind: fs.0.kind,
@@ -891,14 +891,14 @@ impl NamespacedFs {
     /// whatever is mounted over it now: its flags, whether it is read-only
     /// and its superblock's other flags; none once it is unmounted.
     #[must_use]
-    pub fn kernels_own_flags(&self, base: &[u8]) -> Option<(u32, bool, u64)> {
+    pub fn kernels_own_flags(&self, base: &[u8]) -> Option<(u32, ReadOnly, u64)> {
         let entries = self.table.snapshot();
         let e = entries.iter().find(|e| {
             matches!(&e.backing, Backing::Generated(fs)
                 if fs.0.shallow && fs.0.instance == 0 && fs.0.is_machine_path(base))
         })?;
         let common = e.token.state.common.load(Ordering::SeqCst);
-        Some((e.flags, e.read_only().mount, common))
+        Some((e.flags, e.read_only(), common))
     }
     /// Whether a mount of files the kernel generates is `nosymfollow`: the
     /// kernel's walk then follows none of the links it makes there.

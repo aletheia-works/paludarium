@@ -363,10 +363,11 @@ fn a_file_reached_by_a_link_goes_by_the_start_up_mount_it_is_on() {
     assert_eq!(read_only(&mut e), EBUSY);
     assert_eq!(e.call(CLOSE, [writer, 0, 0, 0, 0]), 0);
     let fd = opened(&mut e, "/l", 0);
-    assert_eq!(e.call(FCHMOD, [fd, 0o600, 0, 0, 0]), 0);
+    // Not its mode, which a Windows host changes only by a file it writes.
+    assert_eq!(e.call(FCHOWN, [fd, 1, 2, 0, 0]), 0);
     assert_eq!(read_only(&mut e), 0);
-    assert_eq!(e.call(FCHMOD, [fd, 0o640, 0, 0, 0]), EROFS);
+    assert_eq!(e.call(FCHOWN, [fd, 3, 4, 0, 0]), EROFS);
     let link = format!("/proc/self/fd/{fd}");
-    assert_eq!(e.on(CHMOD, &link, [0o640, 0]), EROFS);
+    assert_eq!(e.on(CHOWN, &link, [3, 4]), EROFS);
     let _ = std::fs::remove_dir_all(&host);
 }

@@ -617,6 +617,10 @@ still follow 7.0 and are moving to master
   (the link was removed or renamed), it shows the status the link had when
   it was opened, where Linux reads the link's inode and shows it as it is
   now (with no link left, after a removal).
+- **The mode and times by a read-only descriptor on Windows**: in a host
+  directory mounted on a Windows host, `fchmod` and `futimens` of a descriptor
+  opened for reading only are `EACCES`, as the host's handle has no right to
+  change the file's attributes, where Linux asks only who owns the file.
 - **Network**: without an allow list (`--allow-net`,
   `Config::with_network`, or the JavaScript `network` option, which a
   browser needs a [relay](./relay) for) `socket()` returns `EAFNOSUPPORT` for every family.

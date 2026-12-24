@@ -293,12 +293,12 @@ impl FileSystem for MountedFs {
         }
         out
     }
-}
-impl HostFs for MountedFs {
-    fn root(&self) -> &[u8] {
-        &self.root
-    }
-    fn open(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn open_on_device(
+        &self,
+        p: &[u8],
+        f: u32,
+        m: u32,
+    ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
         if f & (64 | 65536) == 64 | 65536 {
             return Err(Errno::EINVAL);
         }
@@ -306,8 +306,24 @@ impl HostFs for MountedFs {
             return Err(Errno::EEXIST);
         }
         let p = self.resolve(p, f & 131072 == 0, f & 64 != 0)?;
-        let (_, fs, p) = self.route(&p)?;
-        fs.open(&p, f, m)
+        let (i, fs, p) = self.route(&p)?;
+        // As [`Self::mounts`] numbers them, the in-memory root first unless a
+        // mount covers it, whose number it has then.
+        let root = self.mounts.iter().position(|(point, _)| point == b"/");
+        let index = match root {
+            Some(root) => i.min(root),
+            None if i == self.mounts.len() => 0,
+            None => i + 1,
+        };
+        Ok((fs.open(&p, f, m)?, Some(index as u64 + 1)))
+    }
+}
+impl HostFs for MountedFs {
+    fn root(&self) -> &[u8] {
+        &self.root
+    }
+    fn open(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.open_on_device(p, f, m).map(|(file, _)| file)
     }
     fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
         self.raw_metadata(&self.resolve(p, follow, false)?)
@@ -913,6 +929,38 @@ mod mount_tests {
             assert_eq!(append.write_at(0, b"!").unwrap(), 1);
             assert_eq!(file.read_at(0, &mut buf).unwrap(), 8);
             assert_eq!(&buf, b"abcdXYZ!");
+        }
+    }
+    /// An open names the mount its file is on as the list of the mounts does,
+    /// a link into another one followed.
+    #[test]
+    fn an_open_names_the_mount_the_file_is_on() {
+        let x = Fixture::new();
+        for rooted in [false, true] {
+            let mut fs = MountedFs::new(MemFs::new());
+            let mut points = vec!["/a", "/longer"];
+            if rooted {
+                points.push("/");
+            }
+            for point in points {
+                let host = x.root.join(format!("on{}", point.replace('/', "-")));
+                std::fs::create_dir_all(host.join("longer")).unwrap();
+                std::fs::create_dir_all(host.join("a")).unwrap();
+                let host = Arc::new(paludarium_host::NativeFs::new(&host).unwrap());
+                fs.mount(point.into(), host).unwrap();
+            }
+            fs.symlink(b"/longer/f", b"/l").unwrap();
+            let at = |point: &[u8]| {
+                let mounts = fs.mounts();
+                let found = mounts.iter().find(|mount| mount.path == point);
+                Some(found.unwrap().device)
+            };
+            for (path, point) in [("/f", "/"), ("/a/f", "/a"), ("/longer/f", "/longer")] {
+                let (_, on) = fs.open_on_device(path.as_bytes(), 0o102, 0o600).unwrap();
+                assert_eq!(on, at(point.as_bytes()), "{path} {rooted}");
+            }
+            let (_, on) = fs.open_on_device(b"/l", 0, 0).unwrap();
+            assert_eq!(on, at(b"/longer"), "{rooted}");
         }
     }
 }

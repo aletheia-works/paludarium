@@ -2689,16 +2689,23 @@ impl HostFs for CoherentFs {
         let truncating = truncation
             .as_deref()
             .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
-        let opened = self.inner.open(path, flags, mode);
+        let opened = self.inner.open_held(path, flags, mode);
         drop(truncating);
-        let inner = match opened {
-            Err(Errno::EISDIR) if quiet.is_some() => self.inner.open(path, flags & !3, mode)?,
+        let (inner, on) = match opened {
+            Err(Errno::EISDIR) if quiet.is_some() => {
+                self.inner.open_held(path, flags & !3, mode)?
+            }
             result => result?,
         };
         let created = matches!(existed, Some(None)) && flags & O_CREAT != 0;
         if created {
             notify.created(&*self.inner, path);
         }
+        // One from start-up that the open found is not kept in use.
+        let on = match on {
+            held @ Some(_) => OnMount { pin: None, held },
+            None => OnMount::at(&*self.inner, path, follow),
+        };
         if making && let Ok(stat) = inner.stat() {
             self.caches
                 .write_hints
@@ -2711,7 +2718,7 @@ impl HostFs for CoherentFs {
                 Arc::clone(&self.inner),
                 self.inner.device(path),
                 Arc::new(Mutex::new(Place::opened_at(&self.inner, path))),
-                OnMount::at(&*self.inner, path, follow),
+                on,
                 Arc::clone(&self.whole),
             ),
             key: OnceLock::new(),

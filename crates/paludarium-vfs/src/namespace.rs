@@ -1747,6 +1747,36 @@ impl NamespacedFs {
             || self.fast_for(path)
                 && (self.root != b"/" || self.lower.metadata(path, follow).is_ok())
     }
+    /// [`HostFs::open`] through the mounts, one name at a time.
+    fn open_walked(
+        &self,
+        path: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Result<Arc<dyn FileHandle>, Errno> {
+        const O_CREAT: u32 = 0o100;
+        const O_EXCL: u32 = 0o200;
+        const O_DIRECTORY: u32 = 0o200000;
+        const O_NOFOLLOW: u32 = 0o400000;
+        if flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY {
+            return Err(Errno::EINVAL);
+        }
+        let entries = self.table.snapshot();
+        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL
+            && self.walk(&entries, path, false, false, true).is_ok()
+        {
+            return Err(Errno::EEXIST);
+        }
+        let loc = self.walk(
+            &entries,
+            path,
+            flags & O_NOFOLLOW == 0,
+            flags & O_CREAT != 0,
+            true,
+        )?;
+        let (fs, at) = self.backing(&entries, &loc);
+        fs.open(&at, flags, mode)
+    }
     /// The boot mount a call on `path` that goes straight through
     /// ([`Self::fast_found`]) reaches, a link into another one followed: the
     /// only one there is without a walk.
@@ -4458,6 +4488,24 @@ impl FileSystem for NamespacedFs {
         let loc = self.locate(&entries, path);
         Some(self.entry(&entries, &loc).token.unique)
     }
+    fn open_held(
+        &self,
+        path: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Result<(Arc<dyn FileHandle>, Option<HeldMount>), Errno> {
+        let quick = self.quick(&[path], || self.view.open_on_device(path, flags, mode));
+        let Some(opened) = quick else {
+            return Ok((self.open_walked(path, flags, mode)?, None));
+        };
+        let (file, on) = opened?;
+        let entries = self.table.snapshot();
+        let held = entries.iter().find(|e| {
+            !e.runtime() && matches!(e.backing, Backing::Boot { device, .. } if Some(device) == on)
+        });
+        let held = held.map(|e| HeldMount(Arc::clone(&e.token) as Arc<dyn Pinned>));
+        Ok((file, held))
+    }
     fn held_mount(&self, path: &[u8], follow: bool) -> Option<HeldMount> {
         let entries = self.table.snapshot();
         let token = if self.fast_found(path, follow) {
@@ -4561,28 +4609,7 @@ impl HostFs for NamespacedFs {
         if let Some(out) = self.quick(&[path], || self.view.open(path, flags, mode)) {
             return out;
         }
-        const O_CREAT: u32 = 0o100;
-        const O_EXCL: u32 = 0o200;
-        const O_DIRECTORY: u32 = 0o200000;
-        const O_NOFOLLOW: u32 = 0o400000;
-        if flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY {
-            return Err(Errno::EINVAL);
-        }
-        let entries = self.table.snapshot();
-        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL
-            && self.walk(&entries, path, false, false, true).is_ok()
-        {
-            return Err(Errno::EEXIST);
-        }
-        let loc = self.walk(
-            &entries,
-            path,
-            flags & O_NOFOLLOW == 0,
-            flags & O_CREAT != 0,
-            true,
-        )?;
-        let (fs, at) = self.backing(&entries, &loc);
-        fs.open(&at, flags, mode)
+        self.open_walked(path, flags, mode)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
         if let Some(out) = self.quick(&[path], || self.view.metadata(path, follow)) {

@@ -286,6 +286,26 @@ pub trait FileSystem: HostFs {
     fn held_mount(&self, _path: &[u8], _follow: bool) -> Option<HeldMount> {
         None
     }
+    /// [`HostFs::open`], and the mount the file is on where the open finds it
+    /// on its way; else [`Self::held_mount`] looks for it.
+    fn open_held(
+        &self,
+        path: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Result<(Arc<dyn FileHandle>, Option<HeldMount>), Errno> {
+        Ok((self.open(path, flags, mode)?, None))
+    }
+    /// [`HostFs::open`], and the device of the mount among [`Self::mounts`]
+    /// that the file is on where the open knows it.
+    fn open_on_device(
+        &self,
+        path: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
+        Ok((self.open(path, flags, mode)?, None))
+    }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
     /// mountinfo shows.
     fn statfs_flags(&self, _path: &[u8]) -> u64 {

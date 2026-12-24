@@ -14493,8 +14493,10 @@ fn generated_target(
     // The jump leaves the trailing slash behind; it still asks for a
     // directory, wherever the walk ends.
     if p.ends_with(b"/") {
-        let mode = if Generated::of(&target).kernels() {
-            generated_stat(c, &target, true)?.ok_or(error)?.0.mode
+        let linked = crate::devices::through_link(&target);
+        let linked = linked.as_ref().unwrap_or(&target);
+        let mode = if Generated::of(linked).kernels() {
+            generated_stat(c, linked, true)?.ok_or(error)?.0.mode
         } else {
             c.files
                 .fs()
@@ -14768,14 +14770,18 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
         }
         None => lookup_linked(c, AT_FDCWD, raw, true)?.0,
     };
+    // The links of processes are below `/proc`, and `/dev/fd` leads there:
+    // the walk has ended at the file's own path, wherever it went through.
+    let made = Generated::of(&p);
+    let linked = made.mounted();
     // A descriptor's link leads to its directory, looked up once, as another
     // thread may put another file there.
-    if let Some(d) = linked_descriptor(c, &p)? {
+    if linked && let Some(d) = linked_descriptor(c, &p)? {
         return descriptor_entered(c, d);
     }
     // A magic link to a directory (`/proc/self/cwd`) is jumped through, so
     // the directory is where it leads.
-    if let Some(target) = magic_link_directory(c, &p) {
+    if linked && let Some(target) = magic_link_directory(c, &p) {
         let target = jumped_to(target?)?;
         let (file, place) = jumped_place(c, target);
         let stat = path_stat(c, &file, true)?;
@@ -14790,7 +14796,7 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
         task_directory_entered(c, &p)?;
         return Ok((shown, stat));
     }
-    let p = if p == b"/" || Generated::of(&p).kernels() {
+    let p = if p == b"/" || made.kernels() {
         p
     } else {
         // The directory itself, its `.`, `..` and links taken, as Linux

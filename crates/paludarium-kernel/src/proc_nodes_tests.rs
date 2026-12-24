@@ -1067,3 +1067,121 @@ fn a_restricted_walk_finds_the_magic_links_of_a_mounted_proc() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+/// `chdir` and `chroot` go where a link of a process leads, however the
+/// path comes to the link: by another proc file system, a bind mount,
+/// symbolic links before it and to it, `/dev/fd`, a relative path, or from
+/// below another root.
+#[test]
+fn a_link_of_a_process_is_followed_by_every_way_to_it() {
+    let new = || {
+        let mut e = Env::new();
+        mounted(&mut e, "/tmp/p");
+        for at in ["/tmp/b", "/tmp/r", "/tmp/r/x"] {
+            assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+        }
+        mounted(&mut e, "/tmp/r/p");
+        let (from, to) = (e.put(4, "/proc"), e.put(5, "/tmp/b"));
+        assert_eq!(e.call(MOUNT, [from, to, 0, 4096, 0]), 0);
+        e.k.set_executable(b"/tmp/m/f");
+        let fd = e.on(OPEN, "/tmp/m/in", [0, 0]);
+        for (target, at) in [
+            ("/proc/self/cwd", "/tmp/cwd"),
+            ("/proc/self/root", "/tmp/root"),
+            ("/proc/self", "/tmp/self"),
+            ("/tmp/p/self/cwd", "/tmp/pcwd"),
+            ("/tmp/p/self", "/tmp/pself"),
+            ("/tmp/cwd", "/tmp/twice"),
+            ("p/self/root", "/tmp/r/root"),
+            (&format!("/dev/fd/{fd}"), "/tmp/dev"),
+            (&format!("/proc/self/fd/{fd}"), "/tmp/fd"),
+        ] {
+            assert_eq!(e.two(88, target, at), 0);
+        }
+        (e, fd)
+    };
+    let fd = new().1;
+    let mut rows = Vec::new();
+    let work = "/tmp/m/d";
+    for proc in ["/proc", "/tmp/p", "/tmp/b", "/tmp/r/p"] {
+        for after in ["", "/", "/."] {
+            rows.push(("/", work, format!("{proc}/self/cwd{after}"), work));
+            rows.push(("/", work, format!("{proc}/self/root{after}"), "/"));
+            rows.push(("/", work, format!("{proc}/1/fd/{fd}{after}"), "/tmp/m/in"));
+            rows.push(("/", work, format!("{proc}/self/exe{after}"), "-20"));
+        }
+        rows.push(("/", work, format!("{proc}/self/fd/99"), "-2"));
+        rows.push(("/", work, format!("{proc}/self/none"), "-2"));
+    }
+    for after in ["", "/", "/."] {
+        for (path, wanted) in [
+            ("/tmp/cwd", work),
+            ("/tmp/root", "/"),
+            ("/tmp/self/cwd", work),
+            ("/tmp/self/root", "/"),
+            ("/tmp/self/exe", "-20"),
+            ("/tmp/pcwd", work),
+            ("/tmp/pself/cwd", work),
+            ("/tmp/pself/exe", "-20"),
+            ("/tmp/twice", work),
+            ("/tmp/dev", "/tmp/m/in"),
+            ("/tmp/fd", "/tmp/m/in"),
+        ] {
+            rows.push(("/", work, format!("{path}{after}"), wanted));
+        }
+        rows.push(("/", work, format!("/dev/fd/{fd}{after}"), "/tmp/m/in"));
+    }
+    for at in ["/proc/1", "/tmp/p/1", "/tmp/b/1", "/tmp/r/p/1"] {
+        for (path, wanted) in [
+            ("cwd", at),
+            ("cwd/", at),
+            ("root", "/"),
+            ("../self/cwd", at),
+            ("../self/root", "/"),
+            ("exe", "-20"),
+            ("fd/99", "-2"),
+        ] {
+            rows.push(("/", at, path.into(), wanted));
+        }
+        rows.push(("/", at, format!("fd/{fd}"), "/tmp/m/in"));
+    }
+    for (at, path, wanted) in [
+        ("/x", "/p/self/cwd", "/x"),
+        ("/x", "/p/self/root", "/"),
+        ("/x", "/root", "/"),
+        ("/x", "../p/self/cwd/", "/x"),
+        ("/p/1", "cwd", "/p/1"),
+        ("/p/1", "root", "/"),
+        ("/p/1", "exe", "-20"),
+    ] {
+        rows.push(("/tmp/r", at, path.into(), wanted));
+    }
+    let mut wrong = Vec::new();
+    for (root, at, path, wanted) in rows {
+        let mut went = Vec::new();
+        for n in [80, 161] {
+            let (mut e, _) = new();
+            assert_eq!(e.on(161, root, [0, 0]), 0);
+            assert_eq!(e.on(80, at, [0, 0]), 0, "{root} {at}");
+            let there = wanted.starts_with('/');
+            assert!(!there || e.on(4, wanted, [OUT, 0]) == 0, "{wanted}");
+            let place = identity(&e);
+            let done = e.on(n, &path, [0, 0]);
+            went.push(if done != 0 {
+                done.to_string()
+            } else if e.on(4, if n == 80 { "." } else { "/" }, [OUT, 0]) != 0
+                || identity(&e) != place
+            {
+                "elsewhere".into()
+            } else if n == 80 {
+                name_of(&mut e, None)
+            } else {
+                wanted.into()
+            });
+        }
+        println!("row {root} {at} {path}: {went:?}");
+        if went != [wanted, wanted] {
+            wrong.push(format!("{root} {at} {path}: {went:?}, not {wanted}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

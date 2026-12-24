@@ -195,8 +195,8 @@ pub(super) fn reads(insns: &[Insn], landings: &Landings) -> (Vec<Mask>, usize) {
 
 /// The least that `read_from` gives for each instruction from what it
 /// gives for those it leads to, `nothing` at first, and how many times it
-/// was asked: once each, once more for a jump back, and then at most twice
-/// for each bit of an `M`. `calls` are those of functions, where what
+/// was asked: once each, once more for a jump back or a call of a function
+/// before it, and then at most twice for each bit of an `M`. `calls` are those of functions, where what
 /// `read_from` gives for one depends on where the function begins.
 pub(super) fn solve<M: Copy + PartialEq>(
     insns: &[Insn],
@@ -210,13 +210,18 @@ pub(super) fn solve<M: Copy + PartialEq>(
     let mut read = vec![nothing; insns.len()];
     let mut work: Vec<u32> = Vec::new();
     let mut waits = vec![false; insns.len()];
+    let calls_of = |i: usize| calls.map_or(&[][..], |calls| calls.at(i));
     // Instructions come after those they lead to but where a jump goes
-    // back, so one pass from the end finds all else.
+    // back or a function called is before its caller, so one pass from the
+    // end finds all else.
     for i in (0..insns.len()).rev() {
         read[i] = read_from(&read, i);
-        if next(insns, i).1.is_some_and(|to| to <= i) {
-            work.push(i as u32);
-            waits[i] = true;
+        let back = next(insns, i).1.is_some_and(|to| to <= i);
+        let after = calls_of(i).iter().filter(|&&call| call as usize > i);
+        for &again in back.then_some(i as u32).iter().chain(after) {
+            if !std::mem::replace(&mut waits[again as usize], true) {
+                work.push(again);
+            }
         }
     }
     let mut looked = insns.len();
@@ -230,9 +235,8 @@ pub(super) fn solve<M: Copy + PartialEq>(
         }
         read[i] = now;
         let before = i.checked_sub(1).filter(|&b| next(insns, b).0);
-        let calls = calls.map_or(&[][..], |calls| calls.at(i));
         let before = before.map(|b| b as u32);
-        for from in before.iter().chain(landings.at(i)).chain(calls) {
+        for from in before.iter().chain(landings.at(i)).chain(calls_of(i)) {
             if !std::mem::replace(&mut waits[*from as usize], true) {
                 work.push(*from);
             }
@@ -340,6 +344,40 @@ mod tests {
 
     /// However a program's jumps go, an instruction is looked at a bounded
     /// number of times, so that a guest cannot make the pass slow.
+    /// What a function reads through one it calls is found wherever that
+    /// one is, before it too.
+    #[test]
+    fn a_call_reads_what_a_function_before_its_caller_reads() {
+        let (mov, exit) = (insn(0xb7, 0, 0, 0, 0), insn(0x95, 0, 0, 0, 0));
+        let call = |off: i32| insn(0x85, 0, 1, 0, off);
+        // The program calls the function at 5, which calls the one at 3.
+        let p = [
+            call(4),
+            mov,
+            exit,
+            insn(0xbf, 0, 1, 0, 0),
+            exit,
+            call(-3),
+            exit,
+        ];
+        check(&p);
+        assert_eq!(reads(&p, &Landings::new(&p)).0[0], bit(1));
+        // Through one more, the last first.
+        let p = [
+            call(6),
+            mov,
+            exit,
+            insn(0xbf, 0, 3, 0, 0),
+            exit,
+            call(-3),
+            exit,
+            call(-3),
+            exit,
+        ];
+        check(&p);
+        assert_eq!(reads(&p, &Landings::new(&p)).0[0], bit(3));
+    }
+
     #[test]
     fn the_work_is_linear_in_the_program() {
         let (small, large) = (check(&chain_back(5_000)), check(&chain_back(50_000)));

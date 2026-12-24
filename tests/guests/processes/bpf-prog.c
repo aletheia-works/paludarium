@@ -4840,6 +4840,13 @@ static int case_trace(void) {
           MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
           I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 1), EXIT(),
           MOV_REG(0, 3), EXIT());
+    TRACE("a function that gives them to one before it reading R3", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1),
+          MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
+          I(0x85, 0, 1, 0, 6), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(0, 3), EXIT(),
+          I(0x85, 0, 1, 0, -3), EXIT());
+    TRACE("a copy told to be 0, read by a function before the one called", CALL(7), I(0xbc, 6, 0, 0, 0),
+          MOV_REG(3, 6), I(0x55, 6, 0, 3, 0), I(0x85, 0, 1, 0, 8), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0),
+          EXIT(), JEQ(3, 0, 1), MOV_REG(0, 9), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, -5), EXIT());
     TRACE("a function that gives them to a function reading none", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1),
           MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
           I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 1), EXIT(),

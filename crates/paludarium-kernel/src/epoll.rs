@@ -72,23 +72,31 @@ impl Interest {
             let unwoken = !keyed && self.reported(ready).is_some();
             return unwoken.then_some(Found { at: None, unwoken });
         }
-        let at = self.first_wake(keyed, (now.0 != self.seen.0, now.1 != self.seen.1));
+        // One the interest does not wait for has no place of its own; it
+        // stands for a wake-up with no key, or is found not ready.
+        let at = self.first_wake().or_else(|| {
+            let (input, output) = self.wakes.as_ref()?.get();
+            [
+                (now.0 != self.seen.0, input),
+                (now.1 != self.seen.1, output),
+            ]
+            .into_iter()
+            .filter_map(|(moved, at)| (moved && at != 0).then_some(at))
+            .min()
+        });
         Some(Found { at, unwoken: false })
     }
-    /// The first wake-up it heard, of those for input and for output that
-    /// count in `ways`; of a file with `keyed` wake-ups, one it waits for.
-    fn first_wake(&self, keyed: bool, ways: (bool, bool)) -> Option<u64> {
+    /// When its file first woke for what it waits for since it last looked:
+    /// its place on the ready list, whether or not the file is still ready
+    /// ([`State::listen`]). An interest in neither input nor output takes a
+    /// wake-up either way.
+    fn first_wake(&self) -> Option<u64> {
         let (input, output) = self.wakes.as_ref()?.get();
-        let keyed = keyed && self.events & (INPUT_KEYS | OUTPUT_KEYS) != 0;
-        let heard = |counts: bool, keys: u32| counts && (!keyed || self.events & keys != 0);
-        [
-            heard(ways.0, INPUT_KEYS).then_some(input),
-            heard(ways.1, OUTPUT_KEYS).then_some(output),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|&at| at != 0)
-        .min()
+        let either = self.events & (INPUT_KEYS | OUTPUT_KEYS) == 0;
+        [(INPUT_KEYS, input), (OUTPUT_KEYS, output)]
+            .into_iter()
+            .filter_map(|(keys, at)| ((either || self.events & keys != 0) && at != 0).then_some(at))
+            .min()
     }
     /// What it would report as its file is, without polling that.
     fn ready(&self) -> Option<(u32, u64, u64)> {
@@ -175,6 +183,26 @@ impl State {
     /// last looked ([`FileHandle::watch_wakes`]) goes where that puts it,
     /// another at the end, in descriptor order. A one-shot that fired is
     /// not woken. Gives those that went on the list ready but not woken.
+    ///
+    /// When a file goes on the list, on Linux and here, on every host:
+    ///
+    /// - `EPOLL_CTL_ADD` watches the file, then polls it. The first of these
+    ///   to find something lists it: a wake-up for what the interest waits
+    ///   for, at that time, or the poll, once it is done.
+    /// - `EPOLL_CTL_MOD` polls it too, and leaves one that is on the list, or
+    ///   that woke for what it waited for, where that put it.
+    /// - A wake-up for something else does nothing: reading an eventfd wakes
+    ///   for `EPOLLOUT`, which an interest in `EPOLLIN` passes over.
+    /// - One that is on the list stays in its place, though it is read empty
+    ///   or wakes again, until a wait polls it: that takes it off, or puts a
+    ///   level-triggered report back at the end.
+    /// - A one-shot that fired takes no wake-up until `EPOLL_CTL_MOD`.
+    ///
+    /// Linux lists a file as it wakes. Here the file notes the time of its
+    /// first wake-up each way ([`Interest::first_wake`]), and the next wait
+    /// lists it at that time. Hosts differ only in what time that is for a
+    /// connection to the host, and a file that does not note it is listed
+    /// as a wait finds it.
     ///
     /// It looks at the files that told of a change and at those that do not
     /// tell of every one. One on the list already is polled before it leaves
@@ -365,8 +393,12 @@ impl EpollInstance {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.forget_closed();
         let key = (fd, identity);
-        // `ep_modify` leaves one on the list where it is.
-        let kept = state.interests.get(&key).and_then(|i| i.listed);
+        // `ep_modify` leaves one on the list where it is, and one that woke
+        // is on Linux's list already, before a wait puts it on ours.
+        let kept = state.interests.get(&key).and_then(|i| {
+            let woke = || i.enabled.then(|| i.first_wake()).flatten();
+            i.listed.or_else(woke)
+        });
         match op {
             1 if state.interests.contains_key(&key) => return Err(Errno::EEXIST),
             2 => {
@@ -407,10 +439,8 @@ impl EpollInstance {
                     wakes,
                     told,
                 };
-                // One that woke since it was watched is on the list since
-                // then, whatever the poll found (`ep_poll_callback`).
                 let listed = kept
-                    .or_else(|| interest.first_wake(file.keyed_wakeups(), (true, true)))
+                    .or_else(|| interest.first_wake())
                     .or_else(|| ready.then(crate::events::wake_stamp));
                 state.interests.insert(key, interest);
                 if let Some(at) = listed {
@@ -1004,7 +1034,7 @@ mod events_tests {
     /// read what it gives.
     #[derive(Default)]
     struct Told {
-        ready: Mutex<(u32, u64)>,
+        ready: Mutex<(u32, u64, u64)>,
         watchers: paludarium_host::WakeWatchers,
         looks: std::sync::atomic::AtomicUsize,
         during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1016,9 +1046,16 @@ mod events_tests {
     impl Told {
         fn wake(&self, mask: u32) {
             let mut ready = self.ready.lock().unwrap();
-            *ready = (mask, ready.1 + 1);
+            *ready = (mask, ready.1 + 1, ready.2);
             drop(ready);
             self.watchers.woke(true, false);
+        }
+        /// It is read empty, which wakes for output, as an eventfd does.
+        fn drain(&self) {
+            let mut ready = self.ready.lock().unwrap();
+            *ready = (OUT, ready.1, ready.2 + 1);
+            drop(ready);
+            self.watchers.woke(false, true);
         }
         fn looks(&self) -> usize {
             self.looks.swap(0, std::sync::atomic::Ordering::SeqCst)
@@ -1027,12 +1064,12 @@ mod events_tests {
     impl FileHandle for Told {
         fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
             self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let (mask, epoch) = *self.ready.lock().unwrap();
+            let ready = *self.ready.lock().unwrap();
             let during = self.during.lock().unwrap().take();
             if let Some(during) = during {
                 during();
             }
-            Ok((mask, epoch, 0))
+            Ok(ready)
         }
         fn watch_wakes(&self, waiter: &Arc<FirstWakes>) -> bool {
             self.watchers.add(waiter);
@@ -1115,36 +1152,113 @@ mod events_tests {
         events.sort_unstable();
         assert_eq!(events, vec![(IN, 0), (IN, 1)]);
     }
-    /// A file that wakes as `epoll_ctl` adds it, and is read before that
-    /// polls it, is on the ready list since then, as Linux's
-    /// `ep_poll_callback` puts it there; a wait that finds it not ready
-    /// takes it off, and it goes to its next wake-up's place.
+    /// When a file goes on the ready list, by the rules [`State::listen`]
+    /// gives, for a file that tells of every change and one that does not.
+    ///
+    /// Each step names a file, `a` or `b`, and what is done to it: `+` adds
+    /// it and `~` changes it, both edge-triggered, for input, or with `o` for
+    /// output, or with `1` for one input; `-` takes it out; `w` writes to it,
+    /// and `d` reads it empty. What is in brackets happens within the
+    /// `epoll_ctl`, after the file is watched and before it is polled. `?`
+    /// is a wait.
     #[test]
-    fn a_wake_up_while_epoll_ctl_adds_a_file_has_its_place() {
-        for untold in [false, true] {
-            for waits in [false, true] {
+    fn a_file_goes_on_the_ready_list_when_linux_puts_it_there() {
+        let table = [
+            ("the order they woke", "a+ b+ bw aw", "ba"),
+            ("ready as it is added", "aw b+ a+ bw", "ab"),
+            ("read empty, but listed", "a+ b+ aw ad bw aw", "ab"),
+            (
+                "read empty, and a wait finds it",
+                "a+ b+ aw ad ? bw aw",
+                "ba",
+            ),
+            ("read empty after its report", "a+ b+ aw ? ad bw aw", "ba"),
+            ("woken as it is added", "b+ a+[w] bw", "ab"),
+            ("and read empty", "b+ a+[wd] bw aw", "ab"),
+            ("and a wait finds it", "b+ a+[wd] ? bw aw", "ba"),
+            ("read empty as it is added", "aw b+ a+[d] bw aw", "ba"),
+            ("changed before a wait", "a+ b+ aw bw a~", "ab"),
+            ("and read empty before that", "a+ b+ aw ad bw aw a~", "ab"),
+            ("changed after its report", "a+ b+ aw ? bw a~", "ba"),
+            ("woken as it is changed", "a+ b+ aw ? ad bw a~[w]", "ba"),
+            (
+                "read empty as it is changed",
+                "a+ b+ aw ? a~[d] bw aw",
+                "ba",
+            ),
+            ("taken out and added", "a+ b+ aw bw a- a+", "ba"),
+            (
+                "one-shot, woken after it fired",
+                "a+1 b+ aw ? ad aw bw a~",
+                "ba",
+            ),
+            (
+                "one-shot, armed while empty",
+                "a+1 b+ aw ? ad a~1 bw aw",
+                "ba",
+            ),
+            (
+                "one-shot, armed as it wakes",
+                "a+1 b+ aw ? ad a~1[w] bw",
+                "ab",
+            ),
+            ("for output, read empty", "a+o b+ ad bw", "ab"),
+            ("for output, written first", "a+o b+ aw bw ad", "ba"),
+            ("changed to output", "a+ b+ aw ? ad bw a~o", "ba"),
+        ];
+        for (name, steps, order) in table {
+            for untold in [false, true] {
                 let (e, _) = setup();
-                let new = || {
+                let files = [(); 2].map(|()| {
                     Arc::new(Told {
                         untold,
                         ..Told::default()
                     })
+                });
+                let act = |file: &Told, step: char| match step {
+                    'w' => file.wake(IN),
+                    'd' => file.drain(),
+                    _ => panic!("{step}"),
                 };
-                let (a, b) = (new(), new());
-                e.control(1, 2, Arc::clone(&b) as _, IN, 2).unwrap();
-                let changes = Arc::clone(&a);
-                *a.watched.lock().unwrap() = Some(Box::new(move || {
-                    changes.wake(IN);
-                    changes.wake(0);
-                }));
-                e.control(1, 1, Arc::clone(&a) as _, IN, 1).unwrap();
-                if waits {
-                    assert_eq!(e.collect(2), vec![]);
+                for step in steps.split(' ') {
+                    if step == "?" {
+                        e.collect(2);
+                        continue;
+                    }
+                    let n = usize::from(step.starts_with('b'));
+                    let file = &files[n];
+                    let op = match &step[1..2] {
+                        "+" => 1,
+                        "-" => 2,
+                        "~" => 3,
+                        _ => {
+                            act(file, step.chars().nth(1).unwrap());
+                            continue;
+                        }
+                    };
+                    let (how, within) = step[2..].split_once('[').unwrap_or((&step[2..], ""));
+                    if !within.is_empty() {
+                        let within = within.trim_end_matches(']').to_owned();
+                        let changes = Arc::clone(file);
+                        *file.watched.lock().unwrap() = Some(Box::new(move || {
+                            within.chars().for_each(|c| act(&changes, c))
+                        }));
+                    }
+                    let events = ET
+                        | match how {
+                            "o" => OUT,
+                            "1" => IN | ONESHOT,
+                            _ => IN,
+                        };
+                    e.control(op, n as u32, Arc::clone(file) as _, events, n as u64)
+                        .unwrap();
                 }
-                b.wake(IN);
-                a.wake(IN);
-                let order = if waits { [2, 1] } else { [1, 2] };
-                assert_eq!(e.collect(2), order.map(|n| (IN, n)), "{untold} {waits}");
+                let listed: String = e
+                    .collect(2)
+                    .iter()
+                    .map(|&(_, n)| if n == 0 { 'a' } else { 'b' })
+                    .collect();
+                assert_eq!(listed, order, "{name}: {steps}, untold {untold}");
             }
         }
     }

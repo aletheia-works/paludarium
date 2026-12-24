@@ -128,6 +128,17 @@ static I run(I *o) {
  o[0]=wait(e,got,1,0);S(72,q[1],1031,1<<17);o[1]=wait(e,got,1,0);
  sc(53,1,1|NB,0,(U)q,0,0);int small=8192;sc(54,q[1],1,7,(U)&small,4,0);while(S(1,q[1],fill,4096)>0){}e=ep();ctl(e,1,q[1],4,7);
  o[2]=wait(e,got,1,0);sc(54,q[1],1,7,(U)&size,4,0);o[3]=wait(e,got,1,0);return 0;}
+ /* The order of the ready list, as the first file times ten and the second:
+    one read empty after its report, whose wake-up for output an interest in
+    input passes over; one changed after it woke; one changed after its
+    report, still ready; and one read empty before a wait, which keeps its
+    place. */
+ if(id==93){struct Ev got[2];for(int n=0;n<4;n++){I a=event(0,NB),c=event(0,NB);
+ e=ep();ctl(e,1,a,1|ET,1);ctl(e,1,c,1|ET,2);put(a,1);
+ if(n==0||n==2)wait(e,got,2,0);
+ if(n==0||n==3)get(a,&x);
+ put(c,1);if(n==0||n==3)put(a,1);else ctl(e,3,a,1|ET,1);
+ got[0].data=got[1].data=0;wait(e,got,2,0);o[n]=got[0].data*10+got[1].data;}return 0;}
  /* 82 and 83 run with a stdout whose reader is gone, and report on stderr:
     a write there is EPIPE and raises SIGPIPE, which 82 blocks (pending
     after it) and 83 leaves to kill the process. */

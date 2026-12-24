@@ -330,12 +330,34 @@ const INNER: u8 = MAX_USED_MAPS as u8;
 /// not null.
 const MAP_OF_MAPS: u8 = 0x80;
 
-/// The sizes a helper goes by of what it is given.
-fn sizes(shape: MapShape) -> unread_slots::MapSizes {
-    unread_slots::MapSizes {
-        key: shape.key_size,
-        value: shape.value_size,
+/// The sizes of the map the BPF_LD_IMM64 at `at` names, and else the most
+/// that any of `maps`, or a map one of them holds, has.
+fn map_sizes(
+    loads: &std::collections::BTreeMap<usize, (u8, Option<u32>)>,
+    maps: &[MapShape],
+    at: Option<usize>,
+) -> unread_slots::MapSizes {
+    let named = at.and_then(|at| match loads.get(&at) {
+        Some(&(map, None)) => Some(shape_of(maps, map)),
+        _ => None,
+    });
+    if let Some(MapShape {
+        key_size,
+        value_size,
+        ..
+    }) = named
+    {
+        return unread_slots::MapSizes {
+            key: key_size,
+            value: value_size,
+        };
     }
+    let all = maps.iter().flat_map(|map| {
+        let held = map.inner.map(|inner| (inner.key_size, inner.value_size));
+        held.into_iter().chain([(map.key_size, map.value_size)])
+    });
+    let (key, value) = all.fold((0, 0), |(k, v), (key, value)| (k.max(key), v.max(value)));
+    unread_slots::MapSizes { key, value }
 }
 
 /// The shape of the map of index `map`: one of `maps`, or the
@@ -2359,12 +2381,7 @@ impl Walk {
         let at = s.insn;
         let calls: Vec<usize> = s.callers.iter().map(|caller| caller.ret - 1).collect();
         let (starts, loads, maps) = (&self.starts, &self.loads, &self.maps);
-        let map_sizes = |i: usize| {
-            let &(map, None) = loads.get(&i)? else {
-                return None;
-            };
-            Some(sizes(shape_of(maps, map)))
-        };
+        let map_sizes = |at: Option<usize>| map_sizes(loads, maps, at);
         let mut program = None;
         let frames = s.callers.iter_mut().map(|caller| &mut caller.stack);
         for (frame, stack) in frames.chain([&mut s.stack]).enumerate() {
@@ -2600,12 +2617,7 @@ impl Walk {
                 }
                 Err(mut refused) => {
                     if let Some(about) = refused.about.take().filter(|_| options.explain) {
-                        let map_sizes = |i: usize| {
-                            let &(map, None) = self.loads.get(&i)? else {
-                                return None;
-                            };
-                            Some(sizes(shape_of(&self.maps, map)))
-                        };
+                        let map_sizes = |at: Option<usize>| map_sizes(&self.loads, &self.maps, at);
                         let path = Path {
                             insns,
                             starts: &self.starts,
@@ -5087,7 +5099,8 @@ mod tests {
     /// read-only array, 6 a queue, 8 a bloom filter of 4-byte values, 10 an
     /// array of four, 11 the same with `BPF_F_INNER_MAP`, 12 an array of
     /// maps of arrays like 10, 13 a hash of maps of read-only hashes like
-    /// 4; any other is no map.
+    /// 4, 14 an array of 16-byte values, 15 a hash with 16-byte keys; any
+    /// other is no map.
     fn maps(fd: i32) -> Result<MapShape, Errno> {
         let shape = |id, kind, key_size, value_size, max_entries, flags| MapShape {
             id,
@@ -5128,6 +5141,7 @@ mod tests {
                 shape(0, map_type::HASH, 8, 8, 16, F_RDONLY_PROG),
             )),
             14 => Ok(shape(140, map_type::ARRAY, 4, 16, 1, 0)),
+            15 => Ok(shape(150, map_type::HASH, 16, 8, 1, 0)),
             7 => Err(Errno::EINVAL),
             _ => Err(Errno::EBADF),
         }
@@ -8551,6 +8565,8 @@ mod tests {
         const QUEUE: i32 = 6;
         // With keys of 4 bytes and values of another size.
         const OTHER: i32 = 14;
+        // With keys of 16.
+        const WIDE: i32 = 15;
         let rows = [
             (
                 "a key in the slot of the fifth copy",
@@ -8903,6 +8919,83 @@ mod tests {
                     mov_reg(3, 7),
                     mov_reg(3, 8),
                     mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "a key in the slot of a sixth, the map from a slot a function put it in",
+                true,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    mov_reg(7, 6),
+                    mov_reg(8, 6),
+                    mov_reg(9, 6),
+                    i(0x63, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x55, 6, 0, 10, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -24),
+                    i(0x85, 0, 1, 0, 10),
+                    ldx(0x18, 1, 10, -24),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -16),
+                    call(1),
+                    ldx(0x00, 0, 0, 0),
+                    mov_reg(3, 7),
+                    mov_reg(3, 8),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                    i(0x7b, 2, 1, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "a key in the slot of a sixth, the fifth's a wider key, of a map a function's function put in a slot",
+                false,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    mov_reg(7, 6),
+                    mov_reg(8, 6),
+                    mov_reg(9, 6),
+                    i(0x7a, 10, 0, -8, 0),
+                    i(0x7a, 10, 0, -16, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    i(0x7b, 10, 1, -24, 0),
+                    i(0x63, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x55, 6, 0, 13, 0),
+                    mov_reg(1, 10),
+                    i(0x07, 1, 0, 0, -24),
+                    i(0x85, 0, 1, 0, 15),
+                    ldx(0x18, 1, 10, -24),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -16),
+                    call(1),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -16),
+                    call(1),
+                    ldx(0x00, 0, 0, 0),
+                    mov_reg(3, 7),
+                    mov_reg(3, 8),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                    i(0x85, 0, 1, 0, 2),
+                    mov(0, 0),
+                    exit(),
+                    i(0x18, 2, 1, 0, WIDE),
+                    i(0, 0, 0, 0, 0),
+                    i(0x7b, 1, 2, 0, 0),
                     mov(0, 0),
                     exit(),
                 ],

@@ -482,7 +482,7 @@ pub(super) struct Path<'a> {
     /// Where each function starts, the main program's first.
     pub(super) starts: &'a [usize],
     /// The size of a value of the map a BPF_LD_IMM64 names, by where it is.
-    pub(super) map_sizes: &'a dyn Fn(usize) -> Option<MapSizes>,
+    pub(super) map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
     /// The instruction refused, and the frame it ran in.
     pub(super) at: usize,
     pub(super) frame: u8,

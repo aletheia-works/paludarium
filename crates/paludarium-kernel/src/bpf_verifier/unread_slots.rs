@@ -13,7 +13,10 @@ use super::{FP, Insn, REGS, alu, atomic, class, constant, func, jmp, mode, size}
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// How large a map's keys and values are.
+/// How large a map's keys and values are: of the map a BPF_LD_IMM64 names,
+/// for a register that has it since, and else the most any map the program
+/// may come by has. Where a map went through a slot or a function is not
+/// followed, so what a helper reads is never taken for less than it is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) struct MapSizes {
     pub(super) key: u32,
@@ -33,11 +36,8 @@ pub(super) const EFFORT: usize = 32_000_000;
 enum At {
     /// Nothing that points into a stack.
     Elsewhere,
-    /// A map with keys and values of these sizes at most, and the
-    /// BPF_LD_IMM64 of the same function that names it, if it is one that
-    /// a register alone had since: only of such a one master takes a value
-    /// as written for certain.
-    Map(MapSizes, Option<u32>),
+    /// The map of the BPF_LD_IMM64 at this instruction.
+    Map(u32),
     /// In a frame's stack, at one of these offsets in order, the last
     /// repeated.
     Frame(u8, [i32; PLACES]),
@@ -51,15 +51,8 @@ enum At {
 }
 
 impl At {
-    /// The same, given to a function or kept in a slot.
-    fn given(self) -> At {
-        match self {
-            At::Map(sizes, _) => At::Map(sizes, None),
-            _ => self,
-        }
-    }
     fn in_a_stack(self) -> bool {
-        !matches!(self, At::Elsewhere | At::Map(..))
+        !matches!(self, At::Elsewhere | At::Map(_))
     }
     fn frame(self) -> Option<u8> {
         match self {
@@ -80,10 +73,6 @@ impl At {
         let of = |certain: bool| if certain { At::Frame } else { At::Perhaps };
         match (self, other) {
             _ if self == other => self,
-            (At::Map(a, _), At::Map(b, _)) => {
-                let (key, value) = (a.key.max(b.key), a.value.max(b.value));
-                At::Map(MapSizes { key, value }, None)
-            }
             (at, not) | (not, at) if at.in_a_stack() && !not.in_a_stack() => {
                 match (at.frame(), at.places()) {
                     (Some(frame), Some((places, _))) => At::Perhaps(frame, places),
@@ -213,8 +202,8 @@ impl Held {
     /// perhaps; where the place is not known, each slot of the frame has
     /// `value` perhaps.
     fn put(&mut self, frame: u8, to: At, bytes: i64, value: At) {
-        let whole = value != At::Elsewhere && bytes == 8;
-        let value = if whole { value.given() } else { At::Elsewhere };
+        let whole = value.in_a_stack() && bytes == 8;
+        let value = if whole { value } else { At::Elsewhere };
         let Some((places, _)) = to.places() else {
             for f in (0..=frame).filter(|&f| to == At::Anywhere || to == At::Somewhere(f)) {
                 self.name((f, OTHERS));
@@ -273,8 +262,6 @@ impl Held {
         let all = kept.reduce(At::or)?;
         Some(match Held::place(frame, from) {
             Some(_) => all,
-            // Whose sizes serve only where it is one.
-            None if matches!(all, At::Map(..)) => all,
             None => all.or(At::Elsewhere),
         })
     }
@@ -321,8 +308,9 @@ impl Ran {
 pub(super) struct Program<'a> {
     pub(super) insns: &'a [Insn],
     starts: &'a [usize],
-    /// Those of the map a BPF_LD_IMM64 names.
-    map_sizes: &'a dyn Fn(usize) -> Option<MapSizes>,
+    /// Those of the map the BPF_LD_IMM64 at an instruction names, or the
+    /// most of all.
+    map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
     /// The numbers known beforehand, which are the lengths a helper is given.
     numbers: constant::Numbers,
     /// Where paths may meet.
@@ -391,7 +379,7 @@ impl<'a> Program<'a> {
     pub(super) fn new(
         insns: &'a [Insn],
         starts: &'a [usize],
-        map_sizes: &'a dyn Fn(usize) -> Option<MapSizes>,
+        map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
     ) -> Program<'a> {
         Program::with(insns, starts, map_sizes, EFFORT)
     }
@@ -400,7 +388,7 @@ impl<'a> Program<'a> {
     pub(super) fn with(
         insns: &'a [Insn],
         starts: &'a [usize],
-        map_sizes: &'a dyn Fn(usize) -> Option<MapSizes>,
+        map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
         effort: usize,
     ) -> Program<'a> {
         let landings = Landings::new(insns);
@@ -573,12 +561,7 @@ impl Question<'_, '_> {
                     _ => At::Elsewhere,
                 };
             }
-            class::LD if insn.ldimm64() => {
-                s[dst] = match (self.program.map_sizes)(i) {
-                    Some(sizes) => At::Map(sizes, Some(i as u32)),
-                    None => At::Elsewhere,
-                };
-            }
+            class::LD if insn.ldimm64() => s[dst] = At::Map(i as u32),
             class::LD if insn.code == 0 => {}
             class::LD => s[..=5].fill(At::Elsewhere),
             _ if insn.class() == class::LDX || loads_acquired(insn) => {
@@ -637,14 +620,12 @@ impl Question<'_, '_> {
                     (ran.reads(ran.start), false)
                 }
                 None => {
-                    // Of a map not known here, or at a size not known, all
-                    // from there up may be read, and none written.
-                    let sizes = match s[1] {
-                        At::Map(sizes, _) => Some(sizes),
+                    let named = match s[1] {
+                        At::Map(at) => Some(at as usize),
                         _ => None,
                     };
-                    let key = sizes.map_or(super::MAX_STACK, |sizes| sizes.key.into());
-                    let value = sizes.map_or(super::MAX_STACK, |sizes| sizes.value.into());
+                    let sizes = (self.program.map_sizes)(named);
+                    let (key, value) = (i64::from(sizes.key), i64::from(sizes.value));
                     let read = match insn.imm {
                         func::MAP_LOOKUP_ELEM | func::MAP_DELETE_ELEM => self.reads(s[2], 0, key),
                         func::MAP_UPDATE_ELEM => {
@@ -660,9 +641,7 @@ impl Question<'_, '_> {
                                 None => (At::Elsewhere, 0),
                             }
                         }
-                        func::MAP_POP_ELEM | func::MAP_PEEK_ELEM
-                            if matches!(s[1], At::Map(_, Some(_))) =>
-                        {
+                        func::MAP_POP_ELEM | func::MAP_PEEK_ELEM if named.is_some() => {
                             (s[2], value)
                         }
                         _ => (At::Elsewhere, 0),
@@ -682,12 +661,13 @@ impl Question<'_, '_> {
         }
         let start = (i as i64 + i64::from(insn.imm) + 1) as usize;
         let callee = self.program.starts.binary_search(&start).ok()?;
-        let arguments = std::array::from_fn(|n| held.regs[n + 1].given());
-        // Its writes there are not followed: what is kept is there perhaps.
-        let kept = held.kept.iter().map(|&(at, a)| match a {
-            At::Map(..) => (at, a),
-            _ => (at, a.or(At::Elsewhere)),
+        let arguments = std::array::from_fn(|n| match held.regs[n + 1] {
+            // Alike to the slot.
+            at if at.in_a_stack() => at,
+            _ => At::Elsewhere,
         });
+        // Its writes there are not followed: what is kept is there perhaps.
+        let kept = held.kept.iter().map(|&(at, a)| (at, a.or(At::Elsewhere)));
         Some((callee, frame + 1, arguments, kept.collect()))
     }
 

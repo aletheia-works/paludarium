@@ -1718,12 +1718,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   そのプロセスを読めない呼び出し元には `EACCES` を返します。同じく `mount` で作ったほうでは、
   ファイルや、ない名前の後ろの `..`（`/tmp/p/version/..`）でディレクトリが開きます。Linux は
   `ENOTDIR` か `ENOENT` で、ここでも `/proc` 自身ではそうなります。`O_CREAT` 付きで開くと、
-  これらと、ファイルの後ろの `.` は、`EISDIR` か `EEXIST` です。`/proc/self/cwd` や `root` が
-  `mount` で作った proc ファイルシステムの中へ導くとき、そのリンクでの `open` は失敗します
-  （`EOPNOTSUPP`、`ENOENT`）。そこでの `open` は、ファイルの後ろの `/` や `.` を受け付け、
-  後ろに `/` が付いたリンクにも `O_NOFOLLOW` を効かせます。`openat2` の
-  `RESOLVE_NO_MAGICLINKS`、`RESOLVE_NO_SYMLINKS`、`RESOLVE_IN_ROOT` は、そこのマジックリンクに
-  気づきません。
+  これらと、ファイルの後ろの `.` は、`EISDIR` か `EEXIST` です。そのルートのディスクリプタから
+  `..` で外へ出るときは、その先で通るディレクトリを検索してよいか（`EACCES`）を確かめません。
 - **プロセスの `net` の中のファイルへのマウント**：Linux master（eeecea75ece2）と同じく、
   何もマウントできません（`ENOENT`）。その修正のない Linux 7.0 ではマウントでき、次に名前を
   引くと外れます。単体テストで確かめ、差分テストでは比べません。

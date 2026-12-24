@@ -6262,10 +6262,11 @@ kernel.
   `chdir` and `chroot` to a magic link that is the last name
   (`/proc/self/cwd`) go to the directory it leads to, which `getcwd` then
   names. For a directory of a proc file system that `mount` made, that is
-  the one in that file system, whichever `/proc` the link is in. A link that is the last name is not jumped
+  the one in that file system, and a descriptor opened by such a link is on
+  that mount and keeps it in use, whichever `/proc` the link is in. A link that is the last name is not jumped
   through by the calls that make, remove or rename that name (`mkdir`,
   `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename` and an `open` with
-  `O_CREAT`), even with a trailing slash. They find the link itself, as
+  `O_CREAT`, unless `O_PATH` drops it), even with a trailing slash. They find the link itself, as
   Linux's walk to the parent leaves it to them: `mkdir("/proc/self/fd/0/")`
   is `EEXIST`, and `unlink` of it `ENOTDIR`. A link of `/dev` on the way is followed too, so a name in
   `/dev/fd` is one of `/proc/self/fd`: a `rename` or `link` there is on

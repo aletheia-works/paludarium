@@ -677,6 +677,33 @@ fn added_below_dev(here: &[u8], part: &[u8]) -> bool {
         && !matches!(part, b"." | b".." | b"shm" | b"pts" | b"mqueue")
         && crate::devices::entry(&[b"/dev/", part].concat()).is_none()
 }
+/// Searches the one directory `here` for the name `part`, as [`walk`] does
+/// each that it goes through. What is there and no directory, or not there,
+/// is left for the walk to tell. `known` is what the file system gave for
+/// `here`, if the walk has asked it.
+pub(crate) fn search_one(
+    files: &Files,
+    creds: &Credentials,
+    here: &[u8],
+    part: &[u8],
+    known: Option<FileStat>,
+) -> Result<(), Errno> {
+    if unchecked(creds) {
+        return Ok(());
+    }
+    if let Some(directory) = crate::proc_nodes::directory(files, here) {
+        return permission(creds, &directory, MAY_EXEC);
+    }
+    if crate::files::generated(here) {
+        return searched_in_dev(files, creds, here, std::iter::once(&part.to_vec()));
+    }
+    match known.or_else(|| files.fs().metadata(here, false).ok()) {
+        Some(stat) if stat.mode & TYPE == DIRECTORY => {
+            permission(creds, &as_it_is(files, here, stat), MAY_EXEC)
+        }
+        _ => Ok(()),
+    }
+}
 /// Searches `/dev` and `/dev/pts`, with any mode root gave them, for each
 /// of `names` that a walk going on from `at` looks up in them, `.` and `..`
 /// too.

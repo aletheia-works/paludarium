@@ -106,19 +106,45 @@ fn a_bind_mounts_source_takes_more_slashes_too() {
     let opened = e.on(OPEN, "/tmp//m//d//msg", [0, 0]);
     assert!(opened >= 0, "{opened}");
 }
-/// `openat2` with `RESOLVE_NO_SYMLINKS`, whose walk is its own.
+/// `openat2` with `RESOLVE_*` flags, whose walk is its own.
 #[test]
 fn a_restricted_open_takes_more_slashes_too() {
+    const NO_XDEV: u64 = 1;
+    const NO_MAGICLINKS: u64 = 2;
+    const NO_SYMLINKS: u64 = 4;
+    const BENEATH: u64 = 8;
+    const IN_ROOT: u64 = 16;
     let mut e = Env::new();
-    let how = e.put(5, "");
-    for (i, word) in [0, 0, 4_u64].into_iter().enumerate() {
-        e.m.write_u64(GuestAddr(how + i as u64 * 8), word).unwrap();
+    let mut failed = Vec::new();
+    for (dir, paths, flags) in [
+        (
+            "/",
+            &["/proc//sysvipc//msg", "//proc//version", "/dev//null"][..],
+            &[NO_MAGICLINKS, NO_SYMLINKS, IN_ROOT][..],
+        ),
+        ("/", &["proc//sysvipc//msg", "dev//null"], &[BENEATH]),
+        (
+            "/proc",
+            &["sysvipc//msg", ".//version"],
+            &[NO_XDEV, BENEATH, IN_ROOT],
+        ),
+        ("/proc", &["//sysvipc//msg", "/version"], &[IN_ROOT]),
+        ("/dev", &[".//null"], &[NO_XDEV, BENEATH, IN_ROOT]),
+        ("/dev", &["//null"], &[IN_ROOT]),
+    ] {
+        let from = e.on(OPEN, dir, [0, 0]) as u64;
+        for (path, &flag) in paths.iter().flat_map(|p| flags.iter().map(move |f| (p, f))) {
+            let (place, how) = (e.put(4, path), e.put(5, ""));
+            for (i, word) in [0, 0, flag].into_iter().enumerate() {
+                e.m.write_u64(GuestAddr(how + i as u64 * 8), word).unwrap();
+            }
+            let opened = e.call(437, [from, place, how, 24, 0]);
+            if opened < 0 {
+                failed.push((dir, *path, flag, opened));
+            }
+        }
     }
-    for path in ["/proc//sysvipc//msg", "/dev//null"] {
-        let place = e.put(4, path);
-        let opened = e.call(437, [-100_i64 as u64, place, how, 24, 0]);
-        assert!(opened >= 0, "{path} {opened}");
-    }
+    assert!(failed.is_empty(), "{failed:?}");
 }
 /// `FSCONFIG_SET_PATH` of a tmpfs flag, whose path nothing looks up.
 #[test]

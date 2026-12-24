@@ -737,6 +737,16 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> 
             None
         }
     };
+    // The root of a mount of `/proc` or `/dev`, by its `.` or a `..` to it,
+    // where a walk has ended. The way is checked below for a path as written.
+    let dots = matches!(last_of(raw), Last::Dot | Last::DotDot);
+    if dots && super::Generated::of(p).root() {
+        return Some(if exclusive {
+            Errno::EEXIST
+        } else {
+            Errno::EISDIR
+        });
+    }
     if top(raw, p).is_some() {
         if raw.ends_with(b"/") {
             return Some(Errno::EISDIR);

@@ -12952,7 +12952,7 @@ pub(crate) fn open_with(
 /// `/proc` or `/dev` ([`through_generated_links`]): none for any other path,
 /// with whether the walk found that no file is there. A name with a trailing
 /// slash keeps it and is not followed, as the open refuses it first. One that
-/// leads to `/dev/shm`, the root of a tmpfs, is refused here as a directory,
+/// leads to the directory `/dev/shm` is refused here as one,
 /// `exclusive` for an open with `O_EXCL`: its own path would ask for the search
 /// of `/dev`, which a walk from inside the tmpfs does not go through.
 fn creating_through_link(

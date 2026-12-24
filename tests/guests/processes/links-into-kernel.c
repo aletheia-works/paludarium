@@ -137,16 +137,18 @@ static void contexts(void) {
     }
 }
 
-/* In /dev/shm, from a descriptor of it: a link to that directory itself. */
+/* From a descriptor of /dev/shm: a link in a directory of its own there that
+   leads up to it. */
 static void inside(void) {
     static const char *const ends[] = {"", "/", "/."};
-    char link[64], path[80];
+    char own[] = "/dev/shm/links-XXXXXX", path[80];
     int shm = open("/dev/shm", O_RDONLY | O_DIRECTORY);
-    snprintf(link, sizeof link, "links-%d", (int)getpid());
-    printf("  link=%d\n", error(symlinkat(".", shm, link)));
+    if (!mkdtemp(own)) return;
+    int inner = open(own, O_RDONLY | O_DIRECTORY);
+    printf("  link=%d\n", error(symlinkat("..", inner, "up")));
     for (size_t i = 0; i < sizeof ends / sizeof *ends; i++) {
-        strcat(strcpy(path, link), ends[i]);
-        printf("  here%s:", ends[i]);
+        strcat(strcat(strcpy(path, own + 9), "/up"), ends[i]);
+        printf("  up%s:", ends[i]);
         for (size_t how = 0; how < sizeof hows / sizeof *hows; how++) {
             int fd = openat(shm, path, hows[how], 0600);
             printf(" %d", error(fd));
@@ -154,7 +156,9 @@ static void inside(void) {
         }
         printf("\n");
     }
-    unlinkat(shm, link, 0);
+    unlinkat(inner, "up", 0);
+    rmdir(own);
+    close(inner);
     close(shm);
 }
 

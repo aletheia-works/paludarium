@@ -4912,12 +4912,17 @@ fn fifo_node_of(file: &dyn FileHandle, stat: &FileStat) -> Option<(u64, u64)> {
 /// `fchown`). The ends have changed already, as one inode does on Linux, so
 /// a node that cannot follow (its name removed meanwhile) leaves the call's
 /// success as it is, as [`crate::fifo::set_attributes`] does the other way.
-fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path: &[u8]) {
+fn fifo_node_takes_attributes(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    path: &[u8],
+    given: crate::fifo::Given,
+) {
     let Ok(stat) = file.stat() else {
         return;
     };
     if let Some(key) = fifo_node_of(&**file, &stat) {
-        crate::fifo::set_attributes(c, key, &stat);
+        crate::fifo::set_attributes(c, key, given);
     }
     if !fifo_named(c, &**file, path, &stat) {
         return;
@@ -4926,13 +4931,18 @@ fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path:
     let _ = fs.set_owner(path, false, Some(stat.uid), Some(stat.gid));
     let _ = fs.set_mode(path, stat.mode & 0o7777);
 }
-/// The open ends of the FIFO at `path` take the mode and owner its node now
-/// has (`chmod`, `chown`).
-fn fifo_ends_take_attributes(c: &Context<'_>, path: &[u8], follow: bool) {
+/// The open ends of the FIFO at `path` take the mode or owner `given` to its
+/// node (`chmod`, `chown`).
+fn fifo_ends_take_attributes(
+    c: &Context<'_>,
+    path: &[u8],
+    follow: bool,
+    given: crate::fifo::Given,
+) {
     if let Ok(stat) = c.files.fs().metadata(path, follow)
         && stat.mode & 0o170000 == 0o010000
     {
-        crate::fifo::set_attributes(c, (device(c, path), stat.inode), &stat);
+        crate::fifo::set_attributes(c, (device(c, path), stat.inode), given);
     }
 }
 /// Sets the times of `file`, which descriptor `d` holds and `stat`
@@ -5052,7 +5062,8 @@ fn chown_file(
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
     file.set_owner(uid, gid)?;
-    if let Some(mode) = mode_after_chown(stat.mode, keeps_sgid) {
+    let mode = mode_after_chown(stat.mode, keeps_sgid);
+    if let Some(mode) = mode {
         file.set_mode(mode)?;
     }
     // `chown_common`'s ATTR_KILL_PRIV: a file that is not a directory loses
@@ -5062,7 +5073,7 @@ fn chown_file(
             map.remove(crate::permissions::CAPS);
         });
     }
-    fifo_node_takes_attributes(c, file, path);
+    fifo_node_takes_attributes(c, file, path, crate::fifo::Given { uid, gid, mode });
     Ok(0)
 }
 /// `chown` of `path`; with `follow` false (`lchown`) a final symbolic link
@@ -5089,10 +5100,11 @@ fn chown_path(
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
     c.files.fs().set_owner(path, follow, uid, gid)?;
-    if let Some(mode) = mode_after_chown(stat.mode, keeps_sgid) {
+    let mode = mode_after_chown(stat.mode, keeps_sgid);
+    if let Some(mode) = mode {
         c.files.fs().set_mode(path, mode)?;
     }
-    fifo_ends_take_attributes(c, path, follow);
+    fifo_ends_take_attributes(c, path, follow, crate::fifo::Given { uid, gid, mode });
     if stat.mode & 0o170000 != 0o040000 {
         let _ = c.files.fs().with_xattrs(path, follow, &mut |map| {
             map.remove(crate::permissions::CAPS);
@@ -5118,7 +5130,7 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d.file, &d.path);
+            fifo_node_takes_attributes(c, &d.file, &d.path, crate::fifo::Given::mode(mode));
             return Ok(0);
         }
         let cwd = c.files.cwd_reached()?;
@@ -5149,7 +5161,12 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     let mode = crate::permissions::chmod(&c.process.credentials, &stat, a[2] as u32)?;
     c.files.fs().set_mode(&p, mode)?;
-    fifo_ends_take_attributes(c, &p, a[3] & AT_SYMLINK_NOFOLLOW == 0);
+    fifo_ends_take_attributes(
+        c,
+        &p,
+        a[3] & AT_SYMLINK_NOFOLLOW == 0,
+        crate::fifo::Given::mode(mode),
+    );
     Ok(0)
 }
 /// The file of descriptor `fd` for a call that takes it as Linux's `fdget`
@@ -5612,7 +5629,7 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
             }
             let mode = crate::permissions::chmod(creds, &stat, mode)?;
             c.files.fs().set_mode(&path, mode)?;
-            fifo_ends_take_attributes(c, &path, follow);
+            fifo_ends_take_attributes(c, &path, follow, crate::fifo::Given::mode(mode));
             Ok(0)
         }
         Followed::File(d) => {
@@ -5622,7 +5639,7 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
             crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d.file, &d.path);
+            fifo_node_takes_attributes(c, &d.file, &d.path, crate::fifo::Given::mode(mode));
             Ok(0)
         }
     }
@@ -10703,7 +10720,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 None => mode as u32,
             };
             c.files.fs().set_mode(&p, mode)?;
-            fifo_ends_take_attributes(c, &p, true);
+            fifo_ends_take_attributes(c, &p, true, crate::fifo::Given::mode(mode));
             Ok(0)
         }
         91 => {
@@ -10716,7 +10733,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &file.stat()?, a[1] as u32)?;
             file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &file, &path);
+            fifo_node_takes_attributes(c, &file, &path, crate::fifo::Given::mode(mode));
             Ok(0)
         }
         452 => fchmodat2(c, a),

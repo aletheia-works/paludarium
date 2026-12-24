@@ -214,6 +214,53 @@ fn a_fifos_open_end_shows_changes_by_a_path_descriptor() {
     }
 }
 
+/// A change by a path's descriptor, or by another path, gives a FIFO's open
+/// end only what it sets: an earlier change by that end stays, which the
+/// FIFO's file missed as another mount covers the path it was opened at.
+#[test]
+fn a_change_by_a_path_descriptor_leaves_the_rest_of_a_fifos_open_end() {
+    const FSTAT: u64 = 5;
+    const OUT: u64 = 0x60_5100;
+    for by_path in [false, true] {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o010644, 0]), 0);
+        bind(&mut e, "/tmp/a", 0);
+        let open = opened(&mut e, "/tmp/b/f", O_NONBLOCK);
+        let path = opened(&mut e, "/tmp/b/f", O_PATH);
+        assert_eq!(e.on(MKDIR, "/tmp/c", [0o755, 0]), 0);
+        bind(&mut e, "/tmp/c", 0);
+        let shown = |e: &mut Env| {
+            assert_eq!(e.call(FSTAT, [open, OUT, 0, 0, 0]), 0);
+            let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            let (mode, owner, group) = (word(24), word(24) >> 32, word(32) & 0xffff_ffff);
+            (mode & 0o7777, owner, group)
+        };
+        let kept = u64::from(u32::MAX);
+        let none = e.put(0, "");
+        assert_eq!(e.call(FCHOWN, [open, 1, 2, 0, 0]), 0);
+        assert_eq!(
+            if by_path {
+                e.on(CHMOD, "/tmp/a/f", [0o600, 0])
+            } else {
+                e.call(FCHMODAT2, [path, none, 0o600, AT_EMPTY_PATH, 0])
+            },
+            0
+        );
+        assert_eq!(shown(&mut e), (0o600, 1, 2), "{by_path}");
+        let none = e.put(0, "");
+        assert_eq!(e.call(FCHMOD, [open, 0o604, 0, 0, 0]), 0);
+        assert_eq!(
+            if by_path {
+                e.on(CHOWN, "/tmp/a/f", [5, kept])
+            } else {
+                e.call(FCHOWNAT, [path, none, 5, kept, AT_EMPTY_PATH])
+            },
+            0
+        );
+        assert_eq!(shown(&mut e), (0o604, 5, 2), "{by_path}");
+    }
+}
+
 /// The mode, owner, group, size and modification time in seconds of the file
 /// itself at `path`.
 fn status(e: &mut Env, path: &str) -> (u64, u64, u64, u64, u64) {

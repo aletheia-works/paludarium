@@ -1275,11 +1275,24 @@ impl Files {
             .clone();
         // One in failfs stays there: failfs is in no mount namespace.
         if !self.cwd_in_failfs() {
-            let copy = self.cwd_mount().and_then(|on| table.copy_of(on));
+            let on = self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd;
+            let copy = on.and_then(|on| table.copy_of(on));
+            let held = self
+                .home
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(crate::page_cache::Hold::copy);
             self.change_directory(cwd);
-            // On the copy of the mount it was on, whatever covers that.
-            if copy.is_some() {
-                self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd = copy;
+            // On the copy of the mount it was on, whatever covers that: the
+            // same file, which now keeps that copy in use.
+            if let Some(copy) = copy {
+                self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd = Some(copy.unique());
+                let last = std::mem::replace(
+                    &mut *self.home.lock().unwrap_or_else(PoisonError::into_inner),
+                    held.map(|held| held.on_mount(copy)),
+                );
+                drop(last);
             }
         }
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = left;
@@ -1488,10 +1501,19 @@ impl Files {
         self.through_generated(&cwd, false)
             .map_or(cwd, |(file, _)| file)
     }
-    /// The unique ID of the mount the working directory is on
-    /// ([`OnMounts`]).
-    fn cwd_mount(&self) -> Option<u64> {
-        self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd
+    /// [`Self::cwd_path`] with the unique ID of the mount it is on
+    /// ([`OnMounts`]), of one moment: another thread that shares both may
+    /// change them.
+    pub(crate) fn cwd_place(&self) -> Result<(Vec<u8>, Option<u64>), Errno> {
+        // `pivot_root` sets one after the other.
+        let _setting = self.caches.setting_path();
+        // Locked as [`Self::change_directory_out`] locks them.
+        let cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.cwd_in_failfs() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let on = self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd;
+        Ok((cwd.clone(), on))
     }
     /// What the mappings of the ELF interpreter at `path` keep: a hold on
     /// its file, as each of Linux's mappings holds its file (`vm_file`).
@@ -8198,17 +8220,15 @@ const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 /// since its f9e450420da2, `STATX_ATTR_VERITY`, which no file here has) and
 /// `vfs_statx_path`'s `STATX_ATTR_MOUNT_ROOT`.
 const STATX_ATTR_KNOWN: u64 = 0x1000 | STATX_ATTR_MOUNT_ROOT | 0x0010_0000 | 0x0020_0000;
-/// The status and the device of the working directory `cwd` itself, as an
-/// empty path names it: that of the kernel's own file where the mount it is
+/// The status and the device of the working directory `cwd` itself, on the
+/// mount `on` ([`Files::cwd_place`]), as an empty path names it: that of the kernel's own file where the mount it is
 /// on shows those, as such a mount may not have what the file has now, or
 /// not hold it at all (`/proc/sys`). The mount tells, and not the path: a
 /// tmpfs may have a `/dev` of its own, whose removal leaves none, and
 /// another mount may be on top of the one it is on.
-fn cwd_stat(c: &Context<'_>, cwd: &[u8]) -> Result<(FileStat, u64), Errno> {
+fn cwd_stat(c: &Context<'_>, cwd: &[u8], on: Option<u64>) -> Result<(FileStat, u64), Errno> {
     let namespaced = c.files.namespaced();
-    let entered = c
-        .files
-        .cwd_mount()
+    let entered = on
         .and_then(|on| namespaced.generated_on(on, cwd))
         .filter(|at| !held_by_mount(at));
     if let Some(at) = entered {
@@ -8272,8 +8292,8 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let (s, device, block_size, kept, at, place, on_tmpfs) =
         if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if dir as i32 == -100 {
-                let cwd = c.files.cwd_path()?;
-                let (stat, device) = cwd_stat(c, &cwd)?;
+                let (cwd, on) = c.files.cwd_place()?;
+                let (stat, device) = cwd_stat(c, &cwd, on)?;
                 (
                     stat,
                     device,
@@ -9634,8 +9654,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // With AT_FDCWD, the working directory itself, as Linux's
                 // `vfs_fstatat` hands a dfd that is no descriptor to statx.
                 if raw.is_empty() && a[3] & 0x1000 != 0 && a[0] as i32 == -100 {
-                    let cwd = c.files.cwd_path()?;
-                    let (s, device) = cwd_stat(c, &cwd)?;
+                    let (cwd, on) = c.files.cwd_place()?;
+                    let (s, device) = cwd_stat(c, &cwd, on)?;
                     return stat(c, a[2], s, device, path_block_size(&cwd));
                 }
                 if raw.is_empty() && a[3] & 0x1000 != 0 {

@@ -192,6 +192,8 @@ static void covered(const char *own, const char *top, const char *below, const c
     still("covered", &was);
     printf("a new namespace=%d\n", failed(unshare(CLONE_NEWNS)));
     still("covered there", &was);
+    printf("uncovered=%d\n", failed(umount2(top, 0)));
+    still("uncovered", &was);
     if (!own || chdir("/")) return;
     umount2(made_top, MNT_DETACH);
     umount2(made_top, MNT_DETACH);
@@ -336,12 +338,11 @@ int main(void) {
     const char *covers[][5] = {{NULL, "/proc", "", "proc", "subset=pid"},
                                {NULL, "/proc", "sys", "proc", "subset=pid"},
                                {NULL, "/proc", "sys/kernel", "proc", "subset=pid"},
-                               {NULL, "/dev", "", "devtmpfs", NULL},
                                {"proc", NULL, "", "tmpfs", NULL},
                                {"proc", NULL, "sys", "tmpfs", NULL},
                                {"proc", NULL, "sys", "proc", "subset=pid"},
                                {"devtmpfs", NULL, "", "tmpfs", NULL}};
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 7; i++) {
         fflush(stdout);
         pid_t child = fork();
         if (child == 0) {

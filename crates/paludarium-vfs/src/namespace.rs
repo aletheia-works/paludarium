@@ -1086,11 +1086,14 @@ impl MountTable {
             numbers: Arc::clone(&self.numbers),
         })
     }
-    /// The unique ID of this namespace's copy of the mount whose unique ID
-    /// is `unique` in the namespace it was copied from ([`Self::copy`]).
+    /// A pin of this namespace's copy of the mount whose unique ID is
+    /// `unique` in the namespace it was copied from ([`Self::copy`]).
     #[must_use]
-    pub fn copy_of(&self, unique: u64) -> Option<u64> {
-        self.copies.get(&unique).copied()
+    pub fn copy_of(&self, unique: u64) -> Option<MountPin> {
+        let copy = *self.copies.get(&unique)?;
+        let entries = self.snapshot();
+        let e = entries.iter().find(|e| e.token.unique == copy)?;
+        Some(MountPin::new(&e.token, false))
     }
     /// A new empty namespace's table (`copy_mnt_ns` with
     /// `CLONE_EMPTY_MNTNS`): one mount, its root, of a nullfs, an empty

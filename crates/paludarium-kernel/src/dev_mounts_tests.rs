@@ -641,3 +641,63 @@ fn an_empty_path_keeps_to_the_mount_the_directory_is_on() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+/// The working directory's own mount is the one in use, not one put on top
+/// of it: the top one is unmounted without `MNT_DETACH`, in a copy of the
+/// namespace too.
+#[test]
+fn a_mount_over_the_working_directory_is_not_in_use() {
+    const UNSHARE: u64 = 272;
+    const CHDIR: u64 = 80;
+    let mut failed = Vec::new();
+    for below in ["proc", "devtmpfs", "tmpfs"] {
+        for copied in [false, true] {
+            let mut e = made();
+            let mount = |e: &mut Env, kind: &str| {
+                let (none, at, kind) = (e.put(0, "none"), e.put(1, "/tmp/d"), e.put(2, kind));
+                assert_eq!(e.call(MOUNT, [none, at, kind, 0, 0]), 0);
+            };
+            mount(&mut e, below);
+            assert_eq!(e.on(CHDIR, "/tmp/d", [0, 0]), 0);
+            mount(&mut e, "tmpfs");
+            if copied {
+                assert_eq!(e.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
+            }
+            let top = e.on(UMOUNT2, "/tmp/d", [0, 0]);
+            let own = e.on(UMOUNT2, "/tmp/d", [0, 0]);
+            if (top, own) != (0, EBUSY) {
+                failed.push(format!("{below}, copied {copied}: {top} {own}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+/// The working directory and its mount are read together, while another
+/// thread that shares them changes directory.
+#[test]
+fn the_working_directory_is_read_with_its_mount() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const CHDIR: u64 = 80;
+    let mut e = made();
+    let mut place = |at: &str| {
+        assert_eq!(e.on(CHDIR, at, [0, 0]), 0);
+        e.k.files.cwd_place().unwrap()
+    };
+    let places = [place("/dev"), place("/dev/pts")];
+    assert_ne!(places[0].1, places[1].1);
+    let mut other = e.k.files.for_clone(true, true).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                for (path, _) in &places {
+                    other.set_current_directory(path).unwrap();
+                }
+            }
+        });
+        let torn = (0..200_000)
+            .map(|_| e.k.files.cwd_place().unwrap())
+            .find(|place| !places.contains(place));
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(torn, None);
+    });
+}

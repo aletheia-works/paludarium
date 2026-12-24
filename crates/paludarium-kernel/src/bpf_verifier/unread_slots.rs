@@ -341,6 +341,7 @@ pub(super) enum Turn {
 
 /// Where each call of a function reads the 4 bytes asked about, and what
 /// the main program does.
+#[derive(Clone)]
 pub(super) struct Read {
     ran: HashMap<Call, Rc<Ran>>,
     first: Rc<Ran>,

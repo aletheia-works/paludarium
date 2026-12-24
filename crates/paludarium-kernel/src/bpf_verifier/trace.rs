@@ -10,48 +10,41 @@ use super::history::Touched;
 use super::unread::{self, Landings, Mask, atomic_target};
 use super::unread_slots::{Program, Read};
 use super::{
-    Add, Caller, FP, INNER, Insn, Link, MapShape, Ptr, REGS, Reg, Scalar, Slot, Stack, State,
+    Add, Caller, FP, INNER, Insn, Kept, Link, MapShape, Ptr, REGS, Reg, Scalar, Slot, Stack, State,
     UNUM_MAX_DECIMAL, alu, class, jmp, known_value, mode, moved_by, shape_of, slot_byte,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 
-/// The text, and what the buffer has past its end of what was taken back.
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub(crate) struct Written {
-    bytes: Vec<u8>,
-    len: usize,
+/// Where the text goes. A trace may be far longer than what its reader has
+/// room for, so none of it is kept here.
+pub(crate) trait Sink {
+    fn write(&mut self, text: &str);
+    /// Takes back the text from `at`, counted in bytes from the start.
+    fn back_to(&mut self, at: u64);
 }
 
-impl Written {
+/// A place in the text, and how far into its line that is.
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct Mark {
+    at: u64,
+    column: usize,
+}
+
+struct Written<'a> {
+    sink: &'a mut dyn Sink,
+    end: Mark,
+}
+
+impl Written<'_> {
     fn push(&mut self, text: &str) {
-        let text = text.as_bytes();
-        let over = text.len().min(self.bytes.len() - self.len);
-        self.bytes[self.len..self.len + over].copy_from_slice(&text[..over]);
-        self.bytes.extend_from_slice(&text[over..]);
-        self.len += text.len();
-        self.end();
-    }
-    /// The NUL each write ends in.
-    fn end(&mut self) {
-        if let Some(at) = self.bytes.get_mut(self.len) {
-            *at = 0;
-        }
-    }
-    fn back_to(&mut self, len: usize) {
-        self.len = len;
-        self.end();
-    }
-    /// The text so far.
-    pub(crate) fn text(&self) -> String {
-        String::from_utf8_lossy(&self.bytes[..self.len]).into_owned()
-    }
-    /// All that was written, `text` over it from the start.
-    pub(crate) fn under(mut self, text: &str) -> Vec<u8> {
-        self.back_to(0);
-        self.push(text);
-        self.bytes
+        self.sink.write(text);
+        self.end.at += text.len() as u64;
+        self.end.column = match text.rfind('\n') {
+            Some(last) => text.len() - last - 1,
+            None => self.end.column + text.len(),
+        };
     }
 }
 
@@ -90,6 +83,8 @@ const KEPT_JUMPS: u32 = 2;
 #[derive(Clone, Default, Debug)]
 pub(super) struct Shown {
     next: Next,
+    /// The last instruction shown.
+    at: usize,
     regs: Mask,
     slots: Vec<usize>,
     frames: Vec<Frame>,
@@ -107,7 +102,7 @@ impl Hash for Shown {
 
 /// The trace of a walk.
 pub(super) struct Trace<'a> {
-    pub(super) written: Written,
+    written: Written<'a>,
     program: Program<'a>,
     /// The registers forgotten before each instruction.
     forgotten: Vec<Mask>,
@@ -158,6 +153,7 @@ impl<'a> Trace<'a> {
         given: &[Insn],
         meets: &[bool],
         program: Program<'a>,
+        sink: &'a mut dyn Sink,
     ) -> Trace<'a> {
         let mut forgotten = unread::forgotten(insns, meets);
         let landings = Landings::new(insns);
@@ -183,7 +179,10 @@ impl<'a> Trace<'a> {
             forgotten[i] = if meets[i] { forgotten[i] & !bit(FP) } else { 0 };
         }
         Trace {
-            written: Written::default(),
+            written: Written {
+                sink,
+                end: Mark::default(),
+            },
             program,
             forgotten,
             meets,
@@ -193,11 +192,35 @@ impl<'a> Trace<'a> {
         }
     }
 
-    /// The path comes to the instruction at `state.insn`.
-    pub(super) fn arrive(&mut self, state: &mut State, maps: &[MapShape], processed: u32) {
+    /// Whether master looks for a state like the path's before the
+    /// instruction at `at`, the `processed`-th, and whether it keeps this
+    /// one if there is none: at times, by what it went through since it
+    /// last did. Only such a state ends another path, whose text is the
+    /// shorter for it.
+    pub(super) fn kept(&self, at: usize, processed: u32) -> Kept {
+        let (then, jumps) = self.kept;
+        let enough = processed - then >= KEPT_INSNS && self.jumps - jumps >= KEPT_JUMPS;
+        Kept {
+            ask: self.meets[at],
+            begin: self.meets[at] && enough,
+        }
+    }
+
+    /// The path ends where another was before it, all of whose ways ended
+    /// well.
+    pub(super) fn stopped(&mut self, state: &State) {
+        if self.written.end.column > 0 {
+            let whole = state.shown.next == Next::Whole;
+            self.written.push(if whole { " " } else { "\n" });
+        }
+        let (from, to) = (state.shown.at, state.insn);
+        self.written.push(&format!("\nfrom {from} to {to}: safe\n"));
+    }
+
+    /// What no way on from `state.insn` reads is left out from here.
+    fn forget(&mut self, state: &State, shown: &mut Shown) {
         let at = state.insn;
         let depth = state.callers.len();
-        let mut shown = std::mem::take(&mut state.shown);
         shown.frames.resize_with(depth + 1, Frame::default);
         shown.frames[depth].hidden |= self.forgotten[at];
         if self.meets[at] {
@@ -218,13 +241,19 @@ impl<'a> Trace<'a> {
                     }
                 }
             }
-            // Master keeps the state here at times, by what it went through
-            // since it last did, and an ID one value alone has is no more.
-            let (then, jumps) = self.kept;
-            if processed - then >= KEPT_INSNS && self.jumps - jumps >= KEPT_JUMPS {
-                self.kept = (processed, self.jumps);
-                lone(state, &shown);
-            }
+        }
+    }
+
+    /// The path comes to the instruction at `state.insn`.
+    pub(super) fn arrive(&mut self, state: &mut State, maps: &[MapShape], processed: u32) {
+        let at = state.insn;
+        let depth = state.callers.len();
+        let mut shown = std::mem::take(&mut state.shown);
+        self.forget(state, &mut shown);
+        if self.kept(at, processed).begin {
+            // An ID one value alone has is no more in a state master keeps.
+            self.kept = (processed, self.jumps);
+            lone(state, &shown);
         }
         let view = View {
             state,
@@ -233,9 +262,11 @@ impl<'a> Trace<'a> {
         };
         let line = match shown.next {
             Next::Whole => {
-                let all = view.frame(depth, !0, None);
-                let open = self.written.len > 0 && !self.ended();
-                format!("{}{at}:{all}\n", if open { " " } else { "" })
+                if self.written.end.column > 0 {
+                    // On its own, as master writes it: see `Writer::write`.
+                    self.written.push(" ");
+                }
+                format!("{at}:{}\n", view.frame(depth, !0, None))
             }
             Next::Changed => self.changed(&view),
             Next::Ended => String::new(),
@@ -244,6 +275,7 @@ impl<'a> Trace<'a> {
         let insn = crate::bpf_explain::line(self.program.insns, at).unwrap_or_default();
         self.written.push(&format!("{at}: {insn}"));
         self.jumps += u32::from(self.program.insns[at].jumps());
+        shown.at = at;
         shown.next = Next::Ended;
         state.shown = shown;
     }
@@ -252,7 +284,7 @@ impl<'a> Trace<'a> {
     fn changed(&self, view: &View<'_>) -> String {
         let depth = view.state.callers.len();
         let changed = view.frame(depth, view.shown.regs, Some(&view.shown.slots));
-        let length = self.column();
+        let length = self.written.end.column;
         // At a column of 8k + 6, 3 or more from the text.
         let column = (length + 3).max(38).next_multiple_of(8);
         let column = if column - 2 >= (length + 3).max(38) {
@@ -261,14 +293,6 @@ impl<'a> Trace<'a> {
             column + 6
         };
         format!("{:1$};{changed}\n", "", column - length)
-    }
-
-    fn ended(&self) -> bool {
-        self.written.bytes[..self.written.len].last() == Some(&b'\n')
-    }
-    fn column(&self) -> usize {
-        let text = &self.written.bytes[..self.written.len];
-        text.iter().rev().take_while(|&&b| b != b'\n').count()
     }
 
     /// Whether some way on reads of the 4 bytes at `low` of a frame.
@@ -446,8 +470,8 @@ impl<'a> Trace<'a> {
     }
 
     /// Where the text goes back to for a branch left here.
-    pub(super) fn here(&self) -> usize {
-        self.written.len
+    pub(super) fn here(&self) -> Mark {
+        self.written.end
     }
 
     /// The line of an instruction that ends the path, or that is refused.
@@ -455,8 +479,9 @@ impl<'a> Trace<'a> {
         self.written.push("\n");
     }
 
-    pub(super) fn back_to(&mut self, len: usize) {
-        self.written.back_to(len);
+    pub(super) fn back_to(&mut self, mark: Mark) {
+        self.written.sink.back_to(mark.at);
+        self.written.end = mark;
     }
 }
 

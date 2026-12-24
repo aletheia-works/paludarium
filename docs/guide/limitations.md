@@ -1295,9 +1295,13 @@ still follow 7.0 and are moving to master
   was, and a log too small for that is `ENOSPC` for a program taken too.
   The `latest` case bpf-prog-trace checks it against master. Three things
   are not as on master: a map's instruction shows the map's descriptor, not
-  its address in the kernel; a path master prunes is walked to its end
-  here, so the longest text, and `log_true_size` with it, may be longer;
-  and the counts of states in the "processed %d insns" line are 0. Level 2,
+  its address in the kernel; a path that comes to a state another left is
+  ended here only where the two are the same, and in master also where they
+  differ in what no way on needs, so the longest text, and `log_true_size`
+  with it, may be longer;
+  and the counts of states in the "processed %d insns" line are 0. Around a
+  call of a function, the trace may also show a register master has
+  forgotten by then; forgetting those here too is being added. Level 2,
   where master writes each state and keeps the text of every path, is being
   added: there the log has no trace yet. At level 1 master explains a
   refusal after its line

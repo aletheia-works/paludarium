@@ -79,8 +79,8 @@ mod unread;
 mod unread_slots;
 
 use scalar::{Cond, Op, Outcome, Scalar, Width};
-pub(crate) use trace::Written;
-use trace::{Shown, Trace};
+pub(crate) use trace::Sink;
+use trace::{Mark, Shown, Trace};
 
 const EACCES: Errno = Errno(13);
 const EPROTO: Errno = Errno(71);
@@ -287,8 +287,6 @@ pub(crate) struct Options {
     /// Whether a refusal of a path is to be explained, which takes work
     /// only the log shows.
     pub(crate) explain: bool,
-    /// Whether the log is to have the walk's trace ([`trace`]).
-    pub(crate) trace: bool,
 }
 
 /// What the verifier needs of a map a program names by its descriptor.
@@ -730,8 +728,6 @@ pub(crate) struct Verified {
     /// `prog->len` after Linux's rewrites ([`rewrite`]), which the
     /// program's memory grows to and its socket is charged for.
     pub(crate) len: usize,
-    /// The walk's trace, if asked for.
-    pub(crate) trace: Written,
 }
 
 /// Why a program is refused: the error and the line the log gets.
@@ -752,8 +748,6 @@ pub(crate) struct Rejection {
     /// conditional jumps as plain ones first ([`constant`]); the
     /// explanation lists these instructions.
     pub(crate) wired: Option<Vec<Insn>>,
-    /// The walk's trace, if asked for.
-    pub(crate) trace: Box<Written>,
 }
 
 /// A function's share of the walk (`bpf_subprog_info`), which master's
@@ -840,16 +834,18 @@ pub(crate) fn check(
     options: Options,
     maps: &mut dyn Maps,
 ) -> Result<Verified, Rejection> {
-    check_after(insns, options, maps, || Ok(()))
+    check_after(insns, options, maps, || Ok(()), None)
 }
 
 /// [`check`] with `process_fd_array` first, then `late`: the checks
-/// `bpf_check` makes between it and the instructions.
+/// `bpf_check` makes between it and the instructions. `sink` gets the
+/// walk's trace ([`trace`]) of a program refused in it.
 pub(crate) fn check_after(
     insns: &[Insn],
     options: Options,
     maps: &mut dyn Maps,
     late: impl FnOnce() -> Result<(), (Errno, String)>,
+    sink: Option<&mut dyn Sink>,
 ) -> Result<Verified, Rejection> {
     debug_assert!(!insns.is_empty() && !ends_in_half(insns));
     let mut walk = Walk {
@@ -873,7 +869,6 @@ pub(crate) fn check_after(
             functions: Vec::new(),
             report,
             wired: None,
-            trace: Box::default(),
         });
     }
     let mut wired = None;
@@ -883,7 +878,13 @@ pub(crate) fn check_after(
         .and_then(|()| {
             wired = constant::wire(insns, &walk.starts);
             walk.meets = unread::meets(insns, &walk.starts);
-            walk.run(wired.as_deref().unwrap_or(insns), insns, options)
+            let wired = wired.as_deref().unwrap_or(insns);
+            let start = sink.is_some().then(|| walk.clone());
+            let result = walk.walk(wired, options, &mut None);
+            if let (Some(sink), Some(start)) = (sink, start) {
+                start.trace(wired, insns, options, sink, (&result, &walk.taken));
+            }
+            result
         })
         .and_then(|()| walk.max_stack_depth(wired.as_deref().unwrap_or(insns)))
         .and_then(|()| rewrite::len(&walk.facts(wired.as_deref().unwrap_or(insns), options)));
@@ -899,7 +900,6 @@ pub(crate) fn check_after(
             maps: walk.maps.iter().map(|m| m.id).collect(),
             loads: std::mem::take(&mut walk.loads),
             len,
-            trace: std::mem::take(&mut walk.trace),
         }),
         Err(Refused {
             errno,
@@ -914,7 +914,6 @@ pub(crate) fn check_after(
             functions: walk.functions(),
             report,
             wired,
-            trace: Box::new(std::mem::take(&mut walk.trace)),
         }),
     }
 }
@@ -2266,6 +2265,14 @@ struct Memo {
     open: Vec<(State, Taken, usize, usize)>,
 }
 
+/// Whether a state is looked for among those walked whole, and whether it
+/// is to be one of them if not.
+#[derive(Clone, Copy)]
+struct Kept {
+    ask: bool,
+    begin: bool,
+}
+
 /// The instructions processed, in all and by each function: what it
 /// processed itself and while on the chain of calls.
 #[derive(Clone, Default)]
@@ -2316,11 +2323,26 @@ impl Memo {
         }
     }
 
+    /// Whether states are kept where a jump lands: at each of them.
+    fn kept(&self, at: usize) -> Kept {
+        let lands = self.targets[at];
+        Kept {
+            ask: lands,
+            begin: lands,
+        }
+    }
+
     /// The instructions the paths from `state` process, if it was walked
     /// before and they stay within the limits; if not, it begins to be
     /// walked from, while there is room.
-    fn reached(&mut self, state: &State, taken: &Taken, pending: usize) -> Option<&Taken> {
-        if !self.targets[state.insn] {
+    fn reached(
+        &mut self,
+        state: &State,
+        taken: &Taken,
+        pending: usize,
+        kept: Kept,
+    ) -> Option<&Taken> {
+        if !kept.ask {
             return None;
         }
         let state = &state.canonical();
@@ -2334,7 +2356,7 @@ impl Memo {
             self.pushed(pending + deepest);
             return self.walked.get(state).map(|(count, _)| count);
         }
-        if self.walked.len() + self.open.len() < MEMO_STATES {
+        if kept.begin && self.walked.len() + self.open.len() < MEMO_STATES {
             self.open
                 .push((state.clone(), taken.clone(), pending, pending));
         }
@@ -2364,7 +2386,7 @@ impl Memo {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Walk {
     /// `insn_processed`, and each function's share.
     taken: Taken,
@@ -2410,8 +2432,6 @@ struct Walk {
     slot_effort: usize,
     /// Where paths may meet ([`unread::meets`]).
     meets: Vec<bool>,
-    /// The walk's trace, once it is over.
-    trace: Written,
 }
 
 impl Walk {
@@ -2583,33 +2603,50 @@ impl Walk {
         Ok((self.maps.len() - 1) as u8)
     }
 
-    /// `do_check`: every path from the first instruction, the fall-through
-    /// first and the jumps' targets after, last pushed first. `given` is
-    /// the program before [`constant::wire`].
-    fn run(&mut self, insns: &[Insn], given: &[Insn], options: Options) -> Checked<()> {
+    /// Goes through the paths once more, only to write what they do: what
+    /// the text shows of the values follows from what master forgets of
+    /// them, which must decide nothing. `went` is how the walk itself went,
+    /// from this same start. Where the two do not go alike there is no
+    /// trace. `given` is the program before [`constant::wire`].
+    fn trace(
+        mut self,
+        insns: &[Insn],
+        given: &[Insn],
+        options: Options,
+        sink: &mut dyn Sink,
+        went: (&Checked<()>, &Taken),
+    ) {
         let (starts, meets) = (self.starts.clone(), self.meets.clone());
-        // What each lookup's instruction names, for the trace, which the
-        // walk does not change.
+        // What each lookup's instruction names, which the walk does not
+        // change.
         let (loads, maps) = (self.loads.clone(), self.maps.clone());
         let map_sizes = |at: Option<usize>| map_sizes(&loads, &maps, at);
-        let mut trace = options.trace.then(|| {
-            let program = unread_slots::Program::new(insns, &starts, &meets, &map_sizes);
-            Trace::new(insns, given, &meets, program)
-        });
-        let result = self.walk(insns, options, &mut trace);
+        let program = unread_slots::Program::new(insns, &starts, &meets, &map_sizes);
+        let mut trace = Some(Trace::new(insns, given, &meets, program, sink));
+        let quiet = Options {
+            explain: false,
+            ..options
+        };
+        let result = self.walk(insns, quiet, &mut trace);
+        let refused = |result: &Checked<()>| {
+            let refused = result.as_ref().err();
+            refused.map(|refused| (refused.errno, refused.line.clone()))
+        };
+        let (known, taken) = went;
+        let alike = refused(&result) == refused(known) && self.taken.processed == taken.processed;
         if let Some(mut trace) = trace {
-            if result.is_err() {
+            if alike && result.is_err() {
                 trace.end_line();
             } else {
-                // What is refused after the walk has no trace.
-                trace.back_to(0);
+                // What is refused after the walk has no trace either.
+                trace.back_to(Mark::default());
             }
-            self.trace = trace.written;
         }
-        result
     }
 
-    /// [`Walk::run`]'s paths, with their trace.
+    /// `do_check`: every path from the first instruction, the fall-through
+    /// first and the jumps' targets after, last pushed first, with their
+    /// trace.
     fn walk(
         &mut self,
         insns: &[Insn],
@@ -2631,13 +2668,17 @@ impl Walk {
             shown: Shown::default(),
             ids: 0,
         };
-        let mut pending: Vec<(State, usize)> = Vec::new();
+        let mut pending: Vec<(State, Mark)> = Vec::new();
         let mut memo = Memo::new(insns);
         let forgotten = unread::forgotten(insns, &self.meets);
         loop {
             // A state walked before from here: its paths are counted, and
             // left as a path's exit leaves them.
-            let done = match memo.reached(&state, &self.taken, pending.len()) {
+            let kept = match trace {
+                Some(trace) => trace.kept(state.insn, self.taken.processed + 1),
+                None => memo.kept(state.insn),
+            };
+            let done = match memo.reached(&state, &self.taken, pending.len(), kept) {
                 Some(count) => {
                     self.taken.processed += count.processed;
                     for (now, more) in std::iter::zip(&mut self.taken.functions, &count.functions) {
@@ -2649,6 +2690,9 @@ impl Walk {
                 None => false,
             };
             if done {
+                if let Some(trace) = trace {
+                    trace.stopped(&state);
+                }
                 memo.exit(&self.taken, pending.len());
                 match pending.pop() {
                     Some((next, mark)) => {
@@ -2800,7 +2844,7 @@ impl Walk {
                         Trace::branched(&mut other, jump, there, true);
                         Trace::branched(&mut state, jump, here, false);
                     }
-                    pending.push((other, trace.as_ref().map_or(0, Trace::here)));
+                    pending.push((other, trace.as_ref().map(Trace::here).unwrap_or_default()));
                     if let Some(trace) = trace {
                         trace.went_on(&mut state, &self.maps);
                     }

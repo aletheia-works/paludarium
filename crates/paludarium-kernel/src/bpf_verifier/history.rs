@@ -75,7 +75,7 @@ impl Slot {
 }
 
 /// What an instruction did to the stacks.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Touched {
     /// The slot it read at a known offset.
     pub(super) read: Option<Slot>,

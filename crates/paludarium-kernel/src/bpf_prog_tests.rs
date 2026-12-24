@@ -9641,6 +9641,166 @@ fn the_log_has_the_trace_of_the_refused_path_alone() {
     }
 }
 
+/// The trace decides nothing, whatever the ways do; the log's length is
+/// the longest the text was, ways that end where another was before them
+/// included; and what is written stays in the buffer, up to a page that
+/// faults. From master's logs.
+#[test]
+fn the_trace_only_writes() {
+    let mut e = Env::new();
+    let array = e.map(2, 4, 8, 1, 0) as i32;
+    // None: master ends one of its ways sooner.
+    let taken: [(&str, Option<u32>, Vec<Insn>); 3] = [
+        (
+            "a key in half a slot, ways meet",
+            None,
+            vec![
+                call(7),
+                i(0xbc, 6, 0, 0, 0),
+                i(0x63, 10, 6, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x55, 6, 0, 6, 0),
+                i(0x18, 1, 1, 0, array),
+                i(0x00, 0, 0, 0, 0),
+                mov_reg(2, 10),
+                add(2, -8),
+                call(1),
+                i(0x61, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a longer way second",
+            Some(303),
+            vec![
+                call(7),
+                i(0x15, 0, 0, 2, 0),
+                mov(0, 0),
+                i(0x05, 0, 0, 3, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a longer way second, after eight",
+            Some(1008),
+            vec![
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                call(7),
+                i(0x15, 0, 0, 2, 0),
+                mov(0, 0),
+                i(0x05, 0, 0, 12, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+    ];
+    for (name, length, insns) in taken {
+        let n = insns.len() as u32;
+        for p in [ProgAttr::new(n), ProgAttr::logged(n)] {
+            let level = p.log_level;
+            assert!(e.load_with(&insns, &p) >= 0, "{name} at level {level}");
+        }
+        if let Some(length) = length {
+            assert_eq!(e.word(ATTR + 140), length, "{name}");
+        }
+    }
+    let two_ways = [call(7), jeq(0, 0, 1), mov(3, 1), mov(0, 0), exit()];
+    const PAGES: u64 = 0x7000_0000;
+    let anonymous = MappingKind::Anonymous;
+    let at = Some(GuestAddr(PAGES));
+    e.m.map_shared(at, 0x4000, Prot::READ_WRITE, anonymous)
+        .unwrap();
+    // The level, the size, the bytes before the page that faults, what it
+    // returns, and what is left there.
+    let left = [
+        (
+            1,
+            112,
+            112,
+            -28,
+            "processed 7 insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0\n\0R0=0\n3: R10=fp",
+        ),
+        (
+            1,
+            229,
+            229,
+            0,
+            "processed 7 insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0\n\0pc+1 3: R10=fp0\n3: (b7) r0 = 0                        ; R0=0\n4: (95) exit\n\0(b7) r0 = 0                        ; R0=0\n4: (95) exit\n\0",
+        ),
+        (
+            1,
+            4096,
+            180,
+            -14,
+            "0: R1=ctx() R10=fp0\n0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n1: (15) if r0 == 0x0 goto pc+1        ; R0=scalar(umin=1)\n2: (b7) r3 = 1                        ;\n3: (b7) r0",
+        ),
+        (
+            9,
+            112,
+            112,
+            -28,
+            "processed 7 insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0\n\0pc+1 3: R10=f\0",
+        ),
+        (
+            9,
+            4096,
+            180,
+            -14,
+            "0: R1=ctx() R10=fp0\n0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n1: (15) if r0 == 0x0 goto pc+1        ; R0=scalar(umin=1)\n2: (b7) r3 = 1                        ;\n3: (b7) r0",
+        ),
+    ];
+    for (level, size, mapped, returns, left) in left {
+        let log = PAGES + 0x4000 - mapped;
+        e.put(log, &vec![0; mapped as usize]);
+        let p = ProgAttr {
+            log_level: level,
+            log_size: size,
+            log_buf: log,
+            ..ProgAttr::logged(5)
+        };
+        assert_eq!(
+            e.load_with(&two_ways, &p).min(0),
+            returns,
+            "{level} {size} {mapped}"
+        );
+        assert_eq!(e.word(ATTR + 140), 229);
+        let text = String::from_utf8(e.get(log, mapped as usize)).unwrap();
+        assert_eq!(text, left, "{level} {size} {mapped}");
+    }
+}
+
 /// A number copied through every slot of a frame, each long before the
 /// next: what each held is worked out along the whole program, up to a
 /// limit on the work, so the refusal stays quick to explain.

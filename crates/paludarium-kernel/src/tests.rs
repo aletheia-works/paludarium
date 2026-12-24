@@ -26318,11 +26318,14 @@ fn bpf_logs_and_batches_write_up_to_the_page_that_faults() {
     let text = read(&f, whole, 0x400);
     let len = text.iter().position(|&b| b == 0).unwrap();
     assert!(len > 40, "{len}");
-    // Rotating or fixed, full or not, the log is its start up to the page.
+    // Rotating or fixed, full or not, the log is the start of what the
+    // verifier wrote first, the path's trace, up to the page: it takes the
+    // trace back only later. Linux 7.4 leaves the same.
     for (level, size) in [(1, 64), (1, 0x400), (1 | 8, 64), (1 | 8, 0x400)] {
         f.mem.write(GuestAddr(end - 20), &[0xee; 20]).unwrap();
         assert_eq!(load(&mut f, level, size, end - 20), errno(Errno::EFAULT));
-        assert_eq!(read(&f, end - 20, 20), text[..20], "{level} {size}");
+        let trace = b"0: R1=ctx() R10=fp0\n";
+        assert_eq!(read(&f, end - 20, 20), trace, "{level} {size}");
     }
     // The text fits, and only its NUL is past the page.
     let at = end - len as u64;

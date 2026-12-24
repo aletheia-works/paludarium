@@ -2,9 +2,10 @@
 //! it, what of it fits there, and what becomes of the command when it
 //! cannot be left.
 //!
-//! A command collects its words whole and leaves them once, with
-//! [`Log::leave`]. Which [`Place`] they go to is settled before the command
+//! A command leaves its words once it has them all, with [`Log::leave`], or
+//! as they come, with a [`Writer`]. Which [`Place`] they go to is settled before the command
 //! starts, as a place that makes no sense is an error of its own.
+use crate::bpf_verifier::Sink;
 use crate::syscalls::Context;
 use paludarium_types::{Errno, GuestAddr};
 use std::borrow::Cow;
@@ -39,25 +40,6 @@ impl Place {
             (_, size) => size < 1 << 30 && self.level != 0,
         };
         buffer && self.level & !LEVELS == 0
-    }
-
-    /// What lands in the buffer of `text`, one after the other from its
-    /// start. Text that fits is there at once, with its NUL. Of longer text
-    /// the start fills the buffer first. Then a fixed log has that start cut
-    /// for its NUL, and any other the end of the text. Each matters only
-    /// where the buffer runs into memory that cannot be written.
-    fn writes(&self, text: &[u8]) -> Vec<Vec<u8>> {
-        let ended = |part: &[u8]| [part, &[0]].concat();
-        let size = self.size as usize;
-        if text.len() < size {
-            return vec![ended(text)];
-        }
-        let kept = if self.level & FIXED != 0 {
-            &text[..size - 1]
-        } else {
-            &text[text.len() + 1 - size..]
-        };
-        vec![text[..size].to_vec(), ended(kept)]
     }
 }
 
@@ -97,60 +79,169 @@ impl Log {
         self.0.level & STATS != 0
     }
 
-    /// Leaves `text`, and gives `outcome`, the command's, unless something
-    /// went wrong with the log. Of that, what comes first here is what the
-    /// caller gets: its length could not be told (`EFAULT`), the text could
-    /// not be written (`EFAULT`), or not all of it fitted (`ENOSPC`).
-    ///
-    /// The length is the whole text's with its NUL, whatever fitted, and 0
-    /// where there is no text or no level. No text leaves the buffer as it
-    /// was.
+    /// Leaves `text`, and gives what [`Writer::leave`] does.
     pub(crate) fn leave<T>(
         &self,
         c: &Context<'_>,
         text: &str,
         outcome: Result<T, Errno>,
     ) -> Result<T, Errno> {
-        self.leave_over(c, text.as_bytes().to_vec(), text.len(), outcome)
+        let mut writer = self.writer(c);
+        writer.write(text);
+        writer.leave(outcome)
     }
 
-    /// [`Log::leave`] of the first `end` bytes of `written`, the rest being
-    /// what a longer text had there before it was taken back, all of which
-    /// had to fit: the length is the longest the text was.
-    pub(crate) fn leave_over<T>(
-        &self,
-        c: &Context<'_>,
-        written: Vec<u8>,
-        end: usize,
-        outcome: Result<T, Errno>,
-    ) -> Result<T, Errno> {
-        let place = &self.0;
-        let silent = written.is_empty() || place.level == 0;
-        let length = if silent { 0 } else { written.len() + 1 };
+    /// For a text that comes piece by piece.
+    pub(crate) fn writer<'a>(&self, c: &'a Context<'a>) -> Writer<'a> {
+        Writer {
+            c,
+            place: self.0,
+            first: 0,
+            emptied: false,
+            end: 0,
+            longest: 0,
+            faulted: false,
+        }
+    }
+}
+
+/// The text on its way to the caller's buffer, which is the only place it
+/// is kept: it may be far longer than what it goes to. Places in it are
+/// counted in bytes from its start.
+pub(crate) struct Writer<'a> {
+    c: &'a Context<'a>,
+    place: Place,
+    /// The first byte the buffer still has. Text that does not fit loses
+    /// its start, as each byte goes where the one a buffer's size before it
+    /// was, but in a fixed log, which is full then.
+    first: u64,
+    /// Whether nothing is held since the text went back.
+    emptied: bool,
+    end: u64,
+    /// The longest the text was.
+    longest: u64,
+    faulted: bool,
+}
+
+impl Sink for Writer<'_> {
+    fn write(&mut self, text: &str) {
+        if self.place.level == 0 || text.is_empty() {
+            return;
+        }
+        let (size, start) = (u64::from(self.place.size), self.end);
+        self.end += text.len() as u64;
+        self.longest = self.longest.max(self.end);
+        if self.place.buf == 0 {
+            return;
+        }
+        if self.place.level & FIXED != 0 {
+            let last = size - 1;
+            let room = last.saturating_sub(start).min(text.len() as u64);
+            self.put(start.min(last), &text.as_bytes()[..room as usize]);
+        } else {
+            // Where the text went back to before all that is held, a single
+            // byte is counted but not written, and is not held either.
+            if std::mem::take(&mut self.emptied) && text.len() == 1 {
+                self.first = self.end;
+                return;
+            }
+            let mut left = text.as_bytes();
+            let mut at = start % size;
+            while !left.is_empty() {
+                let (piece, rest) = left.split_at(left.len().min((size - at) as usize));
+                self.put(at, piece);
+                (left, at) = (rest, 0);
+            }
+            self.first = self.first.max((self.end + 1).saturating_sub(size));
+        }
+        self.close();
+    }
+
+    fn back_to(&mut self, at: u64) {
+        if at < self.end {
+            self.end = at;
+            self.emptied |= at < self.first;
+            self.first = self.first.min(at);
+            if self.place.buf != 0 && !self.emptied {
+                self.close();
+            }
+        }
+    }
+}
+
+impl Writer<'_> {
+    /// The NUL after the text.
+    fn close(&mut self) {
+        let size = u64::from(self.place.size);
+        let at = if self.place.level & FIXED != 0 {
+            self.end.min(size - 1)
+        } else {
+            self.end % size
+        };
+        self.put(at, &[0]);
+    }
+
+    /// Writes into the buffer, until something there cannot be written.
+    fn put(&mut self, at: u64, bytes: &[u8]) {
+        self.faulted = self.faulted || self.c.copy_out(self.place.buf + at, bytes) != bytes.len();
+    }
+
+    /// Has the text begin where the buffer does, and gives `outcome`, the
+    /// command's, unless something went wrong with the log. Of that, what
+    /// comes first here is what the caller gets: its length could not be
+    /// told (`EFAULT`), the text could not be written (`EFAULT`), or not
+    /// all of it fitted (`ENOSPC`), at the longest it was.
+    ///
+    /// The length is that with its NUL, whatever fitted, and 0 where there
+    /// was no text or no level. No text leaves the buffer as it was.
+    pub(crate) fn leave<T>(mut self, outcome: Result<T, Errno>) -> Result<T, Errno> {
+        let place = self.place;
+        let length = match self.longest {
+            0 => 0,
+            longest => longest + 1,
+        };
         let mut fault = None;
-        if !silent && place.buf != 0 {
-            let text = if length > place.size as usize {
-                &written[..end]
-            } else {
-                &written[..]
-            };
-            let written = place
-                .writes(text)
-                .iter()
-                .all(|part| c.copy_out(place.buf, part) == part.len());
-            if !written {
+        if place.buf != 0 {
+            let size = u64::from(place.size);
+            let by = self.first % size;
+            if by != 0 {
+                self.turn(0, by);
+                self.turn(by, size);
+                self.turn(0, size);
+            }
+            if self.faulted {
                 fault = Some(Errno::EFAULT);
-            } else if length > place.size as usize {
+            } else if length > size {
                 fault = Some(ENOSPC);
             }
         }
         if let Some(at) = place.length_at {
             let told = u32::try_from(length).unwrap_or(u32::MAX).to_le_bytes();
-            if c.mem.write(GuestAddr(at), &told).is_err() {
+            if self.c.mem.write(GuestAddr(at), &told).is_err() {
                 fault = Some(Errno::EFAULT);
             }
         }
         fault.map_or(outcome, Err)
+    }
+
+    /// Turns the buffer's bytes from `from` to `to` around.
+    fn turn(&mut self, mut from: u64, mut to: u64) {
+        const PIECE: usize = 4096;
+        while to - from > 1 && !self.faulted {
+            let n = ((to - from) / 2).min(PIECE as u64);
+            let (mut low, mut high) = ([0; PIECE], [0; PIECE]);
+            let (low, high) = (&mut low[..n as usize], &mut high[..n as usize]);
+            for (at, bytes) in [(from, &mut *low), (to - n, &mut *high)] {
+                let read = self.c.mem.read(GuestAddr(self.place.buf + at), bytes);
+                self.faulted |= read.is_err();
+                bytes.reverse();
+            }
+            if !self.faulted {
+                self.put(from, high);
+                self.put(to - n, low);
+            }
+            (from, to) = (from + n, to - n);
+        }
     }
 }
 

@@ -32,7 +32,7 @@
 //! written yet.
 use crate::bpf_info::Asked;
 use crate::bpf_log::Log;
-use crate::bpf_verifier::{self, Insn, Options};
+use crate::bpf_verifier::{self, Insn, Options, Sink};
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr, PAGE_SIZE};
@@ -257,7 +257,6 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, E
         test_reg_invariants: prog_flags & flag::TEST_REG_INVARIANTS != 0,
         rnd_hi32: prog_flags & flag::TEST_RND_HI32 != 0,
         explain: log.wants_explanations(),
-        trace: log.wants_trace(),
     };
     let (verified, maps) = verify(c, attr, log, &insns, options)?;
     // bpf_check_tail_call: a program array it names takes it as its owner,
@@ -416,6 +415,8 @@ fn verify(
     options: Options,
 ) -> Result<(bpf_verifier::Verified, Vec<Arc<crate::bpf::Map>>), Errno> {
     let mut lines: Vec<String> = Vec::new();
+    // The trace is there before the reason a path is refused for.
+    let mut writer = log.writer(c);
     let mut maps = ProgramMaps {
         c,
         fd_array: word(attr, 120),
@@ -431,10 +432,10 @@ fn verify(
             functions: Vec::new(),
             report: None,
             wired: None,
-            trace: Box::default(),
         })
     } else {
-        bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr))
+        let sink = log.wants_trace().then_some(&mut writer as &mut dyn Sink);
+        bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr), sink)
     };
     let result = result.inspect_err(|rejection| {
         // Master's explanation, which begins and ends with an empty line
@@ -499,21 +500,8 @@ fn verify(
             }
         }
     }
-    // The trace is before the reason a path is refused for, and taken back
-    // once the program is taken.
-    let under = match &result {
-        Ok(v) => v.trace.clone(),
-        Err(r) => {
-            text.insert_str(0, &r.trace.text());
-            (*r.trace).clone()
-        }
-    };
-    let verified = log.leave_over(
-        c,
-        under.under(&text),
-        text.len(),
-        result.map_err(|r| r.errno),
-    )?;
+    writer.write(&text);
+    let verified = writer.leave(result.map_err(|r| r.errno))?;
     let used = verified
         .maps
         .iter()

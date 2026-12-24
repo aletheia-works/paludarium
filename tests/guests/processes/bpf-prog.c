@@ -4652,6 +4652,40 @@ static int case_trace(void) {
     TRACE("a rest of 65535", MOV(0, 0), MOV(2, -8), LDX_W(3, 1, 0), MOV(4, -2147483648),
           I(0xb4, 5, 0, 0, 8), I(0x97, 2, 0, 0, 65535), LDX_B(0, 3, 0), MOV_REG(0, 4), LDX_W(0, 9, 0),
           EXIT());
+    TRACE("a key in half a slot, ways meet before it is looked up", CALL(7), I(0xbc, 6, 0, 0, 0),
+          I(0x63, 10, 6, -8, 0), I(0x55, 6, 0, 12, 0), CALL(7), JEQ(0, 1, 1), MOV(3, 1), CALL(7),
+          JEQ(0, 1, 1), MOV(3, 1), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(1), LDX_W(0, 0, 0),
+          MOV(0, 0), EXIT());
+    TRACE("a longer way second", CALL(7), JEQ(0, 0, 2), MOV(0, 0), I(0x05, 0, 0, 3, 0), MOV(0, 0), MOV(0, 0),
+          MOV(0, 0), MOV(0, 0), EXIT());
+#define EIGHT MOV(0, 0), MOV(0, 0), MOV(0, 0), MOV(0, 0), MOV(0, 0), MOV(0, 0), MOV(0, 0), MOV(0, 0)
+    TRACE("a longer way second, after eight", EIGHT, CALL(7), JEQ(0, 0, 2), MOV(0, 0), I(0x05, 0, 0, 12, 0),
+          EIGHT, EIGHT, EXIT());
+#undef EIGHT
+    /* Buffers the text of a program taken does not fit, or that end at a
+       page not mapped: what it is refused with, and what is left there. */
+    static const struct {
+        unsigned level, size, mapped;
+    } buffers[] = {{1, 112, 112}, {9, 112, 112}, {1, 4096, 180}, {9, 4096, 180}, {1, 229, 229}};
+    const struct insn ways[] = {CALL(7), JEQ(0, 0, 1), MOV(3, 1), MOV(0, 0), EXIT()};
+    char *page = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED || munmap(page + 4096, 4096)) return 1;
+    for (unsigned k = 0; k < COUNT(buffers); k++) {
+        struct prog_attr p = attr(ways, COUNT(ways));
+        unsigned mapped = buffers[k].mapped;
+        char *log = page + 4096 - mapped;
+        memset(log, 0, mapped);
+        p.log_level = buffers[k].level;
+        p.log_size = buffers[k].size;
+        p.log_buf = (unsigned long)log;
+        long fd = bpf(PROG_LOAD, &p, sizeof p);
+        say("log at level %u of %u, %u mapped: %ld, true size %u", p.log_level, p.log_size, mapped,
+            fd < 0 ? fd : 0, p.log_true_size);
+        if (fd >= 0) close((int)fd);
+        for (unsigned n = 0; n < mapped; n++)
+            if (!log[n]) log[n] = '@';
+        say("  %.*s", (int)mapped, log);
+    }
     return 0;
 }
 #undef FN

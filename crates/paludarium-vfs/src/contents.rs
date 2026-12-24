@@ -120,9 +120,9 @@ pub trait Account: Send + Sync {
 /// `shmem_link` reserves one for it. A limit of 0 is none.
 #[derive(Default)]
 pub(crate) struct Usage {
-    /// The file system's directories have no size, as a BPF file system's
-    /// ([`crate::MemFs::mark_bpf`]).
-    pub(crate) unsized_directories: AtomicBool,
+    /// The file system is a BPF one ([`crate::MemFs::mark_bpf`]), whose
+    /// directories and links have no size, and whose links take no blocks.
+    pub(crate) bpf: AtomicBool,
     pages: AtomicU64,
     inodes: AtomicU64,
     max_pages: AtomicU64,

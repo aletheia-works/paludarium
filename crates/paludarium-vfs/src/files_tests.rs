@@ -656,6 +656,17 @@ fn directories_and_short_links_take_no_blocks() {
         assert_eq!((link.size, link.blocks), (length as u64, Some(blocks)));
     }
 }
+/// A BPF file system's links have no size and no page, however long the
+/// target, which still reads whole.
+#[test]
+fn a_bpf_file_systems_links_have_no_size_or_blocks() {
+    let fs = MemFs::new();
+    fs.mark_bpf();
+    fs.symlink(&[b'x'; 200], b"/l").unwrap();
+    let link = fs.metadata(b"/l", false).unwrap();
+    assert_eq!((link.size, link.blocks), (0, Some(0)));
+    assert_eq!(fs.readlink(b"/l").unwrap(), [b'x'; 200]);
+}
 /// A BPF file system's directories have no size, whatever is in them.
 #[test]
 fn a_bpf_file_systems_directories_have_no_size() {

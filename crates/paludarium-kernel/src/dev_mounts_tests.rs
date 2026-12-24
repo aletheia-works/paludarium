@@ -576,3 +576,68 @@ fn an_empty_path_in_dev_is_what_the_mount_shows() {
         }
     }
 }
+
+/// A working directory of the kernel's files keeps its status by an empty
+/// path when a mount is put on top of the one it is on, as it stays on that
+/// one.
+#[test]
+fn an_empty_path_keeps_to_the_mount_the_directory_is_on() {
+    const UNSHARE: u64 = 272;
+    const CHDIR: u64 = 80;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    const EMPTY_PATH: u64 = 0x1000;
+    let mut failed = Vec::new();
+    for (top, dir) in [
+        ("/proc", "/proc"),
+        ("/proc", "/proc/sys"),
+        ("/proc", "/proc/sys/kernel"),
+        ("/proc", "/proc/self"),
+        ("/tmp/d", "/tmp/d"),
+        ("/tmp/p", "/tmp/p"),
+        ("/tmp/p", "/tmp/p/sys"),
+    ] {
+        for (kind, options) in [("tmpfs", ""), ("proc", "subset=pid"), ("devtmpfs", "")] {
+            // The kernel's own `/proc` takes no other kind, and a devtmpfs
+            // none of the same on it (EBUSY).
+            if top == "/proc" && kind != "proc" || top == "/tmp/d" && kind == "devtmpfs" {
+                continue;
+            }
+            let mut e = made();
+            assert_eq!(devtmpfs(&mut e, "/tmp/d"), 0);
+            assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+            let mount = |e: &mut Env, at: &str, kind: &str, options: &str| {
+                let (none, at) = (e.put(0, "none"), e.put(1, at));
+                let (kind, options) = (e.put(2, kind), e.put(3, options));
+                assert_eq!(e.call(MOUNT, [none, at, kind, 0, options]), 0);
+            };
+            mount(&mut e, "/tmp/p", "proc", "");
+            assert_eq!(e.on(CHDIR, dir, [0, 0]), 0, "{dir}");
+            // The device, inode, links and mode, then what `statx` gives.
+            let status = |e: &mut Env| {
+                let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+                let empty = e.put(0, "");
+                let one = e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]);
+                let by_fstatat = [0, 8, 16, 24].map(|at| word(e, at));
+                let two = e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]);
+                let by_statx = [16, 24, 32, 136].map(|at| word(e, at));
+                (one, by_fstatat, two, by_statx)
+            };
+            let before = status(&mut e);
+            assert_eq!((before.0, before.2), (0, 0), "{dir}");
+            mount(&mut e, top, kind, options);
+            for step in ["", " and in a copy of the namespace"] {
+                if !step.is_empty() {
+                    assert_eq!(e.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
+                }
+                let after = status(&mut e);
+                if after != before {
+                    failed.push(format!(
+                        "{dir} under {kind} on {top}{step}: {before:x?} {after:x?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

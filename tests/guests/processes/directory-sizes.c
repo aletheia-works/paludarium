@@ -148,6 +148,70 @@ static void empty_path(const char *label, const char *path) {
            extended_found, inode == dot.st_ino && links == dot.st_nlink);
 }
 
+/* What an empty path gives of the working directory. */
+struct status {
+    int found, extended_found;
+    struct stat stat;
+    unsigned links;
+    unsigned long long inode, device;
+};
+static struct status here(void) {
+    struct status s;
+    char extended[256] = {0};
+    memset(&s, 0, sizeof s);
+    s.found = failed(fstatat(AT_FDCWD, "", &s.stat, AT_EMPTY_PATH));
+    s.extended_found = failed(syscall(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, 0x7ff, extended));
+    memcpy(&s.links, extended + 16, sizeof s.links);
+    memcpy(&s.inode, extended + 32, sizeof s.inode);
+    memcpy(&s.device, extended + 136, sizeof s.device);
+    return s;
+}
+static void still(const char *label, const struct status *was) {
+    struct status now = here();
+    printf("%s errno=%d same=%d, statx errno=%d same=%d\n", label, now.found,
+           now.stat.st_dev == was->stat.st_dev && now.stat.st_ino == was->stat.st_ino &&
+               now.stat.st_mode == was->stat.st_mode && now.stat.st_nlink == was->stat.st_nlink,
+           now.extended_found, now.links == was->links && now.inode == was->inode && now.device == was->device);
+}
+/* A working directory stays on the mount it entered, when another is put on
+   top of that one, and on that mount's copy in a new namespace. */
+static void covered(const char *own, const char *top, const char *below, const char *type, const char *options) {
+    char made_top[] = "/tmp/directory-sizes-top-XXXXXX", directory[80];
+    printf("%s in %s", below, own ? own : top);
+    if (own) {
+        if (!mkdtemp(made_top) || mount("none", made_top, own, 0, NULL)) {
+            printf(": %d\n", errno);
+            return;
+        }
+        top = made_top;
+    }
+    snprintf(directory, sizeof directory, "%s/%s", top, below);
+    printf(", then %s on that: there=%d", type, failed(chdir(directory)));
+    struct status was = here();
+    printf(" errno=%d %d mounted=%d\n", was.found, was.extended_found, failed(mount("none", top, type, 0, options)));
+    still("covered", &was);
+    printf("a new namespace=%d\n", failed(unshare(CLONE_NEWNS)));
+    still("covered there", &was);
+    if (!own || chdir("/")) return;
+    umount2(made_top, MNT_DETACH);
+    umount2(made_top, MNT_DETACH);
+    rmdir(made_top);
+}
+/* The links of a BPF file system have no size and take no page. */
+static void bpf_links(void) {
+    char at[] = "/tmp/directory-sizes-bpf-XXXXXX";
+    if (!mkdtemp(at) || mount("none", at, "bpf", 0, NULL) || chdir(at)) {
+        printf("bpf: %d\n", errno);
+        return;
+    }
+    link_blocks(1);
+    link_blocks(128);
+    link_blocks(255);
+    if (chdir("/")) return;
+    umount2(at, MNT_DETACH);
+    rmdir(at);
+}
+
 int main(void) {
     char base[] = "/tmp/directory-sizes-XXXXXX";
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -263,6 +327,26 @@ int main(void) {
         if (child == 0) {
             if (unshare(CLONE_NEWNS)) _exit(1);
             ordinary_dev(mounts[i][0], mounts[i][1]);
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(child, NULL, 0);
+    }
+    bpf_links();
+    const char *covers[][5] = {{NULL, "/proc", "", "proc", "subset=pid"},
+                               {NULL, "/proc", "sys", "proc", "subset=pid"},
+                               {NULL, "/proc", "sys/kernel", "proc", "subset=pid"},
+                               {NULL, "/dev", "", "devtmpfs", NULL},
+                               {"proc", NULL, "", "tmpfs", NULL},
+                               {"proc", NULL, "sys", "tmpfs", NULL},
+                               {"proc", NULL, "sys", "proc", "subset=pid"},
+                               {"devtmpfs", NULL, "", "tmpfs", NULL}};
+    for (int i = 0; i < 8; i++) {
+        fflush(stdout);
+        pid_t child = fork();
+        if (child == 0) {
+            if (unshare(CLONE_NEWNS)) _exit(1);
+            covered(covers[i][0], covers[i][1], covers[i][2], covers[i][3], covers[i][4]);
             fflush(stdout);
             _exit(0);
         }

@@ -895,6 +895,9 @@ pub struct MountTable {
     changes: std::sync::atomic::AtomicU64,
     /// Whether the namespace has ended ([`MountTable::end`]).
     ended: AtomicBool,
+    /// The unique IDs of its mounts by those of the mounts they were copied
+    /// from ([`MountTable::copy_of`]).
+    copies: BTreeMap<u64, u64>,
     /// The unique ID of the mount below its root (Linux's rootfs), and the
     /// namespace's ID (`ns_id`).
     below: u64,
@@ -955,6 +958,7 @@ impl MountTable {
             end_hook: Mutex::default(),
             changes: Default::default(),
             ended: AtomicBool::new(false),
+            copies: BTreeMap::new(),
             below,
             namespace,
             owner: Mutex::default(),
@@ -1024,6 +1028,7 @@ impl MountTable {
             })
             .collect();
         let mut entries = Vec::with_capacity(old.len());
+        let mut copies = BTreeMap::new();
         for e in &old {
             let id = ids[&e.id()];
             let (group, master) = match (locked, e.group) {
@@ -1055,6 +1060,11 @@ impl MountTable {
                 master,
                 ..(*e).clone()
             });
+            copies.extend(
+                entries
+                    .last()
+                    .map(|copy| (e.token.unique, copy.token.unique)),
+            );
         }
         Self::registered(Self {
             entries: RwLock::new(Arc::new(entries)),
@@ -1069,11 +1079,18 @@ impl MountTable {
             end_hook: Mutex::default(),
             changes: Default::default(),
             ended: AtomicBool::new(false),
+            copies,
             below,
             namespace,
             owner: Mutex::default(),
             numbers: Arc::clone(&self.numbers),
         })
+    }
+    /// The unique ID of this namespace's copy of the mount whose unique ID
+    /// is `unique` in the namespace it was copied from ([`Self::copy`]).
+    #[must_use]
+    pub fn copy_of(&self, unique: u64) -> Option<u64> {
+        self.copies.get(&unique).copied()
     }
     /// A new empty namespace's table (`copy_mnt_ns` with
     /// `CLONE_EMPTY_MNTNS`): one mount, its root, of a nullfs, an empty
@@ -1118,6 +1135,7 @@ impl MountTable {
             end_hook: Mutex::default(),
             changes: Default::default(),
             ended: AtomicBool::new(false),
+            copies: BTreeMap::new(),
             below: numbers.unique(),
             namespace: next_namespace_id(),
             owner: Mutex::default(),
@@ -2698,6 +2716,7 @@ impl NamespacedFs {
             end_hook: Mutex::default(),
             changes: Default::default(),
             ended: AtomicBool::new(false),
+            copies: BTreeMap::new(),
             below,
             namespace,
             owner: Mutex::default(),

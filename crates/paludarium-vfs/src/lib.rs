@@ -433,28 +433,21 @@ impl Node {
         }
     }
     fn stat(&self, id: u64) -> FileStat {
+        let bpf = self.charge.usage.bpf.load(Ordering::Relaxed);
         FileStat {
             inode: id,
             size: match &self.kind {
                 Kind::File(contents) => contents.len(),
+                Kind::Symlink(_) | Kind::Dir(_) if bpf => 0,
                 Kind::Symlink(b) => b.len() as u64,
-                Kind::Dir(_)
-                    if self
-                        .charge
-                        .usage
-                        .unsized_directories
-                        .load(Ordering::Relaxed) =>
-                {
-                    0
-                }
                 // As if it had `.` and `..`, each name taking the same.
                 Kind::Dir(names) => (names.len() as u64 + 2) * DIRECTORY_NAME_SIZE,
                 Kind::Special | Kind::Object(_) => 0,
             },
             blocks: match &self.kind {
                 Kind::File(contents) => Some(contents.blocks()),
-                // A page where the target is too long for the inode.
-                Kind::Symlink(target) if target.len() + 1 > SHORT_SYMLINK_LEN => Some(8),
+                // On tmpfs, a page where the target is too long for the inode.
+                Kind::Symlink(target) if !bpf && target.len() + 1 > SHORT_SYMLINK_LEN => Some(8),
                 // A directory's names take none, whatever its size says.
                 Kind::Symlink(_) | Kind::Dir(_) | Kind::Special | Kind::Object(_) => Some(0),
             },
@@ -730,13 +723,12 @@ impl MemFs {
     /// Makes this a BPF file system. A missing name with a dot is `EPERM`
     /// wherever a walk looks it up, as `bpf_lookup` keeps such names in its
     /// directories for itself; one there is found as any other. The size of
-    /// its directories is 0, which only tmpfs counts their names in.
+    /// its directories and links is 0, and the links take no blocks, as only
+    /// tmpfs counts names, targets and the pages of long ones.
     pub fn mark_bpf(&self) {
         let mut tree = lock(&self.tree);
         tree.reserves_dotted = true;
-        tree.usage
-            .unsized_directories
-            .store(true, Ordering::Relaxed);
+        tree.usage.bpf.store(true, Ordering::Relaxed);
     }
     /// The object the file at `path` holds ([`Self::make_object`]), its
     /// last component followed if `follow`; `None` for another file.

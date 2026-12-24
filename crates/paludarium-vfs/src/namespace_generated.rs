@@ -166,6 +166,8 @@ pub struct GeneratedAt {
     pub kernel_own: bool,
     /// Its superblock's other flags ([`CommonFlags::flags`]).
     pub common: u64,
+    /// Its file system's device.
+    pub device: u64,
     /// Its file system's type ([`GeneratedSource::kind`]).
     pub kind: &'static str,
     /// Whether the mount's file system holds names the kernel does not
@@ -867,13 +869,30 @@ impl NamespacedFs {
     fn generated_mount_of(&self, path: &[u8], follow: bool) -> Option<GeneratedAt> {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true).ok()?;
-        let e = &entries[loc.at?];
+        Self::generated_at(&entries[loc.at?], loc.path)
+    }
+    /// The file of the kernel's at the resolved `path` on the mount whose
+    /// unique ID is `unique`, whatever is mounted on top of that one now.
+    /// `None` where the namespace has no such mount above `path`, or one of
+    /// other files.
+    #[must_use]
+    pub fn generated_on(&self, unique: u64, path: &[u8]) -> Option<GeneratedAt> {
+        let entries = self.table.snapshot();
+        let e = entries
+            .iter()
+            .find(|e| e.token.unique == unique && within(path, &e.point))?;
+        Self::generated_at(e, path.to_vec())
+    }
+    /// The file of the kernel's at `place` on the mount `e`, if `e` shows
+    /// those.
+    fn generated_at(e: &Entry, place: Vec<u8>) -> Option<GeneratedAt> {
         match &e.backing {
             // From the mount's own root, which a bind of a directory in it
             // (`clone_mnt`) moves below the file system's.
             Backing::Generated(fs) => Some(GeneratedAt {
-                file: joined(&fs.0.base, &e.inside(&loc.path)),
-                place: loc.path,
+                file: joined(&fs.0.base, &e.inside(&place)),
+                place,
+                device: fs.0.device,
                 instance: fs.0.instance,
                 kept: fs.0.kept.clone(),
                 mount: e.id(),

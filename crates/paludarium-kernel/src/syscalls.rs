@@ -2279,6 +2279,12 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         _ => return err(Errno::EBADF),
     };
     let shared = c.files.shared_description(fd);
+    // The one file throughout, whatever another thread makes of `fd` while
+    // this waits.
+    let file = match c.files.descriptor(fd) {
+        Ok(d) => d.file,
+        Err(e) => return err(e),
+    };
     // A regular file behind the stream keeps its position whole through
     // the write's pieces, as [`crate::files::dispatch`] does for other files.
     let _position = shared
@@ -2290,19 +2296,13 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         });
     // The whole range, before the count is cut, and the position, as for any
     // other file.
-    let checked = c
-        .files
-        .descriptor(fd)
-        .and_then(|d| crate::files::verified_write(&d.file, buf, a[2]));
-    if let Err(e) = checked {
+    if let Err(e) = crate::files::verified_write(c, &file, buf, a[2]) {
         return err(e);
     }
     // With O_NONBLOCK, no room on the host is EAGAIN (an empty write still
     // writes nothing, as Linux's pipe_write).
     if count > 0
-        && c.files.descriptor(fd).is_ok_and(|d| {
-            crate::files::standard(&d.file).is_some_and(crate::files::StandardFile::would_block)
-        })
+        && crate::files::standard(&file).is_some_and(crate::files::StandardFile::would_block)
     {
         return err(Errno::EAGAIN);
     }
@@ -2316,8 +2316,7 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             if done > 0 {
                 return ok(done);
             }
-            let asked = c.files.descriptor(fd);
-            let asked = asked.and_then(|d| crate::files::unsought(&d.file, a[2]));
+            let asked = crate::files::unsought(&file, a[2]);
             return err(asked.err().unwrap_or(Errno::EFAULT));
         }
         match write(c.host, &chunk[..n]) {

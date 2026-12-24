@@ -2017,6 +2017,50 @@ fn a_write_that_a_file_refuses_leaves_the_memory_alone() {
     assert_eq!(results, [none, none, none, none, none, 2, none, 8]);
 }
 
+/// A write to the original stdout keeps its file when another thread closes the
+/// descriptor while its memory waits.
+#[test]
+fn a_write_to_the_original_output_outlives_its_descriptor() {
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    let result = served(&mut f, fd, 1, &[1, AREA, 4], |call, _, _| {
+        assert_eq!(call(CLOSE, &[1]), 0);
+        assert_eq!(call(11, &[AREA, 2 * PAGE]), 0);
+        // The wait ends with its context.
+        assert_eq!(call(CLOSE, &[fd]), 0);
+    });
+    assert_eq!(result, errno(Errno::EFAULT));
+}
+
+/// `writev` holds its file's write lock from before its memory waits, as
+/// `write` does, so that nothing moves the end that cuts an append.
+#[test]
+fn a_vector_waits_with_its_files_write_lock_held() {
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    f.mem.write(GuestAddr(DATA), b"/held\0").unwrap();
+    let file = f.ret(2, &[DATA, 0o2102, 0o600]);
+    for (n, word) in [AREA, 3].into_iter().enumerate() {
+        let at = GuestAddr(DATA + 8 * n as u64);
+        f.mem.write_u64(at, word).unwrap();
+    }
+    let lock = f.kernel.files.descriptor(file).unwrap().file.write_lock();
+    let lock = lock.unwrap();
+    let held = std::sync::atomic::AtomicBool::new(false);
+    let result = served(&mut f, fd, 20, &[file, DATA, 1], |call, mem, address| {
+        held.store(
+            lock.try_lock().is_err(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        fill(call, mem, fd, address);
+    });
+    assert_eq!((result, held.into_inner()), (3, true));
+}
+
 /// A copy that waits goes on once the context is closed, as its page is no
 /// longer registered (`VM_FAULT_RETRY`): it reads zeros.
 #[test]

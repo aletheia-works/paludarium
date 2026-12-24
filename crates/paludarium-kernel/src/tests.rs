@@ -11073,6 +11073,46 @@ mod io_uring {
         }
     }
 
+    /// A regular file behind the stdout, which the host then takes to `at`, and
+    /// two descriptors of it, the one that is not the original first.
+    fn moved_output(f: &mut Fixture, at: i64) -> [u64; 2] {
+        let stream = paludarium_host::StreamId::Stdout;
+        f.host.make_regular(stream);
+        let fds = [f.ret(32, &[1]), 1];
+        for fd in fds {
+            assert_eq!(f.ret(8, &[fd, 0, 0]), 0);
+            assert_eq!(f.ret(1, &[fd, 0, 4]), errno(Errno::EFAULT), "{fd}");
+        }
+        assert_eq!(f.host.stream_seek(stream, at, 0), Ok(at as u64));
+        fds
+    }
+
+    /// The whole count is asked for, not what `MAX_RW_COUNT` leaves of it.
+    #[test]
+    fn a_position_moved_by_the_host_is_asked_for_with_the_whole_count() {
+        let mut f = fixture();
+        for fd in moved_output(&mut f, i64::MAX - (1 << 31)) {
+            assert_eq!(f.ret(1, &[fd, 0, 1 << 32]), errno(Errno::EINVAL), "{fd}");
+        }
+    }
+
+    /// It is asked for before `RLIMIT_FSIZE` raises `SIGXFSZ`.
+    #[test]
+    fn a_position_moved_by_the_host_comes_before_the_size_limit() {
+        let mut f = fixture();
+        let limit = DATA + 0x200;
+        let fds = moved_output(&mut f, i64::MAX - 3);
+        f.mem.write_u64(GuestAddr(limit), 1 << 24).unwrap();
+        assert_eq!(f.ret(14, &[0, limit, 0, 8]), 0); // block SIGXFSZ
+        f.mem.write_u64(GuestAddr(limit), 1000).unwrap();
+        f.mem.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+        assert_eq!(f.ret(160, &[1, limit]), 0);
+        for fd in fds {
+            assert_eq!(f.ret(1, &[fd, 0, 4]), errno(Errno::EINVAL), "{fd}");
+        }
+        assert!(f.thread.state.pending.iter().all(|s| s.number != 25));
+    }
+
     /// An append to a file at the largest size asks for the flags, then for the
     /// limit of `RLIMIT_FSIZE`, which raises `SIGXFSZ`, then for the size.
     #[test]
@@ -18312,6 +18352,35 @@ mod vectored_flags {
             ];
             assert_eq!(got, [read, write, dontcache], "{fs:x?}");
         }
+        // An aio append that cannot go without waiting is refused before
+        // RLIMIT_FSIZE is asked, and before its memory.
+        let file = Arc::new(OnFileSystem { fs: Some(0xef53) });
+        let fd = f.kernel.files.install(file, false, 1024).unwrap();
+        let (context, block, limit) = (DATA + 0x500, DATA + 0x540, DATA + 0x600);
+        f.mem.write_u64(GuestAddr(limit), 1 << 24).unwrap();
+        assert_eq!(f.ret(14, &[0, limit, 0, 8]), 0); // block SIGXFSZ
+        f.mem.write_u64(GuestAddr(limit), 0).unwrap();
+        f.mem.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+        assert_eq!(f.ret(160, &[1, limit]), 0);
+        f.mem.write_u64(GuestAddr(context), 0).unwrap();
+        assert_eq!(f.ret(206, &[4, context]), 0);
+        let aio = f.mem.read_u64(GuestAddr(context)).unwrap();
+        // IOCB_CMD_PWRITE of 4 bytes at 8, with RWF_APPEND and RWF_NOWAIT.
+        for (n, word) in [0, 0x18 << 32, 1 | u64::from(fd) << 32, 8, 4, 0, 0, 0]
+            .into_iter()
+            .enumerate()
+        {
+            f.mem
+                .write_u64(GuestAddr(block + 8 * n as u64), word)
+                .unwrap();
+        }
+        f.mem.write_u64(GuestAddr(context + 8), block).unwrap();
+        assert_eq!(f.ret(209, &[aio, 1, context + 8]), 1);
+        assert_eq!(f.ret(208, &[aio, 1, 1, block, 0]), 1);
+        assert_eq!(f.mem.read_u64(GuestAddr(block + 16)).unwrap(), refused);
+        assert!(f.thread.state.pending.iter().all(|s| s.number != 25));
+        f.mem.write_u64(GuestAddr(limit), u64::MAX).unwrap();
+        assert_eq!(f.ret(160, &[1, limit]), 0);
         // A timerfd and /dev/null take NOWAIT too.
         let timer = f.ret(283, &[1, 0]);
         iovec(&f, iov + 16, buf, 8);

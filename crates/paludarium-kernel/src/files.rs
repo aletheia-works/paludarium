@@ -5802,13 +5802,20 @@ fn verified(
     Ok(())
 }
 /// [`verified`] for a write at the file's position.
-pub(crate) fn verified_write(file: &Arc<dyn FileHandle>, at: u64, count: u64) -> Result<(), Errno> {
-    verified(file, true, at, count, far_position(file))
+pub(crate) fn verified_write(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    at: u64,
+    count: u64,
+) -> Result<(), Errno> {
+    verified(file, true, at, count, far_position(c, file, count))
 }
-/// The file's position, if it has one and it is where the end of a write
-/// may pass the largest.
-fn far_position(file: &Arc<dyn FileHandle>) -> Option<u64> {
-    if file.far() {
+/// The file's position, if it has one and it is where the end of a write of
+/// `count` bytes may pass the largest. It is asked for too where the count is
+/// cut before the write looks again ([`unsought`]): past [`MAX_RW_COUNT`], and
+/// by `RLIMIT_FSIZE`, which asks the host for it anyway.
+fn far_position(c: &Context<'_>, file: &Arc<dyn FileHandle>, count: u64) -> Option<u64> {
+    if file.far() || count > MAX_RW_COUNT as u64 || c.group.fsize() != u64::MAX {
         file.seek(0, 1).ok()
     } else {
         None
@@ -8067,11 +8074,19 @@ fn aio_write(
             crate::inet::write_guest(c, file, segments, memory.total(), nosignal, nowait)?;
         return sync_written(file, flags, written);
     }
+    let positioned = aio_positioned(file);
+    // A buffered write the file system cannot do without waiting
+    // (ext4_buffered_write_iter's EOPNOTSUPP) is the event's result.
+    if positioned && memory.total() > 0 && refuses_nowait_write(file, flags)? {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let lock = positioned.then(|| hold_writes(file)).flatten();
+    let _whole = hold(lock.as_deref());
     // A guest buffer is taken as `write` takes it, up to the page that
     // faults where the file copies in part.
     let bytes = match memory {
         Memory::Guest(segments) => {
-            let at = aio_positioned(file).then_some(offset);
+            let at = positioned.then_some(offset);
             written_from(c, file, segments, memory.total(), at, flags)?
         }
         Memory::Pinned { .. } => Written::pinned(file, memory),
@@ -8079,17 +8094,10 @@ fn aio_write(
     if bytes.is_empty() {
         return Ok(0);
     }
-    if !aio_positioned(file) {
+    if !positioned {
         let written = bytes.write(c, |c, _, b| write_io_with(c, file, b, nosignal, nowait))?;
         return sync_written(file, flags, written);
     }
-    // A buffered write the file system cannot do without waiting
-    // (ext4_buffered_write_iter's EOPNOTSUPP) is the event's result.
-    if refuses_nowait_write(file, flags)? {
-        return Err(Errno::EOPNOTSUPP);
-    }
-    let lock = hold_writes(file);
-    let _whole = hold(lock.as_deref());
     let start = appending(file, flags)?.unwrap_or(offset);
     let unappended = unappended(file, flags);
     let len = if unappended {
@@ -8355,7 +8363,7 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     if total == 0 {
         return Ok(0);
     }
-    if let Some(position) = far_position(&file) {
+    if let Some(position) = far_position(c, &file, total as u64) {
         area(&file, total as u64, position)?;
     }
     if !has_write_iter(&*file) {
@@ -8365,6 +8373,9 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         return write_buffers(c, &file, &segments, None);
     }
     let flags = rw_flags(&file, flags, true)?;
+    // From before the end cuts an append, as nothing else moves it then.
+    let lock = hold_writes(&file);
+    let _whole = hold(lock.as_deref());
     let bytes = written_from(c, &file, &segments, total, None, flags)?;
     // An RWF_APPEND write starts at the end and leaves the position after
     // what it wrote, as the kiocb's position goes back to the file's. As in
@@ -8381,7 +8392,7 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         if unappended(&file, flags) && file.stat()?.mode & S_IFMT == S_IFREG {
             let position = file.seek(0, 1)?;
             let len = size_limited_from(c, &file, position, bytes.len())?;
-            let written = bytes.cut(len).write(c, |c, done, b| {
+            let written = bytes.cut(len).write_held(c, |c, done, b| {
                 let at = position + done as u64;
                 Ok(write_at_unappended(&file, at, b, Some(&c.process.credentials))? as u64)
             })?;
@@ -8391,8 +8402,6 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
             }
             return sync_written(&file, flags, written);
         }
-        let lock = hold_writes(&file);
-        let _whole = hold(lock.as_deref());
         if let Some(end) = appending(&file, flags)? {
             file.seek(end as i64, 0)?;
         }
@@ -9991,7 +10000,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     position = d.file.seek(0, 1).ok();
                     verified(&d.file, false, a[1], a[2], position)?;
                 } else {
-                    verified_write(&d.file, a[1], a[2])?;
+                    verified_write(c, &d.file, a[1], a[2])?;
                 }
                 // No bytes are nothing to receive (Linux's `sock_read_iter`).
                 if n == 0 && requested == 0 && crate::sockets::is_socket(&d.file) {

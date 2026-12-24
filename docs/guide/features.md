@@ -146,6 +146,15 @@ kernel.
   there are several and at most `MAX_RW_COUNT` when there is one. The lengths
   are cut so that the total is at most `MAX_RW_COUNT`.
 
+- `read`, `write`, `pread64` and `pwrite64` ask as Linux 7.4 does: the
+  descriptor, then for `pread64` and `pwrite64` a negative position
+  (`EINVAL`) and a file without positions (`ESPIPE`), the access mode
+  (`EBADF`), whether the file has a read or a write at all (`EINVAL`: an
+  epoll instance, a pidfd and a namespace file have neither), the whole range in
+  the user half (`EFAULT`), before the count is cut to `MAX_RW_COUNT` and
+  for a count of 0 too, and only then the file. A read of no bytes from a
+  socket is then 0.
+
 - `pread64`, `pwrite64`, `preadv` and `pwritev` leave the file position
   where it was, and a pipe or socket gives `ESPIPE`; in an `O_APPEND` file a
   positioned write still appends, as on Linux.

@@ -1962,6 +1962,9 @@ mod linux {
         pty_termios => ("pty-termios", "pty"),
         // Needs root's capabilities.
         pty_vhangup => ("pty-vhangup", "pty", root),
+        // It asks as root for what CAP_BPF and CAP_SYS_ADMIN give. Master looks
+        // at the descriptor before a negative position (697f252a941c).
+        read_write_order => ("read-write-order", "read-write-order", root, latest),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);
         // makes a network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         route6_named_device => ("route6-named-device", "route6-named-device", root, latest),

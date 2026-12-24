@@ -5774,17 +5774,65 @@ pub(crate) fn output_struct(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), 
 }
 /// Linux's largest single read or write (`MAX_RW_COUNT`).
 pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
-/// `vfs_write` asks that all `count` bytes at `at` are in the user half
-/// (`EFAULT`) before the count is cut to [`MAX_RW_COUNT`], but after whether
-/// the file has a write at all. Asked here for a plain `write`
-/// ([`has_write_iter`]), which may read less than it is given
-/// ([`proc_write_reads`]) and so not meet the end, or nothing at all.
-fn plain_write_range(file: &Arc<dyn FileHandle>, at: u64, count: u64) -> Result<(), Errno> {
-    crate::sockets::access_ok_u64(at, count).or_else(|error| {
-        if has_write_iter(&**file) || cannot_write(file) {
-            return Ok(());
-        }
-        Err(error)
+/// What a `read`, `write`, `pread64` or `pwrite64` that met `EFAULT` gives.
+/// Linux asks whether the file has the operation at all before it looks at
+/// the memory (`EINVAL`), and one whose operation always fails looks at no
+/// more than the range. Asked only here, so that a call that works pays for
+/// the range alone.
+#[cold]
+fn faulted(c: &Context<'_>, a: [u64; 6], write: bool) -> Errno {
+    let Ok(d) = c.files.descriptor(a[0]) else {
+        return Errno::EFAULT;
+    };
+    let without = if write {
+        cannot_write(&d.file) || has_no_write(&d.file)
+    } else {
+        cannot_read_or_write(&d.file) || has_no_read(&d.file)
+    };
+    if without {
+        return Errno::EINVAL;
+    }
+    if always_fails(&d.file) && crate::sockets::access_ok_u64(a[1], a[2]).is_ok() {
+        crate::io_accounting::refused_by_the_file();
+        return Errno::EINVAL;
+    }
+    Errno::EFAULT
+}
+/// Whether `file` has neither a read nor a write on Linux.
+fn has_neither(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|any| {
+        any.is::<crate::epoll::EpollInstance>()
+            || any.is::<crate::io_uring::Ring>()
+            || any.is::<crate::namespaces::NamespaceFile>()
+            || any.is::<crate::processes::PidFd>()
+            || any.is::<crate::seccomp::Listener>()
+            || any.is::<crate::userfaultfd::Device>()
+    })
+}
+/// Whether `file` has no read, besides those of [`cannot_read_or_write`].
+fn has_no_read(file: &Arc<dyn FileHandle>) -> bool {
+    has_neither(file)
+        || file
+            .as_any()
+            .is_some_and(|any| any.is::<crate::proc::ClearRefsFile>())
+}
+/// Whether `file` has no write, besides those of [`cannot_write`].
+fn has_no_write(file: &Arc<dyn FileHandle>) -> bool {
+    has_neither(file)
+        || file.as_any().is_some_and(|any| {
+            any.is::<crate::mounts::FsContext>()
+                || any.is::<crate::mqueue::QueueFile>()
+                || any.is::<crate::perf::EventFile>()
+                || any.is::<crate::signalfd::SignalFile>()
+                || any.is::<crate::timerfd::TimerFile>()
+        })
+}
+/// Whether `file` has a read and a write that refuse every call (`EINVAL`).
+fn always_fails(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|any| {
+        any.is::<crate::bpf::MapFile>()
+            || any.is::<crate::bpf_prog::ProgFile>()
+            || any.is::<crate::landlock::Ruleset>()
     })
 }
 /// The file a positioned read or write uses, checked in the order of Linux's
@@ -5803,11 +5851,23 @@ fn positioned(
     if (offset as i64) < 0 && !unsigned_offsets(&file) {
         return Err(Errno::EINVAL);
     }
-    file.seek(0, 1).map_err(|_| Errno::ESPIPE)?;
-    // A signalfd and an inotify instance seek (Linux's `noop_llseek`) but
-    // are not opened with FMODE_PREAD or FMODE_PWRITE.
+    // A pidfd and a namespace file do not seek, but are opened with
+    // FMODE_PREAD and FMODE_PWRITE.
+    let positioned = file.as_any().is_some_and(|any| {
+        any.is::<crate::processes::PidFd>() || any.is::<crate::namespaces::NamespaceFile>()
+    });
+    if !positioned {
+        file.seek(0, 1).map_err(|_| Errno::ESPIPE)?;
+    }
+    // These seek (Linux's `noop_llseek`, or nowhere at all) but are not
+    // opened with FMODE_PREAD or FMODE_PWRITE.
     if file.as_any().is_some_and(|any| {
-        any.is::<crate::signalfd::SignalFile>() || any.is::<crate::inotify::Instance>()
+        any.is::<crate::signalfd::SignalFile>()
+            || any.is::<crate::inotify::Instance>()
+            || any.is::<crate::fanotify::Group>()
+            || any.is::<crate::userfaultfd::UserfaultFile>()
+            || any.is::<crate::bpf::MapFile>()
+            || any.is::<crate::bpf_prog::ProgFile>()
     }) {
         return Err(Errno::ESPIPE);
     }
@@ -5820,6 +5880,10 @@ fn positioned(
         file.opened_to_read()
     }) {
         return Err(Errno::EBADF);
+    }
+    // Neither has a read or a write.
+    if positioned {
+        return Err(Errno::EINVAL);
     }
     Ok(file)
 }
@@ -9669,7 +9733,10 @@ mod mtime_tests {
 pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let n = c.number;
     crate::io_accounting::forget_lookup();
-    let result = run(c, n, a);
+    let mut result = run(c, n, a);
+    if result == Err(Errno::EFAULT) && matches!(n, 0 | 1 | 17 | 18) {
+        result = Err(faulted(c, a, matches!(n, 1 | 18)));
+    }
     if c.files.caches.notify.watching() {
         accessed(c, n, a, &result);
     }
@@ -9782,16 +9849,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         // position. On x86-64 the offset of preadv and pwritev is a[3] alone.
         17 => {
             let file = positioned(c, a[0], a[3], false)?;
+            crate::sockets::access_ok_u64(a[1], a[2])?;
             let len = request(&file, a[2], a[3], true)?;
             // A regular file's read copies out up to the page that faults.
             let partial = c.mem.check_write(GuestAddr(a[1]), len).is_err();
             let len = if !partial {
                 len
             } else if copies_in_part(&file, &file.stat()?) {
-                crate::sockets::access_ok_u64(a[1], a[2].min(MAX_RW_COUNT as u64))?;
                 partial_read_len(c, &file, &[(a[1], len)], len)?
             } else {
-                crate::sockets::access_ok_u64(a[1], a[2].min(MAX_RW_COUNT as u64))?;
                 access_permission(c, &file)?;
                 return read_faulting(c, &file, &[(a[1], len)], At::Offset(a[3]), false);
             };
@@ -9806,7 +9872,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         18 => {
             let file = positioned(c, a[0], a[3], true)?;
-            plain_write_range(&file, a[1], a[2])?;
+            crate::sockets::access_ok_u64(a[1], a[2])?;
             let len = request(&file, a[2], a[3], false)?;
             let lock = hold_writes(&file);
             let _whole = hold(lock.as_deref());
@@ -9902,8 +9968,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file) {
                     return Err(Errno::EINVAL);
                 }
-                if n == 1 {
-                    plain_write_range(&d.file, a[1], a[2])?;
+                // Then the whole range, before the count is cut ([`faulted`]).
+                crate::sockets::access_ok_u64(a[1], a[2])?;
+                // No bytes are nothing to receive (Linux's `sock_read_iter`).
+                if n == 0 && requested == 0 && crate::sockets::is_socket(&d.file) {
+                    return Ok(0);
                 }
             }
             // A write holds its file's write lock from before it finds where
@@ -9941,21 +10010,18 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(d) = &d
                 && let Some(instance) = crate::inotify::of(&d.file)
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::inotify::read_guest(c, instance, a[1], len).map(|n| n as u64);
             }
             if n == 0
                 && let Some(d) = &d
                 && let Some(group) = crate::fanotify::of(&d.file)
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::fanotify::read_guest(c, group, a[1], len).map(|n| n as u64);
             }
             if n == 0
                 && let Some(d) = &d
                 && let Some(uffd) = crate::userfaultfd::of(&d.file)
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::userfaultfd::read_guest(c, uffd, a[1], len).map(|n| n as u64);
             }
             // A perf event copies its values out as Linux's `perf_read` does.
@@ -9963,7 +10029,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(d) = &d
                 && let Some(event) = crate::perf::event_file(&d.file)
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::perf::read_guest(c, event, a[1], len).map(|n| n as u64);
             }
             // A signal file, an eventfd and a timerfd take what they read
@@ -9972,7 +10037,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(d) = &d
                 && let Some(kind) = taken_first(&d.file)
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return read_taken(c, &d.file, kind, &[(a[1], len)], false);
             }
             // A fanotify group takes responses to its permission events.
@@ -9989,7 +10053,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if access == u32::from(n == 0) {
                     return Err(Errno::EBADF);
                 }
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 let segments = [(a[1], len)];
                 let memory = Memory::Guest(&segments);
                 if n == 0 {
@@ -10011,7 +10074,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if !d.file.opened_to_read() {
                     return Err(Errno::EBADF);
                 }
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 access_permission(c, &d.file)?;
                 return crate::sockets::read_guest(c, &d.file, &[(a[1], len)], false);
             }
@@ -10021,7 +10083,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(d) = &d
                 && crate::sockets::endpoint(&d.file).is_some_and(|s| s.sends_in_parts())
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::sockets::write_guest(c, &d.file, &[(a[1], len)], false, false);
             }
             // A UDP socket's write reads no more of its datagram than its
@@ -10042,7 +10103,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 partial = false;
                 len
             } else if partial {
-                crate::sockets::access_ok_u64(a[1], requested as u64)?;
                 let file = &d.as_ref().ok_or(Errno::EBADF)?.file;
                 partial_read_len(c, file, &[(a[1], len)], len)?
             } else {
@@ -10050,7 +10110,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if !file.opened_to_read() {
                     return Err(Errno::EBADF);
                 }
-                crate::sockets::access_ok_u64(a[1], requested as u64)?;
                 access_permission(c, file)?;
                 return read_faulting(c, file, &[(a[1], len)], At::Position(false), false);
             };

@@ -43,6 +43,12 @@ pub(crate) fn looked_up(file: &Arc<dyn FileHandle>) {
     );
 }
 
+/// Notes that the `EINVAL` of the call that runs comes from the file's own
+/// read or write, as an eventfd's does ([`looked_up`]).
+pub(crate) fn refused_by_the_file() {
+    EVENTFD.set(true);
+}
+
 /// Forgets what an earlier call noted ([`looked_up`]), before the next one runs.
 pub(crate) fn forget_lookup() {
     EVENTFD.set(false);

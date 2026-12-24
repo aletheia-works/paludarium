@@ -11005,6 +11005,109 @@ mod io_uring {
         assert_eq!(bytes(&f, name, 16), b"a long enough n\0");
     }
 
+    /// `read`, `write`, `pread64` and `pwrite64` look at whether the file has
+    /// the operation, then at the whole range, before the count is cut, and
+    /// then at the file: the rows are Linux 7.4's.
+    #[test]
+    fn a_read_or_write_asks_for_the_operation_then_for_the_range() {
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let (path, text, beyond) = (DATA + 0x100, DATA + 0x200, u64::MAX << 47);
+        let (none, range, seek) = (Errno::EINVAL, Errno::EFAULT, Errno::ESPIPE);
+        let pid = f.ret(39, &[]);
+        f.mem.write(GuestAddr(path), &[0; 0x300]).unwrap();
+        let mut kinds = vec![
+            ("epoll", f.ret(291, &[0]), [none, none, seek, seek]),
+            (
+                "eventfd",
+                f.ret(290, &[0, 2048]),
+                [range, range, seek, seek],
+            ),
+            ("timerfd", f.ret(283, &[1, 2048]), [range, none, seek, seek]),
+            (
+                "signalfd",
+                f.ret(289, &[u64::MAX, path, 8, 2048]),
+                [range, none, seek, seek],
+            ),
+            ("pidfd", f.ret(434, &[pid, 0]), [none; 4]),
+            ("fanotify", f.ret(300, &[2, 0]), [range, range, seek, seek]),
+            ("io_uring", f.ret(425, &[1, path]), [none, none, seek, seek]),
+            (
+                "netlink",
+                f.ret(41, &[16, 2051, 0]),
+                [range, range, seek, seek],
+            ),
+            (
+                "userfaultfd",
+                f.ret(323, &[2048]),
+                [range, Errno::EBADF, seek, seek],
+            ),
+        ];
+        f.mem.write(GuestAddr(path), &[0; 0x100]).unwrap();
+        f.mem.write(GuestAddr(path), &1u64.to_le_bytes()).unwrap();
+        kinds.push((
+            "landlock",
+            f.ret(444, &[path, 8, 0]),
+            [range, range, seek, seek],
+        ));
+        for (n, word) in [2u32, 4, 4, 1].into_iter().enumerate() {
+            f.mem
+                .write(GuestAddr(path + 4 * n as u64), &word.to_le_bytes())
+                .unwrap();
+        }
+        kinds.push((
+            "map",
+            f.ret(321, &[0, path, 128]),
+            [range, range, seek, seek],
+        ));
+        f.mem.write(GuestAddr(path), b"tmpfs\0").unwrap();
+        kinds.push((
+            "fscontext",
+            f.ret(430, &[path, 0]),
+            [range, none, seek, seek],
+        ));
+        for (name, flags, rows) in [
+            (
+                "/proc/self/ns/net",
+                0,
+                [none, Errno::EBADF, none, Errno::EBADF],
+            ),
+            ("/proc/self/clear_refs", 2, [none, range, none, range]),
+            ("/proc/self/pagemap", 2, [range, none, range, none]),
+            ("/proc/self/comm", 2, [range, range, range, seek]),
+            ("/", 0, [range, Errno::EBADF, range, Errno::EBADF]),
+        ] {
+            let bytes = format!("{name}\0");
+            f.mem.write(GuestAddr(path), bytes.as_bytes()).unwrap();
+            kinds.push((name, f.ret(2, &[path, flags, 0]), rows));
+        }
+        for (name, fd, rows) in kinds {
+            assert!(fd < 1 << 20, "{name} opens: {fd:x}");
+            for (call, error) in [0, 1, 17, 18].into_iter().zip(rows) {
+                for (at, count) in [
+                    (text, 1 << 62),
+                    (0, 1 << 62),
+                    (text, 1 << 63),
+                    (beyond, 0),
+                    (beyond, 8),
+                ] {
+                    let result = f.ret(call, &[fd, at, count, 0]);
+                    assert_eq!(result, errno(error), "{name} {call} {at:x} {count:x}");
+                }
+                if name == "netlink" && call == 0 {
+                    assert_eq!(f.ret(call, &[fd, text, 0]), 0);
+                }
+                // The memory of a range that is in the user half comes after
+                // a file that refuses every call.
+                if error == none || name == "map" || name == "landlock" {
+                    let result = f.ret(call, &[fd, 0, 8, 0]);
+                    let refused = if error == seek { seek } else { none };
+                    assert_eq!(result, errno(refused), "{name} {call} from 0");
+                }
+            }
+        }
+    }
+
     /// A write to a file of `/proc` whose range leaves the user half is
     /// refused whole, whatever its count, though it reads only the start of
     /// it. One without a write says so first.

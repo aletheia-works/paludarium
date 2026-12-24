@@ -846,6 +846,9 @@ still follow 7.0 and are moving to master
   kinds of file, and most other calls, write their output whole or not at
   all, so one that faults leaves the part before the fault unwritten, where
   Linux has written it.
+- **Two socket writes**: a `write` of no bytes to a netlink socket is 0, and
+  one from memory that is not there to a TCP socket that is not connected
+  `EFAULT`, where Linux gives `ENODATA` and `EPIPE` with `SIGPIPE`.
 - **A socket read that faults**: TCP data waiting to be read counts as one segment, as loopback's
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the

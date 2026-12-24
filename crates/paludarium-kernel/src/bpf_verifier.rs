@@ -2435,9 +2435,10 @@ struct Walk {
 impl Walk {
     /// What master forgets of a number a slot holds, where paths may meet
     /// (found by the half-slot trials of 2026-12-24, run on 7.4): all of it
-    /// where no way on reads its low 4 bytes, unless it is known to be 0;
-    /// and of a number spilled whole the high 4 bytes, where only those are
-    /// not read. A slot whose reads take too long to tell stays as it is.
+    /// where no way on reads its low 4 bytes, unless it is known to be 0 and
+    /// the high ones are read, when it is one of its copies still; and of a
+    /// number spilled whole the high 4 bytes, where only those are not
+    /// read. A slot whose reads take too long to tell stays as it is.
     // Apart from the walk's loop, whose every step it would slow.
     #[inline(never)]
     fn forget_slots(&mut self, insns: &[Insn], s: &mut State) {
@@ -2487,7 +2488,7 @@ impl Walk {
                 }
                 let slot = stack.0[index];
                 let left = match slot {
-                    _ if !low_read && !slot.holds_zero() => {
+                    _ if !low_read && !(high_read && slot.holds_zero()) => {
                         Slot::Bytes(slot.zeros() & !spill_bytes(4))
                     }
                     // Its copies' link goes with it.
@@ -8859,7 +8860,7 @@ mod tests {
     #[test]
     fn a_half_of_a_slot_nothing_reads_is_forgotten() {
         const ARRAY: i32 = 3;
-        let rows: [(&str, Option<&str>, Vec<Insn>); 14] = [
+        let rows: [(&str, Option<&str>, Vec<Insn>); 18] = [
             (
                 "all of a 0, a key in its low half",
                 Some("R0 invalid mem access 'map_value_or_null'"),
@@ -9112,6 +9113,134 @@ mod tests {
                     i(0x55, 1, 0, 2, 0),
                     i(0x15, 6, 0, 1, 0),
                     mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "four copies told to be 0 and read, not read again, then two numbers told alike",
+                None,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x7b, 10, 6, -16, 0),
+                    i(0x7b, 10, 6, -24, 0),
+                    i(0x7b, 10, 6, -32, 0),
+                    i(0x15, 6, 0, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x61, 5, 10, -8, 0),
+                    i(0x61, 5, 10, -16, 0),
+                    i(0x61, 5, 10, -24, 0),
+                    i(0x61, 5, 10, -32, 0),
+                    call(7),
+                    i(0xbc, 7, 0, 0, 0),
+                    mov_reg(8, 7),
+                    i(0x1d, 7, 6, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x15, 8, 0, 1, 0),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same, their high halves read after",
+                Some("R9 !read_ok"),
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x7b, 10, 6, -16, 0),
+                    i(0x7b, 10, 6, -24, 0),
+                    i(0x7b, 10, 6, -32, 0),
+                    i(0x15, 6, 0, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x61, 5, 10, -8, 0),
+                    i(0x61, 5, 10, -16, 0),
+                    i(0x61, 5, 10, -24, 0),
+                    i(0x61, 5, 10, -32, 0),
+                    call(7),
+                    i(0xbc, 7, 0, 0, 0),
+                    mov_reg(8, 7),
+                    i(0x1d, 7, 6, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x15, 8, 0, 1, 0),
+                    mov_reg(3, 9),
+                    i(0x61, 5, 10, -4, 0),
+                    i(0x61, 5, 10, -12, 0),
+                    i(0x61, 5, 10, -20, 0),
+                    i(0x61, 5, 10, -28, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same, of 4 bytes each",
+                Some("R9 !read_ok"),
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x63, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x63, 10, 6, -24, 0),
+                    i(0x63, 10, 6, -32, 0),
+                    i(0x15, 6, 0, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x61, 5, 10, -8, 0),
+                    i(0x61, 5, 10, -16, 0),
+                    i(0x61, 5, 10, -24, 0),
+                    i(0x61, 5, 10, -32, 0),
+                    call(7),
+                    i(0xbc, 7, 0, 0, 0),
+                    mov_reg(8, 7),
+                    i(0x1d, 7, 6, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x15, 8, 0, 1, 0),
+                    mov_reg(3, 9),
+                    i(0x61, 5, 10, -4, 0),
+                    i(0x61, 5, 10, -12, 0),
+                    i(0x61, 5, 10, -20, 0),
+                    i(0x61, 5, 10, -28, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same of 5, 8 bytes each",
+                None,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x7b, 10, 6, -16, 0),
+                    i(0x7b, 10, 6, -24, 0),
+                    i(0x7b, 10, 6, -32, 0),
+                    i(0x15, 6, 0, 2, 5),
+                    mov(0, 0),
+                    exit(),
+                    i(0x61, 5, 10, -8, 0),
+                    i(0x61, 5, 10, -16, 0),
+                    i(0x61, 5, 10, -24, 0),
+                    i(0x61, 5, 10, -32, 0),
+                    call(7),
+                    i(0xbc, 7, 0, 0, 0),
+                    mov_reg(8, 7),
+                    i(0x1d, 7, 6, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x15, 8, 0, 1, 5),
+                    mov_reg(3, 9),
+                    i(0x61, 5, 10, -4, 0),
+                    i(0x61, 5, 10, -12, 0),
+                    i(0x61, 5, 10, -20, 0),
+                    i(0x61, 5, 10, -28, 0),
                     mov(0, 0),
                     exit(),
                 ],

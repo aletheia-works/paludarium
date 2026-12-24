@@ -382,7 +382,8 @@ impl History {
                     from,
                 } if tracked == Tracked::Slot(slot) => {
                     let old = old.filter(|_| {
-                        if lost > 0 {
+                        // The walk forgets numbers itself, so one it held stays.
+                        if lost > 0 || matches!(old, Some(Reg::Scalar(..))) {
                             return true;
                         }
                         let (program, events) = asked.get_or_insert_with(|| {

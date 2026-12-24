@@ -10269,6 +10269,95 @@ fn a_slot_shows_what_is_left_of_its_halves() {
     }
 }
 
+/// What a write to a slot says it held before: a 0 is kept while its high
+/// half is read, other numbers only while their low half is. The lines are
+/// master's.
+#[test]
+fn a_write_names_what_was_left_in_the_slot() {
+    let mut e = Env::new();
+    let rows: [(&str, Vec<Insn>, &str); 4] = [
+        (
+            "a write over a 0 whose high half was read",
+            vec![
+                mov(6, 0),
+                i(0x7b, 10, 6, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -4, 0),
+                mov(7, 7),
+                i(0x7b, 10, 7, -8, 0),
+                i(0x79, 5, 10, -8, 0),
+                i(0x61, 0, 5, 0, 0),
+                exit(),
+            ],
+            "spilled: stack slot fp-8 changed from integer scalar value 0 to integer scalar value 7",
+        ),
+        (
+            "a write over a 5 whose high half was read",
+            vec![
+                mov(6, 5),
+                i(0x7b, 10, 6, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -4, 0),
+                mov(7, 7),
+                i(0x7b, 10, 7, -8, 0),
+                i(0x79, 5, 10, -8, 0),
+                i(0x61, 0, 5, 0, 0),
+                exit(),
+            ],
+            "spilled: stack slot fp-8 changed from uninitialized value to integer scalar value 7",
+        ),
+        (
+            "a write over a 0 not read once ways met",
+            vec![
+                mov(6, 0),
+                i(0x7b, 10, 6, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -4, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                mov(7, 7),
+                i(0x7b, 10, 7, -8, 0),
+                i(0x79, 5, 10, -8, 0),
+                i(0x61, 0, 5, 0, 0),
+                exit(),
+            ],
+            "spilled: stack slot fp-8 changed from uninitialized value to integer scalar value 7",
+        ),
+        (
+            "a write over 4 bytes of 0, the other half read",
+            vec![
+                i(0x62, 10, 0, -8, 0),
+                call(7),
+                i(0x15, 0, 0, 1, 1),
+                mov(3, 1),
+                i(0x61, 5, 10, -4, 0),
+                mov(7, 7),
+                i(0x63, 10, 7, -8, 0),
+                i(0x61, 5, 10, -8, 0),
+                i(0x61, 0, 5, 0, 0),
+                exit(),
+            ],
+            "spilled: stack slot fp-8 changed from integer scalar value 0 to integer scalar value 7",
+        ),
+    ];
+    for (name, insns, line) in rows {
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        let got = e.load_with(&insns, &ProgAttr::logged(insns.len() as u32));
+        assert_eq!(got, -13, "{name}");
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        assert!(text.lines().any(|l| l.ends_with(line)), "{name}: {text}");
+    }
+}
+
 /// The trace decides nothing, whatever the ways do; the log's length is
 /// the longest the text was, ways that end where another was before them
 /// included; and what is written stays in the buffer, up to a page that

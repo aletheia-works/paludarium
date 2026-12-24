@@ -4224,6 +4224,10 @@ static int case_explained(void) {
     EXPLAINED_MAPS("a pointer in the socket's mark", STX_DW(1, 10, 48), MOV(0, 0), EXIT());
     EXPLAINED_MAPS("the context stored through", MOV(2, 1), I(0x63, 1, 2, 48, 0), I(0x63, 1, 10, 48, 0),
                    MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a write over a 0 whose high half was read", MOV(6, 0), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), MOV(7, 7), STX_DW(10, 7, -8), LDX_DW(5, 10, -8), LDX_W(0, 5, 0), EXIT());
+    EXPLAINED_MAPS("a write over a 5 whose high half was read", MOV(6, 5), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), MOV(7, 7), STX_DW(10, 7, -8), LDX_DW(5, 10, -8), LDX_W(0, 5, 0), EXIT());
+    EXPLAINED_MAPS("a write over a 0 not read once ways met", MOV(6, 0), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), CALL(7), JEQ(0, 1, 1), MOV(3, 1), MOV(7, 7), STX_DW(10, 7, -8), LDX_DW(5, 10, -8), LDX_W(0, 5, 0), EXIT());
+    EXPLAINED_MAPS("a write over 4 bytes of 0, the other half read", I(0x62, 10, 0, -8, 0), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), MOV(7, 7), I(0x63, 10, 7, -8, 0), LDX_W(5, 10, -8), LDX_W(0, 5, 0), EXIT());
     return 0;
 }
 
@@ -6997,6 +7001,10 @@ static int case_copies(void) {
     LOAD_MAPS("a key in a caller's low half, where ways meet", MOV(6, 0), STX_DW(10, 6, -8), MOV_REG(1, 10), ADD(1, -8), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), MOV_REG(6, 1), CALL(7), JEQ(0, 1, 1), MOV(3, 1), MOV_REG(2, 6), LD_MAP(1, array), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
     LOAD_MAPS("the same, its high half read after the return", MOV(6, 0), STX_DW(10, 6, -8), MOV_REG(1, 10), ADD(1, -8), I(0x85, 0, 1, 0, 3), LDX_W(3, 10, -4), MOV(0, 0), EXIT(), MOV_REG(6, 1), CALL(7), JEQ(0, 1, 1), MOV(3, 1), MOV_REG(2, 6), LD_MAP(1, array), CALL(1), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
     LOAD_MAPS("a number of 64 bits, its low half read back", CALL(5), MOV_REG(6, 0), STX_DW(10, 6, -8), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(1, 10, -8), I(0x55, 1, 0, 2, 0), JEQ(6, 0, 1), MOV_REG(3, 9), MOV(0, 0), EXIT());
+    LOAD_MAPS("four copies told to be 0 and read, not read again, then two numbers told alike", CALL(7), I(0xbc, 6, 0, 0, 0), I(123, 10, 6, -8, 0), I(123, 10, 6, -16, 0), I(123, 10, 6, -24, 0), I(123, 10, 6, -32, 0), JEQ(6, 0, 2), MOV(0, 0), EXIT(), LDX_W(5, 10, -8), LDX_W(5, 10, -16), LDX_W(5, 10, -24), LDX_W(5, 10, -32), CALL(7), I(0xbc, 7, 0, 0, 0), MOV_REG(8, 7), I(0x1d, 7, 6, 2, 0), MOV(0, 0), EXIT(), JEQ(8, 0, 1), MOV_REG(3, 9), MOV(0, 0), EXIT());
+    LOAD_MAPS("the same, their high halves read after", CALL(7), I(0xbc, 6, 0, 0, 0), I(123, 10, 6, -8, 0), I(123, 10, 6, -16, 0), I(123, 10, 6, -24, 0), I(123, 10, 6, -32, 0), JEQ(6, 0, 2), MOV(0, 0), EXIT(), LDX_W(5, 10, -8), LDX_W(5, 10, -16), LDX_W(5, 10, -24), LDX_W(5, 10, -32), CALL(7), I(0xbc, 7, 0, 0, 0), MOV_REG(8, 7), I(0x1d, 7, 6, 2, 0), MOV(0, 0), EXIT(), JEQ(8, 0, 1), MOV_REG(3, 9), LDX_W(5, 10, -4), LDX_W(5, 10, -12), LDX_W(5, 10, -20), LDX_W(5, 10, -28), MOV(0, 0), EXIT());
+    LOAD_MAPS("the same, of 4 bytes each", CALL(7), I(0xbc, 6, 0, 0, 0), I(99, 10, 6, -8, 0), I(99, 10, 6, -16, 0), I(99, 10, 6, -24, 0), I(99, 10, 6, -32, 0), JEQ(6, 0, 2), MOV(0, 0), EXIT(), LDX_W(5, 10, -8), LDX_W(5, 10, -16), LDX_W(5, 10, -24), LDX_W(5, 10, -32), CALL(7), I(0xbc, 7, 0, 0, 0), MOV_REG(8, 7), I(0x1d, 7, 6, 2, 0), MOV(0, 0), EXIT(), JEQ(8, 0, 1), MOV_REG(3, 9), LDX_W(5, 10, -4), LDX_W(5, 10, -12), LDX_W(5, 10, -20), LDX_W(5, 10, -28), MOV(0, 0), EXIT());
+    LOAD_MAPS("the same of 5, 8 bytes each", CALL(7), I(0xbc, 6, 0, 0, 0), I(123, 10, 6, -8, 0), I(123, 10, 6, -16, 0), I(123, 10, 6, -24, 0), I(123, 10, 6, -32, 0), JEQ(6, 5, 2), MOV(0, 0), EXIT(), LDX_W(5, 10, -8), LDX_W(5, 10, -16), LDX_W(5, 10, -24), LDX_W(5, 10, -32), CALL(7), I(0xbc, 7, 0, 0, 0), MOV_REG(8, 7), I(0x1d, 7, 6, 2, 0), MOV(0, 0), EXIT(), JEQ(8, 5, 1), MOV_REG(3, 9), LDX_W(5, 10, -4), LDX_W(5, 10, -12), LDX_W(5, 10, -20), LDX_W(5, 10, -28), MOV(0, 0), EXIT());
     return 0;
 }
 

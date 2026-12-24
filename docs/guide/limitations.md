@@ -1213,9 +1213,10 @@ still follow 7.0 and are moving to master
   makes one if the spill was none), and otherwise none. A copy nothing
   reads any more is not among the five, as in master. Where ways may meet,
   a slot whose low 4 bytes nothing on from there reads has forgotten its
-  number, unless that is known to be 0, and one of which only the high 4
-  are not read holds it as a spill of 4 bytes, as in master: so a key that
-  is only the low half of a number spilled whole is known from there on.
+  number, unless that is known to be 0 and the high 4 are read, and one of
+  which only the high 4 are not read holds it as a spill of 4 bytes, as in
+  master: so a key that is only the low half of a number spilled whole is
+  known from there on.
   At most 32 million instructions are looked at to tell, and what a call
   does at most 4 million times; past that, which only a very long program
   or path may reach, a slot keeps what it holds, so a program may be
@@ -1348,11 +1349,11 @@ still follow 7.0 and are moving to master
   ("spilled: stack slot") and from there to the register it came from; so
   is a write that broke it, and a store at an offset not known that may
   have. A slot's value is forgotten as a register's is, by whether its
-  low 4 bytes are read, or any of it if it is known to be 0. For the
-  explanation this is worked out only once a program is refused, from at
-  most 32 million instructions looked at: past that, and
-  on a path with more events than are kept (below), the value before a
-  write may be one that master has forgotten.
+  low 4 bytes are read, or any of it if it is known to be 0. The walk
+  forgets a number itself (above); of another value this is worked out only
+  once a program is refused, from at most 32 million instructions looked
+  at: past that, and on a path with more events than are kept (below), the
+  value before a write may be one that master has forgotten.
   Before the walk, master writes each conditional jump whose way the
   numbers in registers tell as a plain one (of 0 where it is never
   taken), so the explanation lists it as `goto` and it is no branch. It

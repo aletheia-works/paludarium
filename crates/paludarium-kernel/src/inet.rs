@@ -4895,10 +4895,11 @@ impl InetSocket {
     /// `SOF_TIMESTAMPING_OPT_ID`. Each that the receive buffer has room
     /// for is told of ([`queue_error`]).
     ///
-    /// Where the memory limit may not have room for them beside the datagram,
-    /// which comes to `receivers` sockets, none is queued yet: it gives them,
-    /// to be queued once the datagram counts where it came
-    /// ([`Self::late_stamps`]), so that they never take the room it needs.
+    /// Where the memory limit may not have room now for them beside the
+    /// datagram, which comes to `receivers` sockets, none is queued yet: each
+    /// takes its place in the receive buffer, as always before the datagram
+    /// does, and this gives them, to be queued once the datagram counts where
+    /// it came ([`Self::late_stamps`]).
     fn stamp(
         &self,
         (marks, receivers): (Marks, usize),
@@ -4946,7 +4947,7 @@ impl InetSocket {
             };
             if roomy {
                 self.queue_stamp(&options, error);
-            } else {
+            } else if takes_place(&mut self.lock(), &options, size) {
                 late.push(error);
             }
         }
@@ -4959,14 +4960,19 @@ impl InetSocket {
         }
     }
     /// Queues the stamps [`Self::stamp`] left until their datagram had come
-    /// where it goes.
+    /// where it goes; one the memory limit has no room for gives up its place.
     fn late_stamps(&self, late: Vec<QueuedError>) {
-        if late.is_empty() {
-            return;
-        }
-        let options = *self.options();
-        for stamp in late {
-            self.queue_stamp(&options, stamp);
+        for mut stamp in late {
+            let held = self.hub.hold(stamp.size);
+            let mut s = self.lock();
+            let Some(held) = held else {
+                s.rmem -= stamp.size;
+                continue;
+            };
+            stamp._held = held;
+            s.errors.push_back(stamp);
+            drop(s);
+            self.report_error();
         }
     }
     /// Queues the `EMSGSIZE` of a datagram to `to` too long for any packet,
@@ -10541,13 +10547,20 @@ fn queue_error(
 }
 /// [`queue_error`] of one that counts against the memory limit already.
 fn queue_held_error(s: &mut State, options: &Options, error: QueuedError) -> bool {
-    let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
-    if s.rmem + error.size >= limit {
-        return false;
+    let queued = takes_place(s, options, error.size);
+    if queued {
+        s.errors.push_back(error);
     }
-    s.rmem += error.size;
-    s.errors.push_back(error);
-    true
+    queued
+}
+/// Takes `size` of the receive buffer for an error, where it has room.
+fn takes_place(s: &mut State, options: &Options, size: usize) -> bool {
+    let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
+    let room = s.rmem + size < limit;
+    if room {
+        s.rmem += size;
+    }
+    room
 }
 /// Empties the socket's error queue, giving back what its errors took of
 /// the receive buffer (`skb_errqueue_purge`).

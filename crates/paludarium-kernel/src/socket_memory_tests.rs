@@ -416,6 +416,57 @@ fn a_transmit_stamp_leaves_no_more_room_than_its_datagram_takes() {
     }
 }
 
+/// A socket's stamp takes its place in the receive buffer before a datagram
+/// to the socket itself does, however little the memory limit has left, and
+/// gives it up where the limit has no room for it.
+#[test]
+fn a_transmit_stamp_takes_its_place_before_its_datagram() {
+    const SO_RCVBUF: (u64, u64) = (1, 8);
+    // Room for the stamp alone, then with a datagram, then for anything.
+    for max in [2000, 16_000, PLENTY] {
+        let (mut f, meter) = limited(&[], max);
+        let (from, to) = connected(&mut f, Kind::Udp);
+        let name = name_of(&mut f, 51, from);
+        let port = u16::from_be_bytes([name[2], name[3]]);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(f.ret(42, [from, DATA + 0x100, 16, 0, 0, 0]), 0);
+        // Sent, reported, without the packet.
+        set(&mut f, from, SO_TIMESTAMPING, 0x812);
+        set(&mut f, from, SO_RCVBUF, 1);
+        assert_eq!(send(&mut f, from, 3000), 3000, "{max}");
+        let again = Errno::EAGAIN.to_syscall_return();
+        assert_eq!(receive_bytes(&mut f, from, 3000, 0), again, "{max}");
+        assert_eq!(receive_bytes(&mut f, from, 0, MSG_ERRQUEUE), 0, "{max}");
+        assert_eq!(meter.used(), 0, "{max}");
+        // Its place is free: the datagram comes with no stamp.
+        set(&mut f, from, SO_TIMESTAMPING, 0);
+        if max > 2000 {
+            assert_eq!(send(&mut f, from, 3000), 3000, "{max}");
+            assert_eq!(receive_bytes(&mut f, from, 3000, 0), 3000, "{max}");
+        }
+        assert_eq!(f.ret(CLOSE, [to, 0, 0, 0, 0, 0]), 0);
+    }
+    // A stamp there is no room for beside the datagram leaves its place.
+    let (mut f, meter) = limited(&[], PLENTY);
+    let (from, _to) = connected(&mut f, Kind::Udp);
+    assert_eq!(send(&mut f, from, 1000), 1000);
+    let one = meter.used();
+    let (mut f, _) = limited(&[], one);
+    let (from, to) = connected(&mut f, Kind::Udp);
+    set(&mut f, from, SO_TIMESTAMPING, 0x12);
+    set(&mut f, from, SO_RCVBUF, 2000);
+    for _ in 0..20 {
+        assert_eq!(send(&mut f, from, 1000), 1000);
+        assert_eq!(receive_bytes(&mut f, to, 1000, 0), 1000);
+    }
+    assert_eq!(send(&mut f, from, 1000), 1000);
+    assert_eq!(f.ret(CLOSE, [to, 0, 0, 0, 0, 0]), 0);
+    // Room now, and a place: the next stamp is kept.
+    assert_eq!(send(&mut f, from, 1000), 1000);
+    let stamp = receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE);
+    assert!(stamp as i64 > 1000);
+}
+
 /// A TCP socket's stamps alone, without the packet
 /// (`SOF_TIMESTAMPING_OPT_TSONLY`), count no packet, though the option was
 /// set after a stamp was made with one.

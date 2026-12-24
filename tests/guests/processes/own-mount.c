@@ -290,6 +290,40 @@ static void copied(enum way way, enum kind kind) {
     }
     printf("\n");
 }
+/* The name a removed file has once its mount is detached, or once a rename
+ * took its folder out of the root of its mount: the same while it is open on a
+ * copy of that mount too. Each is tried 20 times, all to give one name. */
+static void named(enum way way, enum kind kind) {
+    char first[200] = "";
+    int others = 0;
+    for (int i = 0; i < 20; i++) {
+        char root[20], folder[30], out[20], link[40], name[200] = "";
+        snprintf(root, sizeof root, "a/r%d", i);
+        snprintf(folder, sizeof folder, "%s/d", root);
+        snprintf(out, sizeof out, "a/d%d", i);
+        check("folders", mkdir(root, 0755) || mkdir(folder, 0755));
+        bind_with(root, "b", 0);
+        check("make", close(open("b/d/f", O_RDWR | O_CREAT | O_EXCL, 0644)));
+        int fd = open("b/d/f", O_RDONLY), copy = -1, again = -1;
+        check("open", fd < 0 || unlink("b/d/f"));
+        if (kind == REMOVED) {
+            copy = (int)syscall(428, fd, "", 1 | AT_EMPTY_PATH);
+            snprintf(link, sizeof link, "/proc/self/fd/%d", copy);
+            again = open(link, O_RDONLY);
+            check("copy", copy < 0 || again < 0);
+        }
+        if (way == DETACHED) check("detach", umount2("b", MNT_DETACH));
+        else check("rename", rename(folder, out));
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        check("name", readlink(link, name, sizeof name - 1) < 0);
+        if (i == 0) memcpy(first, name, sizeof first);
+        others += strcmp(first, name) != 0;
+        close(fd), close(copy), close(again);
+        if (way != DETACHED) check("unmount", umount2("b", MNT_DETACH));
+    }
+    printf("a removed file, %s, %s: %s, others %d\n", way == DETACHED ? "its mount detached" : "its folder moved out",
+           kind == REMOVED ? "with a copy" : "alone", first, others);
+}
 /* Runs f(way, kind) in a mount namespace and a tmpfs of its own. */
 static void apart(void (*f)(enum way, enum kind), enum way way, enum kind kind) {
     fflush(stdout);
@@ -339,6 +373,10 @@ int main(void) {
     apart(covering, THERE, FIFO);
     apart(copied, SINCE, REMOVED);
     apart(copied, THERE, REMOVED);
+    apart(named, DETACHED, FILE_);
+    apart(named, DETACHED, REMOVED);
+    apart(named, MOVED, FILE_);
+    apart(named, MOVED, REMOVED);
     if (chdir("/") || rmdir(dir)) printf("left something: %d\n", errno);
     return 0;
 }

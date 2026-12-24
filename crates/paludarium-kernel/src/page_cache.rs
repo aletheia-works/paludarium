@@ -745,7 +745,7 @@ impl PageCaches {
                     Device::Mount(_, _, place, on, of) => Some((
                         Arc::clone(place),
                         Opened::Description(Arc::clone(of)),
-                        on.pin.as_ref().map(paludarium_vfs::MountPin::unique),
+                        on.unique(),
                     )),
                     Device::Fixed(_) => None,
                 })
@@ -1696,14 +1696,24 @@ struct OnMount {
     /// holds it: none for one from start-up while no other mount is.
     pin: Option<paludarium_vfs::MountPin>,
     held: Option<paludarium_vfs::HeldMount>,
+    /// The unique ID of the mount its [`Place`] is on, for one on a copy of
+    /// that mount: the descriptions of one place name one mount.
+    copied: Option<Option<u64>>,
 }
 impl OnMount {
-    /// `mount`, which is in no namespace.
-    fn apart(mount: &paludarium_vfs::HeldMount) -> Self {
+    /// `mount`, a copy of this one that is in no namespace.
+    fn apart(&self, mount: &paludarium_vfs::HeldMount) -> Self {
         Self {
             pin: Some(mount.pin()),
             held: Some(mount.clone()),
+            copied: Some(self.unique()),
         }
+    }
+    /// The unique ID of the mount its [`Place`] is on: none for one from
+    /// start-up.
+    fn unique(&self) -> Option<u64> {
+        let own = || self.pin.as_ref().map(paludarium_vfs::MountPin::unique);
+        self.copied.unwrap_or_else(own)
     }
     /// The one holding `path` in `fs`, a last symbolic link itself unless
     /// `follow`.
@@ -1715,14 +1725,22 @@ impl OnMount {
         {
             let held = fs.held_mount(path, false);
             let pin = held.as_ref().map(paludarium_vfs::HeldMount::pin);
-            return Self { pin, held };
+            return Self {
+                pin,
+                held,
+                copied: None,
+            };
         }
         let pin = fs.mount_pin(path);
         let held = match &pin {
             Some(pin) => Some(pin.mount()),
             None => fs.held_mount(path, true),
         };
-        Self { pin, held }
+        Self {
+            pin,
+            held,
+            copied: None,
+        }
     }
 }
 
@@ -2211,7 +2229,7 @@ impl FileHandle for CoherentFile {
         if let Device::Mount(_, _, _, on, _) = &mut device
             && let Some(mount) = mount.downcast_ref()
         {
-            *on = OnMount::apart(mount);
+            *on = on.apart(mount);
         }
         self.reopen_through(flags, device)
     }
@@ -2703,7 +2721,11 @@ impl HostFs for CoherentFs {
         }
         // One from start-up that the open found is not kept in use.
         let on = match on {
-            held @ Some(_) => OnMount { pin: None, held },
+            held @ Some(_) => OnMount {
+                pin: None,
+                held,
+                copied: None,
+            },
             None => OnMount::at(&*self.inner, path, follow),
         };
         if making && let Ok(stat) = inner.stat() {

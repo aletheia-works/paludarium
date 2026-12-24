@@ -371,3 +371,55 @@ fn a_file_reached_by_a_link_goes_by_the_start_up_mount_it_is_on() {
     assert_eq!(e.on(CHOWN, &link, [3, 4]), EROFS);
     let _ = std::fs::remove_dir_all(&host);
 }
+/// Where the descriptor `fd` says its file is.
+fn named(e: &mut Env, fd: u64) -> String {
+    const OUT: u64 = 0x60_6000;
+    let length = e.on(89, &format!("/proc/self/fd/{fd}"), [OUT, 200]);
+    let Ok(length) = usize::try_from(length) else {
+        return format!("{length}");
+    };
+    let mut bytes = vec![0; length];
+    e.m.read(GuestAddr(OUT), &mut bytes).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+/// The name a removed file has once its mount is detached, or once a rename
+/// took it out of the root of its mount: the same while it is open on a copy
+/// of that mount too. The list of open files has no fixed order, so each is
+/// tried often.
+#[test]
+fn a_copy_of_a_mount_leaves_a_removed_files_name_as_it_is() {
+    const OPEN_TREE: u64 = 428;
+    let mut got = std::collections::BTreeMap::new();
+    for out in [false, true] {
+        for copied in [false, true] {
+            for _ in 0..60 {
+                let mut e = made();
+                assert_eq!(e.on(MKDIR, "/tmp/a/r", [0o755, 0]), 0);
+                assert_eq!(e.on(MKDIR, "/tmp/a/r/d", [0o755, 0]), 0);
+                bind(&mut e, "/tmp/a/r", 0);
+                assert_eq!(e.on(MKNOD, "/tmp/b/d/f", [0o100644, 0]), 0);
+                let fd = opened(&mut e, "/tmp/b/d/f", 0);
+                assert_eq!(e.on(UNLINK, "/tmp/b/d/f", [0, 0]), 0);
+                if copied {
+                    let none = e.put(0, "");
+                    let copy = e.call(OPEN_TREE, [fd, none, AT_EMPTY_PATH | 1, 0, 0]);
+                    assert!(copy >= 0, "{copy}");
+                    opened(&mut e, &format!("/proc/self/fd/{copy}"), 0);
+                }
+                let done = if out {
+                    e.two(82, "/tmp/a/r/d", "/tmp/a/d")
+                } else {
+                    e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0])
+                };
+                assert_eq!(done, 0);
+                *got.entry((out, copied, named(&mut e, fd))).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut wanted = std::collections::BTreeMap::new();
+    for copied in [false, true] {
+        wanted.insert((false, copied, "/d/f (deleted)".to_string()), 60);
+        wanted.insert((true, copied, "/ (deleted)".to_string()), 60);
+    }
+    assert_eq!(got, wanted);
+}

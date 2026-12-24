@@ -595,8 +595,8 @@ still follow 7.0 and are moving to master
   an `open` of `.`, `./` or `..` with `O_CREAT` also asks for the search of
   `/dev`, so it is `EACCES` to a user who may not search `/dev`. So is one
   of a link to `/proc/self/fd/<n>/name` that ends there. Linux, which does
-  not go through `/dev`, gives `EISDIR`, or `EEXIST` with `O_EXCL` (in
-  progress).
+  not go through `/dev`, gives `EISDIR`, or `EEXIST` with `O_EXCL`. To a
+  user who may read `/dev`, `..` opens it here (in progress).
 - **Search permission past a link in `/proc`**: an `open` with `O_CREAT` by a
   relative path through a link in `/proc/self/fd`, such as
   `proc/self/fd/3/dir/name` from `/`, does not ask for the search of the
@@ -2014,17 +2014,12 @@ still follow 7.0 and are moving to master
     where Linux on ext4 swaps on a file with a swap signature, and
     `quotactl_fd` of a host file gives `ENOSYS` where ext4 answers.
   - `/dev` is the devtmpfs as the kernel mounts it while it starts, with
-    no size and no inode limit: `statfs` and `ustat` of it give no blocks
-    or inodes, and a remount (`MS_REMOUNT`) takes `size=0` and
-    `nr_inodes=0` but refuses a limit (`EINVAL`, "Cannot retroactively
-    limit"), as Linux master does of that mount. The limits a machine's
-    `/dev` often has come from user space mounting it first with `size=`
-    and `nr_inodes=` (Ubuntu's initramfs, systemd), not from a remount; a
-    remount there may change them. mountinfo shows none of `/dev`'s tmpfs
-    options, nor those of a new mount of type `devtmpfs` (with `mount` or
-    `fsopen`), which is that superblock again, as on Linux, also as the root
-    of a namespace that `fsmount` with `FSMOUNT_NAMESPACE` gives. In such a
-    namespace a descriptor of `/proc` opened before entering it is used by
+    the size and inodes a tmpfs has by default, so mountinfo shows neither.
+    A machine often shows both there, as its memory grew after that mount or
+    user space set others (systemd). Only the nodes `/dev` has here count
+    among its inodes, fewer than a machine's.
+  - In a mount namespace that `fsmount` with `FSMOUNT_NAMESPACE` gives with
+    the devtmpfs as its root, a descriptor of `/proc` opened before entering it is used by
     its path, which leads into the devtmpfs (`ENOENT`), where Linux
     looks up from the `/proc` it was opened on.
   - A file handle (`name_to_handle_at`, an inotify watch's in

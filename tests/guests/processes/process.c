@@ -44397,10 +44397,9 @@ static int proc_mount_case(void) {
 
 /* The proc-remount case, as root: MS_REMOUNT of /dev and of a proc file
    system. /dev's devtmpfs is one superblock for the whole machine, so only
-   what changes nothing in it is asked, and only what a /dev mounted by the
-   kernel and one mounted first with limits by user space answer alike (the
-   limits themselves, and a remount that sets one, depend on that and are
-   unit tests). The proc file system is a new one in a PID namespace of its
+   what changes nothing in it is asked: a limit would hold the machine's
+   other programs too, and those it has follow the machine's memory, so a
+   remount that sets one is in unit tests. The proc file system is a new one in a PID namespace of its
    own, whose `hidepid` and `gid` decide what nobody sees there. */
 static int prem_result(long r) { return r < 0 ? errno : 0; }
 /* The superblock's options of the mount at `where`, or with `kind` set its
@@ -44503,6 +44502,16 @@ static int proc_remount_case(void) {
         if (syscall(SYS_unshare, CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(80);
         struct stat before, after;
         stat("/dev", &before);
+        struct statfs limits = {0};
+        int asked = prem_result(statfs("/dev/null", &limits));
+        printf("dev statfs=%d size=%d inodes=%d used=%d\n", asked, limits.f_blocks > 0, limits.f_files > 0,
+               limits.f_files > limits.f_ffree);
+        struct statfs named = {0}, opened = {0};
+        int slaves = open("/dev/pts", O_RDONLY | O_DIRECTORY);
+        asked = prem_result(statfs("/dev/pts", &named));
+        printf("pts statfs=%d fstatfs=%d", asked, prem_result(fstatfs(slaves, &opened)));
+        printf(" type=%lx %lx\n", (unsigned long)named.f_type, (unsigned long)opened.f_type);
+        close(slaves);
         const char *dev[] = {NULL, "mode=0700", "uid=65534", "noswap", "usrquota", "bogus=1", "nr_inodes=1"};
         for (unsigned i = 0; i < sizeof dev / sizeof *dev; i++)
             printf("dev %s=%d\n", dev[i] ? dev[i] : "none",

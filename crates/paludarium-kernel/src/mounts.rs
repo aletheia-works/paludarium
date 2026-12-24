@@ -1214,19 +1214,17 @@ fn remount(
     Ok(0)
 }
 
-/// `shmem_reconfigure` of the kernel's own devtmpfs as `asked` asks, a
-/// tmpfs mounted with no limits, whose names root adds use none of them. A
-/// new mount of it does this too (`devtmpfs_get_tree`), whose options leave
-/// the superblock's flags as they are, `ro` too.
+/// `shmem_reconfigure` of the kernel's own devtmpfs as `asked` asks, whose
+/// nodes and the names root adds use its limits. A new mount of it does this
+/// too (`devtmpfs_get_tree`), whose options leave the superblock's flags as
+/// they are, `ro` too.
 fn devtmpfs_reconfigured(c: &Context<'_>, asked: &Tmpfs) -> Result<(), Refused> {
-    let mut dev = c
-        .files
-        .dev_super
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(old) = dev.parsed.downcast_ref::<Tmpfs>() {
-        *dev = old.reconfigured(asked, 0, 0)?.settings();
+    let dev = &c.files.dev_super;
+    let mut settings = dev.settings();
+    if let Some(old) = settings.parsed.downcast_ref::<Tmpfs>() {
+        let (pages, inodes) = dev.names.used();
+        *settings = old.reconfigured(asked, pages, inodes)?.settings();
+        dev.names.limit(settings.blocks, settings.inodes);
     }
     Ok(())
 }
@@ -1975,32 +1973,49 @@ const DEVTMPFS: &str = "devtmpfs";
 /// [`DEVTMPFS`] as `fsopen` is given it.
 const DEVTMPFS_NAME: &[u8] = DEVTMPFS.as_bytes();
 /// The machine's devtmpfs, which every mount of the type shows: its
-/// superblock, and its tmpfs settings, which a remount changes too.
-#[derive(Debug)]
+/// superblock, its tmpfs settings, which a remount changes too, and the
+/// file system of the names root adds, which is held to their limits.
 pub(crate) struct DevSuper {
     pub(crate) superblock: paludarium_vfs::GeneratedSuper,
     settings: std::sync::Mutex<Settings>,
+    names: Arc<MemFs>,
 }
 impl DevSuper {
-    pub(crate) fn new(superblock: paludarium_vfs::GeneratedSuper) -> Self {
+    pub(crate) fn new(superblock: paludarium_vfs::GeneratedSuper, names: Arc<MemFs>) -> Self {
+        let settings = devtmpfs_settings();
+        names.limit(settings.blocks, settings.inodes);
         Self {
             superblock,
-            settings: std::sync::Mutex::new(devtmpfs_settings()),
+            settings: std::sync::Mutex::new(settings),
+            names,
         }
+    }
+    fn settings(&self) -> std::sync::MutexGuard<'_, Settings> {
+        self.settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// What a mount of it keeps, which shows its options in mountinfo as
+    /// they are then.
+    pub(crate) fn kept(this: &Arc<Self>) -> paludarium_vfs::Kept {
+        let shown = Arc::clone(this);
+        paludarium_vfs::Kept(
+            Arc::clone(this) as Arc<dyn std::any::Any + Send + Sync>,
+            Some(Arc::new(move || shown.settings().super_options.clone())),
+        )
     }
 }
 /// The tmpfs settings of the devtmpfs the kernel mounts while it starts
-/// (`devtmpfs_init`, a kernel mount of a tmpfs with `mode=0755`): no size
-/// and no inode limit, as `shmem_fill_super` leaves them for a kernel
-/// mount, and 32-bit inode numbers.
+/// (`devtmpfs_init`, a tmpfs with `mode=0755`): the size and inodes a tmpfs
+/// has by default, and 64-bit inode numbers.
 fn devtmpfs_settings() -> Settings {
     Tmpfs {
-        blocks: Some(0),
-        inodes: Some(0),
+        blocks: None,
+        inodes: None,
         mode: 0o755,
         uid: 0,
         gid: 0,
-        inode32: true,
+        inode32: false,
         inums_seen: false,
         huge: None,
         mpol: None,

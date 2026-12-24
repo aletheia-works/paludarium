@@ -3317,9 +3317,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   するものへの `noswap`、クォータのないものへのクォータ、クォータの上限の変更は
   `EINVAL`。`size`、`nr_blocks`、`nr_inodes`、`huge`、`inode32`、`inode64`、`mpol` は
   変わり、`mode`、`uid`、`gid` は変わりません）。そのあとマウントは呼び出しのフラグを
-  持ちます。カーネルが大きさにも inode にも上限なしでマウントする devtmpfs の `/dev` も、
-  その tmpfs として同じく設定し直します。`size=0` と `nr_inodes=0` は受け付け、上限は
-  `EINVAL` です。型 `devtmpfs` の新しいマウントは、Linux の `devtmpfs_get_tree` と同じく
+  持ちます。devtmpfs の `/dev` も、tmpfs として同じく設定し直します。大きさと inode の数は
+  tmpfs の既定の値で、そこのノードと root が作るファイルがそれを使います（超えると
+  `ENOSPC`）。型 `devtmpfs` の新しいマウントは、Linux の `devtmpfs_get_tree` と同じく
   そのスーパーブロックをもう一度マウントします。`/dev` のデバイスとファイルを持ち、mountinfo
   には渡したソースが出ます。オプションは `/dev` のマウントし直しと同じくスーパーブロックを
   設定し直しますが、共通のフラグ（`ro`、`sync`、`mand`）はそのままです。どのマウントでも、
@@ -5186,8 +5186,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   tmpfs・secretmem・nsfs・anon_inodefs）が持つデバイスにあり、どれもマウントのもの
   ではありません。名前から開いた FIFO はそれを持つファイルシステムのファイルで、
   `fstatfs` は名前を消したあともそのファイルシステムを返します。`ustat` は、マウントの `st_dev` なら空きブロックと空き inode の数を
-  `statfs` と同じく返し（procfs・devpts・mqueue では何も空いていません。devtmpfs も、カーネルが
-  マウントしたままの制限のないものなので同じです。制限事項を参照）、それらのデバイスなら何も空いていない（0）と返します。Linux の `simple_statfs`
+  `statfs` と同じく返し（procfs・devpts・mqueue では何も空いていません）、それらのデバイスなら何も空いていない（0）と返します。Linux の `simple_statfs`
   と、制限のない内部の tmpfs も 0 を返すからです。ほかのデバイスなら `EINVAL` です。
 
 - ファイルのブロックの大きさ（`st_blksize`、`stx_blksize`、`FIGETBSZ`）は、Linux と

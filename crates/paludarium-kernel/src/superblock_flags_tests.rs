@@ -122,7 +122,7 @@ fn devtmpfs_has_one_superblock() {
     assert_eq!(remount(&mut e, "/tmp/a", BOTH), 0);
     assert_eq!(flags(&mut e, "/tmp/a"), 0x1070);
     assert_eq!(flags(&mut e, "/dev"), 0x107a);
-    assert_eq!(shown(&mut e, "/dev"), "rw,sync,mand");
+    assert_eq!(shown(&mut e, "/dev"), "rw,sync,mand,mode=755,inode64");
     let (kind, at, data) = (
         e.put(0, "devtmpfs"),
         e.put(1, "/tmp/b"),
@@ -134,7 +134,7 @@ fn devtmpfs_has_one_superblock() {
     }
     assert_eq!(remount(&mut e, "/tmp/a", MS_RDONLY), 0);
     assert_eq!(flags(&mut e, "/dev"), 0x102b);
-    assert_eq!(shown(&mut e, "/dev"), "ro");
+    assert_eq!(shown(&mut e, "/dev"), "ro,mode=755,inode64");
     assert_eq!(e.on(MKDIR, "/dev/new", [0o755, 0]), EROFS);
     assert_eq!(remount(&mut e, "/tmp/b", 0), 0);
     assert_eq!(flags(&mut e, "/dev"), 0x102a);
@@ -146,10 +146,10 @@ fn devtmpfs_has_one_superblock() {
 #[test]
 fn statfs_follows_a_remount_of_a_mount_from_start_up() {
     let mut e = made();
-    for (at, file) in [
-        ("/proc", "/proc/self/status"),
-        ("/sys", "/sys/kernel"),
-        ("/dev", "/dev/null"),
+    for (at, file, own) in [
+        ("/proc", "/proc/self/status", ""),
+        ("/sys", "/sys/kernel", ""),
+        ("/dev", "/dev/null", ",mode=755,inode64"),
     ] {
         for (asked, told, superblock) in [
             (BOTH, 0x1070, "rw,sync,mand"),
@@ -161,6 +161,7 @@ fn statfs_follows_a_remount_of_a_mount_from_start_up() {
             for path in [at, file] {
                 assert_eq!(flags(&mut e, path), told, "{path} {asked:#x}");
             }
+            let superblock = format!("{superblock}{own}");
             assert_eq!(shown(&mut e, at), superblock, "{at} {asked:#x}");
         }
     }

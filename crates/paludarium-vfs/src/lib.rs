@@ -815,6 +815,26 @@ impl MemFs {
         let mut tree = lock(&self.tree);
         tree.next = tree.next.max(first);
     }
+    /// Counts `n` inodes more as taken for good: those of files of its file
+    /// system that something else makes, as the kernel's nodes in `/dev`.
+    pub fn hold_inodes(&self, n: u64) {
+        lock(&self.tree).usage.add_inodes(n);
+    }
+    /// Holds its files to `pages` and `inodes`, 0 for no limit, which
+    /// `statfs` then gives as 0.
+    pub fn limit(&self, pages: u64, inodes: u64) {
+        let usage = self.usage();
+        usage.set_limits(pages, inodes);
+        usage
+            .limited
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// The pages and inodes its files take.
+    #[must_use]
+    pub fn used(&self) -> (u64, u64) {
+        let usage = self.usage();
+        (usage.pages(), usage.inodes())
+    }
     /// What its files take, against the limits a mount sets.
     pub(crate) fn usage(&self) -> Arc<Usage> {
         Arc::clone(&lock(&self.tree).usage)

@@ -3957,10 +3957,10 @@ kernel.
   quota on one without, a changed quota limit; `size`, `nr_blocks`,
   `nr_inodes`, `huge`, `inode32`, `inode64` and `mpol` change, `mode`,
   `uid` and `gid` do not). The mount then takes the call's flags. `/dev`,
-  the devtmpfs the kernel mounts with no size and no inode limit, is
-  reconfigured the same way, as the tmpfs it is: `size=0` and `nr_inodes=0`
-  are taken, a limit is `EINVAL`. A new mount of type `devtmpfs` mounts that
-  superblock again, as Linux's `devtmpfs_get_tree` does: `/dev`'s device
+  a devtmpfs, is reconfigured the same way, as the tmpfs it is: it has the
+  size and inodes a tmpfs has by default, which its nodes and the files root
+  makes there use (`ENOSPC` past them). A new mount of type `devtmpfs`
+  mounts that superblock again, as Linux's `devtmpfs_get_tree` does: `/dev`'s device
   and files, mountinfo showing the source it was given; its options
   reconfigure the superblock as a remount of `/dev` does, but for its common
   flags (`ro`, `sync`, `mand`), which they leave as they are, while a remount
@@ -6173,11 +6173,8 @@ kernel.
   mount's. A fifo opened by its name is a file of the file system that
   holds it, and `fstatfs` gives that one, after the name is removed too.
   `ustat` of a mount's `st_dev` gives its free blocks and inodes, as
-  `statfs` of it does (none for procfs, devpts and mqueue, nor for
-  devtmpfs, which has no
-  limits as the kernel mounts it; see limitations),
-  of one of those devices none (0, as Linux's `simple_statfs` and the
-  internal tmpfs, which has no limits, give), and of any other device
+  `statfs` of it does (none for procfs, devpts and mqueue), of one of those
+  devices none (0, as Linux's `simple_statfs` and the internal tmpfs, which has no limits, give), and of any other device
   `EINVAL`.
 
 - A file's block size (`st_blksize`, `stx_blksize`, `FIGETBSZ`) is its

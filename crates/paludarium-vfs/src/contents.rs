@@ -127,6 +127,9 @@ pub(crate) struct Usage {
     inodes: AtomicU64,
     max_pages: AtomicU64,
     max_inodes: AtomicU64,
+    /// Whether `statfs` gives a limit there is not as 0, as a tmpfs's does,
+    /// not as [`crate::MEMORY_BYTES`] ([`crate::MemFs::limit`]).
+    pub(crate) limited: AtomicBool,
     /// The `huge=` option, a [`Huge`].
     huge: AtomicU8,
     /// The files whose large folio went past their end when it came in,
@@ -187,7 +190,11 @@ impl Usage {
     }
     /// Takes an inode whatever the limit.
     pub(crate) fn add_inode(&self) {
-        self.inodes.fetch_add(1, Ordering::SeqCst);
+        self.add_inodes(1);
+    }
+    /// Takes `n` inodes whatever the limit.
+    pub(crate) fn add_inodes(&self, n: u64) {
+        self.inodes.fetch_add(n, Ordering::SeqCst);
     }
     pub(crate) fn free_inode(&self) {
         self.inodes.fetch_sub(1, Ordering::SeqCst);

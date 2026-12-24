@@ -485,7 +485,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `.`、`./`、`..` を `O_CREAT` 付きで開くと、`/dev` の検索権限も調べるので、`/dev` を
   検索できないユーザーには `EACCES` を返します。そこで終わる `/proc/self/fd/<n>/名前`
   へのリンクも同じです。Linux は `/dev` を通らないので `EISDIR` を、`O_EXCL` 付きなら
-  `EEXIST` を返します（実装中）。
+  `EEXIST` を返します。`/dev` を読めるユーザーでは、ここでは `..` を開けてしまいます
+  （実装中）。
 - **`/proc` のリンクの先の検索権限**：`/` からの `proc/self/fd/3/dir/name` のように、
   `/proc/self/fd` のリンクを通る相対パスを `O_CREAT` 付きで開くと、リンクの先の
   ディレクトリの検索権限を調べません。ユーザーが検索できないディレクトリの中の名前も
@@ -1587,16 +1588,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   - スワップとクォータはありません。ホストのファイルへの `swapon` は `EINVAL` を返します。
     ext4 の上の Linux は、スワップの署名のあるファイルならスワップに使います。ホストの
     ファイルへの `quotactl_fd` は `ENOSYS` を返しますが、ext4 なら答えを返します。
-  - `/dev` は、カーネルが起動のときにマウントするままの、大きさにも inode にも上限のない
-    devtmpfs です。`statfs` と `ustat` はブロックも inode も 0 を返し、マウントし直し
-    （`MS_REMOUNT`）は `size=0` と `nr_inodes=0` を受け付けますが、上限を付けるのは断ります
-    （`EINVAL`、"Cannot retroactively limit"）。Linux master のそのマウントと同じです。実機の
-    `/dev` によくある上限は、ユーザー空間（Ubuntu の initramfs や systemd）が最初に `size=` と
-    `nr_inodes=` を付けてマウントしたもので、マウントし直しで付くものではありません。そこでは
-    マウントし直しで上限を変えられます。mountinfo は `/dev` の tmpfs のオプションを示さず、
-    Linux と同じくそのスーパーブロックをもう一度マウントする、型 `devtmpfs` の新しいマウント
-    （`mount` でも `fsopen` でも、`FSMOUNT_NAMESPACE` 付きの `fsmount` が返す名前空間のルートでも）
-    のものも示しません。その名前空間では、入る前に開いた `/proc` のディスクリプタはパスで
+  - `/dev` は、カーネルが起動のときにマウントするままの devtmpfs で、大きさと inode の数は
+    tmpfs の既定の値です。そのため mountinfo はどちらも示しません。実機では両方が出ることが
+    よくあります。マウントしたあとでメモリが増えたか、ユーザー空間（systemd）が別の値に
+    したからです。inode に数えるのはここの `/dev` にあるノードだけなので、実機より少なくなります。
+  - `FSMOUNT_NAMESPACE` 付きの `fsmount` が返す、devtmpfs をルートに持つマウント名前空間では、入る前に開いた `/proc` のディスクリプタはパスで
     使われ、それは devtmpfs の中を指すので `ENOENT` になります。Linux はそれを開いた `/proc`
     から探します。
   - ファイルハンドル（`name_to_handle_at` と、`/proc/self/fdinfo` にある inotify の

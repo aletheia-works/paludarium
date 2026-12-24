@@ -165,17 +165,19 @@ impl HostFs for MemFs {
         Ok(())
     }
     /// A tmpfs of [`MEMORY_BYTES`], or of the size and inodes a mount
-    /// gave it: the blocks and inodes used are what the files take.
+    /// gave it: the blocks and inodes used are what the files take. One held
+    /// to limits ([`MemFs::limit`]) gives none for what has no limit.
     fn statfs(&self, path: &[u8]) -> Result<FsStats, Errno> {
         let t = lock(&self.tree);
         t.resolve(path, true)?;
         let used = t.used_blocks();
+        let limited = t.usage.limited.load(std::sync::atomic::Ordering::SeqCst);
         let blocks = match t.usage.max_pages() {
-            0 => MEMORY_BYTES / BLOCK,
+            0 if !limited => MEMORY_BYTES / BLOCK,
             max => max,
         };
         let files = match t.usage.max_inodes() {
-            0 => 1 << 20,
+            0 if !limited => 1 << 20,
             max => max,
         };
         Ok(FsStats {

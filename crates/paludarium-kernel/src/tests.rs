@@ -4995,7 +4995,7 @@ fn statfs_and_the_generated_mount_table() {
     // The mount table: readable whole, a regular 0444 file, never writable.
     let table = b"21 1 0:1 / / rw,relatime - tmpfs tmpfs rw\n\
 22 21 0:4 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n\
-23 21 0:2 / /dev rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw\n\
+23 21 0:2 / /dev rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw,mode=755,inode64\n\
 24 23 0:5 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,gid=5,mode=620,ptmxmode=000\n\
 25 23 0:6 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw,inode64\n\
 26 23 0:7 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw\n\
@@ -22568,9 +22568,9 @@ fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
         errno(Errno::EOPNOTSUPP)
     );
 }
-/// A remount of `/dev`, the devtmpfs the kernel mounts with no limits,
-/// reconfigures it as `shmem_reconfigure` does a tmpfs: `size=0` and
-/// `nr_inodes=0` stay unlimited, a limit is `EINVAL`, `mode`, `uid` and
+/// A remount of `/dev`, a devtmpfs, reconfigures it as `shmem_reconfigure`
+/// does a tmpfs: `size=0` and `nr_inodes=0` take its limits away, after
+/// which one is `EINVAL`, `mode`, `uid` and
 /// `gid` change nothing, `noswap` and a quota are `EINVAL`, as is an
 /// unknown option; `statfs` and `ustat` still give no blocks or inodes, and
 /// a caller without CAP_SYS_ADMIN is refused (`EPERM`).
@@ -22632,7 +22632,7 @@ fn a_remount_of_dev_reconfigures_the_kernels_devtmpfs() {
 /// A new mount of type devtmpfs is the kernel's own devtmpfs again
 /// (`devtmpfs_get_tree`): `/dev`'s device and names, mountinfo showing the
 /// type and the source it was given, its options taken as a remount of
-/// `/dev` takes them (a limit `EINVAL`), and a target that is no directory
+/// `/dev` takes them (too few inodes `EINVAL`), and a target that is no directory
 /// after them (`ENOTDIR`). An unknown option is refused before a caller
 /// without CAP_SYS_ADMIN in the first user namespace is (`EPERM`).
 #[test]
@@ -22654,8 +22654,7 @@ fn a_new_devtmpfs_mounts_the_kernels_own_again() {
         f.ret(165, &[source, at, kind, 0, data])
     };
     for (data, want) in [
-        (&b"size=1m"[..], errno(Errno::EINVAL)),
-        (b"nr_inodes=1", errno(Errno::EINVAL)),
+        (&b"nr_inodes=1"[..], errno(Errno::EINVAL)),
         (b"noswap", errno(Errno::EINVAL)),
         (b"bogus=1", errno(Errno::EINVAL)),
     ] {
@@ -22684,7 +22683,10 @@ fn a_new_devtmpfs_mounts_the_kernels_own_again() {
         .lines()
         .find(|l| l.split(' ').nth(4) == Some("/tmp/d"))
         .unwrap();
-    assert!(line.ends_with(" - devtmpfs udev rw"), "{line}");
+    assert!(
+        line.ends_with(" - devtmpfs udev rw,size=0k,mode=755,inode64"),
+        "{line}"
+    );
     // A file is no directory to mount it on.
     let file = put(&mut f, 0x100, b"/tmp/file");
     let fd = f.ret(2, &[file, 0o101, 0o644]);
@@ -22700,7 +22702,7 @@ fn a_new_devtmpfs_mounts_the_kernels_own_again() {
 }
 /// `fsopen("devtmpfs")` makes a context of the kernel's own devtmpfs:
 /// tmpfs's options, which `FSCONFIG_CMD_CREATE` reconfigures the one
-/// superblock with (a limit `EINVAL`), after CAP_SYS_ADMIN in the first user
+/// superblock with (too few inodes `EINVAL`), after CAP_SYS_ADMIN in the first user
 /// namespace (`EPERM`); `fsmount` mounts it again, `/dev`'s device and
 /// names, which `move_mount` puts in place.
 #[test]
@@ -22708,20 +22710,20 @@ fn fsopen_of_devtmpfs_mounts_the_kernels_own_again() {
     let mut f = fixture();
     let (kind, dir) = (put(&mut f, 0, b"devtmpfs"), put(&mut f, 0x10, b"/tmp/fd"));
     assert_eq!(f.ret(83, &[dir, 0o755]), 0);
-    let (source, udev, size, one_m, mode, mode_value, bogus, empty) = (
+    let (source, udev, inodes, one, mode, mode_value, bogus, empty) = (
         put(&mut f, 0x40, b"source"),
         put(&mut f, 0x50, b"udev"),
-        put(&mut f, 0x60, b"size"),
-        put(&mut f, 0x70, b"1m"),
+        put(&mut f, 0x60, b"nr_inodes"),
+        put(&mut f, 0x70, b"1"),
         put(&mut f, 0x80, b"mode"),
         put(&mut f, 0x90, b"0700"),
         put(&mut f, 0xa0, b"bogus"),
         put(&mut f, 0xb0, b""),
     );
-    // A limit is refused when the superblock is made.
+    // Too few inodes are refused when the superblock is made.
     let fd = f.ret(430, &[kind, 0]);
     assert!((fd as i64) >= 0);
-    assert_eq!(f.ret(431, &[fd, 1, size, one_m, 0]), 0);
+    assert_eq!(f.ret(431, &[fd, 1, inodes, one, 0]), 0);
     assert_eq!(f.ret(431, &[fd, 6, 0, 0, 0]), errno(Errno::EINVAL));
     assert_eq!(f.ret(3, &[fd]), 0);
     let fd = f.ret(430, &[kind, 0]);
@@ -22751,7 +22753,10 @@ fn fsopen_of_devtmpfs_mounts_the_kernels_own_again() {
     assert_eq!(f.ret(4, &[null, DATA + 0x400]), 0);
     let mountinfo = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
     let line = mountinfo.lines().find(|l| l.contains(" /tmp/fd ")).unwrap();
-    assert!(line.ends_with(" - devtmpfs udev rw"), "{line}");
+    assert!(
+        line.ends_with(" - devtmpfs udev rw,mode=755,inode64"),
+        "{line}"
+    );
     // In a user namespace and a mount namespace of its own: the context, but
     // not the superblock.
     assert_eq!(f.ret(272, &[0x1000_0000 | 0x20000]), 0);

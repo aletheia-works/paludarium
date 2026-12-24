@@ -629,6 +629,16 @@ static int pktinfo_rows(void) {
     return 0;
 }
 
+/* After a poll that an error ended, waits until the kernel is done with that
+   error. __udp4_lib_err, for a socket with IP_RECVERR, and tcp_v4_err, for any
+   that is connecting, queue it, which wakes the poll, and only then make it
+   the pending error, so that SO_ERROR read at once on another CPU could still
+   be 0. Both are in one softirq, and MEMBARRIER_CMD_GLOBAL waits for the
+   softirqs that run to end (synchronize_rcu). */
+static void settle(void) {
+    long r = result(syscall(SYS_membarrier, 1, 0, 0));
+    if (r) printf("membarrier=%ld\n", r);
+}
 /* veth-recverr: ICMP's port unreachable across a veth pair, from the
    namespace whose address the datagram was to, comes back to a socket that
    asked for IP_RECVERR and is queued, named by that destination, with
@@ -639,6 +649,7 @@ static int pktinfo_rows(void) {
 static void errq(int s, const char *label) {
     struct pollfd p = {s, POLLIN, 0};
     int polled = poll(&p, 1, 1000);
+    settle();
     char data[64], control[128];
     struct sockaddr_in name;
     memset(&name, 0, sizeof name);
@@ -732,15 +743,6 @@ static void datagram(int s, const char *ip, size_t len, const char *label) {
     inet_pton(AF_INET, ip, &to.sin_addr);
     printf("%s: sent=%ld\n", label,
            result(sendto(s, payload, len, 0, (struct sockaddr *)&to, sizeof to)));
-}
-/* After a poll that an error ended, waits until the kernel is done with that
-   error. __udp4_lib_err queues it, which wakes the poll, and only then makes
-   it the pending error, so that SO_ERROR read at once on another CPU could
-   still be 0. Both are in one softirq, and MEMBARRIER_CMD_GLOBAL waits for the
-   softirqs that run to end (synchronize_rcu). */
-static void settle(void) {
-    long r = result(syscall(SYS_membarrier, 1, 0, 0));
-    if (r) printf("membarrier=%ld\n", r);
 }
 /* Polls `s` for up to 5 seconds, giving the whole seconds waited. */
 static void waited(int s, const char *label) {
@@ -1139,10 +1141,12 @@ static int together_rows(void) {
         if (now >= END) break;
         long until = (next < COUNT ? all[next].at : END) - now;
         if (poll(polls, (nfds_t)next, (int)until) <= 0) continue;
+        long at = since(&start);
+        settle();
         for (int i = 0; i < next; i++) {
             if (polls[i].fd < 0 || !polls[i].revents) continue;
             socklen_t size = sizeof error[i];
-            ended[i] = since(&start);
+            ended[i] = at;
             getsockopt(polls[i].fd, SOL_SOCKET, SO_ERROR, &error[i], &size);
             polls[i].fd = -1;
         }
@@ -1410,10 +1414,12 @@ static int syn_waits_rows(void) {
         if (now >= END) break;
         long until = (next < STEPS ? times[next] : END) - now;
         if (poll(polls, 2 * KINDS, (int)(until > 0 ? until : 0)) <= 0) continue;
+        long at = since(&start);
+        settle();
         for (int i = 0; i < 2 * KINDS; i++) {
             if (polls[i].fd < 0 || !polls[i].revents) continue;
             socklen_t size = sizeof error[i];
-            ended[i] = since(&start);
+            ended[i] = at;
             getsockopt(polls[i].fd, SOL_SOCKET, SO_ERROR, &error[i], &size);
             polls[i].fd = -1;
         }

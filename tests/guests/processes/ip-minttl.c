@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #ifndef IP_MINTTL
@@ -244,10 +245,15 @@ static void pair(void) {
     address(fd, AF_INET6, 1000, "2001:db8::1");
     close(fd);
 }
-/* What `c`'s connection has come to after `ms` more at most. */
+/* What `c`'s connection has come to after `ms` more at most. For an IPv4 one,
+   tcp_v4_err queues the error that ends it, which wakes the poll, and only then
+   makes it the pending error, in one softirq: MEMBARRIER_CMD_GLOBAL waits for
+   the softirqs that run to end (synchronize_rcu). */
 static int error_within(int c, int ms) {
     struct pollfd p = {.fd = c, .events = POLLOUT};
     if (poll(&p, 1, ms) == 0) return 0;
+    long r = result(syscall(SYS_membarrier, 1, 0, 0));
+    if (r) printf("membarrier=%ld\n", r);
     return got(c, SOL_SOCKET, SO_ERROR);
 }
 static void unreachable(void) {

@@ -47,6 +47,19 @@ impl HeldBytes {
             self.bytes = bytes;
         }
     }
+    /// Hands `bytes` of its own to another guard, which counts them from now
+    /// on.
+    pub(crate) fn split(&mut self, bytes: usize) -> Self {
+        if self.memory.is_none() {
+            return Self::default();
+        }
+        debug_assert!(bytes <= self.bytes);
+        self.bytes -= bytes;
+        Self {
+            memory: self.memory.clone(),
+            bytes,
+        }
+    }
     /// Counts its bytes no more, and gives what counts as many again, where
     /// they fit by then.
     pub(crate) fn let_go(self) -> impl FnOnce() -> Option<Self> {

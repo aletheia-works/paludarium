@@ -6731,13 +6731,12 @@ impl InetSocket {
             _ => false,
         }
     }
-    /// Counts the datagram of `bytes` from `from`, which comes in on `iif` by
-    /// `way`, as one of `arriving`, or as its segments. First the socket's
+    /// Adds the datagram of `bytes` from `from`, which comes in on `iif` by
+    /// `way`, to those `arriving`, or its segments. First the socket's
     /// filter runs on it, which may drop it or keep only its first bytes
     /// (`sk_filter_trim_cap`); it takes as much as it did as it came, however
-    /// much the filter kept. One its receive buffer has no room for is one
-    /// that takes nothing yet ([`Self::put`]). `ENOMEM` where the memory limit
-    /// has no room for it, and the process that sends it ends.
+    /// much the filter kept. It takes its place in the receive buffer, where
+    /// that has room for it, and nothing of the memory limit yet.
     fn take_in<'a>(
         self: &Arc<Self>,
         from: SocketAddr,
@@ -6745,7 +6744,7 @@ impl InetSocket {
         (iif, way): (u32, arrival::Way),
         sent: &arrival::Sent,
         arriving: &mut Vec<Arriving<'a>>,
-    ) -> Result<(), Errno> {
+    ) {
         // One sent in segments comes whole only to a socket that takes it
         // so (`UDP_GRO`); to another, each segment comes as a datagram of
         // its own (`udp_unexpected_gso`, `udp_rcv_segment`).
@@ -6753,9 +6752,9 @@ impl InetSocket {
             let mut each = sent.clone();
             each.segment = 0;
             for piece in bytes.chunks(usize::from(sent.segment)) {
-                self.take_in(from, piece, (iif, way), &each, arriving)?;
+                self.take_in(from, piece, (iif, way), &each, arriving);
             }
-            return Ok(());
+            return;
         }
         let filter = self.lock().filtering.filter.clone();
         let kept = match filter {
@@ -6777,7 +6776,7 @@ impl InetSocket {
         let Some(kept) = kept else {
             s.drops = s.drops.wrapping_add(1);
             self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
-            return Ok(());
+            return;
         };
         // It would take the buffer past `SO_RCVBUF` while something waits,
         // as Linux's `__udp_enqueue_schedule_skb` drops it: an empty buffer
@@ -6786,11 +6785,7 @@ impl InetSocket {
         // not taken here, so only the first clause drops for now.
         let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
         let full = s.rmem + size > limit && (s.rmem > 0 || limit > (i32::MAX >> 1) as usize);
-        let held = (!full)
-            .then(|| self.hub.hold_sent(size))
-            .transpose()
-            .inspect_err(|_| self.no_room(&mut s, v6))?;
-        if held.is_some() {
+        if !full {
             s.rmem += size;
         }
         drop(s);
@@ -6806,26 +6801,30 @@ impl InetSocket {
                 answering,
             },
             size,
-            held,
+            placed: !full,
         });
-        Ok(())
     }
-    /// Counts a datagram, of IPv6 if `v6`, there was no room for.
-    fn no_room(&self, s: &mut State, v6: bool) {
-        s.drops = s.drops.wrapping_add(1);
-        // `__udp_queue_rcv_skb`: `ENOMEM` counts twice.
-        self.network.mib.udp(v6, crate::snmp::Udp::RcvbufErrors);
-        self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
-    }
-    /// Queues `one`, which is on its way in here ([`Self::take_in`]), and
-    /// wakes who waits. One the receive buffer had no room for is dropped.
-    fn put(&self, mut one: Arriving<'_>, sent: &arrival::Sent, page: Option<&Arc<PageHold>>) {
+    /// Queues `one`, which is on its way in here ([`Self::take_in`]) and
+    /// counts as `held`, and wakes who waits. One the receive buffer or the
+    /// memory limit had no room for is dropped, with nothing `held`.
+    fn put(
+        &self,
+        mut one: Arriving<'_>,
+        held: Option<HeldBytes>,
+        (sent, page): (&arrival::Sent, Option<&Arc<PageHold>>),
+    ) {
         let v6 = plain(one.from.ip()).is_ipv6();
         let mut s = self.lock();
-        let Some(held) = one.held.take() else {
-            self.no_room(&mut s, v6);
+        let Some(held) = held else {
+            s.drops = s.drops.wrapping_add(1);
+            // `__udp_queue_rcv_skb`: `ENOMEM` counts twice.
+            self.network.mib.udp(v6, crate::snmp::Udp::RcvbufErrors);
+            self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
+            // Before `one` goes, which gives its place back.
+            drop(s);
             return;
         };
+        one.placed = false;
         let seq = s.received;
         s.received += 1;
         s.inbox.push_back(Datagram {
@@ -10626,14 +10625,15 @@ struct Arriving<'a> {
     kept: usize,
     segment: u16,
     arrival: Arrival,
-    /// What it takes of the receive buffer, and once it does, what it takes
-    /// of the memory limit.
+    /// What it takes of the receive buffer, and of the memory limit.
     size: usize,
-    held: Option<HeldBytes>,
+    /// It has its place in the receive buffer, which it gives back if it is
+    /// dropped before it is queued.
+    placed: bool,
 }
 impl Drop for Arriving<'_> {
     fn drop(&mut self) {
-        if self.held.is_some() {
+        if self.placed {
             self.receiver.lock().rmem -= self.size;
         }
     }
@@ -10642,10 +10642,12 @@ impl Drop for Arriving<'_> {
 /// `copies`: a socket, the device it comes in on there, which `recvfrom` gives
 /// as the scope ID of a sender that needs one (`ipv6_iface_scope_id` of
 /// `inet6_iif`), and the way it came.
-/// All of it counts first, against each receive buffer and the memory limit,
-/// where one that does not fit ends the process that sends it, with nothing
-/// come anywhere and no stamp told of; then the `stamps`, which so take no
-/// room from it; then the sockets hear of it, after their sender of those.
+/// All of it counts first: against each receive buffer, and then at once
+/// against the memory limit. Where that has no room for the whole, none of it
+/// counts there even for a moment, so nobody else's send finds the room gone;
+/// the process that sends it ends (`ENOMEM`), with nothing come anywhere and
+/// no stamp told of. Then the `stamps` count, which so take no room from it;
+/// then the sockets hear of it, after their sender of those.
 fn deliver(
     copies: impl IntoIterator<Item = (Arc<InetSocket>, u32, arrival::Way)>,
     from: SocketAddr,
@@ -10655,13 +10657,25 @@ fn deliver(
 ) -> Result<(), Errno> {
     let mut arriving = Vec::new();
     for (receiver, iif, way) in copies {
-        receiver.take_in(scoped(from, iif), bytes, (iif, way), sent, &mut arriving)?;
+        receiver.take_in(scoped(from, iif), bytes, (iif, way), sent, &mut arriving);
     }
-    show(stamps);
+    let Some(first) = arriving.first() else {
+        show(stamps);
+        return Ok(());
+    };
+    let whole = arriving.iter().filter(|one| one.placed).map(|one| one.size);
+    let mut held = first.receiver.hub.hold_sent(whole.sum());
+    if held.is_ok() {
+        show(stamps);
+    }
     for one in arriving {
-        one.receiver.clone().put(one, sent, page);
+        let held = match &mut held {
+            Ok(held) if one.placed => Some(held.split(one.size)),
+            _ => None,
+        };
+        one.receiver.clone().put(one, held, (sent, page));
     }
-    Ok(())
+    held.map(drop)
 }
 /// Empties the socket's error queue, giving back what its errors took of
 /// the receive buffer (`skb_errqueue_purge`).

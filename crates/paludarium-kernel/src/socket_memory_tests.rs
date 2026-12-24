@@ -1318,6 +1318,36 @@ fn a_send_whose_last_segment_does_not_fit_comes_nowhere() {
     assert_eq!(segments(there - 1), (true, 0, 0, 0));
 }
 
+/// A send in segments that does not fit ends its own process only: one that
+/// sends at the same time, and fits, never finds the room gone.
+#[test]
+fn a_send_that_does_not_fit_leaves_another_s_room_alone() {
+    const UDP_SEGMENT: (u64, u64) = (17, 103);
+    let (mut f, meter) = limited(&[], 3 * truesize(500) - 1);
+    let (from, _to) = connected(&mut f, Kind::Udp);
+    let (other, other_to) = connected(&mut f, Kind::Udp);
+    set(&mut f, from, UDP_SEGMENT, 500);
+    let file = |fd| f.kernel.files.descriptor(fd).unwrap().file;
+    let [from, other, other_to] = [from, other, other_to].map(file);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        let sender = threads.spawn(|| {
+            start.wait();
+            for _ in 0..20_000 {
+                assert_eq!(from.write(&[1; 1500]), Err(Errno::ENOMEM));
+                assert!(socket_memory::take_over());
+            }
+        });
+        start.wait();
+        while !sender.is_finished() {
+            assert_eq!(other.write(&[2; 500]), Ok(500));
+            assert!(!socket_memory::take_over());
+            assert_eq!(other_to.read(&mut [0; 500]), Ok(500));
+        }
+    });
+    assert_eq!(meter.used(), 0);
+}
+
 /// A query to the DNS stub counts before its stamp does.
 #[test]
 fn a_query_s_stamp_takes_what_the_query_leaves() {

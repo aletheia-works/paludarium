@@ -230,3 +230,45 @@ fn a_mapping_of_a_file_of_dev_takes_its_blocks() {
     assert_eq!(remount(&mut e, "huge=always"), 0);
     assert!(file.huge_placement());
 }
+
+/// `fstatfs` of a file that has no name left gives the counts of the file
+/// system it is on, whatever its path was: `/dev/shm` and another tmpfs are
+/// not `/dev`'s, nor is a file in a bind mount of the root's.
+#[test]
+fn a_removed_file_is_still_on_its_file_system() {
+    const MS_BIND: u64 = 4096;
+    let mut e = Env::new();
+    assert_eq!(remount(&mut e, "size=1m,nr_inodes=5000"), 0);
+    let (at, kind, data) = (e.put(1, "/dev/shm"), e.put(2, "tmpfs"), e.put(3, "size=2m"));
+    assert_eq!(e.call(MOUNT, [0, at, 0, MS_REMOUNT, data]), 0);
+    for (at, data) in [("/tmp/small", "size=3m"), ("/dev/small", "size=4m")] {
+        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+        let (at, data) = (e.put(1, at), e.put(3, data));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, data]), 0);
+    }
+    for (from, at) in [("/tmp", "/dev/tmp"), ("/dev", "/tmp/dev")] {
+        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+        let (from, at) = (e.put(1, from), e.put(2, at));
+        assert_eq!(e.call(MOUNT, [from, at, 0, MS_BIND, 0]), 0);
+    }
+    for (dir, blocks) in [
+        ("/dev", Some(256)),
+        ("/tmp/dev", Some(256)),
+        ("/dev/shm", Some(512)),
+        ("/tmp/small", Some(768)),
+        ("/dev/small", Some(1024)),
+        ("/tmp", None),
+        ("/dev/tmp", None),
+    ] {
+        let path = format!("{dir}/gone");
+        let fd = made(&mut e, &path);
+        assert_eq!(e.on(UNLINK, &path, [0, 0]), 0, "{path}");
+        let whole = statfs(&mut e, dir);
+        assert_eq!(e.call(FSTATFS, [fd, OUT, 0, 0, 0]), 0);
+        assert_eq!(counts(&e), whole, "{path}");
+        if let Some(blocks) = blocks {
+            assert_eq!(whole[0], blocks, "{path}");
+        }
+        assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+    }
+}

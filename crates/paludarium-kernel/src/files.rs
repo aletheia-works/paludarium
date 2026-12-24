@@ -4616,12 +4616,20 @@ fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host:
             .files
             .fs()
             .statfs(&d.path)
-            // One removed since it was opened: of `/dev`'s, or else.
-            .or_else(|_| match dev_added(&d.path) {
-                true => c.files.dev_names.0.statfs(b"/"),
-                false => c.files.fs().statfs(b"/"),
-            })?,
+            .or_else(|_| removed_statfs(c, d))?,
     })
+}
+/// What `fstatfs` reports for the file `d` holds, whose path names nothing any
+/// more: the statistics of a mount of the file system it is on, or the root's
+/// where none is left.
+fn removed_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host::FsStats, Errno> {
+    let device = descriptor_device(c, d);
+    let fs = c.files.fs();
+    match fs.mounts().into_iter().find(|m| m.device == device) {
+        Some(mount) if mount.kind == "devtmpfs" => c.files.dev_names.0.statfs(b"/"),
+        Some(mount) => fs.statfs(&mount.path),
+        None => fs.statfs(b"/"),
+    }
 }
 /// Where the file system of a fifo `d` opened by its name is (`stat` its
 /// file's): its path while that still names it, else the mount of its

@@ -322,3 +322,76 @@ fn a_copy_of_a_mount_keeps_its_own_flags() {
         }
     }
 }
+
+/// A change or an open through a descriptor's link in `/proc/self/fd` does
+/// not reach the file of another file system that has its path and its inode
+/// number.
+#[test]
+fn a_descriptors_link_leads_past_the_file_that_covers_its_own() {
+    const INODE: u64 = 0x60_5108;
+    const TRUNCATE: u64 = 76;
+    const O_WRONLY_TRUNC: u64 = 0o1001;
+    let mut e = made();
+    let mut inodes = [0; 2];
+    let mut open = 0;
+    for inode in &mut inodes {
+        let (at, kind) = (e.put(0, "/tmp/b"), e.put(1, "tmpfs"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        assert_eq!(e.on(MKNOD, "/tmp/b/f", [0o100644, 0]), 0);
+        assert_eq!(e.on(TRUNCATE, "/tmp/b/f", [5, 0]), 0);
+        status(&mut e, "/tmp/b/f");
+        *inode = e.m.read_u64(GuestAddr(INODE)).unwrap();
+        if open == 0 {
+            open = opened(&mut e, "/tmp/b/f", 0);
+        }
+    }
+    assert_eq!(inodes[0], inodes[1]);
+    let before = status(&mut e, "/tmp/b/f");
+    let link = format!("/proc/self/fd/{open}");
+    let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+    e.m.write(GuestAddr(TIMES), &times).unwrap();
+    assert_eq!(e.on(CHMOD, &link, [0o600, 0]), 0);
+    assert_eq!(e.on(CHOWN, &link, [1, 2]), 0);
+    let at = e.put(0, &link);
+    let here = (-100i64) as u64;
+    assert_eq!(e.call(UTIMENSAT, [here, at, TIMES, 0, 0]), 0);
+    assert!(e.on(OPEN, &link, [O_WRONLY_TRUNC, 0]) >= 0);
+    assert_eq!(status(&mut e, "/tmp/b/f"), before);
+    assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0);
+    let (mode, owner, group, size, _) = status(&mut e, "/tmp/b/f");
+    assert_eq!((mode, owner, group, size), (0o600, 1, 2, 0));
+}
+
+/// Among start-up mounts alone, a file opened through a link into another one
+/// goes by the mount it is on, not by the link's.
+#[test]
+fn a_file_reached_by_a_link_goes_by_the_start_up_mount_it_is_on() {
+    const EBUSY: i64 = -16;
+    const CLOSE: u64 = 3;
+    let mut e = Env::new();
+    let base = paludarium_vfs::MemFs::new();
+    let mut mounted = paludarium_vfs::MountedFs::new(base);
+    let host = std::env::temp_dir().join(format!("paludarium-start-up-{}", std::process::id()));
+    std::fs::create_dir_all(&host).unwrap();
+    let data = std::sync::Arc::new(paludarium_host::NativeFs::new(&host).unwrap());
+    mounted.mount(b"/data".to_vec(), data).unwrap();
+    e.k.files.set_file_system(std::sync::Arc::new(mounted));
+    let made = u64::try_from(e.on(OPEN, "/data/f", [0o101, 0o644])).unwrap();
+    assert_eq!(e.call(CLOSE, [made, 0, 0, 0, 0]), 0);
+    assert_eq!(e.two(88, "/data/f", "/l"), 0);
+    let read_only = |e: &mut Env| {
+        let at = e.put(1, "/data");
+        let flags = MS_REMOUNT | MS_BIND | MS_RDONLY;
+        e.call(MOUNT, [0, at, 0, flags, 0])
+    };
+    let writer = opened(&mut e, "/l", 1);
+    assert_eq!(read_only(&mut e), EBUSY);
+    assert_eq!(e.call(CLOSE, [writer, 0, 0, 0, 0]), 0);
+    let fd = opened(&mut e, "/l", 0);
+    assert_eq!(e.call(FCHMOD, [fd, 0o600, 0, 0, 0]), 0);
+    assert_eq!(read_only(&mut e), 0);
+    assert_eq!(e.call(FCHMOD, [fd, 0o640, 0, 0, 0]), EROFS);
+    let link = format!("/proc/self/fd/{fd}");
+    assert_eq!(e.on(CHMOD, &link, [0o640, 0]), EROFS);
+    let _ = std::fs::remove_dir_all(&host);
+}

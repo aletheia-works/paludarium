@@ -563,6 +563,26 @@ impl NativeFile {
         file.seek(SeekFrom::Start(at)).map_err(err)
     }
 }
+/// The times `utimensat` takes, those not given left as they are.
+#[cfg(unix)]
+fn timestamps(atime: Option<i128>, mtime: Option<i128>) -> Result<rustix::fs::Timestamps, Errno> {
+    let spec = |ns: Option<i128>| -> Result<rustix::fs::Timespec, Errno> {
+        Ok(match ns {
+            None => rustix::fs::Timespec {
+                tv_sec: 0,
+                tv_nsec: rustix::fs::UTIME_OMIT,
+            },
+            Some(ns) => rustix::fs::Timespec {
+                tv_sec: i64::try_from(ns.div_euclid(1_000_000_000)).map_err(|_| Errno::EINVAL)?,
+                tv_nsec: i64::try_from(ns.rem_euclid(1_000_000_000)).map_err(|_| Errno::EINVAL)?,
+            },
+        })
+    };
+    Ok(rustix::fs::Timestamps {
+        last_access: spec(atime)?,
+        last_modification: spec(mtime)?,
+    })
+}
 impl FileHandle for NativeFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -765,6 +785,19 @@ impl FileHandle for NativeFile {
         Ok(())
     }
     fn set_times(&self, atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        // An `O_PATH` descriptor of the host, a symbolic link's
+        // ([`NativeFs::open_link`]), takes times by an empty path alone.
+        #[cfg(target_os = "linux")]
+        {
+            let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            let flags = rustix::fs::fcntl_getfl(&*file).map_err(|e| err(e.into()))?;
+            if flags.contains(rustix::fs::OFlags::PATH) {
+                let times = timestamps(atime, mtime)?;
+                let itself = rustix::fs::AtFlags::EMPTY_PATH;
+                return rustix::fs::utimensat(&*file, "", &times, itself)
+                    .map_err(|e| err(e.into()));
+            }
+        }
         let mut times = std::fs::FileTimes::new();
         if let Some(atime) = atime {
             times = times.set_accessed(system_time(atime)?);
@@ -1260,24 +1293,7 @@ impl HostFs for NativeFs {
                     } else {
                         self.root.open_dir(path(parent)?).map_err(err)?
                     };
-                    let spec = |ns: Option<i128>| -> Result<rustix::fs::Timespec, Errno> {
-                        Ok(match ns {
-                            None => rustix::fs::Timespec {
-                                tv_sec: 0,
-                                tv_nsec: rustix::fs::UTIME_OMIT,
-                            },
-                            Some(ns) => rustix::fs::Timespec {
-                                tv_sec: i64::try_from(ns.div_euclid(1_000_000_000))
-                                    .map_err(|_| Errno::EINVAL)?,
-                                tv_nsec: i64::try_from(ns.rem_euclid(1_000_000_000))
-                                    .map_err(|_| Errno::EINVAL)?,
-                            },
-                        })
-                    };
-                    let times = rustix::fs::Timestamps {
-                        last_access: spec(atime)?,
-                        last_modification: spec(mtime)?,
-                    };
+                    let times = timestamps(atime, mtime)?;
                     return rustix::fs::utimensat(
                         &parent,
                         path(name)?,
@@ -1818,6 +1834,29 @@ mod files_tests {
         fs.unlink(b"moved", false).unwrap();
         let now = link.stat().unwrap();
         assert_eq!((now.inode, now.links), (held.inode, 0));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    /// The times set through a link opened as a path are the link's own, and
+    /// one not given stays.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_link_opened_as_a_path_takes_times() {
+        let base = std::env::temp_dir().join(format!(
+            "paludarium-link-times-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let fs = NativeFs::new(&base).unwrap();
+        fs.open(b"target", 64 | 1, 0o644).unwrap();
+        fs.symlink(b"target", b"l").unwrap();
+        let target = fs.metadata(b"target", false).unwrap().mtime_ns;
+        let link = fs.open(b"l", 0o10000000 | 131072, 0).unwrap();
+        for (given, now) in [(Some(8_000_000_009), 8_000_000_009), (None, 8_000_000_009)] {
+            link.set_times(Some(7_000_000_000), given).unwrap();
+            assert_eq!(fs.metadata(b"l", false).unwrap().mtime_ns, now);
+        }
+        assert_eq!(fs.metadata(b"target", false).unwrap().mtime_ns, target);
         let _ = std::fs::remove_dir_all(&base);
     }
     /// `O_TMPFILE` in a host directory: a file with no name, in no listing,

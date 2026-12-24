@@ -1747,6 +1747,17 @@ impl NamespacedFs {
             || self.fast_for(path)
                 && (self.root != b"/" || self.lower.metadata(path, follow).is_ok())
     }
+    /// The boot mount a call on `path` that goes straight through
+    /// ([`Self::fast_found`]) reaches, a link into another one followed: the
+    /// only one there is without a walk.
+    fn boot_reached(&self, entries: &[Entry], path: &[u8], follow: bool) -> usize {
+        let one = entries.iter().filter(|e| !e.runtime()).nth(1).is_none();
+        let walked = (!one).then(|| self.walk(entries, path, follow, true, true));
+        match walked {
+            Some(Ok(loc)) => (loc.at).unwrap_or_else(|| self.table.boot_index(entries, &loc.path)),
+            _ => self.table.boot_index(entries, path),
+        }
+    }
     /// `call` straight through when [`Self::fast_for`] `paths`: its result,
     /// but for a missing file (`ENOENT`, `ENOTDIR`) with mounts in `/proc`,
     /// `/dev` or `/sys`,
@@ -4450,7 +4461,7 @@ impl FileSystem for NamespacedFs {
     fn held_mount(&self, path: &[u8], follow: bool) -> Option<HeldMount> {
         let entries = self.table.snapshot();
         let token = if self.fast_found(path, follow) {
-            &entries[self.table.boot_index(&entries, path)].token
+            &entries[self.boot_reached(&entries, path, follow)].token
         } else {
             let itself = (!follow).then(|| self.walk(&entries, path, false, false, true));
             let loc = itself
@@ -4460,13 +4471,11 @@ impl FileSystem for NamespacedFs {
         };
         Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))
     }
-    /// A boot mount's too, which a remount read-only of it also checks;
-    /// while there are only boot mounts, the one whose mount point the
-    /// path is under, its links not followed.
+    /// A boot mount's too, which a remount read-only of it also checks.
     fn mount_writer(&self, path: &[u8], follow: bool) -> Option<MountPin> {
         let entries = self.table.snapshot();
         let token = if self.fast_found(path, follow) {
-            &entries[self.table.boot_index(&entries, path)].token
+            &entries[self.boot_reached(&entries, path, follow)].token
         } else {
             let loc = self.walk(&entries, path, follow, false, true).ok()?;
             &self.entry(&entries, &loc).token

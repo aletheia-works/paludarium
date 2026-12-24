@@ -5555,6 +5555,17 @@ pub(crate) fn output_struct(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), 
 }
 /// Linux's largest single read or write (`MAX_RW_COUNT`).
 pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
+/// `vfs_read` and `vfs_write` ask that all `count` bytes at `at` are in the
+/// user half (`EFAULT`) before the count is cut to [`MAX_RW_COUNT`], but
+/// after whether the file has the operation at all.
+fn user_range(file: &Arc<dyn FileHandle>, at: u64, count: u64, write: bool) -> Result<(), Errno> {
+    crate::sockets::access_ok_u64(at, count).map_err(|error| {
+        if cannot_read_or_write(file) || write && cannot_write(file) {
+            return Errno::EINVAL;
+        }
+        error
+    })
+}
 /// The file a positioned read or write uses, checked in the order of Linux's
 /// `ksys_pread64` and `ksys_pwrite64` since its 697f252a941c: the descriptor
 /// (EBADF), a position past `i64::MAX`, a negative one, for a file other than
@@ -5769,7 +5780,14 @@ fn request(
         _ => Ok(len),
     }
 }
+#[cfg(test)]
+thread_local! {
+    /// The most bytes [`buffer`] was asked for, for the tests.
+    pub(crate) static MOST_ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn buffer(len: usize) -> Result<Vec<u8>, Errno> {
+    #[cfg(test)]
+    MOST_ROOM.set(MOST_ROOM.get().max(len));
     let mut b = Vec::new();
     b.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
     b.resize(len, 0);
@@ -7037,7 +7055,9 @@ fn written_from<'s>(
                 if readable < needed {
                     return Err(faulted(c));
                 }
-                let mut bytes = buffer(len)?;
+                // One byte more tells the write there are more, whatever
+                // they are, without room for them all.
+                let mut bytes = buffer(len.min(needed + 1))?;
                 gather_from(c, segments, 0, &mut bytes[..needed])?;
                 return Ok(Written {
                     from: Source::Read(bytes),
@@ -7111,7 +7131,8 @@ enum Source<'s> {
     Zeros,
     /// io_uring's registered buffers, whose pages are pinned.
     Pinned(Memory<'s>),
-    /// Bytes read already, with zeros for those their file does not read.
+    /// The bytes their file reads, read already, and a zero for those it
+    /// does not, if there are any: a write that takes these takes all.
     Read(Vec<u8>),
 }
 impl<'s> Written<'s> {
@@ -7175,7 +7196,12 @@ impl<'s> Written<'s> {
                 memory.load(c.mem, 0, &mut bytes);
                 return write(c, 0, &bytes);
             }
-            Source::Read(bytes) => return write(c, 0, &bytes[..self.len]),
+            Source::Read(bytes) => {
+                let bytes = &bytes[..bytes.len().min(self.len)];
+                let count = write(c, 0, bytes)?;
+                let whole = count == bytes.len() as u64;
+                return Ok(if whole { self.len as u64 } else { count });
+            }
             Source::Guest(segments) => Some(Memory::Guest(segments)),
             Source::Pinned(memory) => Some(*memory),
             Source::Zeros => None,
@@ -9536,6 +9562,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         // position. On x86-64 the offset of preadv and pwritev is a[3] alone.
         17 => {
             let file = positioned(c, a[0], a[3], false)?;
+            user_range(&file, a[1], a[2], false)?;
             let len = request(&file, a[2], a[3], true)?;
             // A regular file's read copies out up to the page that faults.
             let partial = c.mem.check_write(GuestAddr(a[1]), len).is_err();
@@ -9560,6 +9587,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         18 => {
             let file = positioned(c, a[0], a[3], true)?;
+            user_range(&file, a[1], a[2], true)?;
             let len = request(&file, a[2], a[3], false)?;
             let lock = hold_writes(&file);
             let _whole = hold(lock.as_deref());
@@ -9650,6 +9678,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file) {
                     return Err(Errno::EINVAL);
                 }
+                user_range(&d.file, a[1], a[2], n == 1)?;
             }
             // A write holds its file's write lock from before it finds where
             // `O_APPEND` puts it and its `RLIMIT_FSIZE` limit ([`hold_writes`]).

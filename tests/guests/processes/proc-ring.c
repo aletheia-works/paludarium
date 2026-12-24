@@ -1,6 +1,7 @@
 /* io_uring's writes to files of /proc that have a write of their own: from
    registered buffers, cut short by a fault, the position they leave, with
-   another personality, and whose listeners hear of a new name. Run as root. */
+   another personality, and whose listeners hear of a new name. And ranges
+   that leave the user half, by any read or write. Run as root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -282,6 +284,54 @@ static void named(int unused) {
     pthread_join(thread, NULL);
 }
 
+/* Ranges that leave the user half, and one that does not, though none but
+   its first page is there. */
+static void beyond(int unused) {
+    (void)unused;
+    static const uint64_t counts[] = {1ull << 40, 1ull << 62, 1ull << 63, ~0ull};
+    static const long calls[] = {SYS_write, SYS_pwrite64, SYS_read, SYS_pread64};
+    static const char *paths[] = {"/proc/self/comm", "/dev/null", "/dev/zero", "/proc/self/exe", "/"};
+    char *page = pages(2);
+    munmap(page + 4096, 4096);
+    /* Low, so that the first count leads nowhere outside. */
+    page = mremap(page, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)0x10000000);
+    for (int i = 0; i < 5; i++)
+        for (int call = 0; call < 4; call++) {
+            int fd = opened(paths[i], call < 2 ? O_WRONLY : O_RDONLY);
+            printf("%s call %d", paths[i], call);
+            for (int count = 0; count < 4 && fd >= 0; count++) {
+                strcpy(page, "long");
+                long result = given(syscall(calls[call], fd, page, counts[count], 0L));
+                printf(" %ld", result);
+            }
+            if (i == 0) shown(paths[i]);
+            printf("\n");
+            close(fd);
+        }
+}
+static int notes(int watch) {
+    char events[1024];
+    long size = read(watch, events, sizeof events);
+    return size < 0 ? 0 : (int)(size / 16);
+}
+/* A write refused with EAGAIN, as another came just before: what its
+   watches hear of. */
+static void limited(int way) {
+    int watch = inotify_init1(IN_NONBLOCK), result = 0, heard = 0;
+    setsid();
+    if (setresuid(65534, 65534, 65534)) _exit(2);
+    prctl(PR_SET_DUMPABLE, 1);
+    int fd = open("/proc/self/autogroup", O_WRONLY | O_CLOEXEC | (way == 2 ? O_NONBLOCK : 0));
+    if (inotify_add_watch(watch, "/proc/self/autogroup", IN_MODIFY) < 0) _exit(3);
+    /* Until the second write comes soon enough after the first. */
+    for (int tries = 0; tries < 100 && result != -EAGAIN; tries++) {
+        while (write(fd, "1", 1) != 1) usleep(10000);
+        notes(watch);
+        result = way == 0 ? given(write(fd, "1", 1)) : asked(WRITE, fd, "1", 1, 0);
+        heard = notes(watch);
+    }
+    printf("autogroup way %d gives %d and tells %d\n", way, result, heard);
+}
 int main(void) {
     in_child("registered", registered, 0);
     if (set_up()) return 1;
@@ -300,6 +350,8 @@ int main(void) {
     for (int way = 0; way < 2; way++) in_child("another", as_another, way);
     for (int way = 0; way < 2; way++) in_child("uid_map", mapped, way);
     in_child("named", named, 0);
+    in_child("beyond", beyond, 0);
+    for (int way = 0; way < 3; way++) in_child("autogroup", limited, way);
     printf("end\n");
     return 0;
 }

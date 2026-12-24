@@ -2509,9 +2509,9 @@ fn issue(
         flags,
     )?;
     // A write that would wait waits for its file ([`arm`]), and its watches
-    // hear of it only once it ends; one that asked for `RWF_NOWAIT` ends at
-    // once, and they hear of it.
-    let waited = result == Err(Errno::EAGAIN) && flags & RWF_NOWAIT == 0;
+    // hear of it only once it ends; one that asked for `RWF_NOWAIT`, or
+    // whose file cannot be polled, ends at once, and they hear of it.
+    let waited = waits_for(transfer, file, &result);
     if transfer.write && !waited {
         crate::files::notify_open(c, opened, crate::inotify::MODIFY);
     } else if result.is_ok() {

@@ -10979,6 +10979,90 @@ mod io_uring {
         }
     }
 
+    /// Such a write makes room only for what its file reads, however long it
+    /// is.
+    #[test]
+    fn a_long_write_to_a_file_of_proc_takes_no_room_of_its_length() {
+        let mut f = fixture();
+        let (path, name) = (DATA + 0x100, DATA + 0x400);
+        let end = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]) + 0x1000;
+        assert_eq!(f.ret(11, &[end, 0x1000]), 0);
+        f.mem
+            .write(GuestAddr(end - 20), b"a long enough name..")
+            .unwrap();
+        let count = crate::files::MAX_RW_COUNT as u64;
+        for (file, held, given) in [
+            (&b"/proc/self/comm\0"[..], 16, count),
+            (b"/proc/uptime\0", 1, errno(Errno::EIO)),
+        ] {
+            f.mem.write(GuestAddr(path), file).unwrap();
+            let fd = f.ret(2, &[path, 1, 0]);
+            crate::files::MOST_ROOM.set(0);
+            assert_eq!(f.ret(1, &[fd, end - 20, count]), given, "{file:?}");
+            assert_eq!(crate::files::MOST_ROOM.get(), held, "{file:?}");
+        }
+        assert_eq!(f.ret(157, &[16, name]), 0);
+        assert_eq!(bytes(&f, name, 16), b"a long enough n\0");
+    }
+
+    /// `read`, `write` and those at an offset ask that the whole range is
+    /// the user's before the count is cut, whatever the file is.
+    #[test]
+    fn a_range_that_leaves_the_user_half_is_refused_whole() {
+        let mut f = fixture();
+        let (path, text) = (DATA + 0x100, DATA + 0x200);
+        let efault = errno(Errno::EFAULT);
+        f.mem.write(GuestAddr(text), b"text").unwrap();
+        for file in [&b"/proc/self/comm\0"[..], b"/dev/null\0", b"/dev/zero\0"] {
+            f.mem.write(GuestAddr(path), file).unwrap();
+            let fd = f.ret(2, &[path, 2, 0]);
+            for count in [1 << 62, 1 << 63, u64::MAX] {
+                assert_eq!(f.ret(1, &[fd, text, count]), efault, "{file:?}");
+                assert_eq!(f.ret(0, &[fd, text, count]), efault, "{file:?}");
+                assert_eq!(f.ret(17, &[fd, text, count, 0]), efault, "{file:?}");
+            }
+        }
+        let kept = f.ret(319, &[path, 0]);
+        for count in [1 << 62, 1 << 63, u64::MAX] {
+            assert_eq!(f.ret(1, &[kept, text, count]), efault);
+            assert_eq!(f.ret(18, &[kept, text, count, 0]), efault);
+        }
+        assert_eq!(f.ret(8, &[kept, 0, 2]), 0);
+        // One it has no operation for says so first.
+        f.mem
+            .write(GuestAddr(path), b"/proc/self/pagemap\0")
+            .unwrap();
+        let map = f.ret(2, &[path, 1, 0]);
+        assert_eq!(f.ret(1, &[map, text, 1 << 62]), errno(Errno::EINVAL));
+    }
+
+    /// A ring's write that a file of `/proc` refuses with `EAGAIN` waits
+    /// for nothing, as no such file can be polled: its watches hear of it.
+    #[test]
+    fn a_ring_s_write_refused_with_eagain_by_a_file_of_proc_is_heard_of() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (path, text, got) = (DATA + 0x100, DATA + 0x200, DATA + 0x300);
+        assert_eq!(f.ret(117, &[65534, 65534, 65534]), 0);
+        // Its files of /proc are its own again (PR_SET_DUMPABLE).
+        assert_eq!(f.ret(157, &[4, 1]), 0);
+        f.mem
+            .write(GuestAddr(path), b"/proc/self/autogroup\0")
+            .unwrap();
+        f.mem.write(GuestAddr(text), b"1").unwrap();
+        let fd = f.ret(2, &[path, 1, 0]);
+        let watch = f.ret(294, &[0o4000]);
+        assert!(f.ret(254, &[watch, path, 2]) < 1024);
+        let e = rw(WRITE, fd, 0, text, 1);
+        for given in [1, -11] {
+            assert_eq!(one(&mut f, &r, &e), given);
+            assert_eq!(f.ret(0, &[watch, got, 64]), 16, "{given}");
+        }
+        // A plain write that fails tells none.
+        assert_eq!(f.ret(1, &[fd, text, 1]), errno(Errno::EAGAIN));
+        assert_eq!(f.ret(0, &[watch, got, 64]), errno(Errno::EAGAIN));
+    }
+
     /// A registered buffer's write to a file of `/proc` takes what is at the
     /// request's address by then, and one of a vector as many bytes of its
     /// entries as there are entries.

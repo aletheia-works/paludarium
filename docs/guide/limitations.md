@@ -1823,8 +1823,12 @@ still follow 7.0 and are moving to master
   (`copy_file_range` into a switch) is taken as without `CAP_SYS_TIME`.
 - **Some system calls**: unimplemented system calls return `ENOSYS`, so some
   programs can carry on without the feature.
-  - The perf events of a thread get no `PERF_RECORD_FORK` for the worker its
-    first io_uring write to a file of `/proc` starts, as they do on Linux.
+  - An io_uring write to a file of `/proc` runs as a thread of its own, but
+    there is no such task as Linux's worker: the perf events of a thread get
+    no `PERF_RECORD_FORK` and no name (`iou-wrk-<tid>`) of the one its first
+    write starts, those that threads inherit (`inherit`) do not hear of a new
+    `comm` it writes, and those of a CPU, which do, name the writer as thread
+    0.
   - `pwritev2`'s `RWF_NOAPPEND` cannot turn an `O_APPEND` file's append off
     on a Windows host, which gives `EOPNOTSUPP` for such a file there.
     A regular file's `RWF_NOWAIT` read never finds its pages uncached

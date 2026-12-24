@@ -4297,10 +4297,15 @@ fn file_size_limit_is_enforced_as_linux_does() {
     // Block SIGXFSZ so that it stays pending instead of ending the process.
     f.mem.write_u64(GuestAddr(limit), 1 << 24).unwrap();
     assert_eq!(f.ret(14, &[0, limit, 0, 8]), 0);
-    // Takes the pending SIGXFSZ, which a standard signal has at most once.
+    // Takes the thread's own pending SIGXFSZ, which a standard signal has at
+    // most once.
     let xfsz = |f: &mut Fixture| {
         let before = f.thread.state.pending.len();
-        f.thread.state.pending.retain(|s| s.number != 25);
+        let own = crate::signals::PendingTarget::Thread;
+        f.thread
+            .state
+            .pending
+            .retain(|s| s.number != 25 || s.target != own);
         before - f.thread.state.pending.len()
     };
     let fd = f.ret(2, &[DATA, 66, 0o600]);

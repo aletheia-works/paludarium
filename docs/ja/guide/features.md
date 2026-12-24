@@ -8312,8 +8312,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   - `RLIMIT_FSIZE`：通常のファイルへの書き込み（`O_APPEND` なら末尾から書く `write`、
     `writev`、`pwrite`、`pwritev` と、`copy_file_range`、`sendfile`、`splice`）はソフトの上限で
     止まります。上限かその先から始まる
-    書き込みと、ファイルを上限より大きくする `truncate`／`ftruncate` と `fallocate` は、`SIGXFSZ` を
-    起こして `EFBIG` で失敗します。`/proc` と `/sys` のファイルへの
+    書き込みと、ファイルを上限より大きくする `truncate`／`ftruncate` と `fallocate` は、
+    呼び出したスレッドだけに `SIGXFSZ` を送り、`EFBIG` で失敗します。`/proc` と `/sys` のファイルへの
     書き込みには上限がかかりませんが、`ftruncate` と `truncate` にはかかります。
   - `RLIMIT_CPU`：Linux の `check_process_timers` と同じく、プロセスの CPU 時間がハードの
     上限に届くと `SIGKILL` を送ります。ソフトの上限に届くと `SIGXCPU` を送ってソフトの

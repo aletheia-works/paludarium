@@ -3166,7 +3166,7 @@ fn truncate_generated(
 /// `len` past `RLIMIT_FSIZE`, which raises `SIGXFSZ` (`EFBIG`).
 fn size_within_limit(c: &mut Context<'_>, size: u64, len: u64) -> Result<(), Errno> {
     if len > c.group.fsize() && size < len {
-        crate::signals::queue(c.process, crate::signals::PendingSignal::user(25, 0));
+        crate::signals::file_too_large(c.process, c.inbox);
         return Err(Errno(27));
     }
     Ok(())
@@ -5657,7 +5657,7 @@ fn size_room(c: &mut Context<'_>, start: u64) -> Result<u64, Errno> {
         return Ok(u64::MAX);
     }
     if start >= limit {
-        crate::signals::queue(c.process, crate::signals::PendingSignal::user(25, 0));
+        crate::signals::file_too_large(c.process, c.inbox);
         return Err(Errno(27));
     }
     Ok(limit - start)
@@ -5806,7 +5806,7 @@ pub(crate) fn fallocate_open(
             // memfd, a tmpfs file, is checked even with KEEP_SIZE, as
             // shmem_fallocate checks it, and then its F_SEAL_GROW.
             if grows && (mode & KEEP_SIZE == 0 || memfd.is_some()) && end > c.group.fsize() {
-                crate::signals::queue(c.process, crate::signals::PendingSignal::user(25, 0));
+                crate::signals::file_too_large(c.process, c.inbox);
                 return Err(Errno(27));
             }
             if let Some(memfd) = memfd {

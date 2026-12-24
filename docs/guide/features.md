@@ -9952,9 +9952,9 @@ kernel.
     `pwritev`, which with `O_APPEND` start at the end, and `copy_file_range`,
     `sendfile` and `splice`) stops at the soft limit; one that
     starts at or past it, and a `truncate`/`ftruncate` or `fallocate` that
-    grows the file past it, raise `SIGXFSZ` and fail with `EFBIG`. A write to
-    a file of `/proc` or `/sys` is not limited, but its `ftruncate` and
-    `truncate` are.
+    grows the file past it, raise `SIGXFSZ` for the calling thread alone and
+    fail with `EFBIG`. A write to a file of `/proc` or `/sys` is not limited,
+    but its `ftruncate` and `truncate` are.
   - `RLIMIT_CPU`: when the process's CPU time reaches the hard limit it is
     sent `SIGKILL`; when it reaches the soft limit it is sent `SIGXCPU` and
     the soft limit goes up a second, so another comes each second, as

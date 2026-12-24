@@ -572,6 +572,11 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
 pub(crate) fn broken_pipe(process: &mut ThreadState, inbox: &crate::SignalInbox) {
     inbox.send_own(process, PendingSignal::thread(13, 0));
 }
+/// Sends `process`'s own thread, whose inbox is `inbox`, SIGXFSZ, for a
+/// file it would take past `RLIMIT_FSIZE`, as [`broken_pipe`] sends SIGPIPE.
+pub(crate) fn file_too_large(process: &mut ThreadState, inbox: &crate::SignalInbox) {
+    inbox.send_own(process, PendingSignal::thread(25, 0));
+}
 /// The standard signals pending for `process`'s thread alone, each with
 /// the generation it was sent in, as
 /// [`crate::targets::Tif::queues`] reads them: not one Linux would have

@@ -486,10 +486,15 @@ still follow 7.0 and are moving to master
   A thread that what it waited for has woken still shows `S` until its call
   ends or goes on to its next part, where Linux shows `R` at once.
   The inode numbers of `/proc` (`st_ino` and `d_ino`) are not Linux's, though
-  as there no two files of one mount share one, and a listing gives those
+  as there two files of one mount do not share one (here because a hash of
+  what each is practically never gives the same), and a listing gives those
   `stat` does. A file of a process and one of `/proc/sys` keep their number,
   where Linux gives them another once nothing uses them and it has let go of
   their inodes, as a write to `/proc/sys/vm/drop_caches` makes it.
+  `fstat` of an open `/proc/<pid>/fd` does not count the descriptors anew: it
+  gives the size of the open, and 0 for the process's own. `.` looked up in an
+  open `/proc/<pid>/net` whose task has ended is `ENOENT`, where Linux finds
+  the directory. Both are being implemented.
   A thread shows another process what it published at its last system call
   or signal check, so a mask changed only for the length of a call
   (`rt_sigsuspend`, `ppoll`) is seen

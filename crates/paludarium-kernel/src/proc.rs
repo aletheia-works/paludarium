@@ -2149,6 +2149,9 @@ impl Owners {
 pub(crate) struct Held {
     processes: std::sync::Weak<crate::processes::Processes>,
     tasks: [crate::processes::TaskRef; 2],
+    /// The task whose number the directory at the top of `/proc` it is below
+    /// has: the process's, or any thread's of it.
+    named: crate::processes::TaskRef,
     /// Who owned the task's directories when it was taken, a 0555 one's
     /// and another's, as each inode keeps the owner its last lookup gave
     /// it (`pid_update_inode`); root's when not known.
@@ -2160,11 +2163,17 @@ impl Held {
         pid: u32,
         tid: u32,
     ) -> Self {
+        let process = processes.task_ref(pid);
         Self {
             processes: std::sync::Arc::downgrade(processes),
-            tasks: [processes.task_ref(pid), processes.task_ref(tid)],
+            tasks: [process, processes.task_ref(tid)],
+            named: process,
             owners: [(0, 0); 2],
         }
+    }
+    /// The same, below the directory at the top of `/proc` of `named`.
+    pub(crate) fn below(self, named: crate::processes::TaskRef) -> Self {
+        Self { named, ..self }
     }
     /// The same, its directories owned by `owners`: a 0555 one's and
     /// another's.
@@ -2178,12 +2187,11 @@ impl Held {
     /// The number of the inode of the directory `below` its process's
     /// ([`crate::proc_inodes`]).
     pub(crate) fn inode(&self, below: &[Vec<u8>]) -> u64 {
-        let [pid, tid] = self.tasks;
         let (tid, rest) = match below {
-            [task, _, rest @ ..] if task == b"task" => (Some(tid), rest),
+            [task, _, rest @ ..] if task == b"task" => (Some(self.tasks[1]), rest),
             _ => (None, below),
         };
-        crate::proc_inodes::of_task((pid, tid, &rest.join(&b'/')))
+        crate::proc_inodes::of_task((self.named, tid, &rest.join(&b'/')))
     }
     /// The IDs of its process and thread.
     pub(crate) fn ids(&self) -> (u32, u32) {

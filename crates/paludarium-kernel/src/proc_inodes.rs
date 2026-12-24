@@ -4,10 +4,10 @@
 //! each process, and each thread, has files of its own, those in `net` are
 //! their network namespace's, and the system-wide ones the same through
 //! every proc file system. The numbers themselves are not Linux's, which
-//! hands them out as it makes the files: here they follow from what the
-//! file is, so that nothing has to be kept. Linux gives a process's file
-//! and a sysctl another number once nothing uses them and it needs their
-//! memory; here they keep it.
+//! hands them out as it makes the files: here they are a hash of what the
+//! file is, so that nothing has to be kept, and two files practically never
+//! have the same. Linux gives a process's file and a sysctl another number
+//! once nothing uses them and it needs their memory; here they keep it.
 use crate::processes::TaskRef;
 use std::hash::{Hash, Hasher};
 

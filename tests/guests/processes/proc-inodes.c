@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -14,6 +15,7 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -95,6 +97,87 @@ static void watched(const char *a, const char *b) {
     close(fd);
 }
 
+/* A directory or link of a task: by its path, a descriptor of it and that
+   descriptor's `.`, as the task runs and once it has ended. */
+#define KEPT 14
+static struct kept { char path[64]; int fd; struct stat first; } kept[KEPT];
+static int stop[2], started[2];
+/* Not shown, as paludarium differs (docs/guide/limitations.md): the size an open
+   `fd` gives, and `.` in a `net` whose task has ended. */
+static int is(const struct kept *k, const char *name) {
+    size_t whole = strlen(k->path), end = strlen(name);
+    return whole > end && !strcmp(k->path + whole - end, name);
+}
+static void look(struct kept *k, const char *when) {
+    struct stat now = {0}, dot = {0};
+    int r = fstat(k->fd, &now) ? errno : 0;
+    int d = fstatat(k->fd, ".", &dot, 0) ? errno : 0;
+    printf(" %s: fstat %d %s", when, r, r ? "-" : now.st_ino == k->first.st_ino ? "same" : "other");
+    if (!is(k, "/net") || strcmp(when, "ended"))
+        printf(", dot %d %s", d, d ? "-" : dot.st_ino == k->first.st_ino ? "same" : "other");
+}
+static void *thread_main(void *unused) {
+    char byte;
+    int tid = syscall(SYS_gettid);
+    if (write(started[1], &tid, sizeof tid) != sizeof tid) return NULL;
+    if (read(stop[0], &byte, 1) != 0) printf("stopped by a byte\n");
+    return unused;
+}
+static void of_a_thread(void) {
+    pthread_t thread;
+    int tid = 0, pid = getpid();
+    if (pipe(stop) || pipe(started) || pthread_create(&thread, NULL, thread_main, NULL)
+        || read(started[0], &tid, sizeof tid) != sizeof tid) {
+        printf("no thread: errno %d\n", errno);
+        return;
+    }
+    static const char *const below[] = {"", "/ns", "/fd", "/net", "/cwd", "/ns/uts"};
+    for (int i = 0; i < KEPT; i++) {
+        struct kept *k = &kept[i];
+        int way = i < 12 ? i / 6 : 2;
+        const char *name = i < 12 ? below[i % 6] : below[i - 12];
+        /* By the thread's own number at the top, below its process, and below itself. */
+        if (way == 0) sprintf(k->path, "/proc/%d%s", tid, name);
+        else sprintf(k->path, "/proc/%d/task/%d%s", way == 1 ? pid : tid, tid, name);
+        k->fd = open(k->path, O_PATH | O_NOFOLLOW);
+        int r = lstat(k->path, &k->first);
+        printf("way %d%s: %d %d", way, name, k->fd >= 0, r);
+        look(k, "running");
+        struct stat link;
+        r = fstat(k->fd, &link);
+        printf(", as lstat %d%d%d%d%d\n", r, link.st_mode == k->first.st_mode,
+               link.st_uid == k->first.st_uid,
+               is(k, "/fd") || link.st_size == k->first.st_size,
+               link.st_dev == k->first.st_dev);
+    }
+    int shared = 0;
+    for (int i = 0; i < KEPT; i++)
+        for (int other = i + 1; other < KEPT; other++)
+            shared += kept[i].first.st_ino == kept[other].first.st_ino;
+    printf("of a thread, that share a number: %d\n", shared);
+    close(stop[1]);
+    pthread_join(thread, NULL);
+    struct stat gone;
+    /* Its directory goes a moment after the join. */
+    for (int tries = 5000; tries && !lstat(kept[0].path, &gone); tries--) usleep(1000);
+    for (int i = 0; i < KEPT; i++) {
+        printf("%d", i);
+        look(&kept[i], "ended");
+        printf("\n");
+        close(kept[i].fd);
+    }
+}
+/* A link itself, opened by O_PATH, against lstat. */
+static void link_itself(const char *path) {
+    struct stat link = {0}, held = {0};
+    int fd = open(path, O_PATH | O_NOFOLLOW);
+    int r = fstat(fd, &held), l = lstat(path, &link);
+    printf("%s itself: %d %d, number %d, mode %d, owner %d, size %d, device %d\n", path, r, l,
+           held.st_ino && held.st_ino == link.st_ino, held.st_mode == link.st_mode,
+           held.st_uid == link.st_uid, held.st_size == link.st_size, held.st_dev == link.st_dev);
+    close(fd);
+}
+
 int main(void) {
     static const char *const files[] = {
         "/proc", "/proc/loadavg", "/proc/version", "/proc/uptime", "/proc/meminfo",
@@ -122,16 +205,30 @@ int main(void) {
     };
     for (size_t i = 0; i < sizeof directories / sizeof *directories; i++)
         listing(directories[i][0], directories[i][1]);
+    static const char *const links[] = {
+        "/proc/self", "/proc/thread-self", "/proc/net", "/proc/mounts", "/proc/self/fd/1",
+        "/proc/self/exe", "/proc/self/cwd", "/proc/self/root", "/proc/self/ns/net",
+        "/proc/thread-self/cwd", "/proc/thread-self/fd/1", "/proc/thread-self/ns/uts",
+    };
+    for (size_t i = 0; i < sizeof links / sizeof *links; i++) link_itself(links[i]);
+    of_a_thread();
     int shared = 0;
     for (struct file *late = seen; late < seen + count; late++)
         for (struct file *early = seen; early < late; early++)
             if (early->number == late->number && !shared++)
                 printf("  %s and %s\n", early->path, late->path);
     printf("files that share a number: %d\n", shared);
-    pid_t child = fork();
+    fflush(stdout);
+    pid_t self = getpid(), child = fork();
+    if (child < 0) {
+        printf("fork: errno %d\n", errno);
+        return 1;
+    }
     if (!child) {
+        /* Ended by the parent, or with it. */
         prctl(PR_SET_PDEATHSIG, SIGKILL);
-        for (;;) pause();
+        while (getppid() == self) pause();
+        _exit(0);
     }
     static const char *const below[] = {"", "/stat", "/maps", "/fd", "/ns", "/task", "/net",
                                         "/net/dev", "/ns/uts"};
@@ -146,7 +243,9 @@ int main(void) {
         pair("  its own and a child's, no link followed", own, other, AT_SYMLINK_NOFOLLOW);
     }
     kill(child, SIGKILL);
-    while (wait(NULL) != child) {}
+    int how;
+    pid_t ended = waitpid(child, &how, 0);
+    if (ended != child || !WIFSIGNALED(how)) printf("the child was lost\n");
     pair("a process's stat and its thread's", "/proc/self/stat", "/proc/thread-self/stat", 0);
     pair("self and thread-self", "/proc/self", "/proc/thread-self", AT_SYMLINK_NOFOLLOW);
     pair("mounts and net", "/proc/mounts", "/proc/net", AT_SYMLINK_NOFOLLOW);

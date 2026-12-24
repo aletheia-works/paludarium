@@ -221,3 +221,83 @@ fn a_link_not_followed_has_its_own_number() {
         assert_eq!(number(&mut e, LSTAT, &format!("{link}/")), leads_to);
     }
 }
+/// `fstat` of a descriptor of a link itself is `lstat` of its path, whole.
+#[test]
+fn a_link_opened_itself_has_the_status_of_its_path() {
+    const LINK: u64 = PATH_ONLY | 0o400_000;
+    let mut e = Env::new();
+    assert_eq!(e.on(OPEN, "/tmp/m/f", [0, 0]), 3);
+    for link in [
+        "/proc/self",
+        "/proc/thread-self",
+        "/proc/net",
+        "/proc/mounts",
+        "/proc/self/fd/3",
+        "/proc/self/exe",
+        "/proc/self/cwd",
+        "/proc/self/root",
+        "/proc/self/ns/net",
+        "/proc/thread-self/cwd",
+        "/proc/thread-self/fd/3",
+        "/proc/1/task/1/ns/uts",
+    ] {
+        let whole = |e: &Env| {
+            let mut stat = vec![0; 144];
+            e.m.read(GuestAddr(OUT), &mut stat).unwrap();
+            stat
+        };
+        assert_ne!(number(&mut e, LSTAT, link), 0, "{link}");
+        let by_path = whole(&e);
+        opened(&mut e, link, LINK);
+        assert_eq!(whole(&e), by_path, "{link}");
+    }
+}
+/// The directories of a thread by each way to them: a descriptor, its `.`
+/// and the path have one number, which the first two keep once the thread
+/// has ended, and no two ways share one.
+#[test]
+fn an_ended_threads_directories_keep_their_numbers() {
+    const CLONE: u64 = 56;
+    const THREAD: u64 = 0x50f00;
+    const FSTATAT: u64 = 262;
+    let mut e = Env::new();
+    let tid = e.call(CLONE, [THREAD, 0, 0, 0, 0]);
+    let (mut other, mut thread) = e.k.take_child().unwrap();
+    let dot = |e: &mut Env, fd: u64| {
+        let path = e.put(0, ".");
+        let done = e.call(FSTATAT, [fd, path, OUT, 0, 0]);
+        (done, written(e))
+    };
+    let mut held = Vec::new();
+    for way in [
+        format!("/proc/{tid}"),
+        format!("/proc/1/task/{tid}"),
+        format!("/proc/{tid}/task/{tid}"),
+    ] {
+        for below in ["", "/ns", "/fd"] {
+            let path = format!("{way}{below}");
+            let own = number(&mut e, LSTAT, &path);
+            let fd = e.on(OPEN, &path, [0, 0]) as u64;
+            assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0, "{path}");
+            assert_eq!(written(&e), own, "{path}");
+            assert_eq!(dot(&mut e, fd), (0, own), "{path}");
+            assert_eq!(listed(&mut e, &path)[0].1, own, "{path}");
+            assert!(held.iter().all(|(_, _, seen)| *seen != own), "{path}");
+            held.push((path, fd, own));
+        }
+    }
+    other.finish_thread(&mut thread, &e.m);
+    drop(other);
+    let mut answered = 0;
+    for (path, fd, own) in held {
+        if e.call(FSTAT, [fd, OUT, 0, 0, 0]) == 0 {
+            assert_eq!(written(&e), own, "{path}");
+        }
+        let (done, inode) = dot(&mut e, fd);
+        if done == 0 {
+            assert_eq!(inode, own, "{path}: .");
+            answered += 1;
+        }
+    }
+    assert!(answered >= 3, "{answered}");
+}

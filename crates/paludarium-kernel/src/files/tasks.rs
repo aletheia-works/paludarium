@@ -1066,20 +1066,23 @@ pub(super) fn reader_root(c: &Context<'_>, opener: Vec<u8>) -> crate::proc::Read
             .unwrap_or_else(|| opener.clone())
     })
 }
-/// What a file of the task keeps of it ([`crate::proc::Held`]), with who
-/// owns its directories now.
+/// What a file of the task keeps of it ([`crate::proc::Held`]), below
+/// `/proc/<named>`, with who owns its directories now.
 pub(super) fn held(
     processes: &std::sync::Arc<crate::processes::Processes>,
     task: &Task,
+    named: u32,
 ) -> crate::proc::Held {
     let owner = |stat: FileStat| {
         let stat = task.owned(stat);
         (stat.uid, stat.gid)
     };
-    crate::proc::Held::new(processes, task.pid, task.tid).owned_by([
-        owner(crate::proc::directory_stat()),
-        owner(crate::proc::descriptors_stat()),
-    ])
+    crate::proc::Held::new(processes, task.pid, task.tid)
+        .below(processes.task_ref(named))
+        .owned_by([
+            owner(crate::proc::directory_stat()),
+            owner(crate::proc::descriptors_stat()),
+        ])
 }
 /// The `stat` of a directory of a task that is gone, `below` its process's
 /// directory ([`super::below_task`]), which `task` kept, as Linux's

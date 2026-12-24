@@ -13608,8 +13608,14 @@ fn open_path(
     }
     generated_directories_on_the_way(c, p, flags & O_CREAT == 0)?;
     if flags & (O_PATH | O_NOFOLLOW) == O_PATH | O_NOFOLLOW
-        && let Some(link) = LinkPath::of(c, p)?
+        && let Some(mut link) = LinkPath::of(c, p)?
     {
+        // The link's inode, as `lstat` of the path shows it.
+        if p.starts_with(b"/proc/")
+            && let Some((stat, ..)) = generated_stat(c, p, false)?
+        {
+            link.stat = stat;
+        }
         return Ok((Arc::new(link), p.to_vec()));
     }
     // A device on a mount without devices (`may_open_dev`), once its lookup
@@ -14033,8 +14039,11 @@ fn open_path(
                 0 => task_inode(c, p),
                 number => number,
             };
-            let directory = crate::proc::OwnDirectory::opened(flags, stat)
-                .of_task(tasks::held(c.processes, &task));
+            let directory = crate::proc::OwnDirectory::opened(flags, stat).of_task(tasks::held(
+                c.processes,
+                &task,
+                path.pid,
+            ));
             let directory = if path.entry == crate::proc::TaskEntry::Descriptors {
                 directory.counting()
             } else {
@@ -16397,7 +16406,7 @@ fn held_task(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::Held> {
     match task_path(c, path) {
         Some(path) => tasks::find(c, &path)
             .ok()
-            .map(|task| tasks::held(c.processes, &task)),
+            .map(|task| tasks::held(c.processes, &task, path.pid)),
         None => (path == own_proc(c, b"/proc/self")).then(|| {
             let own = crate::proc::TaskPath {
                 pid: c.process.pid,
@@ -16406,7 +16415,7 @@ fn held_task(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::Held> {
             };
             tasks::find(c, &own).map_or_else(
                 |_| crate::proc::Held::new(c.processes, c.process.pid, c.process.pid),
-                |task| tasks::held(c.processes, &task),
+                |task| tasks::held(c.processes, &task, own.pid),
             )
         }),
     }

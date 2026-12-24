@@ -12452,12 +12452,14 @@ pub(crate) fn open_with(
         }),
         Err(error) => Err(error),
     };
+    // Taken after a failed open too, which keeps no mount in use.
+    let reopened = REOPENED.take();
     match opened {
         Ok(((file, path), landlock)) => {
             let cloexec = flags & 0x80000 != 0;
             // An open by a descriptor's link is at the place that descriptor
             // was opened through, on the mount it keeps.
-            let (shown, keeps) = REOPENED.take().unwrap_or_else(|| {
+            let (shown, keeps) = reopened.unwrap_or_else(|| {
                 let keeps = mount_opened(c, &p, shown.as_deref(), flags).map(Arc::new);
                 (shown, keeps)
             });

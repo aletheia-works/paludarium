@@ -43302,6 +43302,14 @@ static void procm_open_on(const char *dir, const char *comm) {
     printf(" umount=%d", procm_result(umount2(dir, 0)));
     if (again >= 0) close(again);
     printf(" closed=%d\n", procm_result(umount2(dir, 0)));
+    /* An open again that fails holds nothing. */
+    mount("proc", dir, "proc", 0, NULL);
+    snprintf(path, sizeof path, "%s/self/ns/mnt", dir);
+    first = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    snprintf(path, sizeof path, "/proc/self/fd/%d", first);
+    printf("link again=%d", procm_result(open(path, O_RDONLY | O_CLOEXEC) < 0));
+    close(first);
+    printf(" umount=%d\n", procm_result(umount2(dir, 0)));
 }
 /* The device number of a mount that no descriptor of fsmount holds any more
    is free for another mount namespace, with a few tries as above. */

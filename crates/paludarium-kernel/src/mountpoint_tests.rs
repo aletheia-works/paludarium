@@ -340,3 +340,24 @@ fn a_proc_file_opened_again_keeps_its_mount() {
         assert_eq!(proc_on(&mut e), device);
     }
 }
+/// An open again that fails keeps nothing of the first descriptor's.
+#[test]
+fn a_failed_open_again_does_not_keep_the_mount() {
+    const O_DIRECT: u64 = 0o40_000;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    for (name, flags, again, error) in [
+        ("self/ns/mnt", 0o10_400_000, 0, -40),
+        ("self/ns/mnt", 0o10_400_000, 0o200_000, -20),
+        ("self/comm", 0, 0o200_000, -20),
+        ("self/comm", 0, O_DIRECT, EINVAL),
+    ] {
+        proc_on(&mut e);
+        let fd = e.on(OPEN, &format!("/tmp/d/{name}"), [flags, 0]);
+        assert!(fd >= 0, "{name}: {fd}");
+        let link = format!("/proc/self/fd/{fd}");
+        assert_eq!(e.on(OPEN, &link, [again, 0]), error, "{name} {again:o}");
+        assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), 0, "{name} {again:o}");
+    }
+}

@@ -15151,7 +15151,10 @@ pub(crate) fn addressed(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, u64, 
         Some(Followed::File(d)) => {
             let stat = d.file.stat()?;
             crate::permissions::permission(&c.process.credentials, &stat, 2)?;
-            return Ok((d.path.clone(), c.files.fs().device(&d.path), stat));
+            // Its inode's own device: a socket of sockfs has a number a
+            // socket file on the root may have too.
+            let device = descriptor_device(c, &d);
+            return Ok((d.path, device, stat));
         }
         None => (p, true),
     };

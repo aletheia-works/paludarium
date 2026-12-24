@@ -7006,6 +7006,46 @@ fn a_socket_path_goes_through_the_links_of_proc() {
     assert_eq!(f.ret(3, [bound, 0, 0, 0, 0, 0]), 0);
     assert_eq!(on(&mut f, connect, &name).1, -111);
 }
+/// The link of a socket's own descriptor leads to its inode on sockfs, which
+/// no socket is bound to (`ECONNREFUSED`), even where the number of that
+/// inode is the one a socket's file has on the root's file system.
+#[test]
+fn a_sockets_own_link_is_no_socket_file_of_the_same_number() {
+    let mut f = Fixture::new();
+    let fs = std::sync::Arc::clone(&f.kernel.files.fs());
+    let make = |name: &[u8]| {
+        fs.open(name, 0o101, 0o644).unwrap();
+        let inode = fs.metadata(name, false).unwrap().inode;
+        fs.unlink(name, false).unwrap();
+        inode
+    };
+    // A socket whose number the root's file system has yet to come to: its
+    // files are numbered one after another.
+    let (own, number) = loop {
+        let own = f.ret(41, [1, 2, 0, 0, 0, 0]);
+        assert_eq!(f.ret(5, [own, DATA + 0x200, 0, 0, 0, 0]), 0);
+        let number = f.mem.read_u64(GuestAddr(DATA + 0x208)).unwrap();
+        if number > make(b"/t") + 1 {
+            break (own, number);
+        }
+        assert_eq!(f.ret(3, [own, 0, 0, 0, 0, 0]), 0);
+        // Past the file just made, whatever other tests take meanwhile.
+        crate::files::anonymous_inode();
+    };
+    while make(b"/t") + 1 < number {}
+    let on = |f: &mut Fixture, call: u64, name: &str| {
+        let socket = f.ret(41, [1, 2, 0, 0, 0, 0]);
+        let raw = [&[1, 0], name.as_bytes(), &[0]].concat();
+        f.mem.write(GuestAddr(DATA + 0x100), &raw).unwrap();
+        f.ret(call, [socket, DATA + 0x100, raw.len() as u64, 0, 0, 0]) as i64
+    };
+    let (bind, connect) = (49, 42);
+    assert_eq!(on(&mut f, bind, "/s"), 0);
+    assert_eq!(fs.metadata(b"/s", false).unwrap().inode, number);
+    assert_eq!(on(&mut f, connect, "/s"), 0);
+    let link = format!("/proc/self/fd/{own}");
+    assert_eq!(on(&mut f, connect, &link), -111);
+}
 /// A name relative to the working directory asks nothing of the directories
 /// above it, and an absolute one starts at the process's root.
 #[test]

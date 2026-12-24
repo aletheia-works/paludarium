@@ -13485,7 +13485,12 @@ fn create_in_sticky(c: &Context<'_>, p: &[u8], flags: u32) -> Result<Option<File
     };
     // A walk that fails, the open reports.
     let named = p;
-    let Ok(p) = through_magic_links(c, p.to_vec()) else {
+    // The open has read `p` already: this is no other path of the call's, for
+    // which [`Files::jumped`] would take where that one led from it.
+    let read = c.files.jumps.borrow().len();
+    let through = through_magic_links(c, p.to_vec());
+    c.files.jumps.borrow_mut().truncate(read);
+    let Ok(p) = through else {
         return Ok(None);
     };
     if let Some(name) = queue_name(&p) {

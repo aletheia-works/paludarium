@@ -493,10 +493,21 @@ pub(crate) fn walk(
     raw: &[u8],
     follow: bool,
 ) -> Result<Found, Errno> {
+    walk_on(files, creds, dir, raw, files.jumped(raw), follow)
+}
+/// [`walk`] of `raw`, whose first `jumped` bytes, if any, are the file that
+/// a magic link on the way led to: the walk goes on from it, as from a
+/// starting directory.
+fn walk_on(
+    files: &Files,
+    creds: &Credentials,
+    dir: u64,
+    raw: &[u8],
+    jumped: Option<usize>,
+    follow: bool,
+) -> Result<Found, Errno> {
     let follow = follow || raw.last() == Some(&b'/');
-    // A magic link on the way leads to a file the walk goes on from, as from
-    // a starting directory.
-    let (start, raw) = match files.jumped(raw) {
+    let (start, raw) = match jumped {
         Some(at) => (raw[..at].to_vec(), &raw[at..]),
         None if raw.first() == Some(&b'/') => (files.root(), raw),
         None => (files.path(dir, b".".to_vec())?, raw),
@@ -788,9 +799,15 @@ pub(crate) fn open(
     // once the directory it is in is found: a link there is not followed
     // first (`open_last_lookups`).
     if flags & (O_CREAT | O_PATH) == O_CREAT && raw.last() == Some(&b'/') && last_is_name(raw) {
+        // Where the open's own walk went on from is told of the whole path.
+        let name = trimmed(raw);
+        let jumped = files
+            .jumped(raw)
+            .filter(|&at| at <= name.len())
+            .or_else(|| files.jumped(name));
         // A walk through `/dev` does not tell of `/dev/shm`, whose files are
         // the file system's.
-        let in_a_directory = walk(files, creds, dir, trimmed(raw), false)?
+        let in_a_directory = walk_on(files, creds, dir, name, jumped, false)?
             .parent
             .is_some()
             || directory_of(files, dir, raw).is_some_and(|parent| {

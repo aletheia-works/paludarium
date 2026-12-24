@@ -43217,6 +43217,13 @@ static int exec_io_case(void) {
    name their places through the mount. Runs as root, in a mount namespace
    of its own. */
 static int procm_result(long r) { return r ? errno : 0; }
+/* What an open of `path` gives, with nothing left open. */
+static int procm_open(const char *path, int flags) {
+    int fd = open(path, flags | O_CLOEXEC, 0600);
+    if (fd < 0) return errno;
+    close(fd);
+    return 0;
+}
 /* How many proc file systems mountinfo lists, and the fields of the one
    at `point` from its root on (none if there is none), into `out`. */
 static int procm_lines(const char *point, char *out, size_t size) {
@@ -43523,8 +43530,8 @@ static void procm_hidden(const char *dir, pid_t pid) {
             if (syscall(SYS_capset, &header, data)) _exit(3);
             snprintf(link, sizeof link, "%s/self/%s", procs[p], ways[w]);
             printf("hidden %s %s: name=%d", names[p], ways[w], procm_result(chdir(at)));
-            printf(" open=%d", procm_result(open(link, O_RDONLY | O_CLOEXEC) < 0));
-            printf(" path=%d", procm_result(open(link, O_PATH | O_CLOEXEC) < 0));
+            printf(" open=%d", procm_open(link, O_RDONLY));
+            printf(" path=%d", procm_open(link, O_PATH));
             printf(" chdir=%d", procm_result(chdir(link)));
             printf(" other exe=");
             snprintf(link, sizeof link, "%s/%d/exe", procs[p], pid);
@@ -43683,7 +43690,7 @@ static void procm_refused_first(const char *dir, pid_t pid) {
             for (int n = 0; n < 9; n++) {
                 snprintf(path, sizeof path, "%s%s%s", way ? dir : shut, way ? "" : "/", names[n] + way);
                 printf("first make %s %s:", way ? "open way" : "shut way", names[n]);
-                for (int i = 0; i < 5; i++) printf(" %d", procm_result(open(path, makes[i] | O_CLOEXEC, 0600) < 0));
+                for (int i = 0; i < 5; i++) printf(" %d", procm_open(path, makes[i]));
                 printf(" |");
                 for (int i = 0; i < 5; i++) printf(" %d", nsy_openat2(root, path, makes[i], 2));
                 printf(" |");
@@ -43695,6 +43702,21 @@ static void procm_refused_first(const char *dir, pid_t pid) {
         for (int n = 0; n < 5; n++) {
             printf("first plain %s:", plains[n]);
             for (int i = 0; i < 6; i++) printf(" %d", nsy_openat2(plain, plains[n], O_RDONLY, resolve[i]));
+            printf("\n");
+        }
+        /* Opens with O_CREAT from a directory that is below one the caller
+           may not search, of what is there and with a slash after a name. */
+        static const char *ended[] = {"none/", "below/", "file/", "none//", "below/.", "below/./", "none", "below/none/", "below", "file"};
+        for (int n = 0; n < 10; n++) {
+            printf("first plain make %s:", ended[n]);
+            for (int m = 0; m < 4; m++) {
+                for (int i = 0; i < 6; i++) printf(" %d", nsy_openat2(plain, ended[n], makes[m], resolve[i]));
+                printf(m < 3 ? " |" : "\n");
+            }
+            /* And by the link of that directory's descriptor. */
+            snprintf(path, sizeof path, "/proc/self/fd/%d/%s", plain, ended[n]);
+            printf("first plain link %s:", ended[n]);
+            for (int m = 0; m < 3; m++) printf(" %d", procm_open(path, makes[m]));
             printf("\n");
         }
         /* `..` out of it is left out: it is not refused yet. */

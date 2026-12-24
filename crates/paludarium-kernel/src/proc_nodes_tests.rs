@@ -1311,6 +1311,52 @@ fn a_restricted_walk_searches_every_directory_on_its_way() {
         assert!(fd >= 0, "{name}: {fd}");
     }
 }
+/// An open with `O_CREAT` from a directory below one the caller may not search
+/// tells of what is there, and of a slash after a name, as anywhere: the way to
+/// that directory is not searched.
+#[test]
+fn an_open_that_may_make_a_file_goes_on_below_a_shut_directory() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/shut", [0o700, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/shut/in", [0o755, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/shut/in/below", [0o755, 0]), 0);
+    assert!(e.on(OPEN, "/tmp/shut/in/file", [0o100, 0o644]) >= 0);
+    let dir = e.on(OPEN, "/tmp/shut/in", [0o200_000, 0]) as u64;
+    become_user(&mut e, 1000);
+    let mut wrong = Vec::new();
+    for (name, open) in [
+        ("none/", [-21, -21]),
+        ("below/", [-21, -21]),
+        ("file/", [-21, -21]),
+        ("none//", [-21, -21]),
+        ("below/none/", [-21, -21]),
+        ("below/.", [-21, -17]),
+        ("below/./", [-21, -17]),
+        ("below", [-21, -17]),
+        ("file", [0, -17]),
+        ("none", [EACCES, EACCES]),
+    ] {
+        for (flags, there) in [0o100u64, 0o300].into_iter().zip(open) {
+            for resolve in [0u64, 1, 2, 4, 8, 16] {
+                for (i, word) in [flags, 0, resolve].into_iter().enumerate() {
+                    let at = GuestAddr(OUT + i as u64 * 8);
+                    e.m.write(at, &word.to_le_bytes()).unwrap();
+                }
+                let path = e.put(0, name);
+                let got = e.call(437, [dir, path, OUT, 24, 0]);
+                if got.min(0) != there {
+                    wrong.push(format!("{name} {flags:o} {resolve}: {got}"));
+                }
+            }
+            let link = format!("/proc/self/fd/{dir}/{name}");
+            let got = e.on(OPEN, &link, [flags, 0o600]);
+            if got.min(0) != there {
+                wrong.push(format!("{link} {flags:o}: {got}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
 /// A slash after `.` or `..` is after no name: the directory there is
 /// `EEXIST` with `O_CREAT | O_EXCL`, where one after a name is `EISDIR`.
 #[test]

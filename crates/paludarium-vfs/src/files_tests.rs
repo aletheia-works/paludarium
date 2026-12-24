@@ -111,6 +111,23 @@ fn path_trailing_slash() {
     assert_eq!(fs.metadata(b"/a/", true), Err(Errno::ENOTDIR));
 }
 #[test]
+fn link_trailing_slash() {
+    let fs = MemFs::new();
+    fs.open(b"/a", 66, 0o600).unwrap();
+    fs.mkdir(b"/d", 0o700).unwrap();
+    fs.symlink(b"a/", b"/s").unwrap();
+    fs.symlink(b"none/", b"/t").unwrap();
+    fs.symlink(b"d/", b"/u").unwrap();
+    assert_eq!(fs.metadata(b"/s", true), Err(Errno::ENOTDIR));
+    assert_eq!(fs.open(b"/s", 0, 0).err(), Some(Errno::ENOTDIR));
+    // O_CREAT | O_RDWR
+    for link in [&b"/s"[..], b"/t"] {
+        assert_eq!(fs.open(link, 0o102, 0o600).err(), Some(Errno::EISDIR));
+    }
+    assert_eq!(fs.metadata(b"/none", false), Err(Errno::ENOENT));
+    assert!(fs.metadata(b"/u", true).is_ok());
+}
+#[test]
 fn path_name_limit() {
     let fs = MemFs::new();
     let mut p = b"/".to_vec();

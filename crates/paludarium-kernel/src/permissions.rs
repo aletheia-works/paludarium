@@ -477,6 +477,9 @@ pub(crate) fn may_follow_links(
 pub(crate) struct Found {
     pub(crate) parent: Option<FileStat>,
     pub(crate) file: Option<FileStat>,
+    /// The last name was a link whose text ends in a slash, which only a
+    /// directory takes.
+    link_slash: bool,
 }
 
 /// Linux's path walk (`link_path_walk`) of `raw` from `dir` (`AT_FDCWD` or
@@ -540,6 +543,7 @@ fn walk_on(
     let mut parts = components(&start);
     let mut pending: Vec<Vec<u8>> = components(raw).into_iter().rev().collect();
     let mut links = 0;
+    let mut link_slash = false;
     while let Some(part) = pending.pop() {
         let here = join(&parts);
         // A walk that starts in `/dev` or a mount there (the working directory
@@ -639,6 +643,7 @@ fn walk_on(
                     return Ok(Found {
                         parent: last.then_some(directory),
                         file: None,
+                        link_slash,
                     });
                 }
             }
@@ -651,6 +656,7 @@ fn walk_on(
             if links > 40 || target.is_empty() {
                 return Ok(Found::default());
             }
+            link_slash |= last && target.last() == Some(&b'/');
             parts.pop();
             if target.first() == Some(&b'/') {
                 parts.clone_from(&root);
@@ -662,6 +668,7 @@ fn walk_on(
             return Ok(Found {
                 parent: Some(directory),
                 file: Some(stat),
+                link_slash,
             });
         }
     }
@@ -670,6 +677,7 @@ fn walk_on(
     Ok(Found {
         parent: None,
         file: files.fs().metadata(&join(&parts), false).ok(),
+        link_slash,
     })
 }
 
@@ -787,6 +795,25 @@ pub(crate) fn search(
     raw: &[u8],
     follow: bool,
 ) -> Result<Found, Errno> {
+    let found = searched(files, creds, dir, raw, follow)?;
+    // A slash after the last name, or its link's own, asks for a directory
+    // before the call looks at the file's permission.
+    if follow
+        && (found.link_slash || raw.last() == Some(&b'/'))
+        && found.file.is_some_and(|file| file.mode & TYPE != DIRECTORY)
+    {
+        return Err(Errno::ENOTDIR);
+    }
+    Ok(found)
+}
+/// [`search`], leaving to an open what a slash after the last name asks.
+fn searched(
+    files: &Files,
+    creds: &Credentials,
+    dir: u64,
+    raw: &[u8],
+    follow: bool,
+) -> Result<Found, Errno> {
     if unchecked(creds) && !attributes::any_flagged(files) {
         return Ok(Found::default());
     }
@@ -810,6 +837,7 @@ pub(crate) fn open(
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
     const O_TRUNC: u32 = 0o1000;
+    const O_DIRECTORY: u32 = 0o200000;
     const O_NOFOLLOW: u32 = 0o400000;
     const O_PATH: u32 = 0o10000000;
     let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
@@ -840,7 +868,18 @@ pub(crate) fn open(
         }
     }
     may_follow_links(files, creds, dir, raw, follow)?;
-    let found = search(files, creds, dir, raw, follow)?;
+    let found = searched(files, creds, dir, raw, follow)?;
+    if found.link_slash && flags & (O_CREAT | O_PATH) == O_CREAT {
+        return Err(Errno::EISDIR);
+    }
+    // What must be a directory is asked before the permission of the file.
+    if (found.link_slash || raw.last() == Some(&b'/') || flags & O_DIRECTORY != 0)
+        && found
+            .file
+            .is_some_and(|file| !matches!(file.mode & TYPE, DIRECTORY | SYMLINK))
+    {
+        return Err(Errno::ENOTDIR);
+    }
     open_writable(files, dir, raw, flags, follow)?;
     // A device on a mount without devices (`may_open_dev`), whoever opens
     // it, before its permission. One of the kernel's own is refused where

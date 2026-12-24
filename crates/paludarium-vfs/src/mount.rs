@@ -212,6 +212,9 @@ impl MountedFs {
         let mut queue = Pending::new(p);
         let mut current = b"/".to_vec();
         let mut links = 0;
+        // A last link whose text ends in a slash asks for a directory, as the
+        // path's own does, and is `EISDIR` to an open that may make the file.
+        let mut link_slash = false;
         while let Some(part) = queue.pop_front() {
             if self.raw_metadata(&current)?.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
@@ -234,6 +237,9 @@ impl MountedFs {
             let s = match self.raw_metadata(&next) {
                 Ok(s) => s,
                 Err(e) if e == Errno::ENOENT && queue.is_empty() && missing => {
+                    if link_slash {
+                        return Err(Errno::EISDIR);
+                    }
                     return Ok((next, false));
                 }
                 Err(e) => return Err(e),
@@ -253,6 +259,7 @@ impl MountedFs {
                     }
                     current.clone_from(&self.root);
                 }
+                link_slash |= queue.is_empty() && target.last() == Some(&b'/');
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
                     queue.push_front(component.to_vec())
                 }
@@ -260,8 +267,14 @@ impl MountedFs {
                 current = next
             }
         }
-        if p.last() == Some(&b'/') && self.raw_metadata(&current)?.mode & 0o170000 != 0o040000 {
-            return Err(Errno::ENOTDIR);
+        if (link_slash || p.last() == Some(&b'/'))
+            && self.raw_metadata(&current)?.mode & 0o170000 != 0o040000
+        {
+            return Err(if link_slash && missing {
+                Errno::EISDIR
+            } else {
+                Errno::ENOTDIR
+            });
         }
         Ok((current, true))
     }
@@ -700,6 +713,24 @@ mod mount_tests {
                 .map(|e| e.name)
                 .collect();
         assert_eq!(listed, host);
+    }
+    #[test]
+    fn mount_link_trailing_slash() {
+        let x = Fixture::new();
+        let fs = &x.fs;
+        fs.open(b"/mnt/a", 66, 0o600).unwrap();
+        fs.mkdir(b"/mnt/d", 0o700).unwrap();
+        fs.symlink(b"a/", b"/mnt/s").unwrap();
+        fs.symlink(b"none/", b"/mnt/t").unwrap();
+        fs.symlink(b"d/", b"/mnt/u").unwrap();
+        assert_eq!(fs.metadata(b"/mnt/s", true), Err(Errno::ENOTDIR));
+        assert_eq!(fs.open(b"/mnt/s", 0, 0).err(), Some(Errno::ENOTDIR));
+        // O_CREAT | O_RDWR
+        for link in [&b"/mnt/s"[..], b"/mnt/t"] {
+            assert_eq!(fs.open(link, 0o102, 0o600).err(), Some(Errno::EISDIR));
+        }
+        assert_eq!(fs.metadata(b"/mnt/none", false), Err(Errno::ENOENT));
+        assert!(fs.metadata(b"/mnt/u", true).is_ok());
     }
     #[test]
     fn mount_link_unlink() {

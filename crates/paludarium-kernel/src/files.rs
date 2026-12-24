@@ -5566,6 +5566,10 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         let (old, _) = lookup_linked(c, old_dir, old_raw.clone(), follow)?;
         match followed(c, &old, follow)? {
             Some(target) => target,
+            // A slash or a dot after a file, its link's own too.
+            None if follow && c.files.fs().metadata(&old, true).err() == Some(Errno::ENOTDIR) => {
+                return Err(Errno::ENOTDIR);
+            }
             // A dangling symbolic link leads nowhere (ENOENT).
             None if follow => Followed::Path {
                 path: looked_up_at(c.files, &old).ok_or_else(|| {
@@ -14429,6 +14433,8 @@ fn resolve_scoped(
     // Whether a mount may show the kernel's files outside `/proc` and `/dev`:
     // most have none, and then no name there needs to be asked for them.
     let elsewhere = c.files.namespaced().shows_generated();
+    // A last link whose text ends in a slash asks for a directory too.
+    let mut link_slash = false;
     // What the file system gave for the last name, for the next one's search.
     let mut found = None;
     let mut named = false;
@@ -14641,6 +14647,7 @@ fn resolve_scoped(
         };
         parts.pop();
         named = false;
+        link_slash |= last && target.last() == Some(&b'/');
         if target.first() == Some(&b'/') {
             if resolve & RESOLVE_BENEATH != 0 {
                 return Err(EXDEV);
@@ -14666,7 +14673,7 @@ fn resolve_scoped(
     let mut p = join(&parts);
     let view = view.filter(|_| in_proc(&p));
     InProc::see(&view);
-    if crate::permissions::slash_after_name(raw) {
+    if link_slash || crate::permissions::slash_after_name(raw) {
         p.push(b'/');
     }
     Ok((p, view, named))

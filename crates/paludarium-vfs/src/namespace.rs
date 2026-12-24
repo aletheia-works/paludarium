@@ -2145,6 +2145,9 @@ impl NamespacedFs {
         let own_root = respelled.then(|| self.root_loc(entries).path);
         let own_root = own_root.as_ref().unwrap_or(&self.root);
         let mut links = 0;
+        // A last link whose text ends in a slash asks for a directory, as the
+        // path's own does, and is `EISDIR` to an open that may make the file.
+        let mut link_slash = false;
         while let Some(part) = queue.pop_front() {
             if self.lstat(entries, &current)?.mode & S_IFMT != S_IFDIR {
                 return Err(Errno::ENOTDIR);
@@ -2200,6 +2203,9 @@ impl NamespacedFs {
                     continue;
                 }
                 Err(e) if e == Errno::ENOENT && queue.is_empty() && missing => {
+                    if link_slash {
+                        return Err(Errno::EISDIR);
+                    }
                     noted.missing = true;
                     return Ok(next);
                 }
@@ -2227,6 +2233,7 @@ impl NamespacedFs {
                     }
                     current = self.root_loc(entries);
                 }
+                link_slash |= queue.is_empty() && target.last() == Some(&b'/');
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
                     queue.push_front(component.to_vec());
                 }
@@ -2238,8 +2245,12 @@ impl NamespacedFs {
                 };
             }
         }
-        if trailing && self.lstat(entries, &current)?.mode & S_IFMT != S_IFDIR {
-            return Err(Errno::ENOTDIR);
+        if (trailing || link_slash) && self.lstat(entries, &current)?.mode & S_IFMT != S_IFDIR {
+            return Err(if link_slash && missing {
+                Errno::EISDIR
+            } else {
+                Errno::ENOTDIR
+            });
         }
         Ok(current)
     }

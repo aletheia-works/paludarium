@@ -44551,9 +44551,8 @@ static void procm_restricted(const char *dir) {
 /* Every end of a path after every kind of name in the directory `place`,
    opened to read, to empty and to make it, with no RESOLVE_* flag and with
    each: what the open gives, `*` where it made the file and `!` where it
-   emptied one. Left out, as limitations.md says: a last link whose text ends
-   in a slash and leads to no directory, and (`-`) without a flag a `.` or `..`
-   after what is no directory in a mounted proc file system. */
+   emptied one. Left out (`-`), as limitations.md says: without a flag a `.` or
+   `..` after what is no directory in a mounted proc file system. */
 static void walk_table(const char *label, const char *place, int generated, int mounted) {
     static const char *const made[] = {"absent", "file", "dir", "to-absent", "to-file", "to-dir",
                                        "to-absent-slash", "to-file-slash", "to-dir-slash"};
@@ -44575,7 +44574,6 @@ static void walk_table(const char *label, const char *place, int generated, int 
     }
     for (int n = 0; n < (generated ? 5 : 9); n++) {
         for (int e = 0; e < 8; e++) {
-            if (!generated && !e && (n == 6 || n == 7)) continue;
             int left_out = mounted && strchr(ends[e], '.') && n != 2 && n != 4;
             snprintf(path, sizeof path, "%s%s", generated ? kernels[n] : made[n], ends[e]);
             printf("table %s %s:", label, path);
@@ -44614,6 +44612,120 @@ static void walk_table(const char *label, const char *place, int generated, int 
     }
     if (chdir("/")) return;
 }
+/* The calls that follow a last link, on links whose text ends in a slash, in
+   the working directory: what each gives, `!` where it cut `file` short and
+   `*` where it made `absent`. An ordinary user's opens are after the bar. */
+static void slash_link_row(const char *label, const char *link, const char *text, int file) {
+    static char *const none[] = {NULL};
+    static const int opens[] = {O_RDONLY, O_PATH, O_CREAT, O_CREAT | O_EXCL, O_WRONLY | O_TRUNC,
+                                O_WRONLY | O_CREAT | O_TRUNC, O_PATH | O_NOFOLLOW, O_RDONLY | O_DIRECTORY};
+    struct sockaddr_un at = {.sun_family = AF_UNIX};
+    struct stat st;
+    struct statfs fs;
+    char value[8];
+    snprintf(at.sun_path, sizeof at.sun_path, "%s", link);
+    printf("slash link %s %s:", label, text);
+    fflush(stdout);
+    for (int call = 0; call < 27; call++) {
+        if (ftruncate(file, 3) || fchmod(file, 0600)) return;
+        int fd = -1;
+        int got = 0;
+        if (call < 8) {
+            got = fd = open(link, opens[call] | O_CLOEXEC, 0600);
+        } else if (call == 8) {
+            got = stat(link, &st);
+        } else if (call == 9) {
+            got = access(link, F_OK);
+        } else if (call == 10) {
+            got = access(link, W_OK);
+        } else if (call == 11) {
+            got = truncate(link, 1);
+        } else if (call == 12) {
+            got = chmod(link, 0700);
+        } else if (call == 13) {
+            got = chown(link, 0, 0);
+        } else if (call == 14) {
+            got = utimensat(AT_FDCWD, link, NULL, 0);
+        } else if (call == 15) {
+            got = statfs(link, &fs);
+        } else if (call == 16) {
+            got = getxattr(link, "user.none", value, sizeof value);
+        } else if (call == 17) {
+            got = removexattr(link, "user.none");
+        } else if (call == 18) {
+            got = execve(link, none, none);
+        } else if (call == 19) {
+            got = linkat(AT_FDCWD, link, AT_FDCWD, "linked", AT_SYMLINK_FOLLOW);
+            int failed = errno;
+            unlink("linked");
+            errno = failed;
+        } else if (call == 20) {
+            fd = inotify_init1(IN_CLOEXEC);
+            got = inotify_add_watch(fd, link, IN_OPEN);
+        } else if (call == 21) {
+            fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            got = connect(fd, (struct sockaddr *)&at, sizeof at);
+        } else if (call == 22) {
+            fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            got = bind(fd, (struct sockaddr *)&at, sizeof at);
+        } else if (call == 23) {
+            got = mkdir(link, 0700);
+        } else if (call == 24) {
+            got = mount(link, "dir", NULL, MS_BIND, NULL);
+            if (!got) umount2("dir", MNT_DETACH);
+        } else if (call == 25) {
+            got = fd = open(link, O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+        } else {
+            int here = open(".", O_PATH | O_CLOEXEC);
+            got = chdir(link);
+            int failed = errno;
+            if (fchdir(here)) return;
+            close(here);
+            errno = failed;
+        }
+        printf(" %d", got < 0 ? errno : 0);
+        if (fd >= 0) close(fd);
+        if (!unlink("absent")) printf("*");
+        if (!fstat(file, &st) && st.st_size != 3) printf("!");
+    }
+    printf(" |");
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+        if (syscall(SYS_setresuid, 2000, 2000, 2000)) _exit(1);
+        for (int o = 0; o < 8; o++) {
+            int fd = open(link, opens[o] | O_CLOEXEC, 0600);
+            printf(" %d", fd < 0 ? errno : 0);
+        }
+        printf(" %d", access(link, R_OK) ? errno : 0);
+        printf(" %d", truncate(link, 1) ? errno : 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+    printf("\n");
+}
+static void slash_links(const char *label, const char *place) {
+    static const char *const text[] = {"absent/", "file/", "dir/", "file//", "to-file/", "to-dir/", "slashed",
+                                       "dir/absent/", "file/x/", "dir/.", "file/.", "absent/..", "file"};
+    if (chdir(place)) return;
+    int file = open("file", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (file < 0 || mkdir("dir", 0700) || chmod(".", 0755)) return;
+    if (symlink("file", "to-file") || symlink("dir", "to-dir") || symlink("file/", "slashed")) return;
+    for (int t = 0; t < 13; t++) {
+        if (symlink(text[t], "link")) return;
+        slash_link_row(label, "link", text[t], file);
+        unlink("link");
+    }
+    slash_link_row(label, "file/", "(none)", file);
+    close(file);
+    unlink("file");
+    unlink("to-file");
+    unlink("to-dir");
+    unlink("slashed");
+    rmdir("dir");
+    if (chdir("/")) return;
+}
 static void walk_tables(const char *mounted) {
     static char places[][40] = {"/tmp/walk-table-XXXXXX", "/dev/shm/walk-table-XXXXXX", "/tmp/walk-tmpfs-XXXXXX"};
     static const char *const labels[] = {"tmp", "shm", "tmpfs"};
@@ -44621,6 +44733,7 @@ static void walk_tables(const char *mounted) {
         if (!mkdtemp(places[i])) return;
         if (i == 2) printf("table tmpfs=%d\n", procm_result(mount("tmpfs", places[i], "tmpfs", 0, NULL)));
         walk_table(labels[i], places[i], 0, 0);
+        slash_links(labels[i], places[i]);
         if (i == 2) umount2(places[i], 0);
         rmdir(places[i]);
     }

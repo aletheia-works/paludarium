@@ -2273,10 +2273,6 @@ still follow 7.0 and are moving to master
   And a name or a slash after a `cwd` or descriptor link in `/proc` that
   leads into such a file system (`/proc/self/fd/N/uptime`) goes on in the
   kernel's own `/proc`.
-- **A symbolic link whose text ends in a slash**: an open that follows one as
-  the last name of its path reaches a file it leads to, and one with
-  `O_CREAT` makes or opens that file. Linux gives `ENOTDIR`, and `EISDIR` for
-  `O_CREAT`. This is being implemented.
 - **A mount on a file in a process's `net`**: nothing is mounted there
   (`ENOENT`), as in Linux master (eeecea75ece2), where Linux 7.0 without that
   fix mounts on it and loses the mount at the next lookup. A unit test checks

@@ -2126,15 +2126,14 @@ fn the_end_of_a_path_makes_and_empties_only_what_it_names() {
                     let ways = [0, 1, 2, 4, 8, 16].map(|resolve| (resolve, ""));
                     let whole = [0, 2, 4].map(|resolve| (resolve, place));
                     for (resolve, from) in ways.into_iter().chain(whole) {
-                        // Three differences that limitations.md names: a link
-                        // whose text ends in a slash, and in a mounted proc
-                        // file system `.` and `..` after no directory, and by
-                        // a whole path a link that none may be followed at.
-                        if link_slash && end.is_empty() && kind != Directory
-                            || place == "/tmp/p"
-                                && (resolve == 0 || !from.is_empty())
-                                && end.contains('.')
-                                && kind != Directory
+                        // Two differences that limitations.md names, in a
+                        // mounted proc file system: `.` and `..` after no
+                        // directory, and by a whole path a link that none may
+                        // be followed at.
+                        if place == "/tmp/p"
+                            && (resolve == 0 || !from.is_empty())
+                            && end.contains('.')
+                            && kind != Directory
                             || place == "/tmp/p" && !from.is_empty() && link && resolve == 4
                         {
                             continue;
@@ -2203,6 +2202,45 @@ fn the_end_of_a_path_makes_and_empties_only_what_it_names() {
         }
     }
     assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
+/// The calls that follow a last link ask for a directory where its text ends
+/// in a slash, before they look at the permission of the file it leads to.
+#[test]
+fn a_link_that_ends_in_a_slash_leads_only_to_a_directory() {
+    const ACCESS: u64 = 21;
+    const TRUNCATE: u64 = 76;
+    const LINKAT: u64 = 265;
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    const HERE: u64 = -100i64 as u64;
+    const O_DIRECTORY: u64 = 0o200_000;
+    let mut e = Env::new();
+    assert_eq!(e.on(CHMOD, "/tmp/m/f", [0o600, 0]), 0);
+    assert_eq!(e.on(TRUNCATE, "/tmp/m/f", [3, 0]), 0);
+    let links = ["f/", "f//", "f/.", "f", "none/"];
+    for (n, text) in links.iter().enumerate() {
+        assert_eq!(e.two(SYMLINK, text, &format!("/tmp/m/to{n}")), 0);
+    }
+    for (n, result) in [-20, -20, -20, 0, -2].into_iter().enumerate() {
+        let link = format!("/tmp/m/to{n}");
+        let (old, new) = (e.put(4, &link), e.put(5, "/tmp/m/linked"));
+        let linked = e.call(LINKAT, [HERE, old, HERE, new, AT_SYMLINK_FOLLOW]);
+        assert_eq!(linked, result, "{}", links[n]);
+        assert_eq!(e.on(4, &link, [OUT, 0]), result, "{}", links[n]);
+        assert_eq!(e.on(ACCESS, &link, [2, 0]), result, "{}", links[n]);
+    }
+    become_user(&mut e, 7);
+    for (n, result) in [-20, -20, -20, EACCES, -2].into_iter().enumerate() {
+        let link = format!("/tmp/m/to{n}");
+        assert_eq!(e.on(TRUNCATE, &link, [1, 0]), result, "{}", links[n]);
+        assert_eq!(e.on(OPEN, &link, [0, 0]), result, "{}", links[n]);
+        assert_eq!(e.on(ACCESS, &link, [4, 0]), result, "{}", links[n]);
+        let directory = if result == EACCES { -20 } else { result };
+        let opened = e.on(OPEN, &link, [O_DIRECTORY, 0]);
+        assert_eq!(opened, directory, "{}", links[n]);
+    }
+    assert_eq!(e.on(TRUNCATE, "/tmp/m/f/", [1, 0]), -20);
+    assert_eq!(e.on(OPEN, "/tmp/m/f/", [0, 0]), -20);
+    assert_eq!(e.on(OPEN, "/tmp/m/f/", [0o1001, 0]), -20);
 }
 /// A file that is opened as a directory is refused before the open empties
 /// it: with `O_DIRECTORY`, or a slash or a dot after its name or its link.

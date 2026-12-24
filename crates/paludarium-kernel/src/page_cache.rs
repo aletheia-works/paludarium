@@ -2049,6 +2049,11 @@ impl CoherentFile {
             }
             _access = Some(self.caches.write_access(key)?);
         }
+        // Nobody is asked, and no lease broken, for an open the host cannot
+        // make: the caller goes by the path instead, which does both.
+        if !self.inner.reopens() {
+            return Err(Errno(6)); // ENXIO
+        }
         // Emptied once fanotify's groups let the open through, as by path.
         if key.is_some()
             && flags & O_TRUNC != 0

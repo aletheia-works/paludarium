@@ -727,6 +727,9 @@ impl FileHandle for NativeFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn reopens(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
     /// On a Linux host, the same host file opened again through the host's
     /// own `/proc/self/fd`, which reaches it with no path that names it.
     /// Other hosts have none (`ENXIO`).

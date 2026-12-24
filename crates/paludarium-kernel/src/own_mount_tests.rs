@@ -658,7 +658,7 @@ fn an_open_by_a_descriptors_link_does_all_that_one_by_path_does() {
     const ENODATA: i64 = -61;
     const OUT: u64 = 0x60_6000;
     const MODIFY: u32 = 2;
-    const FLAGS: [u64; 9] = [
+    const FLAGS: [u64; 10] = [
         0,
         1,
         2,
@@ -668,27 +668,33 @@ fn an_open_by_a_descriptors_link_does_all_that_one_by_path_does() {
         2 | CREAT | TRUNC,
         DIRECTORY,
         O_PATH,
+        O_PATH | DIRECTORY,
     ];
     for (kind, expected) in [
-        (0o106755, [0, 0, 0, 0, 0, 0, 0, ENOTDIR, 0]),
+        (0o106755, [0, 0, 0, 0, 0, 0, 0, ENOTDIR, 0, ENOTDIR]),
         (
             0o040755,
-            [0, EISDIR, EISDIR, EISDIR, EISDIR, EISDIR, EISDIR, 0, 0],
+            [0, EISDIR, EISDIR, EISDIR, EISDIR, EISDIR, EISDIR, 0, 0, 0],
         ),
-        (0o010644, [0, ENXIO, 0, 0, 0, ENXIO, 0, ENOTDIR, 0]),
+        (0o010644, [0, ENXIO, 0, 0, 0, ENXIO, 0, ENOTDIR, 0, ENOTDIR]),
         (
             0o140644,
-            [ENXIO, ENXIO, ENXIO, ENXIO, ENXIO, ENXIO, ENXIO, ENOTDIR, 0],
+            [
+                ENXIO, ENXIO, ENXIO, ENXIO, ENXIO, ENXIO, ENXIO, ENOTDIR, 0, ENOTDIR,
+            ],
         ),
     ] {
         for way in ["path", "there", "covered", "hidden", "detached", "removed"] {
-            // The pipe of a FIFO is not opened there (being implemented, in
-            // docs/guide/limitations.md).
-            if kind == 0o010644 && matches!(way, "hidden" | "detached" | "removed") {
-                continue;
-            }
             for (flags, expected) in FLAGS.into_iter().zip(expected) {
                 let label = format!("{kind:o} {way} {flags:o}");
+                // The pipe of a FIFO is not opened there (being implemented,
+                // in docs/guide/limitations.md).
+                if kind == 0o010644
+                    && matches!(way, "hidden" | "detached" | "removed")
+                    && flags & (O_PATH | DIRECTORY) == 0
+                {
+                    continue;
+                }
                 let mut e = made();
                 if kind == 0o040755 {
                     assert_eq!(e.on(MKDIR, "/tmp/a/f", [0o755, 0]), 0);
@@ -784,4 +790,67 @@ fn an_open_by_link_with_o_trunc_waits_for_the_write_in_progress() {
     assert!(e.on(OPEN, &format!("/proc/self/fd/{fd}"), [0o1001, 0]) >= 0);
     assert!(done.load(SeqCst));
     writer.join().unwrap();
+}
+/// The groups that a file's open asks hear of it once, also where the host
+/// opens no file again and the open by a descriptor's link goes by the path.
+#[test]
+fn an_open_by_link_asks_for_permission_once_on_every_host() {
+    const TRUNC: u64 = 0o1000;
+    const OUT: u64 = 0x60_6000;
+    for flags in [0, 1, TRUNC, 1 | TRUNC] {
+        for leased in [false, true] {
+            let what = format!("{flags:o} {leased}");
+            let (mut e, _folder) = start_up(&format!("asked-{flags}-{leased}"));
+            // SIGIO, of the lease's break.
+            e.t.state.signal_mask |= 1 << (29 - 1);
+            let fd = opened(&mut e, "/data/f", 0);
+            // Another mount of the file system shows the file there.
+            let at = e.put(0, "/data");
+            assert_eq!(e.call(MOUNT, [at, at, 0, MS_BIND, 0]), 0, "{what}");
+            // FAN_CLASS_CONTENT | FAN_NONBLOCK, and FAN_OPEN_PERM.
+            let fan = e.call(300, [0x6, 0, 0, 0, 0]) as u64;
+            let at = e.put(0, "/data/f");
+            let here = (-100i64) as u64;
+            assert_eq!(e.call(301, [fan, 1, 0x1_0000, here, at]), 0, "{what}");
+            if leased {
+                // F_SETLEASE, F_RDLCK; an open that does not wait for it.
+                assert_eq!(e.call(72, [fd, 1024, 0, 0, 0]), 0, "{what}");
+            }
+            let path = e.put(0, &format!("/proc/self/fd/{fd}"));
+            assert!(e.call(57, [0; 5]) > 0);
+            let (mut k, mut t) = e.k.take_child().unwrap();
+            let m = k.take_spawn_memory().unwrap();
+            let opener = std::thread::spawn(move || {
+                use paludarium_cpu::reg;
+                k.enter_thread(t.tid);
+                t.cpu.gpr[reg::RAX] = OPEN;
+                t.cpu.gpr[reg::RDI] = path;
+                t.cpu.gpr[reg::RSI] = flags | O_NONBLOCK;
+                let rip = t.cpu.rip;
+                k.handle(&mut t, &m, paludarium_types::ExitReason::Syscall { rip });
+                t.cpu.gpr[reg::RAX] as i64
+            });
+            let mut asked = 0;
+            loop {
+                let done = opener.is_finished();
+                if e.call(0, [fan, OUT, 24, 0, 0]) == 24 {
+                    asked += 1;
+                    let file = e.m.read_u64(GuestAddr(OUT + 16)).unwrap() & 0xffff_ffff;
+                    // FAN_ALLOW.
+                    e.m.write_u64(GuestAddr(OUT), file | 1 << 32).unwrap();
+                    assert_eq!(e.call(1, [fan, OUT, 8, 0, 0]), 8, "{what}");
+                    assert_eq!(e.call(CLOSE, [file, 0, 0, 0, 0]), 0, "{what}");
+                } else if done {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let got = opener.join().unwrap();
+            // EWOULDBLOCK while the lease is being broken, by an open to write
+            // alone: emptying the file does not break it.
+            let breaks = leased && flags & 3 != 0;
+            assert_eq!(got.min(0), if breaks { -11 } else { 0 }, "{what}");
+            assert_eq!(asked, 1, "{what}");
+        }
+    }
 }

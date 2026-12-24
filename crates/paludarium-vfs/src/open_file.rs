@@ -22,8 +22,8 @@ impl FileHandle for MemFile {
         let mut n = lock(&self.node);
         // The kernel does not open the pipe of a FIFO held by `O_PATH` alone
         // (as being implemented in docs/guide/limitations.md): it gets a
-        // handle of the node.
-        if n.mode & 0o170000 != 0o010000 {
+        // handle of the node, once it is known to be no directory.
+        if n.mode & 0o170000 != 0o010000 || flags & 65536 != 0 {
             n.opened(flags)?;
         }
         drop(n);

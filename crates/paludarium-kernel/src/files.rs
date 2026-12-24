@@ -12531,7 +12531,17 @@ pub(crate) fn open_with(
     // An open that may make the file, by a symbolic link into `/proc` or
     // `/dev`: the rest of the open takes the path the walk reached.
     let (reached, missing) = if resolve == 0 && flags & 0o100 != 0 && shown.is_none() {
-        creating_through_link(c, dir, &raw, &p, flags & O_NOFOLLOW == 0 && !excl)?
+        match creating_through_link(c, dir, &raw, &p, flags & O_NOFOLLOW == 0 && !excl) {
+            Ok(found) => found,
+            Err(error) => {
+                // With no descriptor free, that is told before the walk is.
+                if reserve {
+                    let fd = c.files.reserve(c.group.nofile())?;
+                    c.files.unreserve(fd);
+                }
+                return Err(error);
+            }
+        }
     } else {
         (None, false)
     };
@@ -12705,18 +12715,21 @@ fn creating_through_link(
     {
         return Ok((None, !there && !slash));
     }
-    let Some(mut reached) = through_generated_links(c, name, follow)? else {
+    let reached = through_generated_links(c, name, follow);
+    if matches!(reached, Ok(None)) {
         return Ok((None, false));
-    };
+    }
     // The way there is searched and its links are checked as the caller
-    // wrote them; the rest of the open sees only where it ended.
+    // wrote them, before what is wrong past the link; the rest of the open
+    // sees only where it ended.
     let credentials = &c.process.credentials;
     crate::permissions::may_follow_links(c.files, credentials, dir, raw, follow)?;
     crate::permissions::search(c.files, credentials, dir, raw, follow)?;
-    if slash {
-        reached.push(b'/');
+    let mut reached = reached?;
+    if slash && let Some(path) = &mut reached {
+        path.push(b'/');
     }
-    Ok((Some(reached), false))
+    Ok((reached, false))
 }
 /// An open of an empty path with `O_EMPTYPATH`: of the file the descriptor
 /// `dir` holds itself, or of the working directory, as since Linux's

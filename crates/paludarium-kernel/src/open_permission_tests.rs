@@ -244,3 +244,48 @@ fn a_new_file_far_up_a_link_of_a_mounted_proc_is_above_its_target() {
     assert!(e.open("/tmp/new", RDONLY) >= 0);
     assert_eq!(e.open("/new", RDONLY), -2);
 }
+/// What is wrong past a link into `/proc` is told after the search of the
+/// directories before the link and the check of the link itself, and after
+/// there is no descriptor free.
+#[test]
+fn a_link_with_a_wrong_end_is_refused_for_its_own_way_first() {
+    const CREAT: u64 = 0o100;
+    const SETRLIMIT: u64 = 160;
+    const EMFILE: i64 = -24;
+    const ENOENT: i64 = -2;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/closed", [0o700, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/sticky", [0, 0]), 0);
+    assert_eq!(e.on(CHMOD, "/tmp/sticky", [0o1777, 0]), 0);
+    assert_eq!(e.on(CHOWN, "/tmp/sticky", [7, 7]), 0);
+    let ends = [
+        ("/proc/self/comm/../x", ENOTDIR),
+        ("/proc/none/../x", ENOENT),
+        ("/proc/self/none", ENOENT),
+    ];
+    for (n, (to, _)) in ends.into_iter().enumerate() {
+        for dir in ["closed", "sticky"] {
+            assert_eq!(e.two(SYMLINK, to, &format!("/tmp/{dir}/{n}")), 0);
+        }
+    }
+    let protect = |e: &Env, on| {
+        let protected = &e.k.processes.sysctls.protected_symlinks;
+        protected.store(on, std::sync::atomic::Ordering::Relaxed);
+    };
+    for (n, (to, error)) in ends.into_iter().enumerate() {
+        let (closed, sticky) = (format!("/tmp/closed/{n}"), format!("/tmp/sticky/{n}"));
+        protect(&e, 0);
+        assert_eq!(e.open(&closed, RDWR | CREAT), error, "{to}");
+        assert_eq!(as_user(&mut e, &closed, RDWR | CREAT), EACCES, "{to}");
+        assert_eq!(as_user(&mut e, &sticky, RDWR | CREAT), error, "{to}");
+        protect(&e, 1);
+        assert_eq!(as_user(&mut e, &sticky, RDWR | CREAT), EACCES, "{to}");
+    }
+    let none = e.put(3, &"\0".repeat(16));
+    assert_eq!(e.call(SETRLIMIT, [7, none, 0, 0, 0]), 0);
+    for (n, (to, _)) in ends.into_iter().enumerate() {
+        let closed = format!("/tmp/closed/{n}");
+        assert_eq!(e.open(&closed, RDWR | CREAT), EMFILE, "{to}");
+        assert_eq!(as_user(&mut e, &closed, RDWR | CREAT), EMFILE, "{to}");
+    }
+}

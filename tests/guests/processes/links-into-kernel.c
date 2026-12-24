@@ -10,6 +10,10 @@
 #include <sys/mount.h>
 /* Users and processes. */
 #include <unistd.h>
+/* setrlimit */
+#include <sys/resource.h>
+/* A child that is a user. */
+#include <sys/wait.h>
 /* Output and directories. */
 #include <stdio.h>
 /* mkdir and chmod */
@@ -62,6 +66,45 @@ static void remounts(const char *path) {
     printf(" %d\n", error(umount2(path, MNT_EXPIRE | MNT_FORCE)));
 }
 
+/* Links in a directory for root alone whose ends are wrong: what is told
+   first, to root, to a user, and with no descriptor free. */
+static const char *const ends[] = {"/proc/self/comm/../x", "/proc/none/../x", "/proc/self/none",
+                                   "/proc/uptime"};
+static void wrong_ends(const char *who) {
+    printf("  %s:", who);
+    for (size_t i = 0; i < sizeof ends / sizeof *ends; i++) {
+        char at[16];
+        snprintf(at, sizeof at, "closed/%zu", i);
+        int fd = open(at, O_RDWR | O_CREAT, 0600);
+        printf(" %d", error(fd));
+        if (fd >= 0) close(fd);
+    }
+    printf("\n");
+}
+static int order(const char *directory) {
+    if (chmod(directory, 0755) || mkdir("closed", 0700)) return 6;
+    for (size_t i = 0; i < sizeof ends / sizeof *ends; i++) {
+        char at[16];
+        snprintf(at, sizeof at, "closed/%zu", i);
+        if (symlink(ends[i], at)) return 7;
+    }
+    wrong_ends("root");
+    fflush(stdout);
+    int status = 1;
+    pid_t child = fork();
+    if (child == 0) {
+        if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(8);
+        wrong_ends("user");
+        struct rlimit none = {0, 0};
+        if (setrlimit(RLIMIT_NOFILE, &none)) _exit(9);
+        wrong_ends("user without descriptors");
+        fflush(stdout);
+        _exit(0);
+    }
+    if (child < 0 || waitpid(child, &status, 0) != child) return 10;
+    return status ? 11 : 0;
+}
+
 int main(void) {
     static const char *const mounts[] = {"/dev/pts", "/dev", "/proc"};
     char directory[] = "/tmp/links-XXXXXX";
@@ -94,5 +137,8 @@ int main(void) {
     opens("fixed/new");
     umount("fixed");
     close(file);
-    return 0;
+    printf("wrong ends\n");
+    int failed = order(directory);
+    printf("the end\n");
+    return failed;
 }

@@ -862,3 +862,29 @@ fn an_open_by_link_asks_for_permission_once_on_every_host() {
         }
     }
 }
+/// The link of a descriptor from before the process had a mount namespace of
+/// its own leads to no mount there, though another one is on that place now:
+/// it is neither unmounted nor bound, nor takes a mount.
+#[test]
+fn a_link_from_another_namespace_names_no_mount_of_this_one() {
+    const EINVAL: i64 = -22;
+    let mut e = made();
+    let tmpfs = |e: &mut Env| {
+        let (at, kind) = (e.put(0, "/tmp/b"), e.put(1, "tmpfs"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    };
+    tmpfs(&mut e);
+    let fd = opened(&mut e, "/tmp/b", O_PATH);
+    assert_eq!(e.call(UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0);
+    tmpfs(&mut e);
+    let link = format!("/proc/self/fd/{fd}");
+    assert_eq!(e.on(UMOUNT2, &link, [MNT_DETACH, 0]), EINVAL);
+    for (from, to) in [(&link[..], "/tmp/a"), ("/tmp/a", &link[..])] {
+        let (from, to) = (e.put(0, from), e.put(1, to));
+        assert_eq!(e.call(MOUNT, [from, to, 0, MS_BIND, 0]), EINVAL);
+    }
+    // The one mount there is the last.
+    assert_eq!(e.on(UMOUNT2, "/tmp/b", [0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/b", [0, 0]), EINVAL);
+}

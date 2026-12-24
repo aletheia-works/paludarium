@@ -15384,6 +15384,21 @@ fn enter_own(d: &Descriptor) {
 fn descriptor_followed(files: &Files, d: Descriptor) -> Result<Followed, Errno> {
     descriptor_named(files, d).map(|(target, _)| target)
 }
+/// [`descriptor_followed`] for a call that changes mounts: the path that
+/// names the file, also where another mount shows a file with its inode
+/// number there by now, as such a call goes by the place and the mount
+/// namespace a descriptor was opened in. None for a file no path names.
+fn descriptor_place(files: &Files, d: Descriptor) -> Result<Option<Vec<u8>>, Errno> {
+    let d = match descriptor_followed(files, d)? {
+        Followed::Path { path, .. } => return Ok(Some(path)),
+        Followed::File(d) => d,
+    };
+    let any = d.file.as_any();
+    if d.path.is_empty() || any.is_some_and(|v| v.is::<crate::memfd::Memfd>()) {
+        return Ok(None);
+    }
+    Ok(current_path(files, &d, d.file.stat()?.inode))
+}
 /// [`descriptor_followed`], and the mount that the path which still names the
 /// file is on now.
 fn descriptor_named(

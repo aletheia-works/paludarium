@@ -481,9 +481,9 @@ impl Walk<'_, '_> {
         let namespace = d.mount_namespace.unwrap_or(self.own);
         let path = match d.shown.clone() {
             Some(shown) => shown,
-            None => match super::descriptor_followed(self.c.files, d)? {
-                super::Followed::Path { path, .. } => path,
-                super::Followed::File(_) => return Ok(Link::Unnamed),
+            None => match super::descriptor_place(self.c.files, d)? {
+                Some(path) => path,
+                None => return Ok(Link::Unnamed),
             },
         };
         self.jumped = true;

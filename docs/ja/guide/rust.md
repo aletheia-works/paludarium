@@ -49,7 +49,7 @@ fn main() -> Result<(), paludarium::Error> {
   効き、2 つのうち小さいほうが上限です。`with_open_files(n)` は、Linux の `fs.nr_open` と同じように
   `RLIMIT_NOFILE` の天井を `n` にするので、それ以上ファイルを開くと `EMFILE` になります。
   `with_memory(n)` は、cgroup の `memory.max` と同じように、ゲストが使えるメモリを
-  `n` バイトまでにします。超える書き込みや `AF_UNIX` の送信をしたプロセスは、OOM killer と同じように
+  `n` バイトまでにします。超える書き込みや `AF_UNIX`・UDP の送信をしたプロセスは、OOM killer と同じように
   `SIGKILL` で終わり、収まらない `execve` は `ENOMEM` で失敗します（何を
   数えるかはフィールドのドキュメントにあります）。これらはフィールドの `tasks`、
   `open_files`、`memory` を設定し、`None` は上限を加えません。

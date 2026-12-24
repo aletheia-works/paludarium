@@ -2,7 +2,8 @@
 //! (`limits.memory`), as a cgroup counts them on Linux
 //! (`GFP_KERNEL_ACCOUNT` for `AF_UNIX`): the bytes a socket holds count
 //! from when they are queued until they are read or dropped, with what
-//! Linux's buffers take besides. `AF_UNIX` sockets count so far.
+//! Linux's buffers take besides. The buffers of TCP and `AF_NETLINK` do not
+//! count yet.
 //!
 //! A send that does not fit ends its process with `SIGKILL`, as a page that
 //! does not fit does, and Linux's OOM killer.
@@ -30,12 +31,38 @@ impl SocketMemory {
     }
 }
 
-/// Bytes a queue holds, which count against the limit until they go with it;
-/// none without a limit.
+/// Bytes a queue holds, which count against the limit until they go with it.
+/// A copy, as a peek takes, counts nothing; nor does one without a limit.
 #[derive(Default)]
 pub(crate) struct HeldBytes {
     memory: Option<Arc<SocketMemory>>,
     bytes: usize,
+}
+impl HeldBytes {
+    /// Counts `bytes` from now on, of the more it did.
+    pub(crate) fn shrink(&mut self, bytes: usize) {
+        if let Some(memory) = &self.memory
+            && bytes < self.bytes
+        {
+            memory.meter.give((self.bytes - bytes) as u64);
+            self.bytes = bytes;
+        }
+    }
+    /// Counts its bytes no more, and gives what counts as many again, where
+    /// they fit by then.
+    pub(crate) fn let_go(self) -> impl FnOnce() -> Option<Self> {
+        let (memory, bytes) = (self.memory.clone(), self.bytes);
+        drop(self);
+        move || match memory {
+            Some(memory) => memory.hold(bytes),
+            None => Some(Self::default()),
+        }
+    }
+}
+impl Clone for HeldBytes {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 impl std::fmt::Debug for HeldBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -53,11 +80,15 @@ impl Drop for HeldBytes {
 thread_local! {
     /// The call this thread runs sent what did not fit.
     static OVER: Cell<bool> = const { Cell::new(false) };
+    /// What this thread does now is no send of the running process.
+    static NOBODYS: Cell<bool> = const { Cell::new(false) };
 }
 /// The running process sent what did not fit: it ends before it runs again
 /// ([`take_over`]). `ENOMEM`, for the call to give up with.
 pub(crate) fn over() -> Errno {
-    OVER.set(true);
+    if !NOBODYS.get() {
+        OVER.set(true);
+    }
     Errno::ENOMEM
 }
 /// Whether the call this thread ran sent what did not fit.
@@ -68,4 +99,16 @@ pub(crate) fn take_over() -> bool {
 /// for nothing more.
 pub(crate) fn is_over() -> bool {
     OVER.get()
+}
+/// Runs `f`, which sends for no running process: what a timer sends, or a
+/// neighbour that answers lets go.
+pub(crate) fn for_nobody<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NOBODYS.set(self.0);
+        }
+    }
+    let _restore = Restore(NOBODYS.replace(true));
+    f()
 }

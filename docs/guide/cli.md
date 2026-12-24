@@ -66,9 +66,9 @@ paludarium [--env KEY=VALUE]... [--mount HOST:GUEST]... [--no-jit] [--jit[=N]] [
   `ENOMEM` when the new program's stack does not fit, or when it runs from
   a descriptor a file larger than the limit, which it reads whole. A
   program that does not fit at all is not started. The bytes waiting in
-  `AF_UNIX` sockets count too, and a send that does not fit ends its process
-  the same way. File contents and the buffers of pipes and of other sockets
-  are not counted.
+  `AF_UNIX`, UDP and `AF_MCTP` sockets count too, and a send that does not fit
+  ends its process the same way (for `AF_MCTP` it fails with `ENOMEM`). File
+  contents and the buffers of pipes and of other sockets are not counted.
 - Without these options only the guest's own limits hold, which its root can
   raise, and memory has none.
 - `--allow-net HOST[:PORT]` (or `--allow-net=HOST[:PORT]`) lets the guest

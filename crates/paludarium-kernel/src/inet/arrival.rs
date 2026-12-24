@@ -725,19 +725,22 @@ impl Stamper for Stamping {
         frame.extend(data);
         let end = segment.start + u64::from(segment.len);
         let page = self.hold((segment.start, end));
+        let mut kept = false;
         for &kind in kinds {
-            let bytes = frame.clone();
-            self.queue
-                .push(self.made(kind, key, (bytes, page.clone()), device));
+            let made = self.made(kind, key, (frame.clone(), page.clone()), device);
+            kept |= self.queue.push(made);
         }
-        (self.report)();
+        if kept {
+            (self.report)();
+        }
         payload
     }
     fn acked(&self, payload: &[u8], key: u64) {
         let page = self.hold((key, key + 1));
-        self.queue
-            .push(self.made(SCM_TSTAMP_ACK, key, (payload.to_vec(), page), 0));
-        (self.report)();
+        let made = self.made(SCM_TSTAMP_ACK, key, (payload.to_vec(), page), 0);
+        if self.queue.push(made) {
+            (self.report)();
+        }
     }
 }
 

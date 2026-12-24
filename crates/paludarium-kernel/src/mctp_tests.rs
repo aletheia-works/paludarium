@@ -906,3 +906,41 @@ fn a_send_by_hardware_address_needs_no_endpoint_id() {
     expected.extend(["ext: send=-16", "unowned: send=5", "routed: send=-113"]);
     check(&e.lines, &expected);
 }
+
+/// A message the memory limit has no room for is `ENOMEM`, as at a full
+/// receive buffer, and ends nobody.
+#[test]
+fn a_message_that_does_not_fit_the_memory_limit_is_enomem() {
+    let mut e = Env::new();
+    assert_eq!(e.call(UNSHARE, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
+    let ctl = e.call(SOCKET, [16, SOCK_RAW, 0, 0, 0, 0]);
+    e.address(BIND, ctl, &[16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 12);
+    e.mctp_address(ctl, 8);
+    let to = e.call(SOCKET, [AF_MCTP, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0, 0]);
+    assert_eq!(e.address(BIND, to, &mctp_name(0, 8, 1, 0), 12), 0);
+    let from = e.call(SOCKET, [AF_MCTP, SOCK_DGRAM, 0, 0, 0, 0]);
+    let meter = Arc::new(paludarium_mmu::MemoryMeter::new(4096));
+    e.k.count_sockets(Arc::clone(&meter));
+    let send = |e: &mut Env| {
+        e.put(SENT, b"four");
+        e.put(NAME, &mctp_name(0, 8, 1, 8));
+        e.call(SENDTO, [from as u64, SENT, 4, 0, NAME, 12])
+    };
+    let mut sent = 0;
+    while send(&mut e) == 4 {
+        sent += 1;
+        assert!(sent < 100);
+    }
+    assert!(sent > 0);
+    let held = meter.used();
+    assert!(held > 0);
+    assert_eq!(send(&mut e), -12);
+    assert_eq!(meter.used(), held);
+    assert_eq!(e.k.checkpoint(&mut e.t, &e.m), Next::Resume);
+    // Read, they make room again.
+    for _ in 0..sent {
+        assert_eq!(e.call(READ, [to as u64, RECEIVED, 10, 0, 0, 0]), 4);
+    }
+    assert_eq!(meter.used(), 0);
+    assert_eq!(send(&mut e), 4);
+}

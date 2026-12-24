@@ -122,7 +122,7 @@ impl Deadlines {
         due.sort_unstable_by_key(|&(at, id, _)| (at, id));
         for (_, _, one) in due {
             if let Some(one) = one.upgrade() {
-                one.run();
+                crate::socket_memory::for_nobody(|| one.run());
             }
         }
     }

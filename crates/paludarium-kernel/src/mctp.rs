@@ -15,6 +15,7 @@ use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
 use crate::inet::Network;
 use crate::inet::Target;
 use crate::skb::{SHARED_INFO, truesize};
+use crate::socket_memory::HeldBytes;
 use crate::sockets::Timeout;
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
@@ -180,6 +181,8 @@ struct Message {
     tag: u8,
     ifindex: i32,
     size: usize,
+    /// What it takes of the memory limit while it waits.
+    held: HeldBytes,
 }
 
 /// `hash_32`, with `MCTP_BINDS_BITS` (7) of it: `mctp_bind_hash`.
@@ -274,6 +277,7 @@ impl Table {
                     tag,
                     ifindex: packet.ifindex,
                     size: packet.size,
+                    held: HeldBytes::default(),
                 });
                 // A reassembly pending there is dropped.
                 if let Some(at) = key {
@@ -347,6 +351,7 @@ impl Table {
                     tag,
                     ifindex: packet.ifindex,
                     size: r.size,
+                    held: HeldBytes::default(),
                 }),
                 None => Err(Errno::ENOENT),
             };
@@ -500,12 +505,14 @@ impl MctpSocket {
         self.flags.load(Ordering::SeqCst) & NONBLOCK != 0
     }
     /// Queues `message`, as `sock_queue_rcv_skb`: `ENOMEM` once what is
-    /// queued takes the receive buffer.
-    fn queue(&self, message: Message) -> Result<(), Errno> {
+    /// queued takes the receive buffer, and where it does not fit the memory
+    /// limit, though Linux counts an `AF_MCTP` socket's bytes in none.
+    fn queue(&self, mut message: Message) -> Result<(), Errno> {
         let mut s = self.lock();
         if s.held >= usize::try_from(s.receive_buffer).unwrap_or(0) {
             return Err(Errno::ENOMEM);
         }
+        message.held = self.hub.hold(message.size).ok_or(Errno::ENOMEM)?;
         s.held += message.size;
         s.queue.push_back(message);
         s.arrivals += 1;
@@ -774,6 +781,7 @@ impl MctpSocket {
         if !peek {
             let size = first.size;
             s.queue.pop_front();
+            paludarium_host::net::fit(&mut s.queue);
             s.held -= size;
         }
         Ok((n, length, name))
@@ -1391,6 +1399,7 @@ mod tests {
             tag: 8,
             ifindex: 0,
             size: truesize(LL_RESERVED + HEADER + 1),
+            held: HeldBytes::default(),
         };
         for _ in 0..3 {
             assert_eq!(socket.queue(message()), Ok(()));

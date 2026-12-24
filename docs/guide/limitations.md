@@ -2996,10 +2996,19 @@ still follow 7.0 and are moving to master
 - **Memory limit**: a write beyond the limit ends the process that made it,
   where Linux's OOM killer picks the process using the most memory. With it
   end the processes that share its memory (`CLONE_VM`), as measured in Linux
-  7.4. The same goes for an `AF_UNIX` send that does not fit: in Linux 7.4,
-  with one process holding pages asleep and another filling `AF_UNIX` sockets
-  in a cgroup, both were ended; in which order was not measured. What other
-  sockets hold is not counted yet; this is being implemented.
+  7.4. The same goes for an `AF_UNIX` or UDP send that does not fit: in Linux
+  7.4, with one process holding pages asleep and another filling `AF_UNIX`
+  sockets in a cgroup, both were ended; in which order was not measured. The
+  bytes `AF_MCTP` sockets hold count here, though Linux does not count them:
+  at the limit a send fails with `ENOMEM`, as at a full receive buffer, and no
+  process is ended. What TCP and `AF_NETLINK` sockets hold is not counted yet,
+  nor what a UDP socket gathers with `UDP_CORK` or `MSG_MORE`; this is being
+  implemented.
+- **An `execve` that closes a socket with `SO_LINGER`**: while the close waits
+  for what the socket still has to send, for at most the time `SO_LINGER`
+  gives, the memory of the program before goes on counting against the memory
+  limit here. When Linux gives it back was not measured; this is being
+  implemented.
 - **The native JIT**: only Linux on x86-64 hosts has it, where it is on
   unless `--no-jit` turns it off; the other native builds use the
   interpreter. It compiles only the instructions with a simple form at the
@@ -3025,8 +3034,9 @@ still follow 7.0 and are moving to master
   raise (`/proc/sys/kernel/threads-max`, `/proc/sys/fs/nr_open`). An embedder
   that runs an untrusted program has to set them, or it could use up the
   host's memory. The memory limit counts the guest's pages and the
-  bytes waiting in its `AF_UNIX` sockets, not file contents, the buffers of
-  pipes and of other sockets or the emulator's own memory
+  bytes waiting in its `AF_UNIX`, UDP and `AF_MCTP` sockets, not file
+  contents, the buffers of pipes and of other sockets or the emulator's own
+  memory
   ([command line](./cli), [Rust](./rust),
   [JavaScript](./javascript#run-options)).
 - Automated Safari tests on CI sometimes fail to start a session: safaridriver

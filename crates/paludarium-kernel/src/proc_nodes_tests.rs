@@ -672,46 +672,6 @@ fn a_chdir_by_a_cwd_link_keeps_the_place() {
     }
     assert!(got.iter().all(|row| row.1 == 0 && row.2), "{got:?}");
 }
-/// The working directory opened by its link, with a slash after it too.
-#[test]
-fn a_cwd_link_opens_the_working_directory() {
-    const O_PATH: u64 = 0o10_000_000;
-    let mut wrong = Vec::new();
-    for at in ["/tmp", "/proc", "/proc/sysvipc", "/tmp/p", "/tmp/p/sysvipc"] {
-        for link in [
-            "/proc/self/cwd",
-            "/proc/self/cwd/",
-            "/proc/self/cwd/.",
-            "/tmp/q/self/cwd",
-            "/tmp/q/self/cwd/",
-            "/tmp/q/self/cwd/.",
-        ] {
-            for flags in [0, 0o200_000, O_PATH, O_PATH | 0o100, O_PATH | 0o400_000] {
-                let mut e = Env::new();
-                mounted(&mut e, "/tmp/p");
-                mounted(&mut e, "/tmp/q");
-                assert_eq!(e.on(80, at, [0, 0]), 0);
-                let fd = e.on(OPEN, link, [flags, 0o644]);
-                // The link itself, without a slash after it.
-                if flags & 0o400_000 != 0 && link.ends_with("cwd") {
-                    continue;
-                }
-                let name = name_of(&mut e, Some(&format!("/proc/self/fd/{fd}")));
-                if fd < 0 || name != at {
-                    wrong.push((at, link, format!("{flags:o}"), fd, name));
-                }
-                if at == "/tmp/p" && fd >= 0 {
-                    assert_eq!(e.on(80, "/", [0, 0]), 0);
-                    let busy = e.on(166, "/tmp/p", [0, 0]);
-                    if busy != -16 {
-                        wrong.push((at, link, format!("{flags:o}"), busy, "umount".into()));
-                    }
-                }
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-}
 /// The names below a proc mount that is on no directory (`fsmount`).
 #[test]
 fn a_detached_proc_mount_has_its_names() {
@@ -744,25 +704,6 @@ fn a_detached_proc_mount_has_its_names() {
     got.push(("msg", e.on(OPEN, "msg", [0, 0]).min(0), 0));
     assert!(got.iter().all(|row| row.1 == 0 && row.2 == 0), "{got:#?}");
 }
-/// An open with `O_CREAT` that ends in `.` at the root of a mounted proc
-/// file system finds a directory there.
-#[test]
-fn a_proc_root_by_its_dot_is_no_file_to_make() {
-    let mut e = Env::new();
-    mounted(&mut e, "/tmp/p");
-    assert_eq!(e.on(80, "/tmp/p", [0, 0]), 0);
-    for path in [
-        "/tmp/p/.",
-        "/tmp/p/./",
-        "/tmp/p/sysvipc/..",
-        "/proc/self/cwd/.",
-        "/proc/.",
-    ] {
-        let made = e.on(OPEN, path, [0o100, 0o644]);
-        let only = e.on(OPEN, path, [0o300, 0o644]);
-        assert_eq!((made, only), (-21, -17), "{path}");
-    }
-}
 /// `chroot` and `chdir` follow no link the kernel makes on a `nosymfollow`
 /// mount of a proc file system.
 #[test]
@@ -792,7 +733,7 @@ fn identity(e: &Env) -> [u8; 16] {
     bytes
 }
 /// A `cwd` link in a mounted proc file system, to a directory of the
-/// kernel's own `/proc`: opened and entered, it is that one.
+/// kernel's own `/proc`: entered, it is that one.
 #[test]
 fn a_cwd_link_of_a_mounted_proc_leads_to_the_kernels_own() {
     let mut wrong = Vec::new();
@@ -810,14 +751,11 @@ fn a_cwd_link_of_a_mounted_proc_leads_to_the_kernels_own() {
             assert_eq!(e.on(80, at, [0, 0]), 0);
             assert_eq!(e.on(4, at, [OUT, 0]), 0);
             let own = identity(&e);
-            let fd = e.on(OPEN, link, [0, 0]);
-            let opened = e.call(FSTAT, [fd as u64, OUT, 0, 0, 0]);
-            let same = identity(&e) == own;
             let done = e.on(80, link, [0, 0]);
             let name = name_of(&mut e, None);
             let stat = e.on(4, ".", [OUT, 0]);
-            if (opened, same, done, stat) != (0, true, 0, 0) || name != at || identity(&e) != own {
-                wrong.push((at, link, fd, same, done, name));
+            if (done, stat) != (0, 0) || name != at || identity(&e) != own {
+                wrong.push((at, link, done, name));
             }
         }
     }
@@ -865,71 +803,6 @@ fn a_directory_of_a_process_the_caller_may_not_read_is_refused() {
         .map(|path| (path, EACCES, EACCES, EACCES))
         .collect();
     assert_eq!(got, wanted);
-}
-/// A slash after a link to a regular file asks for a directory.
-#[test]
-fn a_slash_after_a_link_to_a_file_is_refused() {
-    let mut got = Vec::new();
-    for proc in ["/proc", "/tmp/p"] {
-        for link in [
-            "self/exe/",
-            "self/exe/.",
-            "version/",
-            "self/comm/",
-            "self/exe/..",
-        ] {
-            // A `..` after a file of a mounted one is taken as written yet.
-            if proc == "/tmp/p" && link.ends_with("..") {
-                continue;
-            }
-            for flags in [0, 0o10_000_000, 0o10_400_000, 0o400_000] {
-                let mut e = Env::new();
-                mounted(&mut e, "/tmp/p");
-                e.k.set_executable(b"/tmp/exe");
-                assert!(e.on(OPEN, "/tmp/exe", [0o102, 0o755]) >= 0);
-                let fd = e.on(OPEN, &format!("{proc}/{link}"), [flags, 0]);
-                if fd != -20 {
-                    got.push((proc, link, format!("{flags:o}"), fd));
-                }
-            }
-        }
-    }
-    assert!(got.is_empty(), "{got:?}");
-}
-/// The way to the root of a proc file system by `..` is walked before an
-/// open with `O_CREAT` is told of it.
-#[test]
-fn the_way_to_a_proc_root_is_walked() {
-    let mut e = Env::new();
-    let mut wrong = Vec::new();
-    for proc in ["/proc"] {
-        for (rest, error) in [("version/..", -20), ("version/.", -20), ("none/..", -2)] {
-            for flags in [0, 0o100, 0o300] {
-                let path = format!("{proc}/{rest}");
-                let got = e.on(OPEN, &path, [flags, 0o644]);
-                if got != error {
-                    wrong.push((path, format!("{flags:o}"), got, error));
-                }
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:?}");
-}
-/// `O_PATH | O_NOFOLLOW` holds the link itself.
-#[test]
-fn a_cwd_link_not_followed_is_itself() {
-    for (link, name) in [
-        ("/proc/self/cwd", "/proc/1/cwd"),
-        ("/proc/self/root", "/proc/1/root"),
-        ("/tmp/p/self/cwd", "/tmp/p/1/cwd"),
-    ] {
-        let mut e = Env::new();
-        mounted(&mut e, "/tmp/p");
-        assert_eq!(e.on(80, "/tmp/p", [0, 0]), 0);
-        let fd = e.on(OPEN, link, [0o10_400_000, 0]);
-        assert!(fd >= 0, "{link}: {fd}");
-        assert_eq!(name_of(&mut e, Some(&format!("/proc/self/fd/{fd}"))), name);
-    }
 }
 /// A symbolic link on a `nosymfollow` mount is not followed into `/proc`.
 #[test]
@@ -1011,61 +884,14 @@ fn a_link_into_a_hidden_process_is_refused() {
         "/tmp/h/self/cwd",
         "/tmp/h/self/cwd/",
     ] {
-        for (n, rest) in [
-            (80, [0, 0]),
-            (161, [0, 0]),
-            (OPEN, [0, 0]),
-            (OPEN, [0o200_000, 0]),
-        ] {
-            let done = e.on(n, path, rest);
+        for n in [80, 161] {
+            let done = e.on(n, path, [0, 0]);
             if done != EPERM {
                 got.push((path, n, done));
             }
         }
     }
     assert!(got.is_empty(), "{got:?}");
-}
-/// `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_IN_ROOT` and
-/// `RESOLVE_NO_XDEV` find a magic link of a mounted proc file system as they
-/// find one of `/proc`.
-#[test]
-fn a_restricted_walk_finds_the_magic_links_of_a_mounted_proc() {
-    let mut e = Env::new();
-    mounted(&mut e, "/tmp/p");
-    e.k.set_executable(b"/tmp/exe");
-    assert!(e.on(OPEN, "/tmp/exe", [0o102, 0o755]) >= 0);
-    let fd = e.on(OPEN, "/tmp", [0, 0]);
-    let mut wrong = Vec::new();
-    for link in ["cwd", "root", "exe", &format!("fd/{fd}")] {
-        for after in ["", "/", "/.", "/tmp"] {
-            for flags in [0, 0o10_000_000, 0o10_400_000, 0o400_000] {
-                for resolve in [1, 2, 4, 16] {
-                    let mut seen =
-                        |proc| e.openat2(&format!("{proc}/1/{link}{after}"), flags, resolve);
-                    let (own, other) = (seen("/proc"), seen("/tmp/p"));
-                    // A walk to the mount itself crosses into it.
-                    if resolve != 1 && own != other {
-                        wrong.push(format!("{link}{after} {flags:o} {resolve}: {own} {other}"));
-                    }
-                }
-            }
-        }
-    }
-    // A slash or a dot after a file, which the walk takes off its name.
-    for path in [
-        "/proc/1/comm/",
-        "/proc/1/comm/.",
-        "/tmp/p/1/comm/",
-        "/tmp/p/1/comm/.",
-    ] {
-        for resolve in [2, 4, 16] {
-            let got = e.openat2(path, 0, resolve);
-            if got != -20 {
-                wrong.push(format!("{path} {resolve}: {got}"));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 /// `chdir` and `chroot` go where a link of a process leads, however the
 /// path comes to the link: by another proc file system, a bind mount,

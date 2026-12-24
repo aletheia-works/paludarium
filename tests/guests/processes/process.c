@@ -43339,41 +43339,18 @@ static const char *procm_below(const char *dir, const char *name) {
     return strncmp(name, "/tmp/", 5) ? name : "(elsewhere)";
 }
 /* The working directory in a proc file system, reached by the links to it in
-   the kernel's own /proc and in another one: opened, entered, and as the
+   the kernel's own /proc and in another one: entered, and as the
    root, whose files are those of the file system it is in. */
 static void procm_cwd_links(const char *dir) {
     static const char *below[] = {"", "/sysvipc"};
     static const char *ways[] = {"cwd", "cwd/", "cwd/."};
-    static const int flags[] = {O_RDONLY, O_RDONLY | O_DIRECTORY, O_PATH, O_PATH | O_CREAT, O_PATH | O_NOFOLLOW,
-                                O_RDWR, O_RDONLY | O_CREAT};
-    char other[] = "/tmp/proc-mount-other-XXXXXX", at[300], link[300], held[64], name[400];
+    char other[] = "/tmp/proc-mount-other-XXXXXX", at[300], link[300], name[400];
     if (!mkdtemp(other)) return;
     mount("proc", other, "proc", 0, NULL);
     for (int b = 0; b < 2; b++) {
         snprintf(at, sizeof at, "%s%s", dir, below[b]);
         for (int w = 0; w < 6; w++) {
             snprintf(link, sizeof link, "%s/self/%s", w < 3 ? "/proc" : other, ways[w % 3]);
-            for (int f = 0; f < 7; f++) {
-                /* The link itself is another matter. */
-                if (flags[f] == (O_PATH | O_NOFOLLOW) && w % 3 == 0) continue;
-                mount("proc", dir, "proc", 0, NULL);
-                int in = chdir(at);
-                errno = 0;
-                int fd = open(link, flags[f] | O_CLOEXEC, 0644);
-                printf("%s %s%d %d: chdir=%d open=%d", below[b], ways[w % 3], w / 3, f, in, fd < 0 ? errno : 0);
-                if (fd >= 0) {
-                    snprintf(held, sizeof held, "/proc/self/fd/%d", fd);
-                    ssize_t n = readlink(held, name, sizeof name - 1);
-                    name[n > 0 ? n : 0] = 0;
-                    printf(" name=%s", procm_below(dir, name));
-                    if (chdir("/")) return;
-                    printf(" busy=%d", procm_result(umount2(dir, 0)));
-                    close(fd);
-                }
-                printf("\n");
-                if (chdir("/")) return;
-                umount2(dir, 0);
-            }
             mount("proc", dir, "proc", 0, NULL);
             int in = chdir(at);
             int done = procm_result(chdir(link));
@@ -43416,16 +43393,6 @@ static int procm_is(const char *path, const struct stat *st) {
     struct stat now;
     return !stat(path, &now) && now.st_dev == st->st_dev && now.st_ino == st->st_ino;
 }
-/* An open of `path`, and whether it is the file `st` describes. */
-static void procm_opened(const char *path, int flags, const struct stat *st) {
-    int fd = open(path, flags | O_CLOEXEC, 0644);
-    printf(" open=%d", fd < 0 ? errno : 0);
-    if (fd < 0) return;
-    struct stat now = {0};
-    fstat(fd, &now);
-    printf(" same=%d", now.st_dev == st->st_dev && now.st_ino == st->st_ino);
-    close(fd);
-}
 /* `cwd` in the directory of `pid` in a proc file system that hides it
    (hidepid=noaccess), for a caller that may not read `pid` but may chroot. */
 static void procm_hidden(const char *dir, pid_t pid) {
@@ -43457,8 +43424,6 @@ static void procm_hidden(const char *dir, pid_t pid) {
             if (syscall(SYS_capset, &header, data)) _exit(3);
             snprintf(link, sizeof link, "%s/self/%s", procs[p], ways[w]);
             printf("hidden %s %s: name=%d", names[p], ways[w], procm_result(chdir(at)));
-            printf(" open=%d", procm_result(open(link, O_RDONLY | O_CLOEXEC) < 0));
-            printf(" path=%d", procm_result(open(link, O_PATH | O_CLOEXEC) < 0));
             printf(" chdir=%d", procm_result(chdir(link)));
             printf(" other exe=");
             snprintf(link, sizeof link, "%s/%d/exe", procs[p], pid);
@@ -43579,38 +43544,13 @@ static void procm_ways(const char *dir) {
     }
     printf("ways: left=%d\n", procm_result(rmdir(base)));
 }
-/* Opens by magic links that `openat2` is told not to follow. */
-static void procm_restricted(const char *dir) {
-    static const char *links[] = {"cwd", "root", "exe", "fd/0", "comm"}, *after[] = {"", "/", "/."};
-    static const int flags[] = {O_RDONLY, O_PATH, O_PATH | O_NOFOLLOW, O_NOFOLLOW};
-    static const unsigned long long resolve[] = {1, 2, 4, 16};
-    char path[300];
-    if (chdir("/tmp")) return;
-    int root = open("/", O_PATH | O_CLOEXEC);
-    for (int p = 0; p < 2; p++) {
-        for (int l = 0; l < 5; l++) {
-            for (int a = 0; a < 3; a++) {
-                printf("restricted %s %s%s:", p ? "dir" : "proc", links[l], after[a]);
-                for (int r = 0; r < 4; r++) {
-                    for (int f = 0; f < 4; f++) {
-                        snprintf(path, sizeof path, "%s/%d/%s%s", p ? dir : "/proc", (int)getpid(), links[l], after[a]);
-                        printf(" %d", nsy_openat2(root, path, flags[f], resolve[r]));
-                    }
-                    printf(r < 3 ? " |" : "\n");
-                }
-            }
-        }
-    }
-    close(root);
-    if (chdir("/")) return;
-}
 /* Links of processes where they are easy to get wrong: from one proc file
-   system into another, of a process the caller may not read, and with a slash
-   after a file. Left out, as limitations.md says: a `stat` through a link into
-   another file system, a working directory another mount covers, and in a
-   mounted one names after a link and a `.` or `..` after a file. */
+   system into another, and of a process the caller may not read. Left out, as
+   limitations.md says: a `stat` or an open through a link into another file
+   system, a working directory another mount covers, and in a mounted one names
+   after a link. */
 static void procm_link_edges(const char *dir) {
-    char other[] = "/tmp/proc-mount-edge-XXXXXX", link[300], held[64], name[400];
+    char other[] = "/tmp/proc-mount-edge-XXXXXX", link[300];
     struct stat st = {0};
     if (!mkdtemp(other)) return;
     mount("proc", dir, "proc", 0, NULL);
@@ -43629,7 +43569,6 @@ static void procm_link_edges(const char *dir) {
                     if (chdir(at)) return;
                     stat(".", &st);
                     printf("%s%s by %s%d:", names[to], below[b], names[from], slash);
-                    procm_opened(link, O_RDONLY, &st);
                     printf(" chdir=%d", procm_result(chdir(link)));
                     printf(" there=%d\n", procm_is(".", &st));
                     fflush(stdout);
@@ -43676,39 +43615,6 @@ static void procm_link_edges(const char *dir) {
     if (child > 0) waitpid(child, NULL, 0);
     kill(sleeper, SIGKILL);
     waitpid(sleeper, NULL, 0);
-    procm_restricted(dir);
-    /* A slash, a dot and a `..` after a file. */
-    static const char *files[] = {"version", "version/", "version/.", "version/..", "none/..", "self/comm/",
-                                  "self/exe", "self/exe/", "self/exe/.", "self/exe/..", "self/cwd", "self/root", "."};
-    static const int flags[] = {O_RDONLY, O_PATH, O_PATH | O_NOFOLLOW, O_NOFOLLOW, O_RDONLY | O_CREAT,
-                                O_RDONLY | O_CREAT | O_EXCL};
-    for (int p = 0; p < 2; p++) {
-        for (int i = 0; i < 13; i++) {
-            if (p && strstr(files[i], "/.")) continue;
-            printf("%s %s:", names[p], files[i]);
-            for (int f = 0; f < 6; f++) {
-                snprintf(link, sizeof link, "%s/%s", procs[p], files[i]);
-                int fd = open(link, flags[f] | O_CLOEXEC, 0644);
-                printf(" %d", fd < 0 ? errno : 0);
-                if (fd >= 0) close(fd);
-            }
-            printf("\n");
-        }
-    }
-    /* The link itself. */
-    static const char *own[] = {"cwd", "root", "exe"};
-    for (int p = 0; p < 2; p++) {
-        for (int l = 0; l < 3; l++) {
-            snprintf(link, sizeof link, "%s/self/%s", procs[p], own[l]);
-            int fd = open(link, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-            snprintf(held, sizeof held, "/proc/self/fd/%d", fd);
-            ssize_t n = readlink(held, name, sizeof name - 1);
-            name[n > 0 ? n : 0] = 0;
-            snprintf(link, sizeof link, "%s/%d/%s", procs[p], (int)getpid(), own[l]);
-            printf("itself %s %s: open=%d named=%d\n", names[p], own[l], fd < 0, !strcmp(name, link));
-            if (fd >= 0) close(fd);
-        }
-    }
     umount2(dir, 0);
     umount2(other, 0);
     rmdir(other);

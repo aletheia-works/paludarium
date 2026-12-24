@@ -2795,10 +2795,10 @@ fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     Ok(through)
 }
 /// [`path`], or [`name_path`] for an open that may make the file
-/// (`O_CREAT`, which `O_PATH` drops).
+/// (`O_CREAT`).
 fn open_path_at(c: &Context<'_>, addr: u64, flags: u64) -> Result<Vec<u8>, Errno> {
     const O_CREAT: u64 = 0o100;
-    if flags & (O_CREAT | u64::from(O_PATH)) == O_CREAT {
+    if flags & O_CREAT != 0 {
         name_path(c, addr)
     } else {
         path(c, addr)
@@ -12513,15 +12513,9 @@ pub(crate) fn open_with(
     }
     let p = relative_through_magic_links(c, &raw, c.files.named(dir, raw.clone())?)?;
     let flags = u32::try_from(flags).map_err(|_| Errno::EINVAL)?;
-    let mut flags = path_flags(flags);
+    let flags = path_flags(flags);
     if flags & 3 == 3 {
         return Err(Errno::EINVAL);
-    }
-    // `O_NOFOLLOW` is about a last name alone: a slash after it, `.` or `..`
-    // goes on from where the link leads. (With `O_CREAT`, a name with a slash
-    // is refused before its link is looked at.)
-    if flags & 0o100 == 0 && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw)) {
-        flags &= !0o400000;
     }
     no_dev_link_from_failfs(c, &p, flags & 0o400000 == 0)?;
     // `O_CREAT | O_EXCL` follows no last link, as `O_NOFOLLOW` does not.
@@ -12533,15 +12527,11 @@ pub(crate) fn open_with(
     const O_NOFOLLOW: u32 = 0o400000;
     const O_DIRECTORY: u32 = 0o200000;
     const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
-    const O_CREAT: u32 = 0o100;
     let (p, mut shown) = match generated_place(c, &p, flags & O_NOFOLLOW == 0) {
         Some((file, shown)) => (file, Some(shown)),
         None => (p, None),
     };
     REOPENED.set(None);
-    // A slash or a dot after the last name, which only a directory takes.
-    let below = flags & (O_CREAT | O_TMPFILE & !O_DIRECTORY) == 0
-        && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw));
     // The walk of `openat2` with `RESOLVE_*` flags, which ends at a path
     // the rest of the open takes as it is.
     let (dir, raw, p) = if resolve == 0 {
@@ -12612,9 +12602,8 @@ pub(crate) fn open_with(
                     open_path(c, &p, flags, mode)?
                 };
                 // A generated file that is no directory, as `do_open` refuses
-                // it (an `O_TMPFILE` open has `O_DIRECTORY` too), or as the walk
-                // refuses it for a slash or a dot after its name.
-                if (flags & O_TMPFILE == O_DIRECTORY || below)
+                // it (an `O_TMPFILE` open has `O_DIRECTORY` too).
+                if flags & O_TMPFILE == O_DIRECTORY
                     && file.stat().is_ok_and(|s| s.mode & 0o170000 != 0o040000)
                 {
                     return Err(Errno::ENOTDIR);
@@ -13035,7 +13024,6 @@ fn resolve_scoped(
         .map(<[u8]>::to_vec)
         .collect();
     let mut links = 0;
-    let view = crate::proc_mounts::current();
     while let Some(part) = pending.pop() {
         let here = join(&parts);
         match &part[..] {
@@ -13074,29 +13062,15 @@ fn resolve_scoped(
         if last && (!follow_last && !trailing_slash || trailing_slash && flags & 0o100 != 0) {
             break;
         }
-        // In a proc file system mounted elsewhere, the file's own path tells
-        // a magic link.
-        let shown = if generated(&candidate) {
-            None
-        } else {
-            c.files.through_generated(&candidate, false)
-        };
-        let file = shown.map_or_else(
-            || {
-                crate::proc_mounts::restore(view.clone());
-                candidate.clone()
-            },
-            |(file, _)| file,
-        );
         let magic = matches!(
-            own_entry(c, &file),
+            own_entry(c, &candidate),
             Some(
                 crate::proc::OwnEntry::Descriptor(_)
                     | crate::proc::OwnEntry::Exe
                     | crate::proc::OwnEntry::Cwd
                     | crate::proc::OwnEntry::Root
             )
-        ) || task_path(c, &file).is_some_and(|path| {
+        ) || task_path(c, &candidate).is_some_and(|path| {
             matches!(
                 path.entry,
                 crate::proc::TaskEntry::Descriptor(_)
@@ -13107,14 +13081,14 @@ fn resolve_scoped(
         });
         if magic {
             // The link of a descriptor that is not open is not there.
-            linked_descriptor(c, &file)?;
+            linked_descriptor(c, &candidate)?;
             if resolve & (RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS) != 0 {
                 return Err(Errno(40)); // ELOOP
             }
-            let target = match followed(c, &file, true)? {
+            let target = match followed(c, &candidate, true)? {
                 Some(Followed::Path { path, .. }) => Some(path),
                 Some(Followed::File(_)) => None,
-                None => own_link_target(c, &file),
+                None => own_link_target(c, &candidate),
             };
             if resolve & RESOLVE_NO_XDEV != 0
                 && target
@@ -13715,7 +13689,7 @@ fn open_path(
             ) {
                 target = [&b"/proc/"[..], &target].concat();
             } else {
-                return open_jumped(c, target, flags, mode);
+                may_open_target(c, &target, flags)?;
             }
             return open_path(c, &target, flags, mode);
         } else {
@@ -13804,7 +13778,9 @@ fn open_path(
             if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
                 return Err(Errno(40)); // ELOOP
             }
-            return open_jumped(c, jumped_to(target)?, flags, mode);
+            let target = jumped_to(target)?;
+            may_open_target(c, &target, flags)?;
+            return open_path(c, &target, flags, mode);
         }
         match entry {
             // `/proc/self` is a link, which O_NOFOLLOW does not follow.
@@ -13947,9 +13923,8 @@ fn open_path(
 type OpenedAt = (Option<Vec<u8>>, Option<Arc<paludarium_vfs::MountPin>>);
 thread_local! {
     /// Those of the descriptor whose file the running open opened again
-    /// ([`reopen_descriptor`]), which another thread may have closed since,
-    /// or of the file a link led to ([`open_jumped`]): none for an open of
-    /// another file.
+    /// ([`reopen_descriptor`]), which another thread may have closed since:
+    /// none for an open of another file.
     static REOPENED: std::cell::RefCell<Option<OpenedAt>> = const {
         std::cell::RefCell::new(None)
     };
@@ -14030,20 +14005,6 @@ fn may_open_target(c: &Context<'_>, target: &[u8], flags: u32) -> Result<(), Err
         Ok((stat, ..)) => may_open_linked(c, &stat, flags),
         Err(_) => Ok(()),
     }
-}
-/// The open of `target`, where a process's `exe`, `cwd` or `root` leads: the
-/// open file is at the place of that file, and keeps the mount there.
-fn open_jumped(
-    c: &mut Context<'_>,
-    target: Vec<u8>,
-    flags: u32,
-    mode: u32,
-) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
-    let (file, place) = jumped_place(c, target);
-    may_open_target(c, &file, flags)?;
-    let keeps = mount_opened(c, &file, place.as_deref(), flags).map(Arc::new);
-    REOPENED.set(Some((place, keeps)));
-    open_path(c, &file, flags, mode)
 }
 /// [`reopen`] of descriptor `d`, this process's or another's.
 fn reopen_descriptor(

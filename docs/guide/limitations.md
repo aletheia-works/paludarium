@@ -3095,9 +3095,9 @@ still follow 7.0 and are moving to master
   counts neither. At the limit a send to an `AF_MCTP` or another
   `AF_NETLINK` socket fails with `ENOMEM`; what the kernel sends a netlink
   socket is lost as at a full receive buffer, which its next receive tells
-  with `ENOBUFS`; no process is ended. A dump goes on with the next receive
-  while something of it is queued, and else ends with that `ENOBUFS`, for
-  the program to ask again. What TCP sockets hold is not counted yet, nor the
+  with `ENOBUFS` unless it has `NETLINK_NO_ENOBUFS`; no process is ended. A dump goes on with the next receive
+  while something of it is queued, and else ends with `ENOBUFS`, even with
+  `NETLINK_NO_ENOBUFS`, for the program to ask again. What TCP sockets hold is not counted yet, nor the
   messages of a netlink dump still to come, those `mq_notify` queues on a
   netlink socket, the transmit timestamps that wait in a socket's error queue
   (`SO_TIMESTAMPING`), or what a UDP socket gathers with `UDP_CORK` or

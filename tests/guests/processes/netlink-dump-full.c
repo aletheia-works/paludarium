@@ -2,7 +2,8 @@
    cookies fill the socket's receive buffer, with nothing queued: what the
    socket gives then, as each reservation goes, which leaves a cookie to
    read, to a second dump asked for meanwhile, and to later dumps; and as the
-   buffer grows instead, which leaves nothing to read.
+   buffer grows instead, which leaves nothing to read. The generic families'
+   dump too, and both with NETLINK_NO_ENOBUFS.
    netlink-dump-full-latest has the one row an older kernel answers otherwise.
    In network and IPC namespaces of its own (so as root). */
 #define _GNU_SOURCE
@@ -18,8 +19,9 @@
 #define COUNT 8
 
 static long result(long r) { return r < 0 ? -errno : r; }
-static int fd, quiet;
-/* RTM_GETLINK (18) with NLM_F_REQUEST and NLM_F_DUMP. */
+static int fd, quiet, families;
+/* RTM_GETLINK (18) with NLM_F_REQUEST and NLM_F_DUMP, or nlctrl's (16)
+   CTRL_CMD_GETFAMILY (3), whose families are of type 16 as links are. */
 static void ask(const char *label) {
     struct {
         unsigned length;
@@ -27,8 +29,14 @@ static void ask(const char *label) {
         unsigned sequence, port;
         unsigned char family[16];
     } message = {.length = sizeof message, .type = 18, .flags = 0x301, .sequence = 1};
-    long sent = result(send(fd, &message, sizeof message, 0));
-    if (sent != sizeof message || !quiet) printf("%s: %ld\n", label, sent);
+    if (families) {
+        message.length = 20;
+        message.type = 16;
+        message.family[0] = 3;
+        message.family[1] = 2;
+    }
+    long sent = result(send(fd, &message, message.length, 0));
+    if (sent != message.length || !quiet) printf("%s: %ld\n", label, sent);
 }
 /* What the socket gives until it has nothing: each message's type, a run of
    one type once, with an error's or an end's number. */
@@ -126,12 +134,41 @@ static void one_left(void) {
     for (int i = 0; i < COUNT - 1; i++) close(queues[i]);
     given("one left");
 }
+/* A dump asked for at a full buffer, which then has room again. */
+static void other(int protocol, int no_enobufs) {
+    int size = sizeof no_enobufs;
+    fd = socket(AF_NETLINK, SOCK_RAW, protocol);
+    families = protocol == 16;
+    printf("protocol %d, NETLINK_NO_ENOBUFS %d\n", protocol, no_enobufs);
+    if (fd < 0) {
+        printf("socket=%d\n", -errno);
+        return;
+    }
+    done("setsockopt", result(setsockopt(fd, 270, 5, &no_enobufs, size)));
+    fill();
+    ask("full");
+    given("full");
+    receive_buffer(65536);
+    for (int i = 0; i < COUNT; i++) close(queues[i]);
+    given("closed");
+    ask("again");
+    given("again");
+    close(fd);
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     quiet = argc > 1 && !strcmp(argv[1], "netlink-dump-full-latest");
     done("unshare", result(unshare(CLONE_NEWNET | CLONE_NEWIPC)));
     fd = socket(AF_NETLINK, SOCK_RAW, 0);
     if (quiet) one_left();
-    else rows();
+    else {
+        rows();
+        /* RLIMIT_MSGQUEUE has no room for as many again. */
+        for (int i = 0; i < COUNT; i++) close(queues[i]);
+        close(fd);
+        other(16, 0);
+        other(16, 1);
+        other(0, 1);
+    }
     return 0;
 }

@@ -902,11 +902,13 @@ impl NetlinkSocket {
     }
     /// Queues the next part of the dump that is going on, or its end, as
     /// `netlink_dump` does without looking at congestion. One that finds the
-    /// receive buffer full gives `ENOBUFS` to the next receive, and goes
-    /// after a later one. One the memory limit has no room for is left, as
+    /// receive buffer full gives `ENOBUFS` to the next receive, unless the
+    /// socket has `NETLINK_NO_ENOBUFS`, and goes after a later one. One the
+    /// memory limit has no room for is left, as
     /// it was, for the receive that takes what is queued, which makes some;
-    /// with nothing queued it ends the dump with `ENOBUFS`, for the reader
-    /// to ask again: what is left of it would hold memory that is not there.
+    /// with nothing queued it ends the dump with `ENOBUFS`, whatever the
+    /// socket has set, for the reader to ask again, who would wait for
+    /// ever without: what is left of it would hold memory that is not there.
     fn go_on(&self, s: &mut State) {
         // One of a page's worth goes where there is no memory for more.
         let fits = |room| {
@@ -919,6 +921,9 @@ impl NetlinkSocket {
             .then(|| fits(s.longest_read.max(LEAST_DUMP_PART)).or_else(|| fits(LEAST_DUMP_PART)))
             .flatten();
         if full {
+            if s.no_enobufs {
+                return;
+            }
             s.error = Some(ENOBUFS);
         } else if let Some((part, held)) = part {
             let bytes = part.take(s);

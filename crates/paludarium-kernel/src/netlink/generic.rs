@@ -162,9 +162,8 @@ impl NetlinkSocket {
             // part of the dump ends with its `NLMSG_DONE`.
             (CTRL_CMD_GETFAMILY, true) => {
                 parse(attributes, FAMILY_POLICY, true)?;
-                let mut messages = family(header.seq, port, NLM_F_MULTI);
-                messages.extend(done(header.seq, port));
-                self.deliver(s, 0, 0, messages);
+                let messages = vec![family(header.seq, port, NLM_F_MULTI)];
+                self.start_dump_as(s, messages, done(header.seq, port), true);
                 Ok(true)
             }
             // `ctrl_dumppolicy` stops with what it has put, so its

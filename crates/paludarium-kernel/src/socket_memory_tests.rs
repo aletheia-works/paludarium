@@ -193,10 +193,21 @@ fn a_dump_the_memory_limit_has_no_room_for_ends_and_can_be_asked_again() {
     // CTRL_ATTR_FAMILY_ID).
     let links = (0, 18, vec![0; 16]);
     let policies = (16, 16, vec![10, 2, 0, 0, 6, 0, 1, 0, 16, 0, 0, 0]);
-    for (protocol, kind, payload) in [links, policies] {
-        let open = |f: &mut Fixture| f.ret(41, [16, 3 | NONBLOCK, protocol, 0, 0, 0]);
+    // And of its families (CTRL_CMD_GETFAMILY).
+    let families = (16, 16, vec![3, 2, 0, 0]);
+    let dumps = [links, policies, families];
+    // NETLINK_NO_ENOBUFS or not: without the error its reader would wait on.
+    let dumps = dumps.iter().flat_map(|dump| [(dump, 0), (dump, 1)]);
+    for ((protocol, kind, payload), silent) in dumps {
+        let open = |f: &mut Fixture| {
+            let fd = f.ret(41, [16, 3 | NONBLOCK, *protocol, 0, 0, 0]);
+            let at = GuestAddr(DATA + 0x80);
+            f.mem.write(at, &u32::to_le_bytes(silent)).unwrap();
+            assert_eq!(f.ret(54, [fd, 270, 5, DATA + 0x80, 4, 0]), 0);
+            fd
+        };
         let ask = |f: &mut Fixture, fd| {
-            let len = netlink_request(f, DATA + 0x1000, kind, 0x301, 1, &payload);
+            let len = netlink_request(f, DATA + 0x1000, *kind, 0x301, 1, payload);
             assert_eq!(send(f, fd, len), len);
         };
         let (mut f, _) = limited(&[], PLENTY);
@@ -457,33 +468,40 @@ fn a_dump_takes_a_page_at_a_time_where_the_memory_limit_has_no_room_for_more() {
 
 #[test]
 fn a_dump_the_receive_buffer_has_no_room_for_goes_on_after_a_later_receive() {
-    let (mut f, meter) = limited(&[], 60_000);
-    let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
-    let file = f.kernel.files.descriptor(fd).unwrap().file;
-    let ask = |f: &mut Fixture, seq| {
-        let len = netlink_request(f, DATA + 0x1000, 18, 0x301, seq, &[0; 16]);
-        assert_eq!(send(f, fd, len), len);
-    };
-    // As `mq_notify`'s cookies fill it, with no memory either.
-    let to = filled(&mut f, &meter);
-    let socket = crate::netlink::of(&file).unwrap();
-    assert!(socket.charge(1 << 24));
-    ask(&mut f, 1);
-    for error in [Errno(105), Errno::EAGAIN] {
-        assert_eq!(
-            receive_bytes(&mut f, fd, 0x1000, 0),
-            error.to_syscall_return()
-        );
+    for silent in [false, true] {
+        let (mut f, meter) = limited(&[], 60_000);
+        let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+        // NETLINK_NO_ENOBUFS keeps the error from the reader, and no more.
+        let at = GuestAddr(DATA + 0x80);
+        f.mem.write(at, &u32::from(silent).to_le_bytes()).unwrap();
+        assert_eq!(f.ret(54, [fd, 270, 5, DATA + 0x80, 4, 0]), 0);
+        let file = f.kernel.files.descriptor(fd).unwrap().file;
+        let ask = |f: &mut Fixture, seq| {
+            let len = netlink_request(f, DATA + 0x1000, 18, 0x301, seq, &[0; 16]);
+            assert_eq!(send(f, fd, len), len);
+        };
+        // As `mq_notify`'s cookies fill it, with no memory either.
+        let to = filled(&mut f, &meter);
+        let socket = crate::netlink::of(&file).unwrap();
+        assert!(socket.charge(1 << 24));
+        ask(&mut f, 1);
+        let first = if silent { Errno::EAGAIN } else { Errno(105) };
+        for error in [first, Errno::EAGAIN] {
+            assert_eq!(
+                receive_bytes(&mut f, fd, 0x1000, 0),
+                error.to_syscall_return()
+            );
+        }
+        socket.uncharge(1 << 24);
+        while receive_bytes(&mut f, to, 0x1000, 0) as i64 > 0 {}
+        // The dump is still going on (EBUSY), and reading that sends it on.
+        ask(&mut f, 2);
+        let replies = netlink_replies(&mut f, fd);
+        let kinds: Vec<u16> = replies.iter().map(|reply| reply.0).collect();
+        assert_eq!(replies[0].4[..4], (-16i32).to_le_bytes());
+        assert_eq!((kinds[0], kinds[1]), (2, 16));
+        assert_eq!(kinds.last(), Some(&3));
     }
-    socket.uncharge(1 << 24);
-    while receive_bytes(&mut f, to, 0x1000, 0) as i64 > 0 {}
-    // The dump is still going on (EBUSY), and reading that sends it on.
-    ask(&mut f, 2);
-    let replies = netlink_replies(&mut f, fd);
-    let kinds: Vec<u16> = replies.iter().map(|reply| reply.0).collect();
-    assert_eq!(replies[0].4[..4], (-16i32).to_le_bytes());
-    assert_eq!((kinds[0], kinds[1]), (2, 16));
-    assert_eq!(kinds.last(), Some(&3));
 }
 
 #[test]

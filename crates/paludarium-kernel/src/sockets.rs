@@ -5748,6 +5748,11 @@ impl SocketPairEnd {
                 }
             }
             let count = front.len.min(buf.len() - received.count);
+            // The queue holds every write's bytes; were it ever short, the
+            // read would fail and not the emulator.
+            if own.bytes.len() < count {
+                return Err(Errno::EIO);
+            }
             // A send the copy cannot finish stays whole, with its bytes up
             // to the fault written, as unix_stream_read_generic consumes a
             // chunk only once it is copied.

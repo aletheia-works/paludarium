@@ -2263,7 +2263,11 @@ still follow 7.0 and are moving to master
   Linux changes it. A mode, owner or times given by the descriptor of an open
   FIFO show in its open ends, but reach its file only while the path it was
   opened at still names it: not once it was renamed or another mount covers it,
-  where `stat` by another path shows the old ones. This is being implemented.
+  where `stat` by another path shows the old ones. Those given by an `O_PATH`
+  descriptor of a FIFO reach its file and do not show in its open ends, and a
+  `chmod` or `chown` by a path gives the open ends both the mode and the owner
+  its file has, so an earlier change that only they took is lost. On Linux the
+  file and its open ends are one inode. This is being implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.

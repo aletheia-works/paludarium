@@ -293,7 +293,7 @@ pub trait FileSystem: HostFs {
         path: &[u8],
         flags: u32,
         mode: u32,
-    ) -> Result<(Arc<dyn FileHandle>, Option<HeldMount>), Errno> {
+    ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
         Ok((self.open(path, flags, mode)?, None))
     }
     /// [`HostFs::open`], and the device of the mount among [`Self::mounts`]
@@ -863,7 +863,7 @@ pub use mount::MountedFs;
 
 mod namespace;
 pub use namespace::{
-    Along, CommonFlags, Departure, EndHook, Escape, FIRST_NAMESPACE_ID, GeneratedAt,
+    Along, CommonFlags, Departure, EndHook, Escape, FIRST_NAMESPACE_ID, FoundMount, GeneratedAt,
     GeneratedBacking, GeneratedSource, GeneratedSuper, HeldMount, InUse, Kept, Leaving, MemoryAt,
     MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation,
     Reach, ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying, SuperblockHook,

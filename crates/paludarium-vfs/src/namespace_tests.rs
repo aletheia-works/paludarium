@@ -669,6 +669,32 @@ fn a_bind_mount_shows_the_same_files_from_its_root() {
     assert_eq!(fs.metadata(b"/tmp/b/under", true), Err(Errno::ENOENT));
 }
 
+/// An open tells the mount it found the file on, which a lookup after it does
+/// not find once another mount covers that one: kept in use, but for one from
+/// start-up.
+#[test]
+fn an_open_tells_the_mount_its_own_way_led_to() {
+    let (_, fs) = machine();
+    fs.mkdir(b"/tmp/b", 0o755).unwrap();
+    fs.bind(b"/tmp/m", b"/tmp/b", false).unwrap();
+    fs.symlink(b"/tmp/b/made", b"/tmp/l").unwrap();
+    let id = fs.mount_id(b"/tmp/b");
+    for (path, flags) in [(&b"/tmp/l"[..], 0o102), (b"/tmp/b/made", 0), (b"/tmp/b", 0)] {
+        let (_, on) = fs.open_held(path, flags, 0o600).unwrap();
+        let on = on.unwrap();
+        fs.bind(b"/tmp/m", b"/tmp/b", false).unwrap();
+        assert_ne!(fs.held_mount(b"/tmp/b", true).unwrap().id(), id);
+        assert_eq!((on.mount.id(), on.pin.is_some()), (id, true));
+        fs.umount(fs.target(b"/tmp/b").unwrap().id, false).unwrap();
+    }
+    let (_, on) = fs.open_held(b"/tmp/l", 0o400000 | 0o10000000, 0).unwrap();
+    let on = on.unwrap();
+    assert_eq!(
+        (on.mount.id(), on.pin.is_some()),
+        (fs.mount_id(b"/"), false)
+    );
+}
+
 #[test]
 fn a_bind_mount_of_a_tmpfs_keeps_it_after_the_first_goes() {
     let (_, fs) = machine();

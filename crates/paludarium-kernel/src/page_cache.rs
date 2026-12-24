@@ -2719,11 +2719,10 @@ impl HostFs for CoherentFs {
         if created {
             notify.created(&*self.inner, path);
         }
-        // One from start-up that the open found is not kept in use.
         let on = match on {
-            held @ Some(_) => OnMount {
-                pin: None,
-                held,
+            Some(found) => OnMount {
+                pin: found.pin,
+                held: Some(found.mount),
                 copied: None,
             },
             None => OnMount::at(&*self.inner, path, follow),

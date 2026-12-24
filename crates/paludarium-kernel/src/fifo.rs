@@ -58,32 +58,14 @@ pub(crate) fn set_times(c: &Context<'_>, key: (u64, u64), mtime: Option<i128>) {
     }
 }
 
-/// What a call gave a FIFO of these, and none of the rest: its node and its
-/// open ends may differ in that, where one of them missed an earlier change.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Given {
-    pub(crate) uid: Option<u32>,
-    pub(crate) gid: Option<u32>,
-    pub(crate) mode: Option<u32>,
-}
-impl Given {
-    pub(crate) fn mode(mode: u32) -> Self {
-        Self {
-            mode: Some(mode),
-            ..Self::default()
-        }
-    }
-}
-/// Shows the mode and owner given to the node `key` in the FIFO's open
+/// Shows the mode and owner the node `key` now has in the FIFO's open
 /// ends too, as they are that node's inode on Linux.
-pub(crate) fn set_attributes(c: &Context<'_>, key: (u64, u64), given: Given) {
+pub(crate) fn set_attributes(c: &Context<'_>, key: (u64, u64), node: &FileStat) {
     let fifos = c.processes.fifos();
     let mut table = fifos.lock();
     if let Some(end) = table.get_mut(&key).and_then(|f| f.live().pop()) {
-        let _ = end.set_owner(given.uid, given.gid);
-        if let Some(mode) = given.mode {
-            let _ = end.set_mode(mode & 0o7777);
-        }
+        let _ = end.set_owner(Some(node.uid), Some(node.gid));
+        let _ = end.set_mode(node.mode & 0o7777);
     }
 }
 

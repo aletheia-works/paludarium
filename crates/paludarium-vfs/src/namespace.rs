@@ -393,6 +393,15 @@ impl std::fmt::Debug for MountPin {
     }
 }
 
+/// The mount an open found its file on, on its own way there: a lookup after
+/// it could find one that was mounted there meanwhile.
+pub struct FoundMount {
+    /// The mount.
+    pub mount: HeldMount,
+    /// What keeps it in use: none for one from start-up.
+    pub pin: Option<MountPin>,
+}
+
 /// The mount a file was opened on, which stays its own once the mount is
 /// covered, moved, detached or in another mount namespace. It does not keep
 /// the mount in use, as a [`MountPin`] does.
@@ -1747,13 +1756,14 @@ impl NamespacedFs {
             || self.fast_for(path)
                 && (self.root != b"/" || self.lower.metadata(path, follow).is_ok())
     }
-    /// [`HostFs::open`] through the mounts, one name at a time.
+    /// [`HostFs::open`] through the mounts, one name at a time, and the mount
+    /// its walk ends on.
     fn open_walked(
         &self,
         path: &[u8],
         flags: u32,
         mode: u32,
-    ) -> Result<Arc<dyn FileHandle>, Errno> {
+    ) -> Result<(Arc<dyn FileHandle>, FoundMount), Errno> {
         const O_CREAT: u32 = 0o100;
         const O_EXCL: u32 = 0o200;
         const O_DIRECTORY: u32 = 0o200000;
@@ -1775,7 +1785,10 @@ impl NamespacedFs {
             true,
         )?;
         let (fs, at) = self.backing(&entries, &loc);
-        fs.open(&at, flags, mode)
+        let file = fs.open(&at, flags, mode)?;
+        let mount = HeldMount(Arc::clone(&self.entry(&entries, &loc).token) as Arc<dyn Pinned>);
+        let pin = loc.at.is_some().then(|| mount.pin());
+        Ok((file, FoundMount { mount, pin }))
     }
     /// The boot mount a call on `path` that goes straight through
     /// ([`Self::fast_found`]) reaches, a link into another one followed: the
@@ -4493,17 +4506,22 @@ impl FileSystem for NamespacedFs {
         path: &[u8],
         flags: u32,
         mode: u32,
-    ) -> Result<(Arc<dyn FileHandle>, Option<HeldMount>), Errno> {
+    ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
+        // Those before the open, as the walk takes them.
+        let entries = self.table.snapshot();
         let quick = self.quick(&[path], || self.view.open_on_device(path, flags, mode));
         let Some(opened) = quick else {
-            return Ok((self.open_walked(path, flags, mode)?, None));
+            let (file, on) = self.open_walked(path, flags, mode)?;
+            return Ok((file, Some(on)));
         };
         let (file, on) = opened?;
-        let entries = self.table.snapshot();
         let held = entries.iter().find(|e| {
             !e.runtime() && matches!(e.backing, Backing::Boot { device, .. } if Some(device) == on)
         });
-        let held = held.map(|e| HeldMount(Arc::clone(&e.token) as Arc<dyn Pinned>));
+        let held = held.map(|e| FoundMount {
+            mount: HeldMount(Arc::clone(&e.token) as Arc<dyn Pinned>),
+            pin: None,
+        });
         Ok((file, held))
     }
     fn held_mount(&self, path: &[u8], follow: bool) -> Option<HeldMount> {
@@ -4609,7 +4627,7 @@ impl HostFs for NamespacedFs {
         if let Some(out) = self.quick(&[path], || self.view.open(path, flags, mode)) {
             return out;
         }
-        self.open_walked(path, flags, mode)
+        Ok(self.open_walked(path, flags, mode)?.0)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
         if let Some(out) = self.quick(&[path], || self.view.metadata(path, follow)) {

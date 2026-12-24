@@ -504,6 +504,122 @@ fn a_dump_the_receive_buffer_has_no_room_for_goes_on_after_a_later_receive() {
     }
 }
 
+/// What a netlink socket gives until it has nothing: whether the end of a
+/// dump was in it, and whether it told of a loss.
+fn ends(f: &mut Fixture, fd: u64) -> (bool, bool) {
+    let (mut done, mut told) = (false, false);
+    loop {
+        let n = receive_bytes(f, fd, 0x1000, 0);
+        if n == Errno::EAGAIN.to_syscall_return() {
+            return (done, told);
+        }
+        if n == Errno(105).to_syscall_return() {
+            told = true;
+            continue;
+        }
+        let mut raw = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x2000), &mut raw).unwrap();
+        let mut rest = &raw[..];
+        // A cookie is of zeros.
+        while rest.len() >= 16 && rest[0] != 0 {
+            let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            done |= rest[4] == 3;
+            rest = &rest[((len + 3) & !3).min(rest.len())..];
+        }
+    }
+}
+
+/// A dump of the links or of the generic families, asked for with
+/// NETLINK_NO_ENOBUFS or not, with memory or not, with the receive buffer
+/// full of a reservation or not, and with an answer queued before it or not:
+/// once the reservation's cookie is read, it came
+/// whole or its reader was told, and nothing of it is left.
+#[test]
+fn a_dump_comes_or_its_reader_is_told_whatever_held_it_up() {
+    for ways in 0..32 {
+        let [silent, starved, full, before, generic] = [1, 2, 4, 8, 16].map(|way| ways & way != 0);
+        let what = format!(
+            "silent {silent} starved {starved} full {full} before {before} generic {generic}"
+        );
+        // RTM_GETLINK, and nlctrl's CTRL_CMD_GETFAMILY.
+        let (protocol, kind, payload) = if generic {
+            (16, 16, vec![3, 2, 0, 0])
+        } else {
+            (0, 18, vec![0; 16])
+        };
+        let (mut f, meter) = limited(&[], 60_000);
+        let fd = f.ret(41, [16, 3 | NONBLOCK, protocol, 0, 0, 0]);
+        let at = GuestAddr(DATA + 0x80);
+        f.mem.write(at, &u32::from(silent).to_le_bytes()).unwrap();
+        assert_eq!(f.ret(54, [fd, 270, 5, DATA + 0x80, 4, 0]), 0);
+        let file = f.kernel.files.descriptor(fd).unwrap().file;
+        let socket = crate::netlink::of(&file).unwrap();
+        let ask = |f: &mut Fixture, kind, flags, payload: &[u8]| {
+            let len = netlink_request(f, DATA + 0x1000, kind, flags, 1, payload);
+            assert_eq!(send(f, fd, len), len);
+        };
+        if before {
+            // NLMSG_NOOP with NLM_F_ACK.
+            ask(&mut f, 1, 5, &[]);
+        }
+        let to = starved.then(|| filled(&mut f, &meter));
+        // Its bytes are what counts of the answer, an NLMSG_ERROR.
+        let (_, size) = int_option(&mut f, fd, 1, 8);
+        let charge = size as usize - if before { 36 } else { 0 };
+        if full {
+            assert!(socket.charge(charge), "{what}");
+        }
+        ask(&mut f, kind, 0x301, &payload);
+        let (mut done, mut told) = ends(&mut f, fd);
+        if full {
+            assert!(!done, "{what}");
+            assert_eq!(told, !silent, "{what}");
+            socket.attach(vec![0; 32], charge);
+            (done, told) = ends(&mut f, fd);
+        }
+        assert_ne!(done, told, "{what}");
+        assert!(done || starved, "{what}");
+        // An answer read before it makes room, which a short dump fits in.
+        assert!(told || !starved || before, "{what}");
+        while let Some(to) = to
+            && receive_bytes(&mut f, to, 0x1000, 0) as i64 > 0
+        {}
+        ask(&mut f, kind, 0x301, &payload);
+        assert_eq!(ends(&mut f, fd), (true, false), "{what}");
+        assert_eq!(meter.used(), 0, "{what}");
+    }
+}
+
+/// NETLINK_NO_ENOBUFS leaves out the notifications that were lost, not an
+/// answer: whoever asked would wait for it.
+#[test]
+fn an_answer_the_memory_limit_has_no_room_for_is_told_of_whatever_the_socket_has_set() {
+    for silent in [false, true] {
+        let (mut f, meter) = limited(&[], 60_000);
+        let sockets = [0, 1].map(|_| {
+            let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+            let at = GuestAddr(DATA + 0x80);
+            f.mem.write(at, &u32::from(silent).to_le_bytes()).unwrap();
+            assert_eq!(f.ret(54, [fd, 270, 5, DATA + 0x80, 4, 0]), 0);
+            fd
+        });
+        let [fd, listener] = sockets;
+        // RTMGRP_LINK.
+        let mut name = [0; 12];
+        name[0] = 16;
+        name[8] = 1;
+        f.mem.write(GuestAddr(DATA + 0x100), &name).unwrap();
+        assert_eq!(f.ret(49, [listener, DATA + 0x100, 12, 0, 0, 0]), 0);
+        filled(&mut f, &meter);
+        // The loopback device, up so far, goes down, with NLM_F_ACK.
+        let down = [0u32, 1, 0, 1].map(u32::to_le_bytes).concat();
+        let len = netlink_request(&f, DATA + 0x1000, 16, 5, 1, &down);
+        assert_eq!(send(&mut f, fd, len), len);
+        assert_eq!(ends(&mut f, fd), (false, true), "{silent}");
+        assert_eq!(ends(&mut f, listener), (false, !silent), "{silent}");
+    }
+}
+
 #[test]
 fn a_dump_goes_on_beside_one_reservation_in_the_least_receive_buffer() {
     const COOKIE: usize = 960;

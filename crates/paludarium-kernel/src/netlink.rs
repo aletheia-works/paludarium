@@ -876,7 +876,9 @@ impl NetlinkSocket {
     /// finds the receive buffer full, or the socket congested, is dropped
     /// (`netlink_overrun`), and the first such one gives `ENOBUFS` for the
     /// next receive and holds the socket congested until it is emptied,
-    /// unless the socket has `NETLINK_NO_ENOBUFS`.
+    /// unless the socket has `NETLINK_NO_ENOBUFS`. An answer (of no group)
+    /// that the memory limit alone refuses gives the `ENOBUFS` even then:
+    /// whoever asked would wait for it for ever.
     fn deliver(&self, s: &mut State, from: u32, group: u32, bytes: Vec<u8>) {
         self.offer(s, (from, group, bytes), None);
     }
@@ -955,6 +957,7 @@ impl NetlinkSocket {
                 s.congested = !s.queue.is_empty() || Self::full(s);
                 s.error = Some(ENOBUFS);
             }
+            None if group == 0 && !s.congested && !Self::full(s) => s.error = Some(ENOBUFS),
             _ => {}
         }
         s.arrivals += 1;

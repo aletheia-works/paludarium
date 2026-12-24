@@ -149,6 +149,7 @@ static void other(int protocol, int no_enobufs) {
     ask("full");
     given("full");
     receive_buffer(65536);
+    given("room, and nothing to read");
     for (int i = 0; i < COUNT; i++) close(queues[i]);
     given("closed");
     ask("again");

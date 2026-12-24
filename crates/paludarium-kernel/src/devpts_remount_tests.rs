@@ -578,6 +578,42 @@ fn a_mount_in_dev_is_a_directory_to_an_open_that_creates() {
         }
     }
 }
+/// A link in `/dev/shm` to that directory, opened from a descriptor of it, is
+/// a directory to a user who may not search `/dev`, which the walk does not go
+/// through; one that leads there by `/dev` is `EACCES`.
+#[test]
+fn a_walk_in_dev_shm_does_not_search_dev() {
+    const OPENAT: u64 = 257;
+    const CREAT: u64 = 0o100;
+    const EXCL: u64 = 0o200;
+    let mut e = Env::new();
+    for (to, at) in [(".", "/dev/shm/here"), ("/dev", "/dev/shm/dev")] {
+        let (to, at) = (e.put(1, to), e.put(2, at));
+        assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+    }
+    let shm = e.on(OPEN, "/dev/shm", [0o200_000, 0]) as u64;
+    assert_eq!(e.on(CHMOD, "/dev", [0o700, 0]), 0);
+    e.t.state.credentials.fsuid = 1000;
+    e.t.state.credentials.fsgid = 1000;
+    e.t.state.credentials.effective = 0;
+    for (name, flags, expected) in [
+        ("here", CREAT, EISDIR),
+        ("here/", CREAT, EISDIR),
+        ("here/.", CREAT, EISDIR),
+        ("here", CREAT | EXCL, EEXIST),
+        ("here/here", CREAT | EXCL, EEXIST),
+        ("here/", CREAT | EXCL, EISDIR),
+        ("here/.", CREAT | EXCL, EEXIST),
+        ("dev/shm", CREAT, EACCES),
+        ("dev/shm/", CREAT | EXCL, EACCES),
+    ] {
+        let path = e.put(1, name);
+        let got = e.call(OPENAT, [shm, path, flags, 0o600, 0]);
+        assert_eq!(got, expected, "{name} {flags:o}");
+    }
+    let path = e.put(1, "here/new");
+    assert!(e.call(OPENAT, [shm, path, CREAT | EXCL, 0o600, 0]) >= 0);
+}
 /// `O_CREAT | O_EXCL` of a symbolic link to a name that is not there is
 /// `EEXIST`, whatever the mount the link leads to.
 #[test]

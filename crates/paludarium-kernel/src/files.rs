@@ -12795,7 +12795,7 @@ pub(crate) fn open_with(
     // An open that may make the file, by a symbolic link into `/proc` or
     // `/dev`: the rest of the open takes the path the walk reached.
     let (reached, missing) = if resolve == 0 && flags & 0o100 != 0 && shown.is_none() {
-        match creating_through_link(c, dir, &raw, &p, flags & O_NOFOLLOW == 0 && !excl) {
+        match creating_through_link(c, dir, &raw, &p, flags & O_NOFOLLOW == 0 && !excl, excl) {
             Ok(found) => found,
             Err(error) => {
                 // With no descriptor free, that is told before the walk is.
@@ -12949,16 +12949,19 @@ pub(crate) fn open_with(
 }
 /// Where an `O_CREAT` open of `raw` from `dir`, at `p`, goes on when a
 /// symbolic link on the way, or the last one with `follow`, leads into
-/// `/proc` or `/dev` ([`through_generated_links`]), or to `/dev/shm`: none for
-/// any other path,
+/// `/proc` or `/dev` ([`through_generated_links`]): none for any other path,
 /// with whether the walk found that no file is there. A name with a trailing
-/// slash keeps it and is not followed, as the open refuses it first.
+/// slash keeps it and is not followed, as the open refuses it first. One that
+/// leads to `/dev/shm`, the root of a tmpfs, is refused here as a directory,
+/// `exclusive` for an open with `O_EXCL`: its own path would ask for the search
+/// of `/dev`, which a walk from inside the tmpfs does not go through.
 fn creating_through_link(
     c: &Context<'_>,
     dir: u64,
     raw: &[u8],
     p: &[u8],
     follow: bool,
+    exclusive: bool,
 ) -> Result<(Option<Vec<u8>>, bool), Errno> {
     let fs = c.files.fs();
     // Under another root no link leads there.
@@ -12976,8 +12979,15 @@ fn creating_through_link(
     // the kernel's, and ends in `/proc` or `/dev` where the file system has
     // the directories they are mounted on.
     let reached = match fs.walk_end(name, follow) {
-        // The directory a tmpfs is mounted on is `/dev`'s, by its own path.
-        Some((end, _)) if end == b"/dev/shm" && end != name => Ok(Some(end)),
+        Some((end, true))
+            if end == b"/dev/shm"
+                && end != name
+                && fs
+                    .metadata(&end, false)
+                    .is_ok_and(|stat| stat.mode & 0o170_000 == 0o040_000) =>
+        {
+            Err(generated_names::create_of_directory(raw, exclusive))
+        }
         Some((end, there)) if !Generated::of(&end).mounted() => {
             return Ok((None, !there && !slash));
         }

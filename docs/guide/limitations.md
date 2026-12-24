@@ -592,6 +592,11 @@ still follow 7.0 and are moving to master
   `EMFILE` before it looks any path up. By such a link `O_CREAT |
   O_DIRECTORY` also tells the link's error, where Linux gives `EINVAL` (both
   in progress).
+- **`O_CREAT` of `.` in a mount of `/dev`**: from a descriptor of `/dev/shm`,
+  an `open` of `.` or `./` with `O_CREAT` also asks for the search of `/dev`,
+  so it is `EACCES` to a user who may not search `/dev`. Linux, which does
+  not go through `/dev`, gives `EISDIR`, or `EEXIST` with `O_EXCL` (in
+  progress).
 - **`O_TMPFILE` in a host directory**: on a Windows host an `open` with
   `O_TMPFILE` in a directory mounted from the host is `EOPNOTSUPP`, as no
   unnamed file is made there; Linux makes one on most disk file systems. A

@@ -698,6 +698,18 @@ fn renamed(
     Err(Errno::EPERM)
 }
 
+/// What an open with `O_CREAT` of `raw`, which names a directory, gives:
+/// `EISDIR` for a name that ends in a slash, before the lookup, else `EEXIST`
+/// with `O_EXCL` (`exclusive`) and `EISDIR` without.
+pub(crate) fn create_of_directory(raw: &[u8], exclusive: bool) -> Errno {
+    let slash = raw.ends_with(b"/") && last_of(raw) == Last::Name;
+    if exclusive && !slash {
+        Errno::EEXIST
+    } else {
+        Errno::EISDIR
+    }
+}
+
 /// An open with `O_CREAT` (`flags`) of the name `raw` resolves to at `p`,
 /// when it is in a generated directory or is `/proc` or `/dev`, as
 /// `open_last_lookups` and `do_open` take it: a trailing slash is `EISDIR`,

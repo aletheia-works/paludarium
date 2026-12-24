@@ -21,6 +21,8 @@
 #include <sys/stat.h>
 /* The file system contexts. */
 #include <sys/syscall.h>
+/* The names put together. */
+#include <string.h>
 /* mkdtemp */
 #include <stdlib.h>
 
@@ -135,6 +137,27 @@ static void contexts(void) {
     }
 }
 
+/* In /dev/shm, from a descriptor of it: a link to that directory itself. */
+static void inside(void) {
+    static const char *const ends[] = {"", "/", "/."};
+    char link[64], path[80];
+    int shm = open("/dev/shm", O_RDONLY | O_DIRECTORY);
+    snprintf(link, sizeof link, "links-%d", (int)getpid());
+    printf("  link=%d\n", error(symlinkat(".", shm, link)));
+    for (size_t i = 0; i < sizeof ends / sizeof *ends; i++) {
+        strcat(strcpy(path, link), ends[i]);
+        printf("  here%s:", ends[i]);
+        for (size_t how = 0; how < sizeof hows / sizeof *hows; how++) {
+            int fd = openat(shm, path, hows[how], 0600);
+            printf(" %d", error(fd));
+            if (fd >= 0) close(fd);
+        }
+        printf("\n");
+    }
+    unlinkat(shm, link, 0);
+    close(shm);
+}
+
 int main(void) {
     static const char *const mounts[] = {"/dev/pts", "/dev", "/proc"};
     char directory[] = "/tmp/links-XXXXXX";
@@ -155,6 +178,8 @@ int main(void) {
     each(remounts);
     printf("contexts\n");
     contexts();
+    printf("in /dev/shm\n");
+    inside();
     printf("read-only\n");
     symlink("/dev/pts", "link");
     printf("  link: %d\n", error(mount(NULL, "link", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL)));

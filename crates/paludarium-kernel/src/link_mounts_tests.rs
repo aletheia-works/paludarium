@@ -676,3 +676,96 @@ fn a_file_is_linked_and_renamed_in_its_mount_however_it_is_named() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+/// A walk with `RESOLVE_NO_XDEV` stays on the mount its directory was opened
+/// on, whatever has been mounted over that directory since.
+#[test]
+fn a_walk_that_crosses_no_mount_starts_on_the_mount_its_folder_is_held_on() {
+    const FCHDIR: u64 = 81;
+    const OPENAT2: u64 = 437;
+    let mut wrong = Vec::new();
+    for kind in ["itself", "bind", "tmpfs"] {
+        for at in ["/dir", "/dev/dir"] {
+            let mut e = Env::new();
+            let up = at.trim_end_matches("dir");
+            for folder in [at, &format!("{at}/sub"), "/other", "/other/sub"] {
+                assert_eq!(e.on(MKDIR, folder, [0o755, 0]), 0, "{folder}");
+            }
+            for file in [
+                &format!("{at}/name"),
+                "/other/name",
+                &format!("{up}sibling"),
+            ] {
+                assert_eq!(e.on(MKNOD, file, [0o100_644, 0]), 0, "{file}");
+            }
+            assert_eq!(e.two(SYMLINK, "/", &format!("{up}top")), 0);
+            let sub = format!("{at}/sub");
+            let open = |e: &mut Env| {
+                [at, &sub].map(|path| {
+                    let fd = e.on(OPEN, path, [0o200_000, 0]);
+                    assert!(fd >= 0, "{path}: {fd}");
+                    fd as u64
+                })
+            };
+            let before = open(&mut e);
+            let from = match kind {
+                "itself" => at,
+                "bind" => "/other",
+                _ => "tmpfs",
+            };
+            let flags = if kind == "tmpfs" { 0 } else { 4096 };
+            let (from, on, tmpfs) = (e.put(1, from), e.put(2, at), e.put(3, "tmpfs"));
+            assert_eq!(e.call(MOUNT, [from, on, tmpfs, flags, 0]), 0);
+            if kind == "tmpfs" {
+                assert_eq!(e.on(MKDIR, &sub, [0o755, 0]), 0);
+                assert_eq!(e.on(MKNOD, &format!("{at}/name"), [0o100_644, 0]), 0);
+            }
+            let after = open(&mut e);
+            // From the folder and from the one in it: what the walk without
+            // the flag reaches, and whether it leaves the mount of the folder
+            // opened before the mount was made, and after.
+            let top = if up == "/" { 0 } else { -18 };
+            let walks = [
+                (0, ".", 0, 0),
+                (0, "..", 0, -18),
+                (0, "../sibling", 0, -18),
+                (0, "../top", top, -18),
+                (0, "../dir", -18, -18),
+                (0, "../dir/name", -18, -18),
+                (0, "name", 0, 0),
+                (0, "sub/../name", 0, 0),
+                (0, "sub/../../sibling", 0, -18),
+                (1, "..", 0, 0),
+                (1, "../name", 0, 0),
+                (1, "../..", 0, -18),
+                (1, "../../sibling", 0, -18),
+            ];
+            for (which, name, held, new) in walks {
+                for (when, dir, stays) in [
+                    ("before", before[which], held),
+                    ("after", after[which], new),
+                ] {
+                    for (flag, expected) in [(0, 0), (2, 0), (1, stays)] {
+                        for by in ["descriptor", "working folder"] {
+                            let from = if by == "descriptor" { dir } else { HERE };
+                            assert_eq!(e.call(FCHDIR, [dir, 0, 0, 0, 0]), 0);
+                            for (i, word) in [0, 0, flag].into_iter().enumerate() {
+                                e.m.write_u64(GuestAddr(OUT + i as u64 * 8), word).unwrap();
+                            }
+                            let path = e.put(0, name);
+                            let got = e.call(OPENAT2, [from, path, OUT, 24, 0]);
+                            if got >= 0 {
+                                e.call(CLOSE, [got as u64, 0, 0, 0, 0]);
+                            }
+                            if got.min(0) != expected {
+                                wrong.push(format!(
+                                    "{kind} on {at}, {by} {which} opened {when}, {name} with {flag}: {got}, not {expected}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

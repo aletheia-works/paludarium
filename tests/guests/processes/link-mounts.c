@@ -137,6 +137,46 @@ static void named(const char *label, const char *at) {
     check("unmount", umount(at));
 }
 
+/* Walks from the folder b/dir and the one in it, opened before something was
+ * mounted on b/dir and after: with no flag, without following a link of /proc
+ * and without crossing a mount. */
+static void since(const char *label, const char *base, const char *from) {
+    static const char *const names[2][9] = {
+        {".", "..", "../sibling", "../dir", "../dir/name", "name", "sub/../name", "sub/../../sibling", NULL},
+        {"..", "../name", "../..", "../../sibling", NULL},
+    };
+    int folders[2][2];
+    for (int when = 0; when < 2; when++) {
+        if (when) check("cover", from ? mount(from, "b/dir", NULL, MS_BIND, NULL) : mount("since", "b/dir", "tmpfs", 0, NULL));
+        if (when && !from) check("fill", mkdir("b/dir/sub", 0755) || close(open("b/dir/name", O_CREAT | O_WRONLY, 0644)));
+        folders[when][0] = open("b/dir", O_RDONLY | O_DIRECTORY);
+        folders[when][1] = open("b/dir/sub", O_RDONLY | O_DIRECTORY);
+        check("folders", folders[when][0] < 0 || folders[when][1] < 0);
+    }
+    for (int when = 0; when < 2; when++)
+        for (int which = 0; which < 2; which++) {
+            check("enter", fchdir(folders[when][which]));
+            printf("%s on it, from %s opened %s:", label, which ? "the one in it" : "the folder", when ? "after" : "before");
+            for (const char *const *name = names[which]; *name; name++) {
+                printf(" %s", *name);
+                for (uint64_t resolve = 0; resolve < 3; resolve++) {
+                    uint64_t how[3] = {O_RDONLY, 0, resolve == 1 ? 2 : resolve == 2 ? 1 : 0};
+                    long fd = syscall(437, folders[when][which], *name, how, sizeof how);
+                    printf(" %d", fd < 0 ? errno : 0);
+                    if (fd >= 0) close((int)fd);
+                    /* And as the working directory. */
+                    fd = syscall(437, AT_FDCWD, *name, how, sizeof how);
+                    printf("/%d", fd < 0 ? errno : 0);
+                    if (fd >= 0) close((int)fd);
+                }
+                printf("%s", name[1] ? "," : "\n");
+            }
+            close(folders[when][which]);
+        }
+    check("back", chdir(base));
+    check("uncover", umount("b/dir"));
+}
+
 int main(void) {
     char dir[] = "/tmp/link-mounts-XXXXXX";
     struct stat s;
@@ -235,13 +275,23 @@ int main(void) {
            linkat(AT_FDCWD, name, AT_FDCWD, "c/file", AT_SYMLINK_FOLLOW) ? errno : 0);
     close(fd);
 
-    char folder[64];
+    /* Every machine's runs share /dev. */
+    char folder[64], in_dev[64];
     snprintf(folder, sizeof folder, "%s/t", dir);
-    check("folders", mkdir(folder, 0755) || mkdir("/dev/link-mounts", 0755));
+    snprintf(in_dev, sizeof in_dev, "/dev/link-mounts-%d", (int)getpid());
+    check("folders", mkdir(folder, 0755) || mkdir(in_dev, 0755));
     named("a folder", folder);
-    named("one in /dev", "/dev/link-mounts");
+    named("one in /dev", in_dev);
     named("/dev/shm", "/dev/shm");
-    check("folders gone", rmdir(folder) || rmdir("/dev/link-mounts"));
+    check("folders gone", rmdir(folder) || rmdir(in_dev));
+
+    check("a tree", mkdir("b/dir", 0755) || mkdir("b/dir/sub", 0755) || mkdir("b/other", 0755) || mkdir("b/other/sub", 0755) ||
+                        close(open("b/dir/name", O_CREAT | O_WRONLY, 0644)) ||
+                        close(open("b/other/name", O_CREAT | O_WRONLY, 0644)) ||
+                        close(open("b/sibling", O_CREAT | O_WRONLY, 0644)));
+    since("itself", dir, "b/dir");
+    since("another folder", dir, "b/other");
+    since("a tmpfs", dir, NULL);
     check("clean", umount("a/e") || umount("c") || rmdir("c") || unlink("twice") || umount("a") || umount("b") || rmdir("a") || rmdir("b") || chdir("/") || rmdir(dir));
     printf("the end\n");
     return 0;

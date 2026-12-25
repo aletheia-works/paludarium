@@ -1485,16 +1485,17 @@ impl Files {
     /// last one or the root left if it is under that one ([`Left`]), as
     /// a walk from there stays on that mount.
     fn change_directory(&self, path: Vec<u8>) {
-        self.change_directory_out(path, None);
+        self.change_directory_out(path, None, None);
     }
     /// [`Self::change_directory`], or with `out` given, `fchdir`'s to the
     /// directory of a descriptor: out of the root of the mount the
     /// descriptor's own place left, if it did, as Linux's mark follows the
     /// dentry and not the path. One that did not stays out only under a
-    /// root that left a mount.
-    fn change_directory_out(&self, path: Vec<u8>, out: Option<Option<Left>>) {
+    /// root that left a mount. It is on the mount of unique ID `on`, the
+    /// descriptor's, if given, else on the one that is there now.
+    fn change_directory_out(&self, path: Vec<u8>, out: Option<Option<Left>>, on: Option<u64>) {
         let home = self.caches.hold(&*self.fs(), &path);
-        let mount = self.machine_fs().mount_unique(&path);
+        let mount = on.or_else(|| self.machine_fs().mount_unique(&path));
         let root = self.root();
         // Locked as [`Renaming::apply`] locks them.
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1527,10 +1528,11 @@ impl Files {
         &self,
         path: Vec<u8>,
         out: Option<Option<Left>>,
+        on: Option<u64>,
         task: Option<crate::proc::Held>,
     ) {
         let _entering = self.entering();
-        self.change_directory_out(path, out);
+        self.change_directory_out(path, out, on);
         self.set_cwd_task(task);
     }
     /// Makes failfs's root the working directory, for every task that
@@ -10844,11 +10846,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(inode) = end.inode(c)
             {
                 end.permission(c, &inode, crate::permissions::MAY_EXEC)?;
-                c.files.enter_directory(end.path, None, Some(end.task));
+                c.files
+                    .enter_directory(end.path, None, None, Some(end.task));
                 return Ok(0);
             }
             // The mount the descriptor `fchdir` takes left, if it did.
             let mut out: Option<Option<Left>> = None;
+            // And the one it is on, where another covers its place.
+            let mut on = None;
             let (p, stat) = if n == 80 {
                 directory_named(c, path(c, a[0])?)?
             } else {
@@ -10858,7 +10863,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         .left_mount()
                         .map(|(point, root)| Left { point, root }),
                 );
-                descriptor_entered(c, d)?
+                let held = d.file.mount_held();
+                let entered = descriptor_entered(c, d)?;
+                if let Some(held) = held.filter(|&held| held != mount_of(c, &entered.0)) {
+                    let mounts = c.files.fs().mounts();
+                    on = mounts.iter().find(|m| m.id == held).map(|m| m.unique);
+                }
+                entered
             };
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
@@ -10887,7 +10898,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 held_task(c, &p)
             };
-            c.files.enter_directory(p, out, task);
+            c.files.enter_directory(p, out, on, task);
             Ok(0)
         }
         161 => {
@@ -14084,6 +14095,38 @@ fn mount_of_name(c: &Context<'_>, path: &[u8]) -> u64 {
     let end = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
     (c.files.fs()).mount_id_at(&path[..end.max(1).min(path.len())], true)
 }
+/// The mount a walk that crosses none (`RESOLVE_NO_XDEV`) starts on and so
+/// stays on, whatever covers the directory it starts in since that was opened.
+struct StaysOn {
+    id: u64,
+    at: Vec<u8>,
+    /// Where other mounts are on it.
+    others: Vec<Vec<u8>>,
+}
+impl StaysOn {
+    /// That of the directory `dir`, a descriptor's or the working one; none for
+    /// a mount that is nowhere in the caller's namespace.
+    fn of(c: &Context<'_>, dir: u64) -> Result<Option<Self>, Errno> {
+        let mounts = c.files.fs().mounts();
+        let own = if dir as i32 == -100 {
+            let (_, on) = c.files.cwd_place()?;
+            on.and_then(|on| mounts.iter().find(|m| m.unique == on))
+        } else {
+            let on = c.files.descriptor(dir)?.file.mount_held();
+            on.and_then(|on| mounts.iter().find(|m| m.id == on))
+        };
+        Ok(own.map(|own| {
+            let on_it = |m: &&paludarium_vfs::MountPoint| m.parent == own.id && m.id != own.id;
+            Self {
+                id: own.id,
+                at: own.path.clone(),
+                others: (mounts.iter().filter(on_it))
+                    .map(|m| m.path.clone())
+                    .collect(),
+            }
+        }))
+    }
+}
 /// The path `openat2` opens for `raw` from `dir` with the `RESOLVE_*` flags
 /// `resolve`, as Linux's walk with them (`LOOKUP_NO_XDEV` and the rest)
 /// goes one name at a time, at most 40 symbolic links:
@@ -14150,6 +14193,16 @@ fn resolve_scoped(
         view = None;
     }
     InProc::see(&view);
+    // In a mounted proc file system `leave` tells, and an absolute path starts
+    // at the root as it is.
+    let on = if resolve & RESOLVE_NO_XDEV != 0
+        && view.is_none()
+        && (scoped || raw.first() != Some(&b'/'))
+    {
+        StaysOn::of(c, dir)?
+    } else {
+        None
+    };
     let mut root = split(&if scoped {
         start.clone()
     } else {
@@ -14259,7 +14312,11 @@ fn resolve_scoped(
                 }
                 let here = join(&parts);
                 let parent = join(&parts[..parts.len() - 1]);
-                if resolve & RESOLVE_NO_XDEV != 0 && mount_of(c, &parent) != mount_of(c, &here) {
+                let crossed = || match &on {
+                    Some(on) => on.at == here,
+                    None => mount_of(c, &parent) != mount_of(c, &here),
+                };
+                if resolve & RESOLVE_NO_XDEV != 0 && crossed() {
                     return Err(EXDEV);
                 }
                 parts.pop();
@@ -14276,7 +14333,11 @@ fn resolve_scoped(
             parts = leave(&mut view, &candidate, &mut root)?;
             candidate = join(&parts);
         }
-        if resolve & RESOLVE_NO_XDEV != 0 && mount_of(c, &candidate) != mount_of(c, &here) {
+        let crossed = || match &on {
+            Some(on) => on.others.contains(&candidate),
+            None => mount_of(c, &candidate) != mount_of(c, &here),
+        };
+        if resolve & RESOLVE_NO_XDEV != 0 && crossed() {
             return Err(EXDEV);
         }
         let last = pending.iter().all(|p| p.is_empty());
@@ -14343,9 +14404,10 @@ fn resolve_scoped(
                 None => own_link_target(c, &file),
             };
             if resolve & RESOLVE_NO_XDEV != 0
-                && target
-                    .as_deref()
-                    .is_none_or(|target| mount_of(c, target) != mount_of(c, &here))
+                && target.as_deref().is_none_or(|target| {
+                    let here = on.as_ref().map_or_else(|| mount_of(c, &here), |on| on.id);
+                    mount_of(c, target) != here
+                })
             {
                 return Err(EXDEV);
             }
@@ -14395,7 +14457,10 @@ fn resolve_scoped(
                 return Err(EXDEV);
             }
             if resolve & RESOLVE_NO_XDEV != 0
-                && mount_of(c, &join(&parts)) != mount_of(c, &join(&root))
+                && on
+                    .as_ref()
+                    .map_or_else(|| mount_of(c, &join(&parts)), |on| on.id)
+                    != mount_of(c, &join(&root))
             {
                 return Err(EXDEV);
             }

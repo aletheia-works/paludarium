@@ -370,14 +370,8 @@ impl Stream {
     /// others go at once.
     pub fn write_ended(&self, buf: &[u8]) -> Result<(usize, u64), Errno> {
         let mut s = self.lock();
-        if let Phase::Failed(e) = s.phase {
-            return Err(e);
-        }
-        if s.send_shut || s.closed {
-            return Err(Errno::EPIPE);
-        }
-        let room = s.send_limit.saturating_sub(s.sending.len());
-        if s.phase == Phase::Connecting || room == 0 {
+        let room = Self::sendable(&s)?;
+        if room == 0 && !buf.is_empty() {
             return Err(Errno::EAGAIN);
         }
         let n = buf.len().min(room);
@@ -387,6 +381,23 @@ impl Stream {
         drop(s);
         self.kick();
         Ok((n, end))
+    }
+    /// The room a write finds, or the error of one of any length.
+    fn sendable(s: &State) -> Result<usize, Errno> {
+        match s.phase {
+            Phase::Failed(e) => Err(e),
+            _ if s.send_shut || s.closed => Err(Errno::EPIPE),
+            Phase::Connecting => Err(Errno::EAGAIN),
+            Phase::Open => Ok(s.send_limit.saturating_sub(s.sending.len())),
+        }
+    }
+    /// What a write looks at before its bytes ([`Self::write`]): `EAGAIN`
+    /// when it would take none of them now, and its other errors.
+    pub fn check_write(&self) -> Result<(), Errno> {
+        match Self::sendable(&self.lock())? {
+            0 => Err(Errno::EAGAIN),
+            _ => Ok(()),
+        }
     }
     /// Ends this side's sending once what is queued has gone.
     pub fn shutdown_write(&self) {

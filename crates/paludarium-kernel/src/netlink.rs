@@ -7461,12 +7461,12 @@ pub(crate) fn dispatch(
         55 => get_option(c, socket, a),
         44 => {
             let len = crate::sockets::user_buffer(a[1], a[2])?;
-            let to = if a[4] != 0 && a[5] != 0 {
-                Some(address(&crate::inet::read_raw(c, a[4], a[5])?)?)
+            let name = if a[4] != 0 && a[5] != 0 {
+                Some(crate::inet::read_raw(c, a[4], a[5])?)
             } else {
                 None
             };
-            check_send(socket, len, a[3], to, sender)?;
+            let to = check_send(socket, len, a[3], name.as_deref(), sender)?;
             let mut bytes = vec![0; len];
             c.mem
                 .read(GuestAddr(a[1]), &mut bytes)
@@ -7475,12 +7475,12 @@ pub(crate) fn dispatch(
         }
         46 => {
             let header = crate::sockets::message_header(c, a[1], false)?;
-            let to = match header.name {
-                Some((at, len)) => Some(address(&crate::inet::read_raw(c, at, len as u64)?)?),
+            let name = match header.name {
+                Some((at, len)) => Some(crate::inet::read_raw(c, at, len as u64)?),
                 None => None,
             };
             let len = header.iov.iter().map(|&(_, len)| len).sum();
-            check_send(socket, len, a[2], to, sender)?;
+            let to = check_send(socket, len, a[2], name.as_deref(), sender)?;
             let mut bytes = Vec::new();
             header.memory().gather(c, &mut bytes)?;
             send(c, socket, &bytes, a[2], to, sender)
@@ -7653,22 +7653,28 @@ pub(crate) fn write(
 fn returned(n: usize, length: usize, flags: u64) -> u64 {
     (if flags & MSG_TRUNC != 0 { length } else { n }) as u64
 }
-/// What a send of `len` bytes to `to`, with sendto's or sendmsg's
-/// `flags`, checks before its bytes are copied, as `netlink_sendmsg`: urgent
-/// data is `EOPNOTSUPP`, then [`NetlinkSocket::checked`].
+/// What a send of `len` bytes to the address `name`, with sendto's or
+/// sendmsg's `flags`, checks before its bytes are copied, as
+/// `netlink_sendmsg`: urgent data is `EOPNOTSUPP` and no bytes `ENODATA`,
+/// then the address ([`address`]), which it gives, and
+/// [`NetlinkSocket::checked`].
 fn check_send(
     socket: &NetlinkSocket,
     len: usize,
     flags: u64,
-    to: Option<(u32, u32)>,
+    name: Option<&[u8]>,
     sender: Sender,
-) -> Result<(), Errno> {
+) -> Result<Option<(u32, u32)>, Errno> {
     if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
     }
+    if len == 0 {
+        return Err(crate::sockets::ENODATA);
+    }
+    let to = name.map(address).transpose()?;
     let sender = sender.sending_to(to.is_some());
     let mut s = socket.lock();
-    socket.checked(&mut s, len, to, sender).map(|_| ())
+    socket.checked(&mut s, len, to, sender).map(|_| to)
 }
 /// [`check_send`] for a `write` of `len` bytes to `file`, if it is a
 /// netlink socket.
@@ -7678,7 +7684,7 @@ pub(crate) fn check_write(
     len: usize,
 ) -> Result<(), Errno> {
     match of(file) {
-        Some(socket) => check_send(socket, len, 0, None, socket.sender(c)),
+        Some(socket) => check_send(socket, len, 0, None, socket.sender(c)).map(|_| ()),
         None => Ok(()),
     }
 }

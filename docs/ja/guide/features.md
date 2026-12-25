@@ -8808,6 +8808,14 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     - TCP の `sendmsg` は、`sock_cmsg_send` と同じく `SOL_SOCKET` の制御メッセージを確かめ、
       どのエラーも `EINVAL` にします（`tcp_sendmsg_locked`）。その `SO_TIMESTAMPING` は
       その書き込みのタイムスタンプを求め、`SCM_TS_OPT_ID` は `EINVAL` です。
+  - **何も送らない送信と、存在しないメモリからの送信**：送信は、先にソケットを確かめます。送信を
+    終えたソケットは `EPIPE`（TCP と AF_UNIX のストリームでは `SIGPIPE` も）、つながっていない
+    ソケットはそれぞれのエラー、空きのないノンブロッキングのソケットは `EAGAIN` で、メモリの
+    `EFAULT` はそのあとです。0 バイトの `writev` はどのソケットでも 0 で、データグラムを
+    送りません。0 バイトの `write`、`sendto`、`sendmsg` は送ります。netlink のソケットでは、この
+    3 つは `ENODATA` です。
+  - **データを読まないまま閉じた相手**：AF_UNIX のストリームとパケットのソケットには `ECONNRESET` が残り、
+    次の読み込みか `SO_ERROR`、パケットのソケットでは次の送信も、1 度だけそれを返します。
   - **フォールトする書き出し**：受け取ったデータは、`read` と `readv` でも、`skb_copy_datagram_msg` と同じく、
     フォールトするページの前まで写します。マップされていないページがデータより後ろにある
     バッファーには全部を写します。そのページにかかる UDP のデータグラムは、`udp_recvmsg` と

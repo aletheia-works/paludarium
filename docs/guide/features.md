@@ -10536,6 +10536,16 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
       `sock_cmsg_send` does, any error being `EINVAL`
       (`tcp_sendmsg_locked`). Its `SO_TIMESTAMPING` asks for that write's
       stamps, and `SCM_TS_OPT_ID` is `EINVAL`.
+  - **Sends of nothing, or from memory that is not there**: a send looks at
+    its socket first. One whose sending has ended is `EPIPE` (with
+    `SIGPIPE` for a TCP or AF_UNIX stream), one that is not connected its
+    own error, and a nonblocking one without room `EAGAIN`; only then is the
+    memory `EFAULT`. A `writev` of no bytes is 0 on every socket and sends no
+    datagram, though a `write`, `sendto` or `sendmsg` of none does. A
+    netlink socket gives those three `ENODATA`.
+  - **A peer that closes with data unread** leaves an AF_UNIX stream or
+    packet socket `ECONNRESET`, which its next read, a packet socket's next
+    send or `SO_ERROR` gives, once.
   - **Copy-outs that fault**: received data is copied out, by `read` and
     `readv` too, up to the page that faults, as `skb_copy_datagram_msg` copies it; a buffer whose
     unmapped page lies past the data copies it all. A UDP datagram that

@@ -121,6 +121,103 @@ impl paludarium_host::Host for ReaderLeavesHost {
         Ok(())
     }
 }
+/// A send looks at its socket before memory that is not there, and only then
+/// gives `EFAULT`. A `writev` of no bytes sends nothing, a netlink socket
+/// refuses to send none, and a full TCP socket takes none.
+#[test]
+fn a_send_looks_at_its_socket_before_its_memory() {
+    const NONBLOCK: u64 = 0o4000;
+    let (pair, sigpipes, name, len) = (DATA, DATA + 0x10, DATA + 0x100, DATA + 0x200);
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    // SIGPIPE blocked, to see it pending.
+    f.mem.write_u64(GuestAddr(sigpipes), 1 << 12).unwrap();
+    assert_eq!(f.ret(14, &[0, sigpipes, 0, 8]), 0);
+    let faults = |f: &mut Fixture, fd: u64, error: Errno, pipe: bool| {
+        // write, sendto, and sendto with MSG_NOSIGNAL.
+        for (number, flags) in [(1, 0), (44, 0), (44, 0x4000)] {
+            f.thread.state.pending.clear();
+            let got = f.ret(number, &[fd, 8, 4, flags, 0, 0]);
+            assert_eq!(got, errno(error), "{number} {flags:x}");
+            let raised = f.thread.state.pending.iter().any(|s| s.number == 13);
+            assert_eq!(raised, pipe && flags == 0, "{number} {flags:x}");
+        }
+    };
+    let ends = |f: &mut Fixture, kind: u64| {
+        assert_eq!(f.ret(53, &[1, kind | NONBLOCK, 0, pair]), 0);
+        let both = f.mem.read_u64(GuestAddr(pair)).unwrap();
+        (both & 0xffff_ffff, both >> 32)
+    };
+    let fill = |f: &mut Fixture, fd: u64| {
+        let full = (0..100_000).find(|_| f.ret(1, &[fd, DATA, 0x1000]) == errno(Errno::EAGAIN));
+        assert!(full.is_some());
+    };
+
+    let tcp = f.ret(41, &[2, 1, 0]);
+    faults(&mut f, tcp, Errno::EPIPE, true);
+    let listener = f.ret(41, &[2, 1, 0]);
+    let mut address = [0; 16];
+    address[0] = 2;
+    address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    f.mem.write(GuestAddr(name), &address).unwrap();
+    f.mem.write(GuestAddr(len), &16u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(49, &[listener, name, 16]), 0);
+    assert_eq!(f.ret(50, &[listener, 1]), 0);
+    assert_eq!(f.ret(51, &[listener, name, len]), 0);
+    assert_eq!(f.ret(42, &[tcp, name, 16]), 0);
+    faults(&mut f, tcp, Errno::EFAULT, false);
+    assert_eq!(f.ret(72, &[tcp, 4, NONBLOCK]), 0);
+    fill(&mut f, tcp);
+    assert_eq!(f.ret(1, &[tcp, DATA, 0]), 0);
+    assert_eq!(f.ret(48, &[tcp, 1]), 0);
+    faults(&mut f, tcp, Errno::EPIPE, true);
+
+    for kind in [2, 5] {
+        let (own, peer) = ends(&mut f, kind);
+        faults(&mut f, own, Errno::EFAULT, false);
+        // A writev of one empty part, then of none.
+        f.mem.write_u64(GuestAddr(name), DATA).unwrap();
+        f.mem.write_u64(GuestAddr(name + 8), 0).unwrap();
+        for parts in [1, 0] {
+            assert_eq!(f.ret(20, &[own, name, parts]), 0);
+        }
+        assert_eq!(f.ret(45, &[peer, DATA, 1, 0, 0, 0]), errno(Errno::EAGAIN));
+        fill(&mut f, own);
+        faults(&mut f, own, Errno::EAGAIN, false);
+        assert_eq!(f.ret(48, &[own, 1]), 0);
+        faults(&mut f, own, Errno::EPIPE, false);
+    }
+    let (own, peer) = ends(&mut f, 5);
+    assert_eq!(f.ret(3, &[peer]), 0);
+    faults(&mut f, own, Errno::EPIPE, false);
+    // What the peer left unread resets this end, once.
+    for (kind, sends) in [(1, false), (5, true)] {
+        let (own, peer) = ends(&mut f, kind);
+        assert_eq!(f.ret(1, &[own, DATA, 1]), 1);
+        assert_eq!(f.ret(3, &[peer]), 0);
+        if sends {
+            assert_eq!(f.ret(1, &[own, 8, 1]), errno(Errno(104)));
+        } else {
+            assert_eq!(f.ret(1, &[own, DATA, 1]), errno(Errno::EPIPE));
+            assert_eq!(f.ret(0, &[own, DATA, 1]), errno(Errno(104)));
+        }
+        assert_eq!(f.ret(0, &[own, DATA, 1]), 0);
+    }
+    // MSG_OOB, which a packet socket refuses once it is connected.
+    assert_eq!(f.ret(44, &[own, DATA, 1, 1, 0, 0]), errno(Errno(95)));
+    let packet = f.ret(41, &[1, 5, 0]);
+    assert_eq!(f.ret(44, &[packet, DATA, 1, 1, 0, 0]), errno(Errno(107)));
+
+    // An empty writev of a stream or a UDP socket connected to none is 0.
+    for (family, kind) in [(1, 1), (2, 2)] {
+        let fd = f.ret(41, &[family, kind, 0]);
+        assert_eq!(f.ret(20, &[fd, name, 1]), 0, "{family}");
+    }
+    let netlink = f.ret(41, &[16, 3, 0]);
+    assert_eq!(f.ret(1, &[netlink, DATA, 0]), errno(Errno(61)));
+    assert_eq!(f.ret(44, &[netlink, DATA, 0, 0, 0, 0]), errno(Errno(61)));
+    assert_eq!(f.ret(20, &[netlink, name, 1]), 0);
+}
 #[test]
 fn a_stdout_write_whose_reader_leaves_after_a_part_raises_sigpipe() {
     // As a pipe's write: the part written, with SIGPIPE; then EPIPE.

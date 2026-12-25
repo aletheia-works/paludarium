@@ -7385,12 +7385,20 @@ fn written_from<'s>(
             }
         } else if let Some(socket) = crate::inet::of(file).filter(|s| s.is_stream()) {
             // TCP sends the pieces before the one that faults.
-            let error = faulted(c);
             take = socket.sent_before_fault(&c.process.fragment, readable.min(len), len);
+            if take == 0 {
+                let (nosignal, dontwait) = (flags & RWF_NOSIGNAL != 0, flags & RWF_NOWAIT != 0);
+                crate::inet::before_bytes(c, file, socket, nosignal, dontwait)?;
+            }
+            let error = faulted(c);
             if take == 0 {
                 return Err(error);
             }
         } else {
+            if let Some(socket) = crate::sockets::endpoint(file) {
+                let (nosignal, dontwait) = (flags & RWF_NOSIGNAL != 0, flags & RWF_NOWAIT != 0);
+                crate::sockets::before_bytes(c, file, socket, nosignal, dontwait)?;
+            }
             // One of `/proc` reads what its operation needs of it, or fails.
             let position = at.or_else(|| file.seek(0, 1).ok()).unwrap_or(0);
             if let Some(needed) = proc_write_reads(file, len, position) {
@@ -8355,12 +8363,13 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     if !file.operations().has(true) {
         return Err(Errno::EINVAL);
     }
+    let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
+    let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+    // The file hears nothing of no bytes: no socket sends an empty datagram.
+    if total == 0 {
+        return Ok(0);
+    }
     if crate::sockets::pipe(&file).is_some() {
-        let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
-        let total = segments.iter().map(|(_, length)| length).sum::<usize>();
-        if total == 0 && flags != 0 {
-            return Ok(0);
-        }
         let flags = rw_flags(&file, flags, true)?;
         let nosignal = flags & RWF_NOSIGNAL != 0;
         let written = pipe_write(
@@ -8376,10 +8385,6 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     // An AF_UNIX stream sends the parts before the page that faults.
     if crate::sockets::endpoint(&file).is_some_and(|s| s.sends_in_parts()) {
-        let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
-        if segments.iter().all(|&(_, length)| length == 0) && flags != 0 {
-            return Ok(0);
-        }
         let flags = rw_flags(&file, flags, true)?;
         let written = crate::sockets::write_guest(
             c,
@@ -8391,8 +8396,6 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         return sync_written(&file, flags, written);
     }
     if crate::inet::of(&file).is_some_and(|s| !s.is_stream()) {
-        let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
-        let total = segments.iter().map(|(_, length)| length).sum::<usize>();
         let flags = rw_flags(&file, flags, true)?;
         let written = crate::inet::write_guest(
             c,
@@ -8403,11 +8406,6 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
             flags & RWF_NOWAIT != 0,
         )?;
         return sync_written(&file, flags, written);
-    }
-    let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
-    let total = segments.iter().map(|(_, length)| length).sum::<usize>();
-    if total == 0 {
-        return Ok(0);
     }
     if let Some(position) = position_asked(c, &file, total as u64, flags) {
         area(&file, total as u64, position)?;

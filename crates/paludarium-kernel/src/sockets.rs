@@ -2421,14 +2421,35 @@ pub(crate) fn access_ok_u64(at: u64, len: u64) -> Result<(), Errno> {
         _ => Err(Errno::EFAULT),
     }
 }
-/// The bytes of `memory`, in order, as a send copies them in: up to the
-/// first page that cannot be read, and whether one could not. Only a stream
-/// sends what it copied before the fault ([`SocketPairEnd::send_copied`]);
-/// any other socket's send is EFAULT.
+/// Before the `EFAULT` of a datagram or packet that cannot be read: its send
+/// first waits for room in the send buffer (`sock_alloc_send_pskb`), after
+/// [`SocketPairEnd::check_datagram_send`].
+pub(crate) fn before_bytes(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &SocketPairEnd,
+    nosignal: bool,
+    dontwait: bool,
+) -> Result<(), Errno> {
+    if !socket.pair.messages() {
+        return Ok(());
+    }
+    crate::files::write_total(c, file, 0, nosignal, dontwait, |_, _| {
+        socket.check_room().map(|()| 0)
+    })
+    .map(|_| ())
+}
+/// The bytes of `memory`, in order, as a send with `flags` copies them in: up
+/// to the first page that cannot be read, and whether one could not. Only a
+/// stream sends what it copied before the fault
+/// ([`SocketPairEnd::send_copied`]); any other socket's send is EFAULT, after
+/// what comes before its bytes ([`before_bytes`]).
 fn copied_in(
-    c: &Context<'_>,
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
     socket: &SocketPairEnd,
     memory: crate::files::Memory<'_>,
+    flags: u64,
 ) -> Result<(Vec<u8>, bool), Errno> {
     let crate::files::Memory::Guest(segments) = memory else {
         let mut bytes = Vec::new();
@@ -2445,6 +2466,8 @@ fn copied_in(
             continue;
         }
         if !socket.sends_in_parts() {
+            let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
+            before_bytes(c, file, socket, nosignal, dontwait)?;
             return Err(Errno::EFAULT);
         }
         bytes.truncate(start + crate::inotify::readable(c, base, len));
@@ -2560,7 +2583,7 @@ pub(crate) fn write_guest(
             &sender,
         );
     }
-    let (bytes, faulted) = copied_in(c, socket, crate::files::Memory::Guest(segments))?;
+    let (bytes, faulted) = copied_in(c, file, socket, crate::files::Memory::Guest(segments), 0)?;
     let sender = Sender::process(c);
     crate::files::write_with(c, file, &bytes, nosignal, dontwait, |b| {
         socket.send_copied(None, b, &mut Passed::new(), &sender, faulted)
@@ -2589,6 +2612,7 @@ fn send_to_file(
             .map_err(|_| Errno::EFAULT)?;
     }
     let socket = as_socket(&file)?;
+    socket.check_packet_send()?;
     socket.check_out_of_band_send(a[3], true, len)?;
     let lookup = !address.is_empty() && check_address(socket, &address, len)?;
     socket.check_out_of_band_send(a[3], false, len)?;
@@ -2607,7 +2631,7 @@ fn send_to_file(
             &sender,
         );
     }
-    let (bytes, faulted) = copied_in(c, socket, crate::files::Memory::Guest(&one))?;
+    let (bytes, faulted) = copied_in(c, &file, socket, crate::files::Memory::Guest(&one), a[3])?;
     let to = if lookup {
         let names = socket
             .unix()
@@ -2721,8 +2745,9 @@ fn send_message_file(
     c.mem
         .read(GuestAddr(header.control), &mut control)
         .map_err(|_| Errno::EFAULT)?;
-    let (mut passed, credentials) = control_messages(c, &control)?;
     let socket = as_socket(&file)?;
+    socket.check_packet_send()?;
+    let (mut passed, credentials) = control_messages(c, &control)?;
     let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
     socket.check_out_of_band_send(a[2], true, total)?;
     // The address is checked, and the data then copied, in the protocol's
@@ -2749,7 +2774,7 @@ fn send_message_file(
         drop(passed);
         return result;
     }
-    let (bytes, faulted) = copied_in(c, socket, header.memory())?;
+    let (bytes, faulted) = copied_in(c, &file, socket, header.memory(), a[2])?;
     let to = if lookup {
         let names = socket
             .unix()
@@ -4438,10 +4463,6 @@ struct Side {
     /// A pipe's buffers over `bytes`, oldest first ([`PipeBuf`]); empty for
     /// a socket.
     pipe_bufs: VecDeque<PipeBuf>,
-    /// An AF_UNIX client whose connection a listener closed before it was
-    /// accepted: its next read is `ECONNRESET` (`unix_release_sock` sets
-    /// `sk_err`), once.
-    reset: bool,
     /// Remaining bytes per successful write, to retain poll callbacks when
     /// a peer consumes one write while later writes remain unread, and the
     /// descriptors the write passed.
@@ -4456,8 +4477,11 @@ struct Side {
     /// SOCK_DGRAM: a send found the peer closed, so this side has no peer
     /// any more (`ECONNREFUSED` once, then `ENOTCONN`).
     disconnected: bool,
-    /// A datagram socket's pending error, as Linux's `sk_err`: what its
-    /// next read, send or `SO_ERROR` gives, once; `POLLERR` until then.
+    /// The pending error, as Linux's `sk_err`: what the next read,
+    /// `SO_ERROR` or, but for a stream, send gives, once; `POLLERR` until
+    /// then. `ECONNRESET` on a stream or packet socket whose peer closed
+    /// with data it had not read, or before it was accepted
+    /// (`unix_release_sock`).
     error: Option<Errno>,
     /// `F_SETOWN` and `F_SETSIG`: who this end's `O_ASYNC` signals and a
     /// stream's out-of-band byte for it (SIGURG) go to, and with what.
@@ -4505,6 +4529,15 @@ struct Side {
     /// `SO_TIMESTAMP` and its kin: what this end receives as messages comes
     /// with the time it was sent.
     timestamps: Timestamps,
+}
+impl Side {
+    /// Whether it was sent something it did not read, as `unix_release_sock`
+    /// looks: an empty message at the front is passed over, as what is left
+    /// of an out-of-band byte is.
+    fn holds_unread(&self) -> bool {
+        let passed = self.writes.front().is_some_and(|write| write.len == 0);
+        !self.bytes.is_empty() || self.writes.len() > usize::from(passed)
+    }
 }
 impl Side {
     /// It woke its waiters for input: the generation moves, and who has
@@ -4971,7 +5004,7 @@ impl SocketPairEnd {
         let notice = {
             let mut sides = self.lock_sides();
             let peer = &mut sides[1 - self.side];
-            peer.reset = true;
+            peer.error = Some(Errno(104));
             peer.wake_input();
             Self::notice(&sides, 1 - self.side, Reason::Error)
         };
@@ -5282,10 +5315,6 @@ impl SocketPairEnd {
                 && let Some(error) = own.error.take()
             {
                 return Err(error);
-            }
-            if own.reset && own.bytes.is_empty() && own.writes.is_empty() {
-                own.reset = false;
-                return Err(Errno(104));
             }
         }
         if buf.is_empty() && !message {
@@ -5994,6 +6023,9 @@ impl Drop for SocketPairEnd {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         sides[self.side].closed = true;
+        if !self.is_pipe() && self.pair.kind != SOCK_DGRAM && sides[self.side].holds_unread() {
+            sides[1 - self.side].error = Some(Errno(104));
+        }
         sides[1 - self.side].wake_input();
         // The last writer of a pipe gives its reader `POLL_IN`, its last
         // reader the writer `POLL_OUT` (`pipe_release`); a stream or packet
@@ -6292,7 +6324,7 @@ impl FileHandle for SocketPairEnd {
         } else {
             self.writable()
         };
-        let mask = (u32::from(own.reset) * 0x8)
+        let mask = (u32::from(own.error.is_some()) * 0x8)
             | (u32::from(writable) * OUT)
             | (u32::from(readable || eof) * IN)
             | (u32::from(urgent) * PRI)
@@ -6458,16 +6490,14 @@ impl SocketPairEnd {
     /// that passes credentials is autobound, then the size (`EMSGSIZE`) and
     /// this end's shutdown (`EPIPE`, as `sock_alloc_send_pskb` finds it).
     /// A packet socket's send, which `unix_seqpacket_sendmsg` hands to it
-    /// once the socket is connected (`ENOTCONN`), checks as far as the size
-    /// here, and the rest as it sends.
+    /// once the socket is connected ([`Self::check_packet_send`]), finds the
+    /// shutdown in its peer's too ([`Self::ended`]).
     pub(crate) fn check_datagram_send(&self, len: usize) -> Result<(), Errno> {
         let packet = self.pair.kind == SOCK_SEQPACKET;
         if !packet && self.pair.kind != SOCK_DGRAM {
             return Ok(());
         }
-        if packet && self.unconnected.load(Ordering::SeqCst) {
-            return Err(Errno(107));
-        }
+        self.check_packet_send()?;
         if let Some(own) = self.unix()
             && self.passes_any()
         {
@@ -6476,16 +6506,49 @@ impl SocketPairEnd {
         if len > self.max_datagram() {
             return Err(Errno(90)); // EMSGSIZE
         }
-        if packet {
+        if let Some(error) = self.take_error() {
+            return Err(error);
+        }
+        let sides = self.lock_sides();
+        if sides[self.side].write_shutdown || packet && self.ended(&sides) {
+            return Err(Errno(32));
+        }
+        Ok(())
+    }
+    /// Whether the peer's close or its shutdown of reading ended this packet
+    /// socket's sending, as `unix_release_sock` and `unix_shutdown` give the
+    /// peer `SEND_SHUTDOWN`.
+    fn ended(&self, sides: &[Side; 2]) -> bool {
+        let peer = &sides[1 - self.side];
+        peer.closed || peer.read_shutdown
+    }
+    /// What `unix_seqpacket_sendmsg` checks of a packet socket before all
+    /// else of a send: its pending error, and that it is connected.
+    fn check_packet_send(&self) -> Result<(), Errno> {
+        if self.pair.kind != SOCK_SEQPACKET {
             return Ok(());
         }
         if let Some(error) = self.take_error() {
             return Err(error);
         }
-        if self.lock_sides()[self.side].write_shutdown {
-            return Err(Errno(32));
+        if self.unconnected.load(Ordering::SeqCst) {
+            return Err(Errno(107));
         }
         Ok(())
+    }
+    /// Whether the send buffer has room for a datagram or packet, `EAGAIN`
+    /// without, once nothing else refuses one.
+    fn check_room(&self) -> Result<(), Errno> {
+        self.check_datagram_send(0)?;
+        let full = self.sent.now() >= self.send_buffer();
+        NO_ROOM.set(full);
+        if !full {
+            return Ok(());
+        }
+        let mut sides = self.lock_sides();
+        let own = &mut sides[self.side];
+        own.no_space |= own.registration.is_some();
+        Err(Errno::EAGAIN)
     }
     /// The pending error, which goes with this (`sock_error`).
     pub(crate) fn take_error(&self) -> Option<Errno> {
@@ -6717,10 +6780,7 @@ impl SocketPairEnd {
             // A message goes whole or not at all, and an empty one is a
             // message too. It takes of the sender's send buffer what a
             // datagram does, which bounds it, not the peer's unread bytes.
-            if sides[self.side].write_shutdown
-                || sides[1 - self.side].closed
-                || sides[1 - self.side].read_shutdown
-            {
+            if sides[self.side].write_shutdown || self.ended(&sides) {
                 return Err(Errno(32));
             }
             let full = self.sent.now() >= self.send_buffer();

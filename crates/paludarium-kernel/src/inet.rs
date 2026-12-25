@@ -5307,21 +5307,44 @@ impl InetSocket {
             let last = bytes[..*n].last().copied().filter(|_| push.urgent);
             link.wrote(side, *n, last);
         }
-        match written {
+        written
+            .map(|n| (n, end))
+            .map_err(|e| self.refused_send(&mut s, &stream, e, was_open))
+    }
+    /// The error of a TCP send that `stream`, open before it if `was_open`,
+    /// refused with `e`.
+    fn refused_send(&self, s: &mut State, stream: &Stream, e: Errno, was_open: bool) -> Errno {
+        if e == Errno::EAGAIN {
+            if was_open {
+                self.signals.full();
+            }
+            e
+        } else if e != Errno::EPIPE || matches!(stream.phase(), Phase::Failed(_)) {
             // A failed connection's error goes once, as `sk_stream_error`
             // takes it.
-            Err(e)
-                if e != Errno::EAGAIN
-                    && (e != Errno::EPIPE || matches!(stream.phase(), Phase::Failed(_))) =>
-            {
-                Err(s.error.take().unwrap_or(Errno::EPIPE))
-            }
-            Err(e) if e == Errno::EAGAIN && was_open => {
-                self.signals.full();
-                Err(e)
-            }
-            result => result.map(|n| (n, end)),
+            s.error.take().unwrap_or(Errno::EPIPE)
+        } else {
+            e
         }
+    }
+    /// What a TCP send looks at before the first of its bytes, as
+    /// `tcp_sendmsg_locked`: a connection that is open, for sending too,
+    /// and has room.
+    fn check_stream_send(&self) -> Result<(), Errno> {
+        self.settle();
+        let mut s = self.lock();
+        s.note();
+        let Some(stream) = s.stream.clone() else {
+            return Err(Errno::EPIPE);
+        };
+        let was_open = stream.phase() == Phase::Open;
+        let checked = stream.check_write().and_then(|()| {
+            if self.lowat_takes(&s, 1) == 0 {
+                return Err(Errno::EAGAIN);
+            }
+            Ok(())
+        });
+        checked.map_err(|e| self.refused_send(&mut s, &stream, e, was_open))
     }
 
     /// Starts connecting to `address`, or goes on with a connection already
@@ -10170,7 +10193,7 @@ pub(crate) fn dispatch(
                 let (bytes, fault) = datagram_bytes(c, &[(a[1], len)], len);
                 return send(c, file, socket, (&bytes, fault), a[3], to);
             }
-            let take = stream_sendable(c, socket, &[(a[1], len)], len)?;
+            let take = stream_sendable(c, file, socket, &[(a[1], len)], (len, a[3]))?;
             let mut bytes = vec![0; take];
             c.mem
                 .read(GuestAddr(a[1]), &mut bytes)
@@ -10239,7 +10262,7 @@ pub(crate) fn dispatch(
                     datagram_bytes(c, segments, len)
                 }
                 crate::files::Memory::Guest(segments) => {
-                    let take = stream_sendable(c, socket, segments, len)?;
+                    let take = stream_sendable(c, file, socket, segments, (len, a[2]))?;
                     flags = cut_short(flags, take, len);
                     (stream_bytes(c, segments, take)?, None)
                 }
@@ -11202,15 +11225,32 @@ impl PageFragment {
         self.offset = Some(after);
     }
 }
-/// How many bytes of `segments`, `len` in all, a TCP send takes: all of
-/// them when they can all be read, else the pieces before the fault
-/// ([`InetSocket::sent_before_fault`]), and with none of those the copy's
-/// `EFAULT`, which counts the fault as the copy takes it.
+/// Before the `EFAULT` of a TCP send none of whose bytes go: it first waits
+/// for its connection and for room, and takes that connection's error, with
+/// `EPIPE`'s `SIGPIPE` unless `nosignal`.
+pub(crate) fn before_bytes(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &InetSocket,
+    nosignal: bool,
+    dontwait: bool,
+) -> Result<(), Errno> {
+    crate::files::write_total(c, file, 0, nosignal, dontwait, |_, _| {
+        socket.check_stream_send().map(|()| 0)
+    })
+    .map(|_| ())
+}
+/// How many bytes of `segments`, `len` in all, a TCP send with `flags`
+/// takes: all of them when they can all be read, else the pieces before the
+/// fault ([`InetSocket::sent_before_fault`]), and with none of those what
+/// comes before them ([`before_bytes`]), then the copy's `EFAULT`, which
+/// counts the fault as the copy takes it.
 fn stream_sendable(
-    c: &Context<'_>,
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
     segments: &[(u64, usize)],
-    len: usize,
+    (len, flags): (usize, u64),
 ) -> Result<usize, Errno> {
     if segments
         .iter()
@@ -11226,11 +11266,16 @@ fn stream_sendable(
             break;
         }
     }
+    let take = socket.sent_before_fault(&c.process.fragment, readable.min(len), len);
+    if take == 0 {
+        let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
+        before_bytes(c, file, socket, nosignal, dontwait)?;
+    }
     let error = segments
         .iter()
         .find_map(|&(base, length)| c.copy_checked(base, length, false).err())
         .unwrap_or(Errno::EFAULT);
-    match socket.sent_before_fault(&c.process.fragment, readable.min(len), len) {
+    match take {
         0 => Err(error),
         take => Ok(take),
     }

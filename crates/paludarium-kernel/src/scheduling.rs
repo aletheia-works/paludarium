@@ -7,6 +7,7 @@
 //! `sched_fork` and `copy_io` pass them on; the host still schedules every
 //! guest thread as a normal one.
 
+use paludarium_host::blocked::{Answer, Look};
 use paludarium_types::Errno;
 
 pub(crate) const SCHED_NORMAL: u32 = 0;
@@ -78,8 +79,9 @@ pub(crate) enum Wake {
     Counted,
     /// A wait of it has ended, and has left its time out of the CPU time.
     Waited,
-    /// Another task set its attributes while it slept, in a wait that may
-    /// not know of it: its time is still to be left out too.
+    /// The time until the call ends is still to be left out too: it is not
+    /// measured, or another task set its attributes while it slept, in a wait
+    /// that may not know of it.
     Set,
 }
 
@@ -478,22 +480,37 @@ pub(crate) struct Left {
     /// behind, until the next recount; less what a recount before the
     /// 0-lag time of a task left out, which comes off again at that time.
     stale: i64,
+    /// The shares of tasks made normal past their 0-lag time between two
+    /// parts of a wait: `stale` if the task slept on, and nothing if it had
+    /// been woken, which it tells as it goes on. They count until then.
+    unsure: Vec<(std::sync::Arc<Answer>, i64)>,
 }
 
 impl Left {
     /// What they take at `now`, which can be below 0.
     pub(crate) fn taken(&mut self, now: u64) -> i64 {
         self.leaving.retain(|task| task.until > now);
-        self.stale + self.leaving.iter().map(|task| task.share).sum::<i64>()
+        self.unsure.retain(|(answer, share)| {
+            if answer.slept_on() == Some(true) {
+                self.stale += share;
+            }
+            answer.slept_on().is_none()
+        });
+        let unsure = self.unsure.iter().map(|(_, share)| share).sum::<i64>();
+        self.stale + unsure + self.leaving.iter().map(|task| task.share).sum::<i64>()
     }
     /// The task `was` leaves at `now`: it counts until its 0-lag time, and
-    /// one `asleep` past that until the next recount.
-    pub(crate) fn leaves(&mut self, was: &Sched, now: u64, asleep: bool, who: Option<Who>) {
+    /// one asleep, by a `look` at it, past that until the next recount.
+    pub(crate) fn leaves(&mut self, was: &Sched, now: u64, look: Look, who: Option<Who>) {
         let (until, share) = (was.zero_lag(), was.bandwidth() as i64);
         if until > now {
             self.leaving.push(Leaving { until, share, who });
-        } else if asleep {
-            self.stale += share;
+            return;
+        }
+        match look {
+            Look::Awake => {}
+            Look::Asleep => self.stale += share,
+            Look::Between(answer) => self.unsure.push((answer, share)),
         }
     }
     /// The task `who` is a deadline task again, and counts as one.
@@ -510,6 +527,7 @@ impl Left {
     /// 0-lag time is still to come is taken off again then.
     pub(crate) fn recount(&mut self, now: u64) {
         self.stale = 0;
+        self.unsure.clear();
         self.stale = -self.taken(now);
     }
 }

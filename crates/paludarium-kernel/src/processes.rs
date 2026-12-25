@@ -7,6 +7,7 @@ use crate::scheduling;
 use crate::targets::Sent;
 use crate::{Kernel, Next, SignalInbox, Thread, ThreadGroup, ThreadState, signals};
 use paludarium_cpu::{CpuState, reg};
+use paludarium_host::blocked::Look;
 use paludarium_host::{ClockId, FileHandle, WaitToken};
 use paludarium_loader::{LoadError, StartInfo};
 use paludarium_mmu::AddressSpace;
@@ -4826,15 +4827,18 @@ impl Kernel {
             decided.sched = *sched;
             let change = scheduling::set(&decided, attr, may_nice, room)?;
             let mut change = change;
-            // Whether it sleeps now, as its wake-up takes the lock too: between
-            // two parts of a wait as well.
-            let asleep = inbox.as_ref().is_some_and(|inbox| inbox.blocked());
+            // Whether it sleeps now, as its wake-up takes the lock too.
+            // Between two parts of a wait it is asleep until it tells.
+            let look = inbox
+                .as_ref()
+                .map_or(Look::Awake, |inbox| inbox.blocked_flag().look());
+            let asleep = !matches!(look, Look::Awake);
             let deadline = change.sched.dl_set_from(sched, now, cpu, asleep);
             let mut left = self.processes.sysctls.dl_left();
             if change.sched.deadline_policy() {
                 left.returns(&who);
             } else if sched.deadline_policy() {
-                left.leaves(sched, now, asleep, Some(who));
+                left.leaves(sched, now, look, Some(who));
             }
             drop(left);
             *sched = change.sched;

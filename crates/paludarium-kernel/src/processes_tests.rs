@@ -15572,34 +15572,68 @@ mod id_reuse {
         full.normal(0);
         assert_eq!(full.room(), 1);
     }
-    /// A task is asleep for one that changes it between two parts of a wait
-    /// too: it counts past its 0-lag time then, until the machine counts anew.
+    /// A task made a deadline task that has not slept since counts no wake-up
+    /// at the end of its call: its period goes on.
     #[test]
-    fn a_task_between_the_parts_of_a_wait_leaves_as_one_asleep() {
-        use paludarium_host::{ClockId, blocked};
+    fn a_new_deadline_task_that_did_not_sleep_keeps_its_period() {
         let mut full = Full::new();
-        full.after(30);
-        let flag = Arc::clone(full.children[0].0.inbox.blocked_flag());
-        std::thread::scope(|scope| {
-            let (parted, parts) = std::sync::mpsc::channel();
-            let (ended, ends) = std::sync::mpsc::channel::<()>();
-            let host = Arc::clone(&full.host);
-            // The wait goes on to its 0-lag time.
-            full.now += 10 * Full::MS;
-            let until = full.now;
-            scope.spawn(move || {
-                let _attached = blocked::attach(&flag);
-                let cancel = std::sync::atomic::AtomicBool::new(false);
-                crate::waits::until(&*host, ClockId::Monotonic, until, &cancel).unwrap();
-                parted.send(flag.waits()).unwrap();
-                let _ = ends.recv();
+        let made = full.now;
+        full.after(10);
+        for _ in 0..2 {
+            let (c, ct, cm) = &mut full.children[1];
+            assert_eq!(syscall(c, ct, cm, 39, [0; 6]), u64::from(ct.tid));
+            let dl = c.group.sched(ct.tid).dl;
+            assert_eq!(
+                (dl.deadline, dl.wake),
+                (made + 100 * Full::MS, crate::scheduling::Wake::Counted)
+            );
+        }
+    }
+    /// A task made normal between two parts of a wait, past its 0-lag time,
+    /// counts until the machine counts anew if it sleeps on, and no more if
+    /// it had been woken, whichever it turns out to be, and whenever. Once the
+    /// machine has counted anew, that changes nothing.
+    #[test]
+    fn a_task_between_the_parts_of_a_wait_leaves_as_it_goes_on() {
+        use paludarium_host::{ClockId, blocked, switches};
+        for (sleeps_on, recounted) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut full = Full::new();
+            full.after(30);
+            let flag = Arc::clone(full.children[0].0.inbox.blocked_flag());
+            std::thread::scope(|scope| {
+                let (parted, parts) = std::sync::mpsc::channel();
+                let (go, goes) = std::sync::mpsc::channel::<()>();
+                let host = Arc::clone(&full.host);
+                // The first part goes on to its 0-lag time.
+                full.now += 10 * Full::MS;
+                let until = full.now;
+                scope.spawn(move || {
+                    let _attached = blocked::attach(&flag);
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    let part = |until| {
+                        crate::waits::until(&*host, ClockId::Monotonic, until, &cancel).unwrap();
+                    };
+                    part(until);
+                    parted.send(flag.waits()).unwrap();
+                    goes.recv().unwrap();
+                    if sleeps_on {
+                        part(until + Full::MS);
+                    }
+                    switches::over();
+                    parted.send(flag.waits()).unwrap();
+                });
+                assert_eq!(parts.recv(), Ok(false));
+                full.normal(0);
+                assert_eq!(full.room(), 0);
+                if recounted {
+                    full.k.processes.recount_deadline(&*full.host);
+                }
+                go.send(()).unwrap();
+                assert_eq!(parts.recv(), Ok(false));
             });
-            assert_eq!(parts.recv(), Ok(false));
-            assert!(full.children[0].0.inbox.blocked());
-            full.normal(0);
-            drop(ended);
-        });
-        assert_eq!(full.room(), 0);
+            let room = usize::from(!sleeps_on || recounted);
+            assert_eq!(full.room(), room, "{sleeps_on} {recounted}");
+        }
     }
     /// A task made a deadline task as it is about to sleep, in a call that
     /// began before: its sleep is no CPU time, and its wake-up starts a new

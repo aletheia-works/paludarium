@@ -116,6 +116,47 @@ fn recorded_ntp_state_overrides_the_machines() {
     h.set_ntp_state(None);
     assert_eq!(h.ntp_state(), None);
 }
+/// A thread between two parts of a sleep answers how that ended as it sleeps
+/// on or shows awake, to all that asked in that time and none that did later.
+#[test]
+fn a_thread_between_two_parts_of_a_sleep_answers_how_it_went_on() {
+    use blocked::Look;
+    use std::sync::Arc;
+    std::thread::spawn(|| {
+        let flag = Arc::<blocked::Flag>::default();
+        let part = || {
+            switches::part(|| {
+                let mut wait = blocked::Waiting::new();
+                wait.sleep();
+                assert!(matches!(flag.look(), Look::Asleep));
+            });
+        };
+        let ask = || match flag.look() {
+            Look::Between(answer) => answer,
+            other => panic!("{other:?}"),
+        };
+        let attached = blocked::attach(&flag);
+        assert!(matches!(flag.look(), Look::Awake));
+        part();
+        let first = [ask(), ask()];
+        assert!(first.iter().all(|answer| answer.slept_on().is_none()));
+        part();
+        assert!(first.iter().all(|answer| answer.slept_on() == Some(true)));
+        let second = ask();
+        assert_eq!(second.slept_on(), None);
+        switches::over();
+        assert!(matches!(flag.look(), Look::Awake));
+        assert_eq!(second.slept_on(), Some(false));
+        assert_eq!(first[0].slept_on(), Some(true));
+        // The end of the call is the end of its sleep too.
+        part();
+        let last = ask();
+        drop(attached);
+        assert_eq!(last.slept_on(), Some(false));
+    })
+    .join()
+    .unwrap();
+}
 /// A wait marks the attached flag from when it goes to sleep until it ends,
 /// a wait within another keeps it marked, and a wait with no flag attached,
 /// or after the attachment ended, marks nothing.

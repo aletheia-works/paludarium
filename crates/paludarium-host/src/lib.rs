@@ -74,7 +74,7 @@ pub use realtime_sets::{RealtimeSet, RealtimeSets, offset_of};
 pub mod blocked {
     use core::cell::{Cell, RefCell};
     use std::sync::{
-        Arc,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     };
 
@@ -92,8 +92,62 @@ pub mod blocked {
         /// Whether it is set though no wait of the thread lasts: it looks
         /// whether its sleep is to go on.
         between: AtomicBool,
+        /// Whether another thread asks in `question` how that ends.
+        asked: AtomicBool,
+        question: Mutex<Option<Arc<Answer>>>,
     }
+
+    /// How the time between two parts of a sleep ended: the thread writes it
+    /// as it sleeps on or shows awake, since only then does it know itself.
+    #[derive(Debug, Default)]
+    pub struct Answer(OnceLock<bool>);
+    impl Answer {
+        /// Whether the thread slept on, once that is known.
+        #[must_use]
+        pub fn slept_on(&self) -> Option<bool> {
+            self.0.get().copied()
+        }
+    }
+
+    /// What another thread finds a thread doing ([`Flag::look`]).
+    #[derive(Debug)]
+    pub enum Look {
+        Awake,
+        Asleep,
+        /// Between two parts of a sleep, whose end the thread tells.
+        Between(Arc<Answer>),
+    }
+
     impl Flag {
+        /// Whether the thread sleeps. Between two parts of a sleep it gets
+        /// the question, which it answers as it goes on: no one waits for it.
+        pub fn look(&self) -> Look {
+            let mut question = self.question.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = question.clone();
+            let answer = Arc::clone(question.get_or_insert_default());
+            // The thread changes what it shows before it looks for a
+            // question, and this asks before it looks at that: a thread seen
+            // between two parts answers. `between` comes first, as the thread
+            // clears it last.
+            self.asked.store(true, Ordering::SeqCst);
+            let between = self.between.load(Ordering::SeqCst);
+            let set = self.set.load(Ordering::SeqCst);
+            if set && between {
+                return Look::Between(answer);
+            }
+            *question = before;
+            if set { Look::Asleep } else { Look::Awake }
+        }
+        /// The thread, which shows by now what it does, has left the time
+        /// between two parts of a sleep.
+        fn answer(&self, slept_on: bool) {
+            if self.asked.load(Ordering::SeqCst) && self.asked.swap(false, Ordering::SeqCst) {
+                let mut question = self.question.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(answer) = question.take() {
+                    let _ = answer.0.set(slept_on);
+                }
+            }
+        }
         /// Whether a wait of the thread lasts, rather than that it only
         /// shows asleep between two parts of one.
         #[must_use]
@@ -115,6 +169,7 @@ pub mod blocked {
                 if let Some(flag) = &*current.borrow() {
                     flag.set.store(false, Ordering::SeqCst);
                     flag.between.store(false, Ordering::SeqCst);
+                    flag.answer(false);
                 }
             });
         }
@@ -193,6 +248,7 @@ pub mod blocked {
                 let was = flag.set.swap(true, Ordering::SeqCst);
                 if KEPT.get() {
                     flag.between.store(false, Ordering::SeqCst);
+                    flag.answer(true);
                 }
                 Some((flag, was))
             });

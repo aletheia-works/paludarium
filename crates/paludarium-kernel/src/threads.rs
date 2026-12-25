@@ -8,6 +8,7 @@ use crate::{
     AltStack, Kernel, Next, SignalAction, SignalInbox, Thread, ThreadState, futex::Futexes, signals,
 };
 use paludarium_cpu::reg;
+use paludarium_host::blocked::Look;
 use paludarium_host::{ClockId, WaitOutcome};
 use paludarium_mmu::AddressSpace;
 use paludarium_types::{Errno, ExitStatus, GuestAddr};
@@ -2340,13 +2341,24 @@ impl ThreadGroup {
     /// A wait of thread `tid`, a deadline task, which it started with
     /// `asleep` of CPU time, has ended; its CPU time counts from `awake`, so
     /// that a host clock that counts the wait does not charge it. Whether it
-    /// has woken, its system call's end tells ([`Self::deadline_throttle`]).
+    /// has woken, its system call's end tells ([`Self::deadline_throttle`]):
+    /// until then, unless the host `measured` its CPU time, what passes after
+    /// a wait is a part of its sleep too, however long its host leaves it.
     /// Returns when its next period starts if it has no runtime left, for it
     /// to wait until then ([`Self::deadline_replenish`]).
-    pub(crate) fn deadline_waited(&self, tid: u32, asleep: u64, awake: u64) -> Option<u64> {
+    pub(crate) fn deadline_waited(
+        &self,
+        tid: u32,
+        asleep: u64,
+        awake: u64,
+        measured: bool,
+    ) -> Option<u64> {
         self.change_sched(tid, |sched| {
             if !sched.deadline_policy() {
                 return None;
+            }
+            if !measured && sched.dl.wake != Wake::Counted {
+                sched.dl.cpu = sched.dl.cpu.max(asleep);
             }
             sched.dl_charge(asleep);
             sched.dl.cpu = sched.dl.cpu.max(awake);
@@ -2356,20 +2368,21 @@ impl ThreadGroup {
                 .filter(|_| sched.dl.deadline != 0);
             sched.dl.wake = match until {
                 Some(_) => Wake::Counted,
-                None => Wake::Waited,
+                None if measured => Wake::Waited,
+                None => Wake::Set,
             };
             until
         })
     }
-    /// Thread `tid` was made a deadline task in the system call that it ends:
-    /// if that slept since, none of its waits told of it, nor did the thread
-    /// show as asleep to the one who made it so as it was about to sleep. The
-    /// call's end counts a wake-up for it, which one that did not sleep takes
-    /// for a period that starts now, as its first just did.
-    pub(crate) fn deadline_made_in_call(&self, tid: u32) {
+    /// Thread `tid` was made a deadline task in the system call that it ends,
+    /// which slept: none of its waits told of it, nor did the thread show as
+    /// asleep to the one who made it so as it was about to sleep. The call's
+    /// end counts its wake-up. The sleep is in its CPU time unless the host
+    /// `measured` that, which then all counts.
+    pub(crate) fn deadline_made_in_call(&self, tid: u32, measured: bool) {
         self.change_sched(tid, |sched| {
-            if sched.deadline_policy() {
-                sched.dl.wake = Wake::Set;
+            if sched.deadline_policy() && sched.dl.wake == Wake::Counted {
+                sched.dl.wake = if measured { Wake::Waited } else { Wake::Set };
             }
         });
     }
@@ -3687,7 +3700,7 @@ impl Kernel {
         let cpu = self.group.last_thread_cpu(tid).unwrap_or(0);
         self.group.change_sched(tid, |sched| {
             sched.dl_charge(cpu);
-            sysctls.dl_left().leaves(sched, now, false, None);
+            sysctls.dl_left().leaves(sched, now, Look::Awake, None);
             sched.ended = true;
         });
     }

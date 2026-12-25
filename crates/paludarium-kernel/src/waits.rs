@@ -123,7 +123,7 @@ fn woke(host: &dyn Host, asleep: Option<u64>) {
     };
     let now = host.clock(ClockId::Monotonic).unwrap_or(0);
     let awake = awake(host, now, base, asleep);
-    if let Some(until) = group.deadline_waited(tid, asleep, awake) {
+    if let Some(until) = group.deadline_waited(tid, asleep, awake, measured(host)) {
         sit_out(host, &group, tid, base, until);
     }
 }
@@ -170,6 +170,12 @@ fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64
     }
     let now = host.clock(ClockId::Monotonic).unwrap_or(0);
     group.deadline_replenish(tid, now, awake(host, now, base, asleep));
+}
+
+/// Thread `tid` of `group` was made a deadline task in the system call that
+/// it ends, in which it slept ([`ThreadGroup::deadline_made_in_call`]).
+pub(crate) fn made_in_call(host: &dyn Host, group: &ThreadGroup, tid: u32) {
+    group.deadline_made_in_call(tid, measured(host));
 }
 
 /// How often a throttled task's wait looks at its policy, in nanoseconds.
@@ -287,6 +293,79 @@ mod tests {
         drop(entered);
         until(&host, ClockId::Monotonic, 1200 * MS, &cancel).unwrap();
         assert_eq!(group.sched(5).dl, dl);
+    }
+
+    /// Without a CPU clock, the time between the parts of a wait, and from the
+    /// last one to the end of its call, is a part of the sleep, also where
+    /// the host does not run the thread for long.
+    #[test]
+    fn a_deadline_task_pays_for_no_time_between_the_parts_of_its_wait() {
+        let host = RecordingHost::new();
+        host.set_clock(ClockId::Monotonic, 1000 * MS);
+        let group = Arc::new(ThreadGroup::default());
+        group.change_sched(5, |sched| {
+            sched.policy = SCHED_DEADLINE;
+            (sched.runtime, sched.deadline, sched.period) = (100 * MS, 1000 * MS, 1000 * MS);
+            sched.dl_new_period(1000 * MS, 0);
+        });
+        let used = crate::Usage::default();
+        used.deadline
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _entered = Deadline::enter(&group, 5, &used, Some(1000 * MS));
+        // It runs for 30 ms first, so that its period goes on as it wakes.
+        for start in [1030, 1100] {
+            host.set_clock(ClockId::Monotonic, start * MS);
+            until(
+                &host,
+                ClockId::Monotonic,
+                (start + 10) * MS,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        }
+        host.set_clock(ClockId::Monotonic, 1200 * MS);
+        throttle(&host, &group, 5, Some(1000 * MS));
+        // Then for 3 more.
+        host.set_clock(ClockId::Monotonic, 1203 * MS);
+        throttle(&host, &group, 5, Some(1000 * MS));
+        let dl = group.sched(5).dl;
+        assert_eq!(dl.wake, Wake::Counted);
+        assert_eq!(dl.deadline, 2000 * MS);
+        assert_eq!(dl.runtime, i64::try_from(67 * MS).unwrap());
+    }
+
+    /// A task made a deadline task in a call that slept pays for the CPU time
+    /// it used since where the host measures that, and for none of the sleep
+    /// where the wall time stands in for it.
+    #[test]
+    fn a_task_made_a_deadline_task_in_a_call_pays_for_what_is_measured() {
+        for measures in [true, false] {
+            // Whether the host measures is known once for each thread.
+            let left = std::thread::spawn(move || {
+                let host = RecordingHost::new();
+                host.set_clock(ClockId::Monotonic, 1000 * MS);
+                let steps = measures.then(|| host.step_cpu_time(0));
+                let group = ThreadGroup::default();
+                group.change_sched(5, |sched| {
+                    sched.policy = SCHED_DEADLINE;
+                    (sched.runtime, sched.deadline, sched.period) = (10 * MS, 30 * MS, 30 * MS);
+                    sched.dl_new_period(1000 * MS, 0);
+                });
+                // It ran for 4 ms, or slept for 4.
+                match steps {
+                    Some(steps) => steps.advance(4 * MS),
+                    None => host.set_clock(ClockId::Monotonic, 1004 * MS),
+                }
+                made_in_call(&host, &group, 5);
+                let base = if measures { 0 } else { 1000 * MS };
+                throttle(&host, &group, 5, Some(base));
+                assert_eq!(group.sched(5).dl.wake, Wake::Counted);
+                group.sched(5).dl.runtime
+            });
+            let ms = if measures { 6 } else { 10 };
+            let ms = i64::try_from(ms * MS).unwrap();
+            assert_eq!(left.join().unwrap(), ms, "{measures}");
+        }
     }
 
     /// The parts of a wait are one sleep, and what comes after a wake-up, or

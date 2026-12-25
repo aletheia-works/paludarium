@@ -167,9 +167,9 @@ impl SignalInbox {
     pub(crate) fn blocked_flag(&self) -> &Arc<Flag> {
         &self.blocked
     }
-    /// Whether its thread shows as blocked in a wait. `/proc` and a change of
-    /// its scheduling go by it alone, as the thread may have been woken and
-    /// run on in its call ([`Flag::waits`]).
+    /// Whether its thread shows as blocked in a wait. `/proc` alone goes by
+    /// it, as the thread may have been woken and run on in its call
+    /// ([`Flag::look`]).
     pub(crate) fn blocked(&self) -> bool {
         self.blocked.load(Ordering::SeqCst)
     }

@@ -738,7 +738,7 @@ fn a_file_binds_onto_a_file_only() {
 }
 
 /// `/dev/null`, as the kernel tells of it to a bind mount of it.
-fn null() -> GeneratedSource {
+pub(super) fn null() -> GeneratedSource {
     GeneratedSource {
         kind: "devtmpfs",
         options: "",

@@ -423,7 +423,7 @@ impl NamespacedFs {
     ) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let to = self.walk(&entries, target, true, false, true)?;
+        let to = self.walk_to_mount(&entries, target, true)?;
         let parent = self.entry(&entries, &to).id();
         let directory = source.stat.mode & S_IFMT == S_IFDIR;
         let of = Copied {
@@ -672,7 +672,7 @@ impl NamespacedFs {
     ) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let loc = self.walk(&entries, path, true, false, true)?;
+        let loc = self.walk_to_mount(&entries, path, true)?;
         let shared = state.device.is_some();
         let parent = self.entry(&entries, &loc);
         if shared && parent.point == loc.path && Arc::ptr_eq(&parent.token.state, &state) {

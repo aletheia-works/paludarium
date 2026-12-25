@@ -2178,11 +2178,17 @@ impl NamespacedFs {
         let tables = self.table.numbers.tables();
         let tables: Vec<_> = tables.iter().map(|t| t.table().snapshot()).collect();
         Some(spellings.made(at, |old, new| {
+            let early = &self.table.lower_points;
+            for point in early.iter() {
+                let above = parent_path(point);
+                let around = early.iter().filter(|on| within(&above, on));
+                if let Some(base) = around.max_by_key(|on| on.len()) {
+                    new.fix(old, &*self.lower, base, &above);
+                }
+            }
             for entries in &tables {
                 let on: BTreeMap<u64, &Entry> = entries.iter().map(|e| (e.id(), e)).collect();
-                // Those from start-up first, which stay by the names given.
-                let (early, late): (Vec<&Entry>, _) = entries.iter().partition(|e| !e.runtime());
-                for e in early.into_iter().chain(late) {
+                for e in entries.iter() {
                     // Each from start-up has the root for its parent, also one
                     // whose place is in another of them.
                     let on = if e.start_up {
@@ -2196,13 +2202,11 @@ impl NamespacedFs {
                     if let Some(on) = on.filter(|on| on.id() != e.id())
                         && let Some(base) = on.base()
                     {
-                        let mut point = on.inside(&e.point);
-                        // The lower file system finds one of its own by its
-                        // last name as given alone.
-                        if e.start_up && self.table.lower_points.contains(&point) {
-                            point = parent_path(&point);
+                        let point = on.inside(&e.point);
+                        // One of the lower file system's where it was.
+                        if !e.start_up || !early.contains(&point) {
+                            new.add(old, self.files_of(on), base, &point);
                         }
-                        new.add(old, self.files_of(on), base, &point);
                     }
                     if let Some(base) = e.base().filter(|_| e.runtime()) {
                         new.add(old, self.files_of(e), base, &e.root);
@@ -2564,26 +2568,6 @@ impl NamespacedFs {
             to.path = Self::spelled_anew(&from.path, to.path, new);
         }
         Some((from, to))
-    }
-    /// Whether the host kept a name as it was in a rename of `old` to `new`,
-    /// another spelling of it, as Linux does.
-    #[must_use]
-    pub fn kept_name(&self, old: &[u8], new: &[u8]) -> bool {
-        let (Some(from), Some(to)) = (last_name(old), last_name(new)) else {
-            return false;
-        };
-        // No host takes two names in ASCII for one but by their case.
-        if from == to || from.is_ascii() && to.is_ascii() && !from.eq_ignore_ascii_case(to) {
-            return false;
-        }
-        let entries = self.table.snapshot();
-        let above = |path: &[u8]| self.walk(&entries, &renamed_last(path, b"."), true, false, true);
-        let (Ok(there), Ok(at)) = (above(old), above(new)) else {
-            return false;
-        };
-        let (fs, directory) = self.backing(&entries, &at);
-        there.path == at.path
-            && fs.listed_name(&child_path(&directory, to)).as_deref() == Some(from)
     }
     /// Each path from the machine's root at which a mount of this table
     /// shows `old`, with what the same mount shows of `new` (a place on the

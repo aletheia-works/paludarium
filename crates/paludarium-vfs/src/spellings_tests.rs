@@ -1,7 +1,7 @@
 //! Mounts in a host directory that takes several spellings for one name.
 //! Linux's values are of a tmpfs with `casefold` on Linux 7.4.
 use super::folding_host::Folding;
-use super::tests::{machine_with_data, tmpfs};
+use super::tests::{machine_with_data, null, tmpfs};
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
@@ -201,49 +201,133 @@ fn the_host_is_asked_only_beside_a_mount_for_another_spelling() {
     assert!(is_there(&fs, "/data/OLD") && points(&fs).contains(&"/data/old".into()));
 }
 
-/// A mount from start-up is found by the name it was given alone, in a
-/// directory where the others are found by each.
+/// Whatever is mounted, by whatever spelling, a lookup leads where it did
+/// before any mount, or to a mount made meanwhile whose name differs by its
+/// case at most: never to another mount from start-up, nor to another
+/// directory. Where none from start-up is beside or below, each spelling
+/// finds the last one made there.
 #[test]
-fn a_mount_from_start_up_leaves_those_beside_it_to_be_found() {
-    let below = MemFs::new();
-    below.mkdir(b"/there", 0o755).unwrap();
-    let host = MemFs::new();
-    for name in [&b"/Dir"[..], b"/Dir/m", b"/Dir/n", b"/Next"] {
-        host.mkdir(name, 0o755).unwrap();
+fn only_the_new_mounts_change_where_a_name_leads() {
+    let names = ["Dir", "Dir/m", "Dir/n", "Next", "old"];
+    let start = ["", "Dir/n", "DIR/n", "dir/N", "Dir/m", "old", "OLD"];
+    let made = [
+        "", "old", "OLD", "Next", "Dir/m", "DIR/m", "DIR/M", "Dir/n", "DIR/n",
+    ];
+    let mut wrong = Vec::new();
+    for (early, first, second) in start.iter().flat_map(|&early| {
+        let pairs = made.iter().flat_map(|&a| made.iter().map(move |&b| (a, b)));
+        pairs.map(move |(a, b)| (early, a, b))
+    }) {
+        let (host, below) = (MemFs::new(), MemFs::new());
+        for name in names {
+            host.mkdir(format!("/{name}").as_bytes(), 0o755).unwrap();
+            let mark = format!("/{name}/{}", name.replace('/', "-"));
+            host.open(mark.as_bytes(), 0o102, 0o644).unwrap();
+        }
+        below.open(b"/there", 0o102, 0o644).unwrap();
+        let mut mounted = MountedFs::new(MemFs::new());
+        let host = Folding::new(host, false);
+        mounted.mount(b"/data".to_vec(), Arc::new(host)).unwrap();
+        if !early.is_empty() {
+            let at = format!("/data/{early}").into_bytes();
+            let below = Folding::new(below, true);
+            mounted.mount(at, Arc::new(below)).unwrap();
+        }
+        let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+        let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+        // Which of the files that tell the directories apart is there.
+        let marks: Vec<_> = (names.iter().map(|name| name.replace('/', "-")))
+            .chain(["there", "first", "second"].map(String::from))
+            .collect();
+        let found = |fs: &dyn FileSystem, path: &str| {
+            let is = |mark: &&String| {
+                let path = format!("/data/{path}/{mark}");
+                fs.metadata(path.as_bytes(), false).is_ok()
+            };
+            marks.iter().find(is).cloned().unwrap_or_default()
+        };
+        for (mark, at) in [("first", first), ("second", second)] {
+            if !at.is_empty() {
+                let at = format!("/data/{at}");
+                fs.mount(at.as_bytes(), tmpfs(0)).unwrap();
+                put(&fs, &format!("{at}/{mark}"), b"");
+            }
+        }
+        let same = |a: &str, b: &str| !a.is_empty() && a.eq_ignore_ascii_case(b);
+        let above = |path: &str| path.split('/').next().unwrap_or_default().to_lowercase();
+        let of = |mark: &str, by: &dyn Fn(&str) -> bool| match mark {
+            "first" => by(first),
+            _ => mark == "second" && by(second),
+        };
+        for path in [
+            "Dir", "DIR", "Dir/m", "Dir/M", "DIR/m", "DIR/M", "dir/m", "Dir/n", "Dir/N", "DIR/n",
+            "DIR/N", "dir/n", "old", "OLD", "Next", "NEXT",
+        ] {
+            let (seen, before) = (found(&fs, path), found(&*lower, path));
+            let last = |by: &dyn Fn(&str) -> bool| {
+                let last = [("second", second), ("first", first)];
+                last.into_iter()
+                    .find(|(_, at)| by(at))
+                    .map(|(mark, _)| mark)
+            };
+            let own = last(&|at| at == path);
+            let any = last(&|at| same(at, path));
+            let right = if above(early) == above(path) {
+                // By the very name it was made with it is found on any host.
+                own.is_some() && of(&seen, &|at| same(at, path))
+                    || own.is_none() && { seen == before || of(&seen, &|at| same(at, path)) }
+            } else {
+                any.map_or(seen == before, |mark| seen == mark)
+            };
+            if !right {
+                wrong.push(format!(
+                    "from start-up {early:?}, then {first:?}, {second:?}: {path} has {seen:?}, \
+                     had {before:?}"
+                ));
+            }
+        }
     }
-    let mut mounted = MountedFs::new(MemFs::new());
-    let folding = Folding::new(host, false);
-    mounted.mount(b"/data".to_vec(), Arc::new(folding)).unwrap();
-    let below = Folding::new(below, true);
-    mounted
-        .mount(b"/data/DIR/n".to_vec(), Arc::new(below))
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A mount of files the kernel generates, the first in such a directory, is
+/// found by every spelling, and keeps what it is on from removal.
+#[test]
+fn a_generated_mount_is_found_by_every_spelling() {
+    let proc = || GeneratedSource {
+        kind: "proc",
+        base: b"/proc".to_vec(),
+        path: b"/".to_vec(),
+        stat: FileStat {
+            mode: 0o040_555,
+            links: 2,
+            ..FileStat::default()
+        },
+        ..null()
+    };
+    let kept = |fs: &NamespacedFs, how: &str| {
+        assert!(fs.target(b"/data/OLD").unwrap().root, "{how}");
+        assert_eq!(fs.unlink(b"/data/OLD", true), Err(EBUSY), "{how}");
+        let renamed = fs.rename(b"/data/OLD", b"/data/new");
+        assert_eq!(renamed, Err(EBUSY), "{how}");
+    };
+    let (common, from) = (CommonFlags::default, b"proc".to_vec());
+    let (fs, _) = machine();
+    fs.mount_generated(b"/data/old", proc(), from.clone(), 0, false, common())
         .unwrap();
-    let lower: Arc<dyn FileSystem> = Arc::new(mounted);
-    let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
-    assert!(is_there(&fs, "/data/DIR/n/there"));
-    fs.mount(b"/data/Dir/m", tmpfs(0)).unwrap();
-    put(&fs, "/data/Dir/m/first", b"");
-    for path in [
-        "/data/DIR/m/first",
-        "/data/DIR/M/first",
-        "/data/dir/m/first",
-    ] {
-        assert!(is_there(&fs, path), "{path}");
-    }
-    assert!(is_there(&fs, "/data/DIR/n/there"));
-    assert!(is_there(&fs, "/data/DIR/n/../m/first"));
-    // On top of it, not beside it.
-    fs.mount(b"/data/DIR/m", tmpfs(0)).unwrap();
-    assert!(!is_there(&fs, "/data/Dir/m/first"));
-    let top = fs.target(b"/data/DIR/M").unwrap().id;
-    fs.umount(top, false).unwrap();
-    assert!(is_there(&fs, "/data/Dir/m/first"));
-    // In a copy of the namespace too, whose mounts are none of start-up's.
-    let copy = NamespacedFs::new(lower, fs.table().copy(false));
-    copy.mount(b"/data/Next", tmpfs(0)).unwrap();
-    for path in ["/data/DIR/n/there", "/data/dir/M/first"] {
-        assert!(is_there(&copy, path), "{path}");
-    }
+    kept(&fs, "mount");
+    let (fs, _) = machine();
+    let shared = fs.generated_super(false, common());
+    fs.mount_generated_super(b"/data/old", proc(), &shared, from, 0)
+        .unwrap();
+    kept(&fs, "mount of a superblock");
+    let (fs, _) = machine();
+    fs.bind_generated(proc(), b"/data/old", false).unwrap();
+    kept(&fs, "bind");
+    let (fs, _) = machine();
+    put(&fs, "/data/file", b"");
+    fs.bind_generated(null(), b"/data/file", false).unwrap();
+    assert_eq!(fs.unlink(b"/data/FILE", false), Err(EBUSY));
 }
 
 /// Two directories change places, with the mounts below each.

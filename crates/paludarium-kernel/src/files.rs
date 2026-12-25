@@ -10865,9 +10865,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             };
             c.files.fs().rename_with(&old, &new, flags)?;
             c.files.detach_mounts(replaced);
-            if flags & 2 == 0 && c.files.namespaced().kept_name(&old, &new) {
-                return Ok(0);
-            }
             // The paths of descriptors under a name that moved; an exchange
             // moves both names.
             let moved = |p: &[u8]| renamed_path(p, &old, &new, flags == 2);

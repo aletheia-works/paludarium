@@ -166,17 +166,19 @@ fn a_directory_entered_by_another_spelling_goes_with_its_rename() {
     assert_eq!(cwd(&mut e), "/data/Next\0");
 }
 
-/// A rename to another spelling that the host does not carry out changes no
-/// path.
+/// A rename to another spelling that the host does not carry out leaves the
+/// mounts where they are; a working directory takes the new spelling, and
+/// both still lead to the same files.
 #[test]
-fn a_rename_that_changes_nothing_moves_nothing() {
+fn a_rename_that_changes_nothing_keeps_the_mounts() {
     let mut e = on_host_with(false, true, None);
     assert_eq!(e.bind("/data", "/tmp/b"), 0);
     assert_eq!(e.mount("/data/Dir/m", 0), 0);
     e.make("/data/Dir/m/mark");
     assert_eq!(e.on(CHDIR, "/tmp/b/Dir", [0, 0]), 0);
     assert_eq!(e.two(RENAME, "/data/Dir", "/data/DIR"), 0);
-    assert_eq!(cwd(&mut e), "/tmp/b/Dir\0");
+    assert_eq!(cwd(&mut e), "/tmp/b/DIR\0");
+    assert_eq!(e.stat("plain"), 0);
     assert_eq!(e.stat("/data/Dir/m/mark"), 0);
     assert_eq!(e.stat("/data/DIR/m/mark"), 0);
 }

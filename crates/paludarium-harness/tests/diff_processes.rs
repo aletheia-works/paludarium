@@ -1197,6 +1197,8 @@ mod linux {
         proc_net_groups => ("proc-net-groups", "proc-net-groups", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         proc_net_sockets => ("proc-net-sockets", "proc-net-sockets", root),
+        // Opens files as other users and changes their owner.
+        proc_places => ("proc-places", "proc-places", root),
         // An ended task's files are root's.
         proc_reopened => ("proc-reopened", "proc-reopened", root),
         // Lowers its OOM score, takes other users' credentials and makes user

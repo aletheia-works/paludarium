@@ -4177,8 +4177,12 @@ fn leads_to_reader(file: &[u8]) -> bool {
 /// descriptor holds the dentry, whoever has the descriptor later. One of
 /// the links there opened itself stays the link it is.
 fn kept_path(c: &Context<'_>, file: &dyn FileHandle, path: Vec<u8>) -> Vec<u8> {
+    // Only in `/proc`, whose names the walk has followed.
     let path = match path.windows(2).any(|two| two == b"//") {
-        true => paludarium_vfs::normalize_path(&path).unwrap_or(path),
+        true => paludarium_vfs::normalize_path(&path)
+            .ok()
+            .filter(|plain| in_proc(plain))
+            .unwrap_or(path),
         false => path,
     };
     let link = || file.as_any().is_some_and(|v| v.is::<LinkPath>());
@@ -5090,6 +5094,9 @@ fn set_descriptor_times(
     atime: Option<i128>,
     mtime: Option<i128>,
 ) -> Result<(), Errno> {
+    if let Some(inode) = d.file.as_any().and_then(crate::proc::task_inode) {
+        return inode.change_mtime(mtime);
+    }
     if fifo_named(c, &*d.file, &d.path, stat) {
         c.files.fs().set_times(&d.path, false, atime, mtime)?;
     }
@@ -5185,6 +5192,9 @@ fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64
     let stat = file.stat()?;
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
+    if let Some(inode) = file.as_any().and_then(crate::proc::task_inode) {
+        return inode.change_owner(uid, gid).map(|()| 0);
+    }
     file.set_owner(uid, gid)?;
     if let Some(mode) = mode_after_chown(stat.mode, keeps_sgid) {
         file.set_mode(mode)?;
@@ -11528,6 +11538,8 @@ pub(crate) struct LinkPath {
     /// link, at the path while it names the link.
     node: Option<(Arc<dyn FileSystem>, Vec<u8>)>,
     itself: Option<Arc<dyn FileHandle>>,
+    /// The inode of a link of a process's `/proc` directory.
+    inode: Option<crate::proc::Owner>,
 }
 /// Where a [`LinkPath`] points.
 enum LinkTarget {
@@ -11542,6 +11554,10 @@ enum LinkTarget {
     OwnProcess,
 }
 impl LinkPath {
+    /// The inode of a link of a process's `/proc` directory.
+    pub(crate) fn inode(&self) -> Option<&crate::proc::Owner> {
+        self.inode.as_ref()
+    }
     /// The symbolic link `p` names itself, or `None` when it is no link.
     fn of(c: &Context<'_>, p: &[u8]) -> Result<Option<Self>, Errno> {
         if let Some(crate::devices::Entry::Link(target)) = crate::devices::entry(p) {
@@ -11550,6 +11566,7 @@ impl LinkPath {
                 target: LinkTarget::Fixed(target.to_vec()),
                 node: None,
                 itself: None,
+                inode: None,
             }));
         }
         // Its inode is of the process that opened it: a forked child reads
@@ -11572,6 +11589,7 @@ impl LinkPath {
                     target: LinkTarget::Task(pinned()),
                     node: None,
                     itself: None,
+                    inode: None,
                 }));
             }
             Some(
@@ -11584,6 +11602,7 @@ impl LinkPath {
                     target: LinkTarget::Task(pinned()),
                     node: None,
                     itself: None,
+                    inode: None,
                 }));
             }
             _ => {}
@@ -11594,6 +11613,7 @@ impl LinkPath {
                 target: LinkTarget::OwnProcess,
                 node: None,
                 itself: None,
+                inode: None,
             }));
         }
         if let Some(path) = task_path(c, p) {
@@ -11614,6 +11634,7 @@ impl LinkPath {
                         target: LinkTarget::Task(pinned()),
                         node: None,
                         itself: None,
+                        inode: None,
                     }))
                 }
                 None => Ok(None),
@@ -11636,6 +11657,7 @@ impl LinkPath {
                     Err(e) => return Err(e),
                 },
                 node: Some((fs, p.to_vec())),
+                inode: None,
             })),
             _ => Ok(None),
         }
@@ -11707,7 +11729,10 @@ impl FileHandle for LinkPath {
         {
             return Ok(now);
         }
-        Ok(self.stat)
+        Ok(match &self.inode {
+            Some(inode) => crate::proc::owned(self.stat, inode),
+            None => self.stat,
+        })
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
         Err(Errno::EBADF)
@@ -13627,11 +13652,16 @@ fn open_gone(
         } else {
             directory
         };
+        // The process's or thread's directory and its `ns` are root's once
+        // the task is gone, whatever their inode has.
+        let live = unlinked_with_task(&end.below) || end.below.last().is_some_and(|n| n == b"ns");
+        let directory = match live {
+            true => directory.owned_by(Arc::new(|| (0, 0))),
+            false => directory,
+        };
         // It keeps its inode, which a lookup may have unlinked or still may.
         let directory = match end.task.opened(&end.below, (inode.uid, inode.gid)) {
-            Some(kept) => directory.owned_by(Arc::new(move || {
-                *kept.lock().unwrap_or_else(PoisonError::into_inner)
-            })),
+            Some(kept) => directory.of_inode(kept),
             None => directory,
         };
         Ok(PathOnly::of(Arc::new(directory), flags))
@@ -14429,6 +14459,10 @@ fn open_path(
         if p.starts_with(b"/proc/")
             && let Some((stat, ..)) = generated_stat(c, p, false)?
         {
+            // `/proc/self` and `/proc/thread-self` are procfs's own.
+            if !matches!(p, b"/proc/self" | b"/proc/thread-self") {
+                link.inode = proc_lookup(c, p, &stat);
+            }
             link.stat = stat;
         }
         return Ok((Arc::new(link), p.to_vec()));
@@ -14883,20 +14917,16 @@ fn open_path(
             // The process's or thread's directory and its `ns` take their
             // owner at each `fstat` (`pid_getattr`); the others their
             // inode's, as the files do.
-            Arc::new(match path.entry {
+            let directory = match path.entry {
                 crate::proc::TaskEntry::Directory | crate::proc::TaskEntry::Namespaces => directory
                     .owned_by(tasks::live_owner(
                         c.processes,
                         &task,
                         path.entry == crate::proc::TaskEntry::Directory,
-                    ))
-                    .of_inode(owner),
-                _ => directory.owned_by(Arc::new(move || {
-                    *owner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                })),
-            })
+                    )),
+                _ => directory,
+            };
+            Arc::new(directory.of_inode(owner))
         }
     } else if let Some(entry) = crate::sysctl::entry(c, p) {
         crate::sysctl::open(c, entry, flags)?
@@ -14996,9 +15026,7 @@ fn open_path(
                     )
                     .of_task(held.clone())
                     .counting(tasks::live_descriptors(held))
-                    .owned_by(Arc::new(move || {
-                        *owner.lock().unwrap_or_else(PoisonError::into_inner)
-                    })),
+                    .of_inode(owner),
                 )
             }
             crate::proc::OwnEntry::DescriptorInfos => Arc::new(
@@ -15007,9 +15035,7 @@ fn open_path(
                     own_directory(crate::proc::directory_stat()),
                 )
                 .of_task(own_held(c))
-                .owned_by(Arc::new(move || {
-                    *owner.lock().unwrap_or_else(PoisonError::into_inner)
-                })),
+                .of_inode(owner),
             ),
             // Opened above while the descriptor is open.
             crate::proc::OwnEntry::DescriptorInfo(_) => return Err(Errno::ENOENT),
@@ -15372,7 +15398,17 @@ fn reopen_descriptor(
             Ok((PathOnly::of(Arc::clone(&d.file), flags), Vec::new()))
         }
         _ if d.path.is_empty() => Err(ENXIO),
-        _ if generated(&d.path) => open_path(c, &d.path, flags, mode),
+        _ if generated(&d.path) => {
+            // The link leads to the inode itself, so its name is not looked
+            // up, which would give it its task's owner again.
+            let inode = d.file.as_any().and_then(crate::proc::task_inode);
+            let owner = inode.map(|inode| (inode, (stat.uid, stat.gid)));
+            let opened = open_path(c, &d.path, flags, mode);
+            if let Some((inode, owner)) = owner {
+                *inode.lock().unwrap_or_else(PoisonError::into_inner) = owner;
+            }
+            opened
+        }
         // A path in another file system than this process's (another
         // process's root or mount namespace) is not this one's to open:
         // the link leads to the file itself.
@@ -16764,10 +16800,10 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
 /// `EROFS` when its own mount is read-only, and the file through the
 /// descriptor when only the other one is. An open file of `/proc/net` is
 /// reached through its descriptor for a new mode or owner (`inode`), as its
-/// path may name that of another network namespace by now, and so is a file
-/// of a task that is gone, which its path does not name. A symbolic link
-/// itself whose name is gone, or another file's, is reached through its
-/// descriptor too. The link of the descriptor is looked up once: the proc file
+/// path may name that of another network namespace by now, and so is any
+/// file of a task, whose open file has its inode, for the times too. A
+/// symbolic link itself whose name is gone, or another file's, is reached
+/// through its descriptor too. The link of the descriptor is looked up once: the proc file
 /// system its file is in may have no `self` for the caller.
 fn reached_to_change(
     c: &Context<'_>,
@@ -16783,7 +16819,10 @@ fn reached_to_change(
     let Some(d) = d else {
         return reached(c, p, false);
     };
-    if inode && (crate::seq::keeps(&*d.file) || proc_task_gone(&d) || left_behind(c, &d).is_some())
+    let of_a_task = d.file.as_any().and_then(crate::proc::task_inode).is_some();
+    if of_a_task
+        || inode
+            && (crate::seq::keeps(&*d.file) || proc_task_gone(&d) || left_behind(c, &d).is_some())
     {
         return Ok(Some(Followed::File(d)));
     }
@@ -17461,7 +17500,9 @@ fn generated_stat_of_last(
         let task = tasks::find(c, &task_path)?;
         let mut stat = tasks::stat(c, path, &task, task_path.entry, follow)?;
         let link = tasks::link(&task, task_path.entry).is_some();
-        if !link
+        // `/proc/thread-self` itself is no file of the thread it leads to.
+        let looked_up = !link || !follow && task_path.entry != crate::proc::TaskEntry::ThreadLink;
+        if looked_up
             && let Some(number) = proc_looked_up(c, path, &stat.0)
             && stat.0.inode == 0
         {
@@ -18107,10 +18148,11 @@ fn other_generated_stat(
             let stat = c.files.fs().metadata(&target, true).ok()?;
             return Some((stat, device(c, &target), BLOCK_SIZE));
         }
+        let stat = own_stat(c, crate::proc::self_link_stat());
         return Some((
             FileStat {
-                inode: task_inode(c, path),
-                ..own_stat(c, crate::proc::self_link_stat())
+                inode: proc_looked_up(c, path, &stat).unwrap_or(0),
+                ..stat
             },
             device(c, path),
             SMALL_BLOCK_SIZE,

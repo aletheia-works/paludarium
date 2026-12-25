@@ -569,6 +569,19 @@ still follow 7.0 and are moving to master
   Linux a proc file system that had already looked at a file shows the mode
   and owner it had until the file's cached inode goes, where here every one
   shows the new ones at once, and the times last only as long as that inode.
+  A file of a process's directory (`/proc/<pid>/stat`) changes through a
+  descriptor of it, `fchown`, `futimens` or its link in `/proc/self/fd`,
+  and each open file of it then shows that, as on Linux; by its path, `chown`
+  and `utimensat` succeed and change nothing, and `stat` does not show the
+  time an open file has, where Linux does both while the file's inode is
+  cached. An open file of `/proc/net` takes no new time by `futimens`
+  (`EPERM`). The descriptor of a link opened itself (`O_PATH | O_NOFOLLOW`)
+  of a process that has ended differs in two: that of `/proc/<pid>/fd/3` has
+  `(deleted)` at the end of its name only once the name is looked up, where Linux's has
+  it at once, and `readlinkat` of that of `/proc/<pid>/ns/net` is `ENOENT`,
+  where Linux gives `EACCES`. A process that is not dumpable opens its own
+  `/proc/self/ns`, where Linux refuses it (`EACCES`). All of these are being
+  implemented.
   A change of mode, owner or times, or a `truncate`, by the link of another
   process's descriptor (`/proc/<pid>/fd/3`) to a file on a read-only mount of
   `/proc` does not ask that mount, where Linux refuses it (`EROFS`); this is

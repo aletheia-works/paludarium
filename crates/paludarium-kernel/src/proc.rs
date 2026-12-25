@@ -1863,7 +1863,7 @@ pub(crate) struct OwnDirectory {
     /// Whether it is one of `/dev` or `/dev/pts` ([`Self::of_devices`]).
     devices: bool,
     /// Its inode ([`Self::of_inode`]).
-    _inode: Option<Owner>,
+    inode: Option<Owner>,
 }
 /// The owner of a process's directory as it is now.
 pub(crate) type LiveOwner = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
@@ -1884,7 +1884,7 @@ impl OwnDirectory {
             live: None,
             task: None,
             counting: None,
-            _inode: None,
+            inode: None,
             devices: false,
         }
     }
@@ -1939,11 +1939,12 @@ impl OwnDirectory {
             ..self
         }
     }
-    /// The same, which keeps `inode`, so that a lookup may unlink it
-    /// ([`Owners`]), though its owner is not the one `fstat` shows.
+    /// The same, which keeps `inode`: what a lookup or a change of it gives
+    /// it, `fstat` shows ([`owned`]), but for the owner of one
+    /// [`Self::owned_by`] another.
     pub(crate) fn of_inode(self, inode: Owner) -> Self {
         Self {
-            _inode: Some(inode),
+            inode: Some(inode),
             ..self
         }
     }
@@ -1987,15 +1988,19 @@ impl FileHandle for OwnDirectory {
             Some(count) => count().unwrap_or(0),
             None => self.stat.size,
         };
+        let stat = match &self.inode {
+            Some(inode) => owned(self.stat, inode),
+            None => self.stat,
+        };
         let (uid, gid) = match &self.owner {
             Some(owner) => owner(),
-            None => (self.stat.uid, self.stat.gid),
+            None => (stat.uid, stat.gid),
         };
         Ok(FileStat {
             size,
             uid,
             gid,
-            ..self.stat
+            ..stat
         })
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
@@ -2095,11 +2100,35 @@ pub(crate) fn render(mounts: &[MountPoint], table: MountTable, root: &[u8]) -> V
 pub(crate) struct TaskInode {
     pub(crate) number: u64,
     owner: Mutex<(u32, u32)>,
+    /// The modification time `futimens` gave it, if any.
+    mtime_ns: Mutex<Option<i128>>,
     /// Its dentry is out of the cache ([`Owners::unlink`]), so that a link
     /// in `fd` names it ` (deleted)`.
     unlinked: std::sync::atomic::AtomicBool,
+    /// Whether it is the directory of a process or a thread, which is
+    /// immutable.
+    immutable: bool,
 }
 impl TaskInode {
+    /// `chown` of it, which every open file of it shows until the next
+    /// lookup of its name gives it its task's owner again.
+    pub(crate) fn change_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        if self.immutable && (uid.is_some() || gid.is_some()) {
+            return Err(Errno::EPERM);
+        }
+        let mut owner = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        *owner = (uid.unwrap_or(owner.0), gid.unwrap_or(owner.1));
+        Ok(())
+    }
+    /// `utimensat` of it, with `None` for a time left as it is.
+    pub(crate) fn change_mtime(&self, mtime_ns: Option<i128>) -> Result<(), Errno> {
+        if self.immutable {
+            return Err(Errno::EPERM);
+        }
+        let mut now = self.mtime_ns.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = mtime_ns.or(*now);
+        Ok(())
+    }
     pub(crate) fn unlinked(&self) -> bool {
         self.unlinked.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -2111,25 +2140,34 @@ impl std::ops::Deref for TaskInode {
     }
 }
 pub(crate) type Owner = Arc<TaskInode>;
-/// The inode of the open file `file` of a process's `/proc` directory.
+/// The inode of the open file `file` of a process's `/proc` directory, which
+/// answers for its number, owner, times and whether its name is gone; its
+/// path, which may name another file by now, does not.
 pub(crate) fn task_inode(file: &dyn std::any::Any) -> Option<&Owner> {
     crate::seq::task_inode(file)
+        .or_else(|| file.downcast_ref::<OwnDirectory>()?.inode.as_ref())
+        .or_else(|| file.downcast_ref::<crate::files::LinkPath>()?.inode())
         .or_else(|| file.downcast_ref::<GeneratedFile>()?.owner.as_ref())
         .or_else(|| Some(&file.downcast_ref::<PagemapFile>()?.owner))
         .or_else(|| Some(&file.downcast_ref::<MemFile>()?.owner))
         .or_else(|| Some(&file.downcast_ref::<ClearRefsFile>()?.owner))
 }
-/// `stat` with `owner`'s user and group, and its number.
+/// `stat` with `owner`'s user and group, its number and the time it was given.
 pub(crate) fn owned(stat: FileStat, owner: &Owner) -> FileStat {
     let (uid, gid) = *owner.lock().unwrap_or_else(PoisonError::into_inner);
     let inode = match owner.number {
         0 => stat.inode,
         number => number,
     };
+    let mtime_ns = *owner
+        .mtime_ns
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     FileStat {
         inode,
         uid,
         gid,
+        mtime_ns: mtime_ns.unwrap_or(stat.mtime_ns),
         ..stat
     }
 }
@@ -2189,7 +2227,9 @@ impl Owners {
         let inode = Arc::new(TaskInode {
             number,
             owner: Mutex::new(owner),
+            mtime_ns: Mutex::default(),
             unlinked: false.into(),
+            immutable: dentry.1.2.is_empty(),
         });
         inodes.insert(dentry, Arc::downgrade(&inode));
         inode

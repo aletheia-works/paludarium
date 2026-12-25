@@ -19,7 +19,11 @@ const WAIT4: u64 = 61;
 const GETCWD: u64 = 79;
 const FCHDIR: u64 = 81;
 const MKDIR: u64 = 83;
+const SYMLINK: u64 = 88;
+const CHMOD: u64 = 90;
 const FCHMOD: u64 = 91;
+const CHOWN: u64 = 92;
+const FCHOWN: u64 = 93;
 const SETRESUID: u64 = 117;
 const PRCTL: u64 = 157;
 const MOUNT: u64 = 165;
@@ -30,6 +34,7 @@ const READLINK: u64 = 89;
 const GETDENTS64: u64 = 217;
 const OPENAT: u64 = 257;
 const FSTATAT: u64 = 262;
+const UTIMENSAT: u64 = 280;
 const LINK_ITSELF: u64 = 0o10_400_000;
 
 fn child(e: &mut Env) -> (Env, i64) {
@@ -539,4 +544,161 @@ fn a_listing_of_net_is_of_the_mount_it_was_opened_through() {
     }
     let (first, second) = numbers.split_at(numbers.len() / 2);
     assert_eq!(first, second);
+}
+/// The owner, group and modification time in seconds that `fstat` shows.
+fn shown(e: &mut Env, fd: u64) -> (u32, u32, u64) {
+    assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+    let long = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+    ((long(24) >> 32) as u32, long(32) as u32, long(88))
+}
+/// An open file of a task answers from its own inode, whatever way it is
+/// changed and whether or not the task is still there.
+#[test]
+fn a_change_of_a_tasks_open_file_is_of_its_inode() {
+    const OBJECTS: [(&str, u64); 11] = [
+        ("", 0),
+        ("/ns", 0),
+        ("/fd", 0),
+        ("/fdinfo", 0),
+        ("/stat", 0),
+        ("/maps", 0),
+        ("/pagemap", 0),
+        ("/mem", 0),
+        ("/environ", PATH_ONLY),
+        ("/cwd", LINK_ITSELF),
+        ("/ns/net", LINK_ITSELF),
+    ];
+    for ended in [false, true] {
+        for (name, flags) in OBJECTS {
+            let mut e = Env::new();
+            let path = format!("/proc/thread-self{name}");
+            let fd = match ended {
+                false => open(&mut e, &path, flags),
+                true => opened_by_the_ended(&mut e, |other| open(other, &path, flags)).1,
+            };
+            let by_link = format!("/proc/self/fd/{fd}");
+            let (link, times) = (e.put(6, &by_link), e.put(7, ""));
+            for (at, value) in [1, 0, 2, 0].into_iter().enumerate() {
+                let at = GuestAddr(times + 8 * at as u64);
+                e.m.write_u64(at, value).unwrap();
+            }
+            let what = format!("{path} {ended}");
+            let refused = if flags == LINK_ITSELF { -95 } else { -1 };
+            assert_eq!(e.on(CHMOD, &by_link, [0o700, 0]), refused, "{what}");
+            // The directory of a process or a thread is immutable, and like
+            // its `ns` shows its task's owner, not its inode's.
+            let result = if name.is_empty() { -1 } else { 0 };
+            // `fstat` of an `fd` counts for a task that is there.
+            let counted = !ended || name != "/fd";
+            let owner = |uid, gid| match name {
+                "" | "/ns" => (0, 0),
+                _ => (uid, gid),
+            };
+            let same = u64::from(u32::MAX);
+            assert_eq!(e.on(CHOWN, &by_link, [12, 34]), result, "{what}");
+            assert_eq!(e.on(CHOWN, &by_link, [same, 56]), result, "{what}");
+            assert_eq!(e.on(CHOWN, &by_link, [same, same]), 0, "{what}");
+            if counted {
+                let (uid, gid, _) = shown(&mut e, fd);
+                assert_eq!((uid, gid), owner(12, 56), "{what}");
+            }
+            let at_cwd = -100_i64 as u64;
+            let changed = e.call(UTIMENSAT, [at_cwd, link, times, 0, 0]);
+            assert_eq!(changed, result, "{what}");
+            if flags == 0 {
+                assert_eq!(e.call(FCHOWN, [fd, 78, 90, 0, 0]), result, "{what}");
+                let changed = e.call(UTIMENSAT, [fd, 0, times, 0, 0]);
+                assert_eq!(changed, result, "{what}");
+                if counted {
+                    let (uid, gid, _) = shown(&mut e, fd);
+                    assert_eq!((uid, gid), owner(78, 90), "{what}");
+                }
+            }
+            if counted {
+                let seconds = shown(&mut e, fd).2;
+                assert_eq!(seconds, if name.is_empty() { 0 } else { 2 }, "{what}");
+            }
+            if !ended {
+                // An open by the link looks no name up.
+                let place = open(&mut e, &by_link, PATH_ONLY);
+                let (uid, gid, _) = shown(&mut e, place);
+                let last = if flags == 0 { (78, 90) } else { (12, 56) };
+                assert_eq!((uid, gid), owner(last.0, last.1), "{what}");
+                // A lookup of its name gives it its task's owner again.
+                assert_eq!(e.on(LSTAT, &path, [OUT, 0]), 0, "{what}");
+                let (uid, gid, _) = shown(&mut e, fd);
+                assert_eq!((uid, gid), (0, 0), "{what}");
+            }
+        }
+    }
+}
+#[test]
+fn an_ended_undumpable_users_ns_is_roots() {
+    let mut e = Env::new();
+    let paths = ["/proc/self", "/proc/thread-self", "/proc/self/ns"];
+    let (_, held) = opened_by_the_ended(&mut e, |other| {
+        assert_eq!(other.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+        assert_eq!(other.call(PRCTL, [4, 1, 0, 0, 0]), 0);
+        let held = paths.map(|path| open(other, path, 0));
+        assert_eq!(shown(other, held[2]).0, 1000);
+        held
+    });
+    for (path, fd) in paths.into_iter().zip(held) {
+        let place = open(&mut e, &format!("/proc/self/fd/{fd}"), PATH_ONLY);
+        assert_eq!(shown(&mut e, fd).0, 0, "{path}");
+        assert_eq!(shown(&mut e, place).0, 0, "{path}");
+    }
+}
+#[test]
+fn a_lookup_unlinks_an_ended_tasks_link_too() {
+    let mut e = Env::new();
+    let (pid, [above, cwd]) = opened_by_the_ended(&mut e, |other| {
+        let above = open(other, "/proc/thread-self", 0);
+        [above, open(other, "/proc/thread-self/cwd", LINK_ITSELF)]
+    });
+    let name = format!("/proc/{pid}/task/{pid}/cwd");
+    assert_eq!(link(&mut e, cwd), name);
+    assert_eq!(whose(&mut e, above, "cwd"), -2);
+    assert_eq!(link(&mut e, cwd), format!("{name} (deleted)"));
+}
+/// `..` after a symbolic link is the parent of where it leads, with two
+/// slashes on the way too.
+#[test]
+fn two_slashes_do_not_take_a_link_out_of_the_way() {
+    let mut e = Env::new();
+    for path in ["/tmp/a", "/tmp/b", "/tmp/b/child"] {
+        assert_eq!(e.on(MKDIR, path, [0o755, 0]), 0, "{path}");
+    }
+    let (to, at) = (e.put(4, "../b/child"), e.put(5, "/tmp/a/link"));
+    assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+    for path in ["/tmp/a/link/..", "/tmp/a//link/..", "//tmp/a/link/../"] {
+        let fd = open(&mut e, path, 0);
+        assert_eq!(link(&mut e, fd), "/tmp/b", "{path}");
+        let child = e.put(0, "child");
+        assert_eq!(e.call(FSTATAT, [fd, child, OUT, 0, 0]), 0, "{path}");
+        let length = e.call(GETDENTS64, [fd, OUT, ROOM, 0, 0]);
+        let mut listed = vec![0; length as usize];
+        e.m.read(GuestAddr(OUT), &mut listed).unwrap();
+        assert!(listed.windows(6).any(|name| name == b"child\0"), "{path}");
+    }
+}
+/// A lookup of an open file of a zombie, and its `ns`, give it the user the
+/// process had.
+#[test]
+fn a_zombies_files_are_its_users() {
+    let mut e = Env::new();
+    let (mut other, pid) = sharing(&mut e);
+    assert_eq!(other.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+    assert_eq!(other.call(PRCTL, [4, 1, 0, 0, 0]), 0);
+    let names = ["fd", "ns", "task", "stat", "environ"];
+    let held = names.map(|name| open(&mut other, &format!("/proc/self/{name}"), 0));
+    end(&mut other);
+    for (name, fd) in names.into_iter().zip(held) {
+        assert_eq!(shown(&mut e, fd).0, 1000, "{name}");
+        let looked_up = e.on(LSTAT, &format!("/proc/{pid}/{name}"), [OUT, 0]);
+        assert_eq!(looked_up, 0, "{name}");
+        assert_eq!(shown(&mut e, fd).0, 1000, "{name}");
+        let place = open(&mut e, &format!("/proc/self/fd/{fd}"), PATH_ONLY);
+        assert_eq!(shown(&mut e, place).0, 1000, "{name}");
+    }
 }

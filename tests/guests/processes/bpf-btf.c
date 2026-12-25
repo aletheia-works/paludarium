@@ -4,14 +4,16 @@
    says why one was refused.
    bpf-btf-types: every kind of type, right and with each of its fields
    wrong in turn, and what each may refer to.
-   bpf-btf-header: the header's fields and the places of the sections.
+   bpf-btf-header: the header's fields and the places of the sections, and a
+   log level that there is not.
    bpf-btf-random: BTFs of a few types with fields drawn at random, most of
    which are right one by one; what they refer to decides.
    bpf-btf-object: the log's arguments, the flags, the descriptor, its
    fdinfo and BPF_OBJ_GET_INFO_BY_FD, and the IDs, with their errors and as
    nobody. The kernel's own BTFs have IDs too, so what is printed of an ID
-   is only how it compares with others.
-   Only Linux master has all of these kinds and the header's layout. */
+   is only how it compares with others. Its BTF has no kind that only Linux
+   master has, unlike the other three modes', so that an older kernel takes
+   it too. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -60,8 +62,8 @@ enum {
 };
 
 /* The strings, and where each is. */
-static const char strings[] = "\0int\0s\0a\0.data\0a-b\0\351t\0a b";
-enum { NONE = 0, WORD = 1, S = 5, A = 7, SECTION = 9, DASH = 15, BYTE = 19, SPACE = 22, PAST = sizeof strings };
+static const char strings[] = "\0int\0s\0a\0.data\0a-b\0\351t\0a b\0c\001";
+enum { NONE = 0, WORD = 1, S = 5, A = 7, SECTION = 9, DASH = 15, BYTE = 19, SPACE = 22, ODD = 26, PAST = sizeof strings };
 
 /* The BTF that is being made: its header, types and strings. */
 static uint32_t made[4096];
@@ -106,13 +108,18 @@ static void tell(const char *name, int n, int m, unsigned size) {
         log_text + from);
 }
 
-/* What every one of these begins with: 1 an int, 2 a prototype, 3 a
-   function of it, 4 a location's parameter and 5 its prototype. */
-static void base(void) {
+/* 1 an int, 2 a prototype and 3 a function of it, which kernels have had for
+   long. */
+static void old_base(void) {
     begin();
     type(WORD, INT, 0, 0, 4), word(0x01000020);
     type(NONE, PROTO, 1, 0, 0), word(A), word(1);
     type(S, FUNC, 1, 0, 2);
+}
+/* What the BTFs of every kind begin with: those, 4 a location's parameter
+   and 5 its prototype, which only Linux master has. */
+static void base(void) {
+    old_base();
     type(NONE, LOC_PARAM, 1, 0, 4), word(8), word(3);
     type(NONE, LOC_PROTO, 1, 0, 0), word(4);
 }
@@ -147,9 +154,82 @@ static uint32_t target(unsigned kind) {
     return kind == DATASEC ? BASE + 1 : to[kind] ? to[kind] : 1;
 }
 
+/* What the rows of case_types do not come to one at a time. */
+static void more_types(void) {
+    /* An array counted by what begins with a number that an int could have. */
+    static const uint8_t counts[] = {ARRAY, STRUCT, UNION, ENUM, ENUM64};
+    for (unsigned k = 0; k < COUNT(counts); k++) {
+        base();
+        unsigned at = words;
+        right(counts[k], 1);
+        made[at + 3] = 16;
+        type(NONE, ARRAY, 0, 0, 0), word(1), word(BASE + 1), word(3);
+        while (counts[k] == ARRAY && words < 80) type(NONE, PTR, 0, 0, 0);
+        tell("counted by", counts[k], 16, finish());
+    }
+    /* Structures whose bits do not fit in 32 of them. */
+    static const uint32_t large[] = {8, 0x1fffffff, 0x20000000, 0x20000001, 0x40000000, 0x80000001, -1};
+    for (unsigned in = 0; in < COUNT(large); in++)
+        for (unsigned out = 0; out < COUNT(large); out++)
+            for (unsigned flag = 0; flag < 2; flag++) {
+                begin();
+                type(S, STRUCT, 0, 0, large[in]);
+                type(S, flag ? UNION : STRUCT, 1, flag, large[out]), word(A), word(1), word(0);
+                tell("a large member", (int)(in * 10 + out), (int)flag, finish());
+            }
+    /* A location's flags, size, values and name. */
+    for (unsigned flags = 0; flags < 128; flags++)
+        for (unsigned n = 1; n < 4; n++) {
+            begin();
+            type(flags & 64 ? SECTION : NONE, LOC_PARAM, n, 0, 4), word(flags & 63);
+            for (unsigned k = 0; k < n; k++) word(k);
+            tell("a location's flags", (int)flags, (int)n, finish());
+        }
+    for (unsigned size = 1; size < 18; size++)
+        for (unsigned n = 1; n < 6; n++) {
+            begin();
+            type(NONE, LOC_PARAM, n, 0, size), word(2);
+            for (unsigned k = 0; k < n; k++) word(k);
+            tell("a location of bytes", (int)size, (int)n, finish());
+        }
+    /* A variable in a section of fewer bytes than it has, or more. */
+    for (unsigned size = 1; size < 20; size++) {
+        begin();
+        type(WORD, INT, 0, 0, 8), word(64);
+        type(S, VAR, 0, 0, 1), word(1);
+        type(SECTION, DATASEC, 1, 0, 24), word(2), word(0), word(size);
+        tell("a variable of bytes", (int)size, 0, finish());
+    }
+    /* Each kind with two things wrong, and parts of every name. */
+    static const uint32_t names[] = {NONE, WORD, SPACE, ODD, PAST - 1, PAST}, ids[] = {0, 1, 99, 0x100000};
+    for (unsigned kind = INT; kind < KINDS; kind++)
+        for (unsigned n = 0; n < COUNT(names); n++)
+            for (unsigned way = 0; way < 16; way++) {
+                base();
+                if (kind == DATASEC) right(VAR, 1);
+                unsigned at = words;
+                right(kind, target(kind));
+                made[at] = names[n];
+                if (way & 1) made[at + 1] |= 1u << 31;
+                if (way & 2) made[at + 1] += 1, word(0), word(0), word(0);
+                if (way & 12) made[at + 2] = way & 8 ? way & 4 ? 0x100000 : 0 : 3;
+                tell("two wrong", (int)(kind * 100 + n), (int)way, finish());
+            }
+    static const uint8_t owners[] = {STRUCT, UNION, ENUM, ENUM64, PROTO};
+    for (unsigned k = 0; k < COUNT(owners); k++)
+        for (unsigned n = 0; n < COUNT(names); n++)
+            for (unsigned id = 0; id < COUNT(ids); id++) {
+                base();
+                unsigned at = words;
+                right(owners[k], 1);
+                made[at + 3] = names[n], made[at + 4] = ids[id];
+                tell("a part's name", (int)(owners[k] * 100 + n), (int)id, finish());
+            }
+}
+
 static int case_types(void) {
     static const uint32_t values[] = {0, 1, 2, 3, 5, 8, 9, 12, 16, 17, 31, 40, 0x80, 0x20000000, 0x7fffffff, -1};
-    static const uint32_t names[] = {NONE, WORD, SECTION, DASH, BYTE, SPACE, PAST - 1, PAST};
+    static const uint32_t names[] = {NONE, WORD, SECTION, DASH, BYTE, SPACE, ODD, PAST - 1, PAST};
     for (unsigned kind = INT; kind <= KINDS; kind++) {
         for (unsigned what = 0; what < 4; what++) {
             unsigned count = what == 1 ? COUNT(names) : what == 3 ? 4 : 1;
@@ -263,7 +343,34 @@ static int case_types(void) {
                 tell("a long way", ways[a] * 100 + ways[b], (int)deep, finish());
             }
         }
+    more_types();
     return 0;
+}
+
+/* A load of what is made, of `size` bytes, with the attribute's other fields
+   set by the rest: the error, and the log's length where it was written. */
+#define ASK(what, ...) do {                                                             \
+        memset(&a, 0, sizeof a);                                                        \
+        a.btf = (uintptr_t)made; a.size = size; a.true_size = 77;                       \
+        unsigned len = sizeof a;                                                        \
+        __VA_ARGS__;                                                                    \
+        long fd = bpf(BTF_LOAD, &a, len);                                               \
+        if (fd >= 0) close((int)fd);                                                    \
+        say("%s: %ld, true size %u", what, fd < 0 ? fd : 0, a.true_size);               \
+    } while (0)
+
+/* A log level that there is not is told of before a token or a missing
+   capability only by master. */
+static void wrong_levels(unsigned size) {
+    struct load a;
+    ASK("no such token, a wrong level", a.flags = 1 << 16, a.token = 900, a.level = 16);
+    pid_t child = fork();
+    if (!child) {
+        if (setgid(65534) || setuid(65534)) _exit(9);
+        ASK("as nobody, a wrong level", a.level = 16);
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
 }
 
 static int case_header(void) {
@@ -288,6 +395,7 @@ static int case_header(void) {
     begin();
     type(WORD, INT, 0, 0, 4), word(0x01000020);
     size = finish();
+    wrong_levels(size);
     for (unsigned cut = 0; cut <= size + 1; cut++) tell("cut", (int)cut, 0, cut);
     ((char *)made)[size - 1] = 'x';
     tell("strings that do not end", 0, 0, size);
@@ -413,21 +521,12 @@ static void info(const char *what, int fd, struct info i, unsigned len) {
 
 static int case_object(void) {
     struct load a;
-    base();
+    old_base();
     unsigned size = finish();
     int one = (int)load(made, size, &a), two = (int)load(made, size, &a);
     say("two %d", one >= 0 && two >= 0);
     unsigned full = a.true_size;
 
-#define ASK(what, ...) do {                                                             \
-        memset(&a, 0, sizeof a);                                                        \
-        a.btf = (uintptr_t)made; a.size = size; a.true_size = 77;                       \
-        unsigned len = sizeof a;                                                        \
-        __VA_ARGS__;                                                                    \
-        long fd = bpf(BTF_LOAD, &a, len);                                               \
-        if (fd >= 0) close((int)fd);                                                    \
-        say("%s: %ld, true size %u", what, fd < 0 ? fd : 0, a.true_size);               \
-    } while (0)
 #define LOG(l, n) a.level = (l), a.log = (uintptr_t)log_text, a.log_size = (n)
     ASK("no log", (void)0);
     ASK("a log", LOG(1, full));
@@ -447,7 +546,6 @@ static int case_object(void) {
     ASK("a token and no flag", a.token = 900);
     ASK("no such token", a.flags = 1 << 16, a.token = 900);
     ASK("not a token", a.flags = 1 << 16, a.token = 0);
-    ASK("no such token, a wrong level", a.flags = 1 << 16, a.token = 900, a.level = 16);
     ASK("a word past", a.rest[0] = 1);
     ASK("28 bytes", len = 28);
     ASK("20 bytes", len = 20);
@@ -456,7 +554,7 @@ static int case_object(void) {
     char path[64], link[64] = "";
     snprintf(path, sizeof path, "/proc/self/fd/%d", one);
     readlink(path, link, sizeof link - 1);
-    struct stat st;
+    struct stat st = {0};
     fstat(one, &st);
     int closes = fcntl(one, F_GETFD), opened = fcntl(one, F_GETFL) & 3;
     say("%s, flags %d %d, mode %o size %ld", link, closes, opened, st.st_mode, (long)st.st_size);
@@ -530,7 +628,6 @@ static int case_object(void) {
         ASK("as nobody", (void)0);
         ASK("as nobody, no such token", a.flags = 1 << 16, a.token = 900);
         ASK("as nobody, too large", a.size = (16 << 20) + 1);
-        ASK("as nobody, a wrong level", a.level = 16);
         r = next_id(0, &next);
         say("as nobody, next %ld", r);
         BY_ID("as nobody", id, 0, 0, 0);

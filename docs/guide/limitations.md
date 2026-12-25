@@ -1454,7 +1454,9 @@ still follow 7.0 and are moving to master
   but neither a program nor a map takes one yet (`EINVAL`): func and line
   info are being added. There is no BTF of the kernel's own, so the IDs of
   BTFs start at 1 with the first one loaded, where Linux has its own and
-  its modules' first.
+  its modules' first. A log level that there is not is `EINVAL` before a
+  token or a missing `CAP_BPF` is looked at, as in master; the test
+  machines' 7.0 looks at those first (`EBADF`, `EPERM`).
   A program's `BPF_OBJ_GET_INFO_BY_FD` is that of a kernel without a JIT,
   where the test machines compile programs: `jited_prog_len` is 0, every
   program is one function (one kernel symbol, function length and tag,

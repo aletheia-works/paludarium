@@ -648,7 +648,8 @@ mod linux {
         bpf_batch => ("bpf-batch", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_bloom => ("bpf-bloom", "bpf", root),
-        // They need CAP_BPF. Only master takes a header with a layout section.
+        // They need CAP_BPF. Only master takes a header with a layout section,
+        // and tells of a wrong log level before a token or a missing capability.
         bpf_btf_header => ("bpf-btf-header", "bpf-btf", root, latest),
         bpf_btf_object => ("bpf-btf-object", "bpf-btf", root),
         // Only master has the kinds LOC_PARAM, LOC_PROTO and LOCSEC.

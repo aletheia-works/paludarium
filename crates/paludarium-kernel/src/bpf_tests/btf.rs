@@ -81,8 +81,17 @@ fn a_btf_is_loaded_with_its_log_or_told_why_not() {
         assert_eq!(run(attr.half(28, 77)), errno(error));
         assert_eq!(number(&m, TRUE_SIZE), size);
     }
+    // A log level that there is not comes before a token.
+    let wrong = load().half(24, 16);
+    let token = wrong.half(32, 1 << 16).half(36, 999);
+    assert_eq!(run(token), errno(Errno::EINVAL));
     // Without the flag, there is no token.
     assert!(run(load().half(36, 999)) < 1 << 31);
+    // It comes before a missing capability too.
+    t.state.credentials.effective = 0;
+    let mut run = |attr: Attr| bpf(&mut k, &mut t, &m, BTF_LOAD, &attr);
+    assert_eq!(run(load()), errno(Errno::EPERM));
+    assert_eq!(run(load().half(24, 16)), errno(Errno::EINVAL));
 }
 
 #[test]

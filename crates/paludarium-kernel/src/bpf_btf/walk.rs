@@ -276,11 +276,12 @@ impl Checked<'_> {
                         return Ok(Next::Enter(id));
                     }
                     let end = self.end(id);
-                    let regular = end.as_ref().is_some_and(Int::is_regular);
+                    let int = end.filter(|e| e.kind == Kind::Int);
+                    let regular = int.as_ref().is_some_and(Int::is_regular);
                     if why == "Invalid index" && !regular || self.size(id).is_none() {
                         return self.refuse_type(t, report, EINVAL, why);
                     }
-                    if end.is_some_and(|e| e.kind == Kind::Int) && !regular {
+                    if int.is_some() && !regular {
                         return self.refuse_type(t, report, EINVAL, "Invalid array of int");
                     }
                 }
@@ -424,7 +425,7 @@ impl Checked<'_> {
         size: u32,
     ) -> Option<&'static str> {
         let (at, width) = (member.place(t), member.bits(t));
-        let within = |bits: u32| u64::from(at) + u64::from(bits) <= u64::from(t.size) * 8;
+        let within = |bits: u64| u64::from(at) + bits <= u64::from(t.size) * 8;
         let outside = "Member exceeds struct_size";
         // A field of any bits of a number, which is copied from the byte that
         // it begins in, 128 bits at most.
@@ -432,7 +433,7 @@ impl Checked<'_> {
             if at % 8 + bits > 128 {
                 return Some("nr_copy_bits exceeds 128");
             }
-            (!within(bits)).then_some(outside)
+            (!within(bits.into())).then_some(outside)
         };
         if end.kind == Kind::Int && !t.flagged() {
             return field(Int::of(end).last());
@@ -442,14 +443,14 @@ impl Checked<'_> {
         }
         // An int takes its own bits, which may be fewer than its bytes have.
         let bits = if end.kind == Kind::Int {
-            Int::of(end).last()
+            Int::of(end).last().into()
         } else {
-            size.saturating_mul(8)
+            u64::from(size) * 8
         };
         if width != 0 {
             let of_a_number = matches!(end.kind, Kind::Int | Kind::Enum | Kind::Enum64);
             let most = if end.kind == Kind::Int { bits } else { 32 };
-            if !of_a_number || width > most {
+            if !of_a_number || u64::from(width) > most {
                 return Some("Invalid member bitfield_size");
             }
             return field(width);

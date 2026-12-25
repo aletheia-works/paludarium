@@ -187,13 +187,14 @@ const NO_COUNT: Rule = (|_, t| t.count() == 0, "vlen != 0");
 const NO_FLAG: Rule = (|_, t| !t.flagged(), "Invalid btf_info kind_flag");
 const NAMED: Rule = (|all, t| all.is_word(t.name), "Invalid name");
 const NAMED_OR_NOT: Rule = (|all, t| t.name == 0 || all.is_word(t.name), "Invalid name");
+/// A tag's, which may be any text.
+const TEXT: Rule = (|all, t| all.is_text(t.name), "Invalid name");
 const NAMELESS: Rule = (|_, t| t.name == 0, "Invalid name");
 /// The ID of a type, or 0 for `void`.
 const REFERS: Rule = (
     |_, t| t.size == 0 || may_be_a_type(t.size),
     "Invalid type_id",
 );
-const OF_A_SECTION: Rule = (|all, t| all.names_a_section(t.name), "Invalid name");
 
 /// Whether there may be a type `id` at all, as far as one alone tells.
 fn may_be_a_type(id: u32) -> bool {
@@ -206,11 +207,11 @@ fn rules(kind: Kind) -> &'static [Rule] {
         Kind::Struct | Kind::Union => &[NAMED_OR_NOT],
         Kind::Int => &[NO_COUNT, NO_FLAG],
         Kind::Ptr | Kind::Volatile | Kind::Const | Kind::Restrict => {
-            &[NO_COUNT, NO_FLAG, NAMELESS, REFERS]
+            &[NO_COUNT, NO_FLAG, REFERS, NAMELESS]
         }
-        Kind::Typedef => &[NO_COUNT, NO_FLAG, NAMED, REFERS],
+        Kind::Typedef => &[NO_COUNT, NO_FLAG, REFERS, NAMED],
         Kind::Var => &[NO_COUNT, NO_FLAG, NAMED],
-        Kind::TypeTag => &[NO_COUNT, NAMED, REFERS],
+        Kind::TypeTag => &[NO_COUNT, REFERS, TEXT],
         Kind::Array => &[
             NAMELESS,
             NO_COUNT,
@@ -228,7 +229,7 @@ fn rules(kind: Kind) -> &'static [Rule] {
             NO_FLAG,
         ],
         Kind::FuncProto => &[NAMELESS, NO_FLAG],
-        Kind::Datasec => &[(|_, t| t.size != 0, "size == 0"), NO_FLAG, OF_A_SECTION],
+        Kind::Datasec => &[(|_, t| t.size != 0, "size == 0"), NO_FLAG, NAMED],
         Kind::Float => &[
             NO_COUNT,
             NO_FLAG,
@@ -237,14 +238,14 @@ fn rules(kind: Kind) -> &'static [Rule] {
                 "Invalid type_size",
             ),
         ],
-        Kind::DeclTag => &[(|all, t| all.is_word(t.name), "Invalid value"), NO_COUNT],
+        Kind::DeclTag => &[(|all, t| all.is_text(t.name), "Invalid value"), NO_COUNT],
         Kind::LocParam => &[
             NAMELESS,
             (|_, t| matches!(t.size, 1..=16), "Unexpected size"),
             NO_FLAG,
         ],
         Kind::LocProto => &[NAMELESS, NO_FLAG],
-        Kind::Locsec => &[NO_FLAG, OF_A_SECTION],
+        Kind::Locsec => &[NO_FLAG, NAMED],
     }
 }
 
@@ -300,11 +301,13 @@ impl<'a> Checked<'a> {
         super::type_at(self.data, &self.at, id)
     }
 
-    /// The name at `offset`: `(anon)` for none.
+    /// The name at `offset`: `(anon)` for none. A long one is cut, as many
+    /// types may be of one name and as no piece of the log has more of it.
     fn name(&self, offset: u32) -> &'a [u8] {
+        const MOST: usize = 2048;
         match (offset, self.strings.get(offset as usize..)) {
             (0, _) => b"(anon)",
-            (_, Some(from)) if !from.is_empty() => super::until_nul(from),
+            (_, Some(from)) if !from.is_empty() => super::until_nul(&from[..from.len().min(MOST)]),
             _ => b"(invalid-name-offset)",
         }
     }
@@ -313,15 +316,17 @@ impl<'a> Checked<'a> {
         (offset as usize) < self.strings.len()
     }
 
-    /// Whether there is a name at `offset`, of at least a byte.
-    pub(super) fn is_word(&self, offset: u32) -> bool {
-        offset != 0 && self.is_name(offset) && matches!(self.name(offset).len(), 1..=512)
+    /// Whether there is a text at `offset`, of at least a byte.
+    fn is_text(&self, offset: u32) -> bool {
+        offset != 0 && self.is_name(offset) && !self.name(offset).is_empty()
     }
 
-    /// Whether the name at `offset` may be a section's: not too long a one,
-    /// of characters that can be printed in Latin-1.
-    fn names_a_section(&self, offset: u32) -> bool {
-        self.is_word(offset) && (self.name(offset).iter()).all(|b| matches!(b, 32..=126 | 160..))
+    /// Whether the text at `offset` may be a name: not too long a one, of
+    /// characters that can be printed in Latin-1.
+    pub(super) fn is_word(&self, offset: u32) -> bool {
+        self.is_text(offset)
+            && self.name(offset).len() <= 512
+            && (self.name(offset).iter()).all(|b| matches!(b, 32..=126 | 160..))
     }
 
     /// The first pass: every type by itself, one after the other.
@@ -515,7 +520,11 @@ fn location(t: &Type<'_>) -> Result<(), Fault> {
         return Err("Invalid vlen");
     }
     let counts = if flags & !(SIGNED | ADDR) == CONST {
-        let words = t.size.div_ceil(4).min(2);
+        // A number of up to 8 bytes; no count is right for a larger one.
+        let words = t.size.div_ceil(4);
+        if words > 2 {
+            return Err("Invalid vlen");
+        }
         words..=words
     } else if flags == REG {
         1..=2

@@ -2181,6 +2181,9 @@ still follow 7.0 and are moving to master
     in progress: an io-wq worker does not keep those it was made with here,
     so a keyring those credentials held shows a usage one lower than in
     Linux if the thread that had them changed them since, or ended.
+  - A traced thread that has exited, other than its process's leader, is gone
+    from `/proc` and for `tgkill` (`ESRCH`) at once, though its tracer has
+    not waited for it. In Linux it stays a zombie until then.
   - `ptrace` requests the features do not list give `EIO`. `PTRACE_ARCH_PRCTL` has only the `fs` and `gs` bases,
     as the emulator's `arch_prctl`, and gives `EINVAL` for the rest.
     `NT_X86_XSTATE` gives `ENODEV`, as on a CPU

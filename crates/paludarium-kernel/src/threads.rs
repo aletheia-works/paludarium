@@ -334,9 +334,10 @@ pub struct ThreadGroup {
     /// The system time of its reaped children and theirs (Linux's
     /// `signal->cstime`); the processes keep their CPU time.
     children_system: AtomicU64,
-    /// A SIGKILL was sent to the process, which Linux's `complete_signal`
-    /// marks as the whole group's exit (SIGNAL_GROUP_EXIT) as it sends it.
-    killed: std::sync::atomic::AtomicBool,
+    /// The fatal signal sent to the process, 0 with none, which Linux's
+    /// `complete_signal` marks as the whole group's exit (SIGNAL_GROUP_EXIT)
+    /// as it sends it.
+    killed: std::sync::atomic::AtomicI32,
     /// How many of its threads are traced ([`crate::ptrace`]).
     traced: AtomicU32,
     /// The signal of its last group stop (Linux's `group_exit_code` while
@@ -469,7 +470,7 @@ impl Default for ThreadGroup {
             children_major_faults: AtomicU64::new(0),
             children_switches: AtomicU64::new(0),
             children_system: AtomicU64::new(0),
-            killed: std::sync::atomic::AtomicBool::new(false),
+            killed: std::sync::atomic::AtomicI32::new(0),
             traced: AtomicU32::new(0),
             stop_signal: std::sync::atomic::AtomicI32::new(0),
             deadlines: std::sync::OnceLock::new(),
@@ -525,7 +526,9 @@ impl ThreadGroup {
     /// a stopped or traced process takes none but SIGKILL then.
     pub(crate) fn fatal_at_send(&self, number: i32, thread: Option<u32>) -> bool {
         if number == 9 {
-            return true;
+            // A thread past its last signal is sent none, nor its process.
+            let left = |tid| self.member(tid).is_some_and(|inbox| inbox.left());
+            return !self.past(number) && !thread.is_some_and(left);
         }
         // A traced process takes every other signal at its tracer's word
         // (`complete_signal` asks `!p->ptrace`).
@@ -543,22 +546,34 @@ impl ThreadGroup {
             .is_none_or(|action| action.handler == 0);
         default && self.targets.wanted(number, thread)
     }
-    /// Marks the process as killed: a fatal signal was sent to it
-    /// ([`Self::fatal_at_send`]).
-    pub(crate) fn set_killed(&self) {
-        self.killed.store(true, Ordering::SeqCst);
+    /// Marks the process as killed: the fatal signal `number` was sent to it
+    /// ([`Self::fatal_at_send`]). The first one ends it.
+    pub(crate) fn set_killed(&self, number: i32) {
+        let _ = self
+            .killed
+            .compare_exchange(0, number, Ordering::SeqCst, Ordering::SeqCst);
+        // SIGKILL is each thread's from then on: the one it was sent to may
+        // be about to exit, and never take it. A fatal signal sent before it
+        // is what ended the process.
+        if number == 9 {
+            self.stop(ExitStatus::Signaled(self.killer().unwrap_or(number)));
+        }
+    }
+    /// The signal that killed the process ([`Self::set_killed`]).
+    pub(crate) fn killer(&self) -> Option<i32> {
+        Some(self.killed.load(Ordering::SeqCst)).filter(|&number| number != 0)
     }
     /// Whether a fatal signal was sent to the process ([`Self::set_killed`]):
     /// for a traced process, only SIGKILL.
     pub(crate) fn killed(&self) -> bool {
-        self.killed.load(Ordering::SeqCst)
+        self.killer().is_some()
     }
     /// Whether the process is on its way out with nothing left to run, as
     /// Linux's `__task_will_free_mem` asks: a fatal signal was sent to it
     /// ([`Self::fatal_at_send`]) or it has begun to exit, and it is not
     /// writing a core dump, which still reads its memory.
     pub(crate) fn will_free_memory(&self) -> bool {
-        let ending = self.killed.load(Ordering::SeqCst) || self.status().is_some();
+        let ending = self.killed() || self.status().is_some();
         ending
             && self
                 .core
@@ -729,6 +744,19 @@ impl ThreadGroup {
             let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
             members.values().all(|inbox| inbox.exits())
         }
+    }
+    /// Whether signal `number` is sent to the process no more, as it exits
+    /// (`prepare_signal`): a SIGKILL does not end it again, though a thread of
+    /// it is still in its tracer's stop for its exit. One does end a core
+    /// dump, which only a signal that writes one begins.
+    fn past(&self, number: i32) -> bool {
+        let dumps = || {
+            matches!(
+                self.status(),
+                Some(ExitStatus::Signaled(signal)) if crate::coredump::dumps_core(signal)
+            )
+        };
+        number == 9 && self.exiting() && !dumps()
     }
     pub(crate) fn begin_exec(&self, tid: u32) -> Result<(), Errno> {
         self.exec_owner
@@ -1570,6 +1598,9 @@ impl ThreadGroup {
     fn prepare(&self, number: i32, sent: Sent) -> bool {
         if !(1..=64).contains(&number) {
             return true;
+        }
+        if self.past(number) {
+            return false;
         }
         match number {
             18 => (19..=22).for_each(|stop| self.flush(stop)),
@@ -3270,7 +3301,12 @@ impl ThreadGroup {
         {
             return Ok(());
         }
-        inbox.send_thread_from(number, sender, uid)
+        let killed = number == 9 && self.fatal_at_send(number, Some(tid));
+        inbox.send_thread_from(number, sender, uid)?;
+        if killed {
+            self.set_killed(number);
+        }
+        Ok(())
     }
     pub(crate) fn set_process_inbox(&self, inbox: Arc<SignalInbox>) {
         inbox.join(Arc::clone(&self.targets));

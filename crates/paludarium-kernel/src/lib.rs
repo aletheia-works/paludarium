@@ -1903,6 +1903,19 @@ impl Kernel {
         self.terminate(thread, signal::SIGKILL)
     }
 
+    /// How the thread ends with its process, which `get_signal` asks before
+    /// each signal it takes (`SIGNAL_GROUP_EXIT`): another thread may have
+    /// begun the end, or taken the signal that killed the process, while this
+    /// one was in a tracer's stop with a signal of its own.
+    fn group_exit(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Option<Next> {
+        if let Some(status) = self.group.status() {
+            self.fixup_robust_unlock(thread, mem);
+            return Some(Next::Exit(status));
+        }
+        let signal = self.group.killer()?;
+        Some(self.terminate(thread, signal))
+    }
+
     fn terminate(&mut self, thread: &mut Thread, signal: i32) -> Next {
         let siginfo = coredump::kernel_siginfo(&thread.state, signal);
         self.terminate_with(thread, signal, siginfo)
@@ -2598,6 +2611,9 @@ impl Kernel {
             self.fixup_robust_unlock(thread, mem);
         }
         while let Some(index) = signals::next_pending(&thread.state, false) {
+            if let Some(next) = self.group_exit(thread, mem) {
+                return next;
+            }
             let mut signal = signals::take_pending(&mut thread.state, index);
             // A timer's signal of an earlier setting is dropped as it is
             // taken, before a tracer sees it (`dequeue_signal`).

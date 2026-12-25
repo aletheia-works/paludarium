@@ -1701,6 +1701,49 @@ fn takers(group: &ThreadGroup, threads: &mut [(Arc<SignalInbox>, ThreadState)]) 
         })
         .collect()
 }
+/// SIGKILL ends the process as it is sent, also through a thread that begins
+/// to exit and takes it no more. One that has left takes none, and a fatal
+/// signal sent before stays what ended the process.
+#[test]
+fn sigkill_ends_the_process_whichever_thread_it_is_sent_to() {
+    let ended = |by| Some(ExitStatus::Signaled(by));
+    for (exits, left, before, expected) in [
+        (false, false, None, ended(9)),
+        (true, false, None, ended(9)),
+        (true, true, None, None),
+        (false, false, Some(15), ended(15)),
+    ] {
+        let (group, threads) = sleepers(&[1, 2]);
+        if exits {
+            group.begin_exit(1);
+        }
+        if left {
+            threads[0].0.leave();
+        }
+        if let Some(number) = before {
+            group.set_killed(number);
+        }
+        group.send(1, 9, 7, 0).unwrap();
+        assert_eq!(group.status(), expected, "{exits} {left} {before:?}");
+    }
+}
+/// A fatal signal a thread waits for, as `rt_sigtimedwait` does with one it
+/// blocks, does not end its process as it is sent.
+#[test]
+fn a_signal_waited_for_is_not_fatal_as_it_is_sent() {
+    let (group, mut threads) = sleepers(&[1]);
+    let (inbox, state) = &mut threads[0];
+    state.signal_mask = signals::bit(15);
+    group.settle_mask(state);
+    inbox.tif().wait_for(signals::bit(15));
+    assert!(!group.fatal_at_send(15, None));
+    inbox.tif().wait_for(0);
+    state.signal_mask = 0;
+    group.settle_mask(state);
+    // It looks for what it blocks no more before it sleeps again.
+    group.drain_process(state);
+    assert!(group.fatal_at_send(15, None));
+}
 #[test]
 fn a_signal_wakes_the_thread_complete_signal_chooses() {
     let (group, mut threads) = sleepers(&[1, 2, 3, 4]);

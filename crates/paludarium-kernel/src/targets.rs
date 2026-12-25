@@ -422,12 +422,15 @@ impl Targets {
                 || number != 9 && tif.traced.load(Ordering::SeqCst)
         })
     }
-    /// Whether thread `tid`, or with none any, wants signal `number`.
+    /// Whether thread `tid`, or with none any, wants signal `number`, and does
+    /// not only wait for it, blocked else (`real_blocked`).
     pub(crate) fn wanted(&self, number: i32, tid: Option<u32>) -> bool {
         let bit = signals::bit(number);
         let list = self.list();
         let mut threads = list.threads.iter();
-        threads.any(|&(id, ref tif)| tid.is_none_or(|tid| tid == id) && tif.wants(bit))
+        threads.any(|&(id, ref tif)| {
+            tid.is_none_or(|tid| tid == id) && tif.blocked() & bit == 0 && tif.wants(bit)
+        })
     }
     /// `complete_signal` of signal `number`, queued for the process.
     pub(crate) fn complete(&self, number: i32, sent: Sent) {

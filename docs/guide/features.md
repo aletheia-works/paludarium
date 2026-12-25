@@ -10901,6 +10901,16 @@ one only with an `--allow-net`.
   for is from the tracer (`si_pid`, `si_uid`), and with `PTRACE_DETACH` from
   the parent's thread that made the process. While traced, a process takes
   no fatal signal but `SIGKILL` as it is sent: its tracer sees each first.
+- `SIGKILL` ends a traced process whatever stop its threads are in, and none
+  stops again, not even for a signal of its own that waits; a wait reports
+  no stop it had not reported by then. It ends the process also when it is
+  sent to a thread about to exit, but one sent to a thread that has exited
+  does nothing, and a fatal signal sent before it stays what ended the
+  process. Only a process
+  that exits already takes it no more: one whose last thread is in its
+  `PTRACE_EVENT_EXIT` stop, or whose `exit_group` is, stays until its tracer
+  resumes that thread. `wait4` and `waitid` for a traced thread that exited
+  give its process's end once that has begun.
 - `wait4` and `waitid` report a tracee's ptrace stops to its tracer whatever
   their options ask for (`CLD_TRAPPED`, the event above the signal in the
   status), a traced thread without `__WALL` too, and with `__WNOTHREAD` only

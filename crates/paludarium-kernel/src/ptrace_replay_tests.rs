@@ -3211,6 +3211,61 @@ fn a_tracee_let_go_of_always_finds_what_it_resumes_with() {
     }
 }
 
+/// SIGKILL ends a tracee in its tracer's stop also when its process's leader
+/// takes it, and the tracee has a signal of its own to take next: it does not
+/// go back to that one again and again.
+#[test]
+fn a_tracee_ends_as_another_thread_takes_the_sigkill() {
+    let (mut k, mut t, m) = setup();
+    let (mut leader, mut lt, lm) = fork(&mut k, &mut t, &m);
+    // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+    syscall(&mut leader, &mut lt, &lm, CLONE, [0x10f00, 0, 0, 0, 0, 0]);
+    let (mut other, mut ot) = leader.take_child().unwrap();
+    let (pid, tid) = (u64::from(lt.tid), u64::from(ot.tid));
+    let mut call = |number, args| syscall(&mut k, &mut t, &m, number, args);
+    assert_eq!(call(PTRACE, [SEIZE, tid, 0, 0, 0, 0]), 0);
+    let tkill = 200;
+    assert_eq!(call(tkill, [tid, SIGUSR1, 0, 0, 0, 0]), 0);
+    let (told, seen) = std::sync::mpsc::channel();
+    let memory = lm.clone();
+    std::thread::spawn(move || told.send(other.checkpoint(&mut ot, &memory)));
+    // Its stop for that signal, with __WALL.
+    let wall = 0x4000_0000;
+    assert_eq!(call(WAIT4, [tid, 0, wall, 0, 0, 0]), tid);
+    let tgkill = 234;
+    assert_eq!(call(tgkill, [pid, pid, SIGKILL, 0, 0, 0]), 0);
+    let killed = Next::Exit(ExitStatus::Signaled(SIGKILL as i32));
+    assert_eq!(leader.checkpoint(&mut lt, &lm), killed);
+    assert_eq!(seen.recv_timeout(PATIENCE), Ok(killed));
+}
+
+/// A stop its tracer had not seen as SIGKILL came is not seen after it.
+#[test]
+fn a_stop_ended_by_sigkill_is_not_reported() {
+    let (mut k, mut t, m) = setup();
+    let (mut leader, mut lt, lm) = fork(&mut k, &mut t, &m);
+    // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+    syscall(&mut leader, &mut lt, &lm, CLONE, [0x10f00, 0, 0, 0, 0, 0]);
+    let (mut other, mut ot) = leader.take_child().unwrap();
+    let (pid, tid) = (u64::from(lt.tid), u64::from(ot.tid));
+    let mut call = |number, args| syscall(&mut k, &mut t, &m, number, args);
+    assert_eq!(call(PTRACE, [SEIZE, tid, 0, 0, 0, 0]), 0);
+    let tkill = 200;
+    assert_eq!(call(tkill, [tid, SIGUSR1, 0, 0, 0, 0]), 0);
+    let (told, seen) = std::sync::mpsc::channel();
+    let memory = lm.clone();
+    std::thread::spawn(move || told.send(other.checkpoint(&mut ot, &memory)));
+    // `waitid` of P_PID, with __WALL, WNOWAIT and WSTOPPED: it stays unseen.
+    let (waitid, wall, nohang) = (247, 0x4000_0000, 1);
+    let looks = [1, tid, 0, wall | 0x100_0002, 0, 0];
+    assert_eq!(call(waitid, looks), 0);
+    let tgkill = 234;
+    assert_eq!(call(tgkill, [pid, pid, SIGKILL, 0, 0, 0]), 0);
+    assert_eq!(call(WAIT4, [tid, 0, wall | nohang, 0, 0, 0]), 0);
+    let killed = Next::Exit(ExitStatus::Signaled(SIGKILL as i32));
+    assert_eq!(seen.recv_timeout(PATIENCE), Ok(killed));
+}
+
 /// Who a signal is from that a tracer gives in place of another: the tracer
 /// while it traces the task, and once it has let go of it, as with
 /// `PTRACE_DETACH`, the parent, the thread of it that made the task. Its user

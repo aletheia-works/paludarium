@@ -2031,7 +2031,7 @@ mod process {
             assert_eq!(syscall(&mut c, &mut ct, &cm, 293, [DATA, 0, 0, 0, 0, 0]), 0);
             let fd = cm.read_u64(GuestAddr(DATA)).unwrap() & 0xffff_ffff;
             let pid = u64::from(ct.tid);
-            ct.state.signal_actions.insert(
+            c.group.set_action(
                 10,
                 crate::SignalAction {
                     handler: 0x40_2000,
@@ -2080,7 +2080,7 @@ mod process {
         );
         assert_eq!(ct.state.stop_rewound, None);
         // A handler later finds nothing to undo: it runs from the call.
-        ct.state.signal_actions.insert(
+        c.group.set_action(
             10,
             crate::SignalAction {
                 handler: 0x40_2000,

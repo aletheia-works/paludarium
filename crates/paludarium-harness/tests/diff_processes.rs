@@ -1988,6 +1988,15 @@ mod linux {
         ptrace_hw_breakpoint => ("ptrace-hw-breakpoint", "single-step"),
         ptrace_hw_implicit => ("ptrace-hw-implicit", "single-step"),
         ptrace_init_signals => ("ptrace-init-signals", "ptrace-requests"),
+        // How a SIGKILL ends a process with a thread in its tracer's stop is
+        // Linux master's; the CI runner's kernel was not asked.
+        ptrace_kill => ("ptrace-kill", "ptrace-kill", latest),
+        // That one leaves a process whose last thread is in its exit stop is
+        // Linux master's; the CI runner's kernel was not asked.
+        ptrace_kill_exits => ("ptrace-kill-exits", "ptrace-kill", latest),
+        // That one after a SIGTERM, or for a leader that exited, changes nothing
+        // is Linux master's; the CI runner's kernel was not asked.
+        ptrace_kill_late => ("ptrace-kill-late", "ptrace-kill", latest),
         ptrace_listen => ("ptrace-listen", "ptrace-requests"),
         ptrace_memory => ("ptrace-memory", "ptrace"),
         ptrace_regs => ("ptrace-regs", "ptrace"),

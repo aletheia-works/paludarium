@@ -763,7 +763,10 @@ impl crate::Processes {
     /// whether any task it traces is wanted at all. A stop is reported
     /// whatever the wait asks for, as Linux's `wait_task_stopped` does for
     /// a tracer; the exit of a process traced by its parent is its
-    /// parent's wait's ([`crate::Processes::reap`]).
+    /// parent's wait's ([`crate::Processes::reap`]). Not a stop of a process
+    /// that ends since: the SIGKILL has woken the thread from it, though the
+    /// thread may not have looked yet. One for the exit of a thread that ends
+    /// with its process stays, as no SIGKILL is sent to it any more.
     pub(crate) fn reap_traced(
         &self,
         waiter: Waiter,
@@ -807,9 +810,12 @@ impl crate::Processes {
                     if !wait.exits {
                         continue;
                     }
-                    // Once the group has exited, Linux's wait_task_zombie
-                    // reports the group's exit code for each of its threads.
-                    let event = match group.status().unwrap_or(status) {
+                    // Once the group exits, from the SIGKILL on that it is
+                    // sent, Linux's wait_task_zombie reports the group's exit
+                    // code for each of its threads.
+                    let killed = || group.killer().map(ExitStatus::Signaled);
+                    let status = group.status().or_else(killed).unwrap_or(status);
+                    let event = match status {
                         ExitStatus::Signaled(signal) if dumped => ChildEvent::Dumped(signal),
                         status => ChildEvent::Exited(status),
                     };
@@ -826,6 +832,8 @@ impl crate::Processes {
                 if let Some(stop) = tracee.stop.as_mut()
                     && stop.code != 0
                     && !stop.listening
+                    && !group.killed()
+                    && (stop.code == SIGTRAP | PTRACE_EVENT_EXIT << 8 || group.status().is_none())
                 {
                     let code = stop.code;
                     if !wait.keep {

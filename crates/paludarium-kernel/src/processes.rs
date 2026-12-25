@@ -3518,7 +3518,7 @@ impl Processes {
         let fatal = entry.status.is_none() && entry.group.fatal_at_send(number, thread);
         send(&entry.group)?;
         if fatal {
-            entry.group.set_killed();
+            entry.group.set_killed(number);
         }
         Ok(())
     }

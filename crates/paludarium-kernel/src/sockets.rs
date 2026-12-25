@@ -5,7 +5,7 @@ use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
 use crate::socket_memory::HeldBytes;
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::net::fit;
-use paludarium_host::{FileHandle, FileStat};
+use paludarium_host::{FileHandle, FileStat, wake_key};
 use paludarium_types::Errno;
 use paludarium_types::GuestAddr;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1136,10 +1136,10 @@ impl FileHandle for PipeEnd {
     fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
         match &self.writer {
             Some(writer) => {
-                self.endpoint.watch_ways(waiter, true, false);
-                writer.watch_ways(waiter, false, true);
+                self.endpoint.watch_ways(waiter, wake_key::SOCKET_INPUT);
+                writer.watch_ways(waiter, wake_key::SOCKET_OUTPUT);
             }
-            None => self.endpoint.watch_ways(waiter, true, true),
+            None => self.endpoint.watch_ways(waiter, wake_key::ALL),
         }
         true
     }
@@ -4591,7 +4591,7 @@ impl Side {
     /// not heard of a wake-up that way since it last looked hears of this.
     fn wake_input(&mut self) {
         self.input_epoch = self.input_epoch.wrapping_add(1);
-        self.sent.watchers.woke(true, false);
+        self.sent.watchers.woke(wake_key::SOCKET_INPUT);
     }
     /// It woke its waiters with no key, whatever they wait for, as
     /// `sk_state_change` and the close of a pipe's end do, or for an error,
@@ -4603,7 +4603,7 @@ impl Side {
     /// It woke its waiters for output.
     fn wake_output(&mut self) {
         self.output_epoch = self.output_epoch.wrapping_add(1);
-        self.sent.watchers.woke(false, true);
+        self.sent.watchers.woke(wake_key::SOCKET_OUTPUT);
     }
 }
 /// The flags `SO_TIMESTAMP`, `SO_TIMESTAMPNS` and their `_NEW` forms set,
@@ -5048,7 +5048,7 @@ impl SocketPairEnd {
     /// `O_ASYNC`, a wake for `poll` and `accept`, and the first wakeup of
     /// the epolls that watch it since they looked.
     pub(crate) fn arrived(&self) {
-        self.sent.watchers.woke(true, false);
+        self.sent.watchers.woke(wake_key::SOCKET_INPUT);
         self.notify(self.side, Reason::In);
         self.pair.hub.changed();
     }
@@ -5315,6 +5315,10 @@ impl SocketPairEnd {
         }
         if how == 1 || how == 2 {
             sides[self.side].write_shutdown = true;
+        }
+        // `unix_shutdown` wakes a stream or packet peer whichever way it was
+        // too, as the peer then cannot write.
+        if how != 0 || self.pair.kind != SOCK_DGRAM {
             self.wake_peer(&mut sides);
         }
         // A stream or packet peer hangs up when both directions shut down in
@@ -6341,15 +6345,10 @@ impl Drop for Collecting {
     }
 }
 impl SocketPairEnd {
-    /// Has `waiter` hear of this end's first wake-ups for input, for
-    /// output, or both ([`FileHandle::watch_wakes`]).
-    pub(crate) fn watch_ways(
-        &self,
-        waiter: &Arc<paludarium_host::FirstWakes>,
-        input: bool,
-        output: bool,
-    ) {
-        self.sent.watchers.add_ways(waiter, input, output);
+    /// Has `waiter` hear of this end's first wake-ups for `ways`
+    /// ([`FileHandle::watch_wakes`]).
+    pub(crate) fn watch_ways(&self, waiter: &Arc<paludarium_host::FirstWakes>, ways: u32) {
+        self.sent.watchers.add_ways(waiter, ways);
     }
 }
 impl FileHandle for SocketPairEnd {
@@ -6357,7 +6356,7 @@ impl FileHandle for SocketPairEnd {
         self.xattrs.with(f)
     }
     fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
-        self.watch_ways(waiter, true, true);
+        self.watch_ways(waiter, wake_key::ALL);
         true
     }
     /// Bytes, shutdowns, errors and the peer's close wake; room in the send
@@ -6407,13 +6406,19 @@ impl FileHandle for SocketPairEnd {
         // A pipe's writer finds no reader (`pipe_poll`): only that end is
         // shut for reading.
         let unread = self.is_pipe() && own.read_shutdown && peer.closed;
+        // A shutdown of the peer shuts the other way here (`unix_shutdown`):
+        // an end shut both ways is hung up (`unix_poll`).
+        let hung_up = !self.is_pipe()
+            && (own.read_shutdown || peer.write_shutdown)
+            && (own.write_shutdown || peer.read_shutdown);
         let mask = (u32::from(own.error.is_some() || unread) * 0x8)
             | (u32::from(writable) * OUT)
             | (u32::from(readable || eof) * IN)
             | (u32::from(urgent) * PRI)
+            | (u32::from(hung_up) * 0x10)
             | if peer.closed {
                 0x2010
-            } else if peer.write_shutdown {
+            } else if peer.write_shutdown || own.read_shutdown && !self.is_pipe() {
                 0x2000
             } else {
                 0

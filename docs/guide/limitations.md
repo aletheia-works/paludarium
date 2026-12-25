@@ -2718,7 +2718,11 @@ still follow 7.0 and are moving to master
   and UDP sockets, and the `hostname` and `domainname` files of
   `/proc/sys/kernel`. Another file that woke since the epoll last looked
   goes on the list as the epoll finds it, after those, in descriptor
-  order, where Linux lists it as it wakes; this is being implemented. A
+  order, where Linux lists it as it wakes; this is being implemented. So
+  is what two sockets do not wake an edge-triggered interest for yet: a
+  UDP socket for the datagram it sent leaving its send buffer
+  (`EPOLLOUT`), and a TCP socket that was never connected for its
+  `shutdown`, which on Linux also makes it readable for `SHUT_RD`. A
   connection to the host wakes for its bytes on a Linux host when the
   host's network stack received the last of the segments the emulator read
   at once, where Linux wakes at the first; on macOS and Windows, when the
@@ -2736,6 +2740,10 @@ still follow 7.0 and are moving to master
   segment the guest read came. On a Linux host and in WebAssembly, this is
   being implemented too; macOS and Windows hosts have an entry of their
   own below.
+- **`POLLRDNORM` and `POLLWRNORM` of pipes and sockets**: `poll` and
+  epoll give `POLLIN` and `POLLOUT` alone for a pipe, an `AF_UNIX`, a
+  TCP or a UDP socket, where Linux sets `POLLRDNORM` and `POLLWRNORM` beside
+  them, so a wait for one of those alone is not told.
 - **`EPOLLEXCLUSIVE`**: `epoll_ctl` takes the flag and ignores it: an event
   wakes every epoll that watches the file, where Linux wakes at least one
   of them, and the combinations and operations Linux refuses with `EINVAL`

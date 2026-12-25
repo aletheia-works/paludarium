@@ -23,7 +23,7 @@ use crate::syscalls::Context;
 use crate::tcp_info::{self, TcpInfo};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use paludarium_host::net::{Driver, Event, Lookup, Phase, Stream};
-use paludarium_host::{FileHandle, FileStat};
+use paludarium_host::{FileHandle, FileStat, wake_key};
 use paludarium_types::{Errno, GuestAddr};
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
@@ -4092,7 +4092,7 @@ impl Signals {
     /// An urgent byte came, as Linux's `sk_send_sigurg`: `SIGURG` to the
     /// owner, if any, and then `POLL_PRI` with `O_ASYNC`.
     fn urgent(&self) {
-        self.wakes.woke(true, false);
+        self.wakes.woke(wake_key::SOCKET_INPUT);
         let owner = self
             .owner
             .lock()
@@ -4137,8 +4137,11 @@ impl Signals {
     /// then `SOCK_WAKE_WAITD`: no signal while a read waits, which the data
     /// wakes.
     fn waking(&self, reason: Reason) {
-        self.wakes
-            .woke(reason != Reason::Out, reason == Reason::Out);
+        self.wakes.woke(if reason == Reason::Out {
+            wake_key::SOCKET_OUTPUT
+        } else {
+            wake_key::SOCKET_INPUT
+        });
         if !self.waiting.load(Ordering::SeqCst) {
             self.send(reason);
         }
@@ -4147,8 +4150,9 @@ impl Signals {
     /// monotonic clock, before the emulator took it in: placed at that
     /// time once the machine's wake-ups are placed in time.
     fn waking_at(&self, at: u64) {
-        self.wakes
-            .woke_with(true, false, || paludarium_host::wake_stamp_at(at));
+        self.wakes.woke_with(wake_key::SOCKET_INPUT, || {
+            paludarium_host::wake_stamp_at(at)
+        });
         if !self.waiting.load(Ordering::SeqCst) {
             self.send(Reason::In);
         }
@@ -4239,7 +4243,7 @@ fn stream_waker(
                 if stream.as_ref().is_some_and(|s| s.readiness().writable)
                     && signals.room_free(unsent)
                 {
-                    signals.wakes.woke(false, true);
+                    signals.wakes.woke(wake_key::SOCKET_OUTPUT);
                     signals.space();
                 }
             }
@@ -5608,15 +5612,13 @@ impl InetSocket {
         }
         let mut s = self.lock();
         // Linux's `inet_shutdown` marks a UDP socket either way, and is
-        // ENOTCONN for one not connected.
+        // ENOTCONN for one not connected, whose waiters it wakes all the same.
         if self.datagram {
             s.read_shut |= how != 1;
             s.write_shut |= how != 0;
             let connected = s.peer.is_some();
             drop(s);
-            if connected {
-                self.signals.wakes.woke_all();
-            }
+            self.signals.wakes.woke_all();
             self.hub.changed();
             return if connected { Ok(0) } else { Err(ENOTCONN) };
         }

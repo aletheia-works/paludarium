@@ -1155,7 +1155,7 @@ impl FileHandle for UnixSocket {
     /// Its end's wake-ups, which are its own once it is connected or sends
     /// datagrams, and which a connection that comes to a listener is too.
     fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
-        self.end.watch_ways(waiter, true, true);
+        self.end.watch_ways(waiter, paludarium_host::wake_key::ALL);
         true
     }
     /// As its end does; that it connected is a look ([`SocketPairEnd::connected`]),

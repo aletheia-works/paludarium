@@ -133,6 +133,8 @@ cases!(
     epoll_order_own_and_tcp_shutdown=>97, epoll_order_half_close_then_read=>98,
     epoll_order_datagram_shutdown_and_broken_pipe=>99,
     epoll_inet_errors_and_read_shutdown=>100,
+    epoll_table_of_wake_ups=>101, epoll_table_of_wake_ups_outside=>102,
+    epoll_wakes_whatever_it_waits_for=>103, epoll_wakes_of_terminal_calls=>104,
 );
 #[test]
 fn tokio_timer() {

@@ -364,7 +364,9 @@ impl TimerFile {
         if let Some(deadline) = expired {
             let at = self.expired_at(&mut state, deadline, now);
             self.watchers
-                .woke_with(true, false, || paludarium_host::wake_stamp_at(at));
+                .woke_with(paludarium_host::wake_key::INPUT, || {
+                    paludarium_host::wake_stamp_at(at)
+                });
         } else if state.clock != ClockId::Monotonic {
             // Nothing expired: this look's clocks are kept for the next.
             self.expired_at(&mut state, 0, now);
@@ -432,10 +434,11 @@ impl TimerFile {
         state.ticks = state.ticks.saturating_add(1);
         state.input_epoch = state.input_epoch.wrapping_add(1);
         if self.watched.load(Ordering::SeqCst) {
-            self.watchers.woke_with(true, false, || match set {
-                Some(set) => paludarium_host::wake_stamp_at(set.at),
-                None => paludarium_host::wake_stamp(),
-            });
+            self.watchers
+                .woke_with(paludarium_host::wake_key::INPUT, || match set {
+                    Some(set) => paludarium_host::wake_stamp_at(set.at),
+                    None => paludarium_host::wake_stamp(),
+                });
         }
     }
     /// `TFD_IOC_SET_TICKS` with `ticks`: none is `EINVAL`, and a set of the
@@ -461,8 +464,10 @@ impl TimerFile {
         state.input_epoch = state.input_epoch.wrapping_add(1);
         drop(state);
         if self.watched.load(Ordering::SeqCst) {
-            self.watchers
-                .woke_with(true, false, paludarium_host::wake_stamp);
+            self.watchers.woke_with(
+                paludarium_host::wake_key::INPUT,
+                paludarium_host::wake_stamp,
+            );
         }
         Ok(0)
     }

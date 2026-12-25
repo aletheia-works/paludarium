@@ -46,7 +46,7 @@ mod stop_timer;
 mod stream;
 pub use fs::{
     DirectoryEntry, FileHandle, FileStat, FirstWakes, FsStats, HostFs, Operations, WakeClock,
-    WakeWatchers, WokenQueue, Xattrs, wake_stamp, wake_stamp_at,
+    WakeWatchers, WokenQueue, Xattrs, wake_key, wake_stamp, wake_stamp_at,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_fs::NativeFs;

@@ -278,7 +278,7 @@ impl EventCounter {
         s.value = s.value.saturating_add(1);
         s.input_epoch = s.input_epoch.wrapping_add(1);
         drop(s);
-        self.watchers.woke(true, false);
+        self.watchers.woke(paludarium_host::wake_key::INPUT);
         self.hub.changed();
     }
 }
@@ -319,7 +319,7 @@ impl FileHandle for EventCounter {
             v
         };
         s.output_epoch = s.output_epoch.wrapping_add(1);
-        self.watchers.woke(false, true);
+        self.watchers.woke(paludarium_host::wake_key::OUTPUT);
         buf[..8].copy_from_slice(&value.to_le_bytes());
         self.hub.changed();
         Ok(8)
@@ -341,7 +341,7 @@ impl FileHandle for EventCounter {
         // Linux eventfd wakes its poll callbacks for a successful write even
         // when the counter was already readable; ET consumes each callback.
         s.input_epoch = s.input_epoch.wrapping_add(1);
-        self.watchers.woke(true, false);
+        self.watchers.woke(paludarium_host::wake_key::INPUT);
         s.value = next;
         self.hub.changed();
         Ok(8)

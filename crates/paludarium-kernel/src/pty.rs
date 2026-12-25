@@ -16,7 +16,7 @@ use crate::events::{IN, NONBLOCK, OUT, PRI, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, OwnerKind, Reason, Registration};
 use crate::processes::{KeptTask, Processes, TaskRef};
 use crate::syscalls::Context;
-use paludarium_host::{DirectoryEntry, FileHandle, FileStat};
+use paludarium_host::{DirectoryEntry, FileHandle, FileStat, wake_key};
 use paludarium_types::{Errno, GuestAddr};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -566,8 +566,11 @@ impl State {
     }
     fn edge(&mut self, which: usize) {
         self.edges[which] = self.edges[which].wrapping_add(1);
-        let input = matches!(which, SLAVE_IN | MASTER_IN);
-        self.watchers[which].woke(input, !input);
+        self.watchers[which].woke(if matches!(which, SLAVE_IN | MASTER_IN) {
+            wake_key::INPUT
+        } else {
+            wake_key::OUTPUT
+        });
     }
 
     // The slave's output, as `do_output_char` and the echoes put it.
@@ -960,7 +963,13 @@ impl State {
     fn packet_event(&mut self, set: u8, clear: u8) {
         if self.packet {
             self.pktstatus = self.pktstatus & !clear | set;
-            self.edge(MASTER_IN);
+            // `pty_stop` and `pty_start` wake for input, which a master that
+            // waits only for `EPOLLPRI` does not hear; the others wake all.
+            if set & (TIOCPKT_STOP | TIOCPKT_START) != 0 {
+                self.edge(MASTER_IN);
+            } else {
+                self.edge_all(MASTER_IN);
+            }
         }
     }
     /// `stop_tty`.
@@ -1209,8 +1218,10 @@ impl State {
             }
             self.erasing = false;
             self.lnext = false;
-            self.edge_all(SLAVE_IN);
         }
+        // `n_tty_set_termios` wakes the readers and the writers whatever
+        // changed.
+        self.edge_all(SLAVE_IN);
         if !self.input(IXON) && old.iflag & IXON != 0 && !self.flow.tco {
             self.start();
         }
@@ -1409,7 +1420,9 @@ impl Terminal {
             state.ldisc_down = true;
             state.termios = Termios::SLAVE;
             state.pktstatus = 0;
-            for edge in [SLAVE_IN, SLAVE_OUT, MASTER_OUT] {
+            // `pty_close` wakes every waiter of the slave.
+            state.edge_all(SLAVE_IN);
+            for edge in [SLAVE_OUT, MASTER_OUT] {
                 state.edge(edge);
             }
             released
@@ -2084,7 +2097,13 @@ impl Slave {
             if self.hung_up(&state) {
                 return Err(EIO);
             }
-            state.write_output(bytes)
+            let count = state.write_output(bytes);
+            // A write that ends wakes the side's own writers
+            // (`tty_write_unlock`).
+            if count > 0 {
+                state.edge(SLAVE_OUT);
+            }
+            count
         };
         if count > 0 {
             self.terminal.changed();
@@ -2578,6 +2597,7 @@ fn terminal_ioctl(
                     1 if tco => {
                         if master {
                             state.master_flow = Flow::default();
+                            state.edge(MASTER_OUT);
                             state.wakeup(MASTER);
                         } else {
                             state.flow.tco = false;
@@ -2602,13 +2622,13 @@ fn terminal_ioctl(
                                 state.output.push_back(ch);
                                 state.edge(MASTER_IN);
                                 state.kill_fasync(MASTER, Reason::In);
+                                // It is a write of the slave's own.
+                                state.edge(SLAVE_OUT);
                             }
                         }
                     }
                     _ => return Err(Errno::EINVAL),
                 }
-                state.edge(SLAVE_OUT);
-                state.edge(MASTER_OUT);
             }
             terminal.changed();
             terminal.deliver(signals);
@@ -2641,8 +2661,11 @@ fn terminal_ioctl(
                         state.packet_event(TIOCPKT_FLUSHWRITE, 0);
                     }
                 }
-                for edge in [SLAVE_OUT, MASTER_OUT] {
-                    state.edge(edge);
+                // Input that goes makes room for the other side's writers
+                // (`tty_unthrottle`); output that goes wakes nobody but
+                // through its packet event.
+                if input {
+                    state.edge(if master { SLAVE_OUT } else { MASTER_OUT });
                 }
             }
             terminal.changed();

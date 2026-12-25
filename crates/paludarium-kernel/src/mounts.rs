@@ -478,6 +478,12 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         {
             return Err(Errno::ENOTDIR);
         }
+        // A mount that is not the caller's to copy, which is asked once the
+        // copy is counted.
+        Err(Errno::EINVAL) if flags & OPEN_TREE_CLONE != 0 => {
+            count_detached(c)?;
+            return Err(Errno::EINVAL);
+        }
         raw => (raw?, None),
     };
     // A file no path names: a namespace needs a directory (`ENOTDIR`), and
@@ -489,10 +495,11 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
             return Err(Errno::ENOTDIR);
         }
         if flags & OPEN_TREE_CLONE != 0 {
+            let counted = count_detached(c)?;
             if crate::files::on_uncopied_mount(c, &d) || crate::files::opened_elsewhere(c, &d) {
                 return Err(Errno::EINVAL);
             }
-            return crate::files::open_tree_copy(c, (dfd, raw), !follow, cloexec, &d);
+            return crate::files::open_tree_copy(c, (dfd, raw), !follow, cloexec, &d, counted);
         }
     }
     // Not what the path as given is, such as the link itself.
@@ -500,6 +507,11 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         return Err(e);
     }
     let found = crate::files::mount_at(c, dfd, raw.clone(), follow, empty)?;
+    // Before anything is asked of the mount.
+    let counted = match &found {
+        Some(_) if flags & OPEN_TREE_CLONE != 0 => Some(count_detached(c)?),
+        _ => None,
+    };
     // A mount that was unmounted and is only held is in no namespace.
     let held = |found: &Vec<u8>| c.files.namespaced().on_unmounted(found);
     if found.as_ref().is_some_and(held) {
@@ -514,7 +526,8 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
     let drops = flags & OPEN_TREE_DROP_MNTNS_MOUNTS != 0;
     let (point, pin) = match found {
         Some(found) => {
-            let admit = || Ok(count_detached(c)? as Arc<dyn std::any::Any + Send + Sync>);
+            let counted = counted.ok_or(Errno::EINVAL)?;
+            let admit = || Ok(counted as Arc<dyn std::any::Any + Send + Sync>);
             c.files
                 .namespaced()
                 .clone_tree(&found, follow, (recurse, drops), admit)?

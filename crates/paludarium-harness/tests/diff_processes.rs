@@ -914,6 +914,8 @@ mod linux {
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         // Only master has fsmount's FSMOUNT_NAMESPACE (0209e31659d6).
         fsmount_namespace => ("fsmount-namespace", "fsmount-namespace", root, latest),
+        // Mounts in namespaces of its own, whose map of root needs root.
+        held_in_tree => ("held-in-tree", "held-in-tree", root),
         hw_probe_fxrstor => ("hw-probe-fxrstor", "single-step"),
         hw_probe_fxsave => ("hw-probe-fxsave", "single-step"),
         hw_probe_maskmovdqu => ("hw-probe-maskmovdqu", "single-step"),

@@ -485,7 +485,9 @@ impl Walk<'_, '_> {
     /// Where the link of descriptor `d` leads: to the place it was opened
     /// through, for a file the kernel generates that a mount showed.
     fn descriptor(&mut self, d: super::Descriptor) -> Result<Link, Errno> {
-        let namespace = d.mount_namespace.unwrap_or(self.own);
+        let Some(namespace) = super::namespace_held(self.c.files, &d) else {
+            return Ok(Link::Unmounted);
+        };
         let path = match d.shown.clone() {
             Some(shown) => shown,
             None => match super::descriptor_place(self.c.files, d)? {
@@ -507,11 +509,11 @@ impl Walk<'_, '_> {
             }
             // In a tree that no path of a namespace leads to. Another link of
             // the file may have the name it lost.
+            let held = super::namespace_held(self.c.files, &d);
             if d.path.starts_with(b"/\0") {
-                // Only the namespace it was made in has the tree.
-                let name = d.path[2..].iter().position(|&b| b == b'/');
-                let tree = name.map_or(&d.path[..], |end| &d.path[..2 + end]);
-                if self.c.files.namespaced().target(tree).is_err() {
+                // Only the namespace it was made in has the tree, also once
+                // it is attached, where that path leads nowhere.
+                if held != Some(self.own) {
                     return Link::Removed(true);
                 }
                 if program.removed() {
@@ -522,7 +524,7 @@ impl Walk<'_, '_> {
                     _ => Link::Removed(false),
                 };
             }
-            if d.mount_namespace == Some(self.own)
+            if held == Some(self.own)
                 && matches!(
                     super::descriptor_followed(self.c.files, d),
                     Ok(super::Followed::File(_))

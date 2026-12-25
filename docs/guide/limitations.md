@@ -2358,11 +2358,15 @@ still follow 7.0 and are moving to master
   tree from the caller's namespace attaches. Once `move_mount` attached it,
   a path from a descriptor opened in it before is `ENOENT`, and that
   descriptor and a program run from it keep the names they had in the tree,
-  where Linux finds the files and names them where the tree is. That program
-  is still copied by its `exe` link once the tree is unmounted, where Linux
-  gives `EINVAL`. This is planned. `move_mount` of such a descriptor, or of one of a file removed in
+  where Linux finds the files and names them where the tree is, or as removed
+  once they are; a bind of either, and `move_mount` of a copy that `open_tree`
+  makes of one, is `ENOENT`, where Linux makes the mount. This is planned.
+  `move_mount` of such a descriptor, or of one of a file removed in
   the tree, is `ENOENT` too, where Linux gives `EINVAL` for one that is no
-  mount's root. It goes at the next change of
+  mount's root. Nor is a descriptor of a removed file, whose name another hard
+  link of the file took since, told as removed: its link in `/proc/self/fd`
+  reads the name without `(deleted)`, and the file is bound, and a copy of it
+  attached, where Linux gives `ENOENT` (planned). It goes at the next change of
   the mounts after its descriptor's last close, not at the close. A detached
   tree gets no copy of a mount propagated to its peers. The mounts from
   start-up are private, where Linux's root is often shared (`shared:1`, and

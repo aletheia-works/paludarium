@@ -12064,12 +12064,16 @@ pub(crate) struct DetachedRoot {
     /// The copy's mount, which a change of the one it was made from does not
     /// reach ([`FileHandle::mount_copy`]).
     mount: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// What counts the mount namespace Linux keeps the copy in, which goes
+    /// with this descriptor.
+    _counted: Option<Arc<crate::namespace_counts::Counted>>,
 }
 impl DetachedRoot {
     /// The copy of `source`, opened `O_PATH` as `file`.
     pub(crate) fn copy(
         file: Arc<dyn FileHandle>,
         source: Arc<dyn FileHandle>,
+        counted: Arc<crate::namespace_counts::Counted>,
     ) -> Arc<dyn FileHandle> {
         let mount = file.mount_copy();
         Arc::new(Self {
@@ -12077,6 +12081,7 @@ impl DetachedRoot {
             source,
             own: true,
             mount,
+            _counted: Some(counted),
         })
     }
     fn mount(&self) -> Option<&paludarium_vfs::HeldMount> {
@@ -12248,6 +12253,7 @@ impl FileHandle for DetachedRoot {
             file: Arc::clone(&file),
             source: file,
             own: false,
+            _counted: None,
             mount: self.mount.clone(),
         }))
     }
@@ -13109,13 +13115,14 @@ pub(crate) fn open_tree_path(
 }
 /// [`open_tree_path`] for `OPEN_TREE_CLONE` of a removed file or
 /// directory, the descriptor `d` it ends at: the root of a detached copy of
-/// its mount ([`DetachedRoot`]).
+/// its mount ([`DetachedRoot`]), which `counted` counts while it lasts.
 pub(crate) fn open_tree_copy(
     c: &mut Context<'_>,
     (dir, raw): (u64, Vec<u8>),
     nofollow: bool,
     cloexec: u64,
     d: &Descriptor,
+    counted: Arc<crate::namespace_counts::Counted>,
 ) -> Result<u64, Errno> {
     let how = if raw.is_empty() {
         O_EMPTYPATH
@@ -13127,7 +13134,7 @@ pub(crate) fn open_tree_copy(
     let flags = u64::from(O_PATH | how) | cloexec;
     let (fd, mut opened) = open_with(c, dir, raw, flags, 0, 0, true)?;
     opened.opened = Some(OPEN_TREE);
-    opened.file = DetachedRoot::copy(opened.file, Arc::clone(&d.file));
+    opened.file = DetachedRoot::copy(opened.file, Arc::clone(&d.file), counted);
     let fd = fd.ok_or(Errno::EBADF)?;
     c.files.fill(fd, opened);
     Ok(u64::from(fd))
@@ -13180,12 +13187,25 @@ pub(crate) fn unnamed_at(
         _ => None,
     })
 }
-/// Whether `d`'s open file description was opened in another mount
-/// namespace than the caller's, whose mounts are not the caller's to bind
-/// (`check_mnt`).
+/// The number of the mount namespace that has the mount `d`'s file is on,
+/// whoever opened it, as Linux's `check_mnt` asks the file's own mount: none
+/// for one opened in a tree of `open_tree` that was unmounted since. A copy
+/// of one file's mount alone, which no table has, and a file that does not
+/// know its mount are of the namespace they were opened in.
+fn namespace_held(files: &Files, d: &Descriptor) -> Option<u64> {
+    let own = files.namespaced();
+    if let Some(id) = d.file.mount_held() {
+        let found = own.namespace_of(id);
+        if found.is_some() || d.path.starts_with(b"/\0") && !d.file.out_of_mount() {
+            return found;
+        }
+    }
+    d.mount_namespace.or(Some(own.table().namespace_id()))
+}
+/// Whether the mount `d`'s file is on is not one of the caller's namespace,
+/// whose mounts alone are the caller's to bind ([`namespace_held`]).
 pub(crate) fn opened_elsewhere(c: &Context<'_>, d: &Descriptor) -> bool {
-    d.mount_namespace
-        .is_some_and(|id| id != c.files.namespaced().table().namespace_id())
+    namespace_held(c.files, d) != Some(c.files.namespaced().table().namespace_id())
 }
 /// Whether `d`'s file is a memfd or on a mount that was detached.
 fn on_no_mount(d: &Descriptor) -> bool {

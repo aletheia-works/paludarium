@@ -2606,6 +2606,13 @@ impl NamespacedFs {
         let e = Self::by_id(&entries, id).filter(|e| !e.hidden && !detached(&e.point))?;
         Some(self.target_entry(&entries, e, true))
     }
+    /// The number of the mount namespace that has mount `id`, also in a tree
+    /// not attached to it: none for a mount that was unmounted, or a copy
+    /// that no table has.
+    #[must_use]
+    pub fn namespace_of(&self, id: u64) -> Option<u64> {
+        self.holder(id).map(|table| table.namespace_id())
+    }
     /// The table that has mount `id`, whichever namespace's it is.
     fn holder(&self, id: u64) -> Option<Arc<MountTable>> {
         let has = |t: &MountTable| Self::by_id(&t.snapshot(), id).is_some();

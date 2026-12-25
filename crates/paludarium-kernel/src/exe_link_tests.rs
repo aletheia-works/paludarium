@@ -376,6 +376,139 @@ fn a_program_run_from_a_tree_is_copied_by_its_link() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What a file is on is the mount it was opened through, whoever opened it:
+/// a descriptor that a process of another mount namespace made of one, which
+/// a table of descriptors in common gives back, is copied and bound as the
+/// first is.
+#[test]
+fn a_descriptor_opened_again_in_another_namespace_stays_on_its_mount() {
+    let mut wrong = Vec::new();
+    for change in ["none", "remove", "anew"] {
+        let mut e = Env::new();
+        e.make(PROGRAM);
+        e.make("/tmp/onto");
+        assert_eq!(e.on(STAT, PROGRAM, [OUT, 0]), 0);
+        let program = inode(&e);
+        assert_eq!(e.two(LINK, PROGRAM, "/tmp/m/second"), 0);
+        let first = e.on(OPEN, PROGRAM, [PATH, 0]);
+        let mut again = e.k.files.descriptor(first as u64).unwrap();
+        // The namespace of the process that opened it again.
+        again.mount_namespace = Some(u64::MAX);
+        let file = again.file.clone();
+        let fd = e.k.files.install(file, false, 1024).unwrap();
+        e.k.files.fill(fd, again);
+        let again = i64::from(fd);
+        if change != "none" {
+            assert_eq!(e.on(UNLINK, PROGRAM, [0, 0]), 0);
+        }
+        if change == "anew" {
+            assert_eq!(e.two(LINK, "/tmp/m/second", PROGRAM), 0);
+        }
+        for fd in [first, again] {
+            let link = format!("/proc/self/fd/{fd}");
+            let path = e.put(0, &link);
+            let copy = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
+            let stat = e.call(FSTAT, [copy as u64, OUT, 0, 0, 0]);
+            if copy < 0 || stat != 0 || inode(&e) != program {
+                wrong.push(format!("{change}, {}: copy {copy}", fd == first));
+            }
+            let bound = e.bind(&link, "/tmp/onto");
+            if bound != if change == "remove" { -2 } else { 0 } {
+                wrong.push(format!("{change}, {}: bind {bound}", fd == first));
+            }
+            if bound == 0 {
+                assert_eq!(e.on(UMOUNT2, "/tmp/onto", [2, 0]), 0);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A program and a descriptor of a tree that was attached are copied, but not
+/// from another namespace, nor once the tree is unmounted; the limit of mount
+/// namespaces is asked before either.
+#[test]
+fn a_file_of_a_tree_is_copied_while_its_mount_is_the_callers() {
+    const OPENAT: u64 = 257;
+    let mut wrong = Vec::new();
+    for change in ["none", "remove", "anew"] {
+        for (after, copied) in [("attached", 0), ("unmounted", -22), ("unshared", -22)] {
+            let mut e = Env::new();
+            e.make(PROGRAM);
+            assert_eq!(e.on(83, "/tmp/to", [0o755, 0]), 0); // mkdir
+            assert_eq!(e.two(LINK, PROGRAM, "/tmp/m/second"), 0);
+            let path = e.put(0, "/tmp/m");
+            let tree = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]) as u64;
+            let path = e.put(0, "d/prog");
+            let held = e.call(OPENAT, [tree, path, PATH, 0, 0]);
+            let found = e.k.files.descriptor(held as u64).unwrap().path;
+            let name = crate::program_name::ProgramName::of(&e.k.files, &found);
+            e.k.group.set_executable(name);
+            let (empty, to) = (e.put(0, ""), e.put(1, "/tmp/to"));
+            assert_eq!(e.call(429, [tree, empty, HERE, to, 4]), 0); // move_mount
+            if change != "none" {
+                assert_eq!(e.on(UNLINK, PROGRAM, [0, 0]), 0);
+            }
+            if change == "anew" {
+                assert_eq!(e.two(LINK, "/tmp/m/second", PROGRAM), 0);
+            }
+            match after {
+                "unmounted" => assert_eq!(e.on(UMOUNT2, "/tmp/to", [2, 0]), 0),
+                "unshared" => assert_eq!(e.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0),
+                _ => {}
+            }
+            for limited in [false, true] {
+                if limited {
+                    let limit = e.on(OPEN, "/proc/sys/user/max_mnt_namespaces", [1, 0]);
+                    let text = e.put(1, "0");
+                    assert_eq!(e.call(1, [limit as u64, text, 1, 0, 0]), 1);
+                }
+                for link in ["/proc/self/exe", &format!("/proc/self/fd/{held}")] {
+                    let path = e.put(0, link);
+                    let copy = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
+                    if copy.min(0) != if limited { -28 } else { copied } {
+                        wrong.push(format!("{change}, {after}, {link}, {limited}: {copy}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A copy of a file no name is left of counts among the mount namespaces, as
+/// any other copy, until its descriptor is closed.
+#[test]
+fn a_copy_of_a_removed_file_counts_as_a_mount_namespace() {
+    const CLOSE: u64 = 3;
+    const WRITE: u64 = 1;
+    for anew in [false, true] {
+        let mut e = Env::new();
+        e.make(PROGRAM);
+        e.k.set_executable(PROGRAM.as_bytes());
+        assert_eq!(e.two(LINK, PROGRAM, "/tmp/m/second"), 0);
+        let held = e.on(OPEN, PROGRAM, [PATH, 0]);
+        assert_eq!(e.on(UNLINK, PROGRAM, [0, 0]), 0);
+        if anew {
+            assert_eq!(e.two(LINK, "/tmp/m/second", PROGRAM), 0);
+        }
+        // One besides the first namespace.
+        let limit = e.on(OPEN, "/proc/sys/user/max_mnt_namespaces", [1, 0]);
+        let text = e.put(1, "1");
+        assert_eq!(e.call(WRITE, [limit as u64, text, 1, 0, 0]), 1);
+        for link in ["/proc/self/exe", &format!("/proc/self/fd/{held}")] {
+            let path = e.put(0, link);
+            for _ in 0..2 {
+                let copy = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
+                assert!(copy >= 0, "{link}, anew {anew}: {copy}");
+                let more = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
+                assert_eq!(more, -28, "{link}, anew {anew}");
+                assert_eq!(e.call(CLOSE, [copy as u64, 0, 0, 0, 0]), 0);
+            }
+        }
+    }
+}
+
 /// The link of a program that exec was given on a detached mount tells that
 /// its name was removed there since.
 #[test]

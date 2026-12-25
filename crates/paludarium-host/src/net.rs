@@ -490,16 +490,16 @@ impl Stream {
         self.kick();
     }
     /// Ends the guest's use of the stream; the driver sends what is queued
-    /// and then closes the connection.
+    /// and then closes the connection. The bytes received go, also those that
+    /// come later: nobody will read them.
     pub fn close(&self) {
-        self.lock().closed = true;
+        {
+            let mut s = self.lock();
+            s.closed = true;
+            s.received = VecDeque::new();
+            s.recount();
+        }
         self.kick();
-    }
-    /// Drops the bytes nobody will read any more.
-    pub fn discard(&self) {
-        let mut s = self.lock();
-        s.received = VecDeque::new();
-        s.recount();
     }
     #[must_use]
     pub fn readiness(&self) -> Readiness {
@@ -684,6 +684,9 @@ impl Stream {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut s = self.lock();
+        if s.closed {
+            return bytes.len();
+        }
         let n = if all {
             bytes.len()
         } else {
@@ -744,6 +747,18 @@ impl Stream {
             s.with_driver = bytes;
             s.recount();
         }
+    }
+    /// [`Self::driver_holds`] where its memory has room for that; `false`,
+    /// and nothing changed, where not.
+    pub fn driver_takes(&self, bytes: usize) -> bool {
+        let mut s = self.lock();
+        let more = bytes.saturating_sub(s.with_driver);
+        if !s.fits(0, more) {
+            return false;
+        }
+        s.with_driver = bytes;
+        s.recount();
+        true
     }
     fn take_out(&self, max: usize, held: bool) -> Vec<u8> {
         let taken: Vec<u8> = {
@@ -1042,13 +1057,21 @@ mod tests {
         assert_eq!(limit.used(), 2 * PAGE);
         assert_eq!(stream.take(PAGE).len(), PAGE);
         assert_eq!(limit.used(), PAGE);
+        assert_eq!(stream.write(b"x"), Ok(1));
         // What the loopback moves here counts past the limit.
         stream.receive_all_late(vec![7; 4 * PAGE], 0);
-        assert_eq!(limit.used(), 5 * PAGE);
-        stream.discard();
-        assert_eq!((limit.used(), stream.queued()), (0, (0, 0)));
+        assert_eq!(limit.used(), 6 * PAGE);
+        // Closed, it holds what it has to send alone, whatever comes yet.
+        stream.close();
+        assert_eq!((limit.used(), stream.queued()), (PAGE, (0, 1)));
+        assert_eq!(stream.receive(&[7; PAGE]), PAGE);
+        assert_eq!(stream.receive_all_late(vec![7; PAGE], 0), PAGE);
+        assert_eq!((limit.used(), stream.queued()), (PAGE, (0, 1)));
+        assert_eq!(stream.take(1), b"x");
+        assert_eq!(limit.used(), 0);
         // A stream that fails has nothing more to send, and one that goes
         // holds nothing.
+        let stream = open_under(&limit);
         assert_eq!(stream.write(b"x"), Ok(1));
         stream.fail(Errno::EPIPE);
         assert_eq!(limit.used(), 0);
@@ -1100,6 +1123,12 @@ mod tests {
         assert_eq!(limit.used(), PAGE);
         stream.driver_holds(0);
         assert_eq!(limit.used(), 0);
+        // What it takes more has to fit, and else changes nothing.
+        assert!(stream.driver_takes(2 * PAGE));
+        assert!(!stream.driver_takes(2 * PAGE + 1));
+        assert_eq!(limit.used(), 2 * PAGE);
+        assert!(stream.driver_takes(1));
+        assert_eq!(limit.used(), PAGE);
     }
 
     #[test]

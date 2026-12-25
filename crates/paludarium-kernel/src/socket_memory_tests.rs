@@ -2652,3 +2652,204 @@ fn a_connection_that_fails_with_enomem_ends_no_process() {
         assert_eq!(meter.used(), 0);
     }
 }
+
+/// Reads all that comes to `fd` until its end or its error, moving the time
+/// on for the timers it waits for: how much that was.
+fn read_out(f: &mut Fixture, fd: u64) -> u64 {
+    let mut got = 0;
+    for _ in 0..1000 {
+        let n = receive_bytes(f, fd, 0x4000, 0);
+        if n == Errno::EAGAIN.to_syscall_return() {
+            let now = f.host.now.load(Ordering::SeqCst) + 1_000_000_000;
+            f.host.now.store(now, Ordering::SeqCst);
+            let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+            deadlines.run(|| Some(now));
+        } else if n as i64 <= 0 {
+            return got;
+        } else {
+            got += n;
+        }
+    }
+    panic!("no end of input after {got}");
+}
+/// Whatever a socket holds as it lets its connection go, however it does and
+/// however its peer stands: once the peer, which stays open, has read what
+/// comes, nothing counts any more, and no stamp was made since.
+#[test]
+fn a_connection_let_go_leaves_nothing_counted() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Goes {
+        Closed,
+        /// With a zero linger time.
+        Aborted,
+        /// `connect` with `AF_UNSPEC`.
+        Dissolved,
+        ShutThenClosed,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Left {
+        Nothing,
+        Unread,
+        /// Corked.
+        Unsent,
+        Both,
+        /// More than the peer has room for.
+        Full,
+    }
+    let mut rows = 0;
+    for path in [Path::Loopback, Path::Veth] {
+        for goes in [
+            Goes::Closed,
+            Goes::Aborted,
+            Goes::Dissolved,
+            Goes::ShutThenClosed,
+        ] {
+            for left in [
+                Left::Nothing,
+                Left::Unread,
+                Left::Unsent,
+                Left::Both,
+                Left::Full,
+            ] {
+                for (shut, unread) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let row = format!("{path:?} {goes:?} {left:?} {shut} {unread}");
+                    let (mut f, meter, own, peer) = tcp(path);
+                    set(&mut f, own, SO_TIMESTAMPING, 0x312);
+                    if unread {
+                        assert_eq!(send(&mut f, own, 500), 500);
+                    }
+                    if matches!(left, Left::Unread | Left::Both) {
+                        assert_eq!(send(&mut f, peer, 0x1100), 0x1100);
+                    }
+                    if matches!(left, Left::Unsent | Left::Both) {
+                        set(&mut f, own, TCP_CORK, 1);
+                        assert_eq!(send(&mut f, own, 1000), 1000);
+                    }
+                    if left == Left::Full {
+                        set(&mut f, peer, SO_RCVBUF, 1);
+                        while (send(&mut f, own, 0x1000) as i64) > 0 {}
+                    }
+                    if shut {
+                        assert_eq!(f.ret(48, [peer, 1, 0, 0, 0, 0]), 0);
+                    }
+                    if goes == Goes::ShutThenClosed {
+                        assert_eq!(f.ret(48, [own, 1, 0, 0, 0, 0]), 0);
+                    }
+                    let made = crate::inet::STAMPS.get();
+                    match goes {
+                        Goes::Closed | Goes::ShutThenClosed => {
+                            assert_eq!(f.ret(CLOSE, [own, 0, 0, 0, 0, 0]), 0);
+                        }
+                        Goes::Aborted => abort(&mut f, own),
+                        Goes::Dissolved => {
+                            f.mem.write(GuestAddr(DATA + 0x100), &[0; 16]).unwrap();
+                            assert_eq!(f.ret(42, [own, DATA + 0x100, 16, 0, 0, 0]), 0);
+                        }
+                    }
+                    read_out(&mut f, peer);
+                    assert_eq!(meter.used(), 0, "{row}");
+                    assert_eq!(crate::inet::STAMPS.get(), made, "{row}");
+                    assert_eq!(f.ret(CLOSE, [peer, 0, 0, 0, 0, 0]), 0);
+                    assert_eq!(meter.used(), 0, "{row}");
+                    rows += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 2 * 4 * 5 * 4);
+}
+
+/// The stub takes a query out of its bytes only where the memory limit has
+/// room for what that takes more, but for one, so that it always goes on.
+#[test]
+fn short_queries_past_the_memory_limit_are_worked_on_one_by_one() {
+    for addresses in [1, 1000] {
+        let (mut f, meter) = limited(&["example.com:443"], PLENTY);
+        let (tcp, len) = asks(&mut f, "example.com");
+        let mut query = vec![0; len as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut query).unwrap();
+        let count = PAGE / len;
+        let batch = query.repeat(count as usize);
+        // Room for the bytes alone.
+        assert!(meter.take(PLENTY - PAGE));
+        assert_eq!(shared(&f, tcp).write(&batch), Ok(batch.len()));
+        // At most the first is taken out past it.
+        assert!(meter.used() <= PLENTY + PAGE, "{}", meter.used() - PLENTY);
+        let answer = len + 16 * addresses as u64;
+        let most = PLENTY + 2 * PAGE + answer.next_multiple_of(PAGE);
+        let mut got = 0;
+        let mut ended = 0;
+        while got < count * answer {
+            let lookups = f.host.lookups.lock().unwrap().clone();
+            assert!(ended < lookups.len(), "{addresses} {got} {ended}");
+            for (_, lookup) in &lookups[ended..] {
+                lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap(); addresses]));
+                assert!(meter.used() <= most, "{}", meter.used() - PLENTY);
+            }
+            ended = lookups.len();
+            got += drained(&mut f, tcp);
+        }
+        assert_eq!(meter.used(), PLENTY - PAGE);
+    }
+}
+
+/// The rest of a query that never comes is dropped as the client shuts its
+/// side, also behind more whole ones than the stub works on, whose lookups
+/// never end.
+#[test]
+fn a_query_cut_short_behind_many_counts_no_more() {
+    let held = |whole: u64, part: usize| {
+        let (mut f, meter) = limited(&["example.com:443"], PLENTY);
+        let (tcp, len) = asks(&mut f, "example.com");
+        for _ in 0..whole {
+            assert_eq!(send(&mut f, tcp, len), len);
+        }
+        // Of a query of the greatest length.
+        let rest = vec![0xff; part];
+        assert_eq!(shared(&f, tcp).write(&rest), Ok(part));
+        assert_eq!(f.ret(48, [tcp, 1, 0, 0, 0, 0]), 0);
+        let held = meter.used();
+        let mut got = 0;
+        while got < whole * (len + 16) {
+            let lookups = f.host.lookups.lock().unwrap().clone();
+            for (_, lookup) in &lookups {
+                lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap()]));
+            }
+            got += drained(&mut f, tcp);
+        }
+        assert_eq!(receive_bytes(&mut f, tcp, 1, 0), 0, "the end of input");
+        assert_eq!(meter.used(), 0);
+        held
+    };
+    for whole in [1, 63, 64, 65, 200] {
+        for part in [1, 2, 20_000] {
+            assert_eq!(held(whole, part), held(whole, 0), "{whole} {part}");
+        }
+    }
+}
+
+/// A send holds the options until it has told the stamps of them: a change of
+/// `SO_RCVBUF` beside it comes before or after, and is not undone.
+#[test]
+fn a_send_keeps_its_options_until_the_stamps_have_them() {
+    let (mut f, _meter, from, _to) = tcp(Path::Loopback);
+    set(&mut f, from, SO_TIMESTAMPING, 0x812);
+    let sender = shared(&f, from);
+    std::thread::scope(|scope| {
+        internet(&f, from, |s| {
+            s.with_state_locked(|options_held| {
+                scope.spawn(|| assert_eq!(sender.write(&[1]), Ok(1)));
+                // More than the moment it takes to copy them.
+                let mut held = 0;
+                for _ in 0..10_000 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    held = if options_held() { held + 1 } else { 0 };
+                    if held == 20 {
+                        return;
+                    }
+                }
+                panic!("the send does not keep its options");
+            });
+        });
+    });
+}

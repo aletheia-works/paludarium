@@ -4522,6 +4522,20 @@ impl InetSocket {
             });
         }
     }
+    /// The options, and the state locked before another can change them: what
+    /// follows them there is in the order they were set.
+    fn options_then_state(&self) -> (Options, MutexGuard<'_, State>) {
+        let options = self.options();
+        let s = self.lock();
+        (*options, s)
+    }
+    /// Runs `meanwhile` with the state locked, given whether another holds
+    /// the options.
+    #[cfg(test)]
+    pub(crate) fn with_state_locked(&self, meanwhile: impl FnOnce(&dyn Fn() -> bool)) {
+        let _s = self.lock();
+        meanwhile(&|| self.options.try_lock().is_err());
+    }
     /// What tells this socket of a transmit stamp its connection made.
     fn stamp_notify(&self) -> crate::loopback::Notify {
         let (signals, hub) = (Arc::clone(&self.signals), Arc::clone(&self.hub));
@@ -5246,7 +5260,7 @@ impl InetSocket {
             return Ok((n, None));
         }
         self.settle();
-        let options = *self.options();
+        let (options, mut s) = self.options_then_state();
         let (no_delay, cork) = (options.no_delay, options.cork);
         // `tcp_tx_timestamp`: the stamps the socket asks for, or a control
         // message's in place of its record flags.
@@ -5260,7 +5274,6 @@ impl InetSocket {
             acked: flags & crate::sockets::SOF_TX_ACK != 0,
             keyed: flags & crate::sockets::SOF_TX_RECORD != 0,
         };
-        let mut s = self.lock();
         s.note();
         let Some(stream) = s.stream.clone() else {
             return Err(Errno::EPIPE);
@@ -8964,7 +8977,7 @@ impl InetSocket {
     /// bound itself is kept, and the soft error. One that was connecting, or
     /// connected and not closed on both sides, has `ECONNRESET` pending.
     fn renew(&self, s: &mut State) {
-        let old = std::mem::take(s);
+        let mut old = std::mem::take(s);
         s.soft_error = old.soft_error;
         s.error = old.stream.as_ref().and_then(|stream| {
             let ends = match stream.phase() {
@@ -8978,13 +8991,11 @@ impl InetSocket {
             self.ports().stop_listening(&self.this);
         }
         self.keep_locked(s, &old);
-        if let Some(listen) = old.listen {
+        if let Some(listen) = old.listen.take() {
             listen.stop();
             self.hub.changed();
         }
-        if let Some(stream) = old.stream {
-            finish(&stream, old.link.as_ref(), true);
-        }
+        finish(&mut old, true);
     }
     /// What a disconnect leaves `s` of the binding `old` had, as Linux's
     /// `tcp_disconnect` and `__udp_disconnect` do: its port only if the guest
@@ -9015,10 +9026,7 @@ impl InetSocket {
     /// Resets this socket's connection, as a listener that stops does to
     /// those it has not handed out.
     fn abort(&self) {
-        let s = std::mem::take(&mut *self.lock());
-        if let Some(stream) = s.stream {
-            finish(&stream, s.link.as_ref(), true);
-        }
+        finish(&mut std::mem::take(&mut *self.lock()), true);
     }
     /// The peer's address, whatever the connection's state, as `accept`
     /// gives it (Linux's `inet_getname` with `peer` 2).
@@ -9034,18 +9042,21 @@ fn closed(stream: &Stream) -> bool {
     ready.read_closed && stream.finished().0
 }
 
-/// Ends the guest's use of `stream`, as Linux's `tcp_close`: on the
+/// Ends the guest's use of the connection `s` has, if any, which its socket
+/// lets go, with all it holds, as Linux's `tcp_close`: on the
 /// loopback a connection with unread input, or closed with `abort` (a zero
 /// linger time, a disconnect), is reset; any other ends after what it sent.
 /// Returns the loopback connection and this side when it ends the connection
 /// first and was not reset, so that the socket holds its port in
 /// `TIME_WAIT`.
-fn finish(
-    stream: &Stream,
-    link: Option<&(Arc<OnceLock<Arc<Link>>>, usize)>,
-    abort: bool,
-) -> Option<(Arc<Link>, usize)> {
-    let joined = link.and_then(|(slot, side)| Some((slot.get()?, *side)));
+fn finish(s: &mut State, abort: bool) -> Option<(Arc<Link>, usize)> {
+    // First, so that nothing the end below sends makes a stamp or tells of
+    // one.
+    s.transmitted = None;
+    s.errors.clear();
+    let stream = s.stream.as_ref()?;
+    let joined = s.link.as_ref();
+    let joined = joined.and_then(|(slot, side)| Some((slot.get()?, *side)));
     if let Some((link, side)) = joined
         && (abort || stream.queued().0 > 0)
     {
@@ -9060,7 +9071,7 @@ fn finish(
 impl Drop for InetSocket {
     fn drop(&mut self) {
         let abort = self.options().linger == Some(0);
-        let s = std::mem::take(&mut *self.lock());
+        let mut s = std::mem::take(&mut *self.lock());
         self.network
             .drop4(&s.groups4, self.now().unwrap_or_default());
         self.network.drop6(&s.groups6);
@@ -9087,13 +9098,13 @@ impl Drop for InetSocket {
             let mut fails = fails.unwrap_or_else(PoisonError::into_inner);
             fails.retain(|fail| !core::ptr::eq(fail.stream.as_ptr(), Arc::as_ptr(stream)));
         }
-        if let Some(listen) = s.listen {
+        if let Some(listen) = s.listen.take() {
             listen.stop();
         }
         // The side that ends the connection first keeps its port in
         // `TIME_WAIT`.
-        if let Some(stream) = s.stream
-            && let Some((link, side)) = finish(&stream, s.link.as_ref(), abort)
+        if let Some((link, side)) = finish(&mut s, abort)
+            && let Some(stream) = &s.stream
             && let Some(now) = self.now()
         {
             let cookie = self.cookie();
@@ -11689,6 +11700,11 @@ pub(super) struct Transmitted {
     state: Mutex<Transmits>,
     hub: Arc<ReadinessHub>,
 }
+#[cfg(test)]
+thread_local! {
+    /// How many stamps the connections this thread moved on have queued.
+    pub(crate) static STAMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 #[derive(Default)]
 struct Transmits {
     /// Those the error queue has not got yet, each with what it takes of the
@@ -11749,6 +11765,8 @@ impl Transmitted {
         };
         s.taken += size;
         s.made.push_back((made, size, held));
+        #[cfg(test)]
+        STAMPS.set(STAMPS.get() + 1);
         true
     }
     fn take(&self) -> VecDeque<(Made, usize, HeldBytes)> {
@@ -12233,8 +12251,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             // socket's stamps from 0, and a TCP socket's from `snd_una`, or
             // with `SOF_TIMESTAMPING_OPT_ID_TCP` from `write_seq`
             // (`sock_set_timestamping`).
-            let options = *socket.options();
-            let mut s = socket.lock();
+            let (options, mut s) = socket.options_then_state();
             if !numbered && options.timestamps.numbered() {
                 s.tskey = match InetSocket::joined(&s) {
                     Some((link, side)) if tcp => {
@@ -13267,18 +13284,32 @@ const TCP_STUB_BYTES: usize = 64 * 1024;
 const TCP_STUB_QUERIES: usize = 64;
 #[derive(Default)]
 struct DnsState {
-    /// What the guest sent that is not yet a whole query.
-    incoming: Vec<u8>,
+    /// What the guest sent that is not yet a query.
+    incoming: VecDeque<u8>,
+    /// The guest has shut its sending down, and all it sent is there: whole
+    /// queries alone.
+    whole: bool,
     queries: VecDeque<Query>,
     /// The rest of an answer, which the stream had no room for yet.
     outgoing: VecDeque<u8>,
     ended: bool,
 }
 impl DnsState {
-    /// Whether what came starts with a whole query.
-    fn whole(&self) -> bool {
-        matches!(self.incoming[..], [a, b, ref rest @ ..]
-            if rest.len() >= usize::from(u16::from_be_bytes([a, b])))
+    /// The length of the query that starts `at` a byte of what came, once it
+    /// is whole.
+    fn next(&self, at: usize) -> Option<usize> {
+        let byte = |at| self.incoming.get(at).copied();
+        let len = usize::from(u16::from_be_bytes([byte(at)?, byte(at + 1)?]));
+        (self.incoming.len() - at >= 2 + len).then_some(len)
+    }
+    /// Nothing more comes: drops the query that is not whole.
+    fn cut(&mut self) {
+        let mut end = 0;
+        while let Some(len) = self.next(end) {
+            end += 2 + len;
+        }
+        self.incoming.truncate(end);
+        self.whole = true;
     }
     /// What its queries take, whole or not.
     fn asked(&self) -> usize {
@@ -13317,23 +13348,29 @@ impl DnsOverTcp {
             return;
         };
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let shut = stream.readiness().write_closed;
         loop {
-            let bytes = if s.whole() {
+            let bytes = if shut {
+                stream.take_held(usize::MAX)
+            } else if s.next(0).is_some() {
                 Vec::new()
             } else {
                 stream.take_held(TCP_STUB_BYTES)
             };
-            s.incoming.extend_from_slice(&bytes);
+            let more = !bytes.is_empty();
+            if s.incoming.is_empty() {
+                s.incoming = bytes.into();
+            } else {
+                s.incoming.extend(bytes);
+            }
+            if shut && !s.whole {
+                s.cut();
+            }
             // Until nothing more comes, or there are as many queries as it
             // works on, and no answer goes.
-            if !self.answer_all(&stream, &mut s) && bytes.is_empty() {
+            if !self.answer_all(&stream, &mut s) && !more {
                 break;
             }
-        }
-        let (shut, _) = stream.finished();
-        if shut && !s.whole() {
-            // The rest of this query never comes.
-            s.incoming.clear();
         }
         s.incoming.shrink_to_fit();
         s.outgoing.shrink_to_fit();
@@ -13346,12 +13383,22 @@ impl DnsOverTcp {
     }
     /// Takes whole queries of `s`'s incoming bytes, and gives `stream` the
     /// answers that are ready, in their order, as many of both as it works
-    /// on at a time. Whether it took or answered any.
+    /// on at a time: a query takes more than its bytes did, and waits while
+    /// there is no memory for that, unless there is no other to answer.
+    /// Whether it took or answered any.
     fn answer_all(&self, stream: &Stream, s: &mut DnsState) -> bool {
         let mut did = false;
-        while s.queries.len() < TCP_STUB_QUERIES && s.whole() {
+        while s.queries.len() < TCP_STUB_QUERIES
+            && let Some(len) = s.next(0)
+        {
+            // Its question is no longer than it, and its name three times as
+            // long at most, where none of it is UTF-8.
+            let more = size_of::<Query>() + 4 * len;
+            let only = s.queries.is_empty() && s.outgoing.is_empty();
+            if !only && !stream.driver_takes(s.asked() + s.outgoing.len() + more) {
+                break;
+            }
             did = true;
-            let len = usize::from(u16::from_be_bytes([s.incoming[0], s.incoming[1]]));
             let message: Vec<u8> = s.incoming.drain(..2 + len).skip(2).collect();
             let Some(mut query) = parse_query(&message, self.peer) else {
                 continue;

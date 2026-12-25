@@ -2496,8 +2496,15 @@ still follow 7.0 and are moving to master
   Linux lists it only while the bind shows its directory, at the place it has.
   A mount ID is the lowest free one
   from 21, and the root's parent is shown as 1. A bind mount keeps its source by
-  path: when its source is removed it shows nothing, where Linux keeps the deleted
-  directory and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
+  path, not the file itself (being implemented for files in memory). Once the source is
+  removed, `stat` of the mount's place still tells of it as it was then (as it was when
+  bound, if a program outside the emulator removed it from a host directory) and `umount2`
+  takes the mount away, but opening, `chmod` and `truncate` give `ENOENT`, and opening with
+  `O_CREAT` makes the source anew; Linux keeps the
+  file with its contents, or the empty directory. Once another file or directory has the
+  source's name, by a rename over it or made anew, the mount shows that one: writes through
+  the mount go into the new file, and names made there into the new directory. Linux still
+  shows the old one, and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
   `AT_EMPTY_PATH`, fdinfo) is found by the path it was opened by, and so
   is the mount of a descriptor's events for fanotify's mount marks
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file

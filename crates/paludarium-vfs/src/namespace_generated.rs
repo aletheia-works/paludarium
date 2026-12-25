@@ -810,6 +810,7 @@ impl NamespacedFs {
             hidden: false,
             start_up: false,
             backing: Backing::Generated(Arc::new(GeneratedFs(source))),
+            last: None,
         }
     }
     /// The mounts Linux has from start-up of the kernel's own files:

@@ -124,7 +124,8 @@ const BLOCK: u64 = 4096;
 pub struct MountPoint {
     pub path: Vec<u8>,
     /// Where its root is in its file system (`mnt_root`), as mountinfo's
-    /// fourth field shows it: `/` but for a bind mount.
+    /// fourth field shows it: `/` but for a bind mount, and with `//deleted`
+    /// after it once what the mount was made of is removed.
     pub root: Vec<u8>,
     pub kind: &'static str,
     /// The mount's ID, and its parent's (`mnt_id`, `mnt_parent->mnt_id`).

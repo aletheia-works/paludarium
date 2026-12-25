@@ -644,6 +644,8 @@ mod linux {
         aio_streams => ("aio-streams", "aio"),
         aio_timer => ("aio-timer", "aio"),
         bad_elf => ("bad-elf", "process"),
+        // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        bind_source => ("bind-source", "bind-source", root),
         // Its maps need CAP_BPF.
         bpf_batch => ("bpf-batch", "bpf", root),
         // Its maps need CAP_BPF.

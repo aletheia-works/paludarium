@@ -4173,7 +4173,8 @@ pub(crate) fn names_dev(c: &Context<'_>, ptr: u64) -> Result<bool, Errno> {
 /// none of them a directory, on which nothing can be mounted
 /// ([`crate::proc::takes_no_mount`]): in the kernel's own `/proc`, in a
 /// proc file system mounted elsewhere, or shown by a bind mount. So can
-/// nothing be on a mount that `MNT_DETACH` took and that is only held.
+/// nothing be on a mount that `MNT_DETACH` took and that is only held, or on
+/// the root of a bind mount whose source was removed.
 pub(crate) fn takes_no_mount(
     c: &Context<'_>,
     found: Option<&[u8]>,
@@ -4184,6 +4185,7 @@ pub(crate) fn takes_no_mount(
         Some(found) => {
             let namespaced = c.files.namespaced();
             namespaced.on_unmounted(found)
+                || namespaced.on_removed_root(found).is_some()
                 || namespaced
                     .generated_in(&c.files.root(), found, false)
                     .is_some_and(|at| crate::proc::takes_no_mount(&at.file))

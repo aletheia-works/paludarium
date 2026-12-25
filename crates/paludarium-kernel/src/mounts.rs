@@ -689,7 +689,7 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         let place = (a[2], raw_to.clone());
         let refused = crate::files::takes_no_mount(c, to.as_deref(), place, follow_to)?;
         if flags & MOVE_MOUNT_BENEATH == 0 {
-            lock_moved(c, from, refused)?;
+            lock_moved(c, from, to.as_deref(), refused)?;
         } else if refused && to.is_none() {
             // Beneath a mount there, which there is none of.
             return Err(Errno::EINVAL);
@@ -820,10 +820,19 @@ fn lock_mount(refused: bool) -> Result<(), Errno> {
 }
 /// [`lock_mount`] of the target of a move, after `do_move_mount`'s checks
 /// before it: the mount's root at `source`, which is no directory, as no
-/// target that is refused is one (`EINVAL`).
-fn lock_moved(c: &Context<'_>, source: &[u8], refused: bool) -> Result<(), Errno> {
+/// `target` that is refused is one but for a removed one (`EINVAL`).
+fn lock_moved(
+    c: &Context<'_>,
+    source: &[u8],
+    target: Option<&[u8]>,
+    refused: bool,
+) -> Result<(), Errno> {
     let namespaced = c.files.namespaced();
-    if refused && (!namespaced.target(source)?.root || crate::files::mounts_directory(c, source)?) {
+    let onto = || target.and_then(|to| namespaced.on_removed_root(to)) == Some(true);
+    if refused
+        && (!namespaced.target(source)?.root
+            || crate::files::mounts_directory(c, source)? != onto())
+    {
         return Err(Errno::EINVAL);
     }
     lock_mount(refused)
@@ -1124,7 +1133,7 @@ fn move_mount(
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
     let source = crate::files::mounted_name(c, AT_FDCWD, source, true)?;
     let source = crate::files::mount_path(c, source, true)?.ok_or(Errno::EOPNOTSUPP)?;
-    lock_moved(c, &source, refused)?;
+    lock_moved(c, &source, Some(target), refused)?;
     if !check_mnt(c, ns) {
         return Err(Errno::EINVAL);
     }

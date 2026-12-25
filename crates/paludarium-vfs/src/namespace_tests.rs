@@ -1003,6 +1003,73 @@ fn a_bind_mount_follows_a_rename_of_its_source() {
     assert_eq!(fs.mounts().pop().unwrap().root, b"/dst");
 }
 
+/// Linux keeps the file; here only its status and the way to the mount are
+/// kept, so that the mount can be taken away again.
+#[test]
+fn a_bind_mount_is_found_and_taken_away_once_its_source_is_removed() {
+    let links = |fs: &NamespacedFs, at: &[u8]| fs.metadata(at, true).map(|s| (s.inode, s.links));
+    for (directory, tmp) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (_, fs) = machine();
+        if tmp {
+            fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
+        } else {
+            fs.mkdir(b"/tmp/m/x", 0o755).unwrap();
+        }
+        fs.mkdir(b"/tmp/m/dir", 0o755).unwrap();
+        for at in [&b"/tmp/to"[..], b"/tmp/again", b"/tmp/m/dir/src"] {
+            if directory {
+                fs.mkdir(at, 0o755).unwrap();
+            } else {
+                fs.open(at, 66, 0o644).unwrap().write(b"below").unwrap();
+            }
+        }
+        fs.bind(b"/tmp/m/dir/src", b"/tmp/to", false).unwrap();
+        let elsewhere = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+        // As it is when it goes, not as it was when the mount was made.
+        fs.set_mode(b"/tmp/m/dir/src", 0o700).unwrap();
+        let was = fs.metadata(b"/tmp/to", true).unwrap();
+        fs.unlink(b"/tmp/m/dir/src", directory).unwrap();
+        fs.unlink(b"/tmp/m/dir", true).unwrap();
+        for fs in [&fs, &elsewhere] {
+            assert_eq!(links(fs, b"/tmp/to"), Ok((was.inode, 0)));
+            assert_eq!(fs.metadata(b"/tmp/to", true).unwrap().mode, was.mode);
+            assert_eq!(fs.open(b"/tmp/to", 0, 0).err(), Some(Errno::ENOENT));
+            assert!(fs.mounts().pop().unwrap().root.ends_with(b"/src//deleted"));
+            let beside = if tmp { &b"/tmp/m"[..] } else { b"/tmp" };
+            assert_eq!(fs.statfs(b"/tmp/to"), fs.statfs(beside));
+            assert_eq!(fs.unlink(b"/tmp/to", directory), Err(EBUSY));
+            assert_eq!(
+                fs.bind(b"/tmp/again", b"/tmp/to", false),
+                Err(Errno::ENOENT)
+            );
+            let below = if directory {
+                Errno::ENOENT
+            } else {
+                Errno::ENOTDIR
+            };
+            assert_eq!(fs.metadata(b"/tmp/to/in", true).err(), Some(below));
+            assert_eq!(fs.mkdir(b"/tmp/to/in", 0o755), Err(below));
+            let found = fs.umount_target(b"/tmp/to").unwrap();
+            assert!(found.root);
+            fs.umount(found.id, false).unwrap();
+            assert_ne!(links(fs, b"/tmp/to").unwrap(), (was.inode, 0));
+        }
+    }
+}
+
+#[test]
+fn a_bind_mount_whose_source_the_host_removed_is_found_too() {
+    let (lower, fs) = machine();
+    fs.open(b"/tmp/src", 66, 0o644).unwrap();
+    fs.open(b"/tmp/to", 66, 0o644).unwrap();
+    fs.bind(b"/tmp/src", b"/tmp/to", false).unwrap();
+    lower.unlink(b"/tmp/src", false).unwrap();
+    assert_eq!(fs.metadata(b"/tmp/to", true).unwrap().links, 0);
+    let found = fs.umount_target(b"/tmp/to").unwrap();
+    fs.umount(found.id, false).unwrap();
+    assert_eq!(fs.metadata(b"/tmp/to", true).unwrap().links, 1);
+}
+
 #[test]
 fn a_recursive_bind_of_the_root_copies_the_boot_mounts() {
     let base = MemFs::new();

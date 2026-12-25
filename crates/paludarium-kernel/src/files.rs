@@ -2870,6 +2870,15 @@ pub(crate) fn mounted_name(
         }
     })
 }
+/// Whether the path at `ptr` from `dir`, its links followed, leads by a link
+/// of `/proc` to a file that is no directory, in whichever mount namespace.
+pub(crate) fn leads_to_file(c: &Context<'_>, dir: u64, ptr: u64) -> bool {
+    let refused = |raw| mount_walk::led(c, dir, &single_slashes(raw), (true, true)).err();
+    matches!(
+        string(c, ptr).ok().and_then(refused),
+        Some(mount_walk::Unled::Fails(Errno::ENOTDIR))
+    )
+}
 /// Whether the path at `ptr` from `dir` leads, by a process's `exe` link, to
 /// a program that is removed, which [`mount_name`] refuses with `ENOENT`, as
 /// a mount there or a bind of it is refused. A call that looks for a mount's
@@ -13127,13 +13136,22 @@ pub(crate) fn open_tree_copy(
 /// removed file) that the walk to `raw` from `dir` ends at through its link
 /// in a process's `fd` directory, its last link followed with `follow`, or
 /// with an empty path `dir` itself: what `open_tree` copies no mount of.
-/// None for any other file.
+/// None for any other file, but for the one of a program whose name is known
+/// to be `removed` ([`names_removed`]), as another link of it may be there now.
 pub(crate) fn unnamed_at(
     c: &Context<'_>,
     dir: u64,
     raw: &[u8],
     follow: bool,
+    removed: bool,
 ) -> Result<Option<Descriptor>, Errno> {
+    let followed = |p: &[u8]| match linked_descriptor(c, p)? {
+        Some(d) if removed => {
+            enter_own(&d);
+            Ok(Some(Followed::File(d)))
+        }
+        _ => followed(c, p, true),
+    };
     let found = if raw.is_empty() {
         if dir as i32 == -100 {
             return Ok(None);
@@ -13143,12 +13161,12 @@ pub(crate) fn unnamed_at(
         let p = lookup_named(c, dir, raw.to_vec(), follow)?;
         // A symbolic link may lead to that link.
         let p = linked_generated_path(c, p, follow)?;
-        match followed(c, &p, follow)? {
+        match if follow { followed(&p)? } else { None } {
             None if follow => {
                 // A link in a proc file system mounted elsewhere.
                 let view = crate::proc_mounts::current();
                 let led = match generated_place(c, &p, true) {
-                    Some((file, _)) => followed(c, &file, true),
+                    Some((file, _)) => followed(&file),
                     None => Ok(None),
                 };
                 crate::proc_mounts::restore(view);

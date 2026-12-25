@@ -469,17 +469,27 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
             }
             (crate::files::string(c, ptr)?, Some(e))
         }
+        // A file of another namespace is no directory before it is no
+        // mount's of the caller's.
+        Err(_)
+            if flags & OPEN_TREE_NAMESPACE != 0
+                && follow
+                && crate::files::leads_to_file(c, dfd, ptr) =>
+        {
+            return Err(Errno::ENOTDIR);
+        }
         raw => (raw?, None),
     };
     // A file no path names: a namespace needs a directory (`ENOTDIR`), and
-    // the kernel's internal mounts copy none (`EINVAL`). A removed file or
-    // directory is the root of the copy of its mount, which stays detached.
-    if let Some(d) = crate::files::unnamed_at(c, dfd, &raw, follow)? {
+    // the kernel's internal mounts and those of another namespace copy none
+    // (`EINVAL`). A removed file or directory is the root of the copy of its
+    // mount, which stays detached.
+    if let Some(d) = crate::files::unnamed_at(c, dfd, &raw, follow, no_path.is_some())? {
         if flags & OPEN_TREE_NAMESPACE != 0 && d.file.stat()?.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
         if flags & OPEN_TREE_CLONE != 0 {
-            if crate::files::on_uncopied_mount(c, &d) {
+            if crate::files::on_uncopied_mount(c, &d) || crate::files::opened_elsewhere(c, &d) {
                 return Err(Errno::EINVAL);
             }
             return crate::files::open_tree_copy(c, (dfd, raw), !follow, cloexec, &d);
@@ -1032,7 +1042,7 @@ fn bind(
     // A memfd's, a pipe's or a socket's link: the kernel's internal mounts
     // bind none (`__do_loopback`), once the target takes a mount; nor does
     // the mount of another namespace that holds a removed file.
-    if let Some(d) = crate::files::unnamed_at(c, AT_FDCWD, &source, true)?
+    if let Some(d) = crate::files::unnamed_at(c, AT_FDCWD, &source, true, false)?
         && (crate::files::on_uncopied_mount(c, &d) || crate::files::opened_elsewhere(c, &d))
     {
         lock_mount(refused)?;

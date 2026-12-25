@@ -164,6 +164,11 @@ impl ProgramName {
             None => (self.path.clone(), false),
         }
     }
+    /// Whether the name it was run by is gone, also with another link of the
+    /// file at that name since.
+    pub(crate) fn removed(&self) -> bool {
+        self.reached().1 || self.unlinked()
+    }
     /// Whether nothing links the file.
     fn unlinked(&self) -> bool {
         let stat = self.file.as_ref().and_then(|file| file.stat().ok());

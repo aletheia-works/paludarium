@@ -214,11 +214,28 @@ static int as_in_tree(const char *path, const char *how, const char *change, int
     if (!strcmp(change, "rename")) printf(" %d", failed(renameat(tree, "d/prog", tree, "new")));
     if (!strcmp(change, "remove")) printf(" %d", failed(unlinkat(tree, "d/prog", 0)));
     if (!strcmp(change, "close")) printf(" %d", failed(close(tree)));
+    /* Another link of the file takes the name it lost. */
+    if (!strcmp(change, "anew")) {
+        printf(" %d", failed(linkat(tree, "d/prog", tree, "keep", 0)));
+        printf(" %d", failed(unlinkat(tree, "d/prog", 0)));
+        printf(" %d", failed(linkat(tree, "keep", tree, "d/prog", 0)));
+    }
     named("then", "");
     through_another("/proc");
     through_another(other_proc);
     printf(" bind=%d", bound("/proc/self/exe", onto));
     umount2(onto, MNT_DETACH);
+    /* In another namespace than the tree was made in, or the files opened. */
+    int held[2] = {open("/", O_PATH), open("/proc/self/exe", O_PATH)};
+    printf(" unshare=%d", failed(unshare(CLONE_NEWNS)));
+    through_another("/proc");
+    printf(" bind=%d", bound("/proc/self/exe", onto));
+    for (int i = 0; i < 2; i++) {
+        char link[64];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", held[i]);
+        printf(" %s tree=%d", i ? "file" : "directory", failed(syscall(428, AT_FDCWD, link, 1)));
+        printf(" namespace=%d", failed(syscall(428, AT_FDCWD, link, 2)));
+    }
     printf("\n");
     fflush(stdout);
     return 0;
@@ -496,10 +513,10 @@ static void on_the_way(void) {
         away(at);
     }
     /* The copies of one that runs from a tree of `open_tree`. */
-    static const char *tree_hows[] = {"path", "link", "descriptor"}, *in_tree[] = {"kept", "rename", "remove", "close"};
+    static const char *tree_hows[] = {"path", "link", "descriptor"}, *in_tree[] = {"kept", "rename", "remove", "close", "anew"};
     char other_proc[96];
     snprintf(other_proc, sizeof other_proc, "%s/p", at);
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < 15; i++) {
         need(mount("none", at, "tmpfs", 0, NULL), "tree");
         need(mkdir(part_of[0], 0755), "d");
         need(mkdir(other_proc, 0755), "p");
@@ -518,10 +535,10 @@ static void on_the_way(void) {
         child = fork();
         need(child, "fork");
         if (child == 0) {
-            const char *how = tree_hows[i / 4];
+            const char *how = tree_hows[i / 5];
             char number[16], by[64];
             snprintf(number, sizeof number, "%d", tree);
-            char *const next[] = {"program", "in-tree", at, (char *)how, (char *)in_tree[i % 4], number, NULL}, *const none[] = {NULL};
+            char *const next[] = {"program", "in-tree", at, (char *)how, (char *)in_tree[i % 5], number, NULL}, *const none[] = {NULL};
             int fd = openat(tree, "d/prog", O_RDONLY | O_CLOEXEC);
             need(fd, "program");
             snprintf(by, sizeof by, "/proc/self/fd/%d", fd);

@@ -505,8 +505,18 @@ impl Walk<'_, '_> {
             if super::on_no_mount(&d) {
                 return Link::Unmounted;
             }
-            // In a tree that no path of a namespace leads to.
+            // In a tree that no path of a namespace leads to. Another link of
+            // the file may have the name it lost.
             if d.path.starts_with(b"/\0") {
+                // Only the namespace it was made in has the tree.
+                let name = d.path[2..].iter().position(|&b| b == b'/');
+                let tree = name.map_or(&d.path[..], |end| &d.path[..2 + end]);
+                if self.c.files.namespaced().target(tree).is_err() {
+                    return Link::Removed(true);
+                }
+                if program.removed() {
+                    return Link::Removed(false);
+                }
                 return match super::descriptor_followed(self.c.files, d) {
                     Ok(super::Followed::Path { path, .. }) => Link::File(path, self.own),
                     _ => Link::Removed(false),

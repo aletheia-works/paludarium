@@ -274,7 +274,7 @@ fn a_program_run_from_a_tree_is_copied_by_its_link() {
     const OPENAT: u64 = 257;
     let mut wrong = Vec::new();
     for by_path in [true, false] {
-        for change in ["none", "rename", "directory", "remove", "link"] {
+        for change in ["none", "rename", "directory", "remove", "link", "anew"] {
             for closed in [false, true] {
                 let mut e = Env::new();
                 e.make(PROGRAM);
@@ -309,32 +309,65 @@ fn a_program_run_from_a_tree_is_copied_by_its_link() {
                         e.two(LINK, PROGRAM, "/tmp/m/second") + e.on(UNLINK, PROGRAM, [0, 0]),
                         "/d/prog (deleted)",
                     ),
+                    "anew" => (
+                        e.two(LINK, PROGRAM, "/tmp/m/second")
+                            + e.on(UNLINK, PROGRAM, [0, 0])
+                            + e.two(LINK, "/tmp/m/second", PROGRAM),
+                        "/d/prog (deleted)",
+                    ),
                     _ => (0, "/d/prog"),
                 };
                 assert_eq!(done, 0, "{change}");
                 let how = format!("by path {by_path}, {change}, closed {closed}");
-                for link in ["/proc/self/exe", "/tmp/p/self/exe", "/tmp/p/1/exe"] {
-                    let length = e.on(READLINK, link, [OUT, 200]);
-                    let mut read = vec![0; length.max(0) as usize];
-                    e.m.read(GuestAddr(OUT), &mut read).unwrap();
-                    if read != reads.as_bytes() {
-                        let read = String::from_utf8_lossy(&read);
-                        wrong.push(format!("{how}: {link} reads {read}"));
+                // Another namespace than the tree was made in copies nothing of
+                // it.
+                for elsewhere in [false, true] {
+                    let how = format!("{how}, elsewhere {elsewhere}");
+                    if elsewhere {
+                        // Nor by a descriptor from before (`O_PATH`).
+                        let exe = e.put(0, "/proc/self/exe");
+                        let held = e.call(OPENAT, [HERE, exe, 0x20_0000, 0, 0]);
+                        assert!(held >= 0, "{how}: {held}");
+                        assert_eq!(e.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
+                        let link = e.put(0, &format!("/proc/self/fd/{held}"));
+                        let copy = e.call(OPEN_TREE, [HERE, link, 1, 0, 0]);
+                        if copy != -22 {
+                            wrong.push(format!("{how}: descriptor copy {copy}"));
+                        }
                     }
-                    let path = e.put(0, link);
-                    let copy = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
-                    let stat = e.call(FSTAT, [copy as u64, OUT, 0, 0, 0]);
-                    if copy < 0 || stat != 0 || inode(&e) != program {
-                        wrong.push(format!("{how}: {link} copy {copy}"));
-                    }
-                    let bound = e.bind(link, "/tmp/onto");
-                    let wanted = if reads.ends_with(')') { -2 } else { 0 };
-                    let there = e.on(STAT, "/tmp/onto", [OUT, 0]) == 0 && inode(&e) == program;
-                    if bound != wanted || there != (bound == 0) {
-                        wrong.push(format!("{how}: {link} bind {bound}, there {there}"));
-                    }
-                    if bound == 0 {
-                        assert_eq!(e.on(UMOUNT2, "/tmp/onto", [2, 0]), 0);
+                    for link in ["/proc/self/exe", "/tmp/p/self/exe", "/tmp/p/1/exe"] {
+                        let length = e.on(READLINK, link, [OUT, 200]);
+                        let mut read = vec![0; length.max(0) as usize];
+                        e.m.read(GuestAddr(OUT), &mut read).unwrap();
+                        if read != reads.as_bytes() {
+                            let read = String::from_utf8_lossy(&read);
+                            wrong.push(format!("{how}: {link} reads {read}"));
+                        }
+                        let path = e.put(0, link);
+                        let copy = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
+                        let stat = e.call(FSTAT, [copy as u64, OUT, 0, 0, 0]);
+                        let copied = copy >= 0 && stat == 0 && inode(&e) == program;
+                        if if elsewhere { copy != -22 } else { !copied } {
+                            wrong.push(format!("{how}: {link} copy {copy}"));
+                        }
+                        // OPEN_TREE_NAMESPACE
+                        let namespace = e.call(OPEN_TREE, [HERE, path, 2, 0, 0]);
+                        if namespace != -20 {
+                            wrong.push(format!("{how}: {link} namespace {namespace}"));
+                        }
+                        let bound = e.bind(link, "/tmp/onto");
+                        let wanted = match reads.ends_with(')') {
+                            _ if elsewhere => -22,
+                            true => -2,
+                            false => 0,
+                        };
+                        let there = e.on(STAT, "/tmp/onto", [OUT, 0]) == 0 && inode(&e) == program;
+                        if bound != wanted || there != (bound == 0) {
+                            wrong.push(format!("{how}: {link} bind {bound}, there {there}"));
+                        }
+                        if bound == 0 {
+                            assert_eq!(e.on(UMOUNT2, "/tmp/onto", [2, 0]), 0);
+                        }
                     }
                 }
             }

@@ -75,6 +75,8 @@ struct Streams {
     /// and the positions of standard output's and standard error's, which
     /// their writes use.
     regular: [bool; 3],
+    /// Which streams are `/dev/null` ([`RecordingHost::make_null`]).
+    null: [bool; 3],
     output_pos: [usize; 2],
     network: bool,
     /// Whether a thread's CPU time is the host thread's, not the virtual
@@ -150,6 +152,7 @@ impl Default for Streams {
             stderr: Vec::new(),
             output_full: [false; 2],
             regular: [false; 3],
+            null: [false; 3],
             output_pos: [0; 2],
             network: false,
             cpu_time: false,
@@ -538,6 +541,11 @@ impl RecordingHost {
         s.regular[stream.index()] = true;
         s.output_pos = [s.stdout.len(), s.stderr.len()];
     }
+    /// Puts `/dev/null` behind `stream`, whose position the host refuses to
+    /// tell (`EIO`), as nothing should ask for it.
+    pub fn make_null(&self, stream: StreamId) {
+        self.lock().null[stream.index()] = true;
+    }
     /// Ends standard input, which is then readable at its end.
     pub fn close_stdin(&self) {
         self.lock().stdin_open = false;
@@ -814,10 +822,12 @@ impl Host for RecordingHost {
     }
     fn stream_stat(&self, stream: StreamId) -> Option<crate::FileStat> {
         let s = self.lock();
-        if !s.regular[stream.index()] {
+        let null = s.null[stream.index()];
+        if !s.regular[stream.index()] && !null {
             return None;
         }
         let size = match stream {
+            _ if null => 0,
             StreamId::Stdin => s.stdin.len(),
             StreamId::Stdout => s.stdout.len(),
             StreamId::Stderr => s.stderr.len(),
@@ -825,7 +835,7 @@ impl Host for RecordingHost {
         Some(crate::FileStat {
             inode: 0,
             size: size as u64,
-            mode: 0o100_644,
+            mode: if null { 0o020_666 } else { 0o100_644 },
             uid: 0,
             gid: 0,
             links: 1,
@@ -835,8 +845,14 @@ impl Host for RecordingHost {
             attributes: 0,
         })
     }
+    fn stream_is_null(&self, stream: StreamId) -> bool {
+        self.lock().null[stream.index()]
+    }
     fn stream_seek(&self, stream: StreamId, offset: i64, whence: u32) -> Result<u64, Errno> {
         let mut s = self.lock();
+        if s.null[stream.index()] {
+            return Err(Errno::EIO);
+        }
         if !s.regular[stream.index()] {
             return Err(Errno::ESPIPE);
         }

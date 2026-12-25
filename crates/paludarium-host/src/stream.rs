@@ -82,6 +82,26 @@ pub(crate) fn stat(stream: StreamId) -> Option<FileStat> {
     }
 }
 
+/// Whether the host's descriptor is Linux's `/dev/null`: the character device
+/// 1:3, whatever name it was opened by. No other host numbers it so.
+pub(crate) fn is_null(stream: StreamId) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        borrowed(stream, |file| rustix::fs::fstat(file)).is_ok_and(|stat| null_device(&stat))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        false
+    }
+}
+#[cfg(target_os = "linux")]
+fn null_device(stat: &rustix::fs::Stat) -> bool {
+    use rustix::fs::{FileType, major, minor};
+    FileType::from_raw_mode(stat.st_mode).is_char_device()
+        && (major(stat.st_rdev), minor(stat.st_rdev)) == (1, 3)
+}
+
 /// `lseek` of the host's descriptor; Linux's `whence` values, which a Unix
 /// host shares but for `SEEK_DATA` (3) and `SEEK_HOLE` (4), passed on as
 /// themselves. A Windows host has none here (`ESPIPE`).
@@ -143,5 +163,24 @@ pub(crate) fn write_at(channel: u32, offset: u64, buf: &[u8]) -> Result<usize, E
     {
         let _ = (channel, offset, buf);
         Err(Errno::ESPIPE)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    /// Only the device itself is `/dev/null`, by any name.
+    #[test]
+    fn the_null_device_is_told_by_its_number() {
+        let null = |path: &str| super::null_device(&rustix::fs::stat(path).unwrap());
+        assert!(null("/dev/null"));
+        assert!(!null("/dev/zero"));
+        assert!(!null("/dev/full"));
+        assert!(!null("/dev"));
+        assert!(!null("/proc/self/exe"));
+        let link = std::env::temp_dir().join(format!("null-by-a-link-{}", std::process::id()));
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        let by_link = null(link.to_str().unwrap());
+        std::fs::remove_file(&link).unwrap();
+        assert!(by_link);
     }
 }

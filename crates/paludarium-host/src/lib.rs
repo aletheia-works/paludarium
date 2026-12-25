@@ -531,6 +531,12 @@ pub trait Host: Send + Sync {
     fn stream_stat(&self, _stream: StreamId) -> Option<FileStat> {
         None
     }
+    /// Whether the host's descriptor of a standard stream is Linux's
+    /// `/dev/null` now, by the device's type and number; `false` where the
+    /// host cannot tell. Such a device's position is always 0.
+    fn stream_is_null(&self, _stream: StreamId) -> bool {
+        false
+    }
     /// `lseek` of the host's descriptor of a standard stream, which moves
     /// the position its reads and writes use; `ESPIPE` where it has none.
     fn stream_seek(&self, _stream: StreamId, _offset: i64, _whence: u32) -> Result<u64, Errno> {
@@ -854,6 +860,9 @@ impl Host for NativeHost {
     }
     fn stream_stat(&self, stream: StreamId) -> Option<FileStat> {
         stream::stat(stream)
+    }
+    fn stream_is_null(&self, stream: StreamId) -> bool {
+        stream::is_null(stream)
     }
     fn stream_seek(&self, stream: StreamId, offset: i64, whence: u32) -> Result<u64, Errno> {
         stream::seek(stream, offset, whence)

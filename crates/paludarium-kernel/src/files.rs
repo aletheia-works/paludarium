@@ -12538,6 +12538,12 @@ pub(crate) struct StandardFile {
     /// Whether the device behind it has a position ([`Self::positioned`]),
     /// which the host is asked for once, as it stays the same device.
     device_positioned: std::sync::OnceLock<bool>,
+    /// Whether it is the host's `/dev/null`
+    /// ([`paludarium_host::Host::stream_is_null`]). It is asked for once too:
+    /// this stream is one descriptor of the host's, which the emulator puts
+    /// nothing else under, and a guest's `dup2` puts another file under its
+    /// own number instead.
+    null: std::sync::OnceLock<bool>,
     /// Its `f_pos_lock`, which only a regular file or a directory takes
     /// ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
@@ -12666,6 +12672,7 @@ impl StandardFile {
             terminal: std::sync::atomic::AtomicBool::new(false),
             kind: std::sync::OnceLock::new(),
             device_positioned: std::sync::OnceLock::new(),
+            null: std::sync::OnceLock::new(),
             position_lock: Mutex::default(),
         }
     }
@@ -12904,6 +12911,16 @@ impl FileHandle for StandardFile {
     fn seek(&self, o: i64, w: u32) -> Result<u64, Errno> {
         if !self.positioned() {
             return Err(Errno::ESPIPE);
+        }
+        // `/dev/null` stays at 0 wherever it is sought to.
+        const SEEK_MAX: u32 = 4;
+        let null = || self.host.stream_is_null(self.stream());
+        if *self.null.get_or_init(null) {
+            return if w <= SEEK_MAX {
+                Ok(0)
+            } else {
+                Err(Errno::EINVAL)
+            };
         }
         self.host.stream_seek(self.stream(), o, w)
     }

@@ -221,17 +221,48 @@ fn a_regular_file_behind_a_standard_stream_has_a_position() {
     assert_eq!(f.ret(8, &[0, 0, 1]), espipe);
     assert_eq!(f.ret(18, &[1, DATA, 1, 0]), espipe);
 }
+/// The host's `/dev/null` behind a standard stream is at 0 wherever it is
+/// sought to, which the host is not asked for. A file that `dup2` puts under
+/// its number, and a stream that is a file, have positions of their own.
+#[test]
+fn a_null_device_behind_a_standard_stream_stays_at_0() {
+    let mut f = fixture();
+    f.host.make_null(StreamId::Stdin);
+    f.host.make_regular(StreamId::Stdout);
+    for (offset, whence) in [
+        (0, 1),
+        (7, 0),
+        (7, 1),
+        (0, 2),
+        (9, 3),
+        (9, 4),
+        (u64::MAX, 0),
+    ] {
+        assert_eq!(f.ret(8, &[0, offset, whence]), 0, "{offset} by {whence}");
+    }
+    assert_eq!(f.ret(8, &[0, 0, 5]), errno(Errno::EINVAL));
+    f.mem.write(GuestAddr(DATA), b"abcdef").unwrap();
+    assert_eq!(f.ret(1, &[1, DATA, 6]), 6);
+    assert_eq!(f.ret(33, &[0, 5]), 5);
+    assert_eq!(f.ret(33, &[1, 0]), 0);
+    assert_eq!(f.ret(8, &[0, 0, 1]), 6);
+    assert_eq!(f.ret(8, &[5, 0, 1]), 0);
+    assert_eq!(f.ret(33, &[5, 0]), 0);
+    assert_eq!(f.ret(8, &[0, 0, 1]), 0);
+}
 /// `lseek` looks up the descriptor, then the whence, and only then whether
 /// the file can be sought in.
 #[test]
 fn a_whence_there_is_none_of_is_refused_for_every_file() {
     let mut f = fixture();
     f.host.make_regular(StreamId::Stdout);
+    f.host.make_null(StreamId::Stderr);
     f.mem.write(GuestAddr(DATA), b"/dev/null\0").unwrap();
     let null = f.ret(2, &[DATA, 2]);
     let made = [
         ("a pipe", 0, errno(Errno::ESPIPE)),
         ("a file", 1, 0),
+        ("the host's null", 2, 0),
         ("the guest's null", null, 0),
         ("eventfd", f.ret(290, &[0, 0]), 0),
         ("epoll", f.ret(291, &[0]), 0),

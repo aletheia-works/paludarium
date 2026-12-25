@@ -579,6 +579,9 @@ impl RecordingHost {
 }
 
 impl Host for RecordingHost {
+    fn streams_refuse_past_end(&self) -> bool {
+        true
+    }
     /// The thread counts among those a wait's grace gives a turn.
     #[cfg(not(target_arch = "wasm32"))]
     fn spawn_thread(
@@ -791,7 +794,7 @@ impl Host for RecordingHost {
         Ok(n)
     }
 
-    /// `EINVAL` past the largest position of a regular file, as a host gives.
+    /// `EINVAL` past the largest position of a regular file, as Linux gives.
     fn write_stdout(&self, buf: &[u8]) -> Result<usize, Errno> {
         let mut s = self.lock();
         if s.regular[1] && s.output_pos[0] as u64 + buf.len() as u64 > i64::MAX as u64 {
@@ -802,7 +805,11 @@ impl Host for RecordingHost {
     }
 
     fn write_stderr(&self, buf: &[u8]) -> Result<usize, Errno> {
-        self.lock().write_output(2, buf);
+        let mut s = self.lock();
+        if s.regular[2] && s.output_pos[1] as u64 + buf.len() as u64 > i64::MAX as u64 {
+            return Err(Errno::EINVAL);
+        }
+        s.write_output(2, buf);
         Ok(buf.len())
     }
     fn stream_stat(&self, stream: StreamId) -> Option<crate::FileStat> {

@@ -2254,7 +2254,7 @@ fn sys_tgkill(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 
 /// Linux caps one read/write at this many bytes.
 const MAX_RW_COUNT: u64 = 0x7fff_f000;
-const WRITE_CHUNK: usize = 64 * 1024;
+pub(crate) const WRITE_CHUNK: usize = 64 * 1024;
 
 fn sys_write(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     if !c.files.uses_original_stdio(a[0]) {
@@ -2334,10 +2334,11 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 if e == Errno::EPIPE {
                     signals::broken_pipe(c.process, c.inbox);
                 }
-                if done == 0 {
-                    crate::files::refused_by_host(&file, a[2], e);
-                }
-                return if done == 0 { err(e) } else { ok(done) };
+                return if done == 0 {
+                    err(crate::files::write_error(&file, a[2], e))
+                } else {
+                    ok(done)
+                };
             }
         }
     }

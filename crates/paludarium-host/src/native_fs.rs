@@ -571,10 +571,6 @@ impl NativeFs {
 struct NativeFile {
     file: Mutex<std::fs::File>,
     flags: Mutex<u32>,
-    /// Whether a seek has ever gone beyond [`crate::NEAR`]
-    /// ([`FileHandle::far`]). An append to a file whose size is beyond it
-    /// does too, unseen: the host itself then refuses what passes the end.
-    far: std::sync::atomic::AtomicBool,
     /// On a macOS host, the name a file `O_TMPFILE` made has there.
     #[cfg(target_os = "macos")]
     hidden: Option<Hidden>,
@@ -647,7 +643,6 @@ impl NativeFile {
         Self {
             file: Mutex::new(file),
             flags: Mutex::new(flags),
-            far: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             hidden: None,
         }
@@ -789,8 +784,10 @@ fn timestamps(atime: Option<i128>, mtime: Option<i128>) -> Result<rustix::fs::Ti
     })
 }
 impl FileHandle for NativeFile {
-    fn far(&self) -> bool {
-        self.far.load(std::sync::atomic::Ordering::SeqCst)
+    /// As Linux's `write` does (`EINVAL`), and macOS's (`EFBIG`), whose append
+    /// looks only at the file's end: there it goes on.
+    fn refuses_past_end(&self) -> bool {
+        cfg!(any(target_os = "linux", target_os = "macos"))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -945,11 +942,7 @@ impl FileHandle for NativeFile {
             .map_err(err)
     }
     fn seek(&self, o: i64, w: u32) -> Result<u64, Errno> {
-        let sought = self.sought(o, w)?;
-        if sought > crate::NEAR {
-            self.far.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        Ok(sought)
+        self.sought(o, w)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
         let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2434,21 +2427,6 @@ mod files_tests {
         .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(13));
         assert_eq!(conflicts.load(Ordering::Relaxed), 0);
-    }
-
-    /// Only a seek beyond [`crate::NEAR`] makes a write ask for the position.
-    #[test]
-    fn a_file_is_far_once_a_seek_took_it_there() {
-        let fixture = Fixture::new();
-        let f = fixture.fs().open(b"far", 66, 0o644).unwrap();
-        assert_eq!(f.write(b"near"), Ok(4));
-        assert_eq!((f.seek(0, 1), f.far()), (Ok(4), false));
-        assert_eq!(f.seek(1 << 40, 0), Ok(1 << 40));
-        assert!(!f.far());
-        // A host's file system may not go that far.
-        if let Ok(at) = f.seek(crate::NEAR as i64 + 1, 0) {
-            assert_eq!((at, f.far()), (crate::NEAR + 1, true));
-        }
     }
 
     #[test]

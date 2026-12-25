@@ -45,7 +45,7 @@ mod stop_timer;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
 pub use fs::{
-    DirectoryEntry, FileHandle, FileStat, FirstWakes, FsStats, HostFs, NEAR, Operations, WakeClock,
+    DirectoryEntry, FileHandle, FileStat, FirstWakes, FsStats, HostFs, Operations, WakeClock,
     WakeWatchers, WokenQueue, Xattrs, wake_stamp, wake_stamp_at,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -460,6 +460,11 @@ pub trait Host: Send + Sync {
     fn stream_seek(&self, _stream: StreamId, _offset: i64, _whence: u32) -> Result<u64, Errno> {
         Err(Errno::ESPIPE)
     }
+    /// Whether a write to a standard stream itself refuses to pass the largest
+    /// position ([`FileHandle::refuses_past_end`]).
+    fn streams_refuse_past_end(&self) -> bool {
+        false
+    }
     /// `pread` of the host's standard input at `offset`, leaving its
     /// position; `ESPIPE` where it has none.
     fn stream_read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, Errno> {
@@ -764,6 +769,10 @@ impl NativeHost {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Host for NativeHost {
+    /// As a host's file does ([`NativeFs`]).
+    fn streams_refuse_past_end(&self) -> bool {
+        cfg!(any(target_os = "linux", target_os = "macos"))
+    }
     fn terminal_info(&self, stream: StreamId) -> Result<Option<TerminalInfo>, Errno> {
         native_terminal_info(stream)
     }

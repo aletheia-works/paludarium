@@ -2608,6 +2608,15 @@ static ENDED: AtomicBool = AtomicBool::new(false);
 /// ([`Userfault::RWP`]): only then does anything ask [`SharedPages::frees`].
 static RWP_REGISTERED: AtomicBool = AtomicBool::new(false);
 
+static USERFAULT_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a `userfaultfd` ever registered memory: only then does an access
+/// to memory wait for one.
+#[must_use]
+pub fn userfault_ever_registered() -> bool {
+    USERFAULT_REGISTERED.load(Ordering::SeqCst)
+}
+
 impl Default for SharedPages {
     fn default() -> Self {
         Self::new()
@@ -8939,6 +8948,7 @@ impl AddressSpaceData {
         if modes & Userfault::RWP != 0 {
             RWP_REGISTERED.store(true, Ordering::SeqCst);
         }
+        USERFAULT_REGISTERED.store(true, Ordering::SeqCst);
         let registration = Userfault { context, modes };
         let mut done = Reregistered::default();
         for &m in &pieces {

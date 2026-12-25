@@ -12,11 +12,8 @@ impl Drop for MemFile {
     }
 }
 impl FileHandle for MemFile {
-    /// By its size too, as an append goes there.
-    fn far(&self) -> bool {
-        const NEAR: u64 = paludarium_host::NEAR;
-        let s = lock(&self.state);
-        s.0 > NEAR || matches!(&lock(&self.node).kind, Kind::File(c) if c.len() > NEAR)
+    fn refuses_past_end(&self) -> bool {
+        true
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -102,12 +99,13 @@ impl FileHandle for MemFile {
         let Kind::File(contents) = &mut n.kind else {
             return Err(Errno::EISDIR);
         };
-        if s.1 & 1024 != 0 {
-            s.0 = contents.len()
-        }
-        let b = fitting(s.0, b, s.1 & 1024 != 0)?;
-        let written = contents.write(s.0, b)?;
-        s.0 += written as u64;
+        // By the position even for an append, which then goes to the end.
+        fitting(s.0, b, false)?;
+        let appends = s.1 & 1024 != 0;
+        let start = if appends { contents.len() } else { s.0 };
+        let written = contents.write(start, fitting(start, b, appends)?)?;
+        // One that fails leaves the position.
+        s.0 = start + written as u64;
         if written != 0 {
             n.mtime_ns = i128::from(modified);
         }

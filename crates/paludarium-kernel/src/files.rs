@@ -5808,31 +5808,50 @@ pub(crate) fn verified_write(
     at: u64,
     count: u64,
 ) -> Result<(), Errno> {
-    verified(file, true, at, count, far_position(c, file, count))
+    verified(file, true, at, count, position_asked(c, file, count, 0))
 }
-/// The file's position, if it has one and it is where the end of a write of
-/// `count` bytes may pass the largest. It is asked for too where the count is
-/// cut before the write looks again ([`unsought`]): past [`MAX_RW_COUNT`], and
-/// by `RLIMIT_FSIZE`, which asks the host for it anyway.
-fn far_position(c: &Context<'_>, file: &Arc<dyn FileHandle>, count: u64) -> Option<u64> {
-    if file.far() || count > MAX_RW_COUNT as u64 || c.group.fsize() != u64::MAX {
+/// Whether the kernel asks for the position of a write of `count` bytes with
+/// `flags` before all else. A file that does not look for itself
+/// ([`FileHandle::refuses_past_end`]) is always asked. For one that does, a
+/// write that it refuses did nothing yet, so that it is asked for only where
+/// something would come first: a part of the write, or a wait or an effect of
+/// `flags`, of `RLIMIT_FSIZE` or of memory a `userfaultfd` fills. Memory that
+/// cannot be read asks for it then ([`unsought`]).
+///
+/// Nothing remembers where the position is: a seek, an append, a read or
+/// write and another process of the host all move it.
+fn asks_position(c: &Context<'_>, file: &Arc<dyn FileHandle>, count: u64, flags: u32) -> bool {
+    !file.refuses_past_end()
+        || flags != 0
+        || count > crate::syscalls::WRITE_CHUNK as u64
+        || c.group.fsize() != u64::MAX
+        || paludarium_mmu::userfault_ever_registered()
+}
+/// The file's position, if it has one and it is asked for
+/// ([`asks_position`]).
+fn position_asked(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    count: u64,
+    flags: u32,
+) -> Option<u64> {
+    if asks_position(c, file, count, flags) {
         file.seek(0, 1).ok()
     } else {
         None
     }
 }
-/// Takes back the count of a write of `count` bytes that failed with `error`
-/// in the host, where that is for a position the kernel did not ask for
-/// ([`unsought`]).
-pub(crate) fn refused_by_host(file: &Arc<dyn FileHandle>, count: u64, error: Errno) {
-    if error == Errno::EINVAL {
-        let _ = unsought(file, count);
+/// The error of a write of `count` bytes that failed with `error` in its file:
+/// `EINVAL`, uncounted, where that is for a position the kernel did not ask
+/// for ([`unsought`]), as a host refuses one with this or `EFBIG`.
+pub(crate) fn write_error(file: &Arc<dyn FileHandle>, count: u64, error: Errno) -> Errno {
+    if !matches!(error, Errno::EINVAL | Errno(27)) {
+        return error;
     }
+    unsought(file, count).err().unwrap_or(error)
 }
-/// The [`area`] of a write whose memory cannot be read, for a file that was not
-/// [`FileHandle::far`]: an append, or another process of the host, moves a
-/// position without a seek here, and asking at each write would be a call to
-/// the host.
+/// The [`area`] of a write that failed, or whose memory cannot be read, for a
+/// file whose position was not asked for before ([`asks_position`]).
 pub(crate) fn unsought(file: &Arc<dyn FileHandle>, count: u64) -> Result<(), Errno> {
     let Ok(position) = file.seek(0, 1) else {
         return Ok(());
@@ -7304,9 +7323,9 @@ fn written_from<'s>(
     crate::netlink::check_write(c, file, len)?;
     let appends =
         flags & RWF_APPEND != 0 || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
-    let far = file.far();
+    let asked = asks_position(c, file, len as u64, flags);
     let mut len = len;
-    if appends && len > 0 && far {
+    if appends && len > 0 && asked {
         len = below_the_end(c, file, len)?;
     }
     let mut take = len;
@@ -7317,8 +7336,8 @@ fn written_from<'s>(
         left -= here;
         c.mem.check_read(GuestAddr(base), here).is_ok()
     }) {
-        // What an ordinary write leaves to the host comes before the memory.
-        if !far {
+        // What an ordinary write leaves to its file comes before the memory.
+        if !asked {
             if at.is_none() {
                 unsought(file, len as u64)?;
             }
@@ -8385,7 +8404,7 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     if total == 0 {
         return Ok(0);
     }
-    if let Some(position) = far_position(c, &file, total as u64) {
+    if let Some(position) = position_asked(c, &file, total as u64, flags) {
         area(&file, total as u64, position)?;
     }
     if !has_write_iter(&*file) {
@@ -8453,7 +8472,7 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     {
         let _ = file.seek(before as i64, 0);
     }
-    result
+    result.map_err(|e| write_error(&file, total as u64, e))
 }
 
 /// `preadv` and `pwritev`, and `preadv2` and `pwritev2` at an offset, as
@@ -10160,7 +10179,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 let written = written_from(c, file, &segments, len, None, 0)?;
                 return written
                     .write_held(c, |c, _, b| write_io(c, file, b, false))
-                    .inspect_err(|&e| refused_by_host(file, a[2], e));
+                    .map_err(|e| write_error(file, a[2], e));
             }
             let len = if c.mem.check_write(GuestAddr(a[1]), len).is_ok() {
                 partial = false;
@@ -12070,13 +12089,7 @@ pub(crate) struct StandardFile {
     /// Its `f_pos_lock`, which only a regular file or a directory takes
     /// ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
-    /// Whether the stream was given with a position beyond
-    /// [`paludarium_host::NEAR`], looked at once ([`FileHandle::far`]).
-    begins_far: std::sync::OnceLock<bool>,
 }
-/// Whether a seek has ever taken a standard stream beyond
-/// [`paludarium_host::NEAR`]: one for all, as they may be the same host's file.
-static STREAM_FAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `O_DIRECT`.
 pub(crate) const O_DIRECT: u32 = 0o40000;
 /// `O_NOTIFICATION_PIPE`, which is `O_EXCL`.
@@ -12197,7 +12210,6 @@ impl StandardFile {
             terminal: std::sync::atomic::AtomicBool::new(false),
             kind: std::sync::OnceLock::new(),
             position_lock: Mutex::default(),
-            begins_far: std::sync::OnceLock::new(),
         }
     }
     /// The host's stream this is.
@@ -12435,18 +12447,10 @@ impl FileHandle for StandardFile {
         if !self.positioned() {
             return Err(Errno::ESPIPE);
         }
-        let sought = self.host.stream_seek(self.stream(), o, w)?;
-        if sought > paludarium_host::NEAR {
-            STREAM_FAR.store(true, Ordering::SeqCst);
-        }
-        Ok(sought)
+        self.host.stream_seek(self.stream(), o, w)
     }
-    fn far(&self) -> bool {
-        self.positioned()
-            && (STREAM_FAR.load(Ordering::SeqCst)
-                || *self
-                    .begins_far
-                    .get_or_init(|| self.seek(0, 1).is_ok_and(|at| at > paludarium_host::NEAR)))
+    fn refuses_past_end(&self) -> bool {
+        self.host.streams_refuse_past_end()
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         if self.channel != 0 || !self.positioned() {

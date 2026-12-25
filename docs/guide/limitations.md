@@ -3095,6 +3095,12 @@ still follow 7.0 and are moving to master
   protect) reaches the guest as `EACCES`. A name with a character Windows
   does not allow, such as `?`, is `EIO` on a Windows host, where Linux
   takes any but `/` and NUL.
+- **An append from a position near the largest, on macOS**: a write of at
+  most 64 KiB with `O_APPEND` to a file of a mounted host directory, or to a
+  standard output that is a file, whose end would pass the largest position
+  from where the position is, appends on a macOS host. Linux refuses it
+  (`EINVAL`), though it too writes at the file's end. Only an `lseek` takes the
+  position there, and to ask for it would slow every append on macOS.
 - **Block size**: `st_blksize`, `stx_blksize` and `FIGETBSZ` are 1024 for
   `/proc` and terminals, pseudo-terminals' slaves included, as on Linux
   ([System calls](./features#system-calls)), and 4096 for every other

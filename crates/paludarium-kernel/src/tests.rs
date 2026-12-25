@@ -11090,6 +11090,212 @@ mod io_uring {
         fds
     }
 
+    fn iovec(f: &Fixture, at: u64, buffer: u64, len: u64) {
+        f.mem.write_u64(GuestAddr(at), buffer).unwrap();
+        f.mem.write_u64(GuestAddr(at + 8), len).unwrap();
+    }
+    /// A file whose reads and writes move its position as a host's do: the
+    /// kernel hears of it only when it asks. It has a write lock, as every
+    /// regular file on a mount, with which a write goes in pieces. With `true` it
+    /// gives `EFBIG` past the end, as a macOS host does.
+    struct LikeAHosts(Arc<dyn paludarium_host::FileHandle>, Arc<Mutex<()>>, bool);
+    impl paludarium_host::FileHandle for LikeAHosts {
+        fn write_lock(&self) -> Option<Arc<Mutex<()>>> {
+            Some(Arc::clone(&self.1))
+        }
+        fn refuses_past_end(&self) -> bool {
+            true
+        }
+        fn read(&self, b: &mut [u8]) -> Result<usize, Errno> {
+            self.0.read(b)
+        }
+        fn write(&self, b: &[u8]) -> Result<usize, Errno> {
+            let too_large = |e| if self.2 { Errno(27) } else { e };
+            self.0.write(b).map_err(too_large)
+        }
+        fn read_at(&self, at: u64, b: &mut [u8]) -> Result<usize, Errno> {
+            self.0.read_at(at, b)
+        }
+        fn write_at(&self, at: u64, b: &[u8]) -> Result<usize, Errno> {
+            self.0.write_at(at, b)
+        }
+        fn write_at_unappended(&self, at: u64, b: &[u8]) -> Result<usize, Errno> {
+            self.0.write_at_unappended(at, b)
+        }
+        fn seek(&self, to: i64, from: u32) -> Result<u64, Errno> {
+            self.0.seek(to, from)
+        }
+        fn stat(&self) -> Result<paludarium_host::FileStat, Errno> {
+            self.0.stat()
+        }
+        fn truncate(&self, len: u64) -> Result<(), Errno> {
+            self.0.truncate(len)
+        }
+        fn flock(&self, how: u32) -> Result<(), Errno> {
+            self.0.flock(how)
+        }
+        fn flags(&self) -> u32 {
+            self.0.flags()
+        }
+        fn set_flags(&self, flags: u32) -> Result<(), Errno> {
+            self.0.set_flags(flags)
+        }
+    }
+
+    /// Every way the position of a file moves to where the end of a write is
+    /// past the largest, on each kind of file: each write from there is
+    /// `EINVAL`, whatever its length and memory, also with `O_APPEND`. It
+    /// writes nothing and moves nothing, and a `write` does not count.
+    #[test]
+    fn every_way_to_the_largest_position_refuses_a_write_past_it() {
+        const PIECE: u64 = 1 << 20;
+        const APPEND: u64 = 0o2000;
+        let (vector, limit) = (DATA + 0x200, i64::MAX as u64);
+        type Way = (&'static str, fn(&mut Fixture, u64, u64) -> u64);
+        // Each takes the position to the last argument.
+        let ways: [Way; 11] = [
+            ("SEEK_SET", |f, fd, to| f.ret(8, &[fd, to, 0])),
+            ("SEEK_CUR", |f, fd, to| {
+                f.ret(8, &[fd, 5, 0]);
+                f.ret(8, &[fd, to - 5, 1])
+            }),
+            ("SEEK_END", |f, fd, to| {
+                f.ret(77, &[fd, to]);
+                f.ret(8, &[fd, 0, 2])
+            }),
+            ("append", |f, fd, to| {
+                f.ret(77, &[fd, to - 2]);
+                f.ret(72, &[fd, 4, APPEND]);
+                f.ret(1, &[fd, DATA, 2]);
+                f.ret(72, &[fd, 4, 0])
+            }),
+            ("append, then a shorter file", |f, fd, to| {
+                f.ret(77, &[fd, to - 2]);
+                f.ret(72, &[fd, 4, APPEND]);
+                f.ret(1, &[fd, DATA, 2]);
+                f.ret(72, &[fd, 4, 0]);
+                f.ret(77, &[fd, 3])
+            }),
+            ("RWF_APPEND", |f, fd, to| {
+                f.ret(77, &[fd, to - 2]);
+                f.ret(328, &[fd, DATA + 0x100, 1, HERE, 0, 0x10])
+            }),
+            ("RWF_NOAPPEND", |f, fd, to| {
+                f.ret(72, &[fd, 4, APPEND]);
+                f.ret(8, &[fd, to - 2, 0]);
+                f.ret(328, &[fd, DATA + 0x100, 1, HERE, 0, 0x20]);
+                f.ret(72, &[fd, 4, 0])
+            }),
+            ("write", |f, fd, to| {
+                f.ret(8, &[fd, to - 2, 0]);
+                f.ret(1, &[fd, DATA, 2])
+            }),
+            ("writev", |f, fd, to| {
+                f.ret(8, &[fd, to - 2, 0]);
+                f.ret(20, &[fd, DATA + 0x100, 1])
+            }),
+            ("read", |f, fd, to| {
+                f.ret(77, &[fd, to]);
+                f.ret(8, &[fd, to - 2, 0]);
+                f.ret(0, &[fd, DATA + 0x800, 2])
+            }),
+            ("a copy of the descriptor", |f, fd, to| {
+                let copy = f.ret(32, &[fd]);
+                f.ret(8, &[copy, to, 0]);
+                f.ret(3, &[copy])
+            }),
+        ];
+        #[allow(unused_mut)]
+        let mut native: Option<String> = None;
+        // A tmpfs of a Linux host's, whose files are as large as Linux's get;
+        // on macOS any, where no file gets that large, but a position does.
+        #[cfg(target_os = "linux")]
+        let host = std::path::PathBuf::from("/dev/shm");
+        #[cfg(target_os = "macos")]
+        let host = std::env::temp_dir();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if host.is_dir() {
+            let name = format!("paludarium-far-{}", std::process::id());
+            let name = host.join(name).into_os_string().into_string().unwrap();
+            std::fs::create_dir_all(&name).unwrap();
+            native = Some(name);
+        }
+        let kinds: &[&str] = if native.is_some() {
+            &["memory", "host's", "a Mac's", "native"]
+        } else {
+            &["memory", "host's", "a Mac's"]
+        };
+        for kind in kinds {
+            for (way, go) in &ways {
+                let alone = ["SEEK_SET", "SEEK_CUR", "a copy of the descriptor"];
+                if *kind == "native" && cfg!(target_os = "macos") && !alone.contains(way) {
+                    continue;
+                }
+                for (room, count) in [(3, 4), (PIECE, 2 * PIECE)] {
+                    let mut f = fixture();
+                    if let ("native", Some(name)) = (*kind, &native) {
+                        let mut mounted =
+                            paludarium_vfs::MountedFs::new(paludarium_vfs::MemFs::new());
+                        let native = paludarium_host::NativeFs::new(name.as_ref()).unwrap();
+                        mounted.mount(b"/data".to_vec(), Arc::new(native)).unwrap();
+                        f.kernel.files.set_file_system(Arc::new(mounted));
+                    }
+                    let name: &[u8] = if *kind == "native" {
+                        b"/data/f\0"
+                    } else {
+                        b"/f\0"
+                    };
+                    f.mem.write(GuestAddr(DATA), name).unwrap();
+                    let mut fd = f.ret(2, &[DATA, 0o1102, 0o600]);
+                    if matches!(*kind, "host's" | "a Mac's") {
+                        let inner = f.kernel.files.descriptor(fd).unwrap().file;
+                        let file = Arc::new(LikeAHosts(inner, Arc::default(), *kind == "a Mac's"));
+                        fd = u64::from(f.kernel.files.install(file, false, 1024).unwrap());
+                    }
+                    iovec(&f, DATA + 0x100, DATA, 2);
+                    let to = limit - room;
+                    let what = format!("{kind} {way} {count}");
+                    assert!((go(&mut f, fd, to) as i64) >= 0, "{what}");
+                    // Where the position is now is asked for only after the first
+                    // write: the question would tell the kernel.
+                    let size = |f: &mut Fixture| {
+                        assert_eq!(f.ret(5, &[fd, DATA + 0xf00]), 0);
+                        f.mem.read_u64(GuestAddr(DATA + 0xf00 + 48)).unwrap()
+                    };
+                    let had = size(&mut f);
+                    // Anonymous private memory, all there.
+                    let there = f.ret(9, &[0, count, 3, 0x22, u64::MAX, 0]);
+                    let mut counted = f.kernel.group.io(None).syscw;
+                    // A macOS host's append does not look at the position.
+                    let appends = *kind != "native" || !cfg!(target_os = "macos");
+                    for flags in [0, APPEND].into_iter().take(1 + usize::from(appends)) {
+                        assert_eq!(f.ret(72, &[fd, 4, flags]), 0);
+                        for memory in [there, 0] {
+                            iovec(&f, vector, memory, count);
+                            for (call, args) in [
+                                (1, [fd, memory, count, 0, 0, 0]),
+                                (20, [fd, vector, 1, 0, 0, 0]),
+                                (328, [fd, vector, 1, HERE, 0, 0x20]),
+                            ] {
+                                let what = format!("{what}: {call} {flags:o} {memory:x}");
+                                assert_eq!(f.ret(call, &args), errno(Errno::EINVAL), "{what}");
+                                assert_eq!(f.ret(8, &[fd, 0, 1]), to, "{what}");
+                                assert_eq!(size(&mut f), had, "{what}");
+                                // Linux counts every `writev`, refused or not.
+                                counted += u64::from(call != 1);
+                                let now = f.kernel.group.io(None).syscw;
+                                assert_eq!(now, counted, "{what}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(name) = native {
+            std::fs::remove_dir_all(name).unwrap();
+        }
+    }
+
     /// The whole count is asked for, not what `MAX_RW_COUNT` leaves of it.
     #[test]
     fn a_position_moved_by_the_host_is_asked_for_with_the_whole_count() {
@@ -11156,6 +11362,7 @@ mod io_uring {
                 f.thread.state.pending.clear();
                 assert_eq!(f.ret(1, &[full, at, 1]), big, "{most} {at:x}");
                 assert_eq!(signals(&f), raised, "{most} {at:x}");
+                assert_eq!(f.ret(8, &[full, 0, 1]), 0, "{most} {at:x}");
             }
         }
     }
@@ -18449,21 +18656,26 @@ mod vectored_flags {
             (&|f| aio_write(f, 0, 0), 0, 0),
         ];
         for (n, (write, busy, free)) in writes.into_iter().enumerate() {
-            // The other write ends by itself, so that a wait for it shows.
-            let ended = AtomicBool::new(false);
+            // The other write ends once this one returned; one that waits for
+            // it ends it only after a minute, which `waited` shows.
+            let waited = AtomicBool::new(false);
             let (held, holds) = std::sync::mpsc::channel();
+            let (returned, returns) = std::sync::mpsc::channel();
             let got = std::thread::scope(|scope| {
-                scope.spawn(|| {
+                let (lock, waited) = (&lock, &waited);
+                scope.spawn(move || {
                     let guard = lock.lock().unwrap();
                     held.send(()).unwrap();
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    ended.store(true, Ordering::SeqCst);
+                    let minute = std::time::Duration::from_secs(60);
+                    waited.store(returns.recv_timeout(minute).is_err(), Ordering::SeqCst);
                     drop(guard);
                 });
                 holds.recv().unwrap();
                 let result = write(&mut f);
-                (result, ended.load(Ordering::SeqCst))
+                let _ = returned.send(());
+                result
             });
+            let got = (got, waited.load(Ordering::SeqCst));
             assert_eq!(got, (busy, false), "{n}");
             assert_eq!(write(&mut f), free, "{n}");
         }

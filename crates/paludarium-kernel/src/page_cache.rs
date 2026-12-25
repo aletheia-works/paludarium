@@ -2228,8 +2228,8 @@ impl FileHandle for CoherentFile {
     fn operations(&self) -> paludarium_host::Operations {
         self.inner.operations()
     }
-    fn far(&self) -> bool {
-        self.inner.far()
+    fn refuses_past_end(&self) -> bool {
+        self.inner.refuses_past_end()
     }
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         self.inner.readiness()

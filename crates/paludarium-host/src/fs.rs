@@ -405,16 +405,15 @@ impl Operations {
         }
     }
 }
-/// No read or write from a position up to here passes the largest one, and
-/// no number of them takes a file from here to there ([`FileHandle::far`]).
-pub const NEAR: u64 = 1 << 62;
 pub trait FileHandle: Send + Sync {
-    /// Whether the position may be beyond [`NEAR`], so that the end of a read or
-    /// write could pass the largest one, `i64::MAX`. A file whose `seek` is
-    /// a call to the host overrides it, as each write asks; one that wraps
-    /// another gives that one's.
-    fn far(&self) -> bool {
-        true
+    /// Whether [`Self::write`] itself refuses a write whose end would pass the
+    /// largest position, `i64::MAX`, from where the position is then (`EINVAL`
+    /// or `EFBIG`, also of an append), and cuts an append to what still fits.
+    /// The kernel then need not ask for the position before every write, which
+    /// for a host's file is a call to the host. One that wraps another gives
+    /// that one's.
+    fn refuses_past_end(&self) -> bool {
+        false
     }
     /// Which of read and write the file has. A file that wraps another gives
     /// that one's.

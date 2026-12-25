@@ -9566,7 +9566,8 @@ kernel.
   a new mode, owner (a `chown` that names neither gives none), both times
   or extended attribute; `IN_ACCESS` and `IN_MODIFY` for setting only the
   access or only the modification time; `IN_MODIFY` for a truncation,
-  `O_TRUNC` emptying a regular file too (after its `IN_OPEN`); `IN_OPEN` for
+  `O_TRUNC` emptying a regular file too (after its `IN_OPEN`), and
+  `IN_MODIFY | IN_ATTRIB` where that takes set-ID bits; `IN_OPEN` for
   an open (not `O_PATH`, and a link in `/proc/self/fd` too), and
   `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE` as the open file description's last
   reference goes, which a mapping of it holds until it is unmapped; and

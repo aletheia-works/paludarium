@@ -2143,7 +2143,9 @@ impl CoherentFile {
     /// Tells the machine's inotify watches of a change to the file
     /// (`notify_change`).
     fn changed(&self, mask: u32) {
-        self.tell(mask, false);
+        if !crate::inotify::kept_change(mask) {
+            self.tell(mask, false);
+        }
     }
     /// Tells them of an event of the open file itself (`fsnotify_file`).
     fn event(&self, mask: u32) {
@@ -2264,6 +2266,9 @@ impl FileHandle for CoherentFile {
             .inner
             .as_any()
             .is_some_and(|any| any.is::<crate::sysfs::Opened>())
+    }
+    fn notify_change(&self, mask: u32) {
+        self.changed(mask);
     }
     fn notify_event(&self, mask: u32) -> bool {
         // The open its permission events let through has its `IN_OPEN`

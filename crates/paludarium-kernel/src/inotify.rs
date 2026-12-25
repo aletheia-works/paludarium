@@ -134,6 +134,34 @@ pub(crate) fn unnoticed<T>(f: impl FnOnce() -> T) -> T {
     value
 }
 
+thread_local! {
+    /// The events of the changes made so far to a file that several calls
+    /// change as one ([`as_one_change`]).
+    static CHANGES: Cell<Option<u32>> = const { Cell::new(None) };
+}
+/// Runs `f`, whose changes to one file are a single one to its watches, as
+/// Linux's one `notify_change` of a truncation takes the set-ID bits too,
+/// and gives their events, which the caller tells the watches of. The other
+/// events of `f`, as `IN_OPEN`, are told as they come.
+pub(crate) fn as_one_change<T>(f: impl FnOnce() -> T) -> (T, u32) {
+    let was = CHANGES.with(|changes| changes.replace(Some(0)));
+    let value = f();
+    let mask = CHANGES.with(|changes| changes.replace(was));
+    (value, mask.unwrap_or(0))
+}
+/// Whether the change `mask` is kept for the end of an [`as_one_change`].
+pub(crate) fn kept_change(mask: u32) -> bool {
+    CHANGES.with(|changes| {
+        let Some(before) = changes.get() else {
+            return false;
+        };
+        if !QUIET.with(Cell::get) {
+            changes.set(Some(before | mask));
+        }
+        true
+    })
+}
+
 /// `FAN_ACCESS_PERM` as [`Closing`] tells it of a file by the descriptor that
 /// holds it: whether that descriptor's own reads ask it does not count.
 pub(crate) const EXEC_ACCESS_PERM: u32 = crate::fanotify::ACCESS_PERM | 1 << 31;
@@ -926,7 +954,7 @@ impl Notifier {
     /// A change to the file `path` names (`notify_change`, which tells
     /// `fsnotify_change`): `IN_ATTRIB`, `IN_MODIFY` or `IN_ACCESS`.
     pub(crate) fn changed(&self, fs: &dyn FileSystem, path: &[u8], follow: bool, mask: u32) {
-        if mask == 0 || !self.watching() {
+        if mask == 0 || kept_change(mask) || !self.watching() {
             return;
         }
         if let Some(named) = self.named(fs, path, follow)

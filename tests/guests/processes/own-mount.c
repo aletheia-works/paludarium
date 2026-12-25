@@ -373,8 +373,8 @@ static void named(enum way way, enum kind kind) {
 /* What an open does with the file it finds, by its path and by the link of a
  * descriptor of it, whichever file the path shows by then: a line for each
  * kind and way, with the result of each set of flags, and for a file that is
- * emptied its size, mode, file capability and event, but for the set-ID one
- * the event, whose mask on Linux names the change of the mode too. */
+ * emptied its size, mode, file capability and event, whose mask names the
+ * change of the mode too where it had set-ID bits. */
 static const char *const sorts[] = {"a file", "a folder", "a fifo", "a socket", "a link", "a set-ID file"};
 static const char *const roads[] = {"by path", "there", "covered", "hidden", "detached", "removed"};
 static void opened_one(int sort, int road, int flags) {
@@ -424,8 +424,7 @@ static void opened_one(int sort, int road, int flags) {
         int capability = fgetxattr(reader, "security.capability", event, 20) < 0 ? errno : 0;
         ssize_t events = read(heard, event, sizeof event);
         printf(" (%d %o %d", (int)s.st_size, s.st_mode & 07777, capability);
-        if (sort == 5) printf(" %s)", events > 0 ? "heard" : "none");
-        else printf(" %#x)", events > 0 ? ((struct inotify_event *)event)->mask : 0);
+        printf(" %#x)", events > 0 ? ((struct inotify_event *)event)->mask : 0);
     }
 }
 static int sort, road, asked;

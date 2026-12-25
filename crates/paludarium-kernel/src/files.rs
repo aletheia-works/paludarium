@@ -6303,8 +6303,10 @@ pub(crate) fn fallocate_open(
             // The pages of the range are allocated, and count in st_blocks.
             locked(&d.file, || {
                 d.file.allocate(offset as u64, len as u64)?;
+                // One `IN_MODIFY` for the call ([`accessed`]), as Linux's
+                // `vfs_fallocate` gives, whatever size it changes.
                 if grows && mode & KEEP_SIZE == 0 {
-                    d.file.truncate(end)?;
+                    crate::inotify::unnoticed(|| d.file.truncate(end))?;
                 }
                 Ok::<_, Errno>(())
             })?;
@@ -9773,9 +9775,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         326 => copy_file_range(c, a),
         451 => cachestat(c, a),
         436 => close_range(c, a),
-        // One `IN_MODIFY` for the call ([`accessed`]), as Linux's
-        // `vfs_fallocate` gives, whatever sizes it changes.
-        285 => crate::inotify::unnoticed(|| fallocate(c, a)),
+        285 => fallocate(c, a),
         319 => crate::memfd::memfd_create(c, a),
         447 => crate::memfd::memfd_secret(c, a),
         // pread64, pwrite64, preadv, pwritev: at an offset, leaving the file
@@ -11104,12 +11104,16 @@ fn truncate_to(
             Ok(0)
         };
     }
-    locked(file, || file.truncate(len))?;
-    if by_descriptor {
-        crate::mqueue::truncated(c, &**file);
-    }
-    crate::permissions::remove_set_ids(&c.process.credentials, &**file);
-    Ok(0)
+    let (cut, told) = crate::inotify::as_one_change(|| {
+        locked(file, || file.truncate(len))?;
+        if by_descriptor {
+            crate::mqueue::truncated(c, &**file);
+        }
+        crate::permissions::remove_set_ids(&c.process.credentials, &**file);
+        Ok(0)
+    });
+    file.notify_change(told);
+    cut
 }
 /// `vfs_fadvise`.
 pub(crate) fn fadvise(
@@ -11808,6 +11812,9 @@ impl FileHandle for DetachedRoot {
     }
     fn detached_name(&self) -> Option<(Vec<u8>, bool)> {
         self.file.detached_name()
+    }
+    fn notify_change(&self, mask: u32) {
+        self.file.notify_change(mask);
     }
     fn notify_event(&self, mask: u32) -> bool {
         self.file.notify_event(mask)
@@ -14405,9 +14412,12 @@ fn open_path(
             let key = (device(c, p), node.inode);
             return Ok((crate::fifo::open(c, p, key, &node, flags)?, p.to_vec()));
         }
-        let file = match crate::leases::breaking(c, flags, |c| {
-            c.files.fs().open(p, flags, mode & !c.files.umask())
-        }) {
+        let open = |c: &mut Context<'_>| {
+            crate::leases::breaking(c, flags, |c| {
+                c.files.fs().open(p, flags, mode & !c.files.umask())
+            })
+        };
+        match emptying(c, flags, open) {
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
@@ -14415,12 +14425,7 @@ fn open_path(
                 return open_path(c, &target, flags, mode);
             }
             Ok(file) => file,
-        };
-        const O_TRUNC: u32 = 0o1000;
-        if flags & O_TRUNC != 0 && flags & O_PATH == 0 {
-            crate::permissions::remove_set_ids(&c.process.credentials, &*file);
         }
-        file
     };
     Ok((file, p.to_vec()))
 }
@@ -14644,7 +14649,6 @@ fn open_itself(
 ) -> Result<Arc<dyn FileHandle>, Errno> {
     const ENXIO: Errno = Errno(6);
     const O_CREAT: u32 = 0o100;
-    const O_TRUNC: u32 = 0o1000;
     if flags & O_PATH != 0 {
         return d.file.reopen(flags);
     }
@@ -14655,10 +14659,29 @@ fn open_itself(
         0o140000 => return Err(ENXIO),
         _ => {}
     }
-    let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
-    if flags & O_TRUNC != 0 {
-        crate::permissions::remove_set_ids(&c.process.credentials, &*file);
+    emptying(c, flags, |c| {
+        crate::leases::breaking(c, flags, |_| d.file.reopen(flags))
+    })
+}
+/// The file `open` opens with `flags`, whose `O_TRUNC` takes its set-ID bits
+/// and file capabilities with its bytes, one change to its watches
+/// (`handle_truncate`).
+fn emptying(
+    c: &mut Context<'_>,
+    flags: u32,
+    open: impl FnOnce(&mut Context<'_>) -> Result<Arc<dyn FileHandle>, Errno>,
+) -> Result<Arc<dyn FileHandle>, Errno> {
+    const O_TRUNC: u32 = 0o1000;
+    if flags & (O_TRUNC | O_PATH) != O_TRUNC {
+        return open(c);
     }
+    let (file, told) = crate::inotify::as_one_change(|| {
+        let file = open(c)?;
+        crate::permissions::remove_set_ids(&c.process.credentials, &*file);
+        Ok::<_, Errno>(file)
+    });
+    let file = file?;
+    file.notify_change(told);
     Ok(file)
 }
 /// Whether `path` is one of the generated files, which no filesystem holds.

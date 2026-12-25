@@ -25,6 +25,8 @@ mod landlock;
 #[cfg(test)]
 mod landlock_tests;
 mod permissions;
+#[cfg(test)]
+mod set_id_events_tests;
 mod signalfd;
 #[cfg(test)]
 mod signalfd_tests;

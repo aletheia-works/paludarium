@@ -7975,7 +7975,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   変更では何もありません）。モード、所有者（どちらも指定しない `chown` では何も
   ありません）、両方の時刻、拡張属性を変えると `IN_ATTRIB`、アクセス時刻だけなら
   `IN_ACCESS`、更新時刻だけなら `IN_MODIFY`、切り詰めは `IN_MODIFY` です（通常の
-  ファイルを空にする `O_TRUNC` も、その `IN_OPEN` の後に）。開く（`O_PATH` 以外。
+  ファイルを空にする `O_TRUNC` も、その `IN_OPEN` の後に。set-ID ビットも消えるなら
+  `IN_MODIFY | IN_ATTRIB` です）。開く（`O_PATH` 以外。
   `/proc/self/fd` のリンクからも）と `IN_OPEN`、開いたファイル記述の最後の参照が
   なくなると `IN_CLOSE_WRITE` か `IN_CLOSE_NOWRITE` です（マッピングは解除される
   まで参照を持ちます）。バイトを動かした `read`、`write`、`pread64`、`pwrite64`、

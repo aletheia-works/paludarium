@@ -1965,6 +1965,8 @@ mod linux {
         route6_named_device => ("route6-named-device", "route6-named-device", root, latest),
         // Makes a network namespace with two veth pairs (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         route6_source_device => ("route6-source-device", "route6-source-device", root),
+        // Mounts a tmpfs in a mount namespace of its own (CAP_SYS_ADMIN).
+        set_id_events => ("set-id-events", "set-id-events", root),
         signalfd_calls => ("signalfd-calls", "signalfd"),
         signalfd_child => ("signalfd-child", "signalfd"),
         signalfd_edges => ("signalfd-edges", "signalfd"),

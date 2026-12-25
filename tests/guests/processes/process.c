@@ -44751,21 +44751,31 @@ static void slash_links(const char *label, const char *place) {
     rmdir("dir");
     if (chdir("/")) return (void)cut_short(__LINE__);
 }
-/* One call on `name`, among a file, a directory, links to them, to nothing, to
-   itself and into a directory with no mode bits, made anew for each: what it
-   gives, and `*` where it made `none` or `dir/x`. */
-static void slashes_call(const char *name, const char *text, int call) {
+/* A file, a directory, and links to them, to nothing, to itself, to `text` and
+   into a directory with no mode bits. */
+static void slashes_make(const char *text) {
+    if (mkdir("closed", 0) || symlink("closed/file", "to-closed") || mkdir("dir", 0700) || symlink("file", "to-file") ||
+        symlink("dir", "to-dir") || symlink("none", "to-none") || symlink("loop", "loop") || symlink(text, "link") ||
+        symlink("link", "chain") || mknod("file", S_IFREG | 0600, 0) || mknod("other", S_IFREG | 0600, 0))
+        cut_short(__LINE__);
+}
+static void slashes_clear(void) {
+    static const char *const names[] = {"closed/file", "dir/x",  "none", "file", "dir",   "to-file", "to-dir", "to-none",
+                                        "loop",        "link",   "chain", "other", "moved", "linked",  "closed",
+                                        "to-closed"};
+    for (int n = 0; n < 16; n++) {
+        if (unlink(names[n])) rmdir(names[n]);
+    }
+}
+/* One call on `name` among those: prints what it gives, and `*` where it made
+   `none` or `dir/x`. Whether it may have changed them. */
+static int slashes_call(const char *name, int call) {
     /* Of or onto a `..`: left out, as limitations.md says. */
     if (call > 11 && call < 15 && !strncmp(name, "dir/..", 6)) {
         printf(" -");
-        return;
+        return 0;
     }
     struct stat st;
-    if (mkdir("closed", 0) || symlink("closed/file", "to-closed") || mkdir("dir", 0700) || symlink("file", "to-file") ||
-        symlink("dir", "to-dir") || symlink("none", "to-none") || symlink("loop", "loop") || symlink(text, "link") ||
-        symlink("link", "chain") || mknod("file", S_IFREG | 0600, 0) || mknod("other", S_IFREG | 0600, 0)) {
-        return (void)cut_short(__LINE__);
-    }
     static const int opens[] = {O_RDONLY, O_CREAT | O_RDWR, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW, O_CREAT | O_PATH,
                                 O_CREAT | O_TRUNC | O_WRONLY};
     int got = 0;
@@ -44819,19 +44829,21 @@ static void slashes_call(const char *name, const char *text, int call) {
         if (got >= 0) close(got);
     }
     printf(" %d", got < 0 ? errno : 0);
-    if (!lstat("none", &st) || !lstat("dir/x", &st)) printf("*");
+    int made = !lstat("none", &st) || !lstat("dir/x", &st);
+    if (made) printf("*");
+    return made || got >= 0;
 }
-/* The `count` calls of `calls`, or the first ones, each among names made anew. */
+/* The `count` calls of `calls`, or the first ones, each among the names as they
+   were made. They are made anew only after a call that may have changed them:
+   for every call, that alone would take the case its minute. */
 static void slashes_calls(const char *name, const char *text, const int *calls, int count) {
-    static const char *const names[] = {"closed/file", "dir/x",  "none", "file", "dir",   "to-file", "to-dir", "to-none",
-                                        "loop",        "link",   "chain", "other", "moved", "linked",  "closed",
-                                        "to-closed"};
+    slashes_make(text);
     for (int i = 0; i < count; i++) {
-        slashes_call(name, text, calls ? calls[i] : i);
-        for (int n = 0; n < 16; n++) {
-            if (unlink(names[n])) rmdir(names[n]);
-        }
+        if (!slashes_call(name, calls ? calls[i] : i)) continue;
+        slashes_clear();
+        slashes_make(text);
     }
+    slashes_clear();
 }
 /* Every number of slashes after every kind of name, given as the path itself,
    as a link's text, by a link to that link, and as a link with a slash after

@@ -212,13 +212,12 @@ mod linux {
     /// Refuses a case that wrote nothing on Linux: its guest does not know the
     /// mode, or stopped before its first row, and both sides doing so alike
     /// would pass as a match. So would rows that a guest left out or empty for
-    /// want of what they are about: it says `cut short:` then.
+    /// want of what they are about: it says
+    /// `cut short:` on its standard error then, where no guest has its rows.
     fn ran_its_rows(native: &Outcome) -> Result<(), String> {
-        for output in [&native.stdout, &native.stderr] {
-            let output = String::from_utf8_lossy(output);
-            if let Some(line) = output.lines().find(|line| line.starts_with("cut short:")) {
-                return Err(format!("the guest left out rows on Linux: {line}"));
-            }
+        let said = String::from_utf8_lossy(&native.stderr);
+        if let Some(line) = said.lines().find(|line| line.starts_with("cut short:")) {
+            return Err(format!("the guest left out rows on Linux: {line}"));
         }
         match native.status {
             ExitStatus::Exited(_) if native.stdout.is_empty() && native.stderr.is_empty() => {
@@ -250,13 +249,17 @@ mod linux {
         }
         // A signal that ends it is an outcome to compare.
         assert_eq!(ran("", "", ExitStatus::Signaled(11)), Ok(()));
-        for (stdout, stderr) in [("a\ncut short: b\n", ""), ("a\n", "cut short: b\n")] {
-            for code in [0, 1] {
-                let refused = ran(stdout, stderr, ExitStatus::Exited(code)).unwrap_err();
-                assert!(refused.ends_with("cut short: b"), "{refused}");
-            }
+        for code in [0, 1] {
+            let refused = ran("a\n", "b\ncut short: c\n", ExitStatus::Exited(code)).unwrap_err();
+            assert!(refused.ends_with("cut short: c"), "{refused}");
         }
-        assert_eq!(ran("not cut short: b", "", ExitStatus::Exited(0)), Ok(()));
+        // A row may start so (`stale_code`), and a complaint have it later on.
+        let row = ran(
+            "cut short: a\n",
+            "not cut short: b\n",
+            ExitStatus::Exited(0),
+        );
+        assert_eq!(row, Ok(()));
     }
 
     /// Whether a `latest` case matches on an older kernel, or what is wrong

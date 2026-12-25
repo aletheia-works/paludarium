@@ -710,14 +710,15 @@ pub(crate) fn mounted_directory(p: &[u8]) -> bool {
     })
 }
 
-/// The look-up of the `.` or `..` that `p` ends in: what it comes after must
-/// be a directory that is there and that the caller may search.
+/// The look-up of what the `.` or `..` that `p` ends in comes after: it must
+/// be a directory that is there (`/dev/none/..`).
 fn before_dots(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
     let end = crate::permissions::trimmed(p);
     // A path whose dots the walk took out already is where they led.
     match end.iter().rposition(|&b| b == b'/') {
         Some(slash) if slash > 0 && matches!(last_of(p), Last::Dot | Last::DotDot) => {
-            super::searched_for_dots(c, &end[..slash])
+            let (stat, ..) = super::named(c, &end[..slash], true)?;
+            is_directory(&stat).then_some(()).ok_or(Errno::ENOTDIR)
         }
         _ => Ok(()),
     }

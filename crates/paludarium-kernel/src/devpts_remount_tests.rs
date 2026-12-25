@@ -891,6 +891,72 @@ fn dots_search_the_directory_they_come_after() {
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
 }
+/// A link into `/proc` is followed where the walk comes to it, whatever dots
+/// are before and after it: the directories above the one it leads to are not
+/// searched. A mount in `/dev` is searched as the user the call asks for, and
+/// a full descriptor table is told first.
+#[test]
+fn dots_around_a_descriptors_link_are_walked_in_their_order() {
+    const OPENAT: u64 = 257;
+    const SETRLIMIT: u64 = 160;
+    const EMFILE: i64 = -24;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/shut", [0o755, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/shut/d", [0o755, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/shut/d/sub", [0o755, 0]), 0);
+    let fd = e.on(OPEN, "/tmp/shut/d", [0o200_000, 0]);
+    let shm = e.on(OPEN, "/dev/shm", [0o200_000, 0]);
+    assert!(fd >= 0 && shm >= 0);
+    assert_eq!(e.on(CHMOD, "/tmp/shut", [0o700, 0]), 0);
+    let ways = [
+        format!("/proc/self/fd/{fd}/."),
+        format!("/proc/self/./fd/{fd}/."),
+        format!("/proc/thread-self/./fd/{fd}/."),
+        format!("/proc/thread-self/./fd/{fd}/sub/."),
+        format!("/proc/self/../self/fd/{fd}/./sub/./."),
+        format!("/proc/self/fd/../fd/{fd}/sub/.."),
+    ];
+    for (n, way) in ways.iter().enumerate() {
+        let (to, link) = (e.put(1, way), e.put(2, &format!("/tmp/way{n}")));
+        assert_eq!(e.call(SYMLINK, [to, link, 0, 0, 0]), 0);
+    }
+    let (to, link) = (
+        e.put(1, &format!("/proc/self/fd/{shm}/.")),
+        e.put(2, "/tmp/shm"),
+    );
+    assert_eq!(e.call(SYMLINK, [to, link, 0, 0, 0]), 0);
+    assert_eq!(e.on(CHOWN, "/dev/shm", [1000, 1000]), 0);
+    assert_eq!(e.on(CHMOD, "/dev/shm", [0o700, 0]), 0);
+    let user = |e: &mut Env, real: u32, effective: u32| {
+        let credentials = &mut e.t.state.credentials;
+        (credentials.uid, credentials.gid) = (real, real);
+        (credentials.fsuid, credentials.fsgid) = (effective, effective);
+        credentials.effective = 0;
+        credentials.permitted = 0;
+    };
+    user(&mut e, 2000, 2000);
+    for (n, way) in ways.iter().enumerate() {
+        let name = format!("/tmp/way{n}");
+        assert_eq!(e.on(OPEN, &name, [0o100, 0o600]), EISDIR, "{way}");
+        assert_eq!(e.on(OPEN, &name, [0o300, 0o600]), EEXIST, "{way}");
+    }
+    for name in ["/dev/shm/.", "/tmp/shm"] {
+        user(&mut e, 1000, 2000);
+        assert_eq!(e.on(ACCESS, name, [0, 0]), 0, "{name}");
+        assert_eq!(e.on(OPEN, name, [0o100, 0o600]), EACCES, "{name}");
+        user(&mut e, 2000, 1000);
+        assert_eq!(e.on(ACCESS, name, [0, 0]), EACCES, "{name}");
+        assert_eq!(e.on(OPEN, name, [0o100, 0o600]), EISDIR, "{name}");
+    }
+    user(&mut e, 2000, 2000);
+    let none = e.put(3, &"\0".repeat(16));
+    assert_eq!(e.call(SETRLIMIT, [7, none, 0, 0, 0]), 0);
+    for (dir, name) in [(shm as u64, "."), (shm as u64, ".."), (FDCWD, "/dev/shm/.")] {
+        let name_at = e.put(1, name);
+        let got = e.call(OPENAT, [dir, name_at, 0o100, 0o600, 0]);
+        assert_eq!(got, EMFILE, "{name}");
+    }
+}
 /// A link into `/proc` whose names before a `..` are not there, or no
 /// directory, leads nowhere, whatever comes after the `..`.
 #[test]

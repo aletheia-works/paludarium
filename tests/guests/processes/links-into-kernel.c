@@ -248,7 +248,8 @@ static void behind(void) {
         {"/proc/self/../self/fd/", "/."},    {"/proc/self/fd/../fd/", "/."},
         {"/proc/self/./fd/", "/./."},        {"/proc/self/../self/fd/", "/new"},
         {"/proc/self/fd/../fd/", "/new"},    {"/proc/self/fd/", "/closed/../new"},
-        {"/proc/self/fd/", "/./new"},
+        {"/proc/self/fd/", "/./new"},        {"/proc/self/./fd/", "/."},
+        {"/proc/thread-self/./fd/", "/closed/."},
     };
     int here = open(".", O_RDONLY | O_DIRECTORY);
     mkdir("closed", 0700);

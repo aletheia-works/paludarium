@@ -776,3 +776,59 @@ fn access_asks_a_tasks_directories_of_the_real_user() {
         }
     }
 }
+/// `fdinfo/<n>` is made at each read, of the file its number is then: this
+/// process's and another's that shares the table.
+#[test]
+fn an_fdinfo_held_open_tells_of_its_number_as_it_is() {
+    const CLOSE: u64 = 3;
+    let mut e = Env::new();
+    let shown = open(&mut e, "/proc/version", 0);
+    let path = format!("/proc/self/fdinfo/{shown}");
+    let own = open(&mut e, &path, 0);
+    let (mut other, pid) = sharing(&mut e);
+    let others = open(&mut other, &path, 0);
+    let read = |e: &mut Env, fd| {
+        let length = e.call(PREAD, [fd, OUT, ROOM, 0, 0]);
+        if length < 0 {
+            return Err(length);
+        }
+        let text = text(e, length);
+        let mut lines = text.lines().take(2).map(str::to_owned);
+        Ok((lines.next().unwrap(), lines.next().unwrap()))
+    };
+    let of = |pos: &str, flags: &str| Ok((format!("pos:\t{pos}"), format!("flags:\t{flags}")));
+    assert_eq!(e.call(LSEEK, [shown, 7, 0, 0, 0]), 7);
+    for fd in [own, others] {
+        assert_eq!(read(&mut e, fd), of("7", "0100000"));
+    }
+    assert_eq!(e.call(CLOSE, [shown, 0, 0, 0, 0]), 0);
+    // Its file is there still for an open by the link to it, and has its
+    // name until a lookup finds the number closed.
+    let reopens = |e: &mut Env, fd, end: &str| {
+        let again = open(e, &format!("/proc/self/fd/{fd}"), 0);
+        for fd in [fd, again] {
+            assert!(link(e, fd).ends_with(end), "{fd}");
+        }
+        assert_eq!(e.call(CLOSE, [again, 0, 0, 0, 0]), 0);
+    };
+    let name = format!("fdinfo/{shown}");
+    let gone = format!("{name} (deleted)");
+    for (fd, by) in [(own, "self".to_owned()), (others, pid.to_string())] {
+        assert_eq!(read(&mut e, fd), Err(-2));
+        reopens(&mut e, fd, &name);
+        assert_eq!(e.on(OPEN, &format!("/proc/{by}/{name}"), [0, 0]), -2);
+        reopens(&mut e, fd, &gone);
+    }
+    assert_eq!(open(&mut e, "/dev/null", 1), shown);
+    let new = open(&mut e, &path, 0);
+    reopens(&mut e, new, &name);
+    for fd in [own, others] {
+        assert_eq!(read(&mut e, fd), of("0", "0100001"));
+        reopens(&mut e, fd, &gone);
+    }
+    end(&mut other);
+    assert_eq!(read(&mut e, others), Err(-2));
+    assert_eq!(e.call(WAIT4, [pid as u64, 0, 0, 0, 0]), pid);
+    assert_eq!(read(&mut e, others), Err(-2));
+    assert_eq!(read(&mut e, own), of("0", "0100001"));
+}

@@ -15260,23 +15260,6 @@ fn open_path(
             let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
             return reopen_descriptor(c, &holder, d, flags, mode);
         }
-        if let crate::proc::TaskEntry::DescriptorInfo(n) = path.entry {
-            let d = tasks::descriptor(&task, n).ok_or(Errno::ENOENT)?;
-            let others: Vec<Descriptor> = tasks::descriptors(&task)
-                .into_iter()
-                .map(|(_, d)| d)
-                .collect();
-            let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
-            let content = fdinfo(c, &holder, &d, &others);
-            let file = crate::proc::GeneratedFile::open(content, flags);
-            return Ok((
-                Arc::new(match file_stat {
-                    Some(stat) => file.with_stat(stat).with_owner(owner),
-                    None => file,
-                }),
-                p.to_vec(),
-            ));
-        }
         if let Some(content) = tasks::content(c, &task, path.entry) {
             let file = crate::proc::GeneratedFile::open(content, flags);
             let file = if path.entry == crate::proc::TaskEntry::Auxv {
@@ -15375,22 +15358,16 @@ fn open_path(
                 entry: task_entry,
             };
             let task = tasks::find(c, &path)?;
+            // An `fdinfo` whose number is closed.
+            if stat.is_none() && matches!(entry, crate::proc::OwnEntry::DescriptorInfo(_)) {
+                return Err(Errno::ENOENT);
+            }
             let shown = stat.unwrap_or_else(|| own_stat(c, crate::proc::stat(0)));
             if let Some(file) =
                 tasks::at_read_file(c, &task, task_entry, (flags, shown, Arc::clone(&owner)))
             {
                 return Ok((file, p.to_vec()));
             }
-        }
-        if let Some(content) = own_file(c, entry) {
-            let file = crate::proc::GeneratedFile::open(content, flags);
-            return Ok((
-                Arc::new(match stat {
-                    Some(stat) => file.with_stat(stat).with_owner(owner),
-                    None => file,
-                }),
-                p.to_vec(),
-            ));
         }
         // `exe` and `cwd` are links, which O_NOFOLLOW does not follow.
         if let Some(target) = own_link(c, entry) {
@@ -15673,7 +15650,8 @@ fn gone_directory(d: &Descriptor) -> Option<GoneEnd> {
 }
 /// The entry of a task's directory that `d` holds, when its path may not
 /// name that file any more: the task is gone, and its number free or
-/// another's by now, which the inode's number tells. One of `net` always, as
+/// another's by now, which the inode's number tells, or the number of an
+/// `fdinfo` is closed. One of `net` always, as
 /// its inode is its network namespace's, which the task may have left.
 fn left_behind(c: &Context<'_>, d: &Descriptor) -> Option<crate::proc::TaskPath> {
     if !d.path.starts_with(b"/proc/") || d.file.as_any().is_some_and(|v| v.is::<LinkPath>()) {
@@ -15683,7 +15661,18 @@ fn left_behind(c: &Context<'_>, d: &Descriptor) -> Option<crate::proc::TaskPath>
         |path: &[u8]| crate::proc::by_open_file(held_inode(d), || generated_stat(c, path, false));
     crate::proc_mounts::viewing(d.proc_view.clone(), || {
         let held = crate::proc::task_path(&d.path, c.process.pid, c.tid, true)?;
-        if crate::seq::keeps(&*d.file) {
+        // One whose name is gone, or would be found gone by a lookup of it.
+        let any = d.file.as_any();
+        let unlinked = any
+            .and_then(crate::proc::task_inode)
+            .is_some_and(|inode| inode.unlinked());
+        let closed = || match held.entry {
+            crate::proc::TaskEntry::DescriptorInfo(n) => {
+                tasks::find(c, &held).is_ok_and(|task| tasks::descriptor(&task, n).is_none())
+            }
+            _ => false,
+        };
+        if crate::seq::keeps(&*d.file) || unlinked || closed() {
             return Some(held);
         }
         let there = task_path(c, &d.path).is_some_and(|path| tasks::there(c, &path))
@@ -15793,6 +15782,7 @@ fn reopened_descriptor(
     // are no directory first.
     if flags & (O_PATH | 0o200000) == 0
         && let Some(held) = &left
+        && !crate::proc_mounts::viewing(d.proc_view.clone(), || tasks::there(c, held))
         && match held.entry {
             crate::proc::TaskEntry::DescriptorInfo(_) => true,
             crate::proc::TaskEntry::Comm => held.tid.is_some(),
@@ -18257,6 +18247,13 @@ fn proc_looked_up(c: &Context<'_>, path: &[u8], stat: &FileStat) -> Option<u64> 
         (stat.uid, stat.gid),
     ))
 }
+/// A lookup of `path` that found its name gone, though not its task.
+fn proc_name_gone(c: &Context<'_>, path: &[u8]) {
+    if let Some(dentry) = dentry(c, path) {
+        let dentry = crate::proc::task_dentry(c.processes, dentry);
+        c.processes.proc_owners().invalidate(dentry);
+    }
+}
 /// [`generated_stat`] of the files that are always there. A name in
 /// `/dev/pts` that no slave has is `ENOENT`, as devpts holds no other.
 fn known_stat(
@@ -18661,7 +18658,10 @@ fn other_generated_stat(
         crate::proc::OwnEntry::DescriptorInfos => crate::proc::directory_stat(),
         // As Linux's, of size 0, while the descriptor is open.
         crate::proc::OwnEntry::DescriptorInfo(n) => {
-            c.files.descriptor(u64::from(n)).ok()?;
+            if c.files.descriptor(u64::from(n)).is_err() {
+                proc_name_gone(c, path);
+                return None;
+            }
             crate::proc::stat(0)
         }
         // Of size 0, as another process's are and Linux's.
@@ -18773,57 +18773,46 @@ fn own_at_read(entry: crate::proc::OwnEntry) -> Option<crate::proc::TaskEntry> {
         OwnEntry::Cmdline => TaskEntry::Cmdline,
         OwnEntry::Environ => TaskEntry::Environ,
         OwnEntry::Comm => TaskEntry::Comm,
+        OwnEntry::DescriptorInfo(n) => TaskEntry::DescriptorInfo(n),
         _ => return None,
     })
-}
-/// The contents of this process's `fdinfo/<n>` while descriptor `n` is
-/// open; `None` for any other entry.
-fn own_file(c: &Context<'_>, entry: crate::proc::OwnEntry) -> Option<Vec<u8>> {
-    match entry {
-        crate::proc::OwnEntry::DescriptorInfo(n) => descriptor_info(c, n),
-        _ => None,
-    }
 }
 /// `/proc/self/fdinfo/<n>` while descriptor `n` is open, as Linux's
 /// `seq_show` writes it: the description's position, its flags in octal
 /// (`F_GETFL`'s, and `O_CLOEXEC` for the descriptor), the ID of its mount
 /// (as `statx` gives it) and its inode; then a `lock:` line for the
 /// description's `flock` lock and each record lock set through it
-/// ([`crate::record_locks::fdinfo`]), and the lines of an inotify instance,
+/// ([`crate::record_locks::Shown`]), and the lines of an inotify instance,
 /// an eventfd, a signalfd, a timerfd, an epoll or a BPF map.
-fn descriptor_info(c: &Context<'_>, n: u32) -> Option<Vec<u8>> {
-    let d = c.files.descriptor(u64::from(n)).ok()?;
-    let descriptors: Vec<Descriptor> = c
-        .files
-        .fds
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .values()
-        .cloned()
-        .collect();
-    Some(fdinfo(c, &Holder::of(c), &d, &descriptors))
-}
-/// [`descriptor_info`] of descriptor `d`, this process's or another's,
-/// whose process has `descriptors` (for the devices an epoll shows).
-fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor]) -> Vec<u8> {
+/// `d` is a descriptor of the process of `h`, which has `all` of them (for
+/// the devices an epoll shows).
+fn fdinfo(
+    locks: &crate::record_locks::Shown<'_>,
+    h: &Holder,
+    d: &Descriptor,
+    all: impl Fn() -> Vec<(u32, Descriptor)>,
+) -> Vec<u8> {
     const O_CLOEXEC: u32 = 0o2000000;
-    let d = d.clone();
-    let flags = status_flags(&d) | if d.cloexec { O_CLOEXEC } else { 0 };
+    let flags = status_flags(d) | if d.cloexec { O_CLOEXEC } else { 0 };
     // A file that cannot seek (a pipe, a socket) is at 0.
     let pos = d.file.seek(0, 1).unwrap_or(0);
-    let (ino, mode) = (d.file.stat()).map_or((0, 0), |stat| (stat.inode, stat.mode));
-    let device = descriptor_device_in(&*h.fs, &d);
+    let stat = d.file.stat().ok();
+    let (ino, mode) = (stat.as_ref()).map_or((0, 0), |stat| (stat.inode, stat.mode));
+    let inode = stat.map(|stat| stat.inode);
+    let device = descriptor_device_in(&*h.fs, d);
     let mount = mount_id_in(&*h.fs, device, mode, &d.path, d.file.mount_held());
     let mut out =
         format!("pos:\t{pos}\nflags:\t0{flags:o}\nmnt_id:\t{mount}\nino:\t{ino}\n").into_bytes();
-    out.extend(crate::record_locks::fdinfo(c, &d, &*h.fs, h.table));
+    if let Some(inode) = inode {
+        out.extend(locks.fdinfo(d, (device, inode), h.table));
+    }
     let any = d.file.as_any();
     if let Some(instance) = crate::inotify::of(&d.file) {
         out.extend(instance.fdinfo());
     } else if let Some(group) = crate::fanotify::of(&d.file) {
         out.extend(group.fdinfo());
     } else if let Some(pidfd) = crate::processes::pidfd_of(&*d.file) {
-        out.extend(pidfd.fdinfo(&crate::proc_mounts::space(c)));
+        out.extend(pidfd.fdinfo(locks.space));
     } else if let Some(uffd) = crate::userfaultfd::of(&d.file) {
         out.extend(crate::userfaultfd::fdinfo(uffd));
     } else if let Some(counter) = any.and_then(|a| a.downcast_ref::<crate::events::EventCounter>())
@@ -18835,7 +18824,7 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
     } else if let Some(timer) = any.and_then(|a| a.downcast_ref::<crate::timerfd::TimerFile>()) {
         out.extend(timer.fdinfo());
     } else if let Some(epoll) = any.and_then(|a| a.downcast_ref::<crate::epoll::EpollInstance>()) {
-        out.extend(epoll_fdinfo(&*h.fs, epoll, descriptors));
+        out.extend(epoll_fdinfo(&*h.fs, epoll, &all()));
     } else if let Some(lines) = crate::bpf::fdinfo(&d.file) {
         out.extend(lines);
     } else if let Some(lines) = crate::bpf_prog::fdinfo(&d.file) {
@@ -18855,7 +18844,7 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
 fn epoll_fdinfo(
     fs: &dyn FileSystem,
     epoll: &crate::epoll::EpollInstance,
-    descriptors: &[Descriptor],
+    descriptors: &[(u32, Descriptor)],
 ) -> Vec<u8> {
     let mut out = Vec::new();
     for (fd, events, data, file) in epoll.targets() {
@@ -18863,8 +18852,8 @@ fn epoll_fdinfo(
         let ino = file.stat().map_or(0, |stat| stat.inode);
         let device = descriptors
             .iter()
-            .find(|d| Arc::ptr_eq(&d.file, &file))
-            .map_or(0, |d| descriptor_device_in(fs, d));
+            .find(|(_, d)| Arc::ptr_eq(&d.file, &file))
+            .map_or(0, |(_, d)| descriptor_device_in(fs, d));
         // `new_encode_dev` undone, then `MKDEV`.
         let (major, minor) = paludarium_types::device_numbers(device);
         out.extend_from_slice(

@@ -1948,6 +1948,33 @@ pub(super) fn made_at_read(entry: TaskEntry) -> bool {
             | TaskEntry::SessionId
     )
 }
+/// `fdinfo/<n>` of the task, made of its descriptor `n` as it is at each
+/// read ([`super::fdinfo`]), whatever file that is by then; `ENOENT` while
+/// it is closed and once the task has ended, as Linux's `seq_show` finds.
+pub(super) fn descriptor_info(
+    c: &Context<'_>,
+    task: &Task,
+    n: u32,
+    (flags, stat, owner): (u32, FileStat, crate::proc::Owner),
+) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
+    let (weak, which) = at_read(c.processes, task);
+    let space = crate::proc_mounts::space(c);
+    let caches = std::sync::Arc::clone(&c.files.caches);
+    let text: crate::proc::Text = std::sync::Arc::new(move || {
+        let (pid, tid, _) = which;
+        let processes = weak.upgrade().ok_or(Errno::ENOENT)?;
+        let files = processes.files_of(pid, tid).ok_or(Errno::ENOENT)?;
+        let d = files.descriptor(n).ok_or(Errno::ENOENT)?;
+        let holder = files.holder().ok_or(Errno::ENOENT)?;
+        let locks = crate::record_locks::Shown {
+            locks: processes.locks(),
+            caches: &caches,
+            space: &space,
+        };
+        Ok(super::fdinfo(&locks, &holder, &d, || files.all()))
+    });
+    std::sync::Arc::new(crate::proc::single_file(text, flags, stat, owner))
+}
 /// `entry` of the task opened with `flags`, for one Linux makes at each
 /// read or reads from what its open took: `stat` ([`stat_file`]),
 /// `environ` ([`environ_file`]) and those [`made_at_read`]; `None` for any
@@ -1966,6 +1993,7 @@ pub(super) fn at_read_file(
         TaskEntry::Children => children(c.processes, task, (flags, stat, owner)),
         TaskEntry::Autogroup => autogroup(c, task, (flags, stat, owner)),
         TaskEntry::Sched => sched(c, task, (flags, stat, owner)),
+        TaskEntry::DescriptorInfo(n) => descriptor_info(c, task, n, (flags, stat, owner)),
         _ if made_at_read(entry) => text_file(c, task, entry, flags, stat, owner),
         _ => return None,
     })
@@ -2427,7 +2455,10 @@ pub(super) fn stat(
         // read the task looks in.
         TaskEntry::DescriptorInfo(n) => {
             check(c, task, entry)?;
-            descriptor(task, n).ok_or(Errno::ENOENT)?;
+            if descriptor(task, n).is_none() {
+                super::proc_name_gone(c, path);
+                return Err(Errno::ENOENT);
+            }
             crate::proc::stat(0)
         }
         // As Linux's, of size 0, as they are made as they are read.

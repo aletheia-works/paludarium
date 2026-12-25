@@ -2296,6 +2296,18 @@ impl Owners {
         }
         number
     }
+    /// A lookup of `dentry` found that its name is gone while its task is
+    /// not, as an `fdinfo`'s is once its number is closed: the open files
+    /// keep the inode, unlinked, and the name has a new one if it comes back.
+    pub(crate) fn invalidate(&self, dentry: TaskDentry) {
+        let mut inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = inodes.remove(&(crate::proc_inodes::view(), dentry));
+        if let Some(inode) = old.and_then(|inode| inode.upgrade()) {
+            inode
+                .unlinked
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     /// A lookup found the file numbered `number` of a task that is gone,
     /// which takes its dentry out of the cache (`d_invalidate`).
     fn unlink(&self, number: u64) {

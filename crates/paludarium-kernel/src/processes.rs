@@ -1896,6 +1896,16 @@ impl Processes {
         };
         Some(group.open_descriptors(tid))
     }
+    /// The files of thread `tid` of process `pid`; none for a zombie or a
+    /// leader that ended before the other threads.
+    pub(crate) fn files_of(&self, pid: u32, tid: u32) -> Option<crate::files::FilesView> {
+        let group = {
+            let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = entries.get(&pid)?;
+            entry.status.is_none().then(|| Arc::clone(&entry.group))?
+        };
+        group.files(tid)
+    }
     /// The parent of process `pid`, 0 for none.
     pub(crate) fn parent_of(&self, pid: u32) -> u32 {
         self.parent(pid)

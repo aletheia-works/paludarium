@@ -550,11 +550,6 @@ still follow 7.0 and are moving to master
   `ENOENT`, where Linux finds them. A task that `hidepid=4` hides is always
   `ENOENT`, where Linux gives `EPERM` once someone who may see it has looked
   it up.
-- **An `fdinfo` file held open**: it goes on showing what it did when it was
-  opened. Linux makes its text at each read: with the position and the flags
-  the descriptor has then, those of another file once the number is another's,
-  and `ENOENT` once the number is closed or the process has ended. This is
-  being implemented.
 - **The mount of a program, in part**: a call by `/proc/<pid>/exe` reaches the
   program's own file, but asks a mount found by the program's path, where
   Linux asks the one it was run from. So once a mount covers that path, or the

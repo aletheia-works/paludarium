@@ -17,7 +17,8 @@
 //! may see pointers' values anyway (`allow_ptr_leaks`), and a number is
 //! never an address: every access through it is refused.
 //!
-//! Every function is static, as no program here has BTF: a call gives the
+//! Every function is static but the main program, as one that the
+//! program's BTF says is global is refused: a call gives the
 //! callee a frame of its own, up to 16 frames, whose stacks add up to 2048
 //! bytes, each rounded up to 16, as master has it with its x86-64 JIT
 //! (`MAX_BPF_STACK_JIT`; 7.0 takes 8 frames and 512 bytes). A recursive call
@@ -736,6 +737,8 @@ pub(crate) struct Verified {
     /// `prog->len` after Linux's rewrites ([`rewrite`]), which the
     /// program's memory grows to and its socket is charged for.
     pub(crate) len: usize,
+    /// Where each of `functions` is after them.
+    pub(crate) starts: Vec<usize>,
 }
 
 /// Why a program is refused: the error and the line the log gets.
@@ -760,8 +763,10 @@ pub(crate) struct Rejection {
 
 /// A function's share of the walk (`bpf_subprog_info`), which master's
 /// log statistics give a line each.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Function {
+    /// What the loader says of it ([`Late::declared`]).
+    pub(crate) declared: Option<Declared>,
     /// The instructions processed in the function itself (`insns_self`).
     pub(crate) own: u32,
     /// Those processed while it was on the path's chain of calls, its
@@ -769,6 +774,28 @@ pub(crate) struct Function {
     pub(crate) total: u32,
     /// The stack its frames used, rounded up to 8 (`stack_depth`).
     pub(crate) stack: u32,
+}
+
+/// A function as the loader declares it (`func_info`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Declared {
+    /// Its first instruction.
+    pub(crate) at: u32,
+    /// The ID of its type, and what that says: its name, each byte a
+    /// character, and whether other programs may call it.
+    pub(crate) type_id: u32,
+    pub(crate) name: std::rc::Rc<str>,
+    pub(crate) global: bool,
+}
+
+/// What a load has besides the instructions.
+#[derive(Default)]
+pub(crate) struct Late {
+    /// The functions in the order of their places, if the loader says.
+    pub(crate) declared: Option<Vec<Declared>>,
+    /// Why the program is refused once its functions are found to be well
+    /// formed.
+    pub(crate) refusal: Option<(Errno, String)>,
 }
 
 /// Why a check refused: the error, the line the log gets, and what master
@@ -842,7 +869,7 @@ pub(crate) fn check(
     options: Options,
     maps: &mut dyn Maps,
 ) -> Result<Verified, Rejection> {
-    check_after(insns, options, maps, || Ok(()), None)
+    check_after(insns, options, maps, || Ok(Late::default()), None)
 }
 
 /// [`check`] with `process_fd_array` first, then `late`: the checks
@@ -852,7 +879,7 @@ pub(crate) fn check_after(
     insns: &[Insn],
     options: Options,
     maps: &mut dyn Maps,
-    late: impl FnOnce() -> Result<(), (Errno, String)>,
+    late: impl FnOnce() -> Result<Late, (Errno, String)>,
     sink: Option<&mut dyn Sink>,
 ) -> Result<Verified, Rejection> {
     debug_assert!(!insns.is_empty() && !ends_in_half(insns));
@@ -883,7 +910,7 @@ pub(crate) fn check_after(
     let mut removed = false;
     let result = late()
         .or_else(|(errno, line)| refuse(errno, line))
-        .and_then(|()| structure(insns, options, maps, &mut walk, &mut wired))
+        .and_then(|late| structure(insns, options, maps, late, &mut walk, &mut wired))
         .and_then(|()| {
             walk.meets = unread::meets(insns, &walk.starts);
             let wired = wired.as_deref().unwrap_or(insns);
@@ -898,10 +925,11 @@ pub(crate) fn check_after(
         .and_then(|()| {
             // The functions no path came to go first.
             removed = true;
-            rewrite::len(&walk.facts(wired.as_deref().unwrap_or(insns), options))
+            let facts = walk.facts(wired.as_deref().unwrap_or(insns), options);
+            rewrite::after(&facts, &walk.starts)
         });
     match result {
-        Ok(len) => Ok(Verified {
+        Ok((len, starts)) => Ok(Verified {
             processed: walk.taken.processed,
             #[cfg(test)]
             walked: walk.walked,
@@ -912,6 +940,7 @@ pub(crate) fn check_after(
             maps: walk.maps.iter().map(|m| m.id).collect(),
             loads: std::mem::take(&mut walk.loads),
             len,
+            starts,
         }),
         Err(Refused {
             errno,
@@ -941,23 +970,40 @@ fn structure(
     insns: &[Insn],
     options: Options,
     maps: &mut dyn Maps,
+    late: Late,
     walk: &mut Walk,
     wired: &mut Option<Vec<Insn>>,
 ) -> Checked<()> {
     // add_subprogs, then kfuncs.
     // Those found before a refusal stay, with nothing taken.
-    let found = add_subprogs(insns, &mut walk.starts);
+    let declared = late.declared.as_deref();
+    let found = add_subprogs(insns, declared.unwrap_or_default(), &mut walk.starts);
     walk.depth = vec![0; walk.starts.len()];
     walk.taken.functions = vec![[0; 2]; walk.starts.len()];
     found?;
+    if let Some(declared) = declared {
+        if declared.len() != walk.starts.len() {
+            return refuse(
+                Errno::EINVAL,
+                "number of funcs in func_info doesn't match number of subprogs",
+            );
+        }
+        walk.declared = declared.to_vec();
+    }
     for insn in insns {
         if insn.code == class::JMP | jmp::CALL && insn.src == pseudo::KFUNC_CALL {
             return gap("kfuncs");
         }
     }
     // Before the shape of the functions, as in master (c26e97721b17).
-    abnormal_return(insns, &walk.starts)?;
+    abnormal_return(insns, &walk.starts, !walk.declared.is_empty())?;
     subprogs(insns, &walk.starts)?;
+    if let Some((errno, line)) = late.refusal {
+        return refuse(errno, line);
+    }
+    if walk.declared.iter().skip(1).any(|f| f.global) {
+        return gap("global functions");
+    }
     let mut i = 0;
     while i < insns.len() {
         // A BPF_LD_IMM64's second half is checked with its first.
@@ -966,7 +1012,7 @@ fn structure(
     exclusive_maps(insns, &walk.maps)?;
     let back_edge = cfg(insns)?;
     *wired = constant::wire(insns, &walk.starts);
-    no_recursion(wired.as_deref().unwrap_or(insns), &walk.starts)?;
+    no_recursion(wired.as_deref().unwrap_or(insns), walk)?;
     if let Some((from, to)) = back_edge {
         return refuse(Errno::EINVAL, format!("back-edge from insn {from} to {to}"));
     }
@@ -1017,14 +1063,15 @@ const MAX_CALL_FRAMES: usize = 16;
 
 /// `add_subprogs`: where each function starts, in order, the main
 /// program's at 0 and one at each target of a `BPF_PSEUDO_CALL` or a
-/// `BPF_PSEUDO_FUNC`. The loader has `CAP_BPF`.
-fn add_subprogs(insns: &[Insn], starts: &mut Vec<usize>) -> Checked<()> {
+/// `BPF_PSEUDO_FUNC`, and after those one where each of `declared` is.
+/// The loader has `CAP_BPF`.
+fn add_subprogs(insns: &[Insn], declared: &[Declared], starts: &mut Vec<usize>) -> Checked<()> {
     starts.push(0);
-    for (i, insn) in insns.iter().enumerate() {
-        if !insn.names_function() {
-            continue;
-        }
-        let to = i as i64 + i64::from(insn.imm) + 1;
+    let named = insns.iter().enumerate();
+    let named = named
+        .filter(|(_, insn)| insn.names_function())
+        .map(|(i, insn)| i as i64 + i64::from(insn.imm) + 1);
+    for to in named.chain(declared.iter().map(|f| i64::from(f.at))) {
         if to < 0 || to >= insns.len() as i64 {
             return refuse(Errno::EINVAL, "call to invalid destination");
         }
@@ -1100,9 +1147,9 @@ fn subprogs(insns: &[Insn], starts: &[usize]) -> Checked<()> {
 }
 
 /// No function but the main program may use `BPF_LD_ABS` or `BPF_LD_IND`,
-/// or call `bpf_tail_call`, where no BTF says what it returns, as for every
-/// program here: each may return from it.
-fn abnormal_return(insns: &[Insn], starts: &[usize]) -> Checked<()> {
+/// or call `bpf_tail_call`, where no BTF says what it returns: each may
+/// return from it.
+fn abnormal_return(insns: &[Insn], starts: &[usize], declared: bool) -> Checked<()> {
     let packet = |i: &Insn| i.class() == class::LD && matches!(i.mode(), mode::ABS | mode::IND);
     let tail =
         |i: &Insn| i.code == class::JMP | jmp::CALL && i.src == 0 && i.imm == func::TAIL_CALL;
@@ -1115,6 +1162,9 @@ fn abnormal_return(insns: &[Insn], starts: &[usize]) -> Checked<()> {
         } else {
             continue;
         };
+        if declared {
+            return gap(&format!("functions with {what}"));
+        }
         return refuse(
             Errno::EINVAL,
             format!("{what} is not allowed in subprogs without BTF"),
@@ -1387,11 +1437,13 @@ fn named(insns: &[Insn], starts: &[usize], i: usize) -> usize {
     starts.binary_search(&start).unwrap_or(0)
 }
 
-/// Why a circle that the call or reference at `at` closes is refused.
-fn recursive<T>(at: usize, what: &str) -> Checked<T> {
+/// Why a circle that the call or reference at `at` closes is refused, from
+/// a function to another, which `declared` may have names for.
+fn recursive<T>(at: usize, what: &str, declared: &[Declared], ends: [usize; 2]) -> Checked<T> {
+    let [from, to] = ends.map(|f| declared.get(f).map_or("", |f| &f.name));
     refuse_explained(
         Errno::EINVAL,
-        "recursive call from () to ()",
+        format!("recursive call from {from}() to {to}()"),
         Report::structure(
             at,
             "recursive subprogram call",
@@ -1410,11 +1462,11 @@ fn recursive<T>(at: usize, what: &str) -> Checked<T> {
 /// path takes it (master's `sort_subprogs_topo`). Each function is entered from the first not yet
 /// entered, and its calls are tried in the order a walk of its instructions
 /// finishes them ([`finish_order`]): the first call to a function still
-/// being entered is the one named, and the one master explains. With no
-/// BTF no function has a name to give. A reference to a function is not
+/// being entered is the one named, and the one master explains. A reference to a function is not
 /// followed here, nor is a call so skipped, but both are after the walk
 /// ([`Walk::max_stack_depth`]).
-fn no_recursion(insns: &[Insn], starts: &[usize]) -> Checked<()> {
+fn no_recursion(insns: &[Insn], walk: &Walk) -> Checked<()> {
+    let starts = &walk.starts;
     #[derive(Clone, Copy, PartialEq)]
     enum Entered {
         Not,
@@ -1444,7 +1496,7 @@ fn no_recursion(insns: &[Insn], starts: &[usize]) -> Checked<()> {
                 .find(|&(_, g)| entered[g] != Entered::Done);
             match next {
                 Some((at, g)) if entered[g] == Entered::Open => {
-                    return recursive(at, "bpf2bpf call");
+                    return recursive(at, "bpf2bpf call", &walk.declared, [f, g]);
                 }
                 Some((_, g)) => {
                     entered[g] = Entered::Open;
@@ -2423,6 +2475,8 @@ struct Walk {
     /// Where each function starts (`subprog_info`), the main program's
     /// first.
     starts: Vec<usize>,
+    /// What the loader says of each, or nothing.
+    declared: Vec<Declared>,
     /// The deepest stack byte each function's frames accessed
     /// (`stack_depth`).
     depth: Vec<u32>,
@@ -3015,7 +3069,10 @@ impl Walk {
                 write_ok(insn.dst)?;
                 if insn.src == pseudo::FUNC {
                     // Only a static function may be a callback, which the
-                    // program's BTF says; none is taken with a program.
+                    // program's BTF says.
+                    if !self.declared.is_empty() {
+                        return gap("references to functions");
+                    }
                     return refuse(Errno::EINVAL, "missing btf func_info");
                 }
                 let low = u64::from(insn.imm as u32);
@@ -4082,7 +4139,9 @@ impl Walk {
     /// What each function found took, the main program's first.
     fn functions(&self) -> Vec<Function> {
         std::iter::zip(&self.taken.functions, &self.depth)
-            .map(|(&[own, total], depth)| Function {
+            .enumerate()
+            .map(|(f, (&[own, total], depth))| Function {
+                declared: self.declared.get(f).cloned(),
                 own,
                 total,
                 stack: depth.div_ceil(8) * 8,
@@ -4137,18 +4196,19 @@ impl Walk {
             below[f][frame] = Some(m);
             m
         }
+        // `chain` has the functions down to `f`, each with the stack to its end.
         fn walk(
             f: usize,
-            depth: i64,
-            chain: &mut Vec<usize>,
+            chain: &mut Vec<(usize, i64)>,
             links: &[Vec<(usize, usize)>],
             round: &dyn Fn(usize) -> i64,
             below: &mut [[Option<(i64, bool)>; MAX_CALL_FRAMES + 1]],
             max: &mut i64,
+            declared: &[Declared],
         ) -> Checked<()> {
-            chain.push(f);
+            let depth = chain.last().map_or(0, |&(_, depth)| depth) + round(f);
+            chain.push((f, depth));
             let frames = chain.len();
-            let depth = depth + round(f);
             *max = (*max).max(depth);
             if depth > MAX_STACK {
                 return refuse(
@@ -4157,8 +4217,8 @@ impl Walk {
                 );
             }
             for &(at, g) in &links[f] {
-                if chain.contains(&g) {
-                    return recursive(at, "call or callback");
+                if chain.iter().any(|&(f, _)| f == g) {
+                    return recursive(at, "call or callback", declared, [f, g]);
                 }
                 if frames >= MAX_CALL_FRAMES {
                     return refuse(
@@ -4173,13 +4233,15 @@ impl Walk {
                     *max = (*max).max(depth + d);
                     continue;
                 }
-                walk(g, depth, chain, links, round, below, max)?;
+                walk(g, chain, links, round, below, max, declared)?;
             }
             chain.pop();
             Ok(())
         }
         let mut max = 0;
-        let result = walk(0, 0, &mut Vec::new(), &links, &round, &mut below, &mut max);
+        let chain = &mut Vec::new();
+        let declared = &self.declared;
+        let result = walk(0, chain, &links, &round, &mut below, &mut max, declared);
         self.max_depth = max as u32;
         result
     }
@@ -8849,7 +8911,7 @@ mod tests {
     fn each_function_s_share_adds_up_to_what_was_processed() {
         for (n, inner, meet) in [(4, 2, false), (4, 2, true), (12, 3, true), (16, 0, false)] {
             let v = verify(&forks(n, inner, meet), Options::default()).unwrap();
-            let [main, called] = v.functions[..] else {
+            let [main, called] = &v.functions[..] else {
                 panic!("{:?}", v.functions)
             };
             assert_eq!(main.total, v.processed, "{n} {inner} {meet}");

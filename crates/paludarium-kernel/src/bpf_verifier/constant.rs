@@ -312,7 +312,7 @@ mod tests {
     fn decided(insns: &[Insn]) -> Vec<Option<i16>> {
         let insns = insns.to_vec();
         let mut starts = Vec::new();
-        super::super::add_subprogs(&insns, &mut starts).unwrap();
+        super::super::add_subprogs(&insns, &[], &mut starts).unwrap();
         let wired = wire(&insns, &starts).unwrap_or_else(|| insns.clone());
         std::iter::zip(&insns, &wired)
             .filter(|(old, _)| conditional(**old))

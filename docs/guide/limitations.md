@@ -1149,11 +1149,12 @@ still follow 7.0 and are moving to master
   added), once the shape's other checks have passed, as Linux makes them
   past the loop. A function that a `BPF_LD_IMM64` names, as a callback is,
   is refused where a path comes to it ("missing btf func_info", `EINVAL`),
-  as in master for a program with no BTF. Where none does, the checks
+  as in master for a program with no BTF; in one with function info it is
+  "not verified yet". Where none does, the checks
   before and after the walk follow it as they do a call, and a circle it
   is part of, or a call that a jump decided beforehand skips, is refused
-  after the walk; the `latest` case bpf-prog-references checks it. A
-  program's BTF (`prog_btf_fd`), which callbacks need, is being added. The calls and the
+  after the walk; the `latest` case bpf-prog-references checks it.
+  Callbacks are being added. The calls and the
   stack are master's where the test machines' 7.0 differs,
   so the unit tests alone check them: a recursive call is refused before
   the walk ("recursive call from () to ()", `EINVAL`; 7.0 refuses it as the
@@ -1312,9 +1313,12 @@ still follow 7.0 and are moving to master
   wrong in more than one way it may give another error first. It has
   only a privileged loader's rules (pointers may leak, the stack may be
   read before it is written, no Spectre sanitizing), so a loader without
-  `CAP_PERFMON` gets `EPERM` once the type is known. Func and line info,
+  `CAP_PERFMON` gets `EPERM` once the type is known. Line info,
   CO-RE relocations and a signature are refused, and an `fd_array` holds
-  maps alone; a program's BTF is being added. `fd_array` follows
+  maps alone. Of a program with function info (`func_info`), a global
+  function other than the main program, and `BPF_LD_ABS`, `BPF_LD_IND` or
+  `bpf_tail_call` in a function, which Linux takes by the function's type,
+  are "not verified yet" (`EINVAL`). These are being added. `fd_array` follows
   master where the test machines' 7.0 differs: an index is unsigned (7.0
   reads before the array for a negative one); with `fd_array_cnt`, a
   count without an array is `EINVAL` ("fd_array_cnt %u without fd_array
@@ -1443,8 +1447,8 @@ still follow 7.0 and are moving to master
   checks them against master: "stack depth max %d" has no function's own
   depth before it, and a line for each function follows it ("subprog %d
   (%s) %s insns_self %d insns_total %d stack %d", c2e6c7de8830 and
-  14c950ac2be8), named `<unknown>`, as no program has a BTF yet, and `main` or
-  `static`. Its counts are, as `verified_insns`, those of every path
+  14c950ac2be8), with its name, or `<unknown>` without function info, and `main`,
+  `global` or `static`. Its counts are, as `verified_insns`, those of every path
   walked; where Linux prunes a path, its counts are smaller.
   `BPF_PROG_TEST_RUN` runs socket filters as
   master does, which the test machines' Linux 7.0 does otherwise in three
@@ -1457,8 +1461,8 @@ still follow 7.0 and are moving to master
   rest), tokens, iterators and statistics are `ENOSYS`, as each command
   Linux has that is not here; a number Linux has no command for is
   `EINVAL`, as there. A BTF can be loaded, asked about and found by its ID,
-  but neither a program nor a map takes one yet (`EINVAL`): func and line
-  info are being added. There is no BTF of the kernel's own, so the IDs of
+  and a program takes one for its functions, but a map takes none yet
+  (`EINVAL`): that and line info are being added. There is no BTF of the kernel's own, so the IDs of
   BTFs start at 1 with the first one loaded, where Linux has its own and
   its modules' first. A log level that there is not is `EINVAL` before a
   token or a missing `CAP_BPF` is looked at, as in master; the test

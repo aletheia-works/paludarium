@@ -151,7 +151,13 @@ fn until_nul(text: &[u8]) -> &[u8] {
 /// A BTF that was taken.
 struct Types {
     data: Vec<u8>,
+    /// Where in it each type begins, by its ID, and the strings.
+    at: Vec<u32>,
+    strings: usize,
 }
+
+/// `BTF_FUNC_GLOBAL`, a function's linkage.
+const GLOBAL: u32 = 1;
 
 const CAP_BPF: u64 = 1 << 39;
 const CAP_SYS_ADMIN: u64 = 1 << 21;
@@ -235,6 +241,34 @@ pub(crate) fn fd_by_id(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     }
     let btf = c.processes.bpf_btfs.find(half(attr, 0));
     new_fd(c, btf.ok_or(Errno::ENOENT)?)
+}
+
+/// The BTF a descriptor holds: `EBADF` for none, `EINVAL` for another file.
+pub(crate) fn given(c: &Context<'_>, fd: u32) -> Result<Arc<Btf>, Errno> {
+    let file = c.files.descriptor(u64::from(fd))?.file;
+    of_file(&file).map(Arc::clone).ok_or(Errno::EINVAL)
+}
+
+/// A function's type in a BTF.
+pub(crate) struct Function<'a> {
+    pub(crate) name: &'a [u8],
+    pub(crate) global: bool,
+}
+
+impl Btf {
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The function that type `id` is, if it is one.
+    pub(crate) fn function(&self, id: u32) -> Option<Function<'_>> {
+        let Types { data, at, strings } = &self.types;
+        let t = type_at(data, at, id).filter(|t| t.kind == Kind::Func)?;
+        Some(Function {
+            name: until_nul(&data[strings + t.name as usize..]),
+            global: t.count() == GLOBAL,
+        })
+    }
 }
 
 fn new_fd(c: &mut Context<'_>, btf: Arc<Btf>) -> Result<u64, Errno> {

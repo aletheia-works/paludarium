@@ -7170,8 +7170,20 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   だけの中身と、全体の大きさ、ID、空の名前を返します。`BPF_BTF_GET_NEXT_ID` と `BPF_BTF_GET_FD_BY_ID` は
   `CAP_SYS_ADMIN` に、ID で BTF を見つけさせます。BTF から作られるものはケース
   bpf-btf-object が Linux と、確かめる内容は `latest` のケース bpf-btf-types、bpf-btf-header、
-  bpf-btf-random が Linux 7.4 と比べます。[そのあと master で変わった所](./limitations)は除きます。BTF を使う側は
-  [実装中](./limitations)です。
+  bpf-btf-random が Linux 7.4 と比べます。[そのあと master で変わった所](./limitations)は除きます。次の項のとおりプログラムは BTF を
+  使えます。マップの型は[実装中](./limitations)です。
+
+- `BPF_PROG_LOAD` は、プログラムの BTF（`prog_btf_fd`）と関数の型（`func_info`）を Linux master と同じく
+  受け取ります。ディスクリプタを見るのは、関数、行、再配置のどれかのレコードがあるときだけです（なければ
+  `EBADF`、BTF でなければ `EINVAL`）。レコードは 8 から 252 バイトの 4 の倍数で（"invalid func info rec size
+  %u"）、先頭の 8 バイトより後ろは 0 です（`E2BIG`、"nonzero tailing record in func info"）。最初のレコードは
+  命令 0 に、続くレコードは前のものより後ろにあり、どれも `BTF_KIND_FUNC` を指します（"invalid type id %d in
+  func info"）。次に、レコードの場所は呼び出し先と同じく関数の始まりになり、レコードはすべての関数に一つずつ
+  要ります（"number of funcs in func_info doesn't match number of subprogs"）。ログには関数の名前が出ます。
+  `BPF_OBJ_GET_INFO_BY_FD` は BTF の ID と、書き換えたあとの関数の場所でのレコードを返します。`CAP_BPF` が
+  なければレコードは 0 個です。BTF はプログラムがある間なくなりません。ケース bpf-prog-btf-information と、
+  `latest` のケース bpf-prog-btf-attributes、bpf-prog-btf-functions、bpf-prog-btf-random で Linux と比べます。
+  関数の型が言う引数と戻り値は、[実装中のもの](./limitations)にだけ関わります。
 
 - `bpf` は、Linux の `kernel/bpf/syscall.c`、`arraymap.c`、`hashtab.c`、`bpf_lru_list.c`、
   `lpm_trie.c`、`queue_stack_maps.c`、`bloom_filter.c` と同じくマップを持ちます。どのコマンドも、まず union のサイズ（1 ページより大きいか、Linux master の 168

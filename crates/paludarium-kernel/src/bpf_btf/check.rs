@@ -284,8 +284,8 @@ pub(super) enum State {
 
 /// Checks `data` as `BPF_BTF_LOAD` does.
 pub(super) fn check(data: Vec<u8>, report: &mut Report<'_>) -> Result<super::Types, Errno> {
-    let [section, strings] = sections(&data, report)?;
-    let strings = &data[strings];
+    let [section, words] = sections(&data, report)?;
+    let strings = &data[words.clone()];
     let bits = |bytes: &[u8]| {
         bytes.iter().rev().fold(0, |bits, &b| {
             bits << 1 | u64::from(!matches!(b, 32..=126 | 160..))
@@ -306,7 +306,11 @@ pub(super) fn check(data: Vec<u8>, report: &mut Report<'_>) -> Result<super::Typ
     types.ends = (0..types.at.len() as u32).collect();
     types.arrays = vec![0; types.at.len()];
     types.together(report)?;
-    Ok(super::Types { data })
+    Ok(super::Types {
+        at: types.at,
+        strings: words.start,
+        data,
+    })
 }
 
 impl<'a> Checked<'a> {

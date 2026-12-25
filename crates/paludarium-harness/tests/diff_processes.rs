@@ -687,6 +687,17 @@ mod linux {
         bpf_prog_atomic => ("bpf-prog-atomic", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_attach => ("bpf-prog-attach", "bpf-prog", root),
+        // It needs CAP_BPF. Master alone tells in its log what each function
+        // took and its name.
+        bpf_prog_btf_attributes => ("bpf-prog-btf-attributes", "bpf-prog-btf", root, latest),
+        // It needs CAP_BPF. Master alone tells in its log what each function
+        // took and its name.
+        bpf_prog_btf_functions => ("bpf-prog-btf-functions", "bpf-prog-btf", root, latest),
+        // It needs CAP_BPF.
+        bpf_prog_btf_information => ("bpf-prog-btf-information", "bpf-prog-btf", root),
+        // It needs CAP_BPF. Master alone tells in its log what each function
+        // took and its name.
+        bpf_prog_btf_random => ("bpf-prog-btf-random", "bpf-prog-btf", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_calls => ("bpf-prog-calls", "bpf-prog", root),
         // Its maps need CAP_BPF.

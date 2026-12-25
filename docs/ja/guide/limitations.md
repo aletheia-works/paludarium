@@ -930,10 +930,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   %d"）で断ります。Linux は特権のある読み込み手からの有限のループを受け入れます（有限のループは実装中です）。断るのは形のほかの
   検査が通ってからです。Linux はループの先でもそれらを確かめるためです。コールバックのように
   `BPF_LD_IMM64` が指す関数は、BTF のないプログラムでの master と同じく、経路がそこを通れば
-  断ります（"missing btf func_info"、`EINVAL`）。通らなければ、経路をたどる前とあとの検査は呼び出しと
+  断ります（"missing btf func_info"、`EINVAL`）。関数の情報があるプログラムでは "not verified yet" です。通らなければ、経路をたどる前とあとの検査は呼び出しと
   同じようにその関数もたどります。それを含む循環と、先に決まる跳躍が飛ばす呼び出しを含む循環は、たどったあとに
   断ります。`latest` のケース
-  bpf-prog-references で確かめます。コールバックに要るプログラムの BTF（`prog_btf_fd`）は実装中です。呼び出しと
+  bpf-prog-references で確かめます。コールバックは実装中です。呼び出しと
   スタックは、テストのマシンの 7.0 と違うところでは master に従うので、ユニットテストだけが
   確かめます。再帰呼び出しは経路をたどる前に断り（"recursive call from () to ()"、`EINVAL`。7.0
   はたどる経路が 9 フレームの深さになったところで `E2BIG`）、呼び出しの深さは 16 フレームまで
@@ -1048,9 +1048,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   いくつも誤りのあるプログラムでは、別のエラーを先に出すことがあります。規則は特権のある
   読み込み手のものだけです（ポインタを漏らしてよく、書く前のスタックを読んでよく、Spectre への
   対策をしません）。そのため
-  `CAP_PERFMON` のない読み込み手は、型がわかったところで `EPERM` になります。関数と行の
-  情報、CO-RE の再配置、署名は断り、`fd_array` に置けるのはマップだけです。プログラムの BTF は
-  実装中です。`fd_array` は、テスト機の 7.0 と違うところで master に従います。
+  `CAP_PERFMON` のない読み込み手は、型がわかったところで `EPERM` になります。行の
+  情報、CO-RE の再配置、署名は断り、`fd_array` に置けるのはマップだけです。関数の情報（`func_info`）がある
+  プログラムでは、メインプログラム以外のグローバルな関数と、Linux が関数の型を見て受け入れる、関数の中の
+  `BPF_LD_ABS`、`BPF_LD_IND`、`bpf_tail_call` は "not verified yet"（`EINVAL`）です。これらは実装中です。`fd_array` は、テスト機の 7.0 と違うところで master に従います。
   添字は符号なしで読みます（7.0 は負の添字で配列の手前を読みます）。`fd_array_cnt` があるとき、
   配列のない数は `EINVAL`（"fd_array_cnt %u without fd_array is invalid"、7.0 では
   `EFAULT`）、4096 を超える数は `E2BIG`（"fd_array has too many entries (%u, max %u)"。7.0 は
@@ -1133,8 +1134,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   master と同じく書きます。テストのマシンの 7.0 は書かないので、native の比較からは外し、
   `latest` のケース bpf-prog-statistics で master と比べます。"stack depth max %d" の前には
   関数ごとの深さがなく、そのあとに関数ごとの行（"subprog %d (%s) %s insns_self %d insns_total %d
-  stack %d"、c2e6c7de8830 と 14c950ac2be8）が続きます。まだどのプログラムも BTF を持たないので名前は `<unknown>`、種類は
-  `main` か `static` です。数は `verified_insns` と同じく歩いたすべての経路のもので、Linux が
+  stack %d"、c2e6c7de8830 と 14c950ac2be8）が続きます。名前は関数の情報がなければ `<unknown>`、種類は
+  `main`、`global`、`static` のどれかです。数は `verified_insns` と同じく歩いたすべての経路のもので、Linux が
   経路を刈り込むところでは Linux の数のほうが小さくなります。`BPF_PROG_TEST_RUN` は master と同じくソケットフィルターを走らせます。テスト機の
   Linux 7.0 は 3 つの点で違います。ヘッダーに満たない IPv4 と IPv6 のパケットを受け付け、
   長さのあとが `0xffff` で始まるパケットのプロトコルを `ETH_P_802_3`（IPX）とし、
@@ -1142,8 +1143,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   確かめます。ほかのプログラムのコマンド（`BPF_PROG_QUERY` など）、
   link、アタッチ、link の ID（`BPF_LINK_GET_FD_BY_ID` など）、トークン、イテレータ、統計は、
   Linux にあってここにないコマンドとして `ENOSYS` です。Linux にコマンドのない番号は、Linux と
-  同じく `EINVAL` です。BTF は読み込み、情報の取得、ID での検索ができますが、プログラムもマップもまだ
-  受け取りません（`EINVAL`）。関数と行の情報は実装中です。カーネル自身の BTF はないので、BTF の ID は
+  同じく `EINVAL` です。BTF は読み込み、情報の取得、ID での検索ができますが、プログラムは関数の情報に
+  使えますが、マップはまだ受け取りません（`EINVAL`）。マップの型と行の情報は実装中です。カーネル自身の BTF はないので、BTF の ID は
   最初に読み込んだものの 1 から始まります。Linux では、カーネルとそのモジュールのものが先にあります。
   ないログの段階は、master と同じく、トークンや `CAP_BPF` がないことより先に `EINVAL` で断ります。
   テストのマシンの 7.0 は、それらを先に見ます（`EBADF`、`EPERM`）。BTF の検査は次の四つで、7.4 より

@@ -8561,8 +8561,27 @@ kernel.
   case bpf-btf-object compares what is made of a BTF with Linux, and the
   `latest` cases bpf-btf-types, bpf-btf-header and bpf-btf-random compare
   the checks with Linux 7.4, but for what master has
-  [changed since](./limitations). What uses a BTF is
-  [being added](./limitations).
+  [changed since](./limitations). A program can use one, as the next entry
+  says; maps with types are [being added](./limitations).
+
+- `BPF_PROG_LOAD` takes a program's BTF (`prog_btf_fd`) and the types of its
+  functions (`func_info`), as Linux master does. The descriptor is looked at
+  only when there is a function's, a line's or a relocation's record
+  (`EBADF` for none, `EINVAL` for one that is no BTF). A record has 8 to 252
+  bytes, a multiple of 4 ("invalid func info rec size %u"), and what is past
+  the first 8 is 0 (`E2BIG`, "nonzero tailing record in func info"). The
+  first record is at instruction 0 and each further one after the last, and
+  each names a `BTF_KIND_FUNC` ("invalid type id %d in func info"). Then
+  each record's place starts a function, as a call's target does, and there
+  must be one for every function ("number of funcs in func_info doesn't
+  match number of subprogs"). The log has the functions' names. What
+  `BPF_OBJ_GET_INFO_BY_FD` gives has the BTF's ID and the records, at the
+  places the functions have once the program is rewritten; without
+  `CAP_BPF` there are 0 of them. The program keeps its BTF. The case
+  bpf-prog-btf-information and the `latest` cases bpf-prog-btf-attributes,
+  bpf-prog-btf-functions and bpf-prog-btf-random compare these with Linux.
+  What a function's type says it takes and gives matters only to
+  [what is being added](./limitations).
 
 - `bpf` has maps, as Linux's `kernel/bpf/syscall.c`, `arraymap.c`,
   `hashtab.c`, `bpf_lru_list.c`, `lpm_trie.c`, `queue_stack_maps.c` and
@@ -9096,7 +9115,7 @@ kernel.
 
 - A `BPF_CALL` with `BPF_PSEUDO_CALL` calls a function of the program,
   `imm` instructions after the call, as Linux checks a call of a static
-  function, the only kind without BTF. Each target starts a function
+  function; a program without BTF has no other kind. Each target starts a function
   ("call to invalid destination" outside the program, `EINVAL`; "too many
   subprograms" past 256, `E2BIG`). A function's jumps stay in it ("jump
   out of range from insn %d to %d"), its last instruction is an exit or a

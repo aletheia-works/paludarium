@@ -49,7 +49,15 @@ pub(super) struct Facts<'a> {
 }
 
 /// `prog->len` after the rewrites.
+#[cfg(test)]
 pub(super) fn len(f: &Facts<'_>) -> Checked<usize> {
+    after(f, &[]).map(|(len, _)| len)
+}
+
+/// The program's length after the rewrites, and where in it each of the
+/// functions is that begin at `starts`, but for those no path came to,
+/// which are gone.
+pub(super) fn after(f: &Facts<'_>, starts: &[usize]) -> Checked<(usize, Vec<usize>)> {
     let n = f.insns.len();
     // Where each instruction is once those no path reached are gone.
     let mut seen_before = vec![0; n + 1];
@@ -83,7 +91,13 @@ pub(super) fn len(f: &Facts<'_>) -> Checked<usize> {
     if len > i16::MAX as usize {
         check_ranges(f, &kept, &patches)?;
     }
-    Ok(len)
+    let place = |&start: &usize| {
+        let at = kept.partition_point(|&i| i < start);
+        let before = patches.iter().filter(|&&(patched, ..)| patched < at);
+        at + before.map(|&(_, cnt, _)| cnt - 1).sum::<usize>()
+    };
+    let kept_starts = starts.iter().filter(|&&start| f.seen[start]);
+    Ok((len, kept_starts.map(place).collect()))
 }
 
 /// `insn_is_cond_jump`.

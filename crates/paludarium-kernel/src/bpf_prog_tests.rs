@@ -14,6 +14,7 @@ use super::*;
 use paludarium_mmu::{MappingKind, Prot};
 use paludarium_types::{GuestAddr, PAGE_SIZE};
 
+mod functions;
 mod infos;
 mod test_runs;
 

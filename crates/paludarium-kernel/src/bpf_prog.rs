@@ -21,9 +21,9 @@
 //!   lets one with `CAP_BPF` alone, or anyone when
 //!   `kernel.unprivileged_bpf_disabled` is 0, load a socket filter, and
 //!   checks it more strictly);
-//! - a BTF (`prog_btf_fd` with func or line info, or CO-RE relocations)
-//!   and a signature are refused: no program takes a BTF yet, and the
-//!   emulator has no keys, so an `fd_array` holds maps alone;
+//! - of what a program's BTF is for, only its functions are taken
+//!   ([`functions`]), not its lines, and CO-RE relocations and a signature
+//!   are refused: the emulator has no keys. An `fd_array` holds maps alone;
 //! - what the verifier does not check yet ([`crate::bpf_verifier`]).
 //!
 //! The log gets the line of the check that refuses a program and the
@@ -39,6 +39,8 @@ use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr, PAGE_SIZE};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+mod functions;
 
 const E2BIG: Errno = Errno(7);
 const CAP_NET_ADMIN: u64 = 1 << 12;
@@ -233,8 +235,14 @@ fn gpl_compatible(license: &[u8]) -> bool {
 /// may not do, then the program and its license as they are read, then what
 /// the emulator has no programs for. What the verifier says goes to `log`,
 /// which the caller has found to make sense before anything here is looked
-/// at, as in master.
-pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, Errno> {
+/// at, as in master. `func_info_rec_size` is at `record_size_at` in the
+/// loader's own attributes.
+pub(crate) fn load(
+    c: &mut Context<'_>,
+    attr: &[u8],
+    record_size_at: Option<u64>,
+    log: &Log,
+) -> Result<u64, Errno> {
     let kind = half(attr, 0);
     let insn_cnt = half(attr, 4);
     let prog_flags = half(attr, 44);
@@ -258,13 +266,21 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, E
         rnd_hi32: prog_flags & flag::TEST_RND_HI32 != 0,
         explain: log.wants_explanations(),
     };
-    let (verified, maps) = verify(c, attr, log, &insns, options)?;
+    let mut btf = None;
+    let (verified, maps) = verify(c, attr, record_size_at, log, &insns, options, &mut btf)?;
     // bpf_check_tail_call: a program array it names takes it as its owner,
     // or one like its owner (`EINVAL`).
     let attach = half(attr, 68);
     if !maps.iter().all(|map| map.admit(kind, attach)) {
         return Err(Errno::EINVAL);
     }
+    let places = std::iter::zip(&verified.starts, &verified.functions);
+    let typed = btf.map(|btf| functions::Typed {
+        btf,
+        records: places
+            .filter_map(|(&at, f)| Some([at as u32, f.declared.as_ref()?.type_id]))
+            .collect(),
+    });
     let program = c.processes.bpf_progs.publish(|id| Program {
         id,
         kind,
@@ -288,6 +304,7 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, E
         maps,
         bound: Mutex::new(Vec::new()),
         loads: verified.loads,
+        typed,
         ids: Arc::clone(&c.processes.bpf_progs),
     })?;
     new_fd(c, program)
@@ -410,9 +427,11 @@ impl bpf_verifier::Maps for ProgramMaps<'_, '_> {
 fn verify(
     c: &Context<'_>,
     attr: &[u8],
+    record_size_at: Option<u64>,
     log: &Log,
     insns: &[Insn],
     options: Options,
+    btf: &mut Option<Arc<crate::bpf_btf::Btf>>,
 ) -> Result<(bpf_verifier::Verified, Vec<Arc<crate::bpf::Map>>), Errno> {
     let mut lines: Vec<String> = Vec::new();
     // The trace is there before the reason a path is refused for.
@@ -435,7 +454,13 @@ fn verify(
         })
     } else {
         let sink = log.wants_trace().then_some(&mut writer as &mut dyn Sink);
-        bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr), sink)
+        bpf_verifier::check_after(
+            insns,
+            options,
+            &mut maps,
+            || late(c, attr, record_size_at, btf),
+            sink,
+        )
     };
     let result = result.inspect_err(|rejection| {
         // Master's explanation, which begins and ends with an empty line
@@ -470,13 +495,17 @@ fn verify(
         // The most a chain of calls takes (`max_stack_depth`), and a line
         // for each function, as master writes them (c2e6c7de8830); the
         // test machines' 7.0 has each function's stack on this line, before
-        // the most. A function's name comes from its program's BTF, which
-        // none has yet, and with no BTF none is global.
+        // the most. A function's name comes from its program's BTF.
         lines.push(format!("stack depth max {max}"));
         for (i, f) in functions.iter().enumerate() {
-            let kind = if i == 0 { "main" } else { "static" };
+            let kind = match &f.declared {
+                _ if i == 0 => "main",
+                Some(f) if f.global => "global",
+                _ => "static",
+            };
+            let name = f.declared.as_ref().map_or("<unknown>", |f| &f.name);
             lines.push(format!(
-                "subprog {i} (<unknown>) {kind} insns_self {} insns_total {} stack {}",
+                "subprog {i} ({name}) {kind} insns_self {} insns_total {} stack {}",
                 f.own, f.total, f.stack
             ));
         }
@@ -500,7 +529,10 @@ fn verify(
             }
         }
     }
-    writer.write(&text);
+    // Each character is a byte: a name in a BTF may have any that can be
+    // printed in Latin-1, and all else here is ASCII.
+    let bytes: Vec<u8> = text.chars().map(|c| c as u8).collect();
+    writer.write_bytes(&bytes);
     let verified = writer.leave(result.map_err(|r| r.errno))?;
     let used = verified
         .maps
@@ -515,26 +547,20 @@ fn verify(
     Ok((verified, used))
 }
 
-/// The checks `bpf_check` makes after `process_fd_array` and before the
-/// instructions: the signature (master's place) and BTF. No program takes a
-/// BTF yet, and the emulator has no keys.
-fn late(c: &Context<'_>, attr: &[u8]) -> Result<(), (Errno, String)> {
-    let refuse = |errno: Errno, line: &str| Err((errno, line.to_owned()));
-    let signature = word(attr, 152);
-    let prog_btf_fd = half(attr, 72);
-    let func_info_cnt = half(attr, 88);
-    let line_info_cnt = half(attr, 104);
-    let core_relo_cnt = half(attr, 116);
-    if signature != 0 {
-        return refuse(
-            Errno::EINVAL,
-            "paludarium: signed programs are not verified yet",
-        );
+/// What `bpf_check` looks at after `process_fd_array` and before the
+/// instructions: the signature (master's place), which there are no keys
+/// for here, and the BTF with what is said with it.
+fn late(
+    c: &Context<'_>,
+    attr: &[u8],
+    record_size_at: Option<u64>,
+    btf: &mut Option<Arc<crate::bpf_btf::Btf>>,
+) -> Result<bpf_verifier::Late, (Errno, String)> {
+    if word(attr, 152) != 0 {
+        let line = "paludarium: signed programs are not verified yet";
+        return Err((Errno::EINVAL, line.to_owned()));
     }
-    if func_info_cnt != 0 || line_info_cnt != 0 || core_relo_cnt != 0 {
-        return refuse(crate::bpf::not_an_object(c, prog_btf_fd), "");
-    }
-    Ok(())
+    functions::read(c, attr, record_size_at, btf)
 }
 
 /// A program's tag: the first 8 bytes of its [`digest`].
@@ -612,6 +638,8 @@ pub(crate) struct Program {
     /// Each `BPF_LD_IMM64` of a map, as the verifier resolved it: the map's
     /// index in `maps`, and the offset of a `BPF_PSEUDO_MAP_VALUE`.
     loads: BTreeMap<usize, (u8, Option<u32>)>,
+    /// Its BTF, which is there while the program is.
+    typed: Option<functions::Typed>,
     ids: Arc<Ids<Program>>,
 }
 
@@ -931,7 +959,7 @@ pub(crate) fn of_file(file: &Arc<dyn FileHandle>) -> Option<Arc<Program>> {
 }
 
 /// The fields of `struct bpf_prog_info` that are told or asked with; the
-/// rest (`netns_dev`, `btf_id`, ...) stay the caller's.
+/// rest (`netns_dev`, `line_info`, ...) stay the caller's.
 mod field {
     use crate::bpf_info::Field;
     pub(super) const TYPE: Field = 0..4;
@@ -951,7 +979,9 @@ mod field {
     pub(super) const FUNC_LEN_COUNT: Field = 108..112;
     pub(super) const KSYMS: Field = 112..120;
     pub(super) const FUNC_LENS: Field = 120..128;
+    pub(super) const BTF_ID: Field = 128..132;
     pub(super) const FUNC_INFO_SIZE: Field = 132..136;
+    pub(super) const FUNC_INFO: Field = 136..144;
     pub(super) const FUNC_INFO_COUNT: Field = 144..148;
     pub(super) const LINE_INFO_COUNT: Field = 148..152;
     pub(super) const JITED_LINE_COUNT: Field = 168..172;
@@ -989,6 +1019,8 @@ mod field {
 ///   records asked for.
 /// - The one function's tag goes to `prog_tags`, if any is asked for, and
 ///   the caller has `CAP_BPF`.
+/// - As many of the functions' records as are asked for go to `func_info`,
+///   for the same callers.
 ///
 /// Of what can be dumped, a caller without `CAP_BPF` is told there is
 /// nothing. Another is told of one function that was not compiled: one
@@ -1022,6 +1054,14 @@ pub(crate) fn info(
     if dumps && asked.number(&field::TAG_COUNT) != 0 {
         crate::bpf::copy_partly(c, asked.address(&field::TAGS), &program.tag)?;
     }
+    let records = program.typed.as_ref().filter(|_| dumps);
+    let records = records.map_or(Vec::new(), functions::Typed::bytes);
+    let wanted = 8 * asked.number(&field::FUNC_INFO_COUNT) as usize;
+    crate::bpf::copy_partly(
+        c,
+        asked.address(&field::FUNC_INFO),
+        &records[..wanted.min(records.len())],
+    )?;
 
     let flags = asked.number(&field::GPL) & !1 | u32::from(program.gpl);
     let arrays = [
@@ -1049,6 +1089,10 @@ pub(crate) fn info(
     told.zero(field::STATISTICS);
     for (count, size, linux) in field::RECORDS {
         told.numbers([(count, 0), (size, linux)]);
+    }
+    told.numbers([(field::FUNC_INFO_COUNT, (records.len() / 8) as u32)]);
+    if let Some(typed) = &program.typed {
+        told.numbers([(field::BTF_ID, typed.btf.id())]);
     }
     hidden
         .into_iter()

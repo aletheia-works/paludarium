@@ -2908,7 +2908,9 @@ impl Walk {
                         state.history = history;
                     }
                     if state.frame() > frame {
-                        state.history.push(at, Event::Entered);
+                        state
+                            .history
+                            .called(at, &before, Forgotten(forgotten[next]));
                     } else if state.frame() < frame {
                         state.history.push(at, Event::Returned(state.regs[0]));
                     }

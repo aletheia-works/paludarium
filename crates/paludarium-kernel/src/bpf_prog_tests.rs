@@ -7277,6 +7277,15 @@ fn a_path_past_the_kept_events_says_how_many_it_left_out() {
              capacity"
         )
     );
+    // Nor does the call count the R0 that the function's exit reads.
+    let mut read = |adds: usize| -> Option<String> {
+        let mut p = vec![mov(0, 0), i(0x85, 0, 1, 0, adds as i32 + 3), mov(1, 0)];
+        p.extend(std::iter::repeat_n(add(1, 1), adds));
+        p.extend([ldx_w(0, 1, 0), exit(), exit()]);
+        left_out(&causal(&p))
+    };
+    assert_eq!(read(441_502), None);
+    assert!(read(441_503).is_some_and(|line| line.starts_with("1 older")));
 }
 
 /// Master lists a conditional jump whose way the walk knows by the way the
@@ -12024,40 +12033,43 @@ fn a_pinned_program_stays_with_its_maps_until_its_last_name_goes() {
     assert_eq!(by_id(&mut e, MAP_GET_FD_BY_ID, map_id), -2);
 }
 
+/// What the causal path of a refused program names, by its marks.
+fn causes_of(e: &mut Env, insns: &[Insn]) -> Vec<String> {
+    e.put(LOG, &[0; LOG_SIZE as usize]);
+    assert_eq!(
+        e.load_with(insns, &ProgAttr::logged(insns.len() as u32)),
+        -13
+    );
+    let text = e.get(LOG, LOG_SIZE as usize);
+    let end = text.iter().position(|&b| b == 0).unwrap();
+    let text = String::from_utf8(text[..end].to_vec()).unwrap();
+    let causes = &text[text.find("Causal path:").unwrap()..text.find("Suggestion:").unwrap()];
+    // A mark and the lines it goes on in, which are indented more.
+    let mut marks: Vec<String> = Vec::new();
+    let mut on = false;
+    for line in causes.lines().map(str::trim_start) {
+        if let Some(mark) = line.strip_prefix("| ^-- ") {
+            marks.push(mark.to_owned());
+            on = true;
+        } else if let Some(more) = line.strip_prefix("|     ").filter(|_| on) {
+            let mark = marks.last_mut().unwrap();
+            mark.push(' ');
+            mark.push_str(more.trim_start());
+        } else {
+            on = false;
+        }
+    }
+    marks
+}
+
 /// Master names as the value before a write the one the register held, or
 /// an uninitialized value where it had forgotten it. A function's walk back
-/// ends where it began, and a caller's goes on over the call. Texts from
+/// ends in it if anything happened to the register there, and a caller's goes on over the call. Texts from
 /// master's output.
 #[test]
 fn a_value_before_a_write_is_the_one_master_has_not_forgotten() {
     let mut e = Env::new();
-    let mut marks = |insns: &[Insn]| -> Vec<String> {
-        e.put(LOG, &[0; LOG_SIZE as usize]);
-        assert_eq!(
-            e.load_with(insns, &ProgAttr::logged(insns.len() as u32)),
-            -13
-        );
-        let text = e.get(LOG, LOG_SIZE as usize);
-        let end = text.iter().position(|&b| b == 0).unwrap();
-        let text = String::from_utf8(text[..end].to_vec()).unwrap();
-        let causes = &text[text.find("Causal path:").unwrap()..text.find("Suggestion:").unwrap()];
-        // A mark and the lines it goes on in, which are indented more.
-        let mut marks: Vec<String> = Vec::new();
-        let mut on = false;
-        for line in causes.lines().map(str::trim_start) {
-            if let Some(mark) = line.strip_prefix("| ^-- ") {
-                marks.push(mark.to_owned());
-                on = true;
-            } else if let Some(more) = line.strip_prefix("|     ").filter(|_| on) {
-                let mark = marks.last_mut().unwrap();
-                mark.push(' ');
-                mark.push_str(more.trim_start());
-            } else {
-                on = false;
-            }
-        }
-        marks
-    };
+    let mut marks = |insns: &[Insn]| causes_of(&mut e, insns);
     let f = |off: i32| i(0x85, 0, 1, 0, off);
     let read = |reg: u8| ldx_w(0, reg, 0);
     let update = |reg: u8, old: &str, new: i64| {
@@ -13056,4 +13068,85 @@ fn an_and_of_minus_one_or_zero_goes_two_ways() {
     for insns in taken {
         assert!(e.load_with(&insns, &ProgAttr::logged(insns.len() as u32)) >= 0);
     }
+}
+
+/// The causal path begins at the first event of the register in the function
+/// whose it is. Without one it has the branches of the callers, and nothing
+/// else of theirs. A call takes the registers that the function reads. Rows
+/// from Linux 7.4's answers to the guest bpf-prog-btf.
+#[test]
+fn a_causal_path_begins_at_the_registers_first_event() {
+    let mut e = Env::new();
+    let f = |off: i32| i(0x85, 0, 1, 0, off);
+    let read = |reg: u8| ldx_w(3, reg, 0);
+    // A branch, the register set, and a call of what is given.
+    let mut called = |reg: u8, set: bool, function: &[Insn]| {
+        let mut p = vec![ldx_w(7, 1, 0), jeq(7, 0, 1), mov(9, 0)];
+        p.extend(set.then_some(mov(reg, 5)));
+        p.extend([f(2), mov(0, 0), exit()]);
+        p.extend_from_slice(function);
+        p.extend([mov(0, 0), exit()]);
+        causes_of(&mut e, &p)
+    };
+    let branch = "branch: took the false branch of this conditional, goto not followed";
+    let taken = |reg| {
+        format!(
+            "invalidated: R{reg}: call invalidated this caller-saved register; previous value was \
+             integer scalar value 5"
+        )
+    };
+    let to = |reg, old: &str, new| {
+        format!("update: R{reg} changed from {old} to integer scalar value {new}")
+    };
+    let five = "integer scalar value 5";
+    let own = [ldx_w(8, 10, -8), jeq(8, 0, 1), mov(9, 0)];
+    let after = |rest: &[Insn]| [&own[..], rest].concat();
+    for (reg, set) in [(0, false), (0, true), (2, false), (6, false), (6, true)] {
+        assert_eq!(called(reg, set, &[read(reg)]), [branch], "R{reg}");
+        assert_eq!(called(reg, set, &after(&[read(reg)])), [branch, branch]);
+    }
+    for reg in [1, 2] {
+        let [mut one, copy] = [add(reg, 1), mov_reg(8, reg)].map(|insn| vec![insn]);
+        assert_eq!(called(reg, true, &[read(reg)]), [branch]);
+        assert_eq!(called(reg, true, &after(&[read(reg)])), [branch, branch]);
+        one.push(read(reg));
+        let first = to(reg, five, 6);
+        assert_eq!(called(reg, true, &one), [first.as_str()]);
+        assert_eq!(called(reg, true, &after(&one)), [first.as_str()]);
+        let twice = [&own[..], &[add(reg, 1)], &own, &one].concat();
+        let second = to(reg, "integer scalar value 6", 7);
+        assert_eq!(
+            called(reg, true, &twice),
+            [first.as_str(), branch, second.as_str()]
+        );
+        let copied = [&after(&copy)[..], &[read(8)]].concat();
+        let its = to(8, "uninitialized value", 5);
+        assert_eq!(called(reg, true, &copied), [its]);
+        let gone = after(&[mov_reg(9, reg), call(7), read(reg)]);
+        assert_eq!(called(reg, true, &gone), [taken(reg)]);
+        // Nothing of it is known where only what is after a helper reads it.
+        assert_eq!(called(reg, true, &[call(7), read(reg)]), [branch]);
+    }
+    // What is left to the caller: only a function that reads one takes it.
+    let mut left = |function: &[Insn]| {
+        let mut p = vec![mov(2, 5), f(2), mov_reg(0, 2), exit()];
+        p.extend_from_slice(function);
+        p.extend([mov(0, 0), exit()]);
+        causes_of(&mut e, &p)
+    };
+    let given = to(2, "uninitialized value", 5);
+    assert_eq!(left(&[]), [given.as_str()]);
+    assert_eq!(left(&[call(7)]), [given.as_str()]);
+    assert_eq!(left(&[mov_reg(0, 2)]), [given, taken(2)]);
+    // The main program's own register begins at its first event too.
+    let moved =
+        "update: R1 changed from context pointer at offset 0 to context pointer at offset 1";
+    let own_way = |rest: &[Insn]| {
+        let mut p = vec![ldx_w(7, 1, 0), jeq(7, 0, 1), mov(9, 0)];
+        p.extend_from_slice(rest);
+        p.extend([ldx_w(3, 1, 1), mov(0, 0), exit()]);
+        p
+    };
+    assert_eq!(causes_of(&mut e, &own_way(&[add(1, 1)])), [moved]);
+    assert_eq!(causes_of(&mut e, &own_way(&[call(7)])), [branch]);
 }

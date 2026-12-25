@@ -1417,9 +1417,13 @@ still follow 7.0 and are moving to master
   conditional jump and where a jump lands. A function's return is listed as a
   change of its caller's R0, and what gave the function its result
   before it. The branches of a function called are listed too, and what
-  it did to its other registers is not; inside a function, nothing from
-  before it began is. Of a value read from the stack at a known place, what
-  happened to its slot is listed, back to what was stored there
+  it did to its other registers is not. A call takes from its caller the
+  arguments that the function reads. The list begins at the first change of
+  the register in the function whose it is, and leaves out the branches
+  before that; where nothing changed it there, it has the branches the
+  callers took before the call and nothing else of them. Of a value read
+  from the stack at a known place, what happened to its slot is listed,
+  back to what was stored there
   ("spilled: stack slot") and from there to the register it came from; so
   is a write that broke it, and a store at an offset not known that may
   have. A slot's value is forgotten as a register's is, by whether its

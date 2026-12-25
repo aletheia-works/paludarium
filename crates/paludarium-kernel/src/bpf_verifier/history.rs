@@ -38,7 +38,8 @@ pub(super) enum Event {
         new: Reg,
         from: From,
     },
-    /// A helper's call left a caller-saved register unreadable.
+    /// A helper's or a function's call left a caller-saved register
+    /// unreadable.
     Invalidated { reg: u8, old: Reg },
     /// The way a conditional jump went: to its target, or on.
     Branch { taken: bool },
@@ -174,6 +175,20 @@ impl History {
             count,
             before,
         })));
+    }
+
+    /// The function call at `at`, whose caller had `before`: the arguments
+    /// that the function reads are invalidated, and it begins. Those it
+    /// does not read, which are `unread`, master has forgotten by then, and
+    /// R0, which is no argument, always.
+    pub(super) fn called(&mut self, at: usize, before: &[Reg; REGS], unread: Forgotten) {
+        for reg in 1..=5u8 {
+            let old = before[usize::from(reg)];
+            if old != Reg::NotInit && unread.0 & 1 << reg == 0 {
+                self.push(at, Event::Invalidated { reg, old });
+            }
+        }
+        self.push(at, Event::Entered);
     }
 
     /// How many events the path has had.
@@ -321,8 +336,11 @@ impl History {
     /// what happened to `reg`, whose history goes on from a move in the
     /// register it copied, from a load in the stack slot it read, from
     /// there in the register stored, and from a function's result in its
-    /// R0, and ends at a value that did not read the one before it, where
-    /// the function whose it is began, or at the oldest event kept.
+    /// R0, and ends at a value that did not read the one before it, at
+    /// its first event in the function whose it is, or at the oldest event
+    /// kept: the branches before that are left out. Where nothing happened
+    /// to it in that function, the branches before the call are named too,
+    /// and nothing else of the callers.
     fn causes(&self, reg: u8, path: &Path) -> Vec<Cause> {
         #[derive(Clone, Copy, PartialEq)]
         enum Tracked {
@@ -333,6 +351,11 @@ impl History {
         let mut tracked = Tracked::Reg(frame, reg);
         let mut causes: Vec<Cause> = Vec::new();
         let mut ended = false;
+        // How many causes there were with the last one of what is followed,
+        // and whether the walk has left the function that began without one
+        // for its callers: there only the branches count.
+        let mut found = 0;
+        let mut outside = false;
         let lost = self.lost();
         // What is only asked for a slot: the whole path, and the writes to
         // each slot come by whose value before is forgotten.
@@ -341,6 +364,10 @@ impl History {
         for happened in self.newest_first() {
             if ended || happened.count <= lost {
                 break;
+            }
+            let branch = matches!(happened.what, Event::Branch { .. });
+            if outside && !branch {
+                continue;
             }
             let mark = match happened.what {
                 // Both its ways are one.
@@ -449,9 +476,10 @@ impl History {
                 }
                 Event::Entered => {
                     let (Tracked::Reg(of, _) | Tracked::Slot(Slot { frame: of, .. })) = tracked;
-                    if of == frame {
+                    if of == frame && found > 0 {
                         break;
                     }
+                    outside = of == frame;
                     frame -= 1;
                     continue;
                 }
@@ -461,6 +489,13 @@ impl History {
                 at: happened.at,
                 mark,
             });
+            if !branch {
+                found = causes.len();
+            }
+        }
+        if found > 0 {
+            // The branches before its first event are no cause.
+            causes.truncate(found);
         }
         causes.reverse();
         causes

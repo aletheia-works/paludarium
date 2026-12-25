@@ -2017,6 +2017,95 @@ fn a_write_that_a_file_refuses_leaves_the_memory_alone() {
     assert_eq!(results, [none, none, none, none, none, 2, none, 8]);
 }
 
+/// A send that its socket refuses leaves its memory alone, whatever the kind
+/// of socket and the call: the first page asked for is that of the last send,
+/// which has room.
+#[test]
+fn a_send_that_its_socket_refuses_leaves_the_memory_alone() {
+    let mut f = fixture();
+    let host = Arc::new(RecordingHost::new());
+    f.kernel = Kernel::new(host).with_network(crate::NetworkPolicy::new());
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    // SIGPIPE ignored.
+    f.mem.write_u64(GuestAddr(DATA + 0x4000), 1).unwrap();
+    assert_eq!(f.ret(13, &[13, DATA + 0x4000, 0, 8]), 0);
+    let ends = |f: &mut Fixture, kind: u64| {
+        assert_eq!(f.ret(53, &[1, kind | NONBLOCK, 0, ARG]), 0);
+        let both = f.mem.read_u64(GuestAddr(ARG)).unwrap();
+        (both & 0xffff_ffff, both >> 32)
+    };
+    let (again, pipe) = (errno(Errno::EAGAIN), errno(Errno::EPIPE));
+    // Not connected: TCP, UDP.
+    let mut sends = vec![
+        (f.ret(41, &[2, 1 | NONBLOCK, 0]), pipe),
+        (f.ret(41, &[2, 2 | NONBLOCK, 0]), errno(Errno(89))),
+    ];
+    for kind in [1, 2, 5] {
+        let (full, _) = ends(&mut f, kind);
+        assert!((0..100_000).any(|_| f.ret(1, &[full, DATA, 0x800]) == again));
+        let (shut, _) = ends(&mut f, kind);
+        assert_eq!(f.ret(48, &[shut, 1]), 0);
+        sends.extend([(full, again), (shut, pipe)]);
+    }
+    // The other end closed with a message unread, one of no bytes too, which
+    // resets nothing.
+    for (len, gives) in [(1, errno(Errno(104))), (0, pipe)] {
+        for _ in 0..3 {
+            let (own, peer) = ends(&mut f, 5);
+            assert_eq!(f.ret(1, &[own, DATA, len]), len);
+            assert_eq!(f.ret(3, &[peer]), 0);
+            sends.push((own, gives));
+        }
+    }
+    let resets = sends.len() - 6;
+    let (open, _) = ends(&mut f, 1);
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    let (vector, header) = (DATA + 0x4100, DATA + 0x4200);
+    f.mem.write_u64(GuestAddr(vector), AREA).unwrap();
+    f.mem.write_u64(GuestAddr(vector + 8), 4).unwrap();
+    f.mem.write_u64(GuestAddr(header + 16), vector).unwrap();
+    f.mem.write_u64(GuestAddr(header + 24), 1).unwrap();
+    // write, sendto, sendmsg; a reset is given once, so each has its own.
+    let calls = [(1, AREA, 4), (44, AREA, 4), (46, header, 0)];
+    let mut all = Vec::new();
+    for (n, &(own, gives)) in sends.iter().enumerate() {
+        for (m, &(number, at, len)) in calls.iter().enumerate() {
+            if n < resets || (n - resets) % 3 == m {
+                all.push((number, own, at, len, gives));
+            }
+        }
+    }
+    all.push((1, open, AREA + PAGE, 4, 4));
+    let first = std::sync::atomic::AtomicU64::new(0);
+    let main = |kernel: &mut Kernel, thread: &mut Thread, mem: &AddressSpace| {
+        let mut results = Vec::new();
+        for &(number, own, at, len, _) in &all {
+            thread.cpu.gpr[reg::RAX] = number;
+            let regs = [reg::RDI, reg::RSI, reg::RDX, reg::R10, reg::R8, reg::R9];
+            for (r, v) in regs.iter().zip([own, at, len, 0, 0, 0]) {
+                thread.cpu.gpr[*r] = v;
+            }
+            let reason = ExitReason::Syscall {
+                rip: GuestAddr(0x1000),
+            };
+            kernel.handle(thread, mem, reason);
+            results.push(thread.cpu.gpr[reg::RAX]);
+        }
+        results
+    };
+    let results = served_by(&mut f, fd, main, |call, mem, address| {
+        first.store(address, std::sync::atomic::Ordering::SeqCst);
+        // Both, so that a send goes on wherever the fault is.
+        for page in [AREA, AREA + PAGE] {
+            fill(call, mem, fd, page);
+        }
+    });
+    let gives: Vec<u64> = all.iter().map(|send| send.4).collect();
+    assert_eq!(results, gives);
+    assert_eq!(first.into_inner(), AREA + PAGE);
+}
+
 /// A write to the original stdout keeps its file when another thread closes the
 /// descriptor while its memory waits.
 #[test]

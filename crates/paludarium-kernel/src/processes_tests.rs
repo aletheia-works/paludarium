@@ -7713,6 +7713,87 @@ mod socket_credentials {
         let ids = [0, 4, 8].map(|i| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap()));
         (n, ids)
     }
+    /// What a send that waits for room gives as something other than room
+    /// ends its wait.
+    #[test]
+    fn a_send_that_waits_for_room_hears_of_a_close_a_shutdown_and_a_signal() {
+        const NONBLOCK: u64 = 0o4000;
+        let e = |number| Errno(number).to_syscall_return();
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Close,
+            Shut,
+            PeerShut,
+            Signal,
+        }
+        for (kind, end, len, gives) in [
+            (1, End::Close, 4, e(104)),
+            (5, End::Close, 4, e(104)),
+            (1, End::Shut, 4, e(32)),
+            (2, End::Shut, 4, e(32)),
+            (5, End::Shut, 4, e(32)),
+            (1, End::PeerShut, 4, e(32)),
+            (5, End::PeerShut, 4, e(32)),
+            // What went before the signal, which is no error then.
+            (1, End::Signal, 1 << 20, 0),
+        ] {
+            for from in [None, Some(8)] {
+                let (mut k, mut t, m) = setup();
+                let much = syscall(&mut k, &mut t, &m, 9, [0, 1 << 20, 3, 0x22, u64::MAX, 0]);
+                let (own, peer) = pair(&mut k, &mut t, &m, kind);
+                assert_eq!(
+                    syscall(&mut k, &mut t, &m, 72, [own, 4, NONBLOCK, 0, 0, 0]),
+                    0
+                );
+                if end != End::Signal {
+                    let full = (0..10_000).find(|_| {
+                        syscall(&mut k, &mut t, &m, 1, [own, DATA, 0x800, 0, 0, 0]) == e(11)
+                    });
+                    assert!(full.is_some());
+                }
+                assert_eq!(syscall(&mut k, &mut t, &m, 72, [own, 4, 0, 0, 0, 0]), 0);
+                let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+                let child = u64::from(ct.tid);
+                assert_eq!(syscall(&mut c, &mut ct, &cm, 3, [peer, 0, 0, 0, 0, 0]), 0);
+                let waits = Arc::clone(c.inbox.blocked_flag());
+                let base = match from {
+                    Some(bad) if end != End::Signal => bad,
+                    _ => much,
+                };
+                let sender = std::thread::spawn(move || {
+                    let got = syscall(&mut c, &mut ct, &cm, 1, [own, base, len, 0, 0, 0]);
+                    (got, ct.state.pending.iter().any(|s| s.number == 13))
+                });
+                let start = std::time::Instant::now();
+                while !waits.waits() {
+                    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                    std::thread::yield_now();
+                }
+                let (number, args) = match end {
+                    End::Close => (3, [peer, 0]),
+                    End::Shut => (48, [own, 1]),
+                    End::PeerShut => (48, [peer, 0]),
+                    End::Signal => (62, [child, 10]),
+                };
+                let args = [args[0], args[1], 0, 0, 0, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, number, args), 0);
+                let start = std::time::Instant::now();
+                while !sender.is_finished() {
+                    let late = start.elapsed() > std::time::Duration::from_secs(10);
+                    assert!(!late, "{kind} {end:?} {base:#x} still waits");
+                    std::thread::yield_now();
+                }
+                // The EPIPE that ends a wait raises no SIGPIPE.
+                let (got, raised) = sender.join().unwrap();
+                assert!(!raised, "{kind} {end:?} {base:#x}");
+                if end == End::Signal {
+                    assert!((1..len).contains(&got), "{:x}", got);
+                } else {
+                    assert_eq!(got, gives, "{kind} {end:?} {base:#x}");
+                }
+            }
+        }
+    }
     #[test]
     fn root_sends_the_credentials_of_any_process_and_ids() {
         let (mut k, mut t, m) = setup();

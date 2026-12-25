@@ -208,6 +208,37 @@ fn a_send_looks_at_its_socket_before_its_memory() {
     let packet = f.ret(41, &[1, 5, 0]);
     assert_eq!(f.ret(44, &[packet, DATA, 1, 1, 0, 0]), errno(Errno(107)));
 
+    // An AIO write of no bytes, a vector's too, is as `write`'s: a datagram
+    // of its own, and EPIPE with SIGPIPE where no TCP connection is.
+    let context = DATA + 0x300;
+    f.mem.write_u64(GuestAddr(context), 0).unwrap();
+    assert_eq!(f.ret(206, &[1, context]), 0);
+    let aio = f.mem.read_u64(GuestAddr(context)).unwrap();
+    let block = context + 0x40;
+    f.mem.write_u64(GuestAddr(context + 8), block).unwrap();
+    let new = f.ret(41, &[2, 1, 0]);
+    let (own, peer) = ends(&mut f, 2);
+    for (operation, fd, gives) in [
+        (1, new, errno(Errno::EPIPE)),
+        (8, new, errno(Errno::EPIPE)),
+        (1, own, 0),
+        (8, own, 0),
+    ] {
+        f.thread.state.pending.clear();
+        let words = [0, 0, operation | fd << 32, name, 0, 0, 0, 0];
+        for (at, word) in (block..).step_by(8).zip(words) {
+            f.mem.write_u64(GuestAddr(at), word).unwrap();
+        }
+        assert_eq!(f.ret(209, &[aio, 1, context + 8]), 1);
+        assert_eq!(f.ret(208, &[aio, 1, 1, block, 0]), 1);
+        assert_eq!(f.mem.read_u64(GuestAddr(block + 16)).unwrap(), gives);
+        let raised = f.thread.state.pending.iter().any(|s| s.number == 13);
+        assert_eq!(raised, gives != 0, "{operation} {fd}");
+        if fd == own {
+            assert_eq!(f.ret(45, &[peer, DATA, 1, 0, 0, 0]), 0);
+        }
+    }
+
     // An empty writev of a stream or a UDP socket connected to none is 0.
     for (family, kind) in [(1, 1), (2, 2)] {
         let fd = f.ret(41, &[family, kind, 0]);

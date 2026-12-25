@@ -12318,6 +12318,13 @@ impl AddressSpace {
     pub fn check_read(&self, addr: GuestAddr, len: usize) -> Result<(), Fault> {
         self.check_access(addr, len, Access::Read, false)
     }
+    /// Whether a copy from the bytes would fault nowhere, without serving a
+    /// fault: `false` too for a page that a `userfaultfd` still has to fill.
+    pub fn readable_now(&self, addr: GuestAddr, len: usize) -> bool {
+        let data = self.locked();
+        data.check(&data.read_directory(), addr, len, Access::Read, false)
+            .is_ok()
+    }
     /// Checks a stack allocation's write permission without changing bytes.
     pub fn check_write(&self, addr: GuestAddr, len: usize) -> Result<(), Fault> {
         self.check_access(addr, len, Access::Write, false)

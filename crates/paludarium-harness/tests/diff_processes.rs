@@ -2000,6 +2000,10 @@ mod linux {
         sigpending_timers => ("sigpending-timers", "sigpending", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         socket_empty_fault => ("socket-empty-fault", "socket-empty-fault", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        socket_empty_ring => ("socket-empty-ring", "socket-empty-ring", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        socket_send_order => ("socket-send-order", "socket-send-order", root),
         stale_code => ("stale-code", "stale-code"),
         // Mounts tmpfs, proc, sysfs and bpf (CAP_SYS_ADMIN).
         superblock_flags => ("superblock-flags", "superblock-flags", root),

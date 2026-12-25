@@ -113,6 +113,14 @@ static int unix_reset(int type) {
     peer = -1;
     return fd;
 }
+/* The same with an empty packet. */
+static int packet_empty(void) {
+    int fd = unix_pair(SOCK_SEQPACKET);
+    if (write(fd, "", 0)) return -1;
+    close(peer);
+    peer = -1;
+    return fd;
+}
 #define UNIX(name, type) \
     static int name##_reset(void) { return unix_reset(type); } \
     static int name##_full(void) { return filled(unix_pair(type)); } \
@@ -177,7 +185,8 @@ int main(void) {
         {"dgram reset", dgram_reset}, {"dgram full", dgram_full},
         {"seqpacket new", packet_new}, {"seqpacket pair", packet_pair},
         {"seqpacket shut", packet_shut}, {"seqpacket gone", packet_gone},
-        {"seqpacket reset", packet_reset}, {"seqpacket full", packet_full},
+        {"seqpacket reset", packet_reset}, {"seqpacket empty", packet_empty},
+        {"seqpacket full", packet_full},
         {"route", route}, {"generic", generic},
     };
     static const struct { const char *name; long (*call)(int); } calls[] = {

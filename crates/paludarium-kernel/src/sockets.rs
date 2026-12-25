@@ -2421,29 +2421,34 @@ pub(crate) fn access_ok_u64(at: u64, len: u64) -> Result<(), Errno> {
         _ => Err(Errno::EFAULT),
     }
 }
-/// Before the `EFAULT` of a datagram or packet that cannot be read: its send
-/// first waits for room in the send buffer (`sock_alloc_send_pskb`), after
-/// [`SocketPairEnd::check_datagram_send`].
-pub(crate) fn before_bytes(
+/// What a send on socket `file` does before it looks at its memory, the one
+/// order for every kind: its pending error, whether it is connected and its
+/// sending has not ended, then room, which a blocking send waits for
+/// (`tcp_sendmsg_locked`, `sock_alloc_send_pskb`). A send whose memory is all
+/// there leaves these to the send itself; any other does them first, as the
+/// memory may be `EFAULT`, or take a `userfaultfd`'s time. Nothing for a file
+/// that is no such socket; a UDP socket's come with its route
+/// ([`crate::inet`]'s `datagram_sendable`), a netlink socket's before this.
+pub(crate) fn before_memory(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
-    socket: &SocketPairEnd,
     nosignal: bool,
     dontwait: bool,
 ) -> Result<(), Errno> {
-    if !socket.pair.messages() {
+    let look: &dyn Fn() -> Result<(), Errno> = if let Some(end) = socket_end(file) {
+        &|| end.check_room()
+    } else if let Some(socket) = crate::inet::of(file).filter(|socket| socket.is_stream()) {
+        &|| socket.check_stream_send()
+    } else {
         return Ok(());
-    }
-    crate::files::write_total(c, file, 0, nosignal, dontwait, |_, _| {
-        socket.check_room().map(|()| 0)
-    })
-    .map(|_| ())
+    };
+    crate::files::write_total(c, file, 0, nosignal, dontwait, |_, _| look().map(|()| 0)).map(|_| ())
 }
 /// The bytes of `memory`, in order, as a send with `flags` copies them in: up
 /// to the first page that cannot be read, and whether one could not. Only a
 /// stream sends what it copied before the fault
-/// ([`SocketPairEnd::send_copied`]); any other socket's send is EFAULT, after
-/// what comes before its bytes ([`before_bytes`]).
+/// ([`SocketPairEnd::send_copied`]); any other socket's send is EFAULT. What
+/// comes before the memory ([`before_memory`]) goes before the first fault.
 fn copied_in(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -2457,6 +2462,11 @@ fn copied_in(
         return Ok((bytes, false));
     };
     let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
+    let ready = |&(base, len): &(u64, usize)| c.mem.readable_now(GuestAddr(base), len);
+    if !segments.iter().all(ready) {
+        let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
+        before_memory(c, file, nosignal, dontwait)?;
+    }
     let mut bytes = Vec::new();
     bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
     for &(base, len) in segments {
@@ -2466,8 +2476,6 @@ fn copied_in(
             continue;
         }
         if !socket.sends_in_parts() {
-            let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
-            before_bytes(c, file, socket, nosignal, dontwait)?;
             return Err(Errno::EFAULT);
         }
         bytes.truncate(start + crate::inotify::readable(c, base, len));
@@ -2537,9 +2545,17 @@ fn send_stream(
         // what the send takes.
         let room = socket.send_buffer().saturating_sub(socket.sent.now());
         let most = (room.div_ceil(part) + 1) * part;
-        let (bytes, faulted) = readable_from(c, segments, done, (total - done).min(most))?;
+        let most = (total - done).min(most);
+        // What can be read without a wait goes first. Once the part that
+        // cannot be is next and has room, it is waited for (`userfaultfd`).
+        let ready = paludarium_mmu::faults::unresolved(|| readable_from(c, segments, done, most))?;
         #[cfg(test)]
-        STREAM_READ.set(bytes.len());
+        STREAM_READ.set(ready.0.len());
+        let sent = socket.send_copied(None, &ready.0, passed, sender, ready.1);
+        if !ready.1 || sent != Err(Errno::EFAULT) {
+            return sent;
+        }
+        let (bytes, faulted) = readable_from(c, segments, done, most)?;
         socket.send_copied(None, &bytes, passed, sender, faulted)
     })
 }
@@ -6096,11 +6112,25 @@ thread_local! {
 pub(crate) fn out_of_room(file: &Arc<dyn FileHandle>) -> bool {
     NO_ROOM.replace(false) && socket_end(file).is_some()
 }
-/// Whether a datagram or packet socket `file` still has too little room
-/// to wake a sender that found none: Linux's `unix_write_space` wakes a
-/// sender in `sock_alloc_send_pskb` only once it is writable.
+/// Whether socket `file` still has too little room to wake a sender that
+/// found none: Linux's `unix_write_space` wakes a sender in
+/// `sock_alloc_send_pskb` only once it is writable. An end to its sending or
+/// a pending error wakes it too (`sock_wait_for_wmem`).
 pub(crate) fn sleeps_for_room(file: &Arc<dyn FileHandle>) -> bool {
-    socket_end(file).is_some_and(|end| !end.writable())
+    socket_end(file).is_some_and(|end| {
+        !end.writable() && end.shutdown_mask(true) & 2 == 0 && {
+            let sides = end.lock_sides();
+            sides[end.side].error.is_none()
+        }
+    })
+}
+/// What ends a send that waited for room in `file` as it wakes, before it
+/// looks for room again (`sock_alloc_send_pskb`): the pending error, which
+/// goes with this, or `EPIPE` once its sending has ended.
+pub(crate) fn error_on_waking(file: &Arc<dyn FileHandle>) -> Option<Errno> {
+    let end = socket_end(file)?;
+    let ended = || (end.shutdown_mask(true) & 2 != 0).then_some(Errno::EPIPE);
+    end.take_error().or_else(ended)
 }
 /// `file` as a socket's end, not a pipe's.
 fn socket_end(file: &Arc<dyn FileHandle>) -> Option<&SocketPairEnd> {
@@ -6199,17 +6229,19 @@ fn collect_garbage() {
         }
     }
     let garbage = |id: &EndId| candidate(id) && !alive.contains(id);
-    let mut purged: Vec<Passed> = Vec::new();
+    // A queue goes whole, before its socket closes, which so leaves nothing
+    // unread: its peer hangs up with no `ECONNRESET`.
+    let empty = |own: &mut Side| {
+        own.bytes = VecDeque::new();
+        std::mem::take(&mut own.writes)
+    };
+    let mut purged = Vec::new();
     for pair in &pairs {
         let mut sides = pair.sides.lock().unwrap_or_else(PoisonError::into_inner);
         for (side, own) in sides.iter_mut().enumerate() {
             let id = (Arc::as_ptr(pair) as usize, side);
             if garbage(&id) {
-                purged.extend(
-                    own.writes
-                        .iter_mut()
-                        .map(|write| std::mem::take(&mut write.passed)),
-                );
+                purged.push(empty(own));
             }
         }
     }
@@ -6217,12 +6249,7 @@ fn collect_garbage() {
         if garbage(id) {
             for child in children {
                 let mut sides = child.lock_sides();
-                purged.extend(
-                    sides[child.side]
-                        .writes
-                        .iter_mut()
-                        .map(|write| std::mem::take(&mut write.passed)),
-                );
+                purged.push(empty(&mut sides[child.side]));
             }
         }
     }
@@ -6536,10 +6563,18 @@ impl SocketPairEnd {
         }
         Ok(())
     }
-    /// Whether the send buffer has room for a datagram or packet, `EAGAIN`
-    /// without, once nothing else refuses one.
+    /// Whether the send buffer has room, `EAGAIN` without, once nothing else
+    /// refuses a send ([`before_memory`]).
     fn check_room(&self) -> Result<(), Errno> {
         self.check_datagram_send(0)?;
+        if self.pair.kind == SOCK_STREAM {
+            if self.unconnected.load(Ordering::SeqCst) {
+                return Err(Errno(107));
+            }
+            if self.shutdown_mask(true) & 2 != 0 {
+                return Err(Errno::EPIPE);
+            }
+        }
         let full = self.sent.now() >= self.send_buffer();
         NO_ROOM.set(full);
         if !full {
@@ -7438,6 +7473,8 @@ mod events_tests {
         release_another();
         assert!(closes(|| gone.upgrade().is_none()));
         assert!(closes(|| a.lock_sides()[1].closed));
+        // Its queue went first: it closed with nothing unread.
+        assert!(a.lock_sides()[0].error.is_none());
         // So do two that hold each other, with a pipe end passed with them.
         let ([a, b], [c, d]) = (pair(), pair());
         let [reader, writer] = PipeEnd::pair(0, Arc::default()).unwrap();
@@ -7458,6 +7495,7 @@ mod events_tests {
         assert!(closes(
             || a.lock_sides()[1].closed && c.lock_sides()[1].closed
         ));
+        assert!(a.lock_sides()[0].error.is_none() && c.lock_sides()[0].error.is_none());
         drop(reader);
         // One a socket with a descriptor still holds stays, until that one
         // goes.

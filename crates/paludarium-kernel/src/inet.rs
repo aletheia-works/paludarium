@@ -5330,7 +5330,7 @@ impl InetSocket {
     /// What a TCP send looks at before the first of its bytes, as
     /// `tcp_sendmsg_locked`: a connection that is open, for sending too,
     /// and has room.
-    fn check_stream_send(&self) -> Result<(), Errno> {
+    pub(crate) fn check_stream_send(&self) -> Result<(), Errno> {
         self.settle();
         let mut s = self.lock();
         s.note();
@@ -10190,8 +10190,11 @@ pub(crate) fn dispatch(
             };
             let to = destination(c, socket, name.as_deref(), (len, a[3]))?;
             if socket.datagram {
-                let (bytes, fault) = datagram_bytes(c, &[(a[1], len)], len);
-                return send(c, file, socket, (&bytes, fault), a[3], to);
+                let send = |c: &mut Context<'_>, bytes: (&[u8], Option<usize>)| {
+                    send(c, file, socket, bytes, a[3], to)
+                };
+                let (bytes, fault) = datagram_sendable(c, socket, &[(a[1], len)], len, send)?;
+                return send(c, (&bytes, fault));
             }
             let take = stream_sendable(c, file, socket, &[(a[1], len)], (len, a[3]))?;
             let mut bytes = vec![0; take];
@@ -10259,7 +10262,9 @@ pub(crate) fn dispatch(
             let mut flags = a[2];
             let (bytes, fault) = match header.memory() {
                 crate::files::Memory::Guest(segments) if socket.datagram => {
-                    datagram_bytes(c, segments, len)
+                    datagram_sendable(c, socket, segments, len, |c, (bytes, fault)| {
+                        send_with(c, file, socket, (bytes, false, fault), flags, to, &control)
+                    })?
                 }
                 crate::files::Memory::Guest(segments) => {
                     let take = stream_sendable(c, file, socket, segments, (len, a[2]))?;
@@ -11225,26 +11230,11 @@ impl PageFragment {
         self.offset = Some(after);
     }
 }
-/// Before the `EFAULT` of a TCP send none of whose bytes go: it first waits
-/// for its connection and for room, and takes that connection's error, with
-/// `EPIPE`'s `SIGPIPE` unless `nosignal`.
-pub(crate) fn before_bytes(
-    c: &mut Context<'_>,
-    file: &Arc<dyn FileHandle>,
-    socket: &InetSocket,
-    nosignal: bool,
-    dontwait: bool,
-) -> Result<(), Errno> {
-    crate::files::write_total(c, file, 0, nosignal, dontwait, |_, _| {
-        socket.check_stream_send().map(|()| 0)
-    })
-    .map(|_| ())
-}
 /// How many bytes of `segments`, `len` in all, a TCP send with `flags`
 /// takes: all of them when they can all be read, else the pieces before the
-/// fault ([`InetSocket::sent_before_fault`]), and with none of those what
-/// comes before them ([`before_bytes`]), then the copy's `EFAULT`, which
-/// counts the fault as the copy takes it.
+/// fault ([`InetSocket::sent_before_fault`]), and with none of those the
+/// copy's `EFAULT`, which counts the fault as the copy takes it. What comes
+/// before the memory is done first ([`crate::sockets::before_memory`]).
 fn stream_sendable(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -11252,6 +11242,14 @@ fn stream_sendable(
     segments: &[(u64, usize)],
     (len, flags): (usize, u64),
 ) -> Result<usize, Errno> {
+    if segments
+        .iter()
+        .all(|&(base, length)| c.mem.readable_now(GuestAddr(base), length))
+    {
+        return Ok(len);
+    }
+    let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
+    crate::sockets::before_memory(c, file, nosignal, dontwait)?;
     if segments
         .iter()
         .all(|&(base, length)| c.mem.check_read(GuestAddr(base), length).is_ok())
@@ -11267,10 +11265,6 @@ fn stream_sendable(
         }
     }
     let take = socket.sent_before_fault(&c.process.fragment, readable.min(len), len);
-    if take == 0 {
-        let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
-        before_bytes(c, file, socket, nosignal, dontwait)?;
-    }
     let error = segments
         .iter()
         .find_map(|&(base, length)| c.copy_checked(base, length, false).err())
@@ -11337,6 +11331,29 @@ fn datagram_bytes(
     }
     (bytes, None)
 }
+/// [`datagram_bytes`] of a UDP send, whose `look` at its route and socket
+/// comes before its memory where that is not all there: it sends a datagram
+/// none of which can be read, `EFAULT` once nothing else refuses it. One that
+/// adds to a corked datagram has no such look, but for its length.
+fn datagram_sendable(
+    c: &mut Context<'_>,
+    socket: &InetSocket,
+    segments: &[(u64, usize)],
+    len: usize,
+    look: impl FnOnce(&mut Context<'_>, (&[u8], Option<usize>)) -> Result<u64, Errno>,
+) -> Result<(Vec<u8>, Option<usize>), Errno> {
+    let ready = paludarium_mmu::faults::unresolved(|| datagram_bytes(c, segments, len));
+    if ready.1.is_none() {
+        return Ok(ready);
+    }
+    if socket.lock().cork.is_none()
+        && let Err(error) = look(c, (&ready.0, Some(0)))
+        && error != Errno::EFAULT
+    {
+        return Err(error);
+    }
+    Ok(datagram_bytes(c, segments, len))
+}
 /// A `write` or `writev` of a UDP socket from `segments`, `len` in all
 /// ([`datagram_bytes`]): its datagram filters run as the writer.
 pub(crate) fn write_guest(
@@ -11349,17 +11366,20 @@ pub(crate) fn write_guest(
 ) -> Result<u64, Errno> {
     let socket = of(file).ok_or(ENOTSOCK)?;
     socket.landlock_send(c, None, 0)?;
-    let (bytes, fault) = datagram_bytes(c, segments, len);
     let ids = (c.process.credentials.uid, c.process.credentials.gid);
-    crate::files::write_total(c, file, bytes.len(), nosignal, dontwait, |c, done| {
-        let fragment = Some(&mut c.process.fragment);
-        socket.send_datagram(
-            (&bytes[done..], false, fault),
-            (None, fragment),
-            (ids, 0, false),
-            &[],
-        )
-    })
+    let send = |c: &mut Context<'_>, (bytes, fault): (&[u8], Option<usize>)| {
+        crate::files::write_total(c, file, bytes.len(), nosignal, dontwait, |c, done| {
+            let fragment = Some(&mut c.process.fragment);
+            socket.send_datagram(
+                (&bytes[done..], false, fault),
+                (None, fragment),
+                (ids, 0, false),
+                &[],
+            )
+        })
+    };
+    let (bytes, fault) = datagram_sendable(c, socket, segments, len, send)?;
+    send(c, (&bytes, fault))
 }
 /// [`send`] with sendmsg's control buffer `control`, which a datagram's
 /// [`DatagramControl`] reads and TCP passes over. With the bytes, whether

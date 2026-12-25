@@ -10539,13 +10539,16 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
   - **Sends of nothing, or from memory that is not there**: a send looks at
     its socket first. One whose sending has ended is `EPIPE` (with
     `SIGPIPE` for a TCP or AF_UNIX stream), one that is not connected its
-    own error, and a nonblocking one without room `EAGAIN`; only then is the
-    memory `EFAULT`. A `writev` of no bytes is 0 on every socket and sends no
-    datagram, though a `write`, `sendto` or `sendmsg` of none does. A
-    netlink socket gives those three `ENODATA`.
+    own error, and a nonblocking one without room `EAGAIN`, while a blocking
+    one waits for room; only then is the memory `EFAULT`, or a
+    `userfaultfd` asked for its page. A `writev` of no bytes is 0 on every
+    socket and sends no datagram, though a `write`, `sendto` or `sendmsg`
+    of none does. A netlink socket gives those three `ENODATA`. The writes
+    of io_uring and `io_submit`, vectors too, are as `write`.
   - **A peer that closes with data unread** leaves an AF_UNIX stream or
     packet socket `ECONNRESET`, which its next read, a packet socket's next
-    send or `SO_ERROR` gives, once.
+    send, a send that waits for room as it closes or `SO_ERROR` gives, once.
+    A `shutdown` ends the wait of such a send too, with `EPIPE`.
   - **Copy-outs that fault**: received data is copied out, by `read` and
     `readv` too, up to the page that faults, as `skb_copy_datagram_msg` copies it; a buffer whose
     unmapped page lies past the data copies it all. A UDP datagram that

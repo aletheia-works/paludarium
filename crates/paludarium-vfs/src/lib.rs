@@ -524,6 +524,10 @@ impl Node {
     /// Runs `f` on the flags of a regular file or a directory, the inodes
     /// whose operations have tmpfs's `fileattr_get` and `fileattr_set`.
     fn with_attributes(&mut self, f: &mut dyn FnMut(&mut u32)) -> Result<(), Errno> {
+        // Nor does a file of a BPF file system.
+        if self.charge.usage.bpf.load(Ordering::Relaxed) {
+            return Err(Errno::EOPNOTSUPP);
+        }
         match self.kind {
             Kind::File(_) | Kind::Dir(_) => {
                 f(&mut self.attributes);

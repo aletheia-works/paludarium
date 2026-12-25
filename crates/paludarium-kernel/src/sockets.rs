@@ -1114,6 +1114,10 @@ impl FileHandle for PipeEnd {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    /// A FIFO's: the one it was opened on, whatever is at its path now.
+    fn mount_device(&self) -> Option<u64> {
+        Some(self.closing()?.device())
+    }
     fn mount_held(&self) -> Option<u64> {
         Some(self.closing()?.mount()?.id())
     }

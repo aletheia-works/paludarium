@@ -477,6 +477,13 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **パイプの時刻**：パイプと FIFO のアクセス時刻と変更時刻は、ここのどのファイルとも同じく
   0 です。Linux のパイプは作られた時刻を 3 つとも持ち、FIFO を読むとアクセス時刻を、FIFO に
   書くか、モードや持ち主を変えると変更時刻をその時刻にします。更新時刻は Linux と同じです。
+- **カーネル自身のファイルへの、ディスクリプタでの呼び出し**：`/proc` のファイル、名前空間の
+  ファイル、`/dev/pts`、`/dev/mqueue`、pidfd の `fgetxattr` は `ENODATA` です。Linux では、その
+  ファイルシステムが属性を持たないので `EOPNOTSUPP` です。所有者もグループも変えない `fchown` は、
+  `/proc/self/fd`、名前空間のファイル、`/dev/pts` で `EPERM` です。現在の時刻にする `futimens`
+  は `/proc/self/fd` と `/dev/pts` で、`fchmod` は `/dev/pts` で `EPERM` です。Linux では成功します。
+  eventfd と pidfd のこの 3 つと、pidfd の `fsetxattr` は `EPERM` です。Linux では `EOPNOTSUPP`
+  です。実装中です。
 - **デバイスのノードとホストの FIFO**：ゲストは root で動きますが、キャラクターデバイスと
   ブロックデバイスの `mknod` は `EPERM` です。paludarium には、それが表すデバイスがないから
   です。マウントしたホストのディレクトリに FIFO を作れるのは Linux のホストだけで、つながる
@@ -1817,7 +1824,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   スーパーブロックの共通のフラグだけです。`hostfs` のものは共通のもののほかに
   オプションを受け取らず（`EINVAL`）、ルートの tmpfs のオプションは確かめますが何も
   残しません。`fchmod`、`fchown`、`futimens` と、`/proc/self/fd` のリンクを通した同じ変更と
-  open と、`fsetxattr`、`fremovexattr`、`FS_IOC_SETFLAGS` の `EROFS`、`mmap` の `noexec`、
+  open と、`fsetxattr`、`fremovexattr`、`FS_IOC_SETFLAGS`、`FS_IOC_FSSETXATTR`（フラグを
+  持たないファイルでも、`ENOTTY` より先）の `EROFS`、`mmap` の `noexec`、
   `fstatfs` の答えは、Linux と同じく、
   ファイルを開いたマウントで決まり、そのマウントがいまどこにあっても変わりません。
   開いているファイルはそのマウントを使用中にするので、`umount2` は `EBUSY` になります。

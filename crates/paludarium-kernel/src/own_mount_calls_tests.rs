@@ -16,6 +16,7 @@ const RENAME: u64 = 82;
 const MKDIR: u64 = 83;
 const RMDIR: u64 = 84;
 const UNLINK: u64 = 87;
+const SYMLINK: u64 = 88;
 const SETUID: u64 = 105;
 const MKNOD: u64 = 133;
 const STATFS: u64 = 137;
@@ -37,6 +38,7 @@ const MS_MOVE: u64 = 8192;
 const MNT_DETACH: u64 = 2;
 const O_NONBLOCK: u64 = 0o4000;
 const O_PATH: u64 = 0o10_000_000;
+const O_NOFOLLOW: u64 = 0o400_000;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const EPERM: i64 = -1;
 const E2BIG: i64 = -7;
@@ -65,11 +67,12 @@ fn read_only(e: &mut Env, at: &str) {
     let flags = MS_REMOUNT | MS_BIND | MS_RDONLY;
     assert_eq!(e.call(MOUNT, [0, at, 0, flags, 0]), 0);
 }
-/// A file, a directory and a FIFO in `at`.
+/// A file, a directory, a FIFO and a symbolic link in `at`.
 fn fill(e: &mut Env, at: &str) {
     assert_eq!(e.on(MKNOD, &format!("{at}/f"), [0o100_644, 0]), 0);
     assert_eq!(e.on(MKDIR, &format!("{at}/d"), [0o755, 0]), 0);
     assert_eq!(e.on(MKNOD, &format!("{at}/q"), [0o010_644, 0]), 0);
+    assert_eq!(e.two(SYMLINK, "f", &format!("{at}/l")), 0);
 }
 /// A small tmpfs with files of its own on `/tmp/a`, and an empty `/tmp/b`.
 fn made() -> Env {
@@ -257,12 +260,20 @@ const TMPFS_MAGIC: u64 = 0x0102_1994;
 #[test]
 fn fstatfs_tells_of_the_files_own_file_system() {
     for (way, refused) in WAYS {
-        for (name, flags) in [("f", 0), ("f", O_PATH), ("d", 0), ("q", 2), ("q", O_PATH)] {
+        for (name, flags) in [
+            ("f", 0),
+            ("f", O_PATH),
+            ("d", 0),
+            ("q", 2),
+            ("q", O_PATH),
+            ("l", O_PATH | O_NOFOLLOW),
+        ] {
             for gone in ["", "renamed", "removed"] {
                 let what = format!("{way}, {name} {flags:o} {gone}");
                 let mut e = made();
                 let path = format!("{A}/{name}");
                 let fd = opened(&mut e, &path, flags);
+                let was = identity(&mut e, fd);
                 if gone == "renamed" {
                     assert_eq!(e.two(RENAME, &path, "/tmp/a/other"), 0);
                 }
@@ -271,11 +282,12 @@ fn fstatfs_tells_of_the_files_own_file_system() {
                     assert_eq!(e.on(n, &path, [0, 0]), 0);
                 }
                 go(&mut e, way);
-                // The root and the three files; the end of a removed FIFO
+                // The root and the four files; the end of a removed FIFO
                 // does not keep its inode (a limitation).
-                let inodes = 4 - u64::from(gone == "removed" && name == "q" && flags == 2);
+                let inodes = 5 - u64::from(gone == "removed" && name == "q" && flags == 2);
                 let mount = if refused { 0x1021 } else { 0x1020 };
                 let whole = counts(&mut e, fd);
+                assert_eq!(identity(&mut e, fd), was, "{what}");
                 assert_eq!(whole[1] * 4096, 1 << 20, "{what}");
                 assert_eq!(
                     whole,
@@ -412,4 +424,97 @@ fn a_covered_files_attributes_stay_its_own() {
     assert_eq!(e.call(FSETXATTR, [fd, name, value, 1, 0]), 0);
     assert_eq!(e.call(FGETXATTR, [fd, name, OUT, 8, 0]), 1);
     assert_eq!(e.call(FGETXATTR, [there, name, OUT, 8, 0]), ENODATA);
+}
+
+/// The kernel's files opened through a bind mount of `from` on `/tmp/b`, or
+/// through a new file system of the type `kind`.
+const KERNELS: [(&str, &str, &str, u64); 12] = [
+    ("/proc", "", "/version", 0),
+    ("/proc", "", "/self/fd", 0),
+    ("/proc", "", "/self/ns/mnt", 0),
+    ("/proc", "", "/self/ns/mnt", O_PATH | O_NOFOLLOW),
+    ("/dev", "", "/null", 0),
+    ("/dev/pts", "", "", 0),
+    ("/dev/shm", "", "", 0),
+    ("/dev/mqueue", "", "", 0),
+    ("/sys", "", "/kernel", 0),
+    ("", "proc", "/version", 0),
+    ("", "sysfs", "/kernel", 0),
+    ("", "bpf", "", 0),
+];
+/// The type, the sizes of a block, the longest name and the number of the
+/// file system `fd` is on.
+fn identity(e: &mut Env, fd: u64) -> [u64; 5] {
+    assert_eq!(e.call(FSTATFS, [fd, OUT, 0, 0, 0]), 0);
+    [0, 8, 72, 64, 56].map(|at| e.m.read_u64(GuestAddr(OUT + at)).unwrap())
+}
+
+/// `fstatfs` and the changes of each kind of the kernel's files go by the
+/// mount it was opened on, but those of a namespace's file, whose link leads
+/// out of `/proc` to a mount that is never read-only.
+#[test]
+fn each_kind_of_the_kernels_files_goes_by_its_own_mount() {
+    const UNSHARE: u64 = 272;
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    const FCHMOD: u64 = 91;
+    for (from, kind, path, flags) in KERNELS {
+        let mut there = None;
+        for (way, refused) in WAYS {
+            if way.ends_with("moved") {
+                continue;
+            }
+            let what = format!("{from}{kind}{path} {flags:o}, {way}");
+            let mut e = Env::new();
+            for dir in [A, B] {
+                assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+            }
+            if kind.is_empty() {
+                bind(&mut e, from, B);
+            } else {
+                // A sysfs of its own, whose only mount goes.
+                if kind == "sysfs" {
+                    assert_eq!(e.call(UNSHARE, [CLONE_NEWNET, 0, 0, 0, 0]), 0);
+                }
+                let (at, kind) = (e.put(1, B), e.put(2, kind));
+                assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+            }
+            if refused {
+                read_only(&mut e, B);
+            }
+            let fd = opened(&mut e, &format!("{B}{path}"), flags);
+            let was = (identity(&mut e, fd), counts(&mut e, fd));
+            assert_eq!(was.0[3], 255, "{what}");
+            if way.contains("covered") {
+                tmpfs(&mut e, B, "size=2m,nr_inodes=200");
+            }
+            if way.ends_with("a read-only one") {
+                read_only(&mut e, B);
+            }
+            if way.ends_with("detached") {
+                assert_eq!(e.on(UMOUNT2, B, [MNT_DETACH, 0]), 0);
+            }
+            let now = (identity(&mut e, fd), counts(&mut e, fd));
+            assert_eq!(now, was, "{what}");
+            let (name, value) = (e.put(4, "user.a"), e.put(5, "v"));
+            e.m.write(GuestAddr(ZEROS), &[0; 28]).unwrap();
+            let done = [
+                (FSETXATTR, [fd, name, value, 1, 0]),
+                (FREMOVEXATTR, [fd, name, 0, 0, 0]),
+                (IOCTL, [fd, SETFLAGS, ZEROS, 0, 0]),
+                (IOCTL, [fd, FSSETXATTR, ZEROS, 0, 0]),
+                (FCHMOD, [fd, 0o755, 0, 0, 0]),
+            ]
+            .map(|(n, a)| e.call(n, a));
+            let there = *there.get_or_insert(done);
+            let out = path.contains("/ns/");
+            let expected = if refused && !out { [EROFS; 5] } else { there };
+            assert_eq!(done, expected, "{what}");
+            let flags = match (from, path) {
+                _ if flags != 0 => EBADF,
+                ("/dev/shm", _) => 0,
+                _ => ENOTTY,
+            };
+            assert_eq!(there[2..4], [flags; 2], "{what}");
+        }
+    }
 }

@@ -1135,7 +1135,6 @@ mod linux {
         open_mode_3 => ("open-mode-3", "open-mode-3", root),
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount => ("own-mount", "own-mount", root),
-        // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount_calls => ("own-mount-calls", "own-mount-calls", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_calls => ("perf-calls", "perf", root),

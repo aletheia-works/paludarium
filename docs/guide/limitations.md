@@ -588,6 +588,15 @@ still follow 7.0 and are moving to master
   all three, a FIFO's read stamps its access time, and a FIFO's write and
   a change of mode or owner its change time. Their modification times
   are Linux's.
+- **Calls on the kernel's own files by a descriptor**: `fgetxattr` of a file
+  of `/proc`, a namespace's file, `/dev/pts`, `/dev/mqueue` or a pidfd is
+  `ENODATA`, where Linux gives `EOPNOTSUPP`, as their file systems have no
+  attributes. `fchown` that leaves both owners as they are is `EPERM` for
+  `/proc/self/fd`, a namespace's file and `/dev/pts`, `futimens`
+  to now is for the first and the last, and `fchmod` is for `/dev/pts`, where
+  Linux takes them. On an eventfd and a pidfd these three, and `fsetxattr` on
+  a pidfd, are `EPERM`, where Linux gives `EOPNOTSUPP`. This is being
+  implemented.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be
@@ -2292,9 +2301,11 @@ still follow 7.0 and are moving to master
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
   `fchmod`, `fchown`, `futimens`, the same changes and an open by a link in
-  `/proc/self/fd`, and `fsetxattr`, `fremovexattr` and `FS_IOC_SETFLAGS` ask
-  the mount the file was opened on for `EROFS`, `mmap` asks it for `noexec`,
-  and `fstatfs` tells of it, wherever that mount is now, as on Linux. An open
+  `/proc/self/fd`, and `fsetxattr`, `fremovexattr`, `FS_IOC_SETFLAGS` and
+  `FS_IOC_FSSETXATTR` (also of a file that keeps no flags, before `ENOTTY`)
+  ask the mount the file was opened on for `EROFS`, `mmap` asks it for
+  `noexec`, and `fstatfs` tells of it, wherever that mount is now, as on
+  Linux. An open
   file keeps such a mount in use, so `umount2` of it is `EBUSY`, with two
   exceptions, where it succeeds: a file opened on a mount from start-up before
   `pivot_root` made that one that can go, and an open end of a FIFO. This is

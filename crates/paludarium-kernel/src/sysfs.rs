@@ -492,6 +492,7 @@ impl HostFs for SysFs {
         Ok(FsStats {
             kind: SYSFS_MAGIC,
             block_size: 4096,
+            name_max: 255,
             ..FsStats::default()
         })
     }

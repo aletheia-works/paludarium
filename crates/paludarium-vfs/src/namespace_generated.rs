@@ -793,8 +793,10 @@ impl NamespacedFs {
         state: Arc<SuperState>,
     ) -> Entry {
         let numbers = &self.table.numbers;
+        let names = source.backing.clone();
+        let holds = names.map_or(Holds::Nothing, Holds::Generated);
         Entry {
-            token: Token::new(Numbers::take(&numbers.ids, 21), numbers, None, state),
+            token: Token::new(Numbers::take(&numbers.ids, 21), numbers, holds, state),
             parent,
             point,
             root: source.path.clone(),

@@ -9,8 +9,10 @@
 #include <stdlib.h> /* mkdtemp */
 #include <string.h> /* memset */
 #include <sys/ioctl.h> /* ioctl */
+#include <sys/eventfd.h> /* eventfd */
 #include <sys/mman.h> /* memfd_create */
 #include <sys/mount.h> /* mount */
+#include <sys/socket.h> /* socket */
 #include <sys/stat.h> /* mkfifo */
 #include <sys/syscall.h> /* SYS_fsetxattr */
 #include <sys/vfs.h> /* fstatfs */
@@ -30,10 +32,11 @@ static void tmpfs(const char *at, const char *data) { check("tmpfs", mount("t", 
 static void read_only(const char *at) {
     check("read-only", mount(NULL, at, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL));
 }
-/* A file with a page, a folder and a FIFO in "a". */
+/* A file with a page and one of each other kind in "a". */
 static void fill(void) {
     int fd = open("a/f", O_RDWR | O_CREAT | O_EXCL, 0644);
     check("fill", fd < 0 || write(fd, "bytes", 5) != 5 || close(fd) || mkdir("a/d", 0755) || mkfifo("a/q", 0644));
+    check("nodes", mknod("a/s", S_IFSOCK | 0644, 0) || symlink("f", "a/l"));
 }
 
 /* Where the mount a file was opened on goes, and whether it is read-only. */
@@ -72,6 +75,8 @@ static const struct {
     {"a folder", "a/d", O_RDONLY},
     {"a fifo", "a/q", O_RDONLY | O_NONBLOCK},
     {"a fifo as a path", "a/q", O_PATH},
+    {"a socket as a path", "a/s", O_PATH},
+    {"a link as a path", "a/l", O_PATH | O_NOFOLLOW},
 };
 #define FILES (int)(sizeof files / sizeof *files)
 enum gone { KEPT, RENAMED, REMOVED, GONE };
@@ -82,6 +87,12 @@ static void told(const char *what, int result, const struct statfs *s) {
            (long)s->f_blocks, (long)(s->f_blocks - s->f_bfree), (long)s->f_files, (long)(s->f_files - s->f_ffree),
            (long)s->f_flags);
 }
+/* What of its file system no change of its mount changes. */
+static void same(const struct statfs *was, const struct statfs *s) {
+    printf("  %s type, blocks of %ld, %ld, names of %ld, %s number\n", was->f_type == s->f_type ? "its" : "another",
+           (long)s->f_bsize, (long)s->f_frsize, (long)s->f_namelen,
+           memcmp(&was->f_fsid, &s->f_fsid, sizeof s->f_fsid) ? "another" : "its");
+}
 static void counted(enum way way, int file, enum gone gone) {
     /* An open end keeps a removed FIFO's inode on Linux (limitations.md). */
     if (gone == REMOVED && file == 3) return;
@@ -91,13 +102,15 @@ static void counted(enum way way, int file, enum gone gone) {
     check("open", fd < 0);
     if (gone == RENAMED) check("rename", rename(files[file].path, "a/other"));
     if (gone == REMOVED) check("remove", file == 2 ? rmdir(files[file].path) : unlink(files[file].path));
-    go(way);
     char link[40];
     sprintf(link, "/proc/self/fd/%d", fd);
-    struct statfs s = {0};
+    struct statfs s = {0}, was = {0};
+    check("fstatfs", fstatfs(fd, &was));
+    go(way);
     int result = error(fstatfs(fd, &s));
     printf("%s, %s%s:", ways[way], files[file].name, names[gone]);
     told("", result, &s);
+    same(&was, &s);
     memset(&s, 0, sizeof s);
     result = error(statfs(link, &s));
     told("  by its link", result, &s);
@@ -149,7 +162,7 @@ static void changes(int fd) {
 static void changed(enum way way, int file, enum gone gone) {
     int set = way == SET || way == SET_COVERED || way == SET_MOVED || way == SET_DETACHED;
     /* An open end of a FIFO holds no attributes here (limitations.md). */
-    if (!set && file >= 3) return;
+    if (!set && file == 3) return;
     tmpfs("a", "size=1m,nr_inodes=100");
     fill();
     int fd = open(files[file].path, files[file].flags);
@@ -165,24 +178,94 @@ static void changed(enum way way, int file, enum gone gone) {
 }
 
 /* The kernel's own files, of which only the read-only flag is the same on
- * each machine. */
-static const char *const kernels[][2] = {
-    {"/proc", "b/version"}, {"/proc", "b/self/fd"}, {"/dev", "b/null"}, {"/sys", "b/kernel"},
+ * each machine: through a bind mount of "from" on "at", or a new file
+ * system of the type "kind". */
+static const struct {
+    const char *name, *kind, *from, *at, *path;
+    int flags;
+} kernels[] = {
+    {"/proc/version", NULL, "/proc", "b", "b/version", O_RDONLY},
+    {"/proc/self/fd", NULL, "/proc", "b", "b/self/fd", O_RDONLY},
+    {"a namespace by its link", NULL, "/proc", "b", "b/self/ns/mnt", O_RDONLY},
+    {"the link of a namespace", NULL, "/proc", "b", "b/self/ns/mnt", O_PATH | O_NOFOLLOW},
+    {"a mounted namespace", NULL, "/proc/self/ns/uts", "c", "c", O_RDONLY},
+    {"/dev/null", NULL, "/dev", "b", "b/null", O_RDONLY},
+    {"/dev/pts", NULL, "/dev/pts", "b", "b", O_RDONLY},
+    {"/dev/pts/ptmx", NULL, "/dev/pts", "b", "b/ptmx", O_RDWR | O_NOCTTY},
+    {"/dev/shm", NULL, "/dev/shm", "b", "b", O_RDONLY},
+    {"/dev/mqueue", NULL, "/dev/mqueue", "b", "b", O_RDONLY},
+    {"/sys/kernel", NULL, "/sys", "b", "b/kernel", O_RDONLY},
+    {"/version of a proc", "proc", NULL, "b", "b/version", O_RDONLY},
+    {"/kernel of a sysfs", "sysfs", NULL, "b", "b/kernel", O_RDONLY},
+    {"/ of a bpf", "bpf", NULL, "b", "b", O_RDONLY},
 };
+#define KERNELS (int)(sizeof kernels / sizeof *kernels)
+#define NAMESPACE 2 /* The one a link leads out of /proc to. */
+#define BPF (KERNELS - 1)
+/* Changes that leave the machine's own files as they were. */
+static void harmless(int fd) {
+    int none = 0;
+    unsigned zeros[7] = {0}, unknown[7] = {1u << 22};
+    printf("  set %d", error(fsetxattr(fd, "user.a", "v", 1, 0)));
+    printf(", remove %d", error(fremovexattr(fd, "user.a")));
+    printf(" %d", error(fremovexattr(fd, "user.a")));
+    printf(", inode flags %d", error(ioctl(fd, SETFLAGS, &none)));
+    printf(", %d", error(ioctl(fd, FSSETXATTR, zeros)));
+    printf(" %d\n", error(ioctl(fd, FSSETXATTR, unknown)));
+}
+/* The calls themselves: musl's go on by the link in /proc where these fail. */
+static void refused(int fd) {
+    struct stat now;
+    check("fstat", fstat(fd, &now));
+    printf("  mode %d", error(syscall(SYS_fchmod, fd, now.st_mode & 07777)));
+    printf(", owner %d", error(syscall(SYS_fchown, fd, -1, -1)));
+    printf(", times %d\n", error(syscall(SYS_utimensat, fd, NULL, NULL, 0)));
+}
 static void generated(enum way way, int file, enum gone gone) {
     (void)gone;
-    check("bind", mount(kernels[file][0], "b", NULL, MS_BIND | MS_REC, NULL));
-    if (way == SET || way == SET_COVERED || way == SET_DETACHED) read_only("b");
-    int fd = open(kernels[file][1], O_RDONLY);
+    const char *at = kernels[file].at;
+    if (kernels[file].kind) {
+        /* With a network namespace of its own the sysfs is new too. */
+        check("unshare", unshare(CLONE_NEWNET));
+        check("mount", mount("x", at, kernels[file].kind, 0, NULL));
+    } else {
+        check("bind", mount(kernels[file].from, at, NULL, MS_BIND | MS_REC, NULL));
+    }
+    if (way == SET || way == SET_COVERED || way == SET_DETACHED) read_only(at);
+    int fd = open(kernels[file].path, kernels[file].flags);
     check("open", fd < 0);
-    if (way == SET_COVERED || way == COVERED || way == COVERED_BY_SET) tmpfs("b", "size=1m");
-    if (way == COVERED_BY_SET) read_only("b");
-    if (way == SET_DETACHED || way == DETACHED) check("detach", umount2("b", MNT_DETACH));
+    struct statfs was = {0}, s = {0};
+    check("fstatfs", fstatfs(fd, &was));
+    if (way == SET_COVERED || way == COVERED || way == COVERED_BY_SET) {
+        tmpfs("a", "size=1m");
+        fill();
+        check("cover", mount(*at == 'c' ? "a/f" : "a", at, NULL, MS_BIND, NULL));
+    }
+    if (way == COVERED_BY_SET) read_only(at);
+    if (way == SET_DETACHED || way == DETACHED) check("detach", umount2(at, MNT_DETACH));
+    int result = error(fstatfs(fd, &s));
+    printf("%s, %s: %d %lx %ld\n", ways[way], kernels[file].name, result, (long)s.f_type, (long)s.f_flags & 1);
+    same(&was, &s);
+    harmless(fd);
+    if (file == BPF) {
+        /* file_getattr and file_setattr, by the descriptor and by the path. */
+        unsigned long attributes[4] = {0};
+        printf("  got %d", error(syscall(468, fd, "", attributes, sizeof attributes, AT_EMPTY_PATH)));
+        printf(" %d", error(syscall(468, AT_FDCWD, at, attributes, sizeof attributes, 0)));
+        memset(attributes, 0, sizeof attributes);
+        printf(", given %d", error(syscall(469, fd, "", attributes, sizeof attributes, AT_EMPTY_PATH)));
+        printf(" %d\n", error(syscall(469, AT_FDCWD, at, attributes, sizeof attributes, 0)));
+    }
+    /* What Linux takes of these is not all taken here (limitations.md). */
+    if ((way == SET || way == SET_COVERED || way == SET_DETACHED) && file != NAMESPACE) refused(fd);
+}
+/* Files on no mount that a call could reach. */
+static void unmounted(const char *what, int fd) {
     struct statfs s = {0};
-    int result = error(fstatfs(fd, &s)), none = 0;
-    printf("%s, %s%s: %d %lx %ld", ways[way], kernels[file][0], kernels[file][1] + 1, result, (long)s.f_type, (long)s.f_flags & 1);
-    printf(", set %d", error(fsetxattr(fd, "user.a", "v", 1, 0)));
-    printf(", flags %d\n", error(ioctl(fd, SETFLAGS, &none)));
+    int result = error(fstatfs(fd, &s));
+    printf("%s:", what);
+    told("", result, &s);
+    same(&s, &s);
 }
 
 /* Runs f where its mounts are not seen by the others. */
@@ -208,7 +291,7 @@ int main(void) {
         printf("no mount namespace: %d\n", errno);
         return 1;
     }
-    if (!mkdtemp(dir) || chmod(dir, 0755) || chdir(dir) || mkdir("a", 0755) || mkdir("b", 0755)) return 1;
+    if (!mkdtemp(dir) || chmod(dir, 0755) || chdir(dir) || mkdir("a", 0755) || mkdir("b", 0755) || mknod("c", S_IFREG | 0644, 0)) return 1;
     for (int way = 0; way < WAYS; way++) {
         for (int file = 0; file < FILES; file++) {
             for (int gone = 0; gone < GONE; gone++) {
@@ -221,13 +304,16 @@ int main(void) {
     for (size_t i = 0; i < sizeof places / sizeof *places; i++) apart(remounted, places[i], 0, KEPT);
     static const enum way kernel_ways[] = {THERE, SET, SET_COVERED, SET_DETACHED, COVERED, COVERED_BY_SET, DETACHED};
     for (size_t i = 0; i < sizeof kernel_ways / sizeof *kernel_ways; i++) {
-        for (int file = 0; file < (int)(sizeof kernels / sizeof *kernels); file++) apart(generated, kernel_ways[i], file, KEPT);
+        for (int file = 0; file < KERNELS; file++) apart(generated, kernel_ways[i], file, KEPT);
     }
-    int memfd = memfd_create("m", 0);
-    struct statfs s = {0};
-    int result = error(fstatfs(memfd, &s));
-    told("a memfd:", result, &s);
-    if (rmdir("a") || rmdir("b") || chdir("/") || rmdir(dir)) printf("left something: %d\n", errno);
+    int ends[2];
+    check("pipe", pipe(ends));
+    unmounted("a memfd", memfd_create("m", 0));
+    unmounted("a pipe", ends[0]);
+    unmounted("a socket", socket(AF_UNIX, SOCK_STREAM, 0));
+    unmounted("an eventfd", eventfd(0, 0));
+    unmounted("a pidfd", (int)syscall(434, getpid(), 0));
+    if (unlink("c") || rmdir("a") || rmdir("b") || chdir("/") || rmdir(dir)) printf("left something: %d\n", errno);
     printf("done\n");
     return 0;
 }

@@ -185,7 +185,7 @@ impl Target {
     fn on_bpffs(&self, c: &Context<'_>) -> bool {
         match self {
             Self::Path { path, follow, .. } => crate::bpf_fs::holds(c, path, *follow),
-            Self::File { d, .. } => crate::bpf_fs::holds(c, &d.path, false),
+            Self::File { d, .. } => opened_on_bpffs(c, d),
             Self::Generated { .. } => false,
         }
     }
@@ -283,6 +283,15 @@ pub(crate) fn value(c: &Context<'_>, addr: u64, size: u64) -> Result<Vec<u8>, Er
         .read(GuestAddr(addr), &mut value)
         .map_err(|_| Errno::EFAULT)?;
     Ok(value)
+}
+
+/// Whether the file `d` holds is in a BPF file system, wherever its mount is
+/// now.
+fn opened_on_bpffs(c: &Context<'_>, d: &super::Descriptor) -> bool {
+    match d.file.mount_statfs() {
+        Some((stats, _)) => stats.is_some_and(|s| s.kind == paludarium_vfs::BPF_FS_MAGIC),
+        None => crate::bpf_fs::holds(c, &d.path, false),
+    }
 }
 
 /// `xattr_resolve_name`: a namespace the file system of `target` has, with

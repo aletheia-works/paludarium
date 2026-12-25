@@ -232,8 +232,8 @@ struct Token {
     /// Its ID unique until the machine ends (`mnt_id_unique`).
     unique: u64,
     numbers: Arc<Numbers>,
-    /// The superblock of a tmpfs mount, which its open files keep.
-    superblock: Option<Arc<Superblock>>,
+    /// What its file system holds, which its open files keep.
+    holds: Holds,
     /// How many [`MountPin`]s hold it: Linux's `mnt_count` less the
     /// parent's and the lookup's own references.
     pins: AtomicUsize,
@@ -274,27 +274,22 @@ impl Token {
             self.expiry.store(false, Ordering::SeqCst);
         }
     }
-    fn new(
-        id: u64,
-        numbers: &Arc<Numbers>,
-        superblock: Option<Arc<Superblock>>,
-        state: Arc<SuperState>,
-    ) -> Arc<Self> {
-        Self::numbered(id, numbers.unique(), numbers, superblock, state)
+    fn new(id: u64, numbers: &Arc<Numbers>, holds: Holds, state: Arc<SuperState>) -> Arc<Self> {
+        Self::numbered(id, numbers.unique(), numbers, holds, state)
     }
     /// [`Self::new`] with the unique ID `unique`.
     fn numbered(
         id: u64,
         unique: u64,
         numbers: &Arc<Numbers>,
-        superblock: Option<Arc<Superblock>>,
+        holds: Holds,
         state: Arc<SuperState>,
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
             unique,
             numbers: Arc::clone(numbers),
-            superblock,
+            holds,
             pins: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
             state,
@@ -304,6 +299,18 @@ impl Token {
             kept: Mutex::default(),
         })
     }
+}
+/// What the file system of a mount holds, as far as the mount keeps it: what
+/// `statfs` tells of a file wherever its mount is.
+#[derive(Clone)]
+enum Holds {
+    /// That of a mount which is always there, or of one whose files the
+    /// kernel makes and holds no others.
+    Nothing,
+    /// A tmpfs's, or that of another kept in memory.
+    Memory(Arc<Superblock>),
+    /// The names the kernel does not make ([`GeneratedSource::backing`]).
+    Generated(GeneratedBacking),
 }
 impl Drop for Token {
     fn drop(&mut self) {
@@ -430,11 +437,16 @@ impl HeldMount {
         flags
     }
     /// What `statfs` reports of it, wherever it is: the statistics of its
-    /// file system, none for one that is no [`NewTmpfs`], and its `f_flags`.
+    /// file system, none for one of the lower filesystem or whose files the
+    /// kernel alone makes, and its `f_flags`.
     #[must_use]
     pub fn statfs(&self) -> (Option<FsStats>, u64) {
         let token = self.0.token();
-        let stats = (token.superblock.as_ref()).and_then(|sb| sb.stats(sb.fs.statfs(b"/")).ok());
+        let stats = match &token.holds {
+            Holds::Nothing => None,
+            Holds::Memory(sb) => sb.stats(sb.fs.statfs(b"/")).ok(),
+            Holds::Generated(names) => names.0.statfs(b"/").ok(),
+        };
         let common = token.state.common.load(Ordering::SeqCst);
         (stats, statfs_bits(self.flags(), common))
     }
@@ -447,7 +459,7 @@ impl HeldMount {
         let copy = Token::new(
             Numbers::take(&token.numbers.ids, 21),
             &token.numbers,
-            token.superblock.clone(),
+            token.holds.clone(),
             Arc::clone(&token.state),
         );
         let flags = token.flags.load(Ordering::SeqCst);
@@ -768,7 +780,7 @@ impl Entry {
             token: Token::new(
                 Numbers::take(&numbers.ids, 21),
                 numbers,
-                self.memory().cloned(),
+                self.token.holds.clone(),
                 Arc::clone(&self.token.state),
             ),
             parent,
@@ -1090,7 +1102,7 @@ impl MountTable {
                 lock(&numbers.minors)
                     .insert(u64::from(paludarium_types::device_numbers(m.device).1));
                 Entry {
-                    token: Token::new(m.id, &numbers, None, numbers.boot_state(m.device)),
+                    token: Token::new(m.id, &numbers, Holds::Nothing, numbers.boot_state(m.device)),
                     parent: m.parent,
                     point: m.path.clone(),
                     backing: Backing::Boot {
@@ -1214,7 +1226,7 @@ impl MountTable {
                         self.numbers.unique()
                     },
                     &self.numbers,
-                    e.memory().cloned(),
+                    e.token.holds.clone(),
                     Arc::clone(&e.token.state),
                 ),
                 parent: ids.get(&e.parent).copied().unwrap_or(e.parent),
@@ -1275,7 +1287,7 @@ impl MountTable {
             token: Token::new(
                 id,
                 numbers,
-                Some(Arc::clone(&sb)),
+                Holds::Memory(Arc::clone(&sb)),
                 Arc::new(SuperState::default()),
             ),
             parent: id,
@@ -1913,18 +1925,9 @@ impl NamespacedFs {
         let on = self.entry(entries, loc);
         Self::mounts_on(entries, on, &loc.path).any(|e| !detached(&e.point))
     }
-    /// The statistics of the file system on `device`, whatever is mounted
-    /// over its mounts now: one of the lower filesystem's, or one the kernel
-    /// makes with files of its own; the machine's root's for another.
+    /// The statistics of the lower filesystem's one on `device`, whatever is
+    /// mounted over its mounts now, or the machine's root's for another.
     pub fn statfs_on(&self, device: u64) -> Result<FsStats, Errno> {
-        let entries = self.table.snapshot();
-        let generated = entries.iter().find_map(|e| match &e.backing {
-            Backing::Generated(fs) if fs.0.device == device => fs.statfs(b"/").ok(),
-            _ => None,
-        });
-        if let Some(stats) = generated {
-            return Ok(stats);
-        }
         let mounts = self.lower.mounts();
         let on = mounts.iter().find(|m| m.device == device);
         self.lower.statfs(on.map_or(b"/", |m| &m.path))
@@ -2398,7 +2401,7 @@ impl NamespacedFs {
         entries.insert(
             0,
             Entry {
-                token: Token::numbered(parent, below, numbers, None, Arc::default()),
+                token: Token::numbered(parent, below, numbers, Holds::Nothing, Arc::default()),
                 parent,
                 point: b"/".to_vec(),
                 backing: Backing::Boot { kind, device },
@@ -2724,7 +2727,7 @@ impl NamespacedFs {
             token: Token::new(
                 Numbers::take(&numbers.ids, 21),
                 numbers,
-                Some(Arc::clone(&sb)),
+                Holds::Memory(Arc::clone(&sb)),
                 state,
             ),
             parent,
@@ -2997,7 +3000,7 @@ impl NamespacedFs {
             })
             .unwrap_or(("rootfs", 0));
         let hidden = Entry {
-            token: Token::numbered(root.parent, below, numbers, None, Arc::default()),
+            token: Token::numbered(root.parent, below, numbers, Holds::Nothing, Arc::default()),
             parent: root.parent,
             point: b"/".to_vec(),
             backing: Backing::Boot { kind, device },

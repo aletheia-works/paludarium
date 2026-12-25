@@ -4939,19 +4939,18 @@ fn set_times_at(
     if descriptor {
         // `futimens` takes the descriptor as `fdget` does, which an `O_PATH`
         // one is not; `AT_EMPTY_PATH` takes it as a path.
-        let file = if a[1] == 0 {
-            io_descriptor(c, a[0])?
+        let d = if a[1] == 0 {
+            opened_descriptor(c, a[0])?
         } else {
-            c.files.descriptor(a[0])?.file
+            c.files.descriptor(a[0])?
         };
-        let d = c.files.descriptor(a[0])?;
         if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
             return changed;
         }
         crate::permissions::want_write_opened(c.files, &d)?;
-        let stat = file.stat()?;
+        let stat = d.file.stat()?;
         crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
-        return set_descriptor_times(c, &d, &file, &stat, atime, mtime).map(|()| 0);
+        return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
     let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
@@ -4972,7 +4971,7 @@ fn set_times_at(
             crate::permissions::want_write_opened(c.files, &d)?;
             let stat = d.file.stat()?;
             crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
-            return set_descriptor_times(c, &d, &d.file, &stat, atime, mtime).map(|()| 0);
+            return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
         }
         None => {}
     }
@@ -5040,15 +5039,14 @@ fn fifo_ends_take_attributes(c: &Context<'_>, path: &[u8], follow: bool) {
 fn set_descriptor_times(
     c: &Context<'_>,
     d: &Descriptor,
-    file: &Arc<dyn FileHandle>,
     stat: &FileStat,
     atime: Option<i128>,
     mtime: Option<i128>,
 ) -> Result<(), Errno> {
-    if fifo_named(c, &**file, &d.path, stat) {
+    if fifo_named(c, &*d.file, &d.path, stat) {
         c.files.fs().set_times(&d.path, false, atime, mtime)?;
     }
-    file.set_times(atime, mtime)
+    d.file.set_times(atime, mtime)
 }
 /// `futimesat(dirfd, path, times)` and `utimes(path, times)`, as Linux's
 /// `do_futimesat`: two `struct timeval`s (`EFAULT`), each with fewer than a
@@ -5246,11 +5244,17 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 /// `EBADF`, as only path calls (`AT_EMPTY_PATH`, a link in `/proc/self/fd`)
 /// reach its file.
 fn io_descriptor(c: &Context<'_>, fd: u64) -> Result<Arc<dyn FileHandle>, Errno> {
-    let file = c.files.descriptor(fd)?.file;
-    if file.flags() & O_PATH != 0 {
+    opened_descriptor(c, fd).map(|d| d.file)
+}
+/// [`io_descriptor`] with all the descriptor has: a call that needs more than
+/// the file takes both by this one look, as Linux's `fdget` does, since
+/// another thread may put another file on the number at any time.
+fn opened_descriptor(c: &Context<'_>, fd: u64) -> Result<Descriptor, Errno> {
+    let d = c.files.descriptor(fd)?;
+    if d.file.flags() & O_PATH != 0 {
         return Err(Errno::EBADF);
     }
-    Ok(file)
+    Ok(d)
 }
 /// The checks `filename_create` makes of a new name before a link that
 /// fails later: its directory is searched, and the name is not there.
@@ -10934,8 +10938,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             Ok(0)
         }
         91 => {
-            io_descriptor(c, a[0])?;
-            let d = c.files.descriptor(a[0])?;
+            let d = opened_descriptor(c, a[0])?;
             if let Some(changed) = change_open(c, &d, Change::Mode(a[1] as u32)) {
                 return changed;
             }
@@ -10955,10 +10958,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let (p, _) = looked_up_linked(c, (-100i32) as u64, a[0], n == 92)?;
             chown_path(c, &p, n == 92, a[1], a[2])
         }
-        93 => {
-            io_descriptor(c, a[0])?;
-            chown_file(c, &c.files.descriptor(a[0])?, a[1], a[2])
-        }
+        93 => chown_file(c, &opened_descriptor(c, a[0])?, a[1], a[2]),
         260 => fchownat(c, a),
         280 => utimensat(c, a),
         132 => utime(c, a[0], a[1]),

@@ -17,6 +17,8 @@ const MKDIR: u64 = 83;
 const RMDIR: u64 = 84;
 const UNLINK: u64 = 87;
 const SYMLINK: u64 = 88;
+const FCHMOD: u64 = 91;
+const FCHOWN: u64 = 93;
 const SETUID: u64 = 105;
 const MKNOD: u64 = 133;
 const STATFS: u64 = 137;
@@ -26,6 +28,7 @@ const UMOUNT2: u64 = 166;
 const FSETXATTR: u64 = 190;
 const FGETXATTR: u64 = 193;
 const FREMOVEXATTR: u64 = 199;
+const UTIMENSAT: u64 = 280;
 const MEMFD_CREATE: u64 = 319;
 const SETXATTRAT: u64 = 463;
 const REMOVEXATTRAT: u64 = 466;
@@ -456,7 +459,6 @@ fn identity(e: &mut Env, fd: u64) -> [u64; 5] {
 fn each_kind_of_the_kernels_files_goes_by_its_own_mount() {
     const UNSHARE: u64 = 272;
     const CLONE_NEWNET: u64 = 0x4000_0000;
-    const FCHMOD: u64 = 91;
     for (from, kind, path, flags) in KERNELS {
         let mut there = None;
         for (way, refused) in WAYS {
@@ -517,4 +519,56 @@ fn each_kind_of_the_kernels_files_goes_by_its_own_mount() {
             assert_eq!(there[2..4], [flags; 2], "{what}");
         }
     }
+}
+
+/// A change takes the descriptor once: while another thread puts an `O_PATH`
+/// descriptor of another file on its number and takes it away again, it
+/// changes the file it checked or is `EBADF`, and never changes the other.
+#[test]
+fn a_change_by_a_descriptor_is_of_the_file_it_checked() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut e = made();
+    assert_eq!(e.on(MKNOD, &format!("{A}/other"), [0o100_644, 0]), 0);
+    let (file, path) = (format!("{A}/f"), format!("{A}/other"));
+    let [slot, open] = [(); 2].map(|()| opened(&mut e, &file, 0));
+    let only_path = opened(&mut e, &path, O_PATH);
+    let state = |e: &Env| {
+        let stat =
+            e.k.files
+                .descriptor(only_path)
+                .unwrap()
+                .file
+                .stat()
+                .unwrap();
+        (stat.mode, stat.uid, stat.gid, stat.mtime_ns)
+    };
+    let before = state(&e);
+    e.m.write(GuestAddr(OUT), &[0; 32]).unwrap();
+    // Another thread's, with the same table.
+    let other = e.k.files.for_clone(true, true).unwrap();
+    let done = &AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                for from in [only_path, open] {
+                    let d = other.descriptor(from).unwrap();
+                    other.replace(slot as u32, d).unwrap();
+                }
+            }
+        });
+        let wrong = (0..20_000).find_map(|_| {
+            [
+                (FCHMOD, [slot, 0o600, 0, 0, 0]),
+                (FCHOWN, [slot, 7, 7, 0, 0]),
+                (UTIMENSAT, [slot, 0, OUT, 0, 0]),
+            ]
+            .into_iter()
+            .find_map(|(n, a)| {
+                let got = e.call(n, a);
+                ((got != 0 && got != EBADF) || state(&e) != before).then_some((n, got))
+            })
+        });
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(wrong, None);
+    });
 }

@@ -46,6 +46,10 @@ struct Interest {
     /// A wake-up it waits for came before it was last polled, and no wait has
     /// reported or dropped it since ([`Self::polling`]).
     woken: bool,
+    /// The file's generations when this last reported it: a wait that looks
+    /// between a change and the wake-up that tells of it reports it, and
+    /// Linux, whose waits do not look at a file that did not wake, once.
+    reported_at: Option<(u64, u64)>,
 }
 /// What a look at a file off the ready list found to put on it.
 struct Found {
@@ -104,7 +108,7 @@ impl Interest {
     }
     /// It is about to poll its file, which it takes off the ready list: a
     /// wake-up it waited for is one an edge-triggered interest reports,
-    /// whatever changed (`ep_send_events`), and those from here on list it
+    /// whatever changed since it last did (`ep_send_events`), and those from here on list it
     /// again.
     fn polling(&mut self) {
         self.looking();
@@ -149,7 +153,7 @@ impl Interest {
         let edges = (mask & IN != 0 && input != self.input_epoch)
             || (mask & OUT != 0 && output != self.output_epoch)
             || mask & !self.previous & !5 != 0
-            || self.woken;
+            || self.woken && self.reported_at != Some((input, output));
         (mask != 0 && (self.events & ET == 0 || edges)).then_some((mask, input, output))
     }
 }
@@ -486,6 +490,7 @@ impl EpollInstance {
                     // not, whether or not its file counts what changes, as
                     // a UDP socket does not count room.
                     woken: ready,
+                    reported_at: None,
                 };
                 let listed = kept
                     .or_else(|| interest.first_wake())
@@ -597,6 +602,7 @@ impl EpollInstance {
             out.push((mask, i.data));
             i.previous = mask;
             i.woken = false;
+            i.reported_at = Some((input, output));
             i.input_epoch = input;
             i.output_epoch = output;
             if i.events & ONESHOT != 0 {
@@ -1119,6 +1125,11 @@ mod events_tests {
         keyed: bool,
     }
     impl Told {
+        /// It wakes every waiter, for what is not otherwise seen.
+        fn wake_all(&self) {
+            self.ready.lock().unwrap().1 += 1;
+            self.watchers.woke_all();
+        }
         fn wake(&self, mask: u32) {
             let mut ready = self.ready.lock().unwrap();
             *ready = (mask, ready.1 + 1, ready.2);
@@ -1433,7 +1444,7 @@ mod events_tests {
         list.retain(|file| file == 'b' || ready);
         list
     }
-    fn epoll_lists(call: Call, happens: &Happens, untold: bool) -> String {
+    fn epoll_lists(call: Call, happens: &Happens, untold: bool, (old, new): (u32, u32)) -> String {
         let (e, _) = setup();
         let [a, b] = [(); 2].map(|()| {
             Arc::new(Told {
@@ -1445,7 +1456,7 @@ mod events_tests {
         e.control(1, 1, Arc::clone(&b) as _, IN | ET, 1).unwrap();
         let once = if call == Call::Arm { ONESHOT } else { 0 };
         if call != Call::Add {
-            control(1, IN | once).unwrap();
+            control(1, old | once).unwrap();
         }
         if call == Call::Arm {
             a.wake(IN);
@@ -1483,7 +1494,7 @@ mod events_tests {
             } else {
                 1
             };
-            control(op, IN | once).unwrap();
+            control(op, new | once).unwrap();
             assert!(a.during.lock().unwrap().is_none());
         }
         at(PLACES - 1)();
@@ -1525,7 +1536,7 @@ mod events_tests {
                 ] {
                     for untold in [false, true] {
                         assert_eq!(
-                            epoll_lists(call, &happens, untold),
+                            epoll_lists(call, &happens, untold, (IN, IN)),
                             linux_lists(call, &happens),
                             "{call:?}, {happens:?}, untold {untold}"
                         );
@@ -1535,6 +1546,83 @@ mod events_tests {
             }
         }
         assert_eq!(orders, 84 * 24 * 10);
+    }
+    /// The order Linux's ready list gives if `EPOLL_CTL_MOD` changes the mask
+    /// from `old` to `new` before the event `at[0]`, reads what the file
+    /// gives before `at[1]`, and lists it, if that is ready, before `at[2]`.
+    fn linux_lists_changed(events: &[char], (old, new): (u32, u32), at: [usize; 3]) -> String {
+        let (mut list, mut gives, mut ready) = (String::new(), 0, false);
+        for n in 0..=events.len() {
+            if n == at[1] {
+                ready = gives & new != 0;
+            }
+            let mask = if n < at[0] { old } else { new };
+            let woke = |gives| (mask & gives != 0).then_some('a');
+            let polled = (n == at[2] && ready).then_some('a');
+            let event = match events.get(n) {
+                Some('b') => Some('b'),
+                Some(act) => {
+                    gives = if *act == 'w' { IN } else { OUT };
+                    woke(gives)
+                }
+                None => None,
+            };
+            for file in polled.into_iter().chain(event) {
+                if !list.contains(file) {
+                    list.push(file);
+                }
+            }
+        }
+        list.retain(|file| file == 'b' || gives & new != 0);
+        list
+    }
+    /// `EPOLL_CTL_MOD` changes the mask at one moment, whatever wakes the
+    /// file meanwhile, for the mask it had or for the one it gets: the list
+    /// is one that Linux gives for some moments in the call at which it
+    /// changes the mask, polls the file and lists it.
+    #[test]
+    fn a_mask_changes_at_one_moment() {
+        let masks = [IN, OUT, IN | OUT];
+        let mut orders = 0;
+        for places in 0..PLACES.pow(3) {
+            let turns = [0, 1, 2].map(|n| places / PLACES.pow(n) % PLACES);
+            if !turns.is_sorted() {
+                continue;
+            }
+            for (acts, b, turn) in (0..8).flat_map(|acts| {
+                (0..PLACES).flat_map(move |b| (0..=3).map(move |turn| (acts, b, turn)))
+            }) {
+                let mut happens = Happens::default();
+                for n in 0..=3 {
+                    if n == turn {
+                        happens[b].push('b');
+                    }
+                    if let Some(&place) = turns.get(n) {
+                        happens[place].push(if acts >> n & 1 == 0 { 'w' } else { 'd' });
+                    }
+                }
+                let events = happens.concat();
+                let first = happens[0].len();
+                let last = events.len() - happens[PLACES - 1].len();
+                for mask in masks
+                    .into_iter()
+                    .flat_map(|old| masks.map(|new| (old, new)))
+                {
+                    let lists = epoll_lists(Call::Change, &happens, false, mask);
+                    let mut moments = (first..=last).flat_map(|change| {
+                        (change..=last).flat_map(move |poll| {
+                            (poll..=last).map(move |list| [change, poll, list])
+                        })
+                    });
+                    assert!(
+                        moments.any(|at| linux_lists_changed(&events, mask, at) == lists),
+                        "{mask:?}, {happens:?}: {lists}"
+                    );
+                    orders += 1;
+                }
+            }
+        }
+        assert_eq!(orders, 56 * 8 * 24 * 9);
     }
     /// A file that wakes as `epoll_ctl` polls it, too late for what the poll
     /// found, is on the list.
@@ -1607,9 +1695,12 @@ mod events_tests {
                 }
                 assert_eq!(e.collect(1), vec![(OUT, 1)], "{untold} {before}");
                 assert_eq!(e.collect(1), vec![], "{untold} {before}");
-                // It counts what it told of, though the file did not change.
-                file.watchers.woke_all();
+                // It counts what it told of, though it gives the same.
+                file.wake_all();
                 assert_eq!(e.collect(1), vec![(OUT, 1)], "{untold} {before}");
+                assert_eq!(e.collect(1), vec![], "{untold} {before}");
+                // A wake-up for what was reported already is no second one.
+                file.watchers.woke_all();
                 assert_eq!(e.collect(1), vec![], "{untold} {before}");
             }
         }
@@ -1815,7 +1906,7 @@ mod events_tests {
             let found = Arc::downgrade(&file);
             let when = if late { &file.late } else { &file.during };
             *when.lock().unwrap() = Some(Box::new(move || {
-                found.upgrade().unwrap().watchers.woke(wake_key::INPUT);
+                found.upgrade().unwrap().wake(IN);
             }));
             assert_eq!(e.collect(1), vec![(IN, 1)]);
             assert!(when.lock().unwrap().is_none());

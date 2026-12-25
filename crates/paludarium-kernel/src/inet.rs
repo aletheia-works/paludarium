@@ -3064,6 +3064,12 @@ struct State {
     reader: usize,
     /// How many datagrams and queries have come, which orders them.
     received: u64,
+    /// How many of the queries' answers were read.
+    answers_read: u64,
+    /// How many of its wake-ups were for something that no other count shows:
+    /// its own shutdown, an error, a disconnect. Counted under the lock as
+    /// that changes ([`InetSocket::changes`]).
+    others: u64,
     /// The socket filter and its lock (`sk_filter`, `SOCK_FILTER_LOCKED`).
     filtering: crate::sockets::FilterSlot,
     /// A connected socket's last IPv4 ID, from the random one `connect`
@@ -4006,6 +4012,12 @@ impl Filtered for InetSocket {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test does before each wake-up of a socket that the thread gives.
+    pub(crate) static BEFORE_WAKE: std::cell::Cell<Option<Box<dyn Fn()>>> =
+        const { std::cell::Cell::new(None) };
+}
 /// A loopback connection, once it has opened, and the socket's side of it.
 type JoinedSide = (Arc<OnceLock<Arc<Link>>>, usize);
 /// Signal-driven I/O of a socket, as Linux's `sock_wake_async` sends it:
@@ -4082,17 +4094,26 @@ impl Signals {
             paludarium_host::WakeClock::time();
         }
     }
+    /// The waiters, to wake.
+    fn waiters(&self) -> &paludarium_host::WakeWatchers {
+        #[cfg(test)]
+        if let Some(before) = BEFORE_WAKE.take() {
+            before();
+            BEFORE_WAKE.set(Some(before));
+        }
+        &self.wakes
+    }
     /// `sk_error_report`: counts the report, wakes every waiter, then
     /// signals `POLL_ERR` with `O_ASYNC`.
     fn error(&self) {
         self.reports.fetch_add(1, Ordering::SeqCst);
-        self.wakes.woke_all();
+        self.waiters().woke_all();
         self.send(Reason::Error);
     }
     /// An urgent byte came, as Linux's `sk_send_sigurg`: `SIGURG` to the
     /// owner, if any, and then `POLL_PRI` with `O_ASYNC`.
     fn urgent(&self) {
-        self.wakes.woke(wake_key::SOCKET_INPUT);
+        self.waiters().woke(wake_key::SOCKET_INPUT);
         let owner = self
             .owner
             .lock()
@@ -4137,7 +4158,7 @@ impl Signals {
     /// then `SOCK_WAKE_WAITD`: no signal while a read waits, which the data
     /// wakes.
     fn waking(&self, reason: Reason) {
-        self.wakes.woke(if reason == Reason::Out {
+        self.waiters().woke(if reason == Reason::Out {
             wake_key::SOCKET_OUTPUT
         } else {
             wake_key::SOCKET_INPUT
@@ -4150,7 +4171,7 @@ impl Signals {
     /// monotonic clock, before the emulator took it in: placed at that
     /// time once the machine's wake-ups are placed in time.
     fn waking_at(&self, at: u64) {
-        self.wakes.woke_with(wake_key::SOCKET_INPUT, || {
+        self.waiters().woke_with(wake_key::SOCKET_INPUT, || {
             paludarium_host::wake_stamp_at(at)
         });
         if !self.waiting.load(Ordering::SeqCst) {
@@ -4218,7 +4239,7 @@ fn stream_waker(
         match event {
             // `tcp_finish_connect`'s `sk_state_change` wakes every waiter.
             Event::Connected => {
-                signals.wakes.woke_all();
+                signals.waiters().woke_all();
                 signals.send(Reason::Out);
             }
             Event::Failed => signals.error(),
@@ -4228,7 +4249,7 @@ fn stream_waker(
             // `tcp_fin`'s `sk_state_change` wakes every waiter, whatever
             // the interest, as a hang-up needs none.
             Event::Ended => {
-                signals.wakes.woke_all();
+                signals.waiters().woke_all();
                 signals.waking(
                     if stream.as_ref().is_some_and(|s| s.readiness().write_closed) {
                         Reason::HangUp
@@ -4243,7 +4264,7 @@ fn stream_waker(
                 if stream.as_ref().is_some_and(|s| s.readiness().writable)
                     && signals.room_free(unsent)
                 {
-                    signals.wakes.woke(wake_key::SOCKET_OUTPUT);
+                    signals.waiters().woke(wake_key::SOCKET_OUTPUT);
                     signals.space();
                 }
             }
@@ -4493,6 +4514,7 @@ impl InetSocket {
             None => {}
         }
         let more = !s.errors.is_empty();
+        s.others += u64::from(more);
         drop(s);
         if more {
             self.report_error();
@@ -4632,6 +4654,33 @@ impl InetSocket {
     pub(crate) fn query_room(&self) -> usize {
         self.lock().queries.capacity()
     }
+    /// How many urgent bytes came to a connection on the loopback.
+    fn urgent_bytes(s: &State) -> u64 {
+        Self::joined(s).map_or(0, |(link, side)| link.urgent_state(side).3)
+    }
+    /// How often what a poll of the socket gives has changed, for input and
+    /// for output. Read under the lock that what they count changes under,
+    /// so that a wait beside the change, before the wake-up that tells of it,
+    /// sees both, and the wake-up reports it no second time.
+    fn changes(s: &State) -> (u64, u64) {
+        if let Some(listen) = &s.listen {
+            return (
+                s.others + listen.arrivals + listen.opened() as u64,
+                s.others,
+            );
+        }
+        if let Some(stream) = &s.stream {
+            let ready = stream.readiness();
+            let input = ready.arrivals + Self::urgent_bytes(s);
+            return (s.others + input, s.others + ready.departures);
+        }
+        let answered = s.queries.iter().filter(|query| match &query.answer {
+            Answer::Now(_) => true,
+            Answer::Lookup(lookup) => lookup.done(),
+        });
+        let answers = s.answers_read + answered.count() as u64;
+        (s.others + s.received + answers, s.others)
+    }
     /// Tells of an error (`sk_error_report`).
     fn report_error(&self) {
         self.signals.error();
@@ -4759,6 +4808,7 @@ impl InetSocket {
             return;
         }
         s.error = Some(errno);
+        s.others += 1;
         drop(s);
         self.report_error();
     }
@@ -5616,9 +5666,10 @@ impl InetSocket {
         if self.datagram {
             s.read_shut |= how != 1;
             s.write_shut |= how != 0;
+            s.others += 1;
             let connected = s.peer.is_some();
             drop(s);
-            self.signals.wakes.woke_all();
+            self.signals.waiters().woke_all();
             self.hub.changed();
             return if connected { Ok(0) } else { Err(ENOTCONN) };
         }
@@ -5648,8 +5699,9 @@ impl InetSocket {
                 if how != 0 {
                     stream.shutdown_write();
                 }
+                s.others += 1;
                 // `inet_shutdown` wakes every waiter, whichever way it was.
-                self.signals.wakes.woke_all();
+                self.signals.waiters().woke_all();
                 self.hub.changed();
                 Ok(0)
             }
@@ -7075,6 +7127,7 @@ impl InetSocket {
         if !peek {
             if answer {
                 s.queries.pop_front();
+                s.answers_read += 1;
                 paludarium_host::net::fit(&mut s.queries);
             } else {
                 take(&mut s, receive_buffer);
@@ -8984,7 +9037,9 @@ impl InetSocket {
     /// bound itself is kept, and the soft error. One that was connecting, or
     /// connected and not closed on both sides, has `ECONNRESET` pending.
     fn renew(&self, s: &mut State) {
+        let counted = Self::changes(s);
         let mut old = std::mem::take(s);
+        s.others = counted.0.max(counted.1) + 1;
         s.soft_error = old.soft_error;
         s.error = old.stream.as_ref().and_then(|stream| {
             let ends = match stream.phase() {
@@ -9187,6 +9242,9 @@ impl FileHandle for InetSocket {
         if self.datagram {
             let nonblocking = self.nonblocking();
             let mut s = self.lock();
+            // Before what they count, which a lookup's answer may change
+            // meanwhile: too low, they report a wake-up, and too high lose one.
+            let (input, output) = Self::changes(&s);
             // `udp_poll` of a blocking socket not shut for reading looks at
             // the first datagram (`first_packet_length`), which moves those
             // that have come to an empty reader's queue.
@@ -9199,7 +9257,7 @@ impl FileHandle for InetSocket {
             let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
             let ends = (u32::from(s.read_shut) * POLLRDHUP)
                 | (u32::from(s.read_shut && s.write_shut) * POLLHUP);
-            return Ok((OUT | (u32::from(ready) * IN) | error | ends, s.received, 0));
+            return Ok((OUT | (u32::from(ready) * IN) | error | ends, input, output));
         }
         self.settle();
         let options = *self.options();
@@ -9208,8 +9266,8 @@ impl FileHandle for InetSocket {
         // A listener is readable while a connection waits, and no more
         // (`inet_csk_listen_poll`).
         if let Some(listen) = &s.listen {
-            let arrivals = listen.arrivals + listen.opened() as u64;
-            return Ok((u32::from(listen.waiting() > 0) * IN, arrivals, 0));
+            let (input, output) = Self::changes(&s);
+            return Ok((u32::from(listen.waiting() > 0) * IN, input, output));
         }
         // The stream's readiness is read before its phase, and the failure
         // is noted only when that phase is failed. A host connection moves
@@ -9237,14 +9295,15 @@ impl FileHandle for InetSocket {
         Self::collect_stamps(&mut s);
         let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
         let (Some(stream), Some((ready, phase))) = (s.stream.clone(), read) else {
-            return Ok((OUT | POLLHUP | error, 0, 0));
+            return Ok((OUT | POLLHUP | error, s.others, s.others));
         };
         // An urgent byte waiting is `POLLPRI`; not inline, a read at its mark
         // needs a byte past it (`tcp_poll`).
-        let (urgent, at_mark) = Self::joined(&s).map_or((false, false), |(link, side)| {
-            let (urgent, at_mark, _) = link.urgent_state(side);
-            (urgent, at_mark && !inline)
-        });
+        let (urgent, at_mark, urgent_bytes) =
+            Self::joined(&s).map_or((false, false, 0), |(link, side)| {
+                let (urgent, at_mark, _, came) = link.urgent_state(side);
+                (urgent, at_mark && !inline, came)
+            });
         let mut readable = ready.readable;
         if at_mark && !ready.read_closed {
             readable = stream.queued().0 > 1;
@@ -9267,7 +9326,11 @@ impl FileHandle for InetSocket {
                     | (u32::from(read_end && ready.write_closed) * POLLHUP)
             }
         };
-        Ok((mask | error, ready.arrivals, ready.departures))
+        Ok((
+            mask | error,
+            s.others + ready.arrivals + urgent_bytes,
+            s.others + ready.departures,
+        ))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -10659,6 +10722,7 @@ fn queue_held_error(s: &mut State, options: &Options, error: QueuedError) -> boo
         return false;
     }
     s.rmem += error.size;
+    s.others += 1;
     s.errors.push_back(error);
     true
 }
@@ -10790,6 +10854,7 @@ fn count(arriving: &[Arriving<'_>], stamps: Option<&mut Stamps<'_>>) -> Result<H
             };
             stamp._held = held;
             s.rmem += stamp.size;
+            s.others += 1;
             s.errors.push_back(stamp);
             stamps.queued += 1;
         }

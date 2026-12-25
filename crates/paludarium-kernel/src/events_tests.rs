@@ -11063,3 +11063,142 @@ fn a_pipe_without_readers_shows_an_error_to_its_writer() {
     assert_eq!(f.poll(e, 0), 1);
     assert_eq!(read_u32(&f, DATA + 64), 8);
 }
+/// A socket tells of each thing once, by an edge, though a wait of another
+/// thread comes between a change and the wake-up that tells of it: Linux's
+/// waits do not look at a file that did not wake. What is done twice, as a
+/// shutdown or an error after another, is told of twice.
+#[test]
+fn a_wait_beside_a_wake_up_reports_a_socket_once() {
+    use std::sync::mpsc::channel;
+    const MASKS: [u32; 4] = [0x2000, 1, 4, 0x2007];
+    type Epoll = Arc<dyn paludarium_host::FileHandle>;
+    fn wait(epoll: &Epoll) -> Vec<u32> {
+        let any = epoll.as_any().unwrap();
+        let epoll = any.downcast_ref::<crate::epoll::EpollInstance>().unwrap();
+        epoll.collect(4).into_iter().map(|(mask, _)| mask).collect()
+    }
+    // The reports of what is done once and then again, for a socket watched
+    // for `mask`, with a wait before each wake-up if `early`.
+    let reports = |what: &str, mask: u32, early: bool| {
+        let mut f = network_fixture(&["one.example:443", "two.example:443"]);
+        let kind = if what.starts_with("udp") { 2 } else { 1 };
+        let listener = f.ret(41, [2, kind | 0x800, 0, 0, 0, 0]);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 9000);
+        assert_eq!(f.ret(49, [listener, DATA + 0x100, 16, 0, 0, 0]), 0);
+        if kind == 1 {
+            assert_eq!(f.ret(50, [listener, 4, 0, 0, 0, 0]), 0);
+        }
+        let own = f.ret(41, [2, kind, 0, 0, 0, 0]);
+        if what == "udp error" {
+            inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 9);
+        }
+        if !matches!(what, "udp unconnected" | "udp answer") {
+            assert_eq!(f.ret(42, [own, DATA + 0x100, 16, 0, 0, 0]), 0);
+        }
+        let nonblocking = 0x802;
+        assert_eq!(f.ret(72, [own, 4, nonblocking, 0, 0, 0]), 0);
+        let peer = if kind == 1 {
+            f.ret(43, [listener, 0, 0, 0, 0, 0])
+        } else {
+            0
+        };
+        if what == "udp answer" {
+            inet_address(&f, DATA + 0x100, [10, 0, 0, 1], 53);
+            for name in ["one.example", "two.example"] {
+                let len = dns_query(&f, DATA + 0x1000, name, 1);
+                let sent = f.ret(44, [own, DATA + 0x1000, len, 0, DATA + 0x100, 16]);
+                assert_eq!(sent, len);
+            }
+        }
+        let watched = if what == "tcp listener" {
+            listener
+        } else {
+            own
+        };
+        let e = f.epoll();
+        assert_eq!(f.add(e, watched, mask | 1 << 31, 1), 0);
+        let epoll = f.kernel.files.descriptor(e).unwrap().file;
+        wait(&epoll);
+        let (tx, rx) = channel();
+        if early {
+            let (epoll, tx) = (Arc::clone(&epoll), tx.clone());
+            crate::inet::BEFORE_WAKE.set(Some(Box::new(move || {
+                let (epoll, tx) = (Arc::clone(&epoll), tx.clone());
+                let (done, over) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(wait(&epoll));
+                    let _ = done.send(());
+                });
+                // A wait held up until the wake-up is given goes on then.
+                let _ = over.recv_timeout(std::time::Duration::from_millis(20));
+            })));
+        }
+        drop(tx);
+        [0, 1].map(|turn| {
+            match what {
+                "udp shutdown" | "udp unconnected" | "tcp shutdown" => {
+                    f.ret(48, [own, 1, 0, 0, 0, 0]);
+                }
+                "udp both" => {
+                    f.ret(48, [own, 2, 0, 0, 0, 0]);
+                }
+                "tcp peer" => {
+                    f.ret(48, [peer, 1, 0, 0, 0, 0]);
+                }
+                "tcp data" => assert_eq!(f.put(peer, 1), 8),
+                "tcp urgent" => assert_eq!(f.ret(44, [peer, DATA, 1, 1, 0, 0]), 1),
+                "udp error" => {
+                    // The second send only takes the first one's error.
+                    while f.ret(44, [own, DATA, 1, 0, 0, 0]) != 1 {}
+                }
+                "udp answer" => {
+                    let lookup = f.host.lookups.lock().unwrap()[turn].1.clone();
+                    lookup.finish(Ok(vec!["192.0.2.7".parse().unwrap()]));
+                }
+                _ => {
+                    let client = f.ret(41, [2, 1, 0, 0, 0, 0]);
+                    assert_eq!(f.ret(42, [client, DATA + 0x100, 16, 0, 0, 0]), 0);
+                }
+            }
+            let mut told: Vec<u32> = rx.try_iter().flatten().collect();
+            told.extend(wait(&epoll));
+            // One that waited for the lock is over by the time this one is.
+            told.extend(rx.try_iter().flatten());
+            if what == "udp answer" {
+                assert!((f.ret(0, [own, DATA + 0x1000, 512, 0, 0, 0]) as i64) > 0);
+            }
+            told
+        })
+    };
+    // For each of `MASKS`, how often the first and the second are told of.
+    const TOLD: [(&str, [[usize; 2]; 4]); 10] = [
+        ("udp shutdown", [[0, 0], [0, 0], [1, 1], [1, 1]]),
+        ("udp both", [[1, 1], [1, 1], [1, 1], [1, 1]]),
+        ("udp unconnected", [[0, 0], [0, 0], [1, 1], [1, 1]]),
+        ("udp error", [[1, 1], [1, 1], [1, 1], [1, 1]]),
+        ("udp answer", [[0, 0], [1, 1], [0, 0], [1, 1]]),
+        ("tcp shutdown", [[0, 0], [0, 0], [1, 1], [1, 1]]),
+        ("tcp peer", [[1, 0], [1, 0], [1, 0], [1, 0]]),
+        ("tcp data", [[0, 0], [1, 1], [0, 0], [1, 1]]),
+        ("tcp urgent", [[0, 0], [0, 1], [0, 0], [1, 1]]),
+        ("tcp listener", [[0, 0], [1, 1], [0, 0], [1, 1]]),
+    ];
+    let turned = std::cell::Cell::new(0);
+    for (what, expected) in TOLD {
+        for (mask, expected) in MASKS.into_iter().zip(expected) {
+            for early in [false, true] {
+                let told = reports(what, mask, early);
+                crate::inet::BEFORE_WAKE.set(None);
+                let once = told.each_ref().map(Vec::len);
+                // An urgent byte wakes twice: as it comes, and as one.
+                let expected = match (what, mask & 1) {
+                    ("tcp urgent", 1) if early => [expected[0] + 1, 2],
+                    _ => expected,
+                };
+                assert_eq!(once, expected, "{what} {mask:#x}, early {early}: {told:x?}");
+                turned.set(turned.get() + 1);
+            }
+        }
+    }
+    assert_eq!(turned.get(), TOLD.len() * 8);
+}

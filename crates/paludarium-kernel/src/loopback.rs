@@ -60,6 +60,8 @@ struct Urgent {
     /// An earlier urgent byte the reader had reached when a new one came,
     /// which it passes over (`tcp_check_urg` moves `copied_seq` past it).
     stale: Option<u64>,
+    /// How many urgent bytes came.
+    came: u64,
 }
 
 /// The two streams of a connection between guest sockets.
@@ -900,8 +902,8 @@ impl Link {
     /// What `side`'s urgent byte shows: whether one waits for `MSG_OOB`
     /// (`POLLPRI`), whether the next read is at the mark (`SIOCATMARK`),
     /// and the bytes before the mark, which `FIONREAD` counts when the byte
-    /// is not read inline (`tcp_inq`).
-    pub(crate) fn urgent_state(&self, side: usize) -> (bool, bool, Option<usize>) {
+    /// is not read inline (`tcp_inq`); and how many urgent bytes came.
+    pub(crate) fn urgent_state(&self, side: usize) -> (bool, bool, Option<usize>, u64) {
         let all = self.urgent();
         let way = &all[side];
         match way.mark {
@@ -909,8 +911,9 @@ impl Link {
                 byte.is_some(),
                 at == way.copied,
                 Some((at - way.copied) as usize),
+                way.came,
             ),
-            None => (false, false, None),
+            None => (false, false, None, way.came),
         }
     }
     /// `from`'s end reached the other side at `at`, in microseconds.
@@ -945,6 +948,7 @@ impl Urgent {
             self.stale = Some(old);
         }
         self.mark = Some((at, Some(byte)));
+        self.came += 1;
         true
     }
 }

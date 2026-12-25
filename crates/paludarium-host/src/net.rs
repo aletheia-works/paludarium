@@ -890,6 +890,12 @@ impl Lookup {
             waker();
         }
     }
+    /// Whether the answer has come.
+    #[must_use]
+    pub fn done(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.result.is_some()
+    }
     /// The answer, once it has come.
     #[must_use]
     pub fn result(&self) -> Option<Result<Vec<IpAddr>, Errno>> {

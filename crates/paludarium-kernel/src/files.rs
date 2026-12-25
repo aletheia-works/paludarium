@@ -13150,19 +13150,17 @@ pub(crate) fn open_with(
         (dir, raw, p)
     } else {
         // Its end, a place too, leads to the generated file as above.
-        let p = resolve_scoped(c, dir, &raw, flags, resolve)?;
+        let (p, view) = resolve_scoped(c, dir, &raw, flags, resolve)?;
         // One in a mounted proc file system is its own path there already.
-        let ended = (!in_proc(&p) || crate::proc_mounts::current().is_none())
-            .then(|| generated_place(c, &p, flags & O_NOFOLLOW == 0));
-        let p = match ended.flatten() {
-            Some((file, place)) => {
-                shown = Some(place);
-                file
-            }
-            None => {
-                shown = None;
-                p
-            }
+        let p = if let Some(view) = view {
+            shown = view.place_of(c, &p);
+            p
+        } else if let Some((file, place)) = generated_place(c, &p, flags & O_NOFOLLOW == 0) {
+            shown = Some(place);
+            file
+        } else {
+            shown = None;
+            p
         };
         // A slash after the last name still asks for a directory. After `.`
         // or `..` there is one already, and no name it could be after.
@@ -13691,7 +13689,42 @@ pub(crate) fn open_how(
     Ok((flags, resolve & !RESOLVE_CACHED | regular, raw))
 }
 /// The proc file system a walk is in, none for what is seen at `/proc`.
-type ProcView = Option<Arc<crate::proc_mounts::View>>;
+type ProcView = Option<InProc>;
+/// One that is mounted, which a walk came into by a descriptor of a file in it.
+struct InProc {
+    view: Arc<crate::proc_mounts::View>,
+    /// Where its root is, none when the descriptor's place does not tell.
+    root: Option<Vec<u8>>,
+}
+impl InProc {
+    /// The one the running call sees, which shows its `file` at `place`.
+    fn now(file: &[u8], place: Option<&[u8]>) -> ProcView {
+        let view = crate::proc_mounts::current()?;
+        let below = file.strip_prefix(b"/proc").filter(|_| in_proc(file))?;
+        let root = place.and_then(|place| place.strip_suffix(below));
+        Some(Self {
+            view,
+            root: root.map(<[u8]>::to_vec),
+        })
+    }
+    /// Has the call see it.
+    fn see(view: &ProcView) {
+        crate::proc_mounts::restore(view.as_ref().map(|at| Arc::clone(&at.view)));
+    }
+    /// The place where it shows its `file` now, for an open of the file to
+    /// keep the mount there in use: none once another mount is there.
+    fn place_of(&self, c: &Context<'_>, file: &[u8]) -> Option<Vec<u8>> {
+        let below = file.strip_prefix(b"/proc")?;
+        let place = [self.root.as_deref()?, below].concat();
+        let at = c
+            .files
+            .namespaced()
+            .generated_in(&c.files.root(), &place, false)?;
+        let there = crate::proc_mounts::View::of(at.instance, at.kept.as_ref())?;
+        (there.device == self.view.device && at.file == crate::permissions::trimmed(file))
+            .then_some(place)
+    }
+}
 /// The mount `path` is on, for `RESOLVE_NO_XDEV`: procfs, devtmpfs and
 /// devpts, which Linux mounts at `/proc`, `/dev` and `/dev/pts`, or the
 /// guest's own mounts ([`device`]).
@@ -13726,14 +13759,14 @@ fn mount_of(c: &Context<'_>, path: &[u8]) -> u64 {
 ///
 /// The last name is followed as `open` follows it (not with `O_NOFOLLOW`
 /// or `O_CREAT | O_EXCL`); a magic link there is left for the open to take
-/// ([`reopen`]).
+/// ([`reopen`]). It comes with the mounted proc file system the path is in.
 fn resolve_scoped(
     c: &Context<'_>,
     dir: u64,
     raw: &[u8],
     flags: u32,
     resolve: u64,
-) -> Result<Vec<u8>, Errno> {
+) -> Result<(Vec<u8>, ProcView), Errno> {
     const O_NOFOLLOW: u32 = 0o400000;
     let join = |parts: &[Vec<u8>]| -> Vec<u8> {
         if parts.is_empty() {
@@ -13756,7 +13789,13 @@ fn resolve_scoped(
     if raw.first() == Some(&b'/') && !scoped {
         crate::proc_mounts::restore(None);
     }
-    let mut view = crate::proc_mounts::current();
+    let mut view = if crate::proc_mounts::current().is_some() {
+        let place = c.files.named(dir, b".".to_vec())?;
+        let place = paludarium_vfs::normalize_path(&place)?;
+        InProc::now(&start, Some(&place))
+    } else {
+        None
+    };
     let root = split(&if scoped {
         start.clone()
     } else {
@@ -13896,7 +13935,9 @@ fn resolve_scoped(
             let target = match followed(c, &file, true)? {
                 Some(Followed::Path { path, .. }) => {
                     // Its descriptor tells whose `/proc` it is in.
-                    landed = crate::proc_mounts::current().filter(|_| in_proc(&path));
+                    let place = crate::proc_mounts::reached(&path)
+                        .map(crate::proc_mounts::Through::into_place);
+                    landed = InProc::now(&path, place.as_deref());
                     Some(path)
                 }
                 Some(Followed::File(_)) => None,
@@ -13917,7 +13958,7 @@ fn resolve_scoped(
             }
             parts = split(&target.ok_or(Errno::ENOTDIR)?);
             view = landed;
-            crate::proc_mounts::restore(view.clone());
+            InProc::see(&view);
             continue;
         }
         if Generated::of(&candidate) == Generated::Outside {
@@ -13965,11 +14006,12 @@ fn resolve_scoped(
         pending.extend(target.split(|&b| b == b'/').rev().map(<[u8]>::to_vec));
     }
     let mut p = join(&parts);
-    crate::proc_mounts::restore(view.filter(|_| in_proc(&p)));
+    let view = view.filter(|_| in_proc(&p));
+    InProc::see(&view);
     if crate::permissions::slash_after_name(raw) {
         p.push(b'/');
     }
-    Ok(p)
+    Ok((p, view))
 }
 /// The kernel's own path of the file it generates at `path`, one of its own
 /// or one that a mount shows, whose proc file system the call then sees.
@@ -13984,7 +14026,7 @@ fn shown_as(c: &Context<'_>, path: &[u8], view: &ProcView) -> Option<Vec<u8>> {
             return Some(file);
         }
     }
-    crate::proc_mounts::restore(view.clone());
+    InProc::see(view);
     at.mounted().then(|| path.to_vec())
 }
 /// Searches `here` for `part`, as a walk that goes on from it does: a

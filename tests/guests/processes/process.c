@@ -43957,6 +43957,57 @@ static void procm_roots(void) {
     rmdir(shut_one);
     printf("roots: ended=%d left=%d\n", status, procm_result(rmdir(base)));
 }
+/* Whether a file in a proc file system keeps the mount it was opened through in
+   use, once the descriptor that the walk started from is closed: `b` mounted on
+   `/proc` and `m` elsewhere. For each open its error, or `0` and that of
+   `umount2` then. Left out, as limitations.md says: a bind mount of the start-up
+   `/proc`, and without a flag a name after a descriptor's link that leads into
+   `m`. */
+static void procm_kept(void) {
+    static const char *below[] = {"", ".", "./", "./.", "uptime", "self", "self/.", "self/../uptime", "self/fd", "sysvipc/..", "self/fd/%d/uptime", "%d", "%d/comm"};
+    static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
+    char base[] = "/tmp/kept-XXXXXX", at[2][40] = {"/proc"}, path[64];
+    if (!mkdtemp(base)) return;
+    snprintf(at[1], sizeof at[1], "%s/m", base);
+    if (mkdir(at[1], 0755)) return;
+    fflush(stdout);
+    pid_t apart = fork();
+    if (!apart) {
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+        for (int w = 1; w >= 0; w--) {
+            for (int p = 0; p < 13; p++) {
+                int own = strstr(below[p], "%d") == below[p];
+                int linked = strstr(below[p], "fd/") != NULL;
+                printf("kept %c %s:", "bm"[w], below[p]);
+                for (int i = 0; i < 12; i++) {
+                    if (w && linked && !resolve[i % 6]) continue;
+                    if (mount("proc", at[w], "proc", 0, NULL)) {
+                        printf(" mount=%d", errno);
+                        break;
+                    }
+                    int start = open(at[w], O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    snprintf(path, sizeof path, below[p], own ? (int)getpid() : start);
+                    unsigned long long how[3] = {i < 6 ? O_PATH : O_RDONLY, 0, resolve[i % 6]};
+                    long fd = syscall(437, start, path, how, sizeof how);
+                    printf(" %d", procm_result(fd < 0));
+                    close(start);
+                    int busy = procm_result(umount2(at[w], 0));
+                    if (fd >= 0) printf(":%d", busy);
+                    else if (busy) printf("!%d", busy);
+                    if (fd >= 0) close(fd);
+                    if (busy && umount2(at[w], 0)) printf("?%d", errno);
+                }
+                printf("\n");
+            }
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 1;
+    if (apart > 0) waitpid(apart, &status, 0);
+    rmdir(at[1]);
+    printf("kept: ended=%d left=%d\n", status, procm_result(rmdir(base)));
+}
 /* Opens by magic links that `openat2` is told not to follow. */
 static void procm_restricted(const char *dir) {
     static const char *links[] = {"cwd", "root", "exe", "fd/0", "comm"}, *after[] = {"", "/", "/."};
@@ -44184,6 +44235,7 @@ static void procm_link_edges(const char *dir) {
     procm_through_proc(procs[1]);
     procm_crossings(sleeper);
     procm_roots();
+    procm_kept();
     procm_walk_ends(procs[1], sleeper);
     walk_tables(procs[1]);
     pid_t child = fork();

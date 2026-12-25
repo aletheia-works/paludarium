@@ -1587,6 +1587,42 @@ fn a_restricted_walk_is_in_the_proc_that_is_seen() {
         }
     }
 }
+/// What a walk with `RESOLVE_*` flags opens from a descriptor of a mounted
+/// proc file system keeps the mount in use once that descriptor is closed.
+#[test]
+fn a_restricted_walk_keeps_the_proc_it_starts_in_mounted() {
+    const O_PATH: u64 = 0o10_000_000;
+    const UMOUNT2: u64 = 166;
+    const CLOSE: u64 = 3;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/s", [0o755, 0]), 0);
+    let mut wrong = Vec::new();
+    for on in ["/proc", "/tmp/s"] {
+        for resolve in [1, 2, 4, 8, 16] {
+            for name in [".", "./", "uptime", "sysvipc/..", "1/comm"] {
+                let (kind, at) = (e.put(4, "proc"), e.put(5, on));
+                assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+                let from = e.on(OPEN, on, [O_PATH, 0]) as u64;
+                for (i, word) in [O_PATH, 0, resolve].into_iter().enumerate() {
+                    let at = GuestAddr(OUT + i as u64 * 8);
+                    e.m.write(at, &word.to_le_bytes()).unwrap();
+                }
+                let path = e.put(0, name);
+                let fd = e.call(437, [from, path, OUT, 24, 0]);
+                assert_eq!(e.call(CLOSE, [from, 0, 0, 0, 0]), 0);
+                let busy = e.on(UMOUNT2, on, [0, 0]);
+                if fd < 0 || busy != -16 {
+                    wrong.push(format!("{on} {name} {resolve}: {fd} {busy}"));
+                }
+                e.call(CLOSE, [fd as u64, 0, 0, 0, 0]);
+                if busy != 0 {
+                    assert_eq!(e.on(UMOUNT2, on, [0, 0]), 0, "{on} {name} {resolve}");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
 /// A slash after `.` or `..` is after no name: the directory there is
 /// `EEXIST` with `O_CREAT | O_EXCL`, where one after a name is `EISDIR`.
 #[test]

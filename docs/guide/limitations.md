@@ -2165,7 +2165,7 @@ still follow 7.0 and are moving to master
   paths or descriptors, one through a proc file system `mount` or
   `fsmount` made, reads the other through that file system's view too
   (which can only matter where both are in `/proc`, which most such calls
-  refuse). Seven more are being implemented. `stat` through a `cwd` or
+  refuse). Eight more are being implemented. `stat` through a `cwd` or
   `root` link that leads into another proc file system than the link's, or
   that has a slash after it, can show another device and inode than the
   directory's. In a proc file system `mount` made, a name after such a link
@@ -2187,7 +2187,11 @@ still follow 7.0 and are moving to master
   mount of the caller's own `fd`, where Linux opens both. Where one proc file
   system is mounted on another at `/proc`, a covered one that is closed to the
   caller still refuses it (`EACCES`), and an open from a descriptor of a third,
-  mounted elsewhere, may reach the one on `/proc`.
+  mounted elsewhere, may reach the one on `/proc`. What `openat2` with
+  `RESOLVE_*` flags opens from a descriptor of a bind mount of the kernel's own
+  `/proc`, or of a directory in it, does not keep that mount in use: once the
+  descriptor is closed, `umount2` takes the mount away, where Linux gives
+  `EBUSY`.
   And a name or a slash after a `cwd` or descriptor link in `/proc` that
   leads into such a file system (`/proc/self/fd/N/uptime`) goes on in the
   kernel's own `/proc`.

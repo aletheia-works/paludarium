@@ -1876,7 +1876,7 @@ fn reopened(
     }
     // Another file may have the name by now: a FIFO's open would wait.
     let file = fs.open(&path, flags | O_NONBLOCK, 0)?;
-    let same = fs.device(&path) == *number && file.stat()?.inode == stat.inode;
+    let same = fs.device_at(&path, false) == *number && file.stat()?.inode == stat.inode;
     same.then_some(file).ok_or(error)
 }
 /// `inner.reopen(flags)`, or for a directory opened for writing by fanotify
@@ -2551,7 +2551,7 @@ impl CoherentFs {
         if !self.caches.write_hints.is_empty() {
             self.caches
                 .write_hints
-                .forget((self.inner.device(path), stat.inode));
+                .forget((self.inner.device_at(path, false), stat.inode));
         }
     }
     /// The file `path` names, if that is its last name (a directory has

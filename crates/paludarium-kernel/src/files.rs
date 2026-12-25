@@ -14048,7 +14048,8 @@ enum Up {
 }
 /// The mount `path` is on, for `RESOLVE_NO_XDEV`: procfs, devtmpfs and
 /// devpts, which Linux mounts at `/proc`, `/dev` and `/dev/pts`, or the
-/// guest's own mounts ([`device`]).
+/// guest's own mounts ([`device_at`]). A last symbolic link is on its own,
+/// whatever it leads to.
 fn mount_of(c: &Context<'_>, path: &[u8]) -> u64 {
     let under = |root: &[u8]| {
         path.strip_prefix(root)
@@ -14057,13 +14058,13 @@ fn mount_of(c: &Context<'_>, path: &[u8]) -> u64 {
     if under(b"/proc") {
         u64::MAX
     } else if in_shm(path) {
-        device(c, path)
+        device_at(c, path, false)
     } else if under(b"/dev/pts") {
         u64::MAX - 1
     } else if under(b"/dev") {
         u64::MAX - 2
     } else {
-        device(c, path)
+        device_at(c, path, false)
     }
 }
 /// The path `openat2` opens for `raw` from `dir` with the `RESOLVE_*` flags
@@ -16245,7 +16246,7 @@ fn own_path_in(
     let now = own.and_then(|_| fs.held_there(&path));
     let same = match own.zip(now.as_ref()) {
         Some((own, now)) => own == now.superblock(),
-        None => (d.file.mount_device()).is_none_or(|device| device == fs.device(&path)),
+        None => (d.file.mount_device()).is_none_or(|device| device == fs.device_at(&path, false)),
     };
     same.then_some((path, now))
 }

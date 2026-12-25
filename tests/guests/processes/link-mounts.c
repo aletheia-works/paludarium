@@ -10,6 +10,7 @@
 #include <sys/inotify.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 /* A symbolic link on one tmpfs to a file, a folder or nothing on another:
@@ -64,6 +65,17 @@ static int heard(int fd) {
     }
     return any;
 }
+/* `openat2` from the folder `from`. */
+static int walked(const char *from, const char *path, uint64_t flags, uint64_t resolve) {
+    uint64_t how[3] = {flags, 0, resolve};
+    int folder = open(from, O_PATH | O_DIRECTORY);
+    long fd = syscall(437, folder, path, how, sizeof how);
+    int error = errno;
+    close(folder);
+    if (fd < 0) return error;
+    close((int)fd);
+    return 0;
+}
 static int moved(const char *from, const char *to) { return rename(from, to) ? errno : 0; }
 
 int main(void) {
@@ -103,6 +115,27 @@ int main(void) {
     int again = open("a/f", O_WRONLY | O_NONBLOCK);
     printf("a leased file, opened by the link: %d\n", again < 0 ? errno : 0);
     fcntl(fd, F_SETLEASE, F_UNLCK);
+    close(fd);
+
+    /* Without crossing a mount (`RESOLVE_NO_XDEV`), nor by a link
+     * (`RESOLVE_NO_SYMLINKS`). */
+    printf("the link itself, no mount crossed: %d\n", walked("a", "f", O_PATH | O_NOFOLLOW, 1));
+    printf("through the link, no mount crossed: %d\n", walked("a", "f", O_RDONLY, 1));
+    printf("through the link, no link either: %d\n", walked("a", "f", O_RDONLY, 1 | 4));
+    printf("the file, no mount crossed: %d\n", walked("b", "f", O_RDONLY, 1));
+
+    /* Links on the other file system, one of them of the file's inode
+     * number, take nothing from the file (`F_SET_RW_HINT`, `F_GET_RW_HINT`). */
+    uint64_t hint = 3, now = 0;
+    char name[32];
+    fd = open("b/f", O_RDWR);
+    check("hint", fd < 0 || fcntl(fd, 1036, &hint));
+    for (int i = 0; i < 64; i++) {
+        snprintf(name, sizeof name, "a/link%d", i);
+        check("many links", symlink("../b/f", name));
+    }
+    check("read the hint", fcntl(fd, 1035, &now));
+    printf("the file's write hint, links made: %d\n", (int)now);
     close(fd);
 
     printf("the link to the file's mount: %d\n", moved("a/f", "b/link"));

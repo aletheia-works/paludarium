@@ -8385,7 +8385,7 @@ fn check_held(
     // walks up from where it was, the file itself still the object it was
     // (a memfd is in no hierarchy).
     if let Some(path) = removed {
-        let device = files.fs().device(path);
+        let device = files.fs().device_at(path, false);
         crate::landlock::check_with(
             &creds.landlock,
             &|p| {
@@ -8405,7 +8405,7 @@ fn check_held(
     let device = match removed {
         Some(path) => file
             .mount_device()
-            .unwrap_or_else(|| files.fs().device(path)),
+            .unwrap_or_else(|| files.fs().device_at(path, false)),
         None => file
             .as_any()
             .and_then(|any| any.downcast_ref::<crate::memfd::Memfd>())

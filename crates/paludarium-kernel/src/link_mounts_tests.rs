@@ -442,6 +442,50 @@ fn a_file_covered_since_its_open_tells_the_mount_it_was_opened_on() {
         );
     }
 }
+/// A walk from the file's folder crosses no mount to reach it, unless one is
+/// mounted there, and a removed file cannot be linked again (`ENOENT`), but
+/// in another mount (`EXDEV`).
+#[test]
+fn a_file_is_in_the_mount_of_its_folder_whatever_its_device() {
+    const NO_XDEV: u64 = 1;
+    const FOLDER: u64 = 0o200_000;
+    let walk = |e: &mut Env, folder: &str, path: &str| {
+        let fd = e.on(OPEN, folder, [FOLDER, 0]) as u64;
+        for (i, word) in [0, 0, NO_XDEV].into_iter().enumerate() {
+            e.m.write_u64(GuestAddr(OUT + i as u64 * 8), word).unwrap();
+        }
+        let at = e.put(0, path);
+        e.call(437, [fd, at, OUT, 24, 0])
+    };
+    for row in &ROWS {
+        let mut e = row.env();
+        let (name, path) = (row.name, row.names[0]);
+        let (folder, file) = path.rsplit_once('/').unwrap();
+        let folder = if folder.is_empty() { "/" } else { folder };
+        assert!(walk(&mut e, folder, file) >= 0, "{name}");
+        // A mount of the same file system is another mount.
+        if let Some((_, point)) = row.made {
+            assert_eq!(walk(&mut e, "/", &path[1..]), -18, "{name} {point}");
+        }
+        assert_eq!(e.on(MKDIR, "/elsewhere", [0o755, 0]), 0);
+        let (at, kind) = (e.put(1, "/elsewhere"), e.put(2, "tmpfs"));
+        assert_eq!(e.call(MOUNT, [at, at, kind, 0, 0]), 0);
+        let fd = e.on(OPEN, path, [0, 0]);
+        assert_eq!(e.on(87, path, [0, 0]), 0, "{name}");
+        let own = format!("/proc/self/fd/{fd}");
+        for (new, error) in [
+            (format!("{folder}/again"), -2),
+            ("/elsewhere/again".into(), -18),
+        ] {
+            let (from, to) = (e.put(1, &own), e.put(2, &new));
+            assert_eq!(
+                e.call(265, [HERE, from, HERE, to, 0x400]),
+                error,
+                "{name} {new}"
+            );
+        }
+    }
+}
 /// The same for a lease, which another mount made since does not hide.
 #[test]
 fn a_lease_is_broken_by_an_open_of_its_file_alone_wherever_it_is_mounted() {

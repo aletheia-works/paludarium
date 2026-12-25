@@ -150,7 +150,32 @@ int main(void) {
            linkat(AT_FDCWD, "a/g", AT_FDCWD, "b/i", AT_SYMLINK_FOLLOW) ? errno : 0);
     printf("a hard link of the link to the bind in its mount: %d\n", linkat(AT_FDCWD, "a/bound", AT_FDCWD, "a/j", 0) ? errno : 0);
     printf("a hard link of the link to the bind in the bind: %d\n", linkat(AT_FDCWD, "a/bound", AT_FDCWD, "c/k", 0) ? errno : 0);
-    check("clean", umount("c") || rmdir("c") || unlink("twice") || umount("a") || umount("b") || rmdir("a") || rmdir("b") || chdir("/") || rmdir(dir));
+
+    /* A bind mount of the same file system is another mount: to a walk, a
+     * rename and a hard link, but for a name it is mounted on. */
+    check("inner bind", mkdir("a/e", 0755) || mkdir("a/z", 0755) || mount("a/d", "a/e", NULL, MS_BIND, NULL));
+    printf("a folder, no mount crossed: %d\n", walked("a", "d", O_RDONLY, 1));
+    printf("a bind mount of it, no mount crossed: %d\n", walked("a", "e", O_RDONLY, 1));
+    printf("up from the bind mount, no mount crossed: %d\n", walked("a/e", "..", O_RDONLY, 1));
+    printf("a folder to the bind: %d\n", moved("a/z", "c/z"));
+    printf("a folder onto the inner bind: %d\n", moved("a/z", "a/e"));
+    fd = open("a/file", O_RDWR | O_CREAT, 0644);
+    check("cover", fd < 0 || close(open("a/cover", O_RDWR | O_CREAT, 0644)));
+    struct statx held = {0};
+    uint64_t opened, own = mount_of("a", 0);
+    check("bind over the file", mount("a/cover", "a/file", NULL, MS_BIND, NULL));
+    check("statx", statx(fd, "", AT_EMPTY_PATH, 0x1000, &held));
+    memcpy(&opened, (const char *)&held + 144, sizeof opened);
+    printf("the mount of a file since covered: %s\n", opened == own ? "its own" : "another");
+    printf("the mount at its name: %s\n", mount_of("a/file", 0) == own ? "its own" : "another");
+    check("unlink", umount("a/file") || unlink("a/file"));
+    snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+    printf("a removed file linked in its mount: %d\n",
+           linkat(AT_FDCWD, name, AT_FDCWD, "a/file", AT_SYMLINK_FOLLOW) ? errno : 0);
+    printf("a removed file linked in the bind: %d\n",
+           linkat(AT_FDCWD, name, AT_FDCWD, "c/file", AT_SYMLINK_FOLLOW) ? errno : 0);
+    close(fd);
+    check("clean", umount("a/e") || umount("c") || rmdir("c") || unlink("twice") || umount("a") || umount("b") || rmdir("a") || rmdir("b") || chdir("/") || rmdir(dir));
     printf("the end\n");
     return 0;
 }

@@ -5543,8 +5543,9 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 && d.file
                     .as_any()
                     .is_none_or(|v| !v.is::<crate::memfd::Memfd>());
-            let link = (d.file.as_any()).is_some_and(|v| v.is::<LinkPath>());
-            if named && device_at(c, &d.path, !link) == device_at(c, &new, false) {
+            let on = || (d.file.mount_held()).unwrap_or_else(|| mount_of_name(c, &d.path));
+            let new_name = crate::permissions::trimmed(&new);
+            if named && on() == mount_of_name(c, new_name) {
                 let stat = d.file.stat()?;
                 if c.processes.sysctls.protected_hardlinks() {
                     crate::permissions::may_link(&c.process.credentials, &stat)?;
@@ -11026,7 +11027,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (old_dir, &old_raw),
                 (new_dir, &new_raw),
                 flags,
-                || device_at(c, &old, false) == device_at(c, &new, false),
+                || mount_of_name(c, &old) == mount_of_name(c, &new),
             )?;
             // A filesystem here refuses RENAME_WHITEOUT (EINVAL), but Linux
             // first refuses a name RENAME_NOREPLACE would replace, also for
@@ -11040,7 +11041,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // Landlock's check (`hook_path_rename`) of names that are there
             // as the flags ask, on one filesystem.
             if c.process.credentials.landlock != Default::default()
-                && device_at(c, &old, false) == device_at(c, &new, false)
+                && mount_of_name(c, &old) == mount_of_name(c, &new)
                 && let (Some((old_path, Some(old_stat))), Some((new_path, new_stat))) =
                     (landlock_named(c, &old), landlock_named(c, &new))
                 && (flags & 1 == 0 || new_stat.is_none())
@@ -14071,9 +14072,15 @@ enum Up {
 }
 /// The mount `path` is on, for `RESOLVE_NO_XDEV`: procfs, devtmpfs and
 /// devpts, which Linux mounts at `/proc`, `/dev` and `/dev/pts`, or the
-/// guest's own mounts ([`device_at`]). A last symbolic link is on its own,
+/// guest's own mounts. A last symbolic link is on its own,
 /// whatever it leads to.
 fn mount_of(c: &Context<'_>, path: &[u8]) -> u64 {
+    mount_holding(c, path, false)
+}
+/// [`mount_of`], with a last link followed if `follow`: the guest's own by
+/// their IDs, as the files of a mount can be of several devices, and those of
+/// one device in several mounts.
+fn mount_holding(c: &Context<'_>, path: &[u8], follow: bool) -> u64 {
     let under = |root: &[u8]| {
         path.strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
@@ -14081,14 +14088,20 @@ fn mount_of(c: &Context<'_>, path: &[u8]) -> u64 {
     if under(b"/proc") {
         u64::MAX
     } else if in_shm(path) {
-        device_at(c, path, false)
+        c.files.fs().mount_id_at(path, follow)
     } else if under(b"/dev/pts") {
         u64::MAX - 1
     } else if under(b"/dev") {
         u64::MAX - 2
     } else {
-        device_at(c, path, false)
+        c.files.fs().mount_id_at(path, follow)
     }
+}
+/// The mount of the directory that holds the name `path`, whatever is mounted
+/// on the name: the one a new or renamed name is made in.
+fn mount_of_name(c: &Context<'_>, path: &[u8]) -> u64 {
+    let end = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+    mount_holding(c, &path[..end.max(1).min(path.len())], true)
 }
 /// The path `openat2` opens for `raw` from `dir` with the `RESOLVE_*` flags
 /// `resolve`, as Linux's walk with them (`LOOKUP_NO_XDEV` and the rest)

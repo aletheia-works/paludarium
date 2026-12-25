@@ -456,8 +456,8 @@ static void on_the_way(void) {
         need(mount("none", at, "tmpfs", 0, NULL), "covered");
         need(mkdir(part_of[0], 0755), "d");
         for (int which = 1; which < 3; which++) {
-            from = open(program, O_RDONLY), copy = open(part_of[which], O_CREAT | O_WRONLY, 0755);
-            need(from, "program");
+            from = open("/proc/self/exe", O_RDONLY), copy = open(part_of[which], O_CREAT | O_WRONLY, 0755);
+            need(from, "exe");
             need(copy, "copy");
             for (ssize_t n; (n = read(from, part, sizeof part)) > 0;) need(write(copy, part, n), "copy");
             close(from);

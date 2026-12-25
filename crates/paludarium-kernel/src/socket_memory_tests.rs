@@ -2630,3 +2630,25 @@ fn answers_past_the_memory_limit_come_as_they_are_read() {
     }
     assert_eq!(meter.used(), rest);
 }
+
+/// A connection the host fails for want of its own memory tells a send so,
+/// once: that is not the limit, and ends no process.
+#[test]
+fn a_connection_that_fails_with_enomem_ends_no_process() {
+    for open in [false, true] {
+        let (mut f, meter) = limited(&["127.0.0.1"], PLENTY);
+        let fd = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 9);
+        let _ = f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]);
+        let stream = Arc::clone(&f.host.streams.lock().unwrap()[0]);
+        if open {
+            stream.connected(None);
+        }
+        stream.fail(Errno::ENOMEM);
+        // With `MSG_NOSIGNAL`.
+        let sent = [100, 100, 0].map(|len| f.ret(SENDTO, [fd, DATA + 0x1000, len, 0x4000, 0, 0]));
+        let [first, later] = [Errno::ENOMEM, Errno::EPIPE].map(Errno::to_syscall_return);
+        assert_eq!(sent, [first, later, later], "{open}");
+        assert_eq!(meter.used(), 0);
+    }
+}

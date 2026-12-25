@@ -5303,8 +5303,9 @@ impl InetSocket {
         } else {
             stream.write_ended(bytes)
         };
-        // The memory limit has no room for them: none is queued.
-        if written == Err(Errno::ENOMEM) {
+        // The memory limit has no room for them: none is queued. A failed
+        // connection's error, which may be the same, is not that.
+        if written == Err(Errno::ENOMEM) && !matches!(stream.phase(), Phase::Failed(_)) {
             return Err(crate::socket_memory::over());
         }
         let end = written.as_ref().ok().map(|&(_, end)| end);

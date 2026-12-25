@@ -220,6 +220,14 @@ pub fn mount_device(mounts: &[MountPoint], path: &[u8]) -> u64 {
         .max_by_key(|(_, m)| m.path.len())
         .map_or(1, |(i, _)| i as u64 + 1)
 }
+/// Where the walk of an open ended ([`FileSystem::open_on_device`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reached {
+    /// The device that tells the file from those of the same inode number.
+    pub device: u64,
+    /// The device of the mount among [`FileSystem::mounts`] it is in.
+    pub mount: u64,
+}
 pub trait FileSystem: HostFs {
     /// This filesystem seen by a process whose root is the directory at
     /// `root`, a resolved path from the machine's root ([`HostFs::root`]):
@@ -244,6 +252,11 @@ pub trait FileSystem: HostFs {
     /// The mounts, root first, for `/proc/self/mountinfo`.
     fn mounts(&self) -> Vec<MountPoint> {
         vec![MountPoint::boot(0, b"/".to_vec(), "tmpfs")]
+    }
+    /// The device of files shown in the mounts that none of
+    /// [`Self::mounts`] has, if there can be any.
+    fn unlisted_device(&self) -> Option<u64> {
+        None
     }
     /// The device of the mount holding `path`, as `stat` gives it
     /// (`st_dev`): of the longest mount point here.
@@ -321,14 +334,13 @@ pub trait FileSystem: HostFs {
     ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
         Ok((self.open(path, flags, mode)?, None))
     }
-    /// [`HostFs::open`], and the device of the mount among [`Self::mounts`]
-    /// that the file is on where the open knows it.
+    /// [`HostFs::open`], and where its walk ended where the open knows it.
     fn open_on_device(
         &self,
         path: &[u8],
         flags: u32,
         mode: u32,
-    ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
+    ) -> Result<(Arc<dyn FileHandle>, Option<Reached>), Errno> {
         Ok((self.open(path, flags, mode)?, None))
     }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as

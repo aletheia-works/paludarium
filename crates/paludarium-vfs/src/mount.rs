@@ -151,15 +151,47 @@ impl MountedFs {
         }
         Ok((self.mounts.len(), &self.base, p.to_vec()))
     }
-    /// [`FileSystem::device`] of `p`, a path with every link followed: that
-    /// of the longest mount point above it, which are the first ones here.
-    /// An in-memory file shown in a mount ([`Self::route`]) is on that mount.
-    fn device_of(&self, p: &[u8]) -> u64 {
-        let on = |(point, _): &(Vec<u8>, _)| point != b"/" && (point == p || covered(p, point));
-        // The root's is the first, the in-memory one or a mount that covers it.
-        (self.mounts.iter().position(on)).map_or(1, |i| i as u64 + 2)
+    /// Whether a mount covers the in-memory root: the last one here.
+    fn root_covered(&self) -> bool {
+        self.mounts.last().is_some_and(|(point, _)| point == b"/")
+    }
+    /// The device of the files [`Self::route`] gives the number `i`: their
+    /// mount's as [`FileSystem::mounts`] numbers them, the root's first. Where a mount covers that, the files kept in memory that show
+    /// in it have the device after the last mount's
+    /// ([`FileSystem::unlisted_device`]).
+    fn number(&self, i: usize) -> u64 {
+        let last = self.mounts.len();
+        if !self.root_covered() && i == last || self.root_covered() && i + 1 == last {
+            1
+        } else if i == last {
+            i as u64 + 1
+        } else {
+            i as u64 + 2
+        }
+    }
+    /// The device of the mount that `p`, a path with every link followed, is
+    /// in, whose file is one of `i` ([`Self::route`]): another only for a file
+    /// kept in memory that shows in that mount.
+    fn mount_number(&self, p: &[u8], i: usize) -> u64 {
+        let on = |(point, _): &(Vec<u8>, _)| {
+            let hidden = self
+                .above
+                .as_ref()
+                .is_some_and(|above| covered(point, above));
+            !hidden && (point == p || covered(p, point))
+        };
+        let i = if i == self.mounts.len() {
+            self.mounts.iter().position(on).unwrap_or(i)
+        } else {
+            i
+        };
+        self.number(i)
     }
     fn raw_metadata(&self, p: &[u8]) -> Result<FileStat, Errno> {
+        self.routed_metadata(p).map(|(_, stat)| stat)
+    }
+    /// The status of the file at `p`, and the number [`Self::route`] gives.
+    fn routed_metadata(&self, p: &[u8]) -> Result<(usize, FileStat), Errno> {
         let (i, fs, relative) = self.route(p)?;
         let mut s = fs.metadata(&relative, false)?;
         if s.mode & 0o170000 == 0o120000
@@ -167,7 +199,7 @@ impl MountedFs {
         {
             s.size = target.len() as u64;
         }
-        Ok(s)
+        Ok((i, s))
     }
     fn raw_readlink(&self, p: &[u8]) -> Result<Vec<u8>, Errno> {
         let (i, fs, relative) = self.route(p)?;
@@ -309,7 +341,7 @@ impl FileSystem for MountedFs {
         p: &[u8],
         f: u32,
         m: u32,
-    ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
+    ) -> Result<(Arc<dyn FileHandle>, Option<Reached>), Errno> {
         if f & (64 | 65536) == 64 | 65536 {
             return Err(Errno::EINVAL);
         }
@@ -317,18 +349,32 @@ impl FileSystem for MountedFs {
             return Err(Errno::EEXIST);
         }
         let p = self.resolve(p, f & 131072 == 0, f & 64 != 0)?;
-        let device = self.device_of(&p);
-        let (_, fs, p) = self.route(&p)?;
-        Ok((fs.open(&p, f, m)?, Some(device)))
+        let (i, fs, relative) = self.route(&p)?;
+        let reached = Reached {
+            device: self.number(i),
+            mount: self.mount_number(&p, i),
+        };
+        Ok((fs.open(&relative, f, m)?, Some(reached)))
+    }
+    fn unlisted_device(&self) -> Option<u64> {
+        (self.root_covered()).then(|| self.number(self.mounts.len()))
+    }
+    /// Of the files [`Self::route`] finds there, following no link.
+    fn device(&self, p: &[u8]) -> u64 {
+        self.route(p).map_or_else(
+            |_| mount_device(&self.mounts(), p),
+            |(i, ..)| self.number(i),
+        )
     }
     /// Of a path that leads nowhere, by the path itself.
     fn device_at(&self, p: &[u8], follow: bool) -> u64 {
         self.resolve(p, follow, true)
-            .map_or_else(|_| self.device(p), |p| self.device_of(&p))
+            .map_or_else(|_| self.device(p), |p| self.device(&p))
     }
     fn metadata_on(&self, p: &[u8], follow: bool) -> Result<(FileStat, u64), Errno> {
         let p = self.resolve(p, follow, false)?;
-        Ok((self.raw_metadata(&p)?, self.device_of(&p)))
+        let (i, stat) = self.routed_metadata(&p)?;
+        Ok((stat, self.number(i)))
     }
 }
 impl HostFs for MountedFs {
@@ -978,10 +1024,19 @@ mod mount_tests {
             };
             for (path, point) in [("/f", "/"), ("/a/f", "/a"), ("/longer/f", "/longer")] {
                 let (_, on) = fs.open_on_device(path.as_bytes(), 0o102, 0o600).unwrap();
-                assert_eq!(on, at(point.as_bytes()), "{path} {rooted}");
+                assert_eq!(
+                    on.map(|on| on.mount),
+                    at(point.as_bytes()),
+                    "{path} {rooted}"
+                );
+                assert_eq!(
+                    on.map(|on| on.device),
+                    at(point.as_bytes()),
+                    "{path} {rooted}"
+                );
             }
             let (_, on) = fs.open_on_device(b"/l", 0, 0).unwrap();
-            assert_eq!(on, at(b"/longer"), "{rooted}");
+            assert_eq!(on.map(|on| on.mount), at(b"/longer"), "{rooted}");
         }
     }
 }

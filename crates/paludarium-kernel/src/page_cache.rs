@@ -24,6 +24,7 @@ pub(crate) type Key = (u64, u64);
 const REGULAR: u32 = 0o100000;
 const O_TRUNC: u32 = 0o1000;
 const O_NONBLOCK: u32 = 0o4000;
+const O_NOFOLLOW: u32 = 0o400000;
 const O_APPEND: u32 = 0o2000;
 const O_PATH: u32 = 0o10000000;
 const EROFS: Errno = Errno(30);
@@ -1875,8 +1876,10 @@ fn reopened(
         return Err(error);
     }
     // Another file may have the name by now: a FIFO's open would wait.
-    let file = fs.open(&path, flags | O_NONBLOCK, 0)?;
-    let same = fs.device_at(&path, false) == *number && file.stat()?.inode == stat.inode;
+    // A link is not the file, whatever it leads to.
+    let (file, on) = fs.open_held(&path, flags | O_NONBLOCK | O_NOFOLLOW, 0)?;
+    let device = on.map_or_else(|| fs.device_at(&path, false), |on| on.device);
+    let same = device == *number && file.stat()?.inode == stat.inode;
     same.then_some(file).ok_or(error)
 }
 /// `inner.reopen(flags)`, or for a directory opened for writing by fanotify
@@ -2541,9 +2544,9 @@ impl CoherentFs {
     /// left goes ([`crate::write_hints`]).
     fn made(&self, path: &[u8]) {
         if !self.caches.write_hints.is_empty()
-            && let Ok(stat) = self.inner.metadata(path, false)
+            && let Ok((stat, device)) = self.inner.metadata_on(path, false)
         {
-            self.made_as(path, &stat);
+            self.caches.write_hints.forget((device, stat.inode));
         }
     }
     /// A file was made at `path` with `stat`, as [`Self::made`].
@@ -2674,7 +2677,6 @@ impl HostFs for CoherentFs {
         self.inner.root()
     }
     fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        const O_NOFOLLOW: u32 = 0o400000;
         const O_CREAT: u32 = 0o100;
         const O_EXCL: u32 = 0o200;
         const O_DIRECTORY: u32 = 0o200000;

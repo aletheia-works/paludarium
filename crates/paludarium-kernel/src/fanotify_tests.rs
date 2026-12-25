@@ -1044,7 +1044,7 @@ fn an_eviction_while_a_file_is_being_opened_keeps_its_mark() {
 
 /// An in-memory file system that calls itself ext4, whose marks may be
 /// evicted as tmpfs's may not, and which makes FIFOs on any host.
-struct Disk(paludarium_vfs::MemFs);
+pub(super) struct Disk(pub(super) paludarium_vfs::MemFs);
 
 /// The absolute path in [`Disk`]'s file system of `path` below its mount.
 fn at(path: &[u8]) -> Vec<u8> {

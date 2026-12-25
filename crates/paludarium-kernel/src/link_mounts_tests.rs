@@ -1,10 +1,12 @@
 //! A file reached through a symbolic link into another mount is on its own
 //! mount, and the link itself on the link's.
 #![allow(clippy::unwrap_used, clippy::panic)]
+use crate::fanotify_tests::Disk;
 use crate::nosymfollow_tests::Env;
 use crate::own_mount_tests::Folder;
 use paludarium_types::GuestAddr;
-use paludarium_vfs::HostFs as _;
+use paludarium_vfs::{HostFs as _, MemFs, MountedFs};
+use std::sync::Arc;
 
 const WRITE: u64 = 1;
 const OPEN: u64 = 2;
@@ -185,72 +187,254 @@ fn a_link_made_to_a_file_of_its_inode_number_keeps_the_files_write_hint() {
     assert_eq!(e.call(FCNTL, [fd, GET_HINT, OUT, 0, 0]), 0);
     assert_eq!(e.m.read_u64(GuestAddr(OUT)).unwrap(), 3);
 }
-/// A start-up mount on `/data`, with the machine's own in-memory file `f`
-/// shown in it.
-fn in_memory() -> Env {
-    let mut e = Env::new();
-    let base = paludarium_vfs::MemFs::new();
-    base.mkdir(b"/data", 0o755).unwrap();
-    drop(base.open(b"/data/f", 0o102, 0o644).unwrap());
-    let mut both = paludarium_vfs::MountedFs::new(base);
-    let other = std::sync::Arc::new(paludarium_vfs::MemFs::new());
-    both.mount(b"/data".to_vec(), other).unwrap();
-    e.k.files.set_file_system(std::sync::Arc::new(both));
-    e
+/// A file, each of its names, and a folder of the file system beside it.
+struct Row {
+    name: &'static str,
+    /// The mount of its file system, from start-up unless `made`, none (`""`) for the machine's
+    /// in-memory one, and its place there. It is made after others, so its
+    /// inode number is free in the file system beside.
+    file: (&'static str, &'static str),
+    /// The other start-up mounts.
+    others: &'static [&'static str],
+    /// A bind mount or a tmpfs to make at the second path.
+    made: Option<(&'static str, &'static str)>,
+    names: &'static [&'static str],
+    beside: &'static str,
+}
+const ROWS: [Row; 7] = [
+    Row {
+        name: "start-up",
+        file: ("/data", "/f"),
+        others: &[],
+        made: None,
+        names: &["/data/f"],
+        beside: "/",
+    },
+    Row {
+        name: "nested",
+        file: ("/a/b", "/f"),
+        others: &["/a"],
+        made: None,
+        names: &["/a/b/f"],
+        beside: "/a",
+    },
+    Row {
+        name: "in memory",
+        file: ("", "/data/f"),
+        others: &["/data"],
+        made: None,
+        names: &["/data/f"],
+        beside: "/data",
+    },
+    Row {
+        name: "in memory, the root covered",
+        file: ("", "/f"),
+        others: &["/"],
+        made: None,
+        names: &["/f"],
+        beside: "/",
+    },
+    Row {
+        name: "made on a start-up one",
+        file: ("/data/over", "/f"),
+        others: &["/data"],
+        made: Some(("tmpfs", "/data/over")),
+        names: &["/data/over/f"],
+        beside: "/data",
+    },
+    Row {
+        name: "bound",
+        file: ("/data", "/f"),
+        others: &[],
+        made: Some(("/data", "/bound")),
+        names: &["/bound/f", "/data/f"],
+        beside: "/",
+    },
+    Row {
+        name: "uncovered",
+        file: ("/a", "/b/f"),
+        others: &["/a/b"],
+        made: Some(("/a", "/bound")),
+        names: &["/bound/b/f"],
+        beside: "/a/b",
+    },
+];
+fn filled(fs: &MemFs, file: &str) {
+    for i in 0..60 {
+        drop(
+            fs.open(format!("/before{i}").as_bytes(), 0o102, 0o644)
+                .unwrap(),
+        );
+    }
+    if let Some(end) = file.rfind('/').filter(|&end| end > 0) {
+        fs.mkdir(&file.as_bytes()[..end], 0o755).unwrap();
+    }
+    drop(fs.open(file.as_bytes(), 0o102, 0o644).unwrap());
+}
+impl Row {
+    fn env(&self) -> Env {
+        let mut e = Env::new();
+        let (at, file) = self.file;
+        let base = MemFs::new();
+        if at.is_empty() {
+            filled(&base, file);
+        }
+        let mut fs = MountedFs::new(base);
+        // The outer ones first, as their folders hold the inner ones.
+        let mut points: Vec<_> = self.others.to_vec();
+        let made = self.made.is_some_and(|(_, point)| point == at);
+        points.extend((!at.is_empty() && !made).then_some(at));
+        points.sort_unstable();
+        for point in points {
+            let mounted = MemFs::new();
+            if point == at {
+                filled(&mounted, file);
+            }
+            if point == "/a" && at != "/a" {
+                mounted.mkdir(b"/b", 0o755).unwrap();
+            }
+            fs.mount(point.into(), Arc::new(Disk(mounted))).unwrap();
+        }
+        e.k.files.set_file_system(Arc::new(fs));
+        if let Some((what, point)) = self.made {
+            assert_eq!(e.on(MKDIR, point, [0o755, 0]), 0, "{}", self.name);
+            let (from, at, kind) = (e.put(1, what), e.put(2, point), e.put(3, "tmpfs"));
+            let flags = if what == "tmpfs" { 0 } else { 4096 };
+            assert_eq!(e.call(MOUNT, [from, at, kind, flags, 0]), 0);
+            if what == "tmpfs" {
+                for i in 0..60 {
+                    let name = format!("{point}/before{i}");
+                    assert_eq!(e.on(MKNOD, &name, [0o100_644, 0]), 0);
+                }
+                assert_eq!(e.on(MKNOD, self.names[0], [0o100_644, 0]), 0);
+            }
+        }
+        e
+    }
+    /// A file of the inode number of the row's in the other file system.
+    fn beside(&self, e: &mut Env) -> String {
+        let inode = |e: &mut Env, path: &str| {
+            assert_eq!(e.on(STAT, path, [OUT, 0]), 0, "{path}");
+            e.m.read_u64(GuestAddr(OUT + 8)).unwrap()
+        };
+        let own = inode(e, self.names[0]);
+        for i in 0..80 {
+            let path = format!("{}/beside{i}", self.beside.trim_end_matches('/'));
+            assert_eq!(e.on(MKNOD, &path, [0o100_644, 0]), 0, "{path}");
+            if inode(e, &path) == own {
+                return path;
+            }
+        }
+        panic!("{}: no file of inode {own}", self.name);
+    }
+}
+/// The device of `path` and the ID of its mount, the same however asked.
+fn place(e: &mut Env, path: &str) -> (u64, u64) {
+    let own = device(e, STAT, path);
+    assert_eq!(device(e, LSTAT, path), own, "lstat {path}");
+    let at = e.put(0, path);
+    assert_eq!(e.call(STATX, [HERE, at, 0, 0x1000, OUT]), 0);
+    let numbers = e.m.read_u64(GuestAddr(OUT + 136)).unwrap();
+    // A small device is its minor number alone.
+    assert_eq!(numbers, own << 32, "statx {path}");
+    let mount = e.m.read_u64(GuestAddr(OUT + 144)).unwrap();
+    for flags in [0, 0o10_000_000] {
+        let fd = e.on(OPEN, path, [flags, 0]) as u64;
+        assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+        let opened = e.m.read_u64(GuestAddr(OUT)).unwrap();
+        assert_eq!(opened, own, "fstat {flags:o} {path}");
+        assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+    }
+    (own, mount)
 }
 fn mount_another(e: &mut Env) {
     assert_eq!(e.on(MKDIR, "/new", [0o755, 0]), 0);
     let (at, kind) = (e.put(1, "/new"), e.put(2, "tmpfs"));
     assert_eq!(e.call(MOUNT, [at, at, kind, 0, 0]), 0);
 }
-/// A file the machine keeps in memory below a start-up mount stays one file
-/// to everything that tells files apart once anything else is mounted.
+/// Everything that tells files apart takes a file for one, by whatever name
+/// and once something else is mounted, and never for the file of the same
+/// inode number on the file system beside it.
 #[test]
-fn an_in_memory_file_in_a_start_up_mount_stays_the_same_once_another_is_made() {
+fn a_file_is_one_to_all_that_keep_something_of_it_wherever_it_is_mounted() {
     const FLOCK: u64 = 73;
     const EXCLUSIVE_NOW: u64 = 2 | 4;
-    let mut e = in_memory();
-    let place = |e: &mut Env| {
-        let at = e.put(0, "/data/f");
-        assert_eq!(e.call(STATX, [HERE, at, 0, 0x1000, OUT]), 0);
-        let mount = e.m.read_u64(GuestAddr(OUT + 144)).unwrap();
-        (device(e, STAT, "/data/f"), mount)
-    };
-    let before = place(&mut e);
-    assert_eq!(before.0, device(&mut e, STAT, "/data"));
-    let fd = e.on(OPEN, "/data/f", [2, 0]) as u64;
-    assert_eq!(e.call(WRITE, [fd, OUT, 5, 0, 0]), 5);
-    e.m.write_u64(GuestAddr(OUT), 3).unwrap();
-    assert_eq!(e.call(FCNTL, [fd, SET_HINT, OUT, 0, 0]), 0);
-    assert_eq!(e.call(FLOCK, [fd, EXCLUSIVE_NOW, 0, 0, 0]), 0);
-    // A shared mapping, written before the mount and after it.
-    let map = e.call6(9, [0, 4096, 3, 1, fd, 0]) as u64;
-    e.m.write(GuestAddr(map), b"A").unwrap();
-    let watch = e.call(294, [0o4000, 0, 0, 0, 0]) as u64;
-    let at = e.put(0, "/data/f");
-    assert!(e.call(254, [watch, at, 0x20, 0, 0]) >= 0);
-
-    mount_another(&mut e);
-    assert_eq!(place(&mut e), before);
-    assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
-    assert_eq!(e.m.read_u64(GuestAddr(OUT)).unwrap(), before.0);
-    let again = e.on(OPEN, "/data/f", [2, 0]) as u64;
-    assert!(e.call(0, [watch, OUT, 64, 0, 0]) > 0, "IN_OPEN");
-    assert_eq!(e.call(FCNTL, [again, GET_HINT, OUT, 0, 0]), 0);
-    assert_eq!(e.m.read_u64(GuestAddr(OUT)).unwrap(), 3);
-    assert_eq!(e.call(FLOCK, [again, EXCLUSIVE_NOW, 0, 0, 0]), -11);
-    e.m.write(GuestAddr(map + 1), b"B").unwrap();
-    assert_eq!(e.call(0, [again, OUT, 2, 0, 0]), 2);
-    let mut read = [0; 2];
-    e.m.read(GuestAddr(OUT), &mut read).unwrap();
-    assert_eq!(&read, b"AB");
+    for row in &ROWS {
+        let name = row.name;
+        let mut e = row.env();
+        let e = &mut e;
+        let twin = row.beside(e);
+        let fd = e.on(OPEN, row.names[0], [2, 0]) as u64;
+        assert_eq!(e.call(WRITE, [fd, OUT, 5, 0, 0]), 5, "{name}");
+        e.m.write_u64(GuestAddr(OUT), 3).unwrap();
+        assert_eq!(e.call(FCNTL, [fd, SET_HINT, OUT, 0, 0]), 0);
+        assert_eq!(e.call(FLOCK, [fd, EXCLUSIVE_NOW, 0, 0, 0]), 0);
+        let map = e.call6(9, [0, 4096, 3, 1, fd, 0]) as u64;
+        let watch = e.call(294, [0o4000, 0, 0, 0, 0]) as u64;
+        let at = e.put(0, row.names[0]);
+        assert!(e.call(254, [watch, at, 0x2, 0, 0]) >= 0);
+        let places: Vec<_> = row.names.iter().map(|path| place(e, path)).collect();
+        for (round, letter) in [(0, b"A"), (1, b"B")] {
+            if round == 1 {
+                mount_another(e);
+            }
+            e.m.write(GuestAddr(map), letter).unwrap();
+            // The file beside it, which has bytes of its own.
+            assert_ne!(place(e, &twin).0, places[0].0, "{name} {round}");
+            let other = e.on(OPEN, &twin, [2, 0]) as u64;
+            assert_eq!(e.call(FCNTL, [other, GET_HINT, OUT, 0, 0]), 0);
+            assert_eq!(e.m.read_u64(GuestAddr(OUT)).unwrap(), 0, "{name} {round}");
+            assert_eq!(e.call(FLOCK, [other, EXCLUSIVE_NOW, 0, 0, 0]), 0, "{name}");
+            e.m.write(GuestAddr(OUT), b"z").unwrap();
+            assert_eq!(e.call(WRITE, [other, OUT, 1, 0, 0]), 1);
+            assert_eq!(e.call(CLOSE, [other, 0, 0, 0, 0]), 0);
+            assert_eq!(e.call(0, [watch, OUT, 64, 0, 0]), -11, "{name} {round}");
+            for (path, before) in row.names.iter().zip(&places) {
+                let what = format!("{name}, {path}, {round}");
+                assert_eq!(place(e, path), *before, "{what}");
+                assert_eq!(before.0, places[0].0, "{what}");
+                let again = e.on(OPEN, path, [2, 0]) as u64;
+                assert_eq!(e.call(FCNTL, [again, GET_HINT, OUT, 0, 0]), 0);
+                assert_eq!(e.m.read_u64(GuestAddr(OUT)).unwrap(), 3, "{what}");
+                assert_eq!(
+                    e.call(FLOCK, [again, EXCLUSIVE_NOW, 0, 0, 0]),
+                    -11,
+                    "{what}"
+                );
+                assert_eq!(e.call(0, [again, OUT, 1, 0, 0]), 1);
+                let mut read = [0];
+                e.m.read(GuestAddr(OUT), &mut read).unwrap();
+                assert_eq!(&read, letter, "{what}");
+                assert_eq!(e.call(WRITE, [again, OUT, 1, 0, 0]), 1);
+                assert!(e.call(0, [watch, OUT, 64, 0, 0]) > 0, "{what}");
+                assert_eq!(e.call(CLOSE, [again, 0, 0, 0, 0]), 0);
+            }
+        }
+    }
 }
-/// The same for a lease taken before the mount.
+/// The same for a lease, which another mount made since does not hide.
 #[test]
-fn a_lease_on_an_in_memory_file_in_a_start_up_mount_is_broken_after_another() {
-    let mut e = in_memory();
-    let fd = e.on(OPEN, "/data/f", [0, 0]) as u64;
-    assert_eq!(e.call(FCNTL, [fd, 1024, 0, 0, 0]), 0);
-    mount_another(&mut e);
-    assert_eq!(e.on(OPEN, "/data/f", [1 | 0o4000, 0]), -11);
+fn a_lease_is_broken_by_an_open_of_its_file_alone_wherever_it_is_mounted() {
+    const F_SETLEASE: u64 = 1024;
+    const WRITE_NOW: u64 = 1 | 0o4000;
+    for row in &ROWS {
+        for another in [false, true] {
+            for path in row.names {
+                let mut e = row.env();
+                let twin = row.beside(&mut e);
+                let fd = e.on(OPEN, row.names[0], [0, 0]) as u64;
+                assert_eq!(e.call(FCNTL, [fd, F_SETLEASE, 0, 0, 0]), 0, "{}", row.name);
+                if another {
+                    mount_another(&mut e);
+                }
+                assert!(
+                    e.on(OPEN, &twin, [WRITE_NOW, 0]) >= 0,
+                    "{} {another}",
+                    row.name
+                );
+                let own = e.on(OPEN, path, [WRITE_NOW, 0]);
+                assert_eq!(own, -11, "{} {path} {another}", row.name);
+            }
+        }
+    }
 }

@@ -12,6 +12,7 @@
 //! (`follow_dotdot`).
 use crate::spellings::{Names, Spellings, last_name, renamed_last};
 use crate::*;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -415,7 +416,7 @@ pub struct FoundMount {
     pub mount: HeldMount,
     /// What keeps it in use: none for one from start-up.
     pub pin: Option<MountPin>,
-    /// Its device ([`FileSystem::device`]).
+    /// The device of the file opened, which its own file system has.
     pub device: u64,
 }
 
@@ -1106,6 +1107,9 @@ impl MountTable {
         let below = numbers.unique();
         let namespace = FIRST_NAMESPACE_ID;
         let mounts = lower.mounts();
+        if let Some(device) = lower.unlisted_device() {
+            lock(&numbers.minors).insert(u64::from(paludarium_types::device_numbers(device).1));
+        }
         let entries = mounts
             .iter()
             .map(|m| {
@@ -1865,34 +1869,45 @@ impl NamespacedFs {
             true,
         )?;
         let (fs, at) = self.backing(&entries, &loc);
-        let file = fs.open(&at, flags, mode)?;
+        let (file, reached) = fs.open_on_device(&at, flags, mode)?;
+        let device = Self::own_device(&entries, &loc)
+            .or(reached.map(|reached| reached.device))
+            .unwrap_or_else(|| self.device_of(&entries, &loc));
         let mount = HeldMount(Arc::clone(&self.entry(&entries, &loc).token) as Arc<dyn Pinned>);
         let pin = loc.at.is_some().then(|| mount.pin());
-        let device = self.device_of(&entries, &loc);
         Ok((file, FoundMount { mount, pin, device }))
     }
     /// The boot mount a call on `path` that goes straight through
-    /// ([`Self::fast_found`]) reaches, a link into another one followed: the
-    /// only one there is without a lookup.
-    fn boot_reached(&self, entries: &[Entry], path: &[u8], follow: bool) -> usize {
+    /// ([`Self::fast_found`]) reaches, and its place there, a link into
+    /// another one followed: the only one there is without a lookup.
+    fn boot_reached<'a>(
+        &self,
+        entries: &[Entry],
+        path: &'a [u8],
+        follow: bool,
+    ) -> (usize, Cow<'a, [u8]>) {
         let one = entries.iter().filter(|e| !e.runtime()).nth(1).is_none();
-        let reached = (!one).then(|| self.view.device_at(path, follow));
-        let reached = reached.and_then(|reached| {
-            (entries.iter()).position(
-                |e| matches!(e.backing, Backing::Boot { device, .. } if device == reached),
-            )
-        });
-        reached.unwrap_or_else(|| self.table.boot_index(entries, path))
+        let place = (!one || self.lower.unlisted_device().is_some())
+            .then(|| self.view.walk_end(path, follow))
+            .flatten()
+            .map_or(Cow::Borrowed(path), |(place, _)| Cow::Owned(place));
+        (self.table.boot_index(entries, &place), place)
     }
-    /// The device of the mount that holds `loc`.
-    fn device_of(&self, entries: &[Entry], loc: &Loc) -> u64 {
-        match loc.at.map(|i| &entries[i].backing) {
-            Some(Backing::Memory(sb)) => sb.device(),
-            Some(Backing::Generated(fs)) => fs.0.device,
-            // Its own boot mount's, whose files it shows (not those below).
-            Some(Backing::Lower { device, .. }) => *device,
-            _ => self.lower.device(&self.backing(entries, loc).1),
+    /// The device of the file system `loc` is on, none for the lower one's, which
+    /// tells it of each file.
+    fn own_device(entries: &[Entry], loc: &Loc) -> Option<u64> {
+        match loc.at.map(|i| &entries[i].backing)? {
+            Backing::Memory(sb) => Some(sb.device()),
+            Backing::Generated(fs) => Some(fs.0.device),
+            Backing::Boot { .. } | Backing::Lower { .. } => None,
         }
+    }
+    /// The device of the file at `loc`.
+    fn device_of(&self, entries: &[Entry], loc: &Loc) -> u64 {
+        Self::own_device(entries, loc).unwrap_or_else(|| {
+            let (fs, path) = self.backing(entries, loc);
+            fs.device(&path)
+        })
     }
     /// `call` straight through when [`Self::fast_for`] `paths`: its result,
     /// but for a missing file (`ENOENT`, `ENOTDIR`) with mounts in `/proc`,
@@ -4721,7 +4736,13 @@ impl FileSystem for NamespacedFs {
         {
             return Err(Errno::ENOENT);
         }
-        Ok((self.lstat(&entries, &loc)?, self.device_of(&entries, &loc)))
+        match Self::own_device(&entries, &loc) {
+            Some(device) => Ok((self.lstat(&entries, &loc)?, device)),
+            None => {
+                let (fs, path) = self.backing(&entries, &loc);
+                fs.metadata_on(&path, false)
+            }
+        }
     }
     fn mount_id(&self, path: &[u8]) -> u64 {
         self.mount_id_at(path, true)
@@ -4732,12 +4753,12 @@ impl FileSystem for NamespacedFs {
     fn mount_on(&self, path: &[u8], follow: bool) -> (u64, u64) {
         let entries = self.table.snapshot();
         if self.fast_found(path, follow) {
-            let entry = &entries[self.boot_reached(&entries, path, follow)];
-            let device = match entry.backing {
-                Backing::Boot { device, .. } => device,
-                _ => self.lower.device(path),
+            let (on, place) = self.boot_reached(&entries, path, follow);
+            let device = match (&place, &entries[on].backing) {
+                (Cow::Borrowed(_), Backing::Boot { device, .. }) => *device,
+                _ => self.lower.device(&place),
             };
-            return (device, entry.id());
+            return (device, entries[on].id());
         }
         let loc = self.locate(&entries, path, follow);
         (self.device_of(&entries, &loc), self.id_of(&entries, &loc))
@@ -4745,7 +4766,7 @@ impl FileSystem for NamespacedFs {
     fn mount_root(&self, path: &[u8]) -> Vec<u8> {
         let entries = self.table.snapshot();
         if self.fast_found(path, true) {
-            return entries[self.boot_reached(&entries, path, true)]
+            return entries[self.boot_reached(&entries, path, true).0]
                 .point
                 .clone();
         }
@@ -4764,7 +4785,7 @@ impl FileSystem for NamespacedFs {
         let entries = self.table.snapshot();
         if self.fast_found(path, true) {
             return Some(
-                entries[self.boot_reached(&entries, path, true)]
+                entries[self.boot_reached(&entries, path, true).0]
                     .token
                     .unique,
             );
@@ -4787,11 +4808,12 @@ impl FileSystem for NamespacedFs {
         };
         let (file, on) = opened?;
         let held = entries.iter().find_map(|e| match e.backing {
-            Backing::Boot { device, .. } if !e.runtime() && Some(device) == on => {
+            Backing::Boot { device, .. } => {
+                let reached = on.filter(|on| on.mount == device)?;
                 Some(FoundMount {
                     mount: HeldMount(Arc::clone(&e.token) as Arc<dyn Pinned>),
                     pin: None,
-                    device,
+                    device: reached.device,
                 })
             }
             _ => None,
@@ -4801,7 +4823,7 @@ impl FileSystem for NamespacedFs {
     fn held_mount(&self, path: &[u8], follow: bool) -> Option<HeldMount> {
         let entries = self.table.snapshot();
         let token = if self.fast_found(path, follow) {
-            &entries[self.boot_reached(&entries, path, follow)].token
+            &entries[self.boot_reached(&entries, path, follow).0].token
         } else {
             let itself = (!follow).then(|| self.walk(&entries, path, false, false, true));
             let loc = itself
@@ -4827,7 +4849,7 @@ impl FileSystem for NamespacedFs {
     fn mount_writer(&self, path: &[u8], follow: bool) -> Option<MountPin> {
         let entries = self.table.snapshot();
         let token = if self.fast_found(path, follow) {
-            &entries[self.boot_reached(&entries, path, follow)].token
+            &entries[self.boot_reached(&entries, path, follow).0].token
         } else {
             let loc = self.walk(&entries, path, follow, false, true).ok()?;
             &self.entry(&entries, &loc).token

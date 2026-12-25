@@ -285,10 +285,13 @@ impl FileSystem for MountedFs {
     }
     fn mounts(&self) -> Vec<MountPoint> {
         let mut out = Vec::new();
-        if !self.mounts.iter().any(|(root, _)| root == b"/") {
-            out.push(MountPoint::boot(0, b"/".to_vec(), "tmpfs"));
-        }
-        for (root, _) in &self.mounts {
+        // The root's first, as the others are on it: a mount's, which is the
+        // last here, or that of the files in memory.
+        let at_root = |(root, _): &&(Vec<u8>, _)| root == b"/";
+        let covered = self.mounts.iter().any(|m| at_root(&m));
+        let kind = if covered { "hostfs" } else { "tmpfs" };
+        out.push(MountPoint::boot(0, b"/".to_vec(), kind));
+        for (root, _) in self.mounts.iter().filter(|m| !at_root(m)) {
             out.push(MountPoint::boot(out.len(), root.clone(), "hostfs"));
         }
         out
@@ -307,13 +310,13 @@ impl FileSystem for MountedFs {
         }
         let p = self.resolve(p, f & 131072 == 0, f & 64 != 0)?;
         let (i, fs, p) = self.route(&p)?;
-        // As [`Self::mounts`] numbers them, the in-memory root first unless a
-        // mount covers it, whose number it has then.
+        // As [`Self::mounts`] numbers them, the root's first: the in-memory
+        // one, or a mount that covers it, whose number it has then.
         let root = self.mounts.iter().position(|(point, _)| point == b"/");
-        let index = match root {
-            Some(root) => i.min(root),
-            None if i == self.mounts.len() => 0,
-            None => i + 1,
+        let index = if i < root.unwrap_or(self.mounts.len()) {
+            i + 1
+        } else {
+            0
         };
         Ok((fs.open(&p, f, m)?, Some(index as u64 + 1)))
     }

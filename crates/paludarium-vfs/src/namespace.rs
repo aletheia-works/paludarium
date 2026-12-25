@@ -2262,13 +2262,17 @@ impl NamespacedFs {
             for entries in &tables {
                 let on: BTreeMap<u64, &Entry> = entries.iter().map(|e| (e.id(), e)).collect();
                 for e in entries.iter() {
-                    if let Some(on) = on.get(&e.parent).filter(|on| on.id() != e.id())
+                    let above = |on: &&&Entry| on.id() != e.id() && within(&e.point, &on.point);
+                    if let Some(on) = on.get(&e.parent).filter(above)
                         && let Some(base) = on.base()
                     {
                         let point = on.inside(&e.point);
                         // Not one from start-up that is where it was, on the
-                        // files of its parent or of another in them.
-                        if e.base() != Some(&point) {
+                        // files of its parent or of another in them. Where a
+                        // bind mount shows that place, the files are those
+                        // that it covered.
+                        let stays = e.start_up && on.start_up && e.base() == Some(&point);
+                        if !stays {
                             new.add(old, self.files_of(on), base, &point);
                         }
                     }

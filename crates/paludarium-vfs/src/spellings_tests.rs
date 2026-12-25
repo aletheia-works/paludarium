@@ -646,3 +646,99 @@ fn a_mount_is_found_as_this_host_spells_it() {
     assert!(is_there(&fs, "/data/dir/M/mark"));
     drop(host);
 }
+
+/// The mounts from start-up in any order they were given, one of them on the
+/// root or none, on hosts that tell spellings apart or not: the root's is the
+/// first, no lookup goes by the order, and a mount found by one spelling is
+/// found by every other one.
+#[test]
+fn mounts_from_start_up_are_found_in_any_order() {
+    let sets: [&[&str]; 8] = [
+        &[],
+        &["/"],
+        &["/data"],
+        &["/", "/data"],
+        &["/data", "/"],
+        &["/data/Dir/n", "/", "/data"],
+        &["/", "/data", "/data/Dir/n"],
+        &["/data", "/other", "/data/Dir/n"],
+    ];
+    for given in sets {
+        for tells in [false, true] {
+            let how = format!("{given:?} {tells}");
+            let mut mounted = MountedFs::new(MemFs::new());
+            for point in given {
+                let host = Folding::new(MemFs::new(), tells);
+                mounted
+                    .mount(point.as_bytes().to_vec(), Arc::new(host))
+                    .unwrap();
+            }
+            let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+            let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+            for name in ["/tmp", "/tmp/b", "/data", "/data/Dir", "/data/Dir/n"] {
+                let _ = fs.mkdir(name.as_bytes(), 0o755);
+            }
+            let mounts = fs.mounts();
+            fs.mount(b"/data/Dir/n", tmpfs(0)).unwrap();
+            put(&fs, "/data/Dir/n/above", b"");
+            assert!(is_there(&fs, "/data/Dir/n/above"), "{how}");
+            let folds = |point: &str| !tells && given.contains(&point);
+            // The directory `n` is in, and the one `Dir` is in.
+            // A mount from start-up is itself found by its own name alone.
+            let in_data = (folds("/data") || folds("/") && !given.contains(&"/data"))
+                && !given.contains(&"/data/Dir/n");
+            assert_eq!(is_there(&fs, "/data/Dir/N/above"), in_data, "{how}");
+            assert_eq!(is_there(&fs, "/data/DIR/N/above"), in_data, "{how}");
+            assert_eq!(mounts[0].path, b"/", "{how}");
+            assert_eq!((mounts[0].id, mounts[0].parent), (21, 1), "{how}");
+            let all = given.len() + usize::from(!given.contains(&"/"));
+            assert_eq!(mounts.len(), all, "{how}");
+            for m in &mounts {
+                let file = joined(&m.path, b"/mark");
+                let (_, on) = lower.open_on_device(&file, 0o102, 0o644).unwrap();
+                assert_eq!(on, Some(m.device), "{how}: {}", m.path.escape_ascii());
+                assert_eq!(lower.device(&file), m.device, "{how}");
+                assert!(m.parent == 1 || m.parent == 21, "{how}");
+            }
+        }
+    }
+}
+
+/// A mount from start-up, bound to where a bind mount shows the directory it is
+/// on, is found there by every spelling.
+#[test]
+fn a_start_up_mount_is_found_where_a_bind_shows_its_place() {
+    for rooted in [false, true] {
+        let host = MemFs::new();
+        for name in ["/Dir", "/Dir/n"] {
+            host.mkdir(name.as_bytes(), 0o755).unwrap();
+        }
+        host.open(b"/Dir/n/covered", 0o102, 0o644).unwrap();
+        let below = MemFs::new();
+        below.open(b"/there", 0o102, 0o644).unwrap();
+        let mut mounted = MountedFs::new(MemFs::new());
+        let host = Arc::new(Folding::new(host, false));
+        mounted.mount(b"/data".to_vec(), host).unwrap();
+        mounted
+            .mount(b"/data/Dir/n".to_vec(), Arc::new(Folding::new(below, true)))
+            .unwrap();
+        if rooted {
+            mounted
+                .mount(b"/".to_vec(), Arc::new(Folding::new(MemFs::new(), true)))
+                .unwrap();
+        }
+        let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+        let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+        for name in ["/tmp", "/tmp/b"] {
+            fs.mkdir(name.as_bytes(), 0o755).unwrap();
+        }
+        fs.bind(b"/data/Dir", b"/tmp/b", false).unwrap();
+        assert!(is_there(&fs, "/tmp/b/N/covered"), "{rooted}");
+        fs.bind(b"/data/Dir/n", b"/tmp/b/n", false).unwrap();
+        for name in ["n", "N"] {
+            let at = format!("/tmp/b/{name}");
+            assert!(is_there(&fs, &format!("{at}/there")), "{rooted} {at}");
+            assert!(!is_there(&fs, &format!("{at}/covered")), "{rooted}");
+        }
+    }
+}

@@ -102,7 +102,14 @@ static int map(int mode) {
 static int program(int mode) {
     static const uint64_t code[] = {0xb7, 0x95};
     uint64_t attr[16] = {1 | 2ull << 32, (uintptr_t)code, (uintptr_t)"GPL"};
-    return ONCE(mode, syscall(321L, 5L, attr, 128L));
+    if (mode != O_RDWR) return -1;
+    /* A ring closed before tells this task of its end a little later, and
+       Linux gives up a load that it interrupts. */
+    int fd, tries = 0;
+    do fd = (int)syscall(321L, 5L, attr, 128L);
+    while (fd < 0 && errno == EAGAIN && ++tries < 100);
+    if (fd < 0) printf("program: errno %d after %d more tries\n", errno, tries);
+    return fd;
 }
 static int namespace(int mode) { return mode ? -1 : path("/proc/self/ns/net", mode); }
 static int landlock(int mode) {

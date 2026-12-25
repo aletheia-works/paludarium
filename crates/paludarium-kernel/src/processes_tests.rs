@@ -15482,6 +15482,13 @@ mod id_reuse {
             };
             full.after(0);
             full.write("550000", 6);
+            // The queues of locks are one for all tests of the process, and
+            // name who waits by its ID: each of these has 1000 of its own.
+            static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+            let last = 1000 * LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let last = last.to_string();
+            let wrote = write(&mut full.k, &mut full.t, &full.m, LAST_PID, &last);
+            assert_eq!(wrote, last.len() as u64);
             let cpus = full.k.host.cpu_count();
             for n in 0..cpus + 2 {
                 let child = fork(&mut full.k, &mut full.t, &full.m);
@@ -15605,7 +15612,7 @@ mod id_reuse {
             full.children[0].1.tid,
         );
         let mem = Arc::clone(&full.children[0].2);
-        let (owner, other) = (tid + 1000, tid + 1001);
+        let (owner, other) = (tid + 500, tid + 501);
         let at = DATA + 0x800;
         mem.write(GuestAddr(at), &owner.to_le_bytes()).unwrap();
         let caller = |task, deadline| PiCaller {
@@ -15644,6 +15651,9 @@ mod id_reuse {
             assert_eq!(full.set(0, attr), 0);
             go.send(()).unwrap();
         });
+        // Another test's machine at this time has no task of its ID.
+        let mut another = Full::new();
+        another.normal(0);
         let unlocked = group.futexes.unlock_pi(&mem, at, true, &caller(owner, 0));
         assert_eq!(unlocked, Ok(0));
         let woken = [&first, &second].map(|waiter| waiter.state.load(SeqCst));

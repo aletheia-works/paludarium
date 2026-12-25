@@ -2406,6 +2406,10 @@ still follow 7.0 and are moving to master
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.
+  A file given at start-up that is kept in memory shows in the `--mount` at
+  its place, but a `rename` or `link` between it and a name among the host's
+  files there gives `EXDEV`, where one Linux mount takes both. This is being
+  implemented.
   The mounts from start-up (the root and each `--mount`) cannot be
   unmounted: `umount2` gives `EINVAL` when one is locked (in a mount
   namespace a new user namespace made, where the root is locked too, as

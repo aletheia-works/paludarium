@@ -47,6 +47,7 @@ pub(crate) enum File {
 }
 /// What a file shows of, as it was opened: the network, its AF_UNIX sockets,
 /// and the opener's user namespace, whose IDs the owners are shown in.
+#[derive(Clone)]
 pub(crate) struct Source {
     pub(crate) network: Option<Arc<Network>>,
     pub(crate) unix: Option<Arc<crate::unix::Names>>,
@@ -134,13 +135,24 @@ impl File {
     pub(crate) fn open(
         self,
         source: Source,
-        now: impl Fn() -> Option<u64> + Send + Sync + 'static,
+        now: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
         flags: u32,
-        kept: crate::proc_nodes::Opened,
+        kept: Arc<crate::proc_nodes::Opened>,
     ) -> crate::seq::SeqFile {
+        let again = {
+            let (source, now, kept) = (source.clone(), Arc::clone(&now), Arc::clone(&kept));
+            move |user, flags| {
+                let source = Source {
+                    user,
+                    ..source.clone()
+                };
+                self.open(source, Arc::clone(&now), flags, Arc::clone(&kept))
+            }
+        };
         let text = move || self.text(&source, now());
         crate::seq::SeqFile::open(Box::new(crate::seq::Lines(text)), flags)
             .keeping(kept)
+            .reopened_by(Box::new(again))
             .refusing_writes(paludarium_types::Errno::EACCES)
     }
     fn text(self, source: &Source, now: Option<u64>) -> Vec<u8> {

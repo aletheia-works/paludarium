@@ -513,32 +513,29 @@ still follow 7.0 and are moving to master
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the
   CI runners' kernels print them, so a program that expects 7.0's lines
   exactly sees two more.
-- **Roots of their own, in part**: once the task of a directory in its
-  `/proc` directory is gone, a path from there that ends at a directory of
-  the task without a name (`.`, `..` or the root itself) finds that
-  directory only for `stat`, `statx`, `open`, `chdir` and `fchdir`. Other
-  calls, `openat2` with `RESOLVE_*` flags, and a path that ends at a
-  directory of the task other than the process's or a thread's, `task`,
-  `fd`, `fdinfo`, `map_files`, `net` and `ns` look it up again by its path. That gives `ENOENT`, `ESRCH`
-  for the process's directory as the root, or the directory of a new task
-  given the same ID, where Linux finds the old directory. Such a `task`
-  keeps the owner the task had when the directory the walk started from
-  was taken, where Linux keeps the one its last lookup gave it. Below
-  `net` there, names are `ENOENT` and `..` leads out, where Linux still
-  finds them. Another root's `/proc` or `/dev` shows
-  the generated files only through a proc file system mounted there or a
-  bind mount of `/proc` or `/dev` (or a directory in them) made onto it
-  before. In a path that climbs above the root as written,
-  `..` in the generated files such a bind mount shows is taken from the
-  names as written, where Linux takes a `..` after a link in `/proc` (such
-  as `/proc/self/cwd`) from its target.
-  By a path relative to a process's directory in `/proc`, `access` of
+- **Roots of their own, in part**: once the task of a directory in its `/proc`
+  directory is gone, a path from there may end at a directory of the task
+  without a name (`.`, `..` or the root itself). `stat`, `statx`, `open`,
+  `chdir` and `fchdir` find that directory when it is the process's or a
+  thread's, `task`, `fd`, `fdinfo`, `map_files`, `net` or `ns`. Any other
+  directory, any other call and `openat2` with `RESOLVE_*` flags look it up
+  again by its path. That gives `ENOENT`, `ESRCH` for the process's directory
+  as the root, or the directory of a new task given the same ID, where Linux
+  finds the old directory. Such a `task` keeps the owner the task had when the
+  directory the walk started from was taken, where Linux keeps the one its
+  last lookup gave it. Below `net` there, names are `ENOENT` and `..` leads
+  out, where Linux still finds them. Another root's `/proc` or `/dev` shows
+  the generated files only through a proc file system mounted there or a bind
+  mount of `/proc` or `/dev` (or a directory in them) made onto it before. In
+  a path that climbs above the root as written, `..` in the generated files
+  such a bind mount shows is taken from the names as written, where Linux
+  takes a `..` after a link in `/proc` (such as `/proc/self/cwd`) from its
+  target. By a path relative to a process's directory in `/proc`, `access` of
   `cwd/.` and `cwd/..` is `ENOENT`, and so is every call that does not change
-  mounts for `cwd/NAME/..`; Linux finds them. `readlink` of a symbolic link
-  to such a link followed by `/` gives the target of the link in `/proc`,
-  where Linux gives `EINVAL`.
-  `fchroot` of a removed directory's descriptor is `ENOENT`, where Linux
-  makes it the root.
+  mounts for `cwd/NAME/..`; Linux finds them. `readlink` of a symbolic link to
+  such a link followed by `/` gives the target of the link in `/proc`, where
+  Linux gives `EINVAL`. `fchroot` of a removed directory's descriptor is
+  `ENOENT`, where Linux makes it the root.
 - **The program of a removed file, in part**: being implemented is what
   `/proc/<pid>/exe` leads to once the program's file has no name, or its
   mount is detached: `stat` and `open` of the link are `ENOENT`, where Linux

@@ -53,21 +53,14 @@ impl Nodes {
 /// An open file of `/proc/net`, whose mode and owner its network namespace
 /// keeps by its name there. The open file shows those it was opened with
 /// and what was changed through itself; such a change gives the namespace's
-/// file all three.
+/// file all three. An open by its link in `fd` is of the same inode, so it
+/// shares this.
 pub(crate) struct Opened {
     pub(crate) nodes: Arc<Nodes>,
     pub(crate) name: &'static [u8],
     pub(crate) stat: Mutex<FileStat>,
 }
 impl Opened {
-    /// Of another open of the same file, as this one shows it now.
-    pub(crate) fn again(&self) -> Self {
-        Self {
-            nodes: Arc::clone(&self.nodes),
-            name: self.name,
-            stat: Mutex::new(self.stat()),
-        }
-    }
     pub(crate) fn stat(&self) -> FileStat {
         *self.stat.lock().unwrap_or_else(PoisonError::into_inner)
     }

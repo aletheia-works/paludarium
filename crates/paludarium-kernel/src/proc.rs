@@ -2100,6 +2100,14 @@ impl std::ops::Deref for TaskInode {
     }
 }
 pub(crate) type Owner = Arc<TaskInode>;
+/// The inode of the open file `file` of a process's `/proc` directory.
+pub(crate) fn task_inode(file: &dyn std::any::Any) -> Option<&Owner> {
+    crate::seq::task_inode(file)
+        .or_else(|| file.downcast_ref::<GeneratedFile>()?.owner.as_ref())
+        .or_else(|| Some(&file.downcast_ref::<PagemapFile>()?.owner))
+        .or_else(|| Some(&file.downcast_ref::<MemFile>()?.owner))
+        .or_else(|| Some(&file.downcast_ref::<ClearRefsFile>()?.owner))
+}
 /// `stat` with `owner`'s user and group, and its number.
 pub(crate) fn owned(stat: FileStat, owner: &Owner) -> FileStat {
     let (uid, gid) = *owner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2241,6 +2249,11 @@ impl Held {
     /// another's.
     pub(crate) fn owned_by(self, owners: [(u32, u32); 2]) -> Self {
         Self { owners, ..self }
+    }
+    /// The same, a directory of mode `mode` owned by `owner`.
+    pub(crate) fn owned_now(mut self, mode: u32, owner: (u32, u32)) -> Self {
+        self.owners[usize::from(mode & 0o7777 != 0o555)] = owner;
+        self
     }
     /// Who owned its directory of mode `mode` when it was taken.
     pub(crate) fn owner(&self, mode: u32) -> (u32, u32) {

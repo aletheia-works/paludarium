@@ -18,6 +18,12 @@ const FORK: u64 = 57;
 const WAIT4: u64 = 61;
 const GETCWD: u64 = 79;
 const FCHDIR: u64 = 81;
+const MKDIR: u64 = 83;
+const FCHMOD: u64 = 91;
+const SETRESUID: u64 = 117;
+const PRCTL: u64 = 157;
+const MOUNT: u64 = 165;
+const PATH_ONLY: u64 = 0o10_000_000;
 const PREAD: u64 = 17;
 const READLINK: u64 = 89;
 const GETDENTS64: u64 = 217;
@@ -104,6 +110,7 @@ fn a_childs_descriptor_of_a_file_of_self_is_its_parents() {
     let held: Vec<_> = [
         ("/proc/self/stat", "/proc/1/stat"),
         ("/proc/thread-self/stat", "/proc/1/task/1/stat"),
+        ("/proc//thread-self/stat", "/proc/1/task/1/stat"),
         ("/proc/net/dev", "/proc/1/net/dev"),
         ("/proc/mounts", "/proc/1/mounts"),
     ]
@@ -161,16 +168,23 @@ fn an_open_fd_directory_counts_its_tasks_descriptors_at_each_fstat() {
     assert_eq!(e.call(CLOSE, [more, 0, 0, 0, 0]), 0);
     assert_eq!(size(&mut other, own), first);
 }
-/// Runs `opens` in a process that shares the caller's table, and ends it.
-fn opened_by_the_ended<T>(e: &mut Env, opens: impl FnOnce(&mut Env) -> T) -> (i64, T) {
+/// A process that shares the caller's table, and its number.
+fn sharing(e: &mut Env) -> (Env, i64) {
     const SHARED: u64 = 0x400 | 17;
     let pid = e.call(CLONE, [SHARED, 0, 0, 0, 0]);
     let (mut k, t) = e.k.take_child().unwrap();
     let m = k.take_spawn_memory().unwrap();
-    let mut other = Env { k, t, m };
-    let opened = opens(&mut other);
+    (Env { k, t, m }, pid)
+}
+fn end(other: &mut Env) {
     other.k.finish_thread(&mut other.t, &other.m);
     other.k.complete_process(ExitStatus::Exited(0));
+}
+/// Runs `opens` in a process that shares the caller's table, and ends it.
+fn opened_by_the_ended<T>(e: &mut Env, opens: impl FnOnce(&mut Env) -> T) -> (i64, T) {
+    let (mut other, pid) = sharing(e);
+    let opened = opens(&mut other);
+    end(&mut other);
     assert_eq!(e.call(WAIT4, [pid as u64, 0, 0, 0, 0]), pid);
     (pid, opened)
 }
@@ -194,6 +208,7 @@ fn a_link_to_a_file_of_an_ended_process_leads_to_it_still() {
         ("/proc/thread-self/stat", "/task/E/stat", 0, -3),
         ("/proc/net/dev", "/net/dev", 0, 64),
         ("/proc/mounts", "/mounts", -22, 0),
+        ("/proc/thread-self/pagemap", "/task/E/pagemap", -3, 0),
     ];
     let (pid, held) =
         opened_by_the_ended(&mut e, |other| rows.map(|(path, ..)| open(other, path, 0)));
@@ -207,6 +222,9 @@ fn a_link_to_a_file_of_an_ended_process_leads_to_it_still() {
             assert_eq!(got, read, "{path}");
         }
     }
+    // One opened again is the same file, and is unlinked with it.
+    let again = open(&mut e, &format!("/proc/self/fd/{}", held[9]), 0);
+    assert_eq!(link(&mut e, again), named("/task/E/stat"));
     // A lookup of a name there takes the file out of the dentry cache, but
     // not one that the directory itself refuses.
     assert_eq!(whose(&mut e, held[0], "stat"), -3);
@@ -214,6 +232,90 @@ fn a_link_to_a_file_of_an_ended_process_leads_to_it_still() {
     assert_eq!(whose(&mut e, held[1], "stat"), -2);
     assert_eq!(link(&mut e, held[9]), named("/task/E/stat (deleted)"));
     assert_eq!(link(&mut e, held[8]), named("/status"));
+    assert_eq!(link(&mut e, again), named("/task/E/stat (deleted)"));
+    let later = open(&mut e, &format!("/proc/self/fd/{again}"), 0);
+    assert_eq!(link(&mut e, later), named("/task/E/stat (deleted)"));
+    assert_eq!(whose(&mut e, held[1], "pagemap"), -2);
+    assert_eq!(link(&mut e, held[12]), named("/task/E/pagemap (deleted)"));
+}
+/// A file of `net` is its network namespace's, whatever its task has left.
+#[test]
+fn a_file_of_net_opens_again_as_the_same_inode() {
+    let mut e = Env::new();
+    let ([dev, snmp], pid) = {
+        let mut other = sharing(&mut e);
+        let held = ["/proc/net/dev", "/proc/net/snmp"].map(|path| open(&mut other.0, path, 0));
+        end(&mut other.0);
+        (held, other.1)
+    };
+    // A zombie has left its namespaces.
+    let zombies = open(&mut e, &format!("/proc/self/fd/{dev}"), 0);
+    assert_eq!(e.call(PREAD, [zombies, OUT, 64, 0, 0]), 64);
+    assert_eq!(e.call(WAIT4, [pid as u64, 0, 0, 0, 0]), pid);
+    let by = |fd| format!("/proc/self/fd/{fd}");
+    let place = open(&mut e, &by(dev), PATH_ONLY);
+    let read = open(&mut e, &by(place), 0);
+    assert_eq!(e.call(PREAD, [read, OUT, 64, 0, 0]), 64);
+    // `net/dev` has no open to write, and `net/snmp` has.
+    for fd in [dev, place, read] {
+        assert_eq!(e.on(OPEN, &by(fd), [1, 0]), -13);
+    }
+    assert!(e.on(OPEN, &by(snmp), [1, 0]) >= 0);
+    assert_eq!(e.call(FCHMOD, [read, 0o640, 0, 0, 0]), 0);
+    assert_eq!(e.call(FSTAT, [dev, OUT, 0, 0, 0]), 0);
+    assert_eq!(e.m.read_u64(GuestAddr(OUT + 24)).unwrap() as u32, 0o100_640);
+}
+/// `O_PATH` takes only the place of a zombie's file that no longer opens.
+#[test]
+fn a_zombies_file_that_does_not_open_has_a_place() {
+    let mut e = Env::new();
+    let (mut other, pid) = sharing(&mut e);
+    let rows = [("mounts", -22), ("pagemap", -3), ("mem", -3)];
+    let held = rows.map(|(name, _)| open(&mut other, &format!("/proc/self/{name}"), 0));
+    end(&mut other);
+    for ((name, refused), fd) in rows.into_iter().zip(held) {
+        for by in [format!("/proc/{pid}/{name}"), format!("/proc/self/fd/{fd}")] {
+            assert_eq!(e.on(OPEN, &by, [0, 0]), refused, "{by}");
+            let place = open(&mut e, &by, PATH_ONLY);
+            assert_eq!(link(&mut e, place), format!("/proc/{pid}/{name}"));
+            let again = format!("/proc/self/fd/{place}");
+            assert_eq!(e.on(OPEN, &again, [0, 0]), refused, "{by}");
+        }
+    }
+}
+/// Its owner is the one its last lookup found, not its open.
+#[test]
+fn a_directory_of_an_ended_process_opens_for_its_last_owner() {
+    let mut e = Env::new();
+    let become_user = |e: &mut Env| {
+        assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+        assert_eq!(e.call(PRCTL, [4, 1, 0, 0, 0]), 0);
+    };
+    let (_, [looked_up, not]) = opened_by_the_ended(&mut e, |other| {
+        let held = ["/proc/self/fd", "/proc/thread-self/fd"].map(|path| open(other, path, 0));
+        become_user(other);
+        assert_eq!(other.on(STAT, "/proc/self/fd", [OUT, 0]), 0);
+        held
+    });
+    become_user(&mut e);
+    assert!(e.on(OPEN, &format!("/proc/self/fd/{looked_up}"), [0, 0]) >= 0);
+    assert_eq!(e.on(OPEN, &format!("/proc/self/fd/{not}"), [0, 0]), -13);
+}
+#[test]
+fn a_directory_of_an_ended_process_stays_on_its_mount() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+    let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/p"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    let (_, fd) = opened_by_the_ended(&mut e, |other| open(other, "/tmp/p/thread-self", 0));
+    let mut inode = |fd| {
+        assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+        e.m.read_u64(GuestAddr(OUT + 8)).unwrap()
+    };
+    let number = inode(fd);
+    let again = open(&mut e, &format!("/proc/self/fd/{fd}"), 0);
+    assert_eq!(e.call(FSTAT, [again, OUT, 0, 0, 0]), 0);
+    assert_eq!(e.m.read_u64(GuestAddr(OUT + 8)).unwrap(), number);
 }
 /// A process that shares the table opens them, and ends.
 #[test]

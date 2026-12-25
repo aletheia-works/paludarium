@@ -67,6 +67,9 @@ pub(crate) type Writer = Box<dyn Fn(&[u8], u64) -> Result<(usize, u64), Errno> +
 /// operation reads, or the error it gives before it reads any.
 pub(crate) type Reads = Box<dyn Fn(usize, u64) -> Result<usize, Errno> + Send + Sync>;
 
+/// Opens a file again, for an opener of that user namespace with those flags.
+pub(crate) type Again = Box<dyn Fn(crate::users::UserNs, u32) -> SeqFile + Send + Sync>;
+
 /// How often what a file shows changed.
 pub(crate) type Changes = Box<dyn Fn() -> u64 + Send + Sync>;
 
@@ -121,7 +124,7 @@ struct State {
 pub(crate) struct SeqFile {
     /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
-    records: Arc<dyn Records>,
+    records: Box<dyn Records>,
     /// The access mode it was opened with (`O_RDONLY`, `O_WRONLY` or
     /// `O_RDWR`), which `F_GETFL` shows and a read or write checks.
     access: u32,
@@ -145,7 +148,9 @@ pub(crate) struct SeqFile {
     /// ([`crate::proc::Owners`]).
     owner: Option<crate::proc::Owner>,
     /// Its mode and owner, for a file of `/proc/net`, which keeps new ones.
-    kept: Option<crate::proc_nodes::Opened>,
+    kept: Option<Arc<crate::proc_nodes::Opened>>,
+    /// How such a file is opened again ([`Self::reopened_by`]).
+    again: Option<Again>,
     /// What a poll of it tells of, if it has one ([`Self::telling`]), and
     /// the change it was open at or a poll last told of, which a `dup` and
     /// a child share.
@@ -156,9 +161,6 @@ pub(crate) struct SeqFile {
 }
 impl SeqFile {
     pub(crate) fn open(records: Box<dyn Records>, flags: u32) -> Self {
-        Self::of(Arc::from(records), flags)
-    }
-    fn of(records: Arc<dyn Records>, flags: u32) -> Self {
         let path_only = flags & crate::files::O_PATH != 0;
         Self {
             position_lock: Mutex::default(),
@@ -179,6 +181,7 @@ impl SeqFile {
             stat: crate::proc::entry_stat(),
             owner: None,
             kept: None,
+            again: None,
             changes: None,
             state: Mutex::new(State {
                 pending: Vec::new(),
@@ -212,9 +215,16 @@ impl SeqFile {
             ..Self::open(records, flags)
         }
     }
+    /// The same, opened again by `again`.
+    pub(crate) fn reopened_by(self, again: Again) -> Self {
+        Self {
+            again: Some(again),
+            ..self
+        }
+    }
     /// The same, for a file of `/proc/net`, which keeps a new mode and
     /// owner in `kept`.
-    pub(crate) fn keeping(self, kept: crate::proc_nodes::Opened) -> Self {
+    pub(crate) fn keeping(self, kept: Arc<crate::proc_nodes::Opened>) -> Self {
         Self {
             kept: Some(kept),
             ..self
@@ -383,6 +393,17 @@ pub(crate) fn seq_opened(file: &dyn std::any::Any) -> bool {
     file.downcast_ref::<SeqFile>()
         .is_some_and(|file| file.seq_opened)
 }
+/// The open file `file` of `/proc/net` opened again with `flags` by an opener
+/// whose user namespace is `user`: of the same inode, whose network
+/// namespace it shows whatever has become of the task it was opened of.
+pub(crate) fn opened_again(
+    file: &dyn FileHandle,
+    user: crate::users::UserNs,
+    flags: u32,
+) -> Option<SeqFile> {
+    let again = file.as_any()?.downcast_ref::<SeqFile>()?.again.as_ref()?;
+    Some(again(user, flags))
+}
 /// Whether `file` keeps a new mode and owner itself ([`SeqFile::keeping`]).
 pub(crate) fn keeps(file: &dyn FileHandle) -> bool {
     file.as_any()
@@ -390,7 +411,7 @@ pub(crate) fn keeps(file: &dyn FileHandle) -> bool {
         .is_some_and(|file| file.kept.is_some())
 }
 /// The inode of `file`, if it is one of these of a process's `/proc`
-/// directory.
+/// directory ([`crate::proc::task_inode`]).
 pub(crate) fn task_inode(file: &dyn std::any::Any) -> Option<&crate::proc::Owner> {
     file.downcast_ref::<SeqFile>()?.owner.as_ref()
 }
@@ -603,19 +624,6 @@ impl FileHandle for SeqFile {
             (None, Some(owner)) => crate::proc::owned(self.stat, owner),
             (None, None) => self.stat,
         })
-    }
-    fn reopens(&self) -> bool {
-        self.kept.is_some()
-    }
-    /// Only one of `/proc/net`, whose inode is its network namespace's: the
-    /// same records from their start.
-    fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        let kept = self.kept.as_ref().ok_or(Errno(6))?;
-        Ok(Arc::new(
-            Self::of(Arc::clone(&self.records), flags)
-                .keeping(kept.again())
-                .refusing_writes(self.unwritable),
-        ))
     }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.kept

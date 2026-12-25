@@ -4,11 +4,14 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -20,12 +23,14 @@ static char letter(int pid) {
     return pid == parent ? 'P' : pid == child ? 'C' : pid == ended ? 'E' : '?';
 }
 /* `text` with the number of each process as its letter. */
-static void show(const char *what, const char *text, ssize_t length) {
+static void show(const char *what, char *text, ssize_t length) {
     printf("  %s ", what);
     if (length < 0) {
         printf("errno %d\n", errno);
         return;
     }
+    /* A link's target has no end of its own. */
+    text[length] = 0;
     for (ssize_t i = 0; i < length;) {
         int used = 0, pid = 0;
         if (text[i] >= '0' && text[i] <= '9' && sscanf(text + i, "%d%n", &pid, &used) == 1
@@ -50,18 +55,40 @@ static void whose(const char *what, int fd) {
     else printf("  %s %c\n", what, letter(atoi(text)));
     close(fd);
 }
+/* An open by the link `by` to write, and one with `flags` by way of a
+   descriptor that is only its place. */
+static void other_opens(char by[64], int flags) {
+    char text[512];
+    int place = open(by, O_PATH);
+    printf("  place %d\n", place < 0 ? errno : 0);
+    int write = open(by, O_WRONLY);
+    printf("  to write %d\n", write < 0 ? errno : 0);
+    if (write >= 0) close(write);
+    if (place < 0) return;
+    sprintf(by, "/proc/self/fd/%d", place);
+    show("place's link", text, readlink(by, text, sizeof text - 1));
+    int again = open(by, flags);
+    printf("  place's open %d\n", again < 0 ? errno : 0);
+    if (again >= 0 && !(flags & O_DIRECTORY)) whose("place's", again);
+    else if (again >= 0) close(again);
+    write = open(by, O_WRONLY);
+    printf("  place's to write %d\n", write < 0 ? errno : 0);
+    if (write >= 0) close(write);
+    close(place);
+}
 /* What the descriptor `fd` leads to in this process. */
 static void look(const char *name, int fd) {
     char again_by[64], text[512], names[4096];
     struct stat now = {0}, other = {0};
     printf("%c %s\n", letter(getpid()), name);
     sprintf(again_by, "/proc/self/fd/%d", fd);
-    show("link", text, readlink(again_by, text, sizeof text));
-    show("itself", text, readlinkat(fd, "", text, sizeof text));
+    show("link", text, readlink(again_by, text, sizeof text - 1));
+    show("itself", text, readlinkat(fd, "", text, sizeof text - 1));
     int r = fstat(fd, &now) ? errno : 0;
     printf("  fstat %d\n", r);
     if (!r && S_ISREG(now.st_mode)) {
         whose("again", open(again_by, O_RDONLY));
+        other_opens(again_by, O_RDONLY);
         return;
     }
     if (!r && S_ISLNK(now.st_mode)) return;
@@ -73,12 +100,15 @@ static void look(const char *name, int fd) {
     if (!strstr(name, "/net")) whose("stat", openat(fd, "stat", O_RDONLY));
     whose("../stat", openat(fd, "../stat", O_RDONLY));
     whose("self/stat", openat(fd, "../self/stat", O_RDONLY));
+    r = fstatat(fd, "pagemap", &other, 0) ? errno : 0;
+    printf("  pagemap %d\n", r);
     int again = open(again_by, O_RDONLY | O_DIRECTORY);
     printf("  again %d\n", again < 0 ? errno : 0);
     if (again >= 0) {
         whose("again's ../stat", openat(again, "../stat", O_RDONLY));
         close(again);
     }
+    other_opens(again_by, O_RDONLY | O_DIRECTORY);
     long listed = syscall(SYS_getdents64, fd, names, sizeof names);
     printf("  listing %d\n", listed < 0 ? errno : listed > 0);
     lseek(fd, 0, SEEK_SET);
@@ -99,7 +129,10 @@ static const struct { const char *path; int flags; } opened[] = {
     {"/proc/self/fd", O_RDONLY}, {"/proc/self/fdinfo", O_RDONLY}, {"/proc/self/task", O_RDONLY},
     {"/proc/self/ns", O_RDONLY}, {"/proc/net", O_RDONLY}, {"/proc/self/net", O_RDONLY},
     {"/proc/self/stat", O_RDONLY}, {"/proc/self/status", O_RDONLY},
-    {"/proc/thread-self/stat", O_RDONLY},
+    {"/proc/thread-self/stat", O_RDONLY}, {"/proc//thread-self/stat", O_RDONLY},
+    {"/proc//self", O_PATH | O_NOFOLLOW}, {"/proc/thread-self/pagemap", O_RDONLY},
+    {"/proc/self/mem", O_RDONLY}, {"/proc/self/maps", O_RDONLY},
+    {"/proc/self/environ", O_RDONLY}, {"/proc/self/uid_map", O_RDONLY},
     {"/proc/net/dev", O_RDONLY}, {"/proc/mounts", O_RDONLY},
     {"/proc/self", O_PATH | O_NOFOLLOW}, {"/proc/thread-self", O_PATH | O_NOFOLLOW},
     {"/proc/net", O_PATH | O_NOFOLLOW}, {"/proc/mounts", O_PATH | O_NOFOLLOW},
@@ -121,6 +154,86 @@ static int wait_for(int pid) {
     int how = 0;
     if (waitpid(pid, &how, 0) != pid) return -1;
     return WIFEXITED(how) ? WEXITSTATUS(how) : -2;
+}
+
+/* The owner that `fd`, a `/proc/net/udp`, shows of the socket at `port`. */
+static void owner(const char *what, int fd, int port) {
+    char text[4096] = "", *line;
+    ssize_t length = pread(fd, text, sizeof text - 1, 0);
+    if (length < 0) printf("%s: errno %d\n", what, errno);
+    for (line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+        unsigned at;
+        int uid;
+        if (sscanf(line, "%*s %*8c:%x %*s %*s %*s %*s %*s %d", &at, &uid) == 2 && (int)at == port)
+            printf("%s: owner %d\n", what, uid);
+    }
+}
+/* An open by the link shows owners as the user namespace of who opens. */
+static int in_another_user_namespace(void) {
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_port = htons(4000)};
+    char by[64];
+    if (unshare(CLONE_NEWNET)) return 1;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (bind(s, (struct sockaddr *)&at, sizeof at)) return 2;
+    int fd = open("/proc/net/udp", O_RDONLY);
+    if (fd < 0) return 3;
+    owner("as opened", fd, 4000);
+    if (unshare(CLONE_NEWUSER)) return 4;
+    sprintf(by, "/proc/self/fd/%d", fd);
+    int again = open(by, O_RDONLY);
+    owner("the first still", fd, 4000);
+    owner("opened again", again, 4000);
+    return 0;
+}
+static int become_user(void) {
+    return setresuid(1000, 1000, 1000) || prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+}
+/* The owner of an ended process's directory is as its last lookup left it. */
+static int owned_by_the_last_lookup(void) {
+    char by[64];
+    struct stat s;
+    int probe = dup(0);
+    close(probe);
+    int pid = syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    if (pid < 0) return 1;
+    if (pid == 0) {
+        if (open("/proc/self/fd", O_RDONLY) != probe) _exit(1);
+        if (open("/proc/thread-self/fd", O_RDONLY) != probe + 1) _exit(2);
+        _exit(become_user() || stat("/proc/self/fd", &s) ? 3 : 0);
+    }
+    printf("opened: %d\n", wait_for(pid));
+    if (become_user()) return 2;
+    for (int i = 0; i < 2; i++) {
+        sprintf(by, "/proc/self/fd/%d", probe + i);
+        int again = open(by, O_RDONLY);
+        printf("%s: %d\n", i ? "not looked up" : "looked up", again < 0 ? errno : 0);
+    }
+    return 0;
+}
+/* One of `net` keeps its mode when the file is changed by another open. */
+static int changed_by_another_open(void) {
+    char by[64];
+    struct stat s = {0};
+    if (unshare(CLONE_NEWNET)) return 1;
+    int fd = open("/proc/net/dev", O_RDONLY);
+    if (fd < 0 || chmod("/proc/net/dev", 0600)) return 2;
+    int later = open("/proc/net/dev", O_RDONLY);
+    if (later < 0) return 3;
+    for (int i = 0; i < 2; i++)
+        printf("%s: mode %o\n", i ? "later" : "before", fstat(i ? later : fd, &s) ? 0 : s.st_mode);
+    if (become_user()) return 4;
+    for (int i = 0; i < 2; i++) {
+        sprintf(by, "/proc/self/fd/%d", i ? later : fd);
+        int again = open(by, O_RDONLY);
+        printf("%s: again %d\n", i ? "later" : "before", again < 0 ? errno : 0);
+    }
+    printf("by its path: %d\n", open("/proc/net/dev", O_RDONLY) < 0 ? errno : 0);
+    return 0;
+}
+static void in_a_child(const char *what, int (*run)(void)) {
+    int pid = fork();
+    if (pid == 0) _exit(run());
+    printf("%s: %d\n", what, wait_for(pid));
 }
 
 int main(void) {
@@ -169,7 +282,15 @@ int main(void) {
         _exit(0);
     }
     ended = sharing;
+    /* A zombie has left its namespaces, but not the file it opened. */
+    siginfo_t gone;
+    if (waitid(P_PID, sharing, &gone, WEXITED | WNOWAIT)) printf("waitid: errno %d\n", errno);
+    puts("a zombie's:");
+    look_at_all();
     printf("the one that shares: %d\n", wait_for(sharing));
     look_at_all();
+    in_a_child("another user namespace", in_another_user_namespace);
+    in_a_child("changed by another open", changed_by_another_open);
+    in_a_child("the last lookup's owner", owned_by_the_last_lookup);
     return 0;
 }

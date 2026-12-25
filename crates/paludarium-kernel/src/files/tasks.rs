@@ -73,6 +73,7 @@ pub(super) fn there(c: &Context<'_>, path: &TaskPath) -> bool {
 /// network namespace's still, and the rest open but have nothing to read or
 /// write a task of (`ESRCH`).
 pub(super) fn reopened(
+    c: &Context<'_>,
     file: &std::sync::Arc<dyn paludarium_host::FileHandle>,
     entry: TaskEntry,
     flags: u32,
@@ -90,12 +91,18 @@ pub(super) fn reopened(
         | TaskEntry::Environ
         | TaskEntry::Auxv
         | TaskEntry::Setgroups => Err(ESRCH),
-        TaskEntry::NetFile(_) => file.reopen(flags),
+        TaskEntry::NetFile(net) => {
+            if paludarium_host::fs::lets_write(flags) && !net.opens_to_write() {
+                return Err(Errno::EACCES);
+            }
+            let user = c.process.credentials.user.clone();
+            let file = crate::seq::opened_again(&**file, user, flags).ok_or(Errno::ENOENT)?;
+            Ok(std::sync::Arc::new(file))
+        }
         _ => {
-            let owner = crate::proc::Owner::default();
-            *owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = (stat.uid, stat.gid);
+            // Of the same inode, which a lookup may unlink.
+            let owner = file.as_any().and_then(crate::proc::task_inode);
+            let owner = owner.cloned().unwrap_or_default();
             let children = entry == TaskEntry::Children;
             let text: crate::proc::Text =
                 std::sync::Arc::new(move || if children { Ok(Vec::new()) } else { Err(ESRCH) });
@@ -2260,12 +2267,12 @@ pub(super) fn net_file(
         user: c.process.credentials.user.clone(),
     };
     let host = std::sync::Arc::clone(c.shared_host);
-    let now = move || host.clock(paludarium_host::ClockId::Monotonic).ok();
-    let kept = crate::proc_nodes::Opened {
+    let now = std::sync::Arc::new(move || host.clock(paludarium_host::ClockId::Monotonic).ok());
+    let kept = std::sync::Arc::new(crate::proc_nodes::Opened {
         nodes: std::sync::Arc::clone(&namespace.sockets.proc_files),
         name: file.name(),
         stat: std::sync::Mutex::new(stat),
-    };
+    });
     let file = file.open(source, now, flags, kept);
     Ok(std::sync::Arc::new(file))
 }

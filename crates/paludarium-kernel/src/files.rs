@@ -4175,6 +4175,10 @@ fn leads_to_reader(file: &[u8]) -> bool {
 /// descriptor holds the dentry, whoever has the descriptor later. One of
 /// the links there opened itself stays the link it is.
 fn kept_path(c: &Context<'_>, file: &dyn FileHandle, path: Vec<u8>) -> Vec<u8> {
+    let path = match path.windows(2).any(|two| two == b"//") {
+        true => paludarium_vfs::normalize_path(&path).unwrap_or(path),
+        false => path,
+    };
     let link = || file.as_any().is_some_and(|v| v.is::<LinkPath>());
     if leads_to_reader(&path) && link() {
         return path;
@@ -14667,10 +14671,22 @@ fn open_path(
                 return Err(Errno::EACCES);
             }
         }
+        // `O_PATH` takes the place of a file whose own open refuses the task
+        // or the caller.
+        let place_of = |refused: Errno| match file_stat {
+            Some(stat) if flags & O_PATH != 0 => {
+                let file = Shown::Stat(stat);
+                Ok((Arc::new(PathOnly { file, flags }) as Arc<_>, p.to_vec()))
+            }
+            _ => Err(refused),
+        };
         // The mount namespace and root the open takes, which an ended task
         // no longer has (`EINVAL`).
         let mount_view = match path.entry {
-            crate::proc::TaskEntry::Mounts(_) => Some(tasks::mounts(&task).ok_or(Errno::EINVAL)?),
+            crate::proc::TaskEntry::Mounts(_) => match tasks::mounts(&task) {
+                None => return place_of(Errno::EINVAL),
+                view => view,
+            },
             _ => None,
         };
         // The inode an open file holds, whose owner each later lookup of
@@ -14716,10 +14732,14 @@ fn open_path(
             ));
         }
         if path.entry == crate::proc::TaskEntry::Pagemap {
-            return Ok((tasks::pagemap(&task, flags, owner)?, p.to_vec()));
+            return tasks::pagemap(&task, flags, owner)
+                .map(|file| (file, p.to_vec()))
+                .or_else(place_of);
         }
         if path.entry == crate::proc::TaskEntry::Mem {
-            return Ok((tasks::mem(c, &task, flags, owner)?, p.to_vec()));
+            return tasks::mem(c, &task, flags, owner)
+                .map(|file| (file, p.to_vec()))
+                .or_else(place_of);
         }
         if path.entry == crate::proc::TaskEntry::Io {
             return Ok((tasks::io(c.processes, &task, flags, owner), p.to_vec()));
@@ -15182,21 +15202,27 @@ fn gone_directory(d: &Descriptor) -> Option<GoneEnd> {
     let any = d.file.as_any()?;
     let directory = any.downcast_ref::<crate::proc::OwnDirectory>()?;
     let task = directory.task().filter(|task| task.gone())?;
+    // As its last lookup left it, not as it was opened.
+    let stat = directory.stat().ok()?;
     Some(GoneEnd {
         below: below_task(&d.path)?,
-        task: task.clone(),
+        task: task.clone().owned_now(stat.mode, (stat.uid, stat.gid)),
         path: d.path.clone(),
     })
 }
-/// The entry of a task's directory that `d` holds, when its path does not
+/// The entry of a task's directory that `d` holds, when its path may not
 /// name that file any more: the task is gone, and its number free or
-/// another's by now, which the inode's number tells.
+/// another's by now, which the inode's number tells. One of `net` always, as
+/// its inode is its network namespace's, which the task may have left.
 fn left_behind(c: &Context<'_>, d: &Descriptor) -> Option<crate::proc::TaskEntry> {
     if !d.path.starts_with(b"/proc/") || d.file.as_any().is_some_and(|v| v.is::<LinkPath>()) {
         return None;
     }
     crate::proc_mounts::viewing(d.proc_view.clone(), || {
         let entry = crate::proc::task_path(&d.path, c.process.pid, c.tid, true)?.entry;
+        if crate::seq::keeps(&*d.file) {
+            return Some(entry);
+        }
         let there = task_path(c, &d.path).is_some_and(|path| tasks::there(c, &path))
             || own_entry(c, &d.path).is_some();
         let same = || match generated_stat(c, &d.path, false) {
@@ -15265,10 +15291,11 @@ fn reopen_descriptor(
         .file
         .as_any()
         .is_some_and(|v| v.is::<crate::processes::PidFd>());
-    if let Some(directory) = gone_directory(&d)
-        && let Some(opened) = open_gone(c, &directory, flags)
-    {
-        return opened.map(|file| (file, d.path));
+    if let Some(directory) = gone_directory(&d) {
+        enter_own(&d);
+        if let Some(opened) = open_gone(c, &directory, flags) {
+            return opened.map(|file| (file, d.path));
+        }
     }
     // The link leads to the namespace's file, not to the link in `ns` it
     // was opened by, which asks more.
@@ -15283,7 +15310,7 @@ fn reopen_descriptor(
     may_open_linked(c, &stat, flags)?;
     enter_own(&d);
     if let Some(entry) = left_behind(c, &d) {
-        return Ok((tasks::reopened(&d.file, entry, flags, stat)?, d.path));
+        return Ok((tasks::reopened(c, &d.file, entry, flags, stat)?, d.path));
     }
     // A FIFO a path opened: its node opened again, at the same dentry.
     if stat.mode & 0o170000 == 0o010000
@@ -16878,7 +16905,7 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
         return Ok(path);
     }
     if any
-        .and_then(crate::seq::task_inode)
+        .and_then(crate::proc::task_inode)
         .is_some_and(|inode| inode.unlinked())
     {
         let path = d.shown.clone().unwrap_or_else(|| opened_path(d));

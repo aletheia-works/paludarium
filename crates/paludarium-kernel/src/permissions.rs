@@ -10,6 +10,7 @@ use crate::credentials::Credentials;
 use crate::files::{Files, attributes};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
+pub(crate) use paludarium_vfs::slash_after_name;
 use std::sync::atomic::Ordering;
 
 pub(crate) const MAY_EXEC: u32 = 1;
@@ -45,10 +46,6 @@ pub(crate) fn last_is_name(raw: &[u8]) -> bool {
     let raw = trimmed(raw);
     let name = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
     !name.is_empty() && name != b"." && name != b".."
-}
-/// Whether `raw` ends in a slash after a name.
-pub(crate) fn slash_after_name(raw: &[u8]) -> bool {
-    raw.last() == Some(&b'/') && last_is_name(raw)
 }
 /// `raw` without the slashes it ends in, which would have a walk follow
 /// the last name; a root stays one.
@@ -493,7 +490,7 @@ pub(crate) struct Found {
     pub(crate) parent: Option<FileStat>,
     pub(crate) file: Option<FileStat>,
     /// The last name was a link whose text ends in a slash, which only a
-    /// directory takes.
+    /// directory takes, whether or not the walk came as far as `parent`.
     link_slash: bool,
 }
 
@@ -862,7 +859,7 @@ pub(crate) fn open(
     // A name with a trailing slash is no file to make, whatever is there,
     // once the directory it is in is found: a link there is not followed
     // first (`open_last_lookups`).
-    if flags & (O_CREAT | O_PATH) == O_CREAT && raw.last() == Some(&b'/') && last_is_name(raw) {
+    if flags & (O_CREAT | O_PATH) == O_CREAT && slash_after_name(raw) {
         // Where the open's own walk went on from is told of the whole path.
         let name = trimmed(raw);
         let jumped = files
@@ -888,7 +885,7 @@ pub(crate) fn open(
     let make = flags & (O_CREAT | O_PATH) == O_CREAT;
     may_follow_to(files, creds, dir, raw, follow, make)?;
     let found = searched(files, creds, dir, raw, follow, make)?;
-    if found.link_slash && make {
+    if found.link_slash && make && found.parent.is_some() {
         return Err(Errno::EISDIR);
     }
     // What must be a directory is asked before the permission of the file.

@@ -7,13 +7,11 @@ impl HostFs for MemFs {
         let mut t = lock(&self.tree);
         // A link there is what `O_EXCL` finds.
         let follow = flags & 131072 == 0 && flags & 192 != 192;
-        let id = match t.resolve_to_make(path, follow, flags & 192 == 64) {
-            Ok(id) => {
-                if flags & 192 == 192 {
-                    return Err(Errno::EEXIST);
-                }
-                id
-            }
+        if flags & 192 == 192 && t.resolve(path, false).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        let id = match t.resolve_to_make(path, follow, flags & 64 != 0) {
+            Ok(id) => id,
             Err(e) if e == Errno::ENOENT && flags & 64 != 0 => {
                 let mut target = path.to_vec();
                 let mut traversals = 0;
@@ -49,7 +47,7 @@ impl HostFs for MemFs {
                                 break id;
                             }
                         }
-                        Err(e) if e == Errno::ENOENT => {
+                        Err(e) if e == Errno::ENOENT && ends_in_name(&target) => {
                             let contents = Contents::new(&t.usage);
                             break t.insert(
                                 &target,

@@ -129,6 +129,7 @@ fn slashes_after_links_among_mounts() {
     let (_, fs) = machine();
     fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
     crate::files_tests::slashes_after_links(&fs, "/tmp/m");
+    crate::files_tests::slashes_after_dots(&fs, "/tmp/m");
     // A lookup of a file that need not be there makes none.
     fs.symlink(b"file/", b"/tmp/m/at").unwrap();
     let found = fs.memory_at(b"/tmp/m/at", true);

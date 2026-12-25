@@ -2219,6 +2219,11 @@ still follow 7.0 and are moving to master
   without them, so reading finds none (`ENODATA`) and writing gives `EOPNOTSUPP`.
   In memory, a file's `system.*` attributes do not exist (`EOPNOTSUPP`), so it
   has no POSIX ACLs (`system.posix_acl_access`) where tmpfs has them.
+- **A rename of or onto `..`, and unnamed files in `/dev` and `/proc`**:
+  `rename` of or onto a path that ends in `..` gives `EINVAL`, `EISDIR` or
+  `ENOTEMPTY`, where Linux gives `EBUSY`. An `open` with `O_TMPFILE` of `/dev`
+  is `EOPNOTSUPP`, where Linux makes a file, and so is one of `/proc/self`,
+  where Linux gives `EPERM`. Both are being implemented.
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory
   takes neither `RENAME_NOREPLACE` nor `RENAME_EXCHANGE` (`EINVAL`), as a
   Linux filesystem without them.

@@ -127,9 +127,11 @@ fn link_trailing_slash() {
     assert_eq!(fs.metadata(b"/none", false), Err(Errno::ENOENT));
     assert!(fs.metadata(b"/u", true).is_ok());
 }
-/// A link to every kind of name with none, one, two or three slashes after it
-/// in the directory `at` of `fs`: what a lookup and an open that may make the
-/// file give. The latter goes no further than a name with a slash after it.
+/// Every kind of name with none, one, two or three slashes after it in the
+/// directory `at` of `fs`, as the path, as a link's text and by a link to that
+/// link: what a lookup and an open that may make the file give. The latter
+/// goes no further than a name with a slash after it, once it found the
+/// directory the name is in.
 pub(super) fn slashes_after_links(fs: &dyn HostFs, at: &str) {
     let path = |name: &str| format!("{at}/{name}").into_bytes();
     fs.open(&path("file"), 66, 0o600).unwrap();
@@ -165,18 +167,32 @@ pub(super) fn slashes_after_links(fs: &dyn HostFs, at: &str) {
             fs.symlink(text.as_bytes(), &path("s")).unwrap();
             fs.symlink(b"s", &path("chain")).unwrap();
             let looked = if slashes == 0 { named } else { slashed };
-            for link in ["s", "chain"] {
-                let link = path(link);
-                assert_eq!(fs.metadata(&link, true).err(), looked, "{text}");
-                // O_CREAT | O_EXCL | O_RDWR
-                let made = fs.open(&link, 0o302, 0o600);
-                assert_eq!(made.err(), Some(Errno::EEXIST), "{text}");
-                if slashes > 0 {
-                    // O_CREAT | O_RDWR
-                    let made = fs.open(&link, 0o102, 0o600).err();
-                    let above = kind.ends_with("/x");
-                    assert_eq!(made, if above { looked } else { eisdir }, "{text}");
+            let above = kind.ends_with("/x");
+            let stops = if above { looked } else { eisdir };
+            for way in [&text[..], "s", "chain", "s/", "chain//"] {
+                let given = path(way);
+                let own = way == text;
+                let looked = if way.ends_with('/') { slashed } else { looked };
+                let row = format!("{way} {text}");
+                assert_eq!(fs.metadata(&given, true).err(), looked, "{row}");
+                let ends = way.ends_with('/');
+                if !ends && slashes == 0 && !above {
+                    continue; // It may make one.
                 }
+                let stops = if own || !ends { stops } else { eisdir };
+                // O_CREAT | O_RDWR
+                let made = fs.open(&given, 0o102, 0o600).err();
+                assert_eq!(made, stops, "{row}");
+                // O_CREAT | O_EXCL | O_RDWR finds the link itself, and a
+                // directory: the kernel tells `dir/` from `dir/./`, which is
+                // `dir/` too by now.
+                let made = fs.open(&given, 0o302, 0o600).err();
+                let found = if ends && looked.is_none() || !own && !ends {
+                    Some(Errno::EEXIST)
+                } else {
+                    stops
+                };
+                assert_eq!(made, found, "{row}");
             }
             assert_eq!(fs.metadata(&path("none"), false).err(), enoent, "{text}");
             fs.unlink(&path("s"), false).unwrap();
@@ -184,9 +200,33 @@ pub(super) fn slashes_after_links(fs: &dyn HostFs, at: &str) {
         }
     }
 }
+/// A `.` or `..` is no name, whatever slashes there are after it: it is there,
+/// or what is before it is no directory. After [`slashes_after_links`].
+pub(super) fn slashes_after_dots(fs: &dyn HostFs, at: &str) {
+    for (before, error) in [
+        ("dir", None),
+        ("to-dir", None),
+        ("file", Some(Errno::ENOTDIR)),
+        ("to-file", Some(Errno::ENOTDIR)),
+        ("none", Some(Errno::ENOENT)),
+    ] {
+        for dots in [".", ".."] {
+            for slashes in ["", "/", "//"] {
+                let path = format!("{at}/{before}/{dots}{slashes}");
+                // O_CREAT | O_EXCL | O_RDWR
+                let made = fs.open(path.as_bytes(), 0o302, 0o600).err();
+                assert_eq!(made, error.or(Some(Errno::EEXIST)), "{path}");
+                let found = fs.metadata(path.as_bytes(), true).err();
+                assert_eq!(found, error, "{path}");
+            }
+        }
+    }
+}
 #[test]
 fn slashes_after_links_in_memory() {
-    slashes_after_links(&MemFs::new(), "");
+    let fs = MemFs::new();
+    slashes_after_links(&fs, "");
+    slashes_after_dots(&fs, "");
 }
 #[test]
 fn path_name_limit() {

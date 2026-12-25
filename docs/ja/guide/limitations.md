@@ -1748,6 +1748,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   振る舞います。読むと見つからず（`ENODATA`）、書くと `EOPNOTSUPP` です。メモリ上では、
   `system.*` の属性はなく（`EOPNOTSUPP`）、tmpfs にはある POSIX ACL
   （`system.posix_acl_access`）もありません。
+- **`..` の名前を変えること、`/dev` と `/proc` の名前のないファイル**：`..` で終わるパスの、
+  またはそこへの `rename` は、`EINVAL`、`EISDIR`、`ENOTEMPTY` のどれかになります。Linux では
+  `EBUSY` です。`O_TMPFILE` で `/dev` を `open` すると `EOPNOTSUPP` になりますが、Linux では
+  ファイルができます。`/proc/self` でも同じく `EOPNOTSUPP` で、Linux では `EPERM` です。
+  どちらも実装中です。
 - **名前を変えるときのフラグ**：Windows のホストでは、マウントしたディレクトリでの
   `renameat2` は、そのフラグのない Linux のファイルシステムと同じく
   `RENAME_NOREPLACE` も `RENAME_EXCHANGE` も受け付けません（`EINVAL`）。

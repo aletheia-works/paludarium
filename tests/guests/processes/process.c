@@ -43310,6 +43310,23 @@ static int exec_io_case(void) {
    of its own for each mount; a descriptor and the working directory there
    name their places through the mount. Runs as root, in a mount namespace
    of its own. */
+/* A guest that cannot make what its rows are about says so and fails: rows
+   left out, or empty ones, would be alike on both sides. The harness refuses
+   a case that says so on Linux. */
+static volatile int *was_cut_short;
+static int cut_short(int line) {
+    dprintf(2, "cut short: line %d: %s\n", line, strerror(errno));
+    if (was_cut_short) *was_cut_short = 1;
+    return 1;
+}
+/* Runs a case whose children too may be cut short, and gives its status. */
+static int whole(int (*test)(void)) {
+    was_cut_short = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (was_cut_short == MAP_FAILED) return 1;
+    int status = test();
+    fflush(stdout);
+    return status ? status : *was_cut_short;
+}
 static int procm_result(long r) { return r ? errno : 0; }
 /* What an open of `path` gives, with nothing left open. */
 static int procm_open(const char *path, int flags) {
@@ -43489,11 +43506,11 @@ static void procm_device_elsewhere(const char *dir) {
         syscall(431, ctx, 6 /* CMD_CREATE */, NULL, NULL, 0);
         int m = (int)syscall(432, ctx, 0, 0);
         close(ctx);
-        if (old < 0 || m < 0 || fstat(m, &st) || syscall(SYS_unshare, CLONE_NEWNS)) return;
+        if (old < 0 || m < 0 || fstat(m, &st) || syscall(SYS_unshare, CLONE_NEWNS)) return (void)cut_short(__LINE__);
         close(m);
         same = st.st_dev == procm_device(dir);
         umount2(dir, 0);
-        if (syscall(SYS_setns, old, CLONE_NEWNS)) return;
+        if (syscall(SYS_setns, old, CLONE_NEWNS)) return (void)cut_short(__LINE__);
         close(old);
     }
     printf("device elsewhere=%d\n", same);
@@ -43514,7 +43531,7 @@ static void procm_cwd_links(const char *dir) {
     static const int flags[] = {O_RDONLY, O_RDONLY | O_DIRECTORY, O_PATH, O_PATH | O_CREAT, O_PATH | O_NOFOLLOW,
                                 O_RDWR, O_RDONLY | O_CREAT};
     char other[] = "/tmp/proc-mount-other-XXXXXX", at[300], link[300], held[64], name[400];
-    if (!mkdtemp(other)) return;
+    if (!mkdtemp(other)) return (void)cut_short(__LINE__);
     mount("proc", other, "proc", 0, NULL);
     for (int b = 0; b < 2; b++) {
         snprintf(at, sizeof at, "%s%s", dir, below[b]);
@@ -43533,12 +43550,12 @@ static void procm_cwd_links(const char *dir) {
                     ssize_t n = readlink(held, name, sizeof name - 1);
                     name[n > 0 ? n : 0] = 0;
                     printf(" name=%s", procm_below(dir, name));
-                    if (chdir("/")) return;
+                    if (chdir("/")) return (void)cut_short(__LINE__);
                     printf(" busy=%d", procm_result(umount2(dir, 0)));
                     close(fd);
                 }
                 printf("\n");
-                if (chdir("/")) return;
+                if (chdir("/")) return (void)cut_short(__LINE__);
                 umount2(dir, 0);
             }
             mount("proc", dir, "proc", 0, NULL);
@@ -43547,7 +43564,7 @@ static void procm_cwd_links(const char *dir) {
             const char *now = getcwd(name, sizeof name);
             printf("%s %s%d: in=%d chdir=%d at=%s\n", below[b], ways[w % 3], w / 3, in, done,
                    now ? procm_below(dir, now) : "-");
-            if (chdir("/")) return;
+            if (chdir("/")) return (void)cut_short(__LINE__);
             umount2(dir, 0);
         }
     }
@@ -43558,7 +43575,7 @@ static void procm_cwd_links(const char *dir) {
         if (!child) {
             struct stat st = {0}, root = {0};
             int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (fd < 0 || fstat(fd, &st) || chdir(dir)) _exit(1);
+            if (fd < 0 || fstat(fd, &st) || chdir(dir)) _exit(cut_short(__LINE__));
             snprintf(link, sizeof link, "%s", dir);
             if (how == 1) snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
             if (how == 2) snprintf(link, sizeof link, "%s/self/fd/%d", dir, fd);
@@ -43597,7 +43614,7 @@ static void procm_opened(const char *path, int flags, const struct stat *st) {
    (hidepid=noaccess), for a caller that may not read `pid` but may chroot. */
 static void procm_hidden(const char *dir, pid_t pid) {
     char hidden[] = "/tmp/proc-mount-hidden-XXXXXX", at[300], link[300];
-    if (!mkdtemp(hidden)) return;
+    if (!mkdtemp(hidden)) return (void)cut_short(__LINE__);
     printf("hidden: mount=%d\n", procm_result(mount("proc", hidden, "proc", 0, "hidepid=noaccess")));
     const char *procs[] = {"/proc", dir, hidden};
     static const char *names[] = {"proc", "dir", "hidden"}, *ways[] = {"cwd", "cwd/", "exe"};
@@ -43616,12 +43633,12 @@ static void procm_hidden(const char *dir, pid_t pid) {
                 int pid;
             } header = {0x20080522, 0};
             unsigned data[2][3] = {0};
-            if (chdir(at) || syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000)) _exit(1);
-            if (syscall(SYS_capget, &header, data)) _exit(2);
+            if (chdir(at) || syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000)) _exit(cut_short(__LINE__));
+            if (syscall(SYS_capget, &header, data)) _exit(cut_short(__LINE__));
             data[0][0] &= ~(1u << 19); /* CAP_SYS_PTRACE */
             data[0][1] &= ~(1u << 19);
             data[0][2] = 0;
-            if (syscall(SYS_capset, &header, data)) _exit(3);
+            if (syscall(SYS_capset, &header, data)) _exit(cut_short(__LINE__));
             snprintf(link, sizeof link, "%s/self/%s", procs[p], ways[w]);
             printf("hidden %s %s: name=%d", names[p], ways[w], procm_result(chdir(at)));
             printf(" open=%d", procm_open(link, O_RDONLY));
@@ -43645,7 +43662,7 @@ static void procm_hidden(const char *dir, pid_t pid) {
    root. Each tells which directory it ended in. */
 static void procm_ways(const char *dir) {
     char base[] = "/tmp/proc-mount-ways-XXXXXX", path[300], to[300];
-    if (!mkdtemp(base)) return;
+    if (!mkdtemp(base)) return (void)cut_short(__LINE__);
     static const char *dirs[] = {"work", "held", "bound", "root", "root/x", "root/p"};
     for (int i = 0; i < 6; i++) {
         snprintf(path, sizeof path, "%s/%s", base, dirs[i]);
@@ -43657,7 +43674,7 @@ static void procm_ways(const char *dir) {
     printf(" proc=%d\n", procm_result(mount("proc", path, "proc", 0, NULL)));
     snprintf(path, sizeof path, "%s/held", base);
     int held = open(path, O_RDONLY | O_DIRECTORY);
-    if (held < 0 || dup2(held, 60) != 60) return;
+    if (held < 0 || dup2(held, 60) != 60) return (void)cut_short(__LINE__);
     static const char *links[][2] = {
         {"/proc/self/cwd", "cwd"}, {"/proc/self/root", "top"}, {"/proc/self", "self"},
         {"%s/self/cwd", "pcwd"},   {"%s/self", "pself"},       {"cwd", "twice"},
@@ -43706,10 +43723,10 @@ static void procm_ways(const char *dir) {
                 const char *front = *from == 'P' ? dir : *from == 'B' ? base : "";
                 snprintf(named[j], sizeof named[j], "%s%s%s", front, *from == 'B' ? "/" : "", from + (*front != 0));
             }
-            if (named[0][0] && chroot(named[0])) _exit(1);
-            if (chdir(named[1])) _exit(1);
+            if (named[0][0] && chroot(named[0])) _exit(cut_short(__LINE__));
+            if (chdir(named[1])) _exit(cut_short(__LINE__));
             struct stat root, start, end, fd;
-            if (stat("/", &root) || stat(".", &start) || fstat(60, &fd)) _exit(1);
+            if (stat("/", &root) || stat(".", &start) || fstat(60, &fd)) _exit(cut_short(__LINE__));
             strncat(named[2], after[k % 3], 3);
             int gone = k < 3 ? chdir(named[2]) : chroot(named[2]);
             if (gone || stat(k < 3 ? "." : "/", &end)) {
@@ -43752,9 +43769,9 @@ static void procm_refused_first(const char *dir, pid_t pid) {
     static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
     static const int flags[] = {O_RDONLY, O_PATH, O_PATH | O_NOFOLLOW};
     char path[300], shut[] = "/tmp/proc-mount-shut-XXXXXX", in[300];
-    if (!mkdtemp(shut)) return;
+    if (!mkdtemp(shut)) return (void)cut_short(__LINE__);
     snprintf(in, sizeof in, "%s/p", shut);
-    if (mkdir(in, 0755)) return;
+    if (mkdir(in, 0755)) return (void)cut_short(__LINE__);
     printf("first: mount=%d\n", procm_result(mount("proc", in, "proc", 0, NULL)));
     fflush(stdout);
     int below = open(in, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -43766,7 +43783,7 @@ static void procm_refused_first(const char *dir, pid_t pid) {
     pid_t child = fork();
     if (!child) {
         int root = open("/", O_PATH | O_CLOEXEC);
-        if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+        if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(cut_short(__LINE__));
         for (int p = 0; p < 2; p++) {
             for (int l = 0; l < 8; l++) {
                 snprintf(path, sizeof path, "%s/%d/%s", p ? dir : "/proc", pid, links[l]);
@@ -43845,7 +43862,7 @@ static void procm_through_proc(const char *dir) {
     pid_t child = fork();
     if (!child) {
         int root = open("/", O_PATH | O_CLOEXEC);
-        if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+        if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(cut_short(__LINE__));
         for (int w = 0; w < 3; w++) {
             for (int e = 0; e < 6; e++) {
                 snprintf(path, sizeof path, "%s%s%s", ways[w], dir, ends[e]);
@@ -43874,10 +43891,10 @@ static void procm_crossings(pid_t pid) {
     static const char *ends[] = {"", "/", "/.", "/uptime"};
     static const unsigned long long resolve[] = {1, 2, 4, 8, 16};
     char base[] = "/tmp/crossings-XXXXXX", path[300], text[200];
-    if (!mkdtemp(base) || chmod(base, 0755)) return;
+    if (!mkdtemp(base) || chmod(base, 0755)) return (void)cut_short(__LINE__);
     for (int i = 1; i < 9; i++) {
         snprintf(path, sizeof path, "%s/%c", base, places[i]);
-        if (mkdir(path, 0755)) return;
+        if (mkdir(path, 0755)) return (void)cut_short(__LINE__);
         if (i % 4) {
             int shut = i > 4, kind = shut ? i - 4 : i;
             printf("crossing %c: mount=%d", places[i], procm_result(mount("proc", path, "proc", 0, options[kind])));
@@ -43891,13 +43908,13 @@ static void procm_crossings(pid_t pid) {
             if (x) snprintf(text, sizeof text, "%c/../%c", places[x], places[y]);
             if (x && !y) snprintf(text, sizeof text, "%c/../../../proc", places[x]);
             snprintf(path, sizeof path, "%s/%c-%c", base, places[x], places[y]);
-            if (symlink(text, path)) return;
+            if (symlink(text, path)) return (void)cut_short(__LINE__);
         }
     }
     fflush(stdout);
     for (int rooted = 0; rooted < 2; rooted++) {
         pid_t child = fork();
-        if (child < 0) return;
+        if (child < 0) return (void)cut_short(__LINE__);
         if (child) {
             waitpid(child, NULL, 0);
             continue;
@@ -43911,8 +43928,8 @@ static void procm_crossings(pid_t pid) {
             printf("crossing %c: bind=%d\n", places[i], procm_result(mount(text, path, NULL, MS_BIND, NULL)));
         }
         int in = open(base, O_PATH | O_CLOEXEC), at = open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
-        if (rooted && chroot(base)) _exit(1);
-        if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+        if (rooted && chroot(base)) _exit(cut_short(__LINE__));
+        if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(cut_short(__LINE__));
         for (int way = rooted ? 3 : 0; way < (rooted ? 4 : 3); way++) {
             for (int x = rooted; x < (way == 2 ? 1 : 9); x++) {
                 for (int y = rooted; y < 9; y++) {
@@ -43920,7 +43937,7 @@ static void procm_crossings(pid_t pid) {
                         char link[8];
                         snprintf(link, sizeof link, "%c-%c", places[x], places[y]);
                         ssize_t length = readlinkat(in, link, text, sizeof text - 1);
-                        if (length < 0) _exit(1);
+                        if (length < 0) _exit(cut_short(__LINE__));
                         text[length] = 0;
                     }
                     if (way == 1) snprintf(text, sizeof text, "%c-%c", places[x], places[y]);
@@ -43984,14 +44001,14 @@ static void procm_roots(void) {
     static const char *below[] = {"", ".", "./", "./.", "uptime", "self", "self/.", "self/cwd", "1/cwd", "1/comm"};
     static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
     char base[] = "/tmp/roots-XXXXXX", open_one[40], shut_one[40];
-    if (!mkdtemp(base) || chmod(base, 0755)) return;
+    if (!mkdtemp(base) || chmod(base, 0755)) return (void)cut_short(__LINE__);
     snprintf(open_one, sizeof open_one, "%s/m", base);
     snprintf(shut_one, sizeof shut_one, "%s/M", base);
-    if (mkdir(open_one, 0755) || mkdir(shut_one, 0755)) return;
+    if (mkdir(open_one, 0755) || mkdir(shut_one, 0755)) return (void)cut_short(__LINE__);
     fflush(stdout);
     pid_t apart = fork();
     if (!apart) {
-        if (unshare(CLONE_NEWNS | CLONE_NEWPID) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+        if (unshare(CLONE_NEWNS | CLONE_NEWPID) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(cut_short(__LINE__));
         pid_t first = fork();
         if (first) {
             int status = 1;
@@ -44023,7 +44040,7 @@ static void procm_roots(void) {
                     fstat(at[i], &st);
                     devices[i] = st.st_dev;
                 }
-                if (chdir("/") || syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+                if (chdir("/") || syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(cut_short(__LINE__));
                 for (int p = 0; k && p < 12; p++) {
                     printf("roots %d %s:", k, named[p]);
                     for (int i = 0; i < 12; i++) procm_found(AT_FDCWD, named[p], i < 6 ? O_PATH : O_RDONLY, resolve[i % 6], devices);
@@ -44069,13 +44086,13 @@ static void procm_covered(void) {
     static const char *in[] = {"uptime", "uptime", "sysvipc/kernel"};
     static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
     char base[] = "/tmp/covered-XXXXXX", at[2][40] = {"/proc"}, a[80], b[80], text[2];
-    if (!mkdtemp(base)) return;
+    if (!mkdtemp(base)) return (void)cut_short(__LINE__);
     snprintf(at[1], sizeof at[1], "%s/m", base);
-    if (mkdir(at[1], 0755)) return;
+    if (mkdir(at[1], 0755)) return (void)cut_short(__LINE__);
     fflush(stdout);
     pid_t apart = fork();
     if (!apart) {
-        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(cut_short(__LINE__));
         for (int w = 1; w >= 0; w--) {
             for (int k = 0; k < 24; k++) {
                 printf("covered %c over=%s %s %s:", "bm"[w], over[k & 1], from[k >> 1 & 1], names[k >> 2]);
@@ -44171,15 +44188,15 @@ static void procm_outside(void) {
     static const unsigned long long resolve[] = {1, 2, 4, 8, 16};
     const unsigned long nosymfollow = 256; /* MS_NOSYMFOLLOW */
     char base[] = "/tmp/outside-XXXXXX", at[2][40] = {"/proc"}, d[40], a[80];
-    if (!mkdtemp(base)) return;
+    if (!mkdtemp(base)) return (void)cut_short(__LINE__);
     snprintf(at[1], sizeof at[1], "%s/m", base);
     snprintf(d, sizeof d, "%s/d", base);
-    if (mkdir(at[1], 0755) || mkdir(d, 0755)) return;
+    if (mkdir(at[1], 0755) || mkdir(d, 0755)) return (void)cut_short(__LINE__);
     fflush(stdout);
     pid_t apart = fork();
     if (!apart) {
         struct stat known[5] = {0};
-        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(cut_short(__LINE__));
         stat("/", &known[0]);
         stat(base, &known[1]);
         for (int w = 1; w >= 0; w--) {
@@ -44278,11 +44295,11 @@ static void procm_gone(void) {
     static const char *forms[] = {"detached", "another", "moved", "chroot", "moved+", "chroot+", "held"};
     static const unsigned long long resolve[] = {1, 2, 4, 8, 16};
     char base[] = "/tmp/gone-XXXXXX", at[2][40] = {"/proc"}, d[40], n[40], a[80];
-    if (!mkdtemp(base)) return;
+    if (!mkdtemp(base)) return (void)cut_short(__LINE__);
     snprintf(at[1], sizeof at[1], "%s/m", base);
     snprintf(d, sizeof d, "%s/d", base);
     snprintf(n, sizeof n, "%s/n", base);
-    if (mkdir(at[1], 0755) || mkdir(d, 0755) || mkdir(n, 0755)) return;
+    if (mkdir(at[1], 0755) || mkdir(d, 0755) || mkdir(n, 0755)) return (void)cut_short(__LINE__);
     int all = 0;
     for (int k = 0; k < 2 * 2 * 2 * 7 * 7; k++) {
         int w = !(k / 98 % 2), cwd = k / 196, bound = k / 49 % 2, form = k / 7 % 7;
@@ -44297,7 +44314,7 @@ static void procm_gone(void) {
             if (!child) {
                 struct stat known[6] = {0};
                 const char *start = bound ? d : at[w], *now = start;
-                if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+                if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(cut_short(__LINE__));
                 int space = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
                 int set = procm_result(mount("proc", at[w], "proc", 0, NULL));
                 snprintf(a, sizeof a, "%s/sysvipc", at[w]);
@@ -44352,7 +44369,7 @@ static void openat2_below_closed(void) {
     static const unsigned long long opens[] = {O_PATH, O_RDONLY, O_RDONLY | O_DIRECTORY, O_WRONLY, O_RDONLY | O_CREAT, O_RDWR | O_TMPFILE};
     static const char *const how_shown[] = {"path", "read", "dir", "write", "creat", "tmpfile"};
     char base[] = "/tmp/below-XXXXXX", s[40], p[48];
-    if (!mkdtemp(base)) return;
+    if (!mkdtemp(base)) return (void)cut_short(__LINE__);
     snprintf(s, sizeof s, "%s/s", base);
     mkdir(s, 0755);
     snprintf(p, sizeof p, "%s/a", s);
@@ -44382,7 +44399,7 @@ static void openat2_below_closed(void) {
         pid_t child = fork();
         if (!child) {
             int fd = cwd ? AT_FDCWD : open(start, O_PATH | O_DIRECTORY | O_CLOEXEC);
-            if (chdir(cwd ? start : "/") || setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(1);
+            if (chdir(cwd ? start : "/") || setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
             for (int n = 0; n < 24; n++) {
                 for (int o = 0; o < 6; o++) {
                     printf("below %o %s %s %s %s:", modes[k >> 2], k & 1 ? "s/a" : "s", cwd ? "cwd" : "fd", names[n], how_shown[o]);
@@ -44427,12 +44444,12 @@ static void directories_opened_to_create(void) {
     static const char *const ends[] = {"", "/", "/."};
     static const int flags[] = {O_CREAT, O_CREAT | O_EXCL, O_CREAT | O_TRUNC, O_TRUNC, O_CREAT | O_WRONLY, O_CREAT | O_NOFOLLOW};
     char base[] = "/tmp/creates-XXXXXX", path[64];
-    if (!mkdtemp(base)) return;
+    if (!mkdtemp(base)) return (void)cut_short(__LINE__);
     chmod(base, 0755);
     fflush(stdout);
     pid_t apart = fork();
     if (!apart) {
-        if (chdir(base) || unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+        if (chdir(base) || unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(cut_short(__LINE__));
         for (int i = 0; i < 4; i++) {
             mkdir(kinds[i][1], 0755);
             printf("creates %s=%d\n", kinds[i][0], procm_result(mount(kinds[i][0], kinds[i][1], kinds[i][0], 0, NULL)));
@@ -44444,7 +44461,7 @@ static void directories_opened_to_create(void) {
             printf(",%d\n", procm_result(chmod(made[i], 0711)));
         }
         for (int k = 0; k < 2; k++) {
-            if (k && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534))) _exit(1);
+            if (k && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534))) _exit(cut_short(__LINE__));
             for (int n = 0; n < 26 * 3; n++) {
                 snprintf(path, sizeof path, "%s%s", paths[n / 3], ends[n % 3]);
                 printf("creates %s %s:", k ? "nobody" : "root", path);
@@ -44482,13 +44499,13 @@ static void procm_kept(void) {
     static const char *below[] = {"", ".", "./", "./.", "uptime", "self", "self/.", "self/../uptime", "self/fd", "sysvipc/..", "self/fd/%d/uptime", "%d", "%d/comm"};
     static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
     char base[] = "/tmp/kept-XXXXXX", at[2][40] = {"/proc"}, path[64];
-    if (!mkdtemp(base)) return;
+    if (!mkdtemp(base)) return (void)cut_short(__LINE__);
     snprintf(at[1], sizeof at[1], "%s/m", base);
-    if (mkdir(at[1], 0755)) return;
+    if (mkdir(at[1], 0755)) return (void)cut_short(__LINE__);
     fflush(stdout);
     pid_t apart = fork();
     if (!apart) {
-        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(cut_short(__LINE__));
         for (int w = 1; w >= 0; w--) {
             for (int p = 0; p < 13; p++) {
                 int own = strstr(below[p], "%d") == below[p];
@@ -44529,7 +44546,7 @@ static void procm_restricted(const char *dir) {
     static const int flags[] = {O_RDONLY, O_PATH, O_PATH | O_NOFOLLOW, O_NOFOLLOW};
     static const unsigned long long resolve[] = {1, 2, 4, 16};
     char path[300];
-    if (chdir("/tmp")) return;
+    if (chdir("/tmp")) return (void)cut_short(__LINE__);
     int root = open("/", O_PATH | O_CLOEXEC);
     for (int p = 0; p < 2; p++) {
         for (int l = 0; l < 5; l++) {
@@ -44546,7 +44563,7 @@ static void procm_restricted(const char *dir) {
         }
     }
     close(root);
-    if (chdir("/")) return;
+    if (chdir("/")) return (void)cut_short(__LINE__);
 }
 /* Every end of a path after every kind of name in the directory `place`,
    opened to read, to empty and to make it, with no RESOLVE_* flag and with
@@ -44563,13 +44580,13 @@ static void walk_table(const char *label, const char *place, int generated, int 
                                 O_WRONLY | O_CREAT | O_TRUNC, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC};
     static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
     char path[64];
-    if (chdir(place)) return;
+    if (chdir(place)) return (void)cut_short(__LINE__);
     int file = -1;
     if (!generated) {
         file = open("file", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (file < 0 || mkdir("dir", 0755)) return;
+        if (file < 0 || mkdir("dir", 0755)) return (void)cut_short(__LINE__);
         for (int i = 0; i < 6; i++) {
-            if (symlink(text[i], made[3 + i])) return;
+            if (symlink(text[i], made[3 + i])) return (void)cut_short(__LINE__);
         }
     }
     for (int n = 0; n < (generated ? 5 : 9); n++) {
@@ -44585,7 +44602,7 @@ static void walk_table(const char *label, const char *place, int generated, int 
                         printf(" -");
                         continue;
                     }
-                    if (!generated && ftruncate(file, 3)) return;
+                    if (!generated && ftruncate(file, 3)) return (void)cut_short(__LINE__);
                     int failed;
                     if (r) {
                         failed = nsy_openat2(AT_FDCWD, path, flags[f], resolve[r]);
@@ -44610,7 +44627,8 @@ static void walk_table(const char *label, const char *place, int generated, int 
         }
         rmdir("dir");
     }
-    if (chdir("/")) return;
+    fflush(stdout); /* A child's output goes after it. */
+    if (chdir("/")) return (void)cut_short(__LINE__);
 }
 /* The calls that follow a last link, on links whose text ends in a slash, in
    the working directory: what each gives, `!` where it cut `file` short and
@@ -44627,7 +44645,7 @@ static void slash_link_row(const char *label, const char *link, const char *text
     printf("slash link %s %s:", label, text);
     fflush(stdout);
     for (int call = 0; call < 30; call++) {
-        if (ftruncate(file, 3) || fchmod(file, 0600)) return;
+        if (ftruncate(file, 3) || fchmod(file, 0600)) return (void)cut_short(__LINE__);
         int fd = -1;
         int got = 0;
         if (call < 8) {
@@ -44686,7 +44704,7 @@ static void slash_link_row(const char *label, const char *link, const char *text
             int here = open(".", O_PATH | O_CLOEXEC);
             got = chdir(link);
             int failed = errno;
-            if (fchdir(here)) return;
+            if (fchdir(here)) return (void)cut_short(__LINE__);
             close(here);
             errno = failed;
         }
@@ -44699,7 +44717,7 @@ static void slash_link_row(const char *label, const char *link, const char *text
     fflush(stdout);
     pid_t pid = fork();
     if (!pid) {
-        if (syscall(SYS_setresuid, 2000, 2000, 2000)) _exit(1);
+        if (syscall(SYS_setresuid, 2000, 2000, 2000)) _exit(cut_short(__LINE__));
         for (int o = 0; o < 8; o++) {
             int fd = open(link, opens[o] | O_CLOEXEC, 0600);
             printf(" %d", fd < 0 ? errno : 0);
@@ -44715,12 +44733,12 @@ static void slash_link_row(const char *label, const char *link, const char *text
 static void slash_links(const char *label, const char *place) {
     static const char *const text[] = {"absent/", "file/", "dir/", "file//", "to-file/", "to-dir/", "slashed",
                                        "dir/absent/", "file/x/", "dir/.", "file/.", "absent/..", "file"};
-    if (chdir(place)) return;
+    if (chdir(place)) return (void)cut_short(__LINE__);
     int file = open("file", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (file < 0 || mkdir("dir", 0700) || chmod(".", 0755)) return;
-    if (symlink("file", "to-file") || symlink("dir", "to-dir") || symlink("file/", "slashed")) return;
+    if (file < 0 || mkdir("dir", 0700) || chmod(".", 0755)) return (void)cut_short(__LINE__);
+    if (symlink("file", "to-file") || symlink("dir", "to-dir") || symlink("file/", "slashed")) return (void)cut_short(__LINE__);
     for (int t = 0; t < 13; t++) {
-        if (symlink(text[t], "link")) return;
+        if (symlink(text[t], "link")) return (void)cut_short(__LINE__);
         slash_link_row(label, "link", text[t], file);
         unlink("link");
     }
@@ -44731,17 +44749,23 @@ static void slash_links(const char *label, const char *place) {
     unlink("to-dir");
     unlink("slashed");
     rmdir("dir");
-    if (chdir("/")) return;
+    if (chdir("/")) return (void)cut_short(__LINE__);
 }
 /* One call on `name`, among a file, a directory, links to them, to nothing, to
    itself and into a directory with no mode bits, made anew for each: what it
-   gives, and `*` where it made `none`. */
+   gives, and `*` where it made `none` or `dir/x`. */
 static void slashes_call(const char *name, const char *text, int call) {
+    /* Of or onto a `..`: left out, as limitations.md says. */
+    if (call > 11 && call < 15 && !strncmp(name, "dir/..", 6)) {
+        printf(" -");
+        return;
+    }
     struct stat st;
-    if (mkdir("closed", 0) || symlink("closed/file", "to-closed")) return;
-    if (mkdir("dir", 0700) || symlink("file", "to-file") || symlink("dir", "to-dir") || symlink("none", "to-none")) return;
-    if (symlink("loop", "loop") || symlink(text, "link") || symlink("link", "chain")) return;
-    if (mknod("file", S_IFREG | 0600, 0) || mknod("other", S_IFREG | 0600, 0)) return;
+    if (mkdir("closed", 0) || symlink("closed/file", "to-closed") || mkdir("dir", 0700) || symlink("file", "to-file") ||
+        symlink("dir", "to-dir") || symlink("none", "to-none") || symlink("loop", "loop") || symlink(text, "link") ||
+        symlink("link", "chain") || mknod("file", S_IFREG | 0600, 0) || mknod("other", S_IFREG | 0600, 0)) {
+        return (void)cut_short(__LINE__);
+    }
     static const int opens[] = {O_RDONLY, O_CREAT | O_RDWR, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW, O_CREAT | O_PATH,
                                 O_CREAT | O_TRUNC | O_WRONLY};
     int got = 0;
@@ -44780,6 +44804,12 @@ static void slashes_call(const char *name, const char *text, int call) {
         got = unlink(name);
     } else if (call == 20) {
         got = rmdir(name);
+    } else if (call == 22) {
+        got = open(name, O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+        if (got >= 0) close(got);
+    } else if (call == 23 || call == 24) {
+        errno = nsy_openat2(AT_FDCWD, name, call == 23 ? O_CREAT : O_TMPFILE | O_WRONLY, 2); /* RESOLVE_NO_MAGICLINKS */
+        got = errno ? -1 : 0;
     } else {
         struct {
             uint64_t path;
@@ -44789,79 +44819,105 @@ static void slashes_call(const char *name, const char *text, int call) {
         if (got >= 0) close(got);
     }
     printf(" %d", got < 0 ? errno : 0);
-    if (!lstat("none", &st)) printf("*");
+    if (!lstat("none", &st) || !lstat("dir/x", &st)) printf("*");
+}
+/* The `count` calls of `calls`, or the first ones, each among names made anew. */
+static void slashes_calls(const char *name, const char *text, const int *calls, int count) {
+    static const char *const names[] = {"closed/file", "dir/x",  "none", "file", "dir",   "to-file", "to-dir", "to-none",
+                                        "loop",        "link",   "chain", "other", "moved", "linked",  "closed",
+                                        "to-closed"};
+    for (int i = 0; i < count; i++) {
+        slashes_call(name, text, calls ? calls[i] : i);
+        for (int n = 0; n < 16; n++) {
+            if (unlink(names[n])) rmdir(names[n]);
+        }
+    }
 }
 /* Every number of slashes after every kind of name, given as the path itself,
    as a link's text, by a link to that link, and as a link with a slash after
    it too. An ordinary user's opens, in a directory it may write, are after the
    bar. */
 static void slashes_rows(const char *label, const char *place) {
-    static const char *const kinds[] = {"none", "file", "dir", "to-file", "to-dir", "to-none", "loop", "to-closed"};
+    static const char *const kinds[] = {"none",      "file",  "dir",       "to-file", "to-dir", "to-none", "loop",
+                                        "to-closed", "dir/x", "gone/x",    "file/x",  "loop/x", "dir/..",  "gone/y/x"};
+    static const int users[] = {0, 1, 2, 3, 5, 6, 22, 23, 24};
     static const char *const ways[] = {"path", "link", "chain", "link/"};
-    static const char *const names[] = {"none",   "file", "dir",   "to-file", "to-dir", "to-none",
-                                        "loop",   "link", "chain", "other",   "moved",  "linked",
-                                        "closed", "to-closed"};
-    if (chdir(place) || mkdir("slashes", 0700) || chmod("slashes", 0777) || chdir("slashes")) return;
+    if (chdir(place) || mkdir("slashes", 0700) || chmod("slashes", 0777) || chdir("slashes")) return (void)cut_short(__LINE__);
     for (int way = 0; way < 4; way++) {
-        for (int kind = 0; kind < 8; kind++) {
+        for (int kind = 0; kind < 14; kind++) {
             for (int slashes = 0; slashes < 3; slashes++) {
                 char text[16];
                 snprintf(text, sizeof text, "%s%.*s", kinds[kind], slashes, "//");
                 printf("slashes %s %s %s:", label, ways[way], text);
-                for (int call = 0; call < 27; call++) {
-                    if (call == 22) printf(" |");
+                slashes_calls(way ? ways[way] : text, text, NULL, 25);
+                printf(" |");
+                fflush(stdout);
+                pid_t user = fork();
+                if (!user) {
+                    if (syscall(SYS_setresuid, 2000, 2000, 2000)) _exit(cut_short(__LINE__));
+                    slashes_calls(way ? ways[way] : text, text, users, 9);
                     fflush(stdout);
-                    /* Its own process, for the user it becomes. */
-                    pid_t user = call > 21 ? fork() : -1;
-                    if (!user) {
-                        if (syscall(SYS_setresuid, 2000, 2000, 2000)) _exit(1);
-                        slashes_call(way ? ways[way] : text, text, call == 26 ? 6 : call == 25 ? 5 : call - 22);
-                        fflush(stdout);
-                        _exit(0);
-                    }
-                    if (user > 0) {
-                        waitpid(user, NULL, 0);
-                    } else {
-                        slashes_call(way ? ways[way] : text, text, call);
-                    }
-                    for (int n = 0; n < 14; n++) {
-                        if (unlink(names[n])) rmdir(names[n]);
-                    }
+                    _exit(0);
                 }
+                waitpid(user, NULL, 0);
                 printf("\n");
             }
         }
     }
-    if (chdir("..") || rmdir("slashes") || chdir("/")) return;
+    if (chdir("..") || rmdir("slashes") || chdir("/")) return (void)cut_short(__LINE__);
 }
 /* The same for files the kernel makes, which such a link leads to no more. */
 static void slash_made_links(void) {
     static const char *const made[] = {"/proc/uptime/", "/proc/self/status//", "/dev/null/", "/proc/self/exe/"};
     char place[] = "/tmp/slash-made-XXXXXX";
-    if (!mkdtemp(place) || chdir(place) || chmod(".", 0755) || mkdir("dir", 0700)) return;
+    if (!mkdtemp(place) || chdir(place) || chmod(".", 0755) || mkdir("dir", 0700)) return (void)cut_short(__LINE__);
     int file = open("file", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    static const char *const names[] = {"/dev/null", "/dev", "/proc/uptime", "/proc", "/proc/self", "/dev/gone/x", "/proc/gone/x"};
+    static const char *const ways[] = {"path", "link", "chain", "link/"};
+    static const int opens[] = {O_RDONLY, O_CREAT | O_RDONLY, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW, O_TMPFILE | O_WRONLY};
+    for (int way = 0; way < 4; way++) {
+        for (int n = 0; n < 7; n++) {
+            for (int slashes = 0; slashes < 3; slashes++) {
+                char text[24];
+                snprintf(text, sizeof text, "%s%.*s", names[n], slashes, "//");
+                if (symlink(text, "link") || symlink("link", "chain")) return (void)cut_short(__LINE__);
+                printf("slashes made %s %s:", ways[way], text);
+                for (int resolve = 0; resolve < 3; resolve++) /* none, NO_MAGICLINKS, NO_SYMLINKS */
+                    for (int o = 0; o < 5; o++)
+                        /* Left out, as limitations.md says. */
+                        if (o == 4 && (n == 1 || n == 4)) {
+                            printf(" -");
+                        } else {
+                            printf(" %d", nsy_openat2(AT_FDCWD, way ? ways[way] : text, opens[o], resolve * 2));
+                        }
+                printf("\n");
+                unlink("link");
+                unlink("chain");
+            }
+        }
+    }
     for (int m = 0; m < 4; m++) {
-        if (symlink(made[m], "link")) return;
+        if (symlink(made[m], "link")) return (void)cut_short(__LINE__);
         slash_link_row("made", "link", made[m], file);
         unlink("link");
     }
     close(file);
     unlink("file");
     rmdir("dir");
-    if (chdir("/")) return;
+    if (chdir("/")) return (void)cut_short(__LINE__);
     rmdir(place);
 }
 static void walk_tables(const char *mounted) {
     static char places[][40] = {"/tmp/walk-table-XXXXXX", "/dev/shm/walk-table-XXXXXX", "/tmp/walk-tmpfs-XXXXXX"};
     static const char *const labels[] = {"tmp", "shm", "tmpfs"};
     for (int i = 0; i < 3; i++) {
-        if (!mkdtemp(places[i])) return;
+        if (!mkdtemp(places[i])) return (void)cut_short(__LINE__);
         if (i == 2) printf("table tmpfs=%d\n", procm_result(mount("tmpfs", places[i], "tmpfs", 0, NULL)));
         walk_table(labels[i], places[i], 0, 0);
         slash_links(labels[i], places[i]);
         slashes_rows(labels[i], places[i]);
         if (i == 2) umount2(places[i], 0);
-        rmdir(places[i]);
+        if (rmdir(places[i])) cut_short(__LINE__);
     }
     slash_made_links();
     walk_table("proc", "/proc", 1, 0);
@@ -44888,7 +44944,7 @@ static void procm_walk_ends(const char *dir, pid_t pid) {
     /* A file opened as a directory is refused before it is emptied. */
     char file[] = "/tmp/proc-mount-kept-XXXXXX";
     int kept = mkostemp(file, O_CLOEXEC);
-    if (kept < 0) return;
+    if (kept < 0) return (void)cut_short(__LINE__);
     static const char *asked[] = {"", "/", "/.", "/./", "/..", "/../none"};
     for (int p = 0; p < 4; p++) {
         /* `..` after a file of a mounted one is left out: it is not refused yet. */
@@ -44899,7 +44955,7 @@ static void procm_walk_ends(const char *dir, pid_t pid) {
             printf("walk kept %d%s:", p, asked[e]);
             for (int r = 0; r < (p == 3 ? 4 : 1); r++) {
                 struct stat st;
-                if (ftruncate(kept, 3)) return;
+                if (ftruncate(kept, 3)) return (void)cut_short(__LINE__);
                 printf(" %d", nsy_openat2(AT_FDCWD, path, O_WRONLY | O_TRUNC | (e ? 0 : O_DIRECTORY), r ? resolve[r - 1] : 0));
                 if (!fstat(kept, &st)) printf(",%lld", (long long)st.st_size);
             }
@@ -44912,12 +44968,12 @@ static void procm_walk_ends(const char *dir, pid_t pid) {
     static const char *links[] = {"cwd", "root", "exe", "fd/0", "cwd/", "root/tmp", "status"};
     for (int o = 0; o < 2; o++) {
         char hides[] = "/tmp/proc-mount-hides-XXXXXX";
-        if (!mkdtemp(hides)) return;
+        if (!mkdtemp(hides)) return (void)cut_short(__LINE__);
         printf("walk %s: mount=%d\n", options[o], procm_result(mount("proc", hides, "proc", 0, options[o])));
         fflush(stdout);
         pid_t child = fork();
         if (!child) {
-            if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+            if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(cut_short(__LINE__));
             for (int l = 0; l < 7; l++) {
                 snprintf(path, sizeof path, "%s/%d/%s", hides, pid, links[l]);
                 printf("walk %s %s:", options[o], links[l]);
@@ -44943,7 +44999,7 @@ static void procm_walk_ends(const char *dir, pid_t pid) {
 static void procm_link_edges(const char *dir) {
     char other[] = "/tmp/proc-mount-edge-XXXXXX", link[300], held[64], name[400];
     struct stat st = {0};
-    if (!mkdtemp(other)) return;
+    if (!mkdtemp(other)) return (void)cut_short(__LINE__);
     mount("proc", dir, "proc", 0, NULL);
     mount("proc", other, "proc", 0, NULL);
     const char *procs[] = {"/proc", dir, other};
@@ -44957,7 +45013,7 @@ static void procm_link_edges(const char *dir) {
                     char at[300];
                     snprintf(at, sizeof at, "%s%s", procs[to], below[b]);
                     snprintf(link, sizeof link, "%s/self/cwd%s", procs[from], slash ? "/" : "");
-                    if (chdir(at)) return;
+                    if (chdir(at)) return (void)cut_short(__LINE__);
                     stat(".", &st);
                     printf("%s%s by %s%d:", names[to], below[b], names[from], slash);
                     procm_opened(link, O_RDONLY, &st);
@@ -44976,14 +45032,14 @@ static void procm_link_edges(const char *dir) {
             }
         }
     }
-    if (chdir("/")) return;
+    if (chdir("/")) return (void)cut_short(__LINE__);
     /* The links of a process the caller may not read. */
     fflush(stdout);
     pid_t sleeper = fork();
     if (!sleeper) {
         for (;;) pause();
     }
-    if (sleeper < 0) return;
+    if (sleeper < 0) return (void)cut_short(__LINE__);
     procm_hidden(procs[1], sleeper);
     procm_ways(procs[1]);
     procm_refused_first(procs[1], sleeper);
@@ -45001,7 +45057,7 @@ static void procm_link_edges(const char *dir) {
     pid_t child = fork();
     if (!child) {
         static const char *links[] = {"cwd", "root", "cwd/", "exe", "cwd/.", "cwd/tmp", "root/tmp"};
-        if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+        if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(cut_short(__LINE__));
         for (int p = 0; p < 2; p++) {
             for (int l = 0; l < (p ? 5 : 7); l++) {
                 snprintf(link, sizeof link, "%s/%d/%s", procs[p], sleeper, links[l]);
@@ -45078,7 +45134,7 @@ static void procm_detached_names(void) {
     }
     printf("chdir=%d", procm_result(chdir("sysvipc")));
     printf(" msg=%d\n", procm_result(access("msg", R_OK)));
-    if (chdir("/")) return;
+    if (chdir("/")) return (void)cut_short(__LINE__);
     close(m);
 }
 /* A bind mount of a file in a read-only proc file system: made writable
@@ -45086,7 +45142,7 @@ static void procm_detached_names(void) {
 static void procm_read_only_bind(const char *dir) {
     char version[300], file[] = "/tmp/proc-mount-file-XXXXXX";
     int fd = mkstemp(file);
-    if (fd < 0) return;
+    if (fd < 0) return (void)cut_short(__LINE__);
     close(fd);
     snprintf(version, sizeof version, "%s/version", dir);
     printf("read-only=%d", procm_result(mount("proc", dir, "proc", MS_RDONLY, NULL)));
@@ -45190,7 +45246,7 @@ static int procm_inner(void) {
     /* A user namespace of its own, but the first PID namespace. */
     pid_t child = fork();
     if (child == 0) {
-        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS)) _exit(90);
+        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS)) _exit(cut_short(__LINE__));
         printf("other user namespace=%d\n", procm_result(mount("proc", dir, "proc", quiet, NULL)));
         fflush(stdout);
         _exit(0);
@@ -45201,7 +45257,7 @@ static int procm_inner(void) {
        namespace's first process. */
     child = fork();
     if (child == 0) {
-        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)) _exit(91);
+        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)) _exit(cut_short(__LINE__));
         pid_t inner = fork();
         if (inner == 0) {
             printf("own pid namespace strictatime=%d\n",
@@ -45239,7 +45295,7 @@ static void pmode_as(const char *who, uid_t uid, gid_t gid, const char *root) {
         snprintf(file, sizeof file, "%s/execdomains", root);
         snprintf(msg, sizeof msg, "%s/sysvipc/msg", root);
         int up = open(root, O_PATH | O_DIRECTORY);
-        if (setgroups(0, NULL) || setresgid(gid, gid, gid) || setresuid(uid, uid, uid)) _exit(1);
+        if (setgroups(0, NULL) || setresgid(gid, gid, gid) || setresuid(uid, uid, uid)) _exit(cut_short(__LINE__));
         printf("%s open=%d", who, procm_result(open(file, O_RDONLY) < 0));
         printf(" O_PATH=%d", procm_result(open(file, O_PATH) < 0));
         printf(" access=%d", procm_result(access(file, R_OK)));
@@ -45265,7 +45321,7 @@ static int proc_modes_case(void) {
     char a[64], b[64], path[300];
     snprintf(a, sizeof a, "/tmp/pmode-a-%d", (int)getpid());
     snprintf(b, sizeof b, "/tmp/pmode-b-%d", (int)getpid());
-    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return cut_short(__LINE__);
     for (int i = 1; i < 5; i++) {
         snprintf(path, sizeof path, "/proc%s", names[i]);
         open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
@@ -45337,7 +45393,7 @@ static int proc_net_modes_case(void) {
     char a[64], path[300];
     struct stat st;
     snprintf(a, sizeof a, "/tmp/pnmode-%d", (int)getpid());
-    if (unshare(CLONE_NEWNS | CLONE_NEWNET) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    if (unshare(CLONE_NEWNS | CLONE_NEWNET) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return cut_short(__LINE__);
     mkdir(a, 0755);
     printf("mount=%d\n", procm_result(mount("proc", a, "proc", 0, NULL)));
     snprintf(path, sizeof path, "%s/net/tcp", a);
@@ -45366,7 +45422,7 @@ static int proc_net_modes_case(void) {
         uid_t uid = i ? 11 : 65534;
         pid_t pid = fork();
         if (!pid) {
-            if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid)) _exit(1);
+            if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid)) _exit(cut_short(__LINE__));
             printf("user %u: open=%d", uid, procm_result(open(path, O_RDONLY) < 0));
             printf(" chmod=%d", procm_result(chmod(path, 0600)));
             printf(" chown=%d\n", procm_result(chown(path, 0, -1)));
@@ -45392,18 +45448,18 @@ static int pmode_put_back(int (*test)(void)) {
     static const char *files[] = {"/proc/execdomains", "/proc/sysvipc"};
     struct stat had[2];
     for (int i = 0; i < 2; i++)
-        if (stat(files[i], &had[i])) return 1;
+        if (stat(files[i], &had[i])) return cut_short(__LINE__);
     pid_t pid = fork();
     if (!pid) {
         alarm(20);
-        int code = test();
+        int code = whole(test);
         fflush(stdout);
         _exit(code);
     }
     int status = 0;
-    if (pid < 0 || waitpid(pid, &status, 0) != pid) return 1;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) return cut_short(__LINE__);
     for (int i = 0; i < 2; i++)
-        if (chown(files[i], had[i].st_uid, had[i].st_gid) || chmod(files[i], had[i].st_mode & 07777)) return 1;
+        if (chown(files[i], had[i].st_uid, had[i].st_gid) || chmod(files[i], had[i].st_mode & 07777)) return cut_short(__LINE__);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 /* Runs as nobody: an open of `path`, and a look at `name` from `dir`. */
@@ -45412,8 +45468,8 @@ static void pmode_nobody(const char *what, const char *path, int dir, const char
     pid_t pid = fork();
     if (!pid) {
         struct stat st;
-        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
-        if (setresuid(65534, 65534, 65534)) _exit(1);
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
+        if (setresuid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
         printf("%s: open=%d", what, procm_result(open(path, O_RDONLY) < 0));
         printf(" at=%d\n", procm_result(fstatat(dir, name, &st, 0)));
         fflush(stdout);
@@ -45439,7 +45495,7 @@ static int proc_modes_reached_case(void) {
     snprintf(a, sizeof a, "/tmp/pmr-a-%d", (int)getpid());
     snprintf(b, sizeof b, "/tmp/pmr-b-%d", (int)getpid());
     snprintf(c, sizeof c, "/tmp/pmr-c-%d", (int)getpid());
-    if (unshare(CLONE_NEWNS | CLONE_NEWNET) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    if (unshare(CLONE_NEWNS | CLONE_NEWNET) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return cut_short(__LINE__);
     mkdir(a, 0755);
     mkdir(b, 0755);
     close(open(c, O_CREAT | O_WRONLY | O_CLOEXEC, 0644));
@@ -45463,8 +45519,8 @@ static int proc_modes_reached_case(void) {
     fflush(stdout);
     pid_t asks = fork();
     if (!asks) {
-        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
-        if (setresuid(65534, 65534, 65534)) _exit(1);
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
+        if (setresuid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
         printf("empty: read=%d", procm_result(syscall(439, AT_FDCWD, "", R_OK, AT_EMPTY_PATH)));
         printf(" search=%d\n", procm_result(syscall(439, AT_FDCWD, "", X_OK, AT_EMPTY_PATH)));
         fflush(stdout);
@@ -45478,8 +45534,8 @@ static int proc_modes_reached_case(void) {
     fflush(stdout);
     asks = fork();
     if (!asks) {
-        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
-        if (setresuid(65534, 65534, 65534)) _exit(1);
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
+        if (setresuid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
         snprintf(path, sizeof path, "/proc/self/fd/%d", held);
         printf("held: open=%d\n", procm_result(open(path, O_RDONLY) < 0));
         fflush(stdout);
@@ -45490,7 +45546,7 @@ static int proc_modes_reached_case(void) {
     printf("chmod=%d\n", procm_result(chmod(file, 0444)));
     printf("back=%d", procm_result(chmod(a, 0555)));
     printf(" %d\n", procm_result(chown(a, 0, 0)));
-    if (chdir("/")) return 1;
+    if (chdir("/")) return cut_short(__LINE__);
     /* The way up from an open directory below a closed root. */
     printf("chmod=%d", procm_result(chmod(dir, 0555)));
     printf(" %d\n", procm_result(chmod(a, 0700)));
@@ -45524,7 +45580,7 @@ static int proc_modes_reached_case(void) {
     printf(" in it=%d", procm_result(openat(again, "uptime", O_RDONLY) < 0));
     printf(" chdir=%d", procm_result(chdir(path)));
     printf(" in it=%d\n", procm_result(open("uptime", O_RDONLY) < 0));
-    if (chdir("/")) return 1;
+    if (chdir("/")) return cut_short(__LINE__);
     close(again);
     close(other);
     /* The place an open by such a link shows: the file's own. */
@@ -45540,7 +45596,7 @@ static int proc_modes_reached_case(void) {
         printf(" own place=%d", !strcmp(to, of[i / 3]));
         printf(" chdir=%d", procm_result(chdir(path)));
         printf(" own place=%d\n", getcwd(to, sizeof to) && !strcmp(to, of[i / 3]));
-        if (chdir("/")) return 1;
+        if (chdir("/")) return cut_short(__LINE__);
         close(again);
         close(other);
     }
@@ -45554,8 +45610,8 @@ static int proc_modes_reached_case(void) {
         fflush(stdout);
         asks = fork();
         if (!asks) {
-            if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
-            if (setresuid(65534, 65534, 65534)) _exit(1);
+            if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
+            if (setresuid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
             printf("into it: chdir=%d", procm_result(chdir(a)));
             printf(" fchdir=%d", procm_result(fchdir(other)));
             snprintf(path, sizeof path, "/proc/self/fd/%d", other);
@@ -45591,13 +45647,13 @@ static int proc_modes_reached_case(void) {
     asks = fork();
     if (!asks) {
         char number[64] = "", to[300] = "";
-        if (unshare(CLONE_NEWPID)) _exit(1);
+        if (unshare(CLONE_NEWPID)) _exit(cut_short(__LINE__));
         pid_t first = fork();
         if (!first) {
-            if (mkdir(strcat(strcpy(dir, a), "-n"), 0755)) _exit(1);
+            if (mkdir(strcat(strcpy(dir, a), "-n"), 0755)) _exit(cut_short(__LINE__));
             printf(" namespace=%d", procm_result(mount("proc", dir, "proc", 0, NULL)));
             int in_it = open(dir, O_RDONLY | O_DIRECTORY);
-            if (readlink("/proc/self", number, sizeof number - 1) < 1) _exit(1);
+            if (readlink("/proc/self", number, sizeof number - 1) < 1) _exit(cut_short(__LINE__));
             snprintf(path, sizeof path, "/proc/%s/fd/%d", number, in_it);
             printf(" chdir=%d", procm_result(chdir(path)));
             printf(" own place=%d", getcwd(to, sizeof to) && !strcmp(to, dir));
@@ -45664,13 +45720,13 @@ static int proc_modes_reached_case(void) {
     fflush(stdout);
     asks = fork();
     if (!asks) {
-        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
-        if (setresuid(65534, 65534, 65534) || chdir(a)) _exit(1);
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
+        if (setresuid(65534, 65534, 65534) || chdir(a)) _exit(cut_short(__LINE__));
         printf(" chdir=%d\n", procm_result(chdir("sysvipc")));
         fflush(stdout);
         _exit(0);
     }
-    if (asks < 0 || waitpid(asks, NULL, 0) != asks) return 1;
+    if (asks < 0 || waitpid(asks, NULL, 0) != asks) return cut_short(__LINE__);
     printf("umount=%d\n", procm_result(umount2(path, 0)));
     static const char *absent[] = {"sysvipc", "uptime", "sys", "sys/kernel/ostype", "mounts", "net"};
     for (int i = 0; i < 6; i++) {
@@ -45721,8 +45777,8 @@ static int proc_modes_reached_case(void) {
     pid_t pid = fork();
     if (!pid) {
         struct stat st = {0};
-        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
-        if (setresuid(65534, 65534, 65534)) _exit(1);
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
+        if (setresuid(65534, 65534, 65534)) _exit(cut_short(__LINE__));
         printf("descriptor: empty=%d", procm_result(syscall(439, fd, "", R_OK, AT_EMPTY_PATH)));
         printf(" access=%d", procm_result(access(path, R_OK)));
         printf(" open=%d", procm_result(open(path, O_RDONLY) < 0));
@@ -63380,9 +63436,9 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "stat-copy-out")) return stat_copy_out_case();
     if (!strcmp(mode, "listing-copy-out")) return listing_copy_out_case();
     if (!strcmp(mode, "proc-modes")) return pmode_put_back(proc_modes_case);
-    if (!strcmp(mode, "proc-net-modes")) return proc_net_modes_case();
+    if (!strcmp(mode, "proc-net-modes")) return whole(proc_net_modes_case);
     if (!strcmp(mode, "proc-modes-reached")) return pmode_put_back(proc_modes_reached_case);
-    if (!strcmp(mode, "proc-mount")) return proc_mount_case();
+    if (!strcmp(mode, "proc-mount")) return whole(proc_mount_case);
     if (!strcmp(mode, "proc-remount")) return proc_remount_case();
     if (!strcmp(mode, "proc-copy")) return proc_copy_case();
     if (!strcmp(mode, "proc-cover")) return proc_cover_case();

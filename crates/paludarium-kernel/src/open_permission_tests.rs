@@ -272,6 +272,67 @@ fn a_slash_after_a_link_s_text_stops_an_open_that_makes_the_file() {
         }
     }
 }
+/// Slashes after a name, however many, in the path or in a link's text, count
+/// once the directory the name is in is found: before that, the walk tells
+/// what is wrong with the way there, to root and to a user.
+#[test]
+fn slashes_after_a_name_count_once_its_directory_is_found() {
+    const CREAT: u64 = 0o100;
+    const EXCL: u64 = 0o200;
+    const NOFOLLOW: u64 = 0o400_000;
+    const TMPFILE: u64 = 0o20_200_001;
+    const ENOENT: i64 = -2;
+    const EEXIST: i64 = -17;
+    const EISDIR: i64 = -21;
+    const ELOOP: i64 = -40;
+    let mut e = Env::new();
+    assert!(e.on(OPEN, "/tmp/file", [CREAT, 0o666]) >= 0);
+    let mut row = 0;
+    for (name, way) in [
+        ("/tmp/x", 0),
+        ("/tmp/file", 0),
+        ("/tmp/none/x", ENOENT),
+        ("/tmp/none/y/x", ENOENT),
+        ("/tmp/file/x", ENOTDIR),
+    ] {
+        for slashes in ["", "/", "//"] {
+            let text = format!("{name}{slashes}");
+            row += 1;
+            let (link, chain) = (format!("/tmp/l{row}"), format!("/tmp/c{row}"));
+            assert_eq!(e.two(SYMLINK, &text, &link), 0);
+            assert_eq!(e.two(SYMLINK, &link, &chain), 0);
+            let stops = if way == 0 { EISDIR } else { way };
+            for given in [&text, &link, &chain] {
+                for user in [false, true] {
+                    let own = given == &text;
+                    let mut open = |flags| {
+                        if user {
+                            as_user(&mut e, given, flags)
+                        } else {
+                            e.open(given, flags)
+                        }
+                    };
+                    let row = format!("{given} {text} user {user}");
+                    let looked = match way {
+                        0 if name == "/tmp/x" => ENOENT,
+                        0 => ENOTDIR,
+                        _ => way,
+                    };
+                    assert_eq!(open(TMPFILE), looked, "{row}");
+                    if slashes.is_empty() && way == 0 {
+                        continue; // It may make one.
+                    }
+                    assert_eq!(open(RDWR | CREAT), stops, "{row}");
+                    let found = if own { stops } else { EEXIST };
+                    assert_eq!(open(RDWR | CREAT | EXCL), found, "{row}");
+                    let found = if own { stops } else { ELOOP };
+                    assert_eq!(open(RDWR | CREAT | NOFOLLOW), found, "{row}");
+                }
+            }
+        }
+    }
+    assert_eq!(e.open("/tmp/x", RDONLY), ENOENT);
+}
 /// What is wrong past a link into `/proc` is told after the search of the
 /// directories before the link and the check of the link itself, and after
 /// there is no descriptor free.

@@ -2150,9 +2150,9 @@ impl NamespacedFs {
         let own_root = respelled.then(|| self.root_loc(entries).path);
         let own_root = own_root.as_ref().unwrap_or(&self.root);
         let mut links = 0;
-        // Whether a last link's text ended in a slash, however many: it asks
-        // for a directory, as the path's own does.
-        let mut link_slash = false;
+        // Whether the path, or a last link's text, ends in slashes, however
+        // many: they ask for a directory.
+        let mut slashed = trailing;
         while let Some(part) = queue.pop_front() {
             if self.lstat(entries, &current)?.mode & S_IFMT != S_IFDIR {
                 return Err(Errno::ENOTDIR);
@@ -2191,7 +2191,7 @@ impl NamespacedFs {
                 }
                 continue;
             }
-            if last == Last::Made && link_slash && queue.is_empty() {
+            if last == Last::Made && slashed && queue.is_empty() {
                 return Err(Errno::EISDIR);
             }
             let mut next = Loc {
@@ -2238,7 +2238,7 @@ impl NamespacedFs {
                     }
                     current = self.root_loc(entries);
                 }
-                link_slash |= queue.is_empty() && target.last() == Some(&b'/');
+                slashed |= queue.is_empty() && target.last() == Some(&b'/');
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
                     queue.push_front(component.to_vec());
                 }
@@ -2250,7 +2250,7 @@ impl NamespacedFs {
                 };
             }
         }
-        if (trailing || link_slash) && self.lstat(entries, &current)?.mode & S_IFMT != S_IFDIR {
+        if slashed && self.lstat(entries, &current)?.mode & S_IFMT != S_IFDIR {
             return Err(Errno::ENOTDIR);
         }
         Ok(current)

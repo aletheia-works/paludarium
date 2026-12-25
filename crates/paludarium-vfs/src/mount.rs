@@ -213,9 +213,9 @@ impl MountedFs {
         let mut queue = Pending::new(p);
         let mut current = b"/".to_vec();
         let mut links = 0;
-        // Whether a last link's text ended in a slash, however many: it asks
-        // for a directory, as the path's own does.
-        let mut link_slash = false;
+        // Whether the path, or a last link's text, ends in slashes, however
+        // many: they ask for a directory.
+        let mut slashed = p.last() == Some(&b'/');
         while let Some(part) = queue.pop_front() {
             if self.raw_metadata(&current)?.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
@@ -230,7 +230,7 @@ impl MountedFs {
                 }
                 continue;
             }
-            if last == Last::Made && link_slash && queue.is_empty() {
+            if last == Last::Made && slashed && queue.is_empty() {
                 return Err(Errno::EISDIR);
             }
             let mut next = current.clone();
@@ -260,7 +260,7 @@ impl MountedFs {
                     }
                     current.clone_from(&self.root);
                 }
-                link_slash |= queue.is_empty() && target.last() == Some(&b'/');
+                slashed |= queue.is_empty() && target.last() == Some(&b'/');
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
                     queue.push_front(component.to_vec())
                 }
@@ -268,9 +268,7 @@ impl MountedFs {
                 current = next
             }
         }
-        if (link_slash || p.last() == Some(&b'/'))
-            && self.raw_metadata(&current)?.mode & 0o170000 != 0o040000
-        {
+        if slashed && self.raw_metadata(&current)?.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
         Ok((current, true))
@@ -338,7 +336,7 @@ impl FileSystem for MountedFs {
         if f & (64 | 65536) == 64 | 65536 {
             return Err(Errno::EINVAL);
         }
-        if f & 192 == 192 && self.raw_metadata(p).is_ok() {
+        if f & 192 == 192 && self.resolve_end(p, false, Last::There).is_ok() {
             return Err(Errno::EEXIST);
         }
         let (p, _) = self.resolve_end(p, f & 131072 == 0, Last::opened(f))?;
@@ -731,7 +729,9 @@ mod mount_tests {
     }
     #[test]
     fn slashes_after_links_on_a_mount() {
-        crate::files_tests::slashes_after_links(&Fixture::new().fs, "/mnt");
+        let fixture = Fixture::new();
+        crate::files_tests::slashes_after_links(&fixture.fs, "/mnt");
+        crate::files_tests::slashes_after_dots(&fixture.fs, "/mnt");
     }
     #[test]
     fn mount_link_unlink() {

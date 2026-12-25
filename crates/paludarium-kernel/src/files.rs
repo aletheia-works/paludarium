@@ -14834,6 +14834,11 @@ fn open_tmpfile(
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     use crate::permissions::{MAY_EXEC, MAY_WRITE};
+    // It takes only a directory, whatever slashes ask for one.
+    let p = match crate::permissions::trimmed(p) {
+        b"" => p, // The root.
+        name => name,
+    };
     let dir = if generated(p) {
         generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?.0
     } else {

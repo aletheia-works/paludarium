@@ -2241,6 +2241,14 @@ fn a_link_that_ends_in_a_slash_leads_to_no_file_of_the_kernel_s() {
                 let made = e.on(OPEN, &link, [TMPFILE, 0]);
                 assert_eq!(made, if file { -20 } else { -95 }, "{to}{slashes}");
             }
+            if to == "/dev/null" || to == "/proc/uptime" {
+                const RESOLVE_NO_MAGICLINKS: u64 = 2;
+                for given in [&link, &format!("{to}{slashes}")] {
+                    let made = e.openat2(given, TMPFILE, RESOLVE_NO_MAGICLINKS);
+                    assert_eq!(made, -20, "{given}");
+                    assert_eq!(e.on(OPEN, given, [TMPFILE, 0]), -20, "{given}");
+                }
+            }
             if slashed {
                 assert_eq!(e.on(OPEN, &link, [0, 0]), -20, "{to}{slashes}");
                 assert_eq!(e.on(OPEN, &link, [CREAT, 0]), -21, "{to}{slashes}");

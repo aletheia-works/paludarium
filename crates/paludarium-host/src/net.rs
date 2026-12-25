@@ -464,8 +464,16 @@ impl Stream {
         }
         self.wake(Event::Connected);
     }
-    /// The connection could not be made, or broke.
+    /// The connection could not be made, or broke. `EAGAIN`, of a host that
+    /// has no thread for it, is `ENOBUFS`, Linux's error of a connection it
+    /// has no memory for: a call takes `EAGAIN` as one that is still to come,
+    /// and would wait for good.
     pub fn fail(&self, error: Errno) {
+        let error = if error == Errno::EAGAIN {
+            Errno(105)
+        } else {
+            error
+        };
         {
             let mut s = self.lock();
             if matches!(s.phase, Phase::Failed(_)) {
@@ -779,6 +787,18 @@ mod tests {
             seen.fetch_add(1, Ordering::SeqCst);
         }));
         wakes
+    }
+
+    /// A call that waits while a stream says `EAGAIN` ends when it fails.
+    #[test]
+    fn a_failed_stream_never_says_to_wait() {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        assert_eq!(stream.check_write(), Err(Errno::EAGAIN));
+        stream.fail(Errno::EAGAIN);
+        assert_eq!(stream.check_write(), Err(Errno(105)));
+        assert_eq!(stream.write(b"x"), Err(Errno(105)));
+        assert_eq!(stream.read(&mut [0], false), Err(Errno(105)));
+        assert_eq!(stream.phase(), Phase::Failed(Errno(105)));
     }
 
     /// Every length read from a queue whose bytes wrap around the end of its

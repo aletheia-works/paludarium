@@ -2741,6 +2741,13 @@ still follow 7.0 and are moving to master
   segment the guest read came. On a Linux host and in WebAssembly, this is
   being implemented too; macOS and Windows hosts have an entry of their
   own below.
+- **Signal files that wait together on an epoll**: on Linux the signal files
+  of a process share one wait queue. Setting the mask of one with `signalfd4`
+  wakes them all, so an edge-triggered interest in another one is reported
+  again while a signal of its own mask is pending; here only the file whose
+  mask was set is. And when one signal, or such a call, wakes several, Linux
+  lists the one added to the epoll last first, where the emulator lists them
+  in descriptor order. This is being implemented.
 - **`POLLRDNORM` and `POLLWRNORM` of pipes and sockets**: `poll` and
   epoll give `POLLIN` and `POLLOUT` alone for a pipe, an `AF_UNIX`, a
   TCP or a UDP socket, where Linux sets `POLLRDNORM` and `POLLWRNORM` beside

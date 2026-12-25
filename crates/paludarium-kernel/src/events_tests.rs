@@ -11119,21 +11119,23 @@ fn a_wait_beside_a_wake_up_reports_a_socket_once() {
         assert_eq!(f.add(e, watched, mask | 1 << 31, 1), 0);
         let epoll = f.kernel.files.descriptor(e).unwrap().file;
         wait(&epoll);
-        let (tx, rx) = channel();
+        // The waits beside the wake-ups, each on a thread of its own.
+        let beside = Arc::new(std::sync::Mutex::new(Vec::new()));
         if early {
-            let (epoll, tx) = (Arc::clone(&epoll), tx.clone());
+            let (epoll, beside) = (Arc::clone(&epoll), Arc::clone(&beside));
             crate::inet::BEFORE_WAKE.set(Some(Box::new(move || {
-                let (epoll, tx) = (Arc::clone(&epoll), tx.clone());
+                let epoll = Arc::clone(&epoll);
                 let (done, over) = channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(wait(&epoll));
+                let one = std::thread::spawn(move || {
+                    let told = wait(&epoll);
                     let _ = done.send(());
+                    told
                 });
+                beside.lock().unwrap().push(one);
                 // A wait held up until the wake-up is given goes on then.
                 let _ = over.recv_timeout(std::time::Duration::from_millis(20));
             })));
         }
-        drop(tx);
         [0, 1].map(|turn| {
             match what {
                 "udp shutdown" | "udp unconnected" | "tcp shutdown" => {
@@ -11160,10 +11162,11 @@ fn a_wait_beside_a_wake_up_reports_a_socket_once() {
                     assert_eq!(f.ret(42, [client, DATA + 0x100, 16, 0, 0, 0]), 0);
                 }
             }
-            let mut told: Vec<u32> = rx.try_iter().flatten().collect();
-            told.extend(wait(&epoll));
-            // One that waited for the lock is over by the time this one is.
-            told.extend(rx.try_iter().flatten());
+            let mut told = wait(&epoll);
+            // What each of them took, however late its thread goes on.
+            for one in beside.lock().unwrap().drain(..) {
+                told.extend(one.join().unwrap());
+            }
             if what == "udp answer" {
                 assert!((f.ret(0, [own, DATA + 0x1000, 512, 0, 0, 0]) as i64) > 0);
             }

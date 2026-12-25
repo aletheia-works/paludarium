@@ -24,6 +24,7 @@ const SETRESUID: u64 = 117;
 const PRCTL: u64 = 157;
 const MOUNT: u64 = 165;
 const PATH_ONLY: u64 = 0o10_000_000;
+const LSEEK: u64 = 8;
 const PREAD: u64 = 17;
 const READLINK: u64 = 89;
 const GETDENTS64: u64 = 217;
@@ -462,4 +463,80 @@ fn an_ended_tasks_fdinfo_and_threads_comm_do_not_open() {
             open(&mut e, &by, PATH_ONLY);
         }
     }
+}
+/// A directory of an ended thread opened again has the inode of the first,
+/// which may close before a lookup unlinks it or after.
+#[test]
+fn an_ended_threads_directory_opened_again_is_unlinked_as_the_first() {
+    const CLOSE: u64 = 3;
+    let mut e = Env::new();
+    let paths = [
+        "/proc/thread-self",
+        "/proc/thread-self/fd",
+        "/proc/thread-self/ns",
+    ];
+    let (pid, [thread, fds, ns]) =
+        opened_by_the_ended(&mut e, |other| paths.map(|path| open(other, path, 0)));
+    let again = |e: &mut Env, fd| {
+        let new = open(e, &format!("/proc/self/fd/{fd}"), 0);
+        assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+        new
+    };
+    let below = format!("/proc/{pid}/task/{pid}");
+    // Closed before the lookup, then after it.
+    let fds = again(&mut e, fds);
+    assert_eq!(link(&mut e, fds), format!("{below}/fd"));
+    for name in ["fd", "ns"] {
+        assert_eq!(whose(&mut e, thread, name), -2);
+    }
+    let ns = again(&mut e, ns);
+    for (fd, name) in [(fds, "fd"), (ns, "ns")] {
+        assert_eq!(link(&mut e, fd), format!("{below}/{name} (deleted)"));
+    }
+}
+/// The listing of `net` through a `proc` mount of a PID namespace of its own
+/// numbers its files as `stat` does there, also for one that inherited it.
+#[test]
+fn a_listing_of_net_is_of_the_mount_it_was_opened_through() {
+    const UNSHARE: u64 = 272;
+    const NEWPID: u64 = 0x2000_0000;
+    const NEWNET: u64 = 0x4000_0000;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+    assert_eq!(e.call(UNSHARE, [NEWPID, 0, 0, 0, 0]), 0);
+    let (mut inner, _) = child(&mut e);
+    assert_eq!(inner.call(UNSHARE, [NEWNET, 0, 0, 0, 0]), 0);
+    let (kind, at) = (inner.put(4, "proc"), inner.put(5, "/tmp/p"));
+    assert_eq!(inner.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    let net = open(&mut inner, "/tmp/p/net", 0);
+    let (mut heir, _) = child(&mut inner);
+    assert_eq!(heir.call(UNSHARE, [NEWNET, 0, 0, 0, 0]), 0);
+    let mut numbers = Vec::new();
+    for e in [&mut inner, &mut heir] {
+        assert_eq!(e.call(LSEEK, [net, 0, 0, 0, 0]), 0);
+        let length = e.call(GETDENTS64, [net, OUT, ROOM, 0, 0]);
+        assert!(length > 0, "{length}");
+        let mut listed = vec![0; length as usize];
+        e.m.read(GuestAddr(OUT), &mut listed).unwrap();
+        let mut at = 0;
+        while at < listed.len() {
+            let size = usize::from(u16::from_le_bytes([listed[at + 16], listed[at + 17]]));
+            let name = listed[at + 19..at + size]
+                .split(|&b| b == 0)
+                .next()
+                .unwrap();
+            let name = std::str::from_utf8(name).unwrap().to_owned();
+            let inode = u64::from_le_bytes(listed[at..at + 8].try_into().unwrap());
+            at += size;
+            if name == ".." {
+                continue;
+            }
+            let path = e.put(0, &name);
+            assert_eq!(e.call(FSTATAT, [net, path, OUT, 0, 0]), 0, "{name}");
+            assert_eq!(e.m.read_u64(GuestAddr(OUT + 8)).unwrap(), inode, "{name}");
+            numbers.push((name, inode));
+        }
+    }
+    let (first, second) = numbers.split_at(numbers.len() / 2);
+    assert_eq!(first, second);
 }

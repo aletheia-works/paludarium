@@ -340,6 +340,85 @@ static int on_another_mount(void) {
     }
     return 0;
 }
+/* A directory of an ended thread opened again, and the first closed, before a
+   lookup of its name and after. */
+static int opened_again(void) {
+    char by[64], text[512];
+    struct stat s;
+    static const char *const names[] = {"fd", "ns", "fdinfo", "net"};
+    int first = dup(0);
+    close(first);
+    int pid = syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    if (pid < 0) return 1;
+    if (pid == 0) {
+        if (open("/proc/thread-self", O_RDONLY) != first) _exit(1);
+        for (int i = 0; i < 4; i++) {
+            sprintf(text, "/proc/thread-self/%s", names[i]);
+            if (open(text, O_RDONLY) != first + 1 + i) _exit(1);
+        }
+        _exit(0);
+    }
+    ended = pid;
+    printf("opened: %d\n", wait_for(pid));
+    for (int i = 0; i < 4; i++) {
+        int fd = first + 1 + i;
+        for (int looked = 0; looked < 3; looked++) {
+            if (looked) {
+                sprintf(by, "/proc/self/fd/%d", fd);
+                int new = open(by, looked == 1 ? O_RDONLY : O_PATH);
+                printf("%s again: %d\n", names[i], new < 0 ? errno : 0);
+                if (new >= 0) {
+                    dup2(new, fd);
+                    close(new);
+                }
+            }
+            if (looked < 2 && i % 2 == looked) {
+                int r = fstatat(first, names[i], &s, 0);
+                printf("lookup of %s %d\n", names[i], r ? errno : 0);
+            }
+            sprintf(by, "/proc/self/fd/%d", fd);
+            show(names[i], text, readlink(by, text, sizeof text - 1));
+        }
+    }
+    return 0;
+}
+/* How many names of `net` at `fd` have a number that `stat` does not give. */
+static void listing(const char *what, int fd) {
+    static char buffer[32768];
+    struct stat s;
+    int names = 0, others = 0;
+    lseek(fd, 0, SEEK_SET);
+    for (long got; (got = syscall(SYS_getdents64, fd, buffer, sizeof buffer)) > 0;)
+        for (long i = 0; i < got; i += *(unsigned short *)(buffer + i + 16)) {
+            const char *name = buffer + i + 19;
+            if (!strcmp(name, "..")) continue;
+            names++;
+            if (fstatat(fd, name, &s, 0) || s.st_ino != *(unsigned long *)(buffer + i)) others++;
+        }
+    printf("%s: %s, %d numbered otherwise\n", what, names > 10 ? "listed" : "not listed", others);
+}
+static int net_of_another_namespace(void) {
+    if (unshare(CLONE_NEWNS | CLONE_NEWPID) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL))
+        return 1;
+    int pid = fork();
+    if (pid == 0) {
+        if (unshare(CLONE_NEWNET) || mount("proc", "/tmp", "proc", 0, NULL)) _exit(1);
+        int inner = open("/tmp/net", O_RDONLY), outer = open("/proc/net", O_RDONLY);
+        listing("the mount's", inner);
+        printf("the first: %d\n", outer < 0 ? errno : 0);
+        fflush(stdout);
+        int heir = fork();
+        if (heir == 0) {
+            if (unshare(CLONE_NEWNET)) _exit(1);
+            listing("inherited", inner);
+            _exit(0);
+        }
+        printf("the heir: %d\n", wait_for(heir));
+        _exit(0);
+    }
+    printf("the first of its namespace: %d\n", wait_for(pid));
+    return 0;
+}
 static void in_a_child(const char *what, int (*run)(void)) {
     int pid = fork();
     if (pid == 0) _exit(run());
@@ -404,6 +483,8 @@ int main(void) {
     in_a_child("each file", each_file);
     in_a_child("a zombie's places", a_zombies_places);
     in_a_child("another mount", on_another_mount);
+    in_a_child("opened again", opened_again);
+    in_a_child("net of another namespace", net_of_another_namespace);
     in_a_child("the last lookup's owner", owned_by_the_last_lookup);
     return 0;
 }

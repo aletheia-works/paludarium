@@ -1862,6 +1862,8 @@ pub(crate) struct OwnDirectory {
     counting: Option<LiveCount>,
     /// Whether it is one of `/dev` or `/dev/pts` ([`Self::of_devices`]).
     devices: bool,
+    /// Its inode ([`Self::of_inode`]).
+    _inode: Option<Owner>,
 }
 /// The owner of a process's directory as it is now.
 pub(crate) type LiveOwner = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
@@ -1882,6 +1884,7 @@ impl OwnDirectory {
             live: None,
             task: None,
             counting: None,
+            _inode: None,
             devices: false,
         }
     }
@@ -1933,6 +1936,14 @@ impl OwnDirectory {
     pub(crate) fn owned_by(self, owner: LiveOwner) -> Self {
         Self {
             owner: Some(owner),
+            ..self
+        }
+    }
+    /// The same, which keeps `inode`, so that a lookup may unlink it
+    /// ([`Owners`]), though its owner is not the one `fstat` shows.
+    pub(crate) fn of_inode(self, inode: Owner) -> Self {
+        Self {
+            _inode: Some(inode),
             ..self
         }
     }
@@ -2161,11 +2172,17 @@ impl Owners {
     /// A lookup of `dentry`, whose owner is now `owner`: the owner of its
     /// inode, the open files' if there are any.
     pub(crate) fn lookup(&self, dentry: TaskDentry, owner: (u32, u32)) -> Owner {
+        let inode = self.open(dentry, owner);
+        *inode.lock().unwrap_or_else(PoisonError::into_inner) = owner;
+        inode
+    }
+    /// The inode of `dentry` with no lookup of it: the open files' if there
+    /// are any, else one of `owner`.
+    fn open(&self, dentry: TaskDentry, owner: (u32, u32)) -> Owner {
         let mut inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let number = crate::proc_inodes::of_task((dentry.0, dentry.1, &dentry.2));
         let dentry = (crate::proc_inodes::view(), dentry);
         if let Some(inode) = inodes.get(&dentry).and_then(std::sync::Weak::upgrade) {
-            *inode.lock().unwrap_or_else(PoisonError::into_inner) = owner;
             return inode;
         }
         inodes.retain(|_, inode| inode.strong_count() > 0);
@@ -2262,11 +2279,21 @@ impl Held {
     /// The number of the inode of the directory `below` its process's
     /// ([`crate::proc_inodes`]).
     pub(crate) fn inode(&self, below: &[Vec<u8>]) -> u64 {
+        let (named, tid, rest) = self.dentry(below);
+        crate::proc_inodes::of_task((named, tid, &rest))
+    }
+    fn dentry(&self, below: &[Vec<u8>]) -> TaskDentry {
         let (tid, rest) = match below {
             [task, _, rest @ ..] if task == b"task" => (Some(self.tasks[1]), rest),
             _ => (None, below),
         };
-        crate::proc_inodes::of_task((self.named, tid, &rest.join(&b'/')))
+        (self.named, tid, rest.join(&b'/'))
+    }
+    /// The inode of the directory `below` its process's, for one more open
+    /// file of it ([`Owners::open`]).
+    pub(crate) fn opened(&self, below: &[Vec<u8>], owner: (u32, u32)) -> Option<Owner> {
+        let processes = self.processes.upgrade()?;
+        Some(processes.proc_owners().open(self.dentry(below), owner))
     }
     /// A lookup of `name` in the directory `below` its process's, once the
     /// task is gone ([`Owners::unlink`]).

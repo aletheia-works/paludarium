@@ -13627,6 +13627,13 @@ fn open_gone(
         } else {
             directory
         };
+        // It keeps its inode, which a lookup may have unlinked or still may.
+        let directory = match end.task.opened(&end.below, (inode.uid, inode.gid)) {
+            Some(kept) => directory.owned_by(Arc::new(move || {
+                *kept.lock().unwrap_or_else(PoisonError::into_inner)
+            })),
+            None => directory,
+        };
         Ok(PathOnly::of(Arc::new(directory), flags))
     })())
 }
@@ -14882,7 +14889,8 @@ fn open_path(
                         c.processes,
                         &task,
                         path.entry == crate::proc::TaskEntry::Directory,
-                    )),
+                    ))
+                    .of_inode(owner),
                 _ => directory.owned_by(Arc::new(move || {
                     *owner
                         .lock()
@@ -14976,7 +14984,8 @@ fn open_path(
                     c.process.pid,
                     c.process.pid,
                     true,
-                )),
+                ))
+                .of_inode(owner),
             ),
             crate::proc::OwnEntry::Descriptors => {
                 let held = own_held(c);

@@ -289,6 +289,21 @@ mod tests {
         assert_eq!(group.sched(5).dl, dl);
     }
 
+    /// A thread that left the class as it could not tell yet with what is
+    /// marked until its call ends.
+    #[test]
+    fn a_task_that_left_is_marked_until_it_tells() {
+        let host = RecordingHost::new();
+        let group = Arc::new(ThreadGroup::default());
+        let used = Arc::new(crate::Usage::default());
+        group.register_cpu(5, Arc::clone(&used));
+        group.mark_deadline(5, true);
+        let marked = || used.deadline.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(marked());
+        throttle(&host, &group, 5, Some(0));
+        assert!(!marked());
+    }
+
     /// Without a CPU clock, the time between the parts of a wait, and from the
     /// last one to the end of its call, is a part of the sleep, also where
     /// the host does not run the thread for long.

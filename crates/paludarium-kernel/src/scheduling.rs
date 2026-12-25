@@ -127,6 +127,18 @@ struct Has {
     cpu: u64,
 }
 
+impl Has {
+    /// [`Sched::dl_charge`]. One that has no period yet (no deadline) has no
+    /// runtime to pay with.
+    fn charge(&mut self, cpu: u64) {
+        if self.deadline != 0 {
+            let used = i64::try_from(cpu.saturating_sub(self.cpu)).unwrap_or(i64::MAX);
+            self.runtime = self.runtime.saturating_sub(used);
+        }
+        self.cpu = self.cpu.max(cpu);
+    }
+}
+
 /// A thread's scheduling attributes and I/O priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sched {
@@ -259,9 +271,9 @@ impl Sched {
         if !self.deadline_policy() {
             return;
         }
-        let used = i64::try_from(cpu.saturating_sub(self.dl.cpu)).unwrap_or(i64::MAX);
-        self.dl.cpu = self.dl.cpu.max(cpu);
-        self.dl.runtime = self.dl.runtime.saturating_sub(used);
+        let mut has = self.dl.has();
+        has.charge(cpu);
+        self.dl.take(has);
     }
     /// While a deadline task has no runtime left, when its next period
     /// starts: its deadline, less the relative deadline, plus the period.
@@ -317,6 +329,9 @@ impl Sched {
     /// `cpu`: it counts the wake-up it has left to ([`Self::dl_due`]).
     pub(crate) fn dl_settle(&mut self, now: u64, cpu: u64, parts: u64, measured: bool) {
         if !self.deadline_policy() {
+            // One that has left has what it left with, to come back to.
+            let _ = self.dl_due(parts, measured);
+            self.dl.wake = Wake::Counted;
             return;
         }
         let made = match self.dl.wake {
@@ -387,9 +402,9 @@ impl Sched {
     /// ([`Self::dl_wake`]). A task that was a deadline task before keeps the
     /// deadline and runtime it had then, as Linux keeps them when it leaves
     /// the class, but the CPU it used in between is not charged. One between
-    /// two parts of a sleep has what one asleep has, for all that read it, and
-    /// leaves the class with that; what it has if it was awake is kept beside
-    /// that until it tells ([`Self::dl_due`]). Returns the absolute deadline
+    /// two parts of a sleep has what one asleep has, for all that read it, also
+    /// as it leaves the class; what it has if it was awake is kept beside
+    /// that, in `was` too, until it tells ([`Self::dl_due`]). Returns the absolute deadline
     /// when it changed, for its waits to move.
     pub(crate) fn dl_set_from(
         &mut self,
@@ -401,23 +416,33 @@ impl Sched {
         let (look, parts) = seen;
         // What it has if it is awake, by a change before this one.
         let mut awake = None;
-        if let Wake::Changed(last) = &mut was.dl.wake
-            && last.parts == *parts
-        {
-            match look {
-                Look::Between(_) => awake = last.awake,
-                Look::Awake => {
-                    if let Some(has) = last.awake.take() {
-                        was.dl.take(has);
-                    }
+        let deadline_task = was.deadline_policy();
+        if let Wake::Changed(last) = &mut was.dl.wake {
+            if last.parts != *parts || matches!(look, Look::Asleep) {
+                last.awake = None; // It slept on.
+            }
+            if let Look::Awake = look {
+                if let Some(has) = last.awake.take() {
+                    was.dl.take(has);
                 }
-                Look::Asleep => {}
+            } else if let Some(has) = &mut last.awake {
+                if deadline_task {
+                    has.charge(cpu);
+                }
+                has.cpu = cpu;
+                awake = Some(*has);
             }
         }
         was.dl_charge(cpu);
         self.dl = was.dl;
-        if !self.deadline_policy() && matches!(self.dl.wake, Wake::Changed(_)) {
-            self.dl.wake = Wake::Counted; // Nothing of it is still to tell.
+        if !self.deadline_policy()
+            && let Wake::Changed(last) = &mut self.dl.wake
+        {
+            if awake.is_some() {
+                (last.due, last.made) = (false, None);
+            } else {
+                self.dl.wake = Wake::Counted; // Nothing of it is still to tell.
+            }
         }
         if !was.deadline_policy() {
             self.dl.cpu = cpu;
@@ -460,14 +485,31 @@ impl Sched {
         }
         (self.absolute_deadline() != was.absolute_deadline()).then(|| self.absolute_deadline())
     }
+    /// Whether what it has is not decided yet, for one that left the class:
+    /// it tells as the call it is in ends ([`Self::dl_settle`]).
+    pub(crate) fn dl_undecided(&self) -> bool {
+        !self.deadline_policy() && matches!(self.dl.wake, Wake::Changed(_))
+    }
     /// The 0-lag time of a deadline task, which counts in the machine's
     /// share until then once it has left: its deadline, less the time its
     /// share takes to give the runtime it has left. Later than the deadline
     /// for one that used more than it had.
     fn zero_lag(&self) -> u64 {
+        self.zero_lag_of(self.dl.has())
+    }
+    /// The same, if it was awake where it may have been
+    /// ([`Self::dl_set_from`]).
+    fn zero_lag_awake(&self) -> u64 {
+        let awake = match self.dl.wake {
+            Wake::Changed(changed) => changed.awake,
+            _ => None,
+        };
+        self.zero_lag_of(awake.unwrap_or(self.dl.has()))
+    }
+    fn zero_lag_of(&self, has: Has) -> u64 {
         let left =
-            i128::from(self.dl.runtime) * i128::from(self.period) / i128::from(self.runtime.max(1));
-        u64::try_from(i128::from(self.dl.deadline) - left).unwrap_or(0)
+            i128::from(has.runtime) * i128::from(self.period) / i128::from(self.runtime.max(1));
+        u64::try_from(i128::from(has.deadline) - left).unwrap_or(0)
     }
     /// Whether the runtime left, over the time left to the deadline, is
     /// more than the runtime over the relative deadline. Both sides are
@@ -609,58 +651,111 @@ pub(crate) struct Left {
     /// behind, until the next recount; less what a recount before the
     /// 0-lag time of a task left out, which comes off again at that time.
     stale: i64,
-    /// The shares of tasks made normal past their 0-lag time between two
-    /// parts of a wait: `stale` if the task slept on, and nothing if it had
-    /// been woken, which it tells as it goes on. They count until then.
-    unsure: Vec<(std::sync::Arc<Answer>, i64)>,
+    /// Tasks made normal between two parts of a wait. Each tells as it goes
+    /// on whether it slept on or had been woken, and counts as one that
+    /// slept on until then.
+    unsure: Vec<Unsure>,
+}
+
+/// A task that left between two parts of a wait, where that it slept on or had
+/// been woken makes a difference to its share.
+#[derive(Debug)]
+struct Unsure {
+    answer: std::sync::Arc<Answer>,
+    slept_on: Leaves,
+    woken: Leaves,
+}
+
+/// What a task that left does to the machine's share: `stale`, and what it
+/// counts until its 0-lag time.
+#[derive(Debug)]
+struct Leaves {
+    stale: i64,
+    leaving: Leaving,
+}
+
+impl Leaves {
+    fn taken(&self, now: u64) -> i64 {
+        let counts = self.leaving.until > now;
+        self.stale + if counts { self.leaving.share } else { 0 }
+    }
 }
 
 impl Left {
     /// What they take at `now`, which can be below 0.
     pub(crate) fn taken(&mut self, now: u64) -> i64 {
-        self.leaving.retain(|task| task.until > now);
         // Each answer is read once: it may come at any time.
-        self.unsure
-            .retain(|(answer, share)| match answer.slept_on() {
-                None => true,
-                Some(slept_on) => {
-                    self.stale += if slept_on { *share } else { 0 };
-                    false
-                }
-            });
-        let unsure = self.unsure.iter().map(|(_, share)| share).sum::<i64>();
-        self.stale + unsure + self.leaving.iter().map(|task| task.share).sum::<i64>()
+        let (told, unsure) = std::mem::take(&mut self.unsure)
+            .into_iter()
+            .map(|task| (task.answer.slept_on(), task))
+            .partition::<Vec<_>, _>(|(answer, _)| answer.is_some());
+        self.unsure = unsure.into_iter().map(|(_, task)| task).collect();
+        for (answer, task) in told {
+            let leaves = if answer == Some(true) {
+                task.slept_on
+            } else {
+                task.woken
+            };
+            self.stale += leaves.stale;
+            self.leaving.push(leaves.leaving);
+        }
+        self.leaving.retain(|task| task.until > now);
+        let unsure = self.unsure.iter().map(|task| task.slept_on.taken(now));
+        self.stale + unsure.sum::<i64>() + self.leaving.iter().map(|task| task.share).sum::<i64>()
     }
     /// The task `was` leaves at `now`: it counts until its 0-lag time, and
     /// one asleep, by a `look` at it, past that until the next recount.
     pub(crate) fn leaves(&mut self, was: &Sched, now: u64, look: Look, who: Option<Who>) {
-        let (until, share) = (was.zero_lag(), was.bandwidth() as i64);
-        if until > now {
-            self.leaving.push(Leaving { until, share, who });
+        let share = was.bandwidth() as i64;
+        let leaves = |until, asleep| Leaves {
+            stale: if asleep && until <= now { share } else { 0 },
+            leaving: Leaving {
+                until,
+                share,
+                who: who.clone(),
+            },
+        };
+        let slept_on = leaves(was.zero_lag(), !matches!(look, Look::Awake));
+        if let Look::Between(answer) = look {
+            let woken = leaves(was.zero_lag_awake(), false);
+            self.unsure.push(Unsure {
+                answer,
+                slept_on,
+                woken,
+            });
             return;
         }
-        match look {
-            Look::Awake => {}
-            Look::Asleep => self.stale += share,
-            Look::Between(answer) => self.unsure.push((answer, share)),
-        }
+        self.stale += slept_on.stale;
+        self.leaving.push(slept_on.leaving);
+    }
+    /// Those that may still count until their 0-lag time.
+    fn all(&mut self) -> impl Iterator<Item = &mut Leaving> {
+        let unsure = self.unsure.iter_mut();
+        let unsure = unsure.flat_map(|task| [&mut task.slept_on.leaving, &mut task.woken.leaving]);
+        self.leaving.iter_mut().chain(unsure)
     }
     /// The task `who` is a deadline task again, and counts as one.
     pub(crate) fn returns(&mut self, who: &Who) {
-        self.leaving.retain(|task| !task.is(who));
+        for task in self.all().filter(|task| task.is(who)) {
+            task.until = 0;
+        }
     }
     /// The task `who` ends: another that is given its ID is not it.
     pub(crate) fn ends(&mut self, who: &Who) {
-        for task in self.leaving.iter_mut().filter(|task| task.is(who)) {
+        for task in self.all().filter(|task| task.is(who)) {
             task.who = None;
         }
     }
     /// Only the deadline tasks there are count at `now`. A task whose
     /// 0-lag time is still to come is taken off again then.
     pub(crate) fn recount(&mut self, now: u64) {
-        self.stale = 0;
-        self.unsure.clear();
-        self.stale = -self.taken(now);
+        self.stale -= self.taken(now);
+        for task in &mut self.unsure {
+            self.stale += task.slept_on.taken(now);
+            for leaves in [&mut task.slept_on, &mut task.woken] {
+                leaves.stale -= leaves.taken(now);
+            }
+        }
     }
 }
 
@@ -1231,10 +1326,146 @@ mod tests {
         next.dl_set_from(&mut sched, 1101 * US, 0, &(between(), 1));
         left.leaves(&sched, 1101 * US, Look::Asleep, None);
         assert_eq!(left.stale, sched.bandwidth() as i64);
-        assert_eq!(
-            (next.dl.deadline, next.dl.wake),
-            (old.dl.deadline, Wake::Counted)
-        );
+        assert_eq!(next.dl.deadline, old.dl.deadline);
+        assert!(next.dl_undecided());
+    }
+    /// One made a deadline task between two parts of a sleep has no runtime
+    /// yet, however much CPU time is counted before it tells.
+    #[test]
+    fn a_task_with_no_period_yet_has_no_runtime_to_pay_with() {
+        for (slept, deadline) in [(false, 1130 << 10), (true, 1230 << 10)] {
+            let mut sched = Sched {
+                dl: Dl::default(),
+                ..deadline_task(100)
+            };
+            let seen = (Look::Between(Default::default()), 1);
+            sched.dl_set_from(&mut Sched::default(), 1100 << 10, 100, &seen);
+            sched.dl_charge(400);
+            assert_eq!((sched.dl.deadline, sched.dl.runtime), (0, 0));
+            sched.dl_settle(1200 << 10, 500, 1 + u64::from(slept), true);
+            let used = if slept { 0 } else { 400 };
+            assert_eq!(sched.dl.deadline, deadline);
+            sched.dl_charge(500);
+            assert_eq!(sched.dl.runtime, (10 << 10) - used);
+        }
+    }
+    /// A deadline task given other parameters, made normal and then a deadline
+    /// task again, all between two parts of a sleep or the last after its
+    /// call: it goes on with the deadline it had, or with that of the period
+    /// it started if it was awake.
+    #[test]
+    fn a_task_that_left_between_the_parts_of_a_sleep_comes_back_to_what_it_had() {
+        const US: u64 = 1 << 10;
+        // Its own deadline is 1030, and the one of its new period 1080.
+        for (slept, later, deadline) in [
+            (false, false, 1080),
+            (true, false, 1230),
+            (false, true, 1080),
+            (true, true, 1100),
+        ] {
+            let mut sched = deadline_task(100);
+            let mut set = |next: Sched, now: u64, cpu, look, parts| {
+                let mut next = next;
+                next.dl_set_from(&mut sched, now * US, cpu, &(look, parts));
+                sched = next;
+                sched
+            };
+            let between = || Look::Between(Default::default());
+            let fresh = Sched {
+                dl: Dl::default(),
+                ..deadline_task(100)
+            };
+            let other = Sched {
+                runtime: 9 * US,
+                ..fresh
+            };
+            let _ = set(other, 1050, 100, between(), 1);
+            let left = set(Sched::default(), 1051, 200, between(), 1);
+            assert!(left.dl_undecided());
+            let parts = 1 + u64::from(slept);
+            let row = format!("{slept} {later}");
+            let back = if later {
+                let mut told = left;
+                told.dl_settle(1060 * US, 300, parts, true);
+                assert!(!told.dl_undecided(), "{row}");
+                let mut back = fresh;
+                back.dl_set_from(&mut told, 1070 * US, 400, &(Look::Awake, parts));
+                back
+            } else {
+                let mut back = set(fresh, 1070, 400, between(), 1);
+                assert_eq!(back.dl.deadline, 1030 * US, "{row}");
+                back.dl_settle(1200 * US, 400, parts, true);
+                back
+            };
+            assert_eq!(back.dl.deadline, deadline * US, "{row}");
+            if !slept {
+                // It paid until it left, and not until it came back.
+                assert_eq!(back.dl.runtime, (9 << 10) - 100, "{row}");
+            }
+        }
+    }
+    /// A task that left between two parts of a sleep counts until the 0-lag
+    /// time of the period it has, and for good if it slept past that; or
+    /// until that of the period it started, if it was awake. The machine
+    /// counting anew takes it off, and once more at that time.
+    #[test]
+    fn a_task_that_left_between_the_parts_of_a_sleep_counts_as_it_tells() {
+        use paludarium_host::{ClockId, Host as _, blocked, switches, testing::RecordingHost};
+        const US: u64 = 1 << 10;
+        for row in 0..16 {
+            let [changed, slept, recounted, returns] = [1, 2, 4, 8].map(|bit| row & bit != 0);
+            let row = format!("{changed} {slept} {recounted} {returns}");
+            let flag = std::sync::Arc::<blocked::Flag>::default();
+            let _attached = blocked::attach(&flag);
+            let host = RecordingHost::new();
+            let part = || {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let until = host.clock(ClockId::Monotonic).unwrap() + 1;
+                crate::waits::until(&host, ClockId::Monotonic, until, &cancel).unwrap();
+            };
+            part();
+            assert!(matches!(flag.look(), Look::Between(_)), "{row}");
+            // Its 0-lag time is over, as is that of a new period, less the
+            // CPU time it uses then.
+            let mut sched = deadline_task(100);
+            if changed {
+                let mut next = sched;
+                next.runtime = 9 * US;
+                next.dl_set_from(&mut sched, 1050 * US, 0, &flag.seen());
+                sched = next;
+            }
+            let share = sched.bandwidth() as i64;
+            Sched::default().dl_set_from(&mut sched, 1051 * US, 8 * US, &flag.seen());
+            let group = std::sync::Arc::<crate::ThreadGroup>::default();
+            let who = (std::sync::Arc::downgrade(&group), 5);
+            let mut left = Left::default();
+            left.leaves(&sched, 1051 * US, flag.look(), Some(who.clone()));
+            assert_eq!(left.taken(1051 * US), share, "{row}");
+            let mut off = 0;
+            if recounted {
+                left.recount(1051 * US);
+                assert_eq!(left.taken(1051 * US), 0, "{row}");
+                off = share;
+            }
+            if returns {
+                left.returns(&who);
+            }
+            if slept {
+                part();
+            }
+            switches::over();
+            let expected = if slept {
+                [share - off; 2]
+            } else if !changed {
+                [0; 2]
+            } else if returns {
+                [-off; 2]
+            } else {
+                [share - off, -off]
+            };
+            let taken = [1060, 1070].map(|now| left.taken(now * US));
+            assert_eq!(taken, expected, "{row}");
+        }
     }
     /// Whoever reads what a deadline task has, and however often, before its
     /// sleep, between two parts of it or as it has woken, before a change of

@@ -4847,9 +4847,10 @@ impl Kernel {
         drop(share);
         let change = change?;
         let (change, deadline) = change;
-        target
-            .group
-            .mark_deadline(target.tid, change.sched.deadline_policy());
+        target.group.mark_deadline(
+            target.tid,
+            change.sched.deadline_policy() || change.sched.dl_undecided(),
+        );
         if let Some(nice) = change.nice {
             target.group.update_nice(target.tid, nice);
         }

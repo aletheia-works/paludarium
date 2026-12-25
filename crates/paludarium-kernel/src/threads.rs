@@ -2330,8 +2330,9 @@ impl ThreadGroup {
             sched.dl
         })
     }
-    /// Thread `tid` is a deadline task now, or is not, as its waits are to
-    /// know without a lock ([`crate::Usage::deadline`]).
+    /// Thread `tid` is a deadline task now, or was one and has to tell with
+    /// what it left, or is not, as its waits are to know without a lock
+    /// ([`crate::Usage::deadline`]).
     pub(crate) fn mark_deadline(&self, tid: u32, deadline: bool) {
         if let Some(used) = self.last_thread_usage(tid) {
             used.deadline
@@ -2399,11 +2400,22 @@ impl ThreadGroup {
         measured: bool,
     ) -> Option<u64> {
         let parts = self.parts_of(tid);
-        self.change_sched(tid, |sched| {
+        let (until, left) = self.change_sched(tid, |sched| {
             sched.dl_settle(now, cpu, parts, measured);
             sched.dl_charge(cpu);
-            sched.dl_throttled_until()
-        })
+            (sched.dl_throttled_until(), !sched.deadline_policy())
+        });
+        // One that left the class has told by now with what: it is marked no
+        // more, unless another change has come.
+        if left && let Some(used) = self.last_thread_usage(tid) {
+            self.change_sched(tid, |sched| {
+                if !sched.deadline_policy() && !sched.dl_undecided() {
+                    used.deadline
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+        until
     }
     /// Thread `tid` was throttled until now, `now`, and counts its CPU time
     /// from `awake` ([`crate::scheduling::Sched::dl_replenish`]).

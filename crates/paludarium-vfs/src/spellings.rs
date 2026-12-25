@@ -5,7 +5,7 @@
 use crate::{FileSystem, normalize_path};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 /// How many names are kept before those no mount needs any more are looked
 /// for.
@@ -16,19 +16,14 @@ const KEPT: usize = 256;
 struct Names {
     inodes: HashMap<Vec<u8>, u64>,
     named: HashMap<u64, usize>,
-    /// Those learned since [`Spellings::retain`] last went through: the
-    /// mount they are for may not be in its table yet.
-    fresh: HashSet<Vec<u8>>,
 }
 impl Names {
     fn insert(&mut self, name: Vec<u8>, inode: u64) {
         self.remove(&name);
         *self.named.entry(inode).or_default() += 1;
-        self.fresh.insert(name.clone());
         self.inodes.insert(name, inode);
     }
     fn remove(&mut self, name: &[u8]) {
-        self.fresh.remove(name);
         if let Some(inode) = self.inodes.remove(name)
             && let Some(names) = self.named.get_mut(&inode)
         {
@@ -54,6 +49,9 @@ struct Known {
 pub(crate) struct Spellings {
     any: AtomicBool,
     known: RwLock<Known>,
+    /// Held to read from before an operation learns names until the mount
+    /// they are for is in its table, so that [`Self::retain`] keeps them.
+    learning: RwLock<()>,
 }
 /// `name` in `directory`.
 fn child(directory: &[u8], name: &[u8]) -> Vec<u8> {
@@ -71,6 +69,25 @@ impl Spellings {
     }
     fn write(&self) -> RwLockWriteGuard<'_, Known> {
         self.known.write().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Keeps every name learned from now on while the guard lasts. First
+    /// drops those no mount needs any more, `used` giving what the mounts
+    /// need ([`Self::retain`]), if there are many and nobody else is learning.
+    pub(crate) fn learning(
+        &self,
+        used: impl FnOnce() -> Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> RwLockReadGuard<'_, ()> {
+        if self.crowded() {
+            let alone = match self.learning.try_write() {
+                Ok(alone) => Some(alone),
+                Err(TryLockError::Poisoned(alone)) => Some(alone.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if alone.is_some() {
+                self.retain(&used());
+            }
+        }
+        self.learning.read().unwrap_or_else(PoisonError::into_inner)
     }
     pub(crate) fn any(&self) -> bool {
         self.any.load(Ordering::SeqCst)
@@ -97,12 +114,19 @@ impl Spellings {
         names.inodes.contains_key(&listed).then_some(listed)
     }
     /// Keeps each name of the resolved `path` whose directory takes other
-    /// spellings of it, as that directory lists it; `path` by those names.
-    pub(crate) fn learn(&self, fs: &dyn FileSystem, base: &[u8], path: &[u8]) -> Vec<u8> {
+    /// spellings of it, as that directory lists it; `path` by those names. A
+    /// path that `fixed` tells of keeps its last name as it is.
+    pub(crate) fn learn(
+        &self,
+        fs: &dyn FileSystem,
+        base: &[u8],
+        path: &[u8],
+        fixed: impl Fn(&[u8]) -> bool,
+    ) -> Vec<u8> {
         let mut at = b"/".to_vec();
         for name in path.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
             let typed = child(&at, name);
-            if !fs.takes_spellings(&typed) {
+            if !fs.takes_spellings(&typed) || fixed(&typed) {
                 at = typed;
                 continue;
             }
@@ -132,12 +156,6 @@ impl Spellings {
                 .directories
                 .get(base)
                 .and_then(|there| there.get(directory));
-            let current = |names: &Names| {
-                names.inodes.get(&name) == Some(&inode) && names.fresh.contains(&name)
-            };
-            if names.is_some_and(current) {
-                return;
-            }
             names
                 .into_iter()
                 .filter(|names| names.named.contains_key(&inode))
@@ -159,6 +177,32 @@ impl Spellings {
         }
         names.insert(name, inode);
         self.any.store(true, Ordering::SeqCst);
+    }
+    /// Keeps the names below the directory `old` below `new` too, as it was
+    /// renamed to it, and with `swap` the other way round as well.
+    pub(crate) fn moved(&self, base: &[u8], old: &[u8], new: &[u8], swap: bool) {
+        let mut known = self.write();
+        let Some(there) = known.directories.get_mut(base) else {
+            return;
+        };
+        let mut copies = Vec::new();
+        for (from, to) in [(old, new), (new, old)]
+            .into_iter()
+            .take(1 + usize::from(swap))
+        {
+            for (directory, names) in &*there {
+                if crate::namespace::within(directory, from) {
+                    let at = [to, &directory[from.len()..]].concat();
+                    copies.push((at, names.inodes.clone()));
+                }
+            }
+        }
+        for (at, inodes) in copies {
+            let names = there.entry(at).or_default();
+            for (name, inode) in inodes {
+                names.insert(name, inode);
+            }
+        }
     }
     /// Forgets the name of `path` and those below it, as it was renamed.
     pub(crate) fn forget(&self, base: &[u8], path: &[u8]) {
@@ -190,15 +234,15 @@ impl Spellings {
     }
     /// Whether so many names are kept that those of mounts that are gone
     /// should go ([`Self::retain`]).
-    pub(crate) fn crowded(&self) -> bool {
+    fn crowded(&self) -> bool {
         self.any() && {
             let known = self.read();
             Self::count(&known) > known.limit.max(KEPT)
         }
     }
     /// Keeps the names on the way to `used`, each a path of the files of a
-    /// mount from start-up, and those learned since the last time, alone.
-    pub(crate) fn retain(&self, used: &[(Vec<u8>, Vec<u8>)]) {
+    /// mount from start-up, alone.
+    fn retain(&self, used: &[(Vec<u8>, Vec<u8>)]) {
         let mut wanted = HashSet::new();
         for (base, path) in used {
             let mut path = &path[..];
@@ -220,8 +264,7 @@ impl Spellings {
                     .cloned()
                     .collect();
                 kept += names.inodes.len() - gone.len();
-                let fresh = std::mem::take(&mut names.fresh);
-                for name in gone.iter().filter(|name| !fresh.contains(*name)) {
+                for name in &gone {
                     names.remove(name);
                 }
                 !names.inodes.is_empty()

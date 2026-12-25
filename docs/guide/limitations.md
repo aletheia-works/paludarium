@@ -3100,8 +3100,10 @@ still follow 7.0 and are moving to master
   - A rename that only changes the case of a name changes the host's file on
     macOS and Windows, and the mounts on it and below it go to the new
     spelling. Linux keeps the old one.
-  - Away from a mount, `getcwd` and `/proc/<pid>/fd` give the spelling a path
-    was opened with, where Linux gives the one the directory lists.
+  - `/proc/<pid>/fd` gives the spelling a file was opened with, where Linux
+    gives the one the directory lists. Once a process in another mount
+    namespace renames a directory above a file opened by another spelling, its
+    link reads with `(deleted)`, where Linux gives the new name.
   - A host directory mounted at start-up inside another one is found only by
     the spelling it was given.
 - **A host directory that cannot be listed, on macOS**: in a directory of a

@@ -93,6 +93,8 @@ mod netlink;
 pub use inet::{InvalidRule, NetworkPolicy};
 mod anycast;
 #[cfg(test)]
+mod case_mounts_tests;
+#[cfg(test)]
 mod context_tests;
 #[cfg(test)]
 mod cpu_clock_tests;

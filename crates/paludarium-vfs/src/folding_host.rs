@@ -1,0 +1,100 @@
+//! For tests here and in the kernel: a host whose directories ignore case,
+//! as macOS and Windows have them, on any host.
+use paludarium_host::{DirectoryEntry, FileHandle, FileStat, HostFs};
+use paludarium_types::Errno;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Every directory ignores case but for `plain` and those below it, as each
+/// of NTFS and ext4 has its own answer; with `tells` none does.
+pub(crate) struct Folding<F> {
+    pub(crate) files: F,
+    pub(crate) tells: bool,
+    /// How often the host was asked for a listed name, or for its spellings.
+    pub(crate) asked: Arc<AtomicUsize>,
+}
+fn folded(name: &[u8]) -> String {
+    let name = String::from_utf8_lossy(name).to_lowercase();
+    name.replace('ß', "ss").replace("a\u{308}", "ä")
+}
+/// The last name of `p`.
+fn last(p: &[u8]) -> &[u8] {
+    p.rsplit(|&b| b == b'/').next().unwrap_or_default()
+}
+fn child(directory: &[u8], name: &[u8]) -> Vec<u8> {
+    let slash: &[u8] = if directory == b"/" { b"" } else { b"/" };
+    [directory, slash, name].concat()
+}
+/// The directory `p` is in.
+fn above(p: &[u8]) -> &[u8] {
+    match p.iter().rposition(|&b| b == b'/') {
+        Some(at) if at > 0 => &p[..at],
+        _ => b"/",
+    }
+}
+impl<F: HostFs> Folding<F> {
+    fn folds(&self, directory: &[u8]) -> bool {
+        !self.tells && !directory.starts_with(b"/plain")
+    }
+    /// The path of `p`, from the mount, by the names listed.
+    fn listed(&self, p: &[u8]) -> Vec<u8> {
+        let mut at = b"/".to_vec();
+        for name in p.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
+            if name == b"." {
+                continue;
+            }
+            let names = self.files.read_dir(&at).unwrap_or_default();
+            let mut names = names.into_iter().map(|e| e.name);
+            let exact = self.files.metadata(&child(&at, name), false).is_ok();
+            let other = (!exact && self.folds(&at))
+                .then(|| names.find(|other| folded(other) == folded(name)))
+                .flatten();
+            at = child(&at, other.as_deref().unwrap_or(name));
+        }
+        at
+    }
+}
+impl<F: HostFs> HostFs for Folding<F> {
+    fn open(&self, p: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.files.open(&self.listed(p), flags, mode)
+    }
+    fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
+        self.files.metadata(&self.listed(p), follow)
+    }
+    fn takes_spellings(&self, p: &[u8]) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.folds(above(&[b"/", p].concat()))
+    }
+    fn listed_name(&self, p: &[u8]) -> Option<Vec<u8>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let listed = self.listed(p);
+        self.files.metadata(&listed, false).ok()?;
+        (last(&listed) != last(p)).then(|| last(&listed).to_vec())
+    }
+    fn mkdir(&self, p: &[u8], mode: u32) -> Result<(), Errno> {
+        self.files.mkdir(&self.listed(p), mode)
+    }
+    fn unlink(&self, p: &[u8], directory: bool) -> Result<(), Errno> {
+        self.files.unlink(&self.listed(p), directory)
+    }
+    fn link(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
+        self.files.link(&self.listed(a), &self.listed(b))
+    }
+    fn symlink(&self, target: &[u8], p: &[u8]) -> Result<(), Errno> {
+        self.files.symlink(target, &self.listed(p))
+    }
+    fn readlink(&self, p: &[u8]) -> Result<Vec<u8>, Errno> {
+        self.files.readlink(&self.listed(p))
+    }
+    /// To another spelling of the same name, as macOS and Windows do it.
+    fn rename(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
+        let (from, mut to) = (self.listed(a), self.listed(b));
+        if from == to {
+            to = child(above(&to), last(b));
+        }
+        self.files.rename(&from, &to)
+    }
+    fn read_dir(&self, p: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
+        self.files.read_dir(&self.listed(p))
+    }
+}

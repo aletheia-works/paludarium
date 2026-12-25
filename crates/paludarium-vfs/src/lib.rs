@@ -275,6 +275,11 @@ pub trait FileSystem: HostFs {
     fn mount_pin(&self, _path: &[u8]) -> Option<MountPin> {
         None
     }
+    /// The resolved `path` by the names its directories list, where a host
+    /// takes other spellings of them, as in another case.
+    fn listed_path(&self, path: &[u8]) -> Vec<u8> {
+        path.to_vec()
+    }
     /// The unique ID (`mnt_id_unique`) of the mount holding `path` now, the
     /// mount a working directory or a root set there is on, as Linux's
     /// `struct path` keeps its mount: none where there are no mounts.

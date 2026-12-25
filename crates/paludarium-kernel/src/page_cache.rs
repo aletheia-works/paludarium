@@ -590,10 +590,13 @@ impl PageCaches {
             }) else {
                 continue;
             };
-            let [path] = &here.spelled_in(leaving, &[Place::at(&place).0])[..] else {
-                continue;
+            let path = {
+                let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+                // One out of its mount is at no path on it.
+                let on = on.filter(|_| place.out.is_none());
+                here.table().named_on(&place.path, on)
             };
-            if let Some(alone) = leaving.alone(path, on) {
+            if let Some(alone) = leaving.alone(&path, on) {
                 moved.push((place, alone));
             }
         }
@@ -2625,6 +2628,9 @@ impl FileSystem for CoherentFs {
     }
     fn mount_unique(&self, path: &[u8]) -> Option<u64> {
         self.inner.mount_unique(path)
+    }
+    fn listed_path(&self, path: &[u8]) -> Vec<u8> {
+        self.inner.listed_path(path)
     }
     fn held_mount(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::HeldMount> {
         self.inner.held_mount(path, follow)

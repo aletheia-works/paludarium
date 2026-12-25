@@ -1,101 +1,18 @@
 //! Mounts in a host directory that takes several spellings for one name.
 //! Linux's values are of a tmpfs with `casefold` on Linux 7.4.
+use super::folding_host::Folding;
 use super::tests::{machine_with_data, tmpfs};
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
 const EBUSY: Errno = Errno(16);
 
-/// A host whose directories ignore case but for `plain` and those below it,
-/// as each of NTFS and ext4 has its own answer.
-struct Folding {
-    files: MemFs,
-    /// How often the host was asked for a listed name, or for its spellings.
-    asked: Arc<AtomicUsize>,
-}
-fn folded(name: &[u8]) -> String {
-    let name = String::from_utf8_lossy(name).to_lowercase();
-    name.replace('ß', "ss").replace("a\u{308}", "ä")
-}
-impl Folding {
-    fn folds(directory: &[u8]) -> bool {
-        !directory.starts_with(b"/plain")
-    }
-    /// The path of `p`, from the mount, by the names listed.
-    fn listed(&self, p: &[u8]) -> Vec<u8> {
-        let mut at = b"/".to_vec();
-        for name in p.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
-            if name == b"." {
-                continue;
-            }
-            let names = self.files.read_dir(&at).unwrap_or_default();
-            let mut names = names.into_iter().map(|e| e.name);
-            let exact = self.files.metadata(&child_path(&at, name), false).is_ok();
-            let other = (!exact && Self::folds(&at))
-                .then(|| names.find(|other| folded(other) == folded(name)))
-                .flatten();
-            at = child_path(&at, other.as_deref().unwrap_or(name));
-        }
-        at
-    }
-    fn made(&self, p: &[u8]) -> Vec<u8> {
-        self.listed(p)
-    }
-}
-impl HostFs for Folding {
-    fn open(&self, p: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        self.files.open(&self.listed(p), flags, mode)
-    }
-    fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
-        self.files.metadata(&self.listed(p), follow)
-    }
-    fn takes_spellings(&self, p: &[u8]) -> bool {
-        self.asked.fetch_add(1, Ordering::SeqCst);
-        let p = [b"/", p].concat();
-        Self::folds(&parent_path(&p))
-    }
-    fn listed_name(&self, p: &[u8]) -> Option<Vec<u8>> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
-        let listed = self.listed(p);
-        let name = |p: &[u8]| p.rsplit(|&b| b == b'/').next().unwrap().to_vec();
-        self.files.metadata(&listed, false).ok()?;
-        (name(&listed) != name(p)).then(|| name(&listed))
-    }
-    fn mkdir(&self, p: &[u8], mode: u32) -> Result<(), Errno> {
-        self.files.mkdir(&self.made(p), mode)
-    }
-    fn unlink(&self, p: &[u8], directory: bool) -> Result<(), Errno> {
-        self.files.unlink(&self.listed(p), directory)
-    }
-    fn link(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
-        self.files.link(&self.listed(a), &self.made(b))
-    }
-    fn symlink(&self, target: &[u8], p: &[u8]) -> Result<(), Errno> {
-        self.files.symlink(target, &self.made(p))
-    }
-    fn readlink(&self, p: &[u8]) -> Result<Vec<u8>, Errno> {
-        self.files.readlink(&self.listed(p))
-    }
-    /// To another spelling of the same name, as macOS and Windows do it.
-    fn rename(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
-        let (from, to) = (self.listed(a), self.made(b));
-        let name = b.rsplit(|&b| b == b'/').next().unwrap();
-        let to = if from == to {
-            child_path(&parent_path(&to), name)
-        } else {
-            to
-        };
-        self.files.rename(&from, &to)
-    }
-    fn read_dir(&self, p: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
-        self.files.read_dir(&self.listed(p))
-    }
-}
 /// A machine with such a host directory at `/data`, and how often it is asked.
 fn machine() -> (NamespacedFs, Arc<AtomicUsize>) {
     let asked = Arc::new(AtomicUsize::new(0));
     let host = Folding {
         files: MemFs::new(),
+        tells: false,
         asked: Arc::clone(&asked),
     };
     let base = MemFs::new();
@@ -283,11 +200,100 @@ fn the_host_is_asked_only_beside_a_mount_for_another_spelling() {
     assert!(is_there(&fs, "/data/OLD") && points(&fs).contains(&"/data/old".into()));
 }
 
+/// Names learned stay until the mount they are for is there, however many
+/// come and go meanwhile.
+#[test]
+fn a_name_is_kept_until_its_mount_is_made() {
+    let (fs, _) = machine();
+    let learning = fs.learning();
+    let entries = fs.table().snapshot();
+    let old = fs.walk(&entries, b"/data/OLD", true, false, true).unwrap();
+    assert_eq!(fs.learned(&entries, old).path, b"/data/old");
+    for i in 0..300 {
+        let name = format!("/data/n{i}");
+        fs.mkdir(name.as_bytes(), 0o755).unwrap();
+        fs.mount(name.as_bytes(), tmpfs(0)).unwrap();
+        let id = fs.target(name.as_bytes()).unwrap().id;
+        fs.umount(id, false).unwrap();
+    }
+    assert_eq!(fs.table().numbers.spellings.len(), 301);
+    drop(learning);
+    fs.mount(b"/tmp/a", tmpfs(0)).unwrap();
+    assert!(!fs.table().numbers.spellings.any());
+}
+
+/// A mount from start-up is known by the name it was given alone: that name
+/// still leads to it once a mount is made beside it.
+#[test]
+fn a_mount_from_start_up_below_another_spelling_is_still_found() {
+    let (host, _) = machine();
+    let below = Folding {
+        files: MemFs::new(),
+        tells: true,
+        asked: Arc::default(),
+    };
+    below.files.mkdir(b"/there", 0o755).unwrap();
+    let base = MemFs::new();
+    let mut mounted = MountedFs::new(base);
+    let folding = Folding {
+        files: MemFs::new(),
+        tells: false,
+        asked: Arc::default(),
+    };
+    for name in [&b"/Dir"[..], b"/Dir/m", b"/Dir/n"] {
+        folding.files.mkdir(name, 0o755).unwrap();
+    }
+    mounted.mount(b"/data".to_vec(), Arc::new(folding)).unwrap();
+    mounted
+        .mount(b"/data/DIR/n".to_vec(), Arc::new(below))
+        .unwrap();
+    let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+    let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+    for path in [&b"/data/Dir/m"[..], b"/data/DIR/m"] {
+        fs.mount(path, tmpfs(0)).unwrap();
+        assert!(is_there(&fs, "/data/DIR/n/there"));
+    }
+    assert_eq!(fs.listed_path(b"/data/DIR/M"), b"/data/DIR/m");
+    drop(host);
+}
+
+/// The names below a renamed directory are known by its new name before any
+/// mount is there, and by the old one until the last has moved.
+#[test]
+fn names_below_a_renamed_directory_are_known_by_both() {
+    let (fs, _) = machine();
+    fs.mount(b"/data/Dir/m", tmpfs(0)).unwrap();
+    let known = &fs.table().numbers.spellings;
+    known.moved(b"/data", b"/data/Dir", b"/data/Next", false);
+    assert_eq!(known.len(), 3);
+    known.forget(b"/data", b"/data/Dir");
+    assert_eq!(known.len(), 1);
+}
+
+/// Where a file is on a mount is told by the mount alone: no name is looked
+/// up, which could be gone or be another file's by now.
+#[test]
+fn a_path_on_a_mount_is_named_by_the_mounts_point() {
+    let (fs, asked) = machine();
+    fs.mount(b"/data/old", tmpfs(0)).unwrap();
+    fs.mkdir(b"/data/old/In", 0o755).unwrap();
+    let on = fs.mount_unique(b"/data/old");
+    let below = fs.mount_unique(b"/data/src");
+    asked.store(0, Ordering::SeqCst);
+    let named = |path: &[u8], on| fs.table().named_on(path, on);
+    assert_eq!(named(b"/data/OLD/In/x", on), b"/data/old/In/x");
+    assert_eq!(named(b"/data/OLD", on), b"/data/old");
+    assert_eq!(named(b"/data/old/IN", on), b"/data/old/IN");
+    assert_eq!(named(b"/data/OLD/x", below), b"/data/OLD/x");
+    assert_eq!(named(b"/data/OLD/x", None), b"/data/OLD/x");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
 /// The same on the host the tests run on, where it ignores case; where it
 /// does not, nothing is kept.
 #[test]
 fn a_mount_is_found_as_this_host_spells_it() {
-    let (fs, host) = machine_with_data("spelling");
+    let (fs, host) = machine_with_data("other-spelling");
     for name in ["old", "Dir", "Dir/m", "to", "é"] {
         fs.mkdir(format!("/data/{name}").as_bytes(), 0o755).unwrap();
     }

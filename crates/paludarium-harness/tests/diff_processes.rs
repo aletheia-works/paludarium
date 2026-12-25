@@ -1846,6 +1846,8 @@ mod linux {
         processes_sigsuspend => ("sigsuspend", "process"),
         processes_sigsuspend_stop => ("sigsuspend-stop", "process"),
         processes_slash_names => ("slash-names", "process", root),
+        // Only Linux master has OPENAT2_REGULAR; opens as another user too, as root.
+        processes_slash_regular => ("slash-regular", "process", root, latest),
         processes_slashes => ("slashes", "process"),
         processes_smaps_flags => ("smaps-flags", "process"),
         processes_smaps_rollup => ("smaps-rollup", "process"),

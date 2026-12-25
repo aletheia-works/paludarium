@@ -803,6 +803,10 @@ impl Tree {
             return Err(Errno::EEXIST);
         }
         let directory = matches!(kind, Kind::Dir(_));
+        // Only a directory is made by a name with a slash after it.
+        if !directory && path.last() == Some(&b'/') {
+            return Err(Errno::ENOENT);
+        }
         let id = self.allocate(kind, mode)?;
         if inherited != 0 {
             lock(&*self.node(id)?).attributes = inherited;

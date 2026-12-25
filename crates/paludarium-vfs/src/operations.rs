@@ -271,6 +271,9 @@ impl HostFs for MemFs {
         if children.contains_key(&name) {
             return Err(Errno::EEXIST);
         }
+        if new.last() == Some(&b'/') {
+            return Err(Errno::ENOENT);
+        }
         let mut node = lock(&file.node);
         // `shmem_link`: a file with no name yet keeps the inode it took.
         if node.links > 0 {
@@ -299,6 +302,9 @@ impl HostFs for MemFs {
         };
         if children.contains_key(&name) {
             return Err(Errno::EEXIST);
+        }
+        if new.last() == Some(&b'/') {
+            return Err(Errno::ENOENT);
         }
         // `shmem_link`: each new name takes an inode, `ENOSPC` past them.
         t.usage.take_inode()?;
@@ -351,10 +357,14 @@ impl HostFs for MemFs {
             (2, None) => return Err(Errno::ENOENT),
             _ => {}
         }
+        let src_dir = matches!(lock(&*t.node(id)?).kind, Kind::Dir(_));
+        // Only a directory takes a name with a slash after it.
+        if flags != 2 && !src_dir && new.last() == Some(&b'/') {
+            return Err(Errno::ENOTDIR);
+        }
         if dst == Some(id) {
             return Ok(());
         }
-        let src_dir = matches!(lock(&*t.node(id)?).kind, Kind::Dir(_));
         // A directory may not go into itself or below it.
         let within = |t: &Tree, dir: u64, place: u64| -> Result<bool, Errno> {
             let mut ancestors = VecDeque::from([dir]);

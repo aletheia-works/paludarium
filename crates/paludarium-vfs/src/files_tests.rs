@@ -110,6 +110,91 @@ fn path_trailing_slash() {
     fs.open(b"/a", 66, 0o600).unwrap();
     assert_eq!(fs.metadata(b"/a/", true), Err(Errno::ENOTDIR));
 }
+/// A slash after a name to make asks for a directory, however many there are:
+/// nothing else gets that name, and no file there is replaced.
+#[test]
+fn a_new_name_with_a_slash_takes_only_a_directory() {
+    let fs = MemFs::new();
+    let mut wrong = Vec::new();
+    let names = |fs: &MemFs| {
+        ["/a", "/b", "/none", "/dir"].map(|p| fs.metadata(p.as_bytes(), false).is_ok())
+    };
+    for path in ["/a", "/b"] {
+        fs.open(path.as_bytes(), 0o102, 0o600).unwrap();
+    }
+    fs.mkdir(b"/dir", 0o700).unwrap();
+    let before = names(&fs);
+    let (a, b) = (
+        fs.metadata(b"/a", false).unwrap(),
+        fs.metadata(b"/b", false).unwrap(),
+    );
+    for slashes in ["/", "//", "///"] {
+        let missing = format!("/none{slashes}").into_bytes();
+        let there = format!("/b{slashes}").into_bytes();
+        let own = format!("/a{slashes}").into_bytes();
+        let file = fs.open(b"/a", 0, 0).unwrap();
+        for (call, got, expected) in [
+            (
+                "rename onto a file",
+                fs.rename(b"/a", &there),
+                Errno::ENOTDIR,
+            ),
+            ("rename onto itself", fs.rename(b"/a", &own), Errno::ENOTDIR),
+            ("rename", fs.rename(b"/a", &missing), Errno::ENOTDIR),
+            (
+                "rename to a new name",
+                fs.rename_with(b"/a", &missing, 1),
+                Errno::ENOTDIR,
+            ),
+            (
+                "rename to an old name",
+                fs.rename_with(b"/a", &there, 1),
+                Errno::EEXIST,
+            ),
+            (
+                "exchange",
+                fs.rename_with(b"/dir", &there, 2),
+                Errno::ENOTDIR,
+            ),
+            ("link", fs.link(b"/a", &missing), Errno::ENOENT),
+            ("link onto a file", fs.link(b"/a", &there), Errno::EEXIST),
+            (
+                "link of a file",
+                fs.link_file(&*file, &missing),
+                Errno::ENOENT,
+            ),
+            ("symlink", fs.symlink(b"a", &missing), Errno::ENOENT),
+            (
+                "symlink onto a file",
+                fs.symlink(b"a", &there),
+                Errno::EEXIST,
+            ),
+            (
+                "fifo",
+                fs.make_fifo(&missing, 0o600).map(drop),
+                Errno::ENOENT,
+            ),
+            (
+                "socket",
+                fs.make_socket(&missing, 0o600).map(drop),
+                Errno::ENOENT,
+            ),
+        ] {
+            if got != Err(expected) {
+                wrong.push(format!("{call} {slashes}: {got:?}, not {expected:?}"));
+            }
+        }
+        assert_eq!(names(&fs), before, "{slashes}: {wrong:#?}");
+        let inodes = [b"/a", b"/b"].map(|p| fs.metadata(p, false).unwrap().inode);
+        assert_eq!(inodes, [a.inode, b.inode]);
+        // A directory takes it.
+        fs.mkdir(&missing, 0o700).unwrap();
+        fs.rename(&missing, format!("/moved{slashes}").as_bytes())
+            .unwrap();
+        fs.unlink(b"/moved", true).unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
 #[test]
 fn link_trailing_slash() {
     let fs = MemFs::new();

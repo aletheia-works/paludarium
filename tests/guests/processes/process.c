@@ -44820,12 +44820,12 @@ static int slashes_call(const char *name, int call) {
     } else if (call == 23 || call == 24) {
         errno = nsy_openat2(AT_FDCWD, name, call == 23 ? O_CREAT : O_TMPFILE | O_WRONLY, 2); /* RESOLVE_NO_MAGICLINKS */
         got = errno ? -1 : 0;
-    } else if (call == 25 || call == 26) {
-        errno = nsy_openat2(AT_FDCWD, name, 1LL << 32 /* OPENAT2_REGULAR */ | (call == 25 ? O_CREAT : 0), 0);
-        got = errno ? -1 : 0;
-    } else if (call == 27) {
+    } else if (call == 25) {
         got = open(name, O_TMPFILE | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (got >= 0) close(got);
+    } else if (call == 26 || call == 27) {
+        errno = nsy_openat2(AT_FDCWD, name, 1LL << 32 /* OPENAT2_REGULAR */ | (call == 26 ? O_CREAT : 0), 0);
+        got = errno ? -1 : 0;
     } else {
         struct {
             uint64_t path;
@@ -44855,11 +44855,12 @@ static void slashes_calls(const char *name, const char *text, const int *calls, 
 /* Every number of slashes after every kind of name, given as the path itself,
    as a link's text, by a link to that link, and as a link with a slash after
    it too. An ordinary user's opens, in a directory it may write, are after the
-   bar. */
-static void slashes_rows(const char *label, const char *place) {
+   bar. With `regular`, the opens that take a regular file alone instead, which
+   only a newer kernel has. */
+static void slashes_rows(const char *label, const char *place, int regular) {
     static const char *const kinds[] = {"none",      "file",  "dir",       "to-file", "to-dir", "to-none", "loop",
                                         "to-closed", "dir/x", "gone/x",    "file/x",  "loop/x", "dir/..",  "gone/y/x"};
-    static const int users[] = {0, 1, 2, 3, 5, 6, 22, 23, 24, 25, 26, 27};
+    static const int users[] = {0, 1, 2, 3, 5, 6, 22, 23, 24, 25}, regulars[] = {26, 27};
     static const char *const ways[] = {"path", "link", "chain", "link/"};
     if (chdir(place) || mkdir("slashes", 0700) || chmod("slashes", 0777) || chdir("slashes")) return (void)cut_short(__LINE__);
     for (int way = 0; way < 4; way++) {
@@ -44868,13 +44869,13 @@ static void slashes_rows(const char *label, const char *place) {
                 char text[16];
                 snprintf(text, sizeof text, "%s%.*s", kinds[kind], slashes, "//");
                 printf("slashes %s %s %s:", label, ways[way], text);
-                slashes_calls(way ? ways[way] : text, text, NULL, 28);
+                slashes_calls(way ? ways[way] : text, text, regular ? regulars : NULL, regular ? 2 : 26);
                 printf(" |");
                 fflush(stdout);
                 pid_t user = fork();
                 if (!user) {
                     if (syscall(SYS_setresuid, 2000, 2000, 2000)) _exit(cut_short(__LINE__));
-                    slashes_calls(way ? ways[way] : text, text, users, 12);
+                    slashes_calls(way ? ways[way] : text, text, regular ? regulars : users, regular ? 2 : 10);
                     fflush(stdout);
                     _exit(0);
                 }
@@ -44885,17 +44886,13 @@ static void slashes_rows(const char *label, const char *place) {
     }
     if (chdir("..") || rmdir("slashes") || chdir("/")) return (void)cut_short(__LINE__);
 }
-/* The same for files the kernel makes, which such a link leads to no more. */
-static void slash_made_links(void) {
-    static const char *const made[] = {"/proc/uptime/", "/proc/self/status//", "/dev/null/", "/proc/self/exe/"};
-    char place[] = "/tmp/slash-made-XXXXXX";
-    if (!mkdtemp(place) || chdir(place) || chmod(".", 0755) || mkdir("dir", 0700)) return (void)cut_short(__LINE__);
-    int file = open("file", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+/* The same for files the kernel makes. */
+static void slashes_made_rows(int regular) {
     static const char *const names[] = {"/dev/null", "/dev", "/proc/uptime", "/proc", "/proc/self", "/dev/gone/x", "/proc/gone/x"};
     static const char *const ways[] = {"path", "link", "chain", "link/"};
-    static const long long regular = 1LL << 32; /* OPENAT2_REGULAR */
-    const long long opens[] = {O_RDONLY, O_CREAT | O_RDONLY, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW, O_TMPFILE | O_WRONLY,
-                               O_TMPFILE | O_WRONLY | O_NOFOLLOW, regular | O_CREAT, regular};
+    static const long long regulars[] = {1LL << 32 /* OPENAT2_REGULAR */ | O_CREAT, 1LL << 32};
+    static const long long opens[] = {O_RDONLY, O_CREAT | O_RDONLY, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW, O_TMPFILE | O_WRONLY,
+                                      O_TMPFILE | O_WRONLY | O_NOFOLLOW};
     for (int way = 0; way < 4; way++) {
         for (int n = 0; n < 7; n++) {
             for (int slashes = 0; slashes < 3; slashes++) {
@@ -44903,22 +44900,33 @@ static void slash_made_links(void) {
                 snprintf(text, sizeof text, "%s%.*s", names[n], slashes, "//");
                 if (symlink(text, "link") || symlink("link", "chain")) return (void)cut_short(__LINE__);
                 printf("slashes made %s %s:", ways[way], text);
-                for (int resolve = 0; resolve < 3; resolve++) /* none, NO_MAGICLINKS, NO_SYMLINKS */
-                    for (int o = 0; o < 8; o++)
-                        /* Left out, as limitations.md says. */
-                        if (((o == 4 || (o == 5 && (way == 3 || (!way && (n == 1 || slashes))))) && (n == 1 || n == 4)) ||
-                            (o == 7 && !n && (slashes || way == 3))) {
+                for (int resolve = 0; resolve < 3; resolve++) { /* none, NO_MAGICLINKS, NO_SYMLINKS */
+                    for (int o = 0; o < (regular ? 2 : 6); o++) {
+                        /* Left out, as limitations.md says: an unnamed file in /dev
+                           and /proc/self, and a device with a slash after it. */
+                        int unnamed = o == 4 || (o == 5 && (way == 3 || (!way && (n == 1 || slashes))));
+                        if (regular ? o == 1 && !n && (slashes || way == 3) : unnamed && (n == 1 || n == 4)) {
                             printf(" -");
-                        } else {
-                            printf(" %d", nsy_openat2(AT_FDCWD, way ? ways[way] : text, opens[o], resolve * 2));
+                            continue;
                         }
+                        printf(" %d", nsy_openat2(AT_FDCWD, way ? ways[way] : text, regular ? regulars[o] : opens[o], resolve * 2));
+                    }
+                }
                 printf("\n");
                 unlink("link");
                 unlink("chain");
             }
         }
     }
-    for (int m = 0; m < 4; m++) {
+}
+/* Those, and every call on a link to one, which leads to none of them. */
+static void slash_made_links(int regular) {
+    static const char *const made[] = {"/proc/uptime/", "/proc/self/status//", "/dev/null/", "/proc/self/exe/"};
+    char place[] = "/tmp/slash-made-XXXXXX";
+    if (!mkdtemp(place) || chdir(place) || chmod(".", 0755) || mkdir("dir", 0700)) return (void)cut_short(__LINE__);
+    int file = open("file", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    slashes_made_rows(regular);
+    for (int m = 0; m < 4 && !regular; m++) {
         if (symlink(made[m], "link")) return (void)cut_short(__LINE__);
         slash_link_row("made", "link", made[m], file);
         unlink("link");
@@ -44929,21 +44937,27 @@ static void slash_made_links(void) {
     if (chdir("/")) return (void)cut_short(__LINE__);
     rmdir(place);
 }
-/* The slash-names case, as root: names that end in slashes, in three file
-   systems and of the kernel's files. */
-static int slash_names(void) {
+/* The slash-names and slash-regular cases, as root: names that end in slashes,
+   in three file systems and of the kernel's files. */
+static int slash_cases(int regular) {
     static char places[][40] = {"/tmp/slash-names-XXXXXX", "/dev/shm/slash-names-XXXXXX", "/tmp/slash-tmpfs-XXXXXX"};
     static const char *const labels[] = {"tmp", "shm", "tmpfs"};
     if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return cut_short(__LINE__);
     for (int i = 0; i < 3; i++) {
         if (!mkdtemp(places[i])) return cut_short(__LINE__);
         if (i == 2 && mount("tmpfs", places[i], "tmpfs", 0, NULL)) return cut_short(__LINE__);
-        slashes_rows(labels[i], places[i]);
+        slashes_rows(labels[i], places[i], regular);
         if (i == 2) umount2(places[i], 0);
         if (rmdir(places[i])) return cut_short(__LINE__);
     }
-    slash_made_links();
+    slash_made_links(regular);
     return 0;
+}
+static int slash_names(void) {
+    return slash_cases(0);
+}
+static int slash_regular(void) {
+    return slash_cases(1);
 }
 static void walk_tables(const char *mounted) {
     static char places[][40] = {"/tmp/walk-table-XXXXXX", "/dev/shm/walk-table-XXXXXX", "/tmp/walk-tmpfs-XXXXXX"};
@@ -63476,6 +63490,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-modes-reached")) return pmode_put_back(proc_modes_reached_case);
     if (!strcmp(mode, "proc-mount")) return whole(proc_mount_case);
     if (!strcmp(mode, "slash-names")) return whole(slash_names);
+    if (!strcmp(mode, "slash-regular")) return whole(slash_regular);
     if (!strcmp(mode, "proc-remount")) return proc_remount_case();
     if (!strcmp(mode, "proc-copy")) return proc_copy_case();
     if (!strcmp(mode, "proc-cover")) return proc_cover_case();

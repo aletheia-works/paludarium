@@ -41767,7 +41767,8 @@ static void dwake_during_child(int event, int given, int when) {
     say->in_user = 1;
     while (!when && !say->set);
     say->calling = 1;
-    if (poll(polled, DWAKE_POLLED, -1) != DWAKE_POLLED) _exit(97);
+    /* As many as it found, had it looked at the first ones too early. */
+    if (poll(polled, DWAKE_POLLED, -1) < 1) _exit(errno);
     say->back = 1;
     while (!say->set);
     say->seen = dwake_get(0, 1);

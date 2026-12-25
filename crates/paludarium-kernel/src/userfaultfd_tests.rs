@@ -2106,6 +2106,65 @@ fn a_send_that_its_socket_refuses_leaves_the_memory_alone() {
     assert_eq!(first.into_inner(), AREA + PAGE);
 }
 
+/// What a stream's send has ready goes, and then what a `userfaultfd` had to
+/// fill, by one nonblocking call; what a corked UDP socket has waiting stays
+/// as a send to it looks at its socket first.
+#[test]
+fn a_send_goes_on_with_a_page_that_was_missing() {
+    // The most one part of an AF_UNIX stream's send holds.
+    const PART: u64 = 4096 - 320 + 32 * 1024;
+    let mut f = fixture();
+    let host = Arc::new(RecordingHost::new());
+    f.kernel = Kernel::new(host).with_network(crate::NetworkPolicy::new());
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    assert_eq!(f.ret(53, &[1, 1 | NONBLOCK, 0, ARG]), 0);
+    let stream = f.mem.read_u64(GuestAddr(ARG)).unwrap() & 0xffff_ffff;
+    let name = DATA + 0x4100;
+    let mut address = [0; 16];
+    address[0] = 2;
+    address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    f.mem.write(GuestAddr(name), &address).unwrap();
+    f.mem.write_u64(GuestAddr(name + 0x20), 16).unwrap();
+    let reader = f.ret(41, &[2, 2 | NONBLOCK, 0]);
+    assert_eq!(f.ret(49, &[reader, name, 16]), 0);
+    assert_eq!(f.ret(51, &[reader, name, name + 0x20]), 0);
+    let udp = f.ret(41, &[2, 2 | NONBLOCK, 0]);
+    assert_eq!(f.ret(42, &[udp, name, 16]), 0);
+    // Three bytes wait for more (MSG_MORE).
+    assert_eq!(f.ret(44, &[udp, DATA, 3, 0x8000, 0, 0]), 3);
+
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    let vector = DATA + 0x4200;
+    for (n, word) in [DATA, PART, AREA, 4].into_iter().enumerate() {
+        let at = GuestAddr(vector + 8 * n as u64);
+        f.mem.write_u64(at, word).unwrap();
+    }
+    let main = |kernel: &mut Kernel, thread: &mut Thread, mem: &AddressSpace| {
+        // The second asks for the page if the first did not.
+        [(20, vector, 2), (1, AREA, 4)].map(|(number, from, length)| {
+            thread.cpu.gpr[reg::RAX] = number;
+            thread.cpu.gpr[reg::RDI] = stream;
+            thread.cpu.gpr[reg::RSI] = from;
+            thread.cpu.gpr[reg::RDX] = length;
+            let reason = ExitReason::Syscall {
+                rip: GuestAddr(0x1000),
+            };
+            kernel.handle(thread, mem, reason);
+            thread.cpu.gpr[reg::RAX]
+        })
+    };
+    let sent = served_by(&mut f, fd, main, |call, mem, at| {
+        fill(call, mem, fd, at);
+    });
+    assert_eq!(sent, [PART + 4, 4]);
+    let sent = served(&mut f, fd, 1, &[udp, AREA + PAGE, 4], |call, mem, at| {
+        fill(call, mem, fd, at);
+    });
+    assert_eq!(sent, 4);
+    assert_eq!(f.ret(45, &[reader, DATA, 64, 0, 0, 0]), 7);
+}
+
 /// A write to the original stdout keeps its file when another thread closes the
 /// descriptor while its memory waits.
 #[test]

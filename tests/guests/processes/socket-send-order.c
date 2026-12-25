@@ -1,6 +1,7 @@
 /* What a send looks at first: each kind of socket, in each state, sends from
    memory that is there, of no bytes, not there, there in part, or that a
-   userfaultfd still has to fill, by each call. First on nonblocking sockets;
+   userfaultfd still has to fill, all of it or what follows a first part, by
+   each call. First on nonblocking sockets;
    then on full ones that wait, while another thread, once the sender sleeps,
    reads all that waits (room), closes the other end (gone), sends a signal,
    shuts this end for sending (shut) or the other for reading (half), or does
@@ -137,19 +138,21 @@ static int watched(void) {
            pthread_create(&thread, NULL, filler, NULL);
 }
 
-static const char *const memories[] = {"good", "none", "bad", "part", "missing", "late"};
-enum { GOOD, NONE, BAD, PART, MISSING, LATE };
+static const char *const memories[] = {"good", "none", "bad", "part", "missing", "late", "long"};
+enum { GOOD, NONE, BAD, PART, MISSING, LATE, LONG };
 static const char *const calls[] = {"write", "send", "sendmsg"};
 enum { WRITE, SEND, SENDMSG };
-/* Sends 4 bytes, 8 in two parts, or none; -2000 for a call that cannot. */
+/* Sends 4 bytes, 8 in two parts, or none, or 4 after as many as a stream takes
+   at once; -2000 for a call that cannot. */
 static long sent(int fd, int call, int memory) {
-    static char good[8] = "abcdefg";
+    static char good[36544] = "abcdefg";
     struct iovec parts[2] = {{good, 4}, {(void *)8, 4}};
-    size_t count = memory == PART || memory == LATE ? 2 : 1;
+    size_t count = memory == PART || memory >= LATE ? 2 : 1;
     if (memory == NONE) parts[0].iov_len = 0;
     if (memory == BAD) parts[0].iov_base = (void *)8;
     if (memory == MISSING) parts[0].iov_base = page;
-    if (memory == LATE) parts[1].iov_base = page;
+    if (memory >= LATE) parts[1].iov_base = page;
+    if (memory == LONG) parts[0].iov_len = sizeof good;
     struct msghdr whole = {.msg_iov = parts, .msg_iovlen = count};
     if (madvise(page, 4096, MADV_DONTNEED)) return -3000;
     long result;
@@ -244,9 +247,10 @@ int main(void) {
     }
     for (int kind = TCP; kind <= PACKET; kind++)
         for (int state = NEW; state <= EMPTY; state++)
-            for (int memory = GOOD; memory <= LATE; memory++)
+            for (int memory = GOOD; memory <= LONG; memory++)
                 for (int call = WRITE; call <= SENDMSG; call++) {
-                    if (call == SEND && (memory == PART || memory == LATE)) continue;
+                    if (call == SEND && (memory == PART || memory >= LATE)) continue;
+                    if (memory == LONG && state != OPEN) continue;
                     int fd = made(kind, state);
                     if (fd == -2) continue;
                     if (fd < 0) {

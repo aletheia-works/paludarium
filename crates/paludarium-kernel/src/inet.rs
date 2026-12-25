@@ -6109,7 +6109,7 @@ impl InetSocket {
     /// (`udp_sendmsg`'s `corkreq`).
     fn send_datagram(
         &self,
-        (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
+        (bytes, past_packet, fault): (&[u8], bool, Option<Fault>),
         (to, fragment): (Option<SocketAddr>, Option<&mut PageFragment>),
         (ids, flags, may_mark): ((u32, u32), u64, bool),
         control: &[u8],
@@ -6117,6 +6117,13 @@ impl InetSocket {
         let corking = flags & MSG_MORE != 0 || self.options().udp_cork;
         let dont_route = flags & MSG_DONTROUTE != 0;
         let waits = self.lock().cork.as_ref().map(|cork| cork.v4);
+        let fault = match fault {
+            // What waits, another thread's too, stays as it is.
+            Some(Fault::Look) if waits.is_some() => return Err(Errno::EFAULT),
+            Some(Fault::Look) => Some(0),
+            Some(Fault::At(at)) => Some(at),
+            None => None,
+        };
         if let Some(waits_v4) = waits {
             // An IPv6 socket's send to an IPv4 address adds to no IPv6
             // datagram (`udp_sendmsg`: `EINVAL`), and IPv4 takes no more
@@ -10190,10 +10197,10 @@ pub(crate) fn dispatch(
             };
             let to = destination(c, socket, name.as_deref(), (len, a[3]))?;
             if socket.datagram {
-                let send = |c: &mut Context<'_>, bytes: (&[u8], Option<usize>)| {
+                let send = |c: &mut Context<'_>, bytes: (&[u8], Option<Fault>)| {
                     send(c, file, socket, bytes, a[3], to)
                 };
-                let (bytes, fault) = datagram_sendable(c, socket, &[(a[1], len)], len, send)?;
+                let (bytes, fault) = datagram_sendable(c, &[(a[1], len)], len, send)?;
                 return send(c, (&bytes, fault));
             }
             let take = stream_sendable(c, file, socket, &[(a[1], len)], (len, a[3]))?;
@@ -10262,7 +10269,7 @@ pub(crate) fn dispatch(
             let mut flags = a[2];
             let (bytes, fault) = match header.memory() {
                 crate::files::Memory::Guest(segments) if socket.datagram => {
-                    datagram_sendable(c, socket, segments, len, |c, (bytes, fault)| {
+                    datagram_sendable(c, segments, len, |c, (bytes, fault)| {
                         send_with(c, file, socket, (bytes, false, fault), flags, to, &control)
                     })?
                 }
@@ -10905,7 +10912,7 @@ fn send(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    (bytes, fault): (&[u8], Option<usize>),
+    (bytes, fault): (&[u8], Option<Fault>),
     flags: u64,
     to: Option<SocketAddr>,
 ) -> Result<u64, Errno> {
@@ -11308,7 +11315,7 @@ fn datagram_bytes(
     c: &Context<'_>,
     segments: &[(u64, usize)],
     len: usize,
-) -> (Vec<u8>, Option<usize>) {
+) -> (Vec<u8>, Option<Fault>) {
     let mut bytes = vec![0; len.min(65_536)];
     let mut done = 0;
     for &(base, length) in segments {
@@ -11322,32 +11329,38 @@ fn datagram_bytes(
                 .read(GuestAddr(base), &mut bytes[done..done + readable])
                 .is_err()
         {
-            return (bytes, Some(done));
+            return (bytes, Some(Fault::At(done)));
         }
         done += readable;
         if readable < want {
-            return (bytes, Some(done));
+            return (bytes, Some(Fault::At(done)));
         }
     }
     (bytes, None)
 }
+/// Why a datagram has not all its bytes.
+#[derive(Clone, Copy)]
+enum Fault {
+    /// The bytes from here on cannot be read.
+    At(usize),
+    /// They are not read yet: the send only looks at what comes before them,
+    /// and is `EFAULT` once nothing else refuses it. It changes nothing of a
+    /// corked datagram, which it would add to.
+    Look,
+}
 /// [`datagram_bytes`] of a UDP send, whose `look` at its route and socket
-/// comes before its memory where that is not all there: it sends a datagram
-/// none of which can be read, `EFAULT` once nothing else refuses it. One that
-/// adds to a corked datagram has no such look, but for its length.
+/// ([`Fault::Look`]) comes before its memory where that is not all there.
 fn datagram_sendable(
     c: &mut Context<'_>,
-    socket: &InetSocket,
     segments: &[(u64, usize)],
     len: usize,
-    look: impl FnOnce(&mut Context<'_>, (&[u8], Option<usize>)) -> Result<u64, Errno>,
-) -> Result<(Vec<u8>, Option<usize>), Errno> {
+    look: impl FnOnce(&mut Context<'_>, (&[u8], Option<Fault>)) -> Result<u64, Errno>,
+) -> Result<(Vec<u8>, Option<Fault>), Errno> {
     let ready = paludarium_mmu::faults::unresolved(|| datagram_bytes(c, segments, len));
     if ready.1.is_none() {
         return Ok(ready);
     }
-    if socket.lock().cork.is_none()
-        && let Err(error) = look(c, (&ready.0, Some(0)))
+    if let Err(error) = look(c, (&ready.0, Some(Fault::Look)))
         && error != Errno::EFAULT
     {
         return Err(error);
@@ -11367,7 +11380,7 @@ pub(crate) fn write_guest(
     let socket = of(file).ok_or(ENOTSOCK)?;
     socket.landlock_send(c, None, 0)?;
     let ids = (c.process.credentials.uid, c.process.credentials.gid);
-    let send = |c: &mut Context<'_>, (bytes, fault): (&[u8], Option<usize>)| {
+    let send = |c: &mut Context<'_>, (bytes, fault): (&[u8], Option<Fault>)| {
         crate::files::write_total(c, file, bytes.len(), nosignal, dontwait, |c, done| {
             let fragment = Some(&mut c.process.fragment);
             socket.send_datagram(
@@ -11378,7 +11391,7 @@ pub(crate) fn write_guest(
             )
         })
     };
-    let (bytes, fault) = datagram_sendable(c, socket, segments, len, send)?;
+    let (bytes, fault) = datagram_sendable(c, segments, len, send)?;
     send(c, (&bytes, fault))
 }
 /// [`send`] with sendmsg's control buffer `control`, which a datagram's
@@ -11390,7 +11403,7 @@ fn send_with(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
+    (bytes, past_packet, fault): (&[u8], bool, Option<Fault>),
     flags: u64,
     to: Option<SocketAddr>,
     control: &[u8],

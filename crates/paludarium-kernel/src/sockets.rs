@@ -2548,15 +2548,28 @@ fn send_stream(
         let most = (total - done).min(most);
         // What can be read without a wait goes first. Once the part that
         // cannot be is next and has room, it is waited for (`userfaultfd`).
-        let ready = paludarium_mmu::faults::unresolved(|| readable_from(c, segments, done, most))?;
-        #[cfg(test)]
-        STREAM_READ.set(ready.0.len());
-        let sent = socket.send_copied(None, &ready.0, passed, sender, ready.1);
-        if !ready.1 || sent != Err(Errno::EFAULT) {
-            return sent;
+        // All of it is one attempt, after which a nonblocking send ends.
+        let mut sent = 0;
+        let ended = loop {
+            let (from, most) = (done + sent, most - sent);
+            let (bytes, faulted) =
+                paludarium_mmu::faults::unresolved(|| readable_from(c, segments, from, most))?;
+            #[cfg(test)]
+            STREAM_READ.set(sent + bytes.len());
+            match socket.send_copied(None, &bytes, passed, sender, faulted) {
+                Ok(count) if faulted && count != 0 => sent += count,
+                Err(error) if faulted && error == Errno::EFAULT => {
+                    let (bytes, faulted) = readable_from(c, segments, from, most)?;
+                    break socket.send_copied(None, &bytes, passed, sender, faulted);
+                }
+                ended => break ended,
+            }
+        };
+        match ended {
+            Ok(count) => Ok(sent + count),
+            Err(_) if sent != 0 => Ok(sent),
+            Err(error) => Err(error),
         }
-        let (bytes, faulted) = readable_from(c, segments, done, most)?;
-        socket.send_copied(None, &bytes, passed, sender, faulted)
     })
 }
 /// The segments of a stream's send that [`send_stream`] reads as it goes:

@@ -418,8 +418,9 @@ impl Link {
                     }
                     break;
                 }
-                peer.receive_all_late(&bytes, now.saturating_sub(at) * 1000);
-                self.delivered(1 - from, bytes.len());
+                let len = bytes.len();
+                peer.receive_all_late(bytes, now.saturating_sub(at) * 1000);
+                self.delivered(1 - from, len);
             }
             let ended = self.flows().ended(1 - from);
             if let Some(at) = ended

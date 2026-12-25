@@ -7,6 +7,7 @@
 //! whenever the driver changes them.
 use core::net::{IpAddr, SocketAddr};
 use paludarium_types::Errno;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -647,14 +648,14 @@ impl Stream {
     }
     /// [`Self::receive`] of bytes that came `ago` nanoseconds before now.
     pub fn receive_late(&self, bytes: &[u8], ago: u64) -> usize {
-        self.take_in(bytes, ago, false)
+        self.take_in(Cow::Borrowed(bytes), ago, false)
     }
     /// [`Self::receive_late`] of bytes whose first came to the host at
     /// `first` on its monotonic clock, as a driver that notes when bytes
     /// came, before the stream has room for them, tells: their waiters are
     /// woken as at that time ([`Event::ReceivedAt`]).
     pub fn receive_arrived(&self, bytes: &[u8], ago: u64, first: u64) -> usize {
-        let n = self.put_in(bytes, ago, false);
+        let n = self.put_in(Cow::Borrowed(bytes), ago, false);
         if n > 0 {
             self.wake(Event::ReceivedAt(first));
         }
@@ -664,10 +665,10 @@ impl Stream {
     /// the stream, as the loopback's segments have: all of them, past the
     /// limit if need be, as Linux takes a segment that comes while nothing
     /// waits to be read (`sk_forced_mem_schedule`).
-    pub fn receive_all_late(&self, bytes: &[u8], ago: u64) -> usize {
-        self.take_in(bytes, ago, true)
+    pub fn receive_all_late(&self, bytes: Vec<u8>, ago: u64) -> usize {
+        self.take_in(Cow::Owned(bytes), ago, true)
     }
-    fn take_in(&self, bytes: &[u8], ago: u64, all: bool) -> usize {
+    fn take_in(&self, bytes: Cow<'_, [u8]>, ago: u64, all: bool) -> usize {
         let n = self.put_in(bytes, ago, all);
         if n > 0 {
             self.wake(Event::Received);
@@ -676,7 +677,7 @@ impl Stream {
     }
     /// Adds what fits of `bytes` (all of them with `all`), stamped `ago`
     /// nanoseconds before now; wakes no one.
-    fn put_in(&self, bytes: &[u8], ago: u64, all: bool) -> usize {
+    fn put_in(&self, bytes: Cow<'_, [u8]>, ago: u64, all: bool) -> usize {
         let clock = self
             .clock
             .lock()
@@ -696,7 +697,12 @@ impl Stream {
             let waits = s.received.len();
             n.min(pages(waits).max(PAGE) - waits)
         };
-        s.received.extend(&bytes[..n]);
+        match bytes {
+            Cow::Owned(bytes) if all && s.received.is_empty() => {
+                s.received = bytes.into();
+            }
+            bytes => s.received.extend(&bytes[..n]),
+        }
         s.recount();
         s.came += n as u64;
         if n > 0 {
@@ -743,7 +749,13 @@ impl Stream {
         let taken: Vec<u8> = {
             let mut s = self.lock();
             let n = max.min(s.sending.len());
-            let taken = s.sending.drain(..n).collect();
+            // What goes whole takes its storage along, for a receiver of this
+            // process to keep, with nothing copied.
+            let taken = if n == s.sending.len() {
+                std::mem::take(&mut s.sending).into()
+            } else {
+                s.sending.drain(..n).collect()
+            };
             if held {
                 s.with_driver += n;
             }
@@ -1031,7 +1043,7 @@ mod tests {
         assert_eq!(stream.take(PAGE).len(), PAGE);
         assert_eq!(limit.used(), PAGE);
         // What the loopback moves here counts past the limit.
-        stream.receive_all_late(&[7; 4 * PAGE], 0);
+        stream.receive_all_late(vec![7; 4 * PAGE], 0);
         assert_eq!(limit.used(), 5 * PAGE);
         stream.discard();
         assert_eq!((limit.used(), stream.queued()), (0, (0, 0)));
@@ -1040,7 +1052,7 @@ mod tests {
         assert_eq!(stream.write(b"x"), Ok(1));
         stream.fail(Errno::EPIPE);
         assert_eq!(limit.used(), 0);
-        stream.receive_all_late(b"x", 0);
+        stream.receive_all_late(b"x".to_vec(), 0);
         assert_eq!(limit.used(), PAGE);
         drop(stream);
         assert_eq!(limit.used(), 0);
@@ -1065,7 +1077,7 @@ mod tests {
         assert_eq!(stream.read(&mut read, false), Ok(0));
         assert_eq!(limit.used(), 0);
         // The page it counts past the first is filled too.
-        stream.receive_all_late(&bytes[..=PAGE], 0);
+        stream.receive_all_late(bytes[..=PAGE].to_vec(), 0);
         assert_eq!(stream.receive(&bytes), PAGE - 1);
         assert_eq!(limit.used(), 2 * PAGE);
         // Nor does it take more than its buffer has room for.
@@ -1206,7 +1218,7 @@ mod tests {
         assert_eq!(kept.advertise(2000), 0);
         // What a driver has taken in is all kept, past the limit.
         assert_eq!(kept.receive(&[0; 7000]), 1003);
-        assert_eq!(kept.receive_all_late(&[0; 7000], 0), 7000);
+        assert_eq!(kept.receive_all_late(vec![0; 7000], 0), 7000);
     }
 
     #[test]

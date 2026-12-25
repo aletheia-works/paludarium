@@ -2333,6 +2333,60 @@ fn stamp_of(f: &mut Fixture, fd: u64) -> (u64, (u64, u64)) {
     }
 }
 
+/// A stamp that is read leaves its room in the receive buffer, and the size of
+/// that is the one the socket has as the stamp is made.
+#[test]
+fn a_tcp_stamp_finds_the_receive_buffer_as_it_is() {
+    let (mut f, _meter, from, to) = tcp(Path::Loopback);
+    // Sent, reported, without the packet.
+    set(&mut f, from, SO_TIMESTAMPING, 0x812);
+    set(&mut f, from, SO_RCVBUF, 1);
+    // Three do not fit at once, and ten do one after another.
+    for _ in 0..10 {
+        assert_eq!(send(&mut f, from, 100), 100);
+        assert_eq!(receive_bytes(&mut f, to, 100, 0), 100);
+        assert_eq!(stamp_of(&mut f, from), (0, (0, 0)));
+    }
+    // With the packet, one alone is too large, unless the buffer grows first.
+    set(&mut f, from, SO_TIMESTAMPING, 0x12);
+    for (buffer, stamped) in [(1, false), (100_000, true), (1, false)] {
+        set(&mut f, from, TCP_CORK, 1);
+        assert_eq!(send(&mut f, from, 2000), 2000);
+        set(&mut f, from, SO_RCVBUF, buffer);
+        set(&mut f, from, TCP_CORK, 0);
+        assert_eq!(receive_bytes(&mut f, to, 2000, 0), 2000);
+        let got = receive_bytes(&mut f, from, 4000, MSG_ERRQUEUE);
+        let none = Errno::EAGAIN.to_syscall_return();
+        assert_eq!(got, if stamped { 2066 } else { none }, "{buffer}");
+        // The next is corked with the other size.
+        set(&mut f, from, SO_RCVBUF, if stamped { 100_000 } else { 1 });
+    }
+}
+
+/// A connection answered only after its first SYN found the listener's queue
+/// full counts as any other.
+#[test]
+fn a_connection_answered_late_counts_too() {
+    let (mut f, meter) = limited(&[], PLENTY);
+    let (listener, port) = loopback_listener(&mut f, 0);
+    let _first = loopback_client(&mut f, port);
+    let late = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    let going = f.ret(42, [late, DATA + 0x100, 16, 0, 0, 0]);
+    assert_eq!(going, Errno(115).to_syscall_return());
+    let early = send(&mut f, late, 1000);
+    assert_eq!(early, Errno::EAGAIN.to_syscall_return());
+    f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    let now = f.host.now.load(Ordering::SeqCst) + 1_100_000_000;
+    f.host.now.store(now, Ordering::SeqCst);
+    let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+    deadlines.run(|| Some(now));
+    // Corked, the bytes stay with the sender, whose stream is the first SYN's.
+    set(&mut f, late, TCP_CORK, 1);
+    assert_eq!(send(&mut f, late, 1000), 1000);
+    assert_eq!(meter.used(), PAGE);
+}
+
 /// Bytes a closed socket had not sent go on, and count until they are read,
 /// but no stamp of them is made: nobody could read it.
 #[test]

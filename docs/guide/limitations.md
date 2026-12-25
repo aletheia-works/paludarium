@@ -2324,7 +2324,7 @@ still follow 7.0 and are moving to master
   `fspick` through a link of `/proc` into another mount namespace
   (`/proc/PID/cwd`) is `EINVAL`, where Linux gives a context of that mount's
   superblock; this is being implemented.
-  Four more differences of the calls that change mounts are being
+  More differences of the calls that change mounts are being
   implemented. From a working directory outside of the process's root, a path
   that goes on after a link of `/proc` to a file outside of it too (`fd/3/.`)
   is `ENOENT`, where Linux finds the file, and `UMOUNT_NOFOLLOW` with a slash

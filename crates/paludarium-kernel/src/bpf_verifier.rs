@@ -880,6 +880,7 @@ pub(crate) fn check_after(
         });
     }
     let mut wired = None;
+    let mut removed = false;
     let result = late()
         .or_else(|(errno, line)| refuse(errno, line))
         .and_then(|()| structure(insns, options, maps, &mut walk, &mut wired))
@@ -894,7 +895,11 @@ pub(crate) fn check_after(
             result
         })
         .and_then(|()| walk.max_stack_depth(wired.as_deref().unwrap_or(insns)))
-        .and_then(|()| rewrite::len(&walk.facts(wired.as_deref().unwrap_or(insns), options)));
+        .and_then(|()| {
+            // The functions no path came to go first.
+            removed = true;
+            rewrite::len(&walk.facts(wired.as_deref().unwrap_or(insns), options))
+        });
     match result {
         Ok(len) => Ok(Verified {
             processed: walk.taken.processed,
@@ -918,7 +923,11 @@ pub(crate) fn check_after(
             line,
             processed: Some(walk.taken.processed),
             max_stack_depth: walk.max_depth,
-            functions: walk.functions(),
+            functions: if removed {
+                walk.kept_functions()
+            } else {
+                walk.functions()
+            },
             report,
             wired,
         }),
@@ -4081,8 +4090,8 @@ impl Walk {
             .collect()
     }
 
-    /// The functions left of a program taken: one no path came to is
-    /// removed with its instructions.
+    /// The functions left once the stack is checked: one no path came to is
+    /// removed with its instructions, before the other rewrites.
     fn kept_functions(&self) -> Vec<Function> {
         std::iter::zip(self.functions(), &self.starts)
             .filter(|&(_, &start)| self.seen[start])
@@ -12153,6 +12162,22 @@ mod tests {
                 "insn 3 cannot be patched due to 16-bit range"
             )
         );
+        assert_eq!(r.functions.len(), 1);
+        // A function no path comes to is gone before the rewrites, one
+        // that is called is not.
+        let skipped = [mov(6, 0), i(0x15, 6, 0, 1, 0)];
+        for (before, functions) in [(&skipped[..], 1), (&[], 2)] {
+            let mut p = before.to_vec();
+            p.push(call_by(0));
+            p.insert(0, i(0xbf, 7, 1, 0, 0));
+            p.push(i(0xbf, 1, 7, 0, 0));
+            p.extend(&insns);
+            let at = p.len() - insns.len() - 2;
+            p[at].imm = insns.len() as i32 + 1;
+            p.extend([mov(0, 0), exit()]);
+            let r = verify(&p, Options::default()).expect_err("accepted");
+            assert_eq!((r.errno, r.functions.len()), (Errno::ENOMEM, functions));
+        }
         // A jump that still reaches.
         insns[2].off = i16::MAX - 3;
         assert_eq!(

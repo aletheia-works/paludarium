@@ -4243,9 +4243,9 @@ static int case_explained(void) {
 /* A program's verdict at every step of the log that does not differ from
    one load to the next: the trace, the reason and what explains it, the
    stack and each function's share. */
-static void referring(const char *name, const struct insn *insns, unsigned count) {
+static void referring(const char *name, const struct insn *insns, unsigned count, unsigned level) {
     struct prog_attr p = attr(insns, count);
-    p.log_level = 1 | 4;
+    p.log_level = level;
     memset(log_text, 0, sizeof log_text);
     long fd = bpf(PROG_LOAD, &p, sizeof p);
     say("%s: %ld", name, fd < 0 ? fd : 0);
@@ -4264,10 +4264,27 @@ static void referring(const char *name, const struct insn *insns, unsigned count
 #define REFERRING(name, ...)                                    \
     do {                                                        \
         static const struct insn insns[] = {__VA_ARGS__};       \
-        referring(name, insns, COUNT(insns));                   \
+        referring(name, insns, COUNT(insns), 1 | 4);            \
     } while (0)
 #define FN(off) I(0x85, 0, 1, 0, off)
 #define REF(dst, off) I(0x18, dst, 4, 0, off), I(0, 0, 0, 0, 0)
+
+/* A program refused as it is rewritten: a jump of 32767 no longer reaches
+   past a division that grows. Its function is called, or never come to,
+   which leaves it out of the statistics. */
+static void rewrite_refused(const char *name, struct insn known) {
+    static struct insn insns[32800];
+    const struct insn start[] = {MOV_REG(7, 1), MOV(6, 0), known, FN(32772), MOV_REG(1, 7),
+                                 LDX_W(2, 1, 0), MOV(0, 1), I(0x15, 2, 0, 32767, 0),
+                                 I(0x3f, 0, 2, 0, 0)};
+    unsigned n = COUNT(start);
+    memcpy(insns, start, sizeof start);
+    while (n < 8 + 32767) insns[n++] = (struct insn)MOV(0, 1);
+    insns[n++] = (struct insn)EXIT();
+    insns[n++] = (struct insn)MOV(0, 0);
+    insns[n++] = (struct insn)EXIT();
+    referring(name, insns, n, 4);
+}
 
 /* Every row here must differ on an older kernel: the case is `latest`. */
 static int case_references(void) {
@@ -4341,6 +4358,8 @@ static int case_references(void) {
     REFERRING("a function called that calls itself, never taken", FN(2), MOV(0, 0), EXIT(), MOV(6, 0), I(0x15, 6, 0, 1, 0), FN(-3), MOV(0, 0), EXIT());
     REFERRING("a function called that calls itself, after a jump known", FN(2), MOV(0, 0), EXIT(), MOV(6, 0), I(0x15, 6, 0, 1, 0), MOV(6, 1), FN(-4), MOV(0, 0), EXIT());
     REFERRING("a function that calls itself, never called", MOV(6, 0), I(0x15, 6, 0, 1, 0), FN(2), MOV(0, 0), EXIT(), FN(-1), MOV(0, 0), EXIT());
+    rewrite_refused("a rewrite refused, its function never come to", (struct insn)I(0x15, 6, 0, 1, 0));
+    rewrite_refused("a rewrite refused, its function called", (struct insn)I(0x15, 6, 0, 0, 0));
     return 0;
 }
 #undef FN

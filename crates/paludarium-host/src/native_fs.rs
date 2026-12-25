@@ -258,6 +258,31 @@ mod read_only {
         }
     }
 }
+/// Another handle of the file `file` holds, to write. It is opened by that
+/// handle, not by a name, which may be gone or another file's by now.
+#[cfg(windows)]
+fn another_to_write(file: &std::fs::File) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReOpenFile(
+            handle: *mut core::ffi::c_void,
+            access: u32,
+            share: u32,
+            flags: u32,
+        ) -> *mut core::ffi::c_void;
+    }
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const SHARE_ALL: u32 = 0x7;
+    // SAFETY: `file` owns a live handle for the call.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_WRITE, SHARE_ALL, 0) };
+    // `INVALID_HANDLE_VALUE`.
+    if handle.addr() == usize::MAX {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `ReOpenFile` gave this new handle, which nothing else owns.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
 fn path(b: &[u8]) -> Result<PathBuf, Errno> {
     if b.contains(&0) {
         return Err(Errno::EINVAL);
@@ -382,7 +407,7 @@ impl NativeFs {
         }
         // A Windows handle that appends may not empty its file: another does,
         // once this one is open.
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         let empties = {
             let appends = f & 1024 != 0 && f & 3 != 0;
             let empties = appends && f & 512 != 0 && f & 192 != 192;
@@ -431,19 +456,11 @@ impl NativeFs {
         if !existed {
             self.made_key(file_key(&file)?, p);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         if empties {
-            let mut o = OpenOptions::new();
-            o.write(true);
-            if f & 131072 != 0 {
-                o.follow(FollowSymlinks::No);
-            }
-            let other = self.root.open_with(&relative, &o).map_err(err)?.into_std();
-            // Another file has the name by now: it is that one's turn.
-            if file_key(&other)? != file_key(&file)? {
-                return self.open_file(p, f, m);
-            }
-            other.set_len(0).map_err(err)?;
+            another_to_write(&file)
+                .and_then(|other| other.set_len(0))
+                .map_err(err)?;
         }
         Ok(NativeFile::new(file, f))
     }
@@ -1899,6 +1916,22 @@ mod files_tests {
         }
     }
 
+    /// The handle that empties a file is of the file that was opened, though
+    /// it was renamed since and another has its name.
+    #[cfg(windows)]
+    #[test]
+    fn another_handle_to_write_is_of_the_same_file() {
+        let x = Fixture::new();
+        let root = x.base.join("root");
+        std::fs::write(root.join("f"), b"bytes").unwrap();
+        let mut o = std::fs::OpenOptions::new();
+        let file = o.append(true).open(root.join("f")).unwrap();
+        std::fs::rename(root.join("f"), root.join("moved")).unwrap();
+        std::fs::write(root.join("f"), b"other").unwrap();
+        another_to_write(&file).unwrap().set_len(0).unwrap();
+        assert_eq!(std::fs::read(root.join("moved")).unwrap(), b"");
+        assert_eq!(std::fs::read(root.join("f")).unwrap(), b"other");
+    }
     /// `O_TRUNC | O_APPEND` empties the file, new or not, and the writes
     /// then go to its end; `O_EXCL` empties none that is there. `O_APPEND`
     /// alone asks for no permission to write.

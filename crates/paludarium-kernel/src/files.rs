@@ -14843,7 +14843,18 @@ fn open_tmpfile(
         generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?.0
     } else {
         match c.files.fs().metadata(p, true) {
-            Ok(dir) => dir,
+            // `/proc` itself, unless another file system covers it, has the
+            // mode it was given.
+            Ok(dir) => match crate::proc_nodes::directory(c.files, b"/proc") {
+                Some(proc)
+                    if resolved(c.files, p).as_deref() == Some(b"/proc")
+                        && generated_mount_at(&c.files.namespaced(), &c.files.root(), b"/proc")
+                            .is_some() =>
+                {
+                    proc
+                }
+                _ => dir,
+            },
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, true, e)?;

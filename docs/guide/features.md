@@ -6424,6 +6424,12 @@ kernel.
   points in the root's directory: `rmdir` and `rename` of them are
   `EBUSY`, `unlink` `EISDIR` and the calls that make them `EEXIST`.
 
+- Slashes at the end of a path, or of the text of the symbolic link it ends
+  at, ask for a directory, however many there are: a file there is
+  `ENOTDIR` to every call that follows the link. To an `open` with
+  `O_CREAT` such a name is `EISDIR`, whatever is there or not, once the
+  directory it is in is found.
+
 - A path that goes on past a file of `/proc` or `/dev` that is not a
   directory, with a trailing slash or a name after it (`/proc/self/status/`,
   `/proc/mounts/x`, `/dev/null/`, `/dev/stdin/x`), is `ENOTDIR` for every

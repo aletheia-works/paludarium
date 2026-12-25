@@ -745,6 +745,67 @@ fn a_detached_proc_mount_has_its_names() {
     got.push(("msg", e.on(OPEN, "msg", [0, 0]).min(0), 0));
     assert!(got.iter().all(|row| row.1 == 0 && row.2 == 0), "{got:#?}");
 }
+/// `O_TMPFILE` asks the mode `/proc` has now, and then finds that no file is
+/// made there, whatever slashes there are after its name. On a tmpfs mounted
+/// there one is.
+#[test]
+fn an_unnamed_file_in_proc_asks_the_new_mode() {
+    const O_TMPFILE: u64 = 0o20200000;
+    const EOPNOTSUPP: i64 = -95;
+    let open = |e: &mut Env| {
+        ["/proc", "/proc/", "/proc//", "/tmp/link", "/tmp/link/"]
+            .map(|path| e.on(OPEN, path, [O_TMPFILE | 1, 0o600]))
+    };
+    let mut e = Env::new();
+    assert_eq!(e.two(SYMLINK, "/proc", "/tmp/link"), 0);
+    let root = e.t.state.credentials.clone();
+    let mut got = Vec::new();
+    for mode in [0o555, 0o777, 0o733, 0o755] {
+        if mode != 0o555 {
+            assert_eq!(e.on(CHMOD, "/proc", [mode, 0]), 0);
+        }
+        got.push((mode, "root", open(&mut e)));
+        become_user(&mut e, 1000);
+        got.push((mode, "user", open(&mut e)));
+        e.t.state.credentials = root.clone();
+    }
+    let (none, closed) = ([EOPNOTSUPP; 5], [EACCES; 5]);
+    let expected = [
+        (0o555, "root", none),
+        (0o555, "user", closed),
+        (0o777, "root", none),
+        (0o777, "user", none),
+        (0o733, "root", none),
+        (0o733, "user", none),
+        (0o755, "root", none),
+        (0o755, "user", closed),
+    ];
+    assert_eq!(got, expected);
+    // A new one mounted there has a mode of its own, and so has a tmpfs on
+    // that, which anyone may write.
+    let mut got = Vec::new();
+    for (kind, mode) in [("proc", 0o555), ("proc", 0o777), ("tmpfs", 0o1777)] {
+        if (kind, mode) == ("proc", 0o777) {
+            assert_eq!(e.on(CHMOD, "/proc", [mode, 0]), 0);
+        } else {
+            let (kind, at) = (e.put(4, kind), e.put(5, "/proc"));
+            assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        }
+        got.push((kind, mode, "root", open(&mut e).map(|fd| fd.min(0))));
+        become_user(&mut e, 1000);
+        got.push((kind, mode, "user", open(&mut e).map(|fd| fd.min(0))));
+        e.t.state.credentials = root.clone();
+    }
+    let expected = [
+        ("proc", 0o555, "root", none),
+        ("proc", 0o555, "user", closed),
+        ("proc", 0o777, "root", none),
+        ("proc", 0o777, "user", none),
+        ("tmpfs", 0o1777, "root", [0; 5]),
+        ("tmpfs", 0o1777, "user", [0; 5]),
+    ];
+    assert_eq!(got, expected);
+}
 /// An open with `O_CREAT` that ends in `.` at the root of a mounted proc
 /// file system finds a directory there.
 #[test]

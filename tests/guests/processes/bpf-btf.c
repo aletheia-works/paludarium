@@ -13,8 +13,16 @@
    nobody. The kernel's own BTFs have IDs too, so what is printed of an ID
    is only how it compares with others. Its BTF has no kind that only Linux
    master has, unlike the other three modes', so that an older kernel takes
-   it too. */
+   it too.
+
+   Master has changed since the 7.4 that these are compared with: a name may
+   have 4,096 bytes and not 512 (00b7fccc41c7), an address may have a
+   section's name (17fb63b1b3a3) and be of a value (5cd0f5e2c7de), and
+   structures and arrays are looked at before the rest (9867cc99fb19). What
+   the two answer in different ways is left out here, where NEWER is, and
+   bpf_btf/measured.txt has it. It can come back with a 7.5 to compare with. */
 #define _GNU_SOURCE
+#define NEWER(what) if (what) continue
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -183,6 +191,7 @@ static void more_types(void) {
             begin();
             type(flags & 64 ? SECTION : NONE, LOC_PARAM, n, 0, 4), word(flags & 63);
             for (unsigned k = 0; k < n; k++) word(k);
+            NEWER((flags & 68) == 68 || flags == 22);
             tell("a location's flags", (int)flags, (int)n, finish());
         }
     for (unsigned size = 1; size < 18; size++)
@@ -264,6 +273,7 @@ static int case_types(void) {
                 right(kind, target(kind));
                 if (through) type(S, TYPEDEF, 0, 0, id++);
                 right(from, id);
+                NEWER(kind == FUNC && through && from >= ARRAY && from <= UNION);
                 tell(through ? "to a typedef of" : "to", (int)kind, (int)from, finish());
             }
     }
@@ -332,16 +342,28 @@ static int case_types(void) {
     /* Rounds and long ways, through each two kinds in turn. */
     for (unsigned a = 0; a < COUNT(ways); a++)
         for (unsigned b = 0; b < COUNT(ways); b++) {
+            int newer = (ways[a] == TYPEDEF || ways[a] == CONST) && ways[b] >= ARRAY && ways[b] <= UNION;
             begin();
             type(WORD, INT, 0, 0, 4), word(0x01000020);
             right(ways[a], 3), right(ways[b], 2);
-            tell("round", ways[a], ways[b], finish());
+            if (!newer) tell("round", ways[a], ways[b], finish());
             for (unsigned deep = 31; deep < 35; deep++) {
+                NEWER(newer && deep > 32);
                 begin();
                 type(WORD, INT, 0, 0, 4), word(0x01000020);
                 for (unsigned k = 0; k < deep; k++) right(ways[k % 2 ? b : a], k + 1 < deep ? k + 3 : 1);
                 tell("a long way", ways[a] * 100 + ways[b], (int)deep, finish());
             }
+        }
+    /* Long ways that come back to their first type. */
+    static const uint8_t back[] = {PTR, CONST, TYPEDEF, STRUCT, VAR};
+    for (unsigned a = 0; a < COUNT(back); a++)
+        for (unsigned deep = 30; deep < 35; deep++) {
+            begin();
+            type(WORD, INT, 0, 0, 4), word(0x01000020);
+            right(back[a], 3);
+            for (unsigned k = 1; k < deep; k++) right(CONST, k + 1 < deep ? k + 3 : back[a] == VAR ? 3 : 2);
+            tell("a long way back", back[a], (int)deep, finish());
         }
     more_types();
     return 0;
@@ -402,9 +424,10 @@ static int case_header(void) {
     ((char *)made)[40] = 'x';
     tell("strings that do not begin", 0, 0, size);
     /* Long names: of a section, a struct and an int, and one the log cuts. */
-    static const unsigned long_kinds[] = {DATASEC, STRUCT, INT}, lengths[] = {511, 512, 513, 514, 2038, 2039, 2040, 3000};
+    static const unsigned long_kinds[] = {DATASEC, STRUCT, INT}, lengths[] = {511, 512, 513, 514, 2038, 2039, 2040, 3000, 4097};
     for (unsigned k = 0; k < COUNT(long_kinds); k++)
         for (unsigned n = 0; n < COUNT(lengths); n++) {
+            NEWER(long_kinds[k] != INT && lengths[n] > 512 && lengths[n] <= 4096);
             begin();
             type(1, long_kinds[k], 0, 0, 4);
             if (long_kinds[k] == INT) word(0x01000020);
@@ -479,12 +502,41 @@ static void random_type(uint32_t id, uint32_t last) {
 }
 
 static int case_random(void) {
+    /* Those with more than one thing wrong, of which master tells another
+       since it looks at structures first. */
+    static const short newer[] = {
+        16, 30, 40, 51, 61, 66, 72, 74, 94, 100, 124, 134, 148, 149, 151, 158, 159, 162, 183, 225, 237, 246,
+        258, 269, 270, 277, 285, 290, 312, 377, 379, 404, 412, 438, 461, 478, 482, 485, 489, 495, 507, 519, 532,
+        537, 561, 564, 567, 576, 581, 588, 613, 618, 622, 635, 636, 647, 652, 657, 670, 673, 676, 680, 691, 692,
+        712, 717, 722, 723, 729, 730, 735, 745, 793, 810, 812, 815, 818, 854, 859, 875, 880, 890, 896, 918, 985,
+        990, 994, 1015, 1018, 1032, 1035, 1044, 1066, 1093, 1094, 1096, 1110, 1144, 1195, 1230, 1246, 1248,
+        1264, 1284, 1286, 1295, 1301, 1308, 1310, 1319, 1340, 1345, 1360, 1363, 1371, 1380, 1400, 1437, 1442,
+        1446, 1454, 1490, 1496, 1498, 1523, 1533, 1542, 1543, 1546, 1551, 1573, 1597, 1611, 1636, 1666, 1683,
+        1720, 1734, 1758, 1778, 1791, 1801, 1826, 1838, 1840, 1862, 1876, 1891, 1902, 1903, 1930, 1939, 1943,
+        1944, 1978, 1987, 1993, 1994, 1996, 2004, 2006, 2017, 2018, 2020, 2023, 2024, 2031, 2033, 2034, 2035,
+        2073, 2095, 2104, 2129, 2158, 2162, 2164, 2176, 2207, 2216, 2223, 2244, 2256, 2265, 2273, 2277, 2296,
+        2297, 2298, 2308, 2313, 2353, 2360, 2380, 2400, 2411, 2474, 2483, 2491, 2492, 2518, 2562, 2565, 2566,
+        2577, 2595, 2598, 2599, 2613, 2615, 2657, 2673, 2686, 2690, 2703, 2718, 2743, 2744, 2756, 2759, 2790,
+        2829, 2843, 2853, 2884, 2889, 2893, 2900, 2922, 2960, 2970, 2983, 2994, 3029, 3033, 3039, 3053, 3100,
+        3118, 3164, 3165, 3169, 3172, 3190, 3207, 3210, 3221, 3222, 3224, 3229, 3230, 3244, 3256, 3273, 3275,
+        3281, 3282, 3299, 3308, 3315, 3335, 3356, 3380, 3391, 3449, 3450, 3480, 3481, 3490, 3497, 3499, 3505,
+        3510, 3520, 3527, 3560, 3570, 3571, 3577, 3597, 3598, 3618, 3631, 3634, 3648, 3663, 3668, 3669, 3701,
+        3704, 3715, 3719, 3730, 3748, 3793, 3806, 3808, 3825, 3828, 3844, 3857, 3880, 3881, 3886, 3888, 3896,
+        3908, 3916, 3918, 3933, 3948, 3961, 3978, 3980, 4001, 4006, 4011, 4018, 4047, 4065, 4067, 4079, 4088,
+        4094, 4121, 4125, 4152, 4169, 4173, 4210, 4223, 4294, 4299, 4302, 4306, 4324, 4326, 4333, 4337, 4339,
+        4356, 4365, 4395, 4405, 4407, 4408, 4410, 4423, 4431, 4448, 4475, 4501, 4507, 4508, 4537, 4543, 4544,
+        4556, 4565, 4579, 4584, 4594, 4598, 4623, 4635, 4644, 4654, 4661, 4669, 4682, 4700, 4769, 4771, 4791,
+        4806, 4841, 4846, 4856, 4860, 4866, 4894, 4909, 4927, 4942, 4970, 4988
+    };
+    unsigned next = 0;
     for (int n = 0; n < 5000; n++) {
         uint32_t last = 2 + any(8);
         begin();
         type(WORD, INT, 0, 0, 4), word(0x01000020);
         for (uint32_t id = 2; id <= last; id++) random_type(id, last);
-        tell("random", n, (int)last, finish());
+        unsigned size = finish();
+        if (next < COUNT(newer) && newer[next] == n) next++;
+        else tell("random", n, (int)last, size);
     }
     return 0;
 }

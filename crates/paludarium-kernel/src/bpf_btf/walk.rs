@@ -1,5 +1,6 @@
-//! The second pass over a BTF's types: what each refers to, in the order of
-//! their IDs, and through that as far as it matters to it.
+//! The second pass over a BTF's types: what each refers to, and through that
+//! as far as it matters to it; first the structures, unions and arrays in the
+//! order of their IDs, then all the others in that order.
 use super::check::{Checked, E2BIG, EEXIST, Int, MAX_DEPTH, Part, Report, State};
 use super::{Kind, Type};
 use paludarium_types::Errno;
@@ -43,6 +44,13 @@ fn is_alias(kind: Kind) -> bool {
 impl Checked<'_> {
     pub(super) fn together(&mut self, report: &mut Report<'_>) -> Result<(), Errno> {
         const EINVAL: Errno = Errno::EINVAL;
+        // From one of these a walk goes on until it ends at a pointer, so
+        // that it finds any that has itself in it.
+        for id in 1..self.at.len() as u32 {
+            if self.kind(id).is_some_and(is_structure) {
+                self.settle(id, report)?;
+            }
+        }
         for id in 1..self.at.len() as u32 {
             self.settle(id, report)?;
             let Some(t) = self.get(id) else { continue };
@@ -194,6 +202,14 @@ impl Checked<'_> {
             }
     }
 
+    /// The pointer that the settled alias `id` ends at, where that is still
+    /// to be entered: the walk of a structure settles an alias of a pointer
+    /// before the pointer.
+    fn open_end(&self, id: u32, through: Through) -> Option<u32> {
+        let end = *self.ends.get(id as usize)?;
+        self.is_open(end, through).then_some(end)
+    }
+
     /// The first argument of the prototype `id` that has a type and no name,
     /// from 1 on. Many functions may be of one long prototype, so it is
     /// looked for once.
@@ -218,11 +234,11 @@ impl Checked<'_> {
         let mut enter = self.is_open(root, through).then_some(root);
         loop {
             if let Some(id) = enter.take() {
-                let refused = if self.state[id as usize] == State::Entered {
-                    Some((EEXIST, "Loop detected".to_owned()))
-                } else if walk.len() == MAX_DEPTH {
+                let refused = if walk.len() == MAX_DEPTH {
                     let why = format!("Exceeded max resolving depth:{MAX_DEPTH}");
                     Some((E2BIG, why))
+                } else if self.state[id as usize] == State::Entered {
+                    Some((EEXIST, "Loop detected".to_owned()))
                 } else {
                     None
                 };
@@ -338,6 +354,9 @@ impl Checked<'_> {
                 if self.is_open(id, through) {
                     return Ok(Next::Enter(id));
                 }
+                if let Some(end) = self.open_end(id, through) {
+                    return Ok(Next::Enter(end));
+                }
                 if self.size(id).is_none() {
                     return self.refuse_type(t, report, EINVAL, bad_id);
                 }
@@ -394,6 +413,11 @@ impl Checked<'_> {
                 }
                 if self.is_open(id, through) {
                     return Ok(Next::Enter(id));
+                }
+                if t.kind == Kind::Ptr
+                    && let Some(end) = self.open_end(id, through)
+                {
+                    return Ok(Next::Enter(end));
                 }
                 Ok(Next::Settled(if t.kind == Kind::Ptr {
                     t.id

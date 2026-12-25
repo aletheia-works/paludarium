@@ -7159,7 +7159,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   中身は見ません。検査の順とログは master のものです。まずフラグと `btf_token_fd` より後ろのフィールド
   （`EINVAL`）、ログの置き場所（`EINVAL`）、トークン（ディスクリプタがなければ `EBADF`、あれば `EINVAL`。
   ここにトークンはありません）、`CAP_BPF`（`EPERM`）、16 MiB を超える大きさ（`E2BIG`）を確かめ、次に
-  ヘッダーとセクション、型を一つずつ、そして型が指すものを ID の順に確かめます。ポインターから構造体への
+  ヘッダーとセクション、型を一つずつ、そして型が指すものを ID の順に、ただし構造体、共用体、配列をほかの型より先に
+  確かめます。名前は 4,096 バイトまでで、場所の番地の型はセクションの名前を持てます。ポインターから構造体への
   道を通らずに自分へ戻る型は `EEXIST`（"Loop detected"）、まだ確かめていない型が 32 を超えて続く鎖と、
   1,048,574 を超える数の型は `E2BIG` です。ログのレベルがあれば、ログにはヘッダーとすべての型、断る理由が
   入ります。ディスクリプタは close-on-exec で、読み込み用に開かれますが、読むと `EINVAL` です。リンクは
@@ -7167,7 +7168,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   だけの中身と、全体の大きさ、ID、空の名前を返します。`BPF_BTF_GET_NEXT_ID` と `BPF_BTF_GET_FD_BY_ID` は
   `CAP_SYS_ADMIN` に、ID で BTF を見つけさせます。BTF から作られるものはケース
   bpf-btf-object が Linux と、確かめる内容は `latest` のケース bpf-btf-types、bpf-btf-header、
-  bpf-btf-random が master と比べます。BTF を使う側は
+  bpf-btf-random が Linux 7.4 と比べます。[そのあと master で変わった所](./limitations)は除きます。BTF を使う側は
   [実装中](./limitations)です。
 
 - `bpf` は、Linux の `kernel/bpf/syscall.c`、`arraymap.c`、`hashtab.c`、`bpf_lru_list.c`、

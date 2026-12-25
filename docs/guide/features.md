@@ -8545,7 +8545,9 @@ kernel.
   no descriptor, `EINVAL` for one, as there are no tokens here), `CAP_BPF`
   (`EPERM`) and a size above 16 MiB (`E2BIG`); then the header and its
   sections, every type by itself, and what the types refer to, in the order
-  of their IDs. A type that comes back to itself without a pointer to a
+  of their IDs, but structures, unions and arrays before all others. A name
+  has at most 4,096 bytes, and the type of a location's address may have
+  that of a section. A type that comes back to itself without a pointer to a
   structure on the way is `EEXIST` ("Loop detected"), a chain of more than 32
   types that are not yet looked at `E2BIG`, as are more than 1,048,574 types.
   With a log level the log has the header, every type and the reason. The
@@ -8556,7 +8558,8 @@ kernel.
   `BPF_BTF_GET_FD_BY_ID` find it by its ID, for `CAP_SYS_ADMIN`. The
   case bpf-btf-object compares what is made of a BTF with Linux, and the
   `latest` cases bpf-btf-types, bpf-btf-header and bpf-btf-random compare
-  the checks with master. What uses a BTF is
+  the checks with Linux 7.4, but for what master has
+  [changed since](./limitations). What uses a BTF is
   [being added](./limitations).
 
 - `bpf` has maps, as Linux's `kernel/bpf/syscall.c`, `arraymap.c`,

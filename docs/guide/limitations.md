@@ -1456,7 +1456,14 @@ still follow 7.0 and are moving to master
   BTFs start at 1 with the first one loaded, where Linux has its own and
   its modules' first. A log level that there is not is `EINVAL` before a
   token or a missing `CAP_BPF` is looked at, as in master; the test
-  machines' 7.0 looks at those first (`EBADF`, `EPERM`).
+  machines' 7.0 looks at those first (`EBADF`, `EPERM`). In
+  four ways the checks of a BTF are those of master after 7.4, as a build of
+  it of 2026-12-25 (Ubuntu's mainline build, 258de9dd01ca) answered them:
+  names of up to 4,096 bytes and not 512 (00b7fccc41c7), a section's name on
+  the type of an address (17fb63b1b3a3), an address that is read from
+  (5cd0f5e2c7de), and structures and arrays looked at before the other types
+  (9867cc99fb19). What 7.4 answers in another way is not compared with it;
+  the unit tests check it, until there is a 7.5 to compare with.
   A program's `BPF_OBJ_GET_INFO_BY_FD` is that of a kernel without a JIT,
   where the test machines compile programs: `jited_prog_len` is 0, every
   program is one function (one kernel symbol, function length and tag,

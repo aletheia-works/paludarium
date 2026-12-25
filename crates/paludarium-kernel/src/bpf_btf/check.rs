@@ -240,7 +240,11 @@ fn rules(kind: Kind) -> &'static [Rule] {
         ],
         Kind::DeclTag => &[(|all, t| all.is_text(t.name), "Invalid value"), NO_COUNT],
         Kind::LocParam => &[
-            NAMELESS,
+            // An address may be one in the section of this name.
+            (
+                |all, t| t.name == 0 || t.word(0) & ADDR != 0 && all.is_word(t.name),
+                "Invalid name",
+            ),
             (|_, t| matches!(t.size, 1..=16), "Unexpected size"),
             NO_FLAG,
         ],
@@ -256,6 +260,8 @@ type Fault = &'static str;
 pub(super) struct Checked<'a> {
     data: &'a [u8],
     strings: &'a [u8],
+    /// A bit for each byte of `strings` that no name has in it.
+    stops: Vec<u64>,
     /// Where each type is in `data`, `void`'s in front.
     pub(super) at: Vec<u32>,
     /// Which walk along references a type is part of ([`State`]).
@@ -279,9 +285,16 @@ pub(super) enum State {
 /// Checks `data` as `BPF_BTF_LOAD` does.
 pub(super) fn check(data: Vec<u8>, report: &mut Report<'_>) -> Result<super::Types, Errno> {
     let [section, strings] = sections(&data, report)?;
+    let strings = &data[strings];
+    let bits = |bytes: &[u8]| {
+        bytes.iter().rev().fold(0, |bits, &b| {
+            bits << 1 | u64::from(!matches!(b, 32..=126 | 160..))
+        })
+    };
     let mut types = Checked {
         data: &data,
-        strings: &data[strings],
+        strings,
+        stops: strings.chunks(64).map(bits).collect(),
         at: vec![0],
         state: Vec::new(),
         ends: Vec::new(),
@@ -322,11 +335,25 @@ impl<'a> Checked<'a> {
     }
 
     /// Whether the text at `offset` may be a name: not too long a one, of
-    /// characters that can be printed in Latin-1.
+    /// characters that can be printed in Latin-1. Many types may be of one
+    /// long name, so whole words of `stops` are looked at.
     pub(super) fn is_word(&self, offset: u32) -> bool {
-        self.is_text(offset)
-            && self.name(offset).len() <= 512
-            && (self.name(offset).iter()).all(|b| matches!(b, 32..=126 | 160..))
+        const LONGEST: usize = 4096;
+        let from = offset as usize;
+        let mut kept = !0 << (from % 64);
+        for (n, stops) in (from / 64..).zip(self.stops.iter().skip(from / 64)) {
+            if stops & kept != 0 {
+                let end = n * 64 + (stops & kept).trailing_zeros() as usize;
+                return offset != 0
+                    && self.strings[end] == 0
+                    && (1..=LONGEST).contains(&(end - from));
+            }
+            if n * 64 > from + LONGEST {
+                break;
+            }
+            kept = !0;
+        }
+        false
     }
 
     /// The first pass: every type by itself, one after the other.
@@ -506,12 +533,14 @@ fn variable_alone(t: &Type<'_>, variable: Part<'_>, end: &mut u32) -> Option<Str
     Some(why.to_owned())
 }
 
+/// The flag of a location's parameter that is an address.
+const ADDR: u32 = 4;
+
 /// Whether the flags of a location's parameter go together, and with as many
 /// values as it has.
 fn location(t: &Type<'_>) -> Result<(), Fault> {
     const SIGNED: u32 = 1;
     const CONST: u32 = 2;
-    const ADDR: u32 = 4;
     const REG: u32 = 8;
     const DEREF: u32 = 16;
     const OFFSET: u32 = 32;
@@ -526,7 +555,7 @@ fn location(t: &Type<'_>) -> Result<(), Fault> {
             return Err("Invalid vlen");
         }
         words..=words
-    } else if flags == REG {
+    } else if flags == REG || flags == ADDR | CONST | DEREF {
         1..=2
     } else if flags == REG | DEREF {
         1..=1
@@ -761,24 +790,28 @@ impl Checked<'_> {
                 Kind::Enum => {
                     text.write_all(self.name(a))?;
                     if t.flagged() {
-                        write!(text, " val={}", b as i32)
+                        writeln!(text, " val={}", b as i32)
                     } else {
-                        write!(text, " val={b}")
+                        writeln!(text, " val={b}")
                     }
                 }
                 Kind::Enum64 => {
                     let value = u64::from(c) << 32 | u64::from(b);
                     text.write_all(self.name(a))?;
                     if t.flagged() {
-                        write!(text, " val={}", value as i64)
+                        writeln!(text, " val={}", value as i64)
                     } else {
-                        write!(text, " val={value}")
+                        writeln!(text, " val={value}")
                     }
                 }
                 Kind::Datasec => write!(text, " type_id={a} offset={b} size={c}"),
                 _ => write!(text, " func={a} loc_proto={b} offset={c}"),
             }
         });
+        // A value's line is one piece, so that a long name cuts its end off.
+        if matches!(t.kind, Kind::Enum | Kind::Enum64) {
+            return;
+        }
         report.say(|text| match fault {
             Some(why) => writeln!(text, " {why}"),
             None => writeln!(text),

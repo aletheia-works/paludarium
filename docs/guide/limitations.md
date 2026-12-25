@@ -538,6 +538,11 @@ still follow 7.0 and are moving to master
   such a link followed by `/` gives the target of the link in `/proc`, where
   Linux gives `EINVAL`. `fchroot` of a removed directory's descriptor is
   `ENOENT`, where Linux makes it the root.
+- **An `fdinfo` file held open**: it goes on showing what it did when it was
+  opened. Linux makes its text at each read: with the position and the flags
+  the descriptor has then, those of another file once the number is another's,
+  and `ENOENT` once the number is closed or the process has ended. This is
+  being implemented.
 - **The program of a removed file, in part**: being implemented is what
   `/proc/<pid>/exe` leads to once the program's file has no name, or its
   mount is detached: `stat` and `open` of the link are `ENOENT`, where Linux

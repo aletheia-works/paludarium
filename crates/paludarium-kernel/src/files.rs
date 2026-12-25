@@ -15314,8 +15314,9 @@ fn reopen_descriptor(
     enter_own(&d);
     let left = left_behind(c, &d);
     // These ask for their task before their mode, as `may_open` finds it
-    // (`proc_fdinfo_permission`, `proc_tid_comm_permission`).
-    if flags & O_PATH == 0
+    // (`proc_fdinfo_permission`, `proc_tid_comm_permission`), though they
+    // are no directory first.
+    if flags & (O_PATH | 0o200000) == 0
         && let Some(held) = &left
         && match held.entry {
             crate::proc::TaskEntry::DescriptorInfo(_) => true,

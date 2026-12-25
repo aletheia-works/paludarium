@@ -413,6 +413,36 @@ fn an_ended_processs_file_opened_again_answers_by_its_kind() {
         assert_eq!(e.call(1, [again, one, 1, 0, 0]), write, "{name}");
     }
 }
+/// A file with a read of its own looks for its task for a read of no bytes
+/// too; `children` of no task has none, whenever it was opened.
+#[test]
+fn a_read_of_no_bytes_asks_for_the_ended_process_by_the_kind_of_file() {
+    let mut e = Env::new();
+    let rows = [
+        ("self/cmdline", -3, -3),
+        ("self/oom_adj", -3, -3),
+        ("self/oom_score_adj", -3, -3),
+        ("self/coredump_filter", -3, -3),
+        ("self/loginuid", -3, -3),
+        ("self/sessionid", -3, -3),
+        ("self/status", 0, -3),
+        ("thread-self/children", 0, 0),
+    ];
+    let (_, held) = opened_by_the_ended(&mut e, |other| {
+        rows.map(|(name, ..)| {
+            let fd = open(other, &format!("/proc/{name}"), 0);
+            assert_eq!(other.call(0, [fd, OUT, 0, 0, 0]), 0, "{name}");
+            fd
+        })
+    });
+    for ((name, none, one), fd) in rows.into_iter().zip(held) {
+        let again = open(&mut e, &format!("/proc/self/fd/{fd}"), 0);
+        for fd in [fd, again] {
+            assert_eq!(e.call(0, [fd, OUT, 0, 0, 0]), none, "{name}");
+            assert_eq!(e.call(0, [fd, OUT, 1, 0, 0]), one, "{name}");
+        }
+    }
+}
 /// These ask for their task before their mode, whoever opens them.
 #[test]
 fn an_ended_tasks_fdinfo_and_threads_comm_do_not_open() {
@@ -427,6 +457,8 @@ fn an_ended_tasks_fdinfo_and_threads_comm_do_not_open() {
             for flags in [0, 1] {
                 assert_eq!(e.on(OPEN, &by, [flags, 0]), -3, "{user} {flags}");
             }
+            // They are no directory first.
+            assert_eq!(e.on(OPEN, &by, [0o200000, 0]), -20, "{user}");
             open(&mut e, &by, PATH_ONLY);
         }
     }

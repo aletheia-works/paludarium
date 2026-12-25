@@ -62,10 +62,8 @@ impl<F: Fn() -> Vec<u8> + Send + Sync> Records for Lines<F> {
 /// The write operation of a file of a process's `/proc` directory that has
 /// one, as a `proc_write` handler: given the bytes and the file position,
 /// the count it took and the position it leaves (Linux's `*ppos`).
-pub(crate) type Writer = Box<dyn Fn(&[u8], u64) -> Result<(usize, u64), Errno> + Send + Sync>;
-/// How many of the bytes of a write, of that count at that position, its
-/// operation reads, or the error it gives before it reads any.
-pub(crate) type Reads = Box<dyn Fn(usize, u64) -> Result<usize, Errno> + Send + Sync>;
+pub(crate) type Writer = Box<Write>;
+type Write = dyn Fn(&[u8], u64) -> Result<(usize, u64), Errno> + Send + Sync;
 
 /// Opens a file again, for an opener of that user namespace with those flags.
 pub(crate) type Again = Box<dyn Fn(crate::users::UserNs, u32) -> SeqFile + Send + Sync>;
@@ -124,15 +122,17 @@ struct State {
 pub(crate) struct SeqFile {
     /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
-    records: Box<dyn Records>,
+    records: Arc<dyn Records>,
     /// The access mode it was opened with (`O_RDONLY`, `O_WRONLY` or
     /// `O_RDWR`), which `F_GETFL` shows and a read or write checks.
     access: u32,
     writable: bool,
     /// Its write operation, if it has one ([`Self::writing`]).
-    writer: Option<Writer>,
-    /// How much of a write its operation reads ([`Self::reading`]).
-    reads: Reads,
+    writer: Option<Arc<Write>>,
+    /// How many of the bytes of a write, of that count at that position, its
+    /// operation reads, or the error it gives before it reads any
+    /// ([`Self::reading`]).
+    reads: Arc<dyn Fn(usize, u64) -> Result<usize, Errno> + Send + Sync>,
     /// What a write on a descriptor open for writing gives.
     unwritable: Errno,
     /// Whether Linux makes it with `seq_open`, which clears `FMODE_PWRITE`
@@ -161,6 +161,9 @@ pub(crate) struct SeqFile {
 }
 impl SeqFile {
     pub(crate) fn open(records: Box<dyn Records>, flags: u32) -> Self {
+        Self::of(Arc::from(records), flags)
+    }
+    fn of(records: Arc<dyn Records>, flags: u32) -> Self {
         let path_only = flags & crate::files::O_PATH != 0;
         Self {
             position_lock: Mutex::default(),
@@ -174,7 +177,7 @@ impl SeqFile {
             },
             writable: !path_only && paludarium_host::fs::lets_write(flags),
             writer: None,
-            reads: Box::new(|count, _| Ok(count)),
+            reads: Arc::new(|count, _| Ok(count)),
             unwritable: Errno::EIO,
             seq_opened: true,
             largest: PROC_LARGEST,
@@ -249,7 +252,7 @@ impl SeqFile {
     /// `uid_map`, `gid_map` and `setgroups` have one.
     pub(crate) fn writing(self, writer: Writer) -> Self {
         Self {
-            writer: Some(writer),
+            writer: Some(Arc::from(writer)),
             ..self
         }
     }
@@ -259,7 +262,7 @@ impl SeqFile {
         reads: impl Fn(usize, u64) -> Result<usize, Errno> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            reads: Box::new(reads),
+            reads: Arc::new(reads),
             ..self
         }
     }
@@ -404,6 +407,22 @@ pub(crate) fn opened_again(
     let again = file.as_any()?.downcast_ref::<SeqFile>()?.again.as_ref()?;
     Some(again(user, flags))
 }
+/// The open file `file` of a process's directory opened again with `flags`:
+/// of the same inode, with the operations it has, which answer for the task
+/// it was opened of, gone or not.
+pub(crate) fn of_the_same_task(file: &dyn std::any::Any, flags: u32) -> Option<SeqFile> {
+    let held = file.downcast_ref::<SeqFile>()?;
+    Some(SeqFile {
+        writer: held.writer.clone(),
+        reads: Arc::clone(&held.reads),
+        unwritable: held.unwritable,
+        seq_opened: held.seq_opened,
+        largest: held.largest,
+        stat: held.stat,
+        owner: held.owner.clone(),
+        ..SeqFile::of(Arc::clone(&held.records), flags)
+    })
+}
 /// Whether `file` keeps a new mode and owner itself ([`SeqFile::keeping`]).
 pub(crate) fn keeps(file: &dyn FileHandle) -> bool {
     file.as_any()
@@ -529,6 +548,11 @@ impl FileHandle for SeqFile {
     }
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
         if buf.is_empty() {
+            // A task's file with a read operation of its own asks for the
+            // task first.
+            if !self.seq_opened && self.owner.is_some() {
+                self.records.record(0)?;
+            }
             return Ok(0);
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

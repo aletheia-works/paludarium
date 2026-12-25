@@ -3427,6 +3427,10 @@ impl ClearRefsFile {
             owner,
         }
     }
+    /// The same inode opened again with `flags`.
+    pub(crate) fn again(&self, flags: u32) -> Self {
+        Self::open(Arc::clone(&self.memory), flags, Arc::clone(&self.owner))
+    }
 }
 /// The kernel's `isspace`, which takes the Latin-1 no-break space too.
 fn kernel_space(b: u8) -> bool {

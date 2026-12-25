@@ -100,68 +100,21 @@ pub(super) fn reopened(
             Ok(std::sync::Arc::new(file))
         }
         _ => {
-            // Of the same inode, which a lookup may unlink.
-            let owner = file.as_any().and_then(crate::proc::task_inode);
-            let owner = owner.cloned().unwrap_or_default();
-            if entry == TaskEntry::ClearRefs {
-                let gone = std::sync::Arc::new(|| Err(ESRCH));
-                let file = crate::proc::ClearRefsFile::open(gone, flags, owner);
+            let held = file.as_any();
+            if let Some(file) = held.and_then(|held| crate::seq::of_the_same_task(held, flags)) {
                 return Ok(std::sync::Arc::new(file));
             }
-            let read = match entry {
-                TaskEntry::Children => Ok(Vec::new()),
-                _ => Err(ESRCH),
-            };
-            let text: crate::proc::Text = std::sync::Arc::new(move || read.clone());
+            if let Some(file) = held.and_then(|v| v.downcast_ref::<crate::proc::ClearRefsFile>()) {
+                return Ok(std::sync::Arc::new(file.again(flags)));
+            }
+            // One that keeps no more of it than its inode.
+            let owner = held.and_then(crate::proc::task_inode);
+            let owner = owner.cloned().unwrap_or_default();
+            let text: crate::proc::Text = std::sync::Arc::new(|| Err(ESRCH));
             let file = crate::proc::single_file(text, flags, stat, owner);
-            let file = if written(entry) {
-                file.writing(Box::new(move |bytes, position| {
-                    Err(write_refused(entry, bytes, position))
-                }))
-            } else {
-                file
-            };
             Ok(std::sync::Arc::new(file))
         }
     }
-}
-/// Whether a file of a task's directory has a write operation, of those
-/// [`reopened`] opens.
-fn written(entry: TaskEntry) -> bool {
-    matches!(
-        entry,
-        TaskEntry::Comm
-            | TaskEntry::Oom(crate::proc::OomFile::Adj | crate::proc::OomFile::ScoreAdj)
-            | TaskEntry::CoredumpFilter
-            | TaskEntry::LoginUid
-            | TaskEntry::TimerSlack
-            | TaskEntry::Autogroup
-            | TaskEntry::Sched
-            | TaskEntry::TimensOffsets
-    )
-}
-/// Why a write of `bytes` to such a file is refused once its task is gone:
-/// what it was given is read before the task is looked for (`ESRCH`), but
-/// for `loginuid`, which only the task itself writes (`EPERM`).
-fn write_refused(entry: TaskEntry, bytes: &[u8], position: u64) -> Errno {
-    use crate::kstrto::{int, strstrip, uint, ull};
-    const NUMBER: usize = 12;
-    let number = || int(strstrip(&bytes[..bytes.len().min(NUMBER)]), 0);
-    let within = |value: Result<i32, Errno>, range: std::ops::RangeInclusive<i32>| {
-        value.and_then(|value| range.contains(&value).then_some(()).ok_or(Errno::EINVAL))
-    };
-    let taken = match entry {
-        TaskEntry::LoginUid => return Errno::EPERM,
-        TaskEntry::Oom(crate::proc::OomFile::Adj) => within(number(), -17..=15),
-        TaskEntry::Oom(_) => within(number(), -1000..=1000),
-        TaskEntry::Autogroup => number().map(drop),
-        TaskEntry::CoredumpFilter => uint(bytes, 0).map(drop),
-        TaskEntry::TimerSlack => ull(bytes, 10).map(drop),
-        TaskEntry::TimensOffsets if position != 0 || bytes.len() >= 4096 => Err(Errno::EINVAL),
-        TaskEntry::TimensOffsets => parse_timens_offsets(bytes).map(drop),
-        _ => Ok(()),
-    };
-    taken.err().unwrap_or(Errno(3)) // ESRCH
 }
 /// What the `/proc` the call came through hides of `task` from the reader
 /// (`hidepid`, `proc_pid_lookup` and `proc_pid_permission`): with
@@ -1833,7 +1786,10 @@ pub(super) fn children(
     // Numbered as the proc file system it was opened through numbers them.
     let seen = crate::proc_mounts::current();
     let text: crate::proc::Text = std::sync::Arc::new(move || {
-        let now = AtRead::find(&weak, which)?;
+        // A task that is gone has none.
+        let Ok(now) = AtRead::find(&weak, which) else {
+            return Ok(Vec::new());
+        };
         let (pid, tid, _) = which;
         let mut text = String::new();
         for child in now.processes.children_of_thread(pid, tid) {

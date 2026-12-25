@@ -80,6 +80,7 @@ struct insn { uint8_t code, regs; int16_t off; int32_t imm; };
 #define TEN "          "
 #define FAR TEN TEN TEN TEN TEN TEN TEN TEN TEN TEN
 #define LONG_FILE "dir/" FIFTY FIFTY ".c"
+#define VERY 3000
 static char strings[8192] = "\0int\0main_prog\0sub\0other\0s\0a\0one\0" FILE_C "\0b.c\0dir/\0" FIRST "\0" SECOND "\0" TABBED "\0}\0" MIXED "\0" CONTROL
                              "\0" NEWLINE "\0" TRAILING "\0" SPACES "\0" BYTES "\0" LONG "\0" LONG_WORDS "\0" LONG_FILE "\0" EIGHTY_FOUR "\0" FAR "x\0" FILE_C "\0last";
 static unsigned strings_len;
@@ -96,7 +97,7 @@ static uint32_t type(uint32_t name, unsigned kind, unsigned count, uint32_t size
 }
 enum { INT_KIND = 1, PTR, ARRAY, STRUCT, UNION, ENUM, FWD, TYPEDEF, VOLATILE, CONST, RESTRICT, FUNC_KIND, FUNC_PROTO };
 static uint32_t INT, PROTO, MAIN, SUB, OTHER, NOTHING, S, PTR_S, GIVES_S, GIVES_PTR, GLOBAL, GLOBAL_MAIN, TAKES_INT, GIVES_LONG, SUB_TWO,
-    GIVES_TYPEDEF, GIVES_ENUM, LONG_NAMED;
+    GIVES_TYPEDEF, GIVES_ENUM, LONG_NAMED, VERY_LONG;
 static int make_btf(void) {
     static uint8_t made[16384];
     /* The last string's end, and one more to know it by. */
@@ -131,6 +132,10 @@ static int make_btf(void) {
     memset(strings + strings_len, 'n', 511);
     LONG_NAMED = type(strings_len, FUNC_KIND, 0, PROTO);
     strings_len += 512;
+    /* Its ends are the long texts and names of files, after a directory. */
+    memcpy(strings + strings_len, "dir/", 4), VERY_LONG = strings_len + 4;
+    for (unsigned k = 0; k < VERY; k++) strings[VERY_LONG + k] = DIGITS[(VERY - k) % 10];
+    strings_len = VERY_LONG + VERY + 1;
     const uint32_t header[6] = {0x0001eb9f, 24, 0, words * 4, words * 4, strings_len};
     memcpy(made, header, sizeof header);
     memcpy(made + 24, types, words * 4);
@@ -596,6 +601,24 @@ static void bad(void) {
     CODE(CALL(7), JEQ(0, 0, 1), MOV(6, 1), MOV_REG(0, 6), EXIT()), FUNC({0, MAIN}), LINES(0, 1, 2, 3, 4);
 }
 #define BAD(name, ...) do { base(), bad(); __VA_ARGS__; row(name); } while (0)
+/* The same with a text or a name of a file of `n` bytes for the line of the
+   instruction that is refused: how long the log is and, of what it says,
+   the lines that are long, by their length and both ends. */
+static void long_one(unsigned n, unsigned field, unsigned lines_too) {
+    /* Without the time it took, whose digits would count. */
+    base(), bad(), level = 1;
+    for (unsigned k = lines_too ? 0 : 3; k < (lines_too ? 5u : 4u); k++) line[4 * k + field] = VERY_LONG + VERY - n;
+    int fd = load();
+    say("== %s of %u%s: %d, %u bytes", field == 1 ? "a file" : "a text", n, lines_too ? " everywhere" : "", fd < 0 ? fd : 0, attr[35]);
+    if (fd >= 0) close(fd);
+    for (char *l = log_text; *l;) {
+        char *end = strchr(l, '\n');
+        size_t size = end ? (size_t)(end - l) : strlen(l);
+        if (size > 90) say("  %zu%s: %.12s ... %.*s", size, end ? "" : ", no end", l, 30, l + size - 30);
+        if (n % 1000 == 0 && size <= 90) say("  |%.*s", (int)size, l);
+        l += size + (end != 0);
+    }
+}
 /* The line of the instruction that is refused. */
 #define AT_FAULT(file, text, number, column) (lines = 3, put_line(3, file, text, number, column), lines = 5)
 static int case_sources(void) {
@@ -743,6 +766,10 @@ static int case_sources(void) {
     BAD("one line, other columns", for (unsigned n = 0; n < 5; n++) line[4 * n + 2] = str("}"), line[4 * n + 3] = 1 << 10 | n);
     BAD("one line, two files", for (unsigned n = 0; n < 5; n++) line[4 * n + 1] = str(n % 2 ? "b.c" : FILE_C), line[4 * n + 2] = str("}"), line[4 * n + 3] = 1 << 10 | 1);
     BAD("one line, two texts", for (unsigned n = 0; n < 5; n++) line[4 * n + 2] = str(n % 2 ? "}" : FIRST), line[4 * n + 3] = 1 << 10 | 1);
+    /* Longer than what the log is written with at a time. */
+    static const unsigned sizes[] = {500, 900, 1000, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023, 1024, 1025, 1026, 1500, 2000, 2047, 2048, 3000};
+    for (unsigned k = 0; k < COUNT(sizes); k++)
+        for (unsigned f = 1; f <= 2; f++) long_one(sizes[k], f, 0), long_one(sizes[k], f, 1);
     BAD("one line, its text at two places", for (unsigned n = 0; n < 5; n++) line[4 * n + 2] = str(SECOND) + n % 2, line[4 * n + 3] = 1 << 10 | 1);
     return 0;
 }

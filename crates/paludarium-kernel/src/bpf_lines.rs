@@ -66,6 +66,9 @@ const WIDTH: usize = 90;
 /// The marker before a number, and the bar after it.
 const MARGINS: usize = 9;
 const CUT: &str = "...";
+/// The most bytes of a piece of the log, what is past them left out, the
+/// newline too. Only the names and texts of lines get there.
+const PIECE: usize = 2047;
 /// Where the tabs stop.
 const TAB: usize = 8;
 
@@ -75,6 +78,14 @@ fn is_blank(byte: u8) -> bool {
 
 fn characters(bytes: &[u8]) -> String {
     bytes.iter().map(|&byte| char::from(byte)).collect()
+}
+
+/// `text`, as long as a piece of the log may be.
+fn piece(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(PIECE) {
+        text.truncate(end);
+    }
+    text
 }
 
 /// `text` with spaces for its tabs.
@@ -128,9 +139,9 @@ impl Lines {
     pub(crate) fn traced(&self, line: Line) -> String {
         let text = self.string(line.text);
         let start = text.iter().position(|&byte| !is_blank(byte));
-        let text = characters(&text[start.unwrap_or(text.len())..]);
+        let text = piece(characters(&text[start.unwrap_or(text.len())..]));
         let (file, number) = (self.base_name(line), line.number());
-        format!("; {text} @ {file}:{number}\n")
+        format!("; {text}{}", piece(format!(" @ {file}:{number}\n")))
     }
 }
 
@@ -179,12 +190,12 @@ impl Source {
         };
         let f = self.function(at);
         let name = self.declared.get(f).map(|f| format!("{} @ ", f.name));
-        let mut out = format!(
+        let mut out = piece(format!(
             "  {}{file}:{}:{}\n",
             name.unwrap_or_default(),
             line.number(),
             line.column()
-        );
+        ));
         let text = lines.string(line.text);
         if text.is_empty() {
             return out + &mark(None);

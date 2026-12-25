@@ -1452,8 +1452,8 @@ still follow 7.0 and are moving to master
   event shown how many older ones it left out ("older causal-history
   events not retained"), as is done here; of a register not readable that
   no event kept tells of, it says that it may never have been initialized
-  or may have been invalidated. The `latest` cases bpf-prog-long-paths and
-  bpf-prog-long-paths-before check it. Other refusals (of a direct access
+  or may have been invalidated. The `latest` cases bpf-prog-long-paths,
+  bpf-prog-long-paths-before and bpf-prog-long-paths-branches check it. Other refusals (of a direct access
   to the stack or the context,
   an access not aligned, a map the program may not read or write, an
   instruction's fields) have the line alone, as on master; but memory

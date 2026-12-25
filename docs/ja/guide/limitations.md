@@ -1145,7 +1145,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   master は経路の出来事を、すべてのレジスタを合わせて新しいほうから 441505 まで残し、示す最後の出来事の
   あとに、省いた古いものの数を書きます（"older causal-history events not retained"）。ここでも同じです。
   読めないレジスタについて、残した出来事のどれからもわからないときは、一度も初期化されていないか無効にされたかの
-  どちらかだと書きます。`latest` のケース bpf-prog-long-paths と bpf-prog-long-paths-before で確かめます。ほかの拒否
+  どちらかだと書きます。`latest` のケース bpf-prog-long-paths、bpf-prog-long-paths-before、bpf-prog-long-paths-branches で確かめます。ほかの拒否
   （スタックや context への直接のアクセス、揃っていないアクセス、読み書きを禁じた map、命令のフィールドの
   誤り）には、master と同じく理由の行だけを書きます。ただし、サイズと組でヘルパーに渡すメモリは、読み取り専用の map の
   値でも、何が誤りかによらず組として説明します。参照のように、ここでまだ検証できないものの説明は、

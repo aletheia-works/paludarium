@@ -2947,9 +2947,11 @@ impl Walk {
                         state.history = history;
                     }
                     if state.frame() > frame {
-                        state
-                            .history
-                            .called(at, &before, Forgotten(forgotten[next]));
+                        // Nothing but an explanation asks for it.
+                        if options.explain {
+                            let unread = Forgotten(forgotten[next]);
+                            state.history.called(at, &before, unread);
+                        }
                     } else if state.frame() < frame {
                         state.history.push(at, Event::Returned(state.regs[0]));
                     }

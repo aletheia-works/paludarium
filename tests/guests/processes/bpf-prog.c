@@ -163,8 +163,9 @@
    as callbacks are, in programs with no BTF, which master refuses where a
    path comes to one, and how its checks before and after the walk follow
    them. Master words them otherwise than 7.0, and explains them.
-   bpf-prog-long-paths, bpf-prog-long-paths-before: explanations of paths
-   with more events than master keeps, of which 7.0 has none.
+   bpf-prog-long-paths, bpf-prog-long-paths-before,
+   bpf-prog-long-paths-branches: explanations of paths with more events than
+   master keeps, of which 7.0 has none.
    bpf-prog-statistics: the log's statistics (BPF_LOG_STATS) of programs
    with functions, taken and refused: the most stack a chain of calls
    takes, and master's line for each function, of what it processed
@@ -4407,6 +4408,25 @@ static int case_long_paths_before(void) {
               CALL(7), I(0x85, 0, 1, 0, 1), EXIT(), MOV_REG(2, 3));
     return 0;
 }
+/* A branch after a change that is not kept, or that is. Three of the long
+   ones, as the kernel takes seconds for each. */
+static int case_long_paths_branches(void) {
+#define UNKNOWN_BRANCH CALL(7), JEQ(0, 5, 1), MOV(7, 0)
+#define CHANGED_BEFORE(name, adds)                                                               \
+    LONG_PATH("a register changed before " name ", a branch", adds, MOV(6, 0), UNKNOWN_BRANCH,   \
+              LDX_W(0, 6, 0));                                                                   \
+    LONG_PATH("a register changed before " name ", a branch and a change", adds, MOV(6, 0),      \
+              UNKNOWN_BRANCH, ADD(6, 1), LDX_W(0, 6, 0));                                        \
+    LONG_PATH("a register changed before " name ", a change between branches", adds, MOV(6, 0),  \
+              UNKNOWN_BRANCH, ADD(6, 1), UNKNOWN_BRANCH, LDX_W(0, 6, 0))
+    CHANGED_BEFORE("9 events", 9);
+    LONG_PATH("a register changed before 9 events, a branch and another value", 9, MOV(6, 0),
+              UNKNOWN_BRANCH, MOV(6, 1), LDX_W(0, 6, 0));
+    CHANGED_BEFORE("441515 events", 441515);
+#undef CHANGED_BEFORE
+#undef UNKNOWN_BRANCH
+    return 0;
+}
 #undef LONG_PATH
 #undef SET_AND_TAKEN
 
@@ -7739,6 +7759,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-limit")) return case_limit();
     if (!strcmp(mode, "bpf-prog-long-paths")) return case_long_paths();
     if (!strcmp(mode, "bpf-prog-long-paths-before")) return case_long_paths_before();
+    if (!strcmp(mode, "bpf-prog-long-paths-branches")) return case_long_paths_branches();
     if (!strcmp(mode, "bpf-prog-references")) return case_references();
     if (!strcmp(mode, "bpf-prog-far")) return case_far();
     if (!strcmp(mode, "bpf-prog-known-jumps")) return case_known_jumps();

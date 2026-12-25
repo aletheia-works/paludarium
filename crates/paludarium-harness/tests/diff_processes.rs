@@ -756,6 +756,8 @@ mod linux {
         bpf_prog_long_paths => ("bpf-prog-long-paths", "bpf-prog", root, latest),
         // The same.
         bpf_prog_long_paths_before => ("bpf-prog-long-paths-before", "bpf-prog", root, latest),
+        // The same.
+        bpf_prog_long_paths_branches => ("bpf-prog-long-paths-branches", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_map_hash => ("bpf-prog-map-hash", "bpf-prog", root),
         // Its maps need CAP_BPF.

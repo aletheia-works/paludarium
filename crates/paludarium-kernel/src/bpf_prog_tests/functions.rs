@@ -26,10 +26,17 @@ const OTHER_FILE: u32 = 31;
 const FIRST: u32 = 35;
 const SECOND: u32 = 44;
 const THIRD: u32 = 57;
+/// After them a text of so many bytes, whose ends are texts too.
+const LONG: u32 = 3000;
+
+fn string_table() -> Vec<u8> {
+    let long = std::iter::repeat_n(b'n', LONG as usize);
+    STRINGS.iter().copied().chain(long).chain([0]).collect()
+}
 
 /// `int main_prog(void)`, a static `int sub(void)` and a global one.
 fn btf() -> Vec<u8> {
-    let strings = STRINGS;
+    let strings = string_table();
     let types = [
         &[1, 1 << 24, 4, 0x0100_0020][..],
         &[0, 13 << 24, 1],
@@ -42,7 +49,7 @@ fn btf() -> Vec<u8> {
     let header = [0x0001_eb9f, 24, 0, len, len, strings.len() as u32];
     let words = header.into_iter().chain(types);
     let mut bytes: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
-    bytes.extend_from_slice(strings);
+    bytes.extend_from_slice(&strings);
     bytes
 }
 
@@ -137,10 +144,10 @@ impl Loader {
             e.put(load.at, &records);
         }
         e.put(INSNS, &load.insns.concat());
-        e.put(LOG, &[0; 4096]);
+        e.put(LOG, &[0; 8192]);
         e.put(ATTR, &attr);
         let r = e.call(BPF, [PROG_LOAD, ATTR, 168, 0, 0, 0]);
-        let log = e.get(LOG, 4096);
+        let log = e.get(LOG, 8192);
         let end = log.iter().position(|&b| b == 0).unwrap();
         // A character for each byte.
         let log: String = log[..end].iter().map(|&b| char::from(b)).collect();
@@ -433,7 +440,7 @@ fn a_line_is_checked_in_master_s_order() {
     refused(&|p| p.lines[2][0] = 1, 22, &place(2, 1, 1));
     // The place comes before the strings, and these before the function.
     let strings = |n| format!("Invalid line_info[{n}].line_off or .file_name_off\n");
-    let end = STRINGS.len() as u32;
+    let end = string_table().len() as u32;
     refused(
         &|p| (p.lines[1][0], p.lines[1][1]) = (0, end),
         22,
@@ -501,6 +508,46 @@ fn the_log_has_the_lines_of_the_source() {
     let (_, log) = l.load(&load);
     assert!(log.contains(bare), "{log}");
     assert!(log.contains("\n; return\t1; @ :9\n"), "{log}");
+}
+
+#[test]
+fn a_piece_of_the_log_is_cut_with_its_newline() {
+    let mut l = Loader::new();
+    let mut load = l.good();
+    load.count = 1;
+    load.insns = vec![call(7), mov_reg(6, 5), exit()];
+    let end = string_table().len() as u32 - 1;
+    let mut log = |file: u32, text: u32| {
+        load.lines = vec![[0, file, text, 1 << 10 | 1]];
+        l.load(&load)
+    };
+    let n = |count: usize| "n".repeat(count);
+    let after = "0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n1: (bf) r6 = r5\n";
+    // The text is a piece of its own, and the place after it another.
+    for (size, kept) in [(2046, 2046), (2047, 2047), (2048, 2047), (LONG, 2047)] {
+        let (r, log) = log(FILE, end - size);
+        assert_eq!(r, -13);
+        let said = format!("\n; {} @ file.c:1\n{after}", n(kept));
+        assert!(log.contains(&said), "{size}: {log}");
+    }
+    // What is said of the place in the trace, and in the explanation.
+    for (size, traced, place) in [
+        (
+            2028,
+            format!("{}:1\n", n(2028)),
+            format!("{}:1:1\n", n(2028)),
+        ),
+        (2029, format!("{}:1\n", n(2029)), format!("{}:1:1", n(2029))),
+        (2041, format!("{}:1\n", n(2041)), n(2033)),
+        (2042, format!("{}:1", n(2042)), n(2033)),
+        (LONG, n(2044), n(2033)),
+    ] {
+        let (_, log) = log(end - size, FIRST);
+        let traced = format!("\n; main() {{ @ {traced}{after}");
+        assert!(log.contains(&traced), "{size}: {log}");
+        let place = format!("\nAt:\n  main_prog @ {place}  Source context:\n");
+        assert!(log.contains(&place), "{size}: {log}");
+    }
 }
 
 #[test]

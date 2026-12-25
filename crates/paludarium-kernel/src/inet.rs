@@ -3066,9 +3066,6 @@ struct State {
     received: u64,
     /// The socket filter and its lock (`sk_filter`, `SOCK_FILTER_LOCKED`).
     filtering: crate::sockets::FilterSlot,
-    /// The datagrams it dropped as they came (`sk_drops`): those its
-    /// filter dropped and those its full receive buffer did.
-    drops: u32,
     /// A connected socket's last IPv4 ID, from the random one `connect`
     /// gives (`inet_id`), and its flow hash (`sk_txhash`), which `connect`
     /// gives too and a disconnect keeps.
@@ -4250,6 +4247,9 @@ pub(crate) struct InetSocket {
     /// `sock_alloc` leaves it.
     mtime: Mutex<i128>,
     state: Mutex<State>,
+    /// The datagrams it dropped as they came (`sk_drops`): those its
+    /// filter dropped and those its full receive buffer did.
+    drops: AtomicU32,
     options: Mutex<Options>,
     signals: Arc<Signals>,
     /// Its cookie, which `sock_diag` gives it when first asked
@@ -4300,6 +4300,7 @@ impl InetSocket {
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             state: Mutex::new(State::default()),
+            drops: AtomicU32::new(0),
             // `inet6_create` does not set `IP_MULTICAST_ALL`.
             options: Mutex::new(Options {
                 multicast_all: family == Family::V4,
@@ -4588,7 +4589,12 @@ impl InetSocket {
     /// How many datagrams were dropped (`sk_drops`).
     #[cfg(test)]
     pub(crate) fn dropped(&self) -> u32 {
-        self.lock().drops
+        self.drops.load(Ordering::SeqCst)
+    }
+    /// The UDP counters of its namespace, of IPv4 (`/proc/net/snmp`).
+    #[cfg(test)]
+    pub(crate) fn udp_counts(&self) -> [u64; 9] {
+        self.network.mib.udp_counts(false)
     }
     /// How much of the receive buffer is taken.
     #[cfg(test)]
@@ -6634,7 +6640,6 @@ impl InetSocket {
                 self.unreachable(Unreachable::Port, dest, bytes, device);
                 return Ok(bytes.len());
             }
-            s = self.lock();
         } else if to.port() != DNS {
             return Err(ENETUNREACH);
         } else {
@@ -6655,6 +6660,7 @@ impl InetSocket {
                 s.cork = Some(Cork { dont_route, ..cork });
                 return Ok(bytes.len());
             }
+            drop(s);
         }
         // The stub takes each segment as the datagram of its own that the
         // wire carries, checked as any datagram's are as it goes.
@@ -6663,25 +6669,23 @@ impl InetSocket {
             0 => vec![bytes],
             size => bytes.chunks(usize::from(size)).collect(),
         };
+        // They all count before any goes, as a receiver's do ([`count`]),
+        // and the socket hears of its stamps before an answer can come.
+        let takes = |piece: &[u8]| arrival_truesize(piece.len(), !v6, segment != 0);
+        let queries: Vec<_> = pieces
+            .into_iter()
+            .filter_map(|piece| Some((parse_query(piece, to)?, takes(piece))))
+            .collect();
+        let whole = queries.iter().map(|(_, size)| size).sum();
+        let mut held = self.hub.hold_sent(whole)?;
+        show(stamps);
+        if queries.is_empty() {
+            return Ok(bytes.len());
+        }
         let mut ready = 0;
-        let mut queried = false;
-        // The segments before one the memory limit has no room for have
-        // gone, and wake who waits for their answers.
-        let mut refused = None;
-        for piece in pieces {
-            let Some(mut query) = parse_query(piece, to) else {
-                continue;
-            };
-            match self
-                .hub
-                .hold_sent(arrival_truesize(piece.len(), !v6, segment != 0))
-            {
-                Ok(held) => query.held = held,
-                Err(error) => {
-                    refused = Some(error);
-                    break;
-                }
-            }
+        let mut s = self.lock();
+        for (mut query, size) in queries {
+            query.held = held.split(size);
             query.seq = s.received;
             s.received += 1;
             start_lookup(&self.network, self.host.as_ref(), &mut query);
@@ -6702,20 +6706,13 @@ impl InetSocket {
                 }
             }
             s.queries.push_back(query);
-            queried = true;
         }
         drop(s);
-        // Not where the first found no room: nothing has gone.
-        if queried || refused.is_none() {
-            show(stamps);
-        }
         for _ in 0..ready {
             self.signals.waking(Reason::In);
         }
-        if queried {
-            self.hub.changed();
-        }
-        refused.map_or(Ok(bytes.len()), Err)
+        self.hub.changed();
+        Ok(bytes.len())
     }
     /// Whether it takes a datagram from `from` to `to` that came in on the
     /// device `dif`: any but one to a group ([`crate::multicast::allows`],
@@ -6740,15 +6737,16 @@ impl InetSocket {
     /// `way`, to those `arriving`, or its segments. First the socket's
     /// filter runs on it, which may drop it or keep only its first bytes
     /// (`sk_filter_trim_cap`); it takes as much as it did as it came, however
-    /// much the filter kept. One that finds the receive buffer full is lost
-    /// here; else it takes nothing yet ([`count`]).
+    /// much the filter kept. It takes nothing yet ([`count`]). One dropped by
+    /// the filter, or that finds the receive buffer full, is `lost`, and is
+    /// counted once the send is known to go.
     fn take_in<'a>(
-        self: &Arc<Self>,
+        &'a self,
         from: SocketAddr,
         bytes: &'a [u8],
         (iif, way): (u32, arrival::Way),
         sent: &arrival::Sent,
-        arriving: &mut Vec<Arriving<'a>>,
+        (arriving, lost): (&mut Vec<Arriving<'a>>, &mut Vec<(&'a Self, Lost)>),
     ) {
         // One sent in segments comes whole only to a socket that takes it
         // so (`UDP_GRO`); to another, each segment comes as a datagram of
@@ -6757,15 +6755,15 @@ impl InetSocket {
             let mut each = sent.clone();
             each.segment = 0;
             for piece in bytes.chunks(usize::from(sent.segment)) {
-                self.take_in(from, piece, (iif, way), &each, arriving);
+                self.take_in(from, piece, (iif, way), &each, (arriving, lost));
             }
             return;
         }
         let options = *self.options();
         // A datagram from an IPv4 address goes as IPv4, to a dual-stack
         // socket too.
-        let v6 = plain(from.ip()).is_ipv6();
-        let size = arrival_truesize(bytes.len(), !v6, sent.paged);
+        let v4 = plain(from.ip()).is_ipv4();
+        let size = arrival_truesize(bytes.len(), v4, sent.paged);
         let buffer = usize::try_from(options.receive_buffer).unwrap_or(0);
         let mut s = self.lock();
         let mut kept = bytes.len();
@@ -6774,8 +6772,7 @@ impl InetSocket {
             let passed = sent.filter(&filter, bytes, way, &self.host);
             s = self.lock();
             let Some(passed) = passed else {
-                s.drops = s.drops.wrapping_add(1);
-                self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
+                lost.push((self, Lost::Filtered));
                 return;
             };
             kept = passed;
@@ -6783,7 +6780,7 @@ impl InetSocket {
         // What waits there already is enough to tell, so that a group whose
         // buffers are full costs one look at each.
         if is_full(s.rmem, size, buffer) {
-            self.lose(&mut s, v6);
+            lost.push((self, Lost::Full));
             return;
         }
         drop(s);
@@ -6794,7 +6791,7 @@ impl InetSocket {
             _ => None,
         };
         arriving.push(Arriving {
-            receiver: Arc::clone(self),
+            receiver: self,
             from,
             bytes,
             kept,
@@ -6809,11 +6806,13 @@ impl InetSocket {
             placed: Cell::new(false),
         });
     }
-    /// Counts a datagram, of IPv6 if `v6`, the receive buffer had no room for.
-    fn lose(&self, s: &mut State, v6: bool) {
-        s.drops = s.drops.wrapping_add(1);
+    /// Counts a datagram, of IPv6 if `v6`, dropped as it came.
+    fn lose(&self, v6: bool, how: Lost) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
         // `__udp_queue_rcv_skb`: `ENOMEM` counts twice.
-        self.network.mib.udp(v6, crate::snmp::Udp::RcvbufErrors);
+        if matches!(how, Lost::Full) {
+            self.network.mib.udp(v6, crate::snmp::Udp::RcvbufErrors);
+        }
         self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
     }
     /// Queues `one`, which is on its way in here ([`Self::take_in`]) and
@@ -6826,11 +6825,11 @@ impl InetSocket {
         (sent, page): (&arrival::Sent, Option<&Arc<PageHold>>),
     ) {
         let v6 = plain(one.from.ip()).is_ipv6();
-        let mut s = self.lock();
         let Some(held) = held else {
-            self.lose(&mut s, v6);
+            self.lose(v6, Lost::Full);
             return;
         };
+        let mut s = self.lock();
         let seq = s.received;
         s.received += 1;
         s.inbox.push_back(Datagram {
@@ -7022,7 +7021,7 @@ impl InetSocket {
             // faults, in the counters of the datagram's IP version.
             let v6 = plain(from.ip()).is_ipv6();
             let item = if n > room {
-                s.drops = s.drops.wrapping_add(1);
+                self.drops.fetch_add(1, Ordering::SeqCst);
                 crate::snmp::Udp::InErrors
             } else {
                 crate::snmp::Udp::InDatagrams
@@ -9518,7 +9517,8 @@ impl InetSocket {
             drops: s
                 .listen
                 .as_ref()
-                .map_or(s.drops, |listen| listen.room.drops.load(Ordering::SeqCst)),
+                .map_or(&self.drops, |listen| &listen.room.drops)
+                .load(Ordering::SeqCst),
             tcp: (!self.datagram).then(|| self.tcp_info(&s, now)),
             receive_buffer: options.receive_buffer as u32,
             send_buffer: options.send_buffer as u32,
@@ -10609,9 +10609,17 @@ fn tell(stamps: Option<Stamps<'_>>) {
         }
     }
 }
+/// Why a socket drops a datagram as it comes.
+#[derive(Clone, Copy)]
+enum Lost {
+    /// Its filter keeps none of it.
+    Filtered,
+    /// Its receive buffer has no room for it.
+    Full,
+}
 /// A datagram, or a segment of one, on its way into `receiver`.
 struct Arriving<'a> {
-    receiver: Arc<InetSocket>,
+    receiver: &'a InetSocket,
     from: SocketAddr,
     bytes: &'a [u8],
     /// How many of its bytes the receiver's filter keeps.
@@ -10652,7 +10660,7 @@ fn is_full(taken: usize, size: usize, buffer: usize) -> bool {
 /// has none for is, and ends nobody.
 fn count(arriving: &[Arriving<'_>], stamps: Option<&mut Stamps<'_>>) -> Result<HeldBytes, Errno> {
     let own = stamps.as_ref().map(|stamps| stamps.socket);
-    let mut sockets: Vec<&InetSocket> = arriving.iter().map(|one| &*one.receiver).collect();
+    let mut sockets: Vec<&InetSocket> = arriving.iter().map(|one| one.receiver).collect();
     sockets.extend(own);
     let address = |socket: &InetSocket| std::ptr::from_ref(socket);
     sockets.sort_unstable_by_key(|socket| address(socket));
@@ -10681,7 +10689,7 @@ fn count(arriving: &[Arriving<'_>], stamps: Option<&mut Stamps<'_>>) -> Result<H
     }
     let mut whole = 0;
     for one in arriving {
-        let taken = &mut locked[place(&one.receiver)].1;
+        let taken = &mut locked[place(one.receiver)].1;
         let full = is_full(*taken, one.size, one.buffer);
         if !full {
             *taken += one.size;
@@ -10694,7 +10702,7 @@ fn count(arriving: &[Arriving<'_>], stamps: Option<&mut Stamps<'_>>) -> Result<H
         None => HeldBytes::default(),
     };
     for one in arriving.iter().filter(|one| one.placed.get()) {
-        locked[place(&one.receiver)].0.rmem += one.size;
+        locked[place(one.receiver)].0.rmem += one.size;
     }
     if let Some(stamps) = stamps {
         let s = &mut locked[place(stamps.socket)].0;
@@ -10726,15 +10734,20 @@ fn deliver(
     (sent, page): (&arrival::Sent, Option<&Arc<PageHold>>),
     mut stamps: Option<Stamps<'_>>,
 ) -> Result<(), Errno> {
-    let mut arriving = Vec::new();
-    for (receiver, iif, way) in copies {
-        receiver.take_in(scoped(from, iif), bytes, (iif, way), sent, &mut arriving);
+    let copies: Vec<_> = copies.into_iter().collect();
+    let (mut arriving, mut lost) = (Vec::new(), Vec::new());
+    for (receiver, iif, way) in &copies {
+        let into = (&mut arriving, &mut lost);
+        receiver.take_in(scoped(from, *iif), bytes, (*iif, *way), sent, into);
     }
     let mut held = count(&arriving, stamps.as_mut())?;
+    for (receiver, how) in lost {
+        receiver.lose(plain(from.ip()).is_ipv6(), how);
+    }
     tell(stamps);
     for one in arriving {
         let held = one.placed.get().then(|| held.split(one.size));
-        one.receiver.clone().put(one, held, (sent, page));
+        one.receiver.put(one, held, (sent, page));
     }
     Ok(())
 }

@@ -345,6 +345,8 @@ struct TestHost {
     /// The connections and lookups the guest started, for a test to drive.
     streams: Mutex<Vec<Arc<paludarium_host::net::Stream>>>,
     lookups: Mutex<Vec<(String, Arc<paludarium_host::net::Lookup>)>>,
+    /// Whether a lookup ends as soon as the next one starts.
+    ends_lookups: std::sync::atomic::AtomicBool,
     /// Whether a connection the guest starts is open at once, as the host's
     /// own can be before the guest's connect returns.
     open_at_once: std::sync::atomic::AtomicBool,
@@ -372,10 +374,14 @@ impl Host for TestHost {
     }
     fn resolve(&self, name: &str) -> Result<Arc<paludarium_host::net::Lookup>, Errno> {
         let lookup = paludarium_host::net::Lookup::new();
-        self.lookups
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((name.to_owned(), Arc::clone(&lookup)));
+        let mut lookups = self.lookups.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.ends_lookups.load(Ordering::SeqCst)
+            && let Some((_, before)) = lookups.last()
+        {
+            before.finish(Ok(Vec::new()));
+        }
+        lookups.push((name.to_owned(), Arc::clone(&lookup)));
+        drop(lookups);
         Ok(lookup)
     }
     fn route_source(&self, _: core::net::SocketAddr) -> Result<Option<core::net::IpAddr>, Errno> {

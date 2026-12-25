@@ -215,7 +215,7 @@ impl Mib {
     pub(crate) fn udp(&self, v6: bool, item: Udp) {
         self.udp[usize::from(v6)][item as usize].fetch_add(1, Ordering::Relaxed);
     }
-    fn udp_counts(&self, v6: bool) -> [u64; 9] {
+    pub(crate) fn udp_counts(&self, v6: bool) -> [u64; 9] {
         let counts = &self.udp[usize::from(v6)];
         core::array::from_fn(|i| counts[i].load(Ordering::Relaxed))
     }

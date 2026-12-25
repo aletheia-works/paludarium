@@ -17,24 +17,40 @@
  * has exited. */
 static char self[4096];
 
-static void *runs(void *unused) {
-    (void)unused;
+/* Whether the leader has exited, which shows it as a zombie while another
+ * thread is left; waits up to 5 s for that. */
+static int leader_gone(void) {
+    for (int i = 0; i < 5000; i++) {
+        char line[512] = {0};
+        FILE *stat = fopen("/proc/self/stat", "r");
+        if (!stat || !fgets(line, sizeof line, stat)) return 0;
+        fclose(stat);
+        char *name_end = strrchr(line, ')');
+        if (name_end && name_end[1] == ' ' && name_end[2] == 'Z') return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+static void *runs(void *leader_exits) {
+    /* Shown as another status, so that no round passes for one of an exited
+     * leader without one. */
+    if (leader_exits && !leader_gone()) _exit(9);
     char *args[] = {"exec-thread-exit", "ends", NULL};
     char *env[] = {NULL};
     execve(self, args, env);
     perror("execve");
     _exit(1);
 }
-static void start(void) {
+static void start(int leader_exits) {
     pthread_t thread;
-    if (pthread_create(&thread, NULL, runs, NULL)) _exit(2);
+    if (pthread_create(&thread, NULL, runs, leader_exits ? self : NULL)) _exit(2);
 }
 static void rounds(const char *name, int leader_exits) {
     int right = 0, others = 0, other = 0;
     for (int i = 0; i < ROUNDS; i++) {
         pid_t pid = fork();
         if (pid == 0) {
-            start();
+            start(leader_exits);
             if (leader_exits) syscall(SYS_exit, 3);
             for (;;) pause();
         }
@@ -55,6 +71,6 @@ int main(int argc, char **argv) {
     rounds("the leader pauses", 0);
     rounds("the leader exits", 1);
     fflush(stdout);
-    start();
+    start(0);
     for (;;) pause();
 }

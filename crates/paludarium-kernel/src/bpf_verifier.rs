@@ -55,10 +55,10 @@
 //!   processor and NUMA node, the current task's IDs),
 //!   `bpf_get_netns_cookie` of a scalar not known to be 0, kfuncs, the
 //!   context's socket pointer (`__sk_buff.sk`), the pointers of a map's own
-//!   struct and what is past its name ([`MAP_MEMBERS`]), BTF IDs and
-//!   functions in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect
-//!   jumps, a back-edge (Linux takes a bounded loop from a privileged
-//!   loader), and `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
+//!   struct and what is past its name ([`MAP_MEMBERS`]), BTF IDs in
+//!   `BPF_LD_IMM64`, `may_goto`, indirect jumps, a back-edge (Linux takes
+//!   a bounded loop from a privileged loader), and
+//!   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
 //!   pointer leaks, uninitialized stack reads and no Spectre sanitizing.
@@ -260,6 +260,15 @@ impl Insn {
     /// `bpf_is_ldimm64`.
     fn ldimm64(self) -> bool {
         self.code == class::LD | mode::IMM | size::DW
+    }
+    /// Whether it calls a function of the program.
+    fn calls_function(self) -> bool {
+        self.code == class::JMP | jmp::CALL && self.src == pseudo::CALL
+    }
+    /// Whether it names a function of the program, `imm` instructions after
+    /// the one that follows it: to call it, or as a callback of a helper.
+    fn names_function(self) -> bool {
+        self.calls_function() || self.ldimm64() && self.src == pseudo::FUNC
     }
     /// `bpf_jmp_offset`: a 32-bit `BPF_JA` jumps by `imm`.
     fn jump(self) -> i64 {
@@ -873,9 +882,8 @@ pub(crate) fn check_after(
     let mut wired = None;
     let result = late()
         .or_else(|(errno, line)| refuse(errno, line))
-        .and_then(|()| structure(insns, options, maps, &mut walk))
+        .and_then(|()| structure(insns, options, maps, &mut walk, &mut wired))
         .and_then(|()| {
-            wired = constant::wire(insns, &walk.starts);
             walk.meets = unread::meets(insns, &walk.starts);
             let wired = wired.as_deref().unwrap_or(insns);
             let start = sink.is_some().then(|| walk.clone());
@@ -895,7 +903,7 @@ pub(crate) fn check_after(
             #[cfg(test)]
             stack_depth: walk.depth.iter().map(|d| d.div_ceil(8) * 8).collect(),
             max_stack_depth: walk.max_depth,
-            functions: walk.functions(),
+            functions: walk.kept_functions(),
             maps: walk.maps.iter().map(|m| m.id).collect(),
             loads: std::mem::take(&mut walk.loads),
             len,
@@ -917,14 +925,17 @@ pub(crate) fn check_after(
     }
 }
 
-/// The checks before any path is walked, in master's order.
+/// The checks before any path is walked, in master's order. `wired` gets
+/// the program with the jumps decided beforehand, if there are any
+/// ([`constant::wire`]).
 fn structure(
     insns: &[Insn],
     options: Options,
     maps: &mut dyn Maps,
     walk: &mut Walk,
+    wired: &mut Option<Vec<Insn>>,
 ) -> Checked<()> {
-    // add_subprogs, then kfuncs and references to functions.
+    // add_subprogs, then kfuncs.
     // Those found before a refusal stay, with nothing taken.
     let found = add_subprogs(insns, &mut walk.starts);
     walk.depth = vec![0; walk.starts.len()];
@@ -933,9 +944,6 @@ fn structure(
     for insn in insns {
         if insn.code == class::JMP | jmp::CALL && insn.src == pseudo::KFUNC_CALL {
             return gap("kfuncs");
-        }
-        if insn.ldimm64() && insn.src == pseudo::FUNC {
-            return gap("references to functions");
         }
     }
     // Before the shape of the functions, as in master (c26e97721b17).
@@ -947,7 +955,12 @@ fn structure(
         i += fields(insns, i, options, maps, walk)?;
     }
     exclusive_maps(insns, &walk.maps)?;
-    cfg(insns, &walk.starts)?;
+    let back_edge = cfg(insns)?;
+    *wired = constant::wire(insns, &walk.starts);
+    no_recursion(wired.as_deref().unwrap_or(insns), &walk.starts)?;
+    if let Some((from, to)) = back_edge {
+        return refuse(Errno::EINVAL, format!("back-edge from insn {from} to {to}"));
+    }
     // check_attach_btf_id: a socket filter cannot sleep. Master's words
     // (8cfb77d30920).
     if options.sleepable {
@@ -994,12 +1007,12 @@ const UNWIND: i32 = 1;
 const MAX_CALL_FRAMES: usize = 16;
 
 /// `add_subprogs`: where each function starts, in order, the main
-/// program's at 0 and one at each target of a `BPF_PSEUDO_CALL`. The
-/// loader has `CAP_BPF`.
+/// program's at 0 and one at each target of a `BPF_PSEUDO_CALL` or a
+/// `BPF_PSEUDO_FUNC`. The loader has `CAP_BPF`.
 fn add_subprogs(insns: &[Insn], starts: &mut Vec<usize>) -> Checked<()> {
     starts.push(0);
     for (i, insn) in insns.iter().enumerate() {
-        if insn.code != class::JMP | jmp::CALL || insn.src != pseudo::CALL {
+        if !insn.names_function() {
             continue;
         }
         let to = i as i64 + i64::from(insn.imm) + 1;
@@ -1166,7 +1179,9 @@ fn fields(
         match insn.src {
             0 => return Ok(2),
             pseudo::BTF_ID => return gap("BTF IDs in BPF_LD_IMM64"),
-            pseudo::FUNC => return gap("references to functions"),
+            // Its target has been looked at (add_subprogs), and its second
+            // half may be any number.
+            pseudo::FUNC => return Ok(2),
             pseudo::MAP_VALUE | pseudo::MAP_IDX_VALUE => {}
             pseudo::MAP_FD | pseudo::MAP_IDX if second == 0 => {}
             _ => return refuse(Errno::EINVAL, "unrecognized bpf_ld_imm64 insn"),
@@ -1345,27 +1360,51 @@ fn insn_fields(insn: Insn) -> Checked<()> {
     }
 }
 
-/// The functions each function calls, in the order of its instructions.
-fn callees(insns: &[Insn], starts: &[usize]) -> Vec<Vec<usize>> {
-    let calls = |f: usize| {
+/// The calls and references each function makes, in the order of its
+/// instructions: where, and to which function.
+fn links(insns: &[Insn], starts: &[usize]) -> Vec<Vec<(usize, usize)>> {
+    let links = |f: usize| {
         body(starts, insns.len(), f)
-            .filter(|&i| insns[i].code == class::JMP | jmp::CALL && insns[i].src == pseudo::CALL)
-            .map(|i| {
-                let start = (i as i64 + i64::from(insns[i].imm) + 1) as usize;
-                starts.binary_search(&start).unwrap_or(0)
-            })
+            .filter(|&i| insns[i].names_function())
+            .map(|i| (i, named(insns, starts, i)))
             .collect()
     };
-    (0..starts.len()).map(calls).collect()
+    (0..starts.len()).map(links).collect()
+}
+
+/// The function the call or reference at `i` names.
+fn named(insns: &[Insn], starts: &[usize], i: usize) -> usize {
+    let start = (i as i64 + i64::from(insns[i].imm) + 1) as usize;
+    starts.binary_search(&start).unwrap_or(0)
+}
+
+/// Why a circle that the call or reference at `at` closes is refused.
+fn recursive<T>(at: usize, what: &str) -> Checked<T> {
+    refuse_explained(
+        Errno::EINVAL,
+        "recursive call from () to ()",
+        Report::structure(
+            at,
+            "recursive subprogram call",
+            format!(
+                "This {what} would make the subprogram call graph recursive. The verifier \
+                 requires a finite, acyclic call graph so it can bound stack depth and analysis."
+            ),
+            "Rewrite the recursion as an explicit bounded loop, or split the logic so subprogram \
+             calls do not form a cycle.",
+        ),
+    )
 }
 
 /// Refuses a function that calls itself, directly or through others, in any
-/// instruction, whether or not a path takes it (master's
-/// `sort_subprogs_topo`). Each function is entered from the first not yet
+/// instruction a jump decided beforehand does not skip, whether or not a
+/// path takes it (master's `sort_subprogs_topo`). Each function is entered from the first not yet
 /// entered, and its calls are tried in the order a walk of its instructions
 /// finishes them ([`finish_order`]): the first call to a function still
 /// being entered is the one named, and the one master explains. With no
-/// BTF no function has a name to give.
+/// BTF no function has a name to give. A reference to a function is not
+/// followed here, nor is a call so skipped, but both are after the walk
+/// ([`Walk::max_stack_depth`]).
 fn no_recursion(insns: &[Insn], starts: &[usize]) -> Checked<()> {
     #[derive(Clone, Copy, PartialEq)]
     enum Entered {
@@ -1377,13 +1416,8 @@ fn no_recursion(insns: &[Insn], starts: &[usize]) -> Checked<()> {
         .map(|f| {
             finish_order(insns, starts, f)
                 .into_iter()
-                .filter(|&i| {
-                    insns[i].code == class::JMP | jmp::CALL && insns[i].src == pseudo::CALL
-                })
-                .map(|i| {
-                    let start = (i as i64 + i64::from(insns[i].imm) + 1) as usize;
-                    (i, starts.binary_search(&start).unwrap_or(0))
-                })
+                .filter(|&i| insns[i].calls_function())
+                .map(|i| (i, named(insns, starts, i)))
                 .collect()
         })
         .collect();
@@ -1401,20 +1435,7 @@ fn no_recursion(insns: &[Insn], starts: &[usize]) -> Checked<()> {
                 .find(|&(_, g)| entered[g] != Entered::Done);
             match next {
                 Some((at, g)) if entered[g] == Entered::Open => {
-                    return refuse_explained(
-                        Errno::EINVAL,
-                        "recursive call from () to ()",
-                        Report::structure(
-                            at,
-                            "recursive subprogram call",
-                            "This bpf2bpf call would make the subprogram call graph recursive. The \
-                             verifier requires a finite, acyclic call graph so it can bound stack \
-                             depth and analysis."
-                                .to_owned(),
-                            "Rewrite the recursion as an explicit bounded loop, or split the logic \
-                             so subprogram calls do not form a cycle.",
-                        ),
-                    );
+                    return recursive(at, "bpf2bpf call");
                 }
                 Some((_, g)) => {
                     entered[g] = Entered::Open;
@@ -1494,7 +1515,7 @@ fn finish_order(insns: &[Insn], starts: &[usize], f: usize) -> Vec<usize> {
 /// when there are several follows from that order. As Linux goes on past
 /// a loop, an instruction no way reaches, a jump into a BPF_LD_IMM64 and
 /// a recursive call ([`no_recursion`]) are named before it.
-fn cfg(insns: &[Insn], starts: &[usize]) -> Checked<()> {
+fn cfg(insns: &[Insn]) -> Checked<Option<(usize, usize)>> {
     #[derive(Clone, Copy, PartialEq)]
     enum Seen {
         Not,
@@ -1504,7 +1525,8 @@ fn cfg(insns: &[Insn], starts: &[usize]) -> Checked<()> {
         Done,
     }
     /// A way out of an instruction: where it leads, and whether it is a
-    /// call, whose function may be one the way is in ([`no_recursion`]).
+    /// call or a reference, whose function may be one the way is in
+    /// ([`no_recursion`]).
     #[derive(Clone, Copy)]
     struct Way {
         to: i64,
@@ -1523,7 +1545,11 @@ fn cfg(insns: &[Insn], starts: &[usize]) -> Checked<()> {
         let plain = |to: i64| Some(Way { to, call: false });
         if !insn.jumps() {
             let width = if insn.ldimm64() { 2 } else { 1 };
-            return Ok([plain(here + width), None]);
+            let named = insn.names_function().then(|| Way {
+                to: here + i64::from(insn.imm) + 1,
+                call: true,
+            });
+            return Ok([plain(here + width), named]);
         }
         Ok(match insn.op() {
             jmp::EXIT => [None, None],
@@ -1629,11 +1655,7 @@ fn cfg(insns: &[Insn], starts: &[usize]) -> Checked<()> {
         }
         at += 1;
     }
-    no_recursion(insns, starts)?;
-    match back_edge {
-        Some((from, to)) => refuse(Errno::EINVAL, format!("back-edge from insn {from} to {to}")),
-        None => Ok(()),
-    }
+    Ok(back_edge)
 }
 
 /// What a register holds: Linux's `enum bpf_reg_type`, for the types in
@@ -2982,6 +3004,11 @@ impl Walk {
                 }
                 // check_ld_imm: a 64-bit constant, a map or a map's value.
                 write_ok(insn.dst)?;
+                if insn.src == pseudo::FUNC {
+                    // Only a static function may be a callback, which the
+                    // program's BTF says; none is taken with a program.
+                    return refuse(Errno::EINVAL, "missing btf func_info");
+                }
                 let low = u64::from(insn.imm as u32);
                 let high = u64::from(insns[i + 1].imm as u32);
                 s.regs[usize::from(insn.dst)] = match self.loads.get(&i) {
@@ -4054,24 +4081,35 @@ impl Walk {
             .collect()
     }
 
+    /// The functions left of a program taken: one no path came to is
+    /// removed with its instructions.
+    fn kept_functions(&self) -> Vec<Function> {
+        std::iter::zip(self.functions(), &self.starts)
+            .filter(|&(_, &start)| self.seen[start])
+            .map(|(function, _)| function)
+            .collect()
+    }
+
     /// `check_max_stack_depth`, after the walk: along every chain of calls
-    /// from the main program, in the instructions' order, each function's
+    /// and references from the main program, in the instructions' order,
+    /// whether or not a path took them, no function comes twice, each one's
     /// stack rounded up to 16 bytes, as Linux does with the JIT on, adds up
     /// to [`MAX_STACK`] bytes at most, and no chain is more than
-    /// [`MAX_CALL_FRAMES`] frames deep. A chain is followed only where it may go past either, so that the first one
-    /// that does is the one Linux finds.
+    /// [`MAX_CALL_FRAMES`] frames deep. A chain is followed only where it
+    /// may be refused, so that the first one that is is the one Linux
+    /// finds.
     fn max_stack_depth(&mut self, insns: &[Insn]) -> Checked<()> {
         let n = self.starts.len();
         let round = |f: usize| i64::from((self.depth[f].div_ceil(8) * 8).next_multiple_of(16));
-        let callees = callees(insns, &self.starts);
+        let links = links(insns, &self.starts);
         // For each function at each frame (1 the main program's), the
         // deepest stack of the chains below it and whether one of them goes
-        // past the most frames, in code the walk may not take.
+        // past the most frames, as one that is a circle does.
         let mut below = vec![[None::<(i64, bool)>; MAX_CALL_FRAMES + 1]; n];
         fn measure(
             f: usize,
             frame: usize,
-            callees: &[Vec<usize>],
+            links: &[Vec<(usize, usize)>],
             round: &dyn Fn(usize) -> i64,
             below: &mut [[Option<(i64, bool)>; MAX_CALL_FRAMES + 1]],
         ) -> (i64, bool) {
@@ -4080,10 +4118,10 @@ impl Walk {
             }
             let mut m = (round(f), false);
             if frame >= MAX_CALL_FRAMES {
-                m.1 = !callees[f].is_empty();
+                m.1 = !links[f].is_empty();
             } else {
-                for &g in &callees[f] {
-                    let (depth, deep) = measure(g, frame + 1, callees, round, below);
+                for &(_, g) in &links[f] {
+                    let (depth, deep) = measure(g, frame + 1, links, round, below);
                     m = (m.0.max(round(f) + depth), m.1 || deep);
                 }
             }
@@ -4093,12 +4131,14 @@ impl Walk {
         fn walk(
             f: usize,
             depth: i64,
-            frames: usize,
-            callees: &[Vec<usize>],
+            chain: &mut Vec<usize>,
+            links: &[Vec<(usize, usize)>],
             round: &dyn Fn(usize) -> i64,
             below: &mut [[Option<(i64, bool)>; MAX_CALL_FRAMES + 1]],
             max: &mut i64,
         ) -> Checked<()> {
+            chain.push(f);
+            let frames = chain.len();
             let depth = depth + round(f);
             *max = (*max).max(depth);
             if depth > MAX_STACK {
@@ -4107,7 +4147,10 @@ impl Walk {
                     format!("combined stack size of {frames} calls is {depth}. Too large"),
                 );
             }
-            for &g in &callees[f] {
+            for &(at, g) in &links[f] {
+                if chain.contains(&g) {
+                    return recursive(at, "call or callback");
+                }
                 if frames >= MAX_CALL_FRAMES {
                     return refuse(
                         E2BIG,
@@ -4116,17 +4159,18 @@ impl Walk {
                 }
                 // A chain that cannot fail adds only its deepest stack to
                 // the maximum, as Linux's walk of it would.
-                let (d, deep) = measure(g, frames + 1, callees, round, below);
+                let (d, deep) = measure(g, frames + 1, links, round, below);
                 if depth + d <= MAX_STACK && !deep {
                     *max = (*max).max(depth + d);
                     continue;
                 }
-                walk(g, depth, frames + 1, callees, round, below, max)?;
+                walk(g, depth, chain, links, round, below, max)?;
             }
+            chain.pop();
             Ok(())
         }
         let mut max = 0;
-        let result = walk(0, 0, 1, &callees, &round, &mut below, &mut max);
+        let result = walk(0, 0, &mut Vec::new(), &links, &round, &mut below, &mut max);
         self.max_depth = max as u32;
         result
     }
@@ -5518,7 +5562,11 @@ mod tests {
         // Of 451,584 instructions, made before the checks were written anew,
         // less 8 refusals: the exit whose source is 1 at each of the 7
         // offsets, and an unwind_goto back to itself, which is a back-edge.
-        assert_eq!((digest, refusals), (0x4a9b_7704_57bf_5fba, 383_409));
+        // Less 227 of the 252 references to a function, too: 224 whose
+        // function is not in the program or leaves one that does not end in
+        // an exit, which is found before, and the 3 to the main program with
+        // no other fault; the other 25 to it have an offset, or R11.
+        assert_eq!((digest, refusals), (0x64e8_1dcb_7c00_fd07, 383_182));
     }
 
     /// The programs of bpf-prog-ranges: in the first 24, what is known of
@@ -8319,16 +8367,8 @@ mod tests {
         };
         // bpf_perf_event_output, which Linux gives a socket filter.
         gap(&[i(0x85, 0, 0, 0, 25), exit()]);
-        // A kfunc, and a reference to a function.
+        // A kfunc.
         gap(&[i(0x85, 0, 2, 0, 1), exit()]);
-        gap(&[
-            i(0x18, 1, 4, 0, 1),
-            i(0, 0, 0, 0, 0),
-            mov(0, 0),
-            exit(),
-            mov(0, 0),
-            exit(),
-        ]);
         // The context's socket.
         gap(&[ldx(0x18, 0, 1, 168), exit()]);
         // A pointer member of a map a map of maps holds.

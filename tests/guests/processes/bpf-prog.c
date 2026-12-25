@@ -159,6 +159,10 @@
    the circle they make: sums past the greatest number, what != and a low
    half tell, a sign extension that keeps a low half, and the two pieces
    7.0 keeps apart.
+   bpf-prog-references: functions named by BPF_LD_IMM64 (BPF_PSEUDO_FUNC),
+   as callbacks are, in programs with no BTF, which master refuses where a
+   path comes to one, and how its checks before and after the walk follow
+   them. Master words them otherwise than 7.0, and explains them.
    bpf-prog-long-paths, bpf-prog-long-paths-before: explanations of paths
    with more events than master keeps, of which 7.0 has none.
    bpf-prog-statistics: the log's statistics (BPF_LOG_STATS) of programs
@@ -4236,6 +4240,112 @@ static int case_explained(void) {
     return 0;
 }
 
+/* A program's verdict at every step of the log that does not differ from
+   one load to the next: the trace, the reason and what explains it, the
+   stack and each function's share. */
+static void referring(const char *name, const struct insn *insns, unsigned count) {
+    struct prog_attr p = attr(insns, count);
+    p.log_level = 1 | 4;
+    memset(log_text, 0, sizeof log_text);
+    long fd = bpf(PROG_LOAD, &p, sizeof p);
+    say("%s: %ld", name, fd < 0 ? fd : 0);
+    if (fd >= 0) close((int)fd);
+    for (const char *line = log_text; *line;) {
+        const char *end = strchr(line, '\n');
+        int n = end ? (int)(end - line) : (int)strlen(line);
+        /* The last line: what is after it was left by the trace of a program
+           taken, and where it begins goes by the digits of the time. */
+        if (!strncmp(line, "processed ", 10)) break;
+        if (strncmp(line, "verification time ", 18))
+            say("  |%.*s", n, line);
+        line += n + (end != NULL);
+    }
+}
+#define REFERRING(name, ...)                                    \
+    do {                                                        \
+        static const struct insn insns[] = {__VA_ARGS__};       \
+        referring(name, insns, COUNT(insns));                   \
+    } while (0)
+#define FN(off) I(0x85, 0, 1, 0, off)
+#define REF(dst, off) I(0x18, dst, 4, 0, off), I(0, 0, 0, 0, 0)
+
+/* Every row here must differ on an older kernel: the case is `latest`. */
+static int case_references(void) {
+    REFERRING("never used", REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("given to bpf_loop", MOV(1, 1), REF(2, 5), MOV(3, 0), MOV(4, 0), CALL(181), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("to the main program", REF(2, -1), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("to before the program", REF(2, -2), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("to its own second half", REF(2, 0), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("to past the end", REF(2, 5), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("its offset set", I(24, 2, 4, 1, 3), I(0, 0, 0, 0, 0), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("its second half's imm set", I(24, 2, 4, 0, 3), I(0, 0, 0, 0, 1), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("its second half's src set", I(24, 2, 4, 0, 3), I(0, 0, 1, 0, 0), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("in R10", REF(10, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("on a way known never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("on a way known never taken, to the main program", MOV(6, 0), JEQ(6, 0, 2), REF(2, -3), MOV(0, 0), EXIT());
+    REFERRING("on a way known never taken, called too", FN(6), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("on a way only the walk knows is not taken", CALL(7), MOV_REG(6, 0), I(0x5f, 6, 0, 0, 0), MOV(6, 0), MOV_REG(7, 10), JEQ(7, 0, 1), I(5, 0, 0, 2, 0), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a function that reads R9, never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV_REG(0, 9), EXIT());
+    REFERRING("a function that has an instruction no way comes to, never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT(), EXIT());
+    REFERRING("a function that falls through, never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0));
+    REFERRING("a function that jumps out of it, never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), I(5, 0, 0, -3, 0), EXIT());
+    REFERRING("a function that reads the packet, never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), I(0x30, 0, 0, 0, 0), EXIT());
+    REFERRING("a function that calls itself, never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), FN(-1), EXIT());
+    REFERRING("a function that refers to itself", REF(2, 3), MOV(0, 0), EXIT(), REF(2, -1), MOV(0, 0), EXIT());
+    REFERRING("a function that refers to itself, never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), REF(2, -1), MOV(0, 0), EXIT());
+    REFERRING("a function that calls the main program, never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), FN(-7), EXIT());
+    REFERRING("in a function called", FN(1), EXIT(), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("in a function called, never taken", FN(1), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("after a register never written", MOV_REG(3, 9), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("before a register never written", REF(2, 4), MOV_REG(3, 9), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("on the first way", CALL(7), JEQ(0, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("after a call past the end", FN(100), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("before an unknown opcode", REF(2, 4), I(0xff, 0, 0, 0, 0), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a jump into its second half", CALL(7), JEQ(0, 0, 1), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a chain of references never taken, 4 functions of 512 bytes called, 0 in the main program", FN(5), FN(11), FN(17), FN(23), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(0, 0), EXIT());
+    REFERRING("a chain of references never taken, 4 functions of 512 bytes called, 8 in the main program", ST_DW(10, -8, 0), FN(5), FN(11), FN(17), FN(23), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(0, 0), EXIT());
+    REFERRING("a chain of references never taken, 16 frames", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a chain of references never taken, 17 frames", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("two functions in a circle of references never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -9), MOV(0, 0), EXIT());
+    REFERRING("a chain of calls never taken, 4 functions of 512 bytes called, 0 in the main program", FN(5), FN(10), FN(15), FN(20), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(0, 0), EXIT());
+    REFERRING("a chain of calls never taken, 4 functions of 512 bytes called, 8 in the main program", ST_DW(10, -8, 0), FN(5), FN(10), FN(15), FN(20), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(0, 0), EXIT());
+    REFERRING("a chain of calls never taken, 16 frames", MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a chain of calls never taken, 17 frames", MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("two functions in a circle of calls never taken", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(-8), MOV(0, 0), EXIT());
+    REFERRING("a circle of a reference and a call", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(-9), MOV(0, 0), EXIT());
+    REFERRING("a circle of a call and a reference", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -8), MOV(0, 0), EXIT());
+    REFERRING("a circle come to by a call", FN(2), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -9), MOV(0, 0), EXIT());
+    REFERRING("a circle come to from its second function", MOV(6, 0), JEQ(6, 0, 4), REF(2, 11), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -9), MOV(0, 0), EXIT());
+    REFERRING("a circle that does not have the function come to first", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -9), MOV(0, 0), EXIT());
+    REFERRING("two circles", MOV(6, 0), JEQ(6, 0, 4), REF(2, 5), REF(2, 9), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -3), MOV(0, 0), EXIT());
+    REFERRING("two circles, the later function's first", MOV(6, 0), JEQ(6, 0, 4), REF(2, 11), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -3), MOV(0, 0), EXIT());
+    REFERRING("a function that refers to itself after another", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 4), REF(2, 5), REF(2, -5), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a function that refers to itself, then to the main program", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 4), REF(2, -3), REF(2, -11), MOV(0, 0), EXIT());
+    REFERRING("a chain too large, then a circle", ST_DW(10, -16, 0), FN(18), FN(24), FN(30), FN(36), FN(42), MOV(6, 0), JEQ(6, 0, 4), REF(2, 11), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(0, 0), EXIT());
+    REFERRING("a circle, then a chain too large", ST_DW(10, -16, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 8), FN(12), FN(18), FN(24), FN(30), FN(36), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(0, 0), EXIT());
+    REFERRING("a chain that is a circle past the stack's size", ST_DW(10, -16, 0), FN(4), FN(10), FN(16), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, -18), MOV(0, 0), EXIT());
+    REFERRING("a function referred to twice", MOV(6, 0), JEQ(6, 0, 4), REF(2, 5), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("two ways to one function", MOV(6, 0), JEQ(6, 0, 4), REF(2, 5), REF(2, 9), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 9), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a function both called and referred to, 512 bytes each", ST_DW(10, -512, 0), FN(6), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(0, 0), EXIT());
+    REFERRING("a function called that refers to one of 512 bytes called", FN(3), FN(9), MOV(0, 0), EXIT(), ST_DW(10, -256, 0), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), ST_DW(10, -512, 0), MOV(0, 0), EXIT());
+    REFERRING("given to bpf_loop and called too", FN(8), MOV(1, 1), REF(2, 6), MOV(3, 0), MOV(4, 0), CALL(181), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a jump on what a way only the walk skips would set, 3", MOV(2, 3), CALL(7), MOV_REG(7, 10), JEQ(7, 0, 1), I(5, 0, 0, 2, 0), REF(2, 5), JEQ(2, 3, 1), MOV(4, 4), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a jump on what a way only the walk skips would set, 4", MOV(2, 4), CALL(7), MOV_REG(7, 10), JEQ(7, 0, 1), I(5, 0, 0, 2, 0), REF(2, 5), JEQ(2, 4, 1), MOV(4, 4), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("16 frames, the last referring to itself", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -3), MOV(0, 0), EXIT());
+    REFERRING("16 frames, the last referring to the main program", MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -93), MOV(0, 0), EXIT());
+    REFERRING("a chain too long, then a circle", MOV(6, 0), JEQ(6, 0, 4), REF(2, 11), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a circle, then a chain too long", MOV(6, 0), JEQ(6, 0, 4), REF(2, 5), REF(2, 9), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, -3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(6, 0), JEQ(6, 0, 2), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("its offset set, to past the end", I(24, 2, 4, 1, 5), I(0, 0, 0, 0, 0), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("its offset set, to a function that falls through", I(24, 2, 4, 1, 3), I(0, 0, 0, 0, 0), MOV(0, 0), EXIT(), MOV(0, 0));
+    REFERRING("where two ways meet, with a number nothing reads", MOV(3, 5), CALL(7), MOV(6, 5), I(0x15, 0, 0, 0, 0), REF(2, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    REFERRING("a function called that calls itself, never taken", FN(2), MOV(0, 0), EXIT(), MOV(6, 0), I(0x15, 6, 0, 1, 0), FN(-3), MOV(0, 0), EXIT());
+    REFERRING("a function called that calls itself, after a jump known", FN(2), MOV(0, 0), EXIT(), MOV(6, 0), I(0x15, 6, 0, 1, 0), MOV(6, 1), FN(-4), MOV(0, 0), EXIT());
+    REFERRING("a function that calls itself, never called", MOV(6, 0), I(0x15, 6, 0, 1, 0), FN(2), MOV(0, 0), EXIT(), FN(-1), MOV(0, 0), EXIT());
+    return 0;
+}
+#undef FN
+#undef REF
+
 /* `adds` additions to R0 between the instructions `before` and `after`, of
    a program refused in `after`. The log is shorter than the trace and keeps
    its end, which is the explanation. */
@@ -4270,6 +4380,12 @@ static int case_long_paths_before(void) {
     LONG_PATH("a register a call took before them", 441515, SET_AND_TAKEN, MOV_REG(2, 3));
     LONG_PATH("a register never written, in a function called after them", 441515, MOV(6, 0),
               I(0x85, 0, 1, 0, 1), EXIT(), MOV_REG(3, 9));
+    LONG_PATH("the same after 9 events", 9, MOV(6, 0), I(0x85, 0, 1, 0, 1), EXIT(), MOV_REG(3, 9));
+    /* The call that took R3 is the caller's. */
+    LONG_PATH("a register a call took, in a function called after 9 events", 9, MOV(3, 0), CALL(7),
+              I(0x85, 0, 1, 0, 1), EXIT(), MOV_REG(2, 3));
+    LONG_PATH("a register a call took after them, in a function called then", 441515, MOV(3, 0),
+              CALL(7), I(0x85, 0, 1, 0, 1), EXIT(), MOV_REG(2, 3));
     return 0;
 }
 #undef LONG_PATH
@@ -7604,6 +7720,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-limit")) return case_limit();
     if (!strcmp(mode, "bpf-prog-long-paths")) return case_long_paths();
     if (!strcmp(mode, "bpf-prog-long-paths-before")) return case_long_paths_before();
+    if (!strcmp(mode, "bpf-prog-references")) return case_references();
     if (!strcmp(mode, "bpf-prog-far")) return case_far();
     if (!strcmp(mode, "bpf-prog-known-jumps")) return case_known_jumps();
     if (!strcmp(mode, "bpf-prog-rewrites")) return case_rewrites();

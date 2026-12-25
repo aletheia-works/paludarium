@@ -175,6 +175,10 @@ impl<'a> Trace<'a> {
                 let kept = read.get(i + 1).map_or(0, |read| read & KEPT);
                 forgotten[i] = !(given | kept);
                 meets[i] = true;
+            } else if insn.names_function() {
+                // Before a reference to a function: what is read after it.
+                forgotten[i] = !read[i];
+                meets[i] = true;
             }
             forgotten[i] = if meets[i] { forgotten[i] & !bit(FP) } else { 0 };
         }

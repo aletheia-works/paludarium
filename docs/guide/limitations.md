@@ -1132,14 +1132,20 @@ still follow 7.0 and are moving to master
   `bpf_get_netns_cookie` of a scalar it does not know is 0, kfuncs, the
   context's socket (`__sk_buff.sk`), the pointers in a map's own struct
   (`struct bpf_map`) and what is past its name,
-  `BPF_LD_IMM64` of BTF IDs and of functions (and so callbacks),
-  `may_goto` and `unwind_goto`, indirect jumps, and
+  `BPF_LD_IMM64` of BTF IDs, `may_goto` and `unwind_goto`, indirect
+  jumps, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
   Linux's line, a back-edge ("back-edge from insn %d to %d", where Linux
   takes a bounded loop from a privileged loader; bounded loops are being
   added), once the shape's other checks have passed, as Linux makes them
-  past the loop. The
-  calls and the stack are master's where the test machines' 7.0 differs,
+  past the loop. A function that a `BPF_LD_IMM64` names, as a callback is,
+  is refused where a path comes to it ("missing btf func_info", `EINVAL`),
+  as in master for a program with no BTF. Where none does, the checks
+  before and after the walk follow it as they do a call, and a circle it
+  is part of, or a call that a jump decided beforehand skips, is refused
+  after the walk; the `latest` case bpf-prog-references checks it. A
+  program's BTF, which callbacks need, is being added. The calls and the
+  stack are master's where the test machines' 7.0 differs,
   so the unit tests alone check them: a recursive call is refused before
   the walk ("recursive call from () to ()", `EINVAL`; 7.0 refuses it as the
   walk goes 9 frames deep, `E2BIG`), calls go 16 frames deep (8 in 7.0),

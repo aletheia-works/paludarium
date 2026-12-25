@@ -733,6 +733,8 @@ mod linux {
         bpf_prog_pin => ("bpf-prog-pin", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_ranges => ("bpf-prog-ranges", "bpf-prog", root),
+        // It needs CAP_BPF. It compares the log's trace and explanations.
+        bpf_prog_references => ("bpf-prog-references", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_rewrites => ("bpf-prog-rewrites", "bpf-prog", root),
         // Its maps need CAP_BPF.

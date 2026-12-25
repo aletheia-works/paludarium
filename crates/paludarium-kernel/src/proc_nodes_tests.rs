@@ -1587,6 +1587,134 @@ fn a_restricted_walk_is_in_the_proc_that_is_seen() {
         }
     }
 }
+/// A walk with `RESOLVE_*` flags from a descriptor of a proc file system that
+/// the caller may search opens the names at its root, though another that is
+/// closed to the caller is mounted on `/proc`.
+#[test]
+fn a_restricted_walk_asks_nothing_of_the_proc_at_slash_proc() {
+    const O_PATH: u64 = 0o10_000_000;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/s", [0o755, 0]), 0);
+    let kind = e.put(4, "proc");
+    for at in ["/tmp/s", "/proc"] {
+        let place = e.put(5, at);
+        assert_eq!(e.call(MOUNT, [kind, place, kind, 0, 0]), 0, "{at}");
+    }
+    assert_eq!(e.on(CHMOD, "/proc", [0o700, 0]), 0);
+    let from = e.on(OPEN, "/tmp/s", [O_PATH, 0]);
+    assert!(from >= 0, "{from}");
+    become_user(&mut e, 1000);
+    assert_eq!(e.on(OPEN, "/proc/uptime", [0, 0]), EACCES);
+    let mut wrong = Vec::new();
+    for resolve in [1u64, 2, 4, 8, 16] {
+        for name in [".", "uptime", "self", "self/.", "1/comm"] {
+            // `self` is a symbolic link.
+            let wanted = if resolve == 4 && name.starts_with("self") {
+                -40
+            } else {
+                0
+            };
+            for flags in [O_PATH, 0] {
+                for (i, word) in [flags, 0, resolve].into_iter().enumerate() {
+                    let at = GuestAddr(OUT + i as u64 * 8);
+                    e.m.write(at, &word.to_le_bytes()).unwrap();
+                }
+                let path = e.put(0, name);
+                let fd = e.call(437, [from as u64, path, OUT, 24, 0]);
+                if fd.min(0) != wanted {
+                    wrong.push(format!("{name} {resolve} {flags:o}: {fd}"));
+                }
+                if fd >= 0 {
+                    e.call(CLOSE, [fd as u64, 0, 0, 0, 0]);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// A walk with `RESOLVE_*` flags from a directory of a mounted proc file
+/// system stays on that mount, whatever is mounted over it since: what it opens
+/// keeps that one in use and not the one on top, has its options, and is as
+/// read-only as it is.
+#[test]
+fn a_restricted_walk_stays_on_the_mount_it_starts_on() {
+    const O_PATH: u64 = 0o10_000_000;
+    const UMOUNT2: u64 = 166;
+    const CLOSE: u64 = 3;
+    const CHDIR: u64 = 80;
+    const MS_BIND: u64 = 4096;
+    const AT_FDCWD: u64 = -100i64 as u64;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/s", [0o755, 0]), 0);
+    let mut wrong = Vec::new();
+    let restricted = |e: &mut Env, dir: u64, name: &str, flags: u64, resolve: u64| {
+        for (i, word) in [flags, 0, resolve].into_iter().enumerate() {
+            let at = GuestAddr(OUT + i as u64 * 8);
+            e.m.write(at, &word.to_le_bytes()).unwrap();
+        }
+        let name = e.put(0, name);
+        e.call(437, [dir, name, OUT, 24, 0])
+    };
+    for on in ["/proc", "/tmp/s"] {
+        for (cwd, bind) in [(false, true), (false, false), (true, true), (true, false)] {
+            for resolve in [1, 2, 4, 8, 16] {
+                for name in [".", "sysvipc/.", "sysvipc/..", "sysvipc", ".."] {
+                    // `..` leads out, but where the walk has the directory as its
+                    // root.
+                    if name == ".." && resolve != 16 {
+                        continue;
+                    }
+                    let row = format!("{on} cwd={cwd} bind={bind} {name} {resolve}");
+                    let (kind, at) = (e.put(4, "proc"), e.put(5, on));
+                    let options = e.put(6, "subset=pid");
+                    assert_eq!(e.call(MOUNT, [kind, at, kind, 1, 0]), 0, "{row}");
+                    let from = if cwd {
+                        assert_eq!(e.on(CHDIR, on, [0, 0]), 0);
+                        AT_FDCWD
+                    } else {
+                        e.on(OPEN, on, [O_PATH, 0]) as u64
+                    };
+                    let over = if bind {
+                        [at, at, 0, MS_BIND, 0]
+                    } else {
+                        [kind, at, kind, 0, options]
+                    };
+                    assert_eq!(e.call(MOUNT, over), 0, "{row}");
+                    let write = restricted(&mut e, from, "1/comm", 1, resolve);
+                    let shown = restricted(&mut e, from, "uptime", 0, resolve);
+                    if shown < 0 {
+                        wrong.push(format!("{row}: uptime {shown}"));
+                    }
+                    e.call(CLOSE, [shown as u64, 0, 0, 0, 0]);
+                    let fd = restricted(&mut e, from, name, O_PATH, resolve);
+                    if cwd {
+                        assert_eq!(e.on(CHDIR, "/", [0, 0]), 0);
+                    } else {
+                        assert_eq!(e.call(CLOSE, [from, 0, 0, 0, 0]), 0);
+                    }
+                    let covering = e.on(UMOUNT2, on, [0, 0]);
+                    let covered = e.on(UMOUNT2, on, [0, 0]);
+                    // `..` comes back to the root, and onto what covers it: the
+                    // second `umount2` finds that one there still.
+                    let expected = match (name, resolve) {
+                        ("sysvipc/..", 1) => (-18, -30, 0, 0),
+                        ("sysvipc/.." | "..", _) => (0, -30, -16, -16),
+                        _ => (0, -30, 0, -16),
+                    };
+                    if (fd.min(0), write, covering, covered) != expected {
+                        wrong.push(format!("{row}: {fd} {write} {covering} {covered}"));
+                    }
+                    e.call(CLOSE, [fd as u64, 0, 0, 0, 0]);
+                    if write >= 0 {
+                        e.call(CLOSE, [write as u64, 0, 0, 0, 0]);
+                    }
+                    while e.on(UMOUNT2, on, [0, 0]) == 0 {}
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
 /// What a walk with `RESOLVE_*` flags opens from a descriptor of a mounted
 /// proc file system keeps the mount in use once that descriptor is closed.
 #[test]

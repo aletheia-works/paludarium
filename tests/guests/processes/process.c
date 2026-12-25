@@ -43884,7 +43884,7 @@ static void procm_found(int dir, const char *path, int flags, unsigned long long
    and `M` elsewhere, the second closed to the caller; first with none on
    `/proc`. It runs as the first process of a PID namespace, whose numbers they
    show. Left out, as limitations.md says: an open one over a closed one, and
-   `m` while one is on `/proc`. */
+   without a flag `m` while one is on `/proc`. */
 static void procm_roots(void) {
     static const char *named[] = {"/proc", "/proc/", "/proc/.", "/proc/./", "/proc/uptime", "/proc/self", "/proc/self/.", "/proc/self/cwd", "/proc/1/cwd", "/proc/1/comm", "/proc/../proc", "/proc/../proc/uptime"};
     static const char *below[] = {"", ".", "./", "./.", "uptime", "self", "self/.", "self/cwd", "1/cwd", "1/comm"};
@@ -43936,10 +43936,13 @@ static void procm_roots(void) {
                     printf("\n");
                 }
                 for (int d = 0; d < 3; d++) {
-                    if (d == (k ? 1 : 0)) continue;
+                    if (!d && !k) continue;
                     for (int p = 0; p < 10; p++) {
                         printf("roots %d %s %s:", k, dirs[d], below[p]);
-                        for (int i = 0; i < 12; i++) procm_found(at[d], below[p], i < 6 ? O_PATH : O_RDONLY, resolve[i % 6], devices);
+                        for (int i = 0; i < 12; i++) {
+                            if (d == 1 && k && !resolve[i % 6]) continue;
+                            procm_found(at[d], below[p], i < 6 ? O_PATH : O_RDONLY, resolve[i % 6], devices);
+                        }
                         printf("\n");
                     }
                 }
@@ -43956,6 +43959,98 @@ static void procm_roots(void) {
     rmdir(open_one);
     rmdir(shut_one);
     printf("roots: ended=%d left=%d\n", status, procm_result(rmdir(base)));
+}
+/* What an open finds where a mount covers what the walk goes through, and which
+   mount that keeps in use. `over`: from a descriptor (`fd`) or the working
+   directory (`cwd`) at the root of a proc file system that is covered since, by a
+   bind mount of itself (`bind`) or by another proc (`proc`): the error of
+   `umount2` of the covering one, then of the covered. `in`: a file in it that
+   `/dev/null` (`n`), another file of `/proc` (`v`) or a directory (`d`) covers,
+   with what was opened, and the error of `umount2` of the covering one. `ro`:
+   opens to write by a read-only mount. Left out, as limitations.md says: `over`
+   without a flag, and `..` out of the file system. */
+static void procm_covered(void) {
+    static const char *names[] = {".", "uptime", "self/fd", "sysvipc/..", "sysvipc/../uptime", ".."}, *over[] = {"bind", "proc"}, *from[] = {"fd", "cwd"};
+    static const char *source[] = {"/dev/null", "version", "sys"}, *point[] = {"uptime", "uptime", "sysvipc"};
+    static const char *in[] = {"uptime", "uptime", "sysvipc/kernel"};
+    static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
+    char base[] = "/tmp/covered-XXXXXX", at[2][40] = {"/proc"}, a[80], b[80], text[2];
+    if (!mkdtemp(base)) return;
+    snprintf(at[1], sizeof at[1], "%s/m", base);
+    if (mkdir(at[1], 0755)) return;
+    fflush(stdout);
+    pid_t apart = fork();
+    if (!apart) {
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+        for (int w = 1; w >= 0; w--) {
+            for (int k = 0; k < 24; k++) {
+                printf("covered %c over=%s %s %s:", "bm"[w], over[k & 1], from[k >> 1 & 1], names[k >> 2]);
+                for (int i = k >> 2 == 5 ? 5 : 1; i < 6; i++) {
+                    int first = procm_result(mount("proc", at[w], "proc", 0, NULL));
+                    int start = k & 2 ? AT_FDCWD : open(at[w], O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    if (k & 2 && chdir(at[w])) printf(" chdir=%d", errno);
+                    int second = procm_result(k & 1 ? mount("proc", at[w], "proc", 0, NULL) : mount(at[w], at[w], NULL, MS_BIND, NULL));
+                    unsigned long long how[3] = {O_PATH, 0, resolve[i]};
+                    long fd = syscall(437, start, names[k >> 2], how, sizeof how);
+                    printf(" %d", procm_result(fd < 0));
+                    if (first || second) printf("(%d,%d)", first, second);
+                    if (k & 2 ? chdir("/") : close(start)) printf(" left=%d", errno);
+                    int covering = procm_result(umount2(at[w], 0)), covered = procm_result(umount2(at[w], 0));
+                    printf(":%d,%d", covering, covered);
+                    if (fd >= 0) close(fd);
+                    for (int left = !!covering + !!covered; left > 0; left--) umount2(at[w], MNT_DETACH);
+                }
+                printf("\n");
+            }
+            printf("covered %c ro:", "bm"[w]);
+            for (int i = 0; i < 6; i++) {
+                int first = procm_result(mount("proc", at[w], "proc", MS_RDONLY, NULL));
+                int start = open(at[w], O_PATH | O_DIRECTORY | O_CLOEXEC);
+                unsigned long long how[3] = {O_WRONLY, 0, resolve[i]};
+                long fd = syscall(437, start, "self/comm", how, sizeof how);
+                printf(" %d", procm_result(fd < 0));
+                if (first) printf("(%d)", first);
+                if (fd >= 0) close(fd);
+                close(start);
+                umount2(at[w], MNT_DETACH);
+            }
+            printf("\n");
+            for (int k = 0; k < 6; k++) {
+                int what = k % 3;
+                printf("covered %c in=%c %s:", "bm"[w], "nvd"[what], from[k / 3]);
+                for (int i = 0; i < 6; i++) {
+                    int first = procm_result(mount("proc", at[w], "proc", 0, NULL));
+                    int start = k > 2 ? AT_FDCWD : open(at[w], O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    if (k > 2 && chdir(at[w])) printf(" chdir=%d", errno);
+                    snprintf(a, sizeof a, what ? "%s/%s" : "%s", what ? at[w] : source[0], source[what]);
+                    snprintf(b, sizeof b, "%s/%s", at[w], point[what]);
+                    int second = procm_result(mount(a, b, NULL, MS_BIND, NULL));
+                    unsigned long long how[3] = {O_RDONLY, 0, resolve[i]};
+                    long fd = syscall(437, start, in[what], how, sizeof how);
+                    printf(" %d", procm_result(fd < 0));
+                    if (first || second) printf("(%d,%d)", first, second);
+                    struct stat st = {0};
+                    if (fd >= 0 && !fstat(fd, &st)) {
+                        long n = S_ISREG(st.st_mode) ? read(fd, text, 1) : 0;
+                        printf("%c", S_ISCHR(st.st_mode) ? 'n' : S_ISDIR(st.st_mode) ? 'd' : n == 1 && text[0] == 'L' ? 'v' : 'u');
+                    }
+                    if (k > 2 ? chdir("/") : close(start)) printf(" left=%d", errno);
+                    int busy = procm_result(umount2(b, 0));
+                    printf(":%d", busy);
+                    if (fd >= 0) close(fd);
+                    if (busy) umount2(b, MNT_DETACH);
+                    umount2(at[w], MNT_DETACH);
+                }
+                printf("\n");
+            }
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 1;
+    if (apart > 0) waitpid(apart, &status, 0);
+    rmdir(at[1]);
+    printf("covered: ended=%d left=%d\n", status, procm_result(rmdir(base)));
 }
 /* Whether a file in a proc file system keeps the mount it was opened through in
    use, once the descriptor that the walk started from is closed: `b` mounted on
@@ -44236,6 +44331,7 @@ static void procm_link_edges(const char *dir) {
     procm_crossings(sleeper);
     procm_roots();
     procm_kept();
+    procm_covered();
     procm_walk_ends(procs[1], sleeper);
     walk_tables(procs[1]);
     pid_t child = fork();

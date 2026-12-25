@@ -8,7 +8,7 @@
 //! opened there, which keeps it ([`crate::files::Descriptor`]); the files'
 //! contents take it when they are opened. The kernel's own `/proc`, and a
 //! path that came through no such mount, shows the first PID namespace.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::namespaces::Namespace;
@@ -212,6 +212,26 @@ thread_local! {
     /// The proc file system the system call running on this thread reached
     /// a file of, if not the kernel's own.
     static CURRENT: RefCell<Option<Arc<View>>> = const { RefCell::new(None) };
+    /// The device of the one an `openat2` walk ended in, while the rest of the
+    /// open takes a path in `/proc` as a file's own there.
+    static ENDED_IN: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Until [`end_own_paths`], a path in `/proc` is a file's own in the running
+/// call's proc file system, whatever is mounted at `/proc` now.
+pub(crate) fn begin_own_paths() {
+    ENDED_IN.set(current().map(|view| view.device));
+}
+/// A path in `/proc` is looked for among the mounts again.
+pub(crate) fn end_own_paths() {
+    ENDED_IN.set(None);
+}
+/// Whether a path in `/proc` is a file's own ([`begin_own_paths`]): not once
+/// the call went on into another proc file system.
+pub(crate) fn own_paths() -> bool {
+    ENDED_IN
+        .get()
+        .is_some_and(|device| current().is_some_and(|view| view.device == device))
 }
 
 /// What the running system call's proc file system shows, none for the
@@ -235,6 +255,7 @@ pub(crate) fn restore(view: Option<Arc<View>>) {
 /// no file of the kernel's through a mount.
 pub(crate) fn reset() {
     CURRENT.with(|current| *current.borrow_mut() = None);
+    end_own_paths();
     REACHED.with(|reached| reached.borrow_mut().clear());
 }
 /// The host thread runs no guest thread any more ([`crate::end_host_thread`]).

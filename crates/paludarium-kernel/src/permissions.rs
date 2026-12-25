@@ -564,6 +564,11 @@ fn walk_on(
                 continue;
             }
         }
+        // The root of the proc file system an `openat2` walk ended in was searched
+        // just now. What the file system shows at `/proc` may be another's.
+        if here == b"/proc" && crate::proc_mounts::own_paths() {
+            return Ok(Found::default());
+        }
         if in_proc.is_some() && crate::files::generated(&here) {
             match &part[..] {
                 b"." => continue,

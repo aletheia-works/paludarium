@@ -3175,7 +3175,10 @@ still follow 7.0 and are moving to master
   the program to ask again. The transmit timestamps of a UDP socket
   (`SO_TIMESTAMPING`) count until they are read; one that does not fit beside
   its datagram is lost, as one that finds the receive buffer full is, and no
-  process is ended. Whether Linux counts them was not measured. What TCP
+  process is ended. A datagram a socket sends to itself finds the place of
+  such a timestamp taken all the same, as where the timestamp is kept: it is
+  dropped where the receive buffer has no room for both. Whether Linux counts
+  them was not measured. What TCP
   sockets hold, their transmit timestamps included, is not counted yet, nor
   the messages of a netlink dump still to come, those `mq_notify` queues on a
   netlink socket, or what a UDP socket gathers with `UDP_CORK` or `MSG_MORE`;

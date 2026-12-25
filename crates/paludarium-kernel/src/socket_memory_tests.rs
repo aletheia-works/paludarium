@@ -1360,6 +1360,7 @@ fn segments_past_the_receive_buffer_are_lost() {
     assert!(each <= 2304 && 2 * each > 2304, "{each}");
     assert_eq!(send(&mut f, from, 1500), 1500);
     assert_eq!(internet(&f, to, |s| s.buffered() as u64), each);
+    assert_eq!(internet(&f, to, |s| s.dropped()), 2);
     assert_eq!(meter.used(), each);
     assert_eq!(receive_bytes(&mut f, to, 1500, 0), 500);
     let again = Errno::EAGAIN.to_syscall_return();
@@ -1465,15 +1466,18 @@ fn an_error_that_does_not_fit_leaves_another_s_room_alone() {
     let full = PLENTY - truesize(500);
     assert!(meter.take(full - held));
     let [from, other, other_to] = [from, other, other_to].map(|fd| shared(&f, fd));
-    while_another(
-        || {
-            let _ = from.write(&[1; 500]);
-        },
-        || {
-            assert_eq!(other.write(&[2; 500]), Ok(500));
-            assert_eq!(other_to.read(&mut [0; 500]), Ok(500));
-        },
-    );
+    // An error is a small part of its send, so the two seldom meet.
+    for _ in 0..10 {
+        while_another(
+            || {
+                let _ = from.write(&[1; 500]);
+            },
+            || {
+                assert_eq!(other.write(&[2; 500]), Ok(500));
+                assert_eq!(other_to.read(&mut [0; 500]), Ok(500));
+            },
+        );
+    }
     assert_eq!(meter.used(), full);
 }
 
@@ -1559,6 +1563,8 @@ fn a_datagram_to_a_group_comes_to_all_or_none() {
     };
     while_another(|| send(&one), || send(&other));
     assert_eq!(came(&f), [0; 3]);
+    // It came to none, so none dropped it.
+    assert_eq!(to.map(|fd| internet(&f, fd, |s| s.dropped())), [0; 3]);
     assert_eq!(meter.used(), rest + 1);
 }
 

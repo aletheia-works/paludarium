@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -230,6 +231,115 @@ static int changed_by_another_open(void) {
     printf("by its path: %d\n", open("/proc/net/dev", O_RDONLY) < 0 ? errno : 0);
     return 0;
 }
+/* Each file of a process's directory, opened again once it has ended. */
+static int each_file(void) {
+    static const char *const names[] = {
+        "status", "stat", "cmdline", "environ", "auxv", "limits", "statm", "comm", "maps", "smaps",
+        "smaps_rollup", "numa_maps", "pagemap", "mem", "clear_refs", "io", "oom_score", "oom_adj",
+        "oom_score_adj", "coredump_filter", "cgroup", "loginuid", "sessionid", "timerslack_ns",
+        "timers", "arch_status", "autogroup", "ksm_merging_pages", "ksm_stat", "personality",
+        "wchan", "schedstat", "sched", "syscall", "mounts", "mountinfo", "mountstats", "uid_map",
+        "gid_map", "projid_map", "setgroups", "timens_offsets", "fdinfo/0",
+        "task/self/children", "task/self/comm",
+    };
+    enum { NAMES = sizeof names / sizeof *names };
+    char path[64], byte;
+    int probe = dup(0);
+    close(probe);
+    int pid = syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    if (pid < 0) return 1;
+    if (pid == 0) {
+        for (int i = 0; i < NAMES; i++) {
+            sprintf(path, "/proc/self/%s", names[i]);
+            if (!strncmp(names[i], "task/self/", 10))
+                sprintf(path, "/proc/thread-self/%s", names[i] + 10);
+            int fd = open(path, strcmp(names[i], "clear_refs") ? O_RDONLY : O_WRONLY);
+            if (fd < 0) printf("%s: errno %d\n", names[i], errno);
+            if (fd != probe + i) dup2(0, probe + i);
+        }
+        _exit(0);
+    }
+    printf("opened: %d\n", wait_for(pid));
+    for (int i = 0; i < NAMES; i++) {
+        struct stat held = {0}, place = {0};
+        sprintf(path, "/proc/self/fd/%d", probe + i);
+        int fd = open(path, O_RDONLY);
+        printf("%s: read %d", names[i], fd < 0 ? errno : 0);
+        if (fd >= 0) {
+            ssize_t got = read(fd, &byte, 1);
+            printf(" gives %d", got < 0 ? -errno : (int)got);
+            close(fd);
+        }
+        fd = open(path, O_WRONLY);
+        printf(", write %d", fd < 0 ? errno : 0);
+        if (fd >= 0) {
+            /* A number, and an offset of a clock. */
+            ssize_t put = write(fd, "1", 1);
+            printf(" gives %d", put < 0 ? -errno : (int)put);
+            put = write(fd, "boottime 1 0", 12);
+            printf(" and %d", put < 0 ? -errno : (int)put);
+            close(fd);
+        }
+        fd = open(path, O_PATH);
+        fstat(probe + i, &held);
+        printf(", place %d", fd < 0 ? errno : 0);
+        printf(" same %d\n", !fstat(fd, &place) && held.st_ino && held.st_ino == place.st_ino);
+        close(fd);
+    }
+    return 0;
+}
+/* The place of a zombie's file that no longer opens is that file's. */
+static int a_zombies_places(void) {
+    static const char *const names[] = {"mounts", "pagemap", "mem"};
+    char path[64];
+    int pid = fork();
+    if (pid == 0) _exit(0);
+    siginfo_t gone;
+    if (waitid(P_PID, pid, &gone, WEXITED | WNOWAIT)) return 1;
+    for (int i = 0; i < 3; i++) {
+        struct stat by_path = {0}, held = {0};
+        sprintf(path, "/proc/%d/%s", pid, names[i]);
+        int fd = open(path, O_PATH);
+        printf("%s: place %d, ", names[i], fd < 0 ? errno : 0);
+        int r = stat(path, &by_path) || fstat(fd, &held);
+        printf("same %d\n", !r && held.st_ino && held.st_ino == by_path.st_ino);
+    }
+    return wait_for(pid);
+}
+/* The same of a second proc mount, whose files are others. */
+static int on_another_mount(void) {
+    char by[64], text[512];
+    struct stat s;
+    static const char *const paths[] = {"/tmp/thread-self", "/tmp/thread-self/stat",
+                                        "/tmp/thread-self/fd", "/proc/thread-self/stat"};
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    if (mount("proc", "/tmp", "proc", 0, NULL)) return 2;
+    int probe = dup(0);
+    close(probe);
+    int pid = syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    if (pid < 0) return 3;
+    if (pid == 0) {
+        for (int i = 0; i < 4; i++)
+            if (open(paths[i], O_RDONLY) != probe + i) _exit(1);
+        _exit(0);
+    }
+    ended = pid;
+    printf("opened: %d\n", wait_for(pid));
+    for (int looked = 0; looked < 3; looked++) {
+        /* By a name, which unlinks that file. */
+        if (looked) {
+            int r = fstatat(probe, looked == 1 ? "stat" : "fd", &s, 0);
+            printf("lookup %d\n", r ? errno : 0);
+        }
+        for (int i = 0; i < 4; i++) {
+            sprintf(by, "/proc/self/fd/%d", probe + i);
+            show(paths[i], text, readlink(by, text, sizeof text - 1));
+            sprintf(by, "/tmp/self/fd/%d", probe + i);
+            show("by the other", text, readlink(by, text, sizeof text - 1));
+        }
+    }
+    return 0;
+}
 static void in_a_child(const char *what, int (*run)(void)) {
     int pid = fork();
     if (pid == 0) _exit(run());
@@ -291,6 +401,9 @@ int main(void) {
     look_at_all();
     in_a_child("another user namespace", in_another_user_namespace);
     in_a_child("changed by another open", changed_by_another_open);
+    in_a_child("each file", each_file);
+    in_a_child("a zombie's places", a_zombies_places);
+    in_a_child("another mount", on_another_mount);
     in_a_child("the last lookup's owner", owned_by_the_last_lookup);
     return 0;
 }

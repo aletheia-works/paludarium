@@ -521,7 +521,9 @@ still follow 7.0 and are moving to master
   directory, any other call and `openat2` with `RESOLVE_*` flags look it up
   again by its path. That gives `ENOENT`, `ESRCH` for the process's directory
   as the root, or the directory of a new task given the same ID, where Linux
-  finds the old directory. Such a `task` keeps the owner the task had when the
+  finds the old directory. In another `proc` mount than `/proc`, `.`, `..` and
+  the working directory of such a task are always looked up again so; that is
+  being implemented. Such a `task` keeps the owner the task had when the
   directory the walk started from was taken, where Linux keeps the one its
   last lookup gave it. Below `net` there, names are `ENOENT` and `..` leads
   out, where Linux still finds them. Another root's `/proc` or `/dev` shows

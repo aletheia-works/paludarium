@@ -278,6 +278,10 @@ fn a_zombies_file_that_does_not_open_has_a_place() {
             assert_eq!(e.on(OPEN, &by, [0, 0]), refused, "{by}");
             let place = open(&mut e, &by, PATH_ONLY);
             assert_eq!(link(&mut e, place), format!("/proc/{pid}/{name}"));
+            assert_eq!(e.call(FSTAT, [place, OUT, 0, 0, 0]), 0);
+            let number = e.m.read_u64(GuestAddr(OUT + 8)).unwrap();
+            assert_eq!(e.on(STAT, &format!("/proc/{pid}/{name}"), [OUT, 0]), 0);
+            assert_eq!(e.m.read_u64(GuestAddr(OUT + 8)).unwrap(), number);
             let again = format!("/proc/self/fd/{place}");
             assert_eq!(e.on(OPEN, &again, [0, 0]), refused, "{by}");
         }
@@ -352,5 +356,78 @@ fn a_namespaces_file_is_on_another_device_than_proc() {
         let path = format!("/proc/self/ns/{name}");
         assert_eq!(device(LSTAT, &path), proc, "{name}");
         assert_ne!(device(STAT, &path), proc, "{name}");
+    }
+}
+/// A lookup from a thread's directory marks the file of its own mount, by
+/// whichever mount the link is read.
+#[test]
+fn a_lookup_unlinks_the_file_of_its_own_mount() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+    let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/p"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    let paths = ["/tmp/p/thread-self", "/tmp/p/thread-self/stat"];
+    let more = ["/tmp/p/thread-self/fd", "/proc/thread-self/stat"];
+    let (pid, held) = opened_by_the_ended(&mut e, |other| {
+        [paths, more].map(|two| two.map(|path| open(other, path, 0)))
+    });
+    let [[thread, stat], [fds, other_stat]] = held;
+    let names = |e: &mut Env, fd| {
+        let own = link(e, fd);
+        let length = e.on(READLINK, &format!("/tmp/p/self/fd/{fd}"), [OUT, ROOM]);
+        assert_eq!(text(e, length), own);
+        own
+    };
+    let below = format!("{pid}/task/{pid}");
+    assert_eq!(names(&mut e, stat), format!("/tmp/p/{below}/stat"));
+    assert_eq!(names(&mut e, fds), format!("/tmp/p/{below}/fd"));
+    for name in ["stat", "fd"] {
+        assert_eq!(whose(&mut e, thread, name), -2);
+    }
+    assert_eq!(
+        names(&mut e, stat),
+        format!("/tmp/p/{below}/stat (deleted)")
+    );
+    assert_eq!(names(&mut e, fds), format!("/tmp/p/{below}/fd (deleted)"));
+    assert_eq!(names(&mut e, other_stat), format!("/proc/{below}/stat"));
+}
+#[test]
+fn an_ended_processs_file_opened_again_answers_by_its_kind() {
+    let mut e = Env::new();
+    let rows = [
+        ("status", -3, -22),
+        ("comm", -3, -3),
+        ("clear_refs", -22, -3),
+        ("loginuid", -3, -1),
+        ("timens_offsets", -3, -22),
+    ];
+    let (_, held) = opened_by_the_ended(&mut e, |other| {
+        rows.map(|(name, ..)| open(other, &format!("/proc/self/{name}"), 0))
+    });
+    for ((name, read, write), fd) in rows.into_iter().zip(held) {
+        let by = format!("/proc/self/fd/{fd}");
+        let again = open(&mut e, &by, 0);
+        assert_eq!(e.call(PREAD, [again, OUT, 1, 0, 0]), read, "{name}");
+        let again = open(&mut e, &by, 1);
+        let one = e.put(3, "1");
+        assert_eq!(e.call(1, [again, one, 1, 0, 0]), write, "{name}");
+    }
+}
+/// These ask for their task before their mode, whoever opens them.
+#[test]
+fn an_ended_tasks_fdinfo_and_threads_comm_do_not_open() {
+    let mut e = Env::new();
+    let paths = ["/proc/self/fdinfo/0", "/proc/thread-self/comm"];
+    let (_, held) = opened_by_the_ended(&mut e, |other| paths.map(|path| open(other, path, 0)));
+    for user in [0, 1000] {
+        assert_eq!(e.call(SETRESUID, [user, user, user, 0, 0]), 0);
+        assert_eq!(e.call(PRCTL, [4, 1, 0, 0, 0]), 0);
+        for fd in held {
+            let by = format!("/proc/self/fd/{fd}");
+            for flags in [0, 1] {
+                assert_eq!(e.on(OPEN, &by, [flags, 0]), -3, "{user} {flags}");
+            }
+            open(&mut e, &by, PATH_ONLY);
+        }
     }
 }

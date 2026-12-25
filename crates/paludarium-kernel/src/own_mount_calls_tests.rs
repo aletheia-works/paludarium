@@ -527,6 +527,14 @@ fn each_kind_of_the_kernels_files_goes_by_its_own_mount() {
 #[test]
 fn a_change_by_a_descriptor_is_of_the_file_it_checked() {
     use std::sync::atomic::{AtomicBool, Ordering};
+    /// Ends the other thread also where a check here panics, as the scope
+    /// waits for it.
+    struct Ends<'a>(&'a AtomicBool);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let mut e = made();
     assert_eq!(e.on(MKNOD, &format!("{A}/other"), [0o100_644, 0]), 0);
     let (file, path) = (format!("{A}/f"), format!("{A}/other"));
@@ -548,6 +556,7 @@ fn a_change_by_a_descriptor_is_of_the_file_it_checked() {
     let other = e.k.files.for_clone(true, true).unwrap();
     let done = &AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _ends = Ends(done);
         scope.spawn(move || {
             while !done.load(Ordering::Relaxed) {
                 for from in [only_path, open] {
@@ -568,7 +577,6 @@ fn a_change_by_a_descriptor_is_of_the_file_it_checked() {
                 ((got != 0 && got != EBADF) || state(&e) != before).then_some((n, got))
             })
         });
-        done.store(true, Ordering::Relaxed);
         assert_eq!(wrong, None);
     });
 }

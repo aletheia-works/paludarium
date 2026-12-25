@@ -14417,7 +14417,7 @@ fn open_path(
                 c.files.fs().open(p, flags, mode & !c.files.umask())
             })
         };
-        match emptying(c, flags, open) {
+        match emptying(c, flags, open, Some(p)) {
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
@@ -14659,17 +14659,18 @@ fn open_itself(
         0o140000 => return Err(ENXIO),
         _ => {}
     }
-    emptying(c, flags, |c| {
-        crate::leases::breaking(c, flags, |_| d.file.reopen(flags))
-    })
+    let open = |c: &mut Context<'_>| crate::leases::breaking(c, flags, |_| d.file.reopen(flags));
+    emptying(c, flags, open, None)
 }
 /// The file `open` opens with `flags`, whose `O_TRUNC` takes its set-ID bits
 /// and file capabilities with its bytes, one change to its watches
-/// (`handle_truncate`).
+/// (`handle_truncate`): those of the file that `path` leads to, or without
+/// one of the open file.
 fn emptying(
     c: &mut Context<'_>,
     flags: u32,
     open: impl FnOnce(&mut Context<'_>) -> Result<Arc<dyn FileHandle>, Errno>,
+    path: Option<&[u8]>,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
     const O_TRUNC: u32 = 0o1000;
     if flags & (O_TRUNC | O_PATH) != O_TRUNC {
@@ -14681,7 +14682,13 @@ fn emptying(
         Ok::<_, Errno>(file)
     });
     let file = file?;
-    file.notify_change(told);
+    match path {
+        Some(path) => {
+            let fs = c.files.fs();
+            c.files.caches.notify.changed(&*fs, path, true, told);
+        }
+        None => file.notify_change(told),
+    }
     Ok(file)
 }
 /// Whether `path` is one of the generated files, which no filesystem holds.

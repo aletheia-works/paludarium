@@ -94,6 +94,42 @@ static void one(int way, unsigned mode, int capable, unsigned who) {
     if (pid < 0 || waitpid(pid, &status, 0) != pid || status) printf("a child ended with %#x\n", (unsigned)status);
     check("unlink", unlink("d/f"));
 }
+/* A change through the link l/k to the file o/f on another mount: the folder
+ * of the file hears of it, the link's does not. */
+static void across(int way, unsigned mode) {
+    static const char *const names[] = {"open", "open to read", "truncate", "ftruncate", "fallocate", "write"};
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(20);
+        int made = open("o/f", O_RDWR | O_CREAT | O_EXCL, 0600);
+        check("make", made < 0 || write(made, "bytes", 5) != 5 || close(made));
+        check("chown", chown("o/f", 1000, 2000));
+        check("chmod", chmod("o/f", mode));
+        int file = inotify_init1(IN_NONBLOCK), folder = inotify_init1(IN_NONBLOCK), link = inotify_init1(IN_NONBLOCK);
+        check("watch", inotify_add_watch(file, "o/f", IN_ALL_EVENTS) < 0);
+        check("watch", inotify_add_watch(folder, "o", IN_ALL_EVENTS) < 0);
+        check("watch", inotify_add_watch(link, "l", IN_ALL_EVENTS) < 0);
+        check("setresuid", setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000));
+        int fd = way < 3 ? -1 : open("l/k", O_RDWR);
+        long got = way == 0 ? open("l/k", O_WRONLY | O_TRUNC)
+                   : way == 1 ? open("l/k", O_RDONLY | O_TRUNC)
+                   : way == 2 ? truncate("l/k", 2)
+                   : way == 3 ? ftruncate(fd, 2)
+                   : way == 4 ? fallocate(fd, 0, 0, 100)
+                              : write(fd, "x", 1);
+        printf("across mounts, %s %04o: %d", names[way], mode, got < 0 ? errno : 0);
+        heard("file", file);
+        heard("folder", folder);
+        heard("the link's folder", link);
+        printf("\n");
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || status) printf("a child ended with %#x\n", (unsigned)status);
+    check("unlink", unlink("o/f"));
+}
 int main(void) {
     char dir[] = "/tmp/set-id-events-XXXXXX";
     alarm(100);
@@ -116,7 +152,13 @@ int main(void) {
             one((int)way, modes[i / 2], i % 2, 0);
         }
     }
-    check("clean", chdir("/") || umount(dir) || rmdir(dir));
+    check("other mount", mkdir("o", 0755) || mount("o", "o", "tmpfs", 0, "mode=0755") || mkdir("l", 0755) ||
+                             symlink("../o/f", "l/k"));
+    for (int way = 0; way < 6; way++) {
+        across(way, 0755);
+        across(way, 06755);
+    }
+    check("clean", umount("o") || chdir("/") || umount(dir) || rmdir(dir));
     printf("the end\n");
     return 0;
 }

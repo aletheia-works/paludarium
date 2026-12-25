@@ -220,14 +220,6 @@ pub fn mount_device(mounts: &[MountPoint], path: &[u8]) -> u64 {
         .max_by_key(|(_, m)| m.path.len())
         .map_or(1, |(i, _)| i as u64 + 1)
 }
-/// Where the walk of an open ended ([`FileSystem::open_on_device`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reached {
-    /// The device that tells the file from those of the same inode number.
-    pub device: u64,
-    /// The device of the mount among [`FileSystem::mounts`] it is in.
-    pub mount: u64,
-}
 pub trait FileSystem: HostFs {
     /// This filesystem seen by a process whose root is the directory at
     /// `root`, a resolved path from the machine's root ([`HostFs::root`]):
@@ -252,11 +244,6 @@ pub trait FileSystem: HostFs {
     /// The mounts, root first, for `/proc/self/mountinfo`.
     fn mounts(&self) -> Vec<MountPoint> {
         vec![MountPoint::boot(0, b"/".to_vec(), "tmpfs")]
-    }
-    /// The device of files shown in the mounts that none of
-    /// [`Self::mounts`] has, if there can be any.
-    fn unlisted_device(&self) -> Option<u64> {
-        None
     }
     /// The device of the mount holding `path`, as `stat` gives it
     /// (`st_dev`): of the longest mount point here.
@@ -334,13 +321,14 @@ pub trait FileSystem: HostFs {
     ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
         Ok((self.open(path, flags, mode)?, None))
     }
-    /// [`HostFs::open`], and where its walk ended where the open knows it.
+    /// [`HostFs::open`], and the device of the mount among [`Self::mounts`]
+    /// that the file is on where the open knows it.
     fn open_on_device(
         &self,
         path: &[u8],
         flags: u32,
         mode: u32,
-    ) -> Result<(Arc<dyn FileHandle>, Option<Reached>), Errno> {
+    ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
         Ok((self.open(path, flags, mode)?, None))
     }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
@@ -892,6 +880,44 @@ impl MemFs {
     pub fn number_from(&self, first: u64) {
         let mut tree = lock(&self.tree);
         tree.next = tree.next.max(first);
+    }
+    /// Numbers what is below the directory `at`, and the files made from now
+    /// on, `by` higher: those another file system shows among its own, which
+    /// may have files of the same numbers.
+    pub(crate) fn renumber_below(&self, at: &[u8], by: u64) {
+        let mut tree = lock(&self.tree);
+        let mut moved = BTreeMap::new();
+        let mut queue: Vec<u64> = tree.resolve(at, false).into_iter().collect();
+        while let Some(id) = queue.pop() {
+            let Some(node) = tree.nodes.get(&id) else {
+                continue;
+            };
+            if let Kind::Dir(children) = &lock(node).kind {
+                for &child in children.values().filter(|&&child| child < by) {
+                    if moved.insert(child, child + by).is_none() {
+                        queue.push(child);
+                    }
+                }
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        for (&from, &to) in &moved {
+            if let Some(node) = tree.nodes.remove(&from) {
+                tree.nodes.insert(to, node);
+            }
+        }
+        for node in tree.nodes.values() {
+            if let Kind::Dir(children) = &mut lock(node).kind {
+                for child in children.values_mut() {
+                    *child = *moved.get(child).unwrap_or(child);
+                }
+            }
+        }
+        if tree.next < by {
+            tree.next += by;
+        }
     }
     /// Counts `n` inodes more as taken for good: those of files of its file
     /// system that something else makes, as the kernel's nodes in `/dev`.

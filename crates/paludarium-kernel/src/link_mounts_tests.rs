@@ -312,7 +312,8 @@ impl Row {
         }
         e
     }
-    /// A file of the inode number of the row's in the other file system.
+    /// A file of the inode number of the row's in the other file system, or
+    /// of the one it would have had were it not kept in memory.
     fn beside(&self, e: &mut Env) -> String {
         let inode = |e: &mut Env, path: &str| {
             assert_eq!(e.on(STAT, path, [OUT, 0]), 0, "{path}");
@@ -322,7 +323,9 @@ impl Row {
         for i in 0..80 {
             let path = format!("{}/beside{i}", self.beside.trim_end_matches('/'));
             assert_eq!(e.on(MKNOD, &path, [0o100_644, 0]), 0, "{path}");
-            if inode(e, &path) == own {
+            let other = inode(e, &path);
+            assert!(!self.file.0.is_empty() || other != own, "{}", self.name);
+            if other == own % (1 << 47) {
                 return path;
             }
         }
@@ -381,7 +384,12 @@ fn a_file_is_one_to_all_that_keep_something_of_it_wherever_it_is_mounted() {
             }
             e.m.write(GuestAddr(map), letter).unwrap();
             // The file beside it, which has bytes of its own.
-            assert_ne!(place(e, &twin).0, places[0].0, "{name} {round}");
+            let other = place(e, &twin);
+            if row.file.0.is_empty() {
+                assert_eq!(other, places[0], "one mount to all: {name} {round}");
+            } else {
+                assert_ne!(other.0, places[0].0, "{name} {round}");
+            }
             let other = e.on(OPEN, &twin, [2, 0]) as u64;
             assert_eq!(e.call(FCNTL, [other, GET_HINT, OUT, 0, 0]), 0);
             assert_eq!(e.m.read_u64(GuestAddr(OUT)).unwrap(), 0, "{name} {round}");
@@ -440,6 +448,42 @@ fn a_file_covered_since_its_open_tells_the_mount_it_was_opened_on() {
             text.contains(&format!("mnt_id:\t{mount}\n")),
             "{name}: {text}"
         );
+    }
+}
+/// A mount is one file system to a program, the files kept in memory that
+/// show in it too: by `st_dev`, `f_fsid`, `mountinfo` and a mark on it.
+#[test]
+fn a_file_is_of_the_file_system_of_its_folder() {
+    const STATFS: u64 = 137;
+    for row in &ROWS {
+        let mut e = row.env();
+        let (name, path) = (row.name, row.names[0]);
+        let folder = path.rsplit_once('/').unwrap().0;
+        let folder = if folder.is_empty() { "/" } else { folder };
+        let own = place(&mut e, path);
+        assert_eq!(own.0, device(&mut e, STAT, folder), "{name}");
+        let mut fsid = |path: &str| {
+            assert_eq!(e.on(STATFS, path, [OUT, 0]), 0, "{name}");
+            e.m.read_u64(GuestAddr(OUT + 56)).unwrap()
+        };
+        assert_eq!(fsid(path), fsid(folder), "{name}");
+        let info = e.on(OPEN, "/proc/self/mountinfo", [0, 0]) as u64;
+        let read = e.call(0, [info, OUT, 2048, 0, 0]) as usize;
+        let mut text = vec![0; read];
+        e.m.read(GuestAddr(OUT), &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let listed = text.lines().any(|line| {
+            let mut words = line.split(' ');
+            let id = words.next().unwrap().parse() == Ok(own.1);
+            id && words.nth(1) == Some(&format!("0:{}", own.0))
+        });
+        assert!(listed, "{name}: {own:?} in {text}");
+        // FAN_NONBLOCK, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_OPEN.
+        let group = e.call(300, [2, 0, 0, 0, 0]) as u64;
+        let at = e.put(0, folder);
+        assert_eq!(e.call(301, [group, 0x101, 0x20, HERE, at]), 0, "{name}");
+        assert!(e.on(OPEN, path, [0, 0]) >= 0);
+        assert!(e.call(0, [group, OUT, 256, 0, 0]) > 0, "{name}");
     }
 }
 /// A walk from the file's folder crosses no mount to reach it, unless one is

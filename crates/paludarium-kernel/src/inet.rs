@@ -2993,11 +2993,23 @@ struct Came {
     /// that changes ([`InetSocket::changes`]).
     others: u64,
 }
+/// What a TCP socket has been: once a listener it connects no more, and once
+/// it has begun to connect, or was accepted, it listens no more (`EINVAL`),
+/// also after a shutdown or `AF_UNSPEC` closed it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Role {
+    #[default]
+    Neither,
+    Listener,
+    Connector,
+}
 
 #[derive(Default)]
 struct State {
     // TCP.
     connection: Connection,
+    /// What the socket has been, which nothing undoes.
+    role: Role,
     stream: Option<Arc<Stream>>,
     /// The stream's failure was seen: `error` holds it until it is taken.
     noted: bool,
@@ -5518,6 +5530,29 @@ impl InetSocket {
                         self.network
                             .route(plain_to, s.source(), (device, true), keys, self.now()),
                     )?;
+                    if s.role == Role::Listener {
+                        // What no route takes is told of first.
+                        let unreachable = match dest {
+                            Dest::Veth(_, Cast::Broadcast | Cast::Multicast) => true,
+                            // Where the policy lets nothing go, as below.
+                            Dest::Away if address.port() != DNS => {
+                                let now = c.host.clock(paludarium_host::ClockId::Monotonic)?;
+                                !self.network.allows(address, now)
+                            }
+                            _ => false,
+                        };
+                        let mapped = self.family == Family::V6 && plain_to.is_ipv4();
+                        if unreachable || options.v6_only && mapped {
+                            return Err(ENETUNREACH);
+                        }
+                        // It has a port by then, as one that connects.
+                        if s.bound.is_none() {
+                            let ip = s.address.unwrap_or(self.unspecified());
+                            let own = self.binding(SocketAddr::new(ip, 0), &options);
+                            s.bound = Some(self.ports().bind(own)?);
+                        }
+                        return Err(Errno::EINVAL);
+                    }
                     let to = match dest {
                         Dest::Here(to) => Some(to),
                         Dest::Away | Dest::Veth(..) | Dest::Rejected => None,
@@ -5614,6 +5649,7 @@ impl InetSocket {
                     s.eof_read = false;
                     s.counts = Counts::new(self.now(), &options);
                     s.connection = Connection::Connecting;
+                    s.role = Role::Connector;
                     if let Some((link, side)) = Self::joined(&s) {
                         link.set_sender(side, self.sender(&options, Self::ends(&s)));
                         link.set_user_timeout(side, options.user_timeout as u32);
@@ -7417,7 +7453,7 @@ impl InetSocket {
         Ok(0)
     }
     /// `listen(backlog)`, as Linux's `inet_listen`: `EOPNOTSUPP` for UDP,
-    /// `EINVAL` for a socket that has connected; an unbound socket takes an
+    /// `EINVAL` for a socket that has ever connected ([`Role`]); an unbound socket takes an
     /// ephemeral port on every address. A listener only takes the new
     /// backlog.
     fn listen(&self, backlog: u64) -> Result<u64, Errno> {
@@ -7430,7 +7466,7 @@ impl InetSocket {
         // Tries due before this listener began meet what was there.
         self.settle();
         let mut s = self.lock();
-        if s.stream.is_some() {
+        if s.stream.is_some() || s.role == Role::Connector {
             return Err(Errno::EINVAL);
         }
         // A dropped handshake still waits for its next try.
@@ -7447,6 +7483,7 @@ impl InetSocket {
             ports.listen(&self.this, options.reuse_address, options.reuse_port)?;
         }
         s.listen = Some(Listen::new(backlog));
+        s.role = Role::Listener;
         Ok(0)
     }
     /// The first connection waiting on this listener, as Linux's
@@ -7959,6 +7996,7 @@ impl InetSocket {
         let mut s = child.lock();
         s.stream = Some(own);
         s.connection = Connection::Connected;
+        s.role = Role::Connector;
         *child
             .signals
             .link
@@ -9034,6 +9072,7 @@ impl InetSocket {
     /// nonblocking socket in progress with the error waiting, as Linux's
     /// reset comes once connect has returned.
     fn refused(&self, s: &mut State, address: SocketAddr) -> Result<u64, Errno> {
+        s.role = Role::Connector;
         if !self.nonblocking() {
             return Err(ECONNREFUSED);
         }
@@ -9054,6 +9093,7 @@ impl InetSocket {
         let counted = Self::changes(s);
         let mut old = std::mem::take(s);
         s.came.others = counted.0.max(counted.1) + 1;
+        s.role = old.role;
         s.soft_error = old.soft_error;
         s.error = old.stream.as_ref().and_then(|stream| {
             let ends = match stream.phase() {

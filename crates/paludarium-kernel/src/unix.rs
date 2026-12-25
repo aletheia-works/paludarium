@@ -739,6 +739,11 @@ impl UnixSocket {
             }
         }
     }
+    /// Whether its receiving is shut down, after which a listener refuses
+    /// who connects, for good; those that wait are still accepted.
+    fn takes_none(&self) -> bool {
+        self.end.shutdown_mask(false) & 1 != 0
+    }
     /// This listener takes a connection from `client`, if it listens and
     /// has room, as the rest of `unix_stream_connect` does: the client's
     /// other end goes to a new socket with this one's name, waiting to be
@@ -748,6 +753,9 @@ impl UnixSocket {
         // has room.
         if std::ptr::eq(self, client) {
             let s = self.lock();
+            if self.takes_none() {
+                return Err(ECONNREFUSED);
+            }
             let listen = s.listen.as_ref().ok_or(ECONNREFUSED)?;
             return Err(if listen.queue.len() > listen.backlog {
                 Errno::EAGAIN
@@ -765,7 +773,7 @@ impl UnixSocket {
             (self.lock(), theirs)
         };
         let file = own.file;
-        let Some(listen) = own.listen.as_mut() else {
+        let Some(listen) = own.listen.as_mut().filter(|_| !self.takes_none()) else {
             return Err(ECONNREFUSED);
         };
         if listen.queue.len() > listen.backlog {

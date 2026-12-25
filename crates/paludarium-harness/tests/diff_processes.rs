@@ -1043,6 +1043,12 @@ mod linux {
         link_mounts => ("link-mounts", "link-mounts", root),
         // Remounts with the mounts its own (CAP_SYS_ADMIN).
         links_into_kernel => ("links-into-kernel", "links-into-kernel", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        // Only master keeps a TCP socket that listened from connecting later,
+        // and one that connected from listening.
+        listen_connect_tcp => ("listen-connect-tcp", "listen-connect", root, latest),
+        // Makes a network namespace (CAP_SYS_ADMIN).
+        listen_connect_unix => ("listen-connect-unix", "listen-connect", root),
         // Of files that take CAP_SYS_ADMIN too, such as a BPF map.
         lseek_whence => ("lseek-whence", "lseek-whence", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

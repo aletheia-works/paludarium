@@ -505,6 +505,13 @@ impl Walk<'_, '_> {
             if super::on_no_mount(&d) {
                 return Link::Unmounted;
             }
+            // In a tree that no path of a namespace leads to.
+            if d.path.starts_with(b"/\0") {
+                return match super::descriptor_followed(self.c.files, d) {
+                    Ok(super::Followed::Path { path, .. }) => Link::File(path, self.own),
+                    _ => Link::Removed(false),
+                };
+            }
             if d.mount_namespace == Some(self.own)
                 && matches!(
                     super::descriptor_followed(self.c.files, d),

@@ -461,15 +461,15 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         let raw = maybe_empty(c, ptr, empty)?;
         return crate::files::open_tree_path(c, dfd, raw, !follow, cloexec);
     }
-    let raw = match maybe_empty_mount(c, (dfd, ptr), empty, follow) {
+    let (raw, no_path) = match maybe_empty_mount(c, (dfd, ptr), empty, follow) {
         // A removed program, by its `exe` link: a file as below.
-        Err(_) if crate::files::names_removed(c, dfd, ptr, follow) => {
+        Err(e) if crate::files::names_removed(c, dfd, ptr, follow) => {
             if flags & OPEN_TREE_NAMESPACE != 0 {
                 return Err(Errno::ENOTDIR);
             }
-            crate::files::string(c, ptr)?
+            (crate::files::string(c, ptr)?, Some(e))
         }
-        raw => raw?,
+        raw => (raw?, None),
     };
     // A file no path names: a namespace needs a directory (`ENOTDIR`), and
     // the kernel's internal mounts copy none (`EINVAL`). A removed file or
@@ -484,6 +484,10 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
             }
             return crate::files::open_tree_copy(c, (dfd, raw), !follow, cloexec, &d);
         }
+    }
+    // Not what the path as given is, such as the link itself.
+    if let Some(e) = no_path {
+        return Err(e);
     }
     let found = crate::files::mount_at(c, dfd, raw.clone(), follow, empty)?;
     // A mount that was unmounted and is only held is in no namespace.

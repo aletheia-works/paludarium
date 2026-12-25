@@ -55,11 +55,12 @@ impl ProgramName {
     pub(crate) fn descriptor(&self) -> Option<crate::files::Descriptor> {
         let file = Arc::clone(self.file.as_ref()?);
         let mut held = crate::files::Descriptor::unnamed(file, false);
-        held.path = match (&self.found, self.held_at()) {
-            (None, _) => self.now().0,
-            (Some(_), Some((path, _))) => path,
-            (Some(found), None) => found.clone(),
-        };
+        let opened = self.found.as_ref().unwrap_or(&self.path);
+        let now = self.reached().0;
+        // On a mount that was detached since, the path it was opened at, as
+        // for any other descriptor: a path in a tree is of one opened there.
+        let detached = now.starts_with(b"/\0") && !opened.starts_with(b"/\0");
+        held.path = if detached { opened.clone() } else { now };
         held.mount_namespace = self.namespace;
         Some(held)
     }
@@ -98,7 +99,7 @@ impl ProgramName {
         namespace: u64,
     ) -> Self {
         Self {
-            path: Vec::new(),
+            path: crate::page_cache::Place::at(&place).0,
             place: Some(place),
             file: Some(file),
             namespace: Some(namespace),
@@ -115,11 +116,10 @@ impl ProgramName {
         let detached = self.file.as_ref().and_then(|file| file.detached_name());
         let (path, unlinked) = match detached {
             Some((name, unlinked)) => (name, unlinked || self.unlinked()),
-            None if self.found.is_some() => match self.held_at() {
+            None => match self.shown() {
                 Some((path, removed)) => (path, removed || self.unlinked()),
                 None => return self.path.clone(),
             },
-            None => self.now(),
         };
         if unlinked {
             [&path[..], b" (deleted)"].concat()
@@ -131,28 +131,38 @@ impl ProgramName {
     /// number of the mount namespace that path is in: none once the name is
     /// removed, or for a file no path names.
     pub(crate) fn followed(&self) -> Option<(Vec<u8>, u64)> {
-        let (path, unlinked) = self.now();
-        Some((path, self.namespace.filter(|_| !unlinked)?))
+        let namespace = self.namespace?;
+        let (path, removed) = self.reached();
+        (!removed && !self.unlinked()).then_some((path, namespace))
     }
     /// The number of the mount namespace the program was opened in.
     pub(crate) fn namespace(&self) -> Option<u64> {
         self.namespace
     }
-    /// Where the open that a program exec was given by has its file now, and
-    /// whether that name is removed: a rename and a removal move it, also
-    /// while a mount covers the name. None for a memfd.
-    fn held_at(&self) -> Option<(Vec<u8>, bool)> {
-        self.found.as_ref().filter(|found| !found.is_empty())?;
-        self.file.as_ref()?.dentry_path()
+    /// The name its link reads, and whether that name is removed: a rename
+    /// and a removal move it, also while a mount covers it. None for a name
+    /// that does not change. Only to show: [`Self::reached`] leads there.
+    fn shown(&self) -> Option<(Vec<u8>, bool)> {
+        match (&self.found, &self.place) {
+            (Some(found), _) if found.is_empty() => None,
+            (Some(_), _) => self.file.as_ref()?.dentry_path(),
+            (None, Some(place)) => Some(crate::page_cache::Place::name(place)),
+            (None, None) => Some((self.path.clone(), false)),
+        }
     }
-    /// The path its place has, and whether that name is removed or nothing
-    /// links the file.
-    fn now(&self) -> (Vec<u8>, bool) {
-        let (path, removed) = match &self.place {
-            Some(place) => crate::page_cache::Place::name(place),
+    /// The path that leads to the file, and whether it is removed there: in a
+    /// tree that no path of a namespace leads to, with the name of that tree,
+    /// which [`Self::shown`] leaves out. Empty for a memfd.
+    fn reached(&self) -> (Vec<u8>, bool) {
+        if let Some(found) = &self.found {
+            let open = self.file.as_ref().filter(|_| !found.is_empty());
+            let now = open.and_then(|file| Some((file.guest_path_hint()?, file.dentry_path()?.1)));
+            return now.unwrap_or_else(|| (found.clone(), false));
+        }
+        match &self.place {
+            Some(place) => crate::page_cache::Place::reached(place),
             None => (self.path.clone(), false),
-        };
-        (path, removed || self.unlinked())
+        }
     }
     /// Whether nothing links the file.
     fn unlinked(&self) -> bool {

@@ -267,6 +267,82 @@ fn a_program_run_while_covered_is_named_where_its_file_is() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A program run from a tree that no path leads to is copied and bound by its
+/// link, whichever proc file system has it, and copied once it is removed.
+#[test]
+fn a_program_run_from_a_tree_is_copied_by_its_link() {
+    const OPENAT: u64 = 257;
+    let mut wrong = Vec::new();
+    for by_path in [true, false] {
+        for change in ["none", "rename", "directory", "remove", "link"] {
+            for closed in [false, true] {
+                let mut e = Env::new();
+                e.make(PROGRAM);
+                e.make("/tmp/onto");
+                assert_eq!(e.on(STAT, PROGRAM, [OUT, 0]), 0);
+                let program = inode(&e);
+                assert_eq!(e.on(83, "/tmp/p", [0o755, 0]), 0); // mkdir
+                let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/p"));
+                assert_eq!(e.call(165, [kind, at, kind, 0, 0]), 0);
+                let path = e.put(0, "/tmp/m");
+                let tree = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]) as u64;
+                let path = e.put(0, "d/prog");
+                let fd = e.call(OPENAT, [tree, path, 0, 0, 0]);
+                let opened = e.k.files.descriptor(fd as u64).unwrap();
+                let (found, file) = (opened.path, opened.file);
+                assert!(found.starts_with(b"/\0"));
+                let name = if by_path {
+                    crate::program_name::ProgramName::of(&e.k.files, &found)
+                } else {
+                    crate::program_name::ProgramName::given(b"/d/prog".into(), file, Some(found))
+                };
+                e.k.group.set_executable(name);
+                assert_eq!(e.call(3, [fd as u64, 0, 0, 0, 0]), 0);
+                if closed {
+                    assert_eq!(e.call(3, [tree, 0, 0, 0, 0]), 0);
+                }
+                let (done, reads) = match change {
+                    "rename" => (e.two(RENAME, PROGRAM, "/tmp/m/new"), "/new"),
+                    "directory" => (e.two(RENAME, "/tmp/m/d", "/tmp/m/e"), "/e/prog"),
+                    "remove" => (e.on(UNLINK, PROGRAM, [0, 0]), "/d/prog (deleted)"),
+                    "link" => (
+                        e.two(LINK, PROGRAM, "/tmp/m/second") + e.on(UNLINK, PROGRAM, [0, 0]),
+                        "/d/prog (deleted)",
+                    ),
+                    _ => (0, "/d/prog"),
+                };
+                assert_eq!(done, 0, "{change}");
+                let how = format!("by path {by_path}, {change}, closed {closed}");
+                for link in ["/proc/self/exe", "/tmp/p/self/exe", "/tmp/p/1/exe"] {
+                    let length = e.on(READLINK, link, [OUT, 200]);
+                    let mut read = vec![0; length.max(0) as usize];
+                    e.m.read(GuestAddr(OUT), &mut read).unwrap();
+                    if read != reads.as_bytes() {
+                        let read = String::from_utf8_lossy(&read);
+                        wrong.push(format!("{how}: {link} reads {read}"));
+                    }
+                    let path = e.put(0, link);
+                    let copy = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
+                    let stat = e.call(FSTAT, [copy as u64, OUT, 0, 0, 0]);
+                    if copy < 0 || stat != 0 || inode(&e) != program {
+                        wrong.push(format!("{how}: {link} copy {copy}"));
+                    }
+                    let bound = e.bind(link, "/tmp/onto");
+                    let wanted = if reads.ends_with(')') { -2 } else { 0 };
+                    let there = e.on(STAT, "/tmp/onto", [OUT, 0]) == 0 && inode(&e) == program;
+                    if bound != wanted || there != (bound == 0) {
+                        wrong.push(format!("{how}: {link} bind {bound}, there {there}"));
+                    }
+                    if bound == 0 {
+                        assert_eq!(e.on(UMOUNT2, "/tmp/onto", [2, 0]), 0);
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The link of a program that exec was given on a detached mount tells that
 /// its name was removed there since.
 #[test]

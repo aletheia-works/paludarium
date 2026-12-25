@@ -239,6 +239,15 @@ impl Place {
         };
         (name, place.unlinked)
     }
+    /// The path that leads to the file now, with the name of the tree it is
+    /// in for one no path of a namespace leads to, and whether that name was
+    /// taken away: what a call walks to, where [`Self::name`] is what a link
+    /// reads.
+    pub(crate) fn reached(place: &Mutex<Self>) -> (Vec<u8>, bool) {
+        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        place.resolve();
+        (place.path.clone(), place.unlinked)
+    }
     /// Its name from the root of the mount it is in, once its namespace
     /// ended ([`Place::detached`]), and whether that name was taken away.
     pub(crate) fn detached(place: &Mutex<Self>) -> Option<(Vec<u8>, bool)> {

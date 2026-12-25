@@ -3741,6 +3741,12 @@ impl State {
             _ => {}
         }
     }
+    /// Takes the pending error, also one the stream failed with only now:
+    /// after a call noted it, and before the stream refused the call.
+    fn take_error(&mut self) -> Option<Errno> {
+        self.note();
+        self.error.take()
+    }
 }
 
 /// The `int` options a TCP or UDP socket keeps, with Linux's defaults.
@@ -4431,9 +4437,7 @@ impl InetSocket {
     }
     /// Takes the pending error (`sock_error`), as `SO_ERROR` does.
     pub(crate) fn take_error(&self) -> Option<Errno> {
-        let mut s = self.lock();
-        s.note();
-        s.error.take()
+        self.lock().take_error()
     }
     /// Takes the error `SO_ERROR` reports: the pending one, else a TCP
     /// connection's soft error, which it clears (`sk_err_soft`).
@@ -5102,7 +5106,7 @@ impl InetSocket {
                 })
             }
             Err(e) if e == Errno::EAGAIN => Err(e),
-            Err(_) => match s.error.take() {
+            Err(_) => match s.take_error() {
                 Some(error) => Err(error),
                 None => Ok(Received::bytes(0)),
             },
@@ -5322,7 +5326,7 @@ impl InetSocket {
         } else if e != Errno::EPIPE || matches!(stream.phase(), Phase::Failed(_)) {
             // A failed connection's error goes once, as `sk_stream_error`
             // takes it.
-            s.error.take().unwrap_or(Errno::EPIPE)
+            s.take_error().unwrap_or(Errno::EPIPE)
         } else {
             e
         }
@@ -5555,8 +5559,7 @@ impl InetSocket {
                 // Linux then disconnects the socket, which is as new.
                 Phase::Failed(_) => {
                     let mut s = self.lock();
-                    s.note();
-                    let error = s.error.take().unwrap_or(ECONNABORTED);
+                    let error = s.take_error().unwrap_or(ECONNABORTED);
                     self.renew(&mut s);
                     return Err(error);
                 }
@@ -13370,6 +13373,20 @@ mod tests {
     fn some_file() -> Arc<dyn FileHandle> {
         let lines = crate::seq::Lines(Vec::new);
         Arc::new(crate::seq::SeqFile::open(Box::new(lines), 0))
+    }
+    /// A connection that fails after a call noted its state, and before the
+    /// call reads or writes, tells its error to that call, once.
+    #[test]
+    fn a_failure_in_the_midst_of_a_call_is_its_error() {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        let mut s = State {
+            stream: Some(Arc::clone(&stream)),
+            ..State::default()
+        };
+        s.note();
+        stream.fail(Errno(104));
+        assert_eq!(s.take_error(), Some(Errno(104)));
+        assert_eq!(s.take_error(), None);
     }
     #[test]
     fn a_namespace_counts_its_open_sockets_and_lets_the_closed_go() {

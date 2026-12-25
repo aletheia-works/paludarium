@@ -1185,7 +1185,8 @@ kernel.
   come or a signal arrives after some data, but a peek returns what it
   finds without waiting for more; `MSG_TRUNC` returns a message's
   whole length. `sendmsg` and `sendto` take `MSG_NOSIGNAL` and
-  `MSG_DONTWAIT`. `MSG_OOB` on a datagram or packet socket is `EOPNOTSUPP`.
+  `MSG_DONTWAIT`. `MSG_OOB` on a datagram or packet socket is `EOPNOTSUPP`,
+  or `ENOTCONN` for a send on a packet socket that is not connected.
   The other flags have no effect, as on Linux. Their address is the name
   the sending socket has as it is read, even once that socket has gone, as
   Linux's `unix_copy_addr`, cut to the room given but with its whole

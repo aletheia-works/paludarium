@@ -272,6 +272,145 @@ fn a_slash_after_a_link_s_text_stops_an_open_that_makes_the_file() {
         }
     }
 }
+/// An `openat2` that takes a regular file alone (`OPENAT2_REGULAR`) and may
+/// make it is told of a slash after its name, or its link's, as any other that
+/// may: `EISDIR`, before what is there.
+#[test]
+fn a_slash_is_told_of_before_the_kind_of_the_file() {
+    const CREAT: u64 = 0o100;
+    const REGULAR: u64 = 1 << 32;
+    let mut e = Env::new();
+    assert!(e.on(OPEN, "/tmp/file", [CREAT, 0o666]) >= 0);
+    assert_eq!(e.on(MKDIR, "/tmp/closed", [0o700, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/dir", [0o755, 0]), 0);
+    for (to, link) in [
+        ("file", "/tmp/plain"),
+        ("file/", "/tmp/slashed"),
+        ("dir/", "/tmp/to-dir"),
+        ("closed/x", "/tmp/in"),
+        ("in/", "/tmp/to-in"),
+        ("/proc/uptime/", "/tmp/made"),
+    ] {
+        assert_eq!(e.two(SYMLINK, to, link), 0);
+    }
+    let root = e.t.state.credentials.clone();
+    let mut wrong = Vec::new();
+    for user in [0, 1000] {
+        if user != 0 {
+            let to = root.setresgid(user, user, user).unwrap();
+            e.t.state.credentials = to.setresuid(user, user, user).unwrap();
+        }
+        for (name, makes, opens) in [
+            ("/tmp/file/", EISDIR, ENOTDIR),
+            ("/tmp/file//", EISDIR, ENOTDIR),
+            ("/tmp/plain/", EISDIR, ENOTDIR),
+            ("/tmp/slashed", EISDIR, ENOTDIR),
+            ("/tmp/slashed/", EISDIR, ENOTDIR),
+            ("/tmp/to-dir", EISDIR, -134),
+            ("/tmp/in/", EISDIR, if user == 0 { -2 } else { EACCES }),
+            ("/tmp/to-in", EISDIR, if user == 0 { -2 } else { EACCES }),
+            ("/tmp/made", EISDIR, ENOTDIR),
+            ("/tmp/none/", EISDIR, -2),
+        ] {
+            for (flags, expected) in [(CREAT, makes), (0, opens)] {
+                for resolve in [0, 2] {
+                    let at = e.put(1, name);
+                    let how: Vec<u8> = [REGULAR | flags, 0, resolve]
+                        .iter()
+                        .flat_map(|word: &u64| word.to_le_bytes())
+                        .collect();
+                    e.m.write(GuestAddr(DATA + 0x4000), &how).unwrap();
+                    let got = e.call(437, [-100_i64 as u64, at, DATA + 0x4000, 24, 0]);
+                    if got != expected {
+                        wrong.push(format!(
+                            "{user} {name} {flags:o} {resolve}: {got}, not {expected}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+/// `O_TMPFILE` with `O_NOFOLLOW` of a link is `ENOTDIR`, wherever it leads; a
+/// slash after the link goes on from it.
+#[test]
+fn an_unnamed_file_is_made_past_no_last_link_with_o_nofollow() {
+    const TMPFILE: u64 = 0o20_200_001;
+    const EOPNOTSUPP: i64 = -95;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/dir", [0o755, 0]), 0);
+    let mut wrong = Vec::new();
+    for (to, slashed) in [
+        ("/tmp/dir", 0),
+        ("/tmp/dir/", 0),
+        ("/proc", EOPNOTSUPP),
+        ("/proc/", EOPNOTSUPP),
+        ("/proc/self/fd", EOPNOTSUPP),
+        ("/dev/pts", EOPNOTSUPP),
+        ("/proc/uptime", ENOTDIR),
+        ("/tmp/none", -2),
+    ] {
+        assert_eq!(e.two(SYMLINK, to, "/tmp/link"), 0);
+        for (name, expected) in [("/tmp/link", ENOTDIR), ("/tmp/link/", slashed)] {
+            let got = e.on(OPEN, name, [TMPFILE | NOFOLLOW, 0o600]).min(0);
+            if got != expected {
+                wrong.push(format!("{name} to {to}: {got}, not {expected}"));
+            }
+        }
+        assert_eq!(e.on(87, "/tmp/link", [0, 0]), 0);
+    }
+    for name in ["/proc/self/cwd", "/proc/self", "/proc/self/root"] {
+        let got = e.on(OPEN, name, [TMPFILE | NOFOLLOW, 0o600]).min(0);
+        if got != ENOTDIR {
+            wrong.push(format!("{name}: {got}, not {ENOTDIR}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+/// `O_TMPFILE` by a link that leads through one of `/proc` makes no file in a
+/// directory behind one the user may not search.
+#[test]
+fn an_unnamed_file_is_not_made_behind_a_closed_directory() {
+    const TMPFILE: u64 = 0o20_200_001;
+    let mut e = Env::new();
+    for (dir, mode) in [
+        ("/tmp/closed", 0o755),
+        ("/tmp/closed/dir", 0o777),
+        ("/tmp/closed/dir/in", 0o777),
+    ] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        assert_eq!(e.on(CHMOD, dir, [mode, 0]), 0);
+    }
+    assert_eq!(e.on(CHMOD, "/tmp/closed", [0o700, 0]), 0);
+    let fd = e.on(OPEN, "/tmp", [DIRECTORY, 0]);
+    assert!(fd >= 0);
+    assert_eq!(e.on(80, "/tmp", [0, 0]), 0);
+    assert_eq!(e.two(SYMLINK, "/proc/self/cwd", "/tmp/closed/up"), 0);
+    let mut wrong = Vec::new();
+    for to in [
+        format!("/proc/self/fd/{fd}/closed/dir"),
+        format!("/proc/self/fd/{fd}/closed/dir/"),
+        format!("/proc/self/fd/{fd}/closed/dir/in"),
+        format!("/proc/self/fd/{fd}/closed/up/closed/dir"),
+        format!("/proc/self/fd/{fd}/closed/up"),
+        "/proc/self/cwd/closed/dir".into(),
+        "/proc/self/root/tmp/closed/dir".into(),
+        "/proc/self/root/tmp/closed/dir/in/..".into(),
+        "/proc/thread-self/cwd/closed/dir/.".into(),
+    ] {
+        assert_eq!(e.two(SYMLINK, &to, "/tmp/link"), 0);
+        for name in ["/tmp/link", "/tmp/link/", "/tmp/link/.", &to] {
+            // Linux gives `EACCES`, which a link does not give yet.
+            let got = as_user(&mut e, name, TMPFILE);
+            if got >= 0 {
+                wrong.push(format!("{name} to {to}: {got}"));
+            }
+        }
+        assert_eq!(e.on(87, "/tmp/link", [0, 0]), 0);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
 /// Slashes after a name, however many, in the path or in a link's text, count
 /// once the directory the name is in is found: before that, the walk tells
 /// what is wrong with the way there, to root and to a user.

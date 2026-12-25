@@ -2226,7 +2226,11 @@ still follow 7.0 and are moving to master
   where Linux gives `EPERM`. One of the root of a proc file system, named with
   no slash after it, asks the mode that root started with, not the one `chmod`
   gave it since: a user it lets in gets `EACCES`, where Linux gives
-  `EOPNOTSUPP`. All are being implemented.
+  `EOPNOTSUPP`. One by a symbolic link that leads through a link in `/proc` to
+  a directory elsewhere, such as one to `/proc/self/cwd/dir`, makes no file and
+  is `ENOENT` or `EOPNOTSUPP`. An `openat2` with `OPENAT2_REGULAR` of a device
+  with a slash after its name is `ENOTDIR`, where Linux gives `EFTYPE`. All are
+  being implemented.
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory
   takes neither `RENAME_NOREPLACE` nor `RENAME_EXCHANGE` (`EINVAL`), as a
   Linux filesystem without them.

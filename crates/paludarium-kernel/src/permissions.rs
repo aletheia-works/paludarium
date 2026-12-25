@@ -819,6 +819,17 @@ pub(crate) fn search(
     }
     Ok(found)
 }
+/// [`search`] for an open that may make the file, which itself tells of a
+/// slash after the last name or its link's.
+pub(crate) fn search_to_make(
+    files: &Files,
+    creds: &Credentials,
+    dir: u64,
+    raw: &[u8],
+    follow: bool,
+) -> Result<(), Errno> {
+    searched(files, creds, dir, raw, follow, true).map(drop)
+}
 /// [`search`], leaving to an open, which may `make` the file, what a slash
 /// after the last name asks.
 fn searched(

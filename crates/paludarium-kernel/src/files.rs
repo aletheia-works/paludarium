@@ -13900,8 +13900,18 @@ fn only_regular(c: &Context<'_>, dir: u64, raw: &[u8], p: &[u8], flags: u32) -> 
     if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
         return Ok(());
     }
+    // A slash after a name to make is `EISDIR`, whatever is there, which the
+    // open finds.
+    if flags & O_CREAT != 0 && crate::permissions::slash_after_name(raw) {
+        return Ok(());
+    }
     let follow = flags & O_NOFOLLOW == 0;
-    crate::permissions::search(c.files, &c.process.credentials, dir, raw, follow)?;
+    let credentials = &c.process.credentials;
+    if flags & O_CREAT != 0 {
+        crate::permissions::search_to_make(c.files, credentials, dir, raw, follow)?;
+    } else {
+        crate::permissions::search(c.files, credentials, dir, raw, follow)?;
+    }
     match named(c, p, follow).map(|(stat, ..)| stat.mode & 0o170000) {
         Ok(0o040000) if flags & O_CREAT != 0 => Err(Errno::EISDIR),
         Ok(kind) if kind != 0o100000 => Err(EFTYPE),
@@ -14840,6 +14850,18 @@ fn open_tmpfile(
         b"" | b"/proc" => p,
         name => name,
     };
+    // A last link that is not followed is no directory.
+    const O_NOFOLLOW: u32 = 0o400000;
+    if flags & O_NOFOLLOW != 0 {
+        let last = if generated(p) {
+            generated_stat(c, p, false)?.map(|(stat, ..)| stat)
+        } else {
+            c.files.fs().metadata(p, false).ok()
+        };
+        if last.is_some_and(|last| last.mode & 0o170000 == 0o120000) {
+            return Err(Errno::ENOTDIR);
+        }
+    }
     let dir = if generated(p) {
         generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?.0
     } else {
@@ -14848,6 +14870,16 @@ fn open_tmpfile(
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, true, e)?;
+                // Nothing has asked for the search of the directories past a
+                // link of `/proc`, so no file is made there.
+                if !generated(&target)
+                    && c.files
+                        .fs()
+                        .metadata(&target, true)
+                        .is_ok_and(|end| end.mode & 0o170000 == 0o040000)
+                {
+                    return Err(e);
+                }
                 return open_tmpfile(c, &target, flags, mode);
             }
         }

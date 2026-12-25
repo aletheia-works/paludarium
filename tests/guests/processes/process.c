@@ -25367,7 +25367,7 @@ static int nsy_open(const char *path, int flags) {
     close(fd);
     return 0;
 }
-static int nsy_openat2(int dir, const char *path, int flags, unsigned long long resolve) {
+static int nsy_openat2(int dir, const char *path, long long flags, unsigned long long resolve) {
     unsigned long long how[3] = {flags, 0, resolve};
     long fd = syscall(437, dir, path, how, sizeof how);
     if (fd < 0) return errno;
@@ -44820,6 +44820,12 @@ static int slashes_call(const char *name, int call) {
     } else if (call == 23 || call == 24) {
         errno = nsy_openat2(AT_FDCWD, name, call == 23 ? O_CREAT : O_TMPFILE | O_WRONLY, 2); /* RESOLVE_NO_MAGICLINKS */
         got = errno ? -1 : 0;
+    } else if (call == 25 || call == 26) {
+        errno = nsy_openat2(AT_FDCWD, name, 1LL << 32 /* OPENAT2_REGULAR */ | (call == 25 ? O_CREAT : 0), 0);
+        got = errno ? -1 : 0;
+    } else if (call == 27) {
+        got = open(name, O_TMPFILE | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (got >= 0) close(got);
     } else {
         struct {
             uint64_t path;
@@ -44853,7 +44859,7 @@ static void slashes_calls(const char *name, const char *text, const int *calls, 
 static void slashes_rows(const char *label, const char *place) {
     static const char *const kinds[] = {"none",      "file",  "dir",       "to-file", "to-dir", "to-none", "loop",
                                         "to-closed", "dir/x", "gone/x",    "file/x",  "loop/x", "dir/..",  "gone/y/x"};
-    static const int users[] = {0, 1, 2, 3, 5, 6, 22, 23, 24};
+    static const int users[] = {0, 1, 2, 3, 5, 6, 22, 23, 24, 25, 26, 27};
     static const char *const ways[] = {"path", "link", "chain", "link/"};
     if (chdir(place) || mkdir("slashes", 0700) || chmod("slashes", 0777) || chdir("slashes")) return (void)cut_short(__LINE__);
     for (int way = 0; way < 4; way++) {
@@ -44862,13 +44868,13 @@ static void slashes_rows(const char *label, const char *place) {
                 char text[16];
                 snprintf(text, sizeof text, "%s%.*s", kinds[kind], slashes, "//");
                 printf("slashes %s %s %s:", label, ways[way], text);
-                slashes_calls(way ? ways[way] : text, text, NULL, 25);
+                slashes_calls(way ? ways[way] : text, text, NULL, 28);
                 printf(" |");
                 fflush(stdout);
                 pid_t user = fork();
                 if (!user) {
                     if (syscall(SYS_setresuid, 2000, 2000, 2000)) _exit(cut_short(__LINE__));
-                    slashes_calls(way ? ways[way] : text, text, users, 9);
+                    slashes_calls(way ? ways[way] : text, text, users, 12);
                     fflush(stdout);
                     _exit(0);
                 }
@@ -44887,7 +44893,9 @@ static void slash_made_links(void) {
     int file = open("file", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     static const char *const names[] = {"/dev/null", "/dev", "/proc/uptime", "/proc", "/proc/self", "/dev/gone/x", "/proc/gone/x"};
     static const char *const ways[] = {"path", "link", "chain", "link/"};
-    static const int opens[] = {O_RDONLY, O_CREAT | O_RDONLY, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW, O_TMPFILE | O_WRONLY};
+    static const long long regular = 1LL << 32; /* OPENAT2_REGULAR */
+    const long long opens[] = {O_RDONLY, O_CREAT | O_RDONLY, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW, O_TMPFILE | O_WRONLY,
+                               O_TMPFILE | O_WRONLY | O_NOFOLLOW, regular | O_CREAT, regular};
     for (int way = 0; way < 4; way++) {
         for (int n = 0; n < 7; n++) {
             for (int slashes = 0; slashes < 3; slashes++) {
@@ -44896,9 +44904,10 @@ static void slash_made_links(void) {
                 if (symlink(text, "link") || symlink("link", "chain")) return (void)cut_short(__LINE__);
                 printf("slashes made %s %s:", ways[way], text);
                 for (int resolve = 0; resolve < 3; resolve++) /* none, NO_MAGICLINKS, NO_SYMLINKS */
-                    for (int o = 0; o < 5; o++)
+                    for (int o = 0; o < 8; o++)
                         /* Left out, as limitations.md says. */
-                        if (o == 4 && (n == 1 || n == 4)) {
+                        if (((o == 4 || (o == 5 && (way == 3 || (!way && (n == 1 || slashes))))) && (n == 1 || n == 4)) ||
+                            (o == 7 && !n && (slashes || way == 3))) {
                             printf(" -");
                         } else {
                             printf(" %d", nsy_openat2(AT_FDCWD, way ? ways[way] : text, opens[o], resolve * 2));

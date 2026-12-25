@@ -556,3 +556,101 @@ fn a_lease_is_broken_by_an_open_of_its_file_alone_wherever_it_is_mounted() {
         }
     }
 }
+/// One function tells the mount of a name and of a descriptor: whatever is
+/// mounted, and however the file is named, `link` and `rename` go on in its
+/// mount and give `EXDEV` into another.
+#[test]
+fn a_file_is_linked_and_renamed_in_its_mount_however_it_is_named() {
+    const RENAMEAT: u64 = 264;
+    const LINKAT: u64 = 265;
+    const UNLINK: u64 = 87;
+    const EMPTY: u64 = 0x1000;
+    const FOLLOW: u64 = 0x400;
+    const UNNAMED: u64 = 0o20_200_002;
+    // What is mounted, and where: from start-up without a type.
+    let kinds = [
+        ("", "/in"),
+        ("", "/dev/shm/in"),
+        ("start-up", "/data"),
+        ("start-up", "/dev/foo"),
+        ("tmpfs", "/data"),
+        ("tmpfs", "/dev/foo"),
+        ("tmpfs", "/dev/mqueue"),
+        ("tmpfs", "/dev/pts"),
+        ("tmpfs", "/proc/sys"),
+        ("bind", "/data"),
+        ("bind", "/dev/foo"),
+    ];
+    let mut wrong = Vec::new();
+    for (kind, at) in kinds {
+        let mut e = Env::new();
+        if kind == "start-up" {
+            let mut fs = MountedFs::new(MemFs::new());
+            fs.mount(at.into(), Arc::new(Disk(MemFs::new()))).unwrap();
+            e.k.files.set_file_system(Arc::new(fs));
+        } else {
+            let made = e.on(MKDIR, at, [0o755, 0]);
+            assert!(made == 0 || made == -17, "{at}: {made}");
+            assert_eq!(e.on(MKDIR, "/bound", [0o755, 0]), 0);
+            let from = if kind == "bind" { "/bound" } else { "tmpfs" };
+            let (from, on, tmpfs) = (e.put(1, from), e.put(2, at), e.put(3, "tmpfs"));
+            let flags = if kind == "bind" { 4096 } else { 0 };
+            if !kind.is_empty() {
+                assert_eq!(e.call(MOUNT, [from, on, tmpfs, flags, 0]), 0, "{at}");
+            }
+        }
+        // Another mount.
+        assert_eq!(e.on(MKDIR, "/out", [0o755, 0]), 0);
+        let (on, tmpfs) = (e.put(1, "/out"), e.put(2, "tmpfs"));
+        assert_eq!(e.call(MOUNT, [on, on, tmpfs, 0, 0]), 0);
+        let folder = e.on(OPEN, at, [0o200_000, 0]) as u64;
+        let file = format!("{at}/f");
+        let names = ["path", "dirfd", "empty", "proc", "removed", "unnamed"];
+        for call in [LINKAT, RENAMEAT] {
+            for way in names {
+                for (to, same) in [("/out", false), (at, true)] {
+                    e.on(UNLINK, &file, [0, 0]);
+                    e.on(UNLINK, &format!("{at}/g"), [0, 0]);
+                    assert_eq!(e.on(MKNOD, &file, [0o100_644, 0]), 0, "{file}");
+                    let fd = match way {
+                        "unnamed" => e.on(OPEN, at, [UNNAMED, 0o644]),
+                        _ => e.on(OPEN, &file, [2, 0]),
+                    };
+                    if fd < 0 {
+                        wrong.push(format!("{kind} {at} {way}: open {fd}"));
+                        continue;
+                    }
+                    let fd = fd as u64;
+                    if way == "removed" {
+                        assert_eq!(e.on(UNLINK, &file, [0, 0]), 0);
+                    }
+                    let (dir, name, flags) = match way {
+                        "path" => (HERE, file.clone(), 0),
+                        "dirfd" => (folder, "f".into(), 0),
+                        "proc" => (HERE, format!("/proc/self/fd/{fd}"), FOLLOW),
+                        _ => (fd, String::new(), EMPTY),
+                    };
+                    let (from, new) = (e.put(0, &name), e.put(1, &format!("{to}/g")));
+                    let flags = if call == LINKAT { flags } else { 0 };
+                    let got = e.call(call, [dir, from, HERE, new, flags]);
+                    let expected = match (way, call, same) {
+                        // Its name is one of `/proc`, or none.
+                        ("proc", RENAMEAT, _) => -18,
+                        ("empty" | "removed" | "unnamed", RENAMEAT, _) => -2,
+                        (_, _, false) => -18,
+                        ("removed", _, true) => -2,
+                        _ => 0,
+                    };
+                    if got != expected {
+                        let call = if call == LINKAT { "link" } else { "rename" };
+                        wrong.push(format!(
+                            "{kind} {at} {way} {call} to {to}: {got}, not {expected}"
+                        ));
+                    }
+                    e.call(CLOSE, [fd, 0, 0, 0, 0]);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

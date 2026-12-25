@@ -14070,38 +14070,19 @@ enum Up {
     /// Nothing tells: a walk goes on by the file's path then.
     Unknown,
 }
-/// The mount `path` is on, for `RESOLVE_NO_XDEV`: procfs, devtmpfs and
-/// devpts, which Linux mounts at `/proc`, `/dev` and `/dev/pts`, or the
-/// guest's own mounts. A last symbolic link is on its own,
-/// whatever it leads to.
+/// The ID of the mount `path` is on, `/proc`, `/dev` and what is mounted in
+/// them too: that of a file opened there ([`FileHandle::mount_held`]). Files
+/// are in one mount by it alone, as those of a mount can be of several devices,
+/// and those of one device in several mounts. A last symbolic link is on its
+/// own, whatever it leads to.
 fn mount_of(c: &Context<'_>, path: &[u8]) -> u64 {
-    mount_holding(c, path, false)
-}
-/// [`mount_of`], with a last link followed if `follow`: the guest's own by
-/// their IDs, as the files of a mount can be of several devices, and those of
-/// one device in several mounts.
-fn mount_holding(c: &Context<'_>, path: &[u8], follow: bool) -> u64 {
-    let under = |root: &[u8]| {
-        path.strip_prefix(root)
-            .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
-    };
-    if under(b"/proc") {
-        u64::MAX
-    } else if in_shm(path) {
-        c.files.fs().mount_id_at(path, follow)
-    } else if under(b"/dev/pts") {
-        u64::MAX - 1
-    } else if under(b"/dev") {
-        u64::MAX - 2
-    } else {
-        c.files.fs().mount_id_at(path, follow)
-    }
+    c.files.fs().mount_id_at(path, false)
 }
 /// The mount of the directory that holds the name `path`, whatever is mounted
 /// on the name: the one a new or renamed name is made in.
 fn mount_of_name(c: &Context<'_>, path: &[u8]) -> u64 {
     let end = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-    mount_holding(c, &path[..end.max(1).min(path.len())], true)
+    (c.files.fs()).mount_id_at(&path[..end.max(1).min(path.len())], true)
 }
 /// The path `openat2` opens for `raw` from `dir` with the `RESOLVE_*` flags
 /// `resolve`, as Linux's walk with them (`LOOKUP_NO_XDEV` and the rest)

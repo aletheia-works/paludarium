@@ -2399,10 +2399,6 @@ still follow 7.0 and are moving to master
   took is lost. An open end has no extended attributes (`EOPNOTSUPP`) and does
   not keep a removed FIFO's inode, so `fstatfs` counts one less. On Linux the
   file and its open ends are one inode. This is being implemented.
-  A descriptor of a symbolic link itself (`O_PATH` with `O_NOFOLLOW`) that
-  leads to another mount gives the device of what it leads to in `fstat` and
-  in `fstatfs`'s `f_fsid`, not its own file system's. This is being
-  implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.

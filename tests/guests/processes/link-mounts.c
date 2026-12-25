@@ -10,6 +10,7 @@
 #include <sys/inotify.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -33,6 +34,14 @@ static uint64_t mount_of(const char *path, int flags) {
     memcpy(&id, (const char *)&s + 144, sizeof id);
     return id;
 }
+/* The file system of the open file `fd` by its `f_fsid`. */
+static const char *system_of(int fd) {
+    struct statfs s, link, file;
+    if (fstatfs(fd, &s) || statfs("a", &link) || statfs("b", &file)) return "none";
+    return !memcmp(&s.f_fsid, &link.f_fsid, sizeof s.f_fsid)   ? "the link's"
+           : !memcmp(&s.f_fsid, &file.f_fsid, sizeof s.f_fsid) ? "the file's"
+                                                               : "another";
+}
 static void mounts(const char *path) {
     struct stat s;
     uint64_t link = mount_of("a", 0), file = mount_of("b", 0), bound = mount_of("c", 0);
@@ -50,7 +59,9 @@ static void mounts(const char *path) {
         int fd = open(path, flags[i]);
         if (fd < 0) printf(" open %d", errno);
         else printf(" fstat %s", fstat(fd, &s) ? "none" : side(s.st_dev));
-        printf(i < 2 ? "," : "\n");
+        printf(",");
+        if (i == 2 && fd >= 0) printf(" fstatfs %s", system_of(fd));
+        printf(i < 2 ? "" : "\n");
         if (fd >= 0) close(fd);
     }
 }
@@ -77,6 +88,54 @@ static int walked(const char *from, const char *path, uint64_t flags, uint64_t r
     return 0;
 }
 static int moved(const char *from, const char *to) { return rename(from, to) ? errno : 0; }
+/* A file on a tmpfs mounted at `at`, by each way to name it, linked (`linkat`)
+ * and renamed there and into another mount. */
+static void named(const char *label, const char *at) {
+    static const char *const ways[] = {"path", "folder", "empty path", "/proc", "removed", "unnamed"};
+    char file[64], other[64], self[64];
+    snprintf(file, sizeof file, "%s/f", at);
+    snprintf(other, sizeof other, "%s/g", at);
+    if (mount("named", at, "tmpfs", 0, "mode=0755")) {
+        printf("on %s: %d\n", label, errno);
+        return;
+    }
+    int folder = open(at, O_PATH | O_DIRECTORY);
+    for (int way = 0; way < 6; way++) {
+        printf("on %s, by %s:", label, ways[way]);
+        for (int call = 0; call < 4; call++) {
+            const char *to = call & 1 ? "b/g" : other;
+            unlink(file);
+            unlink(to);
+            int fd = open(file, O_RDWR | O_CREAT, 0644);
+            check("make a file", fd < 0);
+            if (way == 4) check("remove it", unlink(file));
+            if (way == 5) {
+                close(fd);
+                fd = open(at, O_TMPFILE | O_RDWR, 0644);
+                check("make one of no name", fd < 0);
+            }
+            snprintf(self, sizeof self, "/proc/self/fd/%d", fd);
+            int from = way == 0 || way == 3 ? AT_FDCWD : way == 1 ? folder : fd;
+            const char *name = way == 0 ? file : way == 1 ? "f" : way == 3 ? self : "";
+            int flags = way < 2 ? 0 : way == 3 ? AT_SYMLINK_FOLLOW : AT_EMPTY_PATH;
+            int failed = call < 2 ? linkat(from, name, AT_FDCWD, to, flags) : renameat(from, name, AT_FDCWD, to);
+            printf(" %s%s %d", call < 2 ? "link" : "rename", call & 1 ? " out" : "", failed ? errno : 0);
+            close(fd);
+        }
+        printf("\n");
+    }
+    close(folder);
+    unlink("b/g");
+    int made = open(file, O_RDWR | O_CREAT, 0644);
+    close(made);
+    char above[64];
+    snprintf(above, sizeof above, "%s", at);
+    char *last = strrchr(above, '/');
+    *last = 0;
+    int within = walked(at, "f", O_RDONLY, 1), into = walked(above, file + (last + 1 - above), O_RDONLY, 1);
+    printf("on %s, walked to: %d from its root, %d from above\n", label, within, into);
+    check("unmount", umount(at));
+}
 
 int main(void) {
     char dir[] = "/tmp/link-mounts-XXXXXX";
@@ -175,6 +234,17 @@ int main(void) {
     printf("a removed file linked in the bind: %d\n",
            linkat(AT_FDCWD, name, AT_FDCWD, "c/file", AT_SYMLINK_FOLLOW) ? errno : 0);
     close(fd);
+
+    char folder[64];
+    snprintf(folder, sizeof folder, "%s/t", dir);
+    check("folders", mkdir(folder, 0755) || mkdir("/dev/link-mounts", 0755));
+    named("a folder", folder);
+    named("one in /dev", "/dev/link-mounts");
+    named("/dev/shm", "/dev/shm");
+    named("/dev/mqueue", "/dev/mqueue");
+    named("/dev/pts", "/dev/pts");
+    named("/proc/sys", "/proc/sys");
+    check("folders gone", rmdir(folder) || rmdir("/dev/link-mounts"));
     check("clean", umount("a/e") || umount("c") || rmdir("c") || unlink("twice") || umount("a") || umount("b") || rmdir("a") || rmdir("b") || chdir("/") || rmdir(dir));
     printf("the end\n");
     return 0;

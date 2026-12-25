@@ -13,11 +13,15 @@
 
 #define ROUNDS 200
 
+/* The path of this program: `/proc/self/exe` leads nowhere once the leader
+ * has exited. */
+static char self[4096];
+
 static void *runs(void *unused) {
     (void)unused;
     char *args[] = {"exec-thread-exit", "ends", NULL};
     char *env[] = {NULL};
-    execve("/proc/self/exe", args, env);
+    execve(self, args, env);
     perror("execve");
     _exit(1);
 }
@@ -47,6 +51,7 @@ static void rounds(const char *name, int leader_exits) {
 int main(int argc, char **argv) {
     /* By `exit`, which ends one thread, and not `exit_group`. */
     if (argc > 1 && !strcmp(argv[1], "ends")) syscall(SYS_exit, 7);
+    if (readlink("/proc/self/exe", self, sizeof self - 1) <= 0) return 3;
     rounds("the leader pauses", 0);
     rounds("the leader exits", 1);
     fflush(stdout);

@@ -179,23 +179,25 @@ static void inside(void) {
    links through /proc to the descriptor's `.` and to a new file in /dev/shm. */
 static void dots(void) {
     static const char *const from[] = {"/dev/shm", "/dev/pts", "/dev/mqueue", "/dev", "/proc", "/proc/self"};
-    static const char *const names[] = {".", "./", "..", "../", "none/.", "none/..", "by-dot"};
+    static const char *const names[] = {".", "./", "..", "../", "none/.", "none/..", "by-dot", "by-slash"};
     int here = open(".", O_RDONLY | O_DIRECTORY);
     for (size_t at = 0; at < sizeof from / sizeof *from; at++) {
         char to[64];
         int root = open(from[at], O_RDONLY | O_DIRECTORY);
         sprintf(to, "/proc/self/fd/%d/.", root);
         symlink(to, "by-dot");
+        symlink(strcat(to, "/"), "by-slash");
         for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
             printf("  %s from %s:", names[i], from[at]);
             for (size_t how = 0; how < sizeof hows / sizeof *hows; how++) {
-                int fd = openat(strcmp(names[i], "by-dot") ? root : here, names[i], hows[how], 0600);
+                int fd = openat(strncmp(names[i], "by-", 3) ? root : here, names[i], hows[how], 0600);
                 printf(" %d", error(fd));
                 if (fd >= 0) close(fd);
             }
             printf("\n");
         }
         unlink("by-dot");
+        unlink("by-slash");
         close(root);
     }
     char file[] = "/dev/shm/file-XXXXXX", path[64];
@@ -227,10 +229,11 @@ static void dots(void) {
     close(shm);
     int root = open("/", O_RDONLY | O_DIRECTORY);
     static const char *const to[] = {"/dev/pts", "/tmp", "/tmp/none"};
-    for (size_t i = 0; i < sizeof to / sizeof *to; i++) {
-        sprintf(path, "/proc/self/fd/%d%s/.", root, to[i]);
+    for (size_t i = 0; i < 2 * (sizeof to / sizeof *to); i++) {
+        const char *end = i % 2 ? "./" : ".";
+        sprintf(path, "/proc/self/fd/%d%s/%s", root, to[i / 2], end);
         symlink(path, "to-dot");
-        printf("  %s/. by the root:", to[i]);
+        printf("  %s/%s by the root:", to[i / 2], end);
         for (size_t how = 0; how <= sizeof hows / sizeof *hows; how++) {
             int got = open("to-dot", how < sizeof hows / sizeof *hows ? hows[how] : O_RDONLY, 0600);
             printf(" %d", error(got));
@@ -261,7 +264,10 @@ static void behind(void) {
         {"/proc/self/./fd/", "/./."},        {"/proc/self/../self/fd/", "/new"},
         {"/proc/self/fd/../fd/", "/new"},    {"/proc/self/fd/", "/closed/../new"},
         {"/proc/self/fd/", "/./new"},        {"/proc/self/./fd/", "/."},
-        {"/proc/thread-self/./fd/", "/closed/."},
+        {"/proc/thread-self/./fd/", "/closed/."}, {"/proc/self/fd/", "/./"},
+        {"/proc/self/fd/", "/closed/../"},   {"/proc/self/fd/", "/closed/.//"},
+        {"/proc/self/fd/", "/none/../"},     {"/proc/self/fd/", "/./new/"},
+        {"/proc/self/./fd/", "/../"},        {"/proc/none/../self/fd/", "/./"},
     };
     int here = open(".", O_RDONLY | O_DIRECTORY);
     mkdir("closed", 0700);

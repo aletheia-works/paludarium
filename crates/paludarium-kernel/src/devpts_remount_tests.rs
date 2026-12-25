@@ -827,6 +827,12 @@ fn dots_search_the_directory_they_come_after() {
                     format!("/proc/self/fd/{fd}/{dots}"),
                     format!("/tmp/fd{fd}{dots}"),
                 ),
+                // A slash after the dots of a link's text changes nothing.
+                (format!("{at}/{dots}/"), format!("/tmp/path{fd}{dots}s")),
+                (
+                    format!("/proc/self/fd/{fd}/{dots}/"),
+                    format!("/tmp/fd{fd}{dots}s"),
+                ),
             ];
             for (to, link) in links {
                 let (to, link) = (e.put(1, &to), e.put(2, &link));
@@ -853,6 +859,8 @@ fn dots_search_the_directory_they_come_after() {
                     (fd as u64, format!("{dots}/"), false),
                     (FDCWD, format!("/tmp/path{fd}{dots}"), true),
                     (FDCWD, format!("/tmp/fd{fd}{dots}"), true),
+                    (FDCWD, format!("/tmp/path{fd}{dots}s"), true),
+                    (FDCWD, format!("/tmp/fd{fd}{dots}s"), true),
                 ];
                 for (dir, name, link) in ways {
                     for flags in [0o100, 0o102, 0o300, 0, 0o10_000_000] {

@@ -176,6 +176,8 @@ pub mod wake_key {
     pub const ALL: u32 = !0;
 }
 
+/// The keys for input, and those for output.
+const WAYS: [u32; 2] = [wake_key::SOCKET_INPUT, wake_key::SOCKET_OUTPUT];
 /// When a file first woke a waiter for something it waits for, since the
 /// waiter last polled it ([`Self::take`]), by [`wake_stamp`]; 0 when it has
 /// not, as Linux's `ep_poll_callback` lists an item at its first wake-up and
@@ -184,7 +186,9 @@ pub mod wake_key {
 pub struct FirstWakes {
     /// What it waits for ([`wake_key`]).
     events: u32,
-    first: AtomicU64,
+    /// For input and for output ([`WAYS`]), as one of them may be told of
+    /// late: the earlier is what lists the item.
+    first: [AtomicU64; 2],
     /// Where it asks to be looked at, and by what name, if it does
     /// ([`Self::queued_on`]).
     queue: Option<(Arc<WokenQueue>, WaiterKey)>,
@@ -259,13 +263,16 @@ impl FirstWakes {
     }
     /// The first wake-up it waits for since the last poll.
     pub fn get(&self) -> Option<u64> {
-        Some(self.first.load(Ordering::SeqCst)).filter(|&at| at != 0)
+        let first = self.first.iter().map(|first| first.load(Ordering::SeqCst));
+        first.filter(|&at| at != 0).min()
     }
     /// As [`Self::get`], as the waiter is about to poll the file: what wakes
     /// it from here on is a first wake-up again, so one while it polls is not
     /// lost.
     pub fn take(&self) -> Option<u64> {
-        Some(self.first.swap(0, Ordering::SeqCst)).filter(|&at| at != 0)
+        // Both, whatever the first gives.
+        let first = [0, 1].map(|way| self.first[way].swap(0, Ordering::SeqCst));
+        first.into_iter().filter(|&at| at != 0).min()
     }
 }
 
@@ -322,7 +329,8 @@ impl WakeWatchers {
     /// As [`Self::woke`], for a wake-up stamped by `stamp`, which runs only
     /// for a waiter that has not heard yet: a timer's expiry, noticed after
     /// it came, is stamped at its deadline ([`wake_stamp_at`]). One told of
-    /// late does not move a waiter that a later one has woken meanwhile.
+    /// late does not move a waiter that a later one has woken the same way
+    /// meanwhile, nor one a wait has listed.
     pub fn woke_with(&self, key: u32, stamp: impl FnOnce() -> u64) {
         if !self.any.load(Ordering::SeqCst) {
             return;
@@ -336,14 +344,14 @@ impl WakeWatchers {
             let Some(w) = w.upgrade() else {
                 return false;
             };
-            let heard = key == wake_key::ALL || key & ways & w.events != 0;
-            if heard && w.first.load(Ordering::SeqCst) == 0 {
-                if let Some(stamp) = stamp.take() {
-                    at = stamp().max(1);
+            for (way, first) in WAYS.iter().zip(&w.first) {
+                let heard = key == wake_key::ALL || key & way & ways & w.events != 0;
+                if heard && first.load(Ordering::SeqCst) == 0 {
+                    if let Some(stamp) = stamp.take() {
+                        at = stamp().max(1);
+                    }
+                    let _ = first.compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
                 }
-                let _ = w
-                    .first
-                    .compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
             }
             w.ask();
             true

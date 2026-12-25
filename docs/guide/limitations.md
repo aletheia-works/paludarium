@@ -2747,8 +2747,9 @@ still follow 7.0 and are moving to master
 - **The place of a host connection's bytes on an epoll's ready list**: bytes
   are placed at the time they came, as on Linux, but the emulator can take
   them in later, as when the socket's buffer was full. If the guest shut the
-  socket down between the two, the socket keeps the place the shutdown gave it,
-  after files that woke in the meantime, where Linux lists it before them.
+  socket down between the two, or a wait found the socket ready to write and
+  left it on the list, the socket keeps the place that gave it, after files
+  that woke in the meantime, where Linux lists it before them.
 - **`EPOLLEXCLUSIVE`**: `epoll_ctl` takes the flag and ignores it: an event
   wakes every epoll that watches the file, where Linux wakes at least one
   of them, and the combinations and operations Linux refuses with `EINVAL`

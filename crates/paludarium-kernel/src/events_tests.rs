@@ -10709,6 +10709,40 @@ fn a_listed_timer_that_expires_again_is_reported_once() {
     assert_eq!(f.poll(e, 0), 0);
 }
 
+/// Room to write that the emulator notices before it takes in bytes that came
+/// earlier does not hold the socket back: the bytes' time lists it.
+#[test]
+fn late_bytes_from_the_host_go_before_room_found_since() {
+    const IN: u32 = 1;
+    const OUT: u32 = 4;
+    const ET: u32 = 1 << 31;
+    let mut f = network_fixture(&["192.0.2.1:80"]);
+    f.host.open_at_once.store(true, Ordering::SeqCst);
+    f.host.now.store(1_000_000_000, Ordering::SeqCst);
+    let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    let (a, e) = (f.event(0), f.epoll());
+    inet_address(&f, DATA + 0x100, [192, 0, 2, 1], 80);
+    assert_eq!(f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(1, [fd, DATA + 0x1000, 100, 0, 0, 0]), 100);
+    assert_eq!(f.add(e, fd, IN | OUT | ET, 1), 0);
+    assert_eq!(f.add(e, a, IN, 2), 0);
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(f.poll(e, 0), 0);
+    // The bytes come to the host at 1 µs, the eventfd is written at 2 µs,
+    // the host takes what was sent at 3 µs, and the emulator takes the bytes
+    // in at 4 µs.
+    f.host.now.store(1_000_002_000, Ordering::SeqCst);
+    assert_eq!(f.put(a, 1), 8);
+    f.host.now.store(1_000_003_000, Ordering::SeqCst);
+    let stream = f.host.streams.lock().unwrap()[0].clone();
+    assert_eq!(stream.take(100).len(), 100);
+    f.host.now.store(1_000_004_000, Ordering::SeqCst);
+    assert_eq!(stream.receive_arrived(b"x", 3_000, 1_000_001_000), 1);
+    assert_eq!(f.poll(e, 0), 2);
+    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!((f.data(), second), (1, 2));
+}
+
 /// Bytes the emulator takes in late do not move a socket that a shutdown for
 /// writing has given its place meanwhile, as it wakes the waiters too
 /// (`docs/guide/limitations.md`).

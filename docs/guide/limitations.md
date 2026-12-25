@@ -2223,7 +2223,10 @@ still follow 7.0 and are moving to master
   `rename` of or onto a path that ends in `..` gives `EINVAL`, `EISDIR` or
   `ENOTEMPTY`, where Linux gives `EBUSY`. An `open` with `O_TMPFILE` of `/dev`
   is `EOPNOTSUPP`, where Linux makes a file, and so is one of `/proc/self`,
-  where Linux gives `EPERM`. Both are being implemented.
+  where Linux gives `EPERM`. One of the root of a proc file system, named with
+  no slash after it, asks the mode that root started with, not the one `chmod`
+  gave it since: a user it lets in gets `EACCES`, where Linux gives
+  `EOPNOTSUPP`. All are being implemented.
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory
   takes neither `RENAME_NOREPLACE` nor `RENAME_EXCHANGE` (`EINVAL`), as a
   Linux filesystem without them.

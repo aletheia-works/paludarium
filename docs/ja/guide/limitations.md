@@ -1752,7 +1752,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   またはそこへの `rename` は、`EINVAL`、`EISDIR`、`ENOTEMPTY` のどれかになります。Linux では
   `EBUSY` です。`O_TMPFILE` で `/dev` を `open` すると `EOPNOTSUPP` になりますが、Linux では
   ファイルができます。`/proc/self` でも同じく `EOPNOTSUPP` で、Linux では `EPERM` です。
-  どちらも実装中です。
+  proc ファイルシステムのルートを、末尾のスラッシュなしの名前で `O_TMPFILE` で開くと、`chmod` で変えたあとの
+  モードではなく、最初のモードを確かめます。変えたモードなら入れるユーザーも `EACCES` になりますが、Linux では
+  `EOPNOTSUPP` です。どれも実装中です。
 - **名前を変えるときのフラグ**：Windows のホストでは、マウントしたディレクトリでの
   `renameat2` は、そのフラグのない Linux のファイルシステムと同じく
   `RENAME_NOREPLACE` も `RENAME_EXCHANGE` も受け付けません（`EINVAL`）。

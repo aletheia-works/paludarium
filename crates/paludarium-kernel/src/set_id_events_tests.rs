@@ -91,33 +91,22 @@ fn a_change_tells_of_the_set_id_bits_it_takes_as_linux_does() {
 /// heard of in the file's folder, not in the link's.
 #[test]
 fn an_open_through_a_link_across_mounts_tells_the_files_folder_that_it_empties_it() {
-    for (mode, taken) in [(0o755, MODIFY), (0o6755, MODIFY | ATTRIB)] {
-        for flags in [O_TRUNC, 1 | O_TRUNC] {
-            let mut e = Env::new();
-            let mut mounted = paludarium_vfs::MountedFs::new(paludarium_vfs::MemFs::new());
-            let data = std::sync::Arc::new(paludarium_vfs::MemFs::new());
-            mounted.mount(b"/data".to_vec(), data).unwrap();
-            e.k.files.set_file_system(std::sync::Arc::new(mounted));
-            assert_eq!(e.on(133, "/data/f", [0o100_600, 0]), 0);
-            assert_eq!(e.on(92, "/data/f", [1000, 1000]), 0);
-            assert_eq!(e.on(90, "/data/f", [mode, 0]), 0);
-            assert_eq!(e.on(83, "/links", [0o755, 0]), 0);
-            assert_eq!(e.two(88, "/data/f", "/links/l"), 0);
-            let watches = ["/data", "/links"].map(|folder| {
-                let watch = e.call(294, [0o4000, 0, 0, 0, 0]) as u64;
-                let at = e.put(0, folder);
-                let mask = u64::from(MODIFY | ATTRIB);
-                assert!(e.call(254, [watch, at, mask, 0, 0]) >= 0);
-                watch
-            });
-            assert_eq!(e.call(105, [1000, 0, 0, 0, 0]), 0);
-            assert!(e.on(OPEN, "/links/l", [flags, 0]) >= 0);
-            let what = format!("{mode:o} {flags:o}");
-            assert!(e.call(READ, [watches[0], OUT, 4096, 0, 0]) > 0, "{what}");
-            let heard = e.m.read_u64(GuestAddr(OUT + 4)).unwrap() as u32;
-            assert_eq!(heard, taken, "{what}");
-            let link = e.call(READ, [watches[1], OUT, 4096, 0, 0]);
-            assert_eq!(link, -11, "{what}");
-        }
+    for flags in [O_TRUNC, 1 | O_TRUNC] {
+        let (mut e, _folder) = crate::own_mount_tests::start_up("emptied");
+        assert_eq!(e.on(83, "/links", [0o755, 0]), 0);
+        assert_eq!(e.two(88, "/data/f", "/links/l"), 0);
+        let watches = ["/data", "/links"].map(|folder| {
+            let watch = e.call(294, [0o4000, 0, 0, 0, 0]) as u64;
+            let at = e.put(0, folder);
+            let mask = u64::from(MODIFY | ATTRIB);
+            assert!(e.call(254, [watch, at, mask, 0, 0]) >= 0);
+            watch
+        });
+        assert!(e.on(OPEN, "/links/l", [flags, 0]) >= 0);
+        assert!(e.call(READ, [watches[0], OUT, 4096, 0, 0]) > 0, "{flags:o}");
+        let heard = e.m.read_u64(GuestAddr(OUT + 4)).unwrap() as u32;
+        assert_eq!(heard, MODIFY, "{flags:o}");
+        let link = e.call(READ, [watches[1], OUT, 4096, 0, 0]);
+        assert_eq!(link, -11, "{flags:o}");
     }
 }

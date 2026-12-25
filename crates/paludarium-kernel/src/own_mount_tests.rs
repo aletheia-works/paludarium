@@ -327,7 +327,7 @@ fn a_descriptors_link_leads_past_the_file_that_covers_its_own() {
 }
 
 /// A host folder, removed with this.
-struct Folder(std::path::PathBuf);
+pub(super) struct Folder(std::path::PathBuf);
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -335,7 +335,7 @@ impl Drop for Folder {
 }
 /// Start-up mounts alone: a host folder on `/data` with a file `f`, to which
 /// the link `/l` on the root leads. The folder goes with the second value.
-fn start_up(name: &str) -> (Env, Folder) {
+pub(super) fn start_up(name: &str) -> (Env, Folder) {
     let host = std::env::temp_dir().join(format!("paludarium-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&host).unwrap();
     let mut e = Env::new();

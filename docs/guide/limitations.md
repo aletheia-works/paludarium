@@ -3120,7 +3120,8 @@ still follow 7.0 and are moving to master
     one with a mount, only the spelling the mount was made with finds it.
   - A host directory mounted at start-up inside another is found by the
     spelling its own path was given alone. The directories above it tell their
-    spellings apart for the other mounts in them too.
+    spellings apart for the other mounts in them too. After a `pivot_root`, the
+    old root is found by the spelling its place was given alone.
 - **A host directory that cannot be listed, on macOS**: in a directory of a
   mounted host directory that the user may search but not read (such as mode
   `0300`), each call on a name in it gives `EACCES` on a macOS host

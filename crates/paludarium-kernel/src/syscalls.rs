@@ -5061,9 +5061,8 @@ fn sys_rt_sigaction(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         .unwrap_or_default();
     // The group's, which a process sharing the actions may have made
     // immutable since this thread synced its copy.
-    let immutable = c
-        .group
-        .shared_actions()
+    let shared = c.group.shared_actions();
+    let immutable = shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key)
@@ -5073,6 +5072,11 @@ fn sys_rt_sigaction(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     }
     old.flags &= signals::UAPI_SA_FLAGS;
     if let Some(new) = new {
+        c.process.signal_actions.insert(key, new);
+        // The group's too, before the pending signals are looked at, as
+        // Linux changes both under the siglock: a timer that expires
+        // meanwhile sees the new action.
+        c.group.set_action(key, new);
         // An ignored signal's pending instances go, as in Linux's
         // do_sigaction: SIG_IGN, or SIG_DFL for one whose default is to
         // ignore it (SIGCHLD, SIGCONT, SIGURG, SIGWINCH). A timer's signal
@@ -5080,8 +5084,10 @@ fn sys_rt_sigaction(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // `was_ignored` has it; one ignored by default, or by the init of
         // a nested PID namespace, waits for its timer's next expiry, which
         // finds it queued and puts it back.
-        if let Err(e) = c.group.change_action(key, new, c.process, c.tid) {
-            return err(e);
+        if signals::ignores(new.handler, key, false) {
+            c.group.discard_pending(key, c.process);
+        } else if old.handler == 1 {
+            c.group.unignore_timers(key, Some(c.tid));
         }
     }
     if oldact != 0

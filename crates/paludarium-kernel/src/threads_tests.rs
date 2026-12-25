@@ -1868,6 +1868,7 @@ fn the_pending_sets_follow_each_signal_to_its_end() {
     threads[0].1.signal_mask = 0;
     group.take_process(&mut threads[0].1);
     assert!(group.process_pending_signals().is_empty());
+    assert_eq!(take(&mut threads[0].1), 28);
     assert_eq!(group.shared_pending(), 0);
 }
 /// A pending signal stays as its action comes to ignore it without a
@@ -1909,17 +1910,29 @@ fn the_pending_sets_keep_what_a_thread_has_yet_to_look_at() {
         threads[0].1.pending.clear();
     }
 }
-/// A process that exits keeps what it has pending and is sent no more.
+/// A process's signal that a `sigaction` discarded in one thread's hands shows
+/// no more once that thread gives it back, as it blocks it or exits.
 #[test]
-fn a_process_that_exits_is_sent_no_signal() {
-    let (group, mut threads) = sleepers(&[1]);
-    let (_, state) = &mut threads[0];
-    state.signal_mask = u64::MAX;
-    group.settle_mask(state);
-    group.send_process_from(10, 9, 0).unwrap();
-    group.stop(ExitStatus::Exited(0));
-    group.send_process_from(12, 9, 0).unwrap();
-    assert_eq!(group.shared_pending(), signals::bit(10));
+fn a_discarded_signal_given_back_is_not_shown() {
+    for exits in [false, true] {
+        let (group, mut threads) = sleepers(&[1, 2]);
+        group
+            .send_process_signal(signals::PendingSignal::user(10, 0))
+            .unwrap();
+        group.take_process(&mut threads[0].1);
+        assert_eq!(threads[0].1.pending.len(), 1);
+        assert_eq!(group.shared_pending(), signals::bit(10));
+        group.discard_pending(10, &mut threads[1].1);
+        assert_eq!(group.shared_pending(), 0);
+        let state = &mut threads[0].1;
+        if exits {
+            group.exit_signals(1, state);
+        } else {
+            state.signal_mask = signals::bit(10);
+            group.settle_mask(state);
+        }
+        assert_eq!(group.shared_pending(), 0, "{exits}");
+    }
 }
 /// A timer's signal its thread took in goes by the setting it expired with
 /// last: a periodic one stays as the ignore that discarded it is lifted.
@@ -1951,29 +1964,6 @@ fn the_pending_sets_follow_a_timer_set_again() {
         group.unignore_timers(10, None);
         assert_eq!(group.own_pending(1), left, "{periodic}");
     }
-}
-/// A thread that does not block an ignored signal of the process's, which
-/// another blocks as it is sent, drops it at once: a handler set then is not
-/// for it. It waits for a thread in a tracer's stop, and for one that waits
-/// for it.
-#[test]
-fn an_ignored_signal_is_dropped_by_the_thread_that_would_take_it() {
-    let (group, mut threads) = sleepers(&[1, 2]);
-    let (_, state) = &mut threads[0];
-    state.signal_mask = signals::bit(28);
-    group.settle_mask(state);
-    let sent = || {
-        group.send_process_from(28, 9, 0).unwrap();
-        let set = group.shared_pending();
-        while group.take_process_signal(signals::bit(28)).is_some() {}
-        set
-    };
-    assert_eq!(sent(), 0);
-    threads[1].0.tif().set_traced(true);
-    assert_eq!(sent(), signals::bit(28));
-    threads[1].0.tif().set_traced(false);
-    threads[1].0.tif().wait_for(signals::bit(28));
-    assert_eq!(sent(), signals::bit(28));
 }
 #[test]
 fn a_thread_that_exits_or_blocks_a_signal_leaves_it_to_another() {

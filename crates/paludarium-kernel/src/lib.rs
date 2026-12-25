@@ -2596,26 +2596,24 @@ impl Kernel {
             self.fixup_robust_unlock(thread, mem);
         }
         while let Some(index) = signals::next_pending(&thread.state, false) {
+            let mut signal = signals::take_pending(&mut thread.state, index);
+            // A timer's signal of an earlier setting is dropped as it is
+            // taken, before a tracer sees it (`dequeue_signal`).
+            if !self.group.delivers(&signal) {
+                dropped = true;
+                continue;
+            }
             // A traced thread reports each signal but SIGKILL and one whose
             // action is `SA_IMMUTABLE` to its tracer first, which may cancel
-            // or change it (`ptrace_signal`), and which comes before its
-            // action is looked at.
-            let number = thread.state.pending[index].number;
-            let reports = number != signal::SIGKILL
+            // or change it (`ptrace_signal`).
+            if signal.number != signal::SIGKILL
                 && thread
                     .state
                     .signal_actions
-                    .get(&number)
+                    .get(&signal.number)
                     .is_none_or(|action| action.flags & signals::SA_IMMUTABLE == 0)
-                && self.traced(thread.tid);
-            // A timer's signal of an earlier setting is dropped as it is
-            // taken, before a tracer sees it (`dequeue_signal`).
-            let Some((mut signal, action)) = self.group.dequeue(&mut thread.state, index, !reports)
-            else {
-                dropped = true;
-                continue;
-            };
-            if reports {
+                && self.traced(thread.tid)
+            {
                 match self.ptrace_signal(thread, signal, &mut restart) {
                     // What the tracer let through is taken as it resumes: a
                     // SIGCONT sent while it was stopped does not end a stop
@@ -2629,8 +2627,12 @@ impl Kernel {
                     None => continue,
                 }
             }
-            let action =
-                action.unwrap_or_else(|| self.group.take_action(signal.number, &mut thread.state));
+            let action = thread
+                .state
+                .signal_actions
+                .get(&signal.number)
+                .copied()
+                .unwrap_or_default();
             if signal.synchronous
                 && (action.handler <= 1
                     || thread.state.signal_mask & (1u64 << (signal.number - 1)) != 0)
@@ -2743,6 +2745,9 @@ impl Kernel {
                     thread.state.signal_mask |= 1u64 << (number - 1);
                 }
                 thread.state.signal_mask &= !signals::unblockable();
+            }
+            if action.flags & signals::SA_RESETHAND != 0 {
+                self.group.set_action(number, SignalAction::default());
             }
             if forced {
                 // Delivered before the handler runs, as Linux's loop on the
@@ -3498,6 +3503,12 @@ impl Kernel {
         // What the call made ready completes the polls that wait for it,
         // in any process, before the call returns.
         aio::progress(&ctx);
+        if number == syscalls::nr::RT_SIGACTION
+            && args[1] != 0
+            && let Some(action) = thread.state.signal_actions.get(&(args[0] as i32))
+        {
+            self.group.set_action(args[0] as i32, *action);
+        }
         // `sched_setaffinity` moves the thread before it returns
         // (`__set_cpus_allowed_ptr`): what it does next is the new CPU's.
         if number == syscalls::nr::SCHED_SETAFFINITY {

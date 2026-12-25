@@ -782,20 +782,6 @@ pub(crate) fn restarts_with_handler(number: u64) -> bool {
         7 | 23 | 34 | 69 | 70 | 130 | 219 | 230 | 270 | 271 | 333
     )
 }
-/// Whether `signal`, not one of a fault, is one `process`'s action ignores.
-fn unheeded(process: &ThreadState, signal: &PendingSignal) -> bool {
-    let action = process.signal_actions.get(&signal.number);
-    !signal.synchronous && ignores(action.map_or(0, |a| a.handler), signal.number, false)
-}
-/// Whether `process`'s thread, which takes `signal` of the process's, drops
-/// it at once, as `get_signal` does one that is ignored, though another
-/// thread blocked it as it was sent. Not one its tracer is to see.
-pub(crate) fn drops(process: &ThreadState, signal: &PendingSignal) -> bool {
-    process.wait_own_mask.is_none()
-        && !process.stopped
-        && !process.seat.tif().is_some_and(|tif| tif.traced())
-        && unheeded(process, signal)
-}
 
 /// `SYNCHRONOUS_MASK`: what `next_signal` takes first of a queue.
 const SYNCHRONOUS_MASK: u64 = (1 << (11 - 1))
@@ -836,8 +822,18 @@ pub(crate) fn next_pending(process: &ThreadState, skip_ignored: bool) -> Option<
                 || matches!(signal.number, 9 | 19)
                 || process.signal_mask & bit == 0)
                 && (!process.stopped || matches!(signal.number, 9 | 18));
-            let dropped =
-                skip_ignored && !traced && own_mask & bit == 0 && unheeded(process, signal);
+            let dropped = skip_ignored
+                && !signal.synchronous
+                && !traced
+                && own_mask & bit == 0
+                && ignores(
+                    process
+                        .signal_actions
+                        .get(&signal.number)
+                        .map_or(0, |action| action.handler),
+                    signal.number,
+                    false,
+                );
             eligible && !dropped
         })
         .min_by_key(|(index, signal)| {

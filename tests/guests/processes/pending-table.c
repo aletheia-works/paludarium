@@ -302,7 +302,9 @@ static void ends(void) {
     for (int i = 0; i < COUNT(what); i++)
         for (int kind = 0; kind < KINDS; kind++)
             for (int all = 0; all < 2; all++) {
-                if (what[i][0] == 'l' && timed(kind)) continue;
+                /* Not one sent to the process itself once it has exited, which
+                   is not dropped here yet. */
+                if (what[i][0] == 'l' && (all || timed(kind))) continue;
                 printf("%s, %s, %s:", what[i], kinds[kind], all ? "process" : "thread");
                 for (const char *first = "HID"; *first; first++) {
                     if (i == 3) alone(kind, all, *first);

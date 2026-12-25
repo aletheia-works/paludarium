@@ -127,11 +127,9 @@ impl Tif {
         ignored: bool,
         discards: Option<&signals::Discards>,
     ) -> bool {
-        self.keeps(number, ignored) && !self.may_hold(number, discards)
-    }
-    /// The part of [`Self::queues`] that `sig_ignored` decides.
-    pub(crate) fn keeps(&self, number: i32, ignored: bool) -> bool {
-        !ignored || self.blocked() & signals::bit(number) != 0 || self.traced()
+        let bit = 1u64 << (number - 1);
+        let kept = self.blocked() & bit != 0 || self.traced.load(Ordering::SeqCst) || !ignored;
+        kept && !self.may_hold(number, discards)
     }
     pub(crate) fn blocked(&self) -> u64 {
         self.blocked.load(Ordering::SeqCst)
@@ -430,26 +428,6 @@ impl Targets {
         let list = self.list();
         let mut threads = list.threads.iter();
         threads.any(|&(id, ref tif)| tid.is_none_or(|tid| tid == id) && tif.wants(bit))
-    }
-    /// Whether a thread is to take signal `number` of the process's soon that
-    /// drops it if it is ignored: one that neither blocks it nor is stopped.
-    /// Not if a tracer may be the one to see it, nor if a thread waits for the
-    /// signal, which may take it first.
-    pub(crate) fn takes(&self, number: i32) -> bool {
-        let bit = signals::bit(number);
-        let mut takes = false;
-        for (_, tif) in &self.list().threads {
-            if tif.waited.load(Ordering::SeqCst) & bit != 0 {
-                return false;
-            }
-            if tif.blocked() & bit == 0 {
-                if tif.traced() {
-                    return false;
-                }
-                takes |= !tif.halted.load(Ordering::SeqCst) && !tif.trapped.load(Ordering::SeqCst);
-            }
-        }
-        takes
     }
     /// `complete_signal` of signal `number`, queued for the process.
     pub(crate) fn complete(&self, number: i32, sent: Sent) {

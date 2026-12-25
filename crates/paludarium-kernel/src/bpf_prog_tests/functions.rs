@@ -195,6 +195,61 @@ fn a_record_is_checked_in_master_s_order() {
 }
 
 #[test]
+fn a_tail_is_looked_at_up_to_a_page_that_is_not_there() {
+    let mut l = Loader::new();
+    let mut ends = |tail: u32| {
+        let mut load = l.good();
+        (load.size, load.count, load.at) = (252, 1, END - 12);
+        load.records = vec![0, MAIN, tail];
+        let refused = l.load(&load);
+        (refused, l.e.word(ATTR + 76))
+    };
+    let line = "nonzero tailing record in func info".to_owned();
+    assert_eq!(ends(1), ((-7, line), 8));
+    assert_eq!(ends(0), ((-14, String::new()), 252));
+    // The same for the attributes and for what an answer goes to.
+    let e = &mut l.e;
+    for (last, errno) in [(1, -7), (0, -14)] {
+        e.put(END - 300, &[0; 300]);
+        e.put(END - 1, &[last]);
+        assert_eq!(e.call(BPF, [PROG_LOAD, END - 300, 400, 0, 0, 0]), errno);
+        let mut attr = [0; 16];
+        attr[..4].copy_from_slice(&(l.btf as u32).to_le_bytes());
+        attr[4..8].copy_from_slice(&400u32.to_le_bytes());
+        attr[8..].copy_from_slice(&(END - 300).to_le_bytes());
+        e.put(ATTR, &attr);
+        assert_eq!(e.call(BPF, [INFO_BY_FD, ATTR, 16, 0, 0, 0]), errno);
+    }
+}
+
+#[test]
+fn any_number_of_records_may_be_asked_for() {
+    let records = [7; 24];
+    // 0x2000_0000 of 8 bytes are more than 32 bits count.
+    for (count, given) in [
+        (0, 0),
+        (1, 8),
+        (3, 24),
+        (4, 24),
+        (1 << 29, 24),
+        (u32::MAX, 24),
+    ] {
+        assert_eq!(
+            crate::bpf_prog::first_records(&records, 8, count).len(),
+            given,
+            "{count}"
+        );
+    }
+    assert!(crate::bpf_prog::first_records(&[], 8, 1 << 29).is_empty());
+    let mut l = Loader::new();
+    let load = l.good();
+    let (fd, _) = l.load(&load);
+    for count in [1 << 29, u32::MAX] {
+        assert_eq!(l.info(fd, count).2, [0, MAIN, 3, SUB]);
+    }
+}
+
+#[test]
 fn there_is_a_record_for_each_function() {
     let mut l = Loader::new();
     let number = "number of funcs in func_info doesn't match number of subprogs\n";

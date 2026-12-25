@@ -1056,11 +1056,10 @@ pub(crate) fn info(
     }
     let records = program.typed.as_ref().filter(|_| dumps);
     let records = records.map_or(Vec::new(), functions::Typed::bytes);
-    let wanted = 8 * asked.number(&field::FUNC_INFO_COUNT) as usize;
     crate::bpf::copy_partly(
         c,
         asked.address(&field::FUNC_INFO),
-        &records[..wanted.min(records.len())],
+        first_records(&records, 8, asked.number(&field::FUNC_INFO_COUNT)),
     )?;
 
     let flags = asked.number(&field::GPL) & !1 | u32::from(program.gpl);
@@ -1102,6 +1101,15 @@ pub(crate) fn info(
         told.numbers([(field::ATTACH_BTF_ID, 0), (field::TAG_COUNT, 1)]);
     }
     told.give(c, at)
+}
+
+/// The first `count` of the `records` of `size` bytes, or all of them.
+/// The bytes of all that a caller may ask for can be more than a `usize`
+/// counts where it has 32 bits.
+pub(crate) fn first_records(records: &[u8], size: usize, count: u32) -> &[u8] {
+    let there = records.len() / size;
+    let count = usize::try_from(count).map_or(there, |count| count.min(there));
+    &records[..count * size]
 }
 
 /// What `/proc/self/fdinfo` adds for a program, as Linux's

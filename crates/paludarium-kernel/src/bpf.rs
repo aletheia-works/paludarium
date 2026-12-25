@@ -552,24 +552,11 @@ impl<const N: usize> Given<N> {
     /// `EFAULT` of the bytes that are known.
     fn read(c: &Context<'_>, at: u64, size: u32) -> Result<Self, Errno> {
         let size = size as usize;
-        if size > PAGE_SIZE as usize {
-            return Err(E2BIG);
-        }
-        let mut held = vec![0; size];
-        let (known, newer) = held.split_at_mut(size.min(N));
-        let read = |offset: usize, part: &mut [u8]| {
-            let from = GuestAddr(at.wrapping_add(offset as u64));
-            c.mem.read(from, part).map_err(|_| Errno::EFAULT)
-        };
-        if !newer.is_empty() {
-            read(N, newer)?;
-        }
-        if newer.iter().any(|&b| b != 0) {
-            return Err(E2BIG);
-        }
-        read(0, known)?;
+        tail_zero(c, at, N, size)?;
         let mut bytes = [0; N];
-        bytes[..known.len()].copy_from_slice(known);
+        c.mem
+            .read(GuestAddr(at), &mut bytes[..size.min(N)])
+            .map_err(|_| Errno::EFAULT)?;
         Ok(Given { bytes, at, size })
     }
 
@@ -2708,19 +2695,24 @@ impl Map {
 
 /// `bpf_check_uarg_tail_zero`: a structure of `len` bytes at `at` that
 /// the kernel knows `known` bytes of has only 0 past them (`E2BIG`, as for
-/// more than a page; `EFAULT` where they cannot be read).
+/// more than a page; `EFAULT` where they cannot be read before one that is
+/// not 0, looked at a page at a time).
 pub(crate) fn tail_zero(c: &Context<'_>, at: u64, known: usize, len: usize) -> Result<(), Errno> {
     if len > PAGE_SIZE as usize {
         return Err(E2BIG);
     }
-    if len > known {
-        let mut tail = vec![0; len - known];
+    let mut done = known;
+    while done < len {
+        let from = at.wrapping_add(done as u64);
+        let to_the_end = (PAGE_SIZE - from % PAGE_SIZE) as usize;
+        let mut tail = vec![0; to_the_end.min(len - done)];
         c.mem
-            .read(GuestAddr(at.wrapping_add(known as u64)), &mut tail)
+            .read(GuestAddr(from), &mut tail)
             .map_err(|_| Errno::EFAULT)?;
         if tail.iter().any(|&b| b != 0) {
             return Err(E2BIG);
         }
+        done += tail.len();
     }
     Ok(())
 }

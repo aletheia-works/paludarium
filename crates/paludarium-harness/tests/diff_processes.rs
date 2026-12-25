@@ -687,6 +687,11 @@ mod linux {
         bpf_prog_atomic => ("bpf-prog-atomic", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_attach => ("bpf-prog-attach", "bpf-prog", root),
+        // The programs with a BTF are compared with the kernel that
+        // ci/latest-kernel/kernel.json names, whose verifier the emulator
+        // has. A later one words some of these logs otherwise: they follow
+        // it in the change that brings it into kernel.json.
+        //
         // It needs CAP_BPF. Master alone tells in its log what each function
         // took and its name.
         bpf_prog_btf_attributes => ("bpf-prog-btf-attributes", "bpf-prog-btf", root, latest),
@@ -698,6 +703,8 @@ mod linux {
         // It needs CAP_BPF. Master alone tells in its log what each function
         // took and its name.
         bpf_prog_btf_random => ("bpf-prog-btf-random", "bpf-prog-btf", root, latest),
+        // It needs CAP_BPF.
+        bpf_prog_btf_tails => ("bpf-prog-btf-tails", "bpf-prog-btf", root),
         // Its maps need CAP_BPF.
         bpf_prog_calls => ("bpf-prog-calls", "bpf-prog", root),
         // Its maps need CAP_BPF.

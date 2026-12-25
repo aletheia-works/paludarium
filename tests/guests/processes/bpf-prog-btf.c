@@ -8,6 +8,8 @@
    where they are once the program is rewritten.
    bpf-prog-btf-random: records drawn at random for programs of a few
    functions, most of them right.
+   bpf-prog-btf-tails: structures longer than the kernel's that end where
+   nothing is.
    bpf-prog-btf-information: what is told of a program and to whom, and how
    long its BTF is there. */
 #define _GNU_SOURCE
@@ -234,6 +236,20 @@ static int case_attributes(void) {
     ROW("the first wrong, the second where nothing is", func[0] = 1, memcpy(edge - 8, func, 8), func_at = (uintptr_t)edge - 8);
     ROW("half of the second where nothing is", memcpy(edge - 12, func, 12), func_at = (uintptr_t)edge - 12);
     ROW("the end of the second of 12 bytes where nothing is", funcs = 0, func_size = 12, put_func(0, MAIN), put_func(3, SUB), memcpy(edge - 20, func, 20), func_at = (uintptr_t)edge - 20);
+    /* A record of 252 bytes that goes on where nothing is: with something in
+       what is there past its 8 bytes, or nothing. */
+    static const unsigned there[] = {4, 8, 9, 12, 16, 20, 128, 248, 251};
+    for (unsigned k = 0; k < COUNT(there); k++)
+        for (unsigned some = 0; some < 3; some++) {
+            if (some && there[k] <= 8) continue;
+            char *at = edge - there[k];
+            ROW(NAME("%u of 252 bytes there, %s", there[k], some == 0 ? "zeros" : some == 1 ? "the last not 0" : "the ninth not 0"), funcs = 1, func_size = 252, memset(edge - 256, 0, 256),
+                memcpy(at, func, there[k] < 8 ? there[k] : 8), some ? at[some == 1 ? there[k] - 1 : 8] = 1 : 0, func_at = (uintptr_t)at);
+        }
+    /* The other way: the record where nothing is, and what is past it there. */
+    char *later = (char *)mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) + 4096;
+    munmap(later - 4096, 4096);
+    for (int some = 0; some < 2; some++) ROW(NAME("the 8 bytes where nothing is, %d past them", some), funcs = 1, func_size = 12, *(uint32_t *)later = some, func_at = (uintptr_t)later - 8);
     /* The attributes where they cannot be written, without the member that
        the log's length goes to. */
     uint32_t *fixed = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -372,6 +388,51 @@ static int case_random(void) {
     return 0;
 }
 
+/* The structures a caller may have longer: with something past what the
+   kernel knows, or nothing, before a page where nothing is. */
+static int case_tails(void) {
+    char *edge = (char *)mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) + 4096;
+    munmap(edge, 4096);
+    uint32_t map_attr[32] = {2, 4, 8, 1};
+    int map = (int)bpf(MAP_CREATE, map_attr, 72);
+    base(), func_size = 8, count = 0;
+    CODE(MOV(0, 0), EXIT()), FUNC({0, MAIN});
+    int prog = load(), fds[] = {map, prog, btf};
+    say("made %d %d", map >= 0, prog >= 0);
+    static const unsigned there[] = {300, 512, 1000, 4096};
+    for (unsigned k = 0; k < COUNT(there); k++)
+        for (int some = 0; some < 3; some++) {
+            char *at = edge - there[k];
+            unsigned size = there[k] + 64 > 4096 ? 4096 : there[k] + 64;
+            for (int longer = 0; longer < 2; longer++) {
+                unsigned len = longer ? size : there[k];
+                memset(edge - 4096, 0, 4096);
+                memcpy(at, map_attr, sizeof map_attr);
+                if (some) at[some == 1 ? there[k] - 1 : 280] = 1;
+                long r = bpf(MAP_CREATE, at, len);
+                say("%u bytes of %u there, %d: a map %ld", there[k], len, some, r < 0 ? r : 0);
+                if (r >= 0) close((int)r);
+                for (unsigned f = 0; f < COUNT(fds); f++) {
+                    memset(edge - 4096, 0, 4096);
+                    if (some) at[some == 1 ? there[k] - 1 : 280] = 1;
+                    uint32_t ask[4] = {(uint32_t)fds[f], len};
+                    *(uint64_t *)(ask + 2) = (uintptr_t)at;
+                    r = bpf(INFO, ask, 16);
+                    say("  information of %u: %ld, %u", f, r, ask[1]);
+                }
+                memset(edge - 4096, 0, 4096);
+                if (some) at[some == 1 ? there[k] - 1 : 280] = 1;
+                static char packet[64];
+                uint32_t test[20] = {(uint32_t)prog, 0, sizeof packet};
+                *(uint64_t *)(test + 4) = (uintptr_t)packet;
+                test[10] = len, *(uint64_t *)(test + 12) = (uintptr_t)at;
+                r = bpf(10, test, sizeof test);
+                say("  a test run: %ld", r);
+            }
+        }
+    return 0;
+}
+
 static int case_information(void) {
     base();
     int fd = load();
@@ -426,6 +487,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-btf-attributes")) return case_attributes();
     if (!strcmp(mode, "bpf-prog-btf-functions")) return case_functions();
     if (!strcmp(mode, "bpf-prog-btf-random")) return case_random();
+    if (!strcmp(mode, "bpf-prog-btf-tails")) return case_tails();
     if (!strcmp(mode, "bpf-prog-btf-information")) return case_information();
     return 2;
 }

@@ -1363,14 +1363,7 @@ pub(crate) fn render_sched(task: &SchedShow<'_>) -> Vec<u8> {
     use std::fmt::Write as _;
     let sched = task.sched;
     let mut out = String::new();
-    let name = String::from_utf8_lossy(task.name);
-    let _ = writeln!(
-        out,
-        "{} ({}, #threads: {})",
-        name.trim_end_matches('\0'),
-        task.pid,
-        task.threads
-    );
+    let _ = writeln!(out, " ({}, #threads: {})", task.pid, task.threads);
     out.push_str(&"-".repeat(67));
     out.push('\n');
     // Linux's `__PSN`: milliseconds, and the nanoseconds after them.
@@ -1443,7 +1436,8 @@ pub(crate) fn render_sched(task: &SchedShow<'_>) -> Vec<u8> {
         "current_node=0, numa_group_id=0\n\
          numa_faults node=0 task_private=0 task_shared=0 group_private=0 group_shared=0\n",
     );
-    out.into_bytes()
+    let name = task.name.split(|&b| b == 0).next().unwrap_or_default();
+    [name, out.as_bytes()].concat()
 }
 /// `/proc/<pid>/patch_state`, as Linux's `proc_pid_patch_state` writes it:
 /// `-1` (`KLP_TRANSITION_IDLE`), as no live patch is ever being applied.
@@ -1728,12 +1722,12 @@ pub(crate) struct SpaceFlags {
 /// nor are the two of speculation; parsers treat them as optional. The
 /// machine has one memory node, which every task may use.
 pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
-    let mut name = String::new();
+    let mut out = b"Name:\t".to_vec();
     for &b in s.name.iter().take_while(|&&b| b != 0) {
         match b {
-            b'\\' => name.push_str("\\\\"),
-            b'\n' => name.push_str("\\n"),
-            _ => name.push(char::from(b)),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            _ => out.push(b),
         }
     }
     // Linux sizes the descriptor table in powers of two from 64.
@@ -1798,8 +1792,8 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
     // The x86 thread features end it, as Linux's
     // `arch_proc_pid_thread_features` writes them with user shadow stacks
     // built in: none enabled or locked, as `ARCH_SHSTK_ENABLE` is not here.
-    format!(
-        "Name:\t{name}\n{umask}State:\t{state}\nTgid:\t{tgid}\nNgid:\t0\n\
+    let rest = format!(
+        "\n{umask}State:\t{state}\nTgid:\t{tgid}\nNgid:\t0\n\
          Pid:\t{pid}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\n\
          FDSize:\t{fd_size}\nGroups:\t{groups} \n{numbers}{memory}{space_flags}Threads:\t{}\nSigQ:\t{}/{}\n\
          SigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\n\
@@ -1839,8 +1833,9 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
         s.cpus.0.mask(s.cpus.1),
         s.cpus.0.list(),
         s.switches,
-    )
-    .into_bytes()
+    );
+    out.extend_from_slice(rest.as_bytes());
+    out
 }
 
 /// One of this process's generated directories (`/proc/self`, whose entries
@@ -2000,13 +1995,15 @@ impl FileHandle for OwnDirectory {
     }
 }
 
-/// A mount path as /proc writes it: space, tab, newline and backslash octal.
-fn escape(path: &[u8]) -> String {
-    let mut out = String::new();
-    for &b in path {
-        match b {
-            b' ' | b'\t' | b'\n' | b'\\' => out.push_str(&format!("\\{b:03o}")),
-            _ => out.push(char::from(b)),
+/// A name as /proc writes it: space, tab, newline, backslash and what is in
+/// `also` octal, and every other byte as it is.
+fn escape(name: &[u8], also: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in name {
+        if b" \t\n\\".contains(&b) || also.contains(&b) {
+            out.extend_from_slice(format!("\\{b:03o}").as_bytes());
+        } else {
+            out.push(b);
         }
     }
     out
@@ -2019,42 +2016,57 @@ fn escape(path: &[u8]) -> String {
 /// are shown from `root`, the process's root, and those not under it are
 /// left out, as Linux's `seq_path_root` skips them.
 pub(crate) fn render(mounts: &[MountPoint], table: MountTable, root: &[u8]) -> Vec<u8> {
-    let mut out = String::new();
+    let mut out = Vec::new();
     for mount in mounts {
         let Some(path) = crate::files::seen_from(root, &mount.path) else {
             continue;
         };
-        let path = escape(&path);
-        let root = escape(&mount.root);
-        let source = escape(&mount.source);
+        let path = escape(&path, b"");
+        let root = escape(&mount.root, b"");
+        let source = escape(&mount.source, b"#");
         let (kind, options) = (mount.kind, &mount.options);
         let (common, fs) = (&mount.common_options, &mount.super_options);
         let state = |read_only: bool| if read_only { "ro" } else { "rw" };
-        match table {
+        let line = match table {
             MountTable::Info => {
                 let (major, minor) = paludarium_types::device_numbers(mount.device);
                 let (own, sb) = (state(mount.read_only), state(mount.super_read_only));
                 let tags = &mount.tags;
-                out.push_str(&format!(
-                    "{} {} {major}:{minor} {root} {path} {own}{options}{tags} - {kind} {source} {sb}{common}{fs}\n",
-                    mount.id, mount.parent
-                ));
+                let numbers = format!("{} {} {major}:{minor} ", mount.id, mount.parent);
+                let shown = format!(" {own}{options}{tags} - {kind} ");
+                let rest = format!(" {sb}{common}{fs}\n");
+                [
+                    numbers.as_bytes(),
+                    &root,
+                    b" ",
+                    &path,
+                    shown.as_bytes(),
+                    &source,
+                    rest.as_bytes(),
+                ]
+                .concat()
             }
             MountTable::Mounts => {
                 // `show_vfsmnt`: read-only when the mount or its superblock is.
                 let both = state(mount.read_only || mount.super_read_only);
-                out.push_str(&format!(
-                    "{source} {path} {kind} {both}{common}{options}{fs} 0 0\n"
-                ));
+                let rest = format!(" {kind} {both}{common}{options}{fs} 0 0\n");
+                [&source[..], b" ", &path, rest.as_bytes()].concat()
             }
             MountTable::Stats => {
-                out.push_str(&format!(
-                    "device {source} mounted on {path} with fstype {kind}\n"
-                ));
+                let rest = format!(" with fstype {kind}\n");
+                [
+                    b"device ",
+                    &source[..],
+                    b" mounted on ",
+                    &path,
+                    rest.as_bytes(),
+                ]
+                .concat()
             }
-        }
+        };
+        out.extend_from_slice(&line);
     }
-    out.into_bytes()
+    out
 }
 
 /// The inode a file of a process's `/proc` directory has on Linux: its
@@ -4969,6 +4981,33 @@ mod tests {
             ),
             "{text}"
         );
+    }
+    /// Bytes that are not ASCII stay as they are, and a `#` is escaped in a
+    /// source alone, as Linux 7.4 writes them.
+    #[test]
+    fn mount_table_lines_keep_the_bytes_of_names() {
+        let mut mount = MountPoint::boot(0, b"/\xc3\xa9#\xff".to_vec(), "tmpfs");
+        mount.source = b"so#\xc3\xa9".to_vec();
+        for (table, line) in [
+            (
+                MountTable::Info,
+                &b"21 1 0:1 / /\xc3\xa9#\xff rw,relatime - tmpfs so\\043\xc3\xa9 rw\n"[..],
+            ),
+            (
+                MountTable::Mounts,
+                b"so\\043\xc3\xa9 /\xc3\xa9#\xff tmpfs rw,relatime 0 0\n",
+            ),
+            (
+                MountTable::Stats,
+                b"device so\\043\xc3\xa9 mounted on /\xc3\xa9#\xff with fstype tmpfs\n",
+            ),
+        ] {
+            let shown = render(std::slice::from_ref(&mount), table, b"/");
+            assert_eq!(
+                shown.escape_ascii().to_string(),
+                line.escape_ascii().to_string()
+            );
+        }
     }
     #[test]
     fn mount_table_lines_escape_paths() {

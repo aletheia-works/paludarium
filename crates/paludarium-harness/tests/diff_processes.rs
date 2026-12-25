@@ -1179,6 +1179,8 @@ mod linux {
         perf_wakeup => ("perf-wakeup", "perf", root),
         // Mounts another proc file system (CAP_SYS_ADMIN).
         proc_inodes => ("proc-inodes", "proc-inodes", root),
+        // Mounts a tmpfs in a mount namespace of its own (CAP_SYS_ADMIN).
+        proc_names => ("proc-names", "proc-names", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         proc_net => ("proc-net", "proc-net", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

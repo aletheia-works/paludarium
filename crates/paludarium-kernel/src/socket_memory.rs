@@ -1,8 +1,10 @@
 //! What the sockets' buffers take of the session's memory limit
 //! (`limits.memory`), as a cgroup counts them on Linux
-//! (`GFP_KERNEL_ACCOUNT` for `AF_UNIX`): the bytes a socket holds count
-//! from when they are queued until they are read or dropped, with what
-//! Linux's buffers take besides. The buffers of TCP do not count yet.
+//! (`mem_cgroup_sk_charge`, and `GFP_KERNEL_ACCOUNT` for `AF_UNIX`): the
+//! bytes a socket holds count from when they are queued until they are read
+//! or dropped, with what Linux's buffers take besides; those of a TCP
+//! connection as whole pages, unless it is one to the host, whose do not
+//! count yet.
 //!
 //! A send that does not fit ends its process with `SIGKILL`, as a page that
 //! does not fit does, and Linux's OOM killer.
@@ -27,6 +29,19 @@ impl SocketMemory {
             memory: Some(Arc::clone(self)),
             bytes,
         })
+    }
+}
+
+/// What a connection's stream counts itself.
+impl paludarium_host::net::Memory for SocketMemory {
+    fn take(&self, bytes: usize) -> bool {
+        self.meter.take(bytes as u64)
+    }
+    fn take_past(&self, bytes: usize) {
+        self.meter.take_past(bytes as u64);
+    }
+    fn give(&self, bytes: usize) {
+        self.meter.give(bytes as u64);
     }
 }
 

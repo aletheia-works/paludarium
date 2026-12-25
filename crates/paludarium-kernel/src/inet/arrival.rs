@@ -666,9 +666,6 @@ fn tcp_payload(stream: &Weak<Stream>, segment: &Segment<'_>, data: &mut Vec<u8>)
 /// device. They wait in `queue` for the socket's error queue, and `report`
 /// tells of them (`sk_error_report`).
 pub(super) struct Stamping {
-    /// Whether its stamps are of the stamp alone
-    /// (`SOF_TIMESTAMPING_OPT_TSONLY`), which hold none of the bytes.
-    pub(super) alone: bool,
     /// The addresses, and what is the same of every packet.
     pub(super) sent: Sent,
     pub(super) names: Names,
@@ -686,7 +683,8 @@ pub(super) struct Stamping {
     /// The socket's IPv4 ID (`inet_id`).
     pub(super) id: AtomicU16,
     pub(super) host: Arc<dyn paludarium_host::Host>,
-    pub(super) queue: Arc<super::Transmitted>,
+    /// The socket's own: none are made once it has closed.
+    pub(super) queue: Weak<super::Transmitted>,
     pub(super) report: crate::loopback::Notify,
 }
 
@@ -707,9 +705,9 @@ impl Stamper for Stamping {
         let header = data.len();
         tcp_payload(&self.stream, segment, &mut data);
         let payload = data[header..].to_vec();
-        if kinds.is_empty() {
+        let Some(queue) = self.queue.upgrade().filter(|_| !kinds.is_empty()) else {
             return payload;
-        }
+        };
         // `ip_select_ident_segs`, a connected socket's.
         let id = self
             .id
@@ -725,30 +723,31 @@ impl Stamper for Stamping {
         frame.extend(data);
         let end = segment.start + u64::from(segment.len);
         let page = self.hold((segment.start, end));
+        let mut kept = false;
         for &kind in kinds {
-            let bytes = frame.clone();
-            self.queue
-                .push(self.made(kind, key, (bytes, page.clone()), device));
+            kept |= queue.push(self.made(kind, key, (frame.clone(), page.clone()), device));
         }
-        (self.report)();
+        if kept {
+            (self.report)();
+        }
         payload
     }
     fn acked(&self, payload: &[u8], key: u64) {
+        let Some(queue) = self.queue.upgrade() else {
+            return;
+        };
         let page = self.hold((key, key + 1));
-        self.queue
-            .push(self.made(SCM_TSTAMP_ACK, key, (payload.to_vec(), page), 0));
-        (self.report)();
+        if queue.push(self.made(SCM_TSTAMP_ACK, key, (payload.to_vec(), page), 0)) {
+            (self.report)();
+        }
     }
 }
 
 impl Stamping {
     /// What a stamp of the sending side's bytes from `start` up to `end`
     /// holds the page they were copied into with while it waits
-    /// ([`Link::stamped`]): none for a stamp alone.
+    /// ([`Link::stamped`]).
     fn hold(&self, range: (u64, u64)) -> Option<Arc<super::PageHold>> {
-        if self.alone {
-            return None;
-        }
         let hold = Arc::new(super::PageHold);
         self.link.upgrade()?.stamped(self.from, range, &hold);
         Some(hold)

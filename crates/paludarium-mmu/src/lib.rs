@@ -1652,6 +1652,12 @@ impl MemoryMeter {
             .is_ok()
     }
 
+    /// Counts `bytes` more, past the limit if need be: those that only move
+    /// from where they counted before.
+    pub fn take_past(&self, bytes: u64) {
+        self.used.fetch_add(bytes, Ordering::SeqCst);
+    }
+
     /// Counts `bytes` no more.
     pub fn give(&self, bytes: u64) {
         self.used.fetch_sub(bytes, Ordering::SeqCst);

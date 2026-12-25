@@ -6621,6 +6621,48 @@ fn tcp_answers_past_the_stream_buffer_come_as_reads_free_it() {
     assert_eq!(total, 5 * (2 + 12 + 17 + 4000 * 16));
 }
 #[test]
+fn a_client_that_reads_no_tcp_answers_fills_its_connection() {
+    let mut f = network_fixture(&["example.com"]);
+    let tcp = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 53], 53);
+    assert_eq!(
+        f.ret(42, [tcp, DATA + 0x100, 16, 0, 0, 0]),
+        Errno(115).to_syscall_return()
+    );
+    // Queries answered at once: NXDOMAIN.
+    let len = dns_query(&f, DATA + 2, "other.org", 1);
+    let mut query = vec![0; len as usize + 2];
+    query[..2].copy_from_slice(&(len as u16).to_be_bytes());
+    f.mem.read(GuestAddr(DATA + 2), &mut query[2..]).unwrap();
+    let one = query.len() as u64;
+    let many = query.repeat(100);
+    f.mem.write(GuestAddr(DATA + 0x1000), &many).unwrap();
+    // The stub holds no more than so many, then the connection fills.
+    let mut sent = 0u64;
+    loop {
+        let from = sent % one;
+        let n = f.ret(1, [tcp, DATA + 0x1000 + from, 50 * one, 0, 0, 0]);
+        if n as i64 <= 0 {
+            assert_eq!(n, Errno::EAGAIN.to_syscall_return());
+            break;
+        }
+        sent += n;
+        assert!(sent < 4 << 20, "it never fills");
+    }
+    // Read, every whole query is answered.
+    assert_eq!(f.ret(48, [tcp, 1, 0, 0, 0, 0]), 0);
+    let mut got = 0u64;
+    loop {
+        let n = f.ret(0, [tcp, DATA + 0x400, 0xc00, 0, 0, 0]);
+        assert!((n as i64) >= 0, "{}", n as i64);
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    assert_eq!(got, sent / one * one);
+}
+#[test]
 fn the_dns_stub_answers_allowed_names_from_the_host() {
     let mut f = network_fixture(&["example.com:443"]);
     let udp = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
@@ -9477,7 +9519,9 @@ struct PathLost {
 impl PathLost {
     const START: u64 = 10_000_000_000;
     fn new() -> Self {
-        let mut f = Fixture::new();
+        Self::of(Fixture::new())
+    }
+    fn of(mut f: Fixture) -> Self {
         f.host.now.store(Self::START, Ordering::SeqCst);
         let (ns_a, ns_b) = pair_of_namespaces(&mut f);
         let name: [u8; 16] = [2, 0, 0x1b, 0x58, 10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];

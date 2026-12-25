@@ -67,10 +67,10 @@ export interface Limits {
    * page that `fork` shares until a write copies it. A write beyond it ends
    * the process with `SIGKILL`, as the OOM killer does, and an `execve` that
    * does not fit fails with `ENOMEM`. The bytes waiting
-   * in `AF_UNIX`, UDP, `AF_MCTP` and `AF_NETLINK` sockets count too, and a
-   * send that does not fit ends its process the same way (for `AF_MCTP` and
-   * `AF_NETLINK` it fails with `ENOMEM`). File contents and the buffers of
-   * pipes and of other sockets are not counted.
+   * in the guest's sockets count too, but for those of a TCP connection to the
+   * host, and a send that does not fit ends its process the same way (for
+   * `AF_MCTP` and `AF_NETLINK` it fails with `ENOMEM`). File contents and the
+   * buffers of pipes are not counted either.
    */
   memory?: number;
 }

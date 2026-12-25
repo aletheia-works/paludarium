@@ -283,6 +283,7 @@ impl Link {
             let own = Arc::clone(&ends.streams[side]);
             drop(guard);
             own.close();
+            own.discard();
             return;
         }
         let Some(ends) = guard.take() else { return };

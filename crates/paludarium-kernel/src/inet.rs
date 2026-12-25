@@ -3723,6 +3723,21 @@ impl Listen {
     }
 }
 impl State {
+    /// `size` bytes of the receive buffer are free again, which one of the
+    /// error queue took.
+    fn give_room(&mut self, size: usize) {
+        self.rmem -= size;
+        if let Some(transmitted) = &self.transmitted {
+            transmitted.lock().taken -= size;
+        }
+    }
+    /// The transmit stamps its connection makes follow `options` from now
+    /// on.
+    fn stamps_follow(&self, options: &Options) {
+        if let Some(transmitted) = &self.transmitted {
+            transmitted.follow(options, self.tskey);
+        }
+    }
     /// The source a route from this socket is looked up with: the address
     /// it is bound to, unless that is one it sends from the route's source
     /// instead of.
@@ -4463,12 +4478,11 @@ impl InetSocket {
     /// where that is an ICMP error, and none where the one taken was and
     /// the next is not; while more wait, they are told of again.
     fn take_queued_error(&self) -> Option<QueuedError> {
-        let options = *self.options();
         let mut s = self.lock();
-        Self::collect_stamps(&mut s, &options);
+        Self::collect_stamps(&mut s);
         let error = s.errors.pop_front()?;
         paludarium_host::net::fit(&mut s.errors);
-        s.rmem -= error.size;
+        s.give_room(error.size);
         match s.errors.front().filter(|next| next.icmp()) {
             Some(next) => s.error = Some(next.errno),
             None if error.icmp() => s.error = None,
@@ -4482,45 +4496,30 @@ impl InetSocket {
         Some(error)
     }
     /// Moves the transmit stamps its connection has made to the error
-    /// queue, each where the receive buffer has room for it
-    /// (`__skb_complete_tx_timestamp`, `sock_queue_err_skb`): with
-    /// `SOF_TIMESTAMPING_OPT_TSONLY` none holds bytes or comes from a
-    /// device, and with `SOF_TIMESTAMPING_OPT_ID` a key counts from the
-    /// byte setting it began at.
-    fn collect_stamps(s: &mut State, options: &Options) {
+    /// queue, where each has its room already ([`Transmitted::push`]).
+    fn collect_stamps(s: &mut State) {
         let Some(made) = s.transmitted.as_ref().map(|queue| queue.take()) else {
             return;
         };
-        let timestamps = options.timestamps;
-        for made in made {
-            let (bytes, device) = if timestamps.stamps_only() {
-                (Vec::new(), 0)
-            } else {
-                (made.bytes, made.device)
-            };
-            let data = if timestamps.numbered() {
-                (made.key as u32).wrapping_sub(s.tskey)
-            } else {
-                0
-            };
-            let error = QueuedError {
+        for (made, size, held) in made {
+            s.rmem += size;
+            s.errors.push_back(QueuedError {
                 origin: ErrorOrigin::Timestamping,
                 errno: ENOMSG,
                 kind: 0,
                 code: 0,
                 info: made.kind,
-                data,
+                data: made.key as u32,
                 stamped: made.at,
                 to: made.to,
                 offender: Some(made.from),
                 packet: None,
-                device,
-                size: crate::skb::truesize(bytes.len()),
-                bytes,
-                _page: made.page.filter(|_| !timestamps.stamps_only()),
-                _held: HeldBytes::default(),
-            };
-            queue_held_error(s, options, error);
+                device: made.device,
+                size,
+                bytes: made.bytes,
+                _page: made.page,
+                _held: held,
+            });
         }
     }
     /// What tells this socket of a transmit stamp its connection made.
@@ -4538,7 +4537,12 @@ impl InetSocket {
             return;
         };
         let peer = stream.peer();
-        let queue = Arc::clone(s.transmitted.get_or_insert_with(Arc::default));
+        let queue = s
+            .transmitted
+            .get_or_insert_with(|| Arc::new(Transmitted::new(&self.hub)));
+        queue.follow(options, s.tskey);
+        // Only the socket keeps it: no stamps are made once that has closed.
+        let queue = Arc::downgrade(queue);
         let (peer, own) = (
             SocketAddr::new(plain(peer.ip()), peer.port()),
             SocketAddr::new(plain(bound.ip()), bound.port()),
@@ -4571,10 +4575,8 @@ impl InetSocket {
         let host = Arc::clone(&self.host);
         let report = self.stamp_notify();
         let network = Arc::downgrade(&self.network);
-        let alone = options.timestamps.stamps_only();
         link.set_stamper(side, move |stream, link, names| {
             Arc::new(arrival::Stamping {
-                alone,
                 sent,
                 names,
                 from: side,
@@ -4603,7 +4605,9 @@ impl InetSocket {
     /// How much of the receive buffer is taken.
     #[cfg(test)]
     pub(crate) fn buffered(&self) -> usize {
-        self.lock().rmem
+        let mut s = self.lock();
+        Self::collect_stamps(&mut s);
+        s.rmem
     }
     /// How many queries to the DNS stub it has storage for.
     #[cfg(test)]
@@ -4630,7 +4634,7 @@ impl InetSocket {
     pub(crate) fn take_tx_stamps(&self) -> Vec<TakenStamp> {
         let options = *self.options();
         let mut s = self.lock();
-        Self::collect_stamps(&mut s, &options);
+        Self::collect_stamps(&mut s);
         if !options.timestamps.reports_software() {
             return Vec::new();
         }
@@ -4652,7 +4656,7 @@ impl InetSocket {
     }
     /// Gives up a stamp [`Self::take_tx_stamps`] took (`consume_skb`).
     pub(crate) fn give_up(&self, stamp: TakenStamp) {
-        self.lock().rmem -= stamp.error.size;
+        self.lock().give_room(stamp.error.size);
     }
     /// Puts back at the queue's head the stamps [`Self::take_tx_stamps`]
     /// took and did not give up, in their order (`skb_queue_splice`).
@@ -5299,6 +5303,10 @@ impl InetSocket {
         } else {
             stream.write_ended(bytes)
         };
+        // The memory limit has no room for them: none is queued.
+        if written == Err(Errno::ENOMEM) {
+            return Err(crate::socket_memory::over());
+        }
         let end = written.as_ref().ok().map(|&(_, end)| end);
         let written = written.map(|(n, _)| n);
         if let Ok(n) = written
@@ -5465,7 +5473,9 @@ impl InetSocket {
                         }
                         None if address.port() == DNS => {
                             self.network.mib.tcp(Tcp::ActiveOpens, 1);
-                            DnsOverTcp::open(address, &self.network, &self.host)
+                            let stream = DnsOverTcp::open(address, &self.network, &self.host);
+                            self.hub.limit(&stream);
+                            stream
                         }
                         None => {
                             let now = c.host.clock(paludarium_host::ClockId::Monotonic)?;
@@ -7819,6 +7829,7 @@ impl InetSocket {
         let mtu = self.network.veth_link(dif.cast_signed()).1;
         own.set_waker(stream_waker(&child.signals, &child.hub, &own));
         own.set_clock(realtime(&child.host));
+        child.hub.limit(&own);
         size_buffers(&own, &options);
         own.set_window_scale(window_scale(&options));
         own.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
@@ -8502,6 +8513,7 @@ impl InetSocket {
         let stream = Stream::new(ends.to);
         stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
         stream.set_clock(realtime(&self.host));
+        self.hub.limit(&stream);
         size_buffers(&stream, options);
         stream.set_window_scale(window_scale(options));
         stream.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
@@ -8607,6 +8619,7 @@ impl InetSocket {
                 let stream = Stream::new(to);
                 stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
                 stream.set_clock(realtime(&self.host));
+                self.hub.limit(&stream);
                 size_buffers(&stream, options);
                 stream
             }
@@ -9196,7 +9209,7 @@ impl FileHandle for InetSocket {
             s.note();
         }
         // `tcp_poll`: a pending error, or one queued.
-        Self::collect_stamps(&mut s, &options);
+        Self::collect_stamps(&mut s);
         let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
         let (Some(stream), Some((ready, phase))) = (s.stream.clone(), read) else {
             return Ok((OUT | POLLHUP | error, 0, 0));
@@ -10615,8 +10628,7 @@ fn queue_error(
 fn error_fits(s: &State, options: &Options, size: usize) -> bool {
     s.rmem + size < usize::try_from(options.receive_buffer).unwrap_or(0)
 }
-/// [`queue_error`] whatever the memory limit has room for: of a TCP socket's
-/// stamp, which does not count against it yet.
+/// [`queue_error`] of one that counts against the memory limit already.
 fn queue_held_error(s: &mut State, options: &Options, error: QueuedError) -> bool {
     if !error_fits(s, options, error.size) {
         return false;
@@ -10794,11 +10806,9 @@ fn deliver(
 /// Empties the socket's error queue, giving back what its errors took of
 /// the receive buffer (`skb_errqueue_purge`).
 fn clear_errors(s: &mut State) {
-    if let Some(made) = &s.transmitted {
-        made.take();
-    }
+    InetSocket::collect_stamps(s);
     for error in core::mem::take(&mut s.errors) {
-        s.rmem -= error.size;
+        s.give_room(error.size);
     }
 }
 /// The control messages of the ICMP packet `packet` that brought `error`
@@ -11671,17 +11681,77 @@ fn receive(
 
 /// The transmit stamps a TCP socket's connection has made, as its packets
 /// went and were acknowledged, which wait for the socket's error queue.
+///
+/// Each takes its place as it is made, as the socket's options are then, with
+/// the socket itself locked or not.
+pub(super) struct Transmitted {
+    state: Mutex<Transmits>,
+    hub: Arc<ReadinessHub>,
+}
 #[derive(Default)]
-pub(super) struct Transmitted(Mutex<VecDeque<Made>>);
+struct Transmits {
+    /// Those the error queue has not got yet, each with what it takes of the
+    /// receive buffer and of the memory limit.
+    made: VecDeque<(Made, usize, HeldBytes)>,
+    /// What they and those in the error queue take of the receive buffer, and
+    /// how large that is.
+    taken: usize,
+    buffer: usize,
+    /// Whether they are of the stamp alone (`SOF_TIMESTAMPING_OPT_TSONLY`),
+    /// which hold none of the bytes, and whether they are numbered
+    /// (`SOF_TIMESTAMPING_OPT_ID`), from which byte.
+    alone: bool,
+    numbered: bool,
+    first: u32,
+}
 impl Transmitted {
-    pub(super) fn push(&self, made: Made) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(made);
+    fn new(hub: &Arc<ReadinessHub>) -> Self {
+        Self {
+            state: Mutex::default(),
+            hub: Arc::clone(hub),
+        }
     }
-    fn take(&self) -> VecDeque<Made> {
-        core::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    fn lock(&self) -> MutexGuard<'_, Transmits> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Those made from now on follow `options`, numbered from `first`.
+    fn follow(&self, options: &Options, first: u32) {
+        let mut s = self.lock();
+        s.buffer = usize::try_from(options.receive_buffer).unwrap_or(0);
+        s.alone = options.timestamps.stamps_only();
+        s.numbered = options.timestamps.numbered();
+        s.first = first;
+    }
+    /// Queues `made` (`__skb_complete_tx_timestamp`, `sock_queue_err_skb`),
+    /// whose key is the byte it is of until then; one that the receive
+    /// buffer has no room for, or the memory limit, is dropped: its bytes
+    /// have gone, sent by whoever moved the connection on. Whether it was
+    /// queued.
+    pub(super) fn push(&self, mut made: Made) -> bool {
+        let mut s = self.lock();
+        if s.alone {
+            made.bytes = Vec::new();
+            made.device = 0;
+            made.page = None;
+        }
+        made.key = if s.numbered {
+            u64::from((made.key as u32).wrapping_sub(s.first))
+        } else {
+            0
+        };
+        let size = crate::skb::truesize(made.bytes.len());
+        if s.taken + size >= s.buffer {
+            return false;
+        }
+        let Some(held) = self.hub.hold(size) else {
+            return false;
+        };
+        s.taken += size;
+        s.made.push_back((made, size, held));
+        true
+    }
+    fn take(&self) -> VecDeque<(Made, usize, HeldBytes)> {
+        core::mem::take(&mut self.lock().made)
     }
 }
 /// A transmit stamp made: its kind (`ee_info`), the byte it keys, the
@@ -12162,8 +12232,9 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             // socket's stamps from 0, and a TCP socket's from `snd_una`, or
             // with `SOF_TIMESTAMPING_OPT_ID_TCP` from `write_seq`
             // (`sock_set_timestamping`).
-            if !numbered && socket.options().timestamps.numbered() {
-                let mut s = socket.lock();
+            let options = *socket.options();
+            let mut s = socket.lock();
+            if !numbered && options.timestamps.numbered() {
                 s.tskey = match InetSocket::joined(&s) {
                     Some((link, side)) if tcp => {
                         let (una, written) = link.edges(side);
@@ -12174,6 +12245,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     _ => 0,
                 };
             }
+            s.stamps_follow(&options);
         }
         (1, 16 | 34 | 76 | 83 | 86) => {
             option_int(c, at, len)?;
@@ -12659,6 +12731,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (1, 8) => {
                     options.receive_buffer = crate::sockets::buffer_size(value, false, 2304);
                     options.receive_buffer_set = true;
+                    socket.lock().stamps_follow(&options);
                 }
                 (1, 9) => options.keep_alive = value != 0,
                 (1, 10) => options.out_of_band_inline = value != 0,
@@ -13187,14 +13260,33 @@ struct DnsOverTcp {
     host: Arc<dyn paludarium_host::Host>,
     state: Mutex<DnsState>,
 }
+/// The most bytes of queries the TCP stub takes at a time.
+const TCP_STUB_BYTES: usize = 64 * 1024;
+/// The most queries the TCP stub works on at a time.
+const TCP_STUB_QUERIES: usize = 64;
 #[derive(Default)]
 struct DnsState {
     /// What the guest sent that is not yet a whole query.
     incoming: Vec<u8>,
     queries: VecDeque<Query>,
-    /// Answer bytes the stream had no room for yet.
+    /// The rest of an answer, which the stream had no room for yet.
     outgoing: VecDeque<u8>,
     ended: bool,
+}
+impl DnsState {
+    /// Whether what came starts with a whole query.
+    fn whole(&self) -> bool {
+        matches!(self.incoming[..], [a, b, ref rest @ ..]
+            if rest.len() >= usize::from(u16::from_be_bytes([a, b])))
+    }
+    /// What its queries take, whole or not.
+    fn asked(&self) -> usize {
+        let queries = self.queries.iter();
+        self.incoming.len()
+            + queries
+                .map(|query| size_of::<Query>() + query.question.len() + query.name.len())
+                .sum::<usize>()
+    }
 }
 impl DnsOverTcp {
     fn open(
@@ -13215,24 +13307,50 @@ impl DnsOverTcp {
         stream
     }
     /// Reads the guest's queries, starts their lookups, and gives the
-    /// answers that are ready.
+    /// answers that are ready. It works on so many queries at a time, while
+    /// lookups go on or the guest leaves its answers unread: the rest wait in
+    /// the stream. What it took in and has not answered counts with the
+    /// stream's bytes ([`Stream::driver_holds`]).
     fn pump(&self) {
         let Some(stream) = self.stream.upgrade() else {
             return;
         };
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            let bytes = stream.take(64 * 1024);
-            if bytes.is_empty() {
-                break;
-            }
+            let bytes = if s.whole() {
+                Vec::new()
+            } else {
+                stream.take_held(TCP_STUB_BYTES)
+            };
             s.incoming.extend_from_slice(&bytes);
-        }
-        while s.incoming.len() >= 2 {
-            let len = usize::from(u16::from_be_bytes([s.incoming[0], s.incoming[1]]));
-            if s.incoming.len() < 2 + len {
+            // Until nothing more comes, or there are as many queries as it
+            // works on, and no answer goes.
+            if !self.answer_all(&stream, &mut s) && bytes.is_empty() {
                 break;
             }
+        }
+        let (shut, _) = stream.finished();
+        if shut && !s.whole() {
+            // The rest of this query never comes.
+            s.incoming.clear();
+        }
+        s.incoming.shrink_to_fit();
+        s.outgoing.shrink_to_fit();
+        stream.driver_holds(s.asked() + s.outgoing.len());
+        if s.queries.is_empty() && s.outgoing.is_empty() && shut && !s.ended {
+            s.ended = true;
+            drop(s);
+            stream.end();
+        }
+    }
+    /// Takes whole queries of `s`'s incoming bytes, and gives `stream` the
+    /// answers that are ready, in their order, as many of both as it works
+    /// on at a time. Whether it took or answered any.
+    fn answer_all(&self, stream: &Stream, s: &mut DnsState) -> bool {
+        let mut did = false;
+        while s.queries.len() < TCP_STUB_QUERIES && s.whole() {
+            did = true;
+            let len = usize::from(u16::from_be_bytes([s.incoming[0], s.incoming[1]]));
             let message: Vec<u8> = s.incoming.drain(..2 + len).skip(2).collect();
             let Some(mut query) = parse_query(&message, self.peer) else {
                 continue;
@@ -13248,29 +13366,28 @@ impl DnsOverTcp {
             }
             s.queries.push_back(query);
         }
-        while let Some(answer) = s
-            .queries
-            .front()
-            .and_then(|query| answer(&self.network, self.host.as_ref(), query, TCP_ANSWER))
-        {
+        loop {
+            // As much as the stream takes, where it counts from then on; a
+            // read that frees a full stream kicks for the rest.
+            if !s.outgoing.is_empty() {
+                stream.driver_holds(s.asked());
+                let given = stream.receive(s.outgoing.make_contiguous());
+                s.outgoing.drain(..given);
+            }
+            if !s.outgoing.is_empty() {
+                return did;
+            }
+            let Some(answer) = s
+                .queries
+                .front()
+                .and_then(|query| answer(&self.network, self.host.as_ref(), query, TCP_ANSWER))
+            else {
+                return did;
+            };
+            did = true;
             s.queries.pop_front();
             s.outgoing.extend((answer.len() as u16).to_be_bytes());
             s.outgoing.extend(answer);
-        }
-        // As much as the stream takes; a read that frees a full stream
-        // kicks for the rest.
-        while !s.outgoing.is_empty() {
-            let chunk = s.outgoing.make_contiguous().to_vec();
-            let given = stream.receive(&chunk);
-            s.outgoing.drain(..given);
-            if given < chunk.len() {
-                break;
-            }
-        }
-        if s.queries.is_empty() && s.outgoing.is_empty() && stream.finished().0 && !s.ended {
-            s.ended = true;
-            drop(s);
-            stream.end();
         }
     }
 }

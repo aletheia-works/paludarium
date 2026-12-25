@@ -651,16 +651,19 @@ impl Credentials {
 
     /// The credentials `access` checks with (`access_override_creds`): the
     /// real IDs as the filesystem ones, and for root every permitted
-    /// capability as effective, for anyone else none.
+    /// capability as effective, for anyone else none; under
+    /// `SECBIT_NO_SETUID_FIXUP` the effective ones stay as they are.
     pub(crate) fn for_access(&self) -> Self {
         let mut new = self.clone();
         new.fsuid = new.uid;
         new.fsgid = new.gid;
-        new.effective = if new.is_root(new.uid) {
-            new.permitted
-        } else {
-            0
-        };
+        if !new.secure(SECBIT_NO_SETUID_FIXUP) {
+            new.effective = if new.is_root(new.uid) {
+                new.permitted
+            } else {
+                0
+            };
+        }
         new
     }
 
@@ -2089,6 +2092,14 @@ mod credentials_tests {
             (ALL_CAPABILITIES, ALL_CAPABILITIES)
         );
         assert_eq!(root.setfsuid(1000).unwrap().effective, ALL_CAPABILITIES);
+        // `access` keeps the effective ones, fewer for root and more for others.
+        let few = Credentials {
+            effective: 1,
+            ..root
+        };
+        assert_eq!((few.for_access().fsuid, few.for_access().effective), (0, 1));
+        let asks = user.for_access();
+        assert_eq!((asks.fsuid, asks.effective), (1000, ALL_CAPABILITIES));
     }
 
     #[test]

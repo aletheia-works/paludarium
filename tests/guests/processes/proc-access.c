@@ -2,7 +2,9 @@
    whose real and effective users differ, by the real one and, with
    `AT_EACCESS`, by the effective one: by name, by a descriptor and its link,
    in /proc and in a `proc` that hides tasks. It leaves out (`-`) what
-   limitations.md tells of. */
+   limitations.md tells of. Then which capabilities it asks with, by the real
+   user, those the reader has in effect and may take, and whether
+   `SECBIT_NO_SETUID_FIXUP` is set. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +19,17 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* linux/capability.h and linux/securebits.h, which musl does not have. */
+enum { CAP_DAC_OVERRIDE = 1, CAP_DAC_READ_SEARCH = 2, CAP_SYS_PTRACE = 19 };
+enum { SECBIT_NO_SETUID_FIXUP = 1 << 2 };
+struct caps_header {
+    unsigned version;
+    int pid;
+};
+struct caps {
+    unsigned effective, permitted, inheritable;
+};
 
 static const char *const names[] = {
     "", "/", "/fdinfo", "/fdinfo/", "/fdinfo/0", "/fd", "/fd/0",
@@ -59,8 +72,12 @@ static void asked(int dir, const char *path, int flags, const char *name, int mo
                 printf(" -");
                 continue;
             }
-            printf(" %ld", failed(syscall(SYS_faccessat2, dir, path, modes[m],
-                                          flags | (effective ? AT_EACCESS : 0))));
+            long r = failed(syscall(SYS_faccessat2, dir, path, modes[m],
+                                    flags | (effective ? AT_EACCESS : 0)));
+            /* Which of the two hides a task depends on who looked it up. */
+            if (strncmp(path, "/tmp/proc-access/4/", 19) == 0 && (r == -EPERM || r == -ENOENT))
+                printf(" hidden");
+            else printf(" %ld", r);
         }
         printf(effective ? "\n" : " |");
     }
@@ -68,6 +85,56 @@ static void asked(int dir, const char *path, int flags, const char *name, int mo
 static void row(const char *whose, int fd, const char *path, int flags, int m, int self) {
     printf("  %s:", whose);
     asked(fd < 0 ? AT_FDCWD : fd, path, flags, whose, m, self);
+}
+/* The answers to a reader with the capabilities `effective`, and all or only
+   those permitted, about the task `pid` of another user and about files. */
+static void by_capabilities(int pid) {
+    static const int ids[][2] = {{0, 0}, {0, 1000}, {1000, 0}, {1000, 1000}, {1000, 2000}};
+    static const unsigned effective[] = {
+        0, 1u << CAP_SYS_PTRACE, 1u << CAP_DAC_OVERRIDE, 1u << CAP_DAC_READ_SEARCH,
+        1u << CAP_SYS_PTRACE | 1u << CAP_DAC_OVERRIDE,
+    };
+    static const char *const called[] = {"none", "ptrace", "override", "search", "both"};
+    static const char *const files[] = {
+        "/proc/%d/fdinfo", "/proc/%d/fdinfo/0", "/proc/%d/fd", "/proc/%d/fd/0", "/proc/%d/fd/99",
+        "/proc/%d/ns/net", "/proc/%d/environ", "/tmp/proc-access/1/%d/stat",
+        "/tmp/proc-access/1/%d/fdinfo", "/tmp/proc-access/2/%d/stat", "/tmp/proc-access/4/%d/stat", "/tmp/proc-access/file",
+        "/tmp/proc-access/dir/file",
+    };
+    for (int i = 0; i < 5; i++)
+        for (int kept = 0; kept < 2; kept++)
+            for (int e = 0; e < 5; e++)
+                for (int all = 0; all < 2; all++) {
+                    printf("reader %d/%d, %s in effect, %s, fixup %s\n", ids[i][0], ids[i][1],
+                           called[e], all ? "all permitted" : "no more", kept ? "off" : "on");
+                    fflush(stdout);
+                    int reader = fork();
+                    if (reader == 0) {
+                        struct caps_header header = {0x20080522, 0};
+                        struct caps data[2] = {{effective[e], effective[e], 0}};
+                        if (all) {
+                            syscall(SYS_capget, &header, data);
+                            data[0].effective = effective[e];
+                            data[1].effective = 0;
+                        }
+                        if (setgroups(0, NULL) || prctl(PR_SET_KEEPCAPS, 1) ||
+                            (kept && prctl(PR_SET_SECUREBITS, SECBIT_NO_SETUID_FIXUP)) ||
+                            setresuid(ids[i][0], ids[i][1], ids[i][1]) ||
+                            syscall(SYS_capset, &header, data))
+                            _exit(9);
+                        for (unsigned f = 0; f < sizeof files / sizeof *files; f++) {
+                            char path[64];
+                            sprintf(path, files[f], pid);
+                            printf("  %s:", files[f]);
+                            asked(AT_FDCWD, path, 0, files[f], 0, 0);
+                        }
+                        fflush(stdout);
+                        _exit(0);
+                    }
+                    int status;
+                    waitpid(reader, &status, 0);
+                    if (status) printf("  ended with %#x\n", status);
+                }
 }
 int main(void) {
     char path[128], by[64], byte;
@@ -79,7 +146,8 @@ int main(void) {
     for (int m = 1; m < M; m++) {
         char option[32];
         mkdir(mounts[m], 0755);
-        sprintf(option, "hidepid=%c", mounts[m][strlen(mounts[m]) - 1]);
+        /* Readers of the group 0, the default, would see every task. */
+        sprintf(option, "hidepid=%c,gid=77", mounts[m][strlen(mounts[m]) - 1]);
         printf("%s %ld\n", option, failed(mount("proc", mounts[m], "proc", 0, option)));
     }
     chdir("/");
@@ -149,6 +217,25 @@ int main(void) {
         close(up[1]);
         for (int h = 0; h < H; h++) close(fds[h]);
     }
+    fflush(stdout);
+    int up[2], pid;
+    pipe(up);
+    if ((pid = fork()) == 0) {
+        ids(3000, 3000, 1);
+        write(up[1], "", 1);
+        pause();
+    }
+    read(up[0], &byte, 1);
+    close(open("/tmp/proc-access/file", O_CREAT | O_WRONLY, 0));
+    chmod("/tmp/proc-access/file", 0);
+    mkdir("/tmp/proc-access/dir", 0);
+    close(open("/tmp/proc-access/dir/file", O_CREAT | O_WRONLY, 0777));
+    by_capabilities(pid);
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    unlink("/tmp/proc-access/dir/file");
+    rmdir("/tmp/proc-access/dir");
+    unlink("/tmp/proc-access/file");
     for (int m = 1; m < M; m++) {
         umount2(mounts[m], MNT_DETACH);
         rmdir(mounts[m]);

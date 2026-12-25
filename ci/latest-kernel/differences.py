@@ -36,6 +36,16 @@ SIDE_BY_SIDE = "side_by_side"
 LOCKUP = "perf_throttle"
 FILTERED = {"clock_sets", "task_limits", "diff_processes", SIDE_BY_SIDE, LOCKUP}
 
+# What the kernel says of a CPU that LOCKUP's guest holds, which run-suites.sh waits
+# for with this same pattern, and what the harness says of a case that ran out of
+# time in its native run, or as a whole when even that did not end in time.
+LOCKED = r"soft lockup - CPU#[0-9]+ stuck for [0-9]+s! \[perf:[0-9]+\]"
+OUT_OF_TIME = re.compile(
+    r'"native run of \S+ timed out"'
+    r"|^\S+: (out of its \d+ seconds|cannot kill the process group out of time)$",
+    re.M,
+)
+
 # The new differences whose lines are printed, how many lines of each, which holds
 # every row the harness shows of both outputs, and of all, cut to how many
 # characters: together under the 1 MiB past which GitHub drops a step's summary,
@@ -146,14 +156,16 @@ def apart(cases, logs):
 def locked_up(log, messages):
     """Whether LOCKUP's case, whose log this is, has no result because the
     kernel locked up in its guest, as the kernel's `messages` while it ran say:
-    its native run did not end in time, or the case did not. A failure that is
+    its native run or the whole case did not end in time. A failure that is
     not of time, such as an output that differs, is one whatever the kernel
     said."""
-    if not re.search(r"soft lockup - CPU#\d+ stuck for \d+s! \[perf:\d+\]", messages):
+    if not re.search(LOCKED, messages):
         return False
     if re.search(r"^(stdout|stderr|exit status) differs", log, re.M):
         return False
-    return not RESULT.search(log) or bool(re.search(r'"native run of \S+ timed out"', log))
+    if '"emulated run of ' in log:
+        return False
+    return not RESULT.search(log) or bool(OUT_OF_TIME.search(log))
 
 
 def missing(suites, every):
@@ -365,11 +377,25 @@ def self_test():
         ' "native run of /usr/bin/sudo timed out"\n'
     )
     emulated = late.replace("native run", "emulated run")
+    whole = "thread 'a' (7) panicked at x.rs:1:2:\na: out of its 60 seconds\n"
+    unkilled = whole.replace("out of its 60 seconds", "cannot kill the process group out of time")
+    other = locked.replace("perf", "kworker/0:1")
     fails, passes = log("a", passed=0, filtered=9), log(filtered=9)
     for text, said_by_kernel, wanted_problem in (
         (late + fails, locked, "not measured"),
         ("noise\n", locked, "not measured"),
         ("", locked, "not measured"),
+        # The whole case out of time, before or without its native run's own word.
+        (whole + fails, locked, "not measured"),
+        (unkilled + fails, locked, "not measured"),
+        (late + whole + fails, locked, "not measured"),
+        # Another task's lockup told of first, and one told of alone.
+        (late + fails, other + locked, "not measured"),
+        (late + fails, other, "a new difference"),
+        (whole + fails, "", "a new difference"),
+        (whole + fails, other, "a new difference"),
+        (emulated + whole + fails, locked, "a new difference"),
+        (differs + whole + fails, locked, "a new difference"),
         # A normal failure, with a lockup or without one.
         (late + fails, "", "a new difference"),
         (late + fails, "[  9.1] rcu: a stall\n", "a new difference"),
@@ -400,6 +426,10 @@ def self_test():
                 [] if measured else [LOCKUP],
             ):
                 raise AssertionError(f"wrong count for {wanted_problem}: {ran} {uncounted}")
+    # The script waits for the very line that counts.
+    script = (Path(__file__).parent / "run-suites.sh").read_text(encoding="utf-8")
+    if f"grep -qaE '{LOCKED}' /vm/logs/{LOCKUP}.dmesg && break" not in script:
+        raise AssertionError("run-suites.sh waits for another line than LOCKED")
     # The same in another suite is a failure like any other.
     if "a new difference" not in judge({"s": (two, none, late + log("a"))}, {}, locked)[0][0]:
         raise AssertionError("a lockup excuses another suite")

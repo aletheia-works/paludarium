@@ -152,10 +152,12 @@ started=$SECONDS
 status=$?
 say "perf_throttle ended with $status after $((SECONDS - started)) s: $(grep -aE '^test result:' /vm/logs/perf_throttle.log | tail -1)"
 if [ $status -ne 0 ]; then
-  # The kernel tells of a lockup only some time after it began, minutes at worst.
+  # The kernel tells of a lockup only some time after it began, minutes at worst,
+  # and may tell of another task's first: wait for the guest's own, as LOCKED in
+  # differences.py does.
   for _ in $(seq 180); do
     sudo -n dmesg | sed "1,/$mark/d" > /vm/logs/perf_throttle.dmesg
-    grep -qa 'soft lockup' /vm/logs/perf_throttle.dmesg && break
+    grep -qaE 'soft lockup - CPU#[0-9]+ stuck for [0-9]+s! \[perf:[0-9]+\]' /vm/logs/perf_throttle.dmesg && break
     sleep 1
   done
 fi

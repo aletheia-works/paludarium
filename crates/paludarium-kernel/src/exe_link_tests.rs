@@ -13,13 +13,17 @@ const FSTAT: u64 = 5;
 const ACCESS: u64 = 21;
 const READLINK: u64 = 89;
 const TRUNCATE: u64 = 76;
+const FORK: u64 = 57;
 const RENAME: u64 = 82;
 const LINK: u64 = 86;
 const UNLINK: u64 = 87;
+const SYMLINK: u64 = 88;
 const CHMOD: u64 = 90;
 const CHOWN: u64 = 92;
 const STATFS: u64 = 137;
+const CHROOT: u64 = 161;
 const UMOUNT2: u64 = 166;
+const UNSHARE: u64 = 272;
 const OPEN_TREE: u64 = 428;
 const HERE: u64 = (-100_i64) as u64;
 const PATH: u64 = 0o10_000_000;
@@ -134,16 +138,83 @@ fn a_programs_link_leads_to_it_whatever_became_of_its_name() {
             _ => 0,
         };
         assert_eq!(done, 0, "{change}");
+        assert_eq!(e.two(SYMLINK, "/proc/self/exe", "/tmp/link"), 0);
         for link in ["/proc/self/exe", "/proc/1/exe"] {
             let mut found = wrong(&mut e, link, name, program);
-            // A copy of its mount, which a detached one gives none of.
-            let path = e.put(0, link);
-            let copy = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
-            if (copy >= 0) != copied || copy < 0 && copy != -22 {
-                found.push(format!("{link} copy: {copy}"));
+            // A copy of its mount, which a detached one gives none of, also
+            // by a symbolic link that leads to that link.
+            for link in [link, "/tmp/link"] {
+                let path = e.put(0, link);
+                let copy = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
+                if (copy >= 0) != copied || copy < 0 && copy != -22 {
+                    found.push(format!("{link} copy: {copy}"));
+                }
+                if copy >= 0 {
+                    assert_eq!(e.call(FSTAT, [copy as u64, OUT, 0, 0, 0]), 0);
+                    if inode(&e) != program {
+                        found.push(format!("{link} copy of another file"));
+                    }
+                }
             }
             all.extend(found.into_iter().map(|row| format!("{change}: {row}")));
         }
     }
     assert!(all.is_empty(), "{}", all.join("\n"));
+}
+
+/// A program in a host folder is opened by the link of a process that has a
+/// mount namespace or a root of its own, also on a host that opens no file
+/// again but by its name.
+#[test]
+fn a_program_of_the_host_opens_by_the_link_of_a_process_with_other_mounts() {
+    let host = std::env::temp_dir().join(format!("paludarium-exe-{}", std::process::id()));
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("prog"), b"program").unwrap();
+    for apart in ["neither", "namespace", "root"] {
+        let mut e = Env::new();
+        let mut mounted = paludarium_vfs::MountedFs::new(paludarium_vfs::MemFs::new());
+        let data = std::sync::Arc::new(paludarium_host::NativeFs::new(&host).unwrap());
+        mounted.mount(b"/data".to_vec(), data).unwrap();
+        e.k.files.set_file_system(std::sync::Arc::new(mounted));
+        assert_eq!(e.on(STAT, "/data/prog", [OUT, 0]), 0);
+        let program = inode(&e);
+        e.k.set_executable(b"/data/prog");
+        let pid = e.call(FORK, [0; 5]);
+        assert!(pid > 0, "{pid}");
+        let (mut k, t) = e.k.take_child().unwrap();
+        let m = k.take_spawn_memory().unwrap();
+        let mut child = Env { k, t, m };
+        let done = match apart {
+            "namespace" => child.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]),
+            "root" => child.on(CHROOT, "/data", [0, 0]),
+            _ => 0,
+        };
+        assert_eq!(done, 0, "{apart}");
+        for flags in [0, PATH] {
+            let fd = e.on(OPEN, &format!("/proc/{pid}/exe"), [flags, 0]);
+            assert!(fd >= 0, "{apart} {flags:o}: {fd}");
+            assert_eq!(e.call(FSTAT, [fd as u64, OUT, 0, 0, 0]), 0);
+            assert_eq!(inode(&e), program, "{apart} {flags:o}");
+        }
+    }
+    std::fs::remove_dir_all(&host).unwrap();
+}
+
+/// The link of a program that exec was given on a detached mount tells that
+/// its name was removed there since.
+#[test]
+fn a_program_run_from_a_detached_mount_is_named_as_removed_once_it_is() {
+    let mut e = Env::new();
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    e.make(PROGRAM);
+    e.make("/tmp/m/d/kept");
+    assert_eq!(e.on(83, "/tmp/again", [0o755, 0]), 0); // mkdir
+    assert_eq!(e.bind("/tmp/m/d", "/tmp/again"), 0);
+    let file = e.k.files.fs().open(PROGRAM.as_bytes(), 0, 0).unwrap();
+    assert_eq!(e.on(UMOUNT2, "/tmp/m/d", [2, 0]), 0);
+    let found = Some(PROGRAM.as_bytes().to_vec());
+    let name = crate::program_name::ProgramName::given(b"/prog".to_vec(), file, found);
+    assert_eq!(name.get(), b"/prog");
+    assert_eq!(e.on(UNLINK, "/tmp/again/prog", [0, 0]), 0);
+    assert_eq!(name.get(), b"/prog (deleted)");
 }

@@ -13141,6 +13141,8 @@ pub(crate) fn unnamed_at(
         Some(descriptor_followed(c.files, c.files.descriptor(dir)?)?)
     } else {
         let p = lookup_named(c, dir, raw.to_vec(), follow)?;
+        // A symbolic link may lead to that link.
+        let p = linked_generated_path(c, p, follow)?;
         followed(c, &p, follow)?
     };
     Ok(match found {
@@ -15571,7 +15573,15 @@ fn reopened_descriptor(
         // process's root or mount namespace) is not this one's to open:
         // the link leads to the file itself.
         _ if !std::ptr::addr_eq(Arc::as_ptr(&h.fs), Arc::as_ptr(&c.files.fs())) => {
-            Ok((open_itself(c, &d, &stat, flags)?, d.path.clone()))
+            let own = open_itself(c, &d, &stat, flags);
+            // On a host that opens no file again, by its name, where this
+            // process finds the same file there.
+            if own.as_ref().is_err_and(|e| *e == ENXIO)
+                && let Some((path, _)) = own_path_in(&*c.files.fs(), &d, stat.inode)
+            {
+                return open_path(c, &path, flags, mode);
+            }
+            Ok((own?, d.path.clone()))
         }
         _ => match own_path_in(&*h.fs, &d, stat.inode) {
             // Another mount shows the file at its path now: the open is on the
@@ -16268,8 +16278,9 @@ fn descriptor_shown(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Ve
 /// The descriptor whose link in a process's `fd` directory `p` is, the
 /// caller's or that of another it may look at, or one of its program for its
 /// `exe` link, which leads to that file whatever its name leads to by now:
-/// `None` for any other path, and `ENOENT` for a descriptor that is not open, whose link is not there,
-/// and for every one of a leader that has ended, as a zombie's `fd` has none.
+/// `None` for any other path, and `ENOENT` for a descriptor that is not
+/// open, whose link is not there, and for every one of a leader that has
+/// ended, as a zombie's `fd` has none.
 fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Errno> {
     let p = crate::devices::through_link(p).unwrap_or_else(|| p.to_vec());
     let p = match crate::devices::entry(&p) {

@@ -108,12 +108,10 @@ impl ProgramName {
     /// On a mount that was detached, `d_path` names it from that mount's
     /// root.
     pub(crate) fn get(&self) -> Vec<u8> {
-        if self.found.is_some() {
-            return self.path.clone();
-        }
         let detached = self.file.as_ref().and_then(|file| file.detached_name());
         let (path, unlinked) = match detached {
             Some((name, unlinked)) => (name, unlinked || self.unlinked()),
+            None if self.found.is_some() => return self.path.clone(),
             None => self.now(),
         };
         if unlinked {

@@ -160,6 +160,14 @@ static int as_program(const char *path) {
     printf(" pivot_root=%d", failed(syscall(SYS_pivot_root, exe, exe)));
     printf(" a name in it=%d", failed(umount2("/proc/self/exe/x", MNT_DETACH)));
     copies(target);
+    /* By a symbolic link that leads to that link. */
+    struct stat was = {0}, is = {0};
+    need(symlink(exe, gone), "symlink");
+    int tree = syscall(428, AT_FDCWD, gone, 1);
+    printf(" by a link tree=%d", failed(tree));
+    printf(",%d", stat(exe, &was) == 0 && fstat(tree, &is) == 0 && is.st_ino == was.st_ino);
+    if (tree >= 0) close(tree);
+    unlink(gone);
     printf(" on it=%d", bound(target, exe));
     printf(" bind=%d", bound("/proc/self/exe", target));
     holds(target);

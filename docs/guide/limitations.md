@@ -556,6 +556,19 @@ still follow 7.0 and are moving to master
   the descriptor has then, those of another file once the number is another's,
   and `ENOENT` once the number is closed or the process has ended. This is
   being implemented.
+- **The mount of a program, in part**: a call by `/proc/<pid>/exe` reaches the
+  program's own file, but asks a mount found by the program's path, where
+  Linux asks the one it was run from. So once a mount covers that path, or the
+  program's mount is detached, `statfs` may describe another file system, and
+  `access` with `X_OK` and an exec may be refused for the `noexec` of a bind
+  mount of the same file. The mount ID `statx` gives a program run through a
+  bind mount is that of the first mount of its file system. `access` with
+  `W_OK` never finds the mount read-only (`EROFS`), and `statx` gives neither
+  the file's inode flags nor whether it is a mount's root. Landlock checks an
+  open by the link, as by one in `/proc/<pid>/fd`, at the link in `/proc`, not
+  at the file. On a host other than Linux, an open by the link of a program in
+  a host folder that no name shows any more is `ENXIO`. These are being
+  implemented, but for the last, as such a host opens a file only by its name.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
@@ -2301,9 +2314,9 @@ still follow 7.0 and are moving to master
   a directory that a mount covers, names are those of the covering mount,
   where Linux's are the directory's; so a program that a mount covers is not
   bound by its `exe` link, nor is what `open_tree` copied by it attached (both
-  `ENOENT`), nor is it linked by it (`EXDEV`), where Linux does all three. By a path without a link of `/proc`, a
-  symbolic link whose text ends in a slash may lead to a file, where Linux
-  gives `ENOTDIR`. By such a path too, `.` and `..` in another process's `fd`
+  `ENOENT`), nor is it linked by it (`EXDEV`), where Linux does all three. By
+  a path without a link of `/proc`, a symbolic link whose text ends in a slash
+  may lead to a file, where Linux gives `ENOTDIR`. By such a path too, `.` and `..` in another process's `fd`
   and `fdinfo` ask for no permission to look in them, where Linux gives
   `EACCES`.
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on

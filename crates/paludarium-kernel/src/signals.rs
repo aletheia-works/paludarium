@@ -239,12 +239,15 @@ impl Discards {
     /// may take back what it handed over.
     pub(crate) fn apply_by(&self, state: &mut ThreadState, owner: usize) -> u64 {
         use std::sync::atomic::Ordering;
+        let discarded = |signal: &PendingSignal| self.discarded_since(signal.number, signal.born);
+        // Most looks find none, though the list may be long.
+        if !state.pending.iter().any(discarded) {
+            refresh_own(state);
+            return 0;
+        }
         let mut handed = Vec::new();
         state.pending.retain_mut(|signal| {
-            let kept = usize::try_from(signal.number - 1)
-                .ok()
-                .and_then(|i| self.generations.get(i))
-                .is_none_or(|slot| slot.load(Ordering::SeqCst) <= signal.born);
+            let kept = !discarded(signal);
             match signal.timer {
                 Some(timer) if !kept && timer.periodic => {
                     if self.lifted(1 << (signal.number - 1)) != 0 {

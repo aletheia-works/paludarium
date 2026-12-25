@@ -208,9 +208,18 @@ impl Pending {
         }
         self.list.remove(index)
     }
-    pub(crate) fn retain_mut(&mut self, stays: impl FnMut(&mut PendingSignal) -> bool) {
-        if !self.list.is_empty() {
-            self.change(|list| list.retain_mut(stays));
+    /// Keeps the signals `stays` is true of, and tells them again if one went
+    /// or is one sent at another time now: most looks change none.
+    pub(crate) fn retain_mut(&mut self, mut stays: impl FnMut(&mut PendingSignal) -> bool) {
+        let mut changed = false;
+        self.list.retain_mut(|signal| {
+            let born = signal.born;
+            let stays = stays(signal);
+            changed |= !stays || signal.born != born;
+            stays
+        });
+        if changed {
+            self.tell();
         }
     }
     pub(crate) fn retain(&mut self, mut stays: impl FnMut(&PendingSignal) -> bool) {

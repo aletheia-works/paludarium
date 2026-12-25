@@ -29,7 +29,7 @@ static const char *const changes[] = {"H", "I", "D", "HI", "HD", "HIH", "HDH", "
 
 /* What a child and its parent tell each other. */
 struct shared {
-    int worker, step, done, ready;
+    int worker, step, done, ready, met;
 };
 static struct shared *at;
 
@@ -128,6 +128,13 @@ static void post(int kind, int pid, int tid, int all) {
         syscall(SYS_tgkill, pid, tid, signal);
     }
 }
+/* The worker meets its parent: it has taken what it was to take by now, as a
+   thread runs a handler only once it has none left to take. */
+static void meet(int n) {
+    (void)n;
+    syscall(SYS_getppid);
+    __atomic_add_fetch(&at->met, 1, __ATOMIC_SEQ_CST);
+}
 static int state, blocks, wanted;
 static void *worker(void *unused) {
     (void)unused;
@@ -143,12 +150,28 @@ static void leader(int kind, int all, const char *change) {
     pthread_t thread;
     only(SIG_BLOCK, wanted);
     act(wanted, change[0]);
+    struct sigaction to;
+    memset(&to, 0, sizeof to);
+    to.sa_handler = meet;
+    sigaction(SIGUSR2, &to, NULL);
     pthread_create(&thread, NULL, worker, NULL);
     for (int step = 1;; step++) {
         until(&at->step, step);
         if (step == 1 && timed(kind)) arm(wanted, all ? 0 : at->worker, kind != ONCE);
         if (step > 1) act(wanted, change[step - 1]);
         tell(&at->done, step);
+    }
+}
+/* Waits until the worker took what it is to take, or a signal ended it. */
+static void settle(int child, int tid) {
+    int met = __atomic_load_n(&at->met, __ATOMIC_SEQ_CST);
+    syscall(SYS_tgkill, child, tid, SIGUSR2);
+    while (__atomic_load_n(&at->met, __ATOMIC_SEQ_CST) == met) {
+        siginfo_t info;
+        info.si_pid = 0;
+        waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT);
+        if (info.si_pid) return;
+        usleep(50);
     }
 }
 /* Ends the child and its thread, which is traced no more. */
@@ -174,15 +197,15 @@ static void row(int kind, int all, const char *change) {
     int lives = did(child, 1);
     if (!timed(kind)) post(kind, child, tid, all);
     /* A thread that is to take one it ignores, or that came again, does so a
-       little later. */
+       little later. A traced one stays in its stop. */
     int takes = !blocks && state != TRACED;
-    if (takes) usleep(30000);
+    if (lives && takes) settle(child, tid);
     look(child, tid, wanted, sent);
     for (int step = 2; lives && step <= steps; step++) {
         tell(&at->step, step);
         lives = did(child, step);
     }
-    if (lives && takes) usleep(30000);
+    if (lives && takes) settle(child, tid);
     look(child, tid, wanted, changed);
     if (!lives || !did(child, steps)) strcpy(changed, "ended");
     printf(" %s|%s", steps > 1 ? sent : "", changed);

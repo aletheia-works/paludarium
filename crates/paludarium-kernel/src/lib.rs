@@ -2627,12 +2627,7 @@ impl Kernel {
                     None => continue,
                 }
             }
-            let action = thread
-                .state
-                .signal_actions
-                .get(&signal.number)
-                .copied()
-                .unwrap_or_default();
+            let action = self.group.take_action(signal.number, &mut thread.state);
             if signal.synchronous
                 && (action.handler <= 1
                     || thread.state.signal_mask & (1u64 << (signal.number - 1)) != 0)
@@ -2745,9 +2740,6 @@ impl Kernel {
                     thread.state.signal_mask |= 1u64 << (number - 1);
                 }
                 thread.state.signal_mask &= !signals::unblockable();
-            }
-            if action.flags & signals::SA_RESETHAND != 0 {
-                self.group.set_action(number, SignalAction::default());
             }
             if forced {
                 // Delivered before the handler runs, as Linux's loop on the
@@ -3503,12 +3495,6 @@ impl Kernel {
         // What the call made ready completes the polls that wait for it,
         // in any process, before the call returns.
         aio::progress(&ctx);
-        if number == syscalls::nr::RT_SIGACTION
-            && args[1] != 0
-            && let Some(action) = thread.state.signal_actions.get(&(args[0] as i32))
-        {
-            self.group.set_action(args[0] as i32, *action);
-        }
         // `sched_setaffinity` moves the thread before it returns
         // (`__set_cpus_allowed_ptr`): what it does next is the new CPU's.
         if number == syscalls::nr::SCHED_SETAFFINITY {

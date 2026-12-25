@@ -1953,6 +1953,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （b1221afa31cc）を持ちません（`ENOSYS`）。ユニットテストで確かめ、差分テストは最新のカーネルで
   だけこれらを比べます
   （[最新のカーネル](../design/quality#the-latest-kernel)）。
+- **保留中のシグナルが消える時点（最新のカーネルでだけ比較）**：動作が変わったとき、
+  無視されるシグナルが送られたとき、プロセスが終了または停止したときに、`SigPnd` と `ShdPnd` が
+  示すものは Linux master に合わせています。CI のランナーの Linux 7.0 では測っていないので、
+  差分テストは最新のカーネルでだけこれを比べます。単体テストでも確かめています
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **拡張属性で Linux 7.0 と違うところ**：Linux master と同じく、ソケットは `user.*` の属性を
   持ちます（dc0876b9846d、edc664da652c）。CI のランナーの Linux 7.0 では `EPERM` と
   `ENODATA` です。空の `security.capability` は `EINVAL` です（0f4a9e682f7f）。7.0 は

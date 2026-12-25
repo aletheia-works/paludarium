@@ -1650,10 +1650,29 @@ impl HostFs for NativeFs {
         let _held = lock
             .as_ref()
             .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
+        // Windows has a link to a directory be a directory of its own kind:
+        // removing directories takes it away, and removing files does not.
+        #[cfg(windows)]
+        let is_link = || {
+            self.metadata(p, false)
+                .is_ok_and(|found| found.mode & 0o170000 == 0o120000)
+        };
+        #[cfg(windows)]
+        if d && is_link() {
+            return Err(Errno::ENOTDIR);
+        }
         let removed = if d {
             self.root.remove_dir(path(p)?)
         } else {
-            self.root.remove_file(path(p)?)
+            let removed = self.root.remove_file(path(p)?);
+            #[cfg(windows)]
+            let removed = match removed {
+                Err(_) if is_link() => {
+                    cap_fs_ext::DirExt::remove_file_or_symlink(&self.root, path(p)?)
+                }
+                removed => removed,
+            };
+            removed
         };
         removed.map_err(|error| {
             // Linux says itself what is of the wrong kind. For a directory
@@ -2392,6 +2411,77 @@ mod files_tests {
             assert_eq!(made, Err(Errno::EPERM));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+    /// A symbolic link is a file to `unlink`, `rmdir` and `rename`, also one
+    /// to a directory, which Windows makes a directory of its own kind.
+    #[test]
+    fn a_link_to_a_directory_is_removed_and_renamed_as_a_file() {
+        let base = std::env::temp_dir().join(format!(
+            "paludarium-directory-link-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(base.join("dir/in")).unwrap();
+        std::fs::create_dir_all(base.join("empty")).unwrap();
+        std::fs::write(base.join("file"), b"file").unwrap();
+        let fs = NativeFs::new(&base).unwrap();
+        let mut rows = Vec::new();
+        for target in ["dir", "empty", "file", "none"] {
+            fs.symlink(target.as_bytes(), b"link").unwrap();
+            rows.push((target, "rmdir", fs.unlink(b"link", true)));
+            rows.push((target, "there", fs.metadata(b"link", false).map(drop)));
+            let _ = fs.symlink(target.as_bytes(), b"link");
+            rows.push((target, "unlink", fs.unlink(b"link", false)));
+            rows.push((target, "gone", fs.metadata(b"link", false).map(drop)));
+            let _ = fs.symlink(target.as_bytes(), b"link");
+            // The link over a file, a file over the link, and one over another.
+            std::fs::write(base.join("old"), b"old").unwrap();
+            rows.push((target, "link over file", fs.rename(b"link", b"old")));
+            let text = fs
+                .readlink(b"old")
+                .map(|text| assert_eq!(text, target.as_bytes()));
+            rows.push((target, "its text", text));
+            let _ = fs.symlink(target.as_bytes(), b"link");
+            std::fs::write(base.join("new"), b"new").unwrap();
+            rows.push((target, "file over link", fs.rename(b"new", b"link")));
+            let whole = std::fs::read(base.join("link")).map(|read| read == b"new");
+            rows.push((
+                target,
+                "its bytes",
+                whole.map_err(|_| Errno::EIO).map(|same| assert!(same)),
+            ));
+            for name in ["link", "old", "new"] {
+                let at = base.join(name);
+                let _ = std::fs::remove_file(&at).or_else(|_| std::fs::remove_dir(&at));
+            }
+            fs.symlink(target.as_bytes(), b"link").unwrap();
+            fs.symlink(b"dir", b"other").unwrap();
+            rows.push((target, "link over link", fs.rename(b"link", b"other")));
+            for name in ["link", "other"] {
+                let at = base.join(name);
+                let _ = std::fs::remove_file(&at).or_else(|_| std::fs::remove_dir(&at));
+            }
+        }
+        // What the links lead to stays, and a directory is still one.
+        for (name, directory, error) in [
+            ("dir", false, Errno::EISDIR),
+            ("dir", true, Errno(39)), // ENOTEMPTY
+            ("file", true, Errno::ENOTDIR),
+        ] {
+            assert_eq!(fs.unlink(name.as_bytes(), directory), Err(error), "{name}");
+        }
+        assert!(base.join("empty").is_dir());
+        rows.retain(|&(_, way, ref result)| {
+            let expected = match way {
+                "rmdir" => Err(Errno::ENOTDIR),
+                "gone" => Err(Errno::ENOENT),
+                _ => Ok(()),
+            };
+            *result != expected
+        });
+        assert_eq!(rows, []);
+        drop(fs);
+        std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
     fn make_socket_makes_a_socket_node_on_linux_hosts() {

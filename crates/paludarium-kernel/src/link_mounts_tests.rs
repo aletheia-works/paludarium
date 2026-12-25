@@ -77,6 +77,30 @@ fn a_link_and_its_file_on_another_mount_have_the_device_and_mount_of_each() {
         assert_eq!(mount(e, "/links/l", 0x100), link, "statx, {start_up}");
     }
 }
+/// A link whose text ends in slashes leads to a directory alone, which is on
+/// its own mount too.
+#[test]
+fn a_link_that_ends_in_slashes_is_on_the_mount_of_its_folder() {
+    for start_up in [true, false] {
+        let (mut e, _folder) = mounted(start_up, "link-slashes");
+        let e = &mut e;
+        assert_eq!(e.two(SYMLINK, "/data//", "/links/d"), 0);
+        assert_eq!(e.two(SYMLINK, "/data/f/", "/links/s"), 0);
+        let data = device(e, STAT, "/data");
+        assert_eq!(device(e, STAT, "/links/d"), data, "{start_up}");
+        assert_eq!(device(e, STAT, "/links/d/f"), data, "{start_up}");
+        let fd = e.on(OPEN, "/links/d", [0o200_000, 0]);
+        assert_eq!(e.call(FSTAT, [fd as u64, OUT, 0, 0, 0]), 0);
+        let got = e.m.read_u64(GuestAddr(OUT)).unwrap();
+        assert_eq!(got, data, "{start_up}");
+        let link = device(e, STAT, "/links");
+        assert_eq!(device(e, LSTAT, "/links/s"), link, "{start_up}");
+        assert_eq!(e.on(STAT, "/links/s", [OUT, 0]), -20, "{start_up}");
+        assert_eq!(e.on(OPEN, "/links/s", [0, 0]), -20, "{start_up}");
+        // `O_CREAT`
+        assert_eq!(e.on(OPEN, "/links/s", [0o100, 0o600]), -21, "{start_up}");
+    }
+}
 /// A bind mount has the device of what it binds, but an ID of its own.
 #[test]
 fn a_link_into_a_bind_mount_of_its_own_file_system_is_on_its_own_mount() {

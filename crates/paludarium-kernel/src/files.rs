@@ -7506,6 +7506,28 @@ thread_local! {
     /// The longest buffer the last [`read_to`] read into.
     pub(crate) static READ_BUFFER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+/// How many bytes [`read_page`] reads: an allocator gives fewer quickly.
+const PAGE_READ: std::ops::RangeInclusive<usize> = 1025..=4096;
+/// [`read_to`] of [`PAGE_READ`] bytes, which takes no memory from the
+/// allocator for them.
+#[inline(never)]
+fn read_page(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    memory: Memory<'_>,
+    len: usize,
+    from: At,
+) -> Result<u64, Errno> {
+    #[cfg(test)]
+    {
+        READ_BUFFER.set(len);
+        MOST_ROOM.set(MOST_ROOM.get().max(len));
+    }
+    let mut room = [0; *PAGE_READ.end()];
+    let count = read_from(c, file, from, &mut room[..len])?;
+    memory.scatter(c, &room[..count])?;
+    Ok(count as u64)
+}
 /// A read of `len` bytes of `file`, from where `from` says, into `memory`,
 /// whose first `len` bytes can be written. One longer than a [`PIECE`] of
 /// a file that [`reads_in_pieces`] reads a piece at a time into one buffer
@@ -7521,6 +7543,9 @@ fn read_to(
     len: usize,
     from: At,
 ) -> Result<u64, Errno> {
+    if PAGE_READ.contains(&len) {
+        return read_page(c, file, memory, len, from);
+    }
     if len <= PIECE || !reads_in_pieces(file) {
         let mut b = buffer(len)?;
         #[cfg(test)]
@@ -12510,6 +12535,9 @@ pub(crate) struct StandardFile {
     /// The type of the file behind the stream ([`StandardFile::kind`]),
     /// looked at once: what is behind a host's descriptor does not change.
     kind: std::sync::OnceLock<u32>,
+    /// Whether the device behind it has a position ([`Self::positioned`]),
+    /// which the host is asked for once, as it stays the same device.
+    device_positioned: std::sync::OnceLock<bool>,
     /// Its `f_pos_lock`, which only a regular file or a directory takes
     /// ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
@@ -12637,6 +12665,7 @@ impl StandardFile {
             refused: std::sync::atomic::AtomicBool::new(false),
             terminal: std::sync::atomic::AtomicBool::new(false),
             kind: std::sync::OnceLock::new(),
+            device_positioned: std::sync::OnceLock::new(),
             position_lock: Mutex::default(),
         }
     }
@@ -12682,7 +12711,8 @@ impl StandardFile {
     fn positioned(&self) -> bool {
         match self.kind() {
             0o100_000 | 0o040_000 => true,
-            0o020_000 => !self.is_terminal(),
+            0o020_000 if self.terminal.load(Ordering::SeqCst) => false,
+            0o020_000 => *self.device_positioned.get_or_init(|| !self.is_terminal()),
             _ => false,
         }
     }

@@ -1038,8 +1038,7 @@ impl Files {
         })
     }
     /// The processes on `table`, with where their roots and working
-    /// directories are, by the names the mounts they are on have
-    /// ([`paludarium_vfs::MountTable::named_on`]).
+    /// directories are.
     fn users_of(&self, table: &Arc<paludarium_vfs::MountTable>) -> TableUsers {
         let mut views = self.caches.fs_structs();
         let mut seen = BTreeSet::new();
@@ -1058,15 +1057,9 @@ impl Files {
         let mut paths = Vec::with_capacity(views.len() * 2);
         let mut mounts = Vec::with_capacity(views.len() * 2);
         for v in &views {
+            paths.push(v.root().unwrap_or_else(|| b"/".to_vec()));
+            paths.push(v.cwd().unwrap_or_else(|| b"/".to_vec()));
             let (root, cwd) = v.on_mounts();
-            let left = v.left.upgrade().map_or_else(Lefts::default, |left| {
-                left.lock().unwrap_or_else(PoisonError::into_inner).clone()
-            });
-            for (path, on, left) in [(v.root(), root, left.root), (v.cwd(), cwd, left.cwd)] {
-                let path = path.unwrap_or_else(|| b"/".to_vec());
-                // One that left its mount is at no path on it.
-                paths.push(table.named_on(&path, on.filter(|_| left.is_none())));
-            }
             mounts.extend([root, cwd]);
         }
         TableUsers {
@@ -10696,11 +10689,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 held_task(c, &p)
             };
-            // By the names listed, where a host takes several spellings.
-            let p = match &out {
-                Some(Some(_)) => p,
-                _ => c.files.machine_fs().listed_path(&p),
-            };
             c.files.enter_directory(p, out, task);
             Ok(0)
         }
@@ -10877,6 +10865,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             };
             c.files.fs().rename_with(&old, &new, flags)?;
             c.files.detach_mounts(replaced);
+            if flags & 2 == 0 && c.files.namespaced().kept_name(&old, &new) {
+                return Ok(0);
+            }
             // The paths of descriptors under a name that moved; an exchange
             // moves both names.
             let moved = |p: &[u8]| renamed_path(p, &old, &new, flags == 2);
@@ -16872,24 +16863,7 @@ fn enter_root(c: &mut Context<'_>, p: &[u8]) -> Result<u64, Errno> {
         }
     };
     let task = held_task(c, &root);
-    // Both by the names listed, by which the files and the mounts under the
-    // root are known where a host takes several spellings.
-    let machine = c.files.machine_fs();
-    let root = machine.listed_path(&root);
     let _entering = c.files.entering();
-    let on = c
-        .files
-        .on
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .cwd;
-    {
-        let mut cwd = c.files.cwd.lock().unwrap_or_else(PoisonError::into_inner);
-        // One that a mount covers is not what its path leads to.
-        if machine.mount_unique(&cwd) == on {
-            *cwd = machine.listed_path(&cwd);
-        }
-    }
     // The new root and its cleared mark are seen together, locked as
     // [`Renaming::apply`] locks them.
     let mut left = c.files.left.lock().unwrap_or_else(PoisonError::into_inner);
@@ -17531,12 +17505,7 @@ fn from_reader(c: &Context<'_>, target: Vec<u8>) -> Vec<u8> {
     if target.first() != Some(&b'/') {
         return target;
     }
-    if let Some(seen) = c.files.seen_from_root(&target) {
-        return seen;
-    }
-    // Opened by another spelling than the listed one, which the root has.
-    let listed = c.files.machine_fs().listed_path(&target);
-    c.files.seen_from_root(&listed).unwrap_or(target)
+    c.files.seen_from_root(&target).unwrap_or(target)
 }
 /// Where this process's `exe`, `cwd` or `root` link leads: the program it
 /// runs, its current directory and its root. `None` for any other entry.

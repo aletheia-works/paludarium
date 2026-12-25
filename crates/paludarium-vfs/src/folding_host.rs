@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) struct Folding<F> {
     pub(crate) files: F,
     pub(crate) tells: bool,
+    /// A rename to another spelling of the same name changes nothing, as on
+    /// Linux.
+    pub(crate) keeps: bool,
+    /// The inode number every file has, 0 for a host that gives none.
+    pub(crate) inode: Option<u64>,
     /// How often the host was asked for a listed name, or for its spellings.
     pub(crate) asked: Arc<AtomicUsize>,
 }
@@ -33,6 +38,15 @@ fn above(p: &[u8]) -> &[u8] {
     }
 }
 impl<F: HostFs> Folding<F> {
+    pub(crate) fn new(files: F, tells: bool) -> Self {
+        Self {
+            files,
+            tells,
+            keeps: false,
+            inode: None,
+            asked: Arc::default(),
+        }
+    }
     fn folds(&self, directory: &[u8]) -> bool {
         !self.tells && !directory.starts_with(b"/plain")
     }
@@ -59,7 +73,9 @@ impl<F: HostFs> HostFs for Folding<F> {
         self.files.open(&self.listed(p), flags, mode)
     }
     fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
-        self.files.metadata(&self.listed(p), follow)
+        let mut stat = self.files.metadata(&self.listed(p), follow)?;
+        stat.inode = self.inode.unwrap_or(stat.inode);
+        Ok(stat)
     }
     fn takes_spellings(&self, p: &[u8]) -> bool {
         self.asked.fetch_add(1, Ordering::SeqCst);
@@ -89,10 +105,17 @@ impl<F: HostFs> HostFs for Folding<F> {
     /// To another spelling of the same name, as macOS and Windows do it.
     fn rename(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
         let (from, mut to) = (self.listed(a), self.listed(b));
-        if from == to {
+        if from == to && !self.keeps {
             to = child(above(&to), last(b));
         }
         self.files.rename(&from, &to)
+    }
+    fn rename_with(&self, a: &[u8], b: &[u8], flags: u32) -> Result<(), Errno> {
+        if flags == 0 {
+            return self.rename(a, b);
+        }
+        self.files
+            .rename_with(&self.listed(a), &self.listed(b), flags)
     }
     fn read_dir(&self, p: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
         self.files.read_dir(&self.listed(p))

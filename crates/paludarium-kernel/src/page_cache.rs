@@ -583,19 +583,15 @@ impl PageCaches {
                 Opened::Description(of) => self.namespaced_of(&of),
                 Opened::Kept(of) => of,
             };
-            let Some((here, leaving)) = here.and_then(|here| {
-                let mut tables = departure.tables.iter();
-                let leaving = tables.find(|leaving| Arc::ptr_eq(here.table(), leaving.table()))?;
-                Some((here, leaving))
+            let Some(leaving) = here.and_then(|here| {
+                departure
+                    .tables
+                    .iter()
+                    .find(|leaving| Arc::ptr_eq(here.table(), leaving.table()))
             }) else {
                 continue;
             };
-            let path = {
-                let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-                // One out of its mount is at no path on it.
-                let on = on.filter(|_| place.out.is_none());
-                here.table().named_on(&place.path, on)
-            };
+            let path = Place::at(&place).0;
             if let Some(alone) = leaving.alone(&path, on) {
                 moved.push((place, alone));
             }
@@ -2628,9 +2624,6 @@ impl FileSystem for CoherentFs {
     }
     fn mount_unique(&self, path: &[u8]) -> Option<u64> {
         self.inner.mount_unique(path)
-    }
-    fn listed_path(&self, path: &[u8]) -> Vec<u8> {
-        self.inner.listed_path(path)
     }
     fn held_mount(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::HeldMount> {
         self.inner.held_mount(path, follow)

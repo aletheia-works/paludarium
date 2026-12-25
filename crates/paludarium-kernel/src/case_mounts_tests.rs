@@ -1,7 +1,8 @@
 //! Mounts in a host directory that takes several spellings for one name, as
 //! the processes on them see them. The expected results are those of the same
 //! calls by the names listed on a host that tells spellings apart, but for a
-//! rename that changes the case alone, which only such hosts carry out.
+//! rename that changes the case alone, which only such hosts carry out, and
+//! for the names of files and mounts, which stay as they were given.
 #![allow(clippy::unwrap_used)]
 use crate::nosymfollow_tests::Env;
 use folding_host::Folding;
@@ -40,21 +41,31 @@ const DETACH: u64 = 2;
 /// A process with a host directory at `/data` that holds `old`, `Dir/m` and
 /// the file `Dir/plain`, and which `tells` its spellings apart or not.
 fn on_host(tells: bool) -> Env {
+    on_host_with(tells, false, None)
+}
+/// [`on_host`], where a rename to another spelling changes nothing with
+/// `keeps`, and with a mount from start-up of a directory with the file
+/// `there` at `start_up`.
+fn on_host_with(tells: bool, keeps: bool, start_up: Option<&str>) -> Env {
     let files = MemFs::new();
     for name in [&b"/old"[..], b"/Dir", b"/Dir/m"] {
         files.mkdir(name, 0o755).unwrap();
     }
     files.open(b"/Dir/plain", 0o102, 0o644).unwrap();
-    let host = Folding {
-        files,
-        tells,
-        asked: Arc::default(),
-    };
+    let mut host = Folding::new(files, tells);
+    host.keeps = keeps;
     let base = MemFs::new();
     base.mkdir(b"/tmp", 0o1777).unwrap();
     base.mkdir(b"/tmp/b", 0o755).unwrap();
     let mut mounted = MountedFs::new(base);
     mounted.mount(b"/data".to_vec(), Arc::new(host)).unwrap();
+    if let Some(at) = start_up {
+        let other = MemFs::new();
+        other.open(b"/there", 0o102, 0o644).unwrap();
+        let at = at.as_bytes().to_vec();
+        let other = Folding::new(other, true);
+        mounted.mount(at, Arc::new(other)).unwrap();
+    }
     let mut e = Env::new();
     e.k.files.set_file_system(Arc::new(mounted));
     e
@@ -73,7 +84,7 @@ fn named(e: &mut Env, fd: i64) -> String {
     text(e, length)
 }
 
-/// The root and what is under it have one spelling, whichever was entered.
+/// A root by another spelling than the one listed shows the mounts made in it.
 #[test]
 fn a_root_by_another_spelling_lists_the_mounts_below_it() {
     let mut e = on_host(false);
@@ -87,19 +98,19 @@ fn a_root_by_another_spelling_lists_the_mounts_below_it() {
     assert!(fd >= 0, "{fd}");
     let length = e.call(READ, [fd as u64, OUT, 0x800, 0, 0]);
     let listed = text(&e, length);
-    assert!(listed.contains(" / /m "), "{listed}");
+    assert!(listed.contains(" / /M "), "{listed}");
 }
 
-/// What a file is on tells which mount it leaves with, though its path has
-/// another spelling: with a lazy unmount, and with the removal of the
-/// directory in another namespace, after which no spelling can be asked for.
+/// What is on a mount leaves with it, all by one spelling that is not the one
+/// listed: with a lazy unmount, and with the removal of the directory by
+/// another spelling in another namespace.
 #[test]
-fn a_file_opened_by_another_spelling_stays_on_the_mount_that_goes() {
+fn files_leave_with_a_mount_made_by_the_same_spelling() {
     let mut e = on_host(false);
-    assert_eq!(e.mount("/data/old", 0), 0);
+    assert_eq!(e.mount("/data/OLD", 0), 0);
     let fd = e.on(OPEN, "/data/OLD/held", [0o102, 0o644]);
     assert!(fd >= 0, "{fd}");
-    assert_eq!(e.on(CHDIR, "/data/Old", [0, 0]), 0);
+    assert_eq!(e.on(CHDIR, "/data/OLD", [0, 0]), 0);
     assert_eq!(e.on(UMOUNT2, "/data/OLD", [DETACH, 0]), 0);
     assert_eq!(named(&mut e, fd), "/held");
     assert_eq!(cwd(&mut e), "(unreachable)/\0");
@@ -110,10 +121,10 @@ fn a_file_opened_by_another_spelling_stays_on_the_mount_that_goes() {
     let m = k.take_spawn_memory().unwrap();
     let mut child = Env { k, t, m };
     assert_eq!(child.call(UNSHARE, [NEWNS, 0, 0, 0, 0]), 0);
-    assert_eq!(child.mount("/data/old", 0), 0);
+    assert_eq!(child.mount("/data/OLD", 0), 0);
     let fd = child.on(OPEN, "/data/OLD/held", [0o102, 0o644]);
     assert!(fd >= 0, "{fd}");
-    assert_eq!(child.on(CHDIR, "/data/oLD", [0, 0]), 0);
+    assert_eq!(child.on(CHDIR, "/data/OLD", [0, 0]), 0);
     assert_eq!(e.on(RMDIR, "/data/Old", [0, 0]), 0);
     assert_eq!(named(&mut child, fd), "/held");
     assert_eq!(cwd(&mut child), "(unreachable)/\0");
@@ -132,6 +143,88 @@ fn a_working_directory_through_a_bind_mount_takes_the_new_spelling() {
     let (old, new) = (e.put(3, "/data/Dir"), e.put(4, "/data/DIR"));
     assert_eq!(e.call(RENAME, [old, new, 0, 0, 0]), 0);
     assert_eq!(cwd(&mut e), "/tmp/b/DIR\0");
+}
+
+/// A child that has its mounts apart.
+fn elsewhere(e: &mut Env) -> Env {
+    assert!(e.call(FORK, [0; 5]) > 0);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut child = Env { k, t, m };
+    assert_eq!(child.call(UNSHARE, [NEWNS, 0, 0, 0, 0]), 0);
+    child
+}
+
+/// A directory entered by another spelling, which no mount is near, goes
+/// with a rename by that spelling.
+#[test]
+fn a_directory_entered_by_another_spelling_goes_with_its_rename() {
+    let mut e = on_host(false);
+    assert_eq!(e.on(CHDIR, "/data/DIR", [0, 0]), 0);
+    assert_eq!(e.two(RENAME, "/data/DIR", "/data/Next"), 0);
+    assert_eq!(e.stat("plain"), 0);
+    assert_eq!(cwd(&mut e), "/data/Next\0");
+}
+
+/// A rename to another spelling that the host does not carry out changes no
+/// path.
+#[test]
+fn a_rename_that_changes_nothing_moves_nothing() {
+    let mut e = on_host_with(false, true, None);
+    assert_eq!(e.bind("/data", "/tmp/b"), 0);
+    assert_eq!(e.mount("/data/Dir/m", 0), 0);
+    e.make("/data/Dir/m/mark");
+    assert_eq!(e.on(CHDIR, "/tmp/b/Dir", [0, 0]), 0);
+    assert_eq!(e.two(RENAME, "/data/Dir", "/data/DIR"), 0);
+    assert_eq!(cwd(&mut e), "/tmp/b/Dir\0");
+    assert_eq!(e.stat("/data/Dir/m/mark"), 0);
+    assert_eq!(e.stat("/data/DIR/m/mark"), 0);
+}
+
+/// Entering a directory leads where a lookup of it does, beside a mount from
+/// start-up that has the listed name.
+#[test]
+fn entering_a_directory_leads_where_its_lookup_does() {
+    for start_up in ["/data/Dir/m", "/data/DIR/m"] {
+        let mut e = on_host_with(false, false, Some(start_up));
+        assert_eq!(e.mount("/data/old", 0), 0);
+        assert_eq!(e.stat(&format!("{start_up}/there")), 0);
+        for path in ["/data/Dir/m", "/data/DIR/m"] {
+            let there = e.stat(&format!("{path}/there"));
+            assert_eq!(e.on(CHDIR, path, [0, 0]), 0, "{start_up} {path}");
+            assert_eq!(e.stat("there"), there, "{start_up} {path}");
+        }
+        assert_eq!(e.stat(&format!("{start_up}/there")), 0);
+    }
+}
+
+/// A file opened by another spelling keeps its name when its mount goes,
+/// also after another namespace renamed the directories above it.
+#[test]
+fn a_file_opened_by_another_spelling_keeps_its_name() {
+    let mut e = on_host(false);
+    let mut child = elsewhere(&mut e);
+    assert_eq!(child.mount("/data/Dir/m", 0), 0);
+    let fd = child.on(OPEN, "/data/DIR/m/held", [0o102, 0o644]);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(e.two(RENAME, "/data/Dir", "/data/old/Y"), 0);
+    assert_eq!(child.on(UMOUNT2, "/data/old/Y/m", [DETACH, 0]), 0);
+    let name = named(&mut child, fd);
+    assert!(name.contains("/held"), "{name}");
+}
+
+/// The name a file was opened by is what its link gives, whatever root the
+/// reader has.
+#[test]
+fn a_link_to_a_file_keeps_the_spelling_it_was_opened_by() {
+    let mut e = on_host(false);
+    let proc = e.on(OPEN, "/proc", [0o200000, 0]) as u64;
+    let fd = e.on(OPEN, "/data/DIR/PLAIN", [0, 0]);
+    assert_eq!(e.on(CHROOT, "/data/Dir", [0, 0]), 0);
+    let name = e.put(3, &format!("self/fd/{fd}"));
+    let length = e.call(READLINKAT, [proc, name, OUT, 256, 0]);
+    let name = text(&e, length);
+    assert!(name.ends_with("/PLAIN"), "{name}");
 }
 
 /// How a test names what is on the host: each as it is listed, all of its
@@ -318,18 +411,17 @@ fn every_change_of_the_mounts_is_the_same_by_every_spelling() {
             Spelled::Last,
         ] {
             let seen = seen_after(false, spelled, change);
-            assert_eq!(
-                seen.len(),
-                expected.len(),
-                "{change:?} {spelled:?} {seen:?}"
-            );
+            if seen.len() != expected.len() {
+                wrong.push(format!(
+                    "{change:?} {spelled:?}: {seen:?}, not {expected:?}"
+                ));
+            }
             for (seen, expected) in seen.iter().zip(&expected) {
-                // A file keeps the spelling it was opened by, which another
-                // mount namespace's rename does not follow (limitations.md).
-                let opened = expected.starts_with("fd ") && !matches!(spelled, Spelled::Listed);
-                let same = opened
-                    && (matches!(change, Change::RenameElsewhere)
-                        || seen.eq_ignore_ascii_case(expected));
+                // Files and mounts keep the spelling they were given.
+                let given = ["cwd ", "fd ", "mount "]
+                    .iter()
+                    .any(|what| expected.starts_with(what));
+                let same = given && seen.eq_ignore_ascii_case(expected);
                 if seen != expected && !same {
                     wrong.push(format!("{change:?} {spelled:?}: {seen}, not {expected}"));
                 }

@@ -1,57 +1,189 @@
-//! The names a mount is on, or a bind mount shows, in directories of the
-//! host that take several spellings for one name, as upper and lower case
+//! The names that mounts are on, or that bind mounts show, in directories of
+//! the host that take several spellings for one name, as upper and lower case
 //! on macOS and Windows: Linux's mounts are on dentries, which a lookup by
 //! any of them finds.
+//!
+//! Where a mount is, its own paths alone say, by the names it was given: a
+//! walk by another spelling is led to those. [`Names`] is made from them
+//! again after each change, with the number (inode) of each file named, so
+//! that a walk asks the host about a spelling only for a file that is one of
+//! them.
 use crate::{FileSystem, normalize_path};
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
-/// How many names are kept before those no mount needs any more are looked
-/// for.
-const KEPT: usize = 256;
-
-/// A directory's names here, each with its inode, and which inodes they are.
+/// The names of one directory that mounts are on, below or show.
+#[derive(Clone, Default)]
+struct Directory {
+    /// Each with its file's number: none where the directory tells spellings
+    /// apart, or the host gives no number.
+    numbers: HashMap<Vec<u8>, Option<u64>>,
+    named: HashMap<u64, Vec<Vec<u8>>>,
+}
+/// By the mount from start-up whose files they are and their directory in
+/// the lower file system.
 #[derive(Default)]
-struct Names {
-    inodes: HashMap<Vec<u8>, u64>,
-    named: HashMap<u64, usize>,
+pub(crate) struct Names {
+    /// The changes of the mounts these take in.
+    at: u64,
+    directories: HashMap<Vec<u8>, HashMap<Vec<u8>, Directory>>,
 }
 impl Names {
-    fn insert(&mut self, name: Vec<u8>, inode: u64) {
-        self.remove(&name);
-        *self.named.entry(inode).or_default() += 1;
-        self.inodes.insert(name, inode);
+    fn directory(&self, base: &[u8], directory: &[u8]) -> Option<&Directory> {
+        self.directories.get(base)?.get(directory)
     }
-    fn remove(&mut self, name: &[u8]) {
-        if let Some(inode) = self.inodes.remove(name)
-            && let Some(names) = self.named.get_mut(&inode)
-        {
-            *names -= 1;
-            if *names == 0 {
-                self.named.remove(&inode);
+    fn has(&self, base: &[u8], directory: &[u8], name: &[u8]) -> bool {
+        self.directory(base, directory)
+            .is_some_and(|names| names.numbers.contains_key(name))
+    }
+    /// Adds each name of `path` below `base`, with the number `old` has for
+    /// its file, or else the one the file has now.
+    pub(crate) fn add(&mut self, old: &Self, fs: &dyn FileSystem, base: &[u8], path: &[u8]) {
+        let mut at = base.to_vec();
+        for name in below(base, path) {
+            let next = child(&at, name);
+            if !self.has(base, &at, name) {
+                let known = old
+                    .directory(base, &at)
+                    .and_then(|names| names.numbers.get(name));
+                let number = known.copied().unwrap_or_else(|| number(fs, &next));
+                let there = self.directories.entry(base.to_vec()).or_default();
+                let names = there.entry(at).or_default();
+                names.numbers.insert(name.to_vec(), number);
+                if let Some(number) = number {
+                    names.named.entry(number).or_default().push(name.to_vec());
+                }
             }
+            at = next;
         }
     }
+    /// The name here that `path`, a file whose number is `number`, has by
+    /// another spelling: the host lists the two as one, where it lists each
+    /// of a file's links.
+    pub(crate) fn kept(
+        &self,
+        fs: &dyn FileSystem,
+        base: &[u8],
+        path: &[u8],
+        number: u64,
+    ) -> Option<Vec<u8>> {
+        let (directory, name) = split(path)?;
+        let names = self.directory(base, directory)?;
+        if names.numbers.contains_key(name) {
+            return None;
+        }
+        let others = names.named.get(&number)?;
+        let listed = fs.listed_name(path);
+        let listed = listed.as_deref().unwrap_or(name);
+        let same = |other: &&Vec<u8>| {
+            **other == listed || fs.listed_name(&child(directory, other)).as_deref() == Some(listed)
+        };
+        others.iter().find(same).cloned()
+    }
 }
-/// The names by the mount from start-up whose files they are and their
-/// directory in the lower file system.
-type Directories = HashMap<Vec<u8>, HashMap<Vec<u8>, Names>>;
-#[derive(Default)]
-struct Known {
-    directories: Directories,
-    /// How many names there may be before [`Spellings::crowded`].
-    limit: usize,
+/// The number of the file at `path`, where its directory takes other
+/// spellings of its name.
+fn number(fs: &dyn FileSystem, path: &[u8]) -> Option<u64> {
+    let takes = fs.takes_spellings(path);
+    let stat = takes.then(|| fs.metadata(path, false).ok()).flatten()?;
+    (stat.inode != 0).then_some(stat.inode)
 }
-/// What every table of a machine shares. It is empty on a host that tells
-/// the spellings apart, where a walk only reads [`Spellings::any`].
+
+/// What every table of a machine shares. On a host that tells the spellings
+/// apart, a walk only reads [`Spellings::any`].
 #[derive(Default)]
 pub(crate) struct Spellings {
     any: AtomicBool,
-    known: RwLock<Known>,
-    /// Held to read from before an operation learns names until the mount
-    /// they are for is in its table, so that [`Self::retain`] keeps them.
-    learning: RwLock<()>,
+    /// How often a table's mounts changed.
+    changes: AtomicU64,
+    names: RwLock<Arc<Names>>,
+}
+impl Spellings {
+    /// Whether a mount was ever in a directory that takes several spellings.
+    pub(crate) fn any(&self) -> bool {
+        self.any.load(Ordering::SeqCst)
+    }
+    /// The mounts of a table changed.
+    pub(crate) fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+    }
+    /// How often they did, from 1: the mounts of start-up are no change, and
+    /// their names are to be made too.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst) + 1
+    }
+    /// The names, as the last change but perhaps the newest left them.
+    pub(crate) fn names(&self) -> Arc<Names> {
+        Arc::clone(&self.names.read().unwrap_or_else(PoisonError::into_inner))
+    }
+    /// The names, if they are those after the last change.
+    pub(crate) fn current(&self) -> Option<Arc<Names>> {
+        let names = self.names();
+        (names.at == self.changes()).then_some(names)
+    }
+    /// The names `add` gives to an empty [`Names`], from the ones before, of
+    /// the mounts as they were after `at` changes.
+    pub(crate) fn made(&self, at: u64, add: impl FnOnce(&Names, &mut Names)) -> Arc<Names> {
+        let mut names = self.names.write().unwrap_or_else(PoisonError::into_inner);
+        if names.at < at {
+            let mut new = Names {
+                at,
+                ..Names::default()
+            };
+            add(&names, &mut new);
+            *names = Arc::new(new);
+        }
+        Arc::clone(&names)
+    }
+    /// Forgets which files the names of `paths` and those below them are, as
+    /// a rename changed them: they are looked at again.
+    pub(crate) fn forget(&self, base: &[u8], paths: [&[u8]; 2]) {
+        let mut names = self.names.write().unwrap_or_else(PoisonError::into_inner);
+        let mut new = Names::default();
+        for (of, there) in &names.directories {
+            for (at, directory) in there {
+                let gone = |path: &[u8]| {
+                    of == base && paths.iter().any(|p| crate::namespace::within(path, p))
+                };
+                let mut directory = directory.clone();
+                directory.numbers.retain(|name, _| !gone(&child(at, name)));
+                directory.named.retain(|_, names| {
+                    names.retain(|name| !gone(&child(at, name)));
+                    !names.is_empty()
+                });
+                let there = new.directories.entry(of.clone()).or_default();
+                there.insert(at.clone(), directory);
+            }
+        }
+        *names = Arc::new(new);
+        drop(names);
+        self.changed();
+    }
+    /// Sees whether a directory on the way to `path`, a file on the mount from
+    /// start-up at `base` where a mount goes or whose files one shows, takes
+    /// several spellings of its name there: `true` for the first such.
+    pub(crate) fn seen(&self, fs: &dyn FileSystem, base: &[u8], path: &[u8]) -> bool {
+        let mut at = base.to_vec();
+        !self.any()
+            && below(base, path).any(|name| {
+                at = child(&at, name);
+                number(fs, &at).is_some()
+            })
+            && !self.any.swap(true, Ordering::SeqCst)
+    }
+    /// How many names there are.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        let names = self.names();
+        let there = names.directories.values().flat_map(HashMap::values);
+        there.map(|directory| directory.numbers.len()).sum()
+    }
+}
+/// The names of `path` below `base`, which it is in.
+fn below<'a>(base: &[u8], path: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let rest = path.get(base.len()..).unwrap_or_default();
+    rest.split(|&b| b == b'/').filter(|name| !name.is_empty())
 }
 /// `name` in `directory`.
 fn child(directory: &[u8], name: &[u8]) -> Vec<u8> {
@@ -62,222 +194,6 @@ fn child(directory: &[u8], name: &[u8]) -> Vec<u8> {
 fn split(path: &[u8]) -> Option<(&[u8], &[u8])> {
     let at = path.iter().rposition(|&b| b == b'/')?;
     (at + 1 < path.len()).then(|| (&path[..at.max(1)], &path[at + 1..]))
-}
-impl Spellings {
-    fn read(&self) -> RwLockReadGuard<'_, Known> {
-        self.known.read().unwrap_or_else(PoisonError::into_inner)
-    }
-    fn write(&self) -> RwLockWriteGuard<'_, Known> {
-        self.known.write().unwrap_or_else(PoisonError::into_inner)
-    }
-    /// Keeps every name learned from now on while the guard lasts. First
-    /// drops those no mount needs any more, `used` giving what the mounts
-    /// need ([`Self::retain`]), if there are many and nobody else is learning.
-    pub(crate) fn learning(
-        &self,
-        used: impl FnOnce() -> Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> RwLockReadGuard<'_, ()> {
-        if self.crowded() {
-            let alone = match self.learning.try_write() {
-                Ok(alone) => Some(alone),
-                Err(TryLockError::Poisoned(alone)) => Some(alone.into_inner()),
-                Err(TryLockError::WouldBlock) => None,
-            };
-            if alone.is_some() {
-                self.retain(&used());
-            }
-        }
-        self.learning.read().unwrap_or_else(PoisonError::into_inner)
-    }
-    pub(crate) fn any(&self) -> bool {
-        self.any.load(Ordering::SeqCst)
-    }
-    /// The name kept here that the file `name` in `directory`, whose inode is
-    /// `inode`, is listed by, if it is another spelling of it.
-    pub(crate) fn kept(
-        &self,
-        fs: &dyn FileSystem,
-        (base, directory): (&[u8], &[u8]),
-        name: &[u8],
-        inode: u64,
-    ) -> Option<Vec<u8>> {
-        {
-            let known = self.read();
-            let names = known.directories.get(base)?.get(directory)?;
-            if names.inodes.contains_key(name) || !names.named.contains_key(&inode) {
-                return None;
-            }
-        }
-        let listed = fs.listed_name(&child(directory, name))?;
-        let known = self.read();
-        let names = known.directories.get(base)?.get(directory)?;
-        names.inodes.contains_key(&listed).then_some(listed)
-    }
-    /// Keeps each name of the resolved `path` whose directory takes other
-    /// spellings of it, as that directory lists it; `path` by those names. A
-    /// path that `fixed` tells of keeps its last name as it is.
-    pub(crate) fn learn(
-        &self,
-        fs: &dyn FileSystem,
-        base: &[u8],
-        path: &[u8],
-        fixed: impl Fn(&[u8]) -> bool,
-    ) -> Vec<u8> {
-        let mut at = b"/".to_vec();
-        for name in path.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
-            let typed = child(&at, name);
-            if !fs.takes_spellings(&typed) || fixed(&typed) {
-                at = typed;
-                continue;
-            }
-            let listed = fs.listed_name(&typed).unwrap_or_else(|| name.to_vec());
-            let next = child(&at, &listed);
-            if let Ok(stat) = fs.metadata(&next, false)
-                && stat.inode != 0
-            {
-                self.keep(fs, (base, &at), listed, stat.inode);
-            }
-            at = next;
-        }
-        at
-    }
-    fn keep(
-        &self,
-        fs: &dyn FileSystem,
-        (base, directory): (&[u8], &[u8]),
-        name: Vec<u8>,
-        inode: u64,
-    ) {
-        // Another name of the same file is a link to it, or a spelling the
-        // directory no longer lists.
-        let others: Vec<Vec<u8>> = {
-            let known = self.read();
-            let names = known
-                .directories
-                .get(base)
-                .and_then(|there| there.get(directory));
-            names
-                .into_iter()
-                .filter(|names| names.named.contains_key(&inode))
-                .flat_map(|names| &names.inodes)
-                .filter(|(other, at)| **at == inode && **other != name)
-                .map(|(other, _)| other.clone())
-                .collect()
-        };
-        let gone = others.into_iter().filter(|other| {
-            let other = child(directory, other);
-            fs.metadata(&other, false).is_err() || fs.listed_name(&other).is_some()
-        });
-        let gone: Vec<Vec<u8>> = gone.collect();
-        let mut known = self.write();
-        let there = known.directories.entry(base.to_vec()).or_default();
-        let names = there.entry(directory.to_vec()).or_default();
-        for other in gone {
-            names.remove(&other);
-        }
-        names.insert(name, inode);
-        self.any.store(true, Ordering::SeqCst);
-    }
-    /// Keeps the names below the directory `old` below `new` too, as it was
-    /// renamed to it, and with `swap` the other way round as well.
-    pub(crate) fn moved(&self, base: &[u8], old: &[u8], new: &[u8], swap: bool) {
-        let mut known = self.write();
-        let Some(there) = known.directories.get_mut(base) else {
-            return;
-        };
-        let mut copies = Vec::new();
-        for (from, to) in [(old, new), (new, old)]
-            .into_iter()
-            .take(1 + usize::from(swap))
-        {
-            for (directory, names) in &*there {
-                if crate::namespace::within(directory, from) {
-                    let at = [to, &directory[from.len()..]].concat();
-                    copies.push((at, names.inodes.clone()));
-                }
-            }
-        }
-        for (at, inodes) in copies {
-            let names = there.entry(at).or_default();
-            for (name, inode) in inodes {
-                names.insert(name, inode);
-            }
-        }
-    }
-    /// Forgets the name of `path` and those below it, as it was renamed.
-    pub(crate) fn forget(&self, base: &[u8], path: &[u8]) {
-        if !self.any() {
-            return;
-        }
-        let mut known = self.write();
-        let Some(there) = known.directories.get_mut(base) else {
-            return;
-        };
-        if let Some((directory, name)) = split(path)
-            && let Some(names) = there.get_mut(directory)
-        {
-            names.remove(name);
-        }
-        there.retain(|directory, names| {
-            !crate::namespace::within(directory, path) && !names.inodes.is_empty()
-        });
-        self.settled(&mut known);
-    }
-    fn settled(&self, known: &mut Known) {
-        known.directories.retain(|_, there| !there.is_empty());
-        self.any
-            .store(!known.directories.is_empty(), Ordering::SeqCst);
-    }
-    fn count(known: &Known) -> usize {
-        let there = known.directories.values().flat_map(HashMap::values);
-        there.map(|names| names.inodes.len()).sum()
-    }
-    /// Whether so many names are kept that those of mounts that are gone
-    /// should go ([`Self::retain`]).
-    fn crowded(&self) -> bool {
-        self.any() && {
-            let known = self.read();
-            Self::count(&known) > known.limit.max(KEPT)
-        }
-    }
-    /// Keeps the names on the way to `used`, each a path of the files of a
-    /// mount from start-up, alone.
-    fn retain(&self, used: &[(Vec<u8>, Vec<u8>)]) {
-        let mut wanted = HashSet::new();
-        for (base, path) in used {
-            let mut path = &path[..];
-            while let Some((directory, name)) = split(path) {
-                if !wanted.insert((&base[..], directory, name)) {
-                    break;
-                }
-                path = directory;
-            }
-        }
-        let mut known = self.write();
-        let mut kept = 0;
-        for (base, there) in &mut known.directories {
-            there.retain(|directory, names| {
-                let gone: Vec<Vec<u8>> = names
-                    .inodes
-                    .keys()
-                    .filter(|name| !wanted.contains(&(&base[..], &directory[..], &name[..])))
-                    .cloned()
-                    .collect();
-                kept += names.inodes.len() - gone.len();
-                for name in &gone {
-                    names.remove(name);
-                }
-                !names.inodes.is_empty()
-            });
-        }
-        known.limit = 2 * kept;
-        self.settled(&mut known);
-    }
-    /// How many names are kept.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        Self::count(&self.read())
-    }
 }
 /// The last name of `path` as it is spelled there, if it has one to spell.
 pub(crate) fn last_name(path: &[u8]) -> Option<&[u8]> {

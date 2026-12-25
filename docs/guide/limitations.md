@@ -3100,12 +3100,21 @@ still follow 7.0 and are moving to master
   - A rename that only changes the case of a name changes the host's file on
     macOS and Windows, and the mounts on it and below it go to the new
     spelling. Linux keeps the old one.
-  - `/proc/<pid>/fd` gives the spelling a file was opened with, where Linux
-    gives the one the directory lists. Once a process in another mount
-    namespace renames a directory above a file opened by another spelling, its
-    link reads with `(deleted)`, where Linux gives the new name.
+  - A mount, a working directory, a root and an open file keep the spelling
+    they were made, entered or opened by, which `mountinfo`, `getcwd` and
+    `/proc/<pid>` give, where Linux gives the names the directories list. A
+    working directory, a root or an open file by another spelling than the
+    mount's or a rename's may not follow when a directory above it is renamed
+    or a mount it is on is moved or unmounted, and `mountinfo` may leave out
+    the mounts below such a root: `getcwd` and the links of `/proc/<pid>/fd` then
+    give the old path or end in `(deleted)`, and a relative path may lead to
+    the host's file under the mount or to none (`ENOENT`). In progress.
+  - A host whose files have no number (inode) tells the spellings apart too, as
+    a mount is found by its file's number and by the name the host lists.
+    When another program of the host renames a directory, the mounts on it and
+    below it stay at their paths.
   - A host directory mounted at start-up inside another one is found only by
-    the spelling it was given.
+    the spelling its own name was given.
 - **A host directory that cannot be listed, on macOS**: in a directory of a
   mounted host directory that the user may search but not read (such as mode
   `0300`), each call on a name in it gives `EACCES` on a macOS host

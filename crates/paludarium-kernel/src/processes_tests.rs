@@ -13541,7 +13541,7 @@ mod proc_other {
             move || {
                 assert_eq!(std::thread::current().id(), caller);
                 // It slept before, and runs now.
-                assert!(own.blocked() && !own.waits());
+                assert!(own.blocked() && !own.blocked_flag().waits());
                 group.send_process_from(10, 9, 0).unwrap();
                 assert!(own.tif().looks());
                 group.send_process_from(12, 9, 0).unwrap();
@@ -15570,6 +15570,74 @@ mod id_reuse {
         let mut full = Full::new();
         full.after(40);
         full.normal(0);
+        assert_eq!(full.room(), 1);
+    }
+    /// A task is asleep for one that changes it between two parts of a wait
+    /// too: it counts past its 0-lag time then, until the machine counts anew.
+    #[test]
+    fn a_task_between_the_parts_of_a_wait_leaves_as_one_asleep() {
+        use paludarium_host::{ClockId, blocked};
+        let mut full = Full::new();
+        full.after(30);
+        let flag = Arc::clone(full.children[0].0.inbox.blocked_flag());
+        std::thread::scope(|scope| {
+            let (parted, parts) = std::sync::mpsc::channel();
+            let (ended, ends) = std::sync::mpsc::channel::<()>();
+            let host = Arc::clone(&full.host);
+            // The wait goes on to its 0-lag time.
+            full.now += 10 * Full::MS;
+            let until = full.now;
+            scope.spawn(move || {
+                let _attached = blocked::attach(&flag);
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                crate::waits::until(&*host, ClockId::Monotonic, until, &cancel).unwrap();
+                parted.send(flag.waits()).unwrap();
+                let _ = ends.recv();
+            });
+            assert_eq!(parts.recv(), Ok(false));
+            assert!(full.children[0].0.inbox.blocked());
+            full.normal(0);
+            drop(ended);
+        });
+        assert_eq!(full.room(), 0);
+    }
+    /// A task made a deadline task as it is about to sleep, in a call that
+    /// began before: its sleep is no CPU time, and its wake-up starts a new
+    /// period, so that it counts no more once it is killed.
+    #[test]
+    fn a_task_made_a_deadline_task_as_it_falls_asleep_wakes_as_one() {
+        let mut full = Full::new();
+        full.normal(1);
+        full.after(100);
+        let (mut c, mut ct, cm) = full.children.remove(1);
+        let (pid, inbox) = (u64::from(ct.tid), Arc::clone(&c.inbox));
+        let sleeper = std::thread::spawn(move || {
+            syscall(&mut c, &mut ct, &cm, 34, [0; 6]);
+            (c, ct, cm)
+        });
+        while !inbox.blocked_flag().waits() {
+            std::thread::yield_now();
+        }
+        // As it shows until its wait begins.
+        inbox
+            .blocked_flag()
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let attr = [48 | 6 << 32, 0, 0, 50 * Full::MS, 100 * Full::MS, 0];
+        for (at, word) in (DATA + 0x400..).step_by(8).zip(attr) {
+            full.m.write_u64(GuestAddr(at), word).unwrap();
+        }
+        let set = [pid, DATA + 0x400, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut full.k, &mut full.t, &full.m, 314, set), 0);
+        full.after(60);
+        let kill = [pid, 9, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut full.k, &mut full.t, &full.m, 62, kill), 0);
+        let (mut c, mut ct, cm) = sleeper.join().unwrap();
+        let sched = c.group.sched(ct.tid);
+        assert_eq!(
+            (sched.dl.deadline, sched.dl.runtime),
+            (full.now + 100 * Full::MS, 50 * Full::MS as i64)
+        );
+        finish(&mut c, &mut ct, &cm, ExitStatus::Signaled(9));
         assert_eq!(full.room(), 1);
     }
     /// A leader that ended counts no more after its 0-lag time, though its

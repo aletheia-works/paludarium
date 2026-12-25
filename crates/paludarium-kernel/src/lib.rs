@@ -271,6 +271,9 @@ impl Default for AltStack {
 pub(crate) struct CpuAccount {
     base: Option<u64>,
     used: Arc<Usage>,
+    /// Whether the thread was no deadline task as it last entered the kernel,
+    /// so that the waits since tell of no wake-up ([`waits::Deadline`]).
+    untold: bool,
     /// Whether the thread group lists [`Self::used`] yet
     /// ([`ThreadGroup::register_cpu`]): from the thread's start
     /// ([`Kernel::start_thread`]), or else its first account.
@@ -1213,11 +1216,6 @@ fn ran_out_of_memory(mem: &AddressSpace) -> bool {
 fn register_usage(group: &ThreadGroup, tid: u32, account: &mut CpuAccount) {
     if !account.registered {
         account.registered = true;
-        // One made a deadline task before it was listed is one still.
-        account.used.deadline.store(
-            group.sched(tid).deadline_policy(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
         group.register_cpu(tid, Arc::clone(&account.used));
     }
 }
@@ -2499,7 +2497,11 @@ impl Kernel {
             .used
             .deadline
             .load(std::sync::atomic::Ordering::Relaxed);
+        let untold = std::mem::take(&mut thread.state.cpu.untold);
         if deadline {
+            if untold {
+                self.group.deadline_made_in_call(thread.tid);
+            }
             waits::throttle(&*self.host, &self.group, thread.tid, thread.state.cpu.base);
         }
         // A sampling clock that counts it ends its runs by its next sample,
@@ -2904,6 +2906,7 @@ impl Kernel {
             &thread.state.cpu.used,
             thread.state.cpu.base,
         );
+        thread.state.cpu.untold = _deadline.is_none();
         // `orig_rax`: the call it enters, as it entered it, or -1.
         let orig_rax = if matches!(reason, ExitReason::Syscall { .. }) {
             thread.cpu.gpr[reg::RAX]

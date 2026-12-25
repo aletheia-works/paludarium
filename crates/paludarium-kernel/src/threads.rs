@@ -977,11 +977,21 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+    /// Lists what thread `tid` has used, and marks it if it is a deadline task
+    /// ([`crate::Usage::deadline`]): one made so before it was listed is one
+    /// still, and [`Self::mark_deadline`] finds it for a change after that.
     pub(crate) fn register_cpu(&self, tid: u32, used: Arc<crate::Usage>) {
         self.cpu
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((tid, used));
+            .push((tid, Arc::clone(&used)));
+        // Under the lock of the change, which marks it after.
+        let tasks = self.tasks();
+        let sched = tasks.get(tid).and_then(|task| task.sched);
+        used.deadline.store(
+            sched.is_some_and(|sched| sched.deadline_policy()),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
     /// The process's CPU time now: the sum of its threads', each brought up
     /// to now ([`crate::Usage::sample`]).
@@ -2350,6 +2360,18 @@ impl ThreadGroup {
             };
             until
         })
+    }
+    /// Thread `tid` was made a deadline task in the system call that it ends:
+    /// if that slept since, none of its waits told of it, nor did the thread
+    /// show as asleep to the one who made it so as it was about to sleep. The
+    /// call's end counts a wake-up for it, which one that did not sleep takes
+    /// for a period that starts now, as its first just did.
+    pub(crate) fn deadline_made_in_call(&self, tid: u32) {
+        self.change_sched(tid, |sched| {
+            if sched.deadline_policy() {
+                sched.dl.wake = Wake::Set;
+            }
+        });
     }
     /// Thread `tid`, a deadline task, has used `cpu` of CPU time: when its
     /// next period starts if it has no runtime left
@@ -5179,6 +5201,33 @@ mod fault_count_tests {
         group.reaped_faults(faults(5, 0));
         assert_eq!(group.children_faults(), faults(12, 1));
         assert_eq!(group.waited_faults(), faults(22, 3));
+    }
+
+    /// Made a deadline task as it starts, a thread is marked as one, whichever
+    /// comes first.
+    #[test]
+    fn a_thread_made_a_deadline_task_as_it_is_listed_is_marked() {
+        for round in 0..5_000 {
+            let group = ThreadGroup::default();
+            let used = Arc::new(crate::Usage::default());
+            let ready = std::sync::atomic::AtomicUsize::new(0);
+            let meet = || {
+                ready.fetch_add(1, SeqCst);
+                while ready.load(SeqCst) < 2 {
+                    std::hint::spin_loop();
+                }
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    meet();
+                    group.register_cpu(5, Arc::clone(&used));
+                });
+                meet();
+                group.change_sched(5, |sched| sched.policy = 6);
+                group.mark_deadline(5, true);
+            });
+            assert!(used.deadline.load(SeqCst), "{round}");
+        }
     }
 
     #[test]

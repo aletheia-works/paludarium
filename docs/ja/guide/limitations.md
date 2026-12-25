@@ -170,9 +170,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `FAN_REPORT_PIDFD` と `FAN_REPORT_TID` を一緒に受け付けてスレッドの pidfd を示し
   （17171128513b。7.0 は `EINVAL`）、読む前に回収されたプロセスの pidfd も示します
   （82c6dd20479b。7.0 は `FAN_NOPIDFD`、`FAN_REPORT_FD_ERROR` では `-ESRCH`）。
-- **master と違う Linux 7.0 の `/proc`**：`oom_score_adj` と `/proc/sys` のファイルでは、負の
-  位置からの `SEEK_DATA` と `SEEK_HOLE` は `ENXIO` です（7a5783cfac71）。7.0 では、前者は
-  `EINVAL` で、後者は位置を 0 にします。メモリの残っていないプロセスの `map_files` で範囲の
+- **master と違う Linux 7.0 の `/proc`**：`oom_score_adj` と `/proc/sys` のファイル、
+  メッセージキューでは、負の位置からの `SEEK_DATA` と `SEEK_HOLE` は `ENXIO` です（7a5783cfac71）。
+  7.0 では、前者は `EINVAL` で、後者は位置を 0 にします。メモリの残っていないプロセスの `map_files` で範囲の
   名前を引くと `ESRCH` です（6650527444da）。7.0 では `ENOENT` です。`kernel.sem` に正しくない
   値を書くと、4 つのどれも設定しません（242bac52294e）。7.0 ではその前の値を設定します。
   符号なしの `int` の sysctl（`fs.nr_open`、`fs.pipe-max-size`、`fib_multipath_hash_seed`、

@@ -270,6 +270,10 @@ kernel.
   host cannot tell, as WebAssembly's streams are, a stream is a pipe; when
   the guest is given a terminal (`tty`), every stream is a character device.
 
+- `lseek` looks up the descriptor (`EBADF`), then the whence (`EINVAL` for one
+  there is none of), and only then whether the file can be sought in
+  (`ESPIPE`). An eventfd, a timerfd and an epoll can, and stay at 0.
+
 - `getdents64` goes on from what it has returned, so unlinking those entries
   skips nothing. `lseek` to a `d_off` leads to the same entry while the
   directory is unchanged, and `dup` and `fork` share the place. `getdents`

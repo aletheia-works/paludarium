@@ -1032,6 +1032,8 @@ mod linux {
         link_mounts => ("link-mounts", "link-mounts", root),
         // Remounts with the mounts its own (CAP_SYS_ADMIN).
         links_into_kernel => ("links-into-kernel", "links-into-kernel", root),
+        // Of files that take CAP_SYS_ADMIN too, such as a BPF map.
+        lseek_whence => ("lseek-whence", "lseek-whence", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         mapped_source => ("mapped-source", "mapped-source", root),
         // Makes a network namespace (CAP_SYS_ADMIN).

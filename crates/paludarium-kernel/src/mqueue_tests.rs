@@ -1907,3 +1907,32 @@ fn dev_mqueue_s_root_and_a_queue_reopened_by_its_link() {
         ],
     );
 }
+/// All of a queue's file is data, up to its size. The offsets below 0 are not
+/// compared with the CI's native kernel, as Linux 7.0 has another answer
+/// (`docs/guide/limitations.md`).
+#[test]
+fn a_queue_is_data_up_to_its_size() {
+    let mut e = Env::new();
+    let fd = e.open_with(b"sought", O_CREAT | O_RDWR, 0o600, 10, 8192);
+    assert!(fd >= 0, "{fd}");
+    for (offset, whence, found) in [
+        (0, 3, 0),
+        (79, 3, 79),
+        (80, 3, -6),
+        (-1, 3, -6),
+        (0, 4, 80),
+        (79, 4, 80),
+        (80, 4, -6),
+        (-1, 4, -6),
+    ] {
+        assert_eq!(e.call(LSEEK, [fd as u64, 5, 0, 0, 0, 0]), 5);
+        let got = e.call(LSEEK, [fd as u64, offset as u64, whence, 0, 0, 0]);
+        assert_eq!(got, found, "{offset} by {whence}");
+        let at = if found < 0 { 5 } else { found };
+        assert_eq!(
+            e.call(LSEEK, [fd as u64, 0, 1, 0, 0, 0]),
+            at,
+            "{offset} by {whence}"
+        );
+    }
+}

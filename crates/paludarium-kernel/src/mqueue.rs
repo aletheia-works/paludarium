@@ -656,12 +656,22 @@ impl FileHandle for QueueFile {
             Err(Errno::EBADF)
         }
     }
-    /// `default_llseek`, whose end is the file's size.
+    /// The end is the file's size, up to which all is data (`ENXIO` for an
+    /// offset that is not before it).
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
+        const ENXIO: Errno = Errno(6);
+        let size = self.queue.size.load(Ordering::SeqCst);
         let base = match whence {
             0 => 0,
             1 => self.position.load(Ordering::SeqCst) as i64,
-            2 => self.queue.size.load(Ordering::SeqCst) as i64,
+            2 => size as i64,
+            3 | 4 => {
+                let offset = u64::try_from(offset).ok().filter(|at| *at < size);
+                let found = offset.ok_or(ENXIO)?;
+                let found = if whence == 3 { found } else { size };
+                self.position.store(found, Ordering::SeqCst);
+                return Ok(found);
+            }
             _ => return Err(Errno::EINVAL),
         };
         let position = base.checked_add(offset).ok_or(Errno::EINVAL)?;

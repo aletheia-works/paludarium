@@ -6067,6 +6067,22 @@ fn area(file: &Arc<dyn FileHandle>, count: u64, offset: u64) -> Result<(), Errno
     }
     Ok(())
 }
+/// The answer of `lseek` for a file whose own [`FileHandle::seek`] tells
+/// something else: whether reads and writes at an offset work on it. An
+/// eventfd, a timerfd and an epoll have no such offset, but stay at 0 wherever
+/// they are sought to; a BPF map or program cannot be sought in.
+fn seeks_nowhere(file: &dyn std::any::Any) -> Option<Result<u64, Errno>> {
+    if file.is::<crate::events::EventCounter>()
+        || file.is::<crate::timerfd::TimerFile>()
+        || file.is::<crate::epoll::EpollInstance>()
+    {
+        Some(Ok(0))
+    } else if file.is::<crate::bpf::MapFile>() || file.is::<crate::bpf_prog::ProgFile>() {
+        Some(Err(Errno::ESPIPE))
+    } else {
+        None
+    }
+}
 /// The file a positioned read or write uses, checked in the order of Linux's
 /// `ksys_pread64` and `ksys_pwrite64` since its 697f252a941c: the descriptor
 /// (EBADF), a position past `i64::MAX`, a negative one, for a file other than
@@ -10561,8 +10577,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         8 => {
             let file = c.files.descriptor(a[0])?.file;
             let (offset, whence) = (a[1] as i64, a[2] as u32);
+            // Whatever the file is, even one that cannot be sought in.
+            const SEEK_HOLE: u32 = 4;
+            if whence > SEEK_HOLE {
+                return Err(Errno::EINVAL);
+            }
             file.as_any()
-                .and_then(|any| crate::seq::lseek(any, offset, whence))
+                .and_then(|any| {
+                    seeks_nowhere(any).or_else(|| crate::seq::lseek(any, offset, whence))
+                })
                 .unwrap_or_else(|| file.seek(offset, whence))
         }
         32 => {

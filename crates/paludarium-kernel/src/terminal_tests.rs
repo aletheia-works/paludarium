@@ -221,6 +221,47 @@ fn a_regular_file_behind_a_standard_stream_has_a_position() {
     assert_eq!(f.ret(8, &[0, 0, 1]), espipe);
     assert_eq!(f.ret(18, &[1, DATA, 1, 0]), espipe);
 }
+/// `lseek` looks up the descriptor, then the whence, and only then whether
+/// the file can be sought in.
+#[test]
+fn a_whence_there_is_none_of_is_refused_for_every_file() {
+    let mut f = fixture();
+    f.host.make_regular(StreamId::Stdout);
+    f.mem.write(GuestAddr(DATA), b"/dev/null\0").unwrap();
+    let null = f.ret(2, &[DATA, 2]);
+    let made = [
+        ("a pipe", 0, errno(Errno::ESPIPE)),
+        ("a file", 1, 0),
+        ("the guest's null", null, 0),
+        ("eventfd", f.ret(290, &[0, 0]), 0),
+        ("epoll", f.ret(291, &[0]), 0),
+        ("timerfd", f.ret(283, &[1, 0]), 0),
+        ("inotify", f.ret(294, &[0]), 0),
+        ("closed", 700, errno(Errno::EBADF)),
+    ];
+    for (name, fd, by_current) in made {
+        let refused = if name == "closed" {
+            Errno::EBADF
+        } else {
+            Errno::EINVAL
+        };
+        assert_eq!(f.ret(8, &[fd, 0, 1]), by_current, "{name}");
+        // Only the lower half of the register counts.
+        assert_eq!(f.ret(8, &[fd, 0, 1 << 32 | 1]), by_current, "{name}");
+        for whence in [5, 6, 255, 0xffff_ffff, 1 << 32 | 5] {
+            assert_eq!(
+                f.ret(8, &[fd, 0, whence]),
+                errno(refused),
+                "{name} by {whence}"
+            );
+        }
+        // An eventfd and its like have no offset to read at all the same.
+        if ["eventfd", "epoll", "timerfd", "inotify"].contains(&name) {
+            assert_eq!(f.ret(8, &[fd, 7, 0]), 0, "{name}");
+            assert_eq!(f.ret(17, &[fd, DATA, 8, 0]), errno(Errno::ESPIPE), "{name}");
+        }
+    }
+}
 /// Only a regular file behind a standard stream has a position lock, as
 /// Linux gives `FMODE_ATOMIC_POS` to regular files and directories alone.
 #[test]

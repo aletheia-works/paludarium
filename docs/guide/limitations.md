@@ -198,7 +198,7 @@ still follow 7.0 and are moving to master
   `FAN_NOPIDFD`, or `-ESRCH` with `FAN_REPORT_FD_ERROR`).
 - **Linux 7.0's `/proc` where master differs**: `SEEK_DATA` and `SEEK_HOLE`
   from a negative offset are `ENXIO` in `oom_score_adj` and the files of
-  `/proc/sys` (7a5783cfac71), where 7.0 gives `EINVAL` for the first and
+  `/proc/sys`, and in a message queue (7a5783cfac71), where 7.0 gives `EINVAL` for the first and
   moves to 0 for the second; a range looked up in the `map_files` of a
   process with no memory left is `ESRCH` (6650527444da), where 7.0 gives
   `ENOENT`; a bad value written to `kernel.sem` sets none of its four

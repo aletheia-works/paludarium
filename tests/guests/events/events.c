@@ -278,7 +278,7 @@ static I run(I *o) {
    if(n==1){sc(53,1,2|NB,0,(U)q,0,0);a=q[0];}
    if(n>1){S(293,q,NB,0);struct{int fd;short events,revents;}w={q[1],4,0};closefd(q[0]);
     if(n==2){S(7,&w,1,0);o[2]=(U)w.revents;}
-    else{ctl(e,1,q[1],1|ET,1);wait(e,got,1,0);o[3]=got[0].events;}
+    else{ctl(e,1,q[1],1|ET,1);o[3]=wait(e,got,1,0)==1?(I)got[0].events:-1;}
     continue;}
   }
   ctl(e,1,a,mask|ET,1);ctl(e,1,c,1|ET,2);came=wait(e,got,2,0);

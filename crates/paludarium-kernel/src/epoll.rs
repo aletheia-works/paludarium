@@ -222,7 +222,8 @@ impl State {
     ///   to find something lists it: a wake-up for what the interest waits
     ///   for, at that time, or the poll, once it is done.
     /// - `EPOLL_CTL_MOD` polls it too, and leaves one that is on the list, or
-    ///   that woke for what it waited for, where that put it.
+    ///   that woke for what it waited for, where that put it, whether it woke
+    ///   before the call or during it.
     /// - A wake-up with no key is one for whatever the interest waits for
     ///   ([`paludarium_host::WakeWatchers::woke_all`]), and so is an error or
     ///   a hang-up.
@@ -432,12 +433,6 @@ impl EpollInstance {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.forget_closed();
         let key = (fd, identity);
-        // `ep_modify` leaves one on the list where it is, and one that woke
-        // is on Linux's list already, before a wait puts it on ours.
-        let kept = state.interests.get(&key).and_then(|i| {
-            let woke = || i.enabled.then(|| i.first_wake()).flatten();
-            i.listed.or_else(woke)
-        });
         match op {
             1 if state.interests.contains_key(&key) => return Err(Errno::EEXIST),
             2 => {
@@ -456,6 +451,15 @@ impl EpollInstance {
                 });
                 let wakes = file.watch_wakes(&first).then_some(first);
                 let told = told && wakes.is_some();
+                // `ep_modify` leaves one on the list where it is, and one
+                // that woke is on Linux's list already, before a wait puts
+                // it on ours. Read once the file is watched anew: a wake-up
+                // before that is here, and one after it is the new
+                // interest's too.
+                let kept = state.interests.get(&key).and_then(|i| {
+                    let woke = || i.enabled.then(|| i.first_wake()).flatten();
+                    i.listed.or_else(woke)
+                });
                 let (mask, input, output) = poll_file(&*file)?;
                 if events & OUT != 0 && mask & OUT == 0 {
                     crate::sockets::polled_full(&file);
@@ -1105,6 +1109,8 @@ mod events_tests {
         during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// What it finds only as it is looked at that it woke for before.
         late: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// What to do right before the next waiter watches it.
+        asked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// What to do once the next waiter watches it.
         watched: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// It does not say that it tells of every change.
@@ -1162,6 +1168,10 @@ mod events_tests {
             }
         }
         fn tells_every_change(&self) -> bool {
+            let asked = self.asked.lock().unwrap().take();
+            if let Some(asked) = asked {
+                asked();
+            }
             !self.untold
         }
         fn keyed_wakeups(&self) -> bool {
@@ -1368,6 +1378,163 @@ mod events_tests {
                 assert_eq!(listed, order, "{name}: {steps}, untold {untold}");
             }
         }
+    }
+    /// What `epoll_ctl` does to the file `a` in
+    /// [`each_step_of_epoll_ctl_lists_a_file_as_linux_does`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Call {
+        Add,
+        Change,
+        /// Arms a one-shot that fired.
+        Arm,
+        TakeOut,
+        TakeOutAndAdd,
+    }
+    /// The places in an `epoll_ctl` where something else can come: before
+    /// the call, as it first looks at the file, right before and right after
+    /// it watches the file, as it polls the file, and after the call.
+    const PLACES: usize = 6;
+    /// What happens at each of them: `a` is written or read empty, or `b` is
+    /// written.
+    type Happens = [Vec<char>; PLACES];
+    /// The order Linux's ready list gives `a` and `b` in: a file goes to the
+    /// end as it wakes, if it is watched, or as `epoll_ctl` has polled it
+    /// and found it ready, and stays where it is once it is there.
+    fn linux_lists(call: Call, happens: &Happens) -> String {
+        let (mut list, mut ready) = (String::new(), false);
+        let mut watched = !matches!(call, Call::Add | Call::Arm);
+        let put = |list: &mut String, file| {
+            if !list.contains(file) {
+                list.push(file);
+            }
+        };
+        for (place, acts) in happens.iter().enumerate() {
+            if place == 1 && matches!(call, Call::TakeOut | Call::TakeOutAndAdd) {
+                list.retain(|file| file != 'a');
+                watched = false;
+            }
+            watched |= place == 3 && call != Call::TakeOut;
+            let polled = place == 4 && ready && call != Call::TakeOut;
+            for &act in acts {
+                match act {
+                    'b' => put(&mut list, 'b'),
+                    _ => {
+                        ready = act == 'w';
+                        if ready && watched {
+                            put(&mut list, 'a');
+                        }
+                    }
+                }
+            }
+            if polled {
+                put(&mut list, 'a');
+            }
+        }
+        list.retain(|file| file == 'b' || ready);
+        list
+    }
+    fn epoll_lists(call: Call, happens: &Happens, untold: bool) -> String {
+        let (e, _) = setup();
+        let [a, b] = [(); 2].map(|()| {
+            Arc::new(Told {
+                untold,
+                ..Told::default()
+            })
+        });
+        let control = |op, events| e.control(op, 0, Arc::clone(&a) as _, events | ET, 0);
+        e.control(1, 1, Arc::clone(&b) as _, IN | ET, 1).unwrap();
+        let once = if call == Call::Arm { ONESHOT } else { 0 };
+        if call != Call::Add {
+            control(1, IN | once).unwrap();
+        }
+        if call == Call::Arm {
+            a.wake(IN);
+            assert_eq!(e.collect(2), vec![(IN, 0)]);
+            a.drain();
+        }
+        let at = |place: usize| {
+            let (a, b, acts) = (Arc::clone(&a), Arc::clone(&b), happens[place].clone());
+            move || {
+                for act in acts {
+                    match act {
+                        'w' => a.wake(IN),
+                        'd' => a.drain(),
+                        _ => b.wake(IN),
+                    }
+                }
+            }
+        };
+        at(0)();
+        if matches!(call, Call::TakeOut | Call::TakeOutAndAdd) {
+            control(2, 0).unwrap();
+        }
+        if call == Call::TakeOut {
+            (1..PLACES - 1).for_each(|place| at(place)());
+        } else {
+            *a.during.lock().unwrap() = Some(Box::new(at(1)));
+            *a.asked.lock().unwrap() = Some(Box::new(at(2)));
+            let (watched, polled, file) = (at(3), at(4), Arc::clone(&a));
+            *a.watched.lock().unwrap() = Some(Box::new(move || {
+                watched();
+                *file.during.lock().unwrap() = Some(Box::new(polled));
+            }));
+            let op = if matches!(call, Call::Change | Call::Arm) {
+                3
+            } else {
+                1
+            };
+            control(op, IN | once).unwrap();
+            assert!(a.during.lock().unwrap().is_none());
+        }
+        at(PLACES - 1)();
+        let name = |&(_, n): &(u32, u64)| if n == 0 { 'a' } else { 'b' };
+        e.collect(2).iter().map(name).collect()
+    }
+    /// A file that wakes, and may be read empty and woken again, at any place
+    /// around the steps of `epoll_ctl`, is listed where Linux lists it
+    /// beside one that wakes at any of them.
+    #[test]
+    fn each_step_of_epoll_ctl_lists_a_file_as_linux_does() {
+        let mut orders = 0;
+        // The places `a` is written, read empty and written again, of which
+        // the last ones may be missing, and the turn `b` has among them.
+        for places in 0..(PLACES + 1).pow(3) {
+            let turns = [0, 1, 2].map(|n| places / (PLACES + 1).pow(n) % (PLACES + 1));
+            if !turns.is_sorted() {
+                continue;
+            }
+            for (b, first) in (0..PLACES).flat_map(|b| (0..=3).map(move |first| (b, first))) {
+                let mut happens = Happens::default();
+                for (n, (&place, act)) in turns.iter().zip(['w', 'd', 'w']).enumerate() {
+                    if n == first {
+                        happens[b].push('b');
+                    }
+                    if let Some(acts) = happens.get_mut(place) {
+                        acts.push(act);
+                    }
+                }
+                if first == 3 {
+                    happens[b].push('b');
+                }
+                for call in [
+                    Call::Add,
+                    Call::Change,
+                    Call::Arm,
+                    Call::TakeOut,
+                    Call::TakeOutAndAdd,
+                ] {
+                    for untold in [false, true] {
+                        assert_eq!(
+                            epoll_lists(call, &happens, untold),
+                            linux_lists(call, &happens),
+                            "{call:?}, {happens:?}, untold {untold}"
+                        );
+                        orders += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(orders, 84 * 24 * 10);
     }
     /// A file that wakes as `epoll_ctl` polls it, too late for what the poll
     /// found, is on the list.

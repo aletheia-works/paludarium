@@ -44831,7 +44831,8 @@ static int slashes_call(const char *name, int call) {
     printf(" %d", got < 0 ? errno : 0);
     int made = !lstat("none", &st) || !lstat("dir/x", &st);
     if (made) printf("*");
-    return made || got >= 0;
+    /* An open that made nothing, and a stat, change nothing. */
+    return made || !lstat("closed/file", &st) || (got >= 0 && call > 8 && call < 21);
 }
 /* The `count` calls of `calls`, or the first ones, each among the names as they
    were made. They are made anew only after a call that may have changed them:
@@ -44919,6 +44920,22 @@ static void slash_made_links(void) {
     if (chdir("/")) return (void)cut_short(__LINE__);
     rmdir(place);
 }
+/* The slash-names case, as root: names that end in slashes, in three file
+   systems and of the kernel's files. */
+static int slash_names(void) {
+    static char places[][40] = {"/tmp/slash-names-XXXXXX", "/dev/shm/slash-names-XXXXXX", "/tmp/slash-tmpfs-XXXXXX"};
+    static const char *const labels[] = {"tmp", "shm", "tmpfs"};
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return cut_short(__LINE__);
+    for (int i = 0; i < 3; i++) {
+        if (!mkdtemp(places[i])) return cut_short(__LINE__);
+        if (i == 2 && mount("tmpfs", places[i], "tmpfs", 0, NULL)) return cut_short(__LINE__);
+        slashes_rows(labels[i], places[i]);
+        if (i == 2) umount2(places[i], 0);
+        if (rmdir(places[i])) return cut_short(__LINE__);
+    }
+    slash_made_links();
+    return 0;
+}
 static void walk_tables(const char *mounted) {
     static char places[][40] = {"/tmp/walk-table-XXXXXX", "/dev/shm/walk-table-XXXXXX", "/tmp/walk-tmpfs-XXXXXX"};
     static const char *const labels[] = {"tmp", "shm", "tmpfs"};
@@ -44927,11 +44944,9 @@ static void walk_tables(const char *mounted) {
         if (i == 2) printf("table tmpfs=%d\n", procm_result(mount("tmpfs", places[i], "tmpfs", 0, NULL)));
         walk_table(labels[i], places[i], 0, 0);
         slash_links(labels[i], places[i]);
-        slashes_rows(labels[i], places[i]);
         if (i == 2) umount2(places[i], 0);
         if (rmdir(places[i])) cut_short(__LINE__);
     }
-    slash_made_links();
     walk_table("proc", "/proc", 1, 0);
     walk_table("mounted proc", mounted, 1, 1);
 }
@@ -63451,6 +63466,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-net-modes")) return whole(proc_net_modes_case);
     if (!strcmp(mode, "proc-modes-reached")) return pmode_put_back(proc_modes_reached_case);
     if (!strcmp(mode, "proc-mount")) return whole(proc_mount_case);
+    if (!strcmp(mode, "slash-names")) return whole(slash_names);
     if (!strcmp(mode, "proc-remount")) return proc_remount_case();
     if (!strcmp(mode, "proc-copy")) return proc_copy_case();
     if (!strcmp(mode, "proc-cover")) return proc_cover_case();

@@ -1147,7 +1147,7 @@ fn the_init_of_a_nested_pid_namespace_keeps_a_traced_threads_signals_for_its_tra
     group.set_process_inbox(Arc::clone(&inbox));
     group.register(1, Arc::clone(&inbox));
     let mut state = ThreadState::default();
-    state.seat.take(inbox.tif(), 0);
+    state.take_seat(inbox.tif(), 0);
     inbox.drain(&mut state);
     // Untraced, SIGUSR1 from inside the namespace goes as it is sent.
     assert!(group.drops_as_init(10, false, 1, 0));
@@ -1217,7 +1217,7 @@ fn a_signal_moved_before_its_thread_looks_still_wakes_it() {
         group.register(3, Arc::clone(&following));
         let [mut leader, mut other] = [&leading, &following].map(|inbox| {
             let mut state = ThreadState::default();
-            state.seat.take(inbox.tif(), 0);
+            state.take_seat(inbox.tif(), 0);
             group.drain_process(&mut state);
             inbox.drain(&mut state);
             state
@@ -1683,7 +1683,7 @@ fn sleepers(tids: &[u32]) -> (Arc<ThreadGroup>, Vec<(Arc<SignalInbox>, ThreadSta
             group.register(tid, Arc::clone(&inbox));
             inbox.blocked_flag().store(true, Ordering::SeqCst);
             let mut state = ThreadState::default();
-            state.seat.take(inbox.tif(), 0);
+            state.take_seat(inbox.tif(), 0);
             group.drain_process(&mut state);
             (inbox, state)
         })
@@ -1696,7 +1696,7 @@ fn takers(group: &ThreadGroup, threads: &mut [(Arc<SignalInbox>, ThreadState)]) 
         .filter(|&at| {
             let state = &mut threads[at].1;
             group.drain_process(state);
-            !std::mem::take(&mut state.pending).is_empty()
+            !state.pending.change(std::mem::take).is_empty()
         })
         .collect()
 }
@@ -1802,21 +1802,55 @@ fn a_second_stop_signal_is_not_queued_until_sigcont_takes_the_first() {
         }
     }
 }
-/// `ShdPnd` has a signal of the process's as it waits, and once a thread took
-/// it in, before that thread publishes anything.
+/// `ShdPnd` and `SigPnd` have a signal as it waits and once a thread took it
+/// in, though that thread looks no more, and not once it is delivered,
+/// discarded or another thread's.
 #[test]
-fn a_process_signal_a_thread_takes_in_is_always_seen_pending() {
+fn the_pending_sets_follow_each_signal_to_its_end() {
     let (group, mut threads) = sleepers(&[1, 2]);
+    let take = |state: &mut ThreadState| signals::take_pending(state, 0).number;
+    // One for the process, delivered.
     group.send_process_from(10, 9, 0).unwrap();
     assert_eq!(group.shared_pending(), signals::bit(10));
-    let (inbox, state) = &mut threads[0];
-    group.drain_process(state);
-    assert_eq!(state.pending.len(), 1);
+    group.drain_process(&mut threads[0].1);
     assert!(group.process_pending_signals().is_empty());
     assert_eq!(group.shared_pending(), signals::bit(10));
     assert_eq!(group.own_pending(1), 0);
-    // Published, it is no longer told here.
-    inbox.tif().hands_published();
+    assert_eq!(take(&mut threads[0].1), 10);
+    assert_eq!(group.shared_pending(), 0);
+    // A real-time one for a thread.
+    let (inbox, state) = &mut threads[0];
+    inbox.send_thread(34, 0).unwrap();
+    assert_eq!(group.own_pending(1), signals::bit(34));
+    inbox.drain(state);
+    assert_eq!(group.own_pending(1), signals::bit(34));
+    assert_eq!(group.shared_pending() | group.own_pending(2), 0);
+    assert_eq!(take(state), 34);
+    assert_eq!(group.own_pending(1), 0);
+    // One ignored waits for a tracer to see it.
+    inbox.tif().set_traced(true);
+    inbox.send_thread(28, 0).unwrap();
+    inbox.drain(state);
+    assert_eq!(group.own_pending(1), signals::bit(28));
+    inbox.tif().set_traced(false);
+    assert_eq!(group.own_pending(1), 0);
+    assert_eq!(take(state), 28);
+    // One a sleeping thread blocks goes as another ignores it.
+    state.signal_mask = signals::bit(10);
+    group.settle_mask(state);
+    inbox.send_thread(10, 0).unwrap();
+    inbox.drain(state);
+    assert_eq!(group.own_pending(1), signals::bit(10));
+    group.discard_pending(10, &mut threads[1].1);
+    assert_eq!(group.own_pending(1), 0);
+    // One the thread that took it in blocks then is another's to take.
+    group.send_process_from(12, 9, 0).unwrap();
+    group.drain_process(&mut threads[0].1);
+    threads[0].1.signal_mask |= signals::bit(12);
+    group.settle_mask(&mut threads[0].1);
+    assert_eq!(group.shared_pending(), signals::bit(12));
+    group.take_process(&mut threads[1].1);
+    assert_eq!(take(&mut threads[1].1), 12);
     assert_eq!(group.shared_pending(), 0);
     // One ignored waits as the thread it names blocks it, until another
     // takes it in to drop it.
@@ -1829,7 +1863,7 @@ fn a_process_signal_a_thread_takes_in_is_always_seen_pending() {
         .send_process_signal_to(signals::PendingSignal::user(28, 0), named)
         .unwrap();
     assert_eq!(group.shared_pending(), signals::bit(28));
-    group.drain_process(&mut threads[0].1);
+    group.take_process(&mut threads[0].1);
     assert!(group.process_pending_signals().is_empty());
     assert_eq!(group.shared_pending(), 0);
 }
@@ -1914,7 +1948,7 @@ fn two_threads() -> (
         let inbox = Arc::new(SignalInbox::default());
         group.register(tid, Arc::clone(&inbox));
         let mut state = ThreadState::default();
-        state.seat.take(inbox.tif(), 0);
+        state.take_seat(inbox.tif(), 0);
         crate::account_cpu(&host, &group, &mut state, tid);
         // Neither has a look to take from its start.
         inbox.tif().take_look();
@@ -2473,7 +2507,7 @@ fn a_handed_over_timer_signal_taken_back_is_kept() {
     let back = discards.take_back(1, 1 << 9);
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].timer.map(|t| t.id), Some(0));
-    one.pending.extend(back);
+    one.pending.change(|list| list.extend(back));
     assert_eq!(discards.apply_by(&mut one, 1), 0);
     assert_eq!(one.pending.len(), 1);
     let left = discards.take_handed();

@@ -51,9 +51,9 @@ pub(crate) struct Tif {
     /// The generation each of `own` was sent in: a discard since then took
     /// it away, though the thread may still have it ([`Self::holds`]).
     born: [AtomicU64; 31],
-    /// The process's signals it took in and has not published yet, for
-    /// `/proc` ([`crate::ThreadGroup::shared_pending`]).
-    handed: AtomicU64,
+    /// The signals it took in and has not delivered yet, its own and the
+    /// process's.
+    pub(crate) hands: crate::sigpending::Hands,
     /// Its process is the init of a nested PID namespace, as its
     /// [`Targets`] say.
     unkillable: AtomicBool,
@@ -128,18 +128,6 @@ impl Tif {
         discards: Option<&signals::Discards>,
     ) -> bool {
         self.keeps(number, ignored) && !self.may_hold(number, discards)
-    }
-    /// It takes in the process's signal `number`, under the lock of those
-    /// that wait for the process.
-    pub(crate) fn hand(&self, number: i32) {
-        self.handed.fetch_or(signals::bit(number), Ordering::SeqCst);
-    }
-    /// What it was handed is published.
-    pub(crate) fn hands_published(&self) {
-        self.handed.store(0, Ordering::SeqCst);
-    }
-    pub(crate) fn handed(&self) -> u64 {
-        self.handed.load(Ordering::SeqCst)
     }
     /// The part of [`Self::queues`] that `sig_ignored` decides.
     pub(crate) fn keeps(&self, number: i32, ignored: bool) -> bool {
@@ -530,12 +518,15 @@ impl Seat {
             Self::Copy => false,
         }
     }
-    /// The state is `tif`'s thread's, which blocks `mask`.
-    pub(crate) fn take(&mut self, tif: &Arc<Tif>, mask: u64) {
-        if self.tif().is_none_or(|own| !Arc::ptr_eq(own, tif)) {
+    /// The state is `tif`'s thread's, which blocks `mask`; whether it was not
+    /// before ([`crate::ThreadState::take_seat`]).
+    pub(crate) fn take(&mut self, tif: &Arc<Tif>, mask: u64) -> bool {
+        let new = self.tif().is_none_or(|own| !Arc::ptr_eq(own, tif));
+        if new {
             tif.set_blocked(mask);
             *self = Self::Thread(Arc::clone(tif));
         }
+        new
     }
 }
 impl Clone for Seat {

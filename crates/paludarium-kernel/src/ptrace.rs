@@ -1015,8 +1015,6 @@ impl Kernel {
         siginfo: Option<[u8; 48]>,
         restart: &mut Restart,
     ) -> Resumed {
-        // The signal it stops with is taken off by now.
-        self.publish_pending(thread);
         let traces = &self.processes.traces;
         let shown = if restart.no_handler {
             restart.number.map(|number| {

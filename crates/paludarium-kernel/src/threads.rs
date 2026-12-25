@@ -392,10 +392,6 @@ pub(crate) const TICK_NSEC: u64 = 1_000_000;
 pub(crate) struct PublicThread {
     pub name: [u8; 16],
     pub blocked: u64,
-    /// The signals pending for it alone (Linux's `pending`).
-    pub pending: u64,
-    /// The process's signals it took in, which still wait to be delivered.
-    pub taken_in: u64,
     pub credentials: crate::credentials::Credentials,
     pub memory: Option<paludarium_mmu::MemoryView>,
     pub files: crate::files::FilesView,
@@ -479,6 +475,12 @@ impl Default for ThreadGroup {
             processes: std::sync::OnceLock::new(),
         }
     }
+}
+/// `signals` as a signal set.
+fn set_of(signals: &[signals::PendingSignal]) -> u64 {
+    signals
+        .iter()
+        .fold(0, |set, signal| set | signals::bit(signal.number))
 }
 impl ThreadGroup {
     /// Whether the process is the init of a nested PID namespace, which
@@ -1192,7 +1194,9 @@ impl ThreadGroup {
             } else {
                 Vec::new()
             };
-            crate::sigpending::replace_bare(&mut pending.pending, queued);
+            pending
+                .pending
+                .change(|list| crate::sigpending::replace_bare(list, queued));
             (directed, (timers.foreign_armed(task), fired))
         };
         self.timer_prepares(&prepares.into_inner());
@@ -1533,7 +1537,9 @@ impl ThreadGroup {
                 }
             }
             self.count_queued(&mut pending, before);
-            crate::sigpending::replace_bare(&mut pending.pending, before);
+            pending
+                .pending
+                .change(|list| crate::sigpending::replace_bare(list, before));
             (directed, queued)
         };
         if queued {
@@ -1636,9 +1642,10 @@ impl ThreadGroup {
             ..ThreadState::default()
         };
         let mut given = self.give_back(&mut held, !0);
-        for signal in &mut local.pending {
+        for signal in local.pending.iter_mut() {
             signal.share = Share::Unasked;
         }
+        local.pending.hide_process();
         let Some(tif) = local.seat.tif() else {
             return;
         };
@@ -1666,8 +1673,9 @@ impl ThreadGroup {
             .process_pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (mut back, kept): (Vec<_>, Vec<_>) = local.pending.drain(..).partition(given);
-        local.pending = kept;
+        let mut back: Vec<_> = local
+            .pending
+            .change(|list| list.extract_if(.., |s| given(s)).collect());
         let numbers = back.iter().fold(0, |set, s| set | signals::bit(s.number));
         // Another thread's took one in with its number alone, which its
         // sender could not see here.
@@ -1676,7 +1684,7 @@ impl ThreadGroup {
         // timer's with that timer's; those sent since were compared as they
         // came.
         let mut since = Vec::new();
-        for mut signal in pending.pending.drain(..) {
+        for mut signal in pending.pending.change(std::mem::take) {
             if bare && let Share::Held(_, beside) = &mut signal.share {
                 *beside = Beside::Maybe;
             }
@@ -1691,7 +1699,7 @@ impl ThreadGroup {
         let from = back.len();
         back.append(&mut since);
         crate::sigpending::replace_bare(&mut back, from);
-        pending.pending = back;
+        pending.pending = back.into();
         numbers
     }
     /// Tells the signals `local` blocks now (`__set_task_blocked`): those it
@@ -2245,7 +2253,9 @@ impl ThreadGroup {
                 (s.number, sent)
             })
             .collect();
-        crate::sigpending::replace_bare(&mut pending.pending, queued);
+        pending
+            .pending
+            .change(|list| crate::sigpending::replace_bare(list, queued));
         drop(pending);
         self.timer_prepares(&prepares.into_inner());
         for (number, sent) in fired {
@@ -2971,14 +2981,6 @@ impl ThreadGroup {
         let old = self.tasks().entry(tid).public.replace(thread);
         drop(old);
     }
-    /// The signals of [`PublicThread`] `tid` that changed alone.
-    pub(crate) fn publish_pending(&self, tid: u32, pending: u64, taken_in: u64) {
-        let mut tasks = self.tasks();
-        let public = tasks.by_tid.get_mut(&tid).and_then(|t| t.public.as_mut());
-        if let Some(thread) = public {
-            (thread.pending, thread.taken_in) = (pending, taken_in);
-        }
-    }
     /// Renames thread `tid` to `name`, as `/proc` shows it at once and the
     /// thread takes at its next system call or checkpoint ([`Self::take_rename`]).
     /// A thread that is gone is not renamed.
@@ -3451,12 +3453,6 @@ impl ThreadGroup {
                 pending.signal_actions = local.signal_actions.clone();
                 while let Some(index) = signals::next_pending(&pending, false) {
                     let s = pending.pending.remove(index);
-                    // One it ignores is gone as it takes it in.
-                    if signals::wakes(local, &s)
-                        && let Some(tif) = local.seat.tif()
-                    {
-                        tif.hand(s.number);
-                    }
                     signals::queue(local, s);
                 }
             }
@@ -3531,7 +3527,7 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .drain_process(&mut pending);
         self.publish_process(&pending);
-        pending.pending.clone()
+        pending.pending.to_vec()
     }
     /// The count of the signals the threads made pending, and the waits
     /// each wakes, shared with the processes that share the dispositions.
@@ -3568,6 +3564,15 @@ impl ThreadGroup {
     /// ([`Self::publish_process`]), which [`SignalInbox::others_arrivals`]
     /// counts.
     pub(crate) fn process_pending_set(&self) -> (u64, u64) {
+        let pending = self.waiting();
+        let published = self.process_published.load(Ordering::SeqCst);
+        (
+            set_of(&pending.pending),
+            pending.arrivals.wrapping_sub(published),
+        )
+    }
+    /// The signals waiting for the process, those just sent too, locked.
+    fn waiting(&self) -> std::sync::MutexGuard<'_, ThreadState> {
         let mut pending = self
             .process_pending
             .lock()
@@ -3577,33 +3582,30 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .drain_process(&mut pending);
         self.publish_process(&pending);
-        let set = pending
-            .pending
-            .iter()
-            .fold(0, |set, signal| set | 1 << (signal.number - 1));
-        (
-            set,
-            pending
-                .arrivals
-                .wrapping_sub(self.process_published.load(Ordering::SeqCst)),
-        )
+        pending
     }
     /// The signals pending for the whole process (Linux's `shared_pending`),
-    /// as `/proc` shows them: those that wait here and those a thread took
-    /// in, looked for in the order they go: here, in its hands
-    /// ([`crate::targets::Tif::hand`]) and published.
+    /// as a signal set: those that wait here, and those in the hands of its
+    /// threads, looked at under the lock they are taken in under.
     pub(crate) fn shared_pending(&self) -> u64 {
-        let waiting = self.process_pending_set().0;
-        self.threads().iter().fold(waiting, |set, &(tid, _)| {
-            let handed = self.member(tid).map_or(0, |inbox| inbox.tif().handed());
-            set | handed | self.public(tid).map_or(0, |thread| thread.taken_in)
-        })
+        let pending = self.waiting();
+        let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        let inboxes: Vec<_> = members.values().cloned().collect();
+        drop(members);
+        let hands: Vec<_> = inboxes.iter().map(|inbox| inbox.in_hands()).collect();
+        let waiting = set_of(&pending.pending);
+        drop(pending);
+        inboxes
+            .iter()
+            .zip(hands)
+            .fold(waiting, |set, (inbox, hands)| {
+                set | inbox.kept(&hands, signals::PendingTarget::Process)
+            })
     }
-    /// The signals pending for thread `tid` alone (Linux's `pending`), as
-    /// `/proc` shows them: those it took in and those still to be.
+    /// The signals pending for thread `tid` alone (Linux's `pending`), as a
+    /// signal set.
     pub(crate) fn own_pending(&self, tid: u32) -> u64 {
-        let waiting = self.member(tid).map_or(0, |inbox| inbox.directed_set());
-        waiting | self.public(tid).map_or(0, |thread| thread.pending)
+        self.member(tid).map_or(0, |inbox| inbox.own_pending())
     }
     /// Sets signal `n`'s action, which a thread changed in its own copy.
     /// An action made `SA_IMMUTABLE` since that thread last synced (another
@@ -5062,7 +5064,7 @@ mod exec_thread_tests {
             ..signals::PendingSignal::user(10, signals::SI_TIMER)
         });
         let waiting = || group.process_pending.lock().unwrap();
-        waiting().pending.extend(timers);
+        waiting().pending.change(|list| list.extend(timers));
         waiting().pending.push(signals::PendingSignal::user(12, 0));
         let mut local = ThreadState::default();
         local.pending.push(signals::PendingSignal::user(12, 0));
@@ -5073,7 +5075,7 @@ mod exec_thread_tests {
         // still that timer's only one.
         let first = waiting().pending[1].clone();
         waiting().pending[1].timer.as_mut().unwrap().overrun = 1;
-        local.pending = vec![first];
+        local.pending = vec![first].into();
         assert_eq!(group.give_back(&mut local, !0), signals::bit(10));
         let timers: Vec<_> = waiting()
             .pending

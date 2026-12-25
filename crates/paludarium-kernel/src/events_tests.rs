@@ -246,7 +246,7 @@ fn pwait_mask_restores_without_handler_for_masked_ignored_metadata() {
         // signal sent as `kill` sends it sees the wait's mask: SIG_IGN, which
         // that mask leaves unblocked, drops it as it is sent.
         f.kernel.group.register(f.thread.tid, Arc::clone(&inbox));
-        f.thread.state.seat.take(inbox.tif(), original);
+        f.thread.state.take_seat(inbox.tif(), original);
         let group = Arc::clone(&f.kernel.group);
         *f.host.action.lock().unwrap() = Some(Box::new(move || {
             if mode == 2 {

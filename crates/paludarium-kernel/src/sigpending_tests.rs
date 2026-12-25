@@ -180,7 +180,7 @@ fn a_timers_signal_for_a_thread_is_one_with_its_own_only() {
     inbox.drain(&mut state);
     assert_eq!(left(&state), [(-2, Some((1, 1))), (-2, Some((2, 0)))]);
     // A signal with its siginfo stays.
-    state.pending = vec![PendingSignal::thread(10, -6)];
+    state.pending = vec![PendingSignal::thread(10, -6)].into();
     inbox.send_timer(timer(1, 0, 1), true);
     inbox.drain(&mut state);
     assert_eq!(left(&state), [(-6, None), (-2, Some((1, 0)))]);

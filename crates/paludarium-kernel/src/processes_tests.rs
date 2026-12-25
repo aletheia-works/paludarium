@@ -13611,7 +13611,7 @@ mod proc_other {
         k.group.register(99, Arc::clone(&sibling));
         sibling.blocked_flag().store(true, SeqCst);
         let mut state = crate::ThreadState::default();
-        state.seat.take(sibling.tif(), 0);
+        state.take_seat(sibling.tif(), 0);
         k.group.drain_process(&mut state);
         assert!(!sibling.tif().looks());
         // As the write runs, two signals come.

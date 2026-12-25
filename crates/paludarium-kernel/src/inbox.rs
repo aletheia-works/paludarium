@@ -1,5 +1,5 @@
 //! Synchronized runtime-to-Kernel signal transport; it never holds an MMU lock.
-use crate::sigpending::{Account, joins};
+use crate::sigpending::{Account, Shown, joins};
 use crate::targets::{Sent, Targets, Tif};
 use crate::{ThreadState, signals};
 use paludarium_host::blocked::Flag;
@@ -516,32 +516,40 @@ impl SignalInbox {
         let discards = self.discards.lock().unwrap_or_else(PoisonError::into_inner);
         self.tif.holds(number, discards.as_deref())
     }
-    /// The signals for the thread alone that wait here until it takes them
-    /// in, as a signal set, but for those Linux drops as they are sent, and
-    /// the standard ones it took in, which a drain tells under the queue's
-    /// lock: so one it takes in is always in one or the other.
-    pub(crate) fn directed_set(&self) -> u64 {
+    /// The signals pending for the thread alone, as a signal set: those that
+    /// wait here until it takes them in, and those in its hands, looked at
+    /// under the queue's lock, which it takes them in under.
+    pub(crate) fn own_pending(&self) -> u64 {
         let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let waiting: Vec<_> = queue
-            .iter()
-            .filter(|s| s.target == signals::PendingTarget::Thread)
-            .map(|s| (s.number, s.synchronous, s.born))
-            .collect();
-        let taken = (1..32)
-            .filter(|&number| self.holds(number))
-            .fold(0, |set, number| set | signals::bit(number));
+        let mut signals: Vec<Shown> = queue.iter().map(Shown::from).collect();
+        signals.extend(self.in_hands());
         drop(queue);
-        waiting
-            .into_iter()
-            .filter(|&(number, synchronous, born)| {
-                let ignored = self.ignores(number, synchronous) == Some(true);
-                let discards = self.discards.lock().unwrap_or_else(PoisonError::into_inner);
-                self.tif.keeps(number, ignored)
-                    && !discards
-                        .as_deref()
-                        .is_some_and(|discards| discards.discarded_since(number, born))
-            })
-            .fold(taken, |set, (number, ..)| set | signals::bit(number))
+        self.kept(&signals, signals::PendingTarget::Thread)
+    }
+    /// The signals the thread took in and has not delivered yet.
+    pub(crate) fn in_hands(&self) -> Vec<Shown> {
+        let hands = self.tif.hands.lock();
+        hands.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+    /// Those of `signals` for `target` that Linux has pending, as a signal
+    /// set: it drops one the thread ignores and does not block, unless it is
+    /// traced, and one whose action a `sigaction` made ignore it since, which
+    /// both stay here until the thread looks.
+    pub(crate) fn kept(&self, signals: &[Shown], target: signals::PendingTarget) -> u64 {
+        let kept = |signal: &&Shown| {
+            let ignored = self.ignores(signal.number, signal.synchronous) == Some(true);
+            let discards = self.discards.lock().unwrap_or_else(PoisonError::into_inner);
+            (1..=64).contains(&signal.number)
+                && signal.target == target
+                && (signal.synchronous || self.tif.keeps(signal.number, ignored))
+                && !discards
+                    .as_deref()
+                    .is_some_and(|discards| discards.discarded_since(signal.number, signal.born))
+        };
+        signals
+            .iter()
+            .filter(kept)
+            .fold(0, |set, signal| set | signals::bit(signal.number))
     }
     /// Counts signal `number`, sent for this inbox's thread, as an arrival
     /// for every thread of the group if Linux would queue it; whether it did.
@@ -883,7 +891,7 @@ mod signals_time_tests {
             inbox.follow_actions(Arc::clone(&actions));
         }
         let mut state = ThreadState::default();
-        state.seat.take(two.tif(), 0);
+        state.take_seat(two.tif(), 0);
         two.send_thread(10, 0).unwrap();
         two.drain(&mut state);
         assert_eq!(one.others_arrivals(), 1);
@@ -911,7 +919,7 @@ mod signals_time_tests {
             inbox.follow_actions(Arc::clone(&actions));
         }
         let mut state = ThreadState::default();
-        state.seat.take(two.tif(), 0);
+        state.take_seat(two.tif(), 0);
         two.send_thread(10, 0).unwrap();
         two.drain(&mut state);
         assert_eq!(one.others_arrivals(), 1);
@@ -950,7 +958,7 @@ mod signals_time_tests {
             signal_mask: !0,
             ..ThreadState::default()
         };
-        state.seat.take(inbox.tif(), !0);
+        state.take_seat(inbox.tif(), !0);
         let send = |number| {
             let signal = signals::PendingSignal::thread(number, 0);
             inbox.send_queued(signal, Sent::Leader, &inbox)
@@ -987,7 +995,7 @@ mod signals_time_tests {
         }
         targets.set_unkillable();
         let mut state = ThreadState::default();
-        state.seat.take(two.tif(), 0);
+        state.take_seat(two.tif(), 0);
         two.drain(&mut state);
         two.send_thread(10, 0).unwrap();
         assert_eq!(one.others_arrivals(), 0);

@@ -544,7 +544,9 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     // timer's is one with no signal but its own.
     let joined = match &signal.timer {
         Some(timer) => crate::sigpending::joins_own(&mut process.pending, timer),
-        None => crate::sigpending::joins(&mut process.pending, &signal),
+        None => process
+            .pending
+            .change(|list| crate::sigpending::joins(list, &signal)),
     };
     if joined {
         return;
@@ -563,8 +565,10 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
         process.arrivals = process.arrivals.wrapping_add(1);
     }
     let from = process.pending.len();
-    process.pending.push(signal);
-    crate::sigpending::replace_bare(&mut process.pending, from);
+    process.pending.change(|list| {
+        list.push(signal);
+        crate::sigpending::replace_bare(list, from);
+    });
 }
 /// Sends `process`'s own thread, whose inbox is `inbox`, SIGPIPE, as
 /// `send_sig` to `current` does: none beside one sent it during the call,
@@ -576,23 +580,6 @@ pub(crate) fn broken_pipe(process: &mut ThreadState, inbox: &crate::SignalInbox)
 /// file it would take past `RLIMIT_FSIZE`, as [`broken_pipe`] sends SIGPIPE.
 pub(crate) fn file_too_large(process: &mut ThreadState, inbox: &crate::SignalInbox) {
     inbox.send_own(process, PendingSignal::thread(25, 0));
-}
-/// The signals pending for `process`'s thread alone and the process's it took
-/// in, as signal sets, but for those Linux would have dropped as ignored,
-/// which wait here until delivery drops them ([`own_set`]).
-pub(crate) fn pending_sets(process: &ThreadState) -> (u64, u64) {
-    let mut sets = (0, 0);
-    for signal in process
-        .pending
-        .iter()
-        .filter(|s| (1..=64).contains(&s.number) && wakes(process, s))
-    {
-        match signal.target {
-            PendingTarget::Thread => sets.0 |= bit(signal.number),
-            PendingTarget::Process => sets.1 |= bit(signal.number),
-        }
-    }
-    sets
 }
 /// The standard signals pending for `process`'s thread alone, each with
 /// the generation it was sent in, as

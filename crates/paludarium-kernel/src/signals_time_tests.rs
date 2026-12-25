@@ -929,7 +929,7 @@ fn a_wait_passes_over_an_ignored_signal_only_as_linux_would_have_dropped_it() {
     state.wait_own_mask = None;
     let inbox = crate::inbox::SignalInbox::default();
     inbox.tif().set_traced(true);
-    state.seat.take(inbox.tif(), state.signal_mask);
+    state.take_seat(inbox.tif(), state.signal_mask);
     assert_eq!(signals::next_pending(&state, true), Some(0));
 }
 

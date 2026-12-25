@@ -57,6 +57,14 @@ static int wait_for(int pid, const char *what) {
 }
 
 /* The signals of one thread that blocks every one of them. */
+/* Waits until blocked signal `number` is pending. */
+static void arrived(int number) {
+    sigset_t set;
+    do {
+        usleep(200);
+        sigpending(&set);
+    } while (!sigismember(&set, number));
+}
 static void sent(void) {
     block(0);
     mine("none");
@@ -112,7 +120,7 @@ static void sent(void) {
 
     struct itimerval soon = {{0, 0}, {0, 1000}};
     setitimer(ITIMER_REAL, &soon, NULL);
-    usleep(20000);
+    arrived(SIGALRM);
     mine("an interval timer");
     clear();
     struct itimerspec at = {{0, 0}, {0, 1000000}};
@@ -120,7 +128,7 @@ static void sent(void) {
     timer_t timer;
     timer_create(CLOCK_MONOTONIC, &event, &timer);
     timer_settime(timer, 0, &at, NULL);
-    usleep(20000);
+    arrived(SIGUSR1);
     mine("a timer");
     timer_delete(timer);
     mine("the timer deleted");
@@ -129,7 +137,7 @@ static void sent(void) {
     event.sigev_notify_thread_id = gettid();
     timer_create(CLOCK_MONOTONIC, &event, &timer);
     timer_settime(timer, 0, &at, NULL);
-    usleep(20000);
+    arrived(SIGUSR1);
     mine("a thread's timer");
     timer_delete(timer);
     clear();
@@ -151,7 +159,7 @@ static void sent(void) {
     signal(SIGCHLD, nothing);
     siginfo_t info;
     waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT);
-    usleep(20000);
+    arrived(SIGCHLD);
     mine("SIGCHLD");
     waitpid(child, NULL, 0);
     mine("the child reaped");
@@ -192,6 +200,10 @@ static void delivery(const char *what, int own) {
 
 /* A process with a worker, which alone blocks SIGWINCH, ignored by default. */
 static int told[2];
+static void handled(int number) {
+    (void)number;
+    if (write(told[1], "", 1) != 1) _exit(1);
+}
 static void *worker(void *unused) {
     int tid = gettid();
     (void)unused;
@@ -201,18 +213,19 @@ static void *worker(void *unused) {
 }
 static void group(int stopped) {
     int tid = 0;
+    char byte;
     if (pipe2(told, O_CLOEXEC)) return;
     int child = fork();
     if (!child) {
         pthread_t thread;
         sigset_t none;
         sigemptyset(&none);
+        signal(SIGUSR2, handled);
         sigprocmask(SIG_SETMASK, &none, NULL);
         pthread_create(&thread, NULL, worker, NULL);
         for (;;) pause();
     }
     if (read(told[0], &tid, sizeof tid) != sizeof tid) return;
-    usleep(20000);
     if (stopped) {
         kill(child, SIGSTOP);
         wait_for(child, "group");
@@ -222,8 +235,12 @@ static void group(int stopped) {
     show("kill of the leader, seen on the leader", child, child);
     show("kill of the leader, seen on the worker", child, tid);
     kill(tid, SIGWINCH);
-    /* The leader, which does not block it, drops it as it runs. */
-    if (!stopped) usleep(20000);
+    /* The leader, which does not block it, drops it before it runs the handler
+       of another. */
+    if (!stopped) {
+        syscall(SYS_tkill, child, SIGUSR2);
+        if (read(told[0], &byte, 1) != 1) return;
+    }
     show("kill of the worker, seen on the leader", child, child);
     show("kill of the worker, seen on the worker", child, tid);
     syscall(SYS_tkill, child, SIGWINCH);
@@ -239,6 +256,54 @@ static void group(int stopped) {
     wait_for(child, "group");
     close(told[0]);
     close(told[1]);
+}
+
+/* What else is pending as a signal stops a traced thread: one it ignores, which
+   its tracer has yet to see, and a real-time one it blocks. */
+static void others(void) {
+    const char *what = "a stop with others";
+    int child = fork();
+    if (!child) {
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        block(SIGRTMIN);
+        raise(SIGSTOP);
+        _exit(0);
+    }
+    wait_for(child, what);
+    syscall(SYS_tkill, child, SIGUSR1);
+    syscall(SYS_tkill, child, SIGWINCH);
+    syscall(SYS_tkill, child, SIGRTMIN);
+    show("before the stop", child, child);
+    ptrace(PTRACE_CONT, child, 0, 0);
+    int status = wait_for(child, what);
+    printf("%s: stopped %d by %d\n", what, WIFSTOPPED(status), WSTOPSIG(status));
+    show(what, child, child);
+    kill(child, SIGKILL);
+    wait_for(child, what);
+}
+
+/* A signal that a sleeping thread blocks, as another ignores it. */
+static void *sleeper(void *unused) {
+    int tid = gettid();
+    (void)unused;
+    block(SIGUSR1);
+    if (write(told[1], &tid, sizeof tid) != sizeof tid) _exit(1);
+    for (;;) pause();
+}
+static void ignored(void) {
+    int child = fork();
+    if (!child) {
+        pthread_t thread;
+        int tid = 0;
+        if (pipe2(told, O_CLOEXEC) || pthread_create(&thread, NULL, sleeper, NULL)) _exit(1);
+        if (read(told[0], &tid, sizeof tid) != sizeof tid) _exit(1);
+        syscall(SYS_tkill, tid, SIGUSR1);
+        show("a sleeper's", getpid(), tid);
+        signal(SIGUSR1, SIG_IGN);
+        show("ignored since", getpid(), tid);
+        _exit(0);
+    }
+    wait_for(child, "ignored");
 }
 
 /* The SIGTRAP of a traced execve without the event. */
@@ -270,6 +335,8 @@ int main(int count, char **words) {
     waitpid(child, NULL, 0);
     delivery("a stop by kill", 0);
     delivery("a stop by tkill", 1);
+    others();
+    ignored();
     group(0);
     group(1);
     executed();

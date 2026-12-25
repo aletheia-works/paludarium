@@ -7,13 +7,13 @@
 //! user is exempt. Each holds its own part in the count, so that whatever
 //! drops it gives that part back.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use paludarium_types::Errno;
 
 use crate::nproc::{Charge, Counted, SignalCharge};
-use crate::signals::{PendingSignal, TimerSignal};
+use crate::signals::{PendingSignal, PendingTarget, TimerSignal};
 
 /// `RLIMIT_SIGPENDING`'s number.
 pub(crate) const RLIMIT_SIGPENDING: usize = 11;
@@ -130,6 +130,113 @@ impl Account {
 pub(crate) fn count_timer(task: &Charge, limit: u64) -> Result<Share, Errno> {
     let charge = task.queue_signal(Some(limit)).ok_or(Errno::EAGAIN)?;
     Ok(Share::Held(charge, Beside::Maybe))
+}
+
+/// What `/proc` tells of a pending signal: enough to say whether Linux would
+/// still have it pending.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shown {
+    pub(crate) number: i32,
+    pub(crate) target: PendingTarget,
+    pub(crate) synchronous: bool,
+    pub(crate) born: u64,
+}
+impl From<&PendingSignal> for Shown {
+    fn from(signal: &PendingSignal) -> Self {
+        Self {
+            number: signal.number,
+            target: signal.target,
+            synchronous: signal.synchronous,
+            born: signal.born,
+        }
+    }
+}
+/// The signals in one thread's hands, as other threads see them.
+pub(crate) type Hands = Arc<Mutex<Vec<Shown>>>;
+
+/// The signals that wait in one place, in the order they came: for the
+/// process, or in the hands of a thread that took them in. A thread's list
+/// is told to its [`Hands`] with each change, so within the lock the change
+/// is made under: a signal that moves from a queue to it, under that queue's
+/// lock, is always in one of the two.
+#[derive(Debug, Default)]
+pub(crate) struct Pending {
+    list: Vec<PendingSignal>,
+    hands: Option<Hands>,
+}
+impl Pending {
+    /// Tells `hands` of it from now on.
+    pub(crate) fn show_in(&mut self, hands: &Hands) {
+        self.hands = Some(Arc::clone(hands));
+        self.tell();
+    }
+    /// The process's signals of it are told no more: other threads have them.
+    pub(crate) fn hide_process(&mut self) {
+        if let Some(hands) = self.hands.take() {
+            hands
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|signal| signal.target == PendingTarget::Thread);
+        }
+    }
+    fn tell(&self) {
+        if let Some(hands) = &self.hands {
+            let mut hands = hands.lock().unwrap_or_else(PoisonError::into_inner);
+            hands.clear();
+            hands.extend(self.list.iter().map(Shown::from));
+        }
+    }
+    /// Makes `change`, every one that adds, removes or replaces a signal.
+    pub(crate) fn change<R>(&mut self, change: impl FnOnce(&mut Vec<PendingSignal>) -> R) -> R {
+        let result = change(&mut self.list);
+        self.tell();
+        result
+    }
+    pub(crate) fn push(&mut self, signal: PendingSignal) {
+        self.change(|list| list.push(signal));
+    }
+    pub(crate) fn remove(&mut self, index: usize) -> PendingSignal {
+        self.change(|list| list.remove(index))
+    }
+    pub(crate) fn retain_mut(&mut self, stays: impl FnMut(&mut PendingSignal) -> bool) {
+        if !self.list.is_empty() {
+            self.change(|list| list.retain_mut(stays));
+        }
+    }
+    pub(crate) fn retain(&mut self, mut stays: impl FnMut(&PendingSignal) -> bool) {
+        self.retain_mut(|signal| stays(signal));
+    }
+    pub(crate) fn clear(&mut self) {
+        self.retain(|_| false);
+    }
+}
+/// A copy is no thread's.
+impl Clone for Pending {
+    fn clone(&self) -> Self {
+        self.list.clone().into()
+    }
+}
+impl From<Vec<PendingSignal>> for Pending {
+    fn from(list: Vec<PendingSignal>) -> Self {
+        Self { list, hands: None }
+    }
+}
+impl PartialEq for Pending {
+    fn eq(&self, other: &Self) -> bool {
+        self.list == other.list
+    }
+}
+impl Eq for Pending {}
+impl std::ops::Deref for Pending {
+    type Target = [PendingSignal];
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+impl std::ops::DerefMut for Pending {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.list
+    }
 }
 
 /// Whether `signal`, sent now, is one with those `pending` for the same

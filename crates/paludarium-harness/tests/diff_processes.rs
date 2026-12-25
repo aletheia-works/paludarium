@@ -1006,6 +1006,8 @@ mod linux {
         // Linux master's RTM_GETMULTICAST dump of AF_PACKET (ebff14be20c3); makes a
         // network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         link_groups => ("link-groups", "link-groups", root, latest),
+        // Mounts file systems in a mount namespace of its own (CAP_SYS_ADMIN).
+        link_mounts => ("link-mounts", "link-mounts", root),
         // Remounts with the mounts its own (CAP_SYS_ADMIN).
         links_into_kernel => ("links-into-kernel", "links-into-kernel", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

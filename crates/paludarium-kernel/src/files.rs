@@ -1104,8 +1104,8 @@ impl Files {
         let machine = self.machine_fs();
         let ours = self.namespaced();
         let key = |fs: &dyn FileSystem, path: &[u8]| {
-            let stat = fs.metadata(path, false).ok()?;
-            Some((fs.device(path), stat.inode))
+            let (stat, device) = fs.metadata_on(path, false).ok()?;
+            Some((device, stat.inode))
         };
         // Each name that moves, where it goes, its file, and where that is
         // in its file system and where it goes there.
@@ -4633,9 +4633,9 @@ pub(crate) fn marked(
     };
     Ok(Marked {
         key: (device, stat.inode),
+        mount: mount_id(c, device, stat.mode, &path),
         stat,
         kind,
-        mount: mount_id(c, device, &path),
     })
 }
 /// The device of the file `path` names, by the mount it is in once its
@@ -4653,7 +4653,10 @@ fn watched_device(c: &Context<'_>, path: &[u8], follow: bool) -> u64 {
             Some(directory)
         })
     };
-    device(c, place.as_deref().unwrap_or(path))
+    match place {
+        Some(place) => device_at(c, &place, false),
+        None => device_at(c, path, follow),
+    }
 }
 /// `faccessat2(dirfd, path, mode, flags)`: with the real IDs, as Linux's
 /// `access_override_creds` gives them, or the filesystem ones with
@@ -5539,7 +5542,8 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 && d.file
                     .as_any()
                     .is_none_or(|v| !v.is::<crate::memfd::Memfd>());
-            if named && device(c, &d.path) == device(c, &new) {
+            let link = (d.file.as_any()).is_some_and(|v| v.is::<LinkPath>());
+            if named && device_at(c, &d.path, !link) == device_at(c, &new, false) {
                 let stat = d.file.stat()?;
                 if c.processes.sysctls.protected_hardlinks() {
                     crate::permissions::may_link(&c.process.credentials, &stat)?;
@@ -5577,7 +5581,8 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     // new name, which is not there, and before `may_linkat`'s check, which
     // comes before `vfs_link`'s permission to write the directory.
     let new_name = crate::permissions::trimmed(&new);
-    let one_mount = c.files.fs().mount_id(&old) == c.files.fs().mount_id(new_name);
+    let one_mount =
+        c.files.fs().mount_id_at(&old, false) == c.files.fs().mount_id_at(new_name, false);
     let protected = c.processes.sysctls.protected_hardlinks();
     if let Some(source) = &source
         && (protected || !one_mount)
@@ -9078,15 +9083,15 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 Some((stat, device, block_size)) => {
                     (stat, device, block_size, false, Vec::new(), p, on_tmpfs)
                 }
-                None => match c.files.fs().metadata(&p, follow) {
+                None => match metadata_on(c, &p, follow) {
                     Err(e) => {
                         let (stat, device, block_size, _) =
                             linked_generated(c, &c.process.credentials, &p, follow, e)?;
                         (stat, device, block_size, false, Vec::new(), p, on_tmpfs)
                     }
-                    Ok(s) => (
+                    Ok((s, device)) => (
                         s,
-                        device(c, &p),
+                        device,
                         path_block_size(&p),
                         c.files.fs().with_attributes(&p, follow, noop).is_ok(),
                         p.clone(),
@@ -9111,6 +9116,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if mount_root(c, &place, s.mode) {
         attributes |= STATX_ATTR_MOUNT_ROOT;
     }
+    let mode = s.mode;
     let mut b = encode_statx(shown(c, s), device, block_size)?;
     b[8..16].copy_from_slice(&attributes.to_le_bytes());
     b[56..64].copy_from_slice(&known.to_le_bytes());
@@ -9118,7 +9124,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     // the unique one if that was, the one mountinfo shows otherwise, whose
     // IDs start at 21; an internal file system's mount has a small one that
     // mountinfo does not show, as Linux's internal mounts are not shown.
-    let id = mount_id(c, device, &at);
+    let id = mount_id(c, device, mode, &at);
     let (bit, id) = if mask & STATX_MNT_ID_UNIQUE != 0 {
         (STATX_MNT_ID_UNIQUE, unique_mount_id(c, id))
     } else {
@@ -9276,7 +9282,7 @@ fn name_to_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let (kind, bytes) = file_handle(kind, device, stat.inode);
     // The file system takes the size in 4-byte words, as it encodes them.
     let fits = given >> 2 >= bytes.len() as u32 >> 2;
-    let id = mount_id(c, device, &at);
+    let id = mount_id(c, device, stat.mode, &at);
     if flags & AT_HANDLE_MNT_ID_UNIQUE != 0 {
         output(c, mount, &unique_mount_id(c, id).to_le_bytes())?;
     } else {
@@ -9556,15 +9562,16 @@ fn path_statfs(c: &Context<'_>, p: &[u8]) -> Result<paludarium_host::FsStats, Er
         c.files.fs().statfs(p)?
     })
 }
-/// The ID of the mount holding `path`, a file whose device is `device`, as
+/// The ID of the mount holding `path`, a file (or a symbolic link itself, as
+/// its `mode` tells) whose device is `device`, as
 /// `/proc/self/mountinfo` numbers it: by the path while it is still on that
 /// device (a bind mount shares its superblock's device), else the first
 /// mount of the device; a detached one's, which mountinfo no longer lists,
 /// is 20 and its minor number. An internal file system's mount
 /// ([`Internal`]) has one of the small IDs below 21, as Linux's
 /// `kern_mount`s take theirs first, at boot.
-pub(crate) fn mount_id(c: &Context<'_>, device: u64, path: &[u8]) -> u64 {
-    mount_id_in(&*c.files.fs(), device, path)
+pub(crate) fn mount_id(c: &Context<'_>, device: u64, mode: u32, path: &[u8]) -> u64 {
+    mount_id_in(&*c.files.fs(), device, mode, path)
 }
 /// The unique ID (`mnt_id_unique`) of the mount numbered `id`, as
 /// `statmount` and `listmount` give it; for an internal file system's,
@@ -9579,12 +9586,18 @@ pub(crate) fn unique_mount_id(c: &Context<'_>, id: u64) -> u64 {
         .map_or(paludarium_vfs::UNIQUE_OFFSET | id, |m| m.unique)
 }
 /// [`mount_id`] in the file system `fs`.
-pub(crate) fn mount_id_in(fs: &dyn FileSystem, device: u64, path: &[u8]) -> u64 {
+pub(crate) fn mount_id_in(fs: &dyn FileSystem, device: u64, mode: u32, path: &[u8]) -> u64 {
     if let Some(i) = Internal::ALL.iter().position(|fs| fs.device() == device) {
         return i as u64 + 1;
     }
-    if path.first() == Some(&b'/') && !generated(path) && fs.device(path) == device {
-        return fs.mount_id(path);
+    // A symbolic link itself is on its own mount, not on its target's.
+    let follow = mode & 0o170000 != 0o120000;
+    if path.first() == Some(&b'/')
+        && !generated(path)
+        && let (on, id) = fs.mount_on(path, follow)
+        && on == device
+    {
+        return id;
     }
     fs.mounts().iter().find(|m| m.device == device).map_or(
         20 + u64::from(paludarium_types::device_numbers(device).1),
@@ -9757,8 +9770,11 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
         let device = d.file.mount_device().unwrap_or_else(|| {
             // A file the kernel makes in `/proc` is on that mount, whatever
             // its path is and is covered by.
-            let proc = in_proc(&d.path);
-            fs.device(if proc { b"/proc" } else { &d.path })
+            if in_proc(&d.path) {
+                return fs.device(b"/proc");
+            }
+            let link = any.is_some_and(|v| v.is::<LinkPath>());
+            fs.device_at(&d.path, !link)
         });
         // One opened through a proc file system `mount` made is on its own.
         return match &d.proc_view {
@@ -9779,10 +9795,24 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
 /// The minor number of the mount that holds `path` (the longest matching
 /// mount point), so that each mount is its own device.
 fn device(c: &Context<'_>, path: &[u8]) -> u64 {
+    device_at(c, path, true)
+}
+/// [`device`] of what `path` names, a last symbolic link itself unless
+/// `follow`.
+fn device_at(c: &Context<'_>, path: &[u8], follow: bool) -> u64 {
     let fs = c.files.fs();
-    let device = fs.device(path);
+    shown_device(&*fs, path, fs.device_at(path, follow))
+}
+/// The status of what `path` names and its [`device_at`], by one lookup.
+fn metadata_on(c: &Context<'_>, path: &[u8], follow: bool) -> Result<(FileStat, u64), Errno> {
+    let fs = c.files.fs();
+    let (stat, device) = fs.metadata_on(path, follow)?;
+    Ok((stat, shown_device(&*fs, path, device)))
+}
+/// `device`, that of the mount holding `path`, or the proc file system's.
+fn shown_device(fs: &dyn FileSystem, path: &[u8], device: u64) -> u64 {
     if in_proc(path) {
-        proc_device(&*fs, device)
+        proc_device(fs, device)
     } else {
         device
     }
@@ -10431,13 +10461,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if let Some((generated, device, block_size)) = generated_stat(c, &p, follow)? {
                 return stat(c, out, generated, device, block_size);
             }
-            match c.files.fs().metadata(&p, follow) {
+            match metadata_on(c, &p, follow) {
                 Err(e) => {
                     let (generated, device, block_size, _) =
                         linked_generated(c, &c.process.credentials, &p, follow, e)?;
                     stat(c, out, generated, device, block_size)
                 }
-                Ok(s) => stat(c, out, s, device(c, &p), path_block_size(&p)),
+                Ok((s, device)) => stat(c, out, s, device, path_block_size(&p)),
             }
         }
         5 => {
@@ -10973,7 +11003,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (old_dir, &old_raw),
                 (new_dir, &new_raw),
                 flags,
-                || device(c, &old) == device(c, &new),
+                || device_at(c, &old, false) == device_at(c, &new, false),
             )?;
             // A filesystem here refuses RENAME_WHITEOUT (EINVAL), but Linux
             // first refuses a name RENAME_NOREPLACE would replace, also for
@@ -10987,7 +11017,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // Landlock's check (`hook_path_rename`) of names that are there
             // as the flags ask, on one filesystem.
             if c.process.credentials.landlock != Default::default()
-                && device(c, &old) == device(c, &new)
+                && device_at(c, &old, false) == device_at(c, &new, false)
                 && let (Some((old_path, Some(old_stat))), Some((new_path, new_stat))) =
                     (landlock_named(c, &old), landlock_named(c, &new))
                 && (flags & 1 == 0 || new_stat.is_none())
@@ -15756,8 +15786,8 @@ pub(crate) fn identity(c: &Context<'_>, path: &[u8]) -> Option<crate::landlock::
 /// [`identity`] of a file outside `/proc` and `/dev`, for a caller with
 /// only the files.
 pub(crate) fn file_identity(files: &Files, path: &[u8]) -> Option<crate::landlock::Object> {
-    let stat = files.fs().metadata(path, false).ok()?;
-    Some((files.fs().device(path), stat.inode))
+    let (stat, device) = files.fs().metadata_on(path, false).ok()?;
+    Some((device, stat.inode))
 }
 /// The object of a Landlock rule's `parent_fd`, and whether it is a
 /// directory: the file a descriptor (`O_PATH` too) holds. A ruleset, a pipe,
@@ -15960,8 +15990,8 @@ fn linked_generated(
         return Ok((stat, device, block_size, target));
     }
     // A link of `/proc` on the way led out of the generated files.
-    let stat = c.files.fs().metadata(&target, follow).map_err(|_| error)?;
-    Ok((stat, device(c, &target), path_block_size(&target), target))
+    let (stat, device) = metadata_on(c, &target, follow).map_err(|_| error)?;
+    Ok((stat, device, path_block_size(&target), target))
 }
 /// The generated path a symbolic link on the way of `p` leads to
 /// ([`into_generated`]) when the file system's own lookup of `p` failed
@@ -16887,10 +16917,7 @@ pub(crate) fn addressed(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, u64, 
     };
     let (stat, device) = match generated_stat(c, &path, follow)? {
         Some((stat, device, _)) => (stat, device),
-        None => {
-            let fs = c.files.fs();
-            (fs.metadata(&path, follow)?, fs.device(&path))
-        }
+        None => c.files.fs().metadata_on(&path, follow)?,
     };
     crate::permissions::permission(&c.process.credentials, &stat, 2)?;
     Ok((path, device, stat))
@@ -18488,8 +18515,8 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
     let flags = status_flags(&d) | if d.cloexec { O_CLOEXEC } else { 0 };
     // A file that cannot seek (a pipe, a socket) is at 0.
     let pos = d.file.seek(0, 1).unwrap_or(0);
-    let ino = d.file.stat().map_or(0, |stat| stat.inode);
-    let mount = mount_id_in(&*h.fs, descriptor_device_in(&*h.fs, &d), &d.path);
+    let (ino, mode) = (d.file.stat()).map_or((0, 0), |stat| (stat.inode, stat.mode));
+    let mount = mount_id_in(&*h.fs, descriptor_device_in(&*h.fs, &d), mode, &d.path);
     let mut out =
         format!("pos:\t{pos}\nflags:\t0{flags:o}\nmnt_id:\t{mount}\nino:\t{ino}\n").into_bytes();
     out.extend(crate::record_locks::fdinfo(c, &d, &*h.fs, h.table));

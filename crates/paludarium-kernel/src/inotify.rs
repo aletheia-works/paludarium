@@ -644,14 +644,14 @@ impl Notifier {
             }
         };
         let file = fs
-            .metadata(&path, false)
+            .metadata_on(&path, false)
             .ok()
-            .map(|stat| Found::of(fs.device(&path), &stat, kind(&path)));
+            .map(|(stat, device)| Found::of(device, &stat, kind(&path)));
         let (parent, parent_kind, name) = match split(&path) {
             Some((directory, name)) => (
-                fs.metadata(directory, true)
+                fs.metadata_on(directory, true)
                     .ok()
-                    .map(|stat| (fs.device(directory), stat.inode)),
+                    .map(|(stat, device)| (device, stat.inode)),
                 kind(directory),
                 name.to_vec(),
             ),
@@ -1037,7 +1037,7 @@ impl Notifier {
         // The mount the path is in, for fanotify's mount marks.
         let path = opener.zip(place).map(|(opener, (fs, path, _))| {
             let mount = if self.fan.active() {
-                crate::files::mount_id_in(fs, device, path)
+                crate::files::mount_id_in(fs, device, stat.mode, path)
             } else {
                 0
             };

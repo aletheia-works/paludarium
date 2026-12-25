@@ -7987,8 +7987,8 @@ fn leased_at(files: &crate::files::Files, path: &[u8]) -> Option<Leased> {
 }
 /// The device and inode of the file at `path`.
 fn key_at(files: &crate::files::Files, path: &[u8]) -> Option<crate::page_cache::Key> {
-    let stat = files.fs().metadata(path, true).ok()?;
-    Some((files.fs().device(path), stat.inode))
+    let (stat, device) = files.fs().metadata_on(path, true).ok()?;
+    Some((device, stat.inode))
 }
 /// The last name of `path`.
 fn last_name(path: &[u8]) -> &[u8] {
@@ -8340,8 +8340,7 @@ fn exec_open(
         return None;
     }
     let path = crate::files::resolved(files, path)?;
-    let node = files.fs().metadata(&path, false).ok()?;
-    let device = files.fs().device(&path);
+    let (node, device) = files.fs().metadata_on(&path, false).ok()?;
     let file = match leased {
         Some((_, file)) => file.clone(),
         None if files.caches.fanotify_marks() => {
@@ -8424,13 +8423,13 @@ pub(crate) fn deny_writes(
     files: &crate::files::Files,
     path: &[u8],
 ) -> Result<Option<crate::page_cache::WriteAccess>, Errno> {
-    let Ok(stat) = files.fs().metadata(path, true) else {
+    let Ok((stat, device)) = files.fs().metadata_on(path, true) else {
         return Ok(None);
     };
     if stat.mode & 0o170000 != 0o100000 {
         return Ok(None);
     }
-    let key = (files.fs().device(path), stat.inode);
+    let key = (device, stat.inode);
     files.caches.deny_write_access(key).map(Some)
 }
 /// All of `file`, read from its start, for exec of a file only a

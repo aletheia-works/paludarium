@@ -855,8 +855,8 @@ impl PageCaches {
         }
         let (old_entry, new_entry) = (entry_path(&**fs, old)?, entry_path(&**fs, new)?);
         let key = |fs: &dyn FileSystem, path: &[u8]| {
-            let stat = fs.metadata(path, false).ok()?;
-            Some((fs.device(path), stat.inode))
+            let (stat, device) = fs.metadata_on(path, false).ok()?;
+            Some((device, stat.inode))
         };
         let here = self.namespaced_of(whole);
         // Where the renamed entries are in this mount namespace, and the
@@ -963,9 +963,9 @@ impl PageCaches {
         if places.is_empty() {
             return None;
         }
-        if let (Ok(from), Ok(to)) = (fs.metadata(old, false), fs.metadata(new, false))
-            && from.inode == to.inode
-            && fs.device(old) == fs.device(new)
+        if let (Ok((from, on)), Ok((to, to_on))) =
+            (fs.metadata_on(old, false), fs.metadata_on(new, false))
+            && (from.inode, on) == (to.inode, to_on)
         {
             return None;
         }
@@ -993,8 +993,8 @@ impl PageCaches {
             return Vec::new();
         };
         let key = |fs: &dyn FileSystem, path: &[u8]| {
-            let stat = fs.metadata(path, false).ok()?;
-            Some((fs.device(path), stat.inode))
+            let (stat, device) = fs.metadata_on(path, false).ok()?;
+            Some((device, stat.inode))
         };
         let here = self.namespaced_of(whole);
         // Where the removed entry is in this mount namespace, and its file.
@@ -1140,8 +1140,8 @@ impl PageCaches {
     /// by; none if it cannot be looked at.
     pub(crate) fn hold(self: &Arc<Self>, fs: &dyn FileSystem, path: &[u8]) -> Option<Hold> {
         let path = crate::files::resolved_in(fs, path)?;
-        let stat = fs.metadata(&path, false).ok()?;
-        let mut hold = self.hold_of((fs.device(&path), stat.inode));
+        let (stat, device) = fs.metadata_on(&path, false).ok()?;
+        let mut hold = self.hold_of((device, stat.inode));
         hold.pin = fs.mount_pin(&path);
         Some(hold)
     }
@@ -1868,10 +1868,9 @@ fn reopened(
     let (path, unlinked) = Place::at(place);
     let named = !unlinked
         && matches!(stat.mode & 0o170000, REGULAR | 0o040000)
-        && fs.device(&path) == *number
         && fs
-            .metadata(&path, false)
-            .is_ok_and(|now| now.inode == stat.inode);
+            .metadata_on(&path, false)
+            .is_ok_and(|(now, device)| (device, now.inode) == (*number, stat.inode));
     if !named {
         return Err(error);
     }
@@ -2562,17 +2561,16 @@ impl CoherentFs {
         if self.caches.write_hints.is_empty() {
             return None;
         }
-        let stat = self.inner.metadata(path, false).ok()?;
-        (stat.mode & 0o170000 == 0o040000 || stat.links <= 1)
-            .then(|| (self.inner.device(path), stat.inode))
+        let (stat, device) = self.inner.metadata_on(path, false).ok()?;
+        (stat.mode & 0o170000 == 0o040000 || stat.links <= 1).then_some((device, stat.inode))
     }
     /// The file a rename of `old` onto `new` replaces, if `new` is its last
     /// name: not `old`'s own file, which a rename onto another of its names
     /// leaves.
     fn replaced(&self, old: &[u8], new: &[u8]) -> Option<Key> {
         let ending = self.last_name(new)?;
-        let moving = self.inner.metadata(old, false).ok()?;
-        (ending != (self.inner.device(old), moving.inode)).then_some(ending)
+        let (moving, device) = self.inner.metadata_on(old, false).ok()?;
+        (ending != (device, moving.inode)).then_some(ending)
     }
     /// The inode `ending` named ends with its last name, or at the last
     /// close of what still holds it: its write hint goes then. Marked
@@ -2615,6 +2613,26 @@ impl FileSystem for CoherentFs {
     }
     fn device(&self, path: &[u8]) -> u64 {
         self.inner.device(path)
+    }
+    fn device_at(&self, path: &[u8], follow: bool) -> u64 {
+        self.inner.device_at(path, follow)
+    }
+    fn metadata_on(&self, path: &[u8], follow: bool) -> Result<(FileStat, u64), Errno> {
+        let (stat, device) = self.inner.metadata_on(path, follow)?;
+        if !self.caches.any() || stat.mode & 0o170000 != REGULAR {
+            return Ok((stat, device));
+        }
+        let key = (device, stat.inode);
+        match self.caches.find(key).map(|cache| cache.write_back()) {
+            Some(Ok(true)) => self.inner.metadata_on(path, follow),
+            _ => Ok((stat, device)),
+        }
+    }
+    fn mount_on(&self, path: &[u8], follow: bool) -> (u64, u64) {
+        self.inner.mount_on(path, follow)
+    }
+    fn mount_id_at(&self, path: &[u8], follow: bool) -> u64 {
+        self.inner.mount_id_at(path, follow)
     }
     fn mount_id(&self, path: &[u8]) -> u64 {
         self.inner.mount_id(path)
@@ -2669,8 +2687,8 @@ impl HostFs for CoherentFs {
         let lookup = || {
             *found.get_or_init(|| {
                 self.inner
-                    .metadata(path, follow)
-                    .map(|stat| (self.inner.device(path), stat))
+                    .metadata_on(path, follow)
+                    .map(|(stat, device)| (device, stat))
             })
         };
         // The file the open's lookup found is in use until the open is
@@ -2766,6 +2784,10 @@ impl HostFs for CoherentFs {
         if created {
             notify.created(&*self.inner, path);
         }
+        let device = match &on {
+            Some(found) => found.device,
+            None => self.inner.device_at(path, follow),
+        };
         let on = match on {
             Some(found) => OnMount {
                 pin: found.pin,
@@ -2775,16 +2797,14 @@ impl HostFs for CoherentFs {
             None => OnMount::at(&*self.inner, path, follow),
         };
         if making && let Ok(stat) = inner.stat() {
-            self.caches
-                .write_hints
-                .forget((self.inner.device(path), stat.inode));
+            self.caches.write_hints.forget((device, stat.inode));
         }
         let file = CoherentFile {
             inner,
             caches: Arc::clone(&self.caches),
             device: Device::Mount(
                 Arc::clone(&self.inner),
-                self.inner.device(path),
+                device,
                 Arc::new(Mutex::new(Place::opened_at(&self.inner, path))),
                 on,
                 Arc::clone(&self.whole),
@@ -2819,15 +2839,7 @@ impl HostFs for CoherentFs {
         self.inner.walk_end(path, follow)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
-        let stat = self.inner.metadata(path, follow)?;
-        if !self.caches.any() || stat.mode & 0o170000 != REGULAR {
-            return Ok(stat);
-        }
-        let key = (self.inner.device(path), stat.inode);
-        match self.caches.find(key).map(|cache| cache.write_back()) {
-            Some(Ok(true)) => self.inner.metadata(path, follow),
-            _ => Ok(stat),
-        }
+        self.metadata_on(path, follow).map(|(stat, _)| stat)
     }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         self.inner.mkdir(path, mode)?;
@@ -2910,11 +2922,9 @@ impl HostFs for CoherentFs {
     fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
         self.inner.link_file(file, new)?;
         if self.caches.write_hints.ending()
-            && let Ok(stat) = self.inner.metadata(new, false)
+            && let Ok((stat, device)) = self.inner.metadata_on(new, false)
         {
-            self.caches
-                .write_hints
-                .named((self.inner.device(new), stat.inode));
+            self.caches.write_hints.named((device, stat.inode));
         }
         self.caches.notify.linked(&*self.inner, new);
         Ok(())

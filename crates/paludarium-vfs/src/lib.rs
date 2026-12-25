@@ -250,6 +250,26 @@ pub trait FileSystem: HostFs {
     fn device(&self, path: &[u8]) -> u64 {
         mount_device(&self.mounts(), path)
     }
+    /// [`Self::device`] of what `path` names, a last symbolic link itself
+    /// unless `_follow`.
+    fn device_at(&self, path: &[u8], _follow: bool) -> u64 {
+        self.device(path)
+    }
+    /// [`HostFs::metadata`], and [`Self::device_at`] of the same file, found
+    /// by one lookup where the file system can.
+    fn metadata_on(&self, path: &[u8], follow: bool) -> Result<(FileStat, u64), Errno> {
+        Ok((self.metadata(path, follow)?, self.device_at(path, follow)))
+    }
+    /// [`Self::mount_id`] of what `path` names, a last symbolic link itself
+    /// unless `_follow`.
+    fn mount_id_at(&self, path: &[u8], _follow: bool) -> u64 {
+        self.mount_id(path)
+    }
+    /// [`Self::device_at`] and [`Self::mount_id_at`], found by one lookup
+    /// where the file system can.
+    fn mount_on(&self, path: &[u8], follow: bool) -> (u64, u64) {
+        (self.device_at(path, follow), self.mount_id_at(path, follow))
+    }
     /// The ID of the mount holding `path`, as `/proc/self/mountinfo` and
     /// `statx` give it.
     fn mount_id(&self, path: &[u8]) -> u64 {

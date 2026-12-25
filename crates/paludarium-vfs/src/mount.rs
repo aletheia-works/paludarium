@@ -151,6 +151,18 @@ impl MountedFs {
         }
         Ok((self.mounts.len(), &self.base, p.to_vec()))
     }
+    /// The device of the mount [`Self::route`] gives the number `i`, as
+    /// [`FileSystem::mounts`] numbers them, the root's first: the in-memory one,
+    /// or a mount that covers it, whose number it has then.
+    fn device_of(&self, i: usize) -> u64 {
+        let root = self.mounts.iter().position(|(point, _)| point == b"/");
+        let index = if i < root.unwrap_or(self.mounts.len()) {
+            i + 1
+        } else {
+            0
+        };
+        index as u64 + 1
+    }
     fn raw_metadata(&self, p: &[u8]) -> Result<FileStat, Errno> {
         let (i, fs, relative) = self.route(p)?;
         let mut s = fs.metadata(&relative, false)?;
@@ -310,15 +322,17 @@ impl FileSystem for MountedFs {
         }
         let p = self.resolve(p, f & 131072 == 0, f & 64 != 0)?;
         let (i, fs, p) = self.route(&p)?;
-        // As [`Self::mounts`] numbers them, the root's first: the in-memory
-        // one, or a mount that covers it, whose number it has then.
-        let root = self.mounts.iter().position(|(point, _)| point == b"/");
-        let index = if i < root.unwrap_or(self.mounts.len()) {
-            i + 1
-        } else {
-            0
-        };
-        Ok((fs.open(&p, f, m)?, Some(index as u64 + 1)))
+        Ok((fs.open(&p, f, m)?, Some(self.device_of(i))))
+    }
+    /// Of a path that leads nowhere, by the path itself.
+    fn device_at(&self, p: &[u8], follow: bool) -> u64 {
+        self.resolve(p, follow, true)
+            .and_then(|p| Ok(self.device_of(self.route(&p)?.0)))
+            .unwrap_or_else(|_| self.device(p))
+    }
+    fn metadata_on(&self, p: &[u8], follow: bool) -> Result<(FileStat, u64), Errno> {
+        let p = self.resolve(p, follow, false)?;
+        Ok((self.raw_metadata(&p)?, self.device_of(self.route(&p)?.0)))
     }
 }
 impl HostFs for MountedFs {

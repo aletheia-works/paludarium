@@ -102,6 +102,8 @@ mod context_tests;
 mod cpu_clock_tests;
 mod futex;
 mod futex_hash;
+#[cfg(test)]
+mod link_mounts_tests;
 mod memfd;
 mod mempolicy;
 #[cfg(test)]

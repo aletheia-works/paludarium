@@ -1,0 +1,123 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* A symbolic link on one tmpfs to a file, a folder or nothing on another:
+ * which of the two each call takes the link, or what it leads to, to be on. */
+
+static void check(const char *what, int failed) {
+    if (!failed) return;
+    printf("%s: %d\n", what, errno);
+    exit(1);
+}
+static dev_t links, files;
+static const char *side(dev_t device) {
+    return device == links ? "the link's" : device == files ? "the file's" : "another";
+}
+static uint64_t mount_of(const char *path, int flags) {
+    /* `STATX_MNT_ID`, and `stx_mnt_id`'s place, which the C library may not name. */
+    struct statx s = {0};
+    uint64_t id;
+    if (statx(AT_FDCWD, path, flags, 0x1000, &s)) return 0;
+    memcpy(&id, (const char *)&s + 144, sizeof id);
+    return id;
+}
+static void mounts(const char *path) {
+    struct stat s;
+    uint64_t link = mount_of("a", 0), file = mount_of("b", 0), bound = mount_of("c", 0);
+    printf("%s:", path);
+    if (stat(path, &s)) printf(" stat %d,", errno);
+    else printf(" stat %s,", side(s.st_dev));
+    if (lstat(path, &s)) printf(" lstat %d,", errno);
+    else printf(" lstat %s,", side(s.st_dev));
+    for (int i = 0; i < 2; i++) {
+        uint64_t on = mount_of(path, i ? AT_SYMLINK_NOFOLLOW : 0);
+        printf(" statx %s,", !on ? "none" : on == link ? "the link's" : on == file ? "the file's" : on == bound ? "the bind's" : "another");
+    }
+    static const int flags[] = {O_RDONLY, O_PATH, O_PATH | O_NOFOLLOW};
+    for (int i = 0; i < 3; i++) {
+        int fd = open(path, flags[i]);
+        if (fd < 0) printf(" open %d", errno);
+        else printf(" fstat %s", fstat(fd, &s) ? "none" : side(s.st_dev));
+        printf(i < 2 ? "," : "\n");
+        if (fd >= 0) close(fd);
+    }
+}
+static int heard(int fd) {
+    char events[4096] __attribute__((aligned(8)));
+    ssize_t got = read(fd, events, sizeof events);
+    int any = 0;
+    for (ssize_t at = 0; at < got; any++) {
+        const struct inotify_event *event = (const void *)(events + at);
+        printf(" %#x", event->mask);
+        at += (ssize_t)(sizeof *event + event->len);
+    }
+    return any;
+}
+static int moved(const char *from, const char *to) { return rename(from, to) ? errno : 0; }
+
+int main(void) {
+    char dir[] = "/tmp/link-mounts-XXXXXX";
+    struct stat s;
+    alarm(60);
+    umask(0);
+    check("mount namespace", unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL));
+    check("folder", !mkdtemp(dir) || chdir(dir) || mkdir("a", 0755) || mkdir("b", 0755) || mkdir("c", 0755));
+    check("mount", mount("a", "a", "tmpfs", 0, "mode=0755") || mount("b", "b", "tmpfs", 0, "mode=0755") ||
+                       mount("a", "c", NULL, MS_BIND, NULL));
+    check("stat", stat("a", &s));
+    links = s.st_dev;
+    check("stat", stat("b", &s));
+    files = s.st_dev;
+    int made = open("b/f", O_WRONLY | O_CREAT, 0644);
+    check("make", made < 0 || write(made, "bytes", 5) != 5 || close(made) || mkdir("b/d", 0755) || mkdir("a/d", 0755));
+    check("links", symlink("../b/f", "a/f") || symlink("../b/d", "a/to") || symlink("../b/none", "a/none") ||
+                       symlink("../../b/f", "a/d/f") || symlink("a/f", "twice") || symlink("../c/d", "a/bound"));
+
+    static const char *const paths[] = {"a/f", "a/to", "a/none", "a/d/f", "a/to/.", "b/f", "a/bound", "c/bound", "a/bound/f"};
+    for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) mounts(paths[i]);
+
+    int file = inotify_init1(IN_NONBLOCK), link_ = inotify_init1(IN_NONBLOCK);
+    check("watch", inotify_add_watch(file, "b", IN_ALL_EVENTS) < 0 || inotify_add_watch(link_, "a", IN_ALL_EVENTS) < 0);
+    int fd = open("a/f", O_RDWR | O_TRUNC);
+    check("change", fd < 0 || write(fd, "x", 1) != 1 || ftruncate(fd, 0) || fallocate(fd, 0, 0, 9) || close(fd));
+    check("truncate", truncate("a/f", 3) || chmod("a/f", 0600));
+    printf("the file's folder heard");
+    heard(file);
+    printf("; the link's");
+    printf("%s\n", heard(link_) ? "" : " nothing");
+
+    signal(SIGIO, SIG_IGN);
+    fd = open("b/f", O_RDONLY);
+    check("lease", fd < 0 || fcntl(fd, F_SETLEASE, F_RDLCK));
+    int again = open("a/f", O_WRONLY | O_NONBLOCK);
+    printf("a leased file, opened by the link: %d\n", again < 0 ? errno : 0);
+    fcntl(fd, F_SETLEASE, F_UNLCK);
+    close(fd);
+
+    printf("the link to the file's mount: %d\n", moved("a/f", "b/link"));
+    printf("the link in its mount: %d\n", moved("a/f", "a/g"));
+    printf("the dangling link in its mount: %d\n", moved("a/none", "a/gone"));
+    printf("a file onto the link: %d\n", moved("b/f", "a/g"));
+    printf("a hard link of the link in its mount: %d\n", linkat(AT_FDCWD, "a/g", AT_FDCWD, "a/h", 0) ? errno : 0);
+    printf("a hard link of the link in the file's: %d\n", linkat(AT_FDCWD, "a/g", AT_FDCWD, "b/h", 0) ? errno : 0);
+    printf("a hard link of the file in the link's: %d\n",
+           linkat(AT_FDCWD, "a/g", AT_FDCWD, "a/i", AT_SYMLINK_FOLLOW) ? errno : 0);
+    printf("a hard link of the file in its own: %d\n",
+           linkat(AT_FDCWD, "a/g", AT_FDCWD, "b/i", AT_SYMLINK_FOLLOW) ? errno : 0);
+    printf("a hard link of the link to the bind in its mount: %d\n", linkat(AT_FDCWD, "a/bound", AT_FDCWD, "a/j", 0) ? errno : 0);
+    printf("a hard link of the link to the bind in the bind: %d\n", linkat(AT_FDCWD, "a/bound", AT_FDCWD, "c/k", 0) ? errno : 0);
+    check("clean", umount("c") || rmdir("c") || unlink("twice") || umount("a") || umount("b") || rmdir("a") || rmdir("b") || chdir("/") || rmdir(dir));
+    printf("the end\n");
+    return 0;
+}

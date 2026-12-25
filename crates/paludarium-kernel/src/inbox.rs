@@ -516,6 +516,33 @@ impl SignalInbox {
         let discards = self.discards.lock().unwrap_or_else(PoisonError::into_inner);
         self.tif.holds(number, discards.as_deref())
     }
+    /// The signals for the thread alone that wait here until it takes them
+    /// in, as a signal set, but for those Linux drops as they are sent, and
+    /// the standard ones it took in, which a drain tells under the queue's
+    /// lock: so one it takes in is always in one or the other.
+    pub(crate) fn directed_set(&self) -> u64 {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting: Vec<_> = queue
+            .iter()
+            .filter(|s| s.target == signals::PendingTarget::Thread)
+            .map(|s| (s.number, s.synchronous, s.born))
+            .collect();
+        let taken = (1..32)
+            .filter(|&number| self.holds(number))
+            .fold(0, |set, number| set | signals::bit(number));
+        drop(queue);
+        waiting
+            .into_iter()
+            .filter(|&(number, synchronous, born)| {
+                let ignored = self.ignores(number, synchronous) == Some(true);
+                let discards = self.discards.lock().unwrap_or_else(PoisonError::into_inner);
+                self.tif.keeps(number, ignored)
+                    && !discards
+                        .as_deref()
+                        .is_some_and(|discards| discards.discarded_since(number, born))
+            })
+            .fold(taken, |set, (number, ..)| set | signals::bit(number))
+    }
     /// Counts signal `number`, sent for this inbox's thread, as an arrival
     /// for every thread of the group if Linux would queue it; whether it did.
     /// Under the queue's lock, which a drain sets the thread's own pending

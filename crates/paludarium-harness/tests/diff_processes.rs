@@ -2015,6 +2015,7 @@ mod linux {
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         socket_send_order => ("socket-send-order", "socket-send-order", root),
         stale_code => ("stale-code", "stale-code"),
+        status_pending => ("status-pending", "status-pending"),
         // Mounts tmpfs, proc, sysfs and bpf (CAP_SYS_ADMIN).
         superblock_flags => ("superblock-flags", "superblock-flags", root),
         // Who may use a file of /proc/sys, and writes past RLIMIT_FSIZE; makes a

@@ -6507,10 +6507,10 @@ kernel.
   process's directory. `fdinfo` gives the mount of that process's file and
   the record locks that process holds. What a process shows of
   another is what that process's threads published at their last system call
-  or signal check: the name (`PR_SET_NAME`, `execve`), the blocked and pending
-  signals and the credentials, with the process's dispositions, memory (for
-  `cmdline`, `environ`, `auxv`, `maps`, `smaps`, `smaps_rollup`, `pagemap`, `mem`, `statm` and the sizes in `stat`), resource limits, current directory, umask and
-  descriptors as they are. Its state is `R` for the reader, `T (stopped)`
+  or signal check: the name (`PR_SET_NAME`, `execve`), the blocked signals,
+  those pending for the thread alone (`SigPnd`) and the credentials, with the process's dispositions, memory (for
+  `cmdline`, `environ`, `auxv`, `maps`, `smaps`, `smaps_rollup`, `pagemap`, `mem`, `statm` and the sizes in `stat`), resource limits, current directory, umask,
+  descriptors and the signals pending for the whole process (`ShdPnd`) as they are. Its state is `R` for the reader, `T (stopped)`
   during a job-control stop, `Z (zombie)` once it has ended and until it is
   reaped, `S (sleeping)` while its thread is blocked in a wait (for a pipe,
   a futex, a timer or anything else it sleeps on), as Linux shows a task

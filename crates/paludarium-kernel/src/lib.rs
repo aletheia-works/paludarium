@@ -1553,7 +1553,7 @@ pub struct Kernel {
 struct Published {
     tid: u32,
     name: [u8; 16],
-    signals: (u64, u64),
+    signals: (u64, u64, u64),
     memory: usize,
     files: [usize; 3],
     credentials: credentials::Credentials,
@@ -2170,15 +2170,26 @@ impl Kernel {
         Ok(())
     }
 
+    /// Publishes the signals pending for `thread` that changed since
+    /// [`Self::publish`]: it took one in, or one off to deliver it.
+    fn publish_pending(&mut self, thread: &Thread) {
+        let (pending, taken_in) = signals::pending_sets(&thread.state);
+        if let Some(p) = self.published.as_mut()
+            && p.tid == thread.tid
+            && (p.signals.1, p.signals.2) != (pending, taken_in)
+        {
+            (p.signals.1, p.signals.2) = (pending, taken_in);
+            self.group.publish_pending(thread.tid, pending, taken_in);
+        }
+        if let Some(tif) = thread.state.seat.tif() {
+            tif.hands_published();
+        }
+    }
     /// Publishes what other processes read of this thread in `/proc`, when
     /// it has changed since the last time.
     pub(crate) fn publish(&mut self, tid: u32, state: &ThreadState, mem: &AddressSpace) {
-        let pending = state
-            .pending
-            .iter()
-            .filter(|s| (1..=64).contains(&s.number))
-            .fold(0u64, |mask, s| mask | 1 << (s.number - 1));
-        let signals = (state.signal_mask, pending);
+        let (pending, taken_in) = signals::pending_sets(state);
+        let signals = (state.signal_mask, pending, taken_in);
         let memory = std::ptr::from_ref(mem).addr();
         let files = self.files.identity();
         if self.published.as_ref().is_some_and(|p| {
@@ -2200,6 +2211,7 @@ impl Kernel {
                 name: state.name,
                 blocked: signals.0,
                 pending,
+                taken_in,
                 credentials: state.credentials.clone(),
                 memory: Some(mem.view()),
                 files: self.files.view(),
@@ -2409,6 +2421,7 @@ impl Kernel {
     /// Delivers an unblocked pending signal at a CPU/Kernel boundary.
     pub fn checkpoint(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
         let next = self.checkpoint_once(thread, mem);
+        self.publish_pending(thread);
         // What a handler's mask blocks is told before the handler runs.
         self.group.settle_mask(&mut thread.state);
         if let Some(tif) = thread.state.seat.tif() {
@@ -2479,6 +2492,8 @@ impl Kernel {
         {
             self.group.take_process(&mut thread.state);
         }
+        // Before it may stop below.
+        self.publish_pending(thread);
         if thread.state.pending.iter().any(|s| s.number == 18) {
             self.group.continue_stopped();
         }

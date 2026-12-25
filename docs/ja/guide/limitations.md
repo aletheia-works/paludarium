@@ -1469,9 +1469,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   持ちうるメモリーノード 4 個ごとに 16 進の 1 桁なので、`1` です。CI のランナーの Linux 7.0 は、
   カーネルのビルドで決まるノードの数だけ桁を出します。単体テストと、最新のカーネルでだけ動く
   差分テスト（[最新のカーネル](../design/quality#the-latest-kernel)）で確かめています。
-- **`status` の保留中のシグナル（実装中）**：`/proc/<pid>/status` の `ShdPnd` は常に 0 です。
-  Linux はプロセス全体に保留中のシグナルを示します。`SigPnd` には、そのうちスレッドが処理するために
-  受け取ったものも出ます。`rt_sigpending` は両方を返します。
 - **`status` の投機の項目（実装中）**：`/proc/<pid>/status` には `Speculation_Store_Bypass` と
   `SpeculationIndirectBranch` の行がありません。Linux では、CPU の投機的な実行をそのタスクで
   どう抑えているかを示します。

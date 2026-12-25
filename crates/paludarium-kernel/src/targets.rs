@@ -51,6 +51,9 @@ pub(crate) struct Tif {
     /// The generation each of `own` was sent in: a discard since then took
     /// it away, though the thread may still have it ([`Self::holds`]).
     born: [AtomicU64; 31],
+    /// The process's signals it took in and has not published yet, for
+    /// `/proc` ([`crate::ThreadGroup::shared_pending`]).
+    handed: AtomicU64,
     /// Its process is the init of a nested PID namespace, as its
     /// [`Targets`] say.
     unkillable: AtomicBool,
@@ -124,9 +127,23 @@ impl Tif {
         ignored: bool,
         discards: Option<&signals::Discards>,
     ) -> bool {
-        let bit = 1u64 << (number - 1);
-        let kept = self.blocked() & bit != 0 || self.traced.load(Ordering::SeqCst) || !ignored;
-        kept && !self.may_hold(number, discards)
+        self.keeps(number, ignored) && !self.may_hold(number, discards)
+    }
+    /// It takes in the process's signal `number`, under the lock of those
+    /// that wait for the process.
+    pub(crate) fn hand(&self, number: i32) {
+        self.handed.fetch_or(signals::bit(number), Ordering::SeqCst);
+    }
+    /// What it was handed is published.
+    pub(crate) fn hands_published(&self) {
+        self.handed.store(0, Ordering::SeqCst);
+    }
+    pub(crate) fn handed(&self) -> u64 {
+        self.handed.load(Ordering::SeqCst)
+    }
+    /// The part of [`Self::queues`] that `sig_ignored` decides.
+    pub(crate) fn keeps(&self, number: i32, ignored: bool) -> bool {
+        !ignored || self.blocked() & signals::bit(number) != 0 || self.traced()
     }
     pub(crate) fn blocked(&self) -> u64 {
         self.blocked.load(Ordering::SeqCst)

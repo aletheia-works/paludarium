@@ -4414,6 +4414,41 @@ fn dev_tty_is_there_without_a_controlling_terminal() {
     assert_eq!(f.ret(2, &[name, 0o302, 0o600]), errno(Errno::EEXIST));
     assert_eq!(f.ret(2, &[name, 0o200000]), errno(Errno::ENOTDIR));
 }
+/// `status` shows the signals pending for the thread alone apart from those
+/// for its process, but none that Linux drops as it is sent.
+#[test]
+fn status_tells_the_threads_pending_signals_from_the_processes() {
+    let mut f = fixture();
+    let (path, set, buf) = (DATA, DATA + 0x100, DATA + 0x1000);
+    f.mem
+        .write(GuestAddr(path), b"/proc/self/status\0")
+        .unwrap();
+    let shown = |f: &mut Fixture| {
+        let fd = f.ret(2, &[path, 0, 0]);
+        let n = f.ret(0, &[fd, buf, 4096]);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let mut text = vec![0; n as usize];
+        f.mem.read(GuestAddr(buf), &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        ["SigPnd:\t", "ShdPnd:\t"].map(|name| {
+            let line = text.lines().find_map(|line| line.strip_prefix(name));
+            u64::from_str_radix(line.unwrap(), 16).unwrap()
+        })
+    };
+    let (usr1, usr2) = (1 << 9, 1 << 11);
+    f.mem.write_u64(GuestAddr(set), usr1 | usr2).unwrap();
+    assert_eq!(f.ret(14, &[0, set, 0, 8]), 0); // block both
+    let (pid, tid) = (f.ret(39, &[]), f.ret(186, &[]));
+    assert_eq!(shown(&mut f), [0, 0]);
+    assert_eq!(f.ret(62, &[pid, 12]), 0); // kill
+    assert_eq!(shown(&mut f), [0, usr2]);
+    assert_eq!(f.ret(200, &[tid, 10]), 0); // tkill
+    assert_eq!(shown(&mut f), [usr1, usr2]);
+    // SIGCHLD is ignored by default, and is not blocked: each sends none.
+    assert_eq!(f.ret(62, &[pid, 17]), 0);
+    assert_eq!(f.ret(200, &[tid, 17]), 0);
+    assert_eq!(shown(&mut f), [usr1, usr2]);
+}
 #[test]
 fn file_size_limit_is_enforced_as_linux_does() {
     let mut f = fixture();

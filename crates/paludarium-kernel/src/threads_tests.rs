@@ -1802,6 +1802,37 @@ fn a_second_stop_signal_is_not_queued_until_sigcont_takes_the_first() {
         }
     }
 }
+/// `ShdPnd` has a signal of the process's as it waits, and once a thread took
+/// it in, before that thread publishes anything.
+#[test]
+fn a_process_signal_a_thread_takes_in_is_always_seen_pending() {
+    let (group, mut threads) = sleepers(&[1, 2]);
+    group.send_process_from(10, 9, 0).unwrap();
+    assert_eq!(group.shared_pending(), signals::bit(10));
+    let (inbox, state) = &mut threads[0];
+    group.drain_process(state);
+    assert_eq!(state.pending.len(), 1);
+    assert!(group.process_pending_signals().is_empty());
+    assert_eq!(group.shared_pending(), signals::bit(10));
+    assert_eq!(group.own_pending(1), 0);
+    // Published, it is no longer told here.
+    inbox.tif().hands_published();
+    assert_eq!(group.shared_pending(), 0);
+    // One ignored waits as the thread it names blocks it, until another
+    // takes it in to drop it.
+    let (inbox, state) = &mut threads[1];
+    state.signal_mask = signals::bit(28);
+    group.settle_mask(state);
+    inbox.drain(state);
+    let named = crate::targets::Sent::Thread(2);
+    group
+        .send_process_signal_to(signals::PendingSignal::user(28, 0), named)
+        .unwrap();
+    assert_eq!(group.shared_pending(), signals::bit(28));
+    group.drain_process(&mut threads[0].1);
+    assert!(group.process_pending_signals().is_empty());
+    assert_eq!(group.shared_pending(), 0);
+}
 #[test]
 fn a_thread_that_exits_or_blocks_a_signal_leaves_it_to_another() {
     let (group, mut threads) = sleepers(&[1, 2]);

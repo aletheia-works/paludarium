@@ -1880,10 +1880,6 @@ still follow 7.0 and are moving to master
   for each four of the nodes the kernel was built for. A unit test covers it,
   and a differential test on the latest kernel alone ([The latest
   kernel](../design/quality.md#the-latest-kernel)).
-- **Pending signals in `status` (in progress)**: `ShdPnd` in
-  `/proc/<pid>/status` is always 0, where Linux shows the signals pending
-  for the whole process, and `SigPnd` also shows those of them the thread has
-  taken in to handle. `rt_sigpending` gives both sets.
 - **Speculation in `status` (in progress)**: `/proc/<pid>/status` has no
   `Speculation_Store_Bypass` and `SpeculationIndirectBranch` lines, which
   tell on Linux how the CPU's speculation is held back for the task.

@@ -392,8 +392,10 @@ pub(crate) const TICK_NSEC: u64 = 1_000_000;
 pub(crate) struct PublicThread {
     pub name: [u8; 16],
     pub blocked: u64,
-    /// The signals pending for it.
+    /// The signals pending for it alone (Linux's `pending`).
     pub pending: u64,
+    /// The process's signals it took in, which still wait to be delivered.
+    pub taken_in: u64,
     pub credentials: crate::credentials::Credentials,
     pub memory: Option<paludarium_mmu::MemoryView>,
     pub files: crate::files::FilesView,
@@ -2969,6 +2971,14 @@ impl ThreadGroup {
         let old = self.tasks().entry(tid).public.replace(thread);
         drop(old);
     }
+    /// The signals of [`PublicThread`] `tid` that changed alone.
+    pub(crate) fn publish_pending(&self, tid: u32, pending: u64, taken_in: u64) {
+        let mut tasks = self.tasks();
+        let public = tasks.by_tid.get_mut(&tid).and_then(|t| t.public.as_mut());
+        if let Some(thread) = public {
+            (thread.pending, thread.taken_in) = (pending, taken_in);
+        }
+    }
     /// Renames thread `tid` to `name`, as `/proc` shows it at once and the
     /// thread takes at its next system call or checkpoint ([`Self::take_rename`]).
     /// A thread that is gone is not renamed.
@@ -3441,6 +3451,12 @@ impl ThreadGroup {
                 pending.signal_actions = local.signal_actions.clone();
                 while let Some(index) = signals::next_pending(&pending, false) {
                     let s = pending.pending.remove(index);
+                    // One it ignores is gone as it takes it in.
+                    if signals::wakes(local, &s)
+                        && let Some(tif) = local.seat.tif()
+                    {
+                        tif.hand(s.number);
+                    }
                     signals::queue(local, s);
                 }
             }
@@ -3571,6 +3587,23 @@ impl ThreadGroup {
                 .arrivals
                 .wrapping_sub(self.process_published.load(Ordering::SeqCst)),
         )
+    }
+    /// The signals pending for the whole process (Linux's `shared_pending`),
+    /// as `/proc` shows them: those that wait here and those a thread took
+    /// in, looked for in the order they go: here, in its hands
+    /// ([`crate::targets::Tif::hand`]) and published.
+    pub(crate) fn shared_pending(&self) -> u64 {
+        let waiting = self.process_pending_set().0;
+        self.threads().iter().fold(waiting, |set, &(tid, _)| {
+            let handed = self.member(tid).map_or(0, |inbox| inbox.tif().handed());
+            set | handed | self.public(tid).map_or(0, |thread| thread.taken_in)
+        })
+    }
+    /// The signals pending for thread `tid` alone (Linux's `pending`), as
+    /// `/proc` shows them: those it took in and those still to be.
+    pub(crate) fn own_pending(&self, tid: u32) -> u64 {
+        let waiting = self.member(tid).map_or(0, |inbox| inbox.directed_set());
+        waiting | self.public(tid).map_or(0, |thread| thread.pending)
     }
     /// Sets signal `n`'s action, which a thread changed in its own copy.
     /// An action made `SA_IMMUTABLE` since that thread last synced (another

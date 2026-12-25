@@ -188,6 +188,116 @@ static void since(const char *label, const char *base, const char *from) {
     check("uncover", umount("b/dir"));
 }
 
+/* Walks that cross no mount, from folders whose place has been covered since they
+   were opened, and among mounts in one another. */
+static char top_folder[64];
+static const char *in(const char *path) {
+    static char all[4][128];
+    static int next;
+    char *to = all[next++ % 4];
+    snprintf(to, sizeof all[0], "%s/b/r%s", top_folder, path);
+    return to;
+}
+static void put_on(const char *from, const char *at, unsigned long flags) {
+    check("walks mount", mount(from, at, "tmpfs", flags, NULL));
+}
+static uint64_t held_id(int fd) {
+    struct statx on = {0};
+    uint64_t id;
+    check("walks statx", statx(fd, "", AT_EMPTY_PATH, 0x1000, &on));
+    memcpy(&id, (const char *)&on + 144, sizeof id);
+    return id;
+}
+static void file(const char *path) { check(path, close(open(path, O_CREAT | O_WRONLY, 0644))); }
+/* `held` is the mount the walk starts on, or 0 where the emulator opens another
+   file than Linux (see limitations.md), which is not printed then. */
+static void go(const char *label, int dir, const char *path, uint64_t resolve, uint64_t held) {
+    for (int by = 0; by < 2; by++) {
+        uint64_t how[3] = {O_RDONLY, 0, resolve};
+        check("walks enter", fchdir(dir));
+        long fd = syscall(437, by ? AT_FDCWD : dir, path, how, sizeof how);
+        int error = fd < 0 ? errno : 0;
+        const char *on = fd < 0 || !held ? "" : held_id((int)fd) == held ? " held" : " another";
+        if (fd >= 0) close((int)fd);
+        printf("%s | %s with %d by %s: %d%s\n", label, path, (int)resolve, by ? "cwd" : "fd", error, on);
+    }
+}
+static void tree(const char *at) {
+    char path[160];
+    static const char *const folders[] = {"", "/child"}, *const files_[] = {"/name", "/child/f"};
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s%s", at, folders[i]);
+        mkdir(path, 0755);
+    }
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s%s", at, files_[i]);
+        file(path);
+    }
+    snprintf(path, sizeof path, "%s/abs", at);
+    check("walks link", symlink("/name", path));
+}
+static void walks_that_cross_none(const char *dir) {
+    char label[96];
+    snprintf(top_folder, sizeof top_folder, "%s", dir);
+    check("walks folder", mkdir("b/r", 0755));
+    for (int kind = 0; kind < 2; kind++) {
+        unsigned long flags = kind ? MS_BIND : 0;
+        const char *of = kind ? "bind" : "tmpfs";
+        put_on("walks", in(""), 0);
+        mkdir(in("/a"), 0755), mkdir(in("/x"), 0755), mkdir(in("/x/b"), 0755);
+        put_on(in("/x"), in("/a"), flags);
+        mkdir(in("/a/b"), 0755);
+        put_on(in("/x"), in("/a/b"), flags);
+        file(in("/a/b/f"));
+        static const char *const starts[] = {"/", "/a", "/a/b"};
+        static const char *const paths[3][3] = {{"a", "a/b", "a/b/f"}, {"b", "b/f", "b/.."}, {"f", "..", "../.."}};
+        for (int i = 0; i < 3; i++) {
+            int at = open(in(starts[i]), O_RDONLY | O_DIRECTORY);
+            check("walks open", at < 0);
+            uint64_t held = held_id(at);
+            snprintf(label, sizeof label, "nested %s from %s", of, starts[i]);
+            for (int j = 0; j < 3; j++) go(label, at, paths[i][j], 1, held);
+            close(at);
+        }
+        check("walks back", chdir(dir));
+        check("walks off", umount2(in(""), MNT_DETACH));
+    }
+    static const char *const covers[] = {"itself", "another", "tmpfs"}, *const childs[] = {"none", "on the cover", "below"};
+    for (int cover = 0; cover < 3; cover++)
+        for (int child = 0; child < 3; child++) {
+            put_on("walks", in(""), 0);
+            mkdir(in("/dir"), 0755), mkdir(in("/other"), 0755);
+            tree(in("/dir")), tree(in("/other"));
+            if (child == 2) put_on("t", in("/dir/child"), 0), file(in("/dir/child/f"));
+            int at[2];
+            uint64_t held[2];
+            at[0] = open(in("/dir"), O_RDONLY | O_DIRECTORY);
+            held[0] = held_id(at[0]);
+            put_on(in(cover == 1 ? "/other" : "/dir"), in("/dir"), cover == 2 ? 0 : MS_BIND);
+            if (cover == 2) tree(in("/dir"));
+            if (child == 1) put_on("t", in("/dir/child"), 0), file(in("/dir/child/f"));
+            at[1] = open(in("/dir"), O_RDONLY | O_DIRECTORY);
+            held[1] = held_id(at[1]);
+            static const struct {
+                const char *path;
+                int resolve;
+            } walks[] = {{"name", 1}, {"child", 1}, {"child/f", 1}, {"abs", 0x11}, {"/name", 0x11}, {"abs", 0x10}, {"child/../name", 1}, {"..", 0x11}, {"../name", 0x11}, {"../name", 0x10}};
+            for (int when = 0; when < 2; when++) {
+                snprintf(label, sizeof label, "%s covers, child %s, %s", covers[cover], childs[child], when ? "after" : "before");
+                for (int i = 0; i < 10; i++) {
+                    /* A name from the covered folder leads to the cover's file here, and to
+                       a mount there (see limitations.md). */
+                    if (!when && child == 1 && !strncmp(walks[i].path, "child", 5) && !strstr(walks[i].path, "..")) continue;
+                    go(label, at[when], walks[i].path, walks[i].resolve, when ? held[when] : 0);
+                }
+                close(at[when]);
+            }
+            check("walks back", chdir(dir));
+            check("walks off", umount2(in(""), MNT_DETACH));
+        }
+    check("walks folder gone", rmdir("b/r"));
+}
+
 int main(void) {
     char dir[] = "/tmp/link-mounts-XXXXXX";
     struct stat s;
@@ -303,6 +413,7 @@ int main(void) {
     since("itself", dir, "b/dir");
     since("another folder", dir, "b/other");
     since("a tmpfs", dir, NULL);
+    walks_that_cross_none(dir);
     check("clean", umount("a/e") || umount("c") || rmdir("c") || unlink("twice") || umount("a") || umount("b") || rmdir("a") || rmdir("b") || chdir("/") || rmdir(dir));
     printf("the end\n");
     return 0;

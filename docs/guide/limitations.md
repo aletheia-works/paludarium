@@ -2411,7 +2411,8 @@ still follow 7.0 and are moving to master
   A name opened from a directory that something has since been mounted on
   (`openat` with its descriptor, a relative path in it as the working
   directory) is looked up in what covers it, where Linux opens the file of the
-  covered directory. This is being implemented.
+  covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
+  name leads to a mount on what covers the directory. This is being implemented.
   The mounts from start-up (the root and each `--mount`) cannot be
   unmounted: `umount2` gives `EINVAL` when one is locked (in a mount
   namespace a new user namespace made, where the root is locked too, as

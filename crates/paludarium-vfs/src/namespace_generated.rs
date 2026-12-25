@@ -928,10 +928,21 @@ impl NamespacedFs {
             .iter()
             .find(|e| e.token.unique == unique)
             .is_some_and(|below| {
-                entries
-                    .iter()
-                    .any(|e| e.parent == below.id() && e.id() != below.id() && e.point == place)
+                entries.iter().any(|e| {
+                    let on_it =
+                        e.parent == below.id() || Self::from_start_up_in(&entries, e, below);
+                    on_it && e.id() != below.id() && e.point == place
+                })
             })
+    }
+    /// Whether `e` is on `around`, both where they were from start-up: the
+    /// table gives each of those the first one for its parent.
+    fn from_start_up_in(entries: &[Entry], e: &Entry, around: &Entry) -> bool {
+        let stays = |m: &Entry| m.start_up && entries.first().is_some_and(|f| f.id() == m.parent);
+        let inside = |m: &Entry| within(&e.point, &m.point) && e.point != m.point;
+        (stays(e) && stays(around) && inside(around))
+            && !(entries.iter())
+                .any(|m| stays(m) && inside(m) && m.point.len() > around.point.len())
     }
     /// What keeps the mount whose unique ID is `unique` in use, whatever is
     /// mounted on top of it now: `None` where the namespace has no such mount.

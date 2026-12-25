@@ -770,3 +770,289 @@ fn a_walk_that_crosses_no_mount_starts_on_the_mount_its_folder_is_held_on() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+/// The mounts of a machine as Linux keeps them, each on a place of another, and
+/// the walk of a path from a directory of one of them.
+struct Model(Vec<(&'static str, usize)>);
+impl Model {
+    /// The mount on top at `place` of the mount `on`.
+    fn top(&self, mut on: usize, place: &str) -> usize {
+        while let Some(over) = (1..self.0.len()).find(|&m| self.0[m] == (place, on)) {
+            on = over;
+        }
+        on
+    }
+    /// Whether a walk with `RESOLVE_NO_XDEV` and `resolve` of `path` from
+    /// `start`, a directory of the mount `on`, reaches its end.
+    fn reaches(&self, mut on: usize, start: &str, path: &str, resolve: u64) -> bool {
+        let (beneath, in_root) = (resolve & 8 != 0, resolve & 0x10 != 0);
+        let root = if beneath || in_root { start } else { "/" };
+        // A path from the process's root starts there, and not at `start`.
+        if path.starts_with('/') && root == "/" {
+            on = self.top(0, "/");
+        }
+        let mut place = start.to_owned();
+        let mut pending: Vec<String> = Vec::new();
+        let mut next = path.to_owned();
+        loop {
+            if next.starts_with('/') {
+                // Back to the root, the process's or the walk's own.
+                if beneath || !in_root && self.top(0, "/") != on {
+                    return false;
+                }
+                root.clone_into(&mut place);
+            }
+            pending.extend(next.rsplit('/').map(str::to_owned));
+            next.clear();
+            while let Some(name) = pending.pop() {
+                match &name[..] {
+                    "" | "." => continue,
+                    ".." if place == root => {
+                        if beneath {
+                            return false;
+                        }
+                    }
+                    ".." if on != 0 && place == self.0[on].0 => return false,
+                    ".." => {
+                        let end = place.rfind('/').unwrap().max(1);
+                        place.truncate(end);
+                    }
+                    _ => {
+                        if place != "/" {
+                            place.push('/');
+                        }
+                        place.push_str(&name);
+                    }
+                }
+                if self.top(on, &place) != on {
+                    return false;
+                }
+                if name == "abs" || name == "back" {
+                    let end = place.rfind('/').unwrap().max(1);
+                    place.truncate(end);
+                    next = if name == "abs" {
+                        "/name"
+                    } else {
+                        "../dir/name"
+                    }
+                    .into();
+                    break;
+                }
+            }
+            if next.is_empty() {
+                return true;
+            }
+        }
+    }
+}
+/// What each directory of the walks below holds.
+const FOLDERS: [&str; 11] = [
+    "",
+    "/child",
+    "/child/dir",
+    "/sub",
+    "/sub/dir",
+    "/dir",
+    "/dir/child",
+    "/dir/child/dir",
+    "/dir/sub",
+    "/dir/sub/dir",
+    "/dir/dir",
+];
+/// A walk that crosses no mount goes as the model's does, wherever its directory
+/// is, whatever covers that since it was opened, and whatever else is mounted
+/// there: from a descriptor and from the working directory.
+#[test]
+fn a_walk_that_crosses_no_mount_goes_as_on_a_tree_of_mounts() {
+    const FCHDIR: u64 = 81;
+    const OPENAT2: u64 = 437;
+    let filled = |fs: &MemFs, folders: &[&str]| {
+        for folder in folders {
+            if !folder.is_empty() {
+                fs.mkdir(folder.as_bytes(), 0o755).unwrap();
+            }
+            for file in ["name", "f"] {
+                drop(
+                    fs.open(format!("{folder}/{file}").as_bytes(), 0o102, 0o644)
+                        .unwrap(),
+                );
+            }
+            for (to, link) in [("/name", "abs"), ("../dir/name", "back")] {
+                let link = format!("{folder}/{link}");
+                fs.symlink(to.as_bytes(), link.as_bytes()).unwrap();
+            }
+        }
+    };
+    let fill = |e: &mut Env, at: &str, folders: &[&str]| {
+        for folder in folders {
+            let made = e.on(MKDIR, &format!("{at}{folder}"), [0o755, 0]);
+            assert!(made == 0 || made == -17, "{at}{folder}: {made}");
+            for file in ["name", "f"] {
+                assert_eq!(
+                    e.on(MKNOD, &format!("{at}{folder}/{file}"), [0o100_644, 0]),
+                    0
+                );
+            }
+            for (to, link) in [("/name", "abs"), ("../dir/name", "back")] {
+                assert_eq!(e.two(SYMLINK, to, &format!("{at}{folder}/{link}")), 0);
+            }
+        }
+    };
+    // The folders of what is on `/m/dir`, and of what is on `child` there.
+    let inside = ["", "/child", "/child/dir", "/sub", "/sub/dir", "/dir"];
+    let least = ["", "/dir"];
+    let mut wrong = Vec::new();
+    let mut walks = 0;
+    for kind in ["none", "start-up", "tmpfs", "bind"] {
+        for below in [false, true] {
+            for cover in ["none", "itself", "bind", "tmpfs", "two"] {
+                for on_cover in [false, true] {
+                    if kind == "none" && below || cover == "none" && on_cover {
+                        continue;
+                    }
+                    let mut model = Model(vec![("/", 0)]);
+                    let mut e = Env::new();
+                    let mount = |e: &mut Env, from: &str, at: &str| {
+                        let bind = if from == "tmpfs" { 0 } else { 4096 };
+                        let (from, on, kind) = (e.put(1, from), e.put(2, at), e.put(3, "tmpfs"));
+                        assert_eq!(e.call(MOUNT, [from, on, kind, bind, 0]), 0, "{at}");
+                    };
+                    if kind == "start-up" {
+                        let mut fs = MountedFs::new(MemFs::new());
+                        let outer = MemFs::new();
+                        filled(&outer, &FOLDERS);
+                        fs.mount(b"/m".to_vec(), Arc::new(Disk(outer))).unwrap();
+                        if below {
+                            let inner = MemFs::new();
+                            filled(&inner, &least);
+                            (fs.mount(b"/m/dir/child".to_vec(), Arc::new(Disk(inner)))).unwrap();
+                        }
+                        e.k.files.set_file_system(Arc::new(fs));
+                    }
+                    assert_eq!(e.on(MKNOD, "/name", [0o100_644, 0]), 0);
+                    fill(&mut e, "/dir", &[""]);
+                    fill(&mut e, "/source", &FOLDERS);
+                    let from = if kind == "tmpfs" { "tmpfs" } else { "/source" };
+                    match kind {
+                        "none" => fill(&mut e, "/m", &FOLDERS),
+                        "start-up" => {}
+                        _ => {
+                            assert_eq!(e.on(MKDIR, "/m", [0o755, 0]), 0);
+                            mount(&mut e, from, "/m");
+                            if kind == "tmpfs" {
+                                fill(&mut e, "/m", &FOLDERS);
+                            }
+                            if below {
+                                mount(&mut e, from, "/m/dir/child");
+                                if kind == "tmpfs" {
+                                    fill(&mut e, "/m/dir/child", &least);
+                                }
+                            }
+                        }
+                    }
+                    let held = usize::from(kind != "none");
+                    if kind != "none" {
+                        model.0.push(("/m", 0));
+                    }
+                    if below {
+                        model.0.push(("/m/dir/child", held));
+                    }
+                    let starts = ["/m", "/m/dir", "/m/dir/sub"];
+                    let open = |e: &mut Env| {
+                        starts.map(|path| {
+                            let fd = e.on(OPEN, path, [0o200_000, 0]);
+                            assert!(fd >= 0, "{path}: {fd}");
+                            fd as u64
+                        })
+                    };
+                    let before = open(&mut e);
+                    let mut top = held;
+                    let covers: &[&str] = match cover {
+                        "none" => &[],
+                        "itself" => &["/m/dir"],
+                        "bind" => &["/source/dir"],
+                        "tmpfs" => &["tmpfs"],
+                        _ => &["tmpfs", "/source/dir"],
+                    };
+                    for from in covers {
+                        mount(&mut e, from, "/m/dir");
+                        if *from == "tmpfs" {
+                            fill(&mut e, "/m/dir", &inside);
+                        }
+                        model.0.push(("/m/dir", top));
+                        top = model.0.len() - 1;
+                    }
+                    if on_cover {
+                        mount(&mut e, "tmpfs", "/m/dir/child");
+                        fill(&mut e, "/m/dir/child", &least);
+                        model.0.push(("/m/dir/child", top));
+                    }
+                    let after = open(&mut e);
+                    let paths = [
+                        ".",
+                        "..",
+                        "name",
+                        "child",
+                        "child/f",
+                        "child/..",
+                        "child/dir/f",
+                        "sub/../name",
+                        "../name",
+                        "../dir/name",
+                        "../..",
+                        "abs",
+                        "back",
+                        "/name",
+                        "dir/../f",
+                    ];
+                    for (i, start) in starts.into_iter().enumerate() {
+                        for (when, dir) in [("before", before[i]), ("after", after[i])] {
+                            // `/m` is never covered; what is in `/m/dir` may be.
+                            let on = if when == "after" && i > 0 { top } else { held };
+                            for path in paths {
+                                // The files that each directory has.
+                                let short = i == 2
+                                    && (path.contains("child")
+                                        || path.contains("sub")
+                                        || path.starts_with("dir"));
+                                if short {
+                                    continue;
+                                }
+                                for resolve in [1, 9, 0x11] {
+                                    let reaches = model.reaches(on, start, path, resolve);
+                                    // Listed in `limitations.md`: from a covered directory a
+                                    // name leads to the cover's files, so not to a mount there.
+                                    let hidden = on != top && i > 0 && on_cover;
+                                    for by in ["descriptor", "working folder"] {
+                                        let from = if by == "descriptor" { dir } else { HERE };
+                                        assert_eq!(e.call(FCHDIR, [dir, 0, 0, 0, 0]), 0);
+                                        for (i, word) in [0, 0, resolve].into_iter().enumerate() {
+                                            e.m.write_u64(GuestAddr(OUT + i as u64 * 8), word)
+                                                .unwrap();
+                                        }
+                                        let at = e.put(0, path);
+                                        let got = e.call(OPENAT2, [from, at, OUT, 24, 0]);
+                                        if got >= 0 {
+                                            e.call(CLOSE, [got as u64, 0, 0, 0, 0]);
+                                        }
+                                        walks += 1;
+                                        let listed =
+                                            hidden && path.starts_with("child") && got == -18;
+                                        if got.min(0) != if reaches { 0 } else { -18 } && !listed {
+                                            wrong.push(format!("{kind}, below {below}, {cover} on it, on that {on_cover}: {path} with {resolve} from {start} opened {when} by {by}: {got}, not {reaches}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {walks}\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}

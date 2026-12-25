@@ -2083,8 +2083,11 @@ impl Files {
     /// file's own path ([`Self::through_generated`]), its last link not
     /// followed.
     pub(crate) fn path(&self, dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
-        let p = self.named(dir, p)?;
-        Ok(match self.through_generated(&p, false) {
+        Ok(self.reached_by(self.named(dir, p)?))
+    }
+    /// [`Self::path`] of `p` as [`Self::named`] gave it.
+    fn reached_by(&self, p: Vec<u8>) -> Vec<u8> {
+        match self.through_generated(&p, false) {
             // A slash after its name goes on to what a link leads to.
             Some((mut file, _)) if p.ends_with(b"/") && !file.ends_with(b"/") => {
                 file.push(b'/');
@@ -2092,7 +2095,7 @@ impl Files {
             }
             Some((file, _)) => file,
             None => p,
-        })
+        }
     }
     /// Where the kernel finds the file at `p`, a path from the machine's
     /// root (its last link followed with `follow`), when a bind mount
@@ -2148,14 +2151,18 @@ impl Files {
     pub(crate) fn named(&self, dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         let root = self.root();
         let joined = self.joined(&root, dir, p)?;
+        Ok(self.kept_in(&root, joined))
+    }
+    /// `joined` where its `..` stops at `root`.
+    fn kept_in(&self, root: &[u8], joined: Vec<u8>) -> Vec<u8> {
         if root == b"/" {
-            return Ok(joined);
+            return joined;
         }
-        match paludarium_vfs::normalize_in(&root, &joined) {
+        match paludarium_vfs::normalize_in(root, &joined) {
             Ok(kept) if paludarium_vfs::normalize_path(&joined).ok() != Some(kept.clone()) => {
-                Ok(self.climbed(&root, &joined))
+                self.climbed(root, &joined)
             }
-            _ => Ok(joined),
+            _ => joined,
         }
     }
     /// [`Self::named`] for a call that makes or removes the last name: when
@@ -2416,6 +2423,33 @@ impl Files {
         Ok(Some(GoneEnd { below, task, path }))
     }
     fn joined(&self, root: &[u8], dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
+        let from = if matches!(p.first(), None | Some(b'/')) {
+            None
+        } else if dir as i32 == -100 {
+            // Failfs's root refuses every lookup, `.` and `..` too.
+            Some(WalkFrom::Cwd(self.cwd_path()?, None))
+        } else {
+            Some(WalkFrom::Descriptor(Box::new(self.descriptor(dir)?)))
+        };
+        self.joined_from(root, from, p)
+    }
+    /// What `dir` is now: another thread may change the working directory, or
+    /// open another file by the descriptor's number, while a walk goes on.
+    fn walk_from(&self, dir: u64) -> Result<WalkFrom, Errno> {
+        Ok(if dir as i32 == -100 {
+            let (cwd, on) = self.cwd_place()?;
+            WalkFrom::Cwd(cwd, on)
+        } else {
+            WalkFrom::Descriptor(Box::new(self.descriptor(dir)?))
+        })
+    }
+    /// [`Self::joined`] from what its `dir` was: none for an absolute `p`.
+    fn joined_from(
+        &self,
+        root: &[u8],
+        from: Option<WalkFrom>,
+        p: Vec<u8>,
+    ) -> Result<Vec<u8>, Errno> {
         if p.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -2457,74 +2491,78 @@ impl Files {
             }
             return Ok(at);
         }
-        let mut base = if dir as i32 == -100 {
-            // Failfs's root refuses every lookup, `.` and `..` too.
-            let cwd = self.cwd_path()?;
-            if self.cwd_task_gone() {
-                let task = self
-                    .cwd_task
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                walk_gone_or(task.as_ref(), &cwd, &p, cwd == root, named)?;
-            }
-            if let Some(out) = &left.cwd {
-                if let OutWalk::Leaves(p) = walk_out(&*self.machine_fs(), root, &cwd, &p, false)? {
-                    return self.joined(root, dir, p);
+        let mut base = match from.ok_or(Errno::ENOENT)? {
+            WalkFrom::Cwd(cwd, _) => {
+                if self.cwd_task_gone() {
+                    let task = self
+                        .cwd_task
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    walk_gone_or(task.as_ref(), &cwd, &p, cwd == root, named)?;
                 }
-                // Below a root that left the same mount, `d_path` reaches
-                // the root first and names the file from it.
-                let from_root = left
-                    .root
-                    .as_ref()
-                    .is_some_and(|left| left.point == out.point)
-                    && below(&cwd, root).is_some();
-                if !from_root {
+                if let Some(out) = &left.cwd {
+                    if let OutWalk::Leaves(p) =
+                        walk_out(&*self.machine_fs(), root, &cwd, &p, false)?
+                    {
+                        return self.joined_from(root, None, p);
+                    }
+                    // Below a root that left the same mount, `d_path` reaches
+                    // the root first and names the file from it.
+                    let from_root = left
+                        .root
+                        .as_ref()
+                        .is_some_and(|left| left.point == out.point)
+                        && below(&cwd, root).is_some();
+                    if !from_root {
+                        crate::page_cache::walking_from_out(Some(crate::page_cache::OutStart {
+                            from: cwd.clone(),
+                            point: out.point.clone(),
+                            root: out.root.clone(),
+                        }));
+                    }
+                }
+                cwd
+            }
+            WalkFrom::Descriptor(d) => {
+                // A directory of a task that is gone is one still, though its
+                // `getattr` may fail (`fd`'s, `ENOENT`).
+                if !proc_task_gone(&d) && d.file.stat()?.mode & 0o170000 != 0o040000 {
+                    return Err(Errno::ENOTDIR);
+                }
+                if proc_task_gone(&d) {
+                    let at = d.shown.as_deref().unwrap_or(&d.path);
+                    let task = d
+                        .file
+                        .as_any()
+                        .and_then(|any| any.downcast_ref::<crate::proc::OwnDirectory>())
+                        .and_then(crate::proc::OwnDirectory::task);
+                    // Below its process's by its path in `/proc`, whatever mount
+                    // it was opened through.
+                    walk_gone_or(task, &d.path, &p, at == root, named)?;
+                }
+                let left = d.file.left_mount();
+                // One opened through a mount of a generated directory goes on
+                // from where that mount shows it, through the mount again.
+                let base = d
+                    .shown
+                    .clone()
+                    .or_else(|| d.file.guest_path_hint())
+                    .unwrap_or(d.path);
+                if let Some((point, mount_root)) = left {
+                    if let OutWalk::Leaves(p) =
+                        walk_out(&*self.machine_fs(), root, &base, &p, false)?
+                    {
+                        return self.joined_from(root, None, p);
+                    }
                     crate::page_cache::walking_from_out(Some(crate::page_cache::OutStart {
-                        from: cwd.clone(),
-                        point: out.point.clone(),
-                        root: out.root.clone(),
+                        from: base.clone(),
+                        point,
+                        root: mount_root,
                     }));
                 }
+                base
             }
-            cwd
-        } else {
-            let d = self.descriptor(dir)?;
-            // A directory of a task that is gone is one still, though its
-            // `getattr` may fail (`fd`'s, `ENOENT`).
-            if !proc_task_gone(&d) && d.file.stat()?.mode & 0o170000 != 0o040000 {
-                return Err(Errno::ENOTDIR);
-            }
-            if proc_task_gone(&d) {
-                let at = d.shown.as_deref().unwrap_or(&d.path);
-                let task = d
-                    .file
-                    .as_any()
-                    .and_then(|any| any.downcast_ref::<crate::proc::OwnDirectory>())
-                    .and_then(crate::proc::OwnDirectory::task);
-                // Below its process's by its path in `/proc`, whatever mount
-                // it was opened through.
-                walk_gone_or(task, &d.path, &p, at == root, named)?;
-            }
-            let left = d.file.left_mount();
-            // One opened through a mount of a generated directory goes on
-            // from where that mount shows it, through the mount again.
-            let base = d
-                .shown
-                .clone()
-                .or_else(|| d.file.guest_path_hint())
-                .unwrap_or(d.path);
-            if let Some((point, mount_root)) = left {
-                if let OutWalk::Leaves(p) = walk_out(&*self.machine_fs(), root, &base, &p, false)? {
-                    return self.joined(root, dir, p);
-                }
-                crate::page_cache::walking_from_out(Some(crate::page_cache::OutStart {
-                    from: base.clone(),
-                    point,
-                    root: mount_root,
-                }));
-            }
-            base
         };
         if base.last() != Some(&b'/') {
             base.push(b'/')
@@ -13970,6 +14008,13 @@ pub(crate) fn open_how(
     };
     Ok((flags, resolve & !RESOLVE_CACHED | regular, raw))
 }
+/// What a walk starts from, read once.
+#[derive(Clone)]
+enum WalkFrom {
+    /// The working directory, with the unique ID of the mount it is on.
+    Cwd(Vec<u8>, Option<u64>),
+    Descriptor(Box<Descriptor>),
+}
 /// The proc file system a walk is in, none for what is seen at `/proc`.
 type ProcView = Option<InProc>;
 /// One that is mounted, which a walk came into by a descriptor of a file in it
@@ -14004,11 +14049,11 @@ impl InProc {
         };
         Some((file, here))
     }
-    /// That of the working directory, with its path there.
-    fn of_cwd(files: &Files) -> Option<(Vec<u8>, Self)> {
-        let (cwd, on) = files.cwd_place().ok()?;
-        let (on, namespaced) = (on?, files.namespaced());
-        let at = namespaced.generated_on(on, &cwd)?;
+    /// That of the working directory `cwd`, on the mount whose unique ID is
+    /// `on`, with its path there.
+    fn of_cwd(files: &Files, cwd: &[u8], on: u64) -> Option<(Vec<u8>, Self)> {
+        let namespaced = files.namespaced();
+        let at = namespaced.generated_on(on, cwd)?;
         let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
         let here = Self {
             view: Some(view.filter(|_| in_proc(&at.file))?),
@@ -14095,45 +14140,48 @@ fn mount_of_name(c: &Context<'_>, path: &[u8]) -> u64 {
     let end = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
     (c.files.fs()).mount_id_at(&path[..end.max(1).min(path.len())], true)
 }
-/// The mount a walk that crosses none (`RESOLVE_NO_XDEV`) starts on and so
-/// stays on, whatever covers the directory it starts in since that was opened.
-/// Each step, to a name or by `..`, goes on to what covers the place it comes to
-///: the walk may start in a covered directory, but one that
-/// comes to it, or back to it, is on the mount on top.
-struct StaysOn {
+/// The mount a walk that crosses none (`RESOLVE_NO_XDEV`) is on from its start
+/// to its end, whatever covers the directory it starts in since that was
+/// opened. Each step, to a name or by `..`, goes on to what covers the place it
+/// comes to: the walk may start in a covered directory, but one that comes to
+/// it, or back to it, is on the mount on top.
+struct WalkedMount {
     id: u64,
+    unique: u64,
+    /// Where it is mounted.
     at: Vec<u8>,
-    /// Where other mounts are on it.
-    others: Vec<Vec<u8>>,
 }
-impl StaysOn {
-    /// That of the directory `dir`, a descriptor's or the working one; none for
-    /// a mount that is nowhere in the caller's namespace.
-    fn of(c: &Context<'_>, dir: u64) -> Result<Option<Self>, Errno> {
-        let mounts = c.files.fs().mounts();
-        let own = if dir as i32 == -100 {
-            let (_, on) = c.files.cwd_place()?;
-            on.and_then(|on| mounts.iter().find(|m| m.unique == on))
-        } else {
-            let on = c.files.descriptor(dir)?.file.mount_held();
-            on.and_then(|on| mounts.iter().find(|m| m.id == on))
+impl WalkedMount {
+    /// That of what a walk starts from; none for a mount that is nowhere in the
+    /// caller's namespace.
+    fn of(c: &Context<'_>, from: &WalkFrom) -> Option<Self> {
+        let (id, unique) = match from {
+            WalkFrom::Cwd(_, on) => (None, Some((*on)?)),
+            WalkFrom::Descriptor(d) => (Some(d.file.mount_held()?), None),
         };
-        Ok(own.map(|own| {
-            let on_it = |m: &&paludarium_vfs::MountPoint| m.parent == own.id && m.id != own.id;
-            Self {
-                id: own.id,
-                at: own.path.clone(),
-                others: (mounts.iter().filter(on_it))
-                    .map(|m| m.path.clone())
-                    .collect(),
-            }
-        }))
+        let mut mounts = c.files.namespaced().mounts().into_iter();
+        let own = mounts.find(|m| id.map_or(unique == Some(m.unique), |id| id == m.id))?;
+        Some(Self {
+            id: own.id,
+            unique: own.unique,
+            at: own.path,
+        })
     }
-    /// Whether the step from its `here` to `to`, a name there or the parent,
-    /// leaves it.
-    fn left(&self, here: &[u8], to: &[u8]) -> bool {
+    /// Whether the step from its `here` to `to`, a name there or the directory
+    /// above, leaves it.
+    fn left(&self, c: &Context<'_>, here: &[u8], to: &[u8]) -> bool {
+        let (shown, next) = (mount_of(c, here), mount_of(c, to));
+        if shown == self.id {
+            return next != shown;
+        }
+        // Something covers `here`, so the paths tell of the cover alone. The
+        // open goes by them too, so it must not come to a mount on the cover.
         let up = to.len() < here.len();
-        up && self.at == here || self.others.iter().any(|other| other == to)
+        up && self.at == here || self.covered(c, to) || !up && next != shown
+    }
+    /// Whether another mount is on its `place`.
+    fn covered(&self, c: &Context<'_>, place: &[u8]) -> bool {
+        c.files.namespaced().covered_on(self.unique, place)
     }
 }
 /// The path `openat2` opens for `raw` from `dir` with the `RESOLVE_*` flags
@@ -14184,20 +14232,22 @@ fn resolve_scoped(
     // kernel's own, or that of the directory it starts in. What was looked at
     // before may have entered another.
     crate::proc_mounts::restore(None);
-    let mut start = paludarium_vfs::normalize_path(&c.files.path(dir, b".".to_vec())?)?;
+    // One value for the whole walk: other threads may change what `dir` is.
+    let from = c.files.walk_from(dir)?;
+    let own_root = c.files.root();
+    let start = (c.files).joined_from(&own_root, Some(from.clone()), b".".to_vec())?;
+    let start = c.files.reached_by(c.files.kept_in(&own_root, start));
+    let mut start = paludarium_vfs::normalize_path(&start)?;
     // In a mounted proc file system it is the one that the directory is in,
     // whatever is mounted over its place now.
-    let mut view = if dir as i32 == -100 {
-        InProc::of_cwd(c.files).map(|(cwd, view)| {
-            start = cwd;
-            view
-        })
-    } else {
-        InProc::of(c.files, &c.files.descriptor(dir)?).map(|(file, view)| {
-            start = file;
-            view
-        })
+    let own = match &from {
+        WalkFrom::Cwd(cwd, on) => on.and_then(|on| InProc::of_cwd(c.files, cwd, on)),
+        WalkFrom::Descriptor(d) => InProc::of(c.files, d),
     };
+    let mut view = own.map(|(file, view)| {
+        start = file;
+        view
+    });
     if raw.first() == Some(&b'/') && !scoped {
         view = None;
     }
@@ -14208,15 +14258,11 @@ fn resolve_scoped(
         && view.is_none()
         && (scoped || raw.first() != Some(&b'/'))
     {
-        StaysOn::of(c, dir)?
+        WalkedMount::of(c, &from)
     } else {
         None
     };
-    let mut root = split(&if scoped {
-        start.clone()
-    } else {
-        c.files.root()
-    });
+    let mut root = split(if scoped { &start } else { &own_root });
     // Where a scoped walk starts again.
     let first = (root.clone(), view.clone());
     let mut parts = if raw.first() == Some(&b'/') {
@@ -14304,6 +14350,9 @@ fn resolve_scoped(
                         return Err(EXDEV);
                     }
                     // What covers the directory it comes back to is on top of it.
+                    if on.as_ref().is_some_and(|on| on.covered(c, &here)) {
+                        return Err(EXDEV);
+                    }
                     if covered(&view, &here) {
                         parts = leave(&mut view, &here, &mut root)?;
                     }
@@ -14322,7 +14371,7 @@ fn resolve_scoped(
                 let here = join(&parts);
                 let parent = join(&parts[..parts.len() - 1]);
                 let crossed = || match &on {
-                    Some(on) => on.left(&here, &parent),
+                    Some(on) => on.left(c, &here, &parent),
                     None => mount_of(c, &parent) != mount_of(c, &here),
                 };
                 if resolve & RESOLVE_NO_XDEV != 0 && crossed() {
@@ -14343,7 +14392,7 @@ fn resolve_scoped(
             candidate = join(&parts);
         }
         let crossed = || match &on {
-            Some(on) => on.left(&here, &candidate),
+            Some(on) => on.left(c, &here, &candidate),
             None => mount_of(c, &candidate) != mount_of(c, &here),
         };
         if resolve & RESOLVE_NO_XDEV != 0 && crossed() {
@@ -14465,15 +14514,14 @@ fn resolve_scoped(
             if resolve & RESOLVE_BENEATH != 0 {
                 return Err(EXDEV);
             }
-            if resolve & RESOLVE_NO_XDEV != 0
-                && on
-                    .as_ref()
-                    .map_or_else(|| mount_of(c, &join(&parts)), |on| on.id)
-                    != mount_of(c, &join(&root))
-            {
+            // A scoped walk's root is where it started, on the same mount.
+            let elsewhere = || match &on {
+                Some(on) => !scoped && on.id != mount_of(c, &join(&root)),
+                None => mount_of(c, &join(&parts)) != mount_of(c, &join(&root)),
+            };
+            if resolve & RESOLVE_NO_XDEV != 0 && elsewhere() {
                 return Err(EXDEV);
             }
-            // A scoped walk's root is on the mount it started on.
             if scoped {
                 (root, view) = first.clone();
             } else {

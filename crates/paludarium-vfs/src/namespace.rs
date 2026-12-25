@@ -340,6 +340,12 @@ impl MountPin {
     pub fn unique(&self) -> u64 {
         self.0.token().unique
     }
+    /// Whether it was unmounted while a working directory or a root was on it,
+    /// and is alone since: nothing is above its root.
+    #[must_use]
+    pub fn unmounted(&self) -> bool {
+        self.0.token().unmounted.load(Ordering::SeqCst)
+    }
     /// A pin of `token`'s mount; with `writer` one that writes to it.
     fn new(token: &Arc<Token>, writer: bool) -> Self {
         let pin = Self(Arc::clone(token) as Arc<dyn Pinned>, writer);

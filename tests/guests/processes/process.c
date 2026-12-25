@@ -44052,6 +44052,198 @@ static void procm_covered(void) {
     rmdir(at[1]);
     printf("covered: ended=%d left=%d\n", status, procm_result(rmdir(base)));
 }
+/* Which of `known` the directory `fd` is, by the letter in `letters`. */
+static char procm_which(int fd, const char *letters, const struct stat *known) {
+    struct stat st = {0};
+    if (fstat(fd, &st)) return '!';
+    for (int i = 0; letters[i]; i++) {
+        if (st.st_dev == known[i].st_dev && st.st_ino == known[i].st_ino) return letters[i];
+    }
+    return S_ISDIR(st.st_mode) ? '?' : 'f';
+}
+/* What an open with `RESOLVE_*` flags finds from a descriptor (`fd`) or the
+   working directory (`cwd`) in a proc file system where the walk's own mount and
+   what a path names are not the same. `links`: a covered one, with `nosymfollow`
+   on it, on the covering one, or on neither. `above`: `..` from a bind mount of a
+   directory of it, and the error of `umount2` of that one once the start is
+   closed. `under`: in one that a tmpfs covers, back out of it by `..`, with the
+   errors of `umount2` of both; `made`: a file made there. Left out of the last
+   two, as limitations.md says: a tmpfs on `/proc`. */
+static void procm_outside(void) {
+    static const char *from[] = {"fd", "cwd"}, *over[] = {"bind", "proc"};
+    static const char *links[] = {"uptime", "self", "self/comm", "self/cwd"};
+    static const char *dirs[] = {"sysvipc", "sys/kernel"}, *above[] = {"..", "../.", "../m", "../version", "../../version", "./../m"};
+    static const char *under[] = {"sysvipc/..", "sysvipc/../.", "sysvipc/../..", "sysvipc/../../m", "sysvipc/../name", "sysvipc/../../name"};
+    static const unsigned long long resolve[] = {1, 2, 4, 8, 16};
+    const unsigned long nosymfollow = 256; /* MS_NOSYMFOLLOW */
+    char base[] = "/tmp/outside-XXXXXX", at[2][40] = {"/proc"}, d[40], a[80];
+    if (!mkdtemp(base)) return;
+    snprintf(at[1], sizeof at[1], "%s/m", base);
+    snprintf(d, sizeof d, "%s/d", base);
+    if (mkdir(at[1], 0755) || mkdir(d, 0755)) return;
+    fflush(stdout);
+    pid_t apart = fork();
+    if (!apart) {
+        struct stat known[5] = {0};
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+        stat("/", &known[0]);
+        stat(base, &known[1]);
+        for (int w = 1; w >= 0; w--) {
+            for (int k = 0; k < 48; k++) {
+                int flags = k >> 2 & 3, cwd = k & 2;
+                if (flags == 3) continue;
+                printf("outside %c links=%s over=%s %s %s:", "bm"[w], (const char *[]){"-", "under", "over"}[flags], over[k & 1], from[!!cwd], links[k >> 4]);
+                for (int i = 0; i < 5; i++) {
+                    int set = procm_result(mount("proc", at[w], "proc", flags == 1 ? nosymfollow : 0, NULL));
+                    int start = cwd ? AT_FDCWD : open(at[w], O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    if (cwd && chdir(at[w])) printf(" chdir=%d", errno);
+                    set |= procm_result(k & 1 ? mount("proc", at[w], "proc", 0, NULL) : mount(at[w], at[w], NULL, MS_BIND, NULL));
+                    set |= procm_result(mount(NULL, at[w], NULL, MS_REMOUNT | MS_BIND | (flags == 2 ? nosymfollow : 0), NULL));
+                    unsigned long long how[3] = {O_RDONLY, 0, resolve[i]};
+                    long fd = syscall(437, start, links[k >> 4], how, sizeof how);
+                    printf(" %d", procm_result(fd < 0));
+                    if (set) printf("(%d)", set);
+                    if (fd >= 0) close(fd);
+                    if (cwd ? chdir("/") : close(start)) printf(" left=%d", errno);
+                    umount2(at[w], MNT_DETACH);
+                    umount2(at[w], MNT_DETACH);
+                }
+                printf("\n");
+            }
+            for (int k = 0; k < 24; k++) {
+                int cwd = k & 2;
+                printf("outside %c above=%s %s %s:", "bm"[w], dirs[k & 1], from[!!cwd], above[k >> 2]);
+                for (int i = 0; i < 5; i++) {
+                    int set = procm_result(mount("proc", at[w], "proc", 0, NULL));
+                    stat(at[w], &known[2]);
+                    snprintf(a, sizeof a, "%s/%s", at[w], dirs[k & 1]);
+                    set |= procm_result(mount(a, d, NULL, MS_BIND, NULL));
+                    stat(d, &known[3]);
+                    int start = cwd ? AT_FDCWD : open(d, O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    if (cwd && chdir(d)) printf(" chdir=%d", errno);
+                    unsigned long long how[3] = {O_PATH, 0, resolve[i]};
+                    long fd = syscall(437, start, above[k >> 2], how, sizeof how);
+                    printf(" %d", procm_result(fd < 0));
+                    if (set) printf("(%d)", set);
+                    if (fd >= 0) printf("%c", procm_which(fd, "/bpd", known));
+                    if (cwd ? chdir("/") : close(start)) printf(" left=%d", errno);
+                    int busy = procm_result(umount2(d, 0));
+                    printf(":%d", busy);
+                    if (busy) umount2(d, MNT_DETACH);
+                    if (fd >= 0) close(fd);
+                    umount2(at[w], MNT_DETACH);
+                }
+                printf("\n");
+            }
+            for (int k = 0; w && k < 14; k++) {
+                int cwd = k & 1, make = k > 11;
+                printf("outside %c %s %s %s:", "bm"[w], make ? "made" : "under", from[cwd], make ? "sysvipc/../new" : under[k >> 1]);
+                for (int i = 0; i < 5; i++) {
+                    int set = procm_result(mount("proc", at[w], "proc", 0, NULL));
+                    stat(at[w], &known[2]);
+                    int start = cwd ? AT_FDCWD : open(at[w], O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    if (cwd && chdir(at[w])) printf(" chdir=%d", errno);
+                    set |= procm_result(mount("tmpfs", at[w], "tmpfs", 0, NULL));
+                    stat(at[w], &known[3]);
+                    snprintf(a, sizeof a, "%s/name", at[w]);
+                    set |= procm_result(mkdir(a, 0755));
+                    snprintf(a, sizeof a, "%s/new", at[w]);
+                    unsigned long long how[3] = {make ? O_WRONLY | O_CREAT | O_EXCL : O_PATH, make ? 0600 : 0, resolve[i]};
+                    long fd = syscall(437, start, make ? "sysvipc/../new" : under[k >> 1], how, sizeof how);
+                    printf(" %d", procm_result(fd < 0));
+                    if (set) printf("(%d)", set);
+                    if (fd >= 0) printf("%c", procm_which(fd, "/bpt", known));
+                    if (make) printf("%d", !access(a, F_OK));
+                    if (cwd ? chdir("/") : close(start)) printf(" left=%d", errno);
+                    int covering = procm_result(umount2(at[w], 0)), covered = procm_result(umount2(at[w], 0));
+                    printf(":%d,%d", covering, covered);
+                    if (fd >= 0) close(fd);
+                    for (int left = !!covering + !!covered; left > 0; left--) umount2(at[w], MNT_DETACH);
+                }
+                printf("\n");
+            }
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 1;
+    if (apart > 0) waitpid(apart, &status, 0);
+    rmdir(at[1]);
+    rmdir(d);
+    printf("outside: ended=%d left=%d\n", status, procm_result(rmdir(base)));
+}
+/* What an open with `RESOLVE_*` flags finds from a descriptor (`fd`) or
+   the working directory (`cwd`) in a proc file system (`root`), or in a bind mount of a directory of it (`bind`), whose mount
+   is no more where it was: `detached` (`MNT_DETACH`), in `another` mount
+   namespace, which ended then or, with `held`, did not, `moved`, or outside the caller's root (`chroot`); the last two also
+   with a tmpfs over it (`+`). `..` of a scoped walk stays in the directory. Left
+   out, as limitations.md says: `..` out of the directory, by a descriptor of one
+   that is detached or in another namespace, and by `self/..` in a detached one. */
+static void procm_gone(void) {
+    static const char *names[] = {"..", "../m", ".", "sysvipc/..", "sysvipc/../..", "self/../../..", "../../../tmp"};
+    static const char *forms[] = {"detached", "another", "moved", "chroot", "moved+", "chroot+", "held"};
+    static const unsigned long long resolve[] = {1, 2, 4, 8, 16};
+    char base[] = "/tmp/gone-XXXXXX", at[2][40] = {"/proc"}, d[40], n[40], a[80];
+    if (!mkdtemp(base)) return;
+    snprintf(at[1], sizeof at[1], "%s/m", base);
+    snprintf(d, sizeof d, "%s/d", base);
+    snprintf(n, sizeof n, "%s/n", base);
+    if (mkdir(at[1], 0755) || mkdir(d, 0755) || mkdir(n, 0755)) return;
+    int all = 0;
+    for (int k = 0; k < 2 * 2 * 2 * 7 * 7; k++) {
+        int w = !(k / 98 % 2), cwd = k / 196, bound = k / 49 % 2, form = k / 7 % 7;
+        if (cwd && form != 0 && form != 2 && form != 3) continue;
+        if (form < 2 || form == 6) {
+            if (cwd ? k % 7 == 5 : k % 7 != 2 && k % 7 != 3) continue;
+        }
+        printf("gone %c %s %s %s %s:", "bm"[w], cwd ? "cwd" : "fd", bound ? "bind" : "root", forms[form], names[k % 7]);
+        fflush(stdout);
+        for (int i = 0; i < 5; i++) {
+            pid_t child = fork();
+            if (!child) {
+                struct stat known[6] = {0};
+                const char *start = bound ? d : at[w], *now = start;
+                if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+                int space = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
+                int set = procm_result(mount("proc", at[w], "proc", 0, NULL));
+                snprintf(a, sizeof a, "%s/sysvipc", at[w]);
+                if (bound) set |= procm_result(mount(a, d, NULL, MS_BIND, NULL));
+                stat("/", &known[0]);
+                stat(base, &known[1]);
+                stat(at[w], &known[2]);
+                stat(a, &known[3]);
+                stat("/tmp", &known[4]);
+                int fd = cwd ? AT_FDCWD : open(start, O_PATH | O_DIRECTORY | O_CLOEXEC);
+                if (cwd) set |= procm_result(chdir(start));
+                if (form == 0) set |= procm_result(umount2(start, MNT_DETACH));
+                if (form != 6) close(space);
+                if (form == 1 || form == 6) set |= procm_result(unshare(CLONE_NEWNS));
+                if (form == 2 || form == 4) {
+                    set |= procm_result(mount(start, n, NULL, MS_MOVE, NULL));
+                    now = n;
+                }
+                if (form == 4 || form == 5) set |= procm_result(mount("tmpfs", now, "tmpfs", 0, NULL));
+                if (form == 4 || form == 5) stat(now, &known[5]);
+                if (form == 3 || form == 5) set |= procm_result(chroot(n)) | procm_result(cwd ? 0 : chdir("/"));
+                unsigned long long how[3] = {O_PATH, 0, resolve[i]};
+                long found = syscall(437, fd, names[k % 7], how, sizeof how);
+                printf(" %d", procm_result(found < 0));
+                if (set) printf("(%d)", set);
+                if (found >= 0) printf("%c", procm_which(found, form == 4 || form == 5 ? "/bpsTt" : "/bpsT", known));
+                fflush(stdout);
+                _exit(0);
+            }
+            int status = 1;
+            if (child > 0) waitpid(child, &status, 0);
+            all |= status;
+        }
+        printf("\n");
+    }
+    rmdir(at[1]);
+    rmdir(d);
+    rmdir(n);
+    printf("gone: ended=%d left=%d\n", all, procm_result(rmdir(base)));
+}
 /* Whether a file in a proc file system keeps the mount it was opened through in
    use, once the descriptor that the walk started from is closed: `b` mounted on
    `/proc` and `m` elsewhere. For each open its error, or `0` and that of
@@ -44332,6 +44524,8 @@ static void procm_link_edges(const char *dir) {
     procm_roots();
     procm_kept();
     procm_covered();
+    procm_outside();
+    procm_gone();
     procm_walk_ends(procs[1], sleeper);
     walk_tables(procs[1]);
     pid_t child = fork();

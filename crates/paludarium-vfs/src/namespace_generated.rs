@@ -908,21 +908,28 @@ impl NamespacedFs {
             .find(|e| e.token.unique == unique && within(path, &e.point))?;
         Self::generated_at(e, path.to_vec())
     }
-    /// The mount on top of what is mounted at `place`, a path on the mount
-    /// whose unique ID is `unique`, by its unique ID, with the file of the
-    /// kernel's it shows there: `None` where nothing is.
+    /// The root of the mount whose unique ID is `unique`, whatever is mounted on
+    /// top of it: the place it is mounted at, and the kernel's file there.
+    /// `None` where the namespace has no such mount, or it is one of other files.
     #[must_use]
-    pub fn covering_on(&self, unique: u64, place: &[u8]) -> Option<(u64, Option<GeneratedAt>)> {
+    pub fn generated_root_on(&self, unique: u64) -> Option<GeneratedAt> {
         let entries = self.table.snapshot();
-        let mut below = entries.iter().find(|e| e.token.unique == unique)?;
-        let mut top = None;
-        while let Some(e) = entries
+        let e = entries.iter().find(|e| e.token.unique == unique)?;
+        Self::generated_at(e, e.point.clone())
+    }
+    /// Whether a mount covers `place`, a path on the mount whose unique ID is
+    /// `unique`.
+    #[must_use]
+    pub fn covered_on(&self, unique: u64, place: &[u8]) -> bool {
+        let entries = self.table.snapshot();
+        entries
             .iter()
-            .find(|e| e.parent == below.id() && e.id() != below.id() && e.point == place)
-        {
-            (below, top) = (e, Some(e));
-        }
-        top.map(|e| (e.token.unique, Self::generated_at(e, place.to_vec())))
+            .find(|e| e.token.unique == unique)
+            .is_some_and(|below| {
+                entries
+                    .iter()
+                    .any(|e| e.parent == below.id() && e.id() != below.id() && e.point == place)
+            })
     }
     /// What keeps the mount whose unique ID is `unique` in use, whatever is
     /// mounted on top of it now: `None` where the namespace has no such mount.

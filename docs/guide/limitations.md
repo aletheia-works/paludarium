@@ -2191,7 +2191,14 @@ still follow 7.0 and are moving to master
   open from a directory of such a file system, by a descriptor or as the working
   directory, goes on in what is mounted over its root since. With them, a file
   of another file system that is mounted in such a covered one is looked for by
-  its path, which may lead to what the covering one has there. What `openat2` with
+  its path, which may lead to what the covering one has there. And with them, `..`
+  from a descriptor of such a file system goes on by the file's path out of a
+  mount that `MNT_DETACH` took away, where Linux stays at its root, or that is in
+  another mount namespace, where Linux goes on in that one; a scoped walk
+  (`RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`) in one taken away that goes through
+  `self/..` is not told `EAGAIN`, as Linux tells it. Where a file system of another
+  kind is mounted on `/proc`, the names in it are looked for in the kernel's own
+  (`ENOENT`). What `openat2` with
   `RESOLVE_*` flags opens from a descriptor of a bind mount of the kernel's own
   `/proc`, or of a directory in it, does not keep that mount in use: once the
   descriptor is closed, `umount2` takes the mount away, where Linux gives

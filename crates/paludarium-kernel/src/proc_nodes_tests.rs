@@ -1632,6 +1632,111 @@ fn a_restricted_walk_asks_nothing_of_the_proc_at_slash_proc() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+/// What `openat2` gives for `name` from `dir` with the `RESOLVE_*` flags
+/// `resolve`.
+fn restricted(e: &mut Env, dir: i64, name: &str, flags: u64, resolve: u64) -> i64 {
+    for (i, word) in [flags, 0, resolve].into_iter().enumerate() {
+        let at = GuestAddr(OUT + i as u64 * 8);
+        e.m.write(at, &word.to_le_bytes()).unwrap();
+    }
+    let name = e.put(0, name);
+    e.call(437, [dir as u64, name, OUT, 24, 0])
+}
+/// The inode number of what `fd` is.
+fn inode_of(e: &mut Env, fd: i64) -> u64 {
+    assert_eq!(e.call(FSTAT, [fd as u64, OUT, 0, 0, 0]), 0, "{fd}");
+    let mut inode = [0; 8];
+    e.m.read(GuestAddr(OUT + 8), &mut inode).unwrap();
+    u64::from_le_bytes(inode)
+}
+/// A walk with `RESOLVE_*` flags asks the mount that a link is on whether it may
+/// be followed, not the one that covers it.
+#[test]
+fn a_restricted_walk_asks_the_mount_of_a_link() {
+    const O_PATH: u64 = 0o10_000_000;
+    const NOSYMFOLLOW: u64 = 256;
+    for (under, over, wanted) in [(NOSYMFOLLOW, 0, -40), (0, NOSYMFOLLOW, 0)] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/s", [0o755, 0]), 0);
+        let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/s"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, under, 0]), 0);
+        let from = e.on(OPEN, "/tmp/s", [O_PATH, 0]);
+        assert_eq!(e.call(MOUNT, [kind, at, kind, over, 0]), 0);
+        for name in ["self", "self/comm"] {
+            let fd = restricted(&mut e, from, name, 0, 2);
+            assert_eq!(fd.min(0), wanted, "{under} {over} {name}");
+        }
+    }
+}
+/// A walk with `RESOLVE_*` flags that leaves the mount it started on by `..`
+/// goes on from the place where that one is mounted, also once it went onto what
+/// covers it, and keeps it in use no more.
+#[test]
+fn a_restricted_walk_leaves_the_mount_it_starts_on() {
+    const O_PATH: u64 = 0o10_000_000;
+    const UMOUNT2: u64 = 166;
+    const MS_BIND: u64 = 4096;
+    let mut e = Env::new();
+    for at in ["/tmp/s", "/tmp/d"] {
+        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+    }
+    let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/s"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    let tmp = e.on(OPEN, "/tmp", [O_PATH, 0]);
+    let tmp = inode_of(&mut e, tmp);
+    // Out of a bind mount of a directory in it.
+    let (file, place) = (e.put(6, "/tmp/s/sysvipc"), e.put(7, "/tmp/d"));
+    assert_eq!(e.call(MOUNT, [file, place, 0, MS_BIND, 0]), 0);
+    let from = e.on(OPEN, "/tmp/d", [O_PATH, 0]);
+    let fd = restricted(&mut e, from, "..", O_PATH, 2);
+    assert_eq!(inode_of(&mut e, fd), tmp);
+    assert_eq!(restricted(&mut e, from, "../version", 0, 2), -2);
+    assert_eq!(restricted(&mut e, from, "..", O_PATH, 1), -18);
+    assert_eq!(restricted(&mut e, from, "..", O_PATH, 8), -18);
+    e.call(CLOSE, [from as u64, 0, 0, 0, 0]);
+    assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), 0);
+    // Out of one that a tmpfs covers since.
+    let from = e.on(OPEN, "/tmp/s", [O_PATH, 0]);
+    let (tmpfs, at) = (e.put(6, "tmpfs"), e.put(5, "/tmp/s"));
+    assert_eq!(e.call(MOUNT, [tmpfs, at, tmpfs, 0, 0]), 0);
+    let covering = e.on(OPEN, "/tmp/s", [O_PATH, 0]);
+    let covering = inode_of(&mut e, covering);
+    let fd = restricted(&mut e, from, "sysvipc/..", O_PATH, 2);
+    assert_eq!(inode_of(&mut e, fd), covering);
+    let fd = restricted(&mut e, from, "sysvipc/../..", O_PATH, 2);
+    assert_eq!(inode_of(&mut e, fd), tmp);
+    let fd = restricted(&mut e, from, "sysvipc/../..", O_PATH, 16);
+    assert_eq!(inode_of(&mut e, fd), covering);
+    assert_eq!(restricted(&mut e, from, "sysvipc/../..", O_PATH, 8), -18);
+}
+/// A walk with `RESOLVE_*` flags from a working directory in a proc file system
+/// that is mounted no more does not leave it by `..` from its root, which nothing
+/// is above.
+#[test]
+fn a_restricted_walk_stays_in_a_mount_that_is_gone() {
+    const O_PATH: u64 = 0o10_000_000;
+    const UMOUNT2: u64 = 166;
+    const CHDIR: u64 = 80;
+    const MNT_DETACH: u64 = 2;
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/s");
+    let proc = e.on(OPEN, "/tmp/s", [O_PATH, 0]);
+    let proc = inode_of(&mut e, proc);
+    assert_eq!(e.on(CHDIR, "/tmp/s", [0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/s", [MNT_DETACH, 0]), 0);
+    for resolve in [1, 2, 4, 16] {
+        for name in ["..", "../..", "sysvipc/..", "sysvipc/../.."] {
+            let fd = restricted(&mut e, CWD as i64, name, O_PATH, resolve);
+            assert!(fd >= 0, "{name} {resolve}: {fd}");
+            assert_eq!(inode_of(&mut e, fd), proc, "{name} {resolve}");
+        }
+        assert_eq!(
+            restricted(&mut e, CWD as i64, "../tmp", O_PATH, resolve),
+            -2
+        );
+    }
+    assert_eq!(restricted(&mut e, CWD as i64, "..", O_PATH, 8), -18);
+}
 /// A walk with `RESOLVE_*` flags from a directory of a mounted proc file
 /// system stays on that mount, whatever is mounted over it since: what it opens
 /// keeps that one in use and not the one on top, has its options, and is as

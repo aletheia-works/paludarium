@@ -4703,7 +4703,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
             Some((stat, ..)) => (stat, p),
             None => match c.files.fs().metadata(&p, follow) {
                 Err(e) => {
-                    let (stat, _, _, target) = linked_generated(c, &creds, &p, follow, e)?;
+                    let (stat, _, _, target) = linked_generated(c, creds, &p, follow, e)?;
                     (stat, target)
                 }
                 Ok(stat) => (stat, p),

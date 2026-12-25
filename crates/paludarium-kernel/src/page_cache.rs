@@ -2175,7 +2175,8 @@ impl CoherentFile {
             .as_ref()
             .map(|(fs, path, unlinked)| (&**fs, &path[..], *unlinked));
         if content {
-            notify.file_event(place, device, &stat, mask, &|| self.opener());
+            let held = self.mount_held();
+            notify.file_event(place, device, &stat, mask, held, &|| self.opener());
         } else {
             notify.changed_file(place, device, &stat, mask);
         }

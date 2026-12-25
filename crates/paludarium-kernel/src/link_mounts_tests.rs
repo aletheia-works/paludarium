@@ -190,9 +190,10 @@ fn a_link_made_to_a_file_of_its_inode_number_keeps_the_files_write_hint() {
 /// A file, each of its names, and a folder of the file system beside it.
 struct Row {
     name: &'static str,
-    /// The mount of its file system, from start-up unless `made`, none (`""`) for the machine's
-    /// in-memory one, and its place there. It is made after others, so its
-    /// inode number is free in the file system beside.
+    /// The mount of its file system, from start-up unless `made`, none
+    /// (`""`) for the machine's in-memory one, and its place there. It is
+    /// made after others, so its inode number is free in the file system
+    /// beside.
     file: (&'static str, &'static str),
     /// The other start-up mounts.
     others: &'static [&'static str],
@@ -410,6 +411,35 @@ fn a_file_is_one_to_all_that_keep_something_of_it_wherever_it_is_mounted() {
                 assert_eq!(e.call(CLOSE, [again, 0, 0, 0, 0]), 0);
             }
         }
+    }
+}
+/// An open file stays on its mount once another file is mounted over its
+/// name, one of the same file system too.
+#[test]
+fn a_file_covered_since_its_open_tells_the_mount_it_was_opened_on() {
+    const BIND: u64 = 4096;
+    for row in &ROWS {
+        let mut e = row.env();
+        let (name, path) = (row.name, row.names[0]);
+        let (_, mount) = place(&mut e, path);
+        let fd = e.on(OPEN, path, [0, 0]) as u64;
+        assert_eq!(e.on(MKNOD, "/cover", [0o100_644, 0]), 0);
+        let (from, at) = (e.put(1, "/cover"), e.put(2, path));
+        assert_eq!(e.call(MOUNT, [from, at, at, BIND, 0]), 0, "{name}");
+        assert_ne!(place(&mut e, path).1, mount, "{name}");
+        let empty = e.put(0, "");
+        assert_eq!(e.call(STATX, [fd, empty, 0x1000, 0x1000, OUT]), 0);
+        let now = e.m.read_u64(GuestAddr(OUT + 144)).unwrap();
+        assert_eq!(now, mount, "{name}");
+        let info = e.on(OPEN, &format!("/proc/self/fdinfo/{fd}"), [0, 0]) as u64;
+        let read = e.call(0, [info, OUT, 512, 0, 0]) as usize;
+        let mut text = vec![0; read];
+        e.m.read(GuestAddr(OUT), &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains(&format!("mnt_id:\t{mount}\n")),
+            "{name}: {text}"
+        );
     }
 }
 /// The same for a lease, which another mount made since does not hide.

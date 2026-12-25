@@ -4612,7 +4612,7 @@ pub(crate) fn marked(
     follow: bool,
     directory: bool,
 ) -> Result<Marked, Errno> {
-    let ((stat, device, kind), path) = if ptr == 0 {
+    let ((stat, device, kind), path, held) = if ptr == 0 {
         let d = c.files.descriptor(dir)?;
         if d.file.flags() & O_PATH != 0 {
             return Err(Errno::EBADF);
@@ -4622,18 +4622,19 @@ pub(crate) fn marked(
             return Err(Errno::ENOTDIR);
         }
         let device = descriptor_device(c, &d);
-        ((stat, device, descriptor_kind(c, &d)?), d.path)
+        let held = d.file.mount_held();
+        ((stat, device, descriptor_kind(c, &d)?), d.path, held)
     } else {
         let (p, _) = looked_up(c, dir, ptr, follow || directory)?;
         let found = named(c, &p, follow || directory)?;
         if directory && found.0.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
-        (found, p)
+        (found, p, None)
     };
     Ok(Marked {
         key: (device, stat.inode),
-        mount: mount_id(c, device, stat.mode, &path),
+        mount: mount_id(c, device, stat.mode, &path, held),
         stat,
         kind,
     })
@@ -9032,6 +9033,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     // descriptor's own file system for a descriptor, which may have been
     // renamed or removed since it was opened.
     let tmpfs = |kind: u64| kind == paludarium_vfs::TMPFS_MAGIC;
+    let mut held = None;
     let (s, device, block_size, kept, at, place, on_tmpfs) =
         if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if dir as i32 == -100 {
@@ -9049,6 +9051,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             } else {
                 let d = c.files.descriptor(dir)?;
                 let device = descriptor_device(c, &d);
+                held = d.file.mount_held();
                 let stat = descriptor_stat(c, &d)?;
                 // A named fifo's descriptor is a pipe's to `fstatfs`, so its
                 // device tells what mount it is on.
@@ -9124,7 +9127,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     // the unique one if that was, the one mountinfo shows otherwise, whose
     // IDs start at 21; an internal file system's mount has a small one that
     // mountinfo does not show, as Linux's internal mounts are not shown.
-    let id = mount_id(c, device, mode, &at);
+    let id = mount_id(c, device, mode, &at, held);
     let (bit, id) = if mask & STATX_MNT_ID_UNIQUE != 0 {
         (STATX_MNT_ID_UNIQUE, unique_mount_id(c, id))
     } else {
@@ -9244,6 +9247,7 @@ fn name_to_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     let raw = path(c, a[1])?;
+    let mut held = None;
     let (stat, device, kind, at) = if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
         if dir as i32 == -100 {
             let cwd = c.files.cwd_path()?;
@@ -9251,6 +9255,7 @@ fn name_to_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             (stat, device, kind, cwd)
         } else {
             let d = c.files.descriptor(dir)?;
+            held = d.file.mount_held();
             (
                 d.file.stat()?,
                 descriptor_device(c, &d),
@@ -9282,7 +9287,7 @@ fn name_to_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let (kind, bytes) = file_handle(kind, device, stat.inode);
     // The file system takes the size in 4-byte words, as it encodes them.
     let fits = given >> 2 >= bytes.len() as u32 >> 2;
-    let id = mount_id(c, device, stat.mode, &at);
+    let id = mount_id(c, device, stat.mode, &at, held);
     if flags & AT_HANDLE_MNT_ID_UNIQUE != 0 {
         output(c, mount, &unique_mount_id(c, id).to_le_bytes())?;
     } else {
@@ -9564,14 +9569,21 @@ fn path_statfs(c: &Context<'_>, p: &[u8]) -> Result<paludarium_host::FsStats, Er
 }
 /// The ID of the mount holding `path`, a file (or a symbolic link itself, as
 /// its `mode` tells) whose device is `device`, as
-/// `/proc/self/mountinfo` numbers it: by the path while it is still on that
+/// `/proc/self/mountinfo` numbers it: `held`, that of the mount an open file
+/// is held on, where it knows it; else by the path while it is still on that
 /// device (a bind mount shares its superblock's device), else the first
 /// mount of the device; a detached one's, which mountinfo no longer lists,
 /// is 20 and its minor number. An internal file system's mount
 /// ([`Internal`]) has one of the small IDs below 21, as Linux's
 /// `kern_mount`s take theirs first, at boot.
-pub(crate) fn mount_id(c: &Context<'_>, device: u64, mode: u32, path: &[u8]) -> u64 {
-    mount_id_in(&*c.files.fs(), device, mode, path)
+pub(crate) fn mount_id(
+    c: &Context<'_>,
+    device: u64,
+    mode: u32,
+    path: &[u8],
+    held: Option<u64>,
+) -> u64 {
+    mount_id_in(&*c.files.fs(), device, mode, path, held)
 }
 /// The unique ID (`mnt_id_unique`) of the mount numbered `id`, as
 /// `statmount` and `listmount` give it; for an internal file system's,
@@ -9586,9 +9598,19 @@ pub(crate) fn unique_mount_id(c: &Context<'_>, id: u64) -> u64 {
         .map_or(paludarium_vfs::UNIQUE_OFFSET | id, |m| m.unique)
 }
 /// [`mount_id`] in the file system `fs`.
-pub(crate) fn mount_id_in(fs: &dyn FileSystem, device: u64, mode: u32, path: &[u8]) -> u64 {
+pub(crate) fn mount_id_in(
+    fs: &dyn FileSystem,
+    device: u64,
+    mode: u32,
+    path: &[u8],
+    held: Option<u64>,
+) -> u64 {
     if let Some(i) = Internal::ALL.iter().position(|fs| fs.device() == device) {
         return i as u64 + 1;
+    }
+    // Another file of its file system can have the path by now.
+    if let Some(id) = held {
+        return id;
     }
     // A symbolic link itself is on its own mount, not on its target's.
     let follow = mode & 0o170000 != 0o120000;
@@ -10063,6 +10085,7 @@ pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
         descriptor_device(c, d),
         &stat,
         mask,
+        d.file.mount_held(),
         &opener,
     );
 }
@@ -18517,7 +18540,8 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
     // A file that cannot seek (a pipe, a socket) is at 0.
     let pos = d.file.seek(0, 1).unwrap_or(0);
     let (ino, mode) = (d.file.stat()).map_or((0, 0), |stat| (stat.inode, stat.mode));
-    let mount = mount_id_in(&*h.fs, descriptor_device_in(&*h.fs, &d), mode, &d.path);
+    let device = descriptor_device_in(&*h.fs, &d);
+    let mount = mount_id_in(&*h.fs, device, mode, &d.path, d.file.mount_held());
     let mut out =
         format!("pos:\t{pos}\nflags:\t0{flags:o}\nmnt_id:\t{mount}\nino:\t{ino}\n").into_bytes();
     out.extend(crate::record_locks::fdinfo(c, &d, &*h.fs, h.table));

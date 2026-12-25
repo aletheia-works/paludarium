@@ -444,7 +444,7 @@ impl Closing {
                 _ => mask,
             };
             if !file.notify_event(told) {
-                notify.file_event(None, self.device, &self.node, mask, &|| {
+                notify.file_event(None, self.device, &self.node, mask, None, &|| {
                     Arc::new(|_| Err(Errno::ENOENT)) as crate::fanotify::Opener
                 });
             }
@@ -464,6 +464,7 @@ impl Closing {
             self.device,
             &node,
             mask,
+            None,
             &opener,
         );
     }
@@ -980,16 +981,18 @@ impl Notifier {
     /// closing, reading or writing it. A watch with `IN_EXCL_UNLINK` does
     /// not hear of a file no name links any more, and the directory does
     /// not hear of reads and writes of a FIFO or a device. A fanotify
-    /// group that reports descriptors opens one with `opener`.
+    /// group that reports descriptors opens one with `opener`. `held` is the
+    /// ID of the mount the file holds, where it knows it.
     pub(crate) fn file_event(
         &self,
         place: Option<(&dyn FileSystem, &[u8], bool)>,
         device: u64,
         stat: &FileStat,
         mask: u32,
+        held: Option<u64>,
         opener: &dyn Fn() -> crate::fanotify::Opener,
     ) {
-        self.of_file(place, device, stat, mask, Some(opener));
+        self.of_file(place, device, stat, mask, Some((held, opener)));
     }
     fn of_file(
         &self,
@@ -997,7 +1000,7 @@ impl Notifier {
         device: u64,
         stat: &FileStat,
         mask: u32,
-        opener: Option<&dyn Fn() -> crate::fanotify::Opener>,
+        opener: Option<(Option<u64>, &dyn Fn() -> crate::fanotify::Opener)>,
     ) {
         if mask == 0 || !self.watching() {
             return;
@@ -1035,9 +1038,9 @@ impl Notifier {
         // `IN_EXCL_UNLINK` for an unlinked dentry.
         let unlinked = content && gone;
         // The mount the path is in, for fanotify's mount marks.
-        let path = opener.zip(place).map(|(opener, (fs, path, _))| {
+        let path = opener.zip(place).map(|((held, opener), (fs, path, _))| {
             let mount = if self.fan.active() {
-                crate::files::mount_id_in(fs, device, stat.mode, path)
+                crate::files::mount_id_in(fs, device, stat.mode, path, held)
             } else {
                 0
             };

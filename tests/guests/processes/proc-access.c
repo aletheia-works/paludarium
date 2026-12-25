@@ -74,8 +74,9 @@ static void asked(int dir, const char *path, int flags, const char *name, int mo
             }
             long r = failed(syscall(SYS_faccessat2, dir, path, modes[m],
                                     flags | (effective ? AT_EACCESS : 0)));
-            /* Which of the two hides a task depends on who looked it up. */
-            if (strncmp(path, "/tmp/proc-access/4/", 19) == 0 && (r == -EPERM || r == -ENOENT))
+            /* Which of the two hides another task depends on who looked it up. */
+            if (strncmp(path, "/tmp/proc-access/4/", 19) == 0 && path[19] != 's' &&
+                (r == -EPERM || r == -ENOENT))
                 printf(" hidden");
             else printf(" %ld", r);
         }
@@ -113,7 +114,7 @@ static void by_capabilities(int pid) {
                         struct caps_header header = {0x20080522, 0};
                         struct caps data[2] = {{effective[e], effective[e], 0}};
                         if (all) {
-                            syscall(SYS_capget, &header, data);
+                            if (syscall(SYS_capget, &header, data)) _exit(8);
                             data[0].effective = effective[e];
                             data[1].effective = 0;
                         }
@@ -140,9 +141,12 @@ int main(void) {
     char path[128], by[64], byte;
     static const int users[] = {1000, 0, 2000};
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
-    if (unshare(CLONE_NEWNS)) return 1;
-    mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
-    mkdir("/tmp/proc-access", 0755);
+    /* A /tmp of its own, so that no file of another is met or changed. */
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) ||
+        mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777") || mkdir("/tmp/proc-access", 0755)) {
+        printf("no place to work in: %d\n", errno);
+        return 1;
+    }
     for (int m = 1; m < M; m++) {
         char option[32];
         mkdir(mounts[m], 0755);
@@ -168,7 +172,8 @@ int main(void) {
             read(down[0], &byte, 1);
             _exit(0);
         }
-        read(up[0], &byte, 1);
+        close(up[1]);
+        if (pid < 0 || read(up[0], &byte, 1) != 1) return 1;
         for (int h = 0; h < H; h++) {
             sprintf(path, "/proc/%d%s", pid, held[h]);
             fds[h] = open(path, O_RDONLY);
@@ -208,13 +213,14 @@ int main(void) {
                     fflush(stdout);
                     _exit(0);
                 }
-                waitpid(reader, NULL, 0);
+                int status;
+                waitpid(reader, &status, 0);
+                if (status) printf("  ended with %#x\n", status);
             }
         close(down[1]);
         waitpid(pid, NULL, 0);
         close(down[0]);
         close(up[0]);
-        close(up[1]);
         for (int h = 0; h < H; h++) close(fds[h]);
     }
     fflush(stdout);
@@ -225,22 +231,23 @@ int main(void) {
         write(up[1], "", 1);
         pause();
     }
-    read(up[0], &byte, 1);
-    close(open("/tmp/proc-access/file", O_CREAT | O_WRONLY, 0));
-    chmod("/tmp/proc-access/file", 0);
-    mkdir("/tmp/proc-access/dir", 0);
-    close(open("/tmp/proc-access/dir/file", O_CREAT | O_WRONLY, 0777));
+    close(up[1]);
+    if (pid < 0 || read(up[0], &byte, 1) != 1) return 1;
+    int file = open("/tmp/proc-access/file", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    int made = mkdir("/tmp/proc-access/dir", 0700);
+    int below = open("/tmp/proc-access/dir/file", O_CREAT | O_EXCL | O_WRONLY, 0700);
+    /* The directory is closed to all once its file is there. */
+    if (file < 0 || made || below < 0 || fchmod(file, 0) || fchmod(below, 0777) ||
+        chmod("/tmp/proc-access/dir", 0)) {
+        printf("no files to ask about: %d\n", errno);
+        kill(pid, SIGKILL);
+        return 1;
+    }
+    close(file);
+    close(below);
     by_capabilities(pid);
     kill(pid, SIGKILL);
     waitpid(pid, NULL, 0);
-    unlink("/tmp/proc-access/dir/file");
-    rmdir("/tmp/proc-access/dir");
-    unlink("/tmp/proc-access/file");
-    for (int m = 1; m < M; m++) {
-        umount2(mounts[m], MNT_DETACH);
-        rmdir(mounts[m]);
-    }
-    rmdir("/tmp/proc-access");
     printf("end\n");
     return 0;
 }

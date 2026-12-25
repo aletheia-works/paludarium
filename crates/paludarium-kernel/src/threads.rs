@@ -1665,9 +1665,7 @@ impl ThreadGroup {
             ..ThreadState::default()
         };
         let mut given = self.give_back(&mut held, !0);
-        for signal in local.pending.iter_mut() {
-            signal.share = Share::Unasked;
-        }
+        local.pending.uncharge();
         local.pending.hide_process();
         let Some(tif) = local.seat.tif() else {
             return;
@@ -3615,13 +3613,7 @@ impl ThreadGroup {
     /// dispositions; marked counted, so that taking them in adds nothing.
     /// Under `process_pending`'s lock.
     fn count_queued(&self, pending: &mut ThreadState, from: usize) {
-        let mut added = 0;
-        for signal in pending.pending.iter_mut().skip(from) {
-            if signal.timer.is_some() && !signal.counted {
-                signal.counted = true;
-                added += 1;
-            }
-        }
+        let added = pending.pending.count_timers(from);
         self.signal_arrivals().add(added);
     }
     /// Adds the process-directed signals made pending since this was last
@@ -3718,20 +3710,26 @@ impl ThreadGroup {
     /// Linux's `do_sigaction` holds the siglock: a signal another thread
     /// sends once it has set a handler of its own is not among them. The
     /// actions stay locked as the signals go, for a process sharing them.
+    /// `EINVAL` for an action that is `SA_IMMUTABLE` by now.
     pub(crate) fn change_action(
         &self,
         n: i32,
         a: SignalAction,
         local: &mut ThreadState,
         caller: u32,
-    ) {
+    ) -> Result<(), Errno> {
         let mut pending = self
             .process_pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let shared = self.shared_actions();
         let mut actions = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let old = Self::put_action(&mut actions, n, a);
+        let old = actions.get(&n).copied().unwrap_or_default();
+        if old.flags & signals::SA_IMMUTABLE != 0 {
+            return Err(Errno::EINVAL);
+        }
+        actions.insert(n, a);
+        local.signal_actions.insert(n, a);
         if signals::ignores(a.handler, n, false) {
             let timers = self.discard_from(&mut pending, n, local);
             drop(actions);
@@ -3743,6 +3741,34 @@ impl ThreadGroup {
             drop(pending);
             self.tell_aside(n, Some(caller), came);
         }
+        Ok(())
+    }
+    /// Takes the pending signal at `index` from `local`, or none if it is a
+    /// timer's of an earlier setting ([`Self::delivers`]), and with `acts`
+    /// its action ([`Self::take_action`]). One step, as Linux's `get_signal`
+    /// holds the siglock: whoever sees the signal gone and then sets a
+    /// handler sets it for the next one.
+    pub(crate) fn dequeue(
+        &self,
+        local: &mut ThreadState,
+        index: usize,
+        acts: bool,
+    ) -> Option<(signals::PendingSignal, Option<SignalAction>)> {
+        let mut timer = local.pending[index].timer.map(|timer| {
+            let timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+            (timers, timer)
+        });
+        let actions = self.shared_actions();
+        let mut actions = actions.lock().unwrap_or_else(PoisonError::into_inner);
+        let signal = signals::take_pending(local, index);
+        if let Some((timers, timer)) = &mut timer {
+            if !timers.is_current(timer) {
+                return None;
+            }
+            timers.set_overrun(timer.id, timer.overrun);
+        }
+        let action = acts.then(|| Self::take_from(&mut actions, signal.number, local));
+        Some((signal, action))
     }
     /// The action of signal `n`, which the thread of `local` takes now. A
     /// handler for one signal (`SA_RESETHAND`) is this one's: the default
@@ -3751,6 +3777,14 @@ impl ThreadGroup {
     pub(crate) fn take_action(&self, n: i32, local: &mut ThreadState) -> SignalAction {
         let actions = self.shared_actions();
         let mut actions = actions.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::take_from(&mut actions, n, local)
+    }
+    /// [`Self::take_action`] from the locked `actions`.
+    fn take_from(
+        actions: &mut BTreeMap<i32, SignalAction>,
+        n: i32,
+        local: &mut ThreadState,
+    ) -> SignalAction {
         let known = local.signal_actions.get(&n).copied().unwrap_or_default();
         let action = actions.get(&n).copied().unwrap_or(known);
         if action.handler > signals::SIG_IGN && action.flags & signals::SA_RESETHAND != 0 {
@@ -5204,7 +5238,9 @@ mod exec_thread_tests {
         // The first timer's comes back as it has expired twice more, and is
         // still that timer's only one.
         let first = waiting().pending[1].clone();
-        waiting().pending[1].timer.as_mut().unwrap().overrun = 1;
+        waiting().pending.change(|list| {
+            list[1].timer.as_mut().unwrap().overrun = 1;
+        });
         local.pending = vec![first].into();
         assert_eq!(group.give_back(&mut local, !0), signals::bit(10));
         let timers: Vec<_> = waiting()
@@ -5255,7 +5291,9 @@ mod exec_thread_tests {
             ..SignalAction::default()
         };
         meanwhile(&group, 10, || {
-            group.change_action(10, ignore, &mut ThreadState::default(), 1);
+            group
+                .change_action(10, ignore, &mut ThreadState::default(), 1)
+                .unwrap();
         });
         let handler = group.shared_actions().lock().unwrap()[&10].handler;
         let pending = group.shared_pending() != 0;
@@ -5281,6 +5319,32 @@ mod exec_thread_tests {
         assert_eq!(taken, 1);
     }
 
+    /// A signal goes from the pending ones and its action is read in one
+    /// step: a handler set once the signal is seen gone is not its own.
+    #[test]
+    fn a_signal_seen_gone_takes_no_handler_set_since() {
+        let group = ThreadGroup::default();
+        let inbox = Arc::new(SignalInbox::default());
+        group.register(1, Arc::clone(&inbox));
+        let mut local = ThreadState::default();
+        local.take_seat(inbox.tif(), 0);
+        local.pending.push(signals::PendingSignal::thread(10, 0));
+        let handler = SignalAction {
+            handler: 0x1000,
+            ..SignalAction::default()
+        };
+        let (gone, action) = std::thread::scope(|scope| {
+            let shared = group.shared_actions();
+            let mut actions = shared.lock().unwrap();
+            let taken = scope.spawn(|| group.dequeue(&mut local, 0, true).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let gone = inbox.in_hands().is_empty();
+            actions.insert(10, handler);
+            drop(actions);
+            (gone, taken.join().unwrap().1.unwrap())
+        });
+        assert!(!gone || action != handler, "{gone} {action:?}");
+    }
     /// Of two threads that take a signal each, one runs a handler for one
     /// signal.
     #[test]

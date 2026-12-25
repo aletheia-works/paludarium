@@ -422,13 +422,8 @@ impl Timers {
                 seq: timer.seq,
                 periodic: timer.interval != 0,
             };
-            if let Some(queued) = pending
-                .pending
-                .iter_mut()
-                .find_map(|s| s.timer.as_mut().filter(|t| t.same_timer(&signal)))
-            {
-                queued.expire_again(&signal);
-                timer.overrun = queued.overrun;
+            if let Some(overrun) = pending.pending.expire_own(&signal) {
+                timer.overrun = overrun;
                 continue;
             }
             if !queued {

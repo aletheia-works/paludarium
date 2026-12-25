@@ -2596,24 +2596,26 @@ impl Kernel {
             self.fixup_robust_unlock(thread, mem);
         }
         while let Some(index) = signals::next_pending(&thread.state, false) {
-            let mut signal = signals::take_pending(&mut thread.state, index);
-            // A timer's signal of an earlier setting is dropped as it is
-            // taken, before a tracer sees it (`dequeue_signal`).
-            if !self.group.delivers(&signal) {
-                dropped = true;
-                continue;
-            }
             // A traced thread reports each signal but SIGKILL and one whose
             // action is `SA_IMMUTABLE` to its tracer first, which may cancel
-            // or change it (`ptrace_signal`).
-            if signal.number != signal::SIGKILL
+            // or change it (`ptrace_signal`), and which comes before its
+            // action is looked at.
+            let number = thread.state.pending[index].number;
+            let reports = number != signal::SIGKILL
                 && thread
                     .state
                     .signal_actions
-                    .get(&signal.number)
+                    .get(&number)
                     .is_none_or(|action| action.flags & signals::SA_IMMUTABLE == 0)
-                && self.traced(thread.tid)
-            {
+                && self.traced(thread.tid);
+            // A timer's signal of an earlier setting is dropped as it is
+            // taken, before a tracer sees it (`dequeue_signal`).
+            let Some((mut signal, action)) = self.group.dequeue(&mut thread.state, index, !reports)
+            else {
+                dropped = true;
+                continue;
+            };
+            if reports {
                 match self.ptrace_signal(thread, signal, &mut restart) {
                     // What the tracer let through is taken as it resumes: a
                     // SIGCONT sent while it was stopped does not end a stop
@@ -2627,7 +2629,8 @@ impl Kernel {
                     None => continue,
                 }
             }
-            let action = self.group.take_action(signal.number, &mut thread.state);
+            let action =
+                action.unwrap_or_else(|| self.group.take_action(signal.number, &mut thread.state));
             if signal.synchronous
                 && (action.handler <= 1
                     || thread.state.signal_mask & (1u64 << (signal.number - 1)) != 0)

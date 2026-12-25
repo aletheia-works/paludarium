@@ -208,6 +208,39 @@ impl Pending {
         }
         self.list.remove(index)
     }
+    /// The timer that has a signal here expired again, as `timer` says
+    /// ([`TimerSignal::expire_again`]); that signal's overrun now, or none if
+    /// it has none here.
+    pub(crate) fn expire_own(&mut self, timer: &TimerSignal) -> Option<i32> {
+        let own = |s: &PendingSignal| s.timer.is_some_and(|last| last.same_timer(timer));
+        let at = self.list.iter().position(own)?;
+        let last = self.list[at].timer.as_mut()?;
+        last.expire_again(timer);
+        let overrun = last.overrun;
+        if let Some(hands) = &self.hands {
+            let mut hands = hands.lock().unwrap_or_else(PoisonError::into_inner);
+            hands[at] = Shown::from(&self.list[at]);
+        }
+        Some(overrun)
+    }
+    /// Marks the timers' signals from index `from` on counted; how many were
+    /// not. `/proc` tells nothing of that.
+    pub(crate) fn count_timers(&mut self, from: usize) -> u64 {
+        let mut added = 0;
+        for signal in self.list.iter_mut().skip(from) {
+            if signal.timer.is_some() && !signal.counted {
+                signal.counted = true;
+                added += 1;
+            }
+        }
+        added
+    }
+    /// None counts for its user any more.
+    pub(crate) fn uncharge(&mut self) {
+        for signal in &mut self.list {
+            signal.share = Share::Unasked;
+        }
+    }
     /// Keeps the signals `stays` is true of, and tells them again if one went
     /// or is one sent at another time now: most looks change none.
     pub(crate) fn retain_mut(&mut self, mut stays: impl FnMut(&mut PendingSignal) -> bool) {
@@ -252,11 +285,6 @@ impl std::ops::Deref for Pending {
         &self.list
     }
 }
-impl std::ops::DerefMut for Pending {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.list
-    }
-}
 
 /// Whether `signal`, sent now, is one with those `pending` for the same
 /// thread or process: a standard one with any of its number, and a real-time
@@ -290,7 +318,8 @@ pub(crate) fn replaced(old: &PendingSignal, signal: &PendingSignal) -> bool {
 }
 
 /// Whether the signal of `timer` is one with its last, which waits among
-/// `pending`: that one then says so ([`TimerSignal::expire_again`]).
+/// `pending`: that one then says so ([`TimerSignal::expire_again`]). In a
+/// [`Pending`], [`Pending::expire_own`] does it.
 pub(crate) fn joins_own(pending: &mut [PendingSignal], timer: &TimerSignal) -> bool {
     let last = pending
         .iter_mut()

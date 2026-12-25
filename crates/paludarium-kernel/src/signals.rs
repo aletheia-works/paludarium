@@ -552,7 +552,7 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     // Standard signals coalesce; each real-time number retains FIFO order. A
     // timer's is one with no signal but its own.
     let joined = match &signal.timer {
-        Some(timer) => crate::sigpending::joins_own(&mut process.pending, timer),
+        Some(timer) => process.pending.expire_own(timer).is_some(),
         None => {
             let (joined, replaces) = crate::sigpending::meets(&process.pending, &signal);
             if replaces {

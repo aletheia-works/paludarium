@@ -1921,6 +1921,37 @@ fn a_process_that_exits_is_sent_no_signal() {
     group.send_process_from(12, 9, 0).unwrap();
     assert_eq!(group.shared_pending(), signals::bit(10));
 }
+/// A timer's signal its thread took in goes by the setting it expired with
+/// last: a periodic one stays as the ignore that discarded it is lifted.
+#[test]
+fn the_pending_sets_follow_a_timer_set_again() {
+    let timer = |seq, periodic| signals::PendingSignal {
+        timer: Some(signals::TimerSignal {
+            id: 1,
+            periodic,
+            made: Default::default(),
+            overrun: 0,
+            value: 0,
+            seq,
+        }),
+        ..signals::PendingSignal::thread(10, -2)
+    };
+    for (periodic, left) in [(true, signals::bit(10)), (false, 0)] {
+        let (group, mut threads) = sleepers(&[1, 2]);
+        let (inbox, state) = &mut threads[0];
+        state.signal_mask = signals::bit(10);
+        group.settle_mask(state);
+        for (seq, periodic) in [(0, !periodic), (1, periodic)] {
+            signals::queue(state, timer(seq, periodic));
+        }
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(inbox.own_pending(), signals::bit(10));
+        group.discard_pending(10, &mut threads[1].1);
+        assert_eq!(group.own_pending(1), 0);
+        group.unignore_timers(10, None);
+        assert_eq!(group.own_pending(1), left, "{periodic}");
+    }
+}
 /// A thread that does not block an ignored signal of the process's, which
 /// another blocks as it is sent, drops it at once: a handler set then is not
 /// for it. It waits for a thread in a tracer's stop, and for one that waits

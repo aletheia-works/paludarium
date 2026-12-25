@@ -282,7 +282,8 @@ impl Execution {
             if let Some(replacement) = kernel.take_exec_memory() {
                 *memory = replacement;
                 kernel.exec_finished();
-                decode = DecodeCache::new();
+                decode.restart();
+                debug_assert!(decode.is_empty(), "the last program's code is left");
             }
             if let Some((mut child, mut child_thread)) = kernel.take_child() {
                 let tid = child_thread.tid;

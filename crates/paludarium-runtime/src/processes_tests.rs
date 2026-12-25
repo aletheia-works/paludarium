@@ -322,3 +322,101 @@ fn a_fork_shares_its_pages_and_an_execve_that_does_not_fit_fails_with_enomem() {
     );
     assert_eq!(run_with_memory(&code, None).unwrap(), ExitStatus::Exited(0));
 }
+
+/// A program that loads `code` at its first address and exits with it (plus
+/// 8 times R12) once a run of it or of the program before has set the umask;
+/// the first run goes on with `first`, at 0x3a, instead. With RBP 1 it runs
+/// `/child`, and starts over if that fails.
+fn telling(code: u8, first: &[u8]) -> Vec<u8> {
+    let mut program = vec![
+        0xbb, code, 0, 0, 0, // mov ebx, code
+        0x83, 0xfd, 0x01, // cmp ebp, 1
+        0x74, 0x1c, // je exec
+        0xbf, 0x3f, 0, 0, 0, // mov edi, 077
+        0xb8, 95, 0, 0, 0, // mov eax, umask
+        0x0f, 0x05, // syscall
+        0x83, 0xf8, 0x3f, // cmp eax, 077
+        0x75, 0x1f, // jne first
+        0x42, 0x8d, 0x3c, 0xe3, // lea edi, [rbx + r12 * 8]
+        0xb8, 60, 0, 0, 0, // mov eax, exit
+        0x0f, 0x05, // syscall
+        0xbf, 0, 0x20, 0x40, 0, // exec: mov edi, "/child"
+        0x31, 0xf6, // xor esi, esi
+        0x31, 0xd2, // xor edx, edx
+        0xb8, 59, 0, 0, 0, // mov eax, execve
+        0x0f, 0x05, // syscall
+        0x31, 0xed, // xor ebp, ebp
+        0xeb, 0xc6, // jmp to the start
+    ];
+    assert_eq!(program.len(), 0x3a);
+    program.extend_from_slice(first);
+    program
+}
+/// The first program's exit code and that of `/child`, whose instructions
+/// are otherwise the same at the same addresses.
+const OLD: u8 = 5;
+const NEW: u8 = 7;
+fn exits(first: &[u8]) -> ExitStatus {
+    let child = tiny_exec(&telling(NEW, first), b"/child\0");
+    run(&telling(OLD, first), Some(child)).0
+}
+/// `jmp exec`, from the first run.
+const EXEC: &[u8] = &[0xeb, 0xea];
+#[test]
+fn a_program_at_the_addresses_of_the_last_one_runs_its_own_instructions() {
+    assert_eq!(exits(EXEC), ExitStatus::Exited(i32::from(NEW)));
+}
+#[test]
+fn a_program_goes_on_after_an_execve_that_fails() {
+    for child in [None, Some(b"no program".to_vec())] {
+        let (status, _) = run(&telling(OLD, EXEC), child);
+        assert_eq!(status, ExitStatus::Exited(i32::from(OLD)));
+    }
+}
+#[test]
+fn a_thread_that_runs_a_program_runs_its_instructions() {
+    // The jump on a zero, in the new thread, or on another, in the old one.
+    for jump in [0x74, 0x75] {
+        let first = [
+            0xbd, 1, 0, 0, 0, // mov ebp, 1
+            0xbf, 0, 0x0f, 0x01, 0, // mov edi, CLONE_VM | FS | FILES | SIGHAND | THREAD
+            0x31, 0xf6, // xor esi, esi
+            0x31, 0xd2, // xor edx, edx
+            0x45, 0x31, 0xd2, // xor r10d, r10d
+            0x45, 0x31, 0xc0, // xor r8d, r8d
+            0xb8, 56, 0, 0, 0, // mov eax, clone
+            0x0f, 0x05, // syscall
+            0x85, 0xc0, // test eax, eax
+            jump, 0xa7, // to the start
+            0xb8, 34, 0, 0, 0, // mov eax, pause
+            0x0f, 0x05, // syscall
+            0xeb, 0xf7, // again
+        ];
+        assert_eq!(
+            exits(&first),
+            ExitStatus::Exited(i32::from(NEW)),
+            "{jump:x}"
+        );
+    }
+}
+#[test]
+fn a_vfork_s_child_that_runs_a_program_leaves_its_parent_s_instructions() {
+    let first = [
+        0xbd, 1, 0, 0, 0, // mov ebp, 1
+        0xb8, 58, 0, 0, 0, // mov eax, vfork
+        0x0f, 0x05, // syscall
+        0x85, 0xc0, // test eax, eax
+        0x74, 0xb6, // jz to the start, in the child
+        0x89, 0xc7, // mov edi, eax
+        0x48, 0x8d, 0x74, 0x24, 0xf0, // lea rsi, [rsp - 16]
+        0x31, 0xd2, // xor edx, edx
+        0x45, 0x31, 0xd2, // xor r10d, r10d
+        0xb8, 61, 0, 0, 0, // mov eax, wait4
+        0x0f, 0x05, // syscall
+        0x44, 0x0f, 0xb6, 0x64, 0x24, 0xf1, // movzx r12d, byte ptr [rsp - 15]
+        0x31, 0xed, // xor ebp, ebp
+        0xeb, 0x99, // jmp to the start
+    ];
+    let both = i32::from(OLD) + 8 * i32::from(NEW);
+    assert_eq!(exits(&first), ExitStatus::Exited(both));
+}

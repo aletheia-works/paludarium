@@ -97,8 +97,9 @@ const MAX_BLOCK: usize = 32;
 /// A block is used only while the address space's
 /// [`AddressSpace::code_generation`] is unchanged, so writes to executable
 /// memory that was fetched from and mapping changes where code may run
-/// (self-modifying code, `mprotect`, `munmap`) are always seen. A cache serves one address space:
-/// make a new one for another (as after `execve`).
+/// (self-modifying code, `mprotect`, `munmap`) are always seen. A cache
+/// serves one address space: empty it for another ([`DecodeCache::restart`],
+/// as after `execve`).
 ///
 /// It starts small, as most threads and processes run little code, and
 /// doubles up to [`MAX_ENTRIES`] while the blocks a thread runs often keep
@@ -340,6 +341,41 @@ impl DecodeCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Empties the cache for another address space. One that has not grown
+    /// keeps its room: it is far larger than what most programs fill, and
+    /// the host may take it back and give it again, page by page, at each
+    /// `execve` when it is freed and allocated there.
+    pub fn restart(&mut self) {
+        if self.slots.len() != INITIAL_ENTRIES {
+            // The large one goes before the small one is made.
+            self.slots = Vec::new();
+            self.code = Code::default();
+            *self = Self::default();
+            return;
+        }
+        // The first instruction of the block in a slot is in the room, so
+        // these are all the slots that were filled.
+        for i in 0..self.code.len() {
+            let slot = self.slot(self.code.instructions[i].rip.0);
+            self.slots[slot] = Slot::default();
+            self.slots[slot ^ 1] = Slot::default();
+        }
+        self.code.clear();
+        self.growth = Growth::default();
+        self.compiled = Vec::new();
+        self.compiled_at = std::collections::HashSet::new();
+    }
+
+    /// Whether it holds no instruction, as after [`Self::restart`].
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.code.len() == 0
+            && self.code.instructions.is_empty()
+            && self.compiled.is_empty()
+            && self.compiled_at.is_empty()
+            && self.slots.iter().all(|slot| slot.len == 0)
     }
 
     /// The slot of `rip` in a cache whose slots less one are `mask`.

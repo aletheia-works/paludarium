@@ -134,6 +134,70 @@ fn a_block_keeps_its_compiled_code_when_it_changes_slots() {
     assert_eq!(cache.slots[slot ^ 1].compiled, 0);
 }
 
+/// Whether nothing of what `cache` held is left.
+fn is_empty(cache: &DecodeCache) -> bool {
+    cache.is_empty()
+        && cache.growth.lookups == 0
+        && cache.growth.collisions == 0
+        && !cache.growth.pending
+}
+
+#[test]
+fn a_cache_started_again_is_empty_in_the_same_room() {
+    let mut cache = DecodeCache::new();
+    let room = |cache: &DecodeCache| {
+        let code = &cache.code;
+        let instructions = code.instructions.as_ptr();
+        (cache.slots.as_ptr(), code.decoded.as_ptr(), instructions)
+    };
+    let at = room(&cache);
+    // Blocks in a slot and beside it, of two generations and of a full room.
+    for generation in 1..3 {
+        for rip in [FIRST, SECOND, THIRD] {
+            cache
+                .block(rip, generation, |code| lone(code, rip))
+                .unwrap();
+        }
+        for i in 0..INITIAL_ENTRIES as u64 * 3 / 4 {
+            let rip = 0x40_0000 + i * 37;
+            cache
+                .block(rip, generation, |code| lone(code, rip))
+                .unwrap();
+        }
+    }
+    let slot = cache.slot(FIRST);
+    cache.put(FIRST, 2, nop(FIRST));
+    cache.compiled = vec![std::sync::Arc::new(Stub)];
+    cache.slots[slot].compiled = 1;
+    cache.compiled_at.insert(FIRST);
+    assert_eq!(cache.slots.len(), INITIAL_ENTRIES);
+    cache.restart();
+    assert!(is_empty(&cache));
+    assert_eq!(room(&cache), at);
+    // The same address and generation, as another space's may be.
+    let block = cache.block(FIRST, 2, |code| lone(code, FIRST)).unwrap();
+    assert_eq!(block, 0..1);
+    assert_eq!(cache.slots[slot].compiled, 0);
+    assert!(!cache.slots[slot].hot);
+}
+
+#[test]
+fn a_cache_that_grew_starts_again_as_small_as_a_new_one() {
+    if MAX_ENTRIES == INITIAL_ENTRIES {
+        return;
+    }
+    let mut cache = DecodeCache::new();
+    cache.lookup();
+    collide(&mut cache);
+    cache.lookup();
+    assert_eq!(cache.slots.len(), INITIAL_ENTRIES * 2);
+    cache.restart();
+    assert!(is_empty(&cache));
+    assert_eq!(cache.slots.len(), INITIAL_ENTRIES);
+    assert_eq!(cache.mask, INITIAL_ENTRIES as u64 - 1);
+    assert_eq!(cache.code.instructions.capacity(), INITIAL_ENTRIES);
+}
+
 #[test]
 fn growing_keeps_both_blocks_of_every_slot() {
     if MAX_ENTRIES == INITIAL_ENTRIES {

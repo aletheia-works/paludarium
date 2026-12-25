@@ -3782,7 +3782,7 @@ static NEXT_SHARED_PAGES_ID: AtomicU64 = AtomicU64::new(1);
 /// so that a value means one space's code ([`AddressSpaceData::code_generation`]).
 /// The starts wrap after 2^24 spaces, and a space that is bumped 2^40 times
 /// reaches the next one's. Nothing depends on it in the emulator: each
-/// thread's decode cache serves one space, and is made anew when `execve`
+/// thread's decode cache serves one space, and is emptied when `execve`
 /// replaces it (paludarium-runtime's `workers`). It keeps a cache that
 /// someone does move to another space from finding its old entries.
 static NEXT_CODE_GENERATION: AtomicU64 = AtomicU64::new(0);

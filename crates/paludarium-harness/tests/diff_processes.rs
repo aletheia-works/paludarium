@@ -1144,6 +1144,9 @@ mod linux {
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount => ("own-mount", "own-mount", root),
         own_mount_calls => ("own-mount-calls", "own-mount-calls", root),
+        // What a process that exited still has pending is Linux master's; the CI
+        // runner's kernel was not asked.
+        pending_table => ("pending-table", "pending-table", latest),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_calls => ("perf-calls", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.

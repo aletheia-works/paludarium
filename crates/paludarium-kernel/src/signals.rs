@@ -204,6 +204,12 @@ impl Discards {
             .and_then(|i| self.generations.get(i))
             .is_some_and(|slot| slot.load(Ordering::SeqCst) > born)
     }
+    /// Whether [`Self::apply`] takes signal `number`, sent in generation
+    /// `born`, away for good: a periodic timer's comes back as the ignore is
+    /// lifted.
+    pub(crate) fn gone(&self, number: i32, born: u64, periodic: bool) -> bool {
+        self.discarded_since(number, born) && !(periodic && self.lifted(1 << (number - 1)) != 0)
+    }
     /// Records that a `sigaction` lifted signal `number`'s `SIG_IGN`, after
     /// which Linux's `posixtimer_sig_unignore` has queued again what was
     /// kept aside.
@@ -544,9 +550,15 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     // timer's is one with no signal but its own.
     let joined = match &signal.timer {
         Some(timer) => crate::sigpending::joins_own(&mut process.pending, timer),
-        None => process
-            .pending
-            .change(|list| crate::sigpending::joins(list, &signal)),
+        None => {
+            let (joined, replaces) = crate::sigpending::meets(&process.pending, &signal);
+            if replaces {
+                process
+                    .pending
+                    .retain(|old| !crate::sigpending::replaced(old, &signal));
+            }
+            joined
+        }
     };
     if joined {
         return;
@@ -564,11 +576,17 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     if !signal.counted && wakes(process, &signal) {
         process.arrivals = process.arrivals.wrapping_add(1);
     }
-    let from = process.pending.len();
-    process.pending.change(|list| {
-        list.push(signal);
-        crate::sigpending::replace_bare(list, from);
-    });
+    if signal.timer.is_some()
+        && process
+            .pending
+            .iter()
+            .any(|old| crate::sigpending::replaced(old, &signal))
+    {
+        process
+            .pending
+            .retain(|old| !crate::sigpending::replaced(old, &signal));
+    }
+    process.pending.push(signal);
 }
 /// Sends `process`'s own thread, whose inbox is `inbox`, SIGPIPE, as
 /// `send_sig` to `current` does: none beside one sent it during the call,
@@ -761,6 +779,20 @@ pub(crate) fn restarts_with_handler(number: u64) -> bool {
         7 | 23 | 34 | 69 | 70 | 130 | 219 | 230 | 270 | 271 | 333
     )
 }
+/// Whether `signal`, not one of a fault, is one `process`'s action ignores.
+fn unheeded(process: &ThreadState, signal: &PendingSignal) -> bool {
+    let action = process.signal_actions.get(&signal.number);
+    !signal.synchronous && ignores(action.map_or(0, |a| a.handler), signal.number, false)
+}
+/// Whether `process`'s thread, which takes `signal` of the process's, drops
+/// it at once, as `get_signal` does one that is ignored, though another
+/// thread blocked it as it was sent. Not one its tracer is to see.
+pub(crate) fn drops(process: &ThreadState, signal: &PendingSignal) -> bool {
+    process.wait_own_mask.is_none()
+        && !process.stopped
+        && !process.seat.tif().is_some_and(|tif| tif.traced())
+        && unheeded(process, signal)
+}
 
 /// `SYNCHRONOUS_MASK`: what `next_signal` takes first of a queue.
 const SYNCHRONOUS_MASK: u64 = (1 << (11 - 1))
@@ -801,18 +833,8 @@ pub(crate) fn next_pending(process: &ThreadState, skip_ignored: bool) -> Option<
                 || matches!(signal.number, 9 | 19)
                 || process.signal_mask & bit == 0)
                 && (!process.stopped || matches!(signal.number, 9 | 18));
-            let dropped = skip_ignored
-                && !signal.synchronous
-                && !traced
-                && own_mask & bit == 0
-                && ignores(
-                    process
-                        .signal_actions
-                        .get(&signal.number)
-                        .map_or(0, |action| action.handler),
-                    signal.number,
-                    false,
-                );
+            let dropped =
+                skip_ignored && !traced && own_mask & bit == 0 && unheeded(process, signal);
             eligible && !dropped
         })
         .min_by_key(|(index, signal)| {

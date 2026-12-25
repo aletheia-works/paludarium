@@ -532,19 +532,16 @@ impl SignalInbox {
         hands.unwrap_or_else(PoisonError::into_inner).clone()
     }
     /// Those of `signals` for `target` that Linux has pending, as a signal
-    /// set: it drops one the thread ignores and does not block, unless it is
-    /// traced, and one whose action a `sigaction` made ignore it since, which
-    /// both stay here until the thread looks.
+    /// set: not one a `sigaction` discarded since it was sent, which stays
+    /// here until the thread looks.
     pub(crate) fn kept(&self, signals: &[Shown], target: signals::PendingTarget) -> u64 {
         let kept = |signal: &&Shown| {
-            let ignored = self.ignores(signal.number, signal.synchronous) == Some(true);
             let discards = self.discards.lock().unwrap_or_else(PoisonError::into_inner);
             (1..=64).contains(&signal.number)
                 && signal.target == target
-                && (signal.synchronous || self.tif.keeps(signal.number, ignored))
-                && !discards
-                    .as_deref()
-                    .is_some_and(|discards| discards.discarded_since(signal.number, signal.born))
+                && !discards.as_deref().is_some_and(|discards| {
+                    discards.gone(signal.number, signal.born, signal.periodic)
+                })
         };
         signals
             .iter()

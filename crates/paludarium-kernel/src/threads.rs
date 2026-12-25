@@ -1209,6 +1209,7 @@ impl ThreadGroup {
         for number in armed.1 {
             self.inbox_of_process()
                 .queued_elsewhere(number, Sent::Leader);
+            self.drop_ignored(number);
         }
         armed.0
     }
@@ -1555,10 +1556,14 @@ impl ThreadGroup {
     /// `sig_task_ignored` does with SIGNAL_UNKILLABLE, whoever sends it (a
     /// CPU timer's too). SIGKILL and SIGSTOP pass here, as the kernel's own
     /// are forced; a sender inside the namespace drops them first
-    /// ([`Self::drops_as_init`]).
+    /// ([`Self::drops_as_init`]). A process that exits is sent no more, but
+    /// SIGKILL, which ends its core dump.
     fn prepare(&self, number: i32, sent: Sent) -> bool {
         if !(1..=64).contains(&number) {
             return true;
+        }
+        if number != 9 && self.exiting() {
+            return false;
         }
         match number {
             18 => (19..=22).for_each(|stop| self.flush(stop)),
@@ -1805,8 +1810,34 @@ impl ThreadGroup {
         drop(process);
         if queued {
             self.signal_arrivals().add(1);
+            self.drop_ignored(number);
         }
         Ok(())
+    }
+    /// Drops signal `number`, just queued for the process, if it is ignored
+    /// and was queued only as the thread it was sent through blocks it: a
+    /// thread that does not takes it at once, and drops it (`get_signal`). Its
+    /// thread here may look some milliseconds later, when a `sigaction` has
+    /// changed what is to be done with it.
+    fn drop_ignored(&self, number: i32) {
+        let handler = self
+            .shared_actions()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&number)
+            .map_or(0, |action| action.handler);
+        if !signals::ignores(handler, number, false) || !self.targets.takes(number) {
+            return;
+        }
+        let stays = |signal: &signals::PendingSignal| {
+            signal.number != number || signal.target != signals::PendingTarget::Process
+        };
+        let mut pending = self
+            .process_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pending.pending.retain(stays);
+        self.inbox_of_process().retain(stays);
     }
     /// Sends thread `tid` of this process `signal`, directed at it.
     pub(crate) fn send_thread_signal(
@@ -2260,6 +2291,7 @@ impl ThreadGroup {
         self.timer_prepares(&prepares.into_inner());
         for (number, sent) in fired {
             self.inbox_of_process().queued_elsewhere(number, sent);
+            self.drop_ignored(number);
         }
         // A thread that has exited loses its timer's signal, as on Linux.
         self.send_directed(directed);
@@ -3453,7 +3485,9 @@ impl ThreadGroup {
                 pending.signal_actions = local.signal_actions.clone();
                 while let Some(index) = signals::next_pending(&pending, false) {
                     let s = pending.pending.remove(index);
-                    signals::queue(local, s);
+                    if !signals::drops(local, &s) {
+                        signals::queue(local, s);
+                    }
                 }
             }
         }
@@ -5097,6 +5131,7 @@ mod exec_thread_tests {
         let task = Arc::new(counts.first(crate::nproc::Place { user, owners }));
         let limit = Arc::new(crate::sigpending::Limit::new(9));
         let inbox = group.inbox_of_process();
+        group.register(1, Arc::clone(&inbox));
         inbox.count_in(crate::sigpending::Account::new(
             crate::nproc::Counted::new(&task),
             &limit,

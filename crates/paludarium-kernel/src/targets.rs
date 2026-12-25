@@ -431,6 +431,26 @@ impl Targets {
         let mut threads = list.threads.iter();
         threads.any(|&(id, ref tif)| tid.is_none_or(|tid| tid == id) && tif.wants(bit))
     }
+    /// Whether a thread is to take signal `number` of the process's soon that
+    /// drops it if it is ignored: one that neither blocks it nor is stopped.
+    /// Not if a tracer may be the one to see it, nor if a thread waits for the
+    /// signal, which may take it first.
+    pub(crate) fn takes(&self, number: i32) -> bool {
+        let bit = signals::bit(number);
+        let mut takes = false;
+        for (_, tif) in &self.list().threads {
+            if tif.waited.load(Ordering::SeqCst) & bit != 0 {
+                return false;
+            }
+            if tif.blocked() & bit == 0 {
+                if tif.traced() {
+                    return false;
+                }
+                takes |= !tif.halted.load(Ordering::SeqCst) && !tif.trapped.load(Ordering::SeqCst);
+            }
+        }
+        takes
+    }
     /// `complete_signal` of signal `number`, queued for the process.
     pub(crate) fn complete(&self, number: i32, sent: Sent) {
         let mut list = self.list();

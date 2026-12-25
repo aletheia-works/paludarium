@@ -138,16 +138,17 @@ pub(crate) fn count_timer(task: &Charge, limit: u64) -> Result<Share, Errno> {
 pub(crate) struct Shown {
     pub(crate) number: i32,
     pub(crate) target: PendingTarget,
-    pub(crate) synchronous: bool,
     pub(crate) born: u64,
+    /// Of a periodic timer ([`crate::signals::Discards::gone`]).
+    pub(crate) periodic: bool,
 }
 impl From<&PendingSignal> for Shown {
     fn from(signal: &PendingSignal) -> Self {
         Self {
             number: signal.number,
             target: signal.target,
-            synchronous: signal.synchronous,
             born: signal.born,
+            periodic: signal.timer.is_some_and(|timer| timer.periodic),
         }
     }
 }
@@ -186,17 +187,26 @@ impl Pending {
             hands.extend(self.list.iter().map(Shown::from));
         }
     }
-    /// Makes `change`, every one that adds, removes or replaces a signal.
+    /// Makes `change`, one that adds, removes or replaces signals, and tells
+    /// them all again: [`Self::push`] and [`Self::remove`] tell of one.
     pub(crate) fn change<R>(&mut self, change: impl FnOnce(&mut Vec<PendingSignal>) -> R) -> R {
         let result = change(&mut self.list);
         self.tell();
         result
     }
     pub(crate) fn push(&mut self, signal: PendingSignal) {
-        self.change(|list| list.push(signal));
+        if let Some(hands) = &self.hands {
+            let mut hands = hands.lock().unwrap_or_else(PoisonError::into_inner);
+            hands.push(Shown::from(&signal));
+        }
+        self.list.push(signal);
     }
     pub(crate) fn remove(&mut self, index: usize) -> PendingSignal {
-        self.change(|list| list.remove(index))
+        if let Some(hands) = &self.hands {
+            let mut hands = hands.lock().unwrap_or_else(PoisonError::into_inner);
+            hands.remove(index);
+        }
+        self.list.remove(index)
     }
     pub(crate) fn retain_mut(&mut self, stays: impl FnMut(&mut PendingSignal) -> bool) {
         if !self.list.is_empty() {
@@ -244,15 +254,30 @@ impl std::ops::DerefMut for Pending {
 /// one that has only its number with any too. One that has its siginfo takes
 /// the place of a real-time one that has not.
 pub(crate) fn joins(pending: &mut Vec<PendingSignal>, signal: &PendingSignal) -> bool {
-    let same = |s: &PendingSignal| s.number == signal.number && s.target == signal.target;
+    let (joined, replaces) = meets(pending, signal);
+    if replaces {
+        pending.retain(|s| !replaced(s, signal));
+    }
+    joined
+}
+
+/// Whether `signal` is one with those `pending`, and whether it takes the
+/// place of one there ([`replaced`]).
+pub(crate) fn meets(pending: &[PendingSignal], signal: &PendingSignal) -> (bool, bool) {
     if signal.number < 32 || matches!(signal.share, Share::Bare) {
-        return pending.iter().any(same);
+        let same = |s: &PendingSignal| s.number == signal.number && s.target == signal.target;
+        return (pending.iter().any(same), false);
     }
     if matches!(signal.share, Share::Held(_, Beside::No)) {
-        return false;
+        return (false, false);
     }
-    pending.retain(|s| !(same(s) && matches!(s.share, Share::Bare)));
-    false
+    (false, pending.iter().any(|s| replaced(s, signal)))
+}
+
+/// Whether `signal`, with more than its number, takes the place of `old`,
+/// which has only that.
+pub(crate) fn replaced(old: &PendingSignal, signal: &PendingSignal) -> bool {
+    old.number == signal.number && old.target == signal.target && matches!(old.share, Share::Bare)
 }
 
 /// Whether the signal of `timer` is one with its last, which waits among

@@ -14555,10 +14555,11 @@ fn open_path(
             return Err(Errno::EISDIR);
         }
         directory_open_check(c, p, flags)?;
-        Arc::new(crate::proc::OwnDirectory::opened(
-            flags,
-            crate::proc::root_stat(),
-        ))
+        let processes = Arc::clone(c.processes);
+        Arc::new(
+            crate::proc::OwnDirectory::opened(flags, tasks::root_stat(&processes))
+                .stat_from(Arc::new(move || tasks::root_stat(&processes))),
+        )
     } else if let Some(path) = task_path(c, p) {
         let task = tasks::find(c, &path)?;
         if flags & O_PATH == 0 {
@@ -17870,7 +17871,8 @@ fn other_generated_stat(
         return Some((entry.stat(), device(c, path), SMALL_BLOCK_SIZE));
     }
     if tasks::is_root(path) {
-        return Some((crate::proc::root_stat(), device(c, path), SMALL_BLOCK_SIZE));
+        let stat = tasks::root_stat(c.processes);
+        return Some((stat, device(c, path), SMALL_BLOCK_SIZE));
     }
     let entry = own_entry(c, path)?;
     if let Some(target) = own_link(c, entry) {

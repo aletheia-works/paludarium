@@ -4,7 +4,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,10 +144,69 @@ static void empty_path(const char *label, const char *path) {
     int extended_found = failed(syscall(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, 0x7ff, extended));
     memcpy(&links, extended + 16, sizeof links);
     memcpy(&inode, extended + 32, sizeof inode);
+    int counts = !strcmp(path, "/proc"); /* as in still */
     printf("%s by an empty path errno=%d same=%d, statx errno=%d same=%d\n", label, found,
            here.st_dev == dot.st_dev && here.st_ino == dot.st_ino && here.st_mode == dot.st_mode &&
-               here.st_nlink == dot.st_nlink,
-           extended_found, inode == dot.st_ino && links == dot.st_nlink);
+               (counts || here.st_nlink == dot.st_nlink),
+           extended_found, inode == dot.st_ino && (counts || links == dot.st_nlink));
+}
+
+/* The links of /proc's root count the processes of the whole machine, which
+   start and end meanwhile: 100 children or threads are told from those. */
+static long proc_links(int way) {
+    static int root = -1;
+    struct stat st = {0};
+    char extended[256] = {0};
+    unsigned links;
+    if (root < 0) root = open("/proc", O_RDONLY | O_DIRECTORY);
+    if (way == 0) return stat("/proc", &st) ? -1 : (long)st.st_nlink;
+    if (way == 1) return fstat(root, &st) ? -1 : (long)st.st_nlink;
+    if (syscall(SYS_statx, AT_FDCWD, "/proc", 0, 0x7ff, extended)) return -1;
+    memcpy(&links, extended + 16, sizeof links);
+    return links;
+}
+static void moved(const char *label, const long *before) {
+    printf("%s:", label);
+    for (int way = 0; way < 3; way++) {
+        long by = proc_links(way) - before[way];
+        printf(" %s", by >= 50 ? "more" : by <= -50 ? "fewer" : "as before");
+    }
+    printf("\n");
+}
+static void *waits(void *hold) {
+    char c;
+    if (read(*(int *)hold, &c, 1)) return hold;
+    return NULL;
+}
+static void proc_root_links(void) {
+    pid_t children[100];
+    pthread_t threads[100];
+    int hold[2], made = 0;
+    long before[3];
+    siginfo_t info;
+    if (pipe(hold)) return;
+    for (int way = 0; way < 3; way++) before[way] = proc_links(way);
+    for (int i = 0; i < 100; i++) {
+        children[i] = fork();
+        if (children[i] == 0) {
+            close(hold[1]);
+            _exit(waits(hold) != NULL);
+        }
+    }
+    moved("/proc's links with 100 children", before);
+    close(hold[1]);
+    for (int i = 0; i < 100; i++) waitid(P_PID, children[i], &info, WEXITED | WNOWAIT);
+    moved("ended", before);
+    for (int i = 0; i < 100; i++) waitpid(children[i], NULL, 0);
+    moved("waited for", before);
+    close(hold[0]);
+    if (pipe(hold)) return;
+    while (made < 100 && !pthread_create(&threads[made], NULL, waits, hold)) made++;
+    printf("%d threads, ", made);
+    moved("its links", before);
+    close(hold[1]);
+    for (int i = 0; i < made; i++) pthread_join(threads[i], NULL);
+    close(hold[0]);
 }
 
 /* What an empty path gives of the working directory. */
@@ -166,12 +227,15 @@ static struct status here(void) {
     memcpy(&s.device, extended + 136, sizeof s.device);
     return s;
 }
-static void still(const char *label, const struct status *was) {
+/* All but the links of /proc's root (`counts`), as the machine's processes come
+   and go (proc_root_links). */
+static void still(const char *label, const struct status *was, int counts) {
     struct status now = here();
     printf("%s errno=%d same=%d, statx errno=%d same=%d\n", label, now.found,
            now.stat.st_dev == was->stat.st_dev && now.stat.st_ino == was->stat.st_ino &&
-               now.stat.st_mode == was->stat.st_mode && now.stat.st_nlink == was->stat.st_nlink,
-           now.extended_found, now.links == was->links && now.inode == was->inode && now.device == was->device);
+               now.stat.st_mode == was->stat.st_mode && (counts || now.stat.st_nlink == was->stat.st_nlink),
+           now.extended_found,
+           (counts || now.links == was->links) && now.inode == was->inode && now.device == was->device);
 }
 /* A working directory stays on the mount it entered, when another is put on
    top of that one, and on that mount's copy in a new namespace. */
@@ -188,12 +252,13 @@ static void covered(const char *own, const char *top, const char *below, const c
     snprintf(directory, sizeof directory, "%s/%s", top, below);
     printf(", then %s on that: there=%d", type, failed(chdir(directory)));
     struct status was = here();
+    int counts = !*below && (!own || !strcmp(own, "proc"));
     printf(" errno=%d %d mounted=%d\n", was.found, was.extended_found, failed(mount("none", top, type, 0, options)));
-    still("covered", &was);
+    still("covered", &was, counts);
     printf("a new namespace=%d\n", failed(unshare(CLONE_NEWNS)));
-    still("covered there", &was);
+    still("covered there", &was, counts);
     printf("uncovered=%d\n", failed(umount2(top, 0)));
-    still("uncovered", &was);
+    still("uncovered", &was, counts);
     if (!own || chdir("/")) return;
     umount2(made_top, MNT_DETACH);
     umount2(made_top, MNT_DETACH);
@@ -320,6 +385,7 @@ int main(void) {
     const char *kernels[] = {"/proc",         "/proc/sys", "/proc/sys/kernel", "/proc/self",
                              "/proc/self/fd", "/sys",      "/sys/kernel"};
     for (int i = 0; i < 7; i++) empty_path(kernels[i], kernels[i]);
+    proc_root_links();
     if (chdir("/")) return 7;
     fflush(stdout);
     const char *mounts[][2] = {{"sysfs", "dev"},        {"devtmpfs", "dev"},       {"devtmpfs", "dev/pts"},

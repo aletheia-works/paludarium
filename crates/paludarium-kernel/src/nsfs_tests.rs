@@ -619,3 +619,47 @@ fn listns_checks_its_arguments_in_linux_s_order() {
     e.put(ARG + 32, &[1]);
     assert_eq!(e.call(LISTNS, [ARG, ids, 100, 0]), -7);
 }
+/// `/proc`'s root has a link for each process of the machine, one of another
+/// PID namespace and one not yet waited for too, whichever namespace the
+/// mount shows and however it is asked, an open one too.
+#[test]
+fn the_links_of_procs_root_count_the_machines_processes() {
+    const MKDIR: u64 = 83;
+    let mut e = Env::new();
+    e.put(DATA, b"/p\0");
+    e.ok(MKDIR, [DATA, 0o755, 0, 0]);
+    e.put(DATA + 64, b"proc\0");
+    e.ok(MOUNT, [DATA + 64, DATA, DATA + 64, 0]);
+    e.put(DATA, b"/proc\0");
+    let open = e.call(OPEN, [DATA, 0, 0, 0]) as u64;
+    let links = |e: &mut Env| {
+        let mut all = Vec::new();
+        for path in ["/proc", "/p"] {
+            e.put(DATA, format!("{path}\0").as_bytes());
+            for call in [4, 6] {
+                e.ok(call, [DATA, ARG, 0, 0]);
+                all.push(e.u64(ARG + 16));
+            }
+        }
+        e.ok(FSTAT, [open, ARG, 0, 0]);
+        all.push(e.u64(ARG + 16));
+        assert!(all.iter().all(|&links| links == all[0]), "{all:?}");
+        all[0]
+    };
+    // `.`, `..`, `sys`, `sysvipc` and this process.
+    assert_eq!(links(&mut e), 5);
+    let (mut child, number) = e.fork();
+    assert_eq!(links(&mut e), 6);
+    // The caller's next children are of a new PID namespace.
+    child.ok(UNSHARE, [NEWPID, 0, 0, 0]);
+    let (mut inner, first) = child.fork();
+    assert_eq!(links(&mut e), 7);
+    inner.exit();
+    assert_eq!(links(&mut e), 7);
+    child.reap(first);
+    assert_eq!(links(&mut e), 6);
+    child.exit();
+    assert_eq!(links(&mut e), 6);
+    e.reap(number);
+    assert_eq!(links(&mut e), 5);
+}

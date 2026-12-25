@@ -1838,6 +1838,11 @@ impl Processes {
             None => false,
         }
     }
+    /// How many processes there are, zombies too.
+    pub(crate) fn count(&self) -> usize {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.len()
+    }
     /// The processes there are, zombies too, in order, as `/proc` lists them.
     pub(crate) fn pids(&self) -> Vec<u32> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);

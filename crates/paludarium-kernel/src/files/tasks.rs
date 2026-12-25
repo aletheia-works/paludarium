@@ -2511,6 +2511,18 @@ const ROOT_NAMES: [(&[u8], u8); 25] = [
     (b"sysvipc", DT_DIR),
 ];
 
+/// The `stat` of /proc itself now: its links count the directories the kernel
+/// makes in it and the processes of the whole machine, zombies too, whichever
+/// PID namespace the mount shows.
+pub(super) fn root_stat(processes: &crate::processes::Processes) -> FileStat {
+    let stat = crate::proc::root_stat();
+    let made = ROOT_NAMES.iter().filter(|(_, kind)| *kind == DT_DIR);
+    FileStat {
+        links: stat.links + (made.count() + processes.count()) as u64,
+        ..stat
+    }
+}
+
 /// The entries of /proc: what the filesystem has there that is not a
 /// process (a mounted host's own processes are not the guest's), the files
 /// paludarium generates, and then a directory for every process, zombies

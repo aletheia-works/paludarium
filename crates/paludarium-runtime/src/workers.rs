@@ -131,7 +131,7 @@ impl Execution {
             self.processes
                 .stop_all(ExitStatus::Signaled(signal::SIGKILL));
         }
-        kernel.finish_thread(thread, &memory);
+        let last = kernel.finish_thread(thread, &memory);
         // The address space goes before the exit is told (`exit_mm` before
         // `exit_notify`): what its mappings hold, such as an ELF
         // interpreter's file, is let go of before a parent's wait ends.
@@ -140,18 +140,24 @@ impl Execution {
         // task's doing.
         paludarium_mmu::set_current_actor(None);
         paludarium_mmu::faults::unbind();
-        kernel.complete_process(
-            result
-                .as_ref()
-                .copied()
-                .unwrap_or(ExitStatus::Signaled(signal::SIGKILL)),
-        );
-        if kernel.process().pid == 1 || result.is_err() {
+        #[cfg(test)]
+        late::hold(self, kernel, thread);
+        if last {
+            kernel.complete_process(
+                result
+                    .as_ref()
+                    .copied()
+                    .unwrap_or(ExitStatus::Signaled(signal::SIGKILL)),
+            );
+        }
+        if last && kernel.process().pid == 1 || result.is_err() {
             self.results
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(result);
         }
+        #[cfg(test)]
+        late::told(self, thread);
     }
     fn run(
         self: &Arc<Self>,
@@ -381,6 +387,67 @@ impl Execution {
         results
             .pop()
             .unwrap_or_else(|| Err(Error::new(ErrorKind::Internal, "missing worker result")))
+    }
+}
+
+/// Holds back the host thread of a leader that an `execve` ended, until the
+/// new program has ended too, for the tests that ask for it.
+#[cfg(test)]
+pub(crate) mod late {
+    use super::*;
+    use std::time::{Duration, Instant};
+    /// The hosts that ask, and whether such a leader has gone on.
+    static HOSTS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+    fn at(host: &Arc<dyn Host>) -> usize {
+        Arc::as_ptr(host).cast::<()>() as usize
+    }
+    pub(crate) fn ask(host: &Arc<dyn Host>) {
+        HOSTS.lock().unwrap().push((at(host), false));
+    }
+    /// Whether one was held back on `host`, which asks no more.
+    pub(crate) fn asked(host: &Arc<dyn Host>) -> bool {
+        let mut hosts = HOSTS.lock().unwrap();
+        let i = hosts.iter().position(|&(h, _)| h == at(host)).unwrap();
+        hosts.swap_remove(i).1
+    }
+    fn state(run: &Execution) -> Option<bool> {
+        let hosts = HOSTS.lock().unwrap();
+        hosts
+            .iter()
+            .find(|&&(host, _)| host == at(&run.host))
+            .map(|&(_, gone_on)| gone_on)
+    }
+    fn until(ready: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(2);
+        while !ready() {
+            assert!(Instant::now() < end, "the other thread did not come");
+            std::thread::yield_now();
+        }
+    }
+    /// A leader goes on after the new program's status is told in the first
+    /// process, and just before in another, where a wait would take its own.
+    pub(super) fn hold(run: &Execution, kernel: &Kernel, thread: &Thread) {
+        if state(run).is_none() {
+            return;
+        }
+        let first = kernel.process().pid == 1;
+        let ended = thread.state.exit_status.is_none();
+        if ended && first {
+            until(|| !run.results.lock().unwrap().is_empty());
+        } else if ended {
+            until(|| kernel.thread_group().active_threads() == 0);
+        } else if !first && kernel.thread_group().active_threads() == 0 {
+            until(|| state(run) == Some(true));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    pub(super) fn told(run: &Execution, thread: &Thread) {
+        if thread.state.exit_status.is_none() {
+            let mut hosts = HOSTS.lock().unwrap();
+            if let Some(host) = hosts.iter_mut().find(|(host, _)| *host == at(&run.host)) {
+                host.1 = true;
+            }
+        }
     }
 }
 

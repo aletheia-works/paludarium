@@ -3675,7 +3675,10 @@ impl Kernel {
             .clock(ClockId::Realtime)
             .map_or(0, |nanos| (nanos / 1_000_000_000) as i64)
     }
-    pub fn finish_thread(&mut self, thread: &mut Thread, mem: &AddressSpace) {
+    /// Ends `thread`, and says whether it was the last of its process, whose
+    /// exit is then the process's. A leader that another thread's `execve` ends is not, though
+    /// the new program may end before this host thread goes on.
+    pub fn finish_thread(&mut self, thread: &mut Thread, mem: &AddressSpace) -> bool {
         // Its exit is the kernel's work for it, whose faults (a core
         // dump's reads, the child TID's clearing) count to it.
         let _faults = crate::KernelFaults::enter(&thread.state);
@@ -3864,6 +3867,7 @@ impl Kernel {
         // A leader's zombie keeps its nice value, as Linux's does.
         self.group
             .forget_thread(self.process.pid, thread.tid, thread.tid == self.process.pid);
+        alone
     }
     fn clear_child_tid(group: &ThreadGroup, mem: &AddressSpace, addr: u64) {
         if addr != 0 && mem.write(GuestAddr(addr), &0u32.to_le_bytes()).is_ok() {

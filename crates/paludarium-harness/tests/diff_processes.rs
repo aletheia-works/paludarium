@@ -1276,6 +1276,7 @@ mod linux {
         processes_exec_io => ("exec-io", "process"),
         processes_exec_names => ("exec-names", "process"),
         processes_exec_pending => ("exec-pending", "exec-pending"),
+        processes_exec_thread_exit => ("exec-thread-exit", "exec-thread-exit"),
         processes_exec_truncated => ("exec-truncated", "process"),
         processes_execveat => ("execveat", "process"),
         processes_exit_cont => ("exit-cont", "process"),

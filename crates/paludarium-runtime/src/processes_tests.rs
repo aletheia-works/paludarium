@@ -27,7 +27,9 @@ fn fork_code(n: u8, parent: &[u8], child: &[u8]) -> Vec<u8> {
     code
 }
 fn run(code: &[u8], extra: Option<Vec<u8>>) -> (ExitStatus, Vec<u8>) {
-    let host = Arc::new(RecordingHost::new());
+    run_on(Arc::new(RecordingHost::new()), code, extra)
+}
+fn run_on(host: Arc<RecordingHost>, code: &[u8], extra: Option<Vec<u8>>) -> (ExitStatus, Vec<u8>) {
     let mut config = Config::new("/p", vec![]).with_file("/p", tiny_exec(code, b"/child\0"));
     if let Some(extra) = extra {
         config = config.with_file("/child", extra);
@@ -398,6 +400,92 @@ fn a_thread_that_runs_a_program_runs_its_instructions() {
             "{jump:x}"
         );
     }
+}
+/// `exits`, with the old leader's host thread held back until the new
+/// program has ended.
+fn exits_with_a_late_leader(first: &[u8]) -> ExitStatus {
+    let host = Arc::new(RecordingHost::new());
+    let shared: Arc<dyn paludarium_host::Host> = host.clone();
+    crate::workers::late::ask(&shared);
+    let child = tiny_exec(&telling(NEW, first), b"/child\0");
+    let status = run_on(host, &telling(OLD, first), Some(child)).0;
+    assert!(crate::workers::late::asked(&shared), "no leader came late");
+    status
+}
+/// A new thread runs the program, while the old one, the leader, pauses.
+/// The jump to the start takes `to` bytes back from its end.
+fn thread_runs(to: u8) -> [u8; 40] {
+    [
+        0xbd,
+        1,
+        0,
+        0,
+        0, // mov ebp, 1
+        0xbf,
+        0,
+        0x0f,
+        0x01,
+        0, // mov edi, CLONE_VM | FS | FILES | SIGHAND | THREAD
+        0x31,
+        0xf6, // xor esi, esi
+        0x31,
+        0xd2, // xor edx, edx
+        0x45,
+        0x31,
+        0xd2, // xor r10d, r10d
+        0x45,
+        0x31,
+        0xc0, // xor r8d, r8d
+        0xb8,
+        56,
+        0,
+        0,
+        0, // mov eax, clone
+        0x0f,
+        0x05, // syscall
+        0x85,
+        0xc0, // test eax, eax
+        0x74,
+        to.wrapping_neg(), // to the start
+        0xb8,
+        34,
+        0,
+        0,
+        0, // mov eax, pause
+        0x0f,
+        0x05, // syscall
+        0xeb,
+        0xf7, // again
+    ]
+}
+#[test]
+fn a_leader_that_goes_late_leaves_the_new_program_s_exit() {
+    let first = thread_runs(0x3a + 31);
+    let status = exits_with_a_late_leader(&first);
+    assert_eq!(status, ExitStatus::Exited(i32::from(NEW)));
+}
+#[test]
+fn a_wait_takes_the_new_program_s_exit_and_not_a_late_leader_s() {
+    let mut first = vec![
+        0xb8, 57, 0, 0, 0, // mov eax, fork
+        0x0f, 0x05, // syscall
+        0x85, 0xc0, // test eax, eax
+        0x75, 40, // jnz over the child
+    ];
+    first.extend(thread_runs(0x3a + 11 + 31));
+    first.extend([
+        0x89, 0xc7, // mov edi, eax
+        0x48, 0x8d, 0x74, 0x24, 0xf0, // lea rsi, [rsp - 16]
+        0x31, 0xd2, // xor edx, edx
+        0x45, 0x31, 0xd2, // xor r10d, r10d
+        0xb8, 61, 0, 0, 0, // mov eax, wait4
+        0x0f, 0x05, // syscall
+        0x44, 0x0f, 0xb6, 0x64, 0x24, 0xf1, // movzx r12d, byte ptr [rsp - 15]
+        0x31, 0xed, // xor ebp, ebp
+        0xe9, 0x73, 0xff, 0xff, 0xff, // jmp to the start
+    ]);
+    let both = i32::from(OLD) + 8 * i32::from(NEW);
+    assert_eq!(exits_with_a_late_leader(&first), ExitStatus::Exited(both));
 }
 #[test]
 fn a_vfork_s_child_that_runs_a_program_leaves_its_parent_s_instructions() {

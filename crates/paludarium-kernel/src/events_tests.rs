@@ -10680,6 +10680,64 @@ fn an_epoll_lists_a_host_connection_at_the_time_its_bytes_came() {
     }
 }
 
+/// A timer on the ready list that expires again before the wait polls it is
+/// reported once, edge-triggered: the wait takes in the expiry first.
+#[test]
+fn a_listed_timer_that_expires_again_is_reported_once() {
+    const IN: u32 = 1;
+    const ET: u32 = 1 << 31;
+    let mut f = network_fixture(&[]);
+    f.host.now.store(1_000_000_000, Ordering::SeqCst);
+    let (timer, e) = (f.ret(283, [1, 0x800, 0, 0, 0, 0]), f.epoll());
+    let expire = |f: &mut _, now: u64| {
+        let f: &mut Fixture = f;
+        for (n, value) in [0, 0, 0, 1_000].into_iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(DATA + 0x200 + 8 * n as u64), value)
+                .unwrap();
+        }
+        assert_eq!(f.ret(286, [timer, 0, DATA + 0x200, 0, 0, 0]), 0);
+        f.host.now.store(now, Ordering::SeqCst);
+    };
+    expire(&mut f, 1_000_002_000);
+    assert_eq!(f.add(e, timer, IN | ET, 1), 0);
+    expire(&mut f, 1_000_004_000);
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(f.poll(e, 0), 0);
+    expire(&mut f, 1_000_006_000);
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(f.poll(e, 0), 0);
+}
+
+/// Bytes the emulator takes in late keep their place though the socket was
+/// shut down for writing meanwhile, which wakes its waiters too.
+#[test]
+fn bytes_from_the_host_keep_their_place_over_a_shutdown_since() {
+    const IN: u32 = 1;
+    let mut f = network_fixture(&["192.0.2.1:80"]);
+    f.host.open_at_once.store(true, Ordering::SeqCst);
+    f.host.now.store(1_000_000_000, Ordering::SeqCst);
+    let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    let (a, e) = (f.event(0), f.epoll());
+    inet_address(&f, DATA + 0x100, [192, 0, 2, 1], 80);
+    assert_eq!(f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(f.add(e, fd, IN, 1), 0);
+    assert_eq!(f.add(e, a, IN, 2), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    // The bytes come to the host at 1 µs, the eventfd is written at 2 µs,
+    // `SHUT_WR` comes at 3 µs, and the emulator takes the bytes in at 4 µs.
+    f.host.now.store(1_000_002_000, Ordering::SeqCst);
+    assert_eq!(f.put(a, 1), 8);
+    f.host.now.store(1_000_003_000, Ordering::SeqCst);
+    assert_eq!(f.ret(48, [fd, 1, 0, 0, 0, 0]), 0);
+    f.host.now.store(1_000_004_000, Ordering::SeqCst);
+    let stream = f.host.streams.lock().unwrap()[0].clone();
+    assert_eq!(stream.receive_arrived(b"x", 3_000, 1_000_001_000), 1);
+    assert_eq!(f.poll(e, 0), 2);
+    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!((f.data(), second), (1, 2));
+}
+
 #[path = "socket_memory_tests.rs"]
 mod socket_memory_tests;
 /// `EPOLLEXCLUSIVE` is taken and ignored: each epoll that watches the file

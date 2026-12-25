@@ -503,6 +503,10 @@ impl FileHandle for TimerFile {
         self.watched.store(true, Ordering::SeqCst);
         true
     }
+    /// Its expiry, and the sets of the clock that cancel it.
+    fn catch_up(&self) {
+        drop(self.current());
+    }
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         let state = self.current()?;
         Ok((u32::from(state.ticks != 0) * IN, state.input_epoch, 0))

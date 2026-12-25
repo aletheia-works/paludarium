@@ -4150,9 +4150,7 @@ impl Signals {
     /// monotonic clock, before the emulator took it in: placed at that
     /// time once the machine's wake-ups are placed in time.
     fn waking_at(&self, at: u64) {
-        self.wakes.woke_with(wake_key::SOCKET_INPUT, || {
-            paludarium_host::wake_stamp_at(at)
-        });
+        self.wakes.woke_at(wake_key::SOCKET_INPUT, at);
         if !self.waiting.load(Ordering::SeqCst) {
             self.send(Reason::In);
         }
@@ -9167,6 +9165,12 @@ impl FileHandle for InetSocket {
         self.signals.watched.store(true, Ordering::SeqCst);
         self.signals.time_host_wakes();
         true
+    }
+    /// What is due for its connection ([`Self::settle`]).
+    fn catch_up(&self) {
+        if !self.datagram {
+            self.settle();
+        }
     }
     fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
         self.xattrs.with(f)

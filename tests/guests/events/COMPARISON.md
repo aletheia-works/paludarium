@@ -107,10 +107,10 @@ raw Linux ABI guestは0〜104の105件、Rust target guest timer/unixの2件、�
 | 98 | epoll_order_half_close_then_read | 相手がshutdownした後に送ったものを読む。EPOLLRDHUPを待つ場合と待たない場合、streamとseqpacket |
 | 99 | epoll_order_datagram_shutdown_and_broken_pipe | UDPとAF_UNIX datagramを出力だけのETで足した直後のイベントの数と自分のshutdown、読み手のないpipeの書き手のpollとepollのPOLLERR |
 | 100 | epoll_inet_errors_and_read_shutdown | UDPの送信時刻の記録と閉じたポートへの送信のエラーがET待ちに並ぶ位置、読み切ったTCPとUDPのSHUT_RDのイベント。97、99、100はエミュレータに127.0.0.1を許す |
-| 101 | epoll_table_of_wake_ups | ファイルの種類（eventfd、pipeの両端、AF_UNIXのstream、seqpacket、datagram、timerfd）×待つイベント6通り×LT、ET、ONESHOT×maxevents 1と4×起き方5通り。各wait 1バイトでイベント数、順、内容。パイプの読む端とソケットのEPOLLRDNORMは除く（limitations.md） |
-| 102 | epoll_table_of_wake_ups_outside | 同じ表をUDP、TCP、疑似端末のslaveとパケットモードのmasterで。ソケットのEPOLLRDNORMと、UDPの出力をETで待つものは除く（limitations.md） |
+| 101 | epoll_table_of_wake_ups | ファイルの種類（eventfd、pipeの両端、AF_UNIXのstream、seqpacket、datagram、timerfd）×待つイベント7通り×LT、ET、ONESHOT×maxevents 1と4×起き方5通り。各wait 2バイトでイベント数、順、内容（イベントごとに1ビット）。パイプとソケットのEPOLLRDNORMとEPOLLWRNORMは除く（limitations.md） |
+| 102 | epoll_table_of_wake_ups_outside | 同じ表をUDP、TCP、疑似端末のslaveとパケットモードのmasterで。ソケットのEPOLLRDNORMとEPOLLWRNORM、UDPの出力をETで待つものは除く（limitations.md） |
 | 103 | epoll_wakes_whatever_it_waits_for | 未接続のUDP、listener、AF_UNIXの相手と自分のshutdown、termiosの変更、パケットモードの制御（EPOLLPRI待ちを含む）、TCXONCの停止、待つ前に二度満了したtimerfdで、入力待ちと出力待ちのETに出るイベント。102と103もエミュレータに127.0.0.1を許す |
-| 104 | epoll_wakes_of_terminal_calls | 疑似端末のどちらかの側で呼ぶTCFLSH、TIOCPKT、TIOCSWINSZ、TCSETSW、TCSETSF、TCXONC、write、readが、masterとslaveの入力待ち、出力待ちのETのどれを起こすか。パケットモードの有無×残りのバイトの有無。TIOCSTIはrootでだけ動くため除く |
+| 104 | epoll_wakes_of_terminal_calls | 疑似端末のどちらかの側で呼ぶTCFLSH、TIOCPKT、TIOCSWINSZ、TCSETSW、TCSETSF、TCXONC、write、readが、masterとslaveの入力待ち、出力待ち、EPOLLWRNORM待ちのETのどれを起こすか。パケットモードの有無×残りのバイトの有無。TIOCSTIはrootでだけ動くため除く |
 | timer | tokio1.54.1 multi-thread runtimeの2timer完了 | stdout/stderr/exit/timeout |
 | unix | std UnixStream::pair双方向write/read | stdout/stderr/exit/timeout |
 

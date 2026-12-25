@@ -12,6 +12,7 @@ const O_PATH: u32 = 0o10000000;
 
 const ET: u32 = 1 << 31;
 const ONESHOT: u32 = 1 << 30;
+const WRNORM: u32 = 0x100;
 struct Interest {
     file: Weak<dyn FileHandle>,
     events: u32,
@@ -81,9 +82,10 @@ impl Interest {
         // `EPOLLPRI` tells of wakes whoever is to hear of it: a terminal's
         // master wakes for `EPOLLIN` alone as its packet mode tells of the
         // output's stop and start, so one that waits for `EPOLLPRI` is not
-        // told of those (`pty_stop`).
+        // told of those (`pty_stop`). Nor is one that waits for
+        // `EPOLLWRNORM` alone told of a terminal's room to write.
         let silent = if self.wakes.is_some() {
-            !crate::events::PRI
+            !(crate::events::PRI | WRNORM)
         } else {
             !0
         };
@@ -110,15 +112,13 @@ impl Interest {
             self.woken |= wakes.take().is_some();
         }
     }
-    /// Polls its file, taken off the ready list. A file can find only as it
-    /// is polled that it woke before, as a timer that expired: it is polled
-    /// again then, so that the wake-up belongs to this poll and does not
-    /// list it once more.
+    /// Polls its file, taken off the ready list. What the file has yet to
+    /// notice, as that a timer expired, it notices first, so that the
+    /// wake-up belongs to this poll and does not list it once more. One that
+    /// comes from here on does, though this poll may see what it was for.
     fn polled(&mut self, file: &dyn FileHandle) -> Result<(u32, u64, u64), Errno> {
-        self.polling();
-        let polled = poll_file(file)?;
-        if self.told || self.first_wake().is_none() {
-            return Ok(polled);
+        if !self.told {
+            file.catch_up();
         }
         self.polling();
         poll_file(file)
@@ -1103,6 +1103,8 @@ mod events_tests {
         watchers: paludarium_host::WakeWatchers,
         looks: std::sync::atomic::AtomicUsize,
         during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// What it finds only as it is looked at that it woke for before.
+        late: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// What to do once the next waiter watches it.
         watched: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// It does not say that it tells of every change.
@@ -1152,6 +1154,12 @@ mod events_tests {
                 watched();
             }
             true
+        }
+        fn catch_up(&self) {
+            let late = self.late.lock().unwrap().take();
+            if let Some(late) = late {
+                late();
+            }
         }
         fn tells_every_change(&self) -> bool {
             !self.untold
@@ -1625,10 +1633,11 @@ mod events_tests {
         }
     }
     /// A file that finds as it is polled that it woke before is reported
-    /// once for it, by an edge too.
+    /// once for it, by an edge too; one that wakes while it is polled is
+    /// reported again, as Linux's `ep_poll_callback` lists it anew.
     #[test]
     fn a_wake_up_found_by_the_poll_is_reported_once() {
-        for untold in [false, true] {
+        for (untold, late) in [(false, false), (true, false), (true, true)] {
             let (e, _) = setup();
             let file = Arc::new(Told {
                 untold,
@@ -1637,13 +1646,13 @@ mod events_tests {
             file.ready.lock().unwrap().0 = IN;
             e.control(1, 1, Arc::clone(&file) as _, IN | ET, 1).unwrap();
             let found = Arc::downgrade(&file);
-            *file.during.lock().unwrap() = Some(Box::new(move || {
+            let when = if late { &file.late } else { &file.during };
+            *when.lock().unwrap() = Some(Box::new(move || {
                 found.upgrade().unwrap().watchers.woke(wake_key::INPUT);
             }));
             assert_eq!(e.collect(1), vec![(IN, 1)]);
-            // One that tells of every change wakes as it changes, so this
-            // came after the poll.
-            assert_eq!(e.collect(1).len(), usize::from(!untold));
+            assert!(when.lock().unwrap().is_none());
+            assert_eq!(e.collect(1).len(), usize::from(!late), "untold {untold}");
             assert_eq!(e.collect(1), vec![]);
         }
     }

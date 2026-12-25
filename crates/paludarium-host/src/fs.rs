@@ -163,10 +163,11 @@ fn stamping_clock() -> Option<Arc<WakeClock>> {
 /// What a wake-up is for (Linux's `key_to_poll`), as the bits of `poll` that
 /// a waiter waits for: one that waits for none of them does not hear it.
 pub mod wake_key {
-    /// Bytes to read, as an eventfd, a pipe and a terminal say it.
+    /// Bytes to read, as an eventfd and a terminal say it.
     pub const INPUT: u32 = 0x41;
-    /// Room to write, as those say it.
-    pub const OUTPUT: u32 = 0x104;
+    /// Room to write, as those say it: `EPOLLOUT` alone, though a terminal
+    /// gives `EPOLLWRNORM` too.
+    pub const OUTPUT: u32 = 0x4;
     /// Bytes to read, as a socket says it (`sock_def_readable`).
     pub const SOCKET_INPUT: u32 = 0xc3;
     /// Room to write, as a socket says it (`sock_def_write_space`).
@@ -348,6 +349,27 @@ impl WakeWatchers {
         });
         self.any.store(!waiters.is_empty(), Ordering::SeqCst);
     }
+    /// As [`Self::woke`], for a wake-up that came at `at` on the monotonic
+    /// clock and is told of only now ([`wake_stamp_at`]): a waiter that heard
+    /// of a later one meanwhile was woken first by this one.
+    pub fn woke_at(&self, key: u32, at: u64) {
+        if !self.any.load(Ordering::SeqCst) {
+            return;
+        }
+        let at = wake_stamp_at(at).max(1);
+        let waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+        for (w, ways) in &*waiters {
+            let Some(w) = w.upgrade() else { continue };
+            if key & ways & w.events != 0 {
+                let _ = w
+                    .first
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |first| {
+                        (first == 0 || first > at).then_some(at)
+                    });
+            }
+            w.ask();
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileStat {
@@ -493,6 +515,12 @@ pub trait FileHandle: Send + Sync {
     fn tells_every_change(&self) -> bool {
         false
     }
+    /// Wakes the waiters of [`Self::watch_wakes`] for what has happened to
+    /// the file by now that it would else notice only as it is looked at, as
+    /// a timer that expired. An epoll calls it as it is about to poll the
+    /// file, so that such a wake-up belongs to that poll, and one that comes
+    /// while it polls to the next.
+    fn catch_up(&self) {}
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }

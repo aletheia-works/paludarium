@@ -43,13 +43,17 @@ static I fill_stream(int fd,I *partial,U *queued) {
  return last;
 }
 /* 101 to 104 look at what puts a file on the ready list, and write each wait
-   as one byte: how many events came, whether the eventfd's came first, and
-   what the file's gave. */
+   as two bytes: how many events came, whether the eventfd's came first, and
+   what the file's gave, a bit for each event. */
 struct Src{int f,o;};
 static void nap(U us){U t[2]={0,us*1000};S(35,t,0,0);}
-static unsigned char seen(I e,I max){struct Ev got[4]={{0,0}};I n=wait(e,got,max,0);unsigned v=0;
+static unsigned short seen(I e,I max){static const unsigned bits[8]={1,2,4,8,0x10,0x40,0x100,0x2000};
+ struct Ev got[4]={{0,0}};I n=wait(e,got,max,0);unsigned v=0,r=n<0?7:(unsigned)n;
  for(I at=0;at<n;at++)if(got[at].data==1)v=got[at].events;
- return (unsigned char)(n<=0?0:n|(got[0].data==2)<<2|(v&1)<<3|(v&4)<<2|(v&2)<<4|((v>>13)&1)<<6|((v&0x18)!=0)<<7);}
+ if(n>0&&got[0].data==2)r|=8;
+ for(int b=0;b<8;b++)if(v&bits[b])r|=16u<<b;
+ if(v&~0x215fu)r|=0x8000;
+ return (unsigned short)r;}
 static void loopback(int *q,int type){unsigned a[4]={2,0x0100007f,0,0},n[4]={2,0x0100007f,0,0};int len=16;I l=S(41,2,type|NB,0);
  S(49,l,a,16);S(51,l,a,&len);if(type==1)S(50,l,4,0);
  q[1]=S(41,2,type,0);if(type==2)S(49,q[1],n,16);S(42,q[1],a,16);
@@ -85,23 +89,23 @@ static void moves(struct Src s,int k,int out){char b[8]="b\n";
  if(k>=3&&k<=5)S(0,s.o,b,1);
  if(k==7)S(1,s.f,b,1);
  if(k==9){S(1,s.f,b,1);nap(2000);S(0,s.o,pressure_buffer,64);nap(2000);}}
-static void table(int from,int to){static const unsigned events[6]={1,4,5,2,0x2000,0x40},modes[3]={0,ET,ONE};
- for(int k=from;k<to;k++)for(int v=0;v<6;v++)for(int m=0;m<3;m++)for(int max=1;max<5;max+=3)for(int n=0;n<5;n++){
-  /* `docs/guide/limitations.md`: `EPOLLRDNORM` of a pipe or a socket, and
-     the wake-up for output of a datagram sent over UDP. */
-  if((v==5&&(0x1ba>>k&1))||(k==7&&m==1&&(events[v]&4)))continue;
-  unsigned char r[4];struct Src s=source(k);I g=event(0,NB),e=ep();
+static void table(int from,int to){static const unsigned events[7]={1,4,5,2,0x2000,0x40,0x100},modes[3]={0,ET,ONE};
+ for(int k=from;k<to;k++)for(int v=0;v<7;v++)for(int m=0;m<3;m++)for(int max=1;max<5;max+=3)for(int n=0;n<5;n++){
+  /* `docs/guide/limitations.md`: `EPOLLRDNORM` and `EPOLLWRNORM` of a pipe
+     or a socket, and the wake-up for output of a datagram sent over UDP. */
+  if((v==5&&(0x1ba>>k&1))||(v==6&&(0x1be>>k&1))||(k==7&&m==1&&(events[v]&4)))continue;
+  unsigned short r[4];struct Src s=source(k);I g=event(0,NB),e=ep();
   ctl(e,1,s.f,events[v]|modes[m],1);ctl(e,1,g,1|ET,2);r[0]=seen(e,4);
   if(m==2)ctl(e,3,s.f,events[v]|ONE,1);
   if(n<3){if(n!=1)moves(s,k,0);else moves(s,k,1);put(g,1);if(n==2)moves(s,k,1);r[1]=seen(e,max);}
   else{put(g,1);moves(s,k,n==4);r[1]=seen(e,max);put(g,1);moves(s,k,n==3);}
-  r[2]=seen(e,max);r[3]=seen(e,4);S(1,1,r,4);
+  r[2]=seen(e,max);r[3]=seen(e,4);S(1,1,r,8);
   closefd(e);closefd(g);closefd(s.f);if(s.o!=s.f&&s.o>=0)closefd(s.o);}}
 /* The two epolls of each row wait edge-triggered, for input and for output,
    and saw the file as it was before; then as it is, twice each. Two
    rows wait for `EPOLLPRI` for input, as output stops and is flushed; in the
    last three a stream shuts down itself, `EPOLLRDHUP` for input too. */
-static void wakes(void){for(int n=0;n<29;n++){int q[2]={-1,-1},on=1,how=n%3;unsigned addr[4]={2,0x0100007f,0,0};I a;unsigned char r[4];
+static void wakes(void){for(int n=0;n<29;n++){int q[2]={-1,-1},on=1,how=n%3;unsigned addr[4]={2,0x0100007f,0,0};I a;unsigned short r[4];
   if(n/3==1)continue; /* TCP, never connected: the same document */
   if(n<9){q[0]=S(41,2,(n<3?2:1)|NB,0);if(n<3||n>5)S(49,q[0],addr,16);if(n>5)S(50,q[0],4,0);}
   else if(n<18||n>25)sc(53,1,(n<12||n>25?1:n<15?5:2)|NB,0,(U)q,0,0);
@@ -117,19 +121,19 @@ static void wakes(void){for(int n=0;n<29;n++){int q[2]={-1,-1},on=1,how=n%3;unsi
   else if(n==22)toggle(q[1],0,0x400);
   else if(n==23)expire(q[0]);
   else S(16,q[1],n==24?0x540a:0x540b,n==24?0:1);
-  r[0]=seen(e,4);r[1]=seen(d,4);r[2]=seen(e,4);r[3]=seen(d,4);S(1,1,r,4);
+  r[0]=seen(e,4);r[1]=seen(d,4);r[2]=seen(e,4);r[3]=seen(d,4);S(1,1,r,8);
   closefd(e);closefd(d);closefd(q[0]);if(q[1]>=0)closefd(q[1]);}}
 /* What each call on a side of a terminal wakes: the master for input or a
-   control packet, the master for output, and the slave for the same two, each
-   edge-triggered and seen before. Each call on either side, with packet mode
+   control packet, for output and for `EPOLLWRNORM`, and the slave for the same
+   three, each edge-triggered and seen before. Each call on either side, with packet mode
    and without, and with bytes waiting both ways and without. */
-static void calls(int from,int to){for(int c=from;c<to;c++)for(int n=0;n<8;n++){int q[2],on=1,off=0;I e[4];char b[4]="b\n";
-  unsigned t[16]={0};unsigned char r[4];unsigned short size[4]={30,90,0,0};terminal(q);
+static void calls(int from,int to){for(int c=from;c<to;c++)for(int n=0;n<8;n++){int q[2],on=1,off=0;I e[6];char b[4]="b\n";
+  unsigned t[16]={0};unsigned short r[6];unsigned short size[4]={30,90,0,0};terminal(q);
   I f=q[n&1];if(n&2)S(16,q[0],0x5420,&on);
   if(n&4){S(1,q[0],b,2);S(1,q[1],b,2);}
   if(c==9)S(16,f,0x540a,0);
   nap(2000);
-  for(int way=0;way<4;way++){e[way]=ep();ctl(e[way],1,q[way/2],(way&1?4:3)|ET,1);seen(e[way],4);}
+  for(int way=0;way<6;way++){e[way]=ep();ctl(e[way],1,q[way/3],(way%3==0?3:way%3==1?4:0x100)|ET,1);seen(e[way],4);}
   S(16,f,0x5401,t);
   if(c<3)S(16,f,0x540b,c);              /* TCFLSH */
   else if(c==3)S(16,q[0],0x5420,n&2?&off:&on); /* TIOCPKT */
@@ -140,9 +144,9 @@ static void calls(int from,int to){for(int c=from;c<to;c++)for(int n=0;n<8;n++){
   else if(c==13)S(0,f,b,4);
   else S(16,f,0x5412,b);                /* TIOCSTI */
   nap(2000);
-  for(int way=0;way<4;way++)r[way]=seen(e[way],4);
-  S(1,1,r,4);
-  for(int way=0;way<4;way++)closefd(e[way]);
+  for(int way=0;way<6;way++)r[way]=seen(e[way],4);
+  S(1,1,r,12);
+  for(int way=0;way<6;way++)closefd(e[way]);
   closefd(q[1]);closefd(q[0]);}}
 static I run(I *o) {
  if(CASE==104){calls(0,14);return 0;}

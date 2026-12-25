@@ -929,7 +929,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   断ります（"missing btf func_info"、`EINVAL`）。通らなければ、経路をたどる前とあとの検査は呼び出しと
   同じようにその関数もたどります。それを含む循環と、先に決まる跳躍が飛ばす呼び出しを含む循環は、たどったあとに
   断ります。`latest` のケース
-  bpf-prog-references で確かめます。コールバックに要るプログラムの BTF は実装中です。呼び出しと
+  bpf-prog-references で確かめます。コールバックに要るプログラムの BTF（`prog_btf_fd`）は実装中です。呼び出しと
   スタックは、テストのマシンの 7.0 と違うところでは master に従うので、ユニットテストだけが
   確かめます。再帰呼び出しは経路をたどる前に断り（"recursive call from () to ()"、`EINVAL`。7.0
   はたどる経路が 9 フレームの深さになったところで `E2BIG`）、呼び出しの深さは 16 フレームまで
@@ -1044,9 +1044,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   いくつも誤りのあるプログラムでは、別のエラーを先に出すことがあります。規則は特権のある
   読み込み手のものだけです（ポインタを漏らしてよく、書く前のスタックを読んでよく、Spectre への
   対策をしません）。そのため
-  `CAP_PERFMON` のない読み込み手は、型がわかったところで `EPERM` になります。ここには BTF の
-  オブジェクトも鍵もないので、関数と行の情報、CO-RE の再配置、署名は断り、`fd_array` に
-  置けるのはマップだけです。`fd_array` は、テスト機の 7.0 と違うところで master に従います。
+  `CAP_PERFMON` のない読み込み手は、型がわかったところで `EPERM` になります。関数と行の
+  情報、CO-RE の再配置、署名は断り、`fd_array` に置けるのはマップだけです。プログラムの BTF は
+  実装中です。`fd_array` は、テスト機の 7.0 と違うところで master に従います。
   添字は符号なしで読みます（7.0 は負の添字で配列の手前を読みます）。`fd_array_cnt` があるとき、
   配列のない数は `EINVAL`（"fd_array_cnt %u without fd_array is invalid"、7.0 では
   `EFAULT`）、4096 を超える数は `E2BIG`（"fd_array has too many entries (%u, max %u)"。7.0 は
@@ -1054,8 +1054,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   fd_array_cnt %u"。7.0 はそこの配列を読みます）です。`fd_array_cnt` で結び付ける要素や、
   `BPF_LD_IMM64` の半分で終わる命令列のために断ったプログラムのログは、master と同じく理由だけで、
   7.0 はそのあとに統計も書きます。BTF の要素への master の "fd_idx %u is
-  not a map"（7.0 では "fd %d is not pointing to valid bpf_map"）は、ここに BTF のオブジェクトが
-  ないので出ません。`excl_prog_hash` を付けて作ったマップのハッシュは、master（55f17779d649）と
+  not a map"（7.0 では "fd %d is not pointing to valid bpf_map"）は、まだ
+  出ません。そのような要素は、ほかのファイルと同じく断ります。`excl_prog_hash` を付けて作ったマップのハッシュは、master（55f17779d649）と
   同じく、すべての命令のフィールドを確かめたあとに比べます。テスト機の 7.0 はマップを加えるたびに
   比べるので、次の三つで違い、これらは単体テストだけで確かめます。`fd_array_cnt` で結び付けたマップ
   では、7.0 はまだプログラムのハッシュを持たず、32 バイトの 0 と比べます。そのため 7.0 は、マップが
@@ -1129,18 +1129,18 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   master と同じく書きます。テストのマシンの 7.0 は書かないので、native の比較からは外し、
   `latest` のケース bpf-prog-statistics で master と比べます。"stack depth max %d" の前には
   関数ごとの深さがなく、そのあとに関数ごとの行（"subprog %d (%s) %s insns_self %d insns_total %d
-  stack %d"、c2e6c7de8830 と 14c950ac2be8）が続きます。BTF がないので名前は `<unknown>`、種類は
+  stack %d"、c2e6c7de8830 と 14c950ac2be8）が続きます。まだどのプログラムも BTF を持たないので名前は `<unknown>`、種類は
   `main` か `static` です。数は `verified_insns` と同じく歩いたすべての経路のもので、Linux が
   経路を刈り込むところでは Linux の数のほうが小さくなります。`BPF_PROG_TEST_RUN` は master と同じくソケットフィルターを走らせます。テスト機の
   Linux 7.0 は 3 つの点で違います。ヘッダーに満たない IPv4 と IPv6 のパケットを受け付け、
   長さのあとが `0xffff` で始まるパケットのプロトコルを `ETH_P_802_3`（IPX）とし、
   `data_size_out` で切れたページ上のパケットを少しも書きません。そのためこれらは単体テストだけが
   確かめます。ほかのプログラムのコマンド（`BPF_PROG_QUERY` など）、
-  BTF（`BPF_BTF_LOAD`）、
-  link、アタッチ、BTF と link の ID
-  （`BPF_BTF_GET_NEXT_ID`、`BPF_LINK_GET_FD_BY_ID` など）、トークン、イテレータ、統計は、
+  link、アタッチ、link の ID（`BPF_LINK_GET_FD_BY_ID` など）、トークン、イテレータ、統計は、
   Linux にあってここにないコマンドとして `ENOSYS` です。Linux にコマンドのない番号は、Linux と
-  同じく `EINVAL` です。プログラムの `BPF_OBJ_GET_INFO_BY_FD` は、テストのマシンがプログラムを
+  同じく `EINVAL` です。BTF は読み込み、情報の取得、ID での検索ができますが、プログラムもマップもまだ
+  受け取りません（`EINVAL`）。関数と行の情報は実装中です。カーネル自身の BTF はないので、BTF の ID は
+  最初に読み込んだものの 1 から始まります。Linux では、カーネルとそのモジュールのものが先にあります。プログラムの `BPF_OBJ_GET_INFO_BY_FD` は、テストのマシンがプログラムを
   コンパイルするのに対し、JIT のないカーネルのものです。`jited_prog_len` は 0 で、どのプログラムも
   関数一つです（カーネルのシンボル、関数の長さ、tag が一つずつ。テストのマシンは呼び出しのある
   プログラムの関数をそれぞれ数えます）。`jited_ksyms` と `jited_func_lens` は、求められると、

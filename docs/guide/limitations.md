@@ -1147,7 +1147,7 @@ still follow 7.0 and are moving to master
   before and after the walk follow it as they do a call, and a circle it
   is part of, or a call that a jump decided beforehand skips, is refused
   after the walk; the `latest` case bpf-prog-references checks it. A
-  program's BTF, which callbacks need, is being added. The calls and the
+  program's BTF (`prog_btf_fd`), which callbacks need, is being added. The calls and the
   stack are master's where the test machines' 7.0 differs,
   so the unit tests alone check them: a recursive call is refused before
   the walk ("recursive call from () to ()", `EINVAL`; 7.0 refuses it as the
@@ -1306,9 +1306,9 @@ still follow 7.0 and are moving to master
   wrong in more than one way it may give another error first. It has
   only a privileged loader's rules (pointers may leak, the stack may be
   read before it is written, no Spectre sanitizing), so a loader without
-  `CAP_PERFMON` gets `EPERM` once the type is known. With no BTF objects
-  or keys here, func and line info, CO-RE relocations and a signature
-  are refused, and an `fd_array` holds maps alone. `fd_array` follows
+  `CAP_PERFMON` gets `EPERM` once the type is known. Func and line info,
+  CO-RE relocations and a signature are refused, and an `fd_array` holds
+  maps alone; a program's BTF is being added. `fd_array` follows
   master where the test machines' 7.0 differs: an index is unsigned (7.0
   reads before the array for a negative one); with `fd_array_cnt`, a
   count without an array is `EINVAL` ("fd_array_cnt %u without fd_array
@@ -1320,8 +1320,8 @@ still follow 7.0 and are moving to master
   instruction that is half of a `BPF_LD_IMM64`, has the reason alone, as
   in master, where 7.0 adds the statistics. Master's "fd_idx
   %u is not a map" for an entry that is a BTF (7.0's "fd %d is not
-  pointing to valid bpf_map") never comes, as there are no BTF objects
-  here. The hash of a map made with `excl_prog_hash` is compared where
+  pointing to valid bpf_map") does not come yet: such an entry is refused
+  as any other file. The hash of a map made with `excl_prog_hash` is compared where
   master compares it (55f17779d649), once every instruction's fields are
   checked. The test machines' 7.0 compares as it adds each map, which
   differs in three ways, so the unit tests alone check them: for a map
@@ -1437,7 +1437,7 @@ still follow 7.0 and are moving to master
   checks them against master: "stack depth max %d" has no function's own
   depth before it, and a line for each function follows it ("subprog %d
   (%s) %s insns_self %d insns_total %d stack %d", c2e6c7de8830 and
-  14c950ac2be8), named `<unknown>`, as there is no BTF, and `main` or
+  14c950ac2be8), named `<unknown>`, as no program has a BTF yet, and `main` or
   `static`. Its counts are, as `verified_insns`, those of every path
   walked; where Linux prunes a path, its counts are smaller.
   `BPF_PROG_TEST_RUN` runs socket filters as
@@ -1447,10 +1447,14 @@ still follow 7.0 and are moving to master
   `0xffff` (IPX), and copies none of a packet in pages that
   `data_size_out` cuts; so the unit tests alone check those. The other
   program commands (`BPF_PROG_QUERY` and the rest),
-  BTF (`BPF_BTF_LOAD`), links, attachment, the IDs of BTF and links
-  (`BPF_BTF_GET_NEXT_ID`, `BPF_LINK_GET_FD_BY_ID` and the rest), tokens,
-  iterators and statistics are `ENOSYS`, as each command Linux has that is
-  not here; a number Linux has no command for is `EINVAL`, as there.
+  links, attachment, the IDs of links (`BPF_LINK_GET_FD_BY_ID` and the
+  rest), tokens, iterators and statistics are `ENOSYS`, as each command
+  Linux has that is not here; a number Linux has no command for is
+  `EINVAL`, as there. A BTF can be loaded, asked about and found by its ID,
+  but neither a program nor a map takes one yet (`EINVAL`): func and line
+  info are being added. There is no BTF of the kernel's own, so the IDs of
+  BTFs start at 1 with the first one loaded, where Linux has its own and
+  its modules' first.
   A program's `BPF_OBJ_GET_INFO_BY_FD` is that of a kernel without a JIT,
   where the test machines compile programs: `jited_prog_len` is 0, every
   program is one function (one kernel symbol, function length and tag,

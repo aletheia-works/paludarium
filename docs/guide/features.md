@@ -8537,6 +8537,28 @@ kernel.
   and writing, and a write is `EINVAL`. See [limitations](./limitations)
   for what is not there.
 
+- `bpf` takes BTF, the types of a program and its maps (`BPF_BTF_LOAD`), as
+  Linux master does: every kind of type up to `BTF_KIND_LOCSEC`, and a header
+  with or without a layout section, whose contents are not looked at. The
+  checks and the log are master's: first the flags and the fields past
+  `btf_token_fd` (`EINVAL`), the log's place (`EINVAL`), a token (`EBADF` for
+  no descriptor, `EINVAL` for one, as there are no tokens here), `CAP_BPF`
+  (`EPERM`) and a size above 16 MiB (`E2BIG`); then the header and its
+  sections, every type by itself, and what the types refer to, in the order
+  of their IDs. A type that comes back to itself without a pointer to a
+  structure on the way is `EEXIST` ("Loop detected"), a chain of more than 32
+  types that are not yet looked at `E2BIG`, as are more than 1,048,574 types.
+  With a log level the log has the header, every type and the reason. The
+  descriptor is close-on-exec and open for reading, though a read of it is
+  `EINVAL`; its link is `anon_inode:btf` and its fdinfo has `btf_id`.
+  `BPF_OBJ_GET_INFO_BY_FD` gives its bytes, as many as `btf_size` asks for,
+  that size, its ID and an empty name. `BPF_BTF_GET_NEXT_ID` and
+  `BPF_BTF_GET_FD_BY_ID` find it by its ID, for `CAP_SYS_ADMIN`. The
+  case bpf-btf-object compares what is made of a BTF with Linux, and the
+  `latest` cases bpf-btf-types, bpf-btf-header and bpf-btf-random compare
+  the checks with master. What uses a BTF is
+  [being added](./limitations).
+
 - `bpf` has maps, as Linux's `kernel/bpf/syscall.c`, `arraymap.c`,
   `hashtab.c`, `bpf_lru_list.c`, `lpm_trie.c`, `queue_stack_maps.c` and
   `bloom_filter.c` have them. Every command first takes the size of its union
@@ -8550,7 +8572,7 @@ kernel.
   `EPERM`), the machine's `kernel.unprivileged_bpf_disabled` (2, Linux's
   default, until root writes it), with which, unless it is 0, a map needs
   `CAP_BPF` or `CAP_SYS_ADMIN` (`EPERM`), the name
-  (letters, digits, `_` and `.`), BTF (no file is, `EINVAL`), and
+  (letters, digits, `_` and `.`), BTF (not taken yet, `EINVAL`), and
   `BPF_F_RDONLY` with `BPF_F_WRONLY` (`EINVAL`). The descriptor is
   close-on-exec, open for reading, writing or both as `BPF_F_RDONLY` and
   `BPF_F_WRONLY` say, its link is `anon_inode:bpf-map`, and a read or write

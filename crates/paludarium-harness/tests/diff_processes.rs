@@ -648,6 +648,13 @@ mod linux {
         bpf_batch => ("bpf-batch", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_bloom => ("bpf-bloom", "bpf", root),
+        // They need CAP_BPF. Only master takes a header with a layout section.
+        bpf_btf_header => ("bpf-btf-header", "bpf-btf", root, latest),
+        bpf_btf_object => ("bpf-btf-object", "bpf-btf", root),
+        // Only master has the kinds LOC_PARAM, LOC_PROTO and LOCSEC.
+        bpf_btf_random => ("bpf-btf-random", "bpf-btf", root, latest),
+        // Only master has the kinds LOC_PARAM, LOC_PROTO and LOCSEC.
+        bpf_btf_types => ("bpf-btf-types", "bpf-btf", root, latest),
         // Its maps need CAP_BPF.
         bpf_calls => ("bpf-calls", "bpf", root),
         // Its maps and loads need CAP_BPF.

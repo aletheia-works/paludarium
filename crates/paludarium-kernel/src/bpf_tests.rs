@@ -10,6 +10,7 @@ use paludarium_mmu::{MappingKind, Prot};
 use paludarium_types::{Errno, Error, GuestAddr, PAGE_SIZE};
 
 mod batches;
+mod btf;
 mod making;
 mod options;
 

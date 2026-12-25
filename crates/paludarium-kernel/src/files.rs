@@ -9583,7 +9583,7 @@ impl Internal {
 /// The number of the inode Linux's `anon_inode_getfile` and
 /// `anon_inode_getfd` share among all the files they make (eventfds,
 /// epolls, timerfds, signalfds, inotify and fanotify instances, perf
-/// events, seccomp listeners, BPF maps and programs, Landlock rulesets and
+/// events, seccomp listeners, BPF maps, programs and BTFs, Landlock rulesets and
 /// file system contexts): one [`anonymous_inode`] number, taken once, as
 /// `anon_inode_init` takes one from `get_next_ino` at boot.
 pub(crate) fn anon_inode() -> u64 {
@@ -16282,6 +16282,9 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
     if any.is_some_and(|v| v.is::<crate::bpf_prog::ProgFile>()) {
         return Ok(b"anon_inode:bpf-prog".to_vec());
     }
+    if any.is_some_and(|v| v.is::<crate::bpf_btf::BtfFile>()) {
+        return Ok(b"anon_inode:btf".to_vec());
+    }
     // So is a seccomp listener: "seccomp notify".
     if crate::seccomp::is_listener(&d.file) {
         return Ok(b"anon_inode:seccomp notify".to_vec());
@@ -17598,6 +17601,8 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
     } else if let Some(lines) = crate::bpf::fdinfo(&d.file) {
         out.extend(lines);
     } else if let Some(lines) = crate::bpf_prog::fdinfo(&d.file) {
+        out.extend(lines);
+    } else if let Some(lines) = crate::bpf_btf::fdinfo(&d.file) {
         out.extend(lines);
     } else if let Some(lines) = crate::perf::fdinfo(&d.file) {
         out.extend(lines);

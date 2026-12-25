@@ -7154,6 +7154,22 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `anon_inode:[perf_event]` で、読み書きで開かれ、書き込みは `EINVAL` です。ないものは
   [制限](./limitations) を参照してください。
 
+- `bpf` は、プログラムとマップの型の情報である BTF を Linux master と同じく読み込みます（`BPF_BTF_LOAD`）。
+  型の種類は `BTF_KIND_LOCSEC` までのすべてで、ヘッダーには layout セクションがあってもなくてもよく、その
+  中身は見ません。検査の順とログは master のものです。まずフラグと `btf_token_fd` より後ろのフィールド
+  （`EINVAL`）、ログの置き場所（`EINVAL`）、トークン（ディスクリプタがなければ `EBADF`、あれば `EINVAL`。
+  ここにトークンはありません）、`CAP_BPF`（`EPERM`）、16 MiB を超える大きさ（`E2BIG`）を確かめ、次に
+  ヘッダーとセクション、型を一つずつ、そして型が指すものを ID の順に確かめます。ポインターから構造体への
+  道を通らずに自分へ戻る型は `EEXIST`（"Loop detected"）、まだ確かめていない型が 32 を超えて続く鎖と、
+  1,048,574 を超える数の型は `E2BIG` です。ログのレベルがあれば、ログにはヘッダーとすべての型、断る理由が
+  入ります。ディスクリプタは close-on-exec で、読み込み用に開かれますが、読むと `EINVAL` です。リンクは
+  `anon_inode:btf` で、fdinfo には `btf_id` があります。`BPF_OBJ_GET_INFO_BY_FD` は、`btf_size` が求める
+  だけの中身と、全体の大きさ、ID、空の名前を返します。`BPF_BTF_GET_NEXT_ID` と `BPF_BTF_GET_FD_BY_ID` は
+  `CAP_SYS_ADMIN` に、ID で BTF を見つけさせます。BTF から作られるものはケース
+  bpf-btf-object が Linux と、確かめる内容は `latest` のケース bpf-btf-types、bpf-btf-header、
+  bpf-btf-random が master と比べます。BTF を使う側は
+  [実装中](./limitations)です。
+
 - `bpf` は、Linux の `kernel/bpf/syscall.c`、`arraymap.c`、`hashtab.c`、`bpf_lru_list.c`、
   `lpm_trie.c`、`queue_stack_maps.c`、`bloom_filter.c` と同じくマップを持ちます。どのコマンドも、まず union のサイズ（1 ページより大きいか、Linux master の 168
   バイトより先に 0 でないバイトがあれば `E2BIG`）と、コマンド自身のフィールドより先
@@ -7164,7 +7180,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `BPF_F_ZERO_SEED` は `EPERM`）、マシンの `kernel.unprivileged_bpf_disabled`
   （root が書くまでは Linux の既定の 2。0 でなければマップには `CAP_BPF` か
   `CAP_SYS_ADMIN` が要ります、`EPERM`）、名前（英数字、`_`、`.`）、
-  BTF（どのファイルも BTF ではありません、`EINVAL`）、`BPF_F_RDONLY` と `BPF_F_WRONLY` の
+  BTF（まだ受け取りません、`EINVAL`）、`BPF_F_RDONLY` と `BPF_F_WRONLY` の
   両方（`EINVAL`）の順です。ディスクリプタは close-on-exec で、`BPF_F_RDONLY` と
   `BPF_F_WRONLY` に従って読み込み、書き込み、その両方で開かれ、リンクは
   `anon_inode:bpf-map`、読み書きは `EINVAL` です。`BPF_MAP_LOOKUP_ELEM`、`UPDATE_ELEM`

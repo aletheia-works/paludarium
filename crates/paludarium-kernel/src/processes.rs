@@ -527,9 +527,11 @@ pub struct Processes {
     /// The traced tasks ([`crate::ptrace`]).
     pub(crate) traces: crate::ptrace::Traces,
     /// The machine's BPF maps by ID.
-    pub(crate) bpf_maps: Arc<crate::bpf::Ids>,
+    pub(crate) bpf_maps: Arc<crate::bpf_ids::Ids<crate::bpf::Map>>,
     /// The machine's BPF programs by ID.
-    pub(crate) bpf_progs: Arc<crate::bpf_prog::Ids>,
+    pub(crate) bpf_progs: Arc<crate::bpf_ids::Ids<crate::bpf_prog::Program>>,
+    /// The machine's BTFs by ID.
+    pub(crate) bpf_btfs: Arc<crate::bpf_ids::Ids<crate::bpf_btf::Btf>>,
     /// The machine's perf events by the thread that opened them, and those
     /// that wait for an `execve`.
     pub(crate) perf_events: crate::perf::Events,
@@ -592,6 +594,7 @@ impl Processes {
             traces: crate::ptrace::Traces::default(),
             bpf_maps: Arc::default(),
             bpf_progs: Arc::default(),
+            bpf_btfs: Arc::default(),
             perf_events: crate::perf::Events::default(),
             reaped_times: Mutex::default(),
             reaped_counts: Mutex::default(),

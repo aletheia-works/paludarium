@@ -28,10 +28,11 @@
 //!
 //! `BPF_PROG_LOAD` loads socket filters, which its verifier checks
 //! ([`crate::bpf_prog`], [`crate::bpf_verifier`]). A command Linux has that is not here
-//! (the other program commands, BTF, links, pins and the rest) is
+//! (the other program commands, links and the rest) is
 //! `ENOSYS`; one Linux does not have is `EINVAL`, as there. Map
 //! types Linux has that are not here are `EINVAL`, as on a kernel built
 //! without them (`bpf_map_types` holds no ops for them).
+use crate::bpf_ids::Ids;
 use crate::bpf_info::Asked;
 use crate::bpf_log::{Log, Place, Refusal};
 use crate::bpf_trie::{self, Trie};
@@ -42,7 +43,7 @@ use paludarium_mmu::SharedPages;
 use paludarium_types::{Errno, GuestAddr, PAGE_SIZE};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// `sizeof(union bpf_attr)` in Linux master.
 const ATTR_SIZE: usize = 168;
@@ -56,7 +57,6 @@ const CAP_BPF: u64 = 1 << 39;
 const E2BIG: Errno = Errno(7);
 const ENOMEM: Errno = Errno(12);
 const EBUSY: Errno = Errno(16);
-const ENOSPC: Errno = Errno(28);
 const EOPNOTSUPP: Errno = Errno(95);
 const EBADFD: Errno = Errno(77);
 /// The kernel's own `ENOTSUPP`, which reaches user space as it is.
@@ -80,8 +80,11 @@ mod cmd {
     pub const PROG_GET_FD_BY_ID: u32 = 13;
     pub const MAP_GET_FD_BY_ID: u32 = 14;
     pub const OBJ_GET_INFO_BY_FD: u32 = 15;
+    pub const BTF_LOAD: u32 = 18;
+    pub const BTF_GET_FD_BY_ID: u32 = 19;
     pub const MAP_LOOKUP_AND_DELETE_ELEM: u32 = 21;
     pub const MAP_FREEZE: u32 = 22;
+    pub const BTF_GET_NEXT_ID: u32 = 23;
     pub const MAP_LOOKUP_BATCH: u32 = 24;
     pub const MAP_LOOKUP_AND_DELETE_BATCH: u32 = 25;
     pub const MAP_UPDATE_BATCH: u32 = 26;
@@ -408,7 +411,7 @@ pub(crate) struct Map {
     name: [u8; 16],
     id: u32,
     /// The table that holds the ID, which gives it back when the map goes.
-    ids: Arc<Ids>,
+    ids: Arc<Ids<Map>>,
     /// `num_possible_cpus()`, which a hash's spare elements count.
     cpus: u64,
     frozen: AtomicBool,
@@ -475,63 +478,9 @@ impl Template {
     }
 }
 
-/// The machine's maps by ID: Linux's `map_idr`.
-#[derive(Default)]
-pub(crate) struct Ids {
-    table: Mutex<IdTable>,
-}
-
-#[derive(Default)]
-struct IdTable {
-    /// Where the next search starts (`idr_next`).
-    next: u32,
-    maps: BTreeMap<u32, Weak<Map>>,
-}
-
-/// The IDs `bpf_map_alloc_id` hands out: 1 up to `INT_MAX`, less 1.
-const LAST_ID: u32 = i32::MAX as u32 - 1;
-
-impl Ids {
-    /// `bpf_map_alloc_id`: `idr_alloc_cyclic` from 1 to `INT_MAX`, the
-    /// first free ID from where the last search ended, around to 1
-    /// (`ENOSPC` with none free); the map made with it is published.
-    fn publish(self: &Arc<Self>, make: impl FnOnce(u32) -> Map) -> Result<Arc<Map>, Errno> {
-        let mut table = lock(&self.table);
-        // Past the last ID the search starts again at 1.
-        let start = table.next.max(1);
-        let id = (start..=LAST_ID)
-            .chain(1..start)
-            .find(|id| !table.maps.contains_key(id))
-            .ok_or(ENOSPC)?;
-        let map = Arc::new(make(id));
-        table.maps.insert(id, Arc::downgrade(&map));
-        table.next = id + 1;
-        Ok(map)
-    }
-
-    /// `idr_get_next`: the first ID from `id` on.
-    fn next_from(&self, id: u32) -> Option<u32> {
-        lock(&self.table).maps.range(id..).next().map(|(&id, _)| id)
-    }
-
-    /// `idr_find` and `__bpf_map_inc_not_zero`: the map of `id`, while it
-    /// is there.
-    fn find(&self, id: u32) -> Option<Arc<Map>> {
-        lock(&self.table).maps.get(&id).and_then(Weak::upgrade)
-    }
-}
-
 impl Drop for Map {
-    /// `bpf_map_free_id`, as the last reference goes.
     fn drop(&mut self) {
-        let mut table = lock(&self.ids.table);
-        if table
-            .maps
-            .get(&self.id)
-            .is_some_and(|map| map.strong_count() == 0)
-        {
-            table.maps.remove(&self.id);
-        }
+        self.ids.free(self.id);
     }
 }
 
@@ -633,14 +582,22 @@ impl<const N: usize> Given<N> {
 /// `struct bpf_common_attr`'s size without the padding at its end.
 const COMMON_SIZE: usize = 20;
 
-/// The places for a log that a call names: in the program's own attributes,
-/// which only `BPF_PROG_LOAD` has, and in master's `struct bpf_common_attr`.
+/// The places for a log that a call names: in the command's own attributes,
+/// which `BPF_PROG_LOAD` and `BPF_BTF_LOAD` have, and in master's `struct bpf_common_attr`.
 fn own_log(attr: &Given<ATTR_SIZE>) -> Place {
     Place {
         level: half(&attr.bytes, 24),
         size: half(&attr.bytes, 28),
         buf: word(&attr.bytes, 32),
         length_at: attr.member(140),
+    }
+}
+fn btf_log(attr: &Given<ATTR_SIZE>) -> Place {
+    Place {
+        buf: word(&attr.bytes, 8),
+        size: half(&attr.bytes, 20),
+        level: half(&attr.bytes, 24),
+        length_at: attr.member(28),
     }
 }
 fn common_log(common: &Given<COMMON_SIZE>) -> Place {
@@ -710,6 +667,13 @@ fn dispatch(
         cmd::MAP_GET_NEXT_ID => next_id(c, &attr, at, |c, id| c.processes.bpf_maps.next_from(id)),
         cmd::PROG_GET_FD_BY_ID => crate::bpf_prog::fd_by_id(c, &attr),
         cmd::MAP_GET_FD_BY_ID => fd_by_id(c, &attr),
+        cmd::BTF_LOAD => {
+            crate::bpf_btf::check_load(&attr)?;
+            let log = Log::among(&[btf_log(&given), shared])?;
+            crate::bpf_btf::load(c, &attr, &log)
+        }
+        cmd::BTF_GET_FD_BY_ID => crate::bpf_btf::fd_by_id(c, &attr),
+        cmd::BTF_GET_NEXT_ID => next_id(c, &attr, at, |c, id| c.processes.bpf_btfs.next_from(id)),
         cmd::OBJ_GET_INFO_BY_FD => info(c, &attr, at),
         cmd::PROG_BIND_MAP => bind_map(c, &attr),
         command if command < cmd::MAX => Err(Errno::ENOSYS),
@@ -1563,7 +1527,7 @@ fn element(base: u64, i: u32, size: u32) -> u64 {
 /// `len` bytes of the caller's memory at `at`, `EFAULT` for any that cannot
 /// be read; the range is checked before anything is allocated for it, so
 /// that a large size with no memory behind it costs nothing.
-fn read_bytes(c: &Context<'_>, at: u64, len: u32) -> Result<Vec<u8>, Errno> {
+pub(crate) fn read_bytes(c: &Context<'_>, at: u64, len: u32) -> Result<Vec<u8>, Errno> {
     let len = len as usize;
     c.copy_checked(at, len, false)?;
     let mut bytes = vec![0; len];
@@ -2699,6 +2663,9 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     if let Some(program) = crate::bpf_prog::of_file(&file) {
         return crate::bpf_prog::info(c, &program, attr, at);
     }
+    if let Some(btf) = crate::bpf_btf::of_file(&file) {
+        return crate::bpf_btf::info(c, btf, attr, at);
+    }
     let map = Arc::clone(of(&file).ok_or(Errno::EINVAL)?.map.map());
     let mut asked = Asked::new(c, attr, field::SIZE, field::HASH_SIZE.end)?;
     asked.read_field(c, field::HASH)?;
@@ -3313,7 +3280,7 @@ mod tests {
         max_entries: u32,
         value_size: u32,
         flags: u32,
-        ids: &Arc<Ids>,
+        ids: &Arc<Ids<Map>>,
         id: u32,
     ) -> Map {
         Map {
@@ -3503,9 +3470,9 @@ mod tests {
         assert_eq!(ids.next_from(0), Some(2));
         // An ID is not taken again until they have gone round.
         assert_eq!(ids.publish(make).unwrap().id, 3);
-        lock(&ids.table).next = LAST_ID;
+        ids.start_at(crate::bpf_ids::LAST);
         let last = ids.publish(make).unwrap();
-        assert_eq!(last.id, LAST_ID);
+        assert_eq!(last.id, crate::bpf_ids::LAST);
         // The last one freed is not taken again before the others.
         drop(last);
         assert_eq!(ids.publish(make).unwrap().id, 1);
@@ -4102,7 +4069,7 @@ mod tests {
 
     #[test]
     fn a_hash_of_maps_holds_maps_by_key_and_gives_their_ids() {
-        let ids: Arc<Ids> = Arc::default();
+        let ids: Arc<Ids<Map>> = Arc::default();
         let inner = Arc::new(shaped(TYPE_HASH, 4, 8, 0, &ids, 21));
         let other = Arc::new(shaped(TYPE_HASH, 4, 8, 0, &ids, 22));
         let hash = maps(TYPE_HASH_OF_MAPS, 1, 0, &inner);
@@ -4137,7 +4104,7 @@ mod tests {
 
     #[test]
     fn an_array_of_maps_deletes_by_index_and_its_next_keys_are_an_arrays() {
-        let ids: Arc<Ids> = Arc::default();
+        let ids: Arc<Ids<Map>> = Arc::default();
         let inner = Arc::new(shaped(TYPE_ARRAY, 4, 8, 0, &ids, 31));
         let array = maps(TYPE_ARRAY_OF_MAPS, 3, 0, &inner);
         let one = 1u32.to_le_bytes();
@@ -4157,7 +4124,7 @@ mod tests {
 
     #[test]
     fn a_preallocated_hash_of_maps_counts_no_spare_elements() {
-        let ids: Arc<Ids> = Arc::default();
+        let ids: Arc<Ids<Map>> = Arc::default();
         let inner = shaped(TYPE_HASH, 4, 8, 0, &ids, 41);
         let hash = maps(TYPE_HASH_OF_MAPS, 4, 0, &inner);
         let element = HASH_ELEMENT + 8 + 8;

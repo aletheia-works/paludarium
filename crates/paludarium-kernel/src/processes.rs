@@ -1896,15 +1896,11 @@ impl Processes {
         };
         Some(group.open_descriptors(tid))
     }
-    /// The files of thread `tid` of process `pid`; none for a zombie or a
-    /// leader that ended before the other threads.
-    pub(crate) fn files_of(&self, pid: u32, tid: u32) -> Option<crate::files::FilesView> {
-        let group = {
-            let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            let entry = entries.get(&pid)?;
-            entry.status.is_none().then(|| Arc::clone(&entry.group))?
-        };
-        group.files(tid)
+    /// The group of process `pid`; none for a zombie.
+    pub(crate) fn living_group(&self, pid: u32) -> Option<Arc<ThreadGroup>> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = entries.get(&pid)?;
+        entry.status.is_none().then(|| Arc::clone(&entry.group))
     }
     /// The parent of process `pid`, 0 for none.
     pub(crate) fn parent_of(&self, pid: u32) -> u32 {
@@ -2783,7 +2779,15 @@ impl Processes {
     }
     /// Whether `task`'s ID is still in use from that handing out.
     pub(crate) fn refers(&self, task: TaskRef) -> bool {
-        task.serial != 0 && self.serials().by_id.get(&task.id) == Some(&task.serial)
+        self.refers_to_all([task, task])
+    }
+    /// Whether both of `tasks` do ([`Self::refers`]), a thread and its process
+    /// or one task twice.
+    pub(crate) fn refers_to_all(&self, tasks: [TaskRef; 2]) -> bool {
+        let serials = self.serials();
+        let there =
+            |task: TaskRef| task.serial != 0 && serials.by_id.get(&task.id) == Some(&task.serial);
+        there(tasks[0]) && (tasks[0] == tasks[1] || there(tasks[1]))
     }
     /// What pidfs keeps of `task` for its pidfds (Linux's `pid->attr`),
     /// shared by them all: made with the first and kept while the ID is in

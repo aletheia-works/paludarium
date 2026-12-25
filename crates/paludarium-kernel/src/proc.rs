@@ -2421,10 +2421,7 @@ impl Held {
     /// The table, while the task is still the one the file was opened on.
     pub(crate) fn upgrade(&self) -> Option<std::sync::Arc<crate::processes::Processes>> {
         let processes = self.processes.upgrade()?;
-        self.tasks
-            .iter()
-            .all(|&task| processes.refers(task))
-            .then_some(processes)
+        processes.refers_to_all(self.tasks).then_some(processes)
     }
 }
 /// The [`Dentry`] of `path`, under `/proc/<pid>`, `/proc/self` or

@@ -881,3 +881,140 @@ fn access_goes_by_the_mount_a_link_leads_to() {
         assert_eq!(e.on(ACCESS, path, [3, 0]), -30, "{path}");
     }
 }
+/// An `fdinfo` held open and read again shows each change at once, as one
+/// opened now does: whatever of its number, the description and the file's own
+/// kind changed, nothing of an earlier read is left.
+#[test]
+fn a_read_again_of_an_fdinfo_shows_each_change() {
+    const READ: u64 = 0;
+    const WRITE: u64 = 1;
+    const DUP2: u64 = 33;
+    const FCNTL: u64 = 72;
+    const FLOCK: u64 = 73;
+    const EPOLL_CTL: u64 = 233;
+    const INOTIFY_ADD_WATCH: u64 = 254;
+    const TIMERFD_SETTIME: u64 = 286;
+    const SIGNALFD4: u64 = 289;
+    const SCRATCH: u64 = OUT + 0x1000;
+    const SHOWN: u64 = 50;
+    let mut e = Env::new();
+    let put = |e: &Env, words: &[u64]| {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        e.m.write(GuestAddr(SCRATCH), &bytes).unwrap();
+        SCRATCH
+    };
+    let first = open(&mut e, "/tmp/m/f", 0);
+    assert_eq!(e.call(DUP2, [first, SHOWN, 0, 0, 0]), SHOWN as i64);
+    let path = format!("/proc/self/fdinfo/{SHOWN}");
+    let held = open(&mut e, &path, 0);
+    // What is there now, by both; the time a timer has left goes on.
+    let now = |e: &mut Env| {
+        let fresh = open(e, &path, 0);
+        let [by_held, by_fresh] = [held, fresh].map(|fd| {
+            let length = e.call(PREAD, [fd, OUT, ROOM, 0, 0]);
+            let text = text(e, length);
+            let lines = text.lines().filter(|line| !line.starts_with("it_value"));
+            lines.map(|line| format!("{line}\n")).collect::<String>()
+        });
+        assert_eq!(e.call(CLOSE, [fresh, 0, 0, 0, 0]), 0);
+        assert_eq!(by_held, by_fresh);
+        by_held
+    };
+    let mut before = now(&mut e);
+    let mut changed = |e: &mut Env, what: &str, result: i64| {
+        assert!(result >= 0, "{what}: {result}");
+        let after = now(e);
+        assert_ne!(after, before, "{what}");
+        before = after;
+    };
+    let done = e.call(LSEEK, [SHOWN, 7, 0, 0, 0]);
+    changed(&mut e, "the position", done);
+    let done = e.call(LSEEK, [first, 9, 0, 0, 0]);
+    changed(&mut e, "the position by a dup", done);
+    let done = e.call(FCNTL, [SHOWN, 4, 0o4000, 0, 0]);
+    changed(&mut e, "F_SETFL", done);
+    let done = e.call(FCNTL, [SHOWN, 2, 1, 0, 0]);
+    changed(&mut e, "F_SETFD", done);
+    for (what, kind) in [("LOCK_SH", 1), ("LOCK_EX", 2), ("LOCK_UN", 8)] {
+        let done = e.call(FLOCK, [SHOWN, kind, 0, 0, 0]);
+        changed(&mut e, what, done);
+    }
+    // F_SETLK and F_OFD_SETLK of a read lock, then none (F_UNLCK).
+    for (what, command) in [("F_SETLK", 6), ("F_OFD_SETLK", 37)] {
+        for kind in [0, 2] {
+            let lock = put(&e, &[kind, 1, 5, 0]);
+            let done = e.call(FCNTL, [SHOWN, command, lock, 0, 0]);
+            changed(&mut e, what, done);
+        }
+    }
+    for kind in [0, 2] {
+        let done = e.call(FCNTL, [SHOWN, 1024, kind, 0, 0]);
+        changed(&mut e, "F_SETLEASE", done);
+    }
+    // Other files under the number: the same file opened again, and those
+    // of each kind that has lines of its own, which change.
+    let mut under = |e: &mut Env, what: &str, fd: i64| {
+        assert!(fd >= 0, "{what}: {fd}");
+        let done = e.call(DUP2, [fd as u64, SHOWN, 0, 0, 0]);
+        changed(e, what, done);
+        assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+        match what {
+            "an eventfd" => {
+                let more = put(e, &[3]);
+                let done = e.call(WRITE, [SHOWN, more, 8, 0, 0]);
+                changed(e, "its count", done);
+            }
+            "a timerfd" => {
+                let time = put(e, &[5, 0, 1000, 0]);
+                let done = e.call(TIMERFD_SETTIME, [SHOWN, 0, time, 0, 0]);
+                changed(e, "its interval", done);
+            }
+            "a signalfd" => {
+                let mask = put(e, &[0x800]);
+                let done = e.call(SIGNALFD4, [SHOWN, mask, 8, 0, 0]);
+                changed(e, "its mask", done);
+            }
+            "an epoll" => {
+                let event = put(e, &[1, 0]);
+                let done = e.call(EPOLL_CTL, [SHOWN, 1, 60, event, 0]);
+                changed(e, "its interest", done);
+                let event = put(e, &[4, 0]);
+                let done = e.call(EPOLL_CTL, [SHOWN, 3, 60, event, 0]);
+                changed(e, "its events", done);
+            }
+            "an inotify" => {
+                let name = e.put(0, "/tmp/m/d");
+                let done = e.call(INOTIFY_ADD_WATCH, [SHOWN, name, 2, 0, 0]);
+                changed(e, "its watch", done);
+            }
+            _ => {}
+        }
+    };
+    let watched = e.call(290, [1, 0, 0, 0, 0]);
+    assert_eq!(e.call(DUP2, [watched as u64, 60, 0, 0, 0]), 60);
+    let again = open(&mut e, "/tmp/m/f", 1) as i64;
+    under(&mut e, "the file again", again);
+    let other = open(&mut e, "/tmp/m/d/g", 1) as i64;
+    under(&mut e, "another file", other);
+    let made = e.call(290, [1, 0, 0, 0, 0]);
+    under(&mut e, "an eventfd", made);
+    let made = e.call(283, [1, 0, 0, 0, 0]);
+    under(&mut e, "a timerfd", made);
+    let mask = put(&e, &[0x200]);
+    let made = e.call(SIGNALFD4, [u64::MAX, mask, 8, 0, 0]);
+    under(&mut e, "a signalfd", made);
+    let made = e.call(291, [0; 5]);
+    under(&mut e, "an epoll", made);
+    let made = e.call(294, [0; 5]);
+    under(&mut e, "an inotify", made);
+    // Itself under the number: where it is as the text is made.
+    assert_eq!(e.call(DUP2, [held, SHOWN, 0, 0, 0]), SHOWN as i64);
+    let pos = |e: &mut Env, length: i64| text(e, length).lines().next().unwrap().to_string();
+    let length = e.call(READ, [held, OUT, ROOM, 0, 0]);
+    assert_eq!(pos(&mut e, length), "pos:\t0");
+    let again = e.call(PREAD, [held, OUT, ROOM, 0, 0]);
+    assert_eq!(pos(&mut e, again), format!("pos:\t{length}"));
+    assert_eq!(e.call(LSEEK, [held, 0, 1, 0, 0]), length);
+    assert_eq!(e.call(CLOSE, [SHOWN, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(PREAD, [held, OUT, ROOM, 0, 0]), -2);
+}

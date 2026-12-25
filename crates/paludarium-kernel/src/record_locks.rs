@@ -590,8 +590,11 @@ impl Locks {
     }
     /// The `flock` lock description `file` has, and the process that set it.
     fn flock_of(&self, file: &Arc<dyn FileHandle>) -> Option<(Kind, u32)> {
-        let this = Arc::downgrade(file);
         let flocks = self.flocks.lock().unwrap_or_else(PoisonError::into_inner);
+        if flocks.is_empty() {
+            return None;
+        }
+        let this = Arc::downgrade(file);
         flocks
             .iter()
             .find(|l| Weak::ptr_eq(&l.file, &this))
@@ -642,33 +645,44 @@ pub(crate) struct Shown<'a> {
     pub space: &'a crate::namespaces::Namespace,
 }
 impl Shown<'_> {
-    /// The `lock:` lines `/proc/self/fdinfo` has for descriptor `d` of the
-    /// file `key`, as Linux's
-    /// `show_fd_locks`: the description's `flock` lock, then the record locks
+    /// The `lock:` lines `/proc/self/fdinfo` has for the description of
+    /// `file`, as Linux's `show_fd_locks`: the description's `flock` lock, then the record locks
     /// set through it that this process or the description owns, in the file's
     /// list, then its lease, numbered from 1 across them. The processes have
     /// their numbers in the proc file system read, 0 for one outside it.
-    pub(crate) fn fdinfo(&self, d: &Descriptor, key: Key, table: u64) -> Vec<u8> {
+    /// They go at the end of `out`. `key` gives the file's key, and is asked
+    /// only when there is a lock that may be the file's.
+    pub(crate) fn fdinfo(
+        &self,
+        out: &mut Vec<u8>,
+        file: &Arc<dyn FileHandle>,
+        table: u64,
+        key: impl FnOnce() -> Option<Key>,
+    ) {
         let Self { locks, space, .. } = *self;
+        let flock = locks.flock_of(file);
+        let lease = crate::leases::of(self.caches, file);
         let mut shown = Vec::new();
-        if let Some((kind, pid)) = locks.flock_of(&d.file) {
-            shown.push(Status::flock(key, kind, space.number(pid) as i32));
+        let any = flock.is_some() || !locks.records().is_empty();
+        if any && let Some(key) = key() {
+            shown.extend(
+                flock.map(|(kind, pid)| Status::flock(key, kind, space.number(pid) as i32)),
+            );
+            let this = Arc::downgrade(file);
+            let ours = Owner::Files(table);
+            if let Some(list) = locks.records().get(&key) {
+                let listed = list.iter().filter(|l| {
+                    l.live()
+                        && l.file.as_ref().is_some_and(|f| Weak::ptr_eq(f, &this))
+                        && (l.owner.same(&ours) || l.owner.same(&Owner::Description(this.clone())))
+                });
+                shown.extend(listed.map(|l| l.status(key, space)));
+            }
         }
-        let this = Arc::downgrade(&d.file);
-        let ours = Owner::Files(table);
-        if let Some(list) = locks.records().get(&key) {
-            let listed = list.iter().filter(|l| {
-                l.live()
-                    && l.file.as_ref().is_some_and(|f| Weak::ptr_eq(f, &this))
-                    && (l.owner.same(&ours) || l.owner.same(&Owner::Description(this.clone())))
-            });
-            shown.extend(listed.map(|l| l.status(key, space)));
+        shown.extend(lease.map(|l| l.status(space)));
+        for (id, status) in (1..).zip(shown) {
+            out.extend_from_slice(format!("lock:\t{}", status.line(id, 0)).as_bytes());
         }
-        shown.extend(crate::leases::of(self.caches, &d.file).map(|l| l.status(space)));
-        let lines = (1..).zip(shown);
-        lines
-            .flat_map(|(id, status)| format!("lock:\t{}", status.line(id, 0)).into_bytes())
-            .collect()
     }
 }
 

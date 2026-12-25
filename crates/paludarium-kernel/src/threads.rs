@@ -3064,6 +3064,16 @@ impl ThreadGroup {
             .filter(|_| member)
             .and_then(|task| Some(task.public.as_ref()?.files.clone()))
     }
+    /// The table of the descriptors of thread `tid` and its number, none of
+    /// one that ended.
+    pub(crate) fn descriptor_table(&self, tid: u32) -> Option<crate::files::FdTable> {
+        let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        let member = members.contains_key(&tid);
+        drop(members);
+        let tasks = self.tasks();
+        let task = tasks.get(tid).filter(|_| member)?;
+        task.public.as_ref()?.files.fd_table()
+    }
     /// What thread `tid` last published, if it is here.
     pub(crate) fn public(&self, tid: u32) -> Option<PublicThread> {
         self.tasks().get(tid)?.public.clone()

@@ -125,6 +125,24 @@ static void go_on(const char *when, int fd) {
     got = read(fd, text, 4);
     printf(" %d\n", got < 0 ? -errno : (int)got);
 }
+/* Its own descriptor under the number it shows, from where it is. */
+static void itself(void) {
+    char text[1024];
+    if (dup2(OWN, TARGET) != TARGET) printf("dup2 %d ", errno);
+    for (int from = 0; from < 6; from += 5) {
+        lseek(OWN, from, SEEK_SET);
+        printf("itself, read from %d:", from);
+        ssize_t got = read(OWN, text, sizeof text - 1);
+        text[got < 0 ? 0 : got] = 0;
+        if (got < 0) printf(" errno %d", errno);
+        lines(text);
+        lseek(OWN, from, SEEK_SET);
+        printf(", then all:");
+        whole(OWN);
+        printf(", at %ld\n", (long)lseek(OWN, 0, SEEK_CUR));
+    }
+    lseek(OWN, 0, SEEK_SET);
+}
 static int open_three(int first) {
     char text[1024];
     for (int i = 0; i < KINDS; i++) {
@@ -176,6 +194,8 @@ int main(void) {
     again("an eventfd's");
     at(open("/dev/null", O_WRONLY), TARGET);
     look("a device's");
+    itself();
+    look("one of its own");
     if (write(go[1], "x", 1) != 1) return 6;
     siginfo_t gone;
     if (waitid(P_PID, other, &gone, WEXITED | WNOWAIT)) return 7;

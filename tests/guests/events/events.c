@@ -101,6 +101,27 @@ static void table(int from,int to){static const unsigned events[7]={1,4,5,2,0x20
   else{put(g,1);moves(s,k,n==4);r[1]=seen(e,max);put(g,1);moves(s,k,n==3);}
   r[2]=seen(e,max);r[3]=seen(e,4);S(1,1,r,8);
   closefd(e);closefd(g);closefd(s.f);if(s.o!=s.f&&s.o>=0)closefd(s.o);}}
+/* 105: what an epoll tells of a pipe's writer whose last reader closes, and of
+   a TCP connection that ends, for each mask, level- and edge-triggered; then
+   where a timer that expired before it was added is listed. */
+static void ends(void){static unsigned short all[73][4];static const unsigned pm[4]={4,1,5,0},tm[6]={1,4,0x2000,0x10,0,0x2015};int n=0;
+ for(int fill=0;fill<3;fill++)for(int m=0;m<4;m++)for(int t=0;t<2;t++,n++){int q[2];S(293,q,NB,0);
+  if(fill)S(1,q[1],pressure_buffer,fill==1?4096:65536);
+  I e=ep();ctl(e,1,q[1],pm[m]|(t?ET:0),1);all[n][0]=seen(e,4);closefd(q[0]);
+  all[n][1]=seen(e,4);all[n][2]=seen(e,4);
+  struct Poll w={q[1],4,0};S(7,&w,1,0);all[n][3]=(unsigned short)w.revents;closefd(q[1]);closefd(e);}
+ for(int k=0;k<4;k++)for(int m=0;m<6;m++)for(int t=0;t<2;t++,n++){int q[2]={-1,-1},reset[2]={1,0};
+  unsigned gone[4]={2|(1u<<24),0x0100007f,0,0};
+  if(k==0)q[0]=S(41,2,1|NB,0);else loopback(q,1);
+  if(k==2)S(1,q[0],"b",1);
+  if(k==1)sc(54,q[1],1,13,(U)reset,8,0);
+  nap(1000);
+  I e=ep();ctl(e,1,q[0],tm[m]|(t?ET:0),1);all[n][0]=seen(e,4);
+  if(k==0)S(42,q[0],gone,16);else closefd(q[1]);
+  struct Poll w={q[0],0x2000,0};S(7,&w,1,5000);nap(1000); /* until it ended, however late */
+  all[n][1]=seen(e,4);all[n][2]=seen(e,4);all[n][3]=seen(e,4);closefd(q[0]);closefd(e);}
+ I e=ep(),b=event(0,NB),c=S(283,1,NB,0);ctl(e,1,b,1|ET,2);expire(c);put(b,1);ctl(e,1,c,1|ET,1);all[n][0]=seen(e,4);
+ S(1,1,all,sizeof(all));}
 /* The two epolls of each row wait edge-triggered, for input and for output,
    and saw the file as it was before; then as it is, twice each. Two
    rows wait for `EPOLLPRI` for input, as output stops and is flushed; in the
@@ -150,10 +171,10 @@ static void calls(int from,int to){for(int c=from;c<to;c++)for(int n=0;n<8;n++){
   closefd(q[1]);closefd(q[0]);}}
 static I run(I *o) {
  if(CASE==104){calls(0,14);return 0;}
- if(CASE==105){calls(14,15);return 0;}
  if(CASE==101){table(0,7);return 0;}
  if(CASE==102){table(7,11);return 0;}
  if(CASE==103){wakes();return 0;}
+ if(CASE==105){ends();return 0;}
  U x=0;struct Ev out[4]={{0,0}};I fd=-1,e=-1,d=-1;int p[2]={-1,-1};char b[8]={0};int id=CASE;
  /* 84 and 85 write 128 KiB to a pipe at once; a child holding its only
     read end waits until 64 KiB fill it, which the parent is still inside

@@ -6397,9 +6397,9 @@ impl FileHandle for SocketPairEnd {
         }
         let eof = own.read_shutdown || peer.closed || peer.write_shutdown;
         // A socket is writable as a datagram one is (unix_writable); a
-        // pipe while its capacity has room.
+        // pipe while its capacity has room, whether or not it has a reader.
         let writable = if self.is_pipe() {
-            peer.pipe_bufs.len() < self.pair.slots() || peer.closed
+            peer.pipe_bufs.len() < self.pair.slots()
         } else {
             self.writable()
         };

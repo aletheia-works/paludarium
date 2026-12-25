@@ -503,6 +503,12 @@ impl Stream {
     }
     #[must_use]
     pub fn readiness(&self) -> Readiness {
+        self.look().0
+    }
+    /// Its readiness and its phase, of one moment: a failure shows in both
+    /// or in neither.
+    #[must_use]
+    pub fn look(&self) -> (Readiness, Phase) {
         let s = self.lock();
         let failed = matches!(s.phase, Phase::Failed(_));
         let open = s.phase == Phase::Open;
@@ -512,7 +518,7 @@ impl Stream {
         // acknowledgement of a little does not wake a writer.
         let waits = s.sending.len();
         let room = s.send_limit.saturating_sub(waits);
-        Readiness {
+        let ready = Readiness {
             readable: !s.received.is_empty() || s.received_end || failed,
             writable: failed || (open && (s.send_shut || (room > 0 && room >= waits / 2))),
             read_closed: s.received_end || failed,
@@ -520,7 +526,8 @@ impl Stream {
             failed,
             arrivals: s.arrivals,
             departures: s.departures,
-        }
+        };
+        (ready, s.phase)
     }
     /// The bytes waiting to be read and waiting to be sent.
     #[must_use]

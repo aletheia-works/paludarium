@@ -499,8 +499,13 @@ impl FileHandle for TimerFile {
     /// which from now on places every wake-up in time.
     fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
         paludarium_host::WakeClock::time();
+        // An expiry before this wakes only those that watched already, so
+        // that it does not place the new one: Linux's callback was not there
+        // yet, and `epoll_ctl` lists the timer as its poll finds it.
+        let state = self.current();
         self.watchers.add(waiter);
         self.watched.store(true, Ordering::SeqCst);
+        drop(state);
         true
     }
     /// Its expiry, and the sets of the clock that cancel it.

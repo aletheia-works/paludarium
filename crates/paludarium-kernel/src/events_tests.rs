@@ -10709,6 +10709,106 @@ fn a_listed_timer_that_expires_again_is_reported_once() {
     assert_eq!(f.poll(e, 0), 0);
 }
 
+/// A timer that expired before an epoll watched it, though nothing looked at
+/// it since, does not wake that epoll's interest, which `epoll_ctl` lists as
+/// its poll finds the timer; one that expires after does, at its deadline.
+#[test]
+fn an_expiry_before_a_timer_is_watched_does_not_place_it() {
+    const IN: u32 = 1;
+    let mut f = network_fixture(&[]);
+    f.host.now.store(1_000_000_000, Ordering::SeqCst);
+    let timer = f.ret(283, [1, 0x800, 0, 0, 0, 0]);
+    let arm = |f: &mut Fixture| {
+        for (n, value) in [0, 0, 0, 1_000].into_iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(DATA + 0x200 + 8 * n as u64), value)
+                .unwrap();
+        }
+        assert_eq!(f.ret(286, [timer, 0, DATA + 0x200, 0, 0, 0]), 0);
+    };
+    arm(&mut f);
+    let file = f.kernel.files.descriptor(timer).unwrap().file;
+    f.host.now.store(1_000_002_000, Ordering::SeqCst);
+    let first = Arc::new(paludarium_host::FirstWakes::of(IN));
+    assert!(file.watch_wakes(&first));
+    assert_eq!(file.readiness().unwrap().0, IN);
+    assert_eq!(first.get(), None);
+    arm(&mut f);
+    f.host.now.store(1_000_004_000, Ordering::SeqCst);
+    assert_eq!(file.readiness().unwrap().0, IN);
+    assert!(first.get().is_some());
+}
+
+/// A connection that fails as a wait polls it, which an earlier wake-up
+/// asked for, is reported failed once, edge-triggered.
+#[test]
+fn a_failure_beside_a_poll_is_reported_once() {
+    use std::sync::atomic::AtomicUsize;
+    const ET: u32 = 1 << 31;
+    const TURNS: usize = 6_000;
+    /// Waits in a tight loop, so that the two threads meet closely, but gives
+    /// its processor up when that takes long.
+    fn until(done: impl Fn() -> bool) {
+        let mut turns = 0;
+        while !done() {
+            turns += 1;
+            if turns < 2_000 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+    let mut f = network_fixture(&["192.0.2.1:80"]);
+    inet_address(&f, DATA + 0x100, [192, 0, 2, 1], 80);
+    // The turn that has begun, and the stream to fail in it, at a later point
+    // of the poll in each turn.
+    let begun = AtomicUsize::new(0);
+    let failing: std::sync::Mutex<Option<Arc<paludarium_host::net::Stream>>> = Default::default();
+    let twice = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for turn in 1..=TURNS {
+                until(|| begun.load(Ordering::SeqCst) >= 2 * turn - 1);
+                let stream = failing.lock().unwrap().take().unwrap();
+                begun.fetch_add(1, Ordering::SeqCst);
+                for _ in 0..turn % 256 {
+                    std::hint::spin_loop();
+                }
+                stream.fail(Errno(104));
+            }
+        });
+        let mut twice = 0;
+        for turn in 1..=TURNS {
+            let fd = f.ret(41, [2, 0x801, 0, 0, 0, 0]);
+            assert_eq!(f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]) as i64, -115);
+            let stream = f.host.streams.lock().unwrap().pop().unwrap();
+            let e = f.epoll();
+            assert_eq!(f.add(e, fd, [0x10, 0x2000][turn % 2] | ET, 1), 0);
+            let file = f.kernel.files.descriptor(e).unwrap().file;
+            let epoll: &crate::epoll::EpollInstance =
+                file.as_any().unwrap().downcast_ref().unwrap();
+            epoll.collect(4);
+            // The wake-up that asks for the poll.
+            stream.connected(None);
+            *failing.lock().unwrap() = Some(Arc::clone(&stream));
+            begun.fetch_add(1, Ordering::SeqCst);
+            until(|| begun.load(Ordering::SeqCst) >= 2 * turn);
+            let mut told = epoll.collect(4).len();
+            until(|| stream.phase() != paludarium_host::net::Phase::Open);
+            // The wake-up comes just after that.
+            for _ in 0..3 {
+                std::thread::yield_now();
+                told += epoll.collect(4).len();
+            }
+            twice += usize::from(told > 1);
+            assert_eq!(f.ret(3, [e, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+        }
+        twice
+    });
+    assert_eq!(twice, 0, "of {TURNS} were reported twice");
+}
+
 /// Room to write that the emulator notices before it takes in bytes that came
 /// earlier does not hold the socket back: the bytes' time lists it.
 #[test]
@@ -11063,6 +11163,26 @@ fn a_pipe_without_readers_shows_an_error_to_its_writer() {
     assert_eq!(f.poll(e, 0), 1);
     assert_eq!(read_u32(&f, DATA + 64), 8);
 }
+/// A full pipe has no room for its writer once its last reader is gone
+/// either, only the error.
+#[test]
+fn a_full_pipe_without_readers_shows_no_room() {
+    let mut f = network_fixture(&[]);
+    assert_eq!(f.ret(293, [DATA + 0x100, 0x800, 0, 0, 0, 0]), 0);
+    let ends = f.mem.read_u64(GuestAddr(DATA + 0x100)).unwrap();
+    let (reader, writer) = (ends & 0xffff_ffff, ends >> 32);
+    while f.ret(1, [writer, DATA + 0x1000, 4096, 0, 0, 0]) == 4096 {}
+    let (level, edge) = (f.epoll(), f.epoll());
+    assert_eq!(f.add(level, writer, 4, 1), 0);
+    assert_eq!(f.add(edge, writer, 4 | 1 << 31, 1), 0);
+    assert_eq!((f.poll(level, 0), f.poll(edge, 0)), (0, 0));
+    assert_eq!(f.ret(3, [reader, 0, 0, 0, 0, 0]), 0);
+    for (epoll, again) in [(level, 1), (edge, 0)] {
+        assert_eq!(f.poll(epoll, 0), 1);
+        assert_eq!(read_u32(&f, DATA + 64), 8);
+        assert_eq!(f.poll(epoll, 0), again);
+    }
+}
 /// A socket tells of each thing once, by an edge, though a wait of another
 /// thread comes between a change and the wake-up that tells of it: Linux's
 /// waits do not look at a file that did not wake. What is done twice, as a
@@ -11193,12 +11313,16 @@ fn a_wait_beside_a_wake_up_reports_a_socket_once() {
                 let told = reports(what, mask, early);
                 crate::inet::BEFORE_WAKE.set(None);
                 let once = told.each_ref().map(Vec::len);
-                // An urgent byte wakes twice: as it comes, and as one.
-                let expected = match (what, mask & 1) {
-                    ("tcp urgent", 1) if early => [expected[0] + 1, 2],
-                    _ => expected,
-                };
-                assert_eq!(once, expected, "{what} {mask:#x}, early {early}: {told:x?}");
+                // An urgent byte wakes twice, as it comes and as one. A wait
+                // between the two tells of the first alone, but its thread
+                // may come to run only after both.
+                let twice = usize::from(what == "tcp urgent" && early) * (mask & 1) as usize;
+                for (once, expected) in once.into_iter().zip(expected) {
+                    assert!(
+                        (expected..=expected + twice).contains(&once),
+                        "{what} {mask:#x}, early {early}: {told:x?}"
+                    );
+                }
                 turned.set(turned.get() + 1);
             }
         }

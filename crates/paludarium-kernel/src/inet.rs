@@ -9283,25 +9283,15 @@ impl FileHandle for InetSocket {
             let (input, output) = Self::changes(&s);
             return Ok((u32::from(listen.waiting() > 0) * IN, input, output));
         }
-        // The stream's readiness is read before its phase, and the failure
-        // is noted only when that phase is failed. A host connection moves
-        // on from connecting to open to failed at any time and never back,
-        // so `note`'s own later reading is failed too, and readings in this
-        // order never show a failed connection without its error, as
-        // Linux's `tcp_done_with_error` writes `sk_err` before the state; a
-        // change after them wakes the wait again.
-        // A connection already open before the readiness was read was open
-        // in it, so only then is a stream not writable full: one that
-        // opened in between was read while connecting, which Linux's
-        // `tcp_poll` leaves without `SOCKWQ_ASYNC_NOSPACE`.
-        let was_open = s
-            .stream
-            .as_ref()
-            .is_some_and(|stream| stream.phase() == Phase::Open);
-        let read = s
-            .stream
-            .as_ref()
-            .map(|stream| (stream.readiness(), stream.phase()));
+        // The stream's readiness, its phase and what it counts are of one
+        // moment, as a host connection moves on from connecting to open to
+        // failed at any time: a failure is not shown with the counts from
+        // before it, which would report it again as it wakes. It never moves
+        // back, so `note`'s own later reading is failed too, and a failed
+        // connection is never shown without its error, as Linux's
+        // `tcp_done_with_error` writes `sk_err` before the state; a change
+        // after them wakes the wait again.
+        let read = s.stream.as_ref().map(|stream| stream.look());
         if matches!(read, Some((_, Phase::Failed(_)))) {
             s.note();
         }
@@ -9329,7 +9319,7 @@ impl FileHandle for InetSocket {
                 // What is written and not sent must be less than half the
                 // low-water mark too (`tcp_stream_memory_free`, woken).
                 let writable = ready.writable && (ready.write_closed || self.memory_free(&s, 1));
-                if was_open && !writable {
+                if !writable {
                     self.signals.full();
                 }
                 let read_end = ready.read_closed || s.read_shut;

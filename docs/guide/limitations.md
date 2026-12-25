@@ -2404,8 +2404,10 @@ still follow 7.0 and are moving to master
   it, as Linux's every `mntput` does.
   A file given at start-up that is kept in memory shows in the `--mount` at
   its place, but a `rename` or `link` between it and a name among the host's
-  files there gives `EXDEV`, where one Linux mount takes both. This is being
-  implemented.
+  files there gives `EXDEV`, where one Linux mount takes both. A bind mount of
+  what that `--mount` covers shows the file too, where Linux shows the covered
+  directory without it: the file has another device there, and one moved onto
+  it there shows in the `--mount` as well. This is being implemented.
   The mounts from start-up (the root and each `--mount`) cannot be
   unmounted: `umount2` gives `EINVAL` when one is locked (in a mount
   namespace a new user namespace made, where the root is locked too, as

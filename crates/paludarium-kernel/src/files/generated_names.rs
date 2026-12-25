@@ -449,7 +449,8 @@ fn holder_of(path: &[u8]) -> Option<Holder> {
 /// Whether the old name of `link(old, new)`, written `raw` and at the
 /// resolved `old`, is in a generated directory: there, a name that is not
 /// there is `ENOENT`, and one that is no directory `ENOTDIR` with a
-/// trailing slash, before the new name is looked at.
+/// trailing slash, before the new name is looked at. An empty `raw` is a
+/// descriptor's file, by the path it has.
 pub(crate) fn link_from(
     c: &Context<'_>,
     raw: &[u8],
@@ -458,6 +459,7 @@ pub(crate) fn link_from(
 ) -> Option<Result<(), Errno>> {
     holder_of(old)?;
     let old = paludarium_vfs::normalize_path(old).ok()?;
+    let raw = if raw.is_empty() { &old } else { raw };
     // A name root added to `/dev`, which is found as any other.
     if name(raw, &old).is_some_and(|name| added(c, &name)) {
         return None;

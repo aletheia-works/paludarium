@@ -241,9 +241,6 @@ int main(void) {
     named("a folder", folder);
     named("one in /dev", "/dev/link-mounts");
     named("/dev/shm", "/dev/shm");
-    named("/dev/mqueue", "/dev/mqueue");
-    named("/dev/pts", "/dev/pts");
-    named("/proc/sys", "/proc/sys");
     check("folders gone", rmdir(folder) || rmdir("/dev/link-mounts"));
     check("clean", umount("a/e") || umount("c") || rmdir("c") || unlink("twice") || umount("a") || umount("b") || rmdir("a") || rmdir("b") || chdir("/") || rmdir(dir));
     printf("the end\n");

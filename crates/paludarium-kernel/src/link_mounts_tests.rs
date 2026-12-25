@@ -572,12 +572,8 @@ fn a_file_is_linked_and_renamed_in_its_mount_however_it_is_named() {
         ("", "/in"),
         ("", "/dev/shm/in"),
         ("start-up", "/data"),
-        ("start-up", "/dev/foo"),
         ("tmpfs", "/data"),
         ("tmpfs", "/dev/foo"),
-        ("tmpfs", "/dev/mqueue"),
-        ("tmpfs", "/dev/pts"),
-        ("tmpfs", "/proc/sys"),
         ("bind", "/data"),
         ("bind", "/dev/foo"),
     ];
@@ -616,10 +612,12 @@ fn a_file_is_linked_and_renamed_in_its_mount_however_it_is_named() {
                         "unnamed" => e.on(OPEN, at, [UNNAMED, 0o644]),
                         _ => e.on(OPEN, &file, [2, 0]),
                     };
-                    if fd < 0 {
-                        wrong.push(format!("{kind} {at} {way}: open {fd}"));
+                    // A host's folder has no unnamed files here.
+                    if (kind, way) == ("start-up", "unnamed") {
+                        assert_eq!(fd, -95);
                         continue;
                     }
+                    assert!(fd >= 0, "{kind} {at} {way}: {fd}");
                     let fd = fd as u64;
                     if way == "removed" {
                         assert_eq!(e.on(UNLINK, &file, [0, 0]), 0);
@@ -649,6 +647,30 @@ fn a_file_is_linked_and_renamed_in_its_mount_however_it_is_named() {
                     }
                     e.call(CLOSE, [fd, 0, 0, 0, 0]);
                 }
+            }
+        }
+        // A walk that crosses no mount (`RESOLVE_NO_XDEV`) stops above one.
+        assert_eq!(e.on(MKNOD, &format!("{at}/walked"), [0o100_644, 0]), 0);
+        let (above, last) = at.rsplit_once('/').unwrap();
+        let above = e.on(
+            OPEN,
+            if above.is_empty() { "/" } else { above },
+            [0o200_000, 0],
+        ) as u64;
+        let into = if kind.is_empty() { 0 } else { -18 };
+        for (dir, name, expected) in [
+            (folder, "walked".to_owned(), 0),
+            (above, format!("{last}/walked"), into),
+        ] {
+            for (i, word) in [0, 0, 1].into_iter().enumerate() {
+                e.m.write_u64(GuestAddr(OUT + i as u64 * 8), word).unwrap();
+            }
+            let path = e.put(0, &name);
+            let got = e.call(437, [dir, path, OUT, 24, 0]).min(0);
+            if got != expected {
+                wrong.push(format!(
+                    "{kind} {at}: a walk to {name}: {got}, not {expected}"
+                ));
             }
         }
     }

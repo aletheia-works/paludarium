@@ -1924,17 +1924,20 @@ impl Kernel {
         if coredump::dumps_core(signal)
             && let Some(limit) = self.processes.core_limit(self.process.pid)
         {
-            self.group.begin_core(coredump::Dump {
+            let dump = coredump::Dump {
                 signal,
                 dumper: thread.tid,
                 siginfo,
                 limit,
                 threads: Vec::new(),
-                credentials: thread.state.credentials.clone(),
+                file: None,
                 clear_tids: Vec::new(),
                 robust_lists: Vec::new(),
                 futex_owners: Vec::new(),
-            });
+            };
+            let credentials = &thread.state.credentials;
+            self.group
+                .begin_core(dump, || self.files.create_core(credentials).ok());
         }
         let status = ExitStatus::Signaled(signal);
         thread.state.exit_status = Some(status);

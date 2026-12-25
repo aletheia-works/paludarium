@@ -37,6 +37,9 @@ pub(crate) struct ThreadCore {
     pub name: [u8; 16],
 }
 
+/// A core's open file.
+pub(crate) type File = std::sync::Arc<dyn paludarium_host::FileHandle>;
+
 /// A core dump under way: started by the thread that took the fatal signal,
 /// completed by the last thread of the process to end.
 pub(crate) struct Dump {
@@ -45,8 +48,9 @@ pub(crate) struct Dump {
     pub siginfo: [u8; 128],
     pub limit: u64,
     pub threads: Vec<ThreadCore>,
-    /// The credentials of the thread the signal ended, which make the file.
-    pub credentials: crate::credentials::Credentials,
+    /// The file it is written to, which the thread the signal ended makes;
+    /// none when it may not.
+    pub file: Option<File>,
     /// The `clear_child_tid` words of the threads that have ended, which
     /// Linux clears only after the dump.
     pub clear_tids: Vec<u64>,

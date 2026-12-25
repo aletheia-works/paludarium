@@ -1775,6 +1775,33 @@ fn a_signal_is_fatal_as_the_thread_chosen_for_it_takes_it() {
         assert_eq!(group.status(), ended, "{does:?}");
     }
 }
+/// A core that has no file gives no 0x80, and one that has gives it from its
+/// start on, also once the dump is over.
+#[test]
+fn a_core_counts_from_its_start_if_it_has_a_file() {
+    use paludarium_host::testing::RecordingHost;
+    let dump = || crate::coredump::Dump {
+        signal: 3,
+        dumper: 1,
+        siginfo: [0; 128],
+        limit: u64::MAX,
+        threads: Vec::new(),
+        file: None,
+        clear_tids: Vec::new(),
+        robust_lists: Vec::new(),
+        futex_owners: Vec::new(),
+    };
+    let kernel = Kernel::new(Arc::new(RecordingHost::new()));
+    let credentials = crate::credentials::Credentials::default();
+    for made in [false, true] {
+        let (group, _threads) = sleepers(&[1, 2]);
+        let make = || kernel.files.create_core(&credentials).ok();
+        group.begin_core(dump(), || make().filter(|_| made));
+        assert_eq!((group.dumping_core(), group.leaves_core()), (true, made));
+        group.core.lock().unwrap().take();
+        assert_eq!((group.dumping_core(), group.leaves_core()), (false, made));
+    }
+}
 #[test]
 fn a_signal_wakes_the_thread_complete_signal_chooses() {
     let (group, mut threads) = sleepers(&[1, 2, 3, 4]);

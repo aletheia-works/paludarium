@@ -6,7 +6,10 @@
    ended, or not; and SIGTERM with a SIGKILL right behind.
    "signal-fatal-core": SIGKILL for a process that a signal ends which writes
    a core, or may not, or that exits, while a thread is in its tracer's stop
-   for its exit. */
+   for its exit; also where no core can be made.
+   "signal-fatal-race": signals that never end a process, as it opens them only
+   while it has a handler, sent all the while; and SIGKILL to a thread as it
+   exits. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -213,6 +216,7 @@ static void core(int n, int threads, int traced, int may) {
         static int zero = 0, one_ = 1;
         pthread_t thread;
         struct rlimit limit = {may ? RLIM_INFINITY : 0, RLIM_INFINITY};
+        if (may > 1 && chdir("/proc")) _exit(6);
         setrlimit(RLIMIT_CORE, &limit);
         signal(SIGUSR1, leaves);
         if (threads > 1) pthread_create(&thread, NULL, acts, &one_);
@@ -253,14 +257,110 @@ static void cores(void) {
     static const char *const names[] = {"SIGTERM", "SIGQUIT", "SIGKILL", "exit_group"};
     if (chdir("/tmp")) puts("no /tmp");
     for (int i = 0; i < 4; i++)
-        for (int may = 0; may < 2; may++)
+        for (int may = 0; may < (numbers[i] == SIGQUIT ? 3 : 2); may++)
             for (int threads = 1; threads <= 2; threads++)
                 for (int traced = 0; traced < threads; traced++) {
                     printf("%s, core %s, %d thread%s, the %s traced:", names[i],
-                           may ? "allowed" : "limit 0", threads, threads > 1 ? "s" : "",
+                           may > 1 ? "in /proc" : may ? "allowed" : "limit 0", threads, threads > 1 ? "s" : "",
                            traced ? "other" : "leader");
                     core(numbers[i], threads, traced, may);
                 }
+}
+/* Opens the signal only while it has a handler, again and again. */
+static void *toggles(void *x) {
+    sigset_t only;
+    sigemptyset(&only);
+    sigaddset(&only, number);
+    set(&at->tid[1], (int)syscall(SYS_gettid));
+    for (;;) {
+        signal(number, handled);
+        pthread_sigmask(SIG_UNBLOCK, &only, NULL);
+        pthread_sigmask(SIG_BLOCK, &only, NULL);
+        signal(number, SIG_DFL);
+    }
+    return x;
+}
+/* Whether any of the signals sent for a while ends the process: none may. */
+static void race(int n, int leader, int how) {
+    int status;
+    memset(at, 0, sizeof *at);
+    number = n;
+    state_of[0] = leader;
+    int pid = fork();
+    if (!pid) {
+        static int zero = 0;
+        pthread_t thread;
+        sigset_t only;
+        sigemptyset(&only);
+        sigaddset(&only, number);
+        sigprocmask(SIG_BLOCK, &only, NULL);
+        /* Real-time ones would pile up faster than they are taken. */
+        struct rlimit few = {16, 16};
+        setrlimit(RLIMIT_SIGPENDING, &few);
+        if (leader == NONE) {
+            set(&at->tid[0], getpid());
+            toggles(NULL);
+        }
+        pthread_create(&thread, NULL, toggles, NULL);
+        acts(&zero);
+    }
+    while (!get(&at->tid[0]) || !get(&at->tid[1])) usleep(50);
+    int over = 0;
+    /* By number: the time a test gives stands still while nothing waits. */
+    for (int round = 0; !over && round < 200; round++) {
+        for (int i = 0; i < 50; i++) sends(how, pid, number);
+        over = waitpid(pid, &status, WNOHANG) == pid;
+    }
+    /* Whether one was handled goes by the time each side gets. */
+    if (over) printf(" ended by %d", by(status));
+    else printf(" lives");
+    if (!over) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+}
+static void *leaves_soon(void *x) {
+    set(&at->tid[1], (int)syscall(SYS_gettid));
+    while (!get(&at->send)) __builtin_ia32_pause();
+    syscall(SYS_exit, 0);
+    return x;
+}
+/* How many of the SIGKILLs that found no such thread ended the process. */
+static void exits(void) {
+    int wrong = 0, status;
+    for (int i = 0; i < 100; i++) {
+        memset(at, 0, sizeof *at);
+        int pid = fork();
+        if (!pid) {
+            pthread_t thread;
+            pthread_create(&thread, NULL, leaves_soon, NULL);
+            for (;;) pause();
+        }
+        while (!get(&at->tid[1])) usleep(20);
+        set(&at->send, 1);
+        for (volatile int spin = 0; spin < i * 80; spin++) {}
+        int got = syscall(SYS_tgkill, pid, at->tid[1], SIGKILL);
+        if (got) {
+            usleep(500);
+            wrong += waitpid(pid, &status, WNOHANG) == pid;
+        }
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+    printf("SIGKILL to a thread as it exits: %d ended the process though it was gone\n", wrong);
+}
+static void races_all(void) {
+    static const int leaders[] = {NONE, BLOCKS, WAITS};
+    for (int i = 0; i < 3; i++)
+        for (int how = KILL; how <= WORKER; how++) {
+            if (leaders[i] == NONE && how == WORKER) continue;
+            printf("leader %s, %s:", leaders[i] == NONE ? "opens" : states[leaders[i]], ways[how]);
+            race(SIGTERM, leaders[i], how);
+            printf(";");
+            race(SIGRTMIN, leaders[i], how);
+            puts("");
+        }
+    exits();
 }
 int main(int count, char **args) {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -270,6 +370,7 @@ int main(int count, char **args) {
     at = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (count > 1 && !strcmp(args[1], "signal-fatal")) rows();
     else if (count > 1 && !strcmp(args[1], "signal-fatal-core")) cores();
+    else if (count > 1 && !strcmp(args[1], "signal-fatal-race")) races_all();
     else {
         puts("no such mode");
         return 2;

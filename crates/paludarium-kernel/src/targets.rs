@@ -134,6 +134,7 @@ impl Tif {
     pub(crate) fn blocked(&self) -> u64 {
         self.blocked.load(Ordering::SeqCst)
     }
+    /// For a thread others may choose, [`Targets::block`].
     pub(crate) fn set_blocked(&self, mask: u64) {
         self.blocked.store(mask, Ordering::SeqCst);
     }
@@ -436,6 +437,12 @@ impl Targets {
             tif.blocked() & signals::bit(number) != 0
                 || number != 9 && tif.traced.load(Ordering::SeqCst)
         })
+    }
+    /// The thread of `tif` blocks `mask` from now. No mask of the process's
+    /// changes while [`Self::open`] looks.
+    pub(crate) fn block(&self, tif: &Tif, mask: u64) {
+        let _list = self.list();
+        tif.set_blocked(mask);
     }
     /// Whether the thread that `complete_signal` chooses for signal `number`
     /// leaves it open, not one that only waits for it (`real_blocked`): sent

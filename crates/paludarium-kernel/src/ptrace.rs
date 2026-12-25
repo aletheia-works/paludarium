@@ -821,7 +821,7 @@ impl crate::Processes {
                     let event = match group.status().unwrap_or(status) {
                         // Each has the group's exit code, with its 0x80.
                         ExitStatus::Signaled(signal)
-                            if dumped || group.status().is_some() && group.dumping_core() =>
+                            if dumped || group.status().is_some() && group.leaves_core() =>
                         {
                             ChildEvent::Dumped(signal)
                         }
@@ -1878,7 +1878,7 @@ impl Kernel {
             let code = match status {
                 ExitStatus::Exited(code) => ((code & 0xff) << 8) as u64,
                 ExitStatus::Signaled(signal)
-                    if thread.state.exit_status.is_some() && self.group.dumping_core() =>
+                    if thread.state.exit_status.is_some() && self.group.leaves_core() =>
                 {
                     signal as u64 | 0x80
                 }

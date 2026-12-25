@@ -7444,17 +7444,22 @@ mod kernel_faults {
         f.kernel
             .group
             .register_cpu(f.thread.tid + 1, Arc::clone(&dumper));
-        f.kernel.group.begin_core(crate::coredump::Dump {
+        let dump = crate::coredump::Dump {
             signal: 6,
             dumper: f.thread.tid + 1,
             siginfo: crate::coredump::kernel_siginfo(&f.thread.state, 6),
             limit: u64::MAX,
             threads: Vec::new(),
-            credentials: f.thread.state.credentials.clone(),
+            file: None,
             clear_tids: Vec::new(),
             robust_lists: Vec::new(),
             futex_owners: Vec::new(),
-        });
+        };
+        let credentials = &f.thread.state.credentials;
+        let files = &f.kernel.files;
+        f.kernel
+            .group
+            .begin_core(dump, || files.create_core(credentials).ok());
         bound(&f);
         let before = all_counts(&f);
         f.kernel.finish_thread(&mut f.thread, &f.mem);

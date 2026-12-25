@@ -242,14 +242,6 @@ impl SignalInbox {
             ..signals::PendingSignal::thread(number, -6)
         })
     }
-    /// The same from process `sender`, as the receiver numbers it.
-    pub(crate) fn send_thread_from(&self, number: i32, sender: u32, uid: u32) -> Result<(), Errno> {
-        self.send_pending(signals::PendingSignal {
-            sender: Some(sender),
-            sender_uid: Some(uid),
-            ..signals::PendingSignal::thread(number, -6)
-        })
-    }
     /// Queues a timer's thread-directed signal. While the timer's previous
     /// signal still waits here, the expiry adds to its overrun instead, as
     /// Linux does with a timer's one pending signal. Returns the timer and

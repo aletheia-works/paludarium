@@ -2387,6 +2387,25 @@ fn a_connection_answered_late_counts_too() {
     assert_eq!(meter.used(), PAGE);
 }
 
+/// So does one whose SYN waited for its neighbour.
+#[test]
+fn a_connection_that_waited_for_its_neighbour_counts_too() {
+    let (f, meter) = limited(&[], PLENTY);
+    let mut t = Waiting::of(f, false);
+    t.datagram(9);
+    t.at(2_600);
+    let fd = t.connect(9, 0);
+    t.at(2_700);
+    t.answers(9);
+    t.datagram(9);
+    t.at(2_700);
+    assert_eq!(t.state(fd), (0, true));
+    let before = meter.used();
+    set(&mut t.f, fd, TCP_CORK, 1);
+    assert_eq!(send(&mut t.f, fd, 1000), 1000);
+    assert_eq!(meter.used(), before + PAGE);
+}
+
 /// Bytes a closed socket had not sent go on, and count until they are read,
 /// but no stamp of them is made: nobody could read it.
 #[test]

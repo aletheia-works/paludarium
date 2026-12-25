@@ -3650,7 +3650,9 @@ struct Waiting {
 }
 impl Waiting {
     fn new(v6: bool) -> Self {
-        let mut f = Fixture::new();
+        Self::of(Fixture::new(), v6)
+    }
+    fn of(mut f: Fixture, v6: bool) -> Self {
         *f.host.random.lock().unwrap() = Some(0);
         let (ns_a, ns_b) = pair_of_namespaces(&mut f);
         enter(&mut f, ns_a);

@@ -2619,7 +2619,9 @@ still follow 7.0 and are moving to master
   guest's networks, which goes out by the host's routes. TCP
   Fast Open is not modelled: `sendto` and `sendmsg` with `MSG_FASTOPEN` of a
   socket that is not connected are `EPIPE`, as without the flag, where Linux
-  connects it. A
+  connects it. A TCP socket that has listened can `connect` once it was shut
+  down or dissolved (`AF_UNSPEC`), where Linux 7.4 refuses it (`EINVAL`):
+  this is being implemented. A
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and

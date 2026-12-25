@@ -2086,7 +2086,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   引き直します。最初の名前空間では、ゲストのネットワークの外の宛先は、ホストの経路で出ていきます。
   TCP Fast Open は再現していません。接続していないソケットの
   `MSG_FASTOPEN` 付きの `sendto` と `sendmsg` は、フラグのないときと同じく `EPIPE` です。
-  Linux は接続します。
+  Linux は接続します。一度 `listen` した TCP のソケットは、`shutdown` か `AF_UNSPEC` への `connect` の
+  あとなら `connect` できます。Linux 7.4 は `EINVAL` で断ります（実装中です）。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`SOL_SOCKET` の `SO_MARK` と

@@ -4150,7 +4150,9 @@ impl Signals {
     /// monotonic clock, before the emulator took it in: placed at that
     /// time once the machine's wake-ups are placed in time.
     fn waking_at(&self, at: u64) {
-        self.wakes.woke_at(wake_key::SOCKET_INPUT, at);
+        self.wakes.woke_with(wake_key::SOCKET_INPUT, || {
+            paludarium_host::wake_stamp_at(at)
+        });
         if !self.waiting.load(Ordering::SeqCst) {
             self.send(Reason::In);
         }

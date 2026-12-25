@@ -321,7 +321,8 @@ impl WakeWatchers {
     }
     /// As [`Self::woke`], for a wake-up stamped by `stamp`, which runs only
     /// for a waiter that has not heard yet: a timer's expiry, noticed after
-    /// it came, is stamped at its deadline ([`wake_stamp_at`]).
+    /// it came, is stamped at its deadline ([`wake_stamp_at`]). One told of
+    /// late does not move a waiter that a later one has woken meanwhile.
     pub fn woke_with(&self, key: u32, stamp: impl FnOnce() -> u64) {
         if !self.any.load(Ordering::SeqCst) {
             return;
@@ -348,27 +349,6 @@ impl WakeWatchers {
             true
         });
         self.any.store(!waiters.is_empty(), Ordering::SeqCst);
-    }
-    /// As [`Self::woke`], for a wake-up that came at `at` on the monotonic
-    /// clock and is told of only now ([`wake_stamp_at`]): a waiter that heard
-    /// of a later one meanwhile was woken first by this one.
-    pub fn woke_at(&self, key: u32, at: u64) {
-        if !self.any.load(Ordering::SeqCst) {
-            return;
-        }
-        let at = wake_stamp_at(at).max(1);
-        let waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
-        for (w, ways) in &*waiters {
-            let Some(w) = w.upgrade() else { continue };
-            if key & ways & w.events != 0 {
-                let _ = w
-                    .first
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |first| {
-                        (first == 0 || first > at).then_some(at)
-                    });
-            }
-            w.ask();
-        }
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

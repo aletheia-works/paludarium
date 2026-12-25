@@ -2744,6 +2744,11 @@ still follow 7.0 and are moving to master
   epoll give `POLLIN` and `POLLOUT` alone for a pipe, an `AF_UNIX`, a
   TCP or a UDP socket, where Linux sets `POLLRDNORM` and `POLLWRNORM` beside
   them, so a wait for one of those alone is not told.
+- **The place of a host connection's bytes on an epoll's ready list**: bytes
+  are placed at the time they came, as on Linux, but the emulator can take
+  them in later, as when the socket's buffer was full. If the guest shut the
+  socket down between the two, the socket keeps the place the shutdown gave it,
+  after files that woke in the meantime, where Linux lists it before them.
 - **`EPOLLEXCLUSIVE`**: `epoll_ctl` takes the flag and ignores it: an event
   wakes every epoll that watches the file, where Linux wakes at least one
   of them, and the combinations and operations Linux refuses with `EINVAL`

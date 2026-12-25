@@ -10709,10 +10709,11 @@ fn a_listed_timer_that_expires_again_is_reported_once() {
     assert_eq!(f.poll(e, 0), 0);
 }
 
-/// Bytes the emulator takes in late keep their place though the socket was
-/// shut down for writing meanwhile, which wakes its waiters too.
+/// Bytes the emulator takes in late do not move a socket that a shutdown for
+/// writing has given its place meanwhile, as it wakes the waiters too
+/// (`docs/guide/limitations.md`).
 #[test]
-fn bytes_from_the_host_keep_their_place_over_a_shutdown_since() {
+fn late_bytes_from_the_host_leave_the_place_a_shutdown_gave() {
     const IN: u32 = 1;
     let mut f = network_fixture(&["192.0.2.1:80"]);
     f.host.open_at_once.store(true, Ordering::SeqCst);
@@ -10735,7 +10736,7 @@ fn bytes_from_the_host_keep_their_place_over_a_shutdown_since() {
     assert_eq!(stream.receive_arrived(b"x", 3_000, 1_000_001_000), 1);
     assert_eq!(f.poll(e, 0), 2);
     let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
-    assert_eq!((f.data(), second), (1, 2));
+    assert_eq!((f.data(), second), (2, 1));
 }
 
 #[path = "socket_memory_tests.rs"]

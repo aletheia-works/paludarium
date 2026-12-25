@@ -13311,6 +13311,14 @@ impl DnsState {
         self.incoming.truncate(end);
         self.whole = true;
     }
+    /// Whether the guest has every answer and asks no more: its input ends
+    /// only then. A query that waits for memory is still in `incoming`.
+    fn done(&self) -> bool {
+        self.whole
+            && self.incoming.is_empty()
+            && self.queries.is_empty()
+            && self.outgoing.is_empty()
+    }
     /// What its queries take, whole or not.
     fn asked(&self) -> usize {
         let queries = self.queries.iter();
@@ -13375,7 +13383,7 @@ impl DnsOverTcp {
         s.incoming.shrink_to_fit();
         s.outgoing.shrink_to_fit();
         stream.driver_holds(s.asked() + s.outgoing.len());
-        if s.queries.is_empty() && s.outgoing.is_empty() && shut && !s.ended {
+        if s.done() && !s.ended {
             s.ended = true;
             drop(s);
             stream.end();

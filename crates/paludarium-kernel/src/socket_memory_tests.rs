@@ -2760,36 +2760,88 @@ fn a_connection_let_go_leaves_nothing_counted() {
 }
 
 /// The stub takes a query out of its bytes only where the memory limit has
-/// room for what that takes more, but for one, so that it always goes on.
+/// room for what that takes more, but for one, so that it always goes on. The
+/// input ends only behind the last answer, whenever the client shut its side,
+/// with the next query refused and an answer partly given too.
 #[test]
 fn short_queries_past_the_memory_limit_are_worked_on_one_by_one() {
-    for addresses in [1, 1000] {
-        let (mut f, meter) = limited(&["example.com:443"], PLENTY);
-        let (tcp, len) = asks(&mut f, "example.com");
-        let mut query = vec![0; len as usize];
-        f.mem.read(GuestAddr(DATA + 0x1000), &mut query).unwrap();
-        let count = PAGE / len;
-        let batch = query.repeat(count as usize);
-        // Room for the bytes alone.
-        assert!(meter.take(PLENTY - PAGE));
-        assert_eq!(shared(&f, tcp).write(&batch), Ok(batch.len()));
-        // At most the first is taken out past it.
-        assert!(meter.used() <= PLENTY + PAGE, "{}", meter.used() - PLENTY);
-        let answer = len + 16 * addresses as u64;
-        let most = PLENTY + 2 * PAGE + answer.next_multiple_of(PAGE);
-        let mut got = 0;
-        let mut ended = 0;
-        while got < count * answer {
-            let lookups = f.host.lookups.lock().unwrap().clone();
-            assert!(ended < lookups.len(), "{addresses} {got} {ended}");
-            for (_, lookup) in &lookups[ended..] {
-                lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap(); addresses]));
-                assert!(meter.used() <= most, "{}", meter.used() - PLENTY);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Shut {
+        Never,
+        /// With every query waiting.
+        AtOnce,
+        /// With the first answer there, and unread.
+        Answered,
+        /// With part of it read.
+        PartRead,
+    }
+    // The last has one query worked on, and the last piece of its answer goes,
+    // with less left of the pages they count than the next query takes.
+    for (addresses, count) in [(1, 113), (1000, 113), (780, 106)] {
+        for shut in [Shut::Never, Shut::AtOnce, Shut::Answered, Shut::PartRead] {
+            for spare in [0, 700, PAGE, 5 * PAGE] {
+                let row = format!("{addresses} {count} {shut:?} {spare}");
+                let (mut f, meter) = limited(&["*.example.com:443"], PLENTY);
+                let (tcp, len) = asks(&mut f, "q000.example.com");
+                let mut query = vec![0; len as usize];
+                f.mem.read(GuestAddr(DATA + 0x1000), &mut query).unwrap();
+                assert!(count * len <= PAGE);
+                // Each its own name, as those of one name share a lookup.
+                let batch: Vec<u8> = (0..count)
+                    .flat_map(|i| {
+                        query[16..19].copy_from_slice(format!("{i:03}").as_bytes());
+                        query.clone()
+                    })
+                    .collect();
+                // Room for the bytes, and little more.
+                let rest = PLENTY - PAGE - spare;
+                assert!(meter.take(rest));
+                assert_eq!(shared(&f, tcp).write(&batch), Ok(batch.len()));
+                // At most the first is taken out past it.
+                assert!(meter.used() <= PLENTY + PAGE, "{row}");
+                let shuts = |f: &mut Fixture, now: Shut| {
+                    if shut == now {
+                        assert_eq!(f.ret(48, [tcp, 1, 0, 0, 0, 0]), 0);
+                    }
+                };
+                shuts(&mut f, Shut::AtOnce);
+                let answer = len + 16 * addresses as u64;
+                let most = PLENTY + 2 * PAGE + answer.next_multiple_of(PAGE);
+                let mut got = 0;
+                let mut ended = 0;
+                while got < count * answer {
+                    let lookups = f.host.lookups.lock().unwrap().clone();
+                    assert!(ended < lookups.len(), "{row} {got}");
+                    let first = ended == 0;
+                    if first {
+                        // Fewer than it works on at a time, but where five
+                        // pages more hold them all.
+                        assert!(count > 64);
+                        assert_eq!(lookups.len() < 64, spare <= PAGE, "{row}");
+                    }
+                    for (_, lookup) in &lookups[ended..] {
+                        lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap(); addresses]));
+                        assert!(meter.used() <= most, "{row}");
+                    }
+                    ended = lookups.len();
+                    if first {
+                        shuts(&mut f, Shut::Answered);
+                        got += receive_bytes(&mut f, tcp, 10, 0);
+                        shuts(&mut f, Shut::PartRead);
+                    }
+                    got += drained(&mut f, tcp);
+                    // Not the end, though all there is was read.
+                    let end = got == count * answer && shut != Shut::Never;
+                    let none = if end {
+                        0
+                    } else {
+                        Errno::EAGAIN.to_syscall_return()
+                    };
+                    assert_eq!(receive_bytes(&mut f, tcp, 1, MSG_PEEK), none, "{row} {got}");
+                }
+                assert_eq!(meter.used(), rest, "{row}");
             }
-            ended = lookups.len();
-            got += drained(&mut f, tcp);
         }
-        assert_eq!(meter.used(), PLENTY - PAGE);
     }
 }
 

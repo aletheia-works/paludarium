@@ -15589,6 +15589,67 @@ mod id_reuse {
             );
         }
     }
+    /// A deadline task past its deadline, whose runtime is changed between two
+    /// parts of its wait for a priority-inheritance lock, still waits with the
+    /// deadline it has: it gets the lock before one with a later deadline,
+    /// which the period it would start awake ends after.
+    #[test]
+    fn a_change_between_the_parts_of_a_lock_wait_keeps_its_place() {
+        use crate::futex::{PiCaller, PiLocked};
+        use paludarium_host::{ClockId, blocked};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mut full = Full::new();
+        full.after(150);
+        let (group, tid) = (
+            Arc::clone(&full.children[0].0.group),
+            full.children[0].1.tid,
+        );
+        let mem = Arc::clone(&full.children[0].2);
+        let (owner, other) = (tid + 1000, tid + 1001);
+        let at = DATA + 0x800;
+        mem.write(GuestAddr(at), &owner.to_le_bytes()).unwrap();
+        let caller = |task, deadline| PiCaller {
+            task,
+            number: task,
+            prio: -1,
+            deadline,
+            number_of: &|task| task,
+            task_of: &|number| Some((number, true)),
+        };
+        let wait = |task, deadline| {
+            let caller = caller(task, deadline);
+            match group.futexes.lock_pi(&mem, at, true, &caller, false) {
+                Ok(PiLocked::Wait(waiter)) => waiter,
+                _ => panic!("{task} does not wait"),
+            }
+        };
+        // Its deadline is 1100 ms, and would be 1250 were it awake.
+        let first = wait(tid, group.absolute_deadline(tid));
+        let second = wait(other, 1200 * Full::MS);
+        let flag = Arc::clone(full.children[0].0.inbox.blocked_flag());
+        let host = Arc::clone(&full.host);
+        let until = full.now;
+        std::thread::scope(|scope| {
+            let (parted, parts) = std::sync::mpsc::channel();
+            let (go, goes) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                let _attached = blocked::attach(&flag);
+                let cancel = AtomicBool::new(false);
+                crate::waits::until(&*host, ClockId::Monotonic, until + Full::MS, &cancel).unwrap();
+                parted.send(()).unwrap();
+                goes.recv().unwrap();
+            });
+            parts.recv().unwrap();
+            let attr = [48 | 6 << 32, 0, 0, 30 * Full::MS, 100 * Full::MS, 0];
+            assert_eq!(full.set(0, attr), 0);
+            go.send(()).unwrap();
+        });
+        let unlocked = group.futexes.unlock_pi(&mem, at, true, &caller(owner, 0));
+        assert_eq!(unlocked, Ok(0));
+        let woken = [&first, &second].map(|waiter| waiter.state.load(SeqCst));
+        assert_eq!(woken, [1, 0]);
+        group.futexes.finish(&second, 2);
+    }
     /// A task made normal between two parts of a wait, past its 0-lag time,
     /// counts until the machine counts anew if it sleeps on, and no more if
     /// it had been woken, whichever it turns out to be, and whenever. Once the

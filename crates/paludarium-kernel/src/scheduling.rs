@@ -88,9 +88,19 @@ pub(crate) enum Wake {
 }
 
 impl Dl {
+    fn has(&self) -> Has {
+        Has {
+            deadline: self.deadline,
+            runtime: self.runtime,
+            cpu: self.cpu,
+        }
+    }
+    fn take(&mut self, has: Has) {
+        (self.deadline, self.runtime, self.cpu) = (has.deadline, has.runtime, has.cpu);
+    }
     /// Whether its attributes were set as it was awake.
     pub(crate) fn changed_awake(&self) -> bool {
-        matches!(self.wake, Wake::Changed(changed) if changed.before.is_none())
+        matches!(self.wake, Wake::Changed(changed) if changed.awake.is_none())
     }
 }
 
@@ -104,9 +114,17 @@ pub(crate) struct Changed {
     due: bool,
     /// When it was made a deadline task, if it was: it pays from then on.
     made: Option<u64>,
-    /// The deadline and runtime it had, if it was between two parts of a
-    /// sleep: it keeps them if it slept on.
-    before: Option<(u64, i64)>,
+    /// If it was between two parts of a sleep: what it has if it turns out
+    /// to have been awake. Until then it has what a task asleep has.
+    awake: Option<Has>,
+}
+
+/// What a deadline task has, as [`Dl`] tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Has {
+    deadline: u64,
+    runtime: i64,
+    cpu: u64,
 }
 
 /// A thread's scheduling attributes and I/O priority.
@@ -280,14 +298,14 @@ impl Sched {
     }
     /// What is left to count of the task's wake-up, which has begun `parts`
     /// parts of sleeps by now. One whose attributes were set as it was between
-    /// two of them, and which slept on, has what it had before.
+    /// two of them, and which slept no more, was awake then.
     pub(crate) fn dl_due(&mut self, parts: u64, measured: bool) -> Wake {
         let Wake::Changed(changed) = self.dl.wake else {
             return self.dl.wake;
         };
         let slept = changed.parts != parts;
-        if slept && let Some((deadline, runtime)) = changed.before {
-            (self.dl.deadline, self.dl.runtime) = (deadline, runtime);
+        if !slept && let Some(awake) = changed.awake {
+            self.dl.take(awake);
         }
         match (slept || changed.due, measured) {
             (false, _) => Wake::Counted,
@@ -305,12 +323,12 @@ impl Sched {
             Wake::Changed(changed) if !measured => changed.made,
             _ => None,
         };
+        self.dl.wake = self.dl_due(parts, measured);
         if let Some(made) = made {
             // The time stands in for its CPU time.
             let then = cpu.saturating_sub(now.saturating_sub(made));
             self.dl.cpu = self.dl.cpu.max(then);
         }
-        self.dl.wake = self.dl_due(parts, measured);
         if self.dl.wake == Wake::Set {
             self.dl.cpu = cpu;
         }
@@ -366,10 +384,13 @@ impl Sched {
     /// starts a new period if its deadline has passed and keeps it
     /// otherwise; the same attributes again change nothing. One asleep, as
     /// `seen`, keeps what it had, none at first, until it wakes
-    /// ([`Self::dl_wake`]). A task that was a deadline task before keeps the deadline and runtime it had
-    /// then, as Linux keeps them when it leaves the class, but the CPU it
-    /// used in between is not charged. Returns the absolute deadline when
-    /// it changed, for its waits to move.
+    /// ([`Self::dl_wake`]). A task that was a deadline task before keeps the
+    /// deadline and runtime it had then, as Linux keeps them when it leaves
+    /// the class, but the CPU it used in between is not charged. One between
+    /// two parts of a sleep has what one asleep has, for all that read it, and
+    /// leaves the class with that; what it has if it was awake is kept beside
+    /// that until it tells ([`Self::dl_due`]). Returns the absolute deadline
+    /// when it changed, for its waits to move.
     pub(crate) fn dl_set_from(
         &mut self,
         was: &mut Sched,
@@ -377,17 +398,36 @@ impl Sched {
         cpu: u64,
         seen: &(Look, u64),
     ) -> Option<u64> {
+        let (look, parts) = seen;
+        // What it has if it is awake, by a change before this one.
+        let mut awake = None;
+        if let Wake::Changed(last) = &mut was.dl.wake
+            && last.parts == *parts
+        {
+            match look {
+                Look::Between(_) => awake = last.awake,
+                Look::Awake => {
+                    if let Some(has) = last.awake.take() {
+                        was.dl.take(has);
+                    }
+                }
+                Look::Asleep => {}
+            }
+        }
         was.dl_charge(cpu);
         self.dl = was.dl;
+        if !self.deadline_policy() && matches!(self.dl.wake, Wake::Changed(_)) {
+            self.dl.wake = Wake::Counted; // Nothing of it is still to tell.
+        }
         if !was.deadline_policy() {
             self.dl.cpu = cpu;
         }
         let params = |sched: &Sched| (sched.policy, sched.runtime, sched.deadline, sched.period);
         // One that never was a deadline task has no deadline yet (0), also
         // as the clock starts from 0.
-        let passed = self.dl.deadline == 0 || self.dl.deadline < now;
+        let deadline = awake.map_or(self.dl.deadline, |has| has.deadline);
+        let passed = deadline == 0 || deadline < now;
         if self.deadline_policy() && params(was) != params(self) {
-            let (look, parts) = seen;
             if matches!(look, Look::Asleep) {
                 self.dl.wake = Wake::Set;
             } else {
@@ -396,16 +436,24 @@ impl Sched {
                     parts: *parts,
                     due: made.is_none() && was.dl.wake != Wake::Counted,
                     made,
-                    before: matches!(look, Look::Between(_))
-                        .then_some((self.dl.deadline, self.dl.runtime)),
+                    awake: None,
                 };
                 if let (None, Wake::Changed(last)) = (made, was.dl.wake) {
                     changed.due = last.due || last.parts != *parts;
                     changed.made = last.made;
                 }
+                let mut then = *self;
+                if let Some(has) = awake {
+                    then.dl.take(has);
+                }
                 if passed {
                     changed.due = false;
-                    self.dl_new_period(now, cpu);
+                    then.dl_new_period(now, cpu);
+                }
+                if matches!(look, Look::Between(_)) {
+                    changed.awake = Some(then.dl.has());
+                } else {
+                    self.dl = then.dl;
                 }
                 self.dl.wake = Wake::Changed(changed);
             }
@@ -1124,6 +1172,163 @@ mod tests {
         ] {
             let share = RtShare { runtime, period };
             assert_eq!(share.check(4, tasks * half), expected, "{share:?} {tasks}");
+        }
+    }
+    /// Attributes set between two parts of a sleep, one after another, or
+    /// the last once the task sleeps on: one that sleeps on still has what it
+    /// had before the first, and one woken keeps the period that the first
+    /// change started, if that has not passed.
+    #[test]
+    fn changes_between_the_parts_of_a_sleep_keep_what_the_task_had_before_them() {
+        const US: u64 = 1 << 10;
+        let between = || Look::Between(Default::default());
+        let set = |sched: &mut Sched, runtime: u64, now: u64, seen: (Look, u64)| {
+            let mut next = Sched {
+                runtime: runtime * US,
+                dl: Dl::default(),
+                ..deadline_task(100)
+            };
+            next.dl_set_from(sched, now * US, 0, &seen);
+            *sched = next;
+        };
+        // What it is, and what it has as it wakes at 2000, if it slept on.
+        let old = deadline_task(100);
+        let normal = Sched::default();
+        for (first, before) in [(normal, 0), (old, old.dl.deadline)] {
+            for (seen, slept) in [
+                ((between(), 1), true),
+                ((between(), 1), false),
+                ((between(), 2), true),
+                ((Look::Asleep, 2), true),
+            ] {
+                let row = format!("{before} {seen:?} {slept}");
+                let parts = seen.1 + u64::from(slept);
+                let asleep = matches!(seen.0, Look::Asleep);
+                let mut sched = first;
+                set(&mut sched, 5, 1100, (between(), 1));
+                assert_eq!(sched.absolute_deadline(), before, "{row}");
+                set(&mut sched, 6, 1101, seen);
+                assert_eq!(sched.absolute_deadline(), before, "{row}");
+                if !slept {
+                    let _ = sched.dl_due(parts, true);
+                    assert_eq!(sched.dl.deadline, 1130 * US, "{row}");
+                    continue;
+                }
+                if !asleep {
+                    assert_ne!(sched.dl_due(parts, true), Wake::Counted, "{row}");
+                }
+                assert_eq!(sched.dl.deadline, before, "{row}");
+                sched.dl_settle(2000 * US, 0, parts, true);
+                assert_eq!(sched.dl.deadline, 2030 * US, "{row}");
+                assert_eq!(sched.dl.runtime, 6 << 10, "{row}");
+            }
+        }
+        // Made normal then, it counts to the 0-lag time it had.
+        let mut sched = old;
+        set(&mut sched, 5, 1100, (between(), 1));
+        let mut left = Left::default();
+        let mut next = Sched::default();
+        next.dl_set_from(&mut sched, 1101 * US, 0, &(between(), 1));
+        left.leaves(&sched, 1101 * US, Look::Asleep, None);
+        assert_eq!(left.stale, sched.bandwidth() as i64);
+        assert_eq!(
+            (next.dl.deadline, next.dl.wake),
+            (old.dl.deadline, Wake::Counted)
+        );
+    }
+    /// Whoever reads what a deadline task has, and however often, before its
+    /// sleep, between two parts of it or as it has woken, before a change of
+    /// its attributes, after it and after a second one: it reads what one
+    /// asleep has until the task tells, and changes nothing of what the task
+    /// has in the end.
+    #[test]
+    fn reads_between_changes_of_a_deadline_task_change_nothing() {
+        let look = |name| match name {
+            "awake" => Look::Awake,
+            "asleep" => Look::Asleep,
+            _ => Look::Between(Default::default()),
+        };
+        for name in ["awake", "asleep", "between"] {
+            for sleeps in [false, true] {
+                if name == "asleep" && !sleeps {
+                    continue;
+                }
+                for changes in 1..3 {
+                    for now in [1010 << 10, 1100 << 10] {
+                        let ends = [0, 1, 2, 3, 4, 5, 6, 7].map(|reads| {
+                            let mut sched = deadline_task(100);
+                            let read = |sched: &mut Sched, at: u32, cpu| {
+                                let was = sched.dl.deadline;
+                                if reads & 1 << at != 0 {
+                                    sched.dl_charge(cpu);
+                                }
+                                if name != "awake" {
+                                    let kept = deadline_task(100).dl.deadline;
+                                    assert_eq!(sched.absolute_deadline(), kept);
+                                }
+                                assert_eq!(sched.dl.deadline, was);
+                            };
+                            read(&mut sched, 0, 50);
+                            for change in 0..changes {
+                                let mut next = Sched {
+                                    runtime: (9 - change) << 10,
+                                    ..deadline_task(100)
+                                };
+                                let cpu = 100 + change * 100;
+                                let moved = next.dl_set_from(
+                                    &mut sched,
+                                    now + change,
+                                    cpu,
+                                    &(look(name), 1),
+                                );
+                                assert!(name == "awake" || moved.is_none());
+                                sched = next;
+                                read(&mut sched, 1 + change as u32, cpu + 50);
+                            }
+                            let parts = 1 + u64::from(sleeps);
+                            if name != "asleep" {
+                                sched.dl.wake = sched.dl_due(parts, true);
+                            }
+                            sched.dl_charge(500);
+                            sched.dl
+                        });
+                        let row = format!("{name} sleeps {sleeps} {changes} at {now}");
+                        assert!(ends.iter().all(|end| *end == ends[0]), "{row}: {ends:?}");
+                        let passed = now > 1030 << 10;
+                        let anew = passed && (name == "awake" || name == "between" && !sleeps);
+                        let (deadline, runtime) = if anew {
+                            (now + (30 << 10), (9 << 10) - 400)
+                        } else {
+                            (1030 << 10, (10 << 10) - 500)
+                        };
+                        assert_eq!(
+                            (ends[0].deadline, ends[0].runtime),
+                            (deadline, runtime),
+                            "{row}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    /// The CPU time counted since a change between two parts of a sleep still
+    /// counts as the task turns out to have slept on, and only once.
+    #[test]
+    fn cpu_time_counted_since_a_change_is_not_given_back() {
+        for (counted, now) in [(false, 1010), (true, 1010), (true, 1100)] {
+            let mut was = deadline_task(100);
+            let mut sched = Sched {
+                runtime: 9 << 10,
+                ..was
+            };
+            let seen = (Look::Between(Default::default()), 1);
+            sched.dl_set_from(&mut was, now << 10, 100, &seen);
+            if counted {
+                sched.dl_charge(400);
+            }
+            assert_eq!(sched.dl_due(2, true), Wake::Waited);
+            sched.dl_charge(500);
+            assert_eq!(sched.dl.runtime, (10 << 10) - 500, "{counted} {now}");
         }
     }
     /// A new period gives the relative deadline from now and the whole

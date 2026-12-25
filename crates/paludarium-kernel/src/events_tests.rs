@@ -10743,6 +10743,166 @@ fn late_bytes_from_the_host_go_before_room_found_since() {
     assert_eq!((f.data(), second), (1, 2));
 }
 
+/// What happens to a host connection and an eventfd that an epoll watches
+/// ([`an_epoll_lists_a_host_connection_by_one_rule`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Turn {
+    /// Bytes are taken in that came before the two turns ahead of this one,
+    /// so that they can belong before an event the send room came after.
+    Receive,
+    /// The host takes what waited to be sent.
+    Room,
+    ShutRead,
+    ShutWrite,
+    Event,
+    Wait,
+}
+/// The rule of [`paludarium_host::FirstWakes`], and Linux's of the ready
+/// list, for the two files: when each woke for input and for output since it
+/// was polled, and its place on the list.
+#[derive(Default)]
+struct Rule {
+    woke: [[Option<u64>; 2]; 2],
+    listed: [Option<u64>; 2],
+    seen: Vec<Turn>,
+}
+impl Rule {
+    /// `turn` at `now`; what a wait gives, in order.
+    fn turn(&mut self, turn: Turn, now: u64, edge: bool) -> Vec<(u32, u64)> {
+        let (file, ways, at) = match turn {
+            Turn::Receive => (0, 0..1, now - 2_500),
+            Turn::Room => (0, 1..2, now),
+            Turn::ShutRead | Turn::ShutWrite => (0, 0..2, now),
+            Turn::Event => (1, 0..1, now),
+            Turn::Wait => return self.wait(now, edge),
+        };
+        for way in ways {
+            self.woke[file][way].get_or_insert(at);
+        }
+        self.seen.push(turn);
+        Vec::new()
+    }
+    fn wait(&mut self, now: u64, edge: bool) -> Vec<(u32, u64)> {
+        let seen = |turn| self.seen.contains(&turn);
+        let bit = |on: bool, bit: u32| if on { bit } else { 0 };
+        let input = seen(Turn::Receive) || seen(Turn::ShutRead);
+        let ends = seen(Turn::ShutRead) && seen(Turn::ShutWrite);
+        let shows = [
+            4 | bit(input, 1) | bit(ends, 0x10),
+            bit(seen(Turn::Event), 1),
+        ];
+        let mut list: Vec<_> = (0..2)
+            .filter_map(|file| {
+                let first = self.woke[file].iter().flatten().min().copied();
+                Some((self.listed[file].or(first)?, file))
+            })
+            .collect();
+        list.sort_unstable();
+        let mut given = Vec::new();
+        for (_, file) in list {
+            (self.woke[file], self.listed[file]) = ([None; 2], None);
+            if shows[file] != 0 {
+                if !edge {
+                    self.listed[file] = Some(now + given.len() as u64);
+                }
+                given.push((shows[file], file as u64 + 1));
+            }
+        }
+        given
+    }
+}
+/// Every order of the turns, with a wait at each place among them and two at
+/// the end, gives what one rule says ([`Rule`]): each wake-up is reported by
+/// one wait, edge-triggered, and the files come in the rule's order. With a
+/// second machine, bytes that come on a thread that runs no guest call are
+/// not placed, so there only what each wait gives is compared.
+#[test]
+fn an_epoll_lists_a_host_connection_by_one_rule() {
+    let mut orders = vec![vec![]];
+    for turn in [
+        Turn::Receive,
+        Turn::Room,
+        Turn::ShutRead,
+        Turn::ShutWrite,
+        Turn::Event,
+    ] {
+        orders = orders
+            .iter()
+            .flat_map(|order: &Vec<Turn>| {
+                (0..=order.len()).map(move |at| {
+                    let mut order = order.clone();
+                    order.insert(at, turn);
+                    order
+                })
+            })
+            .collect();
+    }
+    assert_eq!(orders.len(), 120);
+    for (order, at) in orders
+        .iter()
+        .flat_map(|o| (0..=o.len()).map(move |at| (o, at)))
+    {
+        let mut turns = order.clone();
+        turns.insert(at, Turn::Wait);
+        turns.extend([Turn::Wait; 2]);
+        for (edge, machines) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+            one_rule_holds(&turns, edge, machines);
+        }
+    }
+}
+fn one_rule_holds(turns: &[Turn], edge: bool, machines: usize) {
+    const START: u64 = 1_000_000_000;
+    let mode = if edge { 1 << 31 } else { 0 };
+    let mut f = network_fixture(&["192.0.2.1:80"]);
+    let _other = (machines > 1).then(Fixture::new);
+    f.host.open_at_once.store(true, Ordering::SeqCst);
+    f.host.now.store(START, Ordering::SeqCst);
+    let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    let (a, e) = (f.event(0), f.epoll());
+    inet_address(&f, DATA + 0x100, [192, 0, 2, 1], 80);
+    assert_eq!(f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(1, [fd, DATA + 0x1000, 100, 0, 0, 0]), 100);
+    assert_eq!(f.add(e, fd, 1 | 4 | mode, 1), 0);
+    assert_eq!(f.add(e, a, 1 | mode, 2), 0);
+    assert_eq!(f.poll(e, 0), 1);
+    let stream = f.host.streams.lock().unwrap()[0].clone();
+    let mut rule = Rule::default();
+    rule.listed[0] = (!edge).then_some(START);
+    for (n, &turn) in turns.iter().enumerate() {
+        let now = START + (n as u64 + 2) * 1_000;
+        f.host.now.store(now, Ordering::SeqCst);
+        let mut given = Vec::new();
+        match turn {
+            Turn::Receive => {
+                let receive = || stream.receive_arrived(b"x", 2_500, now - 2_500);
+                let taken = if machines > 1 {
+                    std::thread::scope(|s| s.spawn(receive).join().unwrap())
+                } else {
+                    receive()
+                };
+                assert_eq!(taken, 1);
+            }
+            Turn::Room => assert_eq!(stream.take(100).len(), 100),
+            Turn::ShutRead => assert_eq!(f.ret(48, [fd, 0, 0, 0, 0, 0]), 0),
+            Turn::ShutWrite => assert_eq!(f.ret(48, [fd, 1, 0, 0, 0, 0]), 0),
+            Turn::Event => assert_eq!(f.put(a, 1), 8),
+            Turn::Wait => {
+                for at in 0..f.poll(e, 0) {
+                    let at = DATA + 64 + 12 * at;
+                    let data = f.mem.read_u64(GuestAddr(at + 4)).unwrap();
+                    given.push((read_u32(&f, at), data));
+                }
+            }
+        }
+        let mut expected = rule.turn(turn, now, edge);
+        if machines > 1 {
+            given.sort_unstable();
+            expected.sort_unstable();
+        }
+        assert_eq!(given, expected, "{turns:?} at {n}, edge {edge}, {machines}");
+    }
+}
+
 /// Bytes the emulator takes in late do not move a socket that a shutdown for
 /// writing has given its place meanwhile, as it wakes the waiters too
 /// (`docs/guide/limitations.md`).

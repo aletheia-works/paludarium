@@ -2732,7 +2732,8 @@ still follow 7.0 and are moving to master
   them, not when the host's network stack received the packets. So two
   such connections, or one and another file, can be listed in an order
   other than the one their packets came in. With more than one machine in
-  a process, the bytes are not placed in time. The receive stamp of such
+  a process, the bytes are not placed in time, and can put the connection
+  before files that woke earlier. The receive stamp of such
   bytes (`SO_TIMESTAMP` and its kin) is the time the last segment the
   emulator read came to a Linux host's network stack, and elsewhere the
   time the last bytes the emulator's side had got came to it, even when

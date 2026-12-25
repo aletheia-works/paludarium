@@ -325,6 +325,21 @@ impl List {
                 .or_else(|| (!self.threads.is_empty()).then_some(0)),
         }
     }
+    /// The thread `complete_signal` chooses for a signal of the process's, by
+    /// its bit, sent through the one at `sent`: that one if it wants it, or
+    /// the next that does.
+    fn choose(&self, bit: u64, sent: Option<usize>) -> Option<usize> {
+        let wants = |at: &usize| self.threads[*at].1.wants(bit);
+        if let Some(at) = sent.filter(wants) {
+            return Some(at);
+        }
+        let count = self.threads.len();
+        if count == 1 && sent.is_some() {
+            return None;
+        }
+        let first = self.position(self.current).unwrap_or(0);
+        (0..count).map(|i| (first + i) % count).find(wants)
+    }
 }
 impl Targets {
     fn list(&self) -> MutexGuard<'_, List> {
@@ -422,15 +437,19 @@ impl Targets {
                 || number != 9 && tif.traced.load(Ordering::SeqCst)
         })
     }
-    /// Whether thread `tid`, or with none any, wants signal `number`, and does
-    /// not only wait for it, blocked else (`real_blocked`).
-    pub(crate) fn wanted(&self, number: i32, tid: Option<u32>) -> bool {
+    /// Whether the thread that `complete_signal` chooses for signal `number`
+    /// leaves it open, not one that only waits for it (`real_blocked`): sent
+    /// to `sent` for the process, or for that thread `alone`.
+    pub(crate) fn open(&self, number: i32, sent: Sent, alone: bool) -> bool {
         let bit = signals::bit(number);
         let list = self.list();
-        let mut threads = list.threads.iter();
-        threads.any(|&(id, ref tif)| {
-            tid.is_none_or(|tid| tid == id) && tif.blocked() & bit == 0 && tif.wants(bit)
-        })
+        let sent = list.sent(sent);
+        let at = if alone {
+            sent.filter(|&at| list.threads[at].1.wants(bit))
+        } else {
+            list.choose(bit, sent)
+        };
+        at.is_some_and(|at| list.threads[at].1.blocked() & bit == 0)
     }
     /// `complete_signal` of signal `number`, queued for the process.
     pub(crate) fn complete(&self, number: i32, sent: Sent) {
@@ -442,23 +461,11 @@ impl Targets {
         }
         let bit = signals::bit(number);
         let sent = list.sent(sent);
-        if let Some(at) = sent
-            && list.threads[at].1.wants(bit)
-        {
+        if let Some(at) = list.choose(bit, sent) {
             list.threads[at].1.wake_up();
-            return;
-        }
-        let first = list.position(list.current).unwrap_or(0);
-        let count = list.threads.len();
-        if count == 1 && sent.is_some() {
-            return;
-        }
-        let found = (0..count)
-            .map(|i| (first + i) % count)
-            .find(|&at| list.threads[at].1.wants(bit));
-        if let Some(at) = found {
-            list.threads[at].1.wake_up();
-            list.current = list.threads[at].0;
+            if Some(at) != sent {
+                list.current = list.threads[at].0;
+            }
         }
     }
     /// `retarget_shared_pending`: the signals `set`, pending for the process,

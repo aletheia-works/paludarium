@@ -3515,7 +3515,10 @@ impl Processes {
         // Whether it ends the whole process from the moment it is sent, as
         // Linux's complete_signal marks it, depends on the process as it
         // takes it.
-        let fatal = entry.status.is_none() && entry.group.fatal_at_send(number, thread);
+        let fatal = entry.status.is_none() && {
+            let sent = Sent::Thread(receiver);
+            entry.group.fatal_at_send(number, sent, thread.is_some())
+        };
         send(&entry.group)?;
         if fatal {
             entry.group.set_killed(number);

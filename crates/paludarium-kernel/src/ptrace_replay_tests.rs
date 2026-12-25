@@ -3266,6 +3266,78 @@ fn a_stop_ended_by_sigkill_is_not_reported() {
     assert_eq!(seen.recv_timeout(PATIENCE), Ok(killed));
 }
 
+/// A thread that ends with its process, by a signal or as another exits,
+/// stops for its exit with the process's code, and SIGKILL does not end that
+/// stop: its tracer does.
+#[test]
+fn a_thread_that_ends_with_its_process_stops_for_its_exit() {
+    let (tgkill, wall) = (234, 0x4000_0000);
+    let at = DATA + 0x500;
+    for (status, code) in [
+        (ExitStatus::Signaled(SIGKILL as i32), SIGKILL),
+        (ExitStatus::Signaled(15), 15),
+        // A signal that writes a core, for the thread that does not.
+        (ExitStatus::Signaled(SIGQUIT as i32), SIGQUIT),
+        (ExitStatus::Exited(5), 5 << 8),
+    ] {
+        let (mut k, mut t, m) = setup();
+        let (mut leader, mut lt, lm) = fork(&mut k, &mut t, &m);
+        // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+        syscall(&mut leader, &mut lt, &lm, CLONE, [0x10f00, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = leader.take_child().unwrap();
+        let (pid, tid) = (u64::from(lt.tid), u64::from(ot.tid));
+        let mut call = |number, args| syscall(&mut k, &mut t, &m, number, args);
+        assert_eq!(call(PTRACE, [SEIZE, tid, 0, O_TRACEEXIT, 0, 0]), 0);
+        leader.group.stop(status);
+        let (told, ended) = std::sync::mpsc::channel();
+        let memory = lm.clone();
+        std::thread::spawn(move || {
+            let next = other.checkpoint(&mut ot, &memory);
+            other.finish_thread(&mut ot, &memory);
+            told.send(next)
+        });
+        assert_eq!(call(WAIT4, [tid, at, wall, 0, 0, 0]), tid, "{status:?}");
+        let word = m.read_u64(GuestAddr(at)).unwrap() as u32;
+        assert_eq!(word, 0x6057f, "{status:?}");
+        assert_eq!(call(PTRACE, [GETEVENTMSG, tid, 0, at, 0, 0]), 0);
+        assert_eq!(m.read_u64(GuestAddr(at)).unwrap(), code, "{status:?}");
+        assert_eq!(call(tgkill, [pid, tid, SIGKILL, 0, 0, 0]), 0);
+        let waits = std::time::Duration::from_millis(50);
+        assert!(ended.recv_timeout(waits).is_err(), "{status:?}");
+        assert_eq!(call(PTRACE, [CONT, tid, 0, 0, 0, 0]), 0);
+        assert_eq!(ended.recv_timeout(PATIENCE), Ok(Next::Exit(status)));
+    }
+}
+
+/// SIGKILL to its process does end the stop of a thread that exits alone, and
+/// a wait does not see that stop after it.
+#[test]
+fn sigkill_ends_the_exit_stop_of_a_thread_that_exits_alone() {
+    let (tgkill, waitid, wall) = (234, 247, 0x4000_0000);
+    let (mut k, mut t, m) = setup();
+    let (mut leader, mut lt, lm) = fork(&mut k, &mut t, &m);
+    // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+    syscall(&mut leader, &mut lt, &lm, CLONE, [0x10f00, 0, 0, 0, 0, 0]);
+    let (mut other, mut ot) = leader.take_child().unwrap();
+    let (pid, tid) = (u64::from(lt.tid), u64::from(ot.tid));
+    let mut call = |number, args| syscall(&mut k, &mut t, &m, number, args);
+    assert_eq!(call(PTRACE, [SEIZE, tid, 0, O_TRACEEXIT, 0, 0]), 0);
+    let (told, ended) = std::sync::mpsc::channel();
+    let memory = lm.clone();
+    std::thread::spawn(move || {
+        ot.state.exit_status = Some(ExitStatus::Exited(0));
+        told.send(other.finish_thread(&mut ot, &memory))
+    });
+    // P_PID, with __WALL, WNOWAIT and WSTOPPED: it stays unseen.
+    let looks = [1, tid, 0, wall | 0x100_0002, 0, 0];
+    assert_eq!(call(waitid, looks), 0);
+    assert_eq!(call(tgkill, [pid, pid, SIGKILL, 0, 0, 0]), 0);
+    assert_eq!(ended.recv_timeout(PATIENCE), Ok(false));
+    assert_eq!(call(WAIT4, [tid, DATA + 0x500, wall, 0, 0, 0]), tid);
+    let word = m.read_u64(GuestAddr(DATA + 0x500)).unwrap() as u32;
+    assert_eq!(word, SIGKILL as u32);
+}
+
 /// Who a signal is from that a tracer gives in place of another: the tracer
 /// while it traces the task, and once it has let go of it, as with
 /// `PTRACE_DETACH`, the parent, the thread of it that made the task. Its user

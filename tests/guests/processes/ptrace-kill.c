@@ -143,7 +143,14 @@ static int stays(int threads, int pending, int whom, int when, int *more, int *o
         if (kind == LISTEN) ptrace(PTRACE_LISTEN, tid, 0, 0);
     }
     if (pending) syscall(SYS_tkill, tid, SIGUSR1);
-    if (when == AFTER) ptrace(PTRACE_CONT, tid, 0, 0);
+    if (when == AFTER) {
+        if (kind == LISTEN) {
+            /* It listens: PTRACE_CONT is for a stop alone. */
+            ptrace(PTRACE_INTERRUPT, tid, 0, 0);
+            waitpid(tid, &status, __WALL);
+        }
+        if (ptrace(PTRACE_CONT, tid, 0, 0)) _exit(9);
+    }
     if (whom == PROCESS) kill(pid, SIGKILL);
     else syscall(SYS_tgkill, pid, whom == THREAD ? tid : pid, SIGKILL);
     /* An exit stop may be to stay. */
@@ -155,7 +162,14 @@ static int stays(int threads, int pending, int whom, int when, int *more, int *o
         if (got <= 0 && tid != pid) got = waitpid(pid, &status, __WALL | WNOHANG);
         if (got < 0) return 0;
         if (!got) {
-            if (now() > end) return 1;
+            if (now() > end) {
+                /* Not left behind for the next rows. */
+                kill(pid, SIGKILL);
+                ptrace(PTRACE_CONT, tid, 0, 0);
+                if (tid != pid) waitpid(tid, &status, __WALL);
+                waitpid(pid, &status, __WALL);
+                return 1;
+            }
             usleep(50);
         } else if (WIFSTOPPED(status)) {
             ++*more;
@@ -312,6 +326,11 @@ int main(int count, char **args) {
                            which then does nothing, or not. */
                         if (when == AFTER && kind == LAST && threads == 2 && whom == THREAD) {
                             printf(" after not asked");
+                            continue;
+                        }
+                        /* Until it listens it is in the group stop above. */
+                        if (when < WITHIN && kind == LISTEN) {
+                            printf(" %s not asked", whens[when]);
                             continue;
                         }
                         int stay = 0, more = 0, odd = 0;

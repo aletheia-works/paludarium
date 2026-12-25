@@ -1727,22 +1727,53 @@ fn sigkill_ends_the_process_whichever_thread_it_is_sent_to() {
         assert_eq!(group.status(), expected, "{exits} {left} {before:?}");
     }
 }
-/// A fatal signal a thread waits for, as `rt_sigtimedwait` does with one it
-/// blocks, does not end its process as it is sent.
+/// A fatal signal ends its process as it is sent when the thread chosen for
+/// it leaves it open: not one that waits for it, blocked, as `rt_sigtimedwait`
+/// does, though another leaves it open, nor one that blocks it.
 #[test]
-fn a_signal_waited_for_is_not_fatal_as_it_is_sent() {
-    let (group, mut threads) = sleepers(&[1]);
-    let (inbox, state) = &mut threads[0];
-    state.signal_mask = signals::bit(15);
-    group.settle_mask(state);
-    inbox.tif().wait_for(signals::bit(15));
-    assert!(!group.fatal_at_send(15, None));
-    inbox.tif().wait_for(0);
-    state.signal_mask = 0;
-    group.settle_mask(state);
-    // It looks for what it blocks no more before it sleeps again.
-    group.drain_process(state);
-    assert!(group.fatal_at_send(15, None));
+fn a_signal_is_fatal_as_the_thread_chosen_for_it_takes_it() {
+    #[derive(Clone, Copy, Debug)]
+    enum Does {
+        Leaves,
+        Blocks,
+        Waits,
+    }
+    use Does::{Blocks, Leaves, Waits};
+    // What the leader and the other thread do, and whether it is fatal for
+    // the process, for the leader alone and for the other alone.
+    for (does, expected) in [
+        ([Leaves, Leaves], [true, true, true]),
+        ([Leaves, Blocks], [true, true, false]),
+        ([Leaves, Waits], [true, true, false]),
+        ([Blocks, Leaves], [true, false, true]),
+        ([Blocks, Blocks], [false, false, false]),
+        ([Blocks, Waits], [false, false, false]),
+        ([Waits, Leaves], [false, false, true]),
+        ([Waits, Blocks], [false, false, false]),
+        ([Waits, Waits], [false, false, false]),
+    ] {
+        let (group, mut threads) = sleepers(&[1, 2]);
+        for ((inbox, state), does) in threads.iter_mut().zip(does) {
+            if !matches!(does, Leaves) {
+                state.signal_mask = signals::bit(15);
+                group.settle_mask(state);
+            }
+            if matches!(does, Waits) {
+                inbox.tif().wait_for(signals::bit(15));
+            }
+        }
+        let fatal =
+            |sent, alone| group.fatal_at_send(15, crate::targets::Sent::Thread(sent), alone);
+        assert_eq!(
+            [fatal(1, false), fatal(1, true), fatal(2, true)],
+            expected,
+            "{does:?}"
+        );
+        // One sent from inside the process does the same.
+        group.send(2, 15, 7, 0).unwrap();
+        let ended = expected[2].then_some(ExitStatus::Signaled(15));
+        assert_eq!(group.status(), ended, "{does:?}");
+    }
 }
 #[test]
 fn a_signal_wakes_the_thread_complete_signal_chooses() {

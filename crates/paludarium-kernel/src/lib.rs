@@ -1905,15 +1905,12 @@ impl Kernel {
 
     /// How the thread ends with its process, which `get_signal` asks before
     /// each signal it takes (`SIGNAL_GROUP_EXIT`): another thread may have
-    /// begun the end, or taken the signal that killed the process, while this
-    /// one was in a tracer's stop with a signal of its own.
+    /// begun the end, or a fatal signal been sent, while this one was in a
+    /// tracer's stop with a signal of its own.
     fn group_exit(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Option<Next> {
-        if let Some(status) = self.group.status() {
-            self.fixup_robust_unlock(thread, mem);
-            return Some(Next::Exit(status));
-        }
-        let signal = self.group.killer()?;
-        Some(self.terminate(thread, signal))
+        let status = self.group.status()?;
+        self.fixup_robust_unlock(thread, mem);
+        Some(Next::Exit(status))
     }
 
     fn terminate(&mut self, thread: &mut Thread, signal: i32) -> Next {

@@ -81,6 +81,8 @@ const PTRACE_EVENT_CLONE: i32 = 3;
 const PTRACE_EVENT_EXEC: i32 = 4;
 const PTRACE_EVENT_VFORK_DONE: i32 = 5;
 const PTRACE_EVENT_EXIT: i32 = 6;
+/// The code of a thread's stop for its exit.
+const EXIT_STOP: i32 = SIGTRAP | PTRACE_EVENT_EXIT << 8;
 /// `PTRACE_EVENT_SECCOMP`, whose stops come with `SECCOMP_RET_TRACE`.
 const PTRACE_EVENT_SECCOMP: i32 = 7;
 /// The message of a syscall-entry and a syscall-exit stop.
@@ -395,6 +397,8 @@ impl Local {
 /// A task in a ptrace stop (`TASK_TRACED`).
 #[derive(Clone, Debug)]
 struct Stop {
+    /// Only its tracer ends it: the thread exits with its process.
+    stays: bool,
     cpu: CpuState,
     orig_rax: u64,
     /// `last_siginfo`, the first 48 bytes; none for a group stop of a task
@@ -521,6 +525,7 @@ impl Traces {
     ) -> (bool, Option<i32>) {
         if let Some(tracee) = self.lock().get_mut(&tid) {
             tracee.stop = Some(Stop {
+                stays: false,
                 code,
                 ..tests::stopped()
             });
@@ -810,13 +815,16 @@ impl crate::Processes {
                     if !wait.exits {
                         continue;
                     }
-                    // Once the group exits, from the SIGKILL on that it is
-                    // sent, Linux's wait_task_zombie reports the group's exit
-                    // code for each of its threads.
-                    let killed = || group.killer().map(ExitStatus::Signaled);
-                    let status = group.status().or_else(killed).unwrap_or(status);
-                    let event = match status {
-                        ExitStatus::Signaled(signal) if dumped => ChildEvent::Dumped(signal),
+                    // Once the group exits, from the fatal signal on that it
+                    // is sent, Linux's wait_task_zombie reports the group's
+                    // exit code for each of its threads.
+                    let event = match group.status().unwrap_or(status) {
+                        // Each has the group's exit code, with its 0x80.
+                        ExitStatus::Signaled(signal)
+                            if dumped || group.status().is_some() && group.dumping_core() =>
+                        {
+                            ChildEvent::Dumped(signal)
+                        }
                         status => ChildEvent::Exited(status),
                     };
                     found = Some((
@@ -832,8 +840,8 @@ impl crate::Processes {
                 if let Some(stop) = tracee.stop.as_mut()
                     && stop.code != 0
                     && !stop.listening
-                    && !group.killed()
-                    && (stop.code == SIGTRAP | PTRACE_EVENT_EXIT << 8 || group.status().is_none())
+                    && (stop.stays
+                        || !group.killed() && (stop.code == EXIT_STOP || group.status().is_none()))
                 {
                     let code = stop.code;
                     if !wait.keep {
@@ -1036,7 +1044,15 @@ impl Kernel {
             restart_code(restart.number, restart.seccomp)
         }
         .filter(|_| thread.cpu.gpr[reg::RAX] == Errno(4).to_syscall_return());
-        if self.fatal_pending(thread) {
+        // A thread that exits with its process has taken what ends it, and
+        // stays; one that exits alone does not, once its process ends.
+        let own = thread.state.exit_status;
+        let stays = code == EXIT_STOP
+            && self
+                .group
+                .status()
+                .is_some_and(|status| own.is_none_or(|own| own == status));
+        if self.fatal_pending(thread) && !stays {
             return Resumed::Not;
         }
         let tracer = {
@@ -1052,6 +1068,7 @@ impl Kernel {
             restart.traced = true;
             let (queued, shared) = self.pending_siginfos(thread);
             tracee.stop = Some(Stop {
+                stays,
                 cpu,
                 orig_rax: thread.state.ptrace.orig_rax,
                 siginfo,
@@ -1130,7 +1147,7 @@ impl Kernel {
                     }
                 }
             }
-            if self.fatal_pending(thread) {
+            if self.fatal_pending(thread) && !stays {
                 if let Some(tracee) = traces.lock().get_mut(&thread.tid) {
                     tracee.set_trapped(false);
                     tracee.stop = None;
@@ -1229,9 +1246,8 @@ impl Kernel {
     }
 
     /// Whether a fatal signal waits for the thread, which ends any ptrace
-    /// stop: SIGKILL, or the end of its process that another thread began
-    /// (Linux sends those threads SIGKILL; the thread that ends it still
-    /// stops for `PTRACE_EVENT_EXIT`).
+    /// stop but one for its exit with its process: SIGKILL, or the end of its process that
+    /// another thread began (Linux sends those threads SIGKILL).
     fn fatal_pending(&self, thread: &mut Thread) -> bool {
         // A stopped thread takes none of the process's signals.
         self.group.pass_process(&mut thread.state);
@@ -1854,14 +1870,18 @@ impl Kernel {
         if !self.processes.traces.any() {
             return;
         }
-        // `do_exit` reports `PTRACE_EVENT_EXIT` with its code first: not a
-        // thread killed, or one the end of its process began elsewhere. A
-        // fatal signal's code has 0x80 when it dumps a core, which Linux has
-        // written by then (`coredump_finish`).
+        // `do_exit` reports `PTRACE_EVENT_EXIT` with its code first, also
+        // for a thread that ends with its process. The code has 0x80 for the
+        // thread whose fatal signal dumps a core, which Linux has written by
+        // then (`coredump_finish`).
         if self.group.traced() && self.traced(thread.tid) {
             let code = match status {
                 ExitStatus::Exited(code) => ((code & 0xff) << 8) as u64,
-                ExitStatus::Signaled(signal) if self.group.dumping_core() => signal as u64 | 0x80,
+                ExitStatus::Signaled(signal)
+                    if thread.state.exit_status.is_some() && self.group.dumping_core() =>
+                {
+                    signal as u64 | 0x80
+                }
                 ExitStatus::Signaled(signal) => signal as u64,
                 _ => 0,
             };
@@ -2708,6 +2728,7 @@ mod tests {
 
     pub(super) fn stopped() -> Stop {
         Stop {
+            stays: false,
             cpu: CpuState::default(),
             orig_rax: u64::MAX,
             siginfo: None,

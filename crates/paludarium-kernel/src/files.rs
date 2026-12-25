@@ -13158,7 +13158,7 @@ pub(crate) fn open_with(
         (dir, raw, p)
     } else {
         // Its end, a place too, leads to the generated file as above.
-        let (p, view) = resolve_scoped(c, dir, &raw, flags, resolve)?;
+        let (p, view, named) = resolve_scoped(c, dir, &raw, flags, resolve)?;
         // One in a mounted proc file system is its own path there already.
         let p = if let Some(view) = view {
             shown = view.ended_at(c.files, &p);
@@ -13178,11 +13178,16 @@ pub(crate) fn open_with(
             end.push(b'/');
         }
         // The walk has searched every directory on its way, so the checks of
-        // the open go on from the one its end is in.
-        searched = crate::permissions::trimmed(&end)
-            .iter()
-            .rposition(|&b| b == b'/')
-            .map(|slash| slash.max(1));
+        // the open go on from the one its end is in; from the end itself where
+        // the walk did not come to it by its name, which searches none above it.
+        let name = crate::permissions::trimmed(&end);
+        searched = if named {
+            name.iter()
+                .rposition(|&b| b == b'/')
+                .map(|slash| slash.max(1))
+        } else {
+            Some(name.len().max(1))
+        };
         ((-100i32) as u64, end, p)
     };
     // Linux takes the descriptor before it opens, so with none free
@@ -13849,7 +13854,9 @@ fn mount_of(c: &Context<'_>, path: &[u8]) -> u64 {
 ///
 /// The last name is followed as `open` follows it (not with `O_NOFOLLOW`
 /// or `O_CREAT | O_EXCL`); a magic link there is left for the open to take
-/// ([`reopen`]). It comes with the mounted proc file system the path is in.
+/// ([`reopen`]). It comes with the mounted proc file system the path is in, and
+/// whether the walk came to it by its name, not by `.`, `..` or as the directory
+/// it starts in.
 ///
 /// From a directory of a mounted proc file system it goes by the files' own
 /// paths while it stays on the mount which that directory is on. Where it leaves
@@ -13862,7 +13869,7 @@ fn resolve_scoped(
     raw: &[u8],
     flags: u32,
     resolve: u64,
-) -> Result<(Vec<u8>, ProcView), Errno> {
+) -> Result<(Vec<u8>, ProcView, bool), Errno> {
     const O_NOFOLLOW: u32 = 0o400000;
     let join = |parts: &[Vec<u8>]| -> Vec<u8> {
         if parts.is_empty() {
@@ -13950,10 +13957,12 @@ fn resolve_scoped(
     let elsewhere = c.files.namespaced().shows_generated();
     // What the file system gave for the last name, for the next one's search.
     let mut found = None;
+    let mut named = false;
     while let Some(part) = pending.pop() {
         if part.is_empty() {
             continue;
         }
+        named = !matches!(&part[..], b"." | b"..");
         let here = join(&parts);
         // Before the name is looked up in it, `.` and `..` too.
         let mut known = found.take();
@@ -14103,6 +14112,7 @@ fn resolve_scoped(
                 break;
             }
             parts = split(&target.ok_or(Errno::ENOTDIR)?);
+            named = false;
             view = landed;
             InProc::see(&view);
             continue;
@@ -14135,6 +14145,7 @@ fn resolve_scoped(
             c.files.fs().follow_link(&candidate)?
         };
         parts.pop();
+        named = false;
         if target.first() == Some(&b'/') {
             if resolve & RESOLVE_BENEATH != 0 {
                 return Err(EXDEV);
@@ -14161,7 +14172,7 @@ fn resolve_scoped(
     if crate::permissions::slash_after_name(raw) {
         p.push(b'/');
     }
-    Ok((p, view))
+    Ok((p, view, named))
 }
 /// Whether the link the kernel makes at `path`, which a walk in `view` came to,
 /// is on a mount that lets none follow it (`nosymfollow`).

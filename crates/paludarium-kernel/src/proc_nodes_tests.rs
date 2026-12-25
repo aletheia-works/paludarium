@@ -1649,6 +1649,85 @@ fn inode_of(e: &mut Env, fd: i64) -> u64 {
     e.m.read(GuestAddr(OUT + 8), &mut inode).unwrap();
     u64::from_le_bytes(inode)
 }
+/// An open with `RESOLVE_*` flags that ends at the directory it starts in, or that
+/// `.` or `..` leads to, asks nothing of the directories above that, which the walk
+/// looks nothing up in.
+#[test]
+fn a_restricted_open_searches_nothing_above_a_directory_no_name_led_to() {
+    const O_PATH: u64 = 0o10_000_000;
+    const O_DIRECTORY: u64 = 0o200_000;
+    const SYMLINK: u64 = 88;
+    const NO_MAGICLINKS: u64 = 2;
+    const BENEATH: u64 = 8;
+    const IN_ROOT: u64 = 16;
+    let mut e = Env::new();
+    for (path, mode) in [
+        ("/tmp/shut", 0o755),
+        ("/tmp/shut/in", 0o755),
+        ("/tmp/shut/in/a", 0o755),
+    ] {
+        assert_eq!(e.on(MKDIR, path, [mode, 0]), 0);
+    }
+    let (to, link) = (e.put(4, "."), e.put(5, "/tmp/shut/in/l"));
+    assert_eq!(e.call(SYMLINK, [to, link, 0, 0, 0]), 0);
+    let start = e.on(OPEN, "/tmp/shut/in", [O_PATH, 0]);
+    let below = e.on(OPEN, "/tmp/shut/in/a", [O_PATH, 0]);
+    let (in_it, in_a) = (inode_of(&mut e, start), inode_of(&mut e, below));
+    assert_eq!(e.on(CHMOD, "/tmp/shut", [0o700, 0]), 0);
+    become_user(&mut e, 1000);
+    let both = [BENEATH, IN_ROOT, NO_MAGICLINKS];
+    let rows: [(i64, &str, &[u64], u64); 13] = [
+        (start, ".", &both, in_it),
+        (start, "./", &both, in_it),
+        (start, "a/..", &both, in_it),
+        (start, "a/../", &both, in_it),
+        (start, "l", &both, in_it),
+        (start, "l/", &both, in_it),
+        (start, "..", &[IN_ROOT], in_it),
+        (start, "../..", &[IN_ROOT], in_it),
+        (start, "/", &[IN_ROOT], in_it),
+        (start, "/..", &[IN_ROOT], in_it),
+        (start, "a", &both, in_a),
+        (start, "a/.", &both, in_a),
+        (below, "..", &[NO_MAGICLINKS], in_it),
+    ];
+    for (dir, name, resolves, wanted) in rows {
+        for &resolve in resolves {
+            for flags in [O_PATH, 0, O_DIRECTORY] {
+                let fd = restricted(&mut e, dir, name, flags, resolve);
+                assert!(fd >= 0, "{name} {flags:o} {resolve}: {fd}");
+                assert_eq!(inode_of(&mut e, fd), wanted, "{name} {flags:o} {resolve}");
+                assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+            }
+        }
+    }
+    // What it looks a name up in is searched still, `.` too.
+    e.t.state.credentials = crate::credentials::Credentials::default();
+    assert_eq!(e.on(CHMOD, "/tmp/shut/in", [0o744, 0]), 0);
+    become_user(&mut e, 1000);
+    for name in [".", "..", "a", "a/.."] {
+        assert_eq!(
+            restricted(&mut e, start, name, O_PATH, IN_ROOT),
+            -13,
+            "{name}"
+        );
+    }
+    assert!(restricted(&mut e, start, "/", 0, IN_ROOT) >= 0);
+    // `O_CREAT` of a directory is told before that it may not be read.
+    e.t.state.credentials = crate::credentials::Credentials::default();
+    assert_eq!(e.on(CHMOD, "/tmp/shut/in", [0o711, 0]), 0);
+    become_user(&mut e, 1000);
+    for (flags, wanted) in [(0o100, -21), (0, -13), (0o300, -17)] {
+        for name in [".", "..", "a/.."] {
+            assert_eq!(
+                restricted(&mut e, start, name, flags, IN_ROOT),
+                wanted,
+                "{name} {flags:o}"
+            );
+        }
+        assert_eq!(e.on(OPEN, "/tmp/shut/in/../in", [flags, 0]), -13);
+    }
+}
 /// A walk with `RESOLVE_*` flags asks the mount that a link is on whether it may
 /// be followed, not the one that covers it.
 #[test]

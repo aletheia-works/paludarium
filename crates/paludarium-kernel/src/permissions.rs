@@ -862,9 +862,9 @@ pub(crate) fn open(
             }
             match file.mode & TYPE {
                 // A symbolic link not followed is ELOOP, and a directory
-                // opened to write EISDIR, which open finds.
+                // opened to write or with O_CREAT EISDIR, which open finds.
                 SYMLINK => Ok(None),
-                DIRECTORY if mask & MAY_WRITE != 0 => Ok(None),
+                DIRECTORY if mask & MAY_WRITE != 0 || flags & O_CREAT != 0 => Ok(None),
                 _ => {
                     permission(creds, &file, mask)?;
                     attributes::may_open(creds, &file, flags).map(|()| None)

@@ -44244,6 +44244,82 @@ static void procm_gone(void) {
     rmdir(n);
     printf("gone: ended=%d left=%d\n", all, procm_result(rmdir(base)));
 }
+/* What `nobody` opens with `openat2` from a directory below one it may not
+   search: `s`, of each mode, or `s/a`, by a descriptor (`fd`) or as the working
+   directory (`cwd`). A walk searches the directories it looks a name up in, `.`
+   and `..` too, and none above the one it ends in. For each set of flags the
+   error, or `0` and which directory it is, without `RESOLVE_*` flags and with
+   each; not `r`, a link to `/`, with `RESOLVE_NO_XDEV`, as `/tmp` may be a mount
+   of its own. */
+static void openat2_below_closed(void) {
+    static const char *names[] = {".", "..", "a", "a/.", "a/..", "/", "/.", "/..", "/a/..", "./", "../", "a/../", "../..", "../s", "../a", "l", "l/", "l/.", "r", "u", "u/", "f/..", "none/..", "none"};
+    static const int modes[] = {0755, 0700, 0711, 0744, 0777};
+    static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
+    static const unsigned long long opens[] = {O_PATH, O_RDONLY, O_RDONLY | O_DIRECTORY, O_WRONLY, O_RDONLY | O_CREAT, O_RDWR | O_TMPFILE};
+    static const char *const how_shown[] = {"path", "read", "dir", "write", "creat", "tmpfile"};
+    char base[] = "/tmp/below-XXXXXX", s[40], p[48];
+    if (!mkdtemp(base)) return;
+    snprintf(s, sizeof s, "%s/s", base);
+    mkdir(s, 0755);
+    snprintf(p, sizeof p, "%s/a", s);
+    mkdir(p, 0755);
+    chmod(p, 0755);
+    static const char *const links[][2] = {{".", "l"}, {"/", "r"}, {"..", "u"}};
+    for (int i = 0; i < 3; i++) {
+        snprintf(p, sizeof p, "%s/%s", s, links[i][1]);
+        symlink(links[i][0], p);
+    }
+    snprintf(p, sizeof p, "%s/f", s);
+    close(open(p, O_WRONLY | O_CREAT, 0644));
+    chmod(p, 0644);
+    struct stat known[5] = {0};
+    stat("/", &known[0]);
+    stat(base, &known[1]);
+    stat(s, &known[2]);
+    snprintf(p, sizeof p, "%s/a", s);
+    stat(p, &known[3]);
+    stat("/tmp", &known[4]);
+    int all = 0;
+    for (int k = 0; k < 5 * 2 * 2; k++) {
+        const char *start = k & 1 ? p : s;
+        int cwd = k >> 1 & 1;
+        chmod(s, modes[k >> 2]);
+        fflush(stdout);
+        pid_t child = fork();
+        if (!child) {
+            int fd = cwd ? AT_FDCWD : open(start, O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if (chdir(cwd ? start : "/") || setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(1);
+            for (int n = 0; n < 24; n++) {
+                for (int o = 0; o < 6; o++) {
+                    printf("below %o %s %s %s %s:", modes[k >> 2], k & 1 ? "s/a" : "s", cwd ? "cwd" : "fd", names[n], how_shown[o]);
+                    for (int i = 0; i < 6; i++) {
+                        if (i == 1 && names[n][0] == 'r') continue;
+                        unsigned long long how[3] = {opens[o] | O_CLOEXEC, opens[o] & (O_CREAT | O_TMPFILE & ~O_DIRECTORY) ? 0600 : 0, resolve[i]};
+                        long found = syscall(437, fd, names[n], how, sizeof how);
+                        printf(" %d", procm_result(found < 0));
+                        if (found >= 0) printf("%c", o == 5 ? 't' : procm_which(found, "/bsaT", known));
+                        if (found >= 0) close(found);
+                    }
+                    printf("\n");
+                }
+            }
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = 1;
+        if (child > 0) waitpid(child, &status, 0);
+        all |= status;
+    }
+    static const char *const made[] = {"a", "l", "r", "u", "f", "none", "s"};
+    chmod(s, 0755);
+    for (int i = 0; i < 7; i++) {
+        snprintf(p, sizeof p, "%s/%s", s, made[i]);
+        if (i) unlink(p);
+        else rmdir(p);
+    }
+    printf("below: ended=%d left=%d", all, procm_result(rmdir(s)));
+    printf(" %d\n", procm_result(rmdir(base)));
+}
 /* Whether a file in a proc file system keeps the mount it was opened through in
    use, once the descriptor that the walk started from is closed: `b` mounted on
    `/proc` and `m` elsewhere. For each open its error, or `0` and that of
@@ -44526,6 +44602,7 @@ static void procm_link_edges(const char *dir) {
     procm_covered();
     procm_outside();
     procm_gone();
+    openat2_below_closed();
     procm_walk_ends(procs[1], sleeper);
     walk_tables(procs[1]);
     pid_t child = fork();

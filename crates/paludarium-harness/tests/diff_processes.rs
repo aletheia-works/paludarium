@@ -631,6 +631,8 @@ mod linux {
         )*};
     }
     cases!(
+        // Mounts file systems, and asks as nobody too.
+        access_mounts => ("access-mounts", "access-mounts", root),
         aio_calls => ("aio-calls", "aio"),
         aio_copy_out => ("copy-out-aio", "copy-out-ipc"),
         aio_full => ("aio-full", "aio"),

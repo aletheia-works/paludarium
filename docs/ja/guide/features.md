@@ -3403,7 +3403,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 
 - `noexec` のマウントは、Linux の `path_noexec` と同じく何も実行しません。そこにある
   プログラム、スクリプトのインタープリター、ELF のインタープリターの `execve` は、許可の
-  前に `EACCES` で、通常のファイルへの `X_OK` 付きの `access` も同じです。そこのファイルを
+  前に `EACCES` で、通常のファイルへの `X_OK` 付きの `access` も同じです。`/proc` の
+  リンクなら、リンク先のファイルのマウントで決まります（`W_OK` の `EROFS` も同じです）。そこのファイルを
   `PROT_EXEC` で `mmap` すると `EPERM`、`READ_IMPLIES_EXEC` はそれに `PROT_EXEC` を足さず、
   `mprotect` もそのマッピングを実行できるようにはしません（`EACCES`。VMA に `VM_MAYEXEC`
   がありません）。カーネルが作るファイルは、Linux の `/proc` と `/dev`（`/dev` は
@@ -5042,8 +5043,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ビットを外します。両方の時刻を今にするだけなら、ファイルを書けるスレッドにも
   許します（`EACCES`）。`chown` で別の持ち主にするには `CAP_CHOWN` が要り、持ち主は
   自分の属するグループにできます。`truncate` は書き込み、`chdir` は検索の許可が
-  要ります。`access` は実 ID で確かめ（root なら許可されたケーパビリティで）、
-  `AT_EACCESS` ならファイルシステム用の ID で確かめます。`/proc/sys` のファイルでは、
+  要ります。`access` は実 ID で確かめ（ケーパビリティは、root なら許可されたもの、ほかの
+  ユーザーならなし、`SECBIT_NO_SETUID_FIXUP` のもとではどちらも実効のもの）、`AT_EACCESS` ならファイルシステム用の ID で確かめます。`/proc/sys` のファイルでは、
   ほかの ID によらず実効ユーザー ID で、開くときと同じ答えを返します。書き込みの権利が
   ケーパビリティで決まるもの（`kernel/*_next_id`、`kernel/pid_max`、`net`、`user`）だけは、
   確かめるときのケーパビリティによります。`execve` には、スレッドが
@@ -6122,7 +6123,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `disable_ipv6` が切れているときだけ準備ができています。
 
 - `/proc/self/fdinfo`（0555）は、開いているディスクリプタごとに、Linux の `seq_show`
-  と同じ内容のファイル（0444、大きさ 0）を持ちます。`pos` はファイル記述の位置
+  と同じ内容のファイル（0444、大きさ 0）を持ちます。開いたままのファイルは、先頭から読むたびに、
+  そのときその番号が指すファイルの内容を作り直します（番号が閉じられたあとやプロセスが
+  終わったあとは `ENOENT`）。`pos` はファイル記述の位置
   （パイプやソケットでは 0）、`flags` は 8 進のフラグ（`F_GETFL` のものに、
   ディスクリプタの `O_CLOEXEC` を加えたもの）、`mnt_id` は `statx` が返す ID、
   `ino` は `fstat` が返す inode です。inotify のインスタンスでは、`inotify_fdinfo` と

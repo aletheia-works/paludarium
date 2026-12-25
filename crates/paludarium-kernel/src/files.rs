@@ -4770,21 +4770,42 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
         (stat, p, follow)
     };
     // Looked up once, as another thread may put another file there.
+    let mut place = None;
     if follow {
         held = linked_descriptor(c, &at)?;
+        // Only `X_OK` and `W_OK` ask the mount.
+        if held.is_none() && mode & 3 != 0 && Generated::of(&at).in_proc() {
+            match mount_link(c, &at)? {
+                MountLink::Mapped(d) => held = Some(d),
+                MountLink::At(path) => place = Some(path),
+                MountLink::None => {}
+            }
+        }
     }
-    // Executing a regular file on a `noexec` mount (`path_noexec`): the
-    // mount of the file a link in `/proc/self/fd` leads to, not `/proc`'s.
+    // The mount asked is the one of the file a link of `/proc` leads to, not
+    // `/proc`'s.
+    let place = place.as_ref().unwrap_or(&at);
+    // Executing a regular file on a `noexec` mount (`path_noexec`).
     if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 {
-        let link = held.clone().filter(|_| follow);
-        let mounted_at = match link.map(|d| descriptor_followed(c.files, d)).transpose()? {
-            Some(Followed::Path { path, .. }) => path,
-            Some(Followed::File(d)) => d.path,
-            None => at.clone(),
+        let refused = match &held {
+            Some(d) => runs_nothing(c.files, &*d.file, &d.path),
+            None => mount_says(c.files, place, ST_NOEXEC),
         };
-        if mount_says(c.files, &mounted_at, ST_NOEXEC) {
+        if refused {
             return Err(Errno::EACCES);
         }
+    }
+    // Writing on a read-only file system is refused before the mode is asked.
+    if mode & 2 != 0 && c.files.fs().any_read_only() {
+        let named = match held.clone() {
+            Some(d) => Some(match descriptor_followed(c.files, d)? {
+                Followed::Path { path, .. } => path,
+                Followed::File(d) => d.path,
+            }),
+            None => None,
+        };
+        let named = named.as_ref().unwrap_or(place);
+        crate::permissions::superblock_writable(c.files, named, follow, &stat)?;
     }
     // A process's own directory asks its permission whatever the mode, an
     // existence check too.
@@ -4811,9 +4832,60 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
-        crate::permissions::want_write(c.files, &at, follow)?;
+        match &held {
+            Some(d) => crate::permissions::want_write_opened(c.files, d)?,
+            None => crate::permissions::want_write(c.files, place, follow)?,
+        }
     }
     Ok(0)
+}
+/// What a link of a process's `/proc` directory that is no descriptor's leads
+/// to, for what the mount there says.
+enum MountLink {
+    /// The file of a mapping (`map_files`).
+    Mapped(Descriptor),
+    /// Where `exe`, `cwd` or `root` leads.
+    At(Vec<u8>),
+    /// It is no such link, or is one of a directory that left its mount.
+    None,
+}
+/// The [`MountLink`] at `path`, for a caller that may follow it.
+fn mount_link(c: &Context<'_>, path: &[u8]) -> Result<MountLink, Errno> {
+    use crate::proc::{OwnEntry, TaskEntry};
+    match own_entry(c, path) {
+        Some(entry @ (OwnEntry::Exe | OwnEntry::Cwd | OwnEntry::Root)) => {
+            if own_left(c, entry) {
+                return Ok(MountLink::None);
+            }
+            let target = own_link(c, entry).ok_or(Errno::ENOENT)?;
+            return Ok(MountLink::At(target));
+        }
+        Some(_) => return Ok(MountLink::None),
+        None => {}
+    }
+    let Some(path) = task_path(c, path) else {
+        return Ok(MountLink::None);
+    };
+    match path.entry {
+        TaskEntry::MappedFile(start, end) => {
+            let task = tasks::find(c, &path)?;
+            tasks::check(c, &task, path.entry)?;
+            tasks::may_follow_mapped(c)?;
+            let vma = tasks::mapped_file(&task, start, end).ok_or(Errno::ENOENT)?;
+            let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
+            Ok(MountLink::Mapped(d))
+        }
+        TaskEntry::Exe | TaskEntry::Cwd | TaskEntry::Root => {
+            let task = tasks::find(c, &path)?;
+            if tasks::left(&task, path.entry) {
+                return Ok(MountLink::None);
+            }
+            let target = tasks::link(&task, path.entry).ok_or(Errno::ENOENT)?;
+            tasks::check(c, &task, path.entry)?;
+            target.map(MountLink::At)
+        }
+        _ => Ok(MountLink::None),
+    }
 }
 /// What `statfs` reports for a pipe, a socket, /proc or a terminal: an
 /// empty pseudo filesystem of type `kind`, with the page as its block, as

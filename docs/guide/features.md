@@ -4059,7 +4059,8 @@ kernel.
 - A `noexec` mount runs nothing, as Linux's `path_noexec`: `execve` of a
   program there, a script's interpreter there and an ELF interpreter
   there are `EACCES` before their permission, as is `access` with `X_OK`
-  of a regular file; `mmap` of a file there with `PROT_EXEC` is `EPERM`,
+  of a regular file, by the mount of the file a link of `/proc` leads to (as
+  `W_OK` is `EROFS` by it); `mmap` of a file there with `PROT_EXEC` is `EPERM`,
   `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to it, and `mprotect` gives its
   mapping none (`EACCES`, the VMA without `VM_MAYEXEC`). The files the
   kernel generates are on `noexec` mounts, as `/proc` and `/dev` are on
@@ -6010,7 +6011,9 @@ kernel.
   (`EACCES`). `chown` gives another owner only with `CAP_CHOWN`, and the
   owner may give a group it is a member of. `truncate` needs writing and
   `chdir` searching. `access` checks with the real IDs (root's with its
-  permitted capabilities), and with `AT_EACCESS` the filesystem ones. For a
+  permitted capabilities, another's with none; under `SECBIT_NO_SETUID_FIXUP`
+  either's with its effective ones), and with `AT_EACCESS` the filesystem
+  ones. For a
   file of `/proc/sys` it answers as an open would, by the effective user ID
   whatever the others are, and only where a capability gives the right to
   write (`kernel/*_next_id`, `kernel/pid_max`, `net` and `user`) does it go by
@@ -7285,7 +7288,9 @@ kernel.
     and IPv6 is ready only with `disable_ipv6` off.
 
 - `/proc/self/fdinfo` (0555) has a file (0444, of size 0) for each open
-  descriptor, as Linux's `seq_show` writes it: `pos`, the description's
+  descriptor, which one held open makes again at each read from its start, of
+  the file its number is then (`ENOENT` once the number is closed or the
+  process has ended), as Linux's `seq_show` writes it: `pos`, the description's
   position (0 for a pipe or socket), `flags` in octal (`F_GETFL`'s, and
   `O_CLOEXEC` for the descriptor), `mnt_id`, the ID `statx` gives, and `ino`,
   the inode `fstat` gives. An inotify instance's adds a line for each watch,

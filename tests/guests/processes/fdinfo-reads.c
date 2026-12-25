@@ -145,10 +145,12 @@ int main(void) {
     if (other < 0) return 3;
     char byte;
     if (other == 0) {
-        if (open_three(OTHER) || write(ready[1], "x", 1) != 1 || read(go[0], &byte, 1) != 1) _exit(1);
+        /* The parent holds the pipe too, so it is told of a failure. */
+        int failed = open_three(OTHER);
+        if (write(ready[1], failed ? "f" : "x", 1) != 1 || failed || read(go[0], &byte, 1) != 1) _exit(1);
         _exit(0);
     }
-    if (read(ready[0], &byte, 1) != 1) return 4;
+    if (read(ready[0], &byte, 1) != 1 || byte != 'x') return 4;
     look("as opened");
     lseek(TARGET, 7, SEEK_SET);
     look("moved to 7");
@@ -184,5 +186,6 @@ int main(void) {
     look("the other reaped");
     go_on("other", OTHER + 1);
     again("with none");
+    puts("end");
     return 0;
 }

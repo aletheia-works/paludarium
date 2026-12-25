@@ -148,6 +148,8 @@ pub struct Files {
     pub(crate) devpts: Arc<crate::pty::Devpts>,
     /// What was changed of the machine's `/dev` nodes.
     pub(crate) dev_nodes: Arc<crate::devices::Changes>,
+    /// The queues `/dev/mqueue` shows, whose root a walk there searches.
+    pub(crate) mqueue_root: crate::mqueue::Queues,
     /// The modes and owners root gave `/proc`'s system-wide files, shared as
     /// `dev_nodes` is.
     pub(crate) proc_nodes: Arc<crate::proc_nodes::Nodes>,
@@ -573,6 +575,7 @@ impl Default for Files {
             unix: Arc::default(),
             devpts,
             dev_nodes: Arc::default(),
+            mqueue_root: crate::mqueue::Queues::default(),
             proc_nodes: Arc::default(),
             dev_names: paludarium_vfs::GeneratedBacking(dev_names),
             proc_super,
@@ -3194,6 +3197,27 @@ pub(crate) fn string(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
         b.push(v[0]);
     }
     Err(Errno::ENAMETOOLONG)
+}
+/// `p` taken through the magic links ([`through_magic_links`]) before its
+/// first `.` or `..`. A name before a `..` is still to be looked up, so a link
+/// after one is left as it is.
+fn through_links_before_dots(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
+    let mut at = 0;
+    let dot = p.split(|&b| b == b'/').find_map(|name| {
+        let start = at;
+        at += name.len() + 1;
+        matches!(name, b"." | b"..").then_some(start)
+    });
+    let Some(dot) = dot.filter(|&dot| dot > 0) else {
+        return through_magic_links(c, p);
+    };
+    let mut through = through_magic_links(c, p[..dot].to_vec())?;
+    let landed = c.files.jumped(&through);
+    let links = c.files.links_used(&through);
+    through.extend_from_slice(&p[dot..]);
+    c.files.jumps.borrow_mut().push((through.clone(), landed));
+    c.files.used_links(&through, links);
+    Ok(through)
 }
 /// `p`, the path the relative `raw` names, taken through the magic links
 /// on the way ([`through_magic_links`]) when it goes up and into `/proc` or
@@ -15709,7 +15733,7 @@ fn through_generated_links(
         };
         // A link of `/proc` comes before a dot after it (`fd/3/name/.`), and
         // the dots before what may be another link (`self/../self/cwd/name`).
-        let target = through_magic_links(c, target)?;
+        let target = through_links_before_dots(c, target)?;
         links += followed + c.files.links_used(&target);
         let dotted = generated_dots(c, &target)?;
         let jumped = if dotted == target {
@@ -17179,6 +17203,10 @@ fn generated_dots(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
             // A link or what is not there: the file system's walk.
             return Ok(path.to_vec());
         }
+        // The path given back has no dots, so no walk of it tells this.
+        if matches!(Generated::of(&at), Generated::Dev | Generated::Shm) {
+            searched_for_dots(c, &at)?;
+        }
         if *name == b".." && at != root && at != b"/" {
             let parent = at.iter().rposition(|&b| b == b'/').unwrap_or(0);
             at.truncate(parent.max(1));
@@ -17191,6 +17219,15 @@ fn generated_dots(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
         at.push(b'/');
     }
     Ok(at)
+}
+/// The look-up of a `.` or `..` that comes after `at`, which must be a
+/// directory the caller may search, as for any other name in it.
+pub(crate) fn searched_for_dots(c: &Context<'_>, at: &[u8]) -> Result<(), Errno> {
+    let (stat, ..) = named(c, at, true)?;
+    if stat.mode & 0o170_000 != 0o040_000 {
+        return Err(Errno::ENOTDIR);
+    }
+    crate::permissions::permission(&c.process.credentials, &stat, 1)
 }
 /// The directory the generated path `at` names, a link at its end
 /// followed (`depth` links so far), for [`generated_dots`]: `ENOENT` when

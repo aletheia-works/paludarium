@@ -615,6 +615,14 @@ still follow 7.0 and are moving to master
   `EMFILE` before it looks any path up. By such a link `O_CREAT |
   O_DIRECTORY` also tells the link's error, where Linux gives `EINVAL` (both
   in progress).
+- **Permissions past a symbolic link that leads through `/proc`**: a user's
+  `open` without `O_CREAT`, or `truncate`, of a symbolic link to a name past a
+  link in `/proc`, such as `/proc/self/fd/3/name`, `/proc/self/cwd/name` or
+  `/proc/self/root/name`, asks neither for the search of the directories after
+  the link nor for the permissions of the file: it opens, writes and empties a
+  file of the guest's that only root may, where Linux gives `EACCES`. And
+  `execve` of a name past such a link, by a symbolic link or not, runs a file in
+  a directory the user may not search (in progress).
 - **Search permission past a link in `/proc`**: an `open` with `O_CREAT` by a
   relative path through a link in `/proc/self/fd`, such as
   `proc/self/fd/3/dir/name` from `/`, does not ask for the search of the

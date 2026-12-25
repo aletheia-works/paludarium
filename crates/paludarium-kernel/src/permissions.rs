@@ -542,7 +542,7 @@ fn walk_on(
     let mut links = 0;
     while let Some(part) = pending.pop() {
         let here = join(&parts);
-        // A walk that starts in `/dev` or `/dev/pts` (the working directory
+        // A walk that starts in `/dev` or a mount there (the working directory
         // or a descriptor of it) searches it too, for any name, `.` and `..`
         // as well, as Linux's `may_lookup` does.
         let names = || std::iter::once(&part).chain(pending.iter().rev());
@@ -584,7 +584,7 @@ fn walk_on(
         // The kernel's own files are checked where it makes them; a name
         // root added to `/dev`, and what is below it, is walked as on any
         // file system, from `/dev`'s own mode.
-        if crate::files::generated(&here) && !added_below_dev(&here, &part) {
+        if crate::files::generated(&here) && !walked_below_dev(&here, &part) {
             return Ok(Found::default());
         }
         // `/dev` as the kernel shows it, with any mode root gave it.
@@ -616,7 +616,7 @@ fn walk_on(
         // `/dev` on the way to a name root added there is walked into.
         let into_added = pending
             .last()
-            .is_some_and(|next| added_below_dev(&candidate, next));
+            .is_some_and(|next| walked_below_dev(&candidate, next));
         // `/dev` itself is searched with any mode root gave it, on the way
         // to any name there, the kernel's own as well, and so is `/dev/pts`.
         searched_in_dev(files, creds, &candidate, pending.iter().rev())?;
@@ -694,6 +694,11 @@ fn added_below_dev(here: &[u8], part: &[u8]) -> bool {
         && !matches!(part, b"." | b".." | b"shm" | b"pts" | b"mqueue")
         && crate::devices::entry(&[b"/dev/", part].concat()).is_none()
 }
+/// Whether a walk goes on from `/dev` (`here`) to `part` on the file system: a
+/// name root added there, or `/dev/shm`, whose mount holds its own files.
+fn walked_below_dev(here: &[u8], part: &[u8]) -> bool {
+    here == b"/dev" && part == b"shm" || added_below_dev(here, part)
+}
 /// Searches the one directory `here` for the name `part`, as [`walk`] does
 /// each that it goes through. What is there and no directory, or not there,
 /// is left for the walk to tell. `known` is what the file system gave for
@@ -721,9 +726,9 @@ pub(crate) fn search_one(
         _ => Ok(()),
     }
 }
-/// Searches `/dev` and `/dev/pts`, with any mode root gave them, for each
-/// of `names` that a walk going on from `at` looks up in them, `.` and `..`
-/// too.
+/// Searches `/dev`, `/dev/pts` and `/dev/mqueue`, with any mode root gave
+/// them, for each of `names` that a walk going on from `at` looks up in them,
+/// `.` and `..` too.
 fn searched_in_dev<'a>(
     files: &Files,
     creds: &Credentials,
@@ -731,20 +736,27 @@ fn searched_in_dev<'a>(
     names: impl Iterator<Item = &'a Vec<u8>>,
 ) -> Result<(), Errno> {
     use crate::devices::Entry;
-    let root = files.root();
-    let mut directory = match at {
-        b"/dev" => Entry::Directory,
-        b"/dev/pts" => Entry::Pts,
+    let mut directory: &[u8] = match at {
+        b"/dev" => b"/dev",
+        b"/dev/pts" => b"/dev/pts",
+        b"/dev/mqueue" => b"/dev/mqueue",
         _ => return Ok(()),
     };
+    let root = files.root();
     for name in names {
-        permission(creds, &files.dev_nodes.stat(directory), MAY_EXEC)?;
+        let stat = match directory {
+            b"/dev" => files.dev_nodes.stat(Entry::Directory),
+            b"/dev/pts" => files.dev_nodes.stat(Entry::Pts),
+            _ => files.mqueue_root.root_owner_and_mode(),
+        };
+        permission(creds, &stat, MAY_EXEC)?;
         directory = match (directory, &name[..]) {
             (at, b".") => at,
             // `..` stays at the process's root.
-            (at, b"..") if crate::devices::entry(&root) == Some(at) => at,
-            (Entry::Directory, b"pts") => Entry::Pts,
-            (Entry::Pts, b"..") => Entry::Directory,
+            (at, b"..") if root == at => at,
+            (b"/dev", b"pts") => b"/dev/pts",
+            (b"/dev", b"mqueue") => b"/dev/mqueue",
+            (b"/dev/pts" | b"/dev/mqueue", b"..") => b"/dev",
             _ => break,
         };
     }

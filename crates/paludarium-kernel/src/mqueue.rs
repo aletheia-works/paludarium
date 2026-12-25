@@ -256,6 +256,10 @@ impl Queues {
         let at = i64::try_from(at).unwrap_or(i64::MAX);
         self.0.stamp(at - at % 1_000_000_000);
     }
+    /// The root's owner and mode, for the search of it.
+    pub(crate) fn root_owner_and_mode(&self) -> FileStat {
+        self.0.stat()
+    }
     /// The status of the namespace's `mqueue` root: a directory of the
     /// mode `chmod` gave it, its maker's, whose size counts its entries
     /// (`.`, `..` and each queue) and whose time is when the namespace was
@@ -1027,7 +1031,8 @@ fn search_root(c: &Context<'_>) -> Result<(), Errno> {
 /// `/dev/mqueue` opened: a directory whose status is the root's now, and
 /// which `fchmod`, `fchown` and `futimens` change, as `chmod`, `chown`
 /// and `utimensat` of its path do (`simple_setattr`). An open checks the
-/// root's permissions for reading (`may_open`, `EACCES`).
+/// root's permissions for reading (`may_open`, `EACCES`), one with `O_PATH`
+/// none.
 pub(crate) struct MountedRoot {
     /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
@@ -1057,7 +1062,10 @@ impl MountedRoot {
             status: crate::files::StatusFlags::opened(flags),
             ..Self::new(c)
         };
-        crate::permissions::permission(&c.process.credentials, &root.queues.0.stat(), 4)?;
+        const O_PATH: u32 = 0o10_000_000;
+        if flags & O_PATH == 0 {
+            crate::permissions::permission(&c.process.credentials, &root.queues.0.stat(), 4)?;
+        }
         Ok(Arc::new(root))
     }
 }

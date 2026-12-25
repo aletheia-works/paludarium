@@ -1585,6 +1585,8 @@ impl Kernel {
         files.nr_open = Arc::clone(&processes.sysctls.nr_open);
         // And every path walk asks the machine's `fs.protected_symlinks`.
         files.protected_symlinks = Arc::clone(&processes.sysctls.protected_symlinks);
+        // And searches the machine's `/dev/mqueue`.
+        files.mqueue_root = processes.mqueue_mount.clone();
         Kernel {
             host,
             process: Process { pid: 1 },

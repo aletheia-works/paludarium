@@ -710,19 +710,17 @@ pub(crate) fn mounted_directory(p: &[u8]) -> bool {
     })
 }
 
-/// The look-up of what the `.` or `..` that `p` ends in comes after: it must
-/// be a directory that is there.
+/// The look-up of the `.` or `..` that `p` ends in: what it comes after must
+/// be a directory that is there and that the caller may search.
 fn before_dots(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
     let end = crate::permissions::trimmed(p);
-    let Some(slash) = end.iter().rposition(|&b| b == b'/') else {
-        return Ok(());
-    };
     // A path whose dots the walk took out already is where they led.
-    if !matches!(last_of(p), Last::Dot | Last::DotDot) || slash == 0 {
-        return Ok(());
+    match end.iter().rposition(|&b| b == b'/') {
+        Some(slash) if slash > 0 && matches!(last_of(p), Last::Dot | Last::DotDot) => {
+            super::searched_for_dots(c, &end[..slash])
+        }
+        _ => Ok(()),
     }
-    let (stat, ..) = super::named(c, &end[..slash], true)?;
-    is_directory(&stat).then_some(()).ok_or(Errno::ENOTDIR)
 }
 
 /// What an open with `O_CREAT` of `raw`, which names a directory, gives:

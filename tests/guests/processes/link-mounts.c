@@ -153,6 +153,7 @@ static void since(const char *label, const char *base, const char *from) {
         folders[when][1] = open("b/dir/sub", O_RDONLY | O_DIRECTORY);
         check("folders", folders[when][0] < 0 || folders[when][1] < 0);
     }
+    uint64_t top = mount_of("b/dir", 0);
     for (int when = 0; when < 2; when++)
         for (int which = 0; which < 2; which++) {
             check("enter", fchdir(folders[when][which]));
@@ -163,6 +164,16 @@ static void since(const char *label, const char *base, const char *from) {
                     uint64_t how[3] = {O_RDONLY, 0, resolve == 1 ? 2 : resolve == 2 ? 1 : 0};
                     long fd = syscall(437, folders[when][which], *name, how, sizeof how);
                     printf(" %d", fd < 0 ? errno : 0);
+                    /* A step that comes to the folder is on what covers it. A
+                     * name in the folder opened before is below that, which
+                     * is not so here yet (limitations.md): not compared. */
+                    if (!resolve && strstr(*name, "..")) {
+                        struct statx on = {0};
+                        uint64_t id;
+                        check("statx", statx((int)fd, "", AT_EMPTY_PATH, 0x1000, &on));
+                        memcpy(&id, (const char *)&on + 144, sizeof id);
+                        printf(" %s", id == top ? "on top" : "elsewhere");
+                    }
                     if (fd >= 0) close((int)fd);
                     /* And as the working directory. */
                     fd = syscall(437, AT_FDCWD, *name, how, sizeof how);

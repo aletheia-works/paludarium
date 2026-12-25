@@ -677,7 +677,8 @@ fn a_file_is_linked_and_renamed_in_its_mount_however_it_is_named() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 /// A walk with `RESOLVE_NO_XDEV` stays on the mount its directory was opened
-/// on, whatever has been mounted over that directory since.
+/// on, whatever has been mounted over that directory since, until it comes back
+/// to the directory, where that is on top.
 #[test]
 fn a_walk_that_crosses_no_mount_starts_on_the_mount_its_folder_is_held_on() {
     const FCHDIR: u64 = 81;
@@ -732,12 +733,12 @@ fn a_walk_that_crosses_no_mount_starts_on_the_mount_its_folder_is_held_on() {
                 (0, "../dir", -18, -18),
                 (0, "../dir/name", -18, -18),
                 (0, "name", 0, 0),
-                (0, "sub/../name", 0, 0),
-                (0, "sub/../../sibling", 0, -18),
-                (1, "..", 0, 0),
-                (1, "../name", 0, 0),
-                (1, "../..", 0, -18),
-                (1, "../../sibling", 0, -18),
+                (0, "sub/../name", -18, 0),
+                (0, "sub/../../sibling", -18, -18),
+                (1, "..", -18, 0),
+                (1, "../name", -18, 0),
+                (1, "../..", -18, -18),
+                (1, "../../sibling", -18, -18),
             ];
             for (which, name, held, new) in walks {
                 for (when, dir, stays) in [

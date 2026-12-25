@@ -14097,6 +14097,9 @@ fn mount_of_name(c: &Context<'_>, path: &[u8]) -> u64 {
 }
 /// The mount a walk that crosses none (`RESOLVE_NO_XDEV`) starts on and so
 /// stays on, whatever covers the directory it starts in since that was opened.
+/// Each step, to a name or by `..`, goes on to what covers the place it comes to
+///: the walk may start in a covered directory, but one that
+/// comes to it, or back to it, is on the mount on top.
 struct StaysOn {
     id: u64,
     at: Vec<u8>,
@@ -14125,6 +14128,12 @@ impl StaysOn {
                     .collect(),
             }
         }))
+    }
+    /// Whether the step from its `here` to `to`, a name there or the parent,
+    /// leaves it.
+    fn left(&self, here: &[u8], to: &[u8]) -> bool {
+        let up = to.len() < here.len();
+        up && self.at == here || self.others.iter().any(|other| other == to)
     }
 }
 /// The path `openat2` opens for `raw` from `dir` with the `RESOLVE_*` flags
@@ -14313,7 +14322,7 @@ fn resolve_scoped(
                 let here = join(&parts);
                 let parent = join(&parts[..parts.len() - 1]);
                 let crossed = || match &on {
-                    Some(on) => on.at == here,
+                    Some(on) => on.left(&here, &parent),
                     None => mount_of(c, &parent) != mount_of(c, &here),
                 };
                 if resolve & RESOLVE_NO_XDEV != 0 && crossed() {
@@ -14334,7 +14343,7 @@ fn resolve_scoped(
             candidate = join(&parts);
         }
         let crossed = || match &on {
-            Some(on) => on.others.contains(&candidate),
+            Some(on) => on.left(&here, &candidate),
             None => mount_of(c, &candidate) != mount_of(c, &here),
         };
         if resolve & RESOLVE_NO_XDEV != 0 && crossed() {

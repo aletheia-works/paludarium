@@ -1057,6 +1057,105 @@ fn a_bind_mount_is_found_and_taken_away_once_its_source_is_removed() {
     }
 }
 
+/// By each way a bind mount's source goes, by the guest and by the host: what
+/// is gone is looked at, but neither bound, moved, attached nor mounted on.
+#[test]
+fn a_root_whose_source_is_gone_is_neither_bound_moved_nor_mounted_on() {
+    type Way = fn(&dyn FileSystem, bool);
+    let remove: Way = |fs, directory| fs.unlink(b"/tmp/m/dir/src", directory).unwrap();
+    let parent: Way = |fs, directory| {
+        fs.unlink(b"/tmp/m/dir/src", directory).unwrap();
+        fs.unlink(b"/tmp/m/dir", true).unwrap();
+    };
+    let file: Way = |fs, directory| {
+        fs.unlink(b"/tmp/m/dir/src", directory).unwrap();
+        fs.unlink(b"/tmp/m/dir", true).unwrap();
+        fs.open(b"/tmp/m/dir", 66, 0o644).unwrap();
+    };
+    let kept: Way = |_, _| {};
+    let ways = [
+        ("kept", kept, false),
+        ("removed", remove, true),
+        ("parent removed", parent, true),
+        ("parent a file", file, true),
+    ];
+    for ((way, go, gone), directory, host, linked) in ways.into_iter().flat_map(|way| {
+        [(true, false), (false, false), (false, true)]
+            .into_iter()
+            .flat_map(move |(directory, linked)| {
+                [false, true].map(|host| (way, directory, host, linked))
+            })
+    }) {
+        let told = format!("{way}, directory {directory}, by the host {host}, linked {linked}");
+        let (lower, fs) = machine();
+        fs.mkdir(b"/tmp/m/dir", 0o755).unwrap();
+        fs.mkdir(b"/tmp/d", 0o755).unwrap();
+        fs.open(b"/tmp/f", 66, 0o644).unwrap();
+        for at in [&b"/tmp/to"[..], b"/tmp/again", b"/tmp/m/dir/src"] {
+            if directory {
+                fs.mkdir(at, 0o755).unwrap();
+            } else {
+                fs.open(at, 66, 0o644).unwrap();
+            }
+        }
+        if linked {
+            fs.link(b"/tmp/m/dir/src", b"/tmp/other").unwrap();
+        }
+        fs.bind(b"/tmp/d", b"/tmp/d", false).unwrap();
+        fs.bind(b"/tmp/f", b"/tmp/f", false).unwrap();
+        fs.bind(b"/tmp/m/dir/src", b"/tmp/to", false).unwrap();
+        let (tree, _held) = fs
+            .clone_tree(b"/tmp/m/dir/src", true, (false, false), || Ok(Arc::new(())))
+            .unwrap();
+        let was = fs.metadata(b"/tmp/to", true).unwrap();
+        if host {
+            go(&*lower, directory);
+        } else {
+            go(&fs, directory);
+        }
+        let now = fs.metadata(b"/tmp/to", true).unwrap();
+        assert_eq!((now.inode, now.mode), (was.inode, was.mode), "{told}");
+        if !directory {
+            let links = 1 + u64::from(linked) - u64::from(gone);
+            assert_eq!(now.links, links, "{told}");
+        }
+        assert!(fs.statfs(b"/tmp/to").is_ok(), "{told}");
+        assert_eq!(
+            fs.mounts().iter().any(|m| m.root.ends_with(b"//deleted")),
+            gone,
+            "{told}"
+        );
+        let mounted = |want: Errno| if gone { Err(want) } else { Ok(()) };
+        for source in [&b"/tmp/d"[..], b"/tmp/f"] {
+            let kind = directory == (source == b"/tmp/d");
+            let want = if kind {
+                mounted(Errno::ENOENT)
+            } else {
+                Err(Errno::EINVAL)
+            };
+            // Of another kind it is one or the other, by the order asked in.
+            if kind || !gone {
+                let got = fs.move_mount(source, b"/tmp/to", &[]).map(|_| ());
+                assert_eq!(got, want, "{told}, onto it");
+                if got.is_ok() {
+                    fs.move_mount(b"/tmp/to", source, &[]).unwrap();
+                }
+            }
+        }
+        for source in [&b"/tmp/to"[..], &tree] {
+            let got = fs.move_mount(source, b"/tmp/again", &[]).map(|_| ());
+            assert_eq!(got, mounted(Errno::ENOENT), "{told}, away");
+            if got.is_ok() && source == b"/tmp/to" {
+                fs.move_mount(b"/tmp/again", source, &[]).unwrap();
+            }
+        }
+        let got = fs.bind(b"/tmp/to", b"/tmp/again", false).map(|_| ());
+        assert_eq!(got, mounted(Errno::ENOENT), "{told}, bound");
+        let found = fs.umount_target(b"/tmp/to").unwrap();
+        fs.umount(found.id, false).unwrap();
+    }
+}
+
 #[test]
 fn a_bind_mount_whose_source_the_host_removed_is_found_too() {
     let (lower, fs) = machine();
@@ -1064,7 +1163,15 @@ fn a_bind_mount_whose_source_the_host_removed_is_found_too() {
     fs.open(b"/tmp/to", 66, 0o644).unwrap();
     fs.bind(b"/tmp/src", b"/tmp/to", false).unwrap();
     lower.unlink(b"/tmp/src", false).unwrap();
+    // No list of mounts asks the host for each; one that is looked at is known.
+    assert_eq!(fs.mounts().pop().unwrap().root, b"/tmp/src");
     assert_eq!(fs.metadata(b"/tmp/to", true).unwrap().links, 0);
+    assert_eq!(fs.mounts().pop().unwrap().root, b"/tmp/src//deleted");
+    // Made anew, the name is the mount's root again.
+    fs.open(b"/tmp/src", 66, 0o644).unwrap();
+    assert_eq!(fs.mounts().pop().unwrap().root, b"/tmp/src");
+    fs.unlink(b"/tmp/src", false).unwrap();
+    assert_eq!(fs.mounts().pop().unwrap().root, b"/tmp/src//deleted");
     let found = fs.umount_target(b"/tmp/to").unwrap();
     fs.umount(found.id, false).unwrap();
     assert_eq!(fs.metadata(b"/tmp/to", true).unwrap().links, 1);

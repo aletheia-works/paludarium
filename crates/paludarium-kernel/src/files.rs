@@ -4185,7 +4185,7 @@ pub(crate) fn takes_no_mount(
         Some(found) => {
             let namespaced = c.files.namespaced();
             namespaced.on_unmounted(found)
-                || namespaced.on_removed_root(found).is_some()
+                || namespaced.on_removed_root(found, follow).is_some()
                 || namespaced
                     .generated_in(&c.files.root(), found, false)
                     .is_some_and(|at| crate::proc::takes_no_mount(&at.file))

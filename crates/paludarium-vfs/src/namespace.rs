@@ -258,6 +258,9 @@ struct Token {
     /// What the root of a detached tree keeps until it is attached or its
     /// last pin goes ([`MountPin::keep_while_detached`]).
     kept: Mutex<Option<WhileDetached>>,
+    /// For a mount made of a file or directory, what `stat` tells of its
+    /// root once that is removed.
+    last: std::sync::OnceLock<Arc<LastSeen>>,
 }
 /// Anything a detached tree keeps.
 type WhileDetached = Arc<dyn std::any::Any + Send + Sync>;
@@ -303,6 +306,7 @@ impl Token {
             expiry: AtomicBool::new(false),
             unmounted: AtomicBool::new(false),
             kept: Mutex::default(),
+            last: std::sync::OnceLock::new(),
         })
     }
 }
@@ -703,9 +707,6 @@ fn lock_flags(flags: u32, locks: u32) -> u32 {
 #[derive(Clone)]
 struct Entry {
     token: Arc<Token>,
-    /// For a mount made of a file or directory, what `stat` tells of its
-    /// root once that is removed.
-    last: Option<LastSeen>,
     parent: u64,
     point: Vec<u8>,
     backing: Backing,
@@ -738,7 +739,21 @@ struct Entry {
 /// when the mount was made, or, where a call of the guest removed it, from
 /// then. Shared by the mounts copied from one of the same root. The mount
 /// does not keep the file, so nothing else of it is there.
-type LastSeen = Arc<Mutex<FileStat>>;
+struct LastSeen {
+    stat: Mutex<FileStat>,
+    /// Whether the name was found gone, by the call that removed it or as the
+    /// mount was looked at: a list of the mounts asks only then, not for each
+    /// mount, whether it is.
+    gone: AtomicBool,
+}
+impl LastSeen {
+    fn new(stat: FileStat) -> Arc<Self> {
+        Arc::new(Self {
+            stat: Mutex::new(less_one_name(stat)),
+            gone: AtomicBool::new(false),
+        })
+    }
+}
 /// `stat` of a file or directory once one of its names is removed.
 fn less_one_name(stat: FileStat) -> FileStat {
     FileStat {
@@ -803,13 +818,14 @@ impl Entry {
         parent: u64,
         point: Vec<u8>,
         slave: bool,
+        last: Option<&Arc<LastSeen>>,
     ) -> Self {
         let (group, master) = match (slave, self.group) {
             (true, 0) => (0, self.master),
             (true, group) => (0, group),
             (false, group) => (group, self.master),
         };
-        Self {
+        let copy = Self {
             token: Token::new(
                 Numbers::take(&numbers.ids, 21),
                 numbers,
@@ -832,7 +848,11 @@ impl Entry {
             master,
             start_up: false,
             ..self.clone()
+        };
+        if let Some(last) = last {
+            let _ = copy.token.last.set(Arc::clone(last));
         }
+        copy
     }
     /// Whether it shows the same file system as `other`.
     fn same_files(&self, other: &Self) -> bool {
@@ -1152,7 +1172,6 @@ impl MountTable {
                     unbindable: false,
                     hidden: false,
                     start_up: true,
-                    last: None,
                 }
             })
             .collect();
@@ -1270,6 +1289,9 @@ impl MountTable {
                 master,
                 ..(*e).clone()
             });
+            if let (Some(copy), Some(last)) = (entries.last(), e.token.last.get()) {
+                let _ = copy.token.last.set(Arc::clone(last));
+            }
             copies.extend(
                 entries
                     .last()
@@ -1337,7 +1359,6 @@ impl MountTable {
             unbindable: false,
             hidden: false,
             start_up: false,
-            last: None,
         };
         Self::registered(Self {
             entries: RwLock::new(Arc::new(vec![root])),
@@ -2076,28 +2097,62 @@ impl NamespacedFs {
     }
     fn lstat(&self, entries: &[Entry], loc: &Loc) -> Result<FileStat, Errno> {
         let (fs, path) = self.backing(entries, loc);
-        let found = fs.metadata(&path, false);
-        match self.last_seen(entries, loc) {
-            Some(last) if found.is_err_and(|e| e == Errno::ENOENT || e == Errno::ENOTDIR) => {
-                Ok(*lock(last))
+        match fs.metadata(&path, false) {
+            Err(e) if e == Errno::ENOENT || e == Errno::ENOTDIR => {
+                self.last_status(entries, loc).ok_or(e)
             }
-            _ => found,
+            found => found,
         }
+    }
+    /// The status kept for `loc`, whose name is gone, if it is the root of a
+    /// bind mount.
+    #[cold]
+    fn last_status(&self, entries: &[Entry], loc: &Loc) -> Option<FileStat> {
+        let last = self.last_seen(entries, loc)?;
+        last.gone.store(true, Ordering::SeqCst);
+        Some(*lock(&last.stat))
     }
     /// The status to give if `loc` is the root of a bind mount and what the
     /// mount was made of is gone, so that a walk still gets to the mount.
-    fn last_seen<'a>(&self, entries: &'a [Entry], loc: &Loc) -> Option<&'a LastSeen> {
+    fn last_seen<'a>(&self, entries: &'a [Entry], loc: &Loc) -> Option<&'a Arc<LastSeen>> {
         let e = &entries[loc.at?];
-        e.last.as_ref().filter(|_| e.point == loc.path)
+        e.token.last.get().filter(|_| e.point == loc.path)
     }
     /// Whether the root of `e`, whose files `fs` has, is still by its name.
     fn root_is_there(fs: &dyn FileSystem, e: &Entry) -> bool {
         !matches!(fs.metadata(&e.root, false), Err(e) if e == Errno::ENOENT || e == Errno::ENOTDIR)
     }
+    /// Whether the root of `e`, which was found gone, still is, for a list of
+    /// the mounts.
+    #[cold]
+    fn is_gone_still(&self, e: &Entry) -> bool {
+        !Self::root_is_there(self.files_of(e), e)
+    }
+    /// Whether `loc` is the root of a bind mount whose source is gone. It can
+    /// still be looked at, changed as a mount and unmounted; but nothing is
+    /// mounted on it, and it is neither bound nor moved (`ENOENT`).
+    fn root_is_gone(&self, entries: &[Entry], loc: &Loc) -> bool {
+        let on = self.entry(entries, loc);
+        let Some(last) = self.last_seen(entries, loc) else {
+            return false;
+        };
+        let gone = !Self::root_is_there(self.files_of(on), on);
+        if gone {
+            last.gone.store(true, Ordering::SeqCst);
+        }
+        gone
+    }
     /// The bind mounts, of every table, whose root is the file at `path`,
     /// which a call is to remove or replace, and its status once it did.
-    fn losing(&self, path: &[u8]) -> Option<(FileStat, Vec<LastSeen>)> {
+    fn losing(&self, path: &[u8]) -> Option<(FileStat, Vec<Arc<LastSeen>>)> {
         if !self.table.numbers.binds.load(Ordering::SeqCst) {
+            return None;
+        }
+        // Most names removed are no mount's root, which needs no walk to tell.
+        let name = last_name(path);
+        let named = |e: &Entry| e.token.last.get().is_some() && last_name(&e.root) == name;
+        let tables = self.table.numbers.tables();
+        if name.is_some() && !(tables.iter()).any(|t| t.table().snapshot().iter().any(named)) {
             return None;
         }
         let entries = self.table.snapshot();
@@ -2107,9 +2162,9 @@ impl NamespacedFs {
         let on = self.entry(&entries, &loc);
         let at = on.inside(&loc.path);
         let mut losing = Vec::new();
-        for table in self.table.numbers.tables() {
+        for table in tables {
             for e in table.table().snapshot().iter() {
-                if let Some(last) = &e.last
+                if let Some(last) = e.token.last.get()
                     && e.root == at
                     && e.same_files(on)
                 {
@@ -2123,10 +2178,11 @@ impl NamespacedFs {
         Some((less_one_name(self.lstat(&entries, &loc).ok()?), losing))
     }
     /// What [`Self::losing`] found is gone now.
-    fn lost(losing: Option<(FileStat, Vec<LastSeen>)>) {
+    fn lost(losing: Option<(FileStat, Vec<Arc<LastSeen>>)>) {
         if let Some((stat, losing)) = losing {
             for last in losing {
-                *lock(&last) = stat;
+                *lock(&last.stat) = stat;
+                last.gone.store(true, Ordering::SeqCst);
             }
         }
     }
@@ -2390,8 +2446,8 @@ impl NamespacedFs {
     fn walk_to_mount(&self, entries: &[Entry], path: &[u8], follow: bool) -> Result<Loc, Errno> {
         let loc = self.walk(entries, path, follow, false, true)?;
         let on = self.entry(entries, &loc);
-        if self.last_seen(entries, &loc).is_some() {
-            self.files_of(on).metadata(&on.inside(&loc.path), false)?;
+        if self.root_is_gone(entries, &loc) {
+            return Err(Errno::ENOENT);
         }
         let first = on.base().is_some_and(|base| {
             (self.spellings()).seen(self.files_of(on), base, &on.inside(&loc.path))
@@ -2636,7 +2692,6 @@ impl NamespacedFs {
                 unbindable: false,
                 hidden: true,
                 start_up: false,
-                last: None,
             },
         );
     }
@@ -2987,7 +3042,6 @@ impl NamespacedFs {
             unbindable: false,
             hidden: false,
             start_up: false,
-            last: None,
         }
     }
     /// The copies `__do_loopback` makes of the mount at `from` to go at `at`
@@ -3022,26 +3076,31 @@ impl NamespacedFs {
             return Err(Errno::EINVAL);
         }
         let numbers = &self.table.numbers;
+        let last = match old.token.last.get() {
+            Some(last) if from.path == old.point => {
+                if !self.root_is_gone(entries, from) {
+                    *lock(&last.stat) = less_one_name(self.lstat(entries, from)?);
+                }
+                Some(Arc::clone(last))
+            }
+            _ if matches!(old.backing, Backing::Generated(_)) => None,
+            _ => {
+                numbers.binds.store(true, Ordering::SeqCst);
+                let stat = self.lstat(entries, from)?;
+                Some(LastSeen::new(stat))
+            }
+        };
         let top = old.cloned(
             numbers,
             self.backing(entries, from).1,
             parent,
             at.to_vec(),
             foreign,
+            last.as_ref(),
         );
-        let last = match &old.last {
-            Some(last) if from.path == old.point => Some(Arc::clone(last)),
-            _ if matches!(old.backing, Backing::Generated(_)) => None,
-            _ => {
-                numbers.binds.store(true, Ordering::SeqCst);
-                let stat = self.lstat(entries, from)?;
-                Some(Arc::new(Mutex::new(FileStat { links: 0, ..stat })))
-            }
-        };
         let mut new = vec![Entry {
             locked: false,
             unbindable: false,
-            last,
             ..top
         }];
         if recurse {
@@ -3057,7 +3116,14 @@ impl NamespacedFs {
                     continue;
                 }
                 let point = joined(at, &relative(&from.path, &e.point));
-                let copy = e.cloned(numbers, e.root.clone(), copies[&e.parent], point, foreign);
+                let copy = e.cloned(
+                    numbers,
+                    e.root.clone(),
+                    copies[&e.parent],
+                    point,
+                    foreign,
+                    e.token.last.get(),
+                );
                 copies.insert(e.id(), copy.id());
                 new.push(copy);
                 queue.extend(
@@ -3269,7 +3335,6 @@ impl NamespacedFs {
             unbindable: false,
             hidden: true,
             start_up: false,
-            last: None,
         };
         new.insert(0, hidden);
         let table = MountTable::registered(MountTable {
@@ -3604,6 +3669,9 @@ impl NamespacedFs {
             }
             up = Self::by_id(&entries, at.parent).filter(|p| p.id() != at.id());
         }
+        if self.root_is_gone(&entries, &from) {
+            return Err(Errno::ENOENT);
+        }
         if self.stays(&entries, old) || beneath && !top.runtime() {
             return Err(Errno::EOPNOTSUPP);
         }
@@ -3910,19 +3978,17 @@ impl NamespacedFs {
             on.token.unmounted.load(Ordering::SeqCst)
         }
     }
-    /// Whether the resolved `path` is the root of a bind mount whose source
-    /// was removed, which takes no mount either, and whether that was a
-    /// directory.
+    /// Whether `path`, its last link followed with `follow`, is the root of a
+    /// bind mount whose source was removed, which takes no mount either, and
+    /// whether that was a directory.
     #[must_use]
-    pub fn on_removed_root(&self, path: &[u8]) -> Option<bool> {
+    pub fn on_removed_root(&self, path: &[u8], follow: bool) -> Option<bool> {
         if !self.table.numbers.binds.load(Ordering::SeqCst) {
             return None;
         }
         let entries = self.table.snapshot();
-        let loc = self.walk_keeping(&entries, path, true, false, true).ok()?;
-        self.last_seen(&entries, &loc)?;
-        let on = self.entry(&entries, &loc);
-        if Self::root_is_there(self.files_of(on), on) {
+        let loc = (self.walk_keeping(&entries, path, follow, false, true)).ok()?;
+        if !self.root_is_gone(&entries, &loc) {
             return None;
         }
         self.is_directory(&entries, &loc).ok()
@@ -4614,7 +4680,14 @@ impl NamespacedFs {
                 for (k, e) in tree.iter().enumerate() {
                     let parent = if k == 0 { m.id() } else { ids[&e.parent] };
                     let point = joined(&at, &relative(&top.point, &e.point));
-                    let mut copy = e.cloned(numbers, e.root.clone(), parent, point, false);
+                    let mut copy = e.cloned(
+                        numbers,
+                        e.root.clone(),
+                        parent,
+                        point,
+                        false,
+                        e.token.last.get(),
+                    );
                     copy.group = groups[k];
                     copy.master = masters[k];
                     copy.unbindable = false;
@@ -4762,7 +4835,8 @@ impl FileSystem for NamespacedFs {
                 };
                 // As `d_path` marks a removed file's name, also a mount's root.
                 let mut root = root;
-                if e.last.is_some() && !Self::root_is_there(self.files_of(e), e) {
+                let gone = |last: &Arc<LastSeen>| last.gone.load(Ordering::SeqCst);
+                if e.token.last.get().is_some_and(gone) && self.is_gone_still(e) {
                     root.extend_from_slice(b"//deleted");
                 }
                 // `show_mountinfo`'s optional fields.
@@ -5237,12 +5311,11 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, true, false, true)?;
         let (fs, at) = self.backing(&entries, &loc);
-        let stats = match fs.statfs(&at) {
+        let stats = if self.root_is_gone(&entries, &loc) {
             // Of the file system, which is there without the mount's root.
-            Err(e) if e == Errno::ENOENT && self.last_seen(&entries, &loc).is_some() => {
-                fs.statfs(self.entry(&entries, &loc).base().unwrap_or(b"/"))
-            }
-            stats => stats,
+            fs.statfs(self.entry(&entries, &loc).base().unwrap_or(b"/"))
+        } else {
+            fs.statfs(&at)
         };
         match loc.at.and_then(|i| entries[i].memory()) {
             Some(sb) => sb.stats(stats),

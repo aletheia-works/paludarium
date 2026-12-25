@@ -733,6 +733,35 @@ fn umount_by_a_link_from_the_process_directory() {
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
+/// A symbolic link to a bind mount whose source is removed takes a mount
+/// itself, unless `move_mount` is told to follow it (`MOVE_MOUNT_T_SYMLINKS`).
+#[test]
+fn a_link_to_a_removed_root_takes_a_moved_mount() {
+    const FOLLOW: u64 = 0x10;
+    let mut e = Env::new();
+    for path in ["/tmp/src", "/tmp/to", "/tmp/f"] {
+        e.make(path);
+    }
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    assert_eq!(e.two(88, "to", "/tmp/link"), 0); // symlink
+    for (from, to) in [
+        ("/tmp/f", "/tmp/f"),
+        ("/tmp/d", "/tmp/d"),
+        ("/tmp/src", "/tmp/to"),
+    ] {
+        let (from, to) = (e.put(0, from), e.put(1, to));
+        assert_eq!(e.call(165, [from, to, 0, 4096, 0]), 0);
+    }
+    assert_eq!(e.on(UNLINK, "/tmp/src", [0, 0]), 0);
+    let mut moved = |from: &str, flags| {
+        let (from, to) = (e.put(0, from), e.put(1, "/tmp/link"));
+        e.call(MOVE_MOUNT, [FDCWD, from, FDCWD, to, flags])
+    };
+    assert_eq!(moved("/tmp/d", FOLLOW), EINVAL);
+    assert_eq!(moved("/tmp/f", FOLLOW), ENOENT);
+    assert_eq!(moved("/tmp/d", 0), EINVAL);
+    assert_eq!(moved("/tmp/f", 0), 0);
+}
 /// The `exe` link of a process whose program no path names any more leads to
 /// a file still: it is no mount's root, for the calls that change one, holds
 /// no names, and neither takes a mount nor is bound.

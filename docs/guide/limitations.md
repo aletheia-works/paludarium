@@ -2499,12 +2499,15 @@ still follow 7.0 and are moving to master
   path, not the file itself (being implemented for files in memory). Once the source is
   removed, `stat` of the mount's place still tells of it as it was then (as it was when
   bound, if a program outside the emulator removed it from a host directory) and `umount2`
-  takes the mount away, but opening, `chmod` and `truncate` give `ENOENT`, and opening with
+  takes the mount away, and mountinfo marks its root `//deleted`, as Linux does (for one that a program outside removed, once
+  the mount's place was looked at). But opening,
+  `chmod`, `truncate` and `open_tree` give `ENOENT`, and opening with
   `O_CREAT` makes the source anew; Linux keeps the
   file with its contents, or the empty directory. Once another file or directory has the
-  source's name, by a rename over it or made anew, the mount shows that one: writes through
+  source's name, by a rename over it or made anew, the mount shows that one, without that
+  mark, and can be bound, moved and mounted on: writes through
   the mount go into the new file, and names made there into the new directory. Linux still
-  shows the old one, and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
+  shows the old one, marked `//deleted`. A descriptor's mount ID (`statx` with
   `AT_EMPTY_PATH`, fdinfo) is found by the path it was opened by, and so
   is the mount of a descriptor's events for fanotify's mount marks
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file

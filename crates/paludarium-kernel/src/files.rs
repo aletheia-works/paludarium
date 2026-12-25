@@ -14818,6 +14818,18 @@ fn task_link(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
     }
     target
 }
+/// The status of the directory of `/proc` a walk of `p` ends at, with the
+/// mode it was given, by the mount the walk is on there and no other: none
+/// where that is no proc file system, whatever it covers, or nothing in
+/// `/proc` was changed.
+fn proc_directory_seen(c: &Context<'_>, p: &[u8]) -> Option<FileStat> {
+    let at = generated_mount_at(&c.files.namespaced(), &c.files.root(), p)?;
+    if !in_proc(&at.file) {
+        return None;
+    }
+    let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
+    crate::proc_mounts::viewing(view, || crate::proc_nodes::directory(c.files, &at.file))
+}
 /// The file that opening guest path `p` gives, and the path its descriptor
 /// records: the generated files, a link in `/proc/self/fd` opened again,
 /// or the filesystem's file.
@@ -14843,18 +14855,8 @@ fn open_tmpfile(
         generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?.0
     } else {
         match c.files.fs().metadata(p, true) {
-            // `/proc` itself, unless another file system covers it, has the
-            // mode it was given.
-            Ok(dir) => match crate::proc_nodes::directory(c.files, b"/proc") {
-                Some(proc)
-                    if resolved(c.files, p).as_deref() == Some(b"/proc")
-                        && generated_mount_at(&c.files.namespaced(), &c.files.root(), b"/proc")
-                            .is_some() =>
-                {
-                    proc
-                }
-                _ => dir,
-            },
+            // The mode a directory of `/proc` has now is the kernel's to tell.
+            Ok(dir) => proc_directory_seen(c, p).unwrap_or(dir),
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, true, e)?;

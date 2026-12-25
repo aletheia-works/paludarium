@@ -2270,7 +2270,8 @@ still follow 7.0 and are moving to master
   (`RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`) in one taken away that goes through
   `self/..` is not told `EAGAIN`, as Linux tells it. Where a file system of another
   kind is mounted on `/proc`, the names in it are looked for in the kernel's own
-  (`ENOENT`). What `openat2` with
+  (`ENOENT`), and `stat`, `chmod`, `chown` and `utimensat` of `/proc` itself reach
+  the proc file system it covers. What `openat2` with
   `RESOLVE_*` flags opens from a descriptor of a bind mount of the kernel's own
   `/proc`, or of a directory in it, does not keep that mount in use: once the
   descriptor is closed, `umount2` takes the mount away, where Linux gives

@@ -82,23 +82,38 @@ impl Interest {
             None if self.keyed => crate::syscalls::woke(self.events, self.seen, now),
             None => now != self.seen,
         };
-        // One that is ready though it woke for nothing it waits for. What
-        // `EPOLLPRI` tells of wakes whoever is to hear of it: a terminal's
-        // master wakes for `EPOLLIN` alone as its packet mode tells of the
-        // output's stop and start, so one that waits for `EPOLLPRI` is not
-        // told of those (`pty_stop`). Nor is one that waits for
-        // `EPOLLWRNORM` alone told of a terminal's room to write.
+        let unwoken = !woken && self.ready_unwoken(ready);
+        (woken || unwoken).then_some(Found { at: None, unwoken })
+    }
+    /// As [`Self::look`], for a file that a wait looks at though it did not
+    /// ask, as it does not tell of every change: it asks for each wake-up, so
+    /// its place on the list is read only if it is ready.
+    fn look_unasked(&self) -> Option<Found> {
+        let Some(wakes) = &self.wakes else {
+            return self.look();
+        };
+        let ready = self.file.upgrade()?.readiness().ok()?;
+        self.ready_unwoken(ready).then(|| {
+            let at = wakes.get();
+            Found {
+                at,
+                unwoken: at.is_none(),
+            }
+        })
+    }
+    /// Whether it is `ready` though it woke for nothing it waits for. What
+    /// `EPOLLPRI` tells of wakes whoever is to hear of it: a terminal's
+    /// master wakes for `EPOLLIN` alone as its packet mode tells of the
+    /// output's stop and start, so one that waits for `EPOLLPRI` is not
+    /// told of those (`pty_stop`). Nor is one that waits for `EPOLLWRNORM`
+    /// alone told of a terminal's room to write.
+    fn ready_unwoken(&self, (mask, input, output): (u32, u64, u64)) -> bool {
         let silent = if self.wakes.is_some() {
             !(crate::events::PRI | WRNORM)
         } else {
             !0
         };
-        let unwoken = !woken
-            && !self.keyed
-            && self
-                .reported((ready.0 & silent, ready.1, ready.2))
-                .is_some();
-        (woken || unwoken).then_some(Found { at: None, unwoken })
+        !self.keyed && self.reported((mask & silent, input, output)).is_some()
     }
     /// When its file first woke for what it waits for since it was last
     /// polled: its place on the ready list, whether or not the file is still
@@ -244,8 +259,8 @@ impl State {
     /// connection to the host, and a file that does not note it is listed
     /// as a wait finds it.
     ///
-    /// It looks at the files that told of a change and at those that do not
-    /// tell of every one. One on the list already is polled before it leaves
+    /// It looks at the files that woke or told of a change, and at those that
+    /// do not tell of every one. One on the list already is polled before it leaves
     /// it, and a one-shot that fired is polled as `epoll_ctl` arms it again,
     /// so neither needs a look, nor to ask for one until then.
     fn listen(&mut self) -> HashSet<Key> {
@@ -269,7 +284,7 @@ impl State {
         if self.untold.len() * 4 >= self.interests.len() {
             for (&key, i) in &self.interests {
                 if off(i) {
-                    match i.look() {
+                    match i.look_unasked() {
                         Some(f) => found.push((key, f)),
                         None if i.file.strong_count() == 0 => closed.push(key),
                         None => {}
@@ -279,7 +294,7 @@ impl State {
         } else {
             for &key in &self.untold {
                 if let Some(i) = self.interests.get(&key).filter(|i| off(i)) {
-                    match i.look() {
+                    match i.look_unasked() {
                         Some(f) => found.push((key, f)),
                         None if i.file.strong_count() == 0 => closed.push(key),
                         None => {}
@@ -448,11 +463,7 @@ impl EpollInstance {
                 // and list it if it is ready. The file is watched first, so
                 // that a change after the poll is heard.
                 let told = file.tells_every_change();
-                let first = Arc::new(if told {
-                    FirstWakes::queued_on(&state.woken, key, events)
-                } else {
-                    FirstWakes::of(events)
-                });
+                let first = Arc::new(FirstWakes::queued_on(&state.woken, key, events));
                 let wakes = file.watch_wakes(&first).then_some(first);
                 let told = told && wakes.is_some();
                 // `ep_modify` leaves one on the list where it is, and one

@@ -2889,7 +2889,7 @@ enum Connection {
 /// A DNS query the stub owes an answer, as one datagram from `from`.
 struct Query {
     from: SocketAddr,
-    /// Its place among what the socket has received (`State::received`).
+    /// Its place among what the socket has received ([`Came::received`]).
     seq: u64,
     id: [u8; 2],
     /// The header's flags word, the question as sent, and its name.
@@ -2980,6 +2980,19 @@ enum Step<'a> {
     /// page, how many sends made it, and the size of its segments.
     Push(&'a [u8], Option<Arc<PageHold>>, u32, u16),
 }
+/// What a socket counts of its changes itself, together, as each look at an
+/// idle UDP socket reads both.
+#[derive(Default)]
+struct Came {
+    /// How many datagrams and queries have come, which orders them, and how
+    /// many of the queries' answers were read, which [`InetSocket::changes`]
+    /// counts from when they came.
+    received: u64,
+    /// How many of its wake-ups were for something that no other count shows:
+    /// its own shutdown, an error, a disconnect. Counted under the lock as
+    /// that changes ([`InetSocket::changes`]).
+    others: u64,
+}
 
 #[derive(Default)]
 struct State {
@@ -3062,14 +3075,7 @@ struct State {
     /// `reader_queue`, which reads take from; those that came since wait
     /// in `sk_receive_queue` until they are moved over ([`refill`]).
     reader: usize,
-    /// How many datagrams and queries have come, which orders them.
-    received: u64,
-    /// How many of the queries' answers were read.
-    answers_read: u64,
-    /// How many of its wake-ups were for something that no other count shows:
-    /// its own shutdown, an error, a disconnect. Counted under the lock as
-    /// that changes ([`InetSocket::changes`]).
-    others: u64,
+    came: Came,
     /// The socket filter and its lock (`sk_filter`, `SOCK_FILTER_LOCKED`).
     filtering: crate::sockets::FilterSlot,
     /// A connected socket's last IPv4 ID, from the random one `connect`
@@ -4514,7 +4520,7 @@ impl InetSocket {
             None => {}
         }
         let more = !s.errors.is_empty();
-        s.others += u64::from(more);
+        s.came.others += u64::from(more);
         drop(s);
         if more {
             self.report_error();
@@ -4665,21 +4671,29 @@ impl InetSocket {
     fn changes(s: &State) -> (u64, u64) {
         if let Some(listen) = &s.listen {
             return (
-                s.others + listen.arrivals + listen.opened() as u64,
-                s.others,
+                s.came.others + listen.arrivals + listen.opened() as u64,
+                s.came.others,
             );
         }
         if let Some(stream) = &s.stream {
             let ready = stream.readiness();
             let input = ready.arrivals + Self::urgent_bytes(s);
-            return (s.others + input, s.others + ready.departures);
+            return (s.came.others + input, s.came.others + ready.departures);
         }
-        let answered = s.queries.iter().filter(|query| match &query.answer {
-            Answer::Now(_) => true,
-            Answer::Lookup(lookup) => lookup.done(),
-        });
-        let answers = s.answers_read + answered.count() as u64;
-        (s.others + s.received + answers, s.others)
+        Self::datagram_changes(s)
+    }
+    /// [`Self::changes`] of a UDP socket, which has no more to look at.
+    #[inline]
+    fn datagram_changes(s: &State) -> (u64, u64) {
+        let mut input = s.came.others + s.came.received;
+        if !s.queries.is_empty() {
+            let answered = s.queries.iter().filter(|query| match &query.answer {
+                Answer::Now(_) => true,
+                Answer::Lookup(lookup) => lookup.done(),
+            });
+            input += answered.count() as u64;
+        }
+        (input, s.came.others)
     }
     /// Tells of an error (`sk_error_report`).
     fn report_error(&self) {
@@ -4808,7 +4822,7 @@ impl InetSocket {
             return;
         }
         s.error = Some(errno);
-        s.others += 1;
+        s.came.others += 1;
         drop(s);
         self.report_error();
     }
@@ -5666,7 +5680,7 @@ impl InetSocket {
         if self.datagram {
             s.read_shut |= how != 1;
             s.write_shut |= how != 0;
-            s.others += 1;
+            s.came.others += 1;
             let connected = s.peer.is_some();
             drop(s);
             self.signals.waiters().woke_all();
@@ -5699,7 +5713,7 @@ impl InetSocket {
                 if how != 0 {
                     stream.shutdown_write();
                 }
-                s.others += 1;
+                s.came.others += 1;
                 // `inet_shutdown` wakes every waiter, whichever way it was.
                 self.signals.waiters().woke_all();
                 self.hub.changed();
@@ -6801,8 +6815,8 @@ impl InetSocket {
         let mut s = self.lock();
         for (mut query, size) in queries {
             query.held = held.split(size);
-            query.seq = s.received;
-            s.received += 1;
+            query.seq = s.came.received;
+            s.came.received += 1;
             start_lookup(&self.network, self.host.as_ref(), &mut query);
             // An answer signals POLL_IN as a datagram's arrival does, and
             // then wakes this socket's waits, so that a poll the answer ends
@@ -6945,8 +6959,8 @@ impl InetSocket {
             return;
         };
         let mut s = self.lock();
-        let seq = s.received;
-        s.received += 1;
+        let seq = s.came.received;
+        s.came.received += 1;
         s.inbox.push_back(Datagram {
             from: one.from,
             seq,
@@ -7127,7 +7141,7 @@ impl InetSocket {
         if !peek {
             if answer {
                 s.queries.pop_front();
-                s.answers_read += 1;
+                s.came.received += 1;
                 paludarium_host::net::fit(&mut s.queries);
             } else {
                 take(&mut s, receive_buffer);
@@ -9039,7 +9053,7 @@ impl InetSocket {
     fn renew(&self, s: &mut State) {
         let counted = Self::changes(s);
         let mut old = std::mem::take(s);
-        s.others = counted.0.max(counted.1) + 1;
+        s.came.others = counted.0.max(counted.1) + 1;
         s.soft_error = old.soft_error;
         s.error = old.stream.as_ref().and_then(|stream| {
             let ends = match stream.phase() {
@@ -9244,7 +9258,7 @@ impl FileHandle for InetSocket {
             let mut s = self.lock();
             // Before what they count, which a lookup's answer may change
             // meanwhile: too low, they report a wake-up, and too high lose one.
-            let (input, output) = Self::changes(&s);
+            let (input, output) = Self::datagram_changes(&s);
             // `udp_poll` of a blocking socket not shut for reading looks at
             // the first datagram (`first_packet_length`), which moves those
             // that have come to an empty reader's queue.
@@ -9295,7 +9309,7 @@ impl FileHandle for InetSocket {
         Self::collect_stamps(&mut s);
         let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
         let (Some(stream), Some((ready, phase))) = (s.stream.clone(), read) else {
-            return Ok((OUT | POLLHUP | error, s.others, s.others));
+            return Ok((OUT | POLLHUP | error, s.came.others, s.came.others));
         };
         // An urgent byte waiting is `POLLPRI`; not inline, a read at its mark
         // needs a byte past it (`tcp_poll`).
@@ -9328,8 +9342,8 @@ impl FileHandle for InetSocket {
         };
         Ok((
             mask | error,
-            s.others + ready.arrivals + urgent_bytes,
-            s.others + ready.departures,
+            s.came.others + ready.arrivals + urgent_bytes,
+            s.came.others + ready.departures,
         ))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -10722,7 +10736,7 @@ fn queue_held_error(s: &mut State, options: &Options, error: QueuedError) -> boo
         return false;
     }
     s.rmem += error.size;
-    s.others += 1;
+    s.came.others += 1;
     s.errors.push_back(error);
     true
 }
@@ -10854,7 +10868,7 @@ fn count(arriving: &[Arriving<'_>], stamps: Option<&mut Stamps<'_>>) -> Result<H
             };
             stamp._held = held;
             s.rmem += stamp.size;
-            s.others += 1;
+            s.came.others += 1;
             s.errors.push_back(stamp);
             stamps.queued += 1;
         }

@@ -8,6 +8,7 @@ logs/<suite>.ignored and logs/<suite>.log. It fails for a case that fails and is
 not listed, for a listed case that passes, is ignored or does not exist, for a
 suite that did not end and when the virtual machine did not start them. Of each new difference, up to
 SHOWN of them, it prints what the harness said of it, the lines that differ. It
+fails too, with other words, for a case the kernel locked up in (LOCKUP). It
 also says, without failing, when the kernel's version is not the one the
 emulator reports.
 """
@@ -29,9 +30,11 @@ REPORTED = Path(__file__).parents[2] / "crates/paludarium-types/src/lib.rs"
 # other cases end as filtered out: diff_signals_time's clock_sets, which set
 # the clock, and diff_processes' task_limits, which set kernel.threads-max, and
 # so run last and alone; and diff_processes itself, without the cases of
-# side-by-side.txt, which run first, each with a log of its own (SIDE_BY_SIDE).
+# side-by-side.txt, which run first, each with a log of its own (SIDE_BY_SIDE), and
+# without the one that can lock the kernel up, which runs after all else (LOCKUP).
 SIDE_BY_SIDE = "side_by_side"
-FILTERED = {"clock_sets", "task_limits", "diff_processes", SIDE_BY_SIDE}
+LOCKUP = "perf_throttle"
+FILTERED = {"clock_sets", "task_limits", "diff_processes", SIDE_BY_SIDE, LOCKUP}
 
 # The new differences whose lines are printed, how many lines of each, which holds
 # every row the harness shows of both outputs, and of all, cut to how many
@@ -140,31 +143,59 @@ def apart(cases, logs):
     return names, uncounted, why
 
 
+def locked_up(log, messages):
+    """Whether LOCKUP's case, whose log this is, has no result because the
+    kernel locked up in its guest, as the kernel's `messages` while it ran say:
+    its native run did not end in time, or the case did not. A failure that is
+    not of time, such as an output that differs, is one whatever the kernel
+    said."""
+    if not re.search(r"soft lockup - CPU#\d+ stuck for \d+s! \[perf:\d+\]", messages):
+        return False
+    if re.search(r"^(stdout|stderr|exit status) differs", log, re.M):
+        return False
+    return not RESULT.search(log) or bool(re.search(r'"native run of \S+ timed out"', log))
+
+
 def missing(suites, every):
-    """The problems if diff_processes and side_by_side together are not `every`
-    case of the binary, each once. If diff_processes did not start, that is
-    said once and not of each of its cases."""
-    main, side = (suites.get(name, (set(),))[0] for name in ("diff_processes", SIDE_BY_SIDE))
+    """The problems if diff_processes, side_by_side and LOCKUP together are not
+    `every` case of the binary, each once. If diff_processes did not start, that
+    is said once and not of each of its cases."""
+    main, side, last = (
+        suites.get(name, (set(),))[0] for name in ("diff_processes", SIDE_BY_SIDE, LOCKUP)
+    )
     return [
         f"{case}: {what}"
         for cases, what in (
             (
-                every - main - side if "diff_processes" in suites else (),
-                "in neither diff_processes nor side_by_side",
+                every - main - side - last if "diff_processes" in suites else (),
+                f"in none of diff_processes, side_by_side and {LOCKUP}",
             ),
             (main & side, "in both diff_processes and side_by_side"),
+            (main & last, f"in both diff_processes and {LOCKUP}"),
+            (side & last, f"in both side_by_side and {LOCKUP}"),
             (side - every, "in side-by-side.txt, but there is no such case"),
+            (last - every, f"run as {LOCKUP}, but there is no such case"),
         )
         for case in sorted(cases)
     ]
 
 
-def judge(suites, listed):
+def judge(suites, listed, messages=""):
     """The problems, how many cases ran and failed, and the suites not counted,
-    or not all of whose cases are."""
+    or not all of whose cases are. The `messages` are the kernel's while LOCKUP
+    ran: a case it locked up in has no result, which is a problem and no
+    difference."""
     problems, ran, failures, new, uncounted, room = [], 0, 0, 0, [], ALL_LINES
     for suite, (cases, ignored, log) in sorted(suites.items()):
         left = set()
+        if suite == LOCKUP and locked_up(log, messages):
+            problems.append(
+                f"{suite}: not measured, as the kernel locked up while it ran (the artifact's"
+                f" logs/{suite}.dmesg). This says nothing of the other cases; a change to perf"
+                " events needs a run that measures it"
+            )
+            uncounted.append(suite)
+            continue
         if isinstance(log, dict):
             failed, left, why = apart(cases, log)
             problems += [f"{suite}: {broken}" for broken in why]
@@ -310,6 +341,68 @@ def self_test():
         raise AssertionError("each case in one part must pass")
     if missing({SIDE_BY_SIDE: ({"c"},)}, {"a", "b", "c"}):
         raise AssertionError("a suite that did not start must not be said of each case")
+    if [line.split(": ")[1] for line in missing({**parts, LOCKUP: ({"a", "z"},)}, set("abcz"))] != [
+        "in both diff_processes and side_by_side",
+        f"in both diff_processes and {LOCKUP}",
+    ]:
+        raise AssertionError("the case that runs last is not told from the others")
+    alone = {"diff_processes": ({"a"},), SIDE_BY_SIDE: ({"b"},)}
+    for last, every, wanted_problem in (
+        ({"c"}, "abc", None),
+        (set(), "abc", "c: in none of"),
+        ({"c"}, "ab", "c: run as"),
+    ):
+        problems = missing({**alone, LOCKUP: (last,)}, set(every))
+        if (len(problems), wanted_problem or "") != (
+            int(wanted_problem is not None),
+            "".join(problems)[: len(wanted_problem or "")],
+        ):
+            raise AssertionError(f"wanted {wanted_problem}: {problems}")
+    # The kernel locking up in LOCKUP's case is no difference, and no pass.
+    locked = "[  9.1] watchdog: BUG: soft lockup - CPU#0 stuck for 22s! [perf:17]\n"
+    late = (
+        "thread 'a' (7) panicked at x.rs:1:2:\ncalled `Result::unwrap()` on an `Err` value:"
+        ' "native run of /usr/bin/sudo timed out"\n'
+    )
+    emulated = late.replace("native run", "emulated run")
+    fails, passes = log("a", passed=0, filtered=9), log(filtered=9)
+    for text, said_by_kernel, wanted_problem in (
+        (late + fails, locked, "not measured"),
+        ("noise\n", locked, "not measured"),
+        ("", locked, "not measured"),
+        # A normal failure, with a lockup or without one.
+        (late + fails, "", "a new difference"),
+        (late + fails, "[  9.1] rcu: a stall\n", "a new difference"),
+        (late + fails, locked.replace("perf", "tcp"), "a new difference"),
+        (emulated + fails, locked, "a new difference"),
+        (differs + fails, locked, "a new difference"),
+        (differs + late + fails, locked.replace("22s", "131s"), "a new difference"),
+        # One that did not run, and one that passed.
+        ("noise\n", "", "did not end"),
+        (log(passed=0, filtered=10), locked, "0 cases ended, of 1"),
+        (passes, "", None),
+        (passes, locked, None),
+    ):
+        for listed in ({}, {(LOCKUP, "a"): "r"}):
+            suites = {LOCKUP: ({"a"}, none, text), "s": (two, none, log(passed=2))}
+            problems, ran, failures, uncounted = judge(suites, listed, said_by_kernel)
+            wanted_now = wanted_problem
+            if listed and wanted_problem in (None, "a new difference"):
+                wanted_now = None if wanted_problem else "no longer differs"
+            if len(problems) != (wanted_now is not None) or (wanted_now or "") not in "".join(
+                problems
+            ):
+                raise AssertionError(f"wanted {wanted_now}: {problems}")
+            measured = wanted_problem in (None, "a new difference")
+            if (ran, failures, uncounted) != (
+                2 + measured,
+                int(wanted_problem == "a new difference"),
+                [] if measured else [LOCKUP],
+            ):
+                raise AssertionError(f"wrong count for {wanted_problem}: {ran} {uncounted}")
+    # The same in another suite is a failure like any other.
+    if "a new difference" not in judge({"s": (two, none, late + log("a"))}, {}, locked)[0][0]:
+        raise AssertionError("a lockup excuses another suite")
     # What a guest writes neither is a workflow command, ends the block or a
     # line, nor reaches a terminal.
     for line, safe in (
@@ -400,7 +493,9 @@ def main():
         return 1
     suites = load(results)
     wanted = {line.split()[0] for line in (results / "logs/tests.list").read_text().splitlines()}
-    problems, ran, failures, uncounted = judge(suites, listed)
+    messages = results / f"logs/{LOCKUP}.dmesg"
+    messages = messages.read_text(encoding="utf-8", errors="replace") if messages.exists() else ""
+    problems, ran, failures, uncounted = judge(suites, listed, messages)
     every = results / "logs/diff_processes.all"
     if every.exists():
         problems += missing(suites, set(every.read_text(encoding="utf-8").split()))

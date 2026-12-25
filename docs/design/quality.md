@@ -263,12 +263,20 @@ it ends. Everywhere else the cases are ignored, and no helper or FIFO is made.
 `kernel.threads-max` to 1, at which nothing on the machine makes a task, and
 the guest puts it back as each row ends.
 
+`perf_throttle` of `diff_processes` runs after all else, as a suite of its own. On
+Linux 7.4 it now and then locks up a CPU for minutes on the native side, and every
+case after it then fails too. If the kernel logs a soft lockup of its guest while it
+runs, and the case ends for lack of time, the job says "not measured" rather than a
+new difference. It still fails: a case that was not measured never counts as
+passed, but the results of all the others hold. A pull request that changes perf
+events needs a run that measures it.
+
 `ci/latest-kernel/side-by-side.txt` names the cases of `diff_processes` that take
 seconds and mostly sleep. They run first, four at a time, each in a process of its
-own with a log of its own, and show as the suite `side_by_side`; all the others
+own with a log of its own, and show as the suite `side_by_side`; the others
 run one at a time, as in the `differential` job. Only a case that shares nothing
 with the rest of the machine, and has no short time limits, may be in that list.
-The job fails if a case is in neither part, or in both.
+The job fails if a case is in none of these parts, or in two.
 
 A case of `diff_processes` marked `latest` must match only in this job, for
 what only Linux master has:

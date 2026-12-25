@@ -24,8 +24,9 @@ dump() {
 cp tests.list /vm/logs/
 # First the cases of diff_processes that mostly sleep (side-by-side.txt), a few at
 # a time, each in a process of its own with a log of its own. The suite itself
-# then runs all the others, one at a time. differences.py checks that each case
-# is in one of the two.
+# then runs all the others, one at a time, but for $lockup_case, which runs at the
+# very end. differences.py checks that each case is in one of the three.
+lockup_case=linux::perf_throttle
 binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
 "./$binary" --list 2> /dev/null | sed -n 's/: test$//p' > /vm/logs/diff_processes.all
 grep '^linux::' ci/latest-kernel/side-by-side.txt > /vm/logs/side_by_side.cases
@@ -53,7 +54,9 @@ while read -r name binary; do
   others=()
   if [ "$name" = diff_processes ]; then
     grep -vxF -f /vm/logs/side_by_side.cases /vm/logs/diff_processes.all > /vm/logs/diff_processes.cases
+    sed -i "/^$lockup_case\$/d" /vm/logs/diff_processes.cases
     while read -r case; do others+=(--skip "$case"); done < /vm/logs/side_by_side.cases
+    others+=(--skip "$lockup_case")
     others+=(--exact)
   fi
   started=$SECONDS
@@ -81,7 +84,7 @@ while read -r name binary; do
   wait $suite
   say "$name ended with $? after $((SECONDS - started)) s: $(grep -aE '^test result:' "$log" | tail -1)"
 done < tests.list
-# Last and alone, the rows that set the realtime clock (diff_signals_time's
+# After them and alone, the rows that set the realtime clock (diff_signals_time's
 # clock_sets, ignored everywhere else), through the root helper, which puts
 # the clock back as it ends.
 clock=/run/paludarium-clock
@@ -132,4 +135,27 @@ if [ -s /vm/logs/task_limits.cases ]; then
 else
   say "task_limits: no cases listed"
   echo "no task_limits cases listed" > /vm/logs/task_limits.log
+fi
+# At the very end, the case that throttles perf events, in the suite perf_throttle:
+# on Linux 7.4 it now and then locks up a CPU for minutes, on the native side, and
+# every case after it then fails. If it fails, the kernel's messages from its start
+# on, which a line written there marks, go to perf_throttle.dmesg, by which
+# differences.py tells a lockup from a difference.
+echo "$lockup_case" > /vm/logs/perf_throttle.cases
+: > /vm/logs/perf_throttle.ignored
+mark="paludarium: $lockup_case starts"
+echo "$mark" | sudo -n tee /dev/kmsg > /dev/null
+say "perf_throttle started"
+started=$SECONDS
+(cd crates/paludarium-harness && PALUDARIUM_GUESTS_BUILT=1 timeout -k 10 200 "$root/$binary" \
+  --exact "$lockup_case" --nocapture < /dev/null) > /vm/logs/perf_throttle.log 2>&1
+status=$?
+say "perf_throttle ended with $status after $((SECONDS - started)) s: $(grep -aE '^test result:' /vm/logs/perf_throttle.log | tail -1)"
+if [ $status -ne 0 ]; then
+  # The kernel tells of a lockup only some time after it began, minutes at worst.
+  for _ in $(seq 180); do
+    sudo -n dmesg | sed "1,/$mark/d" > /vm/logs/perf_throttle.dmesg
+    grep -qa 'soft lockup' /vm/logs/perf_throttle.dmesg && break
+    sleep 1
+  done
 fi

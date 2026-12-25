@@ -32,6 +32,21 @@ fn handle(stream: StreamId) -> Option<std::fs::File> {
     owned.ok().map(std::fs::File::from)
 }
 
+/// Calls `call` with the host's descriptor of `stream` itself.
+#[cfg(unix)]
+fn borrowed<T>(
+    stream: StreamId,
+    call: impl FnOnce(std::os::fd::BorrowedFd<'_>) -> Result<T, rustix::io::Errno>,
+) -> Result<T, Errno> {
+    use std::os::fd::AsFd as _;
+    let result = match stream {
+        StreamId::Stdin => call(io::stdin().as_fd()),
+        StreamId::Stdout => call(io::stdout().as_fd()),
+        StreamId::Stderr => call(io::stderr().as_fd()),
+    };
+    result.map_err(|e| crate::errno_from_io(&io::Error::from(e)))
+}
+
 /// What `fstat` of the host's descriptor finds: on a Unix host the whole
 /// `stat` (a device's number in the host's encoding, which none is passed
 /// on, as for a mounted host directory); on Windows only whether it is a
@@ -84,8 +99,7 @@ pub(crate) fn seek(stream: StreamId, offset: i64, whence: u32) -> Result<u64, Er
             4 => SeekFrom::Hole(u64::try_from(offset).map_err(|_| Errno(6))?),
             _ => return Err(Errno::EINVAL),
         };
-        let file = handle(stream).ok_or(Errno::EBADF)?;
-        rustix::fs::seek(&file, from).map_err(|e| crate::errno_from_io(&io::Error::from(e)))
+        borrowed(stream, |file| rustix::fs::seek(file, from))
     }
     #[cfg(windows)]
     {
@@ -99,8 +113,7 @@ pub(crate) fn seek(stream: StreamId, offset: i64, whence: u32) -> Result<u64, Er
 pub(crate) fn read_at(offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
     #[cfg(unix)]
     {
-        let file = handle(StreamId::Stdin).ok_or(Errno::EBADF)?;
-        rustix::io::pread(&file, buf, offset).map_err(|e| crate::errno_from_io(&io::Error::from(e)))
+        borrowed(StreamId::Stdin, |file| rustix::io::pread(file, buf, offset))
     }
     #[cfg(windows)]
     {
@@ -124,9 +137,7 @@ pub(crate) fn write_at(channel: u32, offset: u64, buf: &[u8]) -> Result<usize, E
         };
         let mut out = io::stdout().lock();
         out.flush().map_err(|e| crate::errno_from_io(&e))?;
-        let file = handle(stream).ok_or(Errno::EBADF)?;
-        rustix::io::pwrite(&file, buf, offset)
-            .map_err(|e| crate::errno_from_io(&io::Error::from(e)))
+        borrowed(stream, |file| rustix::io::pwrite(file, buf, offset))
     }
     #[cfg(windows)]
     {

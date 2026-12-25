@@ -21,9 +21,9 @@
 //!   lets one with `CAP_BPF` alone, or anyone when
 //!   `kernel.unprivileged_bpf_disabled` is 0, load a socket filter, and
 //!   checks it more strictly);
-//! - a BTF object (`prog_btf_fd` with func or line info, or CO-RE
-//!   relocations) and a signature are refused: the emulator has no BTF
-//!   objects or keys, so an `fd_array` holds maps alone;
+//! - a BTF (`prog_btf_fd` with func or line info, or CO-RE relocations)
+//!   and a signature are refused: no program takes a BTF yet, and the
+//!   emulator has no keys, so an `fd_array` holds maps alone;
 //! - what the verifier does not check yet ([`crate::bpf_verifier`]).
 //!
 //! The log gets the line of the check that refuses a program and the
@@ -307,8 +307,8 @@ fn may_load(c: &Context<'_>, attr: &[u8]) -> Result<(), Errno> {
     };
     let unprivileged = matches!(kind, kind::SOCKET_FILTER | kind::CGROUP_SKB);
     let attached = [
-        // What it would attach to: a program, or else BTF, of which there
-        // is none here.
+        // What it would attach to: a program, or else a type of the
+        // kernel's BTF, which there is none of here.
         half(attr, 112) != 0,
         half(attr, 108) != 0,
         TRACING_MULTI.contains(&half(attr, 68)),
@@ -470,8 +470,8 @@ fn verify(
         // The most a chain of calls takes (`max_stack_depth`), and a line
         // for each function, as master writes them (c2e6c7de8830); the
         // test machines' 7.0 has each function's stack on this line, before
-        // the most. A function's name comes from BTF, which there is none
-        // of, and with no BTF none is global.
+        // the most. A function's name comes from its program's BTF, which
+        // none has yet, and with no BTF none is global.
         lines.push(format!("stack depth max {max}"));
         for (i, f) in functions.iter().enumerate() {
             let kind = if i == 0 { "main" } else { "static" };
@@ -516,8 +516,8 @@ fn verify(
 }
 
 /// The checks `bpf_check` makes after `process_fd_array` and before the
-/// instructions: the signature (master's place) and BTF. The emulator has
-/// no BTF objects and no keys.
+/// instructions: the signature (master's place) and BTF. No program takes a
+/// BTF yet, and the emulator has no keys.
 fn late(c: &Context<'_>, attr: &[u8]) -> Result<(), (Errno, String)> {
     let refuse = |errno: Errno, line: &str| Err((errno, line.to_owned()));
     let signature = word(attr, 152);

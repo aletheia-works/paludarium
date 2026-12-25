@@ -463,7 +463,7 @@ impl Template {
         }
     }
     /// The template type's `map_meta_equal`: `bpf_map_meta_equal`'s type,
-    /// sizes and flags (there is no BTF to compare), and for an array
+    /// sizes and flags (no map has a BTF to compare), and for an array
     /// (`array_map_meta_equal`) its entries too, unless the template has
     /// `BPF_F_INNER_MAP`.
     fn fits(&self, map: &Map) -> bool {
@@ -852,7 +852,7 @@ fn build(c: &mut Context<'_>, attr: &[u8]) -> Result<Map, Refusal> {
     // What the map is called and who may use it, once there is room for it.
     map.name = name(&attr[28..44]).map_err(|errno| Refusal::new(errno, "Invalid map_name.\n"))?;
     if attr[52..64].iter().any(|&b| b != 0) {
-        // Types of its key and value, and no file is BTF.
+        // Types of its key and value: no map takes a BTF yet.
         let errno = not_an_object(c, half(attr, 48));
         return Err(Refusal::new(errno, "Invalid btf_fd.\n"));
     }

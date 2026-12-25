@@ -843,6 +843,8 @@ mod linux {
         cpus_allowed_memory_nodes => ("memory-nodes", "cpus-allowed", latest),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
         dev_mounts => ("dev-mounts", "dev-mounts", root),
+        // Mounts in a user namespace of its own, whose maps take root's number.
+        dir_in_tree => ("dir-in-tree", "dir-in-tree", root),
         // Mounts a tmpfs and a devtmpfs in a namespace it makes, and makes and
         // removes names of its own in /dev.
         directory_sizes => ("directory-sizes", "directory-sizes", root),

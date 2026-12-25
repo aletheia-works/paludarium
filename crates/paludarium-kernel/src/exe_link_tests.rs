@@ -490,6 +490,58 @@ fn a_file_of_a_tree_is_copied_while_its_mount_is_the_callers() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The mount calls by a directory's descriptor, also past another link of `/proc`,
+/// once its mount was unmounted while a working directory is on it: the
+/// directory is no mount's to change, and names below it are looked up first.
+#[test]
+fn names_below_a_directory_of_an_unmounted_mount_are_looked_up() {
+    const OPENAT: u64 = 257;
+    let mut e = Env::new();
+    e.make(PROGRAM);
+    for path in ["/tmp/to", "/tmp/m/d/h", "/tmp/onto"] {
+        assert_eq!(e.on(83, path, [0o755, 0]), 0); // mkdir
+    }
+    let path = e.put(0, "/tmp/m");
+    let tree = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]) as u64;
+    let path = e.put(0, "d");
+    let held = e.call(OPENAT, [tree, path, PATH, 0, 0]);
+    assert!(held >= 0, "{held}");
+    let (empty, to) = (e.put(0, ""), e.put(1, "/tmp/to"));
+    assert_eq!(e.call(429, [tree, empty, HERE, to, 4]), 0); // move_mount
+    assert_eq!(e.on(80, "/tmp/to", [0, 0]), 0); // chdir
+    assert_eq!(e.on(UMOUNT2, "/tmp/to", [2, 0]), 0);
+    let mut wrong = Vec::new();
+    let links = ["/proc/self/fd", "/proc/self/root/proc/self/fd"];
+    for (link, (below, all)) in links.into_iter().flat_map(|link| {
+        [
+            ("", -22),
+            ("/", -22),
+            ("/h", -22),
+            ("/h/", -22),
+            ("/none", -2),
+            ("/prog/", -20),
+            ("/prog/x", -20),
+        ]
+        .map(|row| (link, row))
+    }) {
+        let name = format!("{link}/{held}{below}");
+        let path = e.put(0, &name);
+        let got = [
+            e.call(OPEN_TREE, [HERE, path, 1, 0, 0]),
+            e.call(OPEN_TREE, [HERE, path, 2, 0, 0]),
+            e.call(433, [HERE, path, 0, 0, 0]), // fspick
+            e.on(UMOUNT2, &name, [2, 0]),
+            e.bind(&name, "/tmp/onto"),
+        ];
+        // Nothing can be mounted there.
+        let onto = e.bind("/tmp/m/d", &name);
+        if got != [all; 5] || onto != if all == -20 { -20 } else { -2 } {
+            wrong.push(format!("{name:?}: {got:?}, onto {onto}, not {all}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Copies of a removed file, of one another and closed in every order: each
 /// counts from its call to the close of its own descriptor, whatever was
 /// copied from it or opened through it.

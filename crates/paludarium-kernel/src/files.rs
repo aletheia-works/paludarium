@@ -2886,6 +2886,11 @@ pub(crate) fn leads_to_file(c: &Context<'_>, dir: u64, ptr: u64) -> bool {
 pub(crate) fn names_removed(c: &Context<'_>, dir: u64, ptr: u64, follow: bool) -> bool {
     string(c, ptr).is_ok_and(|raw| mount_walk::to_removed(c, dir, &single_slashes(raw), follow))
 }
+/// Whether [`names_removed`] is of a directory, which a descriptor holds on a
+/// mount that was unmounted.
+pub(crate) fn names_left(c: &Context<'_>, dir: u64, ptr: u64, follow: bool) -> bool {
+    string(c, ptr).is_ok_and(|raw| mount_walk::to_left(c, dir, &single_slashes(raw), follow))
+}
 /// [`mount_name`] of the path at `ptr`, its last link followed.
 fn mount_name_at(c: &Context<'_>, ptr: u64) -> Result<Vec<u8>, Errno> {
     mount_name(c, AT_FDCWD, string(c, ptr)?, true)

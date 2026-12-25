@@ -542,8 +542,7 @@ still follow 7.0 and are moving to master
   Linux's, and are being implemented. To write `/proc/<pid>` itself is
   `EPERM` on Linux, where here its mode decides. The process's own `fd` and
   `map_files` let it do anything on Linux, where here a mode or an owner may
-  refuse it (`EACCES`). To execute `exe` is `EACCES` here for a program Linux
-  lets be executed. `..` after another task's `fd`, `fdinfo` or `map_files`,
+  refuse it (`EACCES`). `..` after another task's `fd`, `fdinfo` or `map_files`,
   and a name looked up from a descriptor of one, is `EACCES` on Linux for who
   may not look in it, where here the first is found and the second `ENOENT`.
   In another `proc` mount than `/proc`, `cwd/` and `root/` of `self`, and
@@ -2360,7 +2359,13 @@ still follow 7.0 and are moving to master
   descriptor and a program run from it keep the names they had in the tree,
   where Linux finds the files and names them where the tree is, or as removed
   once they are; a bind of either, and `move_mount` of a copy that `open_tree`
-  makes of one, is `ENOENT`, where Linux makes the mount. This is planned.
+  makes of one, is `ENOENT`, where Linux makes the mount. Below a directory's
+  descriptor whose mount was unmounted, names are looked up only while something
+  else still uses that mount, from the namespace it was in and in a directory
+  that is not removed; otherwise a path from it is `ENOENT`, where Linux still
+  finds the names. A link in `/proc/<pid>/fd` to any of these directories that
+  another link of `/proc` leads to (`/proc/self/root/proc/self/fd/3/name`) gives
+  `ENOTDIR` for `ENOENT`. This is planned.
   `move_mount` of such a descriptor, or of one of a file removed in
   the tree, is `ENOENT` too, where Linux gives `EINVAL` for one that is no
   mount's root. Nor is a descriptor of a removed file, whose name another hard

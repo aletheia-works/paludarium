@@ -462,12 +462,15 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         return crate::files::open_tree_path(c, dfd, raw, !follow, cloexec);
     }
     let (raw, no_path) = match maybe_empty_mount(c, (dfd, ptr), empty, follow) {
-        // A removed program, by its `exe` link: a file as below.
+        // A removed program, by its `exe` link: a file as below. Or what is on
+        // a mount that was unmounted, by a descriptor's.
         Err(e) if crate::files::names_removed(c, dfd, ptr, follow) => {
+            let raw = crate::files::string(c, ptr)?;
             if flags & OPEN_TREE_NAMESPACE != 0 {
-                return Err(Errno::ENOTDIR);
+                let directory = crate::files::names_left(c, dfd, ptr, follow);
+                return Err(if directory { e } else { Errno::ENOTDIR });
             }
-            (crate::files::string(c, ptr)?, Some(e))
+            (raw, Some(e))
         }
         // A file of another namespace is no directory before it is no
         // mount's of the caller's.

@@ -13143,7 +13143,19 @@ pub(crate) fn unnamed_at(
         let p = lookup_named(c, dir, raw.to_vec(), follow)?;
         // A symbolic link may lead to that link.
         let p = linked_generated_path(c, p, follow)?;
-        followed(c, &p, follow)?
+        match followed(c, &p, follow)? {
+            None if follow => {
+                // A link in a proc file system mounted elsewhere.
+                let view = crate::proc_mounts::current();
+                let led = match generated_place(c, &p, true) {
+                    Some((file, _)) => followed(c, &file, true),
+                    None => Ok(None),
+                };
+                crate::proc_mounts::restore(view);
+                led?
+            }
+            found => found,
+        }
     };
     Ok(match found {
         Some(Followed::File(d)) => Some(d),

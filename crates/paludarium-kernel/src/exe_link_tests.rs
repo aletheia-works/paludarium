@@ -139,11 +139,22 @@ fn a_programs_link_leads_to_it_whatever_became_of_its_name() {
         };
         assert_eq!(done, 0, "{change}");
         assert_eq!(e.two(SYMLINK, "/proc/self/exe", "/tmp/link"), 0);
+        // And through a proc file system mounted elsewhere.
+        assert_eq!(e.on(83, "/tmp/p", [0o755, 0]), 0); // mkdir
+        let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/p"));
+        assert_eq!(e.call(165, [kind, at, kind, 0, 0]), 0);
+        assert_eq!(e.two(SYMLINK, "/tmp/p/1/exe", "/tmp/through"), 0);
         for link in ["/proc/self/exe", "/proc/1/exe"] {
             let mut found = wrong(&mut e, link, name, program);
             // A copy of its mount, which a detached one gives none of, also
             // by a symbolic link that leads to that link.
-            for link in [link, "/tmp/link"] {
+            for link in [
+                link,
+                "/tmp/link",
+                "/tmp/p/self/exe",
+                "/tmp/p/1/exe",
+                "/tmp/through",
+            ] {
                 let path = e.put(0, link);
                 let copy = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
                 if (copy >= 0) != copied || copy < 0 && copy != -22 {
@@ -198,6 +209,62 @@ fn a_program_of_the_host_opens_by_the_link_of_a_process_with_other_mounts() {
         }
     }
     std::fs::remove_dir_all(&host).unwrap();
+}
+
+/// The link of a program that exec was given while a mount covered its name
+/// follows that name once the mount is gone.
+#[test]
+fn a_program_run_while_covered_is_named_where_its_file_is() {
+    const MARKED: &str = "/tmp/m/d/prog (deleted)";
+    let mut wrong = Vec::new();
+    for lifted in [true, false] {
+        for (change, first, last) in [
+            ("remove", MARKED, MARKED),
+            ("rename", "/tmp/m/new", "/tmp/m/new (deleted)"),
+            ("directory", "/tmp/m/e/prog", "/tmp/m/e/prog (deleted)"),
+            ("link", MARKED, MARKED),
+            ("replace", MARKED, MARKED),
+        ] {
+            // Below a mount that covers it no name leads to the file.
+            if !lifted && change != "directory" {
+                continue;
+            }
+            let mut e = Env::new();
+            e.make(PROGRAM);
+            e.make("/tmp/m/other");
+            let file = e.k.files.fs().open(PROGRAM.as_bytes(), 0, 0).unwrap();
+            let found = Some(PROGRAM.as_bytes().to_vec());
+            assert_eq!(e.bind("/tmp/m/other", PROGRAM), 0);
+            let name = crate::program_name::ProgramName::given(PROGRAM.into(), file, found);
+            let mut is = |wanted: &str, when: &str| {
+                let got = String::from_utf8(name.get()).unwrap();
+                let leads = name.descriptor().unwrap().path;
+                let leads = String::from_utf8(leads).unwrap();
+                if got != wanted || leads != wanted.trim_end_matches(" (deleted)") {
+                    wrong.push(format!("{change} {when}: {got} {leads}, not {wanted}"));
+                }
+            };
+            is(PROGRAM, "covered");
+            if lifted {
+                assert_eq!(e.on(UMOUNT2, PROGRAM, [2, 0]), 0);
+                is(PROGRAM, "uncovered");
+            }
+            let done = match change {
+                "remove" => e.on(UNLINK, PROGRAM, [0, 0]),
+                "rename" => e.two(RENAME, PROGRAM, "/tmp/m/new"),
+                "directory" => e.two(RENAME, "/tmp/m/d", "/tmp/m/e"),
+                "link" => e.two(LINK, PROGRAM, "/tmp/m/second") + e.on(UNLINK, PROGRAM, [0, 0]),
+                _ => e.two(RENAME, "/tmp/m/other", PROGRAM),
+            };
+            assert_eq!(done, 0, "{change}");
+            is(first, "then");
+            if first != last && lifted {
+                assert_eq!(e.on(UNLINK, first, [0, 0]), 0);
+                is(last, "removed");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The link of a program that exec was given on a detached mount tells that

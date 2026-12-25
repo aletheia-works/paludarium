@@ -2317,7 +2317,11 @@ still follow 7.0 and are moving to master
   a directory that a mount covers, names are those of the covering mount,
   where Linux's are the directory's; so a program that a mount covers is not
   bound by its `exe` link, nor is what `open_tree` copied by it attached (both
-  `ENOENT`), nor is it linked by it (`EXDEV`), where Linux does all three. By
+  `ENOENT`), nor is it linked by it (`EXDEV`), where Linux does all three.
+  Where the mount is on the program itself, both take the file that covers it.
+  `open_tree` of an `exe` link itself (`AT_SYMLINK_NOFOLLOW` with
+  `OPEN_TREE_CLONE`) is `EOPNOTSUPP` in the kernel's own `/proc`, where Linux
+  copies the mount of `/proc`. By
   a path without a link of `/proc`, a symbolic link whose text ends in a slash
   may lead to a file, where Linux gives `ENOTDIR`. By such a path too, `.` and `..` in another process's `fd`
   and `fdinfo` ask for no permission to look in them, where Linux gives

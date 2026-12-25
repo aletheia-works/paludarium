@@ -40,8 +40,8 @@ impl ProgramName {
         }
     }
     /// The program `file`, which exec was given by a descriptor and no path
-    /// names, with the name `name` that its link reads: found at `found`, or
-    /// a memfd.
+    /// names, with the name `name` that its link reads where its open does
+    /// not tell another: found at `found`, or a memfd.
     pub(crate) fn given(name: Vec<u8>, file: Arc<dyn FileHandle>, found: Option<Vec<u8>>) -> Self {
         Self {
             path: name,
@@ -55,7 +55,11 @@ impl ProgramName {
     pub(crate) fn descriptor(&self) -> Option<crate::files::Descriptor> {
         let file = Arc::clone(self.file.as_ref()?);
         let mut held = crate::files::Descriptor::unnamed(file, false);
-        held.path = self.found.clone().unwrap_or_else(|| self.now().0);
+        held.path = match (&self.found, self.held_at()) {
+            (None, _) => self.now().0,
+            (Some(_), Some((path, _))) => path,
+            (Some(found), None) => found.clone(),
+        };
         held.mount_namespace = self.namespace;
         Some(held)
     }
@@ -111,7 +115,10 @@ impl ProgramName {
         let detached = self.file.as_ref().and_then(|file| file.detached_name());
         let (path, unlinked) = match detached {
             Some((name, unlinked)) => (name, unlinked || self.unlinked()),
-            None if self.found.is_some() => return self.path.clone(),
+            None if self.found.is_some() => match self.held_at() {
+                Some((path, removed)) => (path, removed || self.unlinked()),
+                None => return self.path.clone(),
+            },
             None => self.now(),
         };
         if unlinked {
@@ -130,6 +137,13 @@ impl ProgramName {
     /// The number of the mount namespace the program was opened in.
     pub(crate) fn namespace(&self) -> Option<u64> {
         self.namespace
+    }
+    /// Where the open that a program exec was given by has its file now, and
+    /// whether that name is removed: a rename and a removal move it, also
+    /// while a mount covers the name. None for a memfd.
+    fn held_at(&self) -> Option<(Vec<u8>, bool)> {
+        self.found.as_ref().filter(|found| !found.is_empty())?;
+        self.file.as_ref()?.dentry_path()
     }
     /// The path its place has, and whether that name is removed or nothing
     /// links the file.

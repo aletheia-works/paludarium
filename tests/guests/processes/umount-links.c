@@ -134,6 +134,75 @@ static void copies(const char *target) {
 }
 /* What this program is after it ran from `path`: its `exe` link as the source
    of a bind, with its name there, gone, and taken by another file. */
+/* What the link to the program and its first mapping read, without `path`,
+   the directory all is in. */
+static void named(const char *when, const char *path) {
+    char line[512], name[256] = "";
+    ssize_t n = readlink("/proc/self/exe", name, sizeof name - 1);
+    name[n < 0 ? 0 : n] = 0;
+    size_t skip = strlen(path);
+    printf(" %s [%s]", when, !strncmp(name, path, skip) ? name + skip : "elsewhere");
+    FILE *maps = fopen("/proc/self/maps", "r");
+    while (maps && fgets(line, sizeof line, maps))
+        if (strchr(line, '/')) {
+            line[strcspn(line, "\n")] = 0;
+            char *at = strchr(line, '/');
+            printf(" [%s]", !strncmp(at, path, skip) ? at + skip : "elsewhere");
+            break;
+        }
+    if (maps) fclose(maps);
+}
+/* As the program at `path`/d/prog: covers it, runs itself by a link, and tells
+   its name as the name changes in the way `change` once nothing covers it. */
+static int as_covered(int argc, char **argv) {
+    const char *path = argv[2], *how = argv[3], *change = argv[4];
+    char program[128], other[128], moved[128], directory[128], left[128];
+    snprintf(program, sizeof program, "%s/d/prog", path);
+    snprintf(other, sizeof other, "%s/other", path);
+    snprintf(moved, sizeof moved, "%s/new", path);
+    snprintf(directory, sizeof directory, "%s/d", path);
+    snprintf(left, sizeof left, "%s/e", path);
+    if (argc == 5) {
+        char *const next[] = {argv[0], argv[1], argv[2], argv[3], argv[4], "run", NULL}, *const none[] = {NULL};
+        int fd = open("/proc/self/exe", O_RDONLY);
+        need(fd, "exe");
+        need(mount(other, program, NULL, MS_BIND, NULL), "cover");
+        if (!strcmp(how, "link")) execve("/proc/self/exe", next, none);
+        else syscall(322, fd, "", next, none, AT_EMPTY_PATH);
+        need(-1, "exec");
+    }
+    printf("covered, run by %s, %s", how, change);
+    named("first", path);
+    printf(" umount=%d", failed(umount2(program, MNT_DETACH)));
+    named("uncovered", path);
+    if (!strcmp(change, "remove")) printf(" %d", failed(unlink(program)));
+    if (!strcmp(change, "replace")) printf(" %d", failed(rename(other, program)));
+    if (!strcmp(change, "directory")) printf(" %d", failed(rename(directory, left)));
+    if (!strcmp(change, "rename")) {
+        printf(" %d", failed(rename(program, moved)));
+        named("moved", path);
+        printf(" %d", failed(unlink(moved)));
+    }
+    named("then", path);
+    printf("\n");
+    fflush(stdout);
+    return 0;
+}
+/* Copies of a removed program's mount by its links in another proc file
+   system, mounted at `at`. */
+static void through_another(const char *at) {
+    char names[2][128];
+    snprintf(names[0], sizeof names[0], "%s/self/exe", at);
+    snprintf(names[1], sizeof names[1], "%s/%d/exe", at, getpid());
+    for (int i = 0; i < 2; i++) {
+        struct stat was = {0}, is = {0};
+        int tree = syscall(428, AT_FDCWD, names[i], 1);
+        printf(" another proc tree=%d", failed(tree));
+        printf(",%d", stat("/proc/self/exe", &was) == 0 && fstat(tree, &is) == 0 && is.st_ino == was.st_ino);
+        printf(" namespace=%d", failed(syscall(428, AT_FDCWD, names[i], 2)));
+        if (tree >= 0) close(tree);
+    }
+}
 static int as_program(const char *path) {
     char gone[128], target[128];
     snprintf(gone, sizeof gone, "%s (deleted)", path);
@@ -168,6 +237,11 @@ static int as_program(const char *path) {
     printf(",%d", stat(exe, &was) == 0 && fstat(tree, &is) == 0 && is.st_ino == was.st_ino);
     if (tree >= 0) close(tree);
     unlink(gone);
+    need(mkdir(gone, 0755), "proc");
+    need(mount("proc", gone, "proc", 0, NULL), "mount proc");
+    through_another(gone);
+    need(umount2(gone, MNT_DETACH), "proc");
+    need(rmdir(gone), "proc");
     printf(" on it=%d", bound(target, exe));
     printf(" bind=%d", bound("/proc/self/exe", target));
     holds(target);
@@ -369,6 +443,39 @@ static void on_the_way(void) {
         exit(1);
     }
     waitpid(child, NULL, 0);
+
+    /* The name of one that runs while a mount covers it. */
+    static const char *hows[] = {"link", "descriptor"}, *changes[] = {"remove", "rename", "directory", "replace"};
+    char at[80], part_of[3][96];
+    snprintf(at, sizeof at, "%s/covered", base);
+    need(mkdir(at, 0755), "covered");
+    snprintf(part_of[0], sizeof part_of[0], "%s/d", at);
+    snprintf(part_of[1], sizeof part_of[1], "%s/d/prog", at);
+    snprintf(part_of[2], sizeof part_of[2], "%s/other", at);
+    for (int i = 0; i < 8; i++) {
+        need(mount("none", at, "tmpfs", 0, NULL), "covered");
+        need(mkdir(part_of[0], 0755), "d");
+        for (int which = 1; which < 3; which++) {
+            from = open(program, O_RDONLY), copy = open(part_of[which], O_CREAT | O_WRONLY, 0755);
+            need(from, "program");
+            need(copy, "copy");
+            for (ssize_t n; (n = read(from, part, sizeof part)) > 0;) need(write(copy, part, n), "copy");
+            close(from);
+            close(copy);
+        }
+        fflush(stdout);
+        child = fork();
+        need(child, "fork");
+        if (child == 0) {
+            execl(part_of[1], "program", "as-covered", at, hows[i / 4], changes[i % 4], NULL);
+            exit(1);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        printf("status=%d\n", status);
+        away(at);
+    }
+    need(rmdir(at), "covered");
     unlink(program);
 }
 
@@ -659,6 +766,7 @@ static void names_past_a_link(void) {
 }
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "as-program")) return as_program(argv[2]);
+    if (argc >= 5 && !strcmp(argv[1], "as-covered")) return as_covered(argc, argv);
     char below[80], name[64];
     need(unshare(CLONE_NEWNS), "unshare");
     need(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), "private");

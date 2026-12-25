@@ -300,6 +300,22 @@ static void on_the_way(void) {
             printf("may not look %s bind=%d", of[i], bound(name, to));
             printf(" umount=%d", failed(umount2(name, 0)));
             printf(" tree=%d\n", failed(syscall(428, AT_FDCWD, name, 1)));
+            /* What an open tells first: that a link is there, or the caller. */
+            static const char *opens[] = {"open", "path", "nofollow", "itself"};
+            static const int as[] = {0, O_PATH, O_NOFOLLOW, O_PATH | O_NOFOLLOW};
+            static const int walks[] = {0, 1, 2, 4, 8, 16, 6};
+            for (int f = 0; f < 4; f++) {
+                int got = open(name, as[f]);
+                printf("  %s %s=%d", of[i], opens[f], failed(got));
+                if (got >= 0) close(got);
+                for (int r = 0; r < 7; r++) {
+                    unsigned long how[3] = {as[f], 0, walks[r]};
+                    got = syscall(437, AT_FDCWD, name, how, sizeof how);
+                    printf(" %d", failed(got));
+                    if (got >= 0) close(got);
+                }
+                printf("\n");
+            }
         }
         fflush(stdout);
         _exit(0);

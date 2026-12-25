@@ -14287,12 +14287,21 @@ fn resolve_scoped(
             {
                 tasks::find(c, &path)?;
             }
-            let linked = linked_descriptor(c, &file)?;
+            let linked = linked_descriptor(c, &file);
+            // An `exe` link is there, whoever may follow it: that this caller
+            // may not is told after the walk's own refusal of any link.
+            let exe = matches!(own_entry(c, &file), Some(crate::proc::OwnEntry::Exe))
+                || task_path(c, &file)
+                    .is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Exe));
+            if !exe && let Err(error) = &linked {
+                return Err(*error);
+            }
             if resolve & RESOLVE_NO_SYMLINKS != 0 || follows_none(c, &candidate, &view) {
                 return Err(Errno(40)); // ELOOP
             }
             // Who may not follow it is told so before the jump is refused.
             may_follow_task_link(c, &file)?;
+            let linked = linked?;
             if resolve & RESOLVE_NO_MAGICLINKS != 0 {
                 return Err(Errno(40)); // ELOOP
             }
@@ -14814,7 +14823,16 @@ fn open_path(
         // `O_PATH` does not open a file, so it skips the check that an open
         // of `environ` or `maps` makes; a link is checked as it is followed.
         if flags & O_PATH == 0 || link {
-            tasks::check(c, &task, path.entry)?;
+            use crate::proc::TaskEntry::{Cwd, Exe, Root};
+            let checked = tasks::check(c, &task, path.entry);
+            // An open that follows no link does not come to that check.
+            if checked.is_err()
+                && flags & (O_NOFOLLOW | O_PATH) == O_NOFOLLOW
+                && matches!(path.entry, Cwd | Root | Exe)
+            {
+                return Err(Errno(40)); // ELOOP
+            }
+            checked?;
         }
         // A link of `ns` leads to its namespace's file, which it opens as
         // Linux's `proc_ns_get_link` does.

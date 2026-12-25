@@ -643,6 +643,9 @@ still follow 7.0 and are moving to master
   path (080434cbb0). Unit tests cover them. The differential tests compare
   `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
   latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
+- **`RESOLVE_CACHED` through a process's `exe` link**: `openat2` opens the
+  program, or gives the error it gives without the flag, where Linux 7.4 gives
+  `EAGAIN` as it follows the link (in progress).
 - **Errors an `open` tells before `EMFILE`**: with no descriptor free, a descriptor that is not open, an empty path, a path through a link in
   `/proc/self/fd` (or `/dev/fd`) that leads to no directory and `openat2`
   with a flag that limits its walk tell their own error, where Linux tells

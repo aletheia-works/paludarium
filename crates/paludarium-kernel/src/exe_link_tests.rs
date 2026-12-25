@@ -218,3 +218,111 @@ fn a_program_run_from_a_detached_mount_is_named_as_removed_once_it_is() {
     assert_eq!(e.on(UNLINK, "/tmp/again/prog", [0, 0]), 0);
     assert_eq!(name.get(), b"/prog (deleted)");
 }
+
+/// Every `RESOLVE_*` flag of a walk to a process's `exe` link, and each of
+/// the calls that follow it, by a caller who may and one who may not: a walk
+/// that takes no link says so before it asks who the caller is, and one that
+/// takes none of these, stays on a mount or below a directory after.
+#[test]
+fn a_programs_link_is_refused_in_the_order_of_linux() {
+    const NOFOLLOW: u64 = 0o400_000;
+    const NO_XDEV: u64 = 1;
+    const NO_MAGICLINKS: u64 = 2;
+    const NO_SYMLINKS: u64 = 4;
+    const BENEATH: u64 = 8;
+    const IN_ROOT: u64 = 16;
+    let mut e = Env::new();
+    assert_eq!(e.on(83, "/tmp/p", [0o755, 0]), 0);
+    assert_eq!(e.on(83, "/tmp/q", [0o755, 0]), 0);
+    for (at, flags) in [("/tmp/p", 0), ("/tmp/q", 256)] {
+        let (kind, at) = (e.put(4, "proc"), e.put(5, at));
+        assert_eq!(e.call(165, [kind, at, kind, flags, 0]), 0);
+    }
+    e.make("/tmp/exe");
+    e.k.set_executable(b"/tmp/exe");
+    let own = e.call(39, [0; 5]);
+    let pid = e.call(FORK, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let _child = Env { k, t, m };
+    let mut wrong = Vec::new();
+    for may in [true, false] {
+        if !may {
+            assert_eq!(e.call(117, [1000, 1000, 1000, 0, 0]), 0);
+        }
+        for proc in ["/proc", "/tmp/p", "/tmp/q"] {
+            // No link of the mount is followed.
+            let shut = proc == "/tmp/q";
+            let from = e.on(OPEN, proc, [0o200_000, 0]) as u64;
+            for (of, may) in [(own, true), (pid, may)] {
+                for slash in ["", "/"] {
+                    let name = format!("{of}/exe{slash}");
+                    for resolve in (0..32).filter(|r| r & (BENEATH | IN_ROOT) != 24) {
+                        for flags in [0, PATH, NOFOLLOW, PATH | NOFOLLOW] {
+                            let wanted = if flags & NOFOLLOW != 0 && slash.is_empty() {
+                                if flags & PATH != 0 { 0 } else { -40 }
+                            } else if resolve & NO_SYMLINKS != 0 || shut {
+                                -40
+                            } else if !may {
+                                -13
+                            } else if resolve & NO_MAGICLINKS != 0 {
+                                -40
+                            } else if resolve & (NO_XDEV | BENEATH | IN_ROOT) != 0 {
+                                -18
+                            } else if slash.is_empty() {
+                                0
+                            } else {
+                                -20
+                            };
+                            let at = e.put(0, &name);
+                            let how = [flags, 0, resolve].map(u64::to_le_bytes).concat();
+                            e.m.write(GuestAddr(OUT), &how).unwrap();
+                            let fd = e.call(437, [from, at, OUT, 24, 0]);
+                            if fd >= 0 {
+                                e.call(3, [fd as u64, 0, 0, 0, 0]);
+                            }
+                            if fd.min(0) != wanted {
+                                wrong.push(format!(
+                                    "openat2 {proc} {name} may {may} {resolve} {flags:o}: {fd}, \
+                                     not {wanted}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let link = format!("{proc}/{of}/exe");
+                let follows = if shut {
+                    -40
+                } else if may {
+                    0
+                } else {
+                    -13
+                };
+                for (what, call, rest, wanted) in [
+                    ("stat", STAT, [OUT, 0], follows),
+                    ("lstat", 6, [OUT, 0], 0),
+                    ("access", ACCESS, [4, 0], follows),
+                    ("statfs", STATFS, [OUT, 0], follows),
+                    ("readlink", READLINK, [OUT, 200], if may { 0 } else { -13 }),
+                    (
+                        "chdir",
+                        80,
+                        [0, 0],
+                        if follows == 0 { -20 } else { follows },
+                    ),
+                ] {
+                    let got = e.on(call, &link, rest).min(0);
+                    if got != wanted {
+                        wrong.push(format!("{what} {link} may {may}: {got}, not {wanted}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}

@@ -9459,7 +9459,7 @@ fn the_log_has_the_trace_of_the_refused_path_alone() {
         let reason = Some("BPF program is too large. Processed 1000001 insn");
         assert_eq!((r, lines.next()), (-28, reason), "{text}");
     }
-    let refused: [(&[Insn], &str); 21] = [
+    let refused: [(&[Insn], &str); 22] = [
         (
             &[call(7), jeq(0, 0, 1), ldx_w(0, 0, 0), mov(0, 0), exit()],
             "0: R1=ctx() R10=fp0\n\
@@ -10157,6 +10157,53 @@ fn the_log_has_the_trace_of_the_refused_path_alone() {
              1: (b7) r2 = 0                        ; R2=0\n\
              2: (61) r0 = *(u32 *)(r2 +0)\n\
              R2 invalid mem access 'scalar'\n",
+        ),
+        // A function that begins with a jump.
+        (
+            &[
+                mov(0, 0),
+                function(3),
+                mov_reg(0, 5),
+                mov(0, 0),
+                exit(),
+                i(0x05, 0, 0, 0, 0),
+                function(2),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (b7) r0 = 0                        ;\n\
+             1: (85) call pc+3\n\
+             caller:\n\
+             \x20R10=fp0\n\
+             callee:\n\
+             \x20frame1: R10=fp0\n\
+             5: frame1: R10=fp0\n\
+             5: (05) goto pc+0\n\
+             6: (85) call pc+2\n\
+             caller:\n\
+             \x20frame1: R10=fp0\n\
+             callee:\n\
+             \x20frame2: R10=fp0\n\
+             9: frame2: R10=fp0\n\
+             9: (b7) r0 = 0                        ; frame2: R0=0\n\
+             10: (b7) r0 = 0                       ; frame2: R0=0\n\
+             11: (95) exit\n\
+             returning from callee:\n\
+             \x20frame2: R0=0 R10=fp0\n\
+             to caller at 7:\n\
+             \x20frame1: R0=0 R10=fp0\n\
+             7: (b7) r0 = 0                        ; frame1: R0=0\n\
+             8: (95) exit\n\
+             returning from callee:\n\
+             \x20frame1: R0=0 R10=fp0\n\
+             to caller at 2:\n\
+             \x20R0=0 R10=fp0\n\
+             2: (bf) r0 = r5\n\
+             R5 !read_ok\n",
         ),
         // Refused before the walk.
         (

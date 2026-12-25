@@ -159,11 +159,14 @@ impl<'a> Trace<'a> {
         let landings = Landings::new(insns);
         let (read, _) = unread::reads(insns, &landings);
         let lands = Landings::new(given);
+        let called = Landings::of_calls(given);
         let mut meets: Vec<bool> = (0..insns.len())
             .map(|i| {
-                // Not before a BPF_JA that nothing lands on.
+                // Not before a BPF_JA that nothing lands on and no function
+                // called begins with.
                 let goes = given[i].jumps() && given[i].op() == jmp::JA;
-                meets[i] && (!goes || !lands.at(i).is_empty() || unread::after_call(insns, i))
+                let come_to = || !lands.at(i).is_empty() || !called.at(i).is_empty();
+                meets[i] && (!goes || come_to() || unread::after_call(insns, i))
             })
             .collect();
         for (i, insn) in insns.iter().enumerate() {

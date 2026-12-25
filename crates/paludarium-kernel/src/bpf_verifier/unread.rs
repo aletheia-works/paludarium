@@ -143,7 +143,7 @@ impl Landings {
     }
 
     /// The same of the calls of functions, by where those begin.
-    fn of_calls(insns: &[Insn]) -> Landings {
+    pub(super) fn of_calls(insns: &[Insn]) -> Landings {
         Landings::of(insns.len(), |i| called(insns, i))
     }
 

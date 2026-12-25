@@ -43,6 +43,7 @@ const DT_REG: u8 = 8;
 const EBUSY: Errno = Errno(16);
 const O_ACCMODE: u32 = 3;
 const O_CREAT: u32 = 0o100;
+const O_EXCL: u32 = 0o200;
 
 /// The directory of the auxiliary clocks.
 const AUX_CLOCKS: &[u8] = b"/kernel/time/aux_clocks";
@@ -394,7 +395,11 @@ impl HostFs for SysFs {
                 Errno::ENOENT
             });
         };
-        if node.directory() && flags & O_ACCMODE != 0 {
+        // What an open to create finds is there already.
+        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+            return Err(Errno::EEXIST);
+        }
+        if node.directory() && (flags & O_CREAT != 0 || crate::files::opens_to_write(flags)) {
             return Err(Errno::EISDIR);
         }
         // Nor does it open for writing a file with nothing to write.

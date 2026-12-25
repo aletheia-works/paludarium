@@ -1728,6 +1728,92 @@ fn a_restricted_open_searches_nothing_above_a_directory_no_name_led_to() {
         assert_eq!(e.on(OPEN, "/tmp/shut/in/../in", [flags, 0]), -13);
     }
 }
+/// An open to create, or to empty, of a directory of any file system: `EEXIST`
+/// with `O_EXCL`, else `EISDIR`, for root and for a user, who may not read
+/// some of them.
+#[test]
+fn an_open_to_create_tells_of_a_directory_in_every_file_system() {
+    const CPU: &str = "/sys/devices/system/cpu/online";
+    let mut e = Env::new();
+    for (kind, at) in [
+        ("tmpfs", "/tmp/t"),
+        ("sysfs", "/tmp/s"),
+        ("bpf", "/tmp/b"),
+        ("proc", "/tmp/p"),
+    ] {
+        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+        let (kind, at) = (e.put(4, kind), e.put(5, at));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    }
+    for made in ["/tmp/host", "/tmp/t/d", "/tmp/b/d", "/dev/shm/d"] {
+        assert_eq!(e.on(MKDIR, made, [0o755, 0]), 0, "{made}");
+    }
+    let closed = [
+        "/tmp/host",
+        "/tmp/t/d",
+        "/tmp/b/d",
+        "/dev/shm/d",
+        "/sys/devices",
+        "/proc/sysvipc",
+    ];
+    for path in closed {
+        assert_eq!(e.on(CHMOD, path, [0o711, 0]), 0, "{path}");
+    }
+    let open = [
+        "/",
+        "/tmp",
+        "/tmp/t",
+        "/tmp/s",
+        "/tmp/s/devices",
+        "/tmp/s/devices/system",
+        "/tmp/b",
+        "/tmp/p",
+        "/tmp/p/self",
+        "/tmp/p/sysvipc",
+        "/tmp/p/sys/kernel",
+        "/sys",
+        "/sys/devices/system",
+        "/proc",
+        "/proc/self",
+        "/proc/self/task",
+        "/proc/self/fd",
+        "/proc/self/cwd",
+        "/proc/sys/kernel",
+        "/dev",
+        "/dev/pts",
+        "/dev/shm",
+        "/dev/mqueue",
+    ];
+    let mut wrong = Vec::new();
+    for user in [false, true] {
+        if user {
+            become_user(&mut e, 1000);
+        }
+        for path in closed.iter().chain(&open) {
+            for end in ["", "/", "/."] {
+                let path = format!("{path}{end}");
+                for (flags, wanted) in [
+                    (0o100, -21),
+                    // A name that ends in a slash is refused before the lookup.
+                    (0o300, if end == "/" && path != "//" { -21 } else { -17 }),
+                    (0o1100, -21),
+                    (0o1000, -21),
+                    (0o101, -21),
+                ] {
+                    let got = e.on(OPEN, &path, [flags, 0]);
+                    if got != wanted {
+                        wrong.push(format!("{path} {flags:o} user={user}: {got}, not {wanted}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(e.on(OPEN, CPU, [0o300, 0]), -17, "{user}");
+        assert!(e.on(OPEN, CPU, [0o100, 0]) >= 0, "{user}");
+        // `O_PATH` leaves the others out.
+        assert!(e.on(OPEN, "/sys/devices", [0o10_000_300, 0]) >= 0);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
 /// A walk with `RESOLVE_*` flags asks the mount that a link is on whether it may
 /// be followed, not the one that covers it.
 #[test]

@@ -1050,7 +1050,7 @@ impl MountedRoot {
     }
     /// The root as an open of it with `flags` gets it.
     pub(crate) fn open(c: &Context<'_>, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        if flags & O_ACCMODE != 0 {
+        if crate::files::opens_to_write(flags) {
             return Err(Errno::EISDIR);
         }
         let root = Self {

@@ -44299,6 +44299,8 @@ static void openat2_below_closed(void) {
                         printf(" %d", procm_result(found < 0));
                         if (found >= 0) printf("%c", o == 5 ? 't' : procm_which(found, "/bsaT", known));
                         if (found >= 0) close(found);
+                        /* The next is to make it again. */
+                        if (o == 4 && found >= 0) unlinkat(fd, "none", 0);
                     }
                     printf("\n");
                 }
@@ -44319,6 +44321,62 @@ static void openat2_below_closed(void) {
     }
     printf("below: ended=%d left=%d", all, procm_result(rmdir(s)));
     printf(" %d\n", procm_result(rmdir(base)));
+}
+/* What an open to create, or to empty, of a directory of each file system
+   finds, as root and as `nobody`: `EISDIR`, or `EEXIST` with `O_EXCL`; by its
+   path, with a slash after it and with `/.`. `t`, `s`, `b` and `p` are a tmpfs, a
+   sysfs, a bpffs and a proc mounted for it; `d` in the first is one `nobody` may
+   not read. */
+static void directories_opened_to_create(void) {
+    static const char *const paths[] = {"/", "/tmp", "d", "t", "t/d", "s", "s/devices", "s/devices/system", "b", "b/d", "p", "p/self", "p/sysvipc", "p/sys/kernel", "/sys", "/sys/devices", "/proc", "/proc/self", "/proc/self/task", "/proc/self/fd", "/proc/self/cwd", "/proc/sys/kernel", "/dev", "/dev/pts", "/dev/shm", "/dev/mqueue"};
+    static const char *const kinds[][2] = {{"tmpfs", "t"}, {"sysfs", "s"}, {"bpf", "b"}, {"proc", "p"}};
+    static const char *const ends[] = {"", "/", "/."};
+    static const int flags[] = {O_CREAT, O_CREAT | O_EXCL, O_CREAT | O_TRUNC, O_TRUNC, O_CREAT | O_WRONLY, O_CREAT | O_NOFOLLOW};
+    char base[] = "/tmp/creates-XXXXXX", path[64];
+    if (!mkdtemp(base)) return;
+    chmod(base, 0755);
+    fflush(stdout);
+    pid_t apart = fork();
+    if (!apart) {
+        if (chdir(base) || unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+        for (int i = 0; i < 4; i++) {
+            mkdir(kinds[i][1], 0755);
+            printf("creates %s=%d\n", kinds[i][0], procm_result(mount(kinds[i][0], kinds[i][1], kinds[i][0], 0, NULL)));
+        }
+        static const char *const made[] = {"d", "t/d", "b/d"};
+        for (int i = 0; i < 3; i++) {
+            int set = procm_result(mkdir(made[i], 0711));
+            printf("creates %s=%d", made[i], set);
+            printf(",%d\n", procm_result(chmod(made[i], 0711)));
+        }
+        for (int k = 0; k < 2; k++) {
+            if (k && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534))) _exit(1);
+            for (int n = 0; n < 26 * 3; n++) {
+                snprintf(path, sizeof path, "%s%s", paths[n / 3], ends[n % 3]);
+                printf("creates %s %s:", k ? "nobody" : "root", path);
+                for (int o = 0; o < 6; o++) {
+                    int found = open(path, flags[o] | O_CLOEXEC, 0600);
+                    printf(" %d", procm_result(found < 0));
+                    if (found >= 0) close(found);
+                }
+                printf("\n");
+            }
+            printf("creates online:");
+            printf(" %d", procm_open("/sys/devices/system/cpu/online", O_CREAT));
+            printf(" %d", procm_open("/sys/devices/system/cpu/online", O_CREAT | O_EXCL));
+            printf(" %d\n", procm_open("/sys/devices", O_PATH | O_CREAT | O_EXCL));
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 1;
+    if (apart > 0) waitpid(apart, &status, 0);
+    static const char *const left[] = {"d", "t", "s", "b", "p"};
+    for (int i = 0; i < 5; i++) {
+        snprintf(path, sizeof path, "%s/%s", base, left[i]);
+        rmdir(path);
+    }
+    printf("creates: ended=%d left=%d\n", status, procm_result(rmdir(base)));
 }
 /* Whether a file in a proc file system keeps the mount it was opened through in
    use, once the descriptor that the walk started from is closed: `b` mounted on
@@ -44603,6 +44661,7 @@ static void procm_link_edges(const char *dir) {
     procm_outside();
     procm_gone();
     openat2_below_closed();
+    directories_opened_to_create();
     procm_walk_ends(procs[1], sleeper);
     walk_tables(procs[1]);
     pid_t child = fork();

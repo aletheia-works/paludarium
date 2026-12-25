@@ -13151,7 +13151,10 @@ pub(crate) fn open_with(
     } else {
         // Its end, a place too, leads to the generated file as above.
         let p = resolve_scoped(c, dir, &raw, flags, resolve)?;
-        let p = match generated_place(c, &p, flags & O_NOFOLLOW == 0) {
+        // One in a mounted proc file system is its own path there already.
+        let ended = (!in_proc(&p) || crate::proc_mounts::current().is_none())
+            .then(|| generated_place(c, &p, flags & O_NOFOLLOW == 0));
+        let p = match ended.flatten() {
             Some((file, place)) => {
                 shown = Some(place);
                 file
@@ -13687,6 +13690,8 @@ pub(crate) fn open_how(
     };
     Ok((flags, resolve & !RESOLVE_CACHED | regular, raw))
 }
+/// The proc file system a walk is in, none for what is seen at `/proc`.
+type ProcView = Option<Arc<crate::proc_mounts::View>>;
 /// The mount `path` is on, for `RESOLVE_NO_XDEV`: procfs, devtmpfs and
 /// devpts, which Linux mounts at `/proc`, `/dev` and `/dev/pts`, or the
 /// guest's own mounts ([`device`]).
@@ -13791,7 +13796,7 @@ fn resolve_scoped(
         // told when it is looked up, and `.` and `..`, which the path the
         // walk gives does not have, are told here.
         if matches!(&part[..], b"." | b"..") {
-            let stat = known.map_or_else(|| walked_to(c, &here), Ok)?;
+            let stat = known.map_or_else(|| walked_to(c, &here, &view), Ok)?;
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
@@ -13800,7 +13805,7 @@ fn resolve_scoped(
             }
         }
         if elsewhere || generated(&here) {
-            searched_on_way(c, &here, &part, known)?;
+            searched_on_way(c, &here, &part, known, &view)?;
         } else {
             crate::permissions::search_one(c.files, &c.process.credentials, &here, &part, known)?;
         }
@@ -13825,6 +13830,9 @@ fn resolve_scoped(
                     return Err(EXDEV);
                 }
                 parts.pop();
+                if !in_proc(&parent) {
+                    view = None;
+                }
                 continue;
             }
             _ => {}
@@ -13842,22 +13850,13 @@ fn resolve_scoped(
         }
         // In a proc file system mounted elsewhere, the file's own path tells
         // a magic link.
-        let inside = generated(&candidate);
-        let shown = if elsewhere && !inside {
-            // A bind mount of the kernel's own `/proc` enters no other.
-            crate::proc_mounts::restore(None);
-            c.files.through_generated(&candidate, false)
+        let shown = if elsewhere {
+            shown_as(c, &candidate, &view)
         } else {
             None
         };
-        if elsewhere && shown.is_none() {
-            crate::proc_mounts::restore(view.clone());
-        }
-        let made = inside || shown.is_some();
-        let file = shown.map_or_else(
-            || std::borrow::Cow::Borrowed(&candidate[..]),
-            |(file, _)| file.into(),
-        );
+        let made = shown.is_some() || generated(&candidate);
+        let file = shown.map_or_else(|| std::borrow::Cow::Borrowed(&candidate[..]), Into::into);
         let magic = made
             && (matches!(
                 own_entry(c, &file),
@@ -13966,7 +13965,7 @@ fn resolve_scoped(
         pending.extend(target.split(|&b| b == b'/').rev().map(<[u8]>::to_vec));
     }
     let mut p = join(&parts);
-    crate::proc_mounts::restore(view.filter(|_| generated(&p)));
+    crate::proc_mounts::restore(view.filter(|_| in_proc(&p)));
     if crate::permissions::slash_after_name(raw) {
         p.push(b'/');
     }
@@ -13974,12 +13973,19 @@ fn resolve_scoped(
 }
 /// The kernel's own path of the file it generates at `path`, one of its own
 /// or one that a mount shows, whose proc file system the call then sees.
-fn shown_as(c: &Context<'_>, path: &[u8]) -> Option<Vec<u8>> {
-    if Generated::of(path) != Generated::Outside {
-        return Some(path.to_vec());
+/// `view` is the one a walk is in where `path` is in `/proc`: a mounted one,
+/// or what is seen there, which a mount on `/proc` or in it covers.
+fn shown_as(c: &Context<'_>, path: &[u8], view: &ProcView) -> Option<Vec<u8>> {
+    let at = Generated::of(path);
+    if !matches!(at, Generated::Dev | Generated::DevRoot) && !(at.in_proc() && view.is_some()) {
+        // A bind mount of the kernel's own `/proc` enters no other.
+        crate::proc_mounts::restore(None);
+        if let Some((file, _)) = c.files.through_generated(path, false) {
+            return Some(file);
+        }
     }
-    crate::proc_mounts::restore(None);
-    c.files.through_generated(path, false).map(|(file, _)| file)
+    crate::proc_mounts::restore(view.clone());
+    at.mounted().then(|| path.to_vec())
 }
 /// Searches `here` for `part`, as a walk that goes on from it does: a
 /// directory of `/proc` as the kernel makes it, wherever it is shown, any
@@ -13990,13 +13996,14 @@ fn searched_on_way(
     here: &[u8],
     part: &[u8],
     known: Option<FileStat>,
+    view: &ProcView,
 ) -> Result<(), Errno> {
     let creds = &c.process.credentials;
     if crate::permissions::unchecked(creds) {
         return Ok(());
     }
     let made = crate::proc_mounts::viewing(crate::proc_mounts::current(), || {
-        let file = shown_as(c, here).filter(|file| in_proc(file))?;
+        let file = shown_as(c, here, view).filter(|file| in_proc(file))?;
         if let Some(path) = task_path(c, &file) {
             return Some(tasks::find(c, &path).and_then(|task| tasks::searched(c, &task, &path)));
         }
@@ -14014,9 +14021,9 @@ fn searched_on_way(
 /// The status of the file at `path`, no link, that a walk has come to, also
 /// of one that the kernel generates or that a mount of `/proc` or `/dev`
 /// shows. The proc file system the walk is in stays.
-fn walked_to(c: &Context<'_>, path: &[u8]) -> Result<FileStat, Errno> {
+fn walked_to(c: &Context<'_>, path: &[u8], view: &ProcView) -> Result<FileStat, Errno> {
     crate::proc_mounts::viewing(crate::proc_mounts::current(), || {
-        if let Some(file) = shown_as(c, path)
+        if let Some(file) = shown_as(c, path, view)
             && let Some((stat, ..)) = generated_stat_of_last(c, &file, true)?
         {
             return Ok(stat);

@@ -1532,6 +1532,61 @@ fn a_walk_from_one_proc_to_another_searches_both() {
     }
     assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
 }
+/// The root of a proc file system, by itself or on the way: the one the walk
+/// starts in keeps its options, and one mounted on `/proc` is searched and seen
+/// in place of the one it covers.
+#[test]
+fn a_restricted_walk_is_in_the_proc_that_is_seen() {
+    const O_PATH: u64 = 0o10_000_000;
+    const ENOENT: i64 = -2;
+    const ELOOP: i64 = -40;
+    let restricted = |e: &mut Env, dir: u64, name: &str, resolve: u64| {
+        for (i, word) in [O_PATH, 0, resolve].into_iter().enumerate() {
+            let at = GuestAddr(OUT + i as u64 * 8);
+            e.m.write(at, &word.to_le_bytes()).unwrap();
+        }
+        let name = e.put(0, name);
+        e.call(437, [dir, name, OUT, 24, 0])
+    };
+    for (under, over) in [(0o555, 0o555), (0o555, 0o704), (0o704, 0o704)] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/s", [0o755, 0]), 0);
+        let (kind, at, options) = (e.put(4, "proc"), e.put(5, "/tmp/s"), e.put(6, "subset=pid"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, options]), 0);
+        let inside = e.on(OPEN, "/tmp/s", [O_PATH, 0]) as u64;
+        assert_eq!(e.on(CHMOD, "/proc", [under, 0]), 0);
+        become_user(&mut e, 1000);
+        for resolve in [2, 4, 8, 16] {
+            for name in [".", "./", "./."] {
+                let fd = restricted(&mut e, inside, name, resolve);
+                assert!(fd >= 0, "{name} {resolve}: {fd}");
+                let uptime = e.put(0, "uptime");
+                let got = e.call(269, [fd as u64, uptime, 0, 0, 0]);
+                assert_eq!(got, ENOENT, "{name} {resolve}");
+            }
+            assert_eq!(restricted(&mut e, inside, "uptime", resolve), ENOENT);
+        }
+        e.t.state.credentials = crate::credentials::Credentials::default();
+        let (kind, at) = (e.put(4, "proc"), e.put(5, "/proc"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        assert_eq!(e.on(CHMOD, "/proc", [over, 0]), 0);
+        become_user(&mut e, 1000);
+        let shut = over == 0o704;
+        for resolve in [2, 4] {
+            for (name, found) in [
+                ("/proc", 0),
+                ("/proc/", 0),
+                ("/proc/.", if shut { EACCES } else { 0 }),
+                ("/proc/version", if shut { EACCES } else { 0 }),
+                ("/proc/../proc/version", if shut { EACCES } else { 0 }),
+                ("/proc/self/cwd", if shut { EACCES } else { ELOOP }),
+            ] {
+                let got = restricted(&mut e, (-100i64) as u64, name, resolve).min(0);
+                assert_eq!(got, found, "{over:o} {name} {resolve}");
+            }
+        }
+    }
+}
 /// A slash after `.` or `..` is after no name: the directory there is
 /// `EEXIST` with `O_CREAT | O_EXCL`, where one after a name is `EISDIR`.
 #[test]

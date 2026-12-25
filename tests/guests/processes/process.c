@@ -43861,6 +43861,102 @@ static void procm_crossings(pid_t pid) {
     }
     printf("crossings: left=%d\n", procm_result(rmdir(base)));
 }
+/* What an open finds: its error, or `0` and, for a directory of one of the
+   proc file systems `devices`, which one and whether it has `uptime`. */
+static void procm_found(int dir, const char *path, int flags, unsigned long long resolve, const dev_t *devices) {
+    unsigned long long how[3] = {flags, 0, resolve};
+    long fd = syscall(437, dir, path, how, sizeof how);
+    struct stat st = {0};
+    if (fd < 0) {
+        printf(" %d", errno);
+        return;
+    }
+    printf(" 0");
+    if (!fstat(fd, &st) && S_ISDIR(st.st_mode)) {
+        for (int i = 0; i < 3; i++) {
+            if (st.st_dev == devices[i]) printf("%c%d", "bmM"[i], !faccessat(fd, "uptime", F_OK, 0));
+        }
+    }
+    close(fd);
+}
+/* The root of a proc file system by itself, by each way to name it, where one
+   is mounted over another: `b` on `/proc`, over one that is not seen, and `m`
+   and `M` elsewhere, the second closed to the caller; first with none on
+   `/proc`. It runs as the first process of a PID namespace, whose numbers they
+   show. Left out, as limitations.md says: an open one over a closed one, and
+   `m` while one is on `/proc`. */
+static void procm_roots(void) {
+    static const char *named[] = {"/proc", "/proc/", "/proc/.", "/proc/./", "/proc/uptime", "/proc/self", "/proc/self/.", "/proc/self/cwd", "/proc/1/cwd", "/proc/1/comm", "/proc/../proc", "/proc/../proc/uptime"};
+    static const char *below[] = {"", ".", "./", "./.", "uptime", "self", "self/.", "self/cwd", "1/cwd", "1/comm"};
+    static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
+    char base[] = "/tmp/roots-XXXXXX", open_one[40], shut_one[40];
+    if (!mkdtemp(base) || chmod(base, 0755)) return;
+    snprintf(open_one, sizeof open_one, "%s/m", base);
+    snprintf(shut_one, sizeof shut_one, "%s/M", base);
+    if (mkdir(open_one, 0755) || mkdir(shut_one, 0755)) return;
+    fflush(stdout);
+    pid_t apart = fork();
+    if (!apart) {
+        if (unshare(CLONE_NEWNS | CLONE_NEWPID) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(1);
+        pid_t first = fork();
+        if (first) {
+            int status = 1;
+            waitpid(first, &status, 0);
+            _exit(first < 0 || status);
+        }
+        printf("roots m: %d", procm_result(mount("proc", open_one, "proc", 0, "subset=pid")));
+        printf(" %d\n", procm_result(chmod(open_one, 0555)));
+        printf("roots M: %d", procm_result(mount("proc", shut_one, "proc", 0, NULL)));
+        printf(" %d\n", procm_result(chmod(shut_one, 0704)));
+        for (int k = 0; k < 7; k++) {
+            static const int under[] = {0555, 0555, 0704}, over[] = {0555, 0704, 0704};
+            if (k) {
+                printf("roots %d: under=%d", k, procm_result(mount("proc", "/proc", "proc", 0, NULL)));
+                printf(" %d", procm_result(chmod("/proc", under[(k - 1) % 3])));
+                printf(" over=%d", procm_result(mount("proc", "/proc", "proc", 0, k > 3 ? "subset=pid" : NULL)));
+                printf(" %d\n", procm_result(chmod("/proc", over[(k - 1) % 3])));
+            }
+            fflush(stdout);
+            pid_t child = fork();
+            if (!child) {
+                static const char *dirs[] = {"b", "m", "M"};
+                const char *roots[] = {"/proc", open_one, shut_one};
+                dev_t devices[3];
+                int at[3];
+                for (int i = 0; i < 3; i++) {
+                    struct stat st = {0};
+                    at[i] = open(roots[i], O_PATH | O_DIRECTORY | O_CLOEXEC);
+                    fstat(at[i], &st);
+                    devices[i] = st.st_dev;
+                }
+                if (chdir("/") || syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+                for (int p = 0; k && p < 12; p++) {
+                    printf("roots %d %s:", k, named[p]);
+                    for (int i = 0; i < 12; i++) procm_found(AT_FDCWD, named[p], i < 6 ? O_PATH : O_RDONLY, resolve[i % 6], devices);
+                    printf("\n");
+                }
+                for (int d = 0; d < 3; d++) {
+                    if (d == (k ? 1 : 0)) continue;
+                    for (int p = 0; p < 10; p++) {
+                        printf("roots %d %s %s:", k, dirs[d], below[p]);
+                        for (int i = 0; i < 12; i++) procm_found(at[d], below[p], i < 6 ? O_PATH : O_RDONLY, resolve[i % 6], devices);
+                        printf("\n");
+                    }
+                }
+                fflush(stdout);
+                _exit(0);
+            }
+            if (child > 0) waitpid(child, NULL, 0);
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 1;
+    if (apart > 0) waitpid(apart, &status, 0);
+    rmdir(open_one);
+    rmdir(shut_one);
+    printf("roots: ended=%d left=%d\n", status, procm_result(rmdir(base)));
+}
 /* Opens by magic links that `openat2` is told not to follow. */
 static void procm_restricted(const char *dir) {
     static const char *links[] = {"cwd", "root", "exe", "fd/0", "comm"}, *after[] = {"", "/", "/."};
@@ -44087,6 +44183,7 @@ static void procm_link_edges(const char *dir) {
     procm_refused_first(procs[1], sleeper);
     procm_through_proc(procs[1]);
     procm_crossings(sleeper);
+    procm_roots();
     procm_walk_ends(procs[1], sleeper);
     walk_tables(procs[1]);
     pid_t child = fork();

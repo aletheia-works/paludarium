@@ -406,7 +406,7 @@ pub(super) fn descriptors_permission(c: &Context<'_>, task: &Task, mask: u32) ->
     if task.pid == c.process.pid {
         return Ok(());
     }
-    let stat = task.owned(crate::proc::descriptors_stat());
+    let stat = crate::proc::as_opened(task.owned(crate::proc::descriptors_stat()));
     crate::permissions::permission(&c.process.credentials, &stat, mask)
 }
 /// Whether the reader may see the task's mappings in `map_files` (`EACCES`),
@@ -2460,7 +2460,8 @@ pub(super) fn stat(
         // reads give.
         _ => crate::proc::stat(0),
     };
-    Ok((task.owned(stat), device(c, path), SMALL_BLOCK_SIZE))
+    let stat = crate::proc::as_held(task.owned(stat), || super::task_inode(c, path));
+    Ok((stat, device(c, path), SMALL_BLOCK_SIZE))
 }
 
 /// Numbered entries after `.` and `..`, as `getdents` returns them.

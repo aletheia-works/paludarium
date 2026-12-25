@@ -574,7 +574,9 @@ still follow 7.0 and are moving to master
   and each open file of it then shows that, as on Linux; by its path, `chown`
   and `utimensat` succeed and change nothing, and `stat` does not show the
   time an open file has, where Linux does both while the file's inode is
-  cached. An open file of `/proc/net` takes no new time by `futimens`
+  cached. A process's directory, which takes no time, shows a modification
+  time of 0, where Linux shows when its inode was made. An open file of
+  `/proc/net` takes no new time by `futimens`
   (`EPERM`). The descriptor of a link opened itself (`O_PATH | O_NOFOLLOW`)
   of a process that has ended differs in two: that of `/proc/<pid>/fd/3` has
   `(deleted)` at the end of its name only once the name is looked up, where Linux's has
@@ -605,9 +607,8 @@ still follow 7.0 and are moving to master
   of `/proc`, a namespace's file, `/dev/pts`, `/dev/mqueue` or a pidfd is
   `ENODATA`, where Linux gives `EOPNOTSUPP`, as their file systems have no
   attributes. `fchown` that leaves both owners as they are is `EPERM` for
-  `/proc/self/fd`, a namespace's file and `/dev/pts`, `futimens`
-  to now is for the first and the last, and `fchmod` is for `/dev/pts`, where
-  Linux takes them. On an eventfd and a pidfd these three, and `fsetxattr` on
+  a namespace's file and `/dev/pts`, and `futimens` to now and `fchmod` are
+  for `/dev/pts`, where Linux takes them. On an eventfd and a pidfd these three, and `fsetxattr` on
   a pidfd, are `EPERM`, where Linux gives `EOPNOTSUPP`. This is being
   implemented.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block

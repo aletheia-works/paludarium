@@ -4659,7 +4659,16 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
     }
     // A process's own directory asks its permission whatever the mode, an
     // existence check too.
-    task_directory_entered(c, &at)?;
+    let directory = held.as_ref().filter(|d| {
+        let any = d.file.as_any();
+        any.is_some_and(|any| any.is::<crate::proc::OwnDirectory>()) && !proc_task_gone(d)
+    });
+    match directory {
+        Some(d) => {
+            crate::proc_mounts::viewing(d.proc_view.clone(), || task_directory_entered(c, &d.path))
+        }
+        None => task_directory_entered(c, &at),
+    }?;
     // An open file of /proc/sys is of the namespaces it was opened in.
     let opened = held
         .as_ref()
@@ -14329,10 +14338,14 @@ fn walked_to(c: &Context<'_>, path: &[u8], view: &ProcView) -> Result<FileStat, 
         c.files.fs().metadata(path, false)
     })
 }
-/// [`tasks::entered`] for a process's own directory at `path`, if it is one.
+/// [`tasks::entered`] for a process's own directory at `path`, if it is one;
+/// its `fdinfo` asks for who may read the task (`proc_fdinfo_permission`).
 fn task_directory_entered(c: &Context<'_>, path: &[u8]) -> Result<(), Errno> {
     if let Some(task_path) = task_path(c, path) {
         let task = tasks::find(c, &task_path)?;
+        if task_path.entry == crate::proc::TaskEntry::DescriptorInfos {
+            tasks::check(c, &task, task_path.entry)?;
+        }
         tasks::entered(c, &task, &task_path)?;
     }
     Ok(())
@@ -14654,9 +14667,6 @@ fn open_path(
         ))
     } else if let Some(path) = task_path(c, p) {
         let task = tasks::find(c, &path)?;
-        if flags & O_PATH == 0 {
-            tasks::entered(c, &task, &path)?;
-        }
         let link = tasks::link(&task, path.entry).is_some();
         // What the file is, and whose: an open checks a regular file's mode
         // for its owner first, as Linux's `may_open` does before the file's
@@ -14667,6 +14677,16 @@ fn open_path(
             () => Some(tasks::stat(c, p, &task, path.entry, false)?),
         }
         .map(|(stat, ..)| stat);
+        // A directory opens for reading only, which is asked first.
+        if flags & O_PATH == 0
+            && opens_to_write(flags)
+            && file_stat.is_some_and(|stat| stat.mode & 0o170000 == 0o040000)
+        {
+            return Err(Errno::EISDIR);
+        }
+        if flags & O_PATH == 0 {
+            tasks::entered(c, &task, &path)?;
+        }
         if flags & O_PATH == 0
             && let Some(stat) = file_stat.filter(|stat| stat.mode & 0o170000 == 0o100000)
         {
@@ -15257,6 +15277,8 @@ fn left_behind(c: &Context<'_>, d: &Descriptor) -> Option<crate::proc::TaskPath>
     if !d.path.starts_with(b"/proc/") || d.file.as_any().is_some_and(|v| v.is::<LinkPath>()) {
         return None;
     }
+    let stat =
+        |path: &[u8]| crate::proc::by_open_file(held_inode(d), || generated_stat(c, path, false));
     crate::proc_mounts::viewing(d.proc_view.clone(), || {
         let held = crate::proc::task_path(&d.path, c.process.pid, c.tid, true)?;
         if crate::seq::keeps(&*d.file) {
@@ -15264,7 +15286,7 @@ fn left_behind(c: &Context<'_>, d: &Descriptor) -> Option<crate::proc::TaskPath>
         }
         let there = task_path(c, &d.path).is_some_and(|path| tasks::there(c, &path))
             || own_entry(c, &d.path).is_some();
-        let same = || match generated_stat(c, &d.path, false) {
+        let same = || match stat(&d.path) {
             Ok(Some((now, ..))) => d.file.stat().is_ok_and(|stat| stat.inode == now.inode),
             // Hidden from the caller, among others.
             _ => true,
@@ -15272,8 +15294,24 @@ fn left_behind(c: &Context<'_>, d: &Descriptor) -> Option<crate::proc::TaskPath>
         (!there || !same()).then_some(held)
     })
 }
-/// [`reopen`] of descriptor `d`, this process's or another's.
+/// The inode of the file of a task `d` holds.
+fn held_inode(d: &Descriptor) -> Option<crate::proc::Owner> {
+    d.file.as_any().and_then(crate::proc::task_inode).cloned()
+}
+/// [`reopen`] of descriptor `d`, this process's or another's. The link leads
+/// to the file's inode, whose owner then decides who may open it, and no
+/// name is looked up, whether the open succeeds or not.
 fn reopen_descriptor(
+    c: &mut Context<'_>,
+    h: &Holder,
+    d: Descriptor,
+    flags: u32,
+    mode: u32,
+) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
+    let inode = held_inode(&d);
+    crate::proc::by_open_file(inode, || reopened_descriptor(c, h, d, flags, mode))
+}
+fn reopened_descriptor(
     c: &mut Context<'_>,
     h: &Holder,
     d: Descriptor,
@@ -15398,17 +15436,7 @@ fn reopen_descriptor(
             Ok((PathOnly::of(Arc::clone(&d.file), flags), Vec::new()))
         }
         _ if d.path.is_empty() => Err(ENXIO),
-        _ if generated(&d.path) => {
-            // The link leads to the inode itself, so its name is not looked
-            // up, which would give it its task's owner again.
-            let inode = d.file.as_any().and_then(crate::proc::task_inode);
-            let owner = inode.map(|inode| (inode, (stat.uid, stat.gid)));
-            let opened = open_path(c, &d.path, flags, mode);
-            if let Some((inode, owner)) = owner {
-                *inode.lock().unwrap_or_else(PoisonError::into_inner) = owner;
-            }
-            opened
-        }
+        _ if generated(&d.path) => open_path(c, &d.path, flags, mode),
         // A path in another file system than this process's (another
         // process's root or mount namespace) is not this one's to open:
         // the link leads to the file itself.
@@ -15521,7 +15549,7 @@ fn landlock_target(c: &Context<'_>, p: &[u8], follow: bool) -> Option<Vec<u8>> {
 }
 /// The status of the file at the resolved `path`, `/proc` and `/dev` too.
 fn landlock_stat(c: &Context<'_>, path: &[u8]) -> Option<FileStat> {
-    match generated_stat(c, path, false) {
+    match crate::proc::by_open_file(None, || generated_stat(c, path, false)) {
         Ok(Some((stat, _, _))) => Some(stat),
         _ => c.files.fs().metadata(path, false).ok(),
     }
@@ -15615,7 +15643,8 @@ fn landlock_after_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<u64, Err
 /// The device and inode `stat` gives the file at the resolved `path`, which
 /// Landlock's rules name ([`crate::landlock`]); `None` when there is none.
 pub(crate) fn identity(c: &Context<'_>, path: &[u8]) -> Option<crate::landlock::Object> {
-    if let Ok(Some((stat, device, _))) = generated_stat(c, path, false) {
+    let found = crate::proc::by_open_file(None, || generated_stat(c, path, false));
+    if let Ok(Some((stat, device, _))) = found {
         return Some((device, stat.inode));
     }
     file_identity(c.files, path)
@@ -16217,7 +16246,7 @@ fn descriptor_entered(c: &Context<'_>, d: Descriptor) -> Result<(Vec<u8>, FileSt
         return Err(Errno::ENOTDIR);
     }
     let made = if Generated::of(&d.path).kernels() {
-        generated_stat(c, &d.path, true)?
+        crate::proc::by_open_file(held_inode(&d), || generated_stat(c, &d.path, true))?
     } else {
         None
     };
@@ -18209,6 +18238,7 @@ fn other_generated_stat(
     };
     let mut stat = own_stat(c, stat);
     stat.inode = proc_looked_up(c, path, &stat).unwrap_or(0);
+    let stat = crate::proc::as_held(stat, || stat.inode);
     Some((stat, device(c, path), SMALL_BLOCK_SIZE))
 }
 

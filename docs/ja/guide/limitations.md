@@ -468,7 +468,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   変更（`fchown`、`futimens`、`/proc/self/fd` のリンク）を保ち、開いているどのディスクリプタも
   Linux と同じくそれを見せます。パスでの `chown` と `utimensat` は成功しますが何も変えず、
   開いたファイルの時刻もパスでの `stat` には現れません。Linux は inode がキャッシュにある間、
-  どちらも行います。`/proc/net` の開いたファイルの時刻は `futimens` では変えられません
+  どちらも行います。時刻を変えられないプロセスのディレクトリの更新時刻は 0 です。Linux は
+  その inode を作った時刻を見せます。`/proc/net` の開いたファイルの時刻は `futimens` では変えられません
   （`EPERM`）。終了したプロセスのリンクそのものを `O_PATH | O_NOFOLLOW` で開いた
   ディスクリプタには、違いが 2 つあります。`/proc/<pid>/fd/3` のものは、名前を検索したあとに
   だけ名前の終わりに `(deleted)` が付きます（Linux はすぐに付きます）。`/proc/<pid>/ns/net` のものの
@@ -492,8 +493,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **カーネル自身のファイルへの、ディスクリプタでの呼び出し**：`/proc` のファイル、名前空間の
   ファイル、`/dev/pts`、`/dev/mqueue`、pidfd の `fgetxattr` は `ENODATA` です。Linux では、その
   ファイルシステムが属性を持たないので `EOPNOTSUPP` です。所有者もグループも変えない `fchown` は、
-  `/proc/self/fd`、名前空間のファイル、`/dev/pts` で `EPERM` です。現在の時刻にする `futimens`
-  は `/proc/self/fd` と `/dev/pts` で、`fchmod` は `/dev/pts` で `EPERM` です。Linux では成功します。
+  名前空間のファイルと `/dev/pts` で `EPERM` です。現在の時刻にする `futimens` と `fchmod` は
+  `/dev/pts` で `EPERM` です。Linux では成功します。
   eventfd と pidfd のこの 3 つと、pidfd の `fsetxattr` は `EPERM` です。Linux では `EOPNOTSUPP`
   です。実装中です。
 - **デバイスのノードとホストの FIFO**：ゲストは root で動きますが、キャラクターデバイスと

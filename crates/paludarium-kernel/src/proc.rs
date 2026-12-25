@@ -2109,6 +2109,39 @@ pub(crate) struct TaskInode {
     /// immutable.
     immutable: bool,
 }
+std::thread_local! {
+    /// The open file a call goes by, while it does ([`by_open_file`]).
+    static BY_OPEN_FILE: std::cell::RefCell<Option<Option<Owner>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+/// Runs `f`, which goes by an open file and looks no name up, though it asks
+/// for a `stat` by the file's path: no inode takes its task's owner then,
+/// and that of `inode`, the file's own, shows what it has ([`as_held`]).
+pub(crate) fn by_open_file<T>(inode: Option<Owner>, f: impl FnOnce() -> T) -> T {
+    let was = BY_OPEN_FILE.with(|held| held.replace(Some(inode)));
+    let out = f();
+    BY_OPEN_FILE.with(|held| *held.borrow_mut() = was);
+    out
+}
+/// `stat` of the file whose inode has the number `number` gives, as the open
+/// file the call goes by has it, when that is the same one.
+pub(crate) fn as_held(stat: FileStat, number: impl FnOnce() -> u64) -> FileStat {
+    BY_OPEN_FILE.with(|held| match &*held.borrow() {
+        Some(Some(inode)) if !inode.immutable && inode.number == number() => owned(stat, inode),
+        _ => stat,
+    })
+}
+/// `stat` of the directory a call opens again, as its open file has it.
+pub(crate) fn as_opened(stat: FileStat) -> FileStat {
+    BY_OPEN_FILE.with(|held| match &*held.borrow() {
+        Some(Some(inode)) => owned(stat, inode),
+        _ => stat,
+    })
+}
+fn looks_up() -> bool {
+    BY_OPEN_FILE.with(|held| held.borrow().is_none())
+}
 impl TaskInode {
     /// `chown` of it, which every open file of it shows until the next
     /// lookup of its name gives it its task's owner again.
@@ -2211,6 +2244,9 @@ impl Owners {
     /// inode, the open files' if there are any.
     pub(crate) fn lookup(&self, dentry: TaskDentry, owner: (u32, u32)) -> Owner {
         let inode = self.open(dentry, owner);
+        if !looks_up() {
+            return inode;
+        }
         *inode.lock().unwrap_or_else(PoisonError::into_inner) = owner;
         inode
     }
@@ -2238,6 +2274,9 @@ impl Owners {
     /// of it take: the number of its inode.
     pub(crate) fn revalidate(&self, dentry: TaskDentry, owner: (u32, u32)) -> u64 {
         let number = crate::proc_inodes::of_task((dentry.0, dentry.1, &dentry.2));
+        if !looks_up() {
+            return number;
+        }
         let dentry = (crate::proc_inodes::view(), dentry);
         let inode = self
             .0

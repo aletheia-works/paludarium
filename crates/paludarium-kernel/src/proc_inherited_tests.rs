@@ -702,3 +702,44 @@ fn a_zombies_files_are_its_users() {
         assert_eq!(shown(&mut e, place).0, 1000, "{name}");
     }
 }
+/// The owner the inode has decides who opens it again, the first time as the
+/// second, and an open again, refused or not, gives it no other.
+#[test]
+fn an_open_again_goes_by_the_owner_the_inode_has() {
+    let user = |of: &mut Env, id| {
+        assert_eq!(of.call(SETRESUID, [id, id, id, 0, 0]), 0);
+        assert_eq!(of.call(PRCTL, [4, 1, 0, 0, 0]), 0);
+    };
+    for changed in ["the task's", "the file's", "looked up"] {
+        let mut e = Env::new();
+        let (mut other, pid) = sharing(&mut e);
+        let files = [("fd", 0), ("comm", 1), ("oom_score_adj", 1)];
+        let held = files.map(|(name, _)| open(&mut other, &format!("/proc/self/{name}"), 0));
+        match changed {
+            "the file's" => {
+                for fd in held {
+                    assert_eq!(e.call(FCHOWN, [fd, 1000, 1000, 0, 0]), 0);
+                }
+            }
+            _ => user(&mut other, 1000),
+        }
+        if changed == "looked up" {
+            for (name, _) in files {
+                assert_eq!(e.on(LSTAT, &format!("/proc/{pid}/{name}"), [OUT, 0]), 0);
+            }
+        }
+        user(&mut e, 1000);
+        let owner = if changed == "the task's" { 0 } else { 1000 };
+        for ((name, flags), fd) in files.into_iter().zip(held) {
+            for time in 0..2 {
+                let again = e.on(OPEN, &format!("/proc/self/fd/{fd}"), [flags, 0]);
+                assert_eq!(
+                    again >= 0,
+                    owner == 1000,
+                    "{changed} {name} {time}: {again}"
+                );
+                assert_eq!(shown(&mut e, fd).0, owner, "{changed} {name} {time}");
+            }
+        }
+    }
+}

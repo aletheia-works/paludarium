@@ -201,10 +201,11 @@ impl MountedFs {
     }
     /// Walk components before dot-dot, and expand links in the guest namespace.
     fn resolve(&self, p: &[u8], follow: bool, missing: bool) -> Result<Vec<u8>, Errno> {
-        self.resolve_end(p, follow, missing).map(|(path, _)| path)
+        self.resolve_end(p, follow, Last::of(missing))
+            .map(|(path, _)| path)
     }
     /// [`Self::resolve`], with whether the file is there.
-    fn resolve_end(&self, p: &[u8], follow: bool, missing: bool) -> Result<(Vec<u8>, bool), Errno> {
+    fn resolve_end(&self, p: &[u8], follow: bool, last: Last) -> Result<(Vec<u8>, bool), Errno> {
         validate(p)?;
         if p[0] != b'/' {
             return Err(Errno::ENOENT);
@@ -212,8 +213,8 @@ impl MountedFs {
         let mut queue = Pending::new(p);
         let mut current = b"/".to_vec();
         let mut links = 0;
-        // A last link whose text ends in a slash asks for a directory, as the
-        // path's own does, and is `EISDIR` to an open that may make the file.
+        // Whether a last link's text ended in a slash, however many: it asks
+        // for a directory, as the path's own does.
         let mut link_slash = false;
         while let Some(part) = queue.pop_front() {
             if self.raw_metadata(&current)?.mode & 0o170000 != 0o040000 {
@@ -229,6 +230,9 @@ impl MountedFs {
                 }
                 continue;
             }
+            if last == Last::Made && link_slash && queue.is_empty() {
+                return Err(Errno::EISDIR);
+            }
             let mut next = current.clone();
             if next.last() != Some(&b'/') {
                 next.push(b'/')
@@ -236,10 +240,7 @@ impl MountedFs {
             next.extend_from_slice(&part);
             let s = match self.raw_metadata(&next) {
                 Ok(s) => s,
-                Err(e) if e == Errno::ENOENT && queue.is_empty() && missing => {
-                    if link_slash {
-                        return Err(Errno::EISDIR);
-                    }
+                Err(e) if e == Errno::ENOENT && queue.is_empty() && last != Last::There => {
                     return Ok((next, false));
                 }
                 Err(e) => return Err(e),
@@ -270,11 +271,7 @@ impl MountedFs {
         if (link_slash || p.last() == Some(&b'/'))
             && self.raw_metadata(&current)?.mode & 0o170000 != 0o040000
         {
-            return Err(if link_slash && missing {
-                Errno::EISDIR
-            } else {
-                Errno::ENOTDIR
-            });
+            return Err(Errno::ENOTDIR);
         }
         Ok((current, true))
     }
@@ -344,7 +341,7 @@ impl FileSystem for MountedFs {
         if f & 192 == 192 && self.raw_metadata(p).is_ok() {
             return Err(Errno::EEXIST);
         }
-        let p = self.resolve(p, f & 131072 == 0, f & 64 != 0)?;
+        let (p, _) = self.resolve_end(p, f & 131072 == 0, Last::opened(f))?;
         let device = self.device_of(&p);
         let (_, fs, p) = self.route(&p)?;
         Ok((fs.open(&p, f, m)?, Some(device)))
@@ -370,7 +367,7 @@ impl HostFs for MountedFs {
         self.raw_metadata(&self.resolve(p, follow, false)?)
     }
     fn walk_end(&self, p: &[u8], follow: bool) -> Option<(Vec<u8>, bool)> {
-        self.resolve_end(p, follow, true).ok()
+        self.resolve_end(p, follow, Last::Missing).ok()
     }
     fn takes_spellings(&self, p: &[u8]) -> bool {
         self.route(p)
@@ -731,6 +728,10 @@ mod mount_tests {
         }
         assert_eq!(fs.metadata(b"/mnt/none", false), Err(Errno::ENOENT));
         assert!(fs.metadata(b"/mnt/u", true).is_ok());
+    }
+    #[test]
+    fn slashes_after_links_on_a_mount() {
+        crate::files_tests::slashes_after_links(&Fixture::new().fs, "/mnt");
     }
     #[test]
     fn mount_link_unlink() {

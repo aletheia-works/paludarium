@@ -127,6 +127,67 @@ fn link_trailing_slash() {
     assert_eq!(fs.metadata(b"/none", false), Err(Errno::ENOENT));
     assert!(fs.metadata(b"/u", true).is_ok());
 }
+/// A link to every kind of name with none, one, two or three slashes after it
+/// in the directory `at` of `fs`: what a lookup and an open that may make the
+/// file give. The latter goes no further than a name with a slash after it.
+pub(super) fn slashes_after_links(fs: &dyn HostFs, at: &str) {
+    let path = |name: &str| format!("{at}/{name}").into_bytes();
+    fs.open(&path("file"), 66, 0o600).unwrap();
+    fs.mkdir(&path("dir"), 0o700).unwrap();
+    for (link, text) in [
+        ("to-file", "file"),
+        ("to-dir", "dir"),
+        ("to-none", "none"),
+        ("loop", "loop"),
+    ] {
+        fs.symlink(text.as_bytes(), &path(link)).unwrap();
+    }
+    let (enoent, enotdir, eisdir, eloop) = (
+        Some(Errno::ENOENT),
+        Some(Errno::ENOTDIR),
+        Some(Errno::EISDIR),
+        Some(Errno(40)),
+    );
+    for (kind, named, slashed) in [
+        ("none", enoent, enoent),
+        ("file", None, enotdir),
+        ("dir", None, None),
+        ("to-file", None, enotdir),
+        ("to-dir", None, None),
+        ("to-none", enoent, enoent),
+        ("loop", eloop, eloop),
+        ("none/x", enoent, enoent),
+        ("file/x", enotdir, enotdir),
+        ("loop/x", eloop, eloop),
+    ] {
+        for slashes in 0..4 {
+            let text = format!("{kind}{}", "/".repeat(slashes));
+            fs.symlink(text.as_bytes(), &path("s")).unwrap();
+            fs.symlink(b"s", &path("chain")).unwrap();
+            let looked = if slashes == 0 { named } else { slashed };
+            for link in ["s", "chain"] {
+                let link = path(link);
+                assert_eq!(fs.metadata(&link, true).err(), looked, "{text}");
+                // O_CREAT | O_EXCL | O_RDWR
+                let made = fs.open(&link, 0o302, 0o600);
+                assert_eq!(made.err(), Some(Errno::EEXIST), "{text}");
+                if slashes > 0 {
+                    // O_CREAT | O_RDWR
+                    let made = fs.open(&link, 0o102, 0o600).err();
+                    let above = kind.ends_with("/x");
+                    assert_eq!(made, if above { looked } else { eisdir }, "{text}");
+                }
+            }
+            assert_eq!(fs.metadata(&path("none"), false).err(), enoent, "{text}");
+            fs.unlink(&path("s"), false).unwrap();
+            fs.unlink(&path("chain"), false).unwrap();
+        }
+    }
+}
+#[test]
+fn slashes_after_links_in_memory() {
+    slashes_after_links(&MemFs::new(), "");
+}
 #[test]
 fn path_name_limit() {
     let fs = MemFs::new();

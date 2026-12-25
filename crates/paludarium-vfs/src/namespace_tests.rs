@@ -125,6 +125,19 @@ fn dotdot_leaves_a_mount_for_where_it_is_mounted() {
 }
 
 #[test]
+fn slashes_after_links_among_mounts() {
+    let (_, fs) = machine();
+    fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
+    crate::files_tests::slashes_after_links(&fs, "/tmp/m");
+    // A lookup of a file that need not be there makes none.
+    fs.symlink(b"file/", b"/tmp/m/at").unwrap();
+    let found = fs.memory_at(b"/tmp/m/at", true);
+    assert_eq!(found.err(), Some(Errno::ENOTDIR));
+    fs.symlink(b"none/", b"/tmp/m/to").unwrap();
+    assert!(fs.memory_at(b"/tmp/m/to", true).unwrap().is_some());
+}
+
+#[test]
 fn a_mount_on_a_mount_stacks_and_comes_off_in_turn() {
     let (_, fs) = machine();
     fs.mount(b"/tmp/m", tmpfs(0)).unwrap();

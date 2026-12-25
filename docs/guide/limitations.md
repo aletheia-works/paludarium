@@ -2323,11 +2323,9 @@ still follow 7.0 and are moving to master
   Where the mount is on the program itself, both take the file that covers it.
   `open_tree` of an `exe` link itself (`AT_SYMLINK_NOFOLLOW` with
   `OPEN_TREE_CLONE`) is `EOPNOTSUPP` in the kernel's own `/proc`, where Linux
-  copies the mount of `/proc`. By
-  a path without a link of `/proc`, a symbolic link whose text ends in a slash
-  may lead to a file, where Linux gives `ENOTDIR`. By such a path too, `.` and `..` in another process's `fd`
-  and `fdinfo` ask for no permission to look in them, where Linux gives
-  `EACCES`.
+  copies the mount of `/proc`. By a path without a link of `/proc`, `.` and
+  `..` in another process's `fd` and `fdinfo` ask for no permission to look in
+  them, where Linux gives `EACCES`.
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
   the latest kernel alone ([The latest
   kernel](../design/quality#the-latest-kernel)). Unique mount IDs and

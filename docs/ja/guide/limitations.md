@@ -1831,9 +1831,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `EXDEV` です。Linux ではどれもできます。プログラムそのものにマウントがあるときは、bind も
   `open_tree` も、覆っているほうのファイルを取ります。`exe` のリンクそのものの `open_tree`
   （`OPEN_TREE_CLONE` と `AT_SYMLINK_NOFOLLOW`）は、カーネル自身の `/proc` では `EOPNOTSUPP` です。
-  Linux は `/proc` のマウントを写します。`/proc` のリンクを通らないパスでは、文字列が
-  `/` で終わるシンボリックリンクがファイルに届くことがありますが、Linux は `ENOTDIR` です。
-  同じく通らないパスでは、ほかの
+  Linux は `/proc` のマウントを写します。`/proc` のリンクを通らないパスでは、ほかの
   プロセスの `fd` と `fdinfo` の `.` と `..` に、中を探す権限を求めません。Linux は `EACCES` です。
   `FSMOUNT_NAMESPACE`（Linux master で新しいもの）の差分テストは、最新のカーネルでだけ動きます
   （[最新のカーネル](../design/quality#the-latest-kernel)）。一意なマウントの ID と

@@ -586,6 +586,32 @@ struct Tree {
     /// the files a guest has on disk, which the start-up tree stands for.
     shmem: bool,
 }
+/// What a walk's last name may be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// A file that is there.
+    There,
+    /// One that need not be there.
+    Missing,
+    /// The same, to an open that makes it: a name with a slash after it in a
+    /// last link's text is `EISDIR` to it, whatever is there, once the
+    /// directory it is in is found.
+    Made,
+}
+impl Last {
+    fn of(missing: bool) -> Self {
+        if missing { Self::Missing } else { Self::There }
+    }
+    /// The last name of an open with these flags.
+    fn opened(flags: u32) -> Self {
+        const O_CREAT: u32 = 0o100;
+        if flags & O_CREAT != 0 {
+            Self::Made
+        } else {
+            Self::There
+        }
+    }
+}
 impl Tree {
     /// The 4 KiB blocks the files and symbolic links hold, as `statfs`
     /// reports them used: every file's pages, also those of a file unlinked
@@ -662,9 +688,9 @@ impl Tree {
     fn resolve(&self, path: &[u8], follow: bool) -> Result<u64, Errno> {
         self.resolve_to_make(path, follow, false)
     }
-    /// [`Self::resolve`], for an open that may `make` the file: a last link
-    /// whose text ends in a slash asks for a directory, as the path's own
-    /// slash does, and is `EISDIR` to such an open.
+    /// [`Self::resolve`], for an open that may `make` the file: a name with a
+    /// slash after it in a last link's text is `EISDIR` to it, whatever is
+    /// there, once the directory it is in is found.
     fn resolve_to_make(&self, path: &[u8], follow: bool, make: bool) -> Result<u64, Errno> {
         validate(path)?;
         if path[0] != b'/' {
@@ -674,6 +700,8 @@ impl Tree {
         let mut stack = Vec::with_capacity(16);
         stack.push(1);
         let mut links = 0;
+        // Whether a last link's text ended in a slash, however many: it asks
+        // for a directory, as the path's own does.
         let mut link_slash = false;
         while let Some(p) = queue.pop_front() {
             let current = *stack.last().ok_or(Errno::EIO)?;
@@ -690,6 +718,9 @@ impl Tree {
                     stack.pop();
                 }
                 continue;
+            }
+            if make && link_slash && queue.is_empty() {
+                return Err(Errno::EISDIR);
             }
             let Some(&id) = children.get(&*p) else {
                 // `bpf_lookup`: in a directory with any mode bits.
@@ -726,17 +757,15 @@ impl Tree {
         if (link_slash || path.last() == Some(&b'/'))
             && !matches!(lock(&*self.node(id)?).kind, Kind::Dir(_))
         {
-            return Err(if link_slash && make {
-                Errno::EISDIR
-            } else {
-                Errno::ENOTDIR
-            });
+            return Err(Errno::ENOTDIR);
         }
         Ok(id)
     }
     fn parent(&self, path: &[u8]) -> Result<(u64, Vec<u8>), Errno> {
         validate(path)?;
-        let trimmed = path.trim_suffix(b"/");
+        // However many slashes there are after the name.
+        let end = path.iter().rposition(|b| *b != b'/').map_or(0, |i| i + 1);
+        let trimmed = &path[..end];
         let pos = trimmed
             .iter()
             .rposition(|b| *b == b'/')

@@ -244,6 +244,34 @@ fn a_new_file_far_up_a_link_of_a_mounted_proc_is_above_its_target() {
     assert!(e.open("/tmp/new", RDONLY) >= 0);
     assert_eq!(e.open("/new", RDONLY), -2);
 }
+/// An open that may make the file does not go on from a name that a link's
+/// text has a slash after: neither a closed directory nor a link there that
+/// `fs.protected_symlinks` refuses is asked, as they are without the slash.
+#[test]
+fn a_slash_after_a_link_s_text_stops_an_open_that_makes_the_file() {
+    const CREAT: u64 = 0o100;
+    const EISDIR: i64 = -21;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/closed", [0o700, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/sticky", [0, 0]), 0);
+    assert_eq!(e.on(CHMOD, "/tmp/sticky", [0o1777, 0]), 0);
+    assert_eq!(e.on(CHOWN, "/tmp/sticky", [7, 7]), 0);
+    let protected = &e.k.processes.sysctls.protected_symlinks;
+    protected.store(1, std::sync::atomic::Ordering::Relaxed);
+    for (n, (inner, to)) in [("/tmp/in", "/tmp/closed/x"), ("/tmp/sticky/in", "/tmp/x")]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(e.two(SYMLINK, to, inner), 0);
+        for (slashes, error) in [("", EACCES), ("/", EISDIR), ("//", EISDIR)] {
+            let link = format!("/tmp/s{n}{}", slashes.len());
+            assert_eq!(e.two(SYMLINK, &format!("{inner}{slashes}"), &link), 0);
+            let made = as_user(&mut e, &link, RDWR | CREAT);
+            assert_eq!(made, error, "{inner}{slashes}");
+            assert_eq!(as_user(&mut e, &link, RDONLY), EACCES, "{inner}{slashes}");
+        }
+    }
+}
 /// What is wrong past a link into `/proc` is told after the search of the
 /// directories before the link and the check of the link itself, and after
 /// there is no descriptor free.

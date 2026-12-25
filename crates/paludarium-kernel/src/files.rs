@@ -13825,16 +13825,26 @@ fn creating_through_link(
     // The end by a link's `.` is searched from where a link of `/proc` before
     // the `.` led, which the end's own path does not tell.
     if let Some(end) = &reached
+        && let slashed = end.ends_with(b"/")
+        && let end = crate::permissions::trimmed(end)
         && generated_names::mounted_directory(end)
         && c.files.jumped(end).is_none()
-        && let Some((target, _)) = into_generated_counted(&*fs, name, follow)
+        && let Some((target, ..)) = into_generated_counted(&*fs, name, follow)
     {
-        let at = through_magic_links(c, target)?;
-        if paludarium_vfs::normalize_path(&at).is_ok_and(|at| at == *end) {
+        let mut at = through_magic_links(c, target)?;
+        if paludarium_vfs::normalize_path(&at).is_ok_and(|at| at == end) {
+            if slashed && !at.ends_with(b"/") {
+                let landed = c.files.jumped(&at);
+                at.push(b'/');
+                c.files.jumps.borrow_mut().push((at.clone(), landed));
+            }
             reached = Some(at);
         }
     }
-    if slash && let Some(path) = &mut reached {
+    if slash
+        && let Some(path) = &mut reached
+        && !path.ends_with(b"/")
+    {
         path.push(b'/');
     }
     Ok((reached, false))
@@ -14527,9 +14537,13 @@ fn resolve_scoped(
             return Err(EXDEV);
         }
         let last = pending.iter().all(|p| p.is_empty());
-        // With `O_CREAT`, a name with a trailing slash is `EISDIR`, which
-        // the open finds, before any link there is followed.
-        if last && (!follow_last && !trailing_slash || trailing_slash && flags & 0o100 != 0) {
+        // With `O_CREAT`, a name with a trailing slash, or one in the last
+        // link's text, is `EISDIR`, which the open finds, before any link
+        // there is followed.
+        if last
+            && (!follow_last && !trailing_slash
+                || (trailing_slash || link_slash) && flags & 0o100 != 0)
+        {
             break;
         }
         // In a proc file system mounted elsewhere, the file's own path tells
@@ -14823,7 +14837,14 @@ fn open_tmpfile(
     let dir = if generated(p) {
         generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?.0
     } else {
-        c.files.fs().metadata(p, true)?
+        match c.files.fs().metadata(p, true) {
+            Ok(dir) => dir,
+            // A link on the way to a file the kernel generates.
+            Err(e) => {
+                let target = generated_target(c, p, true, e)?;
+                return open_tmpfile(c, &target, flags, mode);
+            }
+        }
     };
     if dir.mode & 0o170000 != 0o040000 {
         return Err(Errno::ENOTDIR);
@@ -16330,7 +16351,12 @@ fn generated_target_as(
     let target = through_generated_links(c, credentials, p, follow)?.ok_or(error)?;
     // The jump leaves the trailing slash behind; it still asks for a
     // directory, wherever the walk ends.
-    if p.ends_with(b"/") {
+    let slash = p.ends_with(b"/") || target.ends_with(b"/");
+    let target = match crate::permissions::trimmed(&target) {
+        b"" => target, // The root.
+        name => name.to_vec(),
+    };
+    if slash {
         let linked = crate::devices::through_link(&target);
         let linked = linked.as_ref().unwrap_or(&target);
         let mode = if Generated::of(linked).kernels() {
@@ -16352,8 +16378,8 @@ fn generated_target_as(
 /// `/proc` ([`into_generated`]), jumping through the links there
 /// (`/proc/self/cwd/name`) as the path written out does, and following
 /// the symbolic links of the file system the jump lands on: the generated
-/// path, or the file system's path the walk ends at. `None` when no link
-/// leads into them.
+/// path, or the file system's path the walk ends at, with a slash after it
+/// where the text of a last link has one. `None` when no link leads into them.
 fn through_generated_links(
     c: &Context<'_>,
     credentials: &crate::credentials::Credentials,
@@ -16365,17 +16391,23 @@ fn through_generated_links(
     // Every link followed on the way, symbolic or of `/proc`, as one walk
     // counts them.
     let mut links = 0;
+    let mut link_slash = false;
     loop {
-        let Some((target, followed)) = into_generated_counted(&*c.files.fs(), &p, follow) else {
+        let Some((target, followed, slash)) = into_generated_counted(&*c.files.fs(), &p, follow)
+        else {
             return Ok(reached);
         };
-        let (jumped, used) = through_links_and_dots(c, credentials, target)?;
+        link_slash |= slash;
+        let (mut jumped, used) = through_links_and_dots(c, credentials, target)?;
         links += followed + used;
         if links > 40 {
             return Err(Errno(40)); // ELOOP
         }
         c.files.used_links(&jumped, links);
-        if Generated::of(&jumped).kernels() {
+        if link_slash && !jumped.ends_with(b"/") {
+            jumped.push(b'/');
+        }
+        if Generated::of(crate::permissions::trimmed(&jumped)).kernels() {
             return Ok(Some(jumped));
         }
         if c.files.fs().metadata(&jumped, follow).is_ok() {
@@ -16455,10 +16487,15 @@ fn links_within_limit(
 /// kernel's own walk to take on (its links, as `/proc/self`). `None` when
 /// the walk stays out of them, or a name on the way is missing.
 fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>> {
-    into_generated_counted(fs, path, follow).map(|(p, _)| p)
+    into_generated_counted(fs, path, follow).map(|(p, ..)| p)
 }
-/// [`into_generated`], with how many symbolic links the walk followed.
-fn into_generated_counted(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<(Vec<u8>, usize)> {
+/// [`into_generated`], with how many symbolic links the walk followed, and
+/// whether the text of a last one ended in a slash.
+fn into_generated_counted(
+    fs: &dyn HostFs,
+    path: &[u8],
+    follow: bool,
+) -> Option<(Vec<u8>, usize, bool)> {
     const SYMLINK: u32 = 0o120000;
     if fs.root() != b"/" {
         return None;
@@ -16472,6 +16509,7 @@ fn into_generated_counted(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<
         .collect();
     let mut parts: Vec<Vec<u8>> = Vec::new();
     let mut links = 0;
+    let mut link_slash = false;
     let mut jumped = false;
     let join = |parts: &[Vec<u8>]| -> Vec<u8> {
         let joined: Vec<u8> = parts.iter().flat_map(|p| [&b"/"[..], p].concat()).collect();
@@ -16499,7 +16537,7 @@ fn into_generated_counted(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<
                 .filter(|p| !p.is_empty())
                 .flat_map(|p| [&b"/"[..], p].concat())
                 .collect();
-            return Some(([candidate, rest].concat(), links));
+            return Some(([candidate, rest].concat(), links, link_slash));
         }
         // A trailing slash follows the last link too.
         let last = pending.iter().all(|p| p == b".") && !trailing;
@@ -16514,6 +16552,7 @@ fn into_generated_counted(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<
                 parts.clear();
             }
             jumped = true;
+            link_slash |= target.last() == Some(&b'/') && pending.iter().all(Vec::is_empty);
             pending.extend(target.split(|&b| b == b'/').rev().map(<[u8]>::to_vec));
         }
     }

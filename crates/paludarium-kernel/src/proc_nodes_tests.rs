@@ -2203,6 +2203,55 @@ fn the_end_of_a_path_makes_and_empties_only_what_it_names() {
     }
     assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
 }
+/// The same where the link leads to a file the kernel makes, and to a
+/// directory it makes.
+#[test]
+fn a_link_that_ends_in_a_slash_leads_to_no_file_of_the_kernel_s() {
+    const STAT: u64 = 4;
+    const ACCESS: u64 = 21;
+    const TRUNCATE: u64 = 76;
+    const CREAT: u64 = 0o100;
+    const TMPFILE: u64 = 0o20_200_001;
+    let mut e = Env::new();
+    assert!(e.on(OPEN, "/tmp/m/exe", [CREAT, 0o755]) >= 0);
+    e.k.set_executable(b"/tmp/m/exe");
+    for (n, (to, file)) in [
+        ("/proc/uptime", true),
+        ("/proc/self/status", true),
+        ("/proc/self/exe", true),
+        ("/dev/null", true),
+        ("/proc/self", false),
+        ("/proc/self/fd", false),
+        ("/proc/self/root", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for slashes in ["", "/", "//"] {
+            let link = format!("/tmp/m/k{n}{}", slashes.len());
+            assert_eq!(e.two(SYMLINK, &format!("{to}{slashes}"), &link), 0);
+            let slashed = file && !slashes.is_empty();
+            let result = if slashed { -20 } else { 0 };
+            assert_eq!(e.on(STAT, &link, [OUT, 0]), result, "{to}{slashes}");
+            assert_eq!(e.on(ACCESS, &link, [0, 0]), result, "{to}{slashes}");
+            let after = format!("{link}/");
+            let result = if file { -20 } else { 0 };
+            assert_eq!(e.on(STAT, &after, [OUT, 0]), result, "{to}{slashes}");
+            if to != "/proc/self/root" {
+                let made = e.on(OPEN, &link, [TMPFILE, 0]);
+                assert_eq!(made, if file { -20 } else { -95 }, "{to}{slashes}");
+            }
+            if slashed {
+                assert_eq!(e.on(OPEN, &link, [0, 0]), -20, "{to}{slashes}");
+                assert_eq!(e.on(OPEN, &link, [CREAT, 0]), -21, "{to}{slashes}");
+                assert_eq!(e.on(TRUNCATE, &link, [0, 0]), -20, "{to}{slashes}");
+                assert_eq!(e.on(CHMOD, &link, [0o600, 0]), -20, "{to}{slashes}");
+            } else {
+                assert!(e.on(OPEN, &link, [0, 0]) >= 0, "{to}{slashes}");
+            }
+        }
+    }
+}
 /// The calls that follow a last link ask for a directory where its text ends
 /// in a slash, before they look at the permission of the file it leads to.
 #[test]

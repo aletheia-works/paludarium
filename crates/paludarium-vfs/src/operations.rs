@@ -5,7 +5,9 @@ impl HostFs for MemFs {
             return Err(Errno::EINVAL);
         }
         let mut t = lock(&self.tree);
-        let id = match t.resolve_to_make(path, flags & 131072 == 0, flags & 64 != 0) {
+        // A link there is what `O_EXCL` finds.
+        let follow = flags & 131072 == 0 && flags & 192 != 192;
+        let id = match t.resolve_to_make(path, follow, flags & 192 == 64) {
             Ok(id) => {
                 if flags & 192 == 192 {
                     return Err(Errno::EEXIST);
@@ -46,15 +48,6 @@ impl HostFs for MemFs {
                             } else {
                                 break id;
                             }
-                        }
-                        // A link whose text ends in a slash names no file.
-                        Err(e)
-                            if e == Errno::ENOENT
-                                && traversals > 0
-                                && target.last() == Some(&b'/') =>
-                        {
-                            t.parent(&target)?;
-                            return Err(Errno::EISDIR);
                         }
                         Err(e) if e == Errno::ENOENT => {
                             let contents = Contents::new(&t.usage);

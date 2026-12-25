@@ -44626,7 +44626,7 @@ static void slash_link_row(const char *label, const char *link, const char *text
     snprintf(at.sun_path, sizeof at.sun_path, "%s", link);
     printf("slash link %s %s:", label, text);
     fflush(stdout);
-    for (int call = 0; call < 27; call++) {
+    for (int call = 0; call < 30; call++) {
         if (ftruncate(file, 3) || fchmod(file, 0600)) return;
         int fd = -1;
         int got = 0;
@@ -44675,6 +44675,13 @@ static void slash_link_row(const char *label, const char *link, const char *text
             if (!got) umount2("dir", MNT_DETACH);
         } else if (call == 25) {
             got = fd = open(link, O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+        } else if (call == 26) {
+            got = umount2(link, 0);
+        } else if (call == 27) {
+            got = fd = syscall(428 /* open_tree */, AT_FDCWD, link, O_CLOEXEC | 1 /* OPEN_TREE_CLONE */);
+        } else if (call == 28) {
+            got = mount("dir", link, NULL, MS_BIND, NULL);
+            if (!got) umount2(link, MNT_DETACH);
         } else {
             int here = open(".", O_PATH | O_CLOEXEC);
             got = chdir(link);
@@ -44726,6 +44733,124 @@ static void slash_links(const char *label, const char *place) {
     rmdir("dir");
     if (chdir("/")) return;
 }
+/* One call on `name`, among a file, a directory, links to them, to nothing, to
+   itself and into a directory with no mode bits, made anew for each: what it
+   gives, and `*` where it made `none`. */
+static void slashes_call(const char *name, const char *text, int call) {
+    struct stat st;
+    if (mkdir("closed", 0) || symlink("closed/file", "to-closed")) return;
+    if (mkdir("dir", 0700) || symlink("file", "to-file") || symlink("dir", "to-dir") || symlink("none", "to-none")) return;
+    if (symlink("loop", "loop") || symlink(text, "link") || symlink("link", "chain")) return;
+    if (mknod("file", S_IFREG | 0600, 0) || mknod("other", S_IFREG | 0600, 0)) return;
+    static const int opens[] = {O_RDONLY, O_CREAT | O_RDWR, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW, O_CREAT | O_PATH,
+                                O_CREAT | O_TRUNC | O_WRONLY};
+    int got = 0;
+    if (call < 6) {
+        int fd = open(name, opens[call] | O_CLOEXEC, 0600);
+        got = fd < 0 ? -1 : 0;
+        if (fd >= 0) close(fd);
+    } else if (call == 6) {
+        errno = nsy_openat2(AT_FDCWD, name, O_CREAT, 8); /* RESOLVE_BENEATH */
+        got = errno ? -1 : 0;
+    } else if (call == 7) {
+        got = stat(name, &st);
+    } else if (call == 8) {
+        got = lstat(name, &st);
+    } else if (call == 9) {
+        got = mkdir(name, 0700);
+    } else if (call == 10) {
+        got = mknod(name, S_IFIFO | 0600, 0);
+    } else if (call == 11) {
+        got = symlink("file", name);
+    } else if (call == 12) {
+        got = rename(name, "moved");
+    } else if (call == 13) {
+        got = rename("other", name);
+    } else if (call == 14) {
+        got = rename("dir", name);
+    } else if (call == 15) {
+        got = syscall(SYS_renameat2, AT_FDCWD, "other", AT_FDCWD, name, 1); /* RENAME_NOREPLACE */
+    } else if (call == 16) {
+        got = link(name, "linked");
+    } else if (call == 17) {
+        got = linkat(AT_FDCWD, name, AT_FDCWD, "linked", AT_SYMLINK_FOLLOW);
+    } else if (call == 18) {
+        got = link("other", name);
+    } else if (call == 19) {
+        got = unlink(name);
+    } else if (call == 20) {
+        got = rmdir(name);
+    } else {
+        struct {
+            uint64_t path;
+            uint32_t fd, flags;
+        } object = {.path = (uintptr_t)name};
+        got = syscall(SYS_bpf, 7 /* BPF_OBJ_GET */, &object, sizeof object);
+        if (got >= 0) close(got);
+    }
+    printf(" %d", got < 0 ? errno : 0);
+    if (!lstat("none", &st)) printf("*");
+}
+/* Every number of slashes after every kind of name, given as the path itself,
+   as a link's text, by a link to that link, and as a link with a slash after
+   it too. An ordinary user's opens, in a directory it may write, are after the
+   bar. */
+static void slashes_rows(const char *label, const char *place) {
+    static const char *const kinds[] = {"none", "file", "dir", "to-file", "to-dir", "to-none", "loop", "to-closed"};
+    static const char *const ways[] = {"path", "link", "chain", "link/"};
+    static const char *const names[] = {"none",   "file", "dir",   "to-file", "to-dir", "to-none",
+                                        "loop",   "link", "chain", "other",   "moved",  "linked",
+                                        "closed", "to-closed"};
+    if (chdir(place) || mkdir("slashes", 0700) || chmod("slashes", 0777) || chdir("slashes")) return;
+    for (int way = 0; way < 4; way++) {
+        for (int kind = 0; kind < 8; kind++) {
+            for (int slashes = 0; slashes < 3; slashes++) {
+                char text[16];
+                snprintf(text, sizeof text, "%s%.*s", kinds[kind], slashes, "//");
+                printf("slashes %s %s %s:", label, ways[way], text);
+                for (int call = 0; call < 27; call++) {
+                    if (call == 22) printf(" |");
+                    fflush(stdout);
+                    /* Its own process, for the user it becomes. */
+                    pid_t user = call > 21 ? fork() : -1;
+                    if (!user) {
+                        if (syscall(SYS_setresuid, 2000, 2000, 2000)) _exit(1);
+                        slashes_call(way ? ways[way] : text, text, call == 26 ? 6 : call == 25 ? 5 : call - 22);
+                        fflush(stdout);
+                        _exit(0);
+                    }
+                    if (user > 0) {
+                        waitpid(user, NULL, 0);
+                    } else {
+                        slashes_call(way ? ways[way] : text, text, call);
+                    }
+                    for (int n = 0; n < 14; n++) {
+                        if (unlink(names[n])) rmdir(names[n]);
+                    }
+                }
+                printf("\n");
+            }
+        }
+    }
+    if (chdir("..") || rmdir("slashes") || chdir("/")) return;
+}
+/* The same for files the kernel makes, which such a link leads to no more. */
+static void slash_made_links(void) {
+    static const char *const made[] = {"/proc/uptime/", "/proc/self/status//", "/dev/null/", "/proc/self/exe/"};
+    char place[] = "/tmp/slash-made-XXXXXX";
+    if (!mkdtemp(place) || chdir(place) || chmod(".", 0755) || mkdir("dir", 0700)) return;
+    int file = open("file", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    for (int m = 0; m < 4; m++) {
+        if (symlink(made[m], "link")) return;
+        slash_link_row("made", "link", made[m], file);
+        unlink("link");
+    }
+    close(file);
+    unlink("file");
+    rmdir("dir");
+    if (chdir("/")) return;
+    rmdir(place);
+}
 static void walk_tables(const char *mounted) {
     static char places[][40] = {"/tmp/walk-table-XXXXXX", "/dev/shm/walk-table-XXXXXX", "/tmp/walk-tmpfs-XXXXXX"};
     static const char *const labels[] = {"tmp", "shm", "tmpfs"};
@@ -44734,9 +44859,11 @@ static void walk_tables(const char *mounted) {
         if (i == 2) printf("table tmpfs=%d\n", procm_result(mount("tmpfs", places[i], "tmpfs", 0, NULL)));
         walk_table(labels[i], places[i], 0, 0);
         slash_links(labels[i], places[i]);
+        slashes_rows(labels[i], places[i]);
         if (i == 2) umount2(places[i], 0);
         rmdir(places[i]);
     }
+    slash_made_links();
     walk_table("proc", "/proc", 1, 0);
     walk_table("mounted proc", mounted, 1, 1);
 }

@@ -1857,13 +1857,17 @@ impl NamespacedFs {
         {
             return Err(Errno::EEXIST);
         }
-        let loc = self.walk(
+        let loc = self.walk_noting(
             &entries,
             path,
             flags & O_NOFOLLOW == 0,
-            flags & O_CREAT != 0,
+            Last::opened(flags),
             true,
+            &mut Noted::default(),
         )?;
+        if let Some(i) = loc.at {
+            entries[i].token.used();
+        }
         let (fs, at) = self.backing(&entries, &loc);
         let file = fs.open(&at, flags, mode)?;
         let mount = HeldMount(Arc::clone(&self.entry(&entries, &loc).token) as Arc<dyn Pinned>);
@@ -2120,7 +2124,8 @@ impl NamespacedFs {
         missing: bool,
         cross: bool,
     ) -> Result<Loc, Errno> {
-        self.walk_noting(entries, path, follow, missing, cross, &mut Noted::default())
+        let last = Last::of(missing);
+        self.walk_noting(entries, path, follow, last, cross, &mut Noted::default())
     }
     /// [`Self::walk_keeping`], with what [`Noted`] tells of it.
     fn walk_noting(
@@ -2128,7 +2133,7 @@ impl NamespacedFs {
         entries: &[Entry],
         path: &[u8],
         follow: bool,
-        missing: bool,
+        last: Last,
         cross: bool,
         noted: &mut Noted,
     ) -> Result<Loc, Errno> {
@@ -2145,8 +2150,8 @@ impl NamespacedFs {
         let own_root = respelled.then(|| self.root_loc(entries).path);
         let own_root = own_root.as_ref().unwrap_or(&self.root);
         let mut links = 0;
-        // A last link whose text ends in a slash asks for a directory, as the
-        // path's own does, and is `EISDIR` to an open that may make the file.
+        // Whether a last link's text ended in a slash, however many: it asks
+        // for a directory, as the path's own does.
         let mut link_slash = false;
         while let Some(part) = queue.pop_front() {
             if self.lstat(entries, &current)?.mode & S_IFMT != S_IFDIR {
@@ -2186,6 +2191,9 @@ impl NamespacedFs {
                 }
                 continue;
             }
+            if last == Last::Made && link_slash && queue.is_empty() {
+                return Err(Errno::EISDIR);
+            }
             let mut next = Loc {
                 at: current.at,
                 path: child_path(&current.path, &part),
@@ -2202,10 +2210,7 @@ impl NamespacedFs {
                     current = self.cross(entries, next);
                     continue;
                 }
-                Err(e) if e == Errno::ENOENT && queue.is_empty() && missing => {
-                    if link_slash {
-                        return Err(Errno::EISDIR);
-                    }
+                Err(e) if e == Errno::ENOENT && queue.is_empty() && last != Last::There => {
                     noted.missing = true;
                     return Ok(next);
                 }
@@ -2246,11 +2251,7 @@ impl NamespacedFs {
             }
         }
         if (trailing || link_slash) && self.lstat(entries, &current)?.mode & S_IFMT != S_IFDIR {
-            return Err(if link_slash && missing {
-                Errno::EISDIR
-            } else {
-                Errno::ENOTDIR
-            });
+            return Err(Errno::ENOTDIR);
         }
         Ok(current)
     }
@@ -4929,7 +4930,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let mut noted = Noted::default();
         let loc = self
-            .walk_noting(&entries, path, follow, true, true, &mut noted)
+            .walk_noting(&entries, path, follow, Last::Missing, true, &mut noted)
             .ok()?;
         // The kernel's own links there (`/proc/self/cwd`) are not followed
         // here, so a `..` after one goes elsewhere.

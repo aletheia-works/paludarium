@@ -2438,7 +2438,7 @@ pub(crate) fn before_memory(
     let look: &dyn Fn() -> Result<(), Errno> = if let Some(end) = socket_end(file) {
         &|| end.check_room()
     } else if let Some(socket) = crate::inet::of(file).filter(|socket| socket.is_stream()) {
-        &|| socket.check_stream_send()
+        &|| socket.check_stream_send(true)
     } else {
         return Ok(());
     };
@@ -2546,29 +2546,37 @@ fn send_stream(
         let room = socket.send_buffer().saturating_sub(socket.sent.now());
         let most = (room.div_ceil(part) + 1) * part;
         let most = (total - done).min(most);
-        // What can be read without a wait goes first. Once the part that
-        // cannot be is next and has room, it is waited for (`userfaultfd`).
-        // All of it is one attempt, after which a nonblocking send ends.
+        // All of it is one attempt, after which a nonblocking send ends:
+        // what the peer has is counted, and an error is the send's only
+        // when that is nothing. What can be read at once goes first; a page
+        // that cannot be is waited for (`userfaultfd`) once its part is
+        // next and has room, and no page of a later part with it.
         let mut sent = 0;
-        let ended = loop {
-            let (from, most) = (done + sent, most - sent);
-            let (bytes, faulted) =
-                paludarium_mmu::faults::unresolved(|| readable_from(c, segments, from, most))?;
+        let mut step = |c: &mut Context<'_>, sent: usize| {
+            let (from, left) = (done + sent, most - sent);
+            let read = || readable_from(c, segments, from, left);
+            let (bytes, faulted) = paludarium_mmu::faults::unresolved(read)?;
             #[cfg(test)]
             STREAM_READ.set(sent + bytes.len());
-            match socket.send_copied(None, &bytes, passed, sender, faulted) {
-                Ok(count) if faulted && count != 0 => sent += count,
-                Err(error) if faulted && error == Errno::EFAULT => {
-                    let (bytes, faulted) = readable_from(c, segments, from, most)?;
-                    break socket.send_copied(None, &bytes, passed, sender, faulted);
-                }
-                ended => break ended,
+            let ready = socket.send_copied(None, &bytes, passed, sender, faulted);
+            if !faulted || ready != Err(Errno::EFAULT) {
+                return ready.map(|count| (count, faulted));
             }
+            let (bytes, faulted) = readable_from(c, segments, from, left.min(part))?;
+            let count = socket.send_copied(None, &bytes, passed, sender, faulted)?;
+            Ok((count, true))
         };
-        match ended {
-            Ok(count) => Ok(sent + count),
-            Err(_) if sent != 0 => Ok(sent),
-            Err(error) => Err(error),
+        loop {
+            match step(c, sent) {
+                Ok((count, more)) => {
+                    sent += count;
+                    if !more || count == 0 || sent == most {
+                        return Ok(sent);
+                    }
+                }
+                Err(_) if sent != 0 => return Ok(sent),
+                Err(error) => return Err(error),
+            }
         }
     })
 }
@@ -4512,6 +4520,9 @@ struct Side {
     /// with data it had not read, or before it was accepted
     /// (`unix_release_sock`).
     error: Option<Errno>,
+    /// The peer has its `ECONNRESET` of this end's close already
+    /// ([`SocketPairEnd::reset_peer`]).
+    reset_peer: bool,
     /// `F_SETOWN` and `F_SETSIG`: who this end's `O_ASYNC` signals and a
     /// stream's out-of-band byte for it (SIGURG) go to, and with what.
     owner: FileOwner,
@@ -5028,10 +5039,12 @@ impl SocketPairEnd {
         self.pair.hub.changed();
     }
     /// The peer's next read is `ECONNRESET`, as a listener's close leaves
-    /// a connection it did not accept.
+    /// a connection it did not accept. This end's close then leaves no
+    /// other, whatever it did not read.
     pub(crate) fn reset_peer(&self) {
         let notice = {
             let mut sides = self.lock_sides();
+            sides[self.side].reset_peer = true;
             let peer = &mut sides[1 - self.side];
             peer.error = Some(Errno(104));
             peer.wake_input();
@@ -6052,7 +6065,9 @@ impl Drop for SocketPairEnd {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         sides[self.side].closed = true;
-        if !self.is_pipe() && self.pair.kind != SOCK_DGRAM && sides[self.side].holds_unread() {
+        let own = &sides[self.side];
+        let resets = !own.reset_peer && own.holds_unread();
+        if !self.is_pipe() && self.pair.kind != SOCK_DGRAM && resets {
             sides[1 - self.side].error = Some(Errno(104));
         }
         sides[1 - self.side].wake_input();
@@ -7110,6 +7125,17 @@ mod events_tests {
     use super::*;
     fn pair() -> [Arc<SocketPairEnd>; 2] {
         SocketPairEnd::pair(1, Arc::default()).unwrap()
+    }
+    /// A listener's close resets a connection it did not accept once, also
+    /// one that has something it never read.
+    #[test]
+    fn a_peer_reset_before_the_close_is_reset_once() {
+        let [child, client] = pair();
+        client.write(b"unread").unwrap();
+        child.reset_peer();
+        assert_eq!(client.read(&mut [0]), Err(Errno(104)));
+        drop(child);
+        assert_eq!(client.read(&mut [0]), Ok(0));
     }
     fn send(end: &SocketPairEnd, bytes: &[u8]) {
         assert_eq!(

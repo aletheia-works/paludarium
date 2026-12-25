@@ -1,7 +1,7 @@
 /* What a send looks at first: each kind of socket, in each state, sends from
    memory that is there, of no bytes, not there, there in part, or that a
    userfaultfd still has to fill, all of it or what follows a first part, by
-   each call. First on nonblocking sockets;
+   each call, one of them with control data that no socket takes. First on nonblocking sockets;
    then on full ones that wait, while another thread, once the sender sleeps,
    reads all that waits (room), closes the other end (gone), sends a signal,
    shuts this end for sending (shut) or the other for reading (half), or does
@@ -114,7 +114,8 @@ static int made(int kind, int state) {
     return bad ? -1 : fd;
 }
 
-/* A page that is missing until its userfaultfd's thread fills it. */
+/* Two pages, each missing until their userfaultfd's thread fills it, and which
+   it was asked for. */
 static char *page;
 static int watch, asked;
 static void *filler(void *unused) {
@@ -122,8 +123,11 @@ static void *filler(void *unused) {
     (void)unused;
     for (;;) {
         if (read(watch, event, sizeof event) != sizeof event) continue;
-        __atomic_store_n(&asked, 1, __ATOMIC_SEQ_CST);
-        uint64_t range[4] = {(uintptr_t)page, 4096, 0, 0};
+        uint64_t at;
+        memcpy(&at, event + 16, sizeof at);
+        int second = at >= (uintptr_t)page + 4096;
+        __atomic_or_fetch(&asked, 1 << second, __ATOMIC_SEQ_CST);
+        uint64_t range[4] = {(uintptr_t)page + 4096 * second, 4096, 0, 0};
         ioctl(watch, UFFDIO_ZEROPAGE, range);
     }
     return NULL;
@@ -131,42 +135,53 @@ static void *filler(void *unused) {
 static int watched(void) {
     pthread_t thread;
     uint64_t api[3] = {0xaa, 0, 0};
-    page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    uint64_t range[4] = {(uintptr_t)page, 4096, 1, 0};
+    page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint64_t range[4] = {(uintptr_t)page, 8192, 1, 0};
     watch = (int)syscall(SYS_userfaultfd, (long)O_CLOEXEC);
     return watch < 0 || ioctl(watch, UFFDIO_API, api) || ioctl(watch, UFFDIO_REGISTER, range) ||
            pthread_create(&thread, NULL, filler, NULL);
 }
 
-static const char *const memories[] = {"good", "none", "bad", "part", "missing", "late", "long"};
-enum { GOOD, NONE, BAD, PART, MISSING, LATE, LONG };
-static const char *const calls[] = {"write", "send", "sendmsg"};
-enum { WRITE, SEND, SENDMSG };
+static const char *const memories[] = {"good", "none", "bad", "part", "missing", "late", "long", "far"};
+enum { GOOD, NONE, BAD, PART, MISSING, LATE, LONG, FAR };
+static const char *const calls[] = {"write", "send", "sendmsg", "control"};
+enum { WRITE, SEND, SENDMSG, CONTROL };
+/* A part of a stream's send as its send buffer is made small, which has room for
+   two of them. */
+enum { SMALL_BUFFER = 8192, SMALL = SMALL_BUFFER - 64 };
 /* Sends 4 bytes, 8 in two parts, or none, or 4 after as many as a stream takes
-   at once; -2000 for a call that cannot. */
+   at once, or three such, the last two from a page each; -2000 for a call that
+   cannot. */
 static long sent(int fd, int call, int memory) {
     static char good[36544] = "abcdefg";
-    struct iovec parts[2] = {{good, 4}, {(void *)8, 4}};
-    size_t count = memory == PART || memory >= LATE ? 2 : 1;
+    struct iovec parts[5] = {{good, 4}, {(void *)8, 4}, {good, SMALL - 4}, {page + 4096, 4}, {good, SMALL - 4}};
+    size_t count = memory == FAR ? 5 : memory == PART || memory >= LATE ? 2 : 1;
     if (memory == NONE) parts[0].iov_len = 0;
     if (memory == BAD) parts[0].iov_base = (void *)8;
     if (memory == MISSING) parts[0].iov_base = page;
     if (memory >= LATE) parts[1].iov_base = page;
     if (memory == LONG) parts[0].iov_len = sizeof good;
+    if (memory == FAR) parts[0].iov_len = SMALL;
     struct msghdr whole = {.msg_iov = parts, .msg_iovlen = count};
-    if (madvise(page, 4096, MADV_DONTNEED)) return -3000;
+    struct cmsghdr unknown = {.cmsg_len = sizeof unknown, .cmsg_level = SOL_SOCKET, .cmsg_type = 999};
+    if (call == CONTROL) {
+        whole.msg_control = &unknown;
+        whole.msg_controllen = sizeof unknown;
+    }
+    if (madvise(page, 8192, MADV_DONTNEED)) return -3000;
     long result;
     errno = 0;
     __atomic_store_n(&asked, 0, __ATOMIC_SEQ_CST);
     pipes = 0;
-    if (call == SENDMSG) result = sendmsg(fd, &whole, 0);
-    else if (count == 2) result = call == WRITE ? writev(fd, parts, 2) : -2000;
+    if (call >= SENDMSG) result = sendmsg(fd, &whole, 0);
+    else if (count >= 2) result = call == WRITE ? writev(fd, parts, (int)count) : -2000;
     else if (call == WRITE) result = syscall(SYS_write, fd, parts[0].iov_base, parts[0].iov_len);
     else result = syscall(SYS_sendto, fd, parts[0].iov_base, parts[0].iov_len, 0L, NULL, 0L);
     return result == -1 ? -errno : result;
 }
 static void told(long result, int waited) {
-    printf("%ld%s%s", result, waited ? ", waited" : "", __atomic_load_n(&asked, __ATOMIC_SEQ_CST) ? ", asked" : "");
+    static const char *const pages[] = {"", ", asked", ", asked for the second", ", asked twice"};
+    printf("%ld%s%s", result, waited ? ", waited" : "", pages[__atomic_load_n(&asked, __ATOMIC_SEQ_CST)]);
     if (pipes) printf(", %d SIGPIPE", (int)pipes);
     putchar('\n');
     fflush(stdout);
@@ -247,16 +262,19 @@ int main(void) {
     }
     for (int kind = TCP; kind <= PACKET; kind++)
         for (int state = NEW; state <= EMPTY; state++)
-            for (int memory = GOOD; memory <= LONG; memory++)
-                for (int call = WRITE; call <= SENDMSG; call++) {
+            for (int memory = GOOD; memory <= FAR; memory++)
+                for (int call = WRITE; call <= CONTROL; call++) {
                     if (call == SEND && (memory == PART || memory >= LATE)) continue;
-                    if (memory == LONG && state != OPEN) continue;
+                    if (memory >= LONG && state != OPEN) continue;
+                    if (memory == FAR && (kind != STREAM || call == CONTROL)) continue;
                     int fd = made(kind, state);
                     if (fd == -2) continue;
                     if (fd < 0) {
                         printf("%s %s: cannot be made\n", kinds[kind], states[state]);
                         return 1;
                     }
+                    int small = SMALL_BUFFER;
+                    if (memory == FAR && setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof small)) return 1;
                     long result = sent(fd, call, memory);
                     printf("%s %s: %s %s ", kinds[kind], states[state], calls[call], memories[memory]);
                     told(result, 0);
@@ -266,8 +284,8 @@ int main(void) {
     for (int kind = TCP; kind <= PACKET; kind++)
         for (event = ROOM; kind != UDP && event <= NOTHING; event++)
             for (int memory = GOOD; memory <= LATE; memory++)
-                for (int call = WRITE; call <= SENDMSG; call += 2)
-                    if (waits(kind, call, memory)) {
+                for (int call = WRITE; call <= CONTROL; call += call == WRITE ? 2 : 1)
+                    if ((call != CONTROL || event == NOTHING) && waits(kind, call, memory)) {
                         printf("%s %s: cannot be made\n", kinds[kind], events[event]);
                         return 1;
                     }

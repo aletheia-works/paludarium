@@ -5329,8 +5329,8 @@ impl InetSocket {
     }
     /// What a TCP send looks at before the first of its bytes, as
     /// `tcp_sendmsg_locked`: a connection that is open, for sending too,
-    /// and has room.
-    pub(crate) fn check_stream_send(&self) -> Result<(), Errno> {
+    /// and, for `room`, has some.
+    pub(crate) fn check_stream_send(&self, room: bool) -> Result<(), Errno> {
         self.settle();
         let mut s = self.lock();
         s.note();
@@ -5338,12 +5338,11 @@ impl InetSocket {
             return Err(Errno::EPIPE);
         };
         let was_open = stream.phase() == Phase::Open;
-        let checked = stream.check_write().and_then(|()| {
-            if self.lowat_takes(&s, 1) == 0 {
-                return Err(Errno::EAGAIN);
-            }
-            Ok(())
-        });
+        let checked = match stream.check_write() {
+            Ok(()) if room && self.lowat_takes(&s, 1) == 0 => Err(Errno::EAGAIN),
+            Err(e) if e == Errno::EAGAIN && was_open && !room => Ok(()),
+            checked => checked,
+        };
         checked.map_err(|e| self.refused_send(&mut s, &stream, e, was_open))
     }
 
@@ -10267,6 +10266,9 @@ pub(crate) fn dispatch(
             let len = header.iov.iter().map(|&(_, len)| len).sum();
             let to = destination(c, socket, name.as_deref(), (len, a[2]))?;
             let mut flags = a[2];
+            if !socket.datagram {
+                check_stream_control(c, file, socket, &control, flags)?;
+            }
             let (bytes, fault) = match header.memory() {
                 crate::files::Memory::Guest(segments) if socket.datagram => {
                     datagram_sendable(c, segments, len, |c, (bytes, fault)| {
@@ -11236,6 +11238,25 @@ impl PageFragment {
         }
         self.offset = Some(after);
     }
+}
+/// Refuses a TCP send with `flags` for its `control`, as
+/// `tcp_sendmsg_locked`: once the connection is open, for sending too, which
+/// it waits for, and before it looks for room or at the memory.
+fn check_stream_control(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &InetSocket,
+    control: &[u8],
+    flags: u64,
+) -> Result<(), Errno> {
+    let Err(error) = stream_control(control, may_mark(c, socket)) else {
+        return Ok(());
+    };
+    let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
+    crate::files::write_total(c, file, 0, nosignal, dontwait, |_, _| {
+        socket.check_stream_send(false).map(|()| 0)
+    })?;
+    Err(error)
 }
 /// How many bytes of `segments`, `len` in all, a TCP send with `flags`
 /// takes: all of them when they can all be read, else the pieces before the

@@ -742,3 +742,140 @@ fn a_start_up_mount_is_found_where_a_bind_shows_its_place() {
         }
     }
 }
+
+/// Two bind mounts, one below the other, with a mount in the directory they
+/// show, from start-up or later: each place is found by every spelling, as by
+/// the names listed on a host that tells spellings apart. By some spellings
+/// the host's own file is there instead, as limitations.md lists: with a mount
+/// from start-up in the directory, or where a source and its place spell the
+/// directory in two ways.
+#[test]
+fn a_mount_below_a_bind_is_found_by_every_spelling() {
+    /// What is done, from where and to where: with `B` for where the first
+    /// bind mount shows `Dir`.
+    type Step = (&'static str, &'static str, &'static str);
+    let firsts: [(&str, Step); 6] = [
+        ("/tmp/b", ("bind", "/data/Dir", "/tmp/b")),
+        ("/tmp/b", ("bind", "/data/DIR", "/tmp/b")),
+        ("/tmp/b", ("tree", "/data/Dir", "/tmp/b")),
+        ("/tmp/b/Dir", ("bind", "/data", "/tmp/b")),
+        ("/tmp/b/Dir", ("tree", "/data", "/tmp/b")),
+        ("/tmp/b/DIR", ("bind", "/data", "/tmp/b")),
+    ];
+    let seconds: [&[Step]; 13] = [
+        &[],
+        &[("bind", "/data/Dir/n", "B/n")],
+        &[("bind", "/data/Dir/n", "B/N")],
+        &[("bind", "/data/Dir/n", "B/m")],
+        &[("bind", "B/N", "/data/Dir/m")],
+        &[("tmpfs", "", "B/N")],
+        &[("tmpfs", "", "/data/DIR/M")],
+        &[("tmpfs", "", "B/N"), ("tmpfs", "", "/data/Dir/m")],
+        &[("bind", "/data/Dir/n", "B/n"), ("move", "B/N", "B/M")],
+        &[("bind", "/data/Dir/n", "B/M"), ("move", "B/m", "B/N")],
+        &[("tmpfs", "", "B/N"), ("move", "B/n", "/data/DIR/M")],
+        &[("bind", "/data/Dir/n", "B/n"), ("umount", "", "B/N")],
+        &[("tmpfs", "", "B/n"), ("move", "/tmp/b", "/tmp/c")],
+    ];
+    let listed = |path: &str| {
+        let name = |name: &str| match name {
+            "N" | "M" => name.to_lowercase(),
+            "DIR" => "Dir".to_owned(),
+            _ => name.to_owned(),
+        };
+        path.split('/').map(name).collect::<Vec<_>>().join("/")
+    };
+    let machine = |inner: &str, tells: bool, first: (&str, Step), then: &[Step]| {
+        let (base, host, below) = (MemFs::new(), MemFs::new(), MemFs::new());
+        for name in ["/tmp", "/tmp/b", "/tmp/c", "/data"] {
+            base.mkdir(name.as_bytes(), 0o755).unwrap();
+        }
+        for name in ["/Dir", "/Dir/n", "/Dir/m"] {
+            host.mkdir(name.as_bytes(), 0o755).unwrap();
+        }
+        host.open(b"/Dir/n/covered", 0o102, 0o644).unwrap();
+        host.open(b"/Dir/m/plain", 0o102, 0o644).unwrap();
+        below.open(b"/there", 0o102, 0o644).unwrap();
+        let mut mounted = MountedFs::new(base);
+        let host = Folding::new(host, tells);
+        mounted.mount(b"/data".to_vec(), Arc::new(host)).unwrap();
+        if inner == "start" {
+            let below = Arc::new(Folding::new(below, true));
+            mounted.mount(b"/data/Dir/n".to_vec(), below).unwrap();
+        }
+        let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+        let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+        if inner == "late" {
+            fs.mount(b"/data/Dir/n", tmpfs(0)).unwrap();
+            put(&fs, "/data/Dir/n/there", b"");
+        }
+        let mut done = Vec::new();
+        for (i, (what, from, to)) in [first.1].iter().chain(then).enumerate() {
+            let given = |path: &str| {
+                let path = path.replace('B', first.0);
+                if tells { listed(&path) } else { path }
+            };
+            let (from, to) = (given(from), given(to));
+            let (from, to) = (from.as_bytes(), to.as_bytes());
+            done.push(match *what {
+                "bind" => fs.bind(from, to, false),
+                "tree" => fs.bind(from, to, true),
+                "move" => fs.move_mount(from, to, &[]).map(drop),
+                "umount" => fs.umount_target(to).and_then(|on| fs.umount(on.id, false)),
+                _ => fs.mount(to, tmpfs(0)).map(|()| {
+                    put(&fs, &format!("{}/late{i}", to.escape_ascii()), b"");
+                }),
+            });
+        }
+        (fs, done)
+    };
+    let marks = ["covered", "plain", "there", "late1", "late2"];
+    let found = |fs: &NamespacedFs, path: &str| {
+        let is = |mark: &&&str| is_there(fs, &format!("{path}/{mark}"));
+        marks.iter().find(is).copied().unwrap_or_default()
+    };
+    let (mut wrong, mut listed_gaps) = (Vec::new(), 0);
+    for inner in ["", "start", "late"] {
+        for first in firsts {
+            for then in seconds {
+                let (ideal, wanted) = machine(inner, true, first, then);
+                let (real, done) = machine(inner, false, first, then);
+                let how = format!("{inner:?} {:?} {then:?}", first.1);
+                // A move beside a mount from start-up is not supported.
+                if wanted.last() == Some(&Err(Errno::EOPNOTSUPP)) && inner == "start" {
+                    continue;
+                }
+                assert_eq!(done, wanted, "{how}");
+                let gaps = inner == "start" || first.0.ends_with("DIR");
+                for at in [
+                    "/data/Dir",
+                    "/data/DIR",
+                    "/tmp/b",
+                    "/tmp/b/Dir",
+                    "/tmp/b/DIR",
+                    "/tmp/c",
+                ] {
+                    for name in ["n", "N", "m", "M"] {
+                        let path = format!("{at}/{name}");
+                        let (seen, want) = (found(&real, &path), found(&ideal, &listed(&path)));
+                        if seen == want {
+                            continue;
+                        }
+                        let file = if name.eq_ignore_ascii_case("n") {
+                            "covered"
+                        } else {
+                            "plain"
+                        };
+                        if gaps && seen == file {
+                            listed_gaps += 1;
+                        } else {
+                            wrong.push(format!("{how}: {path} has {seen:?}, not {want:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(listed_gaps > 0);
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}

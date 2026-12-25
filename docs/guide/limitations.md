@@ -3166,7 +3166,11 @@ still follow 7.0 and are moving to master
     one with a mount, only the spelling the mount was made with finds it.
   - A host directory mounted at start-up inside another is found by the
     spelling its own path was given alone. The directories above it tell their
-    spellings apart for the other mounts in them too.
+    spellings apart for the other mounts in them too. Once another mount goes
+    by the same name to the same directory, as a bind mount of `/data/Dir/n`
+    where one of `/data/Dir` shows it, `/data/Dir/N` leads into the mount from
+    start-up as well, and no longer once that other mount is gone. On Linux it
+    always does (being implemented).
 - **A lookup beside a rename above a mount**: while one thread renames a
   directory above a mount, a lookup in another thread by the new path may for a
   moment find the file that the mount covers, where Linux leads to the mount or

@@ -271,9 +271,6 @@ impl Default for AltStack {
 pub(crate) struct CpuAccount {
     base: Option<u64>,
     used: Arc<Usage>,
-    /// Whether the waits since the thread last entered the kernel tell of no
-    /// wake-up ([`waits::Deadline`]), as it was no deadline task then.
-    untold: bool,
     /// Whether the thread group lists [`Self::used`] yet
     /// ([`ThreadGroup::register_cpu`]): from the thread's start
     /// ([`Kernel::start_thread`]), or else its first account.
@@ -2497,11 +2494,7 @@ impl Kernel {
             .used
             .deadline
             .load(std::sync::atomic::Ordering::Relaxed);
-        let untold = std::mem::take(&mut thread.state.cpu.untold);
         if deadline {
-            if untold && slept {
-                waits::made_in_call(&*self.host, &self.group, thread.tid);
-            }
             waits::throttle(&*self.host, &self.group, thread.tid, thread.state.cpu.base);
         }
         // A sampling clock that counts it ends its runs by its next sample,
@@ -2900,13 +2893,12 @@ impl Kernel {
         // Its sleeps are none of those before it.
         paludarium_host::switches::over();
         // A deadline task's waits bring its deadline up to date as it wakes.
-        let told = waits::Deadline::enter(
+        let _deadline = waits::Deadline::enter(
             &self.group,
             thread.tid,
             &thread.state.cpu.used,
             thread.state.cpu.base,
         );
-        thread.state.cpu.untold = told.is_none();
         // `orig_rax`: the call it enters, as it entered it, or -1.
         let orig_rax = if matches!(reason, ExitReason::Syscall { .. }) {
             thread.cpu.gpr[reg::RAX]

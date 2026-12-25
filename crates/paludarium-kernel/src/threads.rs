@@ -2338,6 +2338,11 @@ impl ThreadGroup {
                 .store(deadline, std::sync::atomic::Ordering::SeqCst);
         }
     }
+    /// How many parts of sleeps thread `tid` has begun.
+    fn parts_of(&self, tid: u32) -> u64 {
+        self.inbox_of(tid)
+            .map_or(0, |inbox| inbox.blocked_flag().parts())
+    }
     /// A wait of thread `tid`, a deadline task, which it started with
     /// `asleep` of CPU time, has ended; its CPU time counts from `awake`, so
     /// that a host clock that counts the wait does not charge it. Whether it
@@ -2353,11 +2358,19 @@ impl ThreadGroup {
         awake: u64,
         measured: bool,
     ) -> Option<u64> {
+        let parts = self.parts_of(tid);
         self.change_sched(tid, |sched| {
             if !sched.deadline_policy() {
                 return None;
             }
-            if !measured && sched.dl.wake != Wake::Counted {
+            // One made as it was awake pays until it slept.
+            let first = sched.dl.changed_awake();
+            let due = sched.dl_due(parts, measured);
+            if first && due == Wake::Counted {
+                // The wait was over before the change.
+                return None;
+            }
+            if !measured && !first && due != Wake::Counted {
                 sched.dl.cpu = sched.dl.cpu.max(asleep);
             }
             sched.dl_charge(asleep);
@@ -2374,30 +2387,20 @@ impl ThreadGroup {
             until
         })
     }
-    /// Thread `tid` was made a deadline task in the system call that it ends,
-    /// which slept: none of its waits told of it, nor did the thread show as
-    /// asleep to the one who made it so as it was about to sleep. The call's
-    /// end counts its wake-up. The sleep is in its CPU time unless the host
-    /// `measured` that, which then all counts.
-    pub(crate) fn deadline_made_in_call(&self, tid: u32, measured: bool) {
-        self.change_sched(tid, |sched| {
-            if sched.deadline_policy() && sched.dl.wake == Wake::Counted {
-                sched.dl.wake = if measured { Wake::Waited } else { Wake::Set };
-            }
-        });
-    }
     /// Thread `tid`, a deadline task, has used `cpu` of CPU time: when its
     /// next period starts if it has no runtime left
     /// ([`crate::scheduling::Sched::dl_throttled_until`]).
     /// A wake-up still to be counted ([`Wake`]) is, as of `now`.
-    pub(crate) fn deadline_throttle(&self, tid: u32, now: u64, cpu: u64) -> Option<u64> {
+    pub(crate) fn deadline_throttle(
+        &self,
+        tid: u32,
+        now: u64,
+        cpu: u64,
+        measured: bool,
+    ) -> Option<u64> {
+        let parts = self.parts_of(tid);
         self.change_sched(tid, |sched| {
-            if sched.dl.wake == Wake::Set {
-                sched.dl.cpu = cpu;
-            }
-            if sched.dl.wake != Wake::Counted {
-                sched.dl_wake(now, cpu);
-            }
+            sched.dl_settle(now, cpu, parts, measured);
             sched.dl_charge(cpu);
             sched.dl_throttled_until()
         })
@@ -3698,7 +3701,10 @@ impl Kernel {
         }
         let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
         let cpu = self.group.last_thread_cpu(tid).unwrap_or(0);
+        let measured = crate::waits::measured(&*self.host);
+        let parts = self.group.parts_of(tid);
         self.group.change_sched(tid, |sched| {
+            sched.dl_settle(now, cpu, parts, measured);
             sched.dl_charge(cpu);
             sysctls.dl_left().leaves(sched, now, Look::Awake, None);
             sched.ended = true;

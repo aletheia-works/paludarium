@@ -75,7 +75,7 @@ pub mod blocked {
     use core::cell::{Cell, RefCell};
     use std::sync::{
         Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     };
 
     std::thread_local! {
@@ -92,6 +92,9 @@ pub mod blocked {
         /// Whether it is set though no wait of the thread lasts: it looks
         /// whether its sleep is to go on.
         between: AtomicBool,
+        /// How often the thread has gone to sleep, each part of a sleep
+        /// counted; it shows asleep before it counts.
+        parts: AtomicU64,
         /// Whether another thread asks in `question` how that ends.
         asked: AtomicBool,
         question: Mutex<Option<Arc<Answer>>>,
@@ -137,6 +140,22 @@ pub mod blocked {
             }
             *question = before;
             if set { Look::Asleep } else { Look::Awake }
+        }
+        /// How many parts of sleeps the thread has begun.
+        #[must_use]
+        pub fn parts(&self) -> u64 {
+            self.parts.load(Ordering::SeqCst)
+        }
+        /// What the thread does ([`Self::look`]), and how many parts of
+        /// sleeps it had begun then: any more begin after this look.
+        pub fn seen(&self) -> (Look, u64) {
+            loop {
+                let parts = self.parts();
+                let look = self.look();
+                if self.parts() == parts {
+                    return (look, parts);
+                }
+            }
         }
         /// The thread, which shows by now what it does, has left the time
         /// between two parts of a sleep.
@@ -250,6 +269,7 @@ pub mod blocked {
                     flag.between.store(false, Ordering::SeqCst);
                     flag.answer(true);
                 }
+                flag.parts.fetch_add(1, Ordering::SeqCst);
                 Some((flag, was))
             });
         }

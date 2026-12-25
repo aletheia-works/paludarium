@@ -4817,9 +4817,7 @@ impl Kernel {
         let may_nice = caller.capable(crate::credentials::CAP_SYS_NICE);
         let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
         let cpu = target.group.last_thread_cpu(target.tid).unwrap_or(0);
-        let inbox = (target.tid != thread.tid)
-            .then(|| target.group.inbox_of(target.tid))
-            .flatten();
+        let inbox = target.group.inbox_of(target.tid);
         let who = (Arc::downgrade(&target.group), target.tid);
         // Decided and made under the lock, so that no other change of the
         // thread's attributes (a write of its timer slack) comes between.
@@ -4828,17 +4826,19 @@ impl Kernel {
             let change = scheduling::set(&decided, attr, may_nice, room)?;
             let mut change = change;
             // Whether it sleeps now, as its wake-up takes the lock too.
-            // Between two parts of a wait it is asleep until it tells.
-            let look = inbox
+            // It is looked at once, for all that follows from it.
+            let mut seen = inbox
                 .as_ref()
-                .map_or(Look::Awake, |inbox| inbox.blocked_flag().look());
-            let asleep = !matches!(look, Look::Awake);
-            let deadline = change.sched.dl_set_from(sched, now, cpu, asleep);
+                .map_or((Look::Awake, 0), |inbox| inbox.blocked_flag().seen());
+            if target.tid == thread.tid {
+                seen.0 = Look::Awake;
+            }
+            let deadline = change.sched.dl_set_from(sched, now, cpu, &seen);
             let mut left = self.processes.sysctls.dl_left();
             if change.sched.deadline_policy() {
                 left.returns(&who);
             } else if sched.deadline_policy() {
-                left.leaves(sched, now, look, Some(who));
+                left.leaves(sched, now, seen.0, Some(who));
             }
             drop(left);
             *sched = change.sched;

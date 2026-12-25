@@ -83,6 +83,30 @@ pub(crate) enum Wake {
     /// measured, or another task set its attributes while it slept, in a wait
     /// that may not know of it.
     Set,
+    /// Its attributes were set as it did not sleep, or may not have.
+    Changed(Changed),
+}
+
+impl Dl {
+    /// Whether its attributes were set as it was awake.
+    pub(crate) fn changed_awake(&self) -> bool {
+        matches!(self.wake, Wake::Changed(changed) if changed.before.is_none())
+    }
+}
+
+/// What was seen of a task as its attributes were set, once, from which the
+/// task tells as it comes back whether it has a wake-up to count: if one was
+/// `due` already, or if it has gone to sleep since, or on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Changed {
+    /// How many parts of sleeps it had begun ([`paludarium_host::blocked`]).
+    parts: u64,
+    due: bool,
+    /// When it was made a deadline task, if it was: it pays from then on.
+    made: Option<u64>,
+    /// The deadline and runtime it had, if it was between two parts of a
+    /// sleep: it keeps them if it slept on.
+    before: Option<(u64, i64)>,
 }
 
 /// A thread's scheduling attributes and I/O priority.
@@ -254,6 +278,46 @@ impl Sched {
             self.dl_new_period(now, cpu);
         }
     }
+    /// What is left to count of the task's wake-up, which has begun `parts`
+    /// parts of sleeps by now. One whose attributes were set as it was between
+    /// two of them, and which slept on, has what it had before.
+    pub(crate) fn dl_due(&mut self, parts: u64, measured: bool) -> Wake {
+        let Wake::Changed(changed) = self.dl.wake else {
+            return self.dl.wake;
+        };
+        let slept = changed.parts != parts;
+        if slept && let Some((deadline, runtime)) = changed.before {
+            (self.dl.deadline, self.dl.runtime) = (deadline, runtime);
+        }
+        match (slept || changed.due, measured) {
+            (false, _) => Wake::Counted,
+            (true, true) => Wake::Waited,
+            (true, false) => Wake::Set,
+        }
+    }
+    /// The task comes back from a system call, or ends, at `now`, its CPU time
+    /// `cpu`: it counts the wake-up it has left to ([`Self::dl_due`]).
+    pub(crate) fn dl_settle(&mut self, now: u64, cpu: u64, parts: u64, measured: bool) {
+        if !self.deadline_policy() {
+            return;
+        }
+        let made = match self.dl.wake {
+            Wake::Changed(changed) if !measured => changed.made,
+            _ => None,
+        };
+        if let Some(made) = made {
+            // The time stands in for its CPU time.
+            let then = cpu.saturating_sub(now.saturating_sub(made));
+            self.dl.cpu = self.dl.cpu.max(then);
+        }
+        self.dl.wake = self.dl_due(parts, measured);
+        if self.dl.wake == Wake::Set {
+            self.dl.cpu = cpu;
+        }
+        if self.dl.wake != Wake::Counted {
+            self.dl_wake(now, cpu);
+        }
+    }
     /// The task wakes at `now`, its CPU time `cpu`. Past its deadline, or
     /// with more runtime left than its density lets it use by then, it
     /// starts a new period; but a task whose deadline is shorter than its
@@ -300,10 +364,9 @@ impl Sched {
     /// at `now`, its CPU time `cpu`. What it used as a deadline task counts
     /// first. A task made a deadline task, or one whose parameters change,
     /// starts a new period if its deadline has passed and keeps it
-    /// otherwise; the same attributes again change nothing. One `asleep`
-    /// keeps what it had, none at first, until it wakes ([`Self::dl_wake`]).
-    /// A task that
-    /// was a deadline task before keeps the deadline and runtime it had
+    /// otherwise; the same attributes again change nothing. One asleep, as
+    /// `seen`, keeps what it had, none at first, until it wakes
+    /// ([`Self::dl_wake`]). A task that was a deadline task before keeps the deadline and runtime it had
     /// then, as Linux keeps them when it leaves the class, but the CPU it
     /// used in between is not charged. Returns the absolute deadline when
     /// it changed, for its waits to move.
@@ -312,7 +375,7 @@ impl Sched {
         was: &mut Sched,
         now: u64,
         cpu: u64,
-        asleep: bool,
+        seen: &(Look, u64),
     ) -> Option<u64> {
         was.dl_charge(cpu);
         self.dl = was.dl;
@@ -324,9 +387,27 @@ impl Sched {
         // as the clock starts from 0.
         let passed = self.dl.deadline == 0 || self.dl.deadline < now;
         if self.deadline_policy() && params(was) != params(self) {
-            self.dl.wake = if asleep { Wake::Set } else { Wake::Counted };
-            if passed && !asleep {
-                self.dl_new_period(now, cpu);
+            let (look, parts) = seen;
+            if matches!(look, Look::Asleep) {
+                self.dl.wake = Wake::Set;
+            } else {
+                let made = (!was.deadline_policy()).then_some(now);
+                let mut changed = Changed {
+                    parts: *parts,
+                    due: made.is_none() && was.dl.wake != Wake::Counted,
+                    made,
+                    before: matches!(look, Look::Between(_))
+                        .then_some((self.dl.deadline, self.dl.runtime)),
+                };
+                if let (None, Wake::Changed(last)) = (made, was.dl.wake) {
+                    changed.due = last.due || last.parts != *parts;
+                    changed.made = last.made;
+                }
+                if passed {
+                    changed.due = false;
+                    self.dl_new_period(now, cpu);
+                }
+                self.dl.wake = Wake::Changed(changed);
             }
         }
         (self.absolute_deadline() != was.absolute_deadline()).then(|| self.absolute_deadline())
@@ -490,12 +571,15 @@ impl Left {
     /// What they take at `now`, which can be below 0.
     pub(crate) fn taken(&mut self, now: u64) -> i64 {
         self.leaving.retain(|task| task.until > now);
-        self.unsure.retain(|(answer, share)| {
-            if answer.slept_on() == Some(true) {
-                self.stale += share;
-            }
-            answer.slept_on().is_none()
-        });
+        // Each answer is read once: it may come at any time.
+        self.unsure
+            .retain(|(answer, share)| match answer.slept_on() {
+                None => true,
+                Some(slept_on) => {
+                    self.stale += if slept_on { *share } else { 0 };
+                    false
+                }
+            });
         let unsure = self.unsure.iter().map(|(_, share)| share).sum::<i64>();
         self.stale + unsure + self.leaving.iter().map(|task| task.share).sum::<i64>()
     }
@@ -1063,7 +1147,7 @@ mod tests {
             period: 1_000_000,
             ..Sched::default()
         };
-        assert_eq!(made.dl_set_from(&mut normal, 0, 0, false), Some(1_000_000));
+        assert_eq!(made.dl_set_from(&mut normal, 0, 0, &AWAKE), Some(1_000_000));
         assert_eq!(made.dl_throttled_until(), None);
     }
     /// A task that leaves the class and comes back before its deadline
@@ -1074,7 +1158,7 @@ mod tests {
     fn a_task_back_in_the_class_keeps_its_deadline_until_it_passes() {
         let mut normal = Sched::default();
         let mut made = deadline_task(100);
-        made.dl_set_from(&mut normal, 1000 << 10, 0, false);
+        made.dl_set_from(&mut normal, 1000 << 10, 0, &AWAKE);
         // It used 4 of its 10, then left.
         let mut left = Sched {
             dl: made.dl,
@@ -1082,7 +1166,7 @@ mod tests {
         };
         let mut was = made;
         assert_eq!(
-            left.dl_set_from(&mut was, 1004 << 10, 4 << 10, false),
+            left.dl_set_from(&mut was, 1004 << 10, 4 << 10, &AWAKE),
             Some(0)
         );
         assert_eq!(left.dl.runtime, 6 << 10);
@@ -1090,7 +1174,7 @@ mod tests {
         let mut was = left;
         let mut back = made;
         assert_eq!(
-            back.dl_set_from(&mut was, 1010 << 10, 10 << 10, false),
+            back.dl_set_from(&mut was, 1010 << 10, 10 << 10, &AWAKE),
             Some(1030 << 10)
         );
         assert_eq!((back.dl.deadline, back.dl.runtime), (1030 << 10, 6 << 10));
@@ -1099,7 +1183,7 @@ mod tests {
         // Back after its deadline: a new period.
         let mut was = left;
         let mut late = made;
-        late.dl_set_from(&mut was, 1050 << 10, 50 << 10, false);
+        late.dl_set_from(&mut was, 1050 << 10, 50 << 10, &AWAKE);
         assert_eq!((late.dl.deadline, late.dl.runtime), (1080 << 10, 10 << 10));
     }
 
@@ -1111,7 +1195,7 @@ mod tests {
         let mut normal = Sched::default();
         let mut made = deadline_task(100);
         assert_eq!(
-            made.dl_set_from(&mut normal, 2000 << 10, 0, false),
+            made.dl_set_from(&mut normal, 2000 << 10, 0, &AWAKE),
             Some(2030 << 10)
         );
         assert_eq!(made.dl.runtime, 10 << 10);
@@ -1121,7 +1205,7 @@ mod tests {
             period: 200 << 10,
             ..made
         };
-        assert_eq!(longer.dl_set_from(&mut was, 2010 << 10, 0, false), None);
+        assert_eq!(longer.dl_set_from(&mut was, 2010 << 10, 0, &AWAKE), None);
         assert_eq!(longer.dl.deadline, 2030 << 10);
         // Past it: a new period from now.
         let mut was = longer;
@@ -1130,13 +1214,13 @@ mod tests {
             ..longer
         };
         assert_eq!(
-            shorter.dl_set_from(&mut was, 2040 << 10, 0, false),
+            shorter.dl_set_from(&mut was, 2040 << 10, 0, &AWAKE),
             Some(2070 << 10)
         );
         // The same attributes again, past the deadline, keep it.
         let mut was = shorter;
         let mut same = shorter;
-        assert_eq!(same.dl_set_from(&mut was, 2080 << 10, 0, false), None);
+        assert_eq!(same.dl_set_from(&mut was, 2080 << 10, 0, &AWAKE), None);
         assert_eq!(same.dl.deadline, 2070 << 10);
         // Leaving the policy takes the deadline away from its waits.
         let mut was = shorter;
@@ -1144,7 +1228,7 @@ mod tests {
             policy: SCHED_FIFO,
             ..shorter
         };
-        assert_eq!(fifo.dl_set_from(&mut was, 2080 << 10, 0, false), Some(0));
+        assert_eq!(fifo.dl_set_from(&mut was, 2080 << 10, 0, &AWAKE), Some(0));
     }
 
     /// The CPU it uses comes off its runtime. With none left it is throttled
@@ -1250,6 +1334,35 @@ mod tests {
         );
     }
 
+    const AWAKE: (Look, u64) = (Look::Awake, 0);
+
+    /// A task made a deadline task pays for the CPU time it used since where
+    /// the host measures that, also if it slept, and for none of the sleep
+    /// where the time stands in for it.
+    #[test]
+    fn a_task_made_a_deadline_task_pays_for_what_is_measured() {
+        // Whether it slept, whether the host measures, and what it pays.
+        for (slept, measured, pays) in [
+            (true, true, 4),
+            (true, false, 0),
+            (false, true, 4),
+            (false, false, 6),
+        ] {
+            let mut made = deadline_task(30);
+            made.dl_set_from(&mut Sched::default(), 1000 << 10, 0, &AWAKE);
+            // 6 later it has used 4, or the time is all there is to tell.
+            let cpu = if measured { 4 } else { 6 };
+            made.dl_settle(1006 << 10, cpu << 10, u64::from(slept), measured);
+            made.dl_charge(cpu << 10);
+            let period = if slept && !measured { 1036 } else { 1030 };
+            assert_eq!(
+                (made.dl.deadline, made.dl.runtime, made.dl.wake),
+                (period << 10, (10 - pays) << 10, Wake::Counted),
+                "{slept} {measured}"
+            );
+        }
+    }
+
     /// What Linux 7.4 gave a sleeping task that another made a deadline task
     /// or gave new parameters: what it had until it wakes, and then a new
     /// period, unless its old deadline is still to come.
@@ -1258,7 +1371,10 @@ mod tests {
         let mut normal = Sched::default();
         let mut made = deadline_task(100);
         made.dl = Dl::default();
-        assert_eq!(made.dl_set_from(&mut normal, 1000 << 10, 0, true), None);
+        assert_eq!(
+            made.dl_set_from(&mut normal, 1000 << 10, 0, &(Look::Asleep, 0)),
+            None
+        );
         assert_eq!((made.dl.deadline, made.dl.runtime), (0, 0));
         made.dl_wake(1060 << 10, 0);
         assert_eq!(
@@ -1272,7 +1388,10 @@ mod tests {
             period: 200 << 10,
             ..was
         };
-        assert_eq!(longer.dl_set_from(&mut was, 1070 << 10, 0, true), None);
+        assert_eq!(
+            longer.dl_set_from(&mut was, 1070 << 10, 0, &(Look::Asleep, 0)),
+            None
+        );
         longer.dl_wake(1075 << 10, 0);
         assert_eq!(
             (longer.dl.deadline, longer.dl.runtime),
@@ -1284,7 +1403,10 @@ mod tests {
             period: 100 << 10,
             ..was
         };
-        assert_eq!(shorter.dl_set_from(&mut was, 1100 << 10, 0, true), None);
+        assert_eq!(
+            shorter.dl_set_from(&mut was, 1100 << 10, 0, &(Look::Asleep, 0)),
+            None
+        );
         assert_eq!(
             (shorter.dl.deadline, shorter.dl.runtime),
             (1090 << 10, 1 << 10)

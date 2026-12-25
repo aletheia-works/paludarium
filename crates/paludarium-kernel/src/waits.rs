@@ -29,7 +29,7 @@ thread_local! {
 
 /// Whether the host measures the calling thread's CPU time, rather than
 /// [`crate::host_cpu_time`] standing the wall time in for it.
-fn measured(host: &dyn Host) -> bool {
+pub(crate) fn measured(host: &dyn Host) -> bool {
     MEASURED.with(|measured| match measured.get() {
         Some(known) => known,
         None => {
@@ -172,12 +172,6 @@ fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64
     group.deadline_replenish(tid, now, awake(host, now, base, asleep));
 }
 
-/// Thread `tid` of `group` was made a deadline task in the system call that
-/// it ends, in which it slept ([`ThreadGroup::deadline_made_in_call`]).
-pub(crate) fn made_in_call(host: &dyn Host, group: &ThreadGroup, tid: u32) {
-    group.deadline_made_in_call(tid, measured(host));
-}
-
 /// How often a throttled task's wait looks at its policy, in nanoseconds.
 const SIT_OUT_SLICE: u64 = 1_000_000;
 
@@ -192,7 +186,7 @@ pub(crate) fn throttle(host: &dyn Host, group: &ThreadGroup, tid: u32, base: Opt
     };
     let cpu = crate::host_cpu_time(host).saturating_sub(base);
     let now = host.clock(ClockId::Monotonic).unwrap_or(0);
-    if let Some(until) = group.deadline_throttle(tid, now, cpu) {
+    if let Some(until) = group.deadline_throttle(tid, now, cpu, measured(host)) {
         sit_out(host, group, tid, base, until);
     }
 }
@@ -332,40 +326,6 @@ mod tests {
         assert_eq!(dl.wake, Wake::Counted);
         assert_eq!(dl.deadline, 2000 * MS);
         assert_eq!(dl.runtime, i64::try_from(67 * MS).unwrap());
-    }
-
-    /// A task made a deadline task in a call that slept pays for the CPU time
-    /// it used since where the host measures that, and for none of the sleep
-    /// where the wall time stands in for it.
-    #[test]
-    fn a_task_made_a_deadline_task_in_a_call_pays_for_what_is_measured() {
-        for measures in [true, false] {
-            // Whether the host measures is known once for each thread.
-            let left = std::thread::spawn(move || {
-                let host = RecordingHost::new();
-                host.set_clock(ClockId::Monotonic, 1000 * MS);
-                let steps = measures.then(|| host.step_cpu_time(0));
-                let group = ThreadGroup::default();
-                group.change_sched(5, |sched| {
-                    sched.policy = SCHED_DEADLINE;
-                    (sched.runtime, sched.deadline, sched.period) = (10 * MS, 30 * MS, 30 * MS);
-                    sched.dl_new_period(1000 * MS, 0);
-                });
-                // It ran for 4 ms, or slept for 4.
-                match steps {
-                    Some(steps) => steps.advance(4 * MS),
-                    None => host.set_clock(ClockId::Monotonic, 1004 * MS),
-                }
-                made_in_call(&host, &group, 5);
-                let base = if measures { 0 } else { 1000 * MS };
-                throttle(&host, &group, 5, Some(base));
-                assert_eq!(group.sched(5).dl.wake, Wake::Counted);
-                group.sched(5).dl.runtime
-            });
-            let ms = if measures { 6 } else { 10 };
-            let ms = i64::try_from(ms * MS).unwrap();
-            assert_eq!(left.join().unwrap(), ms, "{measures}");
-        }
     }
 
     /// The parts of a wait are one sleep, and what comes after a wake-up, or

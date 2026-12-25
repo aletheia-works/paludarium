@@ -15635,44 +15635,146 @@ mod id_reuse {
             assert_eq!(full.room(), room, "{sleeps_on} {recounted}");
         }
     }
-    /// A task made a deadline task as it is about to sleep, in a call that
-    /// began before: its sleep is no CPU time, and its wake-up starts a new
-    /// period, so that it counts no more once it is killed.
-    #[test]
-    fn a_task_made_a_deadline_task_as_it_falls_asleep_wakes_as_one() {
+    /// When, in a call that sleeps in parts, another task sets the attributes:
+    /// before its sleep, in it, between two parts of which the second is slept
+    /// too or is not, once it has woken, and after the call.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum During {
+        Before,
+        Asleep,
+        SleepsOn,
+        Woken,
+        Awake,
+        After,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Set {
+        Deadline,
+        Runtime,
+        Normal,
+    }
+    /// The call begins at 0, sleeps from 10 to 30 ms and, unless the task was
+    /// woken then, from 35 to 60, and ends at 70. A task `set` at each time of
+    /// it, and what it has at the end: its deadline and its runtime, in ms,
+    /// and whether one made normal then leaves room for another.
+    fn set_during(set: Set, during: During) -> (Full, u64, [u64; 2]) {
+        use paludarium_host::{ClockId, blocked, switches};
         let mut full = Full::new();
-        full.normal(1);
-        full.after(100);
-        let (mut c, mut ct, cm) = full.children.remove(1);
-        let (pid, inbox) = (u64::from(ct.tid), Arc::clone(&c.inbox));
-        let sleeper = std::thread::spawn(move || {
-            syscall(&mut c, &mut ct, &cm, 34, [0; 6]);
-            (c, ct, cm)
-        });
-        while !inbox.blocked_flag().waits() {
-            std::thread::yield_now();
+        if set == Set::Deadline {
+            full.normal(1);
+            full.after(100);
         }
-        // As it shows until its wait begins.
-        inbox
-            .blocked_flag()
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        let attr = [48 | 6 << 32, 0, 0, 50 * Full::MS, 100 * Full::MS, 0];
-        for (at, word) in (DATA + 0x400..).step_by(8).zip(attr) {
-            full.m.write_u64(GuestAddr(at), word).unwrap();
-        }
-        let set = [pid, DATA + 0x400, 0, 0, 0, 0];
-        assert_eq!(syscall(&mut full.k, &mut full.t, &full.m, 314, set), 0);
-        full.after(60);
-        let kill = [pid, 9, 0, 0, 0, 0];
-        assert_eq!(syscall(&mut full.k, &mut full.t, &full.m, 62, kill), 0);
-        let (mut c, mut ct, cm) = sleeper.join().unwrap();
-        let sched = c.group.sched(ct.tid);
-        assert_eq!(
-            (sched.dl.deadline, sched.dl.runtime),
-            (full.now + 100 * Full::MS, 50 * Full::MS as i64)
+        let start = full.now;
+        let host = Arc::clone(&full.host);
+        let (group, tid) = (
+            Arc::clone(&full.children[1].0.group),
+            full.children[1].1.tid,
         );
-        finish(&mut c, &mut ct, &cm, ExitStatus::Signaled(9));
-        assert_eq!(full.room(), 1);
+        let flag = Arc::clone(full.children[1].0.inbox.blocked_flag());
+        let used = crate::Usage::default();
+        used.deadline
+            .store(set != Set::Deadline, std::sync::atomic::Ordering::SeqCst);
+        let ms = |n| start + n * Full::MS;
+        // As another thread does, whose own waits mark its own flag.
+        let change = |full: &mut Full| {
+            let done = match set {
+                Set::Deadline => full.deadline(1),
+                Set::Runtime => full.set(1, [48 | 6 << 32, 0, 0, 30 * Full::MS, 100 * Full::MS, 0]),
+                Set::Normal => full.set(1, [48, 0, 0, 0, 0, 0]),
+            };
+            assert_eq!(done, 0, "{set:?} {during:?}");
+        };
+        let other = |full: &mut Full| {
+            std::thread::scope(|scope| scope.spawn(|| change(full)).join().unwrap());
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        {
+            let _attached = blocked::attach(&flag);
+            let _entered = crate::waits::Deadline::enter(&group, tid, &used, Some(start));
+            full.after(10);
+            if during == During::Before {
+                other(&mut full);
+            }
+            if during == During::Asleep {
+                let token = paludarium_host::WaitToken::default();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while !matches!(flag.look(), blocked::Look::Asleep) {
+                            std::thread::yield_now();
+                        }
+                        change(&mut full);
+                        full.after(20);
+                        paludarium_host::Host::wake(&*host, &token);
+                    });
+                    crate::waits::on(&*host, &token, 0, None, &cancel).unwrap();
+                });
+            } else {
+                crate::waits::until(&*host, ClockId::Monotonic, ms(30), &cancel).unwrap();
+                full.now = ms(30);
+            }
+            full.after(5);
+            if matches!(during, During::SleepsOn | During::Woken) {
+                other(&mut full);
+            }
+            if during != During::Woken {
+                crate::waits::until(&*host, ClockId::Monotonic, ms(60), &cancel).unwrap();
+                full.now = ms(60);
+            }
+            switches::over();
+            full.after(ms(65).saturating_sub(full.now) / Full::MS);
+            if during == During::Awake {
+                other(&mut full);
+            }
+            full.after(5);
+        }
+        crate::waits::throttle(&*host, &group, tid, Some(start));
+        if during == During::After {
+            full.after(5);
+            other(&mut full);
+            full.after(5);
+            crate::waits::throttle(&*host, &group, tid, Some(start));
+        }
+        let sched = group.sched(tid);
+        if set != Set::Normal {
+            assert_eq!(sched.dl.wake, crate::scheduling::Wake::Counted);
+        }
+        let has = [
+            sched.dl.deadline.saturating_sub(start),
+            u64::try_from(sched.dl.runtime).unwrap(),
+        ];
+        (full, start, has.map(|ns| ns / Full::MS))
+    }
+    /// Attributes set at any time of a sleeping call: a task made a deadline
+    /// task, or given a new runtime, wakes as one if it was asleep, slept on
+    /// or fell asleep after that, and pays from then on if it did not. One made
+    /// normal counts past its 0-lag time only if it was asleep.
+    #[test]
+    fn attributes_set_at_each_time_of_a_wait_count_as_the_task_was_then() {
+        for (during, made, runtime, leaves_room) in [
+            (During::Before, [170, 50], [170, 30], 1),
+            (During::Asleep, [170, 50], [170, 30], 0),
+            (During::SleepsOn, [170, 50], [170, 30], 0),
+            (During::Woken, [135, 15], [170, 30], 1),
+            (During::Awake, [165, 45], [170, 30], 1),
+            // Its wake-up has counted before.
+            (During::After, [175, 45], [170, 40], 1),
+        ] {
+            let (mut full, start, has) = set_during(Set::Deadline, during);
+            assert_eq!(has, made, "made a deadline task: {during:?}");
+            // It ends: its share is free at its 0-lag time.
+            let free = start + (has[0] - 2 * has[1]) * Full::MS;
+            let (mut c, mut ct, cm) = full.children.remove(1);
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+            if free > full.now {
+                assert_eq!(full.room(), 0, "ended: {during:?}");
+                full.after((free - full.now) / Full::MS);
+            }
+            assert_eq!(full.room(), 1, "ended, later: {during:?}");
+            let (_, _, has) = set_during(Set::Runtime, during);
+            assert_eq!(has, runtime, "given a runtime: {during:?}");
+            let (mut full, _, _) = set_during(Set::Normal, during);
+            assert_eq!(full.room(), leaves_room, "made normal: {during:?}");
+        }
     }
     /// A leader that ended counts no more after its 0-lag time, though its
     /// other threads run on and it is there until the process is reaped.

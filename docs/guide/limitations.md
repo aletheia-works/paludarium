@@ -622,7 +622,9 @@ still follow 7.0 and are moving to master
   the link nor for the permissions of the file: it opens, writes and empties a
   file of the guest's that only root may, where Linux gives `EACCES`. And
   `execve` of a name past such a link, by a symbolic link or not, runs a file in
-  a directory the user may not search (in progress).
+  a directory the user may not search. A path with a `.` or `..` in a directory
+  that paludarium makes, such as `/dev/./shm/name` or `/dev/../tmp/name`, asks
+  no permission of what comes after the dot either (in progress).
 - **Search permission past a link in `/proc`**: an `open` with `O_CREAT` by a
   relative path through a link in `/proc/self/fd`, such as
   `proc/self/fd/3/dir/name` from `/`, does not ask for the search of the

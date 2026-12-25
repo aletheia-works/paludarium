@@ -373,9 +373,10 @@ pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<()
             may_list_mapped(c, task)
         }
         // Followed only by a reader that may read the task, as Linux's
-        // `proc_fd_access_allowed` checks.
-        TaskEntry::Descriptor(_) => {
+        // `proc_fd_access_allowed` checks, once the descriptor is found open.
+        TaskEntry::Descriptor(n) => {
             descriptors_permission(c, task, crate::permissions::MAY_EXEC)?;
+            descriptor(task, n).ok_or(Errno::ENOENT)?;
             if task.may_access(c) {
                 Ok(())
             } else {

@@ -538,6 +538,19 @@ still follow 7.0 and are moving to master
   such a link followed by `/` gives the target of the link in `/proc`, where
   Linux gives `EINVAL`. `fchroot` of a removed directory's descriptor is
   `ENOENT`, where Linux makes it the root.
+- **`access` in a process's directory, in part**: these answers differ from
+  Linux's, and are being implemented. To write `/proc/<pid>` itself is
+  `EPERM` on Linux, where here its mode decides. The process's own `fd` and
+  `map_files` let it do anything on Linux, where here a mode or an owner may
+  refuse it (`EACCES`). To execute `exe` is `EACCES` here for a program Linux
+  lets be executed. `..` after another task's `fd`, `fdinfo` or `map_files`,
+  and a name looked up from a descriptor of one, is `EACCES` on Linux for who
+  may not look in it, where here the first is found and the second `ENOENT`.
+  In another `proc` mount than `/proc`, `cwd/` and `root/` of `self`, and
+  what is below a descriptor of a directory of `/proc` in `fd`, are
+  `ENOENT`, where Linux finds them. A task that `hidepid=4` hides is always
+  `ENOENT`, where Linux gives `EPERM` once someone who may see it has looked
+  it up.
 - **An `fdinfo` file held open**: it goes on showing what it did when it was
   opened. Linux makes its text at each read: with the position and the flags
   the descriptor has then, those of another file once the number is another's,

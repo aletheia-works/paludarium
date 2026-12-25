@@ -4595,17 +4595,25 @@ fn watched_device(c: &Context<'_>, path: &[u8], follow: bool) -> u64 {
 /// `faccessat2(dirfd, path, mode, flags)`: with the real IDs, as Linux's
 /// `access_override_creds` gives them, or the filesystem ones with
 /// `AT_EACCESS`; root may read and write anything, and execute a directory
-/// or a file with an execute bit.
-fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<u64, Errno> {
+/// or a file with an execute bit. The whole call runs with them, so that the
+/// way to the file and `/proc`'s own checks go by the same ones.
+fn access(c: &mut Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<u64, Errno> {
     const AT_EACCESS: u64 = 0x200;
     if mode & !7 != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH) != 0 {
         return Err(Errno::EINVAL);
     }
-    let creds = if flags & AT_EACCESS != 0 {
-        c.process.credentials.clone()
-    } else {
-        c.process.credentials.for_access()
-    };
+    if flags & AT_EACCESS != 0 {
+        return may_access(c, dir, ptr, mode, flags);
+    }
+    let checked = c.process.credentials.for_access();
+    let own = std::mem::replace(&mut c.process.credentials, checked);
+    let answer = may_access(c, dir, ptr, mode, flags);
+    c.process.credentials = own;
+    answer
+}
+/// [`access`] with the credentials the thread has now.
+fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<u64, Errno> {
+    let creds = &c.process.credentials;
     let raw = path(c, ptr)?;
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     // The descriptor asked about, by its number or through its link.
@@ -4624,8 +4632,8 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
         no_generated_link_followed(c, dir, &raw, follow)?;
         let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
         jumped_links_within_limit(c, &p, follow)?;
-        crate::permissions::may_follow_links(c.files, &creds, dir, &raw, follow)?;
-        crate::permissions::search(c.files, &creds, dir, &raw, follow)?;
+        crate::permissions::may_follow_links(c.files, creds, dir, &raw, follow)?;
+        crate::permissions::search(c.files, creds, dir, &raw, follow)?;
         // A link on the way to a generated file is checked there, on its
         // own mount.
         let (stat, p) = match generated_stat(c, &p, follow)? {
@@ -4672,12 +4680,12 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
     // An open file of /proc/sys is of the namespaces it was opened in.
     let opened = held
         .as_ref()
-        .and_then(|d| crate::sysctl::opened_permission(&d.file, &creds, mode));
+        .and_then(|d| crate::sysctl::opened_permission(&d.file, creds, mode));
     let named = held.as_ref().map_or(&at, |d| &d.path);
     match (opened, crate::sysctl::entry(c, named)) {
         (Some(allowed), _) => allowed?,
-        (None, Some(entry)) => crate::sysctl::permission(c, entry, &creds, mode)?,
-        (None, None) => crate::permissions::permission(&creds, &stat, mode as u32)?,
+        (None, Some(entry)) => crate::sysctl::permission(c, entry, creds, mode)?,
+        (None, None) => crate::permissions::permission(creds, &stat, mode as u32)?,
     }
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.

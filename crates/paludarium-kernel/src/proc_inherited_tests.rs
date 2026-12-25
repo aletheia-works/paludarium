@@ -743,3 +743,36 @@ fn an_open_again_goes_by_the_owner_the_inode_has() {
         }
     }
 }
+/// `access` asks everything of the real user, and of the effective one with
+/// `AT_EACCESS`: what the mode of a task's `fd` lets, and who may look in its
+/// `fdinfo`, by name and by a descriptor's link.
+#[test]
+fn access_asks_a_tasks_directories_of_the_real_user() {
+    const FACCESSAT2: u64 = 439;
+    const AT_EACCESS: u64 = 0x200;
+    for (real, effective) in [(0, 1000), (1000, 0)] {
+        let mut e = Env::new();
+        let (mut other, pid) = sharing(&mut e);
+        let held = open(&mut other, "/proc/self/fdinfo", 0);
+        assert_eq!(e.call(SETRESUID, [real, effective, 0, 0, 0]), 0);
+        for path in [
+            format!("/proc/{pid}/fdinfo"),
+            format!("/proc/{pid}/fdinfo/0"),
+            format!("/proc/{pid}/fd/0"),
+            format!("/proc/self/fd/{held}"),
+        ] {
+            for (flags, user) in [(0, real), (AT_EACCESS, effective)] {
+                let name = e.put(0, &path);
+                let there = e.call(FACCESSAT2, [-100i64 as u64, name, 0, flags, 0]);
+                let expected = if user == 0 { 0 } else { -13 };
+                assert_eq!(there, expected, "{path} {real}/{effective} {flags:#x}");
+            }
+        }
+        // A descriptor that is not open is not found, by who may look in `fd`.
+        let missing = e.put(0, &format!("/proc/{pid}/fd/99"));
+        for (flags, user) in [(0, real), (AT_EACCESS, effective)] {
+            let there = e.call(FACCESSAT2, [-100i64 as u64, missing, 0, flags, 0]);
+            assert_eq!(there, if user == 0 { -2 } else { -13 });
+        }
+    }
+}

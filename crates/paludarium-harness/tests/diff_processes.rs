@@ -1185,6 +1185,8 @@ mod linux {
         perf_throttle => ("perf-throttle", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_wakeup => ("perf-wakeup", "perf", root),
+        // Asks as other users and mounts file systems.
+        proc_access => ("proc-access", "proc-access", root),
         // An ended task's directories are root's.
         proc_inherited => ("proc-inherited", "proc-inherited", root),
         // Mounts another proc file system (CAP_SYS_ADMIN).

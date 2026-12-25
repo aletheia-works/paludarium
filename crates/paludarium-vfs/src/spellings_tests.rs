@@ -290,6 +290,189 @@ fn only_the_new_mounts_change_where_a_name_leads() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// After `pivot_root` and moves of the mounts from start-up, a name leads
+/// where it does by the names listed on a host that tells spellings apart.
+/// Above a mount from start-up it leads where it does on a host without file
+/// numbers, which has its spellings told apart.
+#[test]
+fn moved_mounts_from_start_up_are_found_by_every_spelling() {
+    /// What is done, from where and to where.
+    type Step = (&'static str, &'static str, &'static str);
+    // With the last names as given.
+    let done: [(&str, &[Step]); 9] = [
+        ("root", &[("pivot", "", "/m")]),
+        ("root, spelled", &[("pivot", "", "/M")]),
+        ("root twice", &[("pivot", "", "/m"), ("move", "/m", "/k")]),
+        ("root, back", &[("pivot", "", "/m"), ("move", "/m", "/K")]),
+        ("late", &[("pivot", "", "/m"), ("tmpfs", "", "/m/data/OLD")]),
+        (
+            "memory",
+            &[
+                ("tmpfs", "", "/tmp/b"),
+                ("pivot", "", "/o"),
+                ("tmpfs", "", "/o/data/OLD"),
+            ],
+        ),
+        (
+            "out",
+            &[
+                ("tmpfs", "", "/tmp/b"),
+                ("pivot", "", "/o"),
+                ("move", "/o", "/x"),
+                ("tmpfs", "", "/x/data/OLD"),
+            ],
+        ),
+        ("whole", &[("whole", "", "/old")]),
+        (
+            "whole, moved",
+            &[("whole", "", "/OLD"), ("move", "/OLD", "/Dir/M")],
+        ),
+    ];
+    let names = ["Dir", "Dir/m", "Dir/n", "Dir/k", "old"];
+    let paths = [
+        "/",
+        "/m",
+        "/n",
+        "/k",
+        "/m/data",
+        "/m/data/old",
+        "/m/data/Dir",
+        "/m/data/Dir/m",
+        "/m/data/Dir/n",
+        "/k/data",
+        "/k/data/old",
+        "/k/data/Dir/n",
+        "/o/data",
+        "/o/data/old",
+        "/o/data/Dir",
+        "/o/data/Dir/n",
+        "/x/data/old",
+        "/x/data/Dir/m",
+        "/x/data/Dir/n",
+        "/old",
+        "/old/data/old",
+        "/old/data/Dir/n",
+        "/Dir",
+        "/Dir/m",
+        "/Dir/n",
+        "/Dir/m/data/old",
+        "/Dir/m/data/Dir/n",
+    ];
+    let listed = |path: &str| {
+        let name = |name: &str| match name {
+            "M" | "K" | "OLD" => name.to_lowercase(),
+            _ => name.to_owned(),
+        };
+        path.split('/').map(name).collect::<Vec<_>>().join("/")
+    };
+    let machine = |early: &str, tells: bool, inode: Option<u64>, steps: &[Step]| {
+        let (base, host, below) = (MemFs::new(), MemFs::new(), MemFs::new());
+        for name in ["tmp", "tmp/b", "data"] {
+            base.mkdir(format!("/{name}").as_bytes(), 0o755).unwrap();
+        }
+        base.open(b"/top", 0o102, 0o644).unwrap();
+        for name in names {
+            host.mkdir(format!("/{name}").as_bytes(), 0o755).unwrap();
+            let mark = format!("/{name}/{}", name.replace('/', "-"));
+            host.open(mark.as_bytes(), 0o102, 0o644).unwrap();
+        }
+        host.open(b"/host", 0o102, 0o644).unwrap();
+        below.open(b"/there", 0o102, 0o644).unwrap();
+        let mut mounted = MountedFs::new(base);
+        let mut host = Folding::new(host, tells);
+        host.inode = inode;
+        mounted.mount(b"/data".to_vec(), Arc::new(host)).unwrap();
+        if !early.is_empty() {
+            let below = Folding::new(below, true);
+            mounted
+                .mount(early.as_bytes().to_vec(), Arc::new(below))
+                .unwrap();
+        }
+        let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+        let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+        match steps[0].0 {
+            "pivot" => fs.bind(b"/data/Dir", b"/tmp/b", false).unwrap(),
+            "whole" => fs.bind(b"/data", b"/tmp/b", false).unwrap(),
+            _ => {}
+        }
+        for (what, from, to) in steps {
+            // By the names listed where the host tells them apart.
+            let given = |path: &str| if tells { listed(path) } else { path.to_owned() };
+            let (from, to) = (given(from), given(to));
+            match *what {
+                "pivot" | "whole" => {
+                    let put = format!("/tmp/b{to}");
+                    if to == "/o" {
+                        fs.mkdir(put.as_bytes(), 0o755).unwrap();
+                        fs.mkdir(b"/tmp/b/x", 0o755).unwrap();
+                    }
+                    fs.pivot_root(b"/tmp/b", Some(put.as_bytes()), b"/", &[])
+                        .unwrap();
+                }
+                "move" => {
+                    let moved = fs.move_mount(from.as_bytes(), to.as_bytes(), &[]);
+                    assert!(moved.is_ok(), "{from} to {to}: {moved:?}");
+                }
+                _ => {
+                    fs.mount(to.as_bytes(), tmpfs(0)).unwrap();
+                    put(&fs, &format!("{to}/late"), b"");
+                }
+            }
+        }
+        fs
+    };
+    let marks: Vec<_> = (names.iter().map(|name| name.replace('/', "-")))
+        .chain(["top", "host", "there", "late"].map(String::from))
+        .collect();
+    let found = |fs: &NamespacedFs, path: &str| {
+        let is = |mark: &&String| is_there(fs, &format!("{path}/{mark}"));
+        marks.iter().find(is).cloned().unwrap_or_default()
+    };
+    let (mut other, mut missed) = (Vec::new(), Vec::new());
+    for early in ["", "/data/Dir/n"] {
+        for (how, steps) in done {
+            let ideal = machine(early, true, None, steps);
+            let apart = machine(early, false, Some(0), steps);
+            let real = machine(early, false, None, steps);
+            for path in paths {
+                let parts: Vec<_> = path.split('/').collect();
+                // As listed, and with each of the host's names in upper case.
+                for flipped in 0..1_u32 << parts.len() {
+                    let on = |i: usize| flipped & 1 << i != 0;
+                    let host = |part: &str| ["m", "n", "k", "old", "Dir"].contains(&part);
+                    if (0..parts.len()).any(|i| on(i) && !host(parts[i])) {
+                        continue;
+                    }
+                    let name = |(i, part): (usize, &&str)| match on(i) {
+                        true => part.to_uppercase(),
+                        false => (*part).to_owned(),
+                    };
+                    let spelled = parts.iter().enumerate().map(name).collect::<Vec<_>>();
+                    let spelled = spelled.join("/");
+                    let (want, was) = (found(&ideal, path), found(&apart, &spelled));
+                    let seen = found(&real, &spelled);
+                    let line = format!(
+                        "{early:?} {how}: {spelled} has {seen:?}, not {want:?}, apart {was:?}"
+                    );
+                    if seen != want && seen != was {
+                        other.push(line);
+                    } else if seen != want && early.is_empty() {
+                        missed.push(line);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        other.is_empty() && missed.is_empty(),
+        "{} neither:\n{}\n{} missed:\n{}",
+        other.len(),
+        other.join("\n"),
+        missed.len(),
+        missed.join("\n")
+    );
+}
+
 /// A mount of files the kernel generates, the first in such a directory, is
 /// found by every spelling, and keeps what it is on from removal.
 #[test]

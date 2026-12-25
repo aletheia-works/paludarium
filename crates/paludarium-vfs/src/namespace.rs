@@ -2262,22 +2262,13 @@ impl NamespacedFs {
             for entries in &tables {
                 let on: BTreeMap<u64, &Entry> = entries.iter().map(|e| (e.id(), e)).collect();
                 for e in entries.iter() {
-                    // Each from start-up has the root for its parent, also one
-                    // whose place is in another of them.
-                    let on = if e.start_up {
-                        let above = parent_path(&e.point);
-                        let around = |on: &&Entry| on.start_up && within(&above, &on.point);
-                        let there = entries.iter().filter(around);
-                        there.max_by_key(|on| on.point.len())
-                    } else {
-                        on.get(&e.parent).copied()
-                    };
-                    if let Some(on) = on.filter(|on| on.id() != e.id())
+                    if let Some(on) = on.get(&e.parent).filter(|on| on.id() != e.id())
                         && let Some(base) = on.base()
                     {
                         let point = on.inside(&e.point);
-                        // One of the lower file system's where it was.
-                        if !e.start_up || !early.contains(&point) {
+                        // Not one from start-up that is where it was, on the
+                        // files of its parent or of another in them.
+                        if e.base() != Some(&point) {
                             new.add(old, self.files_of(on), base, &point);
                         }
                     }

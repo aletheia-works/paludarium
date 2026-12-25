@@ -2,8 +2,18 @@
 use crate::*;
 use std::collections::BTreeSet;
 /// How much higher the files kept in memory that show in a mount are
-/// numbered (their inodes) than others, as they have that mount's device:
-/// past what a host numbers its files, and within what a double holds.
+/// numbered (their inodes) than others, as they have that mount's device.
+/// Hosts number their files from 1 on, as those kept in memory are, so that
+/// without it two files would often share a device and a number.
+/// - Bit 47 is in the record number of an NTFS file ID, whose sequence number
+///   is above it: a volume has fewer than 2^32 records, so no ID has it set.
+/// - With bit 52 a number is below 2^53, so that programs that keep one in a
+///   double (Node.js, by default) tell the files apart. The low 32 bits stay
+///   as they were, for those that keep only them.
+///
+/// A network or FUSE file system can use all 64 bits. A file there that has
+/// this very number is then taken for the one kept in memory, as any file of
+/// a low number was before: the two share locks, hints and cached pages.
 const SHOWN_IN_A_MOUNT: u64 = 1 << 52 | 1 << 47;
 pub struct MountedFs {
     shared: Arc<Shared>,
@@ -898,6 +908,36 @@ mod mount_tests {
                 .iter()
                 .any(|e| e.name == b"program")
         );
+    }
+    #[test]
+    fn files_kept_in_memory_in_a_mount_have_numbers_of_their_own() {
+        let base = MemFs::new();
+        for folder in [&b"/d"[..], b"/d/in", b"/e"] {
+            base.mkdir(folder, 0o755).unwrap();
+        }
+        for file in [&b"/d/in/f"[..], b"/e/out"] {
+            drop(base.open(file, 0o102, 0o600).unwrap());
+        }
+        base.link(b"/d/in/f", b"/e/linked").unwrap();
+        let inode = |fs: &dyn HostFs, path: &[u8]| fs.metadata(path, false).unwrap().inode;
+        let before = inode(&base, b"/d/in/f");
+        let outside = inode(&base, b"/e/out");
+        let mut fs = MountedFs::new(base);
+        fs.mount(b"/d".to_vec(), Arc::new(MemFs::new())).unwrap();
+        // A second mount, above it, moves nothing twice.
+        fs.mount(b"/".to_vec(), Arc::new(MemFs::new())).unwrap();
+        let now = inode(&fs.base, b"/d/in/f");
+        assert_eq!(now, before + SHOWN_IN_A_MOUNT);
+        assert_eq!((now as f64) as u64, now);
+        assert_eq!(now as u32, before as u32);
+        assert_eq!(inode(&fs.base, b"/e/linked"), now);
+        assert_eq!(fs.base.metadata(b"/e/linked", false).unwrap().links, 2);
+        assert_eq!(inode(&fs.base, b"/e/out"), outside + SHOWN_IN_A_MOUNT);
+        // One made since, in a removed one's place for example.
+        drop(fs.base.open(b"/e/new", 0o102, 0o600).unwrap());
+        assert!(inode(&fs.base, b"/e/new") > SHOWN_IN_A_MOUNT);
+        let opened = fs.base.open(b"/d/in/f", 0, 0).unwrap();
+        assert_eq!(opened.stat().unwrap().inode, now);
     }
     #[test]
     fn mount_private_nested_preload() {

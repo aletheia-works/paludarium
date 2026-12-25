@@ -1651,10 +1651,15 @@ pub(crate) fn directory_stat() -> FileStat {
     }
 }
 
+/// The links in [`root_stat`], which stand for as many as there are when a
+/// program is told of them (`files::shown`), however it names the root.
+pub(crate) const ROOT_LINKS: u64 = u64::MAX;
+
 /// The `stat` of the root of a proc file system.
 pub(crate) fn root_stat() -> FileStat {
     FileStat {
         inode: crate::proc_inodes::ROOT,
+        links: ROOT_LINKS,
         ..directory_stat()
     }
 }

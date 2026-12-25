@@ -9711,9 +9711,14 @@ pub(crate) fn blocks(s: &FileStat) -> u64 {
     s.blocks.unwrap_or(s.size.div_ceil(512))
 }
 /// A file's status with its owner and group as the caller's user
-/// namespace shows them (`from_kuid_munged`).
+/// namespace shows them (`from_kuid_munged`), and the links the root of a
+/// proc file system has now.
 fn shown(c: &Context<'_>, s: FileStat) -> FileStat {
     FileStat {
+        links: match s.links {
+            crate::proc::ROOT_LINKS => tasks::root_links(c.processes),
+            links => links,
+        },
         uid: c.shown_uid(s.uid),
         gid: c.shown_gid(s.gid),
         ..s
@@ -14555,11 +14560,10 @@ fn open_path(
             return Err(Errno::EISDIR);
         }
         directory_open_check(c, p, flags)?;
-        let processes = Arc::clone(c.processes);
-        Arc::new(
-            crate::proc::OwnDirectory::opened(flags, tasks::root_stat(&processes))
-                .stat_from(Arc::new(move || tasks::root_stat(&processes))),
-        )
+        Arc::new(crate::proc::OwnDirectory::opened(
+            flags,
+            crate::proc::root_stat(),
+        ))
     } else if let Some(path) = task_path(c, p) {
         let task = tasks::find(c, &path)?;
         if flags & O_PATH == 0 {
@@ -17871,8 +17875,7 @@ fn other_generated_stat(
         return Some((entry.stat(), device(c, path), SMALL_BLOCK_SIZE));
     }
     if tasks::is_root(path) {
-        let stat = tasks::root_stat(c.processes);
-        return Some((stat, device(c, path), SMALL_BLOCK_SIZE));
+        return Some((crate::proc::root_stat(), device(c, path), SMALL_BLOCK_SIZE));
     }
     let entry = own_entry(c, path)?;
     if let Some(target) = own_link(c, entry) {

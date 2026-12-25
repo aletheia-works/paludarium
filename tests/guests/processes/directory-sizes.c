@@ -152,26 +152,50 @@ static void empty_path(const char *label, const char *path) {
 }
 
 /* The links of /proc's root count the processes of the whole machine, which
-   start and end meanwhile: 100 children or threads are told from those. */
-static long proc_links(int way) {
-    static int root = -1;
+   start and end meanwhile: 100 children or threads are told from those. Asked
+   by each way to name that root: from the directory `at`, by `path`. */
+static struct way {
+    const char *label;
+    int at;
+    char path[80];
+    long links[2];
+} ways[] = {
+    {.label = "/proc", .path = "/proc"},
+    {.label = "its descriptor", .path = ""},
+    {.label = "one of O_PATH", .path = ""},
+    {.label = "the descriptor's link"},
+    {.label = "the working directory", .at = AT_FDCWD, .path = ""},
+    {.label = ".", .at = AT_FDCWD, .path = "."},
+    {.label = "cwd", .path = "/proc/self/cwd"},
+    {.label = "a thread's cwd", .path = "/proc/thread-self/cwd"},
+    {.label = "root"},
+    {.label = "another mount"},
+    {.label = "a bind mount"},
+    {.label = "an unmounted one's descriptor", .path = ""},
+};
+enum { WAYS = sizeof ways / sizeof *ways };
+static void proc_links(const struct way *way, long links[2]) {
     struct stat st = {0};
     char extended[256] = {0};
-    unsigned links;
-    if (root < 0) root = open("/proc", O_RDONLY | O_DIRECTORY);
-    if (way == 0) return stat("/proc", &st) ? -1 : (long)st.st_nlink;
-    if (way == 1) return fstat(root, &st) ? -1 : (long)st.st_nlink;
-    if (syscall(SYS_statx, AT_FDCWD, "/proc", 0, 0x7ff, extended)) return -1;
-    memcpy(&links, extended + 16, sizeof links);
-    return links;
+    unsigned count;
+    links[0] = fstatat(way->at, way->path, &st, AT_EMPTY_PATH) ? -errno : (long)st.st_nlink;
+    int found = failed(syscall(SYS_statx, way->at, way->path, AT_EMPTY_PATH, 0x7ff, extended));
+    memcpy(&count, extended + 16, sizeof count);
+    links[1] = found ? -found : (long)count;
 }
-static void moved(const char *label, const long *before) {
-    printf("%s:", label);
-    for (int way = 0; way < 3; way++) {
-        long by = proc_links(way) - before[way];
-        printf(" %s", by >= 50 ? "more" : by <= -50 ? "fewer" : "as before");
+static void moved(const char *label) {
+    printf("%s:\n", label);
+    for (int i = 0; i < WAYS; i++) {
+        long now[2];
+        proc_links(&ways[i], now);
+        printf("  %s:", ways[i].label);
+        for (int call = 0; call < 2; call++) {
+            long by = now[call] - ways[i].links[call];
+            if (now[call] < 0) printf(" errno=%ld", -now[call]);
+            else printf(" %s", by >= 50 ? "more" : by <= -50 ? "fewer" : "as before");
+        }
+        printf("\n");
     }
-    printf("\n");
 }
 static void *waits(void *hold) {
     char c;
@@ -179,34 +203,71 @@ static void *waits(void *hold) {
     return NULL;
 }
 static void proc_root_links(void) {
-    pid_t children[100];
+    char base[] = "/tmp/directory-sizes-proc-XXXXXX", *mounts[3] = {ways[9].path, ways[10].path, NULL}, gone[80];
+    pid_t children[100], inside;
+    int born = 0;
     pthread_t threads[100];
-    int hold[2], made = 0;
-    long before[3];
+    int hold[2], ready[2], made = 0;
+    char c;
     siginfo_t info;
-    if (pipe(hold)) return;
-    for (int way = 0; way < 3; way++) before[way] = proc_links(way);
-    for (int i = 0; i < 100; i++) {
-        children[i] = fork();
-        if (children[i] == 0) {
-            close(hold[1]);
-            _exit(waits(hold) != NULL);
+    if (!mkdtemp(base) || pipe(hold) || pipe(ready)) return;
+    for (int i = 0; i < 2; i++) {
+        snprintf(mounts[i], sizeof ways[0].path, "%s/%d", base, i);
+        mkdir(mounts[i], 0700);
+    }
+    snprintf(gone, sizeof gone, "%s/gone", base);
+    mkdir(gone, 0700);
+    int another = failed(mount("proc", mounts[0], "proc", 0, NULL));
+    int bound = failed(mount("/proc", mounts[1], NULL, MS_BIND, NULL));
+    int third = failed(mount("proc", gone, "proc", 0, NULL));
+    ways[1].at = open("/proc", O_RDONLY | O_DIRECTORY);
+    ways[2].at = open("/proc", O_PATH);
+    ways[11].at = open(gone, O_RDONLY | O_DIRECTORY);
+    snprintf(ways[3].path, sizeof ways[3].path, "/proc/self/fd/%d", ways[1].at);
+    printf("proc mounts errno=%d %d %d unmounted=%d", another, bound, third, failed(umount2(gone, MNT_DETACH)));
+    printf(" there=%d\n", failed(chdir("/proc")));
+    /* A process with /proc as its root. */
+    inside = fork();
+    if (inside == 0) {
+        close(hold[1]);
+        c = (char)failed(chroot("/proc"));
+        if (write(ready[1], &c, 1) != 1) _exit(1);
+        _exit(waits(hold) != NULL);
+    }
+    if (read(ready[0], &c, 1) == 1) printf("chroot errno=%d\n", c);
+    snprintf(ways[8].path, sizeof ways[8].path, "/proc/%d/root", (int)inside);
+    for (int i = 0; i < WAYS; i++) proc_links(&ways[i], ways[i].links);
+    moved("/proc's links at first");
+    int run[2];
+    if (pipe(run)) return;
+    for (; born < 100; born++) {
+        children[born] = fork();
+        if (children[born] < 0) break;
+        if (children[born] == 0) {
+            close(run[1]);
+            _exit(waits(run) != NULL);
         }
     }
-    moved("/proc's links with 100 children", before);
-    close(hold[1]);
-    for (int i = 0; i < 100; i++) waitid(P_PID, children[i], &info, WEXITED | WNOWAIT);
-    moved("ended", before);
-    for (int i = 0; i < 100; i++) waitpid(children[i], NULL, 0);
-    moved("waited for", before);
-    close(hold[0]);
-    if (pipe(hold)) return;
-    while (made < 100 && !pthread_create(&threads[made], NULL, waits, hold)) made++;
+    printf("%d children, ", born);
+    moved("its links");
+    close(run[1]);
+    for (int i = 0; i < born; i++) waitid(P_PID, children[i], &info, WEXITED | WNOWAIT);
+    moved("ended");
+    for (int i = 0; i < born; i++) waitpid(children[i], NULL, 0);
+    moved("waited for");
+    close(run[0]);
+    if (pipe(run)) return;
+    while (made < 100 && !pthread_create(&threads[made], NULL, waits, run)) made++;
     printf("%d threads, ", made);
-    moved("its links", before);
-    close(hold[1]);
+    moved("its links");
+    close(run[1]);
     for (int i = 0; i < made; i++) pthread_join(threads[i], NULL);
-    close(hold[0]);
+    close(hold[1]);
+    waitpid(inside, NULL, 0);
+    if (chdir("/")) return;
+    for (int i = 0; i < 2; i++) umount2(mounts[i], MNT_DETACH), rmdir(mounts[i]);
+    rmdir(gone);
+    rmdir(base);
 }
 
 /* What an empty path gives of the working directory. */

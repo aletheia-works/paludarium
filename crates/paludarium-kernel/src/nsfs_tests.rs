@@ -98,13 +98,16 @@ impl Env {
     }
     /// A call's result, or `-errno`.
     fn call(&mut self, n: u64, a: [u64; 4]) -> i64 {
+        self.call_of_five(n, [a[0], a[1], a[2], a[3], 0])
+    }
+    fn call_of_five(&mut self, n: u64, a: [u64; 5]) -> i64 {
         let t = &mut self.t;
         t.cpu.gpr[reg::RAX] = n;
         t.cpu.gpr[reg::RDI] = a[0];
         t.cpu.gpr[reg::RSI] = a[1];
         t.cpu.gpr[reg::RDX] = a[2];
         t.cpu.gpr[reg::R10] = a[3];
-        t.cpu.gpr[reg::R8] = 0;
+        t.cpu.gpr[reg::R8] = a[4];
         t.cpu.gpr[reg::R9] = 0;
         self.k
             .handle(t, &self.m, ExitReason::Syscall { rip: t.cpu.rip });
@@ -619,47 +622,100 @@ fn listns_checks_its_arguments_in_linux_s_order() {
     e.put(ARG + 32, &[1]);
     assert_eq!(e.call(LISTNS, [ARG, ids, 100, 0]), -7);
 }
+
 /// `/proc`'s root has a link for each process of the machine, one of another
 /// PID namespace and one not yet waited for too, whichever namespace the
-/// mount shows and however it is asked, an open one too.
+/// mount shows, by each way to name that root and each call.
 #[test]
 fn the_links_of_procs_root_count_the_machines_processes() {
+    const CHDIR: u64 = 80;
     const MKDIR: u64 = 83;
+    const CHROOT: u64 = 161;
+    const UMOUNT2: u64 = 166;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    const OPEN_TREE: u64 = 428;
+    const BIND: u64 = 0x1000;
+    const DETACH: u64 = 2;
+    const O_PATH: u64 = 0o1000_0000;
+    const EMPTY_PATH: u64 = 0x1000;
+    const CWD: u64 = -100i64 as u64;
     let mut e = Env::new();
-    e.put(DATA, b"/p\0");
-    e.ok(MKDIR, [DATA, 0o755, 0, 0]);
-    e.put(DATA + 64, b"proc\0");
-    e.ok(MOUNT, [DATA + 64, DATA, DATA + 64, 0]);
-    e.put(DATA, b"/proc\0");
-    let open = e.call(OPEN, [DATA, 0, 0, 0]) as u64;
-    let links = |e: &mut Env| {
-        let mut all = Vec::new();
-        for path in ["/proc", "/p"] {
+    let (proc, dir, kind) = (DATA, DATA + 64, DATA + 128);
+    e.put(proc, b"/proc\0");
+    e.put(kind, b"proc\0");
+    for (at, source, flags) in [("/p", kind, 0), ("/bound", proc, BIND), ("/gone", kind, 0)] {
+        e.put(dir, format!("{at}\0").as_bytes());
+        e.ok(MKDIR, [dir, 0o755, 0, 0]);
+        e.ok(MOUNT, [source, dir, kind, flags]);
+    }
+    let gone = e.call(OPEN, [dir, 0, 0, 0]) as u64;
+    e.ok(UMOUNT2, [dir, DETACH, 0, 0]);
+    let open = e.call(OPEN, [proc, 0, 0, 0]) as u64;
+    let named = e.call(OPEN, [proc, O_PATH, 0, 0]) as u64;
+    // `OPEN_TREE_CLONE`: a mount that is nowhere.
+    let cloned = e.call(OPEN_TREE, [CWD, proc, 1, 0]);
+    assert!(cloned >= 0, "{cloned}");
+    let cloned = cloned as u64;
+    e.ok(CHDIR, [proc, 0, 0, 0]);
+    // A process with /proc as its root.
+    let (mut inside, rooted) = e.fork();
+    inside.ok(CHROOT, [proc, 0, 0, 0]);
+
+    let ways = [
+        (CWD, "/proc".to_owned()),
+        (CWD, "/proc/.".to_owned()),
+        (CWD, "/p".to_owned()),
+        (CWD, "/bound".to_owned()),
+        (CWD, ".".to_owned()),
+        (CWD, String::new()),
+        (open, String::new()),
+        (named, String::new()),
+        (gone, String::new()),
+        (cloned, String::new()),
+        (cloned, ".".to_owned()),
+        (CWD, format!("/proc/self/fd/{open}")),
+        (CWD, format!("/proc/self/fd/{named}")),
+        (CWD, format!("/proc/self/fd/{gone}")),
+        (CWD, "/proc/self/cwd".to_owned()),
+        (CWD, "/proc/thread-self/cwd".to_owned()),
+        (CWD, "/p/self/cwd".to_owned()),
+        (CWD, format!("/proc/{rooted}/cwd")),
+        (CWD, format!("/proc/{rooted}/root")),
+    ];
+    let links = |e: &mut Env, expected: u64| {
+        let mut wrong = Vec::new();
+        for (at, path) in &ways {
             e.put(DATA, format!("{path}\0").as_bytes());
-            for call in [4, 6] {
-                e.ok(call, [DATA, ARG, 0, 0]);
-                all.push(e.u64(ARG + 16));
+            let got = e.call(NEWFSTATAT, [*at, DATA, ARG, EMPTY_PATH]);
+            wrong.push((got, e.u64(ARG + 16), *at, path, "newfstatat"));
+            let got = e.call_of_five(STATX, [*at, DATA, EMPTY_PATH, 0x7ff, ARG]);
+            wrong.push((got, e.u32(ARG + 16).into(), *at, path, "statx"));
+            if !path.is_empty() {
+                let got = e.call(4, [DATA, ARG, 0, 0]);
+                wrong.push((got, e.u64(ARG + 16), *at, path, "stat"));
+            } else if *at != CWD {
+                let got = e.call(FSTAT, [*at, ARG, 0, 0]);
+                wrong.push((got, e.u64(ARG + 16), *at, path, "fstat"));
             }
         }
-        e.ok(FSTAT, [open, ARG, 0, 0]);
-        all.push(e.u64(ARG + 16));
-        assert!(all.iter().all(|&links| links == all[0]), "{all:?}");
-        all[0]
+        wrong.retain(|&(got, links, ..)| (got, links) != (0, expected));
+        assert!(wrong.is_empty(), "not {expected}: {wrong:#?}");
     };
-    // `.`, `..`, `sys`, `sysvipc` and this process.
-    assert_eq!(links(&mut e), 5);
+    // `.`, `..`, `sys`, `sysvipc`, this process and the one inside.
+    links(&mut e, 6);
     let (mut child, number) = e.fork();
-    assert_eq!(links(&mut e), 6);
+    links(&mut e, 7);
     // The caller's next children are of a new PID namespace.
     child.ok(UNSHARE, [NEWPID, 0, 0, 0]);
     let (mut inner, first) = child.fork();
-    assert_eq!(links(&mut e), 7);
+    links(&mut e, 8);
     inner.exit();
-    assert_eq!(links(&mut e), 7);
+    links(&mut e, 8);
     child.reap(first);
-    assert_eq!(links(&mut e), 6);
+    links(&mut e, 7);
     child.exit();
-    assert_eq!(links(&mut e), 6);
+    links(&mut e, 7);
     e.reap(number);
-    assert_eq!(links(&mut e), 5);
+    links(&mut e, 6);
 }

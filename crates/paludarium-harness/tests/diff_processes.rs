@@ -702,7 +702,16 @@ mod linux {
         bpf_prog_btf_information => ("bpf-prog-btf-information", "bpf-prog-btf", root),
         // It needs CAP_BPF. Master alone tells in its log what each function
         // took and its name.
+        bpf_prog_btf_lines => ("bpf-prog-btf-lines", "bpf-prog-btf", root, latest),
+        // It needs CAP_BPF. Master alone tells in its log what each function
+        // took and its name.
+        bpf_prog_btf_lines_random => ("bpf-prog-btf-lines-random", "bpf-prog-btf", root, latest),
+        // It needs CAP_BPF. Master alone tells in its log what each function
+        // took and its name.
         bpf_prog_btf_random => ("bpf-prog-btf-random", "bpf-prog-btf", root, latest),
+        // It needs CAP_BPF. Master alone tells in its log what each function
+        // took and its name.
+        bpf_prog_btf_sources => ("bpf-prog-btf-sources", "bpf-prog-btf", root, latest),
         // It needs CAP_BPF.
         bpf_prog_btf_tails => ("bpf-prog-btf-tails", "bpf-prog-btf", root),
         // Its maps need CAP_BPF.

@@ -12,6 +12,7 @@
 //! from what the instruction is, decoded first into the [`Shape`] each
 //! kind of line has.
 
+use crate::bpf_lines::Source;
 use crate::bpf_verifier::{Insn, helper_name};
 
 /// Columns a paragraph's lines are cut to, with their indent.
@@ -106,9 +107,9 @@ impl Report {
         }
     }
 
-    /// The text the log gets after the reason's line. With no BTF there
-    /// are no source lines, so the place is the instruction's number.
-    pub(crate) fn text(&self, insns: &[Insn]) -> String {
+    /// The text the log gets after the reason's line, of a character for
+    /// each byte.
+    pub(crate) fn text(&self, insns: &[Insn], source: &Source) -> String {
         let kind = match self.kind {
             Kind::Structure => "Program Structure",
             Kind::Policy => "Policy",
@@ -129,13 +130,7 @@ impl Report {
         out += "\nReason:\n";
         out += &wrapped("  ", "  ", &self.reason);
         out += "\nAt:\n";
-        out += &format!("  insn {}\n", self.at);
-        out += &wrapped(
-            "       | ^-- ",
-            "       |     ",
-            &format!("error: {}", self.mark),
-        );
-        out += &around(insns, self.at);
+        out += &place(insns, source, self.at, &format!("error: {}", self.mark));
         if let Some(causes) = &self.causes {
             out += "\nCausal path:\n";
             if causes.is_empty() {
@@ -150,14 +145,19 @@ impl Report {
                 (&causes[..], &causes[causes.len()..])
             };
             let last = &last[left_out..];
-            let mut parts: Vec<String> =
-                first.iter().map(|cause| cause_text(insns, cause)).collect();
+            let mut parts: Vec<String> = first
+                .iter()
+                .map(|cause| place(insns, source, cause.at, &cause.mark))
+                .collect();
             if left_out > 0 {
                 parts.push(format!(
                     "  {left_out} intermediate causal-history events omitted\n"
                 ));
             }
-            parts.extend(last.iter().map(|cause| cause_text(insns, cause)));
+            parts.extend(
+                last.iter()
+                    .map(|cause| place(insns, source, cause.at, &cause.mark)),
+            );
             out += &parts.join("\n");
             // Right after the last event, with no empty line.
             if self.lost > 0 {
@@ -176,13 +176,20 @@ impl Report {
     }
 }
 
-/// A cause: its instruction, the mark under it, and the instructions
-/// around it.
-fn cause_text(insns: &[Insn], cause: &Cause) -> String {
-    let mut out = format!("  insn {}\n", cause.at);
-    out += &wrapped("       | ^-- ", "       |     ", &cause.mark);
-    out += &around(insns, cause.at);
-    out
+/// Where the instruction at `at` is, with what `mark` says under it, and
+/// the instructions around it.
+fn place(insns: &[Insn], source: &Source, at: usize, mark: &str) -> String {
+    source.place(at, |under| {
+        // Without a line of the source, as for one with a number of 1 digit.
+        let (digits, indent) = under.unwrap_or((0, 0));
+        let margin = " ".repeat(if under.is_some() { digits + 7 } else { 7 });
+        let within = " ".repeat(indent);
+        wrapped(
+            &format!("{margin}| {within}^-- "),
+            &format!("{margin}| {within}    "),
+            mark,
+        )
+    }) + &around(insns, at)
 }
 
 /// The instructions [`AROUND`] slots before and after `at`, with it

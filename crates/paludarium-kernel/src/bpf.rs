@@ -625,7 +625,7 @@ fn dispatch(
         cmd::MAP_GET_NEXT_KEY => next_key(c, &attr),
         cmd::PROG_LOAD => {
             let log = Log::among(&[own_log(&given), shared])?;
-            crate::bpf_prog::load(c, &attr, given.member(76), &log)
+            crate::bpf_prog::load(c, &attr, [76, 92].map(|at| given.member(at)), &log)
         }
         cmd::OBJ_PIN | cmd::OBJ_GET => {
             // BPF_OBJ_LAST_FIELD is path_fd.

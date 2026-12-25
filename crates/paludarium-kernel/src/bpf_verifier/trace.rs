@@ -13,6 +13,7 @@ use super::{
     Add, Caller, FP, INNER, Insn, Kept, Link, MapShape, Ptr, REGS, Reg, Scalar, Slot, Stack, State,
     UNUM_MAX_DECIMAL, alu, class, jmp, known_value, mode, moved_by, shape_of, slot_byte,
 };
+use crate::bpf_lines::{Line, Lines};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -20,7 +21,7 @@ use std::hash::{Hash, Hasher};
 /// Where the text goes. A trace may be far longer than what its reader has
 /// room for, so none of it is kept here.
 pub(crate) trait Sink {
-    fn write(&mut self, text: &str);
+    fn write(&mut self, text: &[u8]);
     /// Takes back the text from `at`, counted in bytes from the start.
     fn back_to(&mut self, at: u64);
 }
@@ -39,11 +40,21 @@ struct Written<'a> {
 
 impl Written<'_> {
     fn push(&mut self, text: &str) {
-        self.sink.write(text);
+        self.sink.write(text.as_bytes());
         self.end.at += text.len() as u64;
         self.end.column = match text.rfind('\n') {
             Some(last) => text.len() - last - 1,
             None => self.end.column + text.len(),
+        };
+    }
+
+    /// A line of a character for each byte, which may be any.
+    fn push_line(&mut self, line: &str) {
+        let bytes: Vec<u8> = line.chars().map(|c| c as u8).collect();
+        self.sink.write(&bytes);
+        self.end = Mark {
+            at: self.end.at + bytes.len() as u64,
+            column: 0,
         };
     }
 }
@@ -104,6 +115,10 @@ impl Hash for Shown {
 pub(super) struct Trace<'a> {
     written: Written<'a>,
     program: Program<'a>,
+    lines: Option<&'a Lines>,
+    /// The line of the source last written. It stays that where the text
+    /// goes back, though it may be there no more.
+    said: Option<Line>,
     /// The registers forgotten before each instruction.
     forgotten: Vec<Mask>,
     /// Where something is.
@@ -153,7 +168,7 @@ impl<'a> Trace<'a> {
         given: &[Insn],
         meets: &[bool],
         program: Program<'a>,
-        sink: &'a mut dyn Sink,
+        (lines, sink): (Option<&'a Lines>, &'a mut dyn Sink),
     ) -> Trace<'a> {
         let mut forgotten = unread::forgotten(insns, meets);
         let landings = Landings::new(insns);
@@ -191,6 +206,8 @@ impl<'a> Trace<'a> {
                 end: Mark::default(),
             },
             program,
+            lines,
+            said: None,
             forgotten,
             meets,
             halves: Reads::default(),
@@ -285,6 +302,13 @@ impl<'a> Trace<'a> {
             Next::Ended => String::new(),
         };
         self.written.push(&line);
+        if let Some(lines) = self.lines
+            && let Some(line) = lines.of(at)
+            && !self.said.is_some_and(|said| lines.alike(said, line))
+        {
+            self.written.push_line(&lines.traced(line));
+            self.said = Some(line);
+        }
         let insn = crate::bpf_explain::line(self.program.insns, at).unwrap_or_default();
         self.written.push(&format!("{at}: {insn}"));
         self.jumps += u32::from(self.program.insns[at].jumps());

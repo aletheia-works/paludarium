@@ -7185,6 +7185,16 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `latest` のケース bpf-prog-btf-attributes、bpf-prog-btf-functions、bpf-prog-btf-random で Linux と比べます。
   関数の型が言う引数と戻り値は、[実装中のもの](./limitations)にだけ関わります。
 
+- `BPF_PROG_LOAD` は、プログラムのソースの行（`line_info`）も Linux master と同じく受け取ります。レコードは
+  16 から 252 バイトの 4 の倍数で（`EINVAL`）、先頭の 16 バイトより後ろは 0 です（`E2BIG`、"nonzero tailing
+  record in line_info"）。レコードの場所は順に大きくなってプログラムの中にあり、64 ビット定数の後半ではなく、
+  行の文とファイルの名前は BTF の文字列の中にあり、どの関数にも始まりの行が要ります（"missing bpf_line_info
+  for func#%u"）。ログには、別の行が始まる命令の前にソースの行を書きます（"; return sub(); @ file.c:12"）。
+  拒否の説明は、関数、ファイル、行、桁を示し、前後 2 行と、行の文の下の印を書きます。
+  `BPF_OBJ_GET_INFO_BY_FD` は、書き換えたあとの命令の場所でのレコードを返します。命令がなくなったレコードは、
+  次の命令にレコードがなければその命令のものになります。`latest` のケース bpf-prog-btf-lines、
+  bpf-prog-btf-sources、bpf-prog-btf-lines-random と、ケース bpf-prog-btf-information で Linux と比べます。
+
 - `bpf` は、Linux の `kernel/bpf/syscall.c`、`arraymap.c`、`hashtab.c`、`bpf_lru_list.c`、
   `lpm_trie.c`、`queue_stack_maps.c`、`bloom_filter.c` と同じくマップを持ちます。どのコマンドも、まず union のサイズ（1 ページより大きいか、Linux master の 168
   バイトより先に 0 でないバイトがあれば `E2BIG`）と、コマンド自身のフィールドより先

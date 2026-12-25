@@ -308,7 +308,7 @@ pub(super) fn check(data: Vec<u8>, report: &mut Report<'_>) -> Result<super::Typ
     types.together(report)?;
     Ok(super::Types {
         at: types.at,
-        strings: words.start,
+        strings: words,
         data,
     })
 }

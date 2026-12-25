@@ -51,13 +51,24 @@ pub(super) struct Facts<'a> {
 /// `prog->len` after the rewrites.
 #[cfg(test)]
 pub(super) fn len(f: &Facts<'_>) -> Checked<usize> {
-    after(f, &[]).map(|(len, _)| len)
+    after(f, &[], &[]).map(|after| after.len)
 }
 
-/// The program's length after the rewrites, and where in it each of the
-/// functions is that begin at `starts`, but for those no path came to,
-/// which are gone.
-pub(super) fn after(f: &Facts<'_>, starts: &[usize]) -> Checked<(usize, Vec<usize>)> {
+/// A program after the rewrites.
+#[derive(Default)]
+pub(super) struct Rewritten {
+    pub(super) len: usize,
+    /// Where each function is that a path came to.
+    pub(super) starts: Vec<usize>,
+    /// The lines that are left, by their index, and where each begins.
+    pub(super) lines: Vec<(usize, usize)>,
+}
+
+/// The program after the rewrites, whose functions began at `starts` and
+/// whose lines at `lines`, both in order. Of the lines that begin on
+/// instructions that go, the last one before an instruction that stays
+/// begins there, unless that has a line of its own.
+pub(super) fn after(f: &Facts<'_>, starts: &[usize], lines: &[usize]) -> Checked<Rewritten> {
     let n = f.insns.len();
     // Where each instruction is once those no path reached are gone.
     let mut seen_before = vec![0; n + 1];
@@ -91,13 +102,31 @@ pub(super) fn after(f: &Facts<'_>, starts: &[usize]) -> Checked<(usize, Vec<usiz
     if len > i16::MAX as usize {
         check_ranges(f, &kept, &patches)?;
     }
-    let place = |&start: &usize| {
+    // How many instructions the patches add before each one that is kept.
+    let mut added = vec![0; kept.len() + 1];
+    for &(at, cnt, _) in &patches {
+        added[at + 1] += cnt - 1;
+    }
+    for at in 0..kept.len() {
+        added[at + 1] += added[at];
+    }
+    let place = |start: usize| {
         let at = kept.partition_point(|&i| i < start);
-        let before = patches.iter().filter(|&&(patched, ..)| patched < at);
-        at + before.map(|&(_, cnt, _)| cnt - 1).sum::<usize>()
+        (at < kept.len()).then(|| at + added[at])
     };
-    let kept_starts = starts.iter().filter(|&&start| f.seen[start]);
-    Ok((len, kept_starts.map(place).collect()))
+    let starts = starts.iter().filter(|&&start| f.seen[start]);
+    let mut places: Vec<(usize, usize)> = Vec::new();
+    for (line, &start) in lines.iter().enumerate() {
+        let Some(at) = place(start) else { continue };
+        // A line that begins at the same place later is the one there.
+        places.pop_if(|&mut (_, before)| before == at);
+        places.push((line, at));
+    }
+    Ok(Rewritten {
+        len,
+        starts: starts.filter_map(|&start| place(start)).collect(),
+        lines: places,
+    })
 }
 
 /// `insn_is_cond_jump`.

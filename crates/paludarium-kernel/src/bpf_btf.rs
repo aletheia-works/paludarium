@@ -153,7 +153,7 @@ struct Types {
     data: Vec<u8>,
     /// Where in it each type begins, by its ID, and the strings.
     at: Vec<u32>,
-    strings: usize,
+    strings: std::ops::Range<usize>,
 }
 
 /// `BTF_FUNC_GLOBAL`, a function's linkage.
@@ -265,9 +265,18 @@ impl Btf {
         let Types { data, at, strings } = &self.types;
         let t = type_at(data, at, id).filter(|t| t.kind == Kind::Func)?;
         Some(Function {
-            name: until_nul(&data[strings + t.name as usize..]),
+            name: until_nul(&data[strings.start + t.name as usize..]),
             global: t.count() == GLOBAL,
         })
+    }
+
+    /// The string at `at` in the BTF's, or none where they end before.
+    pub(crate) fn string(&self, at: u32) -> Option<&[u8]> {
+        let strings = &self.types.data[self.types.strings.clone()];
+        strings
+            .get(at as usize..)
+            .filter(|s| !s.is_empty())
+            .map(until_nul)
     }
 }
 

@@ -235,12 +235,12 @@ fn gpl_compatible(license: &[u8]) -> bool {
 /// may not do, then the program and its license as they are read, then what
 /// the emulator has no programs for. What the verifier says goes to `log`,
 /// which the caller has found to make sense before anything here is looked
-/// at, as in master. `func_info_rec_size` is at `record_size_at` in the
-/// loader's own attributes.
+/// at, as in master. `func_info_rec_size` and `line_info_rec_size` are at
+/// `record_sizes_at` in the loader's own attributes.
 pub(crate) fn load(
     c: &mut Context<'_>,
     attr: &[u8],
-    record_size_at: Option<u64>,
+    record_sizes_at: [Option<u64>; 2],
     log: &Log,
 ) -> Result<u64, Errno> {
     let kind = half(attr, 0);
@@ -267,7 +267,7 @@ pub(crate) fn load(
         explain: log.wants_explanations(),
     };
     let mut btf = None;
-    let (verified, maps) = verify(c, attr, record_size_at, log, &insns, options, &mut btf)?;
+    let (verified, maps) = verify(c, attr, record_sizes_at, log, &insns, options, &mut btf)?;
     // bpf_check_tail_call: a program array it names takes it as its owner,
     // or one like its owner (`EINVAL`).
     let attach = half(attr, 68);
@@ -280,6 +280,7 @@ pub(crate) fn load(
         records: places
             .filter_map(|(&at, f)| Some([at as u32, f.declared.as_ref()?.type_id]))
             .collect(),
+        lines: verified.lines,
     });
     let program = c.processes.bpf_progs.publish(|id| Program {
         id,
@@ -427,7 +428,7 @@ impl bpf_verifier::Maps for ProgramMaps<'_, '_> {
 fn verify(
     c: &Context<'_>,
     attr: &[u8],
-    record_size_at: Option<u64>,
+    record_sizes_at: [Option<u64>; 2],
     log: &Log,
     insns: &[Insn],
     options: Options,
@@ -451,6 +452,7 @@ fn verify(
             functions: Vec::new(),
             report: None,
             wired: None,
+            source: Box::default(),
         })
     } else {
         let sink = log.wants_trace().then_some(&mut writer as &mut dyn Sink);
@@ -458,7 +460,7 @@ fn verify(
             insns,
             options,
             &mut maps,
-            || late(c, attr, record_size_at, btf),
+            || late(c, attr, record_sizes_at, insns, btf),
             sink,
         )
     };
@@ -466,7 +468,10 @@ fn verify(
         // Master's explanation, which begins and ends with an empty line
         // (the lines are joined with the newline it ends in).
         let text = |report: &bpf_verifier::Report| {
-            let text = report.text(rejection.wired.as_deref().unwrap_or(insns));
+            let text = report.text(
+                rejection.wired.as_deref().unwrap_or(insns),
+                &rejection.source,
+            );
             text.strip_suffix('\n').unwrap_or(&text).to_owned()
         };
         let report = rejection
@@ -550,17 +555,18 @@ fn verify(
 /// What `bpf_check` looks at after `process_fd_array` and before the
 /// instructions: the signature (master's place), which there are no keys
 /// for here, and the BTF with what is said with it.
-fn late(
-    c: &Context<'_>,
-    attr: &[u8],
-    record_size_at: Option<u64>,
+fn late<'a>(
+    c: &'a Context<'_>,
+    attr: &'a [u8],
+    record_sizes_at: [Option<u64>; 2],
+    insns: &'a [Insn],
     btf: &mut Option<Arc<crate::bpf_btf::Btf>>,
-) -> Result<bpf_verifier::Late, (Errno, String)> {
+) -> Result<bpf_verifier::Late<'a>, (Errno, String)> {
     if word(attr, 152) != 0 {
         let line = "paludarium: signed programs are not verified yet";
         return Err((Errno::EINVAL, line.to_owned()));
     }
-    functions::read(c, attr, record_size_at, btf)
+    functions::read(c, attr, record_sizes_at, insns, btf)
 }
 
 /// A program's tag: the first 8 bytes of its [`digest`].
@@ -984,6 +990,7 @@ mod field {
     pub(super) const FUNC_INFO: Field = 136..144;
     pub(super) const FUNC_INFO_COUNT: Field = 144..148;
     pub(super) const LINE_INFO_COUNT: Field = 148..152;
+    pub(super) const LINE_INFO: Field = 152..160;
     pub(super) const JITED_LINE_COUNT: Field = 168..172;
     pub(super) const LINE_INFO_SIZE: Field = 172..176;
     pub(super) const JITED_LINE_SIZE: Field = 176..180;
@@ -1054,13 +1061,15 @@ pub(crate) fn info(
     if dumps && asked.number(&field::TAG_COUNT) != 0 {
         crate::bpf::copy_partly(c, asked.address(&field::TAGS), &program.tag)?;
     }
-    let records = program.typed.as_ref().filter(|_| dumps);
-    let records = records.map_or(Vec::new(), functions::Typed::bytes);
-    crate::bpf::copy_partly(
-        c,
-        asked.address(&field::FUNC_INFO),
-        first_records(&records, 8, asked.number(&field::FUNC_INFO_COUNT)),
-    )?;
+    let typed = program.typed.as_ref().filter(|_| dumps);
+    let [funcs, lines] = typed.map_or([Vec::new(), Vec::new()], functions::Typed::bytes);
+    for (records, size, count, place) in [
+        (&funcs, 8, field::FUNC_INFO_COUNT, field::FUNC_INFO),
+        (&lines, 16, field::LINE_INFO_COUNT, field::LINE_INFO),
+    ] {
+        let records = first_records(records, size, asked.number(&count));
+        crate::bpf::copy_partly(c, asked.address(&place), records)?;
+    }
 
     let flags = asked.number(&field::GPL) & !1 | u32::from(program.gpl);
     let arrays = [
@@ -1089,7 +1098,10 @@ pub(crate) fn info(
     for (count, size, linux) in field::RECORDS {
         told.numbers([(count, 0), (size, linux)]);
     }
-    told.numbers([(field::FUNC_INFO_COUNT, (records.len() / 8) as u32)]);
+    told.numbers([
+        (field::FUNC_INFO_COUNT, (funcs.len() / 8) as u32),
+        (field::LINE_INFO_COUNT, (lines.len() / 16) as u32),
+    ]);
     if let Some(typed) = &program.typed {
         told.numbers([(field::BTF_ID, typed.btf.id())]);
     }

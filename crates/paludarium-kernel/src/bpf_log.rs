@@ -92,7 +92,7 @@ impl Log {
         outcome: Result<T, Errno>,
     ) -> Result<T, Errno> {
         let mut writer = self.writer(c);
-        writer.write(text);
+        writer.write_bytes(text.as_bytes());
         writer.leave(outcome)
     }
 
@@ -129,8 +129,8 @@ pub(crate) struct Writer<'a> {
 }
 
 impl Sink for Writer<'_> {
-    fn write(&mut self, text: &str) {
-        self.write_bytes(text.as_bytes());
+    fn write(&mut self, text: &[u8]) {
+        self.write_bytes(text);
     }
 
     fn back_to(&mut self, at: u64) {

@@ -8583,6 +8583,23 @@ kernel.
   What a function's type says it takes and gives matters only to
   [what is being added](./limitations).
 
+- `BPF_PROG_LOAD` takes the lines of a program's source too (`line_info`),
+  as Linux master does. A record has 16 to 252 bytes, a multiple of 4
+  (`EINVAL`), and what is past the first 16 is 0 (`E2BIG`, "nonzero tailing
+  record in line_info"). The records' places go up from one to the next and
+  stay in the program, none is the second half of a 64-bit constant, the
+  texts and the names of files are in the BTF's strings, and each function
+  has one at its start ("missing bpf_line_info for func#%u"). The log then
+  has the source's line before the instruction where another line begins
+  ("; return sub(); @ file.c:12"), and the explanation of a refusal names
+  the function, the file, the line and the column and has the two lines
+  before and after it, with the mark below the line's text.
+  `BPF_OBJ_GET_INFO_BY_FD` gives the records, at the places their
+  instructions have once the program is rewritten; one whose instruction is
+  gone is the next instruction's, if that has none. The `latest` cases
+  bpf-prog-btf-lines, bpf-prog-btf-sources and bpf-prog-btf-lines-random
+  and the case bpf-prog-btf-information compare these with Linux.
+
 - `bpf` has maps, as Linux's `kernel/bpf/syscall.c`, `arraymap.c`,
   `hashtab.c`, `bpf_lru_list.c`, `lpm_trie.c`, `queue_stack_maps.c` and
   `bloom_filter.c` have them. Every command first takes the size of its union

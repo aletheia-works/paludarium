@@ -64,9 +64,11 @@
 //!   refuses others), so the verifier allows what Linux allows them:
 //!   pointer leaks, uninitialized stack reads and no Spectre sanitizing.
 pub(crate) use crate::bpf_explain::Report;
+use crate::bpf_lines::{Line, Lines, Source};
 use history::{About, Event, Forgotten, History, NoSize, Past, Path, TAKEN_TYPES, Touched};
 use paludarium_types::Errno;
 use std::rc::Rc;
+use std::sync::Arc;
 
 mod constant;
 mod history;
@@ -739,6 +741,8 @@ pub(crate) struct Verified {
     pub(crate) len: usize,
     /// Where each of `functions` is after them.
     pub(crate) starts: Vec<usize>,
+    /// The lines that are left, where they are after them.
+    pub(crate) lines: Vec<Line>,
 }
 
 /// Why a program is refused: the error and the line the log gets.
@@ -759,6 +763,8 @@ pub(crate) struct Rejection {
     /// conditional jumps as plain ones first ([`constant`]); the
     /// explanation lists these instructions.
     pub(crate) wired: Option<Vec<Insn>>,
+    /// Where its instructions come from, as far as that was known by then.
+    pub(crate) source: Box<Source>,
 }
 
 /// A function's share of the walk (`bpf_subprog_info`), which master's
@@ -790,13 +796,16 @@ pub(crate) struct Declared {
 
 /// What a load has besides the instructions.
 #[derive(Default)]
-pub(crate) struct Late {
+pub(crate) struct Late<'a> {
     /// The functions in the order of their places, if the loader says.
     pub(crate) declared: Option<Vec<Declared>>,
-    /// Why the program is refused once its functions are found to be well
-    /// formed.
-    pub(crate) refusal: Option<(Errno, String)>,
+    /// Reads the lines of the source, if the loader gives any, once it is
+    /// known where the functions start.
+    pub(crate) lines: Option<Box<ReadLines<'a>>>,
 }
+
+/// [`Late::lines`]: gets where each function starts.
+pub(crate) type ReadLines<'a> = dyn FnOnce(&[usize]) -> Result<Lines, (Errno, String)> + 'a;
 
 /// Why a check refused: the error, the line the log gets, and what master
 /// writes after it, for the refusals it is written for here.
@@ -875,11 +884,11 @@ pub(crate) fn check(
 /// [`check`] with `process_fd_array` first, then `late`: the checks
 /// `bpf_check` makes between it and the instructions. `sink` gets the
 /// walk's trace ([`trace`]) of a program refused in it.
-pub(crate) fn check_after(
+pub(crate) fn check_after<'a>(
     insns: &[Insn],
     options: Options,
     maps: &mut dyn Maps,
-    late: impl FnOnce() -> Result<Late, (Errno, String)>,
+    late: impl FnOnce() -> Result<Late<'a>, (Errno, String)>,
     sink: Option<&mut dyn Sink>,
 ) -> Result<Verified, Rejection> {
     debug_assert!(!insns.is_empty() && !ends_in_half(insns));
@@ -904,6 +913,7 @@ pub(crate) fn check_after(
             functions: Vec::new(),
             report,
             wired: None,
+            source: Box::default(),
         });
     }
     let mut wired = None;
@@ -926,10 +936,11 @@ pub(crate) fn check_after(
             // The functions no path came to go first.
             removed = true;
             let facts = walk.facts(wired.as_deref().unwrap_or(insns), options);
-            rewrite::after(&facts, &walk.starts)
+            let lines: Vec<usize> = walk.records().iter().map(|line| line.at as usize).collect();
+            rewrite::after(&facts, &walk.starts, &lines)
         });
     match result {
-        Ok((len, starts)) => Ok(Verified {
+        Ok(after) => Ok(Verified {
             processed: walk.taken.processed,
             #[cfg(test)]
             walked: walk.walked,
@@ -939,8 +950,16 @@ pub(crate) fn check_after(
             functions: walk.kept_functions(),
             maps: walk.maps.iter().map(|m| m.id).collect(),
             loads: std::mem::take(&mut walk.loads),
-            len,
-            starts,
+            len: after.len,
+            starts: after.starts,
+            lines: after
+                .lines
+                .into_iter()
+                .map(|(line, at)| Line {
+                    at: at as u32,
+                    ..walk.records()[line]
+                })
+                .collect(),
         }),
         Err(Refused {
             errno,
@@ -959,6 +978,11 @@ pub(crate) fn check_after(
             },
             report,
             wired,
+            source: Box::new(Source {
+                starts: walk.starts,
+                declared: walk.declared,
+                lines: walk.lines,
+            }),
         }),
     }
 }
@@ -970,7 +994,7 @@ fn structure(
     insns: &[Insn],
     options: Options,
     maps: &mut dyn Maps,
-    late: Late,
+    late: Late<'_>,
     walk: &mut Walk,
     wired: &mut Option<Vec<Insn>>,
 ) -> Checked<()> {
@@ -995,12 +1019,14 @@ fn structure(
             return gap("kfuncs");
         }
     }
-    // Before the shape of the functions, as in master (c26e97721b17).
+    // Before the lines and the shape of the functions, as in master
+    // (c26e97721b17).
     abnormal_return(insns, &walk.starts, !walk.declared.is_empty())?;
-    subprogs(insns, &walk.starts)?;
-    if let Some((errno, line)) = late.refusal {
-        return refuse(errno, line);
+    if let Some(read) = late.lines {
+        let lines = read(&walk.starts).or_else(|(errno, line)| refuse(errno, line))?;
+        walk.lines = Some(Arc::new(lines));
     }
+    subprogs(insns, &walk.starts)?;
     if walk.declared.iter().skip(1).any(|f| f.global) {
         return gap("global functions");
     }
@@ -2477,6 +2503,8 @@ struct Walk {
     starts: Vec<usize>,
     /// What the loader says of each, or nothing.
     declared: Vec<Declared>,
+    /// The lines the loader says, in the order of their places.
+    lines: Option<Arc<Lines>>,
     /// The deepest stack byte each function's frames accessed
     /// (`stack_depth`).
     depth: Vec<u32>,
@@ -2518,6 +2546,10 @@ struct Walk {
 }
 
 impl Walk {
+    fn records(&self) -> &[Line] {
+        self.lines.as_deref().map_or(&[], |lines| &lines.records)
+    }
+
     /// What master forgets of a number a slot holds, where paths may meet
     /// (found by the half-slot trials of 2026-12-24, run on 7.4): all of it
     /// where no way on reads its low 4 bytes, unless it is known to be 0 and
@@ -2738,9 +2770,16 @@ impl Walk {
         // What each lookup's instruction names, which the walk does not
         // change.
         let (loads, maps) = (self.loads.clone(), self.maps.clone());
+        let lines = self.lines.clone();
         let map_sizes = |at: Option<usize>| map_sizes(&loads, &maps, at);
         let program = unread_slots::Program::new(insns, &starts, &meets, &map_sizes);
-        let mut trace = Some(Trace::new(insns, given, &meets, program, sink));
+        let mut trace = Some(Trace::new(
+            insns,
+            given,
+            &meets,
+            program,
+            (lines.as_deref(), sink),
+        ));
         let quiet = Options {
             explain: false,
             ..options

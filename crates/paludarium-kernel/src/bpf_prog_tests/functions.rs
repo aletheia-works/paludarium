@@ -10,6 +10,7 @@ const INFO_BY_FD: u64 = 15;
 /// The BTF, and the records of functions.
 const TYPES: u64 = DATA + 0x30000;
 const RECORDS: u64 = DATA + 0x31000;
+const LINES: u64 = DATA + 0x32000;
 /// The ends of the memory, past which nothing can be read.
 const END: u64 = DATA + SIZE;
 
@@ -17,9 +18,18 @@ const MAIN: u32 = 3;
 const SUB: u32 = 4;
 const GLOBAL_SUB: u32 = 5;
 
+const STRINGS: &[u8] =
+    b"\0int\0main_prog\0sub\0/src/file.c\0b.c\0main() {\0  \treturn\t1;\0\xe9 ?\0";
+/// Where in them the names of two files and the texts are.
+const FILE: u32 = 19;
+const OTHER_FILE: u32 = 31;
+const FIRST: u32 = 35;
+const SECOND: u32 = 44;
+const THIRD: u32 = 57;
+
 /// `int main_prog(void)`, a static `int sub(void)` and a global one.
 fn btf() -> Vec<u8> {
-    let strings = b"\0int\0main_prog\0sub\0";
+    let strings = STRINGS;
     let types = [
         &[1, 1 << 24, 4, 0x0100_0020][..],
         &[0, 13 << 24, 1],
@@ -55,6 +65,10 @@ struct Load {
     records: Vec<u32>,
     relocations: u32,
     level: u32,
+    /// The lines, the size of a record and how many there are.
+    lines: Vec<[u32; 4]>,
+    line_size: u32,
+    line_count: Option<u32>,
 }
 
 struct Loader {
@@ -86,6 +100,9 @@ impl Loader {
             records: vec![0, MAIN, 3, SUB],
             relocations: 0,
             level: 1,
+            lines: vec![],
+            line_size: 16,
+            line_count: None,
         }
     }
 
@@ -102,7 +119,19 @@ impl Loader {
         put(76, load.size);
         put(80, load.at as u32);
         put(88, load.count);
+        put(92, load.line_size);
+        put(96, LINES as u32);
+        put(104, load.line_count.unwrap_or(load.lines.len() as u32));
         put(116, load.relocations);
+        e.put(
+            LINES,
+            &load
+                .lines
+                .concat()
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
         let records: Vec<u8> = load.records.iter().flat_map(|w| w.to_le_bytes()).collect();
         if load.at >= RECORDS && load.at + records.len() as u64 <= END {
             e.put(load.at, &records);
@@ -113,7 +142,8 @@ impl Loader {
         let r = e.call(BPF, [PROG_LOAD, ATTR, 168, 0, 0, 0]);
         let log = e.get(LOG, 4096);
         let end = log.iter().position(|&b| b == 0).unwrap();
-        let log = String::from_utf8(log[..end].to_vec()).unwrap();
+        // A character for each byte.
+        let log: String = log[..end].iter().map(|&b| char::from(b)).collect();
         let end = log.find("processed ").unwrap_or(log.len());
         (r, log[..end].to_owned())
     }
@@ -365,4 +395,205 @@ fn what_linux_decides_by_a_function_s_type_is_not_verified_yet() {
     let mut load = l.good();
     load.records[1] = GLOBAL_SUB;
     assert!(l.load(&load).0 >= 0);
+}
+
+/// A line at the start of each function of [`two`], and one more.
+fn lines() -> Vec<[u32; 4]> {
+    vec![
+        [0, FILE, FIRST, 1 << 10 | 1],
+        [1, FILE, SECOND, 2 << 10 | 5],
+        [3, OTHER_FILE, SECOND, 7 << 10],
+    ]
+}
+
+#[test]
+fn a_line_is_checked_in_master_s_order() {
+    let mut l = Loader::new();
+    let mut refused = |change: &dyn Fn(&mut Load), errno, line: &str| {
+        l.refused(
+            |p| {
+                p.lines = lines();
+                change(p);
+            },
+            errno,
+            line,
+        );
+    };
+    for size in [0, 4, 15, 17, 256] {
+        refused(&|p| p.line_size = size, 22, "");
+    }
+    refused(&|p| p.line_count = Some(1 << 27), 22, "");
+    let tail = "nonzero tailing record in line_info";
+    refused(&|p| p.line_size = 20, 7, tail);
+    let place = |n, at, before| {
+        format!("Invalid line_info[{n}].insn_off:{at} (prev_offset:{before} prog->len:5)\n")
+    };
+    refused(&|p| p.lines[1][0] = 0, 22, &place(1, 0, 0));
+    refused(&|p| p.lines[0][0] = 5, 22, &place(0, 5, 0));
+    refused(&|p| p.lines[2][0] = 1, 22, &place(2, 1, 1));
+    // The place comes before the strings, and these before the function.
+    let strings = |n| format!("Invalid line_info[{n}].line_off or .file_name_off\n");
+    let end = STRINGS.len() as u32;
+    refused(
+        &|p| (p.lines[1][0], p.lines[1][1]) = (0, end),
+        22,
+        &place(1, 0, 0),
+    );
+    refused(&|p| p.lines[0][1] = end, 22, &strings(0));
+    refused(
+        &|p| (p.lines[2][0], p.lines[2][2]) = (4, u32::MAX),
+        22,
+        &strings(2),
+    );
+    let half = "Invalid insn code at line_info[1].insn_off\n";
+    refused(&|p| p.insns[1][0] = 0, 22, half);
+    refused(
+        &|p| (p.lines[0][0], p.lines[1][0]) = (1, 2),
+        22,
+        "missing bpf_line_info for func#0\n",
+    );
+    refused(
+        &|p| p.lines[2][0] = 4,
+        22,
+        "missing bpf_line_info for func#1\n",
+    );
+    let more = "missing bpf_line_info for 1 funcs starting from func#1\n";
+    refused(&|p| p.lines.truncate(2), 22, more);
+    // The functions come first.
+    let first = "nonzero insn_off 1 for the first func info record";
+    refused(&|p| (p.records[0], p.lines[0][0]) = (1, 9), 22, first);
+    // The end of the last string is a string.
+    let mut load = l.good();
+    load.lines = lines();
+    load.lines[1][2] = end - 1;
+    assert!(l.load(&load).0 >= 0);
+}
+
+#[test]
+fn the_log_has_the_lines_of_the_source() {
+    let mut l = Loader::new();
+    let mut load = l.good();
+    load.insns = vec![pseudo(1), exit(), mov(6, 1), mov_reg(0, 5), exit()];
+    load.records[2] = 2;
+    load.lines = vec![
+        [0, FILE, FIRST, 1 << 10 | 1],
+        [2, FILE, THIRD, 8 << 10 | 1],
+        [3, FILE, SECOND, 9 << 10 | 4],
+    ];
+    let (r, log) = l.load(&load);
+    assert_eq!(r, -13);
+    let (trace, explained) = log.split_once("\nVerification failed").unwrap();
+    assert_eq!(
+        trace,
+        "0: R10=fp0\n; main() { @ file.c:1\n0: (85) call pc+1\ncaller:\n R10=fp0\ncallee:\n \
+         frame1: R10=fp0\n2: frame1: R10=fp0\n; \u{e9} ? @ file.c:8\n2: (b7) r6 = 1\
+         \u{20}                       ; frame1: R6=1\n; return\t1; @ file.c:9\n\
+         3: (bf) r0 = r5\nR5 !read_ok\n"
+    );
+    let place = "\nAt:\n  sub @ file.c:9:4\n  Source context:\n       7 | ...\n\
+        \u{20}      8 | \u{e9} ?\n  >>>  9 |         return  1;\n\
+        \u{20}        |         ^-- error: R5 is not readable\n\
+        \u{20}     10 | ...\n      11 | ...\n  Instruction context:\n";
+    assert!(explained.contains(place), "{explained}");
+    // No name of a file: the number of the instruction, as with no lines.
+    load.lines[2][1] = 0;
+    let bare = "\nAt:\n  insn 3\n       | ^-- error: R5 is not readable\n  Instruction";
+    let (_, log) = l.load(&load);
+    assert!(log.contains(bare), "{log}");
+    assert!(log.contains("\n; return\t1; @ :9\n"), "{log}");
+}
+
+#[test]
+fn a_line_stays_said_though_the_text_goes_back() {
+    let mut l = Loader::new();
+    // The way that ends first is the one of the instruction after the jump.
+    let mut trace = |lines: &[u32]| {
+        let mut load = l.good();
+        load.count = 0;
+        load.insns = vec![call(7), jeq(0, 0, 1), mov(6, 1), mov_reg(0, 6), exit()];
+        let numbered = std::iter::zip(lines, 1..);
+        load.lines = numbered
+            .map(|(&at, n)| [at, FILE, FIRST, n << 10])
+            .collect();
+        let (r, log) = l.load(&load);
+        assert_eq!(r, -13, "{log}");
+        log.split_once("\nR6 !read_ok").unwrap().0.to_owned()
+    };
+    let begin = "0: R1=ctx() R10=fp0\n; main() { @ file.c:1\n\
+        0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+        1: (15) if r0 == 0x0 goto pc+1 3: R10=fp0\n";
+    let end = "3: (bf) r0 = r6";
+    assert_eq!(trace(&[0]), format!("{begin}{end}"));
+    assert_eq!(trace(&[0, 3]), format!("{begin}{end}"));
+    assert_eq!(
+        trace(&[0, 4]),
+        format!("{begin}; main() {{ @ file.c:1\n{end}")
+    );
+}
+
+#[test]
+fn a_line_is_where_its_instruction_is_after_the_rewrites() {
+    let mut l = Loader::new();
+    let mut after = |insns: Vec<Insn>, lines: &[u32]| {
+        let mut load = l.good();
+        load.count = 0;
+        load.insns = insns;
+        let numbered = std::iter::zip(lines, 1..);
+        load.lines = numbered
+            .map(|(&at, n)| [at, FILE, FIRST, n << 10])
+            .collect();
+        let (fd, log) = l.load(&load);
+        assert!(fd >= 0, "{log}");
+        let e = &mut l.e;
+        let mut info = [0; 232];
+        info[172..176].copy_from_slice(&16u32.to_le_bytes());
+        info[152..160].copy_from_slice(&(OUT + 256).to_le_bytes());
+        info[148..152].copy_from_slice(&u32::MAX.to_le_bytes());
+        e.put(OUT, &info);
+        let mut attr = [0; 16];
+        attr[..4].copy_from_slice(&(fd as u32).to_le_bytes());
+        attr[4..8].copy_from_slice(&232u32.to_le_bytes());
+        attr[8..].copy_from_slice(&OUT.to_le_bytes());
+        e.put(ATTR, &attr);
+        assert_eq!(e.call(BPF, [INFO_BY_FD, ATTR, 16, 0, 0, 0]), 0);
+        let count = e.word(OUT + 148);
+        (0..u64::from(count))
+            .map(|n| [0, 12].map(|at| e.word(OUT + 256 + 16 * n + at)))
+            .map(|[at, place]| (at, place >> 10))
+            .collect::<Vec<_>>()
+    };
+    let jump = |by| i(0x05, 0, 0, by, 0);
+    // The last of those gone goes on to the next, if that has none.
+    let jumps = vec![jump(0), mov(0, 0), jump(0), exit()];
+    assert_eq!(after(jumps.clone(), &[0, 1, 2, 3]), [(0, 2), (1, 4)]);
+    assert_eq!(after(jumps, &[0, 2]), [(0, 1), (1, 2)]);
+    let taken = vec![
+        mov(6, 0),
+        jeq(6, 0, 2),
+        mov(0, 1),
+        exit(),
+        mov(0, 0),
+        exit(),
+    ];
+    assert_eq!(after(taken.clone(), &[0, 1, 2]), [(0, 1), (1, 3)]);
+    assert_eq!(
+        after(taken.clone(), &[0, 1, 2, 5]),
+        [(0, 1), (1, 3), (2, 4)]
+    );
+    // Nothing is left for the last one to go on to.
+    let mut never = taken;
+    never[0] = mov(6, 1);
+    assert_eq!(after(never, &[0, 5]), [(0, 1)]);
+    // An instruction written out as more: its line is at the first.
+    let divides = vec![
+        mov(0, 7),
+        mov(2, 3),
+        i(0x3f, 0, 2, 0, 0),
+        i(0x9f, 0, 2, 0, 0),
+        exit(),
+    ];
+    assert_eq!(
+        after(divides, &[0, 1, 2, 3, 4]),
+        [(0, 1), (1, 2), (2, 3), (6, 4), (8, 5)]
+    );
 }

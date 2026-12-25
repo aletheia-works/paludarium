@@ -44,6 +44,7 @@ mod bpf_fs;
 mod bpf_ids;
 mod bpf_info;
 mod bpf_interp;
+mod bpf_lines;
 mod bpf_log;
 mod bpf_prog;
 #[cfg(test)]

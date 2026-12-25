@@ -1,7 +1,8 @@
-/* A program's BTF: prog_btf_fd and func_info of BPF_PROG_LOAD, compared with
-   Linux (Documentation/bpf/btf.rst). For each program the error, the log at
+/* A program's BTF: prog_btf_fd, func_info and line_info of BPF_PROG_LOAD,
+   compared with Linux (Documentation/bpf/btf.rst). For each program the error, the log at
    level 1 or 5 without its times and its count of states, and for one that
-   was taken what BPF_OBJ_GET_INFO_BY_FD gives back of its functions.
+   was taken what BPF_OBJ_GET_INFO_BY_FD gives back of its functions and
+   lines.
    bpf-prog-btf-attributes: what is said in the attributes, and in which
    order it is looked at.
    bpf-prog-btf-functions: where functions may be and of which types, and
@@ -10,6 +11,10 @@
    functions, most of them right.
    bpf-prog-btf-tails: structures longer than the kernel's that end where
    nothing is.
+   bpf-prog-btf-lines: which lines a program may have, and where they are
+   once it is rewritten.
+   bpf-prog-btf-sources: the lines in the log of a refused program.
+   bpf-prog-btf-lines-random: programs and lines drawn at random.
    bpf-prog-btf-information: what is told of a program and to whom, and how
    long its BTF is there. */
 #define _GNU_SOURCE
@@ -48,6 +53,7 @@ struct insn { uint8_t code, regs; int16_t off; int32_t imm; };
 #define EXIT() I(0x95, 0, 0, 0, 0)
 #define FN(off) I(0x85, 0, 1, 0, off)
 #define CALL(id) I(0x85, 0, 0, 0, id)
+#define ADD(dst, imm) I(0x07, dst, 0, 0, imm)
 #define JA(off) I(0x05, 0, 0, off, 0)
 #define JEQ(dst, imm, off) I(0x15, dst, 0, off, imm)
 #define LDX_W(dst, src, off) I(0x61, dst, src, off, 0)
@@ -56,8 +62,27 @@ struct insn { uint8_t code, regs; int16_t off; int32_t imm; };
 #define PACKET(at) I(0x30, 0, 0, 0, at)
 
 /* The BTF: types that a function may be of and others. */
-static char strings[8192] = "\0int\0main_prog\0sub\0other\0s\0a\0one\0";
-static unsigned strings_len = 36;
+#define FILE_C "/src/dir/file.c"
+#define FIRST "int main(void) {"
+#define SECOND "    return sub();"
+#define TABBED "\treturn 0;"
+#define MIXED "  \t  \tx = 1;"
+#define CONTROL "x\ty\001z"
+#define NEWLINE "a\nb"
+#define TRAILING "x;  \t "
+#define SPACES "   "
+#define BYTES "\303\251 = \377;"
+#define DIGITS "0123456789"
+#define FIFTY DIGITS DIGITS DIGITS DIGITS DIGITS
+#define LONG FIFTY "a" FIFTY "b" FIFTY "c"
+#define LONG_WORDS "    if (one && two && three && four && five && six && seven && eight && nine && ten && eleven && twelve) {"
+#define EIGHTY_FOUR "abcdefghijklmnopqrstuvwxyz abcd" FIFTY "123"
+#define TEN "          "
+#define FAR TEN TEN TEN TEN TEN TEN TEN TEN TEN TEN
+#define LONG_FILE "dir/" FIFTY FIFTY ".c"
+static char strings[8192] = "\0int\0main_prog\0sub\0other\0s\0a\0one\0" FILE_C "\0b.c\0dir/\0" FIRST "\0" SECOND "\0" TABBED "\0}\0" MIXED "\0" CONTROL
+                             "\0" NEWLINE "\0" TRAILING "\0" SPACES "\0" BYTES "\0" LONG "\0" LONG_WORDS "\0" LONG_FILE "\0" EIGHTY_FOUR "\0" FAR "x\0" FILE_C "\0last";
+static unsigned strings_len;
 static uint32_t str(const char *s) {
     for (uint32_t at = 0; at < strings_len; at += (uint32_t)strlen(strings + at) + 1)
         if (!strcmp(strings + at, s)) return at;
@@ -74,6 +99,10 @@ static uint32_t INT, PROTO, MAIN, SUB, OTHER, NOTHING, S, PTR_S, GIVES_S, GIVES_
     GIVES_TYPEDEF, GIVES_ENUM, LONG_NAMED;
 static int make_btf(void) {
     static uint8_t made[16384];
+    /* The last string's end, and one more to know it by. */
+    strings_len = 1;
+    while (strcmp(strings + strings_len, "last")) strings_len += (uint32_t)strlen(strings + strings_len) + 1;
+    strings_len += 5;
     uint32_t sub = str("sub"), a = str("a"), one = str("one"), proto;
     INT = type(str("int"), INT_KIND, 0, 4), types[words++] = 0x01000020;
     PROTO = type(0, FUNC_PROTO, 0, INT);
@@ -117,10 +146,10 @@ static int make_btf(void) {
 
 /* The program that is being made. */
 static struct insn insns[64];
-static unsigned count, level, func_size, funcs, relocations;
-static uint32_t func[4096];
+static unsigned count, level, func_size, funcs, line_size, lines, relocations;
+static uint32_t func[4096], line[4096];
 static int btf, btf_fd, other_file;
-static uint64_t func_at;
+static uint64_t func_at, line_at;
 
 static void code(const struct insn *of, unsigned n) { memcpy(insns, of, n * sizeof *of), count = n; }
 #define CODE(...) code((const struct insn[]){__VA_ARGS__}, COUNT(((const struct insn[]){__VA_ARGS__})))
@@ -135,13 +164,27 @@ static void list_funcs(const uint32_t (*f)[2], unsigned n) {
 }
 #define FUNC(...) list_funcs((const uint32_t[][2]){__VA_ARGS__}, COUNT(((const uint32_t[][2]){__VA_ARGS__})))
 
+static void put_line(uint32_t at, const char *file, const char *text, uint32_t number, uint32_t column) {
+    uint32_t *l = line + lines * line_size / 4;
+    lines++;
+    l[0] = at, l[1] = str(file), l[2] = str(text), l[3] = number << 10 | column;
+}
+static void list_lines(const uint32_t *at, unsigned n) {
+    for (lines = 0; lines < n;) put_line(at[lines], FILE_C, lines % 2 ? SECOND : FIRST, lines + 1, 5);
+}
+#define LINES(...) list_lines((const uint32_t[]){__VA_ARGS__}, COUNT(((const uint32_t[]){__VA_ARGS__})))
+
 /* A main program that calls one function. */
 static void base(void) {
-    memset(func, 0, sizeof func);
-    level = 1 | 4, func_size = 8, funcs = relocations = 0;
-    btf_fd = btf, func_at = (uintptr_t)func;
+    memset(func, 0, sizeof func), memset(line, 0, sizeof line);
+    level = 1 | 4, func_size = 8, line_size = 16, funcs = lines = relocations = 0;
+    btf_fd = btf, func_at = (uintptr_t)func, line_at = (uintptr_t)line;
     CODE(FN(2), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
     put_func(0, MAIN), put_func(3, SUB);
+}
+/* With a line for each of its instructions but one. */
+static void with_lines(void) {
+    put_line(0, FILE_C, FIRST, 1, 1), put_line(1, FILE_C, SECOND, 2, 5), put_line(3, "b.c", TABBED, 7, 2), put_line(4, "b.c", "}", 8, 0);
 }
 
 /* The log, but for the lines, and the ends of lines, that say how long it
@@ -151,7 +194,7 @@ static void tell_log(void) {
         char *end = strchr(l, '\n'), *next = end ? end + 1 : l + strlen(l), *cut;
         if (end) *end = 0;
         if ((cut = strstr(l, "processed ")) || (cut = strstr(l, "verification time "))) *cut = 0, end = cut;
-        if (*l || !cut) say("  |%s%s", l, end ? "" : " (no end)");
+        if (*l || !cut) say("  |%s%s", l, cut ? " (goes on)" : end ? "" : " (no end)");
         l = next;
     }
 }
@@ -162,15 +205,20 @@ static long ask(int fd, uint8_t *info) {
     struct { uint32_t fd, len; uint64_t at; } a = {(uint32_t)fd, 232, (uintptr_t)info};
     return bpf(INFO, &a, sizeof a);
 }
-static uint32_t given[512];
+static uint32_t given[512], given_lines[512];
 static void tell_info(int fd) {
     uint8_t info[256] = {0};
-    memset(given, 0xee, sizeof given);
+    memset(given, 0xee, sizeof given), memset(given_lines, 0xee, sizeof given_lines);
     U32(132) = 8, U64(136) = (uintptr_t)given, U32(144) = COUNT(given) / 2;
+    U32(172) = 16, U64(152) = (uintptr_t)given_lines, U32(148) = COUNT(given_lines) / 4;
     long r = ask(fd, info);
-    uint32_t is_there = U32(128) != 0, told = U32(144), size = U32(132), lines = U32(148), line_size = U32(172);
-    say("  info %ld, btf %u, func_info %u of %u, line_info %u of %u", r, is_there, told, size, lines, line_size);
+    uint32_t is_there = U32(128) != 0, told = U32(144), size = U32(132), told_lines = U32(148), told_size = U32(172);
+    say("  info %ld, btf %u, func_info %u of %u, line_info %u of %u", r, is_there, told, size, told_lines, told_size);
     for (unsigned k = 0; k < told && k < COUNT(given) / 2; k++) say("  func %u %u", given[2 * k], given[2 * k + 1]);
+    for (unsigned k = 0; k < told_lines && k < COUNT(given_lines) / 4; k++) {
+        const uint32_t *l = given_lines + 4 * k;
+        say("  line %u %u %u %u", l[0], l[1], l[2], l[3]);
+    }
 }
 
 /* The union bpf_attr, whose func_info_rec_size the kernel may write. */
@@ -183,7 +231,9 @@ static int load(void) {
     if (level) *(uint64_t *)(attr + 8) = (uintptr_t)log_text;
     attr[18] = (uint32_t)btf_fd, attr[19] = func_size;
     *(uint64_t *)(attr + 20) = func_at;
-    attr[22] = funcs, attr[29] = relocations;
+    attr[22] = funcs, attr[23] = line_size;
+    *(uint64_t *)(attr + 24) = line_at;
+    attr[26] = lines, attr[29] = relocations;
     log_text[0] = 0;
     return (int)bpf(PROG_LOAD, attr, sizeof attr);
 }
@@ -191,6 +241,7 @@ static void row(const char *name) {
     int fd = load();
     say("== %s: %d", name, fd < 0 ? fd : 0);
     if (attr[19] != func_size) say("  the size of a record is %u now", attr[19]);
+    if (attr[23] != line_size) say("  the size of a line is %u now", attr[23]);
     tell_log();
     if (fd < 0) return;
     tell_info(fd);
@@ -433,32 +484,348 @@ static int case_tails(void) {
     return 0;
 }
 
+#define LINED(name, ...) do { base(); with_lines(); __VA_ARGS__; row(name); } while (0)
+#define ONE(...) CODE(__VA_ARGS__), FUNC({0, MAIN})
+static int case_lines(void) {
+    LINED("lines for all", (void)0);
+    LINED("lines without functions", funcs = 0);
+    LINED("no lines, with a size and a place of nothing", lines = 0, line_size = 3, line_at = 1);
+    LINED("no such file, lines alone", funcs = 0, btf_fd = 999);
+    LINED("a map, lines alone", funcs = 0, btf_fd = other_file);
+    LINED("lines alone, wrong", funcs = 0, line[8] = 2);
+    static const uint32_t sizes[] = {0, 1, 4, 8, 15, 16, 17, 18, 20, 24, 248, 252, 253, 256, 4096, 0x80000010, 0xfffffffc};
+    for (unsigned k = 0; k < COUNT(sizes); k++) {
+        unsigned size = sizes[k] >= 16 && sizes[k] <= 4096 ? sizes[k] & ~3u : 16;
+        LINED(NAME("lines of %u bytes", sizes[k]), lines = 0, line_size = size, with_lines(), line_size = sizes[k]);
+        if (size < 20) continue;
+        LINED(NAME("lines of %u bytes, something past the first", sizes[k]), lines = 0, line_size = size, memset(line, 0, sizeof line), with_lines(), line[size / 4 - 1] = 1, line_size = sizes[k]);
+        LINED(NAME("lines of %u bytes, something past the last", sizes[k]), lines = 0, line_size = size, memset(line, 0, sizeof line), with_lines(), line[3 * size / 4 + 4] = 1, line_size = sizes[k]);
+        LINED(NAME("lines of %u bytes, something past a wrong first", sizes[k]), lines = 0, line_size = size, memset(line, 0, sizeof line), with_lines(), line[0] = 1, line[4] = 1, line_size = sizes[k]);
+    }
+    static const uint32_t counts[] = {1, 2, 3, 5, 6, 100, 0x04000000, 0x07ffffff, 0x08000000, 0x10000000, 0x7fffffff, 0x80000000, 0xffffffff};
+    for (unsigned k = 0; k < COUNT(counts); k++) LINED(NAME("%u lines", counts[k]), lines = counts[k]);
+    LINED("too many lines, of 3 bytes", lines = 0xffffffff, line_size = 3);
+    LINED("too many lines, no such file", lines = 0xffffffff, btf_fd = 999);
+    LINED("too many lines, the functions wrong", lines = 0xffffffff, func[0] = 1);
+    LINED("too many lines, a bad instruction", lines = 0xffffffff, insns[1].code = 0xff);
+    LINED("lines at 1", line_at = 1);
+    LINED("lines nowhere", line_at = 0);
+    LINED("functions and lines at 1", func_at = line_at = 1);
+    LINED("lines of 20 bytes at 1", line_at = 1, line_size = 20);
+    char *edge = (char *)mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) + 4096;
+    munmap(edge, 4096);
+    LINED("the second where nothing is", memcpy(edge - 16, line, 16), line_at = (uintptr_t)edge - 16);
+    LINED("the first wrong, the second where nothing is", line[1] = 9999, memcpy(edge - 16, line, 16), line_at = (uintptr_t)edge - 16);
+    LINED("half of the last where nothing is", memcpy(edge - 56, line, 56), line_at = (uintptr_t)edge - 56);
+    uint32_t *fixed = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (uint32_t tail = 0; tail < 2; tail++) {
+        base();
+        line_size = 20, with_lines(), line[4] = tail;
+        int fd = load();
+        if (fd >= 0) close(fd);
+        attr[23] = 20, log_text[0] = 0;
+        mprotect(fixed, 4096, PROT_READ | PROT_WRITE);
+        memcpy(fixed, attr, sizeof attr);
+        mprotect(fixed, 4096, PROT_READ);
+        long r = bpf(PROG_LOAD, fixed, 120);
+        say("== attributes that cannot be written, the first line's tail %u: %ld", tail, r < 0 ? r : 0);
+        tell_log();
+        if (r >= 0) close((int)r);
+    }
+    static const uint32_t places[] = {0, 1, 2, 3, 4, 5, 0x7fffffff, 0x80000000, 0xffffffff};
+    for (unsigned k = 0; k < 4; k++)
+        for (unsigned a = 0; a < COUNT(places); a++) LINED(NAME("line %u at %u", k, places[a]), line[4 * k] = places[a]);
+    for (unsigned a = 0; a < COUNT(places); a++)
+        for (unsigned b = 0; b < COUNT(places); b++) LINED(NAME("lines at %u and %u", places[a], places[b]), lines = 2, line[0] = places[a], line[4] = places[b]);
+    const uint32_t offsets[] = {0, 1, strings_len - 2, strings_len - 1, strings_len, strings_len + 1, 0x7fffffff, 0x80000000, 0xffffffff};
+    for (unsigned a = 0; a < COUNT(offsets); a++) {
+        LINED(NAME("the file %u", a), line[1] = offsets[a], insns[3] = (struct insn)MOV_REG(0, 5));
+        LINED(NAME("the text %u", a), line[2] = offsets[a]);
+        LINED(NAME("the last's text %u", a), line[14] = offsets[a]);
+    }
+    LINED("the place wrong and the text", line[4] = 0, line[5] = 9999);
+    LINED("the text wrong, then a place", line[2] = 9999, line[4] = 0);
+    LINED("no line at the function, then a wrong text", line[8] = 4, line[12] = 5, line[10] = 9999);
+    LINED("no line at the function, its text wrong", lines = 3, line[8] = 4, line[10] = 9999);
+    LINED("the functions wrong and the lines", func[0] = 1, line[0] = 9);
+    LINED("too few functions and the lines wrong", funcs = 1, line[0] = 9);
+    LINED("the lines wrong and relocations", line[0] = 9, relocations = 1);
+    LINED("relocations", relocations = 1);
+    LINED("a line in a second half", ONE(LD64(0, 1, 2), EXIT()), LINES(0, 1, 2));
+    LINED("a line in a second half, its text wrong", ONE(LD64(0, 1, 2), EXIT()), LINES(0, 1, 2), line[5] = 9999);
+    LINED("a line in a second half alone", ONE(MOV(0, 0), LD64(0, 1, 2), EXIT()), LINES(0, 2, 3));
+    LINED("a line at a 0 that is no half", ONE(MOV(0, 0), I(0, 0, 0, 0, 0), EXIT()), LINES(0, 1, 2));
+    LINED("a line at a 0 of other fields", ONE(MOV(0, 0), I(0, 1, 0, 0, 5), EXIT()), LINES(0, 1, 2));
+    LINED("a bad instruction, no line on it", insns[2].code = 0xff);
+    LINED("a line on a bad instruction, its text wrong", insns[1].code = 0xff, line[5] = 9999);
+    LINED("three functions, one line", three(), FUNC({0, MAIN}, {4, SUB}, {6, OTHER}), LINES(0));
+    LINED("three functions, two lines", three(), FUNC({0, MAIN}, {4, SUB}, {6, OTHER}), LINES(0, 4));
+    LINED("three functions, the second without", three(), FUNC({0, MAIN}, {4, SUB}, {6, OTHER}), LINES(0, 6));
+    LINED("three functions, a line before the second", three(), FUNC({0, MAIN}, {4, SUB}, {6, OTHER}), LINES(0, 3, 5));
+    LINED("three functions, lines for all alone", three(), FUNC({0, MAIN}, {4, SUB}, {6, OTHER}), LINES(0, 4, 6));
+    /* Where the lines are once the instructions are others. */
+    LINED("fields of the context", ONE(LDX_W(0, 1, 0), LDX_W(2, 1, 4), LDX_W(3, 1, 16), MOV(0, 0), EXIT()), LINES(0, 1, 2, 3, 4));
+    LINED("fields of the context, lines in between", ONE(LDX_W(0, 1, 4), LDX_W(2, 1, 4), LDX_W(3, 1, 0), MOV(0, 0), EXIT()), LINES(0, 2, 4));
+    LINED("divisions", ONE(MOV(0, 7), MOV(2, 3), I(0x3f, 0, 2, 0, 0), I(0x9f, 0, 2, 0, 0), MOV(0, 0), EXIT()), LINES(0, 1, 2, 3, 4, 5));
+    LINED("signed divisions", ONE(MOV(0, 7), MOV(2, 3), I(0x3f, 0, 2, 1, 0), I(0x9f, 0, 2, 1, 0), I(0x3c, 0, 2, 1, 0), I(0x9c, 0, 2, 1, 0), I(0x37, 0, 0, 1, -1), I(0x97, 0, 0, 1, -1), EXIT()), LINES(0, 1, 2, 3, 4, 5, 6, 7, 8));
+    LINED("a division, a function after it", CODE(CALL(7), MOV(1, 9), I(0x3f, 1, 0, 0, 0), FN(2), MOV(0, 0), EXIT(), I(0x34, 1, 0, 0, 3), MOV(0, 0), EXIT()), FUNC({0, MAIN}, {6, SUB}), LINES(0, 1, 2, 3, 4, 6, 7, 8));
+    LINED("the packet", ONE(MOV_REG(6, 1), PACKET(0), I(0x50, 0, 0, 0, 1), I(0x40, 0, 6, 0, 0), MOV(0, 0), EXIT()), LINES(0, 1, 2, 3, 4), insns[3] = (struct insn)MOV(0, 0));
+    LINED("a helper written out", ONE(CALL(8), MOV(0, 0), CALL(5), MOV(0, 0), EXIT()), LINES(0, 1, 2, 3, 4));
+    static const uint32_t dead[][6] = {{0, 1, 2, 3, 4, 5}, {0, 1, 2}, {0, 1, 2, 5}, {0, 1, 2, 3}, {0, 3}, {0, 3, 4}, {0, 2}, {0, 1}, {0, 5}, {0, 4}};
+    static const unsigned dead_lines[] = {6, 3, 4, 4, 2, 3, 2, 2, 2, 2};
+    for (unsigned k = 0; k < COUNT(dead); k++)
+        for (int taken = 0; taken < 2; taken++) LINED(NAME("a way never taken, %u, %d", k, taken), ONE(MOV(6, taken), JEQ(6, 0, 2), MOV(0, 1), EXIT(), MOV(0, 0), EXIT()), list_lines(dead[k], dead_lines[k]));
+    LINED("dead instructions at the end of a function", CODE(FN(6), MOV(6, 1), JEQ(6, 0, 1), JA(1), MOV(0, 3), MOV(0, 0), EXIT(), MOV(0, 0), EXIT()), FUNC({0, MAIN}, {7, SUB}), LINES(0, 4, 7));
+    LINED("jumps to the next", ONE(JA(0), MOV(0, 0), JA(0), EXIT()), LINES(0, 1, 2, 3));
+    LINED("jumps to the next, a line on one", ONE(JA(0), MOV(0, 0), JA(0), EXIT()), LINES(0, 2));
+    LINED("three jumps to the next", ONE(MOV(0, 0), JA(0), JA(0), JA(0), EXIT()), LINES(0, 1, 2, 3, 4));
+    LINED("three jumps to the next, a line on two", ONE(MOV(0, 0), JA(0), JA(0), JA(0), EXIT()), LINES(0, 1, 2));
+    LINED("a function never come to", CODE(MOV(6, 0), JEQ(6, 0, 1), FN(2), MOV(0, 0), EXIT(), MOV(0, 0), EXIT()), FUNC({0, MAIN}, {5, SUB}), LINES(0, 1, 2, 3, 4, 5, 6));
+    static const uint32_t gone[][10] = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, {0, 6, 8}, {0, 2, 6, 8}, {0, 6, 7, 8}, {0, 6, 8, 9}};
+    static const unsigned gone_lines[] = {10, 3, 4, 4, 4};
+    for (unsigned k = 0; k < COUNT(gone); k++)
+        for (int which = 0; which < 2; which++) LINED(NAME("one of two functions never come to, %u, %d", k, which), CODE(MOV(6, 0), JEQ(6, 0, 1), FN(which ? 5 : 3), FN(which ? 2 : 4), MOV(0, 0), EXIT(), MOV(0, 0), EXIT(), MOV(0, 0), EXIT()), FUNC({0, MAIN}, {6, SUB}, {8, OTHER}), list_lines(gone[k], gone_lines[k]));
+    LINED("a function that begins with a jump to the next", CODE(FN(2), MOV(0, 0), EXIT(), JA(0), MOV(0, 0), EXIT()), LINES(0, 3));
+    LINED("the same, a line after it", CODE(FN(2), MOV(0, 0), EXIT(), JA(0), MOV(0, 0), EXIT()), LINES(0, 3, 4));
+    return 0;
+}
+
+/* A program whose third line reads a register never written, after a jump
+   and an instruction or two of a function with lines. */
+static void bad(void) {
+    CODE(CALL(7), JEQ(0, 0, 1), MOV(6, 1), MOV_REG(0, 6), EXIT()), FUNC({0, MAIN}), LINES(0, 1, 2, 3, 4);
+}
+#define BAD(name, ...) do { base(), bad(); __VA_ARGS__; row(name); } while (0)
+/* The line of the instruction that is refused. */
+#define AT_FAULT(file, text, number, column) (lines = 3, put_line(3, file, text, number, column), lines = 5)
+static int case_sources(void) {
+    BAD("a refusal", (void)0);
+    BAD("no names of functions", funcs = 0);
+    static const unsigned levels[] = {0, 1, 4, 5};
+    for (unsigned k = 0; k < COUNT(levels); k++) BAD(NAME("level %u", levels[k]), level = levels[k]);
+    /* The place and the text of the line. */
+    static const char *texts[] = {"", FIRST, SECOND, TABBED, MIXED, CONTROL, NEWLINE, TRAILING, SPACES, BYTES, LONG, LONG_WORDS, "}"};
+    static const uint32_t columns[] = {0, 1, 2, 3, 5, 9, 17, 100, 200, 1023};
+    for (unsigned t = 0; t < COUNT(texts); t++) {
+        for (unsigned k = 0; k < COUNT(columns); k++) BAD(NAME("text %u, column %u", t, columns[k]), AT_FAULT(FILE_C, texts[t], 4, columns[k]));
+        BAD(NAME("text %u around", t), for (unsigned k = 0; k < 5; k++) line[4 * k + 2] = str(texts[t]));
+    }
+    static const char *files[] = {"", FILE_C, "b.c", "dir/", LONG_FILE, "a", SPACES, NEWLINE};
+    for (unsigned k = 0; k < COUNT(files); k++) {
+        BAD(NAME("the file %u", k), AT_FAULT(files[k], SECOND, 4, 5));
+        BAD(NAME("the file %u of all", k), for (unsigned n = 0; n < 5; n++) line[4 * n + 1] = str(files[k]));
+    }
+    /* The lines around it, by their numbers. */
+    static const uint32_t numbers[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 98, 99, 100, 101, 999, 1000, 9998, 9999, 10000, 99999, 1048575, 4194301, 4194302, 4194303};
+    for (unsigned k = 0; k < COUNT(numbers); k++) {
+        BAD(NAME("line %u alone", numbers[k]), AT_FAULT(FILE_C, SECOND, numbers[k], 5));
+        BAD(NAME("line %u of five", numbers[k]), for (unsigned n = 0; n < 5; n++) line[4 * n + 3] = (numbers[k] + n - 3) << 10 | 5);
+        BAD(NAME("line %u of five the other way", numbers[k]), for (unsigned n = 0; n < 5; n++) line[4 * n + 3] = (numbers[k] + 3 - n) << 10 | 5);
+    }
+    BAD("one number, five texts", for (unsigned n = 0; n < 5; n++) line[4 * n + 2] = str(texts[n + 1]), line[4 * n + 3] = 4 << 10 | 5);
+    BAD("two numbers, five texts", for (unsigned n = 0; n < 5; n++) line[4 * n + 2] = str(texts[n + 1]), line[4 * n + 3] = (4 + n % 2) << 10 | 5);
+    BAD("two numbers, an empty text first", for (unsigned n = 0; n < 5; n++) line[4 * n + 2] = str(n < 2 ? "" : texts[n + 1]), line[4 * n + 3] = (4 + n % 2) << 10 | 5);
+    BAD("the line before in another file", line[4 * 2 + 1] = str("b.c"));
+    BAD("the line before in a file of the same name", line[4 * 2 + 1] = str(FILE_C) + 5);
+    BAD("the lines after in another file", line[4 * 4 + 1] = str("b.c"));
+    /* A text of about as many columns as there is room for, by the digits
+       of the number; and a mark far in. */
+    static const uint32_t digits[] = {4, 40, 400, 4000, 98, 8};
+    for (unsigned k = 0; k < COUNT(digits); k++)
+        for (unsigned less = 0; less < 9; less++) BAD(NAME("line %u of %u columns", digits[k], 84 - less), AT_FAULT(FILE_C, SECOND, digits[k], 5), line[4 * 3 + 2] = str(EIGHTY_FOUR) + less);
+    for (unsigned less = 0; less <= 100; less += 10) BAD(NAME("a text after %u blanks", 100 - less), AT_FAULT(FILE_C, SECOND, 4, 5), line[4 * 3 + 2] = str(FAR "x") + less);
+    for (unsigned k = 1; k < 4; k++)
+        for (unsigned less = 0; less < 32; less += 1 + less / 8) BAD(NAME("line %u after %u blanks", digits[k], 100 - less), AT_FAULT(FILE_C, SECOND, digits[k], 5), line[4 * 3 + 2] = str(FAR "x") + less);
+    /* What of the caller's way a refusal in a function names. */
+    static const int regs[] = {0, 1, 2, 6};
+    for (unsigned k = 0; k < COUNT(regs); k++)
+        for (unsigned set = 0; set < 2; set++)
+            for (unsigned way = 0; way < 14; way++)
+                for (unsigned deep = 0; deep < 2; deep++) {
+                    int reg = regs[k];
+                    static const char *const ways[] = {"read", "added to", "read after a helper", "written", "read after a branch", "copied", "read again after a helper", "added to after a branch", "added to before a branch", "read from the stack", "added to twice", "copied after a branch", "read from the stack after a branch", "invalidated after a branch"};
+                    base(), level = 1, count = 0;
+#define PUT(...) (insns[count++] = (struct insn)__VA_ARGS__)
+                    PUT(LDX_W(7, 1, 0)), PUT(JEQ(7, 0, 1)), PUT(MOV(9, 0));
+                    if (set) PUT(MOV(reg, 5));
+                    PUT(FN(2)), PUT(MOV(0, 0)), PUT(EXIT());
+                    func[2] = count, funcs = 2 + deep;
+                    if (deep) PUT(FN(2)), PUT(MOV(0, 0)), PUT(EXIT()), func[4] = count, func[5] = func[3];
+                    if (way == 1) PUT(ADD(reg, 1));
+                    if (way == 2) PUT(CALL(7));
+                    if (way == 3) PUT(MOV(reg, 3));
+                    if (way == 4) PUT(LDX_W(8, 10, -8)), PUT(JEQ(8, 0, 1)), PUT(MOV(9, 0));
+                    if (way > 9) PUT(LDX_W(8, 10, -8)), PUT(JEQ(8, 0, 1)), PUT(MOV(9, 0));
+                    if (way == 10) PUT(ADD(reg, 1)), PUT(LDX_W(8, 10, -8)), PUT(JEQ(8, 0, 1)), PUT(MOV(9, 0)), PUT(ADD(reg, 1));
+                    if (way == 5 || way == 11) PUT(MOV_REG(8, reg));
+                    if (way == 6 || way == 13) PUT(MOV_REG(9, reg)), PUT(CALL(7));
+                    if (way == 7) PUT(LDX_W(8, 10, -8)), PUT(JEQ(8, 0, 1)), PUT(MOV(9, 0)), PUT(ADD(reg, 1));
+                    if (way == 8) PUT(ADD(reg, 1)), PUT(LDX_W(8, 10, -8)), PUT(JEQ(8, 0, 1)), PUT(MOV(9, 0));
+                    if (way == 9 || way == 12) PUT(I(0x7b, 10, reg, -8, 0)), PUT(I(0x79, 8, 10, -8, 0));
+                    PUT(LDX_W(3, way == 5 || way == 9 || way == 11 || way == 12 ? 8 : reg, 0)), PUT(MOV(0, 0)), PUT(EXIT());
+                    row(NAME("R%d %s, %s in a function%s", reg, set ? "set" : "not set", ways[way], deep ? " of a function" : ""));
+                }
+    /* The same of the main program and its context. */
+    for (unsigned way = 0; way < 6; way++) {
+        static const char *const ways[] = {"read", "added to", "added to twice", "copied", "read from the stack", "invalidated"};
+        base(), level = 1, count = 0;
+        PUT(LDX_W(7, 1, 0)), PUT(JEQ(7, 0, 1)), PUT(MOV(9, 0));
+        if (way == 1 || way == 2) PUT(ADD(1, 1));
+        if (way == 2) PUT(LDX_W(8, 10, -8)), PUT(JEQ(8, 0, 1)), PUT(MOV(9, 0)), PUT(ADD(1, 1));
+        if (way == 3) PUT(MOV_REG(8, 1));
+        if (way == 4) PUT(I(0x7b, 10, 1, -8, 0)), PUT(I(0x79, 8, 10, -8, 0));
+        if (way == 5) PUT(CALL(7));
+        PUT(LDX_W(3, way == 3 || way == 4 ? 8 : 1, 1)), PUT(FN(2)), PUT(MOV(0, 0)), PUT(EXIT()), func[2] = count, PUT(MOV(0, 0)), PUT(EXIT());
+        row(NAME("the context %s after a branch", ways[way]));
+    }
+    /* After a function that has returned, with a branch of its own. */
+    for (unsigned k = 0; k < COUNT(regs); k++)
+        for (unsigned way = 0; way < 2; way++) {
+            base(), level = 1, count = 0, funcs = 3;
+            PUT(LDX_W(7, 1, 0)), PUT(JEQ(7, 0, 1)), PUT(MOV(9, 0)), PUT(FN(4)), PUT(MOV(regs[k], 5)), PUT(FN(7)), PUT(MOV(0, 0)), PUT(EXIT());
+            func[2] = count, func[4] = count + 5, func[5] = func[3];
+            PUT(LDX_W(8, 10, -8)), PUT(JEQ(8, 0, 1)), PUT(MOV(regs[k], 0)), PUT(MOV(0, 0)), PUT(EXIT());
+            if (way) PUT(ADD(regs[k], 1));
+            PUT(LDX_W(3, regs[k], 0)), PUT(MOV(0, 0)), PUT(EXIT());
+            row(NAME("R%d %s in a function after another", regs[k], way ? "added to" : "read"));
+        }
+    /* What a function's call leaves of its caller's registers. */
+    LINED("a register before a function's call", CODE(MOV(2, 5), FN(2), MOV_REG(0, 1), EXIT(), MOV(0, 0), EXIT()), LINES(0, 1, 2, 4), func[2] = 4);
+    LINED("another", CODE(MOV(2, 5), FN(2), MOV_REG(0, 2), EXIT(), MOV(0, 0), EXIT()), LINES(0, 1, 2, 4), func[2] = 4);
+    LINED("one never written", CODE(MOV(2, 5), FN(2), MOV_REG(0, 3), EXIT(), MOV(0, 0), EXIT()), LINES(0, 1, 2, 4), func[2] = 4);
+    LINED("before two calls", CODE(MOV(2, 5), FN(3), FN(2), MOV_REG(0, 2), EXIT(), MOV(0, 0), EXIT()), LINES(0, 1, 2, 5), func[2] = 5);
+    LINED("before a helper's in the function", CODE(MOV(2, 5), FN(2), MOV_REG(0, 2), EXIT(), CALL(7), MOV(0, 0), EXIT()), LINES(0, 1, 2, 4), func[2] = 4);
+    LINED("in the function called", CODE(MOV(2, 5), FN(2), MOV(0, 0), EXIT(), CALL(7), MOV_REG(0, 2), EXIT()), LINES(0, 1, 2, 4), func[2] = 4);
+    LINED("read in it too", CODE(MOV(2, 5), FN(2), MOV_REG(0, 2), EXIT(), MOV_REG(0, 2), EXIT()), LINES(0, 1, 2, 4), func[2] = 4);
+    /* The same file by another string of the same letters. */
+    uint32_t again = strings_len - 5 - (uint32_t)sizeof FILE_C;
+    BAD("the line before in the same file, named again", line[4 * 2 + 1] = again);
+    BAD("one line, its file named twice", for (unsigned n = 0; n < 5; n++) line[4 * n + 1] = n % 2 ? again : str(FILE_C), line[4 * n + 2] = str("}"), line[4 * n + 3] = 1 << 10 | 1);
+    BAD("one line, two files of one name", for (unsigned n = 0; n < 5; n++) line[4 * n + 1] = str(FILE_C) + n % 2 * 5, line[4 * n + 2] = str("}"), line[4 * n + 3] = 1 << 10 | 1);
+    BAD("one line, a file of no name", for (unsigned n = 0; n < 5; n++) line[4 * n + 1] = str(n % 2 ? "dir/" : ""), line[4 * n + 2] = str("}"), line[4 * n + 3] = 1 << 10 | 1);
+    LINED("the packet read in a function, a wrong line", CODE(MOV(0, 0), FN(1), EXIT(), PACKET(0), EXIT()), funcs = 0, LINES(0, 3), line[4] = 9);
+    LINED("the packet read in a function, lines", CODE(MOV(0, 0), FN(1), EXIT(), PACKET(0), EXIT()), funcs = 0, LINES(0, 3));
+    LINED("a jump out of the program, a wrong line", ONE(MOV(0, 0), JEQ(0, 0, 9), EXIT()), LINES(0, 1), line[4] = 9);
+    BAD("lines at the first alone", LINES(0));
+    BAD("lines at the first and the one after it", LINES(0, 4));
+    BAD("lines at the refused alone", LINES(0, 3));
+    BAD("a line between the jump and the refused", LINES(0, 2));
+    /* In a function, and what its caller and others have of the same file. */
+    LINED("in a function", CODE(FN(3), MOV(0, 0), MOV(0, 0), EXIT(), MOV(0, 0), MOV_REG(0, 5), EXIT()), FUNC({0, MAIN}, {4, SUB}), LINES(0, 1, 2, 3, 4, 5, 6));
+    LINED("in a function without a line for itself", CODE(FN(3), MOV(0, 0), MOV(0, 0), EXIT(), MOV(0, 0), MOV_REG(0, 5), EXIT()), FUNC({0, MAIN}, {4, SUB}), LINES(0, 1, 2, 4));
+    LINED("in a function, no names", CODE(FN(3), MOV(0, 0), MOV(0, 0), EXIT(), MOV(0, 0), MOV_REG(0, 5), EXIT()), funcs = 0, LINES(0, 1, 2, 3, 4, 5, 6));
+    LINED("after a function", CODE(FN(3), MOV(0, 0), MOV_REG(0, 5), EXIT(), MOV(0, 0), EXIT()), FUNC({0, MAIN}, {4, SUB}), LINES(0, 1, 2, 3, 4, 5));
+    LINED("three functions deep", CODE(FN(2), MOV(0, 0), EXIT(), FN(2), MOV(0, 0), EXIT(), MOV_REG(0, 9), EXIT()), FUNC({0, MAIN}, {3, SUB}, {6, OTHER}), LINES(0, 1, 2, 3, 4, 5, 6, 7));
+    /* What the path did before it. */
+    LINED("what a register got", ONE(MOV_REG(6, 1), MOV(2, 5), I(0x0f, 6, 2, 0, 0), I(0x63, 10, 2, -4, 0), LDX_W(0, 6, 0), EXIT()), LINES(0, 1, 2, 3, 4, 5));
+    LINED("what a slot got", ONE(I(0x7b, 10, 1, -8, 0), I(0x72, 10, 0, -8, 0), I(0x79, 3, 10, -8, 0), LDX_W(0, 3, 0), EXIT()), LINES(0, 1, 2, 3, 4));
+    LINED("what a call took", ONE(MOV(1, 0), CALL(7), MOV_REG(0, 1), EXIT()), LINES(0, 1, 2, 3));
+    LINED("a line for two events", ONE(CALL(7), JEQ(0, 0, 2), JEQ(0, 1, 1), MOV(6, 1), MOV_REG(0, 6), EXIT()), LINES(0, 1, 3, 4));
+    LINED("a pointer returned", ONE(MOV_REG(0, 10), EXIT()), LINES(0, 1));
+    LINED("a store past the stack", ONE(I(0x7a, 10, 0, 0, 0), MOV(0, 0), EXIT()), LINES(0, 1, 2));
+    LINED("a field there is not", ONE(LDX_W(0, 1, 4000), EXIT()), LINES(0, 1));
+    LINED("a helper there is not", ONE(CALL(9999), EXIT()), LINES(0, 1));
+    LINED("a helper's argument", ONE(MOV(1, 1), CALL(1), EXIT()), LINES(0, 1, 2));
+    LINED("too much stack", CODE(I(0x7a, 10, 0, -512, 0), FN(2), MOV(0, 0), EXIT(), I(0x7a, 10, 0, -512, 0), MOV(0, 0), EXIT()), FUNC({0, MAIN}, {4, SUB}), LINES(0, 1, 2, 4, 5));
+    /* The shape of the program. */
+    LINED("an instruction no way comes to", ONE(MOV(0, 0), EXIT(), MOV(0, 1), EXIT()), LINES(0, 1, 2));
+    LINED("an instruction no way comes to, lines before it", ONE(MOV(0, 0), EXIT(), MOV(0, 1), EXIT()), LINES(0, 1));
+    LINED("a jump out of the program", ONE(MOV(0, 0), JEQ(0, 0, 9), EXIT()), LINES(0, 1, 2));
+    LINED("a jump into the next function", CODE(FN(2), JA(1), EXIT(), MOV(0, 0), EXIT()));
+    LINED("a function that goes on into the next", CODE(FN(2), MOV(0, 0), MOV(0, 0), MOV(0, 0), EXIT()));
+    LINED("a function that calls itself", CODE(FN(2), MOV(0, 0), EXIT(), FN(-1), EXIT()));
+    LINED("a function that calls itself, wrong lines", CODE(FN(2), MOV(0, 0), EXIT(), FN(-1), EXIT()), line[0] = 1);
+    LINED("two functions that call each other", CODE(FN(3), FN(4), MOV(0, 0), EXIT(), FN(1), EXIT(), FN(-3), EXIT()), FUNC({0, MAIN}, {4, SUB}, {6, OTHER}), LINES(0, 1, 2, 3, 4, 5, 6, 7));
+    LINED("a call past the end", insns[0].imm = 100);
+    LINED("a jump into a second half", ONE(MOV(0, 0), JEQ(0, 0, 1), LD64(0, 1, 2), EXIT()), LINES(0, 1, 2, 4));
+    /* When the line is told before an instruction: only when it is another. */
+    BAD("one line at every instruction", for (unsigned n = 0; n < 5; n++) line[4 * n + 2] = str("}"), line[4 * n + 3] = 1 << 10 | 1);
+    BAD("one line, other columns", for (unsigned n = 0; n < 5; n++) line[4 * n + 2] = str("}"), line[4 * n + 3] = 1 << 10 | n);
+    BAD("one line, two files", for (unsigned n = 0; n < 5; n++) line[4 * n + 1] = str(n % 2 ? "b.c" : FILE_C), line[4 * n + 2] = str("}"), line[4 * n + 3] = 1 << 10 | 1);
+    BAD("one line, two texts", for (unsigned n = 0; n < 5; n++) line[4 * n + 2] = str(n % 2 ? "}" : FIRST), line[4 * n + 3] = 1 << 10 | 1);
+    BAD("one line, its text at two places", for (unsigned n = 0; n < 5; n++) line[4 * n + 2] = str(SECOND) + n % 2, line[4 * n + 3] = 1 << 10 | 1);
+    return 0;
+}
+
+/* Programs of one or two functions that may read what was never written,
+   and lines of a few texts, files and numbers at some instructions. */
+static int case_lines_random(void) {
+    static const char *files[] = {FILE_C, "b.c", "", "dir/"}, *texts[] = {FIRST, SECOND, TABBED, "}", MIXED, "", CONTROL, TRAILING, LONG_WORDS};
+    for (unsigned n = 0; n < 500; n++) {
+        seed = n + 5000;
+        /* Without the counts, which tell what ways are not walked twice. */
+        base(), level = 1;
+        funcs = count = 0;
+        unsigned total = 1 + draw(2), start[2] = {0};
+        for (unsigned f = 0; f < total; f++) {
+            unsigned length = 3 + draw(8), end = count + length;
+            start[f] = count;
+            put_func(count, f ? SUB : MAIN);
+            while (count < end) {
+                unsigned dst = 6 + draw(3), src = 6 + draw(3), left = end - count - 1;
+                struct insn i = MOV(dst, (int)draw(9));
+                switch (draw(12)) {
+                case 0: i = (struct insn)CALL(7); break;
+                case 1: i = (struct insn)JEQ(0, (int)draw(3), (int16_t)draw(left + 1)); break;
+                case 2: i = (struct insn)JEQ(dst, 0, (int16_t)draw(left + 1)); break;
+                case 3: i = (struct insn)MOV_REG(dst, src); break;
+                case 4: i = (struct insn)I(0x7b, 10, src, -8 * (int)(1 + draw(3)), 0); break;
+                case 5: i = (struct insn)I(0x79, dst, 10, -8 * (int)(1 + draw(3)), 0); break;
+                case 6: i = (struct insn)I(0x3f, dst, src, 0, 0); break;
+                case 7: i = (struct insn)LDX_W(dst, 1, 4 * (int)draw(5)); break;
+                case 8: i = (struct insn)JA((int16_t)draw(2) && left ? 1 : 0); break;
+                default: break;
+                }
+                insns[count++] = i;
+            }
+            insns[count++] = (struct insn)MOV(0, 0), insns[count++] = (struct insn)EXIT();
+        }
+        if (total > 1) {
+            unsigned at = draw(start[1] - 2);
+            insns[at] = (struct insn)FN((int)start[1] - (int)at - 1);
+        }
+        unsigned some = 1 + draw(3), few = 1 + draw(12), first = 1 + draw(3) * 97;
+        for (unsigned at = 0; at < count; at++) {
+            if (at && !(total > 1 && at == start[1]) && draw(3) >= some) continue;
+            put_line(at, files[draw(6) ? 0 : draw(COUNT(files))], texts[draw(COUNT(texts))], first + draw(few), draw(12));
+        }
+        if (!draw(20)) line[4 * draw(lines)] = draw(count + 2);
+        if (!draw(30)) line[4 * draw(lines) + 1 + draw(2)] = draw(2) ? strings_len : 9;
+        row(NAME("random %u", n));
+    }
+    return 0;
+}
+
 static int case_information(void) {
-    base();
+    base(), with_lines();
     int fd = load();
     say("loaded %d", fd >= 0);
-    funcs = 0;
+    funcs = lines = 0;
     int plain = load();
     static const struct { const char *name; uint32_t size, count; int place; } asked[] = {
         {"nothing", 0, 0, 1}, {"a size alone", 8, 0, 1}, {"one", 8, 1, 1}, {"two", 8, 2, 1}, {"more than there are", 8, 9, 1}, {"all, nowhere", 8, 9, 0},
         {"of 4 bytes", 4, 1, 1}, {"of 12 bytes", 12, 1, 1}, {"some and no size", 0, 1, 1}, {"none of 4 bytes", 4, 0, 1}, {"all, at a place that cannot be written", 8, 2, 2},
         {"none, at a place that cannot be written", 8, 0, 2}, {"4294967295", 8, 0xffffffff, 1}, {"536870912", 8, 0x20000000, 1}, {"536870913", 8, 0x20000001, 1},
     };
-    for (unsigned who = 0; who < 4; who++) {
+    /* Where the size, the place and the count of the functions' and of the
+       lines' records are, and what size they have. */
+    static const struct { const char *name; unsigned size, place, count, record; } kinds[] = {{"functions", 132, 136, 144, 8}, {"lines", 172, 152, 148, 16}};
+    for (unsigned who = 0; who < 8; who++) {
+        unsigned kind = who / 4, size_at = kinds[kind].size, place_at = kinds[kind].place, count_at = kinds[kind].count;
         pid_t child = fork();
         if (!child) {
             if (who & 1 && (setgid(65534) || setuid(65534))) _exit(9);
             for (unsigned k = 0; k < COUNT(asked); k++) {
                 uint8_t info[256] = {0};
                 memset(given, 0xee, sizeof given);
-                U32(128) = 77, U32(132) = asked[k].size, U32(144) = asked[k].count;
-                U64(136) = asked[k].place == 1 ? (uintptr_t)given : (uint64_t)asked[k].place / 2;
+                U32(128) = 77, U32(size_at) = asked[k].size == 8 ? kinds[kind].record : asked[k].size, U32(count_at) = asked[k].count;
+                U64(place_at) = asked[k].place == 1 ? (uintptr_t)given : (uint64_t)asked[k].place / 2;
                 long r = ask(who & 2 ? plain : fd, info);
                 const char *btf_id = U32(128) == 77 ? "as it was" : U32(128) ? "there" : "0";
-                uint32_t told = U32(144), size = U32(132);
-                int place = U64(136) != 0;
-                say("%s, %s, %s: %ld, btf %s, %u of %u, place %d", who & 2 ? "no function" : "two functions", who & 1 ? "nobody" : "root", asked[k].name, r, btf_id, told, size, place);
-                for (unsigned n = 0; n < 5; n++) say("  %d", (int)given[n]);
+                uint32_t told = U32(count_at), size = U32(size_at);
+                int place = U64(place_at) != 0;
+                say("%s, %s, %s, %s: %ld, btf %s, %u of %u, place %d", kinds[kind].name, who & 2 ? "none" : "all", who & 1 ? "nobody" : "root", asked[k].name, r, btf_id, told, size, place);
+                for (unsigned n = 0; n < 9; n++) say("  %d", (int)given[n]);
             }
             _exit(0);
         }
@@ -488,6 +855,9 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-btf-functions")) return case_functions();
     if (!strcmp(mode, "bpf-prog-btf-random")) return case_random();
     if (!strcmp(mode, "bpf-prog-btf-tails")) return case_tails();
+    if (!strcmp(mode, "bpf-prog-btf-lines")) return case_lines();
+    if (!strcmp(mode, "bpf-prog-btf-sources")) return case_sources();
+    if (!strcmp(mode, "bpf-prog-btf-lines-random")) return case_lines_random();
     if (!strcmp(mode, "bpf-prog-btf-information")) return case_information();
     return 2;
 }

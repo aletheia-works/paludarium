@@ -432,7 +432,12 @@ fn a_file_of_a_tree_is_copied_while_its_mount_is_the_callers() {
     const OPENAT: u64 = 257;
     let mut wrong = Vec::new();
     for change in ["none", "remove", "anew"] {
-        for (after, copied) in [("attached", 0), ("unmounted", -22), ("unshared", -22)] {
+        for (after, copied) in [
+            ("attached", 0),
+            ("unmounted", -22),
+            ("unmounted in use", -22),
+            ("unshared", -22),
+        ] {
             let mut e = Env::new();
             e.make(PROGRAM);
             assert_eq!(e.on(83, "/tmp/to", [0o755, 0]), 0); // mkdir
@@ -454,6 +459,10 @@ fn a_file_of_a_tree_is_copied_while_its_mount_is_the_callers() {
             }
             match after {
                 "unmounted" => assert_eq!(e.on(UMOUNT2, "/tmp/to", [2, 0]), 0),
+                "unmounted in use" => {
+                    assert_eq!(e.on(80, "/tmp/to", [0, 0]), 0); // chdir
+                    assert_eq!(e.on(UMOUNT2, "/tmp/to", [2, 0]), 0);
+                }
                 "unshared" => assert_eq!(e.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0),
                 _ => {}
             }
@@ -469,10 +478,74 @@ fn a_file_of_a_tree_is_copied_while_its_mount_is_the_callers() {
                     if copy.min(0) != if limited { -28 } else { copied } {
                         wrong.push(format!("{change}, {after}, {link}, {limited}: {copy}"));
                     }
+                    // A namespace needs a directory before anything else.
+                    let made = e.call(OPEN_TREE, [HERE, path, 2, 0, 0]);
+                    if made != -20 {
+                        wrong.push(format!("{change}, {after}, {link}, {limited}: ns {made}"));
+                    }
                 }
             }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Copies of a removed file, of one another and closed in every order: each
+/// counts from its call to the close of its own descriptor, whatever was
+/// copied from it or opened through it.
+#[test]
+fn each_copy_of_a_removed_file_counts_until_it_is_closed() {
+    const STEPS: u32 = 5;
+    const ROOM: usize = 2;
+    let mut e = Env::new();
+    e.make(PROGRAM);
+    let held = e.on(OPEN, PROGRAM, [PATH, 0]);
+    assert_eq!(e.on(UNLINK, PROGRAM, [0, 0]), 0);
+    let limit = e.on(OPEN, "/proc/sys/user/max_mnt_namespaces", [1, 0]);
+    let text = e.put(1, &ROOM.to_string());
+    assert_eq!(e.call(1, [limit as u64, text, 1, 0, 0]), 1);
+    let mut wrong = Vec::new();
+    for turn in 0..5_u32.pow(STEPS) {
+        let (mut copies, mut opened, mut done) = (Vec::new(), Vec::new(), String::new());
+        for step in 0..STEPS {
+            let what = b"fcoxy"[(turn / 5_u32.pow(step) % 5) as usize];
+            done.push(char::from(what));
+            match (what, copies.last().copied()) {
+                // Of the file, or of the last copy.
+                (b'f' | b'c', last) => {
+                    let of = if what == b'c' {
+                        last.unwrap_or(held)
+                    } else {
+                        held
+                    };
+                    let path = e.put(0, &format!("/proc/self/fd/{of}"));
+                    let got = e.call(OPEN_TREE, [HERE, path, 1, 0, 0]);
+                    if (got >= 0) != (copies.len() < ROOM) || got < 0 && got != -28 {
+                        wrong.push(format!("{done}: {got}"));
+                    }
+                    copies.extend((got >= 0).then_some(got));
+                }
+                (b'o', Some(last)) => {
+                    let got = e.on(OPEN, &format!("/proc/self/fd/{last}"), [0, 0]);
+                    assert!(got >= 0, "{done}: {got}");
+                    opened.push(got);
+                }
+                (b'x', Some(_)) => {
+                    let first = copies.remove(0);
+                    assert_eq!(e.call(3, [first as u64, 0, 0, 0, 0]), 0);
+                }
+                (b'y', Some(last)) => {
+                    copies.pop();
+                    assert_eq!(e.call(3, [last as u64, 0, 0, 0, 0]), 0);
+                }
+                _ => {}
+            }
+        }
+        for fd in copies.into_iter().chain(opened) {
+            assert_eq!(e.call(3, [fd as u64, 0, 0, 0, 0]), 0);
+        }
+    }
+    wrong.truncate(20);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

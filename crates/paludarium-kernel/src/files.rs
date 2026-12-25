@@ -12069,13 +12069,17 @@ pub(crate) struct DetachedRoot {
     _counted: Option<Arc<crate::namespace_counts::Counted>>,
 }
 impl DetachedRoot {
-    /// The copy of `source`, opened `O_PATH` as `file`.
+    /// The copy of `source`, opened `O_PATH` as `file`. One of another such
+    /// copy holds what that was made from, not that copy, which counts until
+    /// its own descriptor is closed.
     pub(crate) fn copy(
         file: Arc<dyn FileHandle>,
         source: Arc<dyn FileHandle>,
         counted: Arc<crate::namespace_counts::Counted>,
     ) -> Arc<dyn FileHandle> {
         let mount = file.mount_copy();
+        let copied = source.as_any().and_then(|v| v.downcast_ref::<Self>());
+        let source = copied.map_or_else(|| Arc::clone(&source), |of| Arc::clone(&of.source));
         Arc::new(Self {
             file,
             source,

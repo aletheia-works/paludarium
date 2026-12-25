@@ -1,6 +1,7 @@
 /* What open_tree and a bind make of a file held in a tree of open_tree, by the
    exe link of a program and by descriptors, before the tree is attached, after,
-   and once it is unmounted, and of one held in no tree: asked in the namespace
+   and once it is unmounted, also while it is a working directory, and of one
+   held in no tree: asked in the namespace
    it was made in, in another and at the limit of mount namespaces. Each result
    is 0 or the errno. Made in a user namespace of its own. What
    docs/guide/limitations.md lists as being implemented is left out: names in a
@@ -50,7 +51,7 @@ static int stage, change;
 static void ask(const char *what, const char *path, long inode) {
     char link[256] = "";
     struct stat s = {0};
-    int program = !strcmp(what, "exe"), renamed = change == 2 && !program && stage != 1 && stage != 2;
+    int program = !strcmp(what, "exe"), renamed = change == 2 && !program && (stage == 0 || stage == 3);
     int named = stage == 0 || (stage == 3 && !renamed), source = !(stage == 1 && change == 0) && !renamed;
     printf("  %s:", what);
     if (named) {
@@ -97,16 +98,14 @@ static void limit(const char *to) {
     need(write(f, to, strlen(to)), "set limit");
     close(f);
 }
-static const char *stages[] = {"unattached", "attached", "unmounted", "in no tree"}, *changes[] = {"kept", "removed", "made anew"};
+static const char *stages[] = {"unattached", "attached", "unmounted", "in no tree", "unmounted and in use"}, *changes[] = {"kept", "removed", "made anew"};
 static void put(const char *path, const char *text) {
     int f = open(path, O_WRONLY);
     need(f, path);
     need(write(f, text, strlen(text)), path);
     close(f);
 }
-static void one(int s, int a) {
-    stage = s;
-    change = a;
+static void alone(void) {
     need(unshare(CLONE_NEWUSER | CLONE_NEWNS), "unshare");
     put("/proc/self/setgroups", "deny");
     put("/proc/self/uid_map", "0 0 1");
@@ -114,6 +113,57 @@ static void one(int s, int a) {
     need(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), "private");
     need(mount("none", T, "tmpfs", 0, NULL), "tmpfs");
     mkdir(T "/d", 0755);
+}
+/* What each four of these give, with room for two copies: a copy of a removed
+   file by its descriptor's link (f), one of the last copy (c), that copy opened
+   again (o) and kept, the first copy closed (x) and the last (y). */
+static void turns(void) {
+    static const char does[] = "fcoxy";
+    char path[64];
+    alone();
+    int fd = open(T "/d/f", O_CREAT | O_RDWR, 0644);
+    need(fd, "file");
+    need(unlink(T "/d/f"), "unlink");
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    limit("3");
+    for (int turn = 0; turn < 625; turn++) {
+        int copies[4], opened[4], n = 0, o = 0;
+        if (turn % 25 == 0) printf("%c%c:", does[turn / 125], does[turn / 25 % 5]);
+        printf(" ");
+        for (int i = 0, left = turn, by = 125; i < 4; i++, left %= by, by /= 5) {
+            char what = does[left / by], link[64];
+            int got;
+            if (what == 'f' || (what == 'c' && !n)) {
+                got = syscall(428, AT_FDCWD, path, 1);
+                printf("%d", e(got));
+                if (got >= 0) copies[n++] = got;
+            } else if (what == 'c') {
+                got = syscall(428, copies[n - 1], "", 0x1001);
+                printf("%d", e(got));
+                if (got >= 0) copies[n++] = got;
+            } else if (what == 'o' && n) {
+                snprintf(link, sizeof link, "/proc/self/fd/%d", copies[n - 1]);
+                got = open(link, O_RDONLY);
+                printf("%d", e(got));
+                if (got >= 0) opened[o++] = got;
+            } else if (what == 'x' && n) {
+                close(copies[0]);
+                n--;
+                for (int k = 0; k < n; k++) copies[k] = copies[k + 1];
+            } else if (what == 'y' && n) {
+                close(copies[--n]);
+            }
+            printf("%s", i < 3 ? "," : "");
+        }
+        while (n) close(copies[--n]);
+        while (o) close(opened[--o]);
+        if (turn % 25 == 24) printf("\n");
+    }
+}
+static void one(int s, int a) {
+    stage = s;
+    change = a;
+    alone();
     mkdir(T "/to", 0755);
     copy(T "/d/prog");
     need(link(T "/d/prog", T "/d/keep"), "link");
@@ -138,10 +188,11 @@ static void one(int s, int a) {
         printf("not run\n");
         return;
     }
-    if (s == 1 || s == 2) need(syscall(429, tree, "", AT_FDCWD, T "/to", 4), "attach");
+    if (s != 0 && s != 3) need(syscall(429, tree, "", AT_FDCWD, T "/to", 4), "attach");
     if (a) need(unlink(T "/d/prog"), "unlink");
     if (a == 2) need(link(T "/d/keep", T "/d/prog"), "link again");
-    if (s == 2) need(umount2(T "/to", MNT_DETACH), "umount");
+    if (s == 4) need(chdir(T "/to"), "chdir");
+    if (s == 2 || s == 4) need(umount2(T "/to", MNT_DETACH), "umount");
     int pid = spawn(1);
     if (!pid) {
         char path[64];
@@ -173,7 +224,7 @@ int main(int argc, char **argv) {
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     mkdir(T, 0755);
-    for (int s = 0; s < 4; s++) for (int a = 0; a < 3; a++) {
+    for (int s = 0; s < 5; s++) for (int a = 0; a < 3; a++) {
         printf("%s, %s\n", stages[s], changes[a]);
         fflush(stdout);
         pid_t pid = fork();
@@ -186,6 +237,17 @@ int main(int argc, char **argv) {
         waitpid(pid, &status, 0);
         if (status) printf("status=%x\n", status);
     }
+    printf("turns\n");
+    fflush(stdout);
+    pid_t last = fork();
+    if (!last) {
+        turns();
+        fflush(stdout);
+        _exit(0);
+    }
+    int ended;
+    waitpid(last, &ended, 0);
+    if (ended) printf("status=%x\n", ended);
     rmdir(T);
     printf("end\n");
     return 0;

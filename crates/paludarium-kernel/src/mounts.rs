@@ -512,9 +512,22 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         Some(_) if flags & OPEN_TREE_CLONE != 0 => Some(count_detached(c)?),
         _ => None,
     };
-    // A mount that was unmounted and is only held is in no namespace.
-    let held = |found: &Vec<u8>| c.files.namespaced().on_unmounted(found);
-    if found.as_ref().is_some_and(held) {
+    // A mount that was unmounted and is only held is in no namespace, which
+    // is asked after a new namespace's root is found to be a directory.
+    if let Some(found) = &found
+        && c.files.namespaced().on_unmounted(found)
+    {
+        let directory = |s: paludarium_vfs::FileStat| s.mode & 0o170000 == 0o040000;
+        let needs = flags & OPEN_TREE_NAMESPACE != 0;
+        if needs
+            && !c
+                .files
+                .namespaced()
+                .metadata(found, follow)
+                .is_ok_and(directory)
+        {
+            return Err(Errno::ENOTDIR);
+        }
         return Err(Errno::EINVAL);
     }
     if flags & OPEN_TREE_NAMESPACE != 0 {

@@ -92,7 +92,7 @@ fn verify_area(position: u64, count: u64) -> Result<(), Errno> {
 /// SIGPIPE to the calling thread's process, as `send_sig(SIGPIPE, current,
 /// 0)` gives it with the EPIPE of a pipe that no one reads.
 fn broken_pipe(c: &mut Context<'_>) -> Errno {
-    crate::signals::broken_pipe(c.process, c.inbox);
+    crate::signals::broken_pipe(c);
     EPIPE
 }
 /// Waits for some file to change, as `pipe_wait_readable` and

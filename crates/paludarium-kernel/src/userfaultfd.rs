@@ -818,8 +818,7 @@ impl KernelCopies {
         let never = Arc::new(AtomicBool::new(false));
         let mut fatal = false;
         let _apart = crate::waits::Apart::new();
-        let _sleeps = self.inbox.tif().sleep_killable();
-        self.group.settle_look(&self.inbox, self.tid);
+        let _sleeps = self.group.sleep_killable(&self.inbox, self.tid);
         loop {
             let ticket = self.hub.token.value();
             if waiting.woken.load(Ordering::SeqCst) || context.released.load(Ordering::SeqCst) {
@@ -1603,7 +1602,7 @@ fn wait_read(
     }
     context.hub.changed();
     let _apart = crate::waits::Apart::new();
-    let _sleeps = c.inbox.tif().sleep_killable();
+    let _sleeps = c.group.sleep_killable(c.inbox, c.tid);
     let _shown = c.inbox.tif().sleep_uninterruptible();
     loop {
         let ticket = c.files.readiness.token.value();

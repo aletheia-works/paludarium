@@ -601,16 +601,14 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     }
     process.pending.push(signal);
 }
-/// Sends `process`'s own thread, whose inbox is `inbox`, SIGPIPE, as
-/// `send_sig` to `current` does: none beside one sent it during the call,
-/// which waits there.
-pub(crate) fn broken_pipe(process: &mut ThreadState, inbox: &crate::SignalInbox) {
-    inbox.send_own(process, PendingSignal::thread(13, 0));
+/// Sends the calling thread SIGPIPE, as `send_sig` to `current` does.
+pub(crate) fn broken_pipe(c: &mut crate::syscalls::Context<'_>) {
+    c.group.send_own((c.tid, c.inbox), c.process, 13);
 }
-/// Sends `process`'s own thread, whose inbox is `inbox`, SIGXFSZ, for a
-/// file it would take past `RLIMIT_FSIZE`, as [`broken_pipe`] sends SIGPIPE.
-pub(crate) fn file_too_large(process: &mut ThreadState, inbox: &crate::SignalInbox) {
-    inbox.send_own(process, PendingSignal::thread(25, 0));
+/// Sends the calling thread SIGXFSZ, for a file it would take past
+/// `RLIMIT_FSIZE`, as [`broken_pipe`] sends SIGPIPE.
+pub(crate) fn file_too_large(c: &mut crate::syscalls::Context<'_>) {
+    c.group.send_own((c.tid, c.inbox), c.process, 25);
 }
 /// The standard signals pending for `process`'s thread alone, each with
 /// the generation it was sent in, as

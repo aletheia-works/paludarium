@@ -768,6 +768,11 @@ fn process_signal_interrupts_registered_child_wait_token() {
     let k = kernel().with_signal_inbox(inbox.clone());
     let child = Arc::new(SignalInbox::default());
     k.group.register(2, child.clone());
+    let handled = SignalAction {
+        handler: 0x1000,
+        ..SignalAction::default()
+    };
+    k.group.set_action(35, handled);
     inbox.send(35).unwrap();
     assert!(child.wake_token().load(Ordering::SeqCst));
     let mut child_state = ThreadState::default();
@@ -2990,6 +2995,123 @@ fn a_fatal_signal_ends_its_process_as_it_is_sent() {
         group.set_action(12, action(0));
         assert_eq!(group.status(), ended, "its handler gone");
         assert!(!group.timer_ends(&threads[0].0, 0));
+    }
+}
+
+/// Whether a fatal signal ends the process goes by the task it is sent to and
+/// the thread chosen: for each sender, traced thread and thread that leaves
+/// it open, with every thread asleep, one of them until a fatal signal.
+#[test]
+fn a_fatal_signal_goes_by_the_task_it_is_sent_to() {
+    let bit = signals::bit(15);
+    for (traced, open, alone, exits) in (0..36)
+        .map(|n| (n % 3, n / 3 % 3 + 1, n / 9 % 2 == 1, n / 18 == 1))
+        .filter(|&(.., alone, exits)| !(alone && exits))
+    {
+        let (group, mut threads) = sleepers(&[1, 2]);
+        for (at, (inbox, state)) in threads.iter_mut().enumerate() {
+            state.signal_mask = if open >> at & 1 == 1 { 0 } else { bit };
+            group.settle_mask(state);
+            // Whatever made it look before the wait: a mask, or a stop.
+            inbox.tif().set_look();
+        }
+        if traced > 0 {
+            group.trace_thread(traced).unwrap();
+        }
+        if exits {
+            group.exit_signals(1, &mut threads[0].1);
+        }
+        let _first = (!exits).then(|| group.sleep_killable(&threads[0].0, 1));
+        let _other = group.sleep_killable(&threads[1].0, 2);
+        let signal = signals::PendingSignal::user(15, 0);
+        if alone {
+            group.send_thread_signal(1, signal).unwrap();
+        } else {
+            let sent = crate::targets::Sent::Thread(1);
+            group.send_process_signal_to(signal, sent).unwrap();
+        }
+        let taken_by = if alone || exits {
+            open & if alone { 1 } else { 2 }
+        } else {
+            open
+        };
+        let ends = traced != 1 && taken_by != 0;
+        assert_eq!(
+            group.status(),
+            ends.then_some(ExitStatus::Signaled(15)),
+            "traced {traced}, open {open}, alone {alone}, the leader exits {exits}"
+        );
+    }
+}
+/// An init whose leader has exited drops a signal by the mask that one had.
+#[test]
+fn an_exited_leaders_mask_decides_what_its_init_drops() {
+    for blocks in [false, true] {
+        let (group, mut threads) = sleepers(&[1, 2]);
+        group.set_unkillable();
+        if blocks {
+            threads[0].1.signal_mask = signals::bit(15);
+            group.settle_mask(&mut threads[0].1);
+        }
+        group.exit_signals(1, &mut threads[0].1);
+        let signal = signals::PendingSignal::user(15, 0);
+        let sent = crate::targets::Sent::Thread(1);
+        group.send_process_signal_to(signal, sent).unwrap();
+        let ended = blocks.then_some(ExitStatus::Signaled(15));
+        assert_eq!(group.status(), ended, "the leader blocks it: {blocks}");
+        assert!(blocks || group.shared_pending() == 0);
+    }
+}
+/// A signal a thread raises itself is decided as any other: SIGPIPE ends the
+/// process at once, unless it is blocked, ignored, or an init's.
+#[test]
+fn a_threads_own_sigpipe_is_decided_as_it_is_raised() {
+    let ignored = SignalAction {
+        handler: 1,
+        ..SignalAction::default()
+    };
+    for (blocked, ignores, init) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let (group, mut threads) = sleepers(&[1]);
+        let (inbox, state) = &mut threads[0];
+        inbox.blocked_flag().store(false, Ordering::SeqCst);
+        if blocked {
+            state.signal_mask = signals::bit(13);
+            group.settle_mask(state);
+        }
+        if ignores {
+            group.set_action(13, ignored);
+        }
+        if init {
+            group.set_unkillable();
+        }
+        group.send_own((1, inbox), state, 13);
+        let ends = !blocked && !ignores && !init;
+        assert_eq!(group.status(), ends.then_some(ExitStatus::Signaled(13)));
+        assert_eq!(!state.pending.is_empty(), blocked || ends);
+    }
+}
+/// A session's next program has the same inbox: SIGKILL from outside ends it
+/// too, and the signal that ended the one before is not left for it.
+#[test]
+fn a_second_program_on_the_inbox_starts_without_the_firsts_end() {
+    let inbox = Arc::new(SignalInbox::default());
+    for signal in [15, 9] {
+        let group = Arc::new(ThreadGroup::default());
+        group.set_process_inbox(Arc::clone(&inbox));
+        group.register(1, Arc::clone(&inbox));
+        inbox.serve(&group);
+        let mut state = ThreadState::default();
+        inbox.drain(&mut state);
+        assert!(state.pending.is_empty(), "before signal {signal}");
+        inbox.send(signal).unwrap();
+        assert_eq!(group.status(), Some(ExitStatus::Signaled(signal)));
+        group.begin_exit(1);
+        group.exit_signals(1, &mut state);
     }
 }
 

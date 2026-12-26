@@ -58,10 +58,26 @@ static void *leaves_open(void *x) {
     return x;
 }
 static int aside(void) { return sender == BY_ASIDE || sender == BY_THREAD_ASIDE; }
+/* What /proc says of the leader: its state, and whether the signal is
+   pending, for it or its process. */
+static char state(int pid, int *pending) {
+    char path[64], line[256], is = '-';
+    snprintf(path, sizeof path, "/proc/%d/status", pid);
+    FILE *file = fopen(path, "r");
+    *pending = 0;
+    if (!file) return is;
+    while (fgets(line, sizeof line, file)) {
+        if (!strncmp(line, "State:\t", 7)) is = line[7];
+        if (!strncmp(line, "SigPnd:\t", 8) || !strncmp(line, "ShdPnd:\t", 8))
+            if (strtoull(line + 8, NULL, 16) >> (number - 1) & 1) *pending = 1;
+    }
+    fclose(file);
+    return is;
+}
 /* Sends it, or has it sent, and takes the handler away, with every signal
    blocked. An ignored timer's comes as it ignores the signal no more. */
 static void *helps(void *x) {
-    int timer = 0;
+    int timer = 0, pending;
     int child_go[2], ends[2];
     char byte = 0;
     if (pipe(child_go) || pipe(ends)) _exit(3);
@@ -84,12 +100,14 @@ static void *helps(void *x) {
     }
     struct itimerspec soon = {.it_value = {.tv_nsec = 100000}};
     if (aside()) {
-        /* It expires once, as the others wait. */
-        while (get(&at->ready) < 1 + sibling) usleep(50);
-        usleep(2000);
+        /* It expires once, as the leader waits. */
+        while (get(&at->ready) < 1 + sibling || state(getpid(), &pending) != (way == IN_VFORK ? 'D' : 'S'))
+            usleep(50);
         soon.it_interval.tv_sec = 1000;
         syscall(SYS_timer_settime, timer, 0, &soon, NULL);
-        usleep(2000);
+        do usleep(100);
+        while (!syscall(SYS_timer_gettime, timer, &soon) && !soon.it_value.tv_sec);
+        usleep(1000);
     }
     add(&at->ready);
     while (!get(&at->send)) usleep(50);
@@ -143,22 +161,6 @@ static void target(void) {
             if (read(fd, &info, sizeof info) > 0) add(&at->taken);
         } else pause();
     }
-}
-/* What /proc says of the leader: its state, and whether the signal is
-   pending, for it or its process. */
-static char state(int pid, int *pending) {
-    char path[64], line[256], is = '-';
-    snprintf(path, sizeof path, "/proc/%d/status", pid);
-    FILE *file = fopen(path, "r");
-    *pending = 0;
-    if (!file) return is;
-    while (fgets(line, sizeof line, file)) {
-        if (!strncmp(line, "State:\t", 7)) is = line[7];
-        if (!strncmp(line, "SigPnd:\t", 8) || !strncmp(line, "ShdPnd:\t", 8))
-            if (strtoull(line + 8, NULL, 16) >> (number - 1) & 1) *pending = 1;
-    }
-    fclose(file);
-    return is;
 }
 static int over(int pid) {
     siginfo_t info;

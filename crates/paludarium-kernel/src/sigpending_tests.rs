@@ -233,14 +233,14 @@ fn a_broken_pipe_adds_no_signal_to_one_that_waits_in_the_inbox() {
     inbox
         .send_pending(PendingSignal::thread(13, signals::SI_TKILL))
         .unwrap();
-    signals::broken_pipe(&mut state, &inbox);
+    inbox.send_own(&mut state, PendingSignal::thread(13, 0));
     inbox.drain(&mut state);
     let left: Vec<_> = state.pending.iter().map(|s| s.code).collect();
     assert_eq!(left, [signals::SI_TKILL]);
     // With none, it is sent; and one for the process is another.
     state.pending.clear();
     inbox.send_pending(PendingSignal::user(13, 0)).unwrap();
-    signals::broken_pipe(&mut state, &inbox);
+    inbox.send_own(&mut state, PendingSignal::thread(13, 0));
     assert_eq!(state.pending.len(), 1);
 }
 
@@ -282,7 +282,7 @@ fn a_broken_pipe_and_a_sent_sigpipe_at_once_count_as_one() {
         signals::refresh_own(&state);
         assert_eq!(task.signals(), 0);
         together(
-            || signals::broken_pipe(&mut state, &inbox),
+            || inbox.send_own(&mut state, PendingSignal::thread(13, 0)),
             || {
                 let sent = PendingSignal::thread(13, signals::SI_TKILL);
                 inbox.send_pending(sent).unwrap();

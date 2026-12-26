@@ -1014,7 +1014,7 @@ fn answer_one(c: &mut Context<'_>, group: &Weak<Group>, event: Event) -> Result<
     };
     let _apart = crate::waits::Apart::new();
     // `fanotify_get_response` waits `TASK_KILLABLE`.
-    let _sleeps = c.inbox.tif().sleep_killable();
+    let _sleeps = c.group.sleep_killable(c.inbox, c.tid);
     let _shown = c.inbox.tif().sleep_uninterruptible();
     loop {
         let ticket = c.files.readiness.token.value();

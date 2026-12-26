@@ -2332,7 +2332,7 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 // after a part, as a pipe's write does
                 // ([`crate::files::dispatch`]); the guest sees it as one.
                 if e == Errno::EPIPE {
-                    signals::broken_pipe(c.process, c.inbox);
+                    signals::broken_pipe(c);
                 }
                 return if done == 0 {
                     err(crate::files::write_error(&file, a[2], e))

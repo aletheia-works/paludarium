@@ -18,7 +18,7 @@ trait Served: Send + Sync {
 }
 impl Served for crate::ThreadGroup {
     fn send_from_outside(&self, number: i32) -> Result<(), Errno> {
-        self.send_process_from(number, 0, 0)
+        self.send_outside(number)
     }
 }
 
@@ -650,6 +650,7 @@ impl SignalInbox {
     /// It is a new thread's, though one that ended may have had it: a
     /// runtime's next program runs with the same.
     pub(crate) fn enter(&self) {
+        self.exits.store(false, Ordering::SeqCst);
         self.left.store(false, Ordering::Relaxed);
     }
     /// Whether [`Self::leave`] ran.

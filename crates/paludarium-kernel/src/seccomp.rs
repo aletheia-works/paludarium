@@ -1175,7 +1175,7 @@ pub(crate) fn wait_through_signals(c: &Context<'_>, ticket: u32) {
         return;
     };
     let end = now.saturating_add(10_000_000);
-    let _sleeps = c.inbox.tif().sleep_killable();
+    let _sleeps = c.group.sleep_killable(c.inbox, c.tid);
     if crate::waits::on(
         c.host,
         &c.files.readiness.token,

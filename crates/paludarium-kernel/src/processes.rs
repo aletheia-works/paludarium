@@ -280,7 +280,6 @@ impl Drop for TaskCharge {
 
 const SIGHUP: i32 = 1;
 pub(crate) const SIGCONT: i32 = 18;
-const SIGSTOP: i32 = 19;
 /// RLIMIT_CPU ... RLIMIT_RTTIME.
 pub(crate) const RLIMITS: usize = 16;
 const INFINITY: u64 = u64::MAX;
@@ -1661,13 +1660,18 @@ impl Processes {
                 {
                     // From outside the child's PID namespace it is forced;
                     // the init of one drops what it has no handler for.
+                    // It is sent to the thread that asked for it, for its
+                    // process.
                     let from = child.space.number(pid);
-                    let blocked = child.group.blocked(child_pid);
-                    if !child
-                        .group
-                        .drops_as_init(number, from == 0, child_pid, blocked)
-                    {
-                        let _ = child.group.send_process_from(number, from, ids.uid);
+                    let blocked = child.group.blocked(tid);
+                    if !child.group.drops_as_init(number, from == 0, tid, blocked) {
+                        let signal = signals::PendingSignal {
+                            sender: Some(from),
+                            sender_uid: Some(ids.uid),
+                            ..signals::PendingSignal::user(number, 0)
+                        };
+                        let sent = crate::targets::Sent::Thread(tid);
+                        let _ = child.group.send_process_signal_to(signal, sent);
                     }
                 }
             }
@@ -2551,19 +2555,22 @@ impl Processes {
     /// `born`. A new group stop is recorded for the parent's wait, and the
     /// parent gets SIGCHLD unless it ignores it or asked for SA_NOCLDSTOP.
     /// Under the table's lock, so a SIGCONT another process or a thread of
-    /// this one sends comes wholly before or after it. A SIGSTOP that a
-    /// SIGCONT took away after it was sent starts no stop, and false is
-    /// returned: Linux takes SIGSTOP and starts the stop under one hold of the
-    /// process's lock, so such a SIGCONT came before the SIGSTOP was taken and
-    /// discarded it. The job control signals start their stop anyway, as Linux
-    /// lets go of that lock between the two for them.
+    /// this one sends comes wholly before or after it. A stop signal that a
+    /// SIGCONT took away after it was sent starts no stop, though a thread had
+    /// taken it, and false is returned. A SIGCONT from outside the emulator
+    /// takes no such lock, so one that comes in between is looked for again
+    /// once the stop began: a later one finds the stop to end.
     pub(crate) fn job_stop(&self, pid: u32, group: &ThreadGroup, signal: i32, born: u64) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if signal == SIGSTOP && group.discarded_since(signal, born) {
+        if group.discarded_since(signal, born) {
             return false;
         }
         if !group.job_stop() {
             return true;
+        }
+        if group.discarded_since(signal, born) {
+            group.resume();
+            return false;
         }
         group.set_stop_signal(signal);
         let Some(entry) = entries.get_mut(&pid) else {
@@ -4144,7 +4151,7 @@ impl Kernel {
         };
         let traced = self.processes.traces.tracer_of(thread.tid).is_some();
         let _apart = crate::waits::Apart::new();
-        let _sleeps = self.inbox.tif().sleep_killable();
+        let _sleeps = self.group.sleep_killable(&self.inbox, thread.tid);
         let _shown = self.inbox.tif().sleep_uninterruptible();
         // The call that made the child is over: this shows the thread asleep.
         let _attached = paludarium_host::blocked::attach(self.inbox.blocked_flag());

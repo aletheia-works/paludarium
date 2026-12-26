@@ -41675,7 +41675,8 @@ static int deadline_left_case(void) {
    SCHED_GETATTR_FLAG_DL_DYNAMIC, as it wakes: made a deadline task, or given
    other parameters, before it slept or by its parent while it did. Times are
    in ms, rounded to 10; `kept` is whether the deadline is the one before. */
-struct dwake { int err; int64_t now, runtime, deadline; };
+/* `took` is how long the call was in coming back after `now`. */
+struct dwake { int err; int64_t now, took, runtime, deadline; };
 static struct dwake *dwake_seen;
 static int dwake_said[2];
 static int dwake_set(pid_t pid, int runtime, int deadline, int period) {
@@ -41696,6 +41697,8 @@ static struct dwake dwake_get(pid_t pid, int flags) {
     clock_gettime(CLOCK_MONOTONIC, &now);
     struct dwake seen = {.now = now.tv_sec * 1000000000LL + now.tv_nsec};
     seen.err = syscall(SYS_sched_getattr, pid, attr, 48, flags) ? errno : 0;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    seen.took = now.tv_sec * 1000000000LL + now.tv_nsec - seen.now;
     seen.runtime = attr[3], seen.deadline = attr[4];
     return seen;
 }
@@ -41731,8 +41734,10 @@ static int dwake_near(int64_t ns) {
     int64_t off = ns - dwake_ms(ns) * 1000000;
     return off > -3000000 && off < 3000000;
 }
+/* A task held up between its look at the clock and the call has less runtime
+   left, with no other time to show it: `took` does. */
 static int dwake_sharp(struct dwake seen, int64_t from) {
-    return seen.err || (dwake_near(seen.now - from) && dwake_near(seen.deadline - seen.now));
+    return seen.err || (seen.took < 3000000 && dwake_near(seen.now - from) && dwake_near(seen.deadline - seen.now));
 }
 static pid_t dwake_fork(void) {
     fflush(stdout);

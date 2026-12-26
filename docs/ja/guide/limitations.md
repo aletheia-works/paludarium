@@ -557,8 +557,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   返します。ない名前のあと（`/tmp/proc/self/none/..`）では、`O_CREAT` 付きの `open` が
   `EISDIR`（`O_EXCL` も付けると `EEXIST`）、その先の名前の `rename` が `EXDEV` になります。
   Linux はどちらも `ENOENT` を返します（実装中）。
-- **`.` か `..` で終わるパスの `rename`**：`EINVAL` に、`/proc` のリンクの先では
-  `ENOENT` になることがあります。Linux は `EBUSY` を返します（実装中）。
 - **別のマウント名前空間のディスクリプタの先での `link` と `rename`**：`CLONE_NEWNS` の
   `unshare` より前に開いたディスクリプタを通る `/proc/self/fd/3/name` で、どちらも成功します。
   Linux は `EXDEV` を返します（実装中）。
@@ -1789,9 +1787,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   末尾の `.`、`..`、スラッシュ、リンクの先の権限、読み取り専用のマウントを、Linux と同じように
   判定しないことがあります。リンクの先へ続くシンボリックリンクに `/.` を付けた `lstat` と、
   `O_CREAT | O_NOFOLLOW` 付きの `open` は、そこに何があっても `ENOENT` になります。どれも実装中です。
-- **`..` の名前を変えること、`/dev` と `/proc` の名前のないファイル**：`..` で終わるパスの、
-  またはそこへの `rename` は、`EINVAL`、`EISDIR`、`ENOTEMPTY` のどれかになります。Linux では
-  `EBUSY` です。`O_TMPFILE` で `/dev` を `open` すると `EOPNOTSUPP` になりますが、Linux では
+- **`/dev` と `/proc` の名前のないファイル**：`O_TMPFILE` で `/dev` を `open` すると `EOPNOTSUPP` になりますが、Linux では
   ファイルができます。`/proc/self` でも同じく `EOPNOTSUPP` で、Linux では `EPERM` です。
   proc ファイルシステムのルートを、末尾のスラッシュなしの名前で `O_TMPFILE` で開くと、`chmod` で変えたあとの
   モードではなく、最初のモードを確かめます。変えたモードなら入れるユーザーも `EACCES` になりますが、Linux では

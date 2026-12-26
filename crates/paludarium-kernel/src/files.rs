@@ -11618,6 +11618,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 ((a[0], name_path(c, a[1])?), (a[2], name_path(c, a[3])?))
             };
+            renames_no_dots(c, (old_dir, &old_raw), (new_dir, &new_raw), flags)?;
             let old = named_parent_through(c, old_dir, old_raw.clone())?;
             let new = named_parent_through(c, new_dir, new_raw.clone())?;
             let names = (queue_name(&old), queue_name(&new));
@@ -18030,6 +18031,65 @@ fn queue_path(name: &[u8]) -> Vec<u8> {
 /// A path as a call's walk takes it: the directory it starts from
 /// (`AT_FDCWD` or a descriptor) and the path as given.
 type Walk<'a> = (u64, &'a [u8]);
+/// What a rename gives when one of its paths ends in `.` or `..`, or is a root,
+/// wherever it leads: the walks to the two directories come first, then two
+/// mounts (`EXDEV`), and then the old path (`EBUSY`) and the new one, which is
+/// there for `RENAME_NOREPLACE` (`EEXIST`).
+fn renames_no_dots(c: &Context<'_>, old: Walk<'_>, new: Walk<'_>, flags: u32) -> Result<(), Errno> {
+    use crate::permissions::last_is_name;
+    // Copied before either is walked.
+    if old.1.is_empty() || new.1.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    if last_is_name(old.1) && last_is_name(new.1) {
+        return Ok(());
+    }
+    let mount = |(dir, raw): Walk<'_>| -> Result<u64, Errno> {
+        // The directory that holds the last name, as a walk comes to it.
+        let raw = crate::permissions::trimmed(raw);
+        let end = raw.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+        let holds = [&raw[..end], b"."].concat();
+        let holds = if raw.is_empty() {
+            b"/.".to_vec()
+        } else {
+            holds
+        };
+        let found =
+            lookup_linked(c, dir, holds, true).and_then(|(p, _)| path_stat(c, &p, true).map(|_| p));
+        match found {
+            Ok(p) => Ok(c.files.fs().mount_id_at(&p, true)),
+            // A directory that is gone still leads to itself and up.
+            Err(Errno::ENOENT) => mount_of_a_gone_start(c, (dir, raw))?.ok_or(Errno::ENOENT),
+            Err(e) => Err(e),
+        }
+    };
+    if mount(old)? != mount(new)? {
+        return Err(Errno(18));
+    }
+    if !last_is_name(old.1) || flags & 1 == 0 {
+        return Err(Errno(16));
+    }
+    Err(Errno::EEXIST)
+}
+/// The mount of the directory a walk by `.` and `..` alone starts from, when
+/// that directory was removed.
+fn mount_of_a_gone_start(c: &Context<'_>, (dir, raw): Walk<'_>) -> Result<Option<u64>, Errno> {
+    let mut names = raw.split(|&b| b == b'/');
+    // The last name is not walked.
+    names.next_back();
+    if raw.first() == Some(&b'/') || !names.all(|name| matches!(name, b"" | b"." | b"..")) {
+        return Ok(None);
+    }
+    let from = c.files.walk_from(dir)?;
+    let path = match &from {
+        WalkFrom::Cwd(cwd) => &cwd.path,
+        WalkFrom::Descriptor(d) => &d.path,
+    };
+    if path_stat(c, path, true).is_ok() {
+        return Ok(None);
+    }
+    Ok(WalkedMount::of(c, &from).map(|on| on.id))
+}
 /// `rename` with a name in `/dev/mqueue`, as `do_renameat2` checks it:
 /// both directories are there, each path's walk may search its way
 /// (`EACCES`), they are on one mount (`EXDEV`, before the names are

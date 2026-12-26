@@ -678,8 +678,6 @@ still follow 7.0 and are moving to master
   (`/tmp/proc/self/none/..`), an `open` with `O_CREAT` is `EISDIR`, or `EEXIST`
   with `O_EXCL`, and `rename` of a name past it `EXDEV`, where Linux gives
   `ENOENT` (in progress).
-- **`rename` of a path that ends in `.` or `..`**: it may be `EINVAL`, or `ENOENT`
-  past a link of `/proc`, where Linux gives `EBUSY` (in progress).
 - **`link` and `rename` past a descriptor of another mount namespace**: by
   `/proc/self/fd/3/name`, where the descriptor was opened before `unshare` with
   `CLONE_NEWNS`, they work, where Linux gives `EXDEV` (in progress).
@@ -2266,9 +2264,7 @@ still follow 7.0 and are moving to master
   `lstat`, and an `open` with `O_CREAT | O_NOFOLLOW`, of a symbolic link that
   leads there, with `/.` after it, is `ENOENT` whatever is there. All are being
   implemented.
-- **A rename of or onto `..`, and unnamed files in `/dev` and `/proc`**:
-  `rename` of or onto a path that ends in `..` gives `EINVAL`, `EISDIR` or
-  `ENOTEMPTY`, where Linux gives `EBUSY`. An `open` with `O_TMPFILE` of `/dev`
+- **Unnamed files in `/dev` and `/proc`**: an `open` with `O_TMPFILE` of `/dev`
   is `EOPNOTSUPP`, where Linux makes a file, and so is one of `/proc/self`,
   where Linux gives `EPERM`. One of the root of a proc file system, named with
   no slash after it, asks the mode that root started with, not the one `chmod`

@@ -159,3 +159,61 @@ fn a_mount_parameters_path_is_not_looked_up() {
     });
     assert_eq!(got, [0, 0]);
 }
+
+/// `rename` of or onto `.`, `..` or a root: both ways are walked, then come
+/// two mounts, and then the old name and the new one. The answers are Linux
+/// 7.4's (the differential case `rename_dots`).
+#[test]
+fn a_rename_takes_no_dots() {
+    let mut e = Env::new();
+    for at in [
+        "/tmp/r",
+        "/tmp/r/d",
+        "/tmp/r/d/in",
+        "/tmp/r/other",
+        "/tmp/r/gone",
+    ] {
+        assert_eq!(e.on(83, at, [0o755, 0]), 0);
+    }
+    e.make("/tmp/r/file");
+    assert_eq!(e.mount("/tmp/r/other", 0), 0);
+    assert_eq!(e.on(80, "/tmp/r", [0, 0]), 0);
+    let mut wrong = Vec::new();
+    for (old, new, flags, expected) in [
+        ("d", ".", 0, -16),
+        ("d", "d/.", 0, -16),
+        ("d/.", "name", 0, -16),
+        ("d/..", "name", 0, -16),
+        ("none", "..", 0, -16),
+        ("..", "none/name", 0, -2),
+        ("..", "file/name", 0, -20),
+        ("none/..", ".", 0, -2),
+        ("file/..", ".", 0, -20),
+        (".", "other/.", 0, -18),
+        ("other/.", "other/name", 0, -16),
+        ("/", "/tmp/r/d", 0, -16),
+        ("d", "..", 1, -17),
+        ("..", "d", 1, -16),
+        ("..", "..", 1, -16),
+        ("d", "..", 2, -16),
+        ("", "..", 0, -2),
+        ("..", "", 0, -2),
+    ] {
+        let (a, b) = (e.put(0, old), e.put(1, new));
+        let cwd = -100i64 as u64;
+        let got = e.call(316, [cwd, a, cwd, b, flags]);
+        if got != expected {
+            wrong.push(format!("{old} {new} {flags}: {got}, not {expected}"));
+        }
+    }
+    assert_eq!(e.on(80, "gone", [0, 0]), 0);
+    assert_eq!(e.on(84, "/tmp/r/gone", [0, 0]), 0);
+    for (old, new) in [(".", ".."), ("..", "."), ("..", "../x"), ("x", ".")] {
+        let got = e.two(82, old, new);
+        if got != -16 {
+            wrong.push(format!("gone {old} {new}: {got}"));
+        }
+    }
+    assert_eq!(e.stat("/tmp/r/d/in"), 0);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -3217,7 +3217,8 @@ impl crate::seq::Records for Maps {
                     usage,
                 ));
             }
-            return Ok(Some((lines, vma.end)));
+            let after = memory.vma_from(vma.end).map_or(MAPS_END, |v| v.start);
+            return Ok(Some((lines, after)));
         }
         // The gate area comes after the last VMA, while there is a space
         // (`proc_get_vma`).

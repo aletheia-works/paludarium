@@ -1196,6 +1196,10 @@ fn maps_are_gone_with_their_task() {
             let from = open(&mut e, "/proc/self/maps", 0);
             assert!(read(&mut e, from) > 0);
             assert_eq!(e.call(PREAD, [held, OUT, ROOM, 0, 0]), -3, "{file} {late}");
+            // Nothing is left past its end, unless it never had any.
+            if !late {
+                assert_eq!(read(&mut e, ended), 0, "{file}");
+            }
             assert_eq!(e.call(LSEEK, [ended, 0, 0, 0, 0]), 0, "{file} {late}");
             assert_eq!(read(&mut e, ended), -3, "{file} {late}");
         }

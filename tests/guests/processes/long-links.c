@@ -1,0 +1,89 @@
+/* Symbolic links whose text is long: how long it may be, that a name in it may
+   be longer than a file's, and what following or making a file by it gives. On
+   the root, on a tmpfs and in /dev/shm. Run as root. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int failed(long result) { return result < 0 ? errno : 0; }
+
+/* `before`, a name of `length` bytes, and `after`. */
+static char *text(const char *before, int length, const char *after) {
+    static char made[8192];
+    int at = (int)strlen(before);
+    memcpy(made, before, (size_t)at);
+    memset(made + at, 'n', (size_t)length);
+    strcpy(made + at + length, after);
+    return made;
+}
+
+static void in(const char *where) {
+    static const struct {
+        const char *before;
+        int length;
+        const char *after;
+    } texts[] = {
+        {"", 1, ""}, {"", 255, ""}, {"", 256, ""}, {"", 256, "/"}, {"", 4094, ""}, {"", 4095, ""}, {"", 4096, ""},
+        {"absent/", 256, ""}, {"", 256, "/child"}, {"./", 256, "/.."}, {"/", 256, ""}, {"file/", 256, ""},
+    };
+    char folder[64], got[8192];
+    struct stat status;
+    snprintf(folder, sizeof folder, "%s/long-links-XXXXXX", where);
+    if (!mkdtemp(folder) || chdir(folder)) {
+        printf("%s: no folder: %d\n", where, errno);
+        return;
+    }
+    close(open("file", O_WRONLY | O_CREAT, 0600));
+    for (unsigned i = 0; i < sizeof texts / sizeof *texts; i++) {
+        const char *to = text(texts[i].before, texts[i].length, texts[i].after);
+        printf("%s, %s%d%s:", where, texts[i].before, texts[i].length, texts[i].after);
+        int made = failed(symlink(to, "link"));
+        printf(" made %d", made);
+        if (made) {
+            printf("\n");
+            continue;
+        }
+        long size = readlink("link", got, sizeof got);
+        printf(", read %ld %s", size, size == (long)strlen(to) && !memcmp(got, to, (size_t)size) ? "the same" : "another");
+        int looked = failed(lstat("link", &status));
+        printf(", itself %d of %ld", looked, (long)status.st_size);
+        printf(", followed %d", failed(stat("link", &status)));
+        int fd = open("link", O_RDONLY);
+        printf(", opened %d", failed(fd));
+        if (fd >= 0) close(fd);
+        fd = open("link", O_WRONLY | O_CREAT, 0600);
+        printf(", made by it %d", failed(fd));
+        if (fd >= 0) {
+            close(fd);
+            if (unlink(to)) printf(" (left: %d)", errno);
+        }
+        fd = open("link/child", O_WRONLY | O_CREAT, 0600);
+        printf(", in it %d", failed(fd));
+        printf(", a folder by it %d", failed(mkdir("link", 0700)));
+        printf(", renamed %d", failed(rename("link", "other")));
+        printf(", removed %d\n", failed(unlink("other")));
+    }
+    if (unlink("file") || chdir(*where == '.' ? ".." : "/") || rmdir(*where == '.' ? strrchr(folder, '/') + 1 : folder)) printf("left something: %d\n", errno);
+}
+
+int main(void) {
+    char point[] = "/tmp/long-links-XXXXXX";
+    in("/tmp");
+    in("/dev/shm");
+    if (!mkdtemp(point) || mount("t", point, "tmpfs", 0, NULL)) printf("no tmpfs: %d\n", errno);
+    else {
+        if (chdir(point)) printf("no way in: %d\n", errno);
+        /* By a name that is the same in each run. */
+        in(".");
+        if (chdir("/") || umount(point)) printf("still there: %d\n", errno);
+    }
+    if (rmdir(point)) printf("left the folder: %d\n", errno);
+    printf("the end\n");
+    return 0;
+}

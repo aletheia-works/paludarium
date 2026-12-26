@@ -1132,6 +1132,8 @@ mod linux {
         listen_connect_tcp => ("listen-connect-tcp", "listen-connect", root, latest),
         // Makes a network namespace (CAP_SYS_ADMIN).
         listen_connect_unix => ("listen-connect-unix", "listen-connect", root),
+        // Mounts a tmpfs (CAP_SYS_ADMIN).
+        long_links => ("long-links", "long-links", root),
         // Of files that take CAP_SYS_ADMIN too, such as a BPF map.
         lseek_whence => ("lseek-whence", "lseek-whence", root),
         // Opens files that no one may write for writing (CAP_DAC_OVERRIDE).

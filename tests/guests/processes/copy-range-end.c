@@ -56,6 +56,24 @@ int main(void) {
                     printf("\n");
                 }
     }
+    /* The offsets are written back only if something was copied. */
+    int64_t *kept = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct rlimit all;
+    if (kept == MAP_FAILED || getrlimit(RLIMIT_FSIZE, &all)) return 1;
+    all.rlim_cur = RLIM_INFINITY;
+    if (setrlimit(RLIMIT_FSIZE, &all)) return 1;
+    for (int from = 0; from < 11; from += 5)
+        for (unsigned length = 0; length < 6; length += 5)
+            for (int side = 0; side < 3; side++) {
+                int64_t moved[2] = {from, 0};
+                if (mprotect(kept, 4096, PROT_READ | PROT_WRITE)) return 1;
+                kept[0] = from, kept[1] = 0;
+                if (mprotect(kept, 4096, PROT_READ)) return 1;
+                long copied = syscall(SYS_copy_file_range, in, side == 1 ? &moved[0] : &kept[0], out, side == 0 ? &moved[1] : &kept[1], (size_t)length, 0u);
+                printf("kept %d from %d len %u: %ld", side, from, length, copied < 0 ? -(long)errno : copied);
+                printf(" %lld %lld %lld\n", (long long)moved[0], (long long)moved[1], (long long)lseek(out, 0, SEEK_END));
+                if (ftruncate(out, 0)) return 1;
+            }
     printf("the end\n");
     return 0;
 }

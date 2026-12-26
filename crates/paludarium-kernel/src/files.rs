@@ -6814,16 +6814,22 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if copied == 0 {
         return Ok(0);
     }
+    // One that cannot be written does not keep the other from moving.
+    let mut result = Ok(copied);
     for (pointer, file, start) in [(a[1], &input.file, from), (a[3], &output.file, to)] {
-        if pointer != 0 {
+        let end = start + copied;
+        let moved = if pointer != 0 {
             c.mem
-                .write_u64(GuestAddr(pointer), start + copied)
-                .map_err(|_| Errno::EFAULT)?;
+                .write_u64(GuestAddr(pointer), end)
+                .map_err(|_| Errno::EFAULT)
         } else {
-            file.seek((start + copied) as i64, 0)?;
+            file.seek(end as i64, 0).map(|_| ())
+        };
+        if let Err(error) = moved {
+            result = Err(error);
         }
     }
-    Ok(copied)
+    result
 }
 /// `vfs_copy_file_range` of up to `count` bytes from one open file and
 /// offset to another, with the checks of Linux's generic_copy_file_checks

@@ -1768,6 +1768,21 @@ fn a_copy_stops_at_the_greatest_size_of_a_file() {
         let ret = f.ret(326, &[input, offset, output, offset + 8, len, 0]);
         assert_eq!(ret, copied, "{to:#x} {len}");
     }
+    // Each offset is written back only if something was copied, and also when
+    // the other cannot be.
+    let kept = f.ret(9, &[0, 4096, 1, 0x22, u64::MAX, 0]);
+    for (len, ret, at) in [(0, 0, 0), (5, errno(Errno::EFAULT), 5)] {
+        for kept_first in [true, false] {
+            f.mem.write_u64(GuestAddr(offset), 0).unwrap();
+            let (from, to) = if kept_first {
+                (kept, offset)
+            } else {
+                (offset, kept)
+            };
+            assert_eq!(f.ret(326, &[input, from, output, to, len, 0]), ret);
+            assert_eq!(f.mem.read_u64(GuestAddr(offset)).unwrap(), at);
+        }
+    }
     // Before the input's negative offset.
     for (to, ret) in [(END, 27), (END - 1, 22)] {
         f.mem.write_u64(GuestAddr(offset), -11i64 as u64).unwrap();

@@ -5214,6 +5214,21 @@ impl InetSocket {
         !self.datagram
     }
 
+    /// [`crate::sockets::look`] for a read. Past an urgent byte, whether
+    /// there is something to take depends on the call.
+    pub(crate) fn look(&self) -> crate::waits::Found {
+        let s = self.lock();
+        let Some(stream) = s.stream.as_ref().filter(|_| !self.datagram && !s.read_shut) else {
+            return crate::waits::Found::Other;
+        };
+        if Self::joined(&s).is_some_and(|(link, side)| link.urgent_state(side).2.is_some()) {
+            return crate::waits::Found::Other;
+        }
+        let (ready, phase) = stream.look();
+        let open = s.error.is_none() && phase == Phase::Open && !ready.read_closed;
+        // The bytes last: none come after the end.
+        crate::sockets::found(stream.queued().0 != 0, open)
+    }
     /// Receives into `buf`: `EAGAIN` while nothing has come. A failed
     /// connection gives its error once and then the end, as Linux's
     /// `tcp_recvmsg`; a socket never connected is `ENOTCONN`. Whether the

@@ -2785,6 +2785,17 @@ still follow 7.0 and are moving to master
   100,000 instructions: usually within a few milliseconds, but up to about a
   second in a loop of long repeated string instructions that the native JIT
   runs, where a step counts as one instruction.
+- **A signal right after what a call waits for**: a blocked call that finds
+  both as it runs again may do its work here, or give `EINTR` and leave what it
+  waited for to the next call. On Linux the kind of call decides. These were
+  compared with it. They do their work: a read of a pipe, TCP, UDP, an
+  `AF_UNIX` datagram socket, a terminal, inotify, fanotify, an eventfd, a
+  timerfd or a signalfd, an `accept`, a `splice` from a pipe, and a write to a
+  pipe, an eventfd or an `AF_UNIX` stream. These give `EINTR`: a read of an
+  `AF_UNIX` stream, a `connect` to an `AF_UNIX` listener without room, and a
+  write to TCP or a terminal. No other call was compared, such as `poll`,
+  `select` or `epoll_wait`, a `tee`, a `splice` that waits for room, or a read
+  of a netlink or sequenced-packet socket. Linux's order is being implemented.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and
@@ -2875,9 +2886,27 @@ still follow 7.0 and are moving to master
   counts as a voluntary context switch, where Linux counts an involuntary
   one. A task made another policy while it waits goes on up to 1 ms later,
   where Linux runs it at once.
-  Being implemented too: a blocked read or write counts its wakeup only once
-  it has moved bytes. A task that has to wait for its next period then waits
-  after it took or gave them, where Linux makes it wait before.
+  Being implemented too: only these blocked calls count their wakeup before
+  they do their work, as Linux does: a read or write of a pipe, a `splice`,
+  `tee` or `vmsplice` that waits for bytes in a pipe, a `splice` from a file or
+  a socket, a `sendfile` or a `vmsplice` that waits for room in one, a read of
+  an `AF_UNIX` stream, of TCP, of an eventfd, of inotify or of fanotify, and an
+  `accept` on an `AF_UNIX` listener. Of `msgrcv`, `semop`, `mq_receive` and
+  `mq_send`, the task that wakes them does the work, as on Linux. Any other
+  blocked call may do its work first, and so may the calls named first where
+  they end with an error or at the end of the file, or read a stream that has a
+  byte sent with `MSG_OOB` in its queue or `SO_PEEK_OFF` set. A task that has to
+  wait for its next period then waits after it took or gave something, or took a
+  pending error, where Linux makes it wait before.
+  Being implemented too: a blocked call for which something came that another
+  task took first. On Linux only the task that waited longest wakes for a read
+  or a write of a pipe and for an `accept` on an `AF_UNIX` listener, and the
+  others of the calls named first wake with all that wait; a wakeup counts
+  whoever gets what came. Here any of the tasks that wait may get it, and the
+  wakeup of a call that got nothing may not count. For that read, write or
+  `accept` it never does: where the task waited alone and one that never waited
+  took what came, Linux 7.4 makes the task wait for one more period the next
+  time something comes, and here it goes at once.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator
@@ -3426,6 +3455,9 @@ still follow 7.0 and are moving to master
   Linux would hang up. The host's own terminal is not one of
   these: the guest's standard streams on it answer only `TCGETS` and
   `TIOCGWINSZ`.
+- **`FIONREAD` after an urgent byte**: once a read of an `AF_UNIX` stream has
+  passed over a byte sent with `MSG_OOB`, Linux's `FIONREAD` still counts that
+  byte. Here it does not. Linux's count is being implemented.
 - **`FIONREAD` and `SIOCOUTQ` on the host's standard streams**: both return
   `ENOTTY`, where Linux answers for what is behind them: `FIONREAD` for a
   pipe, terminal, socket or regular file, `SIOCOUTQ` for a terminal or

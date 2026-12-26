@@ -4,6 +4,7 @@ use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, PRI, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
 use crate::socket_memory::HeldBytes;
 use crate::syscalls::{Context, Outcome};
+use crate::waits::Found;
 use paludarium_host::net::fit;
 use paludarium_host::{FileHandle, FileStat, wake_key};
 use paludarium_types::Errno;
@@ -2097,6 +2098,51 @@ pub(crate) fn endpoint(file: &Arc<dyn FileHandle>) -> Option<&SocketPairEnd> {
         any.downcast_ref::<PipeEnd>()
             .map(|pipe| pipe.endpoint.as_ref())
     })
+}
+/// What there is for a call that slept on `file`, a read (`reads`) or a
+/// write: of a pipe, or a read of an `AF_UNIX` stream, of TCP or of an
+/// eventfd. Any other is [`Found::Other`].
+pub(crate) fn look(file: &Arc<dyn FileHandle>, reads: bool) -> Found {
+    let Some(any) = file.as_any() else {
+        return Found::Other;
+    };
+    if let Some(pipe) = any.downcast_ref::<PipeEnd>() {
+        // The bytes last: none come once the writers are gone.
+        let open = if reads {
+            pipe.has_writers()
+        } else {
+            pipe.has_readers()
+        };
+        let ready = if reads {
+            pipe.unread_bytes() != 0
+        } else {
+            open && pipe.room() != 0
+        };
+        return if ready {
+            Found::First
+        } else {
+            found(false, open)
+        };
+    }
+    if !reads {
+        return Found::Other;
+    }
+    if any.is::<crate::events::EventCounter>() {
+        let readable = |(mask, ..): (u32, u64, u64)| found(mask & IN != 0, true);
+        return file.readiness().map_or(Found::Other, readable);
+    }
+    match any.downcast_ref::<SocketPairEnd>() {
+        Some(socket) => socket.look(),
+        None => crate::inet::of(file).map_or(Found::Other, crate::inet::InetSocket::look),
+    }
+}
+/// [`Found`] of a file that is `ready`, or may get so while it is `open`.
+pub(crate) fn found(ready: bool, open: bool) -> Found {
+    match (ready, open) {
+        (true, _) => Found::Ready,
+        (false, true) => Found::Nothing,
+        (false, false) => Found::Other,
+    }
 }
 /// Signals the other end of `file`, if it is a pipe, for `reason`: its
 /// read end for data (`POLL_IN`), its write end for room (`POLL_OUT`).
@@ -5143,6 +5189,21 @@ impl SocketPairEnd {
             .unwrap_or_else(PoisonError::into_inner)[self.side]
             .bytes
             .len()
+    }
+    /// [`look`] for a read. Where an urgent byte is, or was, or a peek has an
+    /// offset, whether there is something to take depends on the call.
+    fn look(&self) -> Found {
+        let sides = self.lock_sides();
+        let (own, peer) = (&sides[self.side], &sides[1 - self.side]);
+        if self.pair.kind != SOCK_STREAM
+            || own.read_shutdown
+            || own.peek_offset >= 0
+            || own.writes.iter().any(|write| write.piece != Piece::Data)
+        {
+            return Found::Other;
+        }
+        let open = own.error.is_none() && !peer.closed && !peer.write_shutdown;
+        found(!own.bytes.is_empty(), open)
     }
     /// The inode of this end's socket.
     pub(crate) fn inode(&self) -> u64 {

@@ -1072,14 +1072,21 @@ impl UnixSocket {
     fn accept(&self, c: &mut Context<'_>, nowait: bool) -> Result<Arc<Self>, Errno> {
         let file: Arc<dyn FileHandle> = self.this.upgrade().ok_or(Errno::EBADF)? as _;
         let wait = crate::sockets::deadline(c, &file, true)?;
+        let mut slept = crate::waits::Slept::default();
         loop {
             let ticket = c.files.readiness.token.value();
-            let child = {
+            let look = || match &self.lock().listen {
+                Some(listen) if listen.queue.is_empty() => crate::waits::Found::Nothing,
+                Some(_) => crate::waits::Found::First,
+                None => crate::waits::Found::Other,
+            };
+            let child = slept.attempt(c.host, look, || {
                 let mut s = self.lock();
                 let listen = s.listen.as_mut().ok_or(Errno::EINVAL)?;
-                listen.queue.pop_front()
-            };
-            if let Some(child) = child {
+                listen.queue.pop_front().ok_or(Errno::EAGAIN)
+            });
+            if !matches!(child, Err(e) if e == Errno::EAGAIN) {
+                let child = child?;
                 // A connect waiting for room may now find it.
                 self.hub.changed();
                 // The socket accept makes is the caller's (`sock_alloc`).
@@ -1095,6 +1102,7 @@ impl UnixSocket {
                 return Err(Errno::EAGAIN);
             };
             crate::events::wait(c, ticket, deadline)?;
+            slept.waited();
         }
     }
 }

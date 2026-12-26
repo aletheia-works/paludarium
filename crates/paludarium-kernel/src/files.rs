@@ -9508,10 +9508,10 @@ pub(crate) fn wait_for_read_until<T>(
     wait: crate::sockets::Wait,
     mut read: impl FnMut() -> Result<T, Errno>,
 ) -> Result<T, Errno> {
-    let mut slept = false;
+    let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = c.files.readiness.token.value();
-        match read() {
+        match slept.attempt(c.host, || crate::sockets::look(file, true), &mut read) {
             Err(e)
                 if e == Errno::EAGAIN
                     && !dontwait
@@ -9528,12 +9528,10 @@ pub(crate) fn wait_for_read_until<T>(
                     }
                     return Err(e);
                 }
-                slept = true;
+                slept.waited();
             }
             result => {
-                if slept {
-                    crate::waits::woken(c.host);
-                }
+                slept.over(c.host);
                 return result;
             }
         }
@@ -12215,11 +12213,12 @@ pub(crate) fn write_total(
     let wait = crate::sockets::deadline(c, file, false)?;
     let mut done = 0;
     let mut blocked = false;
-    let mut slept = false;
+    let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = c.files.readiness.token.value();
         let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
-        let result = write(c, done);
+        let look = || crate::sockets::look(file, false);
+        let result = slept.attempt(c.host, look, || write(c, done));
         // A pipe write that finds the pipe full signals its reader before it
         // waits, as Linux's `pipe_write`, or as it ends; after a part, which
         // signalled itself, a wait it ends is that part's.
@@ -12229,9 +12228,7 @@ pub(crate) fn write_total(
         }
         match result {
             Ok(count) => {
-                if std::mem::take(&mut slept) {
-                    crate::waits::woken(c.host);
-                }
+                slept.over(c.host);
                 done += count;
                 if count == 0 || done == total || nonblocking || !stream {
                     return Ok(done as u64);
@@ -12252,7 +12249,7 @@ pub(crate) fn write_total(
                     }
                     return if done != 0 { Ok(done as u64) } else { Err(e) };
                 }
-                slept = true;
+                slept.waited();
                 // A datagram sender with no room sleeps on until a quarter
                 // of its send buffer is free, or its time is up, when it
                 // looks once more, as Linux's `sock_alloc_send_pskb` does.

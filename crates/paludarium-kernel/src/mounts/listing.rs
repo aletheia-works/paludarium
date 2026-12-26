@@ -90,14 +90,7 @@ fn request(c: &Context<'_>, ptr: u64, by_fd: bool) -> Result<Request, Errno> {
     if size < REQ_SIZE_VER0 {
         return Err(Errno::EINVAL);
     }
-    let mut raw = vec![0; size as usize];
-    c.mem
-        .read(GuestAddr(ptr), &mut raw)
-        .map_err(|_| Errno::EFAULT)?;
-    if raw.iter().skip(REQ_SIZE_VER1 as usize).any(|&b| b != 0) {
-        return Err(E2BIG);
-    }
-    raw.resize(REQ_SIZE_VER1 as usize, 0);
+    let raw = crate::files::copy_known(c.mem, ptr, size, REQ_SIZE_VER1)?;
     let word = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap_or_default());
     let req = Request {
         fd: u32::from_le_bytes(raw[4..8].try_into().unwrap_or_default()),

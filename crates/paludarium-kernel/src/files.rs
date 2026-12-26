@@ -14138,44 +14138,63 @@ const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 const RESOLVE_BENEATH: u64 = 0x08;
 const RESOLVE_IN_ROOT: u64 = 0x10;
 const RESOLVE_CACHED: u64 = 0x20;
-/// A struct a call takes with its size, as Linux's `copy_struct_from_user`
-/// copies one whose first version is `first` bytes: a size below that is
-/// `EINVAL` and above a page `E2BIG`. What a later version adds must be zero
-/// (`E2BIG`), which `check_zeroed_user` reads a page at a time up to the
-/// first byte that is not, before the first version is copied.
+/// Looks at a struct of `size` bytes at `addr` past the `known` bytes the
+/// kernel has a use for, from the first on and a page at a time: a byte that
+/// is not 0 is `E2BIG`, a page that cannot be read before one is `EFAULT`.
+pub(crate) fn zero_past(
+    mem: &paludarium_mmu::AddressSpace,
+    addr: u64,
+    size: u64,
+    known: u64,
+) -> Result<(), Errno> {
+    const PAGE_SIZE: u64 = 4096;
+    let mut at = addr.checked_add(known).ok_or(Errno::EFAULT)?;
+    let end = addr.checked_add(size).ok_or(Errno::EFAULT)?;
+    while at < end {
+        // The page's end, which in the last page is past `u64::MAX`.
+        let next = end.min((at | (PAGE_SIZE - 1)).saturating_add(1));
+        let mut tail = vec![0; (next - at) as usize];
+        mem.read(GuestAddr(at), &mut tail)
+            .map_err(|_| Errno::EFAULT)?;
+        if tail.iter().any(|&b| b != 0) {
+            return Err(Errno(7)); // E2BIG
+        }
+        at = next;
+    }
+    Ok(())
+}
+/// The one rule for a struct a call takes with its size, as Linux's
+/// `copy_struct_from_user`: what lies past the `known` bytes is looked at
+/// first ([`zero_past`]), then those are read (`EFAULT`), the ones past a
+/// shorter struct's end 0. Which sizes a call takes, and which error another
+/// one is, is its own.
+pub(crate) fn copy_known(
+    mem: &paludarium_mmu::AddressSpace,
+    addr: u64,
+    size: u64,
+    known: u64,
+) -> Result<Vec<u8>, Errno> {
+    zero_past(mem, addr, size, known)?;
+    let mut copied = vec![0; known as usize];
+    mem.read(GuestAddr(addr), &mut copied[..size.min(known) as usize])
+        .map_err(|_| Errno::EFAULT)?;
+    Ok(copied)
+}
+/// [`copy_known`] for a struct whose first version, all that is known, is
+/// `first` bytes: a size below that is `EINVAL` and above a page `E2BIG`.
 pub(crate) fn copy_struct(
     c: &Context<'_>,
     addr: u64,
     size: u64,
     first: u64,
 ) -> Result<Vec<u8>, Errno> {
-    const PAGE_SIZE: u64 = 4096;
-    const E2BIG: Errno = Errno(7);
     if size < first {
         return Err(Errno::EINVAL);
     }
-    if size > PAGE_SIZE {
-        return Err(E2BIG);
+    if size > 4096 {
+        return Err(Errno(7)); // E2BIG
     }
-    let mut at = addr.checked_add(first).ok_or(Errno::EFAULT)?;
-    let end = addr.checked_add(size).ok_or(Errno::EFAULT)?;
-    while at < end {
-        // The page's end, which in the last page is past `u64::MAX`.
-        let next = end.min((at | (PAGE_SIZE - 1)).saturating_add(1));
-        let mut tail = vec![0; (next - at) as usize];
-        c.mem
-            .read(GuestAddr(at), &mut tail)
-            .map_err(|_| Errno::EFAULT)?;
-        if tail.iter().any(|&b| b != 0) {
-            return Err(E2BIG);
-        }
-        at = next;
-    }
-    let mut copied = vec![0; first as usize];
-    c.mem
-        .read(GuestAddr(addr), &mut copied)
-        .map_err(|_| Errno::EFAULT)?;
-    Ok(copied)
+    copy_known(c.mem, addr, size, first)
 }
 /// `openat2(dirfd, path, how, size)`, as Linux's `do_sys_openat2` takes
 /// `struct open_how` (`flags`, `mode` and `resolve`, 24 bytes in its first

@@ -494,7 +494,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 
 - `openat2` は `openat` と同じように開き（FIFO も）、`struct open_how` を Linux と同じく
   より厳しく調べます。24 バイトに満たない大きさは `EINVAL`、1 ページを超えるものや、
-  最初の版より後ろに 0 でない未知のバイトがあるものは `E2BIG` です。未知のフラグや
+  最初の版より後ろに 0 でない未知のバイトがあるものは `E2BIG` です。構造体とその大きさを
+  受け取るほかの呼び出し（`clone3`、`mount_setattr`、`listmount`、
+  `landlock_create_ruleset`、`perf_event_open`、`sched_setattr`、seccomp の `ADDFD` など）と
+  同じく、このバイトは前から順に、知っている部分より先に調べます。0 でないバイトがあれば、
+  その後ろのページが読めなくても `E2BIG`、その手前に読めないページがあれば `EFAULT` です。未知のフラグや
   `RESOLVE_*` フラグ、`O_CREAT` も `O_TMPFILE` もないのに付けたモードや許可ビットを
   超えるモード、`O_CREAT | O_DIRECTORY`、`O_DIRECTORY`・`O_NOFOLLOW`・
   `O_EMPTYPATH`・`O_CLOEXEC` 以外のフラグを伴う `O_PATH` は `EINVAL` です。

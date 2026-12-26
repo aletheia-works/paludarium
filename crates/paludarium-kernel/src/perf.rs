@@ -276,15 +276,10 @@ fn copy_attr(c: &Context<'_>, at: u64) -> Result<Attr, Errno> {
     if !(SIZE_VER0..=PAGE).contains(&size) {
         return too_big(c);
     }
-    let mut b = vec![0; size.max(SIZE)];
-    c.mem
-        .read(GuestAddr(at), &mut b[..size])
-        .map_err(|_| Errno::EFAULT)?;
-    if b.get(SIZE..size)
-        .is_some_and(|tail| tail.iter().any(|&byte| byte != 0))
-    {
-        return too_big(c);
-    }
+    let b = match crate::files::copy_known(c.mem, at, size as u64, SIZE as u64) {
+        Err(E2BIG) => return too_big(c),
+        read => read?,
+    };
     let attr = Attr {
         kind: half(&b, 0),
         given_kind: half(&b, 0),

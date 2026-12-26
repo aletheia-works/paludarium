@@ -1273,13 +1273,11 @@ fn receive(
     notifier: &Notifier,
     at: u64,
 ) -> Result<u64, Errno> {
+    crate::files::zero_past(c.mem, at, 80, 0).map_err(|error| match error {
+        E2BIG => Errno::EINVAL,
+        error => error,
+    })?;
     let mut buffer = [0u8; 80];
-    c.mem
-        .read(GuestAddr(at), &mut buffer)
-        .map_err(|_| Errno::EFAULT)?;
-    if buffer.iter().any(|&b| b != 0) {
-        return Err(Errno::EINVAL);
-    }
     loop {
         let ticket = c.files.readiness.token.value();
         {
@@ -1364,23 +1362,7 @@ fn add_fd(c: &mut Context<'_>, notifier: &Notifier, at: u64, size: usize) -> Res
     if !(ADDFD_SIZE..4096).contains(&size) {
         return Err(Errno::EINVAL);
     }
-    // `copy_struct_from_user`: what a newer, longer struct adds must be 0.
-    if size > ADDFD_SIZE {
-        let mut rest = vec![0u8; size - ADDFD_SIZE];
-        c.mem
-            .read(
-                GuestAddr(at.checked_add(ADDFD_SIZE as u64).ok_or(Errno::EFAULT)?),
-                &mut rest,
-            )
-            .map_err(|_| Errno::EFAULT)?;
-        if rest.iter().any(|&b| b != 0) {
-            return Err(E2BIG);
-        }
-    }
-    let mut raw = [0u8; ADDFD_SIZE];
-    c.mem
-        .read(GuestAddr(at), &mut raw)
-        .map_err(|_| Errno::EFAULT)?;
+    let raw = crate::files::copy_known(c.mem, at, size as u64, ADDFD_SIZE as u64)?;
     let word = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap_or_default());
     let id = u64::from_le_bytes(raw[0..8].try_into().unwrap_or_default());
     let (flags, source, target, target_flags) = (word(8), word(12), word(16), word(20));

@@ -571,9 +571,14 @@ kernel.
 
 - `openat2` opens as `openat` does (a FIFO too), with Linux's stricter
   checks of its `struct open_how`: a size below 24 bytes is `EINVAL`, above
-  a page or with unknown nonzero bytes past the first version `E2BIG`; an
-  unknown flag or `RESOLVE_*` flag, a mode without `O_CREAT` or `O_TMPFILE`
-  or with more than the permission bits, `O_CREAT | O_DIRECTORY`, and
+  a page or with unknown nonzero bytes past the first version `E2BIG`. As
+  in every call that takes a structure with its size (`clone3`,
+  `mount_setattr`, `listmount`, `landlock_create_ruleset`,
+  `perf_event_open`, `sched_setattr`, seccomp's `ADDFD` and others), those
+  bytes are looked at in order and before the part that is known, so one
+  that is not 0 is `E2BIG` though a later page cannot be read, and an
+  unreadable page before it is `EFAULT`. An unknown flag or `RESOLVE_*`
+  flag, a mode without `O_CREAT` or `O_TMPFILE` or with more than the permission bits, `O_CREAT | O_DIRECTORY`, and
   `O_PATH` with other flags than `O_DIRECTORY`, `O_NOFOLLOW`,
   `O_EMPTYPATH` and `O_CLOEXEC` are `EINVAL`. With `OPENAT2_REGULAR` it
   opens regular files alone: another file is `EFTYPE`, before any permission

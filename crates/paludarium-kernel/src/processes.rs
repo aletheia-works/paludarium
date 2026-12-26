@@ -4796,13 +4796,10 @@ impl Kernel {
         if !(48..=4096).contains(&size) {
             return too_big();
         }
-        let mut bytes = vec![0u8; size as usize];
-        mem.read(GuestAddr(address), &mut bytes)
-            .map_err(|_| Errno::EFAULT)?;
-        if bytes.iter().skip(56).any(|&b| b != 0) {
-            return too_big();
-        }
-        bytes.resize(56, 0);
+        let bytes = match crate::files::copy_known(mem, address, u64::from(size), 56) {
+            Err(Errno(7)) => return too_big(),
+            read => read?,
+        };
         let u32_at =
             |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or_default());
         let u64_at =
@@ -7754,14 +7751,7 @@ pub(crate) fn clone3_args(
     if size < VER0 {
         return Err(Errno::EINVAL);
     }
-    // copy_struct_from_user: a larger struct is fine if the rest is zero.
-    let mut bytes = vec![0; usize::try_from(size).unwrap_or(4096)];
-    mem.read(GuestAddr(address), &mut bytes)
-        .map_err(|_| Errno::EFAULT)?;
-    if bytes.iter().skip(KNOWN as usize).any(|&b| b != 0) {
-        return Err(Errno(7));
-    }
-    bytes.resize(KNOWN as usize, 0);
+    let bytes = crate::files::copy_known(mem, address, size, KNOWN)?;
     let word =
         |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap_or_default());
     let [

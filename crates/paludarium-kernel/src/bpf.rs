@@ -2706,20 +2706,7 @@ pub(crate) fn tail_zero(c: &Context<'_>, at: u64, known: usize, len: usize) -> R
     if len > PAGE_SIZE as usize {
         return Err(E2BIG);
     }
-    let mut done = known;
-    while done < len {
-        let from = at.wrapping_add(done as u64);
-        let to_the_end = (PAGE_SIZE - from % PAGE_SIZE) as usize;
-        let mut tail = vec![0; to_the_end.min(len - done)];
-        c.mem
-            .read(GuestAddr(from), &mut tail)
-            .map_err(|_| Errno::EFAULT)?;
-        if tail.iter().any(|&b| b != 0) {
-            return Err(E2BIG);
-        }
-        done += tail.len();
-    }
-    Ok(())
+    crate::files::zero_past(c.mem, at, len as u64, known as u64)
 }
 
 /// What `/proc/self/fdinfo` adds for a map, as Linux's

@@ -168,6 +168,8 @@ mod sock_diag_tests;
 mod socket_memory;
 mod sockets;
 #[cfg(test)]
+mod struct_tails_tests;
+#[cfg(test)]
 mod superblock_flags_tests;
 mod syscalls;
 mod sysctl;

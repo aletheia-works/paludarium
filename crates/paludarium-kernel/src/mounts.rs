@@ -189,13 +189,7 @@ fn wanted_change(
     if !may_mount(c, &namespaces.mnt) {
         return Err(Errno::EPERM);
     }
-    let mut raw = vec![0u8; size as usize];
-    c.mem
-        .read(GuestAddr(ptr), &mut raw)
-        .map_err(|_| Errno::EFAULT)?;
-    if raw[MOUNT_ATTR_SIZE as usize..].iter().any(|&b| b != 0) {
-        return Err(E2BIG);
-    }
+    let raw = crate::files::copy_known(c.mem, ptr, size, MOUNT_ATTR_SIZE)?;
     let word = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap_or_default());
     let (attr_set, attr_clr, propagation, userns_fd) = (word(0), word(1), word(2), word(3));
     if attr_set == 0 && attr_clr == 0 && propagation == 0 {

@@ -714,17 +714,7 @@ pub(crate) fn sys_create_ruleset(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64
     if size > 4096 {
         return Err(Errno(7)); // E2BIG
     }
-    let mut bytes = vec![0u8; size as usize];
-    c.mem
-        .read(GuestAddr(attr), &mut bytes)
-        .map_err(|_| Errno::EFAULT)?;
-    if bytes
-        .get(56..)
-        .is_some_and(|rest| rest.iter().any(|b| *b != 0))
-    {
-        return Err(Errno(7));
-    }
-    bytes.resize(56, 0);
+    let bytes = crate::files::copy_known(c.mem, attr, size, 56)?;
     let field = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
     let (handled, handled_net, scoped) = (field(0), field(8), field(16));
     if handled & !FS != 0 || handled_net & !NET != 0 || scoped & !SCOPE != 0 {

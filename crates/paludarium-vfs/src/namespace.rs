@@ -1959,6 +1959,30 @@ impl NamespacedFs {
         });
         reached.unwrap_or_else(|| self.table.boot_index(entries, path))
     }
+    /// The mount that a call on the file `path` reaches, straight or by a walk
+    /// ([`Self::quick`]): a walk by another spelling may end on a mount that the
+    /// lower filesystem does not find by it. With `missing` the file may not be
+    /// there.
+    fn reached<'a>(
+        &self,
+        entries: &'a [Entry],
+        path: &[u8],
+        follow: bool,
+        missing: bool,
+    ) -> Result<&'a Entry, Errno> {
+        // Straight, but for one that is not there, which is walked to first.
+        if self.spellings().any()
+            && self.fast_for(path)
+            && let Some((end, there)) = self.view.walk_end(path, follow)
+            && (there
+                || missing
+                    && (self.fast() || self.walk(entries, path, follow, false, true).is_err()))
+        {
+            return Ok(&entries[self.table.boot_index(entries, &end)]);
+        }
+        let loc = self.walk(entries, path, follow, missing, true)?;
+        Ok(self.entry(entries, &loc))
+    }
     /// The device of the mount that holds `loc`.
     fn device_of(&self, entries: &[Entry], loc: &Loc) -> u64 {
         match loc.at.map(|i| &entries[i].backing) {
@@ -5140,10 +5164,8 @@ impl FileSystem for NamespacedFs {
     /// those of the flags `mount` takes.
     fn statfs_flags(&self, path: &[u8]) -> u64 {
         let entries = self.table.snapshot();
-        let e = match self.walk(&entries, path, true, false, true) {
-            Ok(loc) => self.entry(&entries, &loc),
-            Err(_) => &entries[0],
-        };
+        let e = self.reached(&entries, path, true, false);
+        let e = e.unwrap_or(&entries[0]);
         let mut flags = e.flags;
         if e.read_only().mount {
             flags |= mount_flags::READONLY;
@@ -5159,10 +5181,8 @@ impl FileSystem for NamespacedFs {
             return ReadOnly::default();
         }
         // A missing last name is on its directory's mount.
-        match self.walk(&entries, path, follow, true, true) {
-            Ok(loc) => self.entry(&entries, &loc).read_only(),
-            Err(_) => ReadOnly::default(),
-        }
+        self.reached(&entries, path, follow, true)
+            .map_or_else(|_| ReadOnly::default(), Entry::read_only)
     }
     fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
         if self.fast_found(anchor, true) {

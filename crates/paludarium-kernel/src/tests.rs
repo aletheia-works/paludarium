@@ -20222,46 +20222,6 @@ mod inotify {
         assert_eq!(f.ret(207, &[ring]), 0);
         assert_eq!(events(&mut f, ifd).len(), 1);
     }
-    /// A file of a namespace's `/proc/sys` has another inode in another
-    /// namespace, which its watches hear of alone; the machine's has not.
-    #[test]
-    fn a_namespace_has_sysctls_of_its_own() {
-        let mut f = fixture();
-        for (path, flag, same) in [
-            (&b"/proc/sys/kernel/shmmni"[..], 0x0800_0000, false),
-            (b"/proc/sys/fs/mqueue", 0x0800_0000, false),
-            (b"/proc/sys/kernel/threads-max", 0x0800_0000, true),
-        ] {
-            let shown = String::from_utf8_lossy(path);
-            let name = put(&f, DATA + 0x400, path);
-            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
-            assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
-            let inode = |f: &mut Fixture| {
-                assert_eq!(f.ret(4, &[name, BUF]), 0);
-                f.mem.read_u64(GuestAddr(BUF + 8)).unwrap()
-            };
-            let before = inode(&mut f);
-            assert_eq!(f.ret(272, &[flag]), 0, "{shown}");
-            assert_eq!(inode(&mut f) == before, same, "{shown}");
-            let fd = f.ret(2, &[name, 0, 0]);
-            assert_eq!(f.ret(3, &[fd]), 0);
-            assert_eq!(events(&mut f, ifd).is_empty(), !same, "{shown}");
-            // One opened before, opened again by its link, is the same file.
-            let fd = f.ret(2, &[name, 0, 0]);
-            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
-            assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
-            let before = inode(&mut f);
-            assert_eq!(f.ret(272, &[flag]), 0, "{shown}");
-            let link = put(&f, DATA + 0x500, format!("/proc/self/fd/{fd}").as_bytes());
-            let again = f.ret(2, &[link, 0, 0]);
-            assert_eq!(f.ret(5, &[again, BUF]), 0, "{shown}");
-            let found = f.mem.read_u64(GuestAddr(BUF + 8)).unwrap();
-            assert_eq!(found, before, "{shown}");
-            assert_eq!(f.ret(3, &[again]), 0);
-            assert_eq!(events(&mut f, ifd).len(), 2, "{shown}");
-            assert_eq!(f.ret(3, &[fd]), 0);
-        }
-    }
     /// The `net` of a process opened with a slash after its name is that
     /// directory, and not a file in it.
     #[test]
@@ -20306,6 +20266,36 @@ mod inotify {
         f.kernel.files.descriptor(fd).unwrap();
         assert_eq!(held(fd).unwrap(), b"/proc");
         drop(call);
+    }
+    /// Of the files a poll looks at first it keeps those a wait is on, and
+    /// of a later look none.
+    #[test]
+    fn a_poll_holds_the_files_it_waits_on() {
+        use crate::made_events::{Holding, held};
+        let mut f = fixture();
+        let fifo = put(&f, DATA + 0x400, b"/tmp/fifo");
+        assert_eq!(f.ret(133, &[fifo, 0o10600, 0]), 0);
+        let fifo = f.ret(2, &[fifo, 2, 0]);
+        let full = f.ret(2, &[put(&f, DATA + 0x400, b"/dev/full"), 0, 0]);
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        let name = put(&f, DATA + 0x400, b"/tmp");
+        assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
+        let _shared = f.kernel.files.for_clone(true, false).unwrap();
+        for first in [true, false] {
+            let _call = Holding::of_call(7).unwrap();
+            let look = Holding::part();
+            for fd in [fifo, full] {
+                f.kernel.files.descriptor(fd).unwrap();
+                assert!(held(fd as u32).is_some());
+            }
+            look.end(first);
+            assert_eq!(held(fifo as u32).is_some(), first);
+            assert!(held(full as u32).is_none());
+        }
+        // The calls that keep nothing: dup2, sendmmsg, io_uring_enter.
+        for number in [33, 307, 426] {
+            assert!(Holding::of_call(number).is_none());
+        }
     }
     /// A system call holds the file another thread closes meanwhile: its read
     /// is told, and then the close as the call ends.
@@ -24607,8 +24597,8 @@ fn hidepid_noaccess_refuses_a_hidden_process_directory() {
 }
 /// A watch by the link of a descriptor that holds the directory of a process
 /// or its `task`, which `hidepid` hides from the caller since, is refused as
-/// in Linux 7.4 (the guest `made-events-more` compares the other files; the
-/// CI runners' 7.0 allows these), and a fanotify mark by the same rule.
+/// the guest `made-events-more` compares with Linux, and a fanotify mark by
+/// the same rule.
 #[test]
 fn a_hidden_process_is_not_watched_by_a_descriptors_link() {
     let mut f = fixture();
@@ -24646,6 +24636,29 @@ fn a_hidden_process_is_not_watched_by_a_descriptors_link() {
         }
         assert_eq!(f.ret(117, &[u64::MAX, 0, u64::MAX]), 0);
         assert_eq!(f.ret(119, &[u64::MAX, 0, u64::MAX]), 0);
+    }
+}
+/// A process that gave up root may still watch its own `fd` and `map_files`
+/// that it opened before, by the links of their descriptors.
+#[test]
+fn a_process_watches_its_own_descriptors_after_setuid() {
+    let mut f = fixture();
+    let held = ["fd", "map_files"].map(|name| {
+        let path = put(&mut f, 0x200, format!("/proc/self/{name}").as_bytes());
+        f.ret(2, &[path, 0])
+    });
+    // setresgid(65534, 65534, 65534), setresuid(65534, 65534, 65534).
+    assert_eq!(f.ret(119, &[65534; 3]), 0);
+    assert_eq!(f.ret(117, &[65534; 3]), 0);
+    // Before and after PR_SET_DUMPABLE.
+    for dumpable in [0, 1] {
+        assert_eq!(f.ret(157, &[4, dumpable]), 0);
+        for fd in held {
+            let link = put(&mut f, 0x200, format!("/proc/self/fd/{fd}").as_bytes());
+            let ifd = f.ret(294, &[0]);
+            assert_eq!(f.ret(254, &[ifd, link, 0xfff]), 1, "{fd}, {dumpable}");
+            assert_eq!(f.ret(3, &[ifd]), 0);
+        }
     }
 }
 /// A proc file system mounted read-only (`MS_RDONLY`, the option `ro`, or

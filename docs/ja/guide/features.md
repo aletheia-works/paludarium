@@ -5794,9 +5794,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `msg_default`（1〜65536）、`msgsize_max` と `msgsize_default`（128〜16 MiB）です。
   モード 0644 の通常ファイルで、IPC 名前空間を持つユーザー名前空間の root のもので、
   書くために開けるのもその root だけです（`EACCES`）。`/proc/sys` のファイルは、Linux の
-  `proc_sys_make_inode` と同じく、それぞれ自分の inode を持ち、サイズは 0 です。
-  ネットワーク、IPC、ユーザー、PID の名前空間ごとにあるファイルは、名前空間ごとに別の inode です。
-  そのため、別の sysctl からの `copy_file_range` は何も写さず、ほかのファイルシステムからは `EXDEV`
+  `proc_sys_make_inode` と同じく、それぞれ自分の inode を持ち、サイズは 0 です。そのため、
+  別の sysctl からの `copy_file_range` は何も写さず、ほかのファイルシステムからは `EXDEV`
   です。読むと、先頭から値と改行を返し、
   その先では何も返しません。先頭への書き込みは、Linux の `proc_dointvec_minmax` と同じく
   `int` を 1 つ読んで値にします。空白、あってもよい `-`、10 進の数字（`0x` の後は 16 進、

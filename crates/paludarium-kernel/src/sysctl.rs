@@ -1526,7 +1526,7 @@ pub(crate) fn entry(c: &Context<'_>, path: &[u8]) -> Option<Entry> {
 
 /// The entry `path` names, with `/proc/sys/net` that of `network`, which
 /// has none without one.
-pub(crate) fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> {
+fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> {
     if !path.starts_with(b"/proc/sys") {
         return None;
     }
@@ -1618,25 +1618,15 @@ pub(crate) fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Opt
     }
 }
 
-/// The entries of `directory`, for the caller, with the inodes of the
-/// namespaces `numbers`, or else the caller's.
-pub(crate) fn entries(
-    c: &Context<'_>,
-    directory: Directory,
-    numbers: Option<Numbers>,
-) -> Vec<DirectoryEntry> {
-    let numbers = numbers.unwrap_or_else(|| Numbers::of(c));
-    entries_of(directory, c.network().as_deref(), &numbers)
+/// The entries of `directory`, for the caller.
+pub(crate) fn entries(c: &Context<'_>, directory: Directory) -> Vec<DirectoryEntry> {
+    entries_of(directory, c.network().as_deref())
 }
 
 /// The entries of `directory`, a device directory's being `network`'s
 /// devices after `all` and `default`, all by name, as Linux's tree of
 /// them keeps them.
-fn entries_of(
-    directory: Directory,
-    network: Option<&crate::inet::Network>,
-    numbers: &Numbers,
-) -> Vec<DirectoryEntry> {
+fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> Vec<DirectoryEntry> {
     let mut devices: Vec<Vec<u8>> = vec![b"all".to_vec(), b"default".to_vec()];
     if let Some(network) = network {
         devices.extend(network.devices().iter().map(|d| d.name.clone()));
@@ -1772,7 +1762,7 @@ fn entries_of(
         )
         .map(|(name, kind, entry)| DirectoryEntry {
             name: name.to_vec(),
-            inode: entry.map_or(crate::proc_inodes::ROOT, |entry| inode(entry, numbers)),
+            inode: entry.map_or(crate::proc_inodes::ROOT, inode),
             kind,
         })
         .collect()
@@ -2257,7 +2247,7 @@ fn fanotify_line(limits: &crate::fanotify::Limits, file: Fanotify) -> Vec<u8> {
 /// not of who mounted `/proc`.
 pub(crate) fn stat(c: &Context<'_>, entry: Entry) -> FileStat {
     let mut stat = shown(c, entry);
-    stat.inode = inode(entry, &Numbers::of(c));
+    stat.inode = inode(entry);
     if stat.mode & 0o170_000 == 0o100_000 {
         stat.size = 0;
     }
@@ -2267,42 +2257,9 @@ pub(crate) fn stat(c: &Context<'_>, entry: Entry) -> FileStat {
 /// An inode number for `entry`, the same at each `stat` and another for
 /// each entry: Linux numbers each sysctl's inode as it makes it
 /// (`get_next_ino`), so only that it is its own is compared, and that of
-/// each proc file system and each namespace that has its own.
-pub(crate) fn inode(entry: Entry, numbers: &Numbers) -> u64 {
-    let namespace = match entry {
-        // The names below `net` are each network namespace's, `net` is not.
-        Entry::Net(_) => numbers.net,
-        Entry::Directory(directory) if directory.net() && !matches!(directory, Directory::Net) => {
-            numbers.net
-        }
-        Entry::Setting(_) | Entry::Directory(Directory::Mqueue) => numbers.ipc,
-        Entry::Kernel(file) if file.ipc() => numbers.ipc,
-        Entry::User(_) => numbers.user,
-        Entry::PidMax => numbers.pid,
-        _ => 0,
-    };
-    crate::proc_inodes::sysctl(entry, namespace)
-}
-/// The numbers of the namespaces whose sysctls a task sees
-/// (`struct ctl_table_set`): the machine's have none.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Numbers {
-    net: u32,
-    ipc: u32,
-    user: u32,
-    pid: u32,
-}
-impl Numbers {
-    /// The caller's.
-    pub(crate) fn of(c: &Context<'_>) -> Self {
-        let namespaces = c.group.namespaces(c.tid);
-        Self {
-            net: namespaces.net.inode,
-            ipc: namespaces.ipc.inode,
-            user: c.process.credentials.user.0.inode,
-            pid: namespaces.pid.inode,
-        }
-    }
+/// each proc file system.
+pub(crate) fn inode(entry: Entry) -> u64 {
+    crate::proc_inodes::sysctl(entry)
 }
 
 /// The status of `entry`: a directory anyone may read and search, a
@@ -2605,17 +2562,15 @@ pub(crate) fn open(
     c: &Context<'_>,
     entry: Entry,
     flags: u32,
-    numbers: Option<Numbers>,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
-    let mut found = stat(c, entry);
-    if let Some(numbers) = numbers {
-        found.inode = inode(entry, &numbers);
-    }
     let Some((value, writers)) = setting(c, entry) else {
         if crate::files::opens_to_write(flags) {
             return Err(Errno::EISDIR);
         }
-        return Ok(Arc::new(crate::proc::OwnDirectory::opened(flags, found)));
+        return Ok(Arc::new(crate::proc::OwnDirectory::opened(
+            flags,
+            stat(c, entry),
+        )));
     };
     // Mode 0200: `test_perm` gives root the owner's bits, which do not let
     // it read, and everyone else none.
@@ -2631,7 +2586,7 @@ pub(crate) fn open(
         status: crate::files::StatusFlags::opened(flags),
         value,
         writers,
-        stat: found,
+        stat: stat(c, entry),
         position: Mutex::new(0),
         flags,
     }))
@@ -3865,23 +3820,17 @@ mod tests {
             Directory::Device6(Target::Default),
         ] {
             all.push(Entry::Directory(directory));
-            let listed = entries_of(directory, None, &Numbers::default());
-            assert_eq!(
-                listed[0].inode,
-                inode(Entry::Directory(directory), &Numbers::default())
-            );
+            let listed = entries_of(directory, None);
+            assert_eq!(listed[0].inode, inode(Entry::Directory(directory)));
             for named in &listed[2..] {
                 let entry = child(directory, &named.name, None).unwrap();
-                assert_eq!(named.inode, inode(entry, &Numbers::default()), "{entry:?}");
+                assert_eq!(named.inode, inode(entry), "{entry:?}");
                 if !matches!(entry, Entry::Directory(_)) {
                     all.push(entry);
                 }
             }
         }
-        let mut inodes: Vec<u64> = all
-            .iter()
-            .map(|&entry| inode(entry, &Numbers::default()))
-            .collect();
+        let mut inodes: Vec<u64> = all.iter().map(|&entry| inode(entry)).collect();
         inodes.sort_unstable();
         inodes.dedup();
         assert_eq!(inodes.len(), all.len());
@@ -3927,10 +3876,7 @@ mod tests {
             lookup(b"/proc/sys/fs/dir-notify-enable", None),
             Some(Entry::Kernel(Kernel::DirNotifyEnable))
         );
-        assert_eq!(
-            entries_of(Directory::Fs, None, &Numbers::default()).len(),
-            19
-        );
+        assert_eq!(entries_of(Directory::Fs, None).len(), 19);
         assert_eq!(
             lookup(b"/proc/sys/fs/suid_dumpable", None),
             Some(Entry::Kernel(Kernel::SuidDumpable))
@@ -3970,14 +3916,8 @@ mod tests {
             Some(Entry::FirstUser(Item::InotifyWatch))
         );
         assert_eq!(lookup(b"/proc/sys/fs/inotify/other", None), None);
-        assert_eq!(
-            entries_of(Directory::Inotify, None, &Numbers::default()).len(),
-            5
-        );
-        assert_eq!(
-            entries_of(Directory::Fanotify, None, &Numbers::default()).len(),
-            6
-        );
+        assert_eq!(entries_of(Directory::Inotify, None).len(), 5);
+        assert_eq!(entries_of(Directory::Fanotify, None).len(), 6);
         assert_eq!(
             lookup(b"/proc/sys/fs/fanotify/max_user_marks", None),
             Some(Entry::FirstUser(Item::FanotifyMark))
@@ -3992,14 +3932,8 @@ mod tests {
             Some(Entry::Kernel(Kernel::Sem))
         );
         assert_eq!(lookup(b"/proc/sys/kernel/other", None), None);
-        assert_eq!(
-            entries_of(Directory::Sys, None, &Numbers::default()).len(),
-            7
-        );
-        assert_eq!(
-            entries_of(Directory::User, None, &Numbers::default()).len(),
-            14
-        );
+        assert_eq!(entries_of(Directory::Sys, None).len(), 7);
+        assert_eq!(entries_of(Directory::User, None).len(), 14);
         assert_eq!(
             lookup(b"/proc/sys/user/max_mnt_namespaces", None),
             Some(Entry::User(Item::Namespace(NamespaceKind::Mnt)))
@@ -4009,10 +3943,7 @@ mod tests {
             lookup(b"/proc/sys/vm/drop_caches", None),
             Some(Entry::DropCaches)
         );
-        assert_eq!(
-            entries_of(Directory::Vm, None, &Numbers::default()).len(),
-            11
-        );
+        assert_eq!(entries_of(Directory::Vm, None).len(), 11);
         assert_eq!(
             lookup(b"/proc/sys/vm/user_reserve_kbytes", None),
             Some(Entry::Kernel(Kernel::UserReserveKbytes))
@@ -4029,10 +3960,7 @@ mod tests {
             lookup(b"/proc/sys/vm/max_map_count", None),
             Some(Entry::Kernel(Kernel::MaxMapCount))
         );
-        assert_eq!(
-            entries_of(Directory::Kernel, None, &Numbers::default()).len(),
-            37
-        );
+        assert_eq!(entries_of(Directory::Kernel, None).len(), 37);
         assert_eq!(
             lookup(b"/proc/sys/kernel/keys", None),
             Some(Entry::Directory(Directory::Keys))
@@ -4041,10 +3969,7 @@ mod tests {
             lookup(b"/proc/sys/kernel/keys/root_maxbytes", None),
             Some(Entry::Keys(Keys::RootMaxbytes))
         );
-        assert_eq!(
-            entries_of(Directory::Keys, None, &Numbers::default()).len(),
-            8
-        );
+        assert_eq!(entries_of(Directory::Keys, None).len(), 8);
         assert_eq!(
             lookup(b"/proc/sys/kernel/pid_max", None),
             Some(Entry::PidMax)
@@ -4063,22 +3988,16 @@ mod tests {
             Some(Entry::Constant(Constant::ActionsAvail))
         );
         assert_eq!(lookup(b"/proc/sys/kernel/seccomp/other", None), None);
-        assert_eq!(
-            entries_of(Directory::Random, None, &Numbers::default()).len(),
-            8
-        );
+        assert_eq!(entries_of(Directory::Random, None).len(), 8);
         assert_eq!(lookup(b"/proc/system", None), None);
-        assert_eq!(
-            entries_of(Directory::Mqueue, None, &Numbers::default()).len(),
-            7
-        );
+        assert_eq!(entries_of(Directory::Mqueue, None).len(), 7);
     }
 
     /// Linux lists a directory's entries by name, its directories among its
     /// files.
     #[test]
     fn kernel_lists_its_files_and_directories_by_name() {
-        let names: Vec<Vec<u8>> = entries_of(Directory::Kernel, None, &Numbers::default())
+        let names: Vec<Vec<u8>> = entries_of(Directory::Kernel, None)
             .into_iter()
             .skip(2)
             .map(|e| e.name)
@@ -4207,7 +4126,7 @@ mod tests {
         assert_eq!(named(b"/proc/sys/net/ipv6/conf/lo/rp_filter"), None);
         assert_eq!(named(b"/proc/sys/net/ipv6/ip_forward"), None);
         let names = |d| -> Vec<Vec<u8>> {
-            entries_of(d, Some(&network), &Numbers::default())
+            entries_of(d, Some(&network))
                 .into_iter()
                 .map(|e| e.name)
                 .collect()
@@ -4252,7 +4171,7 @@ mod tests {
         assert_eq!(named(b"/proc/sys/net/ipv4/neigh/lo/gc_thresh3"), None);
         assert_eq!(named(b"/proc/sys/net/ipv4/neigh/eth0"), None);
         let names = |d| -> Vec<Vec<u8>> {
-            entries_of(d, Some(&network), &Numbers::default())
+            entries_of(d, Some(&network))
                 .into_iter()
                 .map(|e| e.name)
                 .collect()

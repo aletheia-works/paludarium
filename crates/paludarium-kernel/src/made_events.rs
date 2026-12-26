@@ -5,11 +5,8 @@
 //!
 //! One rule says when the close is told: as the last of those that keep the
 //! open file lets go of it. They are its descriptors, a pending
-//! `IOCB_CMD_POLL` or request of an io_uring, a message in flight, and what
-//! uses it now ([`hold`]): a whole system call, or the part of one that has
-//! files of its own, as the rest of the call may wait for that close. All
-//! the calls with such parts are listed at [`Holding::part`]. A directory
-//! that a path only starts from is not kept so.
+//! `IOCB_CMD_POLL` or request of an io_uring, a message in flight, and the
+//! system calls that [`Holding::of_call`] lists, while they use it.
 use crate::devices::Entry;
 use crate::files::Descriptor;
 use crate::inotify::{CLOSE_NOWRITE, CLOSE_WRITE};
@@ -20,6 +17,7 @@ use crate::processes::TaskRef;
 use crate::syscalls::Context;
 use paludarium_vfs::FileHandle;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -53,8 +51,6 @@ pub(crate) struct Again {
     /// descriptor's link needed one, else 0: only such a watch hears of a file
     /// whose name leads to another inode each time.
     linked: Arc<AtomicU64>,
-    /// The namespaces a file of `/proc/sys` is of.
-    pub(crate) sysctls: Option<crate::sysctl::Numbers>,
 }
 impl Tell for Opened {
     fn tell(&self, mask: u32) {
@@ -73,7 +69,6 @@ impl Tell for Opened {
                 _ => None,
             },
             linked: Arc::clone(&self.linked),
-            sysctls: self.sysctls,
         }
     }
     fn watched_by_link(&self) -> u64 {
@@ -97,7 +92,6 @@ pub(crate) struct Opened {
     path: Vec<u8>,
     view: Option<Arc<View>>,
     of: Of,
-    sysctls: Option<crate::sysctl::Numbers>,
     linked: Arc<AtomicU64>,
     writing: bool,
     /// It was opened with `O_PATH`, and tells nothing.
@@ -109,7 +103,7 @@ enum Of {
     /// A process's, or its thread's below `task`.
     Task(TaskRef, Option<TaskRef>),
     /// Of `/proc/sys`, some of whose names are those of the opener's
-    /// namespaces: its directory's inode.
+    /// network namespace: its directory's inode.
     Sysctl(Option<u64>),
     /// Of `/proc/sysvipc`, or of the top of `/proc` or `/dev`.
     Machine,
@@ -122,17 +116,9 @@ impl Opened {
     pub(crate) fn new(c: &Context<'_>, d: &Descriptor, flags: u32, again: Option<Again>) -> Self {
         let again = again.unwrap_or_default();
         let view = d.proc_view.clone();
-        let sysctls = (d.path.starts_with(b"/proc/sys/")).then(|| {
-            again
-                .sysctls
-                .unwrap_or_else(|| crate::sysctl::Numbers::of(c))
-        });
-        let of = if let Some(numbers) = &sysctls {
+        let of = if d.path.starts_with(b"/proc/sys/") {
             let directory = above(crate::permissions::trimmed(&d.path));
-            Of::Sysctl(
-                crate::sysctl::entry(c, directory)
-                    .map(|entry| crate::sysctl::inode(entry, numbers)),
-            )
+            Of::Sysctl(crate::sysctl::entry(c, directory).map(crate::sysctl::inode))
         } else if let Some((pid, tid)) = crate::proc::task_of(&*d.file, &d.path).or(again.task) {
             // A task that is gone has no number to find it by.
             Of::Task(pid, tid)
@@ -159,7 +145,6 @@ impl Opened {
             path: d.path.clone(),
             view,
             of,
-            sysctls,
             linked: again.linked,
             writing: paludarium_host::fs::lets_write(flags),
             path_only: flags & crate::files::O_PATH != 0,
@@ -243,29 +228,56 @@ impl Drop for Opened {
 thread_local! {
     /// The open files whose watches may hear of the system call running on
     /// this thread, by their descriptors; none while no call runs.
-    static HELD: RefCell<Option<Vec<(u32, Descriptor)>>> = const { RefCell::new(None) };
+    static HELD: RefCell<Option<Files>> = const { RefCell::new(None) };
+}
+/// The open files a call keeps: the last of each descriptor, and those that a
+/// descriptor was before `dup2` in another thread.
+#[derive(Default)]
+struct Files {
+    last: BTreeMap<u32, Descriptor>,
+    before: Vec<Descriptor>,
+}
+impl Files {
+    fn hold(&mut self, fd: u32, d: Descriptor) {
+        self.before.extend(self.last.insert(fd, d));
+    }
 }
 /// Keeps the files [`hold`] is given while a system call ([`Self::of_call`]) or
 /// a part of one ([`Self::part`]) runs; with those of the call around it.
-pub(crate) struct Holding(Option<Vec<(u32, Descriptor)>>);
+pub(crate) struct Holding(Option<Files>);
 impl Holding {
-    /// For system call `number`, until it ends: none for `io_uring_enter`,
-    /// all of whose files are its requests'.
-    pub(crate) fn of_call(number: u64) -> Option<Self> {
-        (number != crate::syscalls::nr::IO_URING_ENTER).then(Self::part)
-    }
-    /// For a part of a call that lets go of its files as it ends:
+    /// For system call `number`, until it ends, if it is one of those that
+    /// were compared with Linux 7.4. The others keep nothing here, and let go
+    /// of a file as they are done with it (`limitations.md`):
     ///
-    /// | Call | Part |
+    /// | Call | What it keeps |
     /// |---|---|
-    /// | `io_uring_enter` | a request |
-    /// | `io_submit` | a request: one that is done, or a poll that waits, which keeps its own |
-    /// | `sendmmsg` | a message |
-    /// | `poll`, `ppoll`, `select`, `pselect6` | each look after the first, whose files the wait is on |
-    ///
-    /// Any other call uses its files to its end.
+    /// | `read`, `readv`, `vmsplice` | its file |
+    /// | `poll`, `ppoll`, `select`, `pselect6` | the FIFOs and terminals it waits on ([`Self::end`]) |
+    pub(crate) fn of_call(number: u64) -> Option<Self> {
+        // read, poll, readv, select, pselect6, ppoll, vmsplice.
+        matches!(number, 0 | 7 | 19 | 23 | 270 | 271 | 278).then(Self::part)
+    }
+    /// Ends a look of a `poll` or a `select` at its files, with
+    /// [`Self::part`] made before it. Of the `first`, the call keeps those
+    /// that a wait is on; an ordinary file or `/dev/null` has no such wait.
+    pub(crate) fn end(mut self, first: bool) {
+        if first && let Some(around) = &mut self.0 {
+            HELD.with(|held| {
+                let mut held = held.borrow_mut();
+                let Some(held) = &mut *held else { return };
+                for (fd, d) in held.last.extract_if(.., |_, d| waited_on(d)) {
+                    around.hold(fd, d);
+                }
+                around
+                    .before
+                    .extend(held.before.extract_if(.., |d| waited_on(d)));
+            });
+        }
+    }
+    /// For a part of a call that lets go of its files as it ends.
     pub(crate) fn part() -> Self {
-        Self(HELD.with(|held| held.borrow_mut().replace(Vec::new())))
+        Self(HELD.with(|held| held.borrow_mut().replace(Files::default())))
     }
 }
 impl Drop for Holding {
@@ -276,25 +288,26 @@ impl Drop for Holding {
         drop(held);
     }
 }
+/// Whether a poll of `d` waits on the file: a FIFO or a pseudo-terminal.
+fn waited_on(d: &Descriptor) -> bool {
+    d.file
+        .as_any()
+        .is_some_and(|any| any.is::<crate::sockets::PipeEnd>() || any.is::<crate::pty::Slave>())
+}
 /// Keeps `d`, the open file of `fd`, until the running system call ends: also
 /// after another that `fd` was before `dup2` in another thread.
 pub(crate) fn hold(fd: u32, d: &Descriptor) {
     HELD.with(|held| {
         if let Some(held) = &mut *held.borrow_mut()
-            && (held.iter().rev().find(|(n, _)| *n == fd))
-                .is_none_or(|(_, last)| !Arc::ptr_eq(&last.file, &d.file))
+            && (held.last.get(&fd)).is_none_or(|last| !Arc::ptr_eq(&last.file, &d.file))
         {
-            held.push((fd, d.clone()));
+            held.hold(fd, d.clone());
         }
     });
 }
 /// The file [`hold`] keeps of `fd`, the last the call looked up.
 pub(crate) fn held(fd: u32) -> Option<Descriptor> {
-    HELD.with(|held| {
-        let held = held.borrow();
-        let (_, d) = held.as_ref()?.iter().rfind(|(n, _)| *n == fd)?;
-        Some(d.clone())
-    })
+    HELD.with(|held| held.borrow().as_ref()?.last.get(&fd).cloned())
 }
 /// The directory of `path`.
 fn above(path: &[u8]) -> &[u8] {

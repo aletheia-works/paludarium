@@ -21,7 +21,6 @@ pub mod nr {
     pub const SETITIMER: u64 = 38;
     pub const RT_SIGRETURN: u64 = 15;
     pub const GETPID: u64 = 39;
-    pub const IO_URING_ENTER: u64 = 426;
     pub const KILL: u64 = 62;
     pub const GETTID: u64 = 186;
     pub const TKILL: u64 = 200;
@@ -2463,8 +2462,8 @@ fn wait_ready(
         // so no change is lost.
         let ticket = c.files.readiness.token.value();
         crate::signalfd::waiting(c);
-        // The wait is on the files of the first look, which it keeps.
-        let look = (!first).then(crate::made_events::Holding::part);
+        let looked_first = first;
+        let look = crate::made_events::Holding::part();
         now.clear();
         let keyed = match keys(c, &mut now) {
             Err(e) if first => return Err(e),
@@ -2498,7 +2497,8 @@ fn wait_ready(
             asleep = keyed;
             std::mem::swap(&mut before, &mut now);
         }
-        drop(look);
+        // The wait is on the files of the first look.
+        look.end(looked_first);
         crate::events::wait(c, ticket, deadline)?;
     }
 }

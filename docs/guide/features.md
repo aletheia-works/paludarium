@@ -6903,8 +6903,7 @@ kernel.
   root may open to write (`EACCES`). Each file of `/proc/sys` has an inode
   of its own and a size of 0, as Linux's `proc_sys_make_inode` makes it,
   so `copy_file_range` into one copies nothing from another sysctl and is
-  `EXDEV` from another filesystem; those of a network, IPC, user or PID
-  namespace have other inodes than another's. A read gives the value and a newline
+  `EXDEV` from another filesystem. A read gives the value and a newline
   from the start, and nothing past it. A write at the start sets the value
   as Linux's `proc_dointvec_minmax` reads one `int`: spaces, an optional
   `-` and digits in base 10, or 16 after `0x`, or 8 after `0`, then a

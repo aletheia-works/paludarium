@@ -1136,8 +1136,6 @@ fn submit(c: &mut Context<'_>, ctx_id: u64, nr: i64, iocbpp: u64) -> Result<u64,
     let mut error = Ok(());
     let mut done = 0;
     while done < nr {
-        // A request's files are let go of as it ends: the next may wait.
-        let _held = crate::made_events::Holding::part();
         let error_here = c
             .mem
             .read_u64(GuestAddr(iocbpp.wrapping_add(8 * done)))

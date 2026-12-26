@@ -108,7 +108,7 @@ EXPENSIVE = frozenset(
         "production-wasm",
         "differential",
         "differential-jit",
-        "coverage",
+        "coverage-parts",
     }
 )
 
@@ -773,10 +773,29 @@ def runs_on(condition, needs_groups):
             or term == "needs.changes.outputs.fuzz_targets != '[]'"
         ):
             runs = False
-        # It is cancelled only as any run is, and quick's checks pass in it.
-        elif term not in ("!cancelled()", "needs.quick.result == 'success'"):
+        # It is cancelled only as any run is, and quick's checks pass in it. The
+        # coverage job runs where its parts do (check_coverage).
+        elif term not in (
+            "!cancelled()",
+            "needs.quick.result == 'success'",
+            "needs.coverage-parts.result == 'success'",
+        ):
             raise AssertionError(f"not a condition known for a run of no pull request: {term}")
     return runs
+
+
+def check_coverage(jobs):
+    """The job that adds up the coverage runs if and only if both its parts passed."""
+    rust = "needs.changes.outputs.rust == 'true' }}"
+    if jobs["coverage"] != (
+        {"changes", "coverage-parts"},
+        "${{ !cancelled() && needs.coverage-parts.result == 'success' && " + rust,
+    ):
+        raise AssertionError(
+            f"coverage must run if and only if its parts passed: {jobs['coverage']}"
+        )
+    if not jobs["coverage-parts"][1].endswith(" && " + rust):
+        raise AssertionError("coverage and its parts must run for the same changes")
 
 
 def check_merge_group(workflow):
@@ -791,6 +810,7 @@ def check_merge_group(workflow):
     if "      compile: ${{ steps.groups.outputs.compile }}\n" not in workflow:
         raise AssertionError("changes must output compile")
     jobs = workflow_jobs(workflow)
+    check_coverage(jobs)
     if jobs["stable-clippy"][1] != "needs.changes.outputs.compile == 'true'":
         raise AssertionError("stable-clippy must run if and only if the compile group is needed")
     # The two gates run in every run, and changes has no condition.

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #MISE description="The core and workspace line-coverage gates, each failing under 80 %, as in CI (x86-64 Linux)"
 set -euo pipefail
-# The same commands as the two gates of the coverage job in ci.yml and
-# quality.yml: one instrumented build and one run of each test. The core
+# The same tests and reports as the two gates of the coverage jobs in ci.yml and
+# quality.yml, in one place: one instrumented build and one run of each test. The core
 # packages' and the harness's tests run first and the core gate reports on
 # them alone; the other workspace packages' tests then add theirs and the
 # workspace gate reports on all of them (docs/design/quality.md). The

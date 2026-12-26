@@ -82,6 +82,7 @@ jobs:
       # rerun-unacquired.yml's decision, from main, after each CI run.
       - run: python3 -B scripts/ci-rerun.py --self-test
       - run: python3 -B scripts/processes-part.py --self-test
+      - run: python3 -B scripts/coverage-part.py --self-test
       # The nightly comparison on the latest kernel, and its list of known differences.
       - run: python3 -B ci/latest-kernel/differences.py --self-test
       - id: groups
@@ -511,13 +512,21 @@ jobs:
           PALUDARIUM_TEST_JIT: "1"
         run: python3 -B scripts/processes-part.py ${{ matrix.part }} --test diff_processes
 
-  coverage:
-    name: line coverage >= 80%
+  # The core and workspace gates add up what these two jobs of about the same
+  # length measured, in the coverage job below. The first runs the core tests, with
+  # most of diff_processes' cases, and the other workspace tests; the second the
+  # rest of those cases and then the three gates that count only their own tests.
+  coverage-parts:
+    name: line coverage, part ${{ matrix.part }}
     needs: [changes, quick]
     if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.rust == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     # The native results are this kernel's (docs/design/quality.md).
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       PALUDARIUM_ENCODINGS_FULL_REPLAY: '1'
       PALUDARIUM_ENCODINGS_NATIVE_OBSERVATIONS: ${{ github.workspace }}/target/encodings-guests/observe.native
@@ -535,6 +544,9 @@ jobs:
         # Retried: static.rust-lang.org downloads sometimes fail on CI.
         uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The first part builds all that the second does.
+          save-if: ${{ matrix.part == 1 }}
       - uses: ./.github/actions/guest-toolchain
         with:
           packages: musl-tools
@@ -611,12 +623,10 @@ jobs:
       # one run of each test: the core packages' and the harness's tests run
       # first and the core gate reports on their profiles alone; the
       # remaining workspace tests then add theirs and the workspace gate
-      # reports on all of them. Cargo builds the same units either way
-      # (docs/design/quality.md). --no-report also leaves the target
-      # directory as it is, as --no-clean does.
-      - name: Core package line coverage >= 80%
-        # Keep the same core production file set; fresh architectural tests live
-        # in Harness and must execute when measuring the newly shared CPU code.
+      # reports on all of them. Cargo builds the same units either way, and
+      # the same in both parts (docs/design/quality.md). --no-report also
+      # leaves the target directory as it is, as --no-clean does.
+      - name: Build the emulator's binary
         run: |
           cargo llvm-cov clean --workspace
           (
@@ -624,6 +634,12 @@ jobs:
             source <(cargo llvm-cov show-env --sh)
             cargo build --locked -p paludarium --target-dir target/llvm-cov-target
           )
+          mkdir -p target/coverage-part
+      - name: Core package tests, with this part of diff_processes
+        if: matrix.part == 1
+        # Keep the same core production file set; fresh architectural tests live
+        # in Harness and must execute when measuring the newly shared CPU code.
+        run: |
           read -r -a packages <<< "$CORE_PACKAGES"
           # diff_processes waits on timers and the network for most of its
           # time, and its cases run one at a time whatever the thread count
@@ -642,9 +658,9 @@ jobs:
           done
           # Without job control, bash starts a background command with SIGINT
           # and SIGQUIT ignored, and native guests would inherit that; perl
-          # sets them back to their defaults before it runs Cargo.
+          # sets them back to their defaults before it runs the script.
           perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec @ARGV or die "exec: $!\n"' \
-            cargo llvm-cov --no-report --locked "${packages[@]}" -p paludarium-harness --test diff_processes > target/diff-processes.log 2>&1 &
+            python3 -B scripts/processes-part.py 1 --test diff_processes --coverage target/coverage-part/cases.json > target/diff-processes.log 2>&1 &
           processes=$!
           status=0
           cargo llvm-cov --no-report --locked "${packages[@]}" -p paludarium-harness "${others[@]}" || status=$?
@@ -656,12 +672,14 @@ jobs:
           if [ "$status" != 0 ] || [ "$processes_status" != 0 ]; then
             exit 1
           fi
-          cargo llvm-cov report "${packages[@]}" -p paludarium-harness --ignore-filename-regex 'paludarium-harness/' --fail-under-lines 80
+          python3 -B scripts/coverage-part.py pack core target/coverage-part
+          python3 -B scripts/coverage-part.py pack-objects core target/coverage-part
         env:
           # Instrumented independent cases run serially; race cases still
           # launch their own host workers and retain the 30-second watchdog.
           RUST_TEST_THREADS: "1"
-      - name: Workspace line coverage >= 80%
+      - name: The other workspace packages' tests
+        if: matrix.part == 1
         run: |
           read -r -a packages <<< "$CORE_PACKAGES"
           excludes=(--exclude paludarium-harness)
@@ -671,23 +689,45 @@ jobs:
             fi
           done
           cargo llvm-cov --no-report --locked --workspace "${excludes[@]}"
-          cargo llvm-cov report --workspace --fail-under-lines 80
+          python3 -B scripts/coverage-part.py pack workspace target/coverage-part
+          python3 -B scripts/coverage-part.py pack-objects workspace target/coverage-part
         env:
           RUST_TEST_THREADS: "1"
+      - name: This part of diff_processes
+        if: matrix.part == 2
+        run: |
+          python3 -B scripts/processes-part.py 2 --test diff_processes --coverage target/coverage-part/cases.json
+          python3 -B scripts/coverage-part.py pack core target/coverage-part
+        env:
+          RUST_TEST_THREADS: "1"
+      - name: Seal what the coverage job adds up
+        run: python3 -B scripts/coverage-part.py seal target/coverage-part
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-part-${{ matrix.part }}
+          path: target/coverage-part/
+          if-no-files-found: error
+          # Its large files are compressed already.
+          compression-level: 0
+          # A part that runs again replaces its own.
+          overwrite: true
+          retention-days: 1
       - name: Wasm changed Rust components line coverage >= 80%
+        if: matrix.part == 2
         run: |
           cargo llvm-cov --locked -p paludarium-host -p paludarium-vfs -p paludarium-kernel -p paludarium-runtime -p paludarium-wasm --lib --ignore-filename-regex 'paludarium-(cpu|decoder|mmu|loader|types|jit|jit-native)/' --fail-under-lines 80 --lcov --output-path target/wasm-coverage.lcov
       - name: Retain wasm coverage observations
-        if: always()
+        if: ${{ always() && matrix.part == 2 }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: wasm-coverage-lcov
           path: target/wasm-coverage.lcov
       # A report reads every test binary left in the target directory, and
       # cleans only the packages it measures. The terminal step used to start
-      # from what the core run left, so remove what the other workspace
-      # packages' tests built above.
+      # from what the core run left, so remove what the wasm step built of the
+      # other workspace packages.
       - name: Leave only the core run's test binaries
+        if: matrix.part == 2
         run: |
           read -r -a packages <<< "$CORE_PACKAGES"
           core=" ${packages[*]} -p paludarium-harness "
@@ -701,6 +741,7 @@ jobs:
             fi
           done
       - name: Terminal target crates line coverage >= 80%
+        if: matrix.part == 2
         run: |
           cargo llvm-cov --locked -p paludarium-host -p paludarium-kernel -p paludarium-runtime -p paludarium -p paludarium-harness --lib --test diff_terminal --test command --ignore-filename-regex 'paludarium-(cpu|decoder|mmu|loader|types|vfs|jit|jit-native|harness)/' --fail-under-lines 80 --lcov --output-path target/terminal-coverage.lcov
           cargo llvm-cov report -p paludarium-host -p paludarium-kernel -p paludarium-runtime -p paludarium -p paludarium-harness --ignore-filename-regex 'paludarium-(cpu|decoder|mmu|loader|types|vfs|jit|jit-native|harness)/' | tee target/terminal-coverage-report.txt
@@ -710,6 +751,7 @@ jobs:
       # the harness builds and this run does not exercise, is left out of the
       # report as it is out of the measured lines.
       - name: Encodings CPU and Decoder line coverage >= 80%
+        if: matrix.part == 2
         run: |
           cargo llvm-cov --locked -p paludarium-cpu -p paludarium-decoder -p paludarium-harness --lib --test diff_encodings --ignore-filename-regex 'paludarium-(types|mmu|host|kernel|loader|vfs|jit|jit-native|runtime|harness)/|crates/paludarium/' --fail-under-lines 80 --lcov --output-path target/encodings-coverage.lcov
           cargo llvm-cov report -p paludarium-cpu -p paludarium-decoder -p paludarium-harness --ignore-filename-regex 'paludarium-(types|mmu|host|kernel|loader|vfs|jit|jit-native|runtime|harness)/|crates/paludarium/' | tee target/encodings-coverage-report.txt
@@ -721,7 +763,7 @@ jobs:
       # and ignored files as the lcov, so the two count the same lines; where
       # a gate prints a table, its TOTAL line is checked against them too.
       - name: Line coverage of the lcov gates
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 2 }}
         run: |
           for gate in wasm terminal encodings; do
             lcov="target/$gate-coverage.lcov"
@@ -745,26 +787,62 @@ jobs:
             echo "$line"
           done | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Retain encodings coverage observations
-        if: always()
+        if: ${{ always() && matrix.part == 2 }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: encodings-coverage-lcov
           path: target/encodings-coverage.lcov
           retention-days: 7
       - name: Retain native states even when coverage fails
-        if: always()
+        if: ${{ always() && matrix.part == 2 }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: encodings-coverage-native-observations
           path: target/encodings-guests/
           retention-days: 7
       - name: Retain terminal coverage line observations
-        if: always()
+        if: ${{ always() && matrix.part == 2 }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: terminal-coverage-lcov
           path: target/terminal-coverage.lcov
           retention-days: 7
+
+  # Adds up what the two parts measured, for the core and the workspace gate. A
+  # part that failed leaves this skipped, and coverage-part.py refuses parts that
+  # do not make up the whole.
+  coverage:
+    name: line coverage >= 80%
+    needs: [changes, coverage-parts]
+    if: ${{ !cancelled() && needs.coverage-parts.result == 'success' && needs.changes.outputs.rust == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        # Retried: static.rust-lang.org downloads sometimes fail on CI.
+        uses: ./.github/actions/rust-toolchain
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: aqua:taiki-e/cargo-llvm-cov
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-part-*
+          path: target/coverage-parts/
+      - name: Check that both parts are whole
+        run: python3 -B scripts/coverage-part.py check target/coverage-parts/coverage-part-1 target/coverage-parts/coverage-part-2
+      - name: Core package line coverage >= 80%
+        run: |
+          read -r -a packages <<< "$CORE_PACKAGES"
+          python3 -B scripts/coverage-part.py unpack core target/coverage-parts/coverage-part-{1,2}
+          cargo llvm-cov report "${packages[@]}" -p paludarium-harness --ignore-filename-regex 'paludarium-harness/' --fail-under-lines 80
+      - name: Workspace line coverage >= 80%
+        run: |
+          python3 -B scripts/coverage-part.py unpack workspace target/coverage-parts/coverage-part-{1,2}
+          cargo llvm-cov report --workspace --fail-under-lines 80
 
   # The quick stage: the expensive jobs above start only once these cheap
   # checks passed, so a head that fails them, or that a later push
@@ -820,6 +898,7 @@ jobs:
       - dependencies
       - differential
       - differential-jit
+      - coverage-parts
       - coverage
       - quick
     runs-on: ubuntu-latest

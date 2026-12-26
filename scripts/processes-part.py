@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Runs one of the two parts of diff_processes' cases, for CI's jobs that share them.
 
-    processes-part.py 1|2 --test diff_processes
+    processes-part.py 1|2 --test diff_processes [--coverage FILE]
     processes-part.py --self-test
 
 Both parts take the cases from the test binary's own list, by their place in it,
 so each case is in exactly one. It fails if the part's cases did not all run.
+With --coverage the cases run under cargo-llvm-cov, with the packages of
+CORE_PACKAGES, and FILE names them once all have run and passed.
 """
 
+import json
+import os
 import re
 import subprocess
 import sys
 
 CARGO = ["cargo", "test", "--locked", "-p", "paludarium-harness"]
+COVERAGE = ["cargo", "llvm-cov", "--no-report", "--locked"]
 TEST = ["--test", "diff_processes"]
 RESULT = re.compile(
     r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out"
@@ -20,11 +25,14 @@ RESULT = re.compile(
 # Of every OF cases, the first part takes those at these places, and the second
 # the others: the first job runs the other suites too, for about five minutes.
 OF, FIRST = 12, (0, 2, 4, 6, 8)
+# Of the coverage, the second job has three more gates with builds and tests of
+# their own, for about 15 minutes.
+FIRST_COVERAGE = (0, 1, 2, 4, 5, 6, 8, 9, 10)
 
 
-def part(cases, number):
+def part(cases, number, first=FIRST):
     """The cases of part `number`, 1 or 2."""
-    return [case for at, case in enumerate(cases) if (at % OF in FIRST) == (number == 1)]
+    return [case for at, case in enumerate(cases) if (at % OF in first) == (number == 1)]
 
 
 def listed(text):
@@ -49,9 +57,10 @@ def missing(result, wanted, every):
 def self_test():
     for count in (1, 11, 12, 13, 998):
         cases = [f"c{number}" for number in range(count)]
-        parts = [part(cases, number) for number in (1, 2)]
-        if sorted(parts[0] + parts[1]) != sorted(cases):
-            raise AssertionError(f"not every case once, of {count}")
+        for first in (FIRST, FIRST_COVERAGE):
+            parts = [part(cases, number, first) for number in (1, 2)]
+            if sorted(parts[0] + parts[1]) != sorted(cases):
+                raise AssertionError(f"not every case once, of {count}")
     if listed("a::b: test\nc: benchmark\nd: test\n\n2 tests, 1 benchmark\n") != ["a::b", "d"]:
         raise AssertionError("wrong cases listed")
     for result, right in (
@@ -73,22 +82,29 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["1", *TEST], ["2", *TEST]):
-        print(__doc__)
-        return 2
+    match sys.argv[1:]:
+        case [("1" | "2") as number, *test] if test == TEST:
+            cargo, show, first, file = CARGO, ["--nocapture"], FIRST, None
+        case [("1" | "2") as number, *test, "--coverage", file] if test == TEST:
+            packages = os.environ["CORE_PACKAGES"].split()
+            cargo = [*COVERAGE, *packages, "-p", "paludarium-harness"]
+            show, first = [], FIRST_COVERAGE
+        case _:
+            print(__doc__)
+            return 2
     every = listed(
         subprocess.run(
-            [*CARGO, *TEST, "--", "--list"], check=True, stdout=subprocess.PIPE, text=True
+            [*cargo, *TEST, "--", "--list"], check=True, stdout=subprocess.PIPE, text=True
         ).stdout
     )
-    cases = part(every, int(sys.argv[1]))
+    cases = part(every, int(number), first)
     if not cases:
         print("diff_processes lists no cases")
         return 1
-    print(f"part {sys.argv[1]}: {len(cases)} of {len(every)} cases", flush=True)
+    print(f"part {number}: {len(cases)} of {len(every)} cases", flush=True)
     result = None
     with subprocess.Popen(
-        [*CARGO, *TEST, "--", "--exact", "--nocapture", *cases], stdout=subprocess.PIPE
+        [*cargo, *TEST, "--", "--exact", *show, *cases], stdout=subprocess.PIPE
     ) as tests:
         for line in tests.stdout:
             sys.stdout.buffer.write(line)
@@ -99,8 +115,12 @@ def main():
                 result = tuple(int(number) for number in match.groups())
     why = missing(result, len(cases), len(every))
     if why:
-        print(f"part {sys.argv[1]}: {why}")
-    return 1 if why else tests.returncode
+        print(f"part {number}: {why}")
+        return 1
+    if file and tests.returncode == 0:
+        with open(file, "w", encoding="utf-8") as out:
+            json.dump({"part": int(number), "every": every, "ran": cases}, out, indent=1)
+    return tests.returncode
 
 
 if __name__ == "__main__":

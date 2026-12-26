@@ -83,6 +83,8 @@ mod extack_tests;
 mod fanotify;
 mod fasync;
 mod fifo;
+#[cfg(test)]
+mod fifo_link_tests;
 mod files;
 mod filesystems;
 mod hugetlb;

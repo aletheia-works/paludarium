@@ -1235,7 +1235,12 @@ impl FileHandle for PipeEnd {
         Err(Errno::ESPIPE)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
-        Ok(self.attributes.stat(self.inode))
+        let mut stat = self.attributes.stat(self.inode);
+        // A FIFO's file has the names its folders give it.
+        if let Some(links) = self.closing().and_then(|opened| opened.links()) {
+            stat.links = links;
+        }
+        Ok(stat)
     }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.attributes.set_mode(mode);

@@ -261,6 +261,10 @@ impl Closing {
         self.in_use = in_use;
         self
     }
+    /// How many names the FIFO opened has now, where it is known by itself.
+    pub(crate) fn links(&self) -> Option<u64> {
+        self.in_use.links()
+    }
     /// The mount the FIFO was opened on.
     pub(crate) fn mount(&self) -> Option<&paludarium_vfs::HeldMount> {
         self.mount.as_ref()

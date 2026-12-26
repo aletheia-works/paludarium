@@ -100,15 +100,28 @@ pub(crate) struct InUse {
     _mount: Option<paludarium_vfs::MountPin>,
     /// Once the file has no name left, a remount of its whole file system
     /// read-only is `EBUSY`.
-    _file: Option<paludarium_vfs::KeptFile>,
+    file: Option<paludarium_vfs::KeptFile>,
 }
 impl InUse {
+    /// How many names the file has now, where it is known by itself.
+    pub(crate) fn links(&self) -> Option<u64> {
+        self.file.as_ref().map(paludarium_vfs::KeptFile::links)
+    }
+    /// [`Self::at`] of the FIFO at `path`, also on a file system from start-up,
+    /// as its pipe tells of the file ([`Self::links`]).
+    pub(crate) fn of_fifo(fs: &dyn FileSystem, path: &[u8]) -> Self {
+        let file = fs.file_itself(path, true);
+        Self {
+            file,
+            ..Self::at(fs, path)
+        }
+    }
     /// The one at `path` in `fs`, a last symbolic link followed.
     pub(crate) fn at(fs: &dyn FileSystem, path: &[u8]) -> Self {
         let mount = fs.held_mount(path, true);
         Self {
             _mount: mount.as_ref().map(paludarium_vfs::HeldMount::pin),
-            _file: fs.kept_file(path, true),
+            file: fs.kept_file(path, true),
         }
     }
 }
@@ -2807,6 +2820,9 @@ impl FileSystem for CoherentFs {
     }
     fn kept_file(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::KeptFile> {
         self.inner.kept_file(path, follow)
+    }
+    fn file_itself(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::KeptFile> {
+        self.inner.file_itself(path, follow)
     }
     fn any_read_only(&self) -> bool {
         self.inner.any_read_only()

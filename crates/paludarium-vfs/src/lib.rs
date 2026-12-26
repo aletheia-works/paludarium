@@ -414,6 +414,11 @@ pub trait FileSystem: HostFs {
     fn kept_file(&self, _path: &[u8], _follow: bool) -> Option<KeptFile> {
         None
     }
+    /// [`Self::kept_file`] on a file system from start-up too, whose files
+    /// nothing else asks to be kept.
+    fn file_itself(&self, _path: &[u8], _follow: bool) -> Option<KeptFile> {
+        None
+    }
     /// The path of the file numbered `inode` on the in-memory file system
     /// that holds `anchor`, as a tmpfs file handle decoded on that mount
     /// reaches the file: `None` when `anchor` is on another file system, or
@@ -491,7 +496,14 @@ const SHORT_SYMLINK_LEN: usize = 128;
 /// ([`FileSystem::kept_file`]).
 #[derive(Clone)]
 pub struct KeptFile {
-    _node: Arc<dyn std::any::Any + Send + Sync>,
+    node: Arc<Mutex<Node>>,
+}
+impl KeptFile {
+    /// How many names it has now, none once it is removed.
+    #[must_use]
+    pub fn links(&self) -> u64 {
+        lock(&self.node).links
+    }
 }
 /// An inode's part of its file system's [`Usage`], given back when it goes.
 struct Charge {

@@ -360,6 +360,12 @@ impl FileSystem for MountedFs {
         let (_, fs, p) = self.route(&p)?;
         Ok((fs.open(&p, f, m)?, Some(device)))
     }
+    fn file_itself(&self, p: &[u8], follow: bool) -> Option<KeptFile> {
+        let p = self.resolve(p, follow, false).ok()?;
+        let (i, _, relative) = self.route(&p).ok()?;
+        let memory = i == self.mounts.len();
+        memory.then(|| self.shared.base.file_itself(&relative, false))?
+    }
     /// Of a path that leads nowhere, by the path itself.
     fn device_at(&self, p: &[u8], follow: bool) -> u64 {
         self.resolve(p, follow, true)

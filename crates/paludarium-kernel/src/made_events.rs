@@ -6,10 +6,10 @@
 //! One rule says when the close is told: as the last of those that keep the
 //! open file lets go of it. They are its descriptors, a pending
 //! `IOCB_CMD_POLL` or request of an io_uring, a message in flight, and what
-//! uses it now ([`hold`]): a whole system call, but in `io_uring_enter` one
-//! request and in `sendmmsg` one message, as the rest of the call may wait
-//! for that close ([`Holding`]). A directory that a path only starts from is
-//! not kept, as the walk lets go of it at once.
+//! uses it now ([`hold`]): a whole system call, or the part of one that has
+//! files of its own, as the rest of the call may wait for that close. All
+//! the calls with such parts are listed at [`Holding::part`]. A directory
+//! that a path only starts from is not kept so.
 use crate::devices::Entry;
 use crate::files::Descriptor;
 use crate::inotify::{CLOSE_NOWRITE, CLOSE_WRITE};
@@ -53,6 +53,8 @@ pub(crate) struct Again {
     /// descriptor's link needed one, else 0: only such a watch hears of a file
     /// whose name leads to another inode each time.
     linked: Arc<AtomicU64>,
+    /// The namespaces a file of `/proc/sys` is of.
+    pub(crate) sysctls: Option<crate::sysctl::Numbers>,
 }
 impl Tell for Opened {
     fn tell(&self, mask: u32) {
@@ -71,6 +73,7 @@ impl Tell for Opened {
                 _ => None,
             },
             linked: Arc::clone(&self.linked),
+            sysctls: self.sysctls,
         }
     }
     fn watched_by_link(&self) -> u64 {
@@ -80,7 +83,7 @@ impl Tell for Opened {
             // Another thread's watch may have numbered it just now.
             let _ = (self.linked).compare_exchange(0, next, Ordering::SeqCst, Ordering::SeqCst);
         }
-        self.linked_device()
+        self.linked_device(self.linked.load(Ordering::SeqCst))
     }
 }
 /// An open file description of such a file, which its descriptors share:
@@ -94,6 +97,7 @@ pub(crate) struct Opened {
     path: Vec<u8>,
     view: Option<Arc<View>>,
     of: Of,
+    sysctls: Option<crate::sysctl::Numbers>,
     linked: Arc<AtomicU64>,
     writing: bool,
     /// It was opened with `O_PATH`, and tells nothing.
@@ -118,12 +122,16 @@ impl Opened {
     pub(crate) fn new(c: &Context<'_>, d: &Descriptor, flags: u32, again: Option<Again>) -> Self {
         let again = again.unwrap_or_default();
         let view = d.proc_view.clone();
-        let of = if d.path.starts_with(b"/proc/sys/") {
+        let sysctls = (d.path.starts_with(b"/proc/sys/")).then(|| {
+            again
+                .sysctls
+                .unwrap_or_else(|| crate::sysctl::Numbers::of(c))
+        });
+        let of = if let Some(numbers) = &sysctls {
             let directory = above(crate::permissions::trimmed(&d.path));
-            let numbers = crate::sysctl::Numbers::of(c);
             Of::Sysctl(
                 crate::sysctl::entry(c, directory)
-                    .map(|entry| crate::sysctl::inode(entry, &numbers)),
+                    .map(|entry| crate::sysctl::inode(entry, numbers)),
             )
         } else if let Some((pid, tid)) = crate::proc::task_of(&*d.file, &d.path).or(again.task) {
             // A task that is gone has no number to find it by.
@@ -151,6 +159,7 @@ impl Opened {
             path: d.path.clone(),
             view,
             of,
+            sysctls,
             linked: again.linked,
             writing: paludarium_host::fs::lets_write(flags),
             path_only: flags & crate::files::O_PATH != 0,
@@ -158,11 +167,13 @@ impl Opened {
     }
     /// Whether its name leads to another inode each time.
     fn named_anew(&self) -> bool {
-        matches!(self.of, Of::Task(..) | Of::Gone) && crate::files::in_net(&self.path)
+        matches!(self.of, Of::Task(..) | Of::Gone)
+            && crate::files::in_net(crate::permissions::trimmed(&self.path))
     }
-    /// The device its own watches are kept by ([`Tell::watched_by_link`]).
-    fn linked_device(&self) -> u64 {
-        self.device | self.linked.load(Ordering::SeqCst) << 32
+    /// The device its own watches are kept by ([`Tell::watched_by_link`]),
+    /// as the inode `linked`.
+    fn linked_device(&self, linked: u64) -> u64 {
+        self.device | linked << 32
     }
     fn told(&self, mask: u32, opened: bool) {
         let notify = &self.caches.notify;
@@ -176,12 +187,14 @@ impl Opened {
             return;
         };
         let device = self.device;
+        // Once: a first watch by a link may come between.
+        let linked = self.linked.load(Ordering::SeqCst);
         let path = crate::permissions::trimmed(&self.path);
         let name = &path[(above(path).len() + 1).min(path.len())..];
         notify.made_event(
             self.directory().map(|inode| ((device, inode), name)),
-            (self.linked_device(), &stat),
-            self.named_anew() && self.linked.load(Ordering::SeqCst) == 0,
+            (self.linked_device(linked), &stat),
+            linked == 0 && self.named_anew(),
             mask,
             (opened, crate::files::name_gone(&*file, &self.path)),
         );
@@ -232,11 +245,26 @@ thread_local! {
     /// this thread, by their descriptors; none while no call runs.
     static HELD: RefCell<Option<Vec<(u32, Descriptor)>>> = const { RefCell::new(None) };
 }
-/// While a system call runs, or a part of one that has files of its own,
-/// which keeps the files [`hold`] is given; with those of the call around it.
+/// Keeps the files [`hold`] is given while a system call ([`Self::of_call`]) or
+/// a part of one ([`Self::part`]) runs; with those of the call around it.
 pub(crate) struct Holding(Option<Vec<(u32, Descriptor)>>);
 impl Holding {
-    pub(crate) fn new() -> Self {
+    /// For system call `number`, until it ends: none for `io_uring_enter`,
+    /// all of whose files are its requests'.
+    pub(crate) fn of_call(number: u64) -> Option<Self> {
+        (number != crate::syscalls::nr::IO_URING_ENTER).then(Self::part)
+    }
+    /// For a part of a call that lets go of its files as it ends:
+    ///
+    /// | Call | Part |
+    /// |---|---|
+    /// | `io_uring_enter` | a request |
+    /// | `io_submit` | a request: one that is done, or a poll that waits, which keeps its own |
+    /// | `sendmmsg` | a message |
+    /// | `poll`, `ppoll`, `select`, `pselect6` | each look after the first, whose files the wait is on |
+    ///
+    /// Any other call uses its files to its end.
+    pub(crate) fn part() -> Self {
         Self(HELD.with(|held| held.borrow_mut().replace(Vec::new())))
     }
 }

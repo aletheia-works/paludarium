@@ -148,6 +148,19 @@ pub(super) fn entered(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(
     }
     Ok(())
 }
+/// What a file of a task's directory, held open, asks of the task at `path`
+/// where a path leads to the file itself and not by its name: the process's
+/// own directory and its `task` whether the `/proc` hides it, and `fdinfo` and
+/// what is in it to read the task. None when the task is gone.
+pub(super) fn held_permission(c: &Context<'_>, path: &TaskPath) -> Option<Result<(), Errno>> {
+    let task = found(c, path).ok()?;
+    Some(match path.entry {
+        TaskEntry::Directory | TaskEntry::Threads => {
+            hidden(c, &task, path).and_then(|()| entered(c, &task, path))
+        }
+        entry => check(c, &task, entry),
+    })
+}
 /// Whether a walk may go on from `task`'s own directory at `path`: from the
 /// process's as [`entered`] tells, from `fd` and `map_files` as their mode lets, and from
 /// `fdinfo` for who may read the task. The others are open to all.

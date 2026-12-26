@@ -212,8 +212,11 @@ still follow 7.0 and are moving to master
   file where it was; and `icmp_ratelimit` and IPv6's `icmp/ratelimit` read
   back a negative value as written
   (e955f14fa846) and refuse one past `INT_MAX` (`EINVAL`, afdf35cfae0d), where 7.0 shows the first as
-  a large number and cuts the second to 32 bits. Unit tests check these; the differential tests do not compare
-  them.
+  a large number and cuts the second to 32 bits; and `inotify_add_watch` by
+  the link of a descriptor that holds the directory of a process, or its
+  `task`, which `hidepid` hides from the caller is `EPERM` (`hidepid=1`) or
+  `ENOENT` (`hidepid=2`) as in Linux 7.4, where 7.0 allows it. Unit tests
+  check these; the differential tests do not compare them.
 - **Where Linux 7.0 differs in `sched_setattr` and `seccomp`**: these follow
   Linux master, and the unit tests alone check them. A utilization clamp past
   1024 other than -1 is `EINVAL` (8127ec8458df; 7.0 takes the other negative
@@ -2865,7 +2868,12 @@ still follow 7.0 and are moving to master
   again, where Linux, whose name leads to a new inode by then, makes another;
   the close of a pseudo-terminal's master, which takes the slave's name, tells
   no watch of the removal, where Linux tells `/dev/pts`'s `IN_DELETE`, and the
-  slave's `IN_DELETE_SELF` and `IN_IGNORED` at its last close;
+  slave's `IN_DELETE_SELF` and `IN_IGNORED` at its last close; a slave that
+  `TIOCCONS` gave the console's output tells its close with its last
+  descriptor, where Linux's waits for the end of that too; a file of `/dev`
+  opened by a bind mount after `pivot_root` to a root without that name has
+  the device of the new root, so a watch by that place does not hear of one
+  opened before, as on Linux it does;
   and of the files the kernel makes in `/proc` and `/dev`, a `truncate` by a
   path and a change of the mode, the owner or the times tell no watch, where
   Linux tells the file's and its directory's (`IN_MODIFY`, `IN_ATTRIB`, or
@@ -3005,7 +3013,11 @@ still follow 7.0 and are moving to master
   their user too: the workers that run requests, of which there are none here,
   and the one `IORING_SETUP_SQPOLL` asks for, a flag refused here (`EINVAL`).
   The kernel's own threads take some of `kernel.threads-max` there.
-- **Namespaces**: `/proc/sys/user` has no `max_binfmt_misc_interpreters`, as
+- **Namespaces**: a file of `/proc/sys` opened again by its descriptor's
+  link, once the caller is in another namespace, has its own inode as on
+  Linux, but the value of the new namespace, where Linux gives that of the
+  one it was opened in; a directory there lists the names of the new one
+  too. This is being implemented. `/proc/sys/user` has no `max_binfmt_misc_interpreters`, as
   there is no binfmt_misc. The first user namespace's limits start from
   the 4 GiB `sysinfo` reports, not the host's memory, as do the first
   process's `RLIMIT_NPROC` and `RLIMIT_SIGPENDING`; Linux starts them from

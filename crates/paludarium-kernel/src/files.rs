@@ -2255,7 +2255,7 @@ impl Files {
     }
     /// [`Self::descriptor`] for a call that does not keep the file until it
     /// ends ([`Self::hold`]).
-    fn unheld(&self, fd: u64) -> Result<Descriptor, Errno> {
+    pub(crate) fn unheld(&self, fd: u64) -> Result<Descriptor, Errno> {
         let d = self
             .fds
             .lock()
@@ -2638,10 +2638,13 @@ impl Files {
             return Ok(None);
         }
         let root = self.root();
+        // The mount the working directory or the root is on.
+        let mut started = None;
         let (at, task, at_root) = if p.first() == Some(&b'/') {
             if root == b"/" {
                 return Ok(None);
             }
+            started = self.on.lock().unwrap_or_else(PoisonError::into_inner).root;
             (root.clone(), self.root_task(), true)
         } else if p.is_empty() || dir as i32 != -100 {
             let Ok(d) = self.starting_descriptor(dir) else {
@@ -2656,13 +2659,18 @@ impl Files {
             let at_root = at == root;
             (at, task, at_root)
         } else {
-            let Cwd { path, task, .. } = self.current_cwd();
+            let Cwd { path, task, on, .. } = self.current_cwd();
+            started = on;
             let at_root = path == root;
             (path, task, at_root)
         };
         let Some(task) = task.filter(crate::proc::Held::gone) else {
             return Ok(None);
         };
+        // Its proc file system is the call's, as a descriptor's is.
+        if let Some(place) = started.and_then(|on| self.namespaced().generated_on(on, &at)) {
+            enter_view(&place);
+        }
         let Some(mut below) = below_task(&at) else {
             return Ok(None);
         };
@@ -5112,9 +5120,10 @@ pub(crate) fn watched(
         return Err(Errno::ENOTDIR);
     }
     may_watch(c, &stat, held.as_ref())?;
-    let device = held
-        .and_then(|d| d.told)
-        .map_or(device, |told| told.watched_by_link());
+    // `held` goes whole at the end: it may be the last of the file, whose
+    // close is told by its status.
+    let told = held.as_ref().and_then(|d| d.told.as_ref());
+    let device = told.map_or(device, |told| told.watched_by_link());
     Ok(((device, stat.inode), kind, is_directory))
 }
 /// What [`named`] gives.
@@ -5147,10 +5156,35 @@ pub(crate) fn may_watch(
     stat: &FileStat,
     held: Option<&Descriptor>,
 ) -> Result<(), Errno> {
-    match held.and_then(gone_directory) {
-        Some(end) => end.permission(c, stat, 4),
-        None => crate::permissions::permission(&c.process.credentials, stat, 4),
+    if let Some(d) = held {
+        if let Some(end) = gone_directory(d) {
+            return end.permission(c, stat, 4);
+        }
+        if let Some(asked) =
+            crate::proc_mounts::viewing(d.proc_view.clone(), || held_task_permission(c, d))
+        {
+            asked?;
+        }
     }
+    crate::permissions::permission(&c.process.credentials, stat, 4)
+}
+/// What the file of a task's directory that `d` holds asks of its task before
+/// its mode is looked at, whatever its name leads to by now: none for one
+/// that asks nothing.
+fn held_task_permission(c: &Context<'_>, d: &Descriptor) -> Option<Result<(), Errno>> {
+    use crate::proc::TaskEntry;
+    let path = crate::proc::task_path(&d.path, c.process.pid, c.tid, true)?;
+    match path.entry {
+        TaskEntry::DescriptorInfo(_) | TaskEntry::DescriptorInfos | TaskEntry::Threads => {}
+        TaskEntry::Directory if path.tid.is_none() => {}
+        TaskEntry::Comm if path.tid.is_some() => {}
+        _ => return None,
+    }
+    const ESRCH: Errno = Errno(3);
+    if held_inode(d).is_some_and(|inode| inode.task_gone(c.processes)) {
+        return Some(Err(ESRCH));
+    }
+    Some(tasks::held_permission(c, &path).unwrap_or(Err(ESRCH)))
 }
 /// What `fanotify_mark` marks (`fanotify_find_path`): the file the path at
 /// `ptr` names from `dir` (the last symbolic link itself without `follow`, a
@@ -6239,7 +6273,8 @@ fn directory_entries(
         _ if let Some(crate::sysctl::Entry::Directory(directory)) =
             crate::sysctl::entry(c, &d.path) =>
         {
-            crate::sysctl::entries(c, directory)
+            let numbers = (d.told.as_ref()).and_then(|told| told.again().sysctls);
+            crate::sysctl::entries(c, directory, numbers)
         }
         _ if crate::proc::is_sysvipc(&d.path) => crate::proc::sysvipc_entries(),
         _ if let Some(path) = task => {
@@ -16323,7 +16358,9 @@ fn open_path(
             Arc::new(directory.of_inode(owner))
         }
     } else if let Some(entry) = crate::sysctl::entry(c, p) {
-        crate::sysctl::open(c, entry, flags)?
+        // One opened again is of the namespaces it was opened in.
+        let numbers = REOPENED.with_borrow(|reopened| (reopened.as_ref()?.2.as_ref()?).sysctls);
+        crate::sysctl::open(c, entry, flags, numbers)?
     } else if crate::proc::is_sysvipc(p) {
         if opens_to_write(flags) {
             return Err(Errno::EISDIR);

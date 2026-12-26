@@ -3543,9 +3543,7 @@ impl Kernel {
         aio::progress(&ctx);
         ctx.files.call_begins();
         let outcome = {
-            // `io_uring_enter` may wait for what one of its requests closed:
-            // each request keeps its own files.
-            let _held = (number != syscalls::nr::IO_URING_ENTER).then(made_events::Holding::new);
+            let _held = made_events::Holding::of_call(number);
             handler(&mut ctx, args)
         };
         ctx.files.call_ends();

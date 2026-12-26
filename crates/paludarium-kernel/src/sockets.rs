@@ -1639,7 +1639,7 @@ fn send_messages(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         // A message's files are the receiver's once it went, while the next
         // one may wait.
         let went = {
-            let _held = crate::made_events::Holding::new();
+            let _held = crate::made_events::Holding::part();
             route(c, 46, [a[0], entry, flags, 0, 0, 0])
         };
         let result = went.and_then(|bytes| {

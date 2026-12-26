@@ -19,6 +19,7 @@
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -117,6 +118,11 @@ static int asleep(struct waiting *w) {
         if (b[n] = 0, strstr(b, ") S ")) return 1;
     }
     return 0;
+}
+/* The thread that will sleep, once it says which it is. */
+static int tid_of(_Atomic int *of) {
+    while (!*of) usleep(1000);
+    return *of;
 }
 static void closed_while_waited(int fd, int by, const char *text) {
     static const char *const names[] = {"read", "readv", "poll"};
@@ -297,7 +303,9 @@ static void elsewhere(const char *path, int flags) {
     stat(path, &here);
     int pid = fork();
     if (pid == 0) {
-        int fd = unshare(flags) ? -1 : open(path, O_RDONLY);
+        int no = unshare(flags), inner = !no && (flags & CLONE_NEWPID) ? fork() : 0;
+        if (inner) waitpid(inner, &no, 0), _exit(no != 0);
+        int fd = no ? -1 : open(path, O_RDONLY);
         fstat(fd, &there), write(to[1], &there, sizeof there);
         _exit(fd < 0 ? 1 : 0);
     }
@@ -307,6 +315,94 @@ static void elsewhere(const char *path, int flags) {
     close(to[0]), close(to[1]);
     printf("  failed %d, the same inode %d\n", status != 0, here.st_ino == there.st_ino && here.st_dev == there.st_dev);
     told("opened there", 0), used(path), unwatch();
+}
+/* A file opened again by its link once the opener is in another namespace. */
+static void again_elsewhere(const char *path, int flags) {
+    struct stat here, there = {0};
+    char title[96], link[64], b[1];
+    int to[2];
+    pipe(to);
+    sprintf(title, "%s, opened again in another namespace", path);
+    both(title, path);
+    int fd = open(path, O_RDONLY);
+    told("open", fd), fstat(fd, &here);
+    int pid = fork();
+    if (pid == 0) {
+        sprintf(link, "/proc/self/fd/%d", fd);
+        int other = unshare(flags) ? -1 : open(link, O_RDONLY);
+        fstat(other, &there), write(to[1], &there, sizeof there);
+        pread(other, b, 1, 0);
+        _exit(other < 0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0), read(to[0], &there, sizeof there);
+    close(to[0]), close(to[1]);
+    printf("  failed %d, the same inode %d\n", status != 0, here.st_ino == there.st_ino && here.st_dev == there.st_dev);
+    told("opened again there", 0);
+    long r = close(fd);
+    told("closed", r), unwatch();
+}
+/* The working directory in a process that is gone, with its device. */
+static void in_gone(const char *name) {
+    char b[1], path[64], title[64];
+    struct stat before, after = {0};
+    int hold[2];
+    pipe(hold);
+    int pid = fork();
+    if (pid == 0) close(hold[1]), read(hold[0], b, 1), _exit(0);
+    sprintf(path, "/proc/%d/%s", pid, name);
+    sprintf(title, "the working directory in a process's %s, which ends", name);
+    both(title, path);
+    long r = chdir(path);
+    stat(".", &before), told("there", r);
+    close(hold[0]), close(hold[1]), waitpid(pid, NULL, 0), told("ended", 0);
+    r = stat(".", &after), printf("  stat %d, the same file %d %d\n", r < 0 ? errno : 0, before.st_dev == after.st_dev, before.st_ino == after.st_ino);
+    int fd = open(".", O_RDONLY);
+    told("open", fd);
+    r = fstat(fd, &after), printf("  fstat %d, the same file %d %d\n", r < 0 ? errno : 0, before.st_dev == after.st_dev, before.st_ino == after.st_ino);
+    r = close(fd), told("closed", r);
+    r = chdir("/"), told("left", r), unwatch();
+}
+/* Whether another user may watch the files of a process that root opened, by
+   the links of its descriptors: of a live process, of one that hidepid= hides
+   since, and of one that is gone. */
+static void by_links_of_another(int hidden, int gone) {
+    static const char *const names[] = {"", "task", "task/%d", "task/%d/comm", "comm", "stat", "environ", "fd", "fdinfo", "fdinfo/0", "task/%d/fdinfo", "task/%d/fdinfo/0", "ns", "net", "net/unix"};
+    enum { NAMES = sizeof names / sizeof *names };
+    char b[1], path[96], link[64], options[16];
+    int fds[NAMES], hold[2];
+    printf("another's files by links, hidepid %d%s\n", hidden, gone ? ", gone" : "");
+    fflush(stdout), pipe(hold);
+    long r = mount("none", "/proc", "proc", 0, NULL);
+    int pid = fork();
+    if (pid == 0) close(hold[1]), read(hold[0], b, 1), _exit(0);
+    for (int i = 0; i < NAMES; i++) {
+        int at = sprintf(path, "/proc/%d/", pid);
+        sprintf(path + at, names[i], pid), fds[i] = open(path, O_RDONLY);
+    }
+    sprintf(options, "hidepid=%d", hidden);
+    r = mount("none", "/proc", NULL, MS_REMOUNT, options), printf("  remounted %d\n", r < 0 ? errno : 0);
+    if (gone) close(hold[1]), waitpid(pid, NULL, 0);
+    fflush(stdout);
+    int other = fork();
+    if (other == 0) {
+        int no = setgid(65534) || setuid(65534), on = inotify_init1(IN_NONBLOCK);
+        printf("  not root %d\n", !no);
+        for (int i = 0; i < NAMES; i++) {
+            sprintf(link, "/proc/self/fd/%d", fds[i]);
+            /* The CI runners' 7.0 allows a watch of a hidden process's directory
+               and its task, where 7.4 gives EPERM or ENOENT: in a unit test. */
+            if (hidden && i < 2) continue;
+            r = inotify_add_watch(on, link, IN_ALL_EVENTS);
+            printf("  %s: opened %d, watched %d\n", *names[i] ? names[i] : "its directory", fds[i] >= 0, r < 0 ? errno : 0);
+        }
+        fflush(stdout), _exit(0);
+    }
+    waitpid(other, NULL, 0);
+    if (!gone) close(hold[1]), waitpid(pid, NULL, 0);
+    close(hold[0]);
+    for (int i = 0; i < NAMES; i++) close(fds[i]);
+    r = umount("/proc"), printf("  unmounted %d\n", r < 0 ? errno : 0);
 }
 static void terminal_gone(void) {
     common = 0;
@@ -344,7 +440,8 @@ static void polled(const char *path) {
     r = close(fd), told("closed", r);
     syscall(SYS_io_destroy, ring);
     /* The poll is cancelled at once, its file let go of a little later. */
-    usleep(200000);
+    struct pollfd heard_of = {watches[0], POLLIN, 0};
+    poll(&heard_of, 1, 10000), usleep(1000);
     told("the poll ended", 0), unwatch();
 }
 /* The order in which the end of a process closes its files, of one watch each. */
@@ -432,6 +529,102 @@ static void closed_by_a_ring(void) {
     write(hold[1], "x", 1), pthread_join(thread, NULL);
     close(hold[0]), close(hold[1]), close(master), close(ring), unwatch();
     munmap(rings, 4096), munmap(entries, 4096);
+}
+/* A file whose request of an io_submit is done, closed while the next waits. */
+struct submitting { int fd, from; long result; _Atomic int tid; };
+static void *submits(void *of) {
+    struct submitting *w = of;
+    unsigned long ring = 0;
+    char b[2];
+    /* IOCB_CMD_PREAD of a byte each. */
+    struct iocb one = {.fd = w->fd, .buf = (unsigned long)b, .bytes = 1}, two = {.fd = w->from, .buf = (unsigned long)(b + 1), .bytes = 1}, *all[] = {&one, &two};
+    syscall(SYS_io_setup, 2L, &ring);
+    w->tid = gettid();
+    w->result = syscall(SYS_io_submit, ring, 2L, all);
+    syscall(SYS_io_destroy, ring);
+    return NULL;
+}
+static void submitted(void) {
+    int hold[2];
+    pthread_t thread;
+    both("a file read by an io_submit that goes on", "/dev/full");
+    pipe(hold);
+    struct submitting w = {.fd = open("/dev/full", O_RDONLY), .from = hold[0]};
+    told("open", w.fd);
+    if (pthread_create(&thread, NULL, submits, &w)) return;
+    if (!asleep(&(struct waiting){.tid = tid_of(&w.tid)})) puts("  the io_submit does not wait");
+    told("read", 0);
+    long r = close(w.fd);
+    told("closed while the next request waits", r);
+    write(hold[1], "x", 1), pthread_join(thread, NULL);
+    told("submitted", w.result), printf("  requests %ld\n", w.result);
+    close(hold[0]), close(hold[1]), unwatch();
+}
+/* A file that the first message of a sendmmsg gave, closed by all while the
+   second waits for room. */
+static char bulk[1 << 20];
+static void *sends(void *of) {
+    struct submitting *w = of;
+    char b[1] = "a";
+    struct iovec first = {b, 1}, second = {bulk, sizeof bulk};
+    union { struct cmsghdr head; char room[CMSG_SPACE(sizeof(int))]; } control = {0};
+    struct mmsghdr all[2] = {{.msg_hdr = {.msg_iov = &first, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control}}, {.msg_hdr = {.msg_iov = &second, .msg_iovlen = 1}}};
+    control.head.cmsg_len = CMSG_LEN(sizeof(int)), control.head.cmsg_level = SOL_SOCKET, control.head.cmsg_type = SCM_RIGHTS;
+    memcpy(CMSG_DATA(&control.head), &w->fd, sizeof(int));
+    w->tid = gettid();
+    w->result = syscall(SYS_sendmmsg, w->from, all, 2L, 0L);
+    return NULL;
+}
+static void sent(void) {
+    int ends[2], given = -1;
+    char b[1];
+    pthread_t thread;
+    both("a file sent by a sendmmsg that goes on", "/dev/full");
+    socketpair(AF_UNIX, SOCK_STREAM, 0, ends);
+    struct submitting w = {.fd = open("/dev/full", O_RDONLY), .from = ends[0]};
+    told("open", w.fd);
+    if (pthread_create(&thread, NULL, sends, &w)) return;
+    if (!asleep(&(struct waiting){.tid = tid_of(&w.tid)})) puts("  the sendmmsg does not wait");
+    struct iovec part = {b, 1};
+    union { struct cmsghdr head; char room[CMSG_SPACE(sizeof(int))]; } control = {0};
+    struct msghdr message = {.msg_iov = &part, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
+    long r = recvmsg(ends[1], &message, 0);
+    memcpy(&given, CMSG_DATA(&control.head), sizeof given), told("received", r);
+    r = close(w.fd), told("closed by the sender", r);
+    r = close(given), told("closed by the receiver", r);
+    for (size_t left = sizeof bulk; left && (r = read(ends[1], bulk, left)) > 0;) left -= (size_t)r;
+    pthread_join(thread, NULL);
+    printf("  messages %ld\n", w.result);
+    told("sent", w.result), close(ends[0]), close(ends[1]), unwatch();
+}
+/* A file that takes a polled number once the poll waits, and leaves it. */
+static void *polls(void *of) {
+    struct submitting *w = of;
+    struct pollfd both_of[] = {{w->fd, POLLIN, 0}, {w->from, POLLIN, 0}};
+    w->tid = gettid();
+    w->result = poll(both_of, 2, -1);
+    return NULL;
+}
+static void polled_later(void) {
+    int one[2], two[2];
+    char path[64];
+    pthread_t thread;
+    pipe(one), pipe(two);
+    int master = posix_openpt(O_RDWR | O_NOCTTY), kept = dup(one[0]);
+    grantpt(master), unlockpt(master), strcpy(path, ptsname(master));
+    both("a terminal at a polled number", path);
+    int slave = open(path, O_RDWR | O_NOCTTY);
+    told("open", slave);
+    struct submitting w = {.fd = one[0], .from = two[0]};
+    if (pthread_create(&thread, NULL, polls, &w)) return;
+    if (!asleep(&(struct waiting){.tid = tid_of(&w.tid)})) puts("  the poll does not wait");
+    long r = dup2(slave, one[0]);
+    close(slave), told("at the number", r);
+    /* The poll waits on the pipe yet, and looks at all of them again. */
+    write(one[1], "x", 1), usleep(50000);
+    r = dup2(kept, one[0]) < 0 ? -1 : 0, told("another at the number", r);
+    write(two[1], "x", 1), pthread_join(thread, NULL);
+    told("polled", 0), close(kept), close(one[0]), close(one[1]), close(two[0]), close(two[1]), close(master), unwatch();
 }
 /* A vmsplice that waits for room in a FIFO whose descriptor is closed. */
 static void *splices(void *of) {
@@ -543,6 +736,7 @@ int main(void) {
     for (int i = 0; i < 6; i++) of_gone(names[i]);
     r = mount("none", "/proc", "proc", 0, NULL), printf("another /proc %ld\n", r);
     of_gone("stat"), of_gone("fd"), of_gone("net/unix");
+    in_gone("net"), in_gone("ns");
     r = umount("/proc"), printf("the first /proc %ld\n", r);
     covered("/proc/sysvipc/sem"), covered("/proc/self/stat"), covered("/proc/self/fd");
     covered_by_bind();
@@ -554,7 +748,14 @@ int main(void) {
     elsewhere("/proc/sys/fs/mqueue/msg_max", CLONE_NEWIPC), elsewhere("/proc/sys/kernel/domainname", CLONE_NEWUTS);
     elsewhere("/proc/sys/user", CLONE_NEWUSER), elsewhere("/proc/sys/user/max_mnt_namespaces", CLONE_NEWUSER);
     terminal_gone(), polled("/proc/self/mounts"), ended(), started_from();
-    closed_by_a_ring(), vmspliced(), not_readable();
+    elsewhere("/proc/sys/kernel/pid_max", CLONE_NEWPID);
+    again_elsewhere("/proc/sys/net/ipv4/ip_forward", CLONE_NEWNET), again_elsewhere("/proc/sys/net/ipv4", CLONE_NEWNET);
+    again_elsewhere("/proc/sys/kernel/shmmni", CLONE_NEWIPC), again_elsewhere("/proc/sys/user/max_mnt_namespaces", CLONE_NEWUSER);
+    in_gone("net"), in_gone("ns");
+    both("/proc/self/net, by its name and a slash", "/proc/self/net"), used("/proc/self/net/"), used("/proc/self/net"), unwatch();
+    for (int hidden = 0; hidden < 3; hidden++) by_links_of_another(hidden, 0);
+    by_links_of_another(0, 1);
+    closed_by_a_ring(), submitted(), sent(), polled_later(), vmspliced(), not_readable();
 
     int file = open("/tmp/made-events/ordinary", O_RDWR | O_CREAT, 0600);
     write(file, "abcd", 4), close(file);

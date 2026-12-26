@@ -2942,7 +2942,7 @@ fn give_back(ring: &Ring, chosen: &Chosen, result: &Result<u64, Errno>) -> u32 {
 fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Option<Waits>) {
     let aside = c.files.request_begins();
     let ran = {
-        let _held = crate::made_events::Holding::new();
+        let _held = crate::made_events::Holding::part();
         run_in_call(c, ring, work)
     };
     c.files.request_ends(aside);

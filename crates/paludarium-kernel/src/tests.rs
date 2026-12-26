@@ -20246,7 +20246,35 @@ mod inotify {
             let fd = f.ret(2, &[name, 0, 0]);
             assert_eq!(f.ret(3, &[fd]), 0);
             assert_eq!(events(&mut f, ifd).is_empty(), !same, "{shown}");
+            // One opened before, opened again by its link, is the same file.
+            let fd = f.ret(2, &[name, 0, 0]);
+            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+            assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
+            let before = inode(&mut f);
+            assert_eq!(f.ret(272, &[flag]), 0, "{shown}");
+            let link = put(&f, DATA + 0x500, format!("/proc/self/fd/{fd}").as_bytes());
+            let again = f.ret(2, &[link, 0, 0]);
+            assert_eq!(f.ret(5, &[again, BUF]), 0, "{shown}");
+            let found = f.mem.read_u64(GuestAddr(BUF + 8)).unwrap();
+            assert_eq!(found, before, "{shown}");
+            assert_eq!(f.ret(3, &[again]), 0);
+            assert_eq!(events(&mut f, ifd).len(), 2, "{shown}");
+            assert_eq!(f.ret(3, &[fd]), 0);
         }
+    }
+    /// The `net` of a process opened with a slash after its name is that
+    /// directory, and not a file in it.
+    #[test]
+    fn a_net_directory_with_a_slash_tells_its_watch() {
+        let mut f = fixture();
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        let name = put(&f, DATA + 0x400, b"/proc/self/net");
+        assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
+        let fd = f.ret(2, &[put(&f, DATA + 0x500, b"/proc/self/net/"), 0o200000, 0]);
+        assert!((f.ret(217, &[fd, BUF, 1024]) as i64) > 0);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let masks: Vec<u32> = events(&mut f, ifd).iter().map(|e| e.1).collect();
+        assert_eq!(masks, [0x4000_0020, 0x4000_0001, 0x4000_0010]);
     }
     /// What a part of a call holds goes as the part ends, a number that
     /// `dup2` gave another file holds both, the later one the call's, and a
@@ -20258,12 +20286,12 @@ mod inotify {
         let fd = f.ret(2, &[put(&f, DATA + 0x400, b"/dev/full"), 0, 0]);
         let other = f.ret(2, &[put(&f, DATA + 0x400, b"/proc"), 0, 0]);
         let held = |fd: u64| crate::made_events::held(fd as u32).map(|d| d.path);
-        let call = crate::made_events::Holding::new();
+        let call = crate::made_events::Holding::part();
         f.kernel.files.starting_descriptor(other).unwrap();
         assert_eq!(held(other), None);
         f.kernel.files.descriptor(fd).unwrap();
         {
-            let _part = crate::made_events::Holding::new();
+            let _part = crate::made_events::Holding::part();
             assert_eq!(held(fd), None);
             f.kernel.files.descriptor(other).unwrap();
             assert!(held(other).is_some());
@@ -20290,7 +20318,7 @@ mod inotify {
             assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
             let fd = f.ret(2, &[name, 0, 0]);
             let shared = sharing.then(|| f.kernel.files.for_clone(true, false).unwrap());
-            let call = crate::made_events::Holding::new();
+            let call = crate::made_events::Holding::part();
             f.kernel.files.descriptor(fd).unwrap();
             // Another thread's call.
             std::thread::scope(|s| s.spawn(|| assert_eq!(f.ret(3, &[fd]), 0)).join().unwrap());
@@ -24576,6 +24604,49 @@ fn hidepid_noaccess_refuses_a_hidden_process_directory() {
     as_nobody(&mut f, 65534);
     assert_eq!(directory(&mut f, u64::from(child)), (0, 0, 0, 0, 0, 0));
     back(&mut f);
+}
+/// A watch by the link of a descriptor that holds the directory of a process
+/// or its `task`, which `hidepid` hides from the caller since, is refused as
+/// in Linux 7.4 (the guest `made-events-more` compares the other files; the
+/// CI runners' 7.0 allows these), and a fanotify mark by the same rule.
+#[test]
+fn a_hidden_process_is_not_watched_by_a_descriptors_link() {
+    let mut f = fixture();
+    let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    let root = put(&mut f, 0xe0, b"/");
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    assert_eq!(f.ret(165, &[proc, dir, proc, 0, 0]), 0);
+    // A child that stays root.
+    let child = f.ret(57, &[0; 6]) as u32;
+    let _child = f.kernel.take_child().unwrap();
+    let held = ["", "/task", "/stat"].map(|name| {
+        let path = put(&mut f, 0x200, format!("/tmp/p/{child}{name}").as_bytes());
+        f.ret(2, &[path, 0])
+    });
+    let (eperm, enoent) = (errno(Errno::EPERM), errno(Errno::ENOENT));
+    for (hidden, directory) in [(0, 0), (1, eperm), (2, enoent)] {
+        let data = put(&mut f, 0x40, format!("hidepid={hidden}").as_bytes());
+        assert_eq!(f.ret(165, &[proc, dir, proc, 32, data]), 0);
+        // setresgid(65534, 65534, 0), setresuid(65534, 65534, 0).
+        assert_eq!(f.ret(119, &[65534, 65534, 0]), 0);
+        assert_eq!(f.ret(117, &[65534, 65534, 0]), 0);
+        for (fd, expected) in held.into_iter().zip([directory, directory, 0]) {
+            let link = put(&mut f, 0x200, format!("/proc/self/fd/{fd}").as_bytes());
+            let ifd = f.ret(294, &[0]);
+            let watched = f.ret(254, &[ifd, link, 0xfff]);
+            let watched = if watched == 1 { 0 } else { watched };
+            assert_eq!(watched, expected, "{fd}, hidepid={hidden}");
+            // FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_REPORT_FID.
+            let group = f.ret(300, &[0x202, 0]);
+            let marked = f.ret(301, &[group, 1, 1, -100i64 as u64, link]);
+            assert_eq!(marked, expected, "{fd}, hidepid={hidden}");
+            assert_eq!((f.ret(3, &[ifd]), f.ret(3, &[group])), (0, 0));
+        }
+        assert_eq!(f.ret(117, &[u64::MAX, 0, u64::MAX]), 0);
+        assert_eq!(f.ret(119, &[u64::MAX, 0, u64::MAX]), 0);
+    }
 }
 /// A proc file system mounted read-only (`MS_RDONLY`, the option `ro`, or
 /// `fsmount`'s attribute) refuses every call that writes one of its files

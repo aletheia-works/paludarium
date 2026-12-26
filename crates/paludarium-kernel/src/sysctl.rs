@@ -1618,9 +1618,15 @@ pub(crate) fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Opt
     }
 }
 
-/// The entries of `directory`, for the caller.
-pub(crate) fn entries(c: &Context<'_>, directory: Directory) -> Vec<DirectoryEntry> {
-    entries_of(directory, c.network().as_deref(), &Numbers::of(c))
+/// The entries of `directory`, for the caller, with the inodes of the
+/// namespaces `numbers`, or else the caller's.
+pub(crate) fn entries(
+    c: &Context<'_>,
+    directory: Directory,
+    numbers: Option<Numbers>,
+) -> Vec<DirectoryEntry> {
+    let numbers = numbers.unwrap_or_else(|| Numbers::of(c));
+    entries_of(directory, c.network().as_deref(), &numbers)
 }
 
 /// The entries of `directory`, a device directory's being `network`'s
@@ -2599,15 +2605,17 @@ pub(crate) fn open(
     c: &Context<'_>,
     entry: Entry,
     flags: u32,
+    numbers: Option<Numbers>,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
+    let mut found = stat(c, entry);
+    if let Some(numbers) = numbers {
+        found.inode = inode(entry, &numbers);
+    }
     let Some((value, writers)) = setting(c, entry) else {
         if crate::files::opens_to_write(flags) {
             return Err(Errno::EISDIR);
         }
-        return Ok(Arc::new(crate::proc::OwnDirectory::opened(
-            flags,
-            stat(c, entry),
-        )));
+        return Ok(Arc::new(crate::proc::OwnDirectory::opened(flags, found)));
     };
     // Mode 0200: `test_perm` gives root the owner's bits, which do not let
     // it read, and everyone else none.
@@ -2623,7 +2631,7 @@ pub(crate) fn open(
         status: crate::files::StatusFlags::opened(flags),
         value,
         writers,
-        stat: stat(c, entry),
+        stat: found,
         position: Mutex::new(0),
         flags,
     }))

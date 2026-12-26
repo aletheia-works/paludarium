@@ -619,7 +619,8 @@ fn open(
 
 /// `io_close`: a ring is `EBADF`.
 fn close(c: &mut Context<'_>, fd: i32) -> Result<u64, Errno> {
-    let found = c.files.descriptor(u64::from(fd as u32))?;
+    // Not kept: this may be the last to let go of it.
+    let found = c.files.unheld(u64::from(fd as u32))?;
     if found.file.as_any().is_some_and(|any| any.is::<Ring>()) {
         return Err(Errno::EBADF);
     }

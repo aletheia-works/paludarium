@@ -2463,6 +2463,8 @@ fn wait_ready(
         // so no change is lost.
         let ticket = c.files.readiness.token.value();
         crate::signalfd::waiting(c);
+        // The wait is on the files of the first look, which it keeps.
+        let look = (!first).then(crate::made_events::Holding::part);
         now.clear();
         let keyed = match keys(c, &mut now) {
             Err(e) if first => return Err(e),
@@ -2496,6 +2498,7 @@ fn wait_ready(
             asleep = keyed;
             std::mem::swap(&mut before, &mut now);
         }
+        drop(look);
         crate::events::wait(c, ticket, deadline)?;
     }
 }

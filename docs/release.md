@@ -181,12 +181,25 @@ UTC; GitHub often starts a schedule hours late) or on dispatch, with the
 up to date, and then enables its auto-merge: only one open, non-draft PR
 from the bot on the release-please branch with `autorelease: pending`,
 merged by squash at its current head once the required checks pass. When
-there is nothing to release it opens no PR and succeeds. It does not run on
+there is nothing to release it opens no PR and succeeds; a release PR still
+open from an earlier run is then out of date, and the run leaves it as it is
+and names it in a notice. With `always-update` in the config, Release Please
+updates the open PR in every run that has something to release, which is how
+the run tells the two apart. It does not run on
 a push to main, since every update of the release PR runs the whole CI, so
 between two runs an open release PR stays as it was. A release PR closed
 without merging does not hold up the next run, which opens a new one
 (Release Please looks only at open and merged PRs, and at closed ones
-labelled `autorelease: snoozed`).
+labelled `autorelease: snooze`, which nothing here uses).
+
+The run chooses the version from the commits on main at that time. A
+`feat:` or breaking commit that reaches main while the PR's checks run is
+released and gets into the notes, but does not change the version. That
+matters only when the planned version is a patch, as before 1.0 both would
+have made it a minor one. To have the version chosen again, dispatch
+`release-pr.yml` once more before the PR merges; its checks then start over.
+The PR is not updated on every such push, because each update starts its CI
+from the beginning.
 
 Release Please only creates or updates the PR (`skip-github-release`): the
 same-head evidence of step 5 must exist for the head being published, so

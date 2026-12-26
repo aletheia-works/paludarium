@@ -88,7 +88,7 @@ pub(crate) fn stat(stream: StreamId) -> Option<FileStat> {
 pub(crate) fn is_null(stream: StreamId) -> bool {
     #[cfg(target_os = "linux")]
     {
-        borrowed(stream, |file| null(file)).unwrap_or(false)
+        borrowed(stream, null).unwrap_or(false)
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -16,7 +16,8 @@ paludarium の新しい版は、決まった流れで毎週月曜に自動的に
    本文に書かれ、`CHANGELOG.md` は作りません。マージせずに閉じた release PR は次の run の
    じゃまをせず、次の run が新しい PR を開きます。
 2. **マージ**：同じ run が release PR の自動マージを有効にし、必須のチェックが通ると GitHub が
-   マージします。ほかの日にリリースするときは、`release-pr.yml` を 1 回起動します
+   マージします。すでに有効なら、いったん切ってから今の head で有効にし直します（どの head を待って
+   いるかを GitHub が示さないため）。有効にし直せなければ、run は失敗で終わります。ほかの日にリリースするときは、`release-pr.yml` を 1 回起動します
    （`gh workflow run release-pr.yml --repo aletheia-works/paludarium --ref main`）。
    リリースを見送るときは、チェックが通る前に PR の自動マージを切るか、ドラフトにします。
    版は、run のときに main にあるコミットから決まります。PR のチェックが動いている間に main に

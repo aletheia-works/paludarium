@@ -180,7 +180,10 @@ UTC; GitHub often starts a schedule hours late) or on dispatch, with the
 `secrets.BOT_PRIVATE_KEY`). It opens the release PR, or brings the open one
 up to date, and then enables its auto-merge: only one open, non-draft PR
 from the bot on the release-please branch with `autorelease: pending`,
-merged by squash at its current head once the required checks pass. When
+merged by squash at its current head once the required checks pass. Where
+auto-merge is already on, the run turns it off and on again, since GitHub does
+not show which head it waits for; if it cannot be turned on again, the run
+fails. When
 there is nothing to release it opens no PR and succeeds; a release PR still
 open from an earlier run is then out of date, and the run turns its auto-merge
 off, leaves it open and names it in a notice. With `always-update` in the config, Release Please

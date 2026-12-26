@@ -119,8 +119,12 @@ jobs:
               echo "::notice::Release PR #$NUMBER is already merged."
               return 0
             fi
+            if [ "$state" = CLOSED ]; then
+              echo "::notice::Release PR #$NUMBER was closed without merging."
+              return 0
+            fi
             candidates=$(gh pr list --repo "$REPO" --state open --base main --head "$BRANCH" \
-              --json number,author,autoMergeRequest,isDraft,isCrossRepository,headRefOid,labels \
+              --json number,author,autoMergeRequest,isDraft,isCrossRepository,labels \
               --jq '[.[] | select(.author.login == "app/aletheia-works-bot" and
                 .isCrossRepository == false and
                 any(.labels[]; .name == "autorelease: pending"))]') || return 1
@@ -133,19 +137,20 @@ jobs:
               echo "Release PR #$NUMBER is not listed yet."
               return 1
             fi
+            # Auto-merge that is on may wait for the head of an earlier run, which
+            # GitHub does not show, so it is always turned on anew.
+            if [ "$(jq '.[0].autoMergeRequest != null' <<< "$candidates")" != false ]; then
+              gh pr merge "$NUMBER" --repo "$REPO" --disable-auto || return 1
+            fi
             if [ "$(jq '.[0].isDraft' <<< "$candidates")" != false ]; then
               echo "::notice::Release PR #$NUMBER is a draft; its auto-merge is left off."
               return 0
             fi
-            head=$(jq -r '.[0].headRefOid' <<< "$candidates") || return 1
+            head=$(gh pr view "$NUMBER" --repo "$REPO" --json headRefOid --jq .headRefOid) || return 1
             branch_head=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha) || return 1
             if [ "$head" != "$branch_head" ]; then
-              echo "Release PR #$NUMBER is not listed at its branch's head yet."
+              echo "Release PR #$NUMBER is not at its branch's head yet."
               return 1
-            fi
-            if [ "$(jq -r '.[0].autoMergeRequest.mergeMethod' <<< "$candidates")" = SQUASH ]; then
-              echo "::notice::Auto-merge is on for release PR #$NUMBER."
-              return 0
             fi
             gh pr merge "$NUMBER" --repo "$REPO" --squash --auto --match-head-commit "$head"
           }

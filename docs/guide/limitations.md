@@ -2621,8 +2621,8 @@ still follow 7.0 and are moving to master
   ([The latest kernel](../design/quality#the-latest-kernel)).
 - **When a pending signal goes, on the latest kernel alone**: what `SigPnd`
   and `ShdPnd` show of a signal as its action changes, as an ignored one is
-  sent, and of a process that exited or stopped follows Linux master. A
-  differential test compares it on the latest kernel alone, as the CI
+  sent, and of a process that exited or stopped follows Linux master.
+  Differential tests compare it on the latest kernel alone, as the CI
   runners' Linux 7.0 was not asked; unit tests cover it too
   ([The latest kernel](../design/quality#the-latest-kernel)). Two things
   differ still: a signal sent to a process after it has exited shows in

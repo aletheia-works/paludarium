@@ -155,7 +155,7 @@ CI run produces them afresh on an x86-64 Linux runner.
   stopped).
 
 - The native results are those of the CI runner's kernel (Linux 7.0 on
-  `ubuntu-26.04`, which the `differential` and `coverage` jobs of `ci.yml` and
+  `ubuntu-26.04`, which the `differential` and coverage jobs of `ci.yml` and
   `quality.yml` name instead of `ubuntu-latest`; the jobs that compare fixed
   programs stay on `ubuntu-latest`). Where that kernel and Linux master
   differ, the emulator follows master ([Which Linux it
@@ -360,8 +360,8 @@ every test passing.
 ## Coverage and static checks
 
 - Line coverage must stay at 80 % or more. The measurement before the first
-  release was about 94 % for the whole workspace. The `coverage` job of
-  `ci.yml` holds five gates to that floor, each counting only its own tests:
+  release was about 94 % for the whole workspace. The coverage jobs of
+  `ci.yml` hold five gates to that floor, each counting only its own tests:
   the whole workspace; the core packages, with the harness's tests run but
   its own files left out; the Rust crates the WebAssembly build uses; the
   crates behind the terminal; and the CPU and decoder under the encodings
@@ -375,13 +375,33 @@ every test passing.
   and run their own tests, as a report counts every test binary in the
   target directory; before the terminal gate the job removes the test
   binaries of the packages outside the core gate, so it starts from what the
-  core run left, as it did when that run came last. The copy of this job in
+  core run left, as it did when that run came last. The copy of these jobs in
   `quality.yml` (nightly and before a release) runs the gates the same way,
   and `mise run coverage` runs the core and workspace gates so. On one
   commit, the separate runs and the shared run counted the same lines in
   every gate, and their missed lines differed only in a few lines that
   depend on thread timing.
-- In the CI jobs, the core run's `diff_processes` runs as a process of its
+- CI measures in two jobs that run at the same time (`coverage-parts`) and adds
+  them up in a third (`coverage`), as one job came near its limit of 60
+  minutes: it took 42 to 52 in six runs of December 2026, and 59 in another.
+  The first part runs the core
+  packages' and the harness's tests with three quarters of `diff_processes`'
+  cases, and the other packages' tests. The second runs the rest of those
+  cases, and then the three gates that count only their own tests. Each part
+  hands over its profiles merged into one file for each gate, and the first
+  also its test binaries. The third job puts them together as one run would
+  have left them, reports, and compares with the floor. The parts take 26 to 33
+  minutes and the third job one. As both parts build the program, they cost 5
+  to 16 more minutes of runner time together. A part
+  that fails leaves the third job skipped, and `ci-ok` fails for the part.
+  `scripts/coverage-part.py` refuses the parts unless every file of both is
+  there as it was sealed, both are of this commit, and every case of
+  `diff_processes` ran in exactly one of them. On one commit, the two parts
+  and a single job counted the same lines in every gate, and the lines hit
+  differed by five at most. llvm-cov warns of functions with mismatched data,
+  which it leaves out: as many with a single job, with the first part alone
+  and with both, so the second part's build adds none.
+- In the first of these jobs, the core run's `diff_processes` runs as a process of its
   own, at the same time as the run's other tests. Its cases run one at a
   time and mostly wait on timers and the network, so it took 10 to 13
   minutes of the core step alone. Both runs select the same packages, so

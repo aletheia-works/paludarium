@@ -129,6 +129,8 @@ static const struct way dotted[] = {
     {.to = "T/proc/self/cwd/../B", .unlinked = 1},
     {.to = "T/proc/self/root/..T", .unlinked = 1},
 };
+/* How many of them, the first, go up to the root from /proc, /dev or /sys. */
+enum { UP = 13 };
 /* From a working directory of the kernel's, before the `:`. */
 static const struct way from[] = {
     {.to = "/proc:..T"},
@@ -611,7 +613,10 @@ static int as(int user, const char *top, int at) {
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
-    int dots = !strcmp(mode, "by-proc-links-dots"), shm = !strcmp(mode, "by-proc-links-shm");
+    /* The dotted ways up, those by a link, and what else is with dots. */
+    int up = !strcmp(mode, "by-proc-links-dots"), by = !strcmp(mode, "by-proc-links-dots-by");
+    int more = !strcmp(mode, "by-proc-links-dots-more"), shm = !strcmp(mode, "by-proc-links-shm");
+    int dots = up || by || more;
     static const int users[] = {0, 1000, 2000};
     char top[] = "/tmp/links-XXXXXX";
     umask(0);
@@ -641,8 +646,11 @@ int main(int argc, char **argv) {
     if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
     if (mkdir("proc", 0755) || mount("/proc", "proc", NULL, MS_BIND, NULL)) return 1;
     at = open(".", O_RDONLY | O_DIRECTORY); /* On this namespace's mount. */
-    if (dots) {
-        others(top, at, dotted, COUNT(dotted), 0);
+    if (up) {
+        others(top, at, dotted, UP, 0);
+    } else if (by) {
+        others(top, at, dotted + UP, COUNT(dotted) - UP, 0);
+    } else if (more) {
         others(top, at, from, COUNT(from), 0);
         beside(top, "");
         beside(top, top);

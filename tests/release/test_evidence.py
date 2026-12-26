@@ -1027,12 +1027,13 @@ class EvidenceWorkflow(unittest.TestCase):
     def test_the_dispatched_coverage_job_has_the_time_the_ci_one_has(self):
         # The same tests: #1105 gave ci.yml's 45 minutes, quality.yml's kept
         # 30, and 0.22.0's evidence stopped there three times (2026-12-21).
-        def timeout(workflow):
+        def timeout(workflow, name):
             text = (ROOT / ".github/workflows" / workflow).read_text()
-            job = re.search(r"^  coverage:\n(.*?)(?=^  \S)", text, re.M | re.S)[1]
+            job = re.search(rf"^  {name}:\n(.*?)(?=^  \S)", text, re.M | re.S)[1]
             return int(re.search(r"^    timeout-minutes: (\d+)$", job, re.M)[1])
 
-        self.assertEqual(timeout("quality.yml"), timeout("ci.yml"))
+        for name in ("coverage-parts", "coverage"):
+            self.assertEqual(timeout("quality.yml", name), timeout("ci.yml", name))
 
 
 if __name__ == "__main__":

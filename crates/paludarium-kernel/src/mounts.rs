@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use paludarium_host::{ClockId, HostFs};
 use paludarium_types::{Errno, GuestAddr};
-use paludarium_vfs::{MemFs, NewTmpfs, Propagation, Settings, Target, mount_flags as mnt};
+use paludarium_vfs::{MemFs, NewTmpfs, Propagation, Route, Settings, Target, mount_flags as mnt};
 
 use crate::kstrto;
 use crate::namespaces::{Kind, Namespace};
@@ -670,7 +670,9 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if unlinked_copy {
         let directory = |mode: u32| mode & 0o170000 == 0o040000;
         let source = c.files.starting_descriptor(a[0])?.file.stat()?.mode;
-        let target = to.as_deref().map(|to| c.files.fs().metadata(to, true));
+        let target = to
+            .as_deref()
+            .map(|to| c.files.fs().metadata(&Route::from_root(to), true));
         return Err(match target {
             Some(Ok(target)) if directory(source) != directory(target.mode) => Errno::EINVAL,
             _ => Errno::ENOENT,

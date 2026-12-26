@@ -4009,7 +4009,7 @@ impl Kernel {
                 let fs = self.files.fs();
                 let directories: Vec<_> = descriptors
                     .iter()
-                    .filter_map(|d| crate::dnotify::directory_in(&*fs, d))
+                    .filter_map(|d| crate::dnotify::directory_in(&**fs.whole(), d))
                     .collect();
                 notify.dn.release_table(table, &directories, &notify.fan);
             }

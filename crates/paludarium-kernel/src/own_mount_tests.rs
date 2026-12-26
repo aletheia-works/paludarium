@@ -438,7 +438,7 @@ fn an_open_that_waits_to_empty_a_file_keeps_its_mount_writable() {
     for flags in [0o1000, 0o1001, 0o3001] {
         // As a system call's open, whose groups are asked once it is made.
         let asks = crate::fanotify::gather();
-        let waits = e.k.files.fs().open(b"/data/f", flags, 0).unwrap();
+        let waits = e.k.files.fs().whole().open(b"/data/f", flags, 0).unwrap();
         drop(asks);
         assert!(waits.empties(), "{flags:o}");
         assert_eq!(read_only(&mut e, MS_RDONLY), EBUSY, "{flags:o}");
@@ -649,8 +649,7 @@ fn a_file_made_by_way_of_a_link_goes_by_the_mount_it_was_made_on() {
 }
 
 /// A file keeps the mount it was opened on in use, however it was opened:
-/// `umount2` of it is `EBUSY` until the file is closed. An open end of a FIFO
-/// does not (a limitation).
+/// `umount2` of it is `EBUSY` until the file is closed.
 #[test]
 fn a_file_keeps_its_mount_in_use_however_it_was_opened() {
     const CLOSE: u64 = 3;
@@ -679,6 +678,10 @@ fn a_file_keeps_its_mount_in_use_however_it_was_opened() {
         ("/tmp/a", O_DIRECTORY, false, false),
         ("/tmp/a", O_PATH, false, false),
         ("/tmp/a/fifo", O_PATH, false, false),
+        ("/tmp/a/fifo", O_NONBLOCK, false, false),
+        ("/tmp/a/fifo", 2, false, false),
+        ("/tmp/a/fifo", O_NONBLOCK, false, true),
+        ("/tmp/a/fifo", 2, true, false),
         ("/tmp/a/link", O_PATH | O_NOFOLLOW, false, false),
         ("/tmp/a/nothing", O_PATH | O_NOFOLLOW, false, false),
         ("/tmp/a/link", 0, false, false),

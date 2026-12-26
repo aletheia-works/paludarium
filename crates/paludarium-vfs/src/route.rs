@@ -1,0 +1,414 @@
+//! A path with where its walk starts, and the file system for such paths.
+use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
+
+use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, Xattrs};
+use paludarium_types::Errno;
+
+use crate::{FileSystem, HeldMount, MountPin, MountPoint, ReadOnly};
+
+/// Where the walk of a [`Route`]'s path starts.
+#[derive(Clone)]
+enum Start {
+    /// At the machine's root, on top of all that is mounted.
+    Root,
+    /// At the first `length` bytes of the path, on `mount`, below whatever
+    /// covers that directory since.
+    Mount { mount: HeldMount, length: usize },
+}
+/// An absolute path and where its walk starts. The path itself says nothing of
+/// a directory that something was mounted on later: a program in it, or with a
+/// descriptor of it, still looks names up below that mount. Only
+/// [`Self::shown`] gives the path without this.
+#[derive(Clone)]
+pub struct Route {
+    start: Start,
+    path: Vec<u8>,
+}
+impl Route {
+    /// `path` walked from the machine's root.
+    #[must_use]
+    pub fn from_root(path: impl Into<Vec<u8>>) -> Self {
+        Self {
+            start: Start::Root,
+            path: path.into(),
+        }
+    }
+    /// The directory `path` on `mount`, below what covers it.
+    #[must_use]
+    pub fn on(mount: HeldMount, path: Vec<u8>) -> Self {
+        let length = path.len();
+        Self {
+            start: Start::Mount { mount, length },
+            path,
+        }
+    }
+    /// The path as programs are told it, and by its length: another place may
+    /// have the same one.
+    #[must_use]
+    pub fn shown(&self) -> &[u8] {
+        &self.path
+    }
+    /// [`Self::shown`], when the place itself is needed no more.
+    #[must_use]
+    pub fn into_shown(self) -> Vec<u8> {
+        self.path
+    }
+    /// The place `rest` leads to from here, which may hold `..` and links.
+    #[must_use]
+    pub fn join(&self, rest: &[u8]) -> Self {
+        let mut path = Vec::with_capacity(self.path.len() + 1 + rest.len());
+        path.extend_from_slice(&self.path);
+        if !path.ends_with(b"/") {
+            path.push(b'/');
+        }
+        path.extend_from_slice(rest);
+        Self {
+            start: self.start.clone(),
+            path,
+        }
+    }
+    /// Where the walk starts, and what it looks up from there on.
+    #[must_use]
+    pub fn parted(&self) -> (Self, &[u8]) {
+        match &self.start {
+            Start::Root => (Self::from_root("/"), &self.path),
+            Start::Mount { length, .. } => (self.prefix(*length), &self.path[*length..]),
+        }
+    }
+    /// Puts a slash after the path, unless it has one.
+    pub fn end_in_slash(&mut self) {
+        if !self.path.ends_with(b"/") {
+            self.path.push(b'/');
+        }
+    }
+    /// Puts `text` after the path as it is, with no slash between.
+    #[must_use]
+    pub fn followed_by(mut self, text: &[u8]) -> Self {
+        self.path.extend_from_slice(text);
+        self
+    }
+    /// The first `length` bytes of the path, from the same start if that is
+    /// in them, else from the root.
+    #[must_use]
+    pub fn prefix(&self, length: usize) -> Self {
+        let start = match &self.start {
+            Start::Mount { length: at, .. } if *at > length => Start::Root,
+            start => start.clone(),
+        };
+        Self {
+            start,
+            path: self.path[..length].to_vec(),
+        }
+    }
+    /// The directory that holds its last name, from a path without spare
+    /// slashes: `/` for one in the root.
+    #[must_use]
+    pub fn parent(&self) -> Self {
+        let end = self.path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+        self.prefix(end.max(1).min(self.path.len()))
+    }
+    /// The path without `.`, `..` and spare slashes, as
+    /// [`crate::normalize_path`] takes them out, from the same start unless a
+    /// `..` goes up to it or above.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`crate::normalize_path`].
+    pub fn normalized(&self) -> Result<Self, Errno> {
+        let path = crate::normalize_path(&self.path)?;
+        let Start::Mount { length, .. } = self.start else {
+            return Ok(Self::from_root(path));
+        };
+        let mut at = self.prefix(length);
+        for name in self.path[length..].split(|&b| b == b'/') {
+            match name {
+                b"" | b"." => {}
+                b".." => at.climb(),
+                name => at = at.join(name),
+            }
+        }
+        Ok(at)
+    }
+    /// Goes up as `..` does, from a path without `.`, `..`, links and spare
+    /// slashes: a step up is on top of what covers the directory it comes to,
+    /// also where that is the one the walk starts in.
+    pub fn climb(&mut self) {
+        let end = self.path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+        self.path.truncate(end.max(1));
+        if matches!(self.start, Start::Mount { length, .. } if self.path.len() <= length) {
+            self.start = Start::Root;
+        }
+    }
+    /// The mount the walk starts on and its directory there, if not at the
+    /// root.
+    fn start(&self) -> Option<(&HeldMount, &[u8])> {
+        match &self.start {
+            Start::Root => None,
+            Start::Mount { mount, length } => Some((mount, &self.path[..*length])),
+        }
+    }
+}
+/// Its text ([`Self::shown`]), to look at: nothing here finds a file by it.
+impl Deref for Route {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.path
+    }
+}
+/// By its text alone, as `[u8]` has no start.
+impl<T: AsRef<[u8]> + ?Sized> PartialEq<T> for Route {
+    fn eq(&self, text: &T) -> bool {
+        self.path == text.as_ref()
+    }
+}
+/// Of one path and one start.
+impl PartialEq for Route {
+    fn eq(&self, other: &Self) -> bool {
+        let start = |place: &Self| place.start().map(|(on, at)| (on.unique(), at.len()));
+        self.path == other.path && start(self) == start(other)
+    }
+}
+impl Eq for Route {}
+impl fmt::Debug for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.path.escape_ascii())?;
+        match self.start() {
+            Some((on, at)) => write!(f, " from {} on {}", at.escape_ascii(), on.unique()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What a [`Walks`] has its file system by.
+pub trait OfFiles {
+    fn files(&self) -> &dyn FileSystem;
+}
+impl OfFiles for Arc<dyn FileSystem> {
+    fn files(&self) -> &dyn FileSystem {
+        &**self
+    }
+}
+impl OfFiles for &dyn FileSystem {
+    fn files(&self) -> &dyn FileSystem {
+        *self
+    }
+}
+/// A file system whose files are found by [`Route`]s alone, so that no call
+/// takes a path for one from the root by mistake.
+#[derive(Clone)]
+pub struct Walks<F = Arc<dyn FileSystem>>(F);
+impl Walks {
+    #[must_use]
+    pub fn new(fs: Arc<dyn FileSystem>) -> Self {
+        Self(fs)
+    }
+    /// The file system for paths that are from the root, whatever names them.
+    #[must_use]
+    pub fn whole(&self) -> &Arc<dyn FileSystem> {
+        &self.0
+    }
+    /// The file system in which [`Route::shown`] of `place` leads there. One
+    /// whose mount this namespace has not is walked from the root.
+    #[must_use]
+    pub fn at(&self, place: &Route) -> Arc<dyn FileSystem> {
+        let below = place.start().and_then(|(on, at)| self.0.below(on, at));
+        below.unwrap_or_else(|| Arc::clone(&self.0))
+    }
+    /// The directory that holds `place`, a path as [`Route::climb`] takes:
+    /// unlike there, the one the file is in, also below what covers it. None
+    /// for the root.
+    #[must_use]
+    pub fn holder(&self, place: &Route) -> Option<Route> {
+        if place.path == b"/" {
+            return None;
+        }
+        let mut above = place.clone();
+        above.climb();
+        let Some((on, at)) = place.start() else {
+            return Some(above);
+        };
+        if place.path == at {
+            let held = self.0.above(on, at);
+            return Some(held.map_or(above, |(on, above)| Route::on(on, above)));
+        }
+        // Still in the directory it starts in, or that one.
+        above.start = place.start.clone();
+        Some(above)
+    }
+}
+impl<'a> Walks<&'a dyn FileSystem> {
+    /// The walks of a file system that is another's.
+    #[must_use]
+    pub fn of(fs: &'a dyn FileSystem) -> Self {
+        Self(fs)
+    }
+}
+/// The calls of a [`FileSystem`], each on a [`Route`].
+impl<F: OfFiles> Walks<F> {
+    /// `call` on the file system of [`Walks::at`] and the path there.
+    fn walked<T>(&self, route: &Route, call: impl FnOnce(&dyn FileSystem, &[u8]) -> T) -> T {
+        let fs = self.0.files();
+        match route.start().and_then(|(on, at)| fs.below(on, at)) {
+            Some(below) => call(&*below, &route.path),
+            None => call(fs, &route.path),
+        }
+    }
+    /// The root that a `..` stays at, a path from the machine's.
+    #[must_use]
+    pub fn root(&self) -> &[u8] {
+        self.0.files().root()
+    }
+    pub fn metadata(&self, route: &Route, follow: bool) -> Result<FileStat, Errno> {
+        self.walked(route, |fs, path| fs.metadata(path, follow))
+    }
+    pub fn metadata_on(&self, route: &Route, follow: bool) -> Result<(FileStat, u64), Errno> {
+        self.walked(route, |fs, path| fs.metadata_on(path, follow))
+    }
+    pub fn open(&self, route: &Route, flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.walked(route, |fs, path| fs.open(path, flags, mode))
+    }
+    pub fn walk_end(&self, route: &Route, follow: bool) -> Option<(Vec<u8>, bool)> {
+        self.walked(route, |fs, path| fs.walk_end(path, follow))
+    }
+    pub fn mkdir(&self, route: &Route, mode: u32) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.mkdir(path, mode))
+    }
+    pub fn unlink(&self, route: &Route, directory: bool) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.unlink(path, directory))
+    }
+    pub fn readlink(&self, route: &Route) -> Result<Vec<u8>, Errno> {
+        self.walked(route, |fs, path| fs.readlink(path))
+    }
+    pub fn follow_link(&self, route: &Route) -> Result<Vec<u8>, Errno> {
+        self.walked(route, |fs, path| fs.follow_link(path))
+    }
+    pub fn read_dir(&self, route: &Route) -> Result<Vec<DirectoryEntry>, Errno> {
+        self.walked(route, |fs, path| fs.read_dir(path))
+    }
+    pub fn statfs(&self, route: &Route) -> Result<FsStats, Errno> {
+        self.walked(route, |fs, path| fs.statfs(path))
+    }
+    pub fn make_socket(&self, route: &Route, mode: u32) -> Result<FileStat, Errno> {
+        self.walked(route, |fs, path| fs.make_socket(path, mode))
+    }
+    pub fn make_fifo(&self, route: &Route, mode: u32) -> Result<FileStat, Errno> {
+        self.walked(route, |fs, path| fs.make_fifo(path, mode))
+    }
+    pub fn tmpfile(
+        &self,
+        route: &Route,
+        flags: u32,
+        mode: u32,
+    ) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.walked(route, |fs, path| fs.tmpfile(path, flags, mode))
+    }
+    pub fn with_xattrs(
+        &self,
+        route: &Route,
+        follow: bool,
+        f: &mut dyn FnMut(&mut Xattrs),
+    ) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.with_xattrs(path, follow, f))
+    }
+    pub fn with_attributes(
+        &self,
+        route: &Route,
+        follow: bool,
+        f: &mut dyn FnMut(&mut u32),
+    ) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.with_attributes(path, follow, f))
+    }
+    pub fn set_mode(&self, route: &Route, mode: u32) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.set_mode(path, mode))
+    }
+    pub fn set_owner(
+        &self,
+        route: &Route,
+        follow: bool,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.set_owner(path, follow, uid, gid))
+    }
+    pub fn set_times(
+        &self,
+        route: &Route,
+        follow: bool,
+        atime: Option<i128>,
+        mtime: Option<i128>,
+    ) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.set_times(path, follow, atime, mtime))
+    }
+    pub fn device(&self, route: &Route) -> u64 {
+        self.walked(route, |fs, path| fs.device(path))
+    }
+    pub fn device_at(&self, route: &Route, follow: bool) -> u64 {
+        self.walked(route, |fs, path| fs.device_at(path, follow))
+    }
+    pub fn mount_id(&self, route: &Route) -> u64 {
+        self.walked(route, |fs, path| fs.mount_id(path))
+    }
+    pub fn mount_id_at(&self, route: &Route, follow: bool) -> u64 {
+        self.walked(route, |fs, path| fs.mount_id_at(path, follow))
+    }
+    pub fn mount_root(&self, route: &Route) -> Vec<u8> {
+        self.walked(route, |fs, path| fs.mount_root(path))
+    }
+    pub fn held_mount(&self, route: &Route, follow: bool) -> Option<HeldMount> {
+        self.walked(route, |fs, path| fs.held_mount(path, follow))
+    }
+    pub fn held_there(&self, route: &Route) -> Option<HeldMount> {
+        self.walked(route, |fs, path| fs.held_there(path))
+    }
+    pub fn mount_pin(&self, route: &Route) -> Option<MountPin> {
+        self.walked(route, |fs, path| fs.mount_pin(path))
+    }
+    pub fn statfs_flags(&self, route: &Route) -> u64 {
+        self.walked(route, |fs, path| fs.statfs_flags(path))
+    }
+    pub fn read_only(&self, route: &Route, follow: bool) -> ReadOnly {
+        self.walked(route, |fs, path| fs.read_only(path, follow))
+    }
+    pub fn memory_path(&self, route: &Route, inode: u64) -> Option<Vec<u8>> {
+        self.walked(route, |fs, path| fs.memory_path(path, inode))
+    }
+    /// `old` and `new` are walked by one file system, which has one start:
+    /// two that start in different directories are `EXDEV`.
+    fn both<T>(
+        &self,
+        (old, new): (&Route, &Route),
+        call: impl FnOnce(&dyn FileSystem) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        let start = |route: &Route| route.start().map(|(on, at)| (on.unique(), at.to_vec()));
+        if start(old) != start(new) {
+            return Err(Errno(18)); // EXDEV
+        }
+        self.walked(old, |fs, _| call(fs))
+    }
+    pub fn link(&self, old: &Route, new: &Route) -> Result<(), Errno> {
+        self.both((old, new), |fs| fs.link(&old.path, &new.path))
+    }
+    pub fn rename_with(&self, old: &Route, new: &Route, flags: u32) -> Result<(), Errno> {
+        self.both((old, new), |fs| fs.rename_with(&old.path, &new.path, flags))
+    }
+    pub fn symlink(&self, target: &[u8], route: &Route) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.symlink(target, path))
+    }
+    pub fn link_file(&self, file: &dyn FileHandle, new: &Route) -> Result<(), Errno> {
+        self.walked(new, |fs, path| fs.link_file(file, path))
+    }
+    #[must_use]
+    pub fn mounts(&self) -> Vec<MountPoint> {
+        self.0.files().mounts()
+    }
+    #[must_use]
+    pub fn any_read_only(&self) -> bool {
+        self.0.files().any_read_only()
+    }
+}
+
+#[cfg(test)]
+#[path = "route_tests.rs"]
+mod tests;

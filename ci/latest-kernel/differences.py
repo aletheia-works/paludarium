@@ -6,11 +6,11 @@
 The results are what run-suites.sh left: for each suite, logs/<suite>.cases,
 logs/<suite>.ignored and logs/<suite>.log. It fails for a case that fails and is
 not listed, for a listed case that passes, is ignored or does not exist, for a
-suite that did not end and when the virtual machine did not start them. Of each new difference, up to
-SHOWN of them, it prints what the harness said of it, the lines that differ. It
-fails too, with other words, for a case the kernel locked up in (LOCKUP). It
-also says, without failing, when the kernel's version is not the one the
-emulator reports.
+suite that did not end, when the virtual machine did not start them, and, with
+other words, for a case the kernel locked up in (LOCKUP). Of each new
+difference, up to SHOWN of them, it prints what the harness said of it, the
+lines that differ. It also says, without failing, when the kernel's version is
+not the one the emulator reports.
 """
 
 import json

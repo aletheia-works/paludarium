@@ -285,9 +285,8 @@ fn fstatfs_tells_of_the_files_own_file_system() {
                     assert_eq!(e.on(n, &path, [0, 0]), 0);
                 }
                 go(&mut e, way);
-                // The root and the four files; the end of a removed FIFO
-                // does not keep its inode (a limitation).
-                let inodes = 5 - u64::from(gone == "removed" && name == "q" && flags == 2);
+                // The root and the four files, the removed one too.
+                let inodes = 5;
                 let mount = if refused { 0x1021 } else { 0x1020 };
                 let whole = counts(&mut e, fd);
                 assert_eq!(identity(&mut e, fd), was, "{what}");

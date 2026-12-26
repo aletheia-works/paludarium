@@ -467,12 +467,18 @@ impl NativeFs {
         // Whether the open may make the file: through a symbolic link unless
         // O_NOFOLLOW, as the open itself goes. A file another process makes
         // in between is taken as the guest's.
-        let existed = f & 64 == 0
-            || if f & 131072 != 0 {
-                self.root.symlink_metadata(&relative).is_ok()
+        let found = (f & 64 != 0).then(|| {
+            if f & 131072 != 0 {
+                self.root.symlink_metadata(&relative)
             } else {
-                self.root.metadata(&relative).is_ok()
-            };
+                self.root.metadata(&relative)
+            }
+        });
+        // Not every host refuses it, or with this error.
+        if f & 128 == 0 && matches!(&found, Some(Ok(there)) if there.is_dir()) {
+            return Err(Errno::EISDIR);
+        }
+        let existed = found.is_none_or(|found| found.is_ok());
         let readonly_create = f & 3 == 0 && f & 64 != 0 && f & (128 | 512) == 0;
         if readonly_create {
             o.create(false);

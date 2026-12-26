@@ -1159,12 +1159,17 @@ pub(crate) fn reopened(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,
     flags: u32,
+    mount: Option<&paludarium_vfs::HeldMount>,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
     const O_DIRECTORY: u32 = 0o200_000;
     if flags & O_DIRECTORY != 0 {
         return Err(Errno::ENOTDIR);
     }
     let queue = &as_queue(file).queue;
+    let _access = match mount {
+        Some(mount) => write_access(c, &queue.stat(), flags, mount)?,
+        None => None,
+    };
     let mut mask = [4, 2, 6, 6][(flags & O_ACCMODE) as usize];
     if flags & O_TRUNC != 0 {
         mask |= 2;
@@ -1313,6 +1318,51 @@ pub(crate) fn open_mounted(
         crate::permissions::remove_set_ids(&c.process.credentials, &*file);
     }
     Ok(file)
+}
+
+/// What an open with `flags` of `/dev/mqueue/<name>`, on the mount its walk
+/// came to, holds of that until it is over: write access where it makes the
+/// queue or writes it, so that on a read-only mount (`EROFS`) it does neither.
+/// What comes before that is the open's own to tell.
+pub(crate) fn before_open(
+    c: &Context<'_>,
+    name: &[u8],
+    flags: u32,
+    mount: &paludarium_vfs::HeldMount,
+) -> Result<Option<paludarium_vfs::MountPin>, Errno> {
+    const O_DIRECTORY: u32 = 0o200_000;
+    if search_root(c).and_then(|()| look_up(name)).is_err() {
+        return Ok(None);
+    }
+    let there = mounted(c).0.names().get(name).map(|queue| queue.stat());
+    match there {
+        None if flags & O_CREAT != 0 => mount.writer().map(Some),
+        Some(queue)
+            if flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL && flags & O_DIRECTORY == 0 =>
+        {
+            write_access(c, &queue, flags, mount)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The write access to `mount` that an open with `flags` of the queue of
+/// status `queue` takes: before the queue's permissions where it empties it
+/// (`mnt_want_write`), else after them.
+fn write_access(
+    c: &Context<'_>,
+    queue: &FileStat,
+    flags: u32,
+    mount: &paludarium_vfs::HeldMount,
+) -> Result<Option<paludarium_vfs::MountPin>, Errno> {
+    if flags & O_TRUNC == 0 {
+        if !paludarium_host::fs::lets_write(flags) {
+            return Ok(None);
+        }
+        let mask = if flags & O_ACCMODE == 1 { 2 } else { 6 };
+        crate::permissions::permission(&c.process.credentials, queue, mask)?;
+    }
+    mount.writer().map(Some)
 }
 
 /// Whether `/dev/mqueue/<name>` names a queue, after the lookup's errors.

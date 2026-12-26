@@ -479,6 +479,21 @@ impl HostFs for MemFs {
     }
 }
 impl FileSystem for MemFs {
+    /// One more than the names lead to: a file with no name is in none of the
+    /// tree's lists, and goes with the last that holds it.
+    fn removed_in_use(&self) -> bool {
+        let t = lock(&self.tree);
+        t.usage.files.load(std::sync::atomic::Ordering::SeqCst) > t.nodes.len() as u64
+    }
+    fn kept_file(&self, path: &[u8], follow: bool) -> Option<KeptFile> {
+        let t = lock(&self.tree);
+        let node = t.node(t.resolve(path, follow).ok()?).ok()?;
+        Some(KeptFile { _node: node })
+    }
+    fn there_to_make(&self, path: &[u8], flags: u32) -> Result<Option<FileStat>, Errno> {
+        let same = self.rooted(b"/").ok_or(Errno::EIO)?;
+        same.there_to_make(path, flags)
+    }
     /// The same tree through a [`MountedFs`] with no mounts, which keeps
     /// to `root`.
     fn rooted(&self, root: &[u8]) -> Option<Arc<dyn FileSystem>> {

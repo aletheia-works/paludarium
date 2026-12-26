@@ -252,6 +252,17 @@ pub trait FileSystem: HostFs {
     fn uncovered(&self, _point: &[u8]) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// This file system where a path that starts with `start`, a directory on
+    /// `mount`, is walked from there, below whatever covers it: none without
+    /// such a mount here. All its calls walk alike.
+    fn below(&self, _mount: &HeldMount, _start: &[u8]) -> Option<Arc<dyn FileSystem>> {
+        None
+    }
+    /// The directory that holds `place`, one on `mount`, and the mount that is
+    /// on, whatever covers it: none for the root and without such a mount.
+    fn above(&self, _mount: &HeldMount, _place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {
+        None
+    }
     /// The mounts, root first, for `/proc/self/mountinfo`.
     fn mounts(&self) -> Vec<MountPoint> {
         vec![MountPoint::boot(0, b"/".to_vec(), "tmpfs")]
@@ -342,6 +353,12 @@ pub trait FileSystem: HostFs {
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
         Ok((self.open(path, flags, mode)?, None))
     }
+    /// What [`HostFs::open`] of `path` with `flags`, `O_CREAT` or `O_TRUNC`
+    /// among them, finds by the same walk just before it makes or empties a
+    /// file: the file there, or none. For the file systems from start-up, which alone are asked.
+    fn there_to_make(&self, _path: &[u8], _flags: u32) -> Result<Option<FileStat>, Errno> {
+        Err(Errno::EIO)
+    }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
     /// mountinfo shows.
     fn statfs_flags(&self, _path: &[u8]) -> u64 {
@@ -359,8 +376,19 @@ pub trait FileSystem: HostFs {
     }
     /// What keeps the mount holding `path` written to while it lasts, as a
     /// file open for writing holds Linux's (`mnt_get_write_access`), which
-    /// a remount read-only refuses (`EBUSY`).
-    fn mount_writer(&self, _path: &[u8], _follow: bool) -> Option<MountPin> {
+    /// a remount read-only refuses (`EBUSY`): `EROFS` where it is read-only.
+    fn mount_writer(&self, _path: &[u8], _follow: bool) -> Result<Option<MountPin>, Errno> {
+        Ok(None)
+    }
+    /// Whether a file or directory with no name left is still in use, as
+    /// Linux's `s_remove_count` tells of a superblock.
+    fn removed_in_use(&self) -> bool {
+        false
+    }
+    /// Keeps the file at `path` (its last link followed with `follow`) in use
+    /// while this lasts, once it has no name left too: `None` for one that
+    /// the kernel does not keep itself.
+    fn kept_file(&self, _path: &[u8], _follow: bool) -> Option<KeptFile> {
         None
     }
     /// The path of the file numbered `inode` on the in-memory file system
@@ -436,6 +464,12 @@ struct Node {
 /// `SHORT_SYMLINK_LEN`: a symbolic link whose target and NUL are no longer
 /// is kept in its inode, a longer one in a page.
 const SHORT_SYMLINK_LEN: usize = 128;
+/// What keeps a file or directory of a [`MemFs`] in use where no handle does
+/// ([`FileSystem::kept_file`]).
+#[derive(Clone)]
+pub struct KeptFile {
+    _node: Arc<dyn std::any::Any + Send + Sync>,
+}
 /// An inode's part of its file system's [`Usage`], given back when it goes.
 struct Charge {
     usage: Arc<Usage>,
@@ -451,6 +485,7 @@ impl Charge {
             usage.free_inode();
             return Err(e);
         }
+        usage.files.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             usage: Arc::clone(usage),
             pages,
@@ -459,6 +494,7 @@ impl Charge {
     /// The root's inode, which a new file system, without limits yet, has.
     fn root(usage: &Arc<Usage>) -> Self {
         usage.add_inode();
+        usage.files.fetch_add(1, Ordering::SeqCst);
         Self {
             usage: Arc::clone(usage),
             pages: 0,
@@ -474,6 +510,7 @@ impl Charge {
 }
 impl Drop for Charge {
     fn drop(&mut self) {
+        self.usage.files.fetch_sub(1, Ordering::SeqCst);
         self.usage.free_inode();
         self.usage.free_pages(self.pages);
     }
@@ -1063,5 +1100,7 @@ mod open_file;
 use open_file::MemFile;
 mod operations;
 mod pending;
+mod route;
 use pending::Pending;
+pub use route::{OfFiles, Route, Walks};
 mod spellings;

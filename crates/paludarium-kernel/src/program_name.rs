@@ -5,6 +5,7 @@
 //! and marked ` (deleted)` once that name is removed.
 
 use paludarium_host::FileHandle;
+use paludarium_vfs::Route;
 use std::sync::{Arc, Mutex};
 
 /// The path of a program's file, where renames move it and removals mark
@@ -68,19 +69,22 @@ impl ProgramName {
     /// kernel keeps for it, which renames and removals move from now on,
     /// and an open of it, read-only on the host with nothing told of it,
     /// to see its links. A path that does not open keeps its name.
-    pub(crate) fn of(files: &crate::files::Files, path: &[u8]) -> Self {
-        let path = crate::files::resolved(files, path).unwrap_or_else(|| path.to_vec());
+    pub(crate) fn of(files: &crate::files::Files, path: &Route) -> Self {
+        let path = crate::files::resolved(files, path).unwrap_or_else(|| path.clone());
         let fs = files.fs();
         let place = fs.metadata_on(&path, false).ok().map(|(stat, device)| {
-            files
-                .caches
-                .keep_place(&fs, &files.namespaced(), (device, stat.inode), &path)
+            files.caches.keep_place(
+                &fs.at(&path),
+                &files.namespaced(),
+                (device, stat.inode),
+                &path,
+            )
         });
         let file =
             crate::inotify::unnoticed(|| crate::page_cache::nonotify(0, || fs.open(&path, 0, 0)))
                 .ok();
         Self {
-            path,
+            path: path.into_shown(),
             place,
             file,
             namespace: Some(files.mount_table().namespace_id()),
@@ -184,6 +188,7 @@ impl ProgramName {
 
 #[cfg(test)]
 mod tests {
+    use paludarium_vfs::Route;
     use std::sync::Arc;
 
     #[test]
@@ -191,14 +196,15 @@ mod tests {
         let kernel = crate::Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
         let files = &kernel.files;
         let fs = files.fs();
+        let fs = fs.whole();
         // O_WRONLY | O_CREAT.
         fs.open(b"/prog", 0o101, 0o755)
             .unwrap()
             .write(b"\x7fELF")
             .unwrap();
         fs.symlink(b"prog", b"/link").unwrap();
-        let direct = super::ProgramName::of(files, b"/prog");
-        let through = super::ProgramName::of(files, b"/link");
+        let direct = super::ProgramName::of(files, &Route::from_root("/prog"));
+        let through = super::ProgramName::of(files, &Route::from_root("/link"));
         assert_eq!(direct.get(), b"/prog");
         assert_eq!(through.get(), b"/prog");
         // A rename moves it, as `d_move` moves the dentry, a directory's

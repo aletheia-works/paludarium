@@ -17,6 +17,25 @@ fn machine() -> (Arc<dyn FileSystem>, NamespacedFs) {
     (lower, fs)
 }
 
+/// [`machine`] with the kernel's own mounts from start-up.
+fn started_machine() -> NamespacedFs {
+    let (_, fs) = machine();
+    let source = |kind, base| generated_source(kind, base, true);
+    let dev = fs.generated_super(false, CommonFlags::default());
+    fs.mount_devices(
+        source("proc", b"/proc"),
+        (source("devtmpfs", b"/dev"), &dev),
+        [
+            source("devpts", b"/dev/pts"),
+            source("mqueue", b"/dev/mqueue"),
+        ],
+        tmpfs(0),
+        |_| source("sysfs", b"/sys"),
+    )
+    .unwrap();
+    fs
+}
+
 pub(super) fn tmpfs(blocks: u64) -> NewTmpfs {
     let fs = MemFs::new();
     fs.set_mode(b"/", 0o1777).unwrap();
@@ -1283,7 +1302,7 @@ fn a_writer_keeps_a_mount_and_its_superblock_writable() {
         fs.target(b"/tmp/b").unwrap().id,
     );
     fs.open(b"/tmp/m/f", 66, 0o600).unwrap();
-    let writer = fs.mount_writer(b"/tmp/m/f", true);
+    let writer = fs.mount_writer(b"/tmp/m/f", true).unwrap();
     assert!(writer.is_some());
     assert_eq!(fs.reconfigure_mount(m, mount_flags::READONLY), Err(EBUSY));
     // The bind mount has no writer of its own, but its superblock has.
@@ -1301,6 +1320,227 @@ fn a_writer_keeps_a_mount_and_its_superblock_writable() {
     let lines = fs.mounts();
     let m_line = lines.iter().find(|l| l.id == m).unwrap();
     assert!(!m_line.read_only && m_line.super_read_only);
+}
+
+/// An open that makes its file through a link on a read-only mount, into one
+/// below `/dev`, makes it there.
+#[test]
+fn an_open_makes_a_file_where_a_link_leads_from_a_read_only_mount() {
+    const MAKE: u32 = 0o101;
+    let fs = started_machine();
+    fs.symlink(b"/dev/shm/new", b"/tmp/link").unwrap();
+    fs.symlink(b"/tmp/new", b"/tmp/own").unwrap();
+    assert!(fs.fast_for(b"/tmp/link") && !fs.fast());
+    let root = fs.target(b"/").unwrap().id;
+    fs.reconfigure_mount(root, mount_flags::READONLY).unwrap();
+    let error = |path: &[u8]| fs.open_held(path, MAKE, 0o600).err();
+    assert_eq!(error(b"/tmp/own"), Some(Errno(30)));
+    assert_eq!(error(b"/tmp/link"), None);
+    assert!(fs.metadata(b"/dev/shm/new", true).is_ok());
+}
+
+/// An open that may make a file on a read-only mount answers as on a writable
+/// one, but for a name it would make there (`EROFS`): of a file system from
+/// start-up, with the kernel's own mounts and without, and of a tmpfs.
+#[test]
+fn a_read_only_mount_refuses_only_what_a_writable_one_makes() {
+    const CREAT: u32 = 0o100;
+    const EXCL: u32 = 0o200;
+    const DIRECTORY: u32 = 0o200000;
+    const NOFOLLOW: u32 = 0o400000;
+    for (fs, fast, at) in [
+        (machine().1, true, "/tmp"),
+        (started_machine(), false, "/tmp"),
+        (started_machine(), false, "/tmp/m"),
+    ] {
+        assert_eq!(fs.fast(), fast);
+        if at == "/tmp/m" {
+            fs.mount(at.as_bytes(), tmpfs(0)).unwrap();
+        }
+        let long = "l".repeat(255);
+        let longer = "l".repeat(256);
+        let link = |name: &str, text: &str| {
+            let name = format!("{at}/{name}");
+            fs.symlink(text.as_bytes(), name.as_bytes()).unwrap();
+        };
+        fs.mkdir(format!("{at}/d").as_bytes(), 0o700).unwrap();
+        fs.open(format!("{at}/file").as_bytes(), CREAT | 1, 0o600)
+            .unwrap();
+        for (name, text) in [
+            ("loop", "loop"),
+            ("to-new", "new"),
+            ("by-path", &format!("{at}/d/new")),
+            ("to-absent", "absent/new"),
+            ("to-slash", "new/"),
+            ("to-file", "file"),
+            ("to-file-slash", "file/"),
+            ("to-absent-slash", "absent/new/"),
+            ("to-d", "d"),
+            ("to-long", &long),
+            // The first of 41 links to a file, and of 41 to a folder.
+            ("n0", "new"),
+            ("d0", "d"),
+            ("d/leaf", "new"),
+        ] {
+            link(name, text);
+        }
+        for i in 1..41 {
+            link(&format!("n{i}"), &format!("n{}", i - 1));
+            link(&format!("d{i}"), &format!("d{}", i - 1));
+        }
+        let names = [
+            "new",
+            "new/",
+            "new//",
+            "new/.",
+            "new/..",
+            "./new",
+            "d/new",
+            "d/../new",
+            "to-d/new",
+            "file",
+            "file/",
+            "file/new",
+            "file/new/",
+            "file/..",
+            "d",
+            "d/",
+            "d/.",
+            "to-d",
+            "to-d/",
+            ".",
+            "..",
+            "",
+            "absent/new",
+            "absent/new/",
+            "absent/../new",
+            "loop",
+            "loop/",
+            "loop/new",
+            "to-new",
+            "to-new/",
+            "by-path",
+            "to-absent",
+            "to-slash",
+            "to-file",
+            "to-file/",
+            "to-file-slash",
+            "to-absent-slash",
+            "to-long",
+            "n39",
+            "n40",
+            "n39/",
+            "n40/",
+            "d39/new",
+            "d40/new",
+            "d39/new/",
+            "d40/new/",
+            "d38/leaf",
+            "d39/leaf",
+            "d40/leaf",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .chain([
+            long.clone(),
+            longer.clone(),
+            format!("{long}/"),
+            format!("{longer}/"),
+            format!("{longer}/new"),
+            format!("absent/{longer}"),
+            format!("{}new", "./".repeat(2040)),
+            format!("{}new", "./".repeat(2060)),
+            format!("{}new/", "./".repeat(2060)),
+        ]);
+        let ways = [0, EXCL, NOFOLLOW, EXCL | NOFOLLOW, DIRECTORY];
+        let cases: Vec<_> = names.flat_map(|n| ways.map(|w| (n.clone(), w))).collect();
+        let open = |(name, way): &(String, u32)| {
+            let path = format!("{at}/{name}");
+            fs.open_held(path.as_bytes(), CREAT | way, 0o600).err()
+        };
+        let mut made = 0;
+        let wanted: Vec<_> = (cases.iter())
+            .map(|case| {
+                let error = open(case);
+                let new = ["new", "d/new", &long]
+                    .iter()
+                    .any(|name| fs.unlink(format!("{at}/{name}").as_bytes(), false).is_ok());
+                assert!(!new || error.is_none(), "{case:?}");
+                made += u32::from(new);
+                if new { Some(Errno(30)) } else { error }
+            })
+            .collect();
+        assert!(made > 30, "{made}");
+        let id = fs.target(at.as_bytes()).unwrap().id;
+        fs.reconfigure_mount(id, mount_flags::READONLY).unwrap();
+        let wrong: Vec<_> = (cases.iter().zip(wanted))
+            .map(|(case, wanted)| (&case.0[..case.0.len().min(20)], case.1, open(case), wanted))
+            .filter(|(_, _, got, wanted)| got != wanted)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{at}, fast {fast}: {} {wrong:x?}",
+            wrong.len()
+        );
+    }
+}
+
+/// A remount that comes as an open is between its look at the mount and its
+/// count of a writer waits for the count, however it asks.
+#[test]
+fn no_remount_comes_between_an_opens_look_and_its_count() {
+    use std::sync::mpsc;
+    type Remount = fn(&NamespacedFs, u64) -> Result<(), Errno>;
+    let ways: [(&str, Remount); 4] = [
+        ("bind", |fs, id| {
+            fs.reconfigure_mount(id, mount_flags::READONLY)
+        }),
+        ("whole", |fs, id| {
+            fs.reconfigure(id, true, Some(0), None, &mut |_| Ok(None))
+        }),
+        ("attributes", |fs, id| {
+            fs.set_attributes(id, false, 0, mount_flags::READONLY, None)
+        }),
+        ("attributes of the tree", |fs, id| {
+            let above = fs.target(b"/tmp/m").unwrap().id;
+            assert_ne!(above, id);
+            fs.set_attributes(above, true, 0, mount_flags::READONLY, None)
+        }),
+    ];
+    for (name, remount) in ways {
+        let (_, fs) = machine();
+        fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
+        fs.mkdir(b"/tmp/m/d", 0o755).unwrap();
+        fs.mount(b"/tmp/m/d", tmpfs(0)).unwrap();
+        fs.open(b"/tmp/m/d/f", 66, 0o600).unwrap();
+        let id = fs.target(b"/tmp/m/d").unwrap().id;
+        let fs = Arc::new(fs);
+        let (tell, told) = mpsc::channel();
+        let told = Arc::new(Mutex::new(told));
+        let (there, seen) = (Arc::clone(&fs), Arc::clone(&told));
+        super::BETWEEN.with(|between| {
+            *between.borrow_mut() = Some(Box::new(move || {
+                let (start, started) = mpsc::channel();
+                std::thread::spawn(move || {
+                    start.send(()).unwrap();
+                    tell.send(remount(&there, id)).unwrap();
+                });
+                started.recv().unwrap();
+                // It must not be through before the open is.
+                let early = lock(&seen).recv_timeout(std::time::Duration::from_millis(100));
+                assert!(early.is_err(), "{name}: {early:?}");
+            }));
+        });
+        let writer = fs.mount_writer(b"/tmp/m/d/f", true).unwrap();
+        assert!(super::BETWEEN.with(|between| between.borrow().is_none()));
+        assert_eq!(lock(&told).recv().unwrap(), Err(EBUSY), "{name}");
+        // Of the tree, none was changed.
+        assert!(!fs.any_read_only(), "{name}");
+        drop(writer);
+        assert_eq!(remount(&fs, id), Ok(()), "{name}");
+        let late = fs.mount_writer(b"/tmp/m/d/f", true);
+        assert_eq!(late.err(), Some(Errno(30)), "{name}");
+    }
 }
 
 #[test]
@@ -2117,7 +2357,7 @@ fn a_propagated_unmount_leaves_a_busy_or_covered_copy() {
     fs.mount(b"/tmp/m/d", tmpfs(0)).unwrap();
     // A file open on the copy keeps the unmount from happening.
     fs.open(b"/tmp/p/d/f", 66, 0o644).unwrap();
-    let held = fs.mount_writer(b"/tmp/p/d/f", true);
+    let held = fs.mount_writer(b"/tmp/p/d/f", true).unwrap();
     let d = fs.target(b"/tmp/m/d").unwrap().id;
     assert!(held.is_some());
     assert_eq!(fs.umount(d, false), Err(EBUSY));
@@ -2395,20 +2635,7 @@ fn threads_do_not_mount_a_superblock_on_itself() {
 /// times as slow.
 #[test]
 fn a_path_outside_the_start_up_mounts_goes_straight_through() {
-    let (_, fs) = machine();
-    let source = |kind, base| generated_source(kind, base, true);
-    let dev = fs.generated_super(false, CommonFlags::default());
-    fs.mount_devices(
-        source("proc", b"/proc"),
-        (source("devtmpfs", b"/dev"), &dev),
-        [
-            source("devpts", b"/dev/pts"),
-            source("mqueue", b"/dev/mqueue"),
-        ],
-        tmpfs(0),
-        |_| source("sysfs", b"/sys"),
-    )
-    .unwrap();
+    let fs = started_machine();
     assert!(fs.fast_for(b"/tmp/f"));
     assert!(fs.fast_for(b"/tmp/m/under"));
     for path in [

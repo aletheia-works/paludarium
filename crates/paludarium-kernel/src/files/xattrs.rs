@@ -6,6 +6,7 @@ use crate::credentials::Credentials;
 use crate::syscalls::Context;
 use paludarium_host::{FileStat, Xattrs};
 use paludarium_types::{Errno, GuestAddr};
+use paludarium_vfs::Route;
 
 const E2BIG: Errno = Errno(7);
 const ERANGE: Errno = Errno(34);
@@ -49,7 +50,7 @@ const XATTR_ARGS_SIZE_VER0: u64 = 16;
 /// What a call works on, found before its name and value are looked at.
 pub(super) enum Target {
     Path {
-        path: Vec<u8>,
+        path: Route,
         follow: bool,
         stat: FileStat,
     },
@@ -60,7 +61,7 @@ pub(super) enum Target {
     },
     /// A file the kernel makes up, as under `/proc`: it holds none.
     Generated {
-        path: Vec<u8>,
+        path: Route,
         follow: bool,
         stat: FileStat,
     },
@@ -117,7 +118,7 @@ impl Target {
     /// The file at `path`, of which a walk to it may have given the status.
     fn found(
         c: &Context<'_>,
-        path: Vec<u8>,
+        path: Route,
         follow: bool,
         walked: Option<FileStat>,
     ) -> Result<Self, Errno> {

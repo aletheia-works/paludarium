@@ -2326,11 +2326,7 @@ still follow 7.0 and are moving to master
   `self/..` is not told `EAGAIN`, as Linux tells it. Where a file system of another
   kind is mounted on `/proc`, the names in it are looked for in the kernel's own
   (`ENOENT`), and `stat`, `chmod`, `chown` and `utimensat` of `/proc` itself reach
-  the proc file system it covers. What `openat2` with
-  `RESOLVE_*` flags opens from a descriptor of a bind mount of the kernel's own
-  `/proc`, or of a directory in it, does not keep that mount in use: once the
-  descriptor is closed, `umount2` takes the mount away, where Linux gives
-  `EBUSY`.
+  the proc file system it covers.
   And a name or a slash after a `cwd` or descriptor link in `/proc` that
   leads into such a file system (`/proc/self/fd/N/uptime`) goes on in the
   kernel's own `/proc`.
@@ -2358,13 +2354,12 @@ still follow 7.0 and are moving to master
   directory in a proc file system that `mount` made on `/proc`. Made at
   another place, such a mount shows there, but not by way of `self` or
   `thread-self` for a file of the caller's, nor once `pivot_root` or a move
-  makes the place `/proc`. A bind mount of what is generated becomes
-  read-only while a file is open for writing through it, where Linux gives
-  `EBUSY`. `fstatfs` of a file of `/proc` or `/dev` opened while a mount made
-  later shows such files tells the flags of the mount now at the place it was
-  opened at, or of the mount from start-up for one reached by a link of
-  `/dev` (`/dev/fd/.`), where Linux tells those of the mount it was opened on
-  (in progress). A context `fspick` gives cannot reconfigure (`EINVAL`) once
+  makes the place `/proc`. `fstatfs` of a file of `/proc` or `/dev` opened
+  while a mount made later shows such files tells the flags of the mount now at
+  the place it was opened at, or of the mount from start-up for one reached by
+  a link of `/dev` (`/dev/fd/.`), where Linux tells those of the mount it was
+  opened on (in progress). A context `fspick` gives cannot reconfigure
+  (`EINVAL`) once
   the mount it was picked at is unmounted, though its superblock is mounted
   elsewhere, where Linux's holds the superblock itself (in progress). Not
   supported either is an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
@@ -2463,8 +2458,17 @@ still follow 7.0 and are moving to master
   Linux checks them (a remount that turns on `noswap` or quotas, or
   changes a quota limit, is `EINVAL`) and shown, but do nothing, and
   `casefold` and `strict_encoding` are not supported (`EINVAL`), where
-  Linux's tmpfs can ignore case. A remount read-only is not refused
-  for a file that is unlinked but still open (Linux's `s_remove_count`).
+  Linux's tmpfs can ignore case. A remount read-only of a whole file system
+  from start-up (the root, a host folder or `/dev`) is not refused for a file that
+  is unlinked but still open (Linux's `s_remove_count`); this is being implemented.
+  Nor is one refused while a process has a removed directory of the file system
+  as its root since `chroot` (`EBUSY` on Linux), and a call of another thread
+  that changes a name or an attribute (`unlink`, `mkdir`, `rename`, `chmod`) may
+  still do so just after the mount became read-only, where Linux's holds write
+  access to the mount until it is through; so may an open of a message queue.
+  An open of a FIFO, or of a program to run, whose
+  name is replaced just as it is looked up can keep the new file in use.
+  All three are being implemented.
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
@@ -2473,15 +2477,12 @@ still follow 7.0 and are moving to master
   `FS_IOC_FSSETXATTR` (also of a file that keeps no flags, before `ENOTTY`)
   ask the mount the file was opened on for `EROFS`, `mmap` asks it for
   `noexec`, and `fstatfs` tells of it, wherever that mount is now, as on
-  Linux. An open
-  file keeps such a mount in use, so `umount2` of it is `EBUSY`, with two
-  exceptions, where it succeeds: a file opened on a mount from start-up before
-  `pivot_root` made that one that can go, and an open end of a FIFO. This is
-  being implemented. A change of the extended attributes, `truncate`, `access`
-  or an exec by a link in `/proc/self/fd` to a file that still has a name there
-  finds the mount by the path the file was opened at, or by where it now is, so
-  a remount or a mount on that path since the open counts, where Linux's keep
-  the file's own mount.
+  Linux. An open file keeps such a mount in use, so `umount2` of it is `EBUSY`.
+  A change of the extended attributes, `truncate`, `access` or an exec by a
+  link in `/proc/self/fd` to a file that still has a name there finds the mount
+  by the path the file was opened at, or by where it now is, so a remount or a
+  mount on that path since the open counts, where Linux's keep the file's own
+  mount.
   So does an open by such a link of a file in a host folder where the host is
   not Linux, as such a host opens a file again only by its path. An open by the
   link of an `O_PATH` descriptor of a FIFO that was removed, or that no path
@@ -2493,9 +2494,8 @@ still follow 7.0 and are moving to master
   given by an `O_PATH` descriptor of a FIFO reach its file and do not show in
   its open ends, and a `chmod` or `chown` by a path gives the open ends both
   the mode and the owner its file has, so an earlier change that only they
-  took is lost. An open end has no extended attributes (`EOPNOTSUPP`) and does
-  not keep a removed FIFO's inode, so `fstatfs` counts one less. On Linux the
-  file and its open ends are one inode. This is being implemented.
+  took is lost. An open end has no extended attributes (`EOPNOTSUPP`). On Linux
+  the file and its open ends are one inode. This is being implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.
@@ -2509,7 +2509,15 @@ still follow 7.0 and are moving to master
   (`openat` with its descriptor, a relative path in it as the working
   directory) is looked up in what covers it, where Linux opens the file of the
   covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
-  name leads to a mount on what covers the directory. This is being implemented.
+  name leads to a mount on what covers the directory. A name from a directory
+  opened before the process took another mount namespace (`unshare`, `setns`),
+  also as the working directory since `fchdir`, is looked up by its path in the
+  new namespace, where Linux goes on in the mounts of the old one; so `mount`
+  changes the new namespace's mount there, where Linux gives `EINVAL`. This is
+  being implemented.
+  A name opened from a descriptor of a bind mount of `/proc` that goes on past a
+  link of a process's directory (`self/root/etc/passwd`) gives `ENOENT`, where
+  Linux opens the file it leads to. This is being implemented.
   Where one `--mount` lies inside another, its place shows the outer one's own
   directory after `pivot_root` to another root and back, and in the namespace
   `open_tree` makes with `OPEN_TREE_NAMESPACE | AT_RECURSIVE`, where Linux shows

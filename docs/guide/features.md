@@ -3999,7 +3999,8 @@ kernel.
   superblock as `reconfigure_super` does: an option for a flag a remount
   does not change (`dirsync`) is `EINVAL` (`MS_DIRSYNC` in the flags is
   left out), making it read-only needs no file open for writing on any of
-  its mounts (`EBUSY`), and a tmpfs's own options are checked and changed
+  its mounts and, for a tmpfs that `mount` made and `/dev/shm`, none in use
+  that has no name left (`EBUSY`), and a tmpfs's own options are checked and changed
   as `shmem_reconfigure` does them (`EINVAL` for a limit on one mounted
   without it or below what its files use, `noswap` on one that swaps, a
   quota on one without, a changed quota limit; `size`, `nr_blocks`,
@@ -4388,8 +4389,8 @@ kernel.
   mount, or the close of a file on it, clears the mark, as Linux's `mntput`
   does. The caller's root without `MNT_DETACH` needs `CAP_SYS_ADMIN` over
   its superblock's user namespace (`EPERM`), and then stays mounted: its
-  superblock is remounted read-only (`do_umount_root`, `EBUSY` with a file
-  open for writing on it). The root of a namespace that
+  superblock is remounted read-only (`do_umount_root`, `EBUSY` where a remount
+  gives it). The root of a namespace that
   `FSMOUNT_NAMESPACE` or `OPEN_TREE_NAMESPACE` made comes off the empty
   nullfs below it, as on Linux master, and so does each mount on it, each
   apart from the mount it was on: whoever has a root or a working

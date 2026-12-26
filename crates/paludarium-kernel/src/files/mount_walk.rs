@@ -13,7 +13,7 @@ use crate::proc_mounts::View;
 use crate::syscalls::Context;
 use paludarium_host::FileStat;
 use paludarium_types::Errno;
-use paludarium_vfs::{GeneratedAt, NamespacedFs};
+use paludarium_vfs::{GeneratedAt, NamespacedFs, Route};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -170,7 +170,7 @@ fn walk<'a, 'b>(
         Ok(c.files.root())
     } else {
         // Its place on the mount that shows it, whose view the walk takes.
-        c.files.named(dir, b".".to_vec())
+        (c.files.named(dir, b".".to_vec())).map(Route::into_shown)
     };
     let start = paludarium_vfs::normalize_path(&start.ok()?).ok()?;
     let own = c.files.mount_table().namespace_id();
@@ -337,7 +337,7 @@ impl Walk<'_, '_> {
     /// The file system of the caller, or of the namespace the walk is in.
     fn fs(&self) -> Arc<dyn paludarium_vfs::FileSystem> {
         if self.namespace == self.own {
-            self.c.files.fs()
+            Arc::clone(self.c.files.fs().whole())
         } else {
             Arc::clone(&self.fs) as Arc<dyn paludarium_vfs::FileSystem>
         }
@@ -356,7 +356,7 @@ impl Walk<'_, '_> {
             return self.fs().metadata(&self.path, false);
         };
         let found = crate::proc_mounts::viewing(made.view.clone(), || {
-            super::generated_stat(self.c, &made.file, false)
+            super::generated_stat(self.c, &Route::from_root(&made.file[..]), false)
         })?;
         Ok(found.ok_or(Errno::ENOENT)?.0)
     }
@@ -439,7 +439,7 @@ impl Walk<'_, '_> {
     }
     /// `nd_jump_link` to `path` in the namespace numbered `namespace`.
     fn jump(&mut self, path: Vec<u8>, namespace: u64) -> Result<(), Unled> {
-        self.go_to(super::jumped_to(path)?, namespace)
+        self.go_to(super::jumped_to(path)?.into_shown(), namespace)
     }
     /// Where the link of the kernel's leads that the walk is at.
     fn generated_link(&mut self) -> Result<Link, Errno> {
@@ -517,7 +517,7 @@ impl Walk<'_, '_> {
         let path = match d.shown.clone() {
             Some(shown) => shown,
             None => match super::descriptor_place(self.c.files, d)? {
-                Some(path) => path,
+                Some(path) => path.into_shown(),
                 None if held.is_none() => Vec::new(),
                 None => return Ok(Link::Unnamed),
             },
@@ -550,7 +550,9 @@ impl Walk<'_, '_> {
                     return Link::Removed(false);
                 }
                 return match super::descriptor_followed(self.c.files, d) {
-                    Ok(super::Followed::Path { path, .. }) => Link::File(path, self.own),
+                    Ok(super::Followed::Path { path, .. }) => {
+                        Link::File(path.into_shown(), self.own)
+                    }
                     _ => Link::Removed(false),
                 };
             }

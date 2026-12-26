@@ -232,7 +232,12 @@ fn a_program_run_while_covered_is_named_where_its_file_is() {
             let mut e = Env::new();
             e.make(PROGRAM);
             e.make("/tmp/m/other");
-            let file = e.k.files.fs().open(PROGRAM.as_bytes(), 0, 0).unwrap();
+            let file =
+                e.k.files
+                    .fs()
+                    .whole()
+                    .open(PROGRAM.as_bytes(), 0, 0)
+                    .unwrap();
             let found = Some(PROGRAM.as_bytes().to_vec());
             assert_eq!(e.bind("/tmp/m/other", PROGRAM), 0);
             let name = crate::program_name::ProgramName::given(PROGRAM.into(), file, found);
@@ -292,7 +297,10 @@ fn a_program_run_from_a_tree_is_copied_by_its_link() {
                 let (found, file) = (opened.path, opened.file);
                 assert!(found.starts_with(b"/\0"));
                 let name = if by_path {
-                    crate::program_name::ProgramName::of(&e.k.files, &found)
+                    crate::program_name::ProgramName::of(
+                        &e.k.files,
+                        &paludarium_vfs::Route::from_root(&found[..]),
+                    )
                 } else {
                     crate::program_name::ProgramName::given(b"/d/prog".into(), file, Some(found))
                 };
@@ -447,7 +455,10 @@ fn a_file_of_a_tree_is_copied_while_its_mount_is_the_callers() {
             let path = e.put(0, "d/prog");
             let held = e.call(OPENAT, [tree, path, PATH, 0, 0]);
             let found = e.k.files.descriptor(held as u64).unwrap().path;
-            let name = crate::program_name::ProgramName::of(&e.k.files, &found);
+            let name = crate::program_name::ProgramName::of(
+                &e.k.files,
+                &paludarium_vfs::Route::from_root(&found[..]),
+            );
             e.k.group.set_executable(name);
             let (empty, to) = (e.put(0, ""), e.put(1, "/tmp/to"));
             assert_eq!(e.call(429, [tree, empty, HERE, to, 4]), 0); // move_mount
@@ -644,7 +655,12 @@ fn a_program_run_from_a_detached_mount_is_named_as_removed_once_it_is() {
     e.make("/tmp/m/d/kept");
     assert_eq!(e.on(83, "/tmp/again", [0o755, 0]), 0); // mkdir
     assert_eq!(e.bind("/tmp/m/d", "/tmp/again"), 0);
-    let file = e.k.files.fs().open(PROGRAM.as_bytes(), 0, 0).unwrap();
+    let file =
+        e.k.files
+            .fs()
+            .whole()
+            .open(PROGRAM.as_bytes(), 0, 0)
+            .unwrap();
     assert_eq!(e.on(UMOUNT2, "/tmp/m/d", [2, 0]), 0);
     let found = Some(PROGRAM.as_bytes().to_vec());
     let name = crate::program_name::ProgramName::given(b"/prog".to_vec(), file, found);

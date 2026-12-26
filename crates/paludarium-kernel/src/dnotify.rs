@@ -312,7 +312,7 @@ pub(crate) fn fcntl(c: &Context<'_>, d: &Descriptor, fd: u64, arg: u32) -> Resul
 
 /// The directory the open file of `d` is, which a flush takes the mark of.
 fn directory_of(c: &Context<'_>, d: &Descriptor) -> Option<Key> {
-    directory_in(&*c.files.fs(), d)
+    directory_in(&**c.files.fs().whole(), d)
 }
 /// [`directory_of`] for a descriptor of a table seen through `fs`.
 pub(crate) fn directory_in(fs: &dyn paludarium_vfs::FileSystem, d: &Descriptor) -> Option<Key> {

@@ -20137,7 +20137,8 @@ mod inotify {
         // Merged into the first, the lock stays with its description.
         assert_eq!(lock(&mut f, other, 6, 1, 10, 5), 0);
         assert_eq!(lock(&mut f, other, 37, 1, 100, 1), 0);
-        let fs = &f.kernel.files.fs();
+        let fs = f.kernel.files.fs();
+        let fs = fs.whole();
         let device = paludarium_vfs::mount_device(&fs.mounts(), b"/tmp");
         let (major, minor) = paludarium_types::device_numbers(device);
         let ino = fs.metadata(b"/tmp/locked", true).unwrap().inode;
@@ -20160,7 +20161,8 @@ mod inotify {
         let path = put(&f, DATA, b"/tmp/flocked");
         let a = f.ret(2, &[path, 0o102, 0o600]);
         let b = f.ret(2, &[path, 0o2, 0]);
-        let fs = &f.kernel.files.fs();
+        let fs = f.kernel.files.fs();
+        let fs = fs.whole();
         let device = paludarium_vfs::mount_device(&fs.mounts(), b"/tmp");
         let (major, minor) = paludarium_types::device_numbers(device);
         let ino = fs.metadata(b"/tmp/flocked", true).unwrap().inode;
@@ -20216,7 +20218,8 @@ mod inotify {
         let made = f.ret(2, &[path, 0o102, 0o600]);
         assert_eq!(f.ret(3, &[made]), 0);
         let fd = f.ret(2, &[path, 0, 0]);
-        let fs = &f.kernel.files.fs();
+        let fs = f.kernel.files.fs();
+        let fs = fs.whole();
         let device = paludarium_vfs::mount_device(&fs.mounts(), b"/tmp");
         let (major, minor) = paludarium_types::device_numbers(device);
         let ino = fs.metadata(b"/tmp/listed", true).unwrap().inode;
@@ -20280,7 +20283,8 @@ mod inotify {
             f.mem.read(GuestAddr(handle), &mut b).unwrap();
             b
         };
-        let fs = &f.kernel.files.fs();
+        let fs = f.kernel.files.fs();
+        let fs = fs.whole();
         let device = paludarium_vfs::mount_device(&fs.mounts(), b"/tmp");
         let id = 20 + u64::from(paludarium_types::device_numbers(device).1);
         let ino = fs.metadata(b"/tmp/handled", true).unwrap().inode;
@@ -20538,7 +20542,8 @@ mod inotify {
         assert_eq!(f.ret(ADD, &[fd, a, 0x8000_0004]), 2);
         // A changed mask keeps the watch where it was.
         assert_eq!(f.ret(ADD, &[fd, tmp, 0x0400_0300]), 1);
-        let fs = &f.kernel.files.fs();
+        let fs = f.kernel.files.fs();
+        let fs = fs.whole();
         let device = paludarium_vfs::mount_device(&fs.mounts(), b"/tmp");
         let (major, minor) = paludarium_types::device_numbers(device);
         let sdev = u64::from(major) << 20 | u64::from(minor);
@@ -20676,7 +20681,7 @@ mod inotify {
         ];
         assert_eq!(f.ret(83, &[put(&f, DATA, b"/tmp/x"), 0o755]), 0);
         for (path, mode, bytes) in files {
-            let file = f.kernel.files.fs().open(path, 0o101, mode).unwrap();
+            let file = f.kernel.files.fs().whole().open(path, 0o101, mode).unwrap();
             assert_eq!(file.write_at(0, bytes).unwrap(), bytes.len());
         }
         let fd = f.ret(INIT1, &[IN_NONBLOCK]);
@@ -20739,6 +20744,7 @@ mod inotify {
             .kernel
             .files
             .fs()
+            .whole()
             .open(b"/tmp/x/prog", 0o101, 0o755)
             .unwrap();
         assert_eq!(file.write_at(0, &bytes).unwrap(), bytes.len());
@@ -21528,9 +21534,12 @@ mod inotify {
         assert_eq!(f.ret(3, &[d]), 0);
         let wd = f.ret(ADD, &[fd, prog, 0x400]) as i32;
         // What exec keeps while the program runs (`exe_file`).
-        let running = crate::processes::deny_writes(&f.kernel.files, b"/tmp/prog")
-            .unwrap()
-            .unwrap();
+        let running = crate::processes::deny_writes(
+            &f.kernel.files,
+            &paludarium_vfs::Route::from_root("/tmp/prog"),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(f.ret(87, &[prog]), 0);
         assert_eq!(masks(&events(&mut f, fd)), []);
         drop(running);
@@ -21549,7 +21558,11 @@ mod inotify {
         let wd = f.ret(ADD, &[fd, ld, 0x400]) as i32;
         // What the interpreter's mappings keep, which a fork's copy of them
         // shares.
-        let mapped = f.kernel.files.interpreter_keep(b"/tmp/ld.so").unwrap();
+        let mapped = f
+            .kernel
+            .files
+            .interpreter_keep(&paludarium_vfs::Route::from_root("/tmp/ld.so"))
+            .unwrap();
         let forked = Arc::clone(&mapped);
         assert_eq!(f.ret(87, &[ld]), 0);
         drop(mapped);
@@ -24884,13 +24897,38 @@ fn the_kernels_own_files_are_on_noexec_mounts() {
         b"/dev/null",
         b"/dev/pts/ptmx",
     ] {
-        assert!(mount_says(&f.kernel.files, path, ST_NOEXEC), "{path:?}");
-        assert!(!mount_says(&f.kernel.files, path, ST_NOSUID), "{path:?}");
+        assert!(
+            mount_says(
+                &f.kernel.files,
+                &paludarium_vfs::Route::from_root(path),
+                ST_NOEXEC
+            ),
+            "{path:?}"
+        );
+        assert!(
+            !mount_says(
+                &f.kernel.files,
+                &paludarium_vfs::Route::from_root(path),
+                ST_NOSUID
+            ),
+            "{path:?}"
+        );
         // `/proc` is mounted `nodev`; `/dev` and `/dev/pts` have devices.
         let nodev = path.starts_with(b"/proc");
-        assert_eq!(mount_says(&f.kernel.files, path, ST_NODEV), nodev);
+        assert_eq!(
+            mount_says(
+                &f.kernel.files,
+                &paludarium_vfs::Route::from_root(path),
+                ST_NODEV
+            ),
+            nodev
+        );
     }
-    assert!(!mount_says(&f.kernel.files, b"/tmp/x", ST_NOEXEC));
+    assert!(!mount_says(
+        &f.kernel.files,
+        &paludarium_vfs::Route::from_root("/tmp/x"),
+        ST_NOEXEC
+    ));
 }
 
 /// `/dev/zero` opened only for reading maps `MAP_SHARED` without
@@ -29227,7 +29265,10 @@ mod mapping_names {
         assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
         let at = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
         assert!(at < 1 << 47, "{at:#x}");
-        let program = crate::program_name::ProgramName::of(&f.kernel.files, b"/alias");
+        let program = crate::program_name::ProgramName::of(
+            &f.kernel.files,
+            &paludarium_vfs::Route::from_root("/alias"),
+        );
         let dir = f.ret(2, &[place, 0o200000, 0]);
         assert!(dir < 1 << 32, "{dir:#x}");
         // Each moved through the first mount out of where the bind mount
@@ -29262,7 +29303,10 @@ mod mapping_names {
         let fd = f.ret(2, &[prog, 0o101, 0o755]);
         assert!(fd < 1 << 32, "{fd:#x}");
         assert_eq!(f.ret(3, &[fd]), 0);
-        let name = crate::program_name::ProgramName::of(&f.kernel.files, b"/dir/prog");
+        let name = crate::program_name::ProgramName::of(
+            &f.kernel.files,
+            &paludarium_vfs::Route::from_root("/dir/prog"),
+        );
         assert_eq!(name.get(), b"/dir/prog");
         // unshare(CLONE_NEWNS), a bind mount of "/dir" at "/alias" there
         // only, and a rename through it.
@@ -29316,7 +29360,10 @@ mod mapping_names {
         assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
         let at = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
         assert!(at < 1 << 47, "{at:#x}");
-        let program = crate::program_name::ProgramName::of(&f.kernel.files, b"/alias/file");
+        let program = crate::program_name::ProgramName::of(
+            &f.kernel.files,
+            &paludarium_vfs::Route::from_root("/alias/file"),
+        );
         let top = open(&mut f, b"/alias", 0o200000);
         let plain = open(&mut f, b"/dir/file", 0);
         assert_eq!(link(&mut f, fd), b"/alias/file");

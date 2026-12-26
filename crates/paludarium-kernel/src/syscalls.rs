@@ -2994,7 +2994,11 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             return true;
         }
         let at = d.file.guest_path_hint().unwrap_or_else(|| d.path.clone());
-        crate::files::runs_nothing(c.files, d.file.as_ref(), &at)
+        crate::files::runs_nothing(
+            c.files,
+            d.file.as_ref(),
+            &paludarium_vfs::Route::from_root(at),
+        )
     });
     let prot = if noexec {
         prot

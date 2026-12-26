@@ -9,6 +9,7 @@ use crate::syscalls::Context;
 use crate::threads::PublicThread;
 use paludarium_host::{DirectoryEntry, FileStat};
 use paludarium_types::Errno;
+use paludarium_vfs::Route;
 
 const DT_DIR: u8 = 4;
 /// `S_IFDIR | S_IRUGO | S_IXUGO`, the mode of the directories whose owner
@@ -1168,7 +1169,7 @@ pub(super) fn held(
 /// there.
 pub(super) fn gone_stat(
     c: &Context<'_>,
-    path: &[u8],
+    path: &Route,
     below: &[Vec<u8>],
     task: &crate::proc::Held,
 ) -> Option<Result<(FileStat, u64, u32), Errno>> {
@@ -2407,7 +2408,7 @@ pub(super) fn net_file(
 /// followed to its file when `follow` is set. `None` for a missing entry.
 pub(super) fn stat(
     c: &Context<'_>,
-    path: &[u8],
+    path: &Route,
     task: &Task,
     entry: TaskEntry,
     follow: bool,
@@ -2475,7 +2476,7 @@ pub(super) fn stat(
                     super::descriptor_block_size(c, &d),
                 ));
             }
-            let target = link(task, entry).ok_or(Errno::ENOENT)??;
+            let target = Route::from_root(link(task, entry).ok_or(Errno::ENOENT)??);
             let stat = c.files.fs().metadata(&target, true)?;
             return Ok((stat, device(c, &target), BLOCK_SIZE));
         }
@@ -2739,7 +2740,7 @@ pub(super) fn root_entries(c: &Context<'_>) -> Vec<DirectoryEntry> {
     let mut names: Vec<(Vec<u8>, u8)> = c
         .files
         .fs()
-        .read_dir(b"/proc")
+        .read_dir(&Route::from_root("/proc"))
         .unwrap_or_default()
         .into_iter()
         .filter(|e| {

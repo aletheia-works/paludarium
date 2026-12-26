@@ -10,6 +10,7 @@ use crate::credentials::Credentials;
 use crate::files::{Files, attributes};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
+use paludarium_vfs::Route;
 pub(crate) use paludarium_vfs::slash_after_name;
 use std::sync::atomic::Ordering;
 
@@ -80,20 +81,8 @@ fn last_itself(raw: &[u8]) -> &[u8] {
         name => name,
     }
 }
-/// The path from the root through `names`.
-pub(crate) fn joined_names(names: &[Vec<u8>]) -> Vec<u8> {
-    if names.is_empty() {
-        return b"/".to_vec();
-    }
-    let mut path = Vec::with_capacity(names.iter().map(|name| name.len() + 1).sum());
-    for name in names {
-        path.push(b'/');
-        path.extend_from_slice(name);
-    }
-    path
-}
 /// The directory the last name of `raw` is in, from `dir`.
-fn directory_of(files: &Files, dir: u64, raw: &[u8]) -> Option<Vec<u8>> {
+fn directory_of(files: &Files, dir: u64, raw: &[u8]) -> Option<Route> {
     let raw = trimmed(raw);
     let parent: &[u8] = match raw.iter().rposition(|&b| b == b'/') {
         Some(0) => b"/",
@@ -106,7 +95,7 @@ fn directory_of(files: &Files, dir: u64, raw: &[u8]) -> Option<Vec<u8>> {
 /// Whether the last `.` or `..` of `raw` comes after a directory. One that a
 /// link of `/proc` leads to is known by where the whole path does.
 fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
-    let is_one = |path: Vec<u8>| {
+    let is_one = |path: Route| {
         files
             .fs()
             .metadata(&path, true)
@@ -169,7 +158,7 @@ pub(crate) fn removable_name(
 /// `mnt_want_write` of the mount holding the file at `path`, its last
 /// link followed with `follow`: `EROFS` when it or its superblock is
 /// read-only. A file that is not there is the call's to find.
-pub(crate) fn want_write(files: &Files, path: &[u8], follow: bool) -> Result<(), Errno> {
+pub(crate) fn want_write(files: &Files, path: &Route, follow: bool) -> Result<(), Errno> {
     let fs = files.fs();
     // One of the kernel's, on the mount the call came to it through; a link
     // it follows out of `/proc` leads to a file on another.
@@ -203,7 +192,7 @@ pub(crate) fn want_write_opened(files: &Files, d: &crate::files::Descriptor) -> 
     match read_only {
         Some(true) => Err(EROFS),
         Some(false) => Ok(()),
-        None => want_write(files, &d.path, false),
+        None => want_write(files, &Route::from_root(&d.path[..]), false),
     }
 }
 /// Whether the mount `file` was opened on, at `path`, is read-only: none for
@@ -230,7 +219,7 @@ pub(crate) fn want_write_parent(files: &Files, dir: u64, raw: &[u8]) -> Result<(
     }
 }
 /// [`want_write`] for a change to the directory `parent`, if it is one.
-fn want_write_in(files: &Files, parent: &[u8]) -> Result<(), Errno> {
+fn want_write_in(files: &Files, parent: &Route) -> Result<(), Errno> {
     // A directory of the kernel's is by its own path, which the caller's
     // namespace may not have (a devtmpfs as its root): its mount says.
     if crate::files::Generated::of(parent).kernels() {
@@ -267,7 +256,7 @@ pub(crate) fn want_write_new(
 /// link of a read-only superblock is `EROFS`, before its mode is checked.
 pub(crate) fn superblock_writable(
     files: &Files,
-    path: &[u8],
+    path: &Route,
     follow: bool,
     stat: &FileStat,
 ) -> Result<(), Errno> {
@@ -437,7 +426,7 @@ pub(crate) fn may_link(creds: &Credentials, file: &FileStat) -> Result<(), Errno
 pub(crate) fn may_follow_link(
     files: &Files,
     creds: &Credentials,
-    path: &[u8],
+    path: &Route,
 ) -> Result<(), Errno> {
     if files.protected_symlinks.load(Ordering::Relaxed) == 0 {
         return Ok(());
@@ -446,7 +435,7 @@ pub(crate) fn may_follow_link(
     let at = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
     let (Ok(link), Ok(parent)) = (
         fs.metadata(path, false),
-        fs.metadata(&path[..at.max(1)], true),
+        fs.metadata(&path.prefix(at.max(1)), true),
     ) else {
         return Ok(());
     };
@@ -493,7 +482,7 @@ fn may_follow_to(
     };
     // As many as a walk follows (`MAXSYMLINKS`).
     for _ in 0..40 {
-        path.truncate(trimmed(&path).len());
+        path = path.prefix(trimmed(&path).len());
         let fs = files.fs();
         if !last_is_name(&path)
             || !fs
@@ -507,12 +496,10 @@ fn may_follow_to(
             return Ok(());
         };
         if target.first() == Some(&b'/') {
-            path = files.root();
-            path.extend_from_slice(&target);
+            path = Route::from_root(files.root()).followed_by(&target);
         } else {
             let at = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
-            path.truncate(at);
-            path.extend_from_slice(&target);
+            path = path.prefix(at).followed_by(&target);
         }
         if make && target.last() == Some(&b'/') {
             return Ok(());
@@ -589,8 +576,8 @@ fn walk(
     let files = at.files();
     let follow = follow || raw.last() == Some(&b'/');
     let (start, raw) = match jumped {
-        Some(at) => (raw[..at].to_vec(), &raw[at..]),
-        None if raw.first() == Some(&b'/') => (files.root(), raw),
+        Some(at) => (Route::from_root(&raw[..at]), &raw[at..]),
+        None if raw.first() == Some(&b'/') => (Route::from_root(files.root()), raw),
         None => (files.path(dir, b".".to_vec())?, raw),
     };
     // `/proc`'s own directories have no place in the file system.
@@ -598,7 +585,7 @@ fn walk(
         Some(start) => start,
         None => match paludarium_vfs::normalize_path(&start) {
             // One of the kernel's, which the walk may go up and out of.
-            Ok(own) if crate::files::generated(&own) => own,
+            Ok(own) if crate::files::generated(&own) => Route::from_root(own),
             _ => return Ok(Found::default()),
         },
     };
@@ -608,16 +595,21 @@ fn walk(
             .map(<[u8]>::to_vec)
             .collect()
     };
-    let join = joined_names;
-    let root = components(&files.root());
-    let mut parts = components(&start);
+    let root = Route::from_root(files.root());
+    let mut place = start;
+    let led_to = |path: &[u8]| {
+        let names = components(path);
+        names
+            .iter()
+            .fold(Route::from_root("/"), |at, name| at.join(name))
+    };
     let mut pending: Vec<Vec<u8>> = components(raw).into_iter().rev().collect();
     let mut links = 0;
     let mut link_slash = false;
     // Whether a slash comes after the last name, which follows a link there.
     let mut slash = raw.last() == Some(&b'/');
     while let Some(part) = pending.pop() {
-        let here = join(&parts);
+        let here = place.clone();
         // A walk that starts in `/dev` or a mount there (the working directory
         // or a descriptor of it) searches it too, for any name, `.` and `..`
         // as well, as Linux's `may_lookup` does.
@@ -630,14 +622,14 @@ fn walk(
         }
         if !matches!(&part[..], b"." | b"..")
             && !pending.is_empty()
-            && let below = [trimmed(&here), &b"/"[..], &part].concat()
+            && let below = here.join(&part)
             && let Some(directory) = crate::proc_nodes::directory(files, &below)
         {
             permission(creds, &directory, MAY_EXEC)?;
             // The walk goes on from one of `/proc`'s directories to the
             // other, by their names alone.
             if in_proc.is_some() {
-                parts.push(part);
+                place = below;
                 continue;
             }
         }
@@ -649,11 +641,11 @@ fn walk(
         if in_proc.is_some() && crate::files::generated(&here) {
             match &part[..] {
                 b"." => continue,
-                b".." if here != b"/proc" && parts != root => {
-                    parts.pop();
+                b".." if here != b"/proc" && here != root => {
+                    place.climb();
                     continue;
                 }
-                b".." if parts == root => continue,
+                b".." if here == root => continue,
                 _ => {}
             }
         }
@@ -666,7 +658,7 @@ fn walk(
             else {
                 return Ok(Found::default());
             };
-            (parts, pending) = (components(&led), components(&rest));
+            (place, pending) = (led_to(&led), components(&rest));
             pending.reverse();
             continue;
         }
@@ -684,7 +676,7 @@ fn walk(
                     else {
                         return Ok(Found::default());
                     };
-                    (parts, pending) = (components(&led), components(&rest));
+                    (place, pending) = (led_to(&led), components(&rest));
                     pending.reverse();
                     continue;
                 }
@@ -697,8 +689,8 @@ fn walk(
         match &part[..] {
             b"." => continue,
             b".." => {
-                if parts != root {
-                    parts.pop();
+                if here != root {
+                    place.climb();
                 }
                 continue;
             }
@@ -712,8 +704,7 @@ fn walk(
                 link_slash,
             });
         }
-        parts.push(part);
-        let candidate = join(&parts);
+        let candidate = here.join(&part);
         // `/dev` on the way to a name root added there is walked into.
         let into_added = pending
             .last()
@@ -727,7 +718,7 @@ fn walk(
             else {
                 return Ok(Found::default());
             };
-            (parts, pending) = (components(&led), components(&rest));
+            (place, pending) = (led_to(&led), components(&rest));
             pending.reverse();
             continue;
         }
@@ -742,7 +733,7 @@ fn walk(
                         && let Some((led, rest)) =
                             out_of_generated(at, &candidate, &pending, slash, make && slash)?
                     {
-                        (parts, pending) = (components(&led), components(&rest));
+                        (place, pending) = (led_to(&led), components(&rest));
                         pending.reverse();
                         continue;
                     }
@@ -761,7 +752,7 @@ fn walk(
                     if let Some((led, rest)) =
                         out_of_generated(at, &candidate, &pending, slash, make && slash)?
                     {
-                        (parts, pending) = (components(&led), components(&rest));
+                        (place, pending) = (led_to(&led), components(&rest));
                         pending.reverse();
                         continue;
                     }
@@ -788,9 +779,8 @@ fn walk(
             }
             link_slash |= last && target.last() == Some(&b'/');
             slash |= link_slash;
-            parts.pop();
             if target.first() == Some(&b'/') {
-                parts.clone_from(&root);
+                place.clone_from(&root);
             }
             pending.extend(components(&target).into_iter().rev());
             continue;
@@ -802,10 +792,11 @@ fn walk(
                 link_slash,
             });
         }
+        place = candidate;
     }
     // The path ends in a directory reached by `.`, `..` or a link, or is the
     // starting directory itself.
-    let end = join(&parts);
+    let end = place;
     if crate::files::generated(&end) {
         // The kernel's own, which is checked where it makes it.
         return Ok(Found::default());
@@ -857,15 +848,14 @@ fn out_of_generated(
 }
 
 /// Whether the directory `path` is in is a nullfs's.
-fn nullfs(files: &Files, path: &[u8]) -> bool {
+fn nullfs(files: &Files, path: &Route) -> bool {
     let parent = match path.iter().rposition(|b| *b == b'/') {
-        Some(0) => &b"/"[..],
-        Some(at) => &path[..at],
+        Some(at) => path.prefix(at.max(1)),
         None => return false,
     };
     files
         .fs()
-        .statfs(parent)
+        .statfs(&parent)
         .is_ok_and(|stats| stats.kind == paludarium_vfs::NULL_FS_MAGIC)
 }
 
@@ -889,7 +879,7 @@ fn walked_below_dev(here: &[u8], part: &[u8]) -> bool {
 pub(crate) fn search_one(
     files: &Files,
     creds: &Credentials,
-    here: &[u8],
+    here: &Route,
     part: &[u8],
     known: Option<FileStat>,
 ) -> Result<(), Errno> {
@@ -1079,8 +1069,8 @@ pub(crate) fn open(
     dir: u64,
     raw: &[u8],
     flags: u32,
-    looked_up: Option<(&[u8], Option<FileStat>)>,
-    makes: Option<&[u8]>,
+    looked_up: Option<(&Route, Option<FileStat>)>,
+    makes: Option<&Route>,
 ) -> Result<Option<FileStat>, Errno> {
     let files = at.files();
     const O_CREAT: u32 = 0o100;
@@ -1096,7 +1086,7 @@ pub(crate) fn open(
     if flags & O_PATH == 0
         && let Ok(path) = files.path(dir, raw.to_vec())
         && match looked_up {
-            Some((known, file)) if known == path => file,
+            Some((known, file)) if path == *known => file,
             _ => files.fs().metadata(&path, follow).ok(),
         }
         .is_some_and(|stat| matches!(stat.mode & TYPE, 0o020000 | 0o060000))
@@ -1148,7 +1138,7 @@ fn open_writable(
     raw: &[u8],
     flags: u32,
     follow: bool,
-    makes: Option<&[u8]>,
+    makes: Option<&Route>,
 ) -> Result<(), Errno> {
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
@@ -1160,8 +1150,8 @@ fn open_writable(
         return Ok(());
     }
     if let Some(slash) = makes.and_then(|name| name.iter().rposition(|&b| b == b'/')) {
-        let parent = makes.map_or(&b"/"[..], |name| &name[..slash.max(1)]);
-        return want_write_in(files, parent);
+        let parent = makes.map_or_else(|| Route::from_root("/"), |name| name.prefix(slash.max(1)));
+        return want_write_in(files, &parent);
     }
     let Ok(path) = files.path(dir, raw.to_vec()) else {
         return Ok(());
@@ -1174,12 +1164,13 @@ fn open_writable(
     if crate::files::Generated::of(&path).kernels() {
         return Ok(());
     }
-    let Ok(stat) = files.fs().metadata(&path, follow) else {
-        return if flags & O_CREAT != 0 {
-            want_write_new(files, dir, raw, false)
-        } else {
-            Ok(())
-        };
+    let stat = match files.fs().metadata(&path, follow) {
+        Ok(stat) => stat,
+        Err(Errno::ENOENT) if flags & O_CREAT != 0 => {
+            return want_write_new(files, dir, raw, false);
+        }
+        // Of a name no file can have, as the open's own walk tells.
+        Err(_) => return Ok(()),
     };
     let kind = stat.mode & TYPE;
     if flags & O_CREAT != 0 && (flags & O_EXCL != 0 || kind == DIRECTORY)
@@ -1228,7 +1219,7 @@ pub(crate) fn create(
 pub(crate) fn own(
     files: &Files,
     creds: &Credentials,
-    path: &[u8],
+    path: &Route,
     follow: bool,
     parent: &FileStat,
 ) {
@@ -1272,8 +1263,8 @@ pub(crate) fn delete(
 /// `filename_renameat2` looks them up in those directories.
 struct Renamed {
     /// Each name's directory, as a walk to it ends, and its own path.
-    old: (Vec<u8>, Vec<u8>),
-    new: (Vec<u8>, Vec<u8>),
+    old: (Route, Route),
+    new: (Route, Route),
     /// Which end in a slash.
     slash: (bool, bool),
 }
@@ -1283,14 +1274,14 @@ impl Renamed {
     /// mounts of the same files too. None where a directory is not there or
     /// a last name is no name, which the call finds.
     fn of(files: &Files, old: (u64, &[u8]), new: (u64, &[u8])) -> Result<Option<Self>, Errno> {
-        let place = |(dir, raw): (u64, &[u8])| -> Option<(Vec<u8>, Vec<u8>)> {
+        let place = |(dir, raw): (u64, &[u8])| -> Option<(Route, Route)> {
             let parent = crate::files::looked_up_at(files, &directory_of(files, dir, raw)?)?;
             let stat = files.fs().metadata(&parent, true).ok()?;
             if !last_is_name(raw) || stat.mode & TYPE != DIRECTORY {
                 return None;
             }
             let name = trimmed(raw).rsplit(|&b| b == b'/').next()?;
-            let path = [trimmed(&parent), name].join(&b'/');
+            let path = parent.join(name);
             Some((parent, path))
         };
         let (Some(from), Some(to)) = (place(old), place(new)) else {
@@ -1593,7 +1584,7 @@ pub(crate) fn exec(
     creds: &Credentials,
     dir: u64,
     raw: &[u8],
-    path: &[u8],
+    path: &Route,
 ) -> Result<(FileStat, bool), Errno> {
     let files = at.files();
     // A descriptor's own file (`AT_EMPTY_PATH`) is searched for in no

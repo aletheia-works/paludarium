@@ -296,7 +296,9 @@ fn what_runs_from_under_a_detached_mount_keeps_its_name() {
     let mut e = Env::new();
     let files = &e.k.files;
     let (fs, whole) = (files.fs(), files.namespaced());
-    let place = files.caches.keep_place(&fs, &whole, (0, 0), b"/tmp/m/d/g");
+    let place = files
+        .caches
+        .keep_place(fs.whole(), &whole, (0, 0), b"/tmp/m/d/g");
     assert_eq!(e.mount("/tmp/m/d", 0), 0);
     e.make("/tmp/m/d/g");
     assert_eq!(e.on(UMOUNT2, "/tmp/m/d", [2, 0]), 0);

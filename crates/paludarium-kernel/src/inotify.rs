@@ -14,7 +14,7 @@ use crate::fasync::{FileOwner, Notice, Reason, Registration};
 use crate::namespace_counts::{Counted, Item};
 use crate::page_cache::{Key, PageCaches, Place};
 use crate::syscalls::{Context, Outcome};
-use paludarium_host::{FileHandle, FileStat, HostFs};
+use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
 use paludarium_vfs::FileSystem;
 use std::cell::Cell;
@@ -188,6 +188,9 @@ pub(crate) struct Closing {
     file: Option<Arc<dyn FileHandle>>,
     /// For a FIFO, the mount it was opened on.
     mount: Option<paludarium_vfs::HeldMount>,
+    /// What keeps the file and its mount in use, for a FIFO's description or a
+    /// file exec opened by its path.
+    in_use: crate::page_cache::InUse,
     device: u64,
     node: FileStat,
     writing: bool,
@@ -221,20 +224,8 @@ impl Closing {
         if !reported_open() {
             return None;
         }
-        Some(Self::open(caches, fs, whole, path, device, node, flags))
-    }
-    /// [`opened`](Self::opened), for an open known to be the guest's.
-    pub(crate) fn open(
-        caches: &Arc<PageCaches>,
-        fs: &Arc<dyn FileSystem>,
-        whole: &Arc<paludarium_vfs::NamespacedFs>,
-        path: &[u8],
-        device: u64,
-        node: &FileStat,
-        flags: u32,
-    ) -> Self {
         let place = caches.keep_place(fs, whole, (device, node.inode), path);
-        Self::open_at(caches, fs, place, device, node, flags)
+        Some(Self::open_at(caches, fs, place, device, node, flags))
     }
     /// Another open of this file's dentry, as through `/proc/self/fd`, with
     /// `flags`: none for an open the kernel makes on its own account.
@@ -256,11 +247,18 @@ impl Closing {
             &node,
             flags,
         );
-        Some(again.on(self.mount.clone()))
+        let mut again = again.on(self.mount.clone());
+        again.in_use.clone_from(&self.in_use);
+        Some(again)
     }
     /// This open, of a FIFO on `mount`.
     pub(crate) fn on(mut self, mount: Option<paludarium_vfs::HeldMount>) -> Self {
         self.mount = mount;
+        self
+    }
+    /// This open, which keeps `in_use` what its lookup found.
+    pub(crate) fn holding(mut self, in_use: crate::page_cache::InUse) -> Self {
+        self.in_use = in_use;
         self
     }
     /// The mount the FIFO was opened on.
@@ -329,6 +327,7 @@ impl Closing {
         let place = caches.keep_place(fs, whole, (device, node.inode), path);
         let mut closing = Self::unopened(caches, fs, place, device, node, 0);
         closing.file = file;
+        closing.in_use = crate::page_cache::InUse::at(&**fs, path);
         closing.ask_exec();
         closing
     }
@@ -402,6 +401,7 @@ impl Closing {
             place,
             file: None,
             mount: None,
+            in_use: Default::default(),
             device,
             node: *node,
             writing: paludarium_host::fs::lets_write(flags),
@@ -583,7 +583,7 @@ impl Found {
 
 /// `path` with every symbolic link of it resolved, as
 /// [`crate::files::resolved`] gives it, in the file system `fs`.
-fn resolved(fs: &dyn HostFs, path: &[u8]) -> Option<Vec<u8>> {
+fn resolved(fs: &dyn FileSystem, path: &[u8]) -> Option<Vec<u8>> {
     crate::files::resolved_in(fs, path)
 }
 /// `path`'s directory and last name; none for the root.

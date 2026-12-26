@@ -13,6 +13,7 @@ use paludarium_host::{ClockId, FileHandle, WaitToken};
 use paludarium_loader::{LoadError, StartInfo};
 use paludarium_mmu::AddressSpace;
 use paludarium_types::{Errno, ExitStatus, GuestAddr};
+use paludarium_vfs::Route;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -6886,7 +6887,7 @@ impl Kernel {
                     Opened::Held(file) => {
                         let denied = self.files.caches.deny_write_access(file.key)?;
                         (
-                            (Vec::new(), Vec::new(), path),
+                            (Vec::new(), Route::from_root(""), path),
                             Some(program),
                             unread,
                             Some((file, denied)),
@@ -6907,7 +6908,7 @@ impl Kernel {
                 // `do_open_execat` opens the descriptor's file again.
                 let open = crate::inotify::Closing::of_handle(
                     &c.files.caches,
-                    &c.files.fs(),
+                    c.files.fs().whole(),
                     &file,
                     device,
                     &stat,
@@ -6918,7 +6919,7 @@ impl Kernel {
                 let denied = self.files.caches.deny_write_access(file.key)?;
                 let unread = unread_by(&stat, readable);
                 (
-                    (Vec::new(), Vec::new(), entry),
+                    (Vec::new(), Route::from_root(""), Route::from_root(entry)),
                     Some(stat),
                     unread,
                     Some((file, denied)),
@@ -6958,7 +6959,7 @@ impl Kernel {
             return Ok(None);
         }
         let (named_first, first, comm) = start;
-        let mut path = comm;
+        let mut path = comm.into_shown();
         let image = match image {
             Some((file, denied)) => {
                 let mut head = [0; SCRIPT_HEAD];
@@ -7022,7 +7023,7 @@ impl Kernel {
                         let (loaded, image, exe) = match loaded {
                             Running::Path(loaded) => {
                                 if !by_path {
-                                    path = loaded.clone();
+                                    path = loaded.shown().to_vec();
                                 }
                                 let exe = deny_writes(&self.files, &loaded)?
                                     .map(|exe| exe.closing(opens.0.pop().flatten()));
@@ -7038,7 +7039,7 @@ impl Kernel {
                                 }
                                 let held = held_image(mem, file)?;
                                 let exe = (*denied).closing(opens.0.pop().flatten());
-                                (Vec::new(), Some(held), Some(exe))
+                                (Route::from_root(""), Some(held), Some(exe))
                             }
                         };
                         let done = self.exec_image(
@@ -7063,7 +7064,7 @@ impl Kernel {
         };
         let (loaded, program, image, exe) = match image {
             Some((held, denied)) => (
-                Vec::new(),
+                Route::from_root(""),
                 program,
                 Some(held),
                 Some(denied.closing(opens.0.pop().flatten())),
@@ -7089,7 +7090,7 @@ impl Kernel {
                     Running::Held { file, denied, .. } => {
                         let held = held_image(mem, file)?;
                         let exe = (*denied).closing(opens.0.pop().flatten());
-                        (Vec::new(), program, Some(held), Some(exe))
+                        (Route::from_root(""), program, Some(held), Some(exe))
                     }
                 }
             }
@@ -7138,7 +7139,7 @@ impl Kernel {
         &mut self,
         thread: &mut Thread,
         mem: &AddressSpace,
-        (raw, path, loaded): (Vec<u8>, Vec<u8>, Vec<u8>),
+        (raw, path, loaded): (Vec<u8>, Vec<u8>, Route),
         program: Option<paludarium_host::FileStat>,
         mut unread: Vec<(u32, u32)>,
         (argv, envp, taken): (Vec<Vec<u8>>, Vec<Vec<u8>>, Strings),
@@ -7262,8 +7263,7 @@ impl Kernel {
         // permission (EACCES), and an unreadable one makes the program as
         // dumpable as `fs.suid_dumpable` says (`would_dump`). Its set-ID
         // bits do not count.
-        let fs = self.files.fs();
-        let fs = &*fs;
+        let fs = self.files.fs().at(&loaded);
         let mut c = self.exec_context(thread, mem, 59);
         let mut interpreter = |name: &[u8]| {
             // An empty name finds the working directory.
@@ -7292,9 +7292,14 @@ impl Kernel {
                     let creds = &c.process.credentials;
                     let (stat, may_read, device) =
                         check_held(c.files, creds, &file, removed.as_deref())?;
-                    let (caches, fs) = (&c.files.caches, &c.files.fs());
+                    let (caches, fs) = (&c.files.caches, c.files.fs());
                     let open = crate::inotify::Closing::of_handle(
-                        caches, fs, &file, device, &stat, report,
+                        caches,
+                        fs.whole(),
+                        &file,
+                        device,
+                        &stat,
+                        report,
                     );
                     let key = (device, stat.inode);
                     opens.open_loader(&mut c, open.as_ref(), Some(key), exe)?;
@@ -7359,11 +7364,11 @@ impl Kernel {
                 Arc::new((closing, c.files.interpreter_keep(&path)));
             // Named as the program is, resolved and marked once removed.
             let keep = crate::program_name::ProgramName::of(c.files, &path).keep(Some(keep));
-            Ok((path.into(), Some(keep)))
+            Ok((path.into_shown().into(), Some(keep)))
         };
         let loaded_image = crate::inotify::unopened(|| match &held {
             Some(HeldProgram { file, bytes, .. }) => paludarium_loader::load_file_with(
-                fs,
+                &*fs,
                 bytes,
                 (&file.name.get(), file.key),
                 &start,
@@ -7371,7 +7376,7 @@ impl Kernel {
                 &mut interpreter,
             ),
             None => {
-                paludarium_loader::load_with(fs, &loaded, &start, &mut memory, &mut interpreter)
+                paludarium_loader::load_with(&*fs, &loaded, &start, &mut memory, &mut interpreter)
             }
         });
         // Linux asks each as it opens or reads the file, so a denial comes
@@ -7920,7 +7925,7 @@ impl ExecFiles for crate::syscalls::Context<'_> {
 /// What exec opened at a path, once the open no longer waits: the path the
 /// file has now, or the file itself when no name leads to it.
 enum Opened {
-    Path(Vec<u8>),
+    Path(Route),
     Held(HeldFile),
 }
 /// A file exec runs that no name leads to.
@@ -7962,7 +7967,7 @@ impl HeldFile {
         let on = match self.file.mount_held() {
             Some(mount) => files.namespaced().target_attached(mount),
             None if self.file.mount_device().is_some() => None,
-            None => return may_suid(files, creds, path),
+            None => return may_suid(files, creds, &Route::from_root(&path[..])),
         };
         on.is_some_and(|on| {
             on.flags & paludarium_vfs::mount_flags::NOSUID == 0 && owner_holds(creds, &on)
@@ -7975,7 +7980,7 @@ impl HeldFile {
 fn may_suid(
     files: &crate::files::Files,
     creds: &crate::credentials::Credentials,
-    path: &[u8],
+    path: &Route,
 ) -> bool {
     !crate::files::mount_says(files, path, crate::files::ST_NOSUID)
         && crate::files::resolved(files, path)
@@ -7999,7 +8004,7 @@ type Leased = (
 /// itself, as other tasks may take the path away while the open waits: none
 /// without a lease to break, when it does not wait. It finds the file by its
 /// path again, as [`deny_writes`] does.
-fn leased_at(files: &crate::files::Files, path: &[u8]) -> Option<Leased> {
+fn leased_at(files: &crate::files::Files, path: &Route) -> Option<Leased> {
     if !crate::leases::any(&files.caches) {
         return None;
     }
@@ -8011,7 +8016,7 @@ fn leased_at(files: &crate::files::Files, path: &[u8]) -> Option<Leased> {
     Some((key, file))
 }
 /// The device and inode of the file at `path`.
-fn key_at(files: &crate::files::Files, path: &[u8]) -> Option<crate::page_cache::Key> {
+fn key_at(files: &crate::files::Files, path: &Route) -> Option<crate::page_cache::Key> {
     let (stat, device) = files.fs().metadata_on(path, true).ok()?;
     Some((device, stat.inode))
 }
@@ -8023,7 +8028,7 @@ fn last_name(path: &[u8]) -> &[u8] {
 /// a descriptor holds (a memfd, a removed file), which an interpreter's name
 /// leads to through a descriptor's link.
 pub(crate) enum Running {
-    Path(Vec<u8>),
+    Path(Route),
     Held {
         file: HeldFile,
         /// The name of its directory entry, which names the process.
@@ -8075,7 +8080,7 @@ fn take_interpreter(
             let files = c.files();
             let open = crate::inotify::Closing::of_handle(
                 &files.caches,
-                &files.fs(),
+                files.fs().whole(),
                 &file,
                 device,
                 &stat,
@@ -8201,7 +8206,7 @@ impl ExecOpens {
     }
     /// [`Self::open`] of the file at `path`, and what it opened: the file that
     /// was there before it waited, as Linux looks a name up once.
-    fn open_path(&mut self, c: &mut dyn ExecFiles, path: Vec<u8>) -> Result<Opened, Errno> {
+    fn open_path(&mut self, c: &mut dyn ExecFiles, path: Route) -> Result<Opened, Errno> {
         let leased = leased_at(c.files(), &path);
         let open = exec_open(c.files(), &path, reported_open(), leased.as_ref());
         let opened = self.open_path_loader(c, open.as_ref(), (path, leased), None)?;
@@ -8213,7 +8218,7 @@ impl ExecOpens {
         &self,
         c: &mut dyn ExecFiles,
         open: Option<&crate::inotify::Closing>,
-        (path, leased): (Vec<u8>, Option<Leased>),
+        (path, leased): (Route, Option<Leased>),
         exe: Option<&crate::inotify::Closing>,
     ) -> Result<Opened, Errno> {
         self.open_loader(c, open, leased.as_ref().map(|(key, _)| *key), exe)?;
@@ -8225,7 +8230,10 @@ impl ExecOpens {
         // by now.
         let (now, gone) = place.map_or_else(
             || (path.clone(), false),
-            |place| crate::page_cache::Place::name(place),
+            |place| {
+                let (now, gone) = crate::page_cache::Place::name(place);
+                (Route::from_root(now), gone)
+            },
         );
         if !gone {
             for name in [path, now.clone()] {
@@ -8249,7 +8257,7 @@ impl ExecOpens {
             file,
             name,
             key,
-            removed: Some(now),
+            removed: Some(now.into_shown()),
         }))
     }
     /// [`Self::open`] of a program's ELF interpreter, which is not kept
@@ -8352,7 +8360,7 @@ fn program_capabilities(
 /// waits for the leases `leased` found, or with a fanotify group to read them.
 fn exec_open(
     files: &crate::files::Files,
-    path: &[u8],
+    path: &Route,
     report: bool,
     leased: Option<&Leased>,
 ) -> Option<crate::inotify::Closing> {
@@ -8370,7 +8378,7 @@ fn exec_open(
     };
     Some(crate::inotify::Closing::exec(
         &files.caches,
-        &files.fs(),
+        &files.fs().at(&path),
         &files.namespaced(),
         &path,
         (device, &node),
@@ -8389,12 +8397,13 @@ fn check_held(
     removed: Option<&[u8]>,
 ) -> Result<(paludarium_host::FileStat, bool, u64), Errno> {
     let stat = file.stat()?;
+    let on = |path: &[u8]| files.fs().device_at(&Route::from_root(path), false);
     if stat.mode & 0o170000 != 0o100000 {
         return Err(Errno::EACCES);
     }
     // A removed file is still on its mount (`path_noexec`).
     if let Some(path) = removed
-        && crate::files::runs_nothing(files, &**file, path)
+        && crate::files::runs_nothing(files, &**file, &Route::from_root(path))
     {
         return Err(Errno::EACCES);
     }
@@ -8405,17 +8414,17 @@ fn check_held(
     // walks up from where it was, the file itself still the object it was
     // (a memfd is in no hierarchy).
     if let Some(path) = removed {
-        let device = files.fs().device_at(path, false);
+        let device = on(path);
         crate::landlock::check_with(
             &creds.landlock,
             &|p| {
-                if p == path {
+                if *p == path {
                     Some((device, stat.inode))
                 } else {
                     crate::files::file_identity(files, p)
                 }
             },
-            path,
+            &Route::from_root(path),
             crate::landlock::READ_FILE | crate::landlock::EXECUTE,
         )?;
     }
@@ -8423,9 +8432,7 @@ fn check_held(
     // system's; a removed file still on that of the mount it was opened on,
     // whatever is at its path now.
     let device = match removed {
-        Some(path) => file
-            .mount_device()
-            .unwrap_or_else(|| files.fs().device_at(path, false)),
+        Some(path) => file.mount_device().unwrap_or_else(|| on(path)),
         None => file
             .as_any()
             .and_then(|any| any.downcast_ref::<crate::memfd::Memfd>())
@@ -8441,7 +8448,7 @@ fn check_held(
 /// the two may check another file.
 pub(crate) fn deny_writes(
     files: &crate::files::Files,
-    path: &[u8],
+    path: &Route,
 ) -> Result<Option<crate::page_cache::WriteAccess>, Errno> {
     let Ok((stat, device)) = files.fs().metadata_on(path, true) else {
         return Ok(None);
@@ -8486,7 +8493,7 @@ fn read_from(file: &dyn paludarium_host::FileHandle, head: &mut [u8]) -> Result<
 pub(crate) type ReadAt<'a> = dyn Fn(u64, &mut [u8]) -> usize + 'a;
 /// What the file at `path` reads at an offset, as exec's own reads of it
 /// see it (none of the guest's opens, nothing told).
-fn path_reader(files: &crate::files::Files, path: &[u8]) -> impl Fn(u64, &mut [u8]) -> usize {
+fn path_reader(files: &crate::files::Files, path: &Route) -> impl Fn(u64, &mut [u8]) -> usize {
     let file = crate::inotify::unnoticed(|| files.fs().open(path, 0, 0)).ok();
     move |at, out| {
         let mut got = 0;
@@ -8609,7 +8616,7 @@ pub(crate) fn interpreter_reads(head: &[u8; SCRIPT_HEAD], read: &ReadAt<'_>) -> 
 /// headers.
 pub(crate) fn exec_read_interpreter(
     files: &crate::files::Files,
-    path: &[u8],
+    path: &Route,
     opens: &ExecOpens,
     closing: Option<&crate::inotify::Closing>,
 ) {
@@ -8650,7 +8657,7 @@ const SCRIPT_HEAD: usize = 256;
 /// The first [`SCRIPT_HEAD`] bytes of the file at `path`, zero after its end,
 /// and how many there were, or `None` when it cannot be read, which loading
 /// it then reports.
-fn read_head(files: &crate::files::Files, path: &[u8]) -> Option<([u8; SCRIPT_HEAD], usize)> {
+fn read_head(files: &crate::files::Files, path: &Route) -> Option<([u8; SCRIPT_HEAD], usize)> {
     let file = crate::inotify::unnoticed(|| files.fs().open(path, 0, 0)).ok()?;
     let mut head = [0; SCRIPT_HEAD];
     let mut at = 0;

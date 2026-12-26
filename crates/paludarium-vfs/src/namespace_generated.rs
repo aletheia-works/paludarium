@@ -1093,6 +1093,7 @@ impl NamespacedFs {
             failfs: false,
             lower_devices: self.lower_devices,
             types: Vec::new(),
+            below: self.below.clone(),
         }
     }
     /// The same file system, told which of the resolved paths `types`
@@ -1108,6 +1109,7 @@ impl NamespacedFs {
             failfs: self.failfs,
             lower_devices: self.lower_devices,
             types,
+            below: self.below.clone(),
         }
     }
     /// Whether the resolved `path` is a directory, its last link and the

@@ -256,6 +256,17 @@ pub trait FileSystem: HostFs {
     fn uncovered(&self, _point: &[u8]) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// This file system where a path that starts with `start`, a directory on
+    /// `mount`, is walked from there, below whatever covers it: none without
+    /// such a mount here. All its calls walk alike.
+    fn below(&self, _mount: &HeldMount, _start: &[u8]) -> Option<Arc<dyn FileSystem>> {
+        None
+    }
+    /// The directory that holds `place`, one on `mount`, and the mount that is
+    /// on, whatever covers it: none for the root and without such a mount.
+    fn above(&self, _mount: &HeldMount, _place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {
+        None
+    }
     /// The mounts, root first, for `/proc/self/mountinfo`.
     fn mounts(&self) -> Vec<MountPoint> {
         vec![MountPoint::boot(0, b"/".to_vec(), "tmpfs")]
@@ -1100,5 +1111,7 @@ mod open_file;
 use open_file::MemFile;
 mod operations;
 mod pending;
+mod route;
 use pending::Pending;
+pub use route::{Route, Walks};
 mod spellings;

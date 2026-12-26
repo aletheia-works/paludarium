@@ -226,10 +226,15 @@ pub type WaiterKey = (u32, usize);
 #[derive(Default)]
 pub struct WokenQueue(Mutex<Vec<WaiterKey>>);
 impl WokenQueue {
-    /// Those that asked since the last call. Each asks no more until its
-    /// waiter calls [`FirstWakes::looking`].
-    pub fn take(&self) -> Vec<WaiterKey> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    /// Puts those that asked since the last call in `asked`, which is empty
+    /// and the room of which the next ones go in. Each asks no more until
+    /// its waiter calls [`FirstWakes::looking`].
+    pub fn take(&self, asked: &mut Vec<WaiterKey>) {
+        asked.clear();
+        std::mem::swap(
+            &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            asked,
+        );
     }
     /// Once there are more than `most`, leaves each of those that `watches`
     /// still knows once: a waiter that takes another's place asks anew,

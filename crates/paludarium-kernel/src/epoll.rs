@@ -185,6 +185,10 @@ struct State {
     ready: BTreeSet<(u64, Key)>,
     /// The interests whose files told of a change since they were looked at.
     woken: Arc<WokenQueue>,
+    /// The empty rooms [`Self::listen`] works in, kept so that a wait that
+    /// finds something does not allocate them each time.
+    asked: Vec<Key>,
+    found: Vec<(Key, Found)>,
     /// How many `epoll_ctl` calls there may be before
     /// [`Self::forget_closed`] looks for closed files again.
     calls_left: usize,
@@ -266,7 +270,8 @@ impl State {
     /// it, and a one-shot that fired is polled as `epoll_ctl` arms it again,
     /// so neither needs a look, nor to ask for one until then.
     fn listen(&mut self, hub: &ReadinessHub) -> HashSet<Key> {
-        let mut found = Vec::new();
+        let mut asked = std::mem::take(&mut self.asked);
+        let mut found = std::mem::take(&mut self.found);
         let mut closed = Vec::new();
         let shared = hub.shared.load(std::sync::atomic::Ordering::SeqCst);
         if self.shared != shared {
@@ -278,7 +283,8 @@ impl State {
                 }
             }
         }
-        for key in self.woken.take() {
+        self.woken.take(&mut asked);
+        for key in asked.drain(..) {
             if let Some(i) = self.interests.get(&key)
                 && i.listed.is_none()
                 && i.enabled
@@ -320,12 +326,14 @@ impl State {
         found.sort_by_key(|&(key, _)| key);
         found.dedup_by_key(|&mut (key, _)| key);
         let mut unwoken = HashSet::new();
-        for (key, Found { at, unwoken: only }) in found {
+        for (key, Found { at, unwoken: only }) in found.drain(..) {
             self.list(key, at.unwrap_or_else(crate::events::wake_stamp));
             if only {
                 unwoken.insert(key);
             }
         }
+        self.asked = asked;
+        self.found = found;
         #[cfg(test)]
         self.check();
         unwoken

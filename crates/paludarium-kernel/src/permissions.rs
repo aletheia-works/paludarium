@@ -544,12 +544,6 @@ pub(crate) trait Walked {
     /// out of them: the path from there, and how much of it is what the link led
     /// to.
     fn led(&self, at: &[u8], rest: &[u8]) -> Result<Option<(Vec<u8>, usize)>, Errno>;
-    /// Asks whether the walk may search a process's directory in `/proc` that a
-    /// mount shows, `at`, as in `/proc` itself: false for any other directory,
-    /// which its mode decides about.
-    fn searched(&self, _at: &paludarium_vfs::GeneratedAt) -> Result<bool, Errno> {
-        Ok(false)
-    }
 }
 /// A walk with no call around it goes through no link of `/proc`.
 impl Walked for Files {
@@ -566,9 +560,6 @@ impl Walked for crate::syscalls::Context<'_> {
     }
     fn led(&self, at: &[u8], rest: &[u8]) -> Result<Option<(Vec<u8>, usize)>, Errno> {
         crate::files::led_by_magic_links(self, at, rest)
-    }
-    fn searched(&self, at: &paludarium_vfs::GeneratedAt) -> Result<bool, Errno> {
-        crate::files::searched_as_a_process(self, at)
     }
 }
 
@@ -597,26 +588,24 @@ fn walk(
 ) -> Result<Found, Errno> {
     let files = at.files();
     let follow = follow || raw.last() == Some(&b'/');
+    // Up out of a mount of the kernel's files a walk goes from where that is, not
+    // from where the kernel has the files itself.
+    let up = match jumped {
+        None if raw.first() != Some(&b'/') => up_out_of_a_mount(files, dir, raw)?,
+        _ => None,
+    };
+    let climbs = up.is_some();
     let (start, raw) = match jumped {
         Some(at) => (raw[..at].to_vec(), &raw[at..]),
         None if raw.first() == Some(&b'/') => (files.root(), raw),
-        // Where a mount shows it: a `..` goes up from there.
-        None => (files.named(dir, b".".to_vec())?, raw),
+        None => (files.path(dir, b".".to_vec())?, raw),
     };
     // `/proc`'s own directories have no place in the file system.
-    let start = match crate::files::resolved(files, &start) {
+    let start = match up.or_else(|| crate::files::resolved(files, &start)) {
         Some(start) => start,
         None => match paludarium_vfs::normalize_path(&start) {
-            // One of the kernel's, or a mount of those, which the walk may go up
-            // and out of.
-            Ok(own)
-                if crate::files::generated(&own)
-                    || (files.namespaced())
-                        .generated_in(&files.root(), &own, false)
-                        .is_some() =>
-            {
-                own
-            }
+            // One of the kernel's, which the walk may go up and out of.
+            Ok(own) if crate::files::generated(&own) => own,
             _ => return Ok(Found::default()),
         },
     };
@@ -689,18 +678,11 @@ fn walk(
             continue;
         }
         // `/dev` as the kernel shows it, with any mode root gave it.
-        let mut searched = false;
         let directory = if here == b"/dev" {
             files.dev_nodes.stat(crate::devices::Entry::Directory)
         } else {
             match files.fs().metadata(&here, false) {
-                Ok(directory) => {
-                    let shown = files.namespaced().generated_in(&files.root(), &here, false);
-                    if let Some(shown) = &shown {
-                        searched = at.searched(shown)?;
-                    }
-                    as_shown(files, shown.as_ref(), directory)
-                }
+                Ok(directory) => as_it_is(files, &here, directory),
                 Err(_) => {
                     // A directory of the kernel's that a mount shows elsewhere.
                     let next = [trimmed(&here), &b"/"[..], &part].concat();
@@ -718,7 +700,8 @@ fn walk(
         if directory.mode & TYPE != DIRECTORY {
             return Ok(Found::default());
         }
-        if !searched {
+        // The kernel's files in a mount are checked where it makes them.
+        if !climbs || !shows(files, &here, |file, _| file.starts_with(b"/proc")) {
             permission(creds, &directory, MAY_EXEC)?;
         }
         match &part[..] {
@@ -773,7 +756,7 @@ fn walk(
                         pending.reverse();
                         continue;
                     }
-                    if last && stat.inode == 0 && made_by_the_kernel(files, &candidate) {
+                    if last && climbs && shows(files, &candidate, made_by_the_kernel) {
                         return Ok(Found::default());
                     }
                     as_it_is(files, &candidate, stat)
@@ -794,9 +777,6 @@ fn walk(
                         (parts, pending) = (components(&led), components(&rest));
                         pending.reverse();
                         continue;
-                    }
-                    if made_by_the_kernel(files, &candidate) {
-                        return Ok(Found::default());
                     }
                     return Ok(Found {
                         parent: last.then_some(directory),
@@ -839,7 +819,7 @@ fn walk(
     // The path ends in a directory reached by `.`, `..` or a link, or is the
     // starting directory itself.
     let end = join(&parts);
-    if crate::files::generated(&end) || made_by_the_kernel(files, &end) {
+    if crate::files::generated(&end) || climbs && shows(files, &end, made_by_the_kernel) {
         // The kernel's own, which is checked where it makes it.
         return Ok(Found::default());
     }
@@ -848,6 +828,65 @@ fn walk(
         file: files.fs().metadata(&end, false).ok(),
         link_slash,
     })
+}
+
+/// Where a mount shows the directory a relative path `raw` starts in, if that
+/// is one of the kernel's and the path goes up out of the mount.
+fn up_out_of_a_mount(files: &Files, dir: u64, raw: &[u8]) -> Result<Option<Vec<u8>>, Errno> {
+    let namespace = files.namespaced();
+    if !raw.windows(2).any(|two| two == b"..") || !namespace.shows_generated() {
+        return Ok(None);
+    }
+    let root = files.root();
+    let on = |place: &[u8]| {
+        namespace
+            .generated_in(&root, place, false)
+            .map(|at| at.mount)
+    };
+    let place = files.named(dir, b".".to_vec())?;
+    let Ok(place) = paludarium_vfs::normalize_path(&place) else {
+        return Ok(None);
+    };
+    let Some(mount) = on(&place) else {
+        return Ok(None);
+    };
+    if crate::files::generated(&place) {
+        return Ok(None);
+    }
+    // How far the start is below the mount's root.
+    let mut below = 0_i64;
+    let mut above = &place[..];
+    while let Some(slash) = above.iter().rposition(|&b| b == b'/').filter(|&at| at > 0) {
+        above = &above[..slash];
+        if on(above) != Some(mount) {
+            break;
+        }
+        below += 1;
+    }
+    let mut left = false;
+    for name in raw.split(|&b| b == b'/') {
+        below += match name {
+            b"" | b"." => 0,
+            b".." => -1,
+            _ => 1,
+        };
+        left |= below < 0;
+    }
+    Ok(left.then_some(place))
+}
+/// Whether a mount shows, at `path`, a file of the kernel's of which `is` holds:
+/// its own path, and the directory and the name in that.
+fn shows(files: &Files, path: &[u8], is: impl Fn(&[u8], (&[u8], &[u8])) -> bool) -> bool {
+    let shown = files.namespaced().generated_in(&files.root(), path, false);
+    shown.is_some_and(|at| {
+        let slash = at.file.iter().rposition(|&b| b == b'/').unwrap_or(0);
+        is(&at.file, (&at.file[..slash.max(1)], &at.file[slash + 1..]))
+    })
+}
+/// Whether the kernel makes `file`, which is `name` in `directory`, rather than
+/// root having added it to `/dev`.
+fn made_by_the_kernel(file: &[u8], (directory, name): (&[u8], &[u8])) -> bool {
+    crate::files::generated(file) && !walked_below_dev(directory, name)
 }
 
 /// Where a walk goes on: the path that led there, and the names after it.
@@ -982,35 +1021,15 @@ fn searched_in_dev<'a>(
 /// `/dev` or `/dev/pts` has now where a bind mount shows it: the mount holds
 /// what they were when it was made.
 fn as_it_is(files: &Files, path: &[u8], stat: FileStat) -> FileStat {
+    use crate::devices::Entry;
     if stat.mode & TYPE != DIRECTORY {
         return stat;
     }
     let shown = files.namespaced().generated_in(&files.root(), path, false);
-    as_shown(files, shown.as_ref(), stat)
-}
-/// [`as_it_is`] of what a mount of the kernel's files shows as `shown`.
-fn as_shown(
-    files: &Files,
-    shown: Option<&paludarium_vfs::GeneratedAt>,
-    stat: FileStat,
-) -> FileStat {
-    use crate::devices::Entry;
     match shown.and_then(|at| crate::devices::entry(&at.file)) {
         Some(entry @ (Entry::Directory | Entry::Pts)) => files.dev_nodes.stat(entry),
         _ => stat,
     }
-}
-
-/// Whether the name at `path` is one of the kernel's own that a mount shows, as
-/// in `/proc` and `/dev`: the status there is not the file's, which the kernel
-/// checks where it makes it.
-fn made_by_the_kernel(files: &Files, path: &[u8]) -> bool {
-    let shown = files.namespaced().generated_in(&files.root(), path, false);
-    shown.is_some_and(|at| {
-        let slash = at.file.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        let (directory, name) = (&at.file[..slash.max(1)], &at.file[slash + 1..]);
-        crate::files::generated(&at.file) && !walked_below_dev(directory, name)
-    })
 }
 
 /// [`walk`] with the thread's credentials. Root skips it while no file may

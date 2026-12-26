@@ -2544,6 +2544,7 @@ fn a_walk_up_out_of_a_mount_asks_for_each_directory_and_the_file() {
         ("/proc", "/tmp/x/m/sys/kernel", "../../.."),
         ("/proc/sys", "/tmp/x/m/kernel", "../.."),
         ("/proc/self/fd", "/tmp/x/m", ".."),
+        ("/proc", "/tmp/x/m", "sys/kernel/../../.."),
         ("/dev", "/tmp/x/m", ".."),
         ("/dev/pts", "/tmp/x/m", ".."),
         ("", "/proc", "../tmp/x"),
@@ -2639,154 +2640,38 @@ fn a_walk_up_out_of_a_mount_asks_for_each_directory_and_the_file() {
     assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
 }
 
-/// A process that gave up root may still use its own `fd`, 0500 and root's
-/// where it was looked up: it writes there as far as `access` tells, and
-/// enters it, by its path and through a mount that shows it.
+/// A walk that stays in a mount of the kernel's files, or comes back to it, leaves
+/// them to the kernel, whatever status the mount has for them.
 #[test]
-fn a_process_enters_its_own_descriptors() {
-    const HERE: u64 = (-100i64) as u64;
-    for place in ["/proc/self/fd", "/proc/thread-self/fd", "/tmp/seen"] {
-        let mut e = Env::new();
-        assert_eq!(e.on(MKDIR, "/tmp/seen", [0o755, 0]), 0);
-        let (from, at) = (e.put(4, "/proc/self/fd"), e.put(5, "/tmp/seen"));
-        assert_eq!(e.call(MOUNT, [from, at, 0, 4096, 0]), 0);
-        let fd = e.on(OPEN, place, [0o200000, 0]);
-        assert!(fd >= 0);
-        become_user(&mut e, 1000);
-        let (whole, dot) = (e.put(0, place), e.put(1, "."));
-        for mode in [1, 2, 4, 7] {
-            assert_eq!(e.call(269, [HERE, whole, mode, 0, 0]), 0, "{place} {mode}");
-            assert_eq!(
-                e.call(269, [fd as u64, dot, mode, 0, 0]),
-                0,
-                "{place} {mode}"
-            );
-        }
-        // Past the search permission, for want of the capability.
-        assert_eq!(e.call(161, [whole, 0, 0, 0, 0]), -1, "{place}");
-        assert_eq!(e.call(472, [fd as u64, 0, 0, 0, 0]), -1, "{place}");
-        assert_eq!(e.call(80, [whole, 0, 0, 0, 0]), 0, "{place}");
-        assert_eq!(e.call(81, [fd as u64, 0, 0, 0, 0]), 0, "{place}");
-        assert_eq!(e.call(269, [HERE, dot, 7, 0, 0]), 0, "{place}");
-    }
-}
-
-/// The kernel's files are asked of through a mount that shows them as in `/proc`
-/// and `/dev`, by the whole path and from a folder there.
-#[test]
-fn the_kernels_files_ask_the_same_through_a_mount() {
+fn a_walk_in_a_mount_leaves_the_kernels_files_to_it() {
     const HERE: u64 = (-100i64) as u64;
     const NOATIME: u64 = 0o1000000;
-    const PROC: &[&str] = &[
-        ".",
-        "version",
-        "none",
-        "self",
-        "self/comm",
-        "self/environ",
-        "self/none",
-        "self/fd",
-        "self/fd/0",
-        "self/fd/.",
-        "sys/kernel/hostname",
-        "sys/kernel/none",
-        "sys/none",
-    ];
-    const DEV: &[&str] = &[
-        ".",
-        "null",
-        "new",
-        "pts",
-        "pts/0",
-        "pts/none",
-        "ptmx",
-        "added",
-        "added/f",
-        "added/g",
-        "added/new",
-        "shut/f",
-    ];
-    let mut wrong = Vec::new();
-    for (kernels, names) in [
-        ("/proc", PROC),
-        ("/proc/self/fd", &[".", "0", "none"]),
-        ("/proc/sys/kernel", &[".", "hostname", "none"]),
-        ("/dev", DEV),
-        ("/dev/pts", &[".", "0", "none", "ptmx"]),
-    ] {
-        for (call, args) in [
-            (257, [0, 0]),
-            (257, [0o2, 0]),
-            (257, [0o101, 0o600]),
-            (257, [0o301, 0o600]),
-            (257, [0o1001, 0]),
-            (257, [NOATIME, 0]),
-            (269, [4, 0]),
-            (269, [2, 0]),
-            (268, [0o777, 0]),
-            (258, [0o755, 0]),
-            (263, [0, 0]),
-            (263, [0x200, 0]),
+    for by_cwd in [false, true] {
+        for (source, names) in [
+            ("/proc/self/fd", &[".", "3", "../m", "../m/3", "../f"][..]),
+            ("/proc", &["self/comm", "../m/self/comm", "../f"][..]),
         ] {
+            let mut e = Env::new();
+            assert_eq!(e.on(MKDIR, "/tmp/x", [0o755, 0]), 0);
+            assert_eq!(e.on(MKDIR, "/tmp/x/m", [0o755, 0]), 0);
+            let fd = e.on(OPEN, "/tmp/x/f", [0o101, 0o644]);
+            assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+            let (from, at) = (e.put(4, source), e.put(5, "/tmp/x/m"));
+            assert_eq!(e.call(MOUNT, [from, at, 0, 4096, 0]), 0);
+            assert_eq!(e.on(OPEN, "/tmp/x/f", [0, 0]), 3);
+            let dir = if by_cwd {
+                assert_eq!(e.on(80, "/tmp/x/m", [0, 0]), 0);
+                HERE
+            } else {
+                e.on(OPEN, "/tmp/x/m", [0o200000, 0]) as u64
+            };
+            assert_eq!(e.on(CHOWN, "/tmp/x/f", [1000, 1000]), 0);
+            become_user(&mut e, 1000);
             for name in names {
-                let mut answers = Vec::new();
-                for way in [
-                    "its own",
-                    "whole",
-                    "out of proc",
-                    "from a folder",
-                    "from here",
-                ] {
-                    let mut e = Env::new();
-                    let terminal = e.on(OPEN, "/dev/ptmx", [0o402, 0]);
-                    assert!(terminal >= 0);
-                    for (dir, mode) in [
-                        ("/tmp/seen", 0o755),
-                        ("/dev/added", 0o755),
-                        ("/dev/shut", 0),
-                    ] {
-                        assert_eq!(e.on(MKDIR, dir, [mode, 0]), 0);
-                    }
-                    for (file, mode) in [
-                        ("/dev/added/f", 0o600),
-                        ("/dev/added/g", 0o666),
-                        ("/dev/shut/f", 0o666),
-                    ] {
-                        let fd = e.on(OPEN, file, [0o101, mode]) as u64;
-                        assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
-                        assert_eq!(e.on(CHMOD, file, [mode, 0]), 0);
-                    }
-                    let (from, at) = (e.put(4, kernels), e.put(5, "/tmp/seen"));
-                    // With the mounts in it.
-                    assert_eq!(e.call(MOUNT, [from, at, 0, 4096 | 16384, 0]), 0);
-                    let (dir, path) = match way {
-                        "its own" => (HERE, format!("{kernels}/{name}")),
-                        "whole" => (HERE, format!("/tmp/seen/{name}")),
-                        "out of proc" => (HERE, format!("/proc/../tmp/seen/{name}")),
-                        "from a folder" => {
-                            let fd = e.on(OPEN, "/tmp/seen", [0o200000, 0]);
-                            (fd as u64, (*name).to_owned())
-                        }
-                        _ => {
-                            assert_eq!(e.on(80, "/tmp/seen", [0, 0]), 0);
-                            (HERE, (*name).to_owned())
-                        }
-                    };
-                    become_user(&mut e, 1000);
-                    let at = e.put(0, &path);
-                    answers.push(e.call(call, [dir, at, args[0], args[1], 0]).min(0));
-                }
-                // Only its owner keeps a file's times, and of these the user
-                // owns its process's alone.
-                let kept = (call, args[0]) == (257, NOATIME)
-                    && answers[0] == 0
-                    && (kernels != "/proc" || !name.starts_with("self"))
-                    && kernels != "/proc/self/fd";
-                if kept || answers.iter().any(|got| *got != answers[0]) {
-                    wrong.push(format!("{kernels} {name} {call} {args:?}: {answers:?}"));
-                }
+                let at = e.put(0, name);
+                let got = e.call(257, [dir, at, NOATIME, 0, 0]);
+                assert!(got >= 0, "{source} {by_cwd} {name}: {got}");
             }
         }
     }
-    assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
 }

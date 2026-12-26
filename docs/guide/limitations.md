@@ -604,10 +604,7 @@ still follow 7.0 and are moving to master
   `(deleted)` at the end of its name only once the name is looked up, where Linux's has
   it at once, and `readlinkat` of that of `/proc/<pid>/ns/net` is `ENOENT`,
   where Linux gives `EACCES`. A process that is not dumpable opens its own
-  `/proc/self/ns`, where Linux refuses it (`EACCES`). An open of `.` with
-  `O_NOATIME` in its own `fd` asks for the owner the process has now, where
-  Linux asks for the one that the last lookup of the directory by name found
-  (`EPERM` to a process that has given up root since). All of these are being
+  `/proc/self/ns`, where Linux refuses it (`EACCES`). All of these are being
   implemented.
   A change of mode, owner or times, or a `truncate`, by the link of another
   process's descriptor (`/proc/<pid>/fd/3`) to a file on a read-only mount of
@@ -2305,12 +2302,14 @@ still follow 7.0 and are moving to master
   `EISDIR` or `EEXIST` of it, and of a `.` after a file. So does `openat2`
   with `RESOLVE_*` flags by an absolute path, where `O_CREAT` can also open
   the file itself, and `RESOLVE_NO_SYMLINKS` does not refuse a link there
-  (`/tmp/p/self`) with `ELOOP`. And with
-  `RESOLVE_*` flags a `..` out of such a file system, from a descriptor of its
-  root, may find nothing (`ENOENT`). A path without
+  (`/tmp/p/self`) with `ELOOP`. And a `..` out of
+  such a file system does not ask whether the caller may search the directories
+  of it that the path goes through first (`EACCES`), and with `RESOLVE_*` flags,
+  from a descriptor of its root, it may find nothing (`ENOENT`). A path without
   those flags that leaves the kernel's own `/proc` by `..` for such a file
   system (`/proc/../tmp/p`) is `EACCES` where only the second refuses the
-  caller (`EOPNOTSUPP` by way of `sysvipc`), where Linux opens it. Where one proc file
+  caller (`EOPNOTSUPP` by way of `sysvipc`), and so is one through a bind
+  mount of the caller's own `fd`, where Linux opens both. Where one proc file
   system is mounted on another at `/proc`, a covered one that is closed to the
   caller still refuses it (`EACCES`). An open without `RESOLVE_*` flags from a
   descriptor of a third, mounted elsewhere, may reach the one on `/proc`, and an

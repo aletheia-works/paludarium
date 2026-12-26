@@ -3163,7 +3163,6 @@ fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         .iter()
         .rposition(|&b| b != b'/')
         .map_or(p.len(), |at| at + 1);
-    let (p, end) = out_by_dots(c, p, end);
     let through = through_magic_links(c, p[..end].to_vec())?;
     let landed = c.files.jumped(&through);
     // A link of `/dev` on the way (`/dev/fd/3`) is followed too, so the
@@ -3178,32 +3177,6 @@ fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     // The walk goes on from where a magic link led, as [`path`]'s does.
     c.files.jumps.borrow_mut().push((through.clone(), landed));
     Ok(through)
-}
-/// `p`, whose last name ends at `end`, from the root on if it begins with a way
-/// into `/proc` or `/dev` and up out of it again (`/proc/../tmp/m/f`), by no
-/// link that leads elsewhere.
-fn out_by_dots(c: &Context<'_>, mut p: Vec<u8>, end: usize) -> (Vec<u8>, usize) {
-    if c.files.root() != b"/" || !Generated::of(&p).kernels() || !goes_up_anywhere(&p[..end]) {
-        return (p, end);
-    }
-    let (mut at, mut depth) = (0, 0_usize);
-    while let Some(next) = p[at + 1..end].iter().position(|&b| b == b'/') {
-        let name = &p[at + 1..at + 1 + next];
-        at += 1 + next;
-        match name {
-            b"." => {}
-            b".." => depth = depth.saturating_sub(1),
-            _ => depth += 1,
-        }
-        if depth == 0 && name == b".." {
-            if generated_dots(c, &p[..at]).is_ok_and(|out| out == b"/") {
-                p.drain(..at);
-                return (p, end - at);
-            }
-            break;
-        }
-    }
-    (p, end)
 }
 /// [`path`], or [`name_path`] for an open that may make the file
 /// (`O_CREAT`, which `O_PATH` drops).
@@ -5278,13 +5251,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     match (opened, crate::sysctl::entry(c, named)) {
         (Some(allowed), _) => allowed?,
         (None, Some(entry)) => crate::sysctl::permission(c, entry, creds, mode)?,
-        (None, None) => {
-            let view = held.as_ref().and_then(|d| d.proc_view.clone());
-            let own = || own_descriptors(c, named);
-            if !view.map_or_else(own, |view| crate::proc_mounts::viewing(Some(view), own)) {
-                crate::permissions::permission(creds, &stat, mode as u32)?;
-            }
-        }
+        (None, None) => crate::permissions::permission(creds, &stat, mode as u32)?,
     }
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
@@ -11523,7 +11490,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Err(Errno::ENOTDIR);
             }
             task_directory_entered(c, &p)?;
-            may_enter(c, &p, &stat)?;
+            if !crate::permissions::unchecked(&c.process.credentials) {
+                crate::permissions::permission(
+                    &c.process.credentials,
+                    &stat,
+                    crate::permissions::MAY_EXEC,
+                )?;
+            }
             // The directory, without the slash a path to it may end in,
             // as `getcwd` names it.
             let mut p = p;
@@ -11555,7 +11528,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
-            may_enter(c, &p, &stat)?;
+            if !crate::permissions::unchecked(&c.process.credentials) {
+                crate::permissions::permission(
+                    &c.process.credentials,
+                    &stat,
+                    crate::permissions::MAY_EXEC,
+                )?;
+            }
             if !c.process.credentials.may_chroot() {
                 return Err(Errno::EPERM);
             }
@@ -11598,7 +11577,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
-            may_enter(c, &d.path, &stat)?;
+            if !crate::permissions::unchecked(&c.process.credentials) {
+                crate::permissions::permission(
+                    &c.process.credentials,
+                    &stat,
+                    crate::permissions::MAY_EXEC,
+                )?;
+            }
             if !c.process.credentials.may_chroot() {
                 return Err(Errno::EPERM);
             }
@@ -14238,13 +14223,6 @@ pub(crate) fn open_with(
                     && file.stat().is_ok_and(|s| s.mode & 0o170000 != 0o040000)
                 {
                     return Err(Errno::ENOTDIR);
-                }
-                // `may_open` of one the kernel makes, whose status no walk has.
-                if flags & (O_PATH | O_NOATIME) == O_NOATIME
-                    && Generated::of(&p).kernels()
-                    && !crate::permissions::owner_or_capable(&c.process.credentials, &file.stat()?)
-                {
-                    return Err(Errno::EPERM);
                 }
                 Ok((PathOnly::of(file, flags), path))
             });
@@ -17084,55 +17062,6 @@ fn generated_target_as(
 fn parent_of(path: &[u8]) -> &[u8] {
     let slash = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
     if slash == 0 { b"/" } else { &path[..slash] }
-}
-/// Whether the kernel's `path` is the `fd` or `map_files` of the caller's own
-/// process, which its mode does not keep it out of (Linux's
-/// `proc_fd_permission`).
-fn own_descriptors(c: &Context<'_>, path: &[u8]) -> bool {
-    let path = crate::permissions::trimmed(path);
-    use crate::proc::TaskEntry;
-    if !path.starts_with(b"/proc/") || !(path.ends_with(b"/fd") || path.ends_with(b"/map_files")) {
-        return false;
-    }
-    match task_path(c, path) {
-        Some(at) => {
-            matches!(at.entry, TaskEntry::Descriptors | TaskEntry::MappedFiles)
-                && tasks::find(c, &at).is_ok_and(|task| task.pid == c.process.pid)
-        }
-        // The caller's own, which no such path is.
-        None => path.iter().filter(|&&b| b == b'/').count() == 3,
-    }
-}
-/// Whether the caller may make the directory at `path`, of status `stat`, its
-/// working directory or its root (`EACCES`).
-fn may_enter(c: &Context<'_>, path: &[u8], stat: &FileStat) -> Result<(), Errno> {
-    let creds = &c.process.credentials;
-    if crate::permissions::unchecked(creds) || own_descriptors(c, path) {
-        return Ok(());
-    }
-    crate::permissions::permission(creds, stat, crate::permissions::MAY_EXEC)
-}
-/// [`crate::permissions::Walked::searched`] of a call.
-pub(crate) fn searched_as_a_process(
-    c: &Context<'_>,
-    at: &paludarium_vfs::GeneratedAt,
-) -> Result<bool, Errno> {
-    if !in_proc(&at.file) {
-        return Ok(false);
-    }
-    let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
-    crate::proc_mounts::viewing(view, || match task_path(c, &at.file) {
-        // Of one that is gone the call tells.
-        Some(path) => match tasks::find(c, &path) {
-            Ok(task) => tasks::searched(c, &task, &path).map(|()| true),
-            Err(_) => Ok(true),
-        },
-        // The caller's own, which no such path is.
-        None => {
-            let name = at.file.rsplit(|&b| b == b'/').next();
-            Ok(name.is_some_and(|name| matches!(name, b"fd" | b"fdinfo" | b"map_files")))
-        }
-    })
 }
 /// [`crate::permissions::Walked::led`] of a call: as the call's own walk goes
 /// on ([`through_generated_links`]), so that the directories and the file it

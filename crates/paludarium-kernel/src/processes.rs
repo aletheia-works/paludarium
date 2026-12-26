@@ -4839,13 +4839,13 @@ impl Kernel {
         };
         let too_big = || {
             let _ = mem.write(GuestAddr(address), &56u32.to_le_bytes());
-            Err(Errno(7)) // E2BIG
+            Err(Errno::E2BIG)
         };
         if !(48..=4096).contains(&size) {
             return too_big();
         }
         let bytes = match crate::files::copy_known(mem, address, u64::from(size), 56) {
-            Err(Errno(7)) => return too_big(),
+            Err(Errno::E2BIG) => return too_big(),
             read => read?,
         };
         let u32_at =
@@ -6943,7 +6943,7 @@ impl Kernel {
             envc,
         )
         .and_then(|limit| usize::try_from(limit).ok())
-        .ok_or(Errno(7))?;
+        .ok_or(Errno::E2BIG)?;
         strings.take(&named)?;
         let envp = read_vector(mem, a[2], envc, &mut strings)?;
         let mut argv = read_vector(mem, a[1], argc, &mut strings)?;
@@ -7397,7 +7397,7 @@ impl Kernel {
             _ if memory.take_out_of_memory() => Errno::ENOMEM,
             LoadError::NotFound => Errno::ENOENT,
             LoadError::Interpreter(error) => error,
-            LoadError::TooLarge => Errno(7),
+            LoadError::TooLarge => Errno::E2BIG,
             LoadError::Errno(error) => error,
             _ => Errno(8),
         })?;
@@ -7743,7 +7743,7 @@ pub(crate) fn clone3_args(
     const VER0: u64 = 64;
     const KNOWN: u64 = 88;
     if size > 4096 {
-        return Err(Errno(7)); // E2BIG
+        return Err(Errno::E2BIG);
     }
     if size < VER0 {
         return Err(Errno::EINVAL);
@@ -8787,15 +8787,14 @@ impl Drop for ExecCharge {
 impl Strings {
     /// Takes the room and the pages of `string` and its null (`E2BIG`).
     fn take(&mut self, string: &[u8]) -> Result<(), Errno> {
-        const E2BIG: Errno = Errno(7);
         let size = string.len() + 1;
-        self.room = self.room.checked_sub(size).ok_or(E2BIG)?;
+        self.room = self.room.checked_sub(size).ok_or(Errno::E2BIG)?;
         self.held += size as u64;
-        let pages = paludarium_loader::string_pages(self.held).map_err(|_| E2BIG)?;
+        let pages = paludarium_loader::string_pages(self.held).map_err(|_| Errno::E2BIG)?;
         if self.take_pages(pages.saturating_sub(self.pages)) {
             Ok(())
         } else {
-            Err(E2BIG)
+            Err(Errno::E2BIG)
         }
     }
     /// Gives back the room of `string`, but none of its pages.
@@ -8857,7 +8856,7 @@ fn count_vector(mem: &AddressSpace, address: u64) -> Result<u64, Errno> {
             return Ok(index);
         }
     }
-    Err(Errno(7))
+    Err(Errno::E2BIG)
 }
 /// The `count` strings of the vector at `address`, taken from the last to the
 /// first: each of at most `MAX_ARG_STRLEN` (32 pages) with its null (`E2BIG`),
@@ -8872,7 +8871,7 @@ fn read_vector(
     let mut read = Vec::new();
     for index in (0..count).rev() {
         let pointer = vector_pointer(mem, address, index)?;
-        let string = read_string(mem, pointer, MAX_ARG_STRLEN, Errno(7))?;
+        let string = read_string(mem, pointer, MAX_ARG_STRLEN, Errno::E2BIG)?;
         strings.take(&string)?;
         read.push(string);
     }
@@ -8925,7 +8924,7 @@ fn read_siginfo(
         mem.read(GuestAddr(addr.wrapping_add(48)), &mut rest)
             .map_err(|_| Errno::EFAULT)?;
         if rest.iter().any(|&b| b != 0) {
-            return Err(Errno(7));
+            return Err(Errno::E2BIG);
         }
     }
     queued[0..4].copy_from_slice(&number.to_le_bytes());

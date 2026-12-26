@@ -15170,7 +15170,7 @@ pub(crate) fn zero_past(
         mem.read(GuestAddr(at), &mut tail)
             .map_err(|_| Errno::EFAULT)?;
         if tail.iter().any(|&b| b != 0) {
-            return Err(Errno(7)); // E2BIG
+            return Err(Errno::E2BIG);
         }
         at = next;
     }
@@ -15205,7 +15205,7 @@ pub(crate) fn copy_struct(
         return Err(Errno::EINVAL);
     }
     if size > 4096 {
-        return Err(Errno(7)); // E2BIG
+        return Err(Errno::E2BIG);
     }
     copy_known(c.mem, addr, size, first)
 }

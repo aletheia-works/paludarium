@@ -2151,7 +2151,7 @@ impl Kernel {
                     let mut rest = [0u8; 80];
                     get(data.wrapping_add(48), &mut rest)?;
                     if rest.iter().any(|&b| b != 0) {
-                        return Err(Errno(7));
+                        return Err(Errno::E2BIG);
                     }
                 }
                 traces.stopped(tid, |stop| {

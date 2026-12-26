@@ -710,7 +710,7 @@ pub(crate) fn sys_create_ruleset(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64
         return Err(Errno::EINVAL);
     }
     if size > 4096 {
-        return Err(Errno(7)); // E2BIG
+        return Err(Errno::E2BIG);
     }
     let bytes = crate::files::copy_known(c.mem, attr, size, 56)?;
     let field = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
@@ -886,7 +886,7 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
     };
     let mut layers = c.process.credentials.landlock.layers().to_vec();
     if layers.len() >= MAX_LAYERS {
-        return Err(Errno(7)); // E2BIG
+        return Err(Errno::E2BIG);
     }
     let rules = ruleset.rules.lock();
     let usable =

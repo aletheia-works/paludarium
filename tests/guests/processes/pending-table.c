@@ -1,7 +1,9 @@
 /* What SigPnd and ShdPnd of /proc/<pid>/status have of one signal: by whom it
    is for, what its thread does as it comes, how the action is changed then,
    and what kind it is. Each row is "after it is sent | after the change",
-   seen on the thread it is for: T for the thread's set, P for the process's. */
+   seen on the thread it is for: T for the thread's set, P for the process's.
+   Each run takes a part, which `main` names, as all rows at once are slow
+   where the emulator's coverage is measured. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -212,25 +214,24 @@ static void row(int kind, int all, const char *change) {
     if (state == TRACED) ptrace(PTRACE_DETACH, tid, 0, 0);
     killed(child);
 }
-static void rows(void) {
-    for (state = 0; state < STATES; state++)
-        for (blocks = 1; blocks >= 0; blocks--)
-            for (int kind = 0; kind < KINDS; kind++)
-                for (int all = 0; all < 2; all++) {
-                    printf("%s, %s, %s, %s:", states[state], blocks ? "blocks" : "open",
-                           kinds[kind], all ? "process" : "thread");
-                    for (int i = 0; i < COUNT(changes); i++) {
-                        char first = changes[i][0];
-                        /* One that would be taken, or end the process. */
-                        if (!blocks && state != TRACED && first != 'I' &&
-                            !(first == 'D' && kind == IGNORED))
-                            continue;
-                        printf(" %s", changes[i]);
-                        row(kind, all, changes[i]);
-                    }
-                    puts("");
-                    fflush(stdout);
-                }
+/* Of one sent to the thread, to the process, or both. */
+static void rows(int from, int to) {
+    for (int kind = 0; kind < KINDS; kind++)
+        for (int all = from; all <= to; all++) {
+            printf("%s, %s, %s, %s:", states[state], blocks ? "blocks" : "open", kinds[kind],
+                   all ? "process" : "thread");
+            for (int i = 0; i < COUNT(changes); i++) {
+                char first = changes[i][0];
+                /* One that would be taken, or end the process. */
+                if (!blocks && state != TRACED && first != 'I' &&
+                    !(first == 'D' && kind == IGNORED))
+                    continue;
+                printf(" %s", changes[i]);
+                row(kind, all, changes[i]);
+            }
+            puts("");
+            fflush(stdout);
+        }
 }
 /* A process that exits with the signal pending, seen before it is reaped, as
    is one sent then; and a stopped one, sent before it stops and after. */
@@ -314,12 +315,23 @@ static void ends(void) {
                 fflush(stdout);
             }
 }
-int main(void) {
+int main(int argc, char **argv) {
+    /* "pending-table-" and "ends", or what the thread does as the signal
+       comes, whether it blocks it, and whom it is for if not both in turn:
+       "sleeps-blocks", "sleeps-open", "runs-blocks-thread" ... */
+    const char *part = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IOLBF, 0);
     alarm(100);
     at = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    rows();
-    ends();
+    if (strstr(part, "-ends")) {
+        ends();
+    } else {
+        blocks = strstr(part, "-blocks") != NULL;
+        if (!blocks && !strstr(part, "-open")) return 2;
+        while (state < STATES && !strstr(part, states[state])) state++;
+        if (state == STATES) return 2;
+        rows(strstr(part, "-process") != NULL, strstr(part, "-thread") == NULL);
+    }
     puts("done");
     return 0;
 }

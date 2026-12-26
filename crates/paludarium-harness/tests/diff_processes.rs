@@ -1237,7 +1237,21 @@ mod linux {
         own_mount_calls => ("own-mount-calls", "own-mount-calls", root),
         // What a process that exited still has pending is Linux master's; the CI
         // runner's kernel was not asked.
-        pending_table => ("pending-table", "pending-table", latest),
+        pending_table_ends => ("pending-table-ends", "pending-table", latest),
+        // When a pending signal goes is Linux master's, as above.
+        pending_table_runs_blocks_process => ("pending-table-runs-blocks-process", "pending-table", latest),
+        // When a pending signal goes is Linux master's, as above.
+        pending_table_runs_blocks_thread => ("pending-table-runs-blocks-thread", "pending-table", latest),
+        // When a pending signal goes is Linux master's, as above.
+        pending_table_runs_open => ("pending-table-runs-open", "pending-table", latest),
+        // When a pending signal goes is Linux master's, as above.
+        pending_table_sleeps_blocks => ("pending-table-sleeps-blocks", "pending-table", latest),
+        // When a pending signal goes is Linux master's, as above.
+        pending_table_sleeps_open => ("pending-table-sleeps-open", "pending-table", latest),
+        // When a pending signal goes is Linux master's, as above.
+        pending_table_traced_blocks => ("pending-table-traced-blocks", "pending-table", latest),
+        // When a pending signal goes is Linux master's, as above.
+        pending_table_traced_open => ("pending-table-traced-open", "pending-table", latest),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_calls => ("perf-calls", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.

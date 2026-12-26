@@ -130,7 +130,7 @@ static pid_t thread(int (*fn)(void *)) {
     errno = (int)-made;
     return -1;
 }
-static pid_t make(int kind) {
+static pid_t start(int kind) {
     if (kind == FORK) {
         pid_t p = syscall(SYS_fork);
         if (!p) idle(0);
@@ -145,6 +145,17 @@ static pid_t make(int kind) {
     if (kind == THREAD) return thread(idle);
     char *st = mmap(0, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return clone(idle, st + 16384, CLONE_VM | SIGCHLD, 0);
+}
+/* A task of `kind` that stays. RLIMIT_NPROC and the machine's limit refuse one
+   with EAGAIN alone: any other error is not what a row asks about. */
+static pid_t make(int kind) {
+    pid_t p = start(kind);
+    if (p < 0 && errno != EAGAIN) {
+        int e = errno;
+        cut("a task that stays");
+        errno = e;
+    }
+    return p;
 }
 static pid_t kids[64];
 static int nkids;

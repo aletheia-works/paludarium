@@ -6,6 +6,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { connect, createServer } from "node:net";
 import { request } from "node:http";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { createPaludarium } from "../index.mjs";
 import { PROTOCOL, WINDOW, canonicalIp } from "../relay-protocol.mjs";
 import { parseRule, reachable, startRelay } from "../relay.mjs";
@@ -209,71 +211,149 @@ test("a peer that writes before it reads does not stall a long upload", async (t
   assert.deepEqual(done, { sent: size, received: size });
 });
 
+const frame = (opcode, payload = "", fin = true) => {
+  const bytes = Buffer.from(payload), length = bytes.length, first = (fin ? 0x80 : 0) | opcode;
+  return Buffer.concat([Buffer.from([...(length < 126 ? [first, 0x80 | length] : [first, 0x80 | 126, length >> 8, length & 255]), 0, 0, 0, 0]), bytes]);
+};
+const json = value => frame(1, JSON.stringify(value));
 /**
- * A client of the relay at `url` that reads nothing after the handshake: `write(frames)` sends frames of
- * [opcode, payload], and gives whether the relay took them all within `ms`.
+ * A client of the relay at `url` that opened a connection to `port` and reads nothing until `listen()`, after which
+ * `got()` counts bytes and `heard(text)` tells whether that came. `write(bytes)` gives whether the relay took them
+ * within a second.
  */
-async function silent(t, url) {
-  const { port } = new URL(url), socket = connect(Number(port), "127.0.0.1");
+async function silent(t, url, port) {
+  const socket = connect(Number(new URL(url).port), "127.0.0.1");
   t.after(() => socket.destroy());
   socket.on("error", () => {});
-  const switched = new Promise(resolve => socket.once("data", resolve));
+  let bytes = 0, tail = "";
+  const heard = text => tail.includes(text), got = () => bytes;
+  socket.on("data", chunk => { bytes += chunk.length; tail = (tail + chunk.toString("latin1")).slice(-1_000_000); });
   socket.write("GET / HTTP/1.1\r\nHost: relay\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
-  assert.match(String(await switched), /^HTTP\/1.1 101/);
-  socket.pause();
-  const frame = ([opcode, payload]) => {
-    const bytes = Buffer.from(payload), length = bytes.length;
-    const header = length < 126 ? [0x80 | opcode, 0x80 | length] : [0x80 | opcode, 0x80 | 126, length >> 8, length & 255];
-    return Buffer.concat([Buffer.from([...header, 0, 0, 0, 0]), bytes]);
-  };
-  return { socket, write: (frames, ms) => new Promise(resolve => {
-    const timer = setTimeout(() => resolve(false), ms);
-    socket.write(Buffer.concat(frames.map(frame)), () => { clearTimeout(timer); resolve(true); });
+  assert.ok(await within(5000, () => heard("\r\n\r\n")));
+  socket.write(json({ v: 1, op: "open", address: `127.0.0.1:${port}` }));
+  assert.ok(await within(5000, () => heard('"connected"')));
+  socket.pause(); bytes = 0;
+  return { socket, heard, got, listen: () => socket.resume(), write: bytes => new Promise(resolve => {
+    const timer = setTimeout(() => resolve(false), 1000);
+    socket.write(bytes, () => { clearTimeout(timer); resolve(true); });
   }) };
 }
 /** Whether `condition` becomes true within `ms`. */
 async function within(ms, condition) {
-  for (const until = Date.now() + ms; Date.now() < until;) { if (condition()) return true; await new Promise(resolve => setTimeout(resolve, 20)); }
+  for (const until = Date.now() + ms; Date.now() < until;) { if (condition()) return true; await new Promise(resolve => setTimeout(resolve, 10)); }
   return condition();
+}
+const MOST = 64 * 1024 * 1024;
+/** A server that sends without a pause until `stop()`: how much of that was `written`, and what it `received`. */
+async function sender(t) {
+  const peer = { written: 0, received: "", ended: false, stop: () => { stopped = true; } };
+  let stopped = false;
+  peer.port = await server(t, socket => {
+    t.after(() => { stopped = true; socket.destroy(); });
+    socket.on("error", () => {});
+    socket.on("data", chunk => { peer.received += chunk; });
+    socket.on("end", () => { peer.ended = true; });
+    const chunk = new Uint8Array(65536), more = () => { if (!stopped && peer.written < MOST) socket.write(chunk, () => { peer.written += chunk.length; more(); }); };
+    more();
+  });
+  return peer;
+}
+/** Has `client` give credit for what it did not read, until the peer gets no further. */
+async function fill(client, peer) {
+  for (let before = -1, still = 0; still < 50 && peer.written < MOST;) {
+    await client.write(json({ op: "credit", bytes: WINDOW }));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    still = peer.written === before ? still + 1 : 0; before = peer.written;
+  }
 }
 
 test("the relay takes no more from a client that does not read its answers, until it reads them", { timeout: 60_000 }, async (t) => {
-  const { url } = await relay(t, { allow: ["localhost"] });
-  const { socket, write } = await silent(t, url);
+  const port = await server(t, socket => { socket.on("error", () => {}); t.after(() => socket.destroy()); });
+  const { url } = await relay(t, { allow: [`127.0.0.1:${port}`] });
+  const client = await silent(t, url, port);
   // More than the sockets between them hold.
-  const pings = Array(4000).fill([9, "x".repeat(125)]);
+  const pings = Buffer.concat(Array(4000).fill(frame(9, "x".repeat(125))));
   let sent = 0, took = true;
-  while (took && sent < 400) { took = await write(pings, 1000); sent++; }
+  while (took && sent < 400) { took = await client.write(pings); sent++; }
   assert.equal(took, false, "it went on taking them");
   // It answers each of them once the client reads.
-  let received = 0;
-  socket.on("data", chunk => { received += chunk.length; });
-  socket.resume();
-  assert.ok(await within(30_000, () => received >= sent * pings.length * 127), `${received} of ${sent * pings.length * 127}`);
-  assert.equal(received, sent * pings.length * 127);
+  client.listen();
+  assert.ok(await within(30_000, () => client.got() >= sent * 4000 * 127), `${client.got()} of ${sent * 4000 * 127}`);
+  assert.equal(client.got(), sent * 4000 * 127);
 });
 
 test("the relay reads no more from the peer of a client that does not read, whatever it credits", { timeout: 60_000 }, async (t) => {
-  let written = 0, stop = false;
-  const port = await server(t, socket => {
-    t.after(() => { stop = true; socket.destroy(); });
-    socket.on("error", () => {}); socket.resume();
-    const chunk = new Uint8Array(65536), more = () => { if (!stop && written < 64 * 1024 * 1024) socket.write(chunk, () => { written += chunk.length; more(); }); };
-    more();
-  });
+  const peer = await sender(t), { url } = await relay(t, { allow: [`127.0.0.1:${peer.port}`] });
+  await fill(await silent(t, url, peer.port), peer);
+  assert.ok(peer.written < MOST, "it went on reading");
+});
+
+test("what a client sent before its end reaches the peer, also where the relay had stopped reading", { timeout: 60_000 }, async (t) => {
+  const peer = await sender(t), { url } = await relay(t, { allow: [`127.0.0.1:${peer.port}`] });
+  const client = await silent(t, url, peer.port);
+  await fill(client, peer);
+  peer.stop();
+  // Its answers wait behind what it has not read: more than the relay lets wait, with the upload after them.
+  client.socket.end(Buffer.concat([...Array(300).fill(frame(9)), frame(2, "first "), frame(9), frame(2, "last")]));
+  await new Promise(resolve => setTimeout(resolve, 300));
+  client.listen();
+  assert.ok(await within(20_000, () => peer.ended));
+  assert.equal(peer.received, "first last");
+});
+
+test("what a client sends in many pieces takes the relay little more than its bytes", { timeout: 60_000 }, async (t) => {
+  let peer;
+  const port = await server(t, socket => { peer = socket; socket.on("error", () => {}); socket.pause(); t.after(() => socket.destroy()); });
   const { url } = await relay(t, { allow: [`127.0.0.1:${port}`] });
-  const { write } = await silent(t, url);
-  await write([[1, JSON.stringify({ v: 1, op: "open", address: `127.0.0.1:${port}` })]], 5000);
-  assert.ok(await within(5000, () => written > 0));
-  // Credit for what the client did not read, until the peer gets no further.
-  const credit = [[1, JSON.stringify({ op: "credit", bytes: WINDOW })]];
-  let before = -1, still = 0;
-  while (still < 50 && written < 64 * 1024 * 1024) {
-    await write(credit, 1000);
-    await new Promise(resolve => setTimeout(resolve, 10));
-    still = written === before ? still + 1 : 0; before = written;
+  const pieces = 200_000, part = Buffer.concat(Array(pieces).fill(frame(0, "x", false)));
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc"), held = () => { gc(); const { heapUsed, external } = process.memoryUsage(); return heapUsed + external; };
+  // Once what the tests before left is gone.
+  const used = async () => {
+    let now = held();
+    for (let before = Infinity, tries = 0; before - now > 100_000 && tries < 20; tries++) { await new Promise(resolve => setTimeout(resolve, 50)); before = now; now = held(); }
+    return now;
+  };
+  const client = await silent(t, url, port);
+  client.listen();
+  // One message of them, whose last part is still to come.
+  let before = await used();
+  client.socket.write(Buffer.concat([frame(2, "x", false), part, frame(9, "gathered")]));
+  assert.ok(await within(20_000, () => client.heard("gathered")));
+  let grew = await used() - before;
+  assert.ok(grew < 16 * pieces, `${grew} bytes for the parts of a message`);
+  client.socket.write(frame(0));
+  // Messages to a peer that reads nothing, once as many bytes wait for it as may.
+  for (let credited = -1; credited < client.got(); await new Promise(resolve => setTimeout(resolve, 300))) {
+    credited = client.got();
+    client.socket.write(frame(2, new Uint8Array(65535)));
+    if (credited === client.got()) await within(300, () => client.got() > credited);
   }
-  assert.ok(written < 64 * 1024 * 1024, "it went on reading");
+  before = await used();
+  client.socket.write(Buffer.concat([...Array(pieces).fill(frame(2, "x")), frame(9, "waiting")]));
+  assert.ok(await within(20_000, () => client.heard("waiting")));
+  grew = await used() - before;
+  assert.ok(grew < 16 * pieces, `${grew} bytes for the messages`);
+  // All of it arrives.
+  let received = 0;
+  peer.on("data", chunk => { received += chunk.length; });
+  peer.on("end", () => { received += 0.5; });
+  peer.resume();
+  client.socket.end(json({ op: "end" }));
+  assert.ok(await within(20_000, () => received % 1 === 0.5));
+  assert.equal((received - 0.5 - 2 * pieces - 1) % 65535, 0);
+});
+
+test("the relay closes a connection whose client sends after its end", { timeout: 60_000 }, async (t) => {
+  const port = await server(t, socket => { socket.resume(); t.after(() => socket.destroy()); });
+  const { url } = await relay(t, { allow: [`127.0.0.1:${port}`] });
+  const connection = await client(url);
+  connection.send({ v: 1, op: "open", address: `127.0.0.1:${port}` });
+  assert.equal((await connection.next(5000)).op, "connected");
+  connection.send(new Uint8Array(100_000)); connection.send({ op: "end" }); connection.send(new Uint8Array(1));
+  let item;
+  do item = await connection.next(5000); while (item?.op === "credit" || item?.op === "end");
+  assert.deepEqual(item, { closed: 1008 });
 });
 
 test("the relay refuses connections beyond its cap", async (t) => {

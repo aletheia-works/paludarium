@@ -16,7 +16,7 @@ import { PROTOCOL, VERSION, WINDOW, ENETUNREACH, canonicalIp, errnoOf, joinAddre
 
 /** The largest message a client may send; the coordinator sends at most 64 KiB at a time. */
 const MESSAGE = 1024 * 1024;
-/** The most frames that wait for a client while more of its own are taken. */
+/** The most frames that wait for a client while more of its own are taken: twice as many as while the peer's are. */
 const FRAMES = 256;
 /** How long a connection may wait for its request. */
 const REQUEST_TIMEOUT = 10_000;
@@ -166,14 +166,14 @@ class Gathered {
 /** One WebSocket: a lookup, or a connection. */
 class Peer {
   constructor(relay, socket, head, peers) {
-    Object.assign(this, { relay, socket, peers, buffer: Buffer.from(head ?? []), fragments: null, state: "request", tcp: null, outstanding: 0, uploads: new Gathered(), writing: false, ending: false, waiting: 0, held: false, received: 0, written: 0, closed: false, failed: false });
+    Object.assign(this, { relay, socket, peers, buffer: Buffer.from(head ?? []), fragments: null, state: "request", tcp: null, outstanding: 0, uploads: new Gathered(), writing: false, ending: false, waiting: 0, held: false, ended: false, received: 0, written: 0, closed: false, failed: false });
     socket.setNoDelay(true);
     socket.on("data", chunk => this.receive(chunk));
     socket.on("error", () => this.gone());
     // A WebSocket counts toward maxConnections until its socket closes, the 5 seconds after a close frame too.
     socket.on("close", () => { peers.delete(this); this.gone(); });
     // An HTTP server's sockets are half-open: a client that ended gets the relay's end too.
-    socket.on("end", () => socket.end());
+    socket.on("end", () => { this.ended = true; if (!this.held) socket.end(); });
     this.timer = setTimeout(() => this.close(1008), REQUEST_TIMEOUT);
     if (this.buffer.length) this.receive(Buffer.alloc(0));
   }
@@ -242,15 +242,16 @@ class Peer {
   /** Reads from the peer while the client has credit left and reads what the relay sends. */
   download() {
     if (!this.tcp || this.closed) return;
-    if (this.outstanding < WINDOW && !this.held && !this.socket.writableNeedDrain) this.tcp.resume(); else this.tcp.pause();
+    if (this.outstanding < WINDOW && this.waiting < FRAMES / 2 && !this.socket.writableNeedDrain) this.tcp.resume(); else this.tcp.pause();
   }
   /**
    * Writes the client's bytes to the peer, and credits them back once
-   * written. Its messages are still read meanwhile, so that its credit always
+   * written. Its messages are still read meanwhile, so that its credit
    * comes: a client that sends more than its window is closed instead.
    */
   upload(payload) {
     if (!payload.length) return;
+    if (this.ending) return this.close(1008);
     this.received += payload.length;
     if (this.received > WINDOW + MESSAGE) return this.close(1008);
     this.uploads.add(payload); this.flush();
@@ -296,9 +297,10 @@ class Peer {
     tcp.on("close", () => { this.state = "done"; this.linger(30_000); });
   }
   /**
-   * Sends a frame. Once more than WINDOW bytes or FRAMES frames wait for a
-   * client that does not read them, nothing more is taken from it, nor from
-   * the peer, until it has.
+   * Sends a frame. Once more than FRAMES of them wait for the client, nothing
+   * more is taken from it until it has read them. Those with the peer's bytes
+   * stop well before that (`download`), at the socket's own mark too, so that
+   * they alone do not hold a client up.
    */
   send(opcode, payload) {
     const length = payload.length, header = Buffer.alloc(length < 126 ? 2 : length < 65536 ? 4 : 10);
@@ -308,13 +310,16 @@ class Peer {
     else { header[1] = 127; header.writeBigUInt64BE(BigInt(length), 2); }
     this.waiting++;
     this.socket.write(Buffer.concat([header, payload]), () => { if (--this.waiting === 0) this.caughtUp(); });
-    if (this.waiting > FRAMES || this.socket.writableLength > WINDOW) { this.held = true; this.socket.pause(); }
+    if (this.waiting > FRAMES && !this.held) { this.held = true; this.socket.pause(); this.download(); }
   }
   /** The client has read what waited for it: goes on with the peer, and with the client's own frames. */
   caughtUp() {
     const held = this.held;
     this.held = false; this.download();
-    if (held) { this.socket.resume(); this.receive(Buffer.alloc(0)); }
+    if (!held) return;
+    this.socket.resume(); this.receive(Buffer.alloc(0));
+    // Its end may have come before the frames kept here were taken.
+    if (this.ended && !this.held) this.socket.end();
   }
   json(value) { this.send(1, Buffer.from(JSON.stringify(value))); }
   /**

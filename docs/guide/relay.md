@@ -178,14 +178,16 @@ Once connected:
     when it had stopped taking.
   - The relay credits what it wrote to the peer, in quarters of that, and
     at once when nothing is left to write. It goes on reading the
-    WebSocket meanwhile, so that credit always reaches it, and closes one
-    whose client sent more than its window (1008).
-  - A client has to read what the relay sends. While more than 256 KiB or
-    256 messages wait for it, the relay reads no more from it, nor from the
-    peer, and goes on once the client has read them. So what the relay
-    keeps for one connection is bounded, whatever the client sends. A
-    client that reads all along, as the package and browsers do, is not
-    held up by this.
+    WebSocket meanwhile, so that credit reaches it, and closes one whose
+    client sent more than its window, or bytes after its `end` (1008).
+  - A client has to read what the relay sends. Once more than 256 messages
+    wait to be sent to it, the relay reads nothing more from it, neither
+    credit nor a close frame, until they are sent. It stops reading from
+    the peer sooner, so that the peer's bytes alone do not bring this
+    about. So what the relay keeps for one connection is bounded, whatever
+    the client sends. A client that reads all along, as the package and
+    browsers do, meets this at most where its link is too slow for the
+    relay's answers, and then only waits.
 - **Closing.** The client closes the WebSocket (1000): after an answer,
   once both sides sent `end`, after `failed`, or when the guest's run
   ends. The relay then ends its TCP stream after what the client sent.

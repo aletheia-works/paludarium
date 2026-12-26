@@ -199,8 +199,8 @@ CI run produces them afresh on an x86-64 Linux runner.
   (`wasm-relay.test.mjs`): freestanding guests reach a server the test runs
   on 127.0.0.1, and `localhost` is resolved. The relay's own tests cover its
   allow list and tickets, its window in both directions (with a peer that
-  writes everything before it reads anything) and its parity with the
-  kernel's rules. `wasm-browser-network.mjs` runs the guests through the
+  writes everything before it reads anything), what it keeps for a client
+  that does not read, and its parity with the kernel's rules. `wasm-browser-network.mjs` runs the guests through the
   relay in Chromium, Firefox, WebKit and Safari in CI.
 
 - Every night, Debian's own dynamically linked programs run natively and

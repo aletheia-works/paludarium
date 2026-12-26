@@ -186,8 +186,8 @@ paludarium の正しさは、「本物の x86-64 Linux と同じ結果になる�
   [中継](../guide/relay) を通したもの（`wasm-relay.test.mjs`）で確かめます。どちらも、
   単独で動くゲストが、テストが 127.0.0.1 で動かすサーバーに届き、`localhost` を
   引きます。中継のテストは、中継の許可リストとチケット、両方向の流れの制御
-  （すべて書いてからでないと読まない相手も含む）、カーネルの規則と同じであることを
-  確かめます。CI では `wasm-browser-network.mjs` が、Chromium、Firefox、WebKit、Safari で
+  （すべて書いてからでないと読まない相手も含む）、読まないクライアントのために
+  持つ量、カーネルの規則と同じであることを確かめます。CI では `wasm-browser-network.mjs` が、Chromium、Firefox、WebKit、Safari で
   ゲストに中継を通させます。
 
 - 毎晩、Debian の動的リンクのプログラムを、Debian のコンテナの中で本物の Linux と

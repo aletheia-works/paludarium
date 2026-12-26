@@ -3,6 +3,7 @@
    another personality, and whose listeners hear of a new name. And writes
    whose range leaves the user half. Run as root. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -401,6 +402,19 @@ static void apart(void) {
     if (syscall(SYS_io_uring_register, ring.fd, (long)REGISTER_IOWQ_AFF, &all, (long)sizeof all)) _exit(12);
     if (sched_setaffinity(0, sizeof leader, &leader)) _exit(13);
 }
+/* Waits until no ring's worker is left beside the leader and the other thread. */
+static void alone(void) {
+    for (int tries = 0; tries < 2000; tries++) {
+        DIR *tasks = opendir("/proc/self/task");
+        int count = 0;
+        if (!tasks) _exit(14);
+        for (struct dirent *entry; (entry = readdir(tasks));) count += entry->d_name[0] != '.';
+        closedir(tasks);
+        if (count <= 2) return;
+        usleep(5000);
+    }
+    _exit(15);
+}
 static void hears(int way) {
     pthread_t thread;
     char byte, path[2][64];
@@ -413,7 +427,6 @@ static void hears(int way) {
     /* Before apart(): musl counts the CPUs that the thread may run on. */
     int count = (int)sysconf(_SC_NPROCESSORS_CONF);
     if (count > HEARD_CPUS) count = HEARD_CPUS;
-    apart();
     event[3] = 2 | 1U << 6 | 1U << 9; /* PERF_SAMPLE_TID, ID, STREAM_ID */
     event[5] = hearers[way].flags | 1U << 9 | 1U << 18; /* comm, sample_id_all */
     long of = hearers[way].every_task ? -1 : hearers[way].of_thread ? thread_id : 0;
@@ -433,9 +446,12 @@ static void hears(int way) {
             munmap(first.entries, 4096);
             close(first.fd);
         }
-        usleep(100000);
+        if (hearers[way].late == 2) alone();
+        else usleep(100000);
         if ((hearers[way].late == 2 || hearers[way].late == 3) && set_up()) _exit(10);
     }
+    /* Of the last ring: the workers of one after a closed one are new. */
+    apart();
     for (long cpu = 0; cpu < count; cpu++) {
         int fd = (int)syscall(SYS_perf_event_open, event, of, cpu, -1L, 8L);
         if (fd < 0 || ioctl(fd, 0x80082407, &own[cpu])) _exit(6); /* PERF_EVENT_IOC_ID */

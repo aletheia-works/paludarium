@@ -6081,9 +6081,9 @@ kernel.
   strings of each are then taken from the last to the first, the limit and a
   strict overcommit weighing each as it is taken, so when several are wrong
   the error is that of the last one of the environment, or of the arguments
-  if the environment is fine. An exec without arguments is given an empty one (`argc` 1). A script's
-  interpreter takes the room its first argument leaves for its name, its
-  argument and the script's path.
+  if the environment is fine. An exec without arguments is given an empty
+  one (`argc` 1). A script's interpreter takes the room its first argument
+  leaves for its name, its argument and the script's path.
 
 - `execveat(dir, path, argv, envp, flags)` runs a program as `execve` does,
   from `dir` for a relative path, and takes `AT_EMPTY_PATH`, which with an

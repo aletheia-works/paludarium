@@ -161,8 +161,13 @@ impl Env {
         {
             t.cpu.gpr[to] = a;
         }
+        let charged = matches!(n, 59 | 322).then(|| self.k.processes.committed_pages());
         self.k
             .handle(t, &self.m, ExitReason::Syscall { rip: t.cpu.rip });
+        // An exec that fails, or only checks, leaves nothing charged.
+        if let Some(charged) = charged {
+            assert_eq!(self.k.processes.committed_pages(), charged);
+        }
         t.cpu.gpr[reg::RAX] as i64
     }
     fn write(&mut self, name: &str, value: u64) {

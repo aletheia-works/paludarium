@@ -3517,6 +3517,143 @@ mod exec {
         assert_eq!(syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]), 0);
         told
     }
+    /// Where the vectors and strings of [`exec_with`]'s exec are.
+    const STRINGS: u64 = 0x50_0000;
+    /// The pages execs hold for their strings.
+    fn held(processes: &crate::processes::Processes) -> u64 {
+        let (memories, _, committed) = processes.charged_memories();
+        committed - crate::proc::committed_pages(&memories) - processes.shmem_charges.pages()
+    }
+    /// Execs `runs` in a child under a strict overcommit with room for `room`
+    /// pages more, with "a" and a string of `size` bytes as its arguments,
+    /// while its open of `leased` waits for a lease. Once `meanwhile` ran in
+    /// the parent, a cancellation (`cancelled`) or the lease's end ends the
+    /// wait: what the call gave, and the pages held during the wait and after
+    /// the exec.
+    fn exec_with(
+        (k, t, m): &mut (Kernel, Thread, AddressSpace),
+        (leased, runs): (&[u8], &[u8]),
+        (size, room, cancelled): (usize, u64, bool),
+        meanwhile: impl FnOnce(&mut Kernel, &mut Thread, &AddressSpace),
+    ) -> (u64, u64, u64) {
+        t.state.signal_mask |= 1 << (29 - 1);
+        let mapped = [STRINGS, 0x4000, 3, 0x32, u64::MAX, 0];
+        assert_eq!(syscall(k, t, m, 9, mapped), STRINGS);
+        let long = STRINGS + 0x100;
+        m.write(GuestAddr(STRINGS + 0x40), b"a\0").unwrap();
+        m.write(GuestAddr(long), &vec![b'x'; size]).unwrap();
+        m.write_u64(GuestAddr(STRINGS), STRINGS + 0x40).unwrap();
+        m.write_u64(GuestAddr(STRINGS + 8), long).unwrap();
+        let fd = open(k, t, m, leased, 0);
+        assert!(fd < 1024, "{fd:#x}");
+        assert_eq!(syscall(k, t, m, 72, [fd, 1024, 1, 0, 0, 0]), 0);
+        let (mut c, mut ct, cm) = fork(k, t, m);
+        for name in ["user_reserve_kbytes", "admin_reserve_kbytes"] {
+            assert_eq!(sysctl(k, t, m, &format!("vm/{name}"), b"0"), 1);
+        }
+        assert_eq!(sysctl(k, t, m, "fs/lease-break-time", b"0"), 1);
+        let limit = format!("{}", (k.processes.committed_pages() + room + 1) * 4);
+        let wrote = sysctl(k, t, m, "vm/overcommit_kbytes", limit.as_bytes());
+        assert_eq!(wrote, limit.len() as u64);
+        assert_eq!(sysctl(k, t, m, "vm/overcommit_memory", b"2"), 1);
+        cm.write(GuestAddr(DATA), &[runs, b"\0"].concat()).unwrap();
+        let cancellation = Arc::clone(&c.cancellation);
+        let child = std::thread::spawn(move || {
+            let result = syscall(&mut c, &mut ct, &cm, 59, [DATA, STRINGS, 0, 0, 0, 0]);
+            let after = held(&c.processes);
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+            (result, after)
+        });
+        // F_GETLEASE: F_RDLCK once the lease breaks.
+        while syscall(k, t, m, 72, [fd, 1025, 0, 0, 0, 0]) == 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let during = held(&k.processes);
+        meanwhile(k, t, m);
+        if cancelled {
+            cancellation.store(true, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            assert_eq!(syscall(k, t, m, 72, [fd, 1024, 2, 0, 0, 0]), 0);
+        }
+        let (result, after) = child.join().unwrap();
+        (result, during, after)
+    }
+    /// The pages of an exec's strings are charged while it waits, for every
+    /// task, and go back whichever way it ends.
+    #[test]
+    fn an_exec_holds_its_strings_pages_until_it_ends() {
+        let mut linker = paludarium_loader::testing::tiny_exec(&[0x90], b"");
+        linker[16] = 3;
+        let via_ld = asks_for(b"/ld\0");
+        let files: [(&str, &[u8]); 5] = [
+            ("/ok", &via_ld),
+            ("/ld", &linker),
+            ("/script", b"#!/child\n"),
+            ("/bad", b"no program"),
+            ("/to-bad", b"#!/bad\n"),
+        ];
+        let (e2big, eintr, enomem) = [7, 4, 12]
+            .map(|error| Errno(error).to_syscall_return())
+            .into();
+        // The file whose open waits, the one that runs, the pages held then,
+        // and what the exec gives once it goes on.
+        for (leased, runs, holds, gives) in [
+            (&b"/child"[..], &b"/child"[..], 0, 0),
+            (b"/child", b"/script", 2, 0),
+            (b"/ld", b"/ok", 2, 0),
+            (b"/bad", b"/to-bad", 2, Errno(8).to_syscall_return()),
+        ] {
+            for cancelled in [false, true] {
+                let what = format!("{} {cancelled}", runs.escape_ascii());
+                let mut parent = with_scripts(&files);
+                let told = exec_with(
+                    &mut parent,
+                    (leased, runs),
+                    (5000, 1000, cancelled),
+                    |k, t, m| {
+                        // What the exec holds is not there for another: of
+                        // the 1000 pages, only the rest.
+                        let mut take = |pages: u64| {
+                            syscall(k, t, m, 9, [0, pages << 12, 3, 0x22, u64::MAX, 0])
+                        };
+                        assert_eq!(take(1001 - holds), enomem, "{what}");
+                        let taken = take(1000 - holds);
+                        assert_eq!(taken & 4095, 0, "{what}");
+                        let given = syscall(k, t, m, 11, [taken, 1000 << 12, 0, 0, 0, 0]);
+                        assert_eq!(given, 0, "{what}");
+                    },
+                );
+                let result = if cancelled { eintr } else { gives };
+                assert_eq!(told, (result, holds, 0), "{what}");
+            }
+        }
+        // A script's strings are weighed against what is charged after the
+        // wait for its open, not before: the page they reach is not there
+        // once another task took it, and is there once one gave it back.
+        let more = "b".repeat(200);
+        let (first, second) = (format!("#!/two {more}\n"), format!("#!/child {more}\n"));
+        let files = [("/one", first.as_bytes()), ("/two", second.as_bytes())];
+        for (room, gives_back, refused) in [(2, false, true), (1, false, true), (1, true, false)] {
+            let mut parent = with_scripts(&files);
+            let (k, t, m) = &mut parent;
+            let page = syscall(k, t, m, 9, [0, 4096, 3, 0x22, u64::MAX, 0]);
+            let (result, during, after) = exec_with(
+                &mut parent,
+                (b"/two", b"/one"),
+                (3699, room, false),
+                |k, t, m| {
+                    if gives_back {
+                        assert_eq!(syscall(k, t, m, 11, [page, 4096, 0, 0, 0, 0]), 0);
+                    } else if room == 2 {
+                        let taken = syscall(k, t, m, 9, [0, 4096, 3, 0x22, u64::MAX, 0]);
+                        assert_eq!(taken & 4095, 0);
+                    }
+                },
+            );
+            assert_eq!((during, after), (1, 0), "{room} {gives_back}");
+            assert_eq!(result == e2big, refused, "{room} {gives_back} {result:#x}");
+        }
+    }
     /// Writes `text` to `/proc/sys/<name>`.
     fn sysctl(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, name: &str, text: &[u8]) -> u64 {
         let fd = open(k, t, m, format!("/proc/sys/{name}").as_bytes(), 1);

@@ -877,7 +877,7 @@ pub(crate) struct MemoryInUse {
     pub kernel_stacks: u64,
     /// The memory charged against overcommit (`Committed_AS`:
     /// `vm_committed_as`), as
-    /// [`crate::processes::Processes::committed_pages_of`] counts it.
+    /// [`crate::processes::Processes::charged_memories`] counts it.
     pub committed: u64,
 }
 /// The pages of `vma` charged against overcommit (`VM_ACCOUNT`).
@@ -892,7 +892,7 @@ fn charged_pages(vma: &Vma) -> u64 {
 /// overcommit keeps below its limit
 /// ([`crate::processes::Processes::overcommit`]). Shared memory's charges
 /// are not among them, but kept apart while it lives
-/// ([`crate::processes::Processes::committed_pages_of`]).
+/// ([`crate::processes::Processes::charged_memories`]).
 pub(crate) fn committed_pages(memories: &[MemoryView]) -> u64 {
     let mut committed = 0u64;
     for memory in memories {
@@ -907,7 +907,7 @@ pub(crate) fn committed_pages(memories: &[MemoryView]) -> u64 {
 /// [`MemoryInUse`] of the address spaces `memories`, each once, `tasks`
 /// tasks that have not ended (a zombie's kernel stack is freed) and
 /// `committed` pages charged against overcommit
-/// ([`crate::processes::Processes::committed_pages_of`]). A page several spaces map counts once, as each space's share
+/// ([`crate::processes::Processes::charged_memories`]). A page several spaces map counts once, as each space's share
 /// of it (`Pss`) adds up to the whole page, but a locked page counts in
 /// each space that locks it; a task's kernel stack is x86-64's
 /// `THREAD_SIZE`, 16 KiB.

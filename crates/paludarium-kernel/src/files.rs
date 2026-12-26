@@ -19908,8 +19908,7 @@ fn system_file(
             crate::proc::render_loadavg(c.processes.running_tasks(c.tid), tasks, last_pid)
         }
         crate::proc::SystemEntry::Meminfo => {
-            let (memories, threads) = c.processes.memories();
-            let committed = c.processes.committed_pages_of(&memories);
+            let (memories, threads, committed) = c.processes.charged_memories();
             let used = crate::proc::memory_in_use(&memories, threads, committed);
             let ram = crate::syscalls::SYSINFO_RAM;
             let limit = c.processes.sysctls.commit_limit(ram / 4096);

@@ -1740,7 +1740,7 @@ impl Kernel {
             room,
             held: 0,
             pages: 0,
-            weighed: None,
+            charge: None,
         };
         let mut opens = processes::ExecOpens::default();
         let followed = self.as_first(|c| {

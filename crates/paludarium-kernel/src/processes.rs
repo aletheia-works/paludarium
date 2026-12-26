@@ -526,6 +526,11 @@ pub struct Processes {
     /// tmpfs and memfds hold ([`crate::shmem_account`]), which
     /// `Committed_AS` counts.
     pub(crate) shmem_charges: paludarium_mmu::ShmemCharges,
+    /// The pages that execs under way hold for their strings
+    /// ([`ExecCharge`]). Held over a count of the charged pages, and as an
+    /// exec's new address space takes its pages over, so that each page
+    /// counts once.
+    exec_pages: Mutex<u64>,
     /// The machine's clock of wake-ups, which its calls stamp by.
     pub(crate) wake_clock: Option<Arc<paludarium_host::WakeClock>>,
     /// The machine's keys and keyrings.
@@ -589,6 +594,7 @@ impl Processes {
             mqueue_charges: Arc::default(),
             secret_pages: Arc::default(),
             shmem_charges: paludarium_mmu::ShmemCharges::default(),
+            exec_pages: Mutex::new(0),
             wake_clock: None,
             keys: crate::keys::Keys::default(),
             mqueue_mount: group.namespaces(1).ipc.mq.clone(),
@@ -849,19 +855,29 @@ impl Processes {
                 })
             })
     }
-    /// The pages charged against overcommit (`Committed_AS`) now
-    /// ([`Self::committed_pages_of`] of every address space).
+    /// The pages charged against overcommit (`Committed_AS`) now, which a
+    /// strict overcommit ([`Self::overcommit`]) counts.
     pub(crate) fn committed_pages(&self) -> u64 {
-        self.committed_pages_of(&self.memories().0)
+        self.charged_memories().2
     }
-    /// The pages charged against overcommit (`Committed_AS`) with the
-    /// address spaces `memories`, each once ([`Self::memories`]): those of
-    /// their private writable memory ([`crate::proc::committed_pages`])
-    /// and those of shared memory and of tmpfs and memfd files
-    /// ([`Self::shmem_charges`]). Both `/proc/meminfo` and a strict
-    /// overcommit ([`Self::overcommit`]) count with it.
-    pub(crate) fn committed_pages_of(&self, memories: &[paludarium_mmu::MemoryView]) -> u64 {
+    /// [`Self::memories`], and the pages charged against overcommit
+    /// (`Committed_AS`) with them: those of their private writable memory
+    /// ([`crate::proc::committed_pages`]), those of shared memory and of
+    /// tmpfs and memfd files ([`Self::shmem_charges`]), and those execs hold
+    /// for their strings ([`ExecCharge`]).
+    pub(crate) fn charged_memories(&self) -> (Vec<paludarium_mmu::MemoryView>, usize, u64) {
+        let execs = self.exec_pages();
+        let (memories, threads) = self.memories();
+        let committed = self.committed_but_execs(&memories).saturating_add(*execs);
+        (memories, threads, committed)
+    }
+    fn committed_but_execs(&self, memories: &[paludarium_mmu::MemoryView]) -> u64 {
         crate::proc::committed_pages(memories).saturating_add(self.shmem_charges.pages())
+    }
+    fn exec_pages(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.exec_pages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
     /// The tasks made, for `/proc/stat`'s `processes`.
     pub(crate) fn forks(&self) -> u32 {
@@ -6911,7 +6927,7 @@ impl Kernel {
         };
         // `alloc_bprm`, before anything of the arguments is read.
         let mut strings = self.strings(thread);
-        if !strings.another_page() {
+        if !strings.take_pages(1) {
             return Err(Errno::ENOMEM);
         }
         // `do_execveat_common`: the pointers are counted, which with the
@@ -7031,7 +7047,7 @@ impl Kernel {
                             (named, path, loaded),
                             program,
                             unread,
-                            (argv, envp),
+                            (argv, envp, strings),
                             image,
                             exe,
                             (gathering, &*opens),
@@ -7084,7 +7100,7 @@ impl Kernel {
             (named, path, loaded),
             program,
             unread,
-            (argv, envp),
+            (argv, envp, strings),
             image,
             exe,
             (gathering, &*opens),
@@ -7105,10 +7121,10 @@ impl Kernel {
             room: 0,
             held: 0,
             pages: 0,
-            weighed: Some(Weighed {
+            charge: Some(ExecCharge {
                 processes: Arc::clone(&self.processes),
                 admin: thread.state.credentials.capable(CAP_SYS_ADMIN),
-                committed: std::cell::OnceCell::new(),
+                pages: 0,
             }),
         }
     }
@@ -7125,7 +7141,7 @@ impl Kernel {
         (raw, path, loaded): (Vec<u8>, Vec<u8>, Vec<u8>),
         program: Option<paludarium_host::FileStat>,
         mut unread: Vec<(u32, u32)>,
-        (argv, envp): (Vec<Vec<u8>>, Vec<Vec<u8>>),
+        (argv, envp, taken): (Vec<Vec<u8>>, Vec<Vec<u8>>, Strings),
         held: Option<HeldProgram>,
         program_file: Option<crate::page_cache::WriteAccess>,
         (gathering, opens): (&mut Option<crate::fanotify::Gathering>, &ExecOpens),
@@ -7411,12 +7427,13 @@ impl Kernel {
                 .max(1);
             let new = memory.view();
             let old = mem.view();
-            // What is charged once the old space is let go, the strings'
-            // pages with it: asked only by a strict overcommit.
+            // What is charged once the old space is let go, the pages this
+            // exec holds for its strings with it: asked only by a strict
+            // overcommit.
             let base = std::cell::OnceCell::new();
             let base = || {
                 *base.get_or_init(|| {
-                    let all = self.processes.committed_pages().saturating_add(strings);
+                    let all = self.processes.committed_pages();
                     if self
                         .processes
                         .memory_shared(self.process.pid, old.identity())
@@ -7626,7 +7643,12 @@ impl Kernel {
         // The process runs in the new space from here on, before its parent
         // goes on: what ends the parent for the old one
         // ([`Processes::kill_sharers`]) leaves it alone.
-        self.publish(thread.tid, &thread.state, &memory);
+        // It has the strings' pages now.
+        let mut publish = || self.publish(thread.tid, &thread.state, &memory);
+        match taken.charge {
+            Some(charge) => charge.hand_over(publish),
+            None => publish(),
+        }
         self.exec_memory = Some(memory);
         self.release_vfork();
         Ok((closed, image.fails || copy_failed || overcommitted))
@@ -8700,15 +8722,62 @@ pub(crate) struct Strings {
     pub(crate) held: u64,
     /// The most pages they have taken, which the stack keeps.
     pub(crate) pages: u64,
-    /// What weighs the pages, unless nothing does.
-    pub(crate) weighed: Option<Weighed>,
+    /// What weighs the pages and holds them, unless nothing does.
+    pub(crate) charge: Option<ExecCharge>,
 }
-/// What the pages of an exec's strings are weighed with: the machine's
-/// `committed` pages, counted at most once.
-pub(crate) struct Weighed {
+/// The pages an exec under way has charged against overcommit for its
+/// strings, which count for every other task as well
+/// ([`Processes::charged_memories`]) while the exec waits. They go back as
+/// this drops, however the exec fails, unless its new address space takes
+/// them over ([`Self::hand_over`]).
+pub(crate) struct ExecCharge {
     processes: Arc<Processes>,
     admin: bool,
-    committed: std::cell::OnceCell<u64>,
+    pages: u64,
+}
+impl ExecCharge {
+    /// Whether overcommit lets the stack have `pages` more, one at a time,
+    /// the old image still counted: weighed against what is charged now, and
+    /// held at once.
+    fn take(&mut self, pages: u64) -> bool {
+        let mut execs = self.processes.exec_pages();
+        let others = std::cell::OnceCell::new();
+        for _ in 0..pages {
+            let held = *execs;
+            let committed = || {
+                others
+                    .get_or_init(|| {
+                        self.processes
+                            .committed_but_execs(&self.processes.memories().0)
+                    })
+                    .saturating_add(held)
+            };
+            if !self
+                .processes
+                .overcommit_counted(self.pages, self.admin, committed)
+                .take(1)
+            {
+                return false;
+            }
+            self.pages += 1;
+            *execs += 1;
+        }
+        true
+    }
+    /// Lets the pages go as `publish` shows the address space that has them,
+    /// with no count of the charged pages between the two.
+    fn hand_over(mut self, publish: impl FnOnce()) {
+        let mut execs = self.processes.exec_pages();
+        publish();
+        *execs -= std::mem::take(&mut self.pages);
+    }
+}
+impl Drop for ExecCharge {
+    fn drop(&mut self) {
+        if self.pages > 0 {
+            *self.processes.exec_pages() -= self.pages;
+        }
+    }
 }
 impl Strings {
     /// Takes the room and the pages of `string` and its null (`E2BIG`).
@@ -8718,12 +8787,11 @@ impl Strings {
         self.room = self.room.checked_sub(size).ok_or(E2BIG)?;
         self.held += size as u64;
         let pages = paludarium_loader::string_pages(self.held).map_err(|_| E2BIG)?;
-        while self.pages < pages {
-            if !self.another_page() {
-                return Err(E2BIG);
-            }
+        if self.take_pages(pages.saturating_sub(self.pages)) {
+            Ok(())
+        } else {
+            Err(E2BIG)
         }
-        Ok(())
     }
     /// Gives back the room of `string`, but none of its pages.
     fn give_back(&mut self, string: &[u8]) {
@@ -8731,21 +8799,10 @@ impl Strings {
         self.room += size;
         self.held = self.held.saturating_sub(size as u64);
     }
-    /// Whether overcommit lets the stack have one more page, the old image
-    /// still counted and the pages weighed with what the new one has.
-    fn another_page(&mut self) -> bool {
-        let taken = self.pages;
-        self.pages += 1;
-        self.weighed.as_ref().is_none_or(|with| {
-            let committed = || {
-                with.committed
-                    .get_or_init(|| with.processes.committed_pages())
-                    .saturating_add(taken)
-            };
-            with.processes
-                .overcommit_counted(taken, with.admin, committed)
-                .take(1)
-        })
+    /// Whether the stack may have `pages` more ([`ExecCharge::take`]).
+    fn take_pages(&mut self, pages: u64) -> bool {
+        self.pages += pages;
+        pages == 0 || self.charge.as_mut().is_none_or(|charge| charge.take(pages))
     }
 }
 /// The arguments of a script's interpreter, as Linux's `load_script` splices

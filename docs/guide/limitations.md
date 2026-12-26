@@ -407,7 +407,11 @@ still follow 7.0 and are moving to master
   it, after its strings, and those past the point of no return VMA by VMA
   in address order, where Linux weighs them as it maps each, in its own
   order: an exec at the very edge of the limit may be refused at another
-  of them, which ends it by `SIGSEGV` all the same. A mapping that grows
+  of them, which ends it by `SIGSEGV` all the same. What it weighs there,
+  and what another call's new mapping weighs, is held only once the memory is
+  mapped, not from the moment it is weighed as in Linux: two tasks that ask at
+  the same instant may both be let through, past the limit. The pages of an
+  `execve`'s strings are held as they are weighed. A mapping that grows
   down has its new pages weighed only when it is charged (`VM_ACCOUNT`),
   as master does since a fix marked for the stable kernels (b1ee87802111),
   where v7.0 weighs those of one that is not (`MAP_NORESERVE`) too, adds
@@ -509,7 +513,8 @@ still follow 7.0 and are moving to master
   locks a shared page), 16 KiB of kernel stack for each task that has not ended (not a zombie), and the
   memory charged against overcommit (`Committed_AS`: private writable
   memory, shared anonymous and System V shared memory while they live,
-  and the pages tmpfs and memfd files hold); the page lists
+  the pages tmpfs and memfd files hold, and those of the strings of an
+  `execve` under way); the page lists
   (`Active`, `Inactive` and the rest), slab, page tables and dirty or
   writeback pages are 0.
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the

@@ -416,8 +416,7 @@ impl Walk<'_, '_> {
         if self.path == self.root() || self.path == b"/" || alone {
             return;
         }
-        let at = self.path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        self.path.truncate(at.max(1));
+        paludarium_vfs::climb_path(&mut self.path);
         self.made = made_at(&self.fs, &self.root(), &self.path);
     }
     /// Goes to `path` in the mount namespace numbered `namespace`.
@@ -462,7 +461,7 @@ impl Walk<'_, '_> {
         match super::own_entry(c, file) {
             Some(entry @ (OwnEntry::Cwd | OwnEntry::Root)) => {
                 self.jumped = true;
-                let path = super::own_link(c, entry).ok_or(Errno::ENOENT)?;
+                let path = super::own_link_followed(c, entry).ok_or(Errno::ENOENT)?;
                 return Ok(Link::File(path, self.own));
             }
             Some(OwnEntry::Exe) => {
@@ -492,7 +491,7 @@ impl Walk<'_, '_> {
                 if at.entry == TaskEntry::Exe {
                     return Ok(self.program(&tasks::program(&task).ok_or(Errno::ENOENT)?));
                 }
-                let path = tasks::link(&task, at.entry).ok_or(Errno::ENOENT)??;
+                let path = tasks::link_followed(c, &task, at.entry).ok_or(Errno::ENOENT)??;
                 let mounts = tasks::namespace(&task, crate::namespaces::Entry::Mnt);
                 let mounts = mounts.ok_or(Errno::ENOENT)?;
                 let table = crate::namespaces::mount_table(&mounts, c.files);

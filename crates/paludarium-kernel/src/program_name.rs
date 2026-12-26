@@ -59,6 +59,7 @@ impl ProgramName {
         let now = self.reached().0;
         // On a mount that was detached since, the path it was opened at, as
         // for any other descriptor: a path in a tree is of one opened there.
+        let now = paludarium_vfs::uncovered(now);
         let detached = now.starts_with(b"/\0") && !opened.starts_with(b"/\0");
         held.path = if detached { opened.clone() } else { now };
         held.mount_namespace = self.namespace;
@@ -80,7 +81,7 @@ impl ProgramName {
             crate::inotify::unnoticed(|| crate::page_cache::nonotify(0, || fs.open(&path, 0, 0)))
                 .ok();
         Self {
-            path,
+            path: paludarium_vfs::uncovered(path),
             place,
             file,
             namespace: Some(files.mount_table().namespace_id()),
@@ -96,7 +97,7 @@ impl ProgramName {
         namespace: u64,
     ) -> Self {
         Self {
-            path: crate::page_cache::Place::at(&place).0,
+            path: paludarium_vfs::uncovered(crate::page_cache::Place::at(&place).0),
             place: Some(place),
             file: Some(file),
             namespace: Some(namespace),

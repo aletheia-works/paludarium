@@ -613,7 +613,7 @@ fn walk(
             match &part[..] {
                 b"." => continue,
                 b".." if here != b"/proc" && parts != root => {
-                    parts.pop();
+                    paludarium_vfs::climb(&mut parts);
                     continue;
                 }
                 b".." if parts == root => continue,
@@ -643,7 +643,7 @@ fn walk(
             b"." => continue,
             b".." => {
                 if parts != root {
-                    parts.pop();
+                    paludarium_vfs::climb(&mut parts);
                 }
                 continue;
             }

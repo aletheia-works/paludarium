@@ -423,7 +423,7 @@ impl NamespacedFs {
     ) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let to = self.walk_to_mount(&entries, target, true)?;
+        let to = self.walk_to_place(&entries, target, true)?;
         let parent = self.entry(&entries, &to).id();
         let directory = source.stat.mode & S_IFMT == S_IFDIR;
         let of = Copied {
@@ -672,7 +672,7 @@ impl NamespacedFs {
     ) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let loc = self.walk_to_mount(&entries, path, true)?;
+        let loc = self.walk_to_place(&entries, path, true)?;
         let shared = state.device.is_some();
         let parent = self.entry(&entries, &loc);
         if shared && parent.point == loc.path && Arc::ptr_eq(&parent.token.state, &state) {
@@ -934,6 +934,75 @@ impl NamespacedFs {
                     on_it && e.id() != below.id() && e.point == place
                 })
             })
+    }
+    /// `place`, a path on the mount whose unique ID is `unique`, by the name
+    /// that leads there below what covers it ([`crate::covered_name`]): `None`
+    /// where nothing does, so that the path itself leads there, and where the
+    /// namespace has no such mount above it. A mount that is itself below that
+    /// one may be taken for one that covers it.
+    #[must_use]
+    pub fn below_cover(&self, unique: u64, place: &[u8]) -> Option<Vec<u8>> {
+        self.below_cover_by(MountNumber::Unique(unique), place)
+    }
+    /// [`Self::below_cover`] of a place on the mount numbered `id`.
+    #[must_use]
+    pub fn below_cover_on(&self, id: u64, place: &[u8]) -> Option<Vec<u8>> {
+        self.below_cover_by(MountNumber::Id(id), place)
+    }
+    /// Every relative path asks this of the same few places, so the last ones
+    /// that nothing covers are kept until a mount changes.
+    fn below_cover_by(&self, number: MountNumber, place: &[u8]) -> Option<Vec<u8>> {
+        if place.starts_with(b"/\0") {
+            return None;
+        }
+        // Read before the mounts are, so that a later change is not missed.
+        let at = self.table.versions.load(Ordering::SeqCst);
+        let kept = &self.table.clear[place.len() % self.table.clear.len()];
+        {
+            let kept = lock(kept);
+            if kept.at == at && kept.on == Some(number) && kept.place == place {
+                return None;
+            }
+        }
+        let below = self.found_below_cover(number, place);
+        if below.is_none() {
+            let mut kept = lock(kept);
+            (kept.at, kept.on) = (at, Some(number));
+            kept.place.clear();
+            kept.place.extend_from_slice(place);
+        }
+        below
+    }
+    fn found_below_cover(&self, number: MountNumber, place: &[u8]) -> Option<Vec<u8>> {
+        let is = |e: &Entry| match number {
+            MountNumber::Id(id) => e.id() == id,
+            MountNumber::Unique(unique) => e.token.unique == unique,
+        };
+        let entries = self.table.snapshot();
+        // One pass over all of them, which may be many: the mounts on the way
+        // to the place are among those at or above it. A name's length tells of
+        // most that they are not, without a look at the name.
+        let ends = |at: usize| at <= 1 || place.get(at).is_none_or(|next| *next == b'/');
+        let above: Vec<&Entry> = (entries.iter())
+            .filter(|e| ends(e.point.len()) && within(place, &e.point))
+            .collect();
+        let on = *above.iter().find(|e| !e.hidden && is(e))?;
+        // The mounts the walk to it goes through.
+        let mut way = vec![on.id()];
+        let mut at = on;
+        while let Some(under) = above
+            .iter()
+            .find(|e| e.id() == at.parent && !way.contains(&e.id()))
+        {
+            way.push(under.id());
+            at = under;
+        }
+        // Those from start-up are all on the first one, by their parents.
+        let around = |e: &Entry| {
+            e.start_up && on.start_up && e.point != on.point && within(&on.point, &e.point)
+        };
+        let covers = |e: &&Entry| !e.hidden && !way.contains(&e.id()) && !around(e);
+        (above.iter().any(covers)).then(|| crate::covered_name(on.id(), place))
     }
     /// Whether `e` is on `around`, both where they were from start-up: the
     /// table gives each of those the first one for its parent.

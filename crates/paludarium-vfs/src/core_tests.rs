@@ -66,3 +66,33 @@ mod tests {
         assert_eq!(&*fs.read_file(b"/p").unwrap(), b"1");
     }
 }
+/// The one component that names a place under what covers it.
+#[test]
+fn a_covered_place_has_a_name_of_its_own() {
+    use crate::{covered_name, is_covered, normalize_path, uncovered};
+    let name = |rest: &[u8]| [&covered_name(7, b"/m/sub")[..], rest].concat();
+    assert!(is_covered(&name(b"")) && is_covered(&name(b"/a")) && !is_covered(b"/\x007/a"));
+    assert!(is_covered(&covered_name(7, b"/")));
+    let normal = |rest: &[u8]| normalize_path(&name(rest)).unwrap();
+    assert_eq!(normal(b"/./a//b/."), name(b"/a/b"));
+    assert_eq!(normal(b"/a/b/../c"), name(b"/a/c"));
+    // Back at the directory, or above it, a walk is on what covers it.
+    assert_eq!(normal(b"/a/.."), b"/m/sub");
+    assert_eq!(normal(b"/a/../b"), b"/m/sub/b");
+    assert_eq!(normal(b"/.."), b"/m");
+    assert_eq!(normal(b"/../../.."), b"/");
+    assert_eq!(uncovered(name(b"")), b"/m/sub");
+    assert_eq!(uncovered(name(b"/a/")), b"/m/sub/a/");
+    // It is as long as the place, not as it is written.
+    for (length, fits) in [(4090, true), (4091, false)] {
+        let path = name(&[&b"/"[..], &b"a/".repeat(length)[..length - 1]].concat()[..length - 1]);
+        assert_eq!(uncovered(path.clone()).len(), 6 + length - 1);
+        assert_eq!(normalize_path(&path).is_ok(), fits, "{length}");
+    }
+    assert_eq!(uncovered(covered_name(7, b"/")), b"/");
+    assert_eq!(
+        uncovered([&covered_name(7, b"/")[..], b"/a"].concat()),
+        b"/a"
+    );
+    assert_eq!(uncovered(b"/m/\xff".to_vec()), b"/m/\xff");
+}

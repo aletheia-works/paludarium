@@ -346,7 +346,7 @@ fn statmount(
                 return Err(Errno::EINVAL);
             }
             let at = d.file.guest_path_hint().unwrap_or(d.path);
-            if at.windows(2).any(|w| w == b"/\0") {
+            if !paludarium_vfs::is_covered(&at) && at.windows(2).any(|w| w == b"/\0") {
                 return Err(Errno::ENOENT);
             }
             let id = space.fs.mount_id(&at);

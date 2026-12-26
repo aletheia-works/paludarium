@@ -650,7 +650,10 @@ impl Notifier {
             .metadata_on(&path, false)
             .ok()
             .map(|(stat, device)| Found::of(device, &stat, kind(&path)));
-        let (parent, parent_kind, name) = match split(&path) {
+        // The name of a directory that is covered is in the one above it.
+        let covered = paludarium_vfs::is_covered(&path) && !path[1..].contains(&b'/');
+        let place = covered.then(|| paludarium_vfs::uncovered(path.clone()));
+        let (parent, parent_kind, name) = match split(place.as_deref().unwrap_or(&path)) {
             Some((directory, name)) => (
                 fs.metadata_on(directory, true)
                     .ok()

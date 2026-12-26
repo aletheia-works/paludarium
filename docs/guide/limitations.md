@@ -2121,7 +2121,10 @@ still follow 7.0 and are moving to master
     Linux looks up from the `/proc` it was opened on.
   - A file handle (`name_to_handle_at`, an inotify watch's in
     `/proc/self/fdinfo`) has the generation 0 (1 for a memfd), where tmpfs
-    picks a random one for each inode. A file of a host's directory is taken as one of a
+    picks a random one for each inode, so a handle from one tmpfs opens the file
+    with the same number on another, where Linux gives `ESTALE`. A handle of a file outside
+    the directory a bind mount shows is `ESTALE` on that mount, where Linux opens
+    the file. A file of a host's directory is taken as one of a
     file system without NFS export (`EOPNOTSUPP`, or the `FILEID_INO64_GEN`
     identifier with `AT_HANDLE_FID`), where Linux gives the handle of that
     file system (ext4's, say). `open_by_handle_at` decodes only pidfs's
@@ -2345,11 +2348,10 @@ still follow 7.0 and are moving to master
   implemented. From a working directory outside of the process's root, a path
   that goes on after a link of `/proc` to a file outside of it too (`fd/3/.`)
   is `ENOENT`, where Linux finds the file, and `UMOUNT_NOFOLLOW` with a slash
-  after the link (`fd/3/`) still takes the link itself. After a `cwd` link to
-  a directory that a mount covers, names are those of the covering mount,
-  where Linux's are the directory's; so a program that a mount covers is not
-  bound by its `exe` link, nor is what `open_tree` copied by it attached (both
-  `ENOENT`), nor is it linked by it (`EXDEV`), where Linux does all three.
+  after the link (`fd/3/`) still takes the link itself. A program that a mount
+  covers is not bound by its `exe` link, nor is what `open_tree` copied by it
+  attached (both `ENOENT`), nor is it linked by it (`EXDEV`), where Linux does
+  all three.
   Where the mount is on the program itself, both take the file that covers it.
   `open_tree` of an `exe` link itself (`AT_SYMLINK_NOFOLLOW` with
   `OPEN_TREE_CLONE`) is `EOPNOTSUPP` in the kernel's own `/proc`, where Linux
@@ -2474,11 +2476,6 @@ still follow 7.0 and are moving to master
   what that `--mount` covers shows the file too, where Linux shows the covered
   directory without it: the file has another device there, and one moved onto
   it there shows in the `--mount` as well. This is being implemented.
-  A name opened from a directory that something has since been mounted on
-  (`openat` with its descriptor, a relative path in it as the working
-  directory) is looked up in what covers it, where Linux opens the file of the
-  covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
-  name leads to a mount on what covers the directory. This is being implemented.
   Where one `--mount` lies inside another, its place shows the outer one's own
   directory after `pivot_root` to another root and back, and in the namespace
   `open_tree` makes with `OPEN_TREE_NAMESPACE | AT_RECURSIVE`, where Linux shows
@@ -2511,12 +2508,7 @@ still follow 7.0 and are moving to master
   A detached
   mount's open files keep working, and so does a working directory or a
   root on it, but a descriptor of a directory in it is used by its path,
-  which no longer leads there (`fchdir` to it, a lookup from it). For the
-  same reason a lookup from a working directory entered before a mount was put
-  on top of it, or from one in a mount moved beneath another
-  (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
-  finds those of the mount it entered; once `MNT_DETACH` takes the mount on
-  top away, it is on the mount it entered again, as on Linux.
+  which no longer leads there (`fchdir` to it, a lookup from it).
   `umount2`, `mount` and the calls beside them take a link in
   `/proc/<pid>/fd` by that path too: once the mount the file was opened on is
   moved or detached and another is in its place, they act on that one, where
@@ -2531,8 +2523,10 @@ still follow 7.0 and are moving to master
   removed, `stat` of the mount's place still tells of it as it was then (as it was when
   bound, if a program outside the emulator removed it from a host directory) and `umount2`
   takes the mount away. That status stays as it was the first time the name was gone, also if
-  the source gets the name back from another hard link and loses it again, and on a host that
-  does not number its files it is that from when it was bound; Linux shows the file as it is.
+  the source gets the name back from another hard link and loses it again, so its link count
+  does not fall as other links are removed later. On a host that
+  does not number its files it is that from when it was first bound, also for a mount made
+  from that bind mount after a change. Linux shows the file as it is.
   If a program outside put another file in the source's place and the host gave that the same
   number, and nothing looked at the mount in between, the mount shows that one's status once
   the guest removes it. And mountinfo marks its root `//deleted`, as Linux does (for one that a program outside removed, once
@@ -3334,6 +3328,16 @@ still follow 7.0 and are moving to master
   moment find the file that the mount covers, where Linux leads to the mount or
   to nothing. Once the rename has returned, each lookup finds the mount.
   Fixing this is planned.
+- **A folder that is covered**: a name looked up from a working directory or a
+  directory's descriptor is found there although something was mounted on the
+  directory since, as on Linux. Two cases still go by the path, and so find
+  what covers it. One is a process's root: after `chroot(".")` in a covered
+  directory `/name` is a name in the covering mount, where Linux finds the
+  directory's own. The other is a step back to a directory that is covered only
+  by a mount on one above it: `chdir("..")`, and a `..` in `openat2` with
+  `RESOLVE_BENEATH` or `RESOLVE_IN_ROOT`, lead to the covering mount's directory
+  of that path, where Linux stays in the covered one. This is being
+  implemented.
 - **A host directory that cannot be listed, on macOS**: in a directory of a
   mounted host directory that the user may search but not read (such as mode
   `0300`), each call on a name in it gives `EACCES` on a macOS host

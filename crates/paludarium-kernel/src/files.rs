@@ -745,7 +745,7 @@ impl FilesView {
     }
     /// The unique IDs of the mounts the root and the working directory are
     /// on ([`OnMounts`]).
-    fn on_mounts(&self) -> (Option<u64>, Option<u64>) {
+    pub(crate) fn on_mounts(&self) -> (Option<u64>, Option<u64>) {
         self.on.upgrade().map_or((None, None), |on| {
             let on = on.lock().unwrap_or_else(PoisonError::into_inner);
             (on.root, on.cwd)
@@ -1137,8 +1137,22 @@ impl Files {
                 let space = space.lock().unwrap_or_else(PoisonError::into_inner);
                 (Arc::clone(&space.machine), Arc::clone(&space.namespaced))
             };
-            let mut moves = Vec::new();
+            let (_, on) = view.on_mounts();
+            let (mut moves, mut below_cover) = (Vec::new(), Vec::new());
             for (from, to, at, places) in &names {
+                if paludarium_vfs::is_covered(from) {
+                    // No path leads there: a working directory is told by the
+                    // mount it is on.
+                    if let Some((place, to)) = places {
+                        let showings = namespaced.showings(place, to).into_iter();
+                        below_cover.extend(
+                            showings
+                                .filter(|s| s.mounts.takes(on) && below(&cwd, &s.path).is_some())
+                                .map(|s| (s.path, s.shown)),
+                        );
+                    }
+                    continue;
+                }
                 if Arc::ptr_eq(namespaced.table(), ours.table()) {
                     moves.push((from.to_vec(), paludarium_vfs::Shown::At(to.to_vec())));
                 }
@@ -1165,8 +1179,8 @@ impl Files {
                 .chain(roots.map(|root| &root[..]))
                 .collect();
             moves.retain(|(from, _)| paths.iter().any(|p| below(p, from).is_some()));
-            if !moves.is_empty() {
-                views.push((view, moves));
+            if !(moves.is_empty() && below_cover.is_empty()) {
+                views.push((view, moves, below_cover));
             }
         }
         Renaming { views }
@@ -1437,8 +1451,9 @@ impl Files {
     }
     /// Makes the directory at the resolved `path` the root, for every task
     /// that shares it (`set_fs_root`); `EINVAL` where the filesystem cannot
-    /// keep to one.
+    /// keep to one. One that is covered is by its path what covers it.
     pub(crate) fn set_root(&self, path: Vec<u8>) -> Result<(), Errno> {
+        let path = paludarium_vfs::uncovered(path);
         let machine = self.machine_fs();
         let pin = machine.mount_pin(&path);
         self.on.lock().unwrap_or_else(PoisonError::into_inner).root = machine.mount_unique(&path);
@@ -1526,7 +1541,7 @@ impl Files {
         } else {
             None
         };
-        *cwd = path;
+        *cwd = paludarium_vfs::uncovered(path);
         self.failfs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1599,7 +1614,32 @@ impl Files {
     /// reaches it: a directory the kernel generates by its own path, through
     /// the mount that shows it ([`Self::through_generated`]).
     fn cwd_reached(&self) -> Result<Vec<u8>, Errno> {
-        Ok(self.reached_at(self.cwd_path()?))
+        Ok(self.reached_at(self.cwd_below()?))
+    }
+    /// [`Self::cwd_path`] for a walk or a call that goes there: below what
+    /// covers it, if something was mounted on it since.
+    fn cwd_below(&self) -> Result<Vec<u8>, Errno> {
+        let (cwd, on) = self.cwd_seen()?;
+        Ok(self.below_cover(cwd, on))
+    }
+    /// [`Self::cwd_place`] for a call that may keep the paths from changing
+    /// already, as a rename does: `chdir` sets both under the lock of the
+    /// first. A `pivot_root` on another thread may be seen halfway.
+    fn cwd_seen(&self) -> Result<(Vec<u8>, Option<u64>), Errno> {
+        if self.cwd_in_failfs() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
+        let on = self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd;
+        Ok((cwd.clone(), on))
+    }
+    /// `place`, on the mount whose unique ID is `on`, by the name that leads
+    /// there whatever covers it. The caller's root is taken as the path leads,
+    /// like every absolute path.
+    fn below_cover(&self, place: Vec<u8>, on: Option<u64>) -> Vec<u8> {
+        let on = on.filter(|_| place != self.root());
+        let below = on.and_then(|on| self.namespaced().below_cover(on, &place));
+        below.unwrap_or(place)
     }
     /// [`Self::cwd_reached`] of `cwd`, which was the working directory.
     fn reached_at(&self, cwd: Vec<u8>) -> Vec<u8> {
@@ -2305,8 +2345,7 @@ impl Files {
             {
                 if up {
                     if at != root && at != b"/" {
-                        let parent = at.iter().rposition(|&b| b == b'/').unwrap_or(0);
-                        at.truncate(parent.max(1));
+                        paludarium_vfs::climb_path(&mut at);
                     }
                     continue;
                 }
@@ -2458,7 +2497,8 @@ impl Files {
             None
         } else if dir as i32 == -100 {
             // Failfs's root refuses every lookup, `.` and `..` too.
-            Some(WalkFrom::Cwd(self.cwd_path()?, None))
+            let (cwd, on) = self.cwd_seen()?;
+            Some(WalkFrom::Cwd(cwd, on))
         } else {
             Some(WalkFrom::Descriptor(Box::new(self.descriptor(dir)?)))
         };
@@ -2523,7 +2563,7 @@ impl Files {
             return Ok(at);
         }
         let mut base = match from.ok_or(Errno::ENOENT)? {
-            WalkFrom::Cwd(cwd, _) => {
+            WalkFrom::Cwd(cwd, on) => {
                 if self.cwd_task_gone() {
                     let task = self
                         .cwd_task
@@ -2553,7 +2593,9 @@ impl Files {
                         }));
                     }
                 }
-                cwd
+                let below = on.filter(|_| cwd != root && left.cwd.is_none());
+                let below = below.and_then(|on| self.namespaced().below_cover(on, &cwd));
+                below.unwrap_or(cwd)
             }
             WalkFrom::Descriptor(d) => {
                 // A directory of a task that is gone is one still, though its
@@ -2591,8 +2633,13 @@ impl Files {
                         point,
                         root: mount_root,
                     }));
+                    base
+                } else {
+                    // The mount's number is the caller's namespace's own alone.
+                    let on = d.file.mount_held().filter(|_| base != root);
+                    let below = on.and_then(|on| self.namespaced().below_cover_on(on, &base));
+                    below.unwrap_or(base)
                 }
-                base
             }
         };
         if base.last() != Some(&b'/') {
@@ -3170,7 +3217,7 @@ fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Vec<u8>, 
             | crate::proc::OwnEntry::Root
             | crate::proc::OwnEntry::Exe),
         ) => {
-            let target = own_link(c, entry)?;
+            let target = own_link_followed(c, entry)?;
             Some(if entry == crate::proc::OwnEntry::Exe {
                 Err(ENOTDIR)
             } else {
@@ -3193,7 +3240,8 @@ fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Vec<u8>, 
                 | crate::proc::TaskEntry::Root => Some((|| {
                     let task = tasks::find(c, &task_path)?;
                     tasks::check(c, &task, task_path.entry)?;
-                    let target = tasks::link(&task, task_path.entry).ok_or(Errno::ENOENT)??;
+                    let target = tasks::link_followed(c, &task, task_path.entry);
+                    let target = target.ok_or(Errno::ENOENT)??;
                     if task_path.entry == crate::proc::TaskEntry::Exe {
                         return Err(ENOTDIR);
                     }
@@ -3213,6 +3261,9 @@ fn descriptor_directory(c: &Context<'_>, d: &Descriptor) -> Result<Vec<u8>, Errn
         return Err(Errno::ENOTDIR);
     }
     let path = d.file.guest_path_hint().unwrap_or_else(|| d.path.clone());
+    let on = d.file.mount_held().filter(|_| path != c.files.root());
+    let below = on.and_then(|on| c.files.namespaced().below_cover_on(on, &path));
+    let path = below.unwrap_or(path);
     // The path still names the directory, or it was removed.
     let named = generated(&path)
         || c.files
@@ -4322,6 +4373,7 @@ fn leads_to_reader(file: &[u8]) -> bool {
 /// descriptor holds the dentry, whoever has the descriptor later. One of
 /// the links there opened itself stays the link it is.
 fn kept_path(c: &Context<'_>, file: &dyn FileHandle, path: Vec<u8>) -> Vec<u8> {
+    let path = paludarium_vfs::uncovered(path);
     // Only in `/proc`, whose names the walk has followed.
     let path = match path.windows(2).any(|two| two == b"//") {
         true => paludarium_vfs::normalize_path(&path)
@@ -5503,7 +5555,8 @@ fn link_unnamed(
     crate::permissions::want_write_new(c.files, new_dir, new_raw, false)?;
     let parent = |p: &[u8]| p[..p.iter().rposition(|b| *b == b'/').unwrap_or(0)].to_vec();
     let fs = c.files.fs();
-    if fs.mount_id(&parent(&d.path)) != fs.mount_id(&parent(new)) {
+    let on = d.file.mount_held();
+    if on.unwrap_or_else(|| fs.mount_id(&parent(&d.path))) != fs.mount_id(&parent(new)) {
         return Err(EXDEV);
     }
     crate::permissions::create(c.files, &c.process.credentials, new_dir, new_raw, false)?;
@@ -9115,8 +9168,9 @@ fn cwd_stat(c: &Context<'_>, cwd: &[u8], on: Option<u64>) -> Result<(FileStat, u
             return Ok((stat, at.device));
         }
     }
-    let stat = walked_cwd_stat(c, &namespaced, cwd)?;
-    Ok((stat, device(c, cwd)))
+    let cwd = c.files.below_cover(cwd.to_vec(), on);
+    let stat = walked_cwd_stat(c, &namespaced, &cwd)?;
+    Ok((stat, device(c, &cwd)))
 }
 /// [`cwd_stat`]'s status as a walk of `cwd` finds it, for one whose mount
 /// is not known, or shows none of the kernel's files.
@@ -9172,6 +9226,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             if dir as i32 == -100 {
                 let (cwd, on) = c.files.cwd_place()?;
                 let (stat, device) = cwd_stat(c, &cwd, on)?;
+                let cwd = c.files.below_cover(cwd, on);
                 (
                     stat,
                     device,
@@ -9293,7 +9348,7 @@ fn mount_root(c: &Context<'_>, place: &[u8], mode: u32) -> bool {
     else {
         return false;
     };
-    c.files.fs().mount_root(&real) == real
+    c.files.fs().mount_root(&real) == paludarium_vfs::uncovered(real)
 }
 /// `MAX_HANDLE_SZ`: the most bytes a file handle's own part may have.
 const MAX_HANDLE_SZ: u32 = 128;
@@ -9383,7 +9438,7 @@ fn name_to_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let mut held = None;
     let (stat, device, kind, at) = if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
         if dir as i32 == -100 {
-            let cwd = c.files.cwd_path()?;
+            let cwd = c.files.cwd_below()?;
             let (stat, device, kind) = named(c, &cwd, true)?;
             (stat, device, kind, cwd)
         } else {
@@ -9488,7 +9543,7 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         FD_PIDFS_ROOT => HandleMount::Pidfs(None),
         FD_NSFS_ROOT => HandleMount::Nsfs,
         -100 => {
-            let cwd = c.files.cwd_path()?;
+            let cwd = c.files.cwd_below()?;
             HandleMount::Path(path_kind(c, &cwd, true), cwd)
         }
         fd if fd >= 0 => {
@@ -9502,7 +9557,9 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             } else if is_namespace(&d) {
                 HandleMount::Nsfs
             } else {
-                HandleMount::Path(descriptor_kind(c, &d).unwrap_or(0), d.path.clone())
+                let kind = descriptor_kind(c, &d).unwrap_or(0);
+                let anchor = descriptor_directory(c, &d).unwrap_or_else(|_| d.path.clone());
+                HandleMount::Path(kind, anchor)
             }
         }
         _ => return Err(Errno::EBADF),
@@ -9572,10 +9629,15 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             // handle's file must be reached from the mount's directory
             // (`vfs_dentry_acceptable`'s check of the subtree); the
             // decoding's `ENOTDIR` and `EACCES` both become `ESTALE`.
+            let place = paludarium_vfs::uncovered(p.clone());
             let under = |root: &[u8]| {
-                root == b"/" || p == root || p.starts_with(root) && p.get(root.len()) == Some(&b'/')
+                root == b"/"
+                    || place == root
+                    || place.starts_with(root) && place.get(root.len()) == Some(&b'/')
             };
-            if directory && !is_directory || connectable && !under(&anchor) {
+            if directory && !is_directory
+                || connectable && !under(&paludarium_vfs::uncovered(anchor))
+            {
                 return Err(ESTALE);
             }
             // `file_open_root` of the file itself: as the last component of
@@ -14429,7 +14491,9 @@ impl WalkedMount {
     }
     /// Whether another mount is on its `place`.
     fn covered(&self, c: &Context<'_>, place: &[u8]) -> bool {
-        c.files.namespaced().covered_on(self.unique, place)
+        c.files
+            .namespaced()
+            .covered_on(self.unique, &paludarium_vfs::uncovered(place.to_vec()))
     }
 }
 /// The path `openat2` opens for `raw` from `dir` with the `RESOLVE_*` flags
@@ -14591,7 +14655,12 @@ fn resolve_scoped(
                 // Beneath a scoped walk's directory; at the process's root
                 // exactly, which a working directory outside it is not.
                 let at_root = if scoped {
-                    parts.len() <= root.len()
+                    if paludarium_vfs::is_covered(&here) {
+                        parts.len() <= root.len()
+                    } else {
+                        // A step back to it is on what covers it.
+                        parts.len() <= split(&paludarium_vfs::uncovered(join(&root))).len()
+                    }
                 } else {
                     parts == root || parts.is_empty()
                 };
@@ -14605,6 +14674,8 @@ fn resolve_scoped(
                     }
                     if covered(&view, &here) {
                         parts = leave(&mut view, &here, &mut root)?;
+                    } else if scoped && paludarium_vfs::is_covered(&here) {
+                        parts = split(&paludarium_vfs::uncovered(here));
                     }
                     continue;
                 }
@@ -14619,7 +14690,9 @@ fn resolve_scoped(
                     }
                 }
                 let here = join(&parts);
-                let parent = join(&parts[..parts.len() - 1]);
+                let mut above = parts.clone();
+                paludarium_vfs::climb(&mut above);
+                let parent = join(&above);
                 let crossed = || match &on {
                     Some(on) => on.left(c, &here, &parent),
                     None => mount_of(c, &parent) != mount_of(c, &here),
@@ -14627,7 +14700,7 @@ fn resolve_scoped(
                 if resolve & RESOLVE_NO_XDEV != 0 && crossed() {
                     return Err(EXDEV);
                 }
-                parts.pop();
+                parts = above;
                 if covered(&view, &parent) {
                     parts = leave(&mut view, &parent, &mut root)?;
                 }
@@ -14892,11 +14965,11 @@ fn task_directory_entered(c: &Context<'_>, path: &[u8]) -> Result<(), Errno> {
 /// task's.
 fn own_link_target(c: &Context<'_>, path: &[u8]) -> Option<Vec<u8>> {
     if let Some(entry) = own_entry(c, path) {
-        return own_link(c, entry);
+        return own_link_followed(c, entry);
     }
     let task_path = task_path(c, path)?;
     let task = tasks::find(c, &task_path).ok()?;
-    tasks::link(&task, task_path.entry)?.ok()
+    tasks::link_followed(c, &task, task_path.entry)?.ok()
 }
 /// Where the link of a process's `/proc` directory at `path` leads now, as
 /// `readlink` reads it: a descriptor's file, the program, the current
@@ -15473,7 +15546,7 @@ fn open_path(
                 Some(stat) => file.with_stat(stat).with_owner(owner),
                 None => file,
             })
-        } else if let Some(target) = tasks::link(&task, path.entry) {
+        } else if let Some(target) = tasks::link_followed(c, &task, path.entry) {
             // `exe`, `cwd`, `thread-self`, `net` and `mounts` are links,
             // which O_NOFOLLOW does not follow; the last three's are
             // relative to /proc.
@@ -15582,7 +15655,7 @@ fn open_path(
             }
         }
         // `exe` and `cwd` are links, which O_NOFOLLOW does not follow.
-        if let Some(target) = own_link(c, entry) {
+        if let Some(target) = own_link_followed(c, entry) {
             if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
                 return Err(Errno(40)); // ELOOP
             }
@@ -16252,7 +16325,7 @@ pub(crate) fn landlock_name(c: &Context<'_>, p: &[u8], request: u64) -> Result<(
         return Ok(());
     }
     match landlock_target(c, p, false) {
-        Some(target) => crate::landlock::check(c, crate::landlock::parent(&target), request),
+        Some(target) => crate::landlock::check(c, &crate::landlock::parent(&target), request),
         None => Ok(()),
     }
 }
@@ -16462,7 +16535,7 @@ fn resolved_stat(
             b"" | b"." => continue,
             b".." => {
                 if parts != root {
-                    parts.pop();
+                    paludarium_vfs::climb(&mut parts);
                     last = None;
                 }
                 continue;
@@ -16640,7 +16713,7 @@ fn links_within_limit(
         match &part[..] {
             b"" | b"." => continue,
             b".." => {
-                parts.pop();
+                paludarium_vfs::climb(&mut parts);
                 continue;
             }
             _ => {}
@@ -16713,7 +16786,7 @@ fn into_generated_counted(
         match &part[..] {
             b"" | b"." => continue,
             b".." => {
-                parts.pop();
+                paludarium_vfs::climb(&mut parts);
                 continue;
             }
             _ => {}
@@ -17774,17 +17847,22 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
                 name
             }
         }
-        _ => current_path_in(&*h.fs, d, stat.inode).unwrap_or_else(|| {
+        _ if let Some(path) = current_path_in(&*h.fs, d, stat.inode) => {
+            paludarium_vfs::uncovered(path)
+        }
+        _ => {
             // Its name is there still, below a mount that covers it.
+            let named = d.file.dentry_path();
             if stat.links != 0
-                && let Some((path, false)) = d.file.dentry_path()
+                && let Some((path, false)) = named
             {
-                return path;
+                return Ok(path);
             }
-            let mut path = opened_path(d);
+            // The last name it had, whoever renamed it.
+            let mut path = named.map_or_else(|| opened_path(d), |(path, _)| path);
             path.extend_from_slice(b" (deleted)");
             path
-        }),
+        }
     })
 }
 /// Where `p` is after a rename of `old` to `new` moved it, if it is at
@@ -17891,7 +17969,9 @@ fn under(at: &[u8], rest: &[u8]) -> Vec<u8> {
 /// its mount namespace shows them, that move, and what the mount there
 /// shows of where to.
 pub(crate) struct Renaming {
-    views: Vec<(FilesView, Vec<Move>)>,
+    /// What moves the root and the working directory of each, and what moves
+    /// that directory alone, where it is covered.
+    views: Vec<(FilesView, Vec<Move>, Vec<Move>)>,
 }
 /// A path, from the machine's root, that a rename moves, and what a mount
 /// shows of where to.
@@ -17951,7 +18031,7 @@ impl Renaming {
     /// Moves them, once the rename is made: each keeps its holds, as the
     /// files and mounts they are on stay the same.
     pub(crate) fn apply(self) {
-        for (view, moves) in &self.views {
+        for (view, moves, below_cover) in &self.views {
             let (Some(space), Some(root), Some(cwd), Some(left)) = (
                 view.space.upgrade(),
                 view.root.upgrade(),
@@ -17961,11 +18041,22 @@ impl Renaming {
                 continue;
             };
             let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
-            follow(
-                &mut cwd.lock().unwrap_or_else(PoisonError::into_inner),
-                &mut left.cwd,
-                moves,
-            );
+            let was_out = left.cwd.is_some();
+            let mut cwd = cwd.lock().unwrap_or_else(PoisonError::into_inner);
+            if !follow(&mut cwd, &mut left.cwd, below_cover) {
+                follow(&mut cwd, &mut left.cwd, moves);
+            }
+            // Back in the mount it left, which an `fchdir` to it meanwhile may
+            // not have named.
+            if was_out
+                && left.cwd.is_none()
+                && let Some(on) = view.on.upgrade()
+            {
+                let space = space.lock().unwrap_or_else(PoisonError::into_inner);
+                let back = space.machine.mount_unique(&cwd);
+                on.lock().unwrap_or_else(PoisonError::into_inner).cwd = back;
+            }
+            drop(cwd);
             let Some(mut at) = view.root() else {
                 continue;
             };
@@ -18029,7 +18120,8 @@ pub(crate) fn mapped_path(c: &Context<'_>, d: &Descriptor) -> Option<Vec<u8>> {
         return Some(memfd.mapped_name());
     }
     let stat = d.file.stat().ok()?;
-    Some(current_path(c.files, d, stat.inode).unwrap_or_else(|| opened_path(d)))
+    let path = current_path(c.files, d, stat.inode).unwrap_or_else(|| opened_path(d));
+    Some(paludarium_vfs::uncovered(path))
 }
 /// The entries of `/proc/self/fd`: `.`, `..` and a link per descriptor, in
 /// order, as Linux lists them.
@@ -18924,7 +19016,7 @@ fn other_generated_stat(
         return Some((crate::proc::root_stat(), device(c, path), SMALL_BLOCK_SIZE));
     }
     let entry = own_entry(c, path)?;
-    if let Some(target) = own_link(c, entry) {
+    if let Some(target) = own_link_followed(c, entry) {
         if follow {
             if let Ok(Some(d)) = linked_descriptor(c, path) {
                 return Some((
@@ -19065,6 +19157,14 @@ fn own_link(c: &Context<'_>, entry: crate::proc::OwnEntry) -> Option<Vec<u8>> {
         crate::proc::OwnEntry::Root => Some(c.files.root()),
         _ => None,
     }
+}
+/// [`own_link`] for a call that follows it: a working directory that something
+/// was mounted on since is itself where it leads.
+fn own_link_followed(c: &Context<'_>, entry: crate::proc::OwnEntry) -> Option<Vec<u8>> {
+    if entry == crate::proc::OwnEntry::Cwd && !c.files.cwd_in_failfs() {
+        return c.files.cwd_below().ok();
+    }
+    own_link(c, entry)
 }
 /// The entry of a process's directory that this process's own `entry` is,
 /// for those an open makes at each read as another process's

@@ -102,6 +102,8 @@ mod case_mounts_tests;
 #[cfg(test)]
 mod context_tests;
 #[cfg(test)]
+mod covered_start_tests;
+#[cfg(test)]
 mod cpu_clock_tests;
 mod futex;
 mod futex_hash;

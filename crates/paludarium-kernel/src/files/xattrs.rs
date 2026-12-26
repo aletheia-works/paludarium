@@ -108,7 +108,7 @@ impl Target {
             Some(raw) => Self::at_name(c, dir, raw, follow),
             None if !walks || dir as i64 >= 0 => Self::at_descriptor(c, dir),
             None if dir as i64 == i64::from(AT_FDCWD) => {
-                let cwd = c.files.cwd_path()?;
+                let cwd = c.files.cwd_below()?;
                 Self::found(c, cwd, follow, None)
             }
             None => Err(Errno::EBADF),

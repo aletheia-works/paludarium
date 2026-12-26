@@ -38,10 +38,19 @@ fn validate(path: &[u8]) -> Result<(), Errno> {
     if path.is_empty() {
         return Err(Errno::ENOENT);
     }
-    if path.len() >= PATH_MAX {
+    // As long as the place it is of, not as that place is written.
+    let length = match is_covered(path) {
+        true => uncovered(path.to_vec()).len(),
+        false => path.len(),
+    };
+    if length >= PATH_MAX {
         return Err(Errno::ENAMETOOLONG);
     }
     for p in path.split(|b| *b == b'/') {
+        // A [`covered_name`] is a whole path.
+        if p.first() == Some(&0) && covered_place(p).is_some() {
+            continue;
+        }
         if p.len() > NAME_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
@@ -57,6 +66,9 @@ pub fn normalize_path(path: &[u8]) -> Result<Vec<u8>, Errno> {
     validate(path)?;
     if path[0] != b'/' {
         return Err(Errno::ENOENT);
+    }
+    if is_covered(path) {
+        return Ok(normal_below_cover(path));
     }
     let mut parts = Vec::new();
     for p in path.split(|b| *b == b'/') {
@@ -77,6 +89,91 @@ pub fn normalize_path(path: &[u8]) -> Result<Vec<u8>, Errno> {
         out.push(b'/')
     }
     Ok(out)
+}
+/// The name of `place`, a path on the mount numbered `mount`, for a walk that
+/// starts there below what covers it: one component, which no path a program
+/// gives can hold, and which stays whole where a path is taken apart.
+#[must_use]
+pub fn covered_name(mount: u64, place: &[u8]) -> Vec<u8> {
+    let mut out = format!("/\0{mount}").into_bytes();
+    out.extend(place.iter().map(|&b| if b == b'/' { 0 } else { b }));
+    out
+}
+/// The mount and the place that `part`, a component of a path, is the
+/// [`covered_name`] of.
+#[must_use]
+pub fn covered_place(part: &[u8]) -> Option<(u64, Vec<u8>)> {
+    let name = part.strip_prefix(b"\0")?;
+    let end = name.iter().position(|&b| b == 0)?;
+    let mount = std::str::from_utf8(&name[..end]).ok()?.parse().ok()?;
+    let place = name[end..].iter().map(|&b| if b == 0 { b'/' } else { b });
+    Some((mount, place.collect()))
+}
+/// Whether `path` starts with a [`covered_name`].
+#[must_use]
+pub fn is_covered(path: &[u8]) -> bool {
+    path.strip_prefix(b"/\0")
+        .is_some_and(|name| name.iter().find(|&&b| b == 0 || b == b'/') == Some(&0))
+}
+/// Goes from the directory of `parts` to the one above: what covers that is on
+/// top of it then, also for a walk that started below ([`covered_name`]).
+pub fn climb(parts: &mut Vec<Vec<u8>>) {
+    let names = |place: &[u8]| -> Vec<Vec<u8>> {
+        let names = place.split(|&b| b == b'/').filter(|name| !name.is_empty());
+        names.map(<[u8]>::to_vec).collect()
+    };
+    let last = parts.pop();
+    if let Some((_, place)) = last.as_deref().and_then(covered_place) {
+        *parts = names(&place);
+        parts.pop();
+    } else if let [only] = &parts[..]
+        && let Some((_, place)) = covered_place(only)
+    {
+        *parts = names(&place);
+    }
+}
+/// [`climb`] of an absolute path without `.`, `..` and spare slashes.
+pub fn climb_path(path: &mut Vec<u8>) {
+    if is_covered(path) {
+        path.extend_from_slice(b"/..");
+        *path = normal_below_cover(path);
+    } else {
+        let at = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+        path.truncate(at.max(1));
+    }
+}
+/// [`normalize_path`] of one that starts with a [`covered_name`].
+fn normal_below_cover(path: &[u8]) -> Vec<u8> {
+    let mut parts = Vec::new();
+    for part in path.split(|&b| b == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => climb(&mut parts),
+            _ => parts.push(part.to_vec()),
+        }
+    }
+    if parts.is_empty() {
+        return b"/".to_vec();
+    }
+    parts.iter().flat_map(|p| [&b"/"[..], p].concat()).collect()
+}
+/// `path` as programs are told it: a [`covered_name`] it starts with as the
+/// place itself.
+#[must_use]
+pub fn uncovered(path: Vec<u8>) -> Vec<u8> {
+    if !is_covered(&path) {
+        return path;
+    }
+    let end = path[1..].iter().position(|&b| b == b'/');
+    let (name, rest) = path[1..].split_at(end.unwrap_or(path.len() - 1));
+    let Some((_, mut place)) = covered_place(name) else {
+        return path;
+    };
+    if place == b"/" && !rest.is_empty() {
+        place.clear();
+    }
+    place.extend_from_slice(rest);
+    place
 }
 /// Whether `path`, less the slashes it ends in, ends in a name, not in `.`,
 /// `..` or a root.
@@ -105,8 +202,7 @@ pub fn normalize_in(root: &[u8], path: &[u8]) -> Result<Vec<u8>, Errno> {
             b"" | b"." => {}
             b".." if out == root || out == b"/" => {}
             b".." => {
-                let at = out.iter().rposition(|b| *b == b'/').unwrap_or(0);
-                out.truncate(at.max(1));
+                climb_path(&mut out);
             }
             _ => {
                 if out != b"/" {
@@ -310,6 +406,12 @@ pub trait FileSystem: HostFs {
     /// mount a working directory or a root set there is on, as Linux's
     /// `struct path` keeps its mount: none where there are no mounts.
     fn mount_unique(&self, _path: &[u8]) -> Option<u64> {
+        None
+    }
+    /// `place`, on the mount of unique ID `on`, by the name that leads there
+    /// below what covers it now ([`NamespacedFs::below_cover`]): none where
+    /// nothing does.
+    fn name_below_cover(&self, _on: u64, _place: &[u8]) -> Option<Vec<u8>> {
         None
     }
     /// The mount holding `path`, for a file opened there, a last symbolic

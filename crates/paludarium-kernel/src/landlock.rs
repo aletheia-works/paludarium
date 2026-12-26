@@ -146,10 +146,10 @@ impl Domain {
     /// What each layer allows of the file system rights `wanted` to one who
     /// is at all of `places`: what it does not handle, and what its rules on
     /// them add up to. Looks at no more of them than it takes.
-    fn rights<'a>(
+    fn rights(
         &self,
         identity: Identity<'_>,
-        places: impl Iterator<Item = &'a [u8]>,
+        places: impl Iterator<Item = impl AsRef<[u8]>>,
         wanted: u64,
     ) -> Vec<u64> {
         let mut rights: Vec<u64> = self.0.iter().map(|l| wanted & !l.files).collect();
@@ -157,7 +157,7 @@ impl Domain {
             if rights.iter().all(|r| *r == wanted) {
                 break;
             }
-            let Some(object) = identity(place) else {
+            let Some(object) = identity(place.as_ref()) else {
                 continue;
             };
             for (right, layer) in rights.iter_mut().zip(&self.0) {
@@ -277,16 +277,15 @@ pub(crate) fn may_trace(tracer: &Landlock, tracee: &Landlock) -> bool {
 }
 
 /// The parent directory of an absolute, normalised path; `/` is its own.
-pub(crate) fn parent(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|&b| b == b'/') {
-        Some(0) | None => b"/",
-        Some(i) => &path[..i],
-    }
+pub(crate) fn parent(path: &[u8]) -> Vec<u8> {
+    let mut path = path.to_vec();
+    paludarium_vfs::climb_path(&mut path);
+    path
 }
 
 /// `path` and the directories above it, up to `/`.
-fn upwards(path: &[u8]) -> impl Iterator<Item = &[u8]> {
-    std::iter::successors(Some(path), |&at| (at != b"/").then(|| parent(at)))
+fn upwards(path: &[u8]) -> impl Iterator<Item = Vec<u8>> + use<> {
+    std::iter::successors(Some(path.to_vec()), |at| (at != b"/").then(|| parent(at)))
 }
 
 /// How a check names the object at a resolved path.
@@ -582,7 +581,7 @@ pub(crate) fn moved(
     let arriving = arriving | made(old_stat);
     let identity = |p: &[u8]| crate::files::identity(c, p);
     if parent(old) == parent(new) {
-        return check_with(landlock, &identity, parent(new), leaving | arriving);
+        return check_with(landlock, &identity, &parent(new), leaving | arriving);
     }
     let from = End {
         path: old,
@@ -594,7 +593,7 @@ pub(crate) fn moved(
         needs: arriving,
         leaves: new_stat.filter(|_| how == Move::Exchange),
     };
-    let mount = c.files.fs().mount_root(parent(new));
+    let mount = c.files.fs().mount_root(&parent(new));
     between(domain, &identity, &mount, &from, &to)
 }
 
@@ -613,7 +612,7 @@ fn between(
     // mount had a right, so it is apart from what those below it allow.
     let root: &[u8] = b"/";
     let below = |end: &End<'_>| {
-        let places = upwards(parent(end.path)).filter(|&p| p != root || mount == root);
+        let places = upwards(&parent(end.path)).filter(|p| p != root || mount == root);
         domain.rights(identity, places, FS)
     };
     let (at_a, at_b) = (below(a), below(b));

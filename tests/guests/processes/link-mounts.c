@@ -165,9 +165,8 @@ static void since(const char *label, const char *base, const char *from) {
                     long fd = syscall(437, folders[when][which], *name, how, sizeof how);
                     printf(" %d", fd < 0 ? errno : 0);
                     /* A step that comes to the folder is on what covers it. A
-                     * name in the folder opened before is below that, which
-                     * is not so here yet (limitations.md): not compared. */
-                    if (!resolve && strstr(*name, "..")) {
+                     * name in the folder opened before is below that. */
+                    if (!resolve) {
                         struct statx on = {0};
                         uint64_t id;
                         check("statx", statx((int)fd, "", AT_EMPTY_PATH, 0x1000, &on));
@@ -209,15 +208,14 @@ static uint64_t held_id(int fd) {
     return id;
 }
 static void file(const char *path) { check(path, close(open(path, O_CREAT | O_WRONLY, 0644))); }
-/* `held` is the mount the walk starts on, or 0 where the emulator opens another
-   file than Linux (see limitations.md), which is not printed then. */
+/* `held` is the mount the walk starts on. */
 static void go(const char *label, int dir, const char *path, uint64_t resolve, uint64_t held) {
     for (int by = 0; by < 2; by++) {
         uint64_t how[3] = {O_RDONLY, 0, resolve};
         check("walks enter", fchdir(dir));
         long fd = syscall(437, by ? AT_FDCWD : dir, path, how, sizeof how);
         int error = fd < 0 ? errno : 0;
-        const char *on = fd < 0 || !held ? "" : held_id((int)fd) == held ? " held" : " another";
+        const char *on = fd < 0 ? "" : held_id((int)fd) == held ? " held" : " another";
         if (fd >= 0) close((int)fd);
         printf("%s | %s with %d by %s: %d%s\n", label, path, (int)resolve, by ? "cwd" : "fd", error, on);
     }
@@ -284,12 +282,7 @@ static void walks_that_cross_none(const char *dir) {
             } walks[] = {{"name", 1}, {"child", 1}, {"child/f", 1}, {"abs", 0x11}, {"/name", 0x11}, {"abs", 0x10}, {"child/../name", 1}, {"..", 0x11}, {"../name", 0x11}, {"../name", 0x10}};
             for (int when = 0; when < 2; when++) {
                 snprintf(label, sizeof label, "%s covers, child %s, %s", covers[cover], childs[child], when ? "after" : "before");
-                for (int i = 0; i < 10; i++) {
-                    /* A name from the covered folder leads to the cover's file here, and to
-                       a mount there (see limitations.md). */
-                    if (!when && child == 1 && !strncmp(walks[i].path, "child", 5) && !strstr(walks[i].path, "..")) continue;
-                    go(label, at[when], walks[i].path, walks[i].resolve, when ? held[when] : 0);
-                }
+                for (int i = 0; i < 10; i++) go(label, at[when], walks[i].path, walks[i].resolve, held[when]);
                 close(at[when]);
             }
             check("walks back", chdir(dir));

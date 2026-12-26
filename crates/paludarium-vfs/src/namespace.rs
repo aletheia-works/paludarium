@@ -1110,6 +1110,20 @@ pub type ListHook = Arc<dyn Fn() + Send + Sync>;
 /// Mounts by ID, each with a new path (a mount point or a root).
 type MountPaths = Vec<(u64, Vec<u8>)>;
 
+/// A place that nothing covers ([`NamespacedFs::below_cover`]).
+#[derive(Default)]
+struct Clear {
+    /// The mounts it was so with ([`MountTable::versions`]).
+    at: u64,
+    on: Option<MountNumber>,
+    place: Vec<u8>,
+}
+/// How a caller knows a mount of its namespace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MountNumber {
+    Id(u64),
+    Unique(u64),
+}
 /// Which mounts [`NamespacedFs::copies`] takes along.
 #[derive(Clone, Copy, Default)]
 struct Copied {
@@ -1146,6 +1160,10 @@ pub struct MountTable {
     end_hook: Mutex<Option<EndHook>>,
     /// How often its mounts changed ([`MountTable::changes`]).
     changes: std::sync::atomic::AtomicU64,
+    /// Which the mounts are, counted from 1 by [`Self::update`].
+    versions: AtomicU64,
+    /// Places that walks started at last and nothing covered.
+    clear: [Mutex<Clear>; 4],
     /// Whether the namespace has ended ([`MountTable::end`]).
     ended: AtomicBool,
     /// The unique IDs of its mounts by those of the mounts they were copied
@@ -1211,6 +1229,8 @@ impl MountTable {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            versions: AtomicU64::new(1),
+            clear: Default::default(),
             ended: AtomicBool::new(false),
             copies: BTreeMap::new(),
             below,
@@ -1336,6 +1356,8 @@ impl MountTable {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            versions: AtomicU64::new(1),
+            clear: Default::default(),
             ended: AtomicBool::new(false),
             copies,
             below,
@@ -1396,6 +1418,8 @@ impl MountTable {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            versions: AtomicU64::new(1),
+            clear: Default::default(),
             ended: AtomicBool::new(false),
             copies: BTreeMap::new(),
             below: numbers.unique(),
@@ -1599,6 +1623,7 @@ impl MountTable {
         );
         Self::flags_kept(&entries);
         *guard = Arc::new(entries);
+        self.versions.fetch_add(1, Ordering::SeqCst);
         self.numbers.spellings.changed();
         Ok(out)
     }
@@ -1894,6 +1919,7 @@ impl NamespacedFs {
             return !generated_place(&self.root);
         }
         !self.lower_devices
+            && !crate::is_covered(path)
             && !path
                 .split(|b| *b == b'/')
                 .any(|name| GENERATED_NAMES.contains(&name) || name == b"..")
@@ -2350,6 +2376,7 @@ impl NamespacedFs {
         }
         let trailing = path.last() == Some(&b'/');
         let mut queue = Pending::new(path);
+        let below_cover = crate::is_covered(path);
         let mut current = Self::start(entries);
         // Its root as the walk spells it.
         let names = self.names();
@@ -2365,6 +2392,17 @@ impl NamespacedFs {
                 return Err(Errno::ENOTDIR);
             }
             if *part == *b"." {
+                continue;
+            }
+            // A place under what covers it ([`Self::below_cover`]).
+            if let Some((id, place)) = crate::covered_place(&part) {
+                let i = entries.iter().position(|e| e.id() == id);
+                let i = i.filter(|&i| within(&place, &entries[i].point));
+                let i = i.ok_or(Errno::ENOENT)?;
+                current = Loc {
+                    at: entries[i].runtime().then_some(i),
+                    path: place,
+                };
                 continue;
             }
             // The root of a detached tree, by its name.
@@ -2395,6 +2433,10 @@ impl NamespacedFs {
                         current.at = Self::runtime_index(entries, entries[i].parent);
                     }
                     current.path = parent_path(&current.path);
+                    // Only the start of a walk is below what covers it.
+                    if below_cover {
+                        current = self.cross(entries, current);
+                    }
                 }
                 continue;
             }
@@ -2549,6 +2591,17 @@ impl NamespacedFs {
             return self.walk(entries, path, follow, false, true);
         }
         Ok(loc)
+    }
+    /// [`Self::walk_to_mount`] of a place that a mount goes on: on top of what
+    /// covers it, also where the walk ends as it starts, below that
+    /// (`do_lock_mount`).
+    fn walk_to_place(&self, entries: &[Entry], path: &[u8], follow: bool) -> Result<Loc, Errno> {
+        let loc = self.walk_to_mount(entries, path, follow)?;
+        Ok(if crate::is_covered(path) {
+            self.cross(entries, loc)
+        } else {
+            loc
+        })
     }
     /// The trailing-slash check of a name to remove: it must be a directory.
     fn trailing_directory(&self, entries: &[Entry], path: &[u8]) -> Result<(), Errno> {
@@ -3010,7 +3063,7 @@ impl NamespacedFs {
     pub fn mount(&self, path: &[u8], new: NewTmpfs) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let loc = self.walk_to_mount(&entries, path, true)?;
+        let loc = self.walk_to_place(&entries, path, true)?;
         if !self.is_directory(&entries, &loc)? {
             return Err(Errno::ENOTDIR);
         }
@@ -3245,7 +3298,7 @@ impl NamespacedFs {
         self.swept();
         let entries = self.table.snapshot();
         let from = self.walk_to_mount(&entries, source, true)?;
-        let to = self.walk_to_mount(&entries, target, true)?;
+        let to = self.walk_to_place(&entries, target, true)?;
         let parent = self.entry(&entries, &to);
         let of = Copied {
             recurse,
@@ -3441,6 +3494,8 @@ impl NamespacedFs {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            versions: AtomicU64::new(1),
+            clear: Default::default(),
             ended: AtomicBool::new(false),
             copies: BTreeMap::new(),
             below,
@@ -3661,7 +3716,7 @@ impl NamespacedFs {
         if old.point != from.path {
             return Err(Errno::EINVAL);
         }
-        let to = self.walk_to_mount(&entries, target, follow_target)?;
+        let to = self.walk_to_place(&entries, target, follow_target)?;
         let directory = |loc: &Loc| self.is_directory(&entries, loc);
         if directory(&from)? != directory(&to)? {
             return Err(Errno::EINVAL);
@@ -5050,6 +5105,9 @@ impl FileSystem for NamespacedFs {
         let loc = self.locate(&entries, path, true);
         loc.at.map(|i| MountPin::new(&entries[i].token, false))
     }
+    fn name_below_cover(&self, on: u64, place: &[u8]) -> Option<Vec<u8>> {
+        self.below_cover(on, place)
+    }
     fn mount_unique(&self, path: &[u8]) -> Option<u64> {
         let entries = self.table.snapshot();
         if self.fast_found(path, true) {
@@ -5166,7 +5224,11 @@ impl FileSystem for NamespacedFs {
             // Reached from the mount's root, which a bind mount may not
             // be its file system's.
             Some(e) => {
-                within(&found, &e.root).then(|| joined(&e.point, &relative(&e.root, &found)))
+                let place = within(&found, &e.root)
+                    .then(|| joined(&e.point, &relative(&e.root, &found)))?;
+                // On this mount, whatever covers it there.
+                let below = self.below_cover_on(e.id(), &place);
+                Some(below.unwrap_or(place))
             }
             None => Some(found),
         }
@@ -5205,7 +5267,12 @@ impl HostFs for NamespacedFs {
             .ok()?;
         // The kernel's own links there (`/proc/self/cwd`) are not followed
         // here, so a `..` after one goes elsewhere.
-        (!noted.climbed).then_some((loc.path, !noted.missing))
+        let path_there = if crate::is_covered(path) {
+            self.below_cover(self.entry(&entries, &loc).token.unique, &loc.path)
+        } else {
+            None
+        };
+        (!noted.climbed).then(|| (path_there.unwrap_or(loc.path), !noted.missing))
     }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         if let Some(out) = self.quick(&[path], || self.view.mkdir(path, mode)) {

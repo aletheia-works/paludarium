@@ -161,6 +161,10 @@ pub(crate) struct Place {
     /// The file system that resolves the path, until it has.
     unresolved: Option<Arc<dyn FileSystem>>,
     unlinked: bool,
+    /// For one opened below what covers it, the file system it was opened in
+    /// and the unique ID of the mount it is on, which lead there whatever
+    /// covers it by then: the path is the place, as programs are told it.
+    below: Option<(Weak<dyn FileSystem>, u64)>,
     /// Where it was named from once a rename through another mount moved
     /// it out of the root of the mount it was opened through, which Linux's
     /// `d_path` names `/` until a rename brings it back. `path` goes on
@@ -200,6 +204,7 @@ impl Place {
             path: path.to_vec(),
             unresolved: Some(Arc::clone(fs)),
             unlinked: false,
+            below: None,
             out: None,
             detached: None,
             table: None,
@@ -222,16 +227,23 @@ impl Place {
         });
         place
     }
-    /// Where the file is now, and whether that name was taken away.
+    /// The path that leads to the file now, and whether that name was taken
+    /// away.
     pub(crate) fn at(place: &Mutex<Self>) -> (Vec<u8>, bool) {
         let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-        (place.path.clone(), place.unlinked)
+        let (path, unlinked) = (place.path.clone(), place.unlinked);
+        let alone = place.out.is_some() || place.detached.is_some();
+        let below = place.below.clone().filter(|_| !alone);
+        // The last holder of a file system ends its mount namespace, which
+        // looks at the places.
+        drop(place);
+        let found = below.and_then(|(fs, on)| fs.upgrade()?.name_below_cover(on, &path));
+        (found.unwrap_or(path), unlinked)
     }
     /// [`Self::at`], with the symbolic links of the name resolved.
     fn resolved(place: &Mutex<Self>) -> (Vec<u8>, bool) {
-        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
-        place.resolve();
-        (place.path.clone(), place.unlinked)
+        (place.lock().unwrap_or_else(PoisonError::into_inner)).resolve();
+        Self::at(place)
     }
     /// Its name as Linux's `d_path` gives it, and whether that name was
     /// taken away: where the file is now, or `/` while it is out of its
@@ -251,9 +263,8 @@ impl Place {
     /// taken away: what a call walks to, where [`Self::name`] is what a link
     /// reads.
     pub(crate) fn reached(place: &Mutex<Self>) -> (Vec<u8>, bool) {
-        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
-        place.resolve();
-        (place.path.clone(), place.unlinked)
+        (place.lock().unwrap_or_else(PoisonError::into_inner)).resolve();
+        Self::at(place)
     }
     /// Its name from the root of the mount it is in, once its namespace
     /// ended ([`Place::detached`]), and whether that name was taken away.
@@ -261,7 +272,8 @@ impl Place {
         let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
         // No symbolic link leads into a detached mount, so the path needs no
         // lookup to tell that this is in none.
-        if place.out.is_some() || place.detached.is_none() && !place.path.starts_with(b"/\0") {
+        let in_tree = place.path.starts_with(b"/\0") && !paludarium_vfs::is_covered(&place.path);
+        if place.out.is_some() || place.detached.is_none() && !in_tree {
             return None;
         }
         place.resolve();
@@ -331,10 +343,16 @@ impl Place {
     }
     /// Resolves the symbolic links of the path, the first time.
     fn resolve(&mut self) {
-        if let Some(fs) = self.unresolved.take()
-            && let Some(path) = crate::files::resolved_in(&*fs, &self.path)
-        {
+        let Some(fs) = self.unresolved.take() else {
+            return;
+        };
+        if let Some(path) = crate::files::resolved_in(&*fs, &self.path) {
             self.path = path;
+        }
+        if paludarium_vfs::is_covered(&self.path) {
+            let on = fs.mount_unique(&self.path);
+            self.below = on.map(|on| (Arc::downgrade(&fs), on));
+            self.path = paludarium_vfs::uncovered(std::mem::take(&mut self.path));
         }
     }
 }
@@ -609,7 +627,9 @@ impl PageCaches {
             }) else {
                 continue;
             };
-            let path = Place::at(&place).0;
+            let path = (place.lock().unwrap_or_else(PoisonError::into_inner))
+                .path
+                .clone();
             if let Some(alone) = leaving.alone(&path, on) {
                 moved.push((place, alone));
             }
@@ -2236,11 +2256,8 @@ impl CoherentFile {
         };
         let (place, device) = match &self.device {
             Device::Mount(fs, device, place, ..) => {
-                let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-                (
-                    Some((Arc::clone(fs), place.path.clone(), place.unlinked)),
-                    *device,
-                )
+                let (path, unlinked) = Place::at(place);
+                (Some((Arc::clone(fs), path, unlinked)), *device)
             }
             Device::Fixed(device) => (None, *device),
         };
@@ -2753,6 +2770,9 @@ impl FileSystem for CoherentFs {
     }
     fn mount_unique(&self, path: &[u8]) -> Option<u64> {
         self.inner.mount_unique(path)
+    }
+    fn name_below_cover(&self, on: u64, place: &[u8]) -> Option<Vec<u8>> {
+        self.inner.name_below_cover(on, place)
     }
     fn held_mount(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::HeldMount> {
         self.inner.held_mount(path, follow)

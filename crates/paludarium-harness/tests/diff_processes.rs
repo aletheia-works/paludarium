@@ -868,6 +868,7 @@ mod linux {
         copy_out_tty => ("copy-out-tty", "copy-out"),
         copy_out_userfaultfd => ("copy-out-userfaultfd", "copy-out-security"),
         copy_out_write => ("copy-out-write", "copy-out-ipc"),
+        covered_calls => ("covered-calls", "covered-calls", root),
         // `Mems_allowed` is as wide as the machine's nodes only in master
         // (c4f392a35c4f), so this one does not print how wide it is.
         cpus_allowed => ("cpus-allowed", "cpus-allowed"),

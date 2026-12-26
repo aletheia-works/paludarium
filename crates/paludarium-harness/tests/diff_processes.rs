@@ -909,6 +909,7 @@ mod linux {
         exec_fault => ("exec-fault", "process"),
         // Marks files for fanotify's permission events.
         exec_lease_order => ("exec-lease-order", "exec-lease-order", root),
+        exec_strings => ("exec-strings", "exec-strings"),
         exec_thread => ("exec-thread", "process"),
         exit_signal => ("exit-signal", "wait-clone"),
         // Only master has FD_FAILFS_ROOT (cdf930a00949); one child runs as

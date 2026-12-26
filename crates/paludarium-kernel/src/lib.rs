@@ -70,6 +70,8 @@ mod events;
 #[cfg(test)]
 mod exe_link_tests;
 #[cfg(test)]
+mod exec_strings_tests;
+#[cfg(test)]
 mod extack_tests;
 mod fanotify;
 mod fasync;
@@ -1720,7 +1722,7 @@ impl Kernel {
         // What `bprm_stack_limits` leaves its strings with the first
         // process's RLIMIT_STACK once they and its name are copied.
         let count = |v: &[Vec<u8>]| u64::try_from(v.len()).unwrap_or(u64::MAX);
-        let mut budget = paludarium_loader::argument_limit(
+        let room = paludarium_loader::argument_limit(
             self.processes.soft_limit(self.process.pid, 3),
             count(argv),
             count(envp),
@@ -1734,6 +1736,12 @@ impl Kernel {
                 .map(|s| s.len() + 1)
                 .sum::<usize>(),
         );
+        let mut strings = processes::Strings {
+            room,
+            held: 0,
+            pages: 0,
+            weighed: None,
+        };
         let mut opens = processes::ExecOpens::default();
         let followed = self.as_first(|c| {
             processes::follow_scripts(
@@ -1741,7 +1749,7 @@ impl Kernel {
                 (path.to_vec(), processes::Running::Path(loaded)),
                 program,
                 &mut Vec::new(),
-                (argv, &mut budget),
+                (argv, &mut strings),
                 &mut opens,
             )
         });

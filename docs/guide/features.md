@@ -6077,8 +6077,11 @@ kernel.
   caller's `RLIMIT_STACK`: a quarter of it, at most 6 MiB and at least
   128 KiB (`ARG_MAX`), less a pointer for each string; more is `E2BIG`, as
   is a string longer than 128 KiB (`MAX_ARG_STRLEN`). The pointers are
-  counted first, so a bad one is `EFAULT` before any string is read. An
-  exec without arguments is given an empty one (`argc` 1). A script's
+  counted first, so a bad one is `EFAULT` before any string is read. The
+  strings of each are then taken from the last to the first, the limit and a
+  strict overcommit weighing each as it is taken, so when several are wrong
+  the error is that of the last one of the environment, or of the arguments
+  if the environment is fine. An exec without arguments is given an empty one (`argc` 1). A script's
   interpreter takes the room its first argument leaves for its name, its
   argument and the script's path.
 

@@ -578,27 +578,35 @@ impl StackWriter<'_> {
     }
 }
 
-/// The pages of the stack that the argument and environment strings and
-/// `execfn` take, from a word under its top down, as Linux's `copy_strings`
-/// fills them: `bprm_mm_init`'s first page, then one more as each is reached
-/// (`get_arg_page`).
+/// The pages of the stack that `held` bytes of strings take, from a word
+/// under its top down.
 ///
 /// # Errors
 ///
 /// [`LoadError::TooLarge`] when they do not fit under the top.
-pub fn argument_pages(argv: &[Vec<u8>], envp: &[Vec<u8>], execfn: &[u8]) -> Result<u64, LoadError> {
-    let held: u64 = argv
-        .iter()
-        .chain(envp)
-        .map(Vec::as_slice)
-        .chain([execfn])
-        .map(|s| u64::try_from(s.len()).unwrap_or(u64::MAX).saturating_add(1))
-        .fold(0u64, u64::saturating_add);
+pub fn string_pages(held: u64) -> Result<u64, LoadError> {
     let bottom = (STACK_TOP - 8)
         .checked_sub(held)
         .ok_or(LoadError::TooLarge)?
         & !(PAGE_SIZE - 1);
     Ok((STACK_TOP - bottom) / PAGE_SIZE)
+}
+
+/// [`string_pages`] of the argument and environment strings and `execfn`,
+/// each with its null.
+///
+/// # Errors
+///
+/// [`LoadError::TooLarge`] when they do not fit under the top.
+pub fn argument_pages(argv: &[Vec<u8>], envp: &[Vec<u8>], execfn: &[u8]) -> Result<u64, LoadError> {
+    string_pages(
+        argv.iter()
+            .chain(envp)
+            .map(Vec::as_slice)
+            .chain([execfn])
+            .map(|s| u64::try_from(s.len()).unwrap_or(u64::MAX).saturating_add(1))
+            .fold(0u64, u64::saturating_add),
+    )
 }
 
 /// Builds the initial stack. Returns the 16-byte aligned stack pointer,

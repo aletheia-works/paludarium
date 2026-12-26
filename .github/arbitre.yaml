@@ -1,0 +1,3 @@
+# The checks of workflows that would fail or misbehave, and ShellCheck, alone.
+# The default profile adds rules of security and policy.
+profile: correctness

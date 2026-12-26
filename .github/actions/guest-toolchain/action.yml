@@ -205,7 +205,7 @@ runs:
           update
           # Reinstalling from lists that are still for a variant would bring the same builds.
           # shellcheck disable=SC2016 # apt expands the fields, not the shell
-          if apt-get indextargets --format '$(ARCHITECTURE)' | grep -q 'v[0-9]'; then
+          if grep -q 'v[0-9]' < <(apt-get indextargets --format '$(ARCHITECTURE)'); then
             echo "apt still fetches lists for an architecture variant:" >&2
             apt-get indextargets --format '$(DESCRIPTION)' | sort -u >&2
             exit 1
@@ -230,7 +230,7 @@ runs:
         download $PACKAGES
         # shellcheck disable=SC2086 # the packages are separate words
         sudo -E apt-get install -y --no-install-recommends $PACKAGES
-        if gcc -dM -E - < /dev/null | grep -q __AVX__; then
+        if grep -q __AVX__ < <(gcc -dM -E - < /dev/null); then
           echo "gcc still targets AVX: $(gcc -Q --help=target | grep -E '^ +-march=' | head -1)" >&2
           exit 1
         fi
@@ -239,7 +239,7 @@ runs:
           scratch="$(mktemp -d)"
           echo 'int main(void) { return 0; }' > "$scratch/guest.c"
           musl-gcc -static -O2 -o "$scratch/guest" "$scratch/guest.c"
-          if objdump -d "$scratch/guest" | grep -qE '[[:space:]]v[a-z0-9]+[[:space:]]+.*%[xy]mm'; then
+          if grep -qE '[[:space:]]v[a-z0-9]+[[:space:]]+.*%[xy]mm' < <(objdump -d "$scratch/guest"); then
             echo "a musl program still holds AVX instructions" >&2
             exit 1
           fi

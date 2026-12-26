@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
-#MISE description="actionlint — workflow syntax + ShellCheck over every run: block (read-only)"
+#MISE description="arbitre — workflows, composite actions and dependabot.yml + ShellCheck over every run: block (read-only)"
 set -euo pipefail
-actionlint .github/workflows/*.yml
+arbitre

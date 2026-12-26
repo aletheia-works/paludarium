@@ -13,8 +13,9 @@ runs:
         # One file holds that source alone, in either of apt's formats. A file that names
         # another host too is left as it is.
         while read -r file; do
-          if grep -v '^[[:space:]]*#' "$file" | grep -oE 'https?://[^/[:space:]]+' |
-            grep -qvxE 'https?://packages\.microsoft\.com'; then
+          if grep -qvxE 'https?://packages\.microsoft\.com' < <(
+            grep -v '^[[:space:]]*#' "$file" | grep -oE 'https?://[^/[:space:]]+'
+          ); then
             echo "::warning::$file names another apt source beside packages.microsoft.com; left as it is"
           else
             echo "Dropping $file"

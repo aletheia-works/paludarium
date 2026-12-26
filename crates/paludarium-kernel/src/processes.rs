@@ -2966,11 +2966,6 @@ impl Processes {
         }
         self.free(&[id]);
     }
-    /// Whether `pid` has exited: `None` once it is reaped (or never was).
-    fn exited(&self, pid: u32) -> Option<bool> {
-        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.get(&pid).map(|entry| entry.status.is_some())
-    }
     /// The process of task `tid`: a process (a zombie too) or a live thread
     /// of one; `None` once it is gone.
     pub(crate) fn process_of_task(&self, tid: u32) -> Option<u32> {
@@ -3273,19 +3268,31 @@ impl Processes {
             *kept = owner;
         }
     }
-    /// Whether `pidfd_send_signal` from `caller` may signal process `pid`.
-    fn may_signal(&self, caller: u32, sender: TaskIds, pid: u32, number: i32) -> Result<(), Errno> {
-        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::check_kill(&entries, caller, &sender, pid, pid, number)
-    }
-    fn signal(&self, caller: u32, uid: u32, pid: u32, number: i32) -> Result<(), Errno> {
+    /// `pidfd_send_signal` of `signal` from `caller` in `scope` to what `task`
+    /// names, a process or a thread: that it is there still, that the caller
+    /// may signal it and the sending are one hold of the table's lock, so
+    /// that no other task has its ID by then.
+    pub(crate) fn send_by_pidfd(
+        &self,
+        (caller, sender): (u32, &TaskIds),
+        task: TaskRef,
+        scope: u32,
+        signal: signals::PendingSignal,
+    ) -> Result<(), Errno> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        self.send(
-            &mut entries,
-            pid,
-            None,
-            Self::from_process(number, caller, uid),
-        )
+        if !self.refers(task) {
+            return Err(Errno(3));
+        }
+        match scope {
+            PIDFD_SIGNAL_PROCESS_GROUP => {
+                self.queue_group(&mut entries, (caller, sender), task.id, signal)
+            }
+            PIDFD_SIGNAL_THREAD => {
+                let process = process_of(&entries, task.id).ok_or(Errno(3))?;
+                self.queue_to_thread(&mut entries, (caller, sender), (process, task.id), signal)
+            }
+            _ => self.queue_to_process(&mut entries, (caller, sender), task.id, signal),
+        }
     }
     /// The user namespace of thread `tid` of process `pid`.
     fn user_of(entries: &BTreeMap<u32, Entry>, pid: u32, tid: u32) -> crate::users::UserNs {
@@ -3324,6 +3331,15 @@ impl Processes {
         signal: signals::PendingSignal,
     ) -> Result<(), Errno> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        self.queue_to_process(&mut entries, (caller, &sender), pid, signal)
+    }
+    fn queue_to_process(
+        &self,
+        entries: &mut BTreeMap<u32, Entry>,
+        (caller, sender): (u32, &TaskIds),
+        pid: u32,
+        signal: signals::PendingSignal,
+    ) -> Result<(), Errno> {
         let found = entries
             .iter()
             .find(|&(&key, entry)| {
@@ -3331,15 +3347,15 @@ impl Processes {
             })
             .map(|(&key, _)| key)
             .ok_or(Errno(3))?;
-        Self::check_kill(&entries, caller, &sender, found, pid, signal.number)?;
-        let receiver = Self::user_of(&entries, found, pid);
+        Self::check_kill(entries, caller, sender, found, pid, signal.number)?;
+        let receiver = Self::user_of(entries, found, pid);
         // The sender only decides whether the receiver sees it (`deliver`).
         let signal = signals::PendingSignal {
             sender: Some(caller),
             queued: Self::queued_uid(&signal, &sender.user, &receiver),
             ..signal
         };
-        self.send_named(&mut entries, (found, pid), None, signal)
+        self.send_named(entries, (found, pid), None, signal)
     }
     /// `rt_tgsigqueueinfo` of `signal` to thread `tid` of process `tgid`,
     /// as `tkill` and `tgkill` of another process's thread send theirs. A
@@ -3353,20 +3369,29 @@ impl Processes {
         signal: signals::PendingSignal,
     ) -> Result<(), Errno> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        self.queue_to_thread(&mut entries, (caller, &sender), (tgid, tid), signal)
+    }
+    fn queue_to_thread(
+        &self,
+        entries: &mut BTreeMap<u32, Entry>,
+        (caller, sender): (u32, &TaskIds),
+        (tgid, tid): (u32, u32),
+        signal: signals::PendingSignal,
+    ) -> Result<(), Errno> {
         if !entries
             .get(&tgid)
             .is_some_and(|entry| tid == tgid || entry.group.has_member(tid))
         {
             return Err(Errno(3));
         }
-        Self::check_kill(&entries, caller, &sender, tgid, tid, signal.number)?;
-        let receiver = Self::user_of(&entries, tgid, tid);
+        Self::check_kill(entries, caller, sender, tgid, tid, signal.number)?;
+        let receiver = Self::user_of(entries, tgid, tid);
         let signal = signals::PendingSignal {
             sender: Some(caller),
             queued: Self::queued_uid(&signal, &sender.user, &receiver),
             ..signal
         };
-        self.send(&mut entries, tgid, Some(tid), signal)
+        self.send(entries, tgid, Some(tid), signal)
     }
     /// `pidfd_send_signal`'s `PIDFD_SIGNAL_PROCESS_GROUP` of `signal` from
     /// `caller`, as Linux's `kill_pgrp_info`: to each process of group
@@ -3374,14 +3399,13 @@ impl Processes {
     /// own user namespace does. With none it is `ESRCH`; otherwise it
     /// succeeds if any took the signal, and reports the last error if none
     /// did.
-    fn signal_process_group(
+    fn queue_group(
         &self,
-        caller: u32,
-        sender: TaskIds,
+        entries: &mut BTreeMap<u32, Entry>,
+        (caller, sender): (u32, &TaskIds),
         pgid: u32,
         signal: signals::PendingSignal,
     ) -> Result<(), Errno> {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let pids: Vec<u32> = entries
             .iter()
             .filter(|(_, entry)| entry.pgid == pgid)
@@ -3389,15 +3413,15 @@ impl Processes {
             .collect();
         let (mut last, mut delivered) = (Err(Errno(3)), false);
         for pid in pids {
-            let result = Self::check_kill(&entries, caller, &sender, pid, pid, signal.number)
+            let result = Self::check_kill(entries, caller, sender, pid, pid, signal.number)
                 .and_then(|()| {
-                    let receiver = Self::user_of(&entries, pid, pid);
+                    let receiver = Self::user_of(entries, pid, pid);
                     let signal = signals::PendingSignal {
                         sender: Some(caller),
                         queued: Self::queued_uid(&signal, &sender.user, &receiver),
                         ..signal.clone()
                     };
-                    self.send(&mut entries, pid, None, signal)
+                    self.send(entries, pid, None, signal)
                 });
             delivered |= result.is_ok();
             last = result;
@@ -3635,6 +3659,11 @@ pub(crate) enum Wanted {
     Pid(u32),
     Pgid(u32),
 }
+
+/// `pidfd_send_signal`'s scopes.
+const PIDFD_SIGNAL_THREAD: u32 = 1;
+const PIDFD_SIGNAL_THREAD_GROUP: u32 = 2;
+const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 4;
 
 /// No task's ID: what a number a PID namespace has not handed out names.
 pub(crate) const NOBODY: u32 = u32::MAX;
@@ -3982,6 +4011,11 @@ impl PidFd {
     /// first pidfd was made.
     pub(crate) fn space(&self) -> Option<&Arc<Namespace>> {
         self.attr.space.as_ref()
+    }
+    /// Whether PID namespace `space` does not number its task: neither that
+    /// namespace nor one below it has it.
+    pub(crate) fn outside(&self, space: &Namespace) -> bool {
+        self.space().is_some_and(|own| !own.is_within(space))
     }
     /// Its task as `PIDFD_GET_INFO` describes it while it is there.
     pub(crate) fn described(&self) -> Option<Described> {
@@ -6558,9 +6592,6 @@ impl Kernel {
     ) -> Result<u64, Errno> {
         const PIDFD_SELF_THREAD: i32 = -10000;
         const PIDFD_SELF_THREAD_GROUP: i32 = -10001;
-        const PIDFD_SIGNAL_THREAD: u32 = 1;
-        const PIDFD_SIGNAL_THREAD_GROUP: u32 = 2;
-        const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 4;
         let flags = a[3] as u32;
         if flags & !(PIDFD_SIGNAL_THREAD | PIDFD_SIGNAL_THREAD_GROUP | PIDFD_SIGNAL_PROCESS_GROUP)
             != 0
@@ -6568,21 +6599,26 @@ impl Kernel {
         {
             return Err(Errno::EINVAL);
         }
-        // The ID the pidfd names, and the scope it names it in.
-        let (pid, scope) = match a[0] as i32 {
-            PIDFD_SELF_THREAD => (thread.tid, PIDFD_SIGNAL_THREAD),
-            PIDFD_SELF_THREAD_GROUP => (self.process.pid, PIDFD_SIGNAL_THREAD_GROUP),
+        // The task the pidfd names, and the scope it names it in.
+        let own = |id| self.processes.task_ref(id);
+        let (task, scope) = match a[0] as i32 {
+            PIDFD_SELF_THREAD => (own(thread.tid), PIDFD_SIGNAL_THREAD),
+            PIDFD_SELF_THREAD_GROUP => (own(self.process.pid), PIDFD_SIGNAL_THREAD_GROUP),
             _ => {
                 let d = self.files.descriptor(u64::from(a[0] as u32))?;
                 let pidfd = pidfd_of(&*d.file).ok_or(Errno::EBADF)?;
+                if pidfd.outside(&self.pid_space(thread.tid)) {
+                    return Err(Errno::EINVAL);
+                }
                 let scope = if pidfd.flags() & PIDFD_THREAD as u32 == 0 {
                     PIDFD_SIGNAL_THREAD_GROUP
                 } else {
                     PIDFD_SIGNAL_THREAD
                 };
-                (pidfd.target(), scope)
+                (pidfd.task, scope)
             }
         };
+        let pid = task.id;
         let scope = if flags == 0 { scope } else { flags };
         let number = a[1] as i32;
         let given = if a[2] == 0 {
@@ -6602,57 +6638,29 @@ impl Kernel {
         let sender = thread.state.credentials.task_ids();
         let uid = sender.user.sent_uid(sender.uid);
         let caller = self.process.pid;
-        if scope == PIDFD_SIGNAL_PROCESS_GROUP {
-            let signal = given.unwrap_or_else(|| Processes::from_process(number, caller, uid));
-            return self
-                .processes
-                .signal_process_group(caller, sender, pid, signal)
-                .map(|()| 0);
-        }
-        // The process of the task the ID names: a thread of the caller's own
-        // process names it, as does any other process's thread.
-        let process = if pid == thread.tid || self.group.has_member(pid) {
-            caller
-        } else {
-            self.processes.process_of_task(pid).ok_or(Errno(3))?
-        };
-        // An invalid signal is `EINVAL` only for a target there, as Linux's
-        // `check_kill_permission` sees it.
-        if !(0..=64).contains(&number) {
-            return Err(Errno::EINVAL);
-        }
-        if scope == PIDFD_SIGNAL_THREAD && pid == thread.tid && given.is_none() && number != SIGCONT
+        if scope == PIDFD_SIGNAL_THREAD
+            && pid == thread.tid
+            && given.is_none()
+            && (0..=64).contains(&number)
+            && number != SIGCONT
         {
             // The thread itself, which may always signal itself. SIGCONT
             // takes the table's lock below, as `tkill`'s does.
             let own = self.pid_space(thread.tid).number(caller);
             return self.group.send(thread.tid, number, own, uid).map(|()| 0);
         }
-        // A zombie takes the signal and drops it; a reaped process is gone.
-        let exited = self.processes.exited(process).ok_or(Errno(3))?;
+        let signal = given.unwrap_or_else(|| {
+            if scope == PIDFD_SIGNAL_THREAD {
+                signals::PendingSignal {
+                    sender_uid: Some(uid),
+                    ..signals::PendingSignal::thread(number, signals::SI_TKILL)
+                }
+            } else {
+                Processes::from_process(number, caller, uid)
+            }
+        });
         self.processes
-            .may_signal(caller, sender.clone(), process, number)?;
-        if exited {
-            return Ok(0);
-        }
-        if scope == PIDFD_SIGNAL_THREAD {
-            let signal = given.unwrap_or(signals::PendingSignal {
-                sender_uid: Some(uid),
-                ..signals::PendingSignal::thread(number, signals::SI_TKILL)
-            });
-            return self
-                .processes
-                .queue_thread(caller, sender, process, pid, signal)
-                .map(|()| 0);
-        }
-        if let Some(signal) = given {
-            return self
-                .processes
-                .queue(caller, sender, process, signal)
-                .map(|()| 0);
-        }
-        self.processes
-            .signal(caller, uid, process, number)
+            .send_by_pidfd((caller, &sender), task, scope, signal)
             .map(|()| 0)
     }
     /// Waits for fanotify's answers to exec's permission events of

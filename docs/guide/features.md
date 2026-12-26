@@ -10286,7 +10286,9 @@ kernel.
   descriptor of its process, as Linux's finds the task by its own ID, and
   `waitid(P_PIDFD)` finds no child in it (`ECHILD`), nor `process_madvise` or
   `process_mrelease` a process (`ESRCH`), as Linux's `pidfd_get_task` finds
-  none. `pidfd_send_signal` takes Linux's sentinels for no pidfd:
+  none. `pidfd_send_signal` gives `EINVAL` for a pidfd of a task that the
+  caller's PID namespace does not number, after the flags and before anything
+  else, also once the task is gone. It takes Linux's sentinels for no pidfd:
   `PIDFD_SELF_THREAD` (-10000) sends to the calling thread, as `tkill` does
   (`SI_TKILL`), and `PIDFD_SELF_THREAD_GROUP` (-10001) to its process, as
   `kill` does. One scope flag may take the place of that scope (`EINVAL` for

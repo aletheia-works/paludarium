@@ -8577,7 +8577,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `pidfd_getfd` は、Linux がタスクをその ID で探すのと同じく、そのプロセスの記述子を取り出します。
   `waitid(P_PIDFD)` はそこに子を見つけず（`ECHILD`）、Linux の `pidfd_get_task` と同じく
   `process_madvise`・`process_mrelease` もプロセスを見つけません（`ESRCH`）。
-  `pidfd_send_signal` は pidfd の代わりに Linux の特別な値も受け付けます。
+  `pidfd_send_signal` は、呼び手の PID 名前空間が番号を付けていないタスクの pidfd には、フラグの次に、
+  ほかの何より先に `EINVAL` を返します。タスクがもうないときも同じです。
+  pidfd の代わりに Linux の特別な値も受け付けます。
   `PIDFD_SELF_THREAD`（-10000）は呼んだスレッドに `tkill` と同じく（`SI_TKILL`）、
   `PIDFD_SELF_THREAD_GROUP`（-10001）はそのプロセスに `kill` と同じく送ります。
   範囲のフラグを 1 つ付けると、その範囲に置き換わります（知らないフラグや 2 つ以上は、

@@ -109,8 +109,7 @@ fn namespace_entry(command: u32) -> Option<Entry> {
 /// Whether the caller's PID namespace does not number the pidfd's task
 /// (`pid_in_current_pidns`).
 fn outside(c: &Context<'_>, pidfd: &PidFd) -> bool {
-    let space = c.pid_space();
-    pidfd.space().is_some_and(|own| !own.is_within(&space))
+    pidfd.outside(&c.pid_space())
 }
 
 /// `PIDFD_GET_*_NAMESPACE`: a close-on-exec descriptor of the task's

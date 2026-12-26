@@ -6617,6 +6617,53 @@ mod signal_senders {
         );
         assert_eq!(take(&mut k, &mut t, &m), (0, ct.tid));
     }
+    /// A pidfd of a task the caller's PID namespace does not number is
+    /// `EINVAL`, after the flags and before the signal is looked at.
+    #[test]
+    fn pidfd_send_signal_asks_whether_the_namespace_numbers_the_task() {
+        let (mut k, mut t, m) = setup();
+        block(&mut k, &mut t, &m);
+        let outer = syscall(&mut k, &mut t, &m, 434, [1, 0, 0, 0, 0, 0]);
+        // CLONE_NEWPID, and SIGCHLD.
+        syscall(&mut k, &mut t, &m, 56, [0x2000_0000 | 17, 0, 0, 0, 0, 0]);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        let own = syscall(&mut c, &mut ct, &cm, 434, [1, 0, 0, 0, 0, 0]);
+        let below = syscall(&mut k, &mut t, &m, 434, [u64::from(ct.tid), 0, 0, 0, 0, 0]);
+        let einval = Errno::EINVAL.to_syscall_return();
+        for (number, info) in [(0, 0), (10, 0), (65, 0), (10, 8)] {
+            let sent = [outer, number, info, 0, 0, 0];
+            assert_eq!(syscall(&mut c, &mut ct, &cm, 424, sent), einval);
+        }
+        assert_eq!(k.group.shared_pending(), 0);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 424, [own, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [outer, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [below, 10, 0, 0, 0, 0]), 0);
+    }
+    /// What the pidfd names is looked for as the signal is sent, so another
+    /// task that has its ID by then takes none.
+    #[test]
+    fn a_signal_by_pidfd_finds_no_later_task_of_the_id() {
+        let (mut k, mut t, m) = setup();
+        let (c, _ct, _cm) = fork(&mut k, &mut t, &m);
+        block(&mut k, &mut t, &m);
+        let ids = t.state.credentials.task_ids();
+        let task = k.processes().task_ref(c.process().pid);
+        let other = crate::processes::TaskRef::test(task.id, task.serial() + 1);
+        for scope in [1, 2, 4] {
+            let signal = || signals::PendingSignal::user(0, 0);
+            let send = |task| {
+                let sent = k
+                    .processes()
+                    .send_by_pidfd((1, &ids), task, scope, signal());
+                sent.map_err(|e| e.0)
+            };
+            // It leads no group.
+            let there = if scope == 4 { Err(3) } else { Ok(()) };
+            assert_eq!(send(task), there, "{scope}");
+            assert_eq!(send(other), Err(3), "{scope}");
+        }
+    }
     #[test]
     fn pidfd_send_signal_takes_the_self_sentinels() {
         let (mut k, mut t, m) = setup();

@@ -380,6 +380,77 @@ fn an_open_setting_of_a_removed_device_is_not_there() {
     }
 }
 
+/// `/dev`, `/dev/pts` and a terminal take a mode, an owner and a time by a
+/// descriptor as by their path, and each way shows it.
+#[test]
+fn directories_of_devices_and_terminals_change_by_a_descriptor() {
+    let mut e = Env::new();
+    let master = e.on(2, "/dev/ptmx", [2, 0]) as u64;
+    e.m.write(GuestAddr(OUT), &0u32.to_le_bytes()).unwrap();
+    assert_eq!(e.call(16, [master, 0x4004_5431, OUT, 0, 0]), 0);
+    for (path, flags, inode) in [
+        ("/dev", 0, None),
+        ("/dev/pts", 0, Some(1)),
+        ("/dev/pts/0", 2, Some(3)),
+    ] {
+        let fd = e.on(2, path, [flags, 0]) as u64;
+        // Inode, mode, owner, group and modification time.
+        let status = |e: &mut Env, named: bool| {
+            let answer = if named {
+                e.on(4, path, [OUT, 0])
+            } else {
+                e.call(5, [fd, OUT, 0, 0, 0])
+            };
+            assert_eq!(answer, 0, "{path}");
+            let mut b = [0; 104];
+            e.m.read(GuestAddr(OUT), &mut b).unwrap();
+            let long = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+            let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            (
+                long(8),
+                word(24) & 0o7777,
+                word(28),
+                word(32),
+                long(88),
+                long(96),
+            )
+        };
+        let first = status(&mut e, true).0;
+        assert!(inode.is_none_or(|inode| inode == first), "{path}: {first}");
+        for (by_name, seconds) in [(false, 7u64), (true, 9)] {
+            let given: Vec<u8> = [5, 6, seconds, 8u64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let mode = 0o700 + seconds;
+            let changed = if by_name {
+                let name = e.put(0, path);
+                e.m.write(GuestAddr(OUT), &given).unwrap();
+                [
+                    e.call(90, [name, mode, 0, 0, 0]),
+                    e.call(92, [name, seconds, 2, 0, 0]),
+                    e.call(280, [-100i64 as u64, name, OUT, 0, 0]),
+                ]
+            } else {
+                e.m.write(GuestAddr(OUT), &given).unwrap();
+                [
+                    e.call(91, [fd, mode, 0, 0, 0]),
+                    e.call(93, [fd, seconds, 2, 0, 0]),
+                    e.call(280, [fd, 0, OUT, 0, 0]),
+                ]
+            };
+            assert_eq!(changed, [0; 3], "{path}");
+            for named in [false, true] {
+                assert_eq!(
+                    status(&mut e, named),
+                    (first, mode as u32, seconds as u32, 2, seconds, 8),
+                    "{path}, by its name: {by_name}, shown by it: {named}"
+                );
+            }
+        }
+    }
+}
+
 /// An open setting or directory of a device that lives on is of the network
 /// namespace it was opened in, wherever the caller is by now.
 #[test]

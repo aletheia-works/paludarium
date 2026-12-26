@@ -413,6 +413,8 @@ struct State {
     uid: u32,
     gid: u32,
     mode: u32,
+    /// The modification time it was given, if any.
+    mtime_ns: Option<i128>,
     /// Rising edges of the slave's and the master's input and output.
     edges: [u64; 4],
     /// Who hears of each edge first ([`FileHandle::watch_wakes`]); each
@@ -503,6 +505,7 @@ impl State {
             uid,
             gid,
             mode,
+            mtime_ns: None,
             edges: [0; 4],
             watchers: Default::default(),
             ldisc_down: false,
@@ -1516,6 +1519,7 @@ impl Terminal {
             gid: state.gid,
             links: 1,
             rdev: encode_device(SLAVE_MAJOR, u64::from(self.index)),
+            mtime_ns: state.mtime_ns.unwrap_or_default(),
             ..FileStat::default()
         }
     }
@@ -1559,21 +1563,24 @@ pub(crate) fn slave_stat(c: &Context<'_>, index: u32) -> Result<FileStat, Errno>
         .ok_or(Errno::ENOENT)?
         .slave_stat())
 }
-/// `chmod` or `chown` of `/dev/pts/<index>` by its path: the slave's
-/// permission bits (the low 12 of `mode`), owner and group, as `fchmod` and
-/// `fchown` of its open files set them; `None` leaves one as it is.
+/// `chmod`, `chown` or `utimensat` of `/dev/pts/<index>` by its path: the
+/// slave's permission bits (the low 12 of `mode`), owner, group and
+/// modification time, as `fchmod`, `fchown` and `futimens` of its open files
+/// set them; `None` leaves one as it is.
 pub(crate) fn set_slave(
     c: &Context<'_>,
     index: u32,
     mode: Option<u32>,
     uid: Option<u32>,
     gid: Option<u32>,
+    mtime_ns: Option<i128>,
 ) -> Result<(), Errno> {
     let terminal = c.files.devpts.named(index).ok_or(Errno::ENOENT)?;
     let mut state = terminal.lock();
     state.mode = mode.map_or(state.mode, |mode| mode & 0o7777);
     state.uid = uid.unwrap_or(state.uid);
     state.gid = gid.unwrap_or(state.gid);
+    state.mtime_ns = mtime_ns.or(state.mtime_ns);
     Ok(())
 }
 
@@ -2905,6 +2912,14 @@ impl FileHandle for Slave {
         let mut state = self.terminal.lock();
         state.uid = uid.unwrap_or(state.uid);
         state.gid = gid.unwrap_or(state.gid);
+        Ok(())
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        if let Some(node) = &self.node {
+            return node.set_times(mtime);
+        }
+        let mut state = self.terminal.lock();
+        state.mtime_ns = mtime.or(state.mtime_ns);
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {

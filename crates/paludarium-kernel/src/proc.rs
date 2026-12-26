@@ -1888,8 +1888,9 @@ pub(crate) struct OwnDirectory {
     counting: Option<LiveCount>,
     /// How many threads its process has, for `task` ([`Self::with_threads`]).
     threads: Option<LiveCount>,
-    /// Whether it is one of `/dev` or `/dev/pts` ([`Self::of_devices`]).
-    devices: bool,
+    /// The node of `/dev` or `/dev/pts`, for one of them
+    /// ([`Self::of_devices`]).
+    devices: Option<crate::devices::Node>,
     /// Its inode ([`Self::of_inode`]).
     inode: Option<Owner>,
     /// Whether what it shows is gone, for one of `/proc/sys`
@@ -1921,7 +1922,7 @@ impl OwnDirectory {
             counting: None,
             threads: None,
             inode: None,
-            devices: false,
+            devices: None,
             settings: None,
         }
     }
@@ -1937,10 +1938,10 @@ impl OwnDirectory {
         self.settings.as_ref().map(|gone| gone())
     }
     /// The same, not of `/proc` but `/dev` or `/dev/pts`, whose `lseek` is
-    /// `dcache_dir_lseek`.
-    pub(crate) fn of_devices(self) -> Self {
+    /// `dcache_dir_lseek`, and whose mode, owner and times are its `node`'s.
+    pub(crate) fn of_devices(self, node: crate::devices::Node) -> Self {
         Self {
-            devices: true,
+            devices: Some(node),
             ..self
         }
     }
@@ -2022,7 +2023,7 @@ impl FileHandle for OwnDirectory {
     /// of `/dev` from the start or the current entry only.
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
         let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.devices {
+        if self.devices.is_none() {
             let largest = crate::seq::PROC_LARGEST;
             *position = crate::seq::empty_file_seek(*position, (offset, whence), largest)?;
             return Ok(*position);
@@ -2034,6 +2035,16 @@ impl FileHandle for OwnDirectory {
         };
         *position = base.checked_add_signed(offset).ok_or(Errno::EINVAL)?;
         Ok(*position)
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        self.devices.as_ref().ok_or(Errno::EPERM)?.set_mode(mode)
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        let node = self.devices.as_ref().ok_or(Errno::EPERM)?;
+        node.set_owner(uid, gid)
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.devices.as_ref().ok_or(Errno::EPERM)?.set_times(mtime)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
         if let Some(live) = &self.live {

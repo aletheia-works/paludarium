@@ -20,7 +20,7 @@ const DT_LNK: u8 = 10;
 /// The thread a [`TaskPath`] names, the leader for a process's own entries,
 /// with what /proc shows of it.
 pub(super) struct Task {
-    pid: u32,
+    pub(super) pid: u32,
     tid: u32,
     /// The path is under `task`, naming the thread rather than the process.
     thread: bool,

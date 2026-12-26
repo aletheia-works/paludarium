@@ -141,6 +141,9 @@ static void kernels(int by_cwd) {
     int proc = start("on/proc", "../..", 0), dev = start("on/dev", "../..", 0), fd = start("on/fd", "../..", 0);
     become_user();
     printf("- the kernel's files, by the %s\n", by_cwd ? "working folder" : "descriptor");
+    /* The owner of `fd` is the one its last lookup by name found. */
+    struct stat found;
+    must("fd", stat("/proc/self/fd", &found));
     must("fchdir", by_cwd && fchdir(proc));
     for (size_t i = 0; i < sizeof of_proc / sizeof *of_proc; i++) kernels_row(by_cwd ? AT_FDCWD : proc, of_proc[i]);
     must("fchdir", by_cwd && fchdir(dev));

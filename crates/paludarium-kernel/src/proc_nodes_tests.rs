@@ -2639,6 +2639,38 @@ fn a_walk_up_out_of_a_mount_asks_for_each_directory_and_the_file() {
     assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
 }
 
+/// A process that gave up root may still use its own `fd`, 0500 and root's
+/// where it was looked up: it writes there as far as `access` tells, and
+/// enters it, by its path and through a mount that shows it.
+#[test]
+fn a_process_enters_its_own_descriptors() {
+    const HERE: u64 = (-100i64) as u64;
+    for place in ["/proc/self/fd", "/proc/thread-self/fd", "/tmp/seen"] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/seen", [0o755, 0]), 0);
+        let (from, at) = (e.put(4, "/proc/self/fd"), e.put(5, "/tmp/seen"));
+        assert_eq!(e.call(MOUNT, [from, at, 0, 4096, 0]), 0);
+        let fd = e.on(OPEN, place, [0o200000, 0]);
+        assert!(fd >= 0);
+        become_user(&mut e, 1000);
+        let (whole, dot) = (e.put(0, place), e.put(1, "."));
+        for mode in [1, 2, 4, 7] {
+            assert_eq!(e.call(269, [HERE, whole, mode, 0, 0]), 0, "{place} {mode}");
+            assert_eq!(
+                e.call(269, [fd as u64, dot, mode, 0, 0]),
+                0,
+                "{place} {mode}"
+            );
+        }
+        // Past the search permission, for want of the capability.
+        assert_eq!(e.call(161, [whole, 0, 0, 0, 0]), -1, "{place}");
+        assert_eq!(e.call(472, [fd as u64, 0, 0, 0, 0]), -1, "{place}");
+        assert_eq!(e.call(80, [whole, 0, 0, 0, 0]), 0, "{place}");
+        assert_eq!(e.call(81, [fd as u64, 0, 0, 0, 0]), 0, "{place}");
+        assert_eq!(e.call(269, [HERE, dot, 7, 0, 0]), 0, "{place}");
+    }
+}
+
 /// The kernel's files are asked of through a mount that shows them as in `/proc`
 /// and `/dev`, by the whole path and from a folder there.
 #[test]

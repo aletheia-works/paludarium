@@ -5278,7 +5278,13 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     match (opened, crate::sysctl::entry(c, named)) {
         (Some(allowed), _) => allowed?,
         (None, Some(entry)) => crate::sysctl::permission(c, entry, creds, mode)?,
-        (None, None) => crate::permissions::permission(creds, &stat, mode as u32)?,
+        (None, None) => {
+            let view = held.as_ref().and_then(|d| d.proc_view.clone());
+            let own = || own_descriptors(c, named);
+            if !view.map_or_else(own, |view| crate::proc_mounts::viewing(Some(view), own)) {
+                crate::permissions::permission(creds, &stat, mode as u32)?;
+            }
+        }
     }
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
@@ -11517,13 +11523,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Err(Errno::ENOTDIR);
             }
             task_directory_entered(c, &p)?;
-            if !crate::permissions::unchecked(&c.process.credentials) {
-                crate::permissions::permission(
-                    &c.process.credentials,
-                    &stat,
-                    crate::permissions::MAY_EXEC,
-                )?;
-            }
+            may_enter(c, &p, &stat)?;
             // The directory, without the slash a path to it may end in,
             // as `getcwd` names it.
             let mut p = p;
@@ -11555,13 +11555,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
-            if !crate::permissions::unchecked(&c.process.credentials) {
-                crate::permissions::permission(
-                    &c.process.credentials,
-                    &stat,
-                    crate::permissions::MAY_EXEC,
-                )?;
-            }
+            may_enter(c, &p, &stat)?;
             if !c.process.credentials.may_chroot() {
                 return Err(Errno::EPERM);
             }
@@ -11604,13 +11598,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
-            if !crate::permissions::unchecked(&c.process.credentials) {
-                crate::permissions::permission(
-                    &c.process.credentials,
-                    &stat,
-                    crate::permissions::MAY_EXEC,
-                )?;
-            }
+            may_enter(c, &d.path, &stat)?;
             if !c.process.credentials.may_chroot() {
                 return Err(Errno::EPERM);
             }
@@ -17096,6 +17084,33 @@ fn generated_target_as(
 fn parent_of(path: &[u8]) -> &[u8] {
     let slash = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
     if slash == 0 { b"/" } else { &path[..slash] }
+}
+/// Whether the kernel's `path` is the `fd` or `map_files` of the caller's own
+/// process, which its mode does not keep it out of (Linux's
+/// `proc_fd_permission`).
+fn own_descriptors(c: &Context<'_>, path: &[u8]) -> bool {
+    let path = crate::permissions::trimmed(path);
+    use crate::proc::TaskEntry;
+    if !path.starts_with(b"/proc/") || !(path.ends_with(b"/fd") || path.ends_with(b"/map_files")) {
+        return false;
+    }
+    match task_path(c, path) {
+        Some(at) => {
+            matches!(at.entry, TaskEntry::Descriptors | TaskEntry::MappedFiles)
+                && tasks::find(c, &at).is_ok_and(|task| task.pid == c.process.pid)
+        }
+        // The caller's own, which no such path is.
+        None => path.iter().filter(|&&b| b == b'/').count() == 3,
+    }
+}
+/// Whether the caller may make the directory at `path`, of status `stat`, its
+/// working directory or its root (`EACCES`).
+fn may_enter(c: &Context<'_>, path: &[u8], stat: &FileStat) -> Result<(), Errno> {
+    let creds = &c.process.credentials;
+    if crate::permissions::unchecked(creds) || own_descriptors(c, path) {
+        return Ok(());
+    }
+    crate::permissions::permission(creds, stat, crate::permissions::MAY_EXEC)
 }
 /// [`crate::permissions::Walked::searched`] of a call.
 pub(crate) fn searched_as_a_process(

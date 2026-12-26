@@ -604,7 +604,10 @@ still follow 7.0 and are moving to master
   `(deleted)` at the end of its name only once the name is looked up, where Linux's has
   it at once, and `readlinkat` of that of `/proc/<pid>/ns/net` is `ENOENT`,
   where Linux gives `EACCES`. A process that is not dumpable opens its own
-  `/proc/self/ns`, where Linux refuses it (`EACCES`). All of these are being
+  `/proc/self/ns`, where Linux refuses it (`EACCES`). An open of `.` with
+  `O_NOATIME` in its own `fd` asks for the owner the process has now, where
+  Linux asks for the one that the last lookup of the directory by name found
+  (`EPERM` to a process that has given up root since). All of these are being
   implemented.
   A change of mode, owner or times, or a `truncate`, by the link of another
   process's descriptor (`/proc/<pid>/fd/3`) to a file on a read-only mount of

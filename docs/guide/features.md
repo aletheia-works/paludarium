@@ -6400,7 +6400,8 @@ kernel.
   `.` or `..` (`EEXIST`, `EISDIR`, `EINVAL`, `ENOTEMPTY`, `EBUSY`), the
   lookup (procfs finds no name it does not have, `ENOENT`, where a name
   that is there is `EEXIST` to make), the trailing slash (`ENOTDIR`,
-  `EISDIR`), the permission to write the directory and then `EPERM`, as
+  `EISDIR`), the permission to write the directory and then `EPERM`
+  (`EOPNOTSUPP` for a new regular file of devpts, and of `/sys`), as
   procfs and devpts have no such operation, nor here the kernel's own
   names in `/dev` (a name root adds there goes on as on any file system);
   `link` and `rename` between
@@ -8752,8 +8753,9 @@ kernel.
   `ENOTSUPP`, and the other batch commands follow the next keys. It needs
   `CAP_BPF` and `BPF_F_NO_PREALLOC`, takes only that, `BPF_F_NUMA_NODE`
   and the access flags, and a value of 1 byte up to 4 MiB less 280
-  (`EINVAL`). Its memory is 24 bytes, the data and the value for each
-  element, with nothing for its header or intermediate nodes. A
+  (`EINVAL`). Its memory for each element is 20 bytes and the data, rounded
+  up to 8 bytes, and the value, with nothing for its header or intermediate
+  nodes. A
   `BPF_MAP_TYPE_ARRAY_OF_MAPS` or `BPF_MAP_TYPE_HASH_OF_MAPS` holds other
   maps, as Linux's `map_in_map.c`: its value is a 4-byte descriptor (any
   other size is `EINVAL`), and the map of `inner_map_fd` is the template its
@@ -8822,7 +8824,7 @@ kernel.
   needs a capability. Opening the file is `EIO`, as Linux's `bpffs_obj_fops`
   give a program, and a map with no BTF to show. Its directories make
   directories, symbolic links, hard links and renames, as `bpf_dir_iops` do,
-  and no other file: a new regular file is `EACCES`, a node (a FIFO, a
+  and no other file: a new regular file is `EOPNOTSUPP`, a node (a FIFO, a
   socket's `bind`) `EPERM` and `O_TMPFILE` `EOPNOTSUPP`; a name with a dot
   that is not there is `EPERM` wherever a
   walk looks it up in a directory with any mode bits, so for `stat`,

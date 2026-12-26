@@ -709,8 +709,8 @@ mod linux {
         // It needs CAP_BPF. Master alone tells in its log what each function
         // took and its name.
         bpf_prog_btf_random => ("bpf-prog-btf-random", "bpf-prog-btf", root, latest),
-        // It needs CAP_BPF. Master alone tells in its log what each function
-        // took and its name.
+        // It needs CAP_BPF. Master alone explains a refusal, with the lines of
+        // the source, and tells in its log what each function took.
         bpf_prog_btf_sources => ("bpf-prog-btf-sources", "bpf-prog-btf", root, latest),
         // It needs CAP_BPF.
         bpf_prog_btf_tails => ("bpf-prog-btf-tails", "bpf-prog-btf", root),

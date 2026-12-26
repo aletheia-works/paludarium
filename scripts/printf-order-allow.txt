@@ -41,7 +41,6 @@ tests/guests/processes/bpf.c 377f4aa35cedfd19 reads | not mappable %ld, hash %ld
 tests/guests/processes/bpf.c 4354898b370fd146 unchanged | no map %ld, no descriptor %ld
 tests/guests/processes/bpf.c e34e95c7f5e425c5 unchanged | get fd %ld, both %ld
 tests/guests/processes/bpf.c da734affbdf9d6cf unchanged | get dir %ld, plain %ld, none %ld, dotted %ld
-tests/guests/processes/bpf.c 7f43e8d8267c63fc separate | fifo %ld, file %ld
 tests/guests/processes/bpf.c b064ba5a3f057855 unchanged | dotted stat %ld, past it %ld, open %ld, unlink %ld, access %
 tests/guests/processes/bpf.c 75345bad041c4c09 separate | unlink %ld %ld %ld %ld
 tests/guests/processes/bpf.c 98355f1110604399 unchanged | chmod root %ld, chown root %ld

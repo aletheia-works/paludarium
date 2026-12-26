@@ -42,9 +42,21 @@ static const int hows[] = {
 
 static int error(long r) { return r < 0 ? errno : 0; }
 
+/* Whether the open makes a file in /dev/pts, which is EOPNOTSUPP on master
+   after 7.4 and was EACCES: the unit tests have it, and it is left out here. */
+static int newer(const char *path, int how) {
+    if (!(how & O_CREAT) || how & O_DIRECTORY) return 0;
+    if (!strcmp(path, "n1")) return !(how & (O_EXCL | O_NOFOLLOW));
+    return !strcmp(path, "/dev/pts/none") || !strcmp(path, "d1/none");
+}
+
 static void opens(const char *path) {
     printf("  %s:", path);
     for (size_t i = 0; i < sizeof hows / sizeof *hows; i++) {
+        if (newer(path, hows[i])) {
+            printf(" -");
+            continue;
+        }
         int fd = open(path, hows[i] | O_NOCTTY, 0600);
         printf(" %d", error(fd));
         if (fd >= 0) close(fd);

@@ -157,8 +157,9 @@ static void changes(void) {
     static const char *const held[] = {"1", "y\n", "", "2", "x"};
     for (size_t i = 0; i < sizeof held / sizeof *held; i++)
         printf("switch row=%zu result=%d\n", i, writes("cpu1/online", held[i]));
-    printf("made file=%d", opens("new", O_WRONLY | O_CREAT));
-    printf(" directory=%d", mkdir(CPUS "/new", 0755) ? -errno : 0);
+    /* A new file is EOPNOTSUPP on master after 7.4 and was EACCES: the unit
+       tests have it. */
+    printf("made directory=%d", mkdir(CPUS "/new", 0755) ? -errno : 0);
     printf(" removed=%d", unlink(CPUS "/online") ? -errno : 0);
     printf(" directory removed=%d\n", rmdir(CPUS "/cpu1") ? -errno : 0);
     fflush(stdout);

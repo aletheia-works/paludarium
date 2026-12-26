@@ -1518,7 +1518,10 @@ still follow 7.0 and are moving to master
   the type of an address (17fb63b1b3a3), an address that is read from
   (5cd0f5e2c7de), and structures and arrays looked at before the other types
   (9867cc99fb19). What 7.4 answers in another way is not compared with it;
-  the unit tests check it, until there is a 7.5 to compare with.
+  the unit tests check it, until there is a 7.5 to compare with. So it is
+  with the memory of a `BPF_MAP_TYPE_LPM_TRIE` whose value would not begin
+  at 8 bytes (6856b42055e0), and with a new regular file in a BPF file
+  system, `/sys` or `/dev/pts`, `EOPNOTSUPP` where 7.4 has `EACCES` (48bcdb86d9ff).
   A program's `BPF_OBJ_GET_INFO_BY_FD` is that of a kernel without a JIT,
   where the test machines compile programs: `jited_prog_len` is 0, every
   program is one function (one kernel symbol, function length and tag,

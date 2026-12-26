@@ -39,6 +39,7 @@ const MS_BIND: u64 = 4096;
 const RDWR_NOCTTY: u64 = 0o402;
 const TIOCSPTLCK: u64 = 0x4004_5431;
 
+const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const EACCES: i64 = -13;
 const EEXIST: i64 = -17;
@@ -268,7 +269,38 @@ fn flags_of_the_superblock_and_of_the_mount() {
     refuses_changes(&mut e);
     assert_eq!(remount(&mut e, PTS, quiet, usual), 0);
     // Nobody makes a file there, writable or not.
-    assert_eq!(e.on(OPEN, "/dev/pts/new", [0o101, 0o600]), EACCES);
+    const MKNOD: u64 = 133;
+    for dir in ["/dev/pts", "/sys", "/sys/kernel"] {
+        let new = format!("{dir}/new");
+        for flags in [0o101, 0o301] {
+            assert_eq!(e.on(OPEN, &new, [flags, 0o600]), EOPNOTSUPP, "{new}");
+        }
+        for (mode, error) in [
+            (0o100600, EOPNOTSUPP),
+            (0o600, EOPNOTSUPP),
+            (0o010600, EPERM),
+        ] {
+            assert_eq!(e.on(MKNOD, &new, [mode, 0]), error, "{new} {mode:o}");
+        }
+        // By a link to its name too, but for one that follows none.
+        let link = "/tmp/to-new";
+        assert_eq!(e.two(SYMLINK, &new, link), 0);
+        for (flags, error) in [(0o101, EOPNOTSUPP), (0o301, EEXIST), (0o400_101, ELOOP)] {
+            assert_eq!(e.on(OPEN, link, [flags, 0o600]), error, "{new} {flags:o}");
+        }
+        assert_eq!(e.on(UNLINK, link, [0, 0]), 0);
+        // The walk, and the permission to write there, come first.
+        let below = format!("{dir}/none/new");
+        assert_eq!(e.on(OPEN, &below, [0o101, 0o600]), ENOENT, "{below}");
+        assert_eq!(e.on(MKNOD, &below, [0o100600, 0]), ENOENT, "{below}");
+        let root = e.t.state.credentials.clone();
+        e.t.state.credentials.fsuid = 1000;
+        e.t.state.credentials.fsgid = 1000;
+        e.t.state.credentials.effective = 0;
+        assert_eq!(e.on(OPEN, &new, [0o101, 0o600]), EACCES, "{new}");
+        assert_eq!(e.on(MKNOD, &new, [0o100600, 0]), EACCES, "{new}");
+        e.t.state.credentials = root;
+    }
     // `MS_BIND` changes the mount alone, and its options are not read.
     let bind = MS_BIND | quiet | MS_RDONLY;
     assert_eq!(remount(&mut e, PTS, bind, "mode=600"), 0);

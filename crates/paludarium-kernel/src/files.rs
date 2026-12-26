@@ -11160,8 +11160,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     landlock_name(c, &p, crate::landlock::MAKE_DIR)
                 });
             }
-            if let Some(error) = generated_names::make(c, &raw, &p, true, crate::landlock::MAKE_DIR)
-            {
+            if let Some(error) = generated_names::make(
+                c,
+                &raw,
+                &p,
+                generated_names::New::Directory,
+                crate::landlock::MAKE_DIR,
+            ) {
                 return Err(error);
             }
             // `/proc` and `/dev` are there, with a trailing slash or
@@ -11265,9 +11270,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     landlock_name(c, &p, crate::landlock::MAKE_SYM)
                 });
             }
-            if let Some(error) =
-                generated_names::make(c, &raw, &p, false, crate::landlock::MAKE_SYM)
-            {
+            if let Some(error) = generated_names::make(
+                c,
+                &raw,
+                &p,
+                generated_names::New::Other,
+                crate::landlock::MAKE_SYM,
+            ) {
                 return Err(error);
             }
             crate::bpf_fs::lookup(c, &p)?;
@@ -17222,7 +17231,7 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
         crate::mqueue::make_mounted(c, &name, None, || landlock_name(c, &p, access))?;
         return Err(Errno::EPERM);
     }
-    match generated_names::make(c, &raw, &p, false, access) {
+    match generated_names::make(c, &raw, &p, generated_names::New::Other, access) {
         Some(error) => Err(error),
         None => Ok((raw, p)),
     }
@@ -18969,7 +18978,12 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
             .map(|_| ());
         }
         let access = crate::landlock::make_access(kind, u64::from(dev));
-        if let Some(error) = generated_names::make(c, raw, &p, false, access) {
+        let new = if matches!(kind, 0 | 0o100000) {
+            generated_names::New::File
+        } else {
+            generated_names::New::Other
+        };
+        if let Some(error) = generated_names::make(c, raw, &p, new, access) {
             return Err(error);
         }
     }
@@ -19001,10 +19015,10 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         return Err(Errno::EPERM);
     }
     // A BPF file system's directory has no `create` (`vfs_create`'s
-    // EACCES) and no `mknod` (`vfs_mknod`'s EPERM).
+    // EOPNOTSUPP on master) and no `mknod` (`vfs_mknod`'s EPERM).
     if c.files.fs().metadata(&p, false).is_err() && crate::bpf_fs::makes_no_files(c, &p) {
         return Err(if matches!(kind, 0 | 0o100000) {
-            Errno::EACCES
+            Errno::EOPNOTSUPP
         } else {
             Errno::EPERM
         });

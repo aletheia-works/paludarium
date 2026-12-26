@@ -12,7 +12,8 @@
 //! switch reads `0\n` or `1\n`; a write needs `CAP_SYS_TIME` (`EPERM`), then
 //! takes a boolean as `kstrtobool` reads it (`EINVAL`), and turns the clock
 //! on or off, all of it taken whatever it held. No name can be made, removed
-//! or renamed there (`EPERM`, `EACCES` for a file an open would make), but
+//! or renamed there (`EPERM`, and `EOPNOTSUPP` for a regular file, as on
+//! master, 48bcdb86d9ff), but
 //! `chmod`, `chown` and `utimensat` change any of them until the machine
 //! ends.
 //!
@@ -390,7 +391,7 @@ impl HostFs for SysFs {
         let Some((node, cpus)) = self.at(path) else {
             // kernfs makes no file an open asks for.
             return Err(if flags & O_CREAT != 0 {
-                Errno::EACCES
+                Errno::EOPNOTSUPP
             } else {
                 Errno::ENOENT
             });
@@ -737,7 +738,7 @@ mod tests {
         assert_eq!(fs.mkdir(b"/x", 0o755), Err(Errno::EPERM));
         assert_eq!(
             fs.open(b"/x", O_CREAT | 1, 0o644).err(),
-            Some(Errno::EACCES)
+            Some(Errno::EOPNOTSUPP)
         );
         assert_eq!(fs.statfs(b"/").unwrap().kind, SYSFS_MAGIC);
     }

@@ -72,7 +72,8 @@ pub(crate) fn lookup(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
 
 /// What a BPF file system refuses of an open at `p` with `flags`: an
 /// unnamed file in one of its directories (`EOPNOTSUPP`, as for no
-/// `tmpfile`) and a new regular file (`EACCES`, as for no `create`).
+/// `tmpfile`) and a new regular file (`EOPNOTSUPP` too on master, as for no
+/// `create`, 48bcdb86d9ff).
 pub(crate) fn may_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
     const O_CREAT: u32 = 0o100;
     const O_TMPFILE: u32 = 0o20000000;
@@ -84,17 +85,19 @@ pub(crate) fn may_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errn
         && c.files.fs().metadata(p, true).is_err()
         && makes_no_files(c, p)
     {
-        return Err(Errno::EACCES);
+        return Err(Errno::EOPNOTSUPP);
     }
     Ok(())
 }
 
 /// Whether the directory that would hold the new name `p` is a BPF file
 /// system's, whose `bpf_dir_iops` make no file of another kind: no regular
-/// one (`EACCES`, as for no `create`), no node (`EPERM`, as for no
-/// `mknod`) and no unnamed one (`EOPNOTSUPP`, as for no `tmpfile`).
+/// one (`EOPNOTSUPP`, as for no `create`), no node (`EPERM`, as for no
+/// `mknod`) and no unnamed one (`EOPNOTSUPP`, as for no `tmpfile`). One not
+/// there is none: the walk to it is what fails.
 pub(crate) fn makes_no_files(c: &Context<'_>, p: &[u8]) -> bool {
-    on_bpffs(c, &split(p).0, true).is_some()
+    let dir = split(p).0;
+    on_bpffs(c, &dir, true).is_some() && c.files.fs().metadata(&dir, true).is_ok()
 }
 
 /// The `path_fd` of a `BPF_OBJ` attribute, for `file_flags` (`EINVAL` for

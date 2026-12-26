@@ -1872,14 +1872,26 @@ fn a_pinned_map_stays_in_a_bpf_file_system_until_its_name_goes() {
         syscall(&mut k, &mut t, &m, 83, [made, 0o755, 0, 0, 0, 0]),
         0
     );
-    assert_eq!(
-        syscall(&mut k, &mut t, &m, 2, [file, 0o101, 0o644, 0, 0, 0]),
-        errno(Errno::EACCES)
-    );
-    assert_eq!(
-        syscall(&mut k, &mut t, &m, 133, [file, 0o010644, 0, 0, 0, 0]),
-        errno(Errno::EPERM)
-    );
+    let beyond = put(0xb30, "/pins/none/f");
+    for (number, name, args, error) in [
+        (2, file, [0o101, 0o644], Errno::EOPNOTSUPP),
+        (2, file, [0o301, 0o644], Errno::EOPNOTSUPP),
+        (2, pinned, [0o101, 0o644], Errno::EIO),
+        (2, pinned, [0o301, 0o644], Errno::EEXIST),
+        (2, beyond, [0o101, 0o644], Errno::ENOENT),
+        (133, file, [0o100644, 0], Errno::EOPNOTSUPP),
+        (133, file, [0o644, 0], Errno::EOPNOTSUPP),
+        (133, file, [0o010644, 0], Errno::EPERM),
+    ] {
+        let got = syscall(
+            &mut k,
+            &mut t,
+            &m,
+            number,
+            [name, args[0], args[1], 0, 0, 0],
+        );
+        assert_eq!(got, errno(error), "{number} {name:#x} {args:?}");
+    }
     assert_eq!(
         syscall(&mut k, &mut t, &m, 2, [pinned, 0, 0, 0, 0, 0]),
         errno(Errno::EIO)

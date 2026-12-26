@@ -1271,6 +1271,9 @@ const LPM_KEY_MAX: u32 = bpf_trie::PREFIX as u32 + 256;
 /// pointers, the prefix length and the flags; the same in Linux 7.0 and
 /// master.
 const LPM_NODE: u64 = 24;
+/// Where an element's data is in its node, as the memory of tries on master
+/// has it.
+const LPM_DATA_AT: u64 = 20;
 /// `LPM_VAL_SIZE_MAX`: `KMALLOC_MAX_SIZE` (4 MiB with SLUB on x86-64) less
 /// the most data and the node.
 const LPM_VALUE_MAX: u32 = (1 << 22) - 256 - LPM_NODE as u32;
@@ -1881,8 +1884,10 @@ impl Map {
         // `trie_mem_usage`: its elements' nodes, with their data and value,
         // and nothing for its header or intermediate nodes.
         if self.kind == TYPE_LPM_TRIE {
-            let node = LPM_NODE + u64::from(self.key_size) - bpf_trie::PREFIX as u64;
-            return (node + u64::from(self.value_size)) * self.len() as u64;
+            let data = u64::from(self.key_size) - bpf_trie::PREFIX as u64;
+            // Master has the value 8-byte aligned (6856b42055e0).
+            let value = (LPM_DATA_AT + data).next_multiple_of(8);
+            return (value + u64::from(self.value_size)) * self.len() as u64;
         }
         let element = hash_element(self.kind, self.key_size, self.value_size);
         let table = HASH_HEADER + BUCKET * buckets(self.max_entries);
@@ -3765,15 +3770,35 @@ mod tests {
         assert_eq!(trie.memory(), 0);
         trie.set(&prefix([10, 0, 0, 0], 24), vec![1; 4], 0).unwrap();
         trie.set(&prefix([10, 0, 1, 0], 24), vec![2; 4], 0).unwrap();
-        // Two nodes of 24 bytes, 4 of data and 4 of value; the
+        // Two nodes of 20 bytes, 4 of data and 4 of value; the
         // intermediate node between them is not counted.
-        assert_eq!(trie.memory(), 64);
+        assert_eq!(trie.memory(), 56);
         assert_eq!(
             trie.set(&prefix([10, 0, 0, 0], 24), vec![3; 4], F_LOCK),
             Err(Errno::EINVAL)
         );
         trie.remove(&prefix([10, 0, 0, 0], 24)).unwrap();
-        assert_eq!(trie.memory(), 32);
+        assert_eq!(trie.memory(), 28);
+        // Of one element, by the bytes of its data and of its value.
+        for (data, value, bytes) in [
+            (1, 1, 25),
+            (4, 9, 33),
+            (5, 1, 33),
+            (8, 4, 36),
+            (12, 4096, 4128),
+            (13, 1, 41),
+            (17, 1, 41),
+            (32, 7, 63),
+            (256, 1, 281),
+        ] {
+            let flags = flag::NO_PREALLOC;
+            let mut trie = shaped(TYPE_LPM_TRIE, 4, value, flags, &Arc::default(), 1);
+            trie.key_size = 4 + data;
+            *trie.elements() = elements(TYPE_LPM_TRIE, 4 + data, 4, trie.flags, 2);
+            let key = [&(8 * data).to_le_bytes()[..], &vec![1; data as usize]].concat();
+            trie.set(&key, vec![1; value as usize], 0).unwrap();
+            assert_eq!(trie.memory(), bytes, "{data} and {value}");
+        }
     }
 
     #[test]

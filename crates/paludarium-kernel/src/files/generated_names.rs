@@ -4,7 +4,8 @@
 //! finds no name it does not have, `ENOENT`, where devtmpfs has a negative
 //! dentry), the trailing slashes, the permission to write the directory
 //! (`may_create`, `may_delete`) and then the directory's operation, which
-//! procfs and devpts do not have (`EPERM`).
+//! procfs and devpts do not have (`EPERM`, and `EOPNOTSUPP` for a new
+//! regular file of devpts, as on master, 48bcdb86d9ff).
 //!
 //! The directory's permission is procfs's own: a process's directory and
 //! a thread's are immutable (`S_IMMUTABLE`, `EPERM` before any mode), a
@@ -347,19 +348,23 @@ fn removed(c: &Context<'_>, name: &Name, directory_call: bool) -> Result<(), Err
     Err(Errno::EPERM)
 }
 
-/// `mkdir` (`directory_call` true), `mknod` and `symlink` of the name
+/// What a call makes, as far as a directory without an operation for it
+/// answers in its own way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum New {
+    Directory,
+    /// A regular file.
+    File,
+    Other,
+}
+
+/// `mkdir`, `mknod` and `symlink` (of a `new` name) of the name
 /// `raw` resolves to at `p`, when it is in a generated directory: Linux's
 /// error. None for a name elsewhere, or one in `/dev` the kernel does not
 /// make ([`added`]), which devtmpfs makes as any file system does.
 ///
 /// `request` is Landlock's right to make it.
-pub(crate) fn make(
-    c: &Context<'_>,
-    raw: &[u8],
-    p: &[u8],
-    directory_call: bool,
-    request: u64,
-) -> Option<Errno> {
+pub(crate) fn make(c: &Context<'_>, raw: &[u8], p: &[u8], new: New, request: u64) -> Option<Errno> {
     if top(raw, p).is_some() {
         return Some(Errno::EEXIST);
     }
@@ -367,14 +372,10 @@ pub(crate) fn make(
     if added(c, &name) {
         return None;
     }
-    Some(
-        made(c, &name, directory_call, request)
-            .err()
-            .unwrap_or(Errno::ENOENT),
-    )
+    Some(made(c, &name, new, request).err().unwrap_or(Errno::ENOENT))
 }
 
-fn made(c: &Context<'_>, name: &Name, directory_call: bool, request: u64) -> Result<(), Errno> {
+fn made(c: &Context<'_>, name: &Name, new: New, request: u64) -> Result<(), Errno> {
     let dir = directory(c, name)?;
     if name.last != Last::Name {
         return Err(Errno::EEXIST);
@@ -384,7 +385,7 @@ fn made(c: &Context<'_>, name: &Name, directory_call: bool, request: u64) -> Res
     }
     // `filename_create`: a name that is not there ends in no slash unless
     // a directory is made.
-    if name.trailing && !directory_call {
+    if name.trailing && new != New::Directory {
         return Err(Errno::ENOENT);
     }
     writable_mount(c, name)?;
@@ -392,7 +393,11 @@ fn made(c: &Context<'_>, name: &Name, directory_call: bool, request: u64) -> Res
     // `may_create_dentry`, then devpts has no operation to make a name.
     allowed(c, &name.dir, &dir, MAY_WRITE | MAY_EXEC)?;
     if name.holder == Holder::Devpts {
-        return Err(Errno::EPERM);
+        return Err(if new == New::File {
+            Errno::EOPNOTSUPP
+        } else {
+            Errno::EPERM
+        });
     }
     Ok(())
 }
@@ -823,7 +828,7 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> 
         landlock_name(c, &name.path, crate::landlock::MAKE_REG)?;
         allowed(c, &name.dir, &dir, MAY_WRITE | MAY_EXEC)?;
         Err(if name.holder == Holder::Devpts {
-            Errno::EACCES
+            Errno::EOPNOTSUPP
         } else {
             Errno::ENOENT
         })

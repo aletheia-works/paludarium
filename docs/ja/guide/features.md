@@ -5377,7 +5377,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ディレクトリ、最後の名前が `.` か `..` であること（`EEXIST`、`EISDIR`、`EINVAL`、
   `ENOTEMPTY`、`EBUSY`）、名前を探すこと（procfs は持たない名前を見つけず `ENOENT`、ある
   名前を作るのは `EEXIST`）、末尾のスラッシュ（`ENOTDIR`、`EISDIR`）、ディレクトリに書く
-  許可の順で、最後は `EPERM` です。procfs と devpts にはそうした操作がなく、ここでは `/dev` の
+  許可の順で、最後は `EPERM` です（devpts と `/sys` の新しい普通のファイルは
+  `EOPNOTSUPP`）。procfs と devpts にはそうした操作がなく、ここでは `/dev` の
   カーネル自身の名前もそうだからです（root が `/dev` に足す名前は、ほかのファイルシステムと同じく
   進みます）。`/proc`、
   `/dev`、ほかのファイルシステムのあいだの `link` と `rename` は、まず `EXDEV` です。許可は
@@ -7318,8 +7319,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   同じプレフィックスを消し（なければ `ENOENT`）、`LOOKUP_AND_DELETE_ELEM` とそのバッチは
   `ENOTSUPP` で、ほかのバッチのコマンドは次のキーをたどります。`CAP_BPF` と
   `BPF_F_NO_PREALLOC` が要り、フラグはそれと `BPF_F_NUMA_NODE` とアクセスのものだけで、
-  値は 1 バイトから 4 MiB より 280 バイト小さい大きさまでです（`EINVAL`）。メモリは要素ごとに
-  24 バイトとデータと値で、ヘッダーと中間のノードは数えません。
+  値は 1 バイトから 4 MiB より 280 バイト小さい大きさまでです（`EINVAL`）。メモリは要素ごとに、
+  20 バイトとデータを 8 バイト単位に切り上げたものと値で、ヘッダーと中間のノードは数えません。
   `BPF_MAP_TYPE_ARRAY_OF_MAPS` と `BPF_MAP_TYPE_HASH_OF_MAPS` は、Linux の `map_in_map.c` と
   同じくほかのマップを持ちます。値は 4 バイトのディスクリプタで（ほかの大きさは `EINVAL`）、
   `inner_map_fd` のマップが、持つマップの手本になります（ディスクリプタがなければ `EBADF`、
@@ -7377,7 +7378,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   要りません。ファイルを開くと `EIO` で、これは Linux の `bpffs_obj_fops` がプログラムと、
   見せる BTF のないマップに返すものです。
   ディレクトリは `bpf_dir_iops` と同じくディレクトリ、シンボリックリンク、ハードリンク、
-  名前の変更を作り、ほかのファイルは作りません。新しい通常のファイルは `EACCES`、ノード
+  名前の変更を作り、ほかのファイルは作りません。新しい通常のファイルは `EOPNOTSUPP`、ノード
   （FIFO、ソケットの `bind`）は `EPERM`、`O_TMPFILE` は `EOPNOTSUPP` です。ない名前で
   ドットを含むものは、モードのビットがあるディレクトリでそれを探すどの経路でも `EPERM` で、
   `stat`、`open`、`unlink` でもそうです（`bpf_lookup`）。そこへの経路の `EACCES` が先です。

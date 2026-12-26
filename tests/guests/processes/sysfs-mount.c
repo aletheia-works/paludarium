@@ -72,7 +72,8 @@ static void uses(const char *label, const char *dir) {
     printf("%s:", label);
     snprintf(path, sizeof path, "%s/new", dir);
     printf(" mkdir=%d", failed(mkdir(path, 0755)));
-    printf(" create=%d", failed(open(path, O_CREAT | O_WRONLY, 0644)));
+    /* A new file is EOPNOTSUPP on master after 7.4 and was EACCES: the unit
+       tests have it. */
     snprintf(path, sizeof path, "%s/kernel", dir);
     printf(" rmdir=%d", failed(rmdir(path)));
     printf(" chmod=%d", failed(chmod(path, 0755)));

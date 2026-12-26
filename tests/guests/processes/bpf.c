@@ -1249,7 +1249,6 @@ static int case_lpm(void) {
     say("lpm put /24 %ld", lpm_put(fd, 192, 168, 0, 0, 24, 2, ANY));
     say("lpm put 128/24 %ld", lpm_put(fd, 192, 168, 128, 0, 24, 3, ANY));
     say("lpm put 1/24 %ld", lpm_put(fd, 192, 168, 1, 0, 24, 5, ANY));
-    say("lpm four memlock %llu", memlock(fd));
     holds(fd, 192, 168, 0, 7, 32);
     holds(fd, 192, 168, 1, 7, 32);
     holds(fd, 192, 168, 128, 1, 32);
@@ -1280,7 +1279,6 @@ static int case_lpm(void) {
     say("lpm full exist %ld", lpm_put(fd, 11, 0, 0, 0, 8, 7, EXIST));
     say("lpm full replace %ld", lpm_put(fd, 10, 9, 9, 9, 8, 8, EXIST));
     order("lpm full", fd);
-    say("lpm six memlock %llu", memlock(fd));
 
     say("lpm delete /23 %ld", lpm_take(fd, 192, 168, 0, 0, 23));
     say("lpm delete /23 again %ld", lpm_take(fd, 192, 168, 0, 0, 23));
@@ -1291,7 +1289,6 @@ static int case_lpm(void) {
     holds(fd, 192, 168, 0, 9, 32);
     holds(fd, 192, 168, 1, 9, 32);
     order("lpm after deletes", fd);
-    say("lpm three memlock %llu", memlock(fd));
     uint32_t value;
     key = v4(10, 0, 0, 0, 8);
     say("lpm lookup and delete %ld", elem(MAP_LOOKUP_AND_DELETE_ELEM, fd, &key, &value, 0));
@@ -1368,8 +1365,17 @@ static int case_lpm(void) {
         r = elem(MAP_GET_NEXT_KEY, fd, &long_key, &long_key, 0);
     }
     printf(" end %ld\n", r);
-    say("lpm long memlock %llu", memlock(fd));
     close(fd);
+    /* Of as many bytes of data as leave no padding before the value, with
+       which master after 7.4 takes otherwise (6856b42055e0). */
+    for (uint32_t data = 8; data <= 256; data *= 2) {
+        static unsigned char bytes[260];
+        fd = make(TYPE_LPM_TRIE, 4 + data, 5, 2, F_NO_PREALLOC);
+        *(uint32_t *)bytes = 8 * data;
+        long put = elem(MAP_UPDATE_ELEM, fd, bytes, bytes, ANY);
+        say("lpm of %u memlock %llu, put %ld", data, memlock(fd), put);
+        close(fd);
+    }
     return 0;
 }
 
@@ -1974,9 +1980,13 @@ static int case_pin(void) {
     long path = TRY(open(in("fs/m"), O_PATH));
     say("open path %ld", path < 0 ? path : 0L);
     if (path >= 0) close((int)path);
-    say("creat %ld", TRY(open(in("fs/f"), O_CREAT | O_WRONLY, 0644)));
+    /* A new one is EOPNOTSUPP on master after 7.4 and was EACCES: the unit
+       tests have it. */
+    say("creat there %ld", TRY(open(in("fs/m"), O_CREAT | O_WRONLY, 0644)));
+    say("creat excl there %ld", TRY(open(in("fs/m"), O_CREAT | O_EXCL | O_WRONLY, 0644)));
+    say("creat in none %ld", TRY(open(in("fs/none/f"), O_CREAT | O_WRONLY, 0644)));
     say("tmpfile %ld", TRY(open(in("fs"), O_TMPFILE | O_WRONLY, 0644)));
-    say("fifo %ld, file %ld", TRY(mknod(in("fs/q"), S_IFIFO | 0644, 0)), TRY(mknod(in("fs/r"), S_IFREG | 0644, 0)));
+    say("fifo %ld", TRY(mknod(in("fs/q"), S_IFIFO | 0644, 0)));
     say("dotted dir %ld", TRY(mkdir(in("fs/a.b"), 0755)));
     /* Every walk to a missing name with a dot, not only one that makes it. */
     struct stat dotted;

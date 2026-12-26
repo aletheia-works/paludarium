@@ -2860,9 +2860,13 @@ still follow 7.0 and are moving to master
   a descriptor's place does not follow them. Being implemented: most
   events of the message queue file system do not come, where Linux tells a
   queue's watch and its directory's of each queue made, opened (by `mq_open`
-  too), read, changed, closed and removed; and a second
+  too), read, changed, closed and removed; a second
   `inotify_add_watch` of a file of `/proc/<pid>/net` gives the first watch
-  again, where Linux, whose name leads to a new inode by then, makes another.
+  again, where Linux, whose name leads to a new inode by then, makes another;
+  and of the files the kernel makes in `/proc` and `/dev`, a `truncate` by a
+  path and a change of the mode, the owner or the times tell no watch, where
+  Linux tells the file's and its directory's (`IN_MODIFY`, `IN_ATTRIB`, or
+  `IN_ACCESS` for the access time alone).
 - **`sendfile`, `splice` and `mmap` of the kernel's own files, in part**: being
   implemented. From `/proc/<pid>/stat`, `comm` and the files of
   `/proc/<pid>/net` they move bytes, where Linux gives `EINVAL`; `sendfile`
@@ -2957,7 +2961,10 @@ still follow 7.0 and are moving to master
   listed once the lock it waited for has gone.
 - **File leases, in part**: delegations (`F_GETDELEG` and `F_SETDELEG`) are
   `EINVAL`.
-- **fanotify, in part**: `FAN_PRE_ACCESS` is `EOPNOTSUPP` (no file system here
+- **fanotify, in part**: being implemented: of the files the kernel makes in
+  `/proc` and `/dev`, a group hears only of reads and writes, by a mark on the
+  file itself, and a group that reports descriptors gets `ENOENT` as it reads the
+  event, where Linux gives it the file. `FAN_PRE_ACCESS` is `EOPNOTSUPP` (no file system here
   allows it), and `FAN_FS_ERROR` never comes, as no file system here
   reports errors. Linux's ext4 reports them, and since 7.0 its XFS, Btrfs,
   F2FS, iomap's I/O and fsverity do too, through `fserror_report`; its

@@ -20022,6 +20022,96 @@ mod inotify {
         assert_eq!(f.ret(3, &[slave]), 0);
         assert_eq!(masks(&mut f, ifd), [0x20, 8]);
     }
+    /// A system call holds the file another thread closes meanwhile: its read
+    /// is told, and then the close as the call ends.
+    #[test]
+    fn a_close_waits_for_the_call_that_uses_the_file() {
+        let mut f = fixture();
+        let told = |f: &mut Fixture, path: &[u8], sharing: bool| {
+            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+            let name = put(f, DATA + 0x400, path);
+            assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
+            let fd = f.ret(2, &[name, 0, 0]);
+            let shared = sharing.then(|| f.kernel.files.for_clone(true, false).unwrap());
+            let call = crate::made_events::Holding::new();
+            f.kernel.files.descriptor(fd).unwrap();
+            // Another thread's call.
+            std::thread::scope(|s| s.spawn(|| assert_eq!(f.ret(3, &[fd]), 0)).join().unwrap());
+            let held = crate::made_events::held(fd as u32).is_some();
+            drop(call);
+            drop(shared);
+            let masks: Vec<u32> = events(f, ifd).iter().map(|e| e.1).collect();
+            assert_eq!(masks, [0x20, 0x10]);
+            held
+        };
+        let fifo = put(&f, DATA + 0x400, b"/tmp/fifo");
+        assert_eq!(f.ret(133, &[fifo, 0o10600, 0]), 0);
+        // One end is open, so that the opens below do not wait.
+        assert!((f.ret(2, &[fifo, 2, 0]) as i64) >= 0);
+        for path in [&b"/dev/full"[..], b"/tmp/fifo"] {
+            assert!(told(&mut f, path, true));
+            // No other thread can close it: nothing is kept.
+            assert!(!told(&mut f, path, false));
+        }
+    }
+    /// `IN_EXCL_UNLINK` keeps the events of a process's file whose name a
+    /// lookup found gone, here an `fdinfo`'s, from the watch.
+    #[test]
+    fn a_file_the_kernel_makes_whose_name_is_gone_is_not_told_with_excl_unlink() {
+        const EXCL_UNLINK: u64 = 0x0400_0000;
+        let mut f = fixture();
+        let of = f.ret(2, &[put(&f, DATA + 0x400, b"/dev/null"), 0, 0]);
+        let path = format!("/proc/self/fdinfo/{of}");
+        let name = put(&f, DATA + 0x400, path.as_bytes());
+        let directory = put(&f, DATA + 0x500, b"/proc/self/fdinfo");
+        let watches = [
+            (name, 0),
+            (name, EXCL_UNLINK),
+            (directory, 0),
+            (directory, EXCL_UNLINK),
+        ]
+        .map(|(at, more)| {
+            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+            assert_eq!(f.ret(ADD, &[ifd, at, 0xfff | more]), 1);
+            ifd
+        });
+        let told = |f: &mut Fixture, masks: [&[u32]; 4]| {
+            for (ifd, expected) in watches.into_iter().zip(masks) {
+                let got: Vec<u32> = events(f, ifd).iter().map(|e| e.1).collect();
+                assert_eq!(got, expected);
+            }
+        };
+        let fd = f.ret(2, &[name, 0, 0]);
+        told(&mut f, [&[0x20]; 4]);
+        assert_eq!(f.ret(3, &[of]), 0);
+        // access: ENOENT.
+        assert_eq!(f.ret(21, &[name, 0]), errno(Errno::ENOENT));
+        assert_eq!(f.ret(3, &[fd]), 0);
+        told(&mut f, [&[0x10], &[], &[0x10], &[]]);
+    }
+    /// `readv`, `preadv` and `preadv2` that read nothing are an access of an
+    /// ordinary file too, and `read` and `pread64` are not.
+    #[test]
+    fn a_vectored_read_of_nothing_is_an_access() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x400, b"/tmp/empty");
+        let fd = f.ret(2, &[name, 0o102, 0o600]);
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
+        let part = [BUF.to_le_bytes(), 4u64.to_le_bytes()].concat();
+        f.mem.write(GuestAddr(DATA + 0x700), &part).unwrap();
+        for (call, args, told) in [
+            (0, [fd, BUF, 4, 0, 0, 0], false),
+            (17, [fd, BUF, 4, 0, 0, 0], false),
+            (19, [fd, DATA + 0x700, 1, 0, 0, 0], true),
+            (295, [fd, DATA + 0x700, 1, 0, 0, 0], true),
+            (327, [fd, DATA + 0x700, 1, 0, 0, 0], true),
+        ] {
+            assert_eq!(f.ret(call, &args), 0, "{call}");
+            let got: Vec<u32> = events(&mut f, ifd).iter().map(|e| e.1).collect();
+            assert_eq!(got, vec![1; usize::from(told)], "{call}");
+        }
+    }
     /// An open that writes closes with `IN_CLOSE_WRITE`, one that empties
     /// the file is a change of it too, though not of a device, and a watch
     /// put on after the open hears of the close.

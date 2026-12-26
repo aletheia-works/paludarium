@@ -10,6 +10,7 @@ use crate::proc_mounts::View;
 use crate::processes::TaskRef;
 use crate::syscalls::Context;
 use paludarium_vfs::{FileHandle, FileSystem};
+use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
 /// Tells the watches of an open file of what is done with it. A descriptor
@@ -100,25 +101,14 @@ impl Opened {
             return;
         };
         let device = crate::files::made_device(&*self.fs, &self.path, &*file, self.view.as_deref());
-        let mount = if notify.fan.active() {
-            crate::files::mount_id_in(&*self.fs, device, stat.mode, &self.path, None)
-        } else {
-            0
-        };
-        let opener = || {
-            let (path, view) = (self.path.clone(), self.view.clone());
-            Arc::new(move |c: &mut Context<'_>, flags| {
-                crate::files::open_made(c, &path, view.clone(), flags)
-            }) as crate::fanotify::Opener
-        };
+        let path = crate::permissions::trimmed(&self.path);
+        let name = &path[(above(path).len() + 1).min(path.len())..];
         notify.made_event(
-            &self.path,
-            self.directory().map(|inode| (device, inode)),
+            self.directory().map(|inode| ((device, inode), name)),
             (device, &stat),
-            crate::files::made_kind(&self.path),
             matches!(self.of, Of::Task(..)) && crate::files::in_net(&self.path),
             mask,
-            opened.then_some((mount, &opener)),
+            (opened, crate::files::name_gone(&*file, &self.path)),
         );
     }
     /// The number of the inode of the directory that holds the file: none
@@ -161,6 +151,44 @@ impl Drop for Opened {
             CLOSE_NOWRITE
         });
     }
+}
+thread_local! {
+    /// The open files whose watches may hear of the system call running on
+    /// this thread, by their descriptors; none while no call runs.
+    static HELD: RefCell<Option<Vec<(u32, Descriptor)>>> = const { RefCell::new(None) };
+}
+/// While a system call runs, which keeps the files [`hold`] is given.
+pub(crate) struct Holding(());
+impl Holding {
+    pub(crate) fn new() -> Self {
+        HELD.with(|held| *held.borrow_mut() = Some(Vec::new()));
+        Self(())
+    }
+}
+impl Drop for Holding {
+    fn drop(&mut self) {
+        // Their closes are told with the list free again.
+        let held = HELD.with(|held| held.borrow_mut().take());
+        drop(held);
+    }
+}
+/// Keeps `d`, the open file of `fd`, until the running system call ends.
+pub(crate) fn hold(fd: u32, d: &Descriptor) {
+    HELD.with(|held| {
+        if let Some(held) = &mut *held.borrow_mut()
+            && !held.iter().any(|(n, _)| *n == fd)
+        {
+            held.push((fd, d.clone()));
+        }
+    });
+}
+/// The file [`hold`] keeps of `fd`.
+pub(crate) fn held(fd: u32) -> Option<Descriptor> {
+    HELD.with(|held| {
+        let held = held.borrow();
+        let (_, d) = held.as_ref()?.iter().find(|(n, _)| *n == fd)?;
+        Some(d.clone())
+    })
 }
 /// The directory of `path`.
 fn above(path: &[u8]) -> &[u8] {

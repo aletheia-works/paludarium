@@ -1097,8 +1097,10 @@ mod linux {
         listen_connect_unix => ("listen-connect-unix", "listen-connect", root),
         // Of files that take CAP_SYS_ADMIN too, such as a BPF map.
         lseek_whence => ("lseek-whence", "lseek-whence", root),
-        // Marks files for fanotify, which takes CAP_SYS_ADMIN.
+        // Opens files that no one may write for writing (CAP_DAC_OVERRIDE).
         made_events => ("made-events", "made-events", root),
+        // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        made_events_more => ("made-events-more", "made-events-more", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         mapped_source => ("mapped-source", "mapped-source", root),
         // Makes a network namespace (CAP_SYS_ADMIN).

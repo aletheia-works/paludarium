@@ -3542,7 +3542,10 @@ impl Kernel {
         };
         aio::progress(&ctx);
         ctx.files.call_begins();
-        let outcome = handler(&mut ctx, args);
+        let outcome = {
+            let _held = made_events::Holding::new();
+            handler(&mut ctx, args)
+        };
         ctx.files.call_ends();
         // What the call made ready completes the polls that wait for it,
         // in any process, before the call returns.

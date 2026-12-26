@@ -31,8 +31,9 @@ pub const NUMBERS: &[u64] = &[
 #[derive(Clone)]
 pub(crate) struct Descriptor {
     /// What tells the watches of a file the kernel makes in `/proc` or `/dev`
-    /// what is done with its open file description, and of its last close,
-    /// while `file` is there still.
+    /// what is done with its open file description, and of its last close.
+    /// Before `file`, as fields are dropped in order: it asks the file, which
+    /// it holds weakly, for its status as it tells of the close.
     told: Option<Arc<dyn crate::made_events::Tell>>,
     pub(crate) file: Arc<dyn FileHandle>,
     /// The path it was opened at, from the machine's root.
@@ -2252,6 +2253,7 @@ impl Files {
             .get(&(fd as u32))
             .cloned()
             .ok_or(Errno::EBADF)?;
+        self.hold(fd, &d);
         crate::proc_mounts::enter(d.proc_view.clone());
         // Its mount is the one it was opened through, with the flags that
         // has now.
@@ -2264,6 +2266,17 @@ impl Files {
         }
         Ok(d)
     }
+    /// Keeps `d` for the running system call, where another thread may close
+    /// `fd` meanwhile, as `fdget` takes a reference then: its watches hear of
+    /// the close once the call is done with it. Of another file a path
+    /// opened, a FIFO as well, only while anything watches.
+    fn hold(&self, fd: u64, d: &Descriptor) {
+        if (d.told.is_some() || !d.path.is_empty() && self.caches.notify.watching())
+            && Arc::strong_count(&self.fds) > 1
+        {
+            crate::made_events::hold(fd as u32, d);
+        }
+    }
     /// The file of descriptor `fd`, as [`Self::descriptor`] finds it, for a
     /// call that asks for nothing else of it.
     fn file_of(&self, fd: u64) -> Result<Arc<dyn FileHandle>, Errno> {
@@ -2273,6 +2286,7 @@ impl Files {
             drop(fds);
             return Ok(self.descriptor(fd)?.file);
         }
+        self.hold(fd, d);
         let (file, view) = (Arc::clone(&d.file), d.proc_view.clone());
         drop(fds);
         crate::proc_mounts::enter(view);
@@ -10643,8 +10657,9 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 }
 /// The inotify events of a call that read or wrote files, as Linux's
 /// `fsnotify_access` and `fsnotify_modify` follow them: a read or write that
-/// moved bytes, a `readv` that read none too, `sendfile` and `copy_file_range` (the input's, then the
-/// output's), `splice` (the output's first, as `do_splice` has it), `tee`
+/// moved bytes, a `readv`, `preadv` or `preadv2` that read none too,
+/// `sendfile` and `copy_file_range` (the input's, then the output's),
+/// `splice` (the output's first, as `do_splice` has it), `tee`
 /// and `vmsplice` that moved bytes (a write end's `IN_MODIFY`, a read end's
 /// `IN_ACCESS`), a `fallocate` that succeeded, and every `getdents` and
 /// `getdents64` that reached `iterate_dir` (one with too small a buffer too).
@@ -10682,7 +10697,10 @@ fn accessed(c: &Context<'_>, n: u64, a: [u64; 6], result: &Result<u64, Errno>) {
 /// (`fsnotify_file`). A pipe, a socket or another file no path opened has
 /// none, as Linux's pseudo files are `FMODE_NONOTIFY`.
 pub(crate) fn notify_descriptor(c: &Context<'_>, fd: u64, mask: u32) {
-    if let Ok(d) = c.files.descriptor(fd) {
+    // The file the call held, though its descriptor is closed by now.
+    if let Some(d) = crate::made_events::held(fd as u32) {
+        notify_open(c, &d, mask);
+    } else if let Ok(d) = c.files.descriptor(fd) {
         notify_open(c, &d, mask);
     }
 }
@@ -10691,9 +10709,20 @@ pub(crate) fn notify_descriptor(c: &Context<'_>, fd: u64, mask: u32) {
 pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
     if let Some(told) = &d.told {
         told.tell(mask);
+        // fanotify's groups hear of its reads and writes alone, by its path.
+        if let Ok(stat) = d.file.stat() {
+            let fs = c.files.fs();
+            c.files.caches.notify.fan_event(
+                (&*fs, &d.path, false),
+                descriptor_device(c, d),
+                &stat,
+                mask,
+                &|| crate::fanotify::path_opener(&fs, &d.path),
+            );
+        }
         return;
     }
-    // One a fanotify event gave (`FMODE_NONOTIFY`), or that never tells.
+    // One that never tells.
     if tells_as_made(d).is_some() {
         return;
     }
@@ -14409,6 +14438,21 @@ fn tells_as_made(d: &Descriptor) -> Option<bool> {
         _ => Some(true),
     }
 }
+/// Whether the name `path` of the open file `file` the kernel made is gone
+/// (`d_unlinked`): its task is, or a lookup found it so.
+pub(crate) fn name_gone(file: &dyn FileHandle, path: &[u8]) -> bool {
+    let any = file.as_any();
+    any.and_then(crate::proc::task_inode)
+        .is_some_and(|inode| inode.unlinked())
+        || any
+            .and_then(|any| any.downcast_ref::<crate::proc::OwnDirectory>())
+            .and_then(crate::proc::OwnDirectory::task)
+            .is_some_and(|task| {
+                below_task(path).is_some_and(|below| {
+                    task.unlinked(&below) || unlinked_with_task(&below) && task.gone()
+                })
+            })
+}
 /// The device of the open file `file` the kernel made at `path`, in the proc
 /// file system `view` if not its own.
 pub(crate) fn made_device(
@@ -14434,17 +14478,6 @@ pub(crate) fn made_device(
 pub(crate) fn in_net(path: &[u8]) -> bool {
     path.windows(5).any(|part| part == b"/net/") && !path.starts_with(b"/proc/sys/")
 }
-/// The file system (`f_type`) of the file the kernel makes at `path`.
-pub(crate) fn made_kind(path: &[u8]) -> u64 {
-    use crate::devices::Entry;
-    if in_proc(path) {
-        return PROC_SUPER_MAGIC;
-    }
-    match crate::devices::entry(path) {
-        Some(Entry::Pts | Entry::Slave(_) | Entry::Ptmx { devpts: true }) => DEVPTS_SUPER_MAGIC,
-        _ => paludarium_vfs::TMPFS_MAGIC,
-    }
-}
 /// Fills number `n` with the slave `file` at `path` that an open with `flags`
 /// of its master's (`TIOCGPTPEER`) gave, at the place `shown` if its devpts
 /// is mounted elsewhere, and tells the watches of the slave.
@@ -14462,20 +14495,6 @@ pub(crate) fn fill_peer(
     };
     d.told = made_opened(c, &d, flags);
     c.files.fill(n, d);
-}
-/// Opens the file the kernel makes at `path`, in the proc file system `view`
-/// or the kernel's own, for the descriptor a fanotify event gives.
-pub(crate) fn open_made(
-    c: &mut Context<'_>,
-    path: &[u8],
-    view: Option<Arc<crate::proc_mounts::View>>,
-    flags: u32,
-) -> Result<Arc<dyn FileHandle>, Errno> {
-    let before = crate::proc_mounts::current();
-    crate::proc_mounts::restore(view);
-    let opened = crate::page_cache::nonotify(flags, || open_path(c, path, flags, 0));
-    crate::proc_mounts::restore(before);
-    opened.map(|(file, _)| file)
 }
 /// Whether `p`, a path of `/proc` or `/dev` to be opened as a directory, is
 /// that of another file: a link of a process (`fd/N`, `exe`, `map_files`),

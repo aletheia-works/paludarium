@@ -447,7 +447,7 @@ impl Closing {
             };
             if !file.notify_event(told) {
                 notify.file_event(None, self.device, &self.node, mask, None, &|| {
-                    Arc::new(|_: &mut Context<'_>, _| Err(Errno::ENOENT)) as crate::fanotify::Opener
+                    Arc::new(|_| Err(Errno::ENOENT)) as crate::fanotify::Opener
                 });
             }
             return;
@@ -545,7 +545,6 @@ impl Named {
             kind: self.parent_kind,
             directory: true,
             regular: false,
-            unheard: false,
         })
     }
 }
@@ -558,9 +557,9 @@ pub(crate) struct Found {
     /// is a regular file.
     kind: u64,
     regular: bool,
-    /// Its own watches hear nothing of it, only its directory's: they are
-    /// on an inode its name led to before.
-    unheard: bool,
+    /// Only fanotify's groups hear of it here, as the watches did from
+    /// [`Notify::made_event`].
+    fan_only: bool,
 }
 impl Found {
     fn of(device: u64, stat: &FileStat, kind: u64) -> Self {
@@ -570,7 +569,7 @@ impl Found {
             links: stat.links,
             kind,
             regular: stat.mode & 0o170000 == 0o100000,
-            unheard: false,
+            fan_only: false,
         }
     }
     fn object(self) -> crate::fanotify::Object {
@@ -579,7 +578,6 @@ impl Found {
             kind: self.kind,
             directory: self.directory,
             regular: self.regular,
-            unheard: self.unheard,
         }
     }
     fn isdir(self) -> u32 {
@@ -713,24 +711,22 @@ impl Notifier {
         let parent = named
             .filter(|_| to_directory)
             .and_then(|named| named.parent.map(|p| (p, named)));
-        for instance in self.instances() {
-            if let Some(parent) = parent {
-                instance.report(parent.0, mask | file.isdir(), &parent.1.name, 0, unlinked);
-            }
-            if !file.unheard {
+        if !file.fan_only {
+            for instance in self.instances() {
+                if let Some(parent) = parent {
+                    instance.report(parent.0, mask | file.isdir(), &parent.1.name, 0, unlinked);
+                }
                 instance.report(file.key, mask | file.isdir(), b"", 0, unlinked);
             }
-        }
-        // dnotify's marks, as `fsnotify_handle_event` tells them: the
-        // directory's with the name, then the file's own.
-        if let Some((parent, _)) = parent {
-            self.dn.event(
-                parent,
-                mask | file.isdir() | crate::fanotify::EVENT_ON_CHILD,
-                true,
-            );
-        }
-        if !file.unheard {
+            // dnotify's marks, as `fsnotify_handle_event` tells them: the
+            // directory's with the name, then the file's own.
+            if let Some((parent, _)) = parent {
+                self.dn.event(
+                    parent,
+                    mask | file.isdir() | crate::fanotify::EVENT_ON_CHILD,
+                    true,
+                );
+            }
             self.dn.event(file.key, mask | file.isdir(), false);
         }
         if self.fan.active() {
@@ -799,7 +795,7 @@ impl Notifier {
             links: 0,
             kind: paludarium_vfs::TMPFS_MAGIC,
             regular: true,
-            unheard: false,
+            fan_only: false,
         };
         if pending.insert(key, file).is_none() {
             self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -988,7 +984,7 @@ impl Notifier {
         stat: &FileStat,
         mask: u32,
     ) {
-        self.of_file(place, device, stat, mask, None);
+        self.of_file(place, device, stat, mask, None, false);
     }
     /// An event of an open file itself (`fsnotify_file`): opening,
     /// closing, reading or writing it. A watch with `IN_EXCL_UNLINK` does
@@ -1005,7 +1001,20 @@ impl Notifier {
         held: Option<u64>,
         opener: &dyn Fn() -> crate::fanotify::Opener,
     ) {
-        self.of_file(place, device, stat, mask, Some((held, opener)));
+        self.of_file(place, device, stat, mask, Some((held, opener)), false);
+    }
+    /// [`Self::file_event`] for fanotify's groups alone.
+    pub(crate) fn fan_event(
+        &self,
+        place: (&dyn FileSystem, &[u8], bool),
+        device: u64,
+        stat: &FileStat,
+        mask: u32,
+        opener: &dyn Fn() -> crate::fanotify::Opener,
+    ) {
+        if self.fan.active() {
+            self.of_file(Some(place), device, stat, mask, Some((None, opener)), true);
+        }
     }
     fn of_file(
         &self,
@@ -1014,6 +1023,7 @@ impl Notifier {
         stat: &FileStat,
         mask: u32,
         opener: Option<(Option<u64>, &dyn Fn() -> crate::fanotify::Opener)>,
+        fan_only: bool,
     ) {
         if mask == 0 || !self.watching() {
             return;
@@ -1033,7 +1043,8 @@ impl Notifier {
         } else {
             0
         };
-        let file = Found::of(device, stat, kind);
+        let mut file = Found::of(device, stat, kind);
+        file.fan_only = fan_only;
         let special = !matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000);
         // An unlinked dentry keeps its name and directory, as it stays with
         // its parent; one whose path no longer names the file (a change the
@@ -1068,35 +1079,39 @@ impl Notifier {
             special && content,
         );
     }
-    /// An event of an open file the kernel makes at `path` (`fsnotify_file`),
-    /// in `directory` by the last name of it, or in none for the root of its
-    /// mount. `kind` is its file system (`f_type`), and `unheard` that its
-    /// own watches hear nothing. `opened` is what an event of the open file
-    /// itself has, its mount and its opener, and none for a change of the
-    /// file (`fsnotify_change`). The rest is as [`Self::file_event`] has it.
-    #[allow(clippy::too_many_arguments)]
+    /// An event of an open file the kernel makes (`fsnotify_file`), or with
+    /// `opened` false a change of it (`fsnotify_change`), for its watches and
+    /// those of `directory`, by its name there. `unheard` keeps it from its
+    /// own, and `unlinked`, that its name is gone, an open file's from those
+    /// with `IN_EXCL_UNLINK`. fanotify's groups do not hear of it here.
     pub(crate) fn made_event(
         &self,
-        path: &[u8],
-        directory: Option<Key>,
+        directory: Option<(Key, &[u8])>,
         (device, stat): (u64, &FileStat),
-        kind: u64,
         unheard: bool,
         mask: u32,
-        opened: Option<(u64, &dyn Fn() -> crate::fanotify::Opener)>,
+        (opened, unlinked): (bool, bool),
     ) {
-        let mut file = Found::of(device, stat, kind);
-        file.unheard = unheard;
-        let name = split(path).map_or(&b""[..], |(_, name)| name);
-        let named = directory.map(|directory| Named {
-            parent: Some(directory),
-            parent_kind: kind,
-            name: name.to_vec(),
-            file: Some(file),
-        });
+        let file = Found::of(device, stat, 0);
         let special = !file.directory && !file.regular;
-        let path = opened.map(|(mount, opener)| (path, mount, opener));
-        self.child(named.as_ref(), file, mask, false, path, special);
+        let mask = mask | file.isdir();
+        let unlinked = opened && unlinked;
+        let directory = directory.filter(|_| !(special && opened && mask & (ACCESS | MODIFY) != 0));
+        for instance in self.instances() {
+            if let Some((directory, name)) = directory {
+                instance.report(directory, mask, name, 0, unlinked);
+            }
+            if !unheard {
+                instance.report(file.key, mask, b"", 0, unlinked);
+            }
+        }
+        if let Some((directory, _)) = directory {
+            self.dn
+                .event(directory, mask | crate::fanotify::EVENT_ON_CHILD, true);
+        }
+        if !unheard {
+            self.dn.event(file.key, mask, false);
+        }
     }
     /// The mask `set_times` reports (`fsnotify_change`): both times is
     /// `IN_ATTRIB`, only the access time `IN_ACCESS`, only the modification

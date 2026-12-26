@@ -1333,28 +1333,3 @@ fn the_open_a_read_makes_for_an_event_breaks_a_lease() {
     assert_eq!(read(0, 0, true), (Err(errno(Errno(4))), 0));
     assert_eq!(read(REPORT_FD_ERROR, 0, true), (Ok(vec![ERESTARTSYS]), 0));
 }
-
-/// An event of a file the kernel makes gives a descriptor of it that can be
-/// read, of which nothing is told.
-#[test]
-fn an_event_of_a_file_the_kernel_makes_opens_it_again() {
-    let mut f = fixture();
-    let fan = f.init(NONBLOCK, 0);
-    let mask = OPEN | ACCESS | CLOSE_NOWRITE;
-    assert_eq!(f.mark(fan, ADD, mask, "/proc/self/stat"), 0);
-    let fd = f.open("/proc/self/stat", 0);
-    let told = |f: &mut Fixture, mask: u64| {
-        let seen = f.read(fan, 4096).unwrap();
-        assert_eq!(seen.iter().map(|e| e.mask).collect::<Vec<_>>(), [mask]);
-        let again = seen[0].fd as u64;
-        assert_eq!(f.link(again), "/proc/1/stat");
-        assert_eq!(f.ret(0, &[again, BUF, 8]), 8);
-        f.close(again);
-        assert_eq!(f.read(fan, 4096).unwrap_err(), errno(Errno::EAGAIN));
-    };
-    told(&mut f, OPEN);
-    assert_eq!(f.ret(0, &[fd, BUF, 8]), 8);
-    told(&mut f, ACCESS);
-    f.close(fd);
-    told(&mut f, CLOSE_NOWRITE);
-}

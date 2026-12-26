@@ -1,17 +1,15 @@
 /* What watches of the files the kernel makes in /proc and /dev hear, compared
-   with Linux: inotify on a file and on its directory, and fanotify on it, of
-   how it was opened, what was done with it and its last close. The files are
+   with Linux: inotify on a file and on its directory, of how it was opened, what
+   was done with it and its last close. The files are
    ones that no other program of the machine opens, and of a directory's events
    only those of the file are shown. A /dev/zero that a mapping of its own keeps
    is not here: 7.0 lets go of it at the unmapping, master at the close. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/fanotify.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -22,11 +20,8 @@
 #ifndef TIOCGPTPEER
 #define TIOCGPTPEER _IO('T', 0x41)
 #endif
-#ifndef FAN_REPORT_DFID_NAME
-#define FAN_REPORT_DFID_NAME 0xc00
-#endif
 
-static int on_it, on_directory, by_fanotify;
+static int on_it, on_directory;
 static char watched[64];
 static void inotify_told(int from) {
     char events[4096] __attribute__((aligned(8)));
@@ -39,24 +34,11 @@ static void inotify_told(int from) {
     }
     if (!any) printf(" -");
 }
-static void fanotify_told(void) {
-    struct fanotify_event_metadata events[64], *e = events;
-    ssize_t n = read(by_fanotify, events, sizeof events);
-    if (n <= 0) printf(" -");
-    for (; n > 0 && FAN_EVENT_OK(e, n); e = FAN_EVENT_NEXT(e, n)) {
-        char b[4];
-        printf(" %#llx", (unsigned long long)e->mask);
-        /* What is done with the event's own descriptor is not told. */
-        if (e->fd >= 0) read(e->fd, b, sizeof b), close(e->fd);
-    }
-}
 static void told(const char *what, long r) {
     printf("  %s %s%d:", what, r > 0 ? "some " : "", r < 0 ? -errno : 0);
     inotify_told(on_it);
     printf(" |");
     inotify_told(on_directory);
-    printf(" |");
-    fanotify_told();
     puts("");
 }
 static int inotify_on(const char *path) {
@@ -73,11 +55,9 @@ static void watch(const char *title, const char *path) {
     if (strcmp(path, "/proc/self") == 0) sprintf(watched, "%d", (int)getpid());
     else strcpy(watched, last + 1);
     on_it = inotify_on(path), on_directory = inotify_on(directory);
-    by_fanotify = fanotify_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, O_RDONLY);
-    int r = fanotify_mark(by_fanotify, FAN_MARK_ADD, FAN_OPEN | FAN_ACCESS | FAN_MODIFY | FAN_CLOSE | FAN_ONDIR, AT_FDCWD, path);
-    printf("%s, fanotify %d\n", title, r < 0 ? -errno : 0);
+    puts(title);
 }
-static void unwatch(void) { close(on_it), close(on_directory), close(by_fanotify); }
+static void unwatch(void) { close(on_it), close(on_directory); }
 static void looked(const char *path, int flags) {
     char b[8];
     int fd = open(path, flags | O_NONBLOCK | O_NOCTTY), r;
@@ -158,27 +138,6 @@ static void before_the_watch(const char *path) {
     r = close(fd), told("closed", r);
     unwatch();
 }
-/* fanotify by names on the directory of `path`. */
-static void by_name(const char *path) {
-    char directory[64], b[8], events[4096] __attribute__((aligned(8)));
-    strcpy(directory, path);
-    *strrchr(directory, '/') = 0;
-    int fan = fanotify_init(FAN_REPORT_DFID_NAME | FAN_NONBLOCK, O_RDONLY);
-    int r = fanotify_mark(fan, FAN_MARK_ADD, FAN_OPEN | FAN_ACCESS | FAN_CLOSE | FAN_EVENT_ON_CHILD, AT_FDCWD, directory);
-    printf("by names %s %d:", path, r < 0 ? -errno : 0);
-    int fd = open(path, O_RDONLY);
-    read(fd, b, 1), close(fd);
-    ssize_t n = read(fan, events, sizeof events);
-    struct fanotify_event_metadata *e = (void *)events;
-    for (; n > 0 && FAN_EVENT_OK(e, n); e = FAN_EVENT_NEXT(e, n)) {
-        struct fanotify_event_info_fid *f = (void *)(e + 1);
-        struct file_handle *handle = (void *)f->handle;
-        char *name = (char *)handle->f_handle + handle->handle_bytes;
-        if (strcmp(name, strrchr(path, '/') + 1) == 0) printf(" %#llx", (unsigned long long)e->mask);
-    }
-    puts("");
-    close(fan);
-}
 int main(void) {
     static const char *const files[] = {
         "/proc/self/stat", "/proc/self/maps", "/proc/self/comm", "/proc/self/mem", "/proc/self/fdinfo/0",
@@ -205,7 +164,6 @@ int main(void) {
         in_flight(more[i][0]);
         unwatch();
         before_the_watch(more[i][0]);
-        by_name(more[i][0]);
         fflush(stdout);
     }
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);

@@ -91,11 +91,44 @@ static void with_caps(int uid, uint64_t eff, uint64_t perm) {
     become(uid);
     caps(eff, perm);
 }
+/* A row that cannot make what it is about: left out, it would be alike on both
+   sides, so the case says so and fails. */
+static int cut_short;
+static void cut(const char *what) {
+    dprintf(2, "cut short: %s: %s\n", what, strerror(errno));
+    cut_short = 1;
+}
 enum { FORK, VFORK, CLONE, CLONE3, THREAD };
 static int idle(void *a) {
     (void)a;
     for (;;) syscall(SYS_pause);
     return 0;
+}
+/* A thread that runs `fn`, which does not return, on a stack of its own: its
+   ID, or -1 and errno. musl's clone() refuses CLONE_THREAD with EINVAL and asks
+   the kernel nothing. The thread has its maker's errno. */
+static pid_t thread(int (*fn)(void *)) {
+    char *stack = mmap(0, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack == MAP_FAILED) return -1;
+    register int (*entry)(void *) __asm__("r12") = fn;
+    long made;
+    __asm__ volatile("syscall\n\t"
+                     "test %%rax, %%rax\n\t"
+                     "jnz 1f\n\t"
+                     "xor %%ebp, %%ebp\n\t"
+                     "xor %%edi, %%edi\n\t"
+                     "call *%%r12\n\t"
+                     "ud2\n\t"
+                     "1:"
+                     : "=a"(made)
+                     : "a"((long)SYS_clone),
+                       "D"((long)(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM)),
+                       "S"(stack + 16384), "d"(0L), "r"(entry)
+                     : "rcx", "r8", "r10", "r11", "memory");
+    if (made >= 0) return (pid_t)made;
+    munmap(stack, 16384);
+    errno = (int)-made;
+    return -1;
 }
 static pid_t make(int kind) {
     if (kind == FORK) {
@@ -109,9 +142,9 @@ static pid_t make(int kind) {
         if (!p) idle(0);
         return p;
     }
+    if (kind == THREAD) return thread(idle);
     char *st = mmap(0, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (kind == CLONE) return clone(idle, st + 16384, CLONE_VM | SIGCHLD, 0);
-    return clone(idle, st + 16384, CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM, 0);
+    return clone(idle, st + 16384, CLONE_VM | SIGCHLD, 0);
 }
 static pid_t kids[64];
 static int nkids;
@@ -538,13 +571,13 @@ CASE(thread_moves) {
     pid_t h = fork();
     if (!h) {
         rset(u, 0);
-        char *st = mmap(0, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        clone(mover, st + 16384, CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD, 0);
+        if (thread(mover) < 0) _exit(1);
         while (!moved) usleep(1000);
         (void)!write(did[1], "x", 1);
         idle(0);
     }
-    (void)!read(did[0], &c, 1);
+    close(did[1]);
+    if (read(did[0], &c, 1) != 1) return cut("no thread that moves");
     fflush(stdout);
     pid_t t = fork();
     if (!t) {
@@ -1038,12 +1071,17 @@ static void row(const struct row *row) {
         row->run(next_uid);
         fflush(stdout);
         reap();
-        _exit(0);
+        _exit(cut_short);
     }
     int status = 0;
     waitpid(p, &status, 0);
     kill(-p, SIGKILL);
-    if (WIFSIGNALED(status)) printf("[signal %d]", WTERMSIG(status));
+    /* The alarm too: a row that hangs says nothing of its rest. */
+    if (WIFSIGNALED(status)) {
+        printf("[signal %d]", WTERMSIG(status));
+        dprintf(2, "cut short: %s: signal %d\n", row->name, WTERMSIG(status));
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) cut_short = 1;
     printf("\n");
     fflush(stdout);
 }
@@ -1071,7 +1109,7 @@ int main(int argc, char **argv) {
         if (strcmp(mode, modes[i].name)) continue;
         next_uid = modes[i].uid;
         for (size_t r = 0; r < modes[i].count; r++) row(&modes[i].rows[r]);
-        return 0;
+        return cut_short;
     }
     return 2;
 }

@@ -1080,3 +1080,37 @@ fn a_walk_that_crosses_no_mount_goes_as_on_a_tree_of_mounts() {
         wrong.join("\n")
     );
 }
+/// An open that makes its file through a link makes it on the mount the link
+/// leads to, which refuses it if it is read-only, whatever the link's own is.
+#[test]
+fn a_file_made_through_a_link_is_on_the_mount_it_leads_to() {
+    const MS_RDONLY: u64 = 1;
+    const MS_REMOUNT: u64 = 32;
+    const CREATE: u64 = 0o101;
+    const UNLINK: u64 = 87;
+    for start_up in [true, false] {
+        let (mut e, _folder) = mounted(start_up, "link-made");
+        for (to, name) in [
+            ("/data/new", "/links/new"),
+            ("new", "/links/again"),
+            ("/data/none/new", "/links/none"),
+            ("/data/new/", "/links/slash"),
+            ("/links/made", "/data/back"),
+        ] {
+            assert_eq!(e.two(SYMLINK, to, name), 0);
+        }
+        assert_eq!(e.open("/links/new", CREATE), 0, "{start_up}");
+        assert_eq!(e.on(UNLINK, "/data/new", [0, 0]), 0);
+        let at = e.put(1, "/data");
+        let remount = [0, at, 0, MS_REMOUNT | MS_RDONLY, 0];
+        assert_eq!(e.call(MOUNT, remount), 0);
+        for name in ["/links/new", "/links/again", "/data/new"] {
+            assert_eq!(e.open(name, CREATE), -30, "{name}, {start_up}");
+        }
+        assert_eq!(e.open("/links/none", CREATE), -2, "{start_up}");
+        assert_eq!(e.open("/links/slash", CREATE), -21, "{start_up}");
+        // A link on it leads out of it.
+        assert_eq!(e.open("/data/back", CREATE), 0, "{start_up}");
+        assert_eq!(e.on(UNLINK, "/links/made", [0, 0]), 0);
+    }
+}

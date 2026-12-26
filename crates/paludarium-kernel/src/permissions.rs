@@ -47,6 +47,31 @@ pub(crate) fn last_is_name(raw: &[u8]) -> bool {
     let name = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
     !name.is_empty() && name != b"." && name != b".."
 }
+/// Whether an open that may make the file at `path` finds a slash after its
+/// name, there or, past the links it follows, in the last one's text: no file
+/// is made of such a name (`EISDIR`), whatever its mount or its directory says.
+pub(crate) fn slash_ends(fs: &dyn paludarium_host::HostFs, path: &[u8]) -> bool {
+    let mut path = path.to_vec();
+    for _ in 0..=40 {
+        if slash_after_name(&path) {
+            return true;
+        }
+        let Ok(text) = fs.readlink(&path) else {
+            return false;
+        };
+        if text.first() == Some(&b'/') {
+            path = match fs.root() {
+                b"/" => text,
+                root => [root, &text].concat(),
+            };
+        } else {
+            let at = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+            path.truncate(at);
+            path.extend_from_slice(&text);
+        }
+    }
+    false
+}
 /// `raw` without the slashes it ends in, which would have a walk follow
 /// the last name; a root stays one.
 fn last_itself(raw: &[u8]) -> &[u8] {
@@ -187,16 +212,20 @@ pub(crate) fn want_write_parent(files: &Files, dir: u64, raw: &[u8]) -> Result<(
     if !last_is_name(raw) || !files.fs().any_read_only() {
         return Ok(());
     }
-    let Some(parent) = directory_of(files, dir, raw) else {
-        return Ok(());
-    };
+    match directory_of(files, dir, raw) {
+        Some(parent) => want_write_in(files, &parent),
+        None => Ok(()),
+    }
+}
+/// [`want_write`] for a change to the directory `parent`, if it is one.
+fn want_write_in(files: &Files, parent: &[u8]) -> Result<(), Errno> {
     // A directory of the kernel's is by its own path, which the caller's
     // namespace may not have (a devtmpfs as its root): its mount says.
-    if crate::files::Generated::of(&parent).kernels() {
-        return want_write(files, &parent, true);
+    if crate::files::Generated::of(parent).kernels() {
+        return want_write(files, parent, true);
     }
-    match files.fs().metadata(&parent, true) {
-        Ok(stat) if stat.mode & TYPE == DIRECTORY => want_write(files, &parent, true),
+    match files.fs().metadata(parent, true) {
+        Ok(stat) if stat.mode & TYPE == DIRECTORY => want_write(files, parent, true),
         _ => Ok(()),
     }
 }
@@ -851,7 +880,9 @@ fn searched(
 /// searching the directory a new file goes into. Returns that directory's
 /// status when the call creates the file, which then takes the thread's
 /// owner ([`own`]). `looked_up` is a path the call has looked up already, as
-/// this open follows it, with the file there, if any.
+/// this open follows it, with the file there, if any. `makes` is where the
+/// walk ended if it found no file there, past any links: the name of the file
+/// the call makes.
 pub(crate) fn open(
     files: &Files,
     creds: &Credentials,
@@ -859,6 +890,7 @@ pub(crate) fn open(
     raw: &[u8],
     flags: u32,
     looked_up: Option<(&[u8], Option<FileStat>)>,
+    makes: Option<&[u8]>,
 ) -> Result<Option<FileStat>, Errno> {
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
@@ -907,7 +939,7 @@ pub(crate) fn open(
     {
         return Err(Errno::ENOTDIR);
     }
-    open_writable(files, dir, raw, flags, follow)?;
+    open_writable(files, dir, raw, flags, follow, makes)?;
     // A device on a mount without devices (`may_open_dev`), whoever opens
     // it, before its permission. One of the kernel's own is refused where
     // it opens.
@@ -966,6 +998,7 @@ fn open_writable(
     raw: &[u8],
     flags: u32,
     follow: bool,
+    makes: Option<&[u8]>,
 ) -> Result<(), Errno> {
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
@@ -975,6 +1008,10 @@ fn open_writable(
     const O_TMPFILE: u32 = 0o20000000;
     if flags & O_PATH != 0 || !files.fs().any_read_only() {
         return Ok(());
+    }
+    if let Some(slash) = makes.and_then(|name| name.iter().rposition(|&b| b == b'/')) {
+        let parent = makes.map_or(&b"/"[..], |name| &name[..slash.max(1)]);
+        return want_write_in(files, parent);
     }
     let Ok(path) = files.path(dir, raw.to_vec()) else {
         return Ok(());

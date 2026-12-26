@@ -2842,7 +2842,10 @@ impl HostFs for CoherentFs {
             && self.inner.read_only(path, follow).mount
             && match lookup() {
                 Ok((_, stat)) => flags & O_TRUNC != 0 && stat.mode & 0o170000 == REGULAR,
-                Err(_) => flags & O_CREAT != 0,
+                Err(_) => {
+                    flags & O_CREAT != 0
+                        && !(follow && crate::permissions::slash_ends(&*self.inner, path))
+                }
             }
         {
             return Err(EROFS);

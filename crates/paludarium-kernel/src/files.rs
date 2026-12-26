@@ -2615,7 +2615,7 @@ impl Files {
         if crate::permissions::delete(self, creds, AT_FDCWD, b"core", false).is_ok() {
             let _ = self.fs().unlink(&path, false);
         }
-        let parent = crate::permissions::open(self, creds, AT_FDCWD, b"core", FLAGS, None)?;
+        let parent = crate::permissions::open(self, creds, AT_FDCWD, b"core", FLAGS, None, None)?;
         let file = self.fs().open(&path, FLAGS, 0o600 & !self.umask())?;
         if let Some(parent) = parent {
             crate::permissions::own(self, creds, &path, false, &parent);
@@ -13593,7 +13593,7 @@ pub(crate) fn open_with(
     REOPENED.set(None);
     // An open that may make the file, by a symbolic link into `/proc` or
     // `/dev`: the rest of the open takes the path the walk reached.
-    let (reached, missing) = if resolve == 0 && flags & 0o100 != 0 && shown.is_none() {
+    let (reached, makes) = if resolve == 0 && flags & 0o100 != 0 && shown.is_none() {
         match creating_through_link(c, dir, &raw, &p, flags & O_NOFOLLOW == 0 && !excl, excl) {
             Ok(found) => found,
             Err(error) => {
@@ -13606,7 +13606,7 @@ pub(crate) fn open_with(
             }
         }
     } else {
-        (None, false)
+        (None, None)
     };
     // A slash or a dot after the last name, which only a directory takes.
     let below = flags & (O_CREAT | O_TMPFILE & !O_DIRECTORY) == 0
@@ -13673,6 +13673,8 @@ pub(crate) fn open_with(
     }
     let made = generated_names::open_create(c, &raw, &p, flags);
     let credentials = &c.process.credentials;
+    // The file by its own name: that a link leads to, where the open makes it.
+    let named_or_made = makes.as_deref().unwrap_or(&p);
     let opened = match crate::bpf_fs::lookup(c, &p)
         .and_then(|()| {
             let Some(error) = made else {
@@ -13684,7 +13686,7 @@ pub(crate) fn open_with(
             Err(way.err().filter(|e| *e == Errno::EACCES).unwrap_or(error))
         })
         .and_then(|()| {
-            if missing {
+            if makes.is_some() {
                 Ok(Some(None))
             } else {
                 create_in_sticky(c, &p, flags).map(|file| file.map(Some))
@@ -13696,12 +13698,21 @@ pub(crate) fn open_with(
             }
             Ok(found.map(|file| (&p[..], file)))
         })
-        .and_then(|found| crate::permissions::open(c.files, credentials, dir, &raw, flags, found))
+        .and_then(|found| {
+            let makes = makes.as_deref();
+            crate::permissions::open(c.files, credentials, dir, &raw, flags, found, makes)
+        })
         .and_then(|created| {
             may_write_generated(c, &p, flags)?;
             Ok(created)
         }) {
-        Ok(created) => landlock_before_open(c, &p, flags).and_then(|landlock| {
+        Ok(created) => landlock_before_open(
+            c,
+            named_or_made,
+            flags,
+            crate::permissions::last_is_name(&raw),
+        )
+        .and_then(|landlock| {
             crate::bpf_fs::may_open(c, &p, flags)?;
             // Before the open, which may empty the file or wait for it.
             if (flags & (O_TMPFILE | O_NOFOLLOW) == O_DIRECTORY || below)
@@ -13743,7 +13754,7 @@ pub(crate) fn open_with(
             }
             let landlock = match landlock {
                 Some(rights) => rights,
-                None => landlock_after_open(c, &p, flags)?,
+                None => landlock_after_open(c, named_or_made, flags)?,
             };
             if crate::fanotify::answers(c, pending)? {
                 opened.0.notify_event(crate::inotify::OPEN);
@@ -13850,7 +13861,7 @@ fn leads_to_no_directory(c: &Context<'_>, p: &[u8], any: bool) -> bool {
 /// Where an `O_CREAT` open of `raw` from `dir`, at `p`, goes on when a
 /// symbolic link on the way, or the last one with `follow`, leads into
 /// `/proc` or `/dev` ([`through_generated_links`]): none for any other path,
-/// with whether the walk found that no file is there. A name with a trailing
+/// with where the walk ended if no file is there. A name with a trailing
 /// slash keeps it and is not followed, as the open refuses it first. One that
 /// leads to the directory `/dev/shm` is refused here as one,
 /// `exclusive` for an open with `O_EXCL`: its own path would ask for the search
@@ -13862,11 +13873,10 @@ fn creating_through_link(
     p: &[u8],
     follow: bool,
     exclusive: bool,
-) -> Result<(Option<Vec<u8>>, bool), Errno> {
+) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), Errno> {
     let fs = c.files.fs();
-    // Under another root no link leads there.
-    if Generated::of(p).kernels() || fs.root() != b"/" {
-        return Ok((None, false));
+    if Generated::of(p).kernels() {
+        return Ok((None, None));
     }
     let slash = raw.ends_with(b"/");
     let name = if slash {
@@ -13875,6 +13885,16 @@ fn creating_through_link(
         p
     };
     let follow = follow && !slash;
+    // Where the walk ended, unless a slash keeps the open from making it.
+    let made = |end: Vec<u8>| {
+        let slash = slash || end != name && follow && crate::permissions::slash_ends(&*fs, name);
+        (!slash).then_some(end)
+    };
+    // Under another root no link leads there.
+    if fs.root() != b"/" {
+        let end = fs.walk_end(name, follow).filter(|&(_, there)| !there);
+        return Ok((None, end.and_then(|(end, _)| made(end))));
+    }
     // One walk tells for nearly every path. It fails at a link to a file of
     // the kernel's, and ends in `/proc` or `/dev` where the file system has
     // the directories they are mounted on.
@@ -13889,12 +13909,12 @@ fn creating_through_link(
             Err(generated_names::create_of_directory(raw, exclusive))
         }
         Some((end, there)) if !Generated::of(&end).mounted() => {
-            return Ok((None, !there && !slash));
+            return Ok((None, if there { None } else { made(end) }));
         }
         _ => through_generated_links(c, &c.process.credentials, name, follow),
     };
     if matches!(reached, Ok(None)) {
-        return Ok((None, false));
+        return Ok((None, None));
     }
     // The way there is searched and its links are checked as the caller
     // wrote them, before what is wrong past the link; the rest of the open
@@ -13923,7 +13943,7 @@ fn creating_through_link(
     if slash && let Some(path) = &mut reached {
         c.files.end_in_slash(path);
     }
-    Ok((reached, false))
+    Ok((reached, None))
 }
 /// An open of an empty path with `O_EMPTYPATH`: of the file the descriptor
 /// `dir` holds itself, or of the working directory, as since Linux's
@@ -16148,15 +16168,44 @@ fn landlock_stat(c: &Context<'_>, path: &[u8]) -> Option<FileStat> {
 /// opening the file there (and truncating it with `O_TRUNC`), which gives
 /// the rights its description keeps, or of making a regular file in its
 /// directory, in which case the open's own check waits for the file
-/// (`None`, [`landlock_after_open`]). `O_PATH` checks nothing.
-fn landlock_before_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<Option<u64>, Errno> {
+/// (`None`, [`landlock_after_open`]). A path that ends in no name (`.`),
+/// not `named`, makes none. `O_PATH` checks nothing.
+fn landlock_before_open(
+    c: &Context<'_>,
+    p: &[u8],
+    flags: u32,
+    named: bool,
+) -> Result<Option<u64>, Errno> {
     if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
         return Ok(Some(crate::landlock::FS));
     }
-    let Some(target) = landlock_target(c, p, flags & 0x20000 == 0) else {
+    let follow = flags & 0x20000 == 0;
+    let Some(target) = landlock_target(c, p, follow) else {
         return Ok(Some(crate::landlock::FS));
     };
-    match landlock_stat(c, &target) {
+    let found = landlock_stat(c, &target);
+    // What the open refuses before it asks: a link, or a slash, that leads to
+    // no file it can open or make, a directory to write or to make, and a file
+    // to write on a read-only mount. Were it to open one after all, that is
+    // checked then.
+    const CREATE_OR_WRITE: u32 = 0o103;
+    const O_TMPFILE: u32 = 0o20000000;
+    let refused = match found.map(|stat| stat.mode & 0o170000) {
+        _ if Generated::of(&target).kernels() => false,
+        Some(0o040000) => flags & CREATE_OR_WRITE != 0 && flags & O_TMPFILE == 0,
+        Some(0o100000)
+            if paludarium_host::fs::lets_write(flags)
+                && crate::permissions::want_write(c.files, &target, false).is_err() =>
+        {
+            true
+        }
+        Some(_) => follow && c.files.fs().metadata(p, true).is_err(),
+        None => false,
+    };
+    if refused {
+        return Ok(None);
+    }
+    match found {
         // O_CREAT | O_EXCL on a file that is there is EEXIST first.
         Some(_) if flags & 192 == 192 => Ok(None),
         Some(stat) => {
@@ -16173,12 +16222,16 @@ fn landlock_before_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<Option<
             }
             Ok(Some(rights))
         }
+        None if flags & 64 != 0 && !named => Ok(None),
         None if flags & 64 != 0 => {
             let dir = match target.iter().rposition(|&b| b == b'/') {
                 Some(0) | None => b"/".to_vec(),
                 Some(at) => target[..at].to_vec(),
             };
-            crate::landlock::check(c, &dir, crate::landlock::MAKE_REG)?;
+            // A name in a file is ENOTDIR, which the open finds.
+            if landlock_stat(c, &dir).is_none_or(|stat| stat.mode & 0o170000 == DIRECTORY) {
+                crate::landlock::check(c, &dir, crate::landlock::MAKE_REG)?;
+            }
             Ok(None)
         }
         None => Ok(Some(crate::landlock::FS)),

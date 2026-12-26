@@ -1428,3 +1428,84 @@ fn the_two_permissions_add_up() {
         assert_eq!(got, [user, uts, both], "{types:#x} {capabilities:#x}");
     }
 }
+
+/// An open that makes its file through a link makes it where the link leads:
+/// the rights of that directory decide, not those of the link's own, and then
+/// what the file itself may be opened for.
+#[test]
+fn a_file_made_through_a_link_needs_the_rights_where_it_goes() {
+    const CREATE: u64 = 0o101;
+    for (rules, made) in [
+        (&[][..], EACCES),
+        (&[("/links", MKFILE)], EACCES),
+        (&[("/data", MKFILE)], 0),
+    ] {
+        let mut e = Env::new();
+        for dir in ["/links", "/data"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        assert_eq!(e.two(SYMLINK, "/data/new", "/links/l"), 0);
+        assert_eq!(e.two(SYMLINK, "l", "/links/again"), 0);
+        e.restrict(&[(MKFILE, rules)]);
+        for name in ["/links/l", "/links/again", "/data/new"] {
+            assert_eq!(e.open(name, CREATE), made, "{name} {rules:?}");
+            let there = if made == 0 { 0 } else { ENOENT };
+            assert_eq!(e.on(UNLINK, "/data/new", [0, 0]), there, "{name}");
+        }
+    }
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/data", [0o755, 0]), 0);
+    assert_eq!(e.two(SYMLINK, "/data/new", "/l"), 0);
+    e.restrict(&[(MKFILE | WRITE, &[("/", MKFILE)])]);
+    assert_eq!(e.open("/l", CREATE), EACCES);
+    // It was made before its open was refused.
+    assert_eq!(e.on(UNLINK, "/data/new", [0, 0]), 0);
+}
+/// What the walk of an open finds, and a directory to write, come before
+/// Landlock's say, also past a link.
+#[test]
+fn an_open_that_finds_no_file_to_open_is_not_landlock_s() {
+    const WRONLY: u64 = 1;
+    const CREATE: u64 = 0o101;
+    const ENOTDIR: i64 = -20;
+    const EISDIR: i64 = -21;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/data", [0o755, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/data/dir", [0o755, 0]), 0);
+    e.make("/data/file");
+    let ends = [
+        ("new", ENOENT, EACCES),
+        ("new/", ENOENT, EISDIR),
+        ("new/.", ENOENT, ENOENT),
+        ("none/new", ENOENT, ENOENT),
+        ("file", EACCES, EACCES),
+        ("file/", ENOTDIR, EISDIR),
+        ("file/new", ENOTDIR, ENOTDIR),
+        ("dir", EISDIR, EISDIR),
+        ("dir/", EISDIR, EISDIR),
+    ];
+    for (at, (end, ..)) in ends.iter().enumerate() {
+        let to = format!("/data/{end}");
+        assert_eq!(e.two(SYMLINK, &to, &format!("/l{at}")), 0);
+    }
+    // A file to write on a read-only mount.
+    const MS_RDONLY: u64 = 1;
+    assert_eq!(e.on(MKDIR, "/ro", [0o755, 0]), 0);
+    let (at, kind) = (e.put(1, "/ro"), e.put(2, "tmpfs"));
+    assert_eq!(e.call(165, [at, at, kind, 0, 0]), 0);
+    e.make("/ro/file");
+    let remount = [0, at, 0, 32 | MS_RDONLY, 0];
+    assert_eq!(e.call(165, remount), 0);
+    assert_eq!(e.two(SYMLINK, "/ro/file", "/lro"), 0);
+    e.restrict(&[(MKFILE | WRITE | READ, &[])]);
+    for name in ["/ro/file", "/lro"] {
+        assert_eq!(e.open(name, WRONLY), -30, "{name}");
+        assert_eq!(e.open(name, 0), EACCES, "{name}");
+    }
+    for (at, (end, write, make)) in ends.into_iter().enumerate() {
+        for name in [format!("/data/{end}"), format!("/l{at}")] {
+            assert_eq!(e.open(&name, WRONLY), write, "{name} to {end}");
+            assert_eq!(e.open(&name, CREATE), make, "make {name} to {end}");
+        }
+    }
+}

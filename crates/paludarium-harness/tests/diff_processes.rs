@@ -1066,6 +1066,8 @@ mod linux {
         link_mounts => ("link-mounts", "link-mounts", root),
         // Remounts with the mounts its own (CAP_SYS_ADMIN).
         links_into_kernel => ("links-into-kernel", "links-into-kernel", root),
+        // Makes mounts and another root, which need CAP_SYS_ADMIN.
+        links_to_make => ("links-to-make", "links-to-make", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         // Only master keeps a TCP socket that listened from connecting later,
         // and one that connected from listening.

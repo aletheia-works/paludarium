@@ -1621,6 +1621,11 @@ impl Drop for Slave {
     }
 }
 impl Slave {
+    /// Whether its name in `/dev/pts` is gone, as its master's close takes
+    /// it (`devpts_pty_kill`); `/dev/tty`'s stays.
+    pub(crate) fn name_gone(&self) -> bool {
+        !self.alias && !self.terminal.lock().master
+    }
     fn hung_up(&self, state: &State) -> bool {
         self.generation < state.hangups
     }

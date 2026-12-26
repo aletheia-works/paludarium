@@ -1384,7 +1384,7 @@ impl Instance {
         let mut gone: Vec<_> = queue
             .watches
             .iter()
-            .filter(|(_, watch)| watch.key.0 == device)
+            .filter(|(_, watch)| shown_device(watch.key) == device)
             .map(|(&wd, watch)| (connectors.connector_made(watch.key), wd, watch.directory))
             .collect();
         if gone.is_empty() {
@@ -1479,7 +1479,7 @@ impl Instance {
         watches.sort_by_key(|(_, watch)| std::cmp::Reverse(watch.made));
         let mut out = Vec::new();
         for (wd, watch) in watches {
-            let (device, inode) = watch.key;
+            let (device, inode) = (shown_device(watch.key), watch.key.1);
             // `new_encode_dev` undone, then `MKDEV`.
             let (major, minor) = paludarium_types::device_numbers(device);
             let (kind, handle) = crate::files::file_handle(watch.file_system, device, inode);
@@ -1594,6 +1594,12 @@ fn add_watch(c: &mut Context<'_>, fd: u64, path: u64, mask: u32) -> Result<u64, 
     instance
         .watch(key, file_system, directory, mask)
         .map(|wd| wd as u32 as u64)
+}
+
+/// The device of the file `key` is of, without the number that tells apart the
+/// inodes of one name ([`crate::made_events::Tell::watched_by_link`]).
+fn shown_device(key: Key) -> u64 {
+    key.0 & u64::from(u32::MAX)
 }
 
 fn rm_watch(c: &mut Context<'_>, fd: u64, wd: i32) -> Result<u64, Errno> {

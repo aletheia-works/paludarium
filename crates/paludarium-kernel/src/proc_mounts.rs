@@ -71,8 +71,14 @@ pub(crate) struct Super {
     options: Mutex<Options>,
     /// What was changed of its root, its links and its files' times.
     nodes: crate::proc_nodes::Nodes,
+    /// The device of the kernel's own `/proc`, whatever covers it.
+    device: std::sync::OnceLock<u64>,
 }
 impl Super {
+    /// The kernel's own `/proc` is on `device`.
+    pub(crate) fn set_device(&self, device: u64) {
+        let _ = self.device.set(device);
+    }
     /// Its options as they are now.
     pub(crate) fn options(&self) -> Options {
         *self.options.lock().unwrap_or_else(PoisonError::into_inner)
@@ -162,6 +168,7 @@ impl View {
             pid: Some(Arc::clone(pid)),
             options: Mutex::new(options),
             nodes: crate::proc_nodes::Nodes::default(),
+            device: std::sync::OnceLock::new(),
         }))
     }
 }
@@ -183,6 +190,14 @@ pub(crate) fn space(c: &crate::syscalls::Context<'_>) -> Arc<Namespace> {
 /// proc file system it reached, else the kernel's own (`files`').
 pub(crate) fn options(files: &crate::files::Files) -> Options {
     current().map_or_else(|| files.proc_super.options(), |view| view.options())
+}
+/// The device of the proc file system `view`, the kernel's own (`files`') for
+/// none.
+pub(crate) fn device(files: &crate::files::Files, view: Option<&View>) -> u64 {
+    match view {
+        Some(view) => view.device,
+        None => files.proc_super.device.get().copied().unwrap_or_default(),
+    }
 }
 /// Runs `f` on what was changed of the files of the `/proc` the running
 /// system call came through ([`crate::proc_nodes`]).

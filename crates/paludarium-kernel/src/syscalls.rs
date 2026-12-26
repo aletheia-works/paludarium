@@ -21,6 +21,7 @@ pub mod nr {
     pub const SETITIMER: u64 = 38;
     pub const RT_SIGRETURN: u64 = 15;
     pub const GETPID: u64 = 39;
+    pub const IO_URING_ENTER: u64 = 426;
     pub const KILL: u64 = 62;
     pub const GETTID: u64 = 186;
     pub const TKILL: u64 = 200;

@@ -9715,9 +9715,10 @@ kernel.
   opens, reads, writes and last close too, to their own watches and their
   directory's, with these exceptions, as in Linux master: a device's reads and
   writes do not reach its directory's watch; a file of `/proc/<pid>/net` tells
-  only its directory's, as its name leads to a new inode each time; a
-  namespace's file and a pseudo-terminal's master tell nothing; and an
-  `O_TRUNC` or `ftruncate` of a file of `/proc` is an `IN_MODIFY`. A pipe has
+  only its directory's, as its name leads to a new inode each time, and a
+  watch by the link of a descriptor that holds it; a namespace's file and a
+  pseudo-terminal's master tell nothing; and an `O_TRUNC` or `ftruncate` of a
+  file of `/proc` is an `IN_MODIFY`. A pipe has
   no watches, but a FIFO opened by its path is an open file like the others:
   `IN_OPEN` once the open is done (one that fails, such as a writer's `ENXIO`,
   is none), `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE` at its description's last

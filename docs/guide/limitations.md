@@ -2863,6 +2863,9 @@ still follow 7.0 and are moving to master
   too), read, changed, closed and removed; a second
   `inotify_add_watch` of a file of `/proc/<pid>/net` gives the first watch
   again, where Linux, whose name leads to a new inode by then, makes another;
+  the close of a pseudo-terminal's master, which takes the slave's name, tells
+  no watch of the removal, where Linux tells `/dev/pts`'s `IN_DELETE`, and the
+  slave's `IN_DELETE_SELF` and `IN_IGNORED` at its last close;
   and of the files the kernel makes in `/proc` and `/dev`, a `truncate` by a
   path and a change of the mode, the owner or the times tell no watch, where
   Linux tells the file's and its directory's (`IN_MODIFY`, `IN_ATTRIB`, or

@@ -1,8 +1,8 @@
 /* What watches of the files the kernel makes in /proc and /dev hear, compared
    with Linux: inotify on a file and on its directory, of how it was opened, what
    was done with it and its last close. The files are
-   ones that no other program of the machine opens, and of a directory's events
-   only those of the file are shown. A /dev/zero that a mapping of its own keeps
+   ones that other programs seldom open, as an open of theirs would be heard too,
+   and of a directory's events only those of the file are shown. A /dev/zero that a mapping of its own keeps
    is not here: 7.0 lets go of it at the unmapping, master at the close. */
 #define _GNU_SOURCE
 #include <errno.h>

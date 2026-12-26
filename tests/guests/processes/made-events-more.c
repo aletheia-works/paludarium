@@ -1,9 +1,11 @@
 /* What inotify's watches hear of files the kernel makes in /proc and /dev, and
    of ordinary ones beside them, compared with Linux: by a bind mount, of a
    descriptor closed while a call waits on it, with IN_EXCL_UNLINK of names that
-   are gone, and of reads of no bytes. The files are its own or ones that no
-   other program of the machine opens: not /proc/uptime nor /dev/null, whose
-   watches hear of others too. */
+   are gone, of reads of no bytes, of files opened or watched by a descriptor's
+   link, and of the sysctls of other namespaces. It has a mount namespace and a
+   /tmp of its own. Another program that opens one of the other files in the
+   moment it is watched would be heard too: those here are its own processes'
+   or ones that programs seldom open, unlike /proc/uptime and /dev/null. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -13,13 +15,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/fanotify.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* <linux/aio_abi.h>, which musl has not. */
+struct iocb {
+    unsigned long long data;
+    unsigned key, rw_flags;
+    unsigned short opcode;
+    short priority;
+    unsigned fd;
+    unsigned long long buf, bytes, offset, reserved;
+    unsigned flags, resfd;
+};
 
 static int watches[6], count, common;
 static char shown[64];
@@ -142,8 +157,8 @@ static void of_no_bytes(const char *path, int flags) {
     r = readv(fd, &none, 1), told("readv", r);
     r = readv(fd, &none, 0), told("readv of no buffers", r);
     r = preadv(fd, &none, 1, 0), told("preadv", r);
-    r = syscall(SYS_preadv2, fd, &none, 1, 0, 0, 0), told("preadv2", r);
-    r = syscall(SYS_preadv2, fd, &none, 1, -1, -1, 0), told("preadv2 at the position", r);
+    r = syscall(SYS_preadv2, fd, &none, 1L, 0L, 0L, 0L), told("preadv2", r);
+    r = syscall(SYS_preadv2, fd, &none, 1L, -1L, 0L, 0L), told("preadv2 at the position", r);
     r = preadv(fd, &part, 1, 1 << 20), told("preadv past the end", r);
     r = pread(fd, b, 1, 1 << 20), told("pread past the end", r);
     lseek(fd, 1 << 20, SEEK_SET);
@@ -165,6 +180,20 @@ static void again(int fd) {
     if (other >= 0) close(other), told("closed", 0);
     other = openat(fd, ".", O_RDONLY), told("opened again by .", other);
     if (other >= 0) close(other), told("closed", 0);
+    int fresh = inotify_init1(IN_NONBLOCK), wd = inotify_add_watch(fresh, link, IN_ALL_EVENTS);
+    printf("  watched by its link %d\n", wd < 0 ? errno : 0);
+    close(fresh);
+}
+/* What a group hears of a read of `fd`, whose link `path` it marks. */
+static void marked(const char *path, int fd) {
+    char b[1], events[512] __attribute__((aligned(8)));
+    int group = fanotify_init(FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_REPORT_FID, O_RDONLY);
+    long r = fanotify_mark(group, FAN_MARK_ADD, FAN_ACCESS, AT_FDCWD, path);
+    printf("  marked by its link %d", r < 0 ? errno : 0);
+    r = pread(fd, b, 1, 0);
+    ssize_t n = read(group, events, sizeof events);
+    printf(", heard %#llx\n", n > 0 ? (unsigned long long)((struct fanotify_event_metadata *)events)->mask : 0);
+    close(group), told("read for the group", r);
 }
 /* An open file while another proc file system covers /proc. */
 static void covered(const char *path) {
@@ -181,15 +210,288 @@ static void covered(const char *path) {
     watch(link, IN_ALL_EVENTS);
     r = read(fd, b, 1), told("read", r);
     r = fstat(fd, &after), printf("  the same device: %d\n", before.st_dev == after.st_dev);
+    int other = open(link, O_RDONLY);
+    told("opened again by its link", other);
+    r = fstat(other, &after), printf("  the same device: %d\n", before.st_dev == after.st_dev);
+    r = close(other), told("closed", r);
+    if (S_ISREG(before.st_mode)) marked(link, fd);
     r = close(fd), told("closed", r);
     r = umount("/proc"), told("unmounted", r);
     unwatch();
+}
+/* A process's file, used and opened again once the process is gone. */
+static void of_gone(const char *name) {
+    char b[4], path[64], title[64];
+    int hold[2];
+    pipe(hold);
+    int pid = fork();
+    if (pid == 0) close(hold[1]), read(hold[0], b, 1), _exit(0);
+    sprintf(path, "/proc/%d%s%s", pid, *name ? "/" : "", name);
+    sprintf(title, "a process's %s, which ends", *name ? name : "directory");
+    both(title, path);
+    int fd = open(path, O_RDONLY);
+    told("open", fd);
+    close(hold[0]), close(hold[1]);
+    waitpid(pid, NULL, 0), told("ended", 0);
+    long r = pread(fd, b, 1, 0);
+    told("pread", r);
+    again(fd);
+    r = access(path, F_OK), told("looked up", r);
+    again(fd);
+    r = close(fd), told("closed", r);
+    unwatch();
+}
+/* A file by the kernel's own /proc on another place, while /proc is covered. */
+static void covered_by_bind(void) {
+    struct stat before, after;
+    mkdir("/tmp/made-events/proc", 0755);
+    long r = mount("/proc", "/tmp/made-events/proc", NULL, MS_BIND, NULL);
+    printf("a bind of /proc, whose place is covered %d\n", r < 0 ? errno : 0);
+    both("/proc/sysvipc/sem", "/proc/sysvipc/sem");
+    stat("/proc/sysvipc/sem", &before);
+    mount("none", "/proc", "proc", 0, NULL);
+    r = stat("/tmp/made-events/proc/sysvipc/sem", &after);
+    printf("  the same device: %d %d\n", before.st_dev == after.st_dev, before.st_ino == after.st_ino);
+    used("/tmp/made-events/proc/sysvipc/sem"), used("/proc/sysvipc/sem");
+    umount("/proc"), unwatch();
+    umount("/tmp/made-events/proc"), rmdir("/tmp/made-events/proc");
+}
+/* A watch by a descriptor's link alone, and opens by the link and the name. */
+static void by_link(const char *path) {
+    char b[4], link[64];
+    int fd = open(path, O_RDONLY);
+    printf("%s, watched by a link\n", path);
+    sprintf(link, "/proc/self/fd/%d", fd);
+    watch(link, IN_ALL_EVENTS);
+    long r = read(fd, b, 1);
+    told("read", r), used(link), used(path);
+    r = close(fd), told("closed", r);
+    unwatch();
+}
+/* An O_PATH descriptor's file, opened by its link once its process is gone. */
+static void path_only(const char *name) {
+    char path[64], link[64], title[96], b[1];
+    int hold[2];
+    pipe(hold);
+    int pid = fork();
+    if (pid == 0) close(hold[1]), read(hold[0], b, 1), _exit(0);
+    sprintf(path, "/proc/%d/%s", pid, name);
+    sprintf(title, "a process's %s by O_PATH", name);
+    both(title, path);
+    int fd = open(path, O_PATH);
+    told("open", fd);
+    close(hold[0]), close(hold[1]), waitpid(pid, NULL, 0), told("ended", 0);
+    sprintf(link, "/proc/self/fd/%d", fd);
+    used(link);
+    long r = close(fd);
+    told("closed", r), unwatch();
+}
+/* What a watch hears of `path` in other namespaces, as `flags` makes them. */
+static void elsewhere(const char *path, int flags) {
+    struct stat here, there;
+    int to[2];
+    pipe(to);
+    char title[96];
+    sprintf(title, "%s, in another namespace", path);
+    both(title, path);
+    stat(path, &here);
+    int pid = fork();
+    if (pid == 0) {
+        int fd = unshare(flags) ? -1 : open(path, O_RDONLY);
+        fstat(fd, &there), write(to[1], &there, sizeof there);
+        _exit(fd < 0 ? 1 : 0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    read(to[0], &there, sizeof there);
+    close(to[0]), close(to[1]);
+    printf("  failed %d, the same inode %d\n", status != 0, here.st_ino == there.st_ino && here.st_dev == there.st_dev);
+    told("opened there", 0), used(path), unwatch();
+}
+static void terminal_gone(void) {
+    common = 0;
+    char path[64], b[4];
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    grantpt(master), unlockpt(master);
+    strcpy(path, ptsname(master));
+    int slave = open(path, O_RDWR | O_NOCTTY);
+    /* Of its directory alone, and not of the removal of its name, which Linux
+       tells of (IN_DELETE, and IN_DELETE_SELF and IN_IGNORED for the slave's own
+       watch at its last close): being implemented, limitations.md. */
+    strcpy(shown, strrchr(path, '/') + 1);
+    puts("a terminal whose master goes");
+    watch("/dev/pts", IN_ACCESS | IN_CLOSE), watch("/dev/pts", IN_ACCESS | IN_CLOSE | IN_EXCL_UNLINK);
+    long r = close(master);
+    told("the master closed", r);
+    struct iovec part = {b, 1};
+    r = readv(slave, &part, 1), told("readv", r);
+    r = close(slave), told("closed", r);
+    unwatch();
+}
+/* A poll of the file keeps it once its descriptor is closed. */
+static void polled(const char *path) {
+    unsigned long ring = 0;
+    char title[64];
+    sprintf(title, "%s, polled", path);
+    both(title, path);
+    int fd = open(path, O_RDONLY);
+    /* IOCB_CMD_POLL of what it never has. */
+    struct iocb one = {.opcode = 5, .fd = fd, .buf = POLLRDHUP}, *all[] = {&one};
+    syscall(SYS_io_setup, 1L, &ring);
+    long r = syscall(SYS_io_submit, ring, 1L, all);
+    printf("  submitted %ld\n", r < 0 ? -(long)errno : r);
+    told("open", fd);
+    r = close(fd), told("closed", r);
+    syscall(SYS_io_destroy, ring);
+    /* The poll is cancelled at once, its file let go of a little later. */
+    usleep(200000);
+    told("the poll ended", 0), unwatch();
+}
+/* The order in which the end of a process closes its files, of one watch each. */
+static void ended(void) {
+    static const char *const files[] = {"/tmp/made-events/a", "/dev/full", "/tmp/made-events/b", "/proc/sysvipc/sem", "/tmp/made-events/c"};
+    int from = inotify_init1(IN_NONBLOCK);
+    for (int i = 0; i < 5; i++) {
+        if (i % 2 == 0) close(open(files[i], O_CREAT, 0600));
+        inotify_add_watch(from, files[i], IN_CLOSE);
+    }
+    int pid = fork();
+    if (pid == 0) {
+        for (int i = 0; i < 5; i++) open(files[i], O_RDONLY);
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+    /* An exiting task's closes may come a little after it is waited for. */
+    usleep(200000);
+    char events[4096] __attribute__((aligned(8)));
+    ssize_t n = read(from, events, sizeof events);
+    printf("the files of a process that ends:");
+    for (char *at = events; n > 0 && at < events + n; at += sizeof(struct inotify_event) + ((struct inotify_event *)at)->len)
+        printf(" %d", ((struct inotify_event *)at)->wd);
+    puts("");
+    close(from);
+}
+/* The directory a FIFO's open starts from, closed while the open waits. */
+static void *opens_fifo(void *of) {
+    struct waiting *w = of;
+    w->tid = gettid();
+    w->result = openat(w->fd, "fifo", O_RDONLY);
+    return NULL;
+}
+static void started_from(void) {
+    struct waiting w = {0};
+    pthread_t thread;
+    both("the directory of a FIFO's open", "/tmp/made-events");
+    w.fd = open("/tmp/made-events", O_RDONLY | O_DIRECTORY);
+    told("open", w.fd);
+    if (pthread_create(&thread, NULL, opens_fifo, &w)) return;
+    if (!asleep(&w)) puts("  the open does not wait");
+    long r = close(w.fd);
+    told("closed while the open waits", r);
+    int fd = open("/tmp/made-events/fifo", O_WRONLY);
+    pthread_join(thread, NULL);
+    close(fd), close(w.result), unwatch();
+}
+/* A terminal's slave that a request of a ring closes, with the threads of
+   the process sharing the descriptors: what a read of its master, the next
+   request of the same call, finds. */
+static void closed_by_a_ring(void) {
+    /* struct io_uring_params and struct io_uring_sqe, by their offsets. */
+    unsigned params[30] = {0};
+    char name[64], b[4];
+    pthread_t thread;
+    int hold[2], ring = syscall(SYS_io_uring_setup, 4L, params);
+    printf("a ring %d\n", ring < 0 ? errno : 0);
+    if (ring < 0) return;
+    char *rings = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0);
+    char *entries = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000);
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+    grantpt(master), unlockpt(master);
+    strcpy(name, ptsname(master));
+    both("a terminal that a ring closes", name);
+    int slave = open(name, O_RDWR | O_NOCTTY);
+    told("open", slave);
+    pipe(hold);
+    struct waiting w = {.fd = hold[0]};
+    if (pthread_create(&thread, NULL, waits, &w)) return;
+    asleep(&w);
+    char *one = entries, *two = entries + 64;
+    memset(entries, 0, 128);
+    /* IORING_OP_CLOSE, then IORING_OP_READ of a byte. */
+    one[0] = 19, *(int *)(one + 4) = slave;
+    two[0] = 22, *(int *)(two + 4) = master, *(char **)(two + 16) = b, *(unsigned *)(two + 24) = 1;
+    unsigned *array = (unsigned *)(rings + params[16]);
+    array[0] = 0, array[1] = 1;
+    __atomic_store_n((unsigned *)(rings + params[11]), 2, __ATOMIC_RELEASE);
+    long r = syscall(SYS_io_uring_enter, ring, 2L, 0L, 0L, NULL, 0L);
+    printf("  submitted %ld:", r < 0 ? -(long)errno : r);
+    unsigned done = __atomic_load_n((unsigned *)(rings + params[21]), __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < done; i++) printf(" %d", *(int *)(rings + params[25] + 16 * i + 8));
+    puts("");
+    told("closed by the ring", 0);
+    write(hold[1], "x", 1), pthread_join(thread, NULL);
+    close(hold[0]), close(hold[1]), close(master), close(ring), unwatch();
+    munmap(rings, 4096), munmap(entries, 4096);
+}
+/* A vmsplice that waits for room in a FIFO whose descriptor is closed. */
+static void *splices(void *of) {
+    struct waiting *w = of;
+    char b[8] = "abcdefg";
+    struct iovec part = {b, sizeof b};
+    w->tid = gettid();
+    w->result = vmsplice(w->fd, &part, 1, 0);
+    w->error = errno;
+    return NULL;
+}
+static void vmspliced(void) {
+    static char room[1 << 16];
+    pthread_t thread;
+    int from = open("/tmp/made-events/fifo", O_RDWR);
+    fcntl(from, F_SETPIPE_SZ, 4096), write(from, room, 4096);
+    both("a FIFO closed while a vmsplice waits", "/tmp/made-events/fifo");
+    struct waiting w = {.fd = open("/tmp/made-events/fifo", O_WRONLY)};
+    told("open", w.fd);
+    if (pthread_create(&thread, NULL, splices, &w)) return;
+    if (!asleep(&w)) puts("  the vmsplice does not wait");
+    long r = close(w.fd);
+    told("closed while it waits", r);
+    read(from, room, 4096), pthread_join(thread, NULL);
+    errno = w.error, row("read by the other, and it ended", w.result, 1);
+    close(from), unwatch();
+}
+/* A watch and an open by a descriptor's link, of a file whose mode no longer
+   lets the caller read. It has the mode it had again at the end. */
+static void not_readable(void) {
+    const char *path = "/proc/sysvipc/sem";
+    char link[64];
+    struct stat before;
+    int fd = open(path, O_RDONLY);
+    fstat(fd, &before);
+    long r = chmod(path, 0400);
+    printf("a file no longer readable %d\n", r < 0 ? errno : 0);
+    fflush(stdout);
+    int pid = fork();
+    if (pid == 0) {
+        sprintf(link, "/proc/self/fd/%d", fd);
+        int no = setgid(65534) || setuid(65534), on = inotify_init1(IN_NONBLOCK);
+        errno = 0;
+        r = inotify_add_watch(on, path, IN_ALL_EVENTS), printf("  not root %d, watched %d", !no, r < 0 ? errno : 0);
+        r = inotify_add_watch(on, link, IN_ALL_EVENTS), printf(", by its link %d", r < 0 ? errno : 0);
+        r = open(link, O_RDONLY), printf(", opened by its link %d\n", r < 0 ? errno : 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+    chmod(path, before.st_mode & 07777), close(fd);
 }
 int main(void) {
     char path[128], b[16];
     long r;
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
-    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) printf("unshare %d\n", errno);
+    if (unshare(CLONE_NEWNS | CLONE_NEWNET) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) || mount("own", "/tmp", "tmpfs", 0, NULL)) {
+        printf("no namespace of its own: %d\n", errno);
+        return 1;
+    }
     mkdir("/tmp/made-events", 0755), mkdir("/tmp/made-events/at", 0755), close(open("/tmp/made-events/file", O_CREAT, 0600));
 
     r = mount("/proc/sys/kernel/random", "/tmp/made-events/at", NULL, MS_BIND, NULL);
@@ -238,26 +540,21 @@ int main(void) {
         unwatch();
     }
     static const char *const names[] = {"stat", "comm", "fd", "net/unix", "task", ""};
-    for (int i = 0; i < 6; i++) {
-        int hold[2];
-        pipe(hold);
-        int pid = fork();
-        if (pid == 0) close(hold[1]), read(hold[0], b, 1), _exit(0);
-        sprintf(path, "/proc/%d%s%s", pid, *names[i] ? "/" : "", names[i]);
-        char title[64];
-        sprintf(title, "a process's %s, which ends", *names[i] ? names[i] : "directory");
-        both(title, path);
-        fd = open(path, O_RDONLY), told("open", fd);
-        close(hold[0]), close(hold[1]);
-        waitpid(pid, NULL, 0), told("ended", 0);
-        r = pread(fd, b, 1, 0), told("pread", r);
-        again(fd);
-        r = access(path, F_OK), told("looked up", r);
-        again(fd);
-        r = close(fd), told("closed", r);
-        unwatch();
-    }
+    for (int i = 0; i < 6; i++) of_gone(names[i]);
+    r = mount("none", "/proc", "proc", 0, NULL), printf("another /proc %ld\n", r);
+    of_gone("stat"), of_gone("fd"), of_gone("net/unix");
+    r = umount("/proc"), printf("the first /proc %ld\n", r);
     covered("/proc/sysvipc/sem"), covered("/proc/self/stat"), covered("/proc/self/fd");
+    covered_by_bind();
+    by_link("/proc/self/net/unix"), by_link("/proc/self/stat"), by_link("/dev/full");
+    path_only("net/unix"), path_only("stat"), path_only("fd");
+    elsewhere("/proc/sys/net", CLONE_NEWNET), elsewhere("/proc/sys/net/ipv4", CLONE_NEWNET);
+    elsewhere("/proc/sys/net/ipv4/ip_forward", CLONE_NEWNET), elsewhere("/proc/sys/net/ipv4/conf", CLONE_NEWNET);
+    elsewhere("/proc/sys/kernel/shmmni", CLONE_NEWIPC), elsewhere("/proc/sys/fs/mqueue", CLONE_NEWIPC);
+    elsewhere("/proc/sys/fs/mqueue/msg_max", CLONE_NEWIPC), elsewhere("/proc/sys/kernel/domainname", CLONE_NEWUTS);
+    elsewhere("/proc/sys/user", CLONE_NEWUSER), elsewhere("/proc/sys/user/max_mnt_namespaces", CLONE_NEWUSER);
+    terminal_gone(), polled("/proc/self/mounts"), ended(), started_from();
+    closed_by_a_ring(), vmspliced(), not_readable();
 
     int file = open("/tmp/made-events/ordinary", O_RDWR | O_CREAT, 0600);
     write(file, "abcd", 4), close(file);

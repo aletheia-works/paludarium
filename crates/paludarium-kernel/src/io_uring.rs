@@ -2941,7 +2941,10 @@ fn give_back(ring: &Ring, chosen: &Chosen, result: &Result<u64, Errno>) -> u32 {
 /// another request of the same `io_uring_enter` read is not known to it.
 fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Option<Waits>) {
     let aside = c.files.request_begins();
-    let ran = run_in_call(c, ring, work);
+    let ran = {
+        let _held = crate::made_events::Holding::new();
+        run_in_call(c, ring, work)
+    };
     c.files.request_ends(aside);
     ran
 }

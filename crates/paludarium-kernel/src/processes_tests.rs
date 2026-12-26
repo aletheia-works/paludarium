@@ -15391,6 +15391,7 @@ mod id_reuse {
                 format!("/proc/{pid}/task/{pid}"),
                 format!("/proc/{pid}/task"),
             ),
+            (format!("/proc/{pid}/task"), format!("/proc/{pid}")),
             (format!("/proc/{pid}/net/unix"), format!("/proc/{pid}/net")),
         ] {
             let watches = [&path, &above].map(|path| {
@@ -15408,14 +15409,28 @@ mod id_reuse {
         finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(pid));
         for (path, fd, watches) in opened {
+            // `proc_pid_permission` finds no task for its `task`; the others
+            // have only their mode.
+            let on = syscall(&mut k, &mut t, &m, 294, [IN_NONBLOCK, 0, 0, 0, 0, 0]);
+            put_path(&m, &format!("/proc/self/fd/{fd}"));
+            let watch = syscall(&mut k, &mut t, &m, 254, [on, DATA, 0x30, 0, 0, 0]);
+            let task = path.ends_with("/task");
+            assert_eq!(watch, if task { e(Errno(3)) } else { 1 }, "{path}");
             // A file of `net`, whose own watch hears nothing, has no `.`.
             let file = path.ends_with("unix");
             let ways = [(0, format!("/proc/self/fd/{fd}")), (fd, ".".to_owned())];
             for (dir, name) in ways.into_iter().take(if file { 1 } else { 2 }) {
                 put_path(&m, &name);
                 let again = syscall(&mut k, &mut t, &m, 257, [dir, DATA, 0, 0, 0, 0]);
+                if task {
+                    assert_eq!(again, e(Errno(3)), "{path} by {name}");
+                    continue;
+                }
                 assert!(again < 1024, "{path} by {name}");
                 assert_eq!(syscall(&mut k, &mut t, &m, 3, [again, 0, 0, 0, 0, 0]), 0);
+            }
+            if task {
+                continue;
             }
             for (on, own) in watches.into_iter().zip([true, false]) {
                 let n = syscall(&mut k, &mut t, &m, 0, [on, DATA + 0x800, 1024, 0, 0, 0]);
@@ -15432,14 +15447,15 @@ mod id_reuse {
                         |i| u32::from_le_bytes(events[at + i..at + i + 4].try_into().unwrap());
                     let name = events[at + 16..at + 16 + word(12) as usize].split(|&b| b == 0);
                     let name = name.map(<[u8]>::to_vec).next().unwrap();
-                    assert!(
-                        name.is_empty() || path.as_bytes().ends_with(&name),
-                        "{path}"
-                    );
-                    masks.push(word(4));
+                    // The directory's watch hears of its other files too.
+                    if name.is_empty() || path.as_bytes().ends_with(&name) {
+                        masks.push(word(4));
+                    }
                     at += 16 + word(12) as usize;
                 }
-                // The open before the task's end is one event with the next.
+                // The open before the task's end is one event with the next,
+                // unless one of the directory's other files comes between.
+                masks.dedup();
                 let expected = match file {
                     true => vec![0x20, 0x10],
                     false => vec![OPEN, CLOSE, OPEN, CLOSE],
@@ -15447,6 +15463,41 @@ mod id_reuse {
                 assert_eq!(masks, expected, "{path}");
             }
         }
+    }
+    /// The end of a process closes its files from the highest descriptor
+    /// down, those the kernel makes among the others.
+    #[test]
+    fn the_end_of_a_process_tells_its_closes_in_order() {
+        const IN_CLOSE: u64 = 0x18;
+        let (mut k, mut t, m) = setup();
+        let on = syscall(&mut k, &mut t, &m, 294, [0o4000, 0, 0, 0, 0, 0]);
+        let paths = ["/tmp/a", "/dev/full", "/tmp/b", "/proc/uptime", "/tmp/c"];
+        for path in paths {
+            put_path(&m, path);
+            if path.starts_with("/tmp") {
+                let made = syscall(
+                    &mut k,
+                    &mut t,
+                    &m,
+                    257,
+                    [AT_FDCWD, DATA, 0o100, 0o600, 0, 0],
+                );
+                assert_eq!(syscall(&mut k, &mut t, &m, 3, [made, 0, 0, 0, 0, 0]), 0);
+            }
+            assert!(syscall(&mut k, &mut t, &m, 254, [on, DATA, IN_CLOSE, 0, 0, 0]) < 9);
+        }
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        for path in paths {
+            put_path(&cm, path);
+            assert!(syscall(&mut c, &mut ct, &cm, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]) < 99);
+        }
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        let n = syscall(&mut k, &mut t, &m, 0, [on, DATA + 0x800, 1024, 0, 0, 0]);
+        assert_eq!(n, 5 * 16);
+        let mut events = [0; 80];
+        m.read(GuestAddr(DATA + 0x800), &mut events).unwrap();
+        let watches: Vec<u8> = events.iter().copied().step_by(16).collect();
+        assert_eq!(watches, [5, 4, 3, 2, 1]);
     }
     #[test]
     fn a_root_in_a_task_s_proc_directory_finds_nothing_once_it_is_gone() {

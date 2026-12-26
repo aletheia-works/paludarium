@@ -8011,6 +8011,38 @@ mod io_uring {
         assert_eq!(f.ret(25, &[r.sqes, 4096, 4096, 1 | 2, to]), to);
     }
 
+    /// A file a request closes is closed for the next one of the same
+    /// `io_uring_enter`, though another thread shares the table: here a
+    /// terminal's slave, whose master's read then finds it hung up.
+    #[test]
+    fn a_request_lets_go_of_the_file_it_closes() {
+        const BUF: u64 = DATA + 0x1f00;
+        let mut f = fixture();
+        f.mem.write(GuestAddr(BUF), b"/dev/ptmx\0").unwrap();
+        let master = f.ret(2, &[BUF, 0o4002, 0]);
+        assert!(master < 1024);
+        // TIOCSPTLCK, then TIOCGPTPEER.
+        f.mem.write(GuestAddr(BUF), &[0; 4]).unwrap();
+        assert_eq!(f.ret(16, &[master, 0x4004_5431, BUF]), 0);
+        let slave = f.ret(16, &[master, 0x5441, 0o402]);
+        assert!(slave < 1024);
+        let r = ring(&mut f);
+        let _shared = f.kernel.files.for_clone(true, false).unwrap();
+        let of = |opcode, fd: u64, data| {
+            let mut sqe = sqe(opcode, data);
+            sqe[4..8].copy_from_slice(&(fd as u32).to_le_bytes());
+            sqe
+        };
+        // IORING_OP_CLOSE, and IORING_OP_READ of one byte.
+        push(&mut f, &r, 0, &of(19, slave, 1));
+        let mut read = of(22, master, 2);
+        read[16..24].copy_from_slice(&BUF.to_le_bytes());
+        read[24..28].copy_from_slice(&1u32.to_le_bytes());
+        push(&mut f, &r, 1, &read);
+        assert_eq!(f.ret(426, &[r.fd, 2, 0, 0, 0, 0]), 2);
+        assert_eq!(reap(&mut f, &r), [(1, 0), (2, -5)]);
+    }
+
     #[test]
     fn setup_gives_linux_sizes_offsets_and_features() {
         let mut f = fixture();
@@ -20057,6 +20089,195 @@ mod inotify {
             }
             assert_eq!(f.ret(166, &[on, 0]), 0, "{shown}");
         }
+    }
+    /// Opened again by its link, or by a bind mount of the kernel's own
+    /// `/proc`, a file is on that one's device too while it is covered.
+    #[test]
+    fn a_covered_proc_keeps_its_device_for_later_opens() {
+        let mut f = fixture();
+        let device = |f: &mut Fixture, fd: u64| {
+            assert_eq!(f.ret(5, &[fd, BUF]), 0);
+            f.mem.read_u64(GuestAddr(BUF)).unwrap()
+        };
+        let place = put(&f, DATA + 0x500, b"/tmp/p");
+        assert_eq!(f.ret(83, &[place, 0o755]), 0);
+        let proc = put(&f, DATA + 0x600, b"/proc");
+        assert_eq!(f.ret(165, &[proc, place, 0, 0x1000, 0]), 0);
+        let name = put(&f, DATA + 0x400, b"/proc/uptime");
+        let fd = f.ret(2, &[name, 0, 0]);
+        let before = device(&mut f, fd);
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
+        let kind = put(&f, DATA + 0x700, b"proc");
+        assert_eq!(f.ret(165, &[kind, proc, kind, 0, 0]), 0);
+        for (way, by) in [
+            (format!("/proc/self/fd/{fd}"), true),
+            ("/tmp/p/uptime".to_owned(), true),
+            ("/proc/uptime".to_owned(), false),
+        ] {
+            let again = put(&f, DATA + 0x800, way.as_bytes());
+            let other = f.ret(2, &[again, 0, 0]);
+            assert_eq!(device(&mut f, other) == before, by, "{way}");
+            assert_eq!(f.ret(4, &[again, BUF]), 0);
+            let named = f.mem.read_u64(GuestAddr(BUF)).unwrap();
+            assert_eq!(named == before, by, "stat of {way}");
+            assert_eq!(f.ret(3, &[other]), 0);
+            let got: Vec<u32> = events(&mut f, ifd).iter().map(|e| e.1).collect();
+            assert_eq!(got, if by { &[0x20, 0x10][..] } else { &[] }, "{way}");
+        }
+        // A fanotify mark by the link is of the open file as well:
+        // FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_REPORT_FID.
+        let group = f.ret(300, &[0x202, 0]);
+        let link = put(&f, DATA + 0x800, format!("/proc/self/fd/{fd}").as_bytes());
+        assert_eq!(f.ret(301, &[group, 1, 1, -100i64 as u64, link]), 0);
+        assert_eq!(f.ret(17, &[fd, BUF, 1, 0]), 1);
+        assert!(f.ret(0, &[group, BUF, 0x200]) <= 0x200);
+    }
+    /// A watch by the link of an open file of `/proc/<pid>/net` hears of that
+    /// file, and of its opens by the link, but of no other its name gives.
+    #[test]
+    fn a_watch_by_a_link_hears_of_a_net_file() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x400, b"/proc/self/net/unix");
+        let fd = f.ret(2, &[name, 0, 0]);
+        let link = put(&f, DATA + 0x500, format!("/proc/self/fd/{fd}").as_bytes());
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        assert_eq!(f.ret(ADD, &[ifd, link, 0xfff]), 1);
+        let told = |f: &mut Fixture| -> Vec<u32> { events(f, ifd).iter().map(|e| e.1).collect() };
+        assert_eq!(f.ret(0, &[fd, BUF, 1]), 1);
+        assert_eq!(told(&mut f), [1]);
+        // One by the name is of another inode, which nothing opens.
+        let named = f.ret(INIT1, &[IN_NONBLOCK]);
+        assert_eq!(f.ret(ADD, &[named, name, 0xfff]), 1);
+        for (path, heard) in [(link, &[0x20, 0x10][..]), (name, &[])] {
+            let other = f.ret(2, &[path, 0, 0]);
+            assert_eq!(f.ret(3, &[other]), 0);
+            assert_eq!(told(&mut f), heard);
+        }
+        assert_eq!(f.ret(3, &[fd]), 0);
+        assert_eq!(told(&mut f), [0x10]);
+        assert_eq!(events(&mut f, named), []);
+    }
+    /// A watch by a descriptor's link needs the read permission the file has
+    /// by now, as one by its name.
+    #[test]
+    fn a_watch_by_a_link_asks_the_changed_mode() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x400, b"/proc/version");
+        let fd = f.ret(2, &[name, 0, 0]);
+        assert_eq!(f.ret(90, &[name, 0o400]), 0);
+        let link = put(&f, DATA + 0x500, format!("/proc/self/fd/{fd}").as_bytes());
+        assert_eq!(f.ret(105, &[1000]), 0);
+        for at in [name, link] {
+            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+            assert_eq!(f.ret(ADD, &[ifd, at, 0xfff]), errno(Errno::EACCES));
+        }
+    }
+    /// The master's close takes a terminal's name, which `IN_EXCL_UNLINK`
+    /// asks not to hear of any more.
+    #[test]
+    fn a_terminal_whose_name_is_gone_is_not_told_with_excl_unlink() {
+        let mut f = fixture();
+        let master = f.ret(2, &[put(&f, DATA + 0x400, b"/dev/ptmx"), 2, 0]);
+        f.mem.write(GuestAddr(BUF), &[0; 4]).unwrap();
+        // TIOCSPTLCK
+        assert_eq!(f.ret(16, &[master, 0x4004_5431, BUF]), 0);
+        let name = put(&f, DATA + 0x400, b"/dev/pts/0");
+        let slave = f.ret(2, &[name, 0o402, 0]);
+        let watches = [0, 0x0400_0000].map(|more| {
+            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+            assert_eq!(f.ret(ADD, &[ifd, name, 0x18 | more]), 1);
+            ifd
+        });
+        assert_eq!(f.ret(3, &[master]), 0);
+        assert_eq!(f.ret(3, &[slave]), 0);
+        let got = watches.map(|ifd| {
+            let events = events(&mut f, ifd);
+            events.iter().map(|e| e.1).collect::<Vec<_>>()
+        });
+        assert_eq!(got, [vec![8], vec![]]);
+    }
+    /// A pending `IOCB_CMD_POLL` keeps the file: the close is told as the
+    /// poll goes.
+    #[test]
+    fn a_poll_keeps_the_file_the_kernel_makes() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x400, b"/proc/self/mounts");
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        assert_eq!(f.ret(ADD, &[ifd, name, 0x18]), 1);
+        let fd = f.ret(2, &[name, 0, 0]);
+        let (context, block) = (DATA + 0x500, DATA + 0x540);
+        f.mem.write_u64(GuestAddr(context), 0).unwrap();
+        assert_eq!(f.ret(206, &[1, context]), 0);
+        let ring = f.mem.read_u64(GuestAddr(context)).unwrap();
+        // IOCB_CMD_POLL of POLLRDHUP.
+        let words = [0, 0, 5 | fd << 32, 0x2000, 0, 0, 0, 0];
+        for (at, word) in (block..).step_by(8).zip(words) {
+            f.mem.write_u64(GuestAddr(at), word).unwrap();
+        }
+        f.mem.write_u64(GuestAddr(context + 8), block).unwrap();
+        assert_eq!(f.ret(209, &[ring, 1, context + 8]), 1);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        assert_eq!(events(&mut f, ifd), []);
+        assert_eq!(f.ret(207, &[ring]), 0);
+        assert_eq!(events(&mut f, ifd).len(), 1);
+    }
+    /// A file of a namespace's `/proc/sys` has another inode in another
+    /// namespace, which its watches hear of alone; the machine's has not.
+    #[test]
+    fn a_namespace_has_sysctls_of_its_own() {
+        let mut f = fixture();
+        for (path, flag, same) in [
+            (&b"/proc/sys/kernel/shmmni"[..], 0x0800_0000, false),
+            (b"/proc/sys/fs/mqueue", 0x0800_0000, false),
+            (b"/proc/sys/kernel/threads-max", 0x0800_0000, true),
+        ] {
+            let shown = String::from_utf8_lossy(path);
+            let name = put(&f, DATA + 0x400, path);
+            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+            assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
+            let inode = |f: &mut Fixture| {
+                assert_eq!(f.ret(4, &[name, BUF]), 0);
+                f.mem.read_u64(GuestAddr(BUF + 8)).unwrap()
+            };
+            let before = inode(&mut f);
+            assert_eq!(f.ret(272, &[flag]), 0, "{shown}");
+            assert_eq!(inode(&mut f) == before, same, "{shown}");
+            let fd = f.ret(2, &[name, 0, 0]);
+            assert_eq!(f.ret(3, &[fd]), 0);
+            assert_eq!(events(&mut f, ifd).is_empty(), !same, "{shown}");
+        }
+    }
+    /// What a part of a call holds goes as the part ends, a number that
+    /// `dup2` gave another file holds both, the later one the call's, and a
+    /// directory a path starts from is not held.
+    #[test]
+    fn a_call_holds_the_files_it_uses() {
+        let mut f = fixture();
+        let _shared = f.kernel.files.for_clone(true, false).unwrap();
+        let fd = f.ret(2, &[put(&f, DATA + 0x400, b"/dev/full"), 0, 0]);
+        let other = f.ret(2, &[put(&f, DATA + 0x400, b"/proc"), 0, 0]);
+        let held = |fd: u64| crate::made_events::held(fd as u32).map(|d| d.path);
+        let call = crate::made_events::Holding::new();
+        f.kernel.files.starting_descriptor(other).unwrap();
+        assert_eq!(held(other), None);
+        f.kernel.files.descriptor(fd).unwrap();
+        {
+            let _part = crate::made_events::Holding::new();
+            assert_eq!(held(fd), None);
+            f.kernel.files.descriptor(other).unwrap();
+            assert!(held(other).is_some());
+        }
+        assert_eq!(held(other), None);
+        std::thread::scope(|s| {
+            s.spawn(|| assert_eq!(f.ret(33, &[other, fd]), fd))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(held(fd).unwrap(), b"/dev/full");
+        f.kernel.files.descriptor(fd).unwrap();
+        assert_eq!(held(fd).unwrap(), b"/proc");
+        drop(call);
     }
     /// A system call holds the file another thread closes meanwhile: its read
     /// is told, and then the close as the call ends.

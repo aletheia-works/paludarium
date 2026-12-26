@@ -1636,7 +1636,13 @@ fn send_messages(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let mut error = None;
     while sent < count {
         let entry = a[1].wrapping_add(sent * MMSGHDR);
-        let result = route(c, 46, [a[0], entry, flags, 0, 0, 0]).and_then(|bytes| {
+        // A message's files are the receiver's once it went, while the next
+        // one may wait.
+        let went = {
+            let _held = crate::made_events::Holding::new();
+            route(c, 46, [a[0], entry, flags, 0, 0, 0])
+        };
+        let result = went.and_then(|bytes| {
             let length = u32::try_from(bytes).unwrap_or(u32::MAX);
             c.mem
                 .write(GuestAddr(entry + MSG_LEN), &length.to_le_bytes())

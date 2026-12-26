@@ -191,6 +191,26 @@ pub(crate) fn comm(
     comm_from(events, group, who.tid, who, (pid, tid), name, exec);
 }
 
+/// The same, by a ring's worker `who` that thread `made_by` of `group` has:
+/// a thread it made, which inherited those of its events that a new thread
+/// inherits ([`super::clone`]) and that there were then, of a smaller ID
+/// than `since`, and is counted by no others but its CPU's.
+pub(crate) fn comm_by_worker(
+    events: &Events,
+    group: &ThreadGroup,
+    (made_by, since): (u32, u64),
+    who: &Who,
+    (pid, tid): (u32, u32),
+    name: &[u8],
+) {
+    let inherited = |attr: &super::Attr| attr.flag(bit::COMM) && attr.flag(bit::INHERIT);
+    let mut told = on_cpu(events, who, |attr| attr.flag(bit::COMM));
+    let mut of_maker = of_task(events, group, made_by, who, inherited);
+    of_maker.retain(|event| event.stream_id < since);
+    told.extend(of_maker);
+    renamed(&told, who, (pid, tid), name, 0);
+}
+
 /// The same, to the events that count thread `counted` of `group`.
 fn comm_from(
     events: &Events,
@@ -201,9 +221,15 @@ fn comm_from(
     name: &[u8],
     exec: bool,
 ) {
-    let name = padded(&name[..name.len().min(15)]);
     let misc = if exec { MISC_COMM_EXEC } else { 0 };
-    for event in receivers(events, group, counted, who, |attr| attr.flag(bit::COMM)) {
+    let told = receivers(events, group, counted, who, |attr| attr.flag(bit::COMM));
+    renamed(&told, who, (pid, tid), name, misc);
+}
+
+/// Writes the `PERF_RECORD_COMM` of thread `tid`'s `name` to `told`.
+fn renamed(told: &[Arc<Event>], who: &Who, (pid, tid): (u32, u32), name: &[u8], misc: u16) {
+    let name = padded(&name[..name.len().min(15)]);
+    for event in told {
         let mut body = event.pid_tid_of(pid, tid).to_vec();
         body.extend_from_slice(&name);
         event.side_band(RECORD_COMM, misc, &body, who);

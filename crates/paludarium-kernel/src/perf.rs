@@ -27,7 +27,7 @@ mod side_band;
 
 pub(crate) use buffer::scheduled_in;
 pub(crate) use sample::{Task, Who, clock_due, overflow, samples_faults, sampling};
-pub(crate) use side_band::{Space, comm, namespaces, switched, switches, wanted};
+pub(crate) use side_band::{Space, comm, comm_by_worker, namespaces, switched, switches, wanted};
 
 use crate::ThreadGroup;
 use crate::syscalls::{Context, Outcome};

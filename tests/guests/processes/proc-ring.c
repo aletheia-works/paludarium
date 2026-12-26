@@ -361,6 +361,87 @@ static void set(const char *path, const char *value) {
     printf("%s set to %s: %d\n", path, value, given(write(fd, value, strlen(value))));
     close(fd);
 }
+/* Who hears of a name that a ring's worker writes, by what the event counts
+   and how a new thread inherits it: one of each CPU, as an event that is
+   inherited has no buffer otherwise. The worker's own name, and how many
+   workers there are, are not shown. */
+enum { HEARD_CPUS = 64 };
+static const struct {
+    const char *what;
+    uint64_t flags;
+    int of_thread, every_task, late;
+} hearers[] = {
+    {"alone", 0, 0, 0, 0},
+    {"inherited", 1U << 1, 0, 0, 0},
+    {"inherited by threads", 1U << 1 | 1ULL << 35, 0, 0, 0},
+    {"inherited, disabled", 1U << 1 | 1, 0, 0, 0},
+    {"inherited, the other thread's", 1U << 1, 1, 0, 0},
+    {"every task's", 0, 0, 1, 0},
+    {"inherited, after a worker's first write", 1U << 1, 0, 0, 1},
+    {"inherited, after its ring was closed", 1U << 1, 0, 0, 2},
+};
+static void hears(int way) {
+    pthread_t thread;
+    char byte, path[2][64];
+    char *shared[HEARD_CPUS];
+    uint32_t process = (uint32_t)getpid();
+    uint64_t event[16] = {1 | 128ULL << 32, 9};
+    if (pipe2(started, O_CLOEXEC) || pipe2(ended, O_CLOEXEC)) _exit(3);
+    if (pthread_create(&thread, NULL, waiting, NULL) || read(started[0], &byte, 1) != 1) _exit(4);
+    int count = (int)sysconf(_SC_NPROCESSORS_CONF);
+    if (count > HEARD_CPUS) count = HEARD_CPUS;
+    event[3] = 2; /* PERF_SAMPLE_TID */
+    event[5] = hearers[way].flags | 1U << 9 | 1U << 18; /* comm, sample_id_all */
+    long of = hearers[way].every_task ? -1 : hearers[way].of_thread ? thread_id : 0;
+    snprintf(path[0], sizeof path[0], "/proc/self/task/%d/comm", getpid());
+    snprintf(path[1], sizeof path[1], "/proc/self/task/%d/comm", thread_id);
+    if (hearers[way].late) {
+        int fd = open(path[0], O_WRONLY | O_CLOEXEC);
+        if (asked(WRITE, fd, "early", 5, 0) != 5) _exit(8);
+        close(fd);
+        usleep(20000);
+        if (hearers[way].late == 2) {
+            tear_down();
+            usleep(100000);
+            if (set_up()) _exit(9);
+        }
+    }
+    for (long cpu = 0; cpu < count; cpu++) {
+        int fd = (int)syscall(SYS_perf_event_open, event, of, cpu, -1L, 8L);
+        if (fd < 0) _exit(6);
+        shared[cpu] = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (shared[cpu] == MAP_FAILED) _exit(7);
+    }
+    for (int to = 0; to < 2; to++) {
+        int fd = open(path[to], O_WRONLY | O_CLOEXEC), names = 0;
+        printf("%s, the %s's name %d:", hearers[way].what, to ? "thread" : "leader",
+               asked(WRITE, fd, to ? "other" : "first", 5, 0));
+        for (int cpu = 0; cpu < count; cpu++) {
+            uint64_t head = __atomic_load_n((uint64_t *)(shared[cpu] + 1024), __ATOMIC_ACQUIRE);
+            for (uint64_t at = 0; at < head;) {
+                char *record = shared[cpu] + 4096 + at;
+                uint32_t type, whose[2], by[2];
+                uint16_t size;
+                memcpy(&type, record, 4);
+                memcpy(&size, record + 6, 2);
+                memcpy(whose, record + 8, 8);
+                memcpy(by, record + size - 8, 8);
+                if (type == 3 && !strcmp(record + 16, to ? "other" : "first")) {
+                    names++;
+                    printf(" of the %s in %s by %s of %s",
+                           whose[1] == process ? "leader" : whose[1] == (uint32_t)thread_id ? "thread" : "?",
+                           whose[0] == process ? "its process" : "?",
+                           by[1] == process ? "the leader" : by[1] == (uint32_t)thread_id ? "the thread" : "another",
+                           by[0] == process ? "its process" : "?");
+                }
+                at += size;
+                if (!size) break;
+            }
+        }
+        printf(names ? "\n" : " nothing\n");
+        close(fd);
+    }
+}
 int main(void) {
     /* What is shown below must not be what whoever ran this left: a CI
        runner's jobs, say, have an oom_score_adj of their own. */
@@ -384,6 +465,7 @@ int main(void) {
     for (int way = 0; way < 2; way++) in_child("another", as_another, way);
     for (int way = 0; way < 2; way++) in_child("uid_map", mapped, way);
     in_child("named", named, 0);
+    for (int way = 0; way < 8; way++) in_child("hears", hears, way);
     in_child("beyond", beyond, 0);
     for (int way = 0; way < 3; way++) in_child("autogroup", limited, way);
     printf("end\n");

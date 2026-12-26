@@ -173,11 +173,12 @@ kernel.
 
 - An io_uring write to a file of `/proc` runs as Linux's worker does, a
   thread of its own with the credentials of its request: one of `loginuid`
-  is `EPERM`, and no event that counts the submitting thread hears of a new
-  `comm`. One from a registered buffer takes what is at its address by then,
-  as Linux's does. One at the file's position (an offset of -1) that ends
-  short leaves the position of a file of `/proc` and of a regular file where
-  it was.
+  is `EPERM`, and of the events that count the submitting thread, those
+  alone hear of a new `comm` that a new thread inherits (`inherit`) and that
+  were opened before the worker started. One from a registered buffer takes
+  what is at its address by then, as Linux's does. One at the file's
+  position (an offset of -1) that ends short leaves the position of a file
+  of `/proc` and of a regular file where it was.
 
 - `preadv2` and `pwritev2` read and write at an offset, or at the file
   position for an offset of -1, as `readv` and `writev` do. Their flags

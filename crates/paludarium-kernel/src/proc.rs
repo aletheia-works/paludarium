@@ -2451,25 +2451,27 @@ pub(crate) fn caller() -> (u32, u32) {
     (pid, tid)
 }
 thread_local! {
-    /// The credentials of the ring's worker that runs, if one does
-    /// ([`as_worker`]).
-    static WORKER: std::cell::RefCell<Option<crate::credentials::Credentials>> =
+    /// The credentials of the ring's worker that runs, if one does, and
+    /// since when there is one ([`as_worker`]).
+    static WORKER: std::cell::RefCell<Option<(crate::credentials::Credentials, u64)>> =
         const { std::cell::RefCell::new(None) };
 }
 /// Runs `work` as Linux's `io-wq` worker would, a thread of the caller's
 /// process that is none of its own ([`calls`]), with the `credentials` of
-/// its request ([`caller_credentials`]).
+/// its request ([`caller_credentials`]). `since` is
+/// [`crate::io_uring::worker_since`]'s.
 pub(crate) fn as_worker<R>(
     credentials: crate::credentials::Credentials,
+    since: u64,
     work: impl FnOnce() -> R,
 ) -> R {
-    struct Ended(Option<crate::credentials::Credentials>);
+    struct Ended(Option<(crate::credentials::Credentials, u64)>);
     impl Drop for Ended {
         fn drop(&mut self) {
             WORKER.replace(self.0.take());
         }
     }
-    let _ended = Ended(WORKER.replace(Some(credentials)));
+    let _ended = Ended(WORKER.replace(Some((credentials, since))));
     work()
 }
 /// Whether thread `tid` itself runs the system call.
@@ -2481,7 +2483,7 @@ pub(crate) fn calls(tid: u32) -> bool {
 pub(crate) fn caller_credentials(
     processes: &crate::processes::Processes,
 ) -> Option<crate::credentials::Credentials> {
-    if let Some(credentials) = WORKER.with_borrow(Clone::clone) {
+    if let Some((credentials, _)) = WORKER.with_borrow(Clone::clone) {
         return Some(credentials);
     }
     let (pid, tid) = caller();
@@ -2544,8 +2546,9 @@ pub(crate) struct GeneratedFile {
 /// bytes, up to a NUL, when the writer is of the thread's process, `EINVAL`
 /// from any other and `ESRCH` once the thread is gone; the whole count is
 /// taken, and the file position stays where it was. The rename then gives
-/// the perf events that count the writer a `PERF_RECORD_COMM` of the
-/// thread, as `__set_task_comm`'s `perf_event_comm` does.
+/// the perf events that count the writer, or that a ring's worker which
+/// writes inherited, a `PERF_RECORD_COMM` of the thread, as
+/// `__set_task_comm`'s `perf_event_comm` does.
 pub(crate) fn comm_writer(
     processes: Held,
     group: Arc<crate::threads::ThreadGroup>,
@@ -2570,21 +2573,21 @@ pub(crate) fn comm_writer(
         if let Some(processes) = processes.upgrade()
             && crate::perf::wanted(&processes.perf_events)
         {
-            // No event here counts a ring's worker, which 0 stands for.
             let (_, writer) = caller();
-            let who = crate::perf::Who {
-                pid,
-                tid: if calls(writer) { writer } else { 0 },
-                cpu: caller_cpu(),
-            };
-            crate::perf::comm(
-                &processes.perf_events,
-                &group,
-                &who,
-                (pid, tid),
-                &name,
-                false,
-            );
+            let (events, cpu) = (&processes.perf_events, caller_cpu());
+            if let Some(since) = WORKER.with_borrow(|worker| worker.as_ref().map(|w| w.1)) {
+                // A ring's worker has no number here, which 0 stands for.
+                let who = crate::perf::Who { pid, tid: 0, cpu };
+                let made = (writer, since);
+                crate::perf::comm_by_worker(events, &group, made, &who, (pid, tid), &name);
+            } else {
+                let who = crate::perf::Who {
+                    pid,
+                    tid: writer,
+                    cpu,
+                };
+                crate::perf::comm(events, &group, &who, (pid, tid), &name, false);
+            }
         }
         Ok((b.len(), position))
     })

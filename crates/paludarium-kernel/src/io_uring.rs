@@ -80,7 +80,9 @@ mod register;
 mod resize;
 mod waitid;
 mod workers;
+
 pub(crate) use register::Restrictions;
+pub(crate) use workers::worker_since;
 mod splice;
 mod timeout;
 
@@ -553,6 +555,8 @@ pub(crate) struct Ring {
     eventfd: Mutex<Option<RingEventfd>>,
     /// Which ring it is, for the threads' contexts that name it.
     id: u64,
+    /// What goes with it, for the threads' contexts to see that it did.
+    open: Arc<()>,
     /// Its threads' io-wqs' limits ([`workers`]).
     workers: Mutex<workers::RingWorkers>,
     /// Its own anonymous inode's status (`anon_inode_create_getfile`).
@@ -3291,6 +3295,7 @@ fn issue_link(
     let mut request = chain.remove(0);
     if forces_async(&request, &chain) {
         keep_credentials(c, &mut request, &mut chain);
+        worker_since(c);
     }
     // Its linked timeout starts as it is issued (`__io_prep_linked_timeout`).
     if has_link_timeout(&chain) {
@@ -4939,6 +4944,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         },
+        open: Arc::default(),
         workers: Mutex::default(),
     };
     layout.fill_offsets(&mut p);

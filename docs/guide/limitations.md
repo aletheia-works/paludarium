@@ -1950,11 +1950,12 @@ still follow 7.0 and are moving to master
 - **Some system calls**: unimplemented system calls return `ENOSYS`, so some
   programs can carry on without the feature.
   - An io_uring write to a file of `/proc` runs as a thread of its own, but
-    there is no such task as Linux's worker: the perf events of a thread get
-    no `PERF_RECORD_FORK` and no name (`iou-wrk-<tid>`) of the one its first
-    write starts, those that threads inherit (`inherit`) do not hear of a new
-    `comm` it writes, and those of a CPU, which do, name the writer as thread
-    0.
+    there is no such task as Linux's worker: perf events get no
+    `PERF_RECORD_FORK`, no name (`iou-wrk-<tid>`) and no `PERF_RECORD_EXIT`
+    of the one a thread's first write starts, and those that hear of a new
+    `comm` it writes name the writer as thread 0. Linux may start more
+    workers later, which inherit the events there are by then; here a
+    thread's writes are all its first one's.
   - `pwritev2`'s `RWF_NOAPPEND` cannot turn an `O_APPEND` file's append off
     on a Windows host, which gives `EOPNOTSUPP` for such a file there.
     A regular file's `RWF_NOWAIT` read never finds its pages uncached

@@ -342,6 +342,13 @@ kernel.
   other namespace gives `EOPNOTSUPP`. The name is read before the file is
   found, as since Linux 6.13.
 
+- The kernel's own files answer by their kind, as on Linux. Files of `/proc`,
+  message queues, `memfd_secret` files, memfds of huge pages and namespace files
+  hold no extended attributes (`EOPNOTSUPP` to read one). `fchmod`, `fchown` and
+  `futimens` on a file of no type, such as an eventfd, an epoll descriptor or a
+  pidfd, are `EOPNOTSUPP`; `futimens` to now by a caller who neither owns nor may
+  write it is `EACCES`. A pipe and a socket take all three.
+
 - File capabilities (`security.capability`) are checked and converted as
   Linux's capability module does. A value written must be a `vfs_cap_data` of
   revision 2 (20 bytes) or 3 (24 bytes) (`EINVAL`), and the caller needs
@@ -359,8 +366,9 @@ kernel.
 - `user.*` attributes are for regular files, directories and sockets
   (`EPERM` for another file, `ENODATA` to read): the file a socket is bound
   to, and the socket itself by its descriptor, which has no other namespace
-  (`EOPNOTSUPP`) and holds 128 of them and 128 KiB of values at most
-  (`ENOSPC`). Only the owner or `CAP_FOWNER` changes those of a socket or
+  (`EOPNOTSUPP`, but `EAGAIN` to remove a `security.*` one and `EINVAL` for
+  the bare name `security.`) and holds 128 of them and 128 KiB of values at
+  most (`ENOSPC`). Only the owner or `CAP_FOWNER` changes those of a socket or
   of a sticky directory (`EPERM`). Sockets have them in Linux master, not
   in 7.0 (see limitations). A socket also has `system.sockprotoname`, as
   in 7.0: the name of the protocol it was made with (`TCP`, `UDP`,
@@ -6071,7 +6079,8 @@ kernel.
   and owner that `fstat` reports for a pipe made by `pipe` or `pipe2`, whose
   two ends share them, and for each socket, which start as the filesystem IDs
   of the thread that made them, or that accepted a connection. Standard input,
-  output and error, which the host provides, give `EPERM`.
+  output and error, which the host provides, give `EPERM`, but for a `fchown`
+  that names neither an owner nor a group.
 
 - `execve` copies the program's name, the environment and the arguments in
   that order within what Linux's `bprm_stack_limits` allows with the

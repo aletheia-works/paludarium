@@ -116,9 +116,11 @@ else
   say "clock_sets: no cases listed"
   echo "no clock_sets cases listed" > /vm/logs/clock_sets.log
 fi
-# Then the rows that set kernel.threads-max (diff_processes' task_limits,
+# Then the rows that set kernel.threads-max, and those that change the mode, owner
+# and times of the machine's own /dev, /proc and /sys (diff_processes' task_limits,
 # ignored everywhere else), with nothing beside them that needs a new task. The
-# guest puts it back as each row ends.
+# guest puts all back as each row ends, and the times that nobody may only set
+# to now once nobody's rows end.
 binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
 "./$binary" --list --ignored 2> /dev/null | sed -n 's/: test$//p' | grep '^linux::task_limits::' > /vm/logs/task_limits.cases
 : > /vm/logs/task_limits.ignored

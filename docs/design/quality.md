@@ -261,7 +261,9 @@ away and 32 times, as a case asks through its FIFOs, and puts the clock back as
 it ends. Everywhere else the cases are ignored, and no helper or FIFO is made.
 `diff_processes`' `task_limits` run after them, alone too: they lower
 `kernel.threads-max` to 1, at which nothing on the machine makes a task, and
-the guest puts it back as each row ends.
+the guest puts it back as each row ends. `attributes_machine` among them changes the
+mode, owner and times of the machine's own files, such as `/dev/null`, and puts them
+back too, the times that nobody may only set to now once nobody's rows end.
 
 `perf_throttle` of `diff_processes` runs after all else, as a suite of its own. On
 Linux 7.4 it now and then locks up a CPU for minutes on the native side, and every

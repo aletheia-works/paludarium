@@ -2211,6 +2211,11 @@ impl TaskInode {
     pub(crate) fn unlinked(&self) -> bool {
         self.unlinked.load(std::sync::atomic::Ordering::Relaxed)
     }
+    /// Whether it is of the process `pid`, or of a thread of it: not of an
+    /// earlier task of that number.
+    pub(crate) fn is_of(&self, pid: u32, processes: &crate::processes::Processes) -> bool {
+        self.of.0.id == pid && !self.task_gone(processes)
+    }
     /// Whether its task has been reaped, though another may have its number.
     pub(crate) fn task_gone(&self, processes: &crate::processes::Processes) -> bool {
         let (process, thread) = self.of;

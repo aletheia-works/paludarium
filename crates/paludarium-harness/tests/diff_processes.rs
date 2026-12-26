@@ -602,11 +602,31 @@ mod linux {
             }
         });
     }
-    /// The rows that set `kernel.threads-max`, below which no one on the
-    /// machine makes a task: only the latest-kernel virtual machine runs
-    /// them (ci/latest-kernel/run-suites.sh), last and alone,
-    /// with PALUDARIUM_TASK_LIMITS=1.
+    /// The rows that change what the whole machine uses, and put it back: only
+    /// the latest-kernel virtual machine runs them (ci/latest-kernel/run-suites.sh),
+    /// last and alone, with PALUDARIUM_TASK_LIMITS=1. They set
+    /// `kernel.threads-max`, below which no one on the machine makes a task, and
+    /// the mode, owner and times of the machine's own `/dev`, `/proc` and `/sys`,
+    /// such as `/dev/null`, which a case that is stopped would leave changed. A
+    /// mount namespace of its own would not help, as the files are the same ones
+    /// there, and the emulator makes no device nodes to try in their place.
     mod task_limits {
+        #[test]
+        #[ignore = "changes the host's /dev, /proc and /sys: run only by ci/latest-kernel/run-suites.sh"]
+        fn attributes_machine() {
+            assert_eq!(
+                std::env::var("PALUDARIUM_TASK_LIMITS").as_deref(),
+                Ok("1"),
+                "changes the host's /dev, /proc and /sys: only ci/latest-kernel/run-suites.sh runs it"
+            );
+            super::case(
+                "linux::task_limits::attributes_machine",
+                "attributes-machine",
+                "attributes",
+                &["root"],
+            );
+        }
+
         #[test]
         #[ignore = "sets the host's kernel.threads-max: run only by ci/latest-kernel/run-suites.sh"]
         fn nproc_machine() {
@@ -660,6 +680,10 @@ mod linux {
         aio_signalfd => ("aio-signalfd", "aio"),
         aio_streams => ("aio-streams", "aio"),
         aio_timer => ("aio-timer", "aio"),
+        // Gives files another owner and trusted attributes (CAP_CHOWN, CAP_SYS_ADMIN).
+        attributes => ("attributes", "attributes", root),
+        // Only master's sockets take `user.*` attributes (dc0876b9846d).
+        attributes_socket => ("attributes-socket", "attributes", root, latest),
         bad_elf => ("bad-elf", "process"),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         bind_gone => ("bind-gone", "bind-gone", root),

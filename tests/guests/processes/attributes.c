@@ -1,0 +1,510 @@
+/* Which attributes (mode, owner, times and extended ones) each kind of file
+   takes by a descriptor, by its path and by its link in /proc/self/fd, and what
+   the file shows of them afterwards by each of the three. What
+   a file of the machine's own had is put back at once, and the times that a
+   caller without rights may only set to now once its rows end. The rows of values that
+   the emulator does not keep yet are left out (docs/guide/limitations.md). */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define COUNT(a) (sizeof(a) / sizeof *(a))
+enum { SECONDS = 1000000000, XATTR_CREATE_ = 1, XATTR_REPLACE_ = 2 };
+
+static char base[] = "/tmp/attributes-XXXXXX";
+
+static int told(long r) { return r < 0 ? -errno : 0; }
+/* One answer at a time: the calls of one line go in this order. */
+static void say(const char *what, int answer) { printf(" %s %d", what, answer); }
+
+/* Raw calls: a C library may go by the link in /proc where one fails. */
+static int do_fchmod(int fd, unsigned mode) { return told(syscall(SYS_fchmod, fd, mode)); }
+static int do_fchown(int fd, unsigned uid, unsigned gid) { return told(syscall(SYS_fchown, fd, uid, gid)); }
+static int do_times(int fd, const char *path, const struct timespec *t, int flags) {
+    return told(syscall(SYS_utimensat, fd, path, t, flags));
+}
+
+enum way { BY_FD, BY_PATH, BY_LINK, WAYS };
+static const char *const ways[] = {"fd", "path", "link"};
+
+/* What is left out of a file's rows: the first three by the place in `names`,
+   and NAMES_BY_FD them by the descriptor alone; what a change shows, the
+   changes by the descriptor, and new times by it. What is left out of the names
+   and of the changes by the descriptor, root alone could do. */
+enum {
+    USER = 1, TRUSTED = 2, SECURITY = 4, NAMES_BY_FD = 8, SHOWS = 16, FD_CHANGES = 32, FD_TIMES = 64,
+    /* The two `user.` names, which only the newest kernels take of a socket, and all others. */
+    NEW_NAMES = 128, ALL_BUT_NEW = 256,
+    /* All by its path, for a caller who is not root. */
+    PATH_BUT_ROOT = 512,
+};
+static int root;
+
+struct file {
+    const char *name;
+    int fd, without;
+    char path[96], link[64];
+};
+
+static const char *by(const struct file *f, enum way way) { return way == BY_PATH ? f->path : f->link; }
+
+static int set(const struct file *f, enum way way, const char *name, const char *value, int flags) {
+    if (way == BY_FD) return told(syscall(SYS_fsetxattr, f->fd, name, value, strlen(value), flags));
+    return told(syscall(SYS_setxattr, by(f, way), name, value, strlen(value), flags));
+}
+/* The length of the value, or the error. */
+static int get(const struct file *f, enum way way, const char *name) {
+    char value[64];
+    long r = way == BY_FD ? syscall(SYS_fgetxattr, f->fd, name, value, sizeof value)
+                          : syscall(SYS_getxattr, by(f, way), name, value, sizeof value);
+    return r < 0 ? -errno : (int)r;
+}
+static int drop(const struct file *f, enum way way, const char *name) {
+    if (way == BY_FD) return told(syscall(SYS_fremovexattr, f->fd, name));
+    return told(syscall(SYS_removexattr, by(f, way), name));
+}
+/* Whether `name` is listed: 1 or 0, or the error. */
+static int listed(const struct file *f, enum way way, const char *name) {
+    static char names[65536];
+    long r = way == BY_FD ? syscall(SYS_flistxattr, f->fd, names, sizeof names)
+                          : syscall(SYS_listxattr, by(f, way), names, sizeof names);
+    if (r < 0) return -errno;
+    for (char *at = names; at < names + r; at += strlen(at) + 1)
+        if (!strcmp(at, name)) return 1;
+    return 0;
+}
+
+/* The names of each namespace, of one that no handler takes, and of none. */
+static const char *const names[] = {"user.t", "trusted.t", "security.t", "system.t", "other.t", "plain", "user.", "trusted.",
+                                    "security.", "system."};
+
+static void extended(const struct file *f, enum way way) {
+    for (unsigned i = 0; i < COUNT(names); i++) {
+        const char *name = names[i];
+        if (f->without & (i == 0 || i == 6 ? NEW_NAMES : ALL_BUT_NEW)) continue;
+        if (root && i < 3 && f->without >> i & 1 && (way == BY_FD || !(f->without & NAMES_BY_FD))) continue;
+        printf("%s %s %s:", f->name, ways[way], name);
+        say("get", get(f, way, name));
+        say("drop", drop(f, way, name));
+        say("set", set(f, way, name, "abc", 0));
+        say("get", get(f, way, name));
+        say("listed", listed(f, way, name));
+        say("create", set(f, way, name, "de", XATTR_CREATE_));
+        say("replace", set(f, way, name, "fghi", XATTR_REPLACE_));
+        say("get", get(f, way, name));
+        say("drop", drop(f, way, name));
+        say("get", get(f, way, name));
+        printf("\n");
+    }
+}
+
+static int stat_of(const struct file *f, enum way way, struct stat *st) {
+    return way == BY_FD ? fstat(f->fd, st) : stat(by(f, way), st);
+}
+
+static int change_mode(const struct file *f, enum way way, unsigned mode) {
+    return way == BY_FD ? do_fchmod(f->fd, mode) : told(syscall(SYS_fchmodat, AT_FDCWD, by(f, way), mode));
+}
+static int change_owner(const struct file *f, enum way way, unsigned uid, unsigned gid) {
+    return way == BY_FD ? do_fchown(f->fd, uid, gid) : told(syscall(SYS_fchownat, AT_FDCWD, by(f, way), uid, gid, 0));
+}
+static int change_times(const struct file *f, enum way way, const struct timespec *t) {
+    return way == BY_FD ? do_times(f->fd, NULL, t, 0) : do_times(AT_FDCWD, by(f, way), t, 0);
+}
+
+/* What each way shows of a change: the descriptor, the path and the link. */
+static void shown(const struct file *f, const char *what) {
+    if (f->without & SHOWS) return;
+    printf(" shows");
+    for (int way = 0; way < WAYS; way++) {
+        struct stat st;
+        if (way == BY_PATH && !*f->path) continue;
+        if (stat_of(f, way, &st)) {
+            printf(" %d", -errno);
+        } else if (*what == 'm') {
+            printf(" %o", st.st_mode & 07777);
+        } else if (*what == 'o') {
+            printf(" %u:%u", st.st_uid, st.st_gid);
+        } else {
+            printf(" %s", st.st_mtim.tv_sec == SECONDS + 2 && st.st_mtim.tv_nsec == 6 ? "set" : "not");
+        }
+    }
+}
+
+static void plain(const struct file *f, enum way way) {
+    struct stat was;
+    if (root && way == BY_FD && f->without & FD_CHANGES) return;
+    if (stat_of(f, way, &was)) {
+        printf("%s %s: stat %d\n", f->name, ways[way], -errno);
+        return;
+    }
+    unsigned mode = was.st_mode & 07777;
+    printf("%s %s mode %o:", f->name, ways[way], mode);
+    say("same", change_mode(f, way, mode));
+    say("other", change_mode(f, way, mode | 0111));
+    shown(f, "mode");
+    say("back", change_mode(f, way, mode));
+
+    printf("\n%s %s owner:", f->name, ways[way]);
+    say("none", change_owner(f, way, -1, -1));
+    say("same", change_owner(f, way, was.st_uid, was.st_gid));
+    say("other", change_owner(f, way, 1, 2));
+    shown(f, "owner");
+    say("back", change_owner(f, way, was.st_uid, was.st_gid));
+    say("mode", change_mode(f, way, mode));
+    printf("\n");
+    if (way == BY_FD && f->without & FD_TIMES) return;
+
+    const struct timespec omit[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}}, given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}},
+                          one[2] = {{0, UTIME_OMIT}, {SECONDS + 2, 6}}, bad[2] = {{0, SECONDS}, {0, 0}},
+                          back[2] = {was.st_atim, was.st_mtim};
+    printf("%s %s times:", f->name, ways[way]);
+    say("now", change_times(f, way, NULL));
+    say("omit", change_times(f, way, omit));
+    say("bad", change_times(f, way, bad));
+    say("one", change_times(f, way, one));
+    say("given", change_times(f, way, given));
+    shown(f, "times");
+    say("back", change_times(f, way, back));
+    printf("\n");
+}
+
+/* A file at `path`, below the test's own directory without a slash first. */
+static struct file at(const char *name, const char *path, int flags) {
+    struct file f = {.name = name};
+    if (*path == '/')
+        snprintf(f.path, sizeof f.path, "%s", path);
+    else
+        snprintf(f.path, sizeof f.path, "%s/%s", base, path);
+    f.fd = open(f.path, flags | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (f.fd < 0) printf("%s: open %d\n", name, -errno);
+    return f;
+}
+static struct file of(const char *name, int fd) {
+    struct file f = {.name = name, .fd = fd};
+    if (fd < 0) printf("%s: made %d\n", name, -errno);
+    return f;
+}
+
+static void one_without(struct file f, int without) {
+    if (f.fd < 0) return;
+    f.without = without;
+    snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", f.fd);
+    for (int way = 0; way < WAYS; way++) {
+        if (way == BY_PATH && (!*f.path || (!root && without & PATH_BUT_ROOT))) continue;
+        plain(&f, way);
+        extended(&f, way);
+    }
+    close(f.fd);
+}
+
+static void one(struct file f) { one_without(f, 0); }
+
+static int files(void) {
+    one(at("file", "file", O_RDWR));
+    one(at("directory", "dir", O_RDONLY | O_DIRECTORY));
+    one(at("file O_PATH", "file", O_PATH));
+    one(at("link itself", "link", O_PATH | O_NOFOLLOW));
+    one_without(at("fifo", "fifo", O_RDWR), TRUSTED | SECURITY | NAMES_BY_FD);
+    one_without(at("fifo to read", "fifo", O_RDONLY), TRUSTED | SECURITY | NAMES_BY_FD);
+    one(at("fifo O_PATH", "fifo", O_PATH));
+    return 0;
+}
+/* Files that are the caller's own, though the kernel's. */
+static int own(void) {
+    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC), unlock = 0;
+    if (master >= 0 && !syscall(SYS_ioctl, master, 0x40045431, &unlock)) {
+        int slave = (int)syscall(SYS_ioctl, master, 0x5441, O_RDWR | O_NOCTTY | O_CLOEXEC);
+        /* Each machine mounts its devpts with a mode of its own. */
+        do_fchmod(slave, 0620);
+        one_without(of("terminal", slave), SHOWS | FD_TIMES);
+    }
+    one_without(at("task file", "/proc/self/comm", O_RDWR), SHOWS);
+    one_without(at("task fd", "/proc/self/fd", O_RDONLY | O_DIRECTORY), SHOWS | PATH_BUT_ROOT);
+    one(at("namespace", "/proc/self/ns/uts", O_RDONLY));
+    struct { long flags, maxmsg, msgsize, curmsgs, pad[4]; } attr = {.maxmsg = 1, .msgsize = 8};
+    /* A name that nothing else on the machine has. */
+    char name[32];
+    snprintf(name, sizeof name, "attributes-%d", getpid());
+    int queue = (int)syscall(SYS_mq_open, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644, &attr);
+    struct file f = of("queue", queue);
+    if (queue < 0) return 1;
+    snprintf(f.path, sizeof f.path, "/dev/mqueue/%s", name);
+    one(f);
+    syscall(SYS_mq_unlink, name);
+    return 0;
+}
+/* Files that the whole machine uses: these rows change them, and put them back. */
+static int machine(void) {
+    one_without(at("null", "/dev/null", O_RDWR), TRUSTED | SECURITY);
+    one_without(at("null O_PATH", "/dev/null", O_PATH), TRUSTED | SECURITY);
+    one_without(at("ptmx", "/dev/ptmx", O_RDWR), TRUSTED | SECURITY);
+    one_without(at("pts", "/dev/pts", O_RDONLY | O_DIRECTORY), SHOWS | FD_CHANGES);
+    one_without(at("dev", "/dev", O_RDONLY | O_DIRECTORY), USER | TRUSTED | SECURITY | FD_CHANGES);
+    one(at("proc", "/proc", O_RDONLY | O_DIRECTORY));
+    one(at("proc file", "/proc/uptime", O_RDONLY));
+    one(at("sysctl", "/proc/sys/kernel/ostype", O_RDONLY));
+    one_without(at("sys", "/sys", O_RDONLY | O_DIRECTORY), TRUSTED | SECURITY);
+    one_without(at("sys file", "/sys/devices/system/cpu/online", O_RDONLY), TRUSTED | SECURITY);
+    one_without(at("sys file O_PATH", "/sys/devices/system/cpu/online", O_PATH), TRUSTED | SECURITY);
+    return 0;
+}
+/* The names that only the newest kernels take of a socket, alone. */
+static int sockets_names(void) {
+    int sockets[2];
+    if (syscall(SYS_socketpair, 1, 1, 0, sockets)) return 1;
+    struct file f = of("socket", sockets[0]);
+    snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", f.fd);
+    f.without = ALL_BUT_NEW;
+    extended(&f, BY_FD);
+    extended(&f, BY_LINK);
+    return 0;
+}
+static int nameless(void) {
+    int pipes[2], sockets[2];
+    if (syscall(SYS_pipe2, pipes, O_CLOEXEC) || syscall(SYS_socketpair, 1, 1, 0, sockets)) return 1;
+    one(of("pipe", pipes[0]));
+    one_without(of("socket", sockets[0]), NEW_NAMES);
+    one(of("memfd", (int)syscall(SYS_memfd_create, "attributes", 1)));
+    one(of("eventfd", (int)syscall(SYS_eventfd2, 0, O_CLOEXEC)));
+    one(of("epoll", (int)syscall(SYS_epoll_create1, O_CLOEXEC)));
+    one(of("timerfd", (int)syscall(SYS_timerfd_create, 1, O_CLOEXEC)));
+    one(of("inotify", (int)syscall(SYS_inotify_init1, O_CLOEXEC)));
+    one_without(of("pidfd", (int)syscall(SYS_pidfd_open, getpid(), 0)), TRUSTED);
+    unsigned long mask = 1ul << 9;
+    char ring[120] = {0};
+    one(of("signalfd", (int)syscall(SYS_signalfd4, -1, &mask, sizeof mask, O_CLOEXEC)));
+    one(of("io_uring", (int)syscall(SYS_io_uring_setup, 1, ring)));
+    one(of("userfaultfd", (int)syscall(SYS_userfaultfd, O_CLOEXEC | 1)));
+    one(of("secret", (int)syscall(SYS_memfd_secret, O_CLOEXEC)));
+    one(of("huge memfd", (int)syscall(SYS_memfd_create, "attributes", 5)));
+    one(of("fanotify", (int)syscall(SYS_fanotify_init, 1, O_RDONLY)));
+    one(of("fscontext", (int)syscall(SYS_fsopen, "tmpfs", 1)));
+    struct { unsigned type, key, value, entries, rest[16]; } map = {2, 4, 4, 1, {0}};
+    one(of("map", (int)syscall(SYS_bpf, 0, &map, sizeof map)));
+    return 0;
+}
+
+/* The nodes of `machine` that anyone may write, whose times go back as root. */
+static const char *const nodes[] = {"/dev/null", "/dev/ptmx"};
+static struct stat had[COUNT(nodes)];
+static int remember(void) {
+    for (unsigned i = 0; i < COUNT(nodes); i++)
+        if (stat(nodes[i], &had[i])) return 1;
+    return 0;
+}
+static int put_back(void) {
+    int failed = 0;
+    for (unsigned i = 0; i < COUNT(nodes); i++) {
+        const struct timespec times[2] = {had[i].st_atim, had[i].st_mtim};
+        struct stat now;
+        failed |= do_times(AT_FDCWD, nodes[i], times, 0) || stat(nodes[i], &now) ||
+                  now.st_mtim.tv_sec != had[i].st_mtim.tv_sec || now.st_mtim.tv_nsec != had[i].st_mtim.tv_nsec;
+    }
+    printf("put back: %d\n", failed);
+    return failed;
+}
+
+/* Runs `f` in a child: whether it failed. */
+static int apart(int (*f)(void)) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        int failed = f();
+        fflush(stdout);
+        _exit(failed);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || status) {
+        printf("apart: %d\n", status);
+        return 1;
+    }
+    return 0;
+}
+static int nobodys(void) { return setgid(65534) || setuid(65534); }
+
+/* The links of a process to a directory, which has no attribute of these names. */
+static int directories(void) {
+    static const char *const links[] = {"/proc/self/cwd", "/proc/thread-self/cwd", "/proc/self/root"};
+    for (unsigned i = 0; i < COUNT(links); i++) {
+        struct file f = {.name = links[i], .fd = -1};
+        snprintf(f.path, sizeof f.path, "%s", links[i]);
+        printf("%s:", links[i]);
+        for (unsigned n = 0; n < COUNT(names); n++) say(names[n], get(&f, BY_PATH, names[n]));
+        printf("\n");
+    }
+    return 0;
+}
+
+/* A `fd` directory whose number, not whose task, is the caller's. */
+static void whose(const char *what, int fd) {
+    struct file f = {.name = what, .fd = fd};
+    snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", fd);
+    for (int way = 0; way < WAYS; way += BY_LINK) {
+        printf("%s %s:", what, ways[way]);
+        say("now", change_times(&f, way, NULL));
+        say("get", get(&f, way, "user.t"));
+        say("set", set(&f, way, "plain", "abc", 0));
+        printf("\n");
+    }
+}
+/* The process that has the number of the one whose directory `fd` was. */
+static int reused(void) {
+    int hold[2];
+    if (pipe(hold)) return 1;
+    pid_t child = fork();
+    if (!child) {
+        close(hold[1]);
+        char byte;
+        if (read(hold[0], &byte, 1) < 0) _exit(1);
+        _exit(0);
+    }
+    char path[32];
+    snprintf(path, sizeof path, "/proc/%d/fd", child);
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 2;
+    whose("a child's", fd);
+    /* The working directory of the later process too. */
+    if (fchdir(fd)) return 3;
+    close(hold[1]);
+    waitpid(child, NULL, 0);
+    unsigned long args[11] = {[4] = SIGCHLD, [8] = (unsigned long)&child, [9] = 1};
+    fflush(stdout);
+    long next = syscall(SYS_clone3, args, sizeof args);
+    if (!next) {
+        if (getpid() != child || nobodys()) _exit(3);
+        whose("an earlier one's", fd);
+        printf("an earlier one's, entered:");
+        say("now", do_times(AT_FDCWD, ".", NULL, 0));
+        say("empty", do_times(AT_FDCWD, "", NULL, AT_EMPTY_PATH));
+        printf("\n");
+        int own = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+        whose("its own", own);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    return next < 0 || waitpid((pid_t)next, &status, 0) != next || status;
+}
+/* The init of a namespace, of the first init's directory. */
+static int first_init(void) {
+    if (unshare(CLONE_NEWNS | CLONE_NEWPID) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    pid_t init = fork();
+    if (!init) {
+        if (mkdir("proc", 0755) || mount("proc", "proc", "proc", 0, NULL)) _exit(1);
+        if (getpid() != 1) _exit(2);
+        int outer = open("/proc/1/fd", O_PATH | O_DIRECTORY), inner = open("proc/1/fd", O_RDONLY | O_DIRECTORY);
+        if (outer < 0 || inner < 0 || nobodys()) _exit(3);
+        const int fds[] = {outer, inner};
+        for (unsigned i = 0; i < COUNT(fds); i++) {
+            char link[32];
+            snprintf(link, sizeof link, "proc/self/fd/%d", fds[i]);
+            printf("%s:", i ? "its own directory" : "the first init's");
+            say("now", do_times(AT_FDCWD, link, NULL, 0));
+            say("set", told(syscall(SYS_setxattr, link, "plain", "abc", 3, 0)));
+            printf("\n");
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    int failed = waitpid(init, &status, 0) != init || status;
+    /* A link of that proc, in which the caller has no number, by a link of its own. */
+    struct file f = {.name = "a link of the other proc", .fd = open("proc/self", O_PATH | O_NOFOLLOW)};
+    failed |= f.fd < 0;
+    snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", f.fd);
+    printf("%s:", f.name);
+    for (unsigned n = 0; n < COUNT(names); n++) {
+        say(names[n], get(&f, BY_LINK, names[n]));
+        say("set", set(&f, BY_LINK, names[n], "abc", 0));
+    }
+    printf("\n");
+    close(f.fd);
+    failed |= umount2("proc", MNT_DETACH);
+    return rmdir("proc") || failed;
+}
+
+/* Which of two faults a call tells of. */
+static void both_wrong(void) {
+    const struct timespec bad[2] = {{0, SECONDS}, {0, 0}};
+    printf("bad times:");
+    say("no descriptor", do_times(-1, NULL, bad, 0));
+    say("no file", do_times(AT_FDCWD, "missing", bad, 0));
+    say("no flag", do_times(AT_FDCWD, "missing", bad, 1));
+    say("no path", do_times(AT_FDCWD, NULL, bad, 0));
+    say("empty", do_times(AT_FDCWD, "", bad, 0));
+    printf("\n");
+    /* The working directory by an empty path. */
+    const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
+    struct file here = {.name = "here", .fd = -1, .path = ".", .link = "/proc/self/cwd"};
+    printf("here:");
+    say("bad", do_times(AT_FDCWD, "", bad, AT_EMPTY_PATH));
+    say("now", do_times(AT_FDCWD, "", NULL, AT_EMPTY_PATH));
+    say("itself", do_times(AT_FDCWD, "", NULL, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW));
+    say("given", do_times(AT_FDCWD, "", given, AT_EMPTY_PATH));
+    struct stat st;
+    say("set", !stat_of(&here, BY_PATH, &st) && st.st_mtim.tv_sec == SECONDS + 2 && st.st_mtim.tv_nsec == 6);
+    say("no path", do_times(AT_FDCWD, NULL, bad, AT_EMPTY_PATH));
+    printf("\n");
+}
+
+int main(int argc, char **argv) {
+    static int (*const parts[])(void) = {files, own, nameless, machine, sockets_names};
+    const char *mode = argc > 1 ? argv[1] : "";
+    unsigned first, end;
+    if (!strcmp(mode, "attributes")) first = 0, end = 3;
+    else if (!strcmp(mode, "attributes-machine")) first = 3, end = 4;
+    else if (!strcmp(mode, "attributes-socket")) first = 4, end = 5;
+    else return 64;
+    static const char *const callers[] = {"root", "nobody"};
+    umask(0);
+    if (!mkdtemp(base) || chmod(base, 0755) || chdir(base)) return 1;
+    close(open("file", O_CREAT | O_WRONLY, 0666));
+    if (mkdir("dir", 0755) || mkfifo("fifo", 0666) || symlink("file", "link")) return 2;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    int missed = first == 3 && remember();
+    if (!first) {
+        both_wrong();
+        missed |= apart(directories) | apart(reused) | apart(first_init);
+    }
+    for (unsigned who = 0; who < COUNT(callers); who++)
+        for (unsigned part = first; part < end; part++) {
+            printf("== %s %u\n", callers[who], part);
+            fflush(stdout);
+            pid_t child = fork();
+            if (!child) {
+                umask(022);
+                root = !who;
+                /* So that the file of its namespace is its own too. */
+                if (unshare(CLONE_NEWUTS)) _exit(8);
+                if (who && (setgid(65534) || setuid(65534))) _exit(9);
+                int failed = parts[part]();
+                fflush(stdout);
+                _exit(failed);
+            }
+            int status;
+            if (waitpid(child, &status, 0) != child) status = -1;
+            printf("== %d\n", status);
+            if (first == 3) status |= put_back();
+            /* A part that asked nothing must not pass for one that did. */
+            missed |= status;
+        }
+    unlink("file"), unlink("link"), unlink("fifo"), rmdir("dir");
+    chdir("/");
+    rmdir(base);
+    printf("the end\n");
+    return missed ? 3 : 0;
+}

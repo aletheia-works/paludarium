@@ -534,6 +534,15 @@ pub(crate) struct Found {
     /// directory takes, whether or not the walk came as far as `parent`.
     link_slash: bool,
 }
+impl Found {
+    /// The file `stat` describes, found with no walk.
+    pub(crate) fn of(stat: FileStat) -> Self {
+        Self {
+            file: Some(stat),
+            ..Self::default()
+        }
+    }
+}
 
 /// What a walk ([`walk`]) goes through: the files of a call, and for a call
 /// that has them, where the links of `/proc` lead.
@@ -1462,6 +1471,7 @@ pub(crate) fn may_mknod(creds: &Credentials) -> bool {
 /// is not in the file's group and lacks `CAP_FSETID`.
 pub(crate) fn chmod(creds: &Credentials, stat: &FileStat, mode: u32) -> Result<u32, Errno> {
     attributes::unchangeable(stat)?;
+    changeable(stat)?;
     if unchecked(creds) {
         return Ok(mode);
     }
@@ -1489,6 +1499,7 @@ pub(crate) fn chown(
     if uid.is_some() || gid.is_some() {
         attributes::unchangeable(stat)?;
     }
+    changeable(stat)?;
     let owner = creds.fsuid == stat.uid;
     let chown = capable(creds, stat, CAP_CHOWN);
     if uid.is_some_and(|uid| !(owner && uid == stat.uid) && !chown) {
@@ -1550,13 +1561,25 @@ pub(crate) fn times(
     if set {
         attributes::unchangeable(stat)?;
     }
-    if unchecked(creds) || owner_or_capable(creds, stat) {
-        return Ok(());
+    let owns = unchecked(creds) || owner_or_capable(creds, stat);
+    if touch && !owns {
+        permission(creds, stat, MAY_WRITE)?;
     }
-    if touch {
-        return permission(creds, stat, MAY_WRITE);
+    changeable(stat)?;
+    if touch || owns {
+        Ok(())
+    } else {
+        Err(Errno::EPERM)
     }
-    Err(Errno::EPERM)
+}
+
+/// An eventfd's, a pidfd's and the kernel's other inodes of no type keep no
+/// new mode, owner or time, whoever asks (`anon_inode_setattr`).
+fn changeable(stat: &FileStat) -> Result<(), Errno> {
+    if stat.mode & TYPE == 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    Ok(())
 }
 
 /// `truncate`'s checks (`vfs_truncate`), on a file found: a directory is

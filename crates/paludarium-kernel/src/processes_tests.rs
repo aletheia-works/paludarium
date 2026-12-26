@@ -12181,6 +12181,64 @@ mod set_tid {
         let forked = syscall(&mut k, &mut t, &m, 57, [0; 6]);
         assert_eq!(forked, u64::from(next) + 1);
     }
+    /// `proc_fd_permission` lets a process change its own `fd`, not one
+    /// opened for an earlier process of its number.
+    #[test]
+    fn an_fd_directory_is_its_processs_own_not_its_numbers() {
+        let (mut k, mut t, m) = setup();
+        let next = k.processes.allocate().unwrap() + 1;
+        let mut args = [0u64; 12];
+        args[4] = 17;
+        args[8] = DATA + 128;
+        args[9] = 1;
+        let bytes: Vec<u8> = args.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let made = |k: &mut Kernel, t: &mut Thread| {
+            m.write(GuestAddr(DATA), &bytes).unwrap();
+            m.write(GuestAddr(DATA + 128), &next.to_le_bytes()).unwrap();
+            assert_eq!(
+                syscall(k, t, &m, 435, [DATA, 88, 0, 0, 0, 0]),
+                u64::from(next)
+            );
+            k.take_child().unwrap()
+        };
+        let (mut child, mut thread) = made(&mut k, &mut t);
+        m.write(
+            GuestAddr(DATA + 256),
+            format!("/proc/{next}/fd\0").as_bytes(),
+        )
+        .unwrap();
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA + 256, 0, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{}", fd as i64);
+        // The working directory too, which the later process takes over.
+        let entered = syscall(&mut k, &mut t, &m, 81, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(entered, 0);
+        let memory = child.take_spawn_memory().unwrap();
+        finish(&mut child, &mut thread, &memory, ExitStatus::Exited(0));
+        let waited = syscall(&mut k, &mut t, &m, 61, [u64::from(next), 0, 0, 0, 0, 0]);
+        assert_eq!(waited, u64::from(next));
+        let (mut later, mut thread) = made(&mut k, &mut t);
+        assert_eq!(
+            syscall(&mut later, &mut thread, &m, 105, [65534, 0, 0, 0, 0, 0]),
+            0
+        );
+        m.write(GuestAddr(DATA + 256), b"/proc/self/fd\0").unwrap();
+        let own = syscall(&mut later, &mut thread, &m, 2, [DATA + 256, 0, 0, 0, 0, 0]);
+        assert!(own < 1024, "{}", own as i64);
+        let now = |fd| [fd, 0, 0, 0, 0, 0];
+        assert_eq!(
+            syscall(&mut later, &mut thread, &m, 280, now(fd)),
+            Errno::EACCES.to_syscall_return()
+        );
+        assert_eq!(syscall(&mut later, &mut thread, &m, 280, now(own)), 0);
+        for (name, flags) in [(&b".\0"[..], 0), (b"\0", 0x1000)] {
+            m.write(GuestAddr(DATA + 256), name).unwrap();
+            let named = [-100i64 as u64, DATA + 256, 0, flags, 0, 0];
+            assert_eq!(
+                syscall(&mut later, &mut thread, &m, 280, named),
+                Errno::EACCES.to_syscall_return()
+            );
+        }
+    }
 }
 mod user_namespaces {
     use super::*;

@@ -28,10 +28,11 @@ REPORTED = Path(__file__).parents[2] / "crates/paludarium-types/src/lib.rs"
 
 # The suites run-suites.sh runs as a filtered part of a test binary, whose
 # other cases end as filtered out: diff_signals_time's clock_sets, which set
-# the clock, and diff_processes' task_limits, which set kernel.threads-max, and
-# so run last and alone; and diff_processes itself, without the cases of
-# side-by-side.txt, which run first, each with a log of its own (SIDE_BY_SIDE), and
-# without the one that can lock the kernel up, which runs after all else (LOCKUP).
+# the clock, and diff_processes' task_limits, which set kernel.threads-max or
+# change the machine's own /dev, /proc and /sys, and so run last and alone; and
+# diff_processes itself, without the cases of side-by-side.txt, which run first,
+# each with a log of its own (SIDE_BY_SIDE), and without the one that can lock the
+# kernel up, which runs after all else (LOCKUP).
 SIDE_BY_SIDE = "side_by_side"
 LOCKUP = "perf_throttle"
 FILTERED = {"clock_sets", "task_limits", "diff_processes", SIDE_BY_SIDE, LOCKUP}

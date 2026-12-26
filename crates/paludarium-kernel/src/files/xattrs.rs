@@ -8,6 +8,7 @@ use paludarium_host::{FileStat, Xattrs};
 use paludarium_types::{Errno, GuestAddr};
 
 const E2BIG: Errno = Errno(7);
+const EAGAIN: Errno = Errno(11);
 const ERANGE: Errno = Errno(34);
 const ENODATA: Errno = Errno(61);
 const XATTR_CREATE: u64 = 1;
@@ -16,6 +17,11 @@ const XATTR_NAME_MAX: usize = 255;
 const XATTR_SIZE_MAX: u64 = 65536;
 const XATTR_LIST_MAX: u64 = 65536;
 const NAMESPACES: [&[u8]; 3] = [b"user.", b"trusted.", b"security."];
+/// Those of a file system that has none, whatever name is asked for: procfs,
+/// devpts, nsfs, mqueue, pipefs and the anonymous inodes.
+const NO_NAMESPACES: [&[u8]; 0] = [];
+/// pidfs's (`pidfs_xattr_handlers`).
+const PIDFS_NAMESPACES: [&[u8]; 1] = [b"trusted."];
 /// A BPF file system's, from Linux 7.2 (`bpf_fs_xattr_handlers`).
 const BPF_NAMESPACES: [&[u8]; 2] = [b"trusted.", b"security."];
 /// A socket's own (`sockfs_xattr_handlers`): `security.*` is left to a
@@ -73,14 +79,31 @@ impl Target {
     fn at_name(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Self, Errno> {
         let (path, found) = super::lookup_linked(c, dir, raw, follow)?;
         // A link in `/proc/self/fd` leads to the descriptor's file, whatever
-        // its access, as an `O_PATH` one has none.
-        match super::followed(c, &path, follow)? {
-            Some(Followed::Path { path, follow }) => return Self::found(c, path, follow, None),
-            Some(Followed::File(d)) => {
-                let stat = d.file.stat()?;
+        // its access, as an `O_PATH` one has none; one of `/proc` by the
+        // descriptor, as its path may name another file by now. The link is
+        // looked up once: the proc file system its file is in may have no
+        // `self` for the caller.
+        let link = if follow {
+            super::linked_descriptor(c, &path)?
+        } else {
+            None
+        };
+        if let Some(d) = link {
+            super::enter_own(&d);
+            if super::in_proc(&d.path)
+                && !d.file.as_any().is_some_and(|v| v.is::<super::LinkPath>())
+            {
+                // An `fd` whose task is gone has an inode still, though no `stat`.
+                let stat = super::descriptor_stat(c, &d).or_else(|_| d.file.stat())?;
                 return Ok(Self::File { d, stat });
             }
-            None => {}
+            return match super::descriptor_followed(c.files, d)? {
+                Followed::Path { path, follow } => Self::found(c, path, follow, None),
+                Followed::File(d) => {
+                    let stat = d.file.stat()?;
+                    Ok(Self::File { d, stat })
+                }
+            };
         }
         Self::found(c, path, follow, found.file)
     }
@@ -189,11 +212,74 @@ impl Target {
             Self::Generated { .. } => false,
         }
     }
+    fn is_pidfd(&self) -> bool {
+        matches!(self, Self::File { d, .. }
+            if d.file.as_any().is_some_and(|v| v.is::<crate::processes::PidFd>()))
+    }
     /// Whether it is a socket of sockfs, and not the file one is bound to,
     /// of which a descriptor is `O_PATH` (`/proc/self/fd` leads to it).
     fn on_sockfs(&self) -> bool {
         matches!(self, Self::File { d, stat }
             if stat.mode & S_IFMT == S_IFSOCK && d.file.flags() & O_PATH == 0)
+    }
+    /// The namespaces of attributes its file system has
+    /// (`xattr_resolve_name`'s handlers).
+    fn namespaces(&self, c: &Context<'_>) -> &'static [&'static [u8]] {
+        if self.on_bpffs(c) {
+            return &BPF_NAMESPACES;
+        }
+        if self.on_sockfs() {
+            return &SOCKET_NAMESPACES;
+        }
+        let own = match self {
+            Self::Path { .. } => None,
+            Self::File { d, stat } => {
+                // Asked of what a mount may hold too, a FIFO or a socket.
+                let mounted = matches!(stat.mode & S_IFMT, 0o010000 | S_IFSOCK)
+                    && (d.keeps.is_some() || d.file.mount_statfs().is_some());
+                super::own_file_system(c, d, mounted, stat.mode)
+            }
+            // What such a link leads to is not procfs's, though its
+            // attributes are not reached by the link yet.
+            Self::Generated { path, follow, .. } if *follow && super::leads_elsewhere(c, path) => {
+                None
+            }
+            Self::Generated { path, .. } => super::own_file_system_at(path),
+        };
+        match own {
+            Some(super::PID_FS_MAGIC) => &PIDFS_NAMESPACES,
+            Some(
+                super::PROC_SUPER_MAGIC
+                | super::DEVPTS_SUPER_MAGIC
+                | super::NSFS_MAGIC
+                | super::MQUEUE_MAGIC
+                | super::PIPEFS_MAGIC
+                | super::ANON_INODE_FS_MAGIC
+                | crate::memfd::SECRETMEM_MAGIC
+                | crate::memfd::HUGETLBFS_MAGIC,
+            ) => &NO_NAMESPACES,
+            _ => &NAMESPACES,
+        }
+    }
+    /// Whether the caller may read or write it, as its file system's
+    /// `permission` says: by its mode, but for a setting of `/proc/sys` and
+    /// for a process's own `fd` that is open.
+    fn permission(&self, c: &Context<'_>, mask: u32) -> Result<(), Errno> {
+        let (path, opened) = match self {
+            Self::Path { path, .. } | Self::Generated { path, .. } => (path, None),
+            Self::File { d, .. } => (&d.path, Some(d)),
+        };
+        super::kernels_permission(c, path, opened, self.stat(), mask)
+    }
+    /// Whether its inode is the kernel's private one (`S_PRIVATE`), of whose
+    /// attributes no security module is asked: one of no type, but not those
+    /// made for one file alone (`anon_inode_make_secure_inode`), an
+    /// io_uring's and a userfaultfd's.
+    fn private(&self) -> bool {
+        let own = matches!(self, Self::File { d, .. } if d.file.as_any().is_some_and(|v| {
+            v.is::<crate::io_uring::Ring>() || v.is::<crate::userfaultfd::UserfaultFile>()
+        }));
+        self.stat().mode & S_IFMT == 0 && !own
     }
     /// For a socket of sockfs, the name of the protocol it was made with
     /// (`sock_alloc_file`: its `sk_prot_creator`'s), with its NUL.
@@ -297,14 +383,11 @@ fn opened_on_bpffs(c: &Context<'_>, d: &super::Descriptor) -> bool {
 /// `xattr_resolve_name`: a namespace the file system of `target` has, with
 /// a name in it.
 fn namespace(c: &Context<'_>, target: &Target, name: &[u8]) -> Result<(), Errno> {
-    let namespaces: &[&[u8]] = if target.on_bpffs(c) {
-        &BPF_NAMESPACES
-    } else if target.on_sockfs() {
-        &SOCKET_NAMESPACES
-    } else {
-        &NAMESPACES
-    };
-    match namespaces.iter().find(|n| name.starts_with(n)) {
+    // sockfs has a `security.` of its own, which gives no name's value.
+    if name == b"security." && target.on_sockfs() {
+        return Err(Errno::EINVAL);
+    }
+    match target.namespaces(c).iter().find(|n| name.starts_with(n)) {
         Some(n) if name.len() == n.len() => Err(Errno::EINVAL),
         Some(_) => Ok(()),
         None => Err(Errno::EOPNOTSUPP),
@@ -317,7 +400,8 @@ fn namespace(c: &Context<'_>, target: &Target, name: &[u8]) -> Result<(), Errno>
 /// Linux's dc0876b9846d, sockets, whose access it needs; those of a sticky
 /// directory or a socket only its owner or a caller with `CAP_FOWNER` may
 /// change (a socket's since edc664da652c).
-fn permitted(creds: &Credentials, stat: &FileStat, name: &[u8], write: bool) -> Result<(), Errno> {
+fn permitted(c: &Context<'_>, target: &Target, name: &[u8], write: bool) -> Result<(), Errno> {
+    let (creds, stat) = (&c.process.credentials, target.stat());
     // `may_write_xattr`: not an immutable or append-only file (EPERM).
     if write {
         super::attributes::unchangeable(stat)?;
@@ -335,9 +419,11 @@ fn permitted(creds: &Credentials, stat: &FileStat, name: &[u8], write: bool) -> 
             Err(refused)
         };
     }
+    // A pidfd's inode is a regular file's, which its status hides.
+    let regular = |kind| kind == 0o100000 || kind == 0 && target.is_pidfd();
     let kind = stat.mode & S_IFMT;
     if name.starts_with(b"user.") {
-        if kind != 0o100000 && kind != 0o040000 && kind != S_IFSOCK {
+        if !regular(kind) && kind != 0o040000 && kind != S_IFSOCK {
             return Err(refused);
         }
         if (kind == S_IFSOCK || kind == 0o040000 && stat.mode & 0o1000 != 0)
@@ -348,7 +434,7 @@ fn permitted(creds: &Credentials, stat: &FileStat, name: &[u8], write: bool) -> 
         }
     }
     let mask = if write { MAY_WRITE } else { MAY_READ };
-    crate::permissions::permission(creds, stat, mask)
+    target.permission(c, mask)
 }
 
 /// What the capability module asks of a change to a `security.*`
@@ -357,15 +443,15 @@ fn permitted(creds: &Credentials, stat: &FileStat, name: &[u8], write: bool) -> 
 /// are written and which need `CAP_SETFCAP` over the file to be removed.
 fn security_permitted(
     creds: &Credentials,
-    stat: &FileStat,
+    target: &Target,
     name: &[u8],
     remove: bool,
 ) -> Result<(), Errno> {
-    if !name.starts_with(b"security.") {
+    if !name.starts_with(b"security.") || target.private() {
         return Ok(());
     }
     let allowed = if name == CAPS {
-        !remove || crate::permissions::capable(creds, stat, CAP_SETFCAP)
+        !remove || crate::permissions::capable(creds, target.stat(), CAP_SETFCAP)
     } else {
         creds.may_administer()
     };
@@ -458,7 +544,7 @@ fn get(
 ) -> Result<u64, Errno> {
     let name = name(c, ptr)?;
     let target = target(c)?;
-    permitted(&c.process.credentials, target.stat(), &name, false)?;
+    permitted(c, &target, &name, false)?;
     let protocol = target.protocol_name().filter(|_| name == SOCKPROTONAME);
     if protocol.is_none() {
         namespace(c, &target, &name)?;
@@ -553,8 +639,8 @@ fn set(
     if name == CAPS {
         value = written_capabilities(creds, target.stat(), value)?;
     }
-    permitted(creds, target.stat(), &name, true)?;
-    security_permitted(creds, target.stat(), &name, false)?;
+    permitted(c, &target, &name, true)?;
+    security_permitted(creds, &target, &name, false)?;
     namespace(c, &target, &name)?;
     let limited: Option<&[u8]> = if target.on_sockfs() {
         Some(b"user.")
@@ -599,8 +685,13 @@ fn remove(
     let name = name(c, ptr)?;
     let target = target(c)?;
     target.want_write(c)?;
-    permitted(&c.process.credentials, target.stat(), &name, true)?;
-    security_permitted(&c.process.credentials, target.stat(), &name, true)?;
+    permitted(c, &target, &name, true)?;
+    security_permitted(&c.process.credentials, &target, &name, true)?;
+    // What a security module would answer of a socket's
+    // (`sockfs_security_xattr_set`), which there is none of.
+    if target.on_sockfs() && name.starts_with(b"security.") && name != b"security." {
+        return Err(EAGAIN);
+    }
     namespace(c, &target, &name)?;
     let mut result = Err(ENODATA);
     target.with(c, &mut |map| {

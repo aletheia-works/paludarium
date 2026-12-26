@@ -549,7 +549,8 @@ still follow 7.0 and are moving to master
   Linux's, and are being implemented. To write `/proc/<pid>` itself is
   `EPERM` on Linux, where here its mode decides. The process's own `fd` and
   `map_files` let it do anything on Linux, where here a mode or an owner may
-  refuse it (`EACCES`). `..` after another task's `fd`, `fdinfo` or
+  refuse it (`EACCES`), as it may a new time and an extended attribute by the
+  path. `..` after another task's `fd`, `fdinfo` or
   `map_files`, and a name looked up from a descriptor of one, is `EACCES` on
   Linux for who may not look in it, where here the first is found and the
   second `ENOENT`.
@@ -623,14 +624,15 @@ still follow 7.0 and are moving to master
   all three, a FIFO's read stamps its access time, and a FIFO's write and
   a change of mode or owner its change time. Their modification times
   are Linux's.
-- **Calls on the kernel's own files by a descriptor**: `fgetxattr` of a file
-  of `/proc`, a namespace's file, `/dev/pts`, `/dev/mqueue` or a pidfd is
-  `ENODATA`, where Linux gives `EOPNOTSUPP`, as their file systems have no
-  attributes. `fchown` that leaves both owners as they are is `EPERM` for
-  a namespace's file and `/dev/pts`, and `futimens` to now and `fchmod` are
-  for `/dev/pts`, where Linux takes them. On an eventfd and a pidfd these three, and `fsetxattr` on
-  a pidfd, are `EPERM`, where Linux gives `EOPNOTSUPP`. This is being
-  implemented.
+- **What the kernel's own files keep**: these answer as on Linux, but not
+  where Linux keeps a value. `trusted.*` and `security.*` attributes of the
+  nodes of `/dev`, of `/sys` and its files and, by a descriptor, of a FIFO, `user.*` ones
+  of `/dev` itself, and `trusted.*` ones of a pidfd are `EOPNOTSUPP`. A new
+  mode or owner by a descriptor of `/dev` or `/dev/pts`, and new times by
+  one of these or of a terminal, are `EPERM`; by a path, `/dev/pts` shows
+  a new owner and times by the path alone, and a terminal does not show new
+  times. A new owner and new times of a task's files in `/proc` are not all
+  shown either. This is being implemented.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be
@@ -2367,6 +2369,17 @@ still follow 7.0 and are moving to master
   elsewhere, where Linux's holds the superblock itself (in progress). Not
   supported either is an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
   `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
+  The extended attributes of what a `cwd`, `root` or `map_files` link of `/proc`
+  leads to are not reached by the link itself: reading one finds none, and a
+  change is `EOPNOTSUPP`, where Linux takes those of the file (in progress).
+  Three more differences of attributes in `/proc` are in progress. A new time
+  and an extended attribute by a descriptor of a file or directory of
+  `/proc/sys`, or by its link, go by its path as the caller finds it, not by
+  what was opened, which may be of another network namespace or of a device
+  that is gone. An extended attribute by a descriptor of a file of `/proc` asks
+  the mode the file was opened with, not one changed since. And
+  `getxattrat` and its kind with an empty path, from a working directory in a
+  `proc` mounted elsewhere than `/proc`, answer as for an ordinary directory.
   `fspick` through a link of `/proc` into another mount namespace
   (`/proc/PID/cwd`) is `EINVAL`, where Linux gives a context of that mount's
   superblock; this is being implemented.
@@ -2633,7 +2646,8 @@ still follow 7.0 and are moving to master
   sockets keep `user.*` attributes (dc0876b9846d, edc664da652c), where the
   CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty
   `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
-  The differential tests do not compare these; unit tests cover them.
+  The differential tests compare a socket's attributes on the latest kernel
+  alone; unit tests cover the empty value and who may change a socket's.
 - **Landlock**: the version query gives 12, as in Linux master. Linux 7.0 has
   version 8, so unit tests cover what came later:
   version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6), version 10's

@@ -1,7 +1,9 @@
 // System V messages, semaphores and operations larger than the defaults
-// allow, in an IPC namespace of the caller's own whose limits are raised. What
-// Linux makes no room for at all, over INT_MAX bytes, is ENOMEM, before the
-// operations are read and before their set is looked for.
+// allow, in an IPC namespace of the caller's own whose limits are raised. A
+// set over INT_MAX bytes is ENOMEM.
+// No semop here asks for that many: Linux warns of such a size in its log and
+// is tainted until the next boot, whatever the namespace. The unit tests of
+// the kernel crate have those rows, with the answers of Linux 7.4.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -18,8 +20,8 @@
 
 static void need(int good, int line) {
     if (good) return;
-    printf("cut short at line %d: %s\n", line, strerror(errno));
     fflush(stdout);
+    fprintf(stderr, "cut short: line %d: %s\n", line, strerror(errno));
     exit(1);
 }
 #define NEED(x) need((x), __LINE__)
@@ -45,7 +47,7 @@ static int make_set(int count) { return (int)syscall(SYS_semget, IPC_PRIVATE, (l
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     NEED(!unshare(CLONE_NEWIPC));
-    limit("/proc/sys/kernel/sem", "2147483647 2147483647 2147483647 32000");
+    limit("/proc/sys/kernel/sem", "2147483647 2147483647 60000 32000");
     limit("/proc/sys/kernel/msgmax", "2147483647");
     limit("/proc/sys/kernel/msgmnb", "2147483647");
 
@@ -74,7 +76,7 @@ int main(void) {
     for (int i = 0; i < 60000; i++) ops[i] = (struct sembuf){.sem_num = (unsigned short)(i % 30000), .sem_op = 1};
     row("semop", 60000, syscall(SYS_semop, set, ops, 60000L));
     printf("semaphore 7: %d\n", semctl(set, 7, GETVAL));
-    static const long many[] = {1, 1000, 357913942, 1 << 30, INT_MAX};
+    static const long many[] = {1, 1000, 60000, 60001};
     for (unsigned i = 0; i < sizeof many / sizeof *many; i++) {
         row("semop, no operations there,", many[i], syscall(SYS_semop, set, 8L, many[i]));
         row("semop, no set,", many[i], syscall(SYS_semop, -1, 8L, many[i]));

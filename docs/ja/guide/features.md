@@ -7301,7 +7301,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   それぞれ 8 バイトに切り上げたキーと値です。事前に確保するものはすべての要素と CPU ごとに
   予備を一つ、それを指す CPU ごとの 8 バイトを、`BPF_F_NO_PREALLOC` では持っている要素と
   一つにつき 8 バイトを数えます。そのメモリがマシンのメモリ（`sysinfo` の 4 GiB）を、
-  `vmalloc` と同じ確かめ方で超えるマップは `ENOMEM` です。fdinfo には `map_type`、
+  `vmalloc` と同じ確かめ方で超えるマップは `ENOMEM` です。ホストに置くメモリがない大きさの値を
+  探すときと更新するときも `ENOMEM` です。fdinfo には `map_type`、
   `key_size`、`value_size`、`max_entries`、`map_flags`、`map_extra`、`memlock`
   （そのメモリ）、`map_id`、`frozen` があります。`BPF_F_MMAPABLE` を付けて作った配列は、
   Linux の `bpf_map_mmap` と `array_map_mmap` と同じく `mmap` できます。値の共有の

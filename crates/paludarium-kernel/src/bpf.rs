@@ -1928,8 +1928,8 @@ pub(crate) struct ValueRef(Value);
 enum Value {
     /// The element's own bytes.
     Cell(Cell),
-    /// `len` bytes at `at` of a mappable array's pages, which its mappings
-    /// read and write too.
+    /// `len` bytes at `at` of the pages of an array that is mappable or has
+    /// large values, which any mappings read and write too.
     Page { pages: Pages, at: u64, len: usize },
 }
 
@@ -1981,7 +1981,7 @@ impl ValueRef {
     }
     /// The `len` bytes from `off` changed by `change` in one hold of the
     /// value, as a `BPF_ATOMIC` changes them: no other reader or writer of
-    /// the value comes between. Gives what was there. In a mappable array's
+    /// the value comes between. Gives what was there. In an array's
     /// pages, which its mappings write without the map, that is a
     /// compare-and-swap of the word, so `change` may run again until it
     /// lands; it is called with 4 or 8 aligned bytes there.
@@ -2373,28 +2373,14 @@ fn lookup(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
 /// up to the page that faults and `EFAULT`, as `map_lookup_elem`'s
 /// `copy_to_user`. A first byte that cannot be written is `EFAULT` before
 /// the value is made, as nothing of it would be written, so that a large
-/// array element that was never written costs nothing to refuse. A value in
-/// pages is copied a piece at a time, however large it is.
+/// array element that was never written costs nothing to refuse. It is read
+/// whole first (`ENOMEM`): `at` may be in a mapping of the same array.
 fn copy_value(c: &Context<'_>, map: &Map, key: &[u8], at: u64) -> Result<(), Errno> {
     map.holds(key)?;
     if map.value_size > 0 {
         c.copy_checked(at, 1, true)?;
     }
-    let pages = match &*map.elements() {
-        Elements::Array(Values::Pages(pages)) => Some(pages.clone()),
-        _ => None,
-    };
-    let Some(pages) = pages else {
-        return copy_partly(c, at, &map.get(key)?);
-    };
-    let (start, len) = (map.value_at(index(key)), u64::from(map.value_size));
-    let mut piece = room::filled(len.min(1 << 16) as usize, || 0)?;
-    for done in (0..len).step_by(piece.len().max(1)) {
-        let some = piece.len().min((len - done) as usize);
-        pages.load(start + done, &mut piece[..some]);
-        copy_partly(c, at.wrapping_add(done), &piece[..some])?;
-    }
-    Ok(())
+    copy_partly(c, at, &map.get(key)?)
 }
 
 /// `BPF_MAP_UPDATE_ELEM`, as Linux's `map_update_elem`.

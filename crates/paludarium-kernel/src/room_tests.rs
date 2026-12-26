@@ -98,9 +98,8 @@ fn a_message_is_read_whole_across_pieces() {
     let mut got = vec![0; 70_000];
     e.m.read(GuestAddr(AT + 8), &mut got).unwrap();
     assert!(got == text);
-    // One that cannot be read to its end takes no more than can.
-    let most = i32::MAX as u64;
-    assert_eq!(e.call(MSGSND, [queue, AT, most, NOWAIT, 0]), EFAULT);
+    // One that cannot be read to its end.
+    assert_eq!(e.call(MSGSND, [queue, AT, 1 << 26, NOWAIT, 0]), EFAULT);
 }
 
 #[test]
@@ -136,7 +135,10 @@ fn semaphores_and_their_operations_need_room() {
     assert_eq!(e.call(SEMCTL, [set, 7, 12, 0, 0]), 3);
 }
 
-/// Whatever `kernel.sem` allows, Linux makes no room past `INT_MAX` bytes.
+/// Whatever `kernel.sem` allows, Linux makes no room past `INT_MAX` bytes:
+/// before it reads the operations and before it looks for their set. The
+/// answers for `semop` are Linux 7.4's too, but no guest asks them, as a
+/// kernel that is asked for so much warns in its log and is tainted.
 #[test]
 fn a_set_or_a_call_past_int_max_bytes_has_no_room() {
     let mut e = env();
@@ -154,8 +156,10 @@ fn a_set_or_a_call_past_int_max_bytes_has_no_room() {
         (357_913_942, ENOMEM),
         (i32::MAX as u64, ENOMEM),
     ] {
-        let got = e.call(SEMOP, [set, NOWHERE, count, 0, 0]);
-        assert_eq!(got, expected, "{count}");
+        for set in [set, u64::MAX] {
+            let got = e.call(SEMOP, [set, NOWHERE, count, 0, 0]);
+            assert_eq!(got, expected, "{count}");
+        }
     }
 }
 
@@ -172,18 +176,60 @@ fn a_maps_values_need_room() {
     let (key, value) = ((AT + 0x10000) as u32, AT as u32);
     let update = bpf(&mut e, 2, &[(0, small), (8, key), (16, value)]);
     assert_eq!(both(&mut e, BPF, update), (ENOMEM, 0));
-    // A gigabyte a value: the host is asked for what is written alone.
+    // A gigabyte a value, of which only what is written takes memory, but a
+    // lookup takes it all, where it can write anything.
     let large = array(&mut e, 1 << 30, 2);
-    let update = bpf(&mut e, 2, &[(0, large), (8, key), (16, value)]);
-    assert_eq!(e.call(BPF, update), EFAULT);
-    e.m.write(GuestAddr(AT), &[7; 0x10000]).unwrap();
-    let lookup = bpf(&mut e, 1, &[(0, large), (8, key), (16, value)]);
-    // Zeros up to the end of the memory there, which has the key.
+    let lookup = bpf(&mut e, 1, &[(0, large), (8, key), (16, NOWHERE as u32)]);
     assert_eq!(e.call(BPF, lookup), EFAULT);
-    let mut got = [7; 0x10000];
-    e.m.read(GuestAddr(AT), &mut got).unwrap();
-    assert!(got == [0; 0x10000]);
+    let lookup = bpf(&mut e, 1, &[(0, large), (8, key), (16, value)]);
+    MOST.set(1 << 20);
+    let none = e.call(BPF, lookup);
+    MOST.set(usize::MAX);
+    assert_eq!(none, ENOMEM);
     // It has pages, and still no mapping without `BPF_F_MMAPABLE`.
     let map = [0, 4096, 3, 1, u64::from(large), 0];
     assert_eq!(e.call6(MMAP, map), EINVAL);
+}
+
+/// A lookup reads the value whole before it writes any of it, as it may write
+/// it into a mapping of the same array.
+#[test]
+fn a_lookup_into_its_own_array_gives_the_value_it_had() {
+    const HALF: usize = 0x10000;
+    let mut e = env();
+    let size = 2 * HALF as u32;
+    let create = bpf(
+        &mut e,
+        0,
+        &[(0, 2), (4, 4), (8, size), (12, 2), (16, 1 << 10)],
+    );
+    let fd = e.call(BPF, create);
+    assert!(fd >= 0, "{fd}");
+    let map = e.call6(MMAP, [0, 4 * HALF as u64, 3, 1, fd as u64, 0]);
+    assert!(map > 0, "{map}");
+    let map = map as u64;
+    for (at, byte) in [1, 2, 3, 4].into_iter().enumerate() {
+        let half = GuestAddr(map + (at * HALF) as u64);
+        e.m.write(half, &vec![byte; HALF]).unwrap();
+    }
+    let key = (AT + 0x10000) as u32;
+    let to = map + HALF as u64;
+    let lookup = bpf(
+        &mut e,
+        1,
+        &[
+            (0, fd as u32),
+            (8, key),
+            (16, to as u32),
+            (20, (to >> 32) as u32),
+        ],
+    );
+    assert_eq!(e.call(BPF, lookup), 0);
+    let mut got = vec![0; 4 * HALF];
+    e.m.read(GuestAddr(map), &mut got).unwrap();
+    let halves: Vec<_> = got
+        .chunks(HALF)
+        .map(|half| (half[0], half[HALF - 1]))
+        .collect();
+    assert_eq!(halves, [(1, 1), (1, 1), (2, 2), (4, 4)]);
 }

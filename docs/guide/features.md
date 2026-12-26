@@ -8735,7 +8735,8 @@ kernel.
   to 8: every one and a spare a CPU, with 8 bytes a CPU
   for it, when preallocated, or those it holds and 8 bytes each with
   `BPF_F_NO_PREALLOC`. A map whose memory is more than the machine's
-  (`sysinfo`'s 4 GiB), checked as `vmalloc` checks it, is `ENOMEM`. Its
+  (`sysinfo`'s 4 GiB), checked as `vmalloc` checks it, is `ENOMEM`, and so
+  is a lookup or an update of a value the host has no memory for. Its
   fdinfo has `map_type`, `key_size`, `value_size`, `max_entries`,
   `map_flags`, `map_extra`, `memlock` (that memory), `map_id` and
   `frozen`. An array made with `BPF_F_MMAPABLE` maps with `mmap`, as

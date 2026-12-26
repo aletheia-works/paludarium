@@ -40,7 +40,8 @@ pub(crate) fn copied(bytes: &[u8]) -> Result<Vec<u8>, Errno> {
 }
 
 /// The `len` bytes at `at` of the guest's memory (`EFAULT`), read a piece at
-/// a time: the host gives memory for no more than can be read.
+/// a time: the room for all is made first, and no more of it is written than
+/// can be read.
 pub(crate) fn read(c: &Context<'_>, at: u64, len: usize) -> Result<Vec<u8>, Errno> {
     const PIECE: usize = 1 << 16;
     let mut bytes = room(len)?;

@@ -328,6 +328,18 @@ pub(crate) fn reached(file: &[u8]) -> Option<Through> {
         Some(one.through.clone())
     })
 }
+/// The proc file system the running call goes through, without keeping it.
+pub(crate) struct Mounted(std::sync::Weak<dyn std::any::Any + Send + Sync>);
+impl Mounted {
+    /// Whether a mount, or an open file of one, keeps it.
+    pub(crate) fn there(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+/// [`Mounted`] of the running call; none for the kernel's own `/proc`.
+pub(crate) fn mounted() -> Option<Mounted> {
+    current().map(|view| Mounted(Arc::downgrade(&view.pid.0)))
+}
 /// Runs `f` with `view` as the proc file system, then puts back the one
 /// before: what a descriptor kept, for a call on it.
 pub(crate) fn viewing<T>(view: Option<Arc<View>>, f: impl FnOnce() -> T) -> T {

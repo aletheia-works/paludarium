@@ -1092,3 +1092,74 @@ fn an_open_again_is_not_of_the_next_one_of_the_number() {
         open(&mut e, &format!("/proc/{pid}/fdinfo/0"), 0);
     }
 }
+/// A reaped process whose number a group or a session still has is gone for
+/// its files as any other is: they open no more by their links, and what is
+/// open reads nothing.
+#[test]
+fn a_reaped_one_whose_number_is_a_groups_is_gone() {
+    const READ: u64 = 0;
+    const SETPGID: u64 = 109;
+    const SETSID: u64 = 112;
+    for of in ["nothing", "a group", "a session"] {
+        let mut e = Env::new();
+        let (mut other, pid) = sharing(&mut e);
+        let number = pid as u64;
+        let left = match of {
+            "a group" => {
+                assert_eq!(e.call(SETPGID, [number, number, 0, 0, 0]), 0);
+                let (left, second) = sharing(&mut e);
+                assert_eq!(e.call(SETPGID, [second as u64, number, 0, 0, 0]), 0);
+                Some(left)
+            }
+            "a session" => {
+                assert_eq!(other.call(SETSID, [0; 5]), pid);
+                let (mut left, _) = sharing(&mut other);
+                assert_eq!(left.call(SETPGID, [0; 5]), 0);
+                Some(left)
+            }
+            _ => None,
+        };
+        let held = ["fdinfo/0", "comm", "environ", "fd"]
+            .map(|name| open(&mut e, &format!("/proc/{pid}/{name}"), 0));
+        end(&mut other);
+        assert_eq!(e.call(WAIT4, [number, 0, 0, 0, 0]), pid);
+        assert_eq!(e.k.processes.task_ref(pid as u32).is_free(), left.is_none());
+        let [info, comm, environ, directory] = held;
+        for fd in [info, environ] {
+            let link = format!("/proc/self/fd/{fd}");
+            assert_eq!(e.on(OPEN, &link, [0, 0]), -3, "{of} {fd}");
+        }
+        assert_eq!(e.call(READ, [info, OUT, 64, 0, 0]), -2, "{of}");
+        assert_eq!(e.call(READ, [comm, OUT, 64, 0, 0]), -3, "{of}");
+        assert_eq!(e.call(GETDENTS64, [directory, OUT, ROOM, 0, 0]), -2, "{of}");
+    }
+}
+/// What tells a name that came back from the one before goes with its mount.
+#[test]
+fn a_mount_that_is_gone_leaves_no_count_of_its_names() {
+    const UMOUNT2: u64 = 166;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+    let shown = open(&mut e, "/tmp/m/f", 0);
+    let path = format!("/tmp/p/self/fdinfo/{shown}");
+    let inode = |e: &mut Env| {
+        assert_eq!(e.on(STAT, &path, [OUT, 0]), 0);
+        e.m.read_u64(GuestAddr(OUT + 8)).unwrap()
+    };
+    let mut first = None;
+    for round in 0..8 {
+        let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/p"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        let before = inode(&mut e);
+        // None is another mount's, though its device may have the number.
+        assert_eq!(*first.get_or_insert(before), before, "{round}");
+        let held = open(&mut e, &path, 0);
+        assert_eq!(e.call(CLOSE, [shown, 0, 0, 0, 0]), 0);
+        assert_eq!(e.on(STAT, &path, [OUT, 0]), -2);
+        assert_eq!(open(&mut e, "/tmp/m/f", 0), shown);
+        assert_ne!(inode(&mut e), before, "{round}");
+        assert_eq!(e.k.processes.proc_owners().kept(), 1, "{round}");
+        assert_eq!(e.call(CLOSE, [held, 0, 0, 0, 0]), 0);
+        assert_eq!(e.on(UMOUNT2, "/tmp/p", [0, 0]), 0);
+    }
+}

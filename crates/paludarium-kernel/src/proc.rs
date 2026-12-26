@@ -2179,7 +2179,7 @@ impl TaskInode {
     /// Whether its task has been reaped, though another may have its number.
     pub(crate) fn task_gone(&self, processes: &crate::processes::Processes) -> bool {
         let (process, thread) = self.of;
-        !processes.refers_to_all([process, thread.unwrap_or(process)])
+        !processes.has_tasks([process, thread.unwrap_or(process)])
     }
 }
 impl std::ops::Deref for TaskInode {
@@ -2239,7 +2239,20 @@ struct Inodes {
     /// How often the name of an open file was found gone, by the view and the
     /// number its first inode had, for those that were: a name that comes back
     /// has another inode each time.
-    again: std::collections::HashMap<(u64, u64), (InodeOf, u32)>,
+    again: std::collections::HashMap<(u64, u64), Again>,
+}
+/// What [`Inodes`] keeps of a name that came back.
+struct Again {
+    of: InodeOf,
+    /// The proc file system it is in: nothing is kept past it, as another
+    /// may have its device's number then. None for the kernel's own.
+    mount: Option<crate::proc_mounts::Mounted>,
+    times: u32,
+}
+impl Again {
+    fn stands(&self) -> bool {
+        self.mount.as_ref().is_none_or(|mount| mount.there())
+    }
 }
 /// The task an inode is of, and its thread below `task`.
 type InodeOf = (crate::processes::TaskRef, Option<crate::processes::TaskRef>);
@@ -2247,8 +2260,8 @@ impl Inodes {
     /// The number of the inode a name has now, whose first had `number`.
     fn now(&self, number: u64) -> u64 {
         match self.again.get(&(crate::proc_inodes::view(), number)) {
-            None => number,
-            Some((_, times)) => crate::proc_inodes::again(number, *times),
+            Some(again) if again.stands() => crate::proc_inodes::again(number, again.times),
+            _ => number,
         }
     }
 }
@@ -2339,8 +2352,14 @@ impl Owners {
             inode
                 .unlinked
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            let of = ((key.1.0, key.1.1), 0);
-            inodes.again.entry((key.0, inode.first)).or_insert(of).1 += 1;
+            inodes.again.retain(|_, again| again.stands());
+            let new = || Again {
+                of: inode.of,
+                mount: crate::proc_mounts::mounted(),
+                times: 0,
+            };
+            let again = inodes.again.entry((key.0, inode.first));
+            again.or_insert_with(new).times += 1;
         }
     }
     /// The number of the inode a name has now, whose first had `number`.
@@ -2351,9 +2370,16 @@ impl Owners {
     /// `tasks` have been reaped: no name in their directories comes back.
     pub(crate) fn forget(&self, tasks: &[crate::processes::TaskRef]) {
         let mut inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        inodes.again.retain(|_, ((process, thread), _)| {
-            !tasks.contains(process) && !thread.is_some_and(|thread| tasks.contains(&thread))
+        inodes.again.retain(|_, again| {
+            let (process, thread) = again.of;
+            !tasks.contains(&process) && !thread.is_some_and(|thread| tasks.contains(&thread))
         });
+    }
+    /// How many names that came back it keeps a count for.
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> usize {
+        let inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inodes.again.len()
     }
     /// A lookup found the file numbered `number` of a task that is gone,
     /// which takes its dentry out of the cache (`d_invalidate`).
@@ -2376,7 +2402,8 @@ impl Owners {
 /// What a file of a task keeps of it: the table, weakly, as the file sits
 /// in a descriptor table of theirs, and the handings out of its process's
 /// and thread's IDs, as Linux's `proc_inode` holds the `struct pid`: the
-/// task is gone for it once either is free, even handed out again.
+/// task is gone for it once either was reaped, whatever has its ID then
+/// ([`crate::processes::Processes::has_tasks`]).
 #[derive(Clone)]
 pub(crate) struct Held {
     processes: std::sync::Weak<crate::processes::Processes>,
@@ -2463,12 +2490,12 @@ impl Held {
     pub(crate) fn gone(&self) -> bool {
         self.processes
             .upgrade()
-            .is_some_and(|processes| !self.tasks.iter().all(|&task| processes.refers(task)))
+            .is_some_and(|processes| !processes.has_tasks(self.tasks))
     }
     /// The table, while the task is still the one the file was opened on.
     pub(crate) fn upgrade(&self) -> Option<std::sync::Arc<crate::processes::Processes>> {
         let processes = self.processes.upgrade()?;
-        processes.refers_to_all(self.tasks).then_some(processes)
+        processes.has_tasks(self.tasks).then_some(processes)
     }
 }
 /// The [`Dentry`] of `path`, under `/proc/<pid>`, `/proc/self` or

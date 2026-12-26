@@ -71,6 +71,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod constant;
+// Of the verifier that Linux has after 7.4, which is not written yet.
+#[cfg(test)]
+mod flow;
 mod history;
 #[cfg(test)]
 mod pins;
@@ -2329,7 +2332,10 @@ enum Step {
     /// A conditional jump whose way is known: where it goes, and whether
     /// that is its target (taken), which the history keeps as a branch.
     Decided(usize, bool),
-    /// The fall-through, the target, and what the jump tells on each side.
+    /// A jump that may go both ways: the fall-through, the target, and what
+    /// it tells on each side, of which the state has nothing yet. Who walks
+    /// on makes the two states: a copy of the state, [`Learn::tell`], and
+    /// then [`State::sync`] of each, for the copies of what was compared.
     Branch(usize, usize, Learn),
     /// The next instruction, and the other way there ([`split`]).
     Split(Box<State>),
@@ -2353,7 +2359,10 @@ enum Learn {
 }
 
 impl Learn {
-    /// Tells `target` and `fall`, the states on the two ways of a jump.
+    /// Tells `target` and `fall`, the states on the two ways of a jump, what
+    /// it says there: of the scalars it compares, whose copies
+    /// [`State::sync`] then tells, of a lookup's result in all its copies,
+    /// or of the one register that is not null.
     fn tell(self, target: &mut State, fall: &mut State) {
         match self {
             Learn::Nothing => {}
@@ -2542,7 +2551,8 @@ impl Checks {
         Ok((self.maps.len() - 1) as u8)
     }
 
-    /// The instruction `s` is before, which leaves it as it is after it:
+    /// The instruction `s` is before, which leaves it as it is after it, but
+    /// for what a jump that may go both ways tells ([`Step::Branch`]):
     /// `sanitize_mark_insn_seen`, the instruction's checks, and the 32-bit
     /// definitions it reads as 64 bits and makes. What it did to the stacks
     /// is in `touched`.

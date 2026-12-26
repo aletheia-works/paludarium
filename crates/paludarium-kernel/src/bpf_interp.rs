@@ -8,10 +8,13 @@
 //! of the interpreter's own: a region (the stack, the context, a map, or a
 //! value a lookup gave) in the upper bits and the offset in it in the lower
 //! 32, with the top byte set, as a kernel address has it. The verifier
-//! lets a program move a pointer by less than 2^30 bytes either way, which
-//! takes it out of its region but never to a byte of another one; a load or
-//! store is checked against its region all the same, and
-//! one outside it stops the program ([`Fault`]), which the verifier should
+//! lets a program move a pointer to less than 2^29 bytes below where its
+//! region starts, which is past the end of any before it, and as far up as
+//! it likes, into other regions too. What keeps a program from the bytes
+//! there is that the verifier takes an access only where all of the offset
+//! is known to be in the pointer's own region. A load or store is checked
+//! against the region its address is in all the same, and one outside it
+//! stops the program ([`Fault`]), which the verifier should
 //! make impossible. [`crate::bpf_prog::Program::run`] panics on one in a
 //! debug build and with the `fuzzing` feature, so the unit test
 //! `programs_the_verifier_takes_never_fault` and the `kernel_bpf` fuzz
@@ -1338,9 +1341,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// A pointer moved as far as the verifier may let it, fixed and variable
-    /// offsets and an instruction's together, reaches the bytes of its own
-    /// region where it is in it, and no byte of any other where it is not.
+    /// A pointer at most `far` from where its region starts or ends, more
+    /// than the verifier lets one be below the start with an instruction's
+    /// offset, reaches the bytes of its own region where it is in it, and
+    /// no byte of any other where it is not. Further up the verifier lets a
+    /// pointer be, but takes no access by it.
     #[test]
     fn a_moved_pointer_reaches_no_other_region() {
         use crate::bpf_verifier::MAX_VAR_OFF;

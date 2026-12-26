@@ -29,7 +29,7 @@ const MEMO_STATES: usize = 1024;
 /// Here those stay as they are without pruning: a state is reached again
 /// only where it is the same in every respect, and its paths are counted
 /// whole, past a limit not at all.
-struct Memo {
+pub(super) struct Memo {
     /// Where a jump lands.
     targets: Vec<bool>,
     /// From each state walked whole: the instructions processed, and the
@@ -273,7 +273,7 @@ impl Walk {
     /// the text shows of the values follows from what master forgets of
     /// them, which must decide nothing. `went` is how the walk itself went,
     /// from this same start. Where the two do not go alike there is no
-    /// trace. `given` is the program before [`constant::wire`].
+    /// trace. `given` is the program before [`super::constant::wire`].
     pub(super) fn trace(
         mut self,
         insns: &[Insn],

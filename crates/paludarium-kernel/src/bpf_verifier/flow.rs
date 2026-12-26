@@ -39,9 +39,10 @@ pub(super) struct Loop {
     pub(super) entered_within: bool,
 }
 
-/// The first loop in more others than [`MOST_NESTED`], which master refuses
-/// with `E2BIG` and "Too many nested loops at" `back`. Which of several it
-/// names, and which way back, is not measured.
+/// The first loop in as many others as [`MOST_NESTED`], which master refuses
+/// with `E2BIG` and "Too many nested loops at" `back`, also where a loop that
+/// nothing leads out of stands before or after it (measured on 2026-12-27).
+/// Which of several it names, and which way back, is not measured.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct TooDeep {
     pub(super) header: usize,
@@ -171,9 +172,10 @@ impl Walked {
 }
 
 /// The loop that `node` was put in last, by its header, or itself:
-/// `into` leads there, and is made shorter.
-fn outermost(into: &mut [u32], mut node: u32) -> u32 {
+/// `into` leads there, and is made shorter. Each step counts in `looked`.
+fn outermost(into: &mut [u32], mut node: u32, looked: &mut usize) -> u32 {
     while into[node as usize] != node {
+        *looked += 1;
         let on = into[into[node as usize] as usize];
         into[node as usize] = on;
         node = on;
@@ -190,7 +192,7 @@ impl Flow {
     }
 
     /// The same, and how often it looked at a way from one instruction to
-    /// another.
+    /// another, or at the loop around one.
     fn counted(insns: &[Insn], starts: &[usize]) -> (Result<Flow, TooDeep>, usize) {
         let ways = Ways::new(insns, starts);
         let mut looked = 0;
@@ -222,7 +224,7 @@ impl Flow {
                     continue;
                 }
                 header[head as usize] = true;
-                let node = outermost(&mut into, node);
+                let node = outermost(&mut into, node, &mut looked);
                 if node != head && outer[node as usize] != head {
                     outer[node as usize] = head;
                     body.push(node);
@@ -242,7 +244,7 @@ impl Flow {
                     .filter(|&&before| !walked.below(node, before));
                 for &before in before.chain(&within) {
                     looked += 1;
-                    let before = outermost(&mut into, before);
+                    let before = outermost(&mut into, before, &mut looked);
                     if !walked.below(head, before) {
                         entered[head as usize].push(before);
                     } else if before != head && outer[before as usize] != head {
@@ -255,7 +257,8 @@ impl Flow {
             height[head as usize] = inner + 1;
             // Such a way in is looked at again for each loop around. Once the
             // program is refused for those, one is enough: the loops around
-            // may then lack some of their instructions, but not a loop.
+            // may then lack some of their instructions, but each is still
+            // found.
             if inner >= MOST_NESTED {
                 entered[head as usize].truncate(1);
             }
@@ -405,6 +408,8 @@ mod tests {
     const EXIT: Insn = Insn { code: 0x95, ..MOV };
     /// `BPF_LD_ABS` of a byte.
     const PACKET: Insn = Insn { code: 0x30, ..MOV };
+    /// `BPF_LD_IND` of a byte.
+    const BY_REGISTER: Insn = Insn { code: 0x50, ..MOV };
     /// `if r0 == 0` jumps by `off`, as in the assembler.
     fn jump_if(off: i16) -> Insn {
         insn(0x15, 0, off, 0)
@@ -527,6 +532,10 @@ mod tests {
         assert_eq!(flow.header(4), Some(1));
         assert_eq!(flow.header(2), None);
         assert_eq!(flow.endless(), None);
+        // One that is walked before what is after it: the order the walk
+        // turned back in, reversed, would have that in the middle, 0 1 4 2 3.
+        let p = [MOV, jump_if(2), MOV, goto(-3), EXIT];
+        assert_eq!(self::flow(&p, &[0]).order, [0, 1, 2, 3, 4]);
         // Both ways of a branch, then where they meet.
         let p = [jump_if(2), MOV, goto(1), MOV, EXIT];
         assert_eq!(self::flow(&p, &[0]).order, [0, 3, 1, 2, 4]);
@@ -568,7 +577,7 @@ mod tests {
             let found = flow(&[MOV, one, goto(-2)], &[0]);
             assert_eq!(found.endless().map(|l| l.header), Some(1));
         }
-        // The loop before the exit that stands before it otherwise.
+        // The next instruction before the one jumped to.
         let p = [
             MOV,
             call,
@@ -582,6 +591,26 @@ mod tests {
             EXIT,
         ];
         assert_eq!(flow(&p, &[0]).order, [0, 1, 2, 3, 6, 7, 8, 4, 5, 9]);
+        // The last of two, for each of them.
+        for one in [PACKET, BY_REGISTER, tail] {
+            let two = [MOV, EXIT, MOV, EXIT];
+            let p = [
+                &[MOV, call, jump_if(3), jump_if(4), MOV, EXIT, one, goto(-2)],
+                &two[2..],
+            ]
+            .concat();
+            let found = flow(&p, &[0]);
+            assert_eq!(found.order, [0, 1, 2, 6, 7, 3, 8, 9, 4, 5]);
+            assert_eq!(found.endless(), None);
+            let p = [
+                &[MOV, call, jump_if(3), jump_if(4), one, goto(-2)],
+                &two[..],
+            ]
+            .concat();
+            let found = flow(&p, &[0]);
+            assert_eq!(found.order, [0, 1, 2, 6, 7, 3, 8, 4, 5, 9]);
+            assert_eq!(found.endless(), None);
+        }
         // Each function has its own.
         let p = [MOV, EXIT, MOV, PACKET, goto(-2)];
         assert_eq!(flow(&p, &[0, 2]).endless().map(|l| l.header), Some(3));
@@ -674,6 +703,16 @@ mod tests {
         let deep = |n| looked(&nested_far(n), Err(16));
         let (small, large) = (deep(2_000), deep(100_000));
         assert!(small > 1.0 && large < small + 0.1, "{small} {large}");
+        // All led back to from the innermost, whose instructions are in a loop
+        // more each time.
+        let from_within = |n: usize| {
+            let mut p = vec![MOV; n];
+            p.extend(vec![jump_if(-(n as i16) - 1); n]);
+            p.push(EXIT);
+            looked(&p, Err(16))
+        };
+        let (small, large) = (from_within(2_000), from_within(30_000));
+        assert!(small > 1.0 && large < small + 0.1, "{small} {large}");
         // Ways to all their insides from before the loops, which the walk
         // comes to after them.
         let entered = |n: usize| {
@@ -683,7 +722,7 @@ mod tests {
         };
         let (small, large) = (entered(2_000), entered(30_000));
         assert!(small > 1.0 && large < small + 0.1, "{small} {large}");
-        // As deep as they may be, with many ways in and out of all of them.
+        // As deep as they may be, with many ways into the innermost.
         let shallow = |ways: usize| {
             let loops = nested_far(MOST_NESTED as usize);
             let inside = MOST_NESTED as usize - 1;

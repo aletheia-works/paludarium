@@ -12,7 +12,7 @@
 //! file, `rt_sigtimedwait`, an io_uring poll) is told of it by the wake tokens
 //! alone, which take no lock.
 use paludarium_host::blocked::Flag;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::signals;
@@ -33,8 +33,9 @@ pub(crate) struct Tif {
     /// It is in a group stop, or in a ptrace stop its tracer has not ended.
     halted: AtomicBool,
     trapped: AtomicBool,
-    /// It is traced (`t->ptrace`).
-    traced: AtomicBool,
+    /// How many traces have it as theirs: it is traced (`t->ptrace`) if any
+    /// does. More than one for a moment, as its number changes in an `execve`.
+    traced: AtomicU32,
     /// Whether it waits in the host, so that it is not `task_curr`.
     asleep: Arc<Flag>,
     /// It is in a wait only a fatal signal ends, which looks around now and
@@ -130,7 +131,7 @@ impl Tif {
         discards: Option<&signals::Discards>,
     ) -> bool {
         let bit = 1u64 << (number - 1);
-        let kept = self.blocked() & bit != 0 || self.traced.load(Ordering::SeqCst) || !ignored;
+        let kept = self.blocked() & bit != 0 || self.traced() || !ignored;
         kept && !self.may_hold(number, discards)
     }
     pub(crate) fn blocked(&self) -> u64 {
@@ -178,12 +179,17 @@ impl Tif {
     pub(crate) fn set_trapped(&self, trapped: bool) {
         self.trapped.store(trapped, Ordering::SeqCst);
     }
+    /// A trace of it begins, or one that did ends.
     pub(crate) fn set_traced(&self, traced: bool) {
-        self.traced.store(traced, Ordering::SeqCst);
+        if traced {
+            self.traced.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.traced.fetch_sub(1, Ordering::SeqCst);
+        }
     }
     /// Whether it is traced, which keeps a signal it ignores (`sig_ignored`).
     pub(crate) fn traced(&self) -> bool {
-        self.traced.load(Ordering::SeqCst)
+        self.traced.load(Ordering::SeqCst) != 0
     }
     /// It sleeps until what is returned goes (`TASK_KILLABLE`). Only
     /// [`Targets::sleep_killable`] has it do so.
@@ -307,8 +313,6 @@ pub(crate) enum Sent {
     Leader,
     /// This thread.
     Thread(u32),
-    /// This thread, or the leader if there is none of its ID any more.
-    ThreadOrLeader(u32),
     /// This thread, by itself in its call (`current`): it runs, though its
     /// process may be stopping.
     Itself(u32),
@@ -324,6 +328,9 @@ pub(crate) struct Targets(Mutex<List>);
 #[derive(Default)]
 struct List {
     leader: u32,
+    /// The ID the leader had before the last `execve`, if it had another: one
+    /// who found the thread by it before still means that thread.
+    before: Option<u32>,
     /// `curr_target`.
     current: u32,
     threads: Vec<(u32, Arc<Tif>)>,
@@ -342,6 +349,14 @@ impl List {
     fn position(&self, tid: u32) -> Option<usize> {
         self.threads.iter().position(|&(id, _)| id == tid)
     }
+    /// The ID that the thread `tid` was found by has now.
+    fn now(&self, tid: u32) -> u32 {
+        if self.before == Some(tid) {
+            self.leader
+        } else {
+            tid
+        }
+    }
     /// Thread `tid`, if it exits.
     fn exits(&self, tid: u32) -> Option<&Arc<Tif>> {
         let mut exited = self.exited.iter();
@@ -351,12 +366,7 @@ impl List {
     fn sent(&self, sent: Sent) -> Option<usize> {
         match sent {
             Sent::Leader => self.position(self.leader),
-            Sent::Thread(tid) | Sent::Itself(tid) => self.position(tid),
-            Sent::ThreadOrLeader(tid) if self.exits(tid).is_some() => None,
-            Sent::ThreadOrLeader(tid) => {
-                let leader = || self.position(self.leader);
-                self.position(tid).or_else(leader)
-            }
+            Sent::Thread(tid) | Sent::Itself(tid) => self.position(self.now(tid)),
             Sent::Alive(tid) => self
                 .position(tid)
                 .or_else(|| (!self.threads.is_empty()).then_some(0)),
@@ -368,8 +378,7 @@ impl List {
     fn receiver(&self, sent: Sent) -> Option<&Arc<Tif>> {
         let exited = || match sent {
             Sent::Leader => self.exits(self.leader),
-            Sent::Thread(tid) | Sent::Itself(tid) => self.exits(tid),
-            Sent::ThreadOrLeader(tid) => self.exits(tid).or_else(|| self.exits(self.leader)),
+            Sent::Thread(tid) | Sent::Itself(tid) => self.exits(self.now(tid)),
             Sent::Alive(_) => None,
         };
         self.sent(sent)
@@ -420,6 +429,8 @@ impl Targets {
             (list.leader, list.current) = (tid, tid);
         }
         tif.unkillable.store(list.unkillable, Ordering::SeqCst);
+        // A new thread may have the ID.
+        list.before = list.before.filter(|&before| before != tid);
         match list.position(tid) {
             Some(at) => list.threads[at].1 = Arc::clone(tif),
             None => list.threads.push((tid, Arc::clone(tif))),
@@ -447,9 +458,11 @@ impl Targets {
             list.exited.retain(|&(id, _)| id != tid);
         }
     }
-    /// The group is one thread, the leader `tid`, from now (`de_thread`).
-    pub(crate) fn exec(&self, tid: u32, tif: &Arc<Tif>) {
+    /// The group is one thread, the leader `tid`, from now (`de_thread`),
+    /// which had ID `old`.
+    pub(crate) fn exec(&self, old: u32, tid: u32, tif: &Arc<Tif>) {
         let mut list = self.list();
+        list.before = Some(old).filter(|&old| old != tid);
         (list.leader, list.current) = (tid, tid);
         list.threads = vec![(tid, Arc::clone(tif))];
         list.exited.clear();
@@ -493,8 +506,7 @@ impl Targets {
     pub(crate) fn keeps(&self, sent: Sent, number: i32) -> bool {
         let list = self.list();
         list.receiver(sent).is_some_and(|tif| {
-            tif.blocked() & signals::bit(number) != 0
-                || number != 9 && tif.traced.load(Ordering::SeqCst)
+            tif.blocked() & signals::bit(number) != 0 || number != 9 && tif.traced()
         })
     }
     /// The thread of `tif` blocks `mask` from now. No mask of the process's

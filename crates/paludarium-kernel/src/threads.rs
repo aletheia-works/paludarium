@@ -628,9 +628,7 @@ impl ThreadGroup {
         let named = match sent {
             Sent::Leader => None,
             Sent::Thread(tid) | Sent::Itself(tid) => self.member(tid),
-            Sent::Alive(_) | Sent::ThreadOrLeader(_) => {
-                self.targets.named(sent).and_then(|tid| self.member(tid))
-            }
+            Sent::Alive(_) => self.targets.named(sent).and_then(|tid| self.member(tid)),
         };
         named.unwrap_or_else(|| self.inbox_of_process())
     }
@@ -846,7 +844,7 @@ impl ThreadGroup {
     pub(crate) fn end_exec(&self, old_tid: u32, pid: u32, inbox: Arc<SignalInbox>) {
         let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         members.remove(&old_tid);
-        self.targets.exec(pid, inbox.tif());
+        self.targets.exec(old_tid, pid, inbox.tif());
         members.insert(pid, inbox);
         // The new leader has not exited, whatever the old one left.
         self.leader_exit.store(0, Ordering::SeqCst);
@@ -2028,12 +2026,7 @@ impl ThreadGroup {
         match self.end_at_send(&mut signal, Sent::Leader, false)? {
             Fate::Goes => return self.queue_process_signal(signal, Sent::Leader),
             Fate::Ends => self.inbox_of_process().clear(),
-            // The one that waits may be of before the program, which did not
-            // look for it.
-            Fate::Dropped => {
-                let inbox = self.inbox_of_process();
-                inbox.queued_elsewhere(number, Sent::Leader);
-            }
+            Fate::Dropped => {}
         }
         Ok(())
     }
@@ -2516,6 +2509,11 @@ impl ThreadGroup {
         let tif = Arc::clone(inbox.tif());
         let old = members.insert(tid, inbox);
         let new = old.is_none();
+        if new {
+            // A new thread looks, also one with the inbox of the program before
+            // it: a signal that came between the two waits there.
+            tif.set_look();
+        }
         if old.is_none_or(|old| !Arc::ptr_eq(old.tif(), &tif)) {
             self.targets.add(tid, &tif);
         }

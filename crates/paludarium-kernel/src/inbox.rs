@@ -243,9 +243,13 @@ impl SignalInbox {
     pub fn send(&self, number: i32) -> Result<(), Errno> {
         let process = self.process.lock().unwrap_or_else(PoisonError::into_inner);
         let served = process.as_ref().and_then(std::sync::Weak::upgrade);
-        drop(process);
         match served.filter(|_| (1..=64).contains(&number)) {
-            Some(process) => process.send_from_outside(number),
+            Some(served) => {
+                drop(process);
+                served.send_from_outside(number)
+            }
+            // Under the lock, so that a program that begins has it before its
+            // first look.
             None => self.send_from(number, 0, 0),
         }
     }

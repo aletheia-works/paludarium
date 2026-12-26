@@ -2821,6 +2821,10 @@ still follow 7.0 and are moving to master
   And the waiting signal of a periodic timer that was then set anew or disarmed
   is gone if it is unblocked while ignored, where in Linux it ends the
   process as its action is the default again.
+  A timer's `SIGCONT` that comes just as a thread begins the stop of a signal
+  it has taken can come too early to end that stop, and takes the stop signal
+  away too late to prevent it: the process stays stopped, where in Linux it
+  goes on.
 - **epoll's ready list, in part**: an epoll lists the files it watches in
   the order they woke, as Linux's ready list does, only for eventfds,
   pipes, `AF_UNIX` sockets, pseudo-terminals, signal files, timerfds, TCP

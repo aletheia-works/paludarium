@@ -3143,17 +3143,23 @@ fn a_change_of_shared_actions_waits_for_a_signal_to_either() {
     for shares in [false, true] {
         let other = group.fork(shares);
         let sending = other.sending();
+        let (done, changed) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let changes = scope.spawn(|| group.set_action(15, SignalAction::default()));
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            assert_eq!(changes.is_finished(), !shares);
+            scope.spawn(|| {
+                group.set_action(15, SignalAction::default());
+                done.send(())
+            });
+            // Long enough for any machine where it is to come, and short where
+            // it is not.
+            let limit = std::time::Duration::from_millis(if shares { 20 } else { 20_000 });
+            assert_eq!(changed.recv_timeout(limit).is_ok(), !shares);
             drop(sending);
         });
     }
 }
 /// A session's next program has the same inbox. What ended the one before is
 /// not left for it, SIGKILL from outside ends it too, and a signal that came
-/// between the two is found once another of its number comes.
+/// between the two is taken at its first look.
 #[test]
 fn a_second_program_on_the_inbox_starts_without_the_firsts_end() {
     let inbox = Arc::new(SignalInbox::default());
@@ -3169,12 +3175,11 @@ fn a_second_program_on_the_inbox_starts_without_the_firsts_end() {
         state.take_seat(inbox.tif(), state.signal_mask);
         inbox.drain(&mut state);
         group.drain_process(&mut state);
-        let left = if round == 2 { signals::bit(15) } else { 0 };
-        assert_eq!(group.shared_pending(), left, "before signal {signal}");
+        let taken: Vec<_> = state.pending.iter().map(|s| s.number).collect();
+        assert_eq!(taken, if round == 2 { vec![15] } else { Vec::new() });
+        let pending = taken.iter().fold(0, |set, &n| set | signals::bit(n));
+        assert_eq!(group.shared_pending(), pending, "before signal {signal}");
         if round == 2 {
-            assert!(!inbox.tif().looks());
-            inbox.send(15).unwrap();
-            assert!(inbox.tif().looks(), "it is to take the one that waits");
             break;
         }
         // One it blocks waits as it ends.
@@ -3189,22 +3194,30 @@ fn a_second_program_on_the_inbox_starts_without_the_firsts_end() {
         }
     }
 }
-/// A parent's death is told through the thread that asked for it, or the
-/// leader that took its number.
+/// A thread that took the leader's number in an `execve` is still found by the
+/// one it had, until a new thread has that; one that exited is not, and no
+/// other stands for it.
 #[test]
 fn a_thread_whose_number_changed_is_the_leader() {
-    use crate::targets::Sent::ThreadOrLeader;
-    let (group, mut threads) = sleepers(&[1, 2]);
-    let receives = |tid, at: usize| {
-        let tif = group.targets.receiver(ThreadOrLeader(tid));
-        Arc::ptr_eq(&tif.unwrap(), threads[at].0.tif())
+    use crate::targets::Sent::Thread;
+    let (group, mut threads) = sleepers(&[1, 2, 3]);
+    let receives = |tid, inbox: &Arc<SignalInbox>| {
+        let tif = group.targets.receiver(Thread(tid));
+        tif.is_some_and(|tif| Arc::ptr_eq(&tif, inbox.tif()))
     };
-    assert!(receives(1, 0) && receives(2, 1));
-    group.exit_signals(2, &mut threads[1].1);
-    let receiver = || group.targets.receiver(ThreadOrLeader(2)).unwrap();
-    assert!(Arc::ptr_eq(&receiver(), threads[1].0.tif()));
-    group.targets.reaped(2);
-    assert!(Arc::ptr_eq(&receiver(), threads[0].0.tif()));
+    group.exit_signals(3, &mut threads[2].1);
+    assert!(receives(3, &threads[2].0));
+    group.targets.reaped(3);
+    assert!(group.targets.receiver(Thread(3)).is_none());
+    // Its parent's signal, which the leader blocks and thread 2 does not, does
+    // not end an init for it.
+    group.set_unkillable();
+    assert!(group.drops_as_init(15, true, Thread(3)));
+    group.end_exec(2, 1, Arc::clone(&threads[1].0));
+    assert!(receives(1, &threads[1].0) && receives(2, &threads[1].0));
+    let new = Arc::new(SignalInbox::default());
+    group.register(2, Arc::clone(&new));
+    assert!(receives(1, &threads[1].0) && receives(2, &new));
 }
 /// A thread's own signal ends the process though another thread has begun a
 /// stop; one it handles counts as pending in a killable wait after it.

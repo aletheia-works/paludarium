@@ -11172,7 +11172,8 @@ one only with an `--allow-net`.
   `SIGSTOP` and starts the stop under one hold of the process's lock. So
   does a `SIGTSTP`, `SIGTTIN` or `SIGTTOU` taken then: Linux lets go of that
   lock between taking them and stopping, but a `SIGCONT` in between takes the
-  stop away. A `SIGSTOP` a tracer
+  stop away. A timer's `SIGCONT` may come too early for this
+  ([limits](limitations.md)). A `SIGSTOP` a tracer
   gives back is taken as the tracee resumes, so a `SIGCONT` sent while it
   was stopped for the tracer does not keep it from stopping.
 - A signal sent to a process goes to the thread Linux's `complete_signal`

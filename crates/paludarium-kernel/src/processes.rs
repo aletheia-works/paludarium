@@ -1661,10 +1661,10 @@ impl Processes {
                     // From outside the child's PID namespace it is forced;
                     // the init of one drops what it has no handler for.
                     // It is sent to the thread that asked for it, for its
-                    // process: the leader, if that one took its number since
+                    // process, also if that one took the leader's number since
                     // for a new program ([`Self::exec_renumber`]).
                     let from = child.space.number(pid);
-                    let sent = Sent::ThreadOrLeader(tid);
+                    let sent = Sent::Thread(tid);
                     if !child.group.drops_as_init(number, from == 0, sent) {
                         let signal = signals::PendingSignal {
                             sender: Some(from),

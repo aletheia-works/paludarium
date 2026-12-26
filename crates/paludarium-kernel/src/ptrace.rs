@@ -470,8 +470,7 @@ struct Tracee {
 }
 
 impl Tracee {
-    /// Its thread is not marked as traced by this trace any more. Under the
-    /// table's lock, so that another tracer's mark comes after.
+    /// Its thread is not marked as traced by this trace any more, once.
     fn unmark(&mut self) {
         if let Some(tif) = self.tif.take() {
             tif.set_traced(false);
@@ -1842,14 +1841,10 @@ impl Kernel {
             if old != thread.tid
                 && let Some(tracee) = tracees.remove(&old)
             {
-                replaced = tracees.remove(&thread.tid);
+                replaced = tracees.insert(thread.tid, tracee);
                 if let Some(replaced) = &mut replaced {
                     replaced.unmark();
                 }
-                if let Some(tif) = &tracee.tif {
-                    tif.set_traced(true);
-                }
-                tracees.insert(thread.tid, tracee);
             }
             if !tracees.contains_key(&thread.tid) {
                 return;
@@ -2996,12 +2991,50 @@ mod tests {
         };
         assert!(trace(&kernel, 2, 8));
         group.end_exec(2, 1, Arc::clone(&inbox));
+        // One who found it by its number before still finds it, and its tracer.
+        let term = || signals::PendingSignal::user(15, 0);
+        let by = |tid| crate::targets::Sent::Thread(tid);
+        group.send_process_signal_to(term(), by(2)).unwrap();
+        assert_eq!(group.status(), None);
         assert!(trace(&kernel, 1, 9));
         let mut thread = Thread::new(1, CpuState::default());
         thread.state.ptrace.tid = 2;
         kernel.ptrace_exec(&mut thread);
         assert_eq!(kernel.processes.traces.tracer_of(1), Some(8));
         assert!(inbox.tif().traced() && group.traced());
+        kernel.processes.untrace(1, None);
+        assert!(!inbox.tif().traced() && !group.traced());
+    }
+
+    /// The first tracer goes before the `execve` takes its trace along: the
+    /// second one's still has its mark.
+    #[test]
+    fn a_first_tracer_that_goes_in_an_exec_leaves_the_seconds_mark() {
+        let mut kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+        let group = kernel.group.clone();
+        let inbox = Arc::new(crate::SignalInbox::default());
+        group.register(1, Arc::default());
+        group.register(2, Arc::clone(&inbox));
+        let trace = |kernel: &Kernel, tid, tracer| {
+            let credentials = TracerCredentials {
+                credentials: crate::credentials::Credentials::default(),
+                _keyrings: crate::keys::Keyrings::default(),
+            };
+            let tracer = (tracer, tracer, credentials);
+            kernel.processes.trace(tid, 1, &group, tracer, true, 0)
+        };
+        assert!(trace(&kernel, 2, 8));
+        group.end_exec(2, 1, Arc::clone(&inbox));
+        assert!(trace(&kernel, 1, 9));
+        kernel.processes.untrace(2, None);
+        let mut thread = Thread::new(1, CpuState::default());
+        thread.state.ptrace.tid = 2;
+        kernel.ptrace_exec(&mut thread);
+        assert!(inbox.tif().traced() && group.traced());
+        group
+            .send_process_signal(signals::PendingSignal::user(15, 0))
+            .unwrap();
+        assert_eq!(group.status(), None, "its tracer sees it first");
         kernel.processes.untrace(1, None);
         assert!(!inbox.tif().traced() && !group.traced());
     }

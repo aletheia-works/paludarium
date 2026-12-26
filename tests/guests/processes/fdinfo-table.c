@@ -1,7 +1,8 @@
 /* An fdinfo file by how it was opened, whose descriptor it is of and what
    became of that one: its inode, reads and seeks. Of the process itself, of
-   another that shares its descriptors, of that one reaped and its number
-   given to a new one, and by a thread whose descriptors are its own. */
+   another that shares its descriptors, of that one reaped, its number free, a
+   new one's or still a group's or a session's, and by a thread whose
+   descriptors are its own. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -13,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -108,7 +110,7 @@ static int put(int fd, int as) {
     return as;
 }
 /* A file at `path`, held: opened with `flags` and read in part. */
-static ino_t hold(const char *path, int flags) {
+static ino_t hold_file(const char *path, int flags) {
     char b[8];
     need(put(open(path, flags), HELD) == HELD, path);
     if (!(flags & O_PATH)) need(read(HELD, b, 6) == 6, "a read in part");
@@ -139,7 +141,7 @@ static void each(const char *who, const char *path) {
         for (int state = 0; state < STATES; state++)
             for (int way = 0; way < WAYS; way++) {
                 target(7);
-                ino_t inode = hold(path, held ? O_PATH : O_RDONLY);
+                ino_t inode = hold_file(path, held ? O_PATH : O_RDONLY);
                 go_to(state, path);
                 printf("%s, %s, %s, %s:", who, held ? "O_PATH" : "read", states[state], ways[way]);
                 by(way, path, inode);
@@ -161,22 +163,109 @@ static int another(pid_t as) {
     return pid;
 }
 static void end(int pid) { need(!kill(pid, SIGKILL) && waitpid(pid, NULL, 0) == pid, "its end"); }
-/* The other gone, or its number a new one's. */
-static void without(int reused) {
+/* What has the number of the other once it is reaped. */
+enum { NOTHING, NEW_ONE, GROUP, SESSION, PIDFD, HOLDS };
+static const char *const holds[HOLDS] = {
+    "reaped", "its number a new one's", "its number a group's", "its number a session's", "with a pidfd",
+};
+/* One that starts a session, whose number a child of it in a group of its own
+   keeps: the child's is `*left`. */
+static int leads_a_session(int *left) {
+    volatile int *child = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    need(child != MAP_FAILED, "mmap");
+    struct arguments a = {.flags = CLONE_FILES, .exit_signal = SIGCHLD};
+    int pid = syscall(SYS_clone3, &a, sizeof a);
+    need(pid >= 0, "clone3");
+    if (pid == 0) {
+        need(setsid() > 0, "setsid");
+        int own = another(0);
+        need(!setpgid(own, own), "setpgid");
+        *child = own;
+        for (;;) pause();
+    }
+    while (!*child) usleep(1000);
+    *left = *child;
+    munmap((void *)child, 4096);
+    return pid;
+}
+/* Another to be reaped, and what then has its number, if a process: `*left`. */
+static int another_held(int hold, int *left) {
+    if (hold == SESSION) return leads_a_session(left);
+    int pid = another(0);
+    if (hold == GROUP) {
+        *left = another(0);
+        need(!setpgid(pid, pid) && !setpgid(*left, pid), "setpgid");
+    }
+    if (hold == PIDFD) need((*left = syscall(SYS_pidfd_open, pid, 0)) >= 0, "pidfd_open");
+    return pid;
+}
+static void let_go(int hold, int left) {
+    if (hold == PIDFD)
+        close(left);
+    else if (hold != NOTHING)
+        end(left);
+}
+static int reap(int hold, int pid, int left) {
+    end(pid);
+    if (hold == NEW_ONE) need((left = another(pid)) == pid, "the number again");
+    return left;
+}
+static void without(int hold) {
     char path[64];
     for (int held = 0; held < 2; held++)
         for (int way = 0; way < WAYS; way++) {
+            int left = -1;
             target(7);
-            int pid = another(0);
+            int pid = another_held(hold, &left);
             sprintf(path, "/proc/%d/fdinfo/%d", pid, TARGET);
-            ino_t inode = hold(path, held ? O_PATH : O_RDONLY);
-            end(pid);
-            if (reused) need(another(pid) == pid, "the number again");
-            printf("%s, %s, %s:", reused ? "its number a new one's" : "reaped", held ? "O_PATH" : "read", ways[way]);
+            ino_t inode = hold_file(path, held ? O_PATH : O_RDONLY);
+            left = reap(hold, pid, left);
+            printf("%s, %s, %s:", holds[hold], held ? "O_PATH" : "read", ways[way]);
             by(way, path, inode);
             close(HELD);
-            if (reused) end(pid);
+            let_go(hold, left);
         }
+}
+/* The other files of a reaped one, and its directories: held, then opened
+   again by the link. */
+static void files_without(int hold) {
+    static const char *const files[] = {
+        "stat", "comm", "status", "environ", "maps", "cmdline", "limits", "task/%d/comm", "", "fd", "fdinfo", "task", "net",
+    };
+    for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
+        char path[128], name[64], link[64], b[4096];
+        struct stat s;
+        int left = -1, pid = another_held(hold, &left);
+        sprintf(name, files[i], pid);
+        sprintf(path, "/proc/%d/%s", pid, name);
+        need(put(open(path, O_RDONLY), HELD) == HELD, path);
+        left = reap(hold, pid, left);
+        printf("%s, /proc/<pid>/%s:", holds[hold], *name ? files[i] : "");
+        for (int again = 0; again < 2; again++) {
+            sprintf(link, "/proc/self/fd/%d", HELD);
+            int fd = again ? open(link, O_RDONLY) : HELD;
+            printf(again ? "; by its link" : " held");
+            if (fd < 0) {
+                printf(" %d", -errno);
+                continue;
+            }
+            int r = fstat(fd, &s);
+            printf(" fstat %d links %d", r ? -errno : 0, r ? 0 : (int)s.st_nlink);
+            ssize_t got = read(fd, b, sizeof b);
+            printf(" read %s%d", got > 0 ? "some " : "", got < 0 ? -errno : 0);
+            got = pread(fd, b, sizeof b, 0);
+            printf(" pread %s%d", got > 0 ? "some " : "", got < 0 ? -errno : 0);
+            got = syscall(SYS_getdents64, fd, b, sizeof b);
+            printf(" list %s%d", got > 0 ? "some " : "", got < 0 ? -errno : 0);
+            int below = openat(fd, "stat", O_RDONLY);
+            printf(" stat below %d", below < 0 ? -errno : 0);
+            close(below);
+            if (again) close(fd);
+        }
+        puts("");
+        close(HELD);
+        let_go(hold, left);
+    }
 }
 /* The thread's own descriptors, and what the first one's TARGET is. */
 static pthread_barrier_t turn;
@@ -227,13 +316,14 @@ static void *threads(void *unused) {
 int main(void) {
     char path[64];
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+    need(!prctl(PR_SET_CHILD_SUBREAPER, 1), "a subreaper");
     each("self", "/proc/self/fdinfo/20");
     int pid = another(0);
     sprintf(path, "/proc/%d/fdinfo/%d", pid, TARGET);
     each("another", path);
     end(pid);
-    without(0);
-    without(1);
+    for (int hold = 0; hold < HOLDS; hold++) without(hold);
+    for (int hold = 0; hold < HOLDS; hold++) files_without(hold);
     pthread_t thread;
     need(!pthread_barrier_init(&turn, NULL, 2) && !pthread_create(&thread, NULL, threads, NULL), "a thread");
     for (int i = 0; i < 4; i++) {

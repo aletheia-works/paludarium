@@ -2036,6 +2036,10 @@ impl FileHandle for OwnDirectory {
         *position = base.checked_add_signed(offset).ok_or(Errno::EINVAL)?;
         Ok(*position)
     }
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        let node = self.devices.as_ref().ok_or(Errno::EOPNOTSUPP)?;
+        node.with_xattrs(f)
+    }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.devices.as_ref().ok_or(Errno::EPERM)?.set_mode(mode)
     }

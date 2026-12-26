@@ -18,6 +18,7 @@ use paludarium_mmu::MemoryMeter;
 use paludarium_types::Errno;
 
 /// A session's memory limit, as its sockets count against it.
+#[derive(Debug)]
 pub(crate) struct SocketMemory {
     meter: Arc<MemoryMeter>,
     /// The connections whose bytes wait at the host for memory.
@@ -99,6 +100,26 @@ pub(crate) struct HeldBytes {
     bytes: usize,
 }
 impl HeldBytes {
+    /// Counts `new` bytes for `old` of its own against `memory`. The running
+    /// process ends where they do not fit ([`over`]), and it counts what it
+    /// did.
+    pub(crate) fn resize(
+        &mut self,
+        memory: &Arc<SocketMemory>,
+        old: usize,
+        new: usize,
+    ) -> Result<(), Errno> {
+        if new <= old {
+            self.shrink(self.bytes - (old - new));
+            return Ok(());
+        }
+        if !memory.meter.take((new - old) as u64) {
+            return Err(over());
+        }
+        self.memory.get_or_insert_with(|| Arc::clone(memory));
+        self.bytes += new - old;
+        Ok(())
+    }
     /// Counts `bytes` from now on, of the more it did.
     pub(crate) fn shrink(&mut self, bytes: usize) {
         if let Some(memory) = &self.memory

@@ -481,6 +481,8 @@ pub struct Processes {
     /// serial of its ID, while its ID is in use ([`Serials`] holds it) or
     /// a pidfd or a socket's credentials still have it.
     pid_attrs: Mutex<std::collections::HashMap<u64, std::sync::Weak<PidAttr>>>,
+    /// The memory limit the attributes of those count against.
+    pub(crate) xattrs_limit: crate::kept_xattrs::Limit,
     tasks: Arc<TaskCount>,
     /// The first process's first thread, whose state is made elsewhere.
     first_task: crate::nproc::Counted,
@@ -584,6 +586,7 @@ impl Processes {
                 serials
             })),
             pid_attrs: Mutex::default(),
+            xattrs_limit: crate::kept_xattrs::Limit::new(),
             changed: WaitToken::default(),
             file_owners: Mutex::default(),
             locks: crate::record_locks::Locks::default(),
@@ -3902,12 +3905,14 @@ pub(crate) struct Described {
     pub dumpable: Dumpable,
 }
 /// What pidfs keeps of a task that pidfds name (Linux's `struct
-/// pidfs_attr`): the wait status it had when it was reaped, and the PID
-/// namespace that numbers it, which `PIDFD_GET_INFO` still asks after.
+/// pidfs_attr`): the wait status it had when it was reaped, the PID
+/// namespace that numbers it, which `PIDFD_GET_INFO` still asks after, and
+/// its extended attributes.
 #[derive(Debug)]
 pub(crate) struct PidAttr {
     exit: std::sync::OnceLock<i32>,
     space: Option<Arc<Namespace>>,
+    xattrs: Mutex<crate::kept_xattrs::KeptXattrs>,
 }
 impl PidAttr {
     /// Of a task PID namespace `space` numbers, with no exit yet.
@@ -3915,6 +3920,7 @@ impl PidAttr {
         Arc::new(Self {
             exit: std::sync::OnceLock::new(),
             space,
+            xattrs: Mutex::default(),
         })
     }
 }
@@ -4068,6 +4074,15 @@ impl PidFd {
     }
 }
 impl paludarium_host::FileHandle for PidFd {
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        let mut xattrs = self
+            .attr
+            .xattrs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        xattrs.with(&self.processes.xattrs_limit, f);
+        Ok(())
+    }
     fn reopens(&self) -> bool {
         true
     }

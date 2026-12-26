@@ -624,15 +624,12 @@ still follow 7.0 and are moving to master
   all three, a FIFO's read stamps its access time, and a FIFO's write and
   a change of mode or owner its change time. Their modification times
   are Linux's.
-- **What the kernel's own files keep**: these answer as on Linux, but not
-  where Linux keeps a value. `trusted.*` and `security.*` attributes of the
-  nodes of `/dev`, of `/sys` and its files and, by a descriptor, of a FIFO, `user.*` ones
-  of `/dev` itself, and `trusted.*` ones of a pidfd are `EOPNOTSUPP`. A new
-  mode or owner by a descriptor of `/dev` or `/dev/pts`, and new times by
-  one of these or of a terminal, are `EPERM`; by a path, `/dev/pts` shows
-  a new owner and times by the path alone, and a terminal does not show new
-  times. A new owner and new times of a task's files in `/proc` are not all
-  shown either. This is being implemented.
+- **What the kernel's own files keep**: a new owner and new times of a
+  task's files in `/proc` are not all shown. This is being implemented. A
+  terminal's modification time is 0 until it is set, and then stays as it was
+  set, where Linux moves it on as the terminal is written to. An open FIFO
+  whose name is gone, or names another file, takes no `trusted.*` or
+  `security.*` attribute (`EOPNOTSUPP`), which Linux keeps with its inode.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be

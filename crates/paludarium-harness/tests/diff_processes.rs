@@ -615,6 +615,22 @@ mod linux {
     /// there, and the emulator makes no device nodes to try in their place.
     mod task_limits {
         #[test]
+        #[ignore = "changes the host's /dev and /sys: run only by ci/latest-kernel/run-suites.sh"]
+        fn attribute_limits_machine() {
+            assert_eq!(
+                std::env::var("PALUDARIUM_TASK_LIMITS").as_deref(),
+                Ok("1"),
+                "changes the host's /dev and /sys: only ci/latest-kernel/run-suites.sh runs it"
+            );
+            super::case(
+                "linux::task_limits::attribute_limits_machine",
+                "attribute-limits-machine",
+                "attribute-limits",
+                &["root"],
+            );
+        }
+
+        #[test]
         #[ignore = "changes the host's /dev, /proc and /sys: run only by ci/latest-kernel/run-suites.sh"]
         fn attributes_machine() {
             assert_eq!(
@@ -683,6 +699,8 @@ mod linux {
         aio_signalfd => ("aio-signalfd", "aio"),
         aio_streams => ("aio-streams", "aio"),
         aio_timer => ("aio-timer", "aio"),
+        // Gives files trusted attributes, and a process a number (CAP_SYS_ADMIN).
+        attribute_limits => ("attribute-limits", "attribute-limits", root),
         // Gives files another owner and trusted attributes (CAP_CHOWN, CAP_SYS_ADMIN).
         attributes => ("attributes", "attributes", root),
         // Only master's sockets take `user.*` attributes (dc0876b9846d).

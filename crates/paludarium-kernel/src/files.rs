@@ -4141,6 +4141,11 @@ fn change_generated_file(
                 crate::pty::set_slave(c, number, None, uid, gid, None)?;
             } else if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, uid, gid, None);
+                if stat.mode & 0o170000 != 0o040000 {
+                    let _ = c.files.dev_nodes.with_xattrs(entry, &mut |map| {
+                        crate::kept_xattrs::remove(map, crate::permissions::CAPS);
+                    });
+                }
             } else if !task && !stays {
                 return Err(Errno::EPERM);
             }
@@ -6120,7 +6125,7 @@ fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64
     // its file capabilities (`cap_inode_killpriv`).
     if stat.mode & 0o170000 != 0o040000 {
         let _ = file.with_xattrs(&mut |map| {
-            map.remove(crate::permissions::CAPS);
+            crate::kept_xattrs::remove(map, crate::permissions::CAPS);
         });
     }
     fifo_node_takes_attributes(c, file, path);
@@ -6156,7 +6161,7 @@ fn chown_path(
     fifo_ends_take_attributes(c, path, follow);
     if stat.mode & 0o170000 != 0o040000 {
         let _ = c.files.fs().with_xattrs(path, follow, &mut |map| {
-            map.remove(crate::permissions::CAPS);
+            crate::kept_xattrs::remove(map, crate::permissions::CAPS);
         });
     }
     Ok(0)

@@ -451,6 +451,54 @@ fn directories_of_devices_and_terminals_change_by_a_descriptor() {
     }
 }
 
+/// The attributes of the kernel's own files stay with the file, whichever
+/// way it is reached, and those of a process with the process: a pidfd of
+/// another has none of them, and one of a process already reaped still has
+/// them.
+#[test]
+fn the_kernels_own_files_keep_attributes() {
+    let mut e = Env::new();
+    let value = |e: &mut Env, by: [u64; 2], name: &str| {
+        let name = e.put(6, name);
+        e.call(by[0], [by[1], name, OUT, 64, 0])
+    };
+    for (path, spaces) in [
+        ("/dev/null", &["trusted.t", "security.t"][..]),
+        ("/dev/full", &["trusted.t"]),
+        ("/dev/ptmx", &["trusted.t"]),
+        ("/dev", &["user.t", "trusted.t", "security.t"]),
+        ("/sys", &["trusted.t", "security.t"]),
+        ("/sys/devices/system/cpu/online", &["trusted.t"]),
+    ] {
+        let fd = e.on(2, path, [0, 0]) as u64;
+        for name in spaces {
+            let (n, v) = (e.put(6, name), e.put(7, "abc"));
+            assert_eq!(value(&mut e, [193, fd], name), -61, "{path} {name}");
+            assert_eq!(e.call(190, [fd, n, v, 3, 0]), 0, "{path} {name}");
+            let by_path = e.put(0, path);
+            assert_eq!(value(&mut e, [191, by_path], name), 3, "{path} {name}");
+            assert_eq!(value(&mut e, [193, fd], name), 3, "{path} {name}");
+            assert_eq!(e.call(197, [by_path, n, 0, 0, 0]), 0, "{path} {name}");
+            assert_eq!(value(&mut e, [193, fd], name), -61, "{path} {name}");
+        }
+    }
+    // `/sys` gives a `user.*` name as missing, but takes none.
+    let fd = e.on(2, "/sys", [0, 0]) as u64;
+    let (n, v) = (e.put(6, "user.t"), e.put(7, "abc"));
+    assert_eq!(value(&mut e, [193, fd], "user.t"), -61);
+    for flags in [0, 1, 2] {
+        assert_eq!(e.call(190, [fd, n, v, 3, flags]), -95);
+    }
+    assert_eq!(e.call(199, [fd, n, 0, 0, 0]), -95);
+    // A FIFO's open end has those of its node.
+    assert_eq!(e.on(133, "/tmp/m/fifo", [0o010_600, 0]), 0);
+    let fd = e.on(2, "/tmp/m/fifo", [2, 0]) as u64;
+    let (n, v) = (e.put(6, "trusted.t"), e.put(7, "abc"));
+    assert_eq!(e.call(190, [fd, n, v, 3, 0]), 0);
+    let by_path = e.put(0, "/tmp/m/fifo");
+    assert_eq!(value(&mut e, [191, by_path], "trusted.t"), 3);
+}
+
 /// An open setting or directory of a device that lives on is of the network
 /// namespace it was opened in, wherever the caller is by now.
 #[test]

@@ -2,8 +2,9 @@
    takes by a descriptor, by its path and by its link in /proc/self/fd, and what
    the file shows of them afterwards by each of the three. What
    a file of the machine's own had is put back at once, and the times that a
-   caller without rights may only set to now once its rows end. The rows of values that
-   the emulator does not keep yet are left out (docs/guide/limitations.md). */
+   caller without rights may only set to now once its rows end. What a change of
+   a task's files shows, which the emulator does not keep yet, is left out
+   (docs/guide/limitations.md). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -40,18 +41,10 @@ static int do_times(int fd, const char *path, const struct timespec *t, int flag
 enum way { BY_FD, BY_PATH, BY_LINK, WAYS };
 static const char *const ways[] = {"fd", "path", "link"};
 
-/* What is left out of a file's rows: the first three by the place in `names`,
-   and NAMES_BY_FD them by the descriptor alone; what a change shows, the
-   changes by the descriptor, and new times by it. What is left out of the names
-   and of the changes by the descriptor, root alone could do. */
-enum {
-    USER = 1, TRUSTED = 2, SECURITY = 4, NAMES_BY_FD = 8, SHOWS = 16, FD_CHANGES = 32, FD_TIMES = 64,
-    /* The two `user.` names, which only the newest kernels take of a socket, and all others. */
-    NEW_NAMES = 128, ALL_BUT_NEW = 256,
-    /* All by its path, for a caller who is not root. */
-    PATH_BUT_ROOT = 512,
-};
-static int root;
+/* What is left out of a file's rows: what a change shows; the two `user.`
+   names, which only the newest kernels take of a socket, and all others; and
+   all by its path, for a caller who is not root. */
+enum { SHOWS = 1, NEW_NAMES = 2, ALL_BUT_NEW = 4, PATH_BUT_ROOT = 8 };
 
 struct file {
     const char *name;
@@ -95,7 +88,6 @@ static void extended(const struct file *f, enum way way) {
     for (unsigned i = 0; i < COUNT(names); i++) {
         const char *name = names[i];
         if (f->without & (i == 0 || i == 6 ? NEW_NAMES : ALL_BUT_NEW)) continue;
-        if (root && i < 3 && f->without >> i & 1 && (way == BY_FD || !(f->without & NAMES_BY_FD))) continue;
         printf("%s %s %s:", f->name, ways[way], name);
         say("get", get(f, way, name));
         say("drop", drop(f, way, name));
@@ -146,7 +138,6 @@ static void shown(const struct file *f, const char *what) {
 
 static void plain(const struct file *f, enum way way) {
     struct stat was;
-    if (root && way == BY_FD && f->without & FD_CHANGES) return;
     if (stat_of(f, way, &was)) {
         printf("%s %s: stat %d\n", f->name, ways[way], -errno);
         return;
@@ -166,7 +157,6 @@ static void plain(const struct file *f, enum way way) {
     say("back", change_owner(f, way, was.st_uid, was.st_gid));
     say("mode", change_mode(f, way, mode));
     printf("\n");
-    if (way == BY_FD && f->without & FD_TIMES) return;
 
     const struct timespec omit[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}}, given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}},
                           one[2] = {{0, UTIME_OMIT}, {SECONDS + 2, 6}}, bad[2] = {{0, SECONDS}, {0, 0}},
@@ -204,7 +194,7 @@ static void one_without(struct file f, int without) {
     f.without = without;
     snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", f.fd);
     for (int way = 0; way < WAYS; way++) {
-        if (way == BY_PATH && (!*f.path || (!root && without & PATH_BUT_ROOT))) continue;
+        if (way == BY_PATH && (!*f.path || (geteuid() && without & PATH_BUT_ROOT))) continue;
         plain(&f, way);
         extended(&f, way);
     }
@@ -218,8 +208,8 @@ static int files(void) {
     one(at("directory", "dir", O_RDONLY | O_DIRECTORY));
     one(at("file O_PATH", "file", O_PATH));
     one(at("link itself", "link", O_PATH | O_NOFOLLOW));
-    one_without(at("fifo", "fifo", O_RDWR), TRUSTED | SECURITY | NAMES_BY_FD);
-    one_without(at("fifo to read", "fifo", O_RDONLY), TRUSTED | SECURITY | NAMES_BY_FD);
+    one(at("fifo", "fifo", O_RDWR));
+    one(at("fifo to read", "fifo", O_RDONLY));
     one(at("fifo O_PATH", "fifo", O_PATH));
     return 0;
 }
@@ -230,7 +220,7 @@ static int own(void) {
         int slave = (int)syscall(SYS_ioctl, master, 0x5441, O_RDWR | O_NOCTTY | O_CLOEXEC);
         /* Each machine mounts its devpts with a mode of its own. */
         do_fchmod(slave, 0620);
-        one_without(of("terminal", slave), SHOWS | FD_TIMES);
+        one(of("terminal", slave));
     }
     one_without(at("task file", "/proc/self/comm", O_RDWR), SHOWS);
     one_without(at("task fd", "/proc/self/fd", O_RDONLY | O_DIRECTORY), SHOWS | PATH_BUT_ROOT);
@@ -249,17 +239,17 @@ static int own(void) {
 }
 /* Files that the whole machine uses: these rows change them, and put them back. */
 static int machine(void) {
-    one_without(at("null", "/dev/null", O_RDWR), TRUSTED | SECURITY);
-    one_without(at("null O_PATH", "/dev/null", O_PATH), TRUSTED | SECURITY);
-    one_without(at("ptmx", "/dev/ptmx", O_RDWR), TRUSTED | SECURITY);
-    one_without(at("pts", "/dev/pts", O_RDONLY | O_DIRECTORY), SHOWS | FD_CHANGES);
-    one_without(at("dev", "/dev", O_RDONLY | O_DIRECTORY), USER | TRUSTED | SECURITY | FD_CHANGES);
+    one(at("null", "/dev/null", O_RDWR));
+    one(at("null O_PATH", "/dev/null", O_PATH));
+    one(at("ptmx", "/dev/ptmx", O_RDWR));
+    one(at("pts", "/dev/pts", O_RDONLY | O_DIRECTORY));
+    one(at("dev", "/dev", O_RDONLY | O_DIRECTORY));
     one(at("proc", "/proc", O_RDONLY | O_DIRECTORY));
     one(at("proc file", "/proc/uptime", O_RDONLY));
     one(at("sysctl", "/proc/sys/kernel/ostype", O_RDONLY));
-    one_without(at("sys", "/sys", O_RDONLY | O_DIRECTORY), TRUSTED | SECURITY);
-    one_without(at("sys file", "/sys/devices/system/cpu/online", O_RDONLY), TRUSTED | SECURITY);
-    one_without(at("sys file O_PATH", "/sys/devices/system/cpu/online", O_PATH), TRUSTED | SECURITY);
+    one(at("sys", "/sys", O_RDONLY | O_DIRECTORY));
+    one(at("sys file", "/sys/devices/system/cpu/online", O_RDONLY));
+    one(at("sys file O_PATH", "/sys/devices/system/cpu/online", O_PATH));
     return 0;
 }
 /* The names that only the newest kernels take of a socket, alone. */
@@ -283,7 +273,7 @@ static int nameless(void) {
     one(of("epoll", (int)syscall(SYS_epoll_create1, O_CLOEXEC)));
     one(of("timerfd", (int)syscall(SYS_timerfd_create, 1, O_CLOEXEC)));
     one(of("inotify", (int)syscall(SYS_inotify_init1, O_CLOEXEC)));
-    one_without(of("pidfd", (int)syscall(SYS_pidfd_open, getpid(), 0)), TRUSTED);
+    one(of("pidfd", (int)syscall(SYS_pidfd_open, getpid(), 0)));
     unsigned long mask = 1ul << 9;
     char ring[120] = {0};
     one(of("signalfd", (int)syscall(SYS_signalfd4, -1, &mask, sizeof mask, O_CLOEXEC)));
@@ -664,7 +654,6 @@ int main(int argc, char **argv) {
             pid_t child = fork();
             if (!child) {
                 umask(022);
-                root = !who;
                 /* So that the file of its namespace is its own too. */
                 if (unshare(CLONE_NEWUTS)) _exit(8);
                 if (who && (setgid(65534) || setuid(65534))) _exit(9);

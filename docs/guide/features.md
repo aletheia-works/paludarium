@@ -347,7 +347,11 @@ kernel.
   hold no extended attributes (`EOPNOTSUPP` to read one). `fchmod`, `fchown` and
   `futimens` on a file of no type, such as an eventfd, an epoll descriptor or a
   pidfd, are `EOPNOTSUPP`; `futimens` to now by a caller who neither owns nor may
-  write it is `EACCES`. A pipe and a socket take all three.
+  write it is `EACCES`. A pipe and a socket take all three. The nodes of `/dev`,
+  and `/sys` with its files, keep `trusted.*` and `security.*` attributes for the
+  whole machine, and `/dev` itself `user.*` ones too. A pidfd keeps `trusted.*`
+  ones for its process: every pidfd of that process shows them, and one that is
+  still open shows them after the process has been reaped.
 
 - File capabilities (`security.capability`) are checked and converted as
   Linux's capability module does. A value written must be a `vfs_cap_data` of

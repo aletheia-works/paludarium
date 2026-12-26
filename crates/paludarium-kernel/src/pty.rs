@@ -2826,6 +2826,9 @@ impl FileHandle for Master {
     fn stat(&self) -> Result<FileStat, Errno> {
         Ok(self.node.stat())
     }
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.node.with_xattrs(f)
+    }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.node.set_mode(mode)
     }
@@ -2897,6 +2900,9 @@ impl FileHandle for Slave {
             return Ok(node.stat());
         }
         Ok(self.terminal.slave_stat())
+    }
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.node.as_ref().ok_or(Errno::EOPNOTSUPP)?.with_xattrs(f)
     }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         if let Some(node) = &self.node {

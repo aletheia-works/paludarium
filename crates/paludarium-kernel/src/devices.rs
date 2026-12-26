@@ -139,6 +139,8 @@ pub(crate) fn directory_stat() -> FileStat {
 #[derive(Default)]
 pub(crate) struct Changes {
     nodes: Mutex<BTreeMap<(bool, u64), Changed>>,
+    /// Their extended attributes.
+    pub(crate) xattrs: crate::kept_xattrs::KeptBy<(bool, u64)>,
 }
 /// `entry`, whose inode is `inode`, as [`Changes`] keeps it: a node of
 /// devpts's has an inode one of devtmpfs's may have too.
@@ -195,6 +197,19 @@ impl Changes {
         changed.gid = gid.or(changed.gid);
         changed.mtime_ns = mtime_ns.or(changed.mtime_ns);
     }
+    /// Runs `f` on the extended attributes of `entry`; `EOPNOTSUPP` if it
+    /// has none here.
+    pub(crate) fn with_xattrs(
+        &self,
+        entry: Entry,
+        f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
+    ) -> Result<(), Errno> {
+        if !changeable(entry) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        self.xattrs.with(node_key(entry, stat(entry).inode), f);
+        Ok(())
+    }
 }
 /// One of `/dev`'s nodes as an open file of it shows it: its `fstat`, and
 /// the `fchmod`, `fchown` and `futimens` that change it for every path to
@@ -213,6 +228,12 @@ impl Node {
     }
     pub(crate) fn stat(&self) -> FileStat {
         self.changes.stat(self.entry)
+    }
+    pub(crate) fn with_xattrs(
+        &self,
+        f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
+    ) -> Result<(), Errno> {
+        self.changes.with_xattrs(self.entry, f)
     }
     pub(crate) fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.change(Some(mode), None, None, None)
@@ -455,6 +476,9 @@ impl FileHandle for Device {
     }
     fn stat(&self) -> Result<FileStat, Errno> {
         Ok(self.node.stat())
+    }
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.node.with_xattrs(f)
     }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.node.set_mode(mode)

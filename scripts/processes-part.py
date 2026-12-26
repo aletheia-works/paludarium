@@ -7,7 +7,7 @@
 Both parts take the cases from the test binary's own list, by their place in it,
 so each case is in exactly one. It fails if the part's cases did not all run.
 With --coverage the cases run under cargo-llvm-cov, with the packages of
-CORE_PACKAGES, and FILE names them once all have run and passed.
+CORE_PACKAGES, and FILE names them once their run has passed (an ignored case is named, not run).
 """
 
 import json

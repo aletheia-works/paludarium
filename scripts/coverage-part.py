@@ -9,8 +9,8 @@
     coverage-part.py --self-test
 
 A part keeps in its DIR the profiles of its tests, merged into one file for each
-gate (`pack`), and the first part also the test binaries, which a report reads
-(`pack-objects`). Each takes what was written since its last run, and `seal`
+gate it measures (`pack`): the first part for both, the second for the core. The
+first also keeps the test binaries, which a report reads (`pack-objects`). Each takes what was written since its last run, and `seal`
 notes the commit and the digest of each file. `check` fails unless every part,
 every file of it and every case of diff_processes is there, once and of this
 commit; `unpack` then puts a gate's files where `cargo llvm-cov report` looks.
@@ -25,7 +25,7 @@ import tempfile
 from pathlib import Path
 
 TARGET = Path("target/llvm-cov-target")
-# What processes-part.py writes, once all of a part's cases ran and passed.
+# What processes-part.py writes, once a part's run of its cases passed.
 CASES = "cases.json"
 SEAL = "seal.json"
 OBJECTS = ("core-objects.tar.zst", "workspace-objects.tar.zst")

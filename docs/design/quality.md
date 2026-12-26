@@ -366,7 +366,7 @@ every test passing.
   its own files left out; the Rust crates the WebAssembly build uses; the
   crates behind the terminal; and the CPU and decoder under the encodings
   tests.
-- The core and workspace gates share one instrumented build and one run of
+- The core and workspace gates share their instrumented builds and one run of
   each test. The core packages' and the harness's tests run first and the
   core gate reports on their profiles; the other packages' tests then add
   theirs and the workspace gate reports on all of them. Cargo builds the
@@ -375,7 +375,7 @@ every test passing.
   and run their own tests, as a report counts every test binary in the
   target directory; before the terminal gate the job removes the test
   binaries of the packages outside the core gate, so it starts from what the
-  core run left, as it did when that run came last. The copy of these jobs in
+  same job's core run left. The copy of these jobs in
   `quality.yml` (nightly and before a release) runs the gates the same way,
   and `mise run coverage` runs the core and workspace gates so. On one
   commit, the separate runs and the shared run counted the same lines in
@@ -387,16 +387,20 @@ every test passing.
   The first part runs the core
   packages' and the harness's tests with three quarters of `diff_processes`'
   cases, and the other packages' tests. The second runs the rest of those
-  cases, and then the three gates that count only their own tests. Each part
-  hands over its profiles merged into one file for each gate, and the first
-  also its test binaries. The third job puts them together as one run would
+  cases, and then the three gates that count only their own tests. The first
+  part hands over its profiles, merged into one file for the core gate and one
+  for the workspace gate, and its test binaries; the second only a file for the
+  core gate. The third job puts them together as one run would
   have left them, reports, and compares with the floor. The parts take 26 to 33
   minutes and the third job one. As both parts build the program, they cost 5
   to 16 more minutes of runner time together. A part
-  that fails leaves the third job skipped, and `ci-ok` fails for the part.
+  that fails leaves the third job skipped, and `ci-ok` fails for the part: while
+  one of the second part's own gates fails, the core and workspace rates are not
+  shown.
   `scripts/coverage-part.py` refuses the parts unless every file of both is
   there as it was sealed, both are of this commit, and every case of
-  `diff_processes` ran in exactly one of them. On one commit, the two parts
+  `diff_processes` was given to exactly one of them, which passed (an ignored
+  case is given to one too, and does not run). On one commit, the two parts
   and a single job counted the same lines in every gate, and the lines hit
   differed by five at most. llvm-cov warns of functions with mismatched data,
   which it leaves out: as many with a single job, with the first part alone
@@ -411,7 +415,8 @@ every test passing.
   background command with them ignored, and native guests would inherit
   that. On one commit, the parallel run counted the same lines in every
   gate as one run did, and the hit lines differed by two or fewer, as they
-  do between any two runs; the job took 24.0 minutes against 31.1.
+  do between any two runs. These times are those of the single job of then,
+  which took 24.0 minutes against 31.1.
   `mise run coverage` runs the core tests as one run.
 - Each gate's printed table counts the same packages and files as the
   gate. A `cargo llvm-cov report` without `-p` counts every workspace
@@ -435,7 +440,7 @@ every test passing.
   the emulator for a case whose differential test finds it equal to
   Linux's. The differential tests still compare the whole guests with
   Linux on every run.
-- The coverage job's summary prints, for each gate that writes an lcov
+- The summary of the second part prints, for each gate that writes an lcov
   (WebAssembly, terminal and encodings), the lcov's hit and measured lines,
   their rate, and how many hit lines it has above the 80% floor (rounded up
   to a whole line), so a pull request sees a margin shrink before its gate

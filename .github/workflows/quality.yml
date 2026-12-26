@@ -394,6 +394,7 @@ jobs:
           # The first part builds all that the second does.
           save-if: ${{ matrix.part == 1 }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.part == 1
         with:
           node-version: 'latest'
       - uses: ./.github/actions/guest-toolchain

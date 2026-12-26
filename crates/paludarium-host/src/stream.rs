@@ -82,30 +82,39 @@ pub(crate) fn stat(stream: StreamId) -> Option<FileStat> {
     }
 }
 
-/// Whether the host's descriptor is Linux's `/dev/null` and can be sought in:
-/// the character device 1:3, whatever name it was opened by, but not with
-/// `O_PATH`. No other host numbers it so.
+/// Whether the host's descriptor is its `/dev/null` and can be sought in:
+/// the character device of its number, whatever name it was opened by, but not
+/// with Linux's `O_PATH`. macOS moves the position of its own, where Linux's
+/// stays at 0.
 pub(crate) fn is_null(stream: StreamId) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         borrowed(stream, null).unwrap_or(false)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = stream;
         false
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn null(file: std::os::fd::BorrowedFd<'_>) -> rustix::io::Result<bool> {
-    let path_only = rustix::fs::fcntl_getfl(file)?.contains(rustix::fs::OFlags::PATH);
-    Ok(!path_only && null_device(&rustix::fs::fstat(file)?))
+    #[cfg(target_os = "linux")]
+    if rustix::fs::fcntl_getfl(file)?.contains(rustix::fs::OFlags::PATH) {
+        return Ok(false);
+    }
+    Ok(null_device(&rustix::fs::fstat(file)?))
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn null_device(stat: &rustix::fs::Stat) -> bool {
     use rustix::fs::{FileType, major, minor};
+    const NUMBER: (u32, u32) = if cfg!(target_os = "macos") {
+        (3, 2)
+    } else {
+        (1, 3)
+    };
     FileType::from_raw_mode(stat.st_mode).is_char_device()
-        && (major(stat.st_rdev), minor(stat.st_rdev)) == (1, 3)
+        && (major(stat.st_rdev), minor(stat.st_rdev)) == NUMBER
 }
 
 /// `lseek` of the host's descriptor; Linux's `whence` values, which a Unix
@@ -172,18 +181,17 @@ pub(crate) fn write_at(channel: u32, offset: u64, buf: &[u8]) -> Result<usize, E
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
-    use std::os::fd::AsFd as _;
     /// Only the device itself is `/dev/null`, by any name.
     #[test]
     fn the_null_device_is_told_by_its_number() {
         let null = |path: &str| super::null_device(&rustix::fs::stat(path).unwrap());
         assert!(null("/dev/null"));
         assert!(!null("/dev/zero"));
-        assert!(!null("/dev/full"));
+        assert!(!null("/dev/tty"));
         assert!(!null("/dev"));
-        assert!(!null("/proc/self/exe"));
+        assert!(!null("/bin/sh"));
         let link = std::env::temp_dir().join(format!("null-by-a-link-{}", std::process::id()));
         std::os::unix::fs::symlink("/dev/null", &link).unwrap();
         let by_link = null(link.to_str().unwrap());
@@ -191,9 +199,11 @@ mod tests {
         assert!(by_link);
     }
     /// One opened with `O_PATH` cannot be sought in, so it is not told as one.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_path_only_null_device_is_left_to_the_host() {
         use rustix::fs::{CWD, Mode, OFlags};
+        use std::os::fd::AsFd as _;
         for (flags, null) in [
             (OFlags::RDONLY, true),
             (OFlags::WRONLY, true),

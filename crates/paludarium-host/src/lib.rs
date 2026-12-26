@@ -531,9 +531,9 @@ pub trait Host: Send + Sync {
     fn stream_stat(&self, _stream: StreamId) -> Option<FileStat> {
         None
     }
-    /// Whether the host's descriptor of a standard stream is Linux's
+    /// Whether the host's descriptor of a standard stream is its
     /// `/dev/null` now, by the device's type and number; `false` where the
-    /// host cannot tell. Such a device's position is always 0.
+    /// host cannot tell. Such a device's position is always 0 to the guest.
     fn stream_is_null(&self, _stream: StreamId) -> bool {
         false
     }

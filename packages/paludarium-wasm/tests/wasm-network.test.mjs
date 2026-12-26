@@ -173,34 +173,46 @@ function failingPeer(t, size) {
     socket.once("data", fill);
   });
 }
+/** Accepts a WebSocket as a relay does: `message` gets each message's opcode and bytes. */
+function upgraded(request, socket, message) {
+  const accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+  const chosen = request.headers["sec-websocket-protocol"] ? `Sec-WebSocket-Protocol: ${PROTOCOL}\r\n` : "";
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${chosen}\r\n`);
+  const send = (opcode, payload) => socket.write(Buffer.concat([Buffer.from(payload.length < 126 ? [0x80 | opcode, payload.length] : [0x80 | opcode, 126, payload.length >> 8, payload.length & 255]), payload]));
+  let bytes = Buffer.alloc(0);
+  socket.on("error", () => {});
+  socket.on("data", chunk => {
+    for (bytes = Buffer.concat([bytes, chunk]); bytes.length >= 6;) {
+      // A length of 126 is 16 bits more, one of 127 is 64.
+      const short = bytes[1] & 127, wide = short === 127 ? 8 : short === 126 ? 2 : 0, start = 6 + wide;
+      if (bytes.length < start) return;
+      const length = wide ? bytes.readUIntBE(start - 4 - Math.min(wide, 6), Math.min(wide, 6)) : short;
+      if (bytes.length < start + length) return;
+      const payload = Buffer.from(bytes.subarray(start, start + length)).map((byte, i) => byte ^ bytes[start - 4 + i % 4]), opcode = bytes[0] & 15;
+      bytes = bytes.subarray(start + length);
+      message(opcode, payload);
+    }
+  });
+  return { send, tell: value => send(1, Buffer.from(JSON.stringify(value))) };
+}
 /** A relay whose first connection of each two, once the guest sends, brings `size` bytes and then a failure, and the other one byte later. */
 async function failingRelay(t, size) {
   const listener = createHttpServer();
   let first = true;
   listener.on("upgrade", (request, socket) => {
-    const fails = first, accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    const fails = first;
     first = !first;
-    const chosen = request.headers["sec-websocket-protocol"] ? `Sec-WebSocket-Protocol: ${PROTOCOL}\r\n` : "";
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${chosen}\r\n`);
-    const send = (opcode, payload) => socket.write(Buffer.concat([Buffer.from(payload.length < 126 ? [0x80 | opcode, payload.length] : [0x80 | opcode, 126, payload.length >> 8, payload.length & 255]), payload]));
-    const tell = message => send(1, Buffer.from(JSON.stringify(message)));
-    let room = WINDOW, left = size, bytes = Buffer.alloc(0);
+    let room = WINDOW, left = size;
     const fill = () => {
       while (left && room) { const n = Math.min(room, left, 1000); room -= n; left -= n; send(2, Buffer.alloc(n)); }
       if (left === 0) { left = undefined; tell({ op: "failed", errno: 104 }); }
     };
-    socket.on("error", () => {});
-    socket.on("data", chunk => {
-      for (bytes = Buffer.concat([bytes, chunk]); bytes.length >= 6 && bytes.length >= 6 + (bytes[1] & 127);) {
-        const length = bytes[1] & 127, payload = Buffer.from(bytes.subarray(6, 6 + length)).map((byte, i) => byte ^ bytes[2 + i % 4]);
-        const opcode = bytes[0] & 15;
-        bytes = bytes.subarray(6 + length);
-        if (opcode === 8) { socket.end(); return; }
-        if (opcode === 2) { fill(); continue; }
-        const message = JSON.parse(payload.toString());
-        if (message.op === "open") { tell({ op: "connected", local: "127.0.0.1:1" }); if (!fails) setTimeout(send, 400, 2, Buffer.alloc(1)); }
-        if (message.op === "credit") { room += message.bytes; if (fails) fill(); }
-      }
+    const { send, tell } = upgraded(request, socket, (opcode, payload) => {
+      if (opcode === 8) { socket.end(); return; }
+      if (opcode === 2) { fill(); return; }
+      const message = JSON.parse(payload.toString());
+      if (message.op === "open") { tell({ op: "connected", local: "127.0.0.1:1" }); if (!fails) setTimeout(send, 400, 2, Buffer.alloc(1)); }
+      if (message.op === "credit") { room += message.bytes; if (fails) fill(); }
     });
   });
   await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
@@ -216,12 +228,39 @@ test("a guest reads all that came before a reset, however late or slowly", { tim
     const port = relayed ? 1 : await failingPeer(t, size);
     const network = { allow: [`127.0.0.1:${port}`], ...(relayed && { relay: { url: await failingRelay(t, size) } }) };
     // The error of the read behind them comes only then.
-    for (const [then, code] of [[["x", 0, 7], 7], [["e", 0], 104]]) {
-      const { status } = await run(runtime, steps(port, [["o", 0], ["o", 1], ["s", 0, 1], ...wait, [read, 0, size], then]), network, memory && { memory });
-      assert.deepEqual(status, { kind: "exited", code }, `${way}, ${name}, ${memory}`);
+    const tries = [[[read, 0, size], ["x", 0, 7], 7], [[read, 0, size], ["e", 0], 104], [["p", 0, size], ["x", 0, 7], 7]];
+    for (const [reads, then, code] of read === "l" ? tries.slice(0, 2) : tries) {
+      const { status } = await run(runtime, steps(port, [["o", 0], ["o", 1], ["s", 0, 1], ...wait, reads, then]), network, memory && { memory });
+      assert.deepEqual(status, { kind: "exited", code }, `${way}, ${name}, ${reads[0]}, ${memory}`);
     }
   }));
   await Promise.all(results);
+});
+
+test("a connection closed while its peer takes nothing ends", { timeout: 90_000 }, async (t) => {
+  // A relay whose first connection has a peer that ended and takes nothing: it credits nothing. The other gets a byte
+  // once the first is closed.
+  const listener = createHttpServer(), closed = Promise.withResolvers();
+  let first = true;
+  listener.on("upgrade", (request, socket) => {
+    const stuck = first;
+    first = false;
+    const { tell, send } = upgraded(request, socket, (opcode, payload) => {
+      if (opcode === 8) { if (stuck) closed.resolve(true); socket.end(); }
+      if (opcode !== 1 || JSON.parse(payload.toString()).op !== "open") return;
+      tell({ op: "connected", local: "127.0.0.1:1" });
+      if (stuck) { send(2, Buffer.alloc(1)); tell({ op: "end" }); } else void closed.promise.then(() => send(2, Buffer.alloc(1)));
+    });
+  });
+  await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
+  t.after(() => { listener.closeAllConnections(); listener.close(); });
+  setTimeout(() => closed.resolve(false), 60_000).unref();
+  const runtime = await launcher(t), network = { allow: ["127.0.0.1:1"], relay: { url: `ws://127.0.0.1:${listener.address().port}/` } };
+  // More than its window: the rest waits in the guest's socket, and counts no more once the connection ended.
+  const sends = Array(6).fill(["s", 0, 64 * KIB]);
+  const { status } = await run(runtime, steps(1, [["o", 0], ["o", 1], ["r", 0, 1], ...sends, ["c", 0], ["r", 1, 1], ["m", 0, 4 * MIB - 128 * KIB], ["x"]]), network, { memory: 4 * MIB });
+  assert.equal(await closed.promise, true);
+  assert.deepEqual(status, { kind: "exited", code: 0 });
 });
 
 test("a long reply comes whole under any limits.memory the guest runs in", { timeout: 120_000 }, async (t) => {

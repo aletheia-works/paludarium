@@ -630,20 +630,24 @@ pub extern "C" fn net_connected(id: u32, local: u32) -> i32 {
     stream.connected(local);
     0
 }
-/// The connection failed with Linux errno `errno`; with `rest` not 0 the
-/// coordinator still has bytes that came before, which it hands over until
-/// it releases the handle.
+/// `ms` in nanoseconds; 0 for no time.
+fn time_ns(ms: f64) -> u64 {
+    if ms.is_finite() && ms > 0.0 {
+        (ms * 1_000_000.0) as u64
+    } else {
+        0
+    }
+}
+/// The connection failed with Linux errno `errno`, after the received bytes
+/// in the buffer `rest` (0 for none), with the times of [`net_receive_at`].
 #[unsafe(no_mangle)]
-pub extern "C" fn net_failed(id: u32, errno: u32, rest: u32) -> i32 {
+pub extern "C" fn net_failed(id: u32, errno: u32, rest: u32, first_ms: f64, ago_ms: f64) -> i32 {
     let Some(stream) = paludarium_host::wasm_net::stream(id) else {
         return -1;
     };
     let error = paludarium_types::Errno(i32::try_from(errno).unwrap_or(5));
-    if rest == 0 {
-        stream.fail(error);
-    } else {
-        stream.fail_behind(error);
-    }
+    let rest = bytes(rest).unwrap_or_default();
+    stream.fail_behind(error, &rest, time_ns(ago_ms), time_ns(first_ms));
     0
 }
 /// Adds received bytes, the first of which came `first_ms` on the
@@ -654,14 +658,8 @@ pub extern "C" fn net_receive_at(id: u32, buffer: u32, first_ms: f64, ago_ms: f6
     let (Some(stream), Some(data)) = (paludarium_host::wasm_net::stream(id), bytes(buffer)) else {
         return -1;
     };
-    let ns = |ms: f64| {
-        if ms.is_finite() && ms > 0.0 {
-            (ms * 1_000_000.0) as u64
-        } else {
-            0
-        }
-    };
-    i32::try_from(stream.receive_arrived(&data, ns(ago_ms), ns(first_ms))).unwrap_or(i32::MAX)
+    i32::try_from(stream.receive_arrived(&data, time_ns(ago_ms), time_ns(first_ms)))
+        .unwrap_or(i32::MAX)
 }
 /// The peer ended its side.
 #[unsafe(no_mangle)]

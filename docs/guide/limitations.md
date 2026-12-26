@@ -3512,7 +3512,11 @@ still follow 7.0 and are moving to master
   sockets for each connection to the host: up to about 192 KiB that came and
   find no room, at the limit or in a full receive buffer, and 128 KiB that the
   host's socket has not taken yet, or through a [relay](./relay) about 384 KiB
-  and 320 KiB. Nor are the messages of a netlink dump still to come, those
+  and 320 KiB. As the peer resets the connection, what came and waits there
+  goes into the guest's socket at once, still not counted, so that a poll shows
+  the reset with all there is to read. A connection the guest closed sends what
+  still waits, but through a relay whose peer takes nothing for 30 seconds the
+  rest is dropped, where Linux goes on for longer. Nor are the messages of a netlink dump still to come, those
   `mq_notify` queues on a netlink socket, and what a UDP socket gathers with
   `UDP_CORK` or `MSG_MORE`; this is being implemented.
 - **Netlink dumps beside other data**: as in Linux master, the next part of

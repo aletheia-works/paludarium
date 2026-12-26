@@ -182,8 +182,9 @@ paludarium の正しさは、「本物の x86-64 Linux と同じ結果になる�
   エミュレータの上でだけ、`localhost` を相手に確かめます。UDP は musl のリゾルバを
   通して、TCP は自前の問い合わせで確かめます。
 
-- WebAssembly のパッケージのネットワークは、Node.js（`wasm-network.test.mjs`）と
-  [中継](../guide/relay) を通したもの（`wasm-relay.test.mjs`）で確かめます。どちらも、
+- WebAssembly のパッケージのネットワークは、Node.js で直接、`limits.memory`、リセット、
+  クローズについては [中継](../guide/relay) も通して（`wasm-network.test.mjs`）、中継は
+  それだけでも（`wasm-relay.test.mjs`）確かめます。どちらも、
   単独で動くゲストが、テストが 127.0.0.1 で動かすサーバーに届き、`localhost` を
   引きます。中継のテストは、中継の許可リストとチケット、両方向の流れの制御
   （すべて書いてからでないと読まない相手も含む）、カーネルの規則と同じであることを

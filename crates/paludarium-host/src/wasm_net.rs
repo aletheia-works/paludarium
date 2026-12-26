@@ -61,14 +61,10 @@ pub fn lookup(id: u32) -> Option<Arc<Lookup>> {
 }
 /// Forgets handle `id`: the coordinator is done with its socket or lookup.
 pub fn release(id: u32) {
-    let entry = ENTRIES
+    ENTRIES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&id);
-    // Nothing more comes: a read that waits for that hears of the failure.
-    if let Some(Entry::Stream(stream)) = entry {
-        stream.receiver_ends(Ok(false));
-    }
 }
 
 struct Coordinated(u32);

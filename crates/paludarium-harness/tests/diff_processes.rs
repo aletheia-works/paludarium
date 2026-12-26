@@ -2168,6 +2168,8 @@ mod linux {
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_notsent_lowat => ("tcp-notsent-lowat", "tcp-notsent-lowat", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_reset_unread => ("tcp-reset-unread", "tcp-reset-unread", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_send_pages => ("tcp-send-pages", "tcp-send-pages", root),
         // Writes net.ipv4.tcp_shrink_window in a network namespace of its own,
         // with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).

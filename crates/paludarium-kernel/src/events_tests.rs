@@ -6264,6 +6264,70 @@ fn a_unix_listener_shut_down_refuses_who_connects() {
         assert_eq!((accepted as i64) < 0, refuses, "{how}");
     }
 }
+/// No TCP socket connects to a group or to the broadcast address, whatever it
+/// was before (measured on Linux 7.4): the host is not asked, though the policy
+/// allows it or the port is DNS's.
+#[test]
+fn tcp_reaches_no_group_and_no_broadcast() {
+    let mut f = network_fixture(&["239.1.2.3:9", "255.255.255.255:9", "[ff0e::1]:9"]);
+    let (server, port) = loopback_listener(&mut f, 9);
+    let to = DATA + 0x100;
+    let none = DATA + 0x180;
+    f.mem.write(GuestAddr(none), &[0; 28]).unwrap();
+    let mapped = |ip: [u8; 4]| std::net::Ipv4Addr::from(ip).to_ipv6_mapped().octets();
+    let group = |first: u8| {
+        let mut ip = [0; 16];
+        (ip[0], ip[1], ip[15]) = (0xff, first, 1);
+        ip
+    };
+    let v4: [[u8; 4]; 3] = [[239, 1, 2, 3], [224, 0, 0, 1], [255; 4]];
+    let v6 = [group(0xe), group(2), group(1), mapped(v4[0]), mapped(v4[2])];
+    let all = v4
+        .iter()
+        .map(|ip| &ip[..])
+        .chain(v6.iter().map(|ip| &ip[..]));
+    for (ip, port_to) in all.flat_map(|ip| [(ip, 9u16), (ip, 53)]) {
+        for history in ["fresh", "listened", "connected"] {
+            let (family, len) = if ip.len() == 4 { (2, 16) } else { (10, 28) };
+            let own = f.ret(41, [family, 1 | 0x800, 0, 0, 0, 0]);
+            if history == "listened" {
+                assert_eq!(f.ret(50, [own, 1, 0, 0, 0, 0]), 0);
+            } else if history == "connected" {
+                if family == 2 {
+                    inet_address(&f, to, [127, 0, 0, 1], port);
+                } else {
+                    let mut raw = [0; 28];
+                    raw[0] = 10;
+                    raw[2..4].copy_from_slice(&port.to_be_bytes());
+                    raw[8..24].copy_from_slice(&mapped([127, 0, 0, 1]));
+                    f.mem.write(GuestAddr(to), &raw).unwrap();
+                }
+                // It does not wait, but the server has it at once.
+                assert_eq!(
+                    f.ret(42, [own, to, len, 0, 0, 0]),
+                    Errno(115).to_syscall_return()
+                );
+                let accepted = f.ret(43, [server, 0, 0, 0, 0, 0]);
+                assert_eq!(f.ret(3, [accepted, 0, 0, 0, 0, 0]), 0);
+            }
+            if history != "fresh" {
+                assert_eq!(f.ret(42, [own, none, len, 0, 0, 0]), 0);
+            }
+            let mut raw = [0; 28];
+            raw[0] = family as u8;
+            raw[2..4].copy_from_slice(&port_to.to_be_bytes());
+            let at = if family == 2 { 4 } else { 8 };
+            raw[at..at + ip.len()].copy_from_slice(ip);
+            f.mem.write(GuestAddr(to), &raw).unwrap();
+            assert_eq!(
+                f.ret(42, [own, to, len, 0, 0, 0]),
+                Errno(101).to_syscall_return(),
+                "{ip:?} port {port_to}, {history}"
+            );
+            assert_eq!(f.ret(3, [own, 0, 0, 0, 0, 0]), 0);
+        }
+    }
+}
 /// Once a TCP socket has listened it connects no more, and once it has begun
 /// to connect, or was accepted, it listens no more; both also after it was
 /// closed (measured on Linux 7.4).

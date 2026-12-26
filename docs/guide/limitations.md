@@ -2672,7 +2672,11 @@ still follow 7.0 and are moving to master
   refuses the second (`EADDRNOTAVAIL`): this is being implemented. So is
   sharing a port of the ephemeral range between connections to different
   peers, as Linux does once none is free: here each takes one of its own, and
-  with all 28,232 taken `connect` is `EADDRNOTAVAIL`. A
+  with all 28,232 taken `connect` is `EADDRNOTAVAIL`. A socket that listened
+  on 127.0.0.1 and was dissolved (`AF_UNSPEC`) gets two other errors from
+  `connect` than on Linux 7.4 (being implemented too): behind a `prohibit`
+  route an IPv4 group or 255.255.255.255 is `EACCES`, not `ENETUNREACH`, and
+  a subnet's broadcast address `ENETUNREACH`, not `EINVAL`. A
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and

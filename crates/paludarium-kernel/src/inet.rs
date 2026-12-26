@@ -5493,13 +5493,12 @@ impl InetSocket {
                 Connection::Connecting => EALREADY,
                 Connection::Unconnected => {
                     let plain_to = SocketAddr::new(plain(address.ip()), address.port());
-                    // `tcp_v6_connect` takes a group's `ENETUNREACH` first,
-                    // which its route gives here.
-                    let device = if address.ip().is_multicast() {
-                        options.device
-                    } else {
-                        connect_device(address, options.device, 0)?
-                    };
+                    // An IPv6 group's address is not reached, whatever its
+                    // route.
+                    if plain_to.is_ipv6() && plain_to.ip().is_multicast() {
+                        return Err(ENETUNREACH);
+                    }
+                    let device = connect_device(address, options.device, 0)?;
                     if device != options.device {
                         // The options' lock comes before the state's.
                         drop(s);
@@ -5533,6 +5532,13 @@ impl InetSocket {
                         self.network
                             .route(plain_to, s.source(), (device, true), keys, self.now()),
                     )?;
+                    // Nor is an IPv4 one's, or the broadcast address, where
+                    // a route takes it. The host is not asked.
+                    if let (Dest::Away, IpAddr::V4(ip)) = (&dest, plain_to.ip())
+                        && (ip.is_multicast() || ip.is_broadcast())
+                    {
+                        return Err(ENETUNREACH);
+                    }
                     if s.role == Role::Listener {
                         // What no route takes is told of first.
                         let unreachable = match dest {

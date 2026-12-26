@@ -4059,8 +4059,7 @@ kernel.
 - A `noexec` mount runs nothing, as Linux's `path_noexec`: `execve` of a
   program there, a script's interpreter there and an ELF interpreter
   there are `EACCES` before their permission, as is `access` with `X_OK`
-  of a regular file, by the mount of the file a link of `/proc` leads to (as
-  `W_OK` is `EROFS` by it); `mmap` of a file there with `PROT_EXEC` is `EPERM`,
+  of a regular file; `mmap` of a file there with `PROT_EXEC` is `EPERM`,
   `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to it, and `mprotect` gives its
   mapping none (`EACCES`, the VMA without `VM_MAYEXEC`). The files the
   kernel generates are on `noexec` mounts, as `/proc` and `/dev` are on
@@ -6011,9 +6010,7 @@ kernel.
   (`EACCES`). `chown` gives another owner only with `CAP_CHOWN`, and the
   owner may give a group it is a member of. `truncate` needs writing and
   `chdir` searching. `access` checks with the real IDs (root's with its
-  permitted capabilities, another's with none; under `SECBIT_NO_SETUID_FIXUP`
-  either's with its effective ones), and with `AT_EACCESS` the filesystem
-  ones. For a
+  permitted capabilities), and with `AT_EACCESS` the filesystem ones. For a
   file of `/proc/sys` it answers as an open would, by the effective user ID
   whatever the others are, and only where a capability gives the right to
   write (`kernel/*_next_id`, `kernel/pid_max`, `net` and `user`) does it go by

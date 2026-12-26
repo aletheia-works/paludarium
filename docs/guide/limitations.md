@@ -556,10 +556,10 @@ still follow 7.0 and are moving to master
   Linux asks the one it was run from. So once a mount covers that path, or the
   program's mount is detached, `statfs` may describe another file system, and
   `access` with `X_OK` and an exec may be refused for the `noexec` of a bind
-  mount of the same file, and `access` with `W_OK` as such a mount is
-  read-only. The mount ID `statx` gives a program run through a bind mount is
-  that of the first mount of its file system, and `statx` gives neither the
-  file's inode flags nor whether it is a mount's root. Landlock checks an
+  mount of the same file. The mount ID `statx` gives a program run through a
+  bind mount is that of the first mount of its file system. `access` with
+  `W_OK` never finds the mount read-only (`EROFS`), and `statx` gives neither
+  the file's inode flags nor whether it is a mount's root. Landlock checks an
   open by the link, as by one in `/proc/<pid>/fd`, at the link in `/proc`, not
   at the file. On a host other than Linux, an open by the link of a program in
   a host folder that no name shows any more is `ENXIO`. These are being
@@ -2415,12 +2415,11 @@ still follow 7.0 and are moving to master
   file keeps such a mount in use, so `umount2` of it is `EBUSY`, with two
   exceptions, where it succeeds: a file opened on a mount from start-up before
   `pivot_root` made that one that can go, and an open end of a FIFO. This is
-  being implemented. A change of the extended attributes, `truncate` or an
-  exec by a link in `/proc/self/fd` to a file that still has a name there finds
-  the mount by the path the file was opened at, or by where it now is, so a
-  remount or a mount on that path since the open counts, where Linux's keep the
-  file's own mount. `access` finds so only whether the file system, not the
-  mount, is read-only.
+  being implemented. A change of the extended attributes, `truncate`, `access`
+  or an exec by a link in `/proc/self/fd` to a file that still has a name there
+  finds the mount by the path the file was opened at, or by where it now is, so
+  a remount or a mount on that path since the open counts, where Linux's keep
+  the file's own mount.
   So does an open by such a link of a file in a host folder where the host is
   not Linux, as such a host opens a file again only by its path. An open by the
   link of an `O_PATH` descriptor of a FIFO that was removed, or that no path

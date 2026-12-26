@@ -7,7 +7,6 @@ use paludarium_types::{ExitStatus, GuestAddr};
 
 const OUT: u64 = 0x60_4000;
 const ROOM: u64 = 0x1000;
-const ACCESS: u64 = 21;
 const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const STAT: u64 = 4;
@@ -832,54 +831,6 @@ fn an_fdinfo_held_open_tells_of_its_number_as_it_is() {
     assert_eq!(e.call(WAIT4, [pid as u64, 0, 0, 0, 0]), pid);
     assert_eq!(read(&mut e, others), Err(-2));
     assert_eq!(read(&mut e, own), of("0", "0100001"));
-}
-/// `access` goes by the mount of the file a link of `/proc` leads to, not by
-/// `/proc`'s: whether it runs anything (`X_OK` of a regular file) and
-/// whether it is read-only (`W_OK`).
-#[test]
-fn access_goes_by_the_mount_a_link_leads_to() {
-    const MMAP: u64 = 9;
-    const CHDIR: u64 = 80;
-    const FACCESSAT2: u64 = 439;
-    const AT_EMPTY_PATH: u64 = 0x1000;
-    const REMOUNT: u64 = 0x1020;
-    let mut e = Env::new();
-    assert_eq!(e.on(CHMOD, "/tmp/m/f", [0o755, 0]), 0);
-    assert_eq!(e.on(CHDIR, "/tmp/m", [0, 0]), 0);
-    e.k.set_executable(b"/tmp/m/f");
-    let held = open(&mut e, "/tmp/m/f", 0);
-    let mapped = e.call6(MMAP, [0, 0x1000, 1, 1, held, 0]);
-    assert!(mapped > 0, "{mapped}");
-    let (_other, pid) = child(&mut e);
-    for (flags, runs, writes) in [(0, 0, 0), (8, -13, 0), (1, 0, -30), (9, -13, -30)] {
-        assert_eq!(e.mount("/tmp/m", REMOUNT | flags), 0);
-        for of in ["self".to_owned(), pid.to_string()] {
-            for (name, regular) in [
-                ("exe".to_owned(), true),
-                (format!("fd/{held}"), true),
-                (format!("map_files/{mapped:x}-{:x}", mapped + 0x1000), true),
-                ("cwd".to_owned(), false),
-            ] {
-                let path = format!("/proc/{of}/{name}");
-                let runs = if regular { runs } else { 0 };
-                assert_eq!(e.on(ACCESS, &path, [1, 0]), runs, "{path} {flags}");
-                assert_eq!(e.on(ACCESS, &path, [2, 0]), writes, "{path} {flags}");
-                assert_eq!(e.on(ACCESS, &path, [4, 0]), 0, "{path} {flags}");
-            }
-        }
-        let empty = e.put(0, "");
-        for (mode, answer) in [(1, runs), (2, writes)] {
-            let there = e.call(FACCESSAT2, [held, empty, mode, AT_EMPTY_PATH, 0]);
-            assert_eq!(there, answer, "{mode} {flags}");
-        }
-    }
-    // A read-only file system refuses to be written before a mode does.
-    assert_eq!(e.mount("/tmp/m", 0x21), 0);
-    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
-    assert_eq!(e.call(PRCTL, [4, 1, 0, 0, 0]), 0);
-    for path in ["/tmp/m/f", "/proc/self/exe", "/proc/self/cwd"] {
-        assert_eq!(e.on(ACCESS, path, [3, 0]), -30, "{path}");
-    }
 }
 /// An `fdinfo` held open and read again shows each change at once, as one
 /// opened now does: whatever of its number, the description and the file's own

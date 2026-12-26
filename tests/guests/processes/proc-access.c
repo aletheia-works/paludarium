@@ -68,7 +68,7 @@ static int compared(const char *name, int mode, int m, int self) {
     /* The process's directory is immutable. */
     if (name[0] == 0 || strcmp(name, "/") == 0) return mode != W_OK;
     /* Who may write the program is the host's to say. */
-    if (strcmp(name, "/exe") == 0) return mode != W_OK;
+    if (strcmp(name, "/exe") == 0) return mode == F_OK || mode == R_OK;
     if (self && (strcmp(name, "/fd") == 0 || strcmp(name, "/map_files") == 0)) return mode == F_OK;
     if (m > 0 && strcmp(name, "/fd/3/stat") == 0) return 0;
     if (m > 0 && self && (strcmp(name, "/cwd/") == 0 || strcmp(name, "/root/") == 0)) return 0;

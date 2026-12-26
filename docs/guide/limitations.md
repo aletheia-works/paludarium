@@ -3342,6 +3342,12 @@ still follow 7.0 and are moving to master
   shows only a regular file's or a directory's type, with size, owner and
   time 0, and no position (`lseek`, `pread64` and `pwrite64` are `ESPIPE`,
   and an offset for it in `splice` is `EINVAL`).
+- **A standard stream given with `O_PATH`**: being implemented. A guest whose
+  parent opened one so, such as standard input on `/dev/null`, is not told:
+  reads of it give 0 bytes, a wrong `lseek` its own error (`EINVAL`, `ENXIO`),
+  `pread64` and `pwrite64` `ESPIPE`, and `ftruncate` and `copy_file_range`
+  `EINVAL`, where Linux gives `EBADF` to them all. A valid `lseek` and a
+  `write` are `EBADF`, as on Linux.
 - **When a connection's bytes came, on macOS and Windows**: neither host
   tells the emulator when a TCP connection's bytes came to its network
   stack, so their time is when the thread that reads the connection got

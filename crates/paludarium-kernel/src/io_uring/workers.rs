@@ -38,48 +38,91 @@ pub(crate) struct TaskContext {
     /// `IORING_REGISTER_IOWQ_MAX_WORKERS` sets the limits of each of their
     /// threads.
     rings: Vec<u64>,
-    /// Those of them that are still open ([`Ring::open`]), or were as it
-    /// first used another.
-    open: Vec<Weak<Open>>,
+    /// What those of them have that were still open ([`Ring::open`]) as it
+    /// last used a new one.
+    open: Vec<Arc<Users>>,
     /// The perf events its io-wq's first worker has ([`worker_events`]), if
     /// it was made. The rings in `open` hold them, so that they go with the
     /// last one, however long the thread lives on.
     worker: Weak<Vec<(u64, u64)>>,
 }
 impl TaskContext {
-    /// The thread uses `ring` for the first time.
-    fn uses(&mut self, ring: &Arc<Open>) {
-        self.open.retain(|ring| ring.strong_count() != 0);
-        if let Some(events) = self.worker.upgrade() {
-            ring.held().push(events);
+    /// The thread uses `ring` for the first time. Its worker goes on if
+    /// another ring it has used is open.
+    fn uses(&mut self, ring: &Open) {
+        self.open.retain(|ring| ring.lock().open != 0);
+        match self.worker.upgrade().filter(|_| !self.open.is_empty()) {
+            Some(events) => ring.0.hold(&events),
+            None => self.worker = Weak::new(),
         }
-        self.open.push(Arc::downgrade(ring));
+        self.open.push(Arc::clone(&ring.0));
     }
     /// Its io-wq makes its first worker, which has `events`.
     fn makes_worker(&mut self, events: &crate::perf::WorkerEvents) {
         self.worker = Arc::downgrade(events);
-        for ring in self.open.iter().filter_map(Weak::upgrade) {
-            ring.held().push(Arc::clone(events));
+        for ring in &self.open {
+            ring.hold(events);
         }
     }
 }
 /// The worker goes with its thread, or at its `execve`.
 impl Drop for TaskContext {
     fn drop(&mut self) {
-        for ring in self.open.iter().filter_map(Weak::upgrade) {
-            ring.held()
+        for ring in &self.open {
+            let mut ring = ring.lock();
+            ring.held
                 .retain(|events| !std::ptr::eq(Arc::as_ptr(events), self.worker.as_ptr()));
         }
     }
 }
 
-/// What lives as long as a ring is open or mapped: what the workers of the
-/// threads that use it have.
+/// One that keeps a ring open: the ring itself, or a mapping of it. It is
+/// open while there is one, and by nothing else: a thread's context has the
+/// [`Users`] alone.
 #[derive(Debug, Default)]
-pub(super) struct Open(Mutex<Vec<crate::perf::WorkerEvents>>);
-impl Open {
-    fn held(&self) -> MutexGuard<'_, Vec<crate::perf::WorkerEvents>> {
+pub(super) struct Open(Arc<Users>);
+impl Clone for Open {
+    fn clone(&self) -> Self {
+        self.0.lock().open += 1;
+        Self(Arc::clone(&self.0))
+    }
+}
+impl Drop for Open {
+    fn drop(&mut self) {
+        let mut users = self.0.lock();
+        users.open -= 1;
+        if users.open == 0 {
+            users.held = Vec::new();
+        }
+    }
+}
+/// How many keep a ring open, and what the workers of the threads that use
+/// it have, until none does.
+#[derive(Debug)]
+struct Users(Mutex<Used>);
+#[derive(Debug)]
+struct Used {
+    open: usize,
+    held: Vec<crate::perf::WorkerEvents>,
+}
+/// Of a new ring, which is open.
+impl Default for Users {
+    fn default() -> Self {
+        Self(Mutex::new(Used {
+            open: 1,
+            held: Vec::new(),
+        }))
+    }
+}
+impl Users {
+    fn lock(&self) -> MutexGuard<'_, Used> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn hold(&self, events: &crate::perf::WorkerEvents) {
+        let mut users = self.lock();
+        if users.open != 0 {
+            users.held.push(Arc::clone(events));
+        }
     }
 }
 
@@ -291,12 +334,32 @@ mod tests {
         }
     }
 
+    /// Another thread that looks at a ring as its last user lets it go does
+    /// not keep it open: the worker of this one is gone with it.
+    #[test]
+    fn a_look_at_a_ring_does_not_keep_it_open() {
+        let (mut thread, mut other) = (context(), context());
+        let [first, second] = [(); 2].map(|()| Open::default());
+        thread.uses(&first);
+        other.uses(&first);
+        thread.makes_worker(&Arc::new(vec![(1, 2)]));
+        // As `other` ends, or makes a worker.
+        let look = Arc::clone(&other.open[0]);
+        drop(first);
+        thread.uses(&second);
+        assert!(
+            second.0.lock().held.is_empty(),
+            "the second ring has a new worker"
+        );
+        drop(look);
+    }
+
     /// What a worker has goes with the last ring of its thread, or with the
     /// thread, and with nothing before.
     #[test]
     fn a_workers_events_go_with_its_threads_last_ring() {
         let (mut thread, mut other) = (context(), context());
-        let [first, second] = [(); 2].map(|()| Arc::<Open>::default());
+        let [first, second] = [(); 2].map(|()| Open::default());
         thread.uses(&first);
         other.uses(&first);
         for context in [&mut thread, &mut other] {
@@ -310,14 +373,17 @@ mod tests {
         drop(second);
         assert!(thread.worker.strong_count() == 0);
 
-        let ring = Arc::<Open>::default();
+        let ring = Open::default();
         thread.uses(&ring);
-        assert!(ring.held().is_empty(), "the new ring has no worker yet");
+        assert!(
+            ring.0.lock().held.is_empty(),
+            "the new ring has no worker yet"
+        );
         thread.makes_worker(&Arc::default());
-        assert_eq!(ring.held().len(), 1);
+        assert_eq!(ring.0.lock().held.len(), 1);
         drop(thread);
         assert!(
-            ring.held().is_empty(),
+            ring.0.lock().held.is_empty(),
             "the thread is gone, the ring is not"
         );
     }

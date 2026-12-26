@@ -433,7 +433,7 @@ struct RingPages {
     inode: Option<FileStat>,
     /// [`Ring::open`] of the ring a mapping shows, which stays open as long
     /// as the mapping does.
-    _open: Option<Arc<workers::Open>>,
+    _open: Option<workers::Open>,
 }
 /// The `stat` of the ring whose pages a mapping's `source` is, whose inode
 /// is its own.
@@ -560,7 +560,7 @@ pub(crate) struct Ring {
     id: u64,
     /// What goes with it and its last mapping, and with that what its
     /// threads' workers have.
-    open: Arc<workers::Open>,
+    open: workers::Open,
     /// Its threads' io-wqs' limits ([`workers`]).
     workers: Mutex<workers::RingWorkers>,
     /// Its own anonymous inode's status (`anon_inode_create_getfile`).
@@ -4948,7 +4948,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         },
-        open: Arc::default(),
+        open: workers::Open::default(),
         workers: Mutex::default(),
     };
     layout.fill_offsets(&mut p);
@@ -6645,7 +6645,7 @@ pub(crate) fn region(
         Some(size) => pages.with_source(Arc::new(RingPages {
             size,
             inode: Some(ring.stat),
-            _open: Some(Arc::clone(&ring.open)),
+            _open: Some(ring.open.clone()),
         })),
         None => pages,
     };

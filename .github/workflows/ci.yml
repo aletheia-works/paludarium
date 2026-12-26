@@ -2,9 +2,13 @@
 # (-D warnings, with the stable Rust of rust-version), dependency
 # checks, the x86-64 Linux differential tests and the 80% line-coverage
 # floor. A pull request runs the jobs its changed
-# files need (scripts/ci-changes.py) and a push to main runs every job but
-# the pull-request checks of other workflows (polyglot lint, the docs build
-# and the release check). The expensive jobs (differential tests, coverage,
+# files need (scripts/ci-changes.py). A push to main runs only the cheap jobs
+# (lint, clippy, the Linux unit tests, the dependency checks and the fuzz
+# targets' build), since the pull request ran the others; while the workspace
+# version has no tag yet, it runs every job but the pull-request checks of
+# other workflows (polyglot lint, the docs build and the release check), as
+# the release evidence needs that run of the released head
+# (scripts/release/evidence.py). The expensive jobs (differential tests, coverage,
 # fuzzing, the guest programs and the WebAssembly checks) start only after
 # the quick stage (lint, clippy, polyglot lint and the Linux unit tests)
 # passed. ci-ok, the required check, passes only when every job passed or
@@ -40,17 +44,22 @@ env:
 
 jobs:
   # Which job groups this pull request's changed files need
-  # (scripts/ci-changes.py); a push to main needs every group, so it runs
-  # every job but the pull-request checks of other workflows.
+  # (scripts/ci-changes.py). A push to main needs the cheap jobs, or every
+  # group while the workspace version has no tag.
   changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The tag lookup of a push to main may use up its retries (about six
+    # minutes) before it falls back to every group.
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
     outputs:
       rust: ${{ steps.groups.outputs.rust }}
       compile: ${{ steps.groups.outputs.compile }}
+      lint: ${{ steps.groups.outputs.lint }}
+      unit_linux: ${{ steps.groups.outputs.unit_linux }}
+      fuzz_build: ${{ steps.groups.outputs.fuzz_build }}
       unit: ${{ steps.groups.outputs.unit }}
       dependencies: ${{ steps.groups.outputs.dependencies }}
       fuzz: ${{ steps.groups.outputs.fuzz }}
@@ -88,6 +97,7 @@ jobs:
                 --jq '.[] | .filename, (.previous_filename // empty)' |
                 python3 scripts/ci-changes.py ;;
             merge_group) python3 scripts/ci-changes.py --merge-group ;;
+            push) python3 -B scripts/ci-changes.py --push ;;
             *) python3 scripts/ci-changes.py --all ;;
           esac
 
@@ -113,7 +123,7 @@ jobs:
   fuzz-build:
     name: fuzz targets build
     needs: changes
-    if: needs.changes.outputs.fuzz == 'true'
+    if: needs.changes.outputs.fuzz_build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -183,8 +193,8 @@ jobs:
     name: unit tests (ubuntu-latest)
     needs: changes
     # The crates these tests build and the files outside them their sources
-    # name (scripts/ci-changes.py's unit group).
-    if: needs.changes.outputs.unit == 'true'
+    # name (scripts/ci-changes.py's unit group), and every push to main.
+    if: needs.changes.outputs.unit_linux == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps: &unit-test-steps
@@ -221,7 +231,7 @@ jobs:
 
   lint:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -428,9 +438,13 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         uses: ./.github/actions/rust-toolchain
+      # The differential job's cache, which holds the same builds. A pull
+      # request can read only main's caches and its own, and main runs this job
+      # only for a release, while nightly.yml saves that job's cache there.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ matrix.part == 1 }}
+          shared-key: differential
+          save-if: false
       - uses: ./.github/actions/guest-toolchain
         with:
           packages: musl-tools

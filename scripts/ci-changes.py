@@ -16,9 +16,17 @@ A merge queue's merge_group event has no changed files to read: the pull
 requests in it passed on their own, and the queue asks whether main still
 builds with them together. It needs the jobs that compile what each platform
 compiles ("compile", the stable clippy, and production_wasm) and no other.
+
+A push to main needs only the cheap jobs: its pull request ran the others.
+While the workspace version has no tag yet, it needs every group, because the
+release evidence (scripts/release/evidence.py) takes the ci.yml push run of the
+very head it releases; so does a push whose tag cannot be looked up.
 """
 
 import argparse
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import posixpath
@@ -41,6 +49,13 @@ GROUPS = (
 )
 ALL = frozenset(GROUPS)
 NONE = frozenset()
+# Outputs of their own for the jobs that some runs need without the rest of
+# their group: each is needed whenever its group is.
+PARTS = {"compile": "rust", "lint": "rust", "unit_linux": "unit", "fuzz_build": "fuzz"}
+# What a push to main needs once the workspace version is tagged, and the jobs
+# that starts.
+MAIN_PUSH = frozenset({"compile", "lint", "unit_linux", "fuzz_build", "dependencies"})
+MAIN_JOBS = frozenset({"stable-clippy", "lint", "test-linux", "fuzz-build", "dependencies"})
 # The groups a merge_group event needs, and the job each of the two starts:
 # "compile" is the stable clippy, which the rust group needs too.
 MERGE_GROUP = frozenset({"production_wasm", "compile"})
@@ -236,11 +251,44 @@ def needed(paths):
     return frozenset().union(*(groups_for(p) for p in paths))
 
 
+def release_evidence():
+    """scripts/release/evidence.py, whose test of an untagged version this shares."""
+    path = ROOT / "scripts/release"
+    sys.path.insert(0, str(path))
+    try:
+        spec = importlib.util.spec_from_file_location("release_evidence", path / "evidence.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(path))
+    return module
+
+
+def push_groups(evidence, api=None):
+    """The groups a push to main needs: every one unless the workspace version is tagged.
+
+    Whatever goes wrong with the lookup, every job runs: a release must not
+    miss its evidence.
+    """
+    try:
+        version = evidence.policy.inventory(ROOT)["version"]
+        api = api or evidence.GitHubApi(os.environ.get("GH_TOKEN"))
+        tagged = evidence.tag_exists(api, version)
+    except Exception as error:
+        print(f"::warning::Every job runs: the tag lookup failed: {error!r}")
+        return ALL
+    if tagged:
+        print(f"v{version} is tagged: only the cheap jobs run")
+        return MAIN_PUSH
+    print(f"v{version} has no tag yet: every job runs")
+    return ALL
+
+
 def outputs(groups, fuzz):
     """The lines the changes job outputs: each group, and the fuzz targets."""
     lines = [f"{g}={'true' if g in groups else 'false'}" for g in GROUPS]
-    compile_needed = "rust" in groups or "compile" in groups
-    lines.append(f"compile={'true' if compile_needed else 'false'}")
+    for part, group in PARTS.items():
+        lines.append(f"{part}={'true' if {part, group} & groups else 'false'}")
     lines.append(f"fuzz_targets={json.dumps(fuzz, separators=(',', ':'))}")
     return lines
 
@@ -485,7 +533,7 @@ def self_test():
         "README.md": {"release_check"},
         "CONTRIBUTING.md": NONE,
         "infra/github/main.tf": NONE,
-        ".github/workflows/release.yml": NONE,
+        ".github/workflows/release-pr.yml": NONE,
         "scripts/release/acceptance.py": {"release_check"},
         "scripts/ci-rerun.py": {"rust", "release_check"},
         "tests/release/test_acceptance.py": {"release_check"},
@@ -564,6 +612,7 @@ def self_test():
     jobs = check_gates(workflow)
     check_narrowing(workflow)
     check_merge_group(workflow)
+    check_main_push(workflow)
     check_differential_lists()
     good = (
         "on: push\njobs:\n  a:\n    runs-on: x\n  b:\n    needs: [a, quick]\n"
@@ -681,9 +730,9 @@ def check_narrowing(workflow):
         if f"      {group}: ${{{{ steps.groups.outputs.{group} }}}}\n" not in workflow:
             raise AssertionError(f"changes must output {group}")
     jobs = workflow_jobs(workflow)
-    for job in ("test-linux", "test"):
-        if jobs[job][1] != "needs.changes.outputs.unit == 'true'":
-            raise AssertionError(f"{job} must run if and only if the unit group is needed")
+    for job, group in (("test-linux", "unit_linux"), ("test", "unit")):
+        if jobs[job][1] != f"needs.changes.outputs.{group} == 'true'":
+            raise AssertionError(f"{job} must run if and only if {group} is needed")
     for command in UNIT_COMMANDS:
         if command not in workflow:
             raise AssertionError(f"the unit test steps no longer run {command}: update UNIT_*")
@@ -706,8 +755,9 @@ def check_narrowing(workflow):
             raise AssertionError(f"{source} builds a path at run time: add what it reads")
 
 
-def runs_on_merge_group(condition, needs_groups=MERGE_GROUP):
-    """Whether a job with this condition runs in a merge queue's run.
+def runs_on(condition, needs_groups):
+    """Whether a job with this condition runs in a run of no pull request that
+    needs these groups and no fuzz target.
 
     It reads the terms ci.yml's conditions join with &&, and refuses any other,
     so that a new kind of condition is not taken to mean what it does not.
@@ -725,7 +775,7 @@ def runs_on_merge_group(condition, needs_groups=MERGE_GROUP):
             runs = False
         # It is cancelled only as any run is, and quick's checks pass in it.
         elif term not in ("!cancelled()", "needs.quick.result == 'success'"):
-            raise AssertionError(f"not a condition known for a merge queue's run: {term}")
+            raise AssertionError(f"not a condition known for a run of no pull request: {term}")
     return runs
 
 
@@ -747,7 +797,7 @@ def check_merge_group(workflow):
     runs = {
         job
         for job, (_, condition) in jobs.items()
-        if job not in ("changes", "quick", "ci-ok") and runs_on_merge_group(condition)
+        if job not in ("changes", "quick", "ci-ok") and runs_on(condition, MERGE_GROUP)
     }
     if runs != MERGE_JOBS:
         raise AssertionError(f"a merge queue's run would run {sorted(runs)}")
@@ -772,8 +822,8 @@ def check_merge_group(workflow):
             False,
         ),
     ):
-        if runs_on_merge_group(text) != refusal:
-            raise AssertionError(f"runs_on_merge_group({text})")
+        if runs_on(text, MERGE_GROUP) != refusal:
+            raise AssertionError(f"runs_on({text})")
     for text in (
         "github.event_name != 'pull_request' && needs.changes.outputs.compile == 'true'",
         "needs.changes.outputs.compile == 'true' || always()",
@@ -781,10 +831,69 @@ def check_merge_group(workflow):
         "",
     ):
         try:
-            runs_on_merge_group(text)
+            runs_on(text, MERGE_GROUP)
         except AssertionError:
             continue
-        raise AssertionError(f"runs_on_merge_group took {text!r}")
+        raise AssertionError(f"runs_on took {text!r}")
+
+
+def check_main_push(workflow):
+    """A push to main runs the cheap jobs, and every job while the version has no tag."""
+    if "push) python3 -B scripts/ci-changes.py --push ;;" not in workflow:
+        raise AssertionError("the changes job must give a push --push")
+    for part in PARTS:
+        if f"      {part}: ${{{{ steps.groups.outputs.{part} }}}}\n" not in workflow:
+            raise AssertionError(f"changes must output {part}")
+    runs = {
+        job
+        for job, (_, condition) in workflow_jobs(workflow).items()
+        if job not in ("changes", "quick", "ci-ok") and runs_on(condition, MAIN_PUSH)
+    }
+    if runs != MAIN_JOBS or runs & EXPENSIVE:
+        raise AssertionError(f"a push to main would run {sorted(runs)}")
+    for groups, parts in (
+        (ALL, set(PARTS)),
+        (MAIN_PUSH, set(PARTS)),
+        (frozenset({"rust"}), {"compile", "lint"}),
+        (frozenset({"unit"}), {"unit_linux"}),
+        (frozenset({"fuzz"}), {"fuzz_build"}),
+        (NONE, set()),
+    ):
+        lines = outputs(groups, [])
+        got = {part for part in PARTS if f"{part}=true" in lines}
+        if got != parts:
+            raise AssertionError(f"{sorted(groups)} gave the parts {sorted(got)}")
+    lines = outputs(MAIN_PUSH, [])
+    if [g for g in GROUPS if f"{g}=true" in lines] != ["dependencies"]:
+        raise AssertionError("a push to main needs no other group")
+
+    class Tags:
+        def __init__(self, answer):
+            self.answer = answer
+
+        def get(self, route):
+            prefix = "git/matching-refs/tags/v"
+            if not route.startswith(prefix):
+                raise AssertionError(f"unexpected route {route}")
+            return self.answer(route.removeprefix("git/matching-"))
+
+    def unreachable(ref):
+        raise ValueError("GitHub unreachable")
+
+    # The release's own module, so both read the version and the tag alike.
+    evidence = release_evidence()
+    for name, answer, expected in (
+        ("tagged", lambda ref: [{"ref": ref}], MAIN_PUSH),
+        ("no tag", lambda ref: [], ALL),
+        # matching-refs answers with every ref of that prefix.
+        ("only a longer tag", lambda ref: [{"ref": ref + "-rc"}], ALL),
+        ("lookup failed", unreachable, ALL),
+        ("not a list of refs", lambda ref: {"message": "x"}, ALL),
+    ):
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = push_groups(evidence, Tags(answer))
+        if got != expected:
+            raise AssertionError(f"a push to main, {name}: {sorted(got)}")
 
 
 def fuzz_self_test():
@@ -861,7 +970,12 @@ def fuzz_self_test():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--all", action="store_true", help="need every group (push to main)")
+    parser.add_argument("--all", action="store_true", help="need every group")
+    parser.add_argument(
+        "--push",
+        action="store_true",
+        help="need what a push to main does: every group only while the version has no tag",
+    )
     parser.add_argument(
         "--merge-group",
         action="store_true",
@@ -874,6 +988,9 @@ def main():
     targets = pr_fuzz_targets()
     if args.merge_group:
         groups, fuzz = MERGE_GROUP, []
+    elif args.push:
+        groups = push_groups(release_evidence())
+        fuzz = targets if groups == ALL else []
     elif args.all:
         groups, fuzz = ALL, targets
     else:

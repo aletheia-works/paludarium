@@ -310,7 +310,9 @@ itself.
    partly on a registry, left by an earlier `Publish` run that stopped, does
    not: the publish job of this head only verifies what is already present
    (see Publication and recovery). It then
-   waits for the `ci.yml` push run, dispatches `macos-quality.yml`,
+   waits for the `ci.yml` push run (which runs every job only while that tag
+   does not exist; `scripts/ci-changes.py` asks for it the same way),
+   dispatches `macos-quality.yml`,
    `quality.yml` and `release-check.yml` once each (a run a person
    already dispatched for the head is reused, never doubled), waits for all
    of them, then dispatches `release-acceptance.yml` once and waits for it. A

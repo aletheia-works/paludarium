@@ -1,7 +1,7 @@
 name: Fuzz the MMU, filesystem and kernel targets
 # The pull-request targets are the default below. ci.yml passes the ones a
 # pull request's changes can affect (scripts/ci-changes.py) and every one on
-# a push to main.
+# a push to main whose version has no tag yet; other pushes to main fuzz none.
 on:
   workflow_call:
     inputs:

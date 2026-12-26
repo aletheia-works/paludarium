@@ -288,7 +288,10 @@ A note on reading the first criterion: `ci.yml` cancels a run on main when a
 newer push to main starts one (`concurrency` with `cancel-in-progress`), so
 many of main's `differential-jit` jobs show as cancelled. A cancelled job did
 not finish its comparison, so it is neither a pass nor a failure: the count
-skips cancelled jobs and reads the runs that finished.
+skips cancelled jobs and reads the runs that finished. That held until
+December 2026: since then a push to main runs `differential-jit` only while
+the workspace version has no tag yet, that is for a release
+([CI](./quality#ci)), and pull requests run it as before.
 Days on which no workflow ran on main are skipped the same way: they are not
 counted as passing, they do not start the count again, and the days on either
 side join into one count (decided on 2026-12-11).

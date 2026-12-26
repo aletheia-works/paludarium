@@ -118,7 +118,7 @@ made the change, and do not call the behaviour verified against a real kernel
 Differential tests,
 line coverage (80% floor), and fuzzing only produce real evidence on x86-64
 Linux, which CI runs on every pull request that changes what they cover (and on
-every push to main); a macOS or Windows run is not a substitute. Nor is
+main before a release); a macOS or Windows run is not a substitute. Nor is
 `mise run linux-dev` on an Arm Mac: Docker runs the x86-64 programs there, the
 native side included, under QEMU's user-mode emulation, which handles signals
 itself, so even the native results can differ from Linux (a stopped and

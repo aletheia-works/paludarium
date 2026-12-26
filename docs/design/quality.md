@@ -338,7 +338,7 @@ workspace packages its source names (with the modules it includes by
 `cargo metadata`; a change to one of those packages runs the target. A
 change to a manifest, `Cargo.lock`, `rust-toolchain.toml`, `fuzz/`,
 `fuzz-pr.yml`, the selection script or anything else the fuzz group needs,
-and every push to main, run all seven. When no target can see the change,
+and a push to main that runs every job ([CI](#ci)), run all seven. When no target can see the change,
 the fuzz job is skipped; a separate job still checks that all fifteen
 targets build whenever the change could affect them.
 
@@ -470,12 +470,31 @@ every test passing.
 | When | What |
 |---|---|
 | Every pull request | unit tests on Linux, macOS and Windows (when the change can reach them, below); lint; dependency checks; the WebAssembly build; differential tests on x86-64 Linux, also with the native JIT; coverage; probe, aube, ripgrep and coreutils differential tests; acceptance tests in the four WebAssembly environments (Safari when the change can reach the Wasm module, below) and in WebKit on x86-64 Linux, which include the x87 process cases compared byte for byte with x86-64 Linux; fuzzing of the seven pull-request targets the change can affect (above) |
+| Every push to main | lint, clippy, the unit tests on Linux, the dependency checks and the build of the fuzz targets; every job of `ci.yml` while the workspace version has no tag yet (below) |
 | Every night | fuzzing of the 15 targets; differential tests on x86-64 Linux with the newest tagged kernel, and on macOS and Windows; Debian's own programs on x86-64 Linux, with and without the native JIT; the four WebAssembly environments and WebKit on x86-64 Linux with and without the JIT; the performance measurement |
 | Every day | every scheduled workflow is checked to have started on time; one that failed to start, did not run or was disabled opens an Issue |
 | Every week | the kernel of the nightly differential tests moves to the newest tag, in a pull request that runs them on it and waits for a person; the pinned nightly Rust, the workspace's `rust-version` (the latest stable Rust) and the aube, ripgrep and coreutils guests move to their latest releases, each in a pull request that merges itself once its checks pass |
 | Before a release | all of the above on the exact code being released (below) |
 
-On a pull request and on a push to main, the expensive jobs — the
+An ordinary push to main runs only the cheap jobs, about ten machine minutes
+instead of about four and a half hours, since its pull request ran the
+others. While the workspace version has no tag yet (from the merge of the
+release PR until its release is published), a push runs every job: the
+release evidence takes the `ci.yml` push run of exactly the head it
+releases. `scripts/ci-changes.py --push` asks GitHub for the tag with the
+evidence's own code and, when it gets no answer, runs every job. Two pull
+requests that pass apart and break main together therefore show on main only
+in the cheap jobs, and otherwise in the nightly run or the next pull
+request.
+
+A pull request reads the build caches that runs on main saved, and its own.
+`nightly.yml` saves those of the differential tests, coverage and the unit
+tests on macOS and Windows on main each night, and the job with the native
+JIT reads the differential tests' cache. After a change of dependencies or
+toolchain, until that night, such a job compiles the dependencies itself,
+which took one or two minutes more in December 2026.
+
+On a pull request and on a push to main that runs every job, the expensive jobs — the
 differential tests, coverage, fuzzing, the guest programs and the
 WebAssembly checks — start only after the quick stage passed: lint, clippy
 (with the stable Rust), polyglot lint and the Linux unit tests, which

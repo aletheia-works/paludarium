@@ -118,7 +118,9 @@ or run a task.
   check. A pull request runs the jobs its changed files need
   (`scripts/ci-changes.py`); the expensive jobs start once lint, clippy,
   polyglot lint and the Linux unit tests passed; `ci-ok`, the required check,
-  passes when every job passed or was not needed.
+  passes when every job passed or was not needed. A push to main runs only
+  the quick jobs, or every job while the workspace version has no tag yet
+  (the release evidence).
 - `nightly.yml`: fuzzing of every target for 600 seconds with ASan and LSan,
   and the full quality run (macOS, Windows, Node.js, Chromium, Firefox and the
   real Safari, with and without the JIT). A failure opens an issue; the next

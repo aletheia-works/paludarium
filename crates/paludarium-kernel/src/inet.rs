@@ -3041,6 +3041,9 @@ struct State {
     /// The address a disconnect kept without its port, which the next
     /// automatic bind takes.
     address: Option<IpAddr>,
+    /// The port a listener that ended gave up, 0 for none: its name shows it
+    /// until it has another, though others may take it.
+    listened_on: u16,
     listen: Option<Listen>,
     /// The loopback connection the stream is a side of, once its listener
     /// has taken it.
@@ -5545,12 +5548,6 @@ impl InetSocket {
                         if unreachable || options.v6_only && mapped {
                             return Err(ENETUNREACH);
                         }
-                        // It has a port by then, as one that connects.
-                        if s.bound.is_none() {
-                            let ip = s.address.unwrap_or(self.unspecified());
-                            let own = self.binding(SocketAddr::new(ip, 0), &options);
-                            s.bound = Some(self.ports().bind(own)?);
-                        }
                         return Err(Errno::EINVAL);
                     }
                     let to = match dest {
@@ -5762,15 +5759,12 @@ impl InetSocket {
     /// unspecified one with port 0.
     fn local(&self) -> SocketAddr {
         let s = self.lock();
+        let ip = || s.address.unwrap_or(self.unspecified());
         s.stream
             .as_ref()
             .and_then(|stream| stream.local())
             .or(s.bound)
-            .or(s.address.map(|ip| SocketAddr::new(ip, 0)))
-            .unwrap_or(match self.family {
-                Family::V4 => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-                Family::V6 => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-            })
+            .unwrap_or_else(|| SocketAddr::new(ip(), s.listened_on))
     }
     /// The peer's address: `ENOTCONN` unless the connection is open.
     fn peer(&self) -> Result<SocketAddr, Errno> {
@@ -9107,6 +9101,11 @@ impl InetSocket {
             self.ports().stop_listening(&self.this);
         }
         self.keep_locked(s, &old);
+        s.listened_on = match old.bound {
+            Some(bound) if old.listen.is_some() => bound.port(),
+            Some(_) => 0,
+            None => old.listened_on,
+        };
         if let Some(listen) = old.listen.take() {
             listen.stop();
             self.hub.changed();

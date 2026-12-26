@@ -2669,7 +2669,10 @@ still follow 7.0 and are moving to master
   socket that is not connected are `EPIPE`, as without the flag, where Linux
   connects it. Two TCP sockets bound to one address and port
   (`SO_REUSEADDR`) can both `connect` to the same peer, where Linux 7.4
-  refuses the second (`EADDRNOTAVAIL`): this is being implemented. A
+  refuses the second (`EADDRNOTAVAIL`): this is being implemented. So is
+  sharing a port of the ephemeral range between connections to different
+  peers, as Linux does once none is free: here each takes one of its own, and
+  with all 28,232 taken `connect` is `EADDRNOTAVAIL`. A
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and

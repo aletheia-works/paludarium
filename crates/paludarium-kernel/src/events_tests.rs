@@ -6293,26 +6293,32 @@ fn a_tcp_socket_is_a_listener_or_connects_for_good() {
         assert_eq!(f.ret(42, [own, to, 16, 0, 0, 0]), error(101));
         assert_eq!(f.ret(50, [own, 5, 0, 0, 0, 0]), 0);
     }
-    // Without a port it takes one all the same.
-    let own = f.ret(41, [2, 1, 0, 0, 0, 0]);
-    assert_eq!(f.ret(50, [own, 5, 0, 0, 0, 0]), 0);
-    assert_eq!(f.ret(48, [own, 2, 0, 0, 0, 0]), 0);
-    let port_of = |f: &mut Fixture| {
-        f.mem
-            .write(GuestAddr(DATA + 0x80), &16u32.to_le_bytes())
-            .unwrap();
-        assert_eq!(f.ret(51, [own, DATA + 0x90, DATA + 0x80, 0, 0, 0]), 0);
-        let mut name = [0; 4];
-        f.mem.read(GuestAddr(DATA + 0x90), &mut name).unwrap();
-        u16::from_be_bytes([name[2], name[3]])
-    };
-    assert_eq!(port_of(&mut f), 0);
-    inet_address(&f, to, [127, 0, 0, 1], port);
-    assert_eq!(f.ret(42, [own, to, 16, 0, 0, 0]), error(EINVAL));
-    let taken = port_of(&mut f);
-    assert_ne!(taken, 0);
-    assert_eq!(f.ret(42, [own, to, 16, 0, 0, 0]), error(EINVAL));
-    assert_eq!(port_of(&mut f), taken);
+    // One that gave its port up shows it on, takes none by a connect, and
+    // may have another.
+    for dissolve in [false, true] {
+        let own = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        assert_eq!(f.ret(50, [own, 5, 0, 0, 0, 0]), 0);
+        let name = name_of(&mut f, 51, own);
+        let had = u16::from_be_bytes([name[2], name[3]]);
+        assert_ne!(had, 0);
+        assert_eq!(f.ret(48, [own, 2, 0, 0, 0, 0]), 0);
+        if dissolve {
+            assert_eq!(f.ret(42, [own, none, 16, 0, 0, 0]), 0);
+        }
+        inet_address(&f, to, [127, 0, 0, 1], port);
+        for _ in 0..2 {
+            assert_eq!(name_of(&mut f, 51, own), name);
+            assert_eq!(f.ret(42, [own, to, 16, 0, 0, 0]), error(EINVAL));
+        }
+        let other = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        inet_address(&f, to, [127, 0, 0, 1], had);
+        assert_eq!(f.ret(49, [other, to, 16, 0, 0, 0]), 0);
+        inet_address(&f, to, [127, 0, 0, 1], 0);
+        assert_eq!(f.ret(49, [own, to, 16, 0, 0, 0]), 0);
+        let now = name_of(&mut f, 51, own);
+        assert_eq!(now[4..8], [127, 0, 0, 1]);
+        assert!(now[2..4] != name[2..4] && now[2..4] != [0, 0]);
+    }
     // One whose connect found no route may listen.
     inet_address(&f, to, [192, 0, 2, 1], 9);
     let unreached = f.ret(41, [2, 1, 0, 0, 0, 0]);

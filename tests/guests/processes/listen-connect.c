@@ -220,6 +220,10 @@ static void try(int row) {
     printf("  listen=%ld st=%d", r, state(s));
     printf(" on=%d", listens(s));
     if (!r) {
+        /* What waited before is not the client below. */
+        fcntl(s, F_SETFL, O_NONBLOCK);
+        for (int old; (old = accept(s, 0, 0)) >= 0;) close(old);
+        fcntl(s, F_SETFL, 0);
         int client = made();
         long reached = to(client, name(s));
         printf(" reached=%ld carries=%d", reached, reached ? 0 : carries(client, s));
@@ -271,27 +275,53 @@ static void orders(void) {
     printf(" listen=%ld\n", result(listen(s, 1)));
     close(s), close(other);
 
-    /* What the refused connect leaves of a port the socket had of itself. */
-    s = made();
-    printf("listened with no name: listen=%ld", result(listen(s, 1)));
-    printf(" shut=%ld", result(shutdown(s, SHUT_RDWR)));
-    printf(" connect=%ld", to(s, name(server)));
-    own = name(s);
-    const void *port = family == AF_INET ? (void *)&((struct sockaddr_in *)&own.a)->sin_port
-                                         : (void *)&((struct sockaddr_in6 *)&own.a)->sin6_port;
-    unsigned short number;
-    memcpy(&number, port, sizeof number);
-    printf(" port=%s", number ? "one" : "none");
-    /* Its address, with that port left out. */
-    static const Address zero;
-    const void *address = family == AF_INET ? (void *)&((struct sockaddr_in *)&own.a)->sin_addr
-                                            : (void *)&((struct sockaddr_in6 *)&own.a)->sin6_addr;
-    printf(" address=%s", memcmp(address, &zero, family == AF_INET ? 4 : 16) ? "one" : "any");
-    printf(" connect=%ld", to(s, name(server)));
-    Address after = name(s);
-    printf(" same=%d", after.len == own.len && !memcmp(&after.a, &own.a, own.len));
-    printf(" listen=%ld\n", result(listen(s, 1)));
-    close(s), close(server);
+    close(server);
+}
+static int port(int s) {
+    Address x = name(s);
+    return ntohs(family == AF_INET ? ((struct sockaddr_in *)&x.a)->sin_port : ((struct sockaddr_in6 *)&x.a)->sin6_port);
+}
+/* What another's bind to the port `p` gives: whether a socket holds it. */
+static long others(int p) {
+    Address x = at(family == AF_INET ? "127.0.0.1" : "::1", p);
+    int s = made();
+    long r = result(bind(s, (void *)&x.a, x.len));
+    close(s);
+    return r;
+}
+/* The port of a socket that listened, once it is shut or dissolved: the one
+   its name shows, whether it still holds that, what a connect that is refused
+   or finds no route changes of it, and whether it may have another. It had
+   its port of listen, of a bind to port 0, or of one to a port it named. */
+static void ports(void) {
+    static const char *const had[] = {"listen's", "bind's", "its own"};
+    static const char *const ends[] = {"shut RD", "shut WR", "shut RDWR", "AF_UNSPEC", "shut RDWR, AF_UNSPEC"};
+    int server = listener(8);
+    for (int row = 0; row < 3 * 5 * 3; row++) {
+        int how = row / 15, end = row / 3 % 5, then = row % 3, s = made();
+        Address x = any();
+        if (how == 2) {
+            int free = listener(1);
+            x = name(free);
+            close(free);
+        }
+        printf("port of %s, %s: bind=%ld", had[how], ends[end], how ? result(bind(s, (void *)&x.a, x.len)) : 0);
+        printf(" listen=%ld", result(listen(s, 1)));
+        int p = port(s);
+        if (end != 3) printf(" shut=%ld", result(shutdown(s, end == 4 ? SHUT_RDWR : end)));
+        if (end >= 3) printf(" unspec=%ld", unspec(s));
+        printf(" same=%d", p && port(s) == p);
+        printf(" taken=%ld", others(p));
+        if (then) printf(" %s=%ld", then == 1 ? "connect" : "no route", to(s, then == 1 ? name(server) : at(family == AF_INET ? "192.0.2.1" : "2001:db8::1", 9)));
+        if (then) printf(" same=%d", port(s) == p);
+        if (then) printf(" taken=%ld", others(p));
+        x = any();
+        printf(" bind=%ld", result(bind(s, (void *)&x.a, x.len)));
+        printf(" port=%d", port(s) != 0);
+        printf(" listen=%ld\n", result(listen(s, 1)));
+        close(s);
+    }
+    close(server);
 }
 /* What a listener of AF_UNIX does once it is shut `how`. */
 static void shut(int how) {
@@ -364,7 +394,7 @@ int main(int argc, char **argv) {
             if (family == AF_UNIX && (row == CONNECTING || row == CONNECTING_UNSPEC)) continue;
             try(row);
         }
-        if (family != AF_UNIX) orders();
+        if (family != AF_UNIX) orders(), ports();
         else
             for (int how = SHUT_RD; how <= SHUT_RDWR; how++) shut(how), shut_beside(how);
     }

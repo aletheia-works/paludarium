@@ -2133,6 +2133,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `MSG_FASTOPEN` 付きの `sendto` と `sendmsg` は、フラグのないときと同じく `EPIPE` です。
   Linux は接続します。同じアドレスとポートに `bind` した（`SO_REUSEADDR`）2 つの TCP のソケットは、
   どちらも同じ相手へ `connect` できます。Linux 7.4 は 2 つ目を `EADDRNOTAVAIL` で断ります（実装中です）。
+  Linux は、自動で割り当てるポートに空きがなくなると、相手の違う接続どうしで 1 つのポートを使います。
+  ここでは接続ごとに 1 つを使い、28,232 個を使い切ると `connect` は `EADDRNOTAVAIL` です（実装中です）。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`SOL_SOCKET` の `SO_MARK` と

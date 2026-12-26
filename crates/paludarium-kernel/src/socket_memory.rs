@@ -10,12 +10,12 @@
 //! and what the host has for a connection waits there, but for its first 16 KiB.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use paludarium_host::net::{Memory, Stream};
 use paludarium_mmu::MemoryMeter;
-use paludarium_types::{Errno, PAGE_SIZE};
+use paludarium_types::Errno;
 
 /// A session's memory limit, as its sockets count against it.
 pub(crate) struct SocketMemory {
@@ -23,8 +23,8 @@ pub(crate) struct SocketMemory {
     /// The connections whose bytes wait at the host for memory.
     starved: Mutex<Vec<Weak<Stream>>>,
     any_starved: AtomicBool,
-    /// Memory was given back since they last tried.
-    freed: AtomicBool,
+    /// The least that one of them needs.
+    need: AtomicUsize,
 }
 impl SocketMemory {
     pub(crate) fn new(meter: Arc<MemoryMeter>) -> Self {
@@ -32,7 +32,7 @@ impl SocketMemory {
             meter,
             starved: Mutex::default(),
             any_starved: AtomicBool::new(false),
-            freed: AtomicBool::new(false),
+            need: AtomicUsize::new(usize::MAX),
         }
     }
     /// Counts `bytes` until the guard goes; `None` where they do not fit.
@@ -42,33 +42,27 @@ impl SocketMemory {
             bytes,
         })
     }
-    /// Has the connections whose bytes wait for memory try again, if some
-    /// was given back since they last did, or the limit has room for a page,
-    /// the least one takes, as after the guest unmaps some. Every checkpoint and wait of the
-    /// session's threads does this, a wait within 10 ms, whichever thread,
-    /// the host's too, gave it back. Called with no lock held.
+    /// Has the connections whose bytes wait for memory try again, once no
+    /// more counts than the limit and what one of them needs fits, whoever
+    /// gave memory back: another connection, the guest that unmaps some, or
+    /// a process that ends. Every checkpoint and wait of the session's
+    /// threads does this, a wait within 10 ms. Called with no lock held.
     pub(crate) fn relieve(&self) {
         if !self.any_starved.load(Ordering::SeqCst) {
             return;
         }
-        let room = self.meter.max().saturating_sub(self.meter.used());
-        if !self.freed.swap(false, Ordering::SeqCst) && room < PAGE_SIZE {
+        let need = self.need.load(Ordering::SeqCst) as u64;
+        if self.meter.used().saturating_add(need) > self.meter.max() {
             return;
         }
         let starved = {
             let mut starved = self.starved.lock().unwrap_or_else(PoisonError::into_inner);
             self.any_starved.store(false, Ordering::SeqCst);
+            self.need.store(usize::MAX, Ordering::SeqCst);
             std::mem::take(&mut *starved)
         };
         for stream in starved.iter().filter_map(Weak::upgrade) {
             stream.relieve();
-        }
-    }
-    /// Memory was given back, which may do for one that waits.
-    /// Its giver may hold any lock, so [`Self::relieve`] is left to others.
-    fn freed(&self) {
-        if self.any_starved.load(Ordering::SeqCst) {
-            self.freed.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -81,18 +75,18 @@ impl Memory for SocketMemory {
     }
     fn give(&self, bytes: usize) {
         self.meter.give(bytes as u64);
-        self.freed();
     }
     fn room(&self) -> usize {
         let room = self.meter.max().saturating_sub(self.meter.used());
         usize::try_from(room).unwrap_or(usize::MAX)
     }
-    fn starved(&self, stream: Weak<Stream>) {
+    fn starved(&self, stream: Weak<Stream>, need: usize) {
         let mut starved = self.starved.lock().unwrap_or_else(PoisonError::into_inner);
         starved.retain(|known| known.strong_count() > 0);
         if !starved.iter().any(|known| known.ptr_eq(&stream)) {
             starved.push(stream);
         }
+        self.need.fetch_min(need, Ordering::SeqCst);
         self.any_starved.store(true, Ordering::SeqCst);
     }
 }
@@ -232,6 +226,58 @@ mod tests {
         assert_eq!(kicks.0.load(Ordering::SeqCst), 1);
         memory.relieve();
         assert_eq!(kicks.0.load(Ordering::SeqCst), 1);
+    }
+    /// A connection to the host, over the limit with its first bytes to
+    /// read, reads on as soon as the limit is no longer passed, to the byte,
+    /// however the memory was given back; not before.
+    #[test]
+    fn one_that_waits_at_the_limit_reads_on_at_the_limit_to_the_byte() {
+        use std::io::Write;
+        const MAX: u64 = 100 * 4096;
+        for by_the_guest in [true, false] {
+            let meter = Arc::new(MemoryMeter::new(MAX));
+            let memory = Arc::new(SocketMemory::new(Arc::clone(&meter)));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let limit = Arc::clone(&memory) as Arc<dyn Memory>;
+            meter.take_past(MAX);
+            let address = listener.local_addr().unwrap();
+            let stream = paludarium_host::Host::connect(
+                &paludarium_host::NativeHost::new(),
+                address,
+                Some(limit),
+            )
+            .unwrap();
+            listener
+                .accept()
+                .unwrap()
+                .0
+                .write_all(&[7; 0x5000])
+                .unwrap();
+            let until = |done: &dyn Fn() -> bool| {
+                let start = std::time::Instant::now();
+                while !done() {
+                    assert!(start.elapsed().as_secs() < 10, "timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            until(&|| memory.any_starved.load(Ordering::SeqCst));
+            assert_eq!((stream.queued().0, meter.used()), (0x4000, MAX + 0x4000));
+            let give = |bytes: u64| {
+                if by_the_guest {
+                    meter.give(bytes);
+                } else {
+                    memory.give(bytes as usize);
+                }
+            };
+            give(0x4000 - 1);
+            memory.relieve();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(stream.queued().0, 0x4000);
+            give(1);
+            memory.relieve();
+            until(&|| stream.queued().0 == 0x5000);
+            until(&|| stream.readiness().read_closed);
+        }
     }
     #[test]
     fn a_stream_that_went_is_not_kept_to_be_relieved() {

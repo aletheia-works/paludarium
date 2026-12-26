@@ -8,8 +8,6 @@ export const PROTOCOL = "paludarium.relay.v1";
 export const VERSION = 1;
 /** The bytes the relay sends of a connection ahead of the client's credit. */
 export const WINDOW = 256 * 1024;
-/** The same for a client under limits.memory: what a connection may take past a full limit. */
-export const LIMITED_WINDOW = 16 * 1024;
 /** Linux's errno for each Node.js error code a connection or lookup may fail with; any other is EIO. */
 const ERRNO = { ECONNREFUSED: 111, ECONNRESET: 104, ECONNABORTED: 103, ETIMEDOUT: 110, EHOSTUNREACH: 113, ENETUNREACH: 101, ENETDOWN: 100, EPIPE: 32, EADDRNOTAVAIL: 99, EACCES: 13, EPERM: 1 };
 export const ENETUNREACH = 101, ECONNRESET = 104;

@@ -87,7 +87,8 @@ pub struct Limits {
     /// does not fit ends its process the same way (for `AF_MCTP` and
     /// `AF_NETLINK` it fails with `ENOMEM`). What the host has for a TCP
     /// connection waits there while it does not fit, but for 16 KiB of each
-    /// connection; what came counts. File contents and pipe buffers are not
+    /// connection; what came counts (on WebAssembly the bytes of a connection
+    /// to the host do not yet). File contents and pipe buffers are not
     /// counted.
     pub memory: Option<u64>,
 }

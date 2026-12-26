@@ -41,7 +41,7 @@ pub(crate) fn connect(
 ) -> Result<Arc<Stream>, Errno> {
     let stream = Stream::new(address);
     if let Some(memory) = memory {
-        stream.set_memory(memory);
+        stream.set_host_memory(memory);
     }
     let native = Arc::new(Native::default());
     stream.set_driver(Arc::clone(&native) as Arc<dyn Driver>);
@@ -61,7 +61,9 @@ pub(crate) fn connect(
         }
         driven.connected(socket.local_addr().ok());
         let receiving = Arc::clone(&driven);
+        driven.receiver_starts();
         if spawn("paludarium-receive", move || receive(&receiving, reader)).is_err() {
+            driven.receiver_ends();
             return driven.fail(Errno::EAGAIN);
         }
         send(&driven, socket);
@@ -69,8 +71,8 @@ pub(crate) fn connect(
     Ok(stream)
 }
 
-/// Reads as much as the stream wants, until the end, an error or the close.
-/// On Linux the host's kernel stamps each segment as it comes
+/// Reads as much as the stream may take, until the end, an error or the
+/// close. On Linux the host's kernel stamps each segment as it comes
 /// (`SO_TIMESTAMPNS`), and the bytes are woken and stamped as at that
 /// time; elsewhere, as they are read. All that was read goes to the stream
 /// at once, which counts it.
@@ -78,9 +80,24 @@ pub(crate) fn connect(
 /// Under a memory limit it waits with no memory kept, and then reads a
 /// piece without waiting, with memory kept for it first; where that does
 /// not fit, or the host cannot do so, a short read.
+///
+/// While the stream may take nothing, for want of room or of memory, it
+/// still looks whether anything is there: an end or a reset with no bytes
+/// before it is told at once. One behind bytes is told after those.
 fn receive(stream: &Stream, socket: TcpStream) {
+    let ended = receive_all(stream, &socket);
+    stream.receiver_ends();
+    match ended {
+        Ok(true) => stream.end(),
+        Ok(false) => {}
+        Err(e) => broke(stream, &e),
+    }
+}
+/// [`receive`] up to the end (`true`), the close (`false`) or an error.
+fn receive_all(stream: &Stream, socket: &TcpStream) -> std::io::Result<bool> {
+    use std::io::ErrorKind::Interrupted;
     #[cfg(target_os = "linux")]
-    let stamped = stamp_segments(&socket);
+    let stamped = stamp_segments(socket);
     #[cfg(not(target_os = "linux"))]
     let stamped = false;
     let mut buf = vec![0; PIECE];
@@ -92,51 +109,48 @@ fn receive(stream: &Stream, socket: TcpStream) {
     loop {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if limited {
-            if !more {
-                if stream.wait_to_read().is_none() {
-                    return;
-                }
-                if !wait_for_some(&socket, QUIET_MS) {
-                    stream.quiet();
-                    wait_for_some(&socket, -1);
-                }
+            if !more && !wait_for_some(socket, QUIET_MS) {
+                stream.quiet();
+                wait_for_some(socket, -1);
             }
             let piece = stream.keep_piece();
             if piece > 0 {
-                match read_at_once(&socket, &mut buf[..piece], stamped) {
-                    Ok((0, _)) => {
-                        stream.none_came();
-                        return stream.end();
-                    }
-                    Ok((n, stamp)) => {
-                        more = n == piece;
-                        hand_over(stream, &buf[..n], stamp);
-                    }
-                    Err(e) if waits(&e) => {
-                        more = false;
-                        stream.none_came();
-                    }
-                    Err(e) => {
-                        stream.none_came();
-                        return broke(stream, &e);
-                    }
+                let read = read_at_once(socket, &mut buf[..piece], stamped);
+                more = matches!(read, Ok((n, _)) if n == piece);
+                if !matches!(read, Ok((1.., _))) {
+                    stream.none_came();
+                }
+                match read {
+                    Ok((0, _)) => return Ok(true),
+                    Ok((n, stamp)) => hand_over(stream, &buf[..n], stamp),
+                    Err(e) if waits(&e) => {}
+                    Err(e) => return Err(e),
                 }
                 continue;
             }
-            if more {
-                // The short read below waits, so only once something is there.
-                more = false;
+            // What follows waits, so only once something is there.
+            if std::mem::take(&mut more) {
                 continue;
             }
         }
-        let Some(wants) = stream.wait_to_read() else {
-            return;
+        let Some(n) = stream.may_read() else {
+            return Ok(false);
         };
-        match read(&socket, &mut buf[..wants.min(PIECE)], stamped) {
-            Ok((0, _)) => return stream.end(),
+        let read = if n == 0 {
+            socket.peek(&mut buf[..1]).map(|n| (n, None))
+        } else {
+            read(socket, &mut buf[..n.min(PIECE)], stamped)
+        };
+        match read {
+            Ok((0, _)) => return Ok(true),
+            Ok(_) if n == 0 => {
+                if !stream.wait_to_read() {
+                    return Ok(false);
+                }
+            }
             Ok((n, stamp)) => hand_over(stream, &buf[..n], stamp),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return broke(stream, &e),
+            Err(e) if e.kind() == Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -324,8 +338,10 @@ fn send(stream: &Stream, mut socket: TcpStream) {
                 drop(bytes);
                 stream.driver_holds(0);
                 if let Err(e) = sent {
+                    // The receiver, which this does not end, may have bytes
+                    // that came before.
                     stream.fail(errno_from_net(&e));
-                    let _ = socket.shutdown(Shutdown::Both);
+                    let _ = socket.shutdown(Shutdown::Write);
                     return;
                 }
             }
@@ -418,7 +434,7 @@ mod tests {
         fn room(&self) -> usize {
             0
         }
-        fn starved(&self, _: std::sync::Weak<Stream>) {}
+        fn starved(&self, _: std::sync::Weak<Stream>, _: usize) {}
     }
 
     #[test]
@@ -482,7 +498,7 @@ mod tests {
             self.0
                 .saturating_sub(self.1.used.load(std::sync::atomic::Ordering::SeqCst))
         }
-        fn starved(&self, _: std::sync::Weak<Stream>) {}
+        fn starved(&self, _: std::sync::Weak<Stream>, _: usize) {}
     }
     /// Once no more comes, a connection still open keeps no memory for more,
     /// neither counted nor in storage; nor does one that waits at the limit
@@ -497,7 +513,9 @@ mod tests {
         let (mut peer, _) = listener.accept().unwrap();
         peer.write_all(&[7; 2 * PIECE]).unwrap();
         until(|| stream.queued().0 == 2 * PIECE);
-        until(|| memory.1.used.load(SeqCst) == 2 * PIECE);
+        // How the bytes come decides how far the storage grew.
+        until(|| memory.1.used.load(SeqCst) == stream.storage());
+        assert!((2 * PIECE..=4 * PIECE).contains(&stream.storage()));
         assert_eq!(stream.read(&mut [0; 2 * PIECE], false), Ok(2 * PIECE));
         until(|| memory.1.used.load(SeqCst) == 0);
         until(|| stream.storage() == 0);
@@ -549,7 +567,7 @@ mod tests {
             let sender = std::thread::spawn(move || peer.write_all(&vec![7; 400_000]).unwrap());
             std::thread::sleep(Duration::from_millis(20));
             let stream = Stream::new(socket.peer_addr().unwrap());
-            stream.set_memory(Arc::clone(&memory) as Arc<dyn Memory>);
+            stream.set_host_memory(Arc::clone(&memory) as Arc<dyn Memory>);
             stream.connected(None);
             let receiver = {
                 let stream = Arc::clone(&stream);
@@ -621,36 +639,144 @@ mod tests {
         }
     }
 
+    /// How a peer ends: its side alone, the whole connection, or with a
+    /// reset.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ending {
+        Half,
+        Close,
+        Reset,
+    }
+    /// Every ending behind every amount a stream may hold when it stops to
+    /// read, without a limit, far below one, up to one and past one. With
+    /// nobody reading, the ending is told as soon as the stream has all that
+    /// came before it; behind more than it may take, once the guest has read
+    /// that. All that came is read first, and then nothing counts.
     #[test]
-    fn an_end_behind_a_page_is_heard_with_no_memory_left_and_no_reader() {
-        for (sent, reset) in [0, 1, FIRST - 1]
-            .map(|sent| [(sent, false), (sent, true)])
-            .concat()
-        {
+    fn every_ending_is_told_behind_all_that_came_and_without_a_reader() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const ROOM: usize = 3 * FIRST;
+        let limits = [
+            ("none", None),
+            ("ample", Some(1000 * FIRST)),
+            ("just", Some(FIRST)),
+            ("past", Some(0)),
+        ];
+        let around = |bytes: usize| [bytes - 1, bytes, bytes + 1];
+        let amounts = [&[0, 1][..], &around(FIRST), &around(ROOM)].concat();
+        let mut cases = Vec::new();
+        for (name, max) in limits {
+            for &sent in &amounts {
+                for ending in [Ending::Half, Ending::Close, Ending::Reset] {
+                    cases.push((name, max, sent, ending));
+                }
+            }
+        }
+        let run = |(name, max, sent, ending): (&str, Option<usize>, usize, Ending)| {
+            let case = format!("{name} {sent} {ending:?}");
+            let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+                let start = Instant::now();
+                while !done() {
+                    assert!(start.elapsed().as_secs() < 10, "{case}: no {what}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let limit = Arc::new(Full::default()) as Arc<dyn crate::net::Memory>;
-            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let socket = TcpStream::connect(address).unwrap();
             let (mut peer, _) = listener.accept().unwrap();
-            if reset {
+            if ending == Ending::Reset {
                 // Closed with a byte unread, the peer resets.
                 (&socket).write_all(b"x").unwrap();
                 assert_eq!(peer.peek(&mut [0]).unwrap(), 1);
             }
-            let stream = Stream::new(socket.peer_addr().unwrap());
-            stream.set_memory(limit);
+            let stream = Stream::new(address);
+            stream.set_limits(crate::net::BUFFER, ROOM);
+            let memory = max.map(|max| Arc::new(Limit(max, Full::default())));
+            if let Some(memory) = &memory {
+                stream.set_host_memory(Arc::clone(memory) as Arc<dyn crate::net::Memory>);
+            }
             stream.connected(None);
+            stream.receiver_starts();
             let receiver = {
                 let stream = Arc::clone(&stream);
                 std::thread::spawn(move || receive(&stream, socket))
             };
-            peer.write_all(&vec![7; sent]).unwrap();
-            until(|| stream.queued().0 == sent);
-            drop(peer);
+            // What it takes with nobody reading.
+            let takes = sent.min(max.map_or(ROOM, |max| ROOM.min(max.max(FIRST))));
+            let bytes: Vec<u8> = (0..sent).map(|i| (i % 251) as u8).collect();
+            peer.write_all(&bytes).unwrap();
+            until("bytes", &mut || stream.queued().0 >= takes);
+            let half = (ending == Ending::Half).then(|| peer.shutdown(Shutdown::Write).unwrap());
+            let peer = half.map(|()| peer);
+            if sent <= takes {
+                until("ending", &mut || stream.readiness().read_closed);
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+                // At the limit exactly, a read may be under way.
+                assert!(stream.queued().0 <= takes + FIRST, "{case}");
+            }
+            let mut got = Vec::new();
+            let mut buf = vec![0; 1000];
+            let mut last = Ok(0);
+            until("last read", &mut || {
+                loop {
+                    last = stream.read(&mut buf, false);
+                    let Ok(n @ 1..) = last else { break };
+                    got.extend_from_slice(&buf[..n]);
+                }
+                last != Err(Errno::EAGAIN)
+            });
+            let reset = ending == Ending::Reset;
+            assert_eq!(last, if reset { Err(Errno(104)) } else { Ok(0) }, "{case}");
+            // A host may drop with a reset what it had not handed out.
+            assert!(
+                got == bytes || reset && got.len() >= takes && bytes.starts_with(&got),
+                "{case}"
+            );
+            assert_eq!(stream.phase() == Phase::Failed(Errno(104)), reset, "{case}");
             receiver.join().unwrap();
-            let failed = stream.phase() == Phase::Failed(Errno(104));
-            assert_eq!((failed, stream.queued().0), (reset, sent), "{sent}");
-            assert!(stream.readiness().read_closed);
-        }
+            if let Some(memory) = memory {
+                assert_eq!(
+                    (memory.1.used.load(SeqCst), stream.storage()),
+                    (0, 0),
+                    "{case}"
+                );
+                let most = memory.1.most.load(SeqCst);
+                assert!(most <= max.unwrap_or(0) + FIRST, "{case}: {most}");
+            }
+            drop(peer);
+        };
+        std::thread::scope(|scope| {
+            for some in cases.chunks(cases.len().div_ceil(8)) {
+                scope.spawn(move || some.iter().copied().for_each(run));
+            }
+        });
+    }
+
+    /// A connection its sender finds broken still gives the guest all that
+    /// came before, and only then the error.
+    #[test]
+    fn a_failed_send_does_not_hide_what_came_before() {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        stream.set_host_memory(Arc::new(Full::default()));
+        stream.connected(None);
+        stream.receiver_starts();
+        stream.receive_all(&[7; FIRST], 0, None);
+        stream.fail(Errno(104));
+        let mut buf = [0; FIRST];
+        let ready = stream.readiness();
+        assert!(ready.failed && ready.read_closed && ready.readable);
+        assert_eq!(stream.read(&mut buf, false), Ok(FIRST));
+        // More is still to be handed over.
+        assert!(!stream.readiness().readable);
+        assert_eq!(stream.read(&mut buf, false), Err(Errno::EAGAIN));
+        assert_eq!(stream.may_read(), Some(FIRST));
+        stream.receive_all(&[8; 3], 0, None);
+        stream.receiver_ends();
+        assert_eq!(stream.read(&mut buf, false), Ok(3));
+        assert!(stream.readiness().readable);
+        assert_eq!(stream.read(&mut buf, false), Err(Errno(104)));
     }
 
     /// A reset that came before the receiver reads, behind some bytes: a
@@ -667,7 +793,7 @@ mod tests {
         drop(peer);
         std::thread::sleep(Duration::from_millis(50));
         let stream = Stream::new(address);
-        stream.set_memory(Arc::new(Limit(100 * FIRST, Full::default())));
+        stream.set_host_memory(Arc::new(Limit(100 * FIRST, Full::default())));
         stream.connected(None);
         receive(&stream, socket);
         assert_eq!(stream.phase(), Phase::Failed(Errno(104)));
@@ -694,7 +820,7 @@ mod tests {
             fn room(&self) -> usize {
                 usize::MAX
             }
-            fn starved(&self, _: std::sync::Weak<Stream>) {}
+            fn starved(&self, _: std::sync::Weak<Stream>, _: usize) {}
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let memory = Arc::new(Count::default());
@@ -738,7 +864,7 @@ mod tests {
         (&socket).write_all(b"x").unwrap();
         assert_eq!(peer.peek(&mut [0]).unwrap(), 1);
         let stream = Stream::new(socket.peer_addr().unwrap());
-        stream.set_memory(memory);
+        stream.set_host_memory(memory);
         stream.connected(None);
         let receiver = {
             let stream = Arc::clone(&stream);

@@ -3146,3 +3146,86 @@ fn what_the_host_has_waits_for_room_under_the_memory_limit() {
     // The guest's own sends count beside what waits, and end it.
     assert!(send_ends(&mut f, fd, 1));
 }
+
+/// An edge-triggered epoll hears of the bytes that come once memory is given
+/// back, and of an end or a reset, from a guest that reads nothing: whoever
+/// gave the memory back.
+#[test]
+fn an_epoll_hears_of_what_comes_once_memory_is_given_back() {
+    use std::io::Write;
+    const MAX: u64 = 100 * 0x1000;
+    const EDGE: u32 = 1 << 31;
+    for by_a_close in [true, false] {
+        for more in [0, 0x1000] {
+            let case = format!("by_a_close {by_a_close}, more {more}");
+            let (mut f, meter) = limited(&["127.0.0.1"], MAX);
+            f.host.native.store(true, Ordering::SeqCst);
+            // Another socket of the guest holds memory, which its close frees.
+            let (from, to) = connected(&mut f, Kind::Unix(1));
+            assert_eq!(send(&mut f, from, 0x3000), 0x3000, "{case}");
+            let held = meter.used();
+            meter.take_past(MAX - held);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let fd = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+            inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+            f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]);
+            let mut peer = listener.accept().unwrap().0;
+            let epoll = f.ret(291, [0; 6]);
+            let mut asked = [0; 12];
+            asked[..4].copy_from_slice(&(EDGE | 0x2001).to_le_bytes());
+            f.mem.write(GuestAddr(DATA + 0x200), &asked).unwrap();
+            assert_eq!(f.ret(233, [epoll, 1, fd, DATA + 0x200, 0, 0]), 0);
+            // Waits for an edge that shows `events`.
+            let edge = |f: &mut Fixture, events: u32| {
+                let start = std::time::Instant::now();
+                loop {
+                    if f.ret(232, [epoll, DATA + 0x300, 1, 0, 0, 0]) == 1 {
+                        let mut got = [0; 4];
+                        f.mem.read(GuestAddr(DATA + 0x300), &mut got).unwrap();
+                        if u32::from_le_bytes(got) & events == events {
+                            return;
+                        }
+                    }
+                    assert!(start.elapsed().as_secs() < 10, "{case}: no {events:#x}");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            peer.write_all(&vec![7; FIRST + more]).unwrap();
+            let queued = |f: &mut Fixture| {
+                assert_eq!(f.ret(16, [fd, 0x541b, DATA + 0x400, 0, 0, 0]), 0);
+                let mut n = [0; 4];
+                f.mem.read(GuestAddr(DATA + 0x400), &mut n).unwrap();
+                u32::from_le_bytes(n) as usize
+            };
+            while queued(&mut f) != FIRST {
+                std::thread::yield_now();
+            }
+            // What it may hold past the limit is all it gets.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            while f.ret(232, [epoll, DATA + 0x300, 1, 0, 0, 0]) != 0 {}
+            assert_eq!(queued(&mut f), FIRST, "{case}");
+            if more != 0 {
+                if by_a_close {
+                    // One byte too few comes back first.
+                    meter.give(FIRST as u64 - 1);
+                    assert_eq!(f.ret(232, [epoll, DATA + 0x300, 1, 0, 0, 0]), 0);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    assert_eq!(queued(&mut f), FIRST, "{case}");
+                    f.ret(CLOSE, [from, 0, 0, 0, 0, 0]);
+                    f.ret(CLOSE, [to, 0, 0, 0, 0, 0]);
+                } else {
+                    meter.give(FIRST as u64 + 0x1000);
+                }
+                edge(&mut f, 1);
+                while queued(&mut f) != FIRST + more {
+                    std::thread::yield_now();
+                }
+                while f.ret(232, [epoll, DATA + 0x300, 1, 0, 0, 0]) != 0 {}
+            }
+            // The end needs no memory and no reader.
+            drop(peer);
+            edge(&mut f, 0x2001);
+        }
+    }
+}

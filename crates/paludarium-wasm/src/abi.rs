@@ -636,15 +636,12 @@ pub extern "C" fn net_failed(id: u32, errno: u32) -> i32 {
     let Some(stream) = paludarium_host::wasm_net::stream(id) else {
         return -1;
     };
-    // What it took to send will not go.
-    stream.driver_holds(0);
     stream.fail(paludarium_types::Errno(i32::try_from(errno).unwrap_or(5)));
     0
 }
-/// Adds received bytes, all the coordinator holds for the stream, the first
-/// of which came `first_ms` on the emulator's monotonic clock and the last
-/// `ago_ms` before now; returns how many fitted. The rest waits with the
-/// coordinator, and counts against the memory limit all the same.
+/// Adds received bytes, the first of which came `first_ms` on the
+/// emulator's monotonic clock and the last `ago_ms` before now; returns how
+/// many fitted (the rest waits).
 #[unsafe(no_mangle)]
 pub extern "C" fn net_receive_at(id: u32, buffer: u32, first_ms: f64, ago_ms: f64) -> i32 {
     let (Some(stream), Some(data)) = (paludarium_host::wasm_net::stream(id), bytes(buffer)) else {
@@ -657,7 +654,7 @@ pub extern "C" fn net_receive_at(id: u32, buffer: u32, first_ms: f64, ago_ms: f6
             0
         }
     };
-    i32::try_from(stream.arrived(&data, ns(ago_ms), ns(first_ms))).unwrap_or(i32::MAX)
+    i32::try_from(stream.receive_arrived(&data, ns(ago_ms), ns(first_ms))).unwrap_or(i32::MAX)
 }
 /// The peer ended its side.
 #[unsafe(no_mangle)]
@@ -668,30 +665,13 @@ pub extern "C" fn net_end(id: u32) -> i32 {
     stream.end();
     0
 }
-/// How many bytes the coordinator may read from the connection now
-/// (`Stream::wants`); 0 while it is to read none, until it is kicked.
-#[unsafe(no_mangle)]
-pub extern "C" fn net_wants(id: u32) -> u32 {
-    paludarium_host::wasm_net::stream(id).map_or(0, |stream| {
-        u32::try_from(stream.wants()).unwrap_or(u32::MAX)
-    })
-}
-/// The host has `count` more of the bytes taken to send, which count
-/// against the memory limit until then.
-#[unsafe(no_mangle)]
-pub extern "C" fn net_sent(id: u32, count: u32) {
-    if let Some(stream) = paludarium_host::wasm_net::stream(id) {
-        stream.sent(count as usize);
-    }
-}
-/// Takes up to `max` bytes to send, as a buffer; 0 when none wait. They
-/// count until [`net_sent`] says that they went.
+/// Takes up to `max` bytes to send, as a buffer; 0 when none wait.
 #[unsafe(no_mangle)]
 pub extern "C" fn net_take(id: u32, max: u32) -> u32 {
     let Some(stream) = paludarium_host::wasm_net::stream(id) else {
         return 0;
     };
-    let data = stream.take_held(max as usize);
+    let data = stream.take(max as usize);
     if data.is_empty() {
         0
     } else {

@@ -350,6 +350,8 @@ struct TestHost {
     /// Whether a connection the guest starts is open at once, as the host's
     /// own can be before the guest's connect returns.
     open_at_once: std::sync::atomic::AtomicBool,
+    /// Whether the guest's connections are the machine's own.
+    native: std::sync::atomic::AtomicBool,
     /// What the host's routes give as the source address, once a test sets
     /// it; unset, the host cannot tell.
     route: Mutex<Option<Result<core::net::IpAddr, Errno>>>,
@@ -367,6 +369,9 @@ impl Host for TestHost {
         address: core::net::SocketAddr,
         memory: Option<Arc<dyn paludarium_host::net::Memory>>,
     ) -> Result<Arc<paludarium_host::net::Stream>, Errno> {
+        if self.native.load(Ordering::SeqCst) {
+            return paludarium_host::NativeHost::new().connect(address, memory);
+        }
         let stream = paludarium_host::net::Stream::new(address);
         if let Some(memory) = memory {
             stream.set_memory(memory);
@@ -10893,7 +10898,7 @@ fn an_epoll_lists_a_host_connection_at_the_time_its_bytes_came() {
         assert_eq!(f.put(a, 1), 8);
         f.host.now.store(1_000_003_000, Ordering::SeqCst);
         let stream = f.host.streams.lock().unwrap()[0].clone();
-        assert_eq!(stream.arrived(b"x", 2_000, 1_000_001_000), 1);
+        assert_eq!(stream.receive_arrived(b"x", 2_000, 1_000_001_000), 1);
         assert_eq!(f.poll(e, 0), 2, "watched first: {watched_first}");
         let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
         assert_eq!((f.data(), second), (1, 2), "watched first: {watched_first}");
@@ -11081,7 +11086,7 @@ fn late_bytes_from_the_host_go_before_room_found_since() {
     let stream = f.host.streams.lock().unwrap()[0].clone();
     assert_eq!(stream.take(100).len(), 100);
     f.host.now.store(1_000_004_000, Ordering::SeqCst);
-    assert_eq!(stream.arrived(b"x", 3_000, 1_000_001_000), 1);
+    assert_eq!(stream.receive_arrived(b"x", 3_000, 1_000_001_000), 1);
     assert_eq!(f.poll(e, 0), 2);
     let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
     assert_eq!((f.data(), second), (1, 2));
@@ -11218,7 +11223,7 @@ fn one_rule_holds(turns: &[Turn], edge: bool, machines: usize) {
         let mut given = Vec::new();
         match turn {
             Turn::Receive => {
-                let receive = || stream.arrived(b"x", 2_500, now - 2_500);
+                let receive = || stream.receive_arrived(b"x", 2_500, now - 2_500);
                 let taken = if machines > 1 {
                     std::thread::scope(|s| s.spawn(receive).join().unwrap())
                 } else {
@@ -11271,7 +11276,7 @@ fn late_bytes_from_the_host_leave_the_place_a_shutdown_gave() {
     assert_eq!(f.ret(48, [fd, 1, 0, 0, 0, 0]), 0);
     f.host.now.store(1_000_004_000, Ordering::SeqCst);
     let stream = f.host.streams.lock().unwrap()[0].clone();
-    assert_eq!(stream.arrived(b"x", 3_000, 1_000_001_000), 1);
+    assert_eq!(stream.receive_arrived(b"x", 3_000, 1_000_001_000), 1);
     assert_eq!(f.poll(e, 0), 2);
     let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
     assert_eq!((f.data(), second), (2, 1));

@@ -3452,21 +3452,22 @@ still follow 7.0 and are moving to master
   with data from outside it: this is stricter on purpose, since the limit
   protects the host. So that its reader always goes on, each such connection
   may hold 16 KiB past a full limit, and no more; its data then comes that
-  much at a time. The bytes received count from when paludarium has them from
-  the host until the guest reads them, and those to send from the guest's write
-  until the host's socket has them; through a [relay](./relay), until the relay
-  has written them to the peer, up to 256 KiB of a connection. The storage kept
-  for the bytes received counts whole, also what a flowing connection keeps for
-  those to come, which is given back near the limit and once none came for
+  much at a time. The guest hears that the peer ended its side, or reset the
+  connection, once it holds all that came before. The bytes received count from
+  when paludarium has them from the host until the guest reads them, and those
+  to send from the guest's write until the host's socket has them. The storage
+  they are kept in counts whole, also what a flowing connection keeps for the
+  bytes to come, which is given back near the limit and once none came for
   10 ms. Not counted is what each connection to the host costs whatever it
-  carries: natively the 64 KiB its receiving thread reads into, and the stacks
-  of its threads. So with many connections
+  carries: the 64 KiB its receiving thread reads into, and the stacks of its
+  threads. So with many connections
   under a small limit a program can end as it next needs a page of memory. So
   it does in a small cgroup on Linux 7.4, but not at the same limit. A program
   that let 1000 connections wait with 100 bytes each ran to its end under
   3.9 MiB here and needed 7.1 MiB there, where Linux counts the connections
   themselves too; with 64 KiB each it needed 68 MiB here and 50 MiB there. Not
-  counted yet are the messages of a netlink dump still to come, those
+  counted yet are the bytes of a connection to the host in the WebAssembly
+  package, the messages of a netlink dump still to come, those
   `mq_notify` queues on a netlink socket, and what a UDP socket gathers with
   `UDP_CORK` or `MSG_MORE`; this is being implemented.
 - **Netlink dumps beside other data**: as in Linux master, the next part of
@@ -3518,8 +3519,9 @@ still follow 7.0 and are moving to master
   raise (`/proc/sys/kernel/threads-max`, `/proc/sys/fs/nr_open`). An embedder
   that runs an untrusted program has to set them, or it could use up the
   host's memory. The memory limit counts the guest's pages and the
-  bytes waiting in its sockets, not file contents, pipe buffers or the
-  emulator's own memory
+  bytes waiting in its sockets (in the WebAssembly package not those of a
+  connection to the host), not file contents, pipe buffers or the emulator's
+  own memory
   ([command line](./cli), [Rust](./rust),
   [JavaScript](./javascript#run-options)).
 - Automated Safari tests on CI sometimes fail to start a session: safaridriver

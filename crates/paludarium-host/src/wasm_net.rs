@@ -61,10 +61,15 @@ pub fn lookup(id: u32) -> Option<Arc<Lookup>> {
 }
 /// Forgets handle `id`: the coordinator is done with its socket or lookup.
 pub fn release(id: u32) {
-    ENTRIES
+    let entry = ENTRIES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&id);
+    // What it took to send has gone with its socket, and nothing more comes.
+    if let Some(Entry::Stream(stream)) = entry {
+        stream.driver_holds(0);
+        stream.receiver_ends(Ok(false));
+    }
 }
 
 struct Coordinated(u32);
@@ -80,8 +85,14 @@ impl Driver for Coordinated {
     }
 }
 
-pub(crate) fn connect(address: SocketAddr) -> Result<Arc<Stream>, Errno> {
+pub(crate) fn connect(
+    address: SocketAddr,
+    memory: Option<Arc<dyn crate::net::Memory>>,
+) -> Result<Arc<Stream>, Errno> {
     let stream = Stream::new(address);
+    if let Some(memory) = memory {
+        stream.set_host_memory(memory);
+    }
     let id = register(Entry::Stream(Arc::clone(&stream)))?;
     stream.set_driver(Arc::new(Coordinated(id)));
     let text = address.to_string();

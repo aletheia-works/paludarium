@@ -1,17 +1,19 @@
 // The guest's network on Node.js: the coordinator connects for the guest
 // to what `network.allow` names, and its DNS stub answers allowed names from
-// Node's resolver. Two freestanding guests talk to a server this test runs.
+// Node's resolver. Freestanding guests talk to a server this test runs. Under
+// limits.memory the same is asked of a connection through a relay.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
 import { createPaludarium } from "../index.mjs";
-import { DNS, TCP, data, elf, hex, query } from "./wasm-network-guests.mjs";
+import { startRelay } from "../relay.mjs";
+import { DNS, SENDER, TCP, data, elf, hex, query, steps } from "./wasm-network-guests.mjs";
 
-async function run(runtime, program, network) {
-  const guest = runtime.run({ program: "/guest", files: { "/guest": program }, network });
-  const chunks = [];
-  for await (const chunk of guest.stdout) chunks.push(...chunk);
-  return { status: await guest.exited, stdout: Uint8Array.from(chunks) };
+async function run(runtime, program, network, limits) {
+  const guest = runtime.run({ program: "/guest", files: { "/guest": program }, network, ...(limits && { limits }) });
+  // Both at once: a run that fails rejects `exited`, which nobody would wait for yet.
+  const [stdout, status] = await Promise.all([Array.fromAsync(guest.stdout), guest.exited]);
+  return { status, stdout: new Uint8Array(Buffer.concat(stdout)) };
 }
 
 test("a guest connects only to what network.allow names", async (t) => {
@@ -44,6 +46,136 @@ test("a guest connects only to what network.allow names", async (t) => {
   }
   // The launcher still runs guests after them.
   assert.deepEqual((await run(runtime, program, { allow: [`127.0.0.1:${port}`] })).status, { kind: "exited", code: 0 });
+});
+
+const KIB = 1024, MIB = 1024 * KIB;
+/** Both ways to a server on 127.0.0.1:`port`: from this process, and through a relay. */
+async function ways(t, port) {
+  const allow = [`127.0.0.1:${port}`], relay = await startRelay({ host: "127.0.0.1", port: 0, allow });
+  t.after(() => relay.close());
+  return [["direct", { allow }], ["relay", { allow, relay: { url: relay.url } }]];
+}
+/** A server on 127.0.0.1 that gives each connection to `handler`; its port. */
+async function serve(t, handler) {
+  const open = new Set(), server = createServer({ allowHalfOpen: true }, socket => {
+    open.add(socket); socket.on("close", () => open.delete(socket)); socket.on("error", () => {}); handler(socket);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { for (const socket of open) socket.destroy(); server.close(); });
+  return server.address().port;
+}
+async function launcher(t) {
+  const runtime = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url) });
+  t.after(() => runtime.dispose());
+  return runtime;
+}
+/**
+ * A server for guests of two connections: `peer(socket, settled)` has the first, and the second gets a byte
+ * once that called `settled` and the host was given time to see it, and another later.
+ */
+function pairs(t, peer) {
+  let first;
+  return serve(t, socket => {
+    socket.resume();
+    if (!first) { first = new Promise(resolve => peer(socket, resolve)); return; }
+    void first.then(() => { for (const after of [500, 1000]) setTimeout(() => socket.write("x"), after); });
+    first = undefined;
+  });
+}
+
+test("what waits for a guest that reads nothing counts, past the limit by 16 KiB at most", { timeout: 60_000 }, async (t) => {
+  const port = await pairs(t, (socket, settled) => { socket.write(new Uint8Array(4 * MIB)); settled(); });
+  const runtime = await launcher(t), wait = [["o", 0], ["o", 1], ["r", 1, 1]];
+  for (const [way, network] of await ways(t, port)) {
+    // With room the whole buffer fills; a little of it is the guest's own.
+    for (const [memory, waits] of [[64 * KIB, 80 * KIB], [160 * KIB, 176 * KIB], [16 * MIB, 256 * KIB]]) {
+      const { status } = await run(runtime, steps(port, [...wait, ["f", 0, waits], ["x"]]), network, { memory });
+      assert.deepEqual(status, { kind: "exited", code: 0 }, `${way} ${memory}`);
+    }
+    // It leaves the guest that much less.
+    for (const [bytes, status] of [[MIB - 384 * KIB, { kind: "exited", code: 0 }], [MIB - 192 * KIB, { kind: "signaled", signal: 9 }]]) {
+      assert.deepEqual((await run(runtime, steps(port, [...wait, ["m", 0, bytes], ["x"]]), network, { memory: MIB })).status, status, `${way} ${bytes}`);
+    }
+  }
+});
+
+test("whatever becomes of a connection, its peer goes on and nothing of it counts", { timeout: 120_000 }, async (t) => {
+  const memory = 4 * MIB, end = socket => socket.end();
+  // What the peer does, and calls `settled` once the host has all of that from it.
+  const send = (bytes, then) => (socket, settled) => { socket.once("finish", settled); socket.write(new Uint8Array(bytes), () => { if (then) then(socket); else settled(); }); };
+  // A reset once the guest has sent something, or its end has come.
+  const reset = (bytes, after) => (socket, settled) => { socket.write(new Uint8Array(bytes)); socket.once(after, () => { socket.resetAndDestroy(); settled(); }); };
+  const LONG = 64 * KIB;
+  const cases = [
+    // Read whole, to an idle peer: also where the last read filled its buffer.
+    ...[1, 16 * KIB, 16 * KIB + 616, 80 * KIB, 100_000, 5 * LONG].map(bytes => [`${bytes} read, idle`, send(bytes), [["r", 0, bytes]], bytes > LONG ? LONG : 0]),
+    // The buffer fills before the guest reads any. What is left is at the host by then: a byte that waited, one read
+    // while nothing might count, four short reads and long ones, the last of which leaves another under way. It
+    // counts alone: the storage of what came goes back.
+    ...[1, 2, 3].map(reads => [`${reads} long reads, idle`, (socket, settled) => { socket.write(new Uint8Array(256 * KIB + 2 + (1 + reads) * LONG)); settled(); }, [["r", 1, 1], ["r", 0, 256 * KIB + 2 + (1 + reads) * LONG]], LONG]),
+    ["read to the end", send(300_000, end), [["e", 0]]],
+    ["read to the end, and closed", send(300_000, end), [["e", 0], ["c", 0]]],
+    ["read, then reset", reset(20_000, "data"), [["r", 0, 20_000], ["s", 0, 1]]],
+    // Closed while more comes, also with the sending shut before, or with nothing read at all.
+    ["closed", send(8 * MIB, end), [["r", 0, 1000], ["c", 0]]],
+    ["closed at once", send(8 * MIB, end), [["c", 0]]],
+    ["shut and closed", send(8 * MIB, end), [["r", 0, 1000], ["h", 0], ["c", 0]]],
+    ["closed, idle", send(1 * MIB), [["r", 0, 1000], ["c", 0]]],
+    ["closed, then reset", reset(100_000, "end"), [["r", 0, 1000], ["c", 0]]],
+    ["sent, and closed", (socket, settled) => { let got = 0; socket.on("data", chunk => { got += chunk.length; if (got === 128 * KIB) settled(); }); socket.on("end", () => end(socket)); }, [["s", 0, 64 * KIB], ["s", 0, 64 * KIB], ["c", 0]]],
+  ];
+  const runtime = await launcher(t);
+  const attempt = async (network, port, acts, left) => (await run(runtime, steps(port, [["o", 0], ["o", 1], ...acts, ["r", 1, 1], ["m", 0, memory - left], ["x"]]), network, { memory })).status;
+  // What the guest needs itself, with its buffer in use.
+  const quiet = await pairs(t, (socket, settled) => { socket.write(new Uint8Array(LONG)); settled(); }), [[, direct]] = await ways(t, quiet);
+  let own = LONG;
+  while ((await attempt(direct, quiet, [["r", 0, LONG], ["c", 0]], own)).kind !== "exited") { own += 4 * KIB; assert.ok(own < 256 * KIB); }
+  await Promise.all(cases.flatMap(([name, peer, acts, kept = 0]) => [0, 1].map(async index => {
+    const port = await pairs(t, peer), [way, network] = (await ways(t, port))[index];
+    assert.deepEqual(await attempt(network, port, acts, own + 8 * KIB + (index ? 0 : kept)), { kind: "exited", code: 0 }, `${way}: ${name}`);
+  })));
+});
+
+test("a long reply comes whole under any limits.memory the guest runs in", { timeout: 120_000 }, async (t) => {
+  const reply = Uint8Array.from({ length: 300_000 }, (_, i) => i % 251);
+  const port = await serve(t, socket => { socket.on("end", () => socket.end(reply)); socket.resume(); });
+  // The guest writes to the page it reads into (movb $0, 0x402020) before it connects, and the server answers
+  // once the guest has sent all: what comes then takes no room the guest still needs.
+  const runtime = await launcher(t), program = elf(hex(`c604252020400000${TCP}`), data(port));
+  for (const [way, network] of await ways(t, port)) {
+    let pages = 0, result;
+    while (result?.status.kind !== "exited") {
+      assert.ok(++pages < 256);
+      try { result = await run(runtime, program, network, { memory: pages * 4 * KIB }); } catch (error) { assert.equal(error.kind, "invalid-program"); }
+    }
+    for (const memory of [pages * 4 * KIB, (pages + 4) * 4 * KIB, 1 << 30]) {
+      const { status, stdout } = await run(runtime, program, network, { memory });
+      assert.deepEqual(status, { kind: "exited", code: 0 }, `${way} ${memory}`);
+      assert.ok(Buffer.from(stdout).equals(Buffer.from(reply)), `${way} ${memory}: ${stdout.length} bytes`);
+    }
+  }
+});
+
+test("a guest that sends without a pause has only what waits counted", { timeout: 60_000 }, async (t) => {
+  // SENDER 2000 times (mov $2000, %ebx) 64 KiB (mov $65536, %edx) with no sleep (nop for its syscall): far more than
+  // the limit, which a full send buffer fits in.
+  const port = await serve(t, socket => socket.resume()), runtime = await launcher(t);
+  const program = elf(hex(SENDER.replace("bb64000000", "bbd0070000").replace("bae8030000", "ba00000100").replace("31f60f05", "31f69090")), Buffer.concat([data(port), Buffer.alloc(65536)]));
+  await Promise.all((await ways(t, port)).map(async ([way, network]) => {
+    assert.deepEqual((await run(runtime, program, network, { memory: MIB })).status, { kind: "exited", code: 0 }, way);
+  }));
+});
+
+test("a guest that only sends hears of a reset behind bytes it does not read", { timeout: 60_000 }, async (t) => {
+  // More than the receive buffer holds, then a reset once the guest sent something: SENDER exits with the errno of its send.
+  // It sends 1000 times (mov $1000, %ebx): with its window full, macOS takes 200 ms to tell of the reset, and tells
+  // a sender of it as EPIPE: SIGPIPE.
+  const port = await serve(t, socket => { socket.write(new Uint8Array(1_000_000)); socket.once("data", () => socket.resetAndDestroy()); });
+  const runtime = await launcher(t), program = elf(hex(SENDER.replace("bb64000000", "bbe8030000")), data(port));
+  for (const [way, network] of await ways(t, port)) for (const memory of [MIB, 1 << 30, undefined]) {
+    const { status } = await run(runtime, program, network, memory && { memory });
+    assert.ok(status.code === 104 || status.signal === 13, `${JSON.stringify(status)} ${way} ${memory}`);
+  }
 });
 
 test("the DNS stub answers an allowed name from Node's resolver", async (t) => {

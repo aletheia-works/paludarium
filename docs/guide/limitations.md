@@ -3508,9 +3508,16 @@ still follow 7.0 and are moving to master
   it does in a small cgroup on Linux 7.4, but not at the same limit. A program
   that let 1000 connections wait with 100 bytes each ran to its end under
   3.9 MiB here and needed 7.1 MiB there, where Linux counts the connections
-  themselves too; with 64 KiB each it needed 70 MiB here and 50 MiB there. Not
-  counted yet are the bytes of a connection to the host in the WebAssembly
-  package, the messages of a netlink dump still to come, those
+  themselves too; with 64 KiB each it needed 70 MiB here and 50 MiB there. The
+  WebAssembly package, which has no such threads, does not count the 16 KiB it
+  reads into for each connection, nor one byte that may wait there. In a long
+  transfer it also has 64 KiB count for the next read, before any of them come;
+  where the transfer stops just as a read was full, they go on counting until
+  the next bytes, the end or the close. Through a [relay](./relay) it does not
+  count yet what waits outside the guest's sockets, up to about 256 KiB of each
+  connection either way: bytes that came and find no room at the limit, and
+  bytes the relay has not passed on to the peer. Not counted yet, either,
+  are the messages of a netlink dump still to come, those
   `mq_notify` queues on a netlink socket, and what a UDP socket gathers with
   `UDP_CORK` or `MSG_MORE`; this is being implemented.
 - **Netlink dumps beside other data**: as in Linux master, the next part of
@@ -3562,10 +3569,8 @@ still follow 7.0 and are moving to master
   raise (`/proc/sys/kernel/threads-max`, `/proc/sys/fs/nr_open`). An embedder
   that runs an untrusted program has to set them, or it could use up the
   host's memory. The memory limit counts the guest's pages and the
-  bytes waiting in its sockets (in the WebAssembly package not those of a
-  connection to the host), not file contents, pipe buffers or the emulator's
-  own memory
-  ([command line](./cli), [Rust](./rust),
+  bytes waiting in its sockets, not file contents, pipe buffers or the
+  emulator's own memory ([command line](./cli), [Rust](./rust),
   [JavaScript](./javascript#run-options)).
 - Automated Safari tests on CI sometimes fail to start a session: safaridriver
   times out launching Safari, or the launched Safari never becomes ready. The

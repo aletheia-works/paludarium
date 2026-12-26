@@ -636,8 +636,26 @@ pub extern "C" fn net_failed(id: u32, errno: u32) -> i32 {
     let Some(stream) = paludarium_host::wasm_net::stream(id) else {
         return -1;
     };
-    stream.fail(paludarium_types::Errno(i32::try_from(errno).unwrap_or(5)));
+    // What it took to send will not go.
+    stream.driver_holds(0);
+    let error = paludarium_types::Errno(i32::try_from(errno).unwrap_or(5));
+    // Under a memory limit some of what came may still wait at the
+    // coordinator: the guest hears of the failure behind it, once the handle
+    // is released.
+    if stream.limited() {
+        stream.broke(error);
+    } else {
+        stream.fail(error);
+    }
     0
+}
+/// `ms` in nanoseconds; 0 for no time.
+fn time_ns(ms: f64) -> u64 {
+    if ms.is_finite() && ms > 0.0 {
+        (ms * 1_000_000.0) as u64
+    } else {
+        0
+    }
 }
 /// Adds received bytes, the first of which came `first_ms` on the
 /// emulator's monotonic clock and the last `ago_ms` before now; returns how
@@ -647,14 +665,8 @@ pub extern "C" fn net_receive_at(id: u32, buffer: u32, first_ms: f64, ago_ms: f6
     let (Some(stream), Some(data)) = (paludarium_host::wasm_net::stream(id), bytes(buffer)) else {
         return -1;
     };
-    let ns = |ms: f64| {
-        if ms.is_finite() && ms > 0.0 {
-            (ms * 1_000_000.0) as u64
-        } else {
-            0
-        }
-    };
-    i32::try_from(stream.receive_arrived(&data, ns(ago_ms), ns(first_ms))).unwrap_or(i32::MAX)
+    i32::try_from(stream.receive_arrived(&data, time_ns(ago_ms), time_ns(first_ms)))
+        .unwrap_or(i32::MAX)
 }
 /// The peer ended its side.
 #[unsafe(no_mangle)]
@@ -665,13 +677,56 @@ pub extern "C" fn net_end(id: u32) -> i32 {
     stream.end();
     0
 }
-/// Takes up to `max` bytes to send, as a buffer; 0 when none wait.
+/// [`net_receive_at`] of bytes the coordinator read under a memory limit
+/// after [`net_wants`] or [`net_expect`] allowed as many: the stream takes
+/// them all.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_receive_all(id: u32, buffer: u32, first_ms: f64, ago_ms: f64) {
+    let (Some(stream), Some(data)) = (paludarium_host::wasm_net::stream(id), bytes(buffer)) else {
+        return;
+    };
+    stream.receive_all(&data, time_ns(ago_ms), Some(time_ns(first_ms)));
+}
+/// How many bytes the coordinator may read from the connection now under a
+/// memory limit (`Stream::wants`); 0 while it is to read none, until it is
+/// kicked.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_wants(id: u32) -> u32 {
+    paludarium_host::wasm_net::stream(id).map_or(0, |stream| {
+        u32::try_from(stream.wants()).unwrap_or(u32::MAX)
+    })
+}
+/// The next read starts, of up to `count` bytes, which count from now on
+/// (`Stream::expect`); how many do, 0 where it is to be of [`net_wants`].
+#[unsafe(no_mangle)]
+pub extern "C" fn net_expect(id: u32, count: u32) -> u32 {
+    paludarium_host::wasm_net::stream(id).map_or(0, |stream| {
+        u32::try_from(stream.expect(count as usize)).unwrap_or(u32::MAX)
+    })
+}
+/// Nothing came for a while (`Stream::quiet`).
+#[unsafe(no_mangle)]
+pub extern "C" fn net_quiet(id: u32) {
+    if let Some(stream) = paludarium_host::wasm_net::stream(id) {
+        stream.quiet();
+    }
+}
+/// The host has `count` more of the bytes taken to send, which count
+/// against the memory limit until then.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_sent(id: u32, count: u32) {
+    if let Some(stream) = paludarium_host::wasm_net::stream(id) {
+        stream.sent(count as usize);
+    }
+}
+/// Takes up to `max` bytes to send, as a buffer; 0 when none wait. They
+/// count until [`net_sent`] says that they went.
 #[unsafe(no_mangle)]
 pub extern "C" fn net_take(id: u32, max: u32) -> u32 {
     let Some(stream) = paludarium_host::wasm_net::stream(id) else {
         return 0;
     };
-    let data = stream.take(max as usize);
+    let data = stream.take_held(max as usize);
     if data.is_empty() {
         0
     } else {

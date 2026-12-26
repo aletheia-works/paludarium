@@ -154,16 +154,18 @@ test("session_take_output gives only what was written since the last call", asyn
   e.session_drop(session);
 });
 
-test("the launcher refuses a paludarium.wasm without session_take_output", async () => {
+test("the launcher refuses a paludarium.wasm without an export it needs", async () => {
   // As one of an older version, which a page may still have cached: before any guest runs.
-  const bytes = await readFile(new URL("../paludarium.wasm", import.meta.url)), name = "session_take_output";
-  for (let at = bytes.indexOf(name); at >= 0; at = bytes.indexOf(name, at)) bytes.write("session_old_output_", at);
-  const directory = await mkdtemp(join(tmpdir(), "paludarium-"));
-  try {
-    const older = join(directory, "paludarium.wasm");
-    await writeFile(older, bytes);
-    await assert.rejects(createPaludarium({ wasmUrl: pathToFileURL(older) }), { kind: "host", message: /another version/ });
-  } finally { await rm(directory, { recursive: true }); }
+  for (const name of ["session_take_output", "net_wants"]) {
+    const bytes = await readFile(new URL("../paludarium.wasm", import.meta.url));
+    for (let at = bytes.indexOf(name); at >= 0; at = bytes.indexOf(name, at)) bytes.write(name.replaceAll("_", "0"), at);
+    const directory = await mkdtemp(join(tmpdir(), "paludarium-"));
+    try {
+      const older = join(directory, "paludarium.wasm");
+      await writeFile(older, bytes);
+      await assert.rejects(createPaludarium({ wasmUrl: pathToFileURL(older) }), { kind: "host", message: /another version/ }, name);
+    } finally { await rm(directory, { recursive: true }); }
+  }
 });
 
 test("diagnostics() leaves no memory in use", () => bounded(5, 100, launcher => launcher.diagnostics()));

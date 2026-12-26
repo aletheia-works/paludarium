@@ -6930,8 +6930,8 @@ pub(crate) fn copy_range(
     } else {
         Err(Errno::EINVAL)
     };
-    // `vfs_copy_file_range` counts from here on, whatever became of it.
-    crate::io_accounting::reached();
+    // It counts from here on, whatever becomes of it.
+    crate::io_accounting::copied(*copied.as_ref().unwrap_or(&0));
     let copied = copied?;
     if copied > 0 {
         crate::permissions::remove_set_ids(&c.process.credentials, &*output.file);

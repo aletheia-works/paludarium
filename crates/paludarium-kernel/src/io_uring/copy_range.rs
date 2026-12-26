@@ -47,12 +47,12 @@ pub(super) fn prepare(sqe_flags: u8, sqe: &[u8]) -> Result<Work, Errno> {
 pub(super) fn run(c: &mut Context<'_>, ring: &Ring, copy: &Copy) -> (i32, bool) {
     let result = file_of(c, ring, copy.out.0, copy.out.1).and_then(|out| {
         let input = file_of(c, ring, copy.input.0, copy.input.1)?;
-        let count = u64::from(copy.len);
+        // Cut before its ranges are looked at, as the call's is not.
+        let count = u64::from(copy.len).min(crate::files::MAX_RW_COUNT as u64);
         crate::io_accounting::not_reached();
         let copied =
             crate::files::copy_range(c, (&input, copy.from), (&out, copy.to), count, false);
-        let ret = copied.unwrap_or_else(|e| e.to_syscall_return());
-        crate::io_accounting::account_request(c, ret);
+        crate::io_accounting::account_request(c);
         let copied = copied?;
         if copied > 0 {
             // `fsnotify_access(in)`, then `fsnotify_modify(out)`.

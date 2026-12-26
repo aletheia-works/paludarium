@@ -91,6 +91,34 @@ int main(void) {
     row("sealed", other, 0, sealed, 0, 5, 10);
     row("sealed to grow", other, 0, grown, 8, 5, 10);
     row("sealed to grow past", other, 0, grown, 10, 5, 10);
+    /* Within one file whose ranges meet at the most a copy moves, 2 GiB
+       less a page: they are looked at before it is cut to that. The file is
+       sealed, so that one past the checks is EPERM. */
+    uint32_t most = 0x7ffff000, large = 0xfffff000;
+    int one = memfd_create("one", MFD_ALLOW_SEALING);
+    if (ftruncate(one, large) || fcntl(one, F_ADD_SEALS, F_SEAL_WRITE)) return 2;
+    static const uint32_t more[] = {0, 1, 4096, 0x7fffffff};
+    for (unsigned i = 0; i < COUNT(more); i++)
+        for (int back = 0; back < 2; back++)
+            for (unsigned less = 0; less < 2; less++) {
+                char label[64];
+                int64_t far = (int64_t)most - less;
+                snprintf(label, sizeof label, "%s %lld, %u more", back ? "back" : "on", (long long)far, more[i]);
+                row(label, one, back ? far : 0, one, back ? 0 : far, most + more[i], large);
+            }
+    /* Copied, with an offset that cannot be written back. */
+    int64_t *kept = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (kept == MAP_FAILED || mprotect(kept, 4096, PROT_READ)) return 2;
+    for (int side = 0; side < 3; side++)
+        for (unsigned len = 0; len < 6; len += 5) {
+            int64_t from = 0, to = 0;
+            printf("kept %d len %u:", side, len);
+            before();
+            long r = syscall(SYS_copy_file_range, in, side == 1 ? &from : kept, out, side == 0 ? &to : kept, (size_t)len, 0u);
+            after(r < 0 ? -errno : r);
+            printf("\n");
+            if (ftruncate(out, 0)) return 2;
+        }
     struct rlimit limit;
     getrlimit(RLIMIT_FSIZE, &limit);
     limit.rlim_cur = 8;

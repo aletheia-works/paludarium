@@ -29,6 +29,9 @@ thread_local! {
     /// The read or write running on this thread reached its file's own
     /// operation ([`reached`]).
     static REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The bytes that the copy of a range running on this thread moved, once
+    /// it came to copying ([`copied`]).
+    static COPIED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Notes that every check `vfs_read` and `vfs_write` make has passed, so that
@@ -38,34 +41,57 @@ pub(crate) fn reached() {
     REACHED.set(true);
 }
 
-/// Forgets what an earlier call noted ([`reached`]), before the next one runs.
+/// Notes that a copy of a range had something to copy past the checks of
+/// `vfs_copy_file_range`, and moved `bytes`: it counts, with them, whatever
+/// its call returns in the end.
+pub(crate) fn copied(bytes: u64) {
+    COPIED.set(Some(bytes));
+}
+
+/// Forgets what an earlier call noted ([`reached`], [`copied`]), before the
+/// next one runs.
 pub(crate) fn not_reached() {
     REACHED.set(false);
+    COPIED.set(None);
+}
+
+/// What the copy of a range that just ran adds to the counts.
+fn copy_counted() -> Option<Io> {
+    COPIED.take().map(|bytes| Io {
+        rchar: bytes,
+        wchar: bytes,
+        syscr: 1,
+        syscw: 1,
+    })
 }
 
 /// Counts for the process, and none of its threads, a copy of a range that an
-/// io_uring request made, which gave `ret`: on Linux a worker's own.
-pub(crate) fn account_request(c: &Context<'_>, ret: u64) {
-    if let Some(io) = counted(326, [0; 6], ret, REACHED.replace(false)) {
+/// io_uring request made: on Linux a worker's own.
+pub(crate) fn account_request(c: &Context<'_>) {
+    if let Some(io) = copy_counted() {
         c.group.others_io(io);
     }
 }
 
 /// Counts system call `n` with `a`, which returned `ret`, for the calling
-/// thread ([`counted`]).
+/// thread ([`counted`]; `copy_file_range` as it noted itself).
 pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
     let in_file = REACHED.replace(false);
-    if let Some(io) = counted(n, a, ret, in_file) {
+    let io = match n {
+        326 => copy_counted(),
+        _ => counted(n, a, ret, in_file),
+    };
+    if let Some(io) = io {
         c.group.account_io(c.tid, io);
     }
 }
 
 /// What system call `n` with `a`, which returned `ret`, adds to the counts,
 /// as Linux's `vfs_read`, `vfs_write`, `do_readv`, `do_preadv`,
-/// `do_sendfile` and `vfs_copy_file_range` add them: the bytes it moved,
+/// `do_sendfile` add them: the bytes it moved,
 /// and the call itself once it reached the file's read or write, failing
 /// there or not; `in_file` says that an `EINVAL` came from the
-/// file's operation, and that a `copy_file_range` got as far as copying. A call refused before that is not counted: in `read` and
+/// file's operation. A call refused before that is not counted: in `read` and
 /// `write`, a descriptor that is not open for it (`EBADF`), a file with no
 /// such operation or a bad position (`EINVAL`, and `EOVERFLOW` for a count
 /// past the last byte of a file of unsigned offsets), or a buffer outside user
@@ -128,9 +154,6 @@ pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, in_file: bool) -> Option<Io
             Errno::ESPIPE,
             Errno::EOVERFLOW,
         ])),
-        // `vfs_copy_file_range` counts once there is something to copy past
-        // its checks, failing or not.
-        326 => both(in_file),
         _ => None,
     }
 }
@@ -242,10 +265,22 @@ mod tests {
         assert_eq!(counted(17, negative, failed(Errno::EOVERFLOW), false), None);
         let current = [0, 0, 0, u64::MAX, 0, 0];
         assert!(counted(327, current, 3, false).is_some());
-        // copy_file_range counts from where it copies on, failing or not.
-        let some = [0, 0, 0, 0, 5, 0];
-        assert_eq!(counted(326, some, 0, false), None);
-        assert!(counted(326, some, failed(Errno::EPERM), true).is_some());
+    }
+
+    #[test]
+    fn a_copy_of_a_range_counts_what_it_moved_once_it_copies() {
+        not_reached();
+        assert_eq!(copy_counted(), None);
+        for moved in [5, 0] {
+            copied(moved);
+            let io = copy_counted().unwrap();
+            let counts = (io.rchar, io.wchar, io.syscr, io.syscw);
+            assert_eq!(counts, (moved, moved, 1, 1));
+            assert_eq!(copy_counted(), None);
+        }
+        copied(5);
+        not_reached();
+        assert_eq!(copy_counted(), None);
     }
 
     #[test]

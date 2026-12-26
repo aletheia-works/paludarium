@@ -15218,6 +15218,23 @@ mod io_uring {
         assert_eq!((both.syscr - own.syscr, both.syscw - own.syscw), (2, 2));
         assert_eq!(f.ret(17, &[out as u64, DATA + 0x800, 64, 0]), 13);
         assert_eq!(bytes(&f, DATA + 0x800, 13), b"\0cdefg\0\0pqrst");
+        // It is cut to 2 GiB less a page before its ranges are looked at, which
+        // the call is after (`copy-range-counts`): two that meet there are not
+        // one over the other, and a sealed file is `EPERM` past the checks.
+        f.mem.write(GuestAddr(DATA + 0x80), b"m\0").unwrap();
+        let sealed = f.ret(319, &[DATA + 0x80, 2]) as i32;
+        assert_eq!(f.ret(77, &[sealed as u64, 0xffff_f000]), 0);
+        assert_eq!(f.ret(72, &[sealed as u64, 1033, 8]), 0);
+        const MOST: i64 = 0x7fff_f000;
+        for more in [0, 1, 4096] {
+            let len = MOST as u32 + more;
+            assert_eq!(one(&mut f, &r, &copy(sealed, 0, sealed, MOST, len, 0)), -1);
+            assert_eq!(one(&mut f, &r, &copy(sealed, MOST, sealed, 0, len, 0)), -1);
+            assert_eq!(
+                one(&mut f, &r, &copy(sealed, 0, sealed, MOST - 1, len, 0)),
+                -22
+            );
+        }
         // No position moves.
         assert_eq!(f.ret(8, &[input as u64, 0, 1]), 3);
         assert_eq!(f.ret(8, &[out as u64, 0, 1]), 4);

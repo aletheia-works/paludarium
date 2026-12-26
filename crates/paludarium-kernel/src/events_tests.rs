@@ -12603,3 +12603,27 @@ fn a_change_beside_a_wait_is_not_lost() {
     }
     assert_eq!(rows, (8 + 8 + 3) * 4);
 }
+
+/// A poll makes the room it needs before it first sleeps: `ENOMEM` comes
+/// then, or not at all, however the host's memory goes on.
+#[test]
+fn a_poll_that_sleeps_ends_no_more_for_want_of_memory() {
+    let mut f = Fixture::new();
+    let ring = f.ret(425, [4, DATA + 0x400, 0, 0, 0, 0]);
+    assert!((ring as i64) >= 0);
+    let input = (1u64 << 32) | ring;
+    f.mem.write(GuestAddr(DATA), &input.to_le_bytes()).unwrap();
+    let most = &crate::syscalls::MOST_WATCHED;
+    let mut poll = |room, room_asleep| {
+        most.set(room);
+        *f.host.action.lock().unwrap() = Some(Box::new(move || most.set(room_asleep)));
+        let result = f.ret(7, [DATA, 1, 25, 0, 0, 0]);
+        let slept = f.host.action.lock().unwrap().take().is_none();
+        most.set(usize::MAX);
+        (result, slept)
+    };
+    assert_eq!(poll(1, 1), (0, true));
+    assert_eq!(poll(1, 0), (0, true));
+    let full = Errno::ENOMEM.to_syscall_return();
+    assert_eq!(poll(0, 0), (full, false));
+}

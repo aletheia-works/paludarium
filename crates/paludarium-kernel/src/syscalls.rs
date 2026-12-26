@@ -2396,7 +2396,7 @@ fn poll_until(
         c,
         deadline,
         |c| poll_once(c, fds, nfds),
-        |c| poll_keys(c, fds, nfds),
+        |c, keys| poll_keys(c, fds, nfds, keys),
     );
     if result == Err(Errno(4))
         && let Some(deadline) = deadline
@@ -2441,35 +2441,47 @@ fn sys_restart_syscall(c: &mut Context<'_>, _: [u64; 6]) -> Outcome {
 /// Linux's `pollwake` filters a wake-up by its key, or another that is now
 /// ready. Then it looks at all of them (`do_poll`). Without a keyed file,
 /// every change makes it look.
+///
+/// `keys` fills the list it is given, and tells whether a keyed file is in
+/// it. The room for it, and for the one kept while the call sleeps, is made
+/// before the first sleep, and only then is `ENOMEM` the call's answer. A
+/// list that needs more later, as its entries changed meanwhile, and gets
+/// none makes the call look at all of them.
 fn wait_ready(
     c: &mut Context<'_>,
     deadline: Option<u64>,
     mut check: impl FnMut(&mut Context<'_>) -> Result<u64, Errno>,
-    mut keys: impl FnMut(&mut Context<'_>) -> Result<Option<Vec<Watched>>, Errno>,
+    mut keys: impl FnMut(&mut Context<'_>, &mut Vec<Watched>) -> Result<bool, Errno>,
 ) -> Result<u64, Errno> {
-    let mut asleep: Option<Vec<Watched>> = None;
+    let [mut before, mut now] = [Vec::new(), Vec::new()];
+    // Whether `before` holds what it went to sleep with.
+    let mut asleep = false;
+    let mut first = true;
     loop {
         // Sample the ticket and the generations before inspecting readiness,
         // so no change is lost.
         let ticket = c.files.readiness.token.value();
         crate::signalfd::waiting(c);
-        let now = keys(c)?;
-        let quiet = match (&asleep, &now) {
-            (Some(before), Some(now))
-                if before.len() == now.len() && now.iter().any(|w| w.2.is_some()) =>
-            {
-                !before
-                    .iter()
-                    .zip(now)
-                    .any(
-                        |(&(events, fd, before), &(_, _, now))| match (before, now) {
-                            (Some(before), Some(now)) => woke(events, before, now),
-                            _ => revents_by(c, fd, events as u16, false) != 0,
-                        },
-                    )
-            }
-            _ => false,
+        now.clear();
+        let keyed = match keys(c, &mut now) {
+            Err(e) if first => return Err(e),
+            keyed => keyed.unwrap_or(false),
         };
+        if std::mem::take(&mut first) && keyed {
+            make_room(&mut before, now.len())?;
+        }
+        let quiet = asleep
+            && keyed
+            && before.len() == now.len()
+            && !before
+                .iter()
+                .zip(&now)
+                .any(
+                    |(&(events, fd, before), &(_, _, now))| match (before, now) {
+                        (Some(before), Some(now)) => woke(events, before, now),
+                        _ => revents_by(c, fd, events as u16, false) != 0,
+                    },
+                );
         let past = |c: &Context<'_>| {
             deadline.is_some_and(|end| c.host.clock(ClockId::Monotonic).is_ok_and(|now| now >= end))
         };
@@ -2480,7 +2492,8 @@ fn wait_ready(
             if ready != 0 || past(c) {
                 return Ok(ready);
             }
-            asleep = now;
+            asleep = keyed;
+            std::mem::swap(&mut before, &mut now);
         }
         crate::events::wait(c, ticket, deadline)?;
     }
@@ -2519,36 +2532,41 @@ pub(crate) fn woke(events: u32, before: (u64, u64), now: (u64, u64)) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// The most entries [`poll_keys`] finds room for, as on a host whose
+    /// The most entries [`make_room`] finds room for, as on a host whose
     /// memory ends there.
     pub(crate) static MOST_WATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
-/// What a `poll` of the `nfds` entries at `fds` waits for ([`wait_ready`]):
-/// nothing for a set without a keyed file, or an array that cannot be read.
-/// `ENOMEM` where the host has no room for as many as the guest names.
-fn poll_keys(c: &Context<'_>, fds: u64, nfds: u64) -> Result<Option<Vec<Watched>>, Errno> {
-    let mut keys = Vec::new();
+/// Makes room for `more` in `keys`: `ENOMEM` where the host has none.
+fn make_room(keys: &mut Vec<Watched>, more: usize) -> Result<(), Errno> {
+    // More than any host has, so that the same line fails.
+    #[cfg(test)]
+    let more = if keys.len() + more > MOST_WATCHED.get() {
+        usize::MAX
+    } else {
+        more
+    };
+    keys.try_reserve(more).map_err(|_| Errno::ENOMEM)
+}
+
+/// Fills `keys` with what a `poll` of the `nfds` entries at `fds` waits for
+/// ([`wait_ready`]). An array that cannot be read has no keyed file.
+fn poll_keys(c: &Context<'_>, fds: u64, nfds: u64, keys: &mut Vec<Watched>) -> Result<bool, Errno> {
     for n in 0..nfds {
         let mut entry = [0u8; 8];
         let at = GuestAddr(fds.wrapping_add(n * 8));
         if c.mem.read(at, &mut entry).is_err() {
-            return Ok(None);
+            return Ok(false);
         }
         let fd = i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
         if fd < 0 {
             continue;
         }
         let events = u16::from_le_bytes([entry[4], entry[5]]);
-        #[cfg(test)]
-        if keys.len() >= MOST_WATCHED.get() {
-            return Err(Errno::ENOMEM);
-        }
-        keys.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+        make_room(keys, 1)?;
         keys.push((u32::from(events), fd, file_key(c, fd)));
     }
-    // A set without a keyed file waits as before, keeping nothing.
-    Ok(keys.iter().any(|w| w.2.is_some()).then_some(keys))
+    Ok(keys.iter().any(|w| w.2.is_some()))
 }
 
 /// The generations of the file of `fd`, if it is open and has keyed
@@ -2679,7 +2697,7 @@ fn sys_ppoll(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                     c,
                     deadline,
                     |c| poll_once(c, a[0], nfds),
-                    |c| poll_keys(c, a[0], nfds),
+                    |c, keys| poll_keys(c, a[0], nfds, keys),
                 )
             })
         });
@@ -2763,8 +2781,7 @@ fn select(
         }
     }
     let mut found = [vec![0u64; words], vec![0u64; words], vec![0u64; words]];
-    let keys = |c: &mut Context<'_>| {
-        let mut keys = Vec::new();
+    let keys = |c: &mut Context<'_>, keys: &mut Vec<Watched>| {
         for fd in 0..n {
             let (word, bit) = ((fd / 64) as usize, 1u64 << (fd % 64));
             let events = [POLLIN, POLLOUT, POLLPRI]
@@ -2776,7 +2793,7 @@ fn select(
                 keys.push((u32::from(events), fd as i32, file_key(c, fd as i32)));
             }
         }
-        Ok(keys.iter().any(|w| w.2.is_some()).then_some(keys))
+        Ok(keys.iter().any(|w| w.2.is_some()))
     };
     let count = wait_ready(
         c,

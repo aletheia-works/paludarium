@@ -41748,11 +41748,13 @@ static void dwake_end(pid_t pid, int ms) {
 /* How many more times rows that ran late are measured, in all. */
 static int dwake_again = 12;
 /* Whether a row is measured again. `start` is before the first call that the
-   row shows anything of, this is called after the last, and every time shown
-   is a multiple of 10 ms but for how late this machine ran the tasks: past
-   the sleeps in between, that is less than 3 ms in all, wherever it was. */
-static int dwake_late(int64_t start, int slept_ms) {
-    return dwake_get(0, 0).now - start >= (slept_ms + 3) * 1000000LL && dwake_again-- > 0;
+   row shows anything of, `woke` before the one that wakes the task, and this is
+   called after the last: past the sleeps up to each, in ms, this machine ran
+   the tasks less than 3 ms late, wherever it was. */
+static int dwake_late(int64_t start, int64_t woke, int to_wake, int to_end) {
+    int64_t end = dwake_get(0, 0).now;
+    int late = woke - start >= (to_wake + 3) * 1000000LL || end - start >= (to_end + 3) * 1000000LL;
+    return late && dwake_again-- > 0;
 }
 static void dwake_show(const char *when, struct dwake seen, int64_t from) {
     long runtime = dwake_ms(seen.runtime), at = dwake_ms(seen.now - from);
@@ -41858,8 +41860,13 @@ static int deadline_wake_case(void) {
                     if (how != 1) err = dwake_set(pid, k[0], k[1], k[2]);
                     struct dwake asleep = dwake_get(pid, 1);
                     usleep(waits[wait] * 1000);
+                    /* Woken past its deadline of 50 ms and before its period of
+                       100 is over, it runs only then: 40 and 10 ms later. */
+                    int held = kind && how == 1 && wait == 1 ? 40 : kind && how == 2 && wait == 0 ? 10 : 0;
+                    int slept = waits[wait] + (how == 2 ? 30 : 0);
+                    int64_t waking = dwake_get(0, 0).now;
                     struct dwake woke = dwake_wake(pid);
-                    int late = dwake_late(start, waits[wait] + (how == 2 ? 30 : 0));
+                    int late = dwake_late(start, waking, slept, slept + held);
                     dwake_end(pid, how > 2 ? 300 : 100);
                     if (late) continue;
                     long left = dwake_ms(asleep.runtime);
@@ -41900,7 +41907,7 @@ static int deadline_wake_case(void) {
             dwake_sleeps(pid);
             if (read(parts[0], part, sizeof part) != sizeof part || read(dwake_said[0], part, 1) != 1) return deadline_cut(__LINE__);
             struct dwake woke = *dwake_seen;
-            int late = dwake_late(start, 130 + 20);
+            int late = dwake_late(start, from, 130, 130 + 20);
             dwake_end(pid, 100);
             close(parts[0]), close(parts[1]), close(data[0]), close(data[1]);
             if (late) continue;

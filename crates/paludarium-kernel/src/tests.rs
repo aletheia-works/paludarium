@@ -1768,6 +1768,13 @@ fn a_copy_stops_at_the_greatest_size_of_a_file() {
         let ret = f.ret(326, &[input, offset, output, offset + 8, len, 0]);
         assert_eq!(ret, copied, "{to:#x} {len}");
     }
+    // Before the input's negative offset.
+    for (to, ret) in [(END, 27), (END - 1, 22)] {
+        f.mem.write_u64(GuestAddr(offset), -11i64 as u64).unwrap();
+        f.mem.write_u64(GuestAddr(offset + 8), to).unwrap();
+        let args = [input, offset, output, offset + 8, 5, 0];
+        assert_eq!(f.ret(326, &args), errno(Errno(ret)), "{to:#x}");
+    }
     assert!(f.thread.state.pending.is_empty());
 }
 #[test]

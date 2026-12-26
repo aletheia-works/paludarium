@@ -6879,7 +6879,8 @@ pub(crate) fn copy_range(
         } else {
             limit_room(c, to)?
         });
-        // Then the greatest size of a file (`generic_write_check_limits`).
+        // Then the greatest size of a file (`generic_write_check_limits`),
+        // before a negative offset of the input is refused.
         count = count.min(match i64::MAX as u64 - to {
             0 => return Err(Errno(27)), // EFBIG
             room => room,

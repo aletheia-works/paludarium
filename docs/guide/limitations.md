@@ -1871,7 +1871,12 @@ still follow 7.0 and are moving to master
   An eventfd registered with
   `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs
   on an io-wq worker here; Linux counts those that do, such as those of
-  most `IORING_OP_FSYNC` requests. With `IORING_SETUP_DEFER_TASKRUN`, the count for
+  most `IORING_OP_FSYNC` and all `IORING_OP_COPY_FILE_RANGE` requests.
+  For the same reason, a request that Linux hands to a worker (an
+  `IORING_OP_SPLICE`, an `IORING_OP_COPY_FILE_RANGE`, a read with
+  `IOSQE_ASYNC`) waits for the answer to its `FAN_ACCESS_PERM` in the thread
+  that submits it: a thread that would answer it itself waits for good.
+  This is being added. With `IORING_SETUP_DEFER_TASKRUN`, the count for
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after
   an RCU grace period (`IOU_F_TWQ_IN_WAKE`). A task's restrictions

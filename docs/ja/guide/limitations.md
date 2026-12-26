@@ -1461,7 +1461,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   見えるのは、そうした要求のリンクの残りが待ち、その間にスレッドの資格情報が変わるときだけです。
   `IORING_REGISTER_EVENTFD_ASYNC` で
   登録した eventfd は完了を数えません。ここでは io-wq のワーカーで動く要求がないからです。Linux は
-  多くの `IORING_OP_FSYNC` の完了のように、ワーカーで動いた要求の完了を数えます。
+  多くの `IORING_OP_FSYNC` や、すべての `IORING_OP_COPY_FILE_RANGE` の完了のように、ワーカーで
+  動いた要求の完了を数えます。同じ理由で、Linux ならワーカーに渡す要求（`IORING_OP_SPLICE`、
+  `IORING_OP_COPY_FILE_RANGE`、`IOSQE_ASYNC` の付いた読み込み）は、`FAN_ACCESS_PERM` の答えを、
+  投入したスレッドの中で待ちます。そのスレッドが自分で答えるプログラムは、待ったままになります。
+  実装中です。
   `IORING_SETUP_DEFER_TASKRUN` で、起床（ファイルの準備ができること）がリングのリストに入れた
   タスクワークの分は、すぐに数えます。テストの runner のカーネルは、Linux master と同じく、RCU の
   猶予期間の後に数えます（`IOU_F_TWQ_IN_WAKE`）。タスクの制限は、Linux master と同じく、

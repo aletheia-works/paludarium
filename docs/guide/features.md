@@ -210,8 +210,10 @@ kernel.
 
 - `copy_file_range` copies between two regular files on one mount (`EXDEV`
   across mounts), stopping at the input's end, with Linux's checks in order
-  (`EISDIR`, `EINVAL`, `EBADF`, `EOVERFLOW`, and `EINVAL` for an overlap in
-  one file); `RLIMIT_FSIZE` counts only when there is something to copy.
+  (`EISDIR`, `EINVAL`, `EBADF`, `EOVERFLOW`, `EFBIG` from the greatest size
+  of a file, 2⁶³ - 1 bytes, on, `EINVAL` for an overlap in one file, and
+  `EINVAL` for a negative offset); it stops at that size. `RLIMIT_FSIZE` and
+  that size count only when there is something to copy.
   `sendfile` reads a regular file into any writable file; into a
   pipe it is a `splice`, as Linux's `splice_file_to_pipe`: once the pipe has
   room it takes what fits and does not wait for more, waiting first only

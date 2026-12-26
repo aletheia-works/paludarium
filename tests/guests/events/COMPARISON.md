@@ -2,7 +2,7 @@
 
 ## Catalog
 
-raw Linux ABI guestは0〜104の105件、Rust target guest timer/unixの2件、計107件を固定する。元69件のgreen source aeb7d59c8c611bc3120380ea60707e0369dfa683と品質証拠は歴史として保持する。追加67〜81はET未読追加writeとpwait一時mask境界のnative先行観測待ちであり、製品修正前にfixture-only CIで期待を取得する。保存期待fixtureは作らない。
+raw Linux ABI guestは0〜108の109件、Rust target guest timer/unixの2件、計111件を固定する。元69件のgreen source aeb7d59c8c611bc3120380ea60707e0369dfa683と品質証拠は歴史として保持する。追加67〜81はET未読追加writeとpwait一時mask境界のnative先行観測待ちであり、製品修正前にfixture-only CIで期待を取得する。保存期待fixtureは作らない。
 
 | ID | ケース | 比較 |
 | --- | --- | --- |
@@ -108,9 +108,13 @@ raw Linux ABI guestは0〜104の105件、Rust target guest timer/unixの2件、�
 | 99 | epoll_order_datagram_shutdown_and_broken_pipe | UDPとAF_UNIX datagramを出力だけのETで足した直後のイベントの数と自分のshutdown、読み手のないpipeの書き手のpollとepollのPOLLERR |
 | 100 | epoll_inet_errors_and_read_shutdown | UDPの送信時刻の記録と閉じたポートへの送信のエラーがET待ちに並ぶ位置、読み切ったTCPとUDPのSHUT_RDのイベント。97、99、100はエミュレータに127.0.0.1を許す |
 | 101 | epoll_table_of_wake_ups | ファイルの種類（eventfd、pipeの両端、AF_UNIXのstream、seqpacket、datagram、timerfd）×待つイベント7通り×LT、ET、ONESHOT×maxevents 1と4×起き方5通り。各wait 2バイトでイベント数、順、内容（イベントごとに1ビット）。パイプとソケットのEPOLLRDNORMとEPOLLWRNORMは除く（limitations.md） |
-| 102 | epoll_table_of_wake_ups_outside | 同じ表をUDP、TCP、疑似端末のslaveとパケットモードのmasterで。ソケットのEPOLLRDNORMとEPOLLWRNORM、UDPの出力をETで待つものは除く（limitations.md） |
+| 102 | epoll_table_of_wake_ups_outside | 同じ表をUDP、TCP、疑似端末のslaveとパケットモードのmasterで。ソケットのEPOLLRDNORMとEPOLLWRNORMは除く（limitations.md） |
 | 103 | epoll_wakes_whatever_it_waits_for | 未接続のUDP、listener、AF_UNIXの相手と自分のshutdown、termiosの変更、パケットモードの制御（EPOLLPRI待ちを含む）、TCXONCの停止、待つ前に二度満了したtimerfdで、入力待ちと出力待ちのETに出るイベント。102と103もエミュレータに127.0.0.1を許す |
 | 104 | epoll_wakes_of_terminal_calls | 疑似端末のどちらかの側で呼ぶTCFLSH、TIOCPKT、TIOCSWINSZ、TCSETSW、TCSETSF、TCXONC、write、readが、masterとslaveの入力待ち、出力待ち、EPOLLWRNORM待ちのETのどれを起こすか。パケットモードの有無×残りのバイトの有無。TIOCSTIはrootでだけ動くため除く |
+| 105 | epoll_ends_of_pipes_and_connections | 最後の読み手が閉じたpipeの書き手（空、一部、満杯）と、終わったTCP接続（接続の拒否、相手のclose、リセット）のイベント。待つイベントごとに、LTとETで。続けて、足す前に満了したtimerfdが並ぶ位置 |
+| 106 | epoll_wakes_of_a_sent_datagram | UDPで送る方法と送れない場合ごとに、出力をETで待つ送り手に出るイベントと送れたバイト数。送り手の出力と受け手の入力を待つ二つ目のepollで、その順 |
+| 107 | tcp_shutdown_with_no_connection | 接続のないTCP socketのshutdown（未接続、接続の拒否、両端を閉じた後、listener、拒否の後の切断）で見えるイベント、readとwriteの結果、その後の接続。105〜107もエミュレータに127.0.0.1を許す |
+| 108 | epoll_signal_files_and_their_masks | signalfd二つを一つのepollに入れてシグナルを送り、片方のmaskを変えた後の2回のwait。LTとET、変える前のwaitの有無 |
 | timer | tokio1.54.1 multi-thread runtimeの2timer完了 | stdout/stderr/exit/timeout |
 | unix | std UnixStream::pair双方向write/read | stdout/stderr/exit/timeout |
 
@@ -126,6 +130,6 @@ raw Linux ABI guestは0〜104の105件、Rust target guest timer/unixの2件、�
 
 初回64 Cケース成功後のRust adapter、getrandomとmusl clone flagの接続を経て、Tokio timer/UnixStreamと追加backpressure3件を含むLinux69件が成功した。backpressure製品動作は追加64〜66のnative先行取得と親goの後に実装した。fillは64KiB単位1024回、drainは2048回で有限。OSのsend-buffer設定に依存するqueue容量やshort writeの具体バイト数は比較せず、飽和errno、部分成功、OUTの遷移、drainによる進捗という関係を比較する。これはゲストへの資源上限追加ではなくfixture自身の有限境界である。
 
-case66はclone共有Threadがrelease atomicを受けてpeerをdrainし、親のblocking writeを進め、clear-child-TID futexで終了を回収する。releaseはsyscall開始前なので実Host waitへの到達をこのguestだけで保証しない。実待機開始後の解除は内部Host同期テストで別に確かめた。Node/実Safariでは非threaded0〜65とunixを含め、timerと66のguest threadingはwasm境界として明示する。登録/通知競合とtimer metadataの内部同期テストは製品実装後の単体テストで検証した。現moduleのNode/実Safari結果は最終原本取得まで未検証。
+case66はclone共有Threadがrelease atomicを受けてpeerをdrainし、親のblocking writeを進め、clear-child-TID futexで終了を回収する。releaseはsyscall開始前なので実Host waitへの到達をこのguestだけで保証しない。実待機開始後の解除は内部Host同期テストで別に確かめた。登録/通知競合とtimer metadataの内部同期テストは製品実装後の単体テストで検証した。
 
-新しいobservable syscall動作が必要になれば追加guestをnative先行で取得し、この固定107ケースを削らず追加する。Wasmは0〜81のうち66を除く81 Cケース+unix=82件、既存21との合計103件を予定し、全新結果は未検証。DGRAM/SEQPACKETとネットワーク通信は承認済み対応範囲と区別する。固定ゲストプログラムのprobe全量、wasm guest Worker達成を有限結果から推測しない。
+新しいobservable syscall動作が必要になれば追加guestをnative先行で取得し、この固定111ケースを削らず追加する。これらのケースはx86-64 Linuxでだけ動く。Wasmの検査（`scripts/wasm-native-guests.py`と`packages/paludarium-wasm/tests/checks.mjs`）はencodingsと基本のguestだけを動かし、このカタログのケースは一つも動かさない。DGRAM/SEQPACKETとネットワーク通信は承認済み対応範囲と区別する。固定ゲストプログラムのprobe全量、wasm guest Worker達成を有限結果から推測しない。

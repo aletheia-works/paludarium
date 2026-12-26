@@ -2193,6 +2193,10 @@ still follow 7.0 and are moving to master
   - A traced thread that has exited, other than its process's leader, is gone
     from `/proc` and for `tgkill` (`ESRCH`) at once, though its tracer has
     not waited for it. In Linux it stays a zombie until then.
+  - A process whose threads each end with `exit` has the status of the
+    thread that is gone last. In Linux it is that of the thread that began
+    its `exit` last. The two differ when a thread is held in its exit while
+    another ends, as by a tracer in the `PTRACE_EVENT_EXIT` stop.
   - A `SIGKILL` sent while a process writes its core dump does not cut the
     dump short, and the process ends by the signal that dumped it, with 0x80.
     Linux 7.4 ends it by `SIGKILL`, without 0x80.

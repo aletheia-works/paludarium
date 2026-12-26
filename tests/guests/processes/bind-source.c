@@ -143,9 +143,8 @@ static void another(const char *of, int directory, int replaces) {
     need(directory ? rmdir(place) : unlink(place), "place");
 }
 /* The source is renamed to itself, or gets its name back from another link:
-   the mount is of it all along, with what changes before it is removed. Or the
-   other link goes last, and a new file has the name for a while, which may get
-   the number of the first one. */
+   the mount is of it all along. What changes once it has the name back is not
+   compared (docs/guide/limitations.md: "stays as it was the first time"). */
 static void itself(const char *of, int linked) {
     char source[128], other[128];
     const char *place = T "/to";
@@ -154,27 +153,23 @@ static void itself(const char *of, int linked) {
     snprintf(other, sizeof other, "%s/other", of);
     make(source, 0);
     make(place, 0);
-    printf("%s, %s:", strcmp(of, T) ? "root" : "tmpfs", linked == 2 ? "removed by another link" : linked ? "linked again" : "renamed to itself");
+    printf("%s, %s:", strcmp(of, T) ? "root" : "tmpfs", linked ? "linked again" : "renamed to itself");
     printf(" bind=%d", e(mount(source, place, NULL, MS_BIND, NULL)));
     need(stat(source, &s), "source");
     if (linked) {
+        need(chmod(source, 0711), "chmod");
         printf(" link=%d", e(link(source, other)));
         printf(" remove=%d", e(unlink(source)));
-        if (linked == 1) printf(" link=%d", e(link(other, source)));
+        printf(" link=%d", e(link(other, source)));
     } else {
         printf(" rename=%d", e(rename(source, source)));
     }
-    need(chmod(linked == 2 ? other : source, 0711), "chmod");
-    printf(" remove=%d", e(unlink(linked == 2 ? other : source)));
-    if (linked == 2) {
-        make(source, 0);
-        need(chmod(source, 0640), "chmod");
-        printf(" remove=%d", e(unlink(source)));
-    }
+    if (!linked) need(chmod(source, 0711), "chmod");
+    printf(" remove=%d", e(unlink(source)));
     look("gone", place, s.st_ino);
     roots(place);
     printf(" umount=%d\n", e(umount2(place, 0)));
-    if (linked == 1) need(unlink(other), "other");
+    if (linked) need(unlink(other), "other");
     need(unlink(place), "place");
 }
 int main(void) {
@@ -199,7 +194,7 @@ int main(void) {
                 one(of, 1, parent, 0);
             }
         for (int row = 0; row < 8; row++) another(row & 4 ? T "-root" : T, row & 1, row & 2);
-        for (int row = 0; row < 6; row++) itself(row > 2 ? T "-root" : T, row % 3);
+        for (int row = 0; row < 4; row++) itself(row & 2 ? T "-root" : T, row & 1);
         printf("end\n");
         fflush(stdout);
         _exit(0);

@@ -212,6 +212,38 @@ fn a_bind_mounts_root_is_the_file_that_was_bound() {
     }
 }
 
+/// Once a program outside removed the source, a later file by its name is not
+/// taken for it, though the host gives that one the same number, and nor is a
+/// file by another name.
+#[test]
+fn a_bind_mounts_root_is_no_file_the_host_numbers_alike() {
+    for (looked, later) in [
+        (true, "/data/file"),
+        (true, "/data/new"),
+        (false, "/data/new"),
+    ] {
+        let mut host = Folding::new(MemFs::new(), false);
+        host.reused = Some(Default::default());
+        let (fs, _) = machine_of(host);
+        put(&fs, "/data/file", b"bound");
+        put(&fs, "/tmp/to", b"");
+        fs.link(b"/data/file", b"/data/link").unwrap();
+        fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
+        let number = fs.metadata(b"/tmp/to", true).unwrap().inode;
+        for name in [b"/data/file", b"/data/link"] {
+            fs.lower.unlink(name, false).unwrap();
+        }
+        if looked {
+            assert_eq!(fs.metadata(b"/tmp/to", true).unwrap().size, 5);
+        }
+        put(&fs, later, b"another file");
+        assert_eq!(fs.metadata(later.as_bytes(), true).unwrap().inode, number);
+        fs.unlink(later.as_bytes(), false).unwrap();
+        let shown = fs.metadata(b"/tmp/to", true).unwrap().size;
+        assert_eq!(shown, 5, "{looked} {later}");
+    }
+}
+
 /// What the calls below leave, as Linux has it: the files by their numbers,
 /// the bound one 0, and the names they have.
 struct Model {
@@ -220,9 +252,8 @@ struct Model {
     names: BTreeMap<String, usize>,
     /// The name the mount's root has, or had last.
     root: String,
-    /// Whether the bound file could be told from a later one, if it has its
-    /// name back.
-    told: bool,
+    /// The mode it had when that name was first taken from it.
+    kept: Option<u32>,
 }
 impl Model {
     fn key(&self, name: &str) -> String {
@@ -255,9 +286,12 @@ impl Model {
 }
 
 /// A bind mount's root loses its name only when a call takes that from the
-/// file, and shows the status the file had then: after each three calls, by
-/// each spelling, in the mount's namespace and in another, on a host with file
-/// numbers, which it may give out again, and on one with none. The mode is changed by the name after each.
+/// file, and shows the status the file had then, also once it had the name back
+/// and lost it again, and never that of another file: after each three calls,
+/// by each spelling, in the mount's namespace and in another, on a host with
+/// file numbers, which it may give out again, and on one with none, where the
+/// status is that from when it was bound. The mode is changed by the name after
+/// each.
 #[test]
 fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
     const CALLS: [&str; 10] = [
@@ -298,12 +332,12 @@ fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
             modes: vec![0o644, 0o644],
             names: BTreeMap::from([("file".into(), 0), ("other".into(), 1)]),
             root: "file".into(),
-            told: true,
+            kept: None,
         };
         let mut possible = true;
         for (step, call) in calls.iter().chain(&["unlink"]).enumerate() {
             let (file, link) = (model.at(name), model.at("link"));
-            let bound = file == Some(0) && model.root == model.key(name);
+            let mode = model.modes[0];
             match *call {
                 "itself" if file.is_some() => {
                     by.rename(&path(name), &path(name)).unwrap();
@@ -351,9 +385,7 @@ fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
                     by.set_mode(&path("link"), mode).unwrap();
                     by.unlink(&path("link"), false).unwrap();
                     model.names.remove("link");
-                    if link != Some(0) || model.told {
-                        model.modes[link.unwrap()] = mode;
-                    }
+                    model.modes[link.unwrap()] = mode;
                 }
                 "over" if link.is_some() => {
                     by.rename(&path("link"), &path(name)).unwrap();
@@ -366,15 +398,13 @@ fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
                     }
                 }
             }
-            if bound && model.names.get(&model.root) != Some(&0) && !numbers {
-                model.told = false;
+            if model.names.get(&model.root) != Some(&0) {
+                model.kept.get_or_insert(if numbers { mode } else { 0o644 });
             }
             if let Some(file) = model.at(name) {
                 let mode = 0o600 | step as u32;
                 by.set_mode(&path(name), mode).unwrap();
-                if file != 0 || model.told {
-                    model.modes[file] = mode;
-                }
+                model.modes[file] = mode;
             }
         }
         // By its name, or by the one that shows it still, its status is the
@@ -382,16 +412,9 @@ fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
         let there = model.names.get(&model.root).copied();
         if possible && (there.is_none() || numbers && there == Some(0)) {
             let mode = fs.metadata(b"/tmp/to", true).unwrap().mode & 0o777;
-            if mode != model.modes[0] {
-                wrong.push((
-                    calls.clone(),
-                    elsewhere,
-                    name,
-                    numbers,
-                    reused,
-                    mode,
-                    model.modes[0],
-                ));
+            let right = there.map_or(model.kept.unwrap_or(0), |_| model.modes[0]);
+            if mode != right {
+                wrong.push((calls.clone(), elsewhere, name, numbers, reused, mode, right));
             }
             checked += 1;
         }

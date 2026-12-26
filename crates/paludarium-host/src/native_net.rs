@@ -127,6 +127,13 @@ fn receive_all(stream: &Stream, socket: &TcpStream) -> std::io::Result<bool> {
                 continue;
             }
         }
+        // A shutdown wakes no read that waits there, so none does.
+        #[cfg(windows)]
+        while !wait_for_some(socket, LOOK_MS) {
+            if stream.over() {
+                return Ok(false);
+            }
+        }
         let Some(n) = stream.may_read() else {
             return Ok(false);
         };
@@ -147,6 +154,37 @@ fn receive_all(stream: &Stream, socket: &TcpStream) -> std::io::Result<bool> {
             Err(e) => return Err(e),
         }
     }
+}
+/// How long the receiver of a connection on which nothing comes waits
+/// between two looks at whether it is over, in milliseconds.
+#[cfg(windows)]
+const LOOK_MS: i32 = 500;
+/// Waits until something can be read, bytes, the end or an error, for
+/// `timeout` milliseconds at most; `false` when nothing can.
+#[cfg(windows)]
+fn wait_for_some(socket: &TcpStream, timeout: i32) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    /// `WSAPOLLFD`.
+    #[repr(C)]
+    struct Polled {
+        socket: usize,
+        events: i16,
+        came: i16,
+    }
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(polled: *mut Polled, count: u32, timeout: i32) -> i32;
+    }
+    /// `POLLIN`.
+    const READABLE: i16 = 0x300;
+    let mut one = Polled {
+        socket: socket.as_raw_socket() as usize,
+        events: READABLE,
+        came: 0,
+    };
+    // SAFETY: `one` is one entry, of an open socket, and lives through the
+    // call.
+    unsafe { WSAPoll(&raw mut one, 1, timeout) != 0 }
 }
 /// How long a connection's storage is kept with nothing coming, in
 /// milliseconds.
@@ -332,7 +370,8 @@ fn send(stream: &Stream, mut socket: TcpStream) {
                 if let Err(e) = sent {
                     // The receiver may have bytes that came before, which a
                     // shutdown of both ways drops on some hosts; one that
-                    // waits for more hears of nothing else.
+                    // waits for more hears of nothing else, or on Windows
+                    // looks for itself.
                     let _ = socket.shutdown(Shutdown::Write);
                     if !stream.breaks(errno_from_net(&e), PATIENCE) {
                         let _ = socket.shutdown(Shutdown::Both);
@@ -761,7 +800,7 @@ mod tests {
     #[test]
     fn a_failed_send_comes_behind_what_came_and_ends_the_receiver() {
         use std::sync::atomic::Ordering::SeqCst;
-        for max in [None, Some(0), Some(100 * FIRST)] {
+        for max in [None, Some(crate::net::PAGE), Some(100 * FIRST)] {
             for came in [0, 1, FIRST, FIRST + 1, 3 * FIRST] {
                 for shut in [false, true] {
                     let case = format!("{max:?} {came} {shut}");
@@ -775,17 +814,15 @@ mod tests {
                         stream.set_host_memory(Arc::clone(memory) as Arc<dyn crate::net::Memory>);
                     }
                     stream.connected(None);
+                    // Queued before what comes fills the limit.
+                    stream.write(b"x").unwrap();
                     let bytes: Vec<u8> = (0..came).map(|i| (i % 251) as u8).collect();
                     peer.write_all(&bytes).unwrap();
-                    let threads = {
+                    let receiver = {
                         let (reads, reader) = (Arc::clone(&stream), socket.try_clone().unwrap());
-                        let (sends, writer) = (Arc::clone(&stream), socket.try_clone().unwrap());
-                        [
-                            std::thread::spawn(move || receive(&reads, reader)),
-                            std::thread::spawn(move || send(&sends, writer)),
-                        ]
+                        std::thread::spawn(move || receive(&reads, reader))
                     };
-                    let takes = if max == Some(0) {
+                    let takes = if max == Some(crate::net::PAGE) {
                         came.min(FIRST)
                     } else {
                         came
@@ -799,8 +836,11 @@ mod tests {
                     // Its writes fail from here on, and nothing else does.
                     socket.shutdown(Shutdown::Write).unwrap();
                     let error = errno_from_net(&(&socket).write(b"x").unwrap_err());
-                    stream.write(b"x").unwrap();
-                    for thread in threads {
+                    let sender = {
+                        let stream = Arc::clone(&stream);
+                        std::thread::spawn(move || send(&stream, socket))
+                    };
+                    for thread in [receiver, sender] {
                         until(|| thread.is_finished());
                         thread.join().unwrap();
                     }
@@ -838,8 +878,14 @@ mod tests {
         let ready = stream.readiness();
         assert!(!ready.failed && !ready.read_closed && !ready.readable);
         assert_eq!(stream.read(&mut [0; 9], false), Err(Errno::EAGAIN));
+        // Nor does a write that nothing would send succeed, or end a process
+        // for want of memory.
+        assert!(!ready.writable);
+        assert_eq!(stream.write(b"x"), Err(Errno::EAGAIN));
         stream.receive_all(&[8; 3], 0, None);
         stream.receiver_ends(Ok(true));
+        assert!(stream.readiness().writable);
+        assert_eq!(stream.write(b"x"), Err(Errno(104)));
         assert!(stream.readiness().failed);
         assert_eq!(stream.read(&mut [0; 9], false), Ok(3));
         assert_eq!(stream.read(&mut [0; 9], false), Err(Errno(104)));

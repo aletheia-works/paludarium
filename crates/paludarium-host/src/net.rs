@@ -328,6 +328,14 @@ impl State {
         }
         true
     }
+    /// Whether its sender found the connection broken, which the guest has
+    /// not heard yet.
+    fn breaks(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.breaking.is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
     /// Has the storage of the bytes received, where that counts, take `n`
     /// more: twice what it had where that fits, so that not each piece moves
     /// those before it, and else the pages it needs.
@@ -706,6 +714,8 @@ impl Stream {
             Phase::Failed(e) => Err(e),
             _ if s.send_shut || s.closed => Err(Errno::EPIPE),
             Phase::Connecting => Err(Errno::EAGAIN),
+            // Nothing sends them: a write waits for the error.
+            Phase::Open if s.breaks() => Ok(0),
             Phase::Open => Ok(s.send_limit.saturating_sub(s.sending.len())),
         }
     }
@@ -754,7 +764,8 @@ impl Stream {
         let room = s.send_limit.saturating_sub(waits);
         let ready = Readiness {
             readable: !s.received.is_empty() || s.received_end || failed,
-            writable: failed || (open && (s.send_shut || (room > 0 && room >= waits / 2))),
+            writable: failed
+                || (open && !s.breaks() && (s.send_shut || (room > 0 && room >= waits / 2))),
             read_closed: s.received_end || failed,
             write_closed: s.send_shut || s.closed,
             failed,
@@ -1151,6 +1162,13 @@ impl Stream {
             _ => {}
         }
         self.signal.notify_all();
+    }
+    /// Whether its receiver has nothing more to do: the guest has closed the
+    /// stream, or the sender found it broken.
+    #[cfg(windows)]
+    pub(crate) fn over(&self) -> bool {
+        let s = self.lock();
+        s.closed || s.breaking.is_some()
     }
     /// For a native driver's receiver: how many bytes it may read now
     /// ([`State::may_read`]); `None` once the guest has closed the stream.

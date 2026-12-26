@@ -101,7 +101,7 @@ const MEMO_STATES: usize = 1024;
 /// that calls `bpf_clone_redirect`, which a socket filter may not.
 const MAX_STACK: i64 = 2048;
 /// `BPF_MAX_VAR_OFF`.
-const MAX_VAR_OFF: i64 = 1 << 29;
+pub(crate) const MAX_VAR_OFF: i64 = 1 << 29;
 /// `BPF_MAX_VAR_SIZ`.
 const MAX_VAR_SIZE: u64 = 1 << 29;
 /// The largest number `tnum_strn` writes in decimal, `S16_MAX`,
@@ -541,7 +541,7 @@ impl<F: FnMut(i32) -> Result<MapShape, Errno>> Maps for F {
 }
 
 /// `MAX_USED_MAPS`.
-const MAX_USED_MAPS: usize = 64;
+pub(crate) const MAX_USED_MAPS: usize = 64;
 
 /// Master's `MAX_FD_ARRAY_CNT`.
 const MAX_FD_ARRAY_CNT: u32 = 4096;

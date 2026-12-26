@@ -1927,6 +1927,11 @@ enum Value {
     expect(dead_code, reason = "BPF programs use it once they run")
 )]
 impl ValueRef {
+    /// A value of `bytes`, of no map.
+    #[cfg(test)]
+    pub(crate) fn of(bytes: Vec<u8>) -> ValueRef {
+        ValueRef(Value::Cell(cell(bytes)))
+    }
     /// The `out.len()` bytes from `off`.
     pub(crate) fn read(&self, off: usize, out: &mut [u8]) -> Result<(), Errno> {
         match &self.0 {

@@ -8,8 +8,9 @@
 //! of the interpreter's own: a region (the stack, the context, a map, or a
 //! value a lookup gave) in the upper bits and the offset in it in the lower
 //! 32, with the top byte set, as a kernel address has it. The verifier
-//! lets a program move a pointer only by constants, so an address keeps its
-//! region; a load or store is checked against its region all the same, and
+//! lets a program move a pointer by less than 2^30 bytes either way, which
+//! takes it out of its region but never to a byte of another one; a load or
+//! store is checked against its region all the same, and
 //! one outside it stops the program ([`Fault`]), which the verifier should
 //! make impossible. [`crate::bpf_prog::Program::run`] panics on one in a
 //! debug build and with the `fuzzing` feature, so the unit test
@@ -344,52 +345,7 @@ pub(crate) fn run_with_cb(
     packet: &Packet<'_>,
     kernel: &mut dyn Kernel,
 ) -> Result<(u64, [u8; CB.end - CB.start]), Fault> {
-    let mut context = [0; CONTEXT_WITH_TAIL];
-    let len = u32::try_from(packet.data.len()).map_err(|_| Fault)?;
-    context[0..4].copy_from_slice(&len.to_le_bytes());
-    let skb = &packet.skb;
-    let mut put = |at: i16, value: u32| {
-        let at = at as usize;
-        context[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    };
-    put(classic::field::PKT_TYPE, skb.pkt_type);
-    put(classic::field::MARK, skb.mark);
-    put(
-        classic::field::PROTOCOL,
-        u32::from(u16::from_le_bytes(skb.protocol)),
-    );
-    put(classic::field::PRIORITY, skb.priority);
-    put(classic::field::INGRESS_IFINDEX, skb.ingress_ifindex);
-    put(classic::field::IFINDEX, skb.device.map_or(0, |d| d.0));
-    put(classic::field::HASH, skb.hash);
-    put(classic::field::GSO_SEGS, skb.gso.0);
-    put(classic::field::GSO_SIZE, skb.gso.1);
-    context[CB].copy_from_slice(&skb.cb);
-    if skb.device.is_some() {
-        let at = classic::field::DEV as usize;
-        context[at..at + 8].copy_from_slice(&address(DEVICE, 0).to_le_bytes());
-    }
-    let data = address(PACKET, 0).to_le_bytes();
-    let at = classic::field::DATA as usize;
-    context[at..at + 8].copy_from_slice(&data);
-    let paged = (packet.data.len() - packet.linear.min(packet.data.len())) as u32;
-    let at = classic::field::DATA_LEN as usize;
-    context[at..at + 4].copy_from_slice(&paged.to_le_bytes());
-    let mut m = Machine {
-        program,
-        tail: None,
-        tail_calls: 0,
-        packet,
-        kernel,
-        regs: [0; 11],
-        stack: vec![[0; STACK_SIZE]],
-        callers: Vec::new(),
-        context,
-        values: Vec::new(),
-        inner_maps: Vec::new(),
-    };
-    m.regs[1] = address(CONTEXT, 0);
-    m.regs[10] = address(STACK, STACK_SIZE as u64);
+    let mut m = Machine::new(program, packet, kernel)?;
     let r0 = m.run()?;
     let mut cb = [0; CB.end - CB.start];
     cb.copy_from_slice(&m.context[CB]);
@@ -421,6 +377,63 @@ fn width(code: u8) -> usize {
         0x08 => 2,
         0x10 => 1,
         _ => 8,
+    }
+}
+
+impl<'a, 'k> Machine<'a, 'k> {
+    /// Ready to run `program` on `packet` from its first instruction.
+    fn new(
+        program: &'a Program<'a>,
+        packet: &'a Packet<'a>,
+        kernel: &'k mut dyn Kernel,
+    ) -> Result<Self, Fault> {
+        let mut context = [0; CONTEXT_WITH_TAIL];
+        let len = u32::try_from(packet.data.len()).map_err(|_| Fault)?;
+        context[0..4].copy_from_slice(&len.to_le_bytes());
+        let skb = &packet.skb;
+        let mut put = |at: i16, value: u32| {
+            let at = at as usize;
+            context[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(classic::field::PKT_TYPE, skb.pkt_type);
+        put(classic::field::MARK, skb.mark);
+        put(
+            classic::field::PROTOCOL,
+            u32::from(u16::from_le_bytes(skb.protocol)),
+        );
+        put(classic::field::PRIORITY, skb.priority);
+        put(classic::field::INGRESS_IFINDEX, skb.ingress_ifindex);
+        put(classic::field::IFINDEX, skb.device.map_or(0, |d| d.0));
+        put(classic::field::HASH, skb.hash);
+        put(classic::field::GSO_SEGS, skb.gso.0);
+        put(classic::field::GSO_SIZE, skb.gso.1);
+        context[CB].copy_from_slice(&skb.cb);
+        if skb.device.is_some() {
+            let at = classic::field::DEV as usize;
+            context[at..at + 8].copy_from_slice(&address(DEVICE, 0).to_le_bytes());
+        }
+        let data = address(PACKET, 0).to_le_bytes();
+        let at = classic::field::DATA as usize;
+        context[at..at + 8].copy_from_slice(&data);
+        let paged = (packet.data.len() - packet.linear.min(packet.data.len())) as u32;
+        let at = classic::field::DATA_LEN as usize;
+        context[at..at + 4].copy_from_slice(&paged.to_le_bytes());
+        let mut m = Machine {
+            program,
+            tail: None,
+            tail_calls: 0,
+            packet,
+            kernel,
+            regs: [0; 11],
+            stack: vec![[0; STACK_SIZE]],
+            callers: Vec::new(),
+            context,
+            values: Vec::new(),
+            inner_maps: Vec::new(),
+        };
+        m.regs[1] = address(CONTEXT, 0);
+        m.regs[10] = address(STACK, STACK_SIZE as u64);
+        Ok(m)
     }
 }
 
@@ -1293,6 +1306,141 @@ pub(crate) mod tests {
         p.push(i(code | X, 0, 2, off, 0));
         p.push(exit());
         run_on(&p, &[]).unwrap()
+    }
+
+    /// The regions, in the order of their numbers, share none.
+    #[test]
+    fn the_regions_of_addresses_are_apart() {
+        let maps = crate::bpf_verifier::MAX_USED_MAPS as u64;
+        let mut ranges = vec![
+            STACK..STACK + 1,
+            CONTEXT..CONTEXT + 1,
+            MAPS..MAPS + maps,
+            VALUES..INNER_MAPS,
+            INNER_MAPS..CALLEES,
+        ];
+        ranges.extend((1..FRAMES).map(|f| frame_region(f)..frame_region(f) + 1));
+        ranges.extend([DEVICE..DEVICE + 1, PACKET..PACKET + 1]);
+        for pair in ranges.windows(2) {
+            assert!(pair[0].end <= pair[1].start, "{pair:?}");
+        }
+        assert!(ranges.iter().all(|r| r.start < r.end && r.end <= REGIONS));
+        // Every address is one, the last byte of the last region's too.
+        for region in ranges {
+            for offset in [0, u64::from(u32::MAX)] {
+                for region in [region.start, region.end - 1] {
+                    let at = address(region, offset);
+                    assert_eq!(at >> 56, 0xff);
+                    assert_eq!((at >> 32) & (REGIONS - 1), region);
+                    assert_eq!(at & 0xffff_ffff, offset);
+                }
+            }
+        }
+    }
+
+    /// A pointer moved as far as the verifier may let it, fixed and variable
+    /// offsets and an instruction's together, reaches the bytes of its own
+    /// region where it is in it, and no byte of any other where it is not.
+    #[test]
+    fn a_moved_pointer_reaches_no_other_region() {
+        use crate::bpf_verifier::MAX_VAR_OFF;
+        /// The greatest value a map has, an array's.
+        const LARGEST: i64 = i32::MAX as i64;
+        let far = 2 * MAX_VAR_OFF + (1 << 15) + 8;
+        // Below a region's start is past the end of any in the one before,
+        // and past its end is short of the next one's.
+        assert!((1_i64 << 32) - far > LARGEST && LARGEST + far <= 1 << 32);
+
+        let loads = BTreeMap::new();
+        let program = Program {
+            insns: &[],
+            maps: &[],
+            loads: &loads,
+        };
+        let data = [0x33; 40];
+        let mut packet = Packet::message(&data, 32);
+        packet.skb.device = Some((0x4444_4444, 0x4444));
+        let mut kernel = Quiet;
+        let mut m = Machine::new(&program, &packet, &mut kernel).unwrap();
+        // Each region's bytes tell it, but for the device's, whose are few.
+        m.context = [0x11; CONTEXT_WITH_TAIL];
+        m.stack = (0..FRAMES).map(|f| [0x80 + f as u8; STACK_SIZE]).collect();
+        let mut regions = vec![(address(CONTEXT, 0), CONTEXT_WITH_TAIL, 0x11)];
+        for f in 0..FRAMES {
+            regions.push((address(frame_region(f), 0), STACK_SIZE, 0x80 + f as u8));
+        }
+        regions.push((address(PACKET, 0), 32, 0x33));
+        for (n, len) in [1, 8, 4096, 70_000].into_iter().enumerate() {
+            let byte = 0x20 + n as u8;
+            let at = m.value(ValueRef::of(vec![byte; len]), 0).unwrap();
+            regions.push((at, len, byte));
+        }
+        for &(start, len, byte) in &regions {
+            let len = len as i64;
+            let near = [-9, -8, -4, -1, 0, 1, 2, 4, 7, 8];
+            let mut offsets: Vec<i64> = near.iter().flat_map(|n| [*n, len + n]).collect();
+            for bit in 3..=30 {
+                offsets.extend([1 << bit, -(1 << bit), len + (1 << bit)]);
+            }
+            offsets.extend([far, -far, len + far - 8]);
+            for offset in offsets {
+                let at = start.wrapping_add(offset as u64);
+                for width in [1, 2, 4, 8] {
+                    let inside = offset >= 0 && offset + width as i64 <= len;
+                    let mut out = [0; 8];
+                    let read = m.read(at, &mut out[..width]);
+                    assert_eq!(read.is_ok(), inside, "{start:x} {offset} {width}");
+                    if inside {
+                        assert_eq!(out[..width], [byte; 8][..width], "{start:x} {offset}");
+                    }
+                    // A write that is refused changes nothing, here or there.
+                    let wrote = m.write(at, &[byte; 8][..width]);
+                    assert!(inside || wrote.is_err(), "{start:x} {offset} {width}");
+                }
+                // Back where it was, it is what it was.
+                assert_eq!(at.wrapping_sub(offset as u64), start);
+            }
+        }
+    }
+
+    /// A number is no address, nor is what a 32-bit operation leaves of one,
+    /// an address without its top byte or one past the last region.
+    #[test]
+    fn what_is_no_address_reaches_nothing() {
+        let loads = BTreeMap::new();
+        let program = Program {
+            insns: &[],
+            maps: &[],
+            loads: &loads,
+        };
+        let packet = Packet::message(&[1; 8], 8);
+        let mut kernel = Quiet;
+        let mut m = Machine::new(&program, &packet, &mut kernel).unwrap();
+        m.value(ValueRef::of(vec![1; 8]), 0).unwrap();
+        let starts = [STACK, CONTEXT, VALUES, PACKET].map(|region| address(region, 0));
+        for start in starts {
+            m.read(start, &mut [0]).unwrap();
+            for at in [
+                start & 0xffff_ffff,
+                start & !SPACE,
+                start ^ 1 << 56,
+                start ^ 1 << 63,
+                !start,
+                0u64.wrapping_sub(start),
+            ] {
+                assert!(m.read(at, &mut [0]).is_err(), "{at:x}");
+                assert!(m.write(at, &[0]).is_err(), "{at:x}");
+            }
+        }
+        for at in [
+            0,
+            1,
+            4096,
+            address(PACKET, 0).wrapping_add(1 << 32),
+            u64::MAX,
+        ] {
+            assert!(m.read(at, &mut [0]).is_err(), "{at:x}");
+        }
     }
 
     #[test]

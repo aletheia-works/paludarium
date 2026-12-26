@@ -3571,7 +3571,11 @@ mod exec {
         let during = held(&k.processes);
         meanwhile(k, t, m);
         if cancelled {
-            cancellation.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Each try of the wait first clears one set before it.
+            while !child.is_finished() {
+                cancellation.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         } else {
             assert_eq!(syscall(k, t, m, 72, [fd, 1024, 2, 0, 0, 0]), 0);
         }

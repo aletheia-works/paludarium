@@ -8620,7 +8620,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `MSG_NOSIGNAL` とともに使えます。書き込みはすべて送るまで続きます。相手が
     リセットした接続は、その誤りを 1 回返し、そのあとは入力の終わりです。接続したことの
     ないソケットや、`shutdown(SHUT_WR)` のあとの送信は `EPIPE` で、`SIGPIPE` も
-    送ります。接続したことのないソケットの受信は `ENOTCONN` です。
+    送ります。接続したことのないソケットの受信は `ENOTCONN`、読み込みを閉じたあとなら
+    入力の終わりです。
   - **準備状態**：`poll`、`select`、`epoll` は Linux の `tcp_poll` と同じものを
     見ます。接続する前は切断と書き込み可能、接続している間は何もなし、データか入力の
     終わりがあれば `POLLIN`（終わりなら `POLLRDHUP` も）、送信のバッファの空きが
@@ -8639,7 +8640,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     送らずに残る分の 2 倍が低水位より小さくなってから来ます（`sk_stream_write_space`）。この `SIGIO` は、
     書き込みか poll が空きのないことを見つけたあとにだけ来ます。送るたびに、そのことは忘れられます。
     `tcp_sendmsg_locked` が `SOCKWQ_ASYNC_NOSPACE` を消すからです。
-  - **`shutdown`**、`getsockname`（接続したあとはホストのアドレスとポート）、
+  - **接続のないソケットの `shutdown`** は `ENOTCONN` ですが、待っている人を起こし、
+    覚えられます。読み込みを閉じると、ソケットは入力の終わりとして読めます
+    （`POLLIN`、`POLLRDHUP`）。あとの接続は同じように閉じた状態で始まり、`bind` した
+    ソケットなら `INET_DIAG_SHUTDOWN` がそれを示します。
+  - **接続の `shutdown`**、`getsockname`（接続したあとはホストのアドレスとポート）、
     `getpeername`、`bind`、`FIONREAD`／`SIOCINQ`、`SIOCOUTQ`。
   - **オプション**：`SO_TYPE`、`SO_DOMAIN`、`SO_PROTOCOL`、`SO_ERROR`、
     `SO_ACCEPTCONN`、`SO_KEEPALIVE`、`SO_REUSEADDR`、`SO_REUSEPORT`、`SO_SNDBUF`、

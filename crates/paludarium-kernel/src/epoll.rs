@@ -323,7 +323,8 @@ impl State {
         for key in closed {
             self.remove(key);
         }
-        found.sort_by_key(|&(key, _)| key);
+        // One found twice, ready and then woken, goes where the wake-up puts it.
+        found.sort_by_key(|(key, f)| (*key, f.at.unwrap_or(u64::MAX)));
         found.dedup_by_key(|&mut (key, _)| key);
         let mut unwoken = HashSet::new();
         for (key, Found { at, unwoken: only }) in found.drain(..) {
@@ -1315,6 +1316,22 @@ mod events_tests {
         // Once to list it and once to poll it; the others, for the check.
         assert_eq!(files[5].looks(), 2);
         assert!(files.iter().all(|file| file.looks() <= 1));
+    }
+    /// A file that a setting makes the epoll look at, ready though it has not
+    /// woken, and that wakes before the wait takes those that woke, goes where
+    /// that puts it: before one that wakes after it.
+    #[test]
+    fn a_wake_up_beside_a_look_at_all_files_keeps_its_place() {
+        let (e, files) = told(3, IN);
+        *files[0].ready.lock().unwrap() = (IN, 1, 0);
+        let [first, second] = [0, 1].map(|n| Arc::clone(&files[n]));
+        *files[2].during.lock().unwrap() = Some(Box::new(move || {
+            first.wake(IN);
+            second.wake(IN);
+        }));
+        e.hub.all_changed();
+        assert_eq!(e.collect(3), vec![(IN, 0), (IN, 1)]);
+        assert!(files[2].during.lock().unwrap().is_none());
     }
     /// Files changed and woken with no wait between ask once each, in the
     /// end: what they asked before is not kept for ever.

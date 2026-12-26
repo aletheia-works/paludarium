@@ -10325,7 +10325,8 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `MSG_NOSIGNAL`. A write goes on until all is sent. A connection the peer
     reset gives its error once, then the end of input. Sending on a socket
     that never connected, or after `shutdown(SHUT_WR)`, is `EPIPE` with
-    `SIGPIPE`; receiving on one that never connected is `ENOTCONN`.
+    `SIGPIPE`; receiving on one that never connected is `ENOTCONN`, or the
+    end of input once it is shut for reading.
   - **Readiness**: `poll`, `select` and `epoll` see what Linux's `tcp_poll`
     reports: hung up and writable before connecting, nothing while
     connecting, `POLLIN` with data or at the end of input (with
@@ -10350,7 +10351,12 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     twice what stays unsent is below it (`sk_stream_write_space`). That
     `SIGIO` comes only after a write or poll found no room, and each send
     forgets that, as `tcp_sendmsg_locked` clears `SOCKWQ_ASYNC_NOSPACE`.
-  - **`shutdown`**, `getsockname` (the host's address and port once
+  - **`shutdown`** of a socket with no connection is `ENOTCONN`, yet it
+    wakes who waits and is remembered: shut for reading, the socket is
+    readable, at the end of input (`POLLIN`, `POLLRDHUP`), a later connection
+    starts shut the same way, and `INET_DIAG_SHUTDOWN` shows it of a bound
+    socket.
+  - **`shutdown`** of a connection, `getsockname` (the host's address and port once
     connected), `getpeername`, `bind`, `FIONREAD`/`SIOCINQ` and
     `SIOCOUTQ`.
   - **Options**: `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ERROR`,

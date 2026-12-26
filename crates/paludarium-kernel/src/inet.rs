@@ -4053,6 +4053,10 @@ thread_local! {
     /// What a test does before each wake-up of a socket that the thread gives.
     pub(crate) static BEFORE_WAKE: std::cell::Cell<Option<Box<dyn Fn()>>> =
         const { std::cell::Cell::new(None) };
+    /// What a test does once, as a disconnect is about to look at how the
+    /// connection stands.
+    pub(crate) static BEFORE_PHASE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 /// A loopback connection, once it has opened, and the socket's side of it.
 type JoinedSide = (Arc<OnceLock<Arc<Link>>>, usize);
@@ -9234,12 +9238,14 @@ impl InetSocket {
     /// bound itself is kept, and the soft error. One that was connecting, or
     /// connected and not closed on both sides, has `ECONNRESET` pending.
     fn renew(&self, s: &mut State) {
-        s.note();
         let counted = Self::changes(s);
         let mut old = std::mem::take(s);
         s.came.others = counted.0.max(counted.1) + 1;
         s.role = old.role;
-        s.soft_error = old.soft_error;
+        #[cfg(test)]
+        if let Some(fail) = BEFORE_PHASE.take() {
+            fail();
+        }
         let ends = old
             .stream
             .as_ref()
@@ -9248,7 +9254,10 @@ impl InetSocket {
                 Phase::Open => !closed(stream),
                 Phase::Failed(_) => false,
             });
-        // An error nobody has read stays.
+        // An error nobody has read stays: noted after the look above, one that
+        // comes meanwhile is found by the look or by the note.
+        old.note();
+        s.soft_error = old.soft_error;
         s.error = if ends { Some(ECONNRESET) } else { old.error };
         if old.listen.is_some() {
             self.ports().stop_listening(&self.this);

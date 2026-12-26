@@ -266,6 +266,7 @@ static void sleeping(void) {
         if (n == 9) to(&u, "abc", 3, 0x8000);
         quiet(e); quiet(o);
         I pid = S(57, 0, 0, 0);
+        if (pid < 0) { row("fork", pid); end(); S(231, 1, 0, 0); }
         if (!pid) {
             nap(100);
             if (kind == 4) S(16, other, 0x540b, 0);

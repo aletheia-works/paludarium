@@ -11948,6 +11948,37 @@ fn a_refused_socket_that_was_shut_down_connects_again_once_disconnected() {
         assert_eq!(connect(&mut f), Errno(115).to_syscall_return());
     }
 }
+/// A connection that fails as its socket is disconnected leaves its error to
+/// read: `ECONNRESET`, or what it failed with if that comes before the
+/// disconnect looks at how it stands.
+#[test]
+fn an_error_that_comes_as_a_socket_is_disconnected_stays() {
+    for opened in [false, true] {
+        for meanwhile in [false, true] {
+            let mut f = network_fixture(&["127.0.0.1"]);
+            let to = DATA + 0x100;
+            inet_address(&f, to, [127, 0, 0, 1], 9);
+            let tcp = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+            assert_eq!(
+                f.ret(42, [tcp, to, 16, 0, 0, 0]),
+                Errno(115).to_syscall_return()
+            );
+            let stream = f.host.streams.lock().unwrap()[0].clone();
+            if opened {
+                stream.connected(Some("127.0.0.1:40001".parse().unwrap()));
+            }
+            if meanwhile {
+                crate::inet::BEFORE_PHASE.set(Some(Box::new(move || stream.fail(Errno(111)))));
+            }
+            f.mem.write(GuestAddr(to), &[0; 16]).unwrap();
+            assert_eq!(f.ret(42, [tcp, to, 16, 0, 0, 0]), 0);
+            let error = if meanwhile { 111 } else { 104 };
+            let label = format!("opened {opened}, meanwhile {meanwhile}");
+            assert_eq!(int_option(&mut f, tcp, 1, 4), (0, error), "{label}");
+            assert_eq!(int_option(&mut f, tcp, 1, 4), (0, 0), "{label}");
+        }
+    }
+}
 /// `shutdown` of a TCP socket that was never connected is `ENOTCONN`, yet it
 /// marks the socket, which shows it, and wakes every wait.
 #[test]

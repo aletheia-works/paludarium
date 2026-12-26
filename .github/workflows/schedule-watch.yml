@@ -35,7 +35,7 @@ jobs:
           # workflow file, and the most hours a healthy schedule leaves between runs.
           watched='nightly.yml 30
           bump-pins.yml 194
-          release-merge.yml 194
+          release-pr.yml 194
           terraform-state-backup.yml 194'
           # Hours since an ISO 8601 time; the workflows API gives an offset such as +09:00.
           # shellcheck disable=SC2016

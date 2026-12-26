@@ -1,0 +1,104 @@
+name: Release PR
+
+# Once a week, or when a person dispatches it to release on another day,
+# Release Please opens the release PR or brings it up to date, and the same
+# run then enables its auto-merge: GitHub merges it once the required checks
+# pass. With nothing to release, no PR is opened and the run succeeds. It does
+# not run on a push to main, because every update of the release PR runs the
+# whole CI.
+# Merging that PR only bumps the versions. This never creates the tag or the
+# GitHub release: publish.yml produces the same-head evidence for the main
+# head (the merge commit, or a later head if an earlier run stopped),
+# publishes it, and tags it last (docs/release.md).
+on:
+  schedule:
+    - cron: '23 0 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-pr:
+    name: Update release PR and enable auto-merge
+    if: >-
+      github.repository == 'aletheia-works/paludarium' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Get an aletheia-works-bot token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
+      - name: Require the IaC-managed release labels
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/labels/autorelease%3A%20pending" > /dev/null
+          gh api "repos/$GITHUB_REPOSITORY/labels/autorelease%3A%20tagged" > /dev/null
+
+      - name: Update release PR
+        id: release-please
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          target-branch: main
+          config-file: .github/release-please-config.json
+          manifest-file: .github/release-please-manifest.json
+          skip-github-release: true
+
+      # The label is matched here and not with --label, which makes gh use the
+      # search index: a PR opened a moment ago may not be in it yet. For the
+      # same reason a PR the step above changed is looked for again until it
+      # is listed at its branch's head.
+      - name: Enable auto-merge for the pending release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: release-please--branches--main--components--paludarium
+          # true when the step above opened or updated the PR; false when
+          # there is nothing to release or the open PR was up to date.
+          CHANGED: ${{ steps.release-please.outputs.prs_created }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            candidates=$(gh pr list --repo "$REPO" --state open --base main --head "$BRANCH" \
+              --json number,author,isDraft,isCrossRepository,headRefOid,labels \
+              --jq '[.[] | select(.author.login == "app/aletheia-works-bot" and
+                .isCrossRepository == false and
+                any(.labels[]; .name == "autorelease: pending"))]')
+            count=$(jq 'length' <<< "$candidates")
+            if [ "$count" -eq 0 ] && [ "$CHANGED" != true ]; then
+              echo '::notice::No eligible release PR is pending.'
+              exit 0
+            fi
+            if [ "$count" -gt 1 ]; then
+              echo '::error::Expected exactly one release PR; refusing to select one.'
+              exit 1
+            fi
+            if [ "$count" -eq 1 ]; then
+              number=$(jq -r '.[0].number' <<< "$candidates")
+              if [ "$(jq '.[0].isDraft' <<< "$candidates")" != false ]; then
+                echo "::notice::Release PR #$number is a draft; its auto-merge is left off."
+                exit 0
+              fi
+              head=$(jq -r '.[0].headRefOid' <<< "$candidates")
+              if [ "$head" = "$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha)" ]; then
+                gh pr merge "$number" --repo "$REPO" --squash --auto --match-head-commit "$head"
+                exit 0
+              fi
+            fi
+            if [ "$attempt" -lt 6 ]; then sleep 10; fi
+          done
+          echo '::error::The release PR is not listed as eligible at its branch head.'
+          exit 1

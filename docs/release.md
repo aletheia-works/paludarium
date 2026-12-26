@@ -174,11 +174,21 @@ any real run, artifact or registration exists.
 
 ## Release Please
 
-`.github/workflows/release.yml` runs Release Please as in the other
-aletheia-works repositories, with the `aletheia-works-bot` App token
-(`vars.BOT_CLIENT_ID`, `secrets.BOT_PRIVATE_KEY`). Unlike those
-repositories, a push to
-main only creates or updates the release PR (`skip-github-release`): the
+`.github/workflows/release-pr.yml` runs Release Please every Monday (00:23
+UTC; GitHub often starts a schedule hours late) or on dispatch, with the
+`aletheia-works-bot` App token (`vars.BOT_CLIENT_ID`,
+`secrets.BOT_PRIVATE_KEY`). It opens the release PR, or brings the open one
+up to date, and then enables its auto-merge: only one open, non-draft PR
+from the bot on the release-please branch with `autorelease: pending`,
+merged by squash at its current head once the required checks pass. When
+there is nothing to release it opens no PR and succeeds. It does not run on
+a push to main, since every update of the release PR runs the whole CI, so
+between two runs an open release PR stays as it was. A release PR closed
+without merging does not hold up the next run, which opens a new one
+(Release Please looks only at open and merged PRs, and at closed ones
+labelled `autorelease: snoozed`).
+
+Release Please only creates or updates the PR (`skip-github-release`): the
 same-head evidence of step 5 must exist for the head being published, so
 Release Please never tags: `publish.yml` publishes that head and creates the
 tag and the GitHub release last (steps 5 and 6), as biome and mise do. That
@@ -197,22 +207,16 @@ GitHub answered "The rule did not run because of a timeout") leaves the
 branch without it; the `tag` job then takes the file from the branch's last
 earlier head, before the merge, that had this version's notes (from the
 branch's activity), and Release Please itself stops with "Failed to find
-file: release-notes.md" on every push until an owner puts the file back
+file: release-notes.md" on every run until an owner puts the file back
 (the branch's activity names the head that had it). The `tag` job also adds
 the commits the notes do not list, as Release Please lists them: those
 after the merge commit when the head is later, and those that reached main
 before the merge after Release Please last updated the PR (the parent of
-the PR's own commit), such as while its run failed. The `feat`, `fix`,
+the PR's own commit), such as while the PR's checks ran. The `feat`, `fix`,
 `perf` and `revert` commits go in their sections, and the note of any
 breaking change (`!` or a `BREAKING CHANGE:` footer) under `⚠ BREAKING
 CHANGES`. They are released too, and the next release PR starts after the
 tag and would not list them.
-
-`.github/workflows/release-merge.yml` enables auto-merge on the pending
-release PR every Monday (00:23 UTC) or on dispatch, as in the other
-aletheia-works repositories: only one open, non-draft PR from the bot on the
-release-please branch with `autorelease: pending`, merged by squash at its
-current head once the required checks pass.
 
 `.github/release-please-config.json` uses the `simple` release type and
 updates the workspace version, the twelve internal dependency versions, the
@@ -224,14 +228,15 @@ last release.
 
 ## Release steps
 
-A release needs a person only to merge the release PR (step 1, or Monday's
-auto-merge), and once per new package (step 3); everything else runs by
+A release needs a person only to start one on a day other than Monday
+(step 1), and once per new package (step 3); everything else runs by
 itself.
 
-1. **Merge the release PR.** When: when the version Release Please
-   proposes is the one to publish, or let `release-merge.yml` merge it
-   on Monday. `release.yml` (Release Please) keeps a
-   release PR open from every push to main; it changes only the versions
+1. **Open and merge the release PR.** `release-pr.yml` does both every
+   Monday. To release on another day, dispatch it once:
+   `gh workflow run release-pr.yml --repo aletheia-works/paludarium --ref main`.
+   To hold a release back, turn off the PR's auto-merge or make it a draft
+   before its checks pass. The release PR changes only the versions
    (`Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.lock`, `package.json`,
    `jsr.json`) and the manifest; its body holds the release notes. Merging it starts the release in
    `publish.yml` (steps 5 and 6). Confirm: note

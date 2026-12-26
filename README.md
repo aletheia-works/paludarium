@@ -136,7 +136,7 @@ or run a task.
   run and a disabled workflow open an Issue; the next clean day closes it.
 - `docs.yml`: builds the documentation site (`docs-build.yml`) and deploys it
   from main.
-- `release.yml`, `release-merge.yml`, `publish.yml`: releases; see
+- `release-pr.yml` (every Monday, or by hand), `publish.yml`: releases; see
   [docs/release.md](docs/release.md).
 
 Actions are pinned by commit SHA and the default token is read-only.

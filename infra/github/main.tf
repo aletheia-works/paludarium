@@ -121,7 +121,7 @@ resource "github_repository_ruleset" "main" {
 
 locals {
   labels = {
-    # Release Please (.github/workflows/release.yml) requires both.
+    # Release Please (.github/workflows/release-pr.yml) requires both.
     "autorelease: pending" = { color = "ededed", description = "Release PR awaiting merge" }
     "autorelease: tagged"  = { color = "ededed", description = "Release PR tagged by release-please" }
 

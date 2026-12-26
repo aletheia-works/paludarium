@@ -439,25 +439,31 @@ impl NativeFs {
         }
         #[cfg(not(unix))]
         let _ = m;
+        // An open of a directory never empties a file, whatever is there.
+        let truncates = f & 512 != 0 && f & 65536 == 0;
         o.read(f & 3 != 1)
             .write(f & 3 != 0)
             .create(f & 64 != 0)
             .create_new(f & 192 == 192)
-            .truncate(f & 512 != 0);
+            .truncate(truncates);
         // Not `append`, which refuses O_TRUNC and opens for writing whatever
-        // the access mode.
+        // the access mode. The host tells of a file that is no directory before
+        // it asks whether that may be written.
         #[cfg(unix)]
-        if f & 1024 != 0 {
+        {
             use cap_std::fs::OpenOptionsExt;
-            o.custom_flags(rustix::fs::OFlags::APPEND.bits() as i32);
+            let mut flags = rustix::fs::OFlags::empty();
+            flags.set(rustix::fs::OFlags::APPEND, f & 1024 != 0);
+            flags.set(rustix::fs::OFlags::DIRECTORY, f & 65536 != 0);
+            o.custom_flags(flags.bits() as i32);
         }
         // A Windows handle that appends may not empty its file: another does,
         // once this one is open.
         #[cfg(windows)]
         let empties = {
             let appends = f & 1024 != 0 && f & 3 != 0;
-            let empties = appends && f & 512 != 0 && f & 192 != 192;
-            o.append(appends).truncate(f & 512 != 0 && !empties);
+            let empties = appends && truncates && f & 192 != 192;
+            o.append(appends).truncate(truncates && !empties);
             empties
         };
         if f & 131072 != 0 {
@@ -496,8 +502,14 @@ impl NativeFs {
             Err(e) => return Err(err(e)),
         }
         .into_std();
-        if f & 65536 != 0 && !file.metadata().map_err(err)?.is_dir() {
-            return Err(Errno::ENOTDIR);
+        if f & 65536 != 0 {
+            if !file.metadata().map_err(err)?.is_dir() {
+                return Err(Errno::ENOTDIR);
+            }
+            // A Windows host opens a directory to write it as well.
+            if f & (3 | 512) != 0 {
+                return Err(Errno::EISDIR);
+            }
         }
         if !existed {
             self.made_key(file_key(&file)?, p);
@@ -856,7 +868,12 @@ impl FileHandle for NativeFile {
         use std::os::unix::fs::OpenOptionsExt;
         let link = {
             let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            format!("/proc/self/fd/{}", file.still().as_raw_fd())
+            let file = file.still();
+            // Before any open that could empty it.
+            if flags & 65536 != 0 && !file.metadata().map_err(err)?.is_dir() {
+                return Err(Errno::ENOTDIR);
+            }
+            format!("/proc/self/fd/{}", file.as_raw_fd())
         };
         // O_TRUNC empties the file even for a read-only open, which then
         // stays read-only: the truncation goes through a handle of its own,
@@ -892,9 +909,6 @@ impl FileHandle for NativeFile {
             .custom_flags(append)
             .open(link)
             .map_err(err)?;
-        if flags & 65536 != 0 && !file.metadata().map_err(err)?.is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
         Ok(Arc::new(NativeFile::new(file, flags)))
     }
     fn read_at(&self, offset: u64, b: &mut [u8]) -> Result<usize, Errno> {
@@ -2319,6 +2333,37 @@ mod files_tests {
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         std::fs::set_permissions(root.join("f"), permissions).unwrap();
+    }
+    /// `O_DIRECTORY | O_TRUNC` of a file is refused and leaves its bytes.
+    #[test]
+    fn an_open_of_a_directory_empties_no_file() {
+        const DIRECTORY: u32 = 0o200000;
+        let x = Fixture::new();
+        let (fs, root) = (x.fs(), x.base.join("root"));
+        std::fs::write(root.join("f"), b"bytes").unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        for access in 0..4 {
+            for more in [0, 0o2000, 0o400000] {
+                let flags = access | more | DIRECTORY | 0o1000;
+                let opened = fs.open(b"f", flags, 0).map(|_| ());
+                assert_eq!(opened, Err(Errno::ENOTDIR), "{flags:o}");
+                assert_eq!(
+                    std::fs::read(root.join("f")).unwrap(),
+                    b"bytes",
+                    "{flags:o}"
+                );
+                let opened = fs.open(b"empty", flags, 0).map(|_| ());
+                assert_eq!(opened, Err(Errno::EISDIR), "{flags:o}");
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let held = fs.open(b"f", 0, 0).unwrap();
+                let opened = held.reopen(access | DIRECTORY | 0o1000).map(|_| ());
+                assert_eq!(opened, Err(Errno::ENOTDIR), "{access}");
+                assert_eq!(std::fs::read(root.join("f")).unwrap(), b"bytes", "{access}");
+            }
+        }
+        fs.open(b"empty", DIRECTORY, 0).unwrap();
     }
     /// The host's file of an open with the access mode 3 is open only to
     /// read, so that the host can run it, after all such an open does to it.

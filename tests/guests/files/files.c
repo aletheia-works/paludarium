@@ -1110,6 +1110,17 @@ void _start(void) {
    long o=S(2,q,0,0);buf[0]=0;long n=S(0,o,buf,16);S(3,o,0,0);
    results[x++]=((one*100+at)*100+two)*100+n;results[x++]=buf[0];}
  }
+ if(CASE==83){ /* O_DIRECTORY|O_TRUNC by each access mode, alone, with O_APPEND and with O_NOFOLLOW: of a file by its name and
+     by a descriptor's link, with the file's size after it, and of a directory. */
+  static const int more[3]={0,02000,0400000};
+  S(1,fd,"bytes",5);S(83,r,0755,0);
+  for(int access=0;access<4;access++)for(int i=0;i<3;i++){
+   int how=access|more[i]|0201000;
+   long d=S(2,p,how,0);results[x++]=d<0?d:0;S(3,d,0,0);S(4,p,st,0);results[x++]=st[48];
+   if(i<2){d=S(2,fdpath(fd),how,0);results[x++]=d<0?d:0;S(3,d,0,0);S(4,p,st,0);results[x++]=st[48];}
+   d=S(2,r,how,0);results[x++]=d<0?d:0;S(3,d,0,0);}
+  S(84,r,0,0);
+ }
  S(3,fd,0,0);S(87,p,0,0);S(87,q,0,0);S(87,r,0,0);
  }
  S(1,1,results,x*8);if(CASE==3||CASE==9)S(1,1,buf,3);if(CASE==23||CASE==24||CASE==27||CASE==59)S(1,1,buf,2);if(CASE==5||CASE==15)S(1,1,buf,sizeof(p)-1);S(60,0,0,0);

@@ -21,7 +21,7 @@
 
 /* By the numbers and offsets of <linux/io_uring.h>, which musl has not. */
 enum { WRITEV = 2, WRITE_FIXED = 5, WRITE = 23, WRITEV_FIXED = 61 };
-enum { REGISTER_BUFFERS = 0, UNREGISTER_BUFFERS = 1, REGISTER_PERSONALITY = 9 };
+enum { REGISTER_BUFFERS = 0, UNREGISTER_BUFFERS = 1, REGISTER_PERSONALITY = 9, REGISTER_IOWQ_AFF = 17 };
 static struct {
     int fd;
     char *shared;
@@ -385,6 +385,22 @@ static const struct {
     {"inherited, after its ring was closed but stays mapped", 1U << 1, 0, 0, 3},
     {"inherited, after its ring was closed with another open", 1U << 1, 0, 0, 4},
 };
+/* Leaves the leader on one CPU and the ring's workers on the others, if there
+   are any. Where the two follow each other on a CPU, Linux may have them swap
+   their events rather than stop and start them, and a worker then has the event
+   opened, not its own. */
+static void apart(void) {
+    cpu_set_t all, leader;
+    int first = 0;
+    if (sched_getaffinity(0, sizeof all, &all)) _exit(11);
+    if (CPU_COUNT(&all) < 2) return;
+    while (!CPU_ISSET(first, &all)) first++;
+    CPU_ZERO(&leader);
+    CPU_SET(first, &leader);
+    CPU_CLR(first, &all);
+    if (syscall(SYS_io_uring_register, ring.fd, (long)REGISTER_IOWQ_AFF, &all, (long)sizeof all)) _exit(12);
+    if (sched_setaffinity(0, sizeof leader, &leader)) _exit(13);
+}
 static void hears(int way) {
     pthread_t thread;
     char byte, path[2][64];
@@ -394,8 +410,10 @@ static void hears(int way) {
     uint64_t event[16] = {1 | 128ULL << 32, 9};
     if (pipe2(started, O_CLOEXEC) || pipe2(ended, O_CLOEXEC)) _exit(3);
     if (pthread_create(&thread, NULL, waiting, NULL) || read(started[0], &byte, 1) != 1) _exit(4);
+    /* Before apart(): musl counts the CPUs that the thread may run on. */
     int count = (int)sysconf(_SC_NPROCESSORS_CONF);
     if (count > HEARD_CPUS) count = HEARD_CPUS;
+    apart();
     event[3] = 2 | 1U << 6 | 1U << 9; /* PERF_SAMPLE_TID, ID, STREAM_ID */
     event[5] = hearers[way].flags | 1U << 9 | 1U << 18; /* comm, sample_id_all */
     long of = hearers[way].every_task ? -1 : hearers[way].of_thread ? thread_id : 0;

@@ -68,7 +68,8 @@ static int held(I fd){int n=0;S(16,fd,0x541b,&n);return n;}
 /* Writes to one side of a terminal and waits until the other has it all: a
    thread of the kernel's own hands it over, however late, and wakes who waits
    before `FIONREAD` can count it. */
-static void types(I from,I to,const char *b,I n){int had=held(to);S(1,from,b,n);for(int i=0;i<5000&&held(to)<had+n;i++)nap(1000);}
+static void comes(I to,int n){for(int i=0;i<5000&&held(to)<n;i++)nap(1000);}
+static void types(I from,I to,const char *b,I n){int had=held(to);S(1,from,b,n);comes(to,had+n);}
 static void toggle(I fd,int word,unsigned bit){unsigned t[16]={0};S(16,fd,0x5401,t);t[word]^=bit;S(16,fd,0x5402,t);nap(2000);}
 static void expire(I fd){U t[4]={0,0,0,1};sc(286,fd,0,(U)t,0,0,0);nap(1000);}
 static struct Src source(int k){int q[2]={-1,-1},on=1;struct Src s;
@@ -164,15 +165,17 @@ static void wakes(void){for(int n=0;n<29;n++){int q[2]={-1,-1},on=1,how=n%3;unsi
 /* What each call on a side of a terminal wakes: the master for input or a
    control packet, for output and for `EPOLLWRNORM`, and the slave for the same
    three, each edge-triggered and seen before. Each call on either side, with packet mode
-   and without, and with bytes waiting both ways and without. */
+   and without, and with bytes waiting both ways and without. What a call sends
+   the other side is waited for by its count: a line of two bytes is one of
+   three to the master, whose own comes back as an echo too. */
 static void calls(int from,int to){for(int c=from;c<to;c++)for(int n=0;n<8;n++){int q[2],on=1,off=0;I e[6];char b[4]="b\n";
   unsigned t[16]={0};unsigned short r[6];unsigned short size[4]={30,90,0,0};terminal(q);
   I f=q[n&1];if(n&2)S(16,q[0],0x5420,&on);
-  if(n&4){S(1,q[0],b,2);S(1,q[1],b,2);}
+  if(n&4){S(1,q[0],b,2);S(1,q[1],b,2);comes(q[1],2);comes(q[0],6);}
   if(c==9)S(16,f,0x540a,0);
   nap(2000);
   for(int way=0;way<6;way++){e[way]=ep();ctl(e[way],1,q[way/3],(way%3==0?3:way%3==1?4:0x100)|ET,1);seen(e[way],4);}
-  S(16,f,0x5401,t);
+  S(16,f,0x5401,t);int had[2]={held(q[0]),held(q[1])};
   if(c<3)S(16,f,0x540b,c);              /* TCFLSH */
   else if(c==3)S(16,q[0],0x5420,n&2?&off:&on); /* TIOCPKT */
   else if(c==4)S(16,f,0x5414,size);     /* TIOCSWINSZ */
@@ -181,6 +184,10 @@ static void calls(int from,int to){for(int c=from;c<to;c++)for(int n=0;n<8;n++){
   else if(c==12)S(1,f,b,2);
   else if(c==13)S(0,f,b,4);
   else S(16,f,0x5412,b);                /* TIOCSTI */
+  if(c==12){comes(q[0],had[0]+3);if(f==q[0])comes(q[1],had[1]+2);}
+  if((c==10||c==11)&&f==q[1])comes(q[0],had[0]+1); /* a stop or start character */
+  if(c==10&&n&2&&f==q[0])for(int i=0;i<5000;i++){ /* the slave's, told in a packet; looked for, as it ends no wait for `POLLPRI` alone */
+   struct Poll stopped={q[0],2,0};if(S(7,&stopped,1,0))break;nap(1000);}
   nap(2000);
   for(int way=0;way<6;way++)r[way]=seen(e[way],4);
   S(1,1,r,12);

@@ -5,8 +5,9 @@
 //! their network namespace's, and the system-wide ones the same through
 //! every proc file system. The numbers themselves are not Linux's, which
 //! hands them out as it makes the files: here they are a hash of what the
-//! file is, so that nothing has to be kept, and two files practically never
-//! have the same. Linux gives a process's file and a sysctl another number
+//! file is, so that little has to be kept, and two files practically never
+//! have the same. A name that went while its file was open and came back has
+//! another ([`again`]). Linux gives a process's file and a sysctl another number
 //! once nothing uses them and it needs their memory; here they keep it.
 use crate::processes::TaskRef;
 use std::hash::{Hash, Hasher};
@@ -99,6 +100,11 @@ pub(crate) fn of_task((pid, tid, path): (TaskRef, Option<TaskRef>, &[u8])) -> u6
     path.split(|&b| b == b'/')
         .filter(|name| !name.is_empty())
         .fold(task(pid, tid), child)
+}
+/// The inode a name [`of_task`] gives `number` has once it came back for the
+/// `times`th time while its old one was open.
+pub(crate) fn again(number: u64, times: u32) -> u64 {
+    child(number, &times.to_le_bytes())
 }
 /// The file `name` in `net`, of the network namespace whose own number is
 /// `namespace`.

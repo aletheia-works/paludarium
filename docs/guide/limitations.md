@@ -489,7 +489,9 @@ still follow 7.0 and are moving to master
   what each is practically never gives the same), and a listing gives those
   `stat` does. A file of a process and one of `/proc/sys` keep their number,
   where Linux gives them another once nothing uses them and it has let go of
-  their inodes, as a write to `/proc/sys/vm/drop_caches` makes it.
+  their inodes, as a write to `/proc/sys/vm/drop_caches` makes it. An `fdinfo`
+  held open has another than a new one of its number once a lookup found the
+  number closed, as there.
   A thread shows another process what it published at its last system call
   or signal check, so a mask changed only for the length of a call
   (`rt_sigsuspend`, `ppoll`) is seen

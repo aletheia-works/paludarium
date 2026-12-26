@@ -118,13 +118,15 @@ struct State {
     from: usize,
     /// The index of the next record to gather (`index`).
     next: u64,
-    /// The file position (`read_pos`).
+    /// The file position (`f_pos`).
     position: u64,
     /// The size of the buffer, which a long record doubles (`size`).
     buffer: usize,
-    /// A write moved the position away from where reading had got to, so
-    /// the next read walks there first (`read_pos` apart from `ki_pos`).
-    moved: bool,
+    /// The position the records are read up to (`read_pos`), from which a
+    /// read anywhere else walks there first: a write moves the position away
+    /// from it, and a positioned read moves it alone. `None` when even a read
+    /// from the position it had walks again.
+    walked: Option<u64>,
 }
 
 /// A file served from its [`Records`] as it is read, of size 0. A
@@ -209,7 +211,7 @@ impl SeqFile {
                 next: 0,
                 position: 0,
                 buffer: BUFFER,
-                moved: false,
+                walked: Some(0),
             }),
         }
     }
@@ -363,10 +365,7 @@ impl SeqFile {
     ) -> Result<u64, Errno> {
         if !self.seq_opened {
             let target = empty_file_seek(state.position, (offset, whence), self.largest)?;
-            if target != state.position {
-                state.position = target;
-                state.moved = true;
-            }
+            self.move_in(state, target);
             return Ok(target);
         }
         let base = match whence {
@@ -378,36 +377,44 @@ impl SeqFile {
         if i64::try_from(target).is_err() {
             return Err(Errno::EINVAL);
         }
-        if target != state.position || walks && state.moved {
-            state.moved = false;
-            if let Err(e) = self.walk_to(state, target) {
-                self.walk_to(state, 0)?;
-                state.position = 0;
-                return Err(e);
-            }
-            state.position = target;
-        }
-        Ok(target)
-    }
-    /// A `read` of some bytes at the position of the open file's own `state`.
-    fn read_in(&self, state: &mut State, buf: &mut [u8]) -> Result<usize, Errno> {
-        // Where a write left the position, the records are walked to it
-        // first, as `seq_read_iter` does `traverse` when `ki_pos` is not
-        // `read_pos`; a walk that fails starts over and fails the read.
-        if std::mem::take(&mut state.moved)
-            && let Err(e) = self.walk_to(state, state.position)
+        if (walks || target != state.position)
+            && state.walked != Some(target)
+            && let Err(e) = self.walk_to(state, target)
         {
-            // One with a read operation of its own stays where it is.
-            if !self.seq_opened {
-                state.moved = true;
-                return Err(e);
-            }
             self.walk_to(state, 0)?;
             state.position = 0;
             return Err(e);
         }
+        state.position = target;
+        Ok(target)
+    }
+    /// Moves the position of the open file's own `state` to `target`, where
+    /// the next read walks.
+    fn move_in(&self, state: &mut State, target: u64) {
+        if target != state.position {
+            state.position = target;
+            if !self.seq_opened {
+                state.walked = None;
+            }
+        }
+    }
+    /// A read of some bytes at `from` in the open file's own `state`, which
+    /// leaves the position alone.
+    fn read_from(&self, state: &mut State, from: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        // Where the records are not read up to, they are walked there first,
+        // as `seq_read_iter` does `traverse` when `ki_pos` is not
+        // `read_pos`; a walk that fails starts over and fails the read.
+        if state.walked != Some(from)
+            && let Err(e) = self.walk_to(state, from)
+        {
+            // One with a read operation of its own walks again next time.
+            if self.seq_opened {
+                self.walk_to(state, 0)?;
+            }
+            return Err(e);
+        }
         // A read from the start starts the records over.
-        if state.position == 0 {
+        if from == 0 {
             state.pending.clear();
             state.from = 0;
             state.next = 0;
@@ -419,7 +426,7 @@ impl SeqFile {
             buf[..copied].copy_from_slice(&waiting[..copied]);
             state.from += copied;
             if state.from < state.pending.len() {
-                state.position += copied as u64;
+                state.walked = Some(from + copied as u64);
                 return Ok(copied);
             }
         }
@@ -434,12 +441,18 @@ impl SeqFile {
         buf[copied..copied + count].copy_from_slice(&state.pending[..count]);
         state.from = count;
         copied += count;
-        state.position += copied as u64;
+        state.walked = Some(from + copied as u64);
         Ok(copied)
     }
     /// Starts over and walks to `offset`, as Linux's `traverse`: past the
     /// end it only reads nothing, and a record that fails fails it.
     fn walk_to(&self, state: &mut State, offset: u64) -> Result<(), Errno> {
+        state.walked = None;
+        self.walk(state, offset)?;
+        state.walked = Some(offset);
+        Ok(())
+    }
+    fn walk(&self, state: &mut State, offset: u64) -> Result<(), Errno> {
         state.pending.clear();
         state.from = 0;
         state.next = 0;
@@ -471,7 +484,7 @@ pub(crate) fn is_file(file: &dyn std::any::Any) -> bool {
     file.is::<SeqFile>()
 }
 /// A `pread` of `file` at `offset`, if it is one of these opened with
-/// `seq_open`: a read there with its position put back, all at once.
+/// `seq_open`: its position stays, whatever becomes of the read.
 pub(crate) fn read_at(
     file: &dyn std::any::Any,
     offset: u64,
@@ -479,18 +492,12 @@ pub(crate) fn read_at(
 ) -> Option<Result<usize, Errno>> {
     let file = file
         .downcast_ref::<SeqFile>()
-        .filter(|file| file.seq_opened && !buf.is_empty())?;
+        .filter(|file| file.seq_opened)?;
+    if buf.is_empty() {
+        return Some(Ok(0));
+    }
     let mut state = file.state.lock().unwrap_or_else(PoisonError::into_inner);
-    let position = state.position;
-    let mut read = || {
-        file.seek_in(&mut state, offset.cast_signed(), 0, false)?;
-        let result = file.read_in(&mut state, buf);
-        file.seek_in(&mut state, position.cast_signed(), 0, false)?;
-        result
-    };
-    let result = read();
-    file.at.store(state.position, Ordering::SeqCst);
-    Some(result)
+    Some(file.read_from(&mut state, offset, buf))
 }
 /// Whether `file` is one of these opened with `seq_open`, which takes no
 /// `pwrite` whatever its access mode.
@@ -583,9 +590,8 @@ pub(crate) fn move_to(file: &dyn std::any::Any, position: u64) -> bool {
         return false;
     };
     let mut state = file.state.lock().unwrap_or_else(PoisonError::into_inner);
-    state.position = position;
+    file.move_in(&mut state, position);
     file.at.store(position, Ordering::SeqCst);
-    state.moved = true;
     true
 }
 /// Whether a poll of `file` tells of changes ([`SeqFile::telling`]).
@@ -619,6 +625,7 @@ pub(crate) fn give_back(file: &dyn std::any::Any, n: usize) -> bool {
     }
     state.from -= n;
     state.position -= n as u64;
+    state.walked = state.walked.and_then(|walked| walked.checked_sub(n as u64));
     file.at.store(state.position, Ordering::SeqCst);
     true
 }
@@ -660,9 +667,11 @@ impl FileHandle for SeqFile {
             return Ok(0);
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let result = self.read_in(&mut state, buf);
+        let position = state.position;
+        let read = self.read_from(&mut state, position, buf)?;
+        state.position += read as u64;
         self.at.store(state.position, Ordering::SeqCst);
-        result
+        Ok(read)
     }
     /// Its write operation, from the file position; otherwise it has no
     /// `proc_write` (`EIO`) or no write operation (`EINVAL`), or `EBADF` on
@@ -676,11 +685,8 @@ impl FileHandle for SeqFile {
         };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let (count, position) = writer(b, state.position)?;
-        if position != state.position {
-            state.position = position;
-            state.moved = true;
-            self.at.store(position, Ordering::SeqCst);
-        }
+        self.move_in(&mut state, position);
+        self.at.store(position, Ordering::SeqCst);
         Ok(count)
     }
     /// One not opened with `seq_open` writes through its position
@@ -796,6 +802,46 @@ mod tests {
         // From the start again, everything as it is now.
         assert_eq!(file.seek(0, 0), Ok(0));
         assert_eq!(read(&file, 100), b"1\n9\n3\n4\n");
+    }
+
+    /// A read elsewhere, whatever becomes of it, leaves the position and what
+    /// the next read there gives; one of no bytes asks for nothing.
+    #[test]
+    fn a_positioned_read_leaves_the_position_alone() {
+        let (file, numbers) = file(&[1, 2, 3]);
+        let read_at = |offset, count: usize| {
+            let mut buf = vec![0; count];
+            let read = super::read_at(&file, offset, &mut buf).unwrap();
+            read.map(|n| buf[..n].to_vec())
+        };
+        assert_eq!(read(&file, 3), b"1\n2");
+        for (offset, count, expected) in [
+            (0, 2, &b"1\n"[..]),
+            (4, 100, b"3\n"),
+            (0, 100, b"1\n2\n3\n"),
+            (100, 5, b""),
+            (100, 0, b""),
+        ] {
+            assert_eq!(read_at(offset, count).unwrap(), expected, "{offset}");
+            assert_eq!(file.seek(0, 1), Ok(3), "{offset}");
+        }
+        for offset in [0, 5] {
+            numbers.lock().unwrap()[0] = FAILS;
+            assert_eq!(read_at(offset, 5), Err(Errno::EACCES), "{offset}");
+            assert_eq!(read_at(offset, 0).unwrap(), b"", "{offset}");
+            assert_eq!(file.seek(0, 1), Ok(3), "{offset}");
+            numbers.lock().unwrap()[0] = 1;
+        }
+        assert_eq!(read(&file, 100), b"\n3\n");
+        assert_eq!(file.seek(0, 1), Ok(6));
+        // A guest's `lseek` to where it is walks there from where the read
+        // ended: a failure is its own, and leaves it at the start.
+        assert_eq!(read_at(0, 2).unwrap(), b"1\n");
+        assert_eq!(lseek(&file, 0, 1), Some(Ok(6)));
+        numbers.lock().unwrap()[0] = FAILS;
+        assert_eq!(read_at(2, 2), Err(Errno::EACCES));
+        assert_eq!(lseek(&file, 0, 1), Some(Err(Errno::EACCES)));
+        assert_eq!(lseek(&file, 0, 1), Some(Ok(0)));
     }
 
     #[test]

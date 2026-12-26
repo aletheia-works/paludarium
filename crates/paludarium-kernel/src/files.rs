@@ -15119,7 +15119,16 @@ fn open_path(
         // own open (`generic_permission`, `EACCES`); `O_PATH` checks nothing.
         let file_stat = match () {
             () if link => None,
-            () if flags & O_PATH != 0 => tasks::stat(c, p, &task, path.entry, false).ok(),
+            () if flags & O_PATH != 0 => match tasks::stat(c, p, &task, path.entry, false) {
+                // The number of an `fdinfo` is closed: its name is not there.
+                Err(e)
+                    if e == Errno::ENOENT
+                        && matches!(path.entry, crate::proc::TaskEntry::DescriptorInfo(_)) =>
+                {
+                    return Err(e);
+                }
+                stat => stat.ok(),
+            },
             () => Some(tasks::stat(c, p, &task, path.entry, false)?),
         }
         .map(|(stat, ..)| stat);
@@ -15856,7 +15865,10 @@ fn reopened_descriptor(
     // are no directory first.
     if flags & (O_PATH | 0o200000) == 0
         && let Some(held) = &left
-        && !crate::proc_mounts::viewing(d.proc_view.clone(), || tasks::there(c, held))
+        && held_inode(&d).map_or_else(
+            || !crate::proc_mounts::viewing(d.proc_view.clone(), || tasks::there(c, held)),
+            |inode| inode.task_gone(c.processes),
+        )
         && match held.entry {
             crate::proc::TaskEntry::DescriptorInfo(_) => true,
             crate::proc::TaskEntry::Comm => held.tid.is_some(),
@@ -17053,7 +17065,32 @@ fn own_entry(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::OwnEntry> {
     if own_leader_gone(c) {
         return None;
     }
-    crate::proc::own_entry(path, shown_number(c.process.pid).filter(|&n| n != 0)?)
+    let entry = crate::proc::own_entry(path, shown_number(c.process.pid).filter(|&n| n != 0)?)?;
+    (!leaders_descriptors(c, entry)).then_some(entry)
+}
+/// Whether `entry` of the reader's process shows its first thread's
+/// descriptors while the reader, another thread, has a table of its own
+/// (`unshare`): it is found as another task's then ([`task_path`]).
+fn leaders_descriptors(c: &Context<'_>, entry: crate::proc::OwnEntry) -> bool {
+    use crate::proc::OwnEntry;
+    c.tid != c.process.pid
+        && matches!(
+            entry,
+            OwnEntry::Descriptors
+                | OwnEntry::Descriptor(_)
+                | OwnEntry::DescriptorInfos
+                | OwnEntry::DescriptorInfo(_)
+        )
+        && c.group
+            .descriptor_table(c.process.pid)
+            .is_some_and(|(_, table)| table != c.files.table())
+}
+/// Whether the task of `path`, the reader's process's own, is found as
+/// another's: its first thread ended, or [`leaders_descriptors`].
+fn own_as_another(c: &Context<'_>, path: &[u8], own: u32) -> bool {
+    own_leader_gone(c)
+        || c.tid != c.process.pid
+            && crate::proc::own_entry(path, own).is_some_and(|entry| leaders_descriptors(c, entry))
 }
 /// [`crate::proc::task_path`] for the reading thread. Through a proc file
 /// system `mount` made, a number in the path is one of that file system's
@@ -17062,10 +17099,11 @@ fn own_entry(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::OwnEntry> {
 /// has there, or for `self` and `thread-self` of a reader outside it.
 fn task_path(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::TaskPath> {
     let Some(view) = crate::proc_mounts::current() else {
-        return crate::proc::task_path(path, c.process.pid, c.tid, own_leader_gone(c));
+        let as_another = own_as_another(c, path, c.process.pid);
+        return crate::proc::task_path(path, c.process.pid, c.tid, as_another);
     };
     let (own, own_tid) = (view.number(c.process.pid), view.number(c.tid));
-    let mut found = crate::proc::task_path(path, own, own_tid, own_leader_gone(c))?;
+    let mut found = crate::proc::task_path(path, own, own_tid, own_as_another(c, path, own))?;
     found.pid = view.task(found.pid)?;
     if let Some(tid) = found.tid {
         found.tid = Some(view.task(tid)?);
@@ -18541,7 +18579,8 @@ fn sysvipc_stat() -> FileStat {
 /// network namespace's.
 fn task_inode(c: &Context<'_>, path: &[u8]) -> u64 {
     proc_dentry(c, path).map_or(0, |(pid, tid, rest)| {
-        crate::proc_inodes::of_task((pid, tid, &rest))
+        let number = crate::proc_inodes::of_task((pid, tid, &rest));
+        c.processes.proc_owners().now(number)
     })
 }
 /// The [`dentry`] of `path`, by the handings out of its numbers; `net` and
@@ -18631,7 +18670,10 @@ impl ListedInodes {
             crate::proc::system_entry(&[directory, name].concat()).map(numbers::system)
         };
         match self.kind {
-            Numbered::Task => Some(numbers::child(self.own, name)),
+            Numbered::Task => {
+                let number = numbers::child(self.own, name);
+                Some(c.processes.proc_owners().now(number))
+            }
             Numbered::Threads(pid) => Some(numbers::task(pid, Some(task()?))),
             Numbered::Net(namespace) => Some(numbers::of_net(namespace, name)),
             Numbered::Sysvipc => system(b"/proc/sysvipc/"),

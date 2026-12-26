@@ -969,3 +969,126 @@ fn a_read_again_of_an_fdinfo_shows_each_change() {
     assert_eq!(e.call(CLOSE, [SHOWN, 0, 0, 0, 0]), 0);
     assert_eq!(e.call(PREAD, [held, OUT, ROOM, 0, 0]), -2);
 }
+/// An `fdinfo` whose number was closed, and found so, has another inode when
+/// the number is used again: by name, in a listing and for an open file.
+#[test]
+fn a_number_used_again_has_another_inode() {
+    let mut e = Env::new();
+    let inode = |e: &mut Env, call, at: u64| {
+        assert_eq!(e.call(call, [at, OUT, 0, 0, 0]), 0);
+        e.m.read_u64(GuestAddr(OUT + 8)).unwrap()
+    };
+    let shown = open(&mut e, "/tmp/m/f", 0);
+    let path = format!("/proc/self/fdinfo/{shown}");
+    let listed = |e: &mut Env| {
+        let directory = open(e, "/proc/self/fdinfo", 0);
+        let length = e.call(GETDENTS64, [directory, OUT, ROOM, 0, 0]);
+        assert!(length > 0, "{length}");
+        let mut bytes = vec![0; length as usize];
+        e.m.read(GuestAddr(OUT), &mut bytes).unwrap();
+        assert_eq!(e.call(CLOSE, [directory, 0, 0, 0, 0]), 0);
+        let mut left = &bytes[..];
+        while !left.is_empty() {
+            let size = usize::from(u16::from_le_bytes([left[16], left[17]]));
+            let name = left[19..size].split(|&b| b == 0).next().unwrap();
+            if name == shown.to_string().as_bytes() {
+                return u64::from_le_bytes(left[..8].try_into().unwrap());
+            }
+            left = &left[size..];
+        }
+        panic!("not listed");
+    };
+    let mut seen = Vec::new();
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let fd = open(&mut e, &path, 0);
+        let own = inode(&mut e, FSTAT, fd);
+        assert!(!seen.contains(&own), "{own} again");
+        let name = e.put(0, &path);
+        assert_eq!(inode(&mut e, STAT, name), own);
+        assert_eq!(listed(&mut e), own);
+        seen.push(own);
+        held.push(fd);
+        assert_eq!(e.call(CLOSE, [shown, 0, 0, 0, 0]), 0);
+        assert_eq!(e.on(STAT, &path, [OUT, 0]), -2);
+        assert_eq!(open(&mut e, "/tmp/m/f", 0), shown);
+        // The open files keep theirs.
+        for (&fd, &own) in held.iter().zip(&seen) {
+            assert_eq!(inode(&mut e, FSTAT, fd), own);
+        }
+    }
+}
+/// `/proc/self/fd` and `fdinfo` are the first thread's: a thread with a
+/// table of its own finds there what that one has open, and its own in
+/// `/proc/thread-self`.
+#[test]
+fn a_thread_with_its_own_table_finds_the_first_ones_in_self() {
+    const UNSHARE: u64 = 272;
+    let mut e = Env::new();
+    let first = open(&mut e, "/tmp/m/f", 0);
+    assert!(e.call(CLONE, [0x1_0f00, 0, 0, 0, 0]) > 0);
+    let (k, t) = e.k.take_child().unwrap();
+    let m = std::sync::Arc::clone(&e.m);
+    let mut thread = Env { k, t, m };
+    assert_eq!(thread.call(UNSHARE, [0x400, 0, 0, 0, 0]), 0);
+    assert_eq!(thread.call(CLOSE, [first, 0, 0, 0, 0]), 0);
+    let own = open(&mut thread, "/dev/null", 0);
+    let own = thread.call(DUP, [own, 0, 0, 0, 0]) as u64;
+    assert_ne!(own, first);
+    for (directory, n, there) in [
+        ("self", first, true),
+        ("self", own, false),
+        ("thread-self", own, true),
+    ] {
+        let expected = if there { 0 } else { -2 };
+        let info = format!("/proc/{directory}/fdinfo/{n}");
+        let link = format!("/proc/{directory}/fd/{n}");
+        assert_eq!(thread.on(STAT, &info, [OUT, 0]), expected, "{info}");
+        assert_eq!(thread.on(LSTAT, &link, [OUT, 0]), expected, "{link}");
+        for (path, flags) in [(&info, 0), (&info, PATH_ONLY), (&link, 0)] {
+            let fd = thread.on(OPEN, path, [flags, 0]);
+            assert_eq!(fd >= 0, there, "{path} {flags:#o}: {fd}");
+            if there {
+                assert_eq!(thread.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+            } else {
+                assert_eq!(fd, -2, "{path} {flags:#o}");
+            }
+        }
+    }
+}
+/// An `fdinfo` of a closed number of another process is not found with
+/// `O_PATH` either.
+#[test]
+fn another_ones_missing_fdinfo_is_not_found_by_o_path() {
+    let mut e = Env::new();
+    let (_other, pid) = child(&mut e);
+    for flags in [0, PATH_ONLY] {
+        for path in ["self".to_owned(), pid.to_string()] {
+            let missing = format!("/proc/{path}/fdinfo/99");
+            assert_eq!(e.on(OPEN, &missing, [flags, 0]), -2, "{missing} {flags:#o}");
+        }
+    }
+}
+/// A process of the number of the one an open file was of is not its task:
+/// it does not open again by its link.
+#[test]
+fn an_open_again_is_not_of_the_next_one_of_the_number() {
+    const CLONE3: u64 = 435;
+    for flags in [0, PATH_ONLY] {
+        let mut e = Env::new();
+        let (mut other, pid) = sharing(&mut e);
+        let held = open(&mut e, &format!("/proc/{pid}/fdinfo/0"), flags);
+        end(&mut other);
+        assert_eq!(e.call(WAIT4, [pid as u64, 0, 0, 0, 0]), pid);
+        // struct clone_args, then `set_tid`'s one number.
+        let mut words = [0u64; 12];
+        (words[0], words[4], words[8], words[9]) = (0x400, 17, OUT + 88, 1);
+        words[11] = pid as u64;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        e.m.write(GuestAddr(OUT), &bytes).unwrap();
+        assert_eq!(e.call(CLONE3, [OUT, 88, 0, 0, 0]), pid);
+        let link = format!("/proc/self/fd/{held}");
+        assert_eq!(e.on(OPEN, &link, [0, 0]), -3, "{flags:#o}");
+        open(&mut e, &format!("/proc/{pid}/fdinfo/0"), 0);
+    }
+}

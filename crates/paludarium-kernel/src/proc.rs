@@ -2115,6 +2115,10 @@ pub(crate) struct TaskInode {
     /// Whether it is the directory of a process or a thread, which is
     /// immutable.
     immutable: bool,
+    /// The task it is of, and its thread below `task`.
+    of: InodeOf,
+    /// The number the first inode of its name had.
+    first: u64,
 }
 std::thread_local! {
     /// The open file a call goes by, while it does ([`by_open_file`]).
@@ -2172,6 +2176,11 @@ impl TaskInode {
     pub(crate) fn unlinked(&self) -> bool {
         self.unlinked.load(std::sync::atomic::Ordering::Relaxed)
     }
+    /// Whether its task has been reaped, though another may have its number.
+    pub(crate) fn task_gone(&self, processes: &crate::processes::Processes) -> bool {
+        let (process, thread) = self.of;
+        !processes.refers_to_all([process, thread.unwrap_or(process)])
+    }
 }
 impl std::ops::Deref for TaskInode {
     type Target = Mutex<(u32, u32)>;
@@ -2223,7 +2232,30 @@ pub(crate) type Dentry = (u32, Option<u32>, Vec<u8>);
 /// of its numbers, as Linux's of their `struct pid`s: a task given a number
 /// again has inodes of its own.
 #[derive(Default)]
-pub(crate) struct Owners(Mutex<std::collections::HashMap<InodeKey, Inode>>);
+pub(crate) struct Owners(Mutex<Inodes>);
+#[derive(Default)]
+struct Inodes {
+    open: std::collections::HashMap<InodeKey, Inode>,
+    /// How often the name of an open file was found gone, by the view and the
+    /// number its first inode had, for those that were: a name that comes back
+    /// has another inode each time.
+    again: std::collections::HashMap<(u64, u64), (InodeOf, u32)>,
+}
+/// The task an inode is of, and its thread below `task`.
+type InodeOf = (crate::processes::TaskRef, Option<crate::processes::TaskRef>);
+impl Inodes {
+    /// The number of the inode a name has now, whose first had `number`.
+    fn now(&self, number: u64) -> u64 {
+        match self.again.get(&(crate::proc_inodes::view(), number)) {
+            None => number,
+            Some((_, times)) => crate::proc_inodes::again(number, *times),
+        }
+    }
+}
+/// The number of the first inode of the name `dentry`.
+fn first_number((process, thread, path): &TaskDentry) -> u64 {
+    crate::proc_inodes::of_task((*process, *thread, path))
+}
 /// A [`TaskDentry`] in the proc file system of [`crate::proc_inodes::view`],
 /// each of which has inodes of its own.
 type InodeKey = (u64, TaskDentry);
@@ -2261,36 +2293,36 @@ impl Owners {
     /// are any, else one of `owner`.
     fn open(&self, dentry: TaskDentry, owner: (u32, u32)) -> Owner {
         let mut inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let number = crate::proc_inodes::of_task((dentry.0, dentry.1, &dentry.2));
         let dentry = (crate::proc_inodes::view(), dentry);
-        if let Some(inode) = inodes.get(&dentry).and_then(std::sync::Weak::upgrade) {
+        if let Some(inode) = inodes.open.get(&dentry).and_then(std::sync::Weak::upgrade) {
             return inode;
         }
-        inodes.retain(|_, inode| inode.strong_count() > 0);
+        let first = first_number(&dentry.1);
+        let number = inodes.now(first);
+        inodes.open.retain(|_, inode| inode.strong_count() > 0);
         let inode = Arc::new(TaskInode {
             number,
             owner: Mutex::new(owner),
             mtime_ns: Mutex::default(),
             unlinked: false.into(),
             immutable: dentry.1.2.is_empty(),
+            of: (dentry.1.0, dentry.1.1),
+            first,
         });
-        inodes.insert(dentry, Arc::downgrade(&inode));
+        inodes.open.insert(dentry, Arc::downgrade(&inode));
         inode
     }
     /// A lookup of `dentry`, whose owner is now `owner`, which the open files
     /// of it take: the number of its inode.
     pub(crate) fn revalidate(&self, dentry: TaskDentry, owner: (u32, u32)) -> u64 {
-        let number = crate::proc_inodes::of_task((dentry.0, dentry.1, &dentry.2));
+        let dentry = (crate::proc_inodes::view(), dentry);
+        let inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = inodes.now(first_number(&dentry.1));
         if !looks_up() {
             return number;
         }
-        let dentry = (crate::proc_inodes::view(), dentry);
-        let inode = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&dentry)
-            .and_then(std::sync::Weak::upgrade);
+        let inode = inodes.open.get(&dentry).and_then(std::sync::Weak::upgrade);
+        drop(inodes);
         if let Some(inode) = inode {
             *inode.lock().unwrap_or_else(PoisonError::into_inner) = owner;
         }
@@ -2301,19 +2333,34 @@ impl Owners {
     /// keep the inode, unlinked, and the name has a new one if it comes back.
     pub(crate) fn invalidate(&self, dentry: TaskDentry) {
         let mut inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let old = inodes.remove(&(crate::proc_inodes::view(), dentry));
+        let key = (crate::proc_inodes::view(), dentry);
+        let old = inodes.open.remove(&key);
         if let Some(inode) = old.and_then(|inode| inode.upgrade()) {
             inode
                 .unlinked
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+            let of = ((key.1.0, key.1.1), 0);
+            inodes.again.entry((key.0, inode.first)).or_insert(of).1 += 1;
         }
+    }
+    /// The number of the inode a name has now, whose first had `number`.
+    pub(crate) fn now(&self, number: u64) -> u64 {
+        let inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inodes.now(number)
+    }
+    /// `tasks` have been reaped: no name in their directories comes back.
+    pub(crate) fn forget(&self, tasks: &[crate::processes::TaskRef]) {
+        let mut inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inodes.again.retain(|_, ((process, thread), _)| {
+            !tasks.contains(process) && !thread.is_some_and(|thread| tasks.contains(&thread))
+        });
     }
     /// A lookup found the file numbered `number` of a task that is gone,
     /// which takes its dentry out of the cache (`d_invalidate`).
     fn unlink(&self, number: u64) {
         let inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        for inode in inodes.values().filter_map(std::sync::Weak::upgrade) {
-            if inode.number == number {
+        for inode in inodes.open.values().filter_map(std::sync::Weak::upgrade) {
+            if inode.first == number {
                 inode
                     .unlinked
                     .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2322,7 +2369,7 @@ impl Owners {
     }
     fn unlinked(&self, number: u64) -> bool {
         let inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut open = inodes.values().filter_map(std::sync::Weak::upgrade);
+        let mut open = inodes.open.values().filter_map(std::sync::Weak::upgrade);
         open.any(|inode| inode.number == number && inode.unlinked())
     }
 }

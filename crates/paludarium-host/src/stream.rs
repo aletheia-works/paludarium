@@ -82,18 +82,24 @@ pub(crate) fn stat(stream: StreamId) -> Option<FileStat> {
     }
 }
 
-/// Whether the host's descriptor is Linux's `/dev/null`: the character device
-/// 1:3, whatever name it was opened by. No other host numbers it so.
+/// Whether the host's descriptor is Linux's `/dev/null` and can be sought in:
+/// the character device 1:3, whatever name it was opened by, but not with
+/// `O_PATH`. No other host numbers it so.
 pub(crate) fn is_null(stream: StreamId) -> bool {
     #[cfg(target_os = "linux")]
     {
-        borrowed(stream, |file| rustix::fs::fstat(file)).is_ok_and(|stat| null_device(&stat))
+        borrowed(stream, |file| null(file)).unwrap_or(false)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = stream;
         false
     }
+}
+#[cfg(target_os = "linux")]
+fn null(file: std::os::fd::BorrowedFd<'_>) -> rustix::io::Result<bool> {
+    let path_only = rustix::fs::fcntl_getfl(file)?.contains(rustix::fs::OFlags::PATH);
+    Ok(!path_only && null_device(&rustix::fs::fstat(file)?))
 }
 #[cfg(target_os = "linux")]
 fn null_device(stat: &rustix::fs::Stat) -> bool {
@@ -168,6 +174,7 @@ pub(crate) fn write_at(channel: u32, offset: u64, buf: &[u8]) -> Result<usize, E
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::os::fd::AsFd as _;
     /// Only the device itself is `/dev/null`, by any name.
     #[test]
     fn the_null_device_is_told_by_its_number() {
@@ -182,5 +189,20 @@ mod tests {
         let by_link = null(link.to_str().unwrap());
         std::fs::remove_file(&link).unwrap();
         assert!(by_link);
+    }
+    /// One opened with `O_PATH` cannot be sought in, so it is not told as one.
+    #[test]
+    fn a_path_only_null_device_is_left_to_the_host() {
+        use rustix::fs::{CWD, Mode, OFlags};
+        for (flags, null) in [
+            (OFlags::RDONLY, true),
+            (OFlags::WRONLY, true),
+            (OFlags::PATH, false),
+        ] {
+            let file = rustix::fs::openat(CWD, "/dev/null", flags, Mode::empty()).unwrap();
+            assert_eq!(super::null(file.as_fd()).unwrap(), null, "{flags:?}");
+            let sought = rustix::fs::seek(&file, rustix::fs::SeekFrom::Current(0));
+            assert_eq!(sought.is_ok(), null, "{flags:?}");
+        }
     }
 }

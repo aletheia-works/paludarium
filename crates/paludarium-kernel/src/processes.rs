@@ -2886,9 +2886,10 @@ impl Processes {
         // `allocate` or `set_tid` hands the ID out again while they are
         // still there.
         let mut serials = self.serials();
-        let mut kept = Vec::new();
+        let (mut kept, mut gone) = (Vec::new(), Vec::new());
         for &id in ids {
             if let Some(serial) = serials.by_id.remove(&id) {
+                gone.push(TaskRef { id, serial });
                 kept.extend(serials.attrs.remove(&serial));
             }
             if let Some(space) = serials.spaces.remove(&id) {
@@ -2898,6 +2899,7 @@ impl Processes {
         // What pidfs kept goes after the lock, as its namespace may end.
         drop(serials);
         drop(kept);
+        self.proc_owners.forget(&gone);
     }
     /// Frees the ID of thread `tid`, which a tracer held as an exit it had
     /// not waited for, once it lets it go, unless it is a process's.

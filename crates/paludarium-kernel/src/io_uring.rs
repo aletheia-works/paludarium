@@ -433,7 +433,7 @@ struct RingPages {
     inode: Option<FileStat>,
     /// [`Ring::open`] of the ring a mapping shows, which stays open as long
     /// as the mapping does.
-    _open: Option<Arc<()>>,
+    _open: Option<Arc<workers::Open>>,
 }
 /// The `stat` of the ring whose pages a mapping's `source` is, whose inode
 /// is its own.
@@ -558,9 +558,9 @@ pub(crate) struct Ring {
     eventfd: Mutex<Option<RingEventfd>>,
     /// Which ring it is, for the threads' contexts that name it.
     id: u64,
-    /// What goes with it and its last mapping, for the threads' contexts to
-    /// see that it did.
-    open: Arc<()>,
+    /// What goes with it and its last mapping, and with that what its
+    /// threads' workers have.
+    open: Arc<workers::Open>,
     /// Its threads' io-wqs' limits ([`workers`]).
     workers: Mutex<workers::RingWorkers>,
     /// Its own anonymous inode's status (`anon_inode_create_getfile`).

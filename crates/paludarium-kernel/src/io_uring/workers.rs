@@ -13,7 +13,7 @@
 //! gives the io-wq every possible CPU, not those its cpuset allows, which
 //! nothing a program reads shows.
 
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use paludarium_types::{Errno, GuestAddr};
 
@@ -40,10 +40,47 @@ pub(crate) struct TaskContext {
     rings: Vec<u64>,
     /// Those of them that are still open ([`Ring::open`]), or were as it
     /// first used another.
-    open: Vec<Weak<()>>,
+    open: Vec<Weak<Open>>,
     /// The perf events its io-wq's first worker has ([`worker_events`]), if
-    /// it was made: none is left once the last ring it had used is closed.
-    worker: Option<crate::perf::WorkerEvents>,
+    /// it was made. The rings in `open` hold them, so that they go with the
+    /// last one, however long the thread lives on.
+    worker: Weak<Vec<(u64, u64)>>,
+}
+impl TaskContext {
+    /// The thread uses `ring` for the first time.
+    fn uses(&mut self, ring: &Arc<Open>) {
+        self.open.retain(|ring| ring.strong_count() != 0);
+        if let Some(events) = self.worker.upgrade() {
+            ring.held().push(events);
+        }
+        self.open.push(Arc::downgrade(ring));
+    }
+    /// Its io-wq makes its first worker, which has `events`.
+    fn makes_worker(&mut self, events: &crate::perf::WorkerEvents) {
+        self.worker = Arc::downgrade(events);
+        for ring in self.open.iter().filter_map(Weak::upgrade) {
+            ring.held().push(Arc::clone(events));
+        }
+    }
+}
+/// The worker goes with its thread, or at its `execve`.
+impl Drop for TaskContext {
+    fn drop(&mut self) {
+        for ring in self.open.iter().filter_map(Weak::upgrade) {
+            ring.held()
+                .retain(|events| !std::ptr::eq(Arc::as_ptr(events), self.worker.as_ptr()));
+        }
+    }
+}
+
+/// What lives as long as a ring is open or mapped: what the workers of the
+/// threads that use it have.
+#[derive(Debug, Default)]
+pub(super) struct Open(Mutex<Vec<crate::perf::WorkerEvents>>);
+impl Open {
+    fn held(&self) -> MutexGuard<'_, Vec<crate::perf::WorkerEvents>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// What a ring keeps for its threads' io-wqs.
@@ -103,17 +140,13 @@ pub(super) fn add_task(c: &Context<'_>, ring: &Ring) {
                 workers,
                 rings: Vec::new(),
                 open: Vec::new(),
-                worker: None,
+                worker: Weak::new(),
             }
         });
         let new = !context.rings.contains(&ring.id);
         if new {
             context.rings.push(ring.id);
-            context.open.retain(|ring| ring.strong_count() != 0);
-            if context.open.is_empty() {
-                context.worker = None;
-            }
-            context.open.push(Arc::downgrade(&ring.open));
+            context.uses(&ring.open);
         }
         new
     };
@@ -128,14 +161,14 @@ pub(super) fn add_task(c: &Context<'_>, ring: &Ring) {
 /// made with the first: the perf events that worker, a thread the running one
 /// made, inherited of it then ([`crate::perf::inherited_by_worker`]).
 pub(crate) fn worker_events(c: &Context<'_>) -> crate::perf::WorkerEvents {
-    let known = || c.inbox.task_work().context.as_ref()?.worker.clone();
+    let known = || c.inbox.task_work().context.as_ref()?.worker.upgrade();
     if let Some(events) = known() {
         return events;
     }
     // Only the thread itself makes one, so none came in between.
     let events = crate::perf::inherited_by_worker(&c.processes.perf_events, c.group, c.tid);
     if let Some(context) = c.inbox.task_work().context.as_mut() {
-        context.worker = Some(Arc::clone(&events));
+        context.makes_worker(&events);
     }
     events
 }
@@ -242,5 +275,50 @@ pub(super) fn register_clock(c: &Context<'_>, ring: &Ring, arg: u64) -> Result<u
 impl Ring {
     fn workers(&self) -> std::sync::MutexGuard<'_, RingWorkers> {
         self.workers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> TaskContext {
+        TaskContext {
+            workers: [1; 2],
+            rings: Vec::new(),
+            open: Vec::new(),
+            worker: Weak::new(),
+        }
+    }
+
+    /// What a worker has goes with the last ring of its thread, or with the
+    /// thread, and with nothing before.
+    #[test]
+    fn a_workers_events_go_with_its_threads_last_ring() {
+        let (mut thread, mut other) = (context(), context());
+        let [first, second] = [(); 2].map(|()| Arc::<Open>::default());
+        thread.uses(&first);
+        other.uses(&first);
+        for context in [&mut thread, &mut other] {
+            context.makes_worker(&Arc::new(vec![(1, 2)]));
+            assert!(context.worker.strong_count() == 1);
+        }
+        thread.uses(&second);
+        drop(first);
+        assert!(thread.worker.strong_count() == 1, "the second ring is open");
+        assert!(other.worker.strong_count() == 0, "it had the first alone");
+        drop(second);
+        assert!(thread.worker.strong_count() == 0);
+
+        let ring = Arc::<Open>::default();
+        thread.uses(&ring);
+        assert!(ring.held().is_empty(), "the new ring has no worker yet");
+        thread.makes_worker(&Arc::default());
+        assert_eq!(ring.held().len(), 1);
+        drop(thread);
+        assert!(
+            ring.held().is_empty(),
+            "the thread is gone, the ring is not"
+        );
     }
 }

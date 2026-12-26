@@ -198,7 +198,7 @@ pub(crate) fn comm(
 /// What a ring's worker inherited of the events of the thread that made it:
 /// for each the ID of that event and of the worker's own, which has the
 /// buffer and the state of the event opened.
-pub(crate) type WorkerEvents = Arc<[(u64, u64)]>;
+pub(crate) type WorkerEvents = Arc<Vec<(u64, u64)>>;
 
 /// Those a worker that thread `tid` of `group` makes now inherits, as any
 /// thread it made would ([`super::inherit`]). No such events are kept, since
@@ -207,15 +207,16 @@ pub(crate) fn inherited_by_worker(events: &Events, group: &ThreadGroup, tid: u32
     if !wanted(events) {
         return Arc::default();
     }
-    lock(&events.lists)
+    let lists = lock(&events.lists);
+    let inherited = lists
         .counting
         .iter()
         .filter_map(super::event)
         .filter(|event| {
             event.attr.flag(bit::INHERIT) && event.counts(group, tid) && !lock(&event.state).removed
         })
-        .map(|event| (event.stream_id, super::take_id()))
-        .collect()
+        .map(|event| (event.stream_id, super::take_id()));
+    Arc::new(inherited.collect())
 }
 
 /// The same, by a ring's worker `who` that has the events `inherited`, and is

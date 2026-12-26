@@ -492,6 +492,10 @@ still follow 7.0 and are moving to master
   their inodes, as a write to `/proc/sys/vm/drop_caches` makes it. As on
   Linux, once a lookup found the number of an open `fdinfo` closed, the
   `fdinfo` of that number used again is a new file with another inode number.
+  Two answers differ from Linux's and are being implemented: a `maps` opened
+  before its process was reaped reads as empty, where Linux's read is
+  `ESRCH`; and the directory of a process has 2 links (`st_nlink`), where
+  Linux counts the directories in it.
   A thread shows another process what it published at its last system call
   or signal check, so a mask changed only for the length of a call
   (`rt_sigsuspend`, `ppoll`) is seen

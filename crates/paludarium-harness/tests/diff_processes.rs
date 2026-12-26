@@ -2132,6 +2132,9 @@ mod linux {
         socket_send_order => ("socket-send-order", "socket-send-order", root),
         stale_code => ("stale-code", "stale-code"),
         status_pending => ("status-pending", "status-pending"),
+        // Sets a mount's attributes and listens to its own seccomp filter
+        // (CAP_SYS_ADMIN).
+        struct_tails => ("struct-tails", "struct-tails", root),
         // Mounts tmpfs, proc, sysfs and bpf (CAP_SYS_ADMIN).
         superblock_flags => ("superblock-flags", "superblock-flags", root),
         // Who may use a file of /proc/sys, and writes past RLIMIT_FSIZE; makes a

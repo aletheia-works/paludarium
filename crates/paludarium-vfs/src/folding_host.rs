@@ -79,7 +79,8 @@ impl<F: HostFs> HostFs for Folding<F> {
     }
     fn takes_spellings(&self, p: &[u8]) -> bool {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        self.folds(above(&[b"/", p].concat()))
+        // As macOS, which tells of a directory by a file that is in it.
+        self.metadata(p, false).is_ok() && self.folds(above(&[b"/", p].concat()))
     }
     fn listed_name(&self, p: &[u8]) -> Option<Vec<u8>> {
         self.asked.fetch_add(1, Ordering::SeqCst);

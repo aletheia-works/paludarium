@@ -119,6 +119,29 @@ static void one(const char *of, int directory, int parent, int linked) {
     if (linked) need(unlink(other), "other");
     if (!parent) need(rmdir(dir), "dir");
 }
+/* Another file has the source's name for a while: the mount is of the first. */
+static void another(const char *of, int directory, int replaces) {
+    char source[128], next[128];
+    const char *place = T "/to";
+    struct stat s;
+    snprintf(source, sizeof source, "%s/src", of);
+    snprintf(next, sizeof next, "%s/next", of);
+    make(source, directory);
+    make(place, directory);
+    printf("%s, %s, %s:", strcmp(of, T) ? "root" : "tmpfs", directory ? "directory" : "file", replaces ? "replaced" : "made again");
+    printf(" bind=%d", e(mount(source, place, NULL, MS_BIND, NULL)));
+    need(stat(source, &s), "source");
+    need(chmod(source, 0700), "chmod");
+    if (!replaces) printf(" remove=%d", e(directory ? rmdir(source) : unlink(source)));
+    make(replaces ? next : source, directory);
+    if (replaces) printf(" rename=%d", e(rename(next, source)));
+    need(chmod(source, 0711), "chmod");
+    printf(" remove=%d", e(directory ? rmdir(source) : unlink(source)));
+    look("gone", place, s.st_ino);
+    roots(place);
+    printf(" umount=%d\n", e(umount2(place, 0)));
+    need(directory ? rmdir(place) : unlink(place), "place");
+}
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     need(mkdir(T, 0755), T);
@@ -140,6 +163,7 @@ int main(void) {
                 one(of, 0, parent, 1);
                 one(of, 1, parent, 0);
             }
+        for (int row = 0; row < 8; row++) another(row & 4 ? T "-root" : T, row & 1, row & 2);
         printf("end\n");
         fflush(stdout);
         _exit(0);

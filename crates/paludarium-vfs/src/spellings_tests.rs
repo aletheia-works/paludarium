@@ -163,6 +163,83 @@ fn a_bind_mounts_source_is_removed_by_every_spelling() {
     }
 }
 
+/// What a bind mount's root is once nothing has its name, after each way its
+/// source loses it: by either spelling, in the mount's namespace and in
+/// another. The status is the source's own from when it lost its name, not
+/// that of a file which had the name later (Linux 7.4 shows the source all
+/// along, by either spelling in a directory of tmpfs that ignores case).
+#[test]
+fn a_bind_mounts_root_is_the_file_that_was_bound() {
+    let calls: [&[&str]; 5] = [
+        &["unlink"],
+        &["unlink", "make", "unlink"],
+        &["replace", "unlink"],
+        &["unlink", "make", "replace", "unlink"],
+        &["away", "back", "unlink"],
+    ];
+    for calls in calls {
+        for (elsewhere, name) in [
+            (false, "/data/file"),
+            (false, "/data/FILE"),
+            (true, "/data/file"),
+            (true, "/data/FILE"),
+        ] {
+            let (fs, _) = machine();
+            let other = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+            let by = if elsewhere { &other } else { &fs };
+            put(&fs, "/data/file", b"");
+            put(&fs, "/tmp/to", b"");
+            fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
+            put(&fs, "/data/file", b"bound");
+            for call in calls {
+                match *call {
+                    "unlink" => by.unlink(name.as_bytes(), false).unwrap(),
+                    "make" => put(&fs, "/data/file", b"another file"),
+                    "replace" => {
+                        put(&fs, "/data/new", b"a new file by its name");
+                        by.rename(b"/data/new", name.as_bytes()).unwrap();
+                    }
+                    "away" => by.rename(name.as_bytes(), b"/data/away").unwrap(),
+                    _ => by.rename(b"/data/away", name.as_bytes()).unwrap(),
+                }
+            }
+            let what = format!("{calls:?} {elsewhere} {name}");
+            let size = fs.metadata(b"/tmp/to", true).unwrap().size;
+            assert_eq!(size, 5, "{what}");
+            let root = fs.mounts().pop().unwrap().root;
+            assert!(root.ends_with(b"//deleted"), "{what}: {root:?}");
+        }
+    }
+}
+
+/// A name whose file was removed or replaced has the number of its new one:
+/// a mount made there is found by every spelling.
+#[test]
+fn a_name_made_again_is_mounted_on_by_every_spelling() {
+    for replaces in [false, true] {
+        for point in ["/data/file", "/data/FILE"] {
+            let (fs, _) = machine();
+            for path in ["/data/file", "/data/new", "/tmp/to", "/tmp/y"] {
+                put(&fs, path, b"");
+            }
+            put(&fs, "/tmp/y", b"over");
+            fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
+            if replaces {
+                fs.rename(b"/data/new", b"/data/FILE").unwrap();
+            } else {
+                fs.unlink(b"/data/file", false).unwrap();
+                fs.metadata(b"/data/file", false).unwrap_err();
+                put(&fs, "/data/file", b"");
+            }
+            fs.bind(b"/tmp/y", point.as_bytes(), false).unwrap();
+            for name in ["/data/file", "/data/FILE", "/data/File"] {
+                let size = fs.metadata(name.as_bytes(), true).unwrap().size;
+                assert_eq!(size, 4, "{replaces} {point} {name}");
+            }
+        }
+    }
+}
+
 /// A removal in a namespace of no mounts is walked only for what a bind mount
 /// of another shows, not for each name ever after.
 #[test]

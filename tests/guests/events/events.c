@@ -64,6 +64,11 @@ static void terminal(int *q){int num=0,zero=0,i=9;char path[16]="/dev/pts/";
  if(num>=100)path[i++]='0'+num/100;
  if(num>=10)path[i++]='0'+num/10%10;
  path[i++]='0'+num%10;path[i]=0;q[1]=sc(257,-100,(U)path,2|0x100|NB,0,0,0);}
+static int held(I fd){int n=0;S(16,fd,0x541b,&n);return n;}
+/* Writes to one side of a terminal and waits until the other has it all: a
+   thread of the kernel's own hands it over, however late, and wakes who waits
+   before `FIONREAD` can count it. */
+static void types(I from,I to,const char *b,I n){int had=held(to);S(1,from,b,n);for(int i=0;i<5000&&held(to)<had+n;i++)nap(1000);}
 static void toggle(I fd,int word,unsigned bit){unsigned t[16]={0};S(16,fd,0x5401,t);t[word]^=bit;S(16,fd,0x5402,t);nap(2000);}
 static void expire(I fd){U t[4]={0,0,0,1};sc(286,fd,0,(U)t,0,0,0);nap(1000);}
 static struct Src source(int k){int q[2]={-1,-1},on=1;struct Src s;
@@ -82,13 +87,14 @@ static struct Src source(int k){int q[2]={-1,-1},on=1;struct Src s;
 static void moves(struct Src s,int k,int out){char b[8]="b\n";
  if(k==0){if(out)get(s.f,(U*)b);else put(s.f,1);return;}
  if(k==6){if(out)get(s.f,(U*)b);else expire(s.f);return;}
- if(k==10){if(out)toggle(s.o,0,0x400);else{S(1,s.o,"b",1);nap(2000);}return;}
- if(!out){S(1,k==2?s.f:s.o,b,k==9?2:1);if(k==9)nap(2000);return;}
+ if(k==10){if(out)toggle(s.o,0,0x400);else types(s.o,s.f,"b",1);return;}
+ if(!out&&k==9){struct Poll echo={(int)s.o,1,0};types(s.o,s.f,b,2);S(7,&echo,1,1000);return;}
+ if(!out){S(1,k==2?s.f:s.o,b,1);return;}
  if(k==1||k==8)S(0,s.f,b,1);
  if(k==2)S(0,s.o,pressure_buffer,4096);
  if(k>=3&&k<=5)S(0,s.o,b,1);
  if(k==7)S(1,s.f,b,1);
- if(k==9){S(1,s.f,b,1);nap(2000);S(0,s.o,pressure_buffer,64);nap(2000);}}
+ if(k==9){types(s.f,s.o,b,1);S(0,s.o,pressure_buffer,64);nap(2000);}}
 static void table(int from,int to){static const unsigned events[7]={1,4,5,2,0x2000,0x40,0x100},modes[3]={0,ET,ONE};
  for(int k=from;k<to;k++)for(int v=0;v<7;v++)for(int m=0;m<3;m++)for(int max=1;max<5;max+=3)for(int n=0;n<5;n++){
   /* `docs/guide/limitations.md`: `EPOLLRDNORM` and `EPOLLWRNORM` of a pipe

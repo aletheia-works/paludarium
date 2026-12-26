@@ -50,7 +50,15 @@ static void set(I fd, int level, int name, int v) { sc(54, (U)fd, (U)level, (U)n
 
 /* Terminals: each side's room, filled by its writes, as each call on either
    side makes some or not. */
-static void fill(I fd) { for (int quiet_ = 0; quiet_ < 3;) { I n = 0, r; while ((r = S(1, fd, big, 4096)) > 0) n += r; quiet_ = n ? 0 : quiet_ + 1; nap(3); } }
+static int held(I fd) { int n = 0; S(16, fd, 0x541b, &n); return n; }
+/* Until `other` holds all it takes, 4095 bytes, and what waits for that takes
+   no more either. */
+static void fill(I fd, I other) {
+    for (int quiet_ = 0, i = 0; quiet_ < 3 && i < 2000; i++) {
+        I n = 0, r; while ((r = S(1, fd, big, 4096)) > 0) n += r;
+        quiet_ = n || held(other) < 4095 ? 0 : quiet_ + 1; nap(3);
+    }
+}
 static void terminals(void) {
     static const unsigned masks[] = {4, 4 | ET, 5, 5 | ET};
     for (int side = 0; side < 2; side++) for (int call = 0; call < 9; call++) for (int m = 0; m < COUNT(masks); m++) {
@@ -65,13 +73,15 @@ static void terminals(void) {
         I b = sc(257, (U)-100, (U)path, 2 | 0x100 | NB, 0, 0, 0);
         S(16, b, 0x5401, t); t[0] = t[1] = t[3] = 0; S(16, b, 0x5402, t);
         I full = side ? b : a, other = side ? a : b;
-        fill(full);
+        fill(full, other);
         I e = ep(), o = ep(); ctl(e, 1, full, masks[m], 1); ctl(o, 1, e, 1 | ET, 2);
         row(side ? "slave" : "master", call * 10 + m);
         waits("before", e); quiet(e); quiet(o);
         if (call < 3) say("own", S(16, full, 0x540b, call));
         else if (call < 6) say("other", S(16, other, 0x540b, call - 3));
         else if (call == 6) say("read", S(0, other, big, 4096) > 0);
+        /* What waited refills the other side, late or not. */
+        if (call == 3 || call == 5 || call == 6) for (int n = 0; n < 200 && held(other) < 4095; n++) nap(1);
         nap(10);
         waits("outer", o); waits("then", e); waits("again", e); say("poll", bits(full)); say("room", S(1, full, "x", 1));
         end(); S(3, e, 0, 0); S(3, o, 0, 0); S(3, b, 0, 0); S(3, a, 0, 0);
@@ -139,6 +149,14 @@ static I act(int call) {
     }
     return 0;
 }
+/* What a side was sent has come, echoes and all: a thread of the kernel's own
+   hands it over, and a poll that finds nothing yet waits for that. A side with
+   input already does not, so `^C` is waited for by what it clears. */
+static void settle(int call) {
+    for (int n = 0; n < 3; n++) { struct Poll p = {(int)(n & 1 ? master : slave), 1, 0}; S(7, &p, 1, 0); }
+    if (call == 31) for (int n = 0; n < 1000 && held(slave); n++) nap(1);
+    nap(5);
+}
 static void calls(void) {
     static const unsigned masks[] = {1 | ET, 4 | ET, 2 | ET};
     static const char *const names[] = {"in", "out", "pri"};
@@ -147,10 +165,10 @@ static void calls(void) {
         if ((side && (call == 26 || call == 30)) || (!side && call == 27)) continue;
         /* Known differences (docs/guide/limitations.md). */
         if ((!packet && !side && (call == 25 || call == 28)) || (side && call == 29)) continue;
-        terminal(); S(16, master, 0x5420, &packet); before(call); nap(5);
+        terminal(); S(16, master, 0x5420, &packet); before(call); settle(0);
         I e[3];
         for (int m = 0; m < 3; m++) { e[m] = ep(); ctl(e[m], 1, side ? slave : master, masks[m], 1); quiet(e[m]); }
-        row(side ? "slave" : "master", call * 10 + packet); say("gives", act(call)); nap(5);
+        row(side ? "slave" : "master", call * 10 + packet); say("gives", act(call)); settle(call);
         for (int m = 0; m < 3; m++) { waits(names[m], e[m]); S(3, e[m], 0, 0); }
         end(); if (call != 26) S(3, slave, 0, 0); if (call != 27) S(3, master, 0, 0);
     }
@@ -240,7 +258,7 @@ static void sleeping(void) {
             if (num >= 10) path[i++] = (char)('0' + num / 10 % 10);
             path[i++] = (char)('0' + num % 10); path[i] = 0;
             other = sc(257, (U)-100, (U)path, 2 | 0x100 | NB, 0, 0, 0);
-            S(16, other, 0x5401, t); t[0] = t[1] = t[3] = 0; S(16, other, 0x5402, t); fill(fd);
+            S(16, other, 0x5401, t); t[0] = t[1] = t[3] = 0; S(16, other, 0x5402, t); fill(fd, other);
         }
         ctl(e, 1, fd, 4 | ET, 1); ctl(o, 1, e, 1 | ET, 2); 
         if (n == 6 || n == 38 || n == 12) set(u.s, 17, 103, 1);

@@ -631,9 +631,13 @@ impl Stream {
     pub fn arrival_times(&self) -> bool {
         self.arrival_times.load(Ordering::SeqCst)
     }
-    /// What the driver calls after each change it makes, with the change.
+    /// What the driver calls after each change it makes, with the change,
+    /// until the stream is closed.
     pub fn set_waker(&self, waker: Arc<dyn Fn(Event) + Send + Sync>) {
-        *self.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker);
+        let mut kept = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.lock().closed {
+            *kept = Some(waker);
+        }
     }
     fn wake(&self, event: Event) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -768,7 +772,8 @@ impl Stream {
     }
     /// Ends the guest's use of the stream; the driver sends what is queued
     /// and then closes the connection. The bytes received go, also those that
-    /// come later: nobody will read them.
+    /// come later: nobody will read them. Nobody hears of the connection from
+    /// then on either.
     pub fn close(&self) {
         {
             let mut s = self.lock();
@@ -777,6 +782,13 @@ impl Stream {
             s.kept = 0;
             s.recount();
         }
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        // What it holds goes with no lock held.
+        drop(waker);
         self.kick();
     }
     #[must_use]
@@ -2305,14 +2317,19 @@ mod tests {
                     for (what, act) in moves {
                         let case = format!("{life:?} {ended} {closed}: {what}");
                         let stream = at(life, 0, ended);
-                        if closed {
-                            stream.close();
-                        }
                         let events = Arc::new(Mutex::new(Vec::new()));
                         let seen = Arc::clone(&events);
                         stream.set_waker(Arc::new(move |event| {
                             seen.lock().unwrap().push(event);
                         }));
+                        if closed {
+                            stream.close();
+                            // Nor does what is set after it hear of anything.
+                            let seen = Arc::clone(&events);
+                            stream.set_waker(Arc::new(move |event| {
+                                seen.lock().unwrap().push(event);
+                            }));
+                        }
                         act(&stream);
                         let (to, told) = match (life, what) {
                             (Life::Open, "the sender breaks") if ended || closed => {
@@ -2335,6 +2352,9 @@ mod tests {
                             }
                             _ => (life, None),
                         };
+                        // A closed one still moves on, for its threads to end,
+                        // but its socket is gone.
+                        let told = told.filter(|_| !closed);
                         assert_eq!(stream.lock().life, to, "{case}");
                         assert_eq!(*events.lock().unwrap(), Vec::from_iter(told), "{case}");
                     }

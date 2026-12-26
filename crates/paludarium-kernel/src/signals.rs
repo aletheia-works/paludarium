@@ -75,6 +75,8 @@ pub(crate) struct PendingSignal {
     pub synchronous: bool,
     /// The POSIX timer that queued this signal (SI_TIMER).
     pub timer: Option<TimerSignal>,
+    /// `ITIMER_REAL` sent it.
+    pub interval: bool,
     /// The child a SIGCHLD reports on; `code` is its `CLD_*` code.
     pub child: Option<ChildSignal>,
     /// The process that sent it (`si_pid`), when that is not the receiver.
@@ -115,6 +117,7 @@ pub(crate) fn segment_fault(trap: u8, error: u16) -> PendingSignal {
         error: u64::from(error),
         synchronous: true,
         timer: None,
+        interval: false,
         child: None,
         sender: None,
         sender_uid: None,
@@ -486,11 +489,11 @@ pub(crate) fn siginfo(process: &ThreadState, signal: &PendingSignal) -> [u8; 128
     info
 }
 impl PendingSignal {
-    /// Whether a POSIX timer sent it, or `ITIMER_REAL`, whose SIGALRM is the
-    /// one the kernel sends to a process.
+    /// Whether a POSIX timer sent it, or `ITIMER_REAL`. What it tells of
+    /// itself does not say: `rt_sigqueueinfo` gives any `si_code` to one that
+    /// a process sends itself.
     pub(crate) fn is_a_timer_s(&self) -> bool {
-        self.timer.is_some()
-            || self.number == 14 && self.code == SI_KERNEL && self.target == PendingTarget::Process
+        self.timer.is_some() || self.interval
     }
     pub fn user(number: i32, code: i32) -> Self {
         Self {
@@ -504,6 +507,7 @@ impl PendingSignal {
             error: 0,
             synchronous: false,
             timer: None,
+            interval: false,
             child: None,
             sender: None,
             sender_uid: None,
@@ -1147,7 +1151,11 @@ pub(crate) fn expire_timer(process: &mut ThreadState, now: u64, queues: impl FnO
                 .and_then(|delta| deadline.checked_add(delta))
         };
         if queues() {
-            queue(process, PendingSignal::user(14, 128));
+            let signal = PendingSignal {
+                interval: true,
+                ..PendingSignal::user(14, SI_KERNEL)
+            };
+            queue(process, signal);
         }
     }
 }

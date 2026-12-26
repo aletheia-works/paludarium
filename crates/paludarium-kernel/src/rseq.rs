@@ -512,6 +512,7 @@ pub(crate) fn forced_sigsegv() -> signals::PendingSignal {
         error: 0,
         synchronous: true,
         timer: None,
+        interval: false,
         child: None,
         sender: None,
         sender_uid: None,

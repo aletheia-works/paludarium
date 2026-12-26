@@ -3661,7 +3661,9 @@ impl ThreadGroup {
         let tif = inbox.tif();
         // It is to look all along while one is pending, or a signal could
         // choose it in between; one queued from here on asks it anew.
-        tif.settle_look(|| (self.shared_pending() | self.own_pending(tid)) & !tif.blocked() == 0);
+        self.targets.settle_look(tif, || {
+            (self.shared_pending() | self.own_pending(tid)) & !tif.blocked() == 0
+        });
     }
     /// [`Self::drain_process`] of a thread that takes none of them, as in a
     /// wait only a fatal signal ends, or a ptrace stop.

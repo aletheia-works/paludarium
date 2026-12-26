@@ -73,6 +73,15 @@ static void tells(int status) {
     else printf(" (exit %d)\n", WEXITSTATUS(status));
     fflush(stdout);
 }
+/* A new process, or the end of the whole guest: a row takes no other ID to
+   kill, -1 least of all. */
+static int child(int pid) {
+    if (pid < 0) {
+        printf("no process: %s\n", strerror(errno));
+        exit(1);
+    }
+    return pid;
+}
 /* Whether every thread of it sleeps. */
 static int asleep(int pid, char how) {
     char path[64], stat[512];
@@ -114,7 +123,7 @@ static const char *const ways[] = {"sigtimedwait, open", "sigtimedwait, blocked"
                                    "sigsuspend, which opens it", "pause, open"};
 static void waits(int way, int handled) {
     memset(at, 0, sizeof *at);
-    int pid = fork();
+    int pid = child(fork());
     if (!pid) {
         sigset_t none, only;
         struct epoll_event event;
@@ -148,7 +157,7 @@ static void waits(int way, int handled) {
 static void two(int handles, int other_first) {
     memset(at, 0, sizeof *at);
     unsigned long long pending;
-    int pid = fork();
+    int pid = child(fork());
     if (!pid) {
         signal(handles, handler);
         if (!vfork()) {
@@ -168,6 +177,52 @@ static void two(int handles, int other_first) {
     for (int i = 0; i < 100 && !over(pid); i++) usleep(1000);
     printf("two kills, %s first, %s handled: %s in vfork", other_first ? "SIGUSR1" : "SIGALRM",
            handles == SIGALRM ? "SIGALRM" : "SIGUSR1", over(pid) ? "ended" : "both wait");
+    set(&at->go, 1);
+    while (!over(pid)) usleep(100);
+    tells(ends(pid));
+}
+
+/* SIGALRM that a thread queues for its own process with the kernel's si_code,
+   while the leader is in vfork, and whose handler it then takes away. */
+static void *queues(void *x) {
+    int self = (int)syscall(SYS_gettid);
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    info.si_signo = SIGALRM;
+    info.si_code = SI_KERNEL;
+    mask(SIG_BLOCK, SIGALRM);
+    add(&at->ready);
+    while (!get(&at->send)) usleep(50);
+    if (syscall(SYS_rt_sigqueueinfo, self, SIGALRM, &info)) _exit(7);
+    signal(SIGALRM, SIG_DFL);
+    set(&at->left, 1);
+    for (;;) pause();
+    return x;
+}
+static void queued(int handled) {
+    memset(at, 0, sizeof *at);
+    unsigned long long pending;
+    int pid = child(fork());
+    if (!pid) {
+        pthread_t thread;
+        signal(SIGALRM, handled ? handler : SIG_DFL);
+        pthread_create(&thread, NULL, queues, NULL);
+        while (!get(&at->ready)) usleep(50);
+        if (!vfork()) {
+            add(&at->ready);
+            while (!get(&at->go)) usleep(50);
+            _exit(0);
+        }
+        _exit(0);
+    }
+    while (get(&at->ready) < 2 && !over(pid)) usleep(50);
+    while (state(pid, &pending) != 'D' && !over(pid)) usleep(50);
+    usleep(1000);
+    set(&at->send, 1);
+    while (!get(&at->left) && !over(pid)) usleep(50);
+    for (int i = 0; i < 100 && !over(pid); i++) usleep(1000);
+    printf("queued as the kernel's, %s: %s in vfork", handled ? "its handler taken away" : "no handler",
+           over(pid) ? "ended" : "waits");
     set(&at->go, 1);
     while (!over(pid)) usleep(100);
     tells(ends(pid));
@@ -209,11 +264,7 @@ static void inits(int sender, int blocks, int other) {
     int how[] = {sender, blocks, other};
     unsigned long long pending = 0;
     memset(at, 0, sizeof *at);
-    int pid = clone(init, stack + sizeof stack, CLONE_NEWPID | SIGCHLD, how);
-    if (pid < 0) {
-        printf("clone: %s\n", strerror(errno));
-        return;
-    }
+    int pid = child(clone(init, stack + sizeof stack, CLONE_NEWPID | SIGCHLD, how));
     while (get(&at->ready) < 1 + other && !over(pid)) usleep(50);
     sleeps(pid, 'S');
     set(&at->send, 1);
@@ -243,7 +294,8 @@ static void forced(int nested, int number) {
     memset(at, 0, sizeof *at);
     unsigned long long pending;
     int status;
-    int pid = clone(sends_itself, stack + sizeof stack, (nested ? CLONE_NEWPID : 0) | SIGCHLD, &number);
+    int flags = (nested ? CLONE_NEWPID : 0) | SIGCHLD;
+    int pid = child(clone(sends_itself, stack + sizeof stack, flags, &number));
     usleep(60000);
     char is = state(pid, &pending);
     printf("a timer's signal %d to %s: %s", number, nested ? "an init" : "a process",
@@ -271,7 +323,7 @@ static void *takes_away(void *page) {
 }
 static void written_back(int opens) {
     memset(at, 0, sizeof *at);
-    int status, pid = fork();
+    int status, pid = child(fork());
     if (!pid) {
         pthread_t thread;
         unsigned long temporary = opens ? 0 : 1UL << (SIGTERM - 1);
@@ -305,6 +357,7 @@ int main(void) {
         for (int handled = 0; handled < 2; handled++) waits(way, handled);
     for (int other = 0; other < 2; other++)
         for (int handles = 0; handles < 2; handles++) two(handles ? SIGUSR1 : SIGALRM, other);
+    for (int handled = 0; handled < 2; handled++) queued(handled);
     for (int sender = 0; sender < TO_INIT; sender++)
         for (int blocks = 0; blocks < 2; blocks++)
             for (int other = 0; other < 2; other++) inits(sender, blocks, other);

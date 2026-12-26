@@ -148,15 +148,14 @@ impl Tif {
     pub(crate) fn looks(&self) -> bool {
         self.look.load(Ordering::SeqCst) != 0
     }
-    /// It is to look no more if `none` says that nothing is pending, unless
-    /// it was asked anew meanwhile.
-    pub(crate) fn settle_look(&self, none: impl FnOnce() -> bool) {
-        let asked = self.look.load(Ordering::SeqCst);
-        if asked != 0 && none() {
-            let _ = self
-                .look
-                .compare_exchange(asked, 0, Ordering::SeqCst, Ordering::SeqCst);
-        }
+    /// Whether it is to look already, which it then is anew: a signal comes,
+    /// and one that settles whether to look ([`Targets::settle_look`]) may
+    /// have asked what is pending before that.
+    fn looks_anew(&self) -> bool {
+        let anew = |asked| (asked != 0).then_some(asked + 1);
+        self.look
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, anew)
+            .is_ok()
     }
     /// Whether it was to look, which it does now.
     pub(crate) fn take_look(&self) -> bool {
@@ -229,6 +228,7 @@ impl Tif {
     }
     /// `complete_signal` of signal `number`, directed at this thread.
     pub(crate) fn complete(&self, number: i32) {
+        self.looks_anew();
         if number == 9 || self.wants(signals::bit(number)) {
             self.set_look();
             self.kick();
@@ -321,6 +321,9 @@ struct List {
     /// The process is the init of a nested PID namespace (Linux's
     /// SIGNAL_UNKILLABLE).
     unkillable: bool,
+    /// How many signals of the process's were told of
+    /// ([`Targets::settle_look`]).
+    sends: u64,
 }
 impl List {
     fn position(&self, tid: u32) -> Option<usize> {
@@ -472,9 +475,32 @@ impl Targets {
         };
         at.is_some_and(|at| list.threads[at].1.blocked() & bit == 0)
     }
+    /// The thread of `tif` is to look no more if `none` says that nothing is
+    /// pending for it. A signal is queued before it is told of here or to
+    /// `tif`, so one that `none` missed is told of after the question began:
+    /// then it is asked again, and one told of after the end finds the
+    /// thread as one that is not to look.
+    pub(crate) fn settle_look(&self, tif: &Tif, mut none: impl FnMut() -> bool) {
+        loop {
+            let sends = self.list().sends;
+            let asked = tif.look.load(Ordering::SeqCst);
+            if asked == 0 || !none() {
+                return;
+            }
+            let list = self.list();
+            let settled = || {
+                tif.look
+                    .compare_exchange(asked, 0, Ordering::SeqCst, Ordering::SeqCst)
+            };
+            if list.sends == sends && settled().is_ok() {
+                return;
+            }
+        }
+    }
     /// `complete_signal` of signal `number`, queued for the process.
     pub(crate) fn complete(&self, number: i32, sent: Sent) {
         let mut list = self.list();
+        list.sends += 1;
         if number == 9 {
             // Every thread gets SIGKILL of its own.
             list.threads.iter().for_each(|(_, tif)| tif.wake_up());
@@ -492,7 +518,8 @@ impl Targets {
     /// `retarget_shared_pending`: the signals `set`, pending for the process,
     /// are for the other threads than `tif`'s from now.
     pub(crate) fn retarget(&self, tif: &Tif, mut set: u64) {
-        let list = self.list();
+        let mut list = self.list();
+        list.sends += 1;
         let count = list.threads.len();
         let after = list
             .threads
@@ -611,25 +638,53 @@ mod tests {
         assert!(chosen.run_stop().load(Ordering::SeqCst));
     }
 
-    /// A thread that asks whether it has a signal to look at is to look all
-    /// the while, and is still when it has one, or is asked anew meanwhile.
+    /// A thread that settles whether to look, while a signal is queued and
+    /// then told of, in every order of its steps (it begins, asks what is
+    /// pending, ends) and the sender's two: once both are through, it is to
+    /// look if the signal is one it leaves open, and else is not.
     #[test]
-    fn a_thread_is_to_look_until_nothing_is_pending() {
-        let tif = Tif::default();
-        for (pending, sent, looks) in [
-            (true, false, true),
-            (false, true, true),
-            (false, false, false),
-        ] {
-            tif.set_look();
-            tif.settle_look(|| {
-                assert!(tif.looks());
-                if sent {
-                    tif.set_look();
-                }
-                !pending
-            });
-            assert_eq!(tif.looks(), looks, "{pending} {sent}");
+    fn a_thread_that_settles_misses_no_signal_in_any_order() {
+        use std::cell::Cell;
+        // When the signal is queued and told of: before the thread begins,
+        // after that, after it asked, or after it ended.
+        let orders = (0..4).flat_map(|queued| (queued..4).map(move |told| (queued, told)));
+        for (queued, told) in orders {
+            for (whole, blocked, sleeps) in (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0)) {
+                let targets = Targets::default();
+                let tif = Arc::new(Tif::default());
+                targets.add(7, &tif);
+                tif.set_blocked(if blocked { signals::bit(10) } else { 0 });
+                tif.set_look();
+                let _sleep = sleeps.then(|| tif.sleep_killable());
+                let pending = Cell::new(false);
+                let at = |step| {
+                    if queued == step {
+                        pending.set(true);
+                    }
+                    if told == step && whole {
+                        targets.complete(10, Sent::Leader);
+                    } else if told == step {
+                        tif.complete(10);
+                    }
+                };
+                let asked = Cell::new(false);
+                at(0);
+                targets.settle_look(&tif, || {
+                    assert!(tif.looks(), "it looks all along");
+                    let first = !asked.replace(true);
+                    if first {
+                        at(1);
+                    }
+                    let none = !pending.get() || blocked;
+                    if first {
+                        at(2);
+                    }
+                    none
+                });
+                at(3);
+                let case = (queued, told, whole, blocked, sleeps);
+                assert_eq!(tif.looks(), !blocked, "{case:?}");
+            }
         }
     }
 

@@ -3028,6 +3028,19 @@ fn a_killable_wait_finds_a_timers_fatal_signal() {
     });
     group.expire_due(10);
     assert!(group.timer_ends(&threads[0].0, 0));
+    // One a process sends itself can have the same `si_code`, but was decided
+    // as it was sent.
+    let (group, threads) = sleepers(&[1]);
+    let handled = SignalAction {
+        handler: 0x1000,
+        ..SignalAction::default()
+    };
+    group.set_action(14, handled);
+    let signal = signals::PendingSignal::user(14, signals::SI_KERNEL);
+    group.send_process_signal(signal).unwrap();
+    group.set_action(14, SignalAction::default());
+    assert_eq!(group.shared_pending(), signals::bit(14));
+    assert!(!group.timer_ends(&threads[0].0, 0));
 }
 
 /// The init of a nested PID namespace drops the SIGKILL and the SIGSTOP of a

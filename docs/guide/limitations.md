@@ -2302,10 +2302,9 @@ still follow 7.0 and are moving to master
   `EISDIR` or `EEXIST` of it, and of a `.` after a file. So does `openat2`
   with `RESOLVE_*` flags by an absolute path, where `O_CREAT` can also open
   the file itself, and `RESOLVE_NO_SYMLINKS` does not refuse a link there
-  (`/tmp/p/self`) with `ELOOP`. And a `..` out of
-  such a file system, from a descriptor of its root, does not ask whether
-  the caller may search the directories it then goes through (`EACCES`), and
-  with `RESOLVE_*` flags it may find nothing (`ENOENT`). A path without
+  (`/tmp/p/self`) with `ELOOP`. And with
+  `RESOLVE_*` flags a `..` out of such a file system, from a descriptor of its
+  root, may find nothing (`ENOENT`). A path without
   those flags that leaves the kernel's own `/proc` by `..` for such a file
   system (`/proc/../tmp/p`) is `EACCES` where only the second refuses the
   caller (`EOPNOTSUPP` by way of `sysvipc`), and so is one through a bind

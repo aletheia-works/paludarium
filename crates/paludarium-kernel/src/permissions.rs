@@ -591,14 +591,23 @@ fn walk(
     let (start, raw) = match jumped {
         Some(at) => (raw[..at].to_vec(), &raw[at..]),
         None if raw.first() == Some(&b'/') => (files.root(), raw),
-        None => (files.path(dir, b".".to_vec())?, raw),
+        // Where a mount shows it: a `..` goes up from there.
+        None => (files.named(dir, b".".to_vec())?, raw),
     };
     // `/proc`'s own directories have no place in the file system.
     let start = match crate::files::resolved(files, &start) {
         Some(start) => start,
         None => match paludarium_vfs::normalize_path(&start) {
-            // One of the kernel's, which the walk may go up and out of.
-            Ok(own) if crate::files::generated(&own) => own,
+            // One of the kernel's, or a mount of those, which the walk may go up
+            // and out of.
+            Ok(own)
+                if crate::files::generated(&own)
+                    || (files.namespaced())
+                        .generated_in(&files.root(), &own, false)
+                        .is_some() =>
+            {
+                own
+            }
             _ => return Ok(Found::default()),
         },
     };

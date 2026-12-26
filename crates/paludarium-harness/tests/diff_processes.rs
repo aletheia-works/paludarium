@@ -2047,6 +2047,8 @@ mod linux {
         processes_vvar_time_namespace => ("vvar-time-namespace", "process", root, latest),
         processes_wait_state => ("wait-state", "process"),
         processes_waitid => ("waitid", "process"),
+        // Mounts file systems, and opens files of root as root and as a user.
+        processes_walk_permission => ("walk-permission", "walk-permission", root),
         processes_wnohang => ("wnohang", "process"),
         processes_x87 => ("x87", "process"),
         processes_x87_arithmetic => ("x87-arithmetic", "process"),

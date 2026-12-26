@@ -150,7 +150,12 @@ a connection to it.
 `tickets` may be left out for an address the relay's allow list names
 itself. The relay allows the connection when an address rule names it, or a
 name rule with its port names a ticket's name, the ticket is valid and the
-address is one the name may reach. It answers
+address is one the name may reach.
+
+`"window": n`, which may be left out, has the relay send no more than `n`
+bytes ahead of the client's credit where that is less than 256 KiB. A guest
+with a memory limit (`limits.memory`) asks for 16 KiB, since what comes counts
+even where it does not fit. The relay answers
 
 ```json
 { "op": "connected", "local": "10.0.0.5:51234" }
@@ -172,10 +177,13 @@ Once connected:
 | `{ "op": "failed", "errno": n }` | relay | The connection failed or was reset |
 
 - **Flow control**, the same in both directions: neither side sends more
-  than 256 KiB of a connection ahead of the other's credit.
+  than 256 KiB of a connection ahead of the other's credit, nor the relay more
+  than the `window` it was asked for.
   - The relay stops reading from the peer until more credit comes. The
     client credits what the guest took, in quarters of that, and at once
-    when it had stopped taking.
+    when it had stopped taking. With a memory limit it credits only as much as
+    may still come: 16 KiB on the way, less near the limit, and nothing while
+    the connection waits for memory.
   - The relay credits what it wrote to the peer, in quarters of that, and
     at once when nothing is left to write. It never stops reading the
     WebSocket, so that credit always reaches it, and closes one whose

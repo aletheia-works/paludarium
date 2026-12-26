@@ -151,7 +151,7 @@ export function createRelay({ allow, origins, secret = randomBytes(32), maxConne
 /** One WebSocket: a lookup, or a connection. */
 class Peer {
   constructor(relay, socket, head, peers) {
-    Object.assign(this, { relay, socket, peers, buffer: Buffer.from(head ?? []), fragments: null, state: "request", tcp: null, outstanding: 0, received: 0, written: 0, closed: false, failed: false });
+    Object.assign(this, { relay, socket, peers, buffer: Buffer.from(head ?? []), fragments: null, state: "request", tcp: null, window: WINDOW, unsent: null, peerEnded: false, peerClosed: false, outstanding: 0, received: 0, written: 0, closed: false, failed: false });
     socket.setNoDelay(true);
     socket.on("data", chunk => this.receive(chunk));
     socket.on("error", () => this.gone());
@@ -201,6 +201,7 @@ class Peer {
     } else if (this.fragments || (opcode !== 1 && opcode !== 2)) return this.close(1002);
     else if (!fin) { this.fragments = { opcode, parts: [payload], size: payload.length }; return; }
     if (opcode === 1) this.message(payload.toString());
+    else if (this.state === "open" && this.peerClosed) return;
     else if (this.state === "open") this.upload(payload);
     else if (this.state !== "done") this.close(1008);
   }
@@ -221,8 +222,23 @@ class Peer {
     else if (message?.op === "nodelay") this.tcp.setNoDelay(message.on === true);
     else if (message?.op === "credit" && Number.isSafeInteger(message.bytes) && message.bytes >= 0) {
       this.outstanding = Math.max(0, this.outstanding - message.bytes);
-      if (this.outstanding < WINDOW) this.tcp.resume();
+      this.download();
     } else this.close(1008);
+  }
+  /** Sends the client what came from the peer, no more than its window ahead of its credit, and reads on once all went. */
+  download() {
+    let taken = true;
+    if (this.unsent && this.outstanding < this.window) {
+      const part = this.unsent.subarray(0, this.window - this.outstanding);
+      this.unsent = part.length < this.unsent.length ? this.unsent.subarray(part.length) : null;
+      this.outstanding += part.length;
+      taken = this.send(2, part);
+      if (!taken) this.socket.once("drain", () => { if (!this.closed) this.download(); });
+    }
+    // The peer's end and close may come while some of its bytes still wait for credit: they follow the last of them.
+    if (!this.unsent && this.peerEnded) { this.peerEnded = false; this.json({ op: "end" }); }
+    if (!this.unsent && this.peerClosed) { this.state = "done"; this.linger(30_000); return; }
+    if (taken && !this.unsent && this.outstanding < this.window) this.tcp.resume(); else this.tcp.pause();
   }
   /**
    * Writes the client's bytes to the peer, and credits them back once
@@ -249,6 +265,7 @@ class Peer {
     this.state = "connecting";
     const target = splitAddress(message.address);
     if (!target || !this.relay.permits(target.ip, target.port, message.tickets)) { this.json({ op: "failed", errno: ENETUNREACH }); return this.linger(10_000); }
+    if (Number.isSafeInteger(message.window) && message.window > 0) this.window = Math.min(message.window, WINDOW);
     // Half-open, as TCP: the peer's end leaves the client able to send.
     const tcp = this.tcp = connect({ host: target.ip, port: target.port, allowHalfOpen: true });
     tcp.on("connect", () => {
@@ -258,13 +275,12 @@ class Peer {
     });
     tcp.on("data", chunk => {
       if (this.closed) return;
-      this.outstanding += chunk.length;
-      if (!this.send(2, chunk)) { tcp.pause(); this.socket.once("drain", () => { if (this.outstanding < WINDOW) tcp.resume(); }); }
-      if (this.outstanding >= WINDOW) tcp.pause();
+      this.unsent = chunk;
+      this.download();
     });
-    tcp.on("end", () => { if (!this.closed) this.json({ op: "end" }); });
-    tcp.on("error", cause => { if (!this.closed && !this.failed) { this.failed = true; this.json({ op: "failed", errno: errnoOf(cause) }); } });
-    tcp.on("close", () => { this.state = "done"; this.linger(30_000); });
+    tcp.on("end", () => { if (this.closed) return; this.peerEnded = true; this.download(); });
+    tcp.on("error", cause => { this.unsent = null; if (!this.closed && !this.failed) { this.failed = true; this.json({ op: "failed", errno: errnoOf(cause) }); } });
+    tcp.on("close", () => { this.peerClosed = true; if (this.closed) this.state = "done"; else this.download(); });
   }
   send(opcode, payload) {
     const length = payload.length, header = Buffer.alloc(length < 126 ? 2 : length < 65536 ? 4 : 10);

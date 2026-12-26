@@ -83,6 +83,10 @@ impl Memory for SocketMemory {
         self.meter.give(bytes as u64);
         self.freed();
     }
+    fn room(&self) -> usize {
+        let room = self.meter.max().saturating_sub(self.meter.used());
+        usize::try_from(room).unwrap_or(usize::MAX)
+    }
     fn starved(&self, stream: Weak<Stream>) {
         let mut starved = self.starved.lock().unwrap_or_else(PoisonError::into_inner);
         starved.retain(|known| known.strong_count() > 0);

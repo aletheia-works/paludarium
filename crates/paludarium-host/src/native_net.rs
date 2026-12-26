@@ -1,6 +1,6 @@
 //! The native network driver: each stream connects, receives and sends on
 //! threads of its own with `std::net`, and each lookup resolves on one.
-use crate::net::{Driver, Lookup, Sending, Stream, errno_from_net};
+use crate::net::{Driver, Lookup, PIECE, Sending, Stream, errno_from_net};
 use core::net::{IpAddr, SocketAddr};
 use paludarium_types::Errno;
 use std::io::{Read, Write};
@@ -69,65 +69,159 @@ pub(crate) fn connect(
     Ok(stream)
 }
 
-/// Reads while the stream has room, until the end, an error or the close.
+/// Reads as much as the stream wants, until the end, an error or the close.
 /// On Linux the host's kernel stamps each segment as it comes
 /// (`SO_TIMESTAMPNS`), and the bytes are woken and stamped as at that
-/// time; elsewhere, as they are read.
-fn receive(stream: &Stream, mut socket: TcpStream) {
+/// time; elsewhere, as they are read. All that was read goes to the stream
+/// at once, which counts it.
+///
+/// Under a memory limit it waits with no memory kept, and then reads a
+/// piece without waiting, with memory kept for it first; where that does
+/// not fit, or the host cannot do so, a short read.
+fn receive(stream: &Stream, socket: TcpStream) {
     #[cfg(target_os = "linux")]
     let stamped = stamp_segments(&socket);
-    let mut buf = vec![0; 64 * 1024];
-    while let Some(room) = stream.wait_for_room() {
-        // Into the thread's own buffer: under a memory limit, what does not
-        // fit in the stream waits there, and the rest at the host.
-        let buf = &mut buf[..room.min(64 * 1024)];
-        #[cfg(target_os = "linux")]
-        let read = if stamped {
-            read_stamped(&socket, buf)
-        } else {
-            socket.read(buf).map(|n| (n, None))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let read = socket.read(buf).map(|n| (n, None::<u64>));
-        match read {
-            Ok((0, _)) => return stream.end(),
-            Ok((n, Some(stamp))) if stream.arrival_times() => {
-                let now = |clock| crate::clock::native_clock(clock).ok();
-                match (
-                    now(crate::ClockId::Realtime),
-                    now(crate::ClockId::Monotonic),
-                ) {
-                    (Some(realtime), Some(monotonic)) => {
-                        let offset = crate::clock::native_realtime_sets().offset();
-                        let (ago, first) = arrival(stamp, realtime, monotonic, offset);
-                        hand_over(stream, &buf[..n], |bytes| {
-                            stream.receive_arrived(bytes, ago, first)
-                        });
-                    }
-                    _ => hand_over(stream, &buf[..n], |bytes| stream.receive(bytes)),
+    #[cfg(not(target_os = "linux"))]
+    let stamped = false;
+    let mut buf = vec![0; PIECE];
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let limited = stream.limited();
+    // The last read found a whole piece: there may be another.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut more = false;
+    loop {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if limited {
+            if !more {
+                if stream.wait_to_read().is_none() {
+                    return;
+                }
+                if !wait_for_some(&socket, QUIET_MS) {
+                    stream.quiet();
+                    wait_for_some(&socket, -1);
                 }
             }
-            Ok((n, _)) => hand_over(stream, &buf[..n], |bytes| stream.receive(bytes)),
+            let piece = stream.keep_piece();
+            if piece > 0 {
+                match read_at_once(&socket, &mut buf[..piece], stamped) {
+                    Ok((0, _)) => {
+                        stream.none_came();
+                        return stream.end();
+                    }
+                    Ok((n, stamp)) => {
+                        more = n == piece;
+                        hand_over(stream, &buf[..n], stamp);
+                    }
+                    Err(e) if waits(&e) => {
+                        more = false;
+                        stream.none_came();
+                    }
+                    Err(e) => {
+                        stream.none_came();
+                        return broke(stream, &e);
+                    }
+                }
+                continue;
+            }
+            if more {
+                // The short read below waits, so only once something is there.
+                more = false;
+                continue;
+            }
+        }
+        let Some(wants) = stream.wait_to_read() else {
+            return;
+        };
+        match read(&socket, &mut buf[..wants.min(PIECE)], stamped) {
+            Ok((0, _)) => return stream.end(),
+            Ok((n, stamp)) => hand_over(stream, &buf[..n], stamp),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return broke(stream, &e),
         }
     }
 }
+/// How long a connection's storage is kept with nothing coming, in
+/// milliseconds.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const QUIET_MS: libc::c_int = 10;
+/// Gives `stream` all of the `bytes` read, the last of which came at `stamp`
+/// on the realtime clock, where that is known.
+fn hand_over(stream: &Stream, bytes: &[u8], stamp: Option<u64>) {
+    let now = |clock| crate::clock::native_clock(clock).ok();
+    let came = stamp.filter(|_| stream.arrival_times()).and_then(|stamp| {
+        let realtime = now(crate::ClockId::Realtime)?;
+        let monotonic = now(crate::ClockId::Monotonic)?;
+        let offset = crate::clock::native_realtime_sets().offset();
+        Some(arrival(stamp, realtime, monotonic, offset))
+    });
+    let (ago, first) = came.map_or((0, None), |(ago, first)| (ago, Some(first)));
+    stream.receive_all(bytes, ago, first);
+}
+/// Reads into `buf`, waiting for a byte, with the stamp of the last where
+/// the host's kernel gives one.
+fn read(
+    mut socket: &TcpStream,
+    buf: &mut [u8],
+    stamped: bool,
+) -> std::io::Result<(usize, Option<u64>)> {
+    #[cfg(target_os = "linux")]
+    if stamped {
+        return read_stamped(socket, buf, false);
+    }
+    let _ = stamped;
+    socket.read(buf).map(|n| (n, None))
+}
+/// Waits until something can be read, bytes, the end or an error, for
+/// `timeout` milliseconds at most (-1 for as long as it takes); `false` when
+/// nothing can.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_for_some(socket: &TcpStream, timeout: libc::c_int) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut one = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `one` is one entry, of an open socket, and lives through the
+    // call.
+    unsafe { libc::poll(&raw mut one, 1, timeout) != 0 }
+}
+/// Whether a read that does not wait found nothing.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn waits(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{Interrupted, WouldBlock};
+    matches!(e.kind(), WouldBlock | Interrupted)
+}
+/// [`read`] of what has come, without waiting: `WouldBlock` where nothing has.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_at_once(
+    socket: &TcpStream,
+    buf: &mut [u8],
+    stamped: bool,
+) -> std::io::Result<(usize, Option<u64>)> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    if stamped {
+        return read_stamped(socket, buf, true);
+    }
+    let _ = stamped;
+    // SAFETY: the descriptor is the open socket's, and `buf` lives through
+    // the call, with its length.
+    let n = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    let n = usize::try_from(n).map_err(|_| std::io::Error::last_os_error())?;
+    Ok((n, None))
+}
 /// Fails `stream` with a receive's error, unless the guest has closed it.
 fn broke(stream: &Stream, error: &std::io::Error) {
     if !stream.finished().1 {
         stream.fail(errno_from_net(error));
-    }
-}
-
-/// Gives `bytes` to `stream` with `give`, which says how many it took. It
-/// takes all that memory was kept for; any rest waits until it has some.
-fn hand_over(stream: &Stream, mut bytes: &[u8], give: impl Fn(&[u8]) -> usize) {
-    loop {
-        bytes = &bytes[give(bytes)..];
-        if bytes.is_empty() || stream.wait_for_memory(bytes.len()).is_none() {
-            return;
-        }
     }
 }
 
@@ -151,9 +245,14 @@ fn stamp_segments(socket: &TcpStream) -> bool {
 }
 
 /// Reads into `buf`, with the stamp on the realtime clock of the last
-/// segment read, when the host's kernel gives one (`SCM_TIMESTAMPNS`).
+/// segment read, when the host's kernel gives one (`SCM_TIMESTAMPNS`);
+/// `at_once` as [`read_at_once`].
 #[cfg(target_os = "linux")]
-fn read_stamped(socket: &TcpStream, buf: &mut [u8]) -> std::io::Result<(usize, Option<u64>)> {
+fn read_stamped(
+    socket: &TcpStream,
+    buf: &mut [u8],
+    at_once: bool,
+) -> std::io::Result<(usize, Option<u64>)> {
     use std::os::fd::AsRawFd;
     // Room for one control message of a `struct timespec`, aligned for
     // its header.
@@ -168,9 +267,10 @@ fn read_stamped(socket: &TcpStream, buf: &mut [u8]) -> std::io::Result<(usize, O
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = core::mem::size_of_val(&control) as _;
+    let flags = if at_once { libc::MSG_DONTWAIT } else { 0 };
     // SAFETY: the descriptor is the open socket's; the message points at
     // `buf` and `control`, which live through the call, with their sizes.
-    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, 0) };
+    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, flags) };
     let n = usize::try_from(n).map_err(|_| std::io::Error::last_os_error())?;
     let mut stamp = None;
     // SAFETY: the kernel filled the control messages within the length it
@@ -217,6 +317,8 @@ fn send(stream: &Stream, mut socket: TcpStream) {
     let mut shut = false;
     loop {
         match stream.wait_to_send(shut) {
+            // They count until the write returns, whole: so long this copy of
+            // them takes memory, though the host's socket has some already.
             Sending::Bytes(bytes) => {
                 let sent = socket.write_all(&bytes);
                 drop(bytes);
@@ -286,7 +388,7 @@ mod tests {
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
-    fn until(what: impl Fn() -> bool) {
+    fn until(mut what: impl FnMut() -> bool) {
         let start = Instant::now();
         while !what() {
             assert!(start.elapsed() < Duration::from_secs(10), "timed out");
@@ -301,8 +403,8 @@ mod tests {
         most: std::sync::atomic::AtomicUsize,
     }
     impl crate::net::Memory for Full {
-        fn take(&self, bytes: usize) -> bool {
-            bytes == 0
+        fn take(&self, _: usize) -> bool {
+            false
         }
         fn take_past(&self, bytes: usize) {
             use std::sync::atomic::Ordering::SeqCst;
@@ -312,6 +414,9 @@ mod tests {
         fn give(&self, bytes: usize) {
             self.used
                 .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn room(&self) -> usize {
+            0
         }
         fn starved(&self, _: std::sync::Weak<Stream>) {}
     }
@@ -355,9 +460,170 @@ mod tests {
         assert_eq!(memory.most.load(SeqCst), FIRST);
     }
 
+    /// A limit of so many bytes, and the most that counted.
+    struct Limit(usize, Full);
+    impl crate::net::Memory for Limit {
+        fn take(&self, bytes: usize) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            let fits = |used: usize| (used + bytes <= self.0).then_some(used + bytes);
+            let Ok(used) = self.1.used.try_update(SeqCst, SeqCst, fits) else {
+                return false;
+            };
+            self.1.most.fetch_max(used + bytes, SeqCst);
+            true
+        }
+        fn take_past(&self, bytes: usize) {
+            self.1.take_past(bytes);
+        }
+        fn give(&self, bytes: usize) {
+            self.1.give(bytes);
+        }
+        fn room(&self) -> usize {
+            self.0
+                .saturating_sub(self.1.used.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn starved(&self, _: std::sync::Weak<Stream>) {}
+    }
+    /// Once no more comes, a connection still open keeps no memory for more,
+    /// neither counted nor in storage; nor does one that waits at the limit
+    /// keep storage it does not need.
+    #[test]
+    fn a_quiet_connection_keeps_no_memory() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let memory = Arc::new(Limit(100 * FIRST, Full::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let limit = Arc::clone(&memory) as Arc<dyn crate::net::Memory>;
+        let stream = connect(listener.local_addr().unwrap(), Some(limit)).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(&[7; 2 * PIECE]).unwrap();
+        until(|| stream.queued().0 == 2 * PIECE);
+        until(|| memory.1.used.load(SeqCst) == 2 * PIECE);
+        assert_eq!(stream.read(&mut [0; 2 * PIECE], false), Ok(2 * PIECE));
+        until(|| memory.1.used.load(SeqCst) == 0);
+        until(|| stream.storage() == 0);
+        // Read long after it came, too.
+        peer.write_all(&[7; 2 * PIECE]).unwrap();
+        until(|| stream.queued().0 == 2 * PIECE);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(stream.read(&mut [0; 2 * PIECE], false), Ok(2 * PIECE));
+        assert!(stream.storage() == 0);
+        // With others taking what was left.
+        assert!(crate::net::Memory::take(&*memory, 100 * FIRST - 4 * PIECE));
+        let sender = std::thread::spawn(move || {
+            peer.write_all(&[7; 400_000]).unwrap();
+            peer
+        });
+        until(|| stream.queued().0 >= 3 * PIECE);
+        crate::net::Memory::take_past(&*memory, 4 * PIECE);
+        assert!(stream.read(&mut [0; 3 * PIECE - 1], false).is_ok());
+        until(|| {
+            let waits = stream.queued().0;
+            waits >= FIRST && stream.storage() <= 8 * waits
+        });
+        let mut rest = [0; PIECE];
+        let mut quiet = Instant::now();
+        while quiet.elapsed() < Duration::from_millis(100) {
+            if stream.read(&mut rest, false).is_ok() {
+                quiet = Instant::now();
+            }
+        }
+        drop(sender.join().unwrap());
+    }
+
+    /// A receiver that finds more than fits already there, with the limit
+    /// full, a page left, and about as much as its short reads and its pieces
+    /// ask for: neither goes past the limit by more than the first bytes, and
+    /// all comes as it is read.
+    #[test]
+    fn neither_a_short_read_nor_a_piece_passes_the_limit_by_more_than_the_first_bytes() {
+        use crate::net::{Memory, PAGE};
+        use std::sync::atomic::Ordering::SeqCst;
+        const MAX: usize = 100 * FIRST;
+        let near = |bytes| [bytes - PAGE, bytes, bytes + PAGE];
+        for left in [&[0, PAGE][..], &near(FIRST), &near(PIECE), &near(2 * PIECE)].concat() {
+            let memory = Arc::new(Limit(MAX, Full::default()));
+            assert!(memory.take(MAX - left));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            let sender = std::thread::spawn(move || peer.write_all(&vec![7; 400_000]).unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+            let stream = Stream::new(socket.peer_addr().unwrap());
+            stream.set_memory(Arc::clone(&memory) as Arc<dyn Memory>);
+            stream.connected(None);
+            let receiver = {
+                let stream = Arc::clone(&stream);
+                std::thread::spawn(move || receive(&stream, socket))
+            };
+            // Nobody reads: it stops with the limit reached.
+            until(|| stream.queued().0 >= left.max(FIRST));
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(stream.queued().0 <= left + FIRST, "{left}");
+            let mut rest = 400_000;
+            let mut buf = vec![0; 100_000];
+            until(|| {
+                rest -= stream.read(&mut buf, false).unwrap_or(0);
+                rest == 0
+            });
+            sender.join().unwrap();
+            receiver.join().unwrap();
+            let most = memory.1.most.load(SeqCst);
+            assert!(most <= MAX + FIRST, "{left}: {}", most - MAX);
+            assert_eq!(memory.1.used.load(SeqCst), MAX - left, "{left}");
+        }
+    }
+
+    /// Connections that all begin to read while the limit has room, whose
+    /// peers then send at once more than fits: nobody reads, and each goes
+    /// past the limit by its first bytes at most, the rest waiting at the
+    /// host; and all of it comes as it is read.
+    #[test]
+    fn many_peers_that_send_at_once_pass_the_limit_by_the_first_bytes_at_most() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const MANY: usize = 8;
+        for max in [0, FIRST, 6 * FIRST] {
+            let memory = Arc::new(Limit(max, Full::default()));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut streams = Vec::new();
+            let mut peers = Vec::new();
+            for _ in 0..MANY {
+                let limit = Arc::clone(&memory) as Arc<dyn crate::net::Memory>;
+                streams.push(connect(listener.local_addr().unwrap(), Some(limit)).unwrap());
+                peers.push(listener.accept().unwrap().0);
+            }
+            until(|| streams.iter().all(|stream| stream.phase() == Phase::Open));
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(memory.1.used.load(SeqCst), 0, "idle");
+            let senders: Vec<_> = peers
+                .into_iter()
+                .map(|mut peer| {
+                    std::thread::spawn(move || peer.write_all(&vec![7; 300_000]).unwrap())
+                })
+                .collect();
+            until(|| streams.iter().all(|stream| stream.queued().0 >= FIRST));
+            std::thread::sleep(Duration::from_millis(100));
+            let queued: usize = streams.iter().map(|stream| stream.queued().0).sum();
+            assert!(queued <= max + MANY * FIRST, "{max}: {queued}");
+            let mut left = [300_000; MANY];
+            let mut buf = vec![0; 100_000];
+            until(|| {
+                for (stream, left) in streams.iter().zip(&mut left) {
+                    *left -= stream.read(&mut buf, false).unwrap_or(0);
+                }
+                left == [0; MANY]
+            });
+            for sender in senders {
+                sender.join().unwrap();
+            }
+            let most = memory.1.most.load(SeqCst);
+            assert!(most <= max + MANY * FIRST, "{max}: {most}");
+            until(|| memory.1.used.load(SeqCst) == 0);
+        }
+    }
+
     #[test]
     fn an_end_behind_a_page_is_heard_with_no_memory_left_and_no_reader() {
-        for (sent, reset) in [0, 1, FIRST]
+        for (sent, reset) in [0, 1, FIRST - 1]
             .map(|sent| [(sent, false), (sent, true)])
             .concat()
         {
@@ -387,6 +653,28 @@ mod tests {
         }
     }
 
+    /// A reset that came before the receiver reads, behind some bytes: a
+    /// read that does not wait hears of it, and only once.
+    #[test]
+    fn a_reset_behind_the_first_bytes_is_no_clean_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let socket = TcpStream::connect(address).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        (&socket).write_all(b"x").unwrap();
+        assert_eq!(peer.peek(&mut [0]).unwrap(), 1);
+        peer.write_all(&[7; FIRST]).unwrap();
+        drop(peer);
+        std::thread::sleep(Duration::from_millis(50));
+        let stream = Stream::new(address);
+        stream.set_memory(Arc::new(Limit(100 * FIRST, Full::default())));
+        stream.connected(None);
+        receive(&stream, socket);
+        assert_eq!(stream.phase(), Phase::Failed(Errno(104)));
+        // A host may drop what was there with the reset.
+        assert!([0, FIRST].contains(&stream.queued().0));
+    }
+
     #[test]
     fn what_the_host_has_not_taken_counts() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -402,6 +690,9 @@ mod tests {
             }
             fn give(&self, bytes: usize) {
                 self.0.fetch_sub(bytes, SeqCst);
+            }
+            fn room(&self) -> usize {
+                usize::MAX
             }
             fn starved(&self, _: std::sync::Weak<Stream>) {}
         }

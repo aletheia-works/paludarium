@@ -4,15 +4,16 @@
 // and window are checked with a WebSocket of its own.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { connect, createServer } from "node:net";
-import { request } from "node:http";
+import { request, createServer as createHttpServer } from "node:http";
 import { createPaludarium } from "../index.mjs";
-import { PROTOCOL, WINDOW, canonicalIp } from "../relay-protocol.mjs";
+import { LIMITED_WINDOW, PROTOCOL, WINDOW, canonicalIp } from "../relay-protocol.mjs";
 import { parseRule, reachable, startRelay } from "../relay.mjs";
-import { DNS, TCP, data, elf, hex, query } from "./wasm-network-guests.mjs";
+import { DNS, SENDER, TCP, data, elf, hex, query } from "./wasm-network-guests.mjs";
 
-async function run(runtime, program, network) {
-  const guest = runtime.run({ program: "/guest", files: { "/guest": program }, network });
+async function run(runtime, program, network, limits) {
+  const guest = runtime.run({ program: "/guest", files: { "/guest": program }, network, ...(limits && { limits }) });
   const chunks = [];
   for await (const chunk of guest.stdout) chunks.push(chunk);
   const stdout = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.length, 0));
@@ -67,6 +68,100 @@ async function client(url, protocols) {
   };
   return { ws, next, send: value => ws.send(typeof value === "object" && !(value instanceof Uint8Array) ? JSON.stringify(value) : value) };
 }
+
+/**
+ * A relay without a peer, whose frames the test sees: it sends the client all that its window and credit allow
+ * (`sent` counts it, and `ahead` what went before the guest's end), and credits what it gets only with `credits`.
+ */
+async function bareRelay(t, { download, credits }) {
+  const seen = { sent: 0, ahead: 0, received: 0, window: undefined };
+  const listener = createHttpServer();
+  listener.on("upgrade", (request, socket) => {
+    const accept = createHash("sha1").update(request.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    const chosen = request.headers["sec-websocket-protocol"] ? `Sec-WebSocket-Protocol: ${PROTOCOL}\r\n` : "";
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${chosen}\r\n`);
+    const send = (opcode, payload) => {
+      const header = Buffer.from([0x80 | opcode, 126, payload.length >> 8, payload.length & 255]);
+      socket.write(Buffer.concat([payload.length < 126 ? Buffer.from([0x80 | opcode, payload.length]) : header, payload]));
+    };
+    let room = 0, bytes = Buffer.alloc(0);
+    const fill = () => { while (download && room > 0) { const n = Math.min(room, 1000); room -= n; seen.sent += n; send(2, Buffer.alloc(n)); } };
+    socket.on("error", () => {});
+    socket.on("data", chunk => {
+      bytes = Buffer.concat([bytes, chunk]);
+      for (;;) {
+        if (bytes.length < 8) return;
+        let length = bytes[1] & 127, at = 2;
+        if (length === 126) { length = bytes.readUInt16BE(2); at = 4; } else if (length === 127) { length = Number(bytes.readBigUInt64BE(2)); at = 10; }
+        if (bytes.length < at + 4 + length) return;
+        const opcode = bytes[0] & 15, mask = bytes.subarray(at, at + 4), payload = Buffer.from(bytes.subarray(at + 4, at + 4 + length)).map((byte, i) => byte ^ mask[i & 3]);
+        bytes = bytes.subarray(at + 4 + length);
+        if (opcode === 8) { socket.end(); return; }
+        if (opcode === 2) { seen.received += payload.length; if (credits) send(1, Buffer.from(JSON.stringify({ op: "credit", bytes: payload.length }))); continue; }
+        const message = JSON.parse(payload.toString());
+        if (message.op === "open") { seen.window = message.window; room = message.window ?? WINDOW; send(1, Buffer.from(JSON.stringify({ op: "connected", local: "127.0.0.1:1" }))); }
+        if (message.op === "end") seen.ahead = seen.sent;
+        if (message.op === "credit") room += message.bytes;
+        fill();
+      }
+    });
+  });
+  await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
+  t.after(() => { listener.closeAllConnections(); listener.close(); });
+  return { url: `ws://127.0.0.1:${listener.address().port}/`, seen };
+}
+/** The least memory `program` runs in to its end, through `attempt(bytes)`. */
+async function leastMemory(attempt) {
+  for (let pages = 1; pages < 256; pages++) {
+    try { if ((await attempt(pages * 4096)).status.kind === "exited") return pages * 4096; } catch (error) { assert.equal(error.kind, "invalid-program"); }
+  }
+  assert.fail("the guest never ran");
+}
+
+test("what a relay has not credited counts against limits.memory", async (t) => {
+  const runtime = await launcher(t), program = elf(hex(SENDER), data(9)), allow = ["127.0.0.1:9"];
+  const least = async credits => {
+    const { url } = await bareRelay(t, { credits });
+    return leastMemory(memory => run(runtime, program, { allow, relay: { url } }, { memory }));
+  };
+  // The guest sends 100 pieces of 1000 bytes: a relay that writes them on lets it go on in little memory.
+  const credited = await least(true), kept = await least(false);
+  assert.ok(credited < 64 * 1024, `${credited}`);
+  assert.ok(kept >= 100_000 && kept < 100_000 + 64 * 1024, `${kept}`);
+});
+
+test("a relay sends no more than counts against limits.memory", async (t) => {
+  // The guest reads nothing, and sends 0 bytes at a time (mov $0, %edx): so it stays, with the limit full.
+  const runtime = await launcher(t), program = elf(hex(SENDER.replace("bae8030000", "ba00000000")), data(9)), allow = ["127.0.0.1:9"];
+  const { url, seen } = await bareRelay(t, { download: true, credits: true });
+  // Up to the limit, 16 KiB past it, and as much once the guest closed, before its end.
+  for (const memory of [64 * 1024, 128 * 1024]) {
+    seen.sent = 0;
+    assert.deepEqual((await run(runtime, program, { allow, relay: { url } }, { memory })).status, { kind: "exited", code: 0 });
+    assert.equal(seen.window, LIMITED_WINDOW);
+    assert.ok(seen.ahead >= LIMITED_WINDOW && seen.ahead <= memory + 2 * LIMITED_WINDOW, `${memory}: ${seen.ahead}`);
+  }
+  // Without a limit it sends its whole window ahead, and the buffer takes that.
+  seen.sent = 0;
+  assert.deepEqual((await run(runtime, program, { allow, relay: { url } })).status, { kind: "exited", code: 0 });
+  assert.equal(seen.window, undefined);
+  assert.ok(seen.ahead >= WINDOW, `${seen.ahead}`);
+});
+
+test("a long reply comes through the relay whole under limits.memory", async (t) => {
+  const reply = Uint8Array.from({ length: 300_000 }, (_, i) => i % 251);
+  const port = await server(t, socket => { socket.on("error", () => {}); socket.resume(); socket.on("end", () => socket.end(reply)); });
+  const { url } = await relay(t, { allow: [`127.0.0.1:${port}`] });
+  const runtime = await launcher(t), network = { allow: [`127.0.0.1:${port}`], relay: { url } };
+  // The page it reads into is its own before anything comes (movb $0, 0x402020).
+  const program = elf(hex(`c604252020400000${TCP}`), data(port));
+  const least = await leastMemory(memory => run(runtime, program, network, { memory }));
+  for (const memory of [least, least + 16 * 1024, 1 << 30]) {
+    const { status, stdout } = await run(runtime, program, network, { memory });
+    assert.deepEqual(status, { kind: "exited", code: 0 }, `${memory}`);
+    assert.ok(Buffer.from(stdout).equals(Buffer.from(reply)), `${memory}: ${stdout.length} bytes`);
+  }
+});
 
 test("a guest reaches through the relay what both allow lists name", async (t) => {
   const port = await server(t, echo), other = await server(t, echo);

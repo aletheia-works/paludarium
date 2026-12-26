@@ -57,12 +57,12 @@ test("what the host has waits for room under limits.memory, and all of it comes"
   // The guest writes to the page it reads into (movb $0, 0x402020) before it connects, and the server answers
   // once the guest has sent all: what comes then takes no room the guest still needs.
   const program = elf(hex(`c604252020400000${TCP}`), data(port)), network = { allow: [`127.0.0.1:${port}`] };
-  // The least memory the guest runs in at all, then a little more.
+  // The least memory the guest runs in at all, then a little more, then more than it needs.
   let pages = 1;
   const attempt = async memory => { try { return await run(runtime, program, network, { memory }); } catch (error) { assert.equal(error.kind, "invalid-program"); return undefined; } };
   let result;
   while (!result || result.status.kind !== "exited") { assert.ok(pages < 256); result = await attempt(pages++ * 4096); }
-  for (const more of [result, await attempt((pages + 4) * 4096)]) {
+  for (const more of [result, await attempt((pages + 4) * 4096), await attempt(1 << 30)]) {
     assert.deepEqual(more.status, { kind: "exited", code: 0 });
     assert.ok(Buffer.from(more.stdout).equals(Buffer.from(sent)), `${more.stdout.length} bytes`);
   }

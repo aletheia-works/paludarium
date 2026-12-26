@@ -7881,7 +7881,12 @@ kernel.
   `full`, `random` and `urandom` are character devices (mode 0666) with Linux's numbers in
   `st_rdev` (1:3, 1:5, 1:7, 1:8, 1:9): `null` reads nothing, `zero` and
   `full` read zeros, `random` and `urandom` read the host's random bytes,
-  and `full` refuses writes with `ENOSPC` while the others take them. A
+  and `full` refuses writes with `ENOSPC` while the others take them.
+  `random` and `urandom` answer the `ioctl` requests of random(4), also when
+  they are open only for writing: `RNDGETENTCNT` gives 256, and
+  `RNDADDTOENTCNT`, `RNDADDENTROPY`, `RNDZAPENTCNT`, `RNDCLEARPOOL` and
+  `RNDRESEEDCRNG` need `CAP_SYS_ADMIN` (`EPERM`) and check their argument, but
+  change nothing, as the bytes are the host's. Any other is `EINVAL`. A
   mapping of `zero` is anonymous memory, shared with `MAP_SHARED`.
   `userfaultfd` is root's misc device (10:122, mode 0600), which opens for
   whoever its mode lets (`EACCES`) and makes `userfaultfd` contexts (see

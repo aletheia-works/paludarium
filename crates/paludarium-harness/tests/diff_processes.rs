@@ -2098,6 +2098,8 @@ mod linux {
         pty_termios => ("pty-termios", "pty"),
         // Needs root's capabilities.
         pty_vhangup => ("pty-vhangup", "pty", root),
+        // Root gives a random device entropy (CAP_SYS_ADMIN).
+        random_ioctls => ("random-ioctls", "random-ioctls", root),
         // It asks as root for what CAP_BPF and CAP_SYS_ADMIN give. Master looks
         // at the descriptor before a negative position (697f252a941c).
         read_write_order => ("read-write-order", "read-write-order", root, latest),

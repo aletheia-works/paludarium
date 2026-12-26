@@ -5254,6 +5254,10 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         if let Some(result) = crate::pty::ioctl(c, &file, a[1], a[2]) {
             return result;
         }
+        // A random device's.
+        if let Some(result) = crate::devices::ioctl(c, &file, a[1], a[2]) {
+            return result;
+        }
         // An inotify instance's.
         if let Some(result) = crate::inotify::ioctl(c, &file, a[1], a[2]) {
             return result;

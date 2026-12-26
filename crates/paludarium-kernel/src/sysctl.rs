@@ -766,7 +766,7 @@ const RANDOM: [(&[u8], Constant); 6] = [
 /// The bits of the input pool (`POOL_BITS`), which `poolsize` shows and
 /// `entropy_avail` and `write_wakeup_threshold` too: a pool that is ready,
 /// as each is once a machine has booted (`POOL_READY_BITS`).
-const POOL_BITS: i32 = 256;
+pub(crate) const POOL_BITS: i32 = 256;
 
 /// `fs.nr_open` at first, and the least and most a write may set it to
 /// (`sysctl_nr_open`, `sysctl_nr_open_min`, `sysctl_nr_open_max`): 2^20,

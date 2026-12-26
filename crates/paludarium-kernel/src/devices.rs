@@ -3,8 +3,9 @@
 //! links into `/proc/self/fd` that Linux systems have
 //! there (`fd`, `stdin`, `stdout`, `stderr`), and the pseudo-terminals'
 //! `ptmx` and devpts directory `pts` ([`crate::pty`]).
+use crate::syscalls::Context;
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, Host};
-use paludarium_types::Errno;
+use paludarium_types::{Errno, GuestAddr};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -317,6 +318,73 @@ pub(crate) fn entries(root: u64) -> Vec<DirectoryEntry> {
             kind,
         })
         .collect()
+}
+
+/// `random_ioctl`: the requests of random(4) on `/dev/random` and
+/// `/dev/urandom`, however they were opened, with `EINVAL` for any other.
+/// `None` for another file. The bytes are the host's, so entropy a caller
+/// gives is read and goes nowhere, and the count stays that of a pool that is
+/// ready ([`crate::sysctl::POOL_BITS`]).
+pub(crate) fn ioctl(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    request: u64,
+    argument: u64,
+) -> Option<Result<u64, Errno>> {
+    const GET_COUNT: u32 = 0x8004_5200;
+    const ADD_TO_COUNT: u32 = 0x4004_5201;
+    const ADD_ENTROPY: u32 = 0x4008_5203;
+    const ZAP_COUNT: u32 = 0x5204;
+    const CLEAR_POOL: u32 = 0x5206;
+    const RESEED: u32 = 0x5207;
+    let device = file.as_any()?.downcast_ref::<Device>()?;
+    if !matches!(device.kind, Kind::Random | Kind::Urandom) {
+        return None;
+    }
+    let int = |at: u64| {
+        let mut bytes = [0; 4];
+        let read = c.mem.read(GuestAddr(at), &mut bytes);
+        read.map_err(|_| Errno::EFAULT)
+            .map(|()| i32::from_le_bytes(bytes))
+    };
+    let request = request as u32;
+    if request == GET_COUNT {
+        let count = crate::sysctl::POOL_BITS.to_le_bytes();
+        let written = c.mem.write(GuestAddr(argument), &count);
+        return Some(written.map_err(|_| Errno::EFAULT).map(|()| 0));
+    }
+    if !matches!(
+        request,
+        ADD_TO_COUNT | ADD_ENTROPY | ZAP_COUNT | CLEAR_POOL | RESEED
+    ) {
+        return Some(Err(Errno::EINVAL));
+    }
+    if !c
+        .process
+        .credentials
+        .capable(crate::credentials::CAP_SYS_ADMIN)
+    {
+        return Some(Err(Errno::EPERM));
+    }
+    let given = || {
+        if matches!(request, ADD_TO_COUNT | ADD_ENTROPY) && int(argument)? < 0 {
+            return Err(Errno::EINVAL);
+        }
+        if request == ADD_ENTROPY {
+            let size = int(argument.wrapping_add(4))?;
+            // A size below 0 is one past all memory, as Linux takes it unsigned.
+            let size = u64::try_from(size).map_err(|_| Errno::EFAULT)?;
+            let bytes = argument.wrapping_add(8);
+            let mut piece = [0; 256];
+            for at in (0..size).step_by(piece.len()) {
+                let piece = &mut piece[..(size - at).min(256) as usize];
+                let read = c.mem.read(GuestAddr(bytes.wrapping_add(at)), piece);
+                read.map_err(|_| Errno::EFAULT)?;
+            }
+        }
+        Ok(0)
+    };
+    Some(given())
 }
 
 /// An open memory device: null reads nothing, zero and full read zeros,

@@ -6599,7 +6599,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   キャラクタデバイス（モード 0666）で、`st_rdev` に Linux と同じ番号（1:3、1:5、1:7、
   1:8、1:9）を持ちます。`null` は何も読めず、`zero` と `full` は 0 を、`random` と
   `urandom` はホストの乱数を読みます。`full` は書き込みを `ENOSPC` で拒み、ほかは
-  受け取ります。`zero` のマッピングは無名のメモリで、`MAP_SHARED` なら共有です。
+  受け取ります。`random` と `urandom` は、書き込み専用で開いたときも、random(4) の `ioctl` に答えます。
+  `RNDGETENTCNT` は 256 を返します。`RNDADDTOENTCNT`、`RNDADDENTROPY`、`RNDZAPENTCNT`、`RNDCLEARPOOL`、
+  `RNDRESEEDCRNG` には `CAP_SYS_ADMIN` が必要で（なければ `EPERM`）、引数は確かめますが、乱数はホストのものなので
+  何も変えません。ほかの要求は `EINVAL` です。`zero` のマッピングは無名のメモリで、`MAP_SHARED` なら共有です。
   `userfaultfd` は root の misc デバイス（10:122、モード 0600）で、モードが許す者だけが
   開け（`EACCES`）、`userfaultfd` のコンテキストを作ります（上の `userfaultfd` を参照）。
   `tty`（5:0、モード 0666、udev が残すとおり root とグループ 5（`tty`）のもの）は、

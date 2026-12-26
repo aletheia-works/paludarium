@@ -13858,6 +13858,9 @@ fn leads_to_no_directory(c: &Context<'_>, p: &[u8], any: bool) -> bool {
     };
     stat.is_some_and(|stat| stat.mode & 0o170000 != 0o040000)
 }
+/// Where an open goes on past a link into `/proc` or `/dev`, and, without one,
+/// where its walk ended if no file is there.
+type PastLink = (Option<Vec<u8>>, Option<Vec<u8>>);
 /// Where an `O_CREAT` open of `raw` from `dir`, at `p`, goes on when a
 /// symbolic link on the way, or the last one with `follow`, leads into
 /// `/proc` or `/dev` ([`through_generated_links`]): none for any other path,
@@ -13873,7 +13876,7 @@ fn creating_through_link(
     p: &[u8],
     follow: bool,
     exclusive: bool,
-) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), Errno> {
+) -> Result<PastLink, Errno> {
     let fs = c.files.fs();
     if Generated::of(p).kernels() {
         return Ok((None, None));

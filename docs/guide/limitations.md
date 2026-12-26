@@ -3372,7 +3372,10 @@ still follow 7.0 and are moving to master
   leaves it full, where Linux makes room; and as the slave's termios turns
   `ECHO` on, a wait for the master's output is told of room and nothing is
   echoed of what waited, where Linux echoes it and tells only a wait for
-  input. There is
+  input. As `TCOON` starts the slave's stopped output, the echoes it held go
+  out at once, where Linux still holds them; and a `TIOCVHANGUP`
+  of either side tells an edge-triggered wait for the other's output, which
+  Linux does not (of the slave, unless the master is in packet mode). There is
   no `/dev/console`, so a `TIOCCONS` redirect is never written to, and
   `vhangup` does nothing when the controlling terminal is the host's, which
   Linux would hang up. The host's own terminal is not one of

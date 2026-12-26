@@ -77,6 +77,84 @@ static void terminals(void) {
         end(); S(3, e, 0, 0); S(3, o, 0, 0); S(3, b, 0, 0); S(3, a, 0, 0);
     }
 }
+/* What each call on a terminal tells of either side: edge-triggered waits for
+   input, for output and for a priority event, with the master in packet mode
+   and not. */
+static I master, slave;
+static char name[20];
+static I open_slave(void) { return sc(257, (U)-100, (U)name, 2 | 0x100 | NB, 0, 0, 0); }
+static void terminal(void) {
+    int zero = 0, num = 0, i = 9; const char *dir = "/dev/pts/";
+    for (int n = 0; n < 9; n++) name[n] = dir[n];
+    master = sc(257, (U)-100, (U)"/dev/ptmx", 2 | 0x100 | NB, 0, 0, 0);
+    S(16, master, 0x40045431, &zero); S(16, master, 0x80045430, &num);
+    if (num >= 100) name[i++] = (char)('0' + num / 100);
+    if (num >= 10) name[i++] = (char)('0' + num / 10 % 10);
+    name[i++] = (char)('0' + num % 10); name[i] = 0;
+    slave = open_slave();
+}
+static void modes(unsigned input, unsigned local, int request) {
+    unsigned t[16]; S(16, slave, 0x5401, t); t[0] = input; t[1] = 0; t[3] = local; S(16, slave, request, t);
+}
+enum { ISIG = 1, ICANON = 2, ECHO = 8, IXON = 0x400, SET = 0x5402, SETF = 0x5404, XONC = 0x540a, FLSH = 0x540b, STI = 0x5412, HANG = 0x5437 };
+static void before(int call) {
+    modes(call == 24 || call > 32 ? IXON : 0, call == 1 ? ICANON : call == 3 || call == 25 ? ECHO : call == 31 ? ISIG : 0, SET);
+    switch (call) {
+    case 5: case 18: S(1, slave, "a", 1); break;
+    case 6: case 15: case 31: case 32: S(1, master, "a", 1); break;
+    case 8: case 24: case 25: S(16, slave, XONC, 0); if (call == 25) S(1, master, "a", 1); break;
+    case 10: S(16, master, XONC, 0); break;
+    case 30: S(3, slave, 0, 0); break;
+    case 34: S(1, master, "\x13", 1); break;
+    }
+}
+static I act(int call) {
+    char c = 'a';
+    switch (call) {
+    case 1: return S(1, master, "a\n", 2);
+    case 2: case 3: return S(1, master, "a", 1);
+    case 4: return S(1, slave, "a", 1);
+    case 5: return S(0, master, big, 64);
+    case 6: return S(0, slave, big, 64);
+    case 7: return S(16, slave, XONC, 0);
+    case 8: case 25: return S(16, slave, XONC, 1);
+    case 9: return S(16, master, XONC, 0);
+    case 10: return S(16, master, XONC, 1);
+    case 11: case 12: return S(16, slave, XONC, call - 9);
+    case 13: case 14: return S(16, master, XONC, call - 11);
+    case 15: case 16: case 17: return S(16, slave, FLSH, call - 15);
+    case 18: case 19: case 20: return S(16, master, FLSH, call - 18);
+    case 21: return S(16, master, STI, &c);
+    case 22: return S(16, slave, STI, &c);
+    case 23: case 24: modes(0, 0, SET); return 0;
+    case 26: return S(3, slave, 0, 0);
+    case 27: return S(3, master, 0, 0);
+    case 28: return S(16, slave, HANG, 0);
+    case 29: return S(16, master, HANG, 0);
+    case 30: slave = open_slave(); return slave > 0;
+    case 31: return S(1, master, "\x03", 1);
+    case 32: modes(0, 0, SETF); return 0;
+    case 33: return S(1, master, "\x13", 1);
+    case 34: return S(1, master, "\x11", 1);
+    }
+    return 0;
+}
+static void calls(void) {
+    static const unsigned masks[] = {1 | ET, 4 | ET, 2 | ET};
+    static const char *const names[] = {"in", "out", "pri"};
+    for (int call = 0; call < 35; call++) for (int packet = 0; packet < 2; packet++) for (int side = 0; side < 2; side++) {
+        /* One side cannot be watched as it closes or before it opens. */
+        if ((side && (call == 26 || call == 30)) || (!side && call == 27)) continue;
+        /* Known differences (docs/guide/limitations.md). */
+        if ((!packet && !side && (call == 25 || call == 28)) || (side && call == 29)) continue;
+        terminal(); S(16, master, 0x5420, &packet); before(call); nap(5);
+        I e[3];
+        for (int m = 0; m < 3; m++) { e[m] = ep(); ctl(e[m], 1, side ? slave : master, masks[m], 1); quiet(e[m]); }
+        row(side ? "slave" : "master", call * 10 + packet); say("gives", act(call)); nap(5);
+        for (int m = 0; m < 3; m++) { waits(names[m], e[m]); S(3, e[m], 0, 0); }
+        end(); if (call != 26) S(3, slave, 0, 0); if (call != 27) S(3, master, 0, 0);
+    }
+}
 /* Datagrams that leave, are dropped or fail, of a sender seen before. */
 struct Udp { I s, to; unsigned address[7]; int len; };
 static struct Udp udp(int v6) {
@@ -129,6 +207,22 @@ static void datagrams(void) {
         say("next", after(&u, n));
         waits("outer", o); waits("own", e); waits("again", e); waits("level", d);
         end(); S(3, e, 0, 0); S(3, o, 0, 0); S(3, d, 0, 0); S(3, u.s, 0, 0); S(3, u.to, 0, 0);
+    }
+}
+/* A datagram leaves its sender before it comes to its receiver. */
+static void orders(void) {
+    for (int kind = 0; kind < 5; kind++) for (int first = 0; first < 2; first++) {
+        /* 127.0.0.1, ::1, 127.255.255.255, 224.0.0.1 out of lo, and an address lo's route takes. */
+        int v6 = kind == 1; struct Udp u = udp(v6); unsigned any[7] = {v6 ? 10 : 2, 0, 0, 0, 0, 0, 0}, lo[2] = {0, 0x0100007f}; int len = 28;
+        S(3, u.to, 0, 0); u.to = S(41, v6 ? 10 : 2, 2 | NB, 0); S(49, u.to, any, u.len); S(51, u.to, any, &len);
+        u.address[0] = any[0]; if (kind == 2) { u.address[1] = 0xffffff7f; set(u.s, 1, 6, 1); }
+        if (kind == 3) { u.address[1] = 0x010000e0; sc(54, (U)u.s, 0, 32, (U)&lo[1], 4, 0); unsigned join[2] = {0x010000e0, 0x0100007f}; sc(54, (U)u.to, 0, 35, (U)join, 8, 0); }
+        if (kind == 4) u.address[1] = 0x0909090a;
+        I e = ep(); ctl(e, 1, first ? u.to : u.s, first ? 1 | ET : 4 | ET, first ? 2 : 1); ctl(e, 1, first ? u.s : u.to, first ? 4 | ET : 1 | ET, first ? 1 : 2); quiet(e);
+        row("order", kind * 10 + first); say("sent", to(&u, "abc", 3, 0)); waits("both", e);
+        say("kept", to(&u, "abc", 3, 0x8000)); waits("both", e); say("sent", to(&u, "d", 1, 0)); waits("both", e);
+        set(u.s, 17, 103, 2); say("segments", to(&u, "abcde", 5, 0)); waits("both", e); end();
+        S(3, e, 0, 0); S(3, u.s, 0, 0); S(3, u.to, 0, 0);
     }
 }
 /* How long a wait already sleeping takes to hear of one. */
@@ -266,7 +360,11 @@ static void setup(void) {
     s = (int)S(41, 16, 3, 0);
     static const unsigned char route[] = {56, 0, 0, 0, 24, 0, 5, 6, 1, 0, 0, 0, 0, 0, 0, 0, 10, 64, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0,
         20, 0, 1, 0, 0x20, 1, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 4, 0, 1, 0, 0, 0};
-    say("route", S(1, s, route, sizeof route)); S(0, s, big, 4096); say("ack", *(int *)(big + 16)); S(3, s, 0, 0); end();
+    say("route", S(1, s, route, sizeof route)); S(0, s, big, 4096); say("ack", *(int *)(big + 16));
+    /* 10.9.9.0/24 through `lo` too, for `orders`. */
+    static const unsigned char four[] = {44, 0, 0, 0, 24, 0, 5, 6, 1, 0, 0, 0, 0, 0, 0, 0, 2, 24, 0, 0, 254, 3, 253, 1, 0, 0, 0, 0,
+        8, 0, 1, 0, 10, 9, 9, 0, 8, 0, 4, 0, 1, 0, 0, 0};
+    say("route", S(1, s, four, sizeof four)); S(0, s, big, 4096); say("ack", *(int *)(big + 16)); S(3, s, 0, 0); end();
 }
 /* One that waits for a neighbour nobody has, until that gives up. */
 static unsigned char request[256];
@@ -306,8 +404,10 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] + 11 : "";
     setup();
     switch (mode[0]) {
+    case 'c': calls(); break;
     case 'd': datagrams(); break;
     case 'n': neighbours(); break;
+    case 'o': orders(); break;
     case 't': terminals(); break;
     default:
         if (mode[1] == 'l') sleeping();

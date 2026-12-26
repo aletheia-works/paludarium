@@ -10362,7 +10362,10 @@ fn a_new_mask_of_one_signal_file_wakes_them_all_the_last_first() {
     assert_eq!(f.poll(e, 0), 2);
     assert_eq!((f.data(), second(&f)), (2, 1));
     assert_eq!(f.poll(e, 0), 0);
+    let hub = Arc::clone(&f.kernel.files.readiness);
+    let before = hub.token.value();
     assert_eq!(f.ret(289, [a, DATA + 128, 8, 0, 0, 0]), a);
+    assert_ne!(hub.token.value(), before);
     assert_eq!(f.poll(e, 0), 2);
     assert_eq!((f.data(), second(&f)), (2, 1));
     assert_eq!(f.poll(e, 0), 0);
@@ -12170,6 +12173,142 @@ fn a_datagram_that_waits_for_its_neighbour_tells_as_it_leaves() {
         assert_ne!(hub.token.value(), before, "{v6}");
         assert_eq!(t.f.poll(e, 0), 1, "{v6}");
         assert_eq!(t.f.poll(e, 0), 0, "{v6}");
+        // Kept for more (`MSG_MORE`), it is there before it waits.
+        for (flags, len) in [(0x8000, 1), (0, 1)] {
+            let size = t.name(7);
+            let r = t.f.ret(44, [fd, DATA, len, flags, DATA + 0x200, size]);
+            assert_eq!(r, len);
+            assert_eq!(t.f.poll(e, 0), 0, "{v6} {flags}");
+        }
+        t.resolves(fd, 7, true);
+        assert_eq!(t.f.poll(e, 0), 1, "{v6}");
+        assert_eq!(t.f.poll(e, 0), 0, "{v6}");
+    }
+}
+/// So it is of an IPv4 datagram a route takes to `lo`, whoever it is for: it
+/// leaves its sender before it comes to its receiver.
+#[test]
+fn a_datagram_a_route_takes_to_lo_leaves_before_it_comes() {
+    const ET: u32 = 1 << 31;
+    for sender_first in [false, true] {
+        let mut t = Waiting::new(false);
+        t.route_by(None, true);
+        let family = u64::from(t.family());
+        let [from, to] = [(); 2].map(|()| t.f.ret(41, [family, 2 | 0x800, 0, 0, 0, 0]));
+        let size = t.name_of(&[0; 4]);
+        assert_eq!(t.f.ret(49, [to, DATA + 0x200, size, 0, 0, 0]), 0);
+        let e = t.f.epoll();
+        let mut watched = [(from, 4 | ET, 1), (to, 1 | ET, 2)];
+        if !sender_first {
+            watched.reverse();
+        }
+        for (fd, mask, data) in watched {
+            assert_eq!(t.f.add(e, fd, mask, data), 0);
+        }
+        assert_eq!(t.f.poll(e, 0), 1);
+        let far = t.far();
+        let size = t.name_of(&far);
+        assert_eq!(t.f.ret(44, [from, DATA, 1, 0, DATA + 0x200, size]), 1);
+        assert_eq!(t.f.poll(e, 0), 2, "{sender_first}");
+        let second = t.f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+        assert_eq!((t.f.data(), second), (1, 2), "{sender_first}");
+    }
+}
+/// The stub that asks the host for names takes a datagram, or a part of one
+/// kept for more, out of the send buffer like any other, and so does an
+/// error.
+#[test]
+fn a_query_tells_as_it_leaves() {
+    const OUT: u32 = 4;
+    const ET: u32 = 1 << 31;
+    let mut f = network_fixture(&["example.com:443"]);
+    let udp = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    let e = f.epoll();
+    assert_eq!(f.add(e, udp, OUT | ET, 1), 0);
+    assert_eq!(f.poll(e, 0), 1);
+    let to = DATA + 0x100;
+    inet_address(&f, to, [10, 0, 0, 1], 53);
+    let len = dns_query(&f, DATA + 0x200, "example.com", 1);
+    let query = DATA + 0x200;
+    let efault = Errno::EFAULT.to_syscall_return();
+    for (n, (at, len, flags, gives, tells)) in [
+        (query, len, 0, len, 1),
+        (query, 5, 0x8000, 5, 0),
+        (query + 5, len - 5, 0, len - 5, 1),
+        (8, 5, 0, efault, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(f.ret(44, [udp, at, len, flags, to, 16]), gives, "{n}");
+        assert_eq!(f.poll(e, 0), tells, "{n}");
+        assert_eq!(f.poll(e, 0), 0, "{n}");
+    }
+}
+/// A datagram leaves its sender before it comes to its receiver, so an
+/// epoll lists them so, whichever it watched first.
+#[test]
+fn a_datagram_leaves_before_it_comes() {
+    const ET: u32 = 1 << 31;
+    for (v6, last) in [(false, 1), (true, 1), (false, 255), (false, 224)] {
+        for sender_first in [false, true] {
+            let mut f = network_fixture(&[]);
+            let family = if v6 { 10 } else { 2 };
+            let [from, to] = [(); 2].map(|()| f.ret(41, [family, 2 | 0x800, 0, 0, 0, 0]));
+            let address = |f: &Fixture, ip: &[u8]| {
+                if let Ok(ip) = <[u8; 4]>::try_from(ip) {
+                    inet_address(f, DATA + 0x100, ip, 7071);
+                    16
+                } else {
+                    let mut name = [0; 28];
+                    name[0] = 10;
+                    name[2..4].copy_from_slice(&7071u16.to_be_bytes());
+                    name[8..24].copy_from_slice(ip);
+                    f.mem.write(GuestAddr(DATA + 0x100), &name).unwrap();
+                    28
+                }
+            };
+            let any: &[u8] = if v6 { &[0; 16] } else { &[0; 4] };
+            let size = address(&f, any);
+            assert_eq!(f.ret(49, [to, DATA + 0x100, size, 0, 0, 0]), 0);
+            f.mem
+                .write(GuestAddr(DATA + 0x200), &1u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(54, [from, 1, 6, DATA + 0x200, 4, 0]), 0);
+            if last == 224 {
+                // `IP_ADD_MEMBERSHIP` and `IP_MULTICAST_IF`, both `lo`.
+                let group = [224, 0, 0, 1, 127, 0, 0, 1];
+                f.mem.write(GuestAddr(DATA + 0x200), &group).unwrap();
+                assert_eq!(f.ret(54, [to, 0, 35, DATA + 0x200, 8, 0]), 0);
+                assert_eq!(f.ret(54, [from, 0, 32, DATA + 0x204, 4, 0]), 0);
+            }
+            let e = f.epoll();
+            let mut watched = [(from, 4 | ET, 1), (to, 1 | ET, 2)];
+            if !sender_first {
+                watched.reverse();
+            }
+            for (fd, mask, data) in watched {
+                assert_eq!(f.add(e, fd, mask, data), 0);
+            }
+            assert_eq!(f.poll(e, 0), 1);
+            let ip = match (v6, last) {
+                (true, _) => core::net::Ipv6Addr::LOCALHOST.octets().to_vec(),
+                (_, 255) => vec![127, 255, 255, 255],
+                (_, 224) => vec![224, 0, 0, 1],
+                _ => vec![127, 0, 0, 1],
+            };
+            let size = address(&f, &ip);
+            for (flags, count) in [(0, 2), (0x8000, 0), (0, 2)] {
+                let row = format!("{v6} {last} {sender_first} {flags}");
+                let r = f.ret(44, [from, DATA, 1, flags, DATA + 0x100, size]);
+                assert_eq!(r, 1, "{row}");
+                assert_eq!(f.poll(e, 0), count, "{row}");
+                if count == 2 {
+                    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+                    assert_eq!((f.data(), second), (1, 2), "{row}");
+                }
+            }
+        }
     }
 }
 /// A new mask of a file's bits in an epoll (`EPOLL_CTL_MOD`) leaves the file

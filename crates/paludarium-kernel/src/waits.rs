@@ -153,6 +153,7 @@ fn awake(host: &dyn Host, now: u64, base: u64, asleep: u64) -> u64 {
 /// The slices use CPU time of the thread's, which is not the task's: its
 /// runtime counts from the end of the last one.
 fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64) {
+    let cpu = || crate::host_cpu_time(host).saturating_sub(base);
     let _runnable = paludarium_host::blocked::attach(&std::sync::Arc::default());
     loop {
         let now = host.clock(ClockId::Monotonic).unwrap_or(until);
@@ -160,6 +161,7 @@ fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64
             break;
         }
         if !group.sched(tid).deadline_policy() {
+            group.deadline_goes_on(tid, None, cpu());
             return;
         }
         let slice = until.min(now.saturating_add(SIT_OUT_SLICE));
@@ -171,8 +173,7 @@ fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64
         }
     }
     let now = host.clock(ClockId::Monotonic).unwrap_or(0);
-    let cpu = crate::host_cpu_time(host).saturating_sub(base);
-    group.deadline_replenish(tid, now, cpu);
+    group.deadline_goes_on(tid, Some(now), cpu());
 }
 
 /// How often a throttled task's wait looks at its policy, in nanoseconds.
@@ -507,6 +508,7 @@ mod tests {
                 runtime: 5 * MS as i64,
                 cpu: 60 * MS,
                 wake: Wake::Set,
+                ..Default::default()
             };
         });
         host.set_clock(ClockId::Monotonic, 1160 * MS);
@@ -579,6 +581,34 @@ mod tests {
             throttle(&host, &group, 5, Some(0));
             assert_eq!(host.clock(ClockId::Monotonic), Ok(start));
             cpu.advance(10 * MS);
+        }
+    }
+
+    /// Another task that asks what a deadline task has left counts what it has
+    /// used, and with that all its runtime may be gone. The task has not
+    /// stopped yet: what it uses until it does comes off its next runtime, as
+    /// it does when nobody asks.
+    #[test]
+    fn a_task_asked_about_pays_until_it_stops() {
+        for asked in [false, true] {
+            let host = RecordingHost::new();
+            let group = throttled_group(&host);
+            let cpu = host.step_cpu_time(0);
+            cpu.use_in_waits(MS);
+            if asked {
+                group.change_sched(5, |sched| sched.dl_charge(11 * MS));
+                assert_eq!(group.sched(5).dl.runtime, -(MS as i64));
+            }
+            cpu.advance(14 * MS);
+            host.set_clock(ClockId::Monotonic, 1014 * MS);
+            throttle(&host, &group, 5, Some(0));
+            assert_eq!(host.clock(ClockId::Monotonic), Ok(1100 * MS));
+            let dl = group.sched(5).dl;
+            assert_eq!(
+                (dl.deadline, dl.runtime, dl.stopped),
+                (1130 * MS, 6 * MS as i64, false),
+                "asked: {asked}"
+            );
         }
     }
 

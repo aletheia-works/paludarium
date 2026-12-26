@@ -2458,7 +2458,7 @@ impl ThreadGroup {
     /// until then, unless the host `measured` its CPU time, what passes after
     /// a wait is a part of its sleep too, however long its host leaves it.
     /// Returns when its next period starts if it has no runtime left, for it
-    /// to wait until then ([`Self::deadline_replenish`]).
+    /// to wait until then ([`Self::deadline_goes_on`]).
     pub(crate) fn deadline_waited(
         &self,
         tid: u32,
@@ -2487,6 +2487,7 @@ impl ThreadGroup {
             let until = sched
                 .dl_throttled_until()
                 .filter(|_| sched.dl.deadline != 0);
+            sched.dl.stopped = until.is_some();
             sched.dl.wake = match until {
                 Some(_) => Wake::Counted,
                 None if measured => Wake::Waited,
@@ -2510,7 +2511,9 @@ impl ThreadGroup {
         let (until, left) = self.change_sched(tid, |sched| {
             sched.dl_settle(now, cpu, parts, measured);
             sched.dl_charge(cpu);
-            (sched.dl_throttled_until(), !sched.deadline_policy())
+            let until = sched.dl_throttled_until();
+            sched.dl.stopped = until.is_some();
+            (until, !sched.deadline_policy())
         });
         // One that left the class has told by now with what: it is marked no
         // more, unless another change has come.
@@ -2524,11 +2527,17 @@ impl ThreadGroup {
         }
         until
     }
-    /// Thread `tid` was throttled until now, `now`, and counts its CPU time
-    /// from `awake` ([`crate::scheduling::Sched::dl_replenish`]).
-    pub(crate) fn deadline_replenish(&self, tid: u32, now: u64, awake: u64) {
+    /// Thread `tid`, which had stopped, throttled
+    /// ([`crate::scheduling::Dl::stopped`]), goes on and counts its CPU time
+    /// from `awake`: in its next period, which has come `now`
+    /// ([`crate::scheduling::Sched::dl_replenish`]), or in none, as it was made
+    /// other than a deadline task.
+    pub(crate) fn deadline_goes_on(&self, tid: u32, now: Option<u64>, awake: u64) {
         self.change_sched(tid, |sched| {
-            sched.dl_replenish(now);
+            if let Some(now) = now {
+                sched.dl_replenish(now);
+            }
+            sched.dl.stopped = false;
             sched.dl.cpu = sched.dl.cpu.max(awake);
         });
     }

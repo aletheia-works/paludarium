@@ -11000,6 +11000,17 @@ impl MemoryView {
         let _serialization = self.serialization.lock();
         Some(lock_data(&data).merge_any)
     }
+    /// Whether there is a VMA at `addr` or after it: whether
+    /// [`Self::vma_from`] would find one, without looking it up.
+    #[must_use]
+    pub fn any_from(&self, addr: u64) -> bool {
+        let Some(data) = self.data.upgrade() else {
+            return false;
+        };
+        let _serialization = self.serialization.lock();
+        let space = lock_data(&data);
+        space.mapping_at(addr).is_some() || space.mappings.range(addr..).next().is_some()
+    }
     /// The first VMA that ends after `addr`, if the space still lives and
     /// has one.
     #[must_use]

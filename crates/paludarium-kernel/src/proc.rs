@@ -3206,7 +3206,7 @@ impl crate::seq::Records for Maps {
         // (`proc_get_vma`).
         let (vma, after) = match memory.vma_from(next) {
             Some(vma) => {
-                let more = memory.vma_from(vma.end).is_some();
+                let more = memory.any_from(vma.end);
                 let after = if more {
                     vma.end
                 } else {

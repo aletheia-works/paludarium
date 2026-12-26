@@ -108,14 +108,12 @@ test("whatever becomes of a connection, its peer goes on and nothing of it count
   const send = (bytes, then) => (socket, settled) => { socket.once("finish", settled); socket.write(new Uint8Array(bytes), () => { if (then) then(socket); else settled(); }); };
   // A reset once the guest has sent something, or its end has come.
   const reset = (bytes, after) => (socket, settled) => { socket.write(new Uint8Array(bytes)); socket.once(after, () => { socket.resetAndDestroy(); settled(); }); };
-  const LONG = 64 * KIB;
+  const PART = 64 * KIB;
   const cases = [
-    // Read whole, to an idle peer: also where the last read filled its buffer.
-    ...[1, 16 * KIB, 16 * KIB + 616, 80 * KIB, 100_000, 5 * LONG].map(bytes => [`${bytes} read, idle`, send(bytes), [["r", 0, bytes]], bytes > LONG ? LONG : 0]),
-    // The buffer fills before the guest reads any. What is left is at the host by then: a byte that waited, one read
-    // while nothing might count, four short reads and long ones, the last of which leaves another under way. It
-    // counts alone: the storage of what came goes back.
-    ...[1, 2, 3].map(reads => [`${reads} long reads, idle`, (socket, settled) => { socket.write(new Uint8Array(256 * KIB + 2 + (1 + reads) * LONG)); settled(); }, [["r", 1, 1], ["r", 0, 256 * KIB + 2 + (1 + reads) * LONG]], LONG]),
+    // Read whole, to an idle peer.
+    ...[1, 16 * KIB, 16 * KIB + 616, 80 * KIB, 100_000, 5 * PART].map(bytes => [`${bytes} read, idle`, send(bytes), [["r", 0, bytes]]]),
+    // The buffer fills before the guest reads any, and the rest waits outside it.
+    ["a full buffer and more, read late, idle", (socket, settled) => { socket.write(new Uint8Array(6 * PART)); settled(); }, [["r", 1, 1], ["r", 0, 6 * PART]]],
     ["read to the end", send(300_000, end), [["e", 0]]],
     ["read to the end, and closed", send(300_000, end), [["e", 0], ["c", 0]]],
     ["read, then reset", reset(20_000, "data"), [["r", 0, 20_000], ["s", 0, 1]]],
@@ -125,17 +123,17 @@ test("whatever becomes of a connection, its peer goes on and nothing of it count
     ["shut and closed", send(8 * MIB, end), [["r", 0, 1000], ["h", 0], ["c", 0]]],
     ["closed, idle", send(1 * MIB), [["r", 0, 1000], ["c", 0]]],
     ["closed, then reset", reset(100_000, "end"), [["r", 0, 1000], ["c", 0]]],
-    ["sent, and closed", (socket, settled) => { let got = 0; socket.on("data", chunk => { got += chunk.length; if (got === 128 * KIB) settled(); }); socket.on("end", () => end(socket)); }, [["s", 0, 64 * KIB], ["s", 0, 64 * KIB], ["c", 0]]],
+    ["sent, and closed", (socket, settled) => { let got = 0; socket.on("data", chunk => { got += chunk.length; if (got === 128 * KIB) settled(); }); socket.on("end", () => end(socket)); }, [["s", 0, PART], ["s", 0, PART], ["c", 0]]],
   ];
   const runtime = await launcher(t);
   const attempt = async (network, port, acts, left) => (await run(runtime, steps(port, [["o", 0], ["o", 1], ...acts, ["r", 1, 1], ["m", 0, memory - left], ["x"]]), network, { memory })).status;
   // What the guest needs itself, with its buffer in use.
-  const quiet = await pairs(t, (socket, settled) => { socket.write(new Uint8Array(LONG)); settled(); }), [[, direct]] = await ways(t, quiet);
-  let own = LONG;
-  while ((await attempt(direct, quiet, [["r", 0, LONG], ["c", 0]], own)).kind !== "exited") { own += 4 * KIB; assert.ok(own < 256 * KIB); }
-  await Promise.all(cases.flatMap(([name, peer, acts, kept = 0]) => [0, 1].map(async index => {
+  const quiet = await pairs(t, (socket, settled) => { socket.write(new Uint8Array(PART)); settled(); }), [[, direct]] = await ways(t, quiet);
+  let own = PART;
+  while ((await attempt(direct, quiet, [["r", 0, PART], ["c", 0]], own)).kind !== "exited") { own += 4 * KIB; assert.ok(own < 256 * KIB); }
+  await Promise.all(cases.flatMap(([name, peer, acts]) => [0, 1].map(async index => {
     const port = await pairs(t, peer), [way, network] = (await ways(t, port))[index];
-    assert.deepEqual(await attempt(network, port, acts, own + 8 * KIB + (index ? 0 : kept)), { kind: "exited", code: 0 }, `${way}: ${name}`);
+    assert.deepEqual(await attempt(network, port, acts, own + 8 * KIB), { kind: "exited", code: 0 }, `${way}: ${name}`);
   })));
 });
 
@@ -158,6 +156,23 @@ test("the peer of a guest that sends and closes with its receive buffer full get
   }
 });
 
+/** A server whose first connection of each two, once the guest sends, brings `size` bytes in small pieces and then a reset, and the other one byte later. */
+function failingPeer(t, size) {
+  let first = true;
+  return serve(t, socket => {
+    const fails = first;
+    first = !first;
+    if (!fails) { setTimeout(() => socket.write("x"), 500); return; }
+    let left = size;
+    const fill = () => {
+      // The reset leaves the bytes time to reach the guest's host.
+      if (left === 0) { setTimeout(() => socket.resetAndDestroy(), 200); return; }
+      const n = Math.min(left, 1000);
+      left -= n; socket.write(new Uint8Array(n), () => setImmediate(fill));
+    };
+    socket.once("data", fill);
+  });
+}
 /** A relay whose first connection of each two, once the guest sends, brings `size` bytes and then a failure, and the other one byte later. */
 async function failingRelay(t, size) {
   const listener = createHttpServer();
@@ -194,14 +209,16 @@ async function failingRelay(t, size) {
 }
 
 test("a guest reads all that came before a reset, however late or slowly", { timeout: 60_000 }, async (t) => {
-  // More than the receive buffer holds: some of it still waits outside when the failure is known.
-  const size = 300_000, runtime = await launcher(t);
-  const results = [undefined, 1 << 30, 160 * KIB].flatMap(memory => [["r", "at once", []], ["r", "late", [["r", 1, 1]]], ["l", "slowly", [["r", 1, 1]]], ["l", "slowly from the start", []]].map(async ([read, name, wait]) => {
-    const network = { allow: ["127.0.0.1:1"], relay: { url: await failingRelay(t, size) } };
+  // More than the receive buffer holds, or the limit: some of it still waits outside when the failure is known.
+  const runtime = await launcher(t), cases = [undefined, 1 << 30, 160 * KIB].flatMap(memory => ["direct", "relay"].map(way => [way, memory]));
+  const results = cases.flatMap(([way, memory]) => [["r", "at once", []], ["r", "late", [["r", 1, 1]]], ["l", "slowly", [["r", 1, 1]]], ["l", "slowly from the start", []]].map(async ([read, name, wait]) => {
+    const relayed = way === "relay", size = relayed || memory !== 160 * KIB ? 300_000 : 200_000;
+    const port = relayed ? 1 : await failingPeer(t, size);
+    const network = { allow: [`127.0.0.1:${port}`], ...(relayed && { relay: { url: await failingRelay(t, size) } }) };
     // The error of the read behind them comes only then.
     for (const [then, code] of [[["x", 0, 7], 7], [["e", 0], 104]]) {
-      const { status } = await run(runtime, steps(1, [["o", 0], ["o", 1], ["s", 0, 1], ...wait, [read, 0, size], then]), network, memory && { memory });
-      assert.deepEqual(status, { kind: "exited", code }, `${name}, ${memory}`);
+      const { status } = await run(runtime, steps(port, [["o", 0], ["o", 1], ["s", 0, 1], ...wait, [read, 0, size], then]), network, memory && { memory });
+      assert.deepEqual(status, { kind: "exited", code }, `${way}, ${name}, ${memory}`);
     }
   }));
   await Promise.all(results);

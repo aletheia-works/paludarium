@@ -88,8 +88,8 @@ pub struct Limits {
     /// `AF_NETLINK` it fails with `ENOMEM`). What the host has for a TCP
     /// connection waits there while it does not fit, but for 16 KiB of each
     /// connection; what came counts. On WebAssembly what waits outside the
-    /// guest's sockets for a connection through a relay does not yet. File
-    /// contents and pipe buffers are not counted.
+    /// guest's sockets does not yet. File contents and pipe buffers are not
+    /// counted.
     pub memory: Option<u64>,
 }
 

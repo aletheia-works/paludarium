@@ -65,9 +65,8 @@ pub fn release(id: u32) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&id);
-    // What it took to send has gone with its socket, and nothing more comes.
+    // Nothing more comes: a read that waits for that hears of the failure.
     if let Some(Entry::Stream(stream)) = entry {
-        stream.driver_holds(0);
         stream.receiver_ends(Ok(false));
     }
 }

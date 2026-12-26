@@ -627,10 +627,11 @@ after `mprotect` and `UFFDIO_WRITEPROTECT` must fault, and one after `clear_refs
 soft-dirty bit again.
 
 `differential-jit` is two jobs that run at the same time, as one took nearly 45
-minutes on the slower runners. `scripts/processes-part.py` shares the cases of
-`diff_processes` between them by their place in the test's own list, so each is
-in exactly one, and a job fails if not all of its cases ran. The first job runs
-the other suites too, and so fewer of those cases.
+minutes on the slower runners, and so is `differential`, which took up to 30.
+`scripts/processes-part.py` shares the cases of `diff_processes` between the two
+by their place in the test's own list, so each is in exactly one, and a job fails
+if not all of its cases ran. The first job runs the other suites too, and so
+fewer of those cases.
 
 ### How speed is measured
 

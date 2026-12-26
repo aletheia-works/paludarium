@@ -330,9 +330,15 @@ jobs:
       - run: bash scripts/deny.sh
 
   differential:
-    name: differential tests (x86-64 Linux)
+    name: differential tests (x86-64 Linux), part ${{ matrix.part }}
     needs: [changes, quick]
     if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.rust == 'true' }}
+    # Two jobs of about the same length: the first runs every other suite and some
+    # of diff_processes' cases, the second the rest of them.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     # The native results are this kernel's (docs/design/quality.md).
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -346,6 +352,9 @@ jobs:
         # Retried: static.rust-lang.org downloads sometimes fail on CI.
         uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The first part builds all that the second does.
+          save-if: ${{ matrix.part == 1 }}
       - uses: ./.github/actions/guest-toolchain
         with:
           packages: musl-tools
@@ -385,6 +394,7 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - name: Record native architectural profile
+        if: matrix.part == 1
         run: |
           mkdir -p target/encodings-guests
           uname -a > target/encodings-guests/uname.txt
@@ -392,14 +402,20 @@ jobs:
       # diff_events and diff_threads run the emulator's binary,
       # target/debug/paludarium, as a program, with --no-jit.
       - name: Build the emulator's binary
+        if: matrix.part == 1
         run: cargo build --locked -p paludarium
       # Builds the guests from source, runs each natively and under the
       # emulator, compares stdout/stderr/exit status and prints the run times.
-      - run: cargo test --locked -p paludarium-harness --test diff_core --test diff_instructions --test parallel_instructions --test diff_signals_time --test diff_terminal --test diff_encodings --test diff_processes --test diff_network --test diff_events --test diff_threads --test diff_files -- --nocapture
-      # They ran above, and may differ from this runner's older kernel (one
+      - name: Differential tests
+        if: matrix.part == 1
+        run: cargo test --locked -p paludarium-harness --test diff_core --test diff_instructions --test parallel_instructions --test diff_signals_time --test diff_terminal --test diff_encodings --test diff_network --test diff_events --test diff_threads --test diff_files -- --nocapture
+      - name: This part of diff_processes
+        if: ${{ !cancelled() }}
+        run: python3 -B scripts/processes-part.py ${{ matrix.part }} --test diff_processes
+      # They run in the two parts, and may differ from this runner's older kernel (one
       # that matches gave a warning); the nightly job compares them.
       - name: Name the cases only the latest kernel must match
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
           cases=$(sed -nE 's/^ *([a-z0-9_]+) => \(.*, latest\),$/- \1/p' crates/paludarium-harness/tests/diff_processes.rs)
           {
@@ -408,7 +424,7 @@ jobs:
             echo "${cases:-none}"
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Retain fresh encodings architectural observations
-        if: always()
+        if: ${{ always() && matrix.part == 1 }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: encodings-differential-observations

@@ -103,7 +103,7 @@ names them differently.
 | `three-os` | `ci.yml` (push to main) | `unit tests (ubuntu-latest)`, `unit tests (macos-latest)`, `unit tests (windows-latest)` |
 | `lint` | `ci.yml` | `lint` |
 | `dependencies` | `ci.yml` | `dependencies` |
-| `linux-differential` | `ci.yml` | `differential tests (x86-64 Linux)`, `fixed guest programs / differential` |
+| `linux-differential` | `ci.yml` | `differential tests (x86-64 Linux), part 1`, `differential tests (x86-64 Linux), part 2`, `fixed guest programs / differential` |
 | `rust-coverage` | `ci.yml` | `line coverage >= 80%` |
 | `terminal-coverage` | `ci.yml` | `line coverage >= 80%` (its step `Terminal target crates line coverage >= 80%` fails under 80%) |
 | `js-coverage` | `quality.yml` (dispatch on main) | `wasm-programs / differential (ubuntu-latest, node)` (its step `Fixed production JavaScript coverage` fails under 80%) |

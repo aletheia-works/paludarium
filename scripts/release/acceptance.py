@@ -47,7 +47,14 @@ QUALITY = {
     ),
     "lint": (CI, ("lint",)),
     "dependencies": (CI, ("dependencies",)),
-    "linux-differential": (CI, ("differential tests (x86-64 Linux)", PROGRAMS_JOB)),
+    "linux-differential": (
+        CI,
+        (
+            "differential tests (x86-64 Linux), part 1",
+            "differential tests (x86-64 Linux), part 2",
+            PROGRAMS_JOB,
+        ),
+    ),
     "rust-coverage": (CI, ("line coverage >= 80%",)),
     "js-coverage": (FULL_QUALITY, (NODE_JOB,)),
     "terminal-coverage": (CI, ("line coverage >= 80%",)),

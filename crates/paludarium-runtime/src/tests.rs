@@ -175,6 +175,31 @@ fn a_signal_reaches_a_guest_that_runs_without_end() {
     assert_eq!(result, Ok(Ok(ExitStatus::Signaled(15))));
 }
 
+/// Each run of a session is sent the signals that come for it: one sent before
+/// it waits for it, and what ended one run leaves nothing for the next.
+#[test]
+fn a_sessions_second_run_has_signals_of_its_own() {
+    let host = Arc::new(RecordingHost::new());
+    let s = Arc::new(session(&[0xeb, 0xfe], host).with_budget(u64::MAX));
+    s.signal(15).unwrap();
+    assert_eq!(s.run(), Ok(ExitStatus::Signaled(15)));
+    for number in [15, 15, 9, 10] {
+        let (done, finished) = std::sync::mpsc::channel();
+        {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || done.send(s.run()));
+        }
+        // Nothing left of the run before ends it.
+        assert!(finished.recv_timeout(Duration::from_millis(50)).is_err());
+        s.signal(number).unwrap();
+        let result = finished.recv_timeout(Duration::from_secs(20));
+        if result.is_err() {
+            s.kill();
+        }
+        assert_eq!(result, Ok(Ok(ExitStatus::Signaled(number))));
+    }
+}
+
 /// A kill reaches a thread that runs without end through the same stop.
 #[test]
 fn kill_reaches_a_guest_that_runs_without_end() {

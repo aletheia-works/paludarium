@@ -2174,17 +2174,24 @@ mod process {
         assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, DATA, 9, 0, 0, 0]), 0);
     }
     #[test]
-    fn a_sigcont_before_a_taken_sigstop_stops_ends_the_stop() {
+    fn a_sigcont_before_a_taken_stop_signal_stops_ends_the_stop() {
         let (mut k, mut t, m) = setup();
         let (c, ct, _cm) = fork(&mut k, &mut t, &m);
         let pid = u64::from(ct.tid);
-        // The child has taken a SIGSTOP in, and SIGCONT comes before it
-        // stops: no stop starts, and the parent hears of none.
-        let born = crate::signals::generation();
-        assert_eq!(syscall(&mut k, &mut t, &m, 62, [pid, 18, 0, 0, 0, 0]), 0);
-        k.processes().job_stop(ct.tid, &c.group, 19, born);
-        assert!(!c.group.is_stopped());
-        assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, DATA, 3, 0, 0, 0]), 0);
+        // The child has taken a stop signal in, and SIGCONT comes before it
+        // stops, from a process or from outside the emulator: no stop starts,
+        // and the parent hears of none.
+        for (signal, outside) in (19..=22).flat_map(|n| [(n, false), (n, true)]) {
+            let born = crate::signals::generation();
+            if outside {
+                c.group.send_outside(18).unwrap();
+            } else {
+                assert_eq!(syscall(&mut k, &mut t, &m, 62, [pid, 18, 0, 0, 0, 0]), 0);
+            }
+            assert!(!k.processes().job_stop(ct.tid, &c.group, signal, born));
+            assert!(!c.group.is_stopped(), "signal {signal}, outside {outside}");
+            assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, DATA, 3, 0, 0, 0]), 0);
+        }
         // A SIGSTOP sent after the SIGCONT stops it.
         let born = crate::signals::generation();
         k.processes().job_stop(ct.tid, &c.group, 19, born);
@@ -2193,6 +2200,26 @@ mod process {
             syscall(&mut k, &mut t, &m, 61, [pid, DATA, 3, 0, 0, 0]),
             pid
         );
+    }
+    /// A SIGCONT from outside the emulator, sent as a taken stop signal
+    /// stops: whichever comes first, the process runs on.
+    #[test]
+    fn a_sigcont_from_outside_as_a_stop_begins_leaves_no_stop() {
+        let (mut k, mut t, m) = setup();
+        let (c, ct, _cm) = fork(&mut k, &mut t, &m);
+        for round in 0..2000 {
+            let born = crate::signals::generation();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    c.group.send_outside(18).unwrap();
+                });
+                start.wait();
+                k.processes().job_stop(ct.tid, &c.group, 20, born);
+            });
+            assert!(!c.group.is_stopped(), "round {round}");
+        }
     }
     /// SIGCONT from a thread to itself, by `tkill`, `tgkill` and
     /// `pidfd_send_signal` with `PIDFD_SIGNAL_THREAD`: the call and its

@@ -710,11 +710,12 @@ impl crate::Processes {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(tid, (signal.unwrap_or(code), stop));
         }
+        let (pid, exited) = (tracee.pid, tracee.exited.is_some());
+        // Under the lock, so that another tracer's mark on it comes after.
+        drop(tracee);
         // Only now may the tracee look: it finds itself gone from here and
         // takes what was left for it, in one go.
         drop(tracees);
-        let (pid, exited) = (tracee.pid, tracee.exited.is_some());
-        drop(tracee);
         if exited && tid == pid {
             self.exit_untraced(pid);
         } else if tid == pid {
@@ -2927,6 +2928,35 @@ mod tests {
                 .trace(1, 1, &group, (9, 9, held(root)), false, 0)
         );
         assert!(!kernel.processes.traces.unsafe_exec(1, &user));
+    }
+
+    /// A thread that one tracer lets go of as another begins to trace it is
+    /// marked as traced after both.
+    #[test]
+    fn a_change_of_tracer_leaves_the_thread_marked() {
+        let kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+        let group = kernel.group.clone();
+        let inbox = Arc::new(crate::SignalInbox::default());
+        group.register(1, Arc::clone(&inbox));
+        let root = crate::credentials::Credentials::default();
+        let trace = |tracer| {
+            let credentials = TracerCredentials {
+                credentials: root.clone(),
+                _keyrings: crate::keys::Keyrings::default(),
+            };
+            let tracer = (tracer, tracer, credentials);
+            kernel.processes.trace(1, 1, &group, tracer, true, 0)
+        };
+        assert!(trace(8));
+        for round in 0..2000 {
+            std::thread::scope(|scope| {
+                scope.spawn(|| kernel.processes.untrace(1, None));
+                while !trace(9) {
+                    std::hint::spin_loop();
+                }
+            });
+            assert!(inbox.tif().traced() && group.traced(), "round {round}");
+        }
     }
 
     #[test]

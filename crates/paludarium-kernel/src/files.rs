@@ -3916,7 +3916,7 @@ fn truncate_generated(
 /// `len` past `RLIMIT_FSIZE`, which raises `SIGXFSZ` (`EFBIG`).
 fn size_within_limit(c: &mut Context<'_>, size: u64, len: u64) -> Result<(), Errno> {
     if len > c.group.fsize() && size < len {
-        crate::signals::file_too_large(c.process, c.inbox);
+        crate::signals::file_too_large(c);
         return Err(Errno(27));
     }
     Ok(())
@@ -6895,7 +6895,7 @@ fn unappended(file: &Arc<dyn FileHandle>, flags: u32) -> bool {
 fn size_room(c: &mut Context<'_>, start: u64) -> Result<u64, Errno> {
     let room = limit_room(c, start);
     if room.is_err() {
-        crate::signals::file_too_large(c.process, c.inbox);
+        crate::signals::file_too_large(c);
     }
     room
 }
@@ -7051,7 +7051,7 @@ pub(crate) fn fallocate_open(
             // memfd, a tmpfs file, is checked even with KEEP_SIZE, as
             // shmem_fallocate checks it, and then its F_SEAL_GROW.
             if grows && (mode & KEEP_SIZE == 0 || memfd.is_some()) && end > c.group.fsize() {
-                crate::signals::file_too_large(c.process, c.inbox);
+                crate::signals::file_too_large(c);
                 return Err(Errno(27));
             }
             if let Some(memfd) = memfd {
@@ -12294,7 +12294,7 @@ pub(crate) fn write_total(
                         a.is::<crate::sockets::PipeEnd>() || a.is::<StandardFile>()
                     });
                     if e == Errno(32) && pipe && !nosignal {
-                        crate::signals::broken_pipe(c.process, c.inbox);
+                        crate::signals::broken_pipe(c);
                     }
                     return Ok(done as u64);
                 }
@@ -12306,7 +12306,7 @@ pub(crate) fn write_total(
                     .is_none_or(crate::sockets::SocketPairEnd::raises_sigpipe)
                     && crate::inet::of(file).is_none_or(crate::inet::InetSocket::is_stream);
                 if e == Errno(32) && !nosignal && sigpipe {
-                    crate::signals::broken_pipe(c.process, c.inbox);
+                    crate::signals::broken_pipe(c);
                 }
                 return Err(e);
             }

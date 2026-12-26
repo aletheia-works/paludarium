@@ -75,6 +75,8 @@ pub(crate) struct PendingSignal {
     pub synchronous: bool,
     /// The POSIX timer that queued this signal (SI_TIMER).
     pub timer: Option<TimerSignal>,
+    /// `ITIMER_REAL` sent it.
+    pub interval: bool,
     /// The child a SIGCHLD reports on; `code` is its `CLD_*` code.
     pub child: Option<ChildSignal>,
     /// The process that sent it (`si_pid`), when that is not the receiver.
@@ -115,6 +117,7 @@ pub(crate) fn segment_fault(trap: u8, error: u16) -> PendingSignal {
         error: u64::from(error),
         synchronous: true,
         timer: None,
+        interval: false,
         child: None,
         sender: None,
         sender_uid: None,
@@ -486,6 +489,12 @@ pub(crate) fn siginfo(process: &ThreadState, signal: &PendingSignal) -> [u8; 128
     info
 }
 impl PendingSignal {
+    /// Whether a POSIX timer sent it, or `ITIMER_REAL`. What it tells of
+    /// itself does not say: `rt_sigqueueinfo` gives any `si_code` to one that
+    /// a process sends itself.
+    pub(crate) fn is_a_timer_s(&self) -> bool {
+        self.timer.is_some() || self.interval
+    }
     pub fn user(number: i32, code: i32) -> Self {
         Self {
             counted: false,
@@ -498,6 +507,7 @@ impl PendingSignal {
             error: 0,
             synchronous: false,
             timer: None,
+            interval: false,
             child: None,
             sender: None,
             sender_uid: None,
@@ -591,16 +601,14 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     }
     process.pending.push(signal);
 }
-/// Sends `process`'s own thread, whose inbox is `inbox`, SIGPIPE, as
-/// `send_sig` to `current` does: none beside one sent it during the call,
-/// which waits there.
-pub(crate) fn broken_pipe(process: &mut ThreadState, inbox: &crate::SignalInbox) {
-    inbox.send_own(process, PendingSignal::thread(13, 0));
+/// Sends the calling thread SIGPIPE, as `send_sig` to `current` does.
+pub(crate) fn broken_pipe(c: &mut crate::syscalls::Context<'_>) {
+    c.group.send_own((c.tid, c.inbox), c.process, 13);
 }
-/// Sends `process`'s own thread, whose inbox is `inbox`, SIGXFSZ, for a
-/// file it would take past `RLIMIT_FSIZE`, as [`broken_pipe`] sends SIGPIPE.
-pub(crate) fn file_too_large(process: &mut ThreadState, inbox: &crate::SignalInbox) {
-    inbox.send_own(process, PendingSignal::thread(25, 0));
+/// Sends the calling thread SIGXFSZ, for a file it would take past
+/// `RLIMIT_FSIZE`, as [`broken_pipe`] sends SIGPIPE.
+pub(crate) fn file_too_large(c: &mut crate::syscalls::Context<'_>) {
+    c.group.send_own((c.tid, c.inbox), c.process, 25);
 }
 /// The standard signals pending for `process`'s thread alone, each with
 /// the generation it was sent in, as
@@ -1088,21 +1096,23 @@ pub(crate) fn lowest_in(pending: &[PendingSignal], set: u64) -> Option<usize> {
 pub(crate) fn kills_at_send(number: i32) -> bool {
     (1..=64).contains(&number) && !matches!(number, 17..=23 | 28 | 3..=8 | 11 | 24 | 25 | 31)
 }
-/// Whether a pending signal `number` makes `fatal_signal_pending`, as
-/// Linux's `complete_signal` turns one that [`kills_at_send`] into SIGKILL.
+/// Whether a waiting signal `number` ends the process, as a thread that
+/// blocks `mask` finds it: SIGKILL, or one that [`kills_at_send`].
 pub(crate) fn fatal(number: i32, mask: u64, action: SignalAction) -> bool {
     number == 9
         || kills_at_send(number) && mask & (1u64 << (number - 1)) == 0 && action.handler == 0
 }
-/// Whether a fatal signal is pending for `process` ([`fatal`]).
-pub(crate) fn fatal_pending(process: &ThreadState) -> bool {
+/// Whether a signal of a timer that `process` took in ends it
+/// ([`crate::ThreadGroup::timer_ends`]).
+pub(crate) fn timer_ends(process: &ThreadState) -> bool {
     process.pending.iter().any(|signal| {
         let action = process.signal_actions.get(&signal.number);
-        fatal(
-            signal.number,
-            process.signal_mask,
-            action.copied().unwrap_or_default(),
-        )
+        signal.is_a_timer_s()
+            && fatal(
+                signal.number,
+                process.signal_mask,
+                action.copied().unwrap_or_default(),
+            )
     })
 }
 /// The earliest deadline of the interval timer, the POSIX timers and what is
@@ -1139,7 +1149,11 @@ pub(crate) fn expire_timer(process: &mut ThreadState, now: u64, queues: impl FnO
                 .and_then(|delta| deadline.checked_add(delta))
         };
         if queues() {
-            queue(process, PendingSignal::user(14, 128));
+            let signal = PendingSignal {
+                interval: true,
+                ..PendingSignal::user(14, SI_KERNEL)
+            };
+            queue(process, signal);
         }
     }
 }

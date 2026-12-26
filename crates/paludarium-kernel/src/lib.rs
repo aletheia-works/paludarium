@@ -1695,6 +1695,7 @@ impl Kernel {
     /// Connects the runtime's single-process signal queue and wait wake token.
     pub fn with_signal_inbox(mut self, inbox: Arc<SignalInbox>) -> Self {
         self.group.set_process_inbox(Arc::clone(&inbox));
+        inbox.serve(&self.group);
         self.cancellation = inbox.wake_token();
         self.inbox = inbox;
         self
@@ -1875,8 +1876,6 @@ impl Kernel {
     /// ignored as an `execve` keeps them (`flush_signal_handlers`).
     #[must_use]
     pub fn spawn_initial(&self, image: &LoadedImage) -> Thread {
-        self.group
-            .register(self.process.pid, Arc::clone(&self.inbox));
         self.group.set_program(image);
         let task = self.processes.first_task();
         self.group.count_leader(task.clone());
@@ -1892,6 +1891,9 @@ impl Kernel {
                 (n, action)
             })
             .collect();
+        // From here a signal from outside is decided, by those actions.
+        self.group
+            .register(self.process.pid, Arc::clone(&self.inbox));
         Thread {
             tid: self.process.pid,
             cpu: CpuState::new(image.entry_point, image.initial_stack_pointer),
@@ -2182,6 +2184,7 @@ impl Kernel {
                         | (u64::from(access.fetch) * 16),
                     synchronous: true,
                     timer: None,
+                    interval: false,
                     child: None,
                     sender: None,
                     sender_uid: None,
@@ -2581,6 +2584,14 @@ impl Kernel {
         }
         if let Ok(now) = self.host.clock(paludarium_host::ClockId::Monotonic) {
             self.group.expire_timer_running(&mut thread.state, now);
+            // Which may have ended the process, by SIGKILL at the hard limit of
+            // its CPU time.
+            if self.group.killed()
+                && let Some(status) = self.group.status()
+            {
+                self.fixup_robust_unlock(thread, mem);
+                return Next::Exit(status);
+            }
             // One due already waits for the next checkpoint.
             self.pace.timer = signals::next_timer(&thread.state).filter(|&at| at > now);
             self.pace.timer_left = self
@@ -2691,8 +2702,8 @@ impl Kernel {
             }
             if signal.number == 19 || action.handler == 0 && matches!(signal.number, 20..=22) {
                 // A group stop is reported once, by the thread that starts
-                // it. A SIGSTOP that a SIGCONT took away as it was taken here
-                // is dropped.
+                // it. A stop signal that a SIGCONT took away as it was
+                // taken here is dropped.
                 if !self.processes.job_stop(
                     self.process.pid,
                     &self.group,
@@ -3081,6 +3092,7 @@ impl Kernel {
                         | (u64::from(fetch) * 16),
                     synchronous: true,
                     timer: None,
+                    interval: false,
                     child: None,
                     sender: None,
                     sender_uid: None,
@@ -3101,6 +3113,7 @@ impl Kernel {
                     error: 0,
                     synchronous: true,
                     timer: None,
+                    interval: false,
                     child: None,
                     sender: None,
                     sender_uid: None,
@@ -3121,6 +3134,7 @@ impl Kernel {
                     error: 0,
                     synchronous: true,
                     timer: None,
+                    interval: false,
                     child: None,
                     sender: None,
                     sender_uid: None,
@@ -3156,6 +3170,7 @@ impl Kernel {
                         | (u64::from(fetch) * 16),
                     synchronous: true,
                     timer: None,
+                    interval: false,
                     child: None,
                     sender: None,
                     sender_uid: None,
@@ -3181,6 +3196,7 @@ impl Kernel {
                     error: 0,
                     synchronous: true,
                     timer: None,
+                    interval: false,
                     child: None,
                     sender: None,
                     sender_uid: None,
@@ -3206,6 +3222,7 @@ impl Kernel {
                     error: 0,
                     synchronous: true,
                     timer: None,
+                    interval: false,
                     child: None,
                     sender: None,
                     sender_uid: None,
@@ -3231,6 +3248,7 @@ impl Kernel {
                     error: 0,
                     synchronous: true,
                     timer: None,
+                    interval: false,
                     child: None,
                     sender: None,
                     sender_uid: None,
@@ -3253,6 +3271,7 @@ impl Kernel {
                     error: 0,
                     synchronous: true,
                     timer: None,
+                    interval: false,
                     child: None,
                     sender: None,
                     sender_uid: None,
@@ -3277,6 +3296,7 @@ impl Kernel {
                     error: 0,
                     synchronous: true,
                     timer: None,
+                    interval: false,
                     child: None,
                     sender: None,
                     sender_uid: None,

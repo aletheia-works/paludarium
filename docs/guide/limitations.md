@@ -2223,9 +2223,6 @@ still follow 7.0 and are moving to master
   - A `SIGKILL` sent while a process writes its core dump does not cut the
     dump short, and the process ends by the signal that dumped it, with 0x80.
     Linux 7.4 ends it by `SIGKILL`, without 0x80.
-  - A signal that waits for a parent in `vfork` ends the process at once if
-    its handler is taken away meanwhile. In Linux 7.4 whether a signal is
-    fatal is decided as it is sent, so the parent waits on.
   - `ptrace` requests the features do not list give `EIO`. `PTRACE_ARCH_PRCTL` has only the `fs` and `gs` bases,
     as the emulator's `arch_prctl`, and gives `EINVAL` for the rest.
     `NT_X86_XSTATE` gives `ENODEV`, as on a CPU
@@ -2628,7 +2625,10 @@ still follow 7.0 and are moving to master
   differ still: a signal sent to a process after it has exited shows in
   `ShdPnd`, where Linux drops it as it is sent; and one that is ignored, and
   queued as the thread it was sent through blocks it, shows until the thread
-  that drops it runs, some milliseconds later.
+  that drops it runs: some milliseconds later, or, if that thread waits,
+  not before its wait ends. A periodic timer's such signal is sent as the
+  process ignores it no more, where Linux sends the next at the timer's next
+  expiry.
 - **Extended attributes, where Linux 7.0 differs**: as in Linux master,
   sockets keep `user.*` attributes (dc0876b9846d, edc664da652c), where the
   CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty
@@ -2804,6 +2804,23 @@ still follow 7.0 and are moving to master
   `posixtimer_get_target` sends to the thread of the process its interrupt
   finds running, which depends on the CPU the timer was armed on and the one
   each thread runs on.
+- **When a timer's signal is decided, in part**: Linux 7.4 decides as a
+  signal is sent, once, whether it ends its process, by the actions and
+  masks of that moment and after what the signals before it did. Every
+  sender does so here but a timer, one of `timer_create` or `ITIMER_REAL`:
+  its signal ends the process as a thread takes it, or as a wait that only a
+  fatal signal ends looks at it. So one that waits for a parent in `vfork`
+  ends the process at once if its handler is taken away meanwhile, where the
+  parent waits on in Linux. Of two that run out at once, the second ends a
+  process asleep in `vfork` though the first waits there, where Linux
+  chooses a thread that sleeps with a signal pending for no other, so that
+  both wait. A thread that reads a signal file can take one that another
+  thread leaves open, and one in `rt_sigtimedwait` one that it leaves open
+  itself; and one that the init of a PID namespace blocks, and another of
+  its threads leaves open, does not end it. In Linux each ends the process.
+  And the waiting signal of a periodic timer that was then set anew or disarmed
+  is gone if it is unblocked while ignored, where in Linux it ends the
+  process as its action is the default again.
 - **epoll's ready list, in part**: an epoll lists the files it watches in
   the order they woke, as Linux's ready list does, only for eventfds,
   pipes, `AF_UNIX` sockets, pseudo-terminals, signal files, timerfds, TCP

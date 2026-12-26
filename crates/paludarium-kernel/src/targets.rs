@@ -25,7 +25,7 @@ pub(crate) struct Tif {
     waited: AtomicU64,
     /// It is to look at the process's signals: one was sent it was chosen
     /// for, or it may take one it could not before (`recalc_sigpending`).
-    look: AtomicBool,
+    look: AtomicU64,
     /// A signal it may take is in its own hands, and not delivered yet.
     held: AtomicBool,
     /// It is in a group stop, or in a ptrace stop its tracer has not ended.
@@ -68,7 +68,7 @@ impl Tif {
     pub(crate) fn new(asleep: Arc<Flag>, wake: Arc<AtomicBool>) -> Self {
         Self {
             // A new thread looks, as `calculate_sigpending` has it.
-            look: AtomicBool::new(true),
+            look: AtomicU64::new(1),
             own: AtomicU64::new(u64::MAX),
             asleep,
             wake,
@@ -143,14 +143,23 @@ impl Tif {
         self.waited.store(set, Ordering::SeqCst);
     }
     pub(crate) fn set_look(&self) {
-        self.look.store(true, Ordering::SeqCst);
+        self.look.fetch_add(1, Ordering::SeqCst);
     }
     pub(crate) fn looks(&self) -> bool {
-        self.look.load(Ordering::SeqCst)
+        self.look.load(Ordering::SeqCst) != 0
+    }
+    /// Whether it is to look already, which it then is anew: a signal comes,
+    /// and one that settles whether to look ([`Targets::settle_look`]) may
+    /// have asked what is pending before that.
+    fn looks_anew(&self) -> bool {
+        let anew = |asked| (asked != 0).then_some(asked + 1);
+        self.look
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, anew)
+            .is_ok()
     }
     /// Whether it was to look, which it does now.
     pub(crate) fn take_look(&self) -> bool {
-        self.look.load(Ordering::SeqCst) && self.look.swap(false, Ordering::SeqCst)
+        self.looks() && self.look.swap(0, Ordering::SeqCst) != 0
     }
     pub(crate) fn set_held(&self, held: bool) {
         if self.held.load(Ordering::SeqCst) != held {
@@ -174,13 +183,14 @@ impl Tif {
     pub(crate) fn traced(&self) -> bool {
         self.traced.load(Ordering::SeqCst)
     }
-    /// It sleeps until what is returned goes (`TASK_KILLABLE`).
-    pub(crate) fn sleep_killable(self: &Arc<Self>) -> Killable {
+    /// It sleeps until what is returned goes (`TASK_KILLABLE`). Only
+    /// [`Targets::sleep_killable`] has it do so.
+    fn sleep_killable(self: &Arc<Self>) -> Killable {
         self.killable.store(true, Ordering::SeqCst);
         Killable(Arc::clone(self))
     }
     /// It is in a wait that Linux's task sleeps `TASK_KILLABLE` in, until
-    /// what is returned goes: one of [`Self::sleep_killable`] that `/proc`
+    /// what is returned goes: one of [`Targets::sleep_killable`] that `/proc`
     /// shows as `D (disk sleep)`, where a killable wait that stands for
     /// Linux's `TASK_INTERRUPTIBLE` (a fault that a signal retries) is `S`.
     pub(crate) fn sleep_uninterruptible(self: &Arc<Self>) -> Uninterruptible {
@@ -219,6 +229,7 @@ impl Tif {
     }
     /// `complete_signal` of signal `number`, directed at this thread.
     pub(crate) fn complete(&self, number: i32) {
+        self.looks_anew();
         if number == 9 || self.wants(signals::bit(number)) {
             self.set_look();
             self.kick();
@@ -279,7 +290,7 @@ impl Drop for Uninterruptible {
     }
 }
 
-/// A wait of [`Tif::sleep_killable`].
+/// A wait of [`Targets::sleep_killable`].
 pub(crate) struct Killable(Arc<Tif>);
 impl Drop for Killable {
     fn drop(&mut self) {
@@ -294,6 +305,9 @@ pub(crate) enum Sent {
     Leader,
     /// This thread.
     Thread(u32),
+    /// This thread, by itself in its call (`current`): it runs, though its
+    /// process may be stopping.
+    Itself(u32),
     /// This thread, or if it has gone, the first that has not
     /// (`find_alive_thread`).
     Alive(u32),
@@ -308,9 +322,16 @@ struct List {
     /// `curr_target`.
     current: u32,
     threads: Vec<(u32, Arc<Tif>)>,
+    /// Those of its threads that exit and can still be sent a signal by
+    /// their ID, until [`Targets::reaped`]: such a one takes none, but its
+    /// mask and its tracer decide. The leader stays to the end.
+    exited: Vec<(u32, Arc<Tif>)>,
     /// The process is the init of a nested PID namespace (Linux's
     /// SIGNAL_UNKILLABLE).
     unkillable: bool,
+    /// How many signals of the process's were told of
+    /// ([`Targets::settle_look`]).
+    sends: u64,
 }
 impl List {
     fn position(&self, tid: u32) -> Option<usize> {
@@ -320,11 +341,28 @@ impl List {
     fn sent(&self, sent: Sent) -> Option<usize> {
         match sent {
             Sent::Leader => self.position(self.leader),
-            Sent::Thread(tid) => self.position(tid),
+            Sent::Thread(tid) | Sent::Itself(tid) => self.position(tid),
             Sent::Alive(tid) => self
                 .position(tid)
                 .or_else(|| (!self.threads.is_empty()).then_some(0)),
         }
+    }
+    /// The task `sent` is, which decides whether the signal is ignored
+    /// (`sig_ignored`) and whether a tracer has its word first: also one that
+    /// exits, though it is not chosen then to take the signal.
+    fn receiver(&self, sent: Sent) -> Option<&Arc<Tif>> {
+        let exited = || {
+            let tid = match sent {
+                Sent::Leader => self.leader,
+                Sent::Thread(tid) | Sent::Itself(tid) => tid,
+                Sent::Alive(_) => return None,
+            };
+            let mut exited = self.exited.iter();
+            exited.find(|&&(id, _)| id == tid).map(|(_, tif)| tif)
+        };
+        self.sent(sent)
+            .map(|at| &self.threads[at].1)
+            .or_else(exited)
     }
     /// The thread `complete_signal` chooses for a signal of the process's, by
     /// its bit, sent through the one at `sent`: that one if it wants it, or
@@ -363,6 +401,10 @@ impl Targets {
             tif.unkillable.store(true, Ordering::SeqCst);
         }
     }
+    /// Whether the process has had a thread.
+    pub(crate) fn begun(&self) -> bool {
+        self.list().leader != 0
+    }
     /// Adds thread `tid`, the leader if it is the first.
     pub(crate) fn add(&self, tid: u32, tif: &Arc<Tif>) {
         let mut list = self.list();
@@ -382,10 +424,19 @@ impl Targets {
         let Some(at) = list.position(tid) else {
             return;
         };
-        list.threads.remove(at);
+        let exited = list.threads.remove(at);
+        list.exited.push(exited);
         if list.current == tid {
             let next = list.threads.get(at).or_else(|| list.threads.first());
             list.current = next.map_or(list.leader, |&(id, _)| id);
+        }
+    }
+    /// No thread `tid` is there to send a signal to any more, unless it is
+    /// the leader, which its parent waits for.
+    pub(crate) fn reaped(&self, tid: u32) {
+        let mut list = self.list();
+        if tid != list.leader {
+            list.exited.retain(|&(id, _)| id != tid);
         }
     }
     /// The group is one thread, the leader `tid`, from now (`de_thread`).
@@ -393,6 +444,7 @@ impl Targets {
         let mut list = self.list();
         (list.leader, list.current) = (tid, tid);
         list.threads = vec![(tid, Arc::clone(tif))];
+        list.exited.clear();
     }
     /// No thread is in a group stop any more: SIGCONT came.
     pub(crate) fn resume(&self) {
@@ -424,16 +476,15 @@ impl Targets {
             .find(|(_, other)| Arc::ptr_eq(other, tif))
             .map(|&(tid, _)| tid)
     }
-    pub(crate) fn find(&self, tid: u32) -> Option<Arc<Tif>> {
-        let list = self.list();
-        list.position(tid).map(|at| Arc::clone(&list.threads[at].1))
+    /// The flags of the task `sent` is, one that exits as well.
+    pub(crate) fn receiver(&self, sent: Sent) -> Option<Arc<Tif>> {
+        self.list().receiver(sent).cloned()
     }
     /// Whether `sent` blocks signal `number`, waited for or not, and whether
     /// it is traced, as `sig_ignored` asks.
     pub(crate) fn keeps(&self, sent: Sent, number: i32) -> bool {
         let list = self.list();
-        list.sent(sent).is_some_and(|at| {
-            let tif = &list.threads[at].1;
+        list.receiver(sent).is_some_and(|tif| {
             tif.blocked() & signals::bit(number) != 0
                 || number != 9 && tif.traced.load(Ordering::SeqCst)
         })
@@ -446,10 +497,14 @@ impl Targets {
     }
     /// Whether the thread that `complete_signal` chooses for signal `number`
     /// leaves it open, not one that only waits for it (`real_blocked`): sent
-    /// to `sent` for the process, or for that thread `alone`.
+    /// to `sent` for the process, or for that thread `alone`. The tracer of
+    /// `sent` itself has its word first, not one of the thread chosen.
     pub(crate) fn open(&self, number: i32, sent: Sent, alone: bool) -> bool {
         let bit = signals::bit(number);
         let list = self.list();
+        if list.receiver(sent).is_some_and(|tif| tif.traced()) {
+            return false;
+        }
         let sent = list.sent(sent);
         let at = if alone {
             sent.filter(|&at| list.threads[at].1.wants(bit))
@@ -458,9 +513,43 @@ impl Targets {
         };
         at.is_some_and(|at| list.threads[at].1.blocked() & bit == 0)
     }
+    /// The thread of `tif` sleeps until only a fatal signal ends its wait
+    /// (`TASK_KILLABLE`), or what it waits for, until what is returned goes.
+    /// Every such wait begins here, but `PTRACE_ATTACH`'s for a tracee that
+    /// is stopping, which looks at the signals themselves. As a sleeping thread that is to look is
+    /// chosen for no signal, it settles that first, as Linux's
+    /// `recalc_sigpending` has it settled as the call began: until it sleeps
+    /// it is chosen whether it is to look or not.
+    pub(crate) fn sleep_killable(&self, tif: &Arc<Tif>, none: impl FnMut() -> bool) -> Killable {
+        self.settle_look(tif, none);
+        tif.sleep_killable()
+    }
+    /// The thread of `tif` is to look no more if `none` says that nothing is
+    /// pending for it. A signal is queued before it is told of here or to
+    /// `tif`, so one that `none` missed is told of after the question began:
+    /// then it is asked again, and one told of after the end finds the
+    /// thread as one that is not to look.
+    fn settle_look(&self, tif: &Tif, mut none: impl FnMut() -> bool) {
+        loop {
+            let sends = self.list().sends;
+            let asked = tif.look.load(Ordering::SeqCst);
+            if asked == 0 || !none() {
+                return;
+            }
+            let list = self.list();
+            let settled = || {
+                tif.look
+                    .compare_exchange(asked, 0, Ordering::SeqCst, Ordering::SeqCst)
+            };
+            if list.sends == sends && settled().is_ok() {
+                return;
+            }
+        }
+    }
     /// `complete_signal` of signal `number`, queued for the process.
     pub(crate) fn complete(&self, number: i32, sent: Sent) {
         let mut list = self.list();
+        list.sends += 1;
         if number == 9 {
             // Every thread gets SIGKILL of its own.
             list.threads.iter().for_each(|(_, tif)| tif.wake_up());
@@ -478,7 +567,8 @@ impl Targets {
     /// `retarget_shared_pending`: the signals `set`, pending for the process,
     /// are for the other threads than `tif`'s from now.
     pub(crate) fn retarget(&self, tif: &Tif, mut set: u64) {
-        let list = self.list();
+        let mut list = self.list();
+        list.sends += 1;
         let count = list.threads.len();
         let after = list
             .threads
@@ -595,6 +685,56 @@ mod tests {
         targets.add(7, &chosen);
         targets.complete(15, Sent::Leader);
         assert!(chosen.run_stop().load(Ordering::SeqCst));
+    }
+
+    /// A thread that settles whether to look, while a signal is queued and
+    /// then told of, in every order of its steps (it begins, asks what is
+    /// pending, ends) and the sender's two: once both are through, it is to
+    /// look if the signal is one it leaves open, and else is not.
+    #[test]
+    fn a_thread_that_settles_misses_no_signal_in_any_order() {
+        use std::cell::Cell;
+        // When the signal is queued and told of: before the thread begins,
+        // after that, after it asked, or after it ended.
+        let orders = (0..4).flat_map(|queued| (queued..4).map(move |told| (queued, told)));
+        for (queued, told) in orders {
+            for (whole, blocked, sleeps) in (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0)) {
+                let targets = Targets::default();
+                let tif = Arc::new(Tif::default());
+                targets.add(7, &tif);
+                tif.set_blocked(if blocked { signals::bit(10) } else { 0 });
+                tif.set_look();
+                let _sleep = sleeps.then(|| tif.sleep_killable());
+                let pending = Cell::new(false);
+                let at = |step| {
+                    if queued == step {
+                        pending.set(true);
+                    }
+                    if told == step && whole {
+                        targets.complete(10, Sent::Leader);
+                    } else if told == step {
+                        tif.complete(10);
+                    }
+                };
+                let asked = Cell::new(false);
+                at(0);
+                targets.settle_look(&tif, || {
+                    assert!(tif.looks(), "it looks all along");
+                    let first = !asked.replace(true);
+                    if first {
+                        at(1);
+                    }
+                    let none = !pending.get() || blocked;
+                    if first {
+                        at(2);
+                    }
+                    none
+                });
+                at(3);
+                let case = (queued, told, whole, blocked, sleeps);
+                assert_eq!(tif.looks(), !blocked, "{case:?}");
+            }
+        }
     }
 
     #[test]

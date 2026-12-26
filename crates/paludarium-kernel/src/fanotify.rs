@@ -1014,7 +1014,7 @@ fn answer_one(c: &mut Context<'_>, group: &Weak<Group>, event: Event) -> Result<
     };
     let _apart = crate::waits::Apart::new();
     // `fanotify_get_response` waits `TASK_KILLABLE`.
-    let _sleeps = c.inbox.tif().sleep_killable();
+    let _sleeps = c.group.sleep_killable(c.inbox, c.tid);
     let _shown = c.inbox.tif().sleep_uninterruptible();
     loop {
         let ticket = c.files.readiness.token.value();
@@ -1055,12 +1055,14 @@ fn answer_one(c: &mut Context<'_>, group: &Weak<Group>, event: Event) -> Result<
     }
 }
 
-/// Whether the task is to die (`fatal_signal_pending`): its group exits, or
-/// a fatal signal is pending ([`crate::signals::fatal`]).
+/// Whether the task is to die (`fatal_signal_pending`): its process has
+/// ended, as a fatal signal ends it as it is sent
+/// ([`crate::ThreadGroup::end_at_send`]), or a timer's that waits is to end
+/// it ([`crate::ThreadGroup::timer_ends`]).
 pub(crate) fn fatal(c: &Context<'_>) -> bool {
-    crate::signals::fatal_pending(c.process)
-        || c.group.killed()
-        || c.group.fatal_pending(c.inbox, c.process.signal_mask)
+    c.group.status().is_some()
+        || crate::signals::timer_ends(c.process)
+        || c.group.timer_ends(c.inbox, c.process.signal_mask)
 }
 
 impl Registry {

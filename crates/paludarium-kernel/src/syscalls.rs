@@ -2223,7 +2223,7 @@ fn send_signal(c: &mut Context<'_>, target: u64, signal: signals::PendingSignal)
     // The init of a nested PID namespace drops what it has no handler for.
     if number == 0
         || c.group
-            .drops_as_init(number, false, c.tid, c.process.signal_mask)
+            .drops_as_init(number, false, crate::targets::Sent::Thread(c.tid))
     {
         return ok(0);
     }
@@ -2332,7 +2332,7 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 // after a part, as a pipe's write does
                 // ([`crate::files::dispatch`]); the guest sees it as one.
                 if e == Errno::EPIPE {
-                    signals::broken_pipe(c.process, c.inbox);
+                    signals::broken_pipe(c);
                 }
                 return if done == 0 {
                     err(crate::files::write_error(&file, a[2], e))
@@ -2663,6 +2663,8 @@ fn with_wait_mask(
         } else {
             c.process.signal_mask = old_mask;
             crate::userfaultfd::mask_changed(c.process.signal_mask);
+            // Before what is left of the time is written, which can wait.
+            c.group.settle_mask(c.process);
         }
     }
     result

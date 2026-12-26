@@ -65,10 +65,13 @@ static void terminal(int *q){int num=0,zero=0,i=9;char path[16]="/dev/pts/";
  if(num>=10)path[i++]='0'+num/10%10;
  path[i++]='0'+num%10;path[i]=0;q[1]=sc(257,-100,(U)path,2|0x100|NB,0,0,0);}
 static int held(I fd){int n=0;S(16,fd,0x541b,&n);return n;}
-/* Writes to one side of a terminal and waits until the other has it all: a
-   thread of the kernel's own hands it over, however late, and wakes who waits
-   before `FIONREAD` can count it. */
-static void comes(I to,int n){for(int i=0;i<5000&&held(to)<n;i++)nap(1000);}
+/* Waits until a side of a terminal holds `n` bytes in all: a thread of the
+   kernel's own hands them over, however late, and wakes who waits before
+   `FIONREAD` can count them. Once some did not come in 5 seconds, it waits
+   for others only shortly, so that the case ends in time to be compared. */
+static void comes(I to,int n){static int lost;
+ for(int i=0;held(to)<n;i++){if(i==(lost?20:5000)){lost=1;return;}nap(1000);}}
+/* Writes to one side of a terminal and waits until the other has it all. */
 static void types(I from,I to,const char *b,I n){int had=held(to);S(1,from,b,n);comes(to,had+n);}
 static void toggle(I fd,int word,unsigned bit){unsigned t[16]={0};S(16,fd,0x5401,t);t[word]^=bit;S(16,fd,0x5402,t);nap(2000);}
 static void expire(I fd){U t[4]={0,0,0,1};sc(286,fd,0,(U)t,0,0,0);nap(1000);}
@@ -185,7 +188,7 @@ static void calls(int from,int to){for(int c=from;c<to;c++)for(int n=0;n<8;n++){
   else if(c==13)S(0,f,b,4);
   else S(16,f,0x5412,b);                /* TIOCSTI */
   if(c==12){comes(q[0],had[0]+3);if(f==q[0])comes(q[1],had[1]+2);}
-  if((c==10||c==11)&&f==q[1])comes(q[0],had[0]+1); /* a stop or start character */
+  if((c==10||c==11||c==14)&&f==q[1])comes(q[0],had[0]+1); /* a stop or start character, or the echo */
   if(c==10&&n&2&&f==q[0])for(int i=0;i<5000;i++){ /* the slave's, told in a packet; looked for, as it ends no wait for `POLLPRI` alone */
    struct Poll stopped={q[0],2,0};if(S(7,&stopped,1,0))break;nap(1000);}
   nap(2000);

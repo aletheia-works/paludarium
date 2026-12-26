@@ -284,10 +284,16 @@ static void inits(int sender, int blocks, int other) {
     tells(status);
 }
 
-/* A timer's SIGSTOP or SIGKILL to its own process. */
+/* A timer's SIGSTOP or SIGKILL to its own process, which tells if it goes on
+   once the timer has run out. */
 static int sends_itself(void *x) {
     struct itimerspec soon = {.it_value = after(5000000)};
-    timer_settime(made(*(int *)x), 0, &soon, NULL);
+    timer_t timer = made(*(int *)x);
+    if (timer_settime(timer, 0, &soon, NULL)) _exit(5);
+    do usleep(1000);
+    while (!timer_gettime(timer, &soon) && (soon.it_value.tv_sec || soon.it_value.tv_nsec));
+    usleep(1000);
+    set(&at->left, 1);
     for (;;) usleep(200000);
 }
 static void forced(int nested, int number) {
@@ -296,8 +302,9 @@ static void forced(int nested, int number) {
     int status;
     int flags = (nested ? CLONE_NEWPID : 0) | SIGCHLD;
     int pid = child(clone(sends_itself, stack + sizeof stack, flags, &number));
-    usleep(60000);
-    char is = state(pid, &pending);
+    char is;
+    do usleep(200);
+    while ((is = state(pid, &pending)) != 'T' && !over(pid) && !get(&at->left));
     printf("a timer's signal %d to %s: %s", number, nested ? "an init" : "a process",
            over(pid) ? "ended" : is == 'T' ? "stopped" : "goes on");
     kill(pid, SIGKILL);
@@ -309,14 +316,14 @@ static void forced(int nested, int number) {
    userfaultfd, with the mask of the call over. */
 struct uffd_api { unsigned long long api, features, ioctls; };
 struct uffd_register { unsigned long long start, len, mode, ioctls; };
-static int faults;
+static int faults, ready[2];
 static void *takes_away(void *page) {
     struct pollfd one = {.fd = faults, .events = POLLIN};
     unsigned long long pending;
     while (!get(&at->ready)) usleep(50);
     while (state(getpid(), &pending) != 'S') usleep(50);
-    usleep(5000);
-    madvise(page, 4096, MADV_DONTNEED);
+    /* It has read its timeout: the page goes before what ends the wait. */
+    if (madvise(page, 4096, MADV_DONTNEED) || write(ready[1], "", 1) != 1) _exit(8);
     poll(&one, 1, -1);
     set(&at->send, 1);
     for (;;) usleep(100000);
@@ -328,7 +335,10 @@ static void written_back(int opens) {
         pthread_t thread;
         unsigned long temporary = opens ? 0 : 1UL << (SIGTERM - 1);
         struct timespec *left = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        *left = after(60000000);
+        *left = after(100000000000);
+        struct pollfd one = {.events = POLLIN};
+        if (pipe(ready)) _exit(9);
+        one.fd = ready[0];
         faults = (int)syscall(SYS_userfaultfd, 04000);
         struct uffd_api api = {.api = 0xaa};
         struct uffd_register all = {.start = (unsigned long)left, .len = 4096, .mode = 1};
@@ -337,7 +347,7 @@ static void written_back(int opens) {
         pthread_create(&thread, NULL, takes_away, left);
         if (!opens) mask(SIG_UNBLOCK, SIGTERM);
         set(&at->ready, 1);
-        syscall(SYS_ppoll, NULL, 0, left, &temporary, 8);
+        syscall(SYS_ppoll, &one, 1, left, &temporary, 8);
         _exit(1);
     }
     while (!get(&at->send) && !over(pid)) usleep(100);

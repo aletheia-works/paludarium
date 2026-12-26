@@ -313,7 +313,7 @@ impl HostFs for MemFs {
         Ok(())
     }
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
-        validate(target)?;
+        validate_text(target)?;
         lock(&self.tree).insert(path, Kind::Symlink(target.to_vec()), 0o120777)?;
         Ok(())
     }

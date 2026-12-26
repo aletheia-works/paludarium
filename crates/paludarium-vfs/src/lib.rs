@@ -34,7 +34,22 @@ pub struct Stat {
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
+/// A path that can be: also each name in it, which a lookup of an earlier one
+/// may never come to.
 fn validate(path: &[u8]) -> Result<(), Errno> {
+    validate_text(path)?;
+    path.split(|b| *b == b'/').try_for_each(validate_name)
+}
+/// A name that can be looked up (`ENAMETOOLONG`).
+fn validate_name(name: &[u8]) -> Result<(), Errno> {
+    if name.len() > NAME_MAX {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    Ok(())
+}
+/// A text that a symbolic link can have. A name in it may be too long for a
+/// file's: only a walk that comes to it finds that ([`validate_name`]).
+fn validate_text(path: &[u8]) -> Result<(), Errno> {
     if path.is_empty() {
         return Err(Errno::ENOENT);
     }
@@ -42,9 +57,6 @@ fn validate(path: &[u8]) -> Result<(), Errno> {
         return Err(Errno::ENAMETOOLONG);
     }
     for p in path.split(|b| *b == b'/') {
-        if p.len() > NAME_MAX {
-            return Err(Errno::ENAMETOOLONG);
-        }
         // A 0 starts only the name of a detached mount tree, which no path
         // a program gives can hold ([`NamespacedFs::clone_tree`]).
         if p.iter().skip(1).any(|&b| b == 0) {
@@ -781,6 +793,7 @@ impl Tree {
             if make && slashed && queue.is_empty() {
                 return Err(Errno::EISDIR);
             }
+            validate_name(&p)?;
             let Some(&id) = children.get(&*p) else {
                 // `bpf_lookup`: in a directory with any mode bits.
                 if self.bpf && n.mode & 0o7777 != 0 && p.contains(&b'.') {

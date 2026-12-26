@@ -116,6 +116,8 @@ mod futex;
 mod futex_hash;
 #[cfg(test)]
 mod link_mounts_tests;
+#[cfg(test)]
+mod long_link_tests;
 mod memfd;
 mod mempolicy;
 #[cfg(test)]

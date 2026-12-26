@@ -89,7 +89,7 @@ impl MemFs {
                     if target.is_empty() || entry.mode != 0o777 {
                         return Err(Errno::EINVAL);
                     }
-                    validate(target)?;
+                    validate_text(target)?;
                     bytes = bytes.saturating_add(target.len());
                 }
                 EntryKind::Directory => {}

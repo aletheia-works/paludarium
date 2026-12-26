@@ -2619,6 +2619,7 @@ impl NamespacedFs {
             if last == Last::Made && slashed && queue.is_empty() {
                 return Err(Errno::EISDIR);
             }
+            validate_name(&part)?;
             let mut next = Loc {
                 at: current.at,
                 path: child_path(&current.path, &part),
@@ -2656,7 +2657,7 @@ impl NamespacedFs {
                 }
                 let (fs, at) = self.backing(entries, &next);
                 let target = fs.readlink(&at)?;
-                validate(&target)?;
+                validate_text(&target)?;
                 if target[0] == b'/' {
                     if self.failfs {
                         return Err(Errno::EOPNOTSUPP);
@@ -5609,7 +5610,7 @@ impl HostFs for NamespacedFs {
         if let Some(out) = self.quick(&[path], || self.view.symlink(target, path)) {
             return out;
         }
-        validate(target)?;
+        validate_text(target)?;
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
         let (fs, at) = self.backing(&entries, &loc);

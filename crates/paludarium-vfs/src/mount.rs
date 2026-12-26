@@ -233,6 +233,7 @@ impl MountedFs {
             if last == Last::Made && slashed && queue.is_empty() {
                 return Err(Errno::EISDIR);
             }
+            validate_name(&part)?;
             let mut next = current.clone();
             if next.last() != Some(&b'/') {
                 next.push(b'/')
@@ -253,7 +254,7 @@ impl MountedFs {
                     return Err(Errno(40));
                 }
                 let target = self.raw_readlink(&next)?;
-                validate(&target)?;
+                validate_text(&target)?;
                 if target[0] == b'/' {
                     if self.failfs {
                         return Err(Errno::EOPNOTSUPP);
@@ -437,31 +438,23 @@ impl HostFs for MountedFs {
         fs.link(&a, &b)
     }
     fn symlink(&self, target: &[u8], p: &[u8]) -> Result<(), Errno> {
-        validate(target)?;
+        validate_text(target)?;
         let p = self.resolve(p, false, true)?;
         let (i, fs, relative) = self.route(&p)?;
         if i == self.mounts.len() {
             return fs.symlink(target, &relative);
         }
         let root = &self.mounts[i].0;
-        let parent = p[..p.iter().rposition(|b| *b == b'/').ok_or(Errno::ENOENT)? + 1].to_vec();
-        let absolute = if target[0] == b'/' {
-            target.to_vec()
-        } else {
-            let mut a = parent;
-            a.extend_from_slice(target);
-            normalize_path(&a)?
-        };
         let stored = if target[0] != b'/' {
             target.to_vec()
-        } else if absolute == *root
+        } else if target == *root
             || root == b"/"
-            || absolute.starts_with(root) && absolute.get(root.len()) == Some(&b'/')
+            || target.starts_with(root) && target.get(root.len()) == Some(&b'/')
         {
             let suffix = if root == b"/" {
-                &absolute[1..]
+                &target[1..]
             } else {
-                absolute.get(root.len() + 1..).unwrap_or(b"")
+                target.get(root.len() + 1..).unwrap_or(b"")
             };
             let depth = relative
                 .split(|b| *b == b'/')

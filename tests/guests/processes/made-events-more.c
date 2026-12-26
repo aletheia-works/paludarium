@@ -1,7 +1,9 @@
 /* What inotify's watches hear of files the kernel makes in /proc and /dev, and
    of ordinary ones beside them, compared with Linux: by a bind mount, of a
    descriptor closed while a call waits on it, with IN_EXCL_UNLINK of names that
-   are gone, and of reads of no bytes. */
+   are gone, and of reads of no bytes. The files are its own or ones that no
+   other program of the machine opens: not /proc/uptime nor /dev/null, whose
+   watches hear of others too. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -19,24 +21,34 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static int watches[4], count;
+static int watches[6], count, common;
 static char shown[64];
-static void heard(int from) {
+static int rising(const void *a, const void *b) {
+    unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+    return (x > y) - (x < y);
+}
+/* The events in the order they came, or by their masks; with `named` those
+   of a directory's files alone. */
+static void heard(int from, int sorted, int named) {
     char events[4096] __attribute__((aligned(8)));
     ssize_t n = read(from, events, sizeof events);
+    unsigned masks[256];
     int any = 0;
     for (char *at = events; n > 0 && at < events + n;) {
         struct inotify_event *e = (struct inotify_event *)at;
-        if (e->len == 0 || strcmp(e->name, shown) == 0) printf(" %#x", e->mask), any = 1;
+        if (e->len ? strcmp(e->name, shown) == 0 : !named) masks[any++] = e->mask;
         at += sizeof *e + e->len;
     }
+    if (sorted) qsort(masks, any, sizeof *masks, rising);
+    for (int i = 0; i < any; i++) printf(" %#x", masks[i]);
     if (!any) printf(" -");
 }
-static void told(const char *what, long r) {
+static void row(const char *what, long r, int sorted) {
     printf("  %s %d:", what, r < 0 ? -errno : 0);
-    for (int i = 0; i < count; i++) printf(i ? " |" : ""), heard(watches[i]);
+    for (int i = 0; i < count; i++) printf(i ? " |" : ""), heard(watches[i], sorted, common && (i == 2 || i == 3));
     puts("");
 }
+static void told(const char *what, long r) { row(what, r, 0); }
 static void watch(const char *path, unsigned mask) {
     int fd = inotify_init1(IN_NONBLOCK);
     if (inotify_add_watch(fd, path, mask) < 0) printf("no watch of %s: %d\n", path, errno);
@@ -48,6 +60,8 @@ static void both(const char *title, const char *path) {
     strcpy(directory, path);
     char *last = strrchr(directory, '/');
     strcpy(shown, last + 1), *last = 0;
+    /* Which other programs list. */
+    common = !strcmp(directory, "/proc") || !strcmp(directory, "/dev");
     puts(title);
     watch(path, IN_ALL_EVENTS), watch(path, IN_ALL_EVENTS | IN_EXCL_UNLINK);
     watch(directory, IN_ALL_EVENTS), watch(directory, IN_ALL_EVENTS | IN_EXCL_UNLINK);
@@ -64,27 +78,30 @@ static void used(const char *path) {
     r = close(fd), told("closed", r);
 }
 
-struct waiting { int fd, how; long result; int error; volatile int tid; };
+struct waiting { int fd, how; long result; int error; _Atomic int tid; };
 static void *waits(void *of) {
     struct waiting *w = of;
     char b[8];
     struct iovec part = {b, sizeof b};
     struct pollfd ready = {w->fd, POLLIN, 0};
     w->tid = gettid();
-    w->result = w->how == 0 ? read(w->fd, b, sizeof b) : w->how == 1 ? readv(w->fd, &part, 1) : poll(&ready, 1, 2000);
+    w->result = w->how == 0 ? read(w->fd, b, sizeof b) : w->how == 1 ? readv(w->fd, &part, 1) : poll(&ready, 1, -1);
     w->error = errno;
     return NULL;
 }
-static void asleep(int tid) {
+/* Whether the thread sleeps in its call, within ten seconds. */
+static int asleep(struct waiting *w) {
     char path[64], b[256];
-    for (;;) {
-        sprintf(path, "/proc/self/task/%d/stat", tid);
+    for (int i = 0; i < 10000; i++, usleep(1000)) {
+        if (!w->tid) continue;
+        sprintf(path, "/proc/self/task/%d/stat", w->tid);
         int fd = open(path, O_RDONLY);
         ssize_t n = read(fd, b, sizeof b - 1);
         close(fd);
-        if (n > 0 && (b[n] = 0, strstr(b, ") S "))) return;
-        usleep(1000);
+        if (n <= 0) return 0;
+        if (b[n] = 0, strstr(b, ") S ")) return 1;
     }
+    return 0;
 }
 static void closed_while_waited(int fd, int by, const char *text) {
     static const char *const names[] = {"read", "readv", "poll"};
@@ -96,15 +113,20 @@ static void closed_while_waited(int fd, int by, const char *text) {
         close(w.fd);
         w.fd = open(path, O_RDONLY | O_NOCTTY);
         told("open again", w.fd);
-        pthread_create(&thread, NULL, waits, &w);
-        while (!w.tid) usleep(100);
-        asleep(w.tid);
+        int error = pthread_create(&thread, NULL, waits, &w);
+        if (error) {
+            printf("  no thread: %d\n", error);
+            close(w.fd);
+            continue;
+        }
+        if (!asleep(&w)) printf("  the %s does not wait\n", names[how]);
         long r = close(w.fd);
         sprintf(what, "closed while a %s waits", names[how]), told(what, r);
-        /* Both at once: which of the two threads runs first then is open. */
+        /* All at once and by their masks: the write wakes the other thread
+           before it tells of itself, so either may tell first. */
         write(by, text, strlen(text));
         pthread_join(thread, NULL);
-        errno = w.error, sprintf(what, "written, and the %s ended", names[how]), told(what, w.result);
+        errno = w.error, sprintf(what, "written, and the %s ended", names[how]), row(what, w.result, 1);
         if (how == 2) { char b[8]; r = read(fd, b, sizeof b), told("read by the other", r); }
     }
 }
@@ -132,6 +154,35 @@ static void of_no_bytes(const char *path, int flags) {
         r = pwritev(fd, &none, 1, 0), told("pwritev", r);
     }
     r = close(fd), told("closed", r);
+    unwatch();
+}
+/* The file of a descriptor opened again: by its link, and a directory by `.`. */
+static void again(int fd) {
+    char link[64];
+    sprintf(link, "/proc/self/fd/%d", fd);
+    int other = open(link, O_RDONLY);
+    told("opened again by its link", other);
+    if (other >= 0) close(other), told("closed", 0);
+    other = openat(fd, ".", O_RDONLY), told("opened again by .", other);
+    if (other >= 0) close(other), told("closed", 0);
+}
+/* An open file while another proc file system covers /proc. */
+static void covered(const char *path) {
+    char b[4], title[64], link[64];
+    struct stat before, after;
+    sprintf(title, "%s, covered", path);
+    both(title, path);
+    int fd = open(path, O_RDONLY);
+    told("open", fd);
+    fstat(fd, &before);
+    sprintf(link, "/proc/self/fd/%d", fd);
+    long r = mount("none", "/proc", "proc", 0, NULL);
+    told("another mounted there", r);
+    watch(link, IN_ALL_EVENTS);
+    r = read(fd, b, 1), told("read", r);
+    r = fstat(fd, &after), printf("  the same device: %d\n", before.st_dev == after.st_dev);
+    r = close(fd), told("closed", r);
+    r = umount("/proc"), told("unmounted", r);
     unwatch();
 }
 int main(void) {
@@ -186,8 +237,8 @@ int main(void) {
         r = close(fd), told("closed", r);
         unwatch();
     }
-    static const char *const names[] = {"stat", "comm", "fd", "net/unix", ""};
-    for (int i = 0; i < 5; i++) {
+    static const char *const names[] = {"stat", "comm", "fd", "net/unix", "task", ""};
+    for (int i = 0; i < 6; i++) {
         int hold[2];
         pipe(hold);
         int pid = fork();
@@ -200,16 +251,19 @@ int main(void) {
         close(hold[0]), close(hold[1]);
         waitpid(pid, NULL, 0), told("ended", 0);
         r = pread(fd, b, 1, 0), told("pread", r);
+        again(fd);
         r = access(path, F_OK), told("looked up", r);
+        again(fd);
         r = close(fd), told("closed", r);
         unwatch();
     }
+    covered("/proc/sysvipc/sem"), covered("/proc/self/stat"), covered("/proc/self/fd");
 
     int file = open("/tmp/made-events/ordinary", O_RDWR | O_CREAT, 0600);
     write(file, "abcd", 4), close(file);
     of_no_bytes("/tmp/made-events/ordinary", O_RDWR);
     of_no_bytes("/tmp/made-events/fifo", O_RDWR);
-    of_no_bytes("/dev/null", O_RDWR);
+    of_no_bytes("/dev/zero", O_RDWR);
     of_no_bytes("/dev/full", O_RDONLY);
     of_no_bytes("/proc/self/stat", O_RDONLY);
     of_no_bytes("/proc/self/comm", O_RDWR);

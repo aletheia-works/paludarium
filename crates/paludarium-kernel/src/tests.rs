@@ -20022,6 +20022,42 @@ mod inotify {
         assert_eq!(f.ret(3, &[slave]), 0);
         assert_eq!(masks(&mut f, ifd), [0x20, 8]);
     }
+    /// An open file stays on its device when another proc file system covers
+    /// `/proc`: its events, `fstat` and a watch by its link are of that one.
+    #[test]
+    fn a_file_the_kernel_makes_keeps_its_device_once_it_is_covered() {
+        let mut f = fixture();
+        for path in [&b"/proc/uptime"[..], b"/proc/self/stat", b"/proc/self"] {
+            let shown = String::from_utf8_lossy(path);
+            let name = put(&f, DATA + 0x400, path);
+            let fd = f.ret(2, &[name, 0, 0]);
+            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+            assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1, "{shown}");
+            let device = |f: &mut Fixture| {
+                assert_eq!(f.ret(5, &[fd, BUF]), 0);
+                f.mem.read_u64(GuestAddr(BUF)).unwrap()
+            };
+            let before = device(&mut f);
+            let on = put(&f, DATA + 0x500, b"/proc");
+            let kind = put(&f, DATA + 0x600, b"proc");
+            assert_eq!(f.ret(165, &[kind, on, kind, 0, 0]), 0, "{shown}");
+            assert_eq!(device(&mut f), before, "{shown}");
+            let link = put(&f, DATA + 0x700, format!("/proc/self/fd/{fd}").as_bytes());
+            let late = f.ret(INIT1, &[IN_NONBLOCK]);
+            assert_eq!(f.ret(ADD, &[late, link, 0xfff]), 1, "{shown}");
+            let told = if f.ret(0, &[fd, BUF, 4]) == 4 {
+                &[1, 0x10][..]
+            } else {
+                &[0x4000_0010]
+            };
+            assert_eq!(f.ret(3, &[fd]), 0);
+            for (watch, by) in [(ifd, "its path"), (late, "its link")] {
+                let got: Vec<u32> = events(&mut f, watch).iter().map(|e| e.1).collect();
+                assert_eq!(got, told, "{shown} by {by}");
+            }
+            assert_eq!(f.ret(166, &[on, 0]), 0, "{shown}");
+        }
+    }
     /// A system call holds the file another thread closes meanwhile: its read
     /// is told, and then the close as the call ends.
     #[test]

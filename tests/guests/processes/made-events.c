@@ -21,24 +21,25 @@
 #define TIOCGPTPEER _IO('T', 0x41)
 #endif
 
-static int on_it, on_directory;
+static int on_it, on_directory, common;
 static char watched[64];
-static void inotify_told(int from) {
+/* With `named` the events of a directory's files alone. */
+static void inotify_told(int from, int named) {
     char events[4096] __attribute__((aligned(8)));
     ssize_t n = read(from, events, sizeof events);
     int any = 0;
     for (char *at = events; n > 0 && at < events + n;) {
         struct inotify_event *e = (struct inotify_event *)at;
-        if (e->len == 0 || strcmp(e->name, watched) == 0) printf(" %#x", e->mask), any = 1;
+        if (e->len ? strcmp(e->name, watched) == 0 : !named) printf(" %#x", e->mask), any = 1;
         at += sizeof *e + e->len;
     }
     if (!any) printf(" -");
 }
 static void told(const char *what, long r) {
     printf("  %s %s%d:", what, r > 0 ? "some " : "", r < 0 ? -errno : 0);
-    inotify_told(on_it);
+    inotify_told(on_it, 0);
     printf(" |");
-    inotify_told(on_directory);
+    inotify_told(on_directory, common);
     puts("");
 }
 static int inotify_on(const char *path) {
@@ -51,6 +52,8 @@ static void watch(const char *title, const char *path) {
     strcpy(directory, path);
     char *last = strrchr(directory, '/');
     *last = 0;
+    /* Which other programs list. */
+    common = !strcmp(directory, "/proc") || !strcmp(directory, "/dev");
     /* The link leads to the process's directory, by its number. */
     if (strcmp(path, "/proc/self") == 0) sprintf(watched, "%d", (int)getpid());
     else strcpy(watched, last + 1);

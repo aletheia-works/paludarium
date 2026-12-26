@@ -15373,6 +15373,81 @@ mod id_reuse {
         m.read(GuestAddr(DATA + 0x800), &mut cwd).unwrap();
         assert_eq!(cwd, format!("/proc/{pid}/fd\0").as_bytes());
     }
+    /// A file of a task that is gone, opened again by its link or, a
+    /// directory, by `.`, tells its watch and that of the directory it was in: rows of
+    /// the guest `made-events-more`.
+    #[test]
+    fn files_of_a_gone_task_opened_again_tell_their_watches() {
+        const IN_NONBLOCK: u64 = 0o4000;
+        const OPEN: u32 = 0x4000_0020;
+        const CLOSE: u32 = 0x4000_0010;
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let pid = ct.tid;
+        let mut opened = Vec::new();
+        for (path, above) in [
+            (format!("/proc/{pid}/fd"), format!("/proc/{pid}")),
+            (
+                format!("/proc/{pid}/task/{pid}"),
+                format!("/proc/{pid}/task"),
+            ),
+            (format!("/proc/{pid}/net/unix"), format!("/proc/{pid}/net")),
+        ] {
+            let watches = [&path, &above].map(|path| {
+                let on = syscall(&mut k, &mut t, &m, 294, [IN_NONBLOCK, 0, 0, 0, 0, 0]);
+                put_path(&m, path);
+                let watch = syscall(&mut k, &mut t, &m, 254, [on, DATA, 0x30, 0, 0, 0]);
+                assert_eq!(watch, 1, "{path}");
+                on
+            });
+            put_path(&m, &path);
+            let fd = syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]);
+            assert!(fd < 1024, "{path}");
+            opened.push((path, fd, watches));
+        }
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(pid));
+        for (path, fd, watches) in opened {
+            // A file of `net`, whose own watch hears nothing, has no `.`.
+            let file = path.ends_with("unix");
+            let ways = [(0, format!("/proc/self/fd/{fd}")), (fd, ".".to_owned())];
+            for (dir, name) in ways.into_iter().take(if file { 1 } else { 2 }) {
+                put_path(&m, &name);
+                let again = syscall(&mut k, &mut t, &m, 257, [dir, DATA, 0, 0, 0, 0]);
+                assert!(again < 1024, "{path} by {name}");
+                assert_eq!(syscall(&mut k, &mut t, &m, 3, [again, 0, 0, 0, 0, 0]), 0);
+            }
+            for (on, own) in watches.into_iter().zip([true, false]) {
+                let n = syscall(&mut k, &mut t, &m, 0, [on, DATA + 0x800, 1024, 0, 0, 0]);
+                if file && own {
+                    assert_eq!(n, e(Errno::EAGAIN), "{path}");
+                    continue;
+                }
+                assert!(n <= 1024, "{path}: {}", n as i64);
+                let mut events = vec![0; n as usize];
+                m.read(GuestAddr(DATA + 0x800), &mut events).unwrap();
+                let (mut masks, mut at) = (Vec::new(), 0);
+                while at < events.len() {
+                    let word =
+                        |i| u32::from_le_bytes(events[at + i..at + i + 4].try_into().unwrap());
+                    let name = events[at + 16..at + 16 + word(12) as usize].split(|&b| b == 0);
+                    let name = name.map(<[u8]>::to_vec).next().unwrap();
+                    assert!(
+                        name.is_empty() || path.as_bytes().ends_with(&name),
+                        "{path}"
+                    );
+                    masks.push(word(4));
+                    at += 16 + word(12) as usize;
+                }
+                // The open before the task's end is one event with the next.
+                let expected = match file {
+                    true => vec![0x20, 0x10],
+                    false => vec![OPEN, CLOSE, OPEN, CLOSE],
+                };
+                assert_eq!(masks, expected, "{path}");
+            }
+        }
+    }
     #[test]
     fn a_root_in_a_task_s_proc_directory_finds_nothing_once_it_is_gone() {
         let (mut k, mut t, m) = setup();

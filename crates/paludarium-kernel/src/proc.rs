@@ -2236,6 +2236,18 @@ pub(crate) fn task_inode(file: &dyn std::any::Any) -> Option<&Owner> {
         .or_else(|| Some(&file.downcast_ref::<MemFile>()?.owner))
         .or_else(|| Some(&file.downcast_ref::<ClearRefsFile>()?.owner))
 }
+/// The process, and the thread for a file below its `task`, that the open
+/// file `file` of a process's `/proc` directory at `path` keeps, as it named
+/// them when it was opened: none for one that keeps none.
+pub(crate) fn task_of(file: &dyn paludarium_vfs::FileHandle, path: &[u8]) -> Option<InodeOf> {
+    let file = file.as_any()?;
+    if let Some(inode) = task_inode(file) {
+        return Some(inode.of);
+    }
+    let task = file.downcast_ref::<OwnDirectory>()?.task()?;
+    let (_, thread, _) = dentry(path, 0, 0)?;
+    Some((task.named, thread.map(|_| task.tasks[1])))
+}
 /// `stat` with `owner`'s user and group, its number and the time it was given.
 pub(crate) fn owned(stat: FileStat, owner: &Owner) -> FileStat {
     let (uid, gid) = *owner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2290,7 +2302,7 @@ impl Again {
     }
 }
 /// The task an inode is of, and its thread below `task`.
-type InodeOf = (crate::processes::TaskRef, Option<crate::processes::TaskRef>);
+pub(crate) type InodeOf = (crate::processes::TaskRef, Option<crate::processes::TaskRef>);
 impl Inodes {
     /// The number of the inode a name has now, whose first had `number`.
     fn now(&self, number: u64) -> u64 {

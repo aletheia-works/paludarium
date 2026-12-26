@@ -148,10 +148,9 @@ static void regions(const char *file) {
         }
 }
 /* A region above all the others, once the reader has come `left` regions near
-   the end. In a process of its own, whose first thread only waits, as the
-   place may be the top of that thread's stack. */
-static void *above(void *of) {
-    const char *file = of;
+   the end. The place may be the top of the first thread's stack, which this
+   process does not use (`above_all`). */
+static void above(const char *file) {
     munmap((void *)TOP, P);
     for (int left = 0; left < 4; left++) {
         int fd = open_of(getpid(), file);
@@ -165,21 +164,24 @@ static void *above(void *of) {
         munmap((void *)TOP, P);
         close(fd);
     }
-    fflush(stdout);
-    _exit(0);
 }
-static void above_all(const char *file) {
-    int status;
-    fflush(stdout);
-    int pid = fork();
+/* A process that a thread forks has that thread alone, and its stack, so
+   nobody there is on the first thread's. */
+static void *forks(void *file) {
+    int status, pid = fork();
     if (!pid) {
-        pthread_t t;
         prctl(PR_SET_PDEATHSIG, SIGKILL);
-        if (pthread_create(&t, 0, above, (void *)file)) _exit(1);
-        pthread_join(t, 0);
-        _exit(1);
+        above(file);
+        fflush(stdout);
+        _exit(0);
     }
     if (waitpid(pid, &status, 0) != pid || status) fail("the process with one above them all");
+    return 0;
+}
+static void above_all(const char *file) {
+    pthread_t t;
+    fflush(stdout);
+    if (pthread_create(&t, 0, forks, (void *)file) || pthread_join(t, 0)) fail("a thread");
 }
 /* What two reads give once the process has ended, `left` regions before the
    end of its text, or in the last. */

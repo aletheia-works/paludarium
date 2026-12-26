@@ -7,10 +7,13 @@ use cap_std::fs::{Dir, OpenOptions};
 use fs2::FileExt;
 use paludarium_types::Errno;
 use std::{
-    io::{Read, Seek, SeekFrom, Write},
+    io::SeekFrom,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
+
+mod position;
+use position::Positioned;
 /// A write to a program that runs, or a run of a file open for writing.
 #[cfg(unix)]
 const ETXTBSY: Errno = Errno(26);
@@ -613,7 +616,7 @@ impl NativeFs {
     }
 }
 struct NativeFile {
-    file: Mutex<std::fs::File>,
+    file: Mutex<Positioned>,
     flags: Mutex<u32>,
     /// On a macOS host, the name a file `O_TMPFILE` made has there.
     #[cfg(target_os = "macos")]
@@ -680,12 +683,13 @@ impl NativeFile {
     /// Whether both are open files of one host file.
     #[cfg(unix)]
     fn same_as(&self, other: &Self) -> Result<bool, Errno> {
-        let key = |of: &Self| file_key(&of.file.lock().unwrap_or_else(PoisonError::into_inner));
+        let key =
+            |of: &Self| file_key((of.file.lock().unwrap_or_else(PoisonError::into_inner)).still());
         Ok(key(self)? == key(other)?)
     }
     fn new(file: std::fs::File, flags: u32) -> Self {
         Self {
-            file: Mutex::new(file),
+            file: Mutex::new(Positioned::new(file)),
             flags: Mutex::new(flags),
             #[cfg(target_os = "macos")]
             hidden: None,
@@ -701,24 +705,24 @@ impl NativeFile {
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         let end = offset
             .saturating_add(len)
-            .min(file.metadata().map_err(err)?.len());
+            .min(file.still().metadata().map_err(err)?.len());
         if offset >= end {
             return Ok(());
         }
         // An append-mode file writes at its end, so append is off for these
         // writes, under the same lock; a host that cannot turn it off refuses.
         #[cfg(unix)]
-        let flags = rustix::fs::fcntl_getfl(&*file).map_err(|e| err(e.into()))?;
+        let flags = rustix::fs::fcntl_getfl(file.still()).map_err(|e| err(e.into()))?;
         #[cfg(unix)]
         if flags.contains(rustix::fs::OFlags::APPEND) {
-            rustix::fs::fcntl_setfl(&*file, flags - rustix::fs::OFlags::APPEND)
+            rustix::fs::fcntl_setfl(file.still(), flags - rustix::fs::OFlags::APPEND)
                 .map_err(|e| err(e.into()))?;
         }
         #[cfg(not(unix))]
         if self.flags() & 1024 != 0 {
             return Err(Errno(95));
         }
-        let position = file.stream_position().map_err(err)?;
+        let position = file.position().map_err(err)?;
         let zeros = vec![
             0;
             if data.is_some() {
@@ -753,12 +757,16 @@ impl NativeFile {
         }
         let restored = file.seek(SeekFrom::Start(position)).map_err(err);
         #[cfg(unix)]
-        rustix::fs::fcntl_setfl(&*file, flags).map_err(|e| err(e.into()))?;
+        rustix::fs::fcntl_setfl(file.still(), flags).map_err(|e| err(e.into()))?;
         written.and(restored).map(|_| ())
     }
 
     /// `lseek` on the host ([`FileHandle::seek`]).
     fn sought(&self, o: i64, w: u32) -> Result<u64, Errno> {
+        if (o, w) == (0, 1) {
+            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            return file.position().map_err(err);
+        }
         let s = match w {
             0 => SeekFrom::Start(u64::try_from(o).map_err(|_| Errno::EINVAL)?),
             1 => SeekFrom::Current(o),
@@ -782,7 +790,7 @@ impl NativeFile {
         const ENXIO: Errno = Errno(6);
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         let offset = u64::try_from(o).map_err(|_| ENXIO)?;
-        let size = file.metadata().map_err(err)?.len();
+        let size = file.still().metadata().map_err(err)?.len();
         if offset >= size {
             return Err(ENXIO);
         }
@@ -797,7 +805,7 @@ impl NativeFile {
             // The offset is checked already, so another error means the
             // host's file system cannot tell (EINVAL, ENOTSUP or what a
             // volume without holes gives): it falls back.
-            match rustix::fs::seek(&*file, whence) {
+            match file.sought(|file| rustix::fs::seek(file, whence)) {
                 Ok(at) => return Ok(at),
                 Err(rustix::io::Errno::NXIO) => return Err(ENXIO),
                 Err(_) => {}
@@ -848,7 +856,7 @@ impl FileHandle for NativeFile {
         use std::os::unix::fs::OpenOptionsExt;
         let link = {
             let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            format!("/proc/self/fd/{}", file.as_raw_fd())
+            format!("/proc/self/fd/{}", file.still().as_raw_fd())
         };
         // O_TRUNC empties the file even for a read-only open, which then
         // stays read-only: the truncation goes through a handle of its own,
@@ -892,10 +900,10 @@ impl FileHandle for NativeFile {
     fn read_at(&self, offset: u64, b: &mut [u8]) -> Result<usize, Errno> {
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         // A host may refuse to seek past its largest file size.
-        if offset >= file.metadata().map_err(err)?.len() {
+        if offset >= file.still().metadata().map_err(err)?.len() {
             return Ok(0);
         }
-        let position = file.stream_position().map_err(err)?;
+        let position = file.position().map_err(err)?;
         file.seek(SeekFrom::Start(offset)).map_err(err)?;
         let mut done = 0;
         let result = loop {
@@ -931,7 +939,7 @@ impl FileHandle for NativeFile {
         // One lock over the seek, the write and the restore keeps the file
         // position, as pwrite does; an append-mode file still appends.
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        let position = file.stream_position().map_err(err)?;
+        let position = file.position().map_err(err)?;
         file.seek(SeekFrom::Start(offset)).map_err(err)?;
         let result = file.write(b).map_err(err);
         file.seek(SeekFrom::Start(position)).map_err(err)?;
@@ -946,19 +954,19 @@ impl FileHandle for NativeFile {
         }
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(unix)]
-        let flags = rustix::fs::fcntl_getfl(&*file).map_err(|e| err(e.into()))?;
+        let flags = rustix::fs::fcntl_getfl(file.still()).map_err(|e| err(e.into()))?;
         #[cfg(unix)]
         let appending = flags.contains(rustix::fs::OFlags::APPEND);
         #[cfg(unix)]
         if appending {
-            rustix::fs::fcntl_setfl(&*file, flags - rustix::fs::OFlags::APPEND)
+            rustix::fs::fcntl_setfl(file.still(), flags - rustix::fs::OFlags::APPEND)
                 .map_err(|e| err(e.into()))?;
         }
         #[cfg(not(unix))]
         if self.flags() & 1024 != 0 {
             return Err(Errno(95));
         }
-        let position = file.stream_position().map_err(err);
+        let position = file.position().map_err(err);
         let result = position.as_ref().map_err(|&e| e).and_then(|_| {
             file.seek(SeekFrom::Start(offset)).map_err(err)?;
             file.write(b).map_err(err)
@@ -968,7 +976,7 @@ impl FileHandle for NativeFile {
         // description no longer appends for the writes after it.
         #[cfg(unix)]
         if appending {
-            rustix::fs::fcntl_setfl(&*file, flags).map_err(|e| err(e.into()))?;
+            rustix::fs::fcntl_setfl(file.still(), flags).map_err(|e| err(e.into()))?;
         }
         if let Ok(position) = position {
             file.seek(SeekFrom::Start(position)).map_err(err)?;
@@ -991,9 +999,9 @@ impl FileHandle for NativeFile {
     fn stat(&self) -> Result<FileStat, Errno> {
         let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(windows)]
-        return cap_stat(windows_metadata(&file)?);
+        return cap_stat(windows_metadata(file.still())?);
         #[cfg(not(windows))]
-        stat(file.metadata().map_err(err)?)
+        stat(file.still().metadata().map_err(err)?)
     }
     fn zero_range(&self, offset: u64, len: u64) -> Result<(), Errno> {
         self.write_in_place(offset, len, None)
@@ -1005,15 +1013,16 @@ impl FileHandle for NativeFile {
         self.file
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .still()
             .set_len(n)
             .map_err(err)
     }
     fn flock(&self, o: u32) -> Result<(), Errno> {
         let f = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         match o & !4 {
-            1 => FileExt::try_lock_shared(&*f),
-            2 => FileExt::try_lock_exclusive(&*f),
-            8 => FileExt::unlock(&*f),
+            1 => FileExt::try_lock_shared(f.still()),
+            2 => FileExt::try_lock_exclusive(f.still()),
+            8 => FileExt::unlock(f.still()),
             _ => return Err(Errno::EINVAL),
         }
         .map_err(lock_err)
@@ -1025,13 +1034,14 @@ impl FileHandle for NativeFile {
         let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(unix)]
         return file
+            .still()
             .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777))
             .map_err(err);
         #[cfg(windows)]
-        return read_only::with_right(&file, |file| read_only::set(file, mode)).map_err(err);
+        return read_only::with_right(file.still(), |file| read_only::set(file, mode)).map_err(err);
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
-        let key = file_key(&self.file.lock().unwrap_or_else(PoisonError::into_inner))?;
+        let key = file_key((self.file.lock().unwrap_or_else(PoisonError::into_inner)).still())?;
         record_owner(key, uid, gid);
         Ok(())
     }
@@ -1041,11 +1051,11 @@ impl FileHandle for NativeFile {
         #[cfg(target_os = "linux")]
         {
             let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            let flags = rustix::fs::fcntl_getfl(&*file).map_err(|e| err(e.into()))?;
+            let flags = rustix::fs::fcntl_getfl(file.still()).map_err(|e| err(e.into()))?;
             if flags.contains(rustix::fs::OFlags::PATH) {
                 let times = timestamps(atime, mtime)?;
                 let itself = rustix::fs::AtFlags::EMPTY_PATH;
-                return rustix::fs::utimensat(&*file, "", &times, itself)
+                return rustix::fs::utimensat(file.still(), "", &times, itself)
                     .map_err(|e| err(e.into()));
             }
         }
@@ -1058,17 +1068,22 @@ impl FileHandle for NativeFile {
         }
         let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(windows)]
-        return read_only::with_right(&file, |file| file.set_times(times)).map_err(err);
+        return read_only::with_right(file.still(), |file| file.set_times(times)).map_err(err);
         #[cfg(not(windows))]
-        file.set_times(times).map_err(err)
+        file.still().set_times(times).map_err(err)
     }
     /// On a Linux host the host file system's own number, or none when
     /// `fstatfs` fails (a file system taking no flag); elsewhere 0.
     fn file_system(&self) -> Option<u64> {
         #[cfg(target_os = "linux")]
-        return rustix::fs::fstatfs(&*self.file.lock().unwrap_or_else(PoisonError::into_inner))
-            .ok()
-            .map(|s| s.f_type as u64);
+        return rustix::fs::fstatfs(
+            self.file
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .still(),
+        )
+        .ok()
+        .map(|s| s.f_type as u64);
         #[cfg(not(target_os = "linux"))]
         Some(0)
     }
@@ -1076,6 +1091,7 @@ impl FileHandle for NativeFile {
         self.file
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .still()
             .sync_all()
             .map_err(err)
     }
@@ -1097,7 +1113,7 @@ impl FileHandle for NativeFile {
                 use rustix::fs::{AtFlags, StatxAttributes, StatxFlags};
                 let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
                 let itself = AtFlags::EMPTY_PATH;
-                if rustix::fs::statx(&*file, "", itself, StatxFlags::empty())
+                if rustix::fs::statx(file.still(), "", itself, StatxFlags::empty())
                     .is_ok_and(|s| s.stx_attributes.contains(StatxAttributes::APPEND))
                 {
                     return Err(Errno::EPERM);
@@ -1109,7 +1125,7 @@ impl FileHandle for NativeFile {
         #[cfg(unix)]
         {
             let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            let current = rustix::fs::fcntl_getfl(&*file).map_err(|e| err(e.into()))?;
+            let current = rustix::fs::fcntl_getfl(file.still()).map_err(|e| err(e.into()))?;
             let mutable = rustix::fs::OFlags::APPEND | rustix::fs::OFlags::NONBLOCK;
             // `f` holds Linux's values (O_APPEND 0o2000, O_NONBLOCK 0o4000),
             // which are not the host's on macOS and the BSDs.
@@ -1117,7 +1133,7 @@ impl FileHandle for NativeFile {
             wanted.set(rustix::fs::OFlags::APPEND, f & 1024 != 0);
             wanted.set(rustix::fs::OFlags::NONBLOCK, f & 2048 != 0);
             let flags = (current & !mutable) | wanted;
-            rustix::fs::fcntl_setfl(&*file, flags).map_err(|e| err(e.into()))?;
+            rustix::fs::fcntl_setfl(file.still(), flags).map_err(|e| err(e.into()))?;
             save();
             Ok(())
         }
@@ -1346,7 +1362,7 @@ impl HostFs for NativeFs {
         {
             use std::os::fd::AsRawFd;
             let held = file.file.lock().unwrap_or_else(PoisonError::into_inner);
-            let link = format!("/proc/self/fd/{}", held.as_raw_fd());
+            let link = format!("/proc/self/fd/{}", held.still().as_raw_fd());
             rustix::fs::linkat(
                 rustix::fs::CWD,
                 link,
@@ -2017,6 +2033,156 @@ mod files_tests {
         pub(super) static AFTER_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
     }
+    /// The position remembered for `file`, if any, is where the host has it,
+    /// and `lseek` tells the same and has it remembered.
+    fn agrees(file: &Arc<dyn FileHandle>, after: &str) -> u64 {
+        let native = file.as_any().unwrap().downcast_ref::<NativeFile>().unwrap();
+        let both = || native.file.lock().unwrap().both();
+        let (kept, host) = both();
+        assert!(kept.is_none_or(|at| at == host), "{after}: {kept:?} {host}");
+        assert_eq!(file.seek(0, 1), Ok(host), "{after}");
+        assert_eq!(both(), (Some(host), host), "{after}");
+        host
+    }
+    /// After each call that can move a file, whether it does all, some or
+    /// none of its work or fails, first with the position remembered.
+    #[test]
+    fn the_position_kept_of_a_file_is_the_hosts() {
+        let x = Fixture::new();
+        let fs = x.fs();
+        let file = fs.open(b"f", 66, 0o600).unwrap();
+        assert_eq!(agrees(&file, "open"), 0);
+        assert_eq!(file.write(b"0123456789"), Ok(10));
+        assert_eq!(agrees(&file, "write"), 10);
+        let mut b = [0; 8];
+        for (offset, whence, at) in [
+            (0, 0, Ok(0)),
+            (3, 1, Ok(3)),
+            (-4, 1, Err(Errno::EINVAL)),
+            (-1, 0, Err(Errno::EINVAL)),
+            (-2, 2, Ok(8)),
+            (0, 5, Err(Errno::EINVAL)),
+            (4, 3, Ok(4)),
+            (4, 4, Ok(10)),
+            (10, 3, Err(Errno(6))),
+            (4, 0, Ok(4)),
+        ] {
+            let before = agrees(&file, "before a seek");
+            assert_eq!(file.seek(offset, whence), at, "{offset} by {whence}");
+            assert_eq!(agrees(&file, "seek"), at.unwrap_or(before));
+        }
+        // A read of all it asks for, a short one, one at the end and one of
+        // nothing.
+        for (len, read, at) in [(3, 3, 7), (8, 3, 10), (8, 0, 10), (0, 0, 10)] {
+            assert_eq!(file.read(&mut b[..len]), Ok(read));
+            assert_eq!(agrees(&file, "read"), at);
+        }
+        file.seek(5, 0).unwrap();
+        for (offset, read) in [(0, 8), (8, 2), (10, 0), (1 << 40, 0)] {
+            assert_eq!(file.read_at(offset, &mut b), Ok(read));
+            assert_eq!(agrees(&file, "read_at"), 5);
+        }
+        assert_eq!(file.write_at(20, b"ab"), Ok(2));
+        assert_eq!(agrees(&file, "write_at"), 5);
+        file.zero_range(1, 3).unwrap();
+        assert_eq!(agrees(&file, "zero_range"), 5);
+        file.write_back(1, b"123").unwrap();
+        assert_eq!(agrees(&file, "write_back"), 5);
+        file.truncate(2).unwrap();
+        assert_eq!(agrees(&file, "truncate"), 5);
+        assert_eq!(file.read(&mut b), Ok(0));
+        assert_eq!(agrees(&file, "read past the end"), 5);
+        assert_eq!(file.write(b"x"), Ok(1));
+        assert_eq!(agrees(&file, "write past the end"), 6);
+        // `O_APPEND`, from the open and set later, writes at the end.
+        let end = fs.open(b"f", 2 | 0o2000, 0).unwrap();
+        assert_eq!(agrees(&end, "open to append"), 0);
+        assert_eq!(end.write(b"yz"), Ok(2));
+        assert_eq!(agrees(&end, "append"), 8);
+        end.seek(1, 0).unwrap();
+        assert_eq!(end.write_at(0, b"-"), Ok(1));
+        assert_eq!(agrees(&end, "write_at while appending"), 1);
+        #[cfg(unix)]
+        {
+            assert_eq!(end.write_at_unappended(0, b"-"), Ok(1));
+            assert_eq!(agrees(&end, "write_at_unappended"), 1);
+            file.seek(1, 0).unwrap();
+            file.set_flags(0o2000).unwrap();
+            assert_eq!(agrees(&file, "set_flags"), 1);
+            assert_eq!(file.write(b"!"), Ok(1));
+            assert_eq!(agrees(&file, "append, set later"), 10);
+        }
+    }
+    /// The host refuses what the guest's flags let through, so each call
+    /// fails after it began.
+    #[test]
+    fn the_position_kept_of_a_file_is_the_hosts_after_the_host_fails() {
+        let x = Fixture::new();
+        x.fs()
+            .open(b"f", 66, 0o600)
+            .unwrap()
+            .write(b"0123")
+            .unwrap();
+        let native = |read: bool| -> Arc<dyn FileHandle> {
+            let host = std::fs::OpenOptions::new()
+                .read(read)
+                .write(!read)
+                .open(x.base.join("root/f"));
+            Arc::new(NativeFile::new(host.unwrap(), 2))
+        };
+        let mut b = [0; 2];
+        let to_read = native(true);
+        to_read.seek(3, 0).unwrap();
+        assert!(to_read.write(b"a").is_err());
+        assert_eq!(agrees(&to_read, "write"), 3);
+        assert!(to_read.write_at(1, b"a").is_err());
+        assert_eq!(agrees(&to_read, "write_at"), 3);
+        assert!(to_read.write_at_unappended(1, b"a").is_err());
+        assert_eq!(agrees(&to_read, "write_at_unappended"), 3);
+        assert!(to_read.zero_range(1, 2).is_err());
+        assert_eq!(agrees(&to_read, "zero_range"), 3);
+        let to_write = native(false);
+        to_write.seek(2, 0).unwrap();
+        assert!(to_write.read(&mut b).is_err());
+        assert_eq!(agrees(&to_write, "read"), 2);
+        assert!(to_write.read_at(1, &mut b).is_err());
+        assert_eq!(agrees(&to_write, "read_at"), 2);
+    }
+    /// Threads that share one open file, as the guest's threads and forked
+    /// processes do, move it while others ask where it is.
+    #[test]
+    fn the_position_kept_of_a_file_is_the_hosts_while_threads_move_it() {
+        let x = Fixture::new();
+        let file = x.fs().open(b"f", 66, 0o600).unwrap();
+        file.write(&[b'.'; 4096]).unwrap();
+        std::thread::scope(|threads| {
+            for mover in 0..4 {
+                let file = &file;
+                threads.spawn(move || {
+                    let mut b = [0; 7];
+                    for i in 0..500 {
+                        match mover {
+                            0 => drop(file.read(&mut b)),
+                            1 => drop(file.write(&b[..3])),
+                            2 => drop(file.seek(i, 0)),
+                            _ => drop(file.read_at(9, &mut b)),
+                        }
+                    }
+                });
+            }
+            for _ in 0..2 {
+                threads.spawn(|| {
+                    let native = file.as_any().unwrap().downcast_ref::<NativeFile>();
+                    for _ in 0..500 {
+                        file.seek(0, 1).unwrap();
+                        let (kept, host) = native.unwrap().file.lock().unwrap().both();
+                        assert!(kept.is_none_or(|at| at == host), "{kept:?} {host}");
+                    }
+                });
+            }
+        });
+        agrees(&file, "all of them");
+    }
     /// The flags `F_SETFL` changes, each alone, all and none, on a file
     /// opened with the access mode 3 in every way there is: the guest's
     /// change, `O_ASYNC` apart, which no regular file keeps, and the host's
@@ -2059,7 +2225,7 @@ mod files_tests {
             #[cfg(unix)]
             let host = || {
                 let file = file.as_any().unwrap().downcast_ref::<NativeFile>().unwrap();
-                rustix::fs::fcntl_getfl(&*file.file.lock().unwrap()).unwrap()
+                rustix::fs::fcntl_getfl(file.file.lock().unwrap().still()).unwrap()
             };
             #[cfg(unix)]
             let before = host();
@@ -2149,7 +2315,7 @@ mod files_tests {
         let to_read = |file: &Arc<dyn FileHandle>, what: &str| {
             assert_eq!(file.flags() & 3, 3, "{what}");
             let file = file.as_any().unwrap().downcast_ref::<NativeFile>().unwrap();
-            let host = rustix::fs::fcntl_getfl(&*file.file.lock().unwrap()).unwrap();
+            let host = rustix::fs::fcntl_getfl(file.file.lock().unwrap().still()).unwrap();
             assert_eq!(host.bits() & 3, 0, "{what}");
         };
         let plain = fs.open(b"f", 3, 0).unwrap();

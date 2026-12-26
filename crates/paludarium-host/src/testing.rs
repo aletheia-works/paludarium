@@ -12,6 +12,21 @@ use crate::{ClockId, Host, StdinState, StreamId, TerminalInfo, WaitOutcome};
 /// waits there are now.
 pub type Busy = std::sync::Arc<dyn Fn() -> (u64, usize) + Send + Sync>;
 
+/// Runs `run` on this thread, once, in the middle of the next
+/// [`crate::WaitToken::notify`] or sleep on a token: after the first of the
+/// two things the order of which loses no wake-up.
+#[cfg(debug_assertions)]
+pub fn between(run: Box<dyn FnOnce()>) {
+    crate::threads::BETWEEN.set(Some(run));
+}
+/// Sleeps on `token` once, in real time, while it holds `expected`: whether a
+/// change ended that, and not `nanos`.
+pub fn sleep_once(token: &crate::WaitToken, expected: u32, nanos: u64) -> bool {
+    let start = std::time::Instant::now();
+    token.sleep(expected, nanos);
+    start.elapsed().as_nanos() < u128::from(nanos)
+}
+
 /// A CPU clock a test sets, which all threads share, and which goes on by
 /// itself only as it is read ([`RecordingHost::step_cpu_time`]).
 #[derive(Debug, Default)]
@@ -731,7 +746,7 @@ impl Host for RecordingHost {
                     turns::take();
                     waiting.sleep();
                     crate::switches::sleep(&mut slept);
-                    crate::threads::wait_briefly(token, expected, ROUND / 2);
+                    token.sleep(expected, ROUND / 2);
                 }
             }
         };
@@ -740,7 +755,7 @@ impl Host for RecordingHost {
             crate::switches::sleep(&mut false);
             #[cfg(not(target_arch = "wasm32"))]
             self.grace(GRACE, |nanos| {
-                crate::threads::wait_briefly(token, expected, nanos);
+                token.sleep(expected, nanos);
                 let woken =
                     token.value() != expected || cancel.load(std::sync::atomic::Ordering::SeqCst);
                 if !woken {
@@ -749,7 +764,7 @@ impl Host for RecordingHost {
                 woken
             });
             #[cfg(target_arch = "wasm32")]
-            crate::threads::wait_briefly(token, expected, GRACE);
+            token.sleep(expected, GRACE);
         }
         if token.value() != expected {
             return Ok(WaitOutcome::Complete);

@@ -71,3 +71,51 @@ fn wake_during_wait() {
     );
     h.join().unwrap();
 }
+/// A change beside a thread that goes to sleep wakes it or keeps it awake,
+/// wherever in either of the two the other comes: a wake-up lost shows as a
+/// sleep of the whole time, which a wait of the emulator would hide by looking
+/// again.
+#[cfg(debug_assertions)]
+#[test]
+fn a_change_beside_a_thread_going_to_sleep_is_not_lost() {
+    use crate::testing::{between, sleep_once};
+    const LONG: u64 = 20_000_000_000;
+    let long_enough = || std::thread::sleep(std::time::Duration::from_millis(50));
+    // All of a change in the middle of going to sleep.
+    let token = Arc::new(WaitToken::default());
+    let changes = Arc::clone(&token);
+    between(Box::new(move || {
+        std::thread::spawn(move || changes.notify()).join().unwrap();
+    }));
+    assert!(sleep_once(&token, 0, LONG), "in the middle of a sleep");
+    // All of going to sleep in the middle of a change.
+    let token = Arc::new(WaitToken::default());
+    let (sleeps, watched) = (Arc::clone(&token), Arc::clone(&token));
+    let (tell, told) = std::sync::mpsc::channel();
+    between(Box::new(move || {
+        let sleeper = std::thread::spawn(move || sleep_once(&sleeps, 0, LONG));
+        while watched.sleepers() == 0 && !sleeper.is_finished() {
+            std::thread::yield_now();
+        }
+        long_enough();
+        tell.send(sleeper).unwrap();
+    }));
+    token.notify();
+    assert!(
+        told.recv().unwrap().join().unwrap(),
+        "in the middle of a change"
+    );
+    // A change once it sleeps, and one of several that sleep.
+    let token = Arc::new(WaitToken::default());
+    let sleepers = [(); 3].map(|()| {
+        let token = Arc::clone(&token);
+        std::thread::spawn(move || sleep_once(&token, 0, LONG))
+    });
+    while token.sleepers() < 3 {
+        std::thread::yield_now();
+    }
+    long_enough();
+    token.notify();
+    assert!(sleepers.into_iter().all(|s| s.join().unwrap()), "asleep");
+    assert_eq!(token.sleepers(), 0);
+}

@@ -356,6 +356,10 @@ struct TestHost {
     /// The state of the random bytes' generator, once a test has them
     /// differ from draw to draw; unset, every byte is 0.
     random: Mutex<Option<u64>>,
+    /// Whether a wait sleeps in real time until a change wakes it, and how
+    /// many were not woken in the longest a test gives it.
+    sleeps: AtomicBool,
+    lost: AtomicU64,
 }
 impl Host for TestHost {
     fn connect(
@@ -437,6 +441,12 @@ impl Host for TestHost {
             .take();
         if let Some(action) = action {
             action();
+        }
+        if self.sleeps.load(Ordering::SeqCst) {
+            if !paludarium_host::testing::sleep_once(token, expected, 20_000_000_000) {
+                self.lost.fetch_add(1, Ordering::SeqCst);
+            }
+            return Ok(WaitOutcome::Complete);
         }
         if token.value() != expected {
             return Ok(WaitOutcome::Complete);
@@ -12449,4 +12459,116 @@ fn sock_diag_shows_the_shutdown_of_a_bound_socket() {
         };
         assert_eq!(shows(&mut f), ((how + 1) & 3) as u8, "{how}");
     }
+}
+
+/// A change beside a wait ends it, wherever in the wait it comes: after the
+/// wait looked and before it sleeps, in the middle of going to sleep, once it
+/// sleeps, or with the wait going to sleep in the middle of the change. Of a
+/// `poll`, and of an epoll, one of an epoll too, whose interest is level- or
+/// edge-triggered or for once.
+///
+/// A change that looked at who sleeps before it moved the number would fail
+/// each row of `changing` but the three of a datagram that leaves: its arrival
+/// tells right after, and ends the wait. With that telling taken out, these
+/// three fail too.
+#[cfg(debug_assertions)]
+#[test]
+fn a_change_beside_a_wait_is_not_lost() {
+    use paludarium_host::testing::between;
+    const ET: u32 = 1 << 31;
+    const ONCE: u32 = 1 << 30;
+    let long_enough = || std::thread::sleep(std::time::Duration::from_millis(20));
+    // What waits: a `poll`, or an epoll with a mask beside the event, in as
+    // many epolls more.
+    let waits = [
+        ("poll", None, 0),
+        ("level", Some(0), 0),
+        ("edge", Some(ET), 0),
+        ("once", Some(ONCE), 0),
+        ("level in an epoll", Some(0), 1),
+        ("edge in an epoll", Some(ET), 1),
+        ("once in an epoll", Some(ONCE), 1),
+        ("edge in two epolls", Some(ET), 2),
+    ];
+    let mut rows = 0;
+    for source in ["eventfd", "datagram that comes", "datagram that leaves"] {
+        for (name, mask, outer) in waits {
+            // There is always room for a datagram, so only an edge waits.
+            let leaves = source == "datagram that leaves";
+            if leaves && mask != Some(ET) {
+                continue;
+            }
+            for moment in ["looked", "going to sleep", "asleep", "changing"] {
+                let label = format!("{source}, {name}, {moment}");
+                let mut f = network_fixture(&[]);
+                let (watched, changes) = if source == "eventfd" {
+                    let e = f.event(0);
+                    (e, e)
+                } else {
+                    let [from, to] = [(); 2].map(|()| f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]));
+                    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 7072);
+                    assert_eq!(f.ret(49, [to, DATA + 0x100, 16, 0, 0, 0]), 0);
+                    assert_eq!(f.ret(42, [from, DATA + 0x100, 16, 0, 0, 0]), 0);
+                    (if leaves { from } else { to }, from)
+                };
+                let events = if leaves { 4 } else { 1 };
+                let mut waited = watched;
+                if let Some(mask) = mask {
+                    waited = f.epoll();
+                    assert_eq!(f.add(waited, watched, events | mask, 1), 0);
+                    assert_eq!(f.poll(waited, 0), u64::from(leaves), "{label}");
+                    for _ in 0..outer {
+                        let inner = std::mem::replace(&mut waited, f.epoll());
+                        assert_eq!(f.add(waited, inner, 1, 1), 0);
+                    }
+                }
+                let file = f.kernel.files.descriptor(changes).unwrap().file;
+                let change = move || assert_eq!(file.write(&1u64.to_ne_bytes()), Ok(8));
+                let hub = Arc::clone(&f.kernel.files.readiness);
+                f.host.sleeps.store(true, Ordering::SeqCst);
+                *f.host.action.lock().unwrap() = Some(match moment {
+                    "looked" => Box::new(change),
+                    "going to sleep" => Box::new(move || {
+                        between(Box::new(move || {
+                            std::thread::spawn(change).join().unwrap();
+                        }));
+                    }),
+                    "asleep" => Box::new(move || {
+                        std::thread::spawn(move || {
+                            while hub.token.sleepers() == 0 {
+                                std::thread::yield_now();
+                            }
+                            long_enough();
+                            change();
+                        });
+                    }),
+                    _ => Box::new(move || {
+                        let (tell, told) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            between(Box::new(move || {
+                                tell.send(()).unwrap();
+                                // Time to go to sleep, or to go on instead.
+                                for _ in 0..5 {
+                                    long_enough();
+                                }
+                            }));
+                            change();
+                        });
+                        told.recv().unwrap();
+                    }),
+                });
+                let found = if mask.is_some() {
+                    f.poll(waited, 1_000)
+                } else {
+                    let entry = watched | u64::from(events) << 32;
+                    f.mem.write_u64(GuestAddr(DATA + 64), entry).unwrap();
+                    f.ret(7, [DATA + 64, 1, 1_000, 0, 0, 0])
+                };
+                assert_eq!(found, 1, "{label}");
+                assert_eq!(f.host.lost.load(Ordering::SeqCst), 0, "{label}: lost");
+                rows += 1;
+            }
+        }
+    }
+    assert_eq!(rows, (8 + 8 + 3) * 4);
 }

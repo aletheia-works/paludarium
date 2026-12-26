@@ -5,6 +5,7 @@ use crate::inotify::reported_open;
 use crate::namespaces::Namespace;
 use crate::scheduling;
 use crate::targets::Sent;
+use crate::threads::Fate;
 use crate::{Kernel, Next, SignalInbox, Thread, ThreadGroup, ThreadState, signals};
 use paludarium_cpu::{CpuState, reg};
 use paludarium_host::blocked::Look;
@@ -3515,12 +3516,19 @@ impl Processes {
         // Whether it ends the whole process from the moment it is sent, as
         // Linux's complete_signal marks it, depends on the process as it
         // takes it.
-        let ended = entry.status.is_none()
-            && entry
+        let fate = if entry.status.is_none() {
+            let sent = Sent::Thread(receiver);
+            entry
                 .group
-                .end_at_send(&mut signal, Sent::Thread(receiver), thread.is_some())?;
+                .end_at_send(&mut signal, sent, thread.is_some())?
+        } else {
+            Fate::Goes
+        };
+        if fate == Fate::Dropped {
+            return Ok(());
+        }
         // It has ended the process, queued or not.
-        send(&entry.group, signal).or_else(|e| if ended { Ok(()) } else { Err(e) })
+        send(&entry.group, signal).or_else(|e| if fate == Fate::Ends { Ok(()) } else { Err(e) })
     }
 }
 

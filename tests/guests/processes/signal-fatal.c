@@ -11,7 +11,9 @@
    while it has a handler, sent all the while; and SIGKILL to a thread as it
    exits.
    "signal-fatal-full": the same with room for no more queued signals, with a
-   leader that lives or is gone. */
+   leader that lives or is gone.
+   "signal-fatal-again": a signal sent while one of its number waits, or was
+   taken, by where the first is. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -418,6 +420,85 @@ static void fulls(void) {
         for (int other = OPENS; other <= HOLDS; other++)
             for (int room = 0; room < 2; room++) full(leader, other, room);
 }
+/* The first signal comes while it has a handler, the second once it has none:
+   `first` says where the first is by then. The other thread leaves the signal
+   open, but where both hold it. */
+enum { NO_FIRST, IN_HANDLER, HELD, LEADERS, TRACED, FIRSTS };
+static int first_is;
+static void takes(int n) {
+    (void)n;
+    set(&at->taken, syscall(SYS_gettid) == getpid() ? 1 : 2);
+    for (;;) pause();
+}
+static void masks(int how) {
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(how, &all, NULL);
+}
+static void *second_thread(void *x) {
+    masks(first_is == HELD ? SIG_BLOCK : SIG_UNBLOCK);
+    set(&at->tid[1], (int)syscall(SYS_gettid));
+    for (;;) pause();
+    return x;
+}
+static void *unhandles(void *x) {
+    set(&at->tid[2], (int)syscall(SYS_gettid));
+    while (!get(&at->send)) usleep(50);
+    signal(number, SIG_DFL);
+    set(&at->sent, 1);
+    for (;;) pause();
+    return x;
+}
+static void again(int second, int n) {
+    static const char *const firsts[] = {"none", "in the leader's handler", "held by both",
+                                         "the leader's own, held", "leader traced"};
+    static const char *const seconds[] = {"kill", "tgkill leader", "tgkill other"};
+    int status;
+    number = n;
+    memset(at, 0, sizeof *at);
+    int pid = fork();
+    if (!pid) {
+        pthread_t threads[2];
+        masks(SIG_BLOCK);
+        signal(n, takes);
+        pthread_create(&threads[0], NULL, second_thread, NULL);
+        pthread_create(&threads[1], NULL, unhandles, NULL);
+        if (first_is != HELD && first_is != LEADERS) masks(SIG_UNBLOCK);
+        set(&at->tid[0], 1);
+        for (;;) pause();
+    }
+    for (int i = 0; i < 3; i++)
+        while (!get(&at->tid[i])) usleep(50);
+    while (shown(pid, get(&at->tid[1])) != 'S') usleep(50);
+    while (shown(pid, pid) != 'S') usleep(50);
+    if (first_is == TRACED) {
+        ptrace(PTRACE_SEIZE, pid, 0, 0);
+        ptrace(PTRACE_INTERRUPT, pid, 0, 0);
+        waitpid(pid, &status, __WALL);
+    }
+    if (first_is == LEADERS) syscall(SYS_tgkill, pid, pid, n);
+    else if (first_is != NO_FIRST) kill(pid, n);
+    if (first_is == IN_HANDLER || first_is == TRACED)
+        while (!get(&at->taken)) usleep(50);
+    int taken = get(&at->taken);
+    set(&at->send, 1);
+    while (!get(&at->sent)) usleep(50);
+    if (second) syscall(SYS_tgkill, pid, second == 1 ? pid : get(&at->tid[1]), n);
+    else kill(pid, n);
+    /* What was fatal as it was sent stays what ended it. */
+    kill(pid, SIGKILL);
+    do waitpid(pid, &status, __WALL);
+    while (WIFSTOPPED(status));
+    printf("first %s, taken by %d, then %s %s: ended by %s\n", firsts[first_is], taken, seconds[second],
+           n == SIGTERM ? "SIGTERM" : "SIGRTMIN", by(status) == SIGKILL ? "SIGKILL" : "it");
+}
+static void agains(void) {
+    for (first_is = 0; first_is < FIRSTS; first_is++)
+        for (int second = 0; second < 3; second++) {
+            again(second, SIGTERM);
+            again(second, SIGRTMIN);
+        }
+}
 int main(int count, char **args) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     /* It may have been started with these ignored. */
@@ -428,6 +509,7 @@ int main(int count, char **args) {
     else if (count > 1 && !strcmp(args[1], "signal-fatal-core")) cores();
     else if (count > 1 && !strcmp(args[1], "signal-fatal-race")) races_all();
     else if (count > 1 && !strcmp(args[1], "signal-fatal-full")) fulls();
+    else if (count > 1 && !strcmp(args[1], "signal-fatal-again")) agains();
     else {
         puts("no such mode");
         return 2;

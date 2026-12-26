@@ -9,6 +9,7 @@
 //! takes it back when it resumes, as Linux's tracer works on the
 //! `pt_regs` of a task in `TASK_TRACED`.
 use crate::processes::{ChildEvent, WaitFor, Wanted};
+use crate::threads::Core;
 use crate::{Kernel, Next, Thread, signals};
 use paludarium_cpu::breakpoints::{BreakOn, Breakpoint, Breakpoints};
 use paludarium_cpu::{CpuState, flag, reg};
@@ -812,18 +813,18 @@ impl crate::Processes {
                         continue;
                     }
                     any |= wait.exits || wait.continues;
+                    let ending = group.ending();
                     // Its code is not known while the core's file is made.
-                    if !wait.exits || group.opens_core() {
+                    if !wait.exits || matches!(ending, Some((_, Core::Opens))) {
                         continue;
                     }
                     // Once the group exits, from the fatal signal on that it
                     // is sent, Linux's wait_task_zombie reports the group's
                     // exit code for each of its threads.
-                    let event = match group.status().unwrap_or(status) {
+                    let core = matches!(ending, Some((_, Core::Left)));
+                    let event = match ending.map_or(status, |(status, _)| status) {
                         // Each has the group's exit code, with its 0x80.
-                        ExitStatus::Signaled(signal)
-                            if dumped || group.status().is_some() && group.leaves_core() =>
-                        {
+                        ExitStatus::Signaled(signal) if dumped || core => {
                             ChildEvent::Dumped(signal)
                         }
                         status => ChildEvent::Exited(status),

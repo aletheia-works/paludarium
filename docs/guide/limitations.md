@@ -2187,6 +2187,9 @@ still follow 7.0 and are moving to master
   - A `SIGKILL` sent while a process writes its core dump does not cut the
     dump short, and the process ends by the signal that dumped it, with 0x80.
     Linux 7.4 ends it by `SIGKILL`, without 0x80.
+  - A signal that waits for a parent in `vfork` ends the process at once if
+    its handler is taken away meanwhile. In Linux 7.4 whether a signal is
+    fatal is decided as it is sent, so the parent waits on.
   - `ptrace` requests the features do not list give `EIO`. `PTRACE_ARCH_PRCTL` has only the `fs` and `gs` bases,
     as the emulator's `arch_prctl`, and gives `EINVAL` for the rest.
     `NT_X86_XSTATE` gives `ENODEV`, as on a CPU

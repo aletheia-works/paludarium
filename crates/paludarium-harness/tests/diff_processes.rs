@@ -1808,6 +1808,7 @@ mod linux {
         processes_sigio_owner => ("sigio-owner", "sigio-owner", root),
         processes_signal => ("signal", "process"),
         processes_signal_fatal => ("signal-fatal", "signal-fatal"),
+        processes_signal_fatal_again => ("signal-fatal-again", "signal-fatal"),
         // How long a thread stays in its exit stop is Linux master's; the CI
         // runner's kernel was not asked.
         processes_signal_fatal_core => ("signal-fatal-core", "signal-fatal", latest),

@@ -1563,6 +1563,8 @@ fn a_copy_under_ppoll_s_temporary_mask_ends_for_a_fatal_signal_it_unblocks() {
         )
         .unwrap();
     assert_eq!(f.ret(RT_SIGPROCMASK, &[0, DATA + 0x4000, 0, 8]), 0);
+    // Its masks are told from here on, as a program's are.
+    f.kernel.checkpoint(&mut f.thread, &f.mem);
     f.mem.write(GuestAddr(DATA + 0x4100), &[0u8; 24]).unwrap();
     let main_tid = u64::from(f.thread.tid);
     let pid = u64::from(f.thread.state.pid);

@@ -57,6 +57,8 @@ pub struct SignalInbox {
     left: AtomicBool,
     /// Whom the signals sent to its thread count for.
     account: Mutex<Account>,
+    /// The process whose signals come here from outside ([`Self::serve`]).
+    group: Mutex<Option<std::sync::Weak<crate::ThreadGroup>>>,
 }
 impl Default for SignalInbox {
     fn default() -> Self {
@@ -80,6 +82,7 @@ impl Default for SignalInbox {
             exits: AtomicBool::default(),
             left: AtomicBool::default(),
             account: Mutex::default(),
+            group: Mutex::default(),
             wake,
             blocked,
         }
@@ -222,9 +225,26 @@ impl SignalInbox {
     }
     /// Queues a signal for the single guest process from outside the
     /// emulator. The guest cannot see the sender, so `si_pid` is 0, as a PID
-    /// namespace reports a sender outside it.
+    /// namespace reports a sender outside it. Once a process has the inbox
+    /// it is sent as any other signal of the process.
     pub fn send(&self, number: i32) -> Result<(), Errno> {
-        self.send_from(number, 0, 0)
+        let group = self.group.lock().unwrap_or_else(PoisonError::into_inner);
+        let group = group.as_ref().and_then(std::sync::Weak::upgrade);
+        match group.filter(|_| (1..=64).contains(&number)) {
+            Some(group) => group.send_process_from(number, 0, 0),
+            None => self.send_from(number, 0, 0),
+        }
+    }
+    /// [`Self::send`] sends to the process of `group` from now on.
+    pub(crate) fn serve(&self, group: &Arc<crate::ThreadGroup>) {
+        *self.group.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(group));
+    }
+    /// Whether a signal of `timer` waits here.
+    pub(crate) fn has_timer(&self, timer: &signals::TimerSignal) -> bool {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue
+            .iter()
+            .any(|s| s.timer.as_ref().is_some_and(|t| t.same_timer(timer)))
     }
     /// Queues a signal that process `sender`, of real user ID `uid`, sent
     /// (`SI_USER`).
@@ -603,14 +623,6 @@ impl SignalInbox {
             })
             .count();
         (set, coming as u64)
-    }
-    /// Whether a signal `fatal` picks is queued, without taking it in.
-    pub(crate) fn queued_any(&self, fatal: &dyn Fn(i32) -> bool) -> bool {
-        self.queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|s| fatal(s.number))
     }
     /// Its thread is past its last signal (`exit_signals`): those sent to it
     /// alone go, and no more are queued for it.

@@ -5,7 +5,6 @@ use crate::inotify::reported_open;
 use crate::namespaces::Namespace;
 use crate::scheduling;
 use crate::targets::Sent;
-use crate::threads::Fate;
 use crate::{Kernel, Next, SignalInbox, Thread, ThreadGroup, ThreadState, signals};
 use paludarium_cpu::{CpuState, reg};
 use paludarium_host::blocked::Look;
@@ -3573,22 +3572,7 @@ impl Processes {
             Self::report_continue(entries, pid);
             return Ok(());
         }
-        // Whether it ends the whole process from the moment it is sent, as
-        // Linux's complete_signal marks it, depends on the process as it
-        // takes it.
-        let fate = if entry.status.is_none() {
-            let sent = Sent::Thread(receiver);
-            entry
-                .group
-                .end_at_send(&mut signal, sent, thread.is_some())?
-        } else {
-            Fate::Goes
-        };
-        if fate == Fate::Dropped {
-            return Ok(());
-        }
-        // It has ended the process, queued or not.
-        send(&entry.group, signal).or_else(|e| if fate == Fate::Ends { Ok(()) } else { Err(e) })
+        send(&entry.group, signal)
     }
 }
 
@@ -4158,7 +4142,6 @@ impl Kernel {
         let Some(release) = self.vfork_wait.take() else {
             return Ok(());
         };
-        let traced = self.processes.traces.tracer_of(thread.tid).is_some();
         let _apart = crate::waits::Apart::new();
         let _sleeps = self.inbox.tif().sleep_killable();
         let _shown = self.inbox.tif().sleep_uninterruptible();
@@ -4178,16 +4161,7 @@ impl Kernel {
             self.group.expire_due(now);
             self.group.pass_process(&mut thread.state);
             self.inbox.drain(&mut thread.state);
-            // `complete_signal` leaves a traced task's signals to its tracer.
-            let killed = thread.state.pending.iter().any(|s| s.number == 9);
-            let fatal = killed
-                || self.group.killed()
-                || !traced
-                    && (signals::fatal_pending(&thread.state)
-                        || self
-                            .group
-                            .fatal_pending(&self.inbox, thread.state.signal_mask));
-            if fatal {
+            if self.group.status().is_some() {
                 return Ok(());
             }
             // A signal it does not take keeps its inbox's wake set.

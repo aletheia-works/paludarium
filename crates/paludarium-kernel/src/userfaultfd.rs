@@ -750,8 +750,7 @@ impl KernelCopies {
         if let Ok(now) = self.host.clock(paludarium_host::ClockId::Monotonic) {
             self.group.expire_due(now);
         }
-        self.group
-            .fatal_pending(&self.inbox, CALL.with(core::cell::Cell::get).0)
+        self.group.status().is_some()
     }
     fn still_faults(space: &MemoryView, id: u64, access: &Access) -> bool {
         space.userfault_for(GuestAddr(access.address), access.write, false)
@@ -817,6 +816,7 @@ impl KernelCopies {
         let mut fatal = false;
         let _apart = crate::waits::Apart::new();
         let _sleeps = self.inbox.tif().sleep_killable();
+        self.group.settle_look(&self.inbox, self.tid);
         loop {
             let ticket = self.hub.token.value();
             if waiting.woken.load(Ordering::SeqCst) || context.released.load(Ordering::SeqCst) {

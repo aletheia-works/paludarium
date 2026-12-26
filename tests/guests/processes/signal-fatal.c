@@ -36,7 +36,7 @@ enum { KILL, QUEUE, LEADER, WORKER, OWN_KILL, OWN_LEADER, OWN_WORKER, WAYS };
 static const char *const ways[] = {"kill", "sigqueue", "tgkill leader", "tgkill other",
                                    "own kill", "own tgkill leader", "own tgkill other"};
 struct shared {
-    int tid[3], taken, handled, send, sent;
+    int tid[3], taken, handled, send, sent, go, left;
 };
 static struct shared *at;
 static int number, state_of[2], way;
@@ -423,7 +423,7 @@ static void fulls(void) {
 /* The first signal comes while it has a handler, the second once it has none:
    `first` says where the first is by then. The other thread leaves the signal
    open, but where both hold it. */
-enum { NO_FIRST, IN_HANDLER, HELD, LEADERS, TRACED, FIRSTS };
+enum { NO_FIRST, IN_VFORK, IN_HANDLER, HELD, LEADERS, TRACED, FIRSTS };
 static int first_is;
 static void takes(int n) {
     (void)n;
@@ -450,8 +450,8 @@ static void *unhandles(void *x) {
     return x;
 }
 static void again(int second, int n) {
-    static const char *const firsts[] = {"none", "in the leader's handler", "held by both",
-                                         "the leader's own, held", "leader traced"};
+    static const char *const firsts[] = {"none", "for a leader in vfork", "in the leader's handler",
+                                         "held by both", "the leader's own, held", "leader traced"};
     static const char *const seconds[] = {"kill", "tgkill leader", "tgkill other"};
     int status;
     number = n;
@@ -464,13 +464,19 @@ static void again(int second, int n) {
         pthread_create(&threads[0], NULL, second_thread, NULL);
         pthread_create(&threads[1], NULL, unhandles, NULL);
         if (first_is != HELD && first_is != LEADERS) masks(SIG_UNBLOCK);
+        if (first_is == IN_VFORK && !vfork()) {
+            set(&at->tid[0], 1);
+            while (!get(&at->go)) usleep(50);
+            set(&at->left, 1);
+            _exit(0);
+        }
         set(&at->tid[0], 1);
         for (;;) pause();
     }
     for (int i = 0; i < 3; i++)
         while (!get(&at->tid[i])) usleep(50);
     while (shown(pid, get(&at->tid[1])) != 'S') usleep(50);
-    while (shown(pid, pid) != 'S') usleep(50);
+    while (first_is != IN_VFORK && shown(pid, pid) != 'S') usleep(50);
     if (first_is == TRACED) {
         ptrace(PTRACE_SEIZE, pid, 0, 0);
         ptrace(PTRACE_INTERRUPT, pid, 0, 0);
@@ -489,6 +495,8 @@ static void again(int second, int n) {
     kill(pid, SIGKILL);
     do waitpid(pid, &status, __WALL);
     while (WIFSTOPPED(status));
+    set(&at->go, 1);
+    while (first_is == IN_VFORK && !get(&at->left)) usleep(50);
     printf("first %s, taken by %d, then %s %s: ended by %s\n", firsts[first_is], taken, seconds[second],
            n == SIGTERM ? "SIGTERM" : "SIGRTMIN", by(status) == SIGKILL ? "SIGKILL" : "it");
 }

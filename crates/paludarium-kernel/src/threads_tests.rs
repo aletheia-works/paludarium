@@ -1904,6 +1904,14 @@ fn a_core_is_of_the_signal_that_ends_the_process() {
 #[test]
 fn a_signal_wakes_the_thread_complete_signal_chooses() {
     let (group, mut threads) = sleepers(&[1, 2, 3, 4]);
+    // With a handler, they end nothing.
+    for number in [10, 12] {
+        let action = SignalAction {
+            handler: 0x1000,
+            ..SignalAction::default()
+        };
+        group.set_action(number, action);
+    }
     let send = |number| group.send_process_from(number, 9, 0).unwrap();
     send(10);
     assert_eq!(takers(&group, &mut threads), [0]);
@@ -1931,8 +1939,14 @@ fn a_signal_wakes_the_thread_complete_signal_chooses() {
     send(10);
     assert_eq!(takers(&group, &mut threads), [1]);
     // SIGKILL is every thread's.
+    for (inbox, state) in &mut threads {
+        inbox.drain(state);
+    }
     send(9);
-    assert!(threads.iter().all(|(inbox, _)| inbox.tif().looks()));
+    assert_eq!(group.status(), Some(ExitStatus::Signaled(9)));
+    for (inbox, state) in &mut threads {
+        assert!(inbox.drain(state).interrupted);
+    }
 }
 /// A standard signal sent while the process has one of its number is one with
 /// it, so whichever thread takes that one never finds another.
@@ -2937,7 +2951,7 @@ fn a_childs_exit_signal_never_kills_the_init_of_a_nested_pid_namespace() {
         status: 0,
         cpu: crate::CpuTime::default(),
     };
-    for (nested, number, queued) in [(false, 9, true), (true, 9, false), (true, 19, false)] {
+    for (nested, number, ends) in [(false, 9, true), (true, 9, false), (true, 19, false)] {
         let group = ThreadGroup::default();
         if nested {
             group.set_unkillable();
@@ -2946,8 +2960,57 @@ fn a_childs_exit_signal_never_kills_the_init_of_a_nested_pid_namespace() {
         group.set_process_inbox(Arc::clone(&inbox));
         group.register(1, inbox);
         group.notify_exit(number, signals::CLD_EXITED, child, 1);
-        let pending = group.process_pending_set().0 & signals::bit(number) != 0;
-        assert_eq!(pending, queued, "nested {nested}, signal {number}");
+        let ended = ends.then_some(ExitStatus::Signaled(number));
+        assert_eq!(group.status(), ended, "nested {nested}, signal {number}");
+        assert_eq!(group.process_pending_set().0, 0);
+    }
+}
+/// A signal with no handler that a thread leaves open ends its process as it
+/// is sent, whoever sends it: here a child that ended, a timer, and a timer
+/// whose signal was ignored as it expired. One sent while it had a handler
+/// has ended none, and does not as the handler goes.
+#[test]
+fn a_fatal_signal_ends_its_process_as_it_is_sent_whoever_sends_it() {
+    use crate::timers::PosixTimer;
+    let child = signals::ChildSignal {
+        pid: 2,
+        uid: 0,
+        status: 0,
+        cpu: crate::CpuTime::default(),
+    };
+    let action = |handler| SignalAction {
+        handler,
+        ..SignalAction::default()
+    };
+    for (sender, handled) in (0..3).flat_map(|sender| [(sender, false), (sender, true)]) {
+        let (group, _threads) = sleepers(&[1, 2]);
+        let first = if handled { 0x1000 } else { 0 };
+        group.set_action(12, action(first));
+        if sender == 0 {
+            group.notify_exit(12, signals::CLD_EXITED, child, 1);
+        } else {
+            let timer = PosixTimer {
+                signal: Some(12),
+                deadline: Some(0),
+                interval: 1 << 40,
+                ..PosixTimer::default()
+            };
+            group.timers.lock().unwrap().create(timer).unwrap();
+            if sender == 2 {
+                group.set_action(12, action(1));
+            }
+            group.expire_due(0);
+            if sender == 2 {
+                assert_eq!((group.status(), group.process_pending_set().0), (None, 0));
+                group.set_action(12, action(first));
+                group.unignore_timers(12, Some(1));
+            }
+        }
+        let ended = (!handled).then_some(ExitStatus::Signaled(12));
+        assert_eq!(group.status(), ended, "sender {sender}");
+        assert_eq!(group.process_pending_set().0, signals::bit(12));
+        group.set_action(12, action(0));
+        assert_eq!(group.status(), ended, "sender {sender}, its handler gone");
     }
 }
 

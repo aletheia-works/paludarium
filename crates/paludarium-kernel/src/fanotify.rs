@@ -1055,12 +1055,11 @@ fn answer_one(c: &mut Context<'_>, group: &Weak<Group>, event: Event) -> Result<
     }
 }
 
-/// Whether the task is to die (`fatal_signal_pending`): its group exits, or
-/// a fatal signal is pending ([`crate::signals::fatal`]).
+/// Whether the task is to die (`fatal_signal_pending`): its process has
+/// ended, as a fatal signal ends it as it is sent
+/// ([`crate::ThreadGroup::end_at_send`]).
 pub(crate) fn fatal(c: &Context<'_>) -> bool {
-    crate::signals::fatal_pending(c.process)
-        || c.group.killed()
-        || c.group.fatal_pending(c.inbox, c.process.signal_mask)
+    c.group.status().is_some()
 }
 
 impl Registry {

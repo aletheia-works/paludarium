@@ -1150,23 +1150,17 @@ pub(crate) fn notify(c: &mut Context<'_>, notify: &Notify) -> Reply {
     })
 }
 
-/// Whether a signal pending for `c` would end it, which ends a killable
-/// wait (`fatal_signal_pending`): the group ending, or a fatal signal
-/// ([`crate::signals::fatal`]), a timer's that has expired too.
+/// Whether the process of `c` has ended, which ends a killable wait
+/// (`fatal_signal_pending`): by a fatal signal too, which ends it as it is
+/// sent ([`crate::ThreadGroup::end_at_send`]), a timer's as it expires.
 pub(crate) fn fatal_pending(c: &mut Context<'_>) -> bool {
     if let Ok(now) = c.host.clock(paludarium_host::ClockId::Monotonic) {
         c.group.expire_due(now);
     }
     c.inbox.drain(c.process);
     c.group.pass_process(c.process);
-    if c.group.status().is_some()
+    c.group.status().is_some()
         || (!c.inbox.owns_wake(c.cancellation) && c.cancellation.load(Ordering::SeqCst))
-    {
-        return true;
-    }
-    crate::signals::fatal_pending(c.process)
-        || c.group.killed()
-        || c.group.fatal_pending(c.inbox, c.process.signal_mask)
 }
 
 /// A wait that signals do not end: until the readiness ticket moves, or

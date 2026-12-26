@@ -1882,6 +1882,10 @@ mod linux {
         // Changes IDs as root.
         processes_sigio_owner => ("sigio-owner", "sigio-owner", root),
         processes_signal => ("signal", "process"),
+        processes_signal_decided => ("signal-decided", "signal-decided"),
+        processes_signal_decided_aside => ("signal-decided-aside", "signal-decided"),
+        processes_signal_decided_notice => ("signal-decided-notice", "signal-decided"),
+        processes_signal_decided_timer => ("signal-decided-timer", "signal-decided"),
         processes_signal_fatal => ("signal-fatal", "signal-fatal"),
         processes_signal_fatal_again => ("signal-fatal-again", "signal-fatal"),
         // How long a thread stays in its exit stop is Linux master's; the CI

@@ -1695,6 +1695,7 @@ impl Kernel {
     /// Connects the runtime's single-process signal queue and wait wake token.
     pub fn with_signal_inbox(mut self, inbox: Arc<SignalInbox>) -> Self {
         self.group.set_process_inbox(Arc::clone(&inbox));
+        inbox.serve(&self.group);
         self.cancellation = inbox.wake_token();
         self.inbox = inbox;
         self
@@ -2581,6 +2582,14 @@ impl Kernel {
         }
         if let Ok(now) = self.host.clock(paludarium_host::ClockId::Monotonic) {
             self.group.expire_timer_running(&mut thread.state, now);
+            // Which may have ended the process: by SIGKILL at the hard limit
+            // of its CPU time, or by a timer's signal.
+            if self.group.killed()
+                && let Some(status) = self.group.status()
+            {
+                self.fixup_robust_unlock(thread, mem);
+                return Next::Exit(status);
+            }
             // One due already waits for the next checkpoint.
             self.pace.timer = signals::next_timer(&thread.state).filter(|&at| at > now);
             self.pace.timer_left = self

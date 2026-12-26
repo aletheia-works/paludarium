@@ -2372,7 +2372,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `/proc/self/fdinfo` では、epoll のファイルはディスクリプタの順に並びます。Linux はファイルのアドレスの
   順です。eventfd の番号はエミュレータの中で数えます。Linux の `eventfd-id` はシステム
   全体で数えます。マウントしたディレクトリにホストが加えた変更は見えず、ディスクリプタの
-  場所もそれを追いません。
+  場所もそれを追いません。次は実装中です。メッセージキューのファイルシステムの
+  イベントは、ほとんど届きません。Linux では、キューを作る、開く（`mq_open` でも）、読む、
+  変える、閉じる、消すことが、キューのウォッチとディレクトリのウォッチに届きます。
+  `/proc/<pid>/net` のファイルに `inotify_add_watch` を 2 回すると、同じウォッチを返します。
+  Linux では、名前がそのときには新しい inode を指すので、別のウォッチができます。
+- **カーネルが作るファイルの `sendfile`、`splice`、`mmap` の一部**：実装中です。`/proc/<pid>/stat`、
+  `comm`、`/proc/<pid>/net` のファイルからはバイトを動かしますが、Linux は `EINVAL` です。
+  `/dev/zero` と `/dev/full` からの `sendfile` は `EINVAL` ですが、Linux はゼロを送ります。
+  `/dev/null` からの `splice` は 0 を返しますが、Linux は `EINVAL` です。
+  `/proc/loadavg` と `/proc/<pid>/net/dev` の `mmap` は `ENODEV` ですが、Linux は `EIO` です。
 - **名前空間で Linux 7.0 と違うところ**：Linux master に従います。CI のランナーの
   Linux 7.0 には、次の変更がありません。chroot したスレッドは、自分のユーザーの名前空間での
   `CAP_SYS_CHROOT` がなければほかのものに入れません（2f5b01184af4）。exec の確かめのための

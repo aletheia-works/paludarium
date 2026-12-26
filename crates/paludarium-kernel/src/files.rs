@@ -30,6 +30,10 @@ pub const NUMBERS: &[u64] = &[
 ];
 #[derive(Clone)]
 pub(crate) struct Descriptor {
+    /// What tells the watches of a file the kernel makes in `/proc` or `/dev`
+    /// what is done with its open file description, and of its last close,
+    /// while `file` is there still.
+    told: Option<Arc<dyn crate::made_events::Tell>>,
     pub(crate) file: Arc<dyn FileHandle>,
     /// The path it was opened at, from the machine's root.
     pub(crate) path: Vec<u8>,
@@ -128,6 +132,7 @@ impl Descriptor {
             shown: None,
             proc_view: None,
             keeps: None,
+            told: None,
             opener: None,
             mount_namespace: None,
         }
@@ -1973,6 +1978,7 @@ impl Files {
                 shown: None,
                 proc_view: None,
                 keeps: None,
+                told: None,
                 opener: None,
                 mount_namespace: None,
                 file,
@@ -2000,6 +2006,7 @@ impl Files {
                 shown: None,
                 proc_view: None,
                 keeps: None,
+                told: None,
                 opener: None,
                 mount_namespace: None,
                 file,
@@ -2048,23 +2055,13 @@ impl Files {
         path: Vec<u8>,
         cloexec: bool,
     ) {
-        self.fill_shown(n, file, (path, None), cloexec);
-    }
-    /// [`Self::fill_opened`] of a file the kernel generates at `path`, opened
-    /// through another mount at the place `shown`, if any.
-    pub(crate) fn fill_shown(
-        &self,
-        n: u32,
-        file: Arc<dyn FileHandle>,
-        (path, shown): (Vec<u8>, Option<Vec<u8>>),
-        cloexec: bool,
-    ) {
         self.fill(
             n,
             Descriptor {
-                shown,
+                shown: None,
                 proc_view: None,
                 keeps: None,
+                told: None,
                 opener: None,
                 mount_namespace: None,
                 file,
@@ -2183,6 +2180,7 @@ impl Files {
                         shown: None,
                         proc_view: None,
                         keeps: None,
+                        told: None,
                         // Opened before the session, by credentials that
                         // hold none of its keyrings.
                         opener: Some(crate::keys::Keyrings::default()),
@@ -10645,7 +10643,7 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 }
 /// The inotify events of a call that read or wrote files, as Linux's
 /// `fsnotify_access` and `fsnotify_modify` follow them: a read or write that
-/// moved bytes, `sendfile` and `copy_file_range` (the input's, then the
+/// moved bytes, a `readv` that read none too, `sendfile` and `copy_file_range` (the input's, then the
 /// output's), `splice` (the output's first, as `do_splice` has it), `tee`
 /// and `vmsplice` that moved bytes (a write end's `IN_MODIFY`, a read end's
 /// `IN_ACCESS`), a `fallocate` that succeeded, and every `getdents` and
@@ -10667,7 +10665,8 @@ fn accessed(c: &Context<'_>, n: u64, a: [u64; 6], result: &Result<u64, Errno>) {
             vmspliced = [(a[0], if writes { MODIFY } else { ACCESS })];
             &vmspliced
         }
-        0 | 17 | 19 | 295 | 327 if moved => &[(a[0], ACCESS)],
+        0 | 17 if moved => &[(a[0], ACCESS)],
+        19 | 295 | 327 if result.is_ok() => &[(a[0], ACCESS)],
         1 | 18 | 20 | 296 | 328 if moved => &[(a[0], MODIFY)],
         40 if moved => &[(a[1], ACCESS), (a[0], MODIFY)],
         326 if moved => &[(a[0], ACCESS), (a[2], MODIFY)],
@@ -10690,6 +10689,14 @@ pub(crate) fn notify_descriptor(c: &Context<'_>, fd: u64, mask: u32) {
 /// [`notify_descriptor`] of an open file held as `d`, which may be one no
 /// descriptor holds any more (a file `io_uring` registered).
 pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
+    if let Some(told) = &d.told {
+        told.tell(mask);
+        return;
+    }
+    // One a fanotify event gave (`FMODE_NONOTIFY`), or that never tells.
+    if tells_as_made(d).is_some() {
+        return;
+    }
     if d.path.is_empty() || d.file.flags() & O_PATH != 0 || d.file.notify_event(mask) {
         return;
     }
@@ -10830,6 +10837,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         shown: None,
                         proc_view: None,
                         keeps: None,
+                        told: None,
                         opener: None,
                         mount_namespace: None,
                         file,
@@ -12065,7 +12073,11 @@ pub(crate) fn ftruncate_open(c: &mut Context<'_>, d: &Descriptor, len: u64) -> R
     if d.file.opened_to_write() && d.landlock & crate::landlock::TRUNCATE == 0 {
         return Err(Errno::EACCES);
     }
-    truncate_to(c, &d.file, len, true)
+    let cut = truncate_to(c, &d.file, len, true)?;
+    if let Some(told) = d.told.as_ref().filter(|_| in_proc(&d.path)) {
+        told.tell_change(crate::inotify::MODIFY);
+    }
+    Ok(cut)
 }
 fn truncate_to(
     c: &mut Context<'_>,
@@ -13556,6 +13568,7 @@ mod files_tests {
             shown: None,
             proc_view: None,
             keeps: None,
+            told: None,
             opener: None,
             mount_namespace: None,
             file: fs.open(p, 66, 0o600).unwrap(),
@@ -14040,6 +14053,7 @@ pub(crate) fn open_with(
                         shown: None,
                         proc_view: None,
                         keeps: None,
+                        told: None,
                         opener: None,
                         mount_namespace: None,
                         file,
@@ -14329,25 +14343,24 @@ pub(crate) fn open_with(
     match opened {
         Ok(((file, path), landlock, shown, keeps)) => {
             let cloexec = flags & 0x80000 != 0;
-            Ok((
-                fd,
-                Descriptor {
-                    shown,
-                    // The proc file system it came through, which calls on
-                    // it take again.
-                    proc_view: crate::proc_mounts::current()
-                        .filter(|_| Generated::of(&path).kernels()),
-                    keeps,
-                    opener: None,
-                    mount_namespace: None,
-                    path: kept_path(c, &*file, path),
-                    file,
-                    cloexec,
-                    opened: Some(asked & OPEN_SHOWN),
-                    listed: Arc::default(),
-                    landlock,
-                },
-            ))
+            let mut opened = Descriptor {
+                shown,
+                // The proc file system it came through, which calls on
+                // it take again.
+                proc_view: crate::proc_mounts::current().filter(|_| Generated::of(&path).kernels()),
+                keeps,
+                told: None,
+                opener: None,
+                mount_namespace: None,
+                path: kept_path(c, &*file, path),
+                file,
+                cloexec,
+                opened: Some(asked & OPEN_SHOWN),
+                listed: Arc::default(),
+                landlock,
+            };
+            opened.told = made_opened(c, &opened, flags);
+            Ok((fd, opened))
         }
         Err(error) => {
             if let Some(fd) = fd {
@@ -14356,6 +14369,113 @@ pub(crate) fn open_with(
             Err(error)
         }
     }
+}
+/// Tells the watches of the guest's open of `d` with `flags`, when it is a
+/// file the kernel makes in `/proc` or `/dev`, and gives what tells them
+/// the rest. None for `O_PATH`, which opens no file, and for a file that
+/// tells nothing on Linux ([`tells_as_made`]).
+fn made_opened(
+    c: &Context<'_>,
+    d: &Descriptor,
+    flags: u32,
+) -> Option<Arc<dyn crate::made_events::Tell>> {
+    use crate::made_events::Tell;
+    const O_TRUNC: u32 = 0o1000;
+    if flags & O_PATH != 0 || tells_as_made(d) != Some(true) {
+        return None;
+    }
+    let told = crate::made_events::Opened::new(c, d, flags);
+    told.tell(crate::inotify::OPEN);
+    if flags & O_TRUNC != 0 && in_proc(&d.path) {
+        told.tell_change(crate::inotify::MODIFY);
+    }
+    Some(Arc::new(told))
+}
+/// Whether `d`, if it is a file the kernel makes in `/proc` or `/dev`, tells
+/// watches of what is done with it: not a namespace's file nor a
+/// pseudo-terminal's master. None for any other file, and for one of the
+/// message queue file system, which is told of as others are.
+fn tells_as_made(d: &Descriptor) -> Option<bool> {
+    use crate::devices::Entry;
+    if in_proc(&d.path) {
+        return Some(!is_namespace(d));
+    }
+    if !d.path.starts_with(b"/dev") {
+        return None;
+    }
+    match crate::devices::entry(&d.path)? {
+        Entry::Mqueue | Entry::Queue => None,
+        Entry::Ptmx { .. } => Some(false),
+        _ => Some(true),
+    }
+}
+/// The device of the open file `file` the kernel made at `path`, in the proc
+/// file system `view` if not its own.
+pub(crate) fn made_device(
+    fs: &dyn FileSystem,
+    path: &[u8],
+    file: &dyn FileHandle,
+    view: Option<&crate::proc_mounts::View>,
+) -> u64 {
+    if !in_proc(path) {
+        return file
+            .mount_device()
+            .unwrap_or_else(|| fs.device_at(path, true));
+    }
+    let own = fs.device(b"/proc");
+    match (file.mount_device().unwrap_or(own), view) {
+        (device, Some(view)) if device == own => view.device,
+        (device, _) => device,
+    }
+}
+/// Whether `path` is of a file in a process's `net`, whose name leads to a
+/// new inode each time nothing holds the last one: a watch on it hears of
+/// no later open.
+pub(crate) fn in_net(path: &[u8]) -> bool {
+    path.windows(5).any(|part| part == b"/net/") && !path.starts_with(b"/proc/sys/")
+}
+/// The file system (`f_type`) of the file the kernel makes at `path`.
+pub(crate) fn made_kind(path: &[u8]) -> u64 {
+    use crate::devices::Entry;
+    if in_proc(path) {
+        return PROC_SUPER_MAGIC;
+    }
+    match crate::devices::entry(path) {
+        Some(Entry::Pts | Entry::Slave(_) | Entry::Ptmx { devpts: true }) => DEVPTS_SUPER_MAGIC,
+        _ => paludarium_vfs::TMPFS_MAGIC,
+    }
+}
+/// Fills number `n` with the slave `file` at `path` that an open with `flags`
+/// of its master's (`TIOCGPTPEER`) gave, at the place `shown` if its devpts
+/// is mounted elsewhere, and tells the watches of the slave.
+pub(crate) fn fill_peer(
+    c: &Context<'_>,
+    n: u32,
+    file: Arc<dyn FileHandle>,
+    (path, shown): (Vec<u8>, Option<Vec<u8>>),
+    flags: u32,
+) {
+    let mut d = Descriptor {
+        path,
+        shown,
+        ..Descriptor::unnamed(file, flags & 0x80000 != 0)
+    };
+    d.told = made_opened(c, &d, flags);
+    c.files.fill(n, d);
+}
+/// Opens the file the kernel makes at `path`, in the proc file system `view`
+/// or the kernel's own, for the descriptor a fanotify event gives.
+pub(crate) fn open_made(
+    c: &mut Context<'_>,
+    path: &[u8],
+    view: Option<Arc<crate::proc_mounts::View>>,
+    flags: u32,
+) -> Result<Arc<dyn FileHandle>, Errno> {
+    let before = crate::proc_mounts::current();
+    crate::proc_mounts::restore(view);
+    let opened = crate::page_cache::nonotify(flags, || open_path(c, path, flags, 0));
+    crate::proc_mounts::restore(before);
+    opened.map(|(file, _)| file)
 }
 /// Whether `p`, a path of `/proc` or `/dev` to be opened as a directory, is
 /// that of another file: a link of a process (`fd/N`, `exe`, `map_files`),
@@ -18593,6 +18713,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
             shown: None,
             proc_view: None,
             keeps: None,
+            told: None,
             opener: None,
             mount_namespace: None,
             file: Arc::new(crate::mqueue::MountedRoot::new(c)),
@@ -18611,6 +18732,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
         shown: None,
         proc_view: None,
         keeps: None,
+        told: None,
         opener: None,
         mount_namespace: None,
         file,
@@ -19768,7 +19890,7 @@ fn generated_may_open(
     }
 }
 /// The `stat` of `/proc/sysvipc`.
-fn sysvipc_stat() -> FileStat {
+pub(crate) fn sysvipc_stat() -> FileStat {
     FileStat {
         inode: crate::proc_inodes::top(b"sysvipc"),
         ..crate::proc::directory_stat()
@@ -19831,13 +19953,9 @@ impl ListedInodes {
         if crate::proc::is_sysvipc(path) {
             return top(Numbered::Sysvipc);
         }
-        let (pid, tid, rest) = proc_dentry(c, path)?;
-        let above = match rest.iter().rposition(|&b| b == b'/') {
-            Some(at) => crate::proc_inodes::of_task((pid, tid, &rest[..at])),
-            None if !rest.is_empty() => crate::proc_inodes::task(pid, tid),
-            None if tid.is_some() => crate::proc_inodes::of_task((pid, None, b"task")),
-            None => ROOT,
-        };
+        let dentry = proc_dentry(c, path)?;
+        let above = crate::proc_inodes::above(&dentry);
+        let (pid, _, rest) = dentry;
         let kind = match &rest[..] {
             b"task" => Numbered::Threads(pid),
             b"net" => {

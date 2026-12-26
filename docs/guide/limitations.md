@@ -2857,7 +2857,18 @@ still follow 7.0 and are moving to master
   descriptor where Linux's order follows the files' addresses, and numbers
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
-  a descriptor's place does not follow them.
+  a descriptor's place does not follow them. Being implemented: most
+  events of the message queue file system do not come, where Linux tells a
+  queue's watch and its directory's of each queue made, opened (by `mq_open`
+  too), read, changed, closed and removed; and a second
+  `inotify_add_watch` of a file of `/proc/<pid>/net` gives the first watch
+  again, where Linux, whose name leads to a new inode by then, makes another.
+- **`sendfile`, `splice` and `mmap` of the kernel's own files, in part**: being
+  implemented. From `/proc/<pid>/stat`, `comm` and the files of
+  `/proc/<pid>/net` they move bytes, where Linux gives `EINVAL`; `sendfile`
+  from `/dev/zero` or `/dev/full` is `EINVAL`, where Linux sends zeros; and
+  a `splice` from `/dev/null` gives 0, where Linux gives `EINVAL`. An `mmap` of
+  `/proc/loadavg` or `/proc/<pid>/net/dev` is `ENODEV`, where Linux gives `EIO`.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.

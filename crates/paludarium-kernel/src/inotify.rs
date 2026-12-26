@@ -447,7 +447,7 @@ impl Closing {
             };
             if !file.notify_event(told) {
                 notify.file_event(None, self.device, &self.node, mask, None, &|| {
-                    Arc::new(|_| Err(Errno::ENOENT)) as crate::fanotify::Opener
+                    Arc::new(|_: &mut Context<'_>, _| Err(Errno::ENOENT)) as crate::fanotify::Opener
                 });
             }
             return;
@@ -545,6 +545,7 @@ impl Named {
             kind: self.parent_kind,
             directory: true,
             regular: false,
+            unheard: false,
         })
     }
 }
@@ -557,6 +558,9 @@ pub(crate) struct Found {
     /// is a regular file.
     kind: u64,
     regular: bool,
+    /// Its own watches hear nothing of it, only its directory's: they are
+    /// on an inode its name led to before.
+    unheard: bool,
 }
 impl Found {
     fn of(device: u64, stat: &FileStat, kind: u64) -> Self {
@@ -566,6 +570,7 @@ impl Found {
             links: stat.links,
             kind,
             regular: stat.mode & 0o170000 == 0o100000,
+            unheard: false,
         }
     }
     fn object(self) -> crate::fanotify::Object {
@@ -574,6 +579,7 @@ impl Found {
             kind: self.kind,
             directory: self.directory,
             regular: self.regular,
+            unheard: self.unheard,
         }
     }
     fn isdir(self) -> u32 {
@@ -711,7 +717,9 @@ impl Notifier {
             if let Some(parent) = parent {
                 instance.report(parent.0, mask | file.isdir(), &parent.1.name, 0, unlinked);
             }
-            instance.report(file.key, mask | file.isdir(), b"", 0, unlinked);
+            if !file.unheard {
+                instance.report(file.key, mask | file.isdir(), b"", 0, unlinked);
+            }
         }
         // dnotify's marks, as `fsnotify_handle_event` tells them: the
         // directory's with the name, then the file's own.
@@ -722,7 +730,9 @@ impl Notifier {
                 true,
             );
         }
-        self.dn.event(file.key, mask | file.isdir(), false);
+        if !file.unheard {
+            self.dn.event(file.key, mask | file.isdir(), false);
+        }
         if self.fan.active() {
             let data = match path {
                 Some((path, mount, opener)) => crate::fanotify::Data::Path {
@@ -789,6 +799,7 @@ impl Notifier {
             links: 0,
             kind: paludarium_vfs::TMPFS_MAGIC,
             regular: true,
+            unheard: false,
         };
         if pending.insert(key, file).is_none() {
             self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -1056,6 +1067,36 @@ impl Notifier {
             path,
             special && content,
         );
+    }
+    /// An event of an open file the kernel makes at `path` (`fsnotify_file`),
+    /// in `directory` by the last name of it, or in none for the root of its
+    /// mount. `kind` is its file system (`f_type`), and `unheard` that its
+    /// own watches hear nothing. `opened` is what an event of the open file
+    /// itself has, its mount and its opener, and none for a change of the
+    /// file (`fsnotify_change`). The rest is as [`Self::file_event`] has it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn made_event(
+        &self,
+        path: &[u8],
+        directory: Option<Key>,
+        (device, stat): (u64, &FileStat),
+        kind: u64,
+        unheard: bool,
+        mask: u32,
+        opened: Option<(u64, &dyn Fn() -> crate::fanotify::Opener)>,
+    ) {
+        let mut file = Found::of(device, stat, kind);
+        file.unheard = unheard;
+        let name = split(path).map_or(&b""[..], |(_, name)| name);
+        let named = directory.map(|directory| Named {
+            parent: Some(directory),
+            parent_kind: kind,
+            name: name.to_vec(),
+            file: Some(file),
+        });
+        let special = !file.directory && !file.regular;
+        let path = opened.map(|(mount, opener)| (path, mount, opener));
+        self.child(named.as_ref(), file, mask, false, path, special);
     }
     /// The mask `set_times` reports (`fsnotify_change`): both times is
     /// `IN_ATTRIB`, only the access time `IN_ACCESS`, only the modification

@@ -288,6 +288,9 @@ pub(crate) struct Object {
     pub(crate) kind: u64,
     pub(crate) directory: bool,
     pub(crate) regular: bool,
+    /// Its own marks hear nothing of it: they are on an inode its name led
+    /// to before.
+    pub(crate) unheard: bool,
 }
 impl Object {
     pub(crate) fn of(key: Key, kind: u64, stat: &FileStat) -> Self {
@@ -296,6 +299,7 @@ impl Object {
             kind,
             directory: stat.mode & 0o170000 == 0o040000,
             regular: stat.mode & 0o170000 == 0o100000,
+            unheard: false,
         }
     }
     fn handle(self) -> Handle {
@@ -308,13 +312,14 @@ impl Object {
 /// read gives, with the flags `fanotify_init` gave: Linux's
 /// `dentry_open_nonotify` of the event's path, as a description of its own
 /// that tells no watch of anything.
-pub(crate) type Opener = Arc<dyn Fn(u32) -> Result<Arc<dyn FileHandle>, Errno> + Send + Sync>;
+pub(crate) type Opener =
+    Arc<dyn Fn(&mut Context<'_>, u32) -> Result<Arc<dyn FileHandle>, Errno> + Send + Sync>;
 
 /// An [`Opener`] of the file at `path` in `fs`, which a file the kernel
 /// does not keep as a description (a program exec runs) has.
 pub(crate) fn path_opener(fs: &Arc<dyn paludarium_vfs::FileSystem>, path: &[u8]) -> Opener {
     let (fs, path) = (Arc::clone(fs), path.to_vec());
-    Arc::new(move |flags| crate::page_cache::nonotify(flags, || fs.open(&path, flags, 0)))
+    Arc::new(move |_, flags| crate::page_cache::nonotify(flags, || fs.open(&path, flags, 0)))
 }
 
 /// What an event comes with, as `fsnotify`'s data types.
@@ -1550,7 +1555,7 @@ impl Group {
         for (i, m) in queue.marks.iter().enumerate() {
             match m.target {
                 Target::Inode(key) => {
-                    if key == object.key {
+                    if key == object.key && !object.unheard {
                         found[Iter::Inode as usize] = Some(i);
                     }
                     if let Some((other, iter)) = inode2
@@ -1949,6 +1954,7 @@ impl Group {
                         kind: m.kind,
                         directory: m.directory,
                         regular: false,
+                        unheard: false,
                     }
                     .handle();
                     let bytes: String = handle.bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -2539,7 +2545,8 @@ fn copy_event(
     let mut installed = Vec::new();
     if !unpriv && let Body::Path { path, opener, .. } = &event.body {
         // `dentry_open_nonotify`, which breaks the file's leases as any open.
-        let opened = crate::leases::breaking(c, group.event_flags, |_| opener(group.event_flags));
+        let opened =
+            crate::leases::breaking(c, group.event_flags, |c| opener(c, group.event_flags));
         let opened = opened.and_then(|file| {
             c.files.install_at(
                 file,

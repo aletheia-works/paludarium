@@ -1526,7 +1526,7 @@ pub(crate) fn entry(c: &Context<'_>, path: &[u8]) -> Option<Entry> {
 
 /// The entry `path` names, with `/proc/sys/net` that of `network`, which
 /// has none without one.
-fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> {
+pub(crate) fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> {
     if !path.starts_with(b"/proc/sys") {
         return None;
     }

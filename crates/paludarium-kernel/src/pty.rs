@@ -2536,8 +2536,7 @@ fn terminal_ioctl(
                     let path = format!("/dev/pts/{}", terminal.index).into_bytes();
                     let shown = devpts
                         .map(|dir| [&dir[..], format!("/{}", terminal.index).as_bytes()].concat());
-                    c.files
-                        .fill_shown(fd, slave, (path, shown), flags & 0x80000 != 0);
+                    crate::files::fill_peer(c, fd, slave, (path, shown), flags);
                     Ok(u64::from(fd))
                 }
                 Err(e) => {

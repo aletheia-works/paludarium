@@ -2290,7 +2290,7 @@ impl CoherentFile {
         let caches = Arc::clone(&self.caches);
         let device = self.device.copy();
         let key = self.key.get().copied();
-        Arc::new(move |flags| {
+        Arc::new(move |_, flags| {
             // `do_dentry_open`'s `break_lease`.
             if crate::leases::any(&caches) {
                 let known = key.unwrap_or_else(|| {

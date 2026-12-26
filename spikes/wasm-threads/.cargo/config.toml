@@ -6,6 +6,8 @@
 [build]
 target = "wasm32-unknown-unknown"
 rustflags = [
+  "-Z",
+  "unstable-target-features",
   "-C",
   "target-feature=+atomics,+bulk-memory,+mutable-globals",
   "-C",

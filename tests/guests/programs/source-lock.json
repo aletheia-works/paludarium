@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "toolchain": "nightly-2026-12-20",
+  "toolchain": "nightly-2026-12-26",
   "target": "x86_64-unknown-linux-musl",
   "aube": {"repository": "https://github.com/aubepkg/aube", "tag": "v2.13.0", "revision": "8c3f2dd20e4ce0c4933eebeef7b5e0d998c2a760", "lock_sha256": "d0ad9570616adb87de67a69b1bb833a51da69cbbe4d5d424d5e1ffe93075d2ab", "primer": "empty file, outside unmodified source tree"},
   "ripgrep": {"repository": "https://github.com/BurntSushi/ripgrep", "tag": "16.0.0", "revision": "669cb4c755db20b26c3af3d923c042ae224c7496", "lock_sha256": "4216c9689e2f80812a51abde30731dbbf5f36d404fda3945bb50f10973336361"},

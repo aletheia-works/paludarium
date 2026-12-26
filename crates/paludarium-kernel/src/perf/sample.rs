@@ -1197,10 +1197,11 @@ impl Event {
     /// The `sample_id` that `sample_id_all` puts after a record but a
     /// sample (`__perf_event__output_id_sample`), empty without it.
     pub(super) fn id_sample(&self, task: &Task<'_>) -> Vec<u8> {
-        self.id_sample_of(&task.who())
+        self.id_sample_of(&task.who(), self.stream_id)
     }
-    /// The same, of the thread `who` that writes the record.
-    pub(super) fn id_sample_of(&self, who: &Who) -> Vec<u8> {
+    /// The same, of the thread `who` that writes the record, by the event of
+    /// ID `stream`: this one, or one that a ring's worker inherited of it.
+    pub(super) fn id_sample_of(&self, who: &Who, stream: u64) -> Vec<u8> {
         let mut out = Vec::new();
         if !self.attr.flag(bit::SAMPLE_ID_ALL) {
             return out;
@@ -1216,7 +1217,7 @@ impl Event {
             put(&mut out, self.id);
         }
         if st & STREAM_ID != 0 {
-            put(&mut out, self.stream_id);
+            put(&mut out, stream);
         }
         if st & CPU != 0 {
             put(&mut out, u64::from(who.cpu));

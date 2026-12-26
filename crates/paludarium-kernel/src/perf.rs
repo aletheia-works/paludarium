@@ -27,7 +27,10 @@ mod side_band;
 
 pub(crate) use buffer::scheduled_in;
 pub(crate) use sample::{Task, Who, clock_due, overflow, samples_faults, sampling};
-pub(crate) use side_band::{Space, comm, comm_by_worker, namespaces, switched, switches, wanted};
+pub(crate) use side_band::{
+    Space, WorkerEvents, comm, comm_by_worker, inherited_by_worker, namespaces, switched, switches,
+    wanted,
+};
 
 use crate::ThreadGroup;
 use crate::syscalls::{Context, Outcome};
@@ -548,6 +551,11 @@ pub(crate) fn next_id() -> u64 {
     NEXT_ID.load(Ordering::Relaxed)
 }
 
+/// Takes it.
+fn take_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Pages an address space has pinned (`pinned_vm`) for other than a ring
 /// buffer, given back when this goes ([`Events::pin`]).
 pub(crate) struct PinnedPages {
@@ -953,7 +961,7 @@ impl Event {
         let sampler = lock(&top.sampler).inherited(top.counter);
         let child = Arc::new(Event {
             id: top.id,
-            stream_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            stream_id: take_id(),
             ns: Arc::clone(&top.ns),
             attr: top.attr,
             counter: top.counter,
@@ -1377,7 +1385,7 @@ fn open(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             return Err(Errno::EINVAL);
         }
     }
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = take_id();
     let event = Arc::new(Event {
         id,
         stream_id: id,

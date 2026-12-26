@@ -2451,27 +2451,27 @@ pub(crate) fn caller() -> (u32, u32) {
     (pid, tid)
 }
 thread_local! {
-    /// The credentials of the ring's worker that runs, if one does, and
-    /// since when there is one ([`as_worker`]).
-    static WORKER: std::cell::RefCell<Option<(crate::credentials::Credentials, u64)>> =
-        const { std::cell::RefCell::new(None) };
+    /// The ring's worker that runs, if one does ([`as_worker`]).
+    static WORKER: std::cell::RefCell<Option<Worker>> = const { std::cell::RefCell::new(None) };
 }
+/// The credentials and the perf events of a ring's worker.
+type Worker = (crate::credentials::Credentials, crate::perf::WorkerEvents);
 /// Runs `work` as Linux's `io-wq` worker would, a thread of the caller's
 /// process that is none of its own ([`calls`]), with the `credentials` of
-/// its request ([`caller_credentials`]). `since` is
-/// [`crate::io_uring::worker_since`]'s.
+/// its request ([`caller_credentials`]) and its `events`
+/// ([`crate::io_uring::worker_events`]).
 pub(crate) fn as_worker<R>(
     credentials: crate::credentials::Credentials,
-    since: u64,
+    events: crate::perf::WorkerEvents,
     work: impl FnOnce() -> R,
 ) -> R {
-    struct Ended(Option<(crate::credentials::Credentials, u64)>);
+    struct Ended(Option<Worker>);
     impl Drop for Ended {
         fn drop(&mut self) {
             WORKER.replace(self.0.take());
         }
     }
-    let _ended = Ended(WORKER.replace(Some((credentials, since))));
+    let _ended = Ended(WORKER.replace(Some((credentials, events))));
     work()
 }
 /// Whether thread `tid` itself runs the system call.
@@ -2575,11 +2575,12 @@ pub(crate) fn comm_writer(
         {
             let (_, writer) = caller();
             let (events, cpu) = (&processes.perf_events, caller_cpu());
-            if let Some(since) = WORKER.with_borrow(|worker| worker.as_ref().map(|w| w.1)) {
+            let inherited =
+                WORKER.with_borrow(|worker| worker.as_ref().map(|(_, own)| Arc::clone(own)));
+            if let Some(inherited) = inherited {
                 // A ring's worker has no number here, which 0 stands for.
                 let who = crate::perf::Who { pid, tid: 0, cpu };
-                let made = (writer, since);
-                crate::perf::comm_by_worker(events, &group, made, &who, (pid, tid), &name);
+                crate::perf::comm_by_worker(events, &inherited, &who, (pid, tid), &name);
             } else {
                 let who = crate::perf::Who {
                     pid,

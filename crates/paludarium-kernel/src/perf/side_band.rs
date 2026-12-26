@@ -149,13 +149,17 @@ impl Event {
     /// writes to; a wakeup it makes signals for `O_ASYNC` as one of a
     /// sample does (`perf_output_wakeup`'s `pending_kill`).
     pub(super) fn side_band(self: &Arc<Self>, kind: u32, misc: u16, body: &[u8], who: &Who) {
+        self.side_band_of(kind, misc, body, who, self.stream_id);
+    }
+    /// The same, by the event of ID `stream` ([`Self::id_sample_of`]).
+    fn side_band_of(self: &Arc<Self>, kind: u32, misc: u16, body: &[u8], who: &Who, stream: u64) {
         let Some(top) = self.top() else {
             return;
         };
         let Some(rb) = lock(&top.rb).clone() else {
             return;
         };
-        let trailer = self.id_sample_of(who);
+        let trailer = self.id_sample_of(who, stream);
         let size = 8 + body.len() + trailer.len();
         let mut record = Vec::with_capacity(size);
         header(&mut record, kind, misc, size);
@@ -191,24 +195,55 @@ pub(crate) fn comm(
     comm_from(events, group, who.tid, who, (pid, tid), name, exec);
 }
 
-/// The same, by a ring's worker `who` that thread `made_by` of `group` has:
-/// a thread it made, which inherited those of its events that a new thread
-/// inherits ([`super::clone`]) and that there were then, of a smaller ID
-/// than `since`, and is counted by no others but its CPU's.
+/// What a ring's worker inherited of the events of the thread that made it:
+/// for each the ID of that event and of the worker's own, which has the
+/// buffer and the state of the event opened.
+pub(crate) type WorkerEvents = Arc<[(u64, u64)]>;
+
+/// Those a worker that thread `tid` of `group` makes now inherits, as any
+/// thread it made would ([`super::inherit`]). No such events are kept, since
+/// there is no such task: only their IDs are.
+pub(crate) fn inherited_by_worker(events: &Events, group: &ThreadGroup, tid: u32) -> WorkerEvents {
+    if !wanted(events) {
+        return Arc::default();
+    }
+    lock(&events.lists)
+        .counting
+        .iter()
+        .filter_map(super::event)
+        .filter(|event| {
+            event.attr.flag(bit::INHERIT) && event.counts(group, tid) && !lock(&event.state).removed
+        })
+        .map(|event| (event.stream_id, super::take_id()))
+        .collect()
+}
+
+/// The same, by a ring's worker `who` that has the events `inherited`, and is
+/// counted by no others but its CPU's.
 pub(crate) fn comm_by_worker(
     events: &Events,
-    group: &ThreadGroup,
-    (made_by, since): (u32, u64),
+    inherited: &[(u64, u64)],
     who: &Who,
     (pid, tid): (u32, u32),
     name: &[u8],
 ) {
-    let inherited = |attr: &super::Attr| attr.flag(bit::COMM) && attr.flag(bit::INHERIT);
-    let mut told = on_cpu(events, who, |attr| attr.flag(bit::COMM));
-    let mut of_maker = of_task(events, group, made_by, who, inherited);
-    of_maker.retain(|event| event.stream_id < since);
-    told.extend(of_maker);
-    renamed(&told, who, (pid, tid), name, 0);
+    let told = on_cpu(events, who, |attr| attr.flag(bit::COMM));
+    renamed(&told, |event| event.stream_id, who, (pid, tid), name, 0);
+    if inherited.is_empty() {
+        return;
+    }
+    let own = |event: &Event| {
+        let own = inherited.iter().find(|own| own.0 == event.stream_id);
+        own.map_or(0, |own| own.1)
+    };
+    let told: Vec<_> = lock(&events.lists)
+        .counting
+        .iter()
+        .rev()
+        .filter_map(super::event)
+        .filter(|event| event.attr.flag(bit::COMM) && own(event) != 0 && takes(event, who))
+        .collect();
+    renamed(&told, own, who, (pid, tid), name, 0);
 }
 
 /// The same, to the events that count thread `counted` of `group`.
@@ -223,16 +258,24 @@ fn comm_from(
 ) {
     let misc = if exec { MISC_COMM_EXEC } else { 0 };
     let told = receivers(events, group, counted, who, |attr| attr.flag(bit::COMM));
-    renamed(&told, who, (pid, tid), name, misc);
+    renamed(&told, |event| event.stream_id, who, (pid, tid), name, misc);
 }
 
-/// Writes the `PERF_RECORD_COMM` of thread `tid`'s `name` to `told`.
-fn renamed(told: &[Arc<Event>], who: &Who, (pid, tid): (u32, u32), name: &[u8], misc: u16) {
+/// Writes the `PERF_RECORD_COMM` of thread `tid`'s `name` to `told`, each by
+/// the event of ID `stream`.
+fn renamed(
+    told: &[Arc<Event>],
+    stream: impl Fn(&Event) -> u64,
+    who: &Who,
+    (pid, tid): (u32, u32),
+    name: &[u8],
+    misc: u16,
+) {
     let name = padded(&name[..name.len().min(15)]);
     for event in told {
         let mut body = event.pid_tid_of(pid, tid).to_vec();
         body.extend_from_slice(&name);
-        event.side_band(RECORD_COMM, misc, &body, who);
+        event.side_band_of(RECORD_COMM, misc, &body, who, stream(event));
     }
 }
 

@@ -41,10 +41,9 @@ pub(crate) struct TaskContext {
     /// Those of them that are still open ([`Ring::open`]), or were as it
     /// first used another.
     open: Vec<Weak<()>>,
-    /// The ID the next perf event took as its io-wq made its first worker
-    /// ([`worker_since`]): none yet, or none left, as the last ring it had
-    /// used was closed.
-    worker: Option<u64>,
+    /// The perf events its io-wq's first worker has ([`worker_events`]), if
+    /// it was made: none is left once the last ring it had used is closed.
+    worker: Option<crate::perf::WorkerEvents>,
 }
 
 /// What a ring keeps for its threads' io-wqs.
@@ -126,15 +125,19 @@ pub(super) fn add_task(c: &Context<'_>, ring: &Ring) {
 }
 
 /// The running thread hands a request to its io-wq, whose first worker is
-/// made with the first: the ID the next perf event took then. The worker, a
-/// thread of the running one, inherited its events of a smaller ID alone
-/// ([`crate::perf::comm_by_worker`]).
-pub(crate) fn worker_since(c: &Context<'_>) -> u64 {
-    let now = crate::perf::next_id();
-    match c.inbox.task_work().context.as_mut() {
-        Some(context) => *context.worker.get_or_insert(now),
-        None => now,
+/// made with the first: the perf events that worker, a thread the running one
+/// made, inherited of it then ([`crate::perf::inherited_by_worker`]).
+pub(crate) fn worker_events(c: &Context<'_>) -> crate::perf::WorkerEvents {
+    let known = || c.inbox.task_work().context.as_ref()?.worker.clone();
+    if let Some(events) = known() {
+        return events;
     }
+    // Only the thread itself makes one, so none came in between.
+    let events = crate::perf::inherited_by_worker(&c.processes.perf_events, c.group, c.tid);
+    if let Some(context) = c.inbox.task_work().context.as_mut() {
+        context.worker = Some(Arc::clone(&events));
+    }
+    events
 }
 
 /// `IORING_REGISTER_IOWQ_MAX_WORKERS` (`io_register_iowq_max_workers`):

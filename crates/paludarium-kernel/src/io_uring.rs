@@ -82,7 +82,7 @@ mod waitid;
 mod workers;
 
 pub(crate) use register::Restrictions;
-pub(crate) use workers::worker_since;
+pub(crate) use workers::worker_events;
 mod splice;
 mod timeout;
 
@@ -431,6 +431,9 @@ struct RingPages {
     size: u64,
     /// The ring's inode, once a descriptor of the ring maps them.
     inode: Option<FileStat>,
+    /// [`Ring::open`] of the ring a mapping shows, which stays open as long
+    /// as the mapping does.
+    _open: Option<Arc<()>>,
 }
 /// The `stat` of the ring whose pages a mapping's `source` is, whose inode
 /// is its own.
@@ -555,7 +558,8 @@ pub(crate) struct Ring {
     eventfd: Mutex<Option<RingEventfd>>,
     /// Which ring it is, for the threads' contexts that name it.
     id: u64,
-    /// What goes with it, for the threads' contexts to see that it did.
+    /// What goes with it and its last mapping, for the threads' contexts to
+    /// see that it did.
     open: Arc<()>,
     /// Its threads' io-wqs' limits ([`workers`]).
     workers: Mutex<workers::RingWorkers>,
@@ -3295,7 +3299,7 @@ fn issue_link(
     let mut request = chain.remove(0);
     if forces_async(&request, &chain) {
         keep_credentials(c, &mut request, &mut chain);
-        worker_since(c);
+        worker_events(c);
     }
     // Its linked timeout starts as it is issued (`__io_prep_linked_timeout`).
     if has_link_timeout(&chain) {
@@ -5174,7 +5178,11 @@ fn put(p: &mut [u8], at: usize, value: u32) {
 /// ring's descriptor shares; a page past them raises `SIGBUS`.
 fn ring_pages(c: &Context<'_>, len: u64) -> Result<SharedPages, Errno> {
     let size = len.next_multiple_of(4096);
-    let pages = SharedPages::new().with_source(Arc::new(RingPages { size, inode: None }));
+    let pages = SharedPages::new().with_source(Arc::new(RingPages {
+        size,
+        inode: None,
+        _open: None,
+    }));
     let meter = c.mem.memory_meter();
     for key in (0..size).step_by(4096) {
         pages.fill(key, &[], meter.as_ref())?;
@@ -6637,6 +6645,7 @@ pub(crate) fn region(
         Some(size) => pages.with_source(Arc::new(RingPages {
             size,
             inode: Some(ring.stat),
+            _open: Some(Arc::clone(&ring.open)),
         })),
         None => pages,
     };

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -364,7 +365,9 @@ static void set(const char *path, const char *value) {
 /* Who hears of a name that a ring's worker writes, by what the event counts
    and how a new thread inherits it: one of each CPU, as an event that is
    inherited has no buffer otherwise. The worker's own name, and how many
-   workers there are, are not shown. */
+   workers there are, are not shown. A record tells the ID of the event opened
+   and, as its stream, that of the one that heard: the worker's own of an
+   inherited one. */
 enum { HEARD_CPUS = 64 };
 static const struct {
     const char *what;
@@ -379,18 +382,21 @@ static const struct {
     {"every task's", 0, 0, 1, 0},
     {"inherited, after a worker's first write", 1U << 1, 0, 0, 1},
     {"inherited, after its ring was closed", 1U << 1, 0, 0, 2},
+    {"inherited, after its ring was closed but stays mapped", 1U << 1, 0, 0, 3},
+    {"inherited, after its ring was closed with another open", 1U << 1, 0, 0, 4},
 };
 static void hears(int way) {
     pthread_t thread;
     char byte, path[2][64];
     char *shared[HEARD_CPUS];
+    uint64_t own[HEARD_CPUS];
     uint32_t process = (uint32_t)getpid();
     uint64_t event[16] = {1 | 128ULL << 32, 9};
     if (pipe2(started, O_CLOEXEC) || pipe2(ended, O_CLOEXEC)) _exit(3);
     if (pthread_create(&thread, NULL, waiting, NULL) || read(started[0], &byte, 1) != 1) _exit(4);
     int count = (int)sysconf(_SC_NPROCESSORS_CONF);
     if (count > HEARD_CPUS) count = HEARD_CPUS;
-    event[3] = 2; /* PERF_SAMPLE_TID */
+    event[3] = 2 | 1U << 6 | 1U << 9; /* PERF_SAMPLE_TID, ID, STREAM_ID */
     event[5] = hearers[way].flags | 1U << 9 | 1U << 18; /* comm, sample_id_all */
     long of = hearers[way].every_task ? -1 : hearers[way].of_thread ? thread_id : 0;
     snprintf(path[0], sizeof path[0], "/proc/self/task/%d/comm", getpid());
@@ -400,15 +406,21 @@ static void hears(int way) {
         if (asked(WRITE, fd, "early", 5, 0) != 5) _exit(8);
         close(fd);
         usleep(20000);
-        if (hearers[way].late == 2) {
-            tear_down();
-            usleep(100000);
+        __typeof__(ring) first = ring;
+        if (hearers[way].late == 2) tear_down();
+        if (hearers[way].late == 3) close(ring.fd);
+        if (hearers[way].late == 4) {
             if (set_up()) _exit(9);
+            munmap(first.shared, 4096);
+            munmap(first.entries, 4096);
+            close(first.fd);
         }
+        usleep(100000);
+        if ((hearers[way].late == 2 || hearers[way].late == 3) && set_up()) _exit(10);
     }
     for (long cpu = 0; cpu < count; cpu++) {
         int fd = (int)syscall(SYS_perf_event_open, event, of, cpu, -1L, 8L);
-        if (fd < 0) _exit(6);
+        if (fd < 0 || ioctl(fd, 0x80082407, &own[cpu])) _exit(6); /* PERF_EVENT_IOC_ID */
         shared[cpu] = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (shared[cpu] == MAP_FAILED) _exit(7);
     }
@@ -422,17 +434,20 @@ static void hears(int way) {
                 char *record = shared[cpu] + 4096 + at;
                 uint32_t type, whose[2], by[2];
                 uint16_t size;
+                uint64_t ids[2];
                 memcpy(&type, record, 4);
                 memcpy(&size, record + 6, 2);
                 memcpy(whose, record + 8, 8);
-                memcpy(by, record + size - 8, 8);
+                memcpy(by, record + size - 24, 8);
+                memcpy(ids, record + size - 16, 16);
                 if (type == 3 && !strcmp(record + 16, to ? "other" : "first")) {
                     names++;
-                    printf(" of the %s in %s by %s of %s",
+                    printf(" of the %s in %s by %s of %s, %s and %s",
                            whose[1] == process ? "leader" : whose[1] == (uint32_t)thread_id ? "thread" : "?",
                            whose[0] == process ? "its process" : "?",
                            by[1] == process ? "the leader" : by[1] == (uint32_t)thread_id ? "the thread" : "another",
-                           by[0] == process ? "its process" : "?");
+                           by[0] == process ? "its process" : "?", ids[0] == own[cpu] ? "its ID" : "another ID",
+                           ids[1] == own[cpu] ? "its stream" : ids[1] ? "another stream" : "no stream");
                 }
                 at += size;
                 if (!size) break;
@@ -465,7 +480,7 @@ int main(void) {
     for (int way = 0; way < 2; way++) in_child("another", as_another, way);
     for (int way = 0; way < 2; way++) in_child("uid_map", mapped, way);
     in_child("named", named, 0);
-    for (int way = 0; way < 8; way++) in_child("hears", hears, way);
+    for (int way = 0; way < 10; way++) in_child("hears", hears, way);
     in_child("beyond", beyond, 0);
     for (int way = 0; way < 3; way++) in_child("autogroup", limited, way);
     printf("end\n");

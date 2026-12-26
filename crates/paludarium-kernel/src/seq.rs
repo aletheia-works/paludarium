@@ -37,6 +37,11 @@ pub(crate) trait Records: Send + Sync {
             after
         }))
     }
+    /// What each read that makes records does first, about to make the one at
+    /// `index` (`start`): an error fails it.
+    fn start(&self, _index: u64) -> Result<(), Errno> {
+        Ok(())
+    }
     /// The records as they are now, for those whose `start` locks them until
     /// `stop`; otherwise each is as it is when it is reached.
     fn held(&self) -> Option<Box<dyn Records>> {
@@ -317,6 +322,7 @@ impl SeqFile {
     fn gather(&self, state: &mut State, wanted: usize) -> Result<(), Errno> {
         state.pending.clear();
         state.from = 0;
+        self.records.start(state.next)?;
         let held = self.records.held();
         let records = held.as_deref().unwrap_or(&*self.records);
         loop {
@@ -399,8 +405,12 @@ impl SeqFile {
         }
     }
     /// A read of some bytes at `from` in the open file's own `state`, which
-    /// leaves the position alone.
+    /// leaves the position alone. One with a read operation of its own makes
+    /// its text again for each, not only for one from the start.
     fn read_from(&self, state: &mut State, from: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        if !self.seq_opened {
+            state.walked = None;
+        }
         // Where the records are not read up to, they are walked there first,
         // as `seq_read_iter` does `traverse` when `ki_pos` is not
         // `read_pos`; a walk that fails starts over and fails the read.
@@ -459,6 +469,7 @@ impl SeqFile {
         if offset == 0 {
             return Ok(());
         }
+        self.records.start(state.next)?;
         let held = self.records.held();
         let records = held.as_deref().unwrap_or(&*self.records);
         let mut reached = 0;

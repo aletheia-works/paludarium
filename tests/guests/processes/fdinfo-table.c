@@ -238,13 +238,10 @@ static void without(int hold) {
 }
 /* The other files of a reaped one, and its directories: held, then opened
    again by the link. */
-/* `maps` (reads of a reaped one's) and how many links the directory of the
-   process has are left out: paludarium answers both in another way than Linux
-   ("being implemented" in docs/guide/limitations.md), of a process that is
-   there too for the links. */
+/* How many links the process's own directory has is told by proc-task-gone. */
 static void files_without(int hold) {
     static const char *const files[] = {
-        "stat", "comm", "status", "environ", "cmdline", "limits", "task/%d/comm", "", "fd", "fdinfo", "task", "net",
+        "stat", "comm", "status", "environ", "maps", "cmdline", "limits", "task/%d/comm", "", "fd", "fdinfo", "task", "net",
     };
     for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
         char path[128], name[64], link[64], b[4096];

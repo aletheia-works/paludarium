@@ -15352,7 +15352,7 @@ fn open_path(
         if let crate::proc::TaskEntry::Maps(kind) = path.entry {
             return Ok((
                 tasks::maps(
-                    &task,
+                    (&task, tasks::held(c.processes, &task, path.pid)),
                     kind,
                     flags,
                     tasks::reader_root(c, c.files.root()),
@@ -15485,6 +15485,8 @@ fn open_path(
             let directory = crate::proc::OwnDirectory::opened(flags, stat).of_task(held.clone());
             let directory = if path.entry == crate::proc::TaskEntry::Descriptors {
                 directory.counting(tasks::live_descriptors(held))
+            } else if path.entry == crate::proc::TaskEntry::Threads {
+                directory.with_threads(tasks::live_threads(held))
             } else {
                 directory
             };
@@ -15589,7 +15591,7 @@ fn open_path(
             crate::proc::OwnEntry::Directory => Arc::new(
                 crate::proc::OwnDirectory::opened(
                     flags,
-                    own_directory(crate::proc::directory_stat()),
+                    own_directory(crate::proc::task_directory_stat(false)),
                 )
                 .of_task(own_held(c))
                 .owned_by(tasks::own_live_owner(
@@ -15634,7 +15636,7 @@ fn open_path(
             crate::proc::OwnEntry::Maps
             | crate::proc::OwnEntry::Smaps
             | crate::proc::OwnEntry::SmapsRollup => Arc::new(crate::proc::maps_file(
-                c.mem.view(),
+                (Some(c.mem.view()), own_held(c)),
                 c.group.start_stack(),
                 flags,
                 tasks::reader_root(c, c.files.root()),
@@ -15648,7 +15650,7 @@ fn open_path(
             crate::proc::OwnEntry::NumaMaps => {
                 let view = c.processes.view(c.process.pid).ok_or(Errno(3))?;
                 Arc::new(crate::proc::numa_maps_file(
-                    c.mem.view(),
+                    (Some(c.mem.view()), own_held(c)),
                     c.group.start_stack(),
                     flags,
                     tasks::reader_root(c, c.files.root()),
@@ -18886,7 +18888,7 @@ fn other_generated_stat(
         ));
     }
     let stat = match entry {
-        crate::proc::OwnEntry::Directory => crate::proc::directory_stat(),
+        crate::proc::OwnEntry::Directory => crate::proc::task_directory_stat(false),
         // As Linux's `proc_fd_getattr`: its size is the number of open
         // descriptors.
         crate::proc::OwnEntry::Descriptors => FileStat {

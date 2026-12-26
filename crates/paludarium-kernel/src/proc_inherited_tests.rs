@@ -1163,3 +1163,122 @@ fn a_mount_that_is_gone_leaves_no_count_of_its_names() {
         assert_eq!(e.on(UMOUNT2, "/tmp/p", [0, 0]), 0);
     }
 }
+/// The maps of a process read as empty once it is a zombie, and as `ESRCH`
+/// once it was reaped; past its end one reads nothing.
+#[test]
+fn maps_are_gone_with_their_task() {
+    const READ: u64 = 0;
+    for file in ["maps", "smaps", "numa_maps", "smaps_rollup"] {
+        for late in [false, true] {
+            let mut e = Env::new();
+            let (mut other, pid) = child(&mut e);
+            let path = format!("/proc/{pid}/{file}");
+            if late {
+                end(&mut other);
+                if file == "smaps_rollup" {
+                    assert_eq!(e.on(OPEN, &path, [0, 0]), -3);
+                    continue;
+                }
+            }
+            let (held, ended) = (open(&mut e, &path, 0), open(&mut e, &path, 0));
+            let mut other = Some(other);
+            let read = |e: &mut Env, fd| e.call(READ, [fd, OUT, ROOM, 0, 0]);
+            while read(&mut e, ended) > 0 {}
+            if !late {
+                end(other.as_mut().unwrap());
+            }
+            // Its memory goes with it.
+            drop(other.take());
+            let empty = if file == "smaps_rollup" { -3 } else { 0 };
+            assert_eq!(e.call(PREAD, [held, OUT, ROOM, 0, 0]), empty, "{file}");
+            assert_eq!(read(&mut e, held), empty, "{file} {late}");
+            assert_eq!(e.call(WAIT4, [pid as u64, 0, 0, 0, 0]), pid);
+            let from = open(&mut e, "/proc/self/maps", 0);
+            assert!(read(&mut e, from) > 0);
+            assert_eq!(e.call(PREAD, [held, OUT, ROOM, 0, 0]), -3, "{file} {late}");
+            assert_eq!(e.call(LSEEK, [ended, 0, 0, 0, 0]), 0, "{file} {late}");
+            assert_eq!(read(&mut e, ended), -3, "{file} {late}");
+        }
+    }
+}
+/// A file whose read is not `seq_file`'s is made again for a read that goes on
+/// too, and the others give what they have made.
+#[test]
+fn a_read_that_goes_on_after_the_end_of_the_task() {
+    const READ: u64 = 0;
+    let rows = [
+        ("cmdline", -3),
+        ("coredump_filter", -3),
+        ("loginuid", -3),
+        ("oom_adj", -3),
+        ("oom_score_adj", -3),
+        ("sessionid", -3),
+        ("stat", 1),
+        ("status", 1),
+        ("limits", 1),
+    ];
+    let mut e = Env::new();
+    let (mut other, pid) = child(&mut e);
+    let held = rows.map(|(name, _)| open(&mut e, &format!("/proc/{pid}/{name}"), 0));
+    for fd in held {
+        e.call(READ, [fd, OUT, 1, 0, 0]);
+    }
+    let offsets = open(&mut e, &format!("/proc/{pid}/timens_offsets"), 0);
+    assert!(e.call(PREAD, [offsets, OUT, 64, 0, 0]) > 0);
+    end(&mut other);
+    assert_eq!(e.call(PREAD, [offsets, OUT, 64, 0, 0]), 0);
+    assert_eq!(e.call(WAIT4, [pid as u64, 0, 0, 0, 0]), pid);
+    assert_eq!(e.call(PREAD, [offsets, OUT, 64, 0, 0]), -3);
+    for ((name, gives), fd) in rows.into_iter().zip(held) {
+        assert_eq!(e.call(READ, [fd, OUT, 1, 0, 0]), gives, "{name}");
+    }
+}
+/// `st_nlink` of a process's directories counts those in them, a `task`'s its
+/// threads.
+#[test]
+fn a_tasks_directories_count_the_ones_in_them() {
+    let links = |e: &mut Env, call, of: u64| {
+        assert_eq!(e.call(call, [of, OUT, 0, 0, 0]), 0);
+        e.m.read_u64(GuestAddr(OUT + 16)).unwrap()
+    };
+    let mut e = Env::new();
+    let (mut other, pid) = child(&mut e);
+    let rows = |of: String, all: u64| {
+        [
+            (of.clone(), 8),
+            (format!("{of}/task"), all),
+            (format!("{of}/fd"), 2),
+            (format!("{of}/fdinfo"), 2),
+            (format!("{of}/ns"), 2),
+        ]
+    };
+    let mut held = Vec::new();
+    let own = [
+        ("/proc/thread-self".into(), 6),
+        ("/proc/self/task/1".into(), 6),
+    ];
+    let another = [(format!("/proc/{pid}/task/{pid}"), 6)];
+    let all = rows("/proc/self".into(), 3);
+    for (path, count) in all
+        .into_iter()
+        .chain(rows(format!("/proc/{pid}"), 3))
+        .chain(own)
+        .chain(another)
+    {
+        let at = e.put(0, &path);
+        assert_eq!(links(&mut e, STAT, at), count, "{path}");
+        let fd = open(&mut e, &path, 0);
+        assert_eq!(links(&mut e, FSTAT, fd), count, "{path}");
+        held.push((path, count, fd));
+    }
+    end(&mut other);
+    assert_eq!(e.call(WAIT4, [pid as u64, 0, 0, 0, 0]), pid);
+    for (path, count, fd) in held {
+        if path.ends_with("/fd") && path.contains(&pid.to_string()) {
+            continue;
+        }
+        let gone = path == format!("/proc/{pid}/task");
+        let count = if gone { 2 } else { count };
+        assert_eq!(links(&mut e, FSTAT, fd), count, "{path}, held");
+    }
+}

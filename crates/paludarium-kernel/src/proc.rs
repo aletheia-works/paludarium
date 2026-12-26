@@ -1650,6 +1650,23 @@ pub(crate) fn directory_stat() -> FileStat {
         ..FileStat::default()
     }
 }
+/// The `stat` of the directory of a process, or of a `thread`: beside `.` and
+/// its name above, each directory in it links it, `fd`, `fdinfo`, `net` and
+/// `ns`, and a process's `map_files` and `task`.
+pub(crate) fn task_directory_stat(thread: bool) -> FileStat {
+    FileStat {
+        links: if thread { 6 } else { 8 },
+        ..directory_stat()
+    }
+}
+/// The `stat` of a process's `task` with the directories of `threads`, none
+/// once the process was reaped.
+pub(crate) fn threads_stat(threads: u64) -> FileStat {
+    FileStat {
+        links: 2 + threads,
+        ..directory_stat()
+    }
+}
 
 /// The links in [`root_stat`], which stand for as many as there are when a
 /// program is told of them (`files::shown`), however it names the root.
@@ -1867,6 +1884,8 @@ pub(crate) struct OwnDirectory {
     /// How many descriptors its task has open, for a task's `fd`
     /// ([`Self::counting`]).
     counting: Option<LiveCount>,
+    /// How many threads its process has, for `task` ([`Self::with_threads`]).
+    threads: Option<LiveCount>,
     /// Whether it is one of `/dev` or `/dev/pts` ([`Self::of_devices`]).
     devices: bool,
     /// Its inode ([`Self::of_inode`]).
@@ -1874,7 +1893,8 @@ pub(crate) struct OwnDirectory {
 }
 /// The owner of a process's directory as it is now.
 pub(crate) type LiveOwner = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
-/// How many descriptors a task has open now, none once it is gone.
+/// How many descriptors a task has open now, or how many threads a process
+/// has, none once it is gone.
 pub(crate) type LiveCount = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 /// The `stat` of a directory as it is now.
 pub(crate) type LiveStat = Arc<dyn Fn() -> FileStat + Send + Sync>;
@@ -1891,6 +1911,7 @@ impl OwnDirectory {
             live: None,
             task: None,
             counting: None,
+            threads: None,
             inode: None,
             devices: false,
         }
@@ -1929,6 +1950,13 @@ impl OwnDirectory {
     pub(crate) fn counting(self, count: LiveCount) -> Self {
         Self {
             counting: Some(count),
+            ..self
+        }
+    }
+    /// The same, a process's `task`, whose `fstat` counts its threads.
+    pub(crate) fn with_threads(self, count: LiveCount) -> Self {
+        Self {
+            threads: Some(count),
             ..self
         }
     }
@@ -2003,8 +2031,13 @@ impl FileHandle for OwnDirectory {
             Some(owner) => owner(),
             None => (stat.uid, stat.gid),
         };
+        let links = match &self.threads {
+            Some(count) => threads_stat(count().unwrap_or(0)).links,
+            None => stat.links,
+        };
         Ok(FileStat {
             size,
+            links,
             uid,
             gid,
             ..stat
@@ -2428,6 +2461,16 @@ impl Held {
             tasks: [process, processes.task_ref(tid)],
             named: process,
             owners: [(0, 0); 2],
+        }
+    }
+    /// Of no table: never gone.
+    #[cfg(test)]
+    pub(crate) fn of_none() -> Self {
+        Self {
+            processes: std::sync::Weak::new(),
+            tasks: Default::default(),
+            named: Default::default(),
+            owners: Default::default(),
         }
     }
     /// The same, below the directory at the top of `/proc` of `named`.
@@ -3117,7 +3160,10 @@ pub(crate) type Policies = Box<dyn Fn(u64, u64) -> Vec<(u64, u64, String)> + Sen
 /// they were when it was opened. `smaps_rollup` is one record, made at its
 /// first read, as Linux's `single_open` makes it.
 struct Maps {
-    memory: MemoryView,
+    /// None for one opened of a task with no memory left.
+    memory: Option<MemoryView>,
+    /// The task it was opened of.
+    task: Held,
     start_stack: u64,
     kind: MapsKind,
     /// The root of whoever reads, from which file names are shown.
@@ -3126,23 +3172,42 @@ struct Maps {
     policies: Option<Policies>,
 }
 impl crate::seq::Records for Maps {
+    /// `ESRCH` once the task was reaped, but for what is past its end;
+    /// `smaps_rollup` once its memory is gone too.
+    fn start(&self, next: u64) -> Result<(), Errno> {
+        const ESRCH: Errno = Errno(3);
+        if next == MAPS_END {
+            return Ok(());
+        }
+        let empty = || match &self.memory {
+            Some(memory) => memory.mappings().is_none(),
+            None => true,
+        };
+        if self.task.gone() || self.kind == MapsKind::Rollup && empty() {
+            return Err(ESRCH);
+        }
+        Ok(())
+    }
     /// The line of the VMA at `next` or after it, and where the next starts.
     fn record(&self, next: u64) -> Result<Option<(Vec<u8>, u64)>, Errno> {
         if next == MAPS_END {
             return Ok(None);
         }
+        let Some(memory) = &self.memory else {
+            return Ok(None);
+        };
         if self.kind == MapsKind::Rollup {
-            return Ok((next == 0).then(|| (rollup_lines(&self.memory), MAPS_END)));
+            return Ok((next == 0).then(|| (rollup_lines(memory), MAPS_END)));
         }
         // `numa_maps` shows none of the gate area, which has no `mm`
         // (`show_numa_map`).
         if let (MapsKind::NumaMaps, Some(policies)) = (self.kind, &self.policies) {
-            let Some(vma) = self.memory.vma_from(next) else {
+            let Some(vma) = memory.vma_from(next) else {
                 return Ok(None);
             };
             let mut lines = Vec::new();
             for (start, end, policy) in policies(vma.start, vma.end) {
-                let usage = self.memory.usage(start, end).unwrap_or_default();
+                let usage = memory.usage(start, end).unwrap_or_default();
                 lines.extend_from_slice(&numa_line(
                     &vma,
                     start,
@@ -3156,17 +3221,17 @@ impl crate::seq::Records for Maps {
         }
         // The gate area comes after the last VMA, while there is a space
         // (`proc_get_vma`).
-        let (vma, after) = match self.memory.vma_from(next) {
+        let (vma, after) = match memory.vma_from(next) {
             Some(vma) => {
-                let after = self.memory.vma_from(vma.end);
+                let after = memory.vma_from(vma.end);
                 (vma, after.map_or(crate::vsyscall::START, |v| v.start))
             }
-            None if self.memory.mappings().is_some() => (crate::vsyscall::vma(), MAPS_END),
+            None if memory.mappings().is_some() => (crate::vsyscall::vma(), MAPS_END),
             None => return Ok(None),
         };
         let mut line = map_line(&vma, self.start_stack, &(self.root)());
         if self.kind == MapsKind::Smaps {
-            let usage = self.memory.usage(vma.start, vma.end).unwrap_or_default();
+            let usage = memory.usage(vma.start, vma.end).unwrap_or_default();
             line.extend_from_slice(&smap_lines(&vma, usage));
         }
         Ok(Some((line, after)))
@@ -3182,7 +3247,7 @@ pub(crate) type ReaderRoot = Box<dyn Fn() -> Vec<u8> + Send + Sync>;
 /// from the root `root` gives at each read, the reader's, as Linux's
 /// `seq_file_path` takes `current`'s root.
 pub(crate) fn maps_file(
-    memory: MemoryView,
+    (memory, task): (Option<MemoryView>, Held),
     start_stack: u64,
     flags: u32,
     root: ReaderRoot,
@@ -3191,6 +3256,7 @@ pub(crate) fn maps_file(
 ) -> crate::seq::SeqFile {
     let maps = Maps {
         memory,
+        task,
         start_stack,
         kind,
         root,
@@ -3202,7 +3268,7 @@ pub(crate) fn maps_file(
 /// `/proc/<pid>/numa_maps` of `memory`, as [`maps_file`] makes the others,
 /// with the task's memory `policies`.
 pub(crate) fn numa_maps_file(
-    memory: MemoryView,
+    (memory, task): (Option<MemoryView>, Held),
     start_stack: u64,
     flags: u32,
     root: ReaderRoot,
@@ -3211,6 +3277,7 @@ pub(crate) fn numa_maps_file(
 ) -> crate::seq::SeqFile {
     let maps = Maps {
         memory,
+        task,
         start_stack,
         kind: MapsKind::NumaMaps,
         root,
@@ -3827,7 +3894,7 @@ mod tests {
         mem.map(at(0x7fff0000), 0x1000, Prot::READ_WRITE, MappingKind::Stack)
             .unwrap();
         let file = maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0x7fff0800,
             0,
             Box::new(|| b"/".to_vec()),
@@ -4171,7 +4238,7 @@ mod tests {
         mem.write(GuestAddr(0x7000), b"x").unwrap();
         // The last page has a policy of its own, which cuts the line.
         let file = numa_maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0x7fff0800,
             0,
             Box::new(|| b"/".to_vec()),
@@ -4229,7 +4296,7 @@ mod tests {
         )
         .unwrap();
         let file = maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0x7fff0800,
             0,
             Box::new(|| b"/".to_vec()),
@@ -4314,7 +4381,7 @@ mod tests {
         .unwrap();
         let rollup = |mem: &AddressSpace| {
             let file = maps_file(
-                mem.view(),
+                (Some(mem.view()), Held::of_none()),
                 0x7fff0800,
                 0,
                 Box::new(|| b"/".to_vec()),
@@ -4444,7 +4511,7 @@ mod tests {
         map(0x10000);
         map(0x30000);
         let file = maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0,
             0,
             Box::new(|| b"/".to_vec()),
@@ -4480,7 +4547,7 @@ mod tests {
             .unwrap();
         }
         let file = maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0,
             0,
             Box::new(|| b"/".to_vec()),
@@ -4508,7 +4575,7 @@ mod tests {
         assert_eq!(file.write(b"x"), Err(Errno::EBADF));
         assert_eq!(
             maps_file(
-                mem.view(),
+                (Some(mem.view()), Held::of_none()),
                 0,
                 2,
                 Box::new(|| b"/".to_vec()),
@@ -4526,7 +4593,7 @@ mod tests {
         mem.map_shared(None, 0x1000, Prot::READ, MappingKind::Anonymous)
             .unwrap();
         let file = maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0,
             0,
             Box::new(|| b"/".to_vec()),

@@ -229,6 +229,13 @@ fn shown(
     })
 }
 
+/// How many threads process `pid` of `group` has as Linux counts them: a
+/// leader that ended before the others until they all have, and one for a
+/// zombie.
+fn threads_of(group: &crate::ThreadGroup, pid: u32) -> usize {
+    let leader_gone = !group.has_member(pid);
+    (group.active_threads() + usize::from(leader_gone)).max(1)
+}
 impl Task {
     /// Its process has not ended.
     fn live(&self) -> bool {
@@ -274,8 +281,7 @@ impl Task {
     /// zombie process counts as one.
     fn threads(&self) -> usize {
         if self.live() {
-            let leader_gone = !self.view.group.has_member(self.pid);
-            (self.view.group.active_threads() + usize::from(leader_gone)).max(1)
+            threads_of(&self.view.group, self.pid)
         } else {
             1
         }
@@ -579,6 +585,16 @@ pub(super) fn live_descriptors(held: crate::proc::Held) -> crate::proc::LiveCoun
         processes.descriptors_of(pid, tid)
     })
 }
+/// How many threads the process `held` keeps has at each `fstat` of its
+/// `task`; none once it was reaped.
+pub(super) fn live_threads(held: crate::proc::Held) -> crate::proc::LiveCount {
+    std::sync::Arc::new(move || {
+        let processes = held.upgrade()?;
+        let (pid, _) = held.ids();
+        let view = processes.view(pid)?;
+        Some(threads_of(&view.group, pid) as u64)
+    })
+}
 /// The task's open descriptors, none once it has ended.
 pub(super) fn descriptors(task: &Task) -> Vec<(u32, super::Descriptor)> {
     if task.holds() {
@@ -874,39 +890,21 @@ pub(super) fn mounts(task: &Task) -> Option<super::MountView> {
 /// `flags`, its files named from the reader's `root` as Linux's
 /// `seq_file_path` names them; empty once it has ended, as Linux's
 /// `m_start` finds no `mm` (`smaps_rollup`'s open is `ESRCH` then,
-/// [`check`]).
+/// [`check`]), and `ESRCH` once `held` finds it reaped.
 pub(super) fn maps(
-    task: &Task,
+    (task, held): (&Task, crate::proc::Held),
     kind: crate::proc::MapsKind,
     flags: u32,
     root: crate::proc::ReaderRoot,
     owner: crate::proc::Owner,
 ) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
-    match task.memory() {
-        Some(memory) if kind == crate::proc::MapsKind::NumaMaps => {
-            std::sync::Arc::new(crate::proc::numa_maps_file(
-                memory.clone(),
-                task.start_stack(),
-                flags,
-                root,
-                policies(&task.view.group, task.tid),
-                owner,
-            ))
-        }
-        Some(memory) => std::sync::Arc::new(crate::proc::maps_file(
-            memory.clone(),
-            task.start_stack(),
-            flags,
-            root,
-            kind,
-            owner,
-        )),
-        None => std::sync::Arc::new(
-            crate::proc::GeneratedFile::open(Vec::new(), flags)
-                .with_stat(crate::proc::stat(0))
-                .with_owner(owner),
-        ),
-    }
+    let of = (task.memory().cloned(), held);
+    std::sync::Arc::new(if kind == crate::proc::MapsKind::NumaMaps {
+        let policies = policies(&task.view.group, task.tid);
+        crate::proc::numa_maps_file(of, task.start_stack(), flags, root, policies, owner)
+    } else {
+        crate::proc::maps_file(of, task.start_stack(), flags, root, kind, owner)
+    })
 }
 /// The memory policies of thread `tid` of `group` and of its address
 /// space's ranges, as `numa_maps` shows them at each read.
@@ -1187,7 +1185,7 @@ pub(super) fn gone_stat(
         _ => return None,
     };
     let (stat, root) = match last {
-        None => (crate::proc::directory_stat(), true),
+        None => (crate::proc::task_directory_stat(!below.is_empty()), true),
         Some(b"task") if below.len() == 1 => (crate::proc::directory_stat(), false),
         Some(b"net" | b"fdinfo") => (crate::proc::directory_stat(), false),
         Some(b"map_files") => (crate::proc::descriptors_stat(), false),
@@ -1637,6 +1635,10 @@ pub(super) fn timens_offsets(
         let weak = weak.clone();
         std::sync::Arc::new(move || {
             let now = AtRead::find(&weak, which)?;
+            // One that ended, though not reaped, has no `nsproxy`.
+            if now.view.zombie || !now.view.group.has_member(tid) {
+                return Ok(Vec::new());
+            }
             let (monotonic, boottime) = namespace(&now).offsets.get();
             let line = |name: &str, offset: i64| {
                 let seconds = offset.div_euclid(1_000_000_000);
@@ -2380,8 +2382,9 @@ pub(super) fn stat(
     follow: bool,
 ) -> Result<(FileStat, u64, u32), Errno> {
     let stat = match entry {
-        TaskEntry::Directory | TaskEntry::Threads => crate::proc::directory_stat(),
-        TaskEntry::ThreadLink if follow => crate::proc::directory_stat(),
+        TaskEntry::Directory => crate::proc::task_directory_stat(task.thread),
+        TaskEntry::ThreadLink if follow => crate::proc::task_directory_stat(true),
+        TaskEntry::Threads => crate::proc::threads_stat(task.threads() as u64),
         TaskEntry::Net => crate::proc::directory_stat(),
         TaskEntry::NetLink if follow => crate::proc::directory_stat(),
         // Root's, as Linux's `proc_symlink` makes it.

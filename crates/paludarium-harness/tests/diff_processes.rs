@@ -1286,6 +1286,8 @@ mod linux {
         // Lowers its OOM score, takes other users' credentials and makes user
         // namespaces.
         proc_ring => ("proc-ring", "proc-ring", root),
+        // An ended task's files are root's.
+        proc_task_gone => ("proc-task-gone", "proc-task-gone", root),
         // Writes files of /proc that only root may, and makes user namespaces.
         proc_vectors => ("proc-vectors", "proc-vectors", root),
         // Mounts proc file systems in PID namespaces of its own, which

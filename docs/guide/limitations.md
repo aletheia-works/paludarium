@@ -2219,6 +2219,12 @@ still follow 7.0 and are moving to master
   without them, so reading finds none (`ENODATA`) and writing gives `EOPNOTSUPP`.
   In memory, a file's `system.*` attributes do not exist (`EOPNOTSUPP`), so it
   has no POSIX ACLs (`system.posix_acl_access`) where tmpfs has them.
+- **Names past a link in `/proc`**: a call that makes, moves or removes a name
+  past such a link does not judge `.`, `..` or a slash in or after the path,
+  the permissions there, or a read-only mount in every case as Linux does. An
+  `lstat`, and an `open` with `O_CREAT | O_NOFOLLOW`, of a symbolic link that
+  leads there, with `/.` after it, is `ENOENT` whatever is there. All are being
+  implemented.
 - **A rename of or onto `..`, and unnamed files in `/dev` and `/proc`**:
   `rename` of or onto a path that ends in `..` gives `EINVAL`, `EISDIR` or
   `ENOTEMPTY`, where Linux gives `EBUSY`. An `open` with `O_TMPFILE` of `/dev`

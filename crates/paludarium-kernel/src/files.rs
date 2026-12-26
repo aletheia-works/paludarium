@@ -16370,7 +16370,7 @@ fn linked_generated(
         return Ok((stat, device, block_size, target));
     }
     // A link of `/proc` on the way led out of the generated files.
-    let (stat, device) = metadata_on(c, &target, follow).map_err(|_| error)?;
+    let (stat, device) = metadata_on(c, &target, follow).map_err(|e| past(e, error))?;
     Ok((stat, device, path_block_size(&target), target))
 }
 /// The generated path a symbolic link on the way of `p` leads to
@@ -16384,6 +16384,11 @@ fn generated_target(
     error: Errno,
 ) -> Result<Vec<u8>, Errno> {
     generated_target_as(c, &c.process.credentials, p, follow, error)
+}
+/// What the lookup of the file a link led to tells by `e`, of a path whose
+/// own lookup gave `error`: that a file is no directory, else `error`.
+fn past(e: Errno, error: Errno) -> Errno {
+    if e == Errno::ENOTDIR { e } else { error }
 }
 /// [`generated_target`], searching with `credentials`.
 fn generated_target_as(
@@ -16413,7 +16418,7 @@ fn generated_target_as(
             c.files
                 .fs()
                 .metadata(&target, true)
-                .map_err(|_| error)?
+                .map_err(|e| past(e, error))?
                 .mode
         };
         if mode & 0o170000 != 0o040000 {

@@ -478,6 +478,77 @@ fn an_open_that_makes_goes_on_from_a_descriptor_s_directory() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+/// A slash or a dot after a file asks for a directory there (`ENOTDIR`), also
+/// where a symbolic link leads to it through one of `/proc`, by whose text or
+/// after which it is.
+#[test]
+fn what_is_after_a_file_past_a_descriptor_asks_for_a_directory() {
+    const PAST: [(&str, u64, u64); 10] = [
+        ("stat", 4, DATA + 0x5000),
+        ("lstat", 6, DATA + 0x5000),
+        ("access", 21, 0),
+        ("truncate", 76, 0),
+        ("chmod", CHMOD, 0o600),
+        ("statfs", 137, DATA + 0x5000),
+        ("chdir", 80, 0),
+        ("open", OPEN, 0),
+        ("O_PATH", OPEN, O_PATH),
+        ("O_DIRECTORY", OPEN, DIRECTORY),
+    ];
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/dir", [0o755, 0]), 0);
+    assert!(e.on(OPEN, "/tmp/dir/f", [0o100, 0o600]) >= 0);
+    assert_eq!(e.two(SYMLINK, "f/", "/tmp/dir/to-f"), 0);
+    let dir = e.on(OPEN, "/tmp/dir", [DIRECTORY, 0]);
+    let mut wrong = Vec::new();
+    // A directory is there, by a call that follows no last link too.
+    assert_eq!(
+        e.two(SYMLINK, &format!("/proc/self/fd/{dir}"), "/tmp/to-dir"),
+        0
+    );
+    for (name, made) in [("to-dir", ELOOP), ("to-dir/", EISDIR)] {
+        let name = format!("/tmp/{name}");
+        let got = [
+            e.on(6, &name, [DATA + 0x5000, 0]),
+            e.on(OPEN, &name, [0o100 | NOFOLLOW, 0o600]),
+        ];
+        if got != [0, made] {
+            wrong.push(format!("{name}: {got:?}, not [0, {made}]"));
+        }
+    }
+    for after in ["/f", "/f/", "/f/.", "/f/./", "/to-f", "/to-f/", "/to-f/."] {
+        let to = format!("/proc/self/fd/{dir}{after}");
+        assert_eq!(e.two(SYMLINK, &to, "/tmp/link"), 0);
+        assert_eq!(e.two(SYMLINK, "link/", "/tmp/chain"), 0);
+        for name in [&*to, "/tmp/link", "/tmp/link/", "/tmp/link/.", "/tmp/chain"] {
+            // What is after the file: nothing by the first name and link.
+            if after == "/f" && (name == to || name == "/tmp/link") {
+                continue;
+            }
+            for (call, number, argument) in PAST {
+                // In progress: a `.` after a last link does not have it followed.
+                if call == "lstat" && name.ends_with("/.") {
+                    continue;
+                }
+                // The link itself is there.
+                let itself = name == "/tmp/link" || name == "/tmp/chain" || name.ends_with("to-f");
+                let expected = if call == "lstat" && itself {
+                    0
+                } else {
+                    ENOTDIR
+                };
+                let got = e.on(number, name, [argument, 0]).min(0);
+                if got != expected {
+                    wrong.push(format!("{call} {name} to {after}: {got}, not {expected}"));
+                }
+            }
+        }
+        for link in ["/tmp/link", "/tmp/chain"] {
+            assert_eq!(e.on(87, link, [0, 0]), 0);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
 /// Slashes after a name, however many, in the path or in a link's text, count
 /// once the directory the name is in is found: before that, the walk tells
 /// what is wrong with the way there, to root and to a user.

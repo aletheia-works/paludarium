@@ -19,6 +19,8 @@
 #include <stdio.h>
 /* mkdir and chmod */
 #include <sys/stat.h>
+/* statfs */
+#include <sys/vfs.h>
 /* The file system contexts. */
 #include <sys/syscall.h>
 /* The names put together. */
@@ -338,6 +340,55 @@ static int past_descriptors(const char *who) {
     return status ? 16 : 0;
 }
 
+/* What is after a file, by a link's text or after the link, past a descriptor
+   of the file's directory: each call, by the text itself, a link to it, that
+   with a slash or a dot after it, and a link to the link with a slash. */
+static int after_files(void) {
+    static const char *const after[] = {"", "/f", "/f/", "/f/.", "/f/./", "/to-f", "/to-f/", "/to-f/."};
+    static const char *const names[] = {"", "to", "to/", "to/.", "chain"};
+    static const int flags[] = {O_RDONLY, O_PATH, O_DIRECTORY, O_CREAT | O_NOFOLLOW};
+    int dir = open("shut/dir", O_RDONLY | O_DIRECTORY), here = open(".", O_RDONLY | O_DIRECTORY);
+    int file = openat(dir, "f", O_RDWR | O_CREAT, 0600);
+    if (dir < 0 || here < 0 || file < 0 || symlinkat("f/", dir, "to-f")) return 18;
+    for (size_t a = 0; a < sizeof after / sizeof *after; a++) {
+        char to[64];
+        sprintf(to, "/proc/self/fd/%d%s", dir, after[a]);
+        if (symlink(to, "to") || symlink("to/", "chain")) return 19;
+        for (size_t n = 0; n < sizeof names / sizeof *names; n++) {
+            const char *at = n ? names[n] : to;
+            struct stat stat_now;
+            struct statfs system;
+            printf("  %s by %s:", after[a], n ? at : "the text");
+            printf(" %d", error(stat(at, &stat_now)));
+            /* Left out, as limitations.md says: a dot after a link. */
+            if (!strcmp(at, "to/.")) printf(" -");
+            else printf(" %d", error(lstat(at, &stat_now)));
+            printf(" %d", error(access(at, F_OK)));
+            printf(" %d", error(truncate(at, 0)));
+            printf(" %d", error(chmod(at, 0755)));
+            printf(" %d", error(statfs(at, &system)));
+            printf(" %d", error(chdir(at)));
+            if (fchdir(here)) return 20;
+            for (size_t i = 0; i < sizeof flags / sizeof *flags; i++) {
+                if (flags[i] & O_NOFOLLOW && !strcmp(at, "to/.")) {
+                    printf(" -");
+                    continue;
+                }
+                int fd = open(at, flags[i], 0600);
+                printf(" %d", error(fd));
+                if (fd >= 0) close(fd);
+            }
+            printf("\n");
+        }
+        unlink("to");
+        unlink("chain");
+    }
+    close(file);
+    close(here);
+    close(dir);
+    return 0;
+}
+
 int main(void) {
     static const char *const mounts[] = {"/dev/pts", "/dev", "/proc"};
     char directory[] = "/tmp/links-XXXXXX";
@@ -371,6 +422,9 @@ int main(void) {
         return 17;
     int unread = past_descriptors("root");
     if (!unread) unread = past_descriptors("user");
+    if (unread) return unread;
+    printf("after files\n");
+    unread = after_files();
     if (unread) return unread;
     printf("read-only\n");
     symlink("/dev/pts", "link");

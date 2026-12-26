@@ -1748,6 +1748,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   振る舞います。読むと見つからず（`ENODATA`）、書くと `EOPNOTSUPP` です。メモリ上では、
   `system.*` の属性はなく（`EOPNOTSUPP`）、tmpfs にはある POSIX ACL
   （`system.posix_acl_access`）もありません。
+- **`/proc` のリンクの先の名前**：`/proc` のリンクの先で名前を作る、動かす、消す呼び出しは、パスの途中や
+  末尾の `.`、`..`、スラッシュ、リンクの先の権限、読み取り専用のマウントを、Linux と同じように
+  判定しないことがあります。リンクの先へ続くシンボリックリンクに `/.` を付けた `lstat` と、
+  `O_CREAT | O_NOFOLLOW` 付きの `open` は、そこに何があっても `ENOENT` になります。どれも実装中です。
 - **`..` の名前を変えること、`/dev` と `/proc` の名前のないファイル**：`..` で終わるパスの、
   またはそこへの `rename` は、`EINVAL`、`EISDIR`、`ENOTEMPTY` のどれかになります。Linux では
   `EBUSY` です。`O_TMPFILE` で `/dev` を `open` すると `EOPNOTSUPP` になりますが、Linux では

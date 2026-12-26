@@ -2148,8 +2148,9 @@ impl NamespacedFs {
         if !self.table.numbers.binds.load(Ordering::SeqCst) {
             return None;
         }
-        // Most names removed are no mount's root, which needs no walk to tell.
-        let name = last_name(path);
+        // Most names removed are no mount's root, which needs no walk to tell
+        // unless a host may take the two for one name.
+        let name = last_name(path).filter(|_| !self.spellings().any());
         let named = |e: &Entry| e.token.last.get().is_some() && last_name(&e.root) == name;
         let tables = self.table.numbers.tables();
         if name.is_some() && !(tables.iter()).any(|t| t.table().snapshot().iter().any(named)) {

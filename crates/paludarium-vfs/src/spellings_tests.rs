@@ -133,6 +133,27 @@ fn what_a_bind_mount_shows_is_found_by_every_spelling() {
     );
 }
 
+/// A call that removes what a bind mount shows is told so by any spelling of
+/// it: a list of the mounts marks it at once, and its last status is kept.
+#[test]
+fn a_bind_mounts_source_is_removed_by_every_spelling() {
+    for call in ["unlink", "rename"] {
+        let (fs, _) = machine();
+        put(&fs, "/data/file", b"shown");
+        put(&fs, "/tmp/to", b"");
+        fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
+        put(&fs, "/data/file", b"longer than then");
+        match call {
+            "unlink" => fs.unlink(b"/data/FILE", false).unwrap(),
+            _ => fs.rename(b"/data/FILE", b"/data/gone").unwrap(),
+        }
+        let root = fs.mounts().pop().unwrap().root;
+        let deleted = root.ends_with(b"//deleted");
+        assert_eq!(deleted, call == "unlink", "{call}: {root:?}");
+        assert_eq!(fs.metadata(b"/tmp/to", true).unwrap().size, 16, "{call}");
+    }
+}
+
 /// The host takes the new spelling on, and the mounts on and below the name
 /// go with it.
 #[test]

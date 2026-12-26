@@ -43,6 +43,6 @@ fn cwd_dot_components() {
 #[test]
 fn cwd_symlink_directory() {
     let mut files = fixture();
-    files.fs().symlink(b"/app", b"/link").unwrap();
+    files.fs().whole().symlink(b"/app", b"/link").unwrap();
     assert!(files.set_current_directory(b"/link").is_ok());
 }

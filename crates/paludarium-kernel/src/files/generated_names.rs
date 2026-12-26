@@ -17,6 +17,7 @@ use crate::permissions::{MAY_EXEC, MAY_WRITE, permission};
 use crate::syscalls::Context;
 use paludarium_host::FileStat;
 use paludarium_types::Errno;
+use paludarium_vfs::Route;
 
 const DIRECTORY: u32 = 0o040000;
 const TYPE: u32 = 0o170000;
@@ -50,9 +51,9 @@ enum Holder {
 /// A name the call takes: its directory, the path to it and how it ends.
 struct Name {
     /// The directory, normalized, from the machine's root.
-    dir: Vec<u8>,
+    dir: Route,
     /// The name's own path, without the slashes it ends in.
-    path: Vec<u8>,
+    path: Route,
     last: Last,
     /// The path ends in a slash.
     trailing: bool,
@@ -74,8 +75,8 @@ fn name(raw: &[u8], p: &[u8]) -> Option<Name> {
     let dir = parent(&path)?;
     let holder = holder(&dir)?;
     Some(Name {
-        dir,
-        path,
+        dir: Route::from_root(dir),
+        path: Route::from_root(path),
         last,
         trailing: raw.len() > raw_end,
         holder,
@@ -304,7 +305,7 @@ pub(crate) fn remove(c: &Context<'_>, raw: &[u8], p: &[u8], directory_call: bool
         // `may_delete_dentry` in the root's directory, then the mount on
         // the name: `unlink` finds a directory (`EISDIR`), `rmdir` a mount
         // point (`EBUSY`).
-        return Some(match c.files.fs().metadata(top, true) {
+        return Some(match c.files.fs().metadata(&Route::from_root(top), true) {
             Err(e) => e,
             Ok(stat) => permission(&c.process.credentials, &stat, MAY_WRITE | MAY_EXEC)
                 .err()
@@ -474,8 +475,8 @@ pub(crate) fn link_from(
     follow: bool,
 ) -> Option<Result<(), Errno>> {
     holder_of(old)?;
-    let old = paludarium_vfs::normalize_path(old).ok()?;
-    let raw = if raw.is_empty() { &old } else { raw };
+    let old = Route::from_root(paludarium_vfs::normalize_path(old).ok()?);
+    let raw = if raw.is_empty() { &old[..] } else { raw };
     // A name root added to `/dev`, which is found as any other.
     if name(raw, &old).is_some_and(|name| added(c, &name)) {
         return None;
@@ -499,8 +500,8 @@ pub(crate) fn link_from(
 /// when neither is.
 pub(crate) fn rename(
     c: &Context<'_>,
-    (old_raw, old): (&[u8], &[u8]),
-    (new_raw, new): (&[u8], &[u8]),
+    (old_raw, old): (&[u8], &Route),
+    (new_raw, new): (&[u8], &Route),
     flags: u32,
 ) -> Option<Result<u64, Errno>> {
     let old_name = name(old_raw, old);
@@ -546,17 +547,20 @@ pub(crate) fn rename(
 /// mount on `/proc` or `/dev` (`EBUSY`).
 fn renamed_top(
     c: &Context<'_>,
-    (old_raw, old): (&[u8], &[u8]),
-    (new_raw, new): (&[u8], &[u8]),
+    (old_raw, old): (&[u8], &Route),
+    (new_raw, new): (&[u8], &Route),
     flags: u32,
 ) -> Result<u64, Errno> {
     let creds = &c.process.credentials;
     let fs = c.files.fs();
-    let normal = |p: &[u8]| paludarium_vfs::normalize_path(p).unwrap_or_else(|_| p.to_vec());
+    let normal = |p: &Route| p.normalized().unwrap_or_else(|_| p.clone());
     let (old, new) = (normal(old), normal(new));
     elsewhere(c, &old)?;
     elsewhere(c, &new)?;
-    let (old_dir, new_dir) = (parent(&old).ok_or(EBUSY)?, parent(&new).ok_or(EBUSY)?);
+    let (old_dir, new_dir) = (
+        Route::from_root(parent(&old).ok_or(EBUSY)?),
+        Route::from_root(parent(&new).ok_or(EBUSY)?),
+    );
     if device(c, &old_dir) != device(c, &new_dir) {
         return Err(EXDEV);
     }
@@ -570,7 +574,7 @@ fn renamed_top(
             EBUSY
         });
     }
-    let stat_of = |p: &[u8], raw: &[u8]| -> Option<FileStat> {
+    let stat_of = |p: &Route, raw: &[u8]| -> Option<FileStat> {
         // `/sys` is a mount of the table, not a generated directory.
         let generated = top(raw, p).and_then(|_| {
             generated_stat(c, p, false)
@@ -599,7 +603,7 @@ fn renamed_top(
     if new_file.is_some() && old == new {
         return Ok(0);
     }
-    let writable = |dir: &[u8]| -> Result<(), Errno> {
+    let writable = |dir: &Route| -> Result<(), Errno> {
         permission(creds, &fs.metadata(dir, true)?, MAY_WRITE | MAY_EXEC)
     };
     writable(&old_dir)?;
@@ -626,7 +630,7 @@ fn elsewhere(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
     let Some(dir) = parent(&p[..end]) else {
         return Ok(());
     };
-    let stat = c.files.fs().metadata(&dir, true)?;
+    let stat = c.files.fs().metadata(&Route::from_root(dir), true)?;
     if stat.mode & TYPE != DIRECTORY {
         return Err(Errno::ENOTDIR);
     }
@@ -730,12 +734,12 @@ pub(crate) fn mounted_directory(p: &[u8]) -> bool {
 
 /// The look-up of what the `.` or `..` that `p` ends in comes after: it must
 /// be a directory that is there (`/dev/none/..`).
-fn before_dots(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
+fn before_dots(c: &Context<'_>, p: &Route) -> Result<(), Errno> {
     let end = crate::permissions::trimmed(p);
     // A path whose dots the walk took out already is where they led.
     match end.iter().rposition(|&b| b == b'/') {
         Some(slash) if slash > 0 && matches!(last_of(p), Last::Dot | Last::DotDot) => {
-            let (stat, ..) = super::named(c, &end[..slash], true)?;
+            let (stat, ..) = super::named(c, &p.prefix(slash), true)?;
             is_directory(&stat).then_some(()).ok_or(Errno::ENOTDIR)
         }
         _ => Ok(()),
@@ -761,7 +765,7 @@ pub(crate) fn create_of_directory(raw: &[u8], exclusive: bool) -> Errno {
 /// one that is not there is `ENOENT` in `/proc`, which makes no file. None
 /// for an open that goes on: a file that is there and no directory, without
 /// `O_EXCL`, or a name in `/dev` the kernel does not make ([`added`]).
-pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> Option<Errno> {
+pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &Route, flags: u32) -> Option<Errno> {
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
     const O_NOFOLLOW: u32 = 0o400000;

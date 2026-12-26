@@ -642,7 +642,12 @@ fn an_open_refused_by_a_remount_leaves_no_new_file() {
                     });
                     let got = e.on(OPEN, &file, [flags, 0o600]);
                     crate::page_cache::BEFORE_WRITER.with(|before| before.borrow_mut().take());
-                    let found = e.k.files.fs().metadata(file.as_bytes(), false).is_ok();
+                    let found =
+                        e.k.files
+                            .fs()
+                            .whole()
+                            .metadata(file.as_bytes(), false)
+                            .is_ok();
                     let done = *done.lock().unwrap();
                     if there && flags & O_EXCL != 0 {
                         assert_eq!(got, -17, "{label}");

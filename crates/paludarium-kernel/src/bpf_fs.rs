@@ -6,6 +6,7 @@
 //! with a dot that is not there (`bpf_lookup`). A mount of it is
 //! [`crate::mounts`]'.
 use paludarium_types::Errno;
+use paludarium_vfs::Route;
 
 use crate::syscalls::Context;
 
@@ -33,19 +34,18 @@ pub(crate) fn holds(c: &Context<'_>, p: &[u8], follow: bool) -> bool {
 }
 
 /// `p`'s directory and its last name.
-fn split(p: &[u8]) -> (Vec<u8>, &[u8]) {
-    let p = p.strip_suffix(b"/").unwrap_or(p);
+fn split(whole: &Route) -> (Route, &[u8]) {
+    let p = whole.strip_suffix(b"/").unwrap_or(whole);
     match p.iter().rposition(|&b| b == b'/') {
-        Some(0) => (b"/".to_vec(), &p[1..]),
-        Some(at) => (p[..at].to_vec(), &p[at + 1..]),
-        None => (b"/".to_vec(), p),
+        Some(at) => (whole.prefix(at.max(1)), &p[at + 1..]),
+        None => (Route::from_root("/"), p),
     }
 }
 
 /// `bpf_lookup`: in a BPF file system's directory with any mode bits
 /// (`S_IALLUGO`, whoever looks), a name with a dot that is not there is
 /// `EPERM`, as it keeps such names for itself.
-pub(crate) fn lookup(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
+pub(crate) fn lookup(c: &Context<'_>, p: &Route) -> Result<(), Errno> {
     let (dir, name) = split(p);
     if name == b"." || name == b".." || !name.contains(&b'.') {
         return Ok(());
@@ -118,7 +118,8 @@ pub(crate) fn pin(
     let creds = &c.process.credentials;
     let found = crate::permissions::search(c, creds, dir, &raw, false)?;
     let p = c.files.named(dir, raw.clone())?;
-    let (_, name) = split(&raw);
+    let raw_name = Route::from_root(&raw[..]);
+    let (_, name) = split(&raw_name);
     if name == b"." || name == b".." {
         return Err(Errno::EEXIST);
     }

@@ -16,6 +16,7 @@ use crate::sockets::SocketPairEnd;
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
+use paludarium_vfs::Route;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -507,7 +508,7 @@ fn path_of(name: &[u8]) -> Vec<u8> {
     name.iter().copied().take_while(|&b| b != 0).collect()
 }
 /// The socket file at `path` with inode `inode`, as [`Names`] keys it.
-fn inode(c: &Context<'_>, path: &[u8], inode: u64) -> Inode {
+fn inode(c: &Context<'_>, path: &Route, inode: u64) -> Inode {
     (c.files.fs().device(path), inode)
 }
 

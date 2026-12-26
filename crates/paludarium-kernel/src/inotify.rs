@@ -14,7 +14,7 @@ use crate::fasync::{FileOwner, Notice, Reason, Registration};
 use crate::namespace_counts::{Counted, Item};
 use crate::page_cache::{Key, PageCaches, Place};
 use crate::syscalls::{Context, Outcome};
-use paludarium_host::{FileHandle, FileStat, HostFs};
+use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
 use paludarium_vfs::FileSystem;
 use std::cell::Cell;
@@ -587,7 +587,7 @@ impl Found {
 
 /// `path` with every symbolic link of it resolved, as
 /// [`crate::files::resolved`] gives it, in the file system `fs`.
-fn resolved(fs: &dyn HostFs, path: &[u8]) -> Option<Vec<u8>> {
+fn resolved(fs: &dyn FileSystem, path: &[u8]) -> Option<Vec<u8>> {
     crate::files::resolved_in(fs, path)
 }
 /// `path`'s directory and last name; none for the root.

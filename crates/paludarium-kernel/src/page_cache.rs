@@ -12,7 +12,7 @@ use crate::inotify::Notifier;
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs};
 use paludarium_mmu::{FileSize, MemoryMeter, SharedPages};
 use paludarium_types::{Errno, PAGE_SIZE};
-use paludarium_vfs::{FileSystem, MountPoint};
+use paludarium_vfs::{FileSystem, HeldMount, MountPoint};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -480,7 +480,7 @@ fn below<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
 
 /// `path` with the directories above its last name resolved, as the entry a
 /// rename or a removal changes: none for the root or a missing directory.
-fn entry_path(fs: &dyn HostFs, path: &[u8]) -> Option<Vec<u8>> {
+fn entry_path(fs: &dyn FileSystem, path: &[u8]) -> Option<Vec<u8>> {
     let trimmed = path.trim_suffix(b"/");
     let at = trimmed.iter().rposition(|&b| b == b'/')?;
     let name = &trimmed[at + 1..];
@@ -2736,6 +2736,16 @@ impl FileSystem for CoherentFs {
             whole: Arc::clone(&self.whole),
             caches: Arc::clone(&self.caches),
         }))
+    }
+    fn below(&self, mount: &HeldMount, start: &[u8]) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(CoherentFs {
+            inner: self.inner.below(mount, start)?,
+            whole: Arc::clone(&self.whole),
+            caches: Arc::clone(&self.caches),
+        }))
+    }
+    fn above(&self, mount: &HeldMount, place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {
+        self.inner.above(mount, place)
     }
     fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(CoherentFs {

@@ -29,6 +29,7 @@
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
+use paludarium_vfs::Route;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -146,10 +147,10 @@ impl Domain {
     /// What each layer allows of the file system rights `wanted` to one who
     /// is at all of `places`: what it does not handle, and what its rules on
     /// them add up to. Looks at no more of them than it takes.
-    fn rights<'a>(
+    fn rights(
         &self,
         identity: Identity<'_>,
-        places: impl Iterator<Item = &'a [u8]>,
+        places: impl Iterator<Item = Route>,
         wanted: u64,
     ) -> Vec<u64> {
         let mut rights: Vec<u64> = self.0.iter().map(|l| wanted & !l.files).collect();
@@ -157,7 +158,7 @@ impl Domain {
             if rights.iter().all(|r| *r == wanted) {
                 break;
             }
-            let Some(object) = identity(place) else {
+            let Some(object) = identity(&place) else {
                 continue;
             };
             for (right, layer) in rights.iter_mut().zip(&self.0) {
@@ -167,8 +168,8 @@ impl Domain {
         rights
     }
     /// What all the layers allow of `wanted` on the file at `path`.
-    fn allowed(&self, identity: Identity<'_>, path: &[u8], wanted: u64) -> u64 {
-        let rights = self.rights(identity, upwards(path), wanted);
+    fn allowed(&self, identity: Identity<'_>, path: &Route, wanted: u64) -> u64 {
+        let rights = self.rights(identity, upwards(path.clone()), wanted);
         rights.iter().fold(wanted, |all, r| all & r)
     }
 }
@@ -277,24 +278,21 @@ pub(crate) fn may_trace(tracer: &Landlock, tracee: &Landlock) -> bool {
 }
 
 /// The parent directory of an absolute, normalised path; `/` is its own.
-pub(crate) fn parent(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|&b| b == b'/') {
-        Some(0) | None => b"/",
-        Some(i) => &path[..i],
-    }
+pub(crate) fn parent(path: &Route) -> Route {
+    path.parent()
 }
 
 /// `path` and the directories above it, up to `/`.
-fn upwards(path: &[u8]) -> impl Iterator<Item = &[u8]> {
-    std::iter::successors(Some(path), |&at| (at != b"/").then(|| parent(at)))
+fn upwards(path: Route) -> impl Iterator<Item = Route> {
+    std::iter::successors(Some(path), |at| (*at != b"/").then(|| at.parent()))
 }
 
 /// How a check names the object at a resolved path.
-type Identity<'a> = &'a dyn Fn(&[u8]) -> Option<Object>;
+type Identity<'a> = &'a dyn Fn(&Route) -> Option<Object>;
 
 /// `request` on the file or directory at the resolved path `path`, `EACCES`
 /// when a layer does not allow it.
-pub(crate) fn check(c: &Context<'_>, path: &[u8], request: u64) -> Result<(), Errno> {
+pub(crate) fn check(c: &Context<'_>, path: &Route, request: u64) -> Result<(), Errno> {
     check_with(
         &c.process.credentials.landlock,
         &|p| crate::files::identity(c, p),
@@ -307,7 +305,7 @@ pub(crate) fn check(c: &Context<'_>, path: &[u8], request: u64) -> Result<(), Er
 pub(crate) fn check_with(
     landlock: &Landlock,
     identity: Identity<'_>,
-    path: &[u8],
+    path: &Route,
     request: u64,
 ) -> Result<(), Errno> {
     match &landlock.0 {
@@ -320,12 +318,12 @@ pub(crate) fn check_with(
 /// `path` and which a thread in `server` made (`EACCES`): each layer that
 /// handles `RESOLVE_UNIX` has to allow it there, unless the server is inside
 /// that layer.
-pub(crate) fn resolve_unix(c: &Context<'_>, path: &[u8], server: &Landlock) -> Result<(), Errno> {
+pub(crate) fn resolve_unix(c: &Context<'_>, path: &Route, server: &Landlock) -> Result<(), Errno> {
     let Some(domain) = c.process.credentials.landlock.on_files() else {
         return Ok(());
     };
-    let identity = |p: &[u8]| crate::files::identity(c, p);
-    let rights = domain.rights(&identity, upwards(path), RESOLVE_UNIX);
+    let identity = |p: &Route| crate::files::identity(c, p);
+    let rights = domain.rights(&identity, upwards(path.clone()), RESOLVE_UNIX);
     let mut layers = rights.iter().zip(&domain.0);
     if layers.all(|(right, layer)| *right != 0 || server.inside(layer)) {
         Ok(())
@@ -341,7 +339,7 @@ pub(crate) fn resolve_unix(c: &Context<'_>, path: &[u8], server: &Landlock) -> R
 /// for a thread without a domain.
 pub(crate) fn open(
     c: &Context<'_>,
-    path: &[u8],
+    path: &Route,
     stat: &FileStat,
     read: bool,
     write: bool,
@@ -546,7 +544,7 @@ impl Move {
 
 /// One of the two names of a move between directories.
 struct End<'a> {
-    path: &'a [u8],
+    path: &'a Route,
     /// The rights to make and remove names that the move needs in its
     /// directory.
     needs: u64,
@@ -560,8 +558,8 @@ struct End<'a> {
 pub(crate) fn moved(
     c: &Context<'_>,
     how: Move,
-    (old, old_stat): (&[u8], &FileStat),
-    (new, new_stat): (&[u8], Option<&FileStat>),
+    (old, old_stat): (&Route, &FileStat),
+    (new, new_stat): (&Route, Option<&FileStat>),
 ) -> Result<(), Errno> {
     let landlock = &c.process.credentials.landlock;
     let Some(domain) = landlock.on_files() else {
@@ -580,9 +578,9 @@ pub(crate) fn moved(
         }
     };
     let arriving = arriving | made(old_stat);
-    let identity = |p: &[u8]| crate::files::identity(c, p);
+    let identity = |p: &Route| crate::files::identity(c, p);
     if parent(old) == parent(new) {
-        return check_with(landlock, &identity, parent(new), leaving | arriving);
+        return check_with(landlock, &identity, &parent(new), leaving | arriving);
     }
     let from = End {
         path: old,
@@ -594,7 +592,7 @@ pub(crate) fn moved(
         needs: arriving,
         leaves: new_stat.filter(|_| how == Move::Exchange),
     };
-    let mount = c.files.fs().mount_root(parent(new));
+    let mount = c.files.fs().mount_root(&parent(new));
     between(domain, &identity, &mount, &from, &to)
 }
 
@@ -611,9 +609,9 @@ fn between(
 ) -> Result<(), Errno> {
     // What the rules on the root allow does not say that a file on another
     // mount had a right, so it is apart from what those below it allow.
-    let root: &[u8] = b"/";
+    let root = Route::from_root("/");
     let below = |end: &End<'_>| {
-        let places = upwards(parent(end.path)).filter(|&p| p != root || mount == root);
+        let places = upwards(parent(end.path)).filter(|p| *p != b"/" || mount == b"/");
         domain.rights(identity, places, FS)
     };
     let (at_a, at_b) = (below(a), below(b));
@@ -631,7 +629,7 @@ fn between(
     let gains = |end: &End<'_>, here: &[u64], there: &[u64]| {
         end.leaves.is_some_and(|stat| {
             let counts = if is_directory(stat) { FS } else { ACCESS_FILE };
-            let own = domain.rights(identity, std::iter::once(end.path), FS);
+            let own = domain.rights(identity, std::iter::once(end.path.clone()), FS);
             let had = here.iter().zip(&own).map(|(x, y)| x | y);
             there.iter().zip(had).any(|(t, h)| t & !h & counts != 0)
         })

@@ -1113,5 +1113,5 @@ mod operations;
 mod pending;
 mod route;
 use pending::Pending;
-pub use route::{Route, Walks};
+pub use route::{OfFiles, Route, Walks};
 mod spellings;

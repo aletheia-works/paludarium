@@ -103,7 +103,7 @@ fn a_call_keeps_its_root() {
     assert_eq!(path(files), b"/name");
     other.set_root(b"/tmp/b".to_vec()).unwrap();
     assert_eq!(
-        (path(files), files.root()),
+        (path(files).into_shown(), files.root()),
         (b"/name".to_vec(), b"/".to_vec())
     );
     files.call_ends();
@@ -258,7 +258,8 @@ fn a_call_reads_the_working_directory_with_its_own_mount() {
         let mut mixed = 0;
         for _ in 0..20_000 {
             files.call_begins();
-            mixed += usize::from(!places.contains(&files.cwd_place().unwrap()));
+            let (cwd, on) = files.cwd_place().unwrap();
+            mixed += usize::from(!places.contains(&(cwd.into_shown(), on)));
         }
         over.store(true, Ordering::Relaxed);
         assert_eq!(mixed, 0);

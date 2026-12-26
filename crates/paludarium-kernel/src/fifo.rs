@@ -7,6 +7,7 @@ use crate::sockets::{PipeEnd, Stamp};
 use crate::syscalls::Context;
 use paludarium_host::{ClockId, FileHandle, FileStat};
 use paludarium_types::Errno;
+use paludarium_vfs::Route;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -76,7 +77,7 @@ pub(crate) fn set_attributes(c: &Context<'_>, key: (u64, u64), node: &FileStat) 
 /// watches hear of the open once it is done, and later of its close.
 pub(crate) fn open(
     c: &mut Context<'_>,
-    path: &[u8],
+    path: &Route,
     key: (u64, u64),
     node: &FileStat,
     flags: u32,
@@ -88,14 +89,14 @@ pub(crate) fn open(
     let mount = c.files.fs().held_mount(path, true);
     // That keeps its mount and itself in use too, whatever has its name by the
     // time the open is over.
-    let in_use = crate::page_cache::InUse::at(&*c.files.fs(), path);
+    let in_use = crate::page_cache::InUse::at(&*c.files.fs().at(path), path);
     c.files.let_go_of_starts();
     #[cfg(test)]
     crate::page_cache::before_writer();
     let description = join(c, path, key, node, flags)?;
     if let Some(closing) = crate::inotify::Closing::opened(
         &c.files.caches,
-        &c.files.fs(),
+        &c.files.fs().at(path),
         &c.files.namespaced(),
         path,
         key.0,
@@ -119,22 +120,24 @@ pub(crate) fn reopen(
     let closing = end.closing()?;
     let key = (closing.device(), node.inode);
     // The pipe is open here, so it has its stamp already.
-    Some(join(c, b"", key, node, flags).map(|description| {
-        if let Some(again) = closing.again(&c.files.caches, flags) {
-            description.notify_close(again);
-        }
-        description as Arc<dyn FileHandle>
-    }))
+    Some(
+        join(c, &Route::from_root(""), key, node, flags).map(|description| {
+            if let Some(again) = closing.again(&c.files.caches, flags) {
+                description.notify_close(again);
+            }
+            description as Arc<dyn FileHandle>
+        }),
+    )
 }
 /// What stamps the time of a write on the FIFO at `path`, whose node
 /// `node` describes: the coarse time now ([`coarse_now`]), unless the FIFO
 /// shows it already (Linux's `inode_needs_update_time`), which its node
 /// takes too while `path` still names it, as the node is the pipe's inode
 /// on Linux. No `IN_ATTRIB` reports it, as the write's own event does.
-fn stamp(c: &Context<'_>, path: &[u8], node: &FileStat) -> Stamp {
+fn stamp(c: &Context<'_>, path: &Route, node: &FileStat) -> Stamp {
     let host = Arc::clone(c.shared_host);
     let fs = c.files.fs();
-    let path = path.to_vec();
+    let path = path.clone();
     let inode = node.inode;
     Box::new(move |shown| {
         let now = coarse_now(&*host)?;
@@ -156,7 +159,7 @@ pub(crate) fn coarse_now(host: &dyn paludarium_host::Host) -> Option<i128> {
 /// The description [`open`] makes, once the other end is there.
 fn join(
     c: &mut Context<'_>,
-    path: &[u8],
+    path: &Route,
     key: (u64, u64),
     node: &FileStat,
     flags: u32,

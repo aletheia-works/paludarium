@@ -217,6 +217,7 @@ use paludarium_host::Host;
 use paludarium_loader::LoadedImage;
 use paludarium_mmu::AddressSpace;
 use paludarium_types::{ExitReason, ExitStatus, signal};
+use paludarium_vfs::Route;
 
 pub use syscalls::{SyscallTable, nr};
 
@@ -1772,14 +1773,14 @@ impl Kernel {
             return Err(paludarium_types::Errno::ENOENT);
         };
         let script = loaded != resolved;
-        Ok((loaded, script))
+        Ok((loaded.into_shown(), script))
     }
 
     /// The path of the interpreter `name` that the first program asks for,
     /// found as exec finds one, through the links of `/proc` too.
     pub fn first_interpreter(&mut self, name: &[u8]) -> Result<Vec<u8>, paludarium_types::Errno> {
         match self.as_first(|c| files::exec_interpreter(c, name))? {
-            files::Program::Path(path) => Ok(path),
+            files::Program::Path(path) => Ok(path.into_shown()),
             files::Program::File { .. } => Err(paludarium_types::Errno::ENOENT),
         }
     }
@@ -1840,15 +1841,15 @@ impl Kernel {
     /// ELF header, then its program headers.
     pub fn first_interpreter_read(&self, path: &[u8]) {
         let opens = processes::ExecOpens::default();
-        processes::exec_read_interpreter(&self.files, path, &opens, None);
+        processes::exec_read_interpreter(&self.files, &Route::from_root(path), &opens, None);
         self.group.account_io(self.process.pid, opens.reads());
     }
     /// What the mappings of the first program's ELF interpreter, at `path`,
     /// keep while they last: a hold on its file, as Linux's hold theirs.
     pub fn interpreter_keep(&self, path: &[u8]) -> Option<paludarium_loader::Keep> {
         // Named as the program is, resolved and marked once removed.
-        let name = crate::program_name::ProgramName::of(&self.files, path);
-        Some(name.keep(self.files.interpreter_keep(path)))
+        let name = crate::program_name::ProgramName::of(&self.files, &Route::from_root(path));
+        Some(name.keep(self.files.interpreter_keep(&Route::from_root(path))))
     }
     /// What the segments of the first program, at `path`, keep while they
     /// last: their name, as `/proc/self/maps` and a core give it (see
@@ -1857,7 +1858,7 @@ impl Kernel {
         let path = self
             .files
             .exec_path(path.to_vec())
-            .unwrap_or_else(|_| path.to_vec());
+            .unwrap_or_else(|_| Route::from_root(path));
         crate::program_name::ProgramName::of(&self.files, &path).keep(None)
     }
     /// Records `path` as the program the first process runs, as
@@ -1867,7 +1868,7 @@ impl Kernel {
         let path = self
             .files
             .exec_path(path.to_vec())
-            .unwrap_or_else(|_| path.to_vec());
+            .unwrap_or_else(|_| Route::from_root(path));
         let name = crate::program_name::ProgramName::of(&self.files, &path);
         let path = crate::files::resolved(&self.files, &path).unwrap_or(path);
         // It runs, so its file may not be opened for writing (ETXTBSY). A

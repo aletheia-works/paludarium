@@ -2987,9 +2987,10 @@ impl ThreadGroup {
             ),
         }
     }
-    /// Adds the counts of a reaped child, as `wait_task_zombie` adds them
-    /// to its parent's.
-    pub(crate) fn reaped_io(&self, child: crate::io_accounting::Io) {
+    /// Adds counts that are the process's and no thread's of it: a reaped
+    /// child's, as `wait_task_zombie` adds them to its parent's, or those of
+    /// an io_uring request that a worker runs on Linux.
+    pub(crate) fn others_io(&self, child: crate::io_accounting::Io) {
         self.tasks().gone_io.add(child);
     }
     /// Keeps `pages`, the peak resident size of an address space it is

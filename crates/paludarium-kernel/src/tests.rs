@@ -15192,6 +15192,15 @@ mod io_uring {
         assert_eq!(f.ret(8, &[out as u64, 4, 0]), 4);
         assert_eq!(one(&mut f, &r, &copy(input, 2, out, 1, 5, 0)), 5);
         assert_eq!(one(&mut f, &r, &copy(input, 15, out, 8, 50, 0)), 5);
+        // Both count for the process, and for no thread of it; one that finds
+        // nothing to copy, or is refused, does not.
+        let own = f.kernel.group.io(Some(f.thread.tid));
+        let both = f.kernel.group.io(None);
+        assert_eq!(one(&mut f, &r, &copy(input, 20, out, 0, 5, 0)), 0);
+        assert_eq!(one(&mut f, &r, &copy(input, 0, dir, 0, 5, 0)), -21);
+        assert_eq!(f.kernel.group.io(None), both);
+        assert_eq!((both.rchar - own.rchar, both.wchar - own.wchar), (10, 10));
+        assert_eq!((both.syscr - own.syscr, both.syscw - own.syscw), (2, 2));
         assert_eq!(f.ret(17, &[out as u64, DATA + 0x800, 64, 0]), 13);
         assert_eq!(bytes(&f, DATA + 0x800, 13), b"\0cdefg\0\0pqrst");
         // No position moves.

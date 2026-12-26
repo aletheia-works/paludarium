@@ -182,7 +182,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 
 - `copy_file_range` は、同じマウントにある 2 つの通常のファイルの間でコピーし（マウントを
   またぐと `EXDEV`）、入力の末尾で止まります。確かめる順番は Linux と同じです（`EISDIR`、
-  `EINVAL`、`EBADF`、`EOVERFLOW`、ファイルの大きさの上限の 2⁶³ - 1 バイトから先へは `EFBIG`、
+  `EINVAL`、`EBADF`、`EOVERFLOW`、ファイルの大きさの上限の 2⁶³ - 1 バイト（`/proc` では
+  2³¹ - 1 バイト）から先へは `EFBIG`、
   同じファイルの中で範囲が重なると `EINVAL`、負のオフセットは `EINVAL`）。コピーはその上限でも
   止まります。`RLIMIT_FSIZE` とこの上限を確かめるのは、コピーするものがあるときだけです。`sendfile` は、通常のファイルを書き込める任意のファイルに送ります。パイプへは Linux の
   `splice_file_to_pipe` と同じく `splice` として送り、空きができたら入る分だけを送って、それ以上は
@@ -5683,8 +5684,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   eventfd、timerfd の読み出しが読んだものを取ってからフォルトするコピーも同じです。
   `EINVAL` は、ファイル自身の読み書きが返したものなら数えます。eventfd が小さすぎる
   バッファーや大きすぎる値に、`clear_refs` が正しくない数に返すものがそうです。読み書きが
-  そもそもないファイルの `EINVAL` は数えません）。`splice`、`tee`、`vmsplice`、
-  `recv` と `send` の仲間、`io_uring` は、Linux と同じく何も数えません。exec が実行する
+  そもそもないファイルの `EINVAL` は数えません）。`copy_file_range` は、確かめることが済んで
+  コピーするものがあれば、失敗しても数えます。`splice`、`tee`、`vmsplice`、
+  `recv` と `send` の仲間、`io_uring` は、Linux と同じく何も数えません。ただし
+  `IORING_OP_COPY_FILE_RANGE` は `copy_file_range` と同じように数え、投入したスレッドではなく
+  プロセスの数に入ります（Linux では、それを動かすワーカーの数です）。exec が実行する
   ファイルを自分で読むことも、Linux の `kernel_read` と同じく 1 回ずつ、exec した
   スレッドに数えます。プログラムと途中の各スクリプトの先頭 256 バイト（`prepare_binprm`）、
   ELF プログラムのプログラムヘッダーとインタープリター名、インタープリターの ELF ヘッダーと

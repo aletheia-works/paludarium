@@ -6881,7 +6881,12 @@ pub(crate) fn copy_range(
         });
         // Then the greatest size of a file (`generic_write_check_limits`),
         // before a negative offset of the input is refused.
-        count = count.min(match i64::MAX as u64 - to {
+        let greatest = if made_by_kernel(&output.file) {
+            most_bytes(&output.file)
+        } else {
+            i64::MAX as u64
+        };
+        count = count.min(match greatest.saturating_sub(to) {
             0 => return Err(Errno(27)), // EFBIG
             room => room,
         });
@@ -6907,17 +6912,21 @@ pub(crate) fn copy_range(
         return Ok(0);
     }
     // It goes as a splice, which one of `/proc` takes none of.
-    if !has_write_iter(&*output.file) {
-        return Err(Errno::EINVAL);
-    }
-    let copied = copy_bytes(
-        &input.file,
-        from,
-        &output.file,
-        to,
-        count,
-        &c.process.credentials,
-    )?;
+    let copied = if has_write_iter(&*output.file) {
+        copy_bytes(
+            &input.file,
+            from,
+            &output.file,
+            to,
+            count,
+            &c.process.credentials,
+        )
+    } else {
+        Err(Errno::EINVAL)
+    };
+    // `vfs_copy_file_range` counts from here on, whatever became of it.
+    crate::io_accounting::reached();
+    let copied = copied?;
     if copied > 0 {
         crate::permissions::remove_set_ids(&c.process.credentials, &*output.file);
     }

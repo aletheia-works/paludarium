@@ -2498,7 +2498,7 @@ impl Processes {
                         parent.group.reaped_faults(usage.faults);
                         parent.group.reaped_switches(usage.switches);
                         if let Some(io) = io {
-                            parent.group.reaped_io(io);
+                            parent.group.others_io(io);
                         }
                     }
                 }

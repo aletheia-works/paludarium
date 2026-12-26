@@ -211,7 +211,7 @@ kernel.
 - `copy_file_range` copies between two regular files on one mount (`EXDEV`
   across mounts), stopping at the input's end, with Linux's checks in order
   (`EISDIR`, `EINVAL`, `EBADF`, `EOVERFLOW`, `EFBIG` from the greatest size
-  of a file, 2⁶³ - 1 bytes, on, `EINVAL` for an overlap in one file, and
+  of a file, 2⁶³ - 1 bytes, or 2³¹ - 1 in `/proc`, on, `EINVAL` for an overlap in one file, and
   `EINVAL` for a negative offset); it stops at that size. `RLIMIT_FSIZE` and
   that size count only when there is something to copy.
   `sendfile` reads a regular file into any writable file; into a
@@ -6770,8 +6770,11 @@ kernel.
   read after it took what it read; an `EINVAL` of the file's own read or
   write counts, as an eventfd's for too small a buffer or too large a value
   or `clear_refs`'s for a bad number, but not one for a file that has none).
-  `splice`, `tee`, `vmsplice`, the `recv` and `send` families and `io_uring`
-  count nothing, as on Linux. Exec's own reads of the files it runs count
+  A `copy_file_range` counts once it has something to copy past its checks,
+  failing or not. `splice`, `tee`, `vmsplice`, the `recv` and `send` families
+  and `io_uring` count nothing, as on Linux, but an `IORING_OP_COPY_FILE_RANGE`
+  counts as that call does, for the process and not for the thread that
+  submitted it (on Linux, for the worker that runs it). Exec's own reads of the files it runs count
   for the thread that ran it, each as Linux's `kernel_read` counts one: the
   first 256 bytes of the program and of each script on the way
   (`prepare_binprm`), an ELF program's headers and its interpreter's name,

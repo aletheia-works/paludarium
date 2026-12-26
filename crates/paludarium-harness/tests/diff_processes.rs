@@ -864,6 +864,8 @@ mod linux {
         copy_out_tty => ("copy-out-tty", "copy-out"),
         copy_out_userfaultfd => ("copy-out-userfaultfd", "copy-out-security"),
         copy_out_write => ("copy-out-write", "copy-out-ipc"),
+        // Makes a UTS namespace of its own (CAP_SYS_ADMIN).
+        copy_range_counts => ("copy-range-counts", "copy-range-counts", root),
         copy_range_end => ("copy-range-end", "copy-range-end"),
         // `Mems_allowed` is as wide as the machine's nodes only in master
         // (c4f392a35c4f), so this one does not print how wide it is.

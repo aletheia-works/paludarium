@@ -43,6 +43,14 @@ pub(crate) fn not_reached() {
     REACHED.set(false);
 }
 
+/// Counts for the process, and none of its threads, a copy of a range that an
+/// io_uring request made, which gave `ret`: on Linux a worker's own.
+pub(crate) fn account_request(c: &Context<'_>, ret: u64) {
+    if let Some(io) = counted(326, [0; 6], ret, REACHED.replace(false)) {
+        c.group.others_io(io);
+    }
+}
+
 /// Counts system call `n` with `a`, which returned `ret`, for the calling
 /// thread ([`counted`]).
 pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
@@ -56,8 +64,8 @@ pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
 /// as Linux's `vfs_read`, `vfs_write`, `do_readv`, `do_preadv`,
 /// `do_sendfile` and `vfs_copy_file_range` add them: the bytes it moved,
 /// and the call itself once it reached the file's read or write, failing
-/// there or not; `einval_in_file` says that an `EINVAL` came from the
-/// file's operation. A call refused before that is not counted: in `read` and
+/// there or not; `in_file` says that an `EINVAL` came from the
+/// file's operation, and that a `copy_file_range` got as far as copying. A call refused before that is not counted: in `read` and
 /// `write`, a descriptor that is not open for it (`EBADF`), a file with no
 /// such operation or a bad position (`EINVAL`, and `EOVERFLOW` for a count
 /// past the last byte of a file of unsigned offsets), or a buffer outside user
@@ -67,17 +75,15 @@ pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
 /// `preadv2` and `pwritev2`) always count, even a bad descriptor, and since
 /// Linux's 697f252a941c a negative position too, which 7.0 does not count.
 /// `splice`, `tee`, `vmsplice`, sockets' `recv` and `send` families and
-/// `io_uring` count nothing, as on Linux.
-pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, einval_in_file: bool) -> Option<Io> {
+/// `io_uring` count nothing, as on Linux, but for its copy of a range
+/// ([`account_request`]).
+pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, in_file: bool) -> Option<Io> {
     let value = ret as i64;
     let error = (-4095..0).contains(&value).then(|| Errno(-value as i32));
     let moved = if value > 0 { value as u64 } else { 0 };
     let refused = |early: &[Errno]| {
-        error.is_some_and(|e| early.contains(&e) && !(einval_in_file && e == Errno::EINVAL))
+        error.is_some_and(|e| early.contains(&e) && !(in_file && e == Errno::EINVAL))
     };
-    const EXDEV: Errno = Errno(18);
-    const ETXTBSY: Errno = Errno(26);
-    const EFBIG: Errno = Errno(27);
     // `vfs_read` and `vfs_write` give EFAULT first only for a buffer outside
     // user memory; a page the copy cannot reach faults in the file's
     // operation, which counts.
@@ -122,20 +128,9 @@ pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, einval_in_file: bool) -> Op
             Errno::ESPIPE,
             Errno::EOVERFLOW,
         ])),
-        // `vfs_copy_file_range` returns before it counts for nothing to
-        // copy and for what `generic_copy_file_checks` refuses.
-        326 if value == 0 && a[4] == 0 => None,
-        326 => both(!refused(&[
-            Errno::EBADF,
-            Errno::EINVAL,
-            Errno::EFAULT,
-            Errno::EISDIR,
-            Errno::EOVERFLOW,
-            Errno::EPERM,
-            EXDEV,
-            ETXTBSY,
-            EFBIG,
-        ])),
+        // `vfs_copy_file_range` counts once there is something to copy past
+        // its checks, failing or not.
+        326 => both(in_file),
         _ => None,
     }
 }
@@ -247,9 +242,10 @@ mod tests {
         assert_eq!(counted(17, negative, failed(Errno::EOVERFLOW), false), None);
         let current = [0, 0, 0, u64::MAX, 0, 0];
         assert!(counted(327, current, 3, false).is_some());
-        // copy_file_range of nothing returns before it counts.
-        assert_eq!(counted(326, [0; 6], 0, false), None);
-        assert!(counted(326, [0, 0, 0, 0, 5, 0], 0, false).is_some());
+        // copy_file_range counts from where it copies on, failing or not.
+        let some = [0, 0, 0, 0, 5, 0];
+        assert_eq!(counted(326, some, 0, false), None);
+        assert!(counted(326, some, failed(Errno::EPERM), true).is_some());
     }
 
     #[test]

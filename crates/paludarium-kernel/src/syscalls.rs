@@ -2445,7 +2445,7 @@ fn wait_ready(
     c: &mut Context<'_>,
     deadline: Option<u64>,
     mut check: impl FnMut(&mut Context<'_>) -> Result<u64, Errno>,
-    mut keys: impl FnMut(&mut Context<'_>) -> Option<Vec<Watched>>,
+    mut keys: impl FnMut(&mut Context<'_>) -> Result<Option<Vec<Watched>>, Errno>,
 ) -> Result<u64, Errno> {
     let mut asleep: Option<Vec<Watched>> = None;
     loop {
@@ -2453,7 +2453,7 @@ fn wait_ready(
         // so no change is lost.
         let ticket = c.files.readiness.token.value();
         crate::signalfd::waiting(c);
-        let now = keys(c);
+        let now = keys(c)?;
         let quiet = match (&asleep, &now) {
             (Some(before), Some(now))
                 if before.len() == now.len() && now.iter().any(|w| w.2.is_some()) =>
@@ -2517,24 +2517,38 @@ pub(crate) fn woke(events: u32, before: (u64, u64), now: (u64, u64)) -> bool {
         || (before.1 != now.1 && events & OUTPUT_KEYS != 0)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most entries [`poll_keys`] finds room for, as on a host whose
+    /// memory ends there.
+    pub(crate) static MOST_WATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
 /// What a `poll` of the `nfds` entries at `fds` waits for ([`wait_ready`]):
 /// nothing for a set without a keyed file, or an array that cannot be read.
-fn poll_keys(c: &Context<'_>, fds: u64, nfds: u64) -> Option<Vec<Watched>> {
+/// `ENOMEM` where the host has no room for as many as the guest names.
+fn poll_keys(c: &Context<'_>, fds: u64, nfds: u64) -> Result<Option<Vec<Watched>>, Errno> {
     let mut keys = Vec::new();
     for n in 0..nfds {
         let mut entry = [0u8; 8];
-        c.mem
-            .read(GuestAddr(fds.wrapping_add(n * 8)), &mut entry)
-            .ok()?;
+        let at = GuestAddr(fds.wrapping_add(n * 8));
+        if c.mem.read(at, &mut entry).is_err() {
+            return Ok(None);
+        }
         let fd = i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
         if fd < 0 {
             continue;
         }
         let events = u16::from_le_bytes([entry[4], entry[5]]);
+        #[cfg(test)]
+        if keys.len() >= MOST_WATCHED.get() {
+            return Err(Errno::ENOMEM);
+        }
+        keys.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
         keys.push((u32::from(events), fd, file_key(c, fd)));
     }
     // A set without a keyed file waits as before, keeping nothing.
-    keys.iter().any(|w| w.2.is_some()).then_some(keys)
+    Ok(keys.iter().any(|w| w.2.is_some()).then_some(keys))
 }
 
 /// The generations of the file of `fd`, if it is open and has keyed
@@ -2762,7 +2776,7 @@ fn select(
                 keys.push((u32::from(events), fd as i32, file_key(c, fd as i32)));
             }
         }
-        keys.iter().any(|w| w.2.is_some()).then_some(keys)
+        Ok(keys.iter().any(|w| w.2.is_some()).then_some(keys))
     };
     let count = wait_ready(
         c,

@@ -1172,6 +1172,13 @@ fn poll_and_sigaltstack() {
             assert_eq!(of(&mut f, limit), errno(Errno::EFAULT), "{limit}");
             assert_eq!(of(&mut f, limit + 1), errno(Errno::EINVAL), "{limit}");
             assert_eq!(of(&mut f, 1 << 32), 0, "{limit}");
+            // Without room for them all in the host, ENOMEM and no crash.
+            crate::syscalls::MOST_WATCHED.set(2);
+            let entries = |f: &mut Fixture, count| f.ret(poll, &[DATA, count, timeout, 0, 8]);
+            assert_eq!(entries(&mut f, 3), errno(Errno::ENOMEM), "{limit}");
+            assert_eq!(entries(&mut f, 1), 0, "{limit}");
+            crate::syscalls::MOST_WATCHED.set(usize::MAX);
+            assert_eq!(entries(&mut f, 3), 2, "{limit}");
         }
     }
 

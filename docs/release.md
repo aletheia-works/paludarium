@@ -182,8 +182,8 @@ up to date, and then enables its auto-merge: only one open, non-draft PR
 from the bot on the release-please branch with `autorelease: pending`,
 merged by squash at its current head once the required checks pass. When
 there is nothing to release it opens no PR and succeeds; a release PR still
-open from an earlier run is then out of date, and the run leaves it as it is
-and names it in a notice. With `always-update` in the config, Release Please
+open from an earlier run is then out of date, and the run turns its auto-merge
+off, leaves it open and names it in a notice. With `always-update` in the config, Release Please
 updates the open PR in every run that has something to release, which is how
 the run tells the two apart. It does not run on
 a push to main, since every update of the release PR runs the whole CI, so

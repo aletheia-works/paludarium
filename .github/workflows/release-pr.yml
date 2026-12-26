@@ -45,8 +45,16 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/labels/autorelease%3A%20pending" > /dev/null
-          gh api "repos/$GITHUB_REPOSITORY/labels/autorelease%3A%20tagged" > /dev/null
+          labels() {
+            gh api "repos/$GITHUB_REPOSITORY/labels/autorelease%3A%20pending" > /dev/null &&
+              gh api "repos/$GITHUB_REPOSITORY/labels/autorelease%3A%20tagged" > /dev/null
+          }
+          for attempt in 1 2 3 4 5 6; do
+            if [ "$attempt" -gt 1 ]; then sleep 10; fi
+            if labels; then exit 0; fi
+          done
+          echo '::error::Could not read the release labels.'
+          exit 1
 
       - name: Update release PR
         id: release-please
@@ -61,10 +69,14 @@ jobs:
       # Only the PR the step above just opened or updated is merged. With
       # always-update in the config, Release Please updates the open PR in every
       # run that has something to release, so an open one it did not touch is
-      # out of date (its changes were reverted, say) and is left alone.
-      # GitHub may take a moment to list the PR at its new head and to work out
-      # whether it can merge, and a merge may already be under way: each
-      # attempt starts from the PR's state at that time.
+      # out of date (its changes were reverted, say): it is left open, and the
+      # auto-merge an earlier run gave it is turned off.
+      # Every question to GitHub is asked again for a short while, since it may
+      # fail for a moment, and GitHub may take one to list the PR at its new
+      # head and to work out whether it can merge. Each attempt starts from the
+      # PR's state at that time, as a merge may already be under way. If
+      # auto-merge cannot be set as it should be, the run fails, so that it is
+      # noticed.
       # The label is matched here and not with --label, which makes gh use the
       # search index, where a PR opened a moment ago may be missing.
       - name: Enable auto-merge for the release PR
@@ -75,51 +87,77 @@ jobs:
           CHANGED: ${{ steps.release-please.outputs.prs_created }}
           NUMBER: ${{ fromJSON(steps.release-please.outputs.pr || '{}').number }}
         run: |
-          if [ "$CHANGED" != true ]; then
-            echo '::notice::Release Please opened or updated no release PR.'
-            stale=$(gh pr list --repo "$REPO" --state open --base main --head "$BRANCH" --json number --jq 'map("#\(.number)") | join(" ")')
-            if [ -n "$stale" ]; then
-              echo "::notice::An older release PR is still open and was left alone: $stale"
-            fi
-            exit 0
-          fi
-          for attempt in 1 2 3 4 5 6; do
-            if [ "$attempt" -gt 1 ]; then sleep 10; fi
-            state=$(gh pr view "$NUMBER" --repo "$REPO" --json state --jq .state)
+          # Runs a function until it returns 0, at most six times. -e does not
+          # apply inside it, so each function returns 1 itself to be run again.
+          retry() {
+            local attempt
+            for attempt in 1 2 3 4 5 6; do
+              if [ "$attempt" -gt 1 ]; then sleep 10; fi
+              if "$1"; then return 0; fi
+            done
+            return 1
+          }
+          # An earlier run may have turned auto-merge on for the older PR.
+          leave_older_pr() {
+            local older number auto
+            older=$(gh pr list --repo "$REPO" --state open --base main --head "$BRANCH" \
+              --json number,author,autoMergeRequest,isCrossRepository \
+              --jq '.[] | select(.author.login == "app/aletheia-works-bot" and
+                .isCrossRepository == false) | "\(.number) \(.autoMergeRequest != null)"') || return 1
+            while read -r number auto; do
+              if [ -z "$number" ]; then continue; fi
+              if [ "$auto" = true ]; then
+                gh pr merge "$number" --repo "$REPO" --disable-auto < /dev/null || return 1
+              fi
+              echo "::notice::Release PR #$number is still open but out of date; its auto-merge is off."
+            done <<< "$older"
+          }
+          enable_auto_merge() {
+            local state candidates count head branch_head
+            state=$(gh pr view "$NUMBER" --repo "$REPO" --json state --jq .state) || return 1
             if [ "$state" = MERGED ]; then
               echo "::notice::Release PR #$NUMBER is already merged."
-              exit 0
+              return 0
             fi
             candidates=$(gh pr list --repo "$REPO" --state open --base main --head "$BRANCH" \
               --json number,author,autoMergeRequest,isDraft,isCrossRepository,headRefOid,labels \
               --jq '[.[] | select(.author.login == "app/aletheia-works-bot" and
                 .isCrossRepository == false and
-                any(.labels[]; .name == "autorelease: pending"))]')
-            count=$(jq 'length' <<< "$candidates")
+                any(.labels[]; .name == "autorelease: pending"))]') || return 1
+            count=$(jq 'length' <<< "$candidates") || return 1
             if [ "$count" -gt 1 ]; then
               echo '::error::Expected exactly one release PR; refusing to select one.'
               exit 1
             fi
-            if [ "$count" -eq 0 ] || [ "$(jq '.[0].number' <<< "$candidates")" != "$NUMBER" ]; then
+            if [ "$count" -ne 1 ] || [ "$(jq '.[0].number' <<< "$candidates")" != "$NUMBER" ]; then
               echo "Release PR #$NUMBER is not listed yet."
-              continue
+              return 1
             fi
             if [ "$(jq '.[0].isDraft' <<< "$candidates")" != false ]; then
               echo "::notice::Release PR #$NUMBER is a draft; its auto-merge is left off."
-              exit 0
+              return 0
             fi
-            head=$(jq -r '.[0].headRefOid' <<< "$candidates")
-            if [ "$head" != "$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha)" ]; then
+            head=$(jq -r '.[0].headRefOid' <<< "$candidates") || return 1
+            branch_head=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha) || return 1
+            if [ "$head" != "$branch_head" ]; then
               echo "Release PR #$NUMBER is not listed at its branch's head yet."
-              continue
+              return 1
             fi
             if [ "$(jq -r '.[0].autoMergeRequest.mergeMethod' <<< "$candidates")" = SQUASH ]; then
               echo "::notice::Auto-merge is on for release PR #$NUMBER."
-              exit 0
+              return 0
             fi
-            if gh pr merge "$NUMBER" --repo "$REPO" --squash --auto --match-head-commit "$head"; then
-              exit 0
+            gh pr merge "$NUMBER" --repo "$REPO" --squash --auto --match-head-commit "$head"
+          }
+          if [ "$CHANGED" != true ]; then
+            echo '::notice::Release Please opened or updated no release PR.'
+            if ! retry leave_older_pr; then
+              echo '::error::Could not make sure that no older release PR has auto-merge on.'
+              exit 1
             fi
-          done
-          echo "::error::Could not enable auto-merge for release PR #$NUMBER."
-          exit 1
+            exit 0
+          fi
+          if ! retry enable_auto_merge; then
+            echo "::error::Could not enable auto-merge for release PR #$NUMBER."
+            exit 1
+          fi

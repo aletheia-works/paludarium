@@ -1921,6 +1921,7 @@ impl Kernel {
     /// Ends the process by `signal`, whose siginfo is `siginfo`, and starts
     /// its core dump when the signal dumps core and the process may.
     fn terminate_with(&mut self, thread: &mut Thread, signal: i32, siginfo: [u8; 128]) -> Next {
+        let status = ExitStatus::Signaled(signal);
         if coredump::dumps_core(signal)
             && let Some(limit) = self.processes.core_limit(self.process.pid)
         {
@@ -1935,11 +1936,14 @@ impl Kernel {
                 robust_lists: Vec::new(),
                 futex_owners: Vec::new(),
             };
-            let credentials = &thread.state.credentials;
-            self.group
-                .begin_core(dump, || self.files.create_core(credentials).ok());
+            if self.group.begin_core(dump) {
+                // The other threads end while the file is made.
+                self.group.stop(status);
+                let file = self.files.create_core(&thread.state.credentials);
+                self.group.open_core(file.ok());
+                self.processes.changed().notify();
+            }
         }
-        let status = ExitStatus::Signaled(signal);
         thread.state.exit_status = Some(status);
         self.group.stop(status);
         Next::Exit(status)

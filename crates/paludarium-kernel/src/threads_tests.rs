@@ -1775,10 +1775,11 @@ fn a_signal_is_fatal_as_the_thread_chosen_for_it_takes_it() {
         assert_eq!(group.status(), ended, "{does:?}");
     }
 }
-/// A core that has no file gives no 0x80, and one that has gives it from its
-/// start on, also once the dump is over.
+/// The signal a core is begun for ends the process, whatever is sent while
+/// its file is made, and none is begun for a process that is ending. A core
+/// with a file gives 0x80, also once the dump is over, and one without none.
 #[test]
-fn a_core_counts_from_its_start_if_it_has_a_file() {
+fn a_core_is_of_the_signal_that_ends_the_process() {
     use paludarium_host::testing::RecordingHost;
     let dump = || crate::coredump::Dump {
         signal: 3,
@@ -1795,12 +1796,23 @@ fn a_core_counts_from_its_start_if_it_has_a_file() {
     let credentials = crate::credentials::Credentials::default();
     for made in [false, true] {
         let (group, _threads) = sleepers(&[1, 2]);
-        let make = || kernel.files.create_core(&credentials).ok();
-        group.begin_core(dump(), || make().filter(|_| made));
+        assert!(group.begin_core(dump()));
+        assert!(group.opens_core());
+        group.send(2, 9, 7, 0).unwrap();
+        group.set_killed(9);
+        let file = kernel.files.create_core(&credentials).ok();
+        group.open_core(file.filter(|_| made));
+        assert_eq!(group.status(), Some(ExitStatus::Signaled(3)));
+        assert!(!group.opens_core());
         assert_eq!((group.dumping_core(), group.leaves_core()), (true, made));
         group.core.lock().unwrap().take();
         assert_eq!((group.dumping_core(), group.leaves_core()), (false, made));
     }
+    let (group, _threads) = sleepers(&[1, 2]);
+    group.send(2, 9, 7, 0).unwrap();
+    assert!(!group.begin_core(dump()));
+    assert_eq!(group.status(), Some(ExitStatus::Signaled(9)));
+    assert_eq!((group.dumping_core(), group.leaves_core()), (false, false));
 }
 #[test]
 fn a_signal_wakes_the_thread_complete_signal_chooses() {

@@ -9,7 +9,9 @@
    for its exit; also where no core can be made.
    "signal-fatal-race": signals that never end a process, as it opens them only
    while it has a handler, sent all the while; and SIGKILL to a thread as it
-   exits. */
+   exits.
+   "signal-fatal-full": the same with room for no more queued signals, with a
+   leader that lives or is gone. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -362,6 +364,60 @@ static void races_all(void) {
         }
     exits();
 }
+/* A thread that opens the signals or blocks them; the leader may exit. */
+enum { OPENS, HOLDS, GONE };
+static void stays(int at_, int does) {
+    sigset_t all;
+    sigfillset(&all);
+    if (does == HOLDS) pthread_sigmask(SIG_BLOCK, &all, NULL);
+    set(&at->tid[at_], (int)syscall(SYS_gettid));
+    if (does == GONE) syscall(SYS_exit, 0);
+    for (;;) pause();
+}
+static void *stays_too(void *x) {
+    stays(1, *(int *)x);
+    return x;
+}
+static void full(int leader, int other, int room) {
+    static const char *const does[] = {"opens", "blocks", "gone"};
+    static const char *const by_[] = {"kill SIGTERM", "sigqueue SIGTERM", "kill SIGRTMIN", "sigqueue SIGRTMIN",
+                                      "queue SIGRTMIN to other"};
+    for (int how = 0; how < 5; how++) {
+        int status, n = how < 2 ? SIGTERM : SIGRTMIN;
+        memset(at, 0, sizeof *at);
+        int pid = fork();
+        if (!pid) {
+            pthread_t thread;
+            struct rlimit limit = {room ? 1000 : 0, room ? 1000 : 0};
+            setrlimit(RLIMIT_SIGPENDING, &limit);
+            pthread_create(&thread, NULL, stays_too, &other);
+            stays(0, leader);
+        }
+        while (!get(&at->tid[0]) || !get(&at->tid[1])) usleep(50);
+        if (leader == GONE)
+            while (shown(pid, pid) != 'Z') usleep(50);
+        siginfo_t info;
+        memset(&info, 0, sizeof info);
+        info.si_signo = n;
+        info.si_code = SI_QUEUE;
+        info.si_pid = getpid();
+        errno = 0;
+        int got = how == 1 || how == 3 ? syscall(SYS_rt_sigqueueinfo, pid, n, &info)
+                  : how == 4           ? syscall(SYS_rt_tgsigqueueinfo, pid, at->tid[1], n, &info)
+                                       : kill(pid, n);
+        int error = errno;
+        /* What was fatal as it was sent stays what ended it. */
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+        printf("leader %s, other %s, %s, %s: %d errno %d, ended by %s\n", does[leader], does[other],
+               room ? "room" : "full", by_[how], got, got ? error : 0, by(status) == SIGKILL ? "SIGKILL" : "it");
+    }
+}
+static void fulls(void) {
+    for (int leader = OPENS; leader <= GONE; leader++)
+        for (int other = OPENS; other <= HOLDS; other++)
+            for (int room = 0; room < 2; room++) full(leader, other, room);
+}
 int main(int count, char **args) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     /* It may have been started with these ignored. */
@@ -371,6 +427,7 @@ int main(int count, char **args) {
     if (count > 1 && !strcmp(args[1], "signal-fatal")) rows();
     else if (count > 1 && !strcmp(args[1], "signal-fatal-core")) cores();
     else if (count > 1 && !strcmp(args[1], "signal-fatal-race")) races_all();
+    else if (count > 1 && !strcmp(args[1], "signal-fatal-full")) fulls();
     else {
         puts("no such mode");
         return 2;

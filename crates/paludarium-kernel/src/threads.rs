@@ -302,6 +302,8 @@ pub struct ThreadGroup {
     /// The process ends with a core dump that has a file, begun or written,
     /// which anyone may ask, whatever lock it holds.
     dumps: std::sync::atomic::AtomicBool,
+    /// It ends with a core dump whose file is being made.
+    opens_core: std::sync::atomic::AtomicBool,
     /// The initial stack pointer of the running program (argc, argv, envp
     /// and the auxiliary vector), for a core dump.
     start_stack: AtomicU64,
@@ -462,6 +464,7 @@ impl Default for ThreadGroup {
             cpu_watched: std::sync::atomic::AtomicBool::new(false),
             core: Mutex::default(),
             dumps: std::sync::atomic::AtomicBool::new(false),
+            opens_core: std::sync::atomic::AtomicBool::new(false),
             start_stack: AtomicU64::new(0),
             auxv: Mutex::default(),
             code: Mutex::default(),
@@ -557,10 +560,21 @@ impl ThreadGroup {
             && !self.traced()
     }
     /// Ends the process at once if `signal`, sent as [`Self::fatal_at_send`]
-    /// has it, is fatal then, and says whether it did. That is before the
-    /// signal is queued: queued first, a thread could block it, take it and
-    /// go on, and be ended by it all the same. `EAGAIN` for one that may not
-    /// be queued, which ends nothing.
+    /// has it, is fatal then, and says whether it did.
+    ///
+    /// How a signal ends the process, in this order:
+    /// 1. [`Self::fatal_at_send`] chooses the thread and decides, at one
+    ///    moment, which is when the signal counts as sent.
+    /// 2. It is counted, for the thread that [`Self::counts_for`] gives, as
+    ///    it is when it is queued. `EAGAIN` is told here, and changes nothing.
+    /// 3. [`Self::set_killed`] fixes how the process ends. The first to do
+    ///    so has it.
+    /// 4. It is queued, which can fail or drop it and matters no more. Queued
+    ///    first, a thread could take it and go on, and be ended all the same.
+    ///
+    /// One that dumps core is decided as a thread takes it, not here:
+    /// [`Self::begin_core`] fixes the end with it as step 3 does, and only
+    /// then is the core's file made ([`Self::open_core`]).
     pub(crate) fn end_at_send(
         &self,
         signal: &mut signals::PendingSignal,
@@ -570,13 +584,19 @@ impl ThreadGroup {
         if !self.fatal_at_send(signal.number, sent, alone) {
             return Ok(false);
         }
-        if let Sent::Thread(tid) = sent
-            && let Some(inbox) = self.member(tid)
-        {
-            inbox.account().queue(signal)?;
-        }
+        self.counts_for(sent).account().queue(signal)?;
         self.set_killed(signal.number);
         Ok(true)
+    }
+    /// The inbox whose account a signal sent to `sent` counts in: its
+    /// thread's, and the process's once that thread is gone.
+    fn counts_for(&self, sent: Sent) -> Arc<SignalInbox> {
+        let named = match sent {
+            Sent::Leader => None,
+            Sent::Thread(tid) => self.member(tid),
+            Sent::Alive(_) => self.targets.named(sent).and_then(|tid| self.member(tid)),
+        };
+        named.unwrap_or_else(|| self.inbox_of_process())
     }
     /// Ends the process by the fatal signal `number` that was sent to it
     /// ([`Self::fatal_at_send`]), whichever thread takes it, or none: the one
@@ -1826,12 +1846,7 @@ impl ThreadGroup {
             return Ok(());
         }
         let inbox = self.inbox_of_process();
-        // It counts for the thread it is sent through.
-        let named = match sent {
-            Sent::Leader => None,
-            Sent::Thread(tid) => self.member(tid),
-            Sent::Alive(_) => self.targets.named(sent).and_then(|tid| self.member(tid)),
-        };
+        let receiver = self.counts_for(sent);
         let process = self
             .process_pending
             .lock()
@@ -1855,7 +1870,7 @@ impl ThreadGroup {
                 ..signal
             },
             sent,
-            named.as_ref().unwrap_or(&inbox),
+            &receiver,
         )?;
         drop(process);
         if queued {
@@ -3281,19 +3296,35 @@ impl ThreadGroup {
     pub(crate) fn leaves_core(&self) -> bool {
         self.dumps.load(Ordering::SeqCst)
     }
-    /// Starts a core dump for the fatal signal that ends the process, unless
-    /// the process is already ending, in the file that `create` makes.
-    pub(crate) fn begin_core(
-        &self,
-        mut dump: crate::coredump::Dump,
-        create: impl FnOnce() -> Option<crate::coredump::File>,
-    ) {
+    /// Ends the process by the signal of `dump`, unless it is ending already,
+    /// and starts its core dump; whether it did. From here no other signal
+    /// ends it, and [`Self::open_core`] must follow.
+    pub(crate) fn begin_core(&self, dump: crate::coredump::Dump) -> bool {
         let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
-        if core.is_none() && self.status().is_none() {
-            dump.file = create();
-            self.dumps.store(dump.file.is_some(), Ordering::SeqCst);
-            *core = Some(dump);
+        let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        if status.is_some() {
+            return false;
         }
+        *status = Some(ExitStatus::Signaled(dump.signal));
+        self.opens_core.store(true, Ordering::SeqCst);
+        *core = Some(dump);
+        true
+    }
+    /// Gives the dump begun its file, or none if none could be made. It is
+    /// made with no lock held, as its path may lead through `/proc`, which
+    /// asks about the dump.
+    pub(crate) fn open_core(&self, file: Option<crate::coredump::File>) {
+        let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
+        self.dumps.store(file.is_some(), Ordering::SeqCst);
+        if let Some(dump) = core.as_mut() {
+            dump.file = file;
+        }
+        self.opens_core.store(false, Ordering::SeqCst);
+    }
+    /// Whether it is not known yet if the dump has a file: how a thread of
+    /// the process ended cannot be told until then.
+    pub(crate) fn opens_core(&self) -> bool {
+        self.opens_core.load(Ordering::SeqCst)
     }
     pub fn stop(&self, status: ExitStatus) {
         let mut current = self.status.lock().unwrap_or_else(PoisonError::into_inner);

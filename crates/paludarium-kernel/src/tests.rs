@@ -7455,11 +7455,9 @@ mod kernel_faults {
             robust_lists: Vec::new(),
             futex_owners: Vec::new(),
         };
-        let credentials = &f.thread.state.credentials;
-        let files = &f.kernel.files;
-        f.kernel
-            .group
-            .begin_core(dump, || files.create_core(credentials).ok());
+        assert!(f.kernel.group.begin_core(dump));
+        let file = f.kernel.files.create_core(&f.thread.state.credentials);
+        f.kernel.group.open_core(file.ok());
         bound(&f);
         let before = all_counts(&f);
         f.kernel.finish_thread(&mut f.thread, &f.mem);

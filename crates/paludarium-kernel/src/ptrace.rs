@@ -812,7 +812,8 @@ impl crate::Processes {
                         continue;
                     }
                     any |= wait.exits || wait.continues;
-                    if !wait.exits {
+                    // Its code is not known while the core's file is made.
+                    if !wait.exits || group.opens_core() {
                         continue;
                     }
                     // Once the group exits, from the fatal signal on that it

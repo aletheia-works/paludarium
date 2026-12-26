@@ -815,13 +815,14 @@ impl ThreadGroup {
         }
     }
     /// Whether the whole process exits (`SIGNAL_GROUP_EXIT`): its exit
-    /// began, or each of its threads' did. The end of the other threads for
+    /// began, or each of its threads' did, once it has had one. The end of the other threads for
     /// an `execve` is no such exit.
     pub(crate) fn exiting(&self) -> bool {
-        self.status().is_some() || {
-            let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
-            members.values().all(|inbox| inbox.exits())
-        }
+        self.status().is_some()
+            || self.targets.begun() && {
+                let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+                members.values().all(|inbox| inbox.exits())
+            }
     }
     /// Whether signal `number` is sent to the process no more, as it exits
     /// (`prepare_signal`): a SIGKILL does not end it again, nor the stop for
@@ -1307,9 +1308,6 @@ impl ThreadGroup {
             pending
                 .pending
                 .change(|list| crate::sigpending::replace_bare(list, queued));
-            for &number in &fired {
-                self.end_by_timer(number, Sent::Leader, false);
-            }
             (directed, (timers.foreign_armed(task), fired))
         };
         self.timer_prepares(&prepares.into_inner());
@@ -1547,14 +1545,6 @@ impl ThreadGroup {
         }
         stopped
     }
-    /// Ends the process if signal `number` of a timer, sent to `sent`, is
-    /// fatal, before any thread can take it. The timer has its signal
-    /// already, and it is counted.
-    fn end_by_timer(&self, number: i32, sent: Sent, alone: bool) {
-        if self.fatal_at_send(number, sent, alone) {
-            self.set_killed(number);
-        }
-    }
     /// Sends the signals of SIGEV_THREAD_ID timers to their threads'
     /// inboxes. A thread that has exited loses its timer's signal, as on
     /// Linux; one Linux drops as ignored, with none of its timer's pending
@@ -1576,10 +1566,6 @@ impl ThreadGroup {
                 continue;
             };
             let number = signal.number;
-            // One that waits there already only counts the expiry.
-            if queued && !inbox.has_timer(&timer) {
-                self.end_by_timer(number, Sent::Thread(tid), true);
-            }
             let sent = inbox.send_timer(signal, queued);
             let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
             match sent {
@@ -1635,7 +1621,6 @@ impl ThreadGroup {
     fn queue_aside(&self, number: i32, caller: Option<u32>) {
         // Those a thread handed over since are kept aside first.
         self.keep_handed_aside();
-        let sent = caller.map_or(Sent::Leader, Sent::Thread);
         let (directed, queued) = {
             let mut pending = self
                 .process_pending
@@ -1657,8 +1642,6 @@ impl ThreadGroup {
                         queued: true,
                     }),
                     None => {
-                        // It is sent now, and decided as any other is.
-                        self.end_by_timer(number, sent, false);
                         pending.pending.push(signal);
                         queued = true;
                     }
@@ -1671,7 +1654,8 @@ impl ThreadGroup {
             (directed, queued)
         };
         if queued {
-            self.inbox_of_process().queued_elsewhere(number, sent);
+            self.inbox_of_process()
+                .queued_elsewhere(number, caller.map_or(Sent::Leader, Sent::Thread));
         }
         self.send_directed(directed);
     }
@@ -2411,9 +2395,6 @@ impl ThreadGroup {
         pending
             .pending
             .change(|list| crate::sigpending::replace_bare(list, queued));
-        for &(number, sent) in &fired {
-            self.end_by_timer(number, sent, false);
-        }
         drop(pending);
         self.timer_prepares(&prepares.into_inner());
         for (number, sent) in fired {
@@ -3639,6 +3620,29 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .notices()
     }
+    /// Whether a signal of a timer that waits ends the process, sent to it or
+    /// to `inbox`'s thread, which blocks `mask`, for a wait that only a fatal
+    /// signal ends and that takes none in: a timer's is not decided as it is
+    /// sent, as every other is ([`Self::end_at_send`]), but each time a wait
+    /// looks, and as a thread takes it.
+    pub(crate) fn timer_ends(&self, inbox: &SignalInbox, mask: u64) -> bool {
+        let actions = self.shared_actions();
+        let fatal = |signal: &signals::PendingSignal| {
+            let action = || {
+                let actions = actions.lock().unwrap_or_else(PoisonError::into_inner);
+                actions.get(&signal.number).copied().unwrap_or_default()
+            };
+            signal.is_a_timer_s() && signals::fatal(signal.number, mask, action())
+        };
+        self.process_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .iter()
+            .any(fatal)
+            || inbox.queued_any(&fatal)
+            || self.inbox_of_process().queued_any(&fatal)
+    }
     /// Takes in the process's signals, if this thread is to look at them
     /// ([`crate::targets`]); whether a signal has been sent to the process
     /// inbox since this thread last did, which is what woke a thread its own
@@ -3655,11 +3659,9 @@ impl ThreadGroup {
     /// pending it is one a signal can choose ([`crate::targets`]).
     pub(crate) fn settle_look(&self, inbox: &SignalInbox, tid: u32) {
         let tif = inbox.tif();
-        // One queued from here on has it look again itself.
-        if tif.take_look() && (self.shared_pending() | self.own_pending(tid)) & !tif.blocked() != 0
-        {
-            tif.set_look();
-        }
+        // It is to look all along while one is pending, or a signal could
+        // choose it in between; one queued from here on asks it anew.
+        tif.settle_look(|| (self.shared_pending() | self.own_pending(tid)) & !tif.blocked() == 0);
     }
     /// [`Self::drain_process`] of a thread that takes none of them, as in a
     /// wait only a fatal signal ends, or a ptrace stop.

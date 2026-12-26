@@ -476,7 +476,7 @@ static void again(int second, int n) {
     for (int i = 0; i < 3; i++)
         while (!get(&at->tid[i])) usleep(50);
     while (shown(pid, get(&at->tid[1])) != 'S') usleep(50);
-    while (first_is != IN_VFORK && shown(pid, pid) != 'S') usleep(50);
+    while (shown(pid, pid) != (first_is == IN_VFORK ? 'D' : 'S')) usleep(50);
     if (first_is == TRACED) {
         ptrace(PTRACE_SEIZE, pid, 0, 0);
         ptrace(PTRACE_INTERRUPT, pid, 0, 0);

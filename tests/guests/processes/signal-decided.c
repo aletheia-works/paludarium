@@ -203,7 +203,10 @@ static void one(int handled) {
     /* Its reader and the thread that has it open are as fast. */
     if (handled && way == READS && sibling && acted(pid) && !over(pid)) then = "handled or taken";
     printf("%s%s", handled ? "; with a handler " : ": ", then);
-    if (handled && !strcmp(then, "waits")) {
+    /* A timer's is asked as a wait looks at it, in the emulator. */
+    int by_timer = sender == BY_TIMER || sender == BY_THREAD_TIMER || sender == BY_ITIMER ||
+                   sender == BY_ASIDE || sender == BY_THREAD_ASIDE;
+    if (handled && !strcmp(then, "waits") && !(by_timer && way == IN_VFORK)) {
         set(&at->unhandle, 1);
         while (!get(&at->unhandled)) usleep(50);
         settles(pid);
@@ -232,6 +235,8 @@ int main(int count, char **args) {
                 /* A thread that has it open takes an ignored one away that waits
                    as the leader blocks it. */
                 if (sender == BY_ASIDE && sibling && (way == READS || way == BLOCKS)) continue;
+                /* In the emulator either takes a timer's, decided as it is taken. */
+                if ((sender == BY_TIMER || sender == BY_ITIMER) && sibling && way == READS) continue;
                 printf("%s, leader %s%s", senders[sender], ways[way], sibling ? ", another open" : "");
                 one(0);
                 one(1);

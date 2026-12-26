@@ -751,6 +751,9 @@ impl KernelCopies {
             self.group.expire_due(now);
         }
         self.group.status().is_some()
+            || self
+                .group
+                .timer_ends(&self.inbox, CALL.with(core::cell::Cell::get).0)
     }
     fn still_faults(space: &MemoryView, id: u64, access: &Access) -> bool {
         space.userfault_for(GuestAddr(access.address), access.write, false)

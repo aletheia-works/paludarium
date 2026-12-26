@@ -2663,6 +2663,8 @@ fn with_wait_mask(
         } else {
             c.process.signal_mask = old_mask;
             crate::userfaultfd::mask_changed(c.process.signal_mask);
+            // Before what is left of the time is written, which can wait.
+            c.group.settle_mask(c.process);
         }
     }
     result

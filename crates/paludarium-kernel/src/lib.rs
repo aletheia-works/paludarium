@@ -2582,8 +2582,8 @@ impl Kernel {
         }
         if let Ok(now) = self.host.clock(paludarium_host::ClockId::Monotonic) {
             self.group.expire_timer_running(&mut thread.state, now);
-            // Which may have ended the process: by SIGKILL at the hard limit
-            // of its CPU time, or by a timer's signal.
+            // Which may have ended the process, by SIGKILL at the hard limit of
+            // its CPU time.
             if self.group.killed()
                 && let Some(status) = self.group.status()
             {

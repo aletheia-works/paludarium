@@ -2804,6 +2804,23 @@ still follow 7.0 and are moving to master
   `posixtimer_get_target` sends to the thread of the process its interrupt
   finds running, which depends on the CPU the timer was armed on and the one
   each thread runs on.
+- **When a timer's signal is decided, in part**: Linux 7.4 decides as a
+  signal is sent, once, whether it ends its process, by the actions and
+  masks of that moment and after what the signals before it did. Every
+  sender does so here but a timer, one of `timer_create` or `ITIMER_REAL`:
+  its signal ends the process as a thread takes it, or as a wait that only a
+  fatal signal ends looks at it. So one that waits for a parent in `vfork`
+  ends the process at once if its handler is taken away meanwhile, where the
+  parent waits on in Linux. Of two that run out at once, the second ends a
+  process asleep in `vfork` though the first waits there, where Linux
+  chooses a thread that sleeps with a signal pending for no other, so that
+  both wait. A thread that reads a signal file can take one that another
+  thread leaves open, and one in `rt_sigtimedwait` one that it leaves open
+  itself; and one that the init of a PID namespace blocks, and another of
+  its threads leaves open, does not end it. In Linux each ends the process.
+  And the waiting signal of a periodic timer that was then set anew or disarmed
+  is gone if it is unblocked while ignored, where in Linux it ends the
+  process as its action is the default again.
 - **epoll's ready list, in part**: an epoll lists the files it watches in
   the order they woke, as Linux's ready list does, only for eventfds,
   pipes, `AF_UNIX` sockets, pseudo-terminals, signal files, timerfds, TCP

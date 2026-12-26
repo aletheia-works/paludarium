@@ -254,13 +254,6 @@ impl SignalInbox {
         let group: Arc<dyn Served> = Arc::<crate::ThreadGroup>::clone(group);
         *self.process.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&group));
     }
-    /// Whether a signal of `timer` waits here.
-    pub(crate) fn has_timer(&self, timer: &signals::TimerSignal) -> bool {
-        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        queue
-            .iter()
-            .any(|s| s.timer.as_ref().is_some_and(|t| t.same_timer(timer)))
-    }
     /// Queues a signal that process `sender`, of real user ID `uid`, sent
     /// (`SI_USER`).
     pub(crate) fn send_from(&self, number: i32, sender: u32, uid: u32) -> Result<(), Errno> {
@@ -638,6 +631,14 @@ impl SignalInbox {
             })
             .count();
         (set, coming as u64)
+    }
+    /// Whether a signal `picks` picks is queued, without taking it in.
+    pub(crate) fn queued_any(&self, picks: impl Fn(&signals::PendingSignal) -> bool) -> bool {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(picks)
     }
     /// Its thread is past its last signal (`exit_signals`): those sent to it
     /// alone go, and no more are queued for it.

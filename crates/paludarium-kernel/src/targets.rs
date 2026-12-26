@@ -25,7 +25,7 @@ pub(crate) struct Tif {
     waited: AtomicU64,
     /// It is to look at the process's signals: one was sent it was chosen
     /// for, or it may take one it could not before (`recalc_sigpending`).
-    look: AtomicBool,
+    look: AtomicU64,
     /// A signal it may take is in its own hands, and not delivered yet.
     held: AtomicBool,
     /// It is in a group stop, or in a ptrace stop its tracer has not ended.
@@ -68,7 +68,7 @@ impl Tif {
     pub(crate) fn new(asleep: Arc<Flag>, wake: Arc<AtomicBool>) -> Self {
         Self {
             // A new thread looks, as `calculate_sigpending` has it.
-            look: AtomicBool::new(true),
+            look: AtomicU64::new(1),
             own: AtomicU64::new(u64::MAX),
             asleep,
             wake,
@@ -143,14 +143,24 @@ impl Tif {
         self.waited.store(set, Ordering::SeqCst);
     }
     pub(crate) fn set_look(&self) {
-        self.look.store(true, Ordering::SeqCst);
+        self.look.fetch_add(1, Ordering::SeqCst);
     }
     pub(crate) fn looks(&self) -> bool {
-        self.look.load(Ordering::SeqCst)
+        self.look.load(Ordering::SeqCst) != 0
+    }
+    /// It is to look no more if `none` says that nothing is pending, unless
+    /// it was asked anew meanwhile.
+    pub(crate) fn settle_look(&self, none: impl FnOnce() -> bool) {
+        let asked = self.look.load(Ordering::SeqCst);
+        if asked != 0 && none() {
+            let _ = self
+                .look
+                .compare_exchange(asked, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
     }
     /// Whether it was to look, which it does now.
     pub(crate) fn take_look(&self) -> bool {
-        self.look.load(Ordering::SeqCst) && self.look.swap(false, Ordering::SeqCst)
+        self.looks() && self.look.swap(0, Ordering::SeqCst) != 0
     }
     pub(crate) fn set_held(&self, held: bool) {
         if self.held.load(Ordering::SeqCst) != held {
@@ -362,6 +372,10 @@ impl Targets {
         for (_, tif) in &list.threads {
             tif.unkillable.store(true, Ordering::SeqCst);
         }
+    }
+    /// Whether the process has had a thread.
+    pub(crate) fn begun(&self) -> bool {
+        self.list().leader != 0
     }
     /// Adds thread `tid`, the leader if it is the first.
     pub(crate) fn add(&self, tid: u32, tif: &Arc<Tif>) {
@@ -595,6 +609,28 @@ mod tests {
         targets.add(7, &chosen);
         targets.complete(15, Sent::Leader);
         assert!(chosen.run_stop().load(Ordering::SeqCst));
+    }
+
+    /// A thread that asks whether it has a signal to look at is to look all
+    /// the while, and is still when it has one, or is asked anew meanwhile.
+    #[test]
+    fn a_thread_is_to_look_until_nothing_is_pending() {
+        let tif = Tif::default();
+        for (pending, sent, looks) in [
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            tif.set_look();
+            tif.settle_look(|| {
+                assert!(tif.looks());
+                if sent {
+                    tif.set_look();
+                }
+                !pending
+            });
+            assert_eq!(tif.looks(), looks, "{pending} {sent}");
+        }
     }
 
     #[test]

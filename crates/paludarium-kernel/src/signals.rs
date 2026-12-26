@@ -486,6 +486,12 @@ pub(crate) fn siginfo(process: &ThreadState, signal: &PendingSignal) -> [u8; 128
     info
 }
 impl PendingSignal {
+    /// Whether a POSIX timer sent it, or `ITIMER_REAL`, whose SIGALRM is the
+    /// one the kernel sends to a process.
+    pub(crate) fn is_a_timer_s(&self) -> bool {
+        self.timer.is_some()
+            || self.number == 14 && self.code == SI_KERNEL && self.target == PendingTarget::Process
+    }
     pub fn user(number: i32, code: i32) -> Self {
         Self {
             counted: false,
@@ -1088,6 +1094,25 @@ pub(crate) fn lowest_in(pending: &[PendingSignal], set: u64) -> Option<usize> {
 pub(crate) fn kills_at_send(number: i32) -> bool {
     (1..=64).contains(&number) && !matches!(number, 17..=23 | 28 | 3..=8 | 11 | 24 | 25 | 31)
 }
+/// Whether a waiting signal `number` ends the process, as a thread that
+/// blocks `mask` finds it: SIGKILL, or one that [`kills_at_send`].
+pub(crate) fn fatal(number: i32, mask: u64, action: SignalAction) -> bool {
+    number == 9
+        || kills_at_send(number) && mask & (1u64 << (number - 1)) == 0 && action.handler == 0
+}
+/// Whether a signal of a timer that `process` took in ends it
+/// ([`crate::ThreadGroup::timer_ends`]).
+pub(crate) fn timer_ends(process: &ThreadState) -> bool {
+    process.pending.iter().any(|signal| {
+        let action = process.signal_actions.get(&signal.number);
+        signal.is_a_timer_s()
+            && fatal(
+                signal.number,
+                process.signal_mask,
+                action.copied().unwrap_or_default(),
+            )
+    })
+}
 /// The earliest deadline of the interval timer, the POSIX timers and what is
 /// due in the session ([`crate::deadlines`]).
 pub(crate) fn next_deadline(process: &ThreadState) -> Option<u64> {
@@ -1180,14 +1205,22 @@ mod fatal_tests {
 
     /// `sig_fatal`, less the signals that dump core.
     #[test]
-    fn a_signal_kills_at_the_send_unless_it_dumps_stops_or_is_ignored() {
+    fn a_fatal_signal_is_unblocked_and_of_a_default_action_that_ends() {
+        let default = SignalAction::default();
+        let handled = SignalAction {
+            handler: 0x1000,
+            ..default
+        };
         for number in [1, 2, 9, 13, 14, 15, 16, 26, 27, 30, 34, 64] {
-            assert!(kills_at_send(number), "{number}");
+            assert!(fatal(number, 0, default), "{number}");
+            assert_eq!(fatal(number, 1 << (number - 1), handled), number == 9);
+            assert_eq!(fatal(number, 0, handled), number == 9);
+            assert_eq!(fatal(number, 1 << (number - 1), default), number == 9);
         }
         for number in [
             3, 4, 5, 6, 7, 8, 11, 17, 18, 19, 20, 21, 22, 23, 24, 25, 28, 31,
         ] {
-            assert!(!kills_at_send(number), "{number}");
+            assert!(!fatal(number, 0, default), "{number}");
         }
     }
 }

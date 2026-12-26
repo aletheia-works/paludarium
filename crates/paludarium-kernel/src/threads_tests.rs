@@ -2965,13 +2965,11 @@ fn a_childs_exit_signal_never_kills_the_init_of_a_nested_pid_namespace() {
         assert_eq!(group.process_pending_set().0, 0);
     }
 }
-/// A signal with no handler that a thread leaves open ends its process as it
-/// is sent, whoever sends it: here a child that ended, a timer, and a timer
-/// whose signal was ignored as it expired. One sent while it had a handler
-/// has ended none, and does not as the handler goes.
+/// A signal that ends its process, one of a child that ended here, does as it
+/// is sent. One sent while it had a handler has ended none, and does not as
+/// the handler goes, nor for a wait that only a fatal signal ends.
 #[test]
-fn a_fatal_signal_ends_its_process_as_it_is_sent_whoever_sends_it() {
-    use crate::timers::PosixTimer;
+fn a_fatal_signal_ends_its_process_as_it_is_sent() {
     let child = signals::ChildSignal {
         pid: 2,
         uid: 0,
@@ -2982,36 +2980,88 @@ fn a_fatal_signal_ends_its_process_as_it_is_sent_whoever_sends_it() {
         handler,
         ..SignalAction::default()
     };
-    for (sender, handled) in (0..3).flat_map(|sender| [(sender, false), (sender, true)]) {
-        let (group, _threads) = sleepers(&[1, 2]);
-        let first = if handled { 0x1000 } else { 0 };
-        group.set_action(12, action(first));
-        if sender == 0 {
-            group.notify_exit(12, signals::CLD_EXITED, child, 1);
-        } else {
-            let timer = PosixTimer {
-                signal: Some(12),
-                deadline: Some(0),
-                interval: 1 << 40,
-                ..PosixTimer::default()
-            };
-            group.timers.lock().unwrap().create(timer).unwrap();
-            if sender == 2 {
-                group.set_action(12, action(1));
-            }
-            group.expire_due(0);
-            if sender == 2 {
-                assert_eq!((group.status(), group.process_pending_set().0), (None, 0));
-                group.set_action(12, action(first));
-                group.unignore_timers(12, Some(1));
-            }
-        }
+    for handled in [false, true] {
+        let (group, threads) = sleepers(&[1, 2]);
+        group.set_action(12, action(if handled { 0x1000 } else { 0 }));
+        group.notify_exit(12, signals::CLD_EXITED, child, 1);
         let ended = (!handled).then_some(ExitStatus::Signaled(12));
-        assert_eq!(group.status(), ended, "sender {sender}");
+        assert_eq!(group.status(), ended);
         assert_eq!(group.process_pending_set().0, signals::bit(12));
         group.set_action(12, action(0));
-        assert_eq!(group.status(), ended, "sender {sender}, its handler gone");
+        assert_eq!(group.status(), ended, "its handler gone");
+        assert!(!group.timer_ends(&threads[0].0, 0));
     }
+}
+
+/// A timer's signal, for the process or for one thread, waits until a thread
+/// takes it: a wait that only a fatal signal ends finds it there.
+#[test]
+fn a_killable_wait_finds_a_timers_fatal_signal() {
+    for thread in [None, Some(crate::processes::TaskRef::test(1, 1))] {
+        let (group, threads) = sleepers(&[1]);
+        let inbox = &threads[0].0;
+        let timer = crate::timers::PosixTimer {
+            signal: Some(12),
+            thread,
+            deadline: Some(10),
+            ..crate::timers::PosixTimer::default()
+        };
+        group.timers.lock().unwrap().create(timer).unwrap();
+        group.expire_due(9);
+        assert!(!group.timer_ends(inbox, 0));
+        group.expire_due(10);
+        assert_eq!(group.status(), None);
+        assert!(group.timer_ends(inbox, 0));
+        assert!(!group.timer_ends(inbox, signals::bit(12)));
+        let action = SignalAction {
+            handler: 0x1000,
+            ..SignalAction::default()
+        };
+        group.set_action(12, action);
+        assert!(!group.timer_ends(inbox, 0));
+    }
+    // ITIMER_REAL's.
+    let (group, threads) = sleepers(&[1]);
+    group.set_timer(signals::RealTimer {
+        deadline: Some(10),
+        interval: 0,
+    });
+    group.expire_due(10);
+    assert!(group.timer_ends(&threads[0].0, 0));
+}
+
+/// The init of a nested PID namespace drops the SIGKILL and the SIGSTOP of a
+/// timer, which no one forces.
+#[test]
+fn a_namespace_s_init_drops_a_timers_sigkill_and_sigstop() {
+    for number in [9, 19] {
+        let (group, threads) = sleepers(&[1]);
+        group.set_unkillable();
+        let timer = crate::timers::PosixTimer {
+            signal: Some(number),
+            deadline: Some(10),
+            ..crate::timers::PosixTimer::default()
+        };
+        group.timers.lock().unwrap().create(timer).unwrap();
+        group.expire_due(10);
+        assert_eq!((group.status(), group.shared_pending()), (None, 0));
+        assert!(!group.is_stopped());
+        assert!(!group.timer_ends(&threads[0].0, 0));
+    }
+}
+
+/// A signal from outside that comes before the process has a thread is kept:
+/// SIGKILL ends it, and any other waits for its first thread.
+#[test]
+fn a_signal_before_the_first_thread_is_not_lost() {
+    let inbox = Arc::new(SignalInbox::default());
+    let kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()))
+        .with_signal_inbox(Arc::clone(&inbox));
+    inbox.send(15).unwrap();
+    assert_eq!(kernel.group.status(), None);
+    assert_eq!(kernel.group.shared_pending(), signals::bit(15));
+    inbox.send(9).unwrap();
+    assert_eq!(kernel.group.status(), Some(ExitStatus::Signaled(9)));
 }
 
 /// A caller of the priority-inheritance futexes whose PID namespace numbers

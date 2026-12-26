@@ -2475,6 +2475,9 @@ still follow 7.0 and are moving to master
   An open of a FIFO, or of a program to run, whose
   name is replaced just as it is looked up can keep the new file in use.
   All three are being implemented.
+  A path with a name longer than 255 bytes is `ENAMETOOLONG` at once, where
+  Linux first comes to what is wrong before that name (`ENOENT`, `ENOTDIR`), as
+  a walk through a symbolic link does here; this is being implemented.
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
@@ -2507,7 +2510,8 @@ still follow 7.0 and are moving to master
   given by an `O_PATH` descriptor of a FIFO reach its file and do not show in
   its open ends, and a `chmod` or `chown` by a path gives the open ends both
   the mode and the owner its file has, so an earlier change that only they
-  took is lost. An open end has no extended attributes (`EOPNOTSUPP`). On Linux
+  took is lost. An open FIFO of a host folder always tells of one name. An open
+  end has no extended attributes (`EOPNOTSUPP`). On Linux
   the file and its open ends are one inode. This is being implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through

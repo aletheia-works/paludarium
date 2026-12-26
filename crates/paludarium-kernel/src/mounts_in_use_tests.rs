@@ -1307,3 +1307,49 @@ fn an_open_that_leaves_proc_is_not_on_its_mount() {
         }
     }
 }
+
+/// The link itself that a name in `/dev/fd` is keeps the `/proc` it is in in
+/// use, and no mount that shows `/dev`.
+#[test]
+fn a_link_opened_by_dev_fd_is_on_the_mount_of_proc() {
+    const O_NOFOLLOW: u64 = 0o400000;
+    for path in ["/dev/fd/0", "/tmp/d/fd/0", "/proc/self/fd/0"] {
+        let mut e = Env::new();
+        let (at, kind) = (e.put(0, "/proc"), e.put(1, "proc"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+        assert_eq!(e.bind("/dev", "/tmp/d"), 0);
+        let fd = opened(&mut e, path, O_PATH | O_NOFOLLOW);
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), 0, "{path}");
+        assert_eq!(e.on(UMOUNT2, "/proc", [0, 0]), EBUSY, "{path}");
+        close(&mut e, fd);
+        assert_eq!(e.on(UMOUNT2, "/proc", [0, 0]), 0, "{path}");
+    }
+}
+
+/// The terminal that `TIOCGPTPEER` opens keeps the mount of its devpts in use,
+/// as one opened by its name does.
+#[test]
+fn a_terminal_of_its_master_keeps_its_mount_in_use() {
+    const IOCTL: u64 = 16;
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+    const TIOCGPTPEER: u64 = 0x5441;
+    const RDWR_NOCTTY: u64 = 0o402;
+    for by_name in [false, true] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+        assert_eq!(e.bind("/dev/pts", "/tmp/p"), 0);
+        let master = opened(&mut e, "/tmp/p/ptmx", RDWR_NOCTTY);
+        let zero = e.put(1, "\0\0\0");
+        assert_eq!(e.call(IOCTL, [master, TIOCSPTLCK, zero, 0, 0]), 0);
+        let slave = if by_name {
+            opened(&mut e, "/tmp/p/0", RDWR_NOCTTY)
+        } else {
+            u64::try_from(e.call(IOCTL, [master, TIOCGPTPEER, RDWR_NOCTTY, 0, 0])).unwrap()
+        };
+        close(&mut e, master);
+        assert_eq!(e.on(UMOUNT2, "/tmp/p", [0, 0]), EBUSY, "{by_name}");
+        close(&mut e, slave);
+        assert_eq!(e.on(UMOUNT2, "/tmp/p", [0, 0]), 0, "{by_name}");
+    }
+}

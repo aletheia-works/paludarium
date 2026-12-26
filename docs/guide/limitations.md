@@ -2465,7 +2465,7 @@ still follow 7.0 and are moving to master
   changes a quota limit, is `EINVAL`) and shown, but do nothing, and
   `casefold` and `strict_encoding` are not supported (`EINVAL`), where
   Linux's tmpfs can ignore case. A remount read-only of a whole file system
-  from start-up (the root, a host folder or `/dev`) is not refused for a file that
+  from start-up (the root, a host folder, `/dev` or `/dev/mqueue`) is not refused for a file that
   is unlinked but still open (Linux's `s_remove_count`); this is being implemented.
   Nor is one refused while a process has a removed directory of the file system
   as its root since `chroot` (`EBUSY` on Linux), and a call of another thread

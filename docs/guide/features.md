@@ -601,7 +601,12 @@ kernel.
   host), and on a Linux or macOS host in a directory mounted from the host:
   the flags must ask to write, with no `O_CREAT` (`EINVAL`), the path
   must be a directory (`ENOTDIR`) the thread may write and search
-  (`EACCES`), and `/proc` makes none (`EOPNOTSUPP`). The file has the
+  (`EACCES`), found as any other open finds it. `/dev` and `/dev/shm` make
+  one, and `/proc`, `/sys`, `/dev/pts` and `/dev/mqueue` make none
+  (`EOPNOTSUPP`), after the permission is checked: the directory of a
+  process, which is immutable, gives `EPERM`, and `/proc/sys` gives `EACCES`
+  to root too. A removed directory gives `EPERM`. With `O_PATH` too, `open`
+  and `openat` make no file and open the path itself. The file has the
   permission bits the umask leaves, the thread's filesystem user and group
   (the directory's group in a set-group-ID one), no link, no entry in the
   directory, and a link in `/proc/self/fd` that reads

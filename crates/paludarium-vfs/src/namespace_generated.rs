@@ -345,6 +345,12 @@ impl HostFs for GeneratedFs {
             None => self.refused(Errno::EPERM),
         }
     }
+    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        match self.backing() {
+            Some(fs) => fs.tmpfile(dir, flags, mode),
+            None => Err(Errno::EOPNOTSUPP),
+        }
+    }
     fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
         match self.backing() {
             Some(fs) => fs.make_fifo(path, mode),

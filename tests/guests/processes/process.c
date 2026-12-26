@@ -45230,6 +45230,88 @@ static int poll_limit_case(void) {
     }
     return 0;
 }
+/* What O_TMPFILE of `place` gives root and then another user, by each way to
+   name it, a link at `link` too; through /proc only where `linked`. The mode
+   of the mount that is seen there tells, then whether it makes such files. */
+static void procm_unnamed_rows(const char *what, const char *place, const char *link, int linked) {
+    if (symlink(place, link)) exit(cut_short(__LINE__));
+    for (int user = 0; user < 2; user++) {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (!pid) {
+            char names[10][300];
+            int dir = open(place, O_PATH | O_DIRECTORY);
+            if (dir < 0 || chdir(place)) _exit(cut_short(__LINE__));
+            const char *ends[] = {"", "/", "//", "/."};
+            for (int i = 0; i < 4; i++) snprintf(names[i], sizeof *names, "%s%s", place, ends[i]);
+            snprintf(names[4], sizeof *names, "%s", link);
+            snprintf(names[5], sizeof *names, "%s/", link);
+            snprintf(names[6], sizeof *names, ".");
+            snprintf(names[7], sizeof *names, ".");
+            snprintf(names[8], sizeof *names, "/proc/self/cwd");
+            snprintf(names[9], sizeof *names, "/proc/self/fd/%d", dir);
+            if (user && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
+                _exit(cut_short(__LINE__));
+            printf("unnamed %s %s:", what, user ? "user" : "root");
+            for (int i = 0; i < (linked ? 10 : 8); i++) {
+                int fd = openat(i == 7 ? dir : AT_FDCWD, names[i], O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+                printf(" %d", procm_result(fd < 0));
+                if (fd >= 0) close(fd);
+            }
+            printf("\n");
+            fflush(stdout);
+            _exit(0);
+        }
+        int status;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || status) exit(cut_short(__LINE__));
+    }
+    if (unlink(link)) exit(cut_short(__LINE__));
+}
+/* O_TMPFILE in proc file systems of the case's own, on `dir` and on /proc,
+   with the modes their roots are given, and in what is mounted on them and on
+   a `sysvipc`, whose own mode is the machine's and stays. */
+static void procm_unnamed(const char *dir) {
+    static const mode_t modes[] = {0555, 0777, 0700, 0733};
+    static const char *const kinds[] = {"proc", "sysfs", "tmpfs", "directory"};
+    char p[200], q[200], u[200], d[250], link[200], in[250], what[200];
+    snprintf(p, sizeof p, "%s/p", dir);
+    snprintf(q, sizeof q, "%s/q", dir);
+    snprintf(u, sizeof u, "%s/u", dir);
+    snprintf(d, sizeof d, "%s/d", u);
+    snprintf(link, sizeof link, "%s/l", dir);
+    snprintf(in, sizeof in, "%s/sysvipc", p);
+    if (chmod(dir, 0755) || mkdir(p, 0755) || mkdir(q, 0755) || mkdir(u, 0755)) exit(cut_short(__LINE__));
+    for (int m = 0; m < 4; m++) {
+        if (mount("proc", p, "proc", 0, NULL) || chmod(p, modes[m]) || mount(p, q, NULL, MS_BIND, NULL))
+            exit(cut_short(__LINE__));
+        snprintf(what, sizeof what, "proc %o", modes[m]);
+        procm_unnamed_rows(what, p, link, 1);
+        snprintf(what, sizeof what, "proc %o bound", modes[m]);
+        procm_unnamed_rows(what, q, link, 1);
+        if (umount2(q, 0) || umount2(p, 0) || mount("proc", "/proc", "proc", 0, NULL) || chmod("/proc", modes[m]))
+            exit(cut_short(__LINE__));
+        snprintf(what, sizeof what, "proc %o on /proc", modes[m]);
+        procm_unnamed_rows(what, "/proc", link, 0);
+        if (umount2("/proc", 0)) exit(cut_short(__LINE__));
+    }
+    /* On a proc of one mode, what has another; the mode of a sysfs is the
+       machine's too. */
+    for (int k = 0; k < 4; k++)
+        for (int m = 0; m < 2; m++)
+            for (int over = 0; over < (k == 1 ? 1 : 3); over++)
+                for (int at = 0; at < 3; at++) {
+                    const char *top = k == 3 ? d : u, *root = at == 2 ? "/proc" : p, *place = at ? root : in;
+                    if (mount("proc", root, "proc", 0, NULL) || chmod(root, modes[m]) ||
+                        mount(kinds[k], u, k == 3 ? "tmpfs" : kinds[k], 0, NULL) || (k == 3 && mkdir(d, 0755)) ||
+                        (k != 1 && chmod(top, modes[over])) || mount(top, place, NULL, MS_BIND, NULL))
+                        exit(cut_short(__LINE__));
+                    snprintf(what, sizeof what, "%s %o on %s %o", kinds[k], modes[over],
+                             at == 2 ? "/proc" : at ? "proc" : "sysvipc, proc", modes[m]);
+                    procm_unnamed_rows(what, place, link, at != 2);
+                    if (umount2(place, 0) || umount2(u, 0) || umount2(root, 0)) exit(cut_short(__LINE__));
+                }
+    if (rmdir(p) || rmdir(q) || rmdir(u) || chmod(dir, 0700)) exit(cut_short(__LINE__));
+}
 static int procm_inner(void) {
     const unsigned long quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
     if (syscall(SYS_unshare, CLONE_NEWNS)) return 80;
@@ -45276,6 +45358,7 @@ static int procm_inner(void) {
     procm_device_elsewhere(dir);
     procm_cwd_links(dir);
     procm_link_edges(dir);
+    procm_unnamed(dir);
     procm_detached_names();
     procm_read_only_bind(dir);
     /* The same through fsopen, fsconfig, fsmount and move_mount. */
@@ -48324,7 +48407,7 @@ static int path_flags_case(const char *self) {
         O_ACCMODE,       O_CREAT,
         O_CREAT | O_EXCL, O_CREAT | O_DIRECTORY,
         O_RDWR | O_TRUNC, O_RDWR | O_APPEND | O_NONBLOCK | O_SYNC | O_DIRECT,
-        O_RDWR | O_TMPFILE, O_WRONLY | O_DIRECTORY,
+        O_RDWR | O_TMPFILE, O_TMPFILE, O_RDWR | (O_TMPFILE & ~O_DIRECTORY), O_WRONLY | O_DIRECTORY,
         O_RDWR | O_NOFOLLOW, O_RDWR | O_CLOEXEC | O_NOATIME,
     };
     for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {

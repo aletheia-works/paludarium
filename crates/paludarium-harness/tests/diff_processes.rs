@@ -1982,6 +1982,10 @@ mod linux {
         processes_timerfd_ticks => ("timerfd-ticks", "process"),
         // Links files as root and as a user, with their opener's credentials and others.
         processes_tmpfile => ("tmpfile", "tmpfile", root),
+        // Only master has O_EMPTYPATH; otherwise as tmpfile-places.
+        processes_tmpfile_empty_path => ("tmpfile-empty-path", "tmpfile-places", root, latest),
+        // Mounts one directory read-only, which takes CAP_SYS_ADMIN, and asks as a user too.
+        processes_tmpfile_places => ("tmpfile-places", "tmpfile-places", root),
         processes_tmpfs_huge => ("tmpfs-huge", "process"),
         processes_tmpfs_huge_placement => ("tmpfs-huge-placement", "process"),
         processes_tmpfs_limits => ("tmpfs-limits", "process"),

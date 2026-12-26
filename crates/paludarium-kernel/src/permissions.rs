@@ -1139,7 +1139,7 @@ pub(crate) fn open(
 /// The `EROFS` of `open` that comes before its checks of permission: a
 /// new file on a read-only mount (`lookup_open`), `O_TRUNC` of a regular
 /// file there (`do_open`), and writing a file of a read-only superblock
-/// (`sb_permission`); `O_TMPFILE` in a directory there (`do_tmpfile`).
+/// (`sb_permission`).
 /// Writing a file on a read-only mount is refused after them, as the file
 /// is opened (`file_get_write_access`).
 fn open_writable(
@@ -1155,7 +1155,6 @@ fn open_writable(
     const O_TRUNC: u32 = 0o1000;
     const O_DIRECTORY: u32 = 0o200000;
     const O_PATH: u32 = 0o10000000;
-    const O_TMPFILE: u32 = 0o20000000;
     if flags & O_PATH != 0 || !files.fs().any_read_only() {
         return Ok(());
     }
@@ -1166,9 +1165,6 @@ fn open_writable(
     let Ok(path) = files.path(dir, raw.to_vec()) else {
         return Ok(());
     };
-    if flags & O_TMPFILE != 0 {
-        return want_write(files, &path, true);
-    }
     // One of the kernel's, whose lookup and type have been checked
     // (`open_create`): no file is made of it.
     if crate::files::Generated::of(&path).kernels() {

@@ -13975,9 +13975,10 @@ pub(crate) fn open_with(
 ) -> Result<(Option<u32>, Descriptor), Errno> {
     let asked = flags as u32;
     // `build_open_flags`: `__O_TMPFILE` only with `O_DIRECTORY`, without
-    // `O_CREAT`, and to write, whatever else the flags say.
+    // `O_CREAT`, and to write. `O_PATH` beats it ([`path_flags`]).
     const O_TMPFILE_MASK: u32 = 0o20000000 | 0o200000 | 0o100;
-    if asked & 0o20000000 != 0 && (asked & O_TMPFILE_MASK != 0o20200000 || asked & 3 == 0) {
+    let unnamed = path_flags(asked) & 0o20000000 != 0;
+    if unnamed && (asked & O_TMPFILE_MASK != 0o20200000 || asked & 3 == 0) {
         return Err(Errno::EINVAL);
     }
     // No directory is made of a name, whatever the path.
@@ -13985,19 +13986,30 @@ pub(crate) fn open_with(
     if path_flags(asked) & DIRECTORY_MADE == DIRECTORY_MADE {
         return Err(Errno::EINVAL);
     }
+    if unnamed {
+        return open_unnamed(c, dir, raw, asked, mode, resolve, reserve);
+    }
     let flags = flags & !u64::from(O_EMPTYPATH);
     if raw.is_empty() && asked & O_EMPTYPATH != 0 {
         return open_empty(c, dir, asked, mode, resolve, reserve);
     }
-    // `.` from a descriptor of a removed directory, which no path names:
-    // the directory itself, where Linux's walk stays.
-    if raw == b"."
+    // `.` from a descriptor of a removed directory, which no path names, with
+    // any slashes and dots after it: the directory itself, where Linux's walk
+    // stays.
+    if raw.starts_with(b".")
+        && raw
+            .split(|&b| b == b'/')
+            .all(|part| matches!(part, b"" | b"."))
         && dir as i32 != -100
         && let Ok(d) = c.files.starting_descriptor(dir)
         && let Ok(stat) = d.file.stat()
         && stat.mode & 0o170000 == 0o040000
         && stat.links == 0
     {
+        // Which it searches, for a dot too.
+        let creds = &c.process.credentials;
+        let searched = crate::permissions::permission(creds, &stat, crate::permissions::MAY_EXEC);
+        none_free_first(c, reserve, searched)?;
         return open_empty(c, dir, asked, mode, resolve, reserve);
     }
     let regular = resolve & OPENAT2_REGULAR != 0;
@@ -14079,7 +14091,6 @@ pub(crate) fn open_with(
     // path, and the place its link in `/proc/self/fd` names.
     const O_NOFOLLOW: u32 = 0o400000;
     const O_DIRECTORY: u32 = 0o200000;
-    const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
     const O_CREAT: u32 = 0o100;
     let (p, mut shown) = match generated_place(c, &p, flags & O_NOFOLLOW == 0) {
         Some((file, shown)) => (file, Some(shown)),
@@ -14095,8 +14106,8 @@ pub(crate) fn open_with(
         (None, None)
     };
     // A slash or a dot after the last name, which only a directory takes.
-    let below = flags & (O_CREAT | O_TMPFILE & !O_DIRECTORY) == 0
-        && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw));
+    let below =
+        flags & O_CREAT == 0 && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw));
     let mut searched = None;
     // The mount that a walk in a mounted proc file system ended on.
     let mut came = None;
@@ -14199,9 +14210,8 @@ pub(crate) fn open_with(
             crate::permissions::last_is_name(&raw),
         )
         .and_then(|landlock| {
-            crate::bpf_fs::may_open(c, &p, flags)?;
             // Before the open, which may empty the file or wait for it.
-            if (flags & (O_TMPFILE | O_NOFOLLOW) == O_DIRECTORY || below)
+            if (flags & (O_DIRECTORY | O_NOFOLLOW) == O_DIRECTORY || below)
                 && leads_to_no_directory(c, &p, below)
             {
                 return Err(Errno::ENOTDIR);
@@ -14211,15 +14221,11 @@ pub(crate) fn open_with(
             // the groups' answers, then its `IN_OPEN`; a file refused or
             // denied goes, never opened, and tells nothing.
             let (opened, pending) = crate::fanotify::asked_by(c, |c| {
-                let (file, path) = if flags & O_TMPFILE == O_TMPFILE {
-                    open_tmpfile(c, &p, flags, mode)?
-                } else {
-                    open_path(c, &p, flags, mode)?
-                };
+                let (file, path) = open_path(c, &p, flags, mode)?;
                 // A generated file that is no directory, as `do_open` refuses
-                // it (an `O_TMPFILE` open has `O_DIRECTORY` too), or as the walk
-                // refuses it for a slash or a dot after its name.
-                if (flags & O_TMPFILE == O_DIRECTORY || below)
+                // it, or as the walk refuses it for a slash or a dot after its
+                // name.
+                if (flags & O_DIRECTORY != 0 || below)
                     && file.stat().is_ok_and(|s| s.mode & 0o170000 != 0o040000)
                 {
                     return Err(Errno::ENOTDIR);
@@ -14569,17 +14575,13 @@ fn create_in_sticky(c: &Context<'_>, p: &[u8], flags: u32) -> Result<Option<File
 /// holds, as Linux's `do_open` makes it: `EISDIR` to create or write, and,
 /// but for `O_PATH`, the read permission `may_open` asks (`ESRCH` from
 /// `proc_pid_permission` for the process's directory and its `task`).
-/// None for a directory paludarium does not know there, or `O_TMPFILE`.
+/// None for a directory paludarium does not know there.
 fn open_gone(
     c: &Context<'_>,
     end: &GoneEnd,
     flags: u32,
 ) -> Option<Result<Arc<dyn FileHandle>, Errno>> {
     const O_CREAT: u32 = 0o100;
-    const O_TMPFILE: u32 = 0o20000000;
-    if flags & O_TMPFILE != 0 {
-        return None;
-    }
     let inode = end.inode(c)?;
     Some((|| {
         if flags & O_CREAT != 0 {
@@ -15431,84 +15433,153 @@ fn task_link(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
     }
     target
 }
-/// The file that opening guest path `p` gives, and the path its descriptor
-/// records: the generated files, a link in `/proc/self/fd` opened again,
-/// or the filesystem's file.
-/// `O_TMPFILE` in the directory `p`, as Linux's `vfs_tmpfile`: a directory
-/// the thread may write and search (`EACCES`), of a file system that makes
-/// such files (`EOPNOTSUPP`, as `/proc`'s), and a regular file there with
-/// no name, of the permission bits of `mode` the umask leaves, owned as a
-/// file the thread made there. Its path is the directory's, with the name
+/// `open` with `O_TMPFILE`: the directory is found as an `O_PATH` open of it
+/// finds it, and then asked itself, wherever it is. The new file is on the
+/// directory's mount, and its path is the directory's, with the name
 /// `#<inode>` taken away, where nothing is found.
-fn open_tmpfile(
+fn open_unnamed(
     c: &mut Context<'_>,
-    p: &[u8],
-    flags: u32,
+    dir: u64,
+    raw: Vec<u8>,
+    asked: u32,
     mode: u32,
-) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
-    use crate::permissions::{MAY_EXEC, MAY_WRITE};
-    // It takes only a directory, whatever slashes ask for one. One after
-    // `/proc` stays, with which the kernel tells the mode that has now.
-    let p = match crate::permissions::trimmed(p) {
-        b"" | b"/proc" => p,
-        name => name,
-    };
-    // A last link that is not followed is no directory.
+    resolve: u64,
+    reserve: bool,
+) -> Result<(Option<u32>, Descriptor), Errno> {
+    const O_DIRECTORY: u32 = 0o200000;
     const O_NOFOLLOW: u32 = 0o400000;
-    if flags & O_NOFOLLOW != 0 {
-        let last = if generated(p) {
-            generated_stat(c, p, false)?.map(|(stat, ..)| stat)
+    let find = asked & (O_NOFOLLOW | O_EMPTYPATH) | O_PATH | O_DIRECTORY;
+    let (fd, at) = open_with(c, dir, raw, u64::from(find), 0, resolve, reserve)?;
+    let opened = make_unnamed(c, &at, asked, mode);
+    if let (Err(_), Some(fd)) = (&opened, fd) {
+        c.files.unreserve(fd);
+    }
+    let (file, path, landlock) = opened?;
+    Ok((
+        fd,
+        Descriptor {
+            path: kept_path(c, &*file, path),
+            file,
+            cloexec: asked & 0x80000 != 0,
+            opened: Some(asked & OPEN_SHOWN),
+            listed: Arc::default(),
+            landlock,
+            ..at
+        },
+    ))
+}
+/// A file that an open made: itself, its path and its Landlock rights.
+type Made = (Arc<dyn FileHandle>, Vec<u8>, u64);
+/// The file with no name that an open with the flags `asked` makes in the
+/// directory `at` holds: a directory on a
+/// mount that is not read-only (`EROFS`), which the thread may write and
+/// search (`EPERM` for an immutable one, else `EACCES`), of a file system that
+/// makes such files (`EOPNOTSUPP`), and a regular file of the permission bits
+/// of `mode` the umask leaves, owned as a file the thread made there.
+fn make_unnamed(
+    c: &mut Context<'_>,
+    at: &Descriptor,
+    asked: u32,
+    mode: u32,
+) -> Result<Made, Errno> {
+    let flags = path_flags(asked);
+    let p = match crate::permissions::trimmed(&at.path) {
+        b"" => b"/",
+        path => path,
+    };
+    // Another file system on `/proc`, where an open by that path has found the
+    // kernel's own directory.
+    let covered = p == b"/proc"
+        && at.shown.is_none()
+        && c.files
+            .namespaced()
+            .generated_mount_in(b"/", p, false)
+            .is_none_or(|on| on.file != p);
+    let stat = if covered {
+        c.files.fs().metadata(p, true)?
+    } else {
+        stat_as_changed(c, at)?
+    };
+    crate::permissions::want_write_opened(c.files, at)?;
+    crate::proc_mounts::viewing(at.proc_view.clone(), || {
+        may_write_directory(c, p, &stat, proc_task_gone(at))
+    })?;
+    if generated(p) && Generated::of(p) != Generated::DevRoot {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    // Nothing is made in a directory that was removed.
+    if stat.links == 0 {
+        return Err(Errno::EPERM);
+    }
+    crate::bpf_fs::may_open(c, p, flags)?;
+    let landlock = landlock_before_open(c, p, flags, crate::permissions::last_is_name(p))?;
+    let (file, pending) = crate::fanotify::asked_by(c, |c| {
+        let file = c
+            .files
+            .fs()
+            .tmpfile(p, flags, mode & 0o7777 & !c.files.umask())?;
+        let creds = &c.process.credentials;
+        let group = if stat.mode & 0o2000 != 0 {
+            stat.gid
         } else {
-            c.files.fs().metadata(p, false).ok()
+            creds.fsgid
         };
-        if last.is_some_and(|last| last.mode & 0o170000 == 0o120000) {
-            return Err(Errno::ENOTDIR);
+        let _ = crate::inotify::unnoticed(|| file.set_owner(Some(creds.fsuid), Some(group)));
+        let mut path = resolved(c.files, p).unwrap_or_else(|| p.to_vec());
+        if path.last() != Some(&b'/') {
+            path.push(b'/');
         }
+        path.extend_from_slice(format!("#{}", file.stat()?.inode).as_bytes());
+        Ok::<_, Errno>((file, path))
+    });
+    let (file, path) = file?;
+    if flags & O_DIRECT != 0 && !direct_io(&*file, &path, true) {
+        return Err(Errno::EINVAL);
     }
-    let dir = if generated(p) {
-        generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?.0
-    } else {
-        match c.files.fs().metadata(p, true) {
-            Ok(dir) => dir,
-            // A link on the way to a file the kernel generates.
-            Err(e) => {
-                let target = generated_target(c, p, true, e)?;
-                // Nothing has asked for the search of the directories past a
-                // link of `/proc`, so no file is made there.
-                if !generated(&target)
-                    && c.files
-                        .fs()
-                        .metadata(&target, true)
-                        .is_ok_and(|end| end.mode & 0o170000 == 0o040000)
-                {
-                    return Err(e);
-                }
-                return open_tmpfile(c, &target, flags, mode);
+    let landlock = match landlock {
+        Some(rights) => rights,
+        None => landlock_after_open(c, p, flags)?,
+    };
+    if crate::fanotify::answers(c, pending)? {
+        file.notify_event(crate::inotify::OPEN);
+    }
+    Ok((file, path, landlock))
+}
+/// Whether the thread may write and search the directory at `p` with status
+/// `stat`, as `inode_permission` asks it. The directory of a process or a
+/// thread in `/proc` is immutable, one in `/proc/sys` lets no one write, not
+/// root either, and a process may do all to its own descriptors' directory.
+/// The `task` of a process that is `gone` has nobody to ask of (`ESRCH`).
+fn may_write_directory(
+    c: &Context<'_>,
+    p: &[u8],
+    stat: &FileStat,
+    gone: bool,
+) -> Result<(), Errno> {
+    use crate::permissions::{MAY_EXEC, MAY_WRITE};
+    use crate::proc::{OwnEntry, TaskEntry};
+    if Generated::of(p) == Generated::Proc {
+        if p == b"/proc/sys" || p.starts_with(b"/proc/sys/") {
+            return Err(Errno::EACCES);
+        }
+        match own_entry(c, p) {
+            Some(OwnEntry::Directory) => return Err(Errno::EPERM),
+            Some(OwnEntry::Descriptors) => return Ok(()),
+            _ => {}
+        }
+        match task_path(c, p) {
+            Some(path) if path.entry == TaskEntry::Directory => return Err(Errno::EPERM),
+            Some(path) if gone && path.entry == TaskEntry::Threads => return Err(Errno(3)),
+            Some(path)
+                if path.pid == c.process.pid
+                    && matches!(path.entry, TaskEntry::Descriptors | TaskEntry::MappedFiles) =>
+            {
+                return Ok(());
             }
+            _ => {}
         }
-    };
-    if dir.mode & 0o170000 != 0o040000 {
-        return Err(Errno::ENOTDIR);
     }
-    crate::permissions::permission(&c.process.credentials, &dir, MAY_WRITE | MAY_EXEC)?;
-    if generated(p) {
-        return Err(Errno(95));
-    }
-    let mode = mode & 0o7777 & !c.files.umask();
-    let file = c.files.fs().tmpfile(p, flags, mode)?;
-    let creds = &c.process.credentials;
-    let group = if dir.mode & 0o2000 != 0 {
-        dir.gid
-    } else {
-        creds.fsgid
-    };
-    let _ = crate::inotify::unnoticed(|| file.set_owner(Some(creds.fsuid), Some(group)));
-    let mut path = p.to_vec();
-    if path.last() != Some(&b'/') {
-        path.push(b'/');
-    }
-    path.extend_from_slice(format!("#{}", file.stat()?.inode).as_bytes());
-    Ok((file, path))
+    crate::permissions::permission(&c.process.credentials, stat, MAY_WRITE | MAY_EXEC)
 }
 /// Whether the kernel's `path` in `/dev` or `/dev/pts` is a device that is
 /// there.
@@ -15520,6 +15591,9 @@ fn a_device(c: &Context<'_>, path: &[u8]) -> bool {
         _ => false,
     }
 }
+/// The file that opening guest path `p` gives, and the path its descriptor
+/// records: the generated files, a link in `/proc/self/fd` opened again,
+/// or the filesystem's file.
 fn open_path(
     c: &mut Context<'_>,
     p: &[u8],
@@ -19350,6 +19424,11 @@ fn descriptor_stat(c: &Context<'_>, d: &Descriptor) -> Result<FileStat, Errno> {
     if directory.is_some_and(crate::proc::OwnDirectory::uncounted) {
         return Err(Errno::ENOENT);
     }
+    stat_as_changed(c, d)
+}
+/// [`descriptor_stat`] of what the kernel knows of the file itself, which a
+/// `stat` call of an ended process's `fd` is not told.
+fn stat_as_changed(c: &Context<'_>, d: &Descriptor) -> Result<FileStat, Errno> {
     let stat = d.file.stat()?;
     Ok(if in_proc(&d.path) {
         crate::proc_mounts::viewing(d.proc_view.clone(), || {

@@ -12655,26 +12655,46 @@ fn a_change_beside_a_wait_is_not_lost() {
     assert_eq!(rows, (8 + 8 + 3) * 4);
 }
 
-/// A poll makes the room it needs before it first sleeps: `ENOMEM` comes
-/// then, or not at all, however the host's memory goes on.
+/// A `poll` or `select` of a file with keyed wake-ups makes the room it needs
+/// as it first goes to sleep, and only then is `ENOMEM` its answer, however
+/// the host's memory goes on. Asleep it has both its lists, and so a wake-up
+/// for nothing makes it look at no file again; one that does not sleep makes
+/// room for one list alone.
 #[test]
-fn a_poll_that_sleeps_ends_no_more_for_want_of_memory() {
+fn a_wait_that_sleeps_ends_no_more_for_want_of_memory() {
+    use crate::syscalls::{LOOKS, ROOM_WATCHED};
     let mut f = Fixture::new();
     let ring = f.ret(425, [4, DATA + 0x400, 0, 0, 0, 0]);
     assert!((ring as i64) >= 0);
-    let input = (1u64 << 32) | ring;
-    f.mem.write(GuestAddr(DATA), &input.to_le_bytes()).unwrap();
-    let most = &crate::syscalls::MOST_WATCHED;
-    let mut poll = |room, room_asleep| {
-        most.set(room);
-        *f.host.action.lock().unwrap() = Some(Box::new(move || most.set(room_asleep)));
-        let result = f.ret(7, [DATA, 1, 25, 0, 0, 0]);
+    let mut wait = |call: u64, time: u64, room| {
+        let input = match call {
+            7 => (1u64 << 32) | ring,
+            _ => 1 << ring,
+        };
+        f.mem.write(GuestAddr(DATA), &input.to_le_bytes()).unwrap();
+        for (at, value) in [(0x10, 0), (0x18, time * 1000)] {
+            f.mem
+                .write(GuestAddr(DATA + at), &u64::to_le_bytes(value))
+                .unwrap();
+        }
+        let args = match call {
+            7 => [DATA, 1, time, 0, 0, 0],
+            _ => [ring + 1, DATA, 0, 0, DATA + 0x10, 0],
+        };
+        ROOM_WATCHED.set(room);
+        LOOKS.set(0);
+        *f.host.action.lock().unwrap() = Some(Box::new(|| ROOM_WATCHED.set(0)));
+        let result = f.ret(call, args);
         let slept = f.host.action.lock().unwrap().take().is_none();
-        most.set(usize::MAX);
-        (result, slept)
+        ROOM_WATCHED.set(usize::MAX);
+        (result, slept, LOOKS.get())
     };
-    assert_eq!(poll(1, 1), (0, true));
-    assert_eq!(poll(1, 0), (0, true));
     let full = Errno::ENOMEM.to_syscall_return();
-    assert_eq!(poll(0, 0), (full, false));
+    for call in [7, 23] {
+        // It looks as it starts and once its time is out, and not between.
+        assert_eq!(wait(call, 25, 2), (0, true, 2), "{call}");
+        assert_eq!(wait(call, 25, 1), (full, false, 1), "{call}");
+        assert_eq!(wait(call, 25, 0), (full, false, 0), "{call}");
+        assert_eq!(wait(call, 0, 1), (0, false, 1), "{call}");
+    }
 }

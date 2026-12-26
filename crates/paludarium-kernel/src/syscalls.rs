@@ -2443,10 +2443,11 @@ fn sys_restart_syscall(c: &mut Context<'_>, _: [u64; 6]) -> Outcome {
 /// every change makes it look.
 ///
 /// `keys` fills the list it is given, and tells whether a keyed file is in
-/// it. The room for it, and for the one kept while the call sleeps, is made
-/// before the first sleep, and only then is `ENOMEM` the call's answer. A
-/// list that needs more later, as its entries changed meanwhile, and gets
-/// none makes the call look at all of them.
+/// it. With one, the call keeps that list while it sleeps, and makes the room
+/// for the next as it first goes to sleep; without one it keeps none. Only up
+/// to then is `ENOMEM` the call's answer: a list that needs more room later,
+/// as its entries changed meanwhile, and gets none makes the call look at all
+/// of them.
 fn wait_ready(
     c: &mut Context<'_>,
     deadline: Option<u64>,
@@ -2467,9 +2468,6 @@ fn wait_ready(
             Err(e) if first => return Err(e),
             keyed => keyed.unwrap_or(false),
         };
-        if std::mem::take(&mut first) && keyed {
-            make_room(&mut before, now.len())?;
-        }
         let quiet = asleep
             && keyed
             && before.len() == now.len()
@@ -2488,12 +2486,21 @@ fn wait_ready(
         // Once its time is out it looks at all of them a last time, as
         // `do_poll` and `do_select` do before they give up.
         if !quiet || past(c) {
+            #[cfg(test)]
+            LOOKS.set(LOOKS.get() + 1);
             let ready = check(c)?;
             if ready != 0 || past(c) {
                 return Ok(ready);
             }
+            if std::mem::take(&mut first) && keyed {
+                make_room(&mut before, now.len())?;
+            }
             asleep = keyed;
-            std::mem::swap(&mut before, &mut now);
+            if keyed {
+                std::mem::swap(&mut before, &mut now);
+            } else {
+                [before, now] = [Vec::new(), Vec::new()];
+            }
         }
         crate::events::wait(c, ticket, deadline)?;
     }
@@ -2532,19 +2539,26 @@ pub(crate) fn woke(events: u32, before: (u64, u64), now: (u64, u64)) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// The most entries [`make_room`] finds room for, as on a host whose
+    /// The entries [`make_room`] still finds new room for, as on a host whose
     /// memory ends there.
-    pub(crate) static MOST_WATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    pub(crate) static ROOM_WATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// How often [`wait_ready`] looked at all the files.
+    pub(crate) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Makes room for `more` in `keys`: `ENOMEM` where the host has none.
 fn make_room(keys: &mut Vec<Watched>, more: usize) -> Result<(), Errno> {
-    // More than any host has, so that the same line fails.
     #[cfg(test)]
-    let more = if keys.len() + more > MOST_WATCHED.get() {
-        usize::MAX
-    } else {
-        more
+    let more = {
+        let new = (keys.len() + more).saturating_sub(keys.capacity());
+        match ROOM_WATCHED.get().checked_sub(new) {
+            Some(left) => {
+                ROOM_WATCHED.set(left);
+                more
+            }
+            // More than any host has, so that the same line fails.
+            None => usize::MAX,
+        }
     };
     keys.try_reserve(more).map_err(|_| Errno::ENOMEM)
 }
@@ -2790,6 +2804,7 @@ fn select(
                 .filter(|&(kind, _)| wanted[kind][word] & bit != 0)
                 .fold(0, |events, (_, event)| events | event);
             if events != 0 {
+                make_room(keys, 1)?;
                 keys.push((u32::from(events), fd as i32, file_key(c, fd as i32)));
             }
         }

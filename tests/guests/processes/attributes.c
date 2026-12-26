@@ -502,6 +502,8 @@ static void whose(const char *what, int fd) {
     for (int way = 0; way < WAYS; way += BY_LINK) {
         printf("%s %s:", what, ways[way]);
         say("now", change_times(&f, way, NULL));
+        say("mode", change_mode(&f, way, 0500));
+        say("owner", change_owner(&f, way, geteuid(), getegid()));
         say("get", get(&f, way, "user.t"));
         say("set", set(&f, way, "plain", "abc", 0));
         if (way == BY_LINK) say("size", told(syscall(SYS_truncate, f.link, 0)));

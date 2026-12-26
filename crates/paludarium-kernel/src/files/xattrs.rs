@@ -92,8 +92,9 @@ impl Target {
         };
         if let Some(d) = link {
             super::enter_own(&d);
-            if super::in_proc(&d.path)
-                && !d.file.as_any().is_some_and(|v| v.is::<super::LinkPath>())
+            if super::held_on_mount(&d)
+                || super::in_proc(&d.path)
+                    && !d.file.as_any().is_some_and(|v| v.is::<super::LinkPath>())
             {
                 // An `fd` whose task is gone has an inode still, though no `stat`.
                 let stat = super::descriptor_stat(c, &d).or_else(|_| d.file.stat())?;

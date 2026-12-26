@@ -71,13 +71,14 @@ impl Opened {
             .map_or(stat.mode, |mode| stat.mode & !0o7777 | mode & 0o7777);
         stat.uid = new.uid.unwrap_or(stat.uid);
         stat.gid = new.gid.unwrap_or(stat.gid);
+        stat.mtime_ns = new.mtime_ns.unwrap_or(stat.mtime_ns);
         self.nodes.change(
             self.name,
             Changed {
                 mode: Some(stat.mode),
                 uid: Some(stat.uid),
                 gid: Some(stat.gid),
-                mtime_ns: None,
+                mtime_ns: new.mtime_ns,
             },
         );
     }

@@ -1147,6 +1147,8 @@ mod linux {
         keys_threads => ("keys-threads", "keys", root),
         // Marks files for fanotify, which takes CAP_SYS_ADMIN.
         lease_opens => ("lease-opens", "lease-opens", root),
+        // Mounts in a mount namespace of its own (CAP_SYS_ADMIN).
+        link_asks_mount => ("link-asks-mount", "link-asks-mount", root),
         // Linux master's RTM_GETMULTICAST dump of AF_PACKET (ebff14be20c3); makes a
         // network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         link_groups => ("link-groups", "link-groups", root, latest),

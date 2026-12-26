@@ -752,6 +752,16 @@ impl FileHandle for SeqFile {
             });
         Ok(())
     }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.kept
+            .as_ref()
+            .ok_or(Errno::EPERM)?
+            .change(crate::proc_nodes::Changed {
+                mtime_ns: mtime,
+                ..Default::default()
+            });
+        Ok(())
+    }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
         Err(Errno::EINVAL)
     }

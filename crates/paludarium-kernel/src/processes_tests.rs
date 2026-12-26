@@ -15836,6 +15836,29 @@ mod id_reuse {
         m.read(GuestAddr(DATA + 0x800), &mut cwd).unwrap();
         assert_eq!(cwd, format!("/proc/{pid}/fd\0").as_bytes());
     }
+    /// The open `fd` directory of a task that is gone has no `stat`, but is a
+    /// directory still to a `truncate` by its link: a row of the guest
+    /// `attributes`.
+    #[test]
+    fn a_gone_task_s_fd_directory_is_one_to_truncate_by_its_link() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let pid = ct.tid;
+        put_path(&m, &format!("/proc/{pid}/fd"));
+        let fd = syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{fd}");
+        for gone in [false, true] {
+            if gone {
+                finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+                reap(&mut k, &mut t, &m, u64::from(pid));
+                let stat = syscall(&mut k, &mut t, &m, 5, [fd, DATA + 0x400, 0, 0, 0, 0]);
+                assert_eq!(stat, e(Errno::ENOENT));
+            }
+            put_path(&m, &format!("/proc/self/fd/{fd}"));
+            let size = syscall(&mut k, &mut t, &m, 76, [DATA, 0, 0, 0, 0, 0]);
+            assert_eq!(size, e(Errno(21)), "gone: {gone}"); // EISDIR
+        }
+    }
     /// A file of a task that is gone, opened again by its link or, a
     /// directory, by `.`, tells its watch and that of the directory it was in: rows of
     /// the guest `made-events-more`.

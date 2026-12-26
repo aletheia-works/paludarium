@@ -598,19 +598,18 @@ still follow 7.0 and are moving to master
   and `utimensat` succeed and change nothing, and `stat` does not show the
   time an open file has, where Linux does both while the file's inode is
   cached. A process's directory, which takes no time, shows a modification
-  time of 0, where Linux shows when its inode was made. An open file of
-  `/proc/net` takes no new time by `futimens`
-  (`EPERM`). The descriptor of a link opened itself (`O_PATH | O_NOFOLLOW`)
+  time of 0, where Linux shows when its inode was made. The descriptor of a link opened itself (`O_PATH | O_NOFOLLOW`)
   of a process that has ended differs in two: that of `/proc/<pid>/fd/3` has
   `(deleted)` at the end of its name only once the name is looked up, where Linux's has
   it at once, and `readlinkat` of that of `/proc/<pid>/ns/net` is `ENOENT`,
   where Linux gives `EACCES`. A process that is not dumpable opens its own
   `/proc/self/ns`, where Linux refuses it (`EACCES`). All of these are being
   implemented.
-  A change of mode, owner or times, or a `truncate`, by the link of another
-  process's descriptor (`/proc/<pid>/fd/3`) to a file on a read-only mount of
-  `/proc` does not ask that mount, where Linux refuses it (`EROFS`); this is
-  being implemented.
+  A directory of `/sys` that is open, once its mount was read-only and another
+  covers it or it is detached, is not asked by its descriptor's link in two
+  calls: a change of an extended attribute it does not have is `ENODATA`, where
+  Linux gives `EROFS`, and an open to write is `ENXIO`, where Linux gives
+  `EISDIR`; this is being implemented.
 - **Access and change times**: `stat` and `statx` give 0 for both, whatever
   the file and its file system, a mounted host directory's too: neither
   `utimensat`, a read nor a change of the file's bytes, mode or owner shows

@@ -3687,6 +3687,8 @@ mod proc_inherited_tests;
 #[cfg(test)]
 mod proc_inodes_tests;
 #[cfg(test)]
+mod proc_link_mount_tests;
+#[cfg(test)]
 mod proc_link_permission_tests;
 #[cfg(test)]
 mod proc_link_walk_tests;

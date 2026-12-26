@@ -257,15 +257,15 @@ impl Model {
 /// A bind mount's root loses its name only when a call takes that from the
 /// file, and shows the status the file had then: after each three calls, by
 /// each spelling, in the mount's namespace and in another, on a host with file
-/// numbers and on one with none. The mode is changed by the name after each.
+/// numbers, which it may give out again, and on one with none. The mode is changed by the name after each.
 #[test]
 fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
-    const CALLS: [&str; 9] = [
-        "itself", "respell", "link", "unlink", "restore", "make", "replace", "swap", "over",
+    const CALLS: [&str; 10] = [
+        "itself", "respell", "link", "unlink", "restore", "make", "replace", "swap", "over", "away",
     ];
     let (mut checked, mut wrong) = (0, Vec::new());
-    for row in 0..(CALLS.len().pow(3) + CALLS.len().pow(2)) * 8 {
-        let [first, second, third] = [row / 8 % 9, row / 72 % 9, row / 648].map(|call| {
+    for row in 0..(CALLS.len().pow(3) + CALLS.len().pow(2)) * 16 {
+        let [first, second, third] = [row / 16 % 10, row / 160 % 10, row / 1600].map(|call| {
             // The rows after all of three calls.
             CALLS.get(call).copied()
         });
@@ -274,10 +274,12 @@ fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
             // Two calls more once the file lost its name and has another.
             (first, second, _) => vec!["link", "unlink", first.unwrap(), second.unwrap()],
         };
-        let (elsewhere, other_name, numbers) = (row & 1 != 0, row & 2 != 0, row & 4 != 0);
+        let (elsewhere, other_name) = (row & 1 != 0, row & 2 != 0);
+        let (numbers, reused) = (row & 4 != 0, row & 8 != 0);
         // Without numbers a host's spellings are not known to be one name.
         let mut host = Folding::new(MemFs::new(), !numbers);
         host.inode = (!numbers).then_some(0);
+        host.reused = (numbers && reused).then(Default::default);
         let (fs, _) = machine_of(host);
         let other = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
         let by = if elsewhere { &other } else { &fs };
@@ -344,6 +346,15 @@ fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
                         model.root = here;
                     }
                 }
+                "away" if link.is_some() => {
+                    let mode = 0o640 | step as u32;
+                    by.set_mode(&path("link"), mode).unwrap();
+                    by.unlink(&path("link"), false).unwrap();
+                    model.names.remove("link");
+                    if link != Some(0) || model.told {
+                        model.modes[link.unwrap()] = mode;
+                    }
+                }
                 "over" if link.is_some() => {
                     by.rename(&path("link"), &path(name)).unwrap();
                     model.rename("link", name);
@@ -377,6 +388,7 @@ fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
                     elsewhere,
                     name,
                     numbers,
+                    reused,
                     mode,
                     model.modes[0],
                 ));

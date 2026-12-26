@@ -2,8 +2,8 @@
 //! as macOS and Windows have them, on any host.
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, HostFs};
 use paludarium_types::Errno;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Every directory ignores case but for `plain` and those below it, as each
 /// of NTFS and ext4 has its own answer; with `tells` none does.
@@ -15,6 +15,9 @@ pub(crate) struct Folding<F> {
     pub(crate) keeps: bool,
     /// The inode number every file has, 0 for a host that gives none.
     pub(crate) inode: Option<u64>,
+    /// With this, the numbers are given out again, the lowest free one first:
+    /// the files that have them, by their own.
+    pub(crate) reused: Option<Mutex<Vec<Option<u64>>>>,
     /// How often the host was asked for a listed name, or for its spellings.
     pub(crate) asked: Arc<AtomicUsize>,
 }
@@ -44,11 +47,46 @@ impl<F: HostFs> Folding<F> {
             tells,
             keeps: false,
             inode: None,
+            reused: None,
             asked: Arc::default(),
         }
     }
     fn folds(&self, directory: &[u8]) -> bool {
         !self.tells && !directory.starts_with(b"/plain")
+    }
+    /// The number of the file whose own is `inode`.
+    fn number(&self, inode: u64) -> u64 {
+        let Some(reused) = &self.reused else {
+            return self.inode.unwrap_or(inode);
+        };
+        let mut files = reused.lock().unwrap();
+        let has = |file: Option<u64>| files.iter().position(|&f| f == file);
+        let at = has(Some(inode))
+            .or_else(|| has(None))
+            .unwrap_or(files.len());
+        if at == files.len() {
+            files.push(None);
+        }
+        files[at] = Some(inode);
+        at as u64 + 1
+    }
+    /// Does `call`, which may take the last name of the file at `p`, whose
+    /// number is free then.
+    fn taking<T>(&self, p: &[u8], call: impl FnOnce() -> Result<T, Errno>) -> Result<T, Errno> {
+        let was = self.files.metadata(p, false).ok();
+        let done = call()?;
+        let there = self.files.metadata(p, false).ok().map(|now| now.inode);
+        if let (Some(reused), Some(was)) = (&self.reused, was)
+            && was.links < 2
+            && there != Some(was.inode)
+        {
+            let mut files = reused.lock().unwrap();
+            files
+                .iter_mut()
+                .filter(|f| **f == Some(was.inode))
+                .for_each(|f| *f = None);
+        }
+        Ok(done)
     }
     /// The path of `p`, from the mount, by the names listed.
     fn listed(&self, p: &[u8]) -> Vec<u8> {
@@ -74,7 +112,7 @@ impl<F: HostFs> HostFs for Folding<F> {
     }
     fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
         let mut stat = self.files.metadata(&self.listed(p), follow)?;
-        stat.inode = self.inode.unwrap_or(stat.inode);
+        stat.inode = self.number(stat.inode);
         Ok(stat)
     }
     fn takes_spellings(&self, p: &[u8]) -> bool {
@@ -92,7 +130,8 @@ impl<F: HostFs> HostFs for Folding<F> {
         self.files.mkdir(&self.listed(p), mode)
     }
     fn unlink(&self, p: &[u8], directory: bool) -> Result<(), Errno> {
-        self.files.unlink(&self.listed(p), directory)
+        let p = self.listed(p);
+        self.taking(&p, || self.files.unlink(&p, directory))
     }
     fn link(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
         self.files.link(&self.listed(a), &self.listed(b))
@@ -109,7 +148,7 @@ impl<F: HostFs> HostFs for Folding<F> {
         if from == to && !self.keeps {
             to = child(above(&to), last(b));
         }
-        self.files.rename(&from, &to)
+        self.taking(&to, || self.files.rename(&from, &to))
     }
     fn rename_with(&self, a: &[u8], b: &[u8], flags: u32) -> Result<(), Errno> {
         if flags == 0 {

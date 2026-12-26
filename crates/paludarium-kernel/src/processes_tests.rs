@@ -11205,6 +11205,37 @@ mod pid_namespaces {
         let word = |at| m.read_u64(GuestAddr(DATA + 512 + at)).unwrap() as u32;
         assert_eq!((word(24), word(28), word(32)), (0o100_604, 13, 14));
     }
+    /// A watch by the link of a descriptor that holds a file of `net` in a
+    /// proc file system of another PID namespace hears of its read and close.
+    #[test]
+    fn a_watch_by_link_hears_of_a_net_file_of_another_namespace() {
+        let ((mut k, mut t, m), (mut i, mut it, im)) = namespace();
+        let string = |m: &AddressSpace, at: u64, text: &str| {
+            m.write(GuestAddr(at), format!("{text}\0").as_bytes())
+                .unwrap();
+        };
+        string(&im, DATA, "/tmp/pp");
+        let made = syscall(&mut i, &mut it, &im, 83, [DATA, 0o755, 0, 0, 0, 0]);
+        assert_eq!(made, 0);
+        string(&im, DATA + 64, "proc");
+        let mount = [DATA + 64, DATA, DATA + 64, 0, 0, 0];
+        assert_eq!(syscall(&mut i, &mut it, &im, 165, mount), 0);
+        let mut call = |n: u64, a: [u64; 6]| syscall(&mut k, &mut t, &m, n, a);
+        string(&m, DATA, "/tmp/pp/1/net/unix");
+        let fd = call(2, [DATA, 0, 0, 0, 0, 0]);
+        assert!(fd < 1 << 12, "{}", fd as i64);
+        string(&m, DATA, &format!("/proc/self/fd/{fd}"));
+        // inotify_init1 with IN_NONBLOCK, and inotify_add_watch.
+        let on = call(294, [0o4000, 0, 0, 0, 0, 0]);
+        assert_eq!(call(254, [on, DATA, 0xfff, 0, 0, 0]), 1);
+        assert_eq!(call(0, [fd, DATA + 256, 1, 0, 0, 0]), 1);
+        assert_eq!(call(3, [fd, 0, 0, 0, 0, 0]), 0);
+        let mut heard = || {
+            let n = call(0, [on, DATA + 512, 16, 0, 0, 0]) as i64;
+            (n == 16).then(|| m.read_u64(GuestAddr(DATA + 516)).unwrap() as u32)
+        };
+        assert_eq!([heard(), heard(), heard()], [Some(0x1), Some(0x10), None]);
+    }
     /// `/proc/locks` and the `lock:`, `Pid:` and `NSpid:` lines of `fdinfo`
     /// number processes as the PID namespace of the proc file system they
     /// are read in does, whoever reads them.

@@ -20,6 +20,7 @@
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -424,9 +425,48 @@ static void of_a_pid_namespace(void) {
         printf("  %s: opened %d, watched %d\n", *names[i] ? names[i] : "its directory", fd >= 0, r < 0 ? errno : 0);
         close(fd), close(on);
     }
+    int seen = open("/tmp/made-events/at/1/net/unix", O_RDONLY);
+    sprintf(link, "/proc/self/fd/%d", seen), shown[0] = 0;
+    watch(link, IN_ALL_EVENTS);
+    long got = read(seen, b, 1);
+    told("a file of its net, read", got);
+    got = close(seen), told("closed", got), unwatch();
     close(ready[0]), close(hold[0]), close(hold[1]), waitpid(pid, NULL, 0);
     long r = umount("/tmp/made-events/at");
     printf("  unmounted %d\n", r < 0 ? errno : 0);
+}
+/* The process's own `fd` by the number of another of its threads, after it gave up root. */
+static void *stays(void *of) {
+    struct waiting *w = of;
+    char b[1];
+    w->tid = gettid();
+    read(w->fd, b, 1);
+    return NULL;
+}
+static void of_own_thread(void) {
+    static const char *const names[] = {"fd", "map_files"};
+    int ends[2], held[2];
+    char path[64];
+    puts("a thread's own directories, after setuid"), fflush(stdout);
+    int pid = fork();
+    if (pid) {
+        waitpid(pid, NULL, 0);
+        return;
+    }
+    pthread_t thread;
+    pipe(ends);
+    struct waiting w = {.fd = ends[0]};
+    if (pthread_create(&thread, NULL, stays, &w)) _exit(1);
+    for (int i = 0; i < 2; i++) sprintf(path, "/proc/%d/%s", tid_of(&w.tid), names[i]), held[i] = open(path, O_RDONLY);
+    setgroups(0, NULL), setresgid(65534, 65534, 65534), setresuid(65534, 65534, 65534);
+    for (int i = 0; i < 2; i++) {
+        prctl(PR_SET_DUMPABLE, 0);
+        sprintf(path, "/proc/self/fd/%d", held[i]);
+        int on = inotify_init1(IN_NONBLOCK);
+        long r = inotify_add_watch(on, path, IN_ALL_EVENTS);
+        printf("  %s: opened %d, watched %d\n", names[i], held[i] >= 0, r < 0 ? errno : 0);
+    }
+    fflush(stdout), _exit(0);
 }
 static void terminal_gone(void) {
     common = 0;
@@ -629,8 +669,8 @@ static void *polls(void *of) {
     w->result = poll(both_of, 2, -1);
     return NULL;
 }
-/* An ordinary file and a device that a poll only looks at, whose number another file takes
-   while it waits. */
+/* An ordinary file and a device that a poll or a select only looks at, whose number another
+   file takes while it waits. */
 static void *looks(void *of) {
     struct submitting *w = of;
     struct pollfd both_of[] = {{w->fd, POLLPRI, 0}, {w->from, POLLIN, 0}};
@@ -638,17 +678,39 @@ static void *looks(void *of) {
     w->result = poll(both_of, 2, -1);
     return NULL;
 }
-static void looked_at(const char *path) {
+static void *selects(void *of) {
+    struct submitting *w = of;
+    fd_set in, except;
+    FD_ZERO(&in);
+    FD_ZERO(&except);
+    FD_SET(w->from, &in);
+    FD_SET(w->fd, &except);
+    w->tid = gettid();
+    w->result = syscall(SYS_select, FD_SETSIZE, &in, NULL, &except, NULL);
+    return NULL;
+}
+static void *pselects(void *of) {
+    struct submitting *w = of;
+    fd_set in, except;
+    FD_ZERO(&in);
+    FD_ZERO(&except);
+    FD_SET(w->from, &in);
+    FD_SET(w->fd, &except);
+    w->tid = gettid();
+    w->result = syscall(SYS_pselect6, FD_SETSIZE, &in, NULL, &except, NULL, NULL);
+    return NULL;
+}
+static void looked_at(const char *path, const char *how, void *(*call)(void *)) {
     int one[2], two[2];
     char title[96];
     pthread_t thread;
     pipe(one), pipe(two);
-    sprintf(title, "%s, looked at by a poll", path);
+    sprintf(title, "%s, looked at by a %s", path, how);
     both(title, path);
     struct submitting w = {.fd = open(path, O_RDONLY), .from = two[0]};
     told("open", w.fd);
-    if (pthread_create(&thread, NULL, looks, &w)) return;
-    if (!asleep(&(struct waiting){.tid = tid_of(&w.tid)})) puts("  the poll does not wait");
+    if (pthread_create(&thread, NULL, call, &w)) return;
+    if (!asleep(&(struct waiting){.tid = tid_of(&w.tid)})) puts("  the call does not wait");
     long r = dup2(one[0], w.fd) < 0 ? -1 : 0;
     told("another at the number", r);
     write(two[1], "x", 1), pthread_join(thread, NULL);
@@ -798,12 +860,14 @@ int main(void) {
     both("/proc/self/net, by its name and a slash", "/proc/self/net"), used("/proc/self/net/"), used("/proc/self/net"), unwatch();
     for (int hidden = 0; hidden < 3; hidden++) by_links_of_another(hidden, 0);
     by_links_of_another(0, 1);
-    in_a_pid_namespace(), of_a_pid_namespace();
-    closed_by_a_ring(), submitted(), sent(), polled_later(), looked_at("/dev/null"), vmspliced(), not_readable();
+    in_a_pid_namespace(), of_a_pid_namespace(), of_own_thread();
+    closed_by_a_ring(), submitted(), sent(), polled_later(), looked_at("/dev/full", "poll", looks), vmspliced(), not_readable();
 
     int file = open("/tmp/made-events/ordinary", O_RDWR | O_CREAT, 0600);
     write(file, "abcd", 4), close(file);
-    looked_at("/tmp/made-events/ordinary");
+    looked_at("/tmp/made-events/ordinary", "poll", looks);
+    looked_at("/tmp/made-events/ordinary", "select", selects);
+    looked_at("/tmp/made-events/ordinary", "pselect6", pselects);
     of_no_bytes("/tmp/made-events/ordinary", O_RDWR);
     of_no_bytes("/tmp/made-events/fifo", O_RDWR);
     of_no_bytes("/dev/zero", O_RDWR);

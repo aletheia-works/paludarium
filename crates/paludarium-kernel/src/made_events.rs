@@ -234,12 +234,16 @@ thread_local! {
 /// descriptor was before `dup2` in another thread.
 #[derive(Default)]
 struct Files {
-    last: BTreeMap<u32, Descriptor>,
+    /// Before `last`, as fields are dropped in order.
     before: Vec<Descriptor>,
+    last: BTreeMap<u32, Descriptor>,
 }
 impl Files {
     fn hold(&mut self, fd: u32, d: Descriptor) {
         self.before.extend(self.last.insert(fd, d));
+    }
+    fn replaced(&mut self, fd: u32) {
+        self.before.extend(self.last.remove(&fd));
     }
 }
 /// Keeps the files [`hold`] is given while a system call ([`Self::of_call`]) or
@@ -294,8 +298,9 @@ fn waited_on(d: &Descriptor) -> bool {
         .as_any()
         .is_some_and(|any| any.is::<crate::sockets::PipeEnd>() || any.is::<crate::pty::Slave>())
 }
-/// Keeps `d`, the open file of `fd`, until the running system call ends: also
-/// after another that `fd` was before `dup2` in another thread.
+/// Keeps `d`, the open file of `fd`, until the [`Holding`] around it ends, if
+/// there is one: also after another that `fd` was before `dup2` in another
+/// thread.
 pub(crate) fn hold(fd: u32, d: &Descriptor) {
     HELD.with(|held| {
         if let Some(held) = &mut *held.borrow_mut()
@@ -305,7 +310,16 @@ pub(crate) fn hold(fd: u32, d: &Descriptor) {
         }
     });
 }
-/// The file [`hold`] keeps of `fd`, the last the call looked up.
+/// Tells that the call found a file at `fd` that it does not keep, in the
+/// place of one it does.
+pub(crate) fn replaced(fd: u32) {
+    HELD.with(|held| {
+        if let Some(held) = &mut *held.borrow_mut() {
+            held.replaced(fd);
+        }
+    });
+}
+/// The file [`hold`] keeps of `fd`, if it is the last the call looked up.
 pub(crate) fn held(fd: u32) -> Option<Descriptor> {
     HELD.with(|held| held.borrow().as_ref()?.last.get(&fd).cloned())
 }

@@ -20265,6 +20265,17 @@ mod inotify {
         assert_eq!(held(fd).unwrap(), b"/dev/full");
         f.kernel.files.descriptor(fd).unwrap();
         assert_eq!(held(fd).unwrap(), b"/proc");
+        // A pipe, which has no watches, is the file of the number now.
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        let name = put(&f, DATA + 0x400, b"/tmp");
+        assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
+        assert_eq!(f.ret(22, &[DATA + 0x400]), 0);
+        let mut pipe = [0; 4];
+        f.mem.read(GuestAddr(DATA + 0x400), &mut pipe).unwrap();
+        let pipe = u64::from(u32::from_le_bytes(pipe));
+        assert_eq!(f.ret(33, &[pipe, fd]), fd);
+        f.kernel.files.descriptor(fd).unwrap();
+        assert_eq!(held(fd), None);
         drop(call);
     }
     /// Of the files a poll looks at first it keeps those a wait is on, and
@@ -20292,8 +20303,9 @@ mod inotify {
             assert_eq!(held(fifo as u32).is_some(), first);
             assert!(held(full as u32).is_none());
         }
-        // The calls that keep nothing: dup2, sendmmsg, io_uring_enter.
-        for number in [33, 307, 426] {
+        // Some that keep nothing: dup2, open_by_handle_at, sendmmsg and
+        // io_uring_enter.
+        for number in [33, 304, 307, 426] {
             assert!(Holding::of_call(number).is_none());
         }
     }

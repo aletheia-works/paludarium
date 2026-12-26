@@ -2280,15 +2280,19 @@ impl Files {
     pub(crate) fn table_shared(&self) -> bool {
         Arc::strong_count(&self.fds) > 1
     }
-    /// Keeps `d` for the running system call, where another thread may close
-    /// `fd` meanwhile, as `fdget` takes a reference then: its watches hear of
-    /// the close once the call is done with it. Of another file a path
-    /// opened, a FIFO as well, only while anything watches.
+    /// Keeps `d` for the running system call, if it is one that
+    /// [`crate::made_events::Holding::of_call`] lists, where another thread may
+    /// close `fd` meanwhile, as `fdget` takes a reference then: its watches
+    /// hear of the close once the call is done with it. Of another file a path
+    /// opened, a FIFO as well, only while anything watches. One that is not
+    /// kept is still the file `fd` is now.
     fn hold(&self, fd: u64, d: &Descriptor) {
         if (d.told.is_some() || !d.path.is_empty() && self.caches.notify.watching())
             && self.table_shared()
         {
             crate::made_events::hold(fd as u32, d);
+        } else if self.caches.notify.watching() {
+            crate::made_events::replaced(fd as u32);
         }
     }
     /// The file of descriptor `fd`, as [`Self::descriptor`] finds it, for a
@@ -2651,8 +2655,17 @@ impl Files {
             }
             // All of one moment, as [`Self::current_cwd`] takes it.
             let _entering = self.entering();
-            started = self.on.lock().unwrap_or_else(PoisonError::into_inner).root;
-            (self.root(), self.root_task(), true)
+            let now = self
+                .root
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            // The call keeps its root through another thread's `chroot`, whose
+            // mount that is not.
+            if now.is_some_and(|now| now.path == root) {
+                started = self.on.lock().unwrap_or_else(PoisonError::into_inner).root;
+            }
+            (root.clone(), self.root_task(), true)
         } else if p.is_empty() || dir as i32 != -100 {
             let Ok(d) = self.starting_descriptor(dir) else {
                 return Ok(None);
@@ -5144,7 +5157,9 @@ fn named_or_held(
 ) -> Result<(Named, Option<Descriptor>), Errno> {
     let before = crate::proc_mounts::current();
     let held = match follow {
-        true => linked_descriptor(c, p)?.filter(|d| d.told.is_some() && !of_another_space(c, d)),
+        // A file of `net` is another inode by its name.
+        true => linked_descriptor(c, p)?
+            .filter(|d| d.told.is_some() && (in_net(&d.path) || !of_another_space(c, d))),
         false => None,
     };
     let Some(d) = held else {
@@ -5160,7 +5175,8 @@ fn named_or_held(
     Ok((found, Some(d)))
 }
 /// Whether `d` holds a file of a proc file system of another PID namespace
-/// than the caller's: a watch by its link finds the file by its name.
+/// than the caller's: a watch by its link finds the file by its name, but one
+/// of `net`.
 fn of_another_space(c: &Context<'_>, d: &Descriptor) -> bool {
     let shown =
         || crate::proc_mounts::viewing(d.proc_view.clone(), || crate::proc_mounts::space(c).inode);
@@ -5213,7 +5229,10 @@ fn held_task_permission(c: &Context<'_>, d: &Descriptor) -> Option<Result<bool, 
         (path.pid, path.tid) = (pid, tid.flatten());
     }
     if matches!(path.entry, TaskEntry::Descriptors | TaskEntry::MappedFiles) {
-        return Some(Ok(path.pid == c.process.pid));
+        // The number may be that of a thread.
+        let own =
+            path.pid == c.process.pid || c.processes.thread_leader(path.pid) == Some(c.process.pid);
+        return Some(Ok(own));
     }
     let asked = tasks::held_permission(c, &path).unwrap_or(Err(ESRCH));
     Some(asked.map(|()| false))
@@ -6484,8 +6503,10 @@ fn refuse_path_only(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<(), Errno> {
         _ => return Ok(()),
     };
     for &fd in descriptors {
+        // The call's own lookup is the one it holds: another thread may put
+        // another file at `fd` until then.
         if c.files
-            .descriptor(fd)
+            .unheld(fd)
             .is_ok_and(|d| d.file.flags() & O_PATH != 0)
         {
             return Err(Errno::EBADF);

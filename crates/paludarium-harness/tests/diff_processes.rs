@@ -925,6 +925,8 @@ mod linux {
         fchroot => ("fchroot", "fchroot", root, latest),
         // An ended task's files are root's.
         fdinfo_reads => ("fdinfo-reads", "fdinfo-reads", root),
+        // Gives a new process the number of one that ended.
+        fdinfo_table => ("fdinfo-table", "fdinfo-table", root),
         fsize_signal => ("fsize-signal", "fsize-signal"),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         // Only master has fsmount's FSMOUNT_NAMESPACE (0209e31659d6).

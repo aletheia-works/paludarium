@@ -3541,7 +3541,9 @@ impl Kernel {
         aio::progress(&ctx);
         ctx.files.call_begins();
         let outcome = {
-            let _held = made_events::Holding::of_call(number);
+            let _held = (ctx.files.table_shared())
+                .then(|| made_events::Holding::of_call(number))
+                .flatten();
             handler(&mut ctx, args)
         };
         ctx.files.call_ends();

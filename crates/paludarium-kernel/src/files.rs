@@ -2259,13 +2259,18 @@ impl Files {
         }
         Ok(d)
     }
+    /// Whether another thread or process may close a descriptor here while a
+    /// call uses it: it has the same table.
+    pub(crate) fn table_shared(&self) -> bool {
+        Arc::strong_count(&self.fds) > 1
+    }
     /// Keeps `d` for the running system call, where another thread may close
     /// `fd` meanwhile, as `fdget` takes a reference then: its watches hear of
     /// the close once the call is done with it. Of another file a path
     /// opened, a FIFO as well, only while anything watches.
     fn hold(&self, fd: u64, d: &Descriptor) {
         if (d.told.is_some() || !d.path.is_empty() && self.caches.notify.watching())
-            && Arc::strong_count(&self.fds) > 1
+            && self.table_shared()
         {
             crate::made_events::hold(fd as u32, d);
         }

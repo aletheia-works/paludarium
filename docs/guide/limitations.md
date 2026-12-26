@@ -2950,7 +2950,7 @@ still follow 7.0 and are moving to master
   to the file that took the number;
   a watch by the link of a descriptor that holds a file of another PID
   namespace's `/proc` finds the file by its name, and not one whose name is
-  gone or covered, but for a file of `/proc/<pid>/net`;
+  gone, covered or hidden by `hidepid=`, but for a file of `/proc/<pid>/net`;
   and of the files the kernel makes in `/proc` and `/dev`, a `truncate` by a
   path and a change of the mode, the owner or the times tell no watch, where
   Linux tells the file's and its directory's (`IN_MODIFY`, `IN_ATTRIB`, or

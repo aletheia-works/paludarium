@@ -2469,5 +2469,7 @@ mod linux {
         wait_interrupt => ("wait-interrupt", "process"),
         wait_restart => ("wait-restart", "process"),
         wait_specific => ("wait-specific", "process"),
+        // Mounts proc file systems and gives up root (CAP_SYS_ADMIN, CAP_SETUID).
+        watch_permission => ("watch-permission", "watch-permission", root),
     );
 }

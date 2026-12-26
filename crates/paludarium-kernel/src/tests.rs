@@ -24722,6 +24722,97 @@ fn a_process_watches_its_own_descriptors_after_setuid() {
         }
     }
 }
+/// A watch and a mark of a setting ask its own rule, which capabilities over
+/// files do not change: no one reads `drop_caches`.
+#[test]
+fn a_watch_of_a_setting_asks_its_own_rule() {
+    let mut f = fixture();
+    let group = f.ret(300, &[0x202, 0]);
+    let ifd = f.ret(294, &[0]);
+    for (path, expected) in [
+        ("/proc/sys/vm", 0),
+        ("/proc/sys/vm/drop_caches", errno(Errno::EACCES)),
+        ("/proc/sys/kernel/random/poolsize", 0),
+    ] {
+        let at = put(&mut f, 0x200, path.as_bytes());
+        let watched = f.ret(254, &[ifd, at, 0xfff]);
+        let watched = if watched < 10 { 0 } else { watched };
+        assert_eq!(watched, expected, "{path}");
+        let marked = f.ret(301, &[group, 1, 1, -100i64 as u64, at]);
+        assert_eq!(marked, expected, "{path}");
+    }
+    let at = put(&mut f, 0x200, b"/proc/sys/vm/drop_caches");
+    let fd = f.ret(2, &[at, 1]);
+    let marked = f.ret(301, &[group, 1, 1, fd, 0]);
+    assert_eq!(marked, errno(Errno::EACCES));
+}
+/// A watch and a mark ask of a process's directory, its `task` and its
+/// `fdinfo` what a read of them asks, by a name, a symbolic link to it, a
+/// descriptor's link and the descriptor alone.
+#[test]
+fn a_watch_asks_what_a_read_of_a_process_asks() {
+    let mut f = fixture();
+    let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    let root = put(&mut f, 0xe0, b"/");
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    assert_eq!(f.ret(165, &[proc, dir, proc, 0, 0]), 0);
+    // A child that stays root.
+    let child = f.ret(57, &[0; 6]) as u32;
+    let _child = f.kernel.take_child().unwrap();
+    let names = ["", "/task", "/fdinfo", "/fdinfo/0", "/stat"];
+    let held = names.map(|name| {
+        let path = put(&mut f, 0x200, format!("/tmp/p/{child}{name}").as_bytes());
+        let link = name.replace('/', "-");
+        let link = put(&mut f, 0x300, format!("/tmp/link{link}").as_bytes());
+        assert_eq!(f.ret(88, &[path, link]), 0);
+        f.ret(2, &[path, 0])
+    });
+    let (eperm, eacces, enoent) = (
+        errno(Errno::EPERM),
+        errno(Errno::EACCES),
+        errno(Errno::ENOENT),
+    );
+    for (hidden, by_name, by_file) in [
+        (0, [0, 0, eacces, eacces, 0], [0, 0, eacces, eacces, 0]),
+        (1, [eperm; 5], [eperm, eperm, eacces, eacces, 0]),
+        (2, [enoent; 5], [enoent, enoent, eacces, eacces, 0]),
+    ] {
+        let data = put(&mut f, 0x40, format!("hidepid={hidden}").as_bytes());
+        assert_eq!(f.ret(165, &[proc, dir, proc, 32, data]), 0);
+        // setresgid(65534, 65534, 0), setresuid(65534, 65534, 0).
+        assert_eq!(f.ret(119, &[65534, 65534, 0]), 0);
+        assert_eq!(f.ret(117, &[65534, 65534, 0]), 0);
+        for (i, (name, fd)) in names.into_iter().zip(held).enumerate() {
+            let link = name.replace('/', "-");
+            for (path, expected) in [
+                (format!("/tmp/p/{child}{name}"), by_name[i]),
+                (format!("/tmp/link{link}"), by_name[i]),
+                (format!("/proc/self/fd/{fd}"), by_file[i]),
+                (String::new(), by_file[i]),
+            ] {
+                let at = put(&mut f, 0x200, path.as_bytes());
+                // FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_REPORT_FID.
+                let group = f.ret(300, &[0x202, 0]);
+                let marked = if path.is_empty() {
+                    f.ret(301, &[group, 1, 1, fd, 0])
+                } else {
+                    let ifd = f.ret(294, &[0]);
+                    let watched = f.ret(254, &[ifd, at, 0xfff]);
+                    let watched = if watched == 1 { 0 } else { watched };
+                    assert_eq!(watched, expected, "{path} of {name}, hidepid={hidden}");
+                    assert_eq!(f.ret(3, &[ifd]), 0);
+                    f.ret(301, &[group, 1, 1, -100i64 as u64, at])
+                };
+                assert_eq!(marked, expected, "{path} of {name}, hidepid={hidden}");
+                assert_eq!(f.ret(3, &[group]), 0);
+            }
+        }
+        assert_eq!(f.ret(117, &[u64::MAX, 0, u64::MAX]), 0);
+        assert_eq!(f.ret(119, &[u64::MAX, 0, u64::MAX]), 0);
+    }
+}
 /// A proc file system mounted read-only (`MS_RDONLY`, the option `ro`, or
 /// `fsmount`'s attribute) refuses every call that writes one of its files
 /// (`EROFS`), elsewhere and on `/proc` itself, until it is made writable

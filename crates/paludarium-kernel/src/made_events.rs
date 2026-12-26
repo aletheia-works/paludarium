@@ -4,9 +4,10 @@
 //! open keeps what tells it, and works it out only while anything watches.
 //!
 //! One rule says when the close is told: as the last of those that keep the
-//! open file lets go of it. They are its descriptors, a pending
-//! `IOCB_CMD_POLL` or request of an io_uring, a message in flight, and the
-//! system calls that [`Holding::of_call`] lists, while they use it.
+//! open file lets go of it. They are its descriptors, a slot of an io_uring's
+//! registered files, a pending `IOCB_CMD_POLL` or request of an io_uring, a
+//! message in flight, and the system calls that [`Holding::of_call`] lists,
+//! while they use it.
 use crate::devices::Entry;
 use crate::files::Descriptor;
 use crate::inotify::{CLOSE_NOWRITE, CLOSE_WRITE};

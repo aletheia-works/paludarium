@@ -7959,7 +7959,10 @@ kernel.
     master reads in packet mode: the slave's flushes, the stops and starts
     of its output, and changes to whether `^S` and `^Q` control it (or to
     `EXTPROC`) come as a status byte alone, which `poll` shows as
-    `POLLPRI`, and data after a 0 byte; `TIOCGPKT` reads the mode. `TIOCGWINSZ` and `TIOCSWINSZ` (a change sends
+    `POLLPRI`, and data after a 0 byte. A stop or a start ends only a wait
+    for `POLLIN`: a sleeping `poll` for `POLLPRI` or `POLLRDNORM` alone, or
+    `select` of the exceptions, finds it once its time is out, as one for
+    `POLLWRNORM` alone finds room to write; `TIOCGPKT` reads the mode. `TIOCGWINSZ` and `TIOCSWINSZ` (a change sends
     `SIGWINCH` to the foreground group), `FIONREAD`, `TIOCOUTQ`, `TCFLSH`,
     `TCXONC`, `TCSBRK`, `TIOCEXCL`, `TIOCGEXCL`, `TIOCGETD` and `TIOCSETD`
     (N_TTY only), `TIOCGDEV` and `TIOCSIG` work as on Linux, and so does

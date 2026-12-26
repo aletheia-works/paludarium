@@ -2481,6 +2481,92 @@ fn an_epoll_finds_a_slave_readable_at_a_smaller_vmin() {
     assert_eq!(e.call(232, [ep, BUF, 4, 0, 0, 0]), 1);
 }
 
+/// What ends a sleeping `poll`, `select` or `epoll_wait` of a terminal for
+/// `POLLPRI`, `POLLRDNORM` or `POLLWRNORM` alone, as Linux 7.4 answered
+/// `poll-keys.c`: not a stop or a start of the output, which wakes the master
+/// for `POLLIN`, nor room to write, for `POLLOUT`. A wait for one of those is
+/// ended by any change that makes it ready.
+#[test]
+fn a_poll_of_a_terminal_sleeps_through_wakes_for_others() {
+    const RDNORM: u64 = 0x40;
+    const WRNORM: u64 = 0x100;
+    for (call, of_slave, heard) in [
+        ("stop", false, [false, false, false]),
+        ("start", false, [false, false, false]),
+        ("flush", false, [true, true, true]),
+        ("flow", false, [true, true, true]),
+        ("bytes", false, [false, true, false]),
+        ("read", false, [false, false, false]),
+        ("close", false, [true, true, true]),
+        ("hang-up", false, [true, true, true]),
+        ("start", true, [false, false, false]),
+        ("typed", true, [false, true, false]),
+        ("flow", true, [true, true, true]),
+    ] {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        e.ioctl_int(m, TIOCPKT, 1);
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (IXON, 0, 0);
+        assert_eq!(e.set_termios(s, &t), 0);
+        match call {
+            "start" => {
+                e.ioctl(s, TCXONC, 0);
+                e.read(m, 64);
+            }
+            "read" => _ = e.write(m, b"a"),
+            _ => {}
+        }
+        let fd = if of_slave { s } else { m } as u64;
+        let file = Arc::clone(&e.k.files.descriptor(fd).unwrap().file);
+        let key = |events: u64| crate::syscalls::wake_key(&file, events as u32);
+        for events in [
+            POLLIN,
+            POLLOUT,
+            POLLIN | POLLPRI,
+            POLLIN | RDNORM | POLLOUT | WRNORM,
+        ] {
+            assert_eq!(key(events), None, "{call} {events:x}");
+        }
+        let alone = [POLLPRI, RDNORM, WRNORM];
+        let before = alone.map(|events| key(events).unwrap());
+        // An epoll of the master for the first two, neither ready yet.
+        let epolls = [POLLPRI, RDNORM].map(|events| {
+            let ep = e.call(291, [0; 6]) as u64;
+            let mut event = (events as u32).to_le_bytes().to_vec();
+            event.extend_from_slice(&[0; 8]);
+            e.put(ARG, &event);
+            assert_eq!(e.call(233, [ep, 1, m as u64, ARG, 0, 0]), 0);
+            assert_eq!(e.call(232, [ep, BUF, 4, 0, 0, 0]), 0, "{call} {events:x}");
+            ep
+        });
+        match call {
+            "stop" => _ = e.ioctl(s, TCXONC, 0),
+            "start" => _ = e.ioctl(s, TCXONC, 1),
+            "flush" => _ = e.ioctl(s, TCFLSH, 0),
+            "flow" => {
+                t.iflag = 0;
+                assert_eq!(e.set_termios(s, &t), 0);
+            }
+            "bytes" => _ = e.write(s, b"a"),
+            "typed" => _ = e.write(m, b"a"),
+            "read" => _ = e.read(s, 64),
+            "hang-up" => _ = e.ioctl(m, TIOCVHANGUP, 0),
+            _ => e.close(s),
+        }
+        let woke: Vec<bool> = (alone.into_iter().zip(before))
+            .map(|(events, before)| {
+                crate::syscalls::woke(events as u32, before, key(events).unwrap())
+            })
+            .collect();
+        assert_eq!(woke, heard, "{call} {of_slave}");
+        if !of_slave {
+            let found = epolls.map(|ep| e.call(232, [ep, BUF, 4, 0, 0, 0]) == 1);
+            assert_eq!(found, heard[..2], "{call}");
+        }
+    }
+}
+
 /// What each call on a terminal tells an epoll of either side: what
 /// edge-triggered waits for `EPOLLIN`, `EPOLLOUT` and `EPOLLPRI` find, two
 /// digits each, of the master and of the master in packet mode, and then of

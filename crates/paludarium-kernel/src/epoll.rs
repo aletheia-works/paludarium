@@ -41,7 +41,8 @@ struct Interest {
     /// so it is looked at only once it told of one.
     told: bool,
     /// Its file's wake-ups say what they are for
-    /// ([`FileHandle::keyed_wakeups`]).
+    /// ([`FileHandle::keyed_wakeups`]), or which of them this one hears
+    /// ([`FileHandle::wakes_heard`]).
     keyed: bool,
     /// A wake-up it waits for came before it was last polled, and no wait has
     /// reported or dropped it since ([`Self::polling`]).
@@ -542,7 +543,8 @@ impl EpollInstance {
                     seen: (input, output),
                     wakes,
                     told,
-                    keyed: file.keyed_wakeups(),
+                    keyed: file.keyed_wakeups()
+                        || crate::syscalls::passed_by(events) && file.wakes_heard(events).is_some(),
                     // One ready now is reported once, edge-triggered or
                     // not, whether or not its file counts what changes, as
                     // a UDP socket does not count room.

@@ -567,6 +567,14 @@ pub trait FileHandle: Send + Sync {
     fn keyed_wakeups(&self) -> bool {
         false
     }
+    /// How many wake-ups a wait for `events` heard of a file without
+    /// [`Self::keyed_wakeups`], if the file can tell. It is asked only for a
+    /// wait that some of the file's wake-ups pass by, though it is ready
+    /// after them: one for `POLLPRI` or `POLLRDNORM` without `POLLIN`, or for
+    /// `POLLWRNORM` without `POLLOUT`.
+    fn wakes_heard(&self, _events: u32) -> Option<u64> {
+        None
+    }
     /// Has the file tell `waiter` of its first wake-ups since the waiter
     /// last looked ([`FirstWakes`]), so that an epoll puts a file that woke
     /// on its ready list at its first wake-up, as Linux's `rdllist` does;

@@ -2507,11 +2507,24 @@ type Watched = (u32, i32, Option<(u64, u64)>);
 pub(crate) const INPUT_KEYS: u32 = 0x1 | 0x2 | 0x40 | 0x80;
 pub(crate) const OUTPUT_KEYS: u32 = 0x4 | 0x100 | 0x200;
 
-/// The input and output generations of `file` if its wake-ups are keyed
-/// ([`FileHandle::keyed_wakeups`]).
-pub(crate) fn wake_key(file: &std::sync::Arc<dyn FileHandle>) -> Option<(u64, u64)> {
+/// Whether some wake-ups of a file may pass by a wait for `events` though it
+/// is ready after them: for `POLLPRI` or `POLLRDNORM` without `POLLIN`, or
+/// `POLLWRNORM` without `POLLOUT`, as a file shows either together and may
+/// wake for the latter alone.
+pub(crate) fn passed_by(events: u32) -> bool {
+    events & (0x2 | 0x40) != 0 && events & 0x1 == 0 || events & 0x100 != 0 && events & 0x4 == 0
+}
+
+/// The input and output generations of `file` for a wait for `events` if its
+/// wake-ups are keyed ([`FileHandle::keyed_wakeups`]), or if the file tells
+/// which of them such a wait hears ([`FileHandle::wakes_heard`]).
+pub(crate) fn wake_key(file: &std::sync::Arc<dyn FileHandle>, events: u32) -> Option<(u64, u64)> {
     if !file.keyed_wakeups() {
-        return None;
+        return if passed_by(events) {
+            file.wakes_heard(events).map(|heard| (heard, heard))
+        } else {
+            None
+        };
     }
     file.readiness()
         .ok()
@@ -2564,14 +2577,14 @@ fn poll_keys(c: &Context<'_>, fds: u64, nfds: u64, keys: &mut Vec<Watched>) -> R
         }
         let events = u16::from_le_bytes([entry[4], entry[5]]);
         make_room(keys, 1)?;
-        keys.push((u32::from(events), fd, file_key(c, fd)));
+        keys.push((u32::from(events), fd, file_key(c, fd, u32::from(events))));
     }
     Ok(keys.iter().any(|w| w.2.is_some()))
 }
 
-/// The generations of the file of `fd`, if it is open and has keyed
-/// wake-ups.
-fn file_key(c: &Context<'_>, fd: i32) -> Option<(u64, u64)> {
+/// The generations of the file of `fd` for a wait for `events`, if it is
+/// open and has keyed wake-ups.
+fn file_key(c: &Context<'_>, fd: i32, events: u32) -> Option<(u64, u64)> {
     if (0..3).contains(&fd) && c.files.uses_original_stdio(fd as u64) {
         return None;
     }
@@ -2579,7 +2592,7 @@ fn file_key(c: &Context<'_>, fd: i32) -> Option<(u64, u64)> {
     if d.file.flags() & O_PATH != 0 {
         return None;
     }
-    wake_key(&d.file)
+    wake_key(&d.file, events)
 }
 
 /// The length of a `struct timespec` timeout at `at` (`None` without one),
@@ -2790,7 +2803,11 @@ fn select(
                 .filter(|&(kind, _)| wanted[kind][word] & bit != 0)
                 .fold(0, |events, (_, event)| events | event);
             if events != 0 {
-                keys.push((u32::from(events), fd as i32, file_key(c, fd as i32)));
+                keys.push((
+                    u32::from(events),
+                    fd as i32,
+                    file_key(c, fd as i32, u32::from(events)),
+                ));
             }
         }
         Ok(keys.iter().any(|w| w.2.is_some()))

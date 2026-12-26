@@ -6665,7 +6665,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `TIOCPKT` でマスターはパケットモードで読みます。スレーブのフラッシュ、出力の
     停止と再開、`^S` と `^Q` で出力を止めるかどうか（と `EXTPROC`）の変化は、
     状態のバイト 1 つだけで届き、`poll` には `POLLPRI` として見えます。データは
-    0 のバイトの後に続きます。`TIOCGPKT` はモードを返します。
+    0 のバイトの後に続きます。停止と再開が終わらせるのは `POLLIN` の待ちだけです。
+    `POLLPRI` か `POLLRDNORM` だけを待って眠る `poll` と、例外を待つ `select` は、時間が
+    切れたときに見つけます。`POLLWRNORM` だけの待ちが見つける書き込みの空きも同じです。`TIOCGPKT` はモードを返します。
     `TIOCGWINSZ` と `TIOCSWINSZ`（変わるとフォアグラウンドのグループに `SIGWINCH`
     を送ります）、`FIONREAD`、`TIOCOUTQ`、`TCFLSH`、`TCXONC`、`TCSBRK`、`TIOCEXCL`、
     `TIOCGEXCL`、`TIOCGETD` と `TIOCSETD`（N_TTY だけ）、`TIOCGDEV`、`TIOCSIG` は

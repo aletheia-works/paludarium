@@ -437,6 +437,21 @@ fn a_mount_made_private_while_it_leaves_is_there_once() {
     assert!(copy.on_unmounted(&placed));
 }
 
+/// A mount that stays, alone, for who is on it has the flags of a remount that
+/// came while it was leaving.
+#[test]
+fn a_mount_remounted_while_it_leaves_keeps_its_new_flags() {
+    let (_, fs) = peers();
+    fs.mount(b"/tmp/m/from", tmpfs(0)).unwrap();
+    let id = fs.target(b"/tmp/m/from").unwrap().id;
+    let departure = fs.leaving(id, false);
+    let staying = departure.tables[0].staying(&[b"/tmp/m/from".to_vec()], &[None]);
+    let placed = staying.placed[0].clone();
+    fs.reconfigure_mount(id, mount_flags::READONLY).unwrap();
+    let _pins = fs.umount_keeping(departure, vec![staying]).unwrap();
+    assert!(fs.read_only(&placed, true).mount);
+}
+
 /// On a host that takes upper and lower case for the same, a rename that
 /// only changes the case of a name moves the mounts on it, here too: both
 /// names are one file, which Linux looks at before a mount (`vfs_rename`).

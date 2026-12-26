@@ -4311,6 +4311,9 @@ impl NamespacedFs {
             }
             table.update(|entries| {
                 for mut e in held {
+                    // As they are now: a remount may have changed them since it
+                    // was found to go.
+                    e.flags = e.token.flags.load(Ordering::SeqCst);
                     (e.group, e.master) = (0, 0);
                     e.point = alone(e.id());
                     e.token.unmounted.store(true, Ordering::SeqCst);

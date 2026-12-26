@@ -113,8 +113,26 @@ pub struct Readiness {
     pub departures: u64,
 }
 
+/// Where the connection stands, whole: each change is made under one hold of
+/// the state's lock, and what a call finds follows from this alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Life {
+    Connecting,
+    Open,
+    /// Its sender found it broken by this error. The receiver still hands
+    /// over what came, and the guest hears of nothing yet: no write finds
+    /// room, and a read finds the bytes there are or waits.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "the relay's driver has no sender of its own")
+    )]
+    Breaking(Errno),
+    /// It could not be made, or broke, and the guest hears of it.
+    Failed(Errno),
+}
+
 struct State {
-    phase: Phase,
+    life: Life,
     local: Option<SocketAddr>,
     received: VecDeque<u8>,
     received_end: bool,
@@ -159,13 +177,6 @@ struct State {
     /// Its driver could not give it what came for want of memory: of so
     /// many bytes, or with 0 of a limit no longer passed.
     starved: Option<usize>,
-    /// The error by which its sender found the connection broken, until its
-    /// receiver tells it ([`Stream::receiver_ends`]).
-    #[cfg(not(target_arch = "wasm32"))]
-    breaking: Option<Errno>,
-    /// Its receiver has ended.
-    #[cfg(not(target_arch = "wasm32"))]
-    receiver_over: bool,
     /// Bytes go on coming, for which the storage of those received is kept
     /// when they are read, and goes on counting: to give it back and take it
     /// again for each piece takes longer than to read the piece. Its driver
@@ -328,13 +339,40 @@ impl State {
         }
         true
     }
-    /// Whether its sender found the connection broken, which the guest has
-    /// not heard yet.
-    fn breaks(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        return self.breaking.is_some();
-        #[cfg(target_arch = "wasm32")]
-        false
+    /// What the guest hears of [`Self::life`].
+    fn phase(&self) -> Phase {
+        match self.life {
+            Life::Connecting => Phase::Connecting,
+            Life::Open | Life::Breaking(_) => Phase::Open,
+            Life::Failed(error) => Phase::Failed(error),
+        }
+    }
+    /// The guest is to hear of `error`; whether it had not heard of one.
+    fn fails(&mut self, error: Errno) -> bool {
+        if matches!(self.life, Life::Failed(_)) {
+            return false;
+        }
+        self.life = Life::Failed(if error == Errno::EAGAIN {
+            Errno(105)
+        } else {
+            error
+        });
+        self.kept = 0;
+        self.flowing = false;
+        self.sending.clear();
+        self.recount();
+        self.arrivals += 1;
+        self.departures += 1;
+        true
+    }
+    /// The guest is to hear of the end of what comes.
+    fn ends(&mut self) {
+        self.kept = 0;
+        self.flowing = false;
+        self.recount();
+        self.received_end = true;
+        self.arrivals += 1;
+        self.departures += 1;
     }
     /// Has the storage of the bytes received, where that counts, take `n`
     /// more: twice what it had where that fits, so that not each piece moves
@@ -497,7 +535,7 @@ impl Stream {
             this: Weak::clone(this),
             peer,
             state: Mutex::new(State {
-                phase: Phase::Connecting,
+                life: Life::Connecting,
                 local: None,
                 received: VecDeque::new(),
                 received_end: false,
@@ -522,10 +560,6 @@ impl Stream {
                 whole: false,
                 with_driver: 0,
                 starved: None,
-                #[cfg(not(target_arch = "wasm32"))]
-                breaking: None,
-                #[cfg(not(target_arch = "wasm32"))]
-                receiver_over: false,
                 flowing: false,
             }),
             waker: Mutex::new(None),
@@ -634,7 +668,7 @@ impl Stream {
     }
     #[must_use]
     pub fn phase(&self) -> Phase {
-        self.lock().phase
+        self.lock().phase()
     }
     /// The host's address of the connection, once it is open.
     #[must_use]
@@ -676,8 +710,8 @@ impl Stream {
             }
             return Ok((n, stamp));
         }
-        match s.phase {
-            Phase::Failed(e) => Err(e),
+        match s.life {
+            Life::Failed(e) => Err(e),
             _ if s.received_end => Ok((0, None)),
             _ => Err(Errno::EAGAIN),
         }
@@ -710,13 +744,13 @@ impl Stream {
     }
     /// The room a write finds, or the error of one of any length.
     fn sendable(s: &State) -> Result<usize, Errno> {
-        match s.phase {
-            Phase::Failed(e) => Err(e),
+        match s.life {
+            Life::Failed(e) => Err(e),
             _ if s.send_shut || s.closed => Err(Errno::EPIPE),
-            Phase::Connecting => Err(Errno::EAGAIN),
+            Life::Connecting => Err(Errno::EAGAIN),
             // Nothing sends them: a write waits for the error.
-            Phase::Open if s.breaks() => Ok(0),
-            Phase::Open => Ok(s.send_limit.saturating_sub(s.sending.len())),
+            Life::Breaking(_) => Ok(0),
+            Life::Open => Ok(s.send_limit.saturating_sub(s.sending.len())),
         }
     }
     /// What a write looks at before its bytes ([`Self::write`]): `EAGAIN`
@@ -754,8 +788,7 @@ impl Stream {
     #[must_use]
     pub fn look(&self) -> (Readiness, Phase) {
         let s = self.lock();
-        let failed = matches!(s.phase, Phase::Failed(_));
-        let open = s.phase == Phase::Open;
+        let failed = matches!(s.life, Life::Failed(_));
         // A write takes any room, but the stream reads as writable only
         // once the room is at least half of what waits to be sent, as
         // Linux's `tcp_poll` asks (`sk_stream_is_writeable`): an
@@ -764,15 +797,19 @@ impl Stream {
         let room = s.send_limit.saturating_sub(waits);
         let ready = Readiness {
             readable: !s.received.is_empty() || s.received_end || failed,
-            writable: failed
-                || (open && !s.breaks() && (s.send_shut || (room > 0 && room >= waits / 2))),
+            writable: match s.life {
+                Life::Connecting => false,
+                Life::Open => s.send_shut || (room > 0 && room >= waits / 2),
+                Life::Breaking(_) => s.send_shut,
+                Life::Failed(_) => true,
+            },
             read_closed: s.received_end || failed,
             write_closed: s.send_shut || s.closed,
             failed,
             arrivals: s.arrivals,
             departures: s.departures,
         };
-        (ready, s.phase)
+        (ready, s.phase())
     }
     /// The bytes waiting to be read and waiting to be sent.
     #[must_use]
@@ -798,10 +835,10 @@ impl Stream {
     pub fn connected(&self, local: Option<SocketAddr>) {
         {
             let mut s = self.lock();
-            if s.phase != Phase::Connecting {
+            if s.life != Life::Connecting {
                 return;
             }
-            s.phase = Phase::Open;
+            s.life = Life::Open;
             s.local = local;
             s.departures += 1;
         }
@@ -812,24 +849,9 @@ impl Stream {
     /// has no memory for: a call takes `EAGAIN` as one that is still to come,
     /// and would wait for good.
     pub fn fail(&self, error: Errno) {
-        let error = if error == Errno::EAGAIN {
-            Errno(105)
-        } else {
-            error
-        };
-        {
-            let mut s = self.lock();
-            if matches!(s.phase, Phase::Failed(_)) {
-                return;
-            }
-            s.phase = Phase::Failed(error);
-            s.flowing = false;
-            s.sending.clear();
-            s.recount();
-            s.arrivals += 1;
-            s.departures += 1;
+        if self.lock().fails(error) {
+            self.wake(Event::Failed);
         }
-        self.wake(Event::Failed);
     }
     /// How many more received bytes the stream takes now.
     #[must_use]
@@ -994,15 +1016,7 @@ impl Stream {
     /// Linux's `tcp_fin` wakes them with no key (`sk_state_change`): an
     /// edge-triggered wait for output alone hears it too.
     pub fn end(&self) {
-        {
-            let mut s = self.lock();
-            s.kept = 0;
-            s.flowing = false;
-            s.recount();
-            s.received_end = true;
-            s.arrivals += 1;
-            s.departures += 1;
-        }
+        self.lock().ends();
         self.wake(Event::Ended);
     }
     /// The driver sent some of the queued bytes on, which stay queued until
@@ -1096,7 +1110,7 @@ impl Stream {
     pub(crate) fn wait_to_send(&self, shut: bool) -> Sending {
         let mut s = self.lock();
         loop {
-            if matches!(s.phase, Phase::Failed(_)) {
+            if matches!(s.life, Life::Failed(_)) {
                 return Sending::Closed;
             }
             if !s.sending.is_empty() {
@@ -1116,22 +1130,27 @@ impl Stream {
     }
     /// The sender found the connection broken by `error`. The receiver tells
     /// the guest, behind what it still hands over: all that may count now
-    /// ([`Self::receiver_ends`]). This waits `patience` for that; `false`
-    /// when the receiver goes on after it, and is to be woken.
+    /// ([`Self::receiver_ends`]). This waits `patience` for that at most, and
+    /// the socket is to be shut both ways then: it wakes a receiver that goes
+    /// on, and has the host take nothing more for one that ended. With the
+    /// peer's end told or the stream closed, no receiver is waited for.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn breaks(&self, error: Errno, patience: std::time::Duration) -> bool {
+    pub(crate) fn breaks(&self, error: Errno, patience: std::time::Duration) {
         let mut s = self.lock();
-        if s.receiver_over {
+        if s.life != Life::Open || s.received_end || s.closed {
+            let heard = s.fails(error);
             drop(s);
-            self.fail(error);
-            return true;
+            if heard {
+                self.wake(Event::Failed);
+            }
+            return;
         }
-        s.breaking = Some(error);
+        s.life = Life::Breaking(error);
         self.signal.notify_all();
         let start = std::time::Instant::now();
-        while !s.receiver_over {
+        while matches!(s.life, Life::Breaking(_)) {
             let Some(left) = patience.checked_sub(start.elapsed()) else {
-                return false;
+                return;
             };
             s = self
                 .signal
@@ -1139,36 +1158,42 @@ impl Stream {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        true
     }
-    /// The receiver hands nothing over any more, as the peer ended its side,
-    /// the guest closed the stream or a read failed with `error`. Only now
-    /// does the guest hear of a failure, whoever found it, so that a read
-    /// gives it as soon as anything tells of it; the end is told where there
-    /// was none.
+    /// The receiver hands nothing over any more, as the peer ended its side
+    /// (`true`), the guest closed the stream or the sender found it broken
+    /// (`false`), or a read failed. Only now does the guest hear of a failure,
+    /// whoever found it, so that a read gives it as soon as anything tells of
+    /// it; the end is told where there was none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn receiver_ends(&self, end: Result<bool, Errno>) {
-        let (breaking, closed) = {
-            let mut s = self.lock();
-            s.receiver_over = true;
-            s.kept = 0;
-            s.flowing = false;
-            s.recount();
-            (s.breaking.take(), s.closed)
+        let mut s = self.lock();
+        let event = match (s.life, end) {
+            (Life::Failed(_), _) => None,
+            (Life::Breaking(_), Err(error)) => s.fails(error).then_some(Event::Failed),
+            (Life::Breaking(error), Ok(_)) => s.fails(error).then_some(Event::Failed),
+            (_, Err(error)) if !s.closed => s.fails(error).then_some(Event::Failed),
+            (_, Ok(true)) => {
+                s.ends();
+                Some(Event::Ended)
+            }
+            _ => {
+                s.kept = 0;
+                s.flowing = false;
+                s.recount();
+                None
+            }
         };
-        match end.err().or(breaking) {
-            Some(error) if !closed => self.fail(error),
-            None if end == Ok(true) => self.end(),
-            _ => {}
+        drop(s);
+        if let Some(event) = event {
+            self.wake(event);
         }
-        self.signal.notify_all();
     }
     /// Whether its receiver has nothing more to do: the guest has closed the
     /// stream, or the sender found it broken.
     #[cfg(windows)]
     pub(crate) fn over(&self) -> bool {
         let s = self.lock();
-        s.closed || s.breaking.is_some()
+        s.closed || s.life != Life::Open
     }
     /// For a native driver's receiver: how many bytes it may read now
     /// ([`State::may_read`]); `None` once the guest has closed the stream.
@@ -1178,8 +1203,9 @@ impl Stream {
         (!s.closed).then(|| s.may_read())
     }
     /// Waits until its receiver may read; `false` once the guest has closed
-    /// the stream, or the sender found it broken. It is for one that knows bytes to be there: an end behind
-    /// none is heard without waiting for the guest or for memory.
+    /// the stream, or the sender found it broken. It is for one that knows
+    /// bytes to be there: an end behind none is heard without waiting for
+    /// the guest or for memory.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn wait_to_read(&self) -> bool {
         let mut s = self.lock();
@@ -1192,7 +1218,7 @@ impl Stream {
                 return true;
             }
             // What stays at the host goes with the connection.
-            if s.breaking.is_some() {
+            if s.life != Life::Open {
                 return false;
             }
             // It looks once more after it has told: what was given back
@@ -2156,5 +2182,198 @@ mod tests {
         stream.set_limits(BUFFER, 0);
         assert_eq!(stream.receive_arrived(b"c", 0, 8_000), 0);
         assert_eq!(events.lock().unwrap().len(), 1);
+    }
+
+    /// Brings a stream to where `life` says, as its drivers do, with bytes
+    /// to read or none, the peer's end told or not.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn at(life: Life, bytes: usize, ended: bool) -> Arc<Stream> {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        if life != Life::Connecting {
+            stream.connected(None);
+        }
+        stream.receive_all(&vec![7; bytes], 0, None);
+        match life {
+            // Where the end was told, a failure is told at once: a receiver
+            // still at work is needed for this one.
+            Life::Breaking(error) => {
+                assert!(!ended);
+                stream.breaks(error, std::time::Duration::ZERO);
+            }
+            _ if ended => stream.receiver_ends(Ok(true)),
+            _ => {}
+        }
+        if let Life::Failed(error) = life {
+            stream.fail(error);
+        }
+        assert_eq!(stream.lock().life, life);
+        stream
+    }
+
+    /// What each call finds in each place a connection can stand: with bytes
+    /// to read or none, the peer's end told or not, and the guest's sending
+    /// shut or not. All answers fit together: nothing says that a call would
+    /// not wait while it would.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_call_answers_by_where_the_connection_stands() {
+        const RESET: Errno = Errno(104);
+        const WAIT: Errno = Errno::EAGAIN;
+        let lives = [
+            Life::Connecting,
+            Life::Open,
+            Life::Breaking(RESET),
+            Life::Failed(RESET),
+        ];
+        for life in lives {
+            for bytes in [0, 3] {
+                for ended in [false, true] {
+                    for shut in [false, true] {
+                        let connecting = life == Life::Connecting;
+                        if connecting && (bytes > 0 || ended)
+                            || ended && matches!(life, Life::Breaking(_))
+                        {
+                            continue;
+                        }
+                        let case = format!("{life:?} {bytes} {ended} {shut}");
+                        let stream = at(life, bytes, ended);
+                        if shut {
+                            stream.shutdown_write();
+                        }
+                        let failed = matches!(life, Life::Failed(_));
+                        let read = match life {
+                            _ if bytes > 0 => Ok(bytes),
+                            Life::Failed(e) => Err(e),
+                            _ if ended => Ok(0),
+                            _ => Err(WAIT),
+                        };
+                        let write = match life {
+                            Life::Failed(e) => Err(e),
+                            _ if shut => Err(Errno::EPIPE),
+                            Life::Open => Ok(1),
+                            Life::Connecting | Life::Breaking(_) => Err(WAIT),
+                        };
+                        let (ready, phase) = stream.look();
+                        assert_eq!(phase, stream.phase(), "{case}");
+                        assert_eq!(matches!(phase, Phase::Failed(_)), failed, "{case}");
+                        assert_eq!(phase == Phase::Connecting, connecting, "{case}");
+                        assert_eq!(ready.failed, failed, "{case}");
+                        assert_eq!(ready.read_closed, failed || ended, "{case}");
+                        assert_eq!(ready.write_closed, shut, "{case}");
+                        assert_eq!(ready.readable, read != Err(WAIT), "{case}");
+                        // A connection still being made says of neither side
+                        // that a call would not wait.
+                        let writable = write != Err(WAIT) && !connecting;
+                        assert_eq!(ready.writable, writable, "{case}");
+                        assert_eq!(stream.check_write(), write.map(drop), "{case}");
+                        assert_eq!(stream.write(b"x"), write, "{case}");
+                        assert_eq!(stream.queued().1, usize::from(write == Ok(1)), "{case}");
+                        assert_eq!(stream.read(&mut [0; 9], true), read, "{case}");
+                        assert_eq!(stream.read(&mut [0; 9], false), read, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where each event takes a connection from each place it can stand, and
+    /// what it tells: a failure is told once, whoever finds it and whichever
+    /// of the two threads ends first.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_event_moves_the_connection_once() {
+        type Move = fn(&Stream);
+        const A: Errno = Errno(104);
+        const B: Errno = Errno(32);
+        let moves: [(&str, Move); 7] = [
+            ("the sender breaks", |s| {
+                s.breaks(B, std::time::Duration::ZERO)
+            }),
+            ("the peer ended", |s| s.receiver_ends(Ok(true))),
+            ("the receiver stopped", |s| s.receiver_ends(Ok(false))),
+            ("a read failed", |s| s.receiver_ends(Err(B))),
+            ("the guest shut", Stream::shutdown_write),
+            ("the guest closed", Stream::close),
+            ("it opens", |s| s.connected(None)),
+        ];
+        for life in [Life::Open, Life::Breaking(A), Life::Failed(A)] {
+            for ended in [false, true] {
+                for closed in [false, true] {
+                    if ended && matches!(life, Life::Breaking(_)) {
+                        continue;
+                    }
+                    for (what, act) in moves {
+                        let case = format!("{life:?} {ended} {closed}: {what}");
+                        let stream = at(life, 0, ended);
+                        if closed {
+                            stream.close();
+                        }
+                        let events = Arc::new(Mutex::new(Vec::new()));
+                        let seen = Arc::clone(&events);
+                        stream.set_waker(Arc::new(move |event| {
+                            seen.lock().unwrap().push(event);
+                        }));
+                        act(&stream);
+                        let (to, told) = match (life, what) {
+                            (Life::Open, "the sender breaks") if ended || closed => {
+                                (Life::Failed(B), Some(Event::Failed))
+                            }
+                            (Life::Open, "the sender breaks") => (Life::Breaking(B), None),
+                            (Life::Open, "a read failed") if !closed => {
+                                (Life::Failed(B), Some(Event::Failed))
+                            }
+                            (Life::Open, "the peer ended") => (life, Some(Event::Ended)),
+                            (Life::Breaking(_), "a read failed") => {
+                                (Life::Failed(B), Some(Event::Failed))
+                            }
+                            (Life::Breaking(_), "the peer ended" | "the receiver stopped") => {
+                                (Life::Failed(A), Some(Event::Failed))
+                            }
+                            // The sender ends with the first failure it finds.
+                            (Life::Breaking(_), "the sender breaks") => {
+                                (Life::Failed(B), Some(Event::Failed))
+                            }
+                            _ => (life, None),
+                        };
+                        assert_eq!(stream.lock().life, to, "{case}");
+                        assert_eq!(*events.lock().unwrap(), Vec::from_iter(told), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// From the break on, no write succeeds, also not between the receiver's
+    /// end and the failure the guest hears of.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn no_write_succeeds_once_the_connection_broke() {
+        for _ in 0..1_000 {
+            let stream = at(Life::Breaking(Errno(104)), 0, false);
+            // Each has found no room once before the receiver ends.
+            let ready = Arc::new(std::sync::Barrier::new(5));
+            let writers = [(); 4].map(|()| {
+                let (stream, ready) = (Arc::clone(&stream), Arc::clone(&ready));
+                std::thread::spawn(move || {
+                    let first = stream.write(b"x");
+                    ready.wait();
+                    if first != Err(Errno::EAGAIN) {
+                        return first;
+                    }
+                    loop {
+                        match stream.write(b"x") {
+                            Err(Errno::EAGAIN) => {}
+                            other => return other,
+                        }
+                    }
+                })
+            });
+            ready.wait();
+            std::thread::sleep(std::time::Duration::from_micros(20));
+            stream.receiver_ends(Ok(false));
+            for writer in writers {
+                assert_eq!(writer.join().unwrap(), Err(Errno(104)));
+            }
+        }
     }
 }

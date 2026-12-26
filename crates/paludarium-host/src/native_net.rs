@@ -369,13 +369,13 @@ fn send(stream: &Stream, mut socket: TcpStream) {
                 stream.driver_holds(0);
                 if let Err(e) = sent {
                     // The receiver may have bytes that came before, which a
-                    // shutdown of both ways drops on some hosts; one that
-                    // waits for more hears of nothing else, or on Windows
-                    // looks for itself.
+                    // shutdown of both ways drops on some hosts. Then nobody
+                    // reads what the host would still take while the guest
+                    // keeps the socket, and a receiver that waits for more
+                    // hears of nothing else, or on Windows looks for itself.
                     let _ = socket.shutdown(Shutdown::Write);
-                    if !stream.breaks(errno_from_net(&e), PATIENCE) {
-                        let _ = socket.shutdown(Shutdown::Both);
-                    }
+                    stream.breaks(errno_from_net(&e), PATIENCE);
+                    let _ = socket.shutdown(Shutdown::Both);
                     return;
                 }
             }
@@ -833,6 +833,8 @@ mod tests {
                         peer.shutdown(Shutdown::Write).unwrap();
                         std::thread::sleep(Duration::from_millis(20));
                     }
+                    // As the driver keeps one while the guest has the socket.
+                    let kept = socket.try_clone().unwrap();
                     // Its writes fail from here on, and nothing else does.
                     socket.shutdown(Shutdown::Write).unwrap();
                     let error = errno_from_net(&(&socket).write(b"x").unwrap_err());
@@ -844,6 +846,18 @@ mod tests {
                         until(|| thread.is_finished());
                         thread.join().unwrap();
                     }
+                    // The host takes nothing more for it.
+                    kept.set_nonblocking(true).unwrap();
+                    let left = loop {
+                        match (&kept).read(&mut [0; 4096]) {
+                            Ok(1..) => {}
+                            left => break left,
+                        }
+                    };
+                    assert!(
+                        !matches!(&left, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                        "{case}"
+                    );
                     assert_eq!(stream.phase(), Phase::Failed(error), "{case}");
                     let ready = stream.readiness();
                     assert!(
@@ -874,7 +888,7 @@ mod tests {
         let stream = Stream::new("127.0.0.1:80".parse().unwrap());
         stream.set_host_memory(Arc::new(Full::default()));
         stream.connected(None);
-        assert!(!stream.breaks(Errno(104), Duration::ZERO));
+        stream.breaks(Errno(104), Duration::ZERO);
         let ready = stream.readiness();
         assert!(!ready.failed && !ready.read_closed && !ready.readable);
         assert_eq!(stream.read(&mut [0; 9], false), Err(Errno::EAGAIN));

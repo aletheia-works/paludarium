@@ -348,6 +348,7 @@ static void whose(const char *what, int fd) {
         say("now", change_times(&f, way, NULL));
         say("get", get(&f, way, "user.t"));
         say("set", set(&f, way, "plain", "abc", 0));
+        if (way == BY_LINK) say("size", told(syscall(SYS_truncate, f.link, 0)));
         printf("\n");
     }
 }
@@ -601,6 +602,31 @@ static int later_root(void) { return held(UNMAPPED); }
 static int own_root(void) { return held(OWNER); }
 static int left_root(void) { return held(NESTED); }
 
+/* A setting of its own network namespace, asked by a caller whom the mode of any other file lets. */
+static int capable(void) {
+    if (close(open("locked", O_CREAT | O_WRONLY, 0600))) return 4;
+    if (unshare(CLONE_NEWNET) || prctl(PR_SET_KEEPCAPS, 1) || nobodys()) return 1;
+    /* CAP_DAC_OVERRIDE alone; the C library has no header of these. */
+    const struct {
+        unsigned version;
+        int pid;
+    } head = {.version = 0x20080522};
+    const struct {
+        unsigned effective, permitted, inheritable;
+    } data[2] = {{.effective = 1 << 1, .permitted = 1 << 1}};
+    if (syscall(SYS_capset, &head, data)) return 2;
+    int fd = open("/proc/sys/net/ipv4/ip_forward", O_RDONLY);
+    if (fd < 0) return 3;
+    whose("setting with a capability", fd);
+    printf("setting with a capability:");
+    say("open", told(open("/proc/sys/net/ipv4/ip_forward", O_WRONLY)));
+    say("root's file", do_times(AT_FDCWD, "locked", NULL, 0));
+    unlink("locked");
+    say("given", do_times(fd, NULL, (const struct timespec[2]){{SECONDS + 1, 5}, {SECONDS + 2, 6}}, 0));
+    printf("\n");
+    return 0;
+}
+
 /* Which of two faults a call tells of. */
 static void both_wrong(void) {
     const struct timespec bad[2] = {{0, SECONDS}, {0, 0}};
@@ -642,7 +668,8 @@ int main(int argc, char **argv) {
     int missed = first == 3 && remember();
     if (!first) {
         both_wrong();
-        missed |= apart(directories) | apart(reused) | apart(first_init) | apart(setting) | apart(removed) | apart(left);
+        missed |= apart(directories) | apart(reused) | apart(first_init);
+        missed |= apart(setting) | apart(removed) | apart(left) | apart(capable);
         missed |= apart(here) | apart(moved) | apart(without_device) | apart(without_network);
         missed |= apart(other_spaces) | apart(other_user) | apart(other_root);
         missed |= apart(later_root) | apart(own_root) | apart(left_root);

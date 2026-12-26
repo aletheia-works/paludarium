@@ -297,6 +297,38 @@ fn an_open_setting_keeps_who_may_write_it() {
         assert_eq!(e.call(280, [fd, path, 0, 0, 0]), -13);
         assert_eq!(e.call(280, [fd, path, OUT, 0, 0]), -1);
     }
+    assert_eq!(e.call(76, [path, 0, 0, 0, 0]), -13);
+}
+
+/// Who may write a setting of `/proc/sys` does not go by capabilities, for a
+/// new time and size as for an open.
+#[test]
+fn a_setting_asks_its_own_rule_whatever_the_capabilities() {
+    let mut e = Env::new();
+    assert_eq!(e.call(272, [0x4000_0000, 0, 0, 0, 0]), 0);
+    let path = "/proc/sys/net/ipv4/ip_forward";
+    let fd = e.on(2, path, [0, 0]);
+    assert!(fd >= 0, "{fd}");
+    // PR_SET_KEEPCAPS, then CAP_DAC_OVERRIDE alone.
+    assert_eq!(e.call(157, [8, 1, 0, 0, 0]), 0);
+    assert_eq!(e.call(105, [NOBODY.into(), 0, 0, 0, 0]), 0);
+    let given: Vec<u8> = [0x2008_0522u32, 0, 2, 2, 0, 0, 0, 0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    e.m.write(GuestAddr(OUT), &given).unwrap();
+    assert_eq!(e.call(126, [OUT, OUT + 8, 0, 0, 0]), 0);
+    let (name, link) = (e.put(0, path), e.put(1, &format!("/proc/self/fd/{fd}")));
+    let cwd = -100i64 as u64;
+    assert_eq!(e.call(280, [fd as u64, 0, 0, 0, 0]), -13);
+    for path in [name, link] {
+        assert_eq!(e.call(280, [cwd, path, 0, 0, 0]), -13);
+        assert_eq!(e.call(76, [path, 0, 0, 0, 0]), -13);
+        assert_eq!(e.call(2, [path, 1, 0, 0, 0]), -13);
+    }
+    // The mode of any other file lets it.
+    let other = e.put(0, "/proc/uptime");
+    assert_eq!(e.call(280, [cwd, other, 0, 0, 0]), 0);
 }
 
 /// Sends `body` to rtnetlink as a message of the type and flags `kind`.
@@ -373,6 +405,13 @@ fn an_open_setting_of_a_removed_device_is_not_there() {
         assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), -2);
         let link = e.put(0, &format!("/proc/self/fd/{fd}"));
         assert_eq!(e.call(280, [cwd, link, 0, 0, 0]), -2);
+        // `truncate` asks what kind of file it is first.
+        let size = if fd == fds[2] || fd == fds[3] {
+            -21
+        } else {
+            -2
+        };
+        assert_eq!(e.call(76, [link, 0, 0, 0, 0]), size);
         // `faccessat2` with AT_EMPTY_PATH.
         let empty = e.put(0, "");
         assert_eq!(e.call(439, [fd, empty, 4, 0x1000, 0]), -2);
@@ -532,6 +571,11 @@ fn an_open_setting_is_there_from_another_network_namespace() {
             let now = if who == 0 { 0 } else { -13 };
             assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), now);
             assert_eq!(e.call(280, [cwd, link, 0, 0, 0]), now);
+            let size = match fds.iter().position(|&n| n == fd) {
+                Some(0 | 1) => now,
+                _ => -21,
+            };
+            assert_eq!(e.call(76, [link, 0, 0, 0, 0]), size);
             e.m.write(GuestAddr(OUT), &given).unwrap();
             let set = if who == 0 { 0 } else { -1 };
             assert_eq!(e.call(280, [fd, 0, OUT, 0, 0]), set);

@@ -3940,22 +3940,22 @@ fn dev_followed(p: &Route, follow: bool) -> Route {
 }
 /// `truncate`'s checks ([`crate::permissions::truncate`]) of the generated
 /// file at `p`, of `stat`; a file of `/proc/sys` asks its own permission
-/// instead of its mode's, which refuses root one without a write bit.
+/// instead of its mode's, which refuses root one without a write bit, an
+/// `opened` one as it was opened.
 fn truncate_permission(
     c: &Context<'_>,
     p: &Route,
-    follow: bool,
+    opened: Option<&Descriptor>,
     stat: &FileStat,
+    writable: impl FnOnce() -> Result<(), Errno>,
 ) -> Result<(), Errno> {
     let creds = &c.process.credentials;
-    let writable = || crate::permissions::want_write(c.files, p, follow);
-    match crate::sysctl::entry(c, p) {
-        Some(entry) if stat.mode & 0o170000 == 0o100000 => {
-            writable()?;
-            crate::sysctl::permission(c, entry, creds, 2)
-        }
-        _ => crate::permissions::truncate(creds, stat, writable),
+    let setting = opened.is_some() || crate::sysctl::entry(c, p).is_some();
+    if setting && stat.mode & 0o170000 == 0o100000 {
+        writable()?;
+        return kernels_permission(c, p, opened, stat, crate::permissions::MAY_WRITE);
     }
+    crate::permissions::truncate(creds, stat, writable)
 }
 /// What `truncate` of the generated file at `p` to `len` gives, once
 /// `changed` says it may: any size its file system could hold is taken and
@@ -3964,11 +3964,15 @@ fn truncate_permission(
 fn truncate_generated(
     c: &mut Context<'_>,
     p: &Route,
+    opened: Option<&Descriptor>,
     len: u64,
     changed: Result<u64, Errno>,
 ) -> Result<u64, Errno> {
     changed?;
-    let size = path_stat(c, p, true)?.size;
+    let size = match opened {
+        Some(d) => d.file.stat()?.size,
+        None => path_stat(c, p, true)?.size,
+    };
     size_within_limit(c, size, len)?;
     if len > size && len > PROC_MOST_BYTES {
         return Err(Errno(27)); // EFBIG
@@ -4167,7 +4171,7 @@ fn change_generated_file(
                 });
             }
         }
-        Change::Size => truncate_permission(c, p, follow, &stat)?,
+        Change::Size => truncate_permission(c, p, opened, &stat, want_write)?,
     }
     Ok(0)
 }
@@ -11699,6 +11703,17 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     None => Ok(()),
                 };
                 let generated = |path: &[u8]| Generated::of(path).kernels();
+                // An open setting of `/proc/sys` keeps who may write it, and an
+                // open directory of it is one wherever the caller is by now.
+                if let Some(d) = linked_descriptor(c, &p)?
+                    && crate::sysctl::opened_gone(&*d.file).is_some()
+                {
+                    enter_own(&d);
+                    confined(c)?;
+                    let path = Route::from_root(&d.path[..]);
+                    let changed = change_generated_file(c, &path, false, Some(&d), Change::Size);
+                    return truncate_generated(c, &path, Some(&d), a[1], changed);
+                }
                 let file = match reached(c, &p, true)? {
                     // A link in `/proc/self/fd` leads to the descriptor's
                     // file, which the call opens for writing again, as
@@ -11708,7 +11723,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             confined(c)?;
                         }
                         if let Some(changed) = change_generated(c, &path, follow, Change::Size) {
-                            return truncate_generated(c, &path, a[1], changed);
+                            return truncate_generated(c, &path, None, a[1], changed);
                         }
                         let stat = c.files.fs().metadata(&path, follow)?;
                         crate::permissions::truncate(&c.process.credentials, &stat, || {
@@ -11733,7 +11748,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             confined(c)?;
                         }
                         if let Some(changed) = change_generated(c, &p, true, Change::Size) {
-                            return truncate_generated(c, &p, a[1], changed);
+                            return truncate_generated(c, &p, None, a[1], changed);
                         }
                         let writable = || crate::permissions::want_write(c.files, &p, true);
                         match found.file {

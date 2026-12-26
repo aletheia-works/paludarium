@@ -1756,8 +1756,7 @@ fn read_events(
         if crate::events::signalled(c) {
             return Err(Errno(4));
         }
-        crate::events::wait(c, ticket, None)?;
-        slept.waited();
+        slept.wait(c, ticket, None)?;
     }
 }
 

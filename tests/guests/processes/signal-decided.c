@@ -10,12 +10,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -221,6 +223,41 @@ static void one(int handled) {
     set(&at->go, 1);
     while (waitpid(-1, NULL, __WALL) > 0 || errno != ECHILD) continue;
 }
+/* A timer's signal that only the wait's own mask leaves open ends the process,
+   though what the wait is for comes with it: a timerfd that runs out just after
+   the timer, both by the time a thread of the emulator looks. */
+static void with_a_file(int which) {
+    static const char *const calls[] = {"epoll_pwait", "ppoll", "pselect"};
+    int status = 0, pid = fork();
+    if (!pid) {
+        struct itimerval soon = {{0, 0}, {0, 20000}};
+        struct itimerspec then = {.it_value = {.tv_nsec = 20000000}};
+        struct epoll_event event = {.events = EPOLLIN};
+        sigset_t none;
+        sigemptyset(&none);
+        signal(SIGALRM, SIG_DFL);
+        number = SIGALRM;
+        masks(SIG_BLOCK, 0);
+        int fd = timerfd_create(CLOCK_MONOTONIC, 0), epoll = epoll_create1(0);
+        if (fd < 0 || epoll < 0 || epoll_ctl(epoll, EPOLL_CTL_ADD, fd, &event)) _exit(3);
+        struct pollfd one = {fd, POLLIN, 0};
+        fd_set in;
+        FD_ZERO(&in);
+        FD_SET(fd, &in);
+        if (setitimer(ITIMER_REAL, &soon, NULL) || timerfd_settime(fd, 0, &then, NULL)) _exit(4);
+        int n = which == 0 ? epoll_pwait(epoll, &event, 1, -1, &none)
+                : which == 1 ? ppoll(&one, 1, NULL, &none)
+                             : pselect(fd + 1, &in, NULL, NULL, NULL, &none);
+        _exit(n == 1 ? 10 : 11);
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || (WIFEXITED(status) && WEXITSTATUS(status) < 10)) {
+        fprintf(stderr, "cut short: %s: status %x\n", calls[which], status);
+        exit(1);
+    }
+    printf("itimer in %s with a timerfd: ", calls[which]);
+    if (WIFSIGNALED(status)) printf("ended (%d)\n", WTERMSIG(status));
+    else printf("returned %d\n", WEXITSTATUS(status) == 10);
+}
 int main(int count, char **args) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     prctl(PR_SET_CHILD_SUBREAPER, 1);
@@ -244,6 +281,7 @@ int main(int count, char **args) {
                 one(1);
                 printf("\n");
             }
+    for (int which = 0; part == BY_TIMER && which < 3; which++) with_a_file(which);
     puts("done");
     return 0;
 }

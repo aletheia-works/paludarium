@@ -95,12 +95,6 @@ fn broken_pipe(c: &mut Context<'_>) -> Errno {
     crate::signals::broken_pipe(c);
     EPIPE
 }
-/// Waits for some file to change, as `pipe_wait_readable` and
-/// `pipe_wait_writable` sleep; a signal ends it with EINTR, which is
-/// restarted as Linux's ERESTARTSYS is.
-fn wait(c: &mut Context<'_>, ticket: u32) -> Result<(), Errno> {
-    crate::events::wait(c, ticket, None)
-}
 /// Takes `count` bytes, already looked at, from the pipe `file` reads,
 /// across packets, which tells its writers there is room.
 fn consume(file: &Arc<dyn FileHandle>, count: usize) -> Result<(), Errno> {
@@ -164,23 +158,20 @@ fn space<'a>(
 /// Waits until the pipe `output` has room, as `wait_for_space` does: no
 /// reader is EPIPE with SIGPIPE, and a full pipe EAGAIN with `nonblock`.
 fn wait_for_space(c: &mut Context<'_>, output: &PipeEnd, nonblock: bool) -> Result<(), Errno> {
-    let mut slept = false;
+    let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = c.files.readiness.token.value();
         if !output.has_readers() {
             return Err(broken_pipe(c));
         }
         if output.room() > 0 {
-            if slept {
-                crate::waits::woken(c.host);
-            }
+            slept.over(c.host);
             return Ok(());
         }
         if nonblock {
             return Err(Errno::EAGAIN);
         }
-        wait(c, ticket)?;
-        slept = true;
+        slept.wait(c, ticket, None)?;
     }
 }
 /// Waits until the pipe `input` has data, as `splice_from_pipe_next` does:
@@ -192,13 +183,11 @@ fn wait_for_data(
     nonblock: bool,
     done: u64,
 ) -> Result<bool, Errno> {
-    let mut slept = false;
+    let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = c.files.readiness.token.value();
         if input.unread_bytes() > 0 {
-            if slept {
-                crate::waits::woken(c.host);
-            }
+            slept.over(c.host);
             return Ok(true);
         }
         if !input.has_writers() || done > 0 {
@@ -207,8 +196,7 @@ fn wait_for_data(
         if nonblock {
             return Err(Errno::EAGAIN);
         }
-        wait(c, ticket)?;
-        slept = true;
+        slept.wait(c, ticket, None)?;
     }
 }
 
@@ -574,25 +562,24 @@ fn link(
     input: Option<&Arc<dyn FileHandle>>,
 ) -> Result<Option<usize>, Errno> {
     let retry = input.is_some();
-    let mut slept = false;
+    let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = c.files.readiness.token.value();
         if from.unread_bytes() > 0 || !from.has_writers() {
             // The wait for room may be another sleep.
-            if slept {
-                crate::waits::woken(c.host);
-            }
+            slept.over(c.host);
             break;
         }
         if how.nonblock {
             return Err(Errno::EAGAIN);
         }
-        wait(c, ticket)?;
-        slept = true;
+        slept.wait(c, ticket, None)?;
     }
+    let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = c.files.readiness.token.value();
         if to.room() > 0 {
+            slept.over(c.host);
             break;
         }
         if !to.has_readers() {
@@ -601,7 +588,7 @@ fn link(
         if how.nonblock {
             return Err(Errno::EAGAIN);
         }
-        wait(c, ticket)?;
+        slept.wait(c, ticket, None)?;
     }
     if !to.has_readers() {
         return Err(broken_pipe(c));

@@ -541,6 +541,7 @@ mod linux {
                     | "cpu-timer-others"
                     | "deadline-moves"
                     | "deadline-moves-later"
+                    | "deadline-moves-signal"
                     | "deadline-moves-two"
                     | "deadline-wake"
                     | "perf-counts"
@@ -916,6 +917,8 @@ mod linux {
         deadline_moves => ("deadline-moves", "deadline-moves", root),
         // Makes deadline tasks.
         deadline_moves_later => ("deadline-moves-later", "deadline-moves", root),
+        // Makes deadline tasks.
+        deadline_moves_signal => ("deadline-moves-signal", "deadline-moves", root),
         // Makes deadline tasks.
         deadline_moves_two => ("deadline-moves-two", "deadline-moves", root),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
@@ -1986,6 +1989,8 @@ mod linux {
         processes_socket_pidfd => ("socket-pidfd", "process"),
         processes_socket_rcvlowat => ("socket-rcvlowat", "process"),
         processes_socket_timeouts => ("socket-timeouts", "process"),
+        // Makes a network namespace (so as root) for its TCP connection.
+        processes_socket_timeouts_ended => ("socket-timeouts-ended", "process", root),
         processes_socket_timestamp => ("socket-timestamp", "process"),
         processes_socket_timestamping => ("socket-timestamping", "process"),
         // Makes its internet sockets in a network namespace of its own, so as

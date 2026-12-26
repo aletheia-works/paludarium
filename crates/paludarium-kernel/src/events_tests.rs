@@ -264,6 +264,65 @@ fn pwait_mask_restores_without_handler_for_masked_ignored_metadata() {
         assert!(f.thread.state.frames.is_empty());
     }
 }
+/// A timer's signal that only the wait's own mask leaves open ends the process
+/// though what the wait is for comes with it; one with a handler gives way.
+#[test]
+fn a_timers_fatal_signal_ends_a_wait_whose_file_is_ready() {
+    for (call, name) in [(281, "epoll_pwait"), (271, "ppoll"), (270, "pselect6")] {
+        for handled in [false, true] {
+            let mut f = Fixture::new();
+            let (e, fd) = (f.epoll(), f.event(0));
+            assert_eq!(f.add(e, fd, 1, 7), 0);
+            let original = 1 << 13;
+            f.thread.state.signal_mask = original;
+            if handled {
+                let action = SignalAction {
+                    handler: DATA + 0x1000,
+                    ..SignalAction::default()
+                };
+                f.thread.state.signal_actions.insert(14, action);
+                f.kernel.group.set_action(14, action);
+            }
+            f.kernel.group.set_timer(signals::RealTimer {
+                deadline: Some(5_000_000),
+                interval: 0,
+            });
+            // Both come as the thread sleeps.
+            let writer = f.kernel.files.descriptor(fd).unwrap().file;
+            let host = Arc::clone(&f.host);
+            *f.host.action.lock().unwrap() = Some(Box::new(move || {
+                writer.write(&1u64.to_le_bytes()).unwrap();
+                host.now.store(5_000_000, Ordering::SeqCst);
+            }));
+            let (sets, mask, both) = (DATA + 64, DATA + 128, DATA + 136);
+            f.mem.write_u64(GuestAddr(mask), 0).unwrap();
+            f.mem.write_u64(GuestAddr(both), mask).unwrap();
+            f.mem.write_u64(GuestAddr(both + 8), 8).unwrap();
+            let args = match call {
+                281 => [e, sets, 1, u64::MAX, mask, 8],
+                271 => {
+                    f.mem.write_u64(GuestAddr(sets), fd | 1 << 32).unwrap();
+                    [sets, 1, 0, mask, 8, 0]
+                }
+                _ => {
+                    f.mem.write_u64(GuestAddr(sets), 1 << fd).unwrap();
+                    [fd + 1, sets, 0, 0, 0, both]
+                }
+            };
+            let next = f.next(call, args);
+            if handled {
+                assert_eq!(
+                    (next, f.thread.cpu.gpr[reg::RAX]),
+                    (Next::Resume, 1),
+                    "{name}"
+                );
+                assert_eq!(f.thread.state.signal_mask, original, "{name}");
+            } else {
+                assert_eq!(next, Next::Exit(ExitStatus::Signaled(14)), "{name}");
+            }
+        }
+    }
+}
 #[test]
 fn tokio_musl_clone_accepts_ignored_detached_bit() {
     let mut f = Fixture::new();

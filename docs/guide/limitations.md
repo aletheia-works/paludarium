@@ -2828,17 +2828,9 @@ still follow 7.0 and are moving to master
   100,000 instructions: usually within a few milliseconds, but up to about a
   second in a loop of long repeated string instructions that the native JIT
   runs, where a step counts as one instruction.
-- **A signal right after what a call waits for**: a blocked call that finds
-  both as it runs again may do its work here, or give `EINTR` and leave what it
-  waited for to the next call. On Linux the kind of call decides. These were
-  compared with it. They do their work: a read of a pipe, TCP, UDP, an
-  `AF_UNIX` datagram socket, a terminal, inotify, fanotify, an eventfd, a
-  timerfd or a signalfd, an `accept`, a `splice` from a pipe, and a write to a
-  pipe, an eventfd or an `AF_UNIX` stream. These give `EINTR`: a read of an
-  `AF_UNIX` stream, a `connect` to an `AF_UNIX` listener without room, and a
-  write to TCP or a terminal. No other call was compared, such as `poll`,
-  `select` or `epoll_wait`, a `tee`, a `splice` that waits for room, or a read
-  of a netlink or sequenced-packet socket. Linux's order is being implemented.
+- **A signal that comes with what a call waits for**: a blocked TCP `connect`
+  or read of a netlink socket that finds both as it runs again gives `EINTR`
+  here. Which comes first on Linux was not compared.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and

@@ -933,6 +933,7 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 .as_any()
                 .and_then(|v| v.downcast_ref::<EpollInstance>())
                 .ok_or(Errno::EINVAL)?;
+            let mut slept = crate::waits::Slept::default();
             loop {
                 let ticket = c.files.readiness.token.value();
                 // A signal file's edge wakes the wait as the signal is sent.
@@ -947,7 +948,7 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 }) {
                     return Ok(0);
                 }
-                crate::events::wait(c, ticket, deadline)?;
+                slept.wait_masked(c, ticket, deadline)?;
             }
         })();
         if masked

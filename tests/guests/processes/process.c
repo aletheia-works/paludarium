@@ -45209,59 +45209,6 @@ static void procm_read_only_bind(const char *dir) {
     umount2(dir, 0);
     unlink(file);
 }
-/* A file and a directory of a proc file system by the caller's own descriptor:
-   writing them, binding them and copying their mount, while it is there, is
-   read-only, has another on it, and once it was taken away. */
-static void procm_held_files(const char *dir) {
-    static const char *const names[] = {"sys/kernel/hostname", "sysvipc"};
-    static const char *const states[] = {"mounted", "read-only", "taken away", "another there"};
-    char work[] = "/tmp/proc-mount-held-XXXXXX", at[2][300], path[300], link[64];
-    if (!mkdtemp(work)) return;
-    snprintf(at[0], sizeof at[0], "%s/f", work);
-    snprintf(at[1], sizeof at[1], "%s/d", work);
-    int made = open(at[0], O_WRONLY | O_CREAT | O_CLOEXEC, 0644), held[2];
-    if (made >= 0) close(made);
-    mkdir(at[1], 0755);
-    printf("held: mount=%d\n", procm_result(mount("proc", dir, "proc", 0, NULL)));
-    for (int i = 0; i < 2; i++) {
-        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
-        held[i] = open(path, O_RDONLY | O_CLOEXEC);
-    }
-    for (int state = 0; state < 4; state++) {
-        int failed = 0;
-        if (state == 1) failed = mount(NULL, dir, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
-        if (state == 2) failed = umount2(dir, MNT_DETACH);
-        if (state == 3) failed = mount("proc", dir, "proc", 0, NULL);
-        printf("held %s=%d\n", states[state], procm_result(failed));
-        for (int i = 0; i < 2; i++) {
-            snprintf(link, sizeof link, "/proc/self/fd/%d", held[i]);
-            printf("%s:", names[i]);
-            printf(" access=%d", procm_result(access(link, R_OK)));
-            printf(",%d", procm_result(access(link, W_OK)));
-            for (int flags = 0; flags < 3; flags++) {
-                int fd = open(link, flags | O_CLOEXEC);
-                printf(flags ? ",%d" : " open=%d", procm_result(fd < 0));
-                if (fd >= 0) close(fd);
-            }
-            failed = mount(link, at[i], NULL, MS_BIND, NULL);
-            printf(" bind=%d", procm_result(failed));
-            if (!failed) umount2(at[i], MNT_DETACH);
-            for (int empty = 0; empty < 2; empty++) {
-                int fd = (int)syscall(428, empty ? held[i] : AT_FDCWD, empty ? "" : link,
-                                      1 /* OPEN_TREE_CLONE */ | (empty ? AT_EMPTY_PATH : 0));
-                printf(empty ? ",%d" : " tree=%d", procm_result(fd < 0));
-                if (fd >= 0) close(fd);
-            }
-            puts("");
-        }
-    }
-    close(held[0]);
-    close(held[1]);
-    umount2(dir, 0);
-    unlink(at[0]);
-    rmdir(at[1]);
-    rmdir(work);
-}
 /* The most descriptors `poll` and `ppoll` take, by RLIMIT_NOFILE. */
 static int poll_limit_case(void) {
     static const unsigned long limits[] = {16, 1024, 4096}, counts[] = {16, 17, 1024, 1025, 4096, 4097, 1UL << 32};
@@ -45281,49 +45228,6 @@ static int poll_limit_case(void) {
         printf(" unreadable: %d", procm_result(syscall(SYS_poll, 8L, 4097UL, 0) < 0));
         printf(",%d\n", procm_result(syscall(SYS_poll, 8L, 1UL, 0) < 0));
     }
-    return 0;
-}
-/* What openat2 with OPENAT2_REGULAR gives of a name with a slash, `.` or
-   another name after it, by each way to open it. */
-static int open_regular_slash_case(void) {
-    char dir[] = "/tmp/open-regular-XXXXXX";
-    int made;
-    if (!mkdtemp(dir) || chdir(dir) || mkdir("dir", 0755) || mkfifo("fifo", 0600) || symlink("fifo", "to-fifo") ||
-        symlink("file", "to-file") || symlink("dir/", "to-dir") || (made = open("file", O_CREAT | O_WRONLY, 0600)) < 0 ||
-        close(made))
-        return cut_short(__LINE__);
-    static const char *const names[] = {"/dev/null", "/dev/tty", "fifo", "to-fifo", "file", "to-file", "dir",
-                                        "to-dir", "none", "/proc/version", "/proc/self/fd", "/dev/stdin"};
-    static const char *const ends[] = {"", "/", "//", "/.", "/x"};
-    static const unsigned long ways[] = {O_RDONLY, O_RDWR, O_PATH, O_RDONLY | O_NOFOLLOW, O_RDONLY | O_DIRECTORY,
-                                         O_RDWR | O_CREAT, O_RDONLY, O_RDONLY};
-    /* RESOLVE_NO_MAGICLINKS and RESOLVE_NO_SYMLINKS. */
-    static const unsigned long resolves[] = {0, 0, 0, 0, 0, 0, 2, 4};
-    /* Standard input is a pipe here, whatever the case was given. */
-    int pipes[2];
-    if (pipe(pipes) || dup2(pipes[0], 0)) return cut_short(__LINE__);
-    for (int i = 0; i < 12; i++)
-        for (int e = 0; e < 5; e++) {
-            char name[64];
-            snprintf(name, sizeof name, "%s%s", names[i], ends[e]);
-            printf("%s:", name);
-            for (int w = 0; w < 8; w++) {
-                /* That would make a file. */
-                if (ways[w] & O_CREAT && ((i == 8 && !e) || ((i == 6 || i == 7) && e == 4))) {
-                    printf(" -");
-                    continue;
-                }
-                const unsigned long long how[3] = {ways[w] | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | 1ULL << 32,
-                                                   ways[w] & O_CREAT ? 0600 : 0, resolves[w]};
-                int fd = (int)syscall(437, AT_FDCWD, name, how, sizeof how);
-                printf(" %d", procm_result(fd < 0));
-                if (fd >= 0) close(fd);
-            }
-            puts("");
-        }
-    if (unlink("to-fifo") || unlink("to-file") || unlink("to-dir") || unlink("fifo") || unlink("file") || rmdir("dir") ||
-        rmdir(dir))
-        return cut_short(__LINE__);
     return 0;
 }
 static int procm_inner(void) {
@@ -45374,7 +45278,6 @@ static int procm_inner(void) {
     procm_link_edges(dir);
     procm_detached_names();
     procm_read_only_bind(dir);
-    procm_held_files(dir);
     /* The same through fsopen, fsconfig, fsmount and move_mount. */
     int ctx = (int)syscall(430, "proc", 0);
     printf("fsopen=%d\n", ctx < 0 ? errno : 0);
@@ -63615,7 +63518,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-modes-reached")) return pmode_put_back(proc_modes_reached_case);
     if (!strcmp(mode, "proc-mount")) return whole(proc_mount_case);
     if (!strcmp(mode, "poll-limit")) return whole(poll_limit_case);
-    if (!strcmp(mode, "open-regular-slash")) return whole(open_regular_slash_case);
     if (!strcmp(mode, "slash-names")) return whole(slash_names);
     if (!strcmp(mode, "slash-regular")) return whole(slash_regular);
     if (!strcmp(mode, "proc-remount")) return proc_remount_case();

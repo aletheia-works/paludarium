@@ -519,7 +519,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `OPENAT2_REGULAR`（`EINVAL`）を知りません（31cf44efa6df、8b82cacad92e）。`io_uring` の
   オープンも空のパスを受け付けません（080434cbb0）。どれも単体テストで確かめています。
   `O_EMPTYPATH` は、`openat`、`openat2`、`io_uring` のオープンについて、差分テストでも
-  最新のカーネルでだけ比べます。`OPENAT2_REGULAR` は、`openat2` について同じように比べます。
+  最新のカーネルでだけ比べます。`OPENAT2_REGULAR` は単体テストだけです。
 - **プロセスの `exe` のリンクをたどる `RESOLVE_CACHED`**：`openat2` はプログラムを開くか、
   この印がないときと同じエラーを返します。Linux 7.4 は、リンクをたどる所で `EAGAIN` を
   返します（実装中）。
@@ -1795,7 +1795,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   モードではなく、最初のモードを確かめます。変えたモードなら入れるユーザーも `EACCES` になりますが、Linux では
   `EOPNOTSUPP` です。`/proc/self/cwd/dir` を指すもののように、`/proc` のリンクを通ってほかの
   ディレクトリに着くシンボリックリンクを `O_TMPFILE` で開くと、ファイルを作らず `ENOENT` か `EOPNOTSUPP` を
-  返します。どれも実装中です。
+  返します。名前のあとにスラッシュを付けたデバイスを `OPENAT2_REGULAR` 付きの `openat2` で開くと
+  `ENOTDIR` ですが、Linux では `EFTYPE` です。どれも実装中です。
 - **名前を変えるときのフラグ**：Windows のホストでは、マウントしたディレクトリでの
   `renameat2` は、そのフラグのない Linux のファイルシステムと同じく
   `RENAME_NOREPLACE` も `RENAME_EXCHANGE` も受け付けません（`EINVAL`）。

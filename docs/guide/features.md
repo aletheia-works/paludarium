@@ -585,8 +585,7 @@ kernel.
   `O_EMPTYPATH` and `O_CLOEXEC` are `EINVAL`. With `OPENAT2_REGULAR` it
   opens regular files alone: another file is `EFTYPE`, before any permission
   of it is asked and without waiting for a FIFO's other end, and with
-  `O_DIRECTORY` or `O_PATH` the flag is `EINVAL`. A slash after the name of a
-  file that is not regular is `EFTYPE` too. `RESOLVE_NO_SYMLINKS` follows no symbolic link
+  `O_DIRECTORY` or `O_PATH` the flag is `EINVAL`. `RESOLVE_NO_SYMLINKS` follows no symbolic link
   and `RESOLVE_NO_MAGICLINKS` no link in `/proc/self/fd` or `exe`, `cwd` and
   `root` (`ELOOP`); `RESOLVE_NO_XDEV` crosses no mount, `/proc` and `/dev`
   included (`EXDEV`); `RESOLVE_BENEATH` gives `EXDEV` for an absolute path

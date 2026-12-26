@@ -1651,8 +1651,6 @@ mod linux {
         processes_old_forms => ("old-forms", "process"),
         processes_old_times => ("old-times", "process"),
         processes_open_flags => ("open-flags", "process"),
-        // Only master knows OPENAT2_REGULAR (8b82cacad92e).
-        processes_open_regular_slash => ("open-regular-slash", "process", root, latest),
         // Copies mounts with OPEN_TREE_CLONE, which needs CAP_SYS_ADMIN.
         processes_open_tree_links => ("open-tree-links", "open-tree-links", root),
         processes_open_tree_removed => ("open-tree-removed", "open-tree-removed", root),

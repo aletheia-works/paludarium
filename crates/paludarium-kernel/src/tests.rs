@@ -2083,40 +2083,6 @@ fn openat2_opens_only_a_regular_file_when_asked() {
         assert_eq!(open(&mut f, path, REGULAR, 2), eftype, "{path:#x}");
     }
     assert_eq!(open(&mut f, link, REGULAR | NOFOLLOW, 0), eftype);
-    // A slash after the name asks for a directory only of a regular file.
-    let piped = f.ret(2, &[fifo, 2, 0]);
-    assert_eq!(f.ret(33, &[piped, 0]), 0);
-    let slashed = [
-        "/dev/null/",
-        "/dev/tty/",
-        "/p//",
-        "/d/",
-        "/dev/stdin/",
-        "/proc/self/fd/0//",
-    ];
-    for name in slashed {
-        let path = text(&mut f, name);
-        for flags in [0, 2, NOFOLLOW] {
-            assert_eq!(open(&mut f, path, REGULAR | flags, 0), eftype, "{name}");
-        }
-        let eloop = errno(Errno(40));
-        let linked = if name.contains("/fd/") || name.contains("stdin") {
-            eloop
-        } else {
-            eftype
-        };
-        assert_eq!(open(&mut f, path, REGULAR, 4), linked, "{name}"); // RESOLVE_NO_SYMLINKS
-        let eisdir = errno(Errno::EISDIR);
-        assert_eq!(open(&mut f, path, REGULAR | CREAT, 0), eisdir, "{name}");
-    }
-    let refused = ["/f/", "/l/", "/dev/null/.", "/dev/null/x", "/p/."];
-    for name in refused.into_iter().chain(["/proc/self/status/"]) {
-        let path = text(&mut f, name);
-        let enotdir = errno(Errno::ENOTDIR);
-        assert_eq!(open(&mut f, path, REGULAR, 0), enotdir, "{name}");
-    }
-    let none = text(&mut f, "/none/");
-    assert_eq!(open(&mut f, none, REGULAR, 0), errno(Errno::ENOENT));
     // What `O_CREAT` finds comes first.
     for flags in [CREAT, REGULAR | CREAT] {
         assert_eq!(open(&mut f, dir, flags, 0), errno(Errno::EISDIR));

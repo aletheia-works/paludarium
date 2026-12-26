@@ -506,8 +506,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `O_EMPTYPATH`・`O_CLOEXEC` 以外のフラグを伴う `O_PATH` は `EINVAL` です。
   `OPENAT2_REGULAR` を付けると通常のファイルだけを開きます。ほかのファイルは、その
   許可を調べる前に、FIFO の相手も待たずに `EFTYPE` になり、`O_DIRECTORY` や `O_PATH` と
-  一緒なら `EINVAL` です。通常のファイルでないものの名前のあとにスラッシュがあっても
-  `EFTYPE` です。`RESOLVE_NO_SYMLINKS` はシンボリック
+  一緒なら `EINVAL` です。`RESOLVE_NO_SYMLINKS` はシンボリック
   リンクを、`RESOLVE_NO_MAGICLINKS` は `/proc/self/fd` のリンクや `exe`・`cwd`・`root` を
   たどりません（`ELOOP`）。`RESOLVE_NO_XDEV` は `/proc` や `/dev` も含めてマウントを
   越えません（`EXDEV`）。`RESOLVE_BENEATH` では絶対パスや絶対パスへのリンク、

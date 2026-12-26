@@ -6839,7 +6839,8 @@ kernel.
   `status`, `statm`, `limits`, `cmdline` and `comm` are made at each read
   the same way, as Linux's `proc_single_show`, `proc_pid_cmdline_read` and
   `comm_show` make them, with the IDs in `status` as the opener's user
-  namespace sees them; `environ` reads the address space it was opened on,
+  namespace sees them; `cmdline`, `coredump_filter`, `loginuid`, `oom_adj`,
+  `oom_score_adj` and `sessionid` at a read that goes on too; `environ` reads the address space it was opened on,
   as Linux's `environ_read` reads the `mm` its open took, so nothing after
   the process's `execve` or exit, and `auxv` what the `execve` of that
   address space saved (`auxv_read`). This process's own are made so too,

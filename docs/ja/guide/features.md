@@ -5742,7 +5742,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   同じディスクリプターでもそのときのタスクと読み手で決まります。権限を手放した読み手には
   アドレスが隠れ、回収されたタスクは `ESRCH` です。`status`、`statm`、`limits`、
   `cmdline`、`comm` も、Linux の `proc_single_show`・`proc_pid_cmdline_read`・`comm_show` と
-  同じく読むたびに作ります。`status` の ID は開いたプロセスのユーザー名前空間から見たものです。
+  同じく読むたびに作ります。`cmdline`、`coredump_filter`、`loginuid`、`oom_adj`、`oom_score_adj`、
+  `sessionid` は、続きを読むときにも作り直します。`status` の ID は開いたプロセスのユーザー名前空間から見たものです。
   `environ` は、Linux の `environ_read` が開いたときの `mm` を読むのと同じく、開いたときの
   アドレス空間を読むので、そのプロセスが `execve` するか終わったあとは何も読めません。
   `auxv` は、そのアドレス空間の `execve` が残したものを読みます（`auxv_read`）。

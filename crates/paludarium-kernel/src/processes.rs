@@ -1887,6 +1887,13 @@ impl Processes {
             space: Arc::clone(&entry.space),
         })
     }
+    /// The threads of process `pid`, and whether it has ended and waits to be
+    /// reaped: what [`Self::view`] gives of it, without the rest.
+    pub(crate) fn threads_and_ended(&self, pid: u32) -> Option<(Arc<ThreadGroup>, bool)> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = entries.get(&pid)?;
+        Some((Arc::clone(&entry.group), entry.status.is_some()))
+    }
     /// How many descriptors thread `tid` of process `pid` has open: 0 for a
     /// zombie or a leader that ended before the other threads, none for a
     /// process that is not there.

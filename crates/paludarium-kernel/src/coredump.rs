@@ -462,10 +462,36 @@ pub(crate) fn string_ranges_in(
     memory: &dyn Fn(u64, &mut [u8]) -> bool,
     start_stack: u64,
 ) -> ((u64, u64), (u64, u64)) {
-    let read = |at: u64| {
-        let mut word = [0; 8];
-        memory(at, &mut word).then(|| u64::from_le_bytes(word))
+    let Some(count) = string_count(memory, start_stack) else {
+        return ((0, 0), (0, 0));
     };
+    let arguments = strings_of(memory, start_stack + 8).unwrap_or((0, 0));
+    // With no environment, Linux's range is empty where the arguments end.
+    let environment =
+        strings_of(memory, start_stack + 8 * (count + 2)).unwrap_or((arguments.1, arguments.1));
+    (arguments, environment)
+}
+/// The range of the arguments alone, of [`string_ranges_in`].
+pub(crate) fn argument_range_in(
+    memory: &dyn Fn(u64, &mut [u8]) -> bool,
+    start_stack: u64,
+) -> (u64, u64) {
+    string_count(memory, start_stack)
+        .and_then(|_| strings_of(memory, start_stack + 8))
+        .unwrap_or((0, 0))
+}
+fn word_at(memory: &dyn Fn(u64, &mut [u8]) -> bool, at: u64) -> Option<u64> {
+    let mut word = [0; 8];
+    memory(at, &mut word).then(|| u64::from_le_bytes(word))
+}
+/// How many arguments the initial stack says there are, if it can be read
+/// and be right.
+fn string_count(memory: &dyn Fn(u64, &mut [u8]) -> bool, start_stack: u64) -> Option<u64> {
+    word_at(memory, start_stack).filter(|&count| count <= 1 << 20)
+}
+/// The range of the strings that a vector of pointers at `at` names, up to
+/// its NULL: from the first one to past the last one's NUL.
+fn strings_of(memory: &dyn Fn(u64, &mut [u8]) -> bool, at: u64) -> Option<(u64, u64)> {
     let end_of = |start: u64| {
         let mut end = start;
         let mut byte = [1u8];
@@ -477,28 +503,15 @@ pub(crate) fn string_ranges_in(
         }
         Some(end)
     };
-    // A vector of pointers from `at` to its NULL: its first and last string.
-    let vector = |at: u64| -> Option<(u64, u64)> {
-        let first = read(at)?;
-        if first == 0 {
-            return None;
+    let first = word_at(memory, at).filter(|&first| first != 0)?;
+    let mut last = first;
+    for i in 1..(1 << 16) {
+        match word_at(memory, at + 8 * i)? {
+            0 => break,
+            pointer => last = pointer,
         }
-        let mut last = first;
-        for i in 1..(1 << 16) {
-            match read(at + 8 * i)? {
-                0 => break,
-                pointer => last = pointer,
-            }
-        }
-        Some((first, end_of(last)?))
-    };
-    let Some(count) = read(start_stack).filter(|&count| count <= 1 << 20) else {
-        return ((0, 0), (0, 0));
-    };
-    let arguments = vector(start_stack + 8).unwrap_or((0, 0));
-    // With no environment, Linux's range is empty where the arguments end.
-    let environment = vector(start_stack + 8 * (count + 2)).unwrap_or((arguments.1, arguments.1));
-    (arguments, environment)
+    }
+    Some((first, end_of(last)?))
 }
 
 /// The bytes from the first argument to the end of the last one, each

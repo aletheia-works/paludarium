@@ -3184,6 +3184,11 @@ impl ThreadGroup {
     pub(crate) fn public(&self, tid: u32) -> Option<PublicThread> {
         self.tasks().get(tid)?.public.clone()
     }
+    /// The memory thread `tid` last published, if it has published itself.
+    pub(crate) fn public_memory(&self, tid: u32) -> Option<Option<paludarium_mmu::MemoryView>> {
+        let tasks = self.tasks();
+        Some(tasks.get(tid)?.public.as_ref()?.memory.clone())
+    }
     /// The registers of live thread `tid`'s last entry into the kernel.
     pub(crate) fn kernel_entry(&self, tid: u32) -> Option<crate::inbox::KernelEntry> {
         self.members

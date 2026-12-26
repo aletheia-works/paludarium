@@ -9,8 +9,9 @@
 use super::history::Touched;
 use super::unread::{self, Landings, Mask, atomic_target};
 use super::unread_slots::{self, Program, Reads};
+use super::walk::Kept;
 use super::{
-    Add, Caller, FP, INNER, Insn, Kept, Link, MapShape, Ptr, REGS, Reg, Scalar, Slot, Stack, State,
+    Add, Caller, FP, INNER, Insn, Link, MapShape, Ptr, REGS, Reg, Scalar, Slot, Stack, State,
     UNUM_MAX_DECIMAL, alu, class, jmp, known_value, mode, moved_by, shape_of, slot_byte,
 };
 use crate::bpf_lines::{Line, Lines};

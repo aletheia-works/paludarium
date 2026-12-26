@@ -9,6 +9,19 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+/// The process an inbox serves ([`SignalInbox::serve`]). It is behind a trait
+/// object as the process has inboxes itself: were its type named here, the
+/// compiler would go round through it to tell whether either is `Send`, which
+/// takes stable Rust past its recursion limit in the crates that ask.
+trait Served: Send + Sync {
+    fn send_from_outside(&self, number: i32) -> Result<(), Errno>;
+}
+impl Served for crate::ThreadGroup {
+    fn send_from_outside(&self, number: i32) -> Result<(), Errno> {
+        self.send_process_from(number, 0, 0)
+    }
+}
+
 pub struct SignalInbox {
     queue: Mutex<Vec<signals::PendingSignal>>,
     wake: Arc<AtomicBool>,
@@ -58,7 +71,7 @@ pub struct SignalInbox {
     /// Whom the signals sent to its thread count for.
     account: Mutex<Account>,
     /// The process whose signals come here from outside ([`Self::serve`]).
-    group: Mutex<Option<std::sync::Weak<crate::ThreadGroup>>>,
+    process: Mutex<Option<std::sync::Weak<dyn Served>>>,
 }
 impl Default for SignalInbox {
     fn default() -> Self {
@@ -82,7 +95,7 @@ impl Default for SignalInbox {
             exits: AtomicBool::default(),
             left: AtomicBool::default(),
             account: Mutex::default(),
-            group: Mutex::default(),
+            process: Mutex::default(),
             wake,
             blocked,
         }
@@ -228,16 +241,18 @@ impl SignalInbox {
     /// namespace reports a sender outside it. Once a process has the inbox
     /// it is sent as any other signal of the process.
     pub fn send(&self, number: i32) -> Result<(), Errno> {
-        let group = self.group.lock().unwrap_or_else(PoisonError::into_inner);
-        let group = group.as_ref().and_then(std::sync::Weak::upgrade);
-        match group.filter(|_| (1..=64).contains(&number)) {
-            Some(group) => group.send_process_from(number, 0, 0),
+        let process = self.process.lock().unwrap_or_else(PoisonError::into_inner);
+        let served = process.as_ref().and_then(std::sync::Weak::upgrade);
+        drop(process);
+        match served.filter(|_| (1..=64).contains(&number)) {
+            Some(process) => process.send_from_outside(number),
             None => self.send_from(number, 0, 0),
         }
     }
     /// [`Self::send`] sends to the process of `group` from now on.
     pub(crate) fn serve(&self, group: &Arc<crate::ThreadGroup>) {
-        *self.group.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(group));
+        let group: Arc<dyn Served> = Arc::<crate::ThreadGroup>::clone(group);
+        *self.process.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&group));
     }
     /// Whether a signal of `timer` waits here.
     pub(crate) fn has_timer(&self, timer: &signals::TimerSignal) -> bool {

@@ -16,6 +16,7 @@ use crate::ipc::{
     IPC_RMID, IPC_SET, IPC_STAT, Perm,
 };
 use crate::namespaces::KeptPid;
+use crate::room;
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{ClockId, WaitOutcome, WaitToken};
 use paludarium_types::{Errno, GuestAddr};
@@ -406,10 +407,7 @@ fn msgsnd(c: &mut Context<'_>, id: i32, at: u64, size: u64, flag: i32) -> Result
     if size > most || (size as i64) < 0 || id < 0 || kind < 1 {
         return Err(Errno::EINVAL);
     }
-    let mut text = vec![0u8; size as usize];
-    c.mem
-        .read(GuestAddr(at.wrapping_add(8)), &mut text)
-        .map_err(|_| Errno::EFAULT)?;
+    let text = room::read(c, at.wrapping_add(8), size as usize)?;
     let message = Message { kind, text };
     let pid = c.pid_space().keep(c.process.pid);
     loop {
@@ -522,7 +520,11 @@ fn msgrcv(
                     if length > size.min(most) {
                         return Err(Errno::EINVAL);
                     }
-                    break queue.messages[found].clone();
+                    let message = &queue.messages[found];
+                    break Message {
+                        kind: message.kind,
+                        text: room::copied(&message.text)?,
+                    };
                 }
                 let message = queue.messages.remove(found).unwrap_or_else(|| Message {
                     kind: 0,

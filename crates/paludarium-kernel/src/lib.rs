@@ -153,6 +153,9 @@ mod pty;
 #[cfg(test)]
 mod pty_tests;
 mod record_locks;
+mod room;
+#[cfg(test)]
+mod room_tests;
 mod rseq;
 mod scheduling;
 mod seccomp;

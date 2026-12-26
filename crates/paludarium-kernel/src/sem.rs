@@ -20,6 +20,7 @@ use crate::ipc::{
     IPC_RMID, IPC_SET, IPC_STAT, Perm,
 };
 use crate::namespaces::KeptPid;
+use crate::room;
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{ClockId, WaitOutcome, WaitToken};
 use paludarium_types::{Errno, GuestAddr};
@@ -206,14 +207,14 @@ struct Queues {
 }
 
 impl Queues {
-    fn new(count: usize) -> Self {
-        Self {
-            alter: (0..count).map(|_| Vec::new()).collect(),
-            zero: (0..count).map(|_| Vec::new()).collect(),
+    fn new(count: usize) -> Result<Self, Errno> {
+        Ok(Self {
+            alter: room::filled(count, Vec::new)?,
+            zero: room::filled(count, Vec::new)?,
             set_alter: Vec::new(),
             set_zero: Vec::new(),
             complex: 0,
-        }
+        })
     }
     /// Semaphore `n`'s queue, or the set's for `None`, of changes or of
     /// waits for zero.
@@ -582,14 +583,16 @@ impl UndoList {
         }
     }
     /// Keeps adjustments in `set` of `table`, from 0 (`find_alloc_undo`).
-    fn join(&self, table: &Arc<Mutex<Table>>, set: &mut Set) {
+    fn join(&self, table: &Arc<Mutex<Table>>, set: &mut Set) -> Result<(), Errno> {
         if set.undos.contains_key(&self.number) {
-            return;
+            return Ok(());
         }
-        set.undos.insert(self.number, vec![0; set.semaphores.len()]);
+        let adjustments = room::filled(set.semaphores.len(), || 0)?;
+        set.undos.insert(self.number, adjustments);
         let mut sets = self.sets.lock().unwrap_or_else(PoisonError::into_inner);
         sets.retain(|(table, _)| table.strong_count() > 0);
         sets.push((Arc::downgrade(table), set.id));
+        Ok(())
     }
 }
 
@@ -597,6 +600,12 @@ impl UndoList {
 fn sets(c: &Context<'_>) -> Sets {
     c.group.namespaces(c.tid).ipc.sem.clone()
 }
+
+/// The most semaphores of a set and operations of a call that Linux makes
+/// room for, whatever `kernel.sem` says: `kvmalloc` gives no more than
+/// `INT_MAX` bytes, and a semaphore takes 64 and an operation 6 (`ENOMEM`).
+const MOST_SEMAPHORES: usize = (i32::MAX as usize - 256) / 64;
+const MOST_OPS: usize = i32::MAX as usize / 6;
 
 fn result(value: Result<u64, Errno>) -> Outcome {
     Outcome::Return(value.unwrap_or_else(Errno::to_syscall_return))
@@ -646,6 +655,11 @@ fn semget(c: &Context<'_>, key: i32, count: i32, flag: i32) -> Result<u64, Errno
     if table.used as i64 + i64::from(count) > i64::from(limits.mns()) {
         return Err(Errno::ENOSPC);
     }
+    if count as usize > MOST_SEMAPHORES {
+        return Err(Errno::ENOMEM);
+    }
+    let semaphores = room::filled(count as usize, Semaphore::default)?;
+    let queues = Queues::new(count as usize)?;
     let table = &mut *table;
     let id = table
         .ids
@@ -657,9 +671,9 @@ fn semget(c: &Context<'_>, key: i32, count: i32, flag: i32) -> Result<u64, Errno
             perm: Perm::new(key, credentials, flag),
             otime: 0,
             ctime: ipc::now(c),
-            semaphores: vec![Semaphore::default(); count as usize],
+            semaphores,
             undos: BTreeMap::new(),
-            queues: Queues::new(count as usize),
+            queues,
         },
     );
     table.used += count as u64;
@@ -711,20 +725,17 @@ fn semtimedop(
     if count < 1 {
         return Err(Errno::EINVAL);
     }
-    let mut bytes = vec![0u8; count as usize * 6];
-    c.mem
-        .read(GuestAddr(at), &mut bytes)
-        .map_err(|_| Errno::EFAULT)?;
-    let ops: Vec<Op> = bytes
-        .as_chunks::<6>()
-        .0
-        .iter()
-        .map(|b| Op {
-            num: u16::from_le_bytes([b[0], b[1]]),
-            op: i16::from_le_bytes([b[2], b[3]]),
-            flags: i16::from_le_bytes([b[4], b[5]]),
-        })
-        .collect();
+    if count as usize > MOST_OPS {
+        return Err(Errno::ENOMEM);
+    }
+    let bytes = room::read(c, at, count as usize * 6)?;
+    let mut ops: Vec<Op> = room::room(count as usize)?;
+    ops.extend(bytes.as_chunks::<6>().0.iter().map(|b| Op {
+        num: u16::from_le_bytes([b[0], b[1]]),
+        op: i16::from_le_bytes([b[2], b[3]]),
+        flags: i16::from_le_bytes([b[4], b[5]]),
+    }));
+    drop(bytes);
     if id < 0 {
         return Err(Errno::EINVAL);
     }
@@ -759,7 +770,7 @@ fn semtimedop(
             return Err(Errno::EACCES);
         }
         if let Some(list) = &undo {
-            list.join(&sets.0, set);
+            list.join(&sets.0, set)?;
         }
         let number = undo.as_ref().map(|list| list.number);
         match attempt(&mut set.semaphores, &mut set.undos, &ops, number, &pid) {
@@ -1061,14 +1072,13 @@ fn main(c: &Context<'_>, id: i32, n: i32, cmd: i32, arg: u64) -> Result<u64, Err
     };
     match cmd {
         GETALL => {
-            let values: Vec<u8> = {
+            let mut values: Vec<u8> = room::room(count * 2)?;
+            {
                 let mut table = sets.lock();
                 let set = table.checked(id).map_err(|_| EIDRM)?;
-                set.semaphores
-                    .iter()
-                    .flat_map(|s| (s.value as u16).to_le_bytes())
-                    .collect()
-            };
+                let of = |s: &Semaphore| (s.value as u16).to_le_bytes();
+                values.extend(set.semaphores.iter().flat_map(of));
+            }
             // `copy_to_user`: the values up to a fault.
             if c.copy_out(arg, &values) < values.len() {
                 return Err(Errno::EFAULT);
@@ -1076,17 +1086,10 @@ fn main(c: &Context<'_>, id: i32, n: i32, cmd: i32, arg: u64) -> Result<u64, Err
             Ok(0)
         }
         SETALL => {
-            let mut bytes = vec![0u8; count * 2];
-            c.mem
-                .read(GuestAddr(arg), &mut bytes)
-                .map_err(|_| Errno::EFAULT)?;
-            let values: Vec<i32> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| i32::from(u16::from_le_bytes([b[0], b[1]])))
-                .collect();
-            if values.iter().any(|&value| value > SEMVMX) {
+            let bytes = room::read(c, arg, count * 2)?;
+            let values = bytes.as_chunks::<2>().0.iter();
+            let values = values.map(|&b| i32::from(u16::from_le_bytes(b)));
+            if values.clone().any(|value| value > SEMVMX) {
                 return Err(Errno::ERANGE);
             }
             let pid = c.pid_space().keep(c.process.pid);
@@ -1178,7 +1181,7 @@ mod tests {
                 })
                 .collect(),
             undos: BTreeMap::new(),
-            queues: Queues::new(values.len()),
+            queues: Queues::new(values.len()).unwrap(),
         }
     }
     fn values(set: &Set) -> Vec<i32> {
@@ -1476,7 +1479,7 @@ mod tests {
             let id = t.ids.allocate(&t.sets, SEMMNI).unwrap();
             let mut s = set(&[5, 1]);
             s.id = id;
-            list.join(&table, &mut s);
+            list.join(&table, &mut s).unwrap();
             s.undos.insert(list.number, vec![-9, 3]);
             t.sets.insert(ipc::index(id), s);
         }

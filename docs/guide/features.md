@@ -2097,8 +2097,9 @@ kernel.
   defaults `SEMMSL` 32000, `SEMMNS` 1024000000, `SEMOPM` 500 and `SEMMNI`
   32000; `SEMVMX` 32767 is fixed), which `semget`, the semaphores of all
   sets and `semop` keep to (`semopm` compared unsigned, so a negative one
-  bounds nothing); a set's IDs are
-  given out as a segment's. `semctl` has `IPC_STAT`, `IPC_SET`, `IPC_RMID`,
+  bounds nothing). Whatever they allow, a set or a call's operations over
+  `INT_MAX` bytes in Linux are `ENOMEM`, and so is one the host has no memory
+  for. A set's IDs are given out as a segment's. `semctl` has `IPC_STAT`, `IPC_SET`, `IPC_RMID`,
   `IPC_INFO`, `SEM_INFO`, `SEM_STAT`, `SEM_STAT_ANY`, `GETVAL`, `SETVAL`,
   `GETALL`, `SETALL`, `GETPID` (in the caller's PID namespace, still once
   that process is reaped, as each semaphore keeps its `struct pid`, the
@@ -2126,7 +2127,8 @@ kernel.
   `ipc/msg.c`) and the namespace's limits of `/proc/sys/kernel` (Linux's
   defaults `MSGMAX` 8192, `MSGMNB` 16384, `MSGMNI` 32000): a message's
   size, the bytes a new queue holds and that `IPC_SET` may give without
-  `CAP_SYS_RESOURCE`, and the number of queues. A queue holds as many bytes as its `msg_qbytes`, and as
+  `CAP_SYS_RESOURCE`, and the number of queues. A message the host has no
+  memory for is `ENOMEM`. A queue holds as many bytes as its `msg_qbytes`, and as
   many messages; a send to a full one waits, unless `IPC_NOWAIT`
   (`EAGAIN`), in the queue's list of senders until a receive or `IPC_SET`
   makes room for its message, the queue is removed (`EIDRM`) or a signal

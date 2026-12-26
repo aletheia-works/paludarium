@@ -37,6 +37,7 @@ use crate::bpf_info::Asked;
 use crate::bpf_log::{Log, Place, Refusal};
 use crate::bpf_trie::{self, Trie};
 use crate::bpf_verifier::{MAP_MEMBERS_END, MAP_SIZE, map_member_offset};
+use crate::room;
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_mmu::SharedPages;
@@ -174,6 +175,10 @@ fn copy(cell: &Cell) -> Vec<u8> {
     lock(cell).to_vec()
 }
 
+/// The largest value of an array that is not mappable to be kept in one
+/// piece: a value may have gigabytes.
+const LARGE_VALUE: u32 = 1 << 20;
+
 /// An array's values.
 enum Values {
     /// By index: those never written or pointed at are zeros.
@@ -181,7 +186,9 @@ enum Values {
     /// A mappable array's (`BPF_F_MMAPABLE`), one each `round_up(value_size,
     /// 8)` bytes from the start of the pages its mappings show, as Linux's
     /// `array->value` is page-aligned for `array_map_mmap`. A page no one
-    /// has written or touched has no contents yet, and reads as zeros.
+    /// has written or touched has no contents yet, and reads as zeros. An
+    /// array of values above [`LARGE_VALUE`] has pages too, so that a value
+    /// takes only what is written of it.
     Pages(Pages),
 }
 
@@ -1072,7 +1079,7 @@ fn empty(
         elements: Mutex::new(if kind == TYPE_BLOOM_FILTER {
             Elements::Bloom(bloom(max_entries, map_extra, u32::from_le_bytes(seed)))
         } else {
-            elements(kind, key_size, max_entries, flags, cpus)
+            elements(kind, (key_size, value_size), max_entries, flags, cpus)
         }),
     })
 }
@@ -1105,9 +1112,17 @@ fn bloom_size(max_entries: u32, extra: u64) -> u64 {
 }
 
 /// A new map's elements: none.
-fn elements(kind: u32, key_size: u32, max_entries: u32, flags: u32, cpus: u64) -> Elements {
+fn elements(
+    kind: u32,
+    (key_size, value_size): (u32, u32),
+    max_entries: u32,
+    flags: u32,
+    cpus: u64,
+) -> Elements {
     match kind {
-        TYPE_ARRAY if flags & flag::MMAPABLE != 0 => Elements::Array(Values::Pages(Pages::new())),
+        TYPE_ARRAY if flags & flag::MMAPABLE != 0 || value_size > LARGE_VALUE => {
+            Elements::Array(Values::Pages(Pages::new()))
+        }
         TYPE_ARRAY => Elements::Array(Values::Cells(BTreeMap::new())),
         TYPE_ARRAY_OF_MAPS | TYPE_HASH_OF_MAPS | TYPE_PROG_ARRAY => Elements::Maps(BTreeMap::new()),
         TYPE_LPM_TRIE => Elements::Trie(Box::new(Trie::new(key_size, max_entries))),
@@ -1520,11 +1535,7 @@ fn element(base: u64, i: u32, size: u32) -> u64 {
 pub(crate) fn read_bytes(c: &Context<'_>, at: u64, len: u32) -> Result<Vec<u8>, Errno> {
     let len = len as usize;
     c.copy_checked(at, len, false)?;
-    let mut bytes = vec![0; len];
-    c.mem
-        .read(GuestAddr(at), &mut bytes)
-        .map_err(|_| Errno::EFAULT)?;
-    Ok(bytes)
+    room::read(c, at, len)
 }
 
 /// `__bpf_copy_key`'s copy of a key (`EFAULT` for one that cannot be
@@ -1594,7 +1605,7 @@ impl Map {
                         .get(&i)
                         .map_or_else(|| vec![0; self.value_size as usize], copy),
                     Values::Pages(pages) => {
-                        let mut value = vec![0; self.value_size as usize];
+                        let mut value = room::filled(self.value_size as usize, || 0)?;
                         pages.load(self.value_at(i), &mut value);
                         value
                     }
@@ -2226,7 +2237,7 @@ impl Map {
         }
         sized(key, self.key_size)?;
         sized(value, self.value_size)?;
-        self.set(key, value.to_vec(), flags)
+        self.set(key, room::copied(value)?, flags)
     }
     /// `bpf_map_delete_elem`: an array's, a queue's and a stack's are
     /// `EINVAL`, a bloom filter's `EOPNOTSUPP`; a map of maps' only its
@@ -2244,7 +2255,7 @@ impl Map {
             return Err(Errno::EINVAL);
         }
         sized(value, self.value_size)?;
-        self.set(&[], value.to_vec(), flags)
+        self.set(&[], room::copied(value)?, flags)
     }
     /// `bpf_map_pop_elem`: a queue's oldest or a stack's newest, taken out
     /// into `out`, which is zeros with `ENOENT` for none; a bloom filter's
@@ -2362,15 +2373,28 @@ fn lookup(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
 /// up to the page that faults and `EFAULT`, as `map_lookup_elem`'s
 /// `copy_to_user`. A first byte that cannot be written is `EFAULT` before
 /// the value is made, as nothing of it would be written, so that a large
-/// array element that was never written costs nothing to refuse; past
-/// `holds`, making it fails for no map that comes here.
+/// array element that was never written costs nothing to refuse. A value in
+/// pages is copied a piece at a time, however large it is.
 fn copy_value(c: &Context<'_>, map: &Map, key: &[u8], at: u64) -> Result<(), Errno> {
     map.holds(key)?;
     if map.value_size > 0 {
         c.copy_checked(at, 1, true)?;
     }
-    let value = map.get(key)?;
-    copy_partly(c, at, &value)
+    let pages = match &*map.elements() {
+        Elements::Array(Values::Pages(pages)) => Some(pages.clone()),
+        _ => None,
+    };
+    let Some(pages) = pages else {
+        return copy_partly(c, at, &map.get(key)?);
+    };
+    let (start, len) = (map.value_at(index(key)), u64::from(map.value_size));
+    let mut piece = room::filled(len.min(1 << 16) as usize, || 0)?;
+    for done in (0..len).step_by(piece.len().max(1)) {
+        let some = piece.len().min((len - done) as usize);
+        pages.load(start + done, &mut piece[..some]);
+        copy_partly(c, at.wrapping_add(done), &piece[..some])?;
+    }
+    Ok(())
 }
 
 /// `BPF_MAP_UPDATE_ELEM`, as Linux's `map_update_elem`.
@@ -2791,13 +2815,16 @@ pub(crate) fn mmap(
         .checked_next_multiple_of(PAGE_SIZE)
         .and_then(|len| offset.checked_add(len));
     let pages = match &*map.elements() {
-        Elements::Array(Values::Pages(pages)) if end.is_some_and(|end| end <= size) => pages
-            .with_source(Arc::new(Mapped {
+        Elements::Array(Values::Pages(pages))
+            if map.flags & flag::MMAPABLE != 0 && end.is_some_and(|end| end <= size) =>
+        {
+            pages.with_source(Arc::new(Mapped {
                 map: Arc::clone(map.map()),
                 size,
                 writes,
                 _opener: opener,
-            })),
+            }))
+        }
         _ => return Err(Errno::EINVAL),
     };
     if writes {
@@ -2980,7 +3007,10 @@ const LISTS: usize = 5;
 struct Lru {
     /// Each list's elements by stamp.
     lists: [BTreeMap<i64, usize>; LISTS],
-    /// Each element's list and stamp on it.
+    /// The free elements that never held a key, which go after all others:
+    /// they take no room until then.
+    unused: usize,
+    /// Each other element's list and stamp on it.
     on: Vec<(List, i64)>,
     /// The next front's stamp.
     front: i64,
@@ -3012,19 +3042,19 @@ const PER_CPU_LOOKS: usize = 4;
 const PER_CPU_TAKES: usize = 4;
 
 impl Lru {
-    /// Every element free, the last one first. A common LRU has all of
-    /// them and makes half a CPU's share free at a time, from 1 to 128;
+    /// Every element free and unused. A common LRU has all of them and makes half a CPU's share free at a time, from 1 to 128;
     /// with lists for each CPU there is this one's share.
     fn new(max_entries: u32, cpus: u64, per_cpu: bool) -> Lru {
         let share = (u64::from(max_entries) / cpus.max(1)) as usize;
         let elements = if per_cpu { share } else { max_entries as usize };
-        let mut lru = Lru {
+        Lru {
             lists: Default::default(),
-            on: vec![(List::Free, 0); elements],
+            unused: elements,
+            on: Vec::new(),
             front: 0,
-            referenced: vec![false; elements],
-            keys: vec![Vec::new(); elements],
-            values: vec![None; elements],
+            referenced: Vec::new(),
+            keys: Vec::new(),
+            values: Vec::new(),
             table: BTreeMap::new(),
             cursor: None,
             looks: if per_cpu { PER_CPU_LOOKS } else { COMMON_LOOKS },
@@ -3039,12 +3069,23 @@ impl Lru {
             } else {
                 List::Pending
             },
-        };
-        for i in 0..elements {
-            lru.on[i] = (List::Free, i64::MAX);
-            lru.put(i, List::Free);
         }
-        lru
+    }
+
+    /// A free element that never held a key, on no list yet.
+    fn first_use(&mut self) -> Option<usize> {
+        self.unused = self.unused.checked_sub(1)?;
+        // No element on a list has that stamp.
+        self.on.push((List::Free, i64::MAX));
+        self.referenced.push(false);
+        self.keys.push(Vec::new());
+        self.values.push(None);
+        Some(self.on.len() - 1)
+    }
+
+    /// Whether the list new keys' elements are taken from has none.
+    fn none_ready(&self) -> bool {
+        self.len(self.ready) == 0 && (self.ready != List::Free || self.unused == 0)
     }
 
     fn list(&self, list: List) -> &BTreeMap<i64, usize> {
@@ -3173,15 +3214,20 @@ impl Lru {
 
     /// An element for a new key, which may evict another.
     fn take_free(&mut self) -> Option<usize> {
-        if self.ready == List::Free || self.len(self.ready) == 0 {
+        if self.ready == List::Free || self.none_ready() {
             for i in self.oldest(List::Pending, usize::MAX) {
                 self.sort(i);
             }
             self.look_over();
         }
-        if self.len(self.ready) == 0 {
+        if self.none_ready() {
             let free = self.list(List::Free).values();
-            let free: Vec<usize> = free.take(self.takes).copied().collect();
+            let mut free: Vec<usize> = free.take(self.takes).copied().collect();
+            while free.len() < self.takes
+                && let Some(i) = self.first_use()
+            {
+                free.push(i);
+            }
             let lacking = self.takes - free.len();
             for i in free {
                 self.put(i, self.ready);
@@ -3192,7 +3238,7 @@ impl Lru {
         }
         // Where none was free, one key in use at least was given up: none is
         // pending by then. (Linux takes another CPU's pending one last.)
-        let i = self.front_of(self.ready)?;
+        let i = self.front_of(self.ready).or_else(|| self.first_use())?;
         self.refile(i, self.arrivals);
         Some(i)
     }
@@ -3296,7 +3342,7 @@ mod tests {
             inner: None,
             owner: Mutex::new(None),
             users: std::sync::atomic::AtomicUsize::new(0),
-            elements: Mutex::new(elements(kind, 4, max_entries, flags, 2)),
+            elements: Mutex::new(elements(kind, (4, value_size), max_entries, flags, 2)),
         }
     }
 
@@ -3393,6 +3439,44 @@ mod tests {
         for kind in [TYPE_HASH, TYPE_LRU_HASH, TYPE_QUEUE, TYPE_STACK] {
             assert_eq!(map(kind, 2).hash(), None, "{kind}");
         }
+    }
+
+    /// Linux takes the memory of all of an LRU hash's elements at once; the
+    /// host is asked for those that were used, whatever `max_entries` is.
+    #[test]
+    fn an_lru_hash_takes_room_for_the_elements_it_used() {
+        for flags in [0, flag::NO_COMMON_LRU] {
+            let m = shaped(TYPE_LRU_HASH, 1 << 31, 8, flags, &Arc::default(), 1);
+            for key in 0..300u32 {
+                m.set(&key.to_le_bytes(), vec![1; 8], 0).unwrap();
+            }
+            assert_eq!(m.len(), 300);
+            let used = match &*m.elements() {
+                Elements::Lru(lru) => (lru.on.len(), lru.unused),
+                _ => unreachable!(),
+            };
+            // A common one makes 128 free at a time.
+            let all = if flags == 0 { 1 << 31 } else { 1 << 30 };
+            let taken = if flags == 0 { 384 } else { 300 };
+            assert_eq!(used, (taken, all - taken), "{flags}");
+        }
+    }
+
+    /// A value above [`LARGE_VALUE`] is in pages, as a mappable array's.
+    #[test]
+    fn a_large_value_takes_room_for_what_is_written_of_it() {
+        let m = shaped(TYPE_ARRAY, 2, 1 << 30, 0, &Arc::default(), 1);
+        let one = 1u32.to_le_bytes();
+        let value = m.prog_lookup(&one).unwrap();
+        value.write(1 << 29, &[1, 2, 3]).unwrap();
+        let mut got = [9; 4];
+        value.read((1 << 29) - 1, &mut got).unwrap();
+        assert_eq!(got, [0, 1, 2, 3]);
+        assert_eq!(value.write((1 << 30) - 2, &[1; 3]), Err(Errno::EFAULT));
+        let zero = m.prog_lookup(&0u32.to_le_bytes()).unwrap();
+        zero.read(1 << 29, &mut got).unwrap();
+        assert_eq!(got, [0; 4]);
+        assert!(matches!(&*m.elements(), Elements::Array(Values::Pages(_))));
     }
 
     #[test]
@@ -3746,7 +3830,7 @@ mod tests {
             1,
         );
         trie.key_size = 8;
-        *trie.elements() = elements(TYPE_LPM_TRIE, 8, max_entries, trie.flags, 2);
+        *trie.elements() = elements(TYPE_LPM_TRIE, (8, 8), max_entries, trie.flags, 2);
         trie
     }
 
@@ -3786,7 +3870,7 @@ mod tests {
             let flags = flag::NO_PREALLOC;
             let mut trie = shaped(TYPE_LPM_TRIE, 4, value, flags, &Arc::default(), 1);
             trie.key_size = 4 + data;
-            *trie.elements() = elements(TYPE_LPM_TRIE, 4 + data, 4, trie.flags, 2);
+            *trie.elements() = elements(TYPE_LPM_TRIE, (4 + data, 8), 4, trie.flags, 2);
             let key = [&(8 * data).to_le_bytes()[..], &vec![1; data as usize]].concat();
             trie.set(&key, vec![1; value as usize], 0).unwrap();
             assert_eq!(trie.memory(), bytes, "{data} and {value}");

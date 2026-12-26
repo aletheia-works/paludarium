@@ -134,24 +134,53 @@ fn what_a_bind_mount_shows_is_found_by_every_spelling() {
 }
 
 /// A call that removes what a bind mount shows is told so by any spelling of
-/// it: a list of the mounts marks it at once, and its last status is kept.
+/// it, in the mount's namespace and in another: a list of the mounts marks it
+/// at once, and its last status is kept.
 #[test]
 fn a_bind_mounts_source_is_removed_by_every_spelling() {
-    for call in ["unlink", "rename"] {
+    for (call, elsewhere) in [
+        ("unlink", false),
+        ("unlink", true),
+        ("rename", false),
+        ("rename", true),
+    ] {
         let (fs, _) = machine();
+        let other = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+        let by = if elsewhere { &other } else { &fs };
         put(&fs, "/data/file", b"shown");
         put(&fs, "/tmp/to", b"");
         fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
         put(&fs, "/data/file", b"longer than then");
         match call {
-            "unlink" => fs.unlink(b"/data/FILE", false).unwrap(),
-            _ => fs.rename(b"/data/FILE", b"/data/gone").unwrap(),
+            "unlink" => by.unlink(b"/data/FILE", false).unwrap(),
+            _ => by.rename(b"/data/FILE", b"/data/gone").unwrap(),
         }
         let root = fs.mounts().pop().unwrap().root;
         let deleted = root.ends_with(b"//deleted");
-        assert_eq!(deleted, call == "unlink", "{call}: {root:?}");
-        assert_eq!(fs.metadata(b"/tmp/to", true).unwrap().size, 16, "{call}");
+        assert_eq!(deleted, call == "unlink", "{call} {elsewhere}: {root:?}");
+        let size = fs.metadata(b"/tmp/to", true).unwrap().size;
+        assert_eq!(size, 16, "{call} {elsewhere}");
     }
+}
+
+/// A removal in a namespace of no mounts is walked only for what a bind mount
+/// of another shows, not for each name ever after.
+#[test]
+fn a_removal_walks_only_for_what_another_namespace_shows() {
+    let (fs, _) = machine();
+    let other = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+    for path in ["/data/file", "/tmp/kept", "/tmp/KEPT", "/tmp/to", "/tmp/on"] {
+        put(&fs, path, b"");
+    }
+    other.mount(b"/data/old", tmpfs(0)).unwrap();
+    other.bind(b"/tmp/kept", b"/tmp/on", false).unwrap();
+    assert!(!fs.may_be_shown(b"/data/plain"));
+    assert!(fs.may_be_shown(b"/tmp/kept") && !fs.may_be_shown(b"/tmp/KEPT"));
+    other.bind(b"/data/file", b"/tmp/to", false).unwrap();
+    assert!(fs.may_be_shown(b"/data/FILE") && !fs.may_be_shown(b"/data/plain"));
+    let id = other.target(b"/tmp/to").unwrap().id;
+    other.umount(id, false).unwrap();
+    assert!(!fs.may_be_shown(b"/data/FILE") && !fs.may_be_shown(b"/data/file"));
 }
 
 /// The host takes the new spelling on, and the mounts on and below the name

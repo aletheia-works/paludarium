@@ -73,6 +73,19 @@ impl Names {
             at = next;
         }
     }
+    /// Whether the directory of `path`, a name here, takes other spellings of
+    /// it.
+    pub(crate) fn takes_spellings(&self, base: &[u8], path: &[u8]) -> bool {
+        split(path)
+            .and_then(|(directory, name)| self.directory(base, directory)?.numbers.get(name))
+            .is_some_and(Option::is_some)
+    }
+    /// Whether a file named here has the number `number`: no other has a name
+    /// here by another spelling ([`Self::kept`]).
+    pub(crate) fn has_number(&self, number: u64) -> bool {
+        let mut there = self.directories.values().flat_map(HashMap::values);
+        there.any(|directory| directory.named.contains_key(&number))
+    }
     /// The name here that `path`, a file whose number is `number`, has by
     /// another spelling: the host lists the two as one, where it lists each
     /// of a file's links.

@@ -2142,28 +2142,56 @@ impl NamespacedFs {
         }
         gone
     }
-    /// The bind mounts, of every table, whose root is the file at `path`,
-    /// which a call is to remove or replace, and its status once it did.
-    fn losing(&self, path: &[u8]) -> Option<(FileStat, Vec<Arc<LastSeen>>)> {
+    /// Whether a bind mount may show the file at `path`, told without a walk:
+    /// by its last name, or, where the host may take that for the name of a
+    /// mount's root, by the file's number.
+    fn may_be_shown(&self, path: &[u8]) -> bool {
         if !self.table.numbers.binds.load(Ordering::SeqCst) {
-            return None;
+            return false;
         }
-        // Most names removed are no mount's root, which needs no walk to tell
-        // unless a host may take the two for one name.
-        let name = last_name(path).filter(|_| !self.spellings().any());
-        let named = |e: &Entry| e.token.last.get().is_some() && last_name(&e.root) == name;
-        let tables = self.table.numbers.tables();
-        if name.is_some() && !(tables.iter()).any(|t| t.table().snapshot().iter().any(named)) {
+        let name = last_name(path);
+        let names = self.names();
+        let mut spelled = false;
+        for table in self.table.numbers.tables() {
+            for e in table.table().snapshot().iter() {
+                if e.token.last.get().is_none() {
+                    continue;
+                }
+                if name.is_none() || last_name(&e.root) == name {
+                    return true;
+                }
+                let known = names.as_ref().zip(e.base());
+                spelled |= known.is_some_and(|(names, base)| names.takes_spellings(base, &e.root));
+            }
+        }
+        let Some(names) = names.filter(|_| spelled) else {
+            return false;
+        };
+        match self.quick(&[path], || self.view.metadata(path, false)) {
+            Some(found) => found.is_ok_and(|stat| names.has_number(stat.inode)),
+            None => true,
+        }
+    }
+    /// [`Self::losing`] for a `path` that goes straight through: no mount here
+    /// is near it, but one of another namespace may show the file.
+    fn losing_elsewhere(&self, path: &[u8]) -> Option<(FileStat, Vec<Arc<LastSeen>>)> {
+        if !self.may_be_shown(path) {
             return None;
         }
         let entries = self.table.snapshot();
-        let loc = self
-            .walk_keeping(&entries, path, false, false, false)
-            .ok()?;
-        let on = self.entry(&entries, &loc);
+        let loc = self.walk_keeping(&entries, path, false, false, false);
+        self.losing(&entries, &loc.ok()?)
+    }
+    /// The bind mounts, of every table, whose root is the file at `loc`,
+    /// which a call is to remove, and its status once it did.
+    fn losing(&self, entries: &[Entry], loc: &Loc) -> Option<(FileStat, Vec<Arc<LastSeen>>)> {
+        if !self.table.numbers.binds.load(Ordering::SeqCst) {
+            return None;
+        }
+        let on = self.entry(entries, loc);
         let at = on.inside(&loc.path);
         let mut losing = Vec::new();
-        for table in tables {
+        for table in self.table.numbers.tables() {
             for e in table.table().snapshot().iter() {
                 if let Some(last) = e.token.last.get()
                     && e.root == at
@@ -2176,7 +2204,7 @@ impl NamespacedFs {
         if losing.is_empty() {
             return None;
         }
-        Some((less_one_name(self.lstat(&entries, &loc).ok()?), losing))
+        Some((less_one_name(self.lstat(entries, loc).ok()?), losing))
     }
     /// What [`Self::losing`] found is gone now.
     fn lost(losing: Option<(FileStat, Vec<Arc<LastSeen>>)>) {
@@ -5163,7 +5191,9 @@ impl HostFs for NamespacedFs {
     /// as Linux's `vfs_rmdir` and `vfs_unlink` find it
     /// `is_local_mountpoint`, once it is of the kind the call removes.
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno> {
-        let losing = self.losing(path);
+        let losing = (self.fast_for(path))
+            .then(|| self.losing_elsewhere(path))
+            .flatten();
         if let Some(out) = self.quick(&[path], || self.view.unlink(path, directory)) {
             return out.inspect(|()| Self::lost(losing));
         }
@@ -5176,6 +5206,7 @@ impl HostFs for NamespacedFs {
             return Err(EBUSY);
         }
         let (fs, at) = self.backing(&entries, &loc);
+        let losing = self.losing(&entries, &loc);
         fs.unlink(&at, directory).inspect(|()| Self::lost(losing))
     }
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {

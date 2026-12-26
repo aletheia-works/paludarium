@@ -3163,6 +3163,7 @@ fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         .iter()
         .rposition(|&b| b != b'/')
         .map_or(p.len(), |at| at + 1);
+    let (p, end) = out_by_dots(c, p, end);
     let through = through_magic_links(c, p[..end].to_vec())?;
     let landed = c.files.jumped(&through);
     // A link of `/dev` on the way (`/dev/fd/3`) is followed too, so the
@@ -3177,6 +3178,32 @@ fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     // The walk goes on from where a magic link led, as [`path`]'s does.
     c.files.jumps.borrow_mut().push((through.clone(), landed));
     Ok(through)
+}
+/// `p`, whose last name ends at `end`, from the root on if it begins with a way
+/// into `/proc` or `/dev` and up out of it again (`/proc/../tmp/m/f`), by no
+/// link that leads elsewhere.
+fn out_by_dots(c: &Context<'_>, mut p: Vec<u8>, end: usize) -> (Vec<u8>, usize) {
+    if c.files.root() != b"/" || !Generated::of(&p).kernels() || !goes_up_anywhere(&p[..end]) {
+        return (p, end);
+    }
+    let (mut at, mut depth) = (0, 0_usize);
+    while let Some(next) = p[at + 1..end].iter().position(|&b| b == b'/') {
+        let name = &p[at + 1..at + 1 + next];
+        at += 1 + next;
+        match name {
+            b"." => {}
+            b".." => depth = depth.saturating_sub(1),
+            _ => depth += 1,
+        }
+        if depth == 0 && name == b".." {
+            if generated_dots(c, &p[..at]).is_ok_and(|out| out == b"/") {
+                p.drain(..at);
+                return (p, end - at);
+            }
+            break;
+        }
+    }
+    (p, end)
 }
 /// [`path`], or [`name_path`] for an open that may make the file
 /// (`O_CREAT`, which `O_PATH` drops).
@@ -14224,6 +14251,13 @@ pub(crate) fn open_with(
                 {
                     return Err(Errno::ENOTDIR);
                 }
+                // `may_open` of one the kernel makes, whose status no walk has.
+                if flags & (O_PATH | O_NOATIME) == O_NOATIME
+                    && Generated::of(&p).kernels()
+                    && !crate::permissions::owner_or_capable(&c.process.credentials, &file.stat()?)
+                {
+                    return Err(Errno::EPERM);
+                }
                 Ok((PathOnly::of(file, flags), path))
             });
             let opened = opened.inspect(|_| {
@@ -17062,6 +17096,28 @@ fn generated_target_as(
 fn parent_of(path: &[u8]) -> &[u8] {
     let slash = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
     if slash == 0 { b"/" } else { &path[..slash] }
+}
+/// [`crate::permissions::Walked::searched`] of a call.
+pub(crate) fn searched_as_a_process(
+    c: &Context<'_>,
+    at: &paludarium_vfs::GeneratedAt,
+) -> Result<bool, Errno> {
+    if !in_proc(&at.file) {
+        return Ok(false);
+    }
+    let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
+    crate::proc_mounts::viewing(view, || match task_path(c, &at.file) {
+        // Of one that is gone the call tells.
+        Some(path) => match tasks::find(c, &path) {
+            Ok(task) => tasks::searched(c, &task, &path).map(|()| true),
+            Err(_) => Ok(true),
+        },
+        // The caller's own, which no such path is.
+        None => {
+            let name = at.file.rsplit(|&b| b == b'/').next();
+            Ok(name.is_some_and(|name| matches!(name, b"fd" | b"fdinfo" | b"map_files")))
+        }
+    })
 }
 /// [`crate::permissions::Walked::led`] of a call: as the call's own walk goes
 /// on ([`through_generated_links`]), so that the directories and the file it

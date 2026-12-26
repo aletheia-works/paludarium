@@ -2307,8 +2307,7 @@ still follow 7.0 and are moving to master
   root, may find nothing (`ENOENT`). A path without
   those flags that leaves the kernel's own `/proc` by `..` for such a file
   system (`/proc/../tmp/p`) is `EACCES` where only the second refuses the
-  caller (`EOPNOTSUPP` by way of `sysvipc`), and so is one through a bind
-  mount of the caller's own `fd`, where Linux opens both. Where one proc file
+  caller (`EOPNOTSUPP` by way of `sysvipc`), where Linux opens it. Where one proc file
   system is mounted on another at `/proc`, a covered one that is closed to the
   caller still refuses it (`EACCES`). An open without `RESOLVE_*` flags from a
   descriptor of a third, mounted elsewhere, may reach the one on `/proc`, and an

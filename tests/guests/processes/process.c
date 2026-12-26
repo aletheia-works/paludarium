@@ -43833,7 +43833,8 @@ static void procm_refused_first(const char *dir, pid_t pid) {
             for (int m = 0; m < 3; m++) printf(" %d", procm_open(path, makes[m]));
             printf("\n");
         }
-        /* `..` out of it is left out: it is not refused yet. */
+        /* `..` out of it, without the flags alone: with them it is not found. */
+        printf("first below ..: %d\n", nsy_openat2(below, "..", O_RDONLY, 0));
         static const char *from[] = {"version", ".", "sysvipc/.."};
         for (int n = 0; n < 3; n++) {
             printf("first below %s:", from[n]);

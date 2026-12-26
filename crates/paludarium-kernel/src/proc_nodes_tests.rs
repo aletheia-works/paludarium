@@ -2543,6 +2543,7 @@ fn a_walk_up_out_of_a_mount_asks_for_each_directory_and_the_file() {
         ("/proc", "/tmp/x/m", ".."),
         ("/proc", "/tmp/x/m/sys/kernel", "../../.."),
         ("/proc/sys", "/tmp/x/m/kernel", "../.."),
+        ("/proc/self/fd", "/tmp/x/m", ".."),
         ("/dev", "/tmp/x/m", ".."),
         ("/dev/pts", "/tmp/x/m", ".."),
         ("", "/proc", "../tmp/x"),
@@ -2631,6 +2632,126 @@ fn a_walk_up_out_of_a_mount_asks_for_each_directory_and_the_file() {
                         let from = format!("{source} {folder} {by_cwd}");
                         wrong.push(format!("{from} {call} {args:?} {name}: {up}, not {plain}"));
                     }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
+
+/// The kernel's files are asked of through a mount that shows them as in `/proc`
+/// and `/dev`, by the whole path and from a folder there.
+#[test]
+fn the_kernels_files_ask_the_same_through_a_mount() {
+    const HERE: u64 = (-100i64) as u64;
+    const NOATIME: u64 = 0o1000000;
+    const PROC: &[&str] = &[
+        ".",
+        "version",
+        "none",
+        "self",
+        "self/comm",
+        "self/environ",
+        "self/none",
+        "self/fd",
+        "self/fd/0",
+        "self/fd/.",
+        "sys/kernel/hostname",
+        "sys/kernel/none",
+        "sys/none",
+    ];
+    const DEV: &[&str] = &[
+        ".",
+        "null",
+        "new",
+        "pts",
+        "pts/0",
+        "pts/none",
+        "ptmx",
+        "added",
+        "added/f",
+        "added/g",
+        "added/new",
+        "shut/f",
+    ];
+    let mut wrong = Vec::new();
+    for (kernels, names) in [
+        ("/proc", PROC),
+        ("/proc/self/fd", &[".", "0", "none"]),
+        ("/proc/sys/kernel", &[".", "hostname", "none"]),
+        ("/dev", DEV),
+        ("/dev/pts", &[".", "0", "none", "ptmx"]),
+    ] {
+        for (call, args) in [
+            (257, [0, 0]),
+            (257, [0o2, 0]),
+            (257, [0o101, 0o600]),
+            (257, [0o301, 0o600]),
+            (257, [0o1001, 0]),
+            (257, [NOATIME, 0]),
+            (269, [4, 0]),
+            (269, [2, 0]),
+            (268, [0o777, 0]),
+            (258, [0o755, 0]),
+            (263, [0, 0]),
+            (263, [0x200, 0]),
+        ] {
+            for name in names {
+                let mut answers = Vec::new();
+                for way in [
+                    "its own",
+                    "whole",
+                    "out of proc",
+                    "from a folder",
+                    "from here",
+                ] {
+                    let mut e = Env::new();
+                    let terminal = e.on(OPEN, "/dev/ptmx", [0o402, 0]);
+                    assert!(terminal >= 0);
+                    for (dir, mode) in [
+                        ("/tmp/seen", 0o755),
+                        ("/dev/added", 0o755),
+                        ("/dev/shut", 0),
+                    ] {
+                        assert_eq!(e.on(MKDIR, dir, [mode, 0]), 0);
+                    }
+                    for (file, mode) in [
+                        ("/dev/added/f", 0o600),
+                        ("/dev/added/g", 0o666),
+                        ("/dev/shut/f", 0o666),
+                    ] {
+                        let fd = e.on(OPEN, file, [0o101, mode]) as u64;
+                        assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+                        assert_eq!(e.on(CHMOD, file, [mode, 0]), 0);
+                    }
+                    let (from, at) = (e.put(4, kernels), e.put(5, "/tmp/seen"));
+                    // With the mounts in it.
+                    assert_eq!(e.call(MOUNT, [from, at, 0, 4096 | 16384, 0]), 0);
+                    let (dir, path) = match way {
+                        "its own" => (HERE, format!("{kernels}/{name}")),
+                        "whole" => (HERE, format!("/tmp/seen/{name}")),
+                        "out of proc" => (HERE, format!("/proc/../tmp/seen/{name}")),
+                        "from a folder" => {
+                            let fd = e.on(OPEN, "/tmp/seen", [0o200000, 0]);
+                            (fd as u64, (*name).to_owned())
+                        }
+                        _ => {
+                            assert_eq!(e.on(80, "/tmp/seen", [0, 0]), 0);
+                            (HERE, (*name).to_owned())
+                        }
+                    };
+                    become_user(&mut e, 1000);
+                    let at = e.put(0, &path);
+                    answers.push(e.call(call, [dir, at, args[0], args[1], 0]).min(0));
+                }
+                // Only its owner keeps a file's times, and of these the user
+                // owns its process's alone.
+                let kept = (call, args[0]) == (257, NOATIME)
+                    && answers[0] == 0
+                    && (kernels != "/proc" || !name.starts_with("self"))
+                    && kernels != "/proc/self/fd";
+                if kept || answers.iter().any(|got| *got != answers[0]) {
+                    wrong.push(format!("{kernels} {name} {call} {args:?}: {answers:?}"));
                 }
             }
         }

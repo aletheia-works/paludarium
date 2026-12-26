@@ -5,7 +5,7 @@
 //! dentry), the trailing slashes, the permission to write the directory
 //! (`may_create`, `may_delete`) and then the directory's operation, which
 //! procfs and devpts do not have (`EPERM`, and `EOPNOTSUPP` for a new
-//! regular file of devpts, as on master, 48bcdb86d9ff).
+//! regular file or directory of devpts, as on master, 48bcdb86d9ff).
 //!
 //! The directory's permission is procfs's own: a process's directory and
 //! a thread's are immutable (`S_IMMUTABLE`, `EPERM` before any mode), a
@@ -222,10 +222,21 @@ fn writable_mount(c: &Context<'_>, name: &Name) -> Result<(), Errno> {
     }
 }
 
+/// The lookup in `/dev/pts` of a name longer than any (`ENAMETOOLONG`),
+/// which procfs only does not have.
+fn fits(name: &Name) -> Result<(), Errno> {
+    let last = name.path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    if name.holder == Holder::Devpts && last.len() > 255 {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    Ok(())
+}
+
 /// The lookup of the name in its directory: its file, none for one that is
 /// not there in `/dev` or `/dev/pts` (a negative dentry), and `ENOENT` in
 /// `/proc`, whose lookups find only what is there.
 fn looked_up(c: &Context<'_>, name: &Name) -> Result<Option<FileStat>, Errno> {
+    fits(name)?;
     let found = match generated_stat(c, &name.path, false) {
         Err(Errno::ENOENT) if name.holder == Holder::Devpts => return Ok(None),
         found => found?,
@@ -393,10 +404,10 @@ fn made(c: &Context<'_>, name: &Name, new: New, request: u64) -> Result<(), Errn
     // `may_create_dentry`, then devpts has no operation to make a name.
     allowed(c, &name.dir, &dir, MAY_WRITE | MAY_EXEC)?;
     if name.holder == Holder::Devpts {
-        return Err(if new == New::File {
-            Errno::EOPNOTSUPP
-        } else {
+        return Err(if new == New::Other {
             Errno::EPERM
+        } else {
+            Errno::EOPNOTSUPP
         });
     }
     Ok(())
@@ -810,6 +821,7 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> 
         if name.trailing {
             return Err(Errno::EISDIR);
         }
+        fits(&name)?;
         let found = match generated_stat(c, &name.path, follow) {
             Err(Errno::ENOENT) if name.holder == Holder::Devpts => None,
             found => found?,

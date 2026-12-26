@@ -1193,7 +1193,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （17fb63b1b3a3）、番地から読む値がある（5cd0f5e2c7de）、構造体と配列をほかの型より先に見る
   （9867cc99fb19）です。7.4 の答えが違うものは 7.4 と比べず、比べられる 7.5 が出るまでは単体テストで
   確かめます。値が 8 バイトの境目から始まらない `BPF_MAP_TYPE_LPM_TRIE` のメモリ（6856b42055e0）と、
-  BPF ファイルシステム、`/sys`、`/dev/pts` の新しい普通のファイル（7.4 の `EACCES` に対して `EOPNOTSUPP`、48bcdb86d9ff）も同じです。プログラムの `BPF_OBJ_GET_INFO_BY_FD` は、テストのマシンがプログラムを
+  BPF ファイルシステム、`/sys`、`/dev/pts` の新しい普通のファイル（7.4 の `EACCES` に対して `EOPNOTSUPP`）、`/sys`、`/dev/pts`、`/dev/mqueue` の
+  新しいディレクトリ（7.4 の `EPERM` に対して `EOPNOTSUPP`、48bcdb86d9ff）も同じです。プログラムの `BPF_OBJ_GET_INFO_BY_FD` は、テストのマシンがプログラムを
   コンパイルするのに対し、JIT のないカーネルのものです。`jited_prog_len` は 0 で、どのプログラムも
   関数一つです（カーネルのシンボル、関数の長さ、tag が一つずつ。テストのマシンは呼び出しのある
   プログラムの関数をそれぞれ数えます）。`jited_ksyms` と `jited_func_lens` は、求められると、
@@ -1516,7 +1517,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   どう抑えているかを示します。
 - **sysfs（実装中）**：`/sys` には補助の時計のスイッチ、どの CPU があるか
   （`/sys/devices/system/cpu`。[機能](./features.md)を参照）と、そこまでのディレクトリーしか
-  ありません。ほかの名前は `ENOENT` です。Linux には sysfs のすべてがあります。CPU の
+  ありません。ほかの名前は `ENOENT` です。Linux には sysfs のすべてがあります。255 バイトより
+  長い名前は `ENAMETOOLONG` ですが、Linux はほかの名前と同じように探します。CPU の
   ディレクトリーのうち `modalias`、`uevent`、`crash_hotplug`、`cpufreq`、`cpuidle`、
   `hotplug`、`power`、`smt`、`vulnerabilities` はまだなく、CPU ごとのディレクトリーには
   `online` と `cpu_capacity` しかありません。そこで CPU をオフにすると `EBUSY` です。ほかの

@@ -1366,8 +1366,8 @@ static int case_lpm(void) {
     }
     printf(" end %ld\n", r);
     close(fd);
-    /* Of as many bytes of data as leave no padding before the value, with
-       which master after 7.4 takes otherwise (6856b42055e0). */
+    /* Of sizes of data that take as much on 7.4 as on master after it, which
+       takes otherwise for the others (6856b42055e0). */
     for (uint32_t data = 8; data <= 256; data *= 2) {
         static unsigned char bytes[260];
         fd = make(TYPE_LPM_TRIE, 4 + data, 5, 2, F_NO_PREALLOC);
@@ -1984,7 +1984,37 @@ static int case_pin(void) {
        tests have it. */
     say("creat there %ld", TRY(open(in("fs/m"), O_CREAT | O_WRONLY, 0644)));
     say("creat excl there %ld", TRY(open(in("fs/m"), O_CREAT | O_EXCL | O_WRONLY, 0644)));
-    say("creat in none %ld", TRY(open(in("fs/none/f"), O_CREAT | O_WRONLY, 0644)));
+    /* Below a file, by links to one and to nothing, and of too long a name:
+       what the walk answers, before what is not made there. */
+    static char deep[256 + 1];
+    memset(deep, 'x', 256);
+    static const char *const files[][2] = {
+        {"fs", "m"}, {"/sys", "devices/system/cpu/online"}, {"/dev/pts", "ptmx"}, {"/proc", "uptime"}};
+    for (unsigned k = 0; k < 4; k++) {
+        const char *at = k ? files[k][0] : in("fs");
+        char parents[5][300], name[600];
+        snprintf(parents[0], sizeof parents[0], "%s/%s", at, files[k][1]);
+        snprintf(parents[1], sizeof parents[1], "%s/none", at);
+        snprintf(parents[2], sizeof parents[2], "%s/to-file", pin_base);
+        snprintf(parents[3], sizeof parents[3], "%s/to-none", pin_base);
+        snprintf(parents[4], sizeof parents[4], "%s", at);
+        if (symlink(parents[0], parents[2]) || symlink(parents[1], parents[3])) return 1;
+        for (unsigned p = 0; p < 5; p++) {
+            /* sysfs looks a name of any length up, and paludarium refuses it
+               first (limitations.md). */
+            if (k == 1 && p == 4) continue;
+            snprintf(name, sizeof name, "%s/%s", parents[p], p == 4 ? deep : "new");
+            printf("below %s, %u:", files[k][0], p);
+            printf(" %ld", TRY(open(name, O_CREAT | O_WRONLY, 0644)));
+            printf(" %ld", TRY(open(name, O_CREAT | O_EXCL | O_WRONLY, 0644)));
+            printf(" %ld", TRY(mknod(name, S_IFREG | 0644, 0)));
+            printf(" %ld", TRY(mknod(name, S_IFIFO | 0644, 0)));
+            printf(" %ld", TRY(mkdir(name, 0755)));
+            printf(" %ld\n", TRY(symlink("x", name)));
+        }
+        unlink(parents[2]);
+        unlink(parents[3]);
+    }
     say("tmpfile %ld", TRY(open(in("fs"), O_TMPFILE | O_WRONLY, 0644)));
     say("fifo %ld", TRY(mknod(in("fs/q"), S_IFIFO | 0644, 0)));
     say("dotted dir %ld", TRY(mkdir(in("fs/a.b"), 0755)));

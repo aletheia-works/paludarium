@@ -6411,7 +6411,8 @@ kernel.
   lookup (procfs finds no name it does not have, `ENOENT`, where a name
   that is there is `EEXIST` to make), the trailing slash (`ENOTDIR`,
   `EISDIR`), the permission to write the directory and then `EPERM`
-  (`EOPNOTSUPP` for a new regular file of devpts, and of `/sys`), as
+  (`EOPNOTSUPP` for a new regular file or directory of devpts, of `/sys`
+  and, for a directory, of `/dev/mqueue`), as
   procfs and devpts have no such operation, nor here the kernel's own
   names in `/dev` (a name root adds there goes on as on any file system);
   `link` and `rename` between

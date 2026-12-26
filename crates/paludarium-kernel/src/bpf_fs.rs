@@ -81,13 +81,23 @@ pub(crate) fn may_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errn
         if on_bpffs(c, p, true).is_some() {
             return Err(Errno::EOPNOTSUPP);
         }
-    } else if flags & O_CREAT != 0
-        && c.files.fs().metadata(p, true).is_err()
-        && makes_no_files(c, p)
-    {
-        return Err(Errno::EOPNOTSUPP);
+    } else if flags & O_CREAT != 0 {
+        return may_make(c, p, true);
     }
     Ok(())
+}
+
+/// What a BPF file system answers to a call that makes the regular file `p`
+/// when it is not there: the error of the walk to it (`ENOTDIR` below a
+/// file, `ENAMETOOLONG`), or else `EOPNOTSUPP`. `follow` as for the call.
+pub(crate) fn may_make(c: &Context<'_>, p: &[u8], follow: bool) -> Result<(), Errno> {
+    if on_bpffs(c, &split(p).0, true).is_none() {
+        return Ok(());
+    }
+    match c.files.fs().metadata(p, follow) {
+        Err(Errno::ENOENT) if makes_no_files(c, p) => Err(Errno::EOPNOTSUPP),
+        found => found.map(|_| ()),
+    }
 }
 
 /// Whether the directory that would hold the new name `p` is a BPF file
@@ -97,7 +107,8 @@ pub(crate) fn may_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errn
 /// there is none: the walk to it is what fails.
 pub(crate) fn makes_no_files(c: &Context<'_>, p: &[u8]) -> bool {
     let dir = split(p).0;
-    on_bpffs(c, &dir, true).is_some() && c.files.fs().metadata(&dir, true).is_ok()
+    let directory = |d: paludarium_host::FileStat| d.mode & 0o170000 == 0o040000;
+    on_bpffs(c, &dir, true).is_some() && c.files.fs().metadata(&dir, true).is_ok_and(directory)
 }
 
 /// The `path_fd` of a `BPF_OBJ` attribute, for `file_flags` (`EINVAL` for

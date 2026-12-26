@@ -12,10 +12,9 @@
 //! switch reads `0\n` or `1\n`; a write needs `CAP_SYS_TIME` (`EPERM`), then
 //! takes a boolean as `kstrtobool` reads it (`EINVAL`), and turns the clock
 //! on or off, all of it taken whatever it held. No name can be made, removed
-//! or renamed there (`EPERM`, and `EOPNOTSUPP` for a regular file, as on
-//! master, 48bcdb86d9ff), but
-//! `chmod`, `chown` and `utimensat` change any of them until the machine
-//! ends.
+//! or renamed there (`EPERM`, and `EOPNOTSUPP` for a new regular file or
+//! directory, as on master, 48bcdb86d9ff), but `chmod`, `chown` and
+//! `utimensat` change any of them until the machine ends.
 //!
 //! It is mounted on `/sys` from start-up, and `mount -t sysfs` mounts it
 //! again: one superblock for each network namespace ([`Super`]), which all
@@ -426,7 +425,7 @@ impl HostFs for SysFs {
             .ok_or(Errno::ENOENT)
     }
     fn mkdir(&self, _: &[u8], _: u32) -> Result<(), Errno> {
-        Err(Errno::EPERM)
+        Err(Errno::EOPNOTSUPP)
     }
     fn unlink(&self, path: &[u8], _: bool) -> Result<(), Errno> {
         self.at(path)
@@ -735,7 +734,7 @@ mod tests {
         for missing in [&b"/class"[..], b"/kernel/time/aux_clocks/8", b"/kernel/mm"] {
             assert_eq!(fs.metadata(missing, true), Err(Errno::ENOENT));
         }
-        assert_eq!(fs.mkdir(b"/x", 0o755), Err(Errno::EPERM));
+        assert_eq!(fs.mkdir(b"/x", 0o755), Err(Errno::EOPNOTSUPP));
         assert_eq!(
             fs.open(b"/x", O_CREAT | 1, 0o644).err(),
             Some(Errno::EOPNOTSUPP)

@@ -1602,9 +1602,9 @@ fn dev_mqueue_s_paths_change_a_queue_s_file_as_simple_setattr_does() {
 }
 
 /// `dev_names`: making and moving names in `/dev/mqueue`, whose root
-/// makes only queues: `mkdir`, `symlink` and `mknod` of anything but a
-/// regular file are `EPERM` once the name is free, `mknod` of a regular
-/// file makes a queue, and `link` and `rename` are `EXDEV` across mounts
+/// makes only queues: once the name is free, `mkdir` is `EOPNOTSUPP`, as on
+/// master after 7.4 (`EPERM` on it), and `symlink` and `mknod` of anything
+/// but a regular file are `EPERM`; `mknod` of a regular file makes a queue, and `link` and `rename` are `EXDEV` across mounts
 /// and `EPERM` within it; then Landlock's `EACCES` before the root's
 /// `EPERM`. The Landlock domain comes last here, where the guest makes it
 /// in a child, as a domain cannot be left.
@@ -1781,7 +1781,7 @@ fn dev_mqueue_makes_only_queues_and_moves_no_names() {
     check(
         &out,
         &[
-            "make: mkdir=-1 mkdir-there=-17 mkdir-root=-17 symlink-root=-17 mknod-root=-17 \
+            "make: mkdir=-95 mkdir-there=-17 mkdir-root=-17 symlink-root=-17 mknod-root=-17 \
              symlink=-1 symlink-there=-17 fifo=-1 chr=-1 dir=-1 bad-type=-22 fifo-there=-17 listed=0",
             "mknod: regular=0 type=8 stat=0 mode=100640 zero-type=0 again=-17",
             "node: getattr=0 flags=0 maxmsg=10 msgsize=8192 curmsgs=0 reserved=0",
@@ -1790,7 +1790,7 @@ fn dev_mqueue_makes_only_queues_and_moves_no_names() {
             "rename: inside=-1 onto=-1 itself=0 missing=-2 noreplace=-17 noreplace-itself=-17 \
              exchange-missing=-2 exchange=-1 out=-18 out-missing=-18 in=-18 in-no-directory=-2 \
              listed=0 kept=8",
-            "landlock: link=-13 rename=-13 rename-itself=-13 link-out=-18 mkdir=-1 mknod=-13 unlink=-13",
+            "landlock: link=-13 rename=-13 rename-itself=-13 link-out=-18 mkdir=-95 mknod=-13 unlink=-13",
         ],
     );
 }

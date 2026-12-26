@@ -393,8 +393,11 @@ fn a_context_picks_it() {
 #[test]
 fn it_makes_no_name_of_a_callers() {
     let mut e = Env::new();
-    let eperm = -1;
-    assert_eq!(e.on(MKDIR, "/dev/pts/d", [0o755, 0]), eperm);
+    for dir in ["/dev/pts", "/dev/mqueue", "/sys", "/sys/kernel"] {
+        let name = format!("{dir}/d");
+        assert_eq!(e.on(MKDIR, &name, [0o755, 0]), EOPNOTSUPP, "{dir}");
+        assert_eq!(e.two(SYMLINK, "x", &name), EPERM, "{dir}");
+    }
     assert_eq!(e.on(MKDIR, "/dev/pts/ptmx", [0o755, 0]), -17);
     assert_eq!(e.stat("/dev/pts/d"), -2);
     let root = e.t.state.credentials.clone();

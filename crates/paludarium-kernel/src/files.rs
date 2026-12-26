@@ -11238,7 +11238,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Err(Errno::EEXIST);
             }
             if let Some(name) = queue_name(&p) {
-                return crate::mqueue::make_mounted(c, &name, None, || {
+                return crate::mqueue::make_mounted(c, &name, Err(Errno::EOPNOTSUPP), || {
                     landlock_name(c, &p, crate::landlock::MAKE_DIR)
                 });
             }
@@ -11348,7 +11348,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Err(Errno::EEXIST);
             }
             if let Some(name) = queue_name(&p) {
-                return crate::mqueue::make_mounted(c, &name, None, || {
+                return crate::mqueue::make_mounted(c, &name, Err(Errno::EPERM), || {
                     landlock_name(c, &p, crate::landlock::MAKE_SYM)
                 });
             }
@@ -17471,7 +17471,7 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
     }
     let access = crate::landlock::MAKE_SOCK;
     if let Some(name) = queue_name(&p) {
-        crate::mqueue::make_mounted(c, &name, None, || landlock_name(c, &p, access))?;
+        crate::mqueue::make_mounted(c, &name, Err(Errno::EPERM), || landlock_name(c, &p, access))?;
         return Err(Errno::EPERM);
     }
     match generated_names::make(c, &raw, &p, generated_names::New::Other, access) {
@@ -19305,7 +19305,9 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         }
         if let Some(name) = queue_name(&p) {
             let device = matches!(kind, 0o020000 | 0o060000);
-            let regular = matches!(kind, 0 | 0o100000).then_some(mode);
+            let regular = matches!(kind, 0 | 0o100000)
+                .then_some(mode)
+                .ok_or(Errno::EPERM);
             return crate::mqueue::make_mounted(c, &name, regular, || {
                 let dev = if device { u64::from(dev) } else { 0 };
                 landlock_name(c, &p, crate::landlock::make_access(kind, dev))
@@ -19351,12 +19353,10 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
     }
     // A BPF file system's directory has no `create` (`vfs_create`'s
     // EOPNOTSUPP on master) and no `mknod` (`vfs_mknod`'s EPERM).
-    if c.files.fs().metadata(&p, false).is_err() && crate::bpf_fs::makes_no_files(c, &p) {
-        return Err(if matches!(kind, 0 | 0o100000) {
-            Errno::EOPNOTSUPP
-        } else {
-            Errno::EPERM
-        });
+    if matches!(kind, 0 | 0o100000) {
+        crate::bpf_fs::may_make(c, &p, false)?;
+    } else if crate::bpf_fs::makes_no_files(c, &p) {
+        return Err(Errno::EPERM);
     }
     let permissions = mode & 0o7777 & !c.files.umask();
     match kind {

@@ -1390,7 +1390,8 @@ static void show_statfs(const char *label, long result, const struct statfs *s) 
 #define ATTRS_PATH "/dev/mqueue/" ATTRS_NAME
 #define DEV_PATH(suffix) "/dev/mqueue/" DEV_NAME suffix
 /* Making and moving names in /dev/mqueue, whose root has only the
-   operations to look up, make (a queue) and unlink: mkdir, symlink and
+   operations to look up, make (a queue) and unlink: mkdir (EOPNOTSUPP on
+   master after 7.4 and EPERM on it, so in the unit tests), symlink and
    mknod of anything but a regular file are EPERM once the name is free,
    mknod of a regular file makes a queue, and link and rename are EXDEV
    to or from another mount and EPERM within it. ATTRS_PATH is a queue. */
@@ -1402,7 +1403,6 @@ static int dev_names(void) {
         q_unlink(name);
     }
     printf("make:");
-    put("mkdir", TRY(mkdir(DEV_PATH("-dir"), 0700)));
     put("mkdir-there", TRY(mkdir(ATTRS_PATH, 0700)));
     put("mkdir-root", TRY(mkdir("/dev/mqueue", 0700)));
     put("symlink-root", TRY(symlink("target", "/dev/mqueue")));
@@ -1491,7 +1491,6 @@ static int dev_names(void) {
         put("rename", TRY(rename(ATTRS_PATH, DEV_PATH("-moved"))));
         put("rename-itself", TRY(rename(ATTRS_PATH, ATTRS_PATH)));
         put("link-out", TRY(link(ATTRS_PATH, other)));
-        put("mkdir", TRY(mkdir(DEV_PATH("-dir"), 0700)));
         put("mknod", TRY(mknod(DEV_PATH("-fresh"), S_IFREG | 0600, 0)));
         put("unlink", TRY(unlink(DEV_PATH("-node"))));
         say("");
@@ -1521,7 +1520,6 @@ static void as_user(const char *label) {
         long made = q_open(DEV_NAME "-theirs", O_RDWR | O_CREAT, 0600, NULL);
         put("create", made < 0 ? made : 0);
         put("open-create", TRY(open(DEV_PATH("-theirs2"), O_RDWR | O_CREAT | O_CLOEXEC, 0600)) < 0 ? -errno : 0);
-        put("mkdir", TRY(mkdir(DEV_PATH("-theirs3"), 0700)));
         put("symlink", TRY(symlink("target", DEV_PATH("-theirs3"))));
         put("fifo", TRY(mknod(DEV_PATH("-theirs3"), S_IFIFO | 0600, 0)));
         put("link", TRY(link(DEV_PATH("-shared"), DEV_PATH("-theirs3"))));

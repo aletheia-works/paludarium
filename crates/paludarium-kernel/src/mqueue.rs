@@ -1327,23 +1327,27 @@ pub(crate) fn mounted_there(c: &Context<'_>, name: &[u8]) -> Result<bool, Errno>
 /// in use, then `landlock`'s check (`security_path_mkdir` and the like),
 /// then a queue of the namespace's default attributes and permissions
 /// `mode` less the umask for a regular file (`vfs_create` and
-/// `mqueue_create`), or `EPERM` for anything else, which the root has no
-/// operation to make (`mkdir`, `mknod`, `symlink`).
+/// `mqueue_create`), or the error in place of its mode for anything else,
+/// which the root has no operation to make: `EPERM` (`mknod`, `symlink`), or
+/// `EOPNOTSUPP` for `mkdir`, as on master (48bcdb86d9ff).
 pub(crate) fn make_mounted(
     c: &Context<'_>,
     name: &[u8],
-    regular: Option<u32>,
+    regular: Result<u32, Errno>,
     landlock: impl FnOnce() -> Result<(), Errno>,
 ) -> Result<u64, Errno> {
     if mounted_there(c, name)? {
         return Err(Errno::EEXIST);
     }
     landlock()?;
-    let Some(mode) = regular else {
+    let mode = match regular {
+        Ok(mode) => mode,
         // `vfs_mkdir`, `vfs_mknod` and `vfs_symlink` check `may_create`
         // before they find no operation.
-        may_change_root(c)?;
-        return Err(Errno::EPERM);
+        Err(error) => {
+            may_change_root(c)?;
+            return Err(error);
+        }
     };
     open_in(c, &mounted(c), name, O_CREAT | O_EXCL, mode & 0o7777, None)?;
     Ok(0)

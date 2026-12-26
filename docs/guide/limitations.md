@@ -1523,7 +1523,9 @@ still follow 7.0 and are moving to master
   the unit tests check it, until there is a 7.5 to compare with. So it is
   with the memory of a `BPF_MAP_TYPE_LPM_TRIE` whose value would not begin
   at 8 bytes (6856b42055e0), and with a new regular file in a BPF file
-  system, `/sys` or `/dev/pts`, `EOPNOTSUPP` where 7.4 has `EACCES` (48bcdb86d9ff).
+  system, `/sys` or `/dev/pts`, `EOPNOTSUPP` where 7.4 has `EACCES`, and a
+  new directory in `/sys`, `/dev/pts` or `/dev/mqueue`, `EOPNOTSUPP` where
+  7.4 has `EPERM` (48bcdb86d9ff).
   A program's `BPF_OBJ_GET_INFO_BY_FD` is that of a kernel without a JIT,
   where the test machines compile programs: `jited_prog_len` is 0, every
   program is one function (one kernel symbol, function length and tag,
@@ -1940,7 +1942,8 @@ still follow 7.0 and are moving to master
 - **sysfs (in progress)**: `/sys` has only the switches of the auxiliary
   clocks, which CPUs there are (`/sys/devices/system/cpu`, see
   [Features](./features.md)) and the directories on the way to them; any other
-  name is `ENOENT`, where Linux has the whole of sysfs. Of the CPUs'
+  name is `ENOENT`, where Linux has the whole of sysfs, and one longer than
+  255 bytes `ENAMETOOLONG`, where Linux looks it up as any other. Of the CPUs'
   directory, `modalias`, `uevent`, `crash_hotplug`, `cpufreq`, `cpuidle`,
   `hotplug`, `power`, `smt` and `vulnerabilities` are not there yet, nor, of
   a CPU's own, anything but `online` and `cpu_capacity`; turning a CPU off

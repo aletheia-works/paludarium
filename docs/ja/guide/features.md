@@ -5384,7 +5384,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ディレクトリ、最後の名前が `.` か `..` であること（`EEXIST`、`EISDIR`、`EINVAL`、
   `ENOTEMPTY`、`EBUSY`）、名前を探すこと（procfs は持たない名前を見つけず `ENOENT`、ある
   名前を作るのは `EEXIST`）、末尾のスラッシュ（`ENOTDIR`、`EISDIR`）、ディレクトリに書く
-  許可の順で、最後は `EPERM` です（devpts と `/sys` の新しい普通のファイルは
+  許可の順で、最後は `EPERM` です（devpts と `/sys` の新しい普通のファイルとディレクトリ、`/dev/mqueue` の新しいディレクトリは
   `EOPNOTSUPP`）。procfs と devpts にはそうした操作がなく、ここでは `/dev` の
   カーネル自身の名前もそうだからです（root が `/dev` に足す名前は、ほかのファイルシステムと同じく
   進みます）。`/proc`、

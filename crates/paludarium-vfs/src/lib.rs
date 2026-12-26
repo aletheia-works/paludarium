@@ -587,8 +587,9 @@ struct Tree {
     /// still open.
     usage: Arc<Usage>,
     /// A BPF file system's: a name with a dot is kept for itself, so one
-    /// not there is `EPERM` ([`MemFs::mark_bpf`]).
-    reserves_dotted: bool,
+    /// not there is `EPERM`, and no file is made by its name
+    /// ([`MemFs::mark_bpf`]).
+    bpf: bool,
     next: u64,
     owner: u64,
     clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync>,
@@ -733,7 +734,7 @@ impl Tree {
             }
             let Some(&id) = children.get(&*p) else {
                 // `bpf_lookup`: in a directory with any mode bits.
-                if self.reserves_dotted && n.mode & 0o7777 != 0 && p.contains(&b'.') {
+                if self.bpf && n.mode & 0o7777 != 0 && p.contains(&b'.') {
                     return Err(Errno::EPERM);
                 }
                 return Err(Errno::ENOENT);
@@ -802,6 +803,15 @@ impl Tree {
         if children.contains_key(&name) {
             return Err(Errno::EEXIST);
         }
+        // `bpf_dir_iops` have no `create` (EOPNOTSUPP on master, 48bcdb86d9ff)
+        // and no `mknod`, as is found once the name is known not to be there.
+        if self.bpf {
+            match kind {
+                Kind::File(_) => return Err(Errno::EOPNOTSUPP),
+                Kind::Special => return Err(Errno::EPERM),
+                _ => {}
+            }
+        }
         let directory = matches!(kind, Kind::Dir(_));
         // Only a directory is made by a name with a slash after it.
         if !directory && path.last() == Some(&b'/') {
@@ -858,12 +868,13 @@ impl MemFs {
     }
     /// Makes this a BPF file system. A missing name with a dot is `EPERM`
     /// wherever a walk looks it up, as `bpf_lookup` keeps such names in its
-    /// directories for itself; one there is found as any other. The size of
+    /// directories for itself; one there is found as any other. No regular
+    /// file, FIFO or socket is made there. The size of
     /// its directories and links is 0, and the links take no blocks, as only
     /// tmpfs counts names, targets and the pages of long ones.
     pub fn mark_bpf(&self) {
         let mut tree = lock(&self.tree);
-        tree.reserves_dotted = true;
+        tree.bpf = true;
         tree.usage.bpf.store(true, Ordering::Relaxed);
     }
     /// The object the file at `path` holds ([`Self::make_object`]), its
@@ -904,7 +915,7 @@ impl MemFs {
             tree: Arc::new(Mutex::new(Tree {
                 nodes: BTreeMap::from([(1, Arc::new(Mutex::new(root)))]),
                 usage,
-                reserves_dotted: false,
+                bpf: false,
                 next: 2,
                 owner: 1,
                 clock,

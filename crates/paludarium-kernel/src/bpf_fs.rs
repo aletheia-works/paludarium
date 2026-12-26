@@ -70,45 +70,16 @@ pub(crate) fn lookup(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
     Err(Errno::EPERM)
 }
 
-/// What a BPF file system refuses of an open at `p` with `flags`: an
-/// unnamed file in one of its directories (`EOPNOTSUPP`, as for no
-/// `tmpfile`) and a new regular file (`EOPNOTSUPP` too on master, as for no
-/// `create`, 48bcdb86d9ff).
+/// What a BPF file system refuses of an open at `p` with `flags` before the
+/// open: an unnamed file in one of its directories (`EOPNOTSUPP`, as for no
+/// `tmpfile`). A new file is refused where it would be made, once no file is
+/// found of its name ([`paludarium_vfs::MemFs::mark_bpf`]).
 pub(crate) fn may_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
-    const O_CREAT: u32 = 0o100;
     const O_TMPFILE: u32 = 0o20000000;
-    if flags & O_TMPFILE != 0 {
-        if on_bpffs(c, p, true).is_some() {
-            return Err(Errno::EOPNOTSUPP);
-        }
-    } else if flags & O_CREAT != 0 {
-        return may_make(c, p, true);
+    if flags & O_TMPFILE != 0 && on_bpffs(c, p, true).is_some() {
+        return Err(Errno::EOPNOTSUPP);
     }
     Ok(())
-}
-
-/// What a BPF file system answers to a call that makes the regular file `p`
-/// when it is not there: the error of the walk to it (`ENOTDIR` below a
-/// file, `ENAMETOOLONG`), or else `EOPNOTSUPP`. `follow` as for the call.
-pub(crate) fn may_make(c: &Context<'_>, p: &[u8], follow: bool) -> Result<(), Errno> {
-    if on_bpffs(c, &split(p).0, true).is_none() {
-        return Ok(());
-    }
-    match c.files.fs().metadata(p, follow) {
-        Err(Errno::ENOENT) if makes_no_files(c, p) => Err(Errno::EOPNOTSUPP),
-        found => found.map(|_| ()),
-    }
-}
-
-/// Whether the directory that would hold the new name `p` is a BPF file
-/// system's, whose `bpf_dir_iops` make no file of another kind: no regular
-/// one (`EOPNOTSUPP`, as for no `create`), no node (`EPERM`, as for no
-/// `mknod`) and no unnamed one (`EOPNOTSUPP`, as for no `tmpfile`). One not
-/// there is none: the walk to it is what fails.
-pub(crate) fn makes_no_files(c: &Context<'_>, p: &[u8]) -> bool {
-    let dir = split(p).0;
-    let directory = |d: paludarium_host::FileStat| d.mode & 0o170000 == 0o040000;
-    on_bpffs(c, &dir, true).is_some() && c.files.fs().metadata(&dir, true).is_ok_and(directory)
 }
 
 /// The `path_fd` of a `BPF_OBJ` attribute, for `file_flags` (`EINVAL` for

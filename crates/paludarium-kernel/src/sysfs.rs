@@ -385,6 +385,14 @@ fn node_stat(node: Node, cpus: usize, started: i128) -> FileStat {
     }
 }
 
+impl SysFs {
+    /// A call that makes a name: `EEXIST` for one that is there, before
+    /// `refused`, what a directory without the operation gives.
+    fn made(&self, path: &[u8], refused: Errno) -> Errno {
+        self.at(path).map_or(refused, |_| Errno::EEXIST)
+    }
+}
+
 impl HostFs for SysFs {
     fn open(&self, path: &[u8], flags: u32, _mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         let Some((node, cpus)) = self.at(path) else {
@@ -424,18 +432,18 @@ impl HostFs for SysFs {
             .map(|(node, cpus)| self.changes.shown(node_stat(node, cpus, self.started)))
             .ok_or(Errno::ENOENT)
     }
-    fn mkdir(&self, _: &[u8], _: u32) -> Result<(), Errno> {
-        Err(Errno::EOPNOTSUPP)
+    fn mkdir(&self, path: &[u8], _: u32) -> Result<(), Errno> {
+        Err(self.made(path, Errno::EOPNOTSUPP))
     }
     fn unlink(&self, path: &[u8], _: bool) -> Result<(), Errno> {
         self.at(path)
             .map_or(Err(Errno::ENOENT), |_| Err(Errno::EPERM))
     }
-    fn link(&self, _: &[u8], _: &[u8]) -> Result<(), Errno> {
-        Err(Errno::EPERM)
+    fn link(&self, _: &[u8], path: &[u8]) -> Result<(), Errno> {
+        Err(self.made(path, Errno::EPERM))
     }
-    fn symlink(&self, _: &[u8], _: &[u8]) -> Result<(), Errno> {
-        Err(Errno::EPERM)
+    fn symlink(&self, _: &[u8], path: &[u8]) -> Result<(), Errno> {
+        Err(self.made(path, Errno::EPERM))
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
         self.at(path)

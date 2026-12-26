@@ -2280,3 +2280,90 @@ fn nothing_is_made_below_what_is_no_directory() {
         }
     }
 }
+
+/// Whether a name is there comes before whether its directory can make it,
+/// and a link last in the path is followed only as the call follows it.
+#[test]
+fn a_name_that_is_there_is_told_before_what_makes_none() {
+    let (mut k, mut t, m) = setup();
+    let put = |at: u64, text: &str| {
+        m.write(GuestAddr(DATA + at), format!("{text}\0").as_bytes())
+            .unwrap();
+        DATA + at
+    };
+    let (dir, kind) = (put(0xa00, "/pins"), put(0xa20, "bpf"));
+    assert_eq!(syscall(&mut k, &mut t, &m, 83, [dir, 0o755, 0, 0, 0, 0]), 0);
+    let mount = [kind, dir, kind, 0, 0, 0];
+    assert_eq!(syscall(&mut k, &mut t, &m, 165, mount), 0);
+    let fd = make(&mut k, &mut t, &m, map(ARRAY, 4, 8, 4, 0));
+    let pinned = put(0xa40, "/pins/m");
+    assert_eq!(bpf(&mut k, &mut t, &m, OBJ_PIN, &object(pinned, fd, 0)), 0);
+    for (name, to) in [
+        ("/pins/file", "m"),
+        ("/pins/none", "new"),
+        ("/pins/below", "m/new"),
+        ("/pins/out", "/made"),
+        ("/in", "/pins/new"),
+    ] {
+        let (to, name) = (put(0xb00, to), put(0xb80, name));
+        assert_eq!(syscall(&mut k, &mut t, &m, 88, [to, name, 0, 0, 0, 0]), 0);
+    }
+    let mut call = |number: u64, name: &str, a: u64, b: u64| {
+        let name = put(0xc00, name);
+        let args = match number {
+            88 => [kind, name, 0, 0, 0, 0],
+            _ => [name, a, b, 0, 0, 0],
+        };
+        syscall(&mut k, &mut t, &m, number, args) as i64
+    };
+    const CREATE: u64 = 0o101;
+    const EXCL: u64 = 0o200;
+    const NOFOLLOW: u64 = 0o400000;
+    for name in [
+        "/sys",
+        "/sys/",
+        "/sys/kernel",
+        "/sys/kernel/",
+        "/sys/kernel/.",
+        "/sys/kernel/..",
+        "/sys/devices/system/cpu/online",
+        "/dev/pts",
+        "/dev/pts/ptmx",
+        "/dev/pts/.",
+        "/dev/mqueue",
+        "/dev/mqueue/",
+        "/proc",
+        "/proc/self",
+        "/pins",
+        "/pins/m",
+        "/pins/file",
+        "/pins/none",
+        "/pins/below",
+        "/pins/..",
+    ] {
+        assert_eq!(call(83, name, 0o755, 0), -17, "mkdir {name}");
+        assert_eq!(call(133, name, 0o100644, 0), -17, "a file {name}");
+        assert_eq!(call(133, name, 0o010644, 0), -17, "a FIFO {name}");
+        assert_eq!(call(88, name, 0, 0), -17, "symlink {name}");
+    }
+    for (name, plain, unfollowed) in [
+        ("/pins/none", -95, -40),
+        ("/pins/below", -20, -40),
+        ("/in", -95, -40),
+        ("/pins/new", -95, -95),
+    ] {
+        let there = if name == "/pins/new" { -95 } else { -17 };
+        assert_eq!(call(2, name, CREATE, 0o644), plain, "{name}");
+        assert_eq!(
+            call(2, name, CREATE | NOFOLLOW, 0o644),
+            unfollowed,
+            "{name}"
+        );
+        assert_eq!(call(2, name, CREATE | EXCL, 0o644), there, "{name}");
+        let both = CREATE | EXCL | NOFOLLOW;
+        assert_eq!(call(2, name, both, 0o644), there, "{name}");
+    }
+    // A link in it to a name elsewhere makes the file there.
+    assert!(call(2, "/pins/out", CREATE, 0o644) >= 0);
+    assert_eq!(call(83, "/made", 0o755, 0), -17);
+}

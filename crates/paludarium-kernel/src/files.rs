@@ -19351,13 +19351,6 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
     if device {
         return Err(Errno::EPERM);
     }
-    // A BPF file system's directory has no `create` (`vfs_create`'s
-    // EOPNOTSUPP on master) and no `mknod` (`vfs_mknod`'s EPERM).
-    if matches!(kind, 0 | 0o100000) {
-        crate::bpf_fs::may_make(c, &p, false)?;
-    } else if crate::bpf_fs::makes_no_files(c, &p) {
-        return Err(Errno::EPERM);
-    }
     let permissions = mode & 0o7777 & !c.files.umask();
     match kind {
         0o010000 => {

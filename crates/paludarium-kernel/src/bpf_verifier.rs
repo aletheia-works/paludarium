@@ -815,7 +815,7 @@ struct Refused {
     line: String,
     report: Option<Box<Report>>,
     /// What a refusal of a path's registers or memory is about, which its
-    /// explanation is written from where the path is ([`Walk::explained`]).
+    /// explanation is written from where the path is (`About::report`).
     about: Option<Box<About>>,
 }
 
@@ -893,8 +893,11 @@ pub(crate) fn check_after<'a>(
 ) -> Result<Verified, Rejection> {
     debug_assert!(!insns.is_empty() && !ends_in_half(insns));
     let mut walk = Walk {
-        seen: vec![false; insns.len()],
-        zext: vec![false; insns.len()],
+        checks: Checks {
+            seen: vec![false; insns.len()],
+            zext: vec![false; insns.len()],
+            ..Checks::default()
+        },
         slot_effort: unread_slots::EFFORT,
         ..Walk::default()
     };
@@ -903,7 +906,7 @@ pub(crate) fn check_after<'a>(
         line,
         report,
         ..
-    }) = walk.bind_fd_array(options, maps)
+    }) = walk.checks.bind_fd_array(options, maps)
     {
         return Err(Rejection {
             errno,
@@ -922,7 +925,7 @@ pub(crate) fn check_after<'a>(
         .or_else(|(errno, line)| refuse(errno, line))
         .and_then(|late| structure(insns, options, maps, late, &mut walk, &mut wired))
         .and_then(|()| {
-            walk.meets = unread::meets(insns, &walk.starts);
+            walk.meets = unread::meets(insns, &walk.checks.starts);
             let wired = wired.as_deref().unwrap_or(insns);
             let start = sink.is_some().then(|| walk.clone());
             let result = walk.walk(wired, options, &mut None);
@@ -937,7 +940,7 @@ pub(crate) fn check_after<'a>(
             removed = true;
             let facts = walk.facts(wired.as_deref().unwrap_or(insns), options);
             let lines: Vec<usize> = walk.records().iter().map(|line| line.at as usize).collect();
-            rewrite::after(&facts, &walk.starts, &lines)
+            rewrite::after(&facts, &walk.checks.starts, &lines)
         });
     match result {
         Ok(after) => Ok(Verified {
@@ -945,11 +948,16 @@ pub(crate) fn check_after<'a>(
             #[cfg(test)]
             walked: walk.walked,
             #[cfg(test)]
-            stack_depth: walk.depth.iter().map(|d| d.div_ceil(8) * 8).collect(),
+            stack_depth: walk
+                .checks
+                .depth
+                .iter()
+                .map(|d| d.div_ceil(8) * 8)
+                .collect(),
             max_stack_depth: walk.max_depth,
             functions: walk.kept_functions(),
-            maps: walk.maps.iter().map(|m| m.id).collect(),
-            loads: std::mem::take(&mut walk.loads),
+            maps: walk.checks.maps.iter().map(|m| m.id).collect(),
+            loads: std::mem::take(&mut walk.checks.loads),
             len: after.len,
             starts: after.starts,
             lines: after
@@ -979,8 +987,8 @@ pub(crate) fn check_after<'a>(
             report,
             wired,
             source: Box::new(Source {
-                starts: walk.starts,
-                declared: walk.declared,
+                starts: walk.checks.starts,
+                declared: walk.checks.declared,
                 lines: walk.lines,
             }),
         }),
@@ -1001,18 +1009,18 @@ fn structure(
     // add_subprogs, then kfuncs.
     // Those found before a refusal stay, with nothing taken.
     let declared = late.declared.as_deref();
-    let found = add_subprogs(insns, declared.unwrap_or_default(), &mut walk.starts);
-    walk.depth = vec![0; walk.starts.len()];
-    walk.taken.functions = vec![[0; 2]; walk.starts.len()];
+    let found = add_subprogs(insns, declared.unwrap_or_default(), &mut walk.checks.starts);
+    walk.checks.depth = vec![0; walk.checks.starts.len()];
+    walk.taken.functions = vec![[0; 2]; walk.checks.starts.len()];
     found?;
     if let Some(declared) = declared {
-        if declared.len() != walk.starts.len() {
+        if declared.len() != walk.checks.starts.len() {
             return refuse(
                 Errno::EINVAL,
                 "number of funcs in func_info doesn't match number of subprogs",
             );
         }
-        walk.declared = declared.to_vec();
+        walk.checks.declared = declared.to_vec();
     }
     for insn in insns {
         if insn.code == class::JMP | jmp::CALL && insn.src == pseudo::KFUNC_CALL {
@@ -1021,24 +1029,24 @@ fn structure(
     }
     // Before the lines and the shape of the functions, as in master
     // (c26e97721b17).
-    abnormal_return(insns, &walk.starts, !walk.declared.is_empty())?;
+    abnormal_return(insns, &walk.checks.starts, !walk.checks.declared.is_empty())?;
     if let Some(read) = late.lines {
-        let lines = read(&walk.starts).or_else(|(errno, line)| refuse(errno, line))?;
+        let lines = read(&walk.checks.starts).or_else(|(errno, line)| refuse(errno, line))?;
         walk.lines = Some(Arc::new(lines));
     }
-    subprogs(insns, &walk.starts)?;
-    if walk.declared.iter().skip(1).any(|f| f.global) {
+    subprogs(insns, &walk.checks.starts)?;
+    if walk.checks.declared.iter().skip(1).any(|f| f.global) {
         return gap("global functions");
     }
     let mut i = 0;
     while i < insns.len() {
         // A BPF_LD_IMM64's second half is checked with its first.
-        i += fields(insns, i, options, maps, walk)?;
+        i += fields(insns, i, options, maps, &mut walk.checks)?;
     }
-    exclusive_maps(insns, &walk.maps)?;
+    exclusive_maps(insns, &walk.checks.maps)?;
     let back_edge = cfg(insns)?;
-    *wired = constant::wire(insns, &walk.starts);
-    no_recursion(wired.as_deref().unwrap_or(insns), walk)?;
+    *wired = constant::wire(insns, &walk.checks.starts);
+    no_recursion(wired.as_deref().unwrap_or(insns), &walk.checks)?;
     if let Some((from, to)) = back_edge {
         return refuse(Errno::EINVAL, format!("back-edge from insn {from} to {to}"));
     }
@@ -1242,7 +1250,7 @@ fn fields(
     i: usize,
     options: Options,
     maps: &mut dyn Maps,
-    walk: &mut Walk,
+    checks: &mut Checks,
 ) -> Checked<usize> {
     let insn = insns[i];
     if usize::from(insn.dst) >= REGS {
@@ -1272,13 +1280,13 @@ fn fields(
             _ => return refuse(Errno::EINVAL, "unrecognized bpf_ld_imm64 insn"),
         }
         let map = if matches!(insn.src, pseudo::MAP_IDX | pseudo::MAP_IDX_VALUE) {
-            walk.map_at(insn.imm as u32, options, maps)?
+            checks.map_at(insn.imm as u32, options, maps)?
         } else {
-            walk.use_map(insn.imm, options, maps)?
+            checks.use_map(insn.imm, options, maps)?
         };
         let value = if matches!(insn.src, pseudo::MAP_VALUE | pseudo::MAP_IDX_VALUE) {
             // map_direct_value_addr: an array of one element alone.
-            let shape = walk.maps[usize::from(map)];
+            let shape = checks.maps[usize::from(map)];
             let off = second as u32;
             if shape.kind != map_type::ARRAY {
                 return refuse(
@@ -1306,7 +1314,7 @@ fn fields(
         } else {
             None
         };
-        walk.loads.insert(i, (map, value));
+        checks.loads.insert(i, (map, value));
         return Ok(2);
     }
     if !known(insn.code) {
@@ -1334,7 +1342,7 @@ enum Rule {
     /// "`name` uses reserved fields", whatever the fields hold.
     Never(&'static str),
     /// Any fields: the walk checks them, as Linux's `check_atomic` does
-    /// ([`Walk::atomic`]), so none is refused here.
+    /// ([`Checks::atomic`]), so none is refused here.
     Walked,
     /// A 64-bit `BPF_MOV` of a register with `off` [`ADDR_SPACE_CAST`]:
     /// `imm` names the address spaces, 1 to 0 or 0 to 1.
@@ -1491,8 +1499,8 @@ fn recursive<T>(at: usize, what: &str, declared: &[Declared], ends: [usize; 2]) 
 /// being entered is the one named, and the one master explains. A reference to a function is not
 /// followed here, nor is a call so skipped, but both are after the walk
 /// ([`Walk::max_stack_depth`]).
-fn no_recursion(insns: &[Insn], walk: &Walk) -> Checked<()> {
-    let starts = &walk.starts;
+fn no_recursion(insns: &[Insn], checks: &Checks) -> Checked<()> {
+    let starts = &checks.starts;
     #[derive(Clone, Copy, PartialEq)]
     enum Entered {
         Not,
@@ -1522,7 +1530,7 @@ fn no_recursion(insns: &[Insn], walk: &Walk) -> Checked<()> {
                 .find(|&(_, g)| entered[g] != Entered::Done);
             match next {
                 Some((at, g)) if entered[g] == Entered::Open => {
-                    return recursive(at, "bpf2bpf call", &walk.declared, [f, g]);
+                    return recursive(at, "bpf2bpf call", &checks.declared, [f, g]);
                 }
                 Some((_, g)) => {
                     entered[g] = Entered::Open;
@@ -2315,7 +2323,7 @@ enum Store {
     Bytes,
 }
 
-/// How an instruction leaves the walk.
+/// How an instruction leaves a state.
 enum Step {
     Next(usize),
     /// A conditional jump whose way is known: where it goes, and whether
@@ -2342,6 +2350,30 @@ enum Learn {
     /// or the other (`mark_ptr_not_null_reg`): it equals a pointer that
     /// cannot be null there.
     NotNull(u8, bool),
+}
+
+impl Learn {
+    /// Tells `target` and `fall`, the states on the two ways of a jump.
+    fn tell(self, target: &mut State, fall: &mut State) {
+        match self {
+            Learn::Nothing => {}
+            Learn::Compare(insn) => {
+                refine(target, insn, true);
+                refine(fall, insn, false);
+            }
+            Learn::Null(id, on_target) => {
+                target.null_check(id, on_target);
+                fall.null_check(id, !on_target);
+            }
+            Learn::NotNull(r, on_target) => {
+                let s = if on_target { target } else { fall };
+                let reg = &mut s.regs[usize::from(r)];
+                if let Reg::Ptr(Ptr::MaybeNull(map, id), base) = *reg {
+                    *reg = Reg::Ptr(Ptr::not_null(map, id), base);
+                }
+            }
+        }
+    }
 }
 
 /// The paths from states walked before, so that a path that reaches one
@@ -2491,26 +2523,20 @@ impl Memo {
     }
 }
 
+/// What the checks of the instructions know of the program and what they
+/// leave for the ones after them, whatever leads them through it: they take
+/// a state before an instruction to those after it ([`Checks::step`]), and
+/// neither choose the instruction nor remember the way there.
 #[derive(Clone, Default)]
-struct Walk {
-    /// `insn_processed`, and each function's share.
-    taken: Taken,
-    /// The instructions walked, which [`Memo`] keeps below `processed`.
-    #[cfg(test)]
-    walked: u32,
+struct Checks {
     /// Where each function starts (`subprog_info`), the main program's
     /// first.
     starts: Vec<usize>,
     /// What the loader says of each, or nothing.
     declared: Vec<Declared>,
-    /// The lines the loader says, in the order of their places.
-    lines: Option<Arc<Lines>>,
     /// The deepest stack byte each function's frames accessed
     /// (`stack_depth`).
     depth: Vec<u32>,
-    /// The deepest chain of calls' stack, each function's rounded up to 16
-    /// (`max_stack_depth`), once `check_max_stack_depth` has run.
-    max_depth: u32,
     /// `used_maps`.
     maps: Vec<MapShape>,
     /// A continuous `fd_array` (one with `fd_array_cnt`): each entry's map,
@@ -2524,7 +2550,7 @@ struct Walk {
     /// Each load or store reached so far, and whether through the context
     /// (`insn_aux_data`'s `ptr_type`, which tells only that apart).
     through_ctx: std::collections::BTreeMap<usize, bool>,
-    /// The instructions a path reached (`insn_aux_data`'s `seen`).
+    /// The instructions reached (`insn_aux_data`'s `seen`).
     seen: Vec<bool>,
     /// The 32-bit definitions an instruction read as 64 bits
     /// (`zext_dst`, which `mark_insn_zext` sets).
@@ -2532,8 +2558,24 @@ struct Walk {
     /// Each `bpf_map_lookup_elem` reached: the map it looked up, or none
     /// if paths looked up different ones (`map_ptr_state`, poisoned).
     lookups: std::collections::BTreeMap<usize, Option<u8>>,
-    /// What the instruction being walked did to the stacks so far.
+    /// What the instruction being checked did to the stacks so far.
     touched: Touched,
+}
+
+/// The walk of every path, and what was found on it.
+#[derive(Clone, Default)]
+struct Walk {
+    checks: Checks,
+    /// `insn_processed`, and each function's share.
+    taken: Taken,
+    /// The instructions walked, which [`Memo`] keeps below `processed`.
+    #[cfg(test)]
+    walked: u32,
+    /// The lines the loader says, in the order of their places.
+    lines: Option<Arc<Lines>>,
+    /// The deepest chain of calls' stack, each function's rounded up to 16
+    /// (`max_stack_depth`), once `check_max_stack_depth` has run.
+    max_depth: u32,
     /// Where each slot asked about is read, and how much more may be
     /// looked at for all of them together: past that, a slot is taken as
     /// read, and keeps what it holds.
@@ -2562,8 +2604,8 @@ impl Walk {
         /// How many slots a block has.
         const SLOTS: usize = unread_slots::BLOCK / 2;
         let (at, last) = (s.insn, s.frame());
-        let (starts, meets) = (&self.starts, &self.meets);
-        let (loads, maps) = (&self.loads, &self.maps);
+        let (starts, meets) = (&self.checks.starts, &self.meets);
+        let (loads, maps) = (&self.checks.loads, &self.checks.maps);
         let map_sizes = |at: Option<usize>| map_sizes(loads, maps, at);
         let calls = s.callers.iter().map(|caller| caller.ret - 1);
         self.slot_reads.within(calls);
@@ -2627,132 +2669,6 @@ impl Walk {
         }
     }
 
-    /// Keeps what the slots of the bytes from `least` to `end` of a frame
-    /// hold, which the instruction is about to write.
-    fn touch(&mut self, s: &State, frame: u8, least: i64, end: i64) {
-        self.touched.bytes.push((frame, least, end, true));
-        for index in Stack::index(end - 1)..=Stack::index(least) {
-            let slot = history::Slot {
-                frame,
-                index: index as u8,
-            };
-            self.touched.write(slot, s.held(slot));
-        }
-    }
-
-    /// `add_used_map`: the map of `fd`, as [`Walk::add_map`] adds it.
-    fn use_map(&mut self, fd: i32, options: Options, maps: &mut dyn Maps) -> Checked<u8> {
-        match maps.map(fd) {
-            Ok(shape) => self.add_map(shape, options),
-            Err(errno) => refuse(errno, format!("fd {fd} is not pointing to valid bpf_map")),
-        }
-    }
-
-    /// `process_fd_array`. With `fd_array_cnt` every entry is bound before
-    /// the instructions are read, each a map or a BTF (the emulator has
-    /// none); without it each index is read as an instruction names it
-    /// ([`Walk::map_at`]).
-    fn bind_fd_array(&mut self, options: Options, maps: &mut dyn Maps) -> Checked<()> {
-        let cnt = maps.fd_array_cnt();
-        if cnt == 0 {
-            return Ok(());
-        }
-        // Master's lines; 7.0 reads the array at 0 (EFAULT) and takes up to
-        // U32_MAX / 4 entries.
-        if !maps.has_fd_array() {
-            return refuse(
-                Errno::EINVAL,
-                format!("fd_array_cnt {cnt} without fd_array is invalid"),
-            );
-        }
-        if cnt > MAX_FD_ARRAY_CNT {
-            return refuse(
-                E2BIG,
-                format!("fd_array has too many entries ({cnt}, max {MAX_FD_ARRAY_CNT})"),
-            );
-        }
-        let mut slots = Vec::new();
-        for index in 0..cnt {
-            let fd = match maps.fd_at(index) {
-                Ok(fd) => fd,
-                Err(errno) => return refuse(errno, ""),
-            };
-            let map = match maps.map(fd) {
-                Ok(shape) => self.add_map(shape, options)?,
-                Err(errno) => {
-                    return refuse(
-                        errno,
-                        format!("fd {fd} is not pointing to valid bpf_map or btf"),
-                    );
-                }
-            };
-            slots.push(map);
-        }
-        self.slots = Some(slots);
-        Ok(())
-    }
-
-    /// `fd_array_get_map_idx`: the map at `index` in the loader's
-    /// `fd_array`. The index is master's u32; 7.0 scales the s32 instead,
-    /// so a negative one reads before the array there, and it reads a
-    /// continuous array past its count too.
-    fn map_at(&mut self, index: u32, options: Options, maps: &mut dyn Maps) -> Checked<u8> {
-        if let Some(slots) = &self.slots {
-            // Every entry is a map here, so none is "fd_idx %u is not a map".
-            return match slots.get(index as usize) {
-                Some(&map) => Ok(map),
-                None => refuse(
-                    Errno::EINVAL,
-                    format!("fd_idx {index} out of bounds, fd_array_cnt {}", slots.len()),
-                ),
-            };
-        }
-        if !maps.has_fd_array() {
-            return refuse(EPROTO, "fd_idx without fd_array is invalid");
-        }
-        match maps.fd_at(index) {
-            Ok(fd) => self.use_map(fd, options, maps),
-            Err(errno) => refuse(errno, ""),
-        }
-    }
-
-    /// `__add_used_map`: the map once however many times the program
-    /// names it, and `check_map_prog_compatibility`.
-    fn add_map(&mut self, shape: MapShape, options: Options) -> Checked<u8> {
-        if let Some(i) = self.maps.iter().position(|m| m.id == shape.id) {
-            return Ok(i as u8);
-        }
-        if self.maps.len() >= MAX_USED_MAPS {
-            return refuse(
-                E2BIG,
-                format!(
-                    "The total number of maps per program has reached the limit of {MAX_USED_MAPS}"
-                ),
-            );
-        }
-        // A sleepable program, which is refused later anyway, uses only
-        // the types 7.0 lists.
-        if options.sleepable
-            && !matches!(
-                shape.kind,
-                map_type::HASH
-                    | map_type::LRU_HASH
-                    | map_type::ARRAY
-                    | map_type::ARRAY_OF_MAPS
-                    | map_type::HASH_OF_MAPS
-                    | map_type::QUEUE
-                    | map_type::STACK
-            )
-        {
-            return refuse(
-                Errno::EINVAL,
-                "Sleepable programs can only use array, hash, ringbuf and local storage maps",
-            );
-        }
-        self.maps.push(shape);
-        Ok((self.maps.len() - 1) as u8)
-    }
-
     /// Goes through the paths once more, only to write what they do: what
     /// the text shows of the values follows from what master forgets of
     /// them, which must decide nothing. `went` is how the walk itself went,
@@ -2766,10 +2682,10 @@ impl Walk {
         sink: &mut dyn Sink,
         went: (&Checked<()>, &Taken),
     ) {
-        let (starts, meets) = (self.starts.clone(), self.meets.clone());
+        let (starts, meets) = (self.checks.starts.clone(), self.meets.clone());
         // What each lookup's instruction names, which the walk does not
         // change.
-        let (loads, maps) = (self.loads.clone(), self.maps.clone());
+        let (loads, maps) = (self.checks.loads.clone(), self.checks.maps.clone());
         let lines = self.lines.clone();
         let map_sizes = |at: Option<usize>| map_sizes(&loads, &maps, at);
         let program = unread_slots::Program::new(insns, &starts, &meets, &map_sizes);
@@ -2889,26 +2805,23 @@ impl Walk {
             if self.meets[at] {
                 self.forget_slots(insns, &mut state);
             }
-            self.touched.clear();
             let returning = trace.as_mut().and_then(|trace| {
-                trace.arrive(&mut state, &self.maps, self.taken.processed);
+                trace.arrive(&mut state, &self.checks.maps, self.taken.processed);
                 let insn = insns[at];
                 let returns = insn.jumps() && insn.op() == jmp::EXIT && frame > 0;
-                returns.then(|| Trace::frame(&state, &self.maps))
+                returns.then(|| Trace::frame(&state, &self.checks.maps))
             });
             let before = state.regs;
-            state.ids = self.ids;
-            let step = match self.step(insns, &mut state, options) {
-                Ok(step) => {
-                    self.ids = self.ids.max(state.ids);
-                    step
-                }
+            let step = match self.checks.step(insns, &mut state, options) {
+                Ok(step) => step,
                 Err(mut refused) => {
                     if let Some(about) = refused.about.take().filter(|_| options.explain) {
-                        let map_sizes = |at: Option<usize>| map_sizes(&self.loads, &self.maps, at);
+                        let map_sizes = |at: Option<usize>| {
+                            map_sizes(&self.checks.loads, &self.checks.maps, at)
+                        };
                         let path = Path {
                             insns,
-                            starts: &self.starts,
+                            starts: &self.checks.starts,
                             meets: &self.meets,
                             map_sizes: &map_sizes,
                             at,
@@ -2938,12 +2851,13 @@ impl Walk {
                     let insn = insns[at];
                     if state.frame() == frame {
                         let now = state.regs;
-                        let read = self.touched.read;
+                        let read = self.checks.touched.read;
                         state
                             .history
                             .record(at, insn, &before, &now, &mut state.forgotten, read);
                         let mut history = std::mem::take(&mut state.history);
-                        history.record_stack(at, insn, &self.touched, |slot| state.held(slot));
+                        history
+                            .record_stack(at, insn, &self.checks.touched, |slot| state.held(slot));
                         state.history = history;
                     }
                     if state.frame() > frame {
@@ -2961,11 +2875,15 @@ impl Walk {
                     state.insn = next;
                     if let Some(trace) = trace {
                         if state.frame() > frame {
-                            trace.entered(&mut state, &self.maps);
+                            trace.entered(&mut state, &self.checks.maps);
                         } else if state.frame() < frame {
-                            trace.returned(&returning.unwrap_or_default(), &mut state, &self.maps);
+                            trace.returned(
+                                &returning.unwrap_or_default(),
+                                &mut state,
+                                &self.checks.maps,
+                            );
                         } else {
-                            trace.done(&mut state, insn, &before, &self.touched);
+                            trace.done(&mut state, insn, &before, &self.checks.touched);
                         }
                     }
                 }
@@ -2978,8 +2896,8 @@ impl Walk {
                         // Copies past those a jump tells are none now, which
                         // is not listed.
                         let now = state.regs;
-                        trace.done(&mut state, insns[at], &now, &self.touched);
-                        trace.went_on(&mut state, &self.maps);
+                        trace.done(&mut state, insns[at], &now, &self.checks.touched);
+                        trace.went_on(&mut state, &self.checks.maps);
                     }
                 }
                 Step::Branch(fall, target, learn) => {
@@ -2988,24 +2906,7 @@ impl Walk {
                     other.insn = target;
                     other.history.push(at, Event::Branch { taken: true });
                     state.history.push(at, Event::Branch { taken: false });
-                    match learn {
-                        Learn::Nothing => {}
-                        Learn::Compare(insn) => {
-                            refine(&mut other, insn, true);
-                            refine(&mut state, insn, false);
-                        }
-                        Learn::Null(id, on_target) => {
-                            other.null_check(id, on_target);
-                            state.null_check(id, !on_target);
-                        }
-                        Learn::NotNull(r, on_target) => {
-                            let s = if on_target { &mut other } else { &mut state };
-                            let reg = &mut s.regs[usize::from(r)];
-                            if let Reg::Ptr(Ptr::MaybeNull(map, id), base) = *reg {
-                                *reg = Reg::Ptr(Ptr::not_null(map, id), base);
-                            }
-                        }
-                    }
+                    learn.tell(&mut other, &mut state);
                     // What it told of a lookup's result is not listed, but
                     // in the registers compared.
                     let forks = match (&fork, learn) {
@@ -3027,7 +2928,7 @@ impl Walk {
                     // Before the jump's line tells anything of it.
                     few_enough(pending.len())?;
                     if let Some(trace) = trace {
-                        trace.went_on(&mut state, &self.maps);
+                        trace.went_on(&mut state, &self.checks.maps);
                     }
                     state.insn = fall;
                 }
@@ -3050,12 +2951,267 @@ impl Walk {
         }
     }
 
-    /// One instruction of a path: `sanitize_mark_insn_seen`, the
-    /// instruction's checks, and the 32-bit definitions it reads as 64
-    /// bits and makes.
+    /// What the rewrites after the walk depend on.
+    fn facts<'a>(&'a self, insns: &'a [Insn], options: Options) -> rewrite::Facts<'a> {
+        rewrite::Facts {
+            insns,
+            seen: &self.checks.seen,
+            through_ctx: &self.checks.through_ctx,
+            lookups: &self.checks.lookups,
+            maps: &self.checks.maps,
+            zext: &self.checks.zext,
+            rnd_hi32: options.rnd_hi32,
+        }
+    }
+
+    /// What each function found took, the main program's first.
+    fn functions(&self) -> Vec<Function> {
+        std::iter::zip(&self.taken.functions, &self.checks.depth)
+            .enumerate()
+            .map(|(f, (&[own, total], depth))| Function {
+                declared: self.checks.declared.get(f).cloned(),
+                own,
+                total,
+                stack: depth.div_ceil(8) * 8,
+            })
+            .collect()
+    }
+
+    /// The functions left once the stack is checked: one no path came to is
+    /// removed with its instructions, before the other rewrites.
+    fn kept_functions(&self) -> Vec<Function> {
+        std::iter::zip(self.functions(), &self.checks.starts)
+            .filter(|&(_, &start)| self.checks.seen[start])
+            .map(|(function, _)| function)
+            .collect()
+    }
+
+    /// `check_max_stack_depth`, after the walk: along every chain of calls
+    /// and references from the main program, in the instructions' order,
+    /// whether or not a path took them, no function comes twice, each one's
+    /// stack rounded up to 16 bytes, as Linux does with the JIT on, adds up
+    /// to [`MAX_STACK`] bytes at most, and no chain is more than
+    /// [`MAX_CALL_FRAMES`] frames deep. A chain is followed only where it
+    /// may be refused, so that the first one that is is the one Linux
+    /// finds.
+    fn max_stack_depth(&mut self, insns: &[Insn]) -> Checked<()> {
+        let n = self.checks.starts.len();
+        let round =
+            |f: usize| i64::from((self.checks.depth[f].div_ceil(8) * 8).next_multiple_of(16));
+        let links = links(insns, &self.checks.starts);
+        // For each function at each frame (1 the main program's), the
+        // deepest stack of the chains below it and whether one of them goes
+        // past the most frames, as one that is a circle does.
+        let mut below = vec![[None::<(i64, bool)>; MAX_CALL_FRAMES + 1]; n];
+        fn measure(
+            f: usize,
+            frame: usize,
+            links: &[Vec<(usize, usize)>],
+            round: &dyn Fn(usize) -> i64,
+            below: &mut [[Option<(i64, bool)>; MAX_CALL_FRAMES + 1]],
+        ) -> (i64, bool) {
+            if let Some(m) = below[f][frame] {
+                return m;
+            }
+            let mut m = (round(f), false);
+            if frame >= MAX_CALL_FRAMES {
+                m.1 = !links[f].is_empty();
+            } else {
+                for &(_, g) in &links[f] {
+                    let (depth, deep) = measure(g, frame + 1, links, round, below);
+                    m = (m.0.max(round(f) + depth), m.1 || deep);
+                }
+            }
+            below[f][frame] = Some(m);
+            m
+        }
+        // `chain` has the functions down to `f`, each with the stack to its end.
+        fn walk(
+            f: usize,
+            chain: &mut Vec<(usize, i64)>,
+            links: &[Vec<(usize, usize)>],
+            round: &dyn Fn(usize) -> i64,
+            below: &mut [[Option<(i64, bool)>; MAX_CALL_FRAMES + 1]],
+            max: &mut i64,
+            declared: &[Declared],
+        ) -> Checked<()> {
+            let depth = chain.last().map_or(0, |&(_, depth)| depth) + round(f);
+            chain.push((f, depth));
+            let frames = chain.len();
+            *max = (*max).max(depth);
+            if depth > MAX_STACK {
+                return refuse(
+                    EACCES,
+                    format!("combined stack size of {frames} calls is {depth}. Too large"),
+                );
+            }
+            for &(at, g) in &links[f] {
+                if chain.iter().any(|&(f, _)| f == g) {
+                    return recursive(at, "call or callback", declared, [f, g]);
+                }
+                if frames >= MAX_CALL_FRAMES {
+                    return refuse(
+                        E2BIG,
+                        format!("the call stack of {frames} frames is too deep !"),
+                    );
+                }
+                // A chain that cannot fail adds only its deepest stack to
+                // the maximum, as Linux's walk of it would.
+                let (d, deep) = measure(g, frames + 1, links, round, below);
+                if depth + d <= MAX_STACK && !deep {
+                    *max = (*max).max(depth + d);
+                    continue;
+                }
+                walk(g, chain, links, round, below, max, declared)?;
+            }
+            chain.pop();
+            Ok(())
+        }
+        let mut max = 0;
+        let chain = &mut Vec::new();
+        let declared = &self.checks.declared;
+        let result = walk(0, chain, &links, &round, &mut below, &mut max, declared);
+        self.max_depth = max as u32;
+        result
+    }
+}
+
+impl Checks {
+    /// Keeps what the slots of the bytes from `least` to `end` of a frame
+    /// hold, which the instruction is about to write.
+    fn touch(&mut self, s: &State, frame: u8, least: i64, end: i64) {
+        self.touched.bytes.push((frame, least, end, true));
+        for index in Stack::index(end - 1)..=Stack::index(least) {
+            let slot = history::Slot {
+                frame,
+                index: index as u8,
+            };
+            self.touched.write(slot, s.held(slot));
+        }
+    }
+
+    /// `add_used_map`: the map of `fd`, as [`Checks::add_map`] adds it.
+    fn use_map(&mut self, fd: i32, options: Options, maps: &mut dyn Maps) -> Checked<u8> {
+        match maps.map(fd) {
+            Ok(shape) => self.add_map(shape, options),
+            Err(errno) => refuse(errno, format!("fd {fd} is not pointing to valid bpf_map")),
+        }
+    }
+
+    /// `process_fd_array`. With `fd_array_cnt` every entry is bound before
+    /// the instructions are read, each a map or a BTF (the emulator has
+    /// none); without it each index is read as an instruction names it
+    /// ([`Checks::map_at`]).
+    fn bind_fd_array(&mut self, options: Options, maps: &mut dyn Maps) -> Checked<()> {
+        let cnt = maps.fd_array_cnt();
+        if cnt == 0 {
+            return Ok(());
+        }
+        // Master's lines; 7.0 reads the array at 0 (EFAULT) and takes up to
+        // U32_MAX / 4 entries.
+        if !maps.has_fd_array() {
+            return refuse(
+                Errno::EINVAL,
+                format!("fd_array_cnt {cnt} without fd_array is invalid"),
+            );
+        }
+        if cnt > MAX_FD_ARRAY_CNT {
+            return refuse(
+                E2BIG,
+                format!("fd_array has too many entries ({cnt}, max {MAX_FD_ARRAY_CNT})"),
+            );
+        }
+        let mut slots = Vec::new();
+        for index in 0..cnt {
+            let fd = match maps.fd_at(index) {
+                Ok(fd) => fd,
+                Err(errno) => return refuse(errno, ""),
+            };
+            let map = match maps.map(fd) {
+                Ok(shape) => self.add_map(shape, options)?,
+                Err(errno) => {
+                    return refuse(
+                        errno,
+                        format!("fd {fd} is not pointing to valid bpf_map or btf"),
+                    );
+                }
+            };
+            slots.push(map);
+        }
+        self.slots = Some(slots);
+        Ok(())
+    }
+
+    /// `fd_array_get_map_idx`: the map at `index` in the loader's
+    /// `fd_array`. The index is master's u32; 7.0 scales the s32 instead,
+    /// so a negative one reads before the array there, and it reads a
+    /// continuous array past its count too.
+    fn map_at(&mut self, index: u32, options: Options, maps: &mut dyn Maps) -> Checked<u8> {
+        if let Some(slots) = &self.slots {
+            // Every entry is a map here, so none is "fd_idx %u is not a map".
+            return match slots.get(index as usize) {
+                Some(&map) => Ok(map),
+                None => refuse(
+                    Errno::EINVAL,
+                    format!("fd_idx {index} out of bounds, fd_array_cnt {}", slots.len()),
+                ),
+            };
+        }
+        if !maps.has_fd_array() {
+            return refuse(EPROTO, "fd_idx without fd_array is invalid");
+        }
+        match maps.fd_at(index) {
+            Ok(fd) => self.use_map(fd, options, maps),
+            Err(errno) => refuse(errno, ""),
+        }
+    }
+
+    /// `__add_used_map`: the map once however many times the program
+    /// names it, and `check_map_prog_compatibility`.
+    fn add_map(&mut self, shape: MapShape, options: Options) -> Checked<u8> {
+        if let Some(i) = self.maps.iter().position(|m| m.id == shape.id) {
+            return Ok(i as u8);
+        }
+        if self.maps.len() >= MAX_USED_MAPS {
+            return refuse(
+                E2BIG,
+                format!(
+                    "The total number of maps per program has reached the limit of {MAX_USED_MAPS}"
+                ),
+            );
+        }
+        // A sleepable program, which is refused later anyway, uses only
+        // the types 7.0 lists.
+        if options.sleepable
+            && !matches!(
+                shape.kind,
+                map_type::HASH
+                    | map_type::LRU_HASH
+                    | map_type::ARRAY
+                    | map_type::ARRAY_OF_MAPS
+                    | map_type::HASH_OF_MAPS
+                    | map_type::QUEUE
+                    | map_type::STACK
+            )
+        {
+            return refuse(
+                Errno::EINVAL,
+                "Sleepable programs can only use array, hash, ringbuf and local storage maps",
+            );
+        }
+        self.maps.push(shape);
+        Ok((self.maps.len() - 1) as u8)
+    }
+
+    /// The instruction `s` is before, which leaves it as it is after it:
+    /// `sanitize_mark_insn_seen`, the instruction's checks, and the 32-bit
+    /// definitions it reads as 64 bits and makes. What it did to the stacks
+    /// is in `touched`.
     fn step(&mut self, insns: &[Insn], s: &mut State, options: Options) -> Checked<Step> {
         let i = s.insn;
         let insn = insns[i];
+        self.touched.clear();
+        s.ids = self.ids;
         self.seen[i] = true;
         if insn.ldimm64() {
             self.seen[i + 1] = true;
@@ -3064,6 +3220,7 @@ impl Walk {
         let other = split(s, insn);
         let step = self.check_insn(insns, s, options)?;
         subreg_defs(s, insn, i);
+        self.ids = self.ids.max(s.ids);
         let Some(mut other) = other else {
             return Ok(step);
         };
@@ -3516,9 +3673,7 @@ impl Walk {
             }
         }
     }
-}
 
-impl Walk {
     /// `check_ptr_to_map_access` of `bytes` at `off` through the register
     /// `r`, a pointer to the map of the index `map`, once
     /// `check_ptr_alignment` has passed: the map's own struct, which is
@@ -4159,134 +4314,11 @@ impl Walk {
         Ok(Step::Next(start))
     }
 
-    /// What the rewrites after the walk depend on.
-    fn facts<'a>(&'a self, insns: &'a [Insn], options: Options) -> rewrite::Facts<'a> {
-        rewrite::Facts {
-            insns,
-            seen: &self.seen,
-            through_ctx: &self.through_ctx,
-            lookups: &self.lookups,
-            maps: &self.maps,
-            zext: &self.zext,
-            rnd_hi32: options.rnd_hi32,
-        }
-    }
-
     /// `grow_stack_state`: the frames of `subprog` reach `bytes` below
     /// their frame pointer.
     fn deepen(&mut self, subprog: usize, bytes: i64) {
         let depth = &mut self.depth[subprog];
         *depth = (*depth).max(bytes as u32);
-    }
-
-    /// What each function found took, the main program's first.
-    fn functions(&self) -> Vec<Function> {
-        std::iter::zip(&self.taken.functions, &self.depth)
-            .enumerate()
-            .map(|(f, (&[own, total], depth))| Function {
-                declared: self.declared.get(f).cloned(),
-                own,
-                total,
-                stack: depth.div_ceil(8) * 8,
-            })
-            .collect()
-    }
-
-    /// The functions left once the stack is checked: one no path came to is
-    /// removed with its instructions, before the other rewrites.
-    fn kept_functions(&self) -> Vec<Function> {
-        std::iter::zip(self.functions(), &self.starts)
-            .filter(|&(_, &start)| self.seen[start])
-            .map(|(function, _)| function)
-            .collect()
-    }
-
-    /// `check_max_stack_depth`, after the walk: along every chain of calls
-    /// and references from the main program, in the instructions' order,
-    /// whether or not a path took them, no function comes twice, each one's
-    /// stack rounded up to 16 bytes, as Linux does with the JIT on, adds up
-    /// to [`MAX_STACK`] bytes at most, and no chain is more than
-    /// [`MAX_CALL_FRAMES`] frames deep. A chain is followed only where it
-    /// may be refused, so that the first one that is is the one Linux
-    /// finds.
-    fn max_stack_depth(&mut self, insns: &[Insn]) -> Checked<()> {
-        let n = self.starts.len();
-        let round = |f: usize| i64::from((self.depth[f].div_ceil(8) * 8).next_multiple_of(16));
-        let links = links(insns, &self.starts);
-        // For each function at each frame (1 the main program's), the
-        // deepest stack of the chains below it and whether one of them goes
-        // past the most frames, as one that is a circle does.
-        let mut below = vec![[None::<(i64, bool)>; MAX_CALL_FRAMES + 1]; n];
-        fn measure(
-            f: usize,
-            frame: usize,
-            links: &[Vec<(usize, usize)>],
-            round: &dyn Fn(usize) -> i64,
-            below: &mut [[Option<(i64, bool)>; MAX_CALL_FRAMES + 1]],
-        ) -> (i64, bool) {
-            if let Some(m) = below[f][frame] {
-                return m;
-            }
-            let mut m = (round(f), false);
-            if frame >= MAX_CALL_FRAMES {
-                m.1 = !links[f].is_empty();
-            } else {
-                for &(_, g) in &links[f] {
-                    let (depth, deep) = measure(g, frame + 1, links, round, below);
-                    m = (m.0.max(round(f) + depth), m.1 || deep);
-                }
-            }
-            below[f][frame] = Some(m);
-            m
-        }
-        // `chain` has the functions down to `f`, each with the stack to its end.
-        fn walk(
-            f: usize,
-            chain: &mut Vec<(usize, i64)>,
-            links: &[Vec<(usize, usize)>],
-            round: &dyn Fn(usize) -> i64,
-            below: &mut [[Option<(i64, bool)>; MAX_CALL_FRAMES + 1]],
-            max: &mut i64,
-            declared: &[Declared],
-        ) -> Checked<()> {
-            let depth = chain.last().map_or(0, |&(_, depth)| depth) + round(f);
-            chain.push((f, depth));
-            let frames = chain.len();
-            *max = (*max).max(depth);
-            if depth > MAX_STACK {
-                return refuse(
-                    EACCES,
-                    format!("combined stack size of {frames} calls is {depth}. Too large"),
-                );
-            }
-            for &(at, g) in &links[f] {
-                if chain.iter().any(|&(f, _)| f == g) {
-                    return recursive(at, "call or callback", declared, [f, g]);
-                }
-                if frames >= MAX_CALL_FRAMES {
-                    return refuse(
-                        E2BIG,
-                        format!("the call stack of {frames} frames is too deep !"),
-                    );
-                }
-                // A chain that cannot fail adds only its deepest stack to
-                // the maximum, as Linux's walk of it would.
-                let (d, deep) = measure(g, frames + 1, links, round, below);
-                if depth + d <= MAX_STACK && !deep {
-                    *max = (*max).max(depth + d);
-                    continue;
-                }
-                walk(g, chain, links, round, below, max, declared)?;
-            }
-            chain.pop();
-            Ok(())
-        }
-        let mut max = 0;
-        let chain = &mut Vec::new();
-        let declared = &self.declared;
-        let result = walk(0, chain, &links, &round, &mut below, &mut max, declared);
-        self.max_depth = max as u32;
-        result
     }
 }
 
@@ -5238,7 +5270,7 @@ fn constant_math(insn: Insn, a: u64, b: u64) -> Option<u64> {
 /// The jumps: `BPF_JA`, `BPF_EXIT`, a call, and `check_cond_jmp_op`.
 fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
     match insn.op() {
-        jmp::CALL => unreachable!("Walk::jmp_op calls the helpers"),
+        jmp::CALL => unreachable!("Checks::jmp_op calls the helpers"),
         jmp::JA if insn.x() => gap("indirect jumps"),
         jmp::JA => Ok(Step::Next((i as i64 + insn.jump() + 1) as usize)),
         jmp::EXIT => {
@@ -5425,7 +5457,7 @@ fn func_exit(s: &mut State, insn: Insn) -> Checked<Step> {
     if let Reg::Ptr(Ptr::Stack(..), _) = r0 {
         return refuse(Errno::EINVAL, "cannot return stack pointer to the caller");
     }
-    // Walk::jmp_op comes here only from a callee.
+    // Checks::jmp_op comes here only from a callee.
     let Some(caller) = s.callers.pop() else {
         return refuse(Errno::EFAULT, "");
     };

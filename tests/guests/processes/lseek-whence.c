@@ -74,9 +74,14 @@ int main(void) {
     unsigned long program[16] = {1UL | 2UL << 32, (unsigned long)code, (unsigned long)"GPL"};
     look("a BPF program", syscall(SYS_bpf, 5, program, sizeof program));
     look("fsopen", syscall(SYS_fsopen, "tmpfs", 0));
-    long queue = syscall(SYS_mq_open, "sought", O_CREAT | O_RDWR, 0600, NULL);
+    char sought[32];
+    snprintf(sought, sizeof sought, "sought-%d", (int)getpid());
+    long queue = syscall(SYS_mq_open, sought, O_CREAT | O_EXCL | O_RDWR, 0600, NULL);
+    if (queue < 0 || syscall(SYS_mq_unlink, sought)) {
+        printf("no message queue: %d\n", errno);
+        return 2;
+    }
     look("a message queue", queue);
-    syscall(SYS_mq_unlink, "sought");
     /* Data or a hole from a negative offset is ENXIO only since 7a5783cfac71,
        which the runner's kernel lacks: the unit tests have it. */
     static const long offsets[] = {-1, 0, 1, 79, 80, 81};

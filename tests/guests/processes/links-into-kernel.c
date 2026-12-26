@@ -289,6 +289,55 @@ static void behind(void) {
     close(here);
 }
 
+/* By the link of a descriptor of a directory, a file and none that is open, in
+   a directory that is closed to the user, and what is after the link: the walk
+   goes on from there, and asks no search of what is above. */
+static int past_descriptors(const char *who) {
+    static const char *const after[] = {"", "/.", "/./", "/.//", "//", "/", "/..", "/../"};
+    static const char *const names[] = {"direct", "to", "chain"};
+    static const int flags[] = {O_RDONLY, O_CREAT, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW, O_CREAT | O_WRONLY, O_PATH};
+    int fds[] = {open("shut/dir", O_RDONLY | O_DIRECTORY), open("shut/file", O_RDONLY), 99};
+    if (fds[0] < 0 || fds[1] < 0) return 12;
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        if (strcmp(who, "root") && (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000))) _exit(13);
+        for (int d = 0; d < 3; d++) {
+            for (size_t a = 0; a < sizeof after / sizeof *after; a++) {
+                char to[64];
+                sprintf(to, "/proc/self/fd/%d%s", fds[d], after[a]);
+                if (symlink(to, "open/to") || symlink("to", "open/chain")) _exit(14);
+                for (int n = 0; n < 3; n++) {
+                    char at[16];
+                    sprintf(at, "open/%s", names[n]);
+                    printf("  %s %s by the descriptor of %s%s:", who, names[n], d ? d > 1 ? "none" : "a file" : "a directory", after[a]);
+                    for (size_t i = 0; i < sizeof flags / sizeof *flags; i++) {
+                        /* Left out, as limitations.md says: by a link, the
+                           closed directory above opens to the user. */
+                        if (!i && !d && n && !strncmp(after[a], "/..", 3)) {
+                            printf(" -");
+                            continue;
+                        }
+                        int fd = open(n ? at : to, flags[i], 0600);
+                        printf(" %d", error(fd));
+                        if (fd >= 0) close(fd);
+                    }
+                    printf("\n");
+                }
+                unlink("open/to");
+                unlink("open/chain");
+            }
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = -1;
+    if (child < 0 || waitpid(child, &status, 0) != child) return 15;
+    close(fds[0]);
+    close(fds[1]);
+    return status ? 16 : 0;
+}
+
 int main(void) {
     static const char *const mounts[] = {"/dev/pts", "/dev", "/proc"};
     char directory[] = "/tmp/links-XXXXXX";
@@ -315,6 +364,14 @@ int main(void) {
     dots();
     printf("behind dots\n");
     behind();
+    printf("past descriptors\n");
+    if (chmod(directory, 0755) || mkdir("open", 0700) || chmod("open", 0777) || mkdir("shut", 0755) ||
+        mkdir("shut/dir", 0755) || close(open("shut/file", O_CREAT | O_WRONLY, 0600)) || chmod("shut/file", 0666) ||
+        chmod("shut", 0700))
+        return 17;
+    int unread = past_descriptors("root");
+    if (!unread) unread = past_descriptors("user");
+    if (unread) return unread;
     printf("read-only\n");
     symlink("/dev/pts", "link");
     printf("  link: %d\n", error(mount(NULL, "link", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL)));

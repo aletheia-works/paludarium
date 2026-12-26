@@ -1391,6 +1391,21 @@ impl Files {
             counts.push((path.to_vec(), links));
         }
     }
+    /// Puts a slash after `path`, unless it has one, and tells of it what is
+    /// told of the walk to `path` ([`Self::jumped`], [`Self::links_used`]).
+    fn end_in_slash(&self, path: &mut Vec<u8>) {
+        if path.ends_with(b"/") {
+            return;
+        }
+        let (landed, links) = (self.jumped(path), self.links_used(path));
+        path.push(b'/');
+        if landed.is_some() {
+            self.jumps.borrow_mut().push((path.clone(), landed));
+        }
+        if links > 0 {
+            self.used_links(path, links);
+        }
+    }
     /// Forgets the paths the last call read ([`Self::jumped`]).
     pub(crate) fn call_begins(&mut self) {
         self.jumps.get_mut().clear();
@@ -13833,19 +13848,14 @@ fn creating_through_link(
     {
         let mut at = through_magic_links(c, target)?;
         if paludarium_vfs::normalize_path(&at).is_ok_and(|at| at == end) {
-            if slashed && !at.ends_with(b"/") {
-                let landed = c.files.jumped(&at);
-                at.push(b'/');
-                c.files.jumps.borrow_mut().push((at.clone(), landed));
+            if slashed {
+                c.files.end_in_slash(&mut at);
             }
             reached = Some(at);
         }
     }
-    if slash
-        && let Some(path) = &mut reached
-        && !path.ends_with(b"/")
-    {
-        path.push(b'/');
+    if slash && let Some(path) = &mut reached {
+        c.files.end_in_slash(path);
     }
     Ok((reached, false))
 }
@@ -16442,8 +16452,8 @@ fn through_generated_links(
             return Err(Errno(40)); // ELOOP
         }
         c.files.used_links(&jumped, links);
-        if link_slash && !jumped.ends_with(b"/") {
-            jumped.push(b'/');
+        if link_slash {
+            c.files.end_in_slash(&mut jumped);
         }
         if Generated::of(crate::permissions::trimmed(&jumped)).kernels() {
             return Ok(Some(jumped));

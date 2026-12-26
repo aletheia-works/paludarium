@@ -411,6 +411,73 @@ fn an_unnamed_file_is_not_made_behind_a_closed_directory() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+/// An open that may make the file, past a descriptor's link and what is after
+/// it: the walk goes on from the directory the link leads to, and asks no
+/// search of those above it.
+#[test]
+fn an_open_that_makes_goes_on_from_a_descriptor_s_directory() {
+    const CREAT: u64 = 0o100;
+    const EXCL: u64 = 0o200;
+    const ENOENT: i64 = -2;
+    const EEXIST: i64 = -17;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/closed", [0o755, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/closed/dir", [0o755, 0]), 0);
+    let dir = e.on(OPEN, "/tmp/closed/dir", [DIRECTORY, 0]);
+    let file = e.on(OPEN, "/tmp/closed/file", [CREAT, 0o666]);
+    assert!(dir >= 0 && file >= 0);
+    assert_eq!(e.on(CHMOD, "/tmp/closed/file", [0o666, 0]), 0);
+    assert_eq!(e.on(CHMOD, "/tmp/closed", [0o700, 0]), 0);
+    let root = e.t.state.credentials.clone();
+    let mut wrong = Vec::new();
+    for user in [0, 1000] {
+        for (what, fd) in [("directory", dir), ("file", file), ("none", 99)] {
+            for end in ["/.", "/./", "/.//", "//", "/", "/..", "/../"] {
+                let dotted = end.contains('.');
+                let to = format!("/proc/self/fd/{fd}{end}");
+                assert_eq!(e.two(SYMLINK, &to, "/tmp/link"), 0);
+                assert_eq!(e.two(SYMLINK, "link", "/tmp/chain"), 0);
+                if user != 0 {
+                    let to = root.setresgid(user, user, user).unwrap();
+                    e.t.state.credentials = to.setresuid(user, user, user).unwrap();
+                }
+                for (name, link) in [(&*to, false), ("/tmp/link", true), ("/tmp/chain", true)] {
+                    let up = user != 0 && end.contains("..");
+                    let found = match what {
+                        // The directory above is closed to the user.
+                        "directory" if up => EACCES,
+                        "directory" => 0,
+                        "file" => ENOTDIR,
+                        _ => ENOENT,
+                    };
+                    // By a link this opens it still, as limitations.md says.
+                    let open = !(link && up && what == "directory");
+                    let made = match (dotted, what) {
+                        (true, "file" | "none") => found,
+                        _ => EISDIR,
+                    };
+                    let alone = match (link, dotted, what) {
+                        (true, ..) | (_, true, "directory") => EEXIST,
+                        _ => made,
+                    };
+                    for (flags, expected) in [(0, found), (CREAT, made), (CREAT | EXCL, alone)] {
+                        let got = e.on(OPEN, name, [flags, 0o600]).min(0);
+                        if got != expected && (flags != 0 || open) {
+                            wrong.push(format!(
+                                "{user} {what} {end} {name} {flags:o}: {got}, not {expected}"
+                            ));
+                        }
+                    }
+                }
+                e.t.state.credentials = root.clone();
+                for link in ["/tmp/link", "/tmp/chain"] {
+                    assert_eq!(e.on(87, link, [0, 0]), 0);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
 /// Slashes after a name, however many, in the path or in a link's text, count
 /// once the directory the name is in is found: before that, the walk tells
 /// what is wrong with the way there, to root and to a user.

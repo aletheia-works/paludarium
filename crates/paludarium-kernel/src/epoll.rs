@@ -493,7 +493,14 @@ impl EpollInstance {
                 // and list it if it is ready. The file is watched first, so
                 // that a change after the poll is heard.
                 let told = file.tells_every_change();
-                let first = Arc::new(FirstWakes::queued_on(&state.woken, key, events));
+                let first = FirstWakes::queued_on(&state.woken, key, events);
+                // Linux's `ep_modify` leaves it where it is in the file's
+                // wait queue.
+                let old = state.interests.get(&key).and_then(|i| i.wakes.as_ref());
+                let first = Arc::new(match old {
+                    Some(old) => first.instead_of(old),
+                    None => first,
+                });
                 let wakes = file.watch_wakes(&first).then_some(first);
                 let told = told && wakes.is_some();
                 // `ep_modify` leaves one on the list where it is, and one

@@ -11965,3 +11965,349 @@ fn an_epoll_hears_of_a_shutdown_with_no_connection() {
     assert_eq!(f.poll(e, 0), 1);
     assert_eq!(read_u32(&f, DATA + 64), 0x10);
 }
+/// A datagram is in its socket's send buffer from when its bytes are copied,
+/// and however it leaves, sent, dropped on its way or by an error of the
+/// call, each wait for output hears of it once: an epoll, one that watches
+/// that epoll, and a thread that waits with neither
+/// ([`crate::events::ReadinessHub::token`]). One that was never copied, or
+/// that `connect` takes back, tells nothing.
+#[test]
+fn every_way_a_datagram_leaves_its_send_buffer_tells() {
+    const ET: u32 = 1 << 31;
+    const MORE: u64 = 0x8000;
+    const BIG: u64 = 0x80_0000;
+    /// What a step does: a send of so many bytes with flags, one whose bytes
+    /// cannot be read, a segment size first, the end of `UDP_CORK`,
+    /// `connect` to `AF_UNSPEC`, and `shutdown` of its output.
+    enum Step {
+        Send(u64, u64),
+        Fault(u64),
+        Segments(i32, u64, u64),
+        Uncork,
+        UncorkSegments,
+        Disconnect,
+        Shutdown,
+    }
+    use Step::*;
+    let errno = |e: i32| Errno(e).to_syscall_return();
+    /// A name, and each step with what it gives and whether it tells.
+    type Row = (&'static str, Vec<(Step, u64, bool)>);
+    let rows: Vec<Row> = vec![
+        ("sent", vec![(Send(3, 0), 3, true)]),
+        ("not read", vec![(Fault(0), errno(14), true)]),
+        ("not read, kept", vec![(Fault(MORE), errno(14), true)]),
+        (
+            "segments",
+            vec![(Segments(60_000, 60_001, 0), 60_001, true)],
+        ),
+        ("one segment", vec![(Segments(1, 1, 0), 1, true)]),
+        (
+            "too many segments",
+            vec![(Segments(1, 200, 0), errno(22), true)],
+        ),
+        (
+            "too many segments, kept",
+            vec![
+                (Segments(1, 200, MORE), 200, false),
+                (Send(1, 0), errno(22), true),
+            ],
+        ),
+        (
+            "kept",
+            vec![(Send(3, MORE), 3, false), (Send(1, 0), 1, true)],
+        ),
+        (
+            "kept, more not read",
+            vec![(Send(3, MORE), 3, false), (Fault(0), errno(14), true)],
+        ),
+        (
+            "kept, more too long",
+            vec![
+                (Send(3, MORE), 3, false),
+                (Send(65_535, MORE), errno(90), true),
+            ],
+        ),
+        (
+            "kept, uncorked",
+            vec![(Send(3, MORE), 3, false), (Uncork, 0, true)],
+        ),
+        (
+            "too many segments, uncorked",
+            vec![
+                (Segments(1, 200, MORE), 200, false),
+                (UncorkSegments, 0, true),
+            ],
+        ),
+        (
+            "kept, disconnected",
+            vec![(Send(3, MORE), 3, false), (Disconnect, 0, false)],
+        ),
+        (
+            "kept, shut down",
+            vec![(Send(3, MORE), 3, false), (Shutdown, errno(107), true)],
+        ),
+    ];
+    // To a socket, a port nobody has, and a route that rejects, whose error
+    // the socket asks for or not.
+    for (v6, whither) in [
+        (false, "taken"),
+        (false, "unused"),
+        (true, "taken"),
+        (true, "unused"),
+        (true, "rejected"),
+        (true, "rejected, asked"),
+    ] {
+        let mut t = Waiting::new(v6);
+        t.f.mem
+            .map(
+                Some(GuestAddr(BIG)),
+                0x10000,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        if whither.starts_with("rejected") {
+            // Through `lo`, to an address the machine has not.
+            t.route_by(None, true);
+        }
+        let family = u64::from(t.family());
+        let ip = match (whither, v6) {
+            ("taken" | "unused", false) => vec![127, 0, 0, 1],
+            ("taken" | "unused", true) => core::net::Ipv6Addr::LOCALHOST.octets().to_vec(),
+            _ => t.far(),
+        };
+        if whither == "taken" {
+            let taker = t.f.ret(41, [family, 2, 0, 0, 0, 0]);
+            let size = t.name_of(&ip);
+            assert_eq!(t.f.ret(49, [taker, DATA + 0x200, size, 0, 0, 0]), 0);
+        }
+        for (name, steps) in &rows {
+            let told = |t: &mut Waiting, e: u64| {
+                let n = t.f.poll(e, 0);
+                (n, t.f.poll(e, 0))
+            };
+            let fd = t.f.ret(41, [family, 2 | 0x800, 0, 0, 0, 0]);
+            let option = |t: &mut Waiting, level: u64, name: u64, value: i32| {
+                let at = GuestAddr(DATA + 0x300);
+                t.f.mem.write(at, &value.to_le_bytes()).unwrap();
+                assert_eq!(t.f.ret(54, [fd, level, name, DATA + 0x300, 4, 0]), 0);
+            };
+            if whither == "rejected, asked" {
+                option(&mut t, 41, 25, 1);
+            }
+            let (e, outer) = (t.f.epoll(), t.f.epoll());
+            assert_eq!(t.f.add(e, fd, 4 | ET, 1), 0);
+            assert_eq!(t.f.add(outer, e, 1 | ET, 2), 0);
+            told(&mut t, outer);
+            told(&mut t, e);
+            told(&mut t, outer);
+            for (n, (step, gives, tells)) in steps.iter().enumerate() {
+                let size = t.name_of(&ip);
+                let to = DATA + 0x200;
+                let hub = Arc::clone(&t.f.kernel.files.readiness);
+                let before = hub.token.value();
+                let r = match *step {
+                    Send(len, flags) => t.f.ret(44, [fd, BIG, len, flags, to, size]),
+                    Fault(flags) => t.f.ret(44, [fd, 8, 3, flags, to, size]),
+                    Segments(each, len, flags) => {
+                        option(&mut t, 17, 103, each);
+                        t.f.ret(44, [fd, BIG, len, flags, to, size])
+                    }
+                    Uncork | UncorkSegments => {
+                        option(&mut t, 17, 1, 1);
+                        option(&mut t, 17, 1, 0);
+                        0
+                    }
+                    Disconnect => {
+                        t.f.mem.write(GuestAddr(to), &[0; 16]).unwrap();
+                        t.f.ret(42, [fd, to, 16, 0, 0, 0])
+                    }
+                    Shutdown => t.f.ret(48, [fd, 1, 0, 0, 0, 0]),
+                };
+                let row = format!("{v6} {whither}, {name}, {n}");
+                assert_eq!(r, *gives, "{row}");
+                let heard = (u64::from(*tells), 0);
+                assert!(!tells || hub.token.value() != before, "{row}");
+                assert_eq!(told(&mut t, outer), heard, "{row}, nested");
+                assert_eq!(told(&mut t, e), heard, "{row}");
+                told(&mut t, outer);
+            }
+            for fd in [fd, e, outer] {
+                assert_eq!(t.f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+        }
+    }
+}
+/// One that waits for its neighbour stays in the send buffer until it goes
+/// to it, is dropped for one that came later, or the neighbour gives up.
+#[test]
+fn a_datagram_that_waits_for_its_neighbour_tells_as_it_leaves() {
+    const ET: u32 = 1 << 31;
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let fd = t.f.ret(41, [u64::from(t.family()), 2 | 0x800, 0, 0, 0, 0]);
+        let e = t.f.epoll();
+        assert_eq!(t.f.add(e, fd, 4 | ET, 1), 0);
+        assert_eq!(t.f.poll(e, 0), 1);
+        let send = |t: &mut Waiting, last: u8| {
+            let size = t.name(last);
+            assert_eq!(t.f.ret(44, [fd, DATA, 1, 0, DATA + 0x200, size]), 1);
+        };
+        let hub = Arc::clone(&t.f.kernel.files.readiness);
+        // It gives up.
+        send(&mut t, 9);
+        t.at(2_999);
+        assert_eq!(t.f.poll(e, 0), 0, "{v6}");
+        let before = hub.token.value();
+        t.at(3_000);
+        assert_ne!(hub.token.value(), before, "{v6}");
+        assert_eq!(t.f.poll(e, 0), 1, "{v6}");
+        // It is found.
+        send(&mut t, 8);
+        assert_eq!(t.f.poll(e, 0), 0, "{v6}");
+        let before = hub.token.value();
+        t.resolves(fd, 8, true);
+        assert_ne!(hub.token.value(), before, "{v6}");
+        assert_eq!(t.f.poll(e, 0), 1, "{v6}");
+        assert_eq!(t.f.poll(e, 0), 0, "{v6}");
+    }
+}
+/// A new mask of a file's bits in an epoll (`EPOLL_CTL_MOD`) leaves the file
+/// its place among those a wake-up tells of; added again, it is the last.
+#[test]
+fn a_file_an_epoll_watches_anew_keeps_its_place() {
+    const SIGUSR1: u64 = 10;
+    /// Operations on the files by number, and the order they are told in.
+    type Row = (&'static [(u64, usize)], [u64; 3]);
+    let steps: [Row; 6] = [
+        (&[], [3, 2, 1]),
+        (&[(3, 0)], [3, 2, 1]),
+        (&[(3, 1)], [3, 2, 1]),
+        (&[(3, 2), (3, 0), (3, 1)], [3, 2, 1]),
+        (&[(2, 0), (1, 0)], [1, 3, 2]),
+        (&[(0, 0), (3, 0)], [3, 2, 1]),
+    ];
+    for (quiet, (steps, order)) in [false, true]
+        .into_iter()
+        .flat_map(|quiet| steps.map(|row| (quiet, row)))
+    {
+        let mut f = Fixture::new();
+        let set = 1u64 << (SIGUSR1 - 1);
+        f.mem.write_u64(GuestAddr(DATA + 128), set).unwrap();
+        assert_eq!(f.ret(14, [0, DATA + 128, 0, 8, 0, 0]), 0);
+        let files = [(); 3].map(|()| f.ret(289, [-1i64 as u64, DATA + 128, 8, 0, 0, 0]));
+        let e = f.epoll();
+        for (file, data) in files.into_iter().zip(1..) {
+            assert_eq!(f.add(e, file, 1, data), 0);
+        }
+        if quiet {
+            assert_eq!(f.poll(e, 0), 0);
+        }
+        for &(op, n) in steps {
+            // 0 is a new mask with no bit in it.
+            let mut event = u32::from(op != 0).to_le_bytes().to_vec();
+            event.extend((n as u64 + 1).to_le_bytes());
+            f.mem.write(GuestAddr(DATA), &event).unwrap();
+            let op = if op == 0 { 3 } else { op };
+            assert_eq!(f.ret(233, [e, op, files[n], DATA, 0, 0]), 0);
+        }
+        let pid = f.ret(39, [0; 6]);
+        assert_eq!(f.ret(62, [pid, SIGUSR1, 0, 0, 0, 0]), 0);
+        assert_eq!(f.poll(e, 0), 3);
+        let came = [0, 1, 2].map(|n| f.mem.read_u64(GuestAddr(DATA + 68 + 12 * n)).unwrap());
+        assert_eq!(came, order, "{quiet} {steps:?}");
+    }
+}
+/// A setting of `/proc/sys` wakes nobody: an epoll that watches another
+/// whose file is ready still, and heard of it, hears nothing more.
+#[test]
+fn a_setting_tells_no_epoll_of_an_epoll_again() {
+    let mut f = network_fixture(&[]);
+    let (inner, outer, ready) = (f.epoll(), f.epoll(), f.ret(290, [1, 0, 0, 0, 0, 0]));
+    assert_eq!(f.add(inner, ready, 1, 1), 0);
+    assert_eq!(f.add(outer, inner, 1 | 1 << 31, 2), 0);
+    let path = b"/proc/sys/net/ipv4/tcp_notsent_lowat\0";
+    f.mem.write(GuestAddr(DATA + 0x400), path).unwrap();
+    let setting = f.ret(257, [-100i64 as u64, DATA + 0x400, 1, 0, 0, 0]);
+    assert_eq!(f.poll(outer, 0), 1);
+    assert_eq!(f.poll(outer, 0), 0);
+    f.mem.write(GuestAddr(DATA + 0x500), b"1000").unwrap();
+    assert_eq!(f.ret(1, [setting, DATA + 0x500, 4, 0, 0, 0]), 4);
+    assert_eq!(f.poll(outer, 0), 0);
+    assert_eq!(f.poll(inner, 0), 1);
+}
+/// A TCP send looks at its socket before it reads its bytes: refused, or
+/// shut down before there was a connection, it fails with that, though they
+/// cannot be read.
+#[test]
+fn a_send_with_no_stream_fails_before_it_reads_its_bytes() {
+    let (pipe, refused) = (Errno(32), Errno(111));
+    for (how, first_refused, connects) in [
+        (Some(1), false, false),
+        (Some(2), false, false),
+        (None, true, false),
+        (Some(1), true, false),
+        (Some(1), false, true),
+        (Some(2), true, true),
+    ] {
+        for at in [8, DATA] {
+            let mut f = network_fixture(&[]);
+            let (_, port) = loopback_listener(&mut f, 8);
+            let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+            let to = DATA + 0x100;
+            if first_refused {
+                inet_address(&f, to, [127, 0, 0, 1], 9);
+                let r = f.ret(42, [fd, to, 16, 0, 0, 0]);
+                assert_eq!(r, Errno(115).to_syscall_return());
+                f.mem.write(GuestAddr(to), &[0; 16]).unwrap();
+                assert_eq!(f.ret(42, [fd, to, 16, 0, 0, 0]), 0);
+            }
+            if let Some(how) = how {
+                let r = f.ret(48, [fd, how, 0, 0, 0, 0]);
+                assert_eq!(r, Errno(107).to_syscall_return());
+            }
+            if connects {
+                inet_address(&f, to, [127, 0, 0, 1], port);
+                let r = f.ret(42, [fd, to, 16, 0, 0, 0]);
+                assert_eq!(r, Errno(115).to_syscall_return());
+            }
+            let row = format!("{how:?} {first_refused} {connects} {at:#x}");
+            let mut send = || f.ret(44, [fd, at, 3, 0x4040, 0, 0]);
+            let pending = first_refused && !connects;
+            let first = if pending { refused } else { pipe };
+            assert_eq!(send(), first.to_syscall_return(), "{row}");
+            assert_eq!(send(), pipe.to_syscall_return(), "{row}");
+        }
+    }
+}
+/// `INET_DIAG_SHUTDOWN` of a bound socket that was shut down with no
+/// connection shows both its marks, until it is disconnected.
+#[test]
+fn sock_diag_shows_the_shutdown_of_a_bound_socket() {
+    for how in 0..4u64 {
+        let mut f = network_fixture(&[]);
+        let diag = f.ret(41, [16, 3, 4, 0, 0, 0]);
+        let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        let to = DATA + 0x100;
+        inet_address(&f, to, [127, 0, 0, 1], 7061);
+        assert_eq!(f.ret(49, [fd, to, 16, 0, 0, 0]), 0);
+        if how < 3 {
+            let r = f.ret(48, [fd, how, 0, 0, 0, 0]);
+            assert_eq!(r, Errno(107).to_syscall_return());
+        }
+        let shows = |f: &mut Fixture| {
+            let any = ([0; 4], 0);
+            let request = inet_diag_request((2, 6, 1 << 7, u32::MAX), any, any);
+            let len = netlink_request(f, DATA, 20, 0x301, 7, &request);
+            assert_eq!(f.ret(44, [diag, DATA, len, 0, 0, 0]), len);
+            let replies = netlink_replies(f, diag);
+            let row = &replies.iter().find(|r| r.0 == 20).unwrap().4;
+            // `INET_DIAG_SHUTDOWN`, one byte, after the `inet_diag_msg`.
+            let at = (72..row.len())
+                .step_by(4)
+                .find(|&n| row[n..n + 4] == [5, 0, 8, 0]);
+            row[at.unwrap() + 4]
+        };
+        assert_eq!(shows(&mut f), ((how + 1) & 3) as u8, "{how}");
+    }
+}

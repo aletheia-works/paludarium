@@ -2795,6 +2795,10 @@ still follow 7.0 and are moving to master
   socket down between the two, or a wait found the socket ready to write and
   left it on the list, the socket keeps the place that gave it, after files
   that woke in the meantime, where Linux lists it before them.
+- **An epoll that watches another with `EPOLLET`**: while the other has a
+  ready file, the outer one reports it again as an unrelated file changes,
+  such as an eventfd that is written, where Linux reports it only as a file
+  of the other wakes.
 - **`EPOLLEXCLUSIVE`**: `epoll_ctl` takes the flag and ignores it: an event
   wakes every epoll that watches the file, where Linux wakes at least one
   of them, and the combinations and operations Linux refuses with `EINVAL`
@@ -3363,7 +3367,12 @@ still follow 7.0 and are moving to master
   a write, and `O_ASYNC` signals once for each write (or echo) where Linux
   signals once for each piece its work queue passes on, which a queued
   `F_SETSIG` signal counts; each side holds up to Linux's default flip
-  buffer of 640 KiB, without Linux's memory accounting behind it. There is
+  buffer of 640 KiB, without Linux's memory accounting behind it. Once that
+  is full, a flush of the slave's own output (`TCOFLUSH`, `TCIOFLUSH`)
+  leaves it full, where Linux makes room; and as the slave's termios turns
+  `ECHO` on, a wait for the master's output is told of room and nothing is
+  echoed of what waited, where Linux echoes it and tells only a wait for
+  input. There is
   no `/dev/console`, so a `TIOCCONS` redirect is never written to, and
   `vhangup` does nothing when the controlling terminal is the host's, which
   Linux would hang up. The host's own terminal is not one of

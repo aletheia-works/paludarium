@@ -182,10 +182,10 @@ pub(crate) struct ReadinessHub {
     pub shared: AtomicU64,
 }
 impl ReadinessHub {
-    /// Something that any file may depend on changed ([`Self::shared`]).
+    /// Something that any file may depend on changed, which wakes nobody:
+    /// the next look of each epoll finds it ([`Self::shared`]).
     pub fn all_changed(&self) {
         self.shared.fetch_add(1, Ordering::SeqCst);
-        self.changed();
     }
     /// Counts `bytes` a socket queues against the memory limit, until the
     /// guard goes; `None` where they do not fit.

@@ -884,6 +884,13 @@ mod linux {
         // Only master has unshare's UNSHARE_EMPTY_MNTNS and clone3's
         // CLONE_EMPTY_MNTNS (9d4e752a24f7), which need CAP_SYS_ADMIN.
         empty_mntns => ("empty-mntns", "empty-mntns", root, latest),
+        epoll_tell_datagrams => ("epoll-tell-datagrams", "epoll-tell", root),
+        epoll_tell_neighbours => ("epoll-tell-neighbours", "epoll-tell", root),
+        epoll_tell_sends => ("epoll-tell-sends", "epoll-tell", root),
+        epoll_tell_settings => ("epoll-tell-settings", "epoll-tell", root),
+        epoll_tell_signals => ("epoll-tell-signals", "epoll-tell", root),
+        epoll_tell_sleeping => ("epoll-tell-sleeping", "epoll-tell", root),
+        epoll_tell_terminals => ("epoll-tell-terminals", "epoll-tell", root),
         // Mounts, confines itself and marks files for fanotify.
         exec_check => ("exec-check", "exec-check", root),
         exec_fault => ("exec-fault", "process"),

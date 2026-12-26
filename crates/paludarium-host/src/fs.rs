@@ -212,6 +212,9 @@ pub struct FirstWakes {
     queue: Option<(Arc<WokenQueue>, WaiterKey)>,
     /// It asked, and its waiter has not begun to look since.
     queued: AtomicBool,
+    /// The address of the one whose place it takes ([`Self::instead_of`]),
+    /// or 0.
+    instead: usize,
 }
 /// What a waiter calls itself on its [`WokenQueue`].
 pub type WaiterKey = (u32, usize);
@@ -254,6 +257,15 @@ impl FirstWakes {
         Self {
             queue: Some((Arc::clone(queue), key)),
             ..Self::of(events)
+        }
+    }
+    /// Takes the place of `old` among those the file tells
+    /// ([`WakeWatchers`]), as `old` waits for something else from now on.
+    /// `old` lives until this one is there.
+    pub fn instead_of(self, old: &Arc<Self>) -> Self {
+        Self {
+            instead: Arc::as_ptr(old) as usize,
+            ..self
         }
     }
     /// The waiter is about to look at the file. It says so before it looks,
@@ -325,8 +337,16 @@ impl WakeWatchers {
     pub fn add_ways(&self, waiter: &Arc<FirstWakes>, ways: u32) {
         let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
         waiters.retain(|(w, _)| w.strong_count() != 0);
-        waiters.push((Arc::downgrade(waiter), ways));
+        let after = waiters
+            .iter()
+            .position(|(w, _)| w.as_ptr() as usize == waiter.instead)
+            .map_or(waiters.len(), |at| at + 1);
+        waiters.insert(after, (Arc::downgrade(waiter), ways));
         self.any.store(true, Ordering::SeqCst);
+    }
+    /// Whether anybody may watch the file.
+    pub fn watched(&self) -> bool {
+        self.any.load(Ordering::SeqCst)
     }
     /// What a poll of the file gives may have changed though the file woke
     /// nobody: each waiter looks at it again, which is no wake-up and has no

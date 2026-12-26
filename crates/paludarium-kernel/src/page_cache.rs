@@ -2656,6 +2656,9 @@ impl FileHandle for CoherentFile {
     fn mount_flags(&self) -> Option<u32> {
         self.held_mount().map(paludarium_vfs::HeldMount::flags)
     }
+    fn mount_superblock_read_only(&self) -> Option<bool> {
+        Some(self.held_mount()?.read_only().superblock)
+    }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.held_mount().map(paludarium_vfs::HeldMount::statfs)
     }

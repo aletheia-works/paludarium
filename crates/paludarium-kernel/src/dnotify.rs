@@ -173,7 +173,7 @@ impl Watches {
     }
     /// Every watch of `table`, which no task uses any more: its files'
     /// closes as it goes (`put_files_struct`) flush them all. Each closed
-    /// file of a directory, `directories`, takes off that directory's mark
+    /// file of a directory, `directories`, takes off that directory's marks
     /// with no watch left (`dnotify_flush`), whether or not it is a file
     /// that asked for a watch: a one-shot watch's signal may have left the
     /// mark with none. The directory of each watch it ends is flushed too,

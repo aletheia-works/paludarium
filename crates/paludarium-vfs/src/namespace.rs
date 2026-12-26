@@ -1517,6 +1517,14 @@ impl MountTable {
             numbers: Arc::clone(&self.numbers),
         })
     }
+    /// The mount of this namespace whose unique ID is `unique`, wherever it
+    /// is now: none once the namespace has it no longer.
+    #[must_use]
+    pub fn mount_held(&self, unique: u64) -> Option<HeldMount> {
+        let entries = self.snapshot();
+        let e = entries.iter().find(|e| e.token.unique == unique)?;
+        Some(HeldMount(Arc::clone(&e.token) as Arc<dyn Pinned>))
+    }
     /// A pin of this namespace's copy of the mount whose unique ID is
     /// `unique` in the namespace it was copied from ([`Self::copy`]).
     #[must_use]

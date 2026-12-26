@@ -810,6 +810,14 @@ impl FilesView {
         let cwd = self.cwd.upgrade()?;
         Some(cwd.lock().unwrap_or_else(PoisonError::into_inner).clone())
     }
+    /// The mount the working directory, or with `root` the root, is on
+    /// ([`OnMounts`]), wherever it is now: none where nothing told which, or
+    /// its namespace has it no longer.
+    pub(crate) fn on_mount(&self, root: bool) -> Option<paludarium_vfs::HeldMount> {
+        let (of_root, of_cwd) = self.on_mounts();
+        let unique = if root { of_root } else { of_cwd }?;
+        self.mount_view()?.table.mount_held(unique)
+    }
     /// The unique IDs of the mounts the root and the working directory are
     /// on ([`OnMounts`]).
     fn on_mounts(&self) -> (Option<u64>, Option<u64>) {
@@ -5449,25 +5457,67 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // follows asks the file this look gave, by its own status. One that has
     // none (its task is gone) is asked by the link, as before.
     let mut by_held = held.is_some();
+    let mut place = None;
+    let mut on = None;
     if follow {
         held = linked_descriptor(c, &at)?;
         if let Some(now) = held.as_ref().and_then(|d| descriptor_stat(c, d).ok()) {
             stat = now;
             by_held = true;
         }
+        // Only `X_OK` and `W_OK` ask the mount.
+        if held.is_none() && mode & 3 != 0 && Generated::of(&at).in_proc() {
+            match mount_link(c, &at)? {
+                MountLink::Mapped(d) => {
+                    held = Some(d);
+                    by_held = true;
+                }
+                MountLink::On(path, mount) => {
+                    place = Some(Route::from_root(path));
+                    on = mount;
+                }
+                MountLink::None => {}
+            }
+        }
     }
-    // Executing a regular file on a `noexec` mount (`path_noexec`): the
-    // mount of the file a link in `/proc/self/fd` leads to, not `/proc`'s.
+    // The mount asked is the one of the file a link of `/proc` leads to, not
+    // `/proc`'s.
+    let place = place.as_ref().unwrap_or(&at);
+    // Executing a regular file on a `noexec` mount (`path_noexec`).
     if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 {
-        let link = held.clone().filter(|_| follow);
-        let mounted_at = match link.map(|d| descriptor_followed(c.files, d)).transpose()? {
-            Some(Followed::Path { path, .. }) => path,
-            Some(Followed::File(d)) => Route::from_root(d.path),
-            None => at.clone(),
+        let refused = match &held {
+            Some(d) => runs_nothing(c.files, &*d.file, &Route::from_root(&d.path[..])),
+            None => mount_says(c.files, place, ST_NOEXEC),
         };
-        if mount_says(c.files, &mounted_at, ST_NOEXEC) {
+        if refused {
             return Err(Errno::EACCES);
         }
+    }
+    // Writing on a read-only file system is refused before the mode is asked.
+    // The superblock is the one of the mount the link leads to, where that is
+    // known, in another mount namespace or below another mount too.
+    let superblock = match (&held, &on) {
+        _ if mode & 2 == 0 => None,
+        (Some(d), _) => crate::permissions::held_superblock_read_only(d),
+        (None, Some(mount)) => Some(mount.read_only().superblock),
+        (None, None) => None,
+    };
+    let kept = matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000);
+    match superblock {
+        Some(read_only) if read_only && kept => return Err(Errno(30)), // EROFS
+        Some(_) => {}
+        None if mode & 2 != 0 && c.files.fs().any_read_only() => {
+            let named = match held.clone() {
+                Some(d) => Some(match descriptor_followed(c.files, d)? {
+                    Followed::Path { path, .. } => path,
+                    Followed::File(d) => Route::from_root(d.path),
+                }),
+                None => None,
+            };
+            let named = named.as_ref().unwrap_or(place);
+            crate::permissions::superblock_writable(c.files, named, follow, &stat)?;
+        }
+        None => {}
     }
     // A process's own directory asks its permission whatever the mode, an
     // existence check too.
@@ -5494,16 +5544,71 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
-        // The mount it was opened on, not that of the link, when its own
-        // status was asked. A program's `exe` link asks the link's mount yet
-        // (`limitations.md`).
-        let program = follow && leads_to_program(c, &at);
-        match held.as_ref().filter(|_| by_held && !program) {
-            Some(d) => crate::permissions::want_write_opened(c.files, d)?,
-            None => crate::permissions::want_write(c.files, &at, follow)?,
+        match (held.as_ref().filter(|_| by_held), &on) {
+            (Some(d), _) => crate::permissions::want_write_opened(c.files, d)?,
+            (None, Some(mount)) if mount.read_only().mount => return Err(Errno(30)), // EROFS
+            (None, Some(_)) => {}
+            (None, None) => crate::permissions::want_write(c.files, place, follow)?,
         }
     }
     Ok(0)
+}
+/// What a link of a process's `/proc` directory that is no descriptor's leads
+/// to, for what the mount there says.
+enum MountLink {
+    /// The file of a mapping (`map_files`).
+    Mapped(Descriptor),
+    /// Where `exe`, `cwd` or `root` leads, and for the two directories the
+    /// mount each is on, which the path may name no longer.
+    On(Vec<u8>, Option<paludarium_vfs::HeldMount>),
+    /// It is no such link, or is one of a directory that left its mount.
+    None,
+}
+/// The [`MountLink`] at `path`, for a caller that may follow it.
+fn mount_link(c: &Context<'_>, path: &[u8]) -> Result<MountLink, Errno> {
+    use crate::proc::{OwnEntry, TaskEntry};
+    match own_entry(c, path) {
+        Some(entry @ (OwnEntry::Exe | OwnEntry::Cwd | OwnEntry::Root)) => {
+            if own_left(c, entry) {
+                return Ok(MountLink::None);
+            }
+            let target = own_link(c, entry).ok_or(Errno::ENOENT)?;
+            let on = match entry {
+                OwnEntry::Exe => None,
+                _ => c.files.view().on_mount(entry == OwnEntry::Root),
+            };
+            return Ok(MountLink::On(target, on));
+        }
+        Some(_) => return Ok(MountLink::None),
+        None => {}
+    }
+    let Some(path) = task_path(c, path) else {
+        return Ok(MountLink::None);
+    };
+    match path.entry {
+        TaskEntry::MappedFile(start, end) => {
+            let task = tasks::find(c, &path)?;
+            tasks::check(c, &task, path.entry)?;
+            tasks::may_follow_mapped(c)?;
+            let vma = tasks::mapped_file(&task, start, end).ok_or(Errno::ENOENT)?;
+            let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
+            Ok(MountLink::Mapped(d))
+        }
+        TaskEntry::Exe | TaskEntry::Cwd | TaskEntry::Root => {
+            let task = tasks::find(c, &path)?;
+            if tasks::left(&task, path.entry) {
+                return Ok(MountLink::None);
+            }
+            let target = tasks::link(&task, path.entry).ok_or(Errno::ENOENT)?;
+            tasks::check(c, &task, path.entry)?;
+            let on = match path.entry {
+                TaskEntry::Exe => None,
+                entry => tasks::on_mount(&task, entry),
+            };
+            target.map(|target| MountLink::On(target, on))
+        }
+        _ => Ok(MountLink::None),
+    }
 }
 /// What `statfs` reports for a pipe, a socket, /proc or a terminal: an
 /// empty pseudo filesystem of type `kind`, with the page as its block, as
@@ -10598,7 +10703,7 @@ fn path_statfs(c: &Context<'_>, p: &Route) -> Result<paludarium_host::FsStats, E
 /// now. Two that it did not find still are: the program of an `exe` link, as
 /// one that holds no file is not found either, and a descriptor of a thread
 /// with a table of its own whose process's first thread ends just then. For a
-/// call other than `statfs` every link not found is, as before.
+/// call other than `statfs` every link not found is looked up again.
 fn looked_statfs(
     c: &Context<'_>,
     p: &Route,
@@ -13040,6 +13145,9 @@ impl FileHandle for LinkPath {
     fn mount_flags(&self) -> Option<u32> {
         self.itself.as_ref()?.mount_flags()
     }
+    fn mount_superblock_read_only(&self) -> Option<bool> {
+        self.itself.as_ref()?.mount_superblock_read_only()
+    }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.itself.as_ref()?.mount_statfs()
     }
@@ -13227,6 +13335,12 @@ impl FileHandle for PathOnly {
     fn mount_flags(&self) -> Option<u32> {
         match &self.file {
             Shown::File(file) => file.mount_flags(),
+            Shown::Node(..) => None,
+        }
+    }
+    fn mount_superblock_read_only(&self) -> Option<bool> {
+        match &self.file {
+            Shown::File(file) => file.mount_superblock_read_only(),
             Shown::Node(..) => None,
         }
     }
@@ -13428,6 +13542,9 @@ impl FileHandle for DetachedRoot {
     }
     fn mount_flags(&self) -> Option<u32> {
         self.mount().map(paludarium_vfs::HeldMount::flags)
+    }
+    fn mount_superblock_read_only(&self) -> Option<bool> {
+        Some(self.mount()?.read_only().superblock)
     }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.mount().map(paludarium_vfs::HeldMount::statfs)
@@ -18532,11 +18649,6 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
         TaskEntry::Descriptor(n) => tasks::descriptor(&task, n).ok_or(Errno::ENOENT).map(Some),
         _ => Ok(tasks::program(&task).ok_or(Errno::ENOENT)?.descriptor()),
     }
-}
-/// Whether `p` is the `exe` link of the caller or of another process.
-fn leads_to_program(c: &Context<'_>, p: &[u8]) -> bool {
-    matches!(own_entry(c, p), Some(crate::proc::OwnEntry::Exe))
-        || task_path(c, p).is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Exe))
 }
 /// Whether the caller may follow the link at `p` of another process's `cwd`,
 /// `root` or `exe` (`EACCES`), and whether it leads anywhere (`ENOENT`).

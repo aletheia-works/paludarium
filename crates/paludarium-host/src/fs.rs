@@ -635,6 +635,12 @@ pub trait FileHandle: Send + Sync {
     fn mount_flags(&self) -> Option<u32> {
         None
     }
+    /// Whether that mount's superblock is read-only now, which refuses a
+    /// write before the file's mode is asked. None if it does not know its
+    /// mount.
+    fn mount_superblock_read_only(&self) -> Option<bool> {
+        None
+    }
     /// What `fstatfs` reports of that mount, wherever it is: the statistics
     /// of its file system, if the mount knows them, and its `f_flags`. None
     /// if it does not know its mount.

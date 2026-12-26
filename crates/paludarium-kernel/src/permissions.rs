@@ -195,6 +195,17 @@ pub(crate) fn want_write_opened(files: &Files, d: &crate::files::Descriptor) -> 
         None => want_write(files, &Route::from_root(&d.path[..]), false),
     }
 }
+/// Whether the superblock of the mount `d` holds its file on is read-only
+/// (`sb_rdonly`): none for a file that does not know its mount, and for one
+/// of the kernel's own files, whose mount its path gives.
+pub(crate) fn held_superblock_read_only(d: &crate::files::Descriptor) -> Option<bool> {
+    match &d.keeps {
+        Some(pin) => Some(pin.mount().read_only().superblock),
+        None if crate::files::is_namespace(d) => Some(false),
+        None if crate::files::Generated::of(&d.path).kernels() => None,
+        None => d.file.mount_superblock_read_only(),
+    }
+}
 /// Whether the mount `file` was opened on, at `path`, is read-only: none for
 /// one that does not know its mount, and for one of the kernel's own files,
 /// whose mount its path gives.

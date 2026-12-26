@@ -14141,6 +14141,7 @@ const RESOLVE_CACHED: u64 = 0x20;
 /// Looks at a struct of `size` bytes at `addr` past the `known` bytes the
 /// kernel has a use for, from the first on and a page at a time: a byte that
 /// is not 0 is `E2BIG`, a page that cannot be read before one is `EFAULT`.
+/// A struct with nothing past them passes wherever it lies.
 pub(crate) fn zero_past(
     mem: &paludarium_mmu::AddressSpace,
     addr: u64,
@@ -14148,6 +14149,9 @@ pub(crate) fn zero_past(
     known: u64,
 ) -> Result<(), Errno> {
     const PAGE_SIZE: u64 = 4096;
+    if size <= known {
+        return Ok(());
+    }
     let mut at = addr.checked_add(known).ok_or(Errno::EFAULT)?;
     let end = addr.checked_add(size).ok_or(Errno::EFAULT)?;
     while at < end {

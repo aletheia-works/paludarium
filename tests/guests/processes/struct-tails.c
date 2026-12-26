@@ -30,6 +30,7 @@ static const struct {
     {"landlock", 8, -1},     {"addfd", 24, -1},      {"listmount", 24, 0},
     {"statmount", 24, 0},    {"listns", 32, 0},      {"sched_setattr", 48, 0},
     {"perf", 64, 4},         {"perf-modify", 64, 4},
+    {"bpf", 32, -1},
 };
 
 /* The size given, how many of its bytes lie before the edge of two pages,
@@ -89,6 +90,8 @@ static void fill(int call, char *at, int size, int wrong) {
     case 9: d[1] = wrong ? 0 : ~0ull; break;
     case 10: w[1] = wrong; break;
     case 11: w[1] = wrong ? ~0u : 0; break;
+    /* A lookup in a map that is no descriptor, or with a field it has not. */
+    case 14: w[0] = ~0u, d[5] = wrong; break;
     default: w[0] = 1, d[5] = wrong ? 1ull << 63 : 0x61; break;
     }
 }
@@ -114,7 +117,8 @@ static long ask(int call, void *at, long size) {
     case 10: return syscall(470, at, out, 4L, 0L);
     case 11: return syscall(314, 0L, at, 0L);
     case 12: return syscall(298, at, 0L, -1L, -1L, 0L);
-    default: return ioctl(counter, 0x4008240b, at);
+    case 13: return ioctl(counter, 0x4008240b, at);
+    default: return syscall(321, 1, at, size);
     }
 }
 
@@ -166,6 +170,37 @@ static void receive(void) {
     printf("\n");
 }
 
+/* Structures at the end of the addresses, some of which end past the last one,
+   and of no size at all. */
+static void ends(void) {
+    static const long at[] = {-1, -40, -168, -576, -PAGE, -2 * PAGE, 0, 8};
+    static const int sizes[] = {0, 1, 40, 576, PAGE, PAGE + 1};
+    printf("the end of the addresses, for each address the sizes 0, 1, 40, 576, a page and more\n");
+    for (unsigned call = 0; call < COUNT(calls); call++) {
+        printf("  %s:", calls[call].name);
+        for (unsigned i = 0; i < COUNT(at); i++)
+            for (unsigned j = 0; j < COUNT(sizes); j++) {
+                int error = ask(call, (void *)at[i], sizes[j]) < 0 ? errno : 0;
+                printf("%s%d", j ? "/" : " ", error);
+            }
+        printf("\n");
+    }
+    /* What bpf tells of a map: its structure is named in another. */
+    uint32_t make[16] = {2, 4, 4, 1};
+    int map = syscall(321, 0, make, sizeof make);
+    printf("bpf info, a map %d:", map >= 0);
+    for (unsigned i = 0; i < COUNT(at); i++)
+        for (unsigned j = 0; j < COUNT(sizes); j++) {
+            struct {
+                uint32_t fd, size;
+                uint64_t at;
+            } asked = {map, sizes[j], at[i]};
+            int error = syscall(321, 15, &asked, sizeof asked) < 0 ? errno : 0;
+            printf("%s%d", j ? "/" : " ", error);
+        }
+    printf("\n");
+}
+
 int main(void) {
     setvbuf(stdout, 0, _IOLBF, 0);
     pages = mmap(0, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -194,12 +229,6 @@ int main(void) {
         }
     }
     receive();
-    /* An address whose end is past the last one. */
-    printf("the end of the addresses\n");
-    for (unsigned call = 0; call < COUNT(calls); call++) {
-        printf("  %s:", calls[call].name);
-        for (int way = 0; way < 2; way++) printf(" %d", ask(call, (void *)(way ? -40ul : -4096ul), 576) < 0 ? errno : 0);
-        printf("\n");
-    }
+    ends();
     return 0;
 }

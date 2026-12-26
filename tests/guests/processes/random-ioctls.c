@@ -45,7 +45,8 @@ static void add(int fd) {
         memcpy(at + 4, &asked[i].size, 4);
         printf(" %d/%d/%d %d,", asked[i].bits, asked[i].size, asked[i].there, failed(ioctl(fd, ADD, at)));
     }
-    /* The size itself is not there. */
+    /* The size itself is not there, after a count that is taken. */
+    memset(two + page - 4, 0, 4);
     printf(" half %d,", failed(ioctl(fd, ADD, two + page - 4)));
     printf(" nowhere %d\n", failed(ioctl(fd, ADD, NULL)));
     munmap(two, page);

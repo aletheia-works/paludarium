@@ -41725,6 +41725,15 @@ static struct dwake dwake_wake(pid_t pid) {
 static long dwake_ms(int64_t ns) {
     return (ns + (ns < 0 ? -5000000 : 5000000)) / 10000000 * 10;
 }
+/* Whether a time is within 3 ms of one that is shown: every one is a multiple
+   of 10 ms but for how late this machine ran the tasks. */
+static int dwake_near(int64_t ns) {
+    int64_t off = ns - dwake_ms(ns) * 1000000;
+    return off > -3000000 && off < 3000000;
+}
+static int dwake_sharp(struct dwake seen, int64_t from) {
+    return seen.err || (dwake_near(seen.now - from) && dwake_near(seen.deadline - seen.now));
+}
 static pid_t dwake_fork(void) {
     fflush(stdout);
     pid_t pid = fork();
@@ -41750,10 +41759,11 @@ static int dwake_again = 12;
 /* Whether a row is measured again. `start` is before the first call that the
    row shows anything of, `woke` before the one that wakes the task, and this is
    called after the last: past the sleeps up to each, in ms, this machine ran
-   the tasks less than 3 ms late, wherever it was. */
-static int dwake_late(int64_t start, int64_t woke, int to_wake, int to_end) {
+   the tasks less than 3 ms late, wherever it was. So it is where what the task
+   itself saw, `sharp`, tells of a delay that a sleep of this process hid. */
+static int dwake_late(int64_t start, int64_t woke, int to_wake, int to_end, int sharp) {
     int64_t end = dwake_get(0, 0).now;
-    int late = woke - start >= (to_wake + 3) * 1000000LL || end - start >= (to_end + 3) * 1000000LL;
+    int late = !sharp || woke - start >= (to_wake + 3) * 1000000LL || end - start >= (to_end + 3) * 1000000LL;
     return late && dwake_again-- > 0;
 }
 static void dwake_show(const char *when, struct dwake seen, int64_t from) {
@@ -41866,7 +41876,7 @@ static int deadline_wake_case(void) {
                     int slept = waits[wait] + (how == 2 ? 30 : 0);
                     int64_t waking = dwake_get(0, 0).now;
                     struct dwake woke = dwake_wake(pid);
-                    int late = dwake_late(start, waking, slept, slept + held);
+                    int late = dwake_late(start, waking, slept, slept + held, dwake_sharp(woke, from));
                     dwake_end(pid, how > 2 ? 300 : 100);
                     if (late) continue;
                     long left = dwake_ms(asleep.runtime);
@@ -41907,7 +41917,10 @@ static int deadline_wake_case(void) {
             dwake_sleeps(pid);
             if (read(parts[0], part, sizeof part) != sizeof part || read(dwake_said[0], part, 1) != 1) return deadline_cut(__LINE__);
             struct dwake woke = *dwake_seen;
-            int late = dwake_late(start, from, 130, 130 + 20);
+            /* Its deadline is 50 ms after it woke, which only that tells: it
+               sleeps again before this process looks. */
+            int sharp = dwake_sharp(woke, from) && (woke.err || woke.deadline - from < 53000000);
+            int late = dwake_late(start, from, 130, 130 + 20, sharp);
             dwake_end(pid, 100);
             close(parts[0]), close(parts[1]), close(data[0]), close(data[1]);
             if (late) continue;

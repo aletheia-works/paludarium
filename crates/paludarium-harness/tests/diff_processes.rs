@@ -1551,6 +1551,7 @@ mod linux {
         processes_map_count => ("map-count", "process", root),
         // Becomes nobody, without CAP_IPC_LOCK.
         processes_map_locked_order => ("map-locked-order", "process", root),
+        processes_maps_in_pieces => ("maps-in-pieces", "process"),
         // Reads maps across a chroot.
         processes_maps_root => ("maps-root", "process", root),
         processes_max_map_count => ("max-map-count", "process"),

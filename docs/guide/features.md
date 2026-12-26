@@ -7635,8 +7635,9 @@ kernel.
   `/proc/<pid>/fd`, `exe` and `NT_FILE` alike, a locked mount's too; one on
   the namespace's root mount keeps its name.
   It is made as it is read, as Linux's `seq_file` makes it: a read gathers
-  whole lines up to a page, goes on from the VMA it found next, and sees the
-  mappings of that moment, `lseek` goes from the start or the current
+  whole lines up to a page, goes on from the end of the last VMA it showed
+  (or with the gate area, where none was left), and sees the mappings of that
+  moment, one new in a gap too, `lseek` goes from the start or the current
   position only (`EINVAL` from the end), and its size is 0. A descriptor
   shows the address space it was opened on, which a forked child reading it
   sees too, and nothing once no thread uses that space, as after an `execve`.

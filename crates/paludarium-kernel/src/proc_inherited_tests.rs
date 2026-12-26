@@ -1183,6 +1183,11 @@ fn maps_are_gone_with_their_task() {
             let (held, ended) = (open(&mut e, &path, 0), open(&mut e, &path, 0));
             let mut other = Some(other);
             let read = |e: &mut Env, fd| e.call(READ, [fd, OUT, ROOM, 0, 0]);
+            // Read just as far as its text goes, and not told of its end.
+            let full = open(&mut e, &path, 0);
+            let length = e.call(PREAD, [full, OUT, ROOM, 0, 0]) as u64;
+            let filled = e.call(READ, [full, OUT, length, 0, 0]) as u64;
+            assert_eq!(filled, length);
             while read(&mut e, ended) > 0 {}
             if !late {
                 end(other.as_mut().unwrap());
@@ -1196,6 +1201,11 @@ fn maps_are_gone_with_their_task() {
             let from = open(&mut e, "/proc/self/maps", 0);
             assert!(read(&mut e, from) > 0);
             assert_eq!(e.call(PREAD, [held, OUT, ROOM, 0, 0]), -3, "{file} {late}");
+            // The gate area of `numa_maps`, which has no text, was left.
+            if !late {
+                let gives = if file == "numa_maps" { -3 } else { 0 };
+                assert_eq!(read(&mut e, full), gives, "{file}");
+            }
             // Nothing is left past its end, unless it never had any.
             if !late {
                 assert_eq!(read(&mut e, ended), 0, "{file}");

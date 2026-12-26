@@ -3188,7 +3188,10 @@ impl crate::seq::Records for Maps {
         }
         Ok(())
     }
-    /// The line of the VMA at `next` or after it, and where the next starts.
+    /// The lines of the VMA at `next` or after it, and where the next is
+    /// looked for: from this one's end, so that one that has come in between
+    /// by then is shown, but for the gate area, which is the next once none
+    /// is after this one, whatever comes then.
     fn record(&self, next: u64) -> Result<Option<(Vec<u8>, u64)>, Errno> {
         if next == MAPS_END {
             return Ok(None);
@@ -3199,13 +3202,28 @@ impl crate::seq::Records for Maps {
         if self.kind == MapsKind::Rollup {
             return Ok((next == 0).then(|| (rollup_lines(memory), MAPS_END)));
         }
-        // `numa_maps` shows none of the gate area, which has no `mm`
-        // (`show_numa_map`).
+        // The gate area comes after the last VMA, while there is a space
+        // (`proc_get_vma`).
+        let (vma, after) = match memory.vma_from(next) {
+            Some(vma) => {
+                let more = memory.vma_from(vma.end).is_some();
+                let after = if more {
+                    vma.end
+                } else {
+                    crate::vsyscall::START
+                };
+                (vma, after)
+            }
+            None if memory.mappings().is_some() => (crate::vsyscall::vma(), MAPS_END),
+            None => return Ok(None),
+        };
         if let (MapsKind::NumaMaps, Some(policies)) = (self.kind, &self.policies) {
-            let Some(vma) = memory.vma_from(next) else {
-                return Ok(None);
-            };
             let mut lines = Vec::new();
+            // It shows nothing of the gate area, which has no `mm`
+            // (`show_numa_map`).
+            if after == MAPS_END {
+                return Ok(Some((lines, after)));
+            }
             for (start, end, policy) in policies(vma.start, vma.end) {
                 let usage = memory.usage(start, end).unwrap_or_default();
                 lines.extend_from_slice(&numa_line(
@@ -3217,19 +3235,8 @@ impl crate::seq::Records for Maps {
                     usage,
                 ));
             }
-            let after = memory.vma_from(vma.end).map_or(MAPS_END, |v| v.start);
             return Ok(Some((lines, after)));
         }
-        // The gate area comes after the last VMA, while there is a space
-        // (`proc_get_vma`).
-        let (vma, after) = match memory.vma_from(next) {
-            Some(vma) => {
-                let after = memory.vma_from(vma.end);
-                (vma, after.map_or(crate::vsyscall::START, |v| v.start))
-            }
-            None if memory.mappings().is_some() => (crate::vsyscall::vma(), MAPS_END),
-            None => return Ok(None),
-        };
         let mut line = map_line(&vma, self.start_stack, &(self.root)());
         if self.kind == MapsKind::Smaps {
             let usage = memory.usage(vma.start, vma.end).unwrap_or_default();
@@ -4521,13 +4528,14 @@ mod tests {
         );
         let mut buf = [0; 10];
         assert_eq!(file.read(&mut buf).unwrap(), 10);
-        // The reader goes on from the VMA it found next, as Linux's does:
-        // one made before that is passed by, and one after it is seen.
+        // The reader goes on from the end of the VMA it was in, as Linux's
+        // does: one made after that is seen, before the next one was too.
         map(0x20000);
         map(0x40000);
         let lines = String::from_utf8(read_all(&file, 7)).unwrap();
         let starts: Vec<&str> = lines.lines().map(|line| &line[..8]).collect();
-        assert_eq!(starts[1..], ["00030000", "00040000", "ffffffff"], "{lines}");
+        let rest = ["00020000", "00030000", "00040000", "ffffffff"];
+        assert_eq!(starts[1..], rest, "{lines}");
         // Going back reads them all.
         assert_eq!(file.seek(0, 0).unwrap(), 0);
         let all = read_all(&file, 4096);
@@ -4586,6 +4594,103 @@ mod tests {
             .write(b"x"),
             Err(Errno::EINVAL)
         );
+    }
+
+    /// What a read shows after one that ended with a VMA is looked for from
+    /// that one's end, but for the gate area, once no VMA was left.
+    #[test]
+    fn maps_read_in_pieces_show_what_has_come_in_between() {
+        type Change = fn(&mut AddressSpace);
+        fn add(mem: &mut AddressSpace, at: u64, pages: u64, prot: Prot) {
+            let at = Some(GuestAddr(at));
+            mem.map(at, pages * 0x1000, prot, MappingKind::Anonymous)
+                .unwrap();
+        }
+        // The VMAs are at 0x5000 to 0x7000, 0xa000 and 0x10000: how many
+        // were read, what changes and where those of the rest start.
+        let rows: [(usize, Change, &[u64]); 10] = [
+            (1, |_| (), &[0xa000, 0x1_0000]),
+            (
+                1,
+                |m| add(m, 0x7000, 1, Prot::NONE),
+                &[0x7000, 0xa000, 0x1_0000],
+            ),
+            (
+                1,
+                |m| add(m, 0x8000, 1, Prot::NONE),
+                &[0x8000, 0xa000, 0x1_0000],
+            ),
+            // The one it ended with again, as it is longer now.
+            (
+                1,
+                |m| add(m, 0x7000, 1, Prot::READ),
+                &[0x5000, 0xa000, 0x1_0000],
+            ),
+            (1, |m| add(m, 0x9000, 1, Prot::READ), &[0x9000, 0x1_0000]),
+            (1, |m| add(m, 0x4000, 1, Prot::NONE), &[0xa000, 0x1_0000]),
+            (
+                1,
+                |m| m.unmap(GuestAddr(0xa000), 0x1000).unwrap(),
+                &[0x1_0000],
+            ),
+            (2, |m| add(m, 0x8000, 1, Prot::NONE), &[0x1_0000]),
+            (
+                2,
+                |m| add(m, 0x2_0000, 1, Prot::READ),
+                &[0x1_0000, 0x2_0000],
+            ),
+            // The gate area was the next.
+            (3, |m| add(m, 0x2_0000, 1, Prot::READ), &[]),
+        ];
+        let starts = |text: &[u8]| -> Vec<u64> {
+            let lines = std::str::from_utf8(text).unwrap().lines();
+            lines
+                .filter_map(|line| line.split([' ', '-']).next())
+                .filter(|word| word.len() >= 8)
+                .filter_map(|word| u64::from_str_radix(word, 16).ok())
+                .filter(|&start| start != crate::vsyscall::START)
+                .collect()
+        };
+        for kind in [MapsKind::Maps, MapsKind::Smaps, MapsKind::NumaMaps] {
+            for (row, (read, change, rest)) in rows.into_iter().enumerate() {
+                let mut mem = AddressSpace::new();
+                add(&mut mem, 0x5000, 2, Prot::READ);
+                add(&mut mem, 0xa000, 1, Prot::READ);
+                add(&mut mem, 0x1_0000, 1, Prot::READ);
+                let of = (Some(mem.view()), Held::of_none());
+                let root: ReaderRoot = Box::new(|| b"/".to_vec());
+                let file = if kind == MapsKind::NumaMaps {
+                    let policies: Policies =
+                        Box::new(|start, end| vec![(start, end, "default".into())]);
+                    numa_maps_file(of, 0, 0, root, policies, Owner::default())
+                } else {
+                    maps_file(of, 0, 0, root, kind, Owner::default())
+                };
+                // Those of each VMA in one read, which makes no more then.
+                let whole = read_all(&file, 1 << 16);
+                file.seek(0, 0).unwrap();
+                let mut ends = (1..=whole.len()).filter(|&end| {
+                    end == whole.len()
+                        || whole[end - 1] == b'\n' && {
+                            let line = whole[end..].split(|&b| b == b'\n').next();
+                            line.is_some_and(|line| {
+                                !starts(line).is_empty() || line.starts_with(b"ffffffff")
+                            })
+                        }
+                });
+                let mut from = 0;
+                for _ in 0..read {
+                    let end = ends.next().unwrap();
+                    let mut lines = vec![0; end - from];
+                    assert_eq!(file.read(&mut lines), Ok(end - from));
+                    assert_eq!(lines, whole[from..end]);
+                    from = end;
+                }
+                change(&mut mem);
+                let left = read_all(&file, 1 << 16);
+                assert_eq!(starts(&left), rest, "{kind:?}, row {row}");
+            }
+        }
     }
 
     #[test]

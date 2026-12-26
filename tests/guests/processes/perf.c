@@ -544,15 +544,17 @@ static int case_prctl(void) {
     return 0;
 }
 
+/* Whether the time a child counted is in what an event has grown by, beside
+   its parent's own. */
+static int has_child(uint64_t grown, uint64_t own, uint64_t counted) {
+    return grown > own + counted / 2;
+}
 /* inherit: a child's time is added to an event its parent opened with
    inherit, by itself and in a group, and not to one without it or with
    inherit_thread, which a fork does not inherit. The child reports what an
    event of its own counted, which the inherited one, there from the fork,
    counts at least. The parent's own time, which a slow fork makes longer
    than any fixed work of the child, is in every event and is left out. */
-static int has_child(uint64_t grown, uint64_t own, uint64_t counted) {
-    return grown > own + counted / 2;
-}
 static int case_inherit(void) {
     struct attr a = software(1);
     a.flags |= INHERIT;

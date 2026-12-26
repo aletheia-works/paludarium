@@ -210,7 +210,10 @@ static void proc_root_links(void) {
     int hold[2], ready[2], made = 0;
     char c;
     siginfo_t info;
-    if (!mkdtemp(base) || pipe(hold) || pipe(ready)) return;
+    if (!mkdtemp(base) || pipe(hold) || pipe(ready)) {
+        printf("no pipes: %d\n", errno);
+        return;
+    }
     for (int i = 0; i < 2; i++) {
         snprintf(mounts[i], sizeof ways[0].path, "%s/%d", base, i);
         mkdir(mounts[i], 0700);
@@ -234,12 +237,20 @@ static void proc_root_links(void) {
         if (write(ready[1], &c, 1) != 1) _exit(1);
         _exit(waits(hold) != NULL);
     }
+    if (inside < 0) printf("no process in /proc: %d\n", errno);
+    /* Ours goes, so that the read ends if the child does. */
+    close(ready[1]);
     if (read(ready[0], &c, 1) == 1) printf("chroot errno=%d\n", c);
+    close(ready[0]);
+    close(hold[0]);
     snprintf(ways[8].path, sizeof ways[8].path, "/proc/%d/root", (int)inside);
     for (int i = 0; i < WAYS; i++) proc_links(&ways[i], ways[i].links);
     moved("/proc's links at first");
     int run[2];
-    if (pipe(run)) return;
+    if (pipe(run)) {
+        printf("no pipe for the children: %d\n", errno);
+        goto end;
+    }
     for (; born < 100; born++) {
         children[born] = fork();
         if (children[born] < 0) break;
@@ -256,14 +267,22 @@ static void proc_root_links(void) {
     for (int i = 0; i < born; i++) waitpid(children[i], NULL, 0);
     moved("waited for");
     close(run[0]);
-    if (pipe(run)) return;
+    if (pipe(run)) {
+        printf("no pipe for the threads: %d\n", errno);
+        goto end;
+    }
     while (made < 100 && !pthread_create(&threads[made], NULL, waits, run)) made++;
     printf("%d threads, ", made);
     moved("its links");
     close(run[1]);
     for (int i = 0; i < made; i++) pthread_join(threads[i], NULL);
+    close(run[0]);
+end:
     close(hold[1]);
-    waitpid(inside, NULL, 0);
+    if (inside > 0) waitpid(inside, NULL, 0);
+    close(ways[1].at);
+    close(ways[2].at);
+    close(ways[11].at);
     if (chdir("/")) return;
     for (int i = 0; i < 2; i++) umount2(mounts[i], MNT_DETACH), rmdir(mounts[i]);
     rmdir(gone);

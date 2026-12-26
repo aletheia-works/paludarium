@@ -1670,6 +1670,8 @@ pub(crate) fn threads_stat(threads: u64) -> FileStat {
 
 /// The links in [`root_stat`], which stand for as many as there are when a
 /// program is told of them (`files::shown`), however it names the root.
+/// Code before that may ask only whether a file has no link or one name, and
+/// never count with it.
 pub(crate) const ROOT_LINKS: u64 = u64::MAX;
 
 /// The `stat` of the root of a proc file system.

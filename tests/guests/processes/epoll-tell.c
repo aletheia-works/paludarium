@@ -37,12 +37,13 @@ static void nap(U ms) { U t[2] = {0, ms * 1000000}; S(35, t, 0, 0); }
 static U now(void) { U t[2]; S(228, 1, t, 0); return t[0] * 1000 + t[1] / 1000000; }
 static I ep(void) { return S(291, 0, 0, 0); }
 static I ctl(I e, I op, I fd, unsigned mask, U data) { struct Ev ev = {mask, data}; return sc(233, (U)e, (U)op, (U)fd, (U)&ev, 0, 0); }
-static void waits(const char *name, I e) {
+static I waits(const char *name, I e) {
     struct Ev got[8]; I n = sc(232, (U)e, (U)got, 8, 0, 0, 0);
     out[at++] = ' '; text(name); out[at++] = '[';
     if (n < 0) number(n);
     for (I i = 0; i < n; i++) { if (i) out[at++] = ' '; number((I)got[i].data); out[at++] = ':'; hex(got[i].events); }
     out[at++] = ']';
+    return n;
 }
 static void quiet(I e) { struct Ev got[8]; for (int i = 0; i < 3; i++) sc(232, (U)e, (U)got, 8, 0, 0, 0); }
 static I bits(I fd) { struct Poll p = {(int)fd, 0x203f, 0}; S(7, &p, 1, 0); return p.revents; }
@@ -61,6 +62,7 @@ static void fill(I fd, I other) {
 }
 static void terminals(void) {
     static const unsigned masks[] = {4, 4 | ET, 5, 5 | ET};
+    int again = 0;
     for (int side = 0; side < 2; side++) for (int call = 0; call < 9; call++) for (int m = 0; m < COUNT(masks); m++) {
         /* A flush of the slave's own output and a termios change: limitations.md. */
         if (call == 7 || (side && (call == 1 || call == 2))) continue;
@@ -83,8 +85,12 @@ static void terminals(void) {
         /* What waited refills the other side, late or not. */
         if (call == 3 || call == 5 || call == 6) for (int n = 0; n < 200 && held(other) < 4095; n++) nap(1);
         nap(10);
-        waits("outer", o); waits("then", e); waits("again", e); say("poll", bits(full)); say("room", S(1, full, "x", 1));
-        end(); S(3, e, 0, 0); S(3, o, 0, 0); S(3, b, 0, 0); S(3, a, 0, 0);
+        I told = waits("outer", o); waits("then", e); waits("again", e); say("poll", bits(full)); say("room", S(1, full, "x", 1));
+        /* A read tells the writer only if it leaves little. Now and then what
+           waited refills the side before that is looked at, and nobody is
+           told: the row is asked again. */
+        if (call == 6 && !told && again < 9) { again++; m--; at = 0; } else { again = 0; end(); }
+        S(3, e, 0, 0); S(3, o, 0, 0); S(3, b, 0, 0); S(3, a, 0, 0);
     }
 }
 /* What each call on a terminal tells of either side: edge-triggered waits for

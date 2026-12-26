@@ -238,8 +238,8 @@ impl SignalInbox {
     }
     /// Queues a signal for the single guest process from outside the
     /// emulator. The guest cannot see the sender, so `si_pid` is 0, as a PID
-    /// namespace reports a sender outside it. Once a process has the inbox
-    /// it is sent as any other signal of the process.
+    /// namespace reports a sender outside it. Once a program runs it is
+    /// sent as any other signal of its process.
     pub fn send(&self, number: i32) -> Result<(), Errno> {
         let process = self.process.lock().unwrap_or_else(PoisonError::into_inner);
         let served = process.as_ref().and_then(std::sync::Weak::upgrade);
@@ -649,8 +649,10 @@ impl SignalInbox {
         self.left.store(true, Ordering::Relaxed);
         queue.retain(|signal| signal.target != signals::PendingTarget::Thread);
     }
-    /// It is a new thread's, though one that ended may have had it.
+    /// It is a new thread's, though one that ended may have had it: a
+    /// runtime's next program runs with the same.
     pub(crate) fn enter(&self) {
+        self.exits.store(false, Ordering::SeqCst);
         self.left.store(false, Ordering::Relaxed);
     }
     /// Whether [`Self::leave`] ran.

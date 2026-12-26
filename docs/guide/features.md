@@ -1776,7 +1776,8 @@ kernel.
   as Linux's `wants_signal` asks (the thread it is sent to, or another of
   the process's: one that does not block it, does not exit, is in no group
   or ptrace stop and does not sleep with another signal pending), and the
-  process is not stopped, nor the thread it is sent to, but for SIGKILL,
+  process is not stopped (unless a thread raises the signal itself, as a
+  write to a broken pipe does), nor the thread it is sent to, but for SIGKILL,
   traced. The memory goes as the process's last thread ends, so there is
   nothing more to release early.
 

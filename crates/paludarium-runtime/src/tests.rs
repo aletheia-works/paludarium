@@ -175,10 +175,10 @@ fn a_signal_reaches_a_guest_that_runs_without_end() {
     assert_eq!(result, Ok(Ok(ExitStatus::Signaled(15))));
 }
 
-/// Each run of a session is sent the signals that come for it: one sent before
-/// it waits for it, and what ended one run leaves nothing for the next.
+/// A signal sent before a run waits for it, and what ended one run leaves
+/// nothing for the next.
 #[test]
-fn a_sessions_second_run_has_signals_of_its_own() {
+fn a_session_runs_again_after_a_signal_ended_it() {
     let host = Arc::new(RecordingHost::new());
     let s = Arc::new(session(&[0xeb, 0xfe], host).with_budget(u64::MAX));
     s.signal(15).unwrap();

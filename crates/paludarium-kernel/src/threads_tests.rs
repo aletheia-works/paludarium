@@ -3135,6 +3135,77 @@ fn a_change_waits_for_a_signal_that_is_being_sent() {
         assert!(inbox.tif().looks(), "an action: {action}");
     }
 }
+/// Processes that share their actions are sent signals one at a time, so that
+/// a change of the actions by one waits for a signal to the other.
+#[test]
+fn a_change_of_shared_actions_waits_for_a_signal_to_either() {
+    let (group, _threads) = sleepers(&[1]);
+    for shares in [false, true] {
+        let other = group.fork(shares);
+        let sending = other.sending();
+        std::thread::scope(|scope| {
+            let changes = scope.spawn(|| group.set_action(15, SignalAction::default()));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(changes.is_finished(), !shares);
+            drop(sending);
+        });
+    }
+}
+/// A session's next program has the same inbox. What ended the one before is
+/// not left for it, SIGKILL from outside ends it too, and a signal that came
+/// between the two is found once another of its number comes.
+#[test]
+fn a_second_program_on_the_inbox_starts_without_the_firsts_end() {
+    let inbox = Arc::new(SignalInbox::default());
+    for (round, signal) in [15, 9, 15].into_iter().enumerate() {
+        let group = Arc::new(ThreadGroup::default());
+        group.set_process_inbox(Arc::clone(&inbox));
+        group.register(1, Arc::clone(&inbox));
+        inbox.serve(&group);
+        let mut state = ThreadState {
+            signal_mask: signals::bit(10),
+            ..ThreadState::default()
+        };
+        state.take_seat(inbox.tif(), state.signal_mask);
+        inbox.drain(&mut state);
+        group.drain_process(&mut state);
+        let left = if round == 2 { signals::bit(15) } else { 0 };
+        assert_eq!(group.shared_pending(), left, "before signal {signal}");
+        if round == 2 {
+            assert!(!inbox.tif().looks());
+            inbox.send(15).unwrap();
+            assert!(inbox.tif().looks(), "it is to take the one that waits");
+            break;
+        }
+        // One it blocks waits as it ends.
+        inbox.send(10).unwrap();
+        inbox.send(signal).unwrap();
+        assert_eq!(group.status(), Some(ExitStatus::Signaled(signal)));
+        group.begin_exit(1);
+        group.exit_signals(1, &mut state);
+        drop(group);
+        if round == 1 {
+            inbox.send(15).unwrap();
+        }
+    }
+}
+/// A parent's death is told through the thread that asked for it, or the
+/// leader that took its number.
+#[test]
+fn a_thread_whose_number_changed_is_the_leader() {
+    use crate::targets::Sent::ThreadOrLeader;
+    let (group, mut threads) = sleepers(&[1, 2]);
+    let receives = |tid, at: usize| {
+        let tif = group.targets.receiver(ThreadOrLeader(tid));
+        Arc::ptr_eq(&tif.unwrap(), threads[at].0.tif())
+    };
+    assert!(receives(1, 0) && receives(2, 1));
+    group.exit_signals(2, &mut threads[1].1);
+    let receiver = || group.targets.receiver(ThreadOrLeader(2)).unwrap();
+    assert!(Arc::ptr_eq(&receiver(), threads[1].0.tif()));
+    group.targets.reaped(2);
+    assert!(Arc::ptr_eq(&receiver(), threads[0].0.tif()));
+}
 /// A thread's own signal ends the process though another thread has begun a
 /// stop; one it handles counts as pending in a killable wait after it.
 #[test]
@@ -3264,8 +3335,8 @@ fn a_namespace_s_init_drops_a_timers_sigkill_and_sigstop() {
     }
 }
 
-/// A signal from outside that comes before the process has a thread is kept:
-/// SIGKILL ends it, and any other waits for its first thread.
+/// A signal from outside that comes before the program runs is kept for its
+/// first thread, SIGKILL too.
 #[test]
 fn a_signal_before_the_first_thread_is_not_lost() {
     let inbox = Arc::new(SignalInbox::default());
@@ -3275,7 +3346,11 @@ fn a_signal_before_the_first_thread_is_not_lost() {
     assert_eq!(kernel.group.status(), None);
     assert_eq!(kernel.group.shared_pending(), signals::bit(15));
     inbox.send(9).unwrap();
-    assert_eq!(kernel.group.status(), Some(ExitStatus::Signaled(9)));
+    assert_eq!(kernel.group.status(), None);
+    assert_eq!(
+        kernel.group.shared_pending(),
+        signals::bit(15) | signals::bit(9)
+    );
 }
 
 /// A caller of the priority-inheritance futexes whose PID namespace numbers

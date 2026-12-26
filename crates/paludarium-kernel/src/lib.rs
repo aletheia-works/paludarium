@@ -1695,7 +1695,6 @@ impl Kernel {
     /// Connects the runtime's single-process signal queue and wait wake token.
     pub fn with_signal_inbox(mut self, inbox: Arc<SignalInbox>) -> Self {
         self.group.set_process_inbox(Arc::clone(&inbox));
-        inbox.serve(&self.group);
         self.cancellation = inbox.wake_token();
         self.inbox = inbox;
         self
@@ -1876,6 +1875,8 @@ impl Kernel {
     /// ignored as an `execve` keeps them (`flush_signal_handlers`).
     #[must_use]
     pub fn spawn_initial(&self, image: &LoadedImage) -> Thread {
+        self.group
+            .register(self.process.pid, Arc::clone(&self.inbox));
         self.group.set_program(image);
         let task = self.processes.first_task();
         self.group.count_leader(task.clone());
@@ -1891,9 +1892,9 @@ impl Kernel {
                 (n, action)
             })
             .collect();
-        // From here a signal from outside is decided, by those actions.
-        self.group
-            .register(self.process.pid, Arc::clone(&self.inbox));
+        // From here a signal from outside is decided as it is sent, by those
+        // actions. One that came before waits in the inbox.
+        self.inbox.serve(&self.group);
         Thread {
             tid: self.process.pid,
             cpu: CpuState::new(image.entry_point, image.initial_stack_pointer),

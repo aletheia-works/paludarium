@@ -1610,24 +1610,15 @@ impl Processes {
             }
         }
     }
-    /// Thread `tid`, which runs a new program, becomes process `pid`'s leader
-    /// as `takes` gives it that number, and keeps its own parent-death signal
-    /// under it, as the task does in Linux. It is one step for a parent that
-    /// ends meanwhile.
-    pub(crate) fn exec_leader(&self, pid: u32, tid: u32, takes: impl FnOnce()) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        takes();
-        if let Some(entry) = entries.get_mut(&pid) {
-            let own = entry.death_signals.remove(&tid);
-            entry.death_signals = own.map(|number| (pid, number)).into_iter().collect();
-        }
-    }
-    /// The children that thread `tid` made, which now runs a new program as
-    /// process `pid`'s leader, are those of its new number. The process's
-    /// exit sends SIGCHLD from now on, whatever clone asked for.
+    /// As thread `tid` runs a new program as process `pid`'s leader, it
+    /// keeps its own parent-death signal and the children it made, as the
+    /// task does in Linux, under its new number. The process's exit sends
+    /// SIGCHLD from now on, whatever clone asked for.
     pub(crate) fn exec_renumber(&self, pid: u32, tid: u32) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get_mut(&pid) {
+            let own = entry.death_signals.remove(&tid);
+            entry.death_signals = own.map(|number| (pid, number)).into_iter().collect();
             entry.exit_signal = signals::SIGCHLD;
         }
         for child in entries.values_mut() {
@@ -1670,9 +1661,10 @@ impl Processes {
                     // From outside the child's PID namespace it is forced;
                     // the init of one drops what it has no handler for.
                     // It is sent to the thread that asked for it, for its
-                    // process.
+                    // process: the leader, if that one took its number since
+                    // for a new program ([`Self::exec_renumber`]).
                     let from = child.space.number(pid);
-                    let sent = crate::targets::Sent::Thread(tid);
+                    let sent = Sent::ThreadOrLeader(tid);
                     if !child.group.drops_as_init(number, from == 0, sent) {
                         let signal = signals::PendingSignal {
                             sender: Some(from),
@@ -2554,10 +2546,9 @@ impl Processes {
             .map(|((_, event, usage, uid), number)| (number, event, usage, uid)))
     }
     /// Runs `f` with the table locked, as [`Self::job_stop`] holds it.
-    #[cfg(test)]
-    pub(crate) fn with_table_locked(&self, f: impl FnOnce()) {
+    pub(crate) fn locked<T>(&self, f: impl FnOnce() -> T) -> T {
         let _entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        f();
+        f()
     }
     /// Stops `group` (process `pid`) on `signal`, sent at discard generation
     /// `born`. A new group stop is recorded for the parent's wait, and the
@@ -2565,9 +2556,7 @@ impl Processes {
     /// Under the table's lock, so a SIGCONT another process or a thread of
     /// this one sends comes wholly before or after it. A stop signal that a
     /// SIGCONT took away after it was sent starts no stop, though a thread had
-    /// taken it, and false is returned. A SIGCONT from outside the emulator
-    /// takes no such lock, so one that comes in between is looked for again
-    /// once the stop began: a later one finds the stop to end.
+    /// taken it, and false is returned.
     pub(crate) fn job_stop(&self, pid: u32, group: &ThreadGroup, signal: i32, born: u64) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if group.discarded_since(signal, born) {
@@ -2575,10 +2564,6 @@ impl Processes {
         }
         if !group.job_stop() {
             return true;
-        }
-        if group.discarded_since(signal, born) {
-            group.resume();
-            return false;
         }
         group.set_stop_signal(signal);
         let Some(entry) = entries.get_mut(&pid) else {
@@ -7507,11 +7492,8 @@ impl Kernel {
         if thread.tid != self.process.pid {
             namespaces.pid.leave(thread.tid);
         }
-        self.processes
-            .exec_leader(self.process.pid, thread.tid, || {
-                self.group
-                    .end_exec(thread.tid, self.process.pid, Arc::clone(&self.inbox));
-            });
+        self.group
+            .end_exec(thread.tid, self.process.pid, Arc::clone(&self.inbox));
         // The thread is now the leader, which the process entry counts; the
         // one it replaces counts no more.
         if let Some(task) = self.task.take() {

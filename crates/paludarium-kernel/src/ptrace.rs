@@ -470,6 +470,14 @@ struct Tracee {
 }
 
 impl Tracee {
+    /// Its thread is not marked as traced by this trace any more. Under the
+    /// table's lock, so that another tracer's mark comes after.
+    fn unmark(&mut self) {
+        if let Some(tif) = self.tif.take() {
+            tif.set_traced(false);
+            tif.set_trapped(false);
+        }
+    }
     /// `JOBCTL_TRACED` set or cleared.
     fn set_trapped(&self, trapped: bool) {
         if let Some(tif) = &self.tif {
@@ -480,10 +488,7 @@ impl Tracee {
 
 impl Drop for Tracee {
     fn drop(&mut self) {
-        if let Some(tif) = &self.tif {
-            tif.set_traced(false);
-            tif.set_trapped(false);
-        }
+        self.unmark();
         self.group.set_traced(false);
     }
 }
@@ -710,12 +715,13 @@ impl crate::Processes {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(tid, (signal.unwrap_or(code), stop));
         }
-        let (pid, exited) = (tracee.pid, tracee.exited.is_some());
-        // Under the lock, so that another tracer's mark on it comes after.
-        drop(tracee);
+        tracee.unmark();
         // Only now may the tracee look: it finds itself gone from here and
-        // takes what was left for it, in one go.
+        // takes what was left for it, in one go. The rest of the trace goes
+        // with no lock held, as it may hold the last of its process.
         drop(tracees);
+        let (pid, exited) = (tracee.pid, tracee.exited.is_some());
+        drop(tracee);
         if exited && tid == pid {
             self.exit_untraced(pid);
         } else if tid == pid {
@@ -1828,17 +1834,28 @@ impl Kernel {
             return;
         }
         let old = thread.state.ptrace.tid;
+        // A trace that began by the leader's number since, which this one's
+        // takes the place of. It goes with no lock held.
+        let mut replaced = None;
         {
             let mut tracees = self.processes.traces.lock();
             if old != thread.tid
                 && let Some(tracee) = tracees.remove(&old)
             {
+                replaced = tracees.remove(&thread.tid);
+                if let Some(replaced) = &mut replaced {
+                    replaced.unmark();
+                }
+                if let Some(tif) = &tracee.tif {
+                    tif.set_traced(true);
+                }
                 tracees.insert(thread.tid, tracee);
             }
             if !tracees.contains_key(&thread.tid) {
                 return;
             }
         }
+        drop(replaced);
         thread.state.ptrace.exec = Some(old);
     }
 
@@ -2957,6 +2974,36 @@ mod tests {
             });
             assert!(inbox.tif().traced() && group.traced(), "round {round}");
         }
+    }
+
+    /// A thread that runs a new program takes its trace along to the leader's
+    /// number, also past one that began by that number meanwhile, and stays
+    /// marked as traced.
+    #[test]
+    fn an_exec_past_another_trace_leaves_the_thread_marked() {
+        let mut kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+        let group = kernel.group.clone();
+        let inbox = Arc::new(crate::SignalInbox::default());
+        group.register(1, Arc::default());
+        group.register(2, Arc::clone(&inbox));
+        let trace = |kernel: &Kernel, tid, tracer| {
+            let credentials = TracerCredentials {
+                credentials: crate::credentials::Credentials::default(),
+                _keyrings: crate::keys::Keyrings::default(),
+            };
+            let tracer = (tracer, tracer, credentials);
+            kernel.processes.trace(tid, 1, &group, tracer, true, 0)
+        };
+        assert!(trace(&kernel, 2, 8));
+        group.end_exec(2, 1, Arc::clone(&inbox));
+        assert!(trace(&kernel, 1, 9));
+        let mut thread = Thread::new(1, CpuState::default());
+        thread.state.ptrace.tid = 2;
+        kernel.ptrace_exec(&mut thread);
+        assert_eq!(kernel.processes.traces.tracer_of(1), Some(8));
+        assert!(inbox.tif().traced() && group.traced());
+        kernel.processes.untrace(1, None);
+        assert!(!inbox.tif().traced() && !group.traced());
     }
 
     #[test]

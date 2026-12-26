@@ -367,8 +367,9 @@ pub struct ThreadGroup {
     killed: std::sync::atomic::AtomicBool,
     /// How many of its threads are traced ([`crate::ptrace`]).
     traced: AtomicU32,
-    /// Held as a signal is sent ([`Self::sending`]).
-    sending: Mutex<()>,
+    /// Held as a signal is sent ([`Self::sending`]): one for the processes
+    /// that share the actions, as Linux's siglock lies with them.
+    sending: Arc<Mutex<()>>,
     /// The signal of its last group stop (Linux's `group_exit_code` while
     /// stopped).
     stop_signal: std::sync::atomic::AtomicI32,
@@ -503,7 +504,7 @@ impl Default for ThreadGroup {
             children_system: AtomicU64::new(0),
             killed: std::sync::atomic::AtomicBool::new(false),
             traced: AtomicU32::new(0),
-            sending: Mutex::default(),
+            sending: Arc::default(),
             stop_signal: std::sync::atomic::AtomicI32::new(0),
             deadlines: std::sync::OnceLock::new(),
             processes: std::sync::OnceLock::new(),
@@ -627,7 +628,9 @@ impl ThreadGroup {
         let named = match sent {
             Sent::Leader => None,
             Sent::Thread(tid) | Sent::Itself(tid) => self.member(tid),
-            Sent::Alive(_) => self.targets.named(sent).and_then(|tid| self.member(tid)),
+            Sent::Alive(_) | Sent::ThreadOrLeader(_) => {
+                self.targets.named(sent).and_then(|tid| self.member(tid))
+            }
         };
         named.unwrap_or_else(|| self.inbox_of_process())
     }
@@ -812,14 +815,13 @@ impl ThreadGroup {
         }
     }
     /// Whether the whole process exits (`SIGNAL_GROUP_EXIT`): its exit
-    /// began, or each of its threads' did, once it has had one. The end of the other threads for
+    /// began, or each of its threads' did. The end of the other threads for
     /// an `execve` is no such exit.
     pub(crate) fn exiting(&self) -> bool {
-        self.status().is_some()
-            || self.targets.begun() && {
-                let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
-                members.values().all(|inbox| inbox.exits())
-            }
+        self.status().is_some() || {
+            let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+            members.values().all(|inbox| inbox.exits())
+        }
     }
     /// Whether signal `number` is sent to the process no more, as it exits
     /// (`prepare_signal`): a SIGKILL does not end it again, nor the stop for
@@ -988,6 +990,11 @@ impl ThreadGroup {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone(),
             ),
+            sending: if share_actions {
+                Arc::clone(&self.sending)
+            } else {
+                Arc::default()
+            },
             ..Self::default()
         }
     }
@@ -1514,11 +1521,7 @@ impl ThreadGroup {
             }
         }
         match last {
-            Some(18) => {
-                (19..=22).for_each(|stop| self.flush(stop));
-                // One a thread had taken before may have begun a stop since.
-                self.continue_stopped();
-            }
+            Some(18) => (19..=22).for_each(|stop| self.flush(stop)),
             Some(_) => self.flush(18),
             None => {}
         }
@@ -1883,10 +1886,21 @@ impl ThreadGroup {
         self.queue_sent(number, fate, || self.queue_process_signal(signal, sent))
     }
     /// The process is sent a signal while this is held: what becomes of it is
-    /// decided and it is queued in one step, as under Linux's siglock. Of the
-    /// group's locks a sender may hold the CPU timers' before it, and takes
-    /// every other after it. A timer's signal is not sent so: it is decided
-    /// as it is looked at ([`Self::timer_ends`]).
+    /// decided and it is queued in one step, as under Linux's siglock. A
+    /// timer's signal is not sent so: it is decided as it is looked at
+    /// ([`Self::timer_ends`]).
+    ///
+    /// The order of the locks, each taken before those after it:
+    /// 1. The table of processes, or the tracees', then the CPU timers'.
+    /// 2. This one. Under it there is no wait, no call to another process, and
+    ///    nothing let go of but signals: never what may end a file or a
+    ///    process, whose end can need the table.
+    /// 3. The process's pending signals, then an inbox's queue; or the actions.
+    ///    The members' comes before their queues.
+    /// 4. [`Targets`]', a leaf.
+    ///
+    /// So no one asks for this one ([`Self::sent_before`] does too) who holds
+    /// any of 3 or 4, and one who sends asks for none of 1 under it.
     pub(crate) fn sending(&self) -> std::sync::MutexGuard<'_, ()> {
         self.sending.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1990,9 +2004,18 @@ impl ThreadGroup {
         self.queue_sent(number, fate, || inbox.send_pending(signal))
     }
     /// Sends this process signal `number` from outside the emulator
-    /// ([`SignalInbox::send`]). One that ends it is not queued: the inbox is
-    /// the session's, whose next program would take it.
+    /// ([`SignalInbox::send`]). The inbox is the session's, whose next program
+    /// has it too: one that ends this one is not queued, and takes those that
+    /// wait along, which no thread drains any more.
     pub(crate) fn send_outside(&self, number: i32) -> Result<(), Errno> {
+        // As `kill` has it, SIGCONT comes wholly before or after a stop that a
+        // thread begins ([`crate::Processes::job_stop`]).
+        match self.processes.get().and_then(std::sync::Weak::upgrade) {
+            Some(processes) if number == 18 => processes.locked(|| self.send_as_outside(number)),
+            _ => self.send_as_outside(number),
+        }
+    }
+    fn send_as_outside(&self, number: i32) -> Result<(), Errno> {
         let mut signal = signals::PendingSignal {
             sender: Some(0),
             sender_uid: Some(0),
@@ -2003,9 +2026,16 @@ impl ThreadGroup {
             return Ok(());
         }
         match self.end_at_send(&mut signal, Sent::Leader, false)? {
-            Fate::Goes => self.queue_process_signal(signal, Sent::Leader),
-            Fate::Ends | Fate::Dropped => Ok(()),
+            Fate::Goes => return self.queue_process_signal(signal, Sent::Leader),
+            Fate::Ends => self.inbox_of_process().clear(),
+            // The one that waits may be of before the program, which did not
+            // look for it.
+            Fate::Dropped => {
+                let inbox = self.inbox_of_process();
+                inbox.queued_elsewhere(number, Sent::Leader);
+            }
         }
+        Ok(())
     }
     /// Sends thread `tid`, whose state is `process` and whose inbox is
     /// `inbox`, the standard signal `number` that it raises itself (`send_sig`

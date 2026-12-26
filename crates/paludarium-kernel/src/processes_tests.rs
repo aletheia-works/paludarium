@@ -2201,25 +2201,21 @@ mod process {
             pid
         );
     }
-    /// A SIGCONT from outside the emulator, sent as a taken stop signal
-    /// stops: whichever comes first, the process runs on.
+    /// A SIGCONT from outside the emulator that comes as a taken stop signal
+    /// is about to stop, past the look for one: it ends the stop.
     #[test]
     fn a_sigcont_from_outside_as_a_stop_begins_leaves_no_stop() {
         let (mut k, mut t, m) = setup();
-        let (c, ct, _cm) = fork(&mut k, &mut t, &m);
-        for round in 0..2000 {
-            let born = crate::signals::generation();
-            let start = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    start.wait();
-                    c.group.send_outside(18).unwrap();
-                });
-                start.wait();
-                k.processes().job_stop(ct.tid, &c.group, 20, born);
+        let (c, _ct, _cm) = fork(&mut k, &mut t, &m);
+        std::thread::scope(|scope| {
+            k.processes().locked(|| {
+                let sends = scope.spawn(|| c.group.send_outside(18));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(!sends.is_finished(), "it waits for the stop");
+                assert!(c.group.job_stop());
             });
-            assert!(!c.group.is_stopped(), "round {round}");
-        }
+        });
+        assert!(!c.group.is_stopped());
     }
     /// SIGCONT from a thread to itself, by `tkill`, `tgkill` and
     /// `pidfd_send_signal` with `PIDFD_SIGNAL_THREAD`: the call and its
@@ -2245,7 +2241,7 @@ mod process {
             // no SIGCONT took the SIGSTOP away, and the stop is next.
             let born = crate::signals::generation();
             let mut sender = None;
-            processes.with_table_locked(|| {
+            processes.locked(|| {
                 assert!(!group.discarded_since(19, born));
                 let (told, done) = std::sync::mpsc::channel();
                 sender = Some(std::thread::spawn(move || {

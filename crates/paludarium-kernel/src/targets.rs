@@ -4,9 +4,11 @@
 //! [`Targets`]. A thread takes the process's signals in only as its own says
 //! ([`crate::ThreadGroup::drain_process`]).
 //!
-//! [`Targets`]' lock is a leaf: whoever holds it takes no other lock, so it
-//! may be taken under any. A send takes it under an inbox's queue's, and a
-//! thread that is made under the members'. What waits for a signal (a signal
+//! [`Targets`]' lock is a leaf: whoever holds it takes no other lock and lets
+//! go of nothing but a [`Tif`], so it may be taken under any
+//! ([`crate::ThreadGroup::sending`] has the order of the others). A send takes
+//! it under an inbox's queue's, and a thread that is made under the members'.
+//! What waits for a signal (a signal
 //! file, `rt_sigtimedwait`, an io_uring poll) is told of it by the wake tokens
 //! alone, which take no lock.
 use paludarium_host::blocked::Flag;
@@ -305,6 +307,8 @@ pub(crate) enum Sent {
     Leader,
     /// This thread.
     Thread(u32),
+    /// This thread, or the leader if there is none of its ID any more.
+    ThreadOrLeader(u32),
     /// This thread, by itself in its call (`current`): it runs, though its
     /// process may be stopping.
     Itself(u32),
@@ -313,7 +317,8 @@ pub(crate) enum Sent {
     Alive(u32),
 }
 
-/// A thread group's threads that do not exit, in the order they were made.
+/// A thread group's threads that do not exit, in the order they were made, and
+/// beside them those that do.
 #[derive(Default)]
 pub(crate) struct Targets(Mutex<List>);
 #[derive(Default)]
@@ -337,11 +342,21 @@ impl List {
     fn position(&self, tid: u32) -> Option<usize> {
         self.threads.iter().position(|&(id, _)| id == tid)
     }
+    /// Thread `tid`, if it exits.
+    fn exits(&self, tid: u32) -> Option<&Arc<Tif>> {
+        let mut exited = self.exited.iter();
+        exited.find(|&&(id, _)| id == tid).map(|(_, tif)| tif)
+    }
     /// Where `sent` is in the list, unless it exits.
     fn sent(&self, sent: Sent) -> Option<usize> {
         match sent {
             Sent::Leader => self.position(self.leader),
             Sent::Thread(tid) | Sent::Itself(tid) => self.position(tid),
+            Sent::ThreadOrLeader(tid) if self.exits(tid).is_some() => None,
+            Sent::ThreadOrLeader(tid) => {
+                let leader = || self.position(self.leader);
+                self.position(tid).or_else(leader)
+            }
             Sent::Alive(tid) => self
                 .position(tid)
                 .or_else(|| (!self.threads.is_empty()).then_some(0)),
@@ -351,14 +366,11 @@ impl List {
     /// (`sig_ignored`) and whether a tracer has its word first: also one that
     /// exits, though it is not chosen then to take the signal.
     fn receiver(&self, sent: Sent) -> Option<&Arc<Tif>> {
-        let exited = || {
-            let tid = match sent {
-                Sent::Leader => self.leader,
-                Sent::Thread(tid) | Sent::Itself(tid) => tid,
-                Sent::Alive(_) => return None,
-            };
-            let mut exited = self.exited.iter();
-            exited.find(|&&(id, _)| id == tid).map(|(_, tif)| tif)
+        let exited = || match sent {
+            Sent::Leader => self.exits(self.leader),
+            Sent::Thread(tid) | Sent::Itself(tid) => self.exits(tid),
+            Sent::ThreadOrLeader(tid) => self.exits(tid).or_else(|| self.exits(self.leader)),
+            Sent::Alive(_) => None,
         };
         self.sent(sent)
             .map(|at| &self.threads[at].1)
@@ -400,10 +412,6 @@ impl Targets {
         for (_, tif) in &list.threads {
             tif.unkillable.store(true, Ordering::SeqCst);
         }
-    }
-    /// Whether the process has had a thread.
-    pub(crate) fn begun(&self) -> bool {
-        self.list().leader != 0
     }
     /// Adds thread `tid`, the leader if it is the first.
     pub(crate) fn add(&self, tid: u32, tif: &Arc<Tif>) {
@@ -516,7 +524,9 @@ impl Targets {
     /// The thread of `tif` sleeps until only a fatal signal ends its wait
     /// (`TASK_KILLABLE`), or what it waits for, until what is returned goes.
     /// Every such wait begins here, but `PTRACE_ATTACH`'s for a tracee that
-    /// is stopping, which looks at the signals themselves. As a sleeping thread that is to look is
+    /// is stopping, which looks at the signals themselves, and `execve`'s for
+    /// the other threads, which only the process's end cuts short.
+    /// As a sleeping thread that is to look is
     /// chosen for no signal, it settles that first, as Linux's
     /// `recalc_sigpending` has it settled as the call began: until it sleeps
     /// it is chosen whether it is to look or not.

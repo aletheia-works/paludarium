@@ -463,7 +463,8 @@ static int asked(void *x) {
         struct sigaction action = {.sa_handler = leaves};
         sigaddset(&action.sa_mask, SIGALRM);
         sigaction(SIGUSR1, &action, NULL);
-        raise(SIGUSR1);
+        /* Not raise, which an old musl has use the ID of before the clone. */
+        syscall(SYS_tkill, (int)syscall(SYS_gettid), SIGUSR1);
     }
     for (;;) pause();
 }

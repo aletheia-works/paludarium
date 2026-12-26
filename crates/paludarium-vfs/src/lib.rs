@@ -664,12 +664,9 @@ impl Tree {
         if path[0] != b'/' {
             return Err(Errno::ENOENT);
         }
-        let mut queue: VecDeque<Vec<u8>> = path
-            .split(|b| *b == b'/')
-            .filter(|p| !p.is_empty())
-            .map(Vec::from)
-            .collect();
-        let mut stack = vec![1];
+        let mut queue = Pending::new(path);
+        let mut stack = Vec::with_capacity(16);
+        stack.push(1);
         let mut links = 0;
         while let Some(p) = queue.pop_front() {
             let current = *stack.last().ok_or(Errno::EIO)?;
@@ -678,16 +675,16 @@ impl Tree {
             let Kind::Dir(children) = &n.kind else {
                 return Err(Errno::ENOTDIR);
             };
-            if p == b"." {
+            if *p == *b"." {
                 continue;
             }
-            if p == b".." {
+            if *p == *b".." {
                 if stack.len() > 1 {
                     stack.pop();
                 }
                 continue;
             }
-            let Some(&id) = children.get(&p) else {
+            let Some(&id) = children.get(&*p) else {
                 // `bpf_lookup`: in a directory with any mode bits.
                 if self.reserves_dotted && n.mode & 0o7777 != 0 && p.contains(&b'.') {
                     return Err(Errno::EPERM);
@@ -999,4 +996,6 @@ pub use namespace::{
 mod open_file;
 use open_file::MemFile;
 mod operations;
+mod pending;
+use pending::Pending;
 mod spellings;

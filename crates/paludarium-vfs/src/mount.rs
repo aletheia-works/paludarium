@@ -209,21 +209,17 @@ impl MountedFs {
         if p[0] != b'/' {
             return Err(Errno::ENOENT);
         }
-        let mut queue: VecDeque<Vec<u8>> = p
-            .split(|b| *b == b'/')
-            .filter(|p| !p.is_empty())
-            .map(Vec::from)
-            .collect();
+        let mut queue = Pending::new(p);
         let mut current = b"/".to_vec();
         let mut links = 0;
         while let Some(part) = queue.pop_front() {
             if self.raw_metadata(&current)?.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
-            if part == b"." {
+            if *part == *b"." {
                 continue;
             }
-            if part == b".." {
+            if *part == *b".." {
                 if current != b"/" && current != self.root {
                     let at = current.iter().rposition(|b| *b == b'/').ok_or(Errno::EIO)?;
                     current.truncate(at.max(1));

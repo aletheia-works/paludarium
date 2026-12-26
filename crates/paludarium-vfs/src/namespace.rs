@@ -2137,11 +2137,7 @@ impl NamespacedFs {
             return Err(Errno::ENOENT);
         }
         let trailing = path.last() == Some(&b'/');
-        let mut queue: VecDeque<Vec<u8>> = path
-            .split(|b| *b == b'/')
-            .filter(|p| !p.is_empty())
-            .map(Vec::from)
-            .collect();
+        let mut queue = Pending::new(path);
         let mut current = Self::start(entries);
         // Its root as the walk spells it.
         let names = self.names();
@@ -2153,7 +2149,7 @@ impl NamespacedFs {
             if self.lstat(entries, &current)?.mode & S_IFMT != S_IFDIR {
                 return Err(Errno::ENOTDIR);
             }
-            if part == b"." {
+            if *part == *b"." {
                 continue;
             }
             // The root of a detached tree, by its name.
@@ -2169,7 +2165,7 @@ impl NamespacedFs {
                 };
                 continue;
             }
-            if part == b".." {
+            if *part == *b".." {
                 // A detached tree's root has no parent to go up to.
                 let tree_root = detached(&current.path) && !current.path[2..].contains(&b'/');
                 noted.climbed |= current

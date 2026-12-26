@@ -191,7 +191,7 @@ impl Opened {
         let path = crate::permissions::trimmed(&self.path);
         if !path.starts_with(b"/proc") {
             return match crate::devices::entry(path)? {
-                Entry::Directory | Entry::Pts => None,
+                Entry::Directory | Entry::Pts | Entry::Mqueue => None,
                 Entry::Slave(_) => Some(crate::pty::directory_stat().inode),
                 _ => Some(crate::devices::directory_stat().inode),
             };

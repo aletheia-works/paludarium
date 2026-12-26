@@ -1025,6 +1025,14 @@ impl NamespacedFs {
         let e = Self::kernels_own_in(&entries, base)?;
         Some(HeldMount(Arc::clone(&e.token) as Arc<dyn Pinned>))
     }
+    /// The device of [`Self::kernels_own`].
+    #[must_use]
+    pub fn kernels_own_device(&self, base: &[u8]) -> Option<u64> {
+        match &Self::kernels_own_in(&self.table.snapshot(), base)?.backing {
+            Backing::Generated(fs) => Some(fs.0.device),
+            _ => None,
+        }
+    }
     /// The kernel's own mount of the file system it has at `base` (`/proc`),
     /// whatever is mounted over it now: its flags, whether it is read-only
     /// and its superblock's other flags; none once it is unmounted.

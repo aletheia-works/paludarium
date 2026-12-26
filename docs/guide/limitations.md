@@ -2928,10 +2928,7 @@ still follow 7.0 and are moving to master
   descriptor where Linux's order follows the files' addresses, and numbers
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
-  a descriptor's place does not follow them. Being implemented: most
-  events of the message queue file system do not come, where Linux tells a
-  queue's watch and its directory's of each queue made, opened (by `mq_open`
-  too), read, changed, closed and removed; a second
+  a descriptor's place does not follow them. Being implemented: a second
   `inotify_add_watch` of a file of `/proc/<pid>/net` gives the first watch
   again, where Linux, whose name leads to a new inode by then, makes another;
   the close of a pseudo-terminal's master, which takes the slave's name, tells

@@ -1117,6 +1117,25 @@ impl Notifier {
             self.dn.event(file.key, mask, false);
         }
     }
+    /// A new name in `directory`, a directory of a file system the kernel
+    /// makes (`fsnotify_create`), and one taken from it with its `file`
+    /// (`vfs_unlink`), whose end [`Self::made_gone`] tells. fanotify's groups
+    /// do not hear of either here.
+    pub(crate) fn made_name(&self, directory: Option<(Key, &[u8])>) {
+        if let Some((directory, name)) = directory {
+            self.entry(Some(directory), CREATE, name, 0);
+        }
+    }
+    pub(crate) fn made_unlinked(&self, directory: Option<(Key, &[u8])>, file: (u64, &FileStat)) {
+        self.made_event(None, file, false, ATTRIB, (false, false));
+        if let Some((directory, name)) = directory {
+            self.entry(Some(directory), DELETE, name, 0);
+        }
+    }
+    /// The unlinked `file` of such a file system ends, with its last close.
+    pub(crate) fn made_gone(&self, (device, stat): (u64, &FileStat)) {
+        self.gone(Found::of(device, stat, 0));
+    }
     /// The mask `set_times` reports (`fsnotify_change`): both times is
     /// `IN_ATTRIB`, only the access time `IN_ACCESS`, only the modification
     /// time `IN_MODIFY`.

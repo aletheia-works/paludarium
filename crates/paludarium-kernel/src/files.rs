@@ -2051,31 +2051,12 @@ impl Files {
         fds.insert(n, d);
         self.unreserve(n);
     }
-    /// [`Self::fill`] with a description opened as `path`.
-    pub(crate) fn fill_opened(
-        &self,
-        n: u32,
-        file: Arc<dyn FileHandle>,
-        path: Vec<u8>,
-        cloexec: bool,
-    ) {
-        self.fill(
-            n,
-            Descriptor {
-                shown: None,
-                proc_view: None,
-                keeps: None,
-                told: None,
-                opener: None,
-                mount_namespace: None,
-                file,
-                path,
-                cloexec,
-                opened: None,
-                listed: Arc::default(),
-                landlock: crate::landlock::FS,
-            },
-        );
+    /// [`Self::fill`] with the queue `file` that `mq_open` opened, whose
+    /// watches are told.
+    pub(crate) fn fill_queue(&self, n: u32, file: Arc<dyn FileHandle>) {
+        let mut d = Descriptor::unnamed(file, true);
+        d.told = crate::mqueue::opened(&*d.file);
+        self.fill(n, d);
     }
     /// `d`, with the keyrings of the thread these files are and their mount
     /// namespace if it is a new open file description
@@ -7079,10 +7060,12 @@ fn most_bytes(file: &Arc<dyn FileHandle>) -> u64 {
     }
 }
 /// Where reads of a regular file stop: at its size, but for /proc's files,
-/// which say 0 as Linux's do and end where their `read` does.
+/// which say 0 as Linux's do and end where their `read` does, and a message
+/// queue's, whose size a truncate sets and nothing else.
 fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
     if file.as_any().is_some_and(|file| {
-        file.is::<crate::proc::PagemapFile>()
+        file.is::<crate::mqueue::QueueFile>()
+            || file.is::<crate::proc::PagemapFile>()
             || file.is::<crate::proc::MemFile>()
             || crate::sysctl::is_file(file)
             || crate::seq::is_file(file)
@@ -11080,7 +11063,9 @@ pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
     if let Some(told) = d.told.as_ref().filter(|_| d.file.flags() & O_PATH == 0) {
         told.tell(mask);
         // fanotify's groups hear of its reads and writes alone, by its path.
-        if let Ok(stat) = d.file.stat() {
+        if !d.path.is_empty()
+            && let Ok(stat) = d.file.stat()
+        {
             let fs = c.files.fs();
             c.files.caches.notify.fan_event(
                 (&**fs.whole(), &d.path, false),
@@ -14802,6 +14787,11 @@ fn made_opened(
 ) -> Option<Arc<dyn crate::made_events::Tell>> {
     use crate::made_events::Tell;
     const O_TRUNC: u32 = 0o1000;
+    if crate::mqueue::is_queue(&*d.file) {
+        return (flags & O_PATH == 0)
+            .then(|| crate::mqueue::opened(&*d.file))
+            .flatten();
+    }
     if tells_as_made(d) != Some(true) {
         return None;
     }
@@ -14814,8 +14804,7 @@ fn made_opened(
 }
 /// Whether `d`, if it is a file the kernel makes in `/proc` or `/dev`, tells
 /// watches of what is done with it: not a namespace's file nor a
-/// pseudo-terminal's master. None for any other file, and for one of the
-/// message queue file system, which is told of as others are.
+/// pseudo-terminal's master. None for any other file.
 fn tells_as_made(d: &Descriptor) -> Option<bool> {
     use crate::devices::Entry;
     if in_proc(&d.path) {
@@ -14825,7 +14814,6 @@ fn tells_as_made(d: &Descriptor) -> Option<bool> {
         return None;
     }
     match crate::devices::entry(&d.path)? {
-        Entry::Mqueue | Entry::Queue => None,
         Entry::Ptmx { .. } => Some(false),
         _ => Some(true),
     }

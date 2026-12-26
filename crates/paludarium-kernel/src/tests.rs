@@ -20367,6 +20367,82 @@ mod inotify {
             assert!(Holding::of_call(number).is_none());
         }
     }
+    /// A message queue tells its own watches and those of `/dev/mqueue` what a
+    /// file and its directory do, by `mq_open` and `mq_unlink` too: rows of the
+    /// guest `queue-events`.
+    #[test]
+    fn a_message_queue_tells_of_what_is_done_with_it() {
+        const O_CREAT: u64 = 0o100;
+        const O_TRUNC: u64 = 0o1000;
+        let mut f = fixture();
+        let own = f.ret(INIT1, &[IN_NONBLOCK]);
+        let above = f.ret(INIT1, &[IN_NONBLOCK]);
+        let directory = put(&f, DATA + 0x400, b"/dev/mqueue");
+        let path = put(&f, DATA + 0x500, b"/dev/mqueue/told");
+        let name = put(&f, DATA + 0x600, b"told");
+        assert_eq!(f.ret(ADD, &[above, directory, 0xfff]), 1);
+        let q = f.ret(240, &[name, 2 | O_CREAT, 0o600, 0]);
+        let told = |f: &mut Fixture, own: u64| {
+            let own: Vec<u32> = events(f, own).iter().map(|e| e.1).collect();
+            let above: Vec<u32> = events(f, above)
+                .iter()
+                .map(|e| {
+                    assert!(e.3 == b"told" || e.1 & 0x4000_0000 != 0, "{e:x?}");
+                    e.1
+                })
+                .collect();
+            (own, above)
+        };
+        assert_eq!(told(&mut f, own), (vec![], vec![0x100, 0x20]));
+        assert_eq!(f.ret(ADD, &[own, path, 0xfff]), 1);
+        let both = |masks: &[u32]| (masks.to_vec(), masks.to_vec());
+        // mq_open's O_TRUNC does nothing, open's comes after the open.
+        let fd = f.ret(240, &[name, 1 | O_TRUNC, 0, 0]);
+        assert_eq!(told(&mut f, own), both(&[0x20]));
+        f.ret(3, &[fd]);
+        assert_eq!(told(&mut f, own), both(&[0x8]));
+        let fd = f.ret(2, &[path, O_TRUNC, 0]);
+        assert_eq!(told(&mut f, own), both(&[0x20, 0x2]));
+        f.ret(3, &[fd]);
+        assert_eq!(told(&mut f, own), both(&[0x10]));
+        // A message sent and taken is no event; reading the file is.
+        assert_eq!(f.ret(242, &[q, name, 1, 0, 0]), 0);
+        assert_eq!(told(&mut f, own), both(&[]));
+        assert!(f.ret(0, &[q, BUF, 64]) > 0);
+        assert_eq!(told(&mut f, own), both(&[0x1]));
+        for (call, args, mask) in [
+            (91, [q, 0o640, 0], 0x4),
+            (90, [path, 0o600, 0], 0x4),
+            (93, [q, 0, 0], 0x4),
+            (77, [q, 0, 0], 0x2),
+            (76, [path, 0, 0], 0x2),
+        ] {
+            assert_eq!(f.ret(call, &args), 0, "call {call}");
+            assert_eq!(told(&mut f, own), both(&[mask]), "call {call}");
+        }
+        assert_eq!(f.ret(93, &[q, u64::MAX, u64::MAX]), 0);
+        assert_eq!(told(&mut f, own), both(&[]));
+        // Unlinked, it still tells both, and ends with its last close.
+        assert_eq!(f.ret(241, &[name]), 0);
+        assert_eq!(told(&mut f, own), (vec![0x4], vec![0x200]));
+        assert_eq!(f.ret(91, &[q, 0o600]), 0);
+        assert_eq!(told(&mut f, own), both(&[0x4]));
+        assert_eq!(f.ret(3, &[q]), 0);
+        assert_eq!(told(&mut f, own), (vec![0x8, 0x400, 0x8000], vec![0x8]));
+        // A watch that asks for no unlinked file hears its end alone.
+        let q = f.ret(240, &[name, 2 | O_CREAT, 0o600, 0]);
+        assert_eq!(f.ret(ADD, &[own, path, 0x0400_0fff]), 2);
+        assert_eq!(f.ret(241, &[name]), 0);
+        assert_eq!(f.ret(3, &[q]), 0);
+        assert_eq!(told(&mut f, own).0, [0x4, 0x400, 0x8000]);
+        // The root is a directory of no other.
+        let fd = f.ret(2, &[directory, 0o200000, 0]);
+        assert_eq!(told(&mut f, own), (vec![], vec![0x4000_0020]));
+        assert_eq!(f.ret(91, &[fd, 0o1777]), 0);
+        assert_eq!(told(&mut f, own), (vec![], vec![0x4000_0004]));
+        assert_eq!(f.ret(3, &[fd]), 0);
+        assert_eq!(told(&mut f, own), (vec![], vec![0x4000_0010]));
+    }
     /// A system call holds the file another thread closes meanwhile: its read
     /// is told, and then the close as the call ends.
     #[test]

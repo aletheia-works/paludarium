@@ -827,6 +827,8 @@ mod linux {
         // Opens and changes files as root and as other users.
         by_proc_links => ("by-proc-links", "by-proc-links", root),
         by_proc_links_dots => ("by-proc-links-dots", "by-proc-links", root),
+        by_proc_links_dots_by => ("by-proc-links-dots-by", "by-proc-links", root),
+        by_proc_links_dots_more => ("by-proc-links-dots-more", "by-proc-links", root),
         by_proc_links_shm => ("by-proc-links-shm", "by-proc-links", root),
         clone_high_bits => ("clone-high-bits", "process"),
         clone_parent => ("clone-parent", "clone-parent"),

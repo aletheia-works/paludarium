@@ -312,7 +312,7 @@ enum End {
 }
 /// What an open with `flags` gives by the text `to`, itself or in a link that is
 /// opened with or without a slash: the rule that the differential case
-/// `by_proc_links_dots` compares with Linux. None for a file it would make.
+/// `by_proc_links_dots_more` compares with Linux. None for a file it would make.
 fn opened_by(
     end: End,
     flags: u64,

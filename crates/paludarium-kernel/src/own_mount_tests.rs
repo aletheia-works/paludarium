@@ -371,6 +371,83 @@ fn a_file_reached_by_a_link_goes_by_the_start_up_mount_it_is_on() {
     assert_eq!(e.on(CHOWN, &link, [3, 4]), EROFS);
 }
 
+/// `FAN_OPEN_PERM` asked of opens of `path`, by a group of its own.
+fn asked_of(e: &mut Env, path: &str) -> i64 {
+    const FAN_CLASS_CONTENT: u64 = 4;
+    const FAN_OPEN_PERM: u64 = 0x1_0000;
+    let group = u64::try_from(e.call(300, [FAN_CLASS_CONTENT, 0, 0, 0, 0])).unwrap();
+    let at = e.put(1, path);
+    e.call(301, [group, 1, FAN_OPEN_PERM, (-100i64) as u64, at])
+}
+/// An open that empties a file does so through symbolic links too while a
+/// fanotify group answers opens of another, on a host that cannot open a file
+/// again by its handle as on one that can.
+#[test]
+fn an_open_empties_a_host_file_reached_by_links() {
+    const O_TRUNC: u64 = 0o1000;
+    const O_APPEND: u64 = 0o2000;
+    let (mut e, folder) = start_up("emptied-by-links");
+    for (target, link) in [("/l", "/chain"), ("data/f", "/r"), ("r", "/chain-r")] {
+        assert_eq!(e.two(SYMLINK, target, link), 0);
+    }
+    let mut names = vec!["/data/f", "/l", "/chain", "/r", "/chain-r"];
+    // A Windows host makes links only for some users.
+    if cfg!(unix) {
+        for (target, link) in [
+            ("f", "/data/r"),
+            ("r", "/data/chain"),
+            ("/data/f", "/data/l"),
+        ] {
+            assert_eq!(e.two(SYMLINK, target, link), 0);
+        }
+        names.extend(["/data/r", "/data/chain", "/data/l"]);
+    }
+    let other = opened(&mut e, "/other", 0o101);
+    assert_eq!(e.call(CLOSE, [other, 0, 0, 0, 0]), 0);
+    let mut failed = Vec::new();
+    for marked in [false, true] {
+        if marked {
+            assert_eq!(asked_of(&mut e, "/other"), 0);
+        }
+        for name in &names {
+            for flags in [O_TRUNC, O_TRUNC | 1, O_TRUNC | 2, O_TRUNC | O_APPEND | 1] {
+                std::fs::write(folder.0.join("f"), b"bytes").unwrap();
+                let fd = e.on(OPEN, name, [flags, 0]);
+                let size = std::fs::metadata(folder.0.join("f")).unwrap().len();
+                if fd < 0 || size != 0 {
+                    failed.push(format!("{name} {flags:o} {marked}: {fd}, {size}"));
+                }
+                if let Ok(fd) = u64::try_from(fd) {
+                    assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+/// A mount does not become read-only while an open that empties one of its
+/// files waits for a fanotify group's answer, whatever its access mode.
+#[test]
+fn an_open_that_waits_to_empty_a_file_keeps_its_mount_writable() {
+    let (mut e, _folder) = start_up("waits");
+    assert_eq!(asked_of(&mut e, "/data/f"), 0);
+    let read_only = |e: &mut Env, on: u64| {
+        let at = e.put(1, "/data");
+        e.call(MOUNT, [0, at, 0, MS_REMOUNT | MS_BIND | on, 0])
+    };
+    for flags in [0o1000, 0o1001, 0o3001] {
+        // As a system call's open, whose groups are asked once it is made.
+        let asks = crate::fanotify::gather();
+        let waits = e.k.files.fs().open(b"/data/f", flags, 0).unwrap();
+        drop(asks);
+        assert!(waits.empties(), "{flags:o}");
+        assert_eq!(read_only(&mut e, MS_RDONLY), EBUSY, "{flags:o}");
+        drop(waits);
+        assert_eq!(read_only(&mut e, MS_RDONLY), 0, "{flags:o}");
+        assert_eq!(read_only(&mut e, 0), 0, "{flags:o}");
+    }
+}
+
 /// The link of such a file's descriptor still leads to it in a copy of the
 /// mount namespace, whose mounts have numbers of their own.
 #[test]

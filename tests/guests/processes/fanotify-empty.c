@@ -19,15 +19,15 @@
 /* When an open with O_TRUNC empties its file, where a fanotify group is asked
  * of the open (FAN_OPEN_PERM): by the file's path, by the link of a descriptor
  * and by that of a descriptor an event gave, each open let through, denied,
- * refused before or after anybody is asked, or its file's name changed as the
- * group decides. Each row has what the group saw, the open's error, what the
+ * refused before or after anybody is asked, or its file's name changed or its
+ * mount made read-only as the group decides. Each row has what the group saw, the open's error, what the
  * file has left, and the events a watch heard. On a tmpfs of its own. */
 
 enum { BY_PATH, BY_LINK, BY_EVENT, ROADS };
 static const char *const roads[] = {"path", "link", "event's link"};
-enum { ALLOWED, DENIED, REFUSED, RUNNING, READ_ONLY, RENAMED, REMOVED, SITUATIONS };
+enum { ALLOWED, DENIED, REFUSED, RUNNING, READ_ONLY, RENAMED, REMOVED, REMOUNTED, SITUATIONS };
 static const char *const situations[] = {"allowed",   "denied",  "no permission", "running",
-                                         "read-only", "renamed", "removed"};
+                                         "read-only", "renamed", "removed", "remounted"};
 static const struct {
     const char *name;
     int flags;
@@ -139,6 +139,10 @@ static void row(int road, int kind, int situation) {
         printf(" asked, %s;", left(&s));
         if (situation == RENAMED) need(rename("t", "u") || make("t", "other"), "rename");
         if (situation == REMOVED) need(unlink("t"), "remove");
+        if (situation == REMOUNTED) {
+            int bad = mount(NULL, ".", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
+            printf(" remount %d;", bad ? errno : 0);
+        }
         answer(fan, fd, situation == DENIED ? FAN_DENY : FAN_ALLOW);
         close(fd);
     }
@@ -154,7 +158,8 @@ static void row(int road, int kind, int situation) {
     }
     if (situation == RENAMED && !stat("u", &s)) printf(", the other %s", stat("t", &s) ? "gone" : left(&s));
     printf("\n");
-    if (situation == READ_ONLY) need(mount(NULL, ".", NULL, MS_REMOUNT | MS_BIND, NULL), "writable");
+    if (situation == READ_ONLY || situation == REMOUNTED)
+        need(mount(NULL, ".", NULL, MS_REMOUNT | MS_BIND, NULL), "writable");
     close(over);
     close(watch);
     close(fan);

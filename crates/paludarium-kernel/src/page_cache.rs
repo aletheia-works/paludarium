@@ -227,6 +227,12 @@ impl Place {
         let place = place.lock().unwrap_or_else(PoisonError::into_inner);
         (place.path.clone(), place.unlinked)
     }
+    /// [`Self::at`], with the symbolic links of the name resolved.
+    fn resolved(place: &Mutex<Self>) -> (Vec<u8>, bool) {
+        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        place.resolve();
+        (place.path.clone(), place.unlinked)
+    }
     /// Its name as Linux's `d_path` gives it, and whether that name was
     /// taken away: where the file is now, or `/` while it is out of its
     /// mount's root.
@@ -1745,6 +1751,12 @@ impl OnMount {
     }
 }
 
+/// [`CoherentFile::cut`]: what an open that waits is to empty its file by.
+struct Cut {
+    file: Arc<dyn FileHandle>,
+    /// Write access to the mount until then, where the open has none itself.
+    _writer: Option<paludarium_vfs::MountPin>,
+}
 /// Where a file handle's device comes from.
 enum Device {
     /// The mount holding the path it was opened at: the file system, the
@@ -1825,7 +1837,7 @@ pub(crate) struct CoherentFile {
     held: AtomicBool,
     /// The file to write, which [`FileHandle::empty`] empties: its open has
     /// `O_TRUNC`, and empties the file once fanotify's groups let it through.
-    cut: Mutex<Option<Arc<dyn FileHandle>>>,
+    cut: Mutex<Option<Cut>>,
     /// Its reads ask fanotify's `FAN_ACCESS_PERM`, as a group's mark
     /// wanted it of the file when it was opened
     /// (`FMODE_FSNOTIFY_ACCESS_PERM`).
@@ -1869,7 +1881,8 @@ fn reopened(
         return result;
     };
     let stat = inner.stat()?;
-    let (path, unlinked) = Place::at(place);
+    // The file's own name, where it was opened by a symbolic link.
+    let (path, unlinked) = Place::resolved(place);
     let named = !unlinked
         && matches!(stat.mode & 0o170000, REGULAR | 0o040000)
         && fs
@@ -2020,24 +2033,24 @@ impl CoherentFile {
             && let Some(key) = self.key()
         {
             self.write = Some(self.caches.write_access(key)?);
-            // `file_get_write_access`: then the mount's (`EROFS` on a
-            // read-only one).
-            if let Device::Mount(fs, _, place, ..) = &self.device {
-                let path = place
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .path
-                    .clone();
-                if self.device.read_only() {
-                    return Err(EROFS);
-                }
-                self.writer = match self.held_mount() {
-                    Some(own) => Some(own.writer()),
-                    None => fs.mount_writer(&path, true),
-                };
-            }
+            // `file_get_write_access`: then the mount's.
+            self.writer = self.mount_writer()?;
         }
         Ok(self)
+    }
+    /// Write access to the mount the file is on, which keeps it from becoming
+    /// read-only (`EROFS` where it is).
+    fn mount_writer(&self) -> Result<Option<paludarium_vfs::MountPin>, Errno> {
+        let Device::Mount(fs, _, place, ..) = &self.device else {
+            return Ok(None);
+        };
+        if self.device.read_only() {
+            return Err(EROFS);
+        }
+        Ok(match self.held_mount() {
+            Some(own) => Some(own.writer()),
+            None => fs.mount_writer(&Place::at(place).0, true),
+        })
     }
     /// [`FileHandle::reopen`] on `device`'s mount.
     fn reopen_through(&self, flags: u32, device: Device) -> Result<Arc<dyn FileHandle>, Errno> {
@@ -2136,13 +2149,23 @@ impl CoherentFile {
     /// the open itself, to empty it by [`FileHandle::empty`]. What the host
     /// refuses it does here, before anybody is asked.
     fn emptying(mut self, flags: u32) -> Result<Self, Errno> {
+        // An open that empties a file writes to its mount, whatever its
+        // access mode (`mnt_want_write`).
+        let writer = if self.writer.is_none() {
+            self.mount_writer()?
+        } else {
+            None
+        };
         // A handle that appends may not cut its file on a Windows host.
         let file = if paludarium_host::fs::lets_write(flags) && flags & O_APPEND == 0 {
             Arc::clone(&self.inner)
         } else {
             reopened(&self.inner, &self.device, 1)?
         };
-        self.cut = Mutex::new(Some(file));
+        self.cut = Mutex::new(Some(Cut {
+            file,
+            _writer: writer,
+        }));
         Ok(self)
     }
     /// This handle, whose open with `flags` emptied the file if they have
@@ -2329,7 +2352,7 @@ impl FileHandle for CoherentFile {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let Some(file) = cut else {
+        let Some(cut) = cut else {
             return Ok(());
         };
         // `handle_truncate` takes write access first (ETXTBSY), whatever the
@@ -2339,9 +2362,9 @@ impl FileHandle for CoherentFile {
             let _access = self.caches.write_access(key)?;
             let lock = self.caches.write_lock(key);
             let _truncating = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            file.truncate(0)?;
+            cut.file.truncate(0)?;
         } else {
-            file.truncate(0)?;
+            cut.file.truncate(0)?;
         }
         if let Some(cache) = self.cache() {
             cache.resized(0, 0);

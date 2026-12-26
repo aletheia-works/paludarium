@@ -24,6 +24,7 @@ mod inotify;
 mod landlock;
 #[cfg(test)]
 mod landlock_tests;
+mod made_events;
 mod permissions;
 #[cfg(test)]
 mod random_tests;
@@ -3539,7 +3540,12 @@ impl Kernel {
         };
         aio::progress(&ctx);
         ctx.files.call_begins();
-        let outcome = handler(&mut ctx, args);
+        let outcome = {
+            let _held = (ctx.files.table_shared())
+                .then(|| made_events::Holding::of_call(number))
+                .flatten();
+            handler(&mut ctx, args)
+        };
         ctx.files.call_ends();
         // What the call made ready completes the polls that wait for it,
         // in any process, before the call returns.

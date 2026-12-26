@@ -8077,13 +8077,20 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `/proc/self/fd` のリンクからも）と `IN_OPEN`、開いたファイル記述の最後の参照が
   なくなると `IN_CLOSE_WRITE` か `IN_CLOSE_NOWRITE` です（マッピングは解除される
   まで参照を持ちます）。バイトを動かした `read`、`write`、`pread64`、`pwrite64`、
-  `readv`、`writev`、`preadv`、`pwritev`、`preadv2`、`pwritev2`、`sendfile` と
-  `copy_file_range`（入力の後に出力）、`fallocate`、毎回の `getdents` と `getdents64` は
+  `readv`、`writev`、`preadv`、`pwritev`、`preadv2`、`pwritev2`（`readv`、`preadv`、`preadv2` は何も読まなくても）、
+  `sendfile` と `copy_file_range`（入力の後に出力）、`fallocate`、毎回の `getdents` と `getdents64` は
   `IN_ACCESS` か `IN_MODIFY` です。バイトを動かした `splice` は出力の `IN_MODIFY` の後に
   入力の `IN_ACCESS`、`tee` は入力の後に出力、`vmsplice` は書き込み側なら `IN_MODIFY`、
-  読み込み側なら `IN_ACCESS` です。パイプにはウォッチがありませんが、パスで開いた FIFO は
-  ほかと同じ開いたファイルです。開き終えると `IN_OPEN`（書き手の `ENXIO` のように失敗した
-  ものは何もなし）、ファイル記述の最後のクローズで `IN_CLOSE_WRITE` か `IN_CLOSE_NOWRITE`
+  読み込み側なら `IN_ACCESS` です。カーネルが `/proc` と `/dev` に作るファイルも、
+  開く、読む、書く、最後のクローズを、自身のウォッチとディレクトリのウォッチに知らせます。ただし
+  Linux master と同じく、デバイスの読み書きはディレクトリのウォッチには届きません。
+  `/proc/<pid>/net` のファイルは、名前がそのたびに新しい inode を指すので、ディレクトリの
+  ウォッチと、それを開いているディスクリプタのリンクで付けたウォッチだけに知らせます。
+  名前空間のファイルと疑似端末のマスターは何も知らせません。
+  `/proc` のファイルの `O_TRUNC` と `ftruncate` は `IN_MODIFY` です。
+  パイプにはウォッチがありませんが、パスで開いた FIFO はほかと同じ開いたファイルです。
+  開き終えると `IN_OPEN`（書き手の `ENXIO` のように失敗したものは何もなし）、
+  ファイル記述の最後のクローズで `IN_CLOSE_WRITE` か `IN_CLOSE_NOWRITE`
   です。読み書きは FIFO 自身のウォッチだけに届き、Linux と同じくディレクトリのウォッチには
   届きません（`d_is_special`）。イベントはファイルと同じく名前の変更が名前を移した先に届きます。
   `/proc/self/fd` から開くと、どの名前も指さなくなった後でも、同じ名前のところでパイプを

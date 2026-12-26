@@ -2853,7 +2853,36 @@ still follow 7.0 and are moving to master
   descriptor where Linux's order follows the files' addresses, and numbers
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
-  a descriptor's place does not follow them.
+  a descriptor's place does not follow them. Being implemented: most
+  events of the message queue file system do not come, where Linux tells a
+  queue's watch and its directory's of each queue made, opened (by `mq_open`
+  too), read, changed, closed and removed; a second
+  `inotify_add_watch` of a file of `/proc/<pid>/net` gives the first watch
+  again, where Linux, whose name leads to a new inode by then, makes another;
+  the close of a pseudo-terminal's master, which takes the slave's name, tells
+  no watch of the removal, where Linux tells `/dev/pts`'s `IN_DELETE`, and the
+  slave's `IN_DELETE_SELF` and `IN_IGNORED` at its last close; a slave that
+  `TIOCCONS` gave the console's output tells its close with its last
+  descriptor, where Linux's waits for the end of that too; a file of `/dev`
+  opened by a bind mount after `pivot_root` to a root without that name has
+  the device of the new root, so a watch by that place does not hear of one
+  opened before, as on Linux it does; when another thread closes a
+  descriptor that a call still uses, the close is told as that call ends, as
+  on Linux, for `read`, `readv`, `vmsplice` and the FIFOs and
+  pseudo-terminals of `poll` and `select` alone, and at once for other calls;
+  a watch by the link of a descriptor that holds a file of another PID
+  namespace's `/proc` finds the file by its name, and not one whose name is
+  gone or covered;
+  and of the files the kernel makes in `/proc` and `/dev`, a `truncate` by a
+  path and a change of the mode, the owner or the times tell no watch, where
+  Linux tells the file's and its directory's (`IN_MODIFY`, `IN_ATTRIB`, or
+  `IN_ACCESS` for the access time alone).
+- **`sendfile`, `splice` and `mmap` of the kernel's own files, in part**: being
+  implemented. From `/proc/<pid>/stat`, `comm` and the files of
+  `/proc/<pid>/net` they move bytes, where Linux gives `EINVAL`; `sendfile`
+  from `/dev/zero` or `/dev/full` is `EINVAL`, where Linux sends zeros; and
+  a `splice` from `/dev/null` gives 0, where Linux gives `EINVAL`. An `mmap` of
+  `/proc/loadavg` or `/proc/<pid>/net/dev` is `ENODEV`, where Linux gives `EIO`.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.
@@ -2942,7 +2971,10 @@ still follow 7.0 and are moving to master
   listed once the lock it waited for has gone.
 - **File leases, in part**: delegations (`F_GETDELEG` and `F_SETDELEG`) are
   `EINVAL`.
-- **fanotify, in part**: `FAN_PRE_ACCESS` is `EOPNOTSUPP` (no file system here
+- **fanotify, in part**: being implemented: of the files the kernel makes in
+  `/proc` and `/dev`, a group hears only of reads and writes, by a mark on the
+  file itself, and a group that reports descriptors gets `ENOENT` as it reads the
+  event, where Linux gives it the file. `FAN_PRE_ACCESS` is `EOPNOTSUPP` (no file system here
   allows it), and `FAN_FS_ERROR` never comes, as no file system here
   reports errors. Linux's ext4 reports them, and since 7.0 its XFS, Btrfs,
   F2FS, iomap's I/O and fsverity do too, through `fserror_report`; its
@@ -2980,7 +3012,12 @@ still follow 7.0 and are moving to master
   their user too: the workers that run requests, of which there are none here,
   and the one `IORING_SETUP_SQPOLL` asks for, a flag refused here (`EINVAL`).
   The kernel's own threads take some of `kernel.threads-max` there.
-- **Namespaces**: `/proc/sys/user` has no `max_binfmt_misc_interpreters`, as
+- **Namespaces**: a file of `/proc/sys` that each network, IPC, user or PID
+  namespace has of its own has one inode for all of them, so a watch on it
+  hears of what is done in the others, where Linux's does not; and opened
+  again by its descriptor's link in another namespace it gives the value
+  there, where Linux gives that of the one it was opened in. This is being
+  implemented. `/proc/sys/user` has no `max_binfmt_misc_interpreters`, as
   there is no binfmt_misc. The first user namespace's limits start from
   the 4 GiB `sysinfo` reports, not the host's memory, as do the first
   process's `RLIMIT_NPROC` and `RLIMIT_SIGPENDING`; Linux starts them from

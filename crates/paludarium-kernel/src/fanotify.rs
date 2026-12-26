@@ -2226,7 +2226,7 @@ fn mark(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             return Err(Errno::ENOTDIR);
         }
     }
-    crate::permissions::permission(&c.process.credentials, &found.stat, 4)?;
+    crate::files::may_watch(c, &found.stat, found.held.as_ref())?;
     let mut mark_flags = 0;
     let mut mark_fsid = [0, 0];
     if fid_mode != 0 {

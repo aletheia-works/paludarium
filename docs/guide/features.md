@@ -9705,15 +9705,24 @@ kernel.
   reference goes, which a mapping of it holds until it is unmapped; and
   `IN_ACCESS` or `IN_MODIFY` for a `read`, `write`, `pread64`, `pwrite64`,
   `readv`, `writev`, `preadv`, `pwritev`, `preadv2` or `pwritev2` that moved
-  bytes, `sendfile` and `copy_file_range` (the input's, then the output's),
-  `fallocate`, and each `getdents` and `getdents64`; a `splice` that moved
-  bytes is the output's `IN_MODIFY`, then the input's `IN_ACCESS`, a `tee`
-  the input's, then the output's, and a `vmsplice` a write end's `IN_MODIFY`
-  or a read end's `IN_ACCESS`. A pipe has no watches, but a FIFO opened by
-  its path is an open file like the others: `IN_OPEN` once the open is done
-  (one that fails, such as a writer's `ENXIO`, is none), `IN_CLOSE_WRITE`
-  or `IN_CLOSE_NOWRITE` at its description's last close, and its reads and
-  writes for its own watches only, which Linux keeps from its directory's
+  bytes (a `readv`, `preadv` or `preadv2` that read none too), `sendfile` and
+  `copy_file_range` (the input's, then the output's), `fallocate`, and each
+  `getdents` and `getdents64`; a `splice` that moved bytes is the output's
+  `IN_MODIFY`, then the input's `IN_ACCESS`, a `tee` the input's, then the
+  output's, and a `vmsplice` a write end's `IN_MODIFY` or a read end's
+  `IN_ACCESS`. The files the kernel makes in `/proc` and `/dev` tell of their
+  opens, reads, writes and last close too, to their own watches and their
+  directory's, with these exceptions, as in Linux master: a device's reads and
+  writes do not reach its directory's watch; a file of `/proc/<pid>/net` tells
+  only its directory's, as its name leads to a new inode each time, and a
+  watch by the link of a descriptor that holds it; a namespace's file and a
+  pseudo-terminal's master tell nothing; and an `O_TRUNC` or `ftruncate` of a
+  file of `/proc` is an `IN_MODIFY`. A pipe has
+  no watches, but a FIFO opened by its path is an open file like the others:
+  `IN_OPEN` once the open is done (one that fails, such as a writer's `ENXIO`,
+  is none), `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE` at its description's last
+  close, and its reads and writes for its own watches only, which Linux keeps
+  from its directory's
   (`d_is_special`). Its events go where renames took its name, as a
   file's do, and an open of it through `/proc/self/fd` opens its pipe
   again at the same name (with `IN_OPEN`, waiting for the other end as an

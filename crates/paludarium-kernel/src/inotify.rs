@@ -557,6 +557,9 @@ pub(crate) struct Found {
     /// is a regular file.
     kind: u64,
     regular: bool,
+    /// Only fanotify's groups hear of it here, as the watches did from
+    /// [`Notify::made_event`].
+    fan_only: bool,
 }
 impl Found {
     fn of(device: u64, stat: &FileStat, kind: u64) -> Self {
@@ -566,6 +569,7 @@ impl Found {
             links: stat.links,
             kind,
             regular: stat.mode & 0o170000 == 0o100000,
+            fan_only: false,
         }
     }
     fn object(self) -> crate::fanotify::Object {
@@ -707,22 +711,24 @@ impl Notifier {
         let parent = named
             .filter(|_| to_directory)
             .and_then(|named| named.parent.map(|p| (p, named)));
-        for instance in self.instances() {
-            if let Some(parent) = parent {
-                instance.report(parent.0, mask | file.isdir(), &parent.1.name, 0, unlinked);
+        if !file.fan_only {
+            for instance in self.instances() {
+                if let Some(parent) = parent {
+                    instance.report(parent.0, mask | file.isdir(), &parent.1.name, 0, unlinked);
+                }
+                instance.report(file.key, mask | file.isdir(), b"", 0, unlinked);
             }
-            instance.report(file.key, mask | file.isdir(), b"", 0, unlinked);
+            // dnotify's marks, as `fsnotify_handle_event` tells them: the
+            // directory's with the name, then the file's own.
+            if let Some((parent, _)) = parent {
+                self.dn.event(
+                    parent,
+                    mask | file.isdir() | crate::fanotify::EVENT_ON_CHILD,
+                    true,
+                );
+            }
+            self.dn.event(file.key, mask | file.isdir(), false);
         }
-        // dnotify's marks, as `fsnotify_handle_event` tells them: the
-        // directory's with the name, then the file's own.
-        if let Some((parent, _)) = parent {
-            self.dn.event(
-                parent,
-                mask | file.isdir() | crate::fanotify::EVENT_ON_CHILD,
-                true,
-            );
-        }
-        self.dn.event(file.key, mask | file.isdir(), false);
         if self.fan.active() {
             let data = match path {
                 Some((path, mount, opener)) => crate::fanotify::Data::Path {
@@ -789,6 +795,7 @@ impl Notifier {
             links: 0,
             kind: paludarium_vfs::TMPFS_MAGIC,
             regular: true,
+            fan_only: false,
         };
         if pending.insert(key, file).is_none() {
             self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -977,7 +984,7 @@ impl Notifier {
         stat: &FileStat,
         mask: u32,
     ) {
-        self.of_file(place, device, stat, mask, None);
+        self.of_file(place, device, stat, mask, None, false);
     }
     /// An event of an open file itself (`fsnotify_file`): opening,
     /// closing, reading or writing it. A watch with `IN_EXCL_UNLINK` does
@@ -994,7 +1001,20 @@ impl Notifier {
         held: Option<u64>,
         opener: &dyn Fn() -> crate::fanotify::Opener,
     ) {
-        self.of_file(place, device, stat, mask, Some((held, opener)));
+        self.of_file(place, device, stat, mask, Some((held, opener)), false);
+    }
+    /// [`Self::file_event`] for fanotify's groups alone.
+    pub(crate) fn fan_event(
+        &self,
+        place: (&dyn FileSystem, &[u8], bool),
+        device: u64,
+        stat: &FileStat,
+        mask: u32,
+        opener: &dyn Fn() -> crate::fanotify::Opener,
+    ) {
+        if self.fan.active() {
+            self.of_file(Some(place), device, stat, mask, Some((None, opener)), true);
+        }
     }
     fn of_file(
         &self,
@@ -1003,6 +1023,7 @@ impl Notifier {
         stat: &FileStat,
         mask: u32,
         opener: Option<(Option<u64>, &dyn Fn() -> crate::fanotify::Opener)>,
+        fan_only: bool,
     ) {
         if mask == 0 || !self.watching() {
             return;
@@ -1022,7 +1043,8 @@ impl Notifier {
         } else {
             0
         };
-        let file = Found::of(device, stat, kind);
+        let mut file = Found::of(device, stat, kind);
+        file.fan_only = fan_only;
         let special = !matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000);
         // An unlinked dentry keeps its name and directory, as it stays with
         // its parent; one whose path no longer names the file (a change the
@@ -1056,6 +1078,40 @@ impl Notifier {
             path,
             special && content,
         );
+    }
+    /// An event of an open file the kernel makes (`fsnotify_file`), or with
+    /// `opened` false a change of it (`fsnotify_change`), for its watches and
+    /// those of `directory`, by its name there. `unheard` keeps it from its
+    /// own, and `unlinked`, that its name is gone, an open file's from those
+    /// with `IN_EXCL_UNLINK`. fanotify's groups do not hear of it here.
+    pub(crate) fn made_event(
+        &self,
+        directory: Option<(Key, &[u8])>,
+        (device, stat): (u64, &FileStat),
+        unheard: bool,
+        mask: u32,
+        (opened, unlinked): (bool, bool),
+    ) {
+        let file = Found::of(device, stat, 0);
+        let special = !file.directory && !file.regular;
+        let mask = mask | file.isdir();
+        let unlinked = opened && unlinked;
+        let directory = directory.filter(|_| !(special && opened && mask & (ACCESS | MODIFY) != 0));
+        for instance in self.instances() {
+            if let Some((directory, name)) = directory {
+                instance.report(directory, mask, name, 0, unlinked);
+            }
+            if !unheard {
+                instance.report(file.key, mask, b"", 0, unlinked);
+            }
+        }
+        if let Some((directory, _)) = directory {
+            self.dn
+                .event(directory, mask | crate::fanotify::EVENT_ON_CHILD, true);
+        }
+        if !unheard {
+            self.dn.event(file.key, mask, false);
+        }
     }
     /// The mask `set_times` reports (`fsnotify_change`): both times is
     /// `IN_ATTRIB`, only the access time `IN_ACCESS`, only the modification
@@ -1328,7 +1384,7 @@ impl Instance {
         let mut gone: Vec<_> = queue
             .watches
             .iter()
-            .filter(|(_, watch)| watch.key.0 == device)
+            .filter(|(_, watch)| shown_device(watch.key) == device)
             .map(|(&wd, watch)| (connectors.connector_made(watch.key), wd, watch.directory))
             .collect();
         if gone.is_empty() {
@@ -1423,7 +1479,7 @@ impl Instance {
         watches.sort_by_key(|(_, watch)| std::cmp::Reverse(watch.made));
         let mut out = Vec::new();
         for (wd, watch) in watches {
-            let (device, inode) = watch.key;
+            let (device, inode) = (shown_device(watch.key), watch.key.1);
             // `new_encode_dev` undone, then `MKDEV`.
             let (major, minor) = paludarium_types::device_numbers(device);
             let (kind, handle) = crate::files::file_handle(watch.file_system, device, inode);
@@ -1538,6 +1594,12 @@ fn add_watch(c: &mut Context<'_>, fd: u64, path: u64, mask: u32) -> Result<u64, 
     instance
         .watch(key, file_system, directory, mask)
         .map(|wd| wd as u32 as u64)
+}
+
+/// The device of the file `key` is of, without the number that tells apart the
+/// inodes of one name ([`crate::made_events::Tell::watched_by_link`]).
+fn shown_device(key: Key) -> u64 {
+    key.0 & u64::from(u32::MAX)
 }
 
 fn rm_watch(c: &mut Context<'_>, fd: u64, wd: i32) -> Result<u64, Errno> {

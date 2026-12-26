@@ -101,6 +101,15 @@ pub(crate) fn of_task((pid, tid, path): (TaskRef, Option<TaskRef>, &[u8])) -> u6
         .filter(|name| !name.is_empty())
         .fold(task(pid, tid), child)
 }
+/// The directory that holds the file of a process that `dentry` names.
+pub(crate) fn above((pid, tid, path): &crate::proc::TaskDentry) -> u64 {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(at) => of_task((*pid, *tid, &path[..at])),
+        None if !path.is_empty() => task(*pid, *tid),
+        None if tid.is_some() => of_task((*pid, None, b"task")),
+        None => ROOT,
+    }
+}
 /// The inode a name [`of_task`] gives `number` has once it came back for the
 /// `times`th time while its old one was open.
 pub(crate) fn again(number: u64, times: u32) -> u64 {

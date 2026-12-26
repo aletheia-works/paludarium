@@ -1621,6 +1621,11 @@ impl Drop for Slave {
     }
 }
 impl Slave {
+    /// Whether its name in `/dev/pts` is gone, as its master's close takes
+    /// it (`devpts_pty_kill`); `/dev/tty`'s stays.
+    pub(crate) fn name_gone(&self) -> bool {
+        !self.alias && !self.terminal.lock().master
+    }
     fn hung_up(&self, state: &State) -> bool {
         self.generation < state.hangups
     }
@@ -2536,8 +2541,7 @@ fn terminal_ioctl(
                     let path = format!("/dev/pts/{}", terminal.index).into_bytes();
                     let shown = devpts
                         .map(|dir| [&dir[..], format!("/{}", terminal.index).as_bytes()].concat());
-                    c.files
-                        .fill_shown(fd, slave, (path, shown), flags & 0x80000 != 0);
+                    crate::files::fill_peer(c, fd, slave, (path, shown), flags);
                     Ok(u64::from(fd))
                 }
                 Err(e) => {

@@ -4014,10 +4014,13 @@ impl Kernel {
                 notify.dn.release_table(table, &directories, &notify.fan);
             }
         }
-        let closed: Vec<_> = descriptors.into_iter().map(|d| d.file).collect();
-        crate::mqueue::exited(&closed, self.process.pid);
-        closed.iter().for_each(crate::sockets::closing);
-        drop(closed);
+        crate::mqueue::exited(descriptors.iter().map(|d| &d.file), self.process.pid);
+        for d in &descriptors {
+            crate::sockets::closing(&d.file);
+        }
+        // Each whole, in turn: some files tell of their close by what the
+        // descriptor keeps beside them.
+        drop(descriptors);
         crate::aio::complete_ready(&self.processes.aio, &self.files.readiness);
         crate::io_uring::complete_ready(&self.processes.io_uring, &*self.host);
         // Then `exit_fs`: the last task sharing the working directory lets

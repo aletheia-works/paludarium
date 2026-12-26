@@ -1789,7 +1789,7 @@ pub(crate) fn closed(c: &Context<'_>, d: &crate::files::Descriptor) {
 /// After process `pid` ended, the last to hold `files`, drops its
 /// registrations on the queues among them, as each of their closes does on
 /// Linux.
-pub(crate) fn exited(files: &[Arc<dyn FileHandle>], pid: u32) {
+pub(crate) fn exited<'a>(files: impl Iterator<Item = &'a Arc<dyn FileHandle>>, pid: u32) {
     for file in files {
         if let Some(open) = file
             .as_any()

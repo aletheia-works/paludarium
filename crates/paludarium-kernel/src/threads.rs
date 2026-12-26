@@ -3640,8 +3640,8 @@ impl ThreadGroup {
             .pending
             .iter()
             .any(fatal)
-            || inbox.queued_any(&fatal)
-            || self.inbox_of_process().queued_any(&fatal)
+            || inbox.queued_any(fatal)
+            || self.inbox_of_process().queued_any(fatal)
     }
     /// Takes in the process's signals, if this thread is to look at them
     /// ([`crate::targets`]); whether a signal has been sent to the process

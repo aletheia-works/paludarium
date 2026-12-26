@@ -387,8 +387,10 @@ impl SignalInbox {
             s.number == signal.number && s.target == signals::PendingTarget::Thread
         };
         if !queue.iter().any(same) {
+            let number = signal.number;
             signals::queue(process, signal);
             signals::refresh_own(process);
+            self.tif.complete(number);
         }
     }
     pub(crate) fn subscribe(&self, wake: &Arc<AtomicBool>) {
@@ -647,10 +649,8 @@ impl SignalInbox {
         self.left.store(true, Ordering::Relaxed);
         queue.retain(|signal| signal.target != signals::PendingTarget::Thread);
     }
-    /// It is a new thread's, though one that ended may have had it: a
-    /// runtime's next program runs with the same.
+    /// It is a new thread's, though one that ended may have had it.
     pub(crate) fn enter(&self) {
-        self.exits.store(false, Ordering::SeqCst);
         self.left.store(false, Ordering::Relaxed);
     }
     /// Whether [`Self::leave`] ran.

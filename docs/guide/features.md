@@ -1776,7 +1776,8 @@ kernel.
   as Linux's `wants_signal` asks (the thread it is sent to, or another of
   the process's: one that does not block it, does not exit, is in no group
   or ptrace stop and does not sleep with another signal pending), and the
-  process is neither stopped nor, but for SIGKILL, traced. The memory goes as the process's last thread ends, so there is
+  process is not stopped, nor the thread it is sent to, but for SIGKILL,
+  traced. The memory goes as the process's last thread ends, so there is
   nothing more to release early.
 
 - `mremap` grows a mapping in place when the pages after it are free, and
@@ -10961,8 +10962,9 @@ one only with an `--allow-net`.
   stays stopped. `PTRACE_DETACH` lets it go with a signal, and `PTRACE_KILL`
   sends its process `SIGKILL`. A signal given in place of the one it stopped
   for is from the tracer (`si_pid`, `si_uid`), and with `PTRACE_DETACH` from
-  the parent's thread that made the process. While traced, a process takes
-  no fatal signal but `SIGKILL` as it is sent: its tracer sees each first.
+  the parent's thread that made the process. A traced thread
+  takes no fatal signal but `SIGKILL` as it is sent to it, or to its process
+  through it: its tracer sees each first.
 - `SIGKILL` ends a traced process whatever stop its threads are in, and none
   stops again, not even for a signal of its own that waits; a wait reports
   no stop it had not reported by then. It ends the process also when it is
@@ -11166,9 +11168,10 @@ one only with an `--allow-net`.
   and `waitid` report it.
   A `SIGCONT` that comes as a thread has taken a `SIGSTOP` but before it
   stops takes it away too, and the process does not stop, as Linux takes
-  `SIGSTOP` and starts the stop under one hold of the process's lock. A
-  `SIGTSTP`, `SIGTTIN` or `SIGTTOU` taken then still stops it, as Linux lets
-  go of that lock between taking them and stopping. A `SIGSTOP` a tracer
+  `SIGSTOP` and starts the stop under one hold of the process's lock. So
+  does a `SIGTSTP`, `SIGTTIN` or `SIGTTOU` taken then: Linux lets go of that
+  lock between taking them and stopping, but a `SIGCONT` in between takes the
+  stop away. A `SIGSTOP` a tracer
   gives back is taken as the tracee resumes, so a `SIGCONT` sent while it
   was stopped for the tracer does not keep it from stopping.
 - A signal sent to a process goes to the thread Linux's `complete_signal`

@@ -2223,7 +2223,7 @@ fn send_signal(c: &mut Context<'_>, target: u64, signal: signals::PendingSignal)
     // The init of a nested PID namespace drops what it has no handler for.
     if number == 0
         || c.group
-            .drops_as_init(number, false, c.tid, c.process.signal_mask)
+            .drops_as_init(number, false, crate::targets::Sent::Thread(c.tid))
     {
         return ok(0);
     }

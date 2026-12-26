@@ -305,6 +305,9 @@ pub(crate) enum Sent {
     Leader,
     /// This thread.
     Thread(u32),
+    /// This thread, by itself in its call (`current`): it runs, though its
+    /// process may be stopping.
+    Itself(u32),
     /// This thread, or if it has gone, the first that has not
     /// (`find_alive_thread`).
     Alive(u32),
@@ -319,9 +322,10 @@ struct List {
     /// `curr_target`.
     current: u32,
     threads: Vec<(u32, Arc<Tif>)>,
-    /// The leader's, once it exits: it stays the task that a signal for the
-    /// process is sent to, with the mask it had last.
-    exited: Option<Arc<Tif>>,
+    /// Those of its threads that exit and can still be sent a signal by
+    /// their ID, until [`Targets::reaped`]: such a one takes none, but its
+    /// mask and its tracer decide. The leader stays to the end.
+    exited: Vec<(u32, Arc<Tif>)>,
     /// The process is the init of a nested PID namespace (Linux's
     /// SIGNAL_UNKILLABLE).
     unkillable: bool,
@@ -337,24 +341,28 @@ impl List {
     fn sent(&self, sent: Sent) -> Option<usize> {
         match sent {
             Sent::Leader => self.position(self.leader),
-            Sent::Thread(tid) => self.position(tid),
+            Sent::Thread(tid) | Sent::Itself(tid) => self.position(tid),
             Sent::Alive(tid) => self
                 .position(tid)
                 .or_else(|| (!self.threads.is_empty()).then_some(0)),
         }
     }
     /// The task `sent` is, which decides whether the signal is ignored
-    /// (`sig_ignored`) and whether a tracer has its word first: also a leader
-    /// that exits, though none is chosen then to take the signal.
+    /// (`sig_ignored`) and whether a tracer has its word first: also one that
+    /// exits, though it is not chosen then to take the signal.
     fn receiver(&self, sent: Sent) -> Option<&Arc<Tif>> {
-        let leader = || match sent {
-            Sent::Leader => self.exited.as_ref(),
-            Sent::Thread(tid) if tid == self.leader => self.exited.as_ref(),
-            Sent::Thread(_) | Sent::Alive(_) => None,
+        let exited = || {
+            let tid = match sent {
+                Sent::Leader => self.leader,
+                Sent::Thread(tid) | Sent::Itself(tid) => tid,
+                Sent::Alive(_) => return None,
+            };
+            let mut exited = self.exited.iter();
+            exited.find(|&&(id, _)| id == tid).map(|(_, tif)| tif)
         };
         self.sent(sent)
             .map(|at| &self.threads[at].1)
-            .or_else(leader)
+            .or_else(exited)
     }
     /// The thread `complete_signal` chooses for a signal of the process's, by
     /// its bit, sent through the one at `sent`: that one if it wants it, or
@@ -416,13 +424,19 @@ impl Targets {
         let Some(at) = list.position(tid) else {
             return;
         };
-        let (_, tif) = list.threads.remove(at);
-        if tid == list.leader {
-            list.exited = Some(tif);
-        }
+        let exited = list.threads.remove(at);
+        list.exited.push(exited);
         if list.current == tid {
             let next = list.threads.get(at).or_else(|| list.threads.first());
             list.current = next.map_or(list.leader, |&(id, _)| id);
+        }
+    }
+    /// No thread `tid` is there to send a signal to any more, unless it is
+    /// the leader, which its parent waits for.
+    pub(crate) fn reaped(&self, tid: u32) {
+        let mut list = self.list();
+        if tid != list.leader {
+            list.exited.retain(|&(id, _)| id != tid);
         }
     }
     /// The group is one thread, the leader `tid`, from now (`de_thread`).
@@ -430,7 +444,7 @@ impl Targets {
         let mut list = self.list();
         (list.leader, list.current) = (tid, tid);
         list.threads = vec![(tid, Arc::clone(tif))];
-        list.exited = None;
+        list.exited.clear();
     }
     /// No thread is in a group stop any more: SIGCONT came.
     pub(crate) fn resume(&self) {
@@ -462,13 +476,9 @@ impl Targets {
             .find(|(_, other)| Arc::ptr_eq(other, tif))
             .map(|&(tid, _)| tid)
     }
-    pub(crate) fn find(&self, tid: u32) -> Option<Arc<Tif>> {
-        let list = self.list();
-        list.position(tid).map(|at| Arc::clone(&list.threads[at].1))
-    }
-    /// Whether `sent` is traced, a leader that exits as well.
-    pub(crate) fn traced(&self, sent: Sent) -> bool {
-        self.list().receiver(sent).is_some_and(|tif| tif.traced())
+    /// The flags of the task `sent` is, one that exits as well.
+    pub(crate) fn receiver(&self, sent: Sent) -> Option<Arc<Tif>> {
+        self.list().receiver(sent).cloned()
     }
     /// Whether `sent` blocks signal `number`, waited for or not, and whether
     /// it is traced, as `sig_ignored` asks.
@@ -505,7 +515,8 @@ impl Targets {
     }
     /// The thread of `tif` sleeps until only a fatal signal ends its wait
     /// (`TASK_KILLABLE`), or what it waits for, until what is returned goes.
-    /// Every such wait begins here. As a sleeping thread that is to look is
+    /// Every such wait begins here, but `PTRACE_ATTACH`'s for a tracee that
+    /// is stopping, which looks at the signals themselves. As a sleeping thread that is to look is
     /// chosen for no signal, it settles that first, as Linux's
     /// `recalc_sigpending` has it settled as the call began: until it sleeps
     /// it is chosen whether it is to look or not.

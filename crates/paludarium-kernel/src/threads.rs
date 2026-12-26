@@ -250,7 +250,7 @@ pub struct ThreadGroup {
     process_inbox: Mutex<Arc<SignalInbox>>,
     process_pending: Mutex<ThreadState>,
     /// The threads one of which a signal for the process wakes.
-    targets: Arc<Targets>,
+    pub(crate) targets: Arc<Targets>,
     discards: Arc<signals::Discards>,
     /// The signals the threads' drains made pending, for the signal files
     /// of the other threads ([`SignalInbox::others_arrivals`]). A process
@@ -367,6 +367,8 @@ pub struct ThreadGroup {
     killed: std::sync::atomic::AtomicBool,
     /// How many of its threads are traced ([`crate::ptrace`]).
     traced: AtomicU32,
+    /// Held as a signal is sent ([`Self::sending`]).
+    sending: Mutex<()>,
     /// The signal of its last group stop (Linux's `group_exit_code` while
     /// stopped).
     stop_signal: std::sync::atomic::AtomicI32,
@@ -501,6 +503,7 @@ impl Default for ThreadGroup {
             children_system: AtomicU64::new(0),
             killed: std::sync::atomic::AtomicBool::new(false),
             traced: AtomicU32::new(0),
+            sending: Mutex::default(),
             stop_signal: std::sync::atomic::AtomicI32::new(0),
             deadlines: std::sync::OnceLock::new(),
             processes: std::sync::OnceLock::new(),
@@ -522,29 +525,22 @@ impl ThreadGroup {
         self.targets.unkillable()
     }
     /// Whether the init of a nested PID namespace drops signal `number`
-    /// (1 to 64) as it is sent to thread `tid`, as Linux's `sig_ignored`
-    /// with SIGNAL_UNKILLABLE: it has no handler for it, the receiving
-    /// thread does not block it (`blocked`) and is not traced but for
-    /// SIGKILL (a tracer sees the others first, and the signal goes only as
-    /// the thread takes it), and it is not SIGKILL or SIGSTOP `forced`,
-    /// from outside the namespace or by the kernel.
-    pub(crate) fn drops_as_init(&self, number: i32, forced: bool, tid: u32, blocked: u64) -> bool {
+    /// (1 to 64) as it is sent to `sent`, as Linux's `sig_ignored` with
+    /// SIGNAL_UNKILLABLE: it has no handler for it, the receiving thread
+    /// does not keep it ([`crate::targets::Targets::keeps`]), and it is not
+    /// SIGKILL or SIGSTOP `forced`, from outside the namespace or by the
+    /// kernel.
+    pub(crate) fn drops_as_init(&self, number: i32, forced: bool, sent: Sent) -> bool {
         let handled = self
             .shared_actions()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&number)
             .is_some_and(|action| action.handler != 0);
-        let traced = number != 9 && self.targets.traced(Sent::Thread(tid));
         self.unkillable()
             && !handled
-            && !traced
-            && blocked & (1u64 << (number - 1)) == 0
+            && !self.targets.keeps(sent, number)
             && !(forced && matches!(number, 9 | 19))
-    }
-    /// The signals thread `tid` last published as blocked.
-    pub(crate) fn blocked(&self, tid: u32) -> u64 {
-        self.public(tid).map_or(0, |thread| thread.blocked)
     }
     /// Whether signal `number`, sent now to `sent` for the process, or for
     /// that thread `alone`, ends the whole process at once, as Linux's
@@ -552,7 +548,8 @@ impl ThreadGroup {
     /// the default (`sig_fatal`: neither ignored nor stopping), which
     /// writes no core (`sig_kernel_coredump`), and the thread chosen for it
     /// leaves it open ([`crate::targets::Targets::open`]); a stopped process,
-    /// or a traced task it is sent to, takes none but SIGKILL then.
+    /// but for a thread's own signal, or a traced task it is sent to, takes
+    /// none but SIGKILL then.
     ///
     /// No action and no mask changes while it looks, so that they were all
     /// as it says at one moment, which is when the signal counts as sent: a
@@ -576,7 +573,7 @@ impl ThreadGroup {
             .get(&number)
             .is_none_or(|action| action.handler == 0)
             && self.targets.open(number, sent, alone)
-            && !self.is_stopped()
+            && (matches!(sent, Sent::Itself(_)) || !self.is_stopped())
     }
     /// Ends the process at once if `signal`, sent as [`Self::fatal_at_send`]
     /// has it, is fatal then, and says what becomes of the signal.
@@ -594,6 +591,9 @@ impl ThreadGroup {
     ///    so has it.
     /// 5. It is queued, which can fail or drop it and matters no more. Queued
     ///    first, a thread could take it and go on, and be ended all the same.
+    ///    SIGKILL, and one from outside the emulator, is not queued.
+    ///
+    /// The sender holds [`Self::sending`] from the first step to the last.
     ///
     /// One that dumps core is decided as a thread takes it, not here:
     /// [`Self::begin_core`] fixes the end with it as step 4 does, and only
@@ -610,7 +610,7 @@ impl ThreadGroup {
         // Not SIGKILL: the first has ended the process.
         if signal.number < 32 && signal.number != 9 {
             let waits = match sent {
-                Sent::Thread(tid) if alone => self.own_pending(tid),
+                Sent::Thread(tid) | Sent::Itself(tid) if alone => self.own_pending(tid),
                 _ => self.shared_pending(),
             };
             if waits & signals::bit(signal.number) != 0 {
@@ -626,7 +626,7 @@ impl ThreadGroup {
     fn counts_for(&self, sent: Sent) -> Arc<SignalInbox> {
         let named = match sent {
             Sent::Leader => None,
-            Sent::Thread(tid) => self.member(tid),
+            Sent::Thread(tid) | Sent::Itself(tid) => self.member(tid),
             Sent::Alive(_) => self.targets.named(sent).and_then(|tid| self.member(tid)),
         };
         named.unwrap_or_else(|| self.inbox_of_process())
@@ -639,7 +639,7 @@ impl ThreadGroup {
         self.stop(ExitStatus::Signaled(number));
     }
     /// Whether a fatal signal was sent to the process ([`Self::set_killed`]):
-    /// for a traced process, only SIGKILL.
+    /// for a traced thread it is sent to, only SIGKILL.
     pub(crate) fn killed(&self) -> bool {
         self.killed.load(Ordering::SeqCst)
     }
@@ -1514,7 +1514,11 @@ impl ThreadGroup {
             }
         }
         match last {
-            Some(18) => (19..=22).for_each(|stop| self.flush(stop)),
+            Some(18) => {
+                (19..=22).for_each(|stop| self.flush(stop));
+                // One a thread had taken before may have begun a stop since.
+                self.continue_stopped();
+            }
             Some(_) => self.flush(18),
             None => {}
         }
@@ -1723,8 +1727,8 @@ impl ThreadGroup {
         child: signals::ChildSignal,
         maker: u32,
     ) {
-        let dropped = matches!(number, 9 | 19)
-            && self.drops_as_init(number, false, maker, self.blocked(maker));
+        let dropped =
+            matches!(number, 9 | 19) && self.drops_as_init(number, false, Sent::Alive(maker));
         if number == 0 || dropped {
             return;
         }
@@ -1736,7 +1740,7 @@ impl ThreadGroup {
     }
     /// Thread `tid` is traced from now.
     pub(crate) fn trace_thread(&self, tid: u32) -> Option<Arc<Tif>> {
-        let tif = self.targets.find(tid)?;
+        let tif = self.targets.receiver(Sent::Thread(tid))?;
         tif.set_traced(true);
         Some(tif)
     }
@@ -1825,6 +1829,7 @@ impl ThreadGroup {
         }
         let tif = Arc::clone(tif);
         self.targets.block(&tif, mask);
+        self.sent_before();
         let looked = tif.looks();
         if old & !mask != 0 {
             tif.set_look();
@@ -1870,11 +1875,26 @@ impl ThreadGroup {
         sent: Sent,
     ) -> Result<(), Errno> {
         let number = signal.number;
+        let _sending = self.sending();
         if !self.prepare(number, sent) {
             return Ok(());
         }
         let fate = self.end_at_send(&mut signal, sent, false)?;
         self.queue_sent(number, fate, || self.queue_process_signal(signal, sent))
+    }
+    /// The process is sent a signal while this is held: what becomes of it is
+    /// decided and it is queued in one step, as under Linux's siglock. Of the
+    /// group's locks a sender may hold the CPU timers' before it, and takes
+    /// every other after it. A timer's signal is not sent so: it is decided
+    /// as it is looked at ([`Self::timer_ends`]).
+    pub(crate) fn sending(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.sending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Every signal decided by a mask or an action before it was changed is
+    /// queued once this returns, so that the thread that changed it finds the
+    /// signal there: it was not decided to end a wait that begins later.
+    fn sent_before(&self) {
+        drop(self.sending());
     }
     /// Has `queue` queue signal `number`, which had `fate` as it was sent:
     /// not a dropped one, nor the SIGKILL that ended the process, which is
@@ -1904,7 +1924,7 @@ impl ThreadGroup {
     /// signals stay locked from that look until it is queued, so that no
     /// drain moves one there in between. Every sender takes these locks in
     /// one order: the CPU timers', the pending signals', the inbox's.
-    fn queue_process_signal(
+    pub(crate) fn queue_process_signal(
         &self,
         signal: signals::PendingSignal,
         sent: Sent,
@@ -1957,6 +1977,7 @@ impl ThreadGroup {
             .get(&tid)
             .cloned()
             .ok_or(Errno(3))?;
+        let _sending = self.sending();
         // One past its last signal is sent none (`task_can_queue_signal`).
         if inbox.left() || !self.prepare(number, Sent::Thread(tid)) {
             return Ok(());
@@ -1977,6 +1998,7 @@ impl ThreadGroup {
             sender_uid: Some(0),
             ..signals::PendingSignal::user(number, 0)
         };
+        let _sending = self.sending();
         if !self.prepare(number, Sent::Leader) {
             return Ok(());
         }
@@ -1994,7 +2016,8 @@ impl ThreadGroup {
         process: &mut ThreadState,
         number: i32,
     ) {
-        let sent = Sent::Thread(tid);
+        let sent = Sent::Itself(tid);
+        let _sending = self.sending();
         if !self.prepare(number, sent) {
             return;
         }
@@ -2011,6 +2034,7 @@ impl ThreadGroup {
         let kept = signals::flushed(&slot.lock().unwrap_or_else(PoisonError::into_inner));
         *slot = Arc::new(Mutex::new(kept));
         drop(slot);
+        self.sent_before();
         // Its own count goes on from the shared one's, so a signal file
         // the process kept sees no arrival in the change.
         let own = Arc::new(self.signal_arrivals().continued());
@@ -3490,9 +3514,10 @@ impl ThreadGroup {
             .get(&tid)
             .cloned()
             .ok_or(Errno(3))?;
+        let _sending = self.sending();
         if number == 0
             || inbox.left()
-            || self.drops_as_init(number, false, tid, self.blocked(tid))
+            || self.drops_as_init(number, false, Sent::Thread(tid))
             || !self.prepare(number, Sent::Thread(tid))
         {
             return Ok(());
@@ -3924,6 +3949,8 @@ impl ThreadGroup {
             a
         };
         actions.insert(n, a);
+        drop(actions);
+        self.sent_before();
     }
     /// Leaves signal `n`'s action at its default and `SA_IMMUTABLE`, as
     /// Linux's `force_sig_info_to_task` does for `HANDLER_EXIT`: the other
@@ -3967,6 +3994,7 @@ impl Kernel {
                 .unwrap_or_else(PoisonError::into_inner);
             members.remove(&tid);
             self.group.targets.remove(tid);
+            self.group.targets.reaped(tid);
             members.is_empty()
         };
         self.leave_ipc(tid);
@@ -4173,6 +4201,7 @@ impl Kernel {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             members.remove(&thread.tid);
+            self.group.targets.reaped(thread.tid);
             if members.is_empty() {
                 self.group.keep_peak(peak);
             }

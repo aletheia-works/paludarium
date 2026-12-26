@@ -1876,8 +1876,6 @@ impl Kernel {
     /// ignored as an `execve` keeps them (`flush_signal_handlers`).
     #[must_use]
     pub fn spawn_initial(&self, image: &LoadedImage) -> Thread {
-        self.group
-            .register(self.process.pid, Arc::clone(&self.inbox));
         self.group.set_program(image);
         let task = self.processes.first_task();
         self.group.count_leader(task.clone());
@@ -1893,6 +1891,9 @@ impl Kernel {
                 (n, action)
             })
             .collect();
+        // From here a signal from outside is decided, by those actions.
+        self.group
+            .register(self.process.pid, Arc::clone(&self.inbox));
         Thread {
             tid: self.process.pid,
             cpu: CpuState::new(image.entry_point, image.initial_stack_pointer),
@@ -2701,8 +2702,8 @@ impl Kernel {
             }
             if signal.number == 19 || action.handler == 0 && matches!(signal.number, 20..=22) {
                 // A group stop is reported once, by the thread that starts
-                // it. A SIGSTOP that a SIGCONT took away as it was taken here
-                // is dropped.
+                // it. A stop signal that a SIGCONT took away as it was
+                // taken here is dropped.
                 if !self.processes.job_stop(
                     self.process.pid,
                     &self.group,

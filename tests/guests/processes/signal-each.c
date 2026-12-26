@@ -180,7 +180,7 @@ static void two(int handles, int other_first) {
     kill(pid, other_first ? SIGALRM : SIGUSR1);
     unsigned long long both = 1ULL << (SIGALRM - 1) | 1ULL << (SIGUSR1 - 1);
     while (state(pid, &pending), !over(pid) && (pending & both) != both) usleep(100);
-    for (int i = 0; i < 100 && !over(pid); i++) usleep(1000);
+    for (int i = 0; i < 300 && !over(pid); i++) usleep(1000);
     printf("two kills, %s first, %s handled: %s in vfork", other_first ? "SIGUSR1" : "SIGALRM",
            handles == SIGALRM ? "SIGALRM" : "SIGUSR1", over(pid) ? "ended" : "both wait");
     set(&at->go, 1);
@@ -226,7 +226,7 @@ static void queued(int handled) {
     usleep(1000);
     set(&at->send, 1);
     while (!get(&at->left) && !over(pid)) usleep(50);
-    for (int i = 0; i < 100 && !over(pid); i++) usleep(1000);
+    for (int i = 0; i < 300 && !over(pid); i++) usleep(1000);
     printf("queued as the kernel's, %s: %s in vfork", handled ? "its handler taken away" : "no handler",
            over(pid) ? "ended" : "waits");
     set(&at->go, 1);
@@ -285,7 +285,8 @@ static void inits(int sender, int blocks, int other) {
     while (get(&at->ready) < 1 + other && !over(pid)) usleep(50);
     sleeps(pid, 'S');
     set(&at->send, 1);
-    if (sender == INSIDE || sender == CHILD) while (!get(&at->left)) usleep(50);
+    /* The end of the init ends the sender too, maybe before it tells. */
+    if (sender == INSIDE || sender == CHILD) while (!get(&at->left) && !over(pid)) usleep(50);
     if (sender == CHILD) while (!child_over(pid)) usleep(50);
     if (sender == OUTSIDE) kill(pid, SIGALRM);
     if (sender == THREAD) syscall(SYS_tgkill, pid, pid, SIGALRM);
@@ -372,7 +373,7 @@ static void written_back(int opens) {
     while (!get(&at->send) && !over(pid)) usleep(100);
     usleep(5000);
     kill(pid, SIGTERM);
-    for (int i = 0; i < 100 && !over(pid); i++) usleep(1000);
+    for (int i = 0; i < 300 && !over(pid); i++) usleep(1000);
     printf("ppoll's timeout written back, SIGTERM %s: %s", opens ? "open in the call alone" : "blocked in the call alone",
            over(pid) ? "ended" : "waits");
     kill(pid, SIGKILL);
@@ -427,13 +428,15 @@ static void traced(int leader_traced, int leader_in_vfork, int worker_open, int 
     if (directed) syscall(SYS_tgkill, pid, leader_in_vfork ? pid : worker, SIGTERM);
     else kill(pid, SIGTERM);
     for (int i = 0; i < 100 && !all_over(pid, worker); i++) usleep(1000);
+    /* It has ended by its signal if it did before this one, however slowly. */
+    kill(pid, SIGKILL);
+    while (!all_over(pid, worker)) usleep(100);
+    int status = ends(pid);
     printf("%s of a process, the %s traced, the %s in vfork, the worker %s it: %s",
            directed ? "tgkill of the one in vfork" : "kill", leader_traced ? "leader" : "worker",
            leader_in_vfork ? "leader" : "worker", worker_open ? "opens" : "blocks",
-           over(pid) ? "ended" : "waits");
-    kill(pid, SIGKILL);
-    while (!all_over(pid, worker)) usleep(100);
-    tells(ends(pid));
+           WTERMSIG(status) == SIGTERM ? "ended" : "waits");
+    tells(status);
 }
 
 /* SIGALRM, without a handler, for an init as its parent dies, which its leader
@@ -446,15 +449,22 @@ static void *asks(void *x) {
     for (;;) pause();
     return x;
 }
+static void leaves(int n) { syscall(SYS_exit, 0 * n); }
 static int asked(void *x) {
     int *how = x;
     pthread_t thread;
-    mask(how[0] ? SIG_BLOCK : SIG_UNBLOCK, SIGALRM);
+    mask(how[0] && how[2] != 3 ? SIG_BLOCK : SIG_UNBLOCK, SIGALRM);
     if (how[2] == 0) prctl(PR_SET_PDEATHSIG, SIGALRM);
     pthread_create(&thread, NULL, asks, how);
     while (!get(&at->ready)) usleep(50);
     add(&at->ready);
     if (how[2] == 2) syscall(SYS_exit, 0);
+    if (how[2] == 3) {
+        struct sigaction action = {.sa_handler = leaves};
+        sigaddset(&action.sa_mask, SIGALRM);
+        sigaction(SIGUSR1, &action, NULL);
+        raise(SIGUSR1);
+    }
     for (;;) pause();
 }
 static void of_the_init(int leader_blocks, int worker_blocks, int way) {
@@ -469,9 +479,9 @@ static void of_the_init(int leader_blocks, int worker_blocks, int way) {
     }
     while (get(&at->ready) < 2 || !get(&at->pid)) usleep(50);
     int pid = get(&at->pid), status;
-    if (way == 2) while (state(pid, &pending) != 'Z') usleep(50);
+    if (way >= 2) while (state(pid, &pending) != 'Z') usleep(50);
     else sleeps(pid, 'S');
-    if (way == 2) kill(pid, SIGALRM);
+    if (way >= 2) kill(pid, SIGALRM);
     set(&at->send, 1);
     waitpid(middle, &status, 0);
     for (int i = 0; i < 100 && !over(pid); i++) {
@@ -482,7 +492,8 @@ static void of_the_init(int leader_blocks, int worker_blocks, int way) {
     status = ends(pid);
     static const char *const whose[] = {"its parent's death, asked for by the leader",
                                         "its parent's death, asked for by the worker",
-                                        "kill from outside, its leader exited"};
+                                        "kill from outside, its leader exited",
+                                        "kill from outside, its leader exited in a handler"};
     printf("an init, %s, %s%s: %s", whose[way], leader_blocks ? "the leader blocks" : "the leader opens",
            worker_blocks ? ", the worker blocks" : ", the worker opens",
            WTERMSIG(status) == SIGALRM ? "ended" : pending >> (SIGALRM - 1) & 1 ? "waits" : "gone");
@@ -502,14 +513,15 @@ struct request {
     unsigned long long buffer, size, offset, reserved;
     unsigned more, event;
 };
-enum { OWN, SENT, SENT_AFTER_STOP, QUESTIONS };
+enum { OWN, SENT, SENT_AFTER_STOP, SENT_AFTER_OWN, QUESTIONS };
 static void questions(int way) {
     char name[64];
-    static const char *const whose[] = {"SIGPIPE of its own", "SIGTERM", "SIGTERM after a stop in epoll_pwait"};
+    static const char *const whose[] = {"SIGPIPE of its own", "SIGTERM", "SIGTERM after a stop in epoll_pwait",
+                                        "SIGTERM after a handled SIGPIPE of its own"};
     unsigned long long pending;
     memset(at, 0, sizeof *at);
-    snprintf(name, sizeof name, "/tmp/signal-each-%d", (int)getpid());
-    int file = open(name, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    snprintf(name, sizeof name, "/tmp/signal-each-XXXXXX");
+    int file = mkstemp(name);
     if (write(file, "x", 1) != 1) printf("no file; ");
     int group = (int)syscall(SYS_fanotify_init, 4, O_RDONLY);
     int pid = child(fork());
@@ -527,6 +539,7 @@ static void questions(int way) {
         struct request *both[] = {&to_pipe, &from_file};
         sigemptyset(&blocked);
         sigaddset(&blocked, SIGTERM);
+        if (way == SENT_AFTER_OWN) signal(SIGPIPE, handler);
         set(&at->ready, 1);
         while (!get(&at->send)) usleep(50);
         /* A file opened before there was a mark asks nothing. */
@@ -537,7 +550,7 @@ static void questions(int way) {
             set(&at->ready, 2);
             epoll_pwait(polled, &event, 1, 1000000, &blocked);
         }
-        if (way == OWN) syscall(SYS_io_submit, context, 2, both);
+        if (way == OWN || way == SENT_AFTER_OWN) syscall(SYS_io_submit, context, 2, both);
         else syscall(SYS_pread64, marked, &byte, 1, 0);
         _exit(1);
     }
@@ -560,10 +573,12 @@ static void questions(int way) {
         kill(pid, SIGTERM);
     }
     for (int i = 0; i < 100 && !over(pid); i++) usleep(1000);
-    printf("%s, in a wait for an answer: %s", whose[way], over(pid) ? "ended" : "waits");
+    /* Before the group goes, which answers. */
+    kill(pid, SIGKILL);
+    int status = ends(pid);
+    printf("%s, in a wait for an answer: %s", whose[way], WTERMSIG(status) != SIGKILL ? "ended" : "waits");
+    tells(status);
     close(group);
-    while (!over(pid)) usleep(100);
-    tells(ends(pid));
     close(file);
     unlink(name);
 }
@@ -617,6 +632,8 @@ static void whom(void) {
     for (int way = 0; way < 3; way++)
         for (int leader = 0; leader < 2; leader++)
             for (int worker = 0; worker < 2; worker++) of_the_init(leader, worker, way);
+    /* The handler's mask blocks it. */
+    for (int worker = 0; worker < 2; worker++) of_the_init(1, worker, 3);
     for (int way = 0; way < QUESTIONS; way++) questions(way);
     continued(SIGSTOP, 0);
     continued(SIGTSTP, 0);

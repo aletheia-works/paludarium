@@ -215,7 +215,9 @@ pub struct Session {
     compiler: Option<Arc<dyn paludarium_cpu::compile::Compiler>>,
     budget: u64,
     kill_requested: Arc<AtomicBool>,
-    signal_inbox: Arc<SignalInbox>,
+    /// Where signals for the program that runs come, or for the next one
+    /// ([`Self::inbox`]).
+    signal_inbox: Mutex<Arc<SignalInbox>>,
     stopped: Arc<AtomicBool>,
     last_stop: Arc<Mutex<Option<ExitReason>>>,
     unimplemented: Arc<Mutex<BTreeSet<u64>>>,
@@ -305,7 +307,7 @@ impl Session {
             compiler: None,
             budget: DEFAULT_BUDGET,
             kill_requested: Arc::new(AtomicBool::new(false)),
-            signal_inbox: Arc::new(SignalInbox::default()),
+            signal_inbox: Mutex::default(),
             stopped: Arc::new(AtomicBool::new(false)),
             last_stop: Arc::new(Mutex::new(None)),
             unimplemented: Arc::default(),
@@ -326,12 +328,20 @@ impl Session {
     /// breakpoints) stops after that instruction.
     pub fn kill(&self) {
         self.kill_requested.store(true, Ordering::SeqCst);
-        self.signal_inbox.interrupt();
+        self.inbox().interrupt();
     }
 
-    /// Sends a Linux signal to the single guest process.
+    /// Sends a Linux signal to the single guest process. One sent before the
+    /// program runs waits for it; one the program leaves pending as it ends
+    /// goes with it.
     pub fn signal(&self, number: i32) -> Result<(), paludarium_types::Errno> {
-        self.signal_inbox.send(number)
+        self.inbox().send(number)
+    }
+
+    /// The inbox of the program that runs, or of the next one to.
+    fn inbox(&self) -> Arc<SignalInbox> {
+        let inbox = self.signal_inbox.lock();
+        Arc::clone(&inbox.unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Whether the execution loop has observed a job-control stop.
@@ -410,6 +420,23 @@ impl Session {
         &self,
         fs: Arc<dyn paludarium_vfs::FileSystem>,
     ) -> Result<ExitStatus, Error> {
+        let inbox = self.inbox();
+        let result = self.run_with_inbox(fs, &inbox);
+        // The next program has an inbox of its own: nothing of this one's
+        // signals, masks or end is left for it.
+        let next = self.signal_inbox.lock();
+        let mut next = next.unwrap_or_else(PoisonError::into_inner);
+        if Arc::ptr_eq(&next, &inbox) {
+            *next = Arc::default();
+        }
+        result
+    }
+
+    fn run_with_inbox(
+        &self,
+        fs: Arc<dyn paludarium_vfs::FileSystem>,
+        inbox: &Arc<SignalInbox>,
+    ) -> Result<ExitStatus, Error> {
         let mut random = [0u8; 16];
         self.host.random_bytes(&mut random)?;
         let envp: Vec<Vec<u8>> = self
@@ -425,7 +452,7 @@ impl Session {
             .collect();
         let mut kernel = Kernel::new(Arc::clone(&self.host))
             .with_file_system(Arc::clone(&fs))
-            .with_signal_inbox(Arc::clone(&self.signal_inbox))
+            .with_signal_inbox(Arc::clone(inbox))
             .with_unimplemented_log(Arc::clone(&self.unimplemented));
         if let Some(tty) = self.config.tty {
             kernel = kernel.with_terminal_size(tty.columns, tty.rows);
@@ -501,7 +528,7 @@ impl Session {
             kernel.thread_group(),
             kernel.processes(),
             Arc::clone(&self.kill_requested),
-            Arc::clone(&self.signal_inbox),
+            Arc::clone(inbox),
             Arc::clone(&self.stopped),
             Arc::clone(&self.last_stop),
             Arc::clone(&self.code_cache),

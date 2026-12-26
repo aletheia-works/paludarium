@@ -1610,15 +1610,24 @@ impl Processes {
             }
         }
     }
-    /// As thread `tid` runs a new program as process `pid`'s leader, it
-    /// keeps its own parent-death signal and the children it made, as the
-    /// task does in Linux, under its new number. The process's exit sends
-    /// SIGCHLD from now on, whatever clone asked for.
-    pub(crate) fn exec_renumber(&self, pid: u32, tid: u32) {
+    /// Thread `tid`, which runs a new program, becomes process `pid`'s leader
+    /// as `takes` gives it that number, and keeps its own parent-death signal
+    /// under it, as the task does in Linux. It is one step for a parent that
+    /// ends meanwhile.
+    pub(crate) fn exec_leader(&self, pid: u32, tid: u32, takes: impl FnOnce()) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        takes();
         if let Some(entry) = entries.get_mut(&pid) {
             let own = entry.death_signals.remove(&tid);
             entry.death_signals = own.map(|number| (pid, number)).into_iter().collect();
+        }
+    }
+    /// The children that thread `tid` made, which now runs a new program as
+    /// process `pid`'s leader, are those of its new number. The process's
+    /// exit sends SIGCHLD from now on, whatever clone asked for.
+    pub(crate) fn exec_renumber(&self, pid: u32, tid: u32) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&pid) {
             entry.exit_signal = signals::SIGCHLD;
         }
         for child in entries.values_mut() {
@@ -1663,14 +1672,13 @@ impl Processes {
                     // It is sent to the thread that asked for it, for its
                     // process.
                     let from = child.space.number(pid);
-                    let blocked = child.group.blocked(tid);
-                    if !child.group.drops_as_init(number, from == 0, tid, blocked) {
+                    let sent = crate::targets::Sent::Thread(tid);
+                    if !child.group.drops_as_init(number, from == 0, sent) {
                         let signal = signals::PendingSignal {
                             sender: Some(from),
                             sender_uid: Some(ids.uid),
                             ..signals::PendingSignal::user(number, 0)
                         };
-                        let sent = crate::targets::Sent::Thread(tid);
                         let _ = child.group.send_process_signal_to(signal, sent);
                     }
                 }
@@ -3561,9 +3569,10 @@ impl Processes {
         // for, as the receiving thread (the leader for its process) blocks
         // it or not; a signal it blocked it drops when it takes it.
         let receiver = thread.unwrap_or(named);
-        let blocked = entry.group.blocked(receiver);
         if (1..=64).contains(&number)
-            && entry.group.drops_as_init(number, forced, receiver, blocked)
+            && entry
+                .group
+                .drops_as_init(number, forced, Sent::Thread(receiver))
         {
             return Ok(());
         }
@@ -7498,8 +7507,11 @@ impl Kernel {
         if thread.tid != self.process.pid {
             namespaces.pid.leave(thread.tid);
         }
-        self.group
-            .end_exec(thread.tid, self.process.pid, Arc::clone(&self.inbox));
+        self.processes
+            .exec_leader(self.process.pid, thread.tid, || {
+                self.group
+                    .end_exec(thread.tid, self.process.pid, Arc::clone(&self.inbox));
+            });
         // The thread is now the leader, which the process entry counts; the
         // one it replaces counts no more.
         if let Some(task) = self.task.take() {

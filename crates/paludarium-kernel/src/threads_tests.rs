@@ -1157,7 +1157,7 @@ fn the_init_of_a_nested_pid_namespace_keeps_a_traced_threads_signals_for_its_tra
     state.take_seat(inbox.tif(), 0);
     inbox.drain(&mut state);
     // Untraced, SIGUSR1 from inside the namespace goes as it is sent.
-    assert!(group.drops_as_init(10, false, 1, 0));
+    assert!(group.drops_as_init(10, false, crate::targets::Sent::Thread(1)));
     group.send(1, 10, 1, 0).unwrap();
     inbox.drain(&mut state);
     assert!(state.pending.iter().all(|s| s.number != 10));
@@ -1165,9 +1165,9 @@ fn the_init_of_a_nested_pid_namespace_keeps_a_traced_threads_signals_for_its_tra
     // from inside still goes.
     inbox.tif().set_traced(true);
     assert!(!inbox.tif().drops_unhandled(10, false));
-    assert!(!group.drops_as_init(10, false, 1, 0));
-    assert!(!group.drops_as_init(19, false, 1, 0));
-    assert!(group.drops_as_init(9, false, 1, 0));
+    assert!(!group.drops_as_init(10, false, crate::targets::Sent::Thread(1)));
+    assert!(!group.drops_as_init(19, false, crate::targets::Sent::Thread(1)));
+    assert!(group.drops_as_init(9, false, crate::targets::Sent::Thread(1)));
     group.send(1, 10, 1, 0).unwrap();
     inbox.drain(&mut state);
     assert!(state.pending.iter().any(|s| s.number == 10));
@@ -3062,6 +3062,105 @@ fn an_exited_leaders_mask_decides_what_its_init_drops() {
         assert!(blocks || group.shared_pending() == 0);
     }
 }
+/// A thread that exits decides what its init drops and whether a tracer has
+/// its word first, as long as a signal can be sent to it by its ID.
+#[test]
+fn a_thread_that_exits_is_still_the_receiver() {
+    let sent = crate::targets::Sent::Thread(2);
+    for (tid, traced) in [(1, false), (1, true), (2, false), (2, true)] {
+        let (group, mut threads) = sleepers(&[1, 2]);
+        group.set_unkillable();
+        let at = usize::from(tid == 2);
+        threads[at].1.signal_mask = signals::bit(15);
+        group.settle_mask(&mut threads[at].1);
+        let sent = crate::targets::Sent::Thread(tid);
+        // As it tells the mask here alone, before it publishes it.
+        assert!(!group.drops_as_init(15, true, sent));
+        group.exit_signals(tid, &mut threads[at].1);
+        assert!(!group.drops_as_init(15, true, sent));
+        if traced {
+            assert!(group.trace_thread(tid).is_some());
+        }
+        let signal = signals::PendingSignal::user(15, 0);
+        group.send_process_signal_to(signal, sent).unwrap();
+        let ended = (!traced).then_some(ExitStatus::Signaled(15));
+        assert_eq!(group.status(), ended, "thread {tid}, traced {traced}");
+        assert_ne!(group.shared_pending(), 0);
+    }
+    // Once it is gone, nobody is.
+    let (group, mut threads) = sleepers(&[1, 2]);
+    group.exit_signals(2, &mut threads[1].1);
+    group.targets.reaped(2);
+    assert!(group.trace_thread(2).is_none());
+    group.set_unkillable();
+    assert!(group.drops_as_init(15, true, sent));
+}
+/// A thread that opens a signal, or takes its handler away, finds one that was
+/// decided before that queued, so that no wait begins past it.
+#[test]
+fn a_change_waits_for_a_signal_that_is_being_sent() {
+    for action in [false, true] {
+        let (group, mut threads) = sleepers(&[1]);
+        let (inbox, mut state) = threads.pop().unwrap();
+        if action {
+            let action = SignalAction {
+                handler: 0x1000,
+                ..SignalAction::default()
+            };
+            group.set_action(15, action);
+        } else {
+            state.signal_mask = signals::bit(15);
+            group.settle_mask(&mut state);
+        }
+        let sending = group.sending();
+        let leader = crate::targets::Sent::Leader;
+        assert!(!group.fatal_at_send(15, leader, false));
+        std::thread::scope(|scope| {
+            let changes = scope.spawn(|| {
+                if action {
+                    group.set_action(15, SignalAction::default());
+                } else {
+                    state.signal_mask = 0;
+                    group.settle_mask(&mut state);
+                }
+                group.shared_pending()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!changes.is_finished(), "it waits for the sender");
+            let signal = signals::PendingSignal::user(15, 0);
+            group.queue_process_signal(signal, leader).unwrap();
+            drop(sending);
+            assert_eq!(changes.join().unwrap(), signals::bit(15));
+        });
+        assert!(inbox.tif().looks(), "an action: {action}");
+    }
+}
+/// A thread's own signal ends the process though another thread has begun a
+/// stop; one it handles counts as pending in a killable wait after it.
+#[test]
+fn a_threads_own_signal_counts_at_once() {
+    let (group, mut threads) = sleepers(&[1, 2]);
+    let (inbox, state) = &mut threads[0];
+    inbox.blocked_flag().store(false, Ordering::SeqCst);
+    assert!(group.job_stop());
+    group.send_own((1, inbox), state, 13);
+    assert_eq!(group.status(), Some(ExitStatus::Signaled(13)));
+
+    let (group, mut threads) = sleepers(&[1]);
+    let (inbox, state) = &mut threads[0];
+    let action = SignalAction {
+        handler: 0x1000,
+        ..SignalAction::default()
+    };
+    group.set_action(13, action);
+    inbox.blocked_flag().store(false, Ordering::SeqCst);
+    group.send_own((1, inbox), state, 13);
+    let _sleeps = group.sleep_killable(inbox, 1);
+    let signal = signals::PendingSignal::user(15, 0);
+    group.send_process_signal(signal).unwrap();
+    assert_eq!(group.status(), None);
+    assert_eq!(group.shared_pending(), signals::bit(15));
+}
 /// A signal a thread raises itself is decided as any other: SIGPIPE ends the
 /// process at once, unless it is blocked, ignored, or an init's.
 #[test]
@@ -3095,26 +3194,6 @@ fn a_threads_own_sigpipe_is_decided_as_it_is_raised() {
         assert_eq!(!state.pending.is_empty(), blocked || ends);
     }
 }
-/// A session's next program has the same inbox: SIGKILL from outside ends it
-/// too, and the signal that ended the one before is not left for it.
-#[test]
-fn a_second_program_on_the_inbox_starts_without_the_firsts_end() {
-    let inbox = Arc::new(SignalInbox::default());
-    for signal in [15, 9] {
-        let group = Arc::new(ThreadGroup::default());
-        group.set_process_inbox(Arc::clone(&inbox));
-        group.register(1, Arc::clone(&inbox));
-        inbox.serve(&group);
-        let mut state = ThreadState::default();
-        inbox.drain(&mut state);
-        assert!(state.pending.is_empty(), "before signal {signal}");
-        inbox.send(signal).unwrap();
-        assert_eq!(group.status(), Some(ExitStatus::Signaled(signal)));
-        group.begin_exit(1);
-        group.exit_signals(1, &mut state);
-    }
-}
-
 /// A timer's signal, for the process or for one thread, waits until a thread
 /// takes it: a wait that only a fatal signal ends finds it there.
 #[test]

@@ -2201,6 +2201,26 @@ mod process {
             pid
         );
     }
+    /// A SIGCONT from outside the emulator, sent as a taken stop signal
+    /// stops: whichever comes first, the process runs on.
+    #[test]
+    fn a_sigcont_from_outside_as_a_stop_begins_leaves_no_stop() {
+        let (mut k, mut t, m) = setup();
+        let (c, ct, _cm) = fork(&mut k, &mut t, &m);
+        for round in 0..2000 {
+            let born = crate::signals::generation();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    c.group.send_outside(18).unwrap();
+                });
+                start.wait();
+                k.processes().job_stop(ct.tid, &c.group, 20, born);
+            });
+            assert!(!c.group.is_stopped(), "round {round}");
+        }
+    }
     /// SIGCONT from a thread to itself, by `tkill`, `tgkill` and
     /// `pidfd_send_signal` with `PIDFD_SIGNAL_THREAD`: the call and its
     /// arguments, whose first may name the pidfd it needs.

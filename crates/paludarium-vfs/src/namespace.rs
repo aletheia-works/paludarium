@@ -743,8 +743,9 @@ struct LastSeen {
     stat: Mutex<FileStat>,
     /// Whether nothing was by its name when that was last looked for.
     gone: AtomicBool,
-    /// Whether a call of the guest removed or replaced the file: what is by
-    /// its name later is another.
+    /// Whether a call of the guest took the name from the file and left no way
+    /// to tell it from a later one there: it has no other name, or the host
+    /// gives it no number.
     lost: AtomicBool,
 }
 impl LastSeen {
@@ -2234,6 +2235,14 @@ impl NamespacedFs {
             named,
         })
     }
+    /// [`Self::lost`] once `old`, a path in `fs`, was renamed to that name. If
+    /// something still is by `old`, that was the same file, also on a host that
+    /// gives it no number, and the rename took nothing.
+    fn lost_by_rename(&self, losing: Option<Losing>, fs: &dyn FileSystem, old: &[u8]) {
+        if losing.is_some() && fs.metadata(old, false).is_err() {
+            self.lost(losing);
+        }
+    }
     /// The file [`Self::losing`] found has lost its name now.
     fn lost(&self, losing: Option<Losing>) {
         let Some(losing) = losing else {
@@ -2242,7 +2251,8 @@ impl NamespacedFs {
         for last in losing.shown {
             *lock(&last.stat) = losing.stat;
             last.gone.store(true, Ordering::SeqCst);
-            last.lost.store(true, Ordering::SeqCst);
+            let known = losing.stat.links > 0 && losing.stat.inode != 0;
+            last.lost.store(!known, Ordering::SeqCst);
         }
         if let Some((base, path)) = losing.named {
             self.spellings().forget(&base, [&path, &path]);
@@ -5213,12 +5223,13 @@ impl HostFs for NamespacedFs {
     }
     fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
         if let Some(out) = self.quick(&[new], || self.view.link_file(file, new)) {
-            return out;
+            return out.inspect(|_| self.spellings().named());
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, new, false, true, false)?;
         let (fs, at) = self.backing(&entries, &loc);
         fs.link_file(file, &at)
+            .inspect(|_| self.spellings().named())
     }
     fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
         if let Some(out) = self.quick(&[path], || self.view.make_fifo(path, mode)) {
@@ -5253,7 +5264,7 @@ impl HostFs for NamespacedFs {
     }
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
         if let Some(out) = self.quick(&[old, new], || self.view.link(old, new)) {
-            return out;
+            return out.inspect(|()| self.spellings().named());
         }
         let entries = self.table.snapshot();
         let from = self.walk(&entries, old, false, false, true)?;
@@ -5263,7 +5274,7 @@ impl HostFs for NamespacedFs {
         }
         let (fs, a) = self.backing(&entries, &from);
         let (_, b) = self.backing(&entries, &to);
-        fs.link(&a, &b)
+        fs.link(&a, &b).inspect(|()| self.spellings().named())
     }
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
         if let Some(out) = self.quick(&[path], || self.view.symlink(target, path)) {
@@ -5321,7 +5332,8 @@ impl HostFs for NamespacedFs {
                 .flatten();
             if let Some(out) = self.quick(&[old, new], || self.view.rename_with(old, new, flags)) {
                 out?;
-                self.lost(losing);
+                self.lost_by_rename(losing, &*self.view, old);
+                self.spellings().named();
                 let stayed = before.is_some_and(|(inode, before)| {
                     !Self::respelled(&*self.view, old, inode, &before)
                 });
@@ -5369,7 +5381,8 @@ impl HostFs for NamespacedFs {
             .then(|| self.losing(&entries, &to))
             .flatten();
         fs.rename_with(&a, &b, flags)?;
-        self.lost(losing);
+        self.lost_by_rename(losing, fs, &a);
+        self.spellings().named();
         if before.is_some_and(|before| !Self::respelled(fs, &a, source.inode, &before)) {
             return Ok(());
         }

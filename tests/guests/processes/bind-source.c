@@ -142,6 +142,34 @@ static void another(const char *of, int directory, int replaces) {
     printf(" umount=%d\n", e(umount2(place, 0)));
     need(directory ? rmdir(place) : unlink(place), "place");
 }
+/* The source is renamed to itself, or gets its name back from another link:
+   the mount is of it all along, with what changes before it is removed. */
+static void itself(const char *of, int linked) {
+    char source[128], other[128];
+    const char *place = T "/to";
+    struct stat s;
+    snprintf(source, sizeof source, "%s/src", of);
+    snprintf(other, sizeof other, "%s/other", of);
+    make(source, 0);
+    make(place, 0);
+    printf("%s, %s:", strcmp(of, T) ? "root" : "tmpfs", linked ? "linked again" : "renamed to itself");
+    printf(" bind=%d", e(mount(source, place, NULL, MS_BIND, NULL)));
+    need(stat(source, &s), "source");
+    if (linked) {
+        printf(" link=%d", e(link(source, other)));
+        printf(" remove=%d", e(unlink(source)));
+        printf(" link=%d", e(link(other, source)));
+    } else {
+        printf(" rename=%d", e(rename(source, source)));
+    }
+    need(chmod(source, 0711), "chmod");
+    printf(" remove=%d", e(unlink(source)));
+    look("gone", place, s.st_ino);
+    roots(place);
+    printf(" umount=%d\n", e(umount2(place, 0)));
+    if (linked) need(unlink(other), "other");
+    need(unlink(place), "place");
+}
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     need(mkdir(T, 0755), T);
@@ -164,6 +192,7 @@ int main(void) {
                 one(of, 1, parent, 0);
             }
         for (int row = 0; row < 8; row++) another(row & 4 ? T "-root" : T, row & 1, row & 2);
+        for (int row = 0; row < 4; row++) itself(row & 2 ? T "-root" : T, row & 1);
         printf("end\n");
         fflush(stdout);
         _exit(0);

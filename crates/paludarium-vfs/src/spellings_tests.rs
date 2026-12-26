@@ -212,6 +212,182 @@ fn a_bind_mounts_root_is_the_file_that_was_bound() {
     }
 }
 
+/// What the calls below leave, as Linux has it: the files by their numbers,
+/// the bound one 0, and the names they have.
+struct Model {
+    folds: bool,
+    modes: Vec<u32>,
+    names: BTreeMap<String, usize>,
+    /// The name the mount's root has, or had last.
+    root: String,
+    /// Whether the bound file could be told from a later one, if it has its
+    /// name back.
+    told: bool,
+}
+impl Model {
+    fn key(&self, name: &str) -> String {
+        if self.folds {
+            name.to_lowercase()
+        } else {
+            name.to_owned()
+        }
+    }
+    fn at(&self, name: &str) -> Option<usize> {
+        self.names.get(&self.key(name)).copied()
+    }
+    fn put(&mut self, name: &str, file: usize) {
+        self.names.insert(self.key(name), file);
+    }
+    fn make(&mut self, name: &str) {
+        self.modes.push(0o644);
+        self.put(name, self.modes.len() - 1);
+    }
+    fn rename(&mut self, from: &str, to: &str) {
+        let (from, to) = (self.key(from), self.key(to));
+        if self.names[&from] != self.names.get(&to).copied().unwrap_or(usize::MAX) {
+            let file = self.names.remove(&from).unwrap();
+            self.names.insert(to.clone(), file);
+            if self.root == from {
+                self.root = to;
+            }
+        }
+    }
+}
+
+/// A bind mount's root loses its name only when a call takes that from the
+/// file, and shows the status the file had then: after each three calls, by
+/// each spelling, in the mount's namespace and in another, on a host with file
+/// numbers and on one with none. The mode is changed by the name after each.
+#[test]
+fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
+    const CALLS: [&str; 9] = [
+        "itself", "respell", "link", "unlink", "restore", "make", "replace", "swap", "over",
+    ];
+    let (mut checked, mut wrong) = (0, Vec::new());
+    for row in 0..(CALLS.len().pow(3) + CALLS.len().pow(2)) * 8 {
+        let [first, second, third] = [row / 8 % 9, row / 72 % 9, row / 648].map(|call| {
+            // The rows after all of three calls.
+            CALLS.get(call).copied()
+        });
+        let calls = match (first, second, third) {
+            (Some(first), Some(second), Some(third)) => vec![first, second, third],
+            // Two calls more once the file lost its name and has another.
+            (first, second, _) => vec!["link", "unlink", first.unwrap(), second.unwrap()],
+        };
+        let (elsewhere, other_name, numbers) = (row & 1 != 0, row & 2 != 0, row & 4 != 0);
+        // Without numbers a host's spellings are not known to be one name.
+        let mut host = Folding::new(MemFs::new(), !numbers);
+        host.inode = (!numbers).then_some(0);
+        let (fs, _) = machine_of(host);
+        let other = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+        let by = if elsewhere { &other } else { &fs };
+        let name = if other_name && numbers {
+            "FILE"
+        } else {
+            "file"
+        };
+        let path = |name: &str| format!("/data/{name}").into_bytes();
+        put(&fs, "/data/file", b"");
+        put(&fs, "/data/other", b"");
+        put(&fs, "/tmp/to", b"");
+        fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
+        let mut model = Model {
+            folds: numbers,
+            modes: vec![0o644, 0o644],
+            names: BTreeMap::from([("file".into(), 0), ("other".into(), 1)]),
+            root: "file".into(),
+            told: true,
+        };
+        let mut possible = true;
+        for (step, call) in calls.iter().chain(&["unlink"]).enumerate() {
+            let (file, link) = (model.at(name), model.at("link"));
+            let bound = file == Some(0) && model.root == model.key(name);
+            match *call {
+                "itself" if file.is_some() => {
+                    by.rename(&path(name), &path(name)).unwrap();
+                    by.rename(&path(name), &path(&format!("./{name}"))).unwrap();
+                }
+                "respell" if file.is_some() && numbers => {
+                    by.rename(&path(name), &path("File")).unwrap();
+                    by.rename(&path("fiLe"), &path("file")).unwrap();
+                }
+                "link" if file.is_some() && link.is_none() => {
+                    by.link(&path(name), &path("link")).unwrap();
+                    model.put("link", file.unwrap());
+                }
+                "unlink" if file.is_some() => {
+                    by.unlink(&path(name), false).unwrap();
+                    model.names.remove(&model.key(name));
+                }
+                "restore" if file.is_none() && link.is_some() => {
+                    by.link(&path("link"), &path(name)).unwrap();
+                    model.put(name, link.unwrap());
+                }
+                "make" if file.is_none() => {
+                    put(&fs, "/data/file", b"");
+                    model.make(name);
+                }
+                "replace" if file.is_some() => {
+                    put(&fs, "/data/new", b"");
+                    by.rename(b"/data/new", &path(name)).unwrap();
+                    model.make(name);
+                }
+                "swap" if file.is_some() => {
+                    by.rename_with(&path(name), b"/data/other", 2).unwrap();
+                    let other = model.at("other").unwrap();
+                    model.put("other", file.unwrap());
+                    model.put(name, other);
+                    let (here, there) = (model.key(name), "other".to_owned());
+                    if model.root == here {
+                        model.root = there;
+                    } else if model.root == there {
+                        model.root = here;
+                    }
+                }
+                "over" if link.is_some() => {
+                    by.rename(&path("link"), &path(name)).unwrap();
+                    model.rename("link", name);
+                }
+                _ => {
+                    possible = step == calls.len();
+                    if !possible {
+                        break;
+                    }
+                }
+            }
+            if bound && model.names.get(&model.root) != Some(&0) && !numbers {
+                model.told = false;
+            }
+            if let Some(file) = model.at(name) {
+                let mode = 0o600 | step as u32;
+                by.set_mode(&path(name), mode).unwrap();
+                if file != 0 || model.told {
+                    model.modes[file] = mode;
+                }
+            }
+        }
+        // By its name, or by the one that shows it still, its status is the
+        // file's own.
+        let there = model.names.get(&model.root).copied();
+        if possible && (there.is_none() || numbers && there == Some(0)) {
+            let mode = fs.metadata(b"/tmp/to", true).unwrap().mode & 0o777;
+            if mode != model.modes[0] {
+                wrong.push((
+                    calls.clone(),
+                    elsewhere,
+                    name,
+                    numbers,
+                    mode,
+                    model.modes[0],
+                ));
+            }
+            checked += 1;
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {checked}: {wrong:?}", wrong.len());
+    assert!(checked > 500, "{checked}");
+}
+
 /// A name whose file was removed or replaced has the number of its new one:
 /// a mount made there is found by every spelling.
 #[test]

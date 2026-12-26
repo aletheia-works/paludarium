@@ -118,6 +118,9 @@ impl<F: HostFs> HostFs for Folding<F> {
         self.files
             .rename_with(&self.listed(a), &self.listed(b), flags)
     }
+    fn set_mode(&self, p: &[u8], mode: u32) -> Result<(), Errno> {
+        self.files.set_mode(&self.listed(p), mode)
+    }
     fn read_dir(&self, p: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
         self.files.read_dir(&self.listed(p))
     }

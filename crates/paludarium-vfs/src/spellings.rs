@@ -186,6 +186,13 @@ impl Spellings {
         let names = self.names();
         (names.at == self.changes()).then_some(names)
     }
+    /// A call named a file. One of a name that was left out may be that, by
+    /// this spelling or another: such names are looked for again.
+    pub(crate) fn named(&self) {
+        if self.any() && !self.names().missing.is_empty() {
+            self.changed();
+        }
+    }
     /// The names `add` gives to an empty [`Names`], from the ones before, of
     /// the mounts as they were after `at` changes.
     pub(crate) fn made(&self, at: u64, add: impl FnOnce(&Names, &mut Names)) -> Arc<Names> {

@@ -2215,7 +2215,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 
 - io_uring は、差分テストを走らせるカーネルである Linux 7.0 と違うところでは Linux master の
   ものです（違いは[制限](./limitations)にあります）。操作、登録、setup と `io_uring_enter` の
-  フラグは、7.0 が知っているものです。操作は `IORING_OP_NOP` と `_NOP128`、`IORING_OP_EPOLL_CTL`（libuv が
+  フラグは、7.0 が知っているものと、7.4 より後の master の `IORING_OP_COPY_FILE_RANGE` です。操作は `IORING_OP_NOP` と `_NOP128`、`IORING_OP_EPOLL_CTL`（libuv が
   `epoll_ctl` をまとめるのに使います）と `_EPOLL_WAIT`、ファイルの転送 `IORING_OP_READ`、`_READ_MULTISHOT`、`_WRITE`、
   `_READV`、`_WRITEV`、`_FSYNC`、`_READ_FIXED`、`_WRITE_FIXED`、`_READV_FIXED`、`_WRITEV_FIXED`、
   `IORING_OP_FILES_UPDATE`、
@@ -2223,8 +2223,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `IORING_OP_TIMEOUT`、`_TIMEOUT_REMOVE`、`_LINK_TIMEOUT`、ポーリングの `IORING_OP_POLL_ADD` と `_POLL_REMOVE`、ファイルの要求
   `IORING_OP_OPENAT`、`_OPENAT2`、`_CLOSE`、`_STATX`、`_FALLOCATE`、`_FADVISE`、`_MADVISE`、
   `_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、`_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、
-  `_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、`_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE` と
-  `_TEE`、それにソケットの要求
+  `_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、`_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、
+  `_TEE`、`_COPY_FILE_RANGE`、それにソケットの要求
   `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、`_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID`、ソケットのコマンド `IORING_OP_URING_CMD` と `_URING_CMD128` です。Linux 7.0 のほかの操作は、それらなしでビルドした Linux と同じく
   `EOPNOTSUPP` で完了し、`IORING_REGISTER_PROBE` はこれらだけを報告します。リングの大きさ、オフセット、機能は Linux が返すものと同じで、記述子の `mmap` で
   見えます。プライベートのマッピングは、ページを書くまでそれを見せ、書いたページは自分だけのコピーになります。記述子は `anon_inode_create_getfile` が作るのと同じく自分だけの無名 inode で、
@@ -2447,6 +2447,12 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   エントリーにあり（-1 ならファイルの位置）、`SPLICE_F_FD_IN_FIXED` では入力が登録したファイルです。
   待つはずの要求はファイルを待ちます。ただし `SPLICE_F_NONBLOCK` やパイプの `O_NONBLOCK` では
   `EAGAIN` です。頼んだより少ないバイトを移した要求は、リンクを失敗させます。
+
+- `IORING_OP_COPY_FILE_RANGE`（7.4 より後の master、00ec376dcd65）は `copy_file_range` と同じく
+  コピーします。オフセットはいつもエントリー（配置は `IORING_OP_SPLICE` と同じ）にあるので、
+  ファイルの位置は動きません。負のオフセット、`SPLICE_F_FD_IN_FIXED` 以外のフラグ、使わない
+  フィールドの値は、ファイルを探す前に `EINVAL` です。頼んだより少ないバイトをコピーした要求は、
+  リンクを失敗させます。
 
 - ポーリングは Linux master のもの（`io_uring/poll.c`）です。`IORING_OP_POLL_ADD` は、求めた
   イベントと、どのポーリングも終わらせるイベント（`POLLERR`、`POLLHUP`、`POLLNVAL`、読み手には

@@ -290,21 +290,24 @@ struct hdr {
     uint32_t resv[3];
 };
 
-static void ask(const char *label, uint32_t op, uint32_t size, int words) {
+/* Prints the answer's words from `first` on. */
+static void ask(const char *label, uint32_t op, uint32_t size, int first, int words) {
     static uint32_t data[2048];
     struct hdr h = {.query_data = (uintptr_t)data, .query_op = op, .size = size};
     memset(data, 0xaa, sizeof data);
     long n = syscall(SYS_io_uring_register, -1L, REGISTER_QUERY, &h, 0L);
     n = n < 0 ? -errno : n;
     printf("%s: %ld result=%d size=%u", label, n, h.result, h.size);
-    for (int i = 0; i < words; i++) printf(" %#x", data[i]);
+    for (int i = first; i < words; i++) printf(" %#x", data[i]);
     printf("\n");
 }
 
 static void queries(void) {
-    ask("query opcodes", 0, 48, 12);
-    ask("query zcrx", 1, 40, 10);
-    ask("query events", 3, 48, 12);
+    /* Without the number of operations: 65 on 7.4 and 66 on master after it,
+       which has IORING_OP_COPY_FILE_RANGE. The unit tests have it. */
+    ask("query opcodes", 0, 48, 1, 12);
+    ask("query zcrx", 1, 40, 0, 10);
+    ask("query events", 3, 48, 0, 12);
 }
 
 int main(int argc, char **argv) {

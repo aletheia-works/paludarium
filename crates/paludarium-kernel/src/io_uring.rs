@@ -68,6 +68,7 @@ use crate::syscalls::{Context, Outcome, err, ok};
 mod bpf_filter;
 mod clone;
 mod cmd;
+mod copy_range;
 mod fs;
 mod futex;
 mod msg_ring;
@@ -225,7 +226,7 @@ const OP_EPOLL_WAIT: u8 = 59;
 const OP_READV_FIXED: u8 = 60;
 const OP_WRITEV_FIXED: u8 = 61;
 /// The operations implemented.
-const OPS: [u8; 44] = [
+const OPS: [u8; 45] = [
     OP_NOP,
     OP_NOP128,
     OP_READV,
@@ -264,6 +265,7 @@ const OPS: [u8; 44] = [
     poll::OP_POLL_REMOVE,
     splice::OP_SPLICE,
     splice::OP_TEE,
+    copy_range::OP_COPY_FILE_RANGE,
     futex::OP_FUTEX_WAIT,
     futex::OP_FUTEX_WAKE,
     futex::OP_FUTEX_WAITV,
@@ -280,8 +282,8 @@ const OP_NOP128: u8 = 63;
 /// `IORING_OP_URING_CMD128`: `IORING_OP_URING_CMD` ([`cmd`]) in a 128-byte
 /// entry, as `IORING_OP_NOP128` takes one.
 const OP_URING_CMD128: u8 = 64;
-/// `IORING_OP_LAST` of Linux 7.0, after `IORING_OP_URING_CMD128`.
-const OP_LAST: u8 = 65;
+/// `IORING_OP_LAST` of Linux master, after `IORING_OP_COPY_FILE_RANGE`.
+const OP_LAST: u8 = 66;
 /// `KMALLOC_MAX_SIZE` on x86-64: the most `kmalloc` gives at once, 4 MiB
 /// (`MAX_PAGE_ORDER` 10).
 const MAX_KMALLOC: u64 = 4 << 20;
@@ -1260,6 +1262,8 @@ enum Work {
     Msg(Box<msg_ring::Msg>),
     /// `IORING_OP_SPLICE` and `_TEE` ([`splice`]).
     Splice(Box<splice::Splice>),
+    /// `IORING_OP_COPY_FILE_RANGE` ([`copy_range`]).
+    CopyRange(Box<copy_range::Copy>),
     /// `IORING_OP_POLL_ADD` ([`poll`]).
     Poll(Box<poll::Poll>),
     /// `IORING_OP_POLL_REMOVE`.
@@ -2039,6 +2043,10 @@ impl Ring {
                 Err(e) => return fail(request, e),
             },
             splice::OP_SPLICE | splice::OP_TEE => match splice::prepare(opcode, flags, sqe) {
+                Ok(work) => work,
+                Err(e) => return fail(request, e),
+            },
+            copy_range::OP_COPY_FILE_RANGE => match copy_range::prepare(flags, sqe) {
                 Ok(work) => work,
                 Err(e) => return fail(request, e),
             },
@@ -2937,6 +2945,10 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
     match work {
         Work::Net(net) => return net::run(c, ring, net),
         Work::Splice(splice) => return splice::run(c, ring, splice),
+        Work::CopyRange(copy) => {
+            let (result, failed) = copy_range::run(c, ring, copy);
+            return (result, 0, failed, None);
+        }
         Work::Cmd(cmd) => return cmd::run(c, ring, cmd),
         &mut Work::EpollWait {
             fd,
@@ -3039,6 +3051,7 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
         Work::Fs(_)
         | Work::Msg(_)
         | Work::Splice(_)
+        | Work::CopyRange(_)
         | Work::Cmd(_)
         | Work::EpollWait { .. }
         | Work::Fsync { .. }
@@ -3255,7 +3268,11 @@ fn forces_async(request: &Request, chain: &[Request]) -> bool {
 fn prep_forces_async(request: &Request) -> bool {
     matches!(
         request.opcode,
-        OP_FSYNC | splice::OP_SPLICE | splice::OP_TEE | net::OP_SHUTDOWN
+        OP_FSYNC
+            | splice::OP_SPLICE
+            | splice::OP_TEE
+            | copy_range::OP_COPY_FILE_RANGE
+            | net::OP_SHUTDOWN
     ) || match &request.work {
         Work::Fs(fs) => fs::forces_async(request.opcode, fs),
         Work::Net(net) => net.forces_async(),

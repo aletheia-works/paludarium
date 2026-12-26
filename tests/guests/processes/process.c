@@ -11452,7 +11452,9 @@ static int io_uring_case(void) {
     unsigned char probe[16 + 8 * 64];
     memset(probe, 0, sizeof probe);
     uring_show("probe", syscall(427, u.fd, 8, probe, 64));
-    printf("probe-last: %d ops: %d\n", probe[0], probe[1]);
+    /* The last operation is 64 on 7.4 and 65 on master after it, which has
+       IORING_OP_COPY_FILE_RANGE: the unit tests have it. */
+    printf("probe-ops: %d\n", probe[1]);
     printf("probe-nop: %d epoll: %d\n", probe[16 + 2] & 1, probe[16 + 8 * 29 + 2] & 1);
     uring_show("probe-dirty", syscall(427, u.fd, 8, probe, 1));
     close(efd);
@@ -14744,7 +14746,8 @@ static int io_uring_bpf_filter_case(void) {
     reg.cmd_flags = 1;
     uring_show("command-flags", syscall(427, u.fd, 37, &reg, 1));
     reg.cmd_flags = 0;
-    reg.opcode = 65;
+    /* Past the last on 7.4 as on master after it, which has a 65th. */
+    reg.opcode = 66;
     uring_show("past-the-last", syscall(427, u.fd, 37, &reg, 1));
     reg.opcode = 0;
     reg.flags = 4;

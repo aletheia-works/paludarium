@@ -1287,8 +1287,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_OP_TIMEOUT`、`_TIMEOUT_REMOVE`、`_LINK_TIMEOUT`、`IORING_OP_POLL_ADD`、`_POLL_REMOVE`、ファイルの要求 `IORING_OP_OPENAT`、`_OPENAT2`、`_CLOSE`、
   `_STATX`、`_FALLOCATE`、`_FADVISE`、`_MADVISE`、`_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、
   `_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、`_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、
-  `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、
+  `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、`_COPY_FILE_RANGE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、
   `_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID`、コマンド `IORING_OP_URING_CMD` と `_URING_CMD128` だけです。Linux 7.0 のほかの操作は `EOPNOTSUPP` で完了します。
+  `_COPY_FILE_RANGE` は 7.4 より後の master のもので、2026-12-25 のビルド（258de9dd01ca）の動きに合わせています。
+  そのため 7.4 との比較には、この操作も、操作の数を示す値（`IORING_REGISTER_PROBE` の最後の番号 65、7.4 では 64 と、
+  `IO_URING_QUERY_OPCODES` の個数）も入れず、単体テストで確かめます。
   コマンドを受け取るのはソケットだけです。Linux でコマンドを受け取るデバイス（NVMe、ublk、FUSE）は
   どれもここにないからです。ソケットの `SOCKET_URING_OP_TX_TIMESTAMP` が、完了のキューが
   いっぱいでタイムスタンプを書けないときは、Linux master の 3a3d93070c5e 以降と同じく

@@ -1743,6 +1743,33 @@ fn copies_between_files_keep_the_file_size_limit() {
     assert_eq!(f.mem.read_u64(GuestAddr(offset)).unwrap(), 6);
     assert_eq!(f.ret(40, &[output, input, offset, 10]), errno(Errno(27)));
 }
+/// Where Linux master's tmpfs ends a copy (a run of 2026-12-25): from the
+/// greatest size on, `EFBIG`, without the signal of `RLIMIT_FSIZE`.
+#[test]
+fn a_copy_stops_at_the_greatest_size_of_a_file() {
+    const END: u64 = i64::MAX as u64;
+    let mut f = fixture();
+    let offset = DATA + 0x300;
+    f.mem.write(GuestAddr(DATA), b"/a\0/b\0").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x200), b"0123456789").unwrap();
+    let input = f.ret(2, &[DATA, 66, 0o600]);
+    assert_eq!(f.ret(1, &[input, DATA + 0x200, 10]), 10);
+    let output = f.ret(2, &[DATA + 3, 66, 0o600]);
+    for (to, len, copied) in [
+        (END, 0, 0),
+        (END, 5, errno(Errno(27))),
+        (END - 1, 0, 0),
+        (END - 1, 5, 1),
+        (END - 3, 10, 3),
+        (END - 10, 10, 10),
+    ] {
+        f.mem.write_u64(GuestAddr(offset), 0).unwrap();
+        f.mem.write_u64(GuestAddr(offset + 8), to).unwrap();
+        let ret = f.ret(326, &[input, offset, output, offset + 8, len, 0]);
+        assert_eq!(ret, copied, "{to:#x} {len}");
+    }
+    assert!(f.thread.state.pending.is_empty());
+}
 #[test]
 fn sendfile_sends_a_large_file_in_pieces() {
     let mut f = fixture();
@@ -8731,16 +8758,16 @@ mod io_uring {
         assert_eq!(f.ret(426, &[r.fd, 0, 1, reg, 0, 24]), errno(Errno::EINVAL));
         assert_eq!(f.ret(426, &[r.fd, 0, 1, reg, 0, 64]), errno(Errno::EFAULT));
         assert_eq!(f.ret(426, &[r.fd, 0, 0, 1 << 6, 0, 0]), 0);
-        // The probe: NOP, the transfers and EPOLL_CTL, of 65 operations.
+        // The probe: NOP, the transfers and EPOLL_CTL, of 66 operations.
         let probe = DATA + 0x400;
-        f.mem.write(GuestAddr(probe), &[0; 16 + 8 * 65]).unwrap();
+        f.mem.write(GuestAddr(probe), &[0; 16 + 8 * 66]).unwrap();
         assert_eq!(f.ret(427, &[r.fd, 8, 0, 0]), errno(Errno::EINVAL));
         assert_eq!(f.ret(427, &[r.fd, 8, probe, 257]), errno(Errno::EINVAL));
         assert_eq!(f.ret(427, &[r.fd, 8, probe, 70]), 0);
         let mut head = [0; 2];
         f.mem.read(GuestAddr(probe), &mut head).unwrap();
-        assert_eq!(head, [64, 65]);
-        let supported: Vec<u64> = (0..65)
+        assert_eq!(head, [65, 66]);
+        let supported: Vec<u64> = (0..66)
             .filter(|op| u32_at(&f, probe + 16 + 8 * op) >> 16 & 1 == 1)
             .collect();
         assert_eq!(
@@ -8748,7 +8775,7 @@ mod io_uring {
             [
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
                 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
-                44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62, 63, 64
+                44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62, 63, 64, 65
             ]
         );
         // A probe that is not zeroed, buffers without an argument, another
@@ -10593,14 +10620,14 @@ mod io_uring {
             [(9, 0), (1, -125)]
         );
         // An operation past `IORING_OP_LAST` is refused (Linux master's
-        // 85a58309c0d5; on 7.0 it matches no request), but not by
+        // 85a58309c0d5), but not by
         // IORING_REGISTER_SYNC_CANCEL, where it matches none.
         let mut past_last = cancel(9, 0, 32, 0);
         past_last[24..28].copy_from_slice(&255u32.to_le_bytes());
         assert_eq!(one(&mut f, &r, &past_last), -22);
-        past_last[24..28].copy_from_slice(&65u32.to_le_bytes());
+        past_last[24..28].copy_from_slice(&66u32.to_le_bytes());
         assert_eq!(one(&mut f, &r, &past_last), -22);
-        past_last[24..28].copy_from_slice(&64u32.to_le_bytes());
+        past_last[24..28].copy_from_slice(&65u32.to_le_bytes());
         assert_eq!(one(&mut f, &r, &past_last), -2);
         let mut sync = [0u8; 64];
         sync[12..16].copy_from_slice(&32u32.to_le_bytes());
@@ -14051,7 +14078,7 @@ mod io_uring {
         let (hdr, data) = (page, page + 0x100);
         let blind = u64::from(u32::MAX);
         let mut opcodes = Vec::new();
-        for word in [65u32, 38] {
+        for word in [66u32, 38] {
             opcodes.extend_from_slice(&word.to_le_bytes());
         }
         for mask in [(1u64 << 19) - 1, (1 << 21) - 1, 0xff, 0x7f] {
@@ -15133,6 +15160,106 @@ mod io_uring {
         assert_eq!(one(&mut f, &r, &splice(30, 1, 1, write, 5, 1 << 31)), -9);
     }
 
+    /// A copy (65) of `len` bytes from `input` at `from` to `out` at `to`.
+    fn copy(input: i32, from: i64, out: i32, to: i64, len: u32, flags: u32) -> [u8; 64] {
+        let mut e = fs(65, out, to as u64, from as u64, len, flags);
+        e[44..48].copy_from_slice(&input.to_le_bytes());
+        e
+    }
+
+    /// Linux master of 2026-12-25 (258de9dd01ca) answered these.
+    #[test]
+    fn a_range_is_copied_at_the_entry_s_offsets() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        f.mem.write(GuestAddr(DATA), b"/a\0/b\0/\0").unwrap();
+        let input = f.ret(2, &[DATA, 0o102, 0o600]) as i32;
+        let out = f.ret(2, &[DATA + 3, 0o102, 0o600]) as i32;
+        let dir = f.ret(2, &[DATA + 6, 0, 0]) as i32;
+        let (from, into) = a_pipe(&mut f, DATA + 0x300);
+        let (from, into) = (from as i32, into as i32);
+        let letters = b"abcdefghijklmnopqrst";
+        f.mem.write(GuestAddr(DATA + 0x200), letters).unwrap();
+        assert_eq!(f.ret(1, &[input as u64, DATA + 0x200, 20]), 20);
+        assert_eq!(f.ret(8, &[input as u64, 3, 0]), 3);
+        assert_eq!(f.ret(8, &[out as u64, 4, 0]), 4);
+        assert_eq!(one(&mut f, &r, &copy(input, 2, out, 1, 5, 0)), 5);
+        assert_eq!(one(&mut f, &r, &copy(input, 15, out, 8, 50, 0)), 5);
+        assert_eq!(f.ret(17, &[out as u64, DATA + 0x800, 64, 0]), 13);
+        assert_eq!(bytes(&f, DATA + 0x800, 13), b"\0cdefg\0\0pqrst");
+        // No position moves.
+        assert_eq!(f.ret(8, &[input as u64, 0, 1]), 3);
+        assert_eq!(f.ret(8, &[out as u64, 0, 1]), 4);
+        // What the entry may not hold, whatever its files are.
+        for bit in 0..31 {
+            let e = copy(99, 0, 98, 0, 1, 1 << bit);
+            assert_eq!(one(&mut f, &r, &e), -22, "flag {bit}");
+        }
+        for byte in [2, 3, 40, 41, 42, 43, 48, 55, 56, 63] {
+            let mut e = copy(99, 0, 98, 0, 1, 0);
+            e[byte] = 1;
+            assert_eq!(one(&mut f, &r, &e), -22, "byte {byte}");
+        }
+        for offset in [-1, -4096, i64::MIN] {
+            for (from, to) in [(offset, 0), (0, offset)] {
+                assert_eq!(one(&mut f, &r, &copy(99, from, 98, to, 10, 0)), -22);
+            }
+        }
+        // What the call refuses, for no bytes as for some.
+        for len in [0, 4] {
+            for (input, out, expected) in [
+                (99, out, -9),
+                (input, 98, -9),
+                (-1, out, -9),
+                (dir, out, -21),
+                (input, dir, -21),
+                (from, out, -22),
+                (input, into, -22),
+            ] {
+                let e = copy(input, 0, out, 6, len, 0);
+                assert_eq!(one(&mut f, &r, &e), expected, "{input} to {out}, {len}");
+            }
+        }
+        assert_eq!(one(&mut f, &r, &copy(input, 0, input, 2, 4, 0)), -22);
+        assert_eq!(one(&mut f, &r, &copy(input, 0, input, 4, 4, 0)), 4);
+        assert_eq!(one(&mut f, &r, &copy(input, 20, out, 0, 10, 0)), 0);
+        assert_eq!(one(&mut f, &r, &copy(input, 0, out, 0, u32::MAX, 0)), 20);
+        // `RLIMIT_FSIZE` stops it without the signal the call raises, and is
+        // not asked for no bytes.
+        f.mem.write_u64(GuestAddr(DATA + 0x500), 8).unwrap();
+        f.mem.write_u64(GuestAddr(DATA + 0x508), u64::MAX).unwrap();
+        assert_eq!(f.ret(160, &[1, DATA + 0x500]), 0); // setrlimit(FSIZE, 8)
+        for (to, len, copied) in [(5, 10, 3), (8, 10, -27), (8, 0, 0), (100, 10, -27)] {
+            let e = copy(input, 0, out, to, len, 0);
+            assert_eq!(one(&mut f, &r, &e), copied, "limited at {to}");
+        }
+        assert!(f.thread.state.pending.is_empty());
+        f.mem.write_u64(GuestAddr(DATA + 0x500), u64::MAX).unwrap();
+        assert_eq!(f.ret(160, &[1, DATA + 0x500]), 0);
+        // Fewer bytes than asked for fail the link, but no hard one.
+        let after = nop(9, 0, 0, 0, 0);
+        for (len, flag, next) in [(30, 4, -125), (20, 4, 0), (30, 8, 0)] {
+            let mut e = copy(input, 0, out, 0, len, 0);
+            e[1] = flag;
+            assert_eq!(batch(&mut f, &r, &[e, after]), [(1, 20), (9, next)]);
+        }
+        // Registered files, by one flag for each.
+        fds(&f, DATA + 0x400, &[input, out, -1]);
+        assert_eq!(f.ret(427, &[r.fd, 2, DATA + 0x400, 3]), 0);
+        for (from, to, expected) in [(0, 1, 3), (1, 0, 3), (0, 0, -22), (0, 2, -9), (3, 1, -9)] {
+            let mut e = copy(from, 0, to, 0, 3, 1 << 31);
+            e[1] = 1;
+            assert_eq!(one(&mut f, &r, &e), expected, "{from} to {to}");
+        }
+        assert_eq!(one(&mut f, &r, &copy(0, 0, out, 0, 3, 1 << 31)), 3);
+        let mut e = copy(input, 0, 1, 0, 3, 0);
+        e[1] = 1;
+        assert_eq!(one(&mut f, &r, &e), 3);
+        // No buffer is selected for it.
+        e[1] = 1 << 5;
+        assert_eq!(one(&mut f, &r, &e), -95);
+    }
+
     /// What Linux's worker waits for with a pipe's mutex taken, the request
     /// waits for, not the thread that submits it.
     #[test]
@@ -15750,13 +15877,13 @@ mod io_uring {
         assert_eq!(f.ret(427, &[r.fd, 11, 0, 0]), einval);
         assert_eq!(f.ret(427, &[r.fd, 11, DATA, 1000]), einval);
         assert_eq!(f.ret(427, &[r.fd, 11, 8, 1]), errno(Errno::EFAULT));
-        // Linux 7.0's last are `IORING_REGISTER_BPF_FILTER` (37) and
-        // `IORING_OP_URING_CMD128` (64).
-        for bad in [(4, 0), (0, 200), (1, 200), (0, 38), (1, 65)] {
+        // Linux master's last are `IORING_REGISTER_BPF_FILTER` (37) and
+        // `IORING_OP_COPY_FILE_RANGE` (65).
+        for bad in [(4, 0), (0, 200), (1, 200), (0, 38), (1, 66)] {
             assert_eq!(restrict(&mut f, &r, &[(1, 0), bad]), einval);
         }
         // NOPs, with a link and never without one, and unregistering files.
-        let list = [(0, 3), (0, 37), (1, 0), (1, 64), (2, 16), (3, 4)];
+        let list = [(0, 3), (0, 37), (1, 0), (1, 65), (2, 16), (3, 4)];
         assert_eq!(restrict(&mut f, &r, &list), 0);
         assert_eq!(restrict(&mut f, &r, &[(1, 1)]), errno(EBUSY));
         // A disabled ring still takes any registration.
@@ -15837,7 +15964,7 @@ mod io_uring {
         assert_eq!(restrict_task(&mut f, 1, &[(1, 0)]), einval);
         f.mem.write(GuestAddr(DATA + 0x20c), &[1]).unwrap();
         assert_eq!(f.ret(427, &[NO_RING, 11, DATA + 0x200, 1]), einval);
-        assert_eq!(restrict_task(&mut f, 0, &[(1, 0), (1, 65)]), einval);
+        assert_eq!(restrict_task(&mut f, 0, &[(1, 0), (1, 66)]), einval);
         assert_eq!(restrict_task(&mut f, 0, &[(9, 0)]), einval);
         // With `no_new_privs`: NOPs, and registering personalities.
         f.thread.state.credentials.effective = 0;
@@ -15963,7 +16090,7 @@ mod io_uring {
             (0, 2),
             (2, 1),
             (4, 1),
-            (8, 65),
+            (8, 66),
             (12, 4),
             (21, 1),
             (40, 1),

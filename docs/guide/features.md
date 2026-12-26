@@ -2571,7 +2571,8 @@ kernel.
 - io_uring is Linux master's where it differs from Linux 7.0, the kernel
   the differential tests run on (the differences are in
   [limitations](./limitations)); its operations, registrations and setup and
-  `io_uring_enter` flags are those 7.0 knows of. Its
+  `io_uring_enter` flags are those 7.0 knows of, and
+  `IORING_OP_COPY_FILE_RANGE` of master after 7.4. Its
   operations are `IORING_OP_NOP` and `_NOP128`,
   `IORING_OP_EPOLL_CTL` (which libuv batches its `epoll_ctl` calls with) and
   `_EPOLL_WAIT`, the file transfers `IORING_OP_READ`, `_READ_MULTISHOT`,
@@ -2585,8 +2586,8 @@ kernel.
   `_CLOSE`, `_STATX`, `_FALLOCATE`, `_FADVISE`, `_MADVISE`, `_RENAMEAT`,
   `_UNLINKAT`, `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE`, `_PIPE`,
   `_SYNC_FILE_RANGE`, `_FSETXATTR`, `_SETXATTR`, `_FGETXATTR`, `_GETXATTR`
-  and `_FIXED_FD_INSTALL`, `IORING_OP_MSG_RING`, `IORING_OP_SPLICE` and
-  `_TEE`, and the socket
+  and `_FIXED_FD_INSTALL`, `IORING_OP_MSG_RING`, `IORING_OP_SPLICE`,
+  `_TEE` and `_COPY_FILE_RANGE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
   `_SENDMSG_ZC`, the futex requests `IORING_OP_FUTEX_WAIT`,
@@ -2874,6 +2875,13 @@ kernel.
   for its file, unless `SPLICE_F_NONBLOCK` or a pipe's `O_NONBLOCK`
   (`EAGAIN`), and one that moves fewer bytes than it asked for fails its
   link.
+
+- `IORING_OP_COPY_FILE_RANGE` (00ec376dcd65, on master after 7.4) copies as
+  `copy_file_range` does, between the offsets in its entry, laid out as
+  `IORING_OP_SPLICE`'s, so that no file's position moves. A negative offset,
+  a flag other than `SPLICE_F_FD_IN_FIXED` and a field it has no use for are
+  `EINVAL` before its files are looked for, and copying fewer bytes than it
+  asked for fails its link.
 
 - The polls are Linux master's (`io_uring/poll.c`). `IORING_OP_POLL_ADD`
   completes with the events its file has of those it asks for and the ones

@@ -1641,14 +1641,18 @@ still follow 7.0 and are moving to master
   `_CLOSE`, `_STATX`, `_FALLOCATE`, `_FADVISE`, `_MADVISE`, `_RENAMEAT`,
   `_UNLINKAT`, `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE`, `_PIPE`,
   `_SYNC_FILE_RANGE`, `_FSETXATTR`, `_SETXATTR`, `_FGETXATTR`, `_GETXATTR`
-  and `_FIXED_FD_INSTALL`, `IORING_OP_MSG_RING`, `IORING_OP_SPLICE` and
-  `_TEE`, and the socket
+  and `_FIXED_FD_INSTALL`, `IORING_OP_MSG_RING`, `IORING_OP_SPLICE`,
+  `_TEE` and `_COPY_FILE_RANGE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
   `_SENDMSG_ZC`, the futex requests `IORING_OP_FUTEX_WAIT`,
   `_FUTEX_WAKE` and `_FUTEX_WAITV`, `IORING_OP_WAITID`, and the commands
   `IORING_OP_URING_CMD` and `_URING_CMD128` run; Linux 7.0's other
-  operations complete with `EOPNOTSUPP`. Only a socket takes a command, as
+  operations complete with `EOPNOTSUPP`. `_COPY_FILE_RANGE` is master's after
+  7.4, as a build of 2026-12-25 (258de9dd01ca) has it, so the comparison with
+  7.4 has neither it nor what counts the operations, `IORING_REGISTER_PROBE`'s
+  last one (65, and 64 on 7.4) and `IO_URING_QUERY_OPCODES`'s number of them;
+  unit tests do. Only a socket takes a command, as
   none of the devices that do on Linux (NVMe, ublk, FUSE) is here. A
   socket's `SOCKET_URING_OP_TX_TIMESTAMP` that cannot post a stamp because
   the completion queue is full ends with `ENOBUFS`, as in Linux master

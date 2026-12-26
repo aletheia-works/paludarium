@@ -152,14 +152,24 @@ static void each(const char *who, const char *path) {
 struct arguments {
     uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup;
 };
+static pid_t first;
+/* What each child does: it ends with the first process, however that ends, as
+   it has standard output open and may be in a group or a session of its own.
+   One of another parent waits until that parent has been reaped. */
+static void stay(pid_t parent) {
+    while (parent != first && getppid() == parent) usleep(1000);
+    need(!prctl(PR_SET_PDEATHSIG, SIGKILL), "PDEATHSIG");
+    if (getppid() != first) _exit(1);
+    for (;;) pause();
+}
 /* A process that shares the descriptors, of the number `as` if not 0. */
 static int another(pid_t as) {
+    pid_t parent = getpid();
     struct arguments a = {.flags = CLONE_FILES, .exit_signal = SIGCHLD};
     if (as) a.set_tid = (uintptr_t)&as, a.set_tid_size = 1;
     int pid = syscall(SYS_clone3, &a, sizeof a);
     need(pid >= 0, "clone3");
-    if (pid == 0)
-        for (;;) pause();
+    if (pid == 0) stay(parent);
     return pid;
 }
 static void end(int pid) { need(!kill(pid, SIGKILL) && waitpid(pid, NULL, 0) == pid, "its end"); }
@@ -181,7 +191,7 @@ static int leads_a_session(int *left) {
         int own = another(0);
         need(!setpgid(own, own), "setpgid");
         *child = own;
-        for (;;) pause();
+        stay(first);
     }
     while (!*child) usleep(1000);
     *left = *child;
@@ -321,6 +331,7 @@ static void *threads(void *unused) {
 int main(void) {
     char path[64];
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+    first = getpid();
     need(!prctl(PR_SET_CHILD_SUBREAPER, 1), "a subreaper");
     each("self", "/proc/self/fdinfo/20");
     int pid = another(0);

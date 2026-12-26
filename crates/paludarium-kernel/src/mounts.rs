@@ -1296,8 +1296,8 @@ fn common_options(sb_flags: u64) -> String {
 /// CAP_SYS_ADMIN over the superblock's user namespace (`EPERM`), and
 /// `reconfigure_super` changes only the flags a remount may
 /// (`MS_RMT_MASK`, an option naming another is `EINVAL`), making it
-/// read-only only with no file open for writing on its mounts (`EBUSY`),
-/// then tmpfs's own (`shmem_reconfigure`, `EINVAL`) or a proc file
+/// read-only only with no file open for writing on its mounts and none in use
+/// that has no name left (`EBUSY`), then tmpfs's own (`shmem_reconfigure`, `EINVAL`) or a proc file
 /// system's (`proc_reconfigure`, [`procfs::Procfs::applied`]) or a
 /// devpts's, whose options start at their defaults. The mount
 /// then takes `flags`. A mount from start-up keeps no options but whether
@@ -1425,7 +1425,8 @@ fn new_devtmpfs(
 /// `reconfigure_super` of `found`'s superblock as `asked` asks, with the
 /// flags in `mask` taken from `requested` and read-only with `read_only`,
 /// or as it is with none
-/// (`EBUSY` with a file open for writing on it), then tmpfs's own
+/// (`EBUSY` with a file open for writing on it, or one in use that has no name
+/// left), then tmpfs's own
 /// (`shmem_reconfigure`), a proc file system's (`proc_reconfigure`, the
 /// options `proc` asks for, if any) or a devpts's (those in `pts`, if any);
 /// the mount then takes `flags`, if any.
@@ -2328,7 +2329,8 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
             return Err(Errno::EPERM);
         }
         // `do_umount_root`: its superblock is remounted read-only, the
-        // rest as it was (`EBUSY` with a file open for writing on it).
+        // rest as it was (`EBUSY` with a file open for writing on it, or one
+        // in use that has no name left).
         if !found.read_only.superblock {
             namespaced.reconfigure(found.id, true, None, None, &mut |old| {
                 Ok(old.map(|(settings, ..)| settings.clone()))

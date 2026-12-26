@@ -1174,12 +1174,13 @@ fn open_writable(
     if crate::files::Generated::of(&path).kernels() {
         return Ok(());
     }
-    let Ok(stat) = files.fs().metadata(&path, follow) else {
-        return if flags & O_CREAT != 0 {
-            want_write_new(files, dir, raw, false)
-        } else {
-            Ok(())
-        };
+    let stat = match files.fs().metadata(&path, follow) {
+        Ok(stat) => stat,
+        Err(Errno::ENOENT) if flags & O_CREAT != 0 => {
+            return want_write_new(files, dir, raw, false);
+        }
+        // Of a name no file can have, as the open's own walk tells.
+        Err(_) => return Ok(()),
     };
     let kind = stat.mode & TYPE;
     if flags & O_CREAT != 0 && (flags & O_EXCL != 0 || kind == DIRECTORY)

@@ -125,6 +125,9 @@ pub(crate) struct Usage {
     pub(crate) bpf: AtomicBool,
     pages: AtomicU64,
     inodes: AtomicU64,
+    /// How many files and directories there are, each once, also those with no
+    /// name left.
+    pub(crate) files: AtomicU64,
     max_pages: AtomicU64,
     max_inodes: AtomicU64,
     /// Whether `statfs` gives a limit there is not as 0, as a tmpfs's does,

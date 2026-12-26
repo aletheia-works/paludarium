@@ -86,7 +86,12 @@ pub(crate) fn open(
     // ([`crate::page_cache::PageCaches::looked_up`]).
     let _lookup = c.files.caches.looked_up(key, node);
     let mount = c.files.fs().held_mount(path, true);
+    // That keeps its mount and itself in use too, whatever has its name by the
+    // time the open is over.
+    let in_use = crate::page_cache::InUse::at(&*c.files.fs(), path);
     c.files.let_go_of_starts();
+    #[cfg(test)]
+    crate::page_cache::before_writer();
     let description = join(c, path, key, node, flags)?;
     if let Some(closing) = crate::inotify::Closing::opened(
         &c.files.caches,
@@ -97,7 +102,7 @@ pub(crate) fn open(
         node,
         flags,
     ) {
-        description.notify_close(closing.on(mount));
+        description.notify_close(closing.on(mount).holding(in_use));
     }
     Ok(description)
 }

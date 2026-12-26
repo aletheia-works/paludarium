@@ -91,6 +91,28 @@ pub(crate) struct PageCaches {
     paths: std::sync::RwLock<()>,
 }
 
+/// What keeps a file and its mount in use where no [`CoherentFile`] does: for
+/// a FIFO's description, a running program, an interpreter's mappings and a
+/// working directory, each of which holds the file's `struct path` on Linux.
+#[derive(Clone, Default)]
+pub(crate) struct InUse {
+    /// `umount2` of the mount is `EBUSY`.
+    _mount: Option<paludarium_vfs::MountPin>,
+    /// Once the file has no name left, a remount of its whole file system
+    /// read-only is `EBUSY`.
+    _file: Option<paludarium_vfs::KeptFile>,
+}
+impl InUse {
+    /// The one at `path` in `fs`, a last symbolic link followed.
+    pub(crate) fn at(fs: &dyn FileSystem, path: &[u8]) -> Self {
+        let mount = fs.held_mount(path, true);
+        Self {
+            _mount: mount.as_ref().map(paludarium_vfs::HeldMount::pin),
+            _file: fs.kept_file(path, true),
+        }
+    }
+}
+
 /// A hold on a file a process keeps without a description (a working
 /// directory's `fs->pwd`, or the mappings of a program's interpreter):
 /// while it lasts, a removed file's end (`IN_DELETE_SELF`) waits, as for
@@ -98,15 +120,16 @@ pub(crate) struct PageCaches {
 pub(crate) struct Hold {
     caches: Arc<PageCaches>,
     key: Key,
-    /// What keeps the file's mount in use, as Linux's `fs->pwd` holds it.
-    pin: Option<paludarium_vfs::MountPin>,
+    /// What keeps the file and its mount in use, as Linux's `fs->pwd` holds
+    /// them.
+    in_use: InUse,
 }
 
 impl Hold {
     /// Another hold on the same file, as `copy_fs_struct` takes one.
     pub(crate) fn copy(&self) -> Hold {
         let mut hold = self.caches.hold_of(self.key);
-        hold.pin.clone_from(&self.pin);
+        hold.in_use.clone_from(&self.in_use);
         hold
     }
     /// The file it holds.
@@ -116,7 +139,7 @@ impl Hold {
     }
     /// The hold with its file on the mount of `pin`.
     pub(crate) fn on_mount(mut self, pin: paludarium_vfs::MountPin) -> Hold {
-        self.pin = Some(pin);
+        self.in_use._mount = Some(pin);
         self
     }
 }
@@ -763,7 +786,7 @@ impl PageCaches {
                     Device::Mount(_, _, place, on, of) => Some((
                         Arc::clone(place),
                         Opened::Description(Arc::clone(of)),
-                        on.unique(),
+                        on.unique,
                     )),
                     Device::Fixed(_) => None,
                 })
@@ -1160,7 +1183,7 @@ impl PageCaches {
         let path = crate::files::resolved_in(fs, path)?;
         let (stat, device) = fs.metadata_on(&path, false).ok()?;
         let mut hold = self.hold_of((device, stat.inode));
-        hold.pin = fs.mount_pin(&path);
+        hold.in_use = InUse::at(fs, &path);
         Some(hold)
     }
     /// What keeps file `key`, of status `stat`, that an open's lookup found,
@@ -1182,7 +1205,7 @@ impl PageCaches {
         Hold {
             caches: Arc::clone(self),
             key,
-            pin: None,
+            in_use: InUse::default(),
         }
     }
     /// The cache of `key`, made now, with the file's `size`, if the file has
@@ -1711,27 +1734,26 @@ impl paludarium_mmu::PageSource for FilePages {
 #[derive(Clone)]
 struct OnMount {
     /// What keeps it in use while the description lasts, as Linux's `f_path`
-    /// holds it: none for one from start-up while no other mount is.
-    pin: Option<paludarium_vfs::MountPin>,
+    /// holds it.
+    _pin: Option<paludarium_vfs::MountPin>,
     held: Option<paludarium_vfs::HeldMount>,
-    /// The unique ID of the mount its [`Place`] is on, for one on a copy of
-    /// that mount: the descriptions of one place name one mount.
-    copied: Option<Option<u64>>,
+    /// The unique ID of the mount its [`Place`] is on, which for one on a copy
+    /// of that mount is not its own: the descriptions of one place name one
+    /// mount. None for one from start-up while no other mount is.
+    unique: Option<u64>,
 }
 impl OnMount {
     /// `mount`, a copy of this one that is in no namespace.
     fn apart(&self, mount: &paludarium_vfs::HeldMount) -> Self {
-        Self {
-            pin: Some(mount.pin()),
-            held: Some(mount.clone()),
-            copied: Some(self.unique()),
-        }
+        Self::on(Some(mount.clone()), self.unique)
     }
-    /// The unique ID of the mount its [`Place`] is on: none for one from
-    /// start-up.
-    fn unique(&self) -> Option<u64> {
-        let own = || self.pin.as_ref().map(paludarium_vfs::MountPin::unique);
-        self.copied.unwrap_or_else(own)
+    /// On `held`, with its place on the mount `unique`.
+    fn on(held: Option<paludarium_vfs::HeldMount>, unique: Option<u64>) -> Self {
+        Self {
+            _pin: held.as_ref().map(paludarium_vfs::HeldMount::pin),
+            held,
+            unique,
+        }
     }
     /// The one holding `path` in `fs`, a last symbolic link itself unless
     /// `follow`.
@@ -1742,23 +1764,15 @@ impl OnMount {
                 .is_ok_and(|stat| stat.mode & 0o170000 == 0o120000)
         {
             let held = fs.held_mount(path, false);
-            let pin = held.as_ref().map(paludarium_vfs::HeldMount::pin);
-            return Self {
-                pin,
-                held,
-                copied: None,
-            };
+            let unique = held.as_ref().map(|own| own.pin().unique());
+            return Self::on(held, unique);
         }
         let pin = fs.mount_pin(path);
         let held = match &pin {
             Some(pin) => Some(pin.mount()),
             None => fs.held_mount(path, true),
         };
-        Self {
-            pin,
-            held,
-            copied: None,
-        }
+        Self::on(held, pin.map(|pin| pin.unique()))
     }
 }
 
@@ -1767,6 +1781,20 @@ struct Cut {
     file: Arc<dyn FileHandle>,
     /// Write access to the mount until then, where the open has none itself.
     _writer: Option<paludarium_vfs::MountPin>,
+}
+#[cfg(test)]
+thread_local! {
+    /// Run once by this thread's next open before it takes write access to its
+    /// mount, all it asks before that being done; or, of a FIFO, before it
+    /// waits for the other end.
+    pub(crate) static BEFORE_WRITER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn before_writer() {
+    if let Some(run) = BEFORE_WRITER.with(|before| before.borrow_mut().take()) {
+        run();
+    }
 }
 /// Where a file handle's device comes from.
 enum Device {
@@ -1801,6 +1829,17 @@ impl Device {
                 Arc::clone(whole),
             ),
             Device::Fixed(device) => Device::Fixed(*device),
+        }
+    }
+    /// Write access to the mount, which keeps it from becoming read-only
+    /// (`EROFS` where it is).
+    fn writer(&self) -> Result<Option<paludarium_vfs::MountPin>, Errno> {
+        #[cfg(test)]
+        before_writer();
+        match self {
+            Device::Mount(_, _, _, on, _) if let Some(own) = &on.held => own.writer().map(Some),
+            Device::Mount(fs, _, place, ..) => fs.mount_writer(&Place::at(place).0, true),
+            Device::Fixed(_) => Ok(None),
         }
     }
     /// Whether the mount is read-only, wherever it is now.
@@ -2045,23 +2084,9 @@ impl CoherentFile {
         {
             self.write = Some(self.caches.write_access(key)?);
             // `file_get_write_access`: then the mount's.
-            self.writer = self.mount_writer()?;
+            self.writer = self.device.writer()?;
         }
         Ok(self)
-    }
-    /// Write access to the mount the file is on, which keeps it from becoming
-    /// read-only (`EROFS` where it is).
-    fn mount_writer(&self) -> Result<Option<paludarium_vfs::MountPin>, Errno> {
-        let Device::Mount(fs, _, place, ..) = &self.device else {
-            return Ok(None);
-        };
-        if self.device.read_only() {
-            return Err(EROFS);
-        }
-        Ok(match self.held_mount() {
-            Some(own) => Some(own.writer()),
-            None => fs.mount_writer(&Place::at(place).0, true),
-        })
     }
     /// [`FileHandle::reopen`] on `device`'s mount.
     fn reopen_through(&self, flags: u32, device: Device) -> Result<Arc<dyn FileHandle>, Errno> {
@@ -2106,6 +2131,8 @@ impl CoherentFile {
         // Emptied under its write lock, as an open by path does it: never
         // between two pieces of a write.
         let emptied = key.filter(|_| flags & O_TRUNC != 0 && !later);
+        // `mnt_want_write`, before the file is changed.
+        let writes = emptied.map(|_| device.writer()).transpose()?;
         let truncation = emptied.map(|key| self.caches.write_lock(key));
         let truncating = truncation
             .as_deref()
@@ -2134,6 +2161,7 @@ impl CoherentFile {
             quiet: quiet_now(),
         }
         .writing(flags)?;
+        drop(writes);
         let file = if later {
             file.emptying(flags)?.opened(flags)
         } else {
@@ -2163,7 +2191,7 @@ impl CoherentFile {
         // An open that empties a file writes to its mount, whatever its
         // access mode (`mnt_want_write`).
         let writer = if self.writer.is_none() {
-            self.mount_writer()?
+            self.device.writer()?
         } else {
             None
         };
@@ -2760,8 +2788,15 @@ impl FileSystem for CoherentFs {
     fn held_there(&self, path: &[u8]) -> Option<paludarium_vfs::HeldMount> {
         self.inner.held_there(path)
     }
-    fn mount_writer(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::MountPin> {
+    fn mount_writer(
+        &self,
+        path: &[u8],
+        follow: bool,
+    ) -> Result<Option<paludarium_vfs::MountPin>, Errno> {
         self.inner.mount_writer(path, follow)
+    }
+    fn kept_file(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::KeptFile> {
+        self.inner.kept_file(path, follow)
     }
     fn any_read_only(&self) -> bool {
         self.inner.any_read_only()
@@ -2835,18 +2870,13 @@ impl HostFs for CoherentFs {
         // at while some file has one.
         let making =
             flags & O_CREAT != 0 && !self.caches.write_hints.is_empty() && lookup().is_err();
-        // Nothing is made or emptied on a read-only mount, whatever the
-        // calls before found.
-        if flags & (O_CREAT | O_TRUNC) != 0
+        // Nothing is emptied on a read-only mount, whatever the calls before
+        // found. That none is made there is for the open's own walk to tell.
+        if flags & O_TRUNC != 0
             && flags & O_PATH == 0
+            && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL
             && self.inner.read_only(path, follow).mount
-            && match lookup() {
-                Ok((_, stat)) => flags & O_TRUNC != 0 && stat.mode & 0o170000 == REGULAR,
-                Err(_) => {
-                    flags & O_CREAT != 0
-                        && !(follow && crate::permissions::slash_ends(&*self.inner, path))
-                }
-            }
+            && lookup().is_ok_and(|(_, stat)| stat.mode & 0o170000 == REGULAR)
         {
             return Err(EROFS);
         }
@@ -2884,13 +2914,19 @@ impl HostFs for CoherentFs {
             .and_then(Result::ok)
             .filter(|(_, stat)| stat.mode & 0o170000 == REGULAR)
             .map(|(device, stat)| self.caches.write_lock((device, stat.inode)));
+        // The open itself takes write access to the one mount its walk ends on
+        // before it makes or empties a file there (`mnt_want_write`).
+        #[cfg(test)]
+        if truncation.is_some() || flags & O_CREAT != 0 {
+            before_writer();
+        }
         let truncating = truncation
             .as_deref()
             .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
         let asked = if later { flags & !O_TRUNC } else { flags };
         let opened = self.inner.open_held(path, asked, mode);
         drop(truncating);
-        let (inner, on) = match opened {
+        let (inner, mut on) = match opened {
             Err(Errno::EISDIR) if quiet.is_some() => {
                 self.inner.open_held(path, flags & !3, mode)?
             }
@@ -2904,12 +2940,10 @@ impl HostFs for CoherentFs {
             Some(found) => found.device,
             None => self.inner.device_at(path, follow),
         };
+        // Until the description holds write access of its own.
+        let made = on.as_mut().and_then(|found| found.making.take());
         let on = match on {
-            Some(found) => OnMount {
-                pin: found.pin,
-                held: Some(found.mount),
-                copied: None,
-            },
+            Some(found) => OnMount::on(Some(found.mount), found.pin.map(|pin| pin.unique())),
             None => OnMount::at(&*self.inner, path, follow),
         };
         if making && let Ok(stat) = inner.stat() {
@@ -2939,6 +2973,7 @@ impl HostFs for CoherentFs {
         .writing(flags)?;
         if later {
             let file = file.emptying(flags)?.opened(flags);
+            drop(made);
             // `handle_truncate`, after the open: at once where nobody was
             // asked.
             if !file.held.load(Ordering::SeqCst) {
@@ -2946,6 +2981,7 @@ impl HostFs for CoherentFs {
             }
             return Ok(Arc::new(file));
         }
+        drop(made);
         let file = file.opened(flags);
         if flags & O_TRUNC != 0
             && let Some(cache) = file.cache()

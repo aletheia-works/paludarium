@@ -231,6 +231,10 @@ pub fn mount_device(mounts: &[MountPoint], path: &[u8]) -> u64 {
         .max_by_key(|(_, m)| m.path.len())
         .map_or(1, |(i, _)| i as u64 + 1)
 }
+/// What an open does between its walk and the open itself
+/// ([`FileSystem::open_holding`]).
+pub type Hold<'a> =
+    &'a mut dyn FnMut(&[u8], &dyn Fn() -> Result<Option<FileStat>, Errno>) -> Result<u32, Errno>;
 pub trait FileSystem: HostFs {
     /// This filesystem seen by a process whose root is the directory at
     /// `root`, a resolved path from the machine's root ([`HostFs::root`]):
@@ -342,6 +346,19 @@ pub trait FileSystem: HostFs {
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
         Ok((self.open(path, flags, mode)?, None))
     }
+    /// [`Self::open_on_device`], which asks `hold` between its walk and the open
+    /// of what that came to: with the path it ended on, and what tells the file
+    /// there now, or none. The open goes on with the flags that gives.
+    fn open_holding(
+        &self,
+        path: &[u8],
+        _flags: u32,
+        mode: u32,
+        hold: Hold<'_>,
+    ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
+        let flags = hold(path, &|| Err(Errno::EIO))?;
+        self.open_on_device(path, flags, mode)
+    }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
     /// mountinfo shows.
     fn statfs_flags(&self, _path: &[u8]) -> u64 {
@@ -359,8 +376,19 @@ pub trait FileSystem: HostFs {
     }
     /// What keeps the mount holding `path` written to while it lasts, as a
     /// file open for writing holds Linux's (`mnt_get_write_access`), which
-    /// a remount read-only refuses (`EBUSY`).
-    fn mount_writer(&self, _path: &[u8], _follow: bool) -> Option<MountPin> {
+    /// a remount read-only refuses (`EBUSY`): `EROFS` where it is read-only.
+    fn mount_writer(&self, _path: &[u8], _follow: bool) -> Result<Option<MountPin>, Errno> {
+        Ok(None)
+    }
+    /// Whether a file or directory with no name left is still in use, as
+    /// Linux's `s_remove_count` tells of a superblock.
+    fn removed_in_use(&self) -> bool {
+        false
+    }
+    /// Keeps the file at `path` (its last link followed with `follow`) in use
+    /// while this lasts, once it has no name left too: `None` for one that
+    /// the kernel does not keep itself.
+    fn kept_file(&self, _path: &[u8], _follow: bool) -> Option<KeptFile> {
         None
     }
     /// The path of the file numbered `inode` on the in-memory file system
@@ -436,6 +464,12 @@ struct Node {
 /// `SHORT_SYMLINK_LEN`: a symbolic link whose target and NUL are no longer
 /// is kept in its inode, a longer one in a page.
 const SHORT_SYMLINK_LEN: usize = 128;
+/// What keeps a file or directory of a [`MemFs`] in use where no handle does
+/// ([`FileSystem::kept_file`]).
+#[derive(Clone)]
+pub struct KeptFile {
+    _node: Arc<dyn std::any::Any + Send + Sync>,
+}
 /// An inode's part of its file system's [`Usage`], given back when it goes.
 struct Charge {
     usage: Arc<Usage>,
@@ -451,6 +485,7 @@ impl Charge {
             usage.free_inode();
             return Err(e);
         }
+        usage.files.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             usage: Arc::clone(usage),
             pages,
@@ -459,6 +494,7 @@ impl Charge {
     /// The root's inode, which a new file system, without limits yet, has.
     fn root(usage: &Arc<Usage>) -> Self {
         usage.add_inode();
+        usage.files.fetch_add(1, Ordering::SeqCst);
         Self {
             usage: Arc::clone(usage),
             pages: 0,
@@ -474,6 +510,7 @@ impl Charge {
 }
 impl Drop for Charge {
     fn drop(&mut self) {
+        self.usage.files.fetch_sub(1, Ordering::SeqCst);
         self.usage.free_inode();
         self.usage.free_pages(self.pages);
     }

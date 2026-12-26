@@ -188,6 +188,9 @@ pub(crate) struct Closing {
     file: Option<Arc<dyn FileHandle>>,
     /// For a FIFO, the mount it was opened on.
     mount: Option<paludarium_vfs::HeldMount>,
+    /// What keeps the file and its mount in use, for a FIFO's description or a
+    /// file exec opened by its path.
+    in_use: crate::page_cache::InUse,
     device: u64,
     node: FileStat,
     writing: bool,
@@ -221,20 +224,8 @@ impl Closing {
         if !reported_open() {
             return None;
         }
-        Some(Self::open(caches, fs, whole, path, device, node, flags))
-    }
-    /// [`opened`](Self::opened), for an open known to be the guest's.
-    pub(crate) fn open(
-        caches: &Arc<PageCaches>,
-        fs: &Arc<dyn FileSystem>,
-        whole: &Arc<paludarium_vfs::NamespacedFs>,
-        path: &[u8],
-        device: u64,
-        node: &FileStat,
-        flags: u32,
-    ) -> Self {
         let place = caches.keep_place(fs, whole, (device, node.inode), path);
-        Self::open_at(caches, fs, place, device, node, flags)
+        Some(Self::open_at(caches, fs, place, device, node, flags))
     }
     /// Another open of this file's dentry, as through `/proc/self/fd`, with
     /// `flags`: none for an open the kernel makes on its own account.
@@ -256,11 +247,18 @@ impl Closing {
             &node,
             flags,
         );
-        Some(again.on(self.mount.clone()))
+        let mut again = again.on(self.mount.clone());
+        again.in_use.clone_from(&self.in_use);
+        Some(again)
     }
     /// This open, of a FIFO on `mount`.
     pub(crate) fn on(mut self, mount: Option<paludarium_vfs::HeldMount>) -> Self {
         self.mount = mount;
+        self
+    }
+    /// This open, which keeps `in_use` what its lookup found.
+    pub(crate) fn holding(mut self, in_use: crate::page_cache::InUse) -> Self {
+        self.in_use = in_use;
         self
     }
     /// The mount the FIFO was opened on.
@@ -329,6 +327,7 @@ impl Closing {
         let place = caches.keep_place(fs, whole, (device, node.inode), path);
         let mut closing = Self::unopened(caches, fs, place, device, node, 0);
         closing.file = file;
+        closing.in_use = crate::page_cache::InUse::at(&**fs, path);
         closing.ask_exec();
         closing
     }
@@ -402,6 +401,7 @@ impl Closing {
             place,
             file: None,
             mount: None,
+            in_use: Default::default(),
             device,
             node: *node,
             writing: paludarium_host::fs::lets_write(flags),

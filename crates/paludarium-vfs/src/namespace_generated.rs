@@ -157,10 +157,12 @@ pub struct GeneratedAt {
     /// own, and what the kernel keeps of it.
     pub instance: u64,
     pub kept: Option<Kept>,
-    /// The mount it is on: its ID, its flags ([`mount_flags`]), whether it
-    /// or its superblock is read-only, and whether it is one the kernel itself has its files
-    /// on from start-up ([`GeneratedSource::shallow`]).
+    /// The mount it is on: its ID, its unique ID, its flags
+    /// ([`mount_flags`]), whether it or its superblock is read-only, and
+    /// whether it is one the kernel itself has its files on from start-up
+    /// ([`GeneratedSource::shallow`]).
     pub mount: u64,
+    pub unique: u64,
     pub flags: u32,
     pub read_only: ReadOnly,
     pub kernel_own: bool,
@@ -631,7 +633,7 @@ impl NamespacedFs {
         entry.parent = id;
         entry.point = [&b"/\0"[..], id.to_string().as_bytes()].concat();
         let point = entry.point.clone();
-        let pin = MountPin::new(&entry.token, false);
+        let pin = MountPin::new(&entry.token);
         self.table.update(|entries| {
             entries.push(entry);
             Ok(())
@@ -826,7 +828,7 @@ impl NamespacedFs {
         let numbers = &self.table.numbers;
         let names = source.backing.clone();
         let holds = names.map_or(Holds::Nothing, Holds::Generated);
-        Entry {
+        let entry = Entry {
             token: Token::new(Numbers::take(&numbers.ids, 21), numbers, holds, state),
             parent,
             point,
@@ -841,7 +843,9 @@ impl NamespacedFs {
             hidden: false,
             start_up: false,
             backing: Backing::Generated(Arc::new(GeneratedFs(source))),
-        }
+        };
+        entry.tell_shown();
+        entry
     }
     /// The mounts Linux has from start-up of the kernel's own files:
     /// `proc` on `/proc`, `devices` on `/dev`, `pts` on `/dev/pts` and
@@ -981,7 +985,7 @@ impl NamespacedFs {
     pub fn pin_on(&self, unique: u64) -> Option<MountPin> {
         let entries = self.table.snapshot();
         let e = entries.iter().find(|e| e.token.unique == unique)?;
-        Some(MountPin::new(&e.token, false))
+        Some(MountPin::new(&e.token))
     }
     /// The file of the kernel's at `place` on the mount `e`, if `e` shows
     /// those.
@@ -996,6 +1000,7 @@ impl NamespacedFs {
                 instance: fs.0.instance,
                 kept: fs.0.kept.clone(),
                 mount: e.id(),
+                unique: e.token.unique,
                 flags: e.flags,
                 read_only: e.read_only(),
                 kernel_own: fs.0.shallow,
@@ -1006,16 +1011,27 @@ impl NamespacedFs {
             _ => None,
         }
     }
+    fn kernels_own_in<'a>(entries: &'a [Entry], base: &[u8]) -> Option<&'a Entry> {
+        entries.iter().find(|e| {
+            matches!(&e.backing, Backing::Generated(fs)
+                if fs.0.shallow && fs.0.instance == 0 && fs.0.is_machine_path(base))
+        })
+    }
+    /// The kernel's own mount in this namespace of the file system it has at
+    /// `base` (`/proc`), whatever is mounted over it now, with no walk.
+    #[must_use]
+    pub fn kernels_own(&self, base: &[u8]) -> Option<HeldMount> {
+        let entries = self.table.snapshot();
+        let e = Self::kernels_own_in(&entries, base)?;
+        Some(HeldMount(Arc::clone(&e.token) as Arc<dyn Pinned>))
+    }
     /// The kernel's own mount of the file system it has at `base` (`/proc`),
     /// whatever is mounted over it now: its flags, whether it is read-only
     /// and its superblock's other flags; none once it is unmounted.
     #[must_use]
     pub fn kernels_own_flags(&self, base: &[u8]) -> Option<(u32, ReadOnly, u64)> {
         let entries = self.table.snapshot();
-        let e = entries.iter().find(|e| {
-            matches!(&e.backing, Backing::Generated(fs)
-                if fs.0.shallow && fs.0.instance == 0 && fs.0.is_machine_path(base))
-        })?;
+        let e = Self::kernels_own_in(&entries, base)?;
         let common = e.token.state.common.load(Ordering::SeqCst);
         Some((e.flags, e.read_only(), common))
     }

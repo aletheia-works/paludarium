@@ -154,8 +154,16 @@ say "perf_throttle ended with $status after $((SECONDS - started)) s: $(grep -aE
 if [ $status -ne 0 ]; then
   # The kernel tells of a lockup only some time after it began, minutes at worst,
   # and may tell of another task's first: wait for the guest's own, as LOCKED in
-  # differences.py does.
-  for _ in $(seq 180); do
+  # differences.py does. Only a run that ended out of time, as OUT_OF_TIME there
+  # says, can be one.
+  waits=1
+  if [ $status -eq 124 ] || [ $status -eq 137 ] ||
+    grep -qaE 'timed out|out of its [0-9]+ seconds|out of time' /vm/logs/perf_throttle.log; then
+    waits=180
+  fi
+  sudo -n dmesg | grep -qaF "$mark" ||
+    say "perf_throttle: the kernel's messages have no line of its start, so a lockup would look like a difference"
+  for _ in $(seq $waits); do
     sudo -n dmesg | sed "1,/$mark/d" > /vm/logs/perf_throttle.dmesg
     grep -qaE 'soft lockup - CPU#[0-9]+ stuck for [0-9]+s! \[perf:[0-9]+\]' /vm/logs/perf_throttle.dmesg && break
     sleep 1

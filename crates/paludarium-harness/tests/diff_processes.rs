@@ -2126,6 +2126,8 @@ mod linux {
         // It asks as root for what CAP_BPF and CAP_SYS_ADMIN give. Master looks
         // at the descriptor before a negative position (697f252a941c).
         read_write_order => ("read-write-order", "read-write-order", root, latest),
+        // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        remount_in_use => ("remount-in-use", "remount-in-use", root),
         // Mounts, and becomes another user.
         rename_dots => ("rename-dots", "rename-dots", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);

@@ -273,6 +273,17 @@ impl MountedFs {
         }
         Ok((current, true))
     }
+    /// The walk of an open of `p` with the flags `f`: the path it opens or
+    /// makes, and whether a file is there.
+    fn opening(&self, p: &[u8], f: u32) -> Result<(Vec<u8>, bool), Errno> {
+        if f & (64 | 65536) == 64 | 65536 {
+            return Err(Errno::EINVAL);
+        }
+        if f & 192 == 192 && self.resolve_end(p, false, Last::There).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        self.resolve_end(p, f & 131072 == 0, Last::opened(f))
+    }
 }
 /// Whether the mount point `root` is below `above`, not `above` itself.
 fn covered(root: &[u8], above: &[u8]) -> bool {
@@ -333,13 +344,17 @@ impl FileSystem for MountedFs {
         f: u32,
         m: u32,
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
-        if f & (64 | 65536) == 64 | 65536 {
-            return Err(Errno::EINVAL);
-        }
-        if f & 192 == 192 && self.resolve_end(p, false, Last::There).is_ok() {
-            return Err(Errno::EEXIST);
-        }
-        let (p, _) = self.resolve_end(p, f & 131072 == 0, Last::opened(f))?;
+        self.open_holding(p, f, m, &mut |_, _| Ok(f))
+    }
+    fn open_holding(
+        &self,
+        p: &[u8],
+        f: u32,
+        m: u32,
+        hold: Hold<'_>,
+    ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
+        let (p, there) = self.opening(p, f)?;
+        let f = hold(&p, &|| there.then(|| self.raw_metadata(&p)).transpose())?;
         let device = self.device_of(&p);
         let (_, fs, p) = self.route(&p)?;
         Ok((fs.open(&p, f, m)?, Some(device)))

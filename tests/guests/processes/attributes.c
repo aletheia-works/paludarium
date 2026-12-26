@@ -436,6 +436,155 @@ static int first_init(void) {
     failed |= umount2("proc", MNT_DETACH);
     return rmdir("proc") || failed;
 }
+/* A setting of the network namespace it was opened in, for one who has another. */
+static int setting(void) {
+    int fd = unshare(CLONE_NEWNET) ? -1 : open("/proc/sys/net/ipv4/ip_forward", O_RDONLY);
+    /* The open file alone does not keep its namespace, whose files would soon be gone (ENOENT). */
+    int kept = open("/proc/self/ns/net", O_RDONLY), directory = open("/proc/sys/net/ipv4", O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || directory < 0 || kept < 0 || nobodys() || prctl(PR_SET_DUMPABLE, 1) || unshare(CLONE_NEWUSER | CLONE_NEWNET))
+        return 1;
+    whose("setting", fd);
+    /* Root there, which the owner of the file is not. */
+    int map = open("/proc/self/uid_map", O_WRONLY);
+    if (write(map, "0 65534 1", 9) != 9) return 2;
+    whose("setting as root", fd);
+    whose("directory as root", directory);
+    const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
+    printf("setting as root:");
+    say("given", do_times(fd, NULL, given, 0));
+    printf("\n");
+    return 0;
+}
+
+/* A message of rtnetlink; `body` is of words, as this machine has them. */
+static int link_message(unsigned type, const unsigned *body, unsigned words) {
+    unsigned message[32] = {16 + 4 * words, type, 1, 0}, answer[64] = {0};
+    memcpy(message + 4, body, 4 * words);
+    int fd = socket(AF_NETLINK, SOCK_RAW, 0);
+    int failed = send(fd, message, message[0], 0) != (long)message[0] || recv(fd, answer, sizeof answer, 0) < 20;
+    close(fd);
+    return failed || answer[4];
+}
+/* A veth `va` whose other end is `vb`, and its end. */
+enum { NEW = 16 | 0x605 << 16, DELETE = 17 | 5 << 16, NAME = 7 | 3 << 16, VA = 0x6176, VB = 0x6276 };
+static int new_device(void) {
+    static const unsigned made[] = {0, 1000, 0, 0, NAME, VA, 48 | 18 << 16, 9 | 1 << 16, 0x68746576, 0,
+                                    32 | 2 << 16, 28 | 1 << 16, 0, 1001, 0, 0, NAME, VB};
+    return link_message(NEW, made, COUNT(made));
+}
+static int remove_device(void) {
+    static const unsigned gone[] = {0, 1000, 0, 0};
+    return link_message(DELETE, gone, COUNT(gone));
+}
+/* Settings of a network device: once it is gone, or left in another namespace. */
+static int of_device(const char *label, int removes) {
+    static const char *const paths[] = {"/proc/sys/net/ipv4/conf/va/forwarding", "/proc/sys/net/ipv4/neigh/va/app_solicit",
+                                        "/proc/sys/net/ipv4/conf/va", "/proc/sys/net/ipv4/neigh/va"};
+    if (unshare(CLONE_NEWNET) || new_device()) return 1;
+    int fds[COUNT(paths)];
+    for (unsigned i = 0; i < COUNT(paths); i++)
+        if ((fds[i] = open(paths[i], O_RDONLY)) < 0) return 2;
+    /* A device that is not removed lives on in its namespace, which `kept` keeps. */
+    int kept = open("/proc/self/ns/net", O_RDONLY);
+    if (kept < 0 || (removes ? remove_device() : unshare(CLONE_NEWNET))) return 3;
+    for (int who = 0; who < 2; who++) {
+        if (who && nobodys()) return 4;
+        for (unsigned i = 0; i < COUNT(paths); i++) {
+            const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
+            char what[64];
+            snprintf(what, sizeof what, "%s %d %u", label, who, i);
+            whose(what, fds[i]);
+            printf("%s:", what);
+            say("given", do_times(fds[i], NULL, given, 0));
+            say("read", told(syscall(SYS_faccessat2, fds[i], "", R_OK, AT_EMPTY_PATH)));
+            say("write", told(syscall(SYS_faccessat2, fds[i], "", W_OK, AT_EMPTY_PATH)));
+            struct stat now;
+            if (!removes) say("kept", fstat(fds[i], &now) ? -errno : now.st_mtime == SECONDS + 2);
+            printf("\n");
+        }
+    }
+    return 0;
+}
+static int removed(void) {
+    return of_device("removed", 1);
+}
+static int left(void) {
+    return of_device("left", 0);
+}
+
+/* Every call on open files of /proc/sys, by the descriptor and by its link, once what they were opened in is
+   another's or gone. Root sets the time of files of its own network namespace alone. */
+enum { HERE, LEFT, REMOVED, ENDED, SPACES, USER_SPACE, MAPPED, STATES };
+static const char *const states[] = {"here", "left", "removed", "ended", "spaces", "user", "mapped"};
+static const struct { const char *path; int own; } settings[] = {
+    {"net", 0}, {"net/ipv4", 1}, {"net/ipv4/ip_forward", 1}, {"net/ipv4/conf/va", 1},
+    {"net/ipv4/conf/va/forwarding", 1}, {"net/ipv4/neigh/va/app_solicit", 1},
+    {"user", 0}, {"user/max_net_namespaces", 0}, {"kernel", 0}, {"kernel/hostname", 0},
+    {"kernel/shmmax", 0}, {"kernel/pid_max", 0}, {"kernel/threads-max", 0}, {"fs/mqueue/msg_max", 0},
+};
+static void every_call(int state, const char *who, unsigned i, int fd, int written) {
+    const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
+    const int times = settings[i].own || strcmp(who, "root");
+    struct file f = {.name = settings[i].path, .fd = fd};
+    snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", fd);
+    for (int way = 0; way < WAYS; way += BY_LINK) {
+        printf("%s %s %s %s:", states[state], who, settings[i].path, ways[way]);
+        printf(" %d", change_mode(&f, way, 0644));
+        printf("/%d", change_owner(&f, way, -1, -1));
+        printf("/%d", change_owner(&f, way, 0, 0));
+        printf("/%d", change_owner(&f, way, 1, 2));
+        if (times) {
+            printf(" %d", change_times(&f, way, NULL));
+            printf("/%d", change_times(&f, way, given));
+        } else
+            printf(" -/-");
+        printf(" %d", get(&f, way, "user.t"));
+        printf("/%d", set(&f, way, "plain", "abc", 0));
+        printf("/%d", set(&f, way, "user.t", "abc", 0));
+        printf("/%d", drop(&f, way, "user.t"));
+        for (int may = R_OK; may; may = may == R_OK ? W_OK : 0)
+            printf("%c%d", may == R_OK ? ' ' : '/',
+                   way == BY_FD ? told(syscall(SYS_faccessat2, fd, "", may, AT_EMPTY_PATH)) : told(access(f.link, may)));
+        printf("\n");
+    }
+    char bytes[64];
+    long count = pread(fd, bytes, sizeof bytes, 0);
+    printf("%s %s %s read: %d", states[state], who, settings[i].path, count < 0 ? -errno : count > 0);
+    if (written >= 0) say("write", told(write(written, "1", 1) - 1));
+    printf("\n");
+}
+static int held(int state) {
+    int fds[COUNT(settings)];
+    if (unshare(CLONE_NEWNET) || new_device()) return 1;
+    for (unsigned i = 0; i < COUNT(settings); i++) {
+        char path[96];
+        snprintf(path, sizeof path, "/proc/sys/%s", settings[i].path);
+        if ((fds[i] = open(path, O_RDONLY)) < 0) return 2;
+    }
+    int written = open("/proc/sys/net/ipv4/conf/va/forwarding", O_RDWR), kept = open("/proc/self/ns/net", O_RDONLY);
+    if (written < 0 || kept < 0) return 3;
+    if (state == ENDED) close(kept);
+    if ((state == LEFT || state == ENDED) && unshare(CLONE_NEWNET)) return 4;
+    if (state == REMOVED && remove_device()) return 5;
+    if (state == SPACES && unshare(CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS)) return 6;
+    /* The kernel ends it a little later. */
+    if (state == ENDED)
+        for (int tries = 0; tries < 1000 && !syscall(SYS_faccessat2, fds[1], "", F_OK, AT_EMPTY_PATH); tries++) usleep(10000);
+    if (state < USER_SPACE)
+        for (unsigned i = 0; i < COUNT(settings); i++) every_call(state, "root", i, fds[i], i == 4 ? written : -1);
+    if (nobodys() || prctl(PR_SET_DUMPABLE, 1)) return 7;
+    if (state >= USER_SPACE && unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS)) return 8;
+    if (state == MAPPED && write(open("/proc/self/uid_map", O_WRONLY), "0 65534 1", 9) != 9) return 9;
+    for (unsigned i = 0; i < COUNT(settings); i++) every_call(state, "nobody", i, fds[i], i == 4 ? written : -1);
+    return 0;
+}
+static int here(void) { return held(HERE); }
+static int moved(void) { return held(LEFT); }
+static int without_device(void) { return held(REMOVED); }
+static int without_network(void) { return held(ENDED); }
+static int other_spaces(void) { return held(SPACES); }
+static int other_user(void) { return held(USER_SPACE); }
+static int other_root(void) { return held(MAPPED); }
 
 /* Which of two faults a call tells of. */
 static void both_wrong(void) {
@@ -478,7 +627,9 @@ int main(int argc, char **argv) {
     int missed = first == 3 && remember();
     if (!first) {
         both_wrong();
-        missed |= apart(directories) | apart(reused) | apart(first_init);
+        missed |= apart(directories) | apart(reused) | apart(first_init) | apart(setting) | apart(removed) | apart(left);
+        missed |= apart(here) | apart(moved) | apart(without_device) | apart(without_network);
+        missed |= apart(other_spaces) | apart(other_user) | apart(other_root);
     }
     for (unsigned who = 0; who < COUNT(callers); who++)
         for (unsigned part = first; part < end; part++) {

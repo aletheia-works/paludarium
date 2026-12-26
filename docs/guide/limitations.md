@@ -2374,12 +2374,11 @@ still follow 7.0 and are moving to master
   The extended attributes of what a `cwd`, `root` or `map_files` link of `/proc`
   leads to are not reached by the link itself: reading one finds none, and a
   change is `EOPNOTSUPP`, where Linux takes those of the file (in progress).
-  Three more differences of attributes in `/proc` are in progress. A new time
-  and an extended attribute by a descriptor of a file or directory of
-  `/proc/sys`, or by its link, go by its path as the caller finds it, not by
-  what was opened, which may be of another network namespace or of a device
-  that is gone. An extended attribute by a descriptor of a file of `/proc` asks
-  the mode the file was opened with, not one changed since. And
+  Three more differences of attributes in `/proc` are in progress. An extended
+  attribute by a descriptor of a file of `/proc` asks the mode the file was
+  opened with, not one changed since. `fstat` still shows an open file or directory of
+  `/proc/sys/net` whose device or network namespace is gone, where Linux gives
+  `ENOENT`. And
   `getxattrat` and its kind with an empty path, from a working directory in a
   `proc` mounted elsewhere than `/proc`, answer as for an ordinary directory.
   `fspick` through a link of `/proc` into another mount namespace

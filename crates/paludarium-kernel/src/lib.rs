@@ -16,6 +16,8 @@ mod admin;
 mod arguments;
 #[cfg(test)]
 mod attribute_kinds_tests;
+#[cfg(test)]
+mod attribute_settings_tests;
 mod aux_clocks;
 mod coredump;
 mod cpuinfo;

@@ -8878,6 +8878,10 @@ mod shm {
         }
         let link = format!("/proc/self/fd/{fd}");
         assert!(may(&mut k, &mut t, &m, &link, 2, true));
+        // The open setting alone does not keep its network namespace.
+        m.write(GuestAddr(PATH), b"/proc/self/ns/net\0").unwrap();
+        let kept = syscall(&mut k, &mut t, &m, 2, [PATH, 0, 0, 0, 0, 0]);
+        assert!(kept < 1 << 63, "{}", kept as i64);
         assert_eq!(syscall(&mut k, &mut t, &m, 272, [NEW, 0, 0, 0, 0, 0]), 0);
         assert!(may(&mut k, &mut t, &m, FORWARD, 2, true));
         assert!(!may(&mut k, &mut t, &m, &link, 2, true));

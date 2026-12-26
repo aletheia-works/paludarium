@@ -1986,21 +1986,44 @@ pub(crate) fn permission(
     mode: u64,
 ) -> Result<(), Errno> {
     match setting(c, entry) {
-        None if mode & 2 != 0 => Err(Errno::EACCES),
-        None => Ok(()),
+        None => directory_permission(mode),
         Some((value, writers)) => allows(&value, &writers, credentials, mode),
     }
 }
 
+/// Whether what the open file or directory `file` of `/proc/sys` shows is
+/// gone, asked in the network namespace it was opened in, wherever the caller
+/// is now: `None` for any other file.
+pub(crate) fn opened_gone(file: &dyn FileHandle) -> Option<bool> {
+    let file = file.as_any()?;
+    if let Some(directory) = file.downcast_ref::<crate::proc::OwnDirectory>() {
+        return directory.settings_gone();
+    }
+    let file = file.downcast_ref::<SettingFile>()?;
+    Some(matches!(&file.value, Value::Net(net) if net.file().is_err()))
+}
 /// [`permission`] for the open `file`, by the namespaces it was opened in;
-/// `None` if it is not a setting.
+/// `None` if it is none of `/proc/sys`. Those of a network device go with it,
+/// and those of a network namespace with that (`ENOENT`).
 pub(crate) fn opened_permission(
     file: &Arc<dyn FileHandle>,
     credentials: &crate::credentials::Credentials,
     mode: u64,
 ) -> Option<Result<(), Errno>> {
-    let file = file.as_any()?.downcast_ref::<SettingFile>()?;
+    if opened_gone(&**file)? {
+        return Some(Err(Errno::ENOENT));
+    }
+    let Some(file) = file.as_any()?.downcast_ref::<SettingFile>() else {
+        return Some(directory_permission(mode));
+    };
     Some(allows(&file.value, &file.writers, credentials, mode))
+}
+/// `proc_sys_permission` of a directory, whose mode is 0555 for root too.
+fn directory_permission(mode: u64) -> Result<(), Errno> {
+    if mode & 2 != 0 {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
 }
 
 fn allows(
@@ -2567,10 +2590,8 @@ pub(crate) fn open(
         if crate::files::opens_to_write(flags) {
             return Err(Errno::EISDIR);
         }
-        return Ok(Arc::new(crate::proc::OwnDirectory::opened(
-            flags,
-            stat(c, entry),
-        )));
+        let directory = crate::proc::OwnDirectory::opened(flags, stat(c, entry));
+        return Ok(Arc::new(directory.of_settings(directory_gone(c, entry))));
     };
     // Mode 0200: `test_perm` gives root the owner's bits, which do not let
     // it read, and everyone else none.
@@ -2666,13 +2687,13 @@ fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
         // `net_ctl_permissions`: whoever has `CAP_NET_ADMIN` over the
         // namespace has the owner's bits, and so has root (`test_perm`).
         Entry::Net(file) => (
-            Value::Net(NetFile {
+            Value::Net(OpenNet {
                 file,
-                network: c.network()?,
+                network: Arc::downgrade(&c.network()?),
                 host: Arc::clone(c.shared_host),
                 hub: Arc::clone(&c.files.readiness),
             }),
-            Writers::NetAdmin(Arc::clone(&c.group.namespaces(c.tid).net)),
+            Writers::NetAdmin(c.group.namespaces(c.tid).net.owner_shared()),
         ),
         Entry::Fanotify(file) => (
             Value::Fanotify(Arc::clone(&c.files.caches.notify.fan), file),
@@ -2710,8 +2731,8 @@ enum Writers {
     /// namespace that owns this IPC namespace (`ipc_permissions` for the
     /// `*_next_id` files).
     Restorer(Arc<Namespace>),
-    /// Root, or whoever has `CAP_NET_ADMIN` over the user namespace that
-    /// owns this network namespace (`net_ctl_permissions`).
+    /// Root, or whoever has `CAP_NET_ADMIN` over this user namespace, which
+    /// owns the network namespace (`net_ctl_permissions`).
     NetAdmin(Arc<Namespace>),
     /// The root of the user namespace that owns this PID namespace, or
     /// whoever has `CAP_SYS_ADMIN` over it (`pid_table_root_permissions`).
@@ -2766,7 +2787,7 @@ impl Writers {
     fn net_admin(&self, credentials: &crate::credentials::Credentials) -> bool {
         const CAP_NET_ADMIN: u64 = 1 << 12;
         match self {
-            Self::NetAdmin(net) => credentials.capable_in(CAP_NET_ADMIN, net.owner()),
+            Self::NetAdmin(owner) => credentials.capable_in(CAP_NET_ADMIN, owner),
             _ => false,
         }
     }
@@ -2813,7 +2834,7 @@ enum Value {
     /// One no write changes, with the machine whose `boot_id` it may show
     /// and the host that draws a UUID.
     Constant(Constant, Arc<Machine>, Arc<dyn paludarium_host::Host>),
-    Net(NetFile),
+    Net(OpenNet),
     /// The machine's `vm.drop_caches`, which drops from its caches.
     DropCaches(Arc<Machine>, Arc<crate::page_cache::PageCaches>),
     /// The `kernel.pid_max` of the PID namespace of who opened it.
@@ -2835,8 +2856,60 @@ enum Value {
     User(Arc<Ledger>, Arc<Namespace>, Item),
 }
 
-/// A file of `/proc/sys/net` as opened: of the opener's network
-/// namespace, whose devices have the settings and follow them.
+/// What tells whether the directory `entry` that the caller opens is gone:
+/// one in `/proc/sys/net`, which is itself of none, with its network
+/// namespace, which it does not keep, and one of a device with the device.
+fn directory_gone(c: &Context<'_>, entry: Entry) -> crate::proc::LiveGone {
+    let (network, device) = match entry {
+        Entry::Directory(directory) if directory.net() && !matches!(directory, Directory::Net) => {
+            let device = match directory {
+                Directory::Device4(Target::Device(index))
+                | Directory::Device6(Target::Device(index))
+                | Directory::NeighOf(_, Some(index)) => Some(index),
+                _ => None,
+            };
+            (c.network().map(|network| Arc::downgrade(&network)), device)
+        }
+        _ => (None, None),
+    };
+    Arc::new(move || {
+        let Some(network) = &network else {
+            return false;
+        };
+        let Some(network) = network.upgrade() else {
+            return true;
+        };
+        device.is_some_and(|index| network.devices().by_index(index).is_none())
+    })
+}
+
+/// A file of `/proc/sys/net` as opened: of the opener's network namespace,
+/// which it does not keep.
+struct OpenNet {
+    file: Net,
+    network: Weak<crate::inet::Network>,
+    host: Arc<dyn paludarium_host::Host>,
+    hub: Arc<ReadinessHub>,
+}
+impl OpenNet {
+    /// The file for one call, or `ENOENT` once its network namespace or
+    /// device is gone.
+    fn file(&self) -> Result<NetFile, Errno> {
+        let file = NetFile {
+            file: self.file,
+            network: self.network.upgrade().ok_or(Errno::ENOENT)?,
+            host: Arc::clone(&self.host),
+            hub: Arc::clone(&self.hub),
+        };
+        if file.gone() {
+            return Err(Errno::ENOENT);
+        }
+        Ok(file)
+    }
+}
+
+/// The same for a call: the devices of the network namespace have the
+/// settings and follow them.
 struct NetFile {
     file: Net,
     network: Arc<crate::inet::Network>,
@@ -2845,6 +2918,20 @@ struct NetFile {
 }
 
 impl NetFile {
+    /// Whether it is a setting of a device that is no longer there.
+    fn gone(&self) -> bool {
+        let index = match self.file {
+            Net::Forwarding(Target::Device(index))
+            | Net::RpFilter(Target::Device(index))
+            | Net::DisableIpv6(Target::Device(index))
+            | Net::Forwarding6(Target::Device(index))
+            | Net::AcceptDad(Target::Device(index))
+            | Net::HopLimit(Target::Device(index))
+            | Net::Neigh(_, Some(index), _) => index,
+            _ => return false,
+        };
+        self.network.devices().by_index(index).is_none()
+    }
     /// What a write of `buf` at `position` to one of ICMP's limits sets, as
     /// `parse` reads it: none past the start (`proc_first_pos_non_zero_ignore`).
     fn icmp_parsed(
@@ -3224,7 +3311,7 @@ impl Value {
                 processes.recount_deadline(&**host);
                 line
             }
-            Self::Net(net) => net_line(&net.network, net.file),
+            Self::Net(net) => net_line(&net.file()?.network, net.file),
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
             Self::PidMax(pid) => line(pid.pid_max() as i32),
             Self::NsLastPid(processes) => {
@@ -3430,6 +3517,9 @@ impl SettingFile {
         if !paludarium_host::fs::lets_write(self.flags) {
             return Err(Errno::EBADF);
         }
+        if let Value::Net(net) = &self.value {
+            net.file()?;
+        }
         if !self.writers.allow(writer) {
             return Err(Errno::EPERM);
         }
@@ -3475,7 +3565,7 @@ impl SettingFile {
             return Ok(0);
         }
         if let Value::Net(net) = &self.value {
-            return net.take(buf, &mut position, net_admin);
+            return net.file()?.take(buf, &mut position, net_admin);
         }
         // `proc_do_rointvec`: all of it, wherever it is, and nothing moves.
         if let Value::Constant(..) = &self.value {
@@ -3526,6 +3616,10 @@ impl FileHandle for SettingFile {
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
         if !paludarium_host::fs::lets_read(self.flags) {
             return Err(Errno::EBADF);
+        }
+        // Also where there is nothing to read.
+        if let Value::Net(net) = &self.value {
+            net.file()?;
         }
         let mut position = self.position();
         if let Value::Uts(uts) = &self.value {

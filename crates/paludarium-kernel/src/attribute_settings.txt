@@ -1,0 +1,506 @@
+# state, caller, file, way: Linux 7.4's answers (attribute_settings_tests.rs): fchmod, fchown to no one, to root and
+# to another / futimens to now and to a time / fgetxattr, fsetxattr of `plain` and `user.t`, fremovexattr / read, write
+here root net fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+here root net link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+here root net read: -21
+here root net/ipv4 fd: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+here root net/ipv4 link: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+here root net/ipv4 read: -21
+here root net/ipv4/ip_forward fd: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+here root net/ipv4/ip_forward link: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+here root net/ipv4/ip_forward read: 1
+here root net/ipv4/conf/va fd: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+here root net/ipv4/conf/va link: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+here root net/ipv4/conf/va read: -21
+here root net/ipv4/conf/va/forwarding fd: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+here root net/ipv4/conf/va/forwarding link: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+here root net/ipv4/conf/va/forwarding read: 1 write 0
+here root net/ipv4/neigh/va/app_solicit fd: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+here root net/ipv4/neigh/va/app_solicit link: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+here root net/ipv4/neigh/va/app_solicit read: 1
+here root user fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+here root user link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+here root user read: -21
+here root user/max_net_namespaces fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root user/max_net_namespaces link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root user/max_net_namespaces read: 1
+here root kernel fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+here root kernel link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+here root kernel read: -21
+here root kernel/hostname fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root kernel/hostname link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root kernel/hostname read: 1
+here root kernel/shmmax fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root kernel/shmmax link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root kernel/shmmax read: 1
+here root kernel/pid_max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root kernel/pid_max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root kernel/pid_max read: 1
+here root kernel/threads-max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root kernel/threads-max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root kernel/threads-max read: 1
+here root fs/mqueue/msg_max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root fs/mqueue/msg_max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+here root fs/mqueue/msg_max read: 1
+here nobody net fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net read: -21
+here nobody net/ipv4 fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net/ipv4 link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net/ipv4 read: -21
+here nobody net/ipv4/ip_forward fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net/ipv4/ip_forward link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net/ipv4/ip_forward read: 1
+here nobody net/ipv4/conf/va fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net/ipv4/conf/va link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net/ipv4/conf/va read: -21
+here nobody net/ipv4/conf/va/forwarding fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net/ipv4/conf/va/forwarding link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net/ipv4/conf/va/forwarding read: 1 write -1
+here nobody net/ipv4/neigh/va/app_solicit fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net/ipv4/neigh/va/app_solicit link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody net/ipv4/neigh/va/app_solicit read: 1
+here nobody user fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody user link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody user read: -21
+here nobody user/max_net_namespaces fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody user/max_net_namespaces link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody user/max_net_namespaces read: 1
+here nobody kernel fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody kernel link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody kernel read: -21
+here nobody kernel/hostname fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody kernel/hostname link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody kernel/hostname read: 1
+here nobody kernel/shmmax fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody kernel/shmmax link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody kernel/shmmax read: 1
+here nobody kernel/pid_max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody kernel/pid_max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody kernel/pid_max read: 1
+here nobody kernel/threads-max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody kernel/threads-max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody kernel/threads-max read: 1
+here nobody fs/mqueue/msg_max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody fs/mqueue/msg_max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+here nobody fs/mqueue/msg_max read: 1
+left root net fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+left root net link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+left root net read: -21
+left root net/ipv4 fd: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+left root net/ipv4 link: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+left root net/ipv4 read: -21
+left root net/ipv4/ip_forward fd: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+left root net/ipv4/ip_forward link: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+left root net/ipv4/ip_forward read: 1
+left root net/ipv4/conf/va fd: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+left root net/ipv4/conf/va link: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+left root net/ipv4/conf/va read: -21
+left root net/ipv4/conf/va/forwarding fd: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+left root net/ipv4/conf/va/forwarding link: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+left root net/ipv4/conf/va/forwarding read: 1 write 0
+left root net/ipv4/neigh/va/app_solicit fd: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+left root net/ipv4/neigh/va/app_solicit link: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+left root net/ipv4/neigh/va/app_solicit read: 1
+left root user fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+left root user link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+left root user read: -21
+left root user/max_net_namespaces fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root user/max_net_namespaces link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root user/max_net_namespaces read: 1
+left root kernel fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+left root kernel link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+left root kernel read: -21
+left root kernel/hostname fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root kernel/hostname link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root kernel/hostname read: 1
+left root kernel/shmmax fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root kernel/shmmax link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root kernel/shmmax read: 1
+left root kernel/pid_max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root kernel/pid_max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root kernel/pid_max read: 1
+left root kernel/threads-max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root kernel/threads-max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root kernel/threads-max read: 1
+left root fs/mqueue/msg_max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root fs/mqueue/msg_max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+left root fs/mqueue/msg_max read: 1
+left nobody net fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net read: -21
+left nobody net/ipv4 fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net/ipv4 link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net/ipv4 read: -21
+left nobody net/ipv4/ip_forward fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net/ipv4/ip_forward link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net/ipv4/ip_forward read: 1
+left nobody net/ipv4/conf/va fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net/ipv4/conf/va link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net/ipv4/conf/va read: -21
+left nobody net/ipv4/conf/va/forwarding fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net/ipv4/conf/va/forwarding link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net/ipv4/conf/va/forwarding read: 1 write -1
+left nobody net/ipv4/neigh/va/app_solicit fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net/ipv4/neigh/va/app_solicit link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody net/ipv4/neigh/va/app_solicit read: 1
+left nobody user fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody user link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody user read: -21
+left nobody user/max_net_namespaces fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody user/max_net_namespaces link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody user/max_net_namespaces read: 1
+left nobody kernel fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody kernel link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody kernel read: -21
+left nobody kernel/hostname fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody kernel/hostname link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody kernel/hostname read: 1
+left nobody kernel/shmmax fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody kernel/shmmax link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody kernel/shmmax read: 1
+left nobody kernel/pid_max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody kernel/pid_max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody kernel/pid_max read: 1
+left nobody kernel/threads-max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody kernel/threads-max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody kernel/threads-max read: 1
+left nobody fs/mqueue/msg_max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody fs/mqueue/msg_max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+left nobody fs/mqueue/msg_max read: 1
+removed root net fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+removed root net link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+removed root net read: -21
+removed root net/ipv4 fd: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+removed root net/ipv4 link: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+removed root net/ipv4 read: -21
+removed root net/ipv4/ip_forward fd: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+removed root net/ipv4/ip_forward link: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+removed root net/ipv4/ip_forward read: 1
+removed root net/ipv4/conf/va fd: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+removed root net/ipv4/conf/va link: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+removed root net/ipv4/conf/va read: -21
+removed root net/ipv4/conf/va/forwarding fd: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+removed root net/ipv4/conf/va/forwarding link: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+removed root net/ipv4/conf/va/forwarding read: -2 write -2
+removed root net/ipv4/neigh/va/app_solicit fd: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+removed root net/ipv4/neigh/va/app_solicit link: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+removed root net/ipv4/neigh/va/app_solicit read: -2
+removed root user fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+removed root user link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+removed root user read: -21
+removed root user/max_net_namespaces fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root user/max_net_namespaces link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root user/max_net_namespaces read: 1
+removed root kernel fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+removed root kernel link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+removed root kernel read: -21
+removed root kernel/hostname fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root kernel/hostname link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root kernel/hostname read: 1
+removed root kernel/shmmax fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root kernel/shmmax link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root kernel/shmmax read: 1
+removed root kernel/pid_max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root kernel/pid_max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root kernel/pid_max read: 1
+removed root kernel/threads-max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root kernel/threads-max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root kernel/threads-max read: 1
+removed root fs/mqueue/msg_max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root fs/mqueue/msg_max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+removed root fs/mqueue/msg_max read: 1
+removed nobody net fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody net link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody net read: -21
+removed nobody net/ipv4 fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody net/ipv4 link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody net/ipv4 read: -21
+removed nobody net/ipv4/ip_forward fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody net/ipv4/ip_forward link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody net/ipv4/ip_forward read: 1
+removed nobody net/ipv4/conf/va fd: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+removed nobody net/ipv4/conf/va link: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+removed nobody net/ipv4/conf/va read: -21
+removed nobody net/ipv4/conf/va/forwarding fd: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+removed nobody net/ipv4/conf/va/forwarding link: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+removed nobody net/ipv4/conf/va/forwarding read: -2 write -2
+removed nobody net/ipv4/neigh/va/app_solicit fd: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+removed nobody net/ipv4/neigh/va/app_solicit link: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+removed nobody net/ipv4/neigh/va/app_solicit read: -2
+removed nobody user fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody user link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody user read: -21
+removed nobody user/max_net_namespaces fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody user/max_net_namespaces link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody user/max_net_namespaces read: 1
+removed nobody kernel fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody kernel link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody kernel read: -21
+removed nobody kernel/hostname fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody kernel/hostname link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody kernel/hostname read: 1
+removed nobody kernel/shmmax fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody kernel/shmmax link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody kernel/shmmax read: 1
+removed nobody kernel/pid_max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody kernel/pid_max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody kernel/pid_max read: 1
+removed nobody kernel/threads-max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody kernel/threads-max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody kernel/threads-max read: 1
+removed nobody fs/mqueue/msg_max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody fs/mqueue/msg_max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+removed nobody fs/mqueue/msg_max read: 1
+ended root net fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+ended root net link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+ended root net read: -21
+ended root net/ipv4 fd: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+ended root net/ipv4 link: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+ended root net/ipv4 read: -21
+ended root net/ipv4/ip_forward fd: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+ended root net/ipv4/ip_forward link: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+ended root net/ipv4/ip_forward read: -2
+ended root net/ipv4/conf/va fd: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+ended root net/ipv4/conf/va link: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+ended root net/ipv4/conf/va read: -21
+ended root net/ipv4/conf/va/forwarding fd: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+ended root net/ipv4/conf/va/forwarding link: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+ended root net/ipv4/conf/va/forwarding read: -2 write -2
+ended root net/ipv4/neigh/va/app_solicit fd: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+ended root net/ipv4/neigh/va/app_solicit link: -1/0/-1/-1 0/0 -2/-2/-2/-2 -2/-2
+ended root net/ipv4/neigh/va/app_solicit read: -2
+ended root user fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+ended root user link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+ended root user read: -21
+ended root user/max_net_namespaces fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root user/max_net_namespaces link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root user/max_net_namespaces read: 1
+ended root kernel fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+ended root kernel link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+ended root kernel read: -21
+ended root kernel/hostname fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root kernel/hostname link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root kernel/hostname read: 1
+ended root kernel/shmmax fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root kernel/shmmax link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root kernel/shmmax read: 1
+ended root kernel/pid_max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root kernel/pid_max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root kernel/pid_max read: 1
+ended root kernel/threads-max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root kernel/threads-max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root kernel/threads-max read: 1
+ended root fs/mqueue/msg_max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root fs/mqueue/msg_max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+ended root fs/mqueue/msg_max read: 1
+ended nobody net fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody net link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody net read: -21
+ended nobody net/ipv4 fd: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+ended nobody net/ipv4 link: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+ended nobody net/ipv4 read: -21
+ended nobody net/ipv4/ip_forward fd: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+ended nobody net/ipv4/ip_forward link: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+ended nobody net/ipv4/ip_forward read: -2
+ended nobody net/ipv4/conf/va fd: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+ended nobody net/ipv4/conf/va link: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+ended nobody net/ipv4/conf/va read: -21
+ended nobody net/ipv4/conf/va/forwarding fd: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+ended nobody net/ipv4/conf/va/forwarding link: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+ended nobody net/ipv4/conf/va/forwarding read: -2 write -2
+ended nobody net/ipv4/neigh/va/app_solicit fd: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+ended nobody net/ipv4/neigh/va/app_solicit link: -1/0/-1/-1 -2/-1 -2/-2/-2/-2 -2/-2
+ended nobody net/ipv4/neigh/va/app_solicit read: -2
+ended nobody user fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody user link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody user read: -21
+ended nobody user/max_net_namespaces fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody user/max_net_namespaces link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody user/max_net_namespaces read: 1
+ended nobody kernel fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody kernel link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody kernel read: -21
+ended nobody kernel/hostname fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody kernel/hostname link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody kernel/hostname read: 1
+ended nobody kernel/shmmax fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody kernel/shmmax link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody kernel/shmmax read: 1
+ended nobody kernel/pid_max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody kernel/pid_max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody kernel/pid_max read: 1
+ended nobody kernel/threads-max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody kernel/threads-max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody kernel/threads-max read: 1
+ended nobody fs/mqueue/msg_max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody fs/mqueue/msg_max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+ended nobody fs/mqueue/msg_max read: 1
+spaces root net fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+spaces root net link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+spaces root net read: -21
+spaces root net/ipv4 fd: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+spaces root net/ipv4 link: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+spaces root net/ipv4 read: -21
+spaces root net/ipv4/ip_forward fd: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+spaces root net/ipv4/ip_forward link: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+spaces root net/ipv4/ip_forward read: 1
+spaces root net/ipv4/conf/va fd: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+spaces root net/ipv4/conf/va link: -1/0/-1/-1 0/0 -95/-13/-13/-13 0/-13
+spaces root net/ipv4/conf/va read: -21
+spaces root net/ipv4/conf/va/forwarding fd: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+spaces root net/ipv4/conf/va/forwarding link: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+spaces root net/ipv4/conf/va/forwarding read: 1 write 0
+spaces root net/ipv4/neigh/va/app_solicit fd: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+spaces root net/ipv4/neigh/va/app_solicit link: -1/0/-1/-1 0/0 -95/-95/-95/-95 0/0
+spaces root net/ipv4/neigh/va/app_solicit read: 1
+spaces root user fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+spaces root user link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+spaces root user read: -21
+spaces root user/max_net_namespaces fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root user/max_net_namespaces link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root user/max_net_namespaces read: 1
+spaces root kernel fd: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+spaces root kernel link: -1/0/-1/-1 -/- -95/-13/-13/-13 0/-13
+spaces root kernel read: -21
+spaces root kernel/hostname fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root kernel/hostname link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root kernel/hostname read: 1
+spaces root kernel/shmmax fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root kernel/shmmax link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root kernel/shmmax read: 1
+spaces root kernel/pid_max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root kernel/pid_max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root kernel/pid_max read: 1
+spaces root kernel/threads-max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root kernel/threads-max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root kernel/threads-max read: 1
+spaces root fs/mqueue/msg_max fd: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root fs/mqueue/msg_max link: -1/0/-1/-1 -/- -95/-95/-95/-95 0/0
+spaces root fs/mqueue/msg_max read: 1
+spaces nobody net fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net read: -21
+spaces nobody net/ipv4 fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net/ipv4 link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net/ipv4 read: -21
+spaces nobody net/ipv4/ip_forward fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net/ipv4/ip_forward link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net/ipv4/ip_forward read: 1
+spaces nobody net/ipv4/conf/va fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net/ipv4/conf/va link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net/ipv4/conf/va read: -21
+spaces nobody net/ipv4/conf/va/forwarding fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net/ipv4/conf/va/forwarding link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net/ipv4/conf/va/forwarding read: 1 write -1
+spaces nobody net/ipv4/neigh/va/app_solicit fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net/ipv4/neigh/va/app_solicit link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody net/ipv4/neigh/va/app_solicit read: 1
+spaces nobody user fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody user link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody user read: -21
+spaces nobody user/max_net_namespaces fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody user/max_net_namespaces link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody user/max_net_namespaces read: 1
+spaces nobody kernel fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody kernel link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody kernel read: -21
+spaces nobody kernel/hostname fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody kernel/hostname link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody kernel/hostname read: 1
+spaces nobody kernel/shmmax fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody kernel/shmmax link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody kernel/shmmax read: 1
+spaces nobody kernel/pid_max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody kernel/pid_max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody kernel/pid_max read: 1
+spaces nobody kernel/threads-max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody kernel/threads-max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody kernel/threads-max read: 1
+spaces nobody fs/mqueue/msg_max fd: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody fs/mqueue/msg_max link: -1/0/-1/-1 -13/-1 -95/-13/-13/-13 0/-13
+spaces nobody fs/mqueue/msg_max read: 1
+user nobody net fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net read: -21
+user nobody net/ipv4 fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net/ipv4 link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net/ipv4 read: -21
+user nobody net/ipv4/ip_forward fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net/ipv4/ip_forward link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net/ipv4/ip_forward read: 1
+user nobody net/ipv4/conf/va fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net/ipv4/conf/va link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net/ipv4/conf/va read: -21
+user nobody net/ipv4/conf/va/forwarding fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net/ipv4/conf/va/forwarding link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net/ipv4/conf/va/forwarding read: 1 write -1
+user nobody net/ipv4/neigh/va/app_solicit fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net/ipv4/neigh/va/app_solicit link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody net/ipv4/neigh/va/app_solicit read: 1
+user nobody user fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody user link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody user read: -21
+user nobody user/max_net_namespaces fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody user/max_net_namespaces link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody user/max_net_namespaces read: 1
+user nobody kernel fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody kernel link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody kernel read: -21
+user nobody kernel/hostname fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody kernel/hostname link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody kernel/hostname read: 1
+user nobody kernel/shmmax fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody kernel/shmmax link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody kernel/shmmax read: 1
+user nobody kernel/pid_max fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody kernel/pid_max link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody kernel/pid_max read: 1
+user nobody kernel/threads-max fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody kernel/threads-max link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody kernel/threads-max read: 1
+user nobody fs/mqueue/msg_max fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody fs/mqueue/msg_max link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+user nobody fs/mqueue/msg_max read: 1
+mapped nobody net fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net read: -21
+mapped nobody net/ipv4 fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net/ipv4 link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net/ipv4 read: -21
+mapped nobody net/ipv4/ip_forward fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net/ipv4/ip_forward link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net/ipv4/ip_forward read: 1
+mapped nobody net/ipv4/conf/va fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net/ipv4/conf/va link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net/ipv4/conf/va read: -21
+mapped nobody net/ipv4/conf/va/forwarding fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net/ipv4/conf/va/forwarding link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net/ipv4/conf/va/forwarding read: 1 write -1
+mapped nobody net/ipv4/neigh/va/app_solicit fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net/ipv4/neigh/va/app_solicit link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody net/ipv4/neigh/va/app_solicit read: 1
+mapped nobody user fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody user link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody user read: -21
+mapped nobody user/max_net_namespaces fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody user/max_net_namespaces link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody user/max_net_namespaces read: 1
+mapped nobody kernel fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody kernel link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody kernel read: -21
+mapped nobody kernel/hostname fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody kernel/hostname link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody kernel/hostname read: 1
+mapped nobody kernel/shmmax fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody kernel/shmmax link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody kernel/shmmax read: 1
+mapped nobody kernel/pid_max fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody kernel/pid_max link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody kernel/pid_max read: 1
+mapped nobody kernel/threads-max fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody kernel/threads-max link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody kernel/threads-max read: 1
+mapped nobody fs/mqueue/msg_max fd: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody fs/mqueue/msg_max link: -1/0/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+mapped nobody fs/mqueue/msg_max read: 1

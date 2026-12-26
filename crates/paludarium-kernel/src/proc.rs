@@ -1892,7 +1892,13 @@ pub(crate) struct OwnDirectory {
     devices: bool,
     /// Its inode ([`Self::of_inode`]).
     inode: Option<Owner>,
+    /// Whether what it shows is gone, for one of `/proc/sys`
+    /// ([`Self::of_settings`]).
+    settings: Option<LiveGone>,
 }
+/// Whether the network namespace or device of a directory of `/proc/sys` is
+/// gone by now.
+pub(crate) type LiveGone = Arc<dyn Fn() -> bool + Send + Sync>;
 /// The owner of a process's directory as it is now.
 pub(crate) type LiveOwner = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
 /// How many descriptors a task has open now, or how many threads a process
@@ -1916,7 +1922,19 @@ impl OwnDirectory {
             threads: None,
             inode: None,
             devices: false,
+            settings: None,
         }
+    }
+    /// The same, of `/proc/sys`, which `gone` says is not there any more.
+    pub(crate) fn of_settings(self, gone: LiveGone) -> Self {
+        Self {
+            settings: Some(gone),
+            ..self
+        }
+    }
+    /// Whether what it shows is gone, or `None` for one not of `/proc/sys`.
+    pub(crate) fn settings_gone(&self) -> Option<bool> {
+        self.settings.as_ref().map(|gone| gone())
     }
     /// The same, not of `/proc` but `/dev` or `/dev/pts`, whose `lseek` is
     /// `dcache_dir_lseek`.

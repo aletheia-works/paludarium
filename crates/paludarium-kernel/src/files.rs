@@ -4000,9 +4000,8 @@ fn change_generated_file(
     paludarium_vfs::normalize_path(p)?;
     // A slash after a link's name goes on to the directory it leads to.
     let follow = follow || p.ends_with(b"/");
-    // An open file tells whose it is, but for one of `/proc/sys`, which goes
-    // by its path.
-    let stat = match opened.filter(|_| !p.starts_with(b"/proc/sys/")) {
+    // An open file tells whose it is, of the namespaces it was opened in.
+    let stat = match opened {
         Some(d) => descriptor_stat(c, d)?,
         None => generated_stat(c, p, follow)?.ok_or(Errno::ENOENT)?.0,
     };
@@ -4101,7 +4100,11 @@ fn change_generated_file(
             kernels_times(c, &target, opened, &stat, (touch, set))?;
             if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, None, None, mtime);
-            } else if crate::proc_nodes::times_kept(&target, !follow) {
+            } else if opened
+                .and_then(|d| crate::sysctl::opened_gone(&*d.file))
+                .map_or(sysctl || !target.starts_with(b"/proc/sys/"), |gone| !gone)
+                && crate::proc_nodes::times_kept(&target, !follow)
+            {
                 keep(crate::proc_nodes::Changed {
                     mtime_ns: mtime,
                     ..Default::default()
@@ -5347,7 +5350,8 @@ fn own_file_system_at(path: &[u8]) -> Option<u64> {
 }
 /// Whether the caller may use the file at `path`, which `stat` describes,
 /// in the ways of `mask`: a setting of `/proc/sys` by its own rule
-/// (`proc_sys_permission`), a process's own `fd` that is `opened` always
+/// (`proc_sys_permission`), `opened` as it was opened and `ENOENT` for one
+/// that is gone, a process's own `fd` that is `opened` always
 /// (`proc_fd_permission`: that of the task it was opened for, whose number
 /// another may have by now, which a path alone does not tell), and any other
 /// by its mode.
@@ -5359,8 +5363,14 @@ fn kernels_permission(
     mask: u32,
 ) -> Result<(), Errno> {
     let creds = &c.process.credentials;
-    if let Some(entry) = crate::sysctl::entry(c, path) {
-        return crate::sysctl::permission(c, entry, creds, u64::from(mask));
+    let setting = opened
+        .and_then(|d| crate::sysctl::opened_permission(&d.file, creds, u64::from(mask)))
+        .or_else(|| {
+            let entry = crate::sysctl::entry(c, path)?;
+            Some(crate::sysctl::permission(c, entry, creds, u64::from(mask)))
+        });
+    if let Some(allowed) = setting {
+        return allowed;
     }
     let pid = c.process.pid;
     let descriptors = crate::proc::dentry(path, pid, c.tid)
@@ -5397,7 +5407,9 @@ fn kernels_times(
 ) -> Result<(), Errno> {
     let creds = &c.process.credentials;
     match crate::permissions::times(creds, stat, touch, set) {
-        Err(Errno::EACCES) => {
+        Err(Errno::EACCES) | Ok(())
+            if touch && !crate::permissions::owner_or_capable(creds, stat) =>
+        {
             kernels_permission(c, path, opened, stat, crate::permissions::MAY_WRITE)
         }
         asked => asked,
@@ -18383,7 +18395,8 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
 /// descriptor when only the other one is. An open file of `/proc/net` is
 /// reached through its descriptor for a new mode or owner (`inode`), as its
 /// path may name that of another network namespace by now, and so is any
-/// file of a task, whose open file has its inode, for the times too. A
+/// file of a task, whose open file has its inode, for the times too, and so is an
+/// open setting or directory of `/proc/sys`, which keeps whose it is. A
 /// symbolic link itself whose name is gone, or another file's, is reached
 /// through its descriptor too. The link of the descriptor is looked up once: the proc file
 /// system its file is in may have no `self` for the caller.
@@ -18404,6 +18417,7 @@ fn reached_to_change(
     enter_own(&d);
     let any = d.file.as_any();
     if any.and_then(crate::proc::task_inode).is_some()
+        || crate::sysctl::opened_gone(&*d.file).is_some()
         || inode
             && (crate::seq::keeps(&*d.file) || proc_task_gone(&d) || left_behind(c, &d).is_some())
     {

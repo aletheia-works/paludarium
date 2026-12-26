@@ -159,9 +159,13 @@ struct State {
     /// Its driver could not give it what came for want of memory: of so
     /// many bytes, or with 0 of a limit no longer passed.
     starved: Option<usize>,
-    /// Its receiver may still hand bytes over, though the connection broke:
-    /// the guest reads those before it hears of that.
-    receiving: bool,
+    /// The error by which its sender found the connection broken, until its
+    /// receiver tells it ([`Stream::receiver_ends`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    breaking: Option<Errno>,
+    /// Its receiver has ended.
+    #[cfg(not(target_arch = "wasm32"))]
+    receiver_over: bool,
     /// Bytes go on coming, for which the storage of those received is kept
     /// when they are read, and goes on counting: to give it back and take it
     /// again for each piece takes longer than to read the piece. Its driver
@@ -295,7 +299,11 @@ impl State {
         } else if !self.flowing {
             fit(&mut self.received);
         }
-        fit(&mut self.sending);
+        if self.whole && self.sending.is_empty() {
+            self.sending = VecDeque::new();
+        } else {
+            fit(&mut self.sending);
+        }
         let now = self.counts(0, 0);
         if now < self.held {
             memory.give(self.held - now);
@@ -506,7 +514,10 @@ impl Stream {
                 whole: false,
                 with_driver: 0,
                 starved: None,
-                receiving: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                breaking: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                receiver_over: false,
                 flowing: false,
             }),
             waker: Mutex::new(None),
@@ -658,7 +669,7 @@ impl Stream {
             return Ok((n, stamp));
         }
         match s.phase {
-            Phase::Failed(e) if !s.receiving => Err(e),
+            Phase::Failed(e) => Err(e),
             _ if s.received_end => Ok((0, None)),
             _ => Err(Errno::EAGAIN),
         }
@@ -742,7 +753,7 @@ impl Stream {
         let waits = s.sending.len();
         let room = s.send_limit.saturating_sub(waits);
         let ready = Readiness {
-            readable: !s.received.is_empty() || ((s.received_end || failed) && !s.receiving),
+            readable: !s.received.is_empty() || s.received_end || failed,
             writable: failed || (open && (s.send_shut || (room > 0 && room >= waits / 2))),
             read_closed: s.received_end || failed,
             write_closed: s.send_shut || s.closed,
@@ -977,7 +988,6 @@ impl Stream {
             s.kept = 0;
             s.flowing = false;
             s.recount();
-            s.receiving = false;
             s.received_end = true;
             s.arrivals += 1;
             s.departures += 1;
@@ -1093,30 +1103,54 @@ impl Stream {
             s = self.signal.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
     }
-    /// A receiver starts: while it runs, the guest hears of a failure only
-    /// behind the bytes it hands over.
+    /// The sender found the connection broken by `error`. The receiver tells
+    /// the guest, behind what it still hands over: all that may count now
+    /// ([`Self::receiver_ends`]). This waits `patience` for that; `false`
+    /// when the receiver goes on after it, and is to be woken.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn receiver_starts(&self) {
-        self.lock().receiving = true;
+    pub(crate) fn breaks(&self, error: Errno, patience: std::time::Duration) -> bool {
+        let mut s = self.lock();
+        if s.receiver_over {
+            drop(s);
+            self.fail(error);
+            return true;
+        }
+        s.breaking = Some(error);
+        self.signal.notify_all();
+        let start = std::time::Instant::now();
+        while !s.receiver_over {
+            let Some(left) = patience.checked_sub(start.elapsed()) else {
+                return false;
+            };
+            s = self
+                .signal
+                .wait_timeout(s, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
     }
-    /// The receiver hands nothing over any more: a failure the sender found
-    /// comes now.
+    /// The receiver hands nothing over any more, as the peer ended its side,
+    /// the guest closed the stream or a read failed with `error`. Only now
+    /// does the guest hear of a failure, whoever found it, so that a read
+    /// gives it as soon as anything tells of it; the end is told where there
+    /// was none.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn receiver_ends(&self) {
-        let failed = {
+    pub(crate) fn receiver_ends(&self, end: Result<bool, Errno>) {
+        let (breaking, closed) = {
             let mut s = self.lock();
-            let failed = s.receiving && matches!(s.phase, Phase::Failed(_));
-            s.receiving = false;
+            s.receiver_over = true;
             s.kept = 0;
             s.flowing = false;
             s.recount();
-            s.arrivals += u64::from(failed);
-            failed
+            (s.breaking.take(), s.closed)
         };
-        if failed {
-            // The failure was told; now a read finds it.
-            self.wake(Event::Received);
+        match end.err().or(breaking) {
+            Some(error) if !closed => self.fail(error),
+            None if end == Ok(true) => self.end(),
+            _ => {}
         }
+        self.signal.notify_all();
     }
     /// For a native driver's receiver: how many bytes it may read now
     /// ([`State::may_read`]); `None` once the guest has closed the stream.
@@ -1126,7 +1160,7 @@ impl Stream {
         (!s.closed).then(|| s.may_read())
     }
     /// Waits until its receiver may read; `false` once the guest has closed
-    /// the stream. It is for one that knows bytes to be there: an end behind
+    /// the stream, or the sender found it broken. It is for one that knows bytes to be there: an end behind
     /// none is heard without waiting for the guest or for memory.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn wait_to_read(&self) -> bool {
@@ -1138,6 +1172,10 @@ impl Stream {
             }
             if s.may_read() > 0 {
                 return true;
+            }
+            // What stays at the host goes with the connection.
+            if s.breaking.is_some() {
+                return false;
             }
             // It looks once more after it has told: what was given back
             // before that kicks nobody.

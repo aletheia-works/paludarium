@@ -3465,7 +3465,7 @@ still follow 7.0 and are moving to master
   it does in a small cgroup on Linux 7.4, but not at the same limit. A program
   that let 1000 connections wait with 100 bytes each ran to its end under
   3.9 MiB here and needed 7.1 MiB there, where Linux counts the connections
-  themselves too; with 64 KiB each it needed 68 MiB here and 50 MiB there. Not
+  themselves too; with 64 KiB each it needed 70 MiB here and 50 MiB there. Not
   counted yet are the bytes of a connection to the host in the WebAssembly
   package, the messages of a netlink dump still to come, those
   `mq_notify` queues on a netlink socket, and what a UDP socket gathers with

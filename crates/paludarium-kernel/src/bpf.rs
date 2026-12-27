@@ -192,7 +192,7 @@ enum Values {
     Pages(Pages),
 }
 
-/// A mappable array's pages, by no particular type: with the pages' own
+/// The pages of an array ([`Values::Pages`]), by no particular type: with the pages' own
 /// type in the map, the compiler's check that a perf event's file may be
 /// shared between threads (`EventFile: Sync`) goes past its recursion
 /// limit.
@@ -223,7 +223,7 @@ impl std::ops::Deref for Pages {
 }
 
 impl Values {
-    /// Stores `bytes` at `at` of a mappable array's pages, giving them
+    /// Stores `bytes` at `at` of an array's pages, giving them
     /// contents first ([`SharedPages::store`] leaves alone a page without).
     fn store(pages: &SharedPages, at: u64, bytes: &[u8]) {
         let end = at + bytes.len() as u64;
@@ -1569,7 +1569,7 @@ impl Map {
     fn elements(&self) -> MutexGuard<'_, Elements> {
         lock(&self.elements)
     }
-    /// Where a mappable array's `i`th value starts in its pages
+    /// Where the `i`th value of an array with pages starts in them
     /// (`array->elem_size` apart).
     fn value_at(&self, i: u32) -> u64 {
         u64::from(i) * round8(self.value_size)

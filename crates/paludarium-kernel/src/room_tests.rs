@@ -177,15 +177,16 @@ fn a_maps_values_need_room() {
     let update = bpf(&mut e, 2, &[(0, small), (8, key), (16, value)]);
     assert_eq!(both(&mut e, BPF, update), (ENOMEM, 0));
     // A gigabyte a value, of which only what is written takes memory, but a
-    // lookup takes it all, where it can write anything.
+    // lookup takes it all, where it can write anything: it asks that first.
     let large = array(&mut e, 1 << 30, 2);
-    let lookup = bpf(&mut e, 1, &[(0, large), (8, key), (16, NOWHERE as u32)]);
-    assert_eq!(e.call(BPF, lookup), EFAULT);
-    let lookup = bpf(&mut e, 1, &[(0, large), (8, key), (16, value)]);
-    MOST.set(1 << 20);
-    let none = e.call(BPF, lookup);
-    MOST.set(usize::MAX);
-    assert_eq!(none, ENOMEM);
+    let looked_up = [NOWHERE as u32, value].map(|to| {
+        let lookup = bpf(&mut e, 1, &[(0, large), (8, key), (16, to)]);
+        MOST.set(1 << 20);
+        let result = e.call(BPF, lookup);
+        MOST.set(usize::MAX);
+        result
+    });
+    assert_eq!(looked_up, [EFAULT, ENOMEM]);
     // It has pages, and still no mapping without `BPF_F_MMAPABLE`.
     let map = [0, 4096, 3, 1, u64::from(large), 0];
     assert_eq!(e.call6(MMAP, map), EINVAL);

@@ -1591,8 +1591,9 @@ still follow 7.0 and are moving to master
   how it grows; the amounts are those Linux 7.4 gave in one run of the
   differential tests on it. The elements are not taken from
   the machine until they are written: no memory cgroup is charged, and
-  only a map larger than the machine's 4 GiB is `ENOMEM`, where Linux may
-  also run out of the memory it really has. A preallocated hash counts a
+  making a map is `ENOMEM` only for one larger than the machine's 4 GiB,
+  where Linux may also run out of the memory it really has. A lookup or an
+  update is `ENOMEM` where the host has no memory for a copy of the value. A preallocated hash counts a
   spare element for each CPU of the host, where Linux counts the possible
   CPUs, which may be more. `BPF_F_RDONLY` with `BPF_F_WRONLY` is refused
   once the map is made, as Linux master does (the test machines' Linux 7.0

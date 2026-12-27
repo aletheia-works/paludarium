@@ -110,7 +110,6 @@ fn every_call_below_a_cover_is_of_the_covered_mount() {
         let of = |fs: &dyn FileSystem| {
             let (file, on) = fs.open_held(FILE, 0, 0).unwrap();
             let at = |held: Option<HeldMount>| held.unwrap().unique();
-            // Made read-only below, each says so of its own mount alone.
             (
                 [
                     on.map_or_else(|| fs.mount_unique(FILE).unwrap(), |on| on.mount.unique()),
@@ -293,7 +292,13 @@ fn a_call_with_two_places_takes_them_from_one_start() {
         (&top, &new_top, Ok(())),
     ] {
         assert_eq!(walks.link(old, new), answer, "{old:?} {new:?}");
-        assert_eq!(walks.rename_with(new, old, 0), answer, "{new:?} {old:?}");
+        // To a third name, as one file's two names stay as they are.
+        let from = if answer.is_ok() { new } else { old };
+        let to = new.clone().followed_by(b"er");
+        assert_eq!(walks.rename_with(from, &to, 0), answer, "{from:?} {to:?}");
+        let moved = answer.is_ok().then(|| text(&walks, old)).flatten();
+        assert_eq!(text(&walks, &to), moved, "{to:?}");
+        assert_eq!(text(&walks, new), None, "{new:?}");
     }
     assert_eq!(text(&walks, &below).as_deref(), Some("own"));
     assert_eq!(text(&walks, &top).as_deref(), Some("cover"));
@@ -319,6 +324,9 @@ fn a_route_keeps_its_start_while_its_path_goes_through_it() {
     assert_eq!(dir.parent(), from_root("/a"));
     assert_eq!(from_root("/a").parent(), from_root("/"));
     assert_eq!(from_root("/").parent(), from_root("/"));
+    assert_eq!(from_root("").parent(), from_root("/"));
+    let on = dir.start().unwrap().0.clone();
+    assert_eq!(Route::on(on, b"/a/dir//".to_vec()), dir);
     let mut slashed = dir.clone();
     slashed.end_in_slash();
     slashed.end_in_slash();

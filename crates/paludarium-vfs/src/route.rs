@@ -19,8 +19,9 @@ enum Start {
 }
 /// An absolute path and where its walk starts. The path itself says nothing of
 /// a directory that something was mounted on later: a program in it, or with a
-/// descriptor of it, still looks names up below that mount. Only
-/// [`Self::shown`] gives the path without this.
+/// descriptor of it, still looks names up below that mount. Its text
+/// ([`Self::shown`], [`Self::into_shown`], or as a `[u8]`) says it no more, and
+/// what is made of that starts at the root.
 #[derive(Clone)]
 pub struct Route {
     start: Start,
@@ -35,9 +36,13 @@ impl Route {
             path: path.into(),
         }
     }
-    /// The directory `path` on `mount`, below what covers it.
+    /// The directory `path` on `mount`, below what covers it. Slashes after its
+    /// name are no part of it.
     #[must_use]
-    pub fn on(mount: HeldMount, path: Vec<u8>) -> Self {
+    pub fn on(mount: HeldMount, mut path: Vec<u8>) -> Self {
+        while path.len() > 1 && path.ends_with(b"/") {
+            path.pop();
+        }
         let length = path.len();
         Self {
             start: Start::Mount { mount, length },
@@ -103,11 +108,14 @@ impl Route {
         }
     }
     /// The directory that holds its last name, from a path without spare
-    /// slashes: `/` for one in the root.
+    /// slashes: `/` for one in the root, and for one that names no directory,
+    /// as the empty path of a file that has none.
     #[must_use]
     pub fn parent(&self) -> Self {
-        let end = self.path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        self.prefix(end.max(1).min(self.path.len()))
+        match self.path.iter().rposition(|&b| b == b'/') {
+            Some(end) => self.prefix(end.max(1)),
+            None => Self::from_root("/"),
+        }
     }
     /// The path without `.`, `..` and spare slashes, as
     /// [`crate::normalize_path`] takes them out, from the same start unless a
@@ -131,9 +139,11 @@ impl Route {
         }
         Ok(at)
     }
-    /// Goes up as `..` does, from a path without `.`, `..`, links and spare
-    /// slashes: a step up is on top of what covers the directory it comes to,
-    /// also where that is the one the walk starts in.
+    /// Takes the last name off a path without `.`, `..`, links and spare
+    /// slashes. What is left is walked from the root once it is the directory
+    /// the walk started in, or one above. That is where `..` leads if that
+    /// directory itself is covered. If one above it is, the file system's `..`
+    /// stays below the cover, as [`Walks::holder`] does.
     pub fn climb(&mut self) {
         let end = self.path.iter().rposition(|&b| b == b'/').unwrap_or(0);
         self.path.truncate(end.max(1));
@@ -195,8 +205,9 @@ impl OfFiles for &dyn FileSystem {
         *self
     }
 }
-/// A file system whose files are found by [`Route`]s alone, so that no call
-/// takes a path for one from the root by mistake.
+/// A file system whose files are found by [`Route`]s alone: a path from the
+/// root has to be said to be one ([`Route::from_root`]). That is also how a
+/// place is lost whose text alone was kept, as that of [`Self::walk_end`].
 #[derive(Clone)]
 pub struct Walks<F = Arc<dyn FileSystem>>(F);
 impl Walks {
@@ -218,7 +229,8 @@ impl Walks {
     }
     /// The directory that holds `place`, a path as [`Route::climb`] takes:
     /// unlike there, the one the file is in, also below what covers it. None
-    /// for the root.
+    /// for the root. Not for the root of a detached tree, which nothing holds:
+    /// this gives the machine's for it.
     #[must_use]
     pub fn holder(&self, place: &Route) -> Option<Route> {
         if place.path == b"/" {

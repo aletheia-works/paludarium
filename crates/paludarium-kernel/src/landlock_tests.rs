@@ -1509,3 +1509,27 @@ fn an_open_that_finds_no_file_to_open_is_not_landlock_s() {
         }
     }
 }
+
+/// An exec of a file that no directory holds gets its answer: the places to
+/// look for a rule at end at the root for it too.
+#[test]
+fn an_exec_of_a_file_without_a_path_is_refused() {
+    const MQ_OPEN: u64 = 240;
+    const EXECVE: u64 = 59;
+    const EXECVEAT: u64 = 322;
+    const EMPTY_PATH: u64 = 0x1000;
+    for by_link in [false, true] {
+        let mut e = Env::new();
+        let name = e.put(0, "queue");
+        let fd = e.call(MQ_OPEN, [name, 0o102, 0o700, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        e.restrict(&[(EXECUTE | READ, &[])]);
+        let got = if by_link {
+            e.on(EXECVE, &format!("/proc/self/fd/{fd}"), [0, 0])
+        } else {
+            let none = e.put(0, "");
+            e.call(EXECVEAT, [fd as u64, none, 0, 0, EMPTY_PATH])
+        };
+        assert_eq!(got, EACCES, "{by_link}");
+    }
+}

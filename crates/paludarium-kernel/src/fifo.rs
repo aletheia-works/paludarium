@@ -134,10 +134,11 @@ pub(crate) fn reopen(
 /// shows it already (Linux's `inode_needs_update_time`), which its node
 /// takes too while `path` still names it, as the node is the pipe's inode
 /// on Linux. No `IN_ATTRIB` reports it, as the write's own event does.
+/// The pipe may outlive the open, so it keeps the path's text alone.
 fn stamp(c: &Context<'_>, path: &Route, node: &FileStat) -> Stamp {
     let host = Arc::clone(c.shared_host);
     let fs = c.files.fs();
-    let path = path.clone();
+    let path = Route::from_root(path.shown());
     let inode = node.inode;
     Box::new(move |shown| {
         let now = coarse_now(&*host)?;

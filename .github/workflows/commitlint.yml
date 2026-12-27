@@ -33,4 +33,4 @@ jobs:
     # "check": the required "check / Commitlint" stays as the head's own run
     # left it. A new base branch changes which commits are checked.
     if: ${{ github.event.action != 'edited' || github.event.changes.title.from != '' || github.event.changes.base.ref.from != '' }}
-    uses: aletheia-works/.github/.github/workflows/commitlint.yml@7909fa16779b51ed8ddd86d5077f11b7ce7901bd # v1.5.1
+    uses: aletheia-works/.github/.github/workflows/commitlint.yml@1e73b9f63b23a26b45688ec4fb9f1d6cefc262a0 # v1.9.1

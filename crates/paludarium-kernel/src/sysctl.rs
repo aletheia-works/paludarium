@@ -2030,7 +2030,7 @@ fn allows(
     let (run, write, read) = (mode & 1 != 0, mode & 2 != 0, mode & 4 != 0);
     if run
         || read && matches!(value, Value::DropCaches(..))
-        || write && !writers.may_open(credentials)
+        || write && !writers.may_open(credentials)?
     {
         return Err(Errno::EACCES);
     }
@@ -2595,7 +2595,7 @@ pub(crate) fn open(
         return Err(Errno::EACCES);
     }
     let credentials = &c.process.credentials;
-    if crate::files::opens_to_write(flags) && !writers.may_open(credentials) {
+    if crate::files::opens_to_write(flags) && !writers.may_open(credentials)? {
         return Err(Errno::EACCES);
     }
     Ok(Arc::new(SettingFile {
@@ -2752,22 +2752,30 @@ fn may_restore(credentials: &crate::credentials::Credentials, space: &Namespace)
 }
 
 impl Writers {
-    fn allow(&self, credentials: &crate::credentials::Credentials) -> bool {
-        match self {
+    /// Whether `credentials` may write it: `ENOENT` once the namespace that
+    /// says so is gone, which may end while the call runs.
+    fn allow(&self, credentials: &crate::credentials::Credentials) -> Result<bool, Errno> {
+        Ok(match self {
             Self::None => false,
             Self::Root => credentials.euid == 0,
-            Self::Owner(space) => space.upgrade().is_some_and(|space| {
+            Self::Owner(space) => {
+                let space = space.upgrade().ok_or(Errno::ENOENT)?;
                 credentials.euid == space.owner().kernel_of(Kind::User, 0).unwrap_or(0)
-            }),
-            Self::Restorer(space) => space
-                .upgrade()
-                .is_some_and(|space| may_restore(credentials, &space)),
+            }
+            Self::Restorer(space) => {
+                may_restore(credentials, &*space.upgrade().ok_or(Errno::ENOENT)?)
+            }
             Self::PidRestorer(processes) => calling_pid_space(processes)
                 .is_ok_and(|(_, space)| may_restore(credentials, &space)),
             Self::UserAdmin(user) => {
                 credentials.capable_in(crate::credentials::CAP_SYS_RESOURCE, user)
             }
-            Self::NetAdmin(_) => credentials.euid == 0 || self.net_admin(credentials),
+            Self::NetAdmin(owner) => {
+                const CAP_NET_ADMIN: u64 = 1 << 12;
+                credentials.euid == 0
+                    || credentials
+                        .capable_in(CAP_NET_ADMIN, &*owner.upgrade().ok_or(Errno::ENOENT)?)
+            }
             Self::PidAdmin(pid) => {
                 let owner = pid.owner();
                 credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
@@ -2775,11 +2783,11 @@ impl Writers {
                         .kernel_of(Kind::User, 0)
                         .is_some_and(|root| credentials.euid == root)
             }
-        }
+        })
     }
     /// Whether `credentials` may open the file to write.
-    fn may_open(&self, credentials: &crate::credentials::Credentials) -> bool {
-        matches!(self, Self::PidRestorer(_)) || self.allow(credentials)
+    fn may_open(&self, credentials: &crate::credentials::Credentials) -> Result<bool, Errno> {
+        Ok(matches!(self, Self::PidRestorer(_)) || self.allow(credentials)?)
     }
     /// Whether `credentials` have `CAP_NET_ADMIN` over the network
     /// namespace, which IPv4's `forwarding` asks of its writer
@@ -3540,7 +3548,7 @@ impl SettingFile {
         if self.value.gone() {
             return Err(Errno::ENOENT);
         }
-        if !self.writers.allow(writer) {
+        if !self.writers.allow(writer)? {
             return Err(Errno::EPERM);
         }
         // `yama_dointvec_minmax`, `bpf_unpriv_handler` and

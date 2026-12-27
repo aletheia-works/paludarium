@@ -1588,6 +1588,14 @@ pub(crate) fn chown(
 /// The file capabilities' attribute (`XATTR_NAME_CAPS`).
 pub(crate) const CAPS: &[u8] = b"security.capability";
 
+/// What a write takes from `file` ([`remove_set_ids`]): nothing from one of
+/// `/sys`, whose own write does not ask for it (`kernfs_fop_write_iter`),
+/// where a truncation does.
+pub(crate) fn after_write(creds: &Credentials, file: &dyn FileHandle) {
+    if !crate::sysfs::opened(file) {
+        remove_set_ids(creds, file);
+    }
+}
 /// What a write or a truncation takes from a regular file: its file
 /// capabilities, whoever writes (`cap_inode_killpriv`), and without
 /// `CAP_FSETID` (`setattr_should_drop_suidgid`) its set-user-ID bit, and its
@@ -1603,7 +1611,7 @@ pub(crate) fn remove_set_ids(creds: &Credentials, file: &dyn FileHandle) {
     }
     let _ = crate::inotify::unnoticed(|| {
         file.with_xattrs(&mut |map| {
-            map.remove(CAPS);
+            crate::kept_xattrs::remove(map, CAPS);
         })
     });
     if capable(creds, &stat, CAP_FSETID) {

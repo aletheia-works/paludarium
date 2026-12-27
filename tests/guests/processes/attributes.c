@@ -18,7 +18,9 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/shm.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -189,6 +191,24 @@ static struct file of(const char *name, int fd) {
     return f;
 }
 
+/* Changes by an empty path, which an O_PATH descriptor takes too. */
+static void by_empty(const struct file *f) {
+    struct stat was;
+    if (fstat(f->fd, &was)) return;
+    const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}}, back[2] = {was.st_atim, was.st_mtim};
+    printf("%s empty path:", f->name);
+    say("mode", told(syscall(452, f->fd, "", (was.st_mode & 07777) | 0111, AT_EMPTY_PATH)));
+    shown(f, "mode");
+    say("back", told(syscall(452, f->fd, "", was.st_mode & 07777, AT_EMPTY_PATH)));
+    say("owner", told(syscall(SYS_fchownat, f->fd, "", 1, 2, AT_EMPTY_PATH)));
+    shown(f, "owner");
+    say("back", told(syscall(SYS_fchownat, f->fd, "", was.st_uid, was.st_gid, AT_EMPTY_PATH)));
+    say("mode", told(syscall(452, f->fd, "", was.st_mode & 07777, AT_EMPTY_PATH)));
+    say("times", do_times(f->fd, "", given, AT_EMPTY_PATH));
+    shown(f, "times");
+    say("back", do_times(f->fd, "", back, AT_EMPTY_PATH));
+    printf("\n");
+}
 static void one_without(struct file f, int without) {
     if (f.fd < 0) return;
     f.without = without;
@@ -198,12 +218,87 @@ static void one_without(struct file f, int without) {
         plain(&f, way);
         extended(&f, way);
     }
+    if (fcntl(f.fd, F_GETFL) & O_PATH) by_empty(&f);
     close(f.fd);
 }
 
 static void one(struct file f) { one_without(f, 0); }
+/* The file of the descriptor `fd` by an O_PATH one, which its link gives. */
+static struct file path_only(const char *name, int fd) {
+    char link[32];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    struct file f = {.name = name, .fd = open(link, O_PATH)};
+    if (f.fd < 0) printf("%s: open %d\n", name, -errno);
+    return f;
+}
+
+/* The file capabilities of the file at `path` after each change of it: a chown, where it is not of the machine's,
+   and writes of `text`. */
+static int gives(int fd) {
+    const unsigned value[5] = {0x02000000, 1};
+    return told(syscall(SYS_fsetxattr, fd, "security.capability", value, sizeof value, 0));
+}
+static int has(const char *path) {
+    unsigned value[6];
+    long r = syscall(SYS_getxattr, path, "security.capability", value, sizeof value);
+    return r < 0 ? -errno : (int)r;
+}
+static void capability(const char *name, const char *path, const char *text) {
+    int fd = open(path, (text ? O_WRONLY : *name == 'd' ? O_RDONLY : O_RDWR) | O_NONBLOCK);
+    printf("capability of %s: open %d", name, told(fd));
+    if (fd < 0) {
+        printf("\n");
+        return;
+    }
+    if (*path != '/') {
+        struct file f = {.name = name, .fd = fd};
+        snprintf(f.path, sizeof f.path, "%s/%s", base, path);
+        snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", fd);
+        for (int way = 0; way < WAYS; way++) {
+            say(ways[way], gives(fd));
+            say("chown", change_owner(&f, way, 0, 0));
+            say("has", has(path));
+        }
+        int only = open(path, O_PATH);
+        say("empty path", gives(fd));
+        say("chown", told(syscall(SYS_fchownat, only, "", 0, 0, AT_EMPTY_PATH)));
+        say("has", has(path));
+        close(only);
+    }
+    if (text) {
+        const struct iovec piece = {(void *)text, 1};
+        say("set", gives(fd));
+        say("write", told(write(fd, text, 1)));
+        say("has", has(path));
+        say("set", gives(fd));
+        say("pwrite", told(pwrite(fd, text, 1, 0)));
+        say("has", has(path));
+        say("set", gives(fd));
+        say("pwritev", told(syscall(SYS_pwritev, fd, &piece, 1, 0, 0)));
+        say("has", has(path));
+        say("set", gives(fd));
+        say("truncate", told(syscall(SYS_truncate, path, 0)));
+        say("has", has(path));
+        say("set", gives(fd));
+        say("ftruncate", told(syscall(SYS_ftruncate, fd, 0)));
+        say("has", has(path));
+        say("set", gives(fd));
+        int again = open(path, O_WRONLY | O_TRUNC);
+        say("O_TRUNC", told(again));
+        say("has", has(path));
+        close(again);
+    }
+    say("drop", told(syscall(SYS_fremovexattr, fd, "security.capability")));
+    printf("\n");
+    close(fd);
+}
 
 static int files(void) {
+    if (!geteuid()) {
+        capability("file", "file", "1");
+        capability("directory", "dir", NULL);
+        capability("fifo", "fifo", NULL);
+    }
     one(at("file", "file", O_RDWR));
     one(at("directory", "dir", O_RDONLY | O_DIRECTORY));
     one(at("file O_PATH", "file", O_PATH));
@@ -220,6 +315,7 @@ static int own(void) {
         int slave = (int)syscall(SYS_ioctl, master, 0x5441, O_RDWR | O_NOCTTY | O_CLOEXEC);
         /* Each machine mounts its devpts with a mode of its own. */
         do_fchmod(slave, 0620);
+        one(path_only("terminal O_PATH", slave));
         one(of("terminal", slave));
     }
     one_without(at("task file", "/proc/self/comm", O_RDWR), SHOWS);
@@ -242,14 +338,22 @@ static int machine(void) {
     one(at("null", "/dev/null", O_RDWR));
     one(at("null O_PATH", "/dev/null", O_PATH));
     one(at("ptmx", "/dev/ptmx", O_RDWR));
+    one(at("ptmx O_PATH", "/dev/ptmx", O_PATH));
     one(at("pts", "/dev/pts", O_RDONLY | O_DIRECTORY));
+    one(at("pts O_PATH", "/dev/pts", O_PATH | O_DIRECTORY));
     one(at("dev", "/dev", O_RDONLY | O_DIRECTORY));
+    one(at("dev O_PATH", "/dev", O_PATH | O_DIRECTORY));
     one(at("proc", "/proc", O_RDONLY | O_DIRECTORY));
     one(at("proc file", "/proc/uptime", O_RDONLY));
     one(at("sysctl", "/proc/sys/kernel/ostype", O_RDONLY));
     one(at("sys", "/sys", O_RDONLY | O_DIRECTORY));
     one(at("sys file", "/sys/devices/system/cpu/online", O_RDONLY));
     one(at("sys file O_PATH", "/sys/devices/system/cpu/online", O_PATH));
+    /* Both already hold what is written. */
+    if (!geteuid()) {
+        capability("CPU", "/sys/devices/system/cpu/cpu1/online", "1");
+        capability("clock", "/sys/kernel/time/aux_clocks/0/aux_clock_enable", "0");
+    }
     return 0;
 }
 /* The names that only the newest kernels take of a socket, alone. */
@@ -273,7 +377,9 @@ static int nameless(void) {
     one(of("epoll", (int)syscall(SYS_epoll_create1, O_CLOEXEC)));
     one(of("timerfd", (int)syscall(SYS_timerfd_create, 1, O_CLOEXEC)));
     one(of("inotify", (int)syscall(SYS_inotify_init1, O_CLOEXEC)));
-    one(of("pidfd", (int)syscall(SYS_pidfd_open, getpid(), 0)));
+    int process = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    one(path_only("pidfd O_PATH", process));
+    one(of("pidfd", process));
     unsigned long mask = 1ul << 9;
     char ring[120] = {0};
     one(of("signalfd", (int)syscall(SYS_signalfd4, -1, &mask, sizeof mask, O_CLOEXEC)));
@@ -611,6 +717,32 @@ static int own_root(void) { return held(OWNER); }
 static int left_root(void) { return held(NESTED); }
 static int unkept(void) { return held(UNKEPT); }
 
+/* Shared memory that is attached keeps the IPC namespace of open settings, until it is detached. */
+static int attached(void) {
+    static const char *const files[] = {"/proc/sys/kernel/shmmax", "/proc/sys/fs/mqueue/msg_max"};
+    int fds[COUNT(files)];
+    if (unshare(CLONE_NEWIPC)) return 1;
+    void *at = shmat(shmget(IPC_PRIVATE, 4096, 0600), NULL, 0);
+    if (at == (void *)-1) return 2;
+    for (unsigned i = 0; i < COUNT(files); i++)
+        if ((fds[i] = open(files[i], O_RDWR)) < 0) return 3;
+    if (unshare(CLONE_NEWIPC)) return 4;
+    for (int detached = 0; detached < 2; detached++) {
+        /* One that ends does so a little later. */
+        if (detached ? shmdt(at) || gone(fds[0]) || gone(fds[1]) : usleep(300000)) return 5;
+        for (unsigned i = 0; i < COUNT(files); i++) {
+            char bytes[32];
+            printf("%s %s:", detached ? "detached" : "attached", files[i]);
+            say("read", told(pread(fds[i], bytes, sizeof bytes, 0)));
+            say("write", told(write(fds[i], "8192", 4)));
+            say("access", told(syscall(SYS_faccessat2, fds[i], "", W_OK, AT_EMPTY_PATH)));
+            say("times", do_times(fds[i], NULL, NULL, 0));
+            printf("\n");
+        }
+    }
+    return 0;
+}
+
 /* Whether an open setting of the namespaces of a user namespace that ended still counts that one. */
 static int counted(void) {
     static const char *const files[] = {"kernel/shmmax", "fs/mqueue/msg_max", "net/ipv4/ip_forward"};
@@ -737,7 +869,7 @@ int main(int argc, char **argv) {
         missed |= apart(here) | apart(moved) | apart(without_device) | apart(without_network);
         missed |= apart(other_spaces) | apart(other_user) | apart(other_root);
         missed |= apart(later_root) | apart(own_root) | apart(left_root);
-        missed |= apart(unkept) | apart(counted);
+        missed |= apart(unkept) | apart(counted) | apart(attached);
     }
     for (unsigned who = 0; who < COUNT(callers); who++)
         for (unsigned part = first; part < end; part++) {
@@ -760,7 +892,8 @@ int main(int argc, char **argv) {
             /* A part that asked nothing must not pass for one that did. */
             missed |= status;
         }
-    unlink("file"), unlink("link"), unlink("fifo"), rmdir("dir");
+    /* The last one is there only if `capable` was cut short. */
+    unlink("file"), unlink("link"), unlink("fifo"), rmdir("dir"), unlink("locked");
     chdir("/");
     rmdir(base);
     printf("the end\n");

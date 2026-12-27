@@ -355,7 +355,7 @@ fn from_pipe(
                     )
                 })?;
                 if written > 0 {
-                    crate::permissions::remove_set_ids(&c.process.credentials, &**output);
+                    crate::permissions::after_write(&c.process.credentials, &**output);
                 }
                 Ok(written as u64)
             })

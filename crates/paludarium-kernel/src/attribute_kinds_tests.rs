@@ -491,9 +491,7 @@ fn directories_of_devices_and_terminals_change_by_a_descriptor() {
 }
 
 /// The attributes of the kernel's own files stay with the file, whichever
-/// way it is reached, and those of a process with the process: a pidfd of
-/// another has none of them, and one of a process already reaped still has
-/// them.
+/// way it is reached.
 #[test]
 fn the_kernels_own_files_keep_attributes() {
     let mut e = Env::new();
@@ -536,6 +534,192 @@ fn the_kernels_own_files_keep_attributes() {
     assert_eq!(e.call(190, [fd, n, v, 3, 0]), 0);
     let by_path = e.put(0, "/tmp/m/fifo");
     assert_eq!(value(&mut e, [191, by_path], "trusted.t"), 3);
+}
+
+/// Those of a process stay with the process: each of its pidfds shows them, an
+/// `O_PATH` one by its link too, also once it has been reaped, and a pidfd of
+/// another process has none of them.
+#[test]
+fn a_process_keeps_the_attributes_of_its_pidfds() {
+    let mut e = Env::new();
+    let child = e.call(57, [0; 5]) as u64;
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut other = Env { k, t, m };
+    let pidfd = |e: &mut Env, pid: u64| e.call(434, [pid, 0, 0, 0, 0]) as u64;
+    let own = e.call(39, [0; 5]) as u64;
+    let (one, two, mine) = (
+        pidfd(&mut e, child),
+        pidfd(&mut e, child),
+        pidfd(&mut e, own),
+    );
+    let link = e.put(0, &format!("/proc/self/fd/{one}"));
+    let path_only = e.call(2, [link, 0o10_000_000, 0, 0, 0]);
+    assert!(path_only >= 0, "{path_only}");
+    let (name, value) = (e.put(6, "trusted.t"), e.put(7, "abc"));
+    let shown = |e: &mut Env, fd: u64| e.call(193, [fd, name, OUT, 64, 0]);
+    assert_eq!(e.call(190, [one, name, value, 3, 0]), 0);
+    for reaped in [false, true] {
+        if reaped {
+            other.k.finish_thread(&mut other.t, &other.m);
+            other.k.complete_process(crate::ExitStatus::Exited(0));
+            // WNOHANG: a child that has not ended fails here, not waits.
+            assert_eq!(e.call(61, [child, 0, 1, 0, 0]), child as i64);
+        }
+        assert_eq!(shown(&mut e, one), 3, "reaped: {reaped}");
+        assert_eq!(shown(&mut e, two), 3, "reaped: {reaped}");
+        assert_eq!(shown(&mut e, mine), -61, "reaped: {reaped}");
+        let link = e.put(0, &format!("/proc/self/fd/{path_only}"));
+        assert_eq!(e.call(191, [link, name, OUT, 64, 0]), 3, "reaped: {reaped}");
+        assert_eq!(
+            e.call(188, [link, name, value, 3, 0]),
+            0,
+            "reaped: {reaped}"
+        );
+        // The descriptor itself takes no such call.
+        assert_eq!(shown(&mut e, path_only as u64), -9);
+    }
+}
+
+/// `/dev`, `/dev/pts` and a terminal take a mode, an owner and a time by an
+/// `O_PATH` descriptor and an empty path too.
+#[test]
+fn directories_of_devices_change_by_an_empty_path() {
+    let mut e = Env::new();
+    let master = e.on(2, "/dev/ptmx", [2, 0]) as u64;
+    e.m.write(GuestAddr(OUT), &0u32.to_le_bytes()).unwrap();
+    assert_eq!(e.call(16, [master, 0x4004_5431, OUT, 0, 0]), 0);
+    for path in [
+        "/dev",
+        "/dev/pts",
+        "/dev/null",
+        "/dev/ptmx",
+        "/dev/tty",
+        "/dev/pts/0",
+    ] {
+        let fd = e.on(2, path, [0o10_000_000, 0]) as u64;
+        let given: Vec<u8> = [5u64, 6, 7, 8]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        e.m.write(GuestAddr(OUT), &given).unwrap();
+        let empty = e.put(0, "");
+        let changed = [
+            e.call(452, [fd, empty, 0o711, 0x1000, 0]),
+            e.call(260, [fd, empty, 1, 2, 0x1000]),
+            e.call(280, [fd, empty, OUT, 0x1000, 0]),
+        ];
+        assert_eq!(changed, [0; 3], "{path}");
+        for named in [true, false] {
+            let answer = if named {
+                e.on(4, path, [OUT, 0])
+            } else {
+                e.call(5, [fd, OUT, 0, 0, 0])
+            };
+            assert_eq!(answer, 0, "{path}");
+            let mut b = [0; 104];
+            e.m.read(GuestAddr(OUT), &mut b).unwrap();
+            let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            assert_eq!(
+                [word(24) & 0o7777, word(28), word(32), word(88)],
+                [0o711, 1, 2, 7],
+                "{path}, by its name: {named}"
+            );
+        }
+    }
+}
+
+/// A change of owner takes the file capabilities of an open FIFO, which its
+/// node has. A write to a file of `/sys` leaves them, however it is made, and
+/// an emptying open takes them, with the memory they counted for.
+#[test]
+fn file_capabilities_go_with_a_change_of_owner_or_size() {
+    let mut e = Env::new();
+    let meter = std::sync::Arc::new(paludarium_mmu::MemoryMeter::new(1 << 30));
+    e.k.count_sockets(std::sync::Arc::clone(&meter));
+    let all_free = || {
+        let free = meter.take(1 << 30);
+        if free {
+            meter.give(1 << 30);
+        }
+        free
+    };
+    let gives = |e: &mut Env, fd: u64| {
+        let value: Vec<u8> = [0x0200_0000u32, 1, 0, 0, 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        e.m.write(GuestAddr(OUT), &value).unwrap();
+        let name = e.put(6, "security.capability");
+        assert_eq!(e.call(190, [fd, name, OUT, 20, 0]), 0);
+    };
+    let has = |e: &mut Env, fd: u64| {
+        let name = e.put(6, "security.capability");
+        e.call(193, [fd, name, OUT, 64, 0])
+    };
+    assert_eq!(e.on(133, "/tmp/m/fifo", [0o010_600, 0]), 0);
+    let fifo = e.on(2, "/tmp/m/fifo", [2, 0]) as u64;
+    gives(&mut e, fifo);
+    assert_eq!(e.call(93, [fifo, 0, 0, 0, 0]), 0);
+    assert_eq!(has(&mut e, fifo), -61);
+    let path = "/sys/devices/system/cpu/cpu1/online";
+    let file = e.on(2, path, [1, 0]) as u64;
+    let text = e.put(7, "1");
+    for call in [1, 18] {
+        gives(&mut e, file);
+        assert_eq!(e.call(call, [file, text, 1, 0, 0]), 1);
+        assert_eq!(has(&mut e, file), 20, "call {call}");
+    }
+    for by_name in [true, false] {
+        gives(&mut e, file);
+        let cut = if by_name {
+            e.on(76, path, [0, 0])
+        } else {
+            e.call(77, [file, 0, 0, 0, 0])
+        };
+        assert_eq!(cut, 0);
+        assert_eq!(has(&mut e, file), -61, "by its name: {by_name}");
+    }
+    gives(&mut e, file);
+    // Another attribute keeps the count of the file.
+    let (name, value) = (e.put(6, "trusted.t"), e.put(7, "abc"));
+    assert_eq!(e.call(190, [file, name, value, 3, 0]), 0);
+    assert!(e.on(2, path, [0o1001, 0]) >= 0);
+    assert_eq!(has(&mut e, file), -61);
+    // 128 bytes besides the name and the value.
+    assert!(!all_free());
+    assert!(meter.take((1 << 30) - 140));
+    meter.give((1 << 30) - 140);
+    let name = e.put(6, "trusted.t");
+    assert_eq!(e.call(199, [file, name, 0, 0, 0]), 0);
+    assert!(all_free());
+}
+
+/// A segment of shared memory that is attached keeps the IPC namespace of an
+/// open setting, which goes once it is detached.
+#[test]
+fn attached_shared_memory_keeps_the_namespace_of_an_open_setting() {
+    const NEWIPC: u64 = 0x0800_0000;
+    let mut e = Env::new();
+    assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+    let id = e.call(29, [0, 4096, 0o600, 0, 0]) as u64;
+    let at = e.call(30, [id, 0, 0, 0, 0]);
+    assert!(at > 0, "{at}");
+    let paths = ["/proc/sys/kernel/shmmax", "/proc/sys/fs/mqueue/msg_max"];
+    let fds = paths.map(|path| e.on(2, path, [2, 0]) as u64);
+    assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+    for detached in [false, true] {
+        if detached {
+            assert_eq!(e.call(67, [at as u64, 0, 0, 0, 0]), 0);
+        }
+        for (fd, path) in fds.into_iter().zip(paths) {
+            let read = e.call(17, [fd, OUT, 32, 0, 0]);
+            assert_eq!(read == -2, detached, "{path}: {read}");
+            let text = e.put(7, "8192");
+            let written = e.call(1, [fd, text, 4, 0, 0]);
+            assert_eq!(written, if detached { -2 } else { 4 }, "{path}");
+        }
+    }
 }
 
 /// An open setting or directory of a device that lives on is of the network

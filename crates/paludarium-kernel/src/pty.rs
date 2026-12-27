@@ -1509,6 +1509,20 @@ impl Terminal {
             }
         }
     }
+    /// Changes what the slave's `stat` shows; `None` leaves one as it is.
+    fn change(
+        &self,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        mtime_ns: Option<i128>,
+    ) {
+        let mut state = self.lock();
+        state.mode = mode.map_or(state.mode, |mode| mode & 0o7777);
+        state.uid = uid.unwrap_or(state.uid);
+        state.gid = gid.unwrap_or(state.gid);
+        state.mtime_ns = mtime_ns.or(state.mtime_ns);
+    }
     /// The slave's `stat`.
     fn slave_stat(&self) -> FileStat {
         let state = self.lock();
@@ -1575,13 +1589,32 @@ pub(crate) fn set_slave(
     gid: Option<u32>,
     mtime_ns: Option<i128>,
 ) -> Result<(), Errno> {
-    let terminal = c.files.devpts.named(index).ok_or(Errno::ENOENT)?;
-    let mut state = terminal.lock();
-    state.mode = mode.map_or(state.mode, |mode| mode & 0o7777);
-    state.uid = uid.unwrap_or(state.uid);
-    state.gid = gid.unwrap_or(state.gid);
-    state.mtime_ns = mtime_ns.or(state.mtime_ns);
-    Ok(())
+    SlaveNode::of(c, index)?.change(mode, uid, gid, mtime_ns)
+}
+
+/// The inode of a slave, which an `O_PATH` descriptor of it has without an
+/// open. The terminal goes, and its number with it, as if this were not.
+pub(crate) struct SlaveNode(Weak<Terminal>);
+impl SlaveNode {
+    pub(crate) fn of(c: &Context<'_>, index: u32) -> Result<Self, Errno> {
+        let terminal = c.files.devpts.named(index).ok_or(Errno::ENOENT)?;
+        Ok(Self(Arc::downgrade(&terminal)))
+    }
+    /// Its `stat`, while there is the terminal.
+    pub(crate) fn stat(&self) -> Option<FileStat> {
+        Some(self.0.upgrade()?.slave_stat())
+    }
+    pub(crate) fn change(
+        &self,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        mtime_ns: Option<i128>,
+    ) -> Result<(), Errno> {
+        let terminal = self.0.upgrade().ok_or(Errno::EPERM)?;
+        terminal.change(mode, uid, gid, mtime_ns);
+        Ok(())
+    }
 }
 
 /// An open file description of a master.
@@ -2908,24 +2941,21 @@ impl FileHandle for Slave {
         if let Some(node) = &self.node {
             return node.set_mode(mode);
         }
-        self.terminal.lock().mode = mode & 0o7777;
+        self.terminal.change(Some(mode), None, None, None);
         Ok(())
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         if let Some(node) = &self.node {
             return node.set_owner(uid, gid);
         }
-        let mut state = self.terminal.lock();
-        state.uid = uid.unwrap_or(state.uid);
-        state.gid = gid.unwrap_or(state.gid);
+        self.terminal.change(None, uid, gid, None);
         Ok(())
     }
     fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
         if let Some(node) = &self.node {
             return node.set_times(mtime);
         }
-        let mut state = self.terminal.lock();
-        state.mtime_ns = mtime.or(state.mtime_ns);
+        self.terminal.change(None, None, None, mtime);
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {

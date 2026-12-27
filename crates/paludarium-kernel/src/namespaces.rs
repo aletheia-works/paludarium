@@ -1127,9 +1127,6 @@ impl Namespaces {
         }
         if flags & CLONE_NEWIPC != 0 {
             new.ipc = self.fresh(&self.ipc, maker)?;
-            if let Some(counted) = &new.ipc.counted {
-                new.ipc.shm.counts_as(counted);
-            }
         }
         if flags & CLONE_NEWPID != 0 {
             if !Arc::ptr_eq(&self.pid, &self.pid_for_children) {

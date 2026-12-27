@@ -621,6 +621,11 @@ pub(crate) fn write(file: &dyn FileHandle, buf: &[u8], may: bool) -> Option<Resu
     })())
 }
 
+/// Whether `file` is one of `/sys`.
+pub(crate) fn opened(file: &dyn FileHandle) -> bool {
+    file.as_any().is_some_and(|any| any.is::<Opened>())
+}
+
 impl FileHandle for Opened {
     fn position_lock(&self) -> Option<&Mutex<()>> {
         Some(&self.position_lock)

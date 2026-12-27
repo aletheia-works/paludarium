@@ -582,9 +582,6 @@ still follow 7.0 and are moving to master
 - **Changing the generated files, in part**: `/dev`, its devices and its
   links, `/dev/pts` and `/dev/pts/ptmx` keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own.
-  A slave's times are not kept (in progress): a time set by its path
-  succeeds and changes nothing, and `futimens` of an open slave is `EPERM`,
-  where Linux 7.4 takes both.
   Only the modification time is kept: their `stat`, like every file's
   here, shows access and change times of 0, where Linux keeps the access
   time given and sets the change time to the time of each change. `/proc`'s
@@ -2376,7 +2373,7 @@ still follow 7.0 and are moving to master
   Three more differences of attributes in `/proc` are in progress. An extended
   attribute by a descriptor of a file of `/proc` asks the mode the file was
   opened with, not one changed since. `fstat` still shows an open file or directory of
-  `/proc/sys/net` whose device or network namespace is gone, where Linux gives
+  `/proc/sys` whose device, network or IPC namespace is gone, where Linux gives
   `ENOENT`. And
   `getxattrat` and its kind with an empty path, from a working directory in a
   `proc` mounted elsewhere than `/proc`, answer as for an ordinary directory.
@@ -2520,8 +2517,7 @@ still follow 7.0 and are moving to master
   given by an `O_PATH` descriptor of a FIFO reach its file and do not show in
   its open ends, and a `chmod` or `chown` by a path gives the open ends both
   the mode and the owner its file has, so an earlier change that only they
-  took is lost. An open FIFO of a host folder always tells of one name. An open
-  end has no extended attributes (`EOPNOTSUPP`). On Linux
+  took is lost. An open FIFO of a host folder always tells of one name. On Linux
   the file and its open ends are one inode. This is being implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through

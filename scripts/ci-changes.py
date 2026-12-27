@@ -181,6 +181,8 @@ RULES = (
     ({"rust", "dependencies"}, ("tests/guests/events/rust/",)),
     # Guests, coverage scripts and their tests are used by the Rust jobs.
     ({"rust"}, ("tests/", "scripts/", "tools/")),
+    # The Playwright that drives the browsers of the wasm programs.
+    ({"wasm"}, ("spikes/wasm-threads/package.json", "spikes/wasm-threads/package-lock.json")),
     # Documentation, infrastructure, the other workflows, lint settings and
     # local development helpers.
     (
@@ -566,6 +568,9 @@ def self_test():
         "scripts/interface-docs.py": NONE,
         "scripts/printf-order.py": NONE,
         "scripts/printf-order-allow.txt": NONE,
+        "spikes/wasm-threads/package.json": {"wasm", "safari"},
+        "spikes/wasm-threads/package-lock.json": {"wasm", "safari"},
+        "spikes/wasm-threads/src/lib.rs": NONE,
         "deny.toml": {"dependencies"},
         "scripts/deny.sh": {"dependencies"},
         "scripts/deny.test.sh": {"dependencies"},

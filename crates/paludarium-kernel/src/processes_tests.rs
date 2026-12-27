@@ -6564,6 +6564,8 @@ mod kill_targets {
         assert_eq!(kill(&mut k, &mut t, &m, pid, 10), 0);
         assert_eq!(kill(&mut k, &mut t, &m, -pid, 10), 0);
         assert_eq!(kill(&mut k, &mut t, &m, -1, 10), 0);
+        // It is found, and takes none of them.
+        assert_eq!(c.group.shared_pending(), 0);
     }
 }
 mod signal_senders {
@@ -6661,6 +6663,30 @@ mod signal_senders {
             };
             assert_eq!(send(task), Ok(()), "{scope}");
             assert_eq!(send(other), Err(3), "{scope}");
+        }
+    }
+    /// A pidfd of a thread that is gone, whose ID the caller has by now, is
+    /// not the caller's: a siginfo only the thread itself may send is
+    /// refused (`EPERM`) before the task is looked for.
+    #[test]
+    fn a_pidfd_of_an_earlier_task_of_the_callers_id_is_not_the_callers() {
+        let (mut k, mut t, m) = setup();
+        block(&mut k, &mut t, &m);
+        let processes = k.processes();
+        let own = processes.task_ref(t.tid);
+        let earlier = crate::processes::TaskRef::test(own.id, own.serial() + 1);
+        // SIGUSR1 with `SI_USER`.
+        let info: Vec<u8> = [10u32, 0, 0, 0].map(u32::to_le_bytes).concat();
+        m.write(GuestAddr(DATA + 256), &[0; 128]).unwrap();
+        m.write(GuestAddr(DATA + 256), &info).unwrap();
+        for (task, given) in [(own, 0), (earlier, Errno::EPERM.to_syscall_return())] {
+            let attr = processes.pid_attr(own);
+            let file = crate::processes::PidFd::kept(&processes, task, attr, true);
+            let fd = k.files.reserve(64).unwrap();
+            k.files
+                .fill(fd, crate::files::Descriptor::unnamed(file, true));
+            let send = [u64::from(fd), 10, DATA + 256, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 424, send), given);
         }
     }
     /// A stop made before a SIGCONT and sent by pidfd after it stops the

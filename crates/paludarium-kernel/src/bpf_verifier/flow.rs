@@ -577,7 +577,8 @@ mod tests {
             let found = flow(&[MOV, one, goto(-2)], &[0]);
             assert_eq!(found.endless().map(|l| l.header), Some(1));
         }
-        // The next instruction before the one jumped to.
+        // The walk goes to the next instruction before the one jumped to, so
+        // the order has the one jumped to first.
         let p = [
             MOV,
             call,
@@ -591,7 +592,8 @@ mod tests {
             EXIT,
         ];
         assert_eq!(flow(&p, &[0]).order, [0, 1, 2, 3, 6, 7, 8, 4, 5, 9]);
-        // The last of two, for each of them.
+        // With two exits, for each of them. The second program tells the last
+        // from the first: the walk comes to the loop before the exits.
         for one in [PACKET, BY_REGISTER, tail] {
             let two = [MOV, EXIT, MOV, EXIT];
             let p = [

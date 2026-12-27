@@ -374,8 +374,8 @@ every test passing.
   numbers are the ones separate runs give. The other three gates each clean
   and run their own tests, as a report counts every test binary in the
   target directory; before the terminal gate the job removes the test
-  binaries of the packages outside the core gate, so it starts from what the
-  same job's core run left. The copy of these jobs in
+  binaries of the packages outside the core gate, so it finds only those of
+  the core packages, which the job's core run and its WebAssembly gate left. The copy of these jobs in
   `quality.yml` (nightly and before a release) runs the gates the same way,
   and `mise run coverage` runs the core and workspace gates so. On one
   commit, the separate runs and the shared run counted the same lines in
@@ -389,8 +389,8 @@ every test passing.
   cases, and the other packages' tests. The second runs the rest of those
   cases, and then the three gates that count only their own tests. The first
   part hands over its profiles, merged into one file for the core gate and one
-  for the workspace gate, and its test binaries; the second only a file for the
-  core gate. The third job puts them together as one run would
+  for the workspace gate, and its test binaries; the second only profiles for
+  the core gate. The third job puts them together as one run would
   have left them, reports, and compares with the floor. The parts take 26 to 33
   minutes and the third job one. As both parts build the program, they cost 5
   to 16 more minutes of runner time together. A part
@@ -399,8 +399,8 @@ every test passing.
   shown.
   `scripts/coverage-part.py` refuses the parts unless every file of both is
   there as it was sealed, both are of this commit, and every case of
-  `diff_processes` was given to exactly one of them, which passed (an ignored
-  case is given to one too, and does not run). On one commit, the two parts
+  `diff_processes` was given to exactly one of them, whose run of its cases
+  passed (an ignored case is given to one too, and does not run). On one commit, the two parts
   and a single job counted the same lines in every gate, and the lines hit
   differed by five at most. llvm-cov warns of functions with mismatched data,
   which it leaves out: as many with a single job, with the first part alone

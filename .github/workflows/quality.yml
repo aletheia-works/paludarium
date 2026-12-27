@@ -677,9 +677,9 @@ jobs:
           name: wasm-coverage-lcov
           path: target/wasm-coverage.lcov
       # A report reads every test binary left in the target directory, and
-      # cleans only the packages it measures. The terminal step starts from
-      # what this part's core run left, so remove what the wasm step built of
-      # the other workspace packages.
+      # cleans only the packages it measures. So remove what the wasm step built
+      # of the packages outside the core gate; the terminal step finds what is
+      # left of the core packages, by the core run or by the wasm step.
       - name: Leave only the core run's test binaries
         if: matrix.part == 2
         run: |

@@ -18,6 +18,7 @@
       "filesystem-snapshot.mjs",
       "relay.mjs",
       "relay-protocol.mjs",
+      "socket-support.mjs",
       "relay.d.ts",
       "LICENSE",
       "THIRD-PARTY-NOTICES.txt",

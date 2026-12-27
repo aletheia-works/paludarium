@@ -22,8 +22,8 @@ async function run(runtime, program, network) {
   return { status: await guest.exited, stdout };
 }
 /** A TCP server on 127.0.0.1 that answers each connection with `handler`. */
-async function server(t, handler) {
-  const listener = createServer(handler);
+async function server(t, handler, options = {}) {
+  const listener = createServer(options, handler);
   await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
   t.after(() => listener.close());
   return listener.address().port;
@@ -189,7 +189,7 @@ async function stuck(t, options) {
   assert.equal((await connection.next()).op, "connected");
   let unacked = 0, sent = 0;
   for (let item = {}; item;) {
-    while (unacked < WINDOW) { connection.send(piece); unacked += piece.length; sent += piece.length; }
+    while (unacked < WINDOW) { const n = Math.min(piece.length, WINDOW - unacked); connection.send(piece.subarray(0, n)); unacked += n; sent += n; }
     item = await connection.next(1500);
     if (item) unacked -= item.bytes;
   }
@@ -280,7 +280,7 @@ test("what the relay had read before a reset comes to the client", { timeout: 60
   assert.equal((await connection.next()).op, "connected");
   // With no credit the relay stops at its window, and its socket reads some more ahead.
   let received = 0, item;
-  while ((item = await connection.next(500))) { received += item.length; got.push(item); }
+  while ((item = await connection.next(received < WINDOW ? 10_000 : 500))) { received += item.length; got.push(item); }
   peer.resetAndDestroy();
   await new Promise(resolve => setTimeout(resolve, 200));
   // A write finds the reset: the relay reads nothing meanwhile.
@@ -495,7 +495,7 @@ test("the relay refuses connections beyond its cap", async (t) => {
 
 test("connections closed one after another do not reach the relay's cap", { timeout: 60_000 }, async (t) => {
   // Peers that read, and never end their side.
-  const port = await server(t, socket => { socket.resume(); socket.on("error", () => {}); t.after(() => socket.destroy()); });
+  const port = await server(t, socket => { socket.resume(); socket.on("error", () => {}); t.after(() => socket.destroy()); }, { allowHalfOpen: true });
   const { url } = await relay(t, { allow: [`127.0.0.1:${port}`], maxConnections: 1 }), piece = new Uint8Array(65536);
   for (let i = 0; i < 100; i++) {
     const connection = await client(url);

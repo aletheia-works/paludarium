@@ -370,8 +370,8 @@ class Peer {
     const tcp = this.tcp;
     if (tcp && !tcp.destroyed) { this.ending = true; this.flush(); tcp.resume(); this.leave(tcp.writableFinished ? ENDED_MS : LEFT_MS); }
   }
-  /** Drops the connection to the peer after `ms`. */
-  leave(ms) { setTimeout(() => this.tcp.destroy(), ms).unref(); }
+  /** Drops the connection to the peer `ms` from now, whatever was set before. */
+  leave(ms) { clearTimeout(this.leaving); this.leaving = setTimeout(() => this.tcp.destroy(), ms).unref(); }
   /** Counts no more once its client is gone and nothing waits for the peer. */
   free() { if (this.socket.closed && (!this.tcp || this.tcp.closed || !this.writing && !this.uploads.length)) this.peers.delete(this); }
 }

@@ -1,6 +1,7 @@
 import { channel, imports, isWebKit, spawnWorker, listen, stopWorker, putBuffer, takeBuffer } from "./worker-support.mjs";
 import { costSnapshot } from "./jit-support.mjs";
 import { VERSION, WINDOW, ENETUNREACH, ECONNRESET, canonicalIp, errnoOf, joinAddress, splitAddress } from "./relay-protocol.mjs";
+import { sendRest } from "./socket-support.mjs";
 const port = await channel();
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 let module, memory, e;
@@ -127,6 +128,7 @@ function relaySocket(job, target) {
       emit("connect");
     } else if (message?.op === "credit" && Number.isSafeInteger(message.bytes) && message.bytes >= 0) {
       unacked = Math.max(0, unacked - message.bytes);
+      if (message.bytes) emit("progress");
       if (draining && unacked < WINDOW) { draining = false; emit("drain"); }
     } else if (message?.op === "end") { ended = true; emit("end"); if (sentEnd) finish(); }
     else if (message?.op === "failed") { fail(message.errno); finish(); }
@@ -176,11 +178,12 @@ function deliver(entry) {
  * Moves what the guest queued to the socket, and passes on its shutdown and close. The guest runs meanwhile: only what
  * it sent before a close seen here at the start is sure to be in the queue, and one that comes later kicks again.
  * After a close a socket of this process takes all that is left at once. A relay takes no more than its window: while
- * more is left, the end waits. When it credits nothing for CLOSED_MS, as long as it waits itself, the peer gets no
- * more, and its end. It credits a write to the peer only once that is through, so a peer that reads very slowly is cut
- * off too.
+ * more is left, the end waits. When it credits nothing for CLOSED_MS, the peer gets no more, and its end. It
+ * credits a write to the peer only once that is through, so a peer that reads very slowly is cut off too.
  */
 const CLOSED_MS = 30_000;
+/** How long a peer has in all, however slowly it goes on, once the run ended: nothing of the guest's bounds it then. */
+const AFTER_RUN_MS = 300_000;
 function pump(entry) {
   if (abandoned || entry.released) return;
   const before = e.net_state(entry.id);
@@ -196,11 +199,13 @@ function pump(entry) {
   }
   if (entry.guestClosed) {
     if (!entry.open) entry.socket.destroy();
-    else if (entry.blocked && entry.job.relay && !(e.net_state(entry.id) & 1)) entry.timer ??= setTimeout(giveUp, CLOSED_MS, entry);
+    else if (entry.blocked && entry.job.relay && !(e.net_state(entry.id) & 1)) { if (entry.timer === undefined) patience(entry); }
     else if (!entry.ended) { entry.ended = true; entry.socket.end(); }
     settle(entry);
   } else if (e.net_state(entry.id) & 1 && entry.open && !entry.ended) { entry.ended = true; entry.socket.end(); }
 }
+/** Gives the relay CLOSED_MS from now. */
+function patience(entry) { clearTimeout(entry.timer); entry.timer = setTimeout(giveUp, CLOSED_MS, entry); }
 /** Ends a closed connection whose relay credited nothing for long: what the guest had sent and waits here goes. */
 function giveUp(entry) {
   if (abandoned || entry.released || entry.ended) return;
@@ -242,6 +247,8 @@ async function netRequest(job, request) {
   if (abandoned) { socket.destroy(); return; }
   const entry = { id: request.id, job, socket, pending: null, first: 0, last: 0, open: false, closed: false, blocked: false, ended: false, peerEnded: false, guestClosed: false, released: false };
   sockets.set(entry.id, entry); job.sockets.add(entry);
+  // Any credit counts, also where it leaves the window full.
+  socket.on("progress", () => { if (!abandoned && !entry.released && entry.timer !== undefined) patience(entry); });
   socket.on("connect", () => {
     if (abandoned || entry.released) return;
     entry.open = true;
@@ -267,34 +274,12 @@ async function netRequest(job, request) {
   });
   socket.on("close", () => { entry.open = false; entry.closed = true; job.sockets.delete(entry); settle(entry); });
 }
-/**
- * Lets a connection go at the end of its run: its peer still gets what the guest had sent, and then the end, for as
- * long as it takes some of that within CLOSED_MS each time and the runtime is not disposed of.
- */
+/** Lets a connection go at the end of its run. */
 function leave(entry) {
-  const { socket } = entry, quit = () => socket.destroy(), rest = [];
-  if (abandoned || !entry.open) { quit(); return; }
+  const { socket } = entry, rest = [];
+  if (abandoned || !entry.open) { socket.destroy(); return; }
   for (let id; (id = e.net_take(entry.id, 65536));) rest.push(takeBuffer(e, id, memory));
-  socket.resume();
-  if (!entry.job.relay) {
-    for (const bytes of rest) socket.write(bytes);
-    if (!entry.ended) socket.end();
-    // Part of a write counts for this timeout. One that goes on sending after all of it went is cut off too.
-    socket.setTimeout(CLOSED_MS, quit);
-    const linger = () => { const timer = setTimeout(quit, CLOSED_MS); socket.once("close", () => clearTimeout(timer)); };
-    if (socket.writableFinished) linger(); else socket.once("finish", linger);
-    return;
-  }
-  // The relay ends its connection to the peer after what it was sent, once its client closes.
-  let timer;
-  const wait = () => { timer = setTimeout(quit, CLOSED_MS); socket.once("drain", next); };
-  const next = () => {
-    clearTimeout(timer);
-    while (rest.length) if (!socket.write(rest.shift()) && rest.length) { wait(); return; }
-    quit();
-  };
-  socket.once("close", () => clearTimeout(timer));
-  if (entry.blocked && rest.length) wait(); else next();
+  sendRest(socket, rest, { relayed: Boolean(entry.job.relay), blocked: entry.blocked, ended: entry.ended, ms: CLOSED_MS, most: AFTER_RUN_MS });
 }
 function closeSockets(job) {
   for (const entry of job.sockets) { leave(entry); release(entry); }

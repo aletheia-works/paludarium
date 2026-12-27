@@ -24,6 +24,7 @@ REQUIRED_JS = {
     "filesystem-snapshot.mjs",
     "relay.mjs",
     "relay-protocol.mjs",
+    "socket-support.mjs",
 }
 
 

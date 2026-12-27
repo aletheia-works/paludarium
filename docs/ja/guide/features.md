@@ -3282,7 +3282,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `1`/`noaccess`、`2`/`invisible`、`4`/`ptraceable` で（ほかの値は `EINVAL`）、`gid=` は呼び出し元の
   ユーザー名前空間で対応づけたグループ、`subset=pid` です。`invisible` では、読み取りモードで
   トレースできない読み手には、ほかのプロセスのディレクトリは一覧に出ず、なく（`ENOENT`）、
-  `noaccess` ではその中の名前と、ディレクトリそのものを開くこと、`access`、そこへの `chdir` が
+  `noaccess` ではその中の名前と、ディレクトリそのものを開くこと、`access`、監視やマーク、そこへの `chdir` が
   その読み手には `EPERM` です（`stat` と `O_PATH` での open はできます）。`gid` のグループの人には隠しません
   （`ptraceable` を除く）。`subset=pid` では `self`、`thread-self`、プロセスだけが残ります。remount
   には、そのファイルシステムの PID 名前空間を持つユーザー名前空間での `CAP_SYS_ADMIN`

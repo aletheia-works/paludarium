@@ -24722,6 +24722,42 @@ fn a_process_watches_its_own_descriptors_after_setuid() {
         }
     }
 }
+/// A process is asked for in the proc file system the path led to, not in the
+/// one that is on `/proc` by now, which hides it.
+#[test]
+fn a_watch_asks_in_the_proc_file_system_it_found() {
+    let mut f = fixture();
+    let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
+    let over = put(&mut f, 0x20, b"/proc");
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    // A child that stays root.
+    let child = f.ret(57, &[0; 6]) as u32;
+    let _child = f.kernel.take_child().unwrap();
+    let hide = put(&mut f, 0x40, b"hidepid=2");
+    assert_eq!(f.ret(165, &[proc, over, proc, 0, hide]), 0);
+    assert_eq!(f.ret(165, &[proc, dir, proc, 0, 0]), 0);
+    let link = put(&mut f, 0x300, b"/tmp/link");
+    let place = put(&mut f, 0x200, format!("/tmp/p/{child}").as_bytes());
+    assert_eq!(f.ret(88, &[place, link]), 0);
+    assert_eq!(f.ret(119, &[65534; 3]), 0);
+    assert_eq!(f.ret(117, &[65534; 3]), 0);
+    let hidden = errno(Errno::ENOENT);
+    for (path, expected) in [
+        (format!("/tmp/p/{child}"), 0),
+        (format!("/tmp/p/{child}/task"), 0),
+        ("/tmp/link".to_owned(), 0),
+        (format!("/proc/{child}"), hidden),
+    ] {
+        let at = put(&mut f, 0x200, path.as_bytes());
+        let ifd = f.ret(294, &[0]);
+        let watched = f.ret(254, &[ifd, at, 0xfff]);
+        let watched = if watched == 1 { 0 } else { watched };
+        assert_eq!(watched, expected, "{path}");
+        let group = f.ret(300, &[0x202, 0]);
+        let marked = f.ret(301, &[group, 1, 1, -100i64 as u64, at]);
+        assert_eq!(marked, expected, "{path}");
+    }
+}
 /// A watch and a mark of a setting ask its own rule, which capabilities over
 /// files do not change: no one reads `drop_caches`.
 #[test]

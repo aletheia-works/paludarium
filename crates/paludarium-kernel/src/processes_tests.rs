@@ -11375,47 +11375,54 @@ mod pid_namespaces {
         };
         assert_eq!([heard(), heard(), heard()], [Some(0x1), Some(0x10), None]);
     }
-    /// A watch by the link of a descriptor that holds the `fdinfo` of a
-    /// process of another PID namespace asks whether the caller may read it.
+    /// A watch and a mark by the link of a descriptor that holds a file of
+    /// another PID namespace's proc file system ask of that file there: the
+    /// link's own number, which another task has there, is read where the link
+    /// is.
     #[test]
-    fn a_watch_by_link_asks_of_a_task_of_another_namespace() {
-        let ((mut k, mut t, m), (mut i, mut it, im)) = namespace();
-        let string = |m: &AddressSpace, at: u64, text: &str| {
-            m.write(GuestAddr(at), format!("{text}\0").as_bytes())
-                .unwrap();
-        };
-        string(&im, DATA, "/tmp/pp");
-        let made = syscall(&mut i, &mut it, &im, 83, [DATA, 0o755, 0, 0, 0, 0]);
-        assert_eq!(made, 0);
-        string(&im, DATA + 64, "proc");
-        let mount = [DATA + 64, DATA, DATA + 64, 0, 0, 0];
-        assert_eq!(syscall(&mut i, &mut it, &im, 165, mount), 0);
-        let mut call = |n: u64, a: [u64; 6]| syscall(&mut k, &mut t, &m, n, a);
-        let held = ["fdinfo", "stat"].map(|name| {
-            string(&m, DATA, &format!("/tmp/pp/1/{name}"));
-            call(2, [DATA, 0, 0, 0, 0, 0])
-        });
-        let mut watched = |fd: u64| {
-            let on = call(294, [0; 6]);
-            string(&m, DATA, &format!("/proc/self/fd/{fd}"));
-            let watched = call(254, [on, DATA, 0xfff, 0, 0, 0]) as i64;
-            assert_eq!(call(3, [on, 0, 0, 0, 0, 0]), 0);
-            watched
-        };
-        assert_eq!(held.map(&mut watched), [1, 1]);
-        for n in [119, 117] {
-            assert_eq!(
-                syscall(&mut k, &mut t, &m, n, [65534, 65534, 0, 0, 0, 0]),
-                0
-            );
+    fn a_watch_by_link_asks_of_a_file_of_another_namespace() {
+        for (hidden, own, expected) in [
+            (0, "self", [-13, 0, 0, 0]),
+            (0, "1", [-13, 0, 0, 0]),
+            (2, "self", [-13, 0, 0, 0]),
+            (2, "1", [-13, 0, 0, 0]),
+        ] {
+            let ((mut k, mut t, m), (mut i, mut it, im)) = namespace();
+            let string = |m: &AddressSpace, at: u64, text: &str| {
+                m.write(GuestAddr(at), format!("{text}\0").as_bytes())
+                    .unwrap();
+            };
+            string(&im, DATA, "/tmp/pp");
+            let made = syscall(&mut i, &mut it, &im, 83, [DATA, 0o755, 0, 0, 0, 0]);
+            assert_eq!(made, 0);
+            string(&im, DATA + 64, "proc");
+            string(&im, DATA + 80, &format!("hidepid={hidden}"));
+            let mount = [DATA + 64, DATA, DATA + 64, 0, DATA + 80, 0];
+            assert_eq!(syscall(&mut i, &mut it, &im, 165, mount), 0);
+            let mut call = |n: u64, a: [u64; 6]| syscall(&mut k, &mut t, &m, n, a);
+            let held = ["1/fdinfo", "1/stat", "uptime", "1/net/unix"].map(|name| {
+                string(&m, DATA, &format!("/tmp/pp/{name}"));
+                let fd = call(2, [DATA, 0, 0, 0, 0, 0]);
+                assert!(fd < 1 << 12, "{name}: {}", fd as i64);
+                fd
+            });
+            // setresgid and setresuid.
+            for n in [119, 117] {
+                assert_eq!(call(n, [65534, 65534, 65534, 0, 0, 0]), 0);
+            }
+            let asked = held.map(|fd| {
+                string(&m, DATA, &format!("/proc/{own}/fd/{fd}"));
+                let on = call(294, [0; 6]);
+                let watched = call(254, [on, DATA, 0xfff, 0, 0, 0]) as i64;
+                // FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_REPORT_FID.
+                let group = call(300, [0x202, 0, 0, 0, 0, 0]);
+                let marked = call(301, [group, 1, 1, -100i64 as u64, DATA, 0]) as i64;
+                assert_eq!(watched.min(0), marked, "{own}, hidepid={hidden}");
+                assert!(watched <= 1, "{watched}");
+                marked
+            });
+            assert_eq!(asked, expected, "{own}, hidepid={hidden}");
         }
-        let mut call = |n: u64, a: [u64; 6]| syscall(&mut k, &mut t, &m, n, a);
-        let watched = held.map(|fd| {
-            let on = call(294, [0; 6]);
-            string(&m, DATA, &format!("/proc/self/fd/{fd}"));
-            call(254, [on, DATA, 0xfff, 0, 0, 0]) as i64
-        });
-        assert_eq!(watched, [-13, 1]);
     }
     /// `/proc/locks` and the `lock:`, `Pid:` and `NSpid:` lines of `fdinfo`
     /// number processes as the PID namespace of the proc file system they

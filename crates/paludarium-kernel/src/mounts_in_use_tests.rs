@@ -1389,8 +1389,9 @@ fn a_terminal_of_its_master_keeps_no_other_mount_in_use() {
         };
         let slave = e.call(IOCTL, [master, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
         let slave = u64::try_from(slave).unwrap();
-        close(&mut e, master);
+        // Before the master's close, which takes the terminal's name.
         assert_eq!(e.on(UMOUNT2, other, [0, 0]), 0, "{since}");
+        close(&mut e, master);
         if since != "namespace" {
             assert_eq!(e.on(UMOUNT2, "/tmp/p", [0, 0]), EBUSY, "{since}");
             close(&mut e, slave);

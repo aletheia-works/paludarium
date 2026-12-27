@@ -684,9 +684,10 @@ static void terminals_since(void) {
         check("master", master < 0 || ioctl(master, 0x40045431, &zero) || ioctl(master, 0x80045430, &number));
         char other[32] = "m";
         if (i == 1) snprintf(other, sizeof other, "m/%d", number);
-        fflush(stdout);
-        pid_t child = i == 2 ? fork() : 0;
-        check("fork", child < 0);
+        int ready[2], gate[2], status = 0;
+        char c = 0;
+        check("pipes", pipe(ready) || pipe(gate));
+        pid_t child = i == 2 ? forked() : 0;
         if (child == 0) {
             if (i == 2) check("namespace", unshare(CLONE_NEWNS));
             else check("bind", mount(i ? "over" : "/dev/pts", other, NULL, MS_BIND, NULL));
@@ -698,17 +699,31 @@ static void terminals_since(void) {
                    told, (unsigned long)on.f_type, gone);
             if (gone) check("detach", umount2(other, MNT_DETACH));
             fflush(stdout);
-            if (i == 2) _exit(0);
             close(master);
+            if (i == 2) {
+                /* Its terminal alone is on the first namespace's mount. */
+                close(gate[1]);
+                _exit(write(ready[1], &c, 1) != 1 || read(gate[0], &c, 1) != 1);
+            }
+            for (int end = 0; end < 2; end++) {
+                close(ready[end]);
+                close(gate[end]);
+            }
             int with = umount2("m", 0) ? errno : 0;
             close(terminal);
             printf("the master's own unmounted %d, closed %d\n", with, with && umount2("m", 0) ? errno : 0);
             continue;
         }
-        int status = 0;
-        check("wait", waitpid(child, &status, 0) != child || status);
+        close(ready[1]);
+        close(gate[0]);
+        check("its terminal", read(ready[0], &c, 1) != 1);
         close(master);
-        printf("the master's own unmounted %d\n", umount2("m", 0) ? errno : 0);
+        int with = umount2("m", 0) ? errno : 0;
+        check("let go", write(gate[1], &c, 1) != 1);
+        check("wait", waitpid(child, &status, 0) != child || status);
+        printf("the master's own unmounted %d, closed %d\n", with, with && umount2("m", 0) ? errno : 0);
+        close(ready[0]);
+        close(gate[1]);
     }
     check("remove", unlink("over"));
 }

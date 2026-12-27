@@ -66,13 +66,16 @@ static void row(int bytes, int size, const char *first) {
         left -= n;
     }
     for (int i = 0; i < 5000 && unread(fd) < bytes; i++) usleep(1000);
-    printf("%d bytes, %s, read by %d: before=%d,%#x", bytes, first, size, unread(fd), events(fd));
+    int waits = unread(fd), shows = events(fd);
+    printf("%d bytes, %s, read by %d: before=%d,%#x", bytes, first, size, waits, shows);
     struct linger now = {.l_onoff = 1};
     need(!setsockopt(peer, SOL_SOCKET, SO_LINGER, &now, sizeof now), "SO_LINGER");
     close(peer);
     struct pollfd hung = {.fd = fd};
-    printf(" poll=%d,%#x", poll(&hung, 1, 5000), hung.revents);
-    printf(" after=%d,%#x;", unread(fd), events(fd));
+    int ready = poll(&hung, 1, 5000);
+    waits = unread(fd);
+    shows = events(fd);
+    printf(" poll=%d,%#x after=%d,%#x;", ready, hung.revents, waits, shows);
     if (!strcmp(first, "a send first")) {
         show("send", send(fd, area, 1, MSG_NOSIGNAL));
         show("send", send(fd, area, 1, MSG_NOSIGNAL));

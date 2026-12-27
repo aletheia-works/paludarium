@@ -175,8 +175,9 @@ function deliver(entry) {
 /**
  * Moves what the guest queued to the socket, and passes on its shutdown and close. The guest runs meanwhile: only what
  * it sent before a close seen here at the start is sure to be in the queue, and one that comes later kicks again.
- * After a close a socket of this process takes all that is left at once. A relay takes no more than its window: a peer
- * that takes nothing for CLOSED_MS, as long as the relay itself waits for one, gets no more of it, and its end.
+ * After a close a socket of this process takes all that is left at once. A relay takes no more than its window: when
+ * it credits nothing for CLOSED_MS, as long as it waits itself, the peer gets no more, and its end. It credits a write
+ * to the peer only once that is through, so a peer that reads very slowly is cut off too.
  */
 const CLOSED_MS = 30_000;
 function pump(entry) {
@@ -199,7 +200,7 @@ function pump(entry) {
     settle(entry);
   } else if (e.net_state(entry.id) & 1 && entry.open && !entry.ended) { entry.ended = true; entry.socket.end(); }
 }
-/** Ends a closed connection whose peer took nothing for long: what the guest had sent and waits here goes. */
+/** Ends a closed connection whose relay credited nothing for long: what the guest had sent and waits here goes. */
 function giveUp(entry) {
   if (abandoned || entry.released || entry.ended) return;
   for (let id; (id = e.net_take(entry.id, 1 << 20));) e.buffer_drop(id);

@@ -3515,10 +3515,12 @@ still follow 7.0 and are moving to master
   and 320 KiB. As the peer resets the connection, what came and waits there
   goes into the guest's socket at once, still not counted, so that a poll shows
   the reset with all there is to read. A connection the guest closed sends what
-  still waits, but through a relay whose peer takes nothing for 30 seconds the
-  rest is dropped, where Linux goes on for longer. Nor are the messages of a netlink dump still to come, those
-  `mq_notify` queues on a netlink socket, and what a UDP socket gathers with
-  `UDP_CORK` or `MSG_MORE`; this is being implemented.
+  still waits, but the end of the run drops the rest. So does a relay that gets
+  no write to the peer through for 30 seconds, as with a peer that reads
+  nothing, or very slowly. Linux goes on sending in both cases. Nor are the messages of
+  a netlink dump still to come, those `mq_notify` queues on a netlink socket,
+  and what a UDP socket gathers with `UDP_CORK` or `MSG_MORE`; this is being
+  implemented.
 - **Netlink dumps beside other data**: as in Linux master, the next part of
   a dump goes whenever the receive buffer is not full, however large the
   part is. The CI runners' older kernel gives `ENOBUFS` for a part that does

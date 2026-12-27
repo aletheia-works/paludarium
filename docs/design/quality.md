@@ -196,8 +196,8 @@ CI run produces them afresh on an x86-64 Linux runner.
 
 - The WebAssembly package's network is checked on Node.js, directly and,
   for `limits.memory`, resets and closes, also through the
-  [relay](../guide/relay) (`wasm-network.test.mjs`), and the relay by itself
-  (`wasm-relay.test.mjs`): freestanding guests reach a server the test runs
+  [relay](../guide/relay) (`wasm-network.test.mjs`), and the relay
+  mainly in `wasm-relay.test.mjs`: freestanding guests reach a server the test runs
   on 127.0.0.1, and `localhost` is resolved. The relay's own tests cover its
   allow list and tickets, its window in both directions (with a peer that
   writes everything before it reads anything) and its parity with the

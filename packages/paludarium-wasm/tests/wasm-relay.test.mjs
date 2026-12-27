@@ -11,7 +11,7 @@ import { runInNewContext } from "node:vm";
 import { createPaludarium } from "../index.mjs";
 import { PROTOCOL, WINDOW, canonicalIp } from "../relay-protocol.mjs";
 import { parseRule, reachable, startRelay } from "../relay.mjs";
-import { DNS, TCP, data, elf, hex, query } from "./wasm-network-guests.mjs";
+import { DNS, TCP, data, elf, hex, query, steps } from "./wasm-network-guests.mjs";
 
 async function run(runtime, program, network) {
   const guest = runtime.run({ program: "/guest", files: { "/guest": program }, network });
@@ -177,6 +177,121 @@ test("the relay sends no more than its window ahead of the credit", async (t) =>
     await take(before + 1);
   }
   assert.equal(received, size);
+});
+
+/** A connection through the relay to a peer that reads nothing until `resume()`, with the relay's window full of what it did not take. */
+async function stuck(t, options) {
+  let peer;
+  const port = await server(t, socket => { peer = socket; socket.on("error", () => {}); socket.pause(); t.after(() => socket.destroy()); });
+  const { url } = await relay(t, { allow: [`127.0.0.1:${port}`], ...options }), connection = await client(url), piece = new Uint8Array(65536);
+  t.after(() => connection.ws.close());
+  connection.send({ v: 1, op: "open", address: `127.0.0.1:${port}` });
+  assert.equal((await connection.next()).op, "connected");
+  let unacked = 0, sent = 0;
+  for (let item = {}; item;) {
+    while (unacked < WINDOW) { connection.send(piece); unacked += piece.length; sent += piece.length; }
+    item = await connection.next(1500);
+    if (item) unacked -= item.bytes;
+  }
+  assert.equal(unacked, WINDOW);
+  return { url, connection, sent, peer, resume: () => peer.resume() };
+}
+test("the relay tells of a slow peer's progress in small steps", { timeout: 60_000 }, async (t) => {
+  const { connection, resume } = await stuck(t), credits = [];
+  resume();
+  for (let left = WINDOW; left > 0;) { const { bytes } = await connection.next(); credits.push(bytes); left -= bytes; }
+  // Behind the write that waited, a short one tells whether the peer goes on; then long ones, of which none is more
+  // than a quarter of the window.
+  assert.equal(credits[1], 4 * 1024, credits.join());
+  assert.ok(Math.max(...credits) < 2 * 65536, credits.join());
+});
+
+/** Another clock for the timers of 10 seconds and more that this process sets from now on, as the relay's: `advance(ms)`. */
+function clock(t) {
+  const real = globalThis.setTimeout, cleared = globalThis.clearTimeout, timers = new Set();
+  let now = 0;
+  globalThis.setTimeout = (callback, ms, ...values) => {
+    if (!(ms >= 10_000)) return real(callback, ms, ...values);
+    const timer = { at: now + ms, callback, unref: () => timer };
+    timers.add(timer);
+    return timer;
+  };
+  globalThis.clearTimeout = timer => { if (!timers.delete(timer)) cleared(timer); };
+  t.after(() => { globalThis.setTimeout = real; globalThis.clearTimeout = cleared; });
+  return ms => { now += ms; for (const timer of [...timers]) if (timer.at <= now) { timers.delete(timer); timer.callback(); } };
+}
+
+test("a peer that goes on late gets all the client had sent, which counts as a connection until then", { timeout: 60_000 }, async (t) => {
+  const advance = clock(t), { url, connection, sent, peer } = await stuck(t, { maxConnections: 1 });
+  connection.ws.close();
+  assert.deepEqual(await connection.next(), { closed: 1000 });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  advance(59_000);
+  await assert.rejects(client(url));
+  let received = 0;
+  peer.on("data", chunk => { received += chunk.length; });
+  const ended = new Promise(resolve => { peer.on("end", () => resolve(true)); peer.on("close", () => resolve(false)); });
+  peer.resume();
+  assert.equal(await ended, true);
+  assert.equal(received, sent);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  (await client(url)).ws.close();
+});
+
+test("a guest's connection closed with the relay's window nearly full gives a late peer all", { timeout: 60_000 }, async (t) => {
+  // As much as this host's sockets and the window take, and up to three pieces of 64 KiB less.
+  const { sent } = await stuck(t), most = Math.floor(sent / 65536), advance = clock(t), runtime = await launcher(t);
+  const rows = await Promise.all([3, 2, 1, 0].map(async less => {
+    const all = (most - less) * 65536;
+    let peer, other, received = 0;
+    const port = await server(t, socket => {
+      t.after(() => socket.destroy()); socket.on("error", () => {});
+      if (peer) { other = socket; return; }
+      // Its side has ended: the package closes the WebSocket as soon as it ends its own.
+      peer = socket; socket.pause(); socket.end("x");
+    });
+    const { url } = await relay(t, { allow: [`127.0.0.1:${port}`] });
+    // It tells the second connection that it closed the first, and ends once that answers.
+    const guest = steps(port, [["o", 0], ["e", 0], ["o", 1], ...Array(most - less).fill(["s", 0, 65536]), ["c", 0], ["s", 1, 1], ["r", 1, 1], ["x"]]);
+    const run_ = run(runtime, guest, { allow: [`127.0.0.1:${port}`], relay: { url } });
+    while (!other) await new Promise(resolve => setTimeout(resolve, 10));
+    await new Promise(resolve => other.once("data", resolve));
+    return { all, finish: async () => {
+      const ended = new Promise(resolve => { peer.on("end", () => resolve(true)); peer.on("close", () => resolve(false)); });
+      peer.on("data", chunk => { received += chunk.length; });
+      peer.resume();
+      assert.equal(await ended, true, `${all} bytes: cut off at ${received}`);
+      assert.equal(received, all);
+      other.write("x");
+      assert.deepEqual((await run_).status, { kind: "exited", code: 0 });
+    } };
+  }));
+  await new Promise(resolve => setTimeout(resolve, 300));
+  advance(45_000);
+  await Promise.all(rows.map(row => row.finish()));
+});
+
+test("what the relay had read before a reset comes to the client", { timeout: 60_000 }, async (t) => {
+  const sent = Uint8Array.from({ length: 4 * WINDOW }, (_, i) => i % 251), got = [];
+  let peer;
+  const port = await server(t, socket => { peer = socket; socket.on("error", () => {}); socket.resume(); socket.write(sent); });
+  const { url } = await relay(t, { allow: [`127.0.0.1:${port}`] }), connection = await client(url);
+  connection.send({ v: 1, op: "open", address: `127.0.0.1:${port}` });
+  assert.equal((await connection.next()).op, "connected");
+  // With no credit the relay stops at its window, and its socket reads some more ahead.
+  let received = 0, item;
+  while ((item = await connection.next(500))) { received += item.length; got.push(item); }
+  peer.resetAndDestroy();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  // A write finds the reset: the relay reads nothing meanwhile.
+  let ahead = 0;
+  while (item?.op !== "failed") {
+    connection.send(new Uint8Array(1));
+    while ((item = await connection.next(100)) && item.op !== "failed") if (item instanceof Uint8Array) { ahead += item.length; got.push(item); }
+  }
+  assert.ok(received >= WINDOW && ahead > 0, `${received} before, ${ahead} with the reset`);
+  assert.ok(Buffer.concat(got).equals(sent.subarray(0, received + ahead)), "in order, and once");
+  connection.ws.close();
 });
 
 test("a peer that writes before it reads does not stall a long upload", async (t) => {
@@ -376,6 +491,25 @@ test("the relay refuses connections beyond its cap", async (t) => {
   raw.destroy();
   await new Promise(resolve => setTimeout(resolve, 50));
   (await client(url)).ws.close();
+});
+
+test("connections closed one after another do not reach the relay's cap", { timeout: 60_000 }, async (t) => {
+  // Peers that read, and never end their side.
+  const port = await server(t, socket => { socket.resume(); socket.on("error", () => {}); t.after(() => socket.destroy()); });
+  const { url } = await relay(t, { allow: [`127.0.0.1:${port}`], maxConnections: 1 }), piece = new Uint8Array(65536);
+  for (let i = 0; i < 100; i++) {
+    const connection = await client(url);
+    connection.send({ v: 1, op: "open", address: `127.0.0.1:${port}` });
+    // Some leave before the relay has connected.
+    if (i % 4) {
+      assert.equal((await connection.next()).op, "connected");
+      for (let sent = 0; sent < WINDOW; sent += piece.length) connection.send(piece);
+    }
+    connection.ws.close();
+    while (!(await connection.next()).closed);
+    // The relay's side of the WebSocket closes a moment after.
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
 });
 
 test("the relay picks a subprotocol the client offered, and checks the origin", async (t) => {

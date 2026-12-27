@@ -3650,12 +3650,14 @@ still follow 7.0 and are moving to master
   and 320 KiB. As the peer resets the connection, what came and waits there
   goes into the guest's socket at once, still not counted, so that a poll shows
   the reset with all there is to read. A connection the guest closed sends what
-  still waits. What waits in the package is dropped at the end of the run, and
-  through a relay once the relay has credited nothing for 30 seconds, as with a
-  peer that reads nothing or very slowly; what the relay itself holds is
-  dropped 30 seconds after the package closed the connection to it. Linux goes
-  on sending in all of these cases. Nor are the messages of
-  a netlink dump still to come, those `mq_notify` queues on a netlink socket,
+  still waits. What waits in the package is dropped as the runtime is disposed
+  of, after the end of the run once the peer has taken nothing for 30 seconds,
+  and through a relay once the relay has credited nothing for as long, as with
+  a peer that reads nothing or very slowly; what the relay itself holds is
+  dropped 60 seconds after the package closed the connection to it (the 30
+  seconds the package itself used to wait first, and the relay's own 30). Linux
+  goes on sending in all of these cases. Nor are the messages of a netlink dump
+  still to come, those `mq_notify` queues on a netlink socket,
   and what a UDP socket gathers with `UDP_CORK` or `MSG_MORE`; this is being
   implemented.
 - **Netlink dumps beside other data**: as in Linux master, the next part of

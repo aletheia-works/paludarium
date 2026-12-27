@@ -267,8 +267,37 @@ async function netRequest(job, request) {
   });
   socket.on("close", () => { entry.open = false; entry.closed = true; job.sockets.delete(entry); settle(entry); });
 }
+/**
+ * Lets a connection go at the end of its run: its peer still gets what the guest had sent, and then the end, for as
+ * long as it takes some of that within CLOSED_MS each time and the runtime is not disposed of.
+ */
+function leave(entry) {
+  const { socket } = entry, quit = () => socket.destroy(), rest = [];
+  if (abandoned || !entry.open) { quit(); return; }
+  for (let id; (id = e.net_take(entry.id, 65536));) rest.push(takeBuffer(e, id, memory));
+  socket.resume();
+  if (!entry.job.relay) {
+    for (const bytes of rest) socket.write(bytes);
+    if (!entry.ended) socket.end();
+    // Part of a write counts for this timeout. One that goes on sending after all of it went is cut off too.
+    socket.setTimeout(CLOSED_MS, quit);
+    const linger = () => { const timer = setTimeout(quit, CLOSED_MS); socket.once("close", () => clearTimeout(timer)); };
+    if (socket.writableFinished) linger(); else socket.once("finish", linger);
+    return;
+  }
+  // The relay ends its connection to the peer after what it was sent, once its client closes.
+  let timer;
+  const wait = () => { timer = setTimeout(quit, CLOSED_MS); socket.once("drain", next); };
+  const next = () => {
+    clearTimeout(timer);
+    while (rest.length) if (!socket.write(rest.shift()) && rest.length) { wait(); return; }
+    quit();
+  };
+  socket.once("close", () => clearTimeout(timer));
+  if (entry.blocked && rest.length) wait(); else next();
+}
 function closeSockets(job) {
-  for (const entry of job.sockets) { entry.socket.destroy(); release(entry); }
+  for (const entry of job.sockets) { leave(entry); release(entry); }
   job.sockets.clear();
   for (const entry of sockets.values()) if (entry.job === job) release(entry);
   if (!abandoned) for (const id of job.lookups) e.net_release(id);

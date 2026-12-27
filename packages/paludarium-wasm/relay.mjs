@@ -18,6 +18,14 @@ import { PROTOCOL, VERSION, WINDOW, ENETUNREACH, canonicalIp, errnoOf, joinAddre
 const MESSAGE = 1024 * 1024;
 /** The most frames that wait for a client while more of its own are taken: twice as many as while the peer's are. */
 const FRAMES = 256;
+/** The most bytes in one write to the peer, and in the ones after a write that took SLOW_MS: the client hears of a peer's progress only with each write that is through. */
+const PIECE = 64 * 1024, SLOW_PIECE = 4 * 1024, SLOW_MS = 1_000;
+/**
+ * How long the peer has to take what the relay still holds for it once the client is gone, and how long to end its
+ * side once it has all. A client whose window was full used to wait 30 seconds itself before it closed, and these 30
+ * seconds came after that: now that it closes at once, the first is as long as both.
+ */
+const LEFT_MS = 60_000, ENDED_MS = 30_000;
 /** How long a connection may wait for its request. */
 const REQUEST_TIMEOUT = 10_000;
 /** How long a ticket lets a client connect to an address a name resolved to: the kernel's 10 minutes, and its 60-second lookup cache. */
@@ -94,7 +102,7 @@ function expand(ip) {
  * server's `upgrade` event. `allow` is the relay's own allow list; `origins`,
  * when given, the page origins it serves; `secret` signs the tickets for
  * resolved addresses (every instance behind one URL needs the same one);
- * `maxConnections` caps the WebSockets open at once.
+ * `maxConnections` caps the connections open at once, each until its WebSocket closed and its peer has what was sent.
  */
 export function createRelay({ allow, origins, secret = randomBytes(32), maxConnections = 1024, resolve = name => lookup(name, { all: true, verbatim: true }), now = Date.now } = {}) {
   if (!Array.isArray(allow) || allow.length === 0) throw new TypeError("a relay needs an allow list");
@@ -159,19 +167,24 @@ class Gathered {
     if (length > this.#buffer.length) { const longer = Buffer.allocUnsafeSlow(Math.max(length, 2 * this.length)); this.#buffer.copy(longer, 0, 0, this.length); this.#buffer = longer; }
     bytes.copy(this.#buffer, this.length); this.length = length;
   }
-  /** All of them, which wait no more. */
-  take() { const bytes = this.#buffer.subarray(0, this.length); this.#buffer = Buffer.alloc(0); this.length = 0; return bytes; }
+  /** The first of them, up to `most`, which wait no more. */
+  take(most = this.length) {
+    const bytes = this.#buffer.subarray(0, Math.min(most, this.length));
+    this.length -= bytes.length; this.#buffer = this.length ? this.#buffer.subarray(bytes.length) : Buffer.alloc(0);
+    return bytes;
+  }
 }
 
 /** One WebSocket: a lookup, or a connection. */
 class Peer {
   constructor(relay, socket, head, peers) {
-    Object.assign(this, { relay, socket, peers, buffer: Buffer.from(head ?? []), fragments: null, state: "request", tcp: null, outstanding: 0, uploads: new Gathered(), writing: false, ending: false, waiting: 0, held: false, ended: false, received: 0, written: 0, closed: false, failed: false });
+    Object.assign(this, { relay, socket, peers, buffer: Buffer.from(head ?? []), fragments: null, state: "request", tcp: null, outstanding: 0, uploads: new Gathered(), writing: false, slow: false, ending: false, waiting: 0, held: false, ended: false, received: 0, written: 0, closed: false, failed: false });
     socket.setNoDelay(true);
     socket.on("data", chunk => this.receive(chunk));
     socket.on("error", () => this.gone());
-    // A WebSocket counts toward maxConnections until its socket closes, the 5 seconds after a close frame too.
-    socket.on("close", () => { peers.delete(this); this.gone(); });
+    // It counts toward maxConnections until its socket closes, the 5 seconds after a close frame too, and as long as
+    // something waits for the peer.
+    socket.on("close", () => { this.gone(); this.free(); });
     // An HTTP server's sockets are half-open: a client that ended gets the relay's end too.
     socket.on("end", () => { this.ended = true; if (!this.held) socket.end(); });
     this.timer = setTimeout(() => this.close(1008), REQUEST_TIMEOUT);
@@ -260,12 +273,12 @@ class Peer {
   flush() {
     if (this.writing) return;
     if (!this.uploads.length) { if (this.ending) this.tcp.end(); return; }
-    const bytes = this.uploads.take();
+    const wasSlow = this.slow, bytes = this.uploads.take(wasSlow ? SLOW_PIECE : PIECE), start = performance.now();
     this.writing = true;
     this.tcp.write(bytes, () => {
-      this.writing = false; this.received -= bytes.length; this.written += bytes.length;
-      if (!this.closed && (this.written >= WINDOW / 4 || !this.uploads.length)) { this.json({ op: "credit", bytes: this.written }); this.written = 0; }
-      this.flush();
+      this.writing = false; this.slow = performance.now() - start >= SLOW_MS; this.received -= bytes.length; this.written += bytes.length;
+      if (!this.closed && (this.written >= WINDOW / 4 || wasSlow || this.slow || !this.uploads.length)) { this.json({ op: "credit", bytes: this.written }); this.written = 0; }
+      this.flush(); this.free();
     });
   }
   async resolve(name) {
@@ -293,8 +306,15 @@ class Peer {
       this.send(2, chunk); this.download();
     });
     tcp.on("end", () => { if (!this.closed) this.json({ op: "end" }); });
-    tcp.on("error", cause => { if (!this.closed && !this.failed) { this.failed = true; this.json({ op: "failed", errno: errnoOf(cause) }); } });
-    tcp.on("close", () => { this.state = "done"; this.linger(30_000); });
+    tcp.on("error", cause => {
+      if (this.closed || this.failed) return;
+      this.failed = true;
+      // What the paused socket had read ahead comes no more by itself: the client gets it now, past the window too.
+      for (let chunk; (chunk = tcp.read());) this.send(2, chunk);
+      this.json({ op: "failed", errno: errnoOf(cause) });
+    });
+    tcp.on("finish", () => { if (this.closed) this.leave(ENDED_MS); });
+    tcp.on("close", () => { this.free(); this.state = "done"; this.linger(30_000); });
   }
   /**
    * Sends a frame. Once more than FRAMES of them wait for the client, nothing
@@ -344,12 +364,16 @@ class Peer {
     setTimeout(() => this.socket.destroy(), 5_000).unref();
     this.gone();
   }
-  /** Ends the connection's TCP stream to the peer after what the client sent, and forgets the client. */
+  /** Ends the connection's TCP stream to the peer after what the client sent, for which it has LEFT_MS, and forgets the client. */
   gone() {
     this.closed = true; clearTimeout(this.timer); clearTimeout(this.lingering);
     const tcp = this.tcp;
-    if (tcp && !tcp.destroyed) { this.ending = true; this.flush(); tcp.resume(); setTimeout(() => tcp.destroy(), 30_000).unref(); }
+    if (tcp && !tcp.destroyed) { this.ending = true; this.flush(); tcp.resume(); this.leave(tcp.writableFinished ? ENDED_MS : LEFT_MS); }
   }
+  /** Drops the connection to the peer after `ms`. */
+  leave(ms) { setTimeout(() => this.tcp.destroy(), ms).unref(); }
+  /** Counts no more once its client is gone and nothing waits for the peer. */
+  free() { if (this.socket.closed && (!this.tcp || this.tcp.closed || !this.writing && !this.uploads.length)) this.peers.delete(this); }
 }
 
 /**

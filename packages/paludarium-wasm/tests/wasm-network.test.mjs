@@ -268,6 +268,17 @@ test("a connection closed while its peer takes nothing ends", { timeout: 90_000 
     assert.ok(inTime(after), `${sends} sends: closed after ${after} ms`);
     assert.deepEqual(status, { kind: "exited", code: 0 });
   };
+  // At the end of the run, too, the rest waits for as long.
+  const exits = async () => {
+    const { network, closed } = await stuckRelay();
+    const { status } = await run(runtime, steps(1, [["o", 0], ["r", 0, 1], ...Array(6).fill(send), ["x"]]), network, { memory });
+    assert.deepEqual(status, { kind: "exited", code: 0 });
+    // The run itself does not wait for that.
+    assert.equal(await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 5000, "open"))]), "open");
+    const { sent, after } = await closed;
+    assert.equal(sent, WINDOW);
+    assert.ok(after > 25_000 && after < 50_000, `closed after ${after} ms`);
+  };
   // A socket of this process has all of it once the guest closed: it counts no more, though the peer still takes none.
   const direct = async () => {
     let first = true;
@@ -280,7 +291,28 @@ test("a connection closed while its peer takes nothing ends", { timeout: 90_000 
   };
   // The relay's window and no more: nothing is left to wait with. More than that: the rest waits in the guest's
   // socket, for 30 seconds, and counts no more once the connection ended.
-  await Promise.all([ends(4, after => after < 10_000), ends(6, after => after > 25_000), direct()]);
+  await Promise.all([ends(4, after => after < 10_000), ends(6, after => after > 25_000), exits(), direct()]);
+});
+
+test("what a guest sent before its run ended reaches the peer", { timeout: 60_000 }, async (t) => {
+  // A peer that takes 64 KiB in 5 ms until the run ended, so that some of it still waits then.
+  const sends = 64, runtime = await launcher(t);
+  let ended, all;
+  const port = await serve(t, socket => {
+    let got = 0;
+    all = new Promise(resolve => {
+      socket.on("end", () => { resolve(got); socket.end(); });
+      socket.on("close", () => resolve(got));
+    });
+    socket.on("data", chunk => { got += chunk.length; if (!ended) { socket.pause(); setTimeout(() => socket.resume(), 5); } });
+  });
+  for (const [way, network] of await ways(t, port)) {
+    ended = false;
+    const { status } = await run(runtime, steps(port, [["o", 0], ...Array(sends).fill(["s", 0, 64 * KIB]), ["x"]]), network);
+    ended = true;
+    assert.deepEqual(status, { kind: "exited", code: 0 }, way);
+    assert.equal(await all, sends * 64 * KIB, way);
+  }
 });
 
 test("a long reply comes whole under any limits.memory the guest runs in", { timeout: 120_000 }, async (t) => {

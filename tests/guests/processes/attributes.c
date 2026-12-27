@@ -581,8 +581,9 @@ static int held(int state) {
         snprintf(path, sizeof path, "/proc/sys/%s", settings[i].path);
         if ((fds[i] = open(path, O_RDONLY)) < 0) return 2;
     }
+    /* An open setting keeps no namespace: these do, until the end. */
     int written = open("/proc/sys/net/ipv4/conf/va/forwarding", O_RDWR), kept = open("/proc/self/ns/net", O_RDONLY);
-    if (written < 0 || kept < 0) return 3;
+    if (written < 0 || kept < 0 || open("/proc/self/ns/ipc", O_RDONLY) < 0) return 3;
     if (state == ENDED) close(kept);
     if ((state == LEFT || state == ENDED) && unshare(CLONE_NEWNET)) return 4;
     if (state == REMOVED && remove_device()) return 5;

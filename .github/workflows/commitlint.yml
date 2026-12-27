@@ -2,8 +2,9 @@ name: Check Conventional Commit
 
 on:
   # edited: a retitled PR is checked again, as its title becomes the
-  # squash-merge commit's header. An edit of the description alone starts no
-  # job (below).
+  # squash-merge commit's header. An edit of the description alone runs it too:
+  # of a workflow's runs for one head, GitHub counts only the newest for a
+  # required check, so a newest run without the check blocks the merge.
   pull_request:
     types: [opened, edited, synchronize, reopened]
   # A merge queue (none is set up) waits for this required check too. The pull
@@ -29,8 +30,4 @@ concurrency:
 
 jobs:
   check:
-    # Skipped here, not in the called workflow, the run reports a check named
-    # "check": the required "check / Commitlint" stays as the head's own run
-    # left it. A new base branch changes which commits are checked.
-    if: ${{ github.event.action != 'edited' || github.event.changes.title.from != '' || github.event.changes.base.ref.from != '' }}
     uses: aletheia-works/.github/.github/workflows/commitlint.yml@1e73b9f63b23a26b45688ec4fb9f1d6cefc262a0 # v1.9.1

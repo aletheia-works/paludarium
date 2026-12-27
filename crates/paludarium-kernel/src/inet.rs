@@ -7649,6 +7649,18 @@ impl InetSocket {
         s.role = Role::Listener;
         Ok(0)
     }
+    /// Takes back the first connection waiting, for a test to give again.
+    #[cfg(test)]
+    pub(crate) fn hold_back(&self) -> Box<dyn FnOnce() + Send> {
+        let child = self.lock().listen.as_mut().unwrap().ready.pop_front();
+        let listener = self.this.upgrade().unwrap();
+        Box::new(move || {
+            let mut s = listener.lock();
+            s.listen.as_mut().unwrap().ready.extend(child);
+            drop(s);
+            listener.hub.changed();
+        })
+    }
     /// The first connection waiting on this listener, as Linux's
     /// `inet_csk_accept`: `EINVAL` unless listening (`EOPNOTSUPP` for UDP),
     /// `EAGAIN` when none waits and the socket is nonblocking or `nowait`
@@ -7659,7 +7671,9 @@ impl InetSocket {
             return Err(EOPNOTSUPP);
         }
         let wait = crate::sockets::wait_for(c, self.timeout(true))?;
-        let mut slept = crate::waits::Slept::default().timed(!wait.forever());
+        let mut slept = crate::waits::Slept::default()
+            .looks_again(true)
+            .timed(!wait.forever());
         loop {
             let ticket = c.files.readiness.token.value();
             self.settle();
@@ -7681,6 +7695,7 @@ impl InetSocket {
             if nowait || self.nonblocking() {
                 return Err(Errno::EAGAIN);
             }
+            slept.nothing(c)?;
             let Some(deadline) = wait.deadline(c)? else {
                 return Err(Errno::EAGAIN);
             };

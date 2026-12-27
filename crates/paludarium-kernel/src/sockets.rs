@@ -2104,6 +2104,22 @@ pub(crate) fn endpoint(file: &Arc<dyn FileHandle>) -> Option<&SocketPairEnd> {
             .map(|pipe| pipe.endpoint.as_ref())
     })
 }
+/// Whether a blocked read (`reads`) or write of `file` that finds both what it
+/// waits for and a signal does its work, as those of these files were seen to
+/// do on Linux 7.4. The read of an `AF_UNIX` stream and the write to TCP give
+/// `EINTR` there, and other files were not compared.
+pub(crate) fn looks_before_signals(file: &Arc<dyn FileHandle>, reads: bool) -> bool {
+    let Some(any) = file.as_any() else {
+        return false;
+    };
+    any.is::<PipeEnd>()
+        || any.is::<crate::events::EventCounter>()
+        || reads && any.is::<crate::timerfd::TimerFile>()
+        || reads && crate::inet::of(file).is_some()
+        || any
+            .downcast_ref::<SocketPairEnd>()
+            .is_some_and(|end| end.sends_in_parts() != reads)
+}
 /// What there is for a call that slept on `file`, a read (`reads`) or a
 /// write: of a pipe, or a read of an `AF_UNIX` stream, of TCP or of an
 /// eventfd. Any other is [`Found::Other`].

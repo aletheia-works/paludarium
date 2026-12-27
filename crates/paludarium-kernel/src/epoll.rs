@@ -933,7 +933,7 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 .as_any()
                 .and_then(|v| v.downcast_ref::<EpollInstance>())
                 .ok_or(Errno::EINVAL)?;
-            let mut slept = crate::waits::Slept::default();
+            let mut slept = crate::waits::Slept::default().looks_again(true);
             loop {
                 let ticket = c.files.readiness.token.value();
                 // A signal file's edge wakes the wait as the signal is sent.
@@ -941,6 +941,7 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 if let Some(count) = write_events(c, epoll, a[1], max as usize, true)? {
                     return Ok(count);
                 }
+                slept.nothing(c)?;
                 if deadline.is_some_and(|end| {
                     c.host
                         .clock(paludarium_host::ClockId::Monotonic)
@@ -948,7 +949,7 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 }) {
                     return Ok(0);
                 }
-                slept.wait_masked(c, ticket, deadline)?;
+                slept.wait(c, ticket, deadline)?;
             }
         })();
         if masked

@@ -226,12 +226,23 @@ static void one(int handled) {
 /* A timer's signal that only the wait's own mask leaves open ends the process,
    though what the wait is for comes with it: a timerfd that runs out just after
    the timer, both by the time a thread of the emulator looks. */
+static int timer_file;
+static void *arms(void *x) {
+    struct itimerval soon = {{0, 0}, {0, 20000}};
+    struct itimerspec then = {.it_value = {.tv_nsec = 20000000}};
+    int pending;
+    /* Once the leader sleeps in its call. */
+    while (state(getpid(), &pending) != 'S') usleep(50);
+    usleep(1000);
+    if (setitimer(ITIMER_REAL, &soon, NULL) || timerfd_settime(timer_file, 0, &then, NULL)) _exit(4);
+    for (;;) pause();
+    return x;
+}
 static void with_a_file(int which) {
     static const char *const calls[] = {"epoll_pwait", "ppoll", "pselect"};
     int status = 0, pid = fork();
     if (!pid) {
-        struct itimerval soon = {{0, 0}, {0, 20000}};
-        struct itimerspec then = {.it_value = {.tv_nsec = 20000000}};
+        pthread_t thread;
         struct epoll_event event = {.events = EPOLLIN};
         sigset_t none;
         sigemptyset(&none);
@@ -244,7 +255,8 @@ static void with_a_file(int which) {
         fd_set in;
         FD_ZERO(&in);
         FD_SET(fd, &in);
-        if (setitimer(ITIMER_REAL, &soon, NULL) || timerfd_settime(fd, 0, &then, NULL)) _exit(4);
+        timer_file = fd;
+        if (pthread_create(&thread, NULL, arms, NULL)) _exit(5);
         int n = which == 0 ? epoll_pwait(epoll, &event, 1, -1, &none)
                 : which == 1 ? ppoll(&one, 1, NULL, &none)
                              : pselect(fd + 1, &in, NULL, NULL, NULL, &none);

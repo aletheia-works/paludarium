@@ -7,15 +7,20 @@
    just after the second event, and in which period the call was over. As
    deadline-moves-later, the second event comes 150 ms on, after that period has
    come: the task still waits then, and runs at once. As deadline-moves-signal, a
-   signal with a handler comes right after the second event: the task finds both
-   as it runs, and the row tells which goes first. Runs as root, to make deadline
-   tasks.
+   signal with a handler comes right after the second event: on Linux the task
+   finds both as it runs, and the row tells that these calls take what came. In
+   the emulator many of them do not see the signal before they have: that they
+   look again after one is for the unit test
+   `a_call_a_signal_wakes_looks_once_more_and_no_more`. Runs as root, to make
+   deadline tasks.
 
-   Not here, as the emulator counts the wake-up of these only once they have
-   moved something (docs/guide/limitations.md): reads of datagram, sequenced and
-   netlink sockets, a timerfd, a signalfd and a terminal, writes to all but a
-   pipe, an accept from TCP, a connect, msgsnd, and a tee, or a splice from another
-   pipe, into a full pipe. */
+   The kinds with ONLY_SIGNAL are in that mode alone, as the emulator counts the
+   wake-up of most of them only once they have moved something
+   (docs/guide/limitations.md). That mode has a row for each kind of call that
+   the emulator lets look again (`Slept::looks_again`). Reads of an AF_UNIX
+   stream give EINTR on Linux where a signal comes too, and the emulator may
+   take what came: they are NO_SIGNAL. A connect, a msgsnd, and writes to TCP
+   and a terminal, which do the same, are not here. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -38,16 +43,21 @@
 #include <sys/mman.h>
 #include <sys/msg.h>
 #include <sys/prctl.h>
+#include <sys/select.h>
 #include <sys/sem.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define FULL 4096
-static char buffer[FULL];
+/* A page of its own: a vmsplice of it then takes one buffer of a pipe. */
+static _Alignas(FULL) char buffer[FULL];
 /* The two ends, a third descriptor where a row needs one, and an ID. */
 static int in, out, other, id;
 static pid_t task;
@@ -64,8 +74,9 @@ static void cut(const char *what, int line) {
     _exit(1);
 }
 #define NEED(ok) do { if (!(ok)) cut(#ok, __LINE__); } while (0)
-/* A call that a signal may end. */
-#define MAY(ok) do { errno = 0; if (!(ok)) { if (errno != EINTR) cut(#ok, __LINE__); *gave = EINTR; return; } } while (0)
+/* A call that a signal may end, in the rows that send one. */
+static int sends;
+#define MAY(ok) do { errno = 0; if (!(ok)) { if (errno != EINTR || !sends) cut(#ok, __LINE__); *gave = EINTR; return; } } while (0)
 static void late(int signal) {
     static const char said[] = "cut short: out of time in ";
     if (write(2, said, sizeof said - 1) + write(2, doing, strlen(doing)) + write(2, "\n", 1)) _exit(signal);
@@ -134,6 +145,39 @@ static void full_splice(void) {
     other = p[0];
 }
 static void call_splice_into(void) { MAY(splice(other, NULL, out, NULL, FULL, 0) == FULL); }
+static void call_tee_into(void) { MAY(tee(other, out, FULL, 0) == FULL); }
+static void full_from_file(void) {
+    full_pipe();
+    NEED((other = open("/dev/shm", O_TMPFILE | O_RDWR, 0600)) >= 0 && !ftruncate(other, FULL));
+}
+static void call_splice_file(void) {
+    loff_t from = 0;
+    MAY(splice(other, &from, out, NULL, FULL, 0) == FULL);
+}
+static void call_vmsplice(void) {
+    struct iovec page = {buffer, FULL};
+    MAY(vmsplice(out, &page, 1, 0) == FULL);
+}
+static void call_vmsplice_out(void) {
+    struct iovec page = {buffer, FULL};
+    MAY(vmsplice(in, &page, 1, 0) == 1);
+}
+/* `in` the slave's end, and `out` the master's; and the other way round. */
+static void terminal(void) {
+    int number, unlocked = 0;
+    char path[32];
+    NEED((out = open("/dev/ptmx", O_RDWR | O_NOCTTY)) >= 0 && !ioctl(out, TIOCSPTLCK, &unlocked));
+    NEED(!ioctl(out, TIOCGPTN, &number));
+    snprintf(path, sizeof path, "/dev/pts/%d", number);
+    NEED((in = open(path, O_RDWR | O_NOCTTY)) >= 0);
+}
+static void master(void) {
+    terminal();
+    int slave = in;
+    in = out, out = slave;
+}
+static void give_line(void) { NEED(write(out, "\n", 1) == 1); }
+static void call_read_line(void) { MAY(read(in, buffer, FULL) == 1); }
 static void call_poll(void) {
     struct pollfd one = {in, POLLIN, 0};
     MAY(poll(&one, 1, -1) == 1);
@@ -295,21 +339,133 @@ static void full_queue(void) {
     mq_give();
 }
 
+/* The kinds that only deadline-moves-signal has. */
+static void connects(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    NEED(fd >= 0 && !connect(fd, (void *)&local, sizeof local));
+}
+static void udp(void) {
+    socklen_t size = sizeof local;
+    local.sin_port = 0;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    NEED((in = socket(AF_INET, SOCK_DGRAM, 0)) >= 0 && !bind(in, (void *)&local, sizeof local));
+    NEED(!getsockname(in, (void *)&local, &size));
+    NEED((out = socket(AF_INET, SOCK_DGRAM, 0)) >= 0 && !connect(out, (void *)&local, sizeof local));
+}
+/* The most a counter holds. */
+#define MOST (UINT64_MAX - 1)
+static void full_counter(void) {
+    uint64_t n = MOST;
+    counter();
+    NEED(write(out, &n, sizeof n) == sizeof n);
+}
+static void call_fill(void) {
+    uint64_t n = MOST;
+    MAY(write(out, &n, sizeof n) == sizeof n);
+}
+static void timers(void) { NEED((in = timerfd_create(CLOCK_MONOTONIC, 0)) >= 0); }
+static void expire(void) {
+    struct itimerspec soon = {.it_value = {0, 1}};
+    NEED(!timerfd_settime(in, 0, &soon, NULL));
+    /* The tests' clock moves only as something sleeps, and the emulator's
+       reader looks every 10 ms: short sleeps, for it to have its turn. */
+    for (int i = 0; i < 6; i++) usleep(2000);
+}
+static void signal_file(void) {
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, SIGUSR1);
+    NEED(!sigprocmask(SIG_BLOCK, &one, NULL) && (in = signalfd(-1, &one, 0)) >= 0);
+}
+static void send_signal(void) { NEED(!kill(task, SIGUSR1)); }
+static int see_signal(void) {
+    char path[32], status[4096], *line;
+    snprintf(path, sizeof path, "/proc/%d/status", (int)task);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = read(fd, status, sizeof status - 1);
+    close(fd);
+    NEED(n > 0);
+    status[n] = 0;
+    NEED((line = strstr(status, "ShdPnd:")));
+    return !!strtoull(line + 7, NULL, 16);
+}
+/* The first time, the call only reads the pipe `first`, for it to fill the
+   stream once. */
+static int first[2], nth;
+static void full_stream(void) {
+    stream();
+    NEED(!pipe(first));
+    while (send(out, buffer, FULL, MSG_DONTWAIT) > 0);
+    NEED(errno == EAGAIN);
+}
+static void call_full(void) {
+    static int calls;
+    if (!calls++) NEED(read(first[0], buffer, 1) == 1);
+    else MAY(write(out, buffer, 1) == 1);
+}
+static void empty(void) {
+    if (!nth++) {
+        NEED(write(first[1], "x", 1) == 1);
+        return;
+    }
+    for (int left = bytes(in); left > 0;) {
+        ssize_t n = read(in, buffer, left < FULL ? left : FULL);
+        NEED(n > 0);
+        left -= n;
+    }
+}
+/* One byte is there, and the call waits for the second. */
+static void call_receive_both(void) {
+    NEED(send(out, "y", 1, 0) == 1);
+    ssize_t n = recv(in, buffer, 2, MSG_WAITALL);
+    NEED(n == 2 || (n == 1 && sends));
+    if (n == 1) *gave = EINTR;
+}
+static void call_ppoll(void) {
+    struct pollfd one = {in, POLLIN, 0};
+    sigset_t none;
+    sigemptyset(&none);
+    MAY(ppoll(&one, 1, NULL, &none) == 1);
+    MAY(read(in, buffer, 1) == 1);
+}
+static void call_select(void) {
+    fd_set one;
+    FD_ZERO(&one);
+    FD_SET(in, &one);
+    MAY(select(in + 1, &one, NULL, NULL, NULL) == 1);
+    MAY(read(in, buffer, 1) == 1);
+}
+static void call_pselect(void) {
+    fd_set one;
+    sigset_t none;
+    FD_ZERO(&one);
+    FD_SET(in, &one);
+    sigemptyset(&none);
+    MAY(pselect(in + 1, &one, NULL, NULL, NULL, &none) == 1);
+    MAY(read(in, buffer, 1) == 1);
+}
+static void call_epoll_pwait(void) {
+    struct epoll_event one;
+    sigset_t none;
+    sigemptyset(&none);
+    MAY(epoll_pwait(other, &one, 1, -1, &none) == 1);
+    MAY(read(in, buffer, 1) == 1);
+}
+
 static const struct kind {
     const char *name;
     void (*make)(void), (*call)(void), (*event)(void);
     int (*see)(void);
     void (*end)(void);
-    /* The emulator counts its wake-up late: for deadline-moves-signal alone. */
-    int signal_only;
+    enum { ANY, ONLY_SIGNAL, NO_SIGNAL } rows;
 } kinds[] = {
     {"pipe read", pipes, call_read, give_byte, see_bytes, NULL},
     {"pipe write", full_pipe, call_write, take_all, see_bytes, NULL},
     {"splice from a pipe", splices, call_splice, give_byte, see_bytes, NULL},
     {"tee, then read", tees, call_tee, give_byte, see_bytes, NULL},
-    {"unix stream recv", stream, call_receive, give_byte, see_in, NULL},
-    {"unix stream read", stream, call_read, give_byte, see_in, NULL},
-    {"unix peek past an urgent byte", stream, call_peek, give_byte, see_data, NULL},
+    {"unix stream recv", stream, call_receive, give_byte, see_in, NULL, NO_SIGNAL},
+    {"unix stream read", stream, call_read, give_byte, see_in, NULL, NO_SIGNAL},
+    {"unix peek past an urgent byte", stream, call_peek, give_byte, see_data, NULL, NO_SIGNAL},
     {"TCP recv", tcp, call_receive, give_byte, see_in, NULL},
     {"TCP peek past an urgent byte", tcp, call_peek, give_byte, see_data, NULL},
     {"eventfd read", counter, call_count, count, see_in, NULL},
@@ -320,11 +476,28 @@ static const struct kind {
     {"semop", semaphore, call_semop, raise_semaphore, see_semaphore, no_semaphore},
     {"mq_receive", queue, call_mq_receive, mq_give, see_queue, NULL},
     {"mq_send", full_queue, mq_give, call_mq_receive, see_queue, NULL},
-    {"splice into a full pipe", full_splice, call_splice_into, take_all, see_bytes, NULL, 1},
-    {"poll, then read", pipes, call_poll, give_byte, see_bytes, NULL, 1},
-    {"epoll_wait, then read", epolls, call_epoll, give_byte, see_bytes, NULL, 1},
-    {"unix datagram recv", datagram, call_receive, give_byte, see_in, NULL, 1},
-    {"unix packet recv", packets, call_receive, give_byte, see_in, NULL, 1},
+    {"splice into a full pipe", full_splice, call_splice_into, take_all, see_bytes, NULL, ONLY_SIGNAL},
+    {"tee into a full pipe", full_splice, call_tee_into, take_all, see_bytes, NULL, ONLY_SIGNAL},
+    {"splice from a file into a full pipe", full_from_file, call_splice_file, take_all, see_bytes, NULL, ONLY_SIGNAL},
+    {"vmsplice into a full pipe", full_pipe, call_vmsplice, take_all, see_bytes, NULL, ONLY_SIGNAL},
+    {"vmsplice from a pipe", pipes, call_vmsplice_out, give_byte, see_bytes, NULL, ONLY_SIGNAL},
+    {"terminal read", terminal, call_read_line, give_line, see_in, NULL, ONLY_SIGNAL},
+    {"master read", master, call_read, give_byte, see_in, NULL, ONLY_SIGNAL},
+    {"poll, then read", pipes, call_poll, give_byte, see_bytes, NULL, ONLY_SIGNAL},
+    {"epoll_wait, then read", epolls, call_epoll, give_byte, see_bytes, NULL, ONLY_SIGNAL},
+    {"ppoll, then read", pipes, call_ppoll, give_byte, see_bytes, NULL, ONLY_SIGNAL},
+    {"select, then read", pipes, call_select, give_byte, see_bytes, NULL, ONLY_SIGNAL},
+    {"pselect, then read", pipes, call_pselect, give_byte, see_bytes, NULL, ONLY_SIGNAL},
+    {"epoll_pwait, then read", epolls, call_epoll_pwait, give_byte, see_bytes, NULL, ONLY_SIGNAL},
+    {"TCP accept", listens, call_accept, connects, see_in, NULL, ONLY_SIGNAL},
+    {"TCP recv of all it asks for", tcp, call_receive_both, give_byte, see_in, NULL, ONLY_SIGNAL},
+    {"UDP recv", udp, call_receive, give_byte, see_in, NULL, ONLY_SIGNAL},
+    {"eventfd write", full_counter, call_fill, call_count, see_in, NULL, ONLY_SIGNAL},
+    {"timerfd read", timers, call_count, expire, see_in, NULL, ONLY_SIGNAL},
+    {"signalfd read", signal_file, call_read, send_signal, see_signal, NULL, ONLY_SIGNAL},
+    {"unix stream write", full_stream, call_full, empty, see_in, NULL, ONLY_SIGNAL},
+    {"unix datagram recv", datagram, call_receive, give_byte, see_in, NULL, ONLY_SIGNAL},
+    {"unix packet recv", packets, call_receive, give_byte, see_in, NULL, ONLY_SIGNAL},
 };
 
 static void caught(int signal) { (void)signal; }
@@ -543,6 +716,7 @@ int main(int argc, char **argv) {
     over = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     NEED(over != MAP_FAILED);
     gave = (volatile int *)(over + 8);
+    sends = signals;
     int again = 60;
     size_t rows = sizeof kinds / sizeof *kinds;
     for (size_t i = 0; i < rows; i++)
@@ -551,7 +725,7 @@ int main(int argc, char **argv) {
             if (both && strcmp(kind->name, "pipe read") && strcmp(kind->name, "pipe write") &&
                 strcmp(kind->name, "unix accept"))
                 break;
-            if (kind->signal_only && !signals) break;
+            if (kind->rows == (signals ? NO_SIGNAL : ONLY_SIGNAL)) break;
             *gave = 0;
             fflush(stdout);
             int status, last = again-- <= 0;

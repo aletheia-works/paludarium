@@ -1708,7 +1708,7 @@ fn read_events(
     writable: usize,
     nowait: bool,
 ) -> Result<usize, Errno> {
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = c.files.readiness.token.value();
         let mut queue = instance.queue();

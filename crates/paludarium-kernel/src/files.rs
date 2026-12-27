@@ -9877,23 +9877,20 @@ pub(crate) fn wait_for_read_until<T>(
     wait: crate::sockets::Wait,
     mut read: impl FnMut() -> Result<T, Errno>,
 ) -> Result<T, Errno> {
-    let mut slept = if crate::sockets::endpoint(file).is_some_and(|end| end.sends_in_parts()) {
-        crate::waits::Slept::signals_first()
-    } else {
-        crate::waits::Slept::default()
-    }
-    .timed(!wait.forever());
+    let mut slept = crate::waits::Slept::default().timed(!wait.forever());
     loop {
         let ticket = c.files.readiness.token.value();
-        match slept.attempt_in(c, || crate::sockets::look(file, true), |_| read()) {
+        match slept.attempt(c.host, || crate::sockets::look(file, true), &mut read) {
             Err(e)
                 if e == Errno::EAGAIN
                     && !dontwait
                     && file.readiness().is_ok()
                     && file.flags() & crate::events::NONBLOCK == 0 =>
             {
+                slept.nothing(c)?;
                 let deadline = wait.deadline(c)?.ok_or(Errno::EAGAIN)?;
                 crate::sockets::wait_data(file, true);
+                slept = slept.looks_again(crate::sockets::looks_before_signals(file, true));
                 let waited = slept.wait(c, ticket, deadline);
                 crate::sockets::wait_data(file, false);
                 waited?;
@@ -12643,23 +12640,18 @@ pub(crate) fn write_total(
 ) -> Result<u64, Errno> {
     // A socket or pipe write goes on until all is written, as Linux's
     // `unix_stream_sendmsg` and `pipe_write` do.
-    let tcp = crate::inet::of(file).is_some_and(crate::inet::InetSocket::is_stream);
-    let stream = tcp || crate::sockets::endpoint(file).is_some();
+    let stream = crate::sockets::endpoint(file).is_some()
+        || crate::inet::of(file).is_some_and(crate::inet::InetSocket::is_stream);
     // A socket waits no longer than its SO_SNDTIMEO.
     let wait = crate::sockets::deadline(c, file, false)?;
     let mut done = 0;
     let mut blocked = false;
-    let mut slept = if tcp {
-        crate::waits::Slept::signals_first()
-    } else {
-        crate::waits::Slept::default()
-    }
-    .timed(!wait.forever());
+    let mut slept = crate::waits::Slept::default().timed(!wait.forever());
     loop {
         let ticket = c.files.readiness.token.value();
         let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
         let look = || crate::sockets::look(file, false);
-        let result = slept.attempt_in(c, look, |c| write(c, done));
+        let result = slept.attempt(c.host, look, || write(c, done));
         // A pipe write that finds the pipe full signals its reader before it
         // waits, as Linux's `pipe_write`, or as it ends; after a part, which
         // signalled itself, a wait it ends is that part's.
@@ -12679,13 +12671,18 @@ pub(crate) fn write_total(
                 // Read at once, as another thread's send on the socket may
                 // change it while this one waits.
                 let out_of_room = crate::sockets::out_of_room(file);
+                let ended = |e| if done != 0 { Ok(done as u64) } else { Err(e) };
+                if let Err(e) = slept.nothing(c) {
+                    return ended(e);
+                }
                 let deadline = match wait.deadline(c)? {
                     Some(deadline) => deadline,
                     None if done != 0 => return Ok(done as u64),
                     None => return Err(Errno::EAGAIN),
                 };
+                slept = slept.looks_again(crate::sockets::looks_before_signals(file, false));
                 if let Err(e) = slept.wait(c, ticket, deadline) {
-                    return if done != 0 { Ok(done as u64) } else { Err(e) };
+                    return ended(e);
                 }
                 // A datagram sender with no room sleeps on until a quarter
                 // of its send buffer is free, or its time is up, when it

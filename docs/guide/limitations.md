@@ -2829,9 +2829,19 @@ still follow 7.0 and are moving to master
   100,000 instructions: usually within a few milliseconds, but up to about a
   second in a loop of long repeated string instructions that the native JIT
   runs, where a step counts as one instruction.
-- **A signal that comes with what a call waits for**: a blocked TCP `connect`
-  or read of a netlink socket that finds both as it runs again gives `EINTR`
-  here. Which comes first on Linux was not compared.
+- **A signal that comes with what a call waits for, in part**: on Linux the kind
+  of call decides which of the two it answers. These take or give what they
+  waited for here too, as compared with Linux 7.4: a read of a pipe, TCP, UDP,
+  an `AF_UNIX` datagram or sequenced-packet socket, a terminal, inotify,
+  fanotify, an eventfd, a timerfd or a signalfd, an `accept`, a `splice`, `tee`
+  or `vmsplice` of a pipe, `poll`, `select` and `epoll_wait`, and a write to a
+  pipe, an eventfd or an `AF_UNIX` stream. Four kinds give `EINTR` on Linux: a
+  read of an `AF_UNIX` stream, a `connect` to an `AF_UNIX` listener without room,
+  and a write to TCP or a terminal. Here they may do their work instead, which
+  is being implemented. Other calls give `EINTR` as a signal ends their wait, or
+  do their work if they had woken before it, and were not compared: such as a
+  send of an `AF_UNIX` datagram, a TCP `connect`, a read or write of a netlink
+  socket, a read of a userfaultfd, an open of a FIFO, and a file lock.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and

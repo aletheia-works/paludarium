@@ -288,7 +288,7 @@ fn read_signals(
         return Err(Errno::EINVAL);
     }
     let mut taken = 0;
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     while taken < records {
         // Again each time, as the actions may change while it waits.
         let immutable = signals::immutable_set(

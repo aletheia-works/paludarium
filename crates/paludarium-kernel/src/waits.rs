@@ -137,128 +137,74 @@ pub(crate) enum Found {
 /// waits for tells, without doing any of the call. Where no look can, the
 /// wake-up counts once the call has done its work.
 ///
-/// What ends a wait may come with a signal, or the signal before the call
-/// runs again. The call then finds both, and most look at their file first: a
-/// signal ends them only where there is still nothing to do ([`Self::wait`]).
+/// A signal may come with what ends a wait. Most calls look at their file
+/// before they look for a signal, which then ends them only where there is
+/// still nothing for them: [`Self::looks_again`].
 #[derive(Default)]
 pub(crate) struct Slept {
     asleep: bool,
-    /// The error of a wait that a signal ended, before the last look.
-    ended: Option<Errno>,
-    /// The call looks for a signal before its file ([`Self::signals_first`]).
-    signals_first: bool,
+    /// The call looks once more after a signal ended its wait.
+    again: bool,
     /// The call waits no longer than a time of its own ([`Self::timed`]).
     timed: bool,
+    /// The error of the wait a signal ended, until that last look is over.
+    ended: Option<Errno>,
 }
 
 impl Slept {
-    /// For a call that, once it has slept, ends for a signal whatever its
-    /// file has: a read of an `AF_UNIX` stream, its `connect`, and a write to
-    /// a TCP socket or a terminal.
-    pub(crate) fn signals_first() -> Self {
-        Self {
-            signals_first: true,
-            ..Self::default()
-        }
+    /// Where `again` says so, the call looks at its file once more after a
+    /// signal ended its wait, as Linux 7.4 was seen to do for that kind of
+    /// call. What it finds then is its answer. If it finds nothing,
+    /// [`Self::nothing`] gives the `EINTR`, before the call asks whether its
+    /// time is up. Any other call gives `EINTR` at once.
+    pub(crate) fn looks_again(mut self, again: bool) -> Self {
+        self.again = again;
+        self
     }
     /// For a socket's call with `SO_RCVTIMEO` or `SO_SNDTIMEO` where `timed`
-    /// says so, which no `SA_RESTART` makes again after a signal ends it.
+    /// says so, which no `SA_RESTART` makes again after a signal ends it
+    /// (`sock_intr_errno`).
     pub(crate) fn timed(mut self, timed: bool) -> Self {
         self.timed = timed;
         self
-    }
-    /// The call ends for a signal with `error`.
-    fn end(&self, c: &mut crate::syscalls::Context<'_>, error: Errno) -> Errno {
-        if self.timed {
-            c.process.restart = None;
-        }
-        error
     }
     /// A wait of the call has ended.
     pub(crate) fn waited(&mut self) {
         self.asleep = true;
     }
-    /// Waits as [`crate::events::wait`], after an attempt that found nothing
-    /// to do. Where a signal ends the wait the call makes one attempt more,
-    /// and the wait it would go on to is that signal's `EINTR`.
+    /// Waits as [`crate::events::wait`]. If the call looks again and only a
+    /// signal ended the wait, this gives `Ok` for that last look.
     pub(crate) fn wait(
         &mut self,
         c: &mut crate::syscalls::Context<'_>,
         ticket: u32,
         deadline: Option<u64>,
     ) -> Result<(), Errno> {
-        if let Some(error) = self.ended.take() {
-            return Err(self.end(c, error));
-        }
+        self.nothing(c)?;
         let result = crate::events::wait(c, ticket, deadline);
         self.waited();
-        match result {
-            Err(error) if error == Errno(4) => self.ended = Some(error),
-            result => result?,
+        if let Err(error) = result {
+            self.ended = Some(error);
+            if !(self.again && error == Errno(4) && crate::events::only_a_signal(c)) {
+                return self.nothing(c);
+            }
         }
         Ok(())
     }
-    /// [`Self::wait`] of a call with a signal mask of its own. A timer's signal
-    /// that ends the process, which only that mask may leave open, ends the
-    /// call before the last look: after it the mask would be gone. Any other
-    /// is decided as it is sent.
-    pub(crate) fn wait_masked(
-        &mut self,
-        c: &mut crate::syscalls::Context<'_>,
-        ticket: u32,
-        deadline: Option<u64>,
-    ) -> Result<(), Errno> {
-        self.wait(c, ticket, deadline)?;
-        if self.ended() && crate::fanotify::fatal(c) {
-            return Err(Errno(4));
+    /// The call found nothing: the error of the wait before, if a signal
+    /// ended it.
+    pub(crate) fn nothing(&mut self, c: &mut crate::syscalls::Context<'_>) -> Result<(), Errno> {
+        let Some(error) = self.ended.take() else {
+            return Ok(());
+        };
+        if self.timed {
+            c.process.restart = None;
         }
-        Ok(())
+        Err(error)
     }
     /// Whether a signal ended the last wait: this is the last look.
     pub(crate) fn ended(&self) -> bool {
         self.ended.is_some()
-    }
-    /// [`Self::attempt`] of a call that may look for a signal first, which
-    /// is there to find once the task runs again.
-    pub(crate) fn attempt_in<'a, T>(
-        &mut self,
-        c: &mut crate::syscalls::Context<'a>,
-        look: impl FnOnce() -> Found,
-        attempt: impl FnOnce(&mut crate::syscalls::Context<'a>) -> Result<T, Errno>,
-    ) -> Result<T, Errno> {
-        let host = c.host;
-        if !self.signals_first || !self.asleep {
-            return self.attempt(host, look, || attempt(c));
-        }
-        if self.counts() {
-            match look() {
-                Found::Ready | Found::First => {
-                    self.over(host);
-                    self.sat_out(c)?;
-                }
-                Found::Nothing => return Err(Errno::EAGAIN),
-                Found::Other => {}
-            }
-        }
-        if let Some(error) = self.ended.take() {
-            return Err(self.end(c, error));
-        }
-        attempt(c)
-    }
-    /// Takes in what came as the task waited for its next period, as another
-    /// wait would: a signal then ends a call that looks for one first.
-    fn sat_out(&mut self, c: &mut crate::syscalls::Context<'_>) -> Result<(), Errno> {
-        if self.ended.is_some() {
-            return Ok(());
-        }
-        let interrupted = c.inbox.drain(c.process).interrupted;
-        c.group.drain_process(c.process);
-        c.group
-            .expire_timer(c.process, c.host.clock(ClockId::Monotonic)?);
-        if interrupted || crate::events::signalled(c) {
-            self.ended = Some(Errno(4));
-        }
-        Ok(())
     }
     /// Whether a wake-up of the call is to be counted before it moves
     /// anything: it slept, in a deadline task.
@@ -794,94 +740,6 @@ mod tests {
                 tries
             });
             assert_eq!(tries, [1000 * MS, 1100 * MS], "writes: {writes}");
-        }
-    }
-
-    /// A stream's read with `SO_RCVTIMEO` that a signal ends is not made
-    /// again, which one without is with `SA_RESTART`, whether it looks for
-    /// the signal first or not.
-    #[test]
-    fn a_timed_call_ended_by_a_signal_is_not_restarted() {
-        let mut k = crate::Kernel::new(Arc::new(RecordingHost::new()));
-        k.enter_thread(1);
-        k.as_first(|c| {
-            for (slept, timed) in [
-                (Slept::default(), false),
-                (Slept::default(), true),
-                (Slept::signals_first(), false),
-                (Slept::signals_first(), true),
-            ] {
-                let first = slept.signals_first;
-                let mut slept = slept.timed(timed);
-                c.process.restart = Some(Default::default());
-                c.cancellation
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                let ticket = c.files.readiness.token.value();
-                assert_eq!(slept.wait(c, ticket, None), Ok(()));
-                let mut looks = 0;
-                let mut ended = slept.attempt_in(
-                    c,
-                    || Found::Other,
-                    |_| {
-                        looks += 1;
-                        Err::<(), _>(Errno::EAGAIN)
-                    },
-                );
-                if ended == Err(Errno::EAGAIN) {
-                    ended = slept.wait(c, ticket, None);
-                }
-                c.cancellation
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                assert_eq!((ended, looks), (Err(Errno(4)), u32::from(!first)));
-                assert_eq!(c.process.restart.is_none(), timed, "first: {first}");
-            }
-        });
-    }
-
-    /// What a blocked read waits for and a signal come together: a pipe's
-    /// read gives the data, an `AF_UNIX` stream's `EINTR`, with the data left
-    /// there. Without data both give `EINTR`.
-    #[test]
-    fn a_read_looks_once_more_as_a_signal_ends_its_wait() {
-        type File = Arc<dyn paludarium_host::FileHandle>;
-        let mut k = crate::Kernel::new(Arc::new(RecordingHost::new()));
-        k.enter_thread(1);
-        for (stream, data) in [(false, true), (true, true), (false, false), (true, false)] {
-            let (read, looks, left) = k.as_first(|c| {
-                let hub = Arc::clone(&c.files.readiness);
-                let [reader, writer]: [File; 2] = if stream {
-                    crate::sockets::SocketPairEnd::pair(1, hub)
-                        .unwrap()
-                        .map(|end| end as File)
-                } else {
-                    crate::sockets::PipeEnd::pair(0, hub)
-                        .unwrap()
-                        .map(|end| end as File)
-                };
-                let signal = c.cancellation;
-                let mut looks = 0;
-                let read = crate::files::wait_for_read(c, &reader, false, || {
-                    looks += 1;
-                    if looks == 1 {
-                        if data {
-                            assert_eq!(writer.write(b"x"), Ok(1));
-                        }
-                        signal.store(true, std::sync::atomic::Ordering::SeqCst);
-                        return Err(Errno::EAGAIN);
-                    }
-                    reader.read(&mut [0; 4])
-                });
-                signal.store(false, std::sync::atomic::Ordering::SeqCst);
-                (read, looks, reader.readiness().unwrap().0 & 1)
-            });
-            let gives = if data && !stream {
-                Ok(1)
-            } else {
-                Err(Errno(4))
-            };
-            assert_eq!(read, gives, "stream: {stream}, data: {data}");
-            assert_eq!(looks, if stream { 1 } else { 2 });
-            assert_eq!(left, u32::from(data && stream));
         }
     }
 

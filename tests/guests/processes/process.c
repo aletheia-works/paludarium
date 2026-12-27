@@ -49340,9 +49340,10 @@ static int slashes_case(void) {
     return 1;
 }
 
-/* A connect, receive and send with a time limit that a signal ends, each EINTR
-   though the signal has SA_RESTART: a stream's connect to a listener with no
-   room, and TCP on the loopback of a network namespace of its own. */
+/* A connect, receive, send and accept with a time limit that a signal ends,
+   each EINTR though the signal has SA_RESTART: a stream's connect to a listener
+   with no room, which no signal makes again with or without a limit, TCP on the
+   loopback of a network namespace of its own, and an accept of either kind. */
 static int socket_timeouts_ended_case(void) {
     struct ifreq lo = {.ifr_name = "lo", .ifr_flags = IFF_UP};
     int up;
@@ -49357,6 +49358,7 @@ static int socket_timeouts_ended_case(void) {
     int listener = socket(AF_UNIX, SOCK_STREAM, 0), first = socket(AF_UNIX, SOCK_STREAM, 0);
     int late = socket(AF_UNIX, SOCK_STREAM, 0), tcp = socket(AF_INET, SOCK_STREAM, 0);
     int one = socket(AF_INET, SOCK_STREAM, 0);
+    int quiet = socket(AF_UNIX, SOCK_STREAM, 0), tcp_quiet = socket(AF_INET, SOCK_STREAM, 0);
     if (bind(listener, (void *)&at, sizeof at) || listen(listener, 0) || connect(first, (void *)&at, sizeof at) ||
         bind(tcp, (void *)&to, sizeof to) || listen(tcp, 1) || getsockname(tcp, (void *)&to, &length) ||
         connect(one, (void *)&to, sizeof to))
@@ -49364,21 +49366,32 @@ static int socket_timeouts_ended_case(void) {
     const struct timeval limit = {2, 0};
     if (setsockopt(late, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) ||
         setsockopt(one, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) ||
-        setsockopt(one, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit))
+        setsockopt(one, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) ||
+        setsockopt(quiet, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) ||
+        setsockopt(tcp_quiet, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit))
         return cut_short(__LINE__);
-    for (int call = 0; call < 3; call++) {
-        static const char *const says[] = {"connect", "TCP recv", "TCP send"};
+    at.sun_path[1] = 'q';
+    to.sin_port = 0;
+    if (bind(quiet, (void *)&at, sizeof at) || listen(quiet, 1) || bind(tcp_quiet, (void *)&to, sizeof to) ||
+        listen(tcp_quiet, 1))
+        return cut_short(__LINE__);
+    at.sun_path[1] = 's';
+    for (int call = 0; call < 5; call++) {
+        static const char *const says[] = {"connect", "TCP recv", "TCP send", "accept", "TCP accept"};
         static char lots[1 << 20];
         char byte;
-        if (call == 2)
-            while (send(one, lots, sizeof lots, MSG_DONTWAIT) > 0)
-                ;
+        /* An acknowledgement may still make room after the send that found none. */
+        for (int full = 0; call == 2 && full < 10; full++) {
+            while (send(one, lots, sizeof lots, MSG_DONTWAIT) > 0) full = 0;
+            usleep(10000);
+        }
         const struct itimerval it = {{0, 0}, {0, 100000}};
         setitimer(ITIMER_REAL, &it, NULL);
         errno = 0;
         long n = call == 0   ? connect(late, (void *)&at, sizeof at)
                  : call == 1 ? recv(one, &byte, 1, 0)
-                             : send(one, lots, sizeof lots, 0);
+                 : call == 2 ? send(one, lots, sizeof lots, 0)
+                             : accept(call == 3 ? quiet : tcp_quiet, NULL, NULL);
         printf("%s=%ld errno=%d\n", says[call], n, n < 0 ? errno : 0);
     }
     return 0;

@@ -158,7 +158,7 @@ fn space<'a>(
 /// Waits until the pipe `output` has room, as `wait_for_space` does: no
 /// reader is EPIPE with SIGPIPE, and a full pipe EAGAIN with `nonblock`.
 fn wait_for_space(c: &mut Context<'_>, output: &PipeEnd, nonblock: bool) -> Result<(), Errno> {
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = c.files.readiness.token.value();
         if !output.has_readers() {
@@ -183,7 +183,7 @@ fn wait_for_data(
     nonblock: bool,
     done: u64,
 ) -> Result<bool, Errno> {
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = c.files.readiness.token.value();
         if input.unread_bytes() > 0 {
@@ -562,7 +562,7 @@ fn link(
     input: Option<&Arc<dyn FileHandle>>,
 ) -> Result<Option<usize>, Errno> {
     let retry = input.is_some();
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = c.files.readiness.token.value();
         if from.unread_bytes() > 0 || !from.has_writers() {
@@ -575,11 +575,11 @@ fn link(
         }
         slept.wait(c, ticket, None)?;
     }
-    let mut slept = crate::waits::Slept::default();
+    // Its wake-up counts as the call ends.
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = c.files.readiness.token.value();
         if to.room() > 0 {
-            slept.over(c.host);
             break;
         }
         if !to.has_readers() {

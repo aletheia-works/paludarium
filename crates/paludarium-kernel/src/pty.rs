@@ -1882,6 +1882,11 @@ fn check_change(c: &mut Context<'_>, terminal: &Arc<Terminal>, signal: i32) -> R
     Err(EINTR)
 }
 
+/// Waits for the terminal to change, until `deadline`.
+fn wait(c: &mut Context<'_>, ticket: u32, deadline: Option<u64>) -> Result<(), Errno> {
+    crate::events::wait(c, ticket, deadline)
+}
+
 /// `read` of a pseudo-terminal's file; `None` for any other file.
 pub(crate) fn read(
     c: &mut Context<'_>,
@@ -1901,7 +1906,7 @@ fn read_master(c: &mut Context<'_>, master: &Master, out: &mut [u8]) -> Result<u
         return Ok(0);
     }
     let terminal = &master.terminal;
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = terminal.hub.token.value();
         match master.read_once(out) {
@@ -1999,7 +2004,7 @@ fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usiz
     let started = now(c)?;
     let mut got = 0;
     let mut deadline = None;
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = terminal.hub.token.value();
         let mut signals = Vec::new();
@@ -2047,6 +2052,9 @@ fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usiz
         }
         if slave.flags.load(Ordering::SeqCst) & NONBLOCK != 0 {
             return if got > 0 { Ok(got) } else { Err(Errno::EAGAIN) };
+        }
+        if let Err(e) = slept.nothing(c) {
+            return if got > 0 { Ok(got) } else { Err(e) };
         }
         let tenths = u64::from(time) * 100_000_000;
         if time > 0 && deadline.is_none() && (min == 0 || got > 0) {
@@ -2142,14 +2150,12 @@ pub(crate) fn write(
         }
     }
     let mut done = 0;
-    let mut slept = crate::waits::Slept::signals_first();
     let result = loop {
         let ticket = terminal.hub.token.value();
-        let look = || crate::waits::Found::Other;
-        let result = slept.attempt_in(c, look, |_| match side {
+        let result = match side {
             Side::Master(master) => master.write_once(&bytes[done..]),
             Side::Slave(slave) => slave.write_once(&bytes[done..]),
-        });
+        };
         match result {
             Ok(count) => {
                 done += count;
@@ -2167,7 +2173,7 @@ pub(crate) fn write(
                 Err(Errno::EAGAIN)
             };
         }
-        if let Err(e) = slept.wait(c, ticket, None) {
+        if let Err(e) = wait(c, ticket, None) {
             break if done > 0 { Ok(done as u64) } else { Err(e) };
         }
     };

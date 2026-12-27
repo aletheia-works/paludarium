@@ -42,6 +42,18 @@ pub(crate) fn out_of_memory(c: &Context<'_>) -> bool {
     socket_memory::is_over() || c.mem.is_out_of_memory()
 }
 
+/// Whether nothing but a signal that the process lives on from makes the
+/// thread leave its wait. Only it may look at its file once more: the signal
+/// stays pending, so it ends another wait of the same call too, while
+/// `execve` and a tracer interrupt a thread once, and what ends the process
+/// is to find it before the call takes the signal or gives back its mask.
+pub(crate) fn only_a_signal(c: &Context<'_>) -> bool {
+    crate::signals::next_pending(c.process, true).is_some()
+        && !crate::fanotify::fatal(c)
+        && !out_of_memory(c)
+        && !c.cancellation.load(Ordering::SeqCst)
+}
+
 /// [`signalled`] without the task work (`task_sigpending`), which io_uring's
 /// own wait runs instead of ending (`io_cqring_wait_schedule`).
 pub(crate) fn task_sigpending(c: &Context<'_>) -> bool {

@@ -2458,7 +2458,7 @@ fn read_events(
     nowait: bool,
 ) -> Result<usize, Errno> {
     let info_mode = group.flags & INFO_MODES;
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = c.files.readiness.token.value();
         let mut error = None;

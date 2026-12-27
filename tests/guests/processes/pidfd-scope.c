@@ -1,5 +1,6 @@
 /* What pidfd_send_signal answers for a pidfd of a task in the caller's PID
-   namespace, in one below it and outside both, compared with Linux: which of
+   namespace, in one below it and outside both, of one that is gone and whose
+   ID the caller has, and of one not reaped yet, compared with Linux: which of
    its checks comes first, and which signals come. PIDFD_SELF_THREAD and
    PIDFD_SELF_THREAD_GROUP name the caller itself. */
 #define _GNU_SOURCE
@@ -8,6 +9,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -77,6 +79,83 @@ static void finish(pid_t pid, int go[2]) {
     if (status) printf("ended with %#x\n", status);
 }
 
+/* Signals with a siginfo to a process that may have none waiting. */
+static void full(const char *whom, pid_t pid, int pidfd) {
+    int number = SIGRTMIN + 1;
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    info.si_signo = number;
+    info.si_code = SI_QUEUE;
+    printf("%s: queued %d", whom, send(pidfd, number, &info, 0));
+    printf(", to the thread %d", send(pidfd, number, &info, 1));
+    printf(", the process %d", send(pidfd, number, &info, 2));
+    printf(", its group %d", send(pidfd, number, &info, 4));
+    printf(", by its ID %d",
+           syscall(SYS_rt_sigqueueinfo, pid, number, &info) ? -errno : 0);
+    printf(", 0 gives %d", send(pidfd, 0, NULL, 0));
+    printf(", 65 %d\n", send(pidfd, 65, NULL, 0));
+}
+static void limited(void) {
+    int go[2], ready[2];
+    char byte;
+    siginfo_t ended;
+    if (pipe(go) || pipe(ready)) return;
+    fflush(stdout);
+    pid_t pid = make(0);
+    if (!pid) {
+        struct rlimit none = {0, 0};
+        sigset_t all;
+        sigfillset(&all);
+        sigprocmask(SIG_BLOCK, &all, NULL);
+        setpgid(0, 0);
+        close(go[1]);
+        if (setrlimit(RLIMIT_SIGPENDING, &none)) _exit(1);
+        close(ready[0]);
+        close(ready[1]);
+        _exit(read(go[0], &byte, 1) != 0);
+    }
+    close(ready[1]);
+    if (read(ready[0], &byte, 1)) return;
+    int pidfd = open_pidfd(pid, 0);
+    full("no room", pid, pidfd);
+    fflush(stdout);
+    close(go[0]);
+    close(go[1]);
+    memset(&ended, 0, sizeof ended);
+    waitid(P_PID, pid, &ended, WEXITED | WNOWAIT);
+    printf("ended with %d\n", ended.si_status);
+    full("no room and not reaped", pid, pidfd);
+    waitpid(pid, NULL, 0);
+    full("no room and reaped", pid, pidfd);
+    close(ready[0]);
+    close(pidfd);
+}
+/* A process with the ID of one that is gone, which `pidfd` names. */
+static void again(void) {
+    /* struct clone_args, up to set_tid_size. */
+    unsigned long args[10] = {0};
+    fflush(stdout);
+    pid_t pid = make(0);
+    if (!pid) _exit(0);
+    int pidfd = open_pidfd(pid, THREAD);
+    waitpid(pid, NULL, 0);
+    args[4] = SIGCHLD;
+    args[8] = (unsigned long)&pid;
+    args[9] = 1;
+    int status = -1;
+    pid_t child = syscall(435 /* clone3 */, args, sizeof args);
+    if (!child) {
+        printf("with its ID: %d\n", getpid() == pid);
+        ask("with its ID", pidfd);
+        printf("with its ID: a signal %s\n", came() ? "came" : "did not come");
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(child, &status, 0);
+    printf("it ended with %#x\n", status);
+    close(pidfd);
+}
+
 static int inner(int outer, int thread, int gone) {
     int go[2];
     ask("outside", outer);
@@ -96,6 +175,8 @@ static int inner(int outer, int thread, int gone) {
     ask("below", pidfd);
     finish(pid, go);
     ask("below and reaped", pidfd);
+
+    limited();
 
     pidfd = open_pidfd(getpid(), 0);
     printf("itself: 0 gives %d", send(pidfd, 0, NULL, 0));
@@ -120,6 +201,7 @@ int main(void) {
     sigprocmask(SIG_BLOCK, &set, NULL);
     setpgid(0, 0);
 
+    again();
     pid_t pid = make(0);
     if (!pid) _exit(0);
     int gone = open_pidfd(pid, 0);

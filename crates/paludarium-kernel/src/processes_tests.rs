@@ -6618,7 +6618,7 @@ mod signal_senders {
         assert_eq!(take(&mut k, &mut t, &m), (0, ct.tid));
     }
     /// A pidfd of a task the caller's PID namespace does not number is
-    /// `EINVAL`, after the flags and before the signal is looked at.
+    /// `EINVAL`, before the signal is looked at.
     #[test]
     fn pidfd_send_signal_asks_whether_the_namespace_numbers_the_task() {
         let (mut k, mut t, m) = setup();
@@ -6645,8 +6645,9 @@ mod signal_senders {
     #[test]
     fn a_signal_by_pidfd_finds_no_later_task_of_the_id() {
         let (mut k, mut t, m) = setup();
-        let (c, _ct, _cm) = fork(&mut k, &mut t, &m);
-        block(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        // It leads a group, so that each scope finds it.
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 109, [0; 6]), 0);
         let ids = t.state.credentials.task_ids();
         let task = k.processes().task_ref(c.process().pid);
         let other = crate::processes::TaskRef::test(task.id, task.serial() + 1);
@@ -6658,10 +6659,29 @@ mod signal_senders {
                     .send_by_pidfd((1, &ids), task, scope, signal());
                 sent.map_err(|e| e.0)
             };
-            // It leads no group.
-            let there = if scope == 4 { Err(3) } else { Ok(()) };
-            assert_eq!(send(task), there, "{scope}");
+            assert_eq!(send(task), Ok(()), "{scope}");
             assert_eq!(send(other), Err(3), "{scope}");
+        }
+    }
+    /// A stop made before a SIGCONT and sent by pidfd after it stops the
+    /// process.
+    #[test]
+    fn a_stop_by_pidfd_is_sent_after_the_sigcont_before_it() {
+        let (mut k, mut t, m) = setup();
+        for scope in [1, 2, 4] {
+            let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+            assert_eq!(syscall(&mut c, &mut ct, &cm, 109, [0; 6]), 0);
+            let pid = c.process().pid;
+            let stop = signals::PendingSignal::user(19, 0);
+            let cont = [u64::from(pid), 18, 0, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 62, cont), 0);
+            let ids = t.state.credentials.task_ids();
+            let task = k.processes().task_ref(pid);
+            k.processes()
+                .send_by_pidfd((1, &ids), task, scope, stop)
+                .unwrap();
+            c.checkpoint(&mut ct, &cm);
+            assert!(c.group.is_stopped(), "{scope}");
         }
     }
     #[test]

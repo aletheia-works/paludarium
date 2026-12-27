@@ -2985,8 +2985,8 @@ impl Processes {
             .map(|entry| entry.group.uses_memory(space))
     }
     /// Whether task `tid` has exited, as a pidfd sees it: a process as
-    /// [`Self::exited`], a thread that does not lead its process never, as
-    /// it is gone (`None`) once it exits, which Linux's `release_task` does
+    /// a zombie, until it is reaped, a thread that does not lead its process
+    /// never, as it is gone (`None`) once it exits, which Linux's `release_task` does
     /// at once for an untraced one.
     fn task_exited(&self, tid: u32) -> Option<bool> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3283,6 +3283,12 @@ impl Processes {
         if !self.refers(task) {
             return Err(Errno(3));
         }
+        // Sent now, not as the caller made it: a stop after the SIGCONTs
+        // before it, which else discards it.
+        let signal = signals::PendingSignal {
+            born: signals::generation(),
+            ..signal
+        };
         match scope {
             PIDFD_SIGNAL_PROCESS_GROUP => {
                 self.queue_group(&mut entries, (caller, sender), task.id, signal)
@@ -3504,7 +3510,7 @@ impl Processes {
         }
     }
     /// Continues `group` if it is stopped, for a SIGCONT that no process
-    /// sends (a timer's): its parent sees it as one from [`Self::signal`].
+    /// sends (a timer's): its parent sees it as one from [`Self::kill`].
     /// Under the table's lock, as [`Self::job_stop`].
     pub(crate) fn continue_group(&self, group: &ThreadGroup) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3540,7 +3546,9 @@ impl Processes {
     ) -> Result<(), Errno> {
         let number = signal.number;
         let entry = entries.get_mut(&pid).ok_or(Errno(3))?;
-        if number == 0 {
+        // A zombie takes none, so that none counts for its user, as Linux's
+        // `prepare_signal` drops one for a process that is on its way out.
+        if number == 0 || entry.status.is_some() {
             return Ok(());
         }
         // A thread past its last signal takes none, though it is there to be
@@ -3591,7 +3599,7 @@ impl Processes {
         };
         // SIGCONT resumes a stopped process at once, as Linux's
         // prepare_signal does, and its parent's wait can see that.
-        if number == 18 && entry.status.is_none() && entry.group.is_stopped() {
+        if number == 18 && entry.group.is_stopped() {
             send(&entry.group, signal)?;
             entry.group.job_continue();
             Self::report_continue(entries, pid);
@@ -6570,8 +6578,9 @@ impl Kernel {
     /// `pidfd_send_signal(pidfd, sig, info, flags)`, as Linux's
     /// `do_pidfd_send_signal`. `PIDFD_SELF_THREAD` (-10000) names the
     /// calling thread, `PIDFD_SELF_THREAD_GROUP` (-10001) its process, and
-    /// any other number must be a pidfd (`EBADF`), which names its process,
-    /// or with `PIDFD_THREAD` its thread, which is then its default scope.
+    /// any other number must be a pidfd (`EBADF`) of a task the caller's PID
+    /// namespace numbers (`EINVAL`), which names its process, or with
+    /// `PIDFD_THREAD` its thread, which is then its default scope.
     /// One scope flag may take the place of that scope (`EINVAL` for an
     /// unknown flag or more than one): `PIDFD_SIGNAL_THREAD` sends to the
     /// thread the ID names, as `tkill` (`SI_TKILL`), `PIDFD_SIGNAL_THREAD_GROUP`
@@ -6618,7 +6627,8 @@ impl Kernel {
                 (pidfd.task, scope)
             }
         };
-        let pid = task.id;
+        // Whether it is the calling thread, not one gone whose ID it has.
+        let itself = task.id == thread.tid && task == own(thread.tid);
         let scope = if flags == 0 { scope } else { flags };
         let number = a[1] as i32;
         let given = if a[2] == 0 {
@@ -6628,9 +6638,7 @@ impl Kernel {
             if signal.number != number {
                 return Err(Errno::EINVAL);
             }
-            if impersonates(signal.code)
-                && (pid != thread.tid || scope == PIDFD_SIGNAL_PROCESS_GROUP)
-            {
+            if impersonates(signal.code) && (!itself || scope == PIDFD_SIGNAL_PROCESS_GROUP) {
                 return Err(Errno::EPERM);
             }
             Some(signal)
@@ -6639,7 +6647,7 @@ impl Kernel {
         let uid = sender.user.sent_uid(sender.uid);
         let caller = self.process.pid;
         if scope == PIDFD_SIGNAL_THREAD
-            && pid == thread.tid
+            && itself
             && given.is_none()
             && (0..=64).contains(&number)
             && number != SIGCONT

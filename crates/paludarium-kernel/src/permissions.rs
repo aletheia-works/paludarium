@@ -1619,21 +1619,16 @@ pub(crate) fn remove_set_ids(creds: &Credentials, file: &dyn FileHandle) {
 }
 
 /// `utimensat`'s check (`may_setattr`, `setattr_prepare`): an immutable
-/// file is not touched, nor is a time `set` (not now nor left out) on an
-/// immutable or append-only one (EPERM); then the owner or `CAP_FOWNER`
-/// sets any time; anyone else may only `touch` it to now, with permission
-/// to write it (EACCES), and else gets EPERM.
-pub(crate) fn times(
-    creds: &Credentials,
-    stat: &FileStat,
-    touch: bool,
-    set: bool,
-) -> Result<(), Errno> {
-    if touch && attributes::immutable(stat) {
-        return Err(Errno::EPERM);
-    }
-    if set {
+/// file is not touched, and any other change of its times, one of them now
+/// and the other left out too, is refused on an immutable or append-only
+/// one (EPERM); then the owner or `CAP_FOWNER` sets any time; anyone else
+/// may only `touch` it, both times to now, with permission to write it
+/// (EACCES), and else gets EPERM.
+pub(crate) fn times(creds: &Credentials, stat: &FileStat, touch: bool) -> Result<(), Errno> {
+    if !touch {
         attributes::unchangeable(stat)?;
+    } else if attributes::immutable(stat) {
+        return Err(Errno::EPERM);
     }
     let owns = unchecked(creds) || owner_or_capable(creds, stat);
     if touch && !owns {
@@ -1938,14 +1933,14 @@ mod permissions_tests {
             chown(&Credentials::default(), &mine, Some(5), Some(5)),
             Ok(true)
         );
-        assert_eq!(times(&user, &mine, false, true), Ok(()));
-        assert_eq!(times(&user, &file(0o100666, 0, 0), true, false), Ok(()));
+        assert_eq!(times(&user, &mine, false), Ok(()));
+        assert_eq!(times(&user, &file(0o100666, 0, 0), true), Ok(()));
         assert_eq!(
-            times(&user, &file(0o100666, 0, 0), false, true),
+            times(&user, &file(0o100666, 0, 0), false),
             Err(Errno::EPERM)
         );
         assert_eq!(
-            times(&user, &file(0o100644, 0, 0), true, false),
+            times(&user, &file(0o100644, 0, 0), true),
             Err(Errno::EACCES)
         );
         assert_eq!(

@@ -3185,9 +3185,8 @@ fn a_walk_back_to_a_mounted_proc_asks_for_its_present_status() {
     }
 }
 
-/// The mode and group of what each call makes in a directory with a group of
-/// its own, by callers in that group and out of it: the group's bit stays as
-/// `chmod` would leave it, whatever the umask takes.
+/// The mode of what each call makes in a directory with a group of its own, by
+/// callers in that group and out of it, whatever the umask takes.
 #[test]
 fn what_is_made_has_the_mode_its_directory_allows() {
     const O_TMPFILE: u64 = 0o20200000;

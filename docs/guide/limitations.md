@@ -610,9 +610,7 @@ still follow 7.0 and are moving to master
   A change of mode, owner or times, or a `truncate`, by the link of another
   process's descriptor (`/proc/<pid>/fd/3`) to a file on a read-only mount of
   `/proc` does not ask that mount, where Linux refuses it (`EROFS`); this is
-  being implemented. So is one more: `utimensat` with one time now
-  (`UTIME_NOW`) and the other left out (`UTIME_OMIT`) succeeds on an
-  immutable or append-only file, where Linux gives `EPERM`.
+  being implemented.
 - **Access and change times**: `stat` and `statx` give 0 for both, whatever
   the file and its file system, a mounted host directory's too: neither
   `utimensat`, a read nor a change of the file's bytes, mode or owner shows
@@ -2270,9 +2268,10 @@ still follow 7.0 and are moving to master
   directory, or of a process's `/proc` directory once the process has ended, a
   path with `..` or a name, and one by its link in `/proc/self/fd` with a slash
   after it, is mostly `ENOENT`, where Linux goes on from the directory. From
-  the descriptor of a directory that another file system covers now, or whose
-  mount was taken away, `.` and any other path go on from what is at the
-  directory's path. And an
+  the descriptor of a directory that another file system covers now, `.` and
+  any other path go on from what is at the directory's path. So they do from
+  one opened through a proc file system mounted elsewhere, or through a bind
+  mount of the kernel's `/proc` or `/dev`, once that mount was taken away. And an
   open of `/proc` with a tmpfs, a sysfs or a directory mounted on it opens the
   kernel's own directory, and one of another process's `fd` directory in `/proc`
   with `/.` after it does not ask for the permission to search that directory.

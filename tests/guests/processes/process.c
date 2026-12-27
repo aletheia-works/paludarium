@@ -45314,6 +45314,35 @@ static void procm_unnamed(const char *dir) {
                 }
     if (rmdir(p) || rmdir(q) || rmdir(u) || chmod(dir, 0700)) exit(cut_short(__LINE__));
 }
+/* The times of a file with inode flags: now, left out or given, by its path
+   and its descriptor. */
+static void procm_flagged_times(void) {
+    char dir[] = "/tmp/proc-mount-times-XXXXXX", path[300];
+    if (!mkdtemp(dir)) exit(cut_short(__LINE__));
+    printf("times: mount=%d\n", procm_result(mount("tmpfs", dir, "tmpfs", 0, NULL)));
+    snprintf(path, sizeof path, "%s/f", dir);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    static const unsigned flags[] = {0, 0x10, 0x20, 0x40};
+    static const long at[] = {UTIME_NOW, UTIME_OMIT, 5};
+    static const char *const says[] = {"now", "left out", "given"};
+    for (int f = 0; f < 4; f++) {
+        unsigned word = flags[f];
+        printf("times flags=%x: set=%d", word, procm_result(ioctl(fd, 0x40086602, &word)));
+        printf(" none=%d", procm_result(utimensat(AT_FDCWD, path, NULL, 0)));
+        printf(" %d\n", procm_result(futimens(fd, NULL)));
+        for (int i = 0; i < 9; i++) {
+            const struct timespec times[2] = {{1, at[i / 3]}, {2, at[i % 3]}};
+            printf(" %s, %s:", says[i / 3], says[i % 3]);
+            printf(" %d", procm_result(utimensat(AT_FDCWD, path, times, 0)));
+            printf(" %d\n", procm_result(futimens(fd, times)));
+        }
+    }
+    unsigned none = 0;
+    ioctl(fd, 0x40086602, &none);
+    close(fd);
+    umount2(dir, 0);
+    rmdir(dir);
+}
 static int procm_inner(void) {
     const unsigned long quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
     if (syscall(SYS_unshare, CLONE_NEWNS)) return 80;
@@ -45363,6 +45392,7 @@ static int procm_inner(void) {
     procm_unnamed(dir);
     procm_detached_names();
     procm_read_only_bind(dir);
+    procm_flagged_times();
     /* The same through fsopen, fsconfig, fsmount and move_mount. */
     int ctx = (int)syscall(430, "proc", 0);
     printf("fsopen=%d\n", ctx < 0 ? errno : 0);

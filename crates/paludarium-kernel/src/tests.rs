@@ -3583,6 +3583,25 @@ fn inode_flags_read_back_and_refuse_what_linux_refuses() {
     assert_eq!(f.ret(86, &[file, other]), eperm);
     assert_eq!(f.ret(82, &[file, other]), eperm);
     assert_eq!(f.ret(280, &[at, file, 0, 0]), eperm);
+    // One time now and the other left out sets them no less than a time
+    // given does, unlike both now.
+    let (now, omit) = ((1u64 << 30) - 1, (1u64 << 30) - 2);
+    let one_time = |f: &mut Fixture, atime: u64, mtime: u64| {
+        let times = DATA + 0x600;
+        for (i, word) in [0, atime, 0, mtime].into_iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(times + i as u64 * 8), word)
+                .unwrap();
+        }
+        [
+            f.ret(280, &[at, file, times, 0]),
+            f.ret(280, &[fd, 0, times, 0]),
+        ]
+    };
+    assert_eq!(one_time(&mut f, now, omit), [eperm; 2]);
+    assert_eq!(one_time(&mut f, omit, now), [eperm; 2]);
+    assert_eq!(one_time(&mut f, now, now), [eperm; 2]);
+    assert_eq!(one_time(&mut f, omit, omit), [0; 2]);
     assert_eq!(f.ret(21, &[file, 2]), eperm);
     f.mem.write(GuestAddr(DATA + 0x340), b"user.a\0").unwrap();
     assert_eq!(f.ret(188, &[file, DATA + 0x340, out, 1, 0]), eperm);
@@ -3603,6 +3622,9 @@ fn inode_flags_read_back_and_refuse_what_linux_refuses() {
     assert_eq!(f.ret(285, &[appending, 3, 0, 1]), eperm);
     assert_eq!(f.ret(87, &[file]), eperm);
     assert_eq!(f.ret(280, &[at, file, 0, 0]), 0);
+    assert_eq!(one_time(&mut f, now, omit), [eperm; 2]);
+    assert_eq!(one_time(&mut f, omit, now), [eperm; 2]);
+    assert_eq!(one_time(&mut f, now, now), [0; 2]);
     // Cleared, it goes.
     f.mem.write(GuestAddr(out), &0u32.to_le_bytes()).unwrap();
     assert_eq!(f.ret(16, &[fd, 0x4008_6602, out]), 0);

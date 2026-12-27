@@ -4005,13 +4005,9 @@ enum Change {
     Mode(u32),
     /// `chown`'s owner and group, as kernel IDs; `None` leaves one as it is.
     Owner(Option<u32>, Option<u32>),
-    /// `utimensat`'s times: now (`touch`), or times given (`set`), and the
-    /// modification time it sets (`None` leaves it).
-    Times {
-        touch: bool,
-        set: bool,
-        mtime: Option<i128>,
-    },
+    /// `utimensat`'s times: both now (`touch`) or not, and the modification
+    /// time it sets (`None` leaves it).
+    Times { touch: bool, mtime: Option<i128> },
     /// `truncate`'s new size.
     Size,
 }
@@ -4145,8 +4141,8 @@ fn change_generated_file(
                 return Err(Errno::EPERM);
             }
         }
-        Change::Times { touch, set, mtime } => {
-            kernels_times(c, &target, opened, &stat, (touch, set))?;
+        Change::Times { touch, mtime } => {
+            kernels_times(c, &target, opened, &stat, touch)?;
             if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, None, None, mtime);
             } else if opened
@@ -5555,12 +5551,12 @@ fn opened_times(
     c: &Context<'_>,
     d: &Descriptor,
     stat: &FileStat,
-    (touch, set): (bool, bool),
+    touch: bool,
 ) -> Result<(), Errno> {
     if in_proc(&d.path) {
-        return kernels_times(c, &d.path, Some(d), stat, (touch, set));
+        return kernels_times(c, &d.path, Some(d), stat, touch);
     }
-    crate::permissions::times(&c.process.credentials, stat, touch, set)
+    crate::permissions::times(&c.process.credentials, stat, touch)
 }
 /// [`crate::permissions::times`] of the kernel's file at `path`, whose mode
 /// does not decide for all of them ([`kernels_permission`]).
@@ -5569,10 +5565,10 @@ fn kernels_times(
     path: &[u8],
     opened: Option<&Descriptor>,
     stat: &FileStat,
-    (touch, set): (bool, bool),
+    touch: bool,
 ) -> Result<(), Errno> {
     let creds = &c.process.credentials;
-    match crate::permissions::times(creds, stat, touch, set) {
+    match crate::permissions::times(creds, stat, touch) {
         Err(Errno::EACCES) | Ok(())
             if touch && !crate::permissions::owner_or_capable(creds, stat) =>
         {
@@ -5794,11 +5790,9 @@ const UTIME_OMIT: u64 = (1 << 30) - 2;
 /// `utimensat(dirfd, path, times, flags)`, in the order Linux checks it.
 fn utimensat(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let now = || c.host.clock(ClockId::Realtime).map(i128::from);
-    // Setting both times to now (`ATTR_TOUCH`) needs less than setting them,
-    // and leaving out or setting one to now less than giving one
-    // (`ATTR_TIMES_SET`).
+    // Setting both times to now (`ATTR_TOUCH`) needs less than any other
+    // change of them (`ATTR_TIMES_SET`).
     let mut touch = true;
-    let mut set = false;
     let mut valid = true;
     let (atime, mtime) = if a[2] == 0 {
         let now = now()?;
@@ -5814,7 +5808,6 @@ fn utimensat(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         for (slot, i) in times.iter_mut().zip([0, 2]) {
             let (seconds, nanos) = (field(i) as i64, field(i + 1));
             touch &= nanos == UTIME_NOW;
-            set |= nanos != UTIME_NOW && nanos != UTIME_OMIT;
             *slot = match nanos {
                 UTIME_OMIT => None,
                 UTIME_NOW => Some(now()?),
@@ -5836,7 +5829,7 @@ fn utimensat(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         times_refused(c, a)?;
         return Err(Errno::EINVAL);
     }
-    set_times_at(c, a, atime, mtime, (touch, set))
+    set_times_at(c, a, atime, mtime, touch)
 }
 /// What `utimensat` changes: the file of a descriptor, or the one at a path,
 /// with what the walk to it found.
@@ -5896,51 +5889,51 @@ fn set_times_at(
     a: [u64; 6],
     atime: Option<i128>,
     mtime: Option<i128>,
-    (touch, set): (bool, bool),
+    touch: bool,
 ) -> Result<u64, Errno> {
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
     let (p, found) = match timed(c, a)? {
         Timed::Path(path, found) => (path, found),
         Timed::Descriptor(d) => {
-            if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
+            if let Some(changed) = change_open(c, &d, Change::Times { touch, mtime }) {
                 return changed;
             }
             crate::permissions::want_write_opened(c.files, &d)?;
             let stat = d.file.stat()?;
-            opened_times(c, &d, &stat, (touch, set))?;
+            opened_times(c, &d, &stat, touch)?;
             return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
         }
     };
     match reached_to_change(c, &p, follow, false)? {
         Some(Followed::Path { path, follow }) => {
-            let change = Change::Times { touch, set, mtime };
+            let change = Change::Times { touch, mtime };
             if let Some(changed) = change_generated(c, &path, follow, change) {
                 return changed;
             }
             let stat = c.files.fs().metadata(&path, follow)?;
             crate::permissions::want_write(c.files, &path, follow)?;
-            crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
+            crate::permissions::times(&c.process.credentials, &stat, touch)?;
             c.files.fs().set_times(&path, follow, atime, mtime)?;
             fifo_ends_take_times(c, &path, &stat, mtime);
             return Ok(0);
         }
         Some(Followed::File(d)) => {
-            if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
+            if let Some(changed) = change_open(c, &d, Change::Times { touch, mtime }) {
                 return changed;
             }
             crate::permissions::want_write_opened(c.files, &d)?;
             let stat = d.file.stat()?;
-            opened_times(c, &d, &stat, (touch, set))?;
+            opened_times(c, &d, &stat, touch)?;
             return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
         }
         None => {}
     }
-    if let Some(changed) = change_generated(c, &p, follow, Change::Times { touch, set, mtime }) {
+    if let Some(changed) = change_generated(c, &p, follow, Change::Times { touch, mtime }) {
         return changed;
     }
     crate::permissions::want_write(c.files, &p, follow)?;
     if let Some(stat) = found.file {
-        crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
+        crate::permissions::times(&c.process.credentials, &stat, touch)?;
     }
     c.files.fs().set_times(&p, follow, atime, mtime)?;
     if let Ok(stat) = c.files.fs().metadata(&p, follow) {
@@ -6041,7 +6034,7 @@ fn futimesat(c: &mut Context<'_>, dirfd: u64, path: u64, times: u64) -> Result<u
         [dirfd, path, 0, 0, 0, 0],
         Some(atime),
         Some(mtime),
-        (touch, !touch),
+        touch,
     )
 }
 /// `utime(path, times)`: a `struct utimbuf` of whole seconds (`EFAULT`), or
@@ -6060,7 +6053,7 @@ fn utime(c: &mut Context<'_>, path: u64, times: u64) -> Result<u64, Errno> {
         [AT_FDCWD, path, 0, 0, 0, 0],
         Some(atime),
         Some(mtime),
-        (touch, !touch),
+        touch,
     )
 }
 /// The owner and group of a `chown` call, as kernel IDs: -1 leaves one as
@@ -16031,10 +16024,10 @@ fn task_link(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
 /// records: the generated files, a link in `/proc/self/fd` opened again,
 /// or the filesystem's file.
 /// `O_TMPFILE` in the directory `p`, as Linux's `vfs_tmpfile`: a directory
-/// the thread may write and search (`EACCES`), of a file system that makes
-/// such files (`EOPNOTSUPP`, as `/proc`'s), and a regular file there with
-/// no name, of the permission bits of `mode` the umask leaves, owned as a
-/// file the thread made there. Its path is the directory's, with the name
+/// the thread may write and search (`EACCES`), not the immutable one of a
+/// process or a thread (`EPERM`), of a file system that makes such files
+/// (`EOPNOTSUPP`, as `/proc`'s), and a regular file there with no name, of the
+/// mode and owner any file the thread makes there has. Its path is the directory's, with the name
 /// `#<inode>` taken away, where nothing is found.
 fn open_tmpfile(
     c: &mut Context<'_>,

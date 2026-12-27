@@ -503,7 +503,7 @@ static int left(void) {
     return of_device("left", 0);
 }
 
-/* Every call on open files of /proc/sys, by the descriptor and by its link, once what they were opened in is
+/* Changes, attributes, access, reads and writes of open files of /proc/sys, by the descriptor and by its link, once what they were opened in is
    another's or gone. Root sets the time of files of its own network namespace alone. From UNMAPPED on, the
    files are of the namespaces of a user namespace, whose root the caller becomes after the open (UNMAPPED), is
    at it (OWNER) or was at it (NESTED). */
@@ -519,8 +519,7 @@ static const struct { const char *path; int own; } settings[] = {
 };
 static void every_call(int state, const char *who, unsigned i, int fd, int written) {
     const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
-    /* What the root of a network namespace may do to "net" itself is in docs/guide/limitations.md. */
-    const int times = state < OWNER ? settings[i].own == 1 || strcmp(who, "root") : i > 0;
+    const int times = settings[i].own == 1 || strcmp(who, "root");
     const int machines = settings[i].own != 1 && (settings[i].own != 2 || state < UNMAPPED);
     struct file f = {.name = settings[i].path, .fd = fd};
     snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", fd);
@@ -580,8 +579,14 @@ static int held(int state) {
     if (state == REMOVED && remove_device()) return 5;
     if (state == SPACES && unshare(CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS)) return 6;
     /* The kernel ends it a little later. */
-    if (state == ENDED)
-        for (int tries = 0; tries < 1000 && !syscall(SYS_faccessat2, fds[1], "", F_OK, AT_EMPTY_PATH); tries++) usleep(10000);
+    if (state == ENDED) {
+        int tries = 0;
+        while (tries < 1000 && !syscall(SYS_faccessat2, fds[1], "", F_OK, AT_EMPTY_PATH)) usleep(10000), tries++;
+        if (tries == 1000) {
+            dprintf(2, "cut short: the network namespace did not end\n");
+            return 12;
+        }
+    }
     if (state < USER_SPACE)
         for (unsigned i = 0; i < COUNT(settings); i++) every_call(state, "root", i, fds[i], i == 4 ? written : -1);
     if (state < UNMAPPED && (nobodys() || prctl(PR_SET_DUMPABLE, 1))) return 7;

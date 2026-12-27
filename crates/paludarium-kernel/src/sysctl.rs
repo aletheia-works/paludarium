@@ -2290,7 +2290,8 @@ pub(crate) fn inode(entry: Entry) -> u64 {
 /// 0644 or for `aio-nr` 0444.
 fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
     match entry {
-        Entry::Directory(directory) if directory.net() => {
+        // `/proc/sys/net` itself is of no network namespace.
+        Entry::Directory(directory) if directory.net() && !matches!(directory, Directory::Net) => {
             let (uid, gid) = net_owner(c);
             FileStat {
                 uid,

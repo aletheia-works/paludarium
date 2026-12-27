@@ -701,7 +701,8 @@ mod linux {
         aio_timer => ("aio-timer", "aio"),
         // Gives files trusted attributes, and a process a number (CAP_SYS_ADMIN).
         attribute_limits => ("attribute-limits", "attribute-limits", root),
-        // Gives files another owner and trusted attributes (CAP_CHOWN, CAP_SYS_ADMIN).
+        // Gives files another owner and trusted attributes (CAP_CHOWN, CAP_SYS_ADMIN), and
+        // makes network devices in a network namespace of its own (CAP_NET_ADMIN).
         attributes => ("attributes", "attributes", root),
         // Only master's sockets take `user.*` attributes (dc0876b9846d).
         attributes_socket => ("attributes-socket", "attributes", root, latest),

@@ -546,8 +546,8 @@ unmapped nobody kernel/threads-max read: 1
 unmapped nobody fs/mqueue/msg_max fd: -1/0/-22/-22 0/-1 -95/-95/-95/-95 0/0
 unmapped nobody fs/mqueue/msg_max link: -1/0/-22/-22 0/-1 -95/-95/-95/-95 0/0
 unmapped nobody fs/mqueue/msg_max read: 1
-owner nobody net fd: -1/-/-22/-22 -/- -95/-13/-13/-13 0/-13
-owner nobody net link: -1/-/-22/-22 -/- -95/-13/-13/-13 0/-13
+owner nobody net fd: -1/-/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+owner nobody net link: -1/-/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
 owner nobody net read: -21
 owner nobody net/ipv4 fd: -1/0/-22/-22 0/0 -95/-13/-13/-13 0/-13
 owner nobody net/ipv4 link: -1/0/-22/-22 0/0 -95/-13/-13/-13 0/-13
@@ -588,8 +588,8 @@ owner nobody kernel/threads-max read: 1
 owner nobody fs/mqueue/msg_max fd: -1/0/-22/-22 0/0 -95/-95/-95/-95 0/0
 owner nobody fs/mqueue/msg_max link: -1/0/-22/-22 0/0 -95/-95/-95/-95 0/0
 owner nobody fs/mqueue/msg_max read: 1
-nested nobody net fd: -1/-/-22/-22 -/- -95/-13/-13/-13 0/-13
-nested nobody net link: -1/-/-22/-22 -/- -95/-13/-13/-13 0/-13
+nested nobody net fd: -1/-/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
+nested nobody net link: -1/-/-22/-22 -13/-1 -95/-13/-13/-13 0/-13
 nested nobody net read: -21
 nested nobody net/ipv4 fd: -1/0/-22/-22 0/0 -95/-13/-13/-13 0/-13
 nested nobody net/ipv4 link: -1/0/-22/-22 0/0 -95/-13/-13/-13 0/-13

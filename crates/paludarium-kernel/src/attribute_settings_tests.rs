@@ -1,5 +1,5 @@
-//! Every call that changes or asks an open file of `/proc/sys`, by its
-//! descriptor and by its link, once what it was opened in is another's or
+//! Changes, attributes and access of an open file of `/proc/sys`, by its
+//! descriptor and by its link, and a read and a write of it, once what it was opened in is another's or
 //! gone: the rows of `attribute_settings.txt`, which are Linux 7.4's answers
 //! as the guest `attributes` prints them.
 #![allow(clippy::unwrap_used)]
@@ -204,12 +204,7 @@ fn state(name: &str) -> Vec<String> {
             }
         }
         for (i, (path, own)) in FILES.into_iter().enumerate() {
-            // What the root of a network namespace may do to `net` itself is
-            // in `limitations.md`.
-            let own = match name {
-                "owner" | "nested" => i > 0,
-                _ => own || who == "nobody",
-            };
+            let own = own || who == "nobody";
             let written = (i == 4).then_some(written);
             rows(
                 &mut e,

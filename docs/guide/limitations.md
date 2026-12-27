@@ -2373,9 +2373,7 @@ still follow 7.0 and are moving to master
   The extended attributes of what a `cwd`, `root` or `map_files` link of `/proc`
   leads to are not reached by the link itself: reading one finds none, and a
   change is `EOPNOTSUPP`, where Linux takes those of the file (in progress).
-  Four more differences of attributes in `/proc` are in progress. The root of a
-  network namespace may set the time of `/proc/sys/net` itself, where Linux
-  refuses it (`EACCES` for the present time, `EPERM` for another). An extended
+  Three more differences of attributes in `/proc` are in progress. An extended
   attribute by a descriptor of a file of `/proc` asks the mode the file was
   opened with, not one changed since. `fstat` still shows an open file or directory of
   `/proc/sys/net` whose device or network namespace is gone, where Linux gives

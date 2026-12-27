@@ -7224,8 +7224,10 @@ kernel.
   `ipv4/neigh/<device>` and `ipv6/neigh/<device>`, and ICMP's limits:
   `ipv4/icmp_msgs_burst`, `icmp_msgs_per_sec`, `icmp_ratelimit` and
   `icmp_ratemask`, and `ipv6/icmp/ratelimit` and `ratemask`. They and their
-  directories belong to the root of the user namespace that owns the
-  network namespace; the files are 0644, which root and whoever has
+  directories, but not `/proc/sys/net` itself, belong to the root of the user
+  namespace that owns the network namespace. An open one does not keep that
+  namespace: once it or the device is gone, a read and a write are `ENOENT`. The
+  files are 0644, which root and whoever has
   `CAP_NET_ADMIN` over that namespace may open to write
   (`net_ctl_permissions`, `EACCES`, and `EPERM` at a write that may not).
   Each takes an `int` as `proc_dointvec` does. The first namespace starts

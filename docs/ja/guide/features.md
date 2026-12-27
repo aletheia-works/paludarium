@@ -6072,8 +6072,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `ipv4/neigh/<デバイス>` と `ipv6/neigh/<デバイス>` の近隣の表のパラメーター、ICMP の制限の
   `ipv4/icmp_msgs_burst`、`icmp_msgs_per_sec`、
   `icmp_ratelimit`、`icmp_ratemask` と `ipv6/icmp/ratelimit`、`ratemask` です。
-  ファイルとディレクトリは、
-  ネットワーク名前空間を持つユーザー名前空間の root のもので、ファイルは 0644 です。
+  ファイルとディレクトリは（`/proc/sys/net` 自体を除いて）、ネットワーク名前空間を持つ
+  ユーザー名前空間の root のものです。開いたファイルはその名前空間を残しません。名前空間か装置が
+  なくなると、読み書きは `ENOENT` です。ファイルは 0644 です。
   書き込みで開けるのは、root と、その名前空間への `CAP_NET_ADMIN` を持つものです
   （`net_ctl_permissions`。開けなければ `EACCES`、書き込みのときに書けなければ
   `EPERM`）。どれも `proc_dointvec` と同じく `int` を 1 つ取ります。最初の名前空間は、

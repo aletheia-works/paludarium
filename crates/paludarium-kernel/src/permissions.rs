@@ -348,6 +348,18 @@ pub(crate) fn permission(creds: &Credentials, stat: &FileStat, mask: u32) -> Res
     Err(Errno::EACCES)
 }
 
+/// The mode of a file that is no directory, made with `mode` in the directory
+/// `parent`, before the umask. It takes the group of a set-group-ID directory,
+/// and so keeps a set-group-ID bit with group execution only from a member of
+/// that group or with `CAP_FSETID`.
+pub(crate) fn new_mode(creds: &Credentials, parent: &FileStat, mode: u32) -> u32 {
+    let runs_as_group = parent.mode & 0o2000 != 0 && mode & 0o2010 == 0o2010;
+    if runs_as_group && !in_group(creds, parent.gid) && !capable(creds, parent, CAP_FSETID) {
+        return mode & !0o2000;
+    }
+    mode
+}
+
 /// `may_create`: writing and searching the directory a name goes into.
 pub(crate) fn may_create(creds: &Credentials, parent: &FileStat) -> Result<(), Errno> {
     permission(creds, parent, MAY_WRITE | MAY_EXEC)

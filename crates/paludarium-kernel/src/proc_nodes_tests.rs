@@ -2713,3 +2713,70 @@ fn a_walk_back_to_a_mounted_proc_asks_for_its_present_status() {
         }
     }
 }
+
+/// The mode and group of what each call makes in a directory with a group of
+/// its own, by callers in that group and out of it: the group's bit stays as
+/// `chmod` would leave it, whatever the umask takes.
+#[test]
+fn what_is_made_has_the_mode_its_directory_allows() {
+    const O_TMPFILE: u64 = 0o20200000;
+    const MKNOD: u64 = 133;
+    const SETGROUPS: u64 = 116;
+    const UMASK: u64 = 95;
+    let mut wrong = Vec::new();
+    let mut rows = 0;
+    for (dir_mode, who) in [0o2777, 0o777]
+        .into_iter()
+        .flat_map(|mode| ["root", "in", "out"].map(|who| (mode, who)))
+    {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/group", [0o777, 0]), 0);
+        assert_eq!(e.on(CHOWN, "/tmp/group", [0, 12]), 0);
+        assert_eq!(e.on(CHMOD, "/tmp/group", [dir_mode, 0]), 0);
+        if who != "root" {
+            e.m.write_u64(GuestAddr(OUT), 12).unwrap();
+            let count = u64::from(who == "in");
+            assert_eq!(e.call(SETGROUPS, [count, OUT, 0, 0, 0]), 0);
+            become_user(&mut e, 1000);
+        }
+        for (umask, mode) in [0, 0o10, 0o22]
+            .into_iter()
+            .flat_map(|umask| [0o2775, 0o2765, 0o6711, 0o775].map(|mode| (umask, mode)))
+        {
+            assert!(e.call(UMASK, [umask, 0, 0, 0, 0]) >= 0);
+            for way in ["open", "unnamed", "file", "fifo", "socket", "mkdir"] {
+                rows += 1;
+                let name = format!("/tmp/group/{way}-{umask:o}-{mode:o}");
+                let made = match way {
+                    "open" => e.on(OPEN, &name, [0o101, mode]),
+                    "unnamed" => e.on(OPEN, "/tmp/group", [O_TMPFILE | 1, mode]),
+                    "file" => e.on(MKNOD, &name, [0o100_000 | mode, 0]),
+                    "mkdir" => e.on(MKDIR, &name, [mode | 0o1000, 0]),
+                    "fifo" => e.on(MKNOD, &name, [0o010_000 | mode, 0]),
+                    _ => e.on(MKNOD, &name, [0o140_000 | mode, 0]),
+                };
+                assert!(made >= 0, "{name}: {made}");
+                let got = if way == "unnamed" {
+                    e.call(5, [made as u64, OUT, 0, 0, 0])
+                } else {
+                    e.on(4, &name, [OUT, 0])
+                };
+                assert_eq!(got, 0, "{name}");
+                let got = e.m.read_u64(GuestAddr(OUT + 24)).unwrap() & 0o7777;
+                let lost = dir_mode == 0o2777 && who == "out" && mode & 0o2010 == 0o2010;
+                let expected = if way == "mkdir" {
+                    (mode | 0o1000) & 0o1777 & !umask | dir_mode & 0o2000
+                } else {
+                    mode & !umask & !(u64::from(lost) * 0o2000)
+                };
+                if got != expected {
+                    wrong.push(format!(
+                        "{dir_mode:o} {who} {way} {mode:o}, umask {umask:o}: {got:o}, not {expected:o}"
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 432);
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}

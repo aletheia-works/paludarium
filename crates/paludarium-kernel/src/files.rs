@@ -11767,7 +11767,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
                 landlock_name(c, &p, crate::landlock::MAKE_DIR)?;
             }
-            c.files.fs().mkdir(&p, (mode as u32) & !c.files.umask())?;
+            // Its set-user-ID and set-group-ID bits are not the call's to give.
+            let mode = mode as u32 & 0o1777 & !c.files.umask();
+            c.files.fs().mkdir(&p, mode)?;
             if let Some(parent) = created {
                 crate::permissions::own(c.files, &c.process.credentials, &p, false, &parent);
             }
@@ -14264,6 +14266,9 @@ pub(crate) fn open_with(
                 let (file, path) = if flags & O_TMPFILE == O_TMPFILE {
                     open_tmpfile(c, &p, flags, mode)?
                 } else {
+                    let mode = created.as_ref().map_or(mode, |parent| {
+                        crate::permissions::new_mode(&c.process.credentials, parent, mode)
+                    });
                     open_path(c, &p, flags, mode)?
                 };
                 // A generated file that is no directory, as `do_open` refuses
@@ -15597,6 +15602,7 @@ fn open_tmpfile(
     if generated(p) {
         return Err(Errno(95));
     }
+    let mode = crate::permissions::new_mode(&c.process.credentials, &dir, mode);
     let mode = mode & 0o7777 & !c.files.umask();
     let file = c.files.fs().tmpfile(p, flags, mode)?;
     let creds = &c.process.credentials;
@@ -20417,7 +20423,10 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
     if device {
         return Err(Errno::EPERM);
     }
-    let permissions = mode & 0o7777 & !c.files.umask();
+    let permissions = created.as_ref().map_or(mode, |parent| {
+        crate::permissions::new_mode(&c.process.credentials, parent, mode)
+    });
+    let permissions = permissions & 0o7777 & !c.files.umask();
     match kind {
         0o010000 => {
             c.files.fs().make_fifo(&p, permissions)?;

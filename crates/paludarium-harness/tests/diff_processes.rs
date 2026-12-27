@@ -1669,6 +1669,8 @@ mod linux {
         // Makes a network namespace. Linux master's MPTcpExt has ten items
         // that 7.0's has not (among them 3420c0fd7e's and e468d37118's).
         processes_netstat_latest => ("netstat-latest", "process", root, latest),
+        // Makes files as a member of a group and as another user, which takes root to be both.
+        processes_new_file_modes => ("new-file-modes", "new-file-modes", root),
         processes_no_name => ("no-name", "process"),
         processes_nofile_limit => ("nofile-limit", "process"),
         processes_nosymfollow => ("nosymfollow", "process"),

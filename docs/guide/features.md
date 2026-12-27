@@ -6072,7 +6072,10 @@ kernel.
   the caller's filesystem IDs, and `connect` or `sendto` to one needs permission
   to write the file the path names, before it looks at the file's type.
   What is made in a set-group-ID directory takes the directory's group, and a
-  new directory the bit as well. `fchmod` and `fchown` also change the mode
+  new directory the bit as well: `mkdir` takes no set-user-ID or set-group-ID
+  bit from the mode it is given. Any other file made there keeps a set-group-ID
+  bit with group execution, as the call gives it before the umask, only from a
+  member of that group or with `CAP_FSETID`. `fchmod` and `fchown` also change the mode
   and owner that `fstat` reports for a pipe made by `pipe` or `pipe2`, whose
   two ends share them, and for each socket, which start as the filesystem IDs
   of the thread that made them, or that accepted a connection. Standard input,

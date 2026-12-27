@@ -45,8 +45,22 @@ fn message(e: &mut Env, kind: u32, body: &[u32]) {
     assert_eq!(e.call(3, [netlink, 0, 0, 0, 0]), 0);
 }
 
+/// Whether the file of a row is no namespace's that the test made.
+fn machines(label: &str) -> bool {
+    let (state, path) = label.split_once(" ").unwrap();
+    let path = path.rsplit(' ').next().unwrap();
+    let made = matches!(state, "unmapped" | "owner" | "nested")
+        && [
+            "user/max_net_namespaces",
+            "kernel/shmmax",
+            "fs/mqueue/msg_max",
+        ]
+        .contains(&path);
+    !made && !path.starts_with("net/")
+}
+
 /// The lines of one file.
-fn rows(e: &mut Env, lines: &mut Vec<String>, label: &str, own: bool, fds: (u64, Option<u64>)) {
+fn rows(e: &mut Env, lines: &mut Vec<String>, label: &str, times: bool, fds: (u64, Option<u64>)) {
     let (fd, written) = fds;
     let none = u64::from(u32::MAX);
     let given: Vec<u8> = [1_000_000_001u64, 5, 1_000_000_002, 6]
@@ -64,9 +78,15 @@ fn rows(e: &mut Env, lines: &mut Vec<String>, label: &str, own: bool, fds: (u64,
         let mode = e.call(chmod, [file, 0o644, 0, 0, 0]);
         let mut owners = String::new();
         for (uid, gid) in [(none, none), (0, 0), (1, 2)] {
+            // The guest does not ask this of the machine's own files, which
+            // get a new change time from it.
+            if uid == none && machines(label) {
+                owners += "/-";
+                continue;
+            }
             owners += &format!("/{}", e.call(chown, [file, uid, gid, 0, 0]));
         }
-        let times = if own || !label.contains(" root ") {
+        let times = if times {
             let (at, path) = if way == "fd" { (fd, 0) } else { (CWD, link) };
             let now = e.call(280, [at, path, 0, 0, 0]);
             e.m.write(GuestAddr(OUT), &given).unwrap();
@@ -103,9 +123,40 @@ fn rows(e: &mut Env, lines: &mut Vec<String>, label: &str, own: bool, fds: (u64,
     lines.push(line);
 }
 
+/// Makes the caller nobody, who may write its own `uid_map`.
+fn become_nobody(e: &mut Env) {
+    for call in [119, 117] {
+        assert_eq!(e.call(call, [NOBODY, NOBODY, NOBODY, 0, 0]), 0);
+    }
+    // PR_SET_DUMPABLE.
+    assert_eq!(e.call(157, [4, 1, 0, 0, 0]), 0);
+}
+fn map(e: &mut Env, file: &str, line: &str) {
+    let map = e.on(2, &format!("/proc/self/{file}"), [1, 0]) as u64;
+    let text = e.put(2, line);
+    let size = line.len() as u64;
+    assert_eq!(e.call(1, [map, text, size, 0, 0]), size as i64);
+}
+
 fn state(name: &str) -> Vec<String> {
+    // The user, network, IPC and UTS namespaces.
+    const NEW: [u64; 5] = [0x5c00_0000, 0, 0, 0, 0];
     let mut e = Env::new();
-    assert_eq!(e.call(272, [NEWNET, 0, 0, 0, 0]), 0);
+    let root_there = matches!(name, "unmapped" | "owner" | "nested");
+    if root_there {
+        become_nobody(&mut e);
+        assert_eq!(e.call(272, NEW), 0);
+        if name != "unmapped" {
+            map(&mut e, "uid_map", "0 65534 1");
+        }
+        // A caller without a group there makes no other user namespace.
+        if name == "nested" {
+            map(&mut e, "setgroups", "deny");
+            map(&mut e, "gid_map", "0 65534 1");
+        }
+    } else {
+        assert_eq!(e.call(272, [NEWNET, 0, 0, 0, 0]), 0);
+    }
     // RTM_NEWLINK of `va`, a veth whose other end is `vb`.
     let (va, vb, label) = (0x6176, 0x6276, 3 << 16 | 7);
     #[rustfmt::skip]
@@ -130,29 +181,35 @@ fn state(name: &str) -> Vec<String> {
         "removed" => message(&mut e, 0x0001_0011, &[0, 1000, 0, 0]),
         // The mount, UTS, IPC and PID namespaces.
         "spaces" => assert_eq!(e.call(272, [0x2c02_0000, 0, 0, 0, 0]), 0),
+        "unmapped" => map(&mut e, "uid_map", "0 65534 1"),
+        "nested" => {
+            assert_eq!(e.call(272, NEW), 0);
+            map(&mut e, "uid_map", "0 0 1");
+        }
         _ => {}
     }
     let mut lines = Vec::new();
     let user = matches!(name, "user" | "mapped");
     for who in ["root", "nobody"] {
-        if who == "nobody" {
-            for call in [119, 117] {
-                assert_eq!(e.call(call, [NOBODY, NOBODY, NOBODY, 0, 0]), 0);
-            }
-            // PR_SET_DUMPABLE, for its own `uid_map`.
-            assert_eq!(e.call(157, [4, 1, 0, 0, 0]), 0);
-            if user {
-                assert_eq!(e.call(272, [0x5c00_0000, 0, 0, 0, 0]), 0);
-            }
-            if name == "mapped" {
-                let map = e.on(2, "/proc/self/uid_map", [1, 0]) as u64;
-                let text = e.put(2, "0 65534 1");
-                assert_eq!(e.call(1, [map, text, 9, 0, 0]), 9);
-            }
-        } else if user {
+        if who == "root" && (user || root_there) {
             continue;
         }
+        if who == "nobody" && !root_there {
+            become_nobody(&mut e);
+            if user {
+                assert_eq!(e.call(272, NEW), 0);
+            }
+            if name == "mapped" {
+                map(&mut e, "uid_map", "0 65534 1");
+            }
+        }
         for (i, (path, own)) in FILES.into_iter().enumerate() {
+            // What the root of a network namespace may do to `net` itself is
+            // in `limitations.md`.
+            let own = match name {
+                "owner" | "nested" => i > 0,
+                _ => own || who == "nobody",
+            };
             let written = (i == 4).then_some(written);
             rows(
                 &mut e,
@@ -170,7 +227,8 @@ fn state(name: &str) -> Vec<String> {
 fn an_open_setting_answers_as_linux_does_wherever_the_caller_is() {
     let mut got = Vec::new();
     for name in [
-        "here", "left", "removed", "ended", "spaces", "user", "mapped",
+        "here", "left", "removed", "ended", "spaces", "user", "mapped", "unmapped", "owner",
+        "nested",
     ] {
         got.extend(state(name));
     }

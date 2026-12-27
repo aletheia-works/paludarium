@@ -2621,7 +2621,7 @@ fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
         Entry::Directory(_) => return None,
         Entry::Setting(setting) => (
             Value::Mqueue(queues(c), setting),
-            Writers::Owner(owner(c).0),
+            Writers::Owner(ipc(c).owner_shared()),
         ),
         // The machine's: root's, which only root may open to write.
         Entry::Kernel(file @ (Kernel::SchedRtPeriodUs | Kernel::SchedRtRuntimeUs)) => (
@@ -2665,7 +2665,10 @@ fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
         Entry::Kernel(file) if file.next_id() => {
             (Value::Kernel(ipc(c), file), Writers::Restorer(ipc(c)))
         }
-        Entry::Kernel(file) => (Value::Kernel(ipc(c), file), Writers::Owner(owner(c).0)),
+        Entry::Kernel(file) => (
+            Value::Kernel(ipc(c), file),
+            Writers::Owner(ipc(c).owner_shared()),
+        ),
         // `pid_table_root_permissions`: the namespace's root, or whoever has
         // `CAP_SYS_ADMIN` over it, has the owner's bits.
         Entry::PidMax => (Value::PidMax(pid_space(c)), Writers::PidAdmin(pid_space(c))),
@@ -2724,9 +2727,10 @@ enum Writers {
     None,
     /// Root: user ID 0 outside any user namespace (`test_perm`).
     Root,
-    /// The root of the user namespace that owns the IPC namespace, by its
-    /// user ID (`mq_permissions`, `ipc_permissions`).
-    Owner(u32),
+    /// The root of this user namespace, which owns the IPC namespace, as it
+    /// is mapped at each call: root while it is not (`mq_permissions`,
+    /// `ipc_permissions`).
+    Owner(Arc<Namespace>),
     /// Whoever has `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` over the user
     /// namespace that owns this IPC namespace (`ipc_permissions` for the
     /// `*_next_id` files).
@@ -2760,7 +2764,7 @@ impl Writers {
         match self {
             Self::None => false,
             Self::Root => credentials.euid == 0,
-            Self::Owner(uid) => credentials.euid == *uid,
+            Self::Owner(user) => credentials.euid == user.kernel_of(Kind::User, 0).unwrap_or(0),
             Self::Restorer(space) => may_restore(credentials, space),
             Self::PidRestorer(processes) => calling_pid_space(processes)
                 .is_ok_and(|(_, space)| may_restore(credentials, &space)),

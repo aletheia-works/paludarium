@@ -513,24 +513,31 @@ static int left(void) {
 }
 
 /* Every call on open files of /proc/sys, by the descriptor and by its link, once what they were opened in is
-   another's or gone. Root sets the time of files of its own network namespace alone. */
-enum { HERE, LEFT, REMOVED, ENDED, SPACES, USER_SPACE, MAPPED, STATES };
-static const char *const states[] = {"here", "left", "removed", "ended", "spaces", "user", "mapped"};
+   another's or gone. Root sets the time of files of its own network namespace alone. From UNMAPPED on, the
+   files are of the namespaces of a user namespace, whose root the caller becomes after the open (UNMAPPED), is
+   at it (OWNER) or was at it (NESTED). */
+enum { HERE, LEFT, REMOVED, ENDED, SPACES, USER_SPACE, MAPPED, UNMAPPED, OWNER, NESTED };
+static const char *const states[] = {"here", "left", "removed", "ended", "spaces", "user", "mapped", "unmapped", "owner", "nested"};
+/* Whether each is of the network namespace, or else (2) of one that the caller makes from UNMAPPED on. The others
+   are the machine's, which even an owner of -1 and -1 gives a new change time: they are not asked for that. */
 static const struct { const char *path; int own; } settings[] = {
     {"net", 0}, {"net/ipv4", 1}, {"net/ipv4/ip_forward", 1}, {"net/ipv4/conf/va", 1},
     {"net/ipv4/conf/va/forwarding", 1}, {"net/ipv4/neigh/va/app_solicit", 1},
-    {"user", 0}, {"user/max_net_namespaces", 0}, {"kernel", 0}, {"kernel/hostname", 0},
-    {"kernel/shmmax", 0}, {"kernel/pid_max", 0}, {"kernel/threads-max", 0}, {"fs/mqueue/msg_max", 0},
+    {"user", 0}, {"user/max_net_namespaces", 2}, {"kernel", 0}, {"kernel/hostname", 0},
+    {"kernel/shmmax", 2}, {"kernel/pid_max", 0}, {"kernel/threads-max", 0}, {"fs/mqueue/msg_max", 2},
 };
 static void every_call(int state, const char *who, unsigned i, int fd, int written) {
     const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
-    const int times = settings[i].own || strcmp(who, "root");
+    /* What the root of a network namespace may do to "net" itself is in docs/guide/limitations.md. */
+    const int times = state < OWNER ? settings[i].own == 1 || strcmp(who, "root") : i > 0;
+    const int machines = settings[i].own != 1 && (settings[i].own != 2 || state < UNMAPPED);
     struct file f = {.name = settings[i].path, .fd = fd};
     snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", fd);
     for (int way = 0; way < WAYS; way += BY_LINK) {
         printf("%s %s %s %s:", states[state], who, settings[i].path, ways[way]);
         printf(" %d", change_mode(&f, way, 0644));
-        printf("/%d", change_owner(&f, way, -1, -1));
+        if (machines) printf("/-");
+        else printf("/%d", change_owner(&f, way, -1, -1));
         printf("/%d", change_owner(&f, way, 0, 0));
         printf("/%d", change_owner(&f, way, 1, 2));
         if (times) {
@@ -553,9 +560,22 @@ static void every_call(int state, const char *who, unsigned i, int fd, int writt
     if (written >= 0) say("write", told(write(written, "1", 1) - 1));
     printf("\n");
 }
+static int written_to(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY), failed = write(fd, text, strlen(text)) != (long)strlen(text);
+    close(fd);
+    return failed;
+}
+static int user_space(const char *map) {
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS)) return 1;
+    return map && written_to("/proc/self/uid_map", map);
+}
 static int held(int state) {
     int fds[COUNT(settings)];
-    if (unshare(CLONE_NEWNET) || new_device()) return 1;
+    const char *map = "0 65534 1";
+    if (state >= UNMAPPED && (nobodys() || prctl(PR_SET_DUMPABLE, 1) || user_space(state == UNMAPPED ? NULL : map))) return 10;
+    /* A caller without a group there makes no other user namespace. */
+    if (state == NESTED && (written_to("/proc/self/setgroups", "deny") || written_to("/proc/self/gid_map", map))) return 11;
+    if ((state < UNMAPPED && unshare(CLONE_NEWNET)) || new_device()) return 1;
     for (unsigned i = 0; i < COUNT(settings); i++) {
         char path[96];
         snprintf(path, sizeof path, "/proc/sys/%s", settings[i].path);
@@ -572,9 +592,10 @@ static int held(int state) {
         for (int tries = 0; tries < 1000 && !syscall(SYS_faccessat2, fds[1], "", F_OK, AT_EMPTY_PATH); tries++) usleep(10000);
     if (state < USER_SPACE)
         for (unsigned i = 0; i < COUNT(settings); i++) every_call(state, "root", i, fds[i], i == 4 ? written : -1);
-    if (nobodys() || prctl(PR_SET_DUMPABLE, 1)) return 7;
-    if (state >= USER_SPACE && unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS)) return 8;
-    if (state == MAPPED && write(open("/proc/self/uid_map", O_WRONLY), "0 65534 1", 9) != 9) return 9;
+    if (state < UNMAPPED && (nobodys() || prctl(PR_SET_DUMPABLE, 1))) return 7;
+    if ((state == USER_SPACE || state == MAPPED) && user_space(state == MAPPED ? map : NULL)) return 8;
+    if (state == UNMAPPED && written_to("/proc/self/uid_map", map)) return 9;
+    if (state == NESTED && user_space("0 0 1")) return 9;
     for (unsigned i = 0; i < COUNT(settings); i++) every_call(state, "nobody", i, fds[i], i == 4 ? written : -1);
     return 0;
 }
@@ -585,6 +606,9 @@ static int without_network(void) { return held(ENDED); }
 static int other_spaces(void) { return held(SPACES); }
 static int other_user(void) { return held(USER_SPACE); }
 static int other_root(void) { return held(MAPPED); }
+static int later_root(void) { return held(UNMAPPED); }
+static int own_root(void) { return held(OWNER); }
+static int left_root(void) { return held(NESTED); }
 
 /* Which of two faults a call tells of. */
 static void both_wrong(void) {
@@ -630,6 +654,7 @@ int main(int argc, char **argv) {
         missed |= apart(directories) | apart(reused) | apart(first_init) | apart(setting) | apart(removed) | apart(left);
         missed |= apart(here) | apart(moved) | apart(without_device) | apart(without_network);
         missed |= apart(other_spaces) | apart(other_user) | apart(other_root);
+        missed |= apart(later_root) | apart(own_root) | apart(left_root);
     }
     for (unsigned who = 0; who < COUNT(callers); who++)
         for (unsigned part = first; part < end; part++) {

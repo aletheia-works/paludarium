@@ -10,7 +10,7 @@ Two groups narrow the jobs that run on scarce runners. "unit" is the unit
 test jobs: a crate they test, or a file outside the crates their sources name
 by a relative path. "safari" is the Safari row of the wasm programs: the
 "wasm" group without the changes that only reach crates the Wasm module does
-not link.
+not link, or Playwright, which does not drive Safari.
 
 A merge queue's merge_group event has no changed files to read: the pull
 requests in it passed on their own, and the queue asks whether main still
@@ -112,6 +112,9 @@ EXPENSIVE = frozenset(
     }
 )
 
+# Playwright, which drives every browser of the wasm programs but Safari.
+PLAYWRIGHT = ("spikes/wasm-threads/package.json", "spikes/wasm-threads/package-lock.json")
+
 # First match wins. "dir/" matches everything below dir, "*.ext" any file
 # with that extension, anything else the exact path.
 RULES = (
@@ -181,8 +184,7 @@ RULES = (
     ({"rust", "dependencies"}, ("tests/guests/events/rust/",)),
     # Guests, coverage scripts and their tests are used by the Rust jobs.
     ({"rust"}, ("tests/", "scripts/", "tools/")),
-    # The Playwright that drives the browsers of the wasm programs.
-    ({"wasm"}, ("spikes/wasm-threads/package.json", "spikes/wasm-threads/package-lock.json")),
+    ({"wasm"}, PLAYWRIGHT),
     # Documentation, infrastructure, the other workflows, lint settings and
     # local development helpers.
     (
@@ -240,8 +242,8 @@ def narrow(path, groups, reach=None):
     if path in reach["unit_reads"]:
         groups |= {"unit"}
     # Outside the crates, the wasm group's rules already name what the Wasm
-    # programs read, Safari's row included.
-    if "wasm" in groups:
+    # programs read, Safari's row included, except for Playwright.
+    if "wasm" in groups and path not in PLAYWRIGHT:
         groups |= {"safari"}
     return groups
 
@@ -568,8 +570,8 @@ def self_test():
         "scripts/interface-docs.py": NONE,
         "scripts/printf-order.py": NONE,
         "scripts/printf-order-allow.txt": NONE,
-        "spikes/wasm-threads/package.json": {"wasm", "safari"},
-        "spikes/wasm-threads/package-lock.json": {"wasm", "safari"},
+        "spikes/wasm-threads/package.json": {"wasm"},
+        "spikes/wasm-threads/package-lock.json": {"wasm"},
         "spikes/wasm-threads/src/lib.rs": NONE,
         "deny.toml": {"dependencies"},
         "scripts/deny.sh": {"dependencies"},

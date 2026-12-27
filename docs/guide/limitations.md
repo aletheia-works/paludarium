@@ -2988,9 +2988,11 @@ still follow 7.0 and are moving to master
   others of the calls named first wake with all that wait; a wakeup counts
   whoever gets what came. Here any of the tasks that wait may get it, and the
   wakeup of a call that got nothing may not count. For that read, write or
-  `accept` it never does: where the task waited alone and one that never waited
-  took what came, Linux 7.4 makes the task wait for one more period the next
-  time something comes, and here it goes at once.
+  `accept` it does not, unless the task's attributes change as it waits: where
+  it waited alone and one that never waited took what came, Linux 7.4 makes the
+  task wait for one more period for what comes past its new deadline, and here
+  it goes at once. A `tee` that waited may also return 0 here, where another
+  task takes the bytes while it waits for its next period.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator

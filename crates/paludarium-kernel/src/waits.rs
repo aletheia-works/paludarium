@@ -925,7 +925,8 @@ mod tests {
     }
 
     /// A task that sat out the rest of its period for what another task took
-    /// meanwhile was not woken, where Linux wakes only the first that waits:
+    /// meanwhile is taken not to have been woken, where Linux wakes only the
+    /// first that waits, which it was not unless it had waited longest:
     /// it runs at once for what comes in the next period, which its new
     /// deadline would have made it wait for too. Of a file that wakes all,
     /// the wake-up counts, as it does where something was left.

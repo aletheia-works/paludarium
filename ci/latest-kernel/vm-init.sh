@@ -1,7 +1,7 @@
 #!/bin/bash
 # PID 1 of the virtual machine: sets up what systemd and the differential job
 # of ci.yml set up on the runner, runs /vm/run-suites.sh as the user runner and
-# powers off.
+# ends the machine.
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
 # The mounts, with systemd's flags, which some cases print.
 mount --make-rshared /
@@ -44,6 +44,6 @@ dmesg > /vm/dmesg
 date > /vm/finished
 sync
 mount -o remount,ro / 2> /dev/null
-echo o > /proc/sysrq-trigger
-sleep 10
-reboot -f
+# At once, in this write, whatever the other CPUs do: boot.sh's -no-reboot ends
+# QEMU at a reset. A power-off comes later and waits for a CPU that is locked up.
+echo b > /proc/sysrq-trigger

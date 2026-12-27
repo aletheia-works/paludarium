@@ -2266,16 +2266,31 @@ still follow 7.0 and are moving to master
   `lstat`, and an `open` with `O_CREAT | O_NOFOLLOW`, of a symbolic link that
   leads there, with `/.` after it, is `ENOENT` whatever is there. All are being
   implemented.
-- **Unnamed files in `/dev` and `/proc`**: an `open` with `O_TMPFILE` of `/dev`
-  is `EOPNOTSUPP`, where Linux makes a file, and so is one of `/proc/self`,
-  where Linux gives `EPERM`. One of the root of a proc file system, named with
-  no slash after it, asks the mode that root started with, not the one `chmod`
-  gave it since: a user it lets in gets `EACCES`, where Linux gives
-  `EOPNOTSUPP`. One by a symbolic link that leads through a link in `/proc` to
-  a directory elsewhere, such as one to `/proc/self/cwd/dir`, makes no file and
-  is `ENOENT` or `EOPNOTSUPP`. An `openat2` with `OPENAT2_REGULAR` of a device
-  with a slash after its name is `ENOTDIR`, where Linux gives `EFTYPE`. All are
-  being implemented.
+- **Paths past a directory that is gone**: from the descriptor of a removed
+  directory, or of a process's `/proc` directory once the process has ended, a
+  path with `..` or a name, and one by its link in `/proc/self/fd` with a slash
+  after it, is mostly `ENOENT`, where Linux goes on from the directory. From
+  the descriptor of a directory that another file system covers now, or whose
+  mount was taken away, `.` and any other path go on from what is at the
+  directory's path. And an
+  open of `/proc` with a tmpfs, a sysfs or a directory mounted on it opens the
+  kernel's own directory, and one of another process's `fd` directory in `/proc`
+  with `/.` after it does not ask for the permission to search that directory.
+  All are being implemented.
+- **Where an unnamed file is made**: an `open` with `O_TMPFILE` looks for its
+  directory by path once more. It makes no file, mostly with `EOPNOTSUPP` or
+  `ENOENT`, by a symbolic link that leads through a link in `/proc` to a
+  directory elsewhere, such as one to `/proc/self/cwd/dir`, by a descriptor's
+  link in `/proc/self/fd` or by an empty path, where Linux makes one in that
+  directory, or gives `EROFS` on a read-only mount. In a removed directory
+  Linux gives `EPERM`. The link in `/proc/self/fd` of a file made by way of a
+  symbolic link names that link, not the directory it leads to. With something
+  other than a proc file system on `/proc`, neither `/proc/`, with a slash, nor
+  a name after it makes a file. And an `open` of `/dev`, or of a devtmpfs mounted
+  elsewhere, is `EOPNOTSUPP`, where Linux makes a file. All are being
+  implemented.
+- **`OPENAT2_REGULAR` of a device with a slash after its name**: an `openat2`
+  gives `ENOTDIR`, where Linux gives `EFTYPE`. This is being implemented.
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory
   takes neither `RENAME_NOREPLACE` nor `RENAME_EXCHANGE` (`EINVAL`), as a
   Linux filesystem without them.

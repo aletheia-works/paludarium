@@ -14366,9 +14366,10 @@ pub(crate) fn open_with(
 ) -> Result<(Option<u32>, Descriptor), Errno> {
     let asked = flags as u32;
     // `build_open_flags`: `__O_TMPFILE` only with `O_DIRECTORY`, without
-    // `O_CREAT`, and to write, whatever else the flags say.
+    // `O_CREAT`, and to write. `O_PATH` beats it ([`path_flags`]).
     const O_TMPFILE_MASK: u32 = 0o20000000 | 0o200000 | 0o100;
-    if asked & 0o20000000 != 0 && (asked & O_TMPFILE_MASK != 0o20200000 || asked & 3 == 0) {
+    let unnamed = path_flags(asked) & 0o20000000 != 0;
+    if unnamed && (asked & O_TMPFILE_MASK != 0o20200000 || asked & 3 == 0) {
         return Err(Errno::EINVAL);
     }
     // No directory is made of a name, whatever the path.
@@ -14380,15 +14381,23 @@ pub(crate) fn open_with(
     if raw.is_empty() && asked & O_EMPTYPATH != 0 {
         return open_empty(c, dir, asked, mode, resolve, reserve);
     }
-    // `.` from a descriptor of a removed directory, which no path names:
-    // the directory itself, where Linux's walk stays.
-    if raw == b"."
+    // `.` from a descriptor of a removed directory, which no path names, with
+    // any slashes and dots after it: the directory itself, where Linux's walk
+    // stays.
+    if raw.starts_with(b".")
+        && raw
+            .split(|&b| b == b'/')
+            .all(|part| matches!(part, b"" | b"."))
         && dir as i32 != -100
         && let Ok(d) = c.files.starting_descriptor(dir)
         && let Ok(stat) = d.file.stat()
         && stat.mode & 0o170000 == 0o040000
         && stat.links == 0
     {
+        // Which it searches, for a dot too.
+        let creds = &c.process.credentials;
+        let searched = crate::permissions::permission(creds, &stat, crate::permissions::MAY_EXEC);
+        none_free_first(c, reserve, searched)?;
         return open_empty(c, dir, asked, mode, resolve, reserve);
     }
     let regular = resolve & OPENAT2_REGULAR != 0;
@@ -16049,6 +16058,10 @@ fn open_tmpfile(
             return Err(Errno::ENOTDIR);
         }
     }
+    // The root of a proc file system, by whatever path: one with a slash after
+    // it tells the mode that has now.
+    let root = Route::from_root(&b"/proc/"[..]);
+    let p = if is_proc(c, p) { &root } else { p };
     let dir = if generated(p) {
         generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?.0
     } else {
@@ -16074,10 +16087,13 @@ fn open_tmpfile(
     if dir.mode & 0o170000 != 0o040000 {
         return Err(Errno::ENOTDIR);
     }
-    crate::permissions::permission(&c.process.credentials, &dir, MAY_WRITE | MAY_EXEC)?;
     if generated(p) {
-        return Err(Errno(95));
+        // The directory that `self`, `thread-self` and dots lead to.
+        let at = own_proc(c, &generated_dots(c, p)?);
+        may_write_directory(c, crate::permissions::trimmed(&at), &dir)?;
+        return Err(Errno::EOPNOTSUPP);
     }
+    crate::permissions::permission(&c.process.credentials, &dir, MAY_WRITE | MAY_EXEC)?;
     let mode = crate::permissions::new_mode(&c.process.credentials, &dir, mode);
     let mode = mode & 0o7777 & !c.files.umask();
     let file = c.files.fs().tmpfile(p, flags, mode)?;
@@ -16094,6 +16110,44 @@ fn open_tmpfile(
     }
     path.extend_from_slice(format!("#{}", file.stat()?.inode).as_bytes());
     Ok((file, path))
+}
+/// Whether `p` leads to the root of the proc file system on `/proc`, by links
+/// that a lookup may follow.
+fn is_proc(c: &Context<'_>, p: &Route) -> bool {
+    looked_up_at(c.files, p).is_some_and(|p| p[..] == b"/proc"[..])
+        && c.files
+            .namespaced()
+            .generated_mount_in(b"/", b"/proc", false)
+            .is_some_and(|on| on.file == b"/proc")
+}
+/// Whether the thread may write and search the kernel's directory at `p` with
+/// status `stat`, as `inode_permission` asks it. The directory of a process or
+/// a thread in `/proc` is immutable, one in `/proc/sys` lets no one write, not
+/// root either, and a process may do all to its own descriptors' directory.
+fn may_write_directory(c: &Context<'_>, p: &[u8], stat: &FileStat) -> Result<(), Errno> {
+    use crate::permissions::{MAY_EXEC, MAY_WRITE};
+    use crate::proc::{OwnEntry, TaskEntry};
+    if Generated::of(p) == Generated::Proc {
+        if p == b"/proc/sys" || p.starts_with(b"/proc/sys/") {
+            return Err(Errno::EACCES);
+        }
+        match own_entry(c, p) {
+            Some(OwnEntry::Directory) => return Err(Errno::EPERM),
+            Some(OwnEntry::Descriptors) => return Ok(()),
+            _ => {}
+        }
+        match task_path(c, p) {
+            Some(path) if path.entry == TaskEntry::Directory => return Err(Errno::EPERM),
+            Some(path)
+                if path.pid == c.process.pid
+                    && matches!(path.entry, TaskEntry::Descriptors | TaskEntry::MappedFiles) =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    crate::permissions::permission(&c.process.credentials, stat, MAY_WRITE | MAY_EXEC)
 }
 /// Whether the kernel's `path` in `/dev` or `/dev/pts` is a device that is
 /// there.

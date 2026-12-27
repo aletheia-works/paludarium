@@ -807,6 +807,447 @@ fn an_unnamed_file_after_a_slash_in_proc_asks_the_new_mode() {
         e.t.state.credentials = root.clone();
     }
 }
+/// `O_TMPFILE` of `/proc`, or of a symbolic link to it, asks the mode of what is
+/// mounted there; with a slash after `/proc`, of a proc file system there. Each
+/// has its mode before it comes to `/proc`, by a bind mount or moved there.
+#[test]
+fn an_unnamed_file_asks_only_the_mount_that_is_seen() {
+    const O_TMPFILE: u64 = 0o20200000;
+    const BIND: u64 = 4096;
+    const MOVE: u64 = 8192;
+    let mut wrong = Vec::new();
+    let mut rows = 0;
+    // On the kernel's own `/proc`, or on a new one mounted there first.
+    for second in [false, true] {
+        for (what, below_it) in [
+            ("proc", ""),
+            ("proc", "/sysvipc"),
+            ("sysfs", ""),
+            ("devtmpfs", ""),
+            ("tmpfs", ""),
+            ("directory", ""),
+        ] {
+            for how in [BIND, MOVE] {
+                if how == MOVE && (what == "directory" || !below_it.is_empty()) {
+                    continue; // No mount's root.
+                }
+                for (below, over) in [0o555, 0o777, 0o700]
+                    .into_iter()
+                    .flat_map(|below| [0o555, 0o777, 0o733, 0o755, 0o700].map(|over| (below, over)))
+                {
+                    let mut e = Env::new();
+                    let mount = |e: &mut Env, what: &str, at: &str, kind: bool, flags| {
+                        let (what, at) = (e.put(4, what), e.put(5, at));
+                        e.call(MOUNT, [what, at, if kind { what } else { 0 }, flags, 0])
+                    };
+                    assert_eq!(e.on(MKDIR, "/tmp/upper", [0o755, 0]), 0);
+                    assert_eq!(e.two(SYMLINK, "/proc", "/tmp/link"), 0);
+                    if what != "directory" {
+                        assert_eq!(mount(&mut e, what, "/tmp/upper", true, 0), 0, "{what}");
+                    }
+                    if second {
+                        // The kernel's own, under both, has that mode too.
+                        assert_eq!(e.on(CHMOD, "/proc", [below, 0]), 0);
+                        assert_eq!(mount(&mut e, "proc", "/proc", true, 0), 0);
+                    }
+                    let source = format!("/tmp/upper{below_it}");
+                    assert_eq!(e.on(CHMOD, "/proc", [below, 0]), 0);
+                    assert_eq!(e.on(CHMOD, &source, [over, 0]), 0, "{what}");
+                    assert_eq!(e.on(4, &source, [OUT, 0]), 0);
+                    let mode = e.m.read_u64(GuestAddr(OUT + 24)).unwrap();
+                    assert_eq!(mode & 0o7777, over, "{what}{below_it}");
+                    let mounted = mount(&mut e, &source, "/proc", false, how);
+                    // The kernel's own `/proc` takes none of these yet.
+                    assert_eq!(mounted, if second { 0 } else { -95 }, "{what}{below_it}");
+                    if mounted != 0 {
+                        continue;
+                    }
+                    for user in [false, true] {
+                        if user {
+                            become_user(&mut e, 1000);
+                        }
+                        for path in ["/proc", "/proc/", "/proc//", "/tmp/link", "/tmp/link/"] {
+                            rows += 1;
+                            let got = e.on(OPEN, path, [O_TMPFILE | 1, 0o600]).min(0);
+                            // With a slash after `/proc`, an open does not
+                            // find a sysfs, a tmpfs or a directory there yet.
+                            let seen =
+                                matches!(what, "proc" | "devtmpfs") || !path.starts_with("/proc/");
+                            let expected = match what {
+                                _ if user && if seen { over } else { below } & 0o3 != 0o3 => EACCES,
+                                "tmpfs" | "directory" if seen => 0,
+                                _ => -95, // EOPNOTSUPP
+                            };
+                            if got != expected {
+                                wrong.push(format!(
+                                    "{what}{below_it} how={how} second={second} below={below:o} \
+                                     over={over:o} user={user} {path}: {got}, not {expected}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 1500);
+    assert!(
+        wrong.is_empty(),
+        "{} of {rows}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+/// The same of a proc file system mounted away from `/proc`, and of what is
+/// mounted on it or on its `sysvipc`, by each way a call can name the place.
+#[test]
+fn an_unnamed_file_asks_the_mount_a_call_came_through() {
+    const O_TMPFILE: u64 = 0o20200000;
+    const O_PATH: u64 = 0o10_200_000;
+    const BIND: u64 = 4096;
+    let mut wrong = Vec::new();
+    let mut walks = 0;
+    let mut rows = 0;
+    for (what, place) in [
+        // The proc at `/tmp/p` itself, a bind mount of one elsewhere and of
+        // the kernel's own, and what is on the first one.
+        ("itself", "/tmp/p"),
+        ("itself", "/tmp/p/sysvipc"),
+        ("bound", "/tmp/p"),
+        ("bound", "/tmp/p/sysvipc"),
+        ("own", "/tmp/p"),
+        ("proc", "/tmp/p"),
+        ("sysfs", "/tmp/p"),
+        ("devtmpfs", "/tmp/p"),
+        ("tmpfs", "/tmp/p"),
+        ("directory", "/tmp/p"),
+        ("proc", "/tmp/p/sysvipc"),
+        ("sysfs", "/tmp/p/sysvipc"),
+        ("devtmpfs", "/tmp/p/sysvipc"),
+        ("tmpfs", "/tmp/p/sysvipc"),
+        ("directory", "/tmp/p/sysvipc"),
+    ] {
+        for (below, over) in [0o555, 0o777, 0o700]
+            .into_iter()
+            .flat_map(|below| [0o555, 0o777, 0o733, 0o755, 0o700].map(|over| (below, over)))
+        {
+            if what == "own" && below != over {
+                continue; // One mode, by either name.
+            }
+            let mut e = Env::new();
+            let mount = |e: &mut Env, what: &str, at: &str, kind: bool| {
+                let (what, at) = (e.put(4, what), e.put(5, at));
+                let (kind, flags) = if kind { (what, 0) } else { (0, BIND) };
+                assert_eq!(e.call(MOUNT, [what, at, kind, flags, 0]), 0);
+            };
+            for dir in ["/tmp/p", "/tmp/upper", "/tmp/q"] {
+                assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+            }
+            assert_eq!(e.two(SYMLINK, place, "/tmp/link"), 0);
+            assert_eq!(e.on(CHMOD, "/proc", [below, 0]), 0);
+            match what {
+                "own" => mount(&mut e, "/proc", "/tmp/p", false),
+                "bound" => {
+                    mount(&mut e, "proc", "/tmp/q", true);
+                    mount(&mut e, "/tmp/q", "/tmp/p", false);
+                }
+                _ => mount(&mut e, "proc", "/tmp/p", true),
+            }
+            match what {
+                "itself" | "bound" => assert_eq!(e.on(CHMOD, place, [over, 0]), 0),
+                "own" => {}
+                _ => {
+                    if what != "directory" {
+                        mount(&mut e, what, "/tmp/upper", true);
+                    }
+                    assert_eq!(e.on(CHMOD, place, [below, 0]), 0);
+                    assert_eq!(e.on(CHMOD, "/tmp/upper", [over, 0]), 0);
+                    mount(&mut e, "/tmp/upper", place, false);
+                }
+            }
+            let dir = e.on(OPEN, place, [O_PATH, 0]);
+            assert!(dir >= 0, "{what} {place}: {dir}");
+            assert_eq!(e.on(80, place, [0, 0]), 0);
+            for user in [false, true] {
+                if user {
+                    become_user(&mut e, 1000);
+                }
+                for (at, path) in [
+                    (CWD, place),
+                    (CWD, &format!("{place}/")),
+                    (CWD, &format!("{place}//")),
+                    (CWD, &format!("{place}/.")),
+                    (CWD, "/tmp/link"),
+                    (CWD, "/tmp/link/"),
+                    (CWD, "."),
+                    (dir as u64, "."),
+                ] {
+                    rows += 1;
+                    let name = e.put(0, path);
+                    let got = e.call(257, [at, name, O_TMPFILE | 1, 0o600, 0]).min(0);
+                    let expected = match what {
+                        _ if user && over & 0o3 != 0o3 => EACCES,
+                        "tmpfs" | "directory" => 0,
+                        _ => -95, // EOPNOTSUPP
+                    };
+                    // A walk through a mounted proc still asks the mode of the
+                    // kernel's own in some of these, for any open: then this
+                    // one is refused as that is.
+                    let plain = e.call(257, [at, name, O_PATH, 0, 0]).min(0);
+                    if plain == EACCES && got == EACCES && expected != EACCES {
+                        walks += 1;
+                    } else if got != expected {
+                        wrong.push(format!(
+                            "{what} on {place} below={below:o} over={over:o} user={user} \
+                             {path}@{}: {got}, not {expected}",
+                            if at == CWD { "" } else { "fd" }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((rows, walks), (3408, 86));
+    assert!(
+        wrong.is_empty(),
+        "{} of {rows}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+/// With a tmpfs, a directory or a sysfs on `/proc`, how the path is written
+/// tells whether `O_TMPFILE` finds that or the kernel's own directory; the
+/// same descriptor gives the same each time.
+#[test]
+fn an_unnamed_file_of_a_covered_proc_goes_by_how_its_path_is_written() {
+    const O_TMPFILE: u64 = 0o20200000;
+    const O_PATH: u64 = 0o10_200_000;
+    const EMPTYPATH: u64 = 1 << 26;
+    for kind in ["tmpfs", "directory", "sysfs"] {
+        let mut e = Env::new();
+        let mount = |e: &mut Env, from: &str, at: &str, flags: u64| {
+            let (from, to) = (e.put(4, from), e.put(5, at));
+            assert_eq!(e.call(MOUNT, [from, to, from, flags, 0]), 0);
+        };
+        assert_eq!(e.on(MKDIR, "/tmp/upper", [0o755, 0]), 0);
+        assert_eq!(e.two(SYMLINK, "/proc", "/tmp/link"), 0);
+        mount(&mut e, "proc", "/proc", 0);
+        if kind != "directory" {
+            mount(&mut e, kind, "/tmp/upper", 0);
+        }
+        assert_eq!(e.on(CHMOD, "/tmp/upper", [0o1777, 0]), 0);
+        if kind != "sysfs" {
+            assert_eq!(e.on(MKDIR, "/tmp/upper/sub", [0o755, 0]), 0);
+            assert_eq!(e.on(CHMOD, "/tmp/upper/sub", [0o777, 0]), 0);
+        }
+        mount(&mut e, "/tmp/upper", "/proc", 4096);
+        // A removed directory gives none: it is not told apart yet.
+        assert_eq!(e.on(MKDIR, "/tmp/gone", [0o777, 0]), 0);
+        let gone = e.on(OPEN, "/tmp/gone", [O_PATH, 0]) as u64;
+        let name = e.put(0, "/tmp/gone");
+        assert_eq!(e.call(84, [name, 0, 0, 0, 0]), 0);
+        for (name, flags) in [(".", 0), ("./", 0), ("", EMPTYPATH)] {
+            let at = e.put(0, name);
+            let got = e.call(257, [gone, at, O_TMPFILE | 1 | flags, 0o600, 0]);
+            assert_eq!(got, -95, "{kind} '{name}'");
+        }
+        let held = e.on(OPEN, "/tmp/link", [O_PATH, 0]) as u64;
+        let (made, sub) = if kind == "sysfs" { (-95, -2) } else { (0, 0) };
+        for user in [false, true] {
+            if user {
+                become_user(&mut e, 1000);
+            }
+            let kernels = if user { EACCES } else { -95 };
+            for (path, expected) in [
+                ("/proc", made),
+                ("//proc", made),
+                ("/tmp/../proc", made),
+                ("/tmp/../proc/", made),
+                ("/tmp/link", made),
+                ("/tmp/link/", made),
+                ("/tmp/link/.", made),
+                ("/tmp/link/sub", sub),
+                ("/tmp/../proc/sub", sub),
+                ("/proc/sub", -2),
+                ("/proc/", kernels),
+                ("/proc/.", kernels),
+                ("/proc/../proc/", kernels),
+                ("/proc/sysvipc", kernels),
+                ("/dev/shm", 0),
+            ] {
+                let got = e.on(OPEN, path, [O_TMPFILE | 1, 0o600]).min(0);
+                assert_eq!(got, expected, "{kind} {path} {user}");
+            }
+            for (name, flags, expected) in [
+                ("", EMPTYPATH, -95),
+                (".", 0, made),
+                ("", EMPTYPATH, -95),
+                ("./", 0, made),
+            ] {
+                let name_at = e.put(0, name);
+                let flags = O_TMPFILE | 1 | flags;
+                let got = e.call(257, [held, name_at, flags, 0o600, 0]).min(0);
+                assert_eq!(got, expected, "{kind} '{name}' {user}");
+            }
+        }
+    }
+}
+/// `O_PATH` beats `O_TMPFILE`: such an open makes no file, and holds what it
+/// is given, a directory or not.
+#[test]
+fn an_open_of_a_path_makes_no_unnamed_file() {
+    const O_PATH: u64 = 0o10_000_000;
+    const F_GETFL: u64 = 3;
+    let mut e = Env::new();
+    for (path, tmpfile, flags) in [
+        ("/tmp", 0o20_200_002, 0o10_200_000),
+        ("/tmp", 0o20_200_000, 0o10_200_000),
+        ("/proc/self", 0o20_200_002, 0o10_200_000),
+        ("/tmp", 0o20_000_002, O_PATH),
+        ("/proc/version", 0o20_000_002, O_PATH),
+    ] {
+        let fd = e.on(OPEN, path, [O_PATH | tmpfile, 0o600]);
+        assert!(fd >= 0, "{path} {tmpfile:o}: {fd}");
+        let got = e.call(72, [fd as u64, F_GETFL, 0, 0, 0]);
+        assert_eq!(got, flags as i64, "{path} {tmpfile:o}");
+    }
+}
+/// `O_TMPFILE` by symbolic links to a directory, and `.` with slashes and dots
+/// after it from the descriptor of a removed one, which is searched.
+#[test]
+fn an_unnamed_file_by_a_link_and_a_removed_directory() {
+    const TMPFILE: u64 = 0o20_200_001;
+    const O_PATH: u64 = 0o10_200_000;
+    let mut e = Env::new();
+    for dir in ["/tmp/open", "/tmp/gone"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    let gone = e.on(OPEN, "/tmp/gone", [O_PATH, 0]) as u64;
+    assert_eq!(e.on(84, "/tmp/gone", [0, 0]), 0);
+    let mut got = Vec::new();
+    for (n, to) in [
+        "/dev",
+        "/dev/shm/",
+        "/tmp/open",
+        "/proc/self",
+        "/proc/self/.",
+        "/proc/thread-self",
+        "/proc/self/fd/.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let link = format!("/tmp/link{n}");
+        assert_eq!(e.two(SYMLINK, to, &link), 0);
+        for name in [to, &link, &format!("{link}/")] {
+            got.push((to, e.on(OPEN, name, [TMPFILE, 0o600]).min(0)));
+        }
+    }
+    let expected: Vec<_> = [
+        ("/dev", -95),
+        ("/dev/shm/", 0),
+        ("/tmp/open", 0),
+        ("/proc/self", -1),
+        ("/proc/self/.", -1),
+        ("/proc/thread-self", -1),
+        ("/proc/self/fd/.", -95),
+    ]
+    .into_iter()
+    .flat_map(|row| std::iter::repeat_n(row, 3))
+    .collect();
+    assert_eq!(got, expected);
+    for user in [false, true] {
+        if user {
+            become_user(&mut e, 1000);
+        }
+        // An immutable directory, and one its process may do all to.
+        for (path, expected) in [
+            ("/proc/self/.", -1),
+            ("/proc/thread-self/", -1),
+            ("/proc/self/fd/./", -95),
+        ] {
+            assert_eq!(e.on(OPEN, path, [TMPFILE, 0o600]), expected, "{path}");
+        }
+        for path in [".", "./", ".//./"] {
+            let name = e.put(0, path);
+            assert!(e.call(257, [gone, name, O_PATH, 0, 0]) >= 0, "{path}");
+        }
+    }
+    // One that the user may not search.
+    e.t.state.credentials = Env::new().t.state.credentials.clone();
+    assert_eq!(e.on(MKDIR, "/tmp/shut", [0o700, 0]), 0);
+    let shut = e.on(OPEN, "/tmp/shut", [O_PATH, 0]) as u64;
+    assert_eq!(e.on(84, "/tmp/shut", [0, 0]), 0);
+    become_user(&mut e, 1000);
+    for path in [".", "./"] {
+        let name = e.put(0, path);
+        assert_eq!(e.call(257, [shut, name, O_PATH, 0, 0]), -13, "{path}");
+        assert_eq!(e.call(257, [shut, name, TMPFILE, 0o600, 0]), -13, "{path}");
+    }
+}
+/// `O_TMPFILE` asks the mode `/proc` has now, and then finds that no file is
+/// made there, whatever slashes there are after its name. In a tmpfs mounted
+/// there one is, but not with a slash after the name.
+#[test]
+fn an_unnamed_file_in_proc_asks_the_new_mode() {
+    const O_TMPFILE: u64 = 0o20200000;
+    const EOPNOTSUPP: i64 = -95;
+    let open = |e: &mut Env| {
+        ["/proc", "/proc/", "/proc//", "/tmp/link", "/tmp/link/"]
+            .map(|path| e.on(OPEN, path, [O_TMPFILE | 1, 0o600]))
+    };
+    let mut e = Env::new();
+    assert_eq!(e.two(SYMLINK, "/proc", "/tmp/link"), 0);
+    let root = e.t.state.credentials.clone();
+    let mut got = Vec::new();
+    for mode in [0o555, 0o777, 0o733, 0o755] {
+        if mode != 0o555 {
+            assert_eq!(e.on(CHMOD, "/proc", [mode, 0]), 0);
+        }
+        got.push((mode, "root", open(&mut e)));
+        become_user(&mut e, 1000);
+        got.push((mode, "user", open(&mut e)));
+        e.t.state.credentials = root.clone();
+    }
+    let (none, closed) = ([EOPNOTSUPP; 5], [EACCES; 5]);
+    let expected = [
+        (0o555, "root", none),
+        (0o555, "user", closed),
+        (0o777, "root", none),
+        (0o777, "user", none),
+        (0o733, "root", none),
+        (0o733, "user", none),
+        (0o755, "root", none),
+        (0o755, "user", closed),
+    ];
+    assert_eq!(got, expected);
+    // A new one mounted there has a mode of its own, and so has a tmpfs on
+    // that, which anyone may write.
+    let mut got = Vec::new();
+    for (kind, mode) in [("proc", 0o555), ("proc", 0o777), ("tmpfs", 0o1777)] {
+        if (kind, mode) == ("proc", 0o777) {
+            assert_eq!(e.on(CHMOD, "/proc", [mode, 0]), 0);
+        } else {
+            let (kind, at) = (e.put(4, kind), e.put(5, "/proc"));
+            assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        }
+        got.push((kind, mode, "root", open(&mut e).map(|fd| fd.min(0))));
+        become_user(&mut e, 1000);
+        got.push((kind, mode, "user", open(&mut e).map(|fd| fd.min(0))));
+        e.t.state.credentials = root.clone();
+    }
+    let expected = [
+        ("proc", 0o555, "root", none),
+        ("proc", 0o555, "user", closed),
+        ("proc", 0o777, "root", none),
+        ("proc", 0o777, "user", none),
+        // With a slash after it, `/proc` is the kernel's own directory then,
+        // which has the last of the modes above.
+        ("tmpfs", 0o1777, "root", [0, -95, -95, 0, 0]),
+        ("tmpfs", 0o1777, "user", [0, -13, -13, 0, 0]),
+    ];
+    assert_eq!(got, expected);
+}
 /// An open with `O_CREAT` that ends in `.` at the root of a mounted proc
 /// file system finds a directory there.
 #[test]
@@ -1004,6 +1445,7 @@ fn a_link_of_a_nosymfollow_mount_into_proc_is_refused() {
     assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
     for (name, target) in [
         ("own", "/proc"),
+        ("root", "/"),
         ("other", "/tmp/p"),
         ("cwd", "/proc/self/cwd"),
     ] {
@@ -1022,6 +1464,33 @@ fn a_link_of_a_nosymfollow_mount_into_proc_is_refused() {
             assert_eq!(got, -40, "{n} {path}");
         }
     }
+    const O_TMPFILE: u64 = 0o20200000;
+    let mut wrong = Vec::new();
+    for user in [0, 1000] {
+        if user != 0 {
+            become_user(&mut e, user);
+        }
+        for path in [
+            "own",
+            "own/",
+            "own/.",
+            "own/self",
+            "own/self/.",
+            "own/thread-self",
+            "own/sys",
+            "root/proc",
+            "root/proc/.",
+            "root/proc/thread-self",
+            "other",
+            "cwd",
+        ] {
+            let got = e.on(OPEN, &format!("/tmp/n/{path}"), [O_TMPFILE | 1, 0o600]);
+            if got != -40 {
+                wrong.push(format!("{user} {path}: {got}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 /// `exe` is no directory, once the reader may follow it and it leads
 /// anywhere.
@@ -2301,7 +2770,9 @@ fn a_link_that_ends_in_a_slash_leads_to_no_file_of_the_kernel_s() {
             assert_eq!(e.on(STAT, &after, [OUT, 0]), result, "{to}{slashes}");
             if to != "/proc/self/root" {
                 let made = e.on(OPEN, &link, [TMPFILE, 0]);
-                assert_eq!(made, if file { -20 } else { -95 }, "{to}{slashes}");
+                // The directory of a process is immutable.
+                let refused = if to == "/proc/self" { -1 } else { -95 };
+                assert_eq!(made, if file { -20 } else { refused }, "{to}{slashes}");
             }
             if to == "/dev/null" || to == "/proc/uptime" {
                 const RESOLVE_NO_MAGICLINKS: u64 = 2;

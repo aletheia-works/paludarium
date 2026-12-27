@@ -49,7 +49,7 @@ fn message(e: &mut Env, kind: u32, body: &[u32]) {
 fn machines(label: &str) -> bool {
     let (state, path) = label.split_once(" ").unwrap();
     let path = path.rsplit(' ').next().unwrap();
-    let made = matches!(state, "unmapped" | "owner" | "nested")
+    let made = matches!(state, "unmapped" | "owner" | "nested" | "unkept")
         && [
             "user/max_net_namespaces",
             "kernel/shmmax",
@@ -142,7 +142,7 @@ fn state(name: &str) -> Vec<String> {
     // The user, network, IPC and UTS namespaces.
     const NEW: [u64; 5] = [0x5c00_0000, 0, 0, 0, 0];
     let mut e = Env::new();
-    let root_there = matches!(name, "unmapped" | "owner" | "nested");
+    let root_there = matches!(name, "unmapped" | "owner" | "nested" | "unkept");
     if root_there {
         become_nobody(&mut e);
         assert_eq!(e.call(272, NEW), 0);
@@ -150,7 +150,7 @@ fn state(name: &str) -> Vec<String> {
             map(&mut e, "uid_map", "0 65534 1");
         }
         // A caller without a group there makes no other user namespace.
-        if name == "nested" {
+        if matches!(name, "nested" | "unkept") {
             map(&mut e, "setgroups", "deny");
             map(&mut e, "gid_map", "0 65534 1");
         }
@@ -175,6 +175,9 @@ fn state(name: &str) -> Vec<String> {
     if name != "ended" {
         open("/proc/self/ns/net", 0);
     }
+    if name != "unkept" {
+        open("/proc/self/ns/ipc", 0);
+    }
     match name {
         "left" | "ended" => assert_eq!(e.call(272, [NEWNET, 0, 0, 0, 0]), 0),
         // RTM_DELLINK of `va`.
@@ -182,7 +185,7 @@ fn state(name: &str) -> Vec<String> {
         // The mount, UTS, IPC and PID namespaces.
         "spaces" => assert_eq!(e.call(272, [0x2c02_0000, 0, 0, 0, 0]), 0),
         "unmapped" => map(&mut e, "uid_map", "0 65534 1"),
-        "nested" => {
+        "nested" | "unkept" => {
             assert_eq!(e.call(272, NEW), 0);
             map(&mut e, "uid_map", "0 0 1");
         }
@@ -223,7 +226,7 @@ fn an_open_setting_answers_as_linux_does_wherever_the_caller_is() {
     let mut got = Vec::new();
     for name in [
         "here", "left", "removed", "ended", "spaces", "user", "mapped", "unmapped", "owner",
-        "nested",
+        "nested", "unkept",
     ] {
         got.extend(state(name));
     }
@@ -242,4 +245,16 @@ fn an_open_setting_answers_as_linux_does_wherever_the_caller_is() {
         .map(|(here, linux)| format!("Linux {linux}\n here {here}"))
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The first IPC namespace never ends, though no task is left in it.
+#[test]
+fn an_open_setting_of_the_first_ipc_namespace_stays() {
+    let mut e = Env::new();
+    let open = ["kernel/shmmax", "fs/mqueue/msg_max"]
+        .map(|path| e.on(2, &format!("/proc/sys/{path}"), [0, 0]) as u64);
+    // CLONE_NEWIPC.
+    assert_eq!(e.call(272, [0x0800_0000, 0, 0, 0, 0]), 0);
+    let read = open.map(|fd| e.call(0, [fd, OUT, 64, 0, 0]));
+    assert!(read.iter().all(|read| *read > 1), "{read:?}");
 }

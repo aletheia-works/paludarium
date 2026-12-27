@@ -5815,7 +5815,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   名前空間の POSIX メッセージキューの上限があります。`queues_max`、`msg_max` と
   `msg_default`（1〜65536）、`msgsize_max` と `msgsize_default`（128〜16 MiB）です。
   モード 0644 の通常ファイルで、IPC 名前空間を持つユーザー名前空間の root のもので、
-  書くために開けるのもその root だけです（`EACCES`）。`/proc/sys` のファイルは、Linux の
+  書くために開けるのもその root だけです（`EACCES`）。開いたファイルは、IPC 名前空間も
+  そのユーザー名前空間も残しません。IPC 名前空間がなくなると、読み書きは `ENOENT` です。
+  `/proc/sys` のファイルは、Linux の
   `proc_sys_make_inode` と同じく、それぞれ自分の inode を持ち、サイズは 0 です。そのため、
   別の sysctl からの `copy_file_range` は何も写さず、ほかのファイルシステムからは `EXDEV`
   です。読むと、先頭から値と改行を返し、
@@ -5853,7 +5855,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 
 - `/proc/sys/kernel` には、Linux の `ipc/ipc_sysctl.c` と同じく、開くプロセスの IPC
   名前空間の System V IPC の上限があります。新しい名前空間では Linux の既定値で、持ち主と
-  書くために開ける者は `/proc/sys/fs/mqueue` のファイルと同じです。`shmmax` と `shmall`
+  書くために開ける者、名前空間がなくなったあとの答えは `/proc/sys/fs/mqueue` のファイルと
+  同じです。`shmmax` と `shmall`
   は（`aio-max-nr` と同じ）unsigned long、`shmmni` と `msgmni` は 0 から 32768 までの
   `int`、`msgmax` と `msgmnb` は 0 以上の `int`、`sem` は `semmsl`、`semmns`、`semopm`、
   `semmni` の 4 つの `int` で、タブで区切って読めます。`sem` への書き込みは、Linux の

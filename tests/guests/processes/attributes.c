@@ -503,12 +503,13 @@ static int left(void) {
     return of_device("left", 0);
 }
 
-/* Changes, attributes, access, reads and writes of open files of /proc/sys, by the descriptor and by its link, once what they were opened in is
-   another's or gone. Root sets the time of files of its own network namespace alone. From UNMAPPED on, the
-   files are of the namespaces of a user namespace, whose root the caller becomes after the open (UNMAPPED), is
-   at it (OWNER) or was at it (NESTED). */
-enum { HERE, LEFT, REMOVED, ENDED, SPACES, USER_SPACE, MAPPED, UNMAPPED, OWNER, NESTED };
-static const char *const states[] = {"here", "left", "removed", "ended", "spaces", "user", "mapped", "unmapped", "owner", "nested"};
+/* Changes, attributes, access, reads and writes of open files of /proc/sys, by the descriptor and by its link,
+   once what they were opened in is another's or gone. Root sets the time of files of its own network namespace
+   alone. From UNMAPPED on, the files are of the namespaces of a user namespace, whose root the caller becomes
+   after the open (UNMAPPED), is at it (OWNER) or was at it (NESTED, and UNKEPT, whose IPC namespace ends). */
+enum { HERE, LEFT, REMOVED, ENDED, SPACES, USER_SPACE, MAPPED, UNMAPPED, OWNER, NESTED, UNKEPT };
+static const char *const states[] = {"here", "left", "removed", "ended", "spaces",
+                                     "user", "mapped", "unmapped", "owner", "nested", "unkept"};
 /* Whether each is of the network namespace, or else (2) of one that the caller makes from UNMAPPED on. The others
    are the machine's, which even an owner of -1 and -1 gives a new change time: they are not asked for that. */
 static const struct { const char *path; int own; } settings[] = {
@@ -559,40 +560,42 @@ static int user_space(const char *map) {
     if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS)) return 1;
     return map && written_to("/proc/self/uid_map", map);
 }
+/* Waits for the namespace that a setting was opened in, which the kernel ends a little later. */
+static int gone(int fd) {
+    for (int tries = 0; tries < 1000; tries++, usleep(10000))
+        if (syscall(SYS_faccessat2, fd, "", F_OK, AT_EMPTY_PATH)) return 0;
+    dprintf(2, "cut short: a namespace did not end\n");
+    return 1;
+}
 static int held(int state) {
     int fds[COUNT(settings)];
     const char *map = "0 65534 1";
     if (state >= UNMAPPED && (nobodys() || prctl(PR_SET_DUMPABLE, 1) || user_space(state == UNMAPPED ? NULL : map))) return 10;
     /* A caller without a group there makes no other user namespace. */
-    if (state == NESTED && (written_to("/proc/self/setgroups", "deny") || written_to("/proc/self/gid_map", map))) return 11;
+    if (state >= NESTED && (written_to("/proc/self/setgroups", "deny") || written_to("/proc/self/gid_map", map))) return 11;
     if ((state < UNMAPPED && unshare(CLONE_NEWNET)) || new_device()) return 1;
     for (unsigned i = 0; i < COUNT(settings); i++) {
         char path[96];
         snprintf(path, sizeof path, "/proc/sys/%s", settings[i].path);
         if ((fds[i] = open(path, O_RDONLY)) < 0) return 2;
     }
-    /* An open setting keeps no namespace: these do, until the end. */
-    int written = open("/proc/sys/net/ipv4/conf/va/forwarding", O_RDWR), kept = open("/proc/self/ns/net", O_RDONLY);
-    if (written < 0 || kept < 0 || open("/proc/self/ns/ipc", O_RDONLY) < 0) return 3;
+    /* An open setting keeps no namespace: the last two do, until they are closed. */
+    int written = open("/proc/sys/net/ipv4/conf/va/forwarding", O_RDWR), kept = open("/proc/self/ns/net", O_RDONLY),
+        kept_ipc = open("/proc/self/ns/ipc", O_RDONLY);
+    if (written < 0 || kept < 0 || kept_ipc < 0) return 3;
     if (state == ENDED) close(kept);
+    if (state == UNKEPT) close(kept_ipc);
     if ((state == LEFT || state == ENDED) && unshare(CLONE_NEWNET)) return 4;
     if (state == REMOVED && remove_device()) return 5;
     if (state == SPACES && unshare(CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS)) return 6;
-    /* The kernel ends it a little later. */
-    if (state == ENDED) {
-        int tries = 0;
-        while (tries < 1000 && !syscall(SYS_faccessat2, fds[1], "", F_OK, AT_EMPTY_PATH)) usleep(10000), tries++;
-        if (tries == 1000) {
-            dprintf(2, "cut short: the network namespace did not end\n");
-            return 12;
-        }
-    }
+    if (state == ENDED && gone(fds[1])) return 12;
     if (state < USER_SPACE)
         for (unsigned i = 0; i < COUNT(settings); i++) every_call(state, "root", i, fds[i], i == 4 ? written : -1);
     if (state < UNMAPPED && (nobodys() || prctl(PR_SET_DUMPABLE, 1))) return 7;
     if ((state == USER_SPACE || state == MAPPED) && user_space(state == MAPPED ? map : NULL)) return 8;
     if (state == UNMAPPED && written_to("/proc/self/uid_map", map)) return 9;
-    if (state == NESTED && user_space("0 0 1")) return 9;
+    if (state >= NESTED && user_space("0 0 1")) return 9;
+    if (state == UNKEPT && (gone(fds[10]) || gone(fds[13]))) return 13;
     for (unsigned i = 0; i < COUNT(settings); i++) every_call(state, "nobody", i, fds[i], i == 4 ? written : -1);
     return 0;
 }
@@ -606,6 +609,62 @@ static int other_root(void) { return held(MAPPED); }
 static int later_root(void) { return held(UNMAPPED); }
 static int own_root(void) { return held(OWNER); }
 static int left_root(void) { return held(NESTED); }
+static int unkept(void) { return held(UNKEPT); }
+
+/* Whether an open setting of the namespaces of a user namespace that ended still counts that one. */
+static int counted(void) {
+    static const char *const files[] = {"kernel/shmmax", "fs/mqueue/msg_max", "net/ipv4/ip_forward"};
+    const char *map = "0 65534 1";
+    if (nobodys() || prctl(PR_SET_DUMPABLE, 1) || user_space(map)) return 1;
+    if (written_to("/proc/self/setgroups", "deny") || written_to("/proc/self/gid_map", map)) return 2;
+    if (written_to("/proc/sys/user/max_user_namespaces", "1")) return 3;
+    for (unsigned i = 0; i < COUNT(files); i++) {
+        int ready[2], own[2] = {open("/proc/self/ns/ipc", O_RDONLY), open("/proc/self/ns/net", O_RDONLY)};
+        if (own[0] < 0 || own[1] < 0 || syscall(SYS_pipe2, ready, O_CLOEXEC)) return 4;
+        pid_t child = fork();
+        if (!child) {
+            /* Nothing is left to hold the output if the parent gives up. */
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            char made = ENOSPC;
+            /* The kernel ends the last one that was made a little later. */
+            for (int tries = 0; tries < 300 && made == ENOSPC; tries++, usleep(10000))
+                made = (char)(user_space(NULL) ? errno : 0);
+            if (write(ready[1], &made, 1) != 1) _exit(1);
+            for (;;) pause();
+        }
+        char path[96], made = 1;
+        int theirs[2];
+        if (read(ready[0], &made, 1) != 1 || made) {
+            printf("made: %d\n", -made);
+            return 5;
+        }
+        snprintf(path, sizeof path, "/proc/%d/ns/ipc", child);
+        theirs[0] = open(path, O_RDONLY);
+        snprintf(path, sizeof path, "/proc/%d/ns/net", child);
+        theirs[1] = open(path, O_RDONLY);
+        if (setns(theirs[0], CLONE_NEWIPC) || setns(theirs[1], CLONE_NEWNET)) {
+            printf("setns: %d\n", -errno);
+            return 6;
+        }
+        snprintf(path, sizeof path, "/proc/sys/%s", files[i]);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0 || setns(own[0], CLONE_NEWIPC) || setns(own[1], CLONE_NEWNET)) return 7;
+        close(theirs[0]);
+        close(theirs[1]);
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        /* The kernel ends them a little later. */
+        int status = 1;
+        for (int tries = 0; tries < 300 && status; tries++, usleep(10000)) {
+            if (!(child = fork())) _exit(unshare(CLONE_NEWUSER) ? errno : 0);
+            waitpid(child, &status, 0);
+        }
+        printf("another user namespace beside %s: %d\n", files[i], -WEXITSTATUS(status));
+        close(fd);
+        for (int at = 0; at < 2; at++) close(ready[at]), close(own[at]);
+    }
+    return 0;
+}
 
 /* A setting of its own network namespace, asked by a caller whom the mode of any other file lets. */
 static int capable(void) {
@@ -678,6 +737,7 @@ int main(int argc, char **argv) {
         missed |= apart(here) | apart(moved) | apart(without_device) | apart(without_network);
         missed |= apart(other_spaces) | apart(other_user) | apart(other_root);
         missed |= apart(later_root) | apart(own_root) | apart(left_root);
+        missed |= apart(unkept) | apart(counted);
     }
     for (unsigned who = 0; who < COUNT(callers); who++)
         for (unsigned part = first; part < end; part++) {

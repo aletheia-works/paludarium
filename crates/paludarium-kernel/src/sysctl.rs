@@ -170,7 +170,7 @@
 //! `EXDEV`, and from a sysctl it copies nothing.
 use crate::events::{DEFAULT_POLLMASK, ReadinessHub};
 use crate::ipc::IPCMNI;
-use crate::mqueue::{HARD_MSGMAX, HARD_MSGSIZEMAX, Limits, Queues};
+use crate::mqueue::{HARD_MSGMAX, HARD_MSGSIZEMAX, Limits};
 use crate::namespace_counts::{Item, Ledger, MOST};
 use crate::namespaces::{Kind as NamespaceKind, Namespace};
 use crate::netconf::Target;
@@ -1959,11 +1959,6 @@ fn child(
     }
 }
 
-/// The limits of the caller's IPC namespace.
-fn queues(c: &Context<'_>) -> Queues {
-    c.group.namespaces(c.tid).ipc.mq.clone()
-}
-
 /// The root of the user namespace that owns the caller's IPC namespace,
 /// whom the files belong to (`mq_set_ownership`), or root.
 fn owner(c: &Context<'_>) -> (u32, u32) {
@@ -2000,7 +1995,7 @@ pub(crate) fn opened_gone(file: &dyn FileHandle) -> Option<bool> {
         return directory.settings_gone();
     }
     let file = file.downcast_ref::<SettingFile>()?;
-    Some(matches!(&file.value, Value::Net(net) if net.file().is_err()))
+    Some(file.value.gone())
 }
 /// [`permission`] for the open `file`, by the namespaces it was opened in;
 /// `None` if it is none of `/proc/sys`. Those of a network device go with it,
@@ -2083,9 +2078,9 @@ fn net_owner(c: &Context<'_>) -> (u32, u32) {
     )
 }
 
-/// The caller's IPC namespace.
-fn ipc(c: &Context<'_>) -> Arc<Namespace> {
-    Arc::clone(&c.group.namespaces(c.tid).ipc)
+/// The caller's IPC namespace, which an open setting does not keep.
+fn ipc(c: &Context<'_>) -> Weak<Namespace> {
+    Arc::downgrade(&c.group.namespaces(c.tid).ipc)
 }
 
 /// The value of a `/proc/sys/kernel` file of `ipc`, as a line: `sem`'s
@@ -2386,13 +2381,13 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
                 mode: if file.next_id() { 0o100_444 } else { 0o100_644 },
                 uid,
                 gid,
-                ..crate::proc::stat(kernel_line(&ipc(c), file).len())
+                ..crate::proc::stat(kernel_line(&c.group.namespaces(c.tid).ipc, file).len())
             }
         }
         Entry::Setting(setting) => {
             let (uid, gid) = owner(c);
-            let queues = queues(c);
-            let (value, _) = setting.of(queues.limits());
+            let namespaces = c.group.namespaces(c.tid);
+            let (value, _) = setting.of(namespaces.ipc.mq.limits());
             FileStat {
                 mode: 0o100_644,
                 uid,
@@ -2620,10 +2615,7 @@ pub(crate) fn open(
 fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
     Some(match entry {
         Entry::Directory(_) => return None,
-        Entry::Setting(setting) => (
-            Value::Mqueue(queues(c), setting),
-            Writers::Owner(ipc(c).owner_shared()),
-        ),
+        Entry::Setting(setting) => (Value::Mqueue(ipc(c), setting), Writers::Owner(ipc(c))),
         // The machine's: root's, which only root may open to write.
         Entry::Kernel(file @ (Kernel::SchedRtPeriodUs | Kernel::SchedRtRuntimeUs)) => (
             Value::RtShare(Arc::downgrade(c.processes), Arc::clone(c.shared_host), file),
@@ -2666,10 +2658,7 @@ fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
         Entry::Kernel(file) if file.next_id() => {
             (Value::Kernel(ipc(c), file), Writers::Restorer(ipc(c)))
         }
-        Entry::Kernel(file) => (
-            Value::Kernel(ipc(c), file),
-            Writers::Owner(ipc(c).owner_shared()),
-        ),
+        Entry::Kernel(file) => (Value::Kernel(ipc(c), file), Writers::Owner(ipc(c))),
         // `pid_table_root_permissions`: the namespace's root, or whoever has
         // `CAP_SYS_ADMIN` over it, has the owner's bits.
         Entry::PidMax => (Value::PidMax(pid_space(c)), Writers::PidAdmin(pid_space(c))),
@@ -2697,7 +2686,9 @@ fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
                 host: Arc::clone(c.shared_host),
                 hub: Arc::clone(&c.files.readiness),
             }),
-            Writers::NetAdmin(c.group.namespaces(c.tid).net.owner_shared()),
+            Writers::NetAdmin(Arc::downgrade(
+                &c.group.namespaces(c.tid).net.owner_shared(),
+            )),
         ),
         Entry::Fanotify(file) => (
             Value::Fanotify(Arc::clone(&c.files.caches.notify.fan), file),
@@ -2728,17 +2719,17 @@ enum Writers {
     None,
     /// Root: user ID 0 outside any user namespace (`test_perm`).
     Root,
-    /// The root of this user namespace, which owns the IPC namespace, as it
-    /// is mapped at each call: root while it is not (`mq_permissions`,
+    /// The root of the user namespace that owns this IPC namespace, as it is
+    /// mapped at each call: root while it is not (`mq_permissions`,
     /// `ipc_permissions`).
-    Owner(Arc<Namespace>),
+    Owner(Weak<Namespace>),
     /// Whoever has `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` over the user
     /// namespace that owns this IPC namespace (`ipc_permissions` for the
     /// `*_next_id` files).
-    Restorer(Arc<Namespace>),
+    Restorer(Weak<Namespace>),
     /// Root, or whoever has `CAP_NET_ADMIN` over this user namespace, which
     /// owns the network namespace (`net_ctl_permissions`).
-    NetAdmin(Arc<Namespace>),
+    NetAdmin(Weak<Namespace>),
     /// The root of the user namespace that owns this PID namespace, or
     /// whoever has `CAP_SYS_ADMIN` over it (`pid_table_root_permissions`).
     PidAdmin(Arc<Namespace>),
@@ -2765,8 +2756,12 @@ impl Writers {
         match self {
             Self::None => false,
             Self::Root => credentials.euid == 0,
-            Self::Owner(user) => credentials.euid == user.kernel_of(Kind::User, 0).unwrap_or(0),
-            Self::Restorer(space) => may_restore(credentials, space),
+            Self::Owner(space) => space.upgrade().is_some_and(|space| {
+                credentials.euid == space.owner().kernel_of(Kind::User, 0).unwrap_or(0)
+            }),
+            Self::Restorer(space) => space
+                .upgrade()
+                .is_some_and(|space| may_restore(credentials, &space)),
             Self::PidRestorer(processes) => calling_pid_space(processes)
                 .is_ok_and(|(_, space)| may_restore(credentials, &space)),
             Self::UserAdmin(user) => {
@@ -2792,7 +2787,9 @@ impl Writers {
     fn net_admin(&self, credentials: &crate::credentials::Credentials) -> bool {
         const CAP_NET_ADMIN: u64 = 1 << 12;
         match self {
-            Self::NetAdmin(owner) => credentials.capable_in(CAP_NET_ADMIN, owner),
+            Self::NetAdmin(owner) => owner
+                .upgrade()
+                .is_some_and(|owner| credentials.capable_in(CAP_NET_ADMIN, &owner)),
             _ => false,
         }
     }
@@ -2824,14 +2821,16 @@ pub(crate) fn write_as(
 
 /// What an open sysctl file shows.
 enum Value {
-    Mqueue(Queues, Setting),
+    /// Of the IPC namespace of who opened it, which it does not keep.
+    Mqueue(Weak<Namespace>, Setting),
     Aio(Arc<crate::aio::Limits>, Aio),
     /// The machine's `fs.inotify.max_queued_events`.
     Inotify(Arc<crate::inotify::Notifier>),
     Fanotify(Arc<crate::fanotify::Registry>, Fanotify),
     /// The machine's key sysctls.
     Keys(Arc<crate::keys::Limits>, Keys),
-    Kernel(Arc<Namespace>, Kernel),
+    /// The same.
+    Kernel(Weak<Namespace>, Kernel),
     /// The machine's.
     Machine(Arc<Machine>, Kernel),
     /// The UTS namespace's of the thread whose call it is.
@@ -3298,16 +3297,25 @@ impl NetFile {
 }
 
 impl Value {
+    /// Whether the network or IPC namespace it is of, or its device, is gone.
+    fn gone(&self) -> bool {
+        match self {
+            Self::Net(net) => net.file().is_err(),
+            Self::Mqueue(ipc, _) | Self::Kernel(ipc, _) => ipc.strong_count() == 0,
+            _ => false,
+        }
+    }
     fn line(&self) -> Result<Vec<u8>, Errno> {
         Ok(match self {
-            Self::Mqueue(queues, setting) => {
-                line(setting.of(queues.limits()).0.load(Ordering::SeqCst))
+            Self::Mqueue(ipc, setting) => {
+                let ipc = ipc.upgrade().ok_or(Errno::ENOENT)?;
+                line(setting.of(ipc.mq.limits()).0.load(Ordering::SeqCst))
             }
             Self::Aio(limits, aio) => aio_line(limits, *aio),
             Self::Inotify(notifier) => line(notifier.limits.events.load(Ordering::SeqCst)),
             Self::Fanotify(registry, file) => fanotify_line(&registry.limits, *file),
             Self::Keys(limits, file) => keys_line(limits, *file),
-            Self::Kernel(ipc, file) => kernel_line(ipc, *file),
+            Self::Kernel(ipc, file) => kernel_line(&*ipc.upgrade().ok_or(Errno::ENOENT)?, *file),
             Self::Machine(machine, file) => machine.line(*file),
             Self::RtShare(processes, host, file) => {
                 let processes = processes.upgrade().ok_or(Errno(3))?;
@@ -3349,7 +3357,11 @@ impl Value {
     ///   other way around.
     fn touched(&self) {
         match self {
-            Self::Kernel(ipc, Kernel::ShmRmidForced) => ipc.shm.remove_orphans(),
+            Self::Kernel(ipc, Kernel::ShmRmidForced) => {
+                if let Some(ipc) = ipc.upgrade() {
+                    ipc.shm.remove_orphans();
+                }
+            }
             // `overcommit_ratio_handler` and `overcommit_kbytes_handler`:
             // once `proc_dointvec` or `proc_doulongvec_minmax` returns 0,
             // the other is 0, also after an empty write or one past the
@@ -3372,13 +3384,16 @@ impl Value {
     /// Takes the value written at the start of the file: the bytes taken.
     fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
         match self {
-            Self::Mqueue(queues, setting) => {
-                let (value, bounds) = setting.of(queues.limits());
+            Self::Mqueue(ipc, setting) => {
+                let ipc = ipc.upgrade().ok_or(Errno::ENOENT)?;
+                let (value, bounds) = setting.of(ipc.mq.limits());
                 let (parsed, consumed) = parse(buf, bounds)?;
                 value.store(parsed, Ordering::SeqCst);
                 Ok(consumed)
             }
-            Self::Kernel(ipc, file) => kernel_write(ipc, *file, buf),
+            Self::Kernel(ipc, file) => {
+                kernel_write(&*ipc.upgrade().ok_or(Errno::ENOENT)?, *file, buf)
+            }
             Self::Machine(machine, file) => machine.write(*file, buf),
             // `proc_dointvec_minmax` from 0 or 1 to `INT_MAX`.
             Self::Keys(limits, file) => {
@@ -3522,8 +3537,8 @@ impl SettingFile {
         if !paludarium_host::fs::lets_write(self.flags) {
             return Err(Errno::EBADF);
         }
-        if let Value::Net(net) = &self.value {
-            net.file()?;
+        if self.value.gone() {
+            return Err(Errno::ENOENT);
         }
         if !self.writers.allow(writer) {
             return Err(Errno::EPERM);
@@ -3623,8 +3638,8 @@ impl FileHandle for SettingFile {
             return Err(Errno::EBADF);
         }
         // Also where there is nothing to read.
-        if let Value::Net(net) = &self.value {
-            net.file()?;
+        if self.value.gone() {
+            return Err(Errno::ENOENT);
         }
         let mut position = self.position();
         if let Value::Uts(uts) = &self.value {

@@ -6925,7 +6925,9 @@ kernel.
   `msg_max` and `msg_default` (1 to 65536), `msgsize_max` and
   `msgsize_default` (128 to 16 MiB), regular files of mode 0644 that the
   root of the user namespace owning the IPC namespace owns, and only that
-  root may open to write (`EACCES`). Each file of `/proc/sys` has an inode
+  root may open to write (`EACCES`). An open one keeps neither that
+  namespace nor its user namespace: once the IPC namespace is gone, a read
+  and a write are `ENOENT`. Each file of `/proc/sys` has an inode
   of its own and a size of 0, as Linux's `proc_sys_make_inode` makes it,
   so `copy_file_range` into one copies nothing from another sysctl and is
   `EXDEV` from another filesystem. A read gives the value and a newline
@@ -6968,8 +6970,8 @@ kernel.
 
 - `/proc/sys/kernel` has the System V IPC limits of the opener's IPC
   namespace, as Linux's `ipc/ipc_sysctl.c`, each a new namespace has at
-  Linux's defaults, owned and opened to write as the files of
-  `/proc/sys/fs/mqueue`: `shmmax` and `shmall` (unsigned longs, as
+  Linux's defaults, owned, opened to write and gone with the
+  namespace as the files of `/proc/sys/fs/mqueue`: `shmmax` and `shmall` (unsigned longs, as
   `aio-max-nr`), `shmmni` and `msgmni` (`int`s from 0 to 32768), `msgmax`
   and `msgmnb` (`int`s from 0), and `sem`, its four `int`s `semmsl`,
   `semmns`, `semopm` and `semmni` read with tabs between them. A write to

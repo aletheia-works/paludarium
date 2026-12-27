@@ -683,16 +683,17 @@ pub extern "C" fn net_take(id: u32, max: u32) -> u32 {
         insert(&BUFFERS, data)
     }
 }
-/// What the guest has done: 1 once it shut its sending down and all has
-/// been taken, 2 once it closed the stream, 4 while there is room to
-/// receive; -1 for an unknown handle.
+/// What the guest has done: 1 once it shut its sending down or closed the
+/// stream and all has been taken, 2 once it closed the stream, 4 while there
+/// is room to receive; -1 for an unknown handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn net_state(id: u32) -> i32 {
     let Some(stream) = paludarium_host::wasm_net::stream(id) else {
         return -1;
     };
     let (shut, closed) = stream.finished();
-    i32::from(shut) | (i32::from(closed) << 1) | (i32::from(stream.room() > 0) << 2)
+    let sent = shut || closed && stream.queued().1 == 0;
+    i32::from(sent) | (i32::from(closed) << 1) | (i32::from(stream.room() > 0) << 2)
 }
 /// The answer to a lookup: its addresses, one per line (none for a name
 /// that does not exist). The handle is released.

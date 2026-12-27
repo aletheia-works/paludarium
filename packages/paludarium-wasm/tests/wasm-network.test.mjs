@@ -240,27 +240,47 @@ test("a guest reads all that came before a reset, however late or slowly", { tim
 test("a connection closed while its peer takes nothing ends", { timeout: 90_000 }, async (t) => {
   // A relay whose first connection has a peer that ended and takes nothing: it credits nothing. The other gets a byte
   // once the first is closed.
-  const listener = createHttpServer(), closed = Promise.withResolvers();
-  let first = true;
-  listener.on("upgrade", (request, socket) => {
-    const stuck = first;
-    first = false;
-    const { tell, send } = upgraded(request, socket, (opcode, payload) => {
-      if (opcode === 8) { if (stuck) closed.resolve(true); socket.end(); }
-      if (opcode !== 1 || JSON.parse(payload.toString()).op !== "open") return;
-      tell({ op: "connected", local: "127.0.0.1:1" });
-      if (stuck) { send(2, Buffer.alloc(1)); tell({ op: "end" }); } else void closed.promise.then(() => send(2, Buffer.alloc(1)));
+  const stuckRelay = async () => {
+    const listener = createHttpServer(), closed = Promise.withResolvers();
+    let first = true, sent = 0, whole;
+    listener.on("upgrade", (request, socket) => {
+      const stuck = first;
+      first = false;
+      const { tell, send } = upgraded(request, socket, (opcode, payload) => {
+        if (stuck && opcode === 2) { sent += payload.length; if (sent === WINDOW) whole = performance.now(); }
+        if (opcode === 8) { if (stuck) closed.resolve({ sent, after: performance.now() - whole }); socket.end(); }
+        if (opcode !== 1 || JSON.parse(payload.toString()).op !== "open") return;
+        tell({ op: "connected", local: "127.0.0.1:1" });
+        if (stuck) { send(2, Buffer.alloc(1)); tell({ op: "end" }); } else void closed.promise.then(() => send(2, Buffer.alloc(1)));
+      });
     });
-  });
-  await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
-  t.after(() => { listener.closeAllConnections(); listener.close(); });
-  setTimeout(() => closed.resolve(false), 60_000).unref();
-  const runtime = await launcher(t), network = { allow: ["127.0.0.1:1"], relay: { url: `ws://127.0.0.1:${listener.address().port}/` } };
-  // More than its window: the rest waits in the guest's socket, and counts no more once the connection ended.
-  const sends = Array(6).fill(["s", 0, 64 * KIB]);
-  const { status } = await run(runtime, steps(1, [["o", 0], ["o", 1], ["r", 0, 1], ...sends, ["c", 0], ["r", 1, 1], ["m", 0, 4 * MIB - 128 * KIB], ["x"]]), network, { memory: 4 * MIB });
-  assert.equal(await closed.promise, true);
-  assert.deepEqual(status, { kind: "exited", code: 0 });
+    await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
+    t.after(() => { listener.closeAllConnections(); listener.close(); });
+    setTimeout(() => closed.resolve({}), 60_000).unref();
+    return { network: { allow: ["127.0.0.1:1"], relay: { url: `ws://127.0.0.1:${listener.address().port}/` } }, closed: closed.promise };
+  };
+  const runtime = await launcher(t), memory = 4 * MIB, whole = ["m", 0, memory - 128 * KIB], send = ["s", 0, 64 * KIB];
+  const ends = async (sends, inTime) => {
+    const { network, closed } = await stuckRelay();
+    const { status } = await run(runtime, steps(1, [["o", 0], ["o", 1], ["r", 0, 1], ...Array(sends).fill(send), ["c", 0], ["r", 1, 1], whole, ["x"]]), network, { memory });
+    const { sent, after } = await closed;
+    assert.equal(sent, WINDOW);
+    assert.ok(inTime(after), `${sends} sends: closed after ${after} ms`);
+    assert.deepEqual(status, { kind: "exited", code: 0 });
+  };
+  // A socket of this process has all of it once the guest closed: it counts no more, though the peer still takes none.
+  const direct = async () => {
+    let first = true;
+    const port = await serve(t, socket => {
+      if (first) { first = false; socket.pause(); return; }
+      socket.once("data", () => setTimeout(() => socket.write("x"), 700));
+    });
+    const { status } = await run(runtime, steps(port, [["o", 0], ["o", 1], ["n", 0], ["c", 0], ["s", 1, 1], ["r", 1, 1], whole, ["x"]]), { allow: [`127.0.0.1:${port}`] }, { memory });
+    assert.deepEqual(status, { kind: "exited", code: 0 });
+  };
+  // The relay's window and no more: nothing is left to wait with. More than that: the rest waits in the guest's
+  // socket, for 30 seconds, and counts no more once the connection ended.
+  await Promise.all([ends(4, after => after < 10_000), ends(6, after => after > 25_000), direct()]);
 });
 
 test("a long reply comes whole under any limits.memory the guest runs in", { timeout: 120_000 }, async (t) => {

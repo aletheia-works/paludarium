@@ -385,8 +385,8 @@ every test passing.
   numbers are the ones separate runs give. The other three gates each clean
   and run their own tests, as a report counts every test binary in the
   target directory; before the terminal gate the job removes the test
-  binaries of the packages outside the core gate, so it finds only those of
-  the core packages, which the job's core run and its WebAssembly gate left. The copy of these jobs in
+  binaries of the packages outside the core gate, which the gate's report
+  would count too. The copy of these jobs in
   `quality.yml` (nightly and before a release) runs the gates the same way,
   and `mise run coverage` runs the core and workspace gates so. On one
   commit, the separate runs and the shared run counted the same lines in

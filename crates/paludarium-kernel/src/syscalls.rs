@@ -5298,7 +5298,7 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             return result;
         }
         // A pseudo-terminal's own requests.
-        if let Some(result) = crate::pty::ioctl(c, &file, a[1], a[2]) {
+        if let Some(result) = crate::pty::ioctl(c, &descriptor, a[1], a[2]) {
             return result;
         }
         // A random device's.

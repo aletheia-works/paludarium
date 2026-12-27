@@ -16857,7 +16857,7 @@ fn kept_for(
 /// process's directory leads away from the mount, unless a bind mount of the
 /// file it leads to is at `shown`; one of `/dev` leads into the `/proc` below
 /// the caller's root. The dots that `p` may still have are walked first.
-pub(crate) fn mount_reached(
+fn mount_reached(
     c: &Context<'_>,
     folder: Option<Arc<paludarium_vfs::MountPin>>,
     p: &[u8],

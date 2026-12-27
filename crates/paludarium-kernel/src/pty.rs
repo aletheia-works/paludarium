@@ -2211,12 +2211,12 @@ fn write_struct(c: &Context<'_>, address: u64, bytes: &[u8]) -> Result<u64, Errn
 /// `ioctl` of a pseudo-terminal's file; `None` for any other file.
 pub(crate) fn ioctl(
     c: &mut Context<'_>,
-    file: &Arc<dyn FileHandle>,
+    descriptor: &crate::files::Descriptor,
     request: u64,
     arg: u64,
 ) -> Option<Result<u64, Errno>> {
-    let side = side(file)?;
-    let result = terminal_ioctl(c, file, &side, request as u32, arg);
+    let side = side(&descriptor.file)?;
+    let result = terminal_ioctl(c, descriptor, &side, request as u32, arg);
     // A call job control stopped runs again, as Linux's ERESTARTSYS.
     if result == Err(EINTR) {
         c.process.restart = Some(16);
@@ -2226,11 +2226,12 @@ pub(crate) fn ioctl(
 
 fn terminal_ioctl(
     c: &mut Context<'_>,
-    file: &Arc<dyn FileHandle>,
+    descriptor: &crate::files::Descriptor,
     side: &Side<'_>,
     request: u32,
     arg: u64,
 ) -> Result<u64, Errno> {
+    let file = &descriptor.file;
     const TCGETS: u32 = 0x5401;
     const TCSETS: u32 = 0x5402;
     const TCSETSW: u32 = 0x5403;
@@ -2541,8 +2542,12 @@ fn terminal_ioctl(
                     let path = format!("/dev/pts/{}", terminal.index).into_bytes();
                     let shown = devpts
                         .map(|dir| [&dir[..], format!("/{}", terminal.index).as_bytes()].concat());
-                    let keeps =
-                        crate::files::mount_reached(c, None, &path, shown.as_deref(), flags);
+                    // The mount the master is on, wherever that is now, if it
+                    // is of the devpts: that of a `ptmx` of `/dev` is not.
+                    let keeps = descriptor
+                        .keeps
+                        .clone()
+                        .filter(|pin| pin.mount().kernels_root() == Some(&b"/dev/pts"[..]));
                     crate::files::fill_peer(c, fd, slave, (path, shown), keeps, flags);
                     Ok(u64::from(fd))
                 }

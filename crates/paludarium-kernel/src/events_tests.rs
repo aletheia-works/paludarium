@@ -14536,6 +14536,54 @@ fn a_signal_goes_before_the_time_of_a_wait_that_finds_nothing() {
     }
 }
 
+/// A poll of more entries than it keeps room for reads the first of them
+/// before it asks for any: `EFAULT` where they cannot be read, and `ENOMEM`
+/// where they can and there is no room. It answers for each in its place.
+#[test]
+fn a_poll_of_many_reads_the_first_before_it_asks_for_room() {
+    let mut f = Fixture::new();
+    let ready = f.event(1);
+    let array = f.ret(9, [0, 0x3000, 3, 0x22, u64::MAX, 0]);
+    assert!((array as i64) > 0);
+    assert_eq!(f.ret(11, [array + 0x2000, 0x1000, 0, 0, 0, 0]), 0);
+    let end = array + 0x2000;
+    let count = 0x2000 / 8;
+    // Every third one is ready, and every other of the rest switched off.
+    let entry = |n: u64| match n % 3 {
+        0 => (1 << 32) | ready,
+        1 => (1 << 32) | 0xffff_ffff,
+        _ => ready,
+    };
+    for n in 0..count {
+        f.mem
+            .write_u64(GuestAddr(array + 8 * n), entry(n) | 0x7777 << 48)
+            .unwrap();
+    }
+    // As many as may be open.
+    f.mem.write_u64(GuestAddr(DATA), 4096).unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 8), 4096).unwrap();
+    assert_eq!(f.ret(160, [7, DATA, 0, 0, 0, 0]), 0);
+    let error = |e: Errno| e.to_syscall_return();
+    let room = &crate::syscalls::ROOM_WATCHED;
+    for (name, left, at, entries, answer) in [
+        ("unmapped", 0, end, 9, error(Errno::EFAULT)),
+        ("unmapped later", 0, end - 64, 9, error(Errno::ENOMEM)),
+        ("room", 1 << 20, end - 64, 9, error(Errno::EFAULT)),
+        ("no room", 8, array, 9, error(Errno::ENOMEM)),
+        ("nine", 1 << 20, array, 9, 3),
+        ("all", 1 << 20, array, count, count.div_ceil(3)),
+    ] {
+        room.set(left);
+        let result = f.ret(7, [at, entries, 0, 0, 0, 0]);
+        room.set(usize::MAX);
+        assert_eq!(result, answer, "{name}");
+    }
+    for n in 0..count {
+        let found = f.mem.read_u64(GuestAddr(array + 8 * n)).unwrap();
+        assert_eq!(found, entry(n) | u64::from(n % 3 == 0) << 48, "{n}");
+    }
+}
+
 /// A poll reads its array once: what is written there while it sleeps changes
 /// neither what it waits for nor its answer, so an event told of only once is
 /// not lost. It writes `revents` at its first look and as it ends, for a file

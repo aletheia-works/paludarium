@@ -143,7 +143,7 @@ static void before_the_watch(const char *path) {
 }
 int main(void) {
     static const char *const files[] = {
-        "/proc/self/stat", "/proc/self/maps", "/proc/self/comm", "/proc/self/mem", "/proc/self/fdinfo/0",
+        "/proc/self/oom_score", "/proc/self/maps", "/proc/self/comm", "/proc/self/mem", "/proc/self/fdinfo/0",
         "/proc/self/mounts", "/proc/self/net/dev", "/proc/self/net/unix", "/proc/sys/kernel/random/poolsize", "/proc/self",
         "/proc/self/fd", "/proc/self/net", "/proc/self/ns", "/proc/self/ns/uts", "/proc/self/task", "/proc/sys/kernel/random",
         "/dev/ptmx",
@@ -159,7 +159,7 @@ int main(void) {
         fflush(stdout);
     }
     static const char *const more[][2] = {
-        {"/proc/self/stat", NULL}, {"/proc/self/comm", "x"}, {"/proc/self/net/unix", NULL},
+        {"/proc/self/oom_score", NULL}, {"/proc/self/comm", "x"}, {"/proc/self/net/unix", NULL},
     };
     for (size_t i = 0; i < sizeof more / sizeof *more; i++) {
         watch(more[i][0], more[i][0]);

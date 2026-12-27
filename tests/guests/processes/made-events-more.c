@@ -5,7 +5,8 @@
    link, and of the sysctls of other namespaces. It has a mount namespace and a
    /tmp of its own. Another program that opens one of the other files in the
    moment it is watched would be heard too: those here are its own processes'
-   or ones that programs seldom open, unlike /proc/uptime and /dev/null. */
+   or ones that programs seldom open, unlike /proc/uptime, /dev/null and a process's
+   stat, which ps reads. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -508,6 +509,27 @@ static void polled(const char *path) {
     poll(&heard_of, 1, 10000), usleep(1000);
     told("the poll ended", 0), unwatch();
 }
+/* It keeps the mount of the file in use as well. */
+static void polled_on_a_mount(void) {
+    unsigned long ring = 0;
+    static const char at[] = "/tmp/made-events/at", path[] = "/tmp/made-events/at/self/mounts";
+    long r = mount("none", at, "proc", 0, NULL);
+    printf("a file polled on a mount of its own %ld\n", r);
+    shown[0] = 0, watch(path, IN_CLOSE);
+    int fd = open(path, O_RDONLY);
+    struct iocb one = {.opcode = 5, .fd = fd, .buf = POLLRDHUP}, *all[] = {&one};
+    syscall(SYS_io_setup, 1L, &ring);
+    r = syscall(SYS_io_submit, ring, 1L, all);
+    printf("  submitted %ld\n", r < 0 ? -(long)errno : r);
+    r = close(fd), told("closed", r);
+    r = umount(at), told("unmounted while it waits", r);
+    syscall(SYS_io_destroy, ring);
+    struct pollfd heard_of = {watches[0], POLLIN, 0};
+    poll(&heard_of, 1, 10000), told("the poll ended", 0), unwatch();
+    /* The mount is let go of a little after the close is told. */
+    for (int i = 0; i < 1000 && (r = umount(at)) < 0 && errno == EBUSY; i++) usleep(1000);
+    printf("  unmounted %d\n", r < 0 ? errno : 0);
+}
 /* The order in which the end of a process closes its files, of one watch each. */
 static void ended(void) {
     static const char *const files[] = {"/tmp/made-events/a", "/dev/full", "/tmp/made-events/b", "/proc/sysvipc/sem", "/tmp/made-events/c"};
@@ -843,19 +865,19 @@ int main(void) {
         r = close(fd), told("closed", r);
         unwatch();
     }
-    static const char *const names[] = {"stat", "comm", "fd", "net/unix", "task", ""};
+    static const char *const names[] = {"oom_score", "comm", "fd", "net/unix", "task", ""};
     for (int i = 0; i < 6; i++) of_gone(names[i]);
     r = mount("none", "/proc", "proc", 0, NULL), printf("another /proc %ld\n", r);
-    of_gone("stat"), of_gone("fd"), of_gone("net/unix");
+    of_gone("oom_score"), of_gone("fd"), of_gone("net/unix");
     in_gone("net"), in_gone("ns");
     r = umount("/proc"), printf("the first /proc %ld\n", r);
-    covered("/proc/sysvipc/sem"), covered("/proc/self/stat"), covered("/proc/self/fd");
+    covered("/proc/sysvipc/sem"), covered("/proc/self/oom_score"), covered("/proc/self/fd");
     covered_by_bind();
-    by_link("/proc/self/net/unix"), by_link("/proc/self/stat"), by_link("/dev/full");
-    path_only("net/unix"), path_only("stat"), path_only("fd");
+    by_link("/proc/self/net/unix"), by_link("/proc/self/oom_score"), by_link("/dev/full");
+    path_only("net/unix"), path_only("oom_score"), path_only("fd");
     /* Not of a sysctl that each namespace has its own of: limitations.md. */
     elsewhere("/proc/sys/net", CLONE_NEWNET), elsewhere("/proc/sys/kernel/domainname", CLONE_NEWUTS), elsewhere("/proc/sys/user", CLONE_NEWUSER);
-    terminal_gone(), polled("/proc/self/mounts"), ended(), started_from();
+    terminal_gone(), polled("/proc/self/mounts"), polled_on_a_mount(), ended(), started_from();
     in_gone("net"), in_gone("ns");
     both("/proc/self/net, by its name and a slash", "/proc/self/net"), used("/proc/self/net/"), used("/proc/self/net"), unwatch();
     for (int hidden = 0; hidden < 3; hidden++) by_links_of_another(hidden, 0);
@@ -872,7 +894,7 @@ int main(void) {
     of_no_bytes("/tmp/made-events/fifo", O_RDWR);
     of_no_bytes("/dev/zero", O_RDWR);
     of_no_bytes("/dev/full", O_RDONLY);
-    of_no_bytes("/proc/self/stat", O_RDONLY);
+    of_no_bytes("/proc/self/oom_score", O_RDONLY);
     of_no_bytes("/proc/self/comm", O_RDWR);
     of_no_bytes("/proc/sys/kernel/random/poolsize", O_RDONLY);
     of_no_bytes("/tmp/made-events", O_RDONLY);

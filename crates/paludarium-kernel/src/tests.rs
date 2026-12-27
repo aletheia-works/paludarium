@@ -20222,6 +20222,38 @@ mod inotify {
         assert_eq!(f.ret(207, &[ring]), 0);
         assert_eq!(events(&mut f, ifd).len(), 1);
     }
+    /// It keeps the mount of the file in use too, so that no other mount is
+    /// at its device when the close is told.
+    #[test]
+    fn a_poll_keeps_the_mount_of_the_file_the_kernel_makes() {
+        let mut f = fixture();
+        let at = put(&f, DATA + 0x400, b"/tmp/p");
+        assert_eq!(f.ret(83, &[at, 0o755]), 0);
+        let kind = put(&f, DATA + 0x440, b"proc");
+        assert_eq!(f.ret(165, &[kind, at, kind, 0, 0]), 0);
+        let name = put(&f, DATA + 0x480, b"/tmp/p/sys/kernel/hostname");
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        assert_eq!(f.ret(ADD, &[ifd, name, 0x18]), 1);
+        let fd = f.ret(2, &[name, 0, 0]);
+        let (context, block) = (DATA + 0x500, DATA + 0x540);
+        f.mem.write_u64(GuestAddr(context), 0).unwrap();
+        assert_eq!(f.ret(206, &[1, context]), 0);
+        let ring = f.mem.read_u64(GuestAddr(context)).unwrap();
+        // IOCB_CMD_POLL of POLLPRI.
+        let words = [0, 0, 5 | fd << 32, 2, 0, 0, 0, 0];
+        for (at, word) in (block..).step_by(8).zip(words) {
+            f.mem.write_u64(GuestAddr(at), word).unwrap();
+        }
+        f.mem.write_u64(GuestAddr(context + 8), block).unwrap();
+        assert_eq!(f.ret(209, &[ring, 1, context + 8]), 1);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        assert_eq!(f.ret(166, &[at, 0]), errno(Errno(16)));
+        assert_eq!(events(&mut f, ifd), []);
+        assert_eq!(f.ret(207, &[ring]), 0);
+        let masks: Vec<u32> = events(&mut f, ifd).iter().map(|e| e.1).collect();
+        assert_eq!(masks, [0x10]);
+        assert_eq!(f.ret(166, &[at, 0]), 0);
+    }
     /// The `net` of a process opened with a slash after its name is that
     /// directory, and not a file in it.
     #[test]

@@ -2487,8 +2487,10 @@ still follow 7.0 and are moving to master
   The terminal that `TIOCGPTPEER` opens does so where its master was opened by a
   `ptmx` in a devpts, but not by `/dev/ptmx` or by a `ptmx` that is mounted
   alone. Once the master's mount is moved, detached or covered by another file
-  system, `TIOCGPTPEER` is `ENOENT`, where Linux opens the terminal. Both are
-  being implemented.
+  system, `TIOCGPTPEER` is `ENOENT`, where Linux opens the terminal. A mount on
+  a terminal's name can still be unmounted by that name once the terminal's
+  master is closed, where on Linux the name is gone (`umount2` is `ENOENT`) and
+  the devpts below stays in use (`EBUSY`). These are being implemented.
   A change of the extended attributes, `truncate`, `access` or an exec by a
   link in `/proc/self/fd` to a file that still has a name there finds the mount
   by the path the file was opened at, or by where it now is, so a remount or a

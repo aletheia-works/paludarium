@@ -2675,3 +2675,41 @@ fn a_walk_in_a_mount_leaves_the_kernels_files_to_it() {
         }
     }
 }
+
+/// The root of a mounted `/proc` that a walk comes back to is asked for by the
+/// owner and the mode it has now, not by those it had when it was mounted.
+#[test]
+fn a_walk_back_to_a_mounted_proc_asks_for_its_present_status() {
+    const HERE: u64 = (-100i64) as u64;
+    const DIRECTORY: u64 = 0o200000;
+    const NOATIME: u64 = 0o1000000;
+    for by_cwd in [false, true] {
+        for owner in [false, true] {
+            for name in ["../m", "../m/."] {
+                let mut e = Env::new();
+                assert_eq!(e.on(MKDIR, "/tmp/x", [0o755, 0]), 0);
+                assert_eq!(e.on(MKDIR, "/tmp/x/m", [0o755, 0]), 0);
+                let (kind, proc, at) = (e.put(3, "proc"), e.put(4, "/proc"), e.put(5, "/tmp/x/m"));
+                if owner {
+                    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+                    assert_eq!(e.on(CHOWN, "/tmp/x/m", [1000, 1000]), 0);
+                } else {
+                    assert_eq!(e.on(CHMOD, "/proc", [0o700, 0]), 0);
+                    assert_eq!(e.call(MOUNT, [proc, at, 0, 4096, 0]), 0);
+                    assert_eq!(e.on(CHMOD, "/proc", [0o555, 0]), 0);
+                }
+                let dir = if by_cwd {
+                    assert_eq!(e.on(80, "/tmp/x/m", [0, 0]), 0);
+                    HERE
+                } else {
+                    e.on(OPEN, "/tmp/x/m", [DIRECTORY, 0]) as u64
+                };
+                become_user(&mut e, 1000);
+                let path = e.put(0, name);
+                let flags = DIRECTORY | if owner { NOATIME } else { 0 };
+                let got = e.call(257, [dir, path, flags, 0, 0]);
+                assert!(got >= 0, "{by_cwd} {owner} {name}: {got}");
+            }
+        }
+    }
+}

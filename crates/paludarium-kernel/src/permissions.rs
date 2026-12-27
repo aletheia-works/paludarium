@@ -886,7 +886,7 @@ fn shows(files: &Files, path: &[u8], is: impl Fn(&[u8], (&[u8], &[u8])) -> bool)
 /// Whether the kernel makes `file`, which is `name` in `directory`, rather than
 /// root having added it to `/dev`.
 fn made_by_the_kernel(file: &[u8], (directory, name): (&[u8], &[u8])) -> bool {
-    crate::files::generated(file) && !walked_below_dev(directory, name)
+    crate::files::Generated::of(file).kernels() && !walked_below_dev(directory, name)
 }
 
 /// Where a walk goes on: the path that led there, and the names after it.

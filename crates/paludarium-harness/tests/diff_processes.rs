@@ -1003,6 +1003,8 @@ mod linux {
         // Gives a new process the number of one that ended.
         fdinfo_table => ("fdinfo-table", "fdinfo-table", root),
         fifo_links => ("fifo-links", "fifo-links"),
+        // Faults whose signal the thread blocks, with one like it waiting.
+        forced_signal => ("forced-signal", "forced-signal"),
         fsize_signal => ("fsize-signal", "fsize-signal"),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         // Only master has fsmount's FSMOUNT_NAMESPACE (0209e31659d6).

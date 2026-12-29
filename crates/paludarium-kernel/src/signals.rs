@@ -96,8 +96,9 @@ pub(crate) struct PendingSignal {
     pub counted: bool,
     /// Its part in the signals queued for its receiver's user.
     pub share: Share,
-    /// The exception of the thread's code it was forced for. One forced for
-    /// another reason, such as seccomp's SIGSYS, has none.
+    /// The exception of the thread's code it was forced for, or that
+    /// [`queue`] had it stand for. One forced for another reason, such as
+    /// seccomp's SIGSYS, has none.
     pub exception: Option<paludarium_types::ExitReason>,
 }
 /// The signal a refused segment-register load gives, as Linux's
@@ -579,6 +580,9 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
         }
     };
     if joined {
+        if signal.synchronous {
+            force_waiting(process, &signal);
+        }
         return;
     }
     let mut signal = signal;
@@ -605,6 +609,24 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
             .retain(|old| !crate::sigpending::replaced(old, &signal));
     }
     process.pending.push(signal);
+}
+/// Has the signal that waits already, which the `forced` one is one with,
+/// stand for it: Linux unblocks a signal as it forces it
+/// (`force_sig_info_to_task`), so the one that waits, with its own siginfo,
+/// is what the thread takes next.
+fn force_waiting(process: &mut ThreadState, forced: &PendingSignal) {
+    let like = |s: &PendingSignal| s.number == forced.number && s.target == forced.target;
+    let Some(at) = process.pending.iter().position(like) else {
+        return;
+    };
+    let mut info = [0; 48];
+    info.copy_from_slice(&siginfo(process, &process.pending[at])[..48]);
+    process.pending.change(|pending| {
+        let waiting = &mut pending[at];
+        waiting.queued = Some(info);
+        waiting.synchronous = true;
+        waiting.exception = forced.exception;
+    });
 }
 /// Sends the calling thread SIGPIPE, as `send_sig` to `current` does.
 pub(crate) fn broken_pipe(c: &mut crate::syscalls::Context<'_>) {

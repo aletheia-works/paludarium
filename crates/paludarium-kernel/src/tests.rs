@@ -7435,28 +7435,61 @@ mod kernel_faults {
         assert_eq!(f.kernel.group.exception(), None);
     }
 
-    /// An exception whose signal is not queued, as the thread blocks one
-    /// like it that waits already, is not told for a SIGSEGV forced later.
+    /// A fault whose signal the thread blocks, and has one of already, ends
+    /// it all the same, by the one that waits: only that one, where a timer's
+    /// waits too, tells the exception.
     #[test]
-    fn an_exception_whose_signal_is_not_queued_is_not_told() {
+    fn a_fault_ends_a_thread_that_blocks_a_signal_like_its_own() {
         let mut f = fixture();
-        f.mem.write(GuestAddr(DATA), &[0xff; 32]).unwrap();
-        f.mem.write(GuestAddr(DATA + 8), &[0; 8]).unwrap();
-        assert_eq!(f.ret(334, &[DATA, 32, 0, rseq::SIGNATURE]), 0);
-        assert_eq!(f.kernel.enter_cpu(&mut f.thread, &f.mem), Next::Resume);
         f.thread.state.signal_mask = 1 << 7;
-        let own = signals::PendingSignal::thread(8, 0);
-        signals::queue(&mut f.thread.state, own);
+        let own = signals::PendingSignal {
+            sender: Some(77),
+            ..signals::PendingSignal::thread(8, 0)
+        };
+        let info = signals::siginfo(&f.thread.state, &own);
+        signals::queue(&mut f.thread.state, own.clone());
+        f.thread.state.pending.push(own);
         let rip = GuestAddr(DATA);
         let divide = ExitReason::ArithmeticFault { rip };
-        assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, divide), Next::Resume);
-        f.mem.unmap(GuestAddr(DATA), 0x1000).unwrap();
-        f.thread.state.rseq_notify = true;
+        let fault = signals::PendingSignal {
+            synchronous: true,
+            exception: Some(divide),
+            ..signals::PendingSignal::thread(8, 1)
+        };
+        signals::queue(&mut f.thread.state, fault);
+        assert_eq!(f.thread.state.pending.len(), 2);
+        assert_eq!(f.thread.state.pending[1].exception, None);
+        let index = signals::next_pending(&f.thread.state, false).unwrap();
+        let taken = f.thread.state.pending[index].clone();
+        assert_eq!(taken.exception, Some(divide));
+        assert_eq!(signals::siginfo(&f.thread.state, &taken), info);
         assert_eq!(
-            f.kernel.enter_cpu(&mut f.thread, &f.mem),
+            f.kernel.handle(&mut f.thread, &f.mem, divide),
+            Next::Exit(ExitStatus::Signaled(8))
+        );
+        assert_eq!(f.kernel.group.exception(), Some(divide));
+    }
+
+    /// A fault at the entry of a `vsyscall` is told where a SIGSEGV was sent
+    /// before it.
+    #[test]
+    fn a_fault_of_a_vsyscall_is_told_where_a_signal_like_its_own_waits() {
+        let mut f = fixture();
+        let sent = signals::PendingSignal::thread(11, 0);
+        signals::queue(&mut f.thread.state, sent);
+        let fetch = ExitReason::PageFault {
+            rip: GuestAddr(0xffff_ffff_ff60_0800 + 8),
+            addr: GuestAddr(0xffff_ffff_ff60_0800 + 8),
+            write: false,
+            fetch: true,
+            present: false,
+            mapped: false,
+        };
+        assert_eq!(
+            f.kernel.handle(&mut f.thread, &f.mem, fetch),
             Next::Exit(ExitStatus::Signaled(11))
         );
-        assert_eq!(f.kernel.group.exception(), None);
+        assert_eq!(f.kernel.group.exception(), Some(fetch));
     }
 
     /// A fault's signal waits again, with its exception, if the tracer goes

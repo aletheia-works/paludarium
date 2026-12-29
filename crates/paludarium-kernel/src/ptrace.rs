@@ -1654,17 +1654,9 @@ impl Kernel {
         let (given, edited) =
             match self.ptrace_stop(thread, signal.number, false, 0, Some(info), restart) {
                 Resumed::With(given, edited) => (given, edited.unwrap_or(info)),
-                // Killed: the signal waits, as Linux queues it again. One like
-                // it, sent meanwhile, stands for it and tells its exception.
+                // Killed, or the tracer has gone: the signal waits, as Linux
+                // queues it again.
                 Resumed::Not => {
-                    if signal.exception.is_some() {
-                        thread.state.pending.retain_mut(|sent| {
-                            if (sent.number, sent.target) == (signal.number, signal.target) {
-                                sent.exception = signal.exception;
-                            }
-                            true
-                        });
-                    }
                     signals::queue(&mut thread.state, signal);
                     return None;
                 }

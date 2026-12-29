@@ -12,7 +12,7 @@ use paludarium_types::Errno;
 
 use super::{
     IOSQE_FIXED_FILE, POLL_IN_EVENTS, POLL_OUT_EVENTS, Ring, Waits, Work, file_of, int_at,
-    poll_for, ready, u32_at, u64_at,
+    own_file, poll_for, ready, u32_at, u64_at,
 };
 use crate::files::Descriptor;
 use crate::syscalls::Context;
@@ -66,7 +66,7 @@ pub(super) fn run(
 ) -> (i32, u32, bool, Option<Waits>) {
     let files = match &splice.found {
         Some(found) => Ok(found.clone()),
-        None => file_of(c, ring, splice.out.0, splice.out.1).and_then(|out| {
+        None => own_file(c, ring, splice.out.0, splice.out.1).and_then(|out| {
             let fixed = splice.flags & F_FD_IN_FIXED != 0;
             Ok((out, file_of(c, ring, splice.input, fixed)?))
         }),

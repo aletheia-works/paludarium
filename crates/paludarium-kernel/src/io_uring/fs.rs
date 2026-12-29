@@ -12,7 +12,7 @@
 
 use paludarium_types::Errno;
 
-use super::{IOSQE_FIXED_FILE, Ring, Work, file_of, int_at, u16_at, u32_at, u64_at};
+use super::{IOSQE_FIXED_FILE, Ring, Work, int_at, own_file, u16_at, u32_at, u64_at};
 use crate::files::Descriptor;
 use crate::syscalls::Context;
 
@@ -149,16 +149,6 @@ enum Op {
         slot: i32,
         cloexec: bool,
     },
-}
-
-impl Fs {
-    /// Whether its `fd` is the open file it works on.
-    pub(super) fn names_a_file(&self) -> bool {
-        matches!(
-            self.op,
-            Op::File { .. } | Op::Xattr { .. } | Op::Install { .. }
-        )
-    }
 }
 
 /// Whether the request's `prep` hands it to an io-wq worker
@@ -527,7 +517,7 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> i32 {
             res(done)
         }
         &Op::Xattr { set, fd, fixed, a } => {
-            let found = match file_of(c, ring, fd, fixed) {
+            let found = match own_file(c, ring, fd, fixed) {
                 Ok(found) => found,
                 Err(e) => return -e.0,
             };
@@ -542,7 +532,7 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> i32 {
         }
         // `io_install_fixed_fd`: `receive_fd`, a descriptor of the same open
         // file with its own close-on-exec flag.
-        &Op::Install { slot, cloexec } => match file_of(c, ring, slot, true) {
+        &Op::Install { slot, cloexec } => match own_file(c, ring, slot, true) {
             Ok(found) => res(c
                 .files
                 .allocate(found.received(cloexec), 0, c.group.nofile())
@@ -555,7 +545,7 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> i32 {
             res(crate::syscalls::madvise(c, a))
         }
         Op::File { op, fd, fixed, a } => {
-            let found = match file_of(c, ring, *fd, *fixed) {
+            let found = match own_file(c, ring, *fd, *fixed) {
                 Ok(found) => found,
                 Err(e) => return -e.0,
             };

@@ -576,7 +576,7 @@ pub(crate) struct Ring {
 struct RingEventfd {
     counter: Arc<dyn FileHandle>,
     /// `IORING_REGISTER_EVENTFD_ASYNC`: only completions an io-wq worker
-    /// posts on Linux count ([`Ring::tell_of_worker`]).
+    /// posts on Linux count ([`Runner`]).
     asynchronous: bool,
     /// The completion queue's tail when it was last told
     /// (`last_cq_tail`): it is told only of new completions.
@@ -852,7 +852,43 @@ struct Done {
     /// Its linked timeout ([`Request::ltimeout`]), which is over with it
     /// (`io_disarm_next`).
     ltimeout: Option<u64>,
+    /// A worker completes it on Linux, or with `IORING_SETUP_DEFER_TASKRUN`
+    /// adds it to the ring's task work ([`Runner`]).
+    worker: bool,
     next: Vec<Deferred>,
+}
+
+/// Who runs, on Linux, the request that this thread runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Runner {
+    /// The thread itself, or it runs none.
+    Thread,
+    /// An io-wq worker (`io_wq_current_is_worker`): an eventfd of
+    /// `IORING_REGISTER_EVENTFD_ASYNC` counts only what one posts.
+    Worker,
+    /// A worker that did not find the request's file, and leaves the thread
+    /// to complete it.
+    Unfound,
+}
+
+thread_local! {
+    static RUNNER: std::cell::Cell<Runner> = const { std::cell::Cell::new(Runner::Thread) };
+}
+
+impl Runner {
+    /// The thread runs a request as this until what it gives is dropped.
+    fn enter(self) -> Runs {
+        Runs(RUNNER.replace(self))
+    }
+}
+
+/// While it lives, the thread runs a request ([`Runner::enter`]).
+struct Runs(Runner);
+
+impl Drop for Runs {
+    fn drop(&mut self) {
+        RUNNER.set(self.0);
+    }
 }
 
 /// A buffer group (`struct io_buffer_list`): the buffers
@@ -1166,9 +1202,6 @@ struct State {
     /// While [`Ring::end`] posts a batch's completions, which tell the
     /// eventfd once, at its end, as one `io_commit_cqring_flush` does.
     ending: bool,
-    /// How many of the running batch's completions a worker posts on Linux,
-    /// each telling an eventfd of `IORING_REGISTER_EVENTFD_ASYNC` by itself.
-    by_workers: u32,
     /// The registered files the requests of the running submission found,
     /// in order, which they hold until their completions are posted
     /// (`io_free_batch_list`).
@@ -1198,12 +1231,10 @@ struct Request {
     /// How many times it waited for its file since it last posted a
     /// completion ([`APOLL_MAX_RETRY`]).
     polls: u8,
-    /// `fd`, a descriptor or with `IOSQE_FIXED_FILE` a registered slot.
-    fd: i32,
     /// Linux hands it to an io-wq worker whatever its operation: it was
     /// prepared while `IOSQE_IO_DRAIN` was in force, is the first of a link
-    /// that drains, or goes on in a link whose request before it a worker ran
-    /// ([`forces_async`]).
+    /// that drains or that a submission leaves open, or goes on in a link
+    /// whose request before it a worker completed ([`forces_async`]).
     forced: bool,
     work: Work,
     _live: Live,
@@ -1492,9 +1523,19 @@ impl Ring {
         let mut state = self.state();
         let done = state.deferred.take().unwrap_or_default();
         state.ending = true;
+        // A worker tells of each completion that finds room, or with
+        // `IORING_SETUP_DEFER_TASKRUN` of the first task work of a list.
+        let mut by_workers = 0;
         for done in &done {
             if done.post {
                 self.post(&mut state, Cqe::request(self.flags, done));
+            }
+            if done.worker {
+                if self.flags & SETUP_DEFER_TASKRUN != 0 {
+                    by_workers = 1;
+                } else if done.post && state.overflow.is_empty() {
+                    by_workers += 1;
+                }
             }
         }
         let mut next = Vec::new();
@@ -1523,8 +1564,11 @@ impl Ring {
         }
         state.ending = false;
         self.tell_eventfd(Some(state.cq_tail));
-        for _ in 0..std::mem::take(&mut state.by_workers) {
-            self.tell_of_worker();
+        if by_workers > 0 {
+            let _runs = Runner::Worker.enter();
+            for _ in 0..by_workers {
+                self.tell_eventfd(None);
+            }
         }
         next
     }
@@ -1549,11 +1593,16 @@ impl Ring {
         released
     }
 
-    /// Ends a drain that is over as a submission starts: nothing is held
-    /// back and no request of the ring lives. What a submission with a
+    /// Ends a drain that is over as a submission of the thread of `inbox`
+    /// starts: nothing is held back, no request of the ring lives and none
+    /// waits as task work to complete, before which nothing submitted later
+    /// may. What a submission with a
     /// drain adds after it goes to a worker still, though the drain has
     /// nothing to wait for; what the next one adds does not.
-    fn end_drain(&self) {
+    fn end_drain(&self, inbox: &crate::SignalInbox) {
+        if local_pending(self) || !inbox.task_work().is_empty() {
+            return;
+        }
         let mut state = self.state();
         if state.drain_active
             && state.held_back.is_empty()
@@ -1564,8 +1613,9 @@ impl Ring {
     }
 
     /// Tells the registered eventfd (`io_eventfd_signal`), unless the
-    /// program set `IORING_CQ_EVENTFD_DISABLED` or it was registered with
-    /// `IORING_REGISTER_EVENTFD_ASYNC`. With the completion queue's tail,
+    /// program set `IORING_CQ_EVENTFD_DISABLED`, or it was registered with
+    /// `IORING_REGISTER_EVENTFD_ASYNC` and no worker posts ([`Runner`]).
+    /// With the completion queue's tail,
     /// only if it moved since it was last told; without, as task work
     /// starts the list of an `IORING_SETUP_DEFER_TASKRUN` ring, always.
     fn tell_eventfd(&self, tail: Option<u32>) {
@@ -1573,7 +1623,9 @@ impl Ring {
         let Some(eventfd) = eventfd.as_mut() else {
             return;
         };
-        if eventfd.asynchronous || self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED != 0 {
+        if eventfd.asynchronous && RUNNER.get() == Runner::Thread
+            || self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED != 0
+        {
             return;
         }
         if let Some(tail) = tail {
@@ -1581,26 +1633,6 @@ impl Ring {
                 return;
             }
             eventfd.last_tail = tail;
-        }
-        self.signal(eventfd);
-    }
-
-    /// Tells the eventfd registered with `IORING_REGISTER_EVENTFD_ASYNC` of a
-    /// completion that an io-wq worker posts on Linux.
-    fn tell_of_worker(&self) {
-        let eventfd = self.eventfd.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(eventfd) = eventfd.as_ref()
-            && eventfd.asynchronous
-        {
-            self.signal(eventfd);
-        }
-    }
-
-    /// Adds one to the eventfd's count, unless the program set
-    /// `IORING_CQ_EVENTFD_DISABLED`.
-    fn signal(&self, eventfd: &RingEventfd) {
-        if self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED != 0 {
-            return;
         }
         if let Some(counter) = eventfd
             .counter
@@ -1803,7 +1835,6 @@ impl Ring {
             credentials: None,
             notif: None,
             polls: 0,
-            fd: int_at(sqe, 4),
             forced: false,
             work: Work::None,
             _live: Live::new(&self.live),
@@ -2321,6 +2352,21 @@ fn file_of(
         return Ok(file);
     }
     fget(c, fd)
+}
+
+/// The file a request works on, as [`file_of`] finds it. A worker that finds
+/// none leaves the thread to complete the request.
+fn own_file(
+    c: &Context<'_>,
+    ring: &Ring,
+    fd: i32,
+    fixed: bool,
+) -> Result<crate::files::Descriptor, Errno> {
+    let found = file_of(c, ring, fd, fixed);
+    if found.is_err() && RUNNER.get() == Runner::Worker {
+        RUNNER.set(Runner::Unfound);
+    }
+    found
 }
 
 /// The open file of descriptor `fd`, as `fget` finds it: `EBADF` for none,
@@ -3039,7 +3085,7 @@ fn run_in_call(
         // `fsync`; nothing is cached, so the range and `IORING_FSYNC_DATASYNC`
         // change nothing.
         &mut Work::Fsync { fd, fixed } => {
-            let found = file_of(c, ring, fd, fixed);
+            let found = own_file(c, ring, fd, fixed);
             let res = result(found.and_then(|found| found.file.sync().map(|()| 0)));
             return (res, 0, res < 0, None);
         }
@@ -3209,6 +3255,7 @@ fn complete(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, mut ch
             post: true,
             extra: None,
             ltimeout: None,
+            worker: false,
             next,
         };
         ring.complete(notify(done, &head, true));
@@ -3377,6 +3424,17 @@ fn issue_link(
     };
     let mut request = chain.remove(0);
     let worker = forces_async(&request);
+    // A worker only has a multishot request wait for its file, and the thread
+    // goes on with it.
+    let (multishot, waited) = match &request.work {
+        Work::Net(net) => (net.multishot(), net.found.is_some()),
+        Work::Transfer(transfer) => (transfer.multishot, transfer.found.is_some()),
+        _ => (false, false),
+    };
+    // Whether a worker is still to add it to the thread's task work.
+    let mut adds = worker && ring.flags & SETUP_DEFER_TASKRUN != 0 && !(multishot && waited);
+    let runs = worker && !multishot;
+    let _runs = runs.then(|| Runner::Worker.enter());
     if worker {
         keep_credentials(c, &mut request, &mut chain);
         worker_events(c);
@@ -3492,6 +3550,10 @@ fn issue_link(
                 let held = split_held(mark);
                 flush_batch(c, file, ring);
                 ring.begin();
+                if std::mem::take(&mut adds) {
+                    let _runs = Runner::Worker.enter();
+                    ring.tell_eventfd(None);
+                }
                 let posted = ring.post_aux(request.user_data, res, flags | CQE_F_MORE);
                 request.polls = 0;
                 let mut state = ring.state();
@@ -3557,7 +3619,7 @@ fn issue_link(
         Work::Nop { extra, .. } => extra,
         _ => None,
     };
-    let done = Done {
+    let mut done = Done {
         user_data: request.user_data,
         res,
         flags: if extra.is_some() && ring.flags & SETUP_CQE_MIXED != 0 {
@@ -3568,10 +3630,9 @@ fn issue_link(
         post: true,
         extra,
         ltimeout: request.ltimeout,
+        worker: false,
         next: Vec::new(),
     };
-    let deferred = ring.flags & SETUP_DEFER_TASKRUN != 0;
-    let worker = worker && (deferred || !left_to_thread(c, ring, &request, res));
     if matches!(request.work, Work::Nop { tw: true, .. }) {
         let held = split_held(mark);
         queue(
@@ -3586,53 +3647,40 @@ fn issue_link(
                 failed,
             },
         );
-        if worker && deferred {
-            ring.tell_of_worker();
-        }
         return;
     }
-    // A worker goes on with the link, but leaves it to the ring's own thread
-    // with `IORING_SETUP_DEFER_TASKRUN`.
-    if worker
-        && !deferred
-        && let Some(next) = chain.first_mut()
-    {
-        next.forced = true;
+    // A worker completes it and goes on with its link, but with
+    // `IORING_SETUP_DEFER_TASKRUN` only adds it to the thread's task work.
+    if ring.flags & SETUP_DEFER_TASKRUN != 0 {
+        done.worker = adds;
+    } else if runs && !left_to_thread(&request, res) {
+        done.worker = true;
+        if let Some(next) = chain.first_mut() {
+            next.forced = true;
+        }
     }
-    let done = notify(finish(done, request.flags, failed, chain), &request, true);
-    // The completion of one that drains is the thread's, not its worker's.
-    // With `IORING_SETUP_DEFER_TASKRUN` all are the thread's, and the eventfd
-    // counts what a worker adds to its task work: one that drains too.
-    if worker && (deferred || done.post && request.flags & IOSQE_IO_DRAIN == 0) {
-        ring.state().by_workers += 1;
-    }
-    ring.complete(done);
+    ring.complete(notify(
+        finish(done, request.flags, failed, chain),
+        &request,
+        true,
+    ));
 }
 
-/// Whether an io-wq worker that ran `request`, which ends with `res`, leaves
-/// it to the thread that submitted it to complete: one whose own file is not
-/// there or is no socket, a read or a write that fails, and a poll that
-/// fails or that found none to remove.
-fn left_to_thread(c: &Context<'_>, ring: &Ring, request: &Request, res: i32) -> bool {
-    if res >= 0 {
-        return false;
-    }
-    let named = match &request.work {
-        Work::Transfer(_) | Work::Poll(_) | Work::PollRemove(_) => return true,
-        Work::Net(_) if res == -ENOTSOCK.0 => return true,
-        Work::Net(net) => net.names_a_file(),
-        Work::Fs(fs) => fs.names_a_file(),
-        Work::Splice(_)
-        | Work::CopyRange(_)
-        | Work::Cmd(_)
-        | Work::Msg(_)
-        | Work::EpollWait { .. }
-        | Work::Fsync { .. } => true,
-        _ => false,
-    };
-    named
-        && res == -Errno::EBADF.0
-        && file_of(c, ring, request.fd, request.flags & IOSQE_FIXED_FILE != 0).is_err()
+/// Whether the io-wq worker that ran `request`, which ends with `res`, leaves
+/// the thread to complete it: one that drains, one whose own file it did not
+/// find or that is no socket (but for an accept or a connect), a command its
+/// file has not, a read or a write that fails, and a poll that fails or that
+/// finds none to remove.
+fn left_to_thread(request: &Request, res: i32) -> bool {
+    request.flags & IOSQE_IO_DRAIN != 0
+        || RUNNER.get() == Runner::Unfound
+        || res < 0
+            && match request.work {
+                Work::Transfer(_) | Work::Poll(_) | Work::PollRemove(_) => true,
+                Work::Net(ref net) => res == -ENOTSOCK.0 && !net.connects(),
+                Work::Cmd(_) => res == -EOPNOTSUPP.0,
+                _ => false,
+            }
 }
 
 /// Makes a request wait for its file (`io_arm_poll_handler`), holding the
@@ -4143,6 +4191,7 @@ fn fail_request(ring: &Ring, mut chain: Vec<Request>, e: Errno) {
         post: true,
         extra: None,
         ltimeout: request.ltimeout,
+        worker: false,
         next: Vec::new(),
     };
     ring.complete(notify(
@@ -4162,6 +4211,7 @@ fn fail_rest(ring: &Ring, chain: Vec<Request>, skip: bool) {
             post: !skip,
             extra: None,
             ltimeout: None,
+            worker: false,
             next: Vec::new(),
         };
         ring.complete(notify(done, &request, false));
@@ -4197,6 +4247,7 @@ fn notify(mut done: Done, request: &Request, more: bool) -> Done {
             post: true,
             extra: None,
             ltimeout: None,
+            worker: false,
             next: Vec::new(),
         },
         held,
@@ -4762,7 +4813,7 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
     };
     let total = wanted.min(available);
     let mut left = total;
-    ring.end_drain();
+    ring.end_drain(c.inbox);
     ring.begin();
     let mut chain: Vec<Request> = Vec::new();
     while left > 0 {
@@ -6664,7 +6715,7 @@ fn epoll_wait(
 ) -> (i32, u32, bool, Option<Waits>) {
     let opened = match found {
         Some(opened) => opened.clone(),
-        None => match file_of(c, ring, fd, fixed) {
+        None => match own_file(c, ring, fd, fixed) {
             Ok(opened) => opened,
             Err(e) => return (-e.0, 0, true, None),
         },

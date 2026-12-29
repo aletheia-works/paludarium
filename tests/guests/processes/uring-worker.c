@@ -2,7 +2,7 @@
  * an operation that may wait, a link left open): which of their completions
  * an eventfd registered with IORING_REGISTER_EVENTFD_ASYNC counts. A
  * filesystem that cannot try a read or a write without waiting has a worker
- * do it too, so none without IOSQE_ASYNC or a drain is looked at. */
+ * do it too, so every read of a file here is a worker's for another reason. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -35,7 +35,8 @@ struct sqe {
 };
 struct cqe { uint64_t user_data; int32_t res; uint32_t flags; };
 enum { NOP = 0, FSYNC = 3, POLL_REMOVE = 7, TIMEOUT = 11, CANCEL = 14, OPENAT = 18, READ = 22, SEND = 26 };
-enum { DRAIN = 2, LINK = 4, ASYNC = 16 };
+enum { ACCEPT = 13, CONNECT = 16, PROVIDE = 31, MSG_RING = 40, COMMAND = 46, READ_MULTISHOT = 49 };
+enum { DRAIN = 2, LINK = 4, ASYNC = 16, SELECT = 32 };
 struct ring {
     int fd;
     char *sq;
@@ -68,8 +69,12 @@ static void push(struct ring *r, struct sqe e) {
 static long enter(struct ring *r, unsigned submit, unsigned wait) {
     return result(syscall(SYS_io_uring_enter, r->fd, submit, wait, wait ? 1 : 0, NULL, 0L));
 }
+static unsigned ready(struct ring *r) {
+    return __atomic_load_n(at(r, r->p.cq_off.tail), __ATOMIC_ACQUIRE) - *at(r, r->p.cq_off.head);
+}
 static int reap(struct ring *r) {
     uint32_t head = *at(r, r->p.cq_off.head);
+    check("no completion", !ready(r));
     struct cqe *c = (struct cqe *)(r->sq + r->p.cq_off.cqes) + (head & *at(r, r->p.cq_off.ring_mask));
     int res = c->res;
     __atomic_store_n(at(r, r->p.cq_off.head), head + 1, __ATOMIC_RELEASE);
@@ -140,7 +145,7 @@ static void apart(const char *what, const char *want, unsigned how) {
             n++;
             continue;
         }
-        enter(&r, n, n);
+        check("enter", enter(&r, n, n) != (long)n);
         for (; n; n--) check("nop", reap(&r) != 0);
         printf(" %ld", counted(efd, how, *want++ - '0'));
     }
@@ -166,6 +171,49 @@ static void fails(const char *name, struct sqe e, unsigned how, long want) {
     close(r.fd);
 }
 
+/* Three of a worker's into a queue with room for `room`: those that find none
+ * do not count, nor as they go in later. */
+static void full(unsigned room, unsigned how) {
+    struct ring r;
+    setup(&r, how);
+    for (unsigned left = r.p.cq_entries - room, n; left; left -= n) {
+        n = left < 8 ? left : 8;
+        for (unsigned i = 0; i < n; i++) push(&r, (struct sqe){.opcode = NOP, .fd = -1});
+        check("fill", enter(&r, n, 0) != (long)n);
+    }
+    int efd = eventfd(0, EFD_NONBLOCK);
+    check("register", syscall(SYS_io_uring_register, r.fd, 7L, &efd, 1L) != 0);
+    for (int i = 0; i < 3; i++) push(&r, (struct sqe){.opcode = NOP, .flags = ASYNC, .fd = -1});
+    long gave = enter(&r, 3, 0);
+    /* The workers', then the thread's part of them. */
+    pause_for(20);
+    long got = result(syscall(SYS_io_uring_enter, r.fd, 0L, 0L, 1L, NULL, 0L));
+    long first = counted(efd, how, how ? 1 : room);
+    unsigned was = ready(&r);
+    while (ready(&r)) reap(&r);
+    long flushed = result(syscall(SYS_io_uring_enter, r.fd, 0L, 0L, 1L, NULL, 0L));
+    printf("room for %u%s: gave %ld, %ld, counted %ld, ready %u, then %ld, counted %ld, ready %u\n", room,
+           how ? " (defer)" : "", gave, got, first, was, flushed, counted(efd, how, 0), ready(&r));
+    close(efd);
+    close(r.fd);
+}
+
+/* A message to another ring, whose eventfd counts a worker's too. */
+static void message(unsigned from, unsigned to, int flags) {
+    struct ring a, b;
+    int efds[2] = {eventfd(0, EFD_NONBLOCK), eventfd(0, EFD_NONBLOCK)};
+    setup(&a, from);
+    setup(&b, to);
+    check("register", syscall(SYS_io_uring_register, a.fd, 7L, &efds[0], 1L) != 0 ||
+                          syscall(SYS_io_uring_register, b.fd, 7L, &efds[1], 1L) != 0);
+    push(&a, (struct sqe){.opcode = MSG_RING, .flags = (uint8_t)flags, .fd = b.fd, .off = 9, .len = 7});
+    long gave = enter(&a, 1, 1), there = enter(&b, 0, 1);
+    printf("message%s to a ring%s, %d: gave %ld, %ld, result %d, sent %d, counted %ld, %ld\n", from ? " (defer)" : "",
+           to ? " (defer)" : "", flags, gave, there, reap(&a), reap(&b), counted(efds[0], from, flags != 0),
+           counted(efds[1], to, flags != 0));
+    close(efds[0]), close(efds[1]), close(a.fd), close(b.fd);
+}
+
 /* A read of a pipe that waits for its bytes, as a worker's and not. */
 static void pipes(int flags) {
     struct ring r;
@@ -181,6 +229,27 @@ static void pipes(int flags) {
     printf("pipe read %d: armed %ld, result %d, counted %ld\n", flags, armed, res, counted(efd, 0, flags == ASYNC));
     close(efd);
     close(r.fd);
+}
+
+/* A multishot read of a worker's, which the thread goes on with. */
+static void shots(unsigned how) {
+    struct ring r;
+    int own[2];
+    setup(&r, how);
+    push(&r, (struct sqe){.opcode = PROVIDE, .fd = 4, .addr = (uintptr_t)buffer, .len = 16, .buf = 3});
+    check("buffers", pipe(own) || enter(&r, 1, 1) != 1 || reap(&r) < 0);
+    int efd = eventfd(0, EFD_NONBLOCK);
+    check("register", syscall(SYS_io_uring_register, r.fd, 7L, &efd, 1L) != 0);
+    push(&r, (struct sqe){.opcode = READ_MULTISHOT, .flags = ASYNC | SELECT, .fd = own[0], .buf = 3});
+    printf("multishot read%s:", how ? " (defer)" : "");
+    for (int i = 0; i < 2; i++) {
+        check("write", write(own[1], "abcd", 4) != 4);
+        long gave = enter(&r, !i, 1);
+        int res = reap(&r);
+        printf(" gave %ld, result %d, counted %ld", gave, res, counted(efd, how, how && !i));
+    }
+    printf("\n");
+    close(efd), close(r.fd), close(own[0]), close(own[1]);
 }
 
 int main(void) {
@@ -200,6 +269,7 @@ int main(void) {
         {"drain, drain", NOP, 2, {DRAIN, DRAIN}, {0, 1}},
         {"drain linked to nop", NOP, 2, {DRAIN | LINK, 0}, {1, 1}},
         {"nop linked to drain", NOP, 2, {LINK, DRAIN}, {0, 1}},
+        {"nop, nop linked to drain", NOP, 3, {LINK, LINK, DRAIN}, {0, 1}},
         {"drain linked to async", NOP, 2, {DRAIN | LINK, ASYNC}, {1, 1}},
         {"async linked to nop", NOP, 2, {ASYNC | LINK, 0}, {2, 1}},
         {"async linked to nop, nop", NOP, 3, {ASYNC | LINK, LINK, 0}, {3, 1}},
@@ -240,11 +310,20 @@ int main(void) {
               defer);
         fails("send to no socket", (struct sqe){.opcode = SEND, .fd = in, .addr = (uintptr_t)buffer, .len = 8}, how,
               defer);
+        fails("accept on no socket", (struct sqe){.opcode = ACCEPT, .fd = in}, how, 1);
+        fails("connect on no socket", (struct sqe){.opcode = CONNECT, .fd = in, .addr = (uintptr_t)buffer, .off = 16},
+              how, 1);
+        fails("command to a file", (struct sqe){.opcode = COMMAND, .fd = in}, how, defer);
         fails("open of no name", (struct sqe){.opcode = OPENAT, .fd = AT_FDCWD, .addr = (uintptr_t)"none"}, how, 1);
         fails("cancel of none", (struct sqe){.opcode = CANCEL, .fd = -1, .addr = 5}, how, 1);
         fails("poll remove of none", (struct sqe){.opcode = POLL_REMOVE, .fd = -1, .addr = 5}, how, defer);
         fails("timeout with no time", (struct sqe){.opcode = TIMEOUT, .fd = -1, .len = 1}, how, 0);
     }
+    for (unsigned room = 0; room < 4; room++) full(room, 0);
+    full(0, DEFER);
+    for (int i = 0; i < 8; i++) message(i & 1 ? DEFER : 0, i & 2 ? DEFER : 0, i & 4 ? ASYNC : 0);
+    shots(0);
+    shots(DEFER);
     pipes(0);
     pipes(ASYNC);
     close(in);

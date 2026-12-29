@@ -5,7 +5,7 @@
 
 use paludarium_types::Errno;
 
-use super::{IOSQE_FIXED_FILE, Ring, Work, file_of, int_at, u16_at, u32_at, u64_at};
+use super::{IOSQE_FIXED_FILE, Ring, Work, file_of, int_at, own_file, u16_at, u32_at, u64_at};
 use crate::syscalls::Context;
 
 pub(super) const OP_COPY_FILE_RANGE: u8 = 65;
@@ -45,7 +45,7 @@ pub(super) fn prepare(sqe_flags: u8, sqe: &[u8]) -> Result<Work, Errno> {
 /// Runs one: its result, and whether it failed, which copying fewer bytes
 /// than it asked for is.
 pub(super) fn run(c: &mut Context<'_>, ring: &Ring, copy: &Copy) -> (i32, bool) {
-    let result = file_of(c, ring, copy.out.0, copy.out.1).and_then(|out| {
+    let result = own_file(c, ring, copy.out.0, copy.out.1).and_then(|out| {
         let input = file_of(c, ring, copy.input.0, copy.input.1)?;
         // Cut before its ranges are looked at, as the call's is not.
         let count = u64::from(copy.len).min(crate::files::MAX_RW_COUNT as u64);

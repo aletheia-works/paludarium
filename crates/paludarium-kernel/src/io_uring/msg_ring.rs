@@ -17,7 +17,7 @@ use paludarium_types::Errno;
 use super::register::EBADFD;
 use super::{
     CQE_F_32, Deferred, Ring, SETUP_CQE_MIXED, SETUP_CQE32, SETUP_DEFER_TASKRUN, Work, add_work,
-    downcast, file_of, u16_at, u32_at, u64_at,
+    downcast, own_file, u16_at, u32_at, u64_at,
 };
 use crate::syscalls::Context;
 use paludarium_host::FileHandle;
@@ -81,7 +81,7 @@ pub(super) fn prepare(sqe: &[u8]) -> Result<Work, Errno> {
 /// message. It gives the result, and whether it fails its link, as any
 /// error does.
 pub(super) fn run(c: &mut Context<'_>, ring: &Ring, msg: &Msg) -> (i32, bool) {
-    let found = match file_of(c, ring, msg.fd, msg.fixed) {
+    let found = match own_file(c, ring, msg.fd, msg.fixed) {
         Ok(found) => found,
         Err(e) => return (-e.0, true),
     };

@@ -3519,20 +3519,16 @@ kernel.
   sets `IORING_CQ_EVENTFD_DISABLED` in the ring's `cq_flags`. With
   `IORING_SETUP_DEFER_TASKRUN` it also counts one as task work starts the
   ring's list ([limitations](./limitations) say when).
-  `_EVENTFD_ASYNC` counts one for each completion that an io-wq worker posts
-  on Linux instead: that of a request with `IOSQE_ASYNC`, of one whose
-  operation is always handed to a worker, of one prepared after another with
-  `IOSQE_IO_DRAIN` in the same submission or while that drain goes on, of
-  the first of a link that a submission leaves open, and of what follows one
-  of these in its link. The thread completes the others itself, and they do
-  not count: a request with `IOSQE_IO_DRAIN`, one that waited (a poll, a
-  timeout, a futex or `waitid` request, a cancelled one) and what follows it
-  in its link, the completions of a multishot request with
-  `IORING_CQE_F_MORE`, and some failures (one found as the request is
-  prepared, a failed read or write, a request whose own descriptor is not
-  open or is no socket, and an `IORING_OP_POLL_REMOVE` that fails). With
-  `IORING_SETUP_DEFER_TASKRUN` a request that a worker ran counts also when
-  it drains or fails, and what follows it in its link does not.
+  `_EVENTFD_ASYNC` counts only what an io-wq worker posts on Linux: one for
+  each completion it puts in a queue with room for it, or on a ring with
+  `IORING_SETUP_DEFER_TASKRUN` one as its task work starts the ring's list.
+  A worker runs a request with `IOSQE_ASYNC`, one whose operation is always
+  handed to a worker, one prepared while `IOSQE_IO_DRAIN` is in force, the
+  first of a link that a submission leaves open, and what follows in its
+  link a request that a worker completed. The thread completes a request
+  that drains, a multishot one, a poll, timeout, futex or `waitid` request
+  that waited, one that fails as it is prepared or as its file is found, and
+  most that fail as they use the file.
   `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`) and gives
   `ENXIO` when none is registered.
 

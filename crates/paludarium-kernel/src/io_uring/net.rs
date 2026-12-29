@@ -15,8 +15,8 @@ use paludarium_host::FileHandle;
 use paludarium_types::{Errno, GuestAddr};
 
 use super::{
-    Chosen, POLL_IN_EVENTS, POLL_OUT_EVENTS, Picked, Ring, Waits, Work, file_of, give_back, int_at,
-    poll_for, select, u16_at, u32_at, u64_at,
+    Chosen, POLL_IN_EVENTS, POLL_OUT_EVENTS, Picked, Ring, Waits, Work, give_back, int_at,
+    own_file, poll_for, select, u16_at, u32_at, u64_at,
 };
 use crate::files::Descriptor;
 use crate::sockets::MessageHeader;
@@ -119,9 +119,13 @@ pub(super) struct Net {
 }
 
 impl Net {
-    /// Whether its `fd` is the socket it works on.
-    pub(super) fn names_a_file(&self) -> bool {
-        !matches!(self.op, Op::Socket { .. })
+    pub(super) fn multishot(&self) -> bool {
+        self.multishot
+    }
+
+    /// Whether it accepts or makes a connection.
+    pub(super) fn connects(&self) -> bool {
+        matches!(self.op, Op::Accept { .. } | Op::Connect { .. })
     }
 
     /// Whether its `prep` hands it to an io-wq worker
@@ -897,7 +901,7 @@ pub(super) fn run(
     }
     let opened = match net.found.clone() {
         Some(opened) => opened,
-        None => match file_of(c, ring, net.fd, net.fixed) {
+        None => match own_file(c, ring, net.fd, net.fixed) {
             Ok(opened) => opened,
             Err(e) => return (-e.0, 0, true, None),
         },

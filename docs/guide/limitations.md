@@ -1885,9 +1885,9 @@ still follow 7.0 and are moving to master
   Nor does such a request count on an eventfd registered with
   `IORING_REGISTER_EVENTFD_ASYNC`, as a worker's completion does on Linux: a
   write to a file whose filesystem cannot try it without waiting is one.
-  With `IORING_SETUP_DEFER_TASKRUN`, Linux can count a worker's request there
-  once or twice, as the worker and the thread happen to run; here it counts
-  once.
+  With `IORING_SETUP_DEFER_TASKRUN`, how often Linux counts there depends on
+  when the thread runs the task work its workers add; here the requests of a
+  submission count once together, and each later step of a link or a drain once.
   No request runs on an io-wq worker here, so one that Linux always hands to
   a worker (an
   `IORING_OP_SPLICE`, an `IORING_OP_COPY_FILE_RANGE`, a read with

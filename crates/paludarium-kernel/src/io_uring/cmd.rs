@@ -14,7 +14,7 @@ use paludarium_types::Errno;
 
 use super::{
     CQE_F_32, CQE_F_MORE, ENOBUFS, EOPNOTSUPP, IOSQE_BUFFER_SELECT, IOSQE_FIXED_FILE, Ring,
-    SETUP_CQE_MIXED, SETUP_CQE32, Waits, Work, file_of, int_at, poll_for, u32_at, u64_at,
+    SETUP_CQE_MIXED, SETUP_CQE32, Waits, Work, int_at, own_file, poll_for, u32_at, u64_at,
 };
 use crate::inet::TakenStamp;
 use crate::syscalls::Context;
@@ -112,7 +112,7 @@ pub(super) fn run(
     ring: &Ring,
     cmd: &mut Cmd,
 ) -> (i32, u32, bool, Option<Waits>) {
-    let found = match file_of(c, ring, cmd.fd, cmd.fixed) {
+    let found = match own_file(c, ring, cmd.fd, cmd.fixed) {
         Ok(found) => found,
         Err(e) => return (-e.0, 0, true, None),
     };

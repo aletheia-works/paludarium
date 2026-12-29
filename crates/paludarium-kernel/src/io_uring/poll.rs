@@ -14,7 +14,7 @@ use paludarium_types::Errno;
 
 use super::{
     Armed, CQE_F_MORE, Deferred, Done, EALREADY, ECANCELED, IOSQE_CQE_SKIP_SUCCESS, Node, Polls,
-    Request, Ring, Work, add_work, fail_request, file_of, finish, flush_batch, issue_link,
+    Request, Ring, Work, add_work, fail_request, finish, flush_batch, issue_link, own_file,
     poll_for, ready, u16_at, u32_at, u64_at, wake,
 };
 use crate::aio;
@@ -163,7 +163,7 @@ pub(super) fn add(
     };
     let found = match &poll.found {
         Some(found) => Ok(found.clone()),
-        None => file_of(c, ring, poll.fd, poll.fixed),
+        None => own_file(c, ring, poll.fd, poll.fixed),
     };
     let found = match found {
         Ok(found) => found,
@@ -412,6 +412,7 @@ fn complete(ring: &Ring, mut chain: Vec<Request>, events: u32, flags: u32) {
             post: true,
             extra: None,
             ltimeout: request.ltimeout,
+            worker: false,
             next: Vec::new(),
         },
         request.flags,
@@ -490,6 +491,7 @@ pub(super) fn remove(
                 post: true,
                 extra: None,
                 ltimeout: request.ltimeout,
+                worker: false,
                 next: Vec::new(),
             },
             held: found.held,

@@ -1135,7 +1135,6 @@ mod tests {
         assert_eq!(stamps, (1, [10_000, 10_001, 12_000, 12_001, 12_002]));
     }
 
-    /// A file and a filesystem that have only the methods they must have.
     #[test]
     fn a_waiter_asks_once_on_its_queue_until_it_looks() {
         let (queue, watchers) = (Arc::new(WokenQueue::default()), WakeWatchers::default());
@@ -1221,8 +1220,12 @@ mod tests {
             assert_eq!(asked, [(2, 0), (3, 0)]);
             let (newest, oldest) = (last.get().unwrap(), again.get().unwrap());
             assert!(newest < oldest, "{newest} {oldest}");
-            // Heard already: the time stays, though both look again.
+            // Heard already: the time stays, though both are asked again.
+            again.looking();
+            last.looking();
             watchers.woke_all_newest_first();
+            queue.take(&mut asked);
+            assert_eq!(asked, [(2, 0), (3, 0)]);
             assert_eq!((last.get(), again.get()), (Some(newest), Some(oldest)));
         })
         .join()
@@ -1257,6 +1260,7 @@ mod tests {
         assert_eq!(has(Operations::Refusing), (true, true));
     }
 
+    /// A file and a filesystem that have only the methods they must have.
     struct BareFile;
     struct BareFs;
     impl FileHandle for BareFile {

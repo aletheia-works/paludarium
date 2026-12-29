@@ -124,6 +124,22 @@ fn native_status(status: std::process::ExitStatus) -> Result<ExitStatus, String>
         .ok_or_else(|| format!("unexpected native status {status}"))
 }
 
+/// How long to wait, `uptime` after the machine's start, for the time to pass
+/// at which a new network namespace of Linux sends no ICMP error, as
+/// `/proc/net/snmp`'s `OutRateLimitGlobal` tells. The namespace gets what it
+/// may send by the time since its limiter ran last, which is 0 at first, and
+/// Linux's tick count comes to 0 as it wraps, 300 seconds after the start, or
+/// up to a second more by this clock. A
+/// case that makes one within 5 seconds of its own start keeps clear of it.
+#[cfg(any(test, target_os = "linux"))]
+fn until_icmp_errors_go(uptime: Duration) -> Duration {
+    let (from, to) = (Duration::from_secs(294), Duration::from_secs(302));
+    if uptime < from {
+        return Duration::ZERO;
+    }
+    to.saturating_sub(uptime)
+}
+
 /// Runs `program` directly on the host with `argv0` and `args`.
 pub fn run_native(program: &Path, argv0: &str, args: &[String]) -> Result<Outcome, String> {
     run_native_within(program, argv0, args, TIMEOUT)
@@ -137,6 +153,12 @@ pub fn run_native_within(
     args: &[String],
     limit: Duration,
 ) -> Result<Outcome, String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/proc/uptime")
+        && let Some(Ok(uptime)) = text.split_whitespace().next().map(str::parse)
+    {
+        std::thread::sleep(until_icmp_errors_go(Duration::from_secs_f64(uptime)));
+    }
     let started = Instant::now();
     let mut command = Command::new(program);
     #[cfg(unix)]
@@ -380,6 +402,17 @@ pub fn run_case(case: &DiffTestCase) -> Result<(Outcome, Outcome), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_runs_keep_clear_of_the_tick_counts_wrap() {
+        for (uptime, wait) in [(0, 0), (293, 0), (294, 8), (300, 2), (302, 0), (400, 0)] {
+            assert_eq!(
+                until_icmp_errors_go(Duration::from_secs(uptime)),
+                Duration::from_secs(wait),
+                "{uptime}"
+            );
+        }
+    }
 
     fn outcome(stdout: &[u8], status: ExitStatus) -> Outcome {
         Outcome {

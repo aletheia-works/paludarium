@@ -2843,24 +2843,26 @@ int main(int argc, char **argv) {
            sit 10 seconds or more from each change, as Linux's timers run a
            few seconds late. A socket that stays open gives the port it took
            up with that TIME_WAIT (tcp_done), but keeps one it bound itself
-           (SOCK_BINDPORT_LOCK) until it closes. */
-        int port, result;
+           (SOCK_BINDPORT_LOCK) until it closes. The clients are at an
+           address of their own: on a real machine another process may take a
+           port of 127.0.0.1 as soon as it is free. */
+        int port;
         int l = listener(8, &port);
+        in_addr_t own_address = inet_addr("127.0.0.77");
         int c[5], s[5], at[5];
         for (int i = 0; i < 5; i++) {
+            int own = 0;
             if (i == 4) {
                 /* A port free now, which the client binds itself. */
                 int t = tcp(0);
-                bind_to("bind-free", t, htonl(INADDR_LOOPBACK), 0);
-                int own = port_of(t);
+                bind_to("bind-free", t, own_address, 0);
+                own = port_of(t);
                 close(t);
-                c[i] = tcp(0);
-                bind_to("bind-own", c[i], htonl(INADDR_LOOPBACK), own);
-                struct sockaddr_in a = to(port);
-                call("connect-own", connect(c[i], (void *)&a, sizeof a));
-            } else {
-                c[i] = client(port, 0, &result);
             }
+            c[i] = tcp(0);
+            bind_to("bind", c[i], own_address, own);
+            struct sockaddr_in a = to(port);
+            call("connect", connect(c[i], (void *)&a, sizeof a));
             s[i] = accept(l, NULL, NULL);
             at[i] = port_of(c[i]);
         }
@@ -2894,12 +2896,12 @@ int main(int argc, char **argv) {
             long wait = start + checks[i].second * 1000L - now_ms();
             if (wait > 0) usleep(wait * 1000);
             int t = tcp(0);
-            bind_to(checks[i].name, t, htonl(INADDR_LOOPBACK), at[checks[i].which]);
+            bind_to(checks[i].name, t, own_address, at[checks[i].which]);
             close(t);
         }
         close(c[4]);
         int t = tcp(0);
-        bind_to("own-closed", t, htonl(INADDR_LOOPBACK), at[4]);
+        bind_to("own-closed", t, own_address, at[4]);
         return 0;
     }
     if (!strcmp(mode, "listen-urgent")) {

@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -700,6 +701,9 @@ struct owner {
 static void *owner_runs(void *go) {
     char byte;
     if (read(*(int *)go, &byte, 1) != 1) _exit(5);
+    /* The leader has ended: it shares nothing with this thread, however
+     * late it lets go of the working directory. */
+    if (unshare(CLONE_FS)) _exit(12);
     execl(OWNER_PROGRAM, OWNER_PROGRAM, "exec-owner", (char *)NULL);
     _exit(6);
 }
@@ -719,10 +723,12 @@ static int owner_round(const struct owner *w) {
         for (;;) pause();
     }
     close(up[1]);
-    if (read(up[0], &byte, 1) != 1) return 7;
-    if (w->traced && pt(REQ_SEIZE, child, 0, 0)) return 8;
-    if (w->thread && (write(end[1], &byte, 1) != 1 || !whose_leader_ended(child))) return 9;
-    if (write(go[1], &byte, 1) != 1) return 10;
+    int failed = 0;
+    if (read(up[0], &byte, 1) != 1) failed = 7;
+    else if (w->traced && pt(REQ_SEIZE, child, 0, 0)) failed = 8;
+    else if (w->thread && (write(end[1], &byte, 1) != 1 || !whose_leader_ended(child))) failed = 9;
+    else if (write(go[1], &byte, 1) != 1) failed = 10;
+    if (failed) kill(child, SIGKILL);
     while (waitpid(child, &status, 0) == child && WIFSTOPPED(status))
         pt(PTRACE_CONT, child, 0, 0);
     close(up[0]);
@@ -730,6 +736,7 @@ static int owner_round(const struct owner *w) {
     close(go[1]);
     close(end[0]);
     close(end[1]);
+    if (failed) return failed;
     return WIFEXITED(status) ? WEXITSTATUS(status) : 11;
 }
 static int owner_rows(void) {

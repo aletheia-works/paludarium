@@ -549,8 +549,7 @@ fn a_leader_s_own_exit_shows_in_its_process_s_stat_until_a_new_leader() {
         Some((false, 5 << 8))
     );
     // execve's thread, the new leader, has not exited.
-    drop(k.group.renumber(pid, pid, Arc::default()));
-    k.group.end_exec(pid, pid);
+    drop(k.group.end_exec(pid, pid, Arc::default()));
     assert_eq!(k.group.leader_exit(), 0);
 }
 #[test]
@@ -3214,8 +3213,7 @@ fn a_thread_whose_number_changed_is_the_leader() {
     // not end an init for it.
     group.set_unkillable();
     assert!(group.drops_as_init(15, true, Thread(3)));
-    drop(group.renumber(2, 1, Arc::clone(&threads[1].0)));
-    group.end_exec(2, 1);
+    drop(group.end_exec(2, 1, Arc::clone(&threads[1].0)));
     assert!(receives(1, &threads[1].0) && receives(2, &threads[1].0));
     let new = Arc::new(SignalInbox::default());
     group.register(2, Arc::clone(&new));

@@ -1616,11 +1616,16 @@ impl Processes {
     /// task does in Linux, under its new number. The process's exit sends
     /// SIGCHLD from now on, whatever clone asked for.
     ///
-    /// `renumber` gives the thread the number in its group. A trace of it
-    /// goes along and the old leader's goes, all in one step, so that a wait
-    /// and an attach see either all of it or none
-    /// ([`crate::ThreadGroup::renumber`]).
-    pub(crate) fn exec_renumber(&self, pid: u32, tid: u32, renumber: impl FnOnce()) {
+    /// It is the thread of `inbox` in `group`, where it takes the number too
+    /// ([`ThreadGroup::end_exec`]). A trace of it goes along and the old
+    /// leader's goes, all in one step, so that a wait and an attach see
+    /// either all of it or none; its old number is free after that.
+    pub(crate) fn exec_renumber(
+        &self,
+        group: &ThreadGroup,
+        (tid, pid): (u32, u32),
+        inbox: &Arc<SignalInbox>,
+    ) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get_mut(&pid) {
             let own = entry.death_signals.remove(&tid);
@@ -1632,9 +1637,12 @@ impl Processes {
                 child.maker = pid;
             }
         }
-        let gone = self.traces.exec(tid, pid, renumber);
+        let (gone, ended) = self
+            .traces
+            .exec(tid, pid, || group.end_exec(tid, pid, Arc::clone(inbox)));
         drop(entries);
-        // The leader's trace goes with no lock held.
+        // The leader's trace and what the threads showed go with no lock held.
+        drop(ended);
         if gone.is_some() {
             drop(gone);
             self.changed.notify();
@@ -1644,20 +1652,6 @@ impl Processes {
         if tid != pid {
             self.free(&[tid]);
         }
-    }
-    /// What an `execve` of thread `tid` of `group` does to its number.
-    #[cfg(test)]
-    pub(crate) fn take_number(
-        &self,
-        group: &ThreadGroup,
-        tid: u32,
-        pid: u32,
-        inbox: &Arc<SignalInbox>,
-    ) {
-        self.exec_renumber(pid, tid, || {
-            drop(group.renumber(tid, pid, Arc::clone(inbox)));
-        });
-        group.end_exec(tid, pid);
     }
     /// The parent-death signals of process `pid`'s live children that `of`
     /// picks, as an exiting thread of IDs `ids` sends them in Linux's
@@ -2210,21 +2204,26 @@ impl Processes {
     }
     /// `SIGKILL` to process `pid` for `PTRACE_KILL` from `sender` (with
     /// its real user ID), or from the kernel for `PTRACE_O_EXITKILL`, if
-    /// `tracer` traces its task `tid` still ([`Self::exec_renumber`]).
+    /// `tracer` traces its task `tid` still, also by the number an `execve`
+    /// gave that since ([`Self::exec_renumber`]). Whether it does.
     pub(crate) fn kill_traced(
         &self,
         pid: u32,
         (tid, tracer): (u32, u32),
         sender: Option<(u32, u32)>,
-    ) {
+    ) -> bool {
         let signal = match sender {
             Some((sender, uid)) => Self::from_process(9, sender, uid),
             None => Self::from_kernel(9),
         };
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.traces.tracer_task(tid) == Some(tracer) {
+        let traces = [tid, pid]
+            .iter()
+            .any(|&task| self.traces.tracer_task(task) == Some(tracer));
+        if traces {
             let _ = self.send(&mut entries, pid, None, signal);
         }
+        traces
     }
     /// The number that the thread of `inbox`, just attached to, has by now
     /// in `group`, if it is there still: `SIGSTOP` from the kernel goes to
@@ -7566,15 +7565,8 @@ impl Kernel {
         if thread.tid != self.process.pid {
             namespaces.pid.leave(thread.tid);
         }
-        let mut ended = None;
-        self.processes
-            .exec_renumber(self.process.pid, thread.tid, || {
-                ended = self
-                    .group
-                    .renumber(thread.tid, self.process.pid, Arc::clone(&self.inbox));
-            });
-        drop(ended);
-        self.group.end_exec(thread.tid, self.process.pid);
+        // The new address space has no aio contexts.
+        self.group.aio().release();
         // The thread is now the leader, which the process entry counts; the
         // one it replaces counts no more.
         if let Some(task) = self.task.take() {
@@ -7603,6 +7595,8 @@ impl Kernel {
             self.group
                 .renumber_shm_creator(thread.tid, self.process.pid);
         }
+        self.processes
+            .exec_renumber(&self.group, (thread.tid, self.process.pid), &self.inbox);
         thread.tid = self.process.pid;
         let closed = self.files.take_close_on_exec();
         // `unshare_files`, past the point of no return: a shared table that

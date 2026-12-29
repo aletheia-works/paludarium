@@ -659,15 +659,20 @@ impl Traces {
         tracees.get_mut(&tid).filter(|t| t.tracer == tracer).map(f)
     }
     /// Thread `old` of process `pid` runs a new program under the leader's
-    /// number, which `renumber` gives it: its trace, if it has one, goes
+    /// number, which `renumber` gives it, with what that gives: its trace, if it has one, goes
     /// along, and the leader's goes with the leader, whose tracer waits for
     /// it no more (`de_thread`). No trace begins in between. The leader's
     /// trace, for the caller to let go of with no lock held.
-    pub(crate) fn exec(&self, old: u32, pid: u32, renumber: impl FnOnce()) -> Option<Tracee> {
+    pub(crate) fn exec<T>(
+        &self,
+        old: u32,
+        pid: u32,
+        renumber: impl FnOnce() -> T,
+    ) -> (Option<Tracee>, T) {
         let mut tracees = self.lock();
-        renumber();
+        let given = renumber();
         if old == pid {
-            return None;
+            return (None, given);
         }
         let mut gone = tracees.remove(&pid);
         if let Some(gone) = &mut gone {
@@ -676,7 +681,7 @@ impl Traces {
         if let Some(own) = tracees.remove(&old) {
             tracees.insert(pid, own);
         }
-        gone
+        (gone, given)
     }
     /// Records that tracee `tid` has exited with `status`, with a core if
     /// `dumped`: its tracer's process and its real user ID, if it is traced.
@@ -751,14 +756,14 @@ impl crate::Processes {
     /// The tracee, which looks when it likes, sees that and its letting go
     /// at once. A traced thread that has exited goes; a process whose exit
     /// its tracer held is its parent's to wait for now. Another tracer's,
-    /// begun since an `execve` gave the number to another thread, stays.
-    pub(crate) fn untrace(&self, tid: u32, tracer: u32, signal: Option<i32>) {
+    /// begun since an `execve` gave the number to another thread, stays: false.
+    pub(crate) fn untrace(&self, tid: u32, tracer: u32, signal: Option<i32>) -> bool {
         let mut tracees = self.traces.lock();
         if tracees.get(&tid).is_none_or(|t| t.tracer != tracer) {
-            return;
+            return false;
         }
         let Some(mut tracee) = tracees.remove(&tid) else {
-            return;
+            return false;
         };
         if let Some(stop) = tracee.stop.take() {
             let code = if (1..=64).contains(&stop.code) {
@@ -788,6 +793,7 @@ impl crate::Processes {
             self.free_traced(tid);
         }
         self.changed().notify();
+        true
     }
     /// Thread `tid`, traced, other than its process's leader, has exited
     /// with `status`: its tracer is told, as by Linux's `do_notify_parent`
@@ -1954,25 +1960,21 @@ impl Kernel {
         if !self.processes.traces.any() {
             return;
         }
-        // An `execve` may give a tracee another number meanwhile, so it looks
-        // until there is none.
-        loop {
-            let tracees: Vec<(u32, u32, bool)> = self
-                .processes
-                .traces
-                .lock()
-                .iter()
-                .filter(|(_, t)| t.tracer == thread.tid)
-                .map(|(&tid, t)| (tid, t.pid, t.options & PTRACE_O_EXITKILL != 0))
-                .collect();
-            if tracees.is_empty() {
-                break;
+        let tracees: Vec<(u32, u32, bool)> = self
+            .processes
+            .traces
+            .lock()
+            .iter()
+            .filter(|(_, t)| t.tracer == thread.tid)
+            .map(|(&tid, t)| (tid, t.pid, t.options & PTRACE_O_EXITKILL != 0))
+            .collect();
+        for (tid, pid, kill) in tracees {
+            if kill {
+                self.processes.kill_traced(pid, (tid, thread.tid), None);
             }
-            for (tid, pid, kill) in tracees {
-                if kill {
-                    self.processes.kill_traced(pid, (tid, thread.tid), None);
-                }
-                self.processes.untrace(tid, thread.tid, None);
+            // An `execve` may have given it its process's number since.
+            if !self.processes.untrace(tid, thread.tid, None) && tid != pid {
+                self.processes.untrace(pid, thread.tid, None);
             }
         }
         if thread.tid != self.process.pid {
@@ -2417,12 +2419,9 @@ impl Kernel {
                 traces.stopped(tid, |stop| set_syscall_info(stop, &info))
             }
             PTRACE_KILL => {
-                self.processes.kill_traced(
-                    pid,
-                    (tid, thread.tid),
-                    Some((self.process.pid, thread.state.credentials.uid)),
-                );
-                Ok(0)
+                let sender = (self.process.pid, thread.state.credentials.uid);
+                let killed = (self.processes).kill_traced(pid, (tid, thread.tid), Some(sender));
+                killed.then_some(0).ok_or(esrch)
             }
             PTRACE_DETACH => {
                 let signal = valid_signal(data)?;
@@ -2437,19 +2436,20 @@ impl Kernel {
                 Ok(0)
             }
             PTRACE_INTERRUPT => {
-                let seized = traces.with_own(tid, thread.tid, |tracee| {
-                    if tracee.seized && tracee.stop.as_ref().is_none_or(|stop| stop.listening) {
-                        tracee.trap_stop = true;
-                    }
-                    tracee.seized
-                });
-                if !seized.ok_or(esrch)? {
-                    return Err(Errno::EIO);
-                }
-                if let Some(view) = self.processes.view(pid) {
-                    view.group.interrupt_thread(tid);
-                }
-                Ok(0)
+                // Wakes it before an `execve` can give another its number.
+                let interrupt = |tid| {
+                    traces.with_own(tid, thread.tid, |tracee| {
+                        if tracee.seized && tracee.stop.as_ref().is_none_or(|stop| stop.listening) {
+                            tracee.trap_stop = true;
+                        }
+                        if tracee.seized {
+                            tracee.group.interrupt_thread(tid);
+                        }
+                        tracee.seized
+                    })
+                };
+                let seized = interrupt(tid).or_else(|| interrupt(pid)).ok_or(esrch)?;
+                seized.then_some(0).ok_or(Errno::EIO)
             }
             _ => Err(Errno::EIO),
         }
@@ -2562,7 +2562,12 @@ impl Kernel {
         loop {
             let tid = group.number_of(&found).ok_or(Errno::EPERM)?;
             let view = self.processes.view(pid).ok_or(esrch)?;
-            let public = group.public(tid).ok_or(Errno::EPERM)?;
+            let Some(public) = group.public(tid) else {
+                if group.number_of(&found) == Some(tid) {
+                    return Err(Errno::EPERM);
+                }
+                continue;
+            };
             if !self.may_attach(thread, pid, &view, &public) {
                 return Err(Errno::EPERM);
             }
@@ -2582,8 +2587,10 @@ impl Kernel {
         };
         let traces = &self.processes.traces;
         if group.is_stopped() {
-            traces.with_own(tid, thread.tid, |tracee| tracee.trap_stop = true);
-            group.interrupt_thread(tid);
+            traces.with_own(tid, thread.tid, |tracee| {
+                tracee.trap_stop = true;
+                group.interrupt_thread(tid);
+            });
             // `wait_on_bit(JOBCTL_TRAPPING)`, killable: until it has
             // stopped for the tracer or gone, or a SIGKILL or the end of
             // its process waits for the caller; no other signal ends the
@@ -3039,7 +3046,7 @@ mod tests {
             kernel.processes.trace(tid, 1, &group, tracer, true, 0)
         };
         assert!(trace(&kernel, 2, 8) && trace(&kernel, 1, 9));
-        kernel.processes.take_number(&group, 2, 1, &inbox);
+        kernel.processes.exec_renumber(&group, (2, 1), &inbox);
         // One who found it by its number before still finds it, and its tracer.
         let term = || signals::PendingSignal::user(15, 0);
         let by = |tid| crate::targets::Sent::Thread(tid);
@@ -3055,6 +3062,9 @@ mod tests {
         assert_eq!(group.status(), None);
         kernel.processes.untrace(1, 9, None);
         assert_eq!(kernel.processes.traces.tracer_of(1), Some(8));
+        // Its own tracer kills it by the number it had, too.
+        assert!(kernel.processes.kill_traced(1, (2, 8), None));
+        assert!(group.status().is_some());
         kernel.processes.untrace(1, 8, None);
         assert!(!inbox.tif().traced() && !group.traced());
     }
@@ -3074,7 +3084,7 @@ mod tests {
         };
         let tracer = (9, 9, credentials);
         assert!(kernel.processes.trace(1, 1, &group, tracer, true, 0));
-        kernel.processes.take_number(&group, 2, 1, &inbox);
+        kernel.processes.exec_renumber(&group, (2, 1), &inbox);
         assert_eq!(kernel.processes.traces.tracer_of(1), None);
         assert!(!inbox.tif().traced() && !group.traced());
         let mut thread = Thread::new(1, CpuState::default());
@@ -3109,13 +3119,66 @@ mod tests {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     meet.wait();
-                    kernel.processes.take_number(&group, 2, 1, &inbox);
+                    kernel.processes.exec_renumber(&group, (2, 1), &inbox);
                 });
                 meet.wait();
                 tracer.ptrace_exit(&exits, ExitStatus::Exited(0));
             });
             assert!(!kernel.processes.traces.any() && !group.traced());
         }
+    }
+
+    /// A tracer's exit ends though its children have it trace them again and
+    /// again.
+    #[test]
+    fn a_tracers_exit_ends_though_new_traces_begin() {
+        const TASKS: u32 = 200;
+        let kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+        let mut tracer = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+        tracer.processes = Arc::clone(&kernel.processes);
+        tracer.process.pid = 9;
+        let group = kernel.group.clone();
+        let gone = std::sync::atomic::AtomicBool::new(false);
+        let begun = std::sync::atomic::AtomicUsize::new(0);
+        let begins = |tid| {
+            let credentials = TracerCredentials {
+                credentials: crate::credentials::Credentials::default(),
+                _keyrings: crate::keys::Keyrings::default(),
+            };
+            let tracer = (9, 9, credentials);
+            if kernel.processes.trace(tid, 1, &group, tracer, true, 0) {
+                begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        for tid in 1..=TASKS {
+            group.register(tid, Arc::default());
+            begins(tid);
+        }
+        // They are all at it before the exit begins.
+        let meet = std::sync::Barrier::new(5);
+        let limit = std::time::Duration::from_secs(5);
+        let (start, begins, gone, meet) = (std::time::Instant::now(), &begins, &gone, &meet);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    meet.wait();
+                    while !gone.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < limit
+                    {
+                        for tid in 1..=TASKS {
+                            begins(tid);
+                        }
+                    }
+                });
+            }
+            let exits = Thread::new(9, CpuState::default());
+            meet.wait();
+            tracer.ptrace_exit(&exits, ExitStatus::Exited(0));
+            gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        // It let go of each once at most.
+        let left = kernel.processes.traces.lock().len();
+        let begun = begun.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(begun - left <= TASKS as usize, "{begun} begun, {left} left");
     }
 
     /// A trace is of the thread it was asked for: one whose number an
@@ -3136,7 +3199,7 @@ mod tests {
             let task = (tid, 1, &group);
             (kernel.processes).trace_found(found, task, (9, 9, credentials), true, 0)
         };
-        kernel.processes.take_number(&group, 2, 1, &inbox);
+        kernel.processes.exec_renumber(&group, (2, 1), &inbox);
         assert_eq!((trace(&leader, 1), trace(&inbox, 2)), (None, None));
         assert!(!kernel.processes.traces.any() && !group.traced());
         assert_eq!(kernel.processes.attached(&group, &leader, true), None);
@@ -3167,7 +3230,7 @@ mod tests {
         assert!(trace(2, 8));
         assert!(trace(1, 9));
         kernel.processes.untrace(2, 8, None);
-        kernel.processes.take_number(&group, 2, 1, &inbox);
+        kernel.processes.exec_renumber(&group, (2, 1), &inbox);
         assert_eq!(kernel.processes.traces.tracer_of(1), None);
         assert!(!inbox.tif().traced() && !group.traced());
         group

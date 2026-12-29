@@ -430,6 +430,11 @@ impl SignalInbox {
             }
         });
     }
+    /// Whether an interrupt waits for its thread.
+    #[cfg(test)]
+    pub(crate) fn interrupted(&self) -> bool {
+        self.control_wake.load(Ordering::SeqCst)
+    }
     /// Interrupts a native wait without modifying CPU or guest memory.
     pub fn interrupt(&self) {
         let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);

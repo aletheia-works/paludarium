@@ -34,7 +34,7 @@ pub(crate) struct Tif {
     halted: AtomicBool,
     trapped: AtomicBool,
     /// How many traces have it as theirs: it is traced (`t->ptrace`) if any
-    /// does. More than one for a moment, as its number changes in an `execve`.
+    /// does.
     traced: AtomicU32,
     /// Whether it waits in the host, so that it is not `task_curr`.
     asleep: Arc<Flag>,

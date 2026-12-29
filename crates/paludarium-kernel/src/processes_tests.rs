@@ -1074,7 +1074,8 @@ mod process {
         let (mut c, mut ct) = k.take_child().unwrap();
         let cm = c.take_spawn_memory().unwrap();
         assert_eq!(looks(&mut k, &mut t, &m, pid), [none, 0, 0, 0]);
-        c.processes.exec_renumber(ct.tid, ct.tid, || ());
+        c.processes
+            .exec_renumber(&c.group, (ct.tid, ct.tid), &c.inbox);
         assert_eq!(looks(&mut k, &mut t, &m, pid), [0, none, 0, 0]);
         // A grandchild that sends none, which the first process adopts.
         let orphan = syscall(&mut c, &mut ct, &cm, 56, [0; 6]);
@@ -1220,7 +1221,8 @@ mod process {
         ] {
             let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 10);
             if maker_execs {
-                c.processes.exec_renumber(ct.tid, ct.tid, || ());
+                c.processes
+                    .exec_renumber(&c.group, (ct.tid, ct.tid), &c.inbox);
             }
             if parent_execs {
                 k.processes.mark_executed(1);
@@ -4525,7 +4527,8 @@ mod exec {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     meet.wait();
-                    c.processes.take_number(&c.group, second, leader, &inbox);
+                    c.processes
+                        .exec_renumber(&c.group, (second, leader), &inbox);
                 });
                 meet.wait();
                 syscall(&mut k, &mut t, &m, 101, [16, leader.into(), 0, 0, 0, 0]);
@@ -4534,6 +4537,43 @@ mod exec {
                 inbox.queued_any(|s| s.number == 19),
                 c.processes.traces.tracer_task(leader).is_some()
             );
+        }
+    }
+    /// `PTRACE_KILL` and `PTRACE_INTERRUPT` by a number that an `execve`
+    /// changes meanwhile do what they say or find no tracee, and act on no
+    /// program that is not the caller's to trace.
+    #[test]
+    fn a_request_in_an_exec_is_to_the_tracee_or_to_nobody() {
+        let (mut k, mut t, m) = setup();
+        for round in 0..600 {
+            let (c, leader, second) = two_threads(&mut k, &mut t, &m);
+            let inbox = c.group.member(second).unwrap();
+            let (kills, own) = (round % 2 == 0, round % 4 < 2);
+            let task = u64::from(if own { second } else { leader });
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 101, [0x4206, task, 0, 0, 0, 0]),
+                0
+            );
+            let request = if kills { 8 } else { 0x4207 };
+            let meet = std::sync::Barrier::new(2);
+            let given = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    meet.wait();
+                    c.processes
+                        .exec_renumber(&c.group, (second, leader), &inbox);
+                });
+                meet.wait();
+                syscall(&mut k, &mut t, &m, 101, [request, task, 0, 0, 0, 0])
+            });
+            assert!(given == 0 || given == Errno(3).to_syscall_return());
+            let acted = if kills {
+                c.group.status().is_some()
+            } else {
+                inbox.interrupted()
+            };
+            // An interrupt of the leader is never the program's.
+            let to_program = given == 0 && (kills || own);
+            assert_eq!(acted, to_program, "kills {kills}, own {own}");
         }
     }
     /// A parent that traces the leader of a child whose exit sends no
@@ -4552,7 +4592,8 @@ mod exec {
             std::thread::scope(|scope| {
                 let runs = scope.spawn(|| {
                     std::thread::yield_now();
-                    c.processes.take_number(&c.group, second, leader, &inbox);
+                    c.processes
+                        .exec_renumber(&c.group, (second, leader), &inbox);
                 });
                 while !runs.is_finished() {
                     // WNOHANG

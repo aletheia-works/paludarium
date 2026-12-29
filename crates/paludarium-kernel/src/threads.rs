@@ -841,11 +841,29 @@ impl ThreadGroup {
         }
         Ok(())
     }
-    pub(crate) fn end_exec(&self, old_tid: u32, pid: u32, inbox: Arc<SignalInbox>) {
+    /// Gives thread `old_tid`, which runs a new program, the process's number:
+    /// it is found by that alone from now on, with its own record of what it
+    /// shows, until the new program publishes its own. The record it
+    /// replaces, for the caller to let go of with no lock held
+    /// ([`crate::Processes::exec_renumber`]).
+    pub(crate) fn renumber(
+        &self,
+        old_tid: u32,
+        pid: u32,
+        inbox: Arc<SignalInbox>,
+    ) -> Option<PublicThread> {
         let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         members.remove(&old_tid);
         self.targets.exec(old_tid, pid, inbox.tif());
         members.insert(pid, inbox);
+        drop(members);
+        let mut tasks = self.tasks();
+        let record = tasks.take(old_tid, |task| task.public.take())?;
+        tasks.entry(pid).public.replace(record)
+    }
+    /// The rest of what changes with the number ([`Self::renumber`]), which
+    /// the process alone sees.
+    pub(crate) fn end_exec(&self, old_tid: u32, pid: u32) {
         // The new leader has not exited, whatever the old one left.
         self.leader_exit.store(0, Ordering::SeqCst);
         let mut tasks = self.tasks();
@@ -887,13 +905,10 @@ impl ThreadGroup {
             tasks.entry(pid).login = Some(value);
         }
         tasks.take_others(pid, |task| task.login.take());
-        // So is the record of the thread that ran it, until it publishes
-        // what the new program shows.
-        let mut ended = Vec::new();
-        if let Some(record) = tasks.take(old_tid, |task| task.public.take()) {
-            ended.extend(tasks.entry(pid).public.replace(record));
-        }
-        ended.extend(tasks.take_others(pid, |task| task.public.take()));
+        let ended: Vec<_> = tasks
+            .take_others(pid, |task| task.public.take())
+            .into_iter()
+            .collect();
         // The thread that ran it keeps its counts as the leader; the others
         // added theirs to the process's when they ended.
         let kept = tasks.take(old_tid, |task| task.io.take());
@@ -1042,6 +1057,14 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&tid)
             .cloned()
+    }
+    /// The number the thread of `inbox` has now, unless it has gone.
+    pub(crate) fn number_of(&self, inbox: &Arc<SignalInbox>) -> Option<u32> {
+        let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut own = members
+            .iter()
+            .filter(|(_, member)| Arc::ptr_eq(member, inbox));
+        own.next().map(|(&tid, _)| tid)
     }
     /// The process is reaped: nothing is pending for it any more.
     pub(crate) fn release_signals(&self) {
@@ -5562,7 +5585,8 @@ mod exec_thread_tests {
         let group = group();
         group.begin_exec(2).unwrap();
         group.members.lock().unwrap().remove(&1);
-        group.end_exec(2, 1, Arc::default());
+        drop(group.renumber(2, 1, Arc::default()));
+        group.end_exec(2, 1);
         assert!(!group.retired(1));
         assert_eq!(group.active_threads(), 1);
         assert!(group.members.lock().unwrap().contains_key(&1));
@@ -5584,7 +5608,8 @@ mod exec_thread_tests {
         let group = group();
         group.begin_exec(1).unwrap();
         group.members.lock().unwrap().remove(&2);
-        group.end_exec(1, 1, Arc::default());
+        drop(group.renumber(1, 1, Arc::default()));
+        group.end_exec(1, 1);
         assert_eq!(group.begin_exec(1), Ok(()));
     }
 }
@@ -5680,7 +5705,8 @@ mod fault_count_tests {
         assert_eq!((group.started(1), group.started(2)), (Some(100), Some(200)));
         // Thread 2's `execve` gives it the leader's ID and start, and it
         // keeps its own faults; the process's count keeps the old leader's.
-        group.end_exec(2, 1, Arc::default());
+        drop(group.renumber(2, 1, Arc::default()));
+        group.end_exec(2, 1);
         assert_eq!((group.started(1), group.started(2)), (Some(100), None));
         assert_eq!((minor(1), minor(2)), (4, 0));
         assert_eq!(group.process_faults().minor, 7);

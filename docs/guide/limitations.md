@@ -2216,6 +2216,12 @@ still follow 7.0 and are moving to master
   - A traced thread that has exited, other than its process's leader, is gone
     from `/proc` and for `tgkill` (`ESRCH`) at once, though its tracer has
     not waited for it. In Linux it stays a zombie until then.
+  - `PTRACE_ATTACH` and `PTRACE_SEIZE` of a process that is running
+    `execve` answer at once, by what the process is then. Linux has them
+    wait for the `execve` and answer by what it is after it, so that one may
+    succeed here which Linux refuses (`EPERM`): one by the number of a
+    leader that another thread's program replaces, whose trace then ends
+    with the leader, or one the process let trace it (`PR_SET_PTRACER`).
   - A process whose threads each end with `exit` has the status of the
     thread that is gone last. In Linux it is that of the thread that began
     its `exit` last. The two differ when a thread is held in its exit while

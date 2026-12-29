@@ -1074,7 +1074,7 @@ mod process {
         let (mut c, mut ct) = k.take_child().unwrap();
         let cm = c.take_spawn_memory().unwrap();
         assert_eq!(looks(&mut k, &mut t, &m, pid), [none, 0, 0, 0]);
-        c.processes.exec_renumber(ct.tid, ct.tid);
+        c.processes.exec_renumber(ct.tid, ct.tid, || ());
         assert_eq!(looks(&mut k, &mut t, &m, pid), [0, none, 0, 0]);
         // A grandchild that sends none, which the first process adopts.
         let orphan = syscall(&mut c, &mut ct, &cm, 56, [0; 6]);
@@ -1220,7 +1220,7 @@ mod process {
         ] {
             let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 10);
             if maker_execs {
-                c.processes.exec_renumber(ct.tid, ct.tid);
+                c.processes.exec_renumber(ct.tid, ct.tid, || ());
             }
             if parent_execs {
                 k.processes.mark_executed(1);
@@ -4502,6 +4502,65 @@ mod exec {
             0
         );
         assert_eq!(m.read_u64(GuestAddr(DATA + 64)), Ok(8 << 20));
+    }
+    /// A child that sends its parent no signal, with a second thread, whose
+    /// `execve` the tests do by its steps.
+    fn two_threads(k: &mut Kernel, t: &mut Thread, m: &AddressSpace) -> (Box<Kernel>, u32, u32) {
+        syscall(k, t, m, 56, [0; 6]);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        let second = syscall(&mut c, &mut ct, &cm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        c.take_child().unwrap();
+        (c, ct.tid, second as u32)
+    }
+    /// An attach to the leader just before another thread runs a program is
+    /// gone with the leader, and so is its SIGSTOP.
+    #[test]
+    fn a_program_gets_the_sigstop_of_its_own_tracer_alone() {
+        let (mut k, mut t, m) = setup();
+        for _ in 0..300 {
+            let (c, leader, second) = two_threads(&mut k, &mut t, &m);
+            let inbox = c.group.member(second).unwrap();
+            let meet = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    meet.wait();
+                    c.processes.take_number(&c.group, second, leader, &inbox);
+                });
+                meet.wait();
+                syscall(&mut k, &mut t, &m, 101, [16, leader.into(), 0, 0, 0, 0]);
+            });
+            assert_eq!(
+                inbox.queued_any(|s| s.number == 19),
+                c.processes.traces.tracer_task(leader).is_some()
+            );
+        }
+    }
+    /// A parent that traces the leader of a child whose exit sends no
+    /// SIGCHLD waits for it all through the `execve` of another thread.
+    #[test]
+    fn a_child_is_there_for_its_tracer_through_an_exec() {
+        let (mut k, mut t, m) = setup();
+        for _ in 0..300 {
+            let (c, leader, second) = two_threads(&mut k, &mut t, &m);
+            let inbox = c.group.member(second).unwrap();
+            let child = u64::from(leader);
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 101, [0x4206, child, 0, 0, 0, 0]),
+                0
+            );
+            std::thread::scope(|scope| {
+                let runs = scope.spawn(|| {
+                    std::thread::yield_now();
+                    c.processes.take_number(&c.group, second, leader, &inbox);
+                });
+                while !runs.is_finished() {
+                    // WNOHANG
+                    assert_eq!(syscall(&mut k, &mut t, &m, 61, [child, 0, 1, 0, 0, 0]), 0);
+                }
+            });
+            assert_eq!(c.processes.traces.tracer_task(leader), None);
+        }
     }
     #[test]
     fn exec_gives_a_program_its_file_capabilities_or_refuses_bad_ones() {

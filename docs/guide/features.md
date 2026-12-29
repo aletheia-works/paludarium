@@ -11118,10 +11118,12 @@ one only with an `--allow-net`.
   tracee in filter mode (`EINVAL`) and a filter it has (`ENOENT`).
 - After `execve`, a task traced without `PTRACE_SEIZE` or
   `PTRACE_O_TRACEEXEC` gets `SIGTRAP` from itself. A thread other than the
-  leader that runs `execve` is traced by the leader's number after it. A
-  tracer thread's exit lets go of its tracees, killing those that
-  set `PTRACE_O_EXITKILL`. `/proc/<pid>/status` shows `TracerPid`, and a
-  tracee in a ptrace stop is in `t (tracing stop)`.
+  leader that runs `execve` is traced by the leader's number after it if it
+  was traced itself; the leader's own trace ends with the leader, and its
+  tracer waits for the program no more, unless it is the process's parent or
+  traces that thread too. A tracer thread's exit lets go of its tracees,
+  killing those that set `PTRACE_O_EXITKILL`. `/proc/<pid>/status` shows
+  `TracerPid`, and a tracee in a ptrace stop is in `t (tracing stop)`.
 
 ## Signals
 

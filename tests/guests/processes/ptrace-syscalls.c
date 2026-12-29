@@ -4,12 +4,16 @@
  * No address or PID is printed, only which task a number names. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/user.h>
 #include <sys/wait.h>
@@ -531,7 +535,240 @@ static int thread_exec_case(const char *self) {
     return 0;
 }
 
+/* --- ptrace-exec-whose ------------------------------------------------ */
+
+/* Which trace a thread other than the leader has once it runs a program:
+ * its own, and never the leader's, which goes with the leader. The tracer is
+ * no parent of theirs, so that its wait ends with the last task it traces. */
+struct whose {
+    const char *name;
+    int leader, thread, ends;
+};
+static int whose_go[2], whose_up[2], whose_on[2], whose_tid[2], whose_end[2];
+
+static void whose_exec(void) {
+    char up[16], on[16];
+    snprintf(up, sizeof up, "%d", whose_up[1]);
+    snprintf(on, sizeof on, "%d", whose_on[0]);
+    execl(exec_self, exec_self, "exec-whose", up, on, (char *)NULL);
+    _exit(82);
+}
+static void *whose_thread(void *arg) {
+    char byte;
+    pid_t tid = syscall(SYS_gettid);
+    (void)arg;
+    if (write(whose_tid[1], &tid, sizeof tid) != sizeof tid) _exit(80);
+    if (read(whose_go[0], &byte, 1) != 1) _exit(81);
+    whose_exec();
+    return NULL;
+}
+/* Whether the process of that name in /proc is traced: 'y', 'n' or '?'. */
+static char whose_traced(const char *process) {
+    char name[64], line[256];
+    int tracer = -1;
+    snprintf(name, sizeof name, "/proc/%s/status", process);
+    FILE *status = fopen(name, "r");
+    while (status && fgets(line, sizeof line, status))
+        if (sscanf(line, "TracerPid: %d", &tracer) == 1) break;
+    if (status) fclose(status);
+    return tracer < 0 ? '?' : tracer ? 'y' : 'n';
+}
+/* The program: tells whether it is traced, and ends once it may. */
+static int whose_program(int up, int on) {
+    char byte = whose_traced("self");
+    if (write(up, &byte, 1) != 1 || read(on, &byte, 1) != 1) return 83;
+    return 7;
+}
+static int whose_tracer(const struct whose *w, pid_t child, pid_t thread, int ready) {
+    int status = 0;
+    char byte = 0;
+    if (w->leader && pt(REQ_SEIZE, child, 0, 0)) return 10;
+    if (w->thread && pt(REQ_SEIZE, thread, 0, 0)) return 11;
+    if (write(ready, &byte, 1) != 1) return 12;
+    pid_t got = waitpid(-1, &status, __WALL);
+    if (got < 0) return errno == ECHILD ? 1 : 13;
+    return got == child && WIFEXITED(status) && WEXITSTATUS(status) == 7 ? 2 : 14;
+}
+/* Whether process `pid`'s leader has ended, which shows it as a zombie. */
+static int whose_leader_ended(pid_t pid) {
+    char name[64], line[512];
+    snprintf(name, sizeof name, "/proc/%d/stat", pid);
+    for (int i = 0; i < 5000; i++) {
+        FILE *stat = fopen(name, "r");
+        char *end = stat && fgets(line, sizeof line, stat) ? strrchr(line, ')') : NULL;
+        if (stat) fclose(stat);
+        if (end && end[1] == ' ' && end[2] == 'Z') return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+static void whose_close(int *fd) {
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+}
+static int exec_whose_case(const char *self) {
+    static const struct whose all[] = {
+        {"neither traced", 0, 0, 0},
+        {"the leader traced", 1, 0, 0},
+        {"the leader traced and ended", 1, 0, 1},
+        {"the thread traced", 0, 1, 0},
+        {"the thread traced, the leader ended", 0, 1, 1},
+        {"both traced", 1, 1, 0},
+        {"both traced, the leader ended", 1, 1, 1},
+    };
+    exec_self = self;
+    for (unsigned i = 0; i < sizeof all / sizeof *all; i++) {
+        const struct whose *w = &all[i];
+        int ready[2], status = -1;
+        char byte = 0;
+        pid_t thread = 0;
+        if (pipe(whose_go) || pipe(whose_up) || pipe(whose_on) || pipe(whose_tid) ||
+            pipe(whose_end) || pipe(ready))
+            return 2;
+        fflush(stdout);
+        pid_t child = fork();
+        if (child == 0) {
+            pthread_t made;
+            close(ready[1]);
+            /* Any process of its user may trace it (Yama). */
+            prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+            if (pthread_create(&made, NULL, whose_thread, NULL)) _exit(84);
+            if (read(whose_end[0], &byte, 1) == 1) syscall(SYS_exit, 3);
+            for (;;) pause();
+        }
+        /* A read ends once whoever is to write has gone. */
+        whose_close(&whose_tid[1]);
+        if (read(whose_tid[0], &thread, sizeof thread) != sizeof thread) return 3;
+        pid_t tracer = fork();
+        if (tracer == 0) _exit(whose_tracer(w, child, thread, ready[1]));
+        whose_close(&ready[1]);
+        whose_close(&whose_up[1]);
+        if (read(ready[0], &byte, 1) != 1) return 4;
+        if (w->ends) {
+            if (write(whose_end[1], &byte, 1) != 1) return 5;
+            if (!whose_leader_ended(child)) printf("the leader is still there\n");
+        }
+        if (write(whose_go[1], &byte, 1) != 1) return 6;
+        if (read(whose_up[0], &byte, 1) != 1) return 7;
+        printf("%s: the program is%s traced", w->name, byte == 'n' ? " not" : "");
+        if (byte == 'n') waitpid(tracer, &status, 0);
+        if (write(whose_on[1], &byte, 1) != 1) return 8;
+        if (byte != 'n') waitpid(tracer, &status, 0);
+        printf(", its tracer's wait %s",
+               status == 0x100   ? "finds no child"
+               : status == 0x200 ? "sees it end"
+                                 : "is wrong");
+        status = -1;
+        printf(", its parent's %d", waitpid(child, &status, 0) == child);
+        printf(" %#x\n", status);
+        int *pipes[] = {whose_go, whose_up, whose_on, whose_tid, whose_end, ready};
+        for (int p = 0; p < 6; p++) {
+            whose_close(&pipes[p][0]);
+            whose_close(&pipes[p][1]);
+        }
+    }
+    printf("done\n");
+    return 0;
+}
+
+/* --- ptrace-exec-owner ------------------------------------------------ */
+
+/* A program with its owner's user ID, begun by another user: it has that ID
+ * unless the thread that runs it is traced by one of that user. The trace of
+ * a leader another thread's program replaces is no trace of the program. */
+#define OWNER_PROGRAM "/tmp/paludarium-exec-owner"
+
+static int owner_program(void) {
+    char traced = whose_traced("self");
+    return traced == '?' ? 3 : 20 + (geteuid() == 0) + 2 * (traced == 'y');
+}
+static int owner_copy(const char *self) {
+    static char bytes[1 << 16];
+    ssize_t n;
+    unlink(OWNER_PROGRAM);
+    int in = open(self, O_RDONLY), out = open(OWNER_PROGRAM, O_CREAT | O_EXCL | O_WRONLY, 0700);
+    if (in < 0 || out < 0) return -1;
+    while ((n = read(in, bytes, sizeof bytes)) > 0)
+        if (write(out, bytes, n) != n) return -1;
+    if (n || fchmod(out, 04755)) return -1;
+    return close(in) | close(out);
+}
+struct owner {
+    const char *name;
+    int traced, thread;
+};
+static void *owner_runs(void *go) {
+    char byte;
+    if (read(*(int *)go, &byte, 1) != 1) _exit(5);
+    execl(OWNER_PROGRAM, OWNER_PROGRAM, "exec-owner", (char *)NULL);
+    _exit(6);
+}
+/* What the program ends with, run by the process's only thread or, once the
+ * leader has ended, by another. Its parent traces the leader, if any does. */
+static int owner_round(const struct owner *w) {
+    int up[2], go[2], end[2], status = 0;
+    char byte = 0;
+    if (pipe(up) || pipe(go) || pipe(end)) return 4;
+    pid_t child = fork();
+    if (child == 0) {
+        pthread_t made;
+        if (w->thread && pthread_create(&made, NULL, owner_runs, &go[0])) _exit(5);
+        if (write(up[1], &byte, 1) != 1) _exit(5);
+        if (!w->thread) owner_runs(&go[0]);
+        if (read(end[0], &byte, 1) == 1) syscall(SYS_exit, 3);
+        for (;;) pause();
+    }
+    close(up[1]);
+    if (read(up[0], &byte, 1) != 1) return 7;
+    if (w->traced && pt(REQ_SEIZE, child, 0, 0)) return 8;
+    if (w->thread && (write(end[1], &byte, 1) != 1 || !whose_leader_ended(child))) return 9;
+    if (write(go[1], &byte, 1) != 1) return 10;
+    while (waitpid(child, &status, 0) == child && WIFSTOPPED(status))
+        pt(PTRACE_CONT, child, 0, 0);
+    close(up[0]);
+    close(go[0]);
+    close(go[1]);
+    close(end[0]);
+    close(end[1]);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 11;
+}
+static int owner_rows(void) {
+    static const struct owner all[] = {
+        {"not traced", 0, 0},
+        {"traced", 1, 0},
+        {"a thread's, the leader ended", 0, 1},
+        {"a thread's, the leader traced and ended", 1, 1},
+    };
+    if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) return 3;
+    /* A change of IDs left it not dumpable, which its user may not trace. */
+    if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)) return 4;
+    for (unsigned i = 0; i < sizeof all / sizeof *all; i++) {
+        int got = owner_round(&all[i]);
+        if (got < 20 || got > 23) printf("%s: failed %d\n", all[i].name, got);
+        else printf("%s: its owner's %d, traced %d\n", all[i].name, (got - 20) & 1, (got - 20) >> 1);
+    }
+    return 0;
+}
+static int exec_owner_case(const char *self) {
+    int status = 0;
+    if (owner_copy(self)) return 2;
+    fflush(stdout);
+    pid_t user = fork();
+    if (user == 0) {
+        int code = owner_rows();
+        fflush(stdout);
+        _exit(code);
+    }
+    waitpid(user, &status, 0);
+    unlink(OWNER_PROGRAM);
+    printf("done %#x\n", status);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "exec-whose"))
+        return whose_program(atoi(argv[2]), atoi(argv[3]));
+    if (argc == 2 && !strcmp(argv[1], "exec-owner")) return owner_program();
     if (argc < 3) return 99;
     const char *mode = argv[1], *self = argv[2];
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
@@ -543,6 +780,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "ptrace-clone")) code = clone_case();
     if (!strcmp(mode, "ptrace-held")) code = held_case();
     if (!strcmp(mode, "ptrace-thread-exec")) code = thread_exec_case(self);
+    if (!strcmp(mode, "ptrace-exec-whose")) code = exec_whose_case(self);
+    if (!strcmp(mode, "ptrace-exec-owner")) code = exec_owner_case(self);
     fflush(stdout);
     return code;
 }

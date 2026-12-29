@@ -391,7 +391,8 @@ fn dev_stat(nodes: &crate::devices::Changes, names: &paludarium_vfs::GeneratedBa
 /// ([`crate::sysfs`], which turns `aux_clocks` on and off), as Linux has
 /// them from start-up, whose files take their times from `host`'s realtime
 /// clock and charge their pages to `shmem_charges`. The machine's sysfs
-/// comes with it. `devpts` is on `/dev/pts`.
+/// comes with it. `devpts` is on `/dev/pts`. The last one is the device of the
+/// message queue file system in it.
 fn first_table(
     lower: &Arc<dyn FileSystem>,
     host: Option<&Arc<dyn paludarium_host::Host>>,
@@ -404,6 +405,7 @@ fn first_table(
     Arc<paludarium_vfs::MountTable>,
     Arc<crate::sysfs::SysFs>,
     Arc<crate::mounts::DevSuper>,
+    u64,
 ) {
     let table = paludarium_vfs::MountTable::new(&**lower);
     let clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync> = match host {
@@ -515,7 +517,8 @@ fn first_table(
         },
     );
     proc_super.set_device(namespaced.device(b"/proc"));
-    (table, sys, dev_super)
+    let mqueue_device = namespaced.device(b"/dev/mqueue");
+    (table, sys, dev_super, mqueue_device)
 }
 /// The machine's filesystem as a mount namespace's table shows it: the
 /// lower filesystem (its mounts from start-up), the table's view of it, and
@@ -616,7 +619,7 @@ impl Default for Files {
         let proc_super = Arc::default();
         let shmem_charges = paludarium_mmu::ShmemCharges::default();
         let aux_clocks = Arc::default();
-        let (first_mounts, sys, dev_super) = first_table(
+        let (first_mounts, sys, dev_super, mqueue_device) = first_table(
             &lower,
             None,
             &dev_names,
@@ -627,8 +630,6 @@ impl Default for Files {
         );
         let readiness = Arc::default();
         released_to_notifiers(&first_mounts, &caches, &readiness);
-        let space = Space::new(lower, Arc::clone(&first_mounts), &caches);
-        let mqueue_device = space.namespaced.device(b"/dev/mqueue");
         let files = Self {
             readiness,
             terminal_size: None,
@@ -645,7 +646,11 @@ impl Default for Files {
             shmem_charges,
             aux_clocks,
             sys,
-            space: Arc::new(Mutex::new(space)),
+            space: Arc::new(Mutex::new(Space::new(
+                lower,
+                Arc::clone(&first_mounts),
+                &caches,
+            ))),
             first_mounts,
             fds: Arc::new(Mutex::new(BTreeMap::new())),
             table: Arc::new(Table::new()),
@@ -1271,7 +1276,7 @@ impl Files {
     pub(crate) fn set_file_system(&mut self, fs: Arc<dyn FileSystem>) {
         let dev_names = device_names(self.host.as_ref());
         self.proc_super = Arc::default();
-        let (table, sys, dev_super) = first_table(
+        let (table, sys, dev_super, mqueue_device) = first_table(
             &fs,
             self.host.as_ref(),
             &dev_names,
@@ -1282,6 +1287,7 @@ impl Files {
         );
         self.sys = sys;
         self.dev_super = dev_super;
+        self.mqueue_device = mqueue_device;
         self.dev_names = paludarium_vfs::GeneratedBacking(dev_names);
         let old = std::mem::replace(&mut self.first_mounts, table);
         released_to_notifiers(&self.first_mounts, &self.caches, &self.readiness);
@@ -5332,6 +5338,14 @@ pub(crate) fn marked(
 /// The device of the file `path` names, by the mount it is in once its
 /// links are resolved, as the changes inotify hears of name it.
 fn watched_device(c: &Context<'_>, path: &Route, follow: bool) -> u64 {
+    // The queues' file system answers for its own, wherever it is mounted for
+    // the caller. A link that is still to be followed, and leads to the same
+    // text, is another file system's, whose answer is below.
+    if crate::mqueue::is_place(path)
+        && let Ok(Some((_, device, _))) = generated_stat(c, path, follow)
+    {
+        return device;
+    }
     let place = if follow {
         resolved(c.files, path)
     } else {
@@ -5340,18 +5354,10 @@ fn watched_device(c: &Context<'_>, path: &Route, follow: bool) -> u64 {
             Some(directory.join(&path[at + 1..]))
         })
     };
-    let (place, follow) = match place {
-        Some(place) => (place, false),
-        None => (path.clone(), follow),
-    };
-    // The queues' file system answers for its own, wherever it is mounted for
-    // the caller; another file system's `mqueue` directory is not one of them.
-    if crate::mqueue::is_place(&place)
-        && let Ok(Some((_, device, _))) = generated_stat(c, &place, follow)
-    {
-        return device;
+    match place {
+        Some(place) => device_at(c, &place, false),
+        None => device_at(c, path, follow),
     }
-    device_at(c, &place, follow)
 }
 /// `faccessat2(dirfd, path, mode, flags)`: with the real IDs, as Linux's
 /// `access_override_creds` gives them, or the filesystem ones with
@@ -7071,13 +7077,8 @@ fn most_bytes(file: &Arc<dyn FileHandle>) -> u64 {
     }
 }
 /// Where reads of a regular file stop: at its size, but for /proc's files,
-/// which say 0 as Linux's do and end where their `read` does, and at the end
-/// of a message queue's status line, whose size a truncate sets and nothing
-/// else.
+/// which say 0 as Linux's do and end where their `read` does.
 fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
-    if let Some(end) = crate::mqueue::end_of_line(&**file) {
-        return end;
-    }
     if file.as_any().is_some_and(|file| {
         file.is::<crate::proc::PagemapFile>()
             || file.is::<crate::proc::MemFile>()
@@ -7089,6 +7090,14 @@ fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
     } else {
         metadata.size
     }
+}
+/// The most bytes a read of a regular file at `offset` gives ([`read_limit`]).
+/// Of a message queue, whose size a truncate sets and nothing else, that is none
+/// past its status line, and before its end as many as a line can have: it may
+/// have grown when the read makes it.
+fn read_most(file: &Arc<dyn FileHandle>, metadata: &FileStat, offset: u64) -> u64 {
+    crate::mqueue::left_of_line(&**file, offset)
+        .unwrap_or_else(|| read_limit(file, metadata).saturating_sub(offset))
 }
 /// The bytes to transfer for a request of `count` at `offset`: at most
 /// `MAX_RW_COUNT`, and for a read of a regular file no more than it holds.
@@ -7113,10 +7122,9 @@ fn amount(file: &Arc<dyn FileHandle>, count: u64, offset: u64, read: bool) -> Re
     match metadata.mode & 0o170000 {
         0o040000 => Err(Errno::EISDIR),
         // Saturating, so a remainder past usize (wasm32) does not wrap.
-        0o100000 => Ok(len.min(
-            usize::try_from(read_limit(file, &metadata).saturating_sub(offset))
-                .unwrap_or(usize::MAX),
-        )),
+        0o100000 => {
+            Ok(len.min(usize::try_from(read_most(file, &metadata, offset)).unwrap_or(usize::MAX)))
+        }
         _ => Ok(len),
     }
 }
@@ -7780,11 +7788,17 @@ fn send(
         return Ok(0);
     }
     let source = input.stat()?;
-    // A queue has no `splice_read`.
-    if source.mode & 0o170000 != REGULAR || crate::mqueue::is_queue(&*input) {
+    // A queue has no `splice_read`, which a pipe is asked for its readers and
+    // room before ([`splice::file_to_pipe`]).
+    let queue = crate::mqueue::is_queue(&*input);
+    if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {
         return Err(Errno::EINVAL);
     }
-    let count = count.min(read_limit(&input, &source).saturating_sub(from));
+    let count = if queue {
+        count
+    } else {
+        count.min(read_limit(&input, &source).saturating_sub(from))
+    };
     if count == 0 {
         return Ok(0);
     }
@@ -11297,10 +11311,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     if metadata.mode & 0o170000 != 0o100000 || is_namespace(d) {
                         requested
                     } else {
-                        let size = read_limit(&d.file, &metadata);
                         let pos = position.ok_or(Errno::ESPIPE)?;
-                        requested
-                            .min(usize::try_from(size.saturating_sub(pos)).unwrap_or(usize::MAX))
+                        let most = read_most(&d.file, &metadata, pos);
+                        requested.min(usize::try_from(most).unwrap_or(usize::MAX))
                     }
                 } else {
                     requested

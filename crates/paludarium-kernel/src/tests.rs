@@ -20490,8 +20490,22 @@ mod inotify {
     /// it is mounted for the caller, and its watches hear of it there.
     #[test]
     fn a_queue_is_on_the_device_of_its_file_system_for_everyone() {
-        for pivoted in [false, true] {
+        // With folders mounted from the start too, which take the device
+        // numbers before it.
+        for (pivoted, folders) in [(false, 0), (true, 0), (false, 1), (true, 2)] {
             let mut f = fixture();
+            if folders > 0 {
+                let own = paludarium_vfs::MemFs::new();
+                paludarium_vfs::HostFs::mkdir(&own, b"/tmp", 0o1777).unwrap();
+                let mut mounted = paludarium_vfs::MountedFs::new(own);
+                for i in 0..folders {
+                    let folder = Arc::new(paludarium_vfs::MemFs::new());
+                    mounted
+                        .mount(format!("/data{i}").into_bytes(), folder)
+                        .unwrap();
+                }
+                f.kernel.files.set_file_system(Arc::new(mounted));
+            }
             let on = f.ret(INIT1, &[IN_NONBLOCK]);
             let paths = [
                 &b"/dev/mqueue"[..],
@@ -20532,6 +20546,10 @@ mod inotify {
                 u64::from_le_bytes(bytes)
             };
             let own = device(&mut f, 4, directory);
+            for other in ["/", "/dev", "/dev/shm", "/dev/pts", "/proc", "/sys"] {
+                let at = put(&f, DATA + 0x900, other.as_bytes());
+                assert_ne!(device(&mut f, 4, at), own, "{other} {folders}");
+            }
             assert_eq!(f.ret(ADD, &[on, directory, 0xfff]), 1);
             // CLONE_NEWNS, a bind mount elsewhere, and none at its own place
             // in a new root.
@@ -20582,6 +20600,106 @@ mod inotify {
             }
         }
     }
+    /// A new root's own `/dev/mqueue` is a directory as any other: a link to
+    /// it, or to a file in it, leads to its file system for every call.
+    #[test]
+    fn another_file_systems_mqueue_directory_is_its_own() {
+        let mut f = fixture();
+        let out = DATA + 0x800;
+        let call = |f: &mut Fixture, n: u64, a: &str, b: &str, rest: &[u64]| {
+            let a = put(f, DATA + 0x400, a.as_bytes());
+            let b = put(f, DATA + 0x500, b.as_bytes());
+            let got = f.ret(n, &[&[a, b][..], rest].concat());
+            assert_eq!(got, 0, "{n}");
+        };
+        let word = |f: &mut Fixture, n: u64, of: &str, at: u64| {
+            let of = put(f, DATA + 0x400, of.as_bytes());
+            if f.ret(n, &[of, out]) != 0 {
+                return u64::MAX;
+            }
+            let mut bytes = [0; 8];
+            f.mem.read(GuestAddr(out + at), &mut bytes).unwrap();
+            u64::from_le_bytes(bytes)
+        };
+        let make = |f: &mut Fixture, path: &str| {
+            let path = put(f, DATA + 0x400, path.as_bytes());
+            assert_eq!(f.ret(83, &[path, 0o755]), 0);
+        };
+        make(&mut f, "/tmp/new");
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        call(&mut f, 165, "none", "/", &[0, 1 << 14 | 1 << 18, 0]);
+        let kind = put(&f, DATA + 0x600, b"tmpfs");
+        call(&mut f, 165, "none", "/tmp/new", &[kind, 0, 0]);
+        for path in ["old", "dev", "dev/mqueue"] {
+            make(&mut f, &format!("/tmp/new/{path}"));
+        }
+        let file = put(&f, DATA + 0x400, b"/tmp/new/dev/mqueue/g");
+        assert_eq!(f.ret(2, &[file, 0o101, 0o644]), 3);
+        assert_eq!(f.ret(3, &[3]), 0);
+        call(&mut f, 88, "/dev/mqueue", "/tmp/new/l", &[]);
+        call(&mut f, 88, "/dev/mqueue/g", "/tmp/new/k", &[]);
+        call(&mut f, 88, "/dev", "/tmp/new/d", &[]);
+        call(&mut f, 155, "/tmp/new", "/tmp/new/old", &[]);
+        let root = put(&f, DATA + 0x400, b"/");
+        assert_eq!(f.ret(80, &[root]), 0);
+        let (device, fsid) = (word(&mut f, 4, "/", 0), word(&mut f, 137, "/", 56));
+        let mut wrong = Vec::new();
+        // By `/dev/mqueue` itself it is taken for the queues' (`limitations.md`).
+        for path in ["/l", "/d/mqueue", "/l/g", "/d/mqueue/g", "/k"] {
+            let of = [word(&mut f, 4, path, 0), word(&mut f, 137, path, 56)];
+            let on = f.ret(INIT1, &[IN_NONBLOCK]);
+            let at = put(&f, DATA + 0x400, path.as_bytes());
+            let watch = f.ret(ADD, &[on, at, 0xfff]);
+            // By the way that comes to the file system itself.
+            let file = put(&f, DATA + 0x400, b"/l/g");
+            let fd = f.ret(2, &[file, 0, 0]);
+            assert_eq!(f.ret(3, &[fd]), 0, "{path}");
+            let told: Vec<_> = events(&mut f, on).iter().map(|e| e.1).collect();
+            assert_eq!(f.ret(3, &[on]), 0);
+            if (of, watch, &told[..]) != ([device, fsid], 1, &[0x20, 0x10]) {
+                wrong.push((path, of, watch, told));
+            }
+        }
+        assert!(wrong.is_empty(), "{device} {fsid}: {wrong:x?}");
+    }
+    /// `sendfile` from a queue, which has no `splice_read`, asks the pipe it
+    /// is into for readers and room first, as `splice` does.
+    #[test]
+    fn a_queue_sent_into_a_pipe_asks_the_pipe_first() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x600, b"told");
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        // SIG_IGN of SIGPIPE.
+        let ignored = [1u64, 0, 0, 0].map(u64::to_le_bytes).concat();
+        f.mem.write(GuestAddr(DATA + 0x740), &ignored).unwrap();
+        assert_eq!(f.ret(13, &[13, DATA + 0x740, 0, 8]), 0);
+        for (state, expected) in [
+            ("room", Errno::EINVAL),
+            ("full", Errno::EAGAIN),
+            ("no reader", Errno(32)),
+        ] {
+            let ends = DATA + 0x700;
+            // O_NONBLOCK
+            assert_eq!(f.ret(293, &[ends, 0o4000]), 0);
+            let mut pair = [0; 8];
+            f.mem.read(GuestAddr(ends), &mut pair).unwrap();
+            let (from, to) = (u64::from(pair[0]), u64::from(pair[4]));
+            match state {
+                "full" => while (f.ret(1, &[to, BUF, 0x1000]) as i64) > 0 {},
+                "no reader" => assert_eq!(f.ret(3, &[from]), 0),
+                _ => {}
+            }
+            // From its start, and from past its line and its size.
+            for position in [0, 200] {
+                assert_eq!(f.ret(8, &[q, position, 0]), position);
+                let sent = f.ret(40, &[to, q, 0, 100]);
+                assert_eq!(sent, errno(expected), "{state} {position}");
+                let moved = f.ret(275, &[q, 0, to, 0, 100, 0]);
+                assert_eq!(moved, errno(expected), "{state} {position}");
+                assert_eq!(f.ret(40, &[to, q, 0, 0]), 0);
+            }
+        }
+    }
     /// A read of a queue ends with its status line, whatever a truncate made
     /// of its size: none past it touches the buffer.
     #[test]
@@ -20600,6 +20718,8 @@ mod inotify {
         assert!((50..80).contains(&line), "{line}");
         // A page no one mapped.
         let bad: u64 = 0x7000_0000;
+        let edge = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]) + 0x1000;
+        assert_eq!(f.ret(11, &[edge, 0x1000]), 0);
         for size in [80, 0, 10, 1000] {
             assert_eq!(f.ret(77, &[q, size, 0]), 0);
             for (offset, left) in [(0, line), (10, line - 10), (line, 0), (100, 0), (5000, 0)] {
@@ -20615,6 +20735,9 @@ mod inotify {
                 let vector = f.ret(295, &[q, DATA + 0x740, 1, offset, 0]);
                 assert_eq!(vector, fault, "{size} {offset}");
             }
+            // A buffer as long as the line, at the end of what is mapped.
+            assert_eq!(f.ret(17, &[q, edge - line, 0x1000, 0]), line, "{size}");
+            assert_eq!(f.ret(17, &[q, edge - 10, 0x1000, line - 10]), 10, "{size}");
             // It has no `splice_read`.
             assert_eq!(f.ret(40, &[to, q, 0, 100]), errno(Errno::EINVAL));
             assert_eq!(f.ret(40, &[to, q, 0, 0]), 0);

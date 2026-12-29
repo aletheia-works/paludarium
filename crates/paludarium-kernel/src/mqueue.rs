@@ -1433,10 +1433,17 @@ pub(crate) fn device(file: &dyn FileHandle) -> Option<u64> {
         .or_else(|| any.downcast_ref::<MountedRoot>().map(|root| &root.heard))
         .map(|heard| heard.device)
 }
-/// Where a read of the queue `file` ends: with its status line as it is now.
-pub(crate) fn end_of_line(file: &dyn FileHandle) -> Option<u64> {
+/// The most bytes a read at `offset` of the queue `file` may find: none once
+/// its status line has ended, and else up to the longest line there is
+/// ([`Queue::line`]).
+pub(crate) fn left_of_line(file: &dyn FileHandle, offset: u64) -> Option<u64> {
     let file = file.as_any()?.downcast_ref::<QueueFile>()?;
-    Some(file.queue.line(&file.space).len() as u64)
+    let ended = offset >= file.queue.line(&file.space).len() as u64;
+    Some(if ended {
+        0
+    } else {
+        (FILENT_SIZE as u64 - 1).saturating_sub(offset)
+    })
 }
 
 /// `/dev/mqueue`'s entries: `.`, `..` (`/dev`, inode `parent`), then the

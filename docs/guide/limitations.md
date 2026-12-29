@@ -2935,7 +2935,8 @@ still follow 7.0 and are moving to master
   no watch of the removal, where Linux tells `/dev/pts`'s `IN_DELETE`, and the
   slave's `IN_DELETE_SELF` and `IN_IGNORED` at its last close; a slave that
   `TIOCCONS` gave the console's output tells its close with its last
-  descriptor, where Linux's waits for the end of that too; a file of `/dev`
+  descriptor, where Linux's waits for the end of that too; a file of `/dev`,
+  but for `/dev/mqueue` and the queues in it,
   opened by a bind mount after `pivot_root` to a root without that name has
   the device of the new root, so a watch by that place does not hear of one
   opened before, as on Linux it does; when another thread closes a

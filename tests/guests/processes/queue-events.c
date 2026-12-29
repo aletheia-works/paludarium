@@ -56,7 +56,8 @@ static void watch(const char *path) { watch_for(path, IN_ALL_EVENTS); }
 static void unwatch(void) { close(on_it), on_it = -1; }
 static struct mq_attr small = {.mq_maxmsg = 2, .mq_msgsize = 8};
 static long opened(const char *name, int flags) { return syscall(SYS_mq_open, name, flags, 0600, &small); }
-static void stops(const char *what) { printf("no place to work in, %s: %d\n", what, errno), fflush(stdout), _exit(0); }
+/* Rows left out would be alike on both sides: the guest says so and fails. */
+static void stops(const char *what) { fflush(stdout), dprintf(2, "cut short: %s: %s\n", what, strerror(errno)), _exit(1); }
 /* A watch of the queue and one of its directory in one instance, whose events
    are of one order. */
 static void in_one(int kept_open, int by_path) {
@@ -87,6 +88,8 @@ static void reads(void) {
     int q = opened("queue-events", O_RDWR | O_CREAT), to = open("/tmp/queue-out", O_RDWR | O_CREAT, 0600), ends[2];
     void *none = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (to < 0 || none == MAP_FAILED || pipe(ends)) stops("a file");
+    char *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED || mprotect(page + 4096, 4096, PROT_NONE)) stops("a page");
     for (int i = 0; i < 4; i++) {
         if (sizes[i] >= 0) ftruncate(q, sizes[i]);
         printf("  size %ld:", sizes[i]);
@@ -94,7 +97,11 @@ static void reads(void) {
             long r = bytes_read(q, b, sizeof b, offsets[j]), bad = bytes_read(q, none, 64, offsets[j]);
             printf(" %ld %ld", r, bad);
         }
-        long r = sendfile(to, q, NULL, 100) < 0 ? -errno : 0;
+        /* A buffer that ends with the line. */
+        long r = bytes_read(q, page + 4096 - 60, 4096, 0);
+        printf(", to its end %ld", r);
+        r = bytes_read(q, page + 4096 - 10, 4096, 50), printf(" %ld", r);
+        r = sendfile(to, q, NULL, 100) < 0 ? -errno : 0;
         printf(", sendfile %ld", r);
         r = sendfile(to, q, NULL, 0) < 0 ? -errno : 0, printf(" %ld", r);
         r = splice(q, NULL, ends[1], NULL, 100, SPLICE_F_NONBLOCK) < 0 ? -errno : 0, printf(", splice %ld", r);
@@ -102,6 +109,66 @@ static void reads(void) {
         printf(", at %ld\n", (long)at);
     }
     close(q), close(to), close(ends[0]), close(ends[1]), unlink(ONE);
+}
+/* `sendfile` and `splice` from a queue ask the pipe they are into for room and
+   readers before the queue, which has no `splice_read`. */
+static void into_pipes(void) {
+    static const char *const states[] = {"room", "full", "no reader"};
+    static const char page[4096];
+    int q = opened("queue-events", O_RDWR | O_CREAT);
+    signal(SIGPIPE, SIG_IGN);
+    for (int i = 0; i < 3; i++) {
+        int ends[2];
+        if (pipe2(ends, O_NONBLOCK)) stops("a pipe");
+        if (i == 1) while (write(ends[1], page, sizeof page) > 0);
+        if (i == 2) close(ends[0]);
+        printf("  into a pipe, %s:", states[i]);
+        for (int j = 0; j < 2; j++) {
+            lseek(q, j ? 200 : 0, SEEK_SET);
+            long r = sendfile(ends[1], q, NULL, 100) < 0 ? -errno : 0;
+            printf(" sendfile %ld", r);
+            r = splice(q, NULL, ends[1], NULL, 100, 0) < 0 ? -errno : 0, printf(" splice %ld", r);
+        }
+        puts(""), close(ends[1]);
+        if (i != 2) close(ends[0]);
+    }
+    close(q), unlink(ONE);
+}
+/* A new root's own `/dev/mqueue` is a directory as any other, by a link to it. */
+static void of_its_own(void) {
+    static const char *const names[] = {"/l", "/d/mqueue", "/l/g", "/d/mqueue/g", "/k"};
+    struct stat root, st;
+    struct statfs of, fs;
+    puts("a new root's own"), fflush(stdout);
+    int pid = fork();
+    if (pid < 0) stops("fork");
+    if (pid) {
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid || status) stops("a new root's own");
+        return;
+    }
+    if (unshare(CLONE_NEWNS) || mkdir("/tmp/its", 0755) || mount("none", "/tmp/its", "tmpfs", 0, NULL)) stops("/tmp/its");
+    if (mkdir("/tmp/its/old", 0755) || mkdir("/tmp/its/dev", 0755) || mkdir("/tmp/its/dev/mqueue", 0755)) stops("a directory");
+    int fd = open("/tmp/its/dev/mqueue/g", O_WRONLY | O_CREAT, 0644);
+    if (fd < 0 || close(fd)) stops("a file");
+    if (symlink("/dev/mqueue", "/tmp/its/l") || symlink("/dev", "/tmp/its/d") || symlink("/dev/mqueue/g", "/tmp/its/k")) stops("a link");
+    if (syscall(SYS_pivot_root, "/tmp/its", "/tmp/its/old") || chdir("/")) stops("pivot_root");
+    if (stat("/", &root) || statfs("/", &of)) stops("the root");
+    for (int i = 0; i < 5; i++) {
+        char events[4096] __attribute__((aligned(8)));
+        int no = stat(names[i], &st) ? -errno : 0, on = inotify_init1(IN_NONBLOCK);
+        printf("  %s: stat %d %d", names[i], no, st.st_dev == root.st_dev);
+        no = statfs(names[i], &fs) ? -errno : 0;
+        printf(", statfs %d %d %d", no, fs.f_type == of.f_type, !memcmp(&fs.f_fsid, &of.f_fsid, sizeof fs.f_fsid));
+        no = inotify_add_watch(on, names[i], IN_ALL_EVENTS) < 0 ? -errno : 0;
+        printf(", watched %d:", no);
+        close(open("/l/g", O_RDONLY));
+        ssize_t n = read(on, events, sizeof events);
+        for (char *at = events; n > 0 && at < events + n; at += sizeof(struct inotify_event) + ((struct inotify_event *)at)->len)
+            printf(" %#x", ((struct inotify_event *)at)->mask);
+        puts(""), close(on);
+    }
+    fflush(stdout), _exit(0);
 }
 /* The queue file system elsewhere, and for a new root none at its own place,
    for one who then makes a queue. */
@@ -304,6 +371,8 @@ int main(void) {
     in_one(0, 0), in_one(0, 1), in_one(1, 0), in_one(1, 1);
     puts("reads");
     reads();
+    into_pipes();
+    of_its_own();
     elsewhere(0), elsewhere(1);
     puts("end");
     return 0;

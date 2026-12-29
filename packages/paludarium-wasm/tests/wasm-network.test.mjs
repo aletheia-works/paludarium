@@ -281,15 +281,15 @@ test("a connection closed while its peer takes nothing ends", { timeout: 90_000 
     assert.ok(after > 25_000 && after < 50_000, `closed after ${after} ms`);
   };
   // Any credit, however little, gives it as long again: 1 KiB at a time, which leaves its window full, for 33 seconds,
-  // and then the rest.
-  const creeps = async () => {
+  // and then the rest. The guest closes the connection, or its run ends.
+  const creeps = async (sends, ...then) => {
     const { network, closed } = await stuckRelay(tell => {
       const some = setInterval(() => tell({ op: "credit", bytes: 1024 }), 1000);
       setTimeout(() => { clearInterval(some); tell({ op: "credit", bytes: MIB }); }, 33_000);
     });
-    const { status } = await run(runtime, steps(1, [["o", 0], ["o", 1], ["r", 0, 1], ...Array(7).fill(send), ["c", 0], ["r", 1, 1], ["x"]]), network, { memory });
+    const { status } = await run(runtime, steps(1, [["o", 0], ["o", 1], ["r", 0, 1], ...Array(sends).fill(send), ...then, ["x"]]), network, { memory });
     assert.deepEqual(status, { kind: "exited", code: 0 });
-    assert.equal((await closed).sent, 7 * 64 * KIB);
+    assert.equal((await closed).sent, sends * 64 * KIB, `${sends} sends`);
   };
   // A socket of this process has all of it once the guest closed: it counts no more, though the peer still takes none.
   const direct = async () => {
@@ -303,7 +303,7 @@ test("a connection closed while its peer takes nothing ends", { timeout: 90_000 
   };
   // The relay's window and no more: nothing is left to wait with. More than that: the rest waits in the guest's
   // socket, for 30 seconds, and counts no more once the connection ended.
-  await Promise.all([ends(4, after => after < 10_000), ends(6, after => after > 25_000), exits(), creeps(), direct()]);
+  await Promise.all([ends(4, after => after < 10_000), ends(6, after => after > 25_000), exits(), creeps(7, ["c", 0], ["r", 1, 1]), creeps(6), direct()]);
 });
 
 test("what a guest sent before its run ended reaches the peer", { timeout: 60_000 }, async (t) => {
@@ -343,7 +343,7 @@ async function leaves(t, size, ms, peer, most = 60_000) {
 
 test("after a run a peer is cut off once it takes nothing, whatever it sends", { timeout: 60_000 }, async (t) => {
   const size = 32 * MIB, ms = 500;
-  // Each sends all the time, and none ends its side.
+  // All but the last send all the time, and none ends its side.
   const talk = socket => { const timer = setInterval(() => socket.write("x"), ms / 10); socket.on("close", () => clearInterval(timer)); };
   const [silent, slow, quick, late] = await Promise.all([
     leaves(t, size, ms, socket => { socket.pause(); talk(socket); }),

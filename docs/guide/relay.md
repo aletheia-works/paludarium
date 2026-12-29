@@ -194,9 +194,15 @@ Once connected:
     browsers do, meets this at most where its link is too slow for the
     relay's answers, and then only waits.
 - **Closing.** The client closes the WebSocket (1000): after an answer,
-  once both sides sent `end`, after `failed`, or once the guest's run
-  ended and the relay was sent what still waited. The relay then ends its TCP stream after what the client sent, for
-  which the peer has 60 seconds.
+  once both sides sent `end`, after `failed`, or after the guest's run
+  ended. In that last case, and where the guest closed the connection with
+  the window full, the client first sends what still waits, as the credit
+  lets it. It gives up, and closes with the rest unsent, once 30 seconds
+  pass without any credit, or 5 minutes after the end of the run. So a close
+  does not tell that everything came, and a relay has to credit what it
+  wrote at least every 30 seconds while a peer goes on. The relay then ends
+  its TCP stream after what the client sent, for which the peer has 60
+  seconds, and 30 seconds to end its side once it was sent all of it.
   - The relay leaves the closing to the client, so that nothing it sent
     races its close frame (WebKit has dropped such messages). It closes
     first only for a protocol error, a timeout (10 seconds without a

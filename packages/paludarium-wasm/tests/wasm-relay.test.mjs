@@ -238,6 +238,43 @@ test("a peer that goes on late gets all the client had sent, which counts as a c
   (await client(url)).ws.close();
 });
 
+test("a peer's time runs from its client's close frame, whenever the client's connection closes", { timeout: 60_000 }, async (t) => {
+  // A peer that took everything and never ends its side, and a client that leaves its connection open after its close
+  // frame: the relay closes that one 5 seconds later.
+  let dropped = false, ended;
+  const end = new Promise(resolve => { ended = resolve; });
+  const port = await server(t, socket => {
+    const talk = setInterval(() => socket.write("x"), 50);
+    socket.on("error", () => {}); socket.on("close", () => { dropped = true; clearInterval(talk); });
+    socket.on("end", ended); socket.resume(); t.after(() => socket.destroy());
+  }, { allowHalfOpen: true });
+  const { url } = await relay(t, { allow: [`127.0.0.1:${port}`] }), advance = clock(t);
+  const raw = connect({ host: "127.0.0.1", port: Number(new URL(url).port), allowHalfOpen: true });
+  t.after(() => raw.destroy());
+  const frame = (opcode, payload) => raw.write(Buffer.concat([Buffer.from([0x80 | opcode, 0x80 | payload.length, 0, 0, 0, 0]), payload]));
+  const answer = text => new Promise(resolve => { let all = ""; raw.on("data", function take(chunk) { all += chunk.toString("latin1"); if (all.includes(text)) { raw.off("data", take); raw.resume(); resolve(); } }); });
+  const switched = answer("101 Switching");
+  raw.write("GET / HTTP/1.1\r\nHost: relay\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+  await switched;
+  const connected = answer('"connected"');
+  frame(1, Buffer.from(JSON.stringify({ v: 1, op: "open", address: `127.0.0.1:${port}` })));
+  await connected;
+  const closed = new Promise(resolve => raw.once("close", resolve));
+  frame(8, Buffer.from([0x03, 0xe8]));
+  await end;
+  await new Promise(resolve => setTimeout(resolve, 200));
+  advance(25_000);
+  // The relay's end of the connection: this one is half-open, so it writes until the relay is gone.
+  const probe = setInterval(() => raw.write("x"), 100);
+  raw.on("error", () => {});
+  await closed; clearInterval(probe);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(dropped, false);
+  advance(6_000);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(dropped, true);
+});
+
 test("a guest's connection closed with the relay's window nearly full gives a late peer all", { timeout: 60_000 }, async (t) => {
   // As much as this host's sockets and the window take, and up to three pieces of 64 KiB less.
   const { sent } = await stuck(t), most = Math.floor(sent / 65536), advance = clock(t), runtime = await launcher(t);

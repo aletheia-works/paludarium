@@ -364,8 +364,9 @@ class Peer {
     setTimeout(() => this.socket.destroy(), 5_000).unref();
     this.gone();
   }
-  /** Ends the connection's TCP stream to the peer after what the client sent, for which it has LEFT_MS, and forgets the client. */
+  /** Ends the connection's TCP stream to the peer after what the client sent, for which it has LEFT_MS, and forgets the client: once, as its close frame and its socket's close both come here. */
   gone() {
+    if (this.closed) return;
     this.closed = true; clearTimeout(this.timer); clearTimeout(this.lingering);
     const tcp = this.tcp;
     if (tcp && !tcp.destroyed) { this.ending = true; this.flush(); tcp.resume(); this.leave(tcp.writableFinished ? ENDED_MS : LEFT_MS); }

@@ -3,7 +3,7 @@
 
 /**
  * Has the peer get `rest`, and then the end, after the run the connection was of. It is cut off once it took nothing
- * for `ms`: what it sends does not count. It has `most` in all, however it goes on. `socket` is a net.Socket, or `relayed`, with the relay's credit as its
+ * for `ms`, as far as this side sees: what it sends does not count. It has `most` in all, however it goes on. `socket` is a net.Socket, or `relayed`, with the relay's credit as its
  * "progress"; `blocked` says that it waits for its "drain", and `ended` that its end was sent.
  */
 export function sendRest(socket, rest, { relayed, blocked, ended, ms, most }) {
@@ -15,8 +15,9 @@ export function sendRest(socket, rest, { relayed, blocked, ended, ms, most }) {
   if (!relayed) {
     // Looks each `ms` whether some went, so a peer that stops is cut off within twice that. The host tells of a part
     // of a write only in the queue's size, which the socket's own timeout goes by too; but what is received restarts
-    // that one. Nothing more is written, so any change tells that some went. Once all did, the peer has `ms` to end
-    // its side.
+    // that one. Nothing more is written, so any change tells that some went: to the host's kernel, which makes room in
+    // large steps, so that a peer that reads very slowly may show nothing for `ms` and is cut off too. Once all went,
+    // the peer has `ms` to read what the kernel still holds and end its side.
     const left = () => `${socket.writableLength} ${socket._handle?.writeQueueSize}`;
     const look = before => { timer = setTimeout(() => { const now = left(); if (now !== before) look(now); else quit(); }, ms); };
     for (const bytes of rest) socket.write(bytes);

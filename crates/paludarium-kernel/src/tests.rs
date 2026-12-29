@@ -8032,15 +8032,20 @@ mod io_uring {
         let q = f.ret(240, &[name, 0o102, 0o600, 0]);
         let edge = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]) + 0x1000;
         assert_eq!(f.ret(11, &[edge, 0x1000]), 0);
+        let read_of = |fd: u64, at: u64, offset: u64| {
+            let mut read = sqe(22, 1);
+            read[4..8].copy_from_slice(&(fd as u32).to_le_bytes());
+            read[8..16].copy_from_slice(&offset.to_le_bytes());
+            read[16..24].copy_from_slice(&at.to_le_bytes());
+            read[24..28].copy_from_slice(&4096u32.to_le_bytes());
+            read
+        };
+        // Linux waits for one without a message first (`limitations.md`).
+        assert_eq!(f.ret(242, &[q, name, 4, 0, 0]), 0);
         for size in [80, 0, 10, 60, 1000] {
             assert_eq!(f.ret(77, &[q, size, 0]), 0);
             for (offset, left) in [(0, 60), (50, 10), (60, 0), (100, 0)] {
-                let mut read = sqe(22, 1);
-                read[4..8].copy_from_slice(&(q as u32).to_le_bytes());
-                read[8..16].copy_from_slice(&u64::to_le_bytes(offset));
-                read[16..24].copy_from_slice(&(edge - left).to_le_bytes());
-                read[24..28].copy_from_slice(&4096u32.to_le_bytes());
-                push(&mut f, &r, 0, &read);
+                push(&mut f, &r, 0, &read_of(q, edge - left, offset));
                 assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS, 0, 0]), 1);
                 assert_eq!(reap(&mut f, &r), [(1, left as i32)], "{size} {offset}");
             }

@@ -62,6 +62,14 @@ static struct mq_attr small = {.mq_maxmsg = 2, .mq_msgsize = 8};
 static long opened(const char *name, int flags) { return syscall(SYS_mq_open, name, flags, 0600, &small); }
 /* Rows left out would be alike on both sides: the guest says so and fails. */
 static void stops(const char *what) { fflush(stdout), dprintf(2, "cut short: %s: %s\n", what, strerror(errno)), _exit(1); }
+/* No row waits for ever: what each process printed until then is shown. */
+static void too_long(int signal) { (void)signal, errno = ETIME, stops("a call that waits"); }
+static void in_time(void) { signal(SIGALRM, too_long), alarm(20); }
+static int forked(void) {
+    int pid = fork();
+    if (pid == 0) in_time();
+    return pid;
+}
 /* A watch of the queue and one of its directory in one instance, whose events
    are of one order. */
 static void in_one(int kept_open, int by_path) {
@@ -86,32 +94,64 @@ static long bytes_read(int q, void *to, size_t length, long at) {
     long r = pread(q, to, length, at);
     return r < 0 ? -errno : r;
 }
-/* One read by a ring, waited for: its result. By the numbers and offsets of
-   <linux/io_uring.h>, which musl has not. */
-static int by_ring(int fd, void *to, uint32_t length, uint64_t at) {
-    static int ring = -1;
-    static char *shared;
-    static unsigned char *entries;
-    static uint32_t p[30];
-    if (ring < 0) {
-        ring = (int)syscall(SYS_io_uring_setup, 1L, p);
-        if (ring < 0) stops("io_uring_setup");
-        shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0);
-        entries = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000);
-        if (shared == MAP_FAILED || entries == MAP_FAILED) stops("a ring");
-    }
-    uint64_t address = (uintptr_t)to;
-    memset(entries, 0, 64);
-    entries[0] = 22;
-    memcpy(entries + 4, &fd, 4), memcpy(entries + 8, &at, 8), memcpy(entries + 16, &address, 8), memcpy(entries + 24, &length, 4);
-    *(uint32_t *)(shared + p[16]) = 0;
-    uint32_t tail = *(uint32_t *)(shared + p[11]), *head = (uint32_t *)(shared + p[20]);
-    __atomic_store_n((uint32_t *)(shared + p[11]), tail + 1, __ATOMIC_RELEASE);
-    if (syscall(SYS_io_uring_enter, ring, 1L, 1L, 1L, NULL, 0L) != 1) stops("io_uring_enter");
+/* A ring of one entry. By the numbers and offsets of <linux/io_uring.h>, which
+   musl has not. */
+static struct {
+    int fd;
+    char *shared;
+    unsigned char *entries;
+    uint32_t p[30];
+} ring;
+static void a_ring(void) {
+    ring.fd = (int)syscall(SYS_io_uring_setup, 1L, ring.p);
+    if (ring.fd < 0) stops("io_uring_setup");
+    ring.shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd, 0);
+    ring.entries = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd, 0x10000000);
+    if (ring.shared == MAP_FAILED || ring.entries == MAP_FAILED) stops("a ring");
+}
+/* Asks for one read (22) or write (23), and waits for nothing. */
+static void asked(int op, int fd, const void *at, uint32_t length, uint64_t offset, uint32_t flags) {
+    uint64_t address = (uintptr_t)at;
+    unsigned char *entry = ring.entries;
+    memset(entry, 0, 64);
+    entry[0] = (unsigned char)op;
+    memcpy(entry + 4, &fd, 4), memcpy(entry + 8, &offset, 8), memcpy(entry + 16, &address, 8);
+    memcpy(entry + 24, &length, 4), memcpy(entry + 28, &flags, 4);
+    *(uint32_t *)(ring.shared + ring.p[16]) = 0;
+    uint32_t *tail = (uint32_t *)(ring.shared + ring.p[11]);
+    __atomic_store_n(tail, *tail + 1, __ATOMIC_RELEASE);
+    if (syscall(SYS_io_uring_enter, ring.fd, 1L, 0L, 0L, NULL, 0L) != 1) stops("io_uring_enter");
+}
+/* The answer, if it comes within `ms`: a request that waits has none. */
+static int answered(int ms) {
+    struct pollfd ready = {ring.fd, POLLIN, 0};
+    if (poll(&ready, 1, ms) != 1) return printf(" waits"), 0;
+    uint32_t *head = (uint32_t *)(ring.shared + ring.p[20]);
     int32_t result;
-    memcpy(&result, shared + p[25] + 16 * (*head & *(uint32_t *)(shared + p[22])) + 8, 4);
+    memcpy(&result, ring.shared + ring.p[25] + 16 * (*head & *(uint32_t *)(ring.shared + ring.p[22])) + 8, 4);
     __atomic_store_n(head, *head + 1, __ATOMIC_RELEASE);
-    return result;
+    printf(" %d", result);
+    return 1;
+}
+/* A queue's file by a ring. It has a message and room for one, as Linux has a
+   request wait for that first (`limitations.md`). */
+static void by_rings(void) {
+    static const int left[] = {60, 10, 0};
+    static const long sizes[] = {80, 0, 10, 1000};
+    char b[256];
+    a_ring();
+    char *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED || mprotect(page + 4096, 4096, PROT_NONE)) stops("a page");
+    int q = opened("queue-events", O_RDWR | O_CREAT);
+    mq_send(q, "m", 1, 0);
+    puts("  by a ring");
+    printf("  written:"), asked(23, q, b, 1, 0, 0), answered(5000), puts("");
+    for (int i = 0; i < 4; i++) {
+        ftruncate(q, sizes[i]), printf("  size %ld:", sizes[i]);
+        for (int j = 0; j < 3; j++) asked(22, q, page + 4096 - left[j], 4096, 60 - left[j], 0), answered(5000);
+        puts("");
+    }
+    close(ring.fd), close(q), unlink(ONE);
 }
 static void reads(void) {
     static const long sizes[] = {-1, 0, 10, 1000}, offsets[] = {0, 10, 60, 61, 79, 80, 100, 5000};
@@ -132,10 +172,6 @@ static void reads(void) {
         long r = bytes_read(q, page + 4096 - 60, 4096, 0);
         printf(", to its end %ld", r);
         r = bytes_read(q, page + 4096 - 10, 4096, 50), printf(" %ld", r);
-        for (int j = 0; j < 3; j++) {
-            static const int left[] = {60, 10, 0};
-            r = by_ring(q, page + 4096 - left[j], 4096, 60 - left[j]), printf(" ring %ld", r);
-        }
         r = sendfile(to, q, NULL, 100) < 0 ? -errno : 0;
         printf(", sendfile %ld", r);
         r = sendfile(to, q, NULL, 0) < 0 ? -errno : 0, printf(" %ld", r);
@@ -190,7 +226,7 @@ static void of_its_own(void) {
     struct stat root, st;
     struct statfs of, fs;
     puts("a new root's own"), fflush(stdout);
-    int pid = fork();
+    int pid = forked();
     if (pid < 0) stops("fork");
     if (pid) {
         int status = 0;
@@ -329,7 +365,7 @@ static int all(void) {
     sprintf(b, "/proc/self/fd/%d", q);
     fd = open(b, O_RDONLY), told("open by its link", fd);
     r = close(fd), told("closed", r);
-    int pid = fork();
+    int pid = forked();
     if (pid == 0) _exit(0);
     r = waitpid(pid, NULL, 0), told("a child ended", r);
 
@@ -394,7 +430,7 @@ static int all(void) {
     puts("open before the watch");
     q = opened("queue-events", O_RDWR | O_CREAT), told("made", q);
     watch(ONE);
-    pid = fork();
+    pid = forked();
     if (pid == 0) close(q), _exit(0);
     r = waitpid(pid, NULL, 0), told("a child ended", r);
     r = close(q), told("closed", r);
@@ -403,7 +439,7 @@ static int all(void) {
 
     puts("from another IPC namespace");
     fflush(stdout);
-    pid = fork();
+    pid = forked();
     if (pid == 0) {
         r = unshare(CLONE_NEWIPC), told("unshare", r);
         q = opened("queue-events", O_RDWR | O_CREAT), told("made", q);
@@ -436,6 +472,7 @@ static int all(void) {
     in_one(0, 0), in_one(0, 1), in_one(1, 0), in_one(1, 1);
     puts("reads");
     reads();
+    by_rings();
     into_pipes();
     of_its_own();
     elsewhere(0), elsewhere(1);
@@ -443,7 +480,7 @@ static int all(void) {
     return 0;
 }
 int main(void) {
-    int status = 0, pid = fork();
+    int status = 0, pid = forked();
     if (pid < 0) stops("fork");
     if (pid == 0) _exit(all());
     pid_t ended = waitpid(pid, &status, 0);

@@ -701,8 +701,8 @@ struct owner {
 static void *owner_runs(void *go) {
     char byte;
     if (read(*(int *)go, &byte, 1) != 1) _exit(5);
-    /* The leader has ended: it shares nothing with this thread, however
-     * late it lets go of the working directory. */
+    /* A leader that has ended shares nothing with this thread, however late
+     * it lets go of the working directory. */
     if (unshare(CLONE_FS)) _exit(12);
     execl(OWNER_PROGRAM, OWNER_PROGRAM, "exec-owner", (char *)NULL);
     _exit(6);

@@ -4576,6 +4576,41 @@ mod exec {
             assert_eq!(acted, to_program, "kills {kills}, own {own}");
         }
     }
+    /// A thread of a nested PID namespace that runs a program has a number
+    /// there all through its `execve`: its own, and then the leader's.
+    #[test]
+    fn a_thread_that_runs_a_program_always_has_a_number() {
+        let (mut k, mut t, m) = exec_setup();
+        for _ in 0..100 {
+            // CLONE_NEWPID
+            syscall(&mut k, &mut t, &m, 56, [0x2000_0000 | 17, 0, 0, 0, 0, 0]);
+            let (mut c, mut ct) = k.take_child().unwrap();
+            let cm = c.take_spawn_memory().unwrap();
+            let flags = [0x10900, 0, 0, 0, 0, 0];
+            let second = syscall(&mut c, &mut ct, &cm, 56, flags) as u32;
+            let (mut s, mut st) = c.take_child().unwrap();
+            let (space, second) = (c.pid_space(ct.tid), {
+                assert_eq!(second, 2);
+                st.tid
+            });
+            let (group, leader) = (c.group.clone(), ct.tid);
+            c.finish_thread(&mut ct, &cm);
+            assert_eq!((space.number(leader), space.number(second)), (1, 2));
+            std::thread::scope(|scope| {
+                let runs = scope.spawn(|| {
+                    let ran = syscall(&mut s, &mut st, &cm, 59, [DATA, 0, 0, 0, 0, 0]);
+                    assert_eq!((ran, st.tid), (0, leader));
+                });
+                while !runs.is_finished() {
+                    // It is there by a number that is gone only if it is there
+                    // by that after the number went.
+                    assert!(space.number(second) != 0 || !group.has_member(second));
+                }
+            });
+            assert_eq!((space.number(leader), space.number(second)), (1, 0));
+            assert_eq!(space.task(2), None);
+        }
+    }
     /// A parent that traces the leader of a child whose exit sends no
     /// SIGCHLD waits for it all through the `execve` of another thread.
     #[test]

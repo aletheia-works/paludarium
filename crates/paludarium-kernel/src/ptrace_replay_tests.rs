@@ -3361,7 +3361,8 @@ fn a_signal_given_for_another_is_from_the_tracer_or_once_detached_the_parent() {
         0
     );
     assert_eq!(c.tracer_identity(&ct), (t.tid, 65534));
-    c.processes.untrace(ct.tid, t.tid, Some(0));
+    let trace = c.processes.traces.id_of(ct.tid, t.tid).unwrap();
+    c.processes.untrace(trace, Some(0));
     assert_eq!(c.tracer_identity(&ct), (ot.tid, 65534));
 }
 

@@ -189,7 +189,32 @@ pub(crate) fn space(c: &crate::syscalls::Context<'_>) -> Arc<Namespace> {
 /// The options of the `/proc` the running system call came through: the
 /// proc file system it reached, else the kernel's own (`files`').
 pub(crate) fn options(files: &crate::files::Files) -> Options {
-    current().map_or_else(|| files.proc_super.options(), |view| view.options())
+    let options = current().map_or_else(|| files.proc_super.options(), |view| view.options());
+    #[cfg(test)]
+    mount_again::read(files);
+    options
+}
+/// A mount again of the kernel's own `/proc` just after a given read of its
+/// options.
+#[cfg(test)]
+pub(crate) mod mount_again {
+    use std::cell::Cell;
+    thread_local! {
+        /// How many reads are left, and the `hidepid` it has from then on.
+        pub(crate) static AFTER: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    }
+    pub(super) fn read(files: &crate::files::Files) {
+        let Some((reads, hidepid)) = AFTER.get() else {
+            return;
+        };
+        AFTER.set(reads.checked_sub(1).map(|left| (left, hidepid)));
+        if reads == 0 {
+            let options = files.proc_super.options();
+            files
+                .proc_super
+                .set_options(super::Options { hidepid, ..options });
+        }
+    }
 }
 /// The device of the proc file system `view`, the kernel's own (`files`') for
 /// none.

@@ -3425,12 +3425,9 @@ fn leads_elsewhere(c: &Context<'_>, path: &[u8]) -> bool {
 fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Route, Errno>> {
     const ENOTDIR: Errno = Errno::ENOTDIR;
     match own_entry(c, path) {
-        Some(crate::proc::OwnEntry::Descriptor(n)) => Some(
-            c.files
-                .starting_descriptor(u64::from(n))
-                .map_err(|_| Errno::ENOENT)
-                .and_then(|d| descriptor_directory(c, &d)),
-        ),
+        Some(crate::proc::OwnEntry::Descriptor(n)) => {
+            Some(own_followed(c, n).and_then(|d| descriptor_directory(c, &d)))
+        }
         Some(
             entry @ (crate::proc::OwnEntry::Cwd
             | crate::proc::OwnEntry::Root
@@ -17184,12 +17181,9 @@ fn reopen(
     flags: u32,
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
-    let d = c
-        .files
-        .starting_descriptor(u64::from(n))
-        .map_err(|_| Errno::ENOENT)?;
+    let d = own_followed(c, n)?;
     let holder = Holder::of(c);
-    reopen_descriptor(c, &holder, *d, flags, mode)
+    reopen_descriptor(c, &holder, d, flags, mode)
 }
 /// `may_open` of the file with status `stat` that a link of `/proc` leads
 /// to, as `permissions::open` has it for a file a path names: the caller
@@ -17316,6 +17310,9 @@ fn reopened_descriptor(
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     const ENXIO: Errno = Errno(6);
+    // Whatever it holds, a symbolic link itself too: what is opened is of the
+    // proc file system it is in, and not of the one the link was found in.
+    enter_own(&d);
     let again = d.told.as_ref().map(|told| told.again());
     REOPENED.set(Some((d.shown.clone(), d.keeps.clone(), again)));
     // The descriptor of a symbolic link itself: following its link reaches
@@ -17366,11 +17363,10 @@ fn reopened_descriptor(
         .file
         .as_any()
         .is_some_and(|v| v.is::<crate::processes::PidFd>());
-    if let Some(directory) = gone_directory(&d) {
-        enter_own(&d);
-        if let Some(opened) = open_gone(c, &directory, flags) {
-            return opened.map(|file| (file, d.path));
-        }
+    if let Some(directory) = gone_directory(&d)
+        && let Some(opened) = open_gone(c, &directory, flags)
+    {
+        return opened.map(|file| (file, d.path));
     }
     // The link leads to the namespace's file, not to the link in `ns` it
     // was opened by, which asks more.
@@ -17382,7 +17378,6 @@ fn reopened_descriptor(
         return Ok((Arc::new(file), d.path));
     }
     let stat = descriptor_stat(c, &d)?;
-    enter_own(&d);
     let left = left_behind(c, &d);
     // These ask for their task before their mode, as `may_open` finds it
     // (`proc_fdinfo_permission`, `proc_tid_comm_permission`), though they
@@ -18313,8 +18308,7 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
     };
     match own_entry(c, &p) {
         Some(crate::proc::OwnEntry::Descriptor(n)) => {
-            let d = c.files.starting_descriptor(u64::from(n));
-            return d.map(|d| Some(*d)).map_err(|_| Errno::ENOENT);
+            return own_followed(c, n).map(Some);
         }
         Some(crate::proc::OwnEntry::Exe) => return Ok(c.group.program().descriptor()),
         Some(_) => return Ok(None),
@@ -18470,9 +18464,18 @@ fn enter_own(d: &Descriptor) {
         crate::proc_mounts::restore(d.proc_view.clone());
     }
 }
+/// The file the link of the own descriptor `n` leads to, in whose proc file
+/// system the call goes on: the kernel's own `/proc` too, which taking the
+/// descriptor alone does not go back to. `ENOENT` for one not open.
+fn own_followed(c: &Context<'_>, n: u32) -> Result<Descriptor, Errno> {
+    let d = c.files.starting_descriptor(u64::from(n));
+    let d = *d.map_err(|_| Errno::ENOENT)?;
+    enter_own(&d);
+    Ok(d)
+}
 /// `look`, which takes an open file by its number in a name of `fd` or
 /// `fdinfo`: the call stays in the proc file system the name is of, and only
-/// one that follows the link goes on in that of the file.
+/// one that follows the link goes on in that of the file ([`own_followed`]).
 fn staying<T>(look: impl FnOnce() -> T) -> T {
     crate::proc_mounts::viewing(crate::proc_mounts::current(), look)
 }
@@ -20618,7 +20621,7 @@ fn other_generated_stat(
         crate::proc::OwnEntry::Pagemap => crate::proc::private_stat(0),
         crate::proc::OwnEntry::Descriptor(n) => {
             if follow {
-                let d = c.files.starting_descriptor(u64::from(n)).ok()?;
+                let d = own_followed(c, n).ok()?;
                 return Some((
                     descriptor_stat(c, &d).ok()?,
                     descriptor_device(c, &d),

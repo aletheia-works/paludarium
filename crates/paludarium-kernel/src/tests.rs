@@ -24758,51 +24758,169 @@ fn a_watch_asks_in_the_proc_file_system_it_found() {
         assert_eq!(marked, expected, "{path}");
     }
 }
-/// An own `fd` or `fdinfo` that a name leads to is the one its open gives and
-/// tells of, though the file its number holds is of a second proc file system.
+/// A name in an own `fd` or `fdinfo` leads to one file of the proc file system
+/// it is looked up in, by whichever call, and whatever its number holds; and a
+/// descriptor of it is that file still, opened again through either one.
 #[test]
-fn an_own_descriptor_s_name_is_the_file_its_open_gives() {
+fn an_own_descriptor_s_name_is_one_file_for_every_call() {
+    const OUT: u64 = DATA + 0x400;
+    const O_PATH_NOFOLLOW: u64 = 0o10_400_000;
     let mut f = fixture();
     let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
     assert_eq!(f.ret(83, &[dir, 0o755]), 0);
     assert_eq!(f.ret(165, &[proc, dir, proc, 0, 0]), 0);
-    let uptime = put(&mut f, 0x100, b"/tmp/p/uptime");
-    let held = f.ret(2, &[uptime, 0]);
-    assert!(held < 100);
-    let (named, opened) = (DATA + 0x400, DATA + 0x500);
-    // By `lstat` with O_PATH | O_NOFOLLOW, and by `stat` with O_RDONLY.
-    for (name, stat, flags) in [("fd", 6, 0o10_400_000), ("fdinfo", 4, 0)] {
-        let path = put(
-            &mut f,
-            0x200,
-            format!("/proc/self/{name}/{held}").as_bytes(),
-        );
-        let ifd = f.ret(294, &[0x800]);
-        if name == "fdinfo" {
-            assert_eq!(f.ret(254, &[ifd, path, 0xfff]), 1);
+    // The device and the inode `call` finds.
+    fn found(f: &mut Fixture, call: u64, of: u64) -> [u8; 16] {
+        assert_eq!(f.ret(call, &[of, OUT]), 0, "{call}");
+        let mut bytes = [0; 16];
+        f.mem.read(GuestAddr(OUT), &mut bytes).unwrap();
+        bytes
+    }
+    fn open(f: &mut Fixture, path: &str, flags: u64) -> u64 {
+        let at = put(f, 0x200, path.as_bytes());
+        let fd = f.ret(2, &[at, flags]);
+        assert!(fd < 1000, "{path}: {fd:#x}");
+        fd
+    }
+    let mounts = ["/proc", "/tmp/p"];
+    let own = mounts.map(|mount| {
+        let at = put(&mut f, 0x200, mount.as_bytes());
+        found(&mut f, 4, at)[..8].to_vec()
+    });
+    assert_ne!(own[0], own[1]);
+    let empty = put(&mut f, 0x3f0, b"");
+    for holds in ["/proc/uptime", "/tmp/p/uptime", "/dev/null"] {
+        let held = open(&mut f, holds, 0);
+        for (mount, device) in mounts.iter().zip(&own) {
+            for (name, look, flags) in [("fd", 6, O_PATH_NOFOLLOW), ("fdinfo", 4, 0)] {
+                let named = format!("{mount}/self/{name}/{held}");
+                let case = format!("{named} of {holds}");
+                let on = f.ret(294, &[0x800]);
+                let at = put(&mut f, 0x200, named.as_bytes());
+                let file = found(&mut f, look, at);
+                assert_eq!(&file[..8], &device[..], "{case}");
+                if name == "fdinfo" {
+                    let at = put(&mut f, 0x200, named.as_bytes());
+                    assert_eq!(f.ret(254, &[on, at, 0xfff]), 1, "{case}");
+                }
+                let fd = open(&mut f, &named, flags);
+                assert_eq!(found(&mut f, 5, fd), file, "{case}");
+                if name == "fdinfo" {
+                    assert!(f.ret(0, &[fd, OUT, 64]) < 100, "{case}");
+                    // Its open and its read, of 16 bytes each.
+                    assert_eq!(f.ret(0, &[on, OUT, 0x100]), 32, "{case}");
+                }
+                let mut text = [0; 64];
+                let length = f.ret(267, &[fd, empty, OUT, 64]);
+                f.mem.read(GuestAddr(OUT), &mut text).unwrap();
+                // By the link of its descriptor, in each of the two.
+                for through in mounts {
+                    let link = format!("{through}/self/fd/{fd}");
+                    let at = put(&mut f, 0x200, link.as_bytes());
+                    assert_eq!(found(&mut f, 4, at), file, "{case}, {link}");
+                    let again = open(&mut f, &link, 0o10_000_000);
+                    assert_eq!(found(&mut f, 5, again), file, "{case}, {link}");
+                    let mut now = [0; 64];
+                    assert_eq!(
+                        f.ret(267, &[again, empty, OUT, 64]),
+                        length,
+                        "{case}, {link}"
+                    );
+                    f.mem.read(GuestAddr(OUT), &mut now).unwrap();
+                    if length < 64 {
+                        assert_eq!(now, text, "{case}, {link}");
+                    }
+                    assert_eq!(f.ret(3, &[again]), 0);
+                }
+                assert_eq!((f.ret(3, &[fd]), f.ret(3, &[on])), (0, 0));
+            }
         }
-        let fd = f.ret(2, &[path, flags]);
-        assert!(fd < 100, "{name}: {fd:#x}");
-        assert_eq!(
-            (f.ret(stat, &[path, named]), f.ret(5, &[fd, opened])),
-            (0, 0)
-        );
-        // The device and the inode.
-        let pair = |f: &Fixture, at: u64| {
-            let mut bytes = [0; 16];
-            f.mem.read(GuestAddr(at), &mut bytes).unwrap();
-            bytes
-        };
-        assert_eq!(pair(&f, named), pair(&f, opened), "{name}");
-        if name == "fdinfo" {
-            assert!(f.ret(0, &[fd, DATA + 0x600, 64]) < 100);
+        assert_eq!(f.ret(3, &[held]), 0);
+    }
+}
+/// Whichever read of its options a mount again of `/proc` comes after, a call
+/// on a file of another user's process gives the answer of the old options or
+/// of the new ones.
+#[test]
+fn a_mount_again_gives_the_answer_of_one_set_of_options() {
+    use crate::proc_mounts::{Options, mount_again::AFTER};
+    let mut f = fixture();
+    // A child that stays root.
+    let child = f.ret(57, &[0; 6]) as u32;
+    let _child = f.kernel.take_child().unwrap();
+    let names = ["", "/task", "/stat", "/task/{}", "/fdinfo", "/fd"];
+    let names =
+        names.map(|name| format!("/proc/{child}{}", name.replace("{}", &child.to_string())));
+    let held = names.each_ref().map(|name| {
+        let at = put(&mut f, 0x200, name.as_bytes());
+        f.ret(2, &[at, 0])
+    });
+    let (ifd, group) = (f.ret(294, &[0]), f.ret(300, &[0x202, 0]));
+    assert_eq!(f.ret(119, &[65534; 3]), 0);
+    assert_eq!(f.ret(117, &[65534; 3]), 0);
+    let set = |f: &Fixture, hidepid| {
+        f.kernel.files.proc_super.set_options(Options {
+            hidepid,
+            // A group the caller is not in.
+            gid: 7,
+            ..Options::default()
+        });
+    };
+    // Each call's error, or 0.
+    let answers = |f: &mut Fixture, old: u32, change: Option<(u32, u32)>| {
+        let mut all = Vec::new();
+        for (name, fd) in names.iter().zip(held) {
+            for call in [
+                "watch",
+                "watch of the link",
+                "mark",
+                "mark of the link",
+                "mark by descriptor",
+                "stat",
+                "access",
+                "open",
+            ] {
+                let link = format!("/proc/self/fd/{fd}");
+                let path = if call.ends_with("link") { &link } else { name };
+                let at = put(f, 0x200, path.as_bytes());
+                set(f, old);
+                AFTER.set(change);
+                let here = -100i64 as u64;
+                let got = match call {
+                    "watch" | "watch of the link" => f.ret(254, &[ifd, at, 0xfff]),
+                    "mark" | "mark of the link" => f.ret(301, &[group, 1, 1, here, at]),
+                    "mark by descriptor" => f.ret(301, &[group, 1, 1, fd, 0]),
+                    "stat" => f.ret(4, &[at, DATA + 0x400]),
+                    "access" => f.ret(21, &[at, 0]),
+                    _ => f.ret(2, &[at, 0]),
+                };
+                AFTER.set(None);
+                if call == "open" && got < 1000 {
+                    assert_eq!(f.ret(3, &[got]), 0);
+                }
+                all.push((format!("{call} {name}"), if got < 1000 { 0 } else { got }));
+            }
         }
-        assert_eq!(f.ret(3, &[fd]), 0);
-        if name == "fdinfo" {
-            // Its open, read and close, of 16 bytes each.
-            assert_eq!(f.ret(0, &[ifd, DATA + 0x600, 0x100]), 48);
+        all
+    };
+    let steady = [0, 1, 2, 4].map(|hidepid| (hidepid, answers(&mut f, hidepid, None)));
+    let mut mixed = Vec::new();
+    for (old, before) in &steady {
+        for (new, after) in &steady {
+            for reads in 0..6 {
+                let now = answers(&mut f, *old, Some((reads, *new)));
+                for ((now, before), after) in now.iter().zip(before).zip(after) {
+                    if now.1 != before.1 && now.1 != after.1 {
+                        mixed.push(format!(
+                            "{} {old}->{new} after {reads}: {:#x}",
+                            now.0, now.1
+                        ));
+                    }
+                }
+            }
         }
     }
+    assert!(mixed.is_empty(), "{}: {mixed:#?}", mixed.len());
 }
 /// A watch and a mark of a setting ask its own rule, which capabilities over
 /// files do not change: no one reads `drop_caches`.

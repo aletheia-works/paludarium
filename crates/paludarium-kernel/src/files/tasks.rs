@@ -125,13 +125,23 @@ pub(super) fn reopened(
 /// in read mode, or, but for `ptraceable`, is in the file system's group
 /// (`gid`). The directory itself is there for `stat` ([`entered`]).
 fn hidden(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(), Errno> {
+    shows(c, task, !own_directory(path))
+}
+/// Whether `path` is a process's own directory, and not a thread's or a file.
+fn own_directory(path: &TaskPath) -> bool {
+    path.entry == TaskEntry::Directory && path.tid.is_none()
+}
+/// Whether the `/proc` the call came through shows `task` to the reader, and
+/// the `names` in its directory too, by its options as they are at one
+/// moment: a mount again meanwhile gives the answer of the old ones or of the
+/// new ones, and no other.
+fn shows(c: &Context<'_>, task: &Task, names: bool) -> Result<(), Errno> {
     use crate::proc_mounts::{HIDEPID_INVISIBLE, HIDEPID_NO_ACCESS};
-    if !shown_to(c, task, HIDEPID_INVISIBLE) {
+    let options = crate::proc_mounts::options(c.files);
+    if !shown_to(c, options, task, HIDEPID_INVISIBLE) {
         return Err(Errno::ENOENT);
     }
-    if (path.entry != TaskEntry::Directory || path.tid.is_some())
-        && !shown_to(c, task, HIDEPID_NO_ACCESS)
-    {
+    if names && !shown_to(c, options, task, HIDEPID_NO_ACCESS) {
         return Err(Errno::EPERM);
     }
     Ok(())
@@ -141,19 +151,10 @@ fn hidden(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(), Errno> {
 /// (`proc_pid_permission`, whatever it asks for): `EPERM` where `hidepid=noaccess` hides `task` from the reader
 /// ([`hidden`]), as a `stat` of it does not.
 pub(super) fn entered(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(), Errno> {
-    use crate::proc_mounts::HIDEPID_NO_ACCESS;
-    let options = crate::proc_mounts::options(c.files);
-    if path.entry != TaskEntry::Directory
-        || path.tid.is_some()
-        || shown_with(c, &options, task, HIDEPID_NO_ACCESS)
-    {
-        return Ok(());
+    match own_directory(path) {
+        true => shows(c, task, true),
+        false => Ok(()),
     }
-    // A mount again since the task was found may hide it altogether.
-    Err(match options.hidepid > HIDEPID_NO_ACCESS {
-        true => Errno::ENOENT,
-        false => Errno::EPERM,
-    })
 }
 /// What a file of a task's directory, held open, asks of the task at `path`
 /// where a path leads to the file itself and not by its name: the process's
@@ -180,16 +181,11 @@ pub(super) fn searched(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<
         _ => entered(c, task, path),
     }
 }
-/// `has_pid_permissions`: whether the `/proc` the call came through shows
-/// `task` to the reader where it hides processes with `hidepid` from
-/// `least` on.
-fn shown_to(c: &Context<'_>, task: &Task, least: u32) -> bool {
-    shown_with(c, &crate::proc_mounts::options(c.files), task, least)
-}
-/// [`shown_to`] by these options of the proc file system.
-fn shown_with(
+/// `has_pid_permissions`: whether a `/proc` with `options` shows `task` to the
+/// reader where it hides processes with `hidepid` from `least` on.
+fn shown_to(
     c: &Context<'_>,
-    options: &crate::proc_mounts::Options,
+    options: crate::proc_mounts::Options,
     task: &Task,
     least: u32,
 ) -> bool {
@@ -2796,8 +2792,9 @@ pub(super) fn root_entries(c: &Context<'_>) -> Vec<DirectoryEntry> {
                 tid: None,
                 entry: TaskEntry::Directory,
             };
-            found(c, &path)
-                .is_ok_and(|task| shown_to(c, &task, crate::proc_mounts::HIDEPID_INVISIBLE))
+            found(c, &path).is_ok_and(|task| {
+                shown_to(c, options, &task, crate::proc_mounts::HIDEPID_INVISIBLE)
+            })
         })
         .filter_map(|pid| crate::files::shown_number(pid).filter(|&n| n != 0))
         .collect();

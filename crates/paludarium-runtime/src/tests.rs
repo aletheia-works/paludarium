@@ -17,6 +17,33 @@ fn session(code: &[u8], host: Arc<RecordingHost>) -> Session {
     Session::new(config, host).unwrap()
 }
 
+fn with_data(code: &[u8], data: &[u8]) -> Session {
+    let config =
+        Config::new("/prog", vec![b"prog".to_vec()]).with_file("/prog", tiny_exec(code, data));
+    Session::new(config, Arc::new(RecordingHost::new())).unwrap()
+}
+
+/// The code of a system call with these arguments, each zero-extended.
+fn call(number: u32, arguments: [u32; 6]) -> Vec<u8> {
+    // mov edi, esi, edx, r10d, r8d and r9d
+    let into: [&[u8]; 6] = [
+        &[0xbf],
+        &[0xbe],
+        &[0xba],
+        &[0x41, 0xba],
+        &[0x41, 0xb8],
+        &[0x41, 0xb9],
+    ];
+    let mut code = vec![0xb8]; // mov eax
+    code.extend(number.to_le_bytes());
+    for (into, argument) in into.into_iter().zip(arguments) {
+        code.extend(into);
+        code.extend(argument.to_le_bytes());
+    }
+    code.extend([0x0f, 0x05]);
+    code
+}
+
 /// Runs `s` beside the test, which fails, rather than waits for good, if the
 /// guest does not end.
 fn ends(s: &Arc<Session>) -> Result<ExitStatus, paludarium_types::Error> {
@@ -304,6 +331,78 @@ fn a_signal_reaches_a_guest_that_runs_without_end() {
         s.kill();
     }
     assert_eq!(result, Ok(Ok(ExitStatus::Signaled(15))));
+    assert_eq!(s.termination_detail(), None);
+}
+
+/// An exception whose handler cannot be entered, as the stack is bad, ends
+/// the guest by SIGSEGV, and is what is told.
+#[test]
+fn an_exception_whose_handler_cannot_be_entered_is_told() {
+    let mut code = call(13, [8, 0x40_2000, 0, 8, 0, 0]); // rt_sigaction(SIGFPE, DATA, 0, 8)
+    code.extend([
+        0x31, 0xe4, // xor esp, esp
+        0x31, 0xc9, // xor ecx, ecx
+        0xf7, 0xf1, // div ecx
+    ]);
+    // The handler, SA_RESTORER, the restorer and no mask.
+    let action = [0x40_1000u64, 0x0400_0000, 0x40_1000, 0];
+    let data: Vec<u8> = action.into_iter().flat_map(u64::to_le_bytes).collect();
+    let s = Arc::new(with_data(&code, &data));
+    assert_eq!(ends(&s), Ok(ExitStatus::Signaled(signal::SIGSEGV)));
+    let detail = s.termination_detail();
+    assert!(
+        matches!(detail, Some(ExitReason::ArithmeticFault { .. })),
+        "{detail:?}"
+    );
+}
+
+/// A guest that touches a missing page a `userfaultfd` with `features`
+/// registered.
+fn touches_a_registered_page(features: u64) -> Arc<Session> {
+    const PAGE: u32 = 0x1000_0000;
+    let code = [
+        call(9, [PAGE, 4096, 3, 0x32, u32::MAX, 0]), // mmap, MAP_FIXED
+        call(323, [0, 0, 0, 0, 0, 0]),               // userfaultfd, which is 3
+        call(16, [3, 0xc018_aa3f, 0x40_2000, 0, 0, 0]), // UFFDIO_API
+        call(16, [3, 0xc020_aa00, 0x40_2018, 0, 0, 0]), // UFFDIO_REGISTER
+        vec![0x85, 0xc0, 0x75, 0x08],                // test eax, eax; jne the ud2
+        vec![0x8a, 0x04, 0x25, 0, 0, 0, 0x10, 0x90], // mov al, [PAGE]; nop
+        vec![0x0f, 0x0b],                            // ud2
+    ]
+    .concat();
+    let data: Vec<u8> = [0xaa, features, 0, u64::from(PAGE), 4096, 1, 0]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    Arc::new(with_data(&code, &data))
+}
+
+/// A page fault that a `userfaultfd` turns into SIGBUS is told.
+#[test]
+fn a_fault_that_a_userfaultfd_answers_with_sigbus_is_told() {
+    let s = touches_a_registered_page(1 << 7); // UFFD_FEATURE_SIGBUS
+    assert_eq!(ends(&s), Ok(ExitStatus::Signaled(signal::SIGBUS)));
+    let detail = s.termination_detail();
+    assert!(
+        matches!(detail, Some(ExitReason::PageFault { .. })),
+        "{detail:?}"
+    );
+}
+
+/// A SIGSEGV sent to a thread that waits for a page is no page fault.
+#[test]
+fn a_sent_signal_is_not_told_as_the_fault_it_interrupts() {
+    let s = touches_a_registered_page(0);
+    let sender = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            s.signal(signal::SIGSEGV).unwrap();
+        })
+    };
+    assert_eq!(ends(&s), Ok(ExitStatus::Signaled(signal::SIGSEGV)));
+    sender.join().unwrap();
+    assert_eq!(s.termination_detail(), None);
 }
 
 /// A signal sent before a run waits for it, and what ended one run leaves

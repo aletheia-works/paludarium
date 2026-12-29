@@ -1546,6 +1546,9 @@ pub struct Kernel {
     /// Its thread's faults are refused, for an event to sample each at its
     /// instruction ([`paludarium_mmu::faults::arm`]).
     armed: bool,
+    /// The exception its thread stopped for last, if that stop was one: the
+    /// one a synchronous signal the thread takes from here on is for.
+    exception: Option<ExitReason>,
     /// How far its thread runs while a sampling clock counts it or while it
     /// is a deadline task.
     pace: Pace,
@@ -1626,6 +1629,7 @@ impl Kernel {
             group,
             copies: None,
             armed: false,
+            exception: None,
             pace: Pace::default(),
             pending_child: None,
             processes,
@@ -1946,13 +1950,31 @@ impl Kernel {
     }
 
     fn terminate(&mut self, thread: &mut Thread, signal: i32) -> Next {
-        let siginfo = coredump::kernel_siginfo(&thread.state, signal);
-        self.terminate_with(thread, signal, siginfo)
+        self.terminate_for(thread, signal, None)
     }
 
-    /// Ends the process by `signal`, whose siginfo is `siginfo`, and starts
-    /// its core dump when the signal dumps core and the process may.
-    fn terminate_with(&mut self, thread: &mut Thread, signal: i32, siginfo: [u8; 128]) -> Next {
+    /// As [`Self::terminate`], for `exception` of the thread's code, if the
+    /// signal comes of one ([`ThreadGroup::exception`]).
+    fn terminate_for(
+        &mut self,
+        thread: &mut Thread,
+        signal: i32,
+        exception: Option<ExitReason>,
+    ) -> Next {
+        let siginfo = coredump::kernel_siginfo(&thread.state, signal);
+        self.terminate_with(thread, signal, siginfo, exception)
+    }
+
+    /// Ends the process by `signal`, whose siginfo is `siginfo`, for
+    /// `exception`, if the signal comes of one, and starts its core dump when
+    /// the signal dumps core and the process may.
+    fn terminate_with(
+        &mut self,
+        thread: &mut Thread,
+        signal: i32,
+        siginfo: [u8; 128],
+        exception: Option<ExitReason>,
+    ) -> Next {
         let status = ExitStatus::Signaled(signal);
         if coredump::dumps_core(signal)
             && let Some(limit) = self.processes.core_limit(self.process.pid)
@@ -1968,7 +1990,7 @@ impl Kernel {
                 robust_lists: Vec::new(),
                 futex_owners: Vec::new(),
             };
-            if self.group.begin_core(dump) {
+            if self.group.begin_core(dump, exception) {
                 // The other threads end while the file is made.
                 self.group.stop(status);
                 let file = self.files.create_core(&thread.state.credentials);
@@ -1977,7 +1999,7 @@ impl Kernel {
             }
         }
         thread.state.exit_status = Some(status);
-        self.group.stop(status);
+        self.group.stop_for(status, exception);
         Next::Exit(status)
     }
 
@@ -2023,7 +2045,12 @@ impl Kernel {
                 } else {
                     // `force_sig_seccomp` forces it as `HANDLER_EXIT`.
                     self.group.force_exit_action(signal::SIGSYS);
-                    self.terminate_with(thread, signal::SIGSYS, seccomp::full_siginfo(&siginfo))
+                    self.terminate_with(
+                        thread,
+                        signal::SIGSYS,
+                        seccomp::full_siginfo(&siginfo),
+                        None,
+                    )
                 }
             }
             seccomp::Verdict::Strict => {
@@ -2700,12 +2727,15 @@ impl Kernel {
                 .get(&signal.number)
                 .copied()
                 .unwrap_or_default();
+            // What ends the process if this signal does: the exception it is
+            // for, also where its handler cannot be entered.
+            let exception = self.exception.filter(|_| signal.synchronous);
             if signal.synchronous
                 && (action.handler <= 1
                     || thread.state.signal_mask & (1u64 << (signal.number - 1)) != 0)
             {
                 let siginfo = signals::siginfo(&thread.state, &signal);
-                return self.terminate_with(thread, signal.number, siginfo);
+                return self.terminate_with(thread, signal.number, siginfo, exception);
             }
             // The init of a nested PID namespace takes no signal it has no
             // handler for, but SIGKILL and SIGSTOP, which come only forced
@@ -2747,7 +2777,7 @@ impl Kernel {
             }
             if action.handler == 0 || signal.number == 9 {
                 let siginfo = signals::siginfo(&thread.state, &signal);
-                return self.terminate_with(thread, signal.number, siginfo);
+                return self.terminate_with(thread, signal.number, siginfo, exception);
             }
             // A handler ends any restart, as Linux's signal frame setup sets
             // restart_block to do_no_restart_syscall.
@@ -2787,7 +2817,7 @@ impl Kernel {
             // date sends SIGSEGV, fatal when that is the signal delivered.
             let forced = !Self::rseq_signal(thread, mem);
             if forced && signal.number == signal::SIGSEGV {
-                return self.terminate(thread, signal::SIGSEGV);
+                return self.terminate_for(thread, signal::SIGSEGV, exception);
             }
             let stepped = self.ptrace_handler_entering(thread);
             let limits = self.stack_limits(thread, mem);
@@ -2802,7 +2832,7 @@ impl Kernel {
             )
             .is_err()
             {
-                return self.terminate(thread, signal::SIGSEGV);
+                return self.terminate_for(thread, signal::SIGSEGV, exception);
             }
             if restore_mask.is_some() {
                 // Handler execution still uses the temporary mask, plus the
@@ -2968,6 +2998,10 @@ impl Kernel {
         }
         // Its sleeps are none of those before it.
         paludarium_host::switches::over();
+        self.exception = match reason {
+            ExitReason::Syscall { .. } | ExitReason::BudgetExhausted { .. } => None,
+            exception => Some(exception),
+        };
         // A deadline task's waits bring its deadline up to date as it wakes.
         let _deadline = waits::Deadline::enter(
             &self.group,

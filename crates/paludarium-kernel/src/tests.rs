@@ -7554,7 +7554,7 @@ mod kernel_faults {
             robust_lists: Vec::new(),
             futex_owners: Vec::new(),
         };
-        assert!(f.kernel.group.begin_core(dump));
+        assert!(f.kernel.group.begin_core(dump, None));
         let file = f.kernel.files.create_core(&f.thread.state.credentials);
         f.kernel.group.open_core(file.ok());
         bound(&f);

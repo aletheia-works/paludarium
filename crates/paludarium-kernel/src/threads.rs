@@ -11,7 +11,7 @@ use paludarium_cpu::reg;
 use paludarium_host::blocked::Look;
 use paludarium_host::{ClockId, WaitOutcome};
 use paludarium_mmu::AddressSpace;
-use paludarium_types::{Errno, ExitStatus, GuestAddr};
+use paludarium_types::{Errno, ExitReason, ExitStatus, GuestAddr};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -240,6 +240,9 @@ pub struct ThreadGroup {
     seccomp: Mutex<crate::seccomp::Threads>,
     seccomp_syncs: AtomicU64,
     status: Mutex<Option<ExitStatus>>,
+    /// The exception that ended the process, of the thread that set
+    /// `status`, and set with it under its lock; none if something else did.
+    exception: Mutex<Option<ExitReason>>,
     /// The wait status the leader's own `exit` left while other threads
     /// go on, 0 until then (the leader's `exit_code` in Linux's
     /// `do_task_stat`); `execve` gives the process a new leader without one.
@@ -456,6 +459,7 @@ impl Default for ThreadGroup {
             seccomp: Mutex::default(),
             seccomp_syncs: AtomicU64::new(0),
             status: Mutex::new(None),
+            exception: Mutex::new(None),
             leader_exit: AtomicI32::new(0),
             actions: ActionSlot::default(),
             process_inbox: Mutex::new(Arc::new(process_inbox)),
@@ -3509,13 +3513,21 @@ impl ThreadGroup {
     /// Ends the process by the signal of `dump`, unless it is ending already,
     /// and starts its core dump; whether it did. From here no other signal
     /// ends it, and [`Self::open_core`] must follow.
-    pub(crate) fn begin_core(&self, dump: crate::coredump::Dump) -> bool {
+    pub(crate) fn begin_core(
+        &self,
+        dump: crate::coredump::Dump,
+        exception: Option<ExitReason>,
+    ) -> bool {
         let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
         let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         if status.is_some() {
             return false;
         }
         *status = Some(ExitStatus::Signaled(dump.signal));
+        *self
+            .exception
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = exception;
         self.opens_core.store(true, Ordering::SeqCst);
         *core = Some(dump);
         true
@@ -3545,10 +3557,27 @@ impl ThreadGroup {
         };
         status.map(|status| (status, core))
     }
+    /// The exception of a thread's own code that ended the process, if one
+    /// did.
+    pub fn exception(&self) -> Option<ExitReason> {
+        *self
+            .exception
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
     pub fn stop(&self, status: ExitStatus) {
+        self.stop_for(status, None);
+    }
+    /// As [`Self::stop`], for `exception` of the calling thread, if it is
+    /// what ends the process: kept only if nothing ended it before.
+    pub(crate) fn stop_for(&self, status: ExitStatus, exception: Option<ExitReason>) {
         let mut current = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         if current.is_none() {
             *current = Some(status);
+            *self
+                .exception
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = exception;
         }
         for inbox in self
             .members
@@ -4694,6 +4723,7 @@ impl Kernel {
             group: self.group.clone(),
             copies: None,
             armed: false,
+            exception: None,
             pace: crate::Pace::default(),
             pending_child: None,
             processes: self.processes.clone(),

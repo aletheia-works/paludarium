@@ -7460,25 +7460,32 @@ mod kernel_faults {
     }
 
     /// A fault's signal waits again, with its exception, if the tracer goes
-    /// as the signal is reported to it.
+    /// as the signal is reported to it, also where one like it was sent
+    /// meanwhile.
     #[test]
     fn a_fault_whose_tracer_goes_keeps_its_exception() {
         let divide = ExitReason::ArithmeticFault {
             rip: GuestAddr(DATA),
         };
-        let mut f = fixture();
-        let fault = signals::PendingSignal {
-            synchronous: true,
-            exception: Some(divide),
-            ..signals::PendingSignal::thread(8, 1)
-        };
-        // No tracer has it any more.
-        let restart = &mut crate::ptrace::Restart::default();
-        assert_eq!(f.kernel.ptrace_signal(&mut f.thread, fault, restart), None);
-        assert_eq!(f.thread.state.pending.len(), 1);
-        let index = signals::next_pending(&f.thread.state, false).unwrap();
-        let again = signals::take_pending(&mut f.thread.state, index);
-        assert_eq!(again.exception, Some(divide));
+        for sent in [false, true] {
+            let mut f = fixture();
+            let fault = signals::PendingSignal {
+                synchronous: true,
+                exception: Some(divide),
+                ..signals::PendingSignal::thread(8, 1)
+            };
+            if sent {
+                let other = signals::PendingSignal::thread(8, 0);
+                signals::queue(&mut f.thread.state, other);
+            }
+            // No tracer has it any more.
+            let restart = &mut crate::ptrace::Restart::default();
+            assert_eq!(f.kernel.ptrace_signal(&mut f.thread, fault, restart), None);
+            assert_eq!(f.thread.state.pending.len(), 1);
+            let index = signals::next_pending(&f.thread.state, false).unwrap();
+            let again = signals::take_pending(&mut f.thread.state, index);
+            assert_eq!(again.exception, Some(divide), "{sent}");
+        }
     }
 
     /// The thread's own faults, the kernel's for it and those through

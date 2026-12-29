@@ -437,8 +437,9 @@ pub fn describe_stop(reason: &ExitReason) -> Option<String> {
 /// As [`describe_stop`], for a guest that `signal` ended.
 fn describe_end(signal: i32, reason: &ExitReason) -> Option<String> {
     match *reason {
-        // Only a `userfaultfd` turns a page fault into SIGBUS, for a page it
-        // has not filled or one it protects, which the fault does not tell.
+        // Only a `userfaultfd` turns a page fault into SIGBUS, for a page that
+        // is missing, not mapped yet or protected, which the fault does not
+        // tell.
         ExitReason::PageFault {
             rip,
             addr,

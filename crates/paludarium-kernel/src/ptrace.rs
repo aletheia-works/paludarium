@@ -467,7 +467,10 @@ pub(crate) struct Tracee {
     seized: bool,
     options: u32,
     mode: Mode,
-    /// `JOBCTL_TRAP_STOP`: an interrupt, or an attach to a stopped task.
+    /// `JOBCTL_TRAP_STOP`: it is asked to stop, by an interrupt or by an
+    /// attach to a stopped task, and has not since. Every stop it enters
+    /// does what was asked before; what is asked during one waits for its
+    /// end. Set and cleared with `stop`, under the one lock.
     trap_stop: bool,
     stop: Option<Stop>,
     /// The tracee has exited, and its tracer has not waited for it.
@@ -685,20 +688,25 @@ impl Traces {
         self.with(id, |_, tracee| tracee.pid)
     }
     /// Has the tracee of trace `id`, attached to while its process was
-    /// stopped, stop for its tracer (`JOBCTL_TRAP_STOP`).
+    /// stopped, stop for its tracer (`JOBCTL_TRAP_STOP`), unless it has by
+    /// now: its tracer, which waits for the stop, could not end that one.
     fn trap(&self, id: TraceId) {
         self.with(id, |tid, tracee| {
-            tracee.trap_stop = true;
-            tracee.group.interrupt_thread(tid);
+            if tracee.stop.is_none() {
+                tracee.trap_stop = true;
+                tracee.group.interrupt_thread(tid);
+            }
         });
     }
     /// `PTRACE_INTERRUPT` of the tracee of trace `id`: whether it was seized,
-    /// unless the trace has ended.
+    /// unless the trace has ended. One in a stop traps after it, and one
+    /// that listens at once.
     fn interrupt(&self, id: TraceId) -> Option<bool> {
         self.with(id, |tid, tracee| {
             if tracee.seized {
-                if tracee.stop.as_ref().is_none_or(|stop| stop.listening) {
-                    tracee.trap_stop = true;
+                tracee.trap_stop = true;
+                if let Some(stop) = tracee.stop.as_mut().filter(|stop| stop.listening) {
+                    stop.resumed = Some(0);
                 }
                 tracee.group.interrupt_thread(tid);
             }
@@ -1267,14 +1275,14 @@ impl Kernel {
                             break Some((signal, tracee.stop.take()));
                         }
                         // A listening tracee traps again once its group
-                        // stop changes or an interrupt comes
-                        // (`ptrace_trap_notify`). Each wakes it at once: a
-                        // stop and a SIGCONT notify the wait, and an
-                        // interrupt its inbox; the wait's 10 ms deadline
-                        // is only for a wake-up missed.
+                        // stop changes (`ptrace_trap_notify`); an interrupt
+                        // resumes it above. Each wakes it at once: a stop
+                        // and a SIGCONT notify the wait, and an interrupt
+                        // its inbox; the wait's 10 ms deadline is only for
+                        // a wake-up missed.
                         if let Some(stop) = &tracee.stop
                             && stop.listening
-                            && (stop.group_stopped != self.group.is_stopped() || tracee.trap_stop)
+                            && stop.group_stopped != self.group.is_stopped()
                         {
                             tracee.trap_stop = true;
                             break Some((0, tracee.stop.take()));
@@ -1324,6 +1332,11 @@ impl Kernel {
         if !self.group.is_stopped() {
             self.group.drain_process(&mut thread.state);
             self.inbox.drain(&mut thread.state);
+        }
+        // The drain took the wake-up of an interrupt that came during the
+        // stop, or since.
+        if (traces.lock().get(&thread.tid)).is_some_and(|tracee| tracee.trap_stop) {
+            self.inbox.interrupt();
         }
         match resumed {
             None => Resumed::Not,
@@ -1688,11 +1701,9 @@ impl Kernel {
                     seized,
                     options,
                 );
-                if begun.is_some() {
+                if let Some(begun) = begun {
                     if seized {
-                        if let Some(tracee) = traces.lock().get_mut(&tid) {
-                            tracee.trap_stop = true;
-                        }
+                        traces.with(begun, |_, tracee| tracee.trap_stop = true);
                     } else {
                         // `sigaddset` alone: no siginfo was queued, so it
                         // is `SI_USER` from no one.
@@ -1908,47 +1919,41 @@ impl Kernel {
     /// or `SIGTRAP` without one, and its siginfo; one attached otherwise
     /// reports the stop signal alone, with no siginfo.
     fn ptrace_job_trap(&mut self, thread: &mut Thread, restart: &mut Restart) {
-        let Some(seized) = self
-            .processes
-            .traces
-            .lock()
-            .get(&thread.tid)
-            .map(|t| t.seized)
-        else {
-            return;
-        };
-        if seized {
-            // A listening tracee woken by a change traps again at once.
-            loop {
-                let stopped = self.group.is_stopped();
+        // One seized that is asked to stop again meanwhile, as a listening one
+        // is by a change, traps again at once. It may have another tracer by
+        // then.
+        loop {
+            let Some((_, _, seized)) = self.processes.traces.settings(thread.tid) else {
+                return;
+            };
+            let stopped = self.group.is_stopped();
+            if !seized {
                 let signal = if stopped {
                     self.group.stop_signal()
                 } else {
-                    SIGTRAP
+                    SIGSTOP
                 };
-                let code = signal | PTRACE_EVENT_STOP << 8;
-                let info = notify_siginfo(
-                    signal,
-                    code,
-                    self.pid_space(thread.tid).number(thread.tid),
-                    thread.state.credentials.task_ids().uid,
-                );
-                self.ptrace_stop(thread, code, true, 0, Some(info), restart);
-                let again = self
-                    .processes
-                    .traces
-                    .lock()
-                    .get_mut(&thread.tid)
-                    .is_some_and(|t| std::mem::take(&mut t.trap_stop));
-                if !again || self.fatal_pending(thread) {
-                    break;
-                }
+                self.ptrace_stop(thread, signal, true, 0, None, restart);
+                return;
             }
-        } else {
-            let stopped = self.group.is_stopped();
-            let stop_signal = if stopped { self.group.stop_signal() } else { 0 };
-            let signal = if stopped { stop_signal } else { SIGSTOP };
-            self.ptrace_stop(thread, signal, true, 0, None, restart);
+            let signal = if stopped {
+                self.group.stop_signal()
+            } else {
+                SIGTRAP
+            };
+            let code = signal | PTRACE_EVENT_STOP << 8;
+            let info = notify_siginfo(
+                signal,
+                code,
+                self.pid_space(thread.tid).number(thread.tid),
+                thread.state.credentials.task_ids().uid,
+            );
+            self.ptrace_stop(thread, code, true, 0, Some(info), restart);
+            let again = (self.processes.traces.lock().get(&thread.tid))
+                .is_some_and(|tracee| tracee.trap_stop);
+            if !again || self.fatal_pending(thread) {
+                return;
+            }
         }
     }
 
@@ -3294,6 +3299,67 @@ mod tests {
             .with(trace, |at, t| (at, t.trap_stop));
         assert_eq!(trapped, Some((1, true)));
         assert!(inbox.interrupted());
+    }
+
+    /// An attach asks nothing of a thread that has stopped for the tracer by
+    /// then: nobody could end the stop while the attach waits.
+    #[test]
+    fn an_attach_asks_no_second_stop() {
+        for exec in [false, true] {
+            let kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+            let group = kernel.group.clone();
+            group.register(1, Arc::default());
+            group.register(2, Arc::default());
+            let inbox = group.member(2).unwrap();
+            let credentials = TracerCredentials {
+                credentials: crate::credentials::Credentials::default(),
+                _keyrings: crate::keys::Keyrings::default(),
+            };
+            let tracer = (9, 9, credentials);
+            let begun = (kernel.processes).trace_found(&inbox, (2, 1, &group), tracer, true, 0);
+            let trace = begun.unwrap().unwrap();
+            if exec {
+                kernel.processes.exec_renumber(&group, (2, 1), &inbox);
+            }
+            let traces = &kernel.processes.traces;
+            traces.with(trace, |_, tracee| tracee.stop = Some(stopped()));
+            traces.trap(trace);
+            assert_eq!(traces.with(trace, |_, t| t.trap_stop), Some(false));
+        }
+    }
+
+    /// An interrupt is kept through the stop it comes in, one the tracer has
+    /// just resumed too, and ends a listening stop.
+    #[test]
+    fn an_interrupt_in_a_stop_is_kept() {
+        for (listening, resumed, then) in [
+            (false, None, None),
+            (false, Some(10), Some(10)),
+            (true, None, Some(0)),
+        ] {
+            let kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+            let group = kernel.group.clone();
+            group.register(2, Arc::default());
+            let credentials = TracerCredentials {
+                credentials: crate::credentials::Credentials::default(),
+                _keyrings: crate::keys::Keyrings::default(),
+            };
+            let begun = (kernel.processes).trace(2, 1, &group, (9, 9, credentials), true, 0);
+            let trace = begun.unwrap();
+            let traces = &kernel.processes.traces;
+            traces.with(trace, |_, tracee| {
+                tracee.stop = Some(Stop {
+                    listening,
+                    resumed,
+                    ..stopped()
+                });
+            });
+            assert_eq!(traces.interrupt(trace), Some(true));
+            let after = traces.with(trace, |_, tracee| {
+                (tracee.trap_stop, tracee.stop.as_ref().unwrap().resumed)
+            });
+            assert_eq!(after, Some((true, then)));
+        }
     }
 
     /// A trace is of the thread it was asked for: one whose number an

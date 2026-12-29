@@ -842,8 +842,8 @@ impl ThreadGroup {
         Ok(())
     }
     /// Thread `old_tid`, which runs a new program, takes the process's number,
-    /// and what the group keeps by it goes along, but for its semaphore undo
-    /// list and its shared memory segments, which its `execve` moved before
+    /// and what the group keeps by it goes along, but for what its `execve`
+    /// moved or ended before, such as its semaphore undo list
     /// ([`crate::Processes::exec_renumber`]). What the ended threads showed,
     /// for the caller to let go of with no lock held.
     #[must_use]

@@ -109,8 +109,14 @@ fn each_walk_tells_of_a_long_name_once_it_comes_to_it() {
             (format!("absent/../{long}"), NOENT),
             (format!("file/{long}"), NOTDIR),
             (format!("file/../{long}"), NOTDIR),
+            (format!("{long}/"), TOOLONG),
+            (format!("d/{long}/"), TOOLONG),
+            (format!("absent/{long}/"), NOENT),
         ];
         for (text, expected) in &texts {
+            // A slash is told of before the name, where a file may be made.
+            let slashed = text.ends_with('/') && *expected == TOOLONG;
+            let made = if slashed { ISDIR } else { *expected };
             let mut links = vec![
                 (text.clone(), false),
                 (format!("/proc/self/cwd/{text}"), true),
@@ -119,24 +125,26 @@ fn each_walk_tells_of_a_long_name_once_it_comes_to_it() {
                 let (to, name) = (e.put(0, &to), e.put(4, "link"));
                 assert_eq!(e.call(SYMLINK, [to, name, 0, 0, 0]), 0);
                 let status = e.put(8, "");
-                let mut got = vec![("stat", e.on(STAT, "link", [status, 0]))];
-                got.push(("open", e.on(OPEN, "link", [0, 0])));
-                got.push(("make", e.on(OPEN, "link", [WRITE_CREAT, 0o600])));
+                let mut got = vec![("stat", e.on(STAT, "link", [status, 0]), *expected)];
+                got.push(("open", e.on(OPEN, "link", [0, 0]), *expected));
+                got.push(("make", e.on(OPEN, "link", [WRITE_CREAT, 0o600]), made));
                 // RESOLVE_NO_XDEV, RESOLVE_BENEATH, RESOLVE_IN_ROOT.
-                for resolve in [1, 8, 0x10] {
+                for (resolve, flags) in [1, 8, 0x10].map(|r| [(r, 0), (r, WRITE_CREAT)]).concat() {
                     if jumps {
                         break;
                     }
                     let (place, how) = (e.put(4, "link"), e.put(6, ""));
-                    for (i, word) in [0, 0, resolve].into_iter().enumerate() {
+                    for (i, word) in [flags, flags & 0o600, resolve].into_iter().enumerate() {
                         let at = paludarium_types::GuestAddr(how + i as u64 * 8);
                         e.m.write_u64(at, word).unwrap();
                     }
                     let here = -100_i64 as u64;
-                    got.push(("openat2", e.call(OPENAT2, [here, place, how, 24, 0])));
+                    let expected = if flags == 0 { *expected } else { made };
+                    let opened = e.call(OPENAT2, [here, place, how, 24, 0]);
+                    got.push(("openat2", opened, expected));
                 }
-                for (what, got) in got {
-                    if got != *expected {
+                for (what, got, expected) in got {
+                    if got != expected {
                         let text = text.replace(&long, "LONG");
                         wrong.push(format!("{folder}, {text}, {jumps}: {what} {got}"));
                     }
@@ -151,7 +159,13 @@ fn each_walk_tells_of_a_long_name_once_it_comes_to_it() {
             let (to, name) = (e.put(0, text), e.put(4, "/link"));
             assert_eq!(e.call(SYMLINK, [to, name, 0, 0, 0]), 0);
             let status = e.put(8, "");
-            for path in ["/link", "/../link", "/d/../../link"] {
+            for path in [
+                "/link",
+                "/../link",
+                "/d/../../link",
+                "/link/../../d",
+                "/link/../..",
+            ] {
                 let got = e.on(STAT, path, [status, 0]);
                 if got != *expected {
                     let text = text.replace(&long, "LONG");
@@ -159,6 +173,30 @@ fn each_walk_tells_of_a_long_name_once_it_comes_to_it() {
                 }
             }
             assert_eq!(e.on(UNLINK, "/link", [0, 0]), 0);
+        }
+        // Nor does it hide that there were too many links.
+        for below in ["", &format!("/{long}")] {
+            for (count, expected) in [(40, if below.is_empty() { 0 } else { TOOLONG }), (41, -40)] {
+                for i in 1..=count {
+                    let last = if i == count {
+                        "d"
+                    } else {
+                        &format!("c{}", i + 1)
+                    };
+                    let to = format!("{last}{}", if i == 1 { below } else { "" });
+                    let (to, name) = (e.put(0, &to), e.put(4, &format!("/c{i}")));
+                    assert_eq!(e.call(SYMLINK, [to, name, 0, 0, 0]), 0);
+                }
+                let status = e.put(8, "");
+                let got = e.on(STAT, "/c1/../..", [status, 0]);
+                if got != expected {
+                    let below = below.len();
+                    wrong.push(format!("{folder}, {count} links, {below}: {got}"));
+                }
+                for i in 1..=count {
+                    assert_eq!(e.on(UNLINK, &format!("/c{i}"), [0, 0]), 0);
+                }
+            }
         }
     }
     assert_eq!(wrong, [""; 0]);

@@ -2524,6 +2524,8 @@ impl Files {
         // Of a link's target, how many names are still to be walked.
         let mut linked = 0_usize;
         let mut links = 0;
+        // The last link that `joined` names itself, and how many came before.
+        let mut named = (Route::from_root("/"), 0);
         let mut at = Route::from_root("/");
         while ups > 0 || linked > 0 {
             let Some(part) = left.pop_front() else {
@@ -2563,8 +2565,25 @@ impl Files {
                     at = next;
                     continue;
                 }
-                match fs.metadata(&next, false) {
-                    Ok(stat) if stat.mode & 0o170000 == SYMLINK && links < 40 => {
+                let found = fs.metadata(&next, false);
+                let link = (found.as_ref()).is_ok_and(|stat| stat.mode & 0o170000 == SYMLINK);
+                if link && written {
+                    named = (next.clone(), links);
+                }
+                if link && links == 40 {
+                    // One too many. The call's own lookup counts them again,
+                    // from the link that `joined` names, if that led to all.
+                    left.retain(|part| part != b"..");
+                    at = next;
+                    if named.1 == 0 {
+                        left.clear();
+                        at = named.0;
+                    }
+                    at = at.followed_by(b"/.");
+                    break;
+                }
+                match found {
+                    Ok(_) if link => {
                         links += 1;
                         if let Ok(target) = fs.follow_link(&next)
                             && !target.is_empty()
@@ -4567,6 +4586,9 @@ impl HostFs for DevNames {
 impl FileSystem for DevNames {
     fn file_itself(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::KeptFile> {
         self.fs().file_itself(path, follow)
+    }
+    fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
+        self.fs().memory_path(anchor, inode)
     }
 }
 /// The root of the kernel's own devtmpfs as a new mount of it shows it
@@ -15898,8 +15920,10 @@ fn resolve_scoped(
     if link_slash || crate::permissions::slash_after_name(raw) {
         p.end_in_slash();
     }
-    if !Generated::of(&p).made() && has_long_name(&p) {
-        return Err(ends_before_long(&c.files.fs(), &p));
+    if !Generated::of(&p).made()
+        && let Some(error) = ends_before_long(&c.files.fs(), &p)
+    {
+        return Err(error);
     }
     let bound = bound.filter(|at| at.place(&p).is_some());
     Ok(Walked {
@@ -16862,7 +16886,7 @@ fn open_path(
         // A FIFO opens as the pipe every opener of the node shares, except
         // with O_PATH, which takes only its path.
         if flags & O_PATH == 0
-            && let Ok(node) = c.files.fs().metadata(p, flags & O_NOFOLLOW == 0)
+            && let Ok((node, on)) = c.files.fs().metadata_on(p, flags & O_NOFOLLOW == 0)
             && node.mode & 0o170000 == 0o010000
         {
             const O_DIRECTORY: u32 = 0o200000;
@@ -16873,7 +16897,10 @@ fn open_path(
                 return Err(Errno::ENOTDIR);
             }
             let key = (device(c, p), node.inode);
-            return Ok((crate::fifo::open(c, p, key, &node, flags)?, p.to_vec()));
+            return Ok((
+                crate::fifo::open(c, p, (key, on), &node, flags)?,
+                p.to_vec(),
+            ));
         }
         let open = |c: &mut Context<'_>| {
             crate::leases::breaking(c, flags, |c| {
@@ -17898,6 +17925,13 @@ fn generated_target_as(
         b"" => target, // The root.
         name => target.prefix(name.len()),
     };
+    if target
+        .rsplit(|&b| b == b'/')
+        .next()
+        .is_some_and(|name| name.len() > NAME_MAX)
+    {
+        return Err(Errno::ENAMETOOLONG);
+    }
     if slash {
         let linked = crate::devices::through_link(&target);
         let linked = &linked.map_or_else(|| target.clone(), Route::from_root);
@@ -18040,12 +18074,14 @@ fn past_magic_link(c: &Context<'_>, path: Vec<u8>) -> Result<Option<(Vec<u8>, us
 }
 /// The longest name a file can have.
 const NAME_MAX: usize = 255;
-fn has_long_name(path: &[u8]) -> bool {
-    path.split(|&b| b == b'/').any(|name| name.len() > NAME_MAX)
-}
-/// The error of a walk of `path`, a link's text in it, that has a name too long
-/// for a file: the walk's own where it ends before it comes to that.
-fn ends_before_long(fs: &Walks, path: &Route) -> Errno {
+/// The error of a walk of `path`, a link's text in it, if that has a name too long
+/// for a file: the walk's own where it ends before it comes to that. None for a
+/// last name with a slash after it that the walk comes to, as an open that may
+/// make a file tells of the slash first (`EISDIR`).
+fn ends_before_long(fs: &Walks, path: &Route) -> Option<Errno> {
+    if !path.split(|&b| b == b'/').any(|name| name.len() > NAME_MAX) {
+        return None;
+    }
     let mut before = 0;
     for name in path.split(|&b| b == b'/') {
         if name.len() > NAME_MAX {
@@ -18053,11 +18089,15 @@ fn ends_before_long(fs: &Walks, path: &Route) -> Errno {
         }
         before += name.len() + 1;
     }
-    let before = path.prefix(before.min(path.len()));
-    match fs.metadata(&before, true) {
-        Ok(stat) if stat.mode & 0o170000 == DIRECTORY => Errno::ENAMETOOLONG,
-        Ok(_) => Errno::ENOTDIR,
-        Err(error) => error,
+    let before = before.min(path.len());
+    let slashed = path.ends_with(b"/");
+    let last = !crate::permissions::trimmed(&path[before..]).contains(&b'/');
+    match fs.metadata(&path.prefix(before), true) {
+        Ok(stat) if stat.mode & 0o170000 == DIRECTORY => {
+            (!slashed || !last).then_some(Errno::ENAMETOOLONG)
+        }
+        Ok(_) => Some(Errno::ENOTDIR),
+        Err(error) => Some(error),
     }
 }
 /// Where `p` leads when a symbolic link on the way goes into `/dev` or
@@ -18081,10 +18121,8 @@ fn through_generated_links(
     loop {
         let Some((target, followed, slash)) = into_generated_counted(&c.files.fs(), &p, follow)
         else {
-            return match reached {
-                Some(end) if has_long_name(&end) => Err(ends_before_long(&c.files.fs(), &end)),
-                end => Ok(end),
-            };
+            let error = (reached.as_ref()).and_then(|end| ends_before_long(&c.files.fs(), end));
+            return error.map_or(Ok(reached), Err);
         };
         link_slash |= slash;
         let (mut jumped, used) = through_links_and_dots(c, credentials, target)?;

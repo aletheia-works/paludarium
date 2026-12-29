@@ -2487,13 +2487,18 @@ still follow 7.0 and are moving to master
   that changes a name or an attribute (`unlink`, `mkdir`, `rename`, `chmod`) may
   still do so just after the mount became read-only, where Linux's holds write
   access to the mount until it is through; so may an open of a message queue.
-  An open of a FIFO, or of a program to run, whose
-  name is replaced just as it is looked up can keep the new file in use, and a
-  FIFO that has no name left by then says that it has one.
+  An open of a program to run whose name is replaced just as it is looked up can
+  keep the new file in use, and a FIFO whose own name is gone by then, or that has
+  no other name in the mount it was opened on, says that it has one.
   All three are being implemented.
   A path with a name longer than 255 bytes is `ENAMETOOLONG` at once, where
   Linux first comes to what is wrong before that name (`ENOENT`, `ENOTDIR`), as
-  a walk through a symbolic link does here; this is being implemented.
+  a walk through a symbolic link does here, but for a call that makes or removes
+  a name below a link through `/proc/self/cwd`. A `stat` through such a link
+  to a second one, whose text has the long name, gives `ENOENT` where Linux gives
+  `ENAMETOOLONG`. Under a `chroot`, a path that goes up by `..` past its root can
+  follow more than 40 links where several of its names are links (`ELOOP` on
+  Linux). These are being implemented.
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.

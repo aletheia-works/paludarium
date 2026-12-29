@@ -72,13 +72,14 @@ pub(crate) fn set_attributes(c: &Context<'_>, key: (u64, u64), node: &FileStat) 
     }
 }
 
-/// Opens the FIFO at `path`, whose node, `key` on its device, has the
-/// status `node`, with the access and `O_NONBLOCK` of `flags`. Its inotify
-/// watches hear of the open once it is done, and later of its close.
+/// Opens the FIFO at `path`, whose node, `key` on its device, was found on the
+/// file system with the device `on` and has the status `node`, with the access
+/// and `O_NONBLOCK` of `flags`. Its inotify watches hear of the open once it is
+/// done, and later of its close.
 pub(crate) fn open(
     c: &mut Context<'_>,
     path: &Route,
-    key: (u64, u64),
+    (key, on): ((u64, u64), u64),
     node: &FileStat,
     flags: u32,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
@@ -89,7 +90,7 @@ pub(crate) fn open(
     let mount = c.files.fs().held_mount(path, true);
     // That keeps its mount and itself in use too, whatever has its name by the
     // time the open is over.
-    let in_use = crate::page_cache::InUse::of_fifo(&*c.files.fs().at(path), path, node.inode);
+    let in_use = crate::page_cache::InUse::of_fifo(&*c.files.fs().at(path), path, (on, node.inode));
     c.files.let_go_of_starts();
     #[cfg(test)]
     crate::page_cache::before_writer();

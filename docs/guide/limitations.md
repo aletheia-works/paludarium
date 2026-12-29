@@ -1815,6 +1815,10 @@ still follow 7.0 and are moving to master
   take the entry left (78f9c9cffef0). All of CI's 7.0 kernels have master's
   limits on a query's size (`E2BIG` past a page, ba77efee1b) and on a
   busy-poll time (10 ms, df8599ee18).
+  A read of a POSIX message queue's file completes at once, and so does a write,
+  with its `EINVAL` (in progress): Linux 7.4 has a read wait until the queue has
+  a message, and a write until it has room. With `O_NONBLOCK` only a write and a
+  read of more bytes than are left wait there.
   An `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC` and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so
   their completions can come before those Linux posts first, and an open of
@@ -1946,7 +1950,9 @@ still follow 7.0 and are moving to master
   open to read and write, and a character device (a terminal). A ring holds
   exactly one request fewer than its events, where Linux's per-CPU counts
   can stop one sooner; and the I/O priority of `IOCB_FLAG_IOPRIO` is checked
-  but changes nothing.
+  but changes nothing. A read of a POSIX message queue's file gives its bytes, and
+  a write is `EINVAL` in its event (in progress), where Linux 7.4 refuses both at
+  `io_submit` (`EINVAL`).
 - **CPUs (in progress)**: the CPUs that may be brought up are the online
   ones, none is offline, and there is no cpuset, so
   `IORING_REGISTER_IOWQ_AFF` refuses no CPU in its mask, where Linux

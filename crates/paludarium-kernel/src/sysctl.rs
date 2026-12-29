@@ -172,7 +172,7 @@ use crate::events::{DEFAULT_POLLMASK, ReadinessHub};
 use crate::ipc::IPCMNI;
 use crate::mqueue::{HARD_MSGMAX, HARD_MSGSIZEMAX, Limits};
 use crate::namespace_counts::{Item, Ledger, MOST};
-use crate::namespaces::{Kind as NamespaceKind, Namespace};
+use crate::namespaces::{Kind as NamespaceKind, Namespace, Seen};
 use crate::netconf::Target;
 use crate::syscalls::Context;
 use crate::users::Ids as Kind;
@@ -2080,8 +2080,8 @@ fn net_owner(c: &Context<'_>) -> (u32, u32) {
 }
 
 /// The caller's IPC namespace, which an open setting does not keep.
-fn ipc(c: &Context<'_>) -> Weak<Namespace> {
-    Arc::downgrade(&c.group.namespaces(c.tid).ipc)
+fn ipc(c: &Context<'_>) -> Seen {
+    Seen::new(&c.group.namespaces(c.tid).ipc)
 }
 
 /// The value of a `/proc/sys/kernel` file of `ipc`, as a line: `sem`'s
@@ -2687,9 +2687,7 @@ fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
                 host: Arc::clone(c.shared_host),
                 hub: Arc::clone(&c.files.readiness),
             }),
-            Writers::NetAdmin(Arc::downgrade(
-                &c.group.namespaces(c.tid).net.owner_shared(),
-            )),
+            Writers::NetAdmin(Seen::new(&c.group.namespaces(c.tid).net.owner_shared())),
         ),
         Entry::Fanotify(file) => (
             Value::Fanotify(Arc::clone(&c.files.caches.notify.fan), file),
@@ -2723,14 +2721,14 @@ enum Writers {
     /// The root of the user namespace that owns this IPC namespace, as it is
     /// mapped at each call: root while it is not (`mq_permissions`,
     /// `ipc_permissions`).
-    Owner(Weak<Namespace>),
+    Owner(Seen),
     /// Whoever has `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` over the user
     /// namespace that owns this IPC namespace (`ipc_permissions` for the
     /// `*_next_id` files).
-    Restorer(Weak<Namespace>),
+    Restorer(Seen),
     /// Root, or whoever has `CAP_NET_ADMIN` over this user namespace, which
     /// owns the network namespace (`net_ctl_permissions`).
-    NetAdmin(Weak<Namespace>),
+    NetAdmin(Seen),
     /// The root of the user namespace that owns this PID namespace, or
     /// whoever has `CAP_SYS_ADMIN` over it (`pid_table_root_permissions`).
     PidAdmin(Arc<Namespace>),
@@ -2760,12 +2758,10 @@ impl Writers {
             Self::None => false,
             Self::Root => credentials.euid == 0,
             Self::Owner(space) => {
-                let space = space.upgrade().ok_or(Errno::ENOENT)?;
+                let space = space.now()?;
                 credentials.euid == space.owner().kernel_of(Kind::User, 0).unwrap_or(0)
             }
-            Self::Restorer(space) => {
-                may_restore(credentials, &*space.upgrade().ok_or(Errno::ENOENT)?)
-            }
+            Self::Restorer(space) => may_restore(credentials, &*space.now()?),
             Self::PidRestorer(processes) => calling_pid_space(processes)
                 .is_ok_and(|(_, space)| may_restore(credentials, &space)),
             Self::UserAdmin(user) => {
@@ -2773,9 +2769,7 @@ impl Writers {
             }
             Self::NetAdmin(owner) => {
                 const CAP_NET_ADMIN: u64 = 1 << 12;
-                credentials.euid == 0
-                    || credentials
-                        .capable_in(CAP_NET_ADMIN, &*owner.upgrade().ok_or(Errno::ENOENT)?)
+                credentials.euid == 0 || credentials.capable_in(CAP_NET_ADMIN, &*owner.now()?)
             }
             Self::PidAdmin(pid) => {
                 let owner = pid.owner();
@@ -2797,8 +2791,8 @@ impl Writers {
         const CAP_NET_ADMIN: u64 = 1 << 12;
         match self {
             Self::NetAdmin(owner) => owner
-                .upgrade()
-                .is_some_and(|owner| credentials.capable_in(CAP_NET_ADMIN, &owner)),
+                .now()
+                .is_ok_and(|owner| credentials.capable_in(CAP_NET_ADMIN, &owner)),
             _ => false,
         }
     }
@@ -2831,7 +2825,7 @@ pub(crate) fn write_as(
 /// What an open sysctl file shows.
 enum Value {
     /// Of the IPC namespace of who opened it, which it does not keep.
-    Mqueue(Weak<Namespace>, Setting),
+    Mqueue(Seen, Setting),
     Aio(Arc<crate::aio::Limits>, Aio),
     /// The machine's `fs.inotify.max_queued_events`.
     Inotify(Arc<crate::inotify::Notifier>),
@@ -2839,7 +2833,7 @@ enum Value {
     /// The machine's key sysctls.
     Keys(Arc<crate::keys::Limits>, Keys),
     /// An IPC namespace's, which an open file of it does not keep.
-    Kernel(Weak<Namespace>, Kernel),
+    Kernel(Seen, Kernel),
     /// The machine's.
     Machine(Arc<Machine>, Kernel),
     /// The UTS namespace's of the thread whose call it is.
@@ -3310,21 +3304,21 @@ impl Value {
     fn gone(&self) -> bool {
         match self {
             Self::Net(net) => net.file().is_err(),
-            Self::Mqueue(ipc, _) | Self::Kernel(ipc, _) => ipc.strong_count() == 0,
+            Self::Mqueue(ipc, _) | Self::Kernel(ipc, _) => ipc.gone(),
             _ => false,
         }
     }
     fn line(&self) -> Result<Vec<u8>, Errno> {
         Ok(match self {
             Self::Mqueue(ipc, setting) => {
-                let ipc = ipc.upgrade().ok_or(Errno::ENOENT)?;
+                let ipc = ipc.now()?;
                 line(setting.of(ipc.mq.limits()).0.load(Ordering::SeqCst))
             }
             Self::Aio(limits, aio) => aio_line(limits, *aio),
             Self::Inotify(notifier) => line(notifier.limits.events.load(Ordering::SeqCst)),
             Self::Fanotify(registry, file) => fanotify_line(&registry.limits, *file),
             Self::Keys(limits, file) => keys_line(limits, *file),
-            Self::Kernel(ipc, file) => kernel_line(&*ipc.upgrade().ok_or(Errno::ENOENT)?, *file),
+            Self::Kernel(ipc, file) => kernel_line(&*ipc.now()?, *file),
             Self::Machine(machine, file) => machine.line(*file),
             Self::RtShare(processes, host, file) => {
                 let processes = processes.upgrade().ok_or(Errno(3))?;
@@ -3367,7 +3361,7 @@ impl Value {
     fn touched(&self) {
         match self {
             Self::Kernel(ipc, Kernel::ShmRmidForced) => {
-                if let Some(ipc) = ipc.upgrade() {
+                if let Ok(ipc) = ipc.now() {
                     ipc.shm.remove_orphans();
                 }
             }
@@ -3394,15 +3388,13 @@ impl Value {
     fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
         match self {
             Self::Mqueue(ipc, setting) => {
-                let ipc = ipc.upgrade().ok_or(Errno::ENOENT)?;
+                let ipc = ipc.now()?;
                 let (value, bounds) = setting.of(ipc.mq.limits());
                 let (parsed, consumed) = parse(buf, bounds)?;
                 value.store(parsed, Ordering::SeqCst);
                 Ok(consumed)
             }
-            Self::Kernel(ipc, file) => {
-                kernel_write(&*ipc.upgrade().ok_or(Errno::ENOENT)?, *file, buf)
-            }
+            Self::Kernel(ipc, file) => kernel_write(&*ipc.now()?, *file, buf),
             Self::Machine(machine, file) => machine.write(*file, buf),
             // `proc_dointvec_minmax` from 0 or 1 to `INT_MAX`.
             Self::Keys(limits, file) => {

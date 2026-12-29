@@ -13030,7 +13030,8 @@ impl FileHandle for MappedInode {
 }
 /// The descriptor `O_PATH` gives for a file whose own kind knows no such
 /// open, as the files of `/proc` do: only its path, with `file` for what
-/// `fstat` and the descriptor's link show of it.
+/// `fstat` and the descriptor's link show of it, and what a call that needs no
+/// open changes: its mode, owner, times and extended attributes.
 pub(crate) struct PathOnly {
     file: Shown,
     /// The open's, of which [`path_flags`] keeps four.
@@ -13046,7 +13047,7 @@ enum Shown {
 /// What keeps the mode, owner and time of a node that is not opened.
 enum Inode {
     Device(crate::devices::Node),
-    Slave(crate::pty::SlaveNode),
+    Slave(Arc<crate::pty::SlaveNode>),
 }
 impl PathOnly {
     fn of(file: Arc<dyn FileHandle>, flags: u32) -> Arc<dyn FileHandle> {
@@ -13135,21 +13136,30 @@ impl FileHandle for PathOnly {
         match &self.file {
             Shown::File(file) => file.set_mode(mode),
             Shown::Node(_, Inode::Device(node)) => node.set_mode(mode),
-            Shown::Node(_, Inode::Slave(slave)) => slave.change(Some(mode), None, None, None),
+            Shown::Node(_, Inode::Slave(slave)) => {
+                slave.change(Some(mode), None, None, None);
+                Ok(())
+            }
         }
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         match &self.file {
             Shown::File(file) => file.set_owner(uid, gid),
             Shown::Node(_, Inode::Device(node)) => node.set_owner(uid, gid),
-            Shown::Node(_, Inode::Slave(slave)) => slave.change(None, uid, gid, None),
+            Shown::Node(_, Inode::Slave(slave)) => {
+                slave.change(None, uid, gid, None);
+                Ok(())
+            }
         }
     }
     fn set_times(&self, atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
         match &self.file {
             Shown::File(file) => file.set_times(atime, mtime),
             Shown::Node(_, Inode::Device(node)) => node.set_times(mtime),
-            Shown::Node(_, Inode::Slave(slave)) => slave.change(None, None, None, mtime),
+            Shown::Node(_, Inode::Slave(slave)) => {
+                slave.change(None, None, None, mtime);
+                Ok(())
+            }
         }
     }
     fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
@@ -13171,14 +13181,14 @@ impl FileHandle for PathOnly {
     fn stat(&self) -> Result<FileStat, Errno> {
         let (opened, now) = match &self.file {
             Shown::File(file) => return file.stat(),
-            Shown::Node(opened, Inode::Device(node)) => (opened, Some(node.stat())),
+            Shown::Node(opened, Inode::Device(node)) => (opened, node.stat()),
             Shown::Node(opened, Inode::Slave(slave)) => (opened, slave.stat()),
         };
-        let now = now.unwrap_or(*opened);
         Ok(FileStat {
             mode: now.mode,
             uid: now.uid,
             gid: now.gid,
+            links: now.links,
             mtime_ns: now.mtime_ns,
             ..*opened
         })
@@ -16318,7 +16328,7 @@ fn open_path(
         let (stat, ..) = generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?;
         let node = match entry {
             crate::devices::Entry::Slave(Some(index)) => {
-                Inode::Slave(crate::pty::SlaveNode::of(c, index)?)
+                Inode::Slave(crate::pty::SlaveNode::named(c, index)?)
             }
             _ => Inode::Device(crate::devices::Node::new(entry, &c.files.dev_nodes)),
         };

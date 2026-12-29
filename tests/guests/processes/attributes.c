@@ -244,6 +244,8 @@ static int has(const char *path) {
     return r < 0 ? -errno : (int)r;
 }
 static void capability(const char *name, const char *path, const char *text) {
+    struct stat had, now;
+    int found = stat(path, &had);
     int fd = open(path, (text ? O_WRONLY : *name == 'd' ? O_RDONLY : O_RDWR) | O_NONBLOCK);
     printf("capability of %s: open %d", name, told(fd));
     if (fd < 0) {
@@ -289,6 +291,13 @@ static void capability(const char *name, const char *path, const char *text) {
         close(again);
     }
     say("drop", told(syscall(SYS_fremovexattr, fd, "security.capability")));
+    /* A truncation gave a file of the machine's a new time. */
+    if (*path == '/') {
+        const struct timespec times[2] = {had.st_atim, had.st_mtim};
+        say("time back", do_times(fd, NULL, times, 0));
+        say("differs", found || fstat(fd, &now) || now.st_mtim.tv_sec != had.st_mtim.tv_sec ||
+                           now.st_mtim.tv_nsec != had.st_mtim.tv_nsec);
+    }
     printf("\n");
     close(fd);
 }
@@ -308,6 +317,30 @@ static int files(void) {
     one(at("fifo O_PATH", "fifo", O_PATH));
     return 0;
 }
+/* A slave by an O_PATH descriptor, once its terminal has gone. */
+static void closed_terminal(void) {
+    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC), unlock = 0;
+    if (master < 0 || syscall(SYS_ioctl, master, 0x40045431, &unlock)) return;
+    int slave = (int)syscall(SYS_ioctl, master, 0x5441, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    int fd = path_only("closed terminal", slave).fd;
+    do_fchmod(slave, 0620);
+    for (int closed = 0; closed < 2; closed++) {
+        struct stat st = {0};
+        if (closed) {
+            close(master);
+            printf("terminal whose master closed: stat %d", told(fstat(slave, &st)));
+            printf(" mode %o links %d\n", st.st_mode, (int)st.st_nlink);
+            close(slave);
+        }
+        printf("terminal O_PATH, %s:", closed ? "closed" : "open");
+        say("stat", told(fstat(fd, &st)));
+        printf(" mode %o links %d", st.st_mode, (int)st.st_nlink);
+        say("chmod", told(syscall(SYS_fchmodat2, fd, "", closed ? 0640 : 0600, AT_EMPTY_PATH)));
+        say("stat", told(fstat(fd, &st)));
+        printf(" mode %o\n", st.st_mode);
+    }
+    close(fd);
+}
 /* Files that are the caller's own, though the kernel's. */
 static int own(void) {
     int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC), unlock = 0;
@@ -317,6 +350,7 @@ static int own(void) {
         do_fchmod(slave, 0620);
         one(path_only("terminal O_PATH", slave));
         one(of("terminal", slave));
+        closed_terminal();
     }
     one_without(at("task file", "/proc/self/comm", O_RDWR), SHOWS);
     one_without(at("task fd", "/proc/self/fd", O_RDONLY | O_DIRECTORY), SHOWS | PATH_BUT_ROOT);
@@ -365,6 +399,18 @@ static int sockets_names(void) {
     f.without = ALL_BUT_NEW;
     extended(&f, BY_FD);
     extended(&f, BY_LINK);
+    struct file only = path_only("socket O_PATH", sockets[0]);
+    snprintf(only.link, sizeof only.link, "/proc/self/fd/%d", only.fd);
+    only.without = ALL_BUT_NEW;
+    extended(&only, BY_LINK);
+    /* How many it takes that way. */
+    int taken = 0, answer = 0;
+    for (; taken < 300 && !answer; taken += !answer) {
+        char name[32];
+        snprintf(name, sizeof name, "user.%d", taken);
+        answer = told(syscall(SYS_setxattr, only.link, name, "abc", 3, 0));
+    }
+    printf("socket O_PATH takes %d, then %d\n", taken, answer);
     return 0;
 }
 static int nameless(void) {
@@ -372,6 +418,7 @@ static int nameless(void) {
     if (syscall(SYS_pipe2, pipes, O_CLOEXEC) || syscall(SYS_socketpair, 1, 1, 0, sockets)) return 1;
     one(of("pipe", pipes[0]));
     one_without(of("socket", sockets[0]), NEW_NAMES);
+    one_without(path_only("socket O_PATH", sockets[1]), NEW_NAMES);
     one(of("memfd", (int)syscall(SYS_memfd_create, "attributes", 1)));
     one(of("eventfd", (int)syscall(SYS_eventfd2, 0, O_CLOEXEC)));
     one(of("epoll", (int)syscall(SYS_epoll_create1, O_CLOEXEC)));
@@ -717,28 +764,46 @@ static int own_root(void) { return held(OWNER); }
 static int left_root(void) { return held(NESTED); }
 static int unkept(void) { return held(UNKEPT); }
 
-/* Shared memory that is attached keeps the IPC namespace of open settings, until it is detached. */
+/* Whether `listns` gives the IPC namespace of ID `id`. */
+static int space_listed(unsigned long id) {
+    unsigned long request[4] = {32, id - 1, CLONE_NEWIPC, 0}, first = 0;
+    long r = syscall(470, request, &first, 1, 0);
+    return r < 0 && errno != ENOENT ? -errno : r == 1 && first == id;
+}
+/* What is not a task keeps the IPC namespace of open settings, until it lets go: shared memory that is attached, and an
+   open file of /proc/sysvipc. */
 static int attached(void) {
     static const char *const files[] = {"/proc/sys/kernel/shmmax", "/proc/sys/fs/mqueue/msg_max"};
-    int fds[COUNT(files)];
-    if (unshare(CLONE_NEWIPC)) return 1;
-    void *at = shmat(shmget(IPC_PRIVATE, 4096, 0600), NULL, 0);
-    if (at == (void *)-1) return 2;
-    for (unsigned i = 0; i < COUNT(files); i++)
-        if ((fds[i] = open(files[i], O_RDWR)) < 0) return 3;
-    if (unshare(CLONE_NEWIPC)) return 4;
-    for (int detached = 0; detached < 2; detached++) {
-        /* One that ends does so a little later. */
-        if (detached ? shmdt(at) || gone(fds[0]) || gone(fds[1]) : usleep(300000)) return 5;
-        for (unsigned i = 0; i < COUNT(files); i++) {
-            char bytes[32];
-            printf("%s %s:", detached ? "detached" : "attached", files[i]);
-            say("read", told(pread(fds[i], bytes, sizeof bytes, 0)));
-            say("write", told(write(fds[i], "8192", 4)));
-            say("access", told(syscall(SYS_faccessat2, fds[i], "", W_OK, AT_EMPTY_PATH)));
-            say("times", do_times(fds[i], NULL, NULL, 0));
-            printf("\n");
+    static const char *const keepers[] = {"attached", "/proc/sysvipc/shm", "/proc/sysvipc/msg", "/proc/sysvipc/sem"};
+    for (unsigned keeper = 0; keeper < COUNT(keepers); keeper++) {
+        int fds[COUNT(files)], table = -1;
+        void *at = NULL;
+        unsigned long id = 0;
+        if (unshare(CLONE_NEWIPC)) return 1;
+        if (!keeper && (at = shmat(shmget(IPC_PRIVATE, 4096, 0600), NULL, 0)) == (void *)-1) return 2;
+        if (keeper && (table = open(keepers[keeper], O_RDONLY)) < 0) return 3;
+        for (unsigned i = 0; i < COUNT(files); i++)
+            if ((fds[i] = open(files[i], O_RDWR)) < 0) return 4;
+        int own = open("/proc/self/ns/ipc", O_RDONLY);
+        if (syscall(SYS_ioctl, own, 0x8008b70dul, &id)) return 5;
+        close(own);
+        printf("%s: listed %d\n", keepers[keeper], space_listed(id));
+        if (unshare(CLONE_NEWIPC)) return 6;
+        for (int ended = 0; ended < 2; ended++) {
+            /* One that ends does so a little later. */
+            if (ended ? (keeper ? close(table) : shmdt(at)) || gone(fds[0]) || gone(fds[1]) : usleep(300000)) return 7;
+            printf("%s%s: listed %d\n", keepers[keeper], ended ? " ended" : "", space_listed(id));
+            for (unsigned i = 0; i < COUNT(files); i++) {
+                char bytes[32];
+                printf("%s%s %s:", keepers[keeper], ended ? " ended" : "", files[i]);
+                say("read", told(pread(fds[i], bytes, sizeof bytes, 0)));
+                say("write", told(write(fds[i], "8192", 4)));
+                say("access", told(syscall(SYS_faccessat2, fds[i], "", W_OK, AT_EMPTY_PATH)));
+                say("times", do_times(fds[i], NULL, NULL, 0));
+                printf("\n");
+            }
         }
+        for (unsigned i = 0; i < COUNT(files); i++) close(fds[i]);
     }
     return 0;
 }

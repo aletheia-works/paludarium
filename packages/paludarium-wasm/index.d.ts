@@ -72,7 +72,10 @@ export interface Limits {
    * `ENOMEM`). What the host has for a TCP connection waits there while it
    * does not fit, but for 16 KiB of each connection; what came counts. A few
    * hundred KiB of a connection may wait outside the guest's sockets, not
-   * counted yet. File contents and pipe buffers are not counted.
+   * counted yet. The extended attributes of the kernel's own files (the
+   * nodes of `/dev`, `/sys` and pidfds) count as well, and one that does not
+   * fit ends its process too. File contents, other files' attributes and pipe
+   * buffers are not counted.
    */
   memory?: number;
 }

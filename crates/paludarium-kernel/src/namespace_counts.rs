@@ -13,12 +13,13 @@
 //! once the last hold goes:
 //!
 //! - the namespace itself, which the tasks in it, a descriptor of its file
-//!   in `/proc/<pid>/ns` and the namespaces made in it hold. A task lets go
+//!   in `/proc/<pid>/ns` and the namespaces made in it hold, and an IPC
+//!   namespace its attached shared memory and the open files of
+//!   `/proc/sysvipc` ([`crate::namespaces::Held`]). A task lets go
 //!   of all but its PID and user namespaces as it ends, and of those as it
 //!   is reaped;
 //! - a network namespace's sockets, through its network
 //!   ([`crate::inet::Network`]);
-//! - the mapped segments of an IPC namespace ([`crate::shm`]);
 //! - a detached mount tree (`fsmount`, `open_tree` with `OPEN_TREE_CLONE`),
 //!   which counts as a mount namespace until it is attached or goes.
 //!

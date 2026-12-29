@@ -219,10 +219,12 @@ impl Target {
             if d.file.as_any().is_some_and(|v| v.is::<crate::processes::PidFd>()))
     }
     /// Whether it is a socket of sockfs, and not the file one is bound to,
-    /// of which a descriptor is `O_PATH` (`/proc/self/fd` leads to it).
+    /// of which a descriptor is `O_PATH` (`/proc/self/fd` leads to it) and
+    /// has the path it was opened at. One by a socket's own link has none.
     fn on_sockfs(&self) -> bool {
         matches!(self, Self::File { d, stat }
-            if stat.mode & S_IFMT == S_IFSOCK && d.file.flags() & O_PATH == 0)
+            if stat.mode & S_IFMT == S_IFSOCK
+                && (d.file.flags() & O_PATH == 0 || d.path.is_empty()))
     }
     /// The namespaces of attributes its file system has
     /// (`xattr_resolve_name`'s handlers).

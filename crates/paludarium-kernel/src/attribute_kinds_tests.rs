@@ -630,8 +630,8 @@ fn directories_of_devices_change_by_an_empty_path() {
 }
 
 /// A change of owner takes the file capabilities of an open FIFO, which its
-/// node has. A write to a file of `/sys` leaves them, however it is made, and
-/// an emptying open takes them, with the memory they counted for.
+/// node has. `write` and `pwrite64` of a file of `/sys` leave them, and
+/// a truncation takes them, with the memory they counted for.
 #[test]
 fn file_capabilities_go_with_a_change_of_owner_or_size() {
     let mut e = Env::new();
@@ -662,9 +662,9 @@ fn file_capabilities_go_with_a_change_of_owner_or_size() {
     gives(&mut e, fifo);
     assert_eq!(e.call(93, [fifo, 0, 0, 0, 0]), 0);
     assert_eq!(has(&mut e, fifo), -61);
-    let path = "/sys/devices/system/cpu/cpu1/online";
+    let path = "/sys/kernel/time/aux_clocks/0/aux_clock_enable";
     let file = e.on(2, path, [1, 0]) as u64;
-    let text = e.put(7, "1");
+    let text = e.put(7, "0");
     for call in [1, 18] {
         gives(&mut e, file);
         assert_eq!(e.call(call, [file, text, 1, 0, 0]), 1);
@@ -693,6 +693,94 @@ fn file_capabilities_go_with_a_change_of_owner_or_size() {
     let name = e.put(6, "trusted.t");
     assert_eq!(e.call(199, [file, name, 0, 0, 0]), 0);
     assert!(all_free());
+}
+
+/// The slave of an open `O_PATH` descriptor keeps what was changed after its
+/// terminal has gone, and takes more; its number is free all the same.
+#[test]
+fn a_descriptor_of_a_slave_keeps_its_inode() {
+    let mut e = Env::new();
+    let master = e.on(2, "/dev/ptmx", [2, 0]) as u64;
+    e.m.write(GuestAddr(OUT), &0u32.to_le_bytes()).unwrap();
+    assert_eq!(e.call(16, [master, 0x4004_5431, OUT, 0, 0]), 0);
+    let fd = e.on(2, "/dev/pts/0", [0o10_000_000, 0]) as u64;
+    let chmod = |e: &mut Env, mode| {
+        let empty = e.put(0, "");
+        e.call(452, [fd, empty, mode, 0x1000, 0])
+    };
+    let mode = |e: &mut Env| {
+        assert_eq!(e.call(5, [fd, OUT, 0, 0, 0]), 0);
+        let mut b = [0; 12];
+        e.m.read(GuestAddr(OUT + 16), &mut b).unwrap();
+        // No name is left of it.
+        assert_eq!(b[..8], [0; 8]);
+        u32::from_le_bytes(b[8..].try_into().unwrap())
+    };
+    assert_eq!(chmod(&mut e, 0o600), 0);
+    assert_eq!(e.call(3, [master, 0, 0, 0, 0]), 0);
+    assert_eq!(mode(&mut e), 0o020_600);
+    // The next terminal takes the number, and is another.
+    let next = e.on(2, "/dev/ptmx", [2, 0]) as u64;
+    assert_eq!(e.call(16, [next, 0x8004_5430, OUT, 0, 0]), 0);
+    let mut number = [1; 4];
+    e.m.read(GuestAddr(OUT), &mut number).unwrap();
+    assert_eq!(number, [0; 4]);
+    assert_eq!(chmod(&mut e, 0o640), 0);
+    assert_eq!(mode(&mut e), 0o020_640);
+    assert_eq!(e.on(4, "/dev/pts/0", [OUT, 0]), 0);
+    let mut b = [0; 4];
+    e.m.read(GuestAddr(OUT + 24), &mut b).unwrap();
+    assert_eq!(u32::from_le_bytes(b), 0o020_620);
+}
+
+/// A socket has the names and the limits of a socket through the link of an
+/// `O_PATH` descriptor of it too.
+#[test]
+fn a_socket_by_the_link_of_an_o_path_descriptor_is_one() {
+    let mut e = Env::new();
+    let socket = e.call(41, [1, 1, 0, 0, 0]) as u64;
+    let link = e.put(0, &format!("/proc/self/fd/{socket}"));
+    let fd = e.call(2, [link, 0o10_000_000, 0, 0, 0]);
+    assert!(fd >= 0, "{fd}");
+    let link = e.put(0, &format!("/proc/self/fd/{fd}"));
+    let value = e.put(7, "abc");
+    let trusted = e.put(6, "trusted.t");
+    assert_eq!(e.call(188, [link, trusted, value, 3, 0]), -95);
+    for n in 0..129 {
+        let name = e.put(6, &format!("user.{n}"));
+        let set = e.call(188, [link, name, value, 3, 0]);
+        assert_eq!(set, if n < 128 { 0 } else { -28 }, "{n}");
+    }
+}
+
+/// An open file of `/proc/sysvipc` keeps the IPC namespace of an open setting
+/// as attached shared memory does, and `listns` leaves out one that only
+/// either keeps.
+#[test]
+fn an_open_table_keeps_the_namespace_of_an_open_setting() {
+    const NEWIPC: u64 = 0x0800_0000;
+    let mut e = Env::new();
+    let listed = |e: &mut Env| {
+        // `struct ns_id_req`: its size, none before, IPC namespaces.
+        let words = [32u64, 0, NEWIPC, 0];
+        let request: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        e.m.write(GuestAddr(OUT), &request).unwrap();
+        e.call(470, [OUT, OUT + 64, 16, 0, 0])
+    };
+    let before = listed(&mut e);
+    assert!(before >= 1, "{before}");
+    for table in ["shm", "msg", "sem"] {
+        assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+        assert_eq!(listed(&mut e), before + 1);
+        let table = e.on(2, &format!("/proc/sysvipc/{table}"), [0, 0]) as u64;
+        let setting = e.on(2, "/proc/sys/kernel/shmmax", [2, 0]) as u64;
+        assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+        // The caller's own alone.
+        assert_eq!(listed(&mut e), before + 1);
+        assert!(e.call(17, [setting, OUT, 32, 0, 0]) > 0);
+        assert_eq!(e.call(3, [table, 0, 0, 0, 0]), 0);
+        assert_eq!(e.call(17, [setting, OUT, 32, 0, 0]), -2);
+    }
 }
 
 /// A segment of shared memory that is attached keeps the IPC namespace of an

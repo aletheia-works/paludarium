@@ -768,17 +768,17 @@ fn msgctl(c: &Context<'_>, id: i32, cmd: i32, buf: u64) -> Result<u64, Errno> {
 /// namespace shows them.
 pub(crate) fn proc_file(c: &Context<'_>, flags: u32) -> crate::seq::SeqFile {
     let records = ProcRecords {
-        queues: queues(c),
+        ipc: crate::namespaces::Held::new(&c.group.namespaces(c.tid).ipc),
         space: c.pid_space(),
         user: c.process.credentials.user.clone(),
     };
     crate::seq::SeqFile::open(Box::new(records), flags)
 }
 /// What `/proc/sysvipc/msg` shows, as Linux's `ipc_proc_iter` holds it
-/// from the open: the queues of an IPC namespace, and the PID and user
+/// from the open: the IPC namespace of the queues, and the PID and user
 /// namespaces they are shown in.
 struct ProcRecords {
-    queues: Queues,
+    ipc: crate::namespaces::Held,
     space: std::sync::Arc<crate::namespaces::Namespace>,
     user: crate::users::UserNs,
 }
@@ -787,7 +787,7 @@ impl crate::seq::Records for ProcRecords {
         const HEADER: &str = "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n";
         let (space, user) = (&self.space, &self.user);
         let (kind, group) = (crate::users::Ids::User, crate::users::Ids::Group);
-        let table = self.queues.lock();
+        let table = self.ipc.msg.lock();
         Ok(ipc::proc_record(&table.queues, HEADER, index, |queue| {
             let perm = &queue.perm;
             format!(

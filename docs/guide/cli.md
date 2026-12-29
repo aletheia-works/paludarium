@@ -70,8 +70,10 @@ paludarium [--env KEY=VALUE]... [--mount HOST:GUEST]... [--no-jit] [--jit[=N]] [
   the same way (for `AF_MCTP` and `AF_NETLINK` it fails with `ENOMEM`). What
   the host has for a TCP connection waits there while it does not fit, but for
   16 KiB of each connection; what came counts, so a small limit can end a
-  program with many connections ([Limitations](./limitations)). File contents
-  and pipe buffers are not counted.
+  program with many connections ([Limitations](./limitations)). The extended
+  attributes of the kernel's own files (the nodes of `/dev`, `/sys` and pidfds)
+  count as well, and one that does not fit ends its process too. File contents,
+  other files' attributes and pipe buffers are not counted.
 - Without these options only the guest's own limits hold, which its root can
   raise, and memory has none.
 - `--allow-net HOST[:PORT]` (or `--allow-net=HOST[:PORT]`) lets the guest

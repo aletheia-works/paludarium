@@ -1013,16 +1013,16 @@ fn semid_ds(set: &Set, user: &crate::namespaces::Namespace) -> [u8; DS_SIZE] {
 /// user namespace shows them.
 pub(crate) fn proc_file(c: &Context<'_>, flags: u32) -> crate::seq::SeqFile {
     let records = ProcRecords {
-        sets: sets(c),
+        ipc: crate::namespaces::Held::new(&c.group.namespaces(c.tid).ipc),
         user: c.process.credentials.user.clone(),
     };
     crate::seq::SeqFile::open(Box::new(records), flags)
 }
 /// What `/proc/sysvipc/sem` shows, as Linux's `ipc_proc_iter` holds it
-/// from the open: the sets of an IPC namespace, and the user namespace
+/// from the open: the IPC namespace of the sets, and the user namespace
 /// they are shown in.
 struct ProcRecords {
-    sets: Sets,
+    ipc: crate::namespaces::Held,
     user: crate::users::UserNs,
 }
 impl crate::seq::Records for ProcRecords {
@@ -1030,7 +1030,7 @@ impl crate::seq::Records for ProcRecords {
         const HEADER: &str = "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n";
         let user = &self.user;
         let (kind, group) = (crate::users::Ids::User, crate::users::Ids::Group);
-        let table = self.sets.lock();
+        let table = self.ipc.sem.lock();
         Ok(ipc::proc_record(&table.sets, HEADER, index, |set| {
             let perm = &set.perm;
             format!(

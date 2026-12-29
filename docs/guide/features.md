@@ -364,7 +364,8 @@ kernel.
   value when the reader's namespace maps that root to an ID other than 0, a
   revision 2 one when it is root there or above, and `EOVERFLOW` otherwise.
   A write or truncation of the file, and a `chown` of anything but a
-  directory, takes them away, whoever does it. `execve` gives them to the
+  directory, takes them away, whoever does it, but a write to a file of `/sys`
+  leaves them. `execve` gives them to the
   program it runs (see the credentials below).
 
 - `user.*` attributes are for regular files, directories and sockets

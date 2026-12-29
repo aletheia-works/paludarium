@@ -15,8 +15,8 @@ use crate::namespace_counts::{Counted, Ledger};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 pub(crate) const CLONE_NEWTIME: u64 = 0x80;
 pub(crate) const CLONE_NEWNS: u64 = 0x2_0000;
@@ -291,6 +291,49 @@ pub(crate) struct Namespace {
     /// Its place in the counts of its maker's namespaces; a first one, which
     /// nobody made, has none.
     counted: Option<Arc<Counted>>,
+    /// How many [`Held`] there are of it.
+    held: AtomicUsize,
+}
+
+/// A namespace that something other than a task, a descriptor of its own file
+/// or a namespace in it keeps: attached shared memory and an open file of
+/// `/proc/sysvipc` keep their IPC namespace (`get_ipc_ns`). It lives on and
+/// counts for its maker, but no one can enter it, so that `listns` leaves it
+/// out once nothing else keeps it. What only looks at one has a [`Seen`].
+#[derive(Debug)]
+pub(crate) struct Held(Arc<Namespace>);
+impl Held {
+    pub(crate) fn new(namespace: &Arc<Namespace>) -> Self {
+        namespace.held.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(namespace))
+    }
+}
+impl std::ops::Deref for Held {
+    type Target = Namespace;
+    fn deref(&self) -> &Namespace {
+        &self.0
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.held.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+/// A namespace that this does not keep, as an open file of `/proc/sys` does
+/// not: once the last that does lets go, it is not there (`ENOENT`).
+#[derive(Clone, Debug)]
+pub(crate) struct Seen(Weak<Namespace>);
+impl Seen {
+    pub(crate) fn new(namespace: &Arc<Namespace>) -> Self {
+        Self(Arc::downgrade(namespace))
+    }
+    /// The namespace, for as long as one call looks at it.
+    pub(crate) fn now(&self) -> Result<Arc<Namespace>, Errno> {
+        self.0.upgrade().ok_or(Errno::ENOENT)
+    }
+    pub(crate) fn gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
 }
 /// A time namespace's own page of `[vvar]`, once made.
 #[derive(Default)]
@@ -428,6 +471,7 @@ impl Namespace {
             offsets: TimeOffsets::default(),
             vvar: TimePage::default(),
             counted,
+            held: AtomicUsize::new(0),
         })
     }
     /// The first user namespace ([`crate::users::first`]).
@@ -463,6 +507,7 @@ impl Namespace {
             offsets: TimeOffsets::default(),
             vvar: TimePage::default(),
             counted,
+            held: AtomicUsize::new(0),
         })
     }
     /// Its ID (`ns_id`), which no other namespace of any kind has had.
@@ -944,7 +989,7 @@ pub(crate) struct Namespaces {
     /// The first namespaces, which never end, and every other one made from
     /// them, which all of them share (`ns_unified_root`).
     first: Arc<[Arc<Namespace>; 8]>,
-    made: Arc<Mutex<Vec<std::sync::Weak<Namespace>>>>,
+    made: Arc<Mutex<Vec<Weak<Namespace>>>>,
     /// How many of them each user made, which all of them share.
     pub ledger: Arc<Ledger>,
 }
@@ -1051,7 +1096,8 @@ impl Namespaces {
         made.retain(|ns| ns.strong_count() > 0);
         made.push(Arc::downgrade(new));
     }
-    /// The namespaces there are, in the order of their IDs.
+    /// The namespaces there are, in the order of their IDs, but those only a
+    /// [`Held`] keeps.
     pub(crate) fn all(&self) -> Vec<Arc<Namespace>> {
         // Let go of outside the lock: the last holder of one ends it.
         let made: Vec<_> = self
@@ -1059,10 +1105,15 @@ impl Namespaces {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(Weak::upgrade)
             .collect();
+        // Besides the one here.
+        let kept = |ns: &Arc<Namespace>| Arc::strong_count(ns) - 1;
+        let made = made
+            .into_iter()
+            .filter(|ns| kept(ns) > ns.held.load(Ordering::SeqCst));
         // A mount or network namespace being made has no ID yet.
-        let made = made.into_iter().filter(|ns| ns.id() != 0);
+        let made = made.filter(|ns| ns.id() != 0);
         let mut all: Vec<_> = self.first.iter().cloned().chain(made).collect();
         all.sort_by_key(|ns| ns.id());
         all

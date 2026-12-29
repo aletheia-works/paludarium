@@ -3362,6 +3362,40 @@ mod tests {
         }
     }
 
+    /// A thread goes on from a stop with the wake-up of an interrupt that came
+    /// in it, so that it stops again though it makes no call.
+    #[test]
+    fn an_interrupt_in_a_stop_wakes_the_thread_after_it() {
+        for interrupts in [false, true] {
+            let mut kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+            let mut thread = Thread::new(1, CpuState::default());
+            let (group, inbox) = (kernel.group.clone(), Arc::clone(&kernel.inbox));
+            group.register(1, Arc::clone(&inbox));
+            let credentials = TracerCredentials {
+                credentials: crate::credentials::Credentials::default(),
+                _keyrings: crate::keys::Keyrings::default(),
+            };
+            let begun = (kernel.processes).trace(1, 1, &group, (9, 9, credentials), true, 0);
+            let (trace, processes) = (begun.unwrap(), Arc::clone(&kernel.processes));
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let traces = &processes.traces;
+                    while !traces.in_stop(1) {
+                        std::thread::yield_now();
+                    }
+                    if interrupts {
+                        assert_eq!(traces.interrupt(trace), Some(true));
+                    }
+                    traces.with(trace, |_, t| t.stop.as_mut().unwrap().resumed = Some(0));
+                    processes.changed().notify();
+                });
+                let mut restart = Restart::default();
+                kernel.ptrace_stop(&mut thread, 10, false, 0, None, &mut restart);
+            });
+            assert_eq!(inbox.interrupted(), interrupts);
+        }
+    }
+
     /// A trace is of the thread it was asked for: one whose number an
     /// `execve` changed since is not traced by the old one, nor is the
     /// thread that has it now.

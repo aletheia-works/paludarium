@@ -605,6 +605,12 @@ pub trait FileHandle: Send + Sync {
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         None
     }
+    /// The directories above it that were removed since it was opened, which
+    /// no path leads to any more: how many names above the file each is (1 for
+    /// the one it was in), and its device and inode.
+    fn removed_above(&self) -> Vec<(usize, (u64, u64))> {
+        Vec::new()
+    }
     /// The device of the mount it was opened on, which stays its own once
     /// that mount is gone from its place; none if it does not know.
     fn mount_device(&self) -> Option<u64> {

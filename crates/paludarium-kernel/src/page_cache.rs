@@ -198,6 +198,9 @@ pub(crate) struct Place {
     /// The file system that resolves the path, until it has.
     unresolved: Option<Arc<dyn FileSystem>>,
     unlinked: bool,
+    /// The directories above it that a removal, or a rename onto one, took away
+    /// ([`FileHandle::removed_above`]).
+    removed: Vec<(usize, Key)>,
     /// Where it was named from once a rename through another mount moved
     /// it out of the root of the mount it was opened through, which Linux's
     /// `d_path` names `/` until a rename brings it back. `path` goes on
@@ -237,6 +240,7 @@ impl Place {
             path: path.to_vec(),
             unresolved: Some(Arc::clone(fs)),
             unlinked: false,
+            removed: Vec::new(),
             out: None,
             detached: None,
             table: None,
@@ -366,6 +370,12 @@ impl Place {
             }
         }
     }
+    /// Keeps that the directory `key`, with `rest` below it to this place, was
+    /// removed.
+    fn lost_above(&mut self, rest: &[u8], key: Key) {
+        let names = rest.iter().filter(|&&b| b == b'/').count();
+        self.removed.push((names, key));
+    }
     /// Resolves the symbolic links of the path, the first time.
     fn resolve(&mut self) {
         if let Some(fs) = self.unresolved.take()
@@ -483,6 +493,17 @@ struct Moving {
     /// The renamed entries in their file system, where this kernel knows
     /// them.
     rename: Option<(paludarium_vfs::Place, paludarium_vfs::Place)>,
+    /// The file at the new name before the rename, if one.
+    replaced: Option<Key>,
+}
+/// The places a removal looked at: those of the removed name, those below a
+/// removed directory, of files with no name in it, with the names from there,
+/// and the file it was.
+#[derive(Default)]
+struct Removing {
+    at: Vec<Arc<Mutex<Place>>>,
+    below: Vec<(Arc<Mutex<Place>>, Vec<u8>)>,
+    key: Option<Key>,
 }
 
 /// `path` with `prefix` taken off its front, where `prefix` is `path` or one
@@ -1024,7 +1045,12 @@ impl PageCaches {
         {
             return None;
         }
-        Some(Moving { places, rename })
+        let replaced = key(&**fs, &new_entry);
+        Some(Moving {
+            places,
+            rename,
+            replaced,
+        })
     }
     /// The places an unlink or `rmdir` of `path` in `fs`, a root of
     /// `whole`, removes the name of: those at the removed entry as the
@@ -1032,20 +1058,21 @@ impl PageCaches {
     /// mount there shows that entry (the same file system and path in it,
     /// and still the same file), as Linux's `d_delete` unhashes the one
     /// dentry every mount shows. A place opened by another hard link of
-    /// the file is another dentry, and keeps its name. Locks are taken as
+    /// the file is another dentry, and keeps its name. With them, those of
+    /// files without a name in a removed directory. Locks are taken as
     /// [`Self::before_rename`] takes them.
     fn before_unlink(
         &self,
         fs: &Arc<dyn FileSystem>,
         whole: &Arc<dyn FileSystem>,
         path: &[u8],
-    ) -> Vec<Arc<Mutex<Place>>> {
+    ) -> Removing {
         let all = self.places_on();
         if all.is_empty() {
-            return Vec::new();
+            return Removing::default();
         }
         let Some(entry) = entry_path(&**fs, path) else {
-            return Vec::new();
+            return Removing::default();
         };
         let key = |fs: &dyn FileSystem, path: &[u8]| {
             let (stat, device) = fs.metadata_on(path, false).ok()?;
@@ -1085,16 +1112,27 @@ impl PageCaches {
             });
             own.into_iter().chain(leads).collect::<Vec<_>>()
         }];
-        let mut places = self.by_view(all, whole, here.as_ref(), &mut entries, shown);
-        places.retain(|(place, index, on)| {
-            let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-            // One out of its mount is where another shows it.
-            let on = on.filter(|_| place.out.is_none());
-            entries[*index]
-                .iter()
-                .any(|lead| lead.at == place.path && lead.of(on, false))
-        });
-        places.into_iter().map(|(place, ..)| place).collect()
+        let mut removing = Removing::default();
+        for (place, index, on) in self.by_view(all, whole, here.as_ref(), &mut entries, shown) {
+            let rest = {
+                let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+                // One out of its mount is where another shows it.
+                let on = on.filter(|_| place.out.is_none());
+                entries[index]
+                    .iter()
+                    .filter(|lead| lead.of(on, false))
+                    .find_map(|lead| below(&place.path, &lead.at).map(<[u8]>::to_vec))
+            };
+            match rest {
+                Some(rest) if rest.is_empty() => removing.at.push(place),
+                Some(rest) => removing.below.push((place, rest)),
+                None => {}
+            }
+        }
+        if !removing.below.is_empty() {
+            removing.key = key(&**fs, &entry_path(&**fs, path).unwrap_or_default());
+        }
+        removing
     }
     /// `d_move` (`d_exchange` with `RENAME_EXCHANGE`) of the descriptions
     /// at the old entry and below it to the new one, as the file system
@@ -1102,7 +1140,14 @@ impl PageCaches {
     /// opened through where that does not show the new one; one at the new
     /// entry that the rename replaced is unlinked, keeping its name. One
     /// out of its mount that comes back under its root is at it again.
-    fn renamed(Moving { places, rename }: &Moving, exchange: bool) {
+    fn renamed(
+        Moving {
+            places,
+            rename,
+            replaced,
+        }: &Moving,
+        exchange: bool,
+    ) {
         use paludarium_vfs::Shown;
         // Where the rename takes a place in the file system: under the old
         // entry to the new, and for an exchange the other way too.
@@ -1147,6 +1192,8 @@ impl PageCaches {
                     }
                 } else if rest.is_empty() {
                     place.unlinked = true;
+                } else if let Some(key) = replaced {
+                    place.lost_above(&rest, *key);
                 }
             }
             // The root of the mount it left moves as a directory, and the
@@ -2486,6 +2533,15 @@ impl FileHandle for CoherentFile {
         };
         Some(Place::name(place))
     }
+    fn removed_above(&self) -> Vec<(usize, (u64, u64))> {
+        match &self.device {
+            Device::Mount(_, _, place, ..) => {
+                let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+                place.removed.clone()
+            }
+            Device::Fixed(_) => Vec::new(),
+        }
+    }
     fn out_of_mount(&self) -> bool {
         match &self.device {
             Device::Mount(_, _, place, ..) => Place::is_out(place),
@@ -3056,11 +3112,19 @@ impl HostFs for CoherentFs {
         self.inner.unlink(path, directory)?;
         self.name_gone(ending);
         // `d_delete`: an open description's dentry stays, unhashed.
-        for place in &places {
+        for place in &places.at {
             place
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .unlinked = true;
+        }
+        if let Some(key) = places.key {
+            for (place, rest) in &places.below {
+                place
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .lost_above(rest, key);
+            }
         }
         if let Some(removed) = removed {
             notify.unlinked(&removed, directory, &|key| self.caches.held(key));

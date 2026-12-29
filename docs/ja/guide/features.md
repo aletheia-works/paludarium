@@ -538,8 +538,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   0 で、ディレクトリに項目はなく、`/proc/self/fd` のリンクは
   `<ディレクトリ>/#<inode> (deleted)` と読めます。`linkat` は、`AT_EMPTY_PATH` か、
   `AT_SYMLINK_FOLLOW` でそのリンクを通して名前を付けます。`O_EXCL` で作ったものと、付けた名前を
-  また消したものは `ENOENT` です。このとき、ほかのファイルと同じように、Landlock、ディレクトリの
-  許可、ファイル自身のフラグを確かめます。`AT_EMPTY_PATH` では、今のスレッドと違う資格情報で開いた
+  また消したものは `ENOENT` です。`linkat` は、名前を付ける前に、ほかのファイルと同じように、
+  Landlock、ディレクトリの許可、ファイル自身のフラグを確かめます。Landlock の規則は、ファイルを
+  作ったディレクトリのもの（後で移動、削除、置き換えられても同じ）と、ファイル自身のものです。
+  `AT_EMPTY_PATH` では、今のスレッドと違う資格情報で開いた
   ディスクリプタ（`fork` の前の親や、資格情報を変える前のスレッドが開いたもの）は、
   `CAP_DAC_READ_SEARCH` がなければ `ENOENT` です。Linux が開いたファイルの資格情報と
   スレッドの資格情報を比べるのと同じです。ホストのディレクトリでは、Linux のホストはホスト自身の
@@ -9464,7 +9466,8 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   ファイルの権利を扱わない層は、`REFER` を求めません。リンクと名前の変更では、名前そのものの
   確認（`ENOENT`、`EEXIST`）の後、ディレクトリへの許可の確認の前に、これらを確かめます。
   Linux の `security_path_link` と `security_path_rename` が、`vfs_link` と `vfs_rename` の
-  確認より前にあるのと同じです。
+  確認より前にあるのと同じです。ただし、`/dev` と `/dev/pts` にあるカーネル自身の名前どうしの
+  リンクは、Linux では先に Landlock を確かめますが、ここではその前に `EPERM` です。
   TCP のソケットの `bind` にはそのポートの `LANDLOCK_ACCESS_NET_BIND_TCP` が、`connect`
   には `CONNECT_TCP` が要ります。その前に、Linux と同じくアドレスを確かめます。
   `AF_UNSPEC` への `connect` は確かめません。UDP のソケットの `bind` には

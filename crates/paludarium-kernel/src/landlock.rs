@@ -288,7 +288,7 @@ fn upwards(path: Route) -> impl Iterator<Item = Route> {
 }
 
 /// How a check names the object at a resolved path.
-type Identity<'a> = &'a dyn Fn(&Route) -> Option<Object>;
+pub(crate) type Identity<'a> = &'a dyn Fn(&Route) -> Option<Object>;
 
 /// `request` on the file or directory at the resolved path `path`, `EACCES`
 /// when a layer does not allow it.
@@ -545,6 +545,8 @@ impl Move {
 /// One of the two names of a move between directories.
 struct End<'a> {
     path: &'a Route,
+    /// What is at the path and above it.
+    identity: Identity<'a>,
     /// The rights to make and remove names that the move needs in its
     /// directory.
     needs: u64,
@@ -584,38 +586,72 @@ pub(crate) fn moved(
     }
     let from = End {
         path: old,
+        identity: &identity,
         needs: leaving,
         leaves: Some(old_stat),
     };
     let to = End {
         path: new,
+        identity: &identity,
         needs: arriving,
         leaves: new_stat.filter(|_| how == Move::Exchange),
     };
     let mount = c.files.fs().mount_root(&parent(new));
-    between(domain, &identity, &mount, &from, &to)
+    between(domain, &mount, &from, &to)
+}
+
+/// [`moved`] for a link that gives a name to the open file of status `stat`,
+/// which its own path `old` need not lead to: `was` tells what it is, and what
+/// the directories above it are, wherever they went or if they are gone.
+pub(crate) fn named(
+    c: &Context<'_>,
+    (old, was, stat): (&Route, Identity<'_>, &FileStat),
+    new: &Route,
+) -> Result<(), Errno> {
+    let landlock = &c.process.credentials.landlock;
+    let Some(domain) = landlock.on_files() else {
+        return Ok(());
+    };
+    let needs = make_access(stat.mode, stat.rdev);
+    let identity = |p: &Route| crate::files::identity(c, p);
+    // The same directory, not another of the same path.
+    let into = parent(new);
+    let same = match (was(&parent(old)), identity(&into)) {
+        (Some(from), Some(to)) => from == to,
+        _ => parent(old) == into,
+    };
+    if same {
+        return check_with(landlock, &identity, &into, needs);
+    }
+    let from = End {
+        path: old,
+        identity: was,
+        needs: 0,
+        leaves: Some(stat),
+    };
+    let to = End {
+        path: new,
+        identity: &identity,
+        needs,
+        leaves: None,
+    };
+    between(domain, &c.files.fs().mount_root(&into), &from, &to)
 }
 
 /// A move between the directories of `a` and `b`, on the mount at `mount`.
 /// Each directory has to allow what the move needs there (`EACCES`). Then
 /// each has to allow `REFER`, and no file may gain a right by the move: else
 /// it is `EXDEV`, on which a program copies the file instead.
-fn between(
-    domain: &Domain,
-    identity: Identity<'_>,
-    mount: &[u8],
-    a: &End<'_>,
-    b: &End<'_>,
-) -> Result<(), Errno> {
+fn between(domain: &Domain, mount: &[u8], a: &End<'_>, b: &End<'_>) -> Result<(), Errno> {
     // What the rules on the root allow does not say that a file on another
     // mount had a right, so it is apart from what those below it allow.
     let root = Route::from_root("/");
     let below = |end: &End<'_>| {
         let places = upwards(parent(end.path)).filter(|p| *p != b"/" || mount == b"/");
-        domain.rights(identity, places, FS)
+        domain.rights(end.identity, places, FS)
     };
     let (at_a, at_b) = (below(a), below(b));
-    let top = domain.rights(identity, std::iter::once(root), FS);
+    let top = domain.rights(b.identity, std::iter::once(root), FS);
     let allowed = |below: &[u64]| below.iter().zip(&top).fold(FS, |all, (x, y)| all & (x | y));
     let (all_a, all_b) = (allowed(&at_a), allowed(&at_b));
     if a.needs & !all_a | b.needs & !all_b != 0 {
@@ -629,7 +665,7 @@ fn between(
     let gains = |end: &End<'_>, here: &[u64], there: &[u64]| {
         end.leaves.is_some_and(|stat| {
             let counts = if is_directory(stat) { FS } else { ACCESS_FILE };
-            let own = domain.rights(identity, std::iter::once(end.path.clone()), FS);
+            let own = domain.rights(end.identity, std::iter::once(end.path.clone()), FS);
             let had = here.iter().zip(&own).map(|(x, y)| x | y);
             there.iter().zip(had).any(|(t, h)| t & !h & counts != 0)
         })

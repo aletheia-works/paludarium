@@ -623,7 +623,8 @@ kernel.
   `AT_EMPTY_PATH`, or through that link with `AT_SYMLINK_FOLLOW`, unless it
   was made with `O_EXCL` or its name was removed again (`ENOENT`), and asks
   Landlock, the permissions of the directory and the file's own flags as for
-  any other file. With
+  any other file. Landlock's rules are those of the directory the file was made
+  in, also once that was moved, removed or replaced, and of the file itself. With
   `AT_EMPTY_PATH` a descriptor opened with other credentials than the
   thread's now, by a parent before `fork` or before the thread changed
   them, links only with `CAP_DAC_READ_SEARCH` (`ENOENT`), as Linux compares
@@ -11329,7 +11330,8 @@ one only with an `--allow-net`.
   link or rename meets these checks after its names' own (`ENOENT`, `EEXIST`)
   and before the caller's permissions on the directories, as Linux's
   `security_path_link` and `security_path_rename` come before `vfs_link`'s and
-  `vfs_rename`'s. A TCP
+  `vfs_rename`'s; a link between two of the kernel's own names in `/dev` or
+  `/dev/pts` is `EPERM` before them here, where Linux asks Landlock first. A TCP
   socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
   `connect` `CONNECT_TCP` for the port, with Linux's checks of the address
   first; `connect` to `AF_UNSPEC` is not checked. A UDP socket's `bind` needs

@@ -60,7 +60,7 @@ class PackageTests(unittest.TestCase):
         return package.inspect_npm(self.path, expected)
 
     def test_valid_npm(self):
-        self.assertEqual(len(self.inspect()["files"]), 15)
+        self.assertEqual(len(self.inspect()["files"]), 16)
 
     def test_jit_support_missing(self):
         del self.files["jit-support.mjs"]

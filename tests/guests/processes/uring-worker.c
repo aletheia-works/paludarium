@@ -192,8 +192,10 @@ static void full(unsigned room, unsigned how) {
     unsigned was = ready(&r);
     while (ready(&r)) reap(&r);
     long flushed = result(syscall(SYS_io_uring_enter, r.fd, 0L, 0L, 1L, NULL, 0L));
+    long later = counted(efd, how, 0);
+    unsigned left = ready(&r);
     printf("room for %u%s: gave %ld, %ld, counted %ld, ready %u, then %ld, counted %ld, ready %u\n", room,
-           how ? " (defer)" : "", gave, got, first, was, flushed, counted(efd, how, 0), ready(&r));
+           how ? " (defer)" : "", gave, got, first, was, flushed, later, left);
     close(efd);
     close(r.fd);
 }
@@ -208,9 +210,10 @@ static void message(unsigned from, unsigned to, int flags) {
                           syscall(SYS_io_uring_register, b.fd, 7L, &efds[1], 1L) != 0);
     push(&a, (struct sqe){.opcode = MSG_RING, .flags = (uint8_t)flags, .fd = b.fd, .off = 9, .len = 7});
     long gave = enter(&a, 1, 1), there = enter(&b, 0, 1);
+    int res = reap(&a), sent = reap(&b);
+    long own = counted(efds[0], from, flags != 0), its = counted(efds[1], to, flags != 0);
     printf("message%s to a ring%s, %d: gave %ld, %ld, result %d, sent %d, counted %ld, %ld\n", from ? " (defer)" : "",
-           to ? " (defer)" : "", flags, gave, there, reap(&a), reap(&b), counted(efds[0], from, flags != 0),
-           counted(efds[1], to, flags != 0));
+           to ? " (defer)" : "", flags, gave, there, res, sent, own, its);
     close(efds[0]), close(efds[1]), close(a.fd), close(b.fd);
 }
 

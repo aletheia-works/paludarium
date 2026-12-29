@@ -12808,9 +12808,7 @@ impl LinkPath {
         };
         match own_entry(c, p) {
             Some(crate::proc::OwnEntry::Descriptor(n)) => {
-                let d = c
-                    .files
-                    .starting_descriptor(u64::from(n))
+                let d = staying(|| c.files.starting_descriptor(u64::from(n)))
                     .map_err(|_| Errno::ENOENT)?;
                 return Ok(Some(Self {
                     stat: crate::proc::link_stat(d.file.flags()),
@@ -18472,6 +18470,12 @@ fn enter_own(d: &Descriptor) {
         crate::proc_mounts::restore(d.proc_view.clone());
     }
 }
+/// `look`, which takes an open file by its number in a name of `fd` or
+/// `fdinfo`: the call stays in the proc file system the name is of, and only
+/// one that follows the link goes on in that of the file.
+fn staying<T>(look: impl FnOnce() -> T) -> T {
+    crate::proc_mounts::viewing(crate::proc_mounts::current(), look)
+}
 /// Where the file descriptor `d` holds is reached: by the path that still
 /// names it, or through the descriptor itself.
 fn descriptor_followed(files: &Files, d: Descriptor) -> Result<Followed, Errno> {
@@ -20588,10 +20592,7 @@ fn other_generated_stat(
         crate::proc::OwnEntry::DescriptorInfos => crate::proc::directory_stat(),
         // As Linux's, of size 0, while the descriptor is open.
         crate::proc::OwnEntry::DescriptorInfo(n) => {
-            // The call stays in the proc file system `path` is of.
-            let here = crate::proc_mounts::current();
-            let file = crate::proc_mounts::viewing(here, || c.files.file_of(u64::from(n)));
-            if file.is_err() {
+            if staying(|| c.files.file_of(u64::from(n))).is_err() {
                 proc_name_gone(c, path);
                 return None;
             }
@@ -20616,17 +20617,15 @@ fn other_generated_stat(
         | crate::proc::OwnEntry::NumaMaps => crate::proc::stat(0),
         crate::proc::OwnEntry::Pagemap => crate::proc::private_stat(0),
         crate::proc::OwnEntry::Descriptor(n) => {
-            // The link itself is of the proc file system `path` is of.
-            let here = crate::proc_mounts::current();
-            let d = c.files.starting_descriptor(u64::from(n)).ok()?;
             if follow {
+                let d = c.files.starting_descriptor(u64::from(n)).ok()?;
                 return Some((
                     descriptor_stat(c, &d).ok()?,
                     descriptor_device(c, &d),
                     descriptor_block_size(c, &d),
                 ));
             }
-            crate::proc_mounts::restore(here);
+            let d = staying(|| c.files.starting_descriptor(u64::from(n))).ok()?;
             crate::proc::link_stat(d.file.flags())
         }
     };

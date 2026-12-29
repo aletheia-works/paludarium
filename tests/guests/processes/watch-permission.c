@@ -238,6 +238,62 @@ static void of_settings(const char *who, int user, unsigned capabilities) {
     waitpid(pid, NULL, 0);
     for (int i = 0; i < 5; i++) close(fds[i]);
 }
+/* An own `fd` and `fdinfo`, looked up and opened by name, are the same file
+   whichever proc file system the file their number holds is of. */
+static void of_own_names(int other) {
+    static const char *const files[] = {"uptime", "version"};
+    int hold[2], fds[2], links[2], at[2], on = inotify_init1(IN_NONBLOCK);
+    char path[64], bytes[4096] __attribute__((aligned(8)));
+    struct stat named, held;
+    pid_t child = 0;
+    printf("own names, a file of %s\n", other ? "another PID namespace's /proc" : "a second /proc");
+    fflush(stdout);
+    if (on < 0 || pipe(hold) || (mkdir("/tmp/own", 0755) && errno != EEXIST)) stops("pipe");
+    if (other) {
+        int ready[2];
+        if (pipe(ready) || (child = fork()) < 0) stops("fork");
+        if (!child) {
+            /* Not here: once the first task of a namespace has ended, no other
+               can be made in it. */
+            int first = unshare(CLONE_NEWPID) ? -1 : fork();
+            if (first) close(ready[1]), close(hold[1]), waitpid(first, NULL, 0), _exit(0);
+            char said = mount("none", "/tmp/own", "proc", 0, NULL) ? 'n' : 'y';
+            close(hold[1]);
+            if (write(ready[1], &said, 1) != 1) _exit(1);
+            _exit(read(hold[0], &said, 1) != 0);
+        }
+        char said = 0;
+        close(ready[1]);
+        if (read(ready[0], &said, 1) != 1 || said != 'y') stops("mount");
+        close(ready[0]);
+    } else if (mount("none", "/tmp/own", "proc", 0, NULL)) stops("mount");
+    for (int i = 0; i < 2; i++) {
+        sprintf(path, "/tmp/own/%s", files[i]), fds[i] = open(path, O_RDONLY);
+        if (fds[i] < 0) stops("open");
+        sprintf(path, "/proc/self/fd/%d", fds[i]);
+        links[i] = open(path, O_PATH | O_NOFOLLOW);
+        int no = lstat(path, &named) || fstat(links[i], &held);
+        printf("  link of %s: %d, same device %d, inode %d\n", files[i], no, named.st_dev == held.st_dev, named.st_ino == held.st_ino);
+        sprintf(path, "/proc/self/fd/%d", links[i]), at[i] = inotify_add_watch(on, path, IN_ALL_EVENTS);
+        printf("  watched by its descriptor: %d\n", answer(at[i]));
+    }
+    printf("  one watch for both: %d\n", at[0] == at[1]);
+    sprintf(path, "/proc/self/fdinfo/%d", fds[0]);
+    printf("  fdinfo watched: %d\n", watched(path));
+    int info = inotify_init1(IN_NONBLOCK);
+    if (inotify_add_watch(info, path, IN_ALL_EVENTS) < 0) stops("fdinfo");
+    int fd = open(path, O_RDONLY), no = stat(path, &named) || fstat(fd, &held);
+    printf("  fdinfo: %d, same device %d, inode %d\n", no, named.st_dev == held.st_dev, named.st_ino == held.st_ino);
+    printf("  read: %d\n", read(fd, bytes, 64) > 0);
+    close(fd);
+    ssize_t n = read(info, bytes, sizeof bytes);
+    for (ssize_t i = 0; i < n; i += sizeof(struct inotify_event) + ((struct inotify_event *)(bytes + i))->len)
+        printf("  heard %#x\n", ((struct inotify_event *)(bytes + i))->mask);
+    for (int i = 0; i < 2; i++) close(links[i]), close(fds[i]);
+    close(on), close(info), close(hold[0]), close(hold[1]);
+    if (child) waitpid(child, NULL, 0);
+    printf("  unmounted %d\n", answer(umount("/tmp/own")));
+}
 int main(void) {
     if (unshare(CLONE_NEWNS)) stops("unshare");
     if (mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL)) stops("private mounts");
@@ -249,6 +305,7 @@ int main(void) {
     of_two(2, 0), of_two(1, 0), of_two(0, 2), of_two(0, 1);
     /* A container's /proc/sys may be read-only. */
     if (mount("none", "/proc", "proc", 0, NULL)) stops("/proc");
+    of_own_names(0), of_own_names(1);
     of_left_namespace();
     of_settings("another user", 65534, 0);
     /* CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH. */

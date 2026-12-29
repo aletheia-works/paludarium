@@ -141,13 +141,19 @@ fn hidden(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(), Errno> {
 /// (`proc_pid_permission`, whatever it asks for): `EPERM` where `hidepid=noaccess` hides `task` from the reader
 /// ([`hidden`]), as a `stat` of it does not.
 pub(super) fn entered(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(), Errno> {
-    if path.entry == TaskEntry::Directory
-        && path.tid.is_none()
-        && !shown_to(c, task, crate::proc_mounts::HIDEPID_NO_ACCESS)
+    use crate::proc_mounts::HIDEPID_NO_ACCESS;
+    let options = crate::proc_mounts::options(c.files);
+    if path.entry != TaskEntry::Directory
+        || path.tid.is_some()
+        || shown_with(c, &options, task, HIDEPID_NO_ACCESS)
     {
-        return Err(Errno::EPERM);
+        return Ok(());
     }
-    Ok(())
+    // A mount again since the task was found may hide it altogether.
+    Err(match options.hidepid > HIDEPID_NO_ACCESS {
+        true => Errno::ENOENT,
+        false => Errno::EPERM,
+    })
 }
 /// What a file of a task's directory, held open, asks of the task at `path`
 /// where a path leads to the file itself and not by its name: the process's
@@ -178,7 +184,15 @@ pub(super) fn searched(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<
 /// `task` to the reader where it hides processes with `hidepid` from
 /// `least` on.
 fn shown_to(c: &Context<'_>, task: &Task, least: u32) -> bool {
-    let options = crate::proc_mounts::options(c.files);
+    shown_with(c, &crate::proc_mounts::options(c.files), task, least)
+}
+/// [`shown_to`] by these options of the proc file system.
+fn shown_with(
+    c: &Context<'_>,
+    options: &crate::proc_mounts::Options,
+    task: &Task,
+    least: u32,
+) -> bool {
     if options.hidepid == crate::proc_mounts::HIDEPID_NOT_PTRACEABLE {
         return task.may_access(c);
     }
@@ -2012,7 +2026,7 @@ pub(super) fn own_descriptor_info(
     n: u32,
     opened: (u32, FileStat, crate::proc::Owner),
 ) -> Result<std::sync::Arc<dyn paludarium_host::FileHandle>, Errno> {
-    let d = c.files.descriptor(u64::from(n));
+    let d = super::staying(|| c.files.descriptor(u64::from(n)));
     let shown = (d.map_err(|_| Errno::ENOENT)?, super::Holder::of(c));
     let which = (c.process.pid, c.tid);
     Ok(descriptor_info_of(c, which, (n, Some(shown)), opened))

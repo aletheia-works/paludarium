@@ -24758,6 +24758,52 @@ fn a_watch_asks_in_the_proc_file_system_it_found() {
         assert_eq!(marked, expected, "{path}");
     }
 }
+/// An own `fd` or `fdinfo` that a name leads to is the one its open gives and
+/// tells of, though the file its number holds is of a second proc file system.
+#[test]
+fn an_own_descriptor_s_name_is_the_file_its_open_gives() {
+    let mut f = fixture();
+    let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(165, &[proc, dir, proc, 0, 0]), 0);
+    let uptime = put(&mut f, 0x100, b"/tmp/p/uptime");
+    let held = f.ret(2, &[uptime, 0]);
+    assert!(held < 100);
+    let (named, opened) = (DATA + 0x400, DATA + 0x500);
+    // By `lstat` with O_PATH | O_NOFOLLOW, and by `stat` with O_RDONLY.
+    for (name, stat, flags) in [("fd", 6, 0o10_400_000), ("fdinfo", 4, 0)] {
+        let path = put(
+            &mut f,
+            0x200,
+            format!("/proc/self/{name}/{held}").as_bytes(),
+        );
+        let ifd = f.ret(294, &[0x800]);
+        if name == "fdinfo" {
+            assert_eq!(f.ret(254, &[ifd, path, 0xfff]), 1);
+        }
+        let fd = f.ret(2, &[path, flags]);
+        assert!(fd < 100, "{name}: {fd:#x}");
+        assert_eq!(
+            (f.ret(stat, &[path, named]), f.ret(5, &[fd, opened])),
+            (0, 0)
+        );
+        // The device and the inode.
+        let pair = |f: &Fixture, at: u64| {
+            let mut bytes = [0; 16];
+            f.mem.read(GuestAddr(at), &mut bytes).unwrap();
+            bytes
+        };
+        assert_eq!(pair(&f, named), pair(&f, opened), "{name}");
+        if name == "fdinfo" {
+            assert!(f.ret(0, &[fd, DATA + 0x600, 64]) < 100);
+        }
+        assert_eq!(f.ret(3, &[fd]), 0);
+        if name == "fdinfo" {
+            // Its open, read and close, of 16 bytes each.
+            assert_eq!(f.ret(0, &[ifd, DATA + 0x600, 0x100]), 48);
+        }
+    }
+}
 /// A watch and a mark of a setting ask its own rule, which capabilities over
 /// files do not change: no one reads `drop_caches`.
 #[test]

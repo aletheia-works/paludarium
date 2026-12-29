@@ -609,8 +609,8 @@ mod linux {
     /// the latest-kernel virtual machine runs them (ci/latest-kernel/run-suites.sh),
     /// last and alone, with PALUDARIUM_TASK_LIMITS=1. They set
     /// `kernel.threads-max`, below which no one on the machine makes a task, and
-    /// the mode, owner and times of the machine's own `/dev`, `/proc` and `/sys`,
-    /// such as `/dev/null`, which a case that is stopped would leave changed. A
+    /// the mode, owner, times and extended attributes of the machine's own
+    /// `/dev`, `/proc` and `/sys`, such as `/dev/null`, which a case that is stopped would leave changed. A
     /// mount namespace of its own would not help, as the files are the same ones
     /// there, and the emulator makes no device nodes to try in their place.
     mod task_limits {

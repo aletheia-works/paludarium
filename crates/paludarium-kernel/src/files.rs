@@ -4025,7 +4025,7 @@ enum Change {
 /// system's `setattr`. Procfs refuses a new mode of a process's file
 /// (`proc_setattr`) and a new mode or owner of a sysctl's
 /// (`proc_sys_setattr`) with `EPERM`. A slave in `/dev/pts` keeps a new
-/// mode and owner; a size and the times and owner a process's file takes again
+/// mode, owner and modification time; a size and the times and owner a process's file takes again
 /// at its next lookup (`pid_revalidate`) leave nothing to keep. `/proc`
 /// itself, its links, its system-wide files and those in `/proc/net` keep
 /// what is changed ([`crate::proc_nodes`]). Any other new mode or owner is `EPERM`: no

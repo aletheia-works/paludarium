@@ -11280,12 +11280,13 @@ one only with an `--allow-net`.
   `/proc` itself and its links for the proc file system they are in, and the
   files in `/proc/net` for their network namespace, and all count for
   the next open and the next walk through them; a
-  pseudo-terminal's slave in `/dev/pts` takes a new mode and owner from its
-  owner, and `/dev`, its devices and its links (devtmpfs's), `/dev/pts`
+  pseudo-terminal's slave in `/dev/pts` takes a new mode, owner and
+  modification time from its owner, and `/dev`, its devices and its links (devtmpfs's), `/dev/pts`
   and `/dev/pts/ptmx` a new mode,
   owner and modification time for the whole machine, which their `stat`,
   the `fstat` of their open files and the next open's permission check see
-  (`fchmod`, `fchown` and `futimens` of an open device change it too);
+  (`fchmod`, `fchown` and `futimens` of an open device, `/dev` or `/dev/pts`
+  change it too);
   a new mode of `/dev` or `/dev/pts` itself is searched on the way to any
   name there and
   checked by an open of it, and an open one shows it at each `fstat`. `truncate` of a regular file there that the caller may write

@@ -3695,9 +3695,10 @@ still follow 7.0 and are moving to master
   processes) and open files have only the guest's own, which its root can
   raise (`/proc/sys/kernel/threads-max`, `/proc/sys/fs/nr_open`). An embedder
   that runs an untrusted program has to set them, or it could use up the
-  host's memory. The memory limit counts the guest's pages and the
-  bytes waiting in its sockets, not file contents, pipe buffers or the
-  emulator's own memory ([command line](./cli), [Rust](./rust),
+  host's memory. The memory limit counts the guest's pages, the
+  bytes waiting in its sockets and the extended attributes of the kernel's own
+  files (the nodes of `/dev`, `/sys` and pidfds), not file contents, other
+  files' attributes, pipe buffers or the emulator's own memory ([command line](./cli), [Rust](./rust),
   [JavaScript](./javascript#run-options)).
 - Automated Safari tests on CI sometimes fail to start a session: safaridriver
   times out launching Safari, or the launched Safari never becomes ready. The

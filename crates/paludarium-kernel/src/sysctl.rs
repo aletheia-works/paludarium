@@ -1987,8 +1987,8 @@ pub(crate) fn permission(
 }
 
 /// Whether what the open file or directory `file` of `/proc/sys` shows is
-/// gone, asked in the network namespace it was opened in, wherever the caller
-/// is now: `None` for any other file.
+/// gone, asked in the network or IPC namespace it was opened in, wherever the
+/// caller is now: `None` for any other file.
 pub(crate) fn opened_gone(file: &dyn FileHandle) -> Option<bool> {
     let file = file.as_any()?;
     if let Some(directory) = file.downcast_ref::<crate::proc::OwnDirectory>() {
@@ -1999,7 +1999,7 @@ pub(crate) fn opened_gone(file: &dyn FileHandle) -> Option<bool> {
 }
 /// [`permission`] for the open `file`, by the namespaces it was opened in;
 /// `None` if it is none of `/proc/sys`. Those of a network device go with it,
-/// and those of a network namespace with that (`ENOENT`).
+/// and those of a network or IPC namespace with that (`ENOENT`).
 pub(crate) fn opened_permission(
     file: &Arc<dyn FileHandle>,
     credentials: &crate::credentials::Credentials,
@@ -2068,7 +2068,8 @@ fn pid_owner(c: &Context<'_>) -> (u32, u32) {
 }
 
 /// The root of the user namespace that owns the caller's network
-/// namespace, whom `/proc/sys/net` belongs to (`net_ctl_set_ownership`).
+/// namespace, whom what is in `/proc/sys/net` belongs to
+/// (`net_ctl_set_ownership`); the directory itself is the first root's.
 fn net_owner(c: &Context<'_>) -> (u32, u32) {
     let namespaces = c.group.namespaces(c.tid);
     let user = namespaces.net.owner();
@@ -2837,7 +2838,7 @@ enum Value {
     Fanotify(Arc<crate::fanotify::Registry>, Fanotify),
     /// The machine's key sysctls.
     Keys(Arc<crate::keys::Limits>, Keys),
-    /// The same.
+    /// An IPC namespace's, which an open file of it does not keep.
     Kernel(Weak<Namespace>, Kernel),
     /// The machine's.
     Machine(Arc<Machine>, Kernel),

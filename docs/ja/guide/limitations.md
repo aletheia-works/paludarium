@@ -159,8 +159,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （`__mfill_atomic_pte`、`shmem_mfill_filemap_add`）を読んで決めたもので、master のカーネルでは
   動かしていません。差分テストで比べるのは、どちらも `ENOMEM` になる guard と穴だけで、
   ファイルにあるページは単体テストで確かめています。
-- **pidfd で Linux 7.0 と違うところ**：どれも Linux の master に従い、7.0 と違うところは
-  単体テストだけで確かめています。`PIDFD_GET_INFO` は master の 88 バイトの構造体を埋めます。
+- **pidfd で Linux 7.0 と違うところ**：どれも Linux の master に従い、7.0 と違うところは、
+  最後の 1 つを除いて単体テストだけで確かめています。`PIDFD_GET_INFO` は master の 88 バイトの構造体を埋めます。
   `coredump_code` が `supported_mask` の前にあります（701f7f4fbabb。7.0 の構造体は 80 バイトで、
   `supported_mask` は 72 バイト目です）。呼んだ側の構造体に入らない欄のビットは立てません
   （1534c3716748。7.0 は 64 バイトの構造体にも `PIDFD_INFO_COREDUMP` と
@@ -169,7 +169,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `PIDFD_THREAD` が残ります（bb6bc13c53e2。7.0 では残りません）。fanotify は
   `FAN_REPORT_PIDFD` と `FAN_REPORT_TID` を一緒に受け付けてスレッドの pidfd を示し
   （17171128513b。7.0 は `EINVAL`）、読む前に回収されたプロセスの pidfd も示します
-  （82c6dd20479b。7.0 は `FAN_NOPIDFD`、`FAN_REPORT_FD_ERROR` では `-ESRCH`）。
+  （82c6dd20479b。7.0 は `FAN_NOPIDFD`、`FAN_REPORT_FD_ERROR` では `-ESRCH`）。プロセスに
+  ない拡張属性を pidfd で読むと `ENODATA` です。7.0 では、属性を一度も付けられていないプロセスなら
+  0 です。これは最新のカーネルのジョブでも比べます（`attribute-never`）。
 - **master と違う Linux 7.0 の `/proc`**：`oom_score_adj` と `/proc/sys` のファイル、
   メッセージキューでは、負の位置からの `SEEK_DATA` と `SEEK_HOLE` は `ENXIO` です（7a5783cfac71）。
   7.0 では、前者は `EINVAL` で、後者は位置を 0 にします。メモリの残っていないプロセスの `map_files` で範囲の

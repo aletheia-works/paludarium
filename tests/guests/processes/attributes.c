@@ -425,6 +425,9 @@ static int nameless(void) {
     one(of("timerfd", (int)syscall(SYS_timerfd_create, 1, O_CLOEXEC)));
     one(of("inotify", (int)syscall(SYS_inotify_init1, O_CLOEXEC)));
     int process = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    /* Not one that was never given any, which `attribute-never` asks. */
+    if (!syscall(SYS_fsetxattr, process, "trusted.first", "a", 1, 0))
+        syscall(SYS_fremovexattr, process, "trusted.first");
     one(path_only("pidfd O_PATH", process));
     one(of("pidfd", process));
     unsigned long mask = 1ul << 9;

@@ -184,7 +184,7 @@ still follow 7.0 and are moving to master
   a master kernel. The differential tests compare only a guard and a hole,
   which are `ENOMEM` in both; a unit test covers the page the file has.
 - **Where Linux 7.0 differs in pidfds**: these follow Linux master, and where
-  7.0 differs the unit tests alone check them. `PIDFD_GET_INFO` fills
+  7.0 differs only the unit tests check them, but for the last. `PIDFD_GET_INFO` fills
   master's 88-byte struct, whose `coredump_code` comes before
   `supported_mask` (701f7f4fbabb; 7.0 has `supported_mask` at byte 72 of an
   80-byte one), sets no bit for a field that does not fit the caller's
@@ -195,7 +195,10 @@ still follow 7.0 and are moving to master
   7.0 drops it). fanotify takes `FAN_REPORT_PIDFD` with `FAN_REPORT_TID` and
   gives the thread's pidfd (17171128513b; 7.0 gives `EINVAL`), and gives a
   pidfd of a process reaped before the read (82c6dd20479b; 7.0 gives
-  `FAN_NOPIDFD`, or `-ESRCH` with `FAN_REPORT_FD_ERROR`).
+  `FAN_NOPIDFD`, or `-ESRCH` with `FAN_REPORT_FD_ERROR`). An extended
+  attribute that a process does not have is `ENODATA` by its pidfd, where 7.0
+  gives 0 for a process that was never given one; the latest kernel's job
+  compares this one too (`attribute-never`).
 - **Linux 7.0's `/proc` where master differs**: `SEEK_DATA` and `SEEK_HOLE`
   from a negative offset are `ENXIO` in `oom_score_adj` and the files of
   `/proc/sys`, and in a message queue (7a5783cfac71), where 7.0 gives `EINVAL` for the first and

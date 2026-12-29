@@ -1,6 +1,7 @@
 /* How many extended attributes, and how large, each kind of file keeps, and
    how long a pidfd keeps those of its process. A second case asks this of
-   files that the whole machine uses, and leaves them with what they had. */
+   files that the whole machine uses, and leaves them with what they had. A
+   third asks processes that were never given any for one. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -97,6 +98,15 @@ static void limits(const char *kind, int fd, const char *space) {
 }
 
 static int opened(pid_t pid) { return (int)syscall(SYS_pidfd_open, pid, 0); }
+/* A process that was never given an attribute answers a question for one with
+   0 on older kernels, so all cases but the third, `never`, give it one first
+   and take it away. */
+static int never;
+static int without(pid_t pid) {
+    int fd = opened(pid);
+    if (!never && fd >= 0 && (put(fd, "trusted.first", 1, 0) || drop(fd, "trusted.first"))) printf(" not given");
+    return fd;
+}
 
 /* What two descriptors of one process, one of another and one of a process
    that has ended show. */
@@ -109,7 +119,7 @@ static void process(void) {
         read(hold[0], back, 1);
         _exit(0);
     }
-    int one = opened(child), two = opened(child), other = opened(getpid());
+    int one = opened(child), two = opened(child), other = without(getpid());
     printf("process: set %d", put(one, "trusted.t", 3, 0));
     say("same", get(two, "trusted.t", 9));
     say("other", get(other, "trusted.t", 9));
@@ -136,7 +146,7 @@ static void process(void) {
         unsigned long args[11] = {[4] = SIGCHLD, [8] = (unsigned long)&child, [9] = 1};
         long next = syscall(SYS_clone3, args, sizeof args);
         if (!next) _exit(0);
-        int fd = next == child ? opened(child) : -1;
+        int fd = next == child ? without(child) : -1;
         printf(" again %d", get(fd, "trusted.u", 9));
         if (next > 0) waitpid((pid_t)next, NULL, 0);
         close(fd);
@@ -153,7 +163,7 @@ static void nested(void) {
         fflush(stdout);
         pid_t below = fork();
         if (!below) {
-            int parent = opened(getppid()), me = opened(getpid());
+            int parent = opened(getppid()), me = without(getpid());
             say("child's", get(me, "trusted.t", 9));
             say("parent's", get(parent, "trusted.t", 9));
             printf("\n");
@@ -166,12 +176,38 @@ static void nested(void) {
     waitpid(child, NULL, 0);
 }
 
+/* By a descriptor and by the link of an O_PATH one, before this process is
+   given an attribute and once it has none again. */
+static void before_and_after(void) {
+    int fd = opened(getpid());
+    char link[2][32];
+    snprintf(link[0], sizeof link[0], "/proc/self/fd/%d", fd);
+    int only = open(link[0], O_PATH);
+    snprintf(link[1], sizeof link[1], "/proc/self/fd/%d", only);
+    for (int after = 0; after < 2; after++) {
+        printf("%s: get %d", after ? "after" : "before", get(fd, "trusted.t", 9));
+        say("size", get(fd, "trusted.t", 0));
+        say("security", get(fd, "security.t", 9));
+        for (int i = 0; i < 2; i++) say("link", told(syscall(SYS_getxattr, link[i], "trusted.t", back, 9)));
+        say("list", list(fd, 0));
+        say("drop", drop(fd, "trusted.t"));
+        say("again", get(fd, "trusted.t", 9));
+        if (!after) {
+            say("set", put(fd, "trusted.t", 3, 0));
+            say("drop", drop(fd, "trusted.t"));
+        }
+        printf("\n");
+    }
+    close(only), close(fd);
+}
+
 int main(int argc, char **argv) {
     char base[] = "/dev/shm/attribute-limits-XXXXXX";
     int ends[2], machine = argc > 1 && !strcmp(argv[1], "attribute-limits-machine");
     if (!mkdtemp(base) || chdir(base) || mkfifo("fifo", 0600) || socketpair(AF_UNIX, SOCK_STREAM, 0, ends)) return 1;
     memset(value, 'v', sizeof value);
     setvbuf(stdout, NULL, _IOLBF, 0);
+    never = argc > 1 && !strcmp(argv[1], "attribute-never");
     const struct { const char *kind; int fd; } files[] = {
         {"shm", open("file", O_CREAT | O_RDWR, 0600)}, {"fifo", open("fifo", O_RDWR)},
         {"memfd", (int)syscall(SYS_memfd_create, "limits", 0)}, {"pidfd", opened(getpid())},
@@ -181,10 +217,11 @@ int main(int argc, char **argv) {
         {"sys file", open("/sys/devices/system/cpu/online", O_RDONLY)},
     };
     static const char *const spaces[] = {"user", "trusted", "security"};
-    for (unsigned i = machine ? 4 : 0; i < (machine ? COUNT(files) : 4); i++)
+    for (unsigned i = machine ? 4 : 0; i < (machine ? COUNT(files) : never ? 0 : 4); i++)
         for (unsigned j = 0; j < COUNT(spaces); j++) limits(files[i].kind, files[i].fd, spaces[j]);
     fflush(stdout);
     if (!machine) {
+        if (never) before_and_after();
         process();
         fflush(stdout);
         nested();

@@ -558,6 +558,10 @@ fn a_process_keeps_the_attributes_of_its_pidfds() {
     assert!(path_only >= 0, "{path_only}");
     let (name, value) = (e.put(6, "trusted.t"), e.put(7, "abc"));
     let shown = |e: &mut Env, fd: u64| e.call(193, [fd, name, OUT, 64, 0]);
+    // Linux master's answer for a process never given one: 7.0 gives 0.
+    let link = e.put(0, &format!("/proc/self/fd/{path_only}"));
+    assert_eq!(shown(&mut e, one), -61);
+    assert_eq!(e.call(191, [link, name, OUT, 64, 0]), -61);
     assert_eq!(e.call(190, [one, name, value, 3, 0]), 0);
     for reaped in [false, true] {
         if reaped {
@@ -799,9 +803,10 @@ fn an_open_table_keeps_the_namespace_of_an_open_setting() {
     }
 }
 
-/// An open setting asks for a capability over the user namespace that owns its
-/// IPC namespace, also once only an open table keeps that: root's write is
-/// taken, and one by a user without any is refused.
+/// An open `*_next_id` setting asks for a capability over the user namespace
+/// that owns its IPC namespace, not over the first one, also once only an open
+/// table keeps that: the write of root in either is taken, and one by a user
+/// without any capability is refused.
 #[test]
 fn a_kept_setting_refuses_who_has_no_capability_over_its_owner() {
     const NEWUSER: u64 = 0x1000_0000;
@@ -812,7 +817,13 @@ fn a_kept_setting_refuses_who_has_no_capability_over_its_owner() {
     let (mut k, t) = e.k.take_child().unwrap();
     let m = k.take_spawn_memory().unwrap();
     let mut other = Env { k, t, m };
+    let first = other.on(2, "/proc/sys/kernel/shm_next_id", [2, 0]) as u64;
     assert_eq!(other.call(272, [NEWUSER | NEWIPC, 0, 0, 0, 0]), 0);
+    // Capable in its own user namespace alone.
+    let nested = other.on(2, "/proc/sys/kernel/shm_next_id", [2, 0]) as u64;
+    let text = other.put(7, "8192");
+    assert_eq!(other.call(1, [nested, text, 4, 0, 0]), 4);
+    assert_eq!(other.call(1, [first, text, 4, 0, 0]), -1);
     let pidfd = e.call(434, [child, 0, 0, 0, 0]) as u64;
     assert_eq!(e.call(308, [pidfd, NEWIPC, 0, 0, 0]), 0);
     let table = e.on(2, "/proc/sysvipc/msg", [0, 0]) as u64;

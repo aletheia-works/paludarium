@@ -96,6 +96,9 @@ pub(crate) struct PendingSignal {
     pub counted: bool,
     /// Its part in the signals queued for its receiver's user.
     pub share: Share,
+    /// The exception of the thread's code it was forced for. One forced for
+    /// another reason, such as seccomp's SIGSYS, has none.
+    pub exception: Option<paludarium_types::ExitReason>,
 }
 /// The signal a refused segment-register load gives, as Linux's
 /// `exc_general_protection` (SIGSEGV) and `exc_segment_not_present` and
@@ -123,6 +126,7 @@ pub(crate) fn segment_fault(trap: u8, error: u16) -> PendingSignal {
         sender_uid: None,
         queued: None,
         born: generation(),
+        exception: None,
     }
 }
 /// `uc_flags` bits: the frame's `ss` is the task's (`UC_SIGCONTEXT_SS`),
@@ -513,6 +517,7 @@ impl PendingSignal {
             sender_uid: None,
             queued: None,
             born: generation(),
+            exception: None,
         }
     }
     pub fn thread(number: i32, code: i32) -> Self {

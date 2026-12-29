@@ -7435,6 +7435,52 @@ mod kernel_faults {
         assert_eq!(f.kernel.group.exception(), None);
     }
 
+    /// An exception whose signal is not queued, as the thread blocks one
+    /// like it that waits already, is not told for a SIGSEGV forced later.
+    #[test]
+    fn an_exception_whose_signal_is_not_queued_is_not_told() {
+        let mut f = fixture();
+        f.mem.write(GuestAddr(DATA), &[0xff; 32]).unwrap();
+        f.mem.write(GuestAddr(DATA + 8), &[0; 8]).unwrap();
+        assert_eq!(f.ret(334, &[DATA, 32, 0, rseq::SIGNATURE]), 0);
+        assert_eq!(f.kernel.enter_cpu(&mut f.thread, &f.mem), Next::Resume);
+        f.thread.state.signal_mask = 1 << 7;
+        let own = signals::PendingSignal::thread(8, 0);
+        signals::queue(&mut f.thread.state, own);
+        let rip = GuestAddr(DATA);
+        let divide = ExitReason::ArithmeticFault { rip };
+        assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, divide), Next::Resume);
+        f.mem.unmap(GuestAddr(DATA), 0x1000).unwrap();
+        f.thread.state.rseq_notify = true;
+        assert_eq!(
+            f.kernel.enter_cpu(&mut f.thread, &f.mem),
+            Next::Exit(ExitStatus::Signaled(11))
+        );
+        assert_eq!(f.kernel.group.exception(), None);
+    }
+
+    /// A fault's signal waits again, with its exception, if the tracer goes
+    /// as the signal is reported to it.
+    #[test]
+    fn a_fault_whose_tracer_goes_keeps_its_exception() {
+        let divide = ExitReason::ArithmeticFault {
+            rip: GuestAddr(DATA),
+        };
+        let mut f = fixture();
+        let fault = signals::PendingSignal {
+            synchronous: true,
+            exception: Some(divide),
+            ..signals::PendingSignal::thread(8, 1)
+        };
+        // No tracer has it any more.
+        let restart = &mut crate::ptrace::Restart::default();
+        assert_eq!(f.kernel.ptrace_signal(&mut f.thread, fault, restart), None);
+        assert_eq!(f.thread.state.pending.len(), 1);
+        let index = signals::next_pending(&f.thread.state, false).unwrap();
+        let again = signals::take_pending(&mut f.thread.state, index);
+        assert_eq!(again.exception, Some(divide));
+    }
+
     /// The thread's own faults, the kernel's for it and those through
     /// `get_user_pages`.
     fn all_counts(f: &Fixture) -> [u64; 3] {

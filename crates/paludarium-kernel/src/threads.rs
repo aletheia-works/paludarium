@@ -4723,7 +4723,6 @@ impl Kernel {
             group: self.group.clone(),
             copies: None,
             armed: false,
-            exception: None,
             pace: crate::Pace::default(),
             pending_child: None,
             processes: self.processes.clone(),

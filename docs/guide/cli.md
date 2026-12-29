@@ -109,8 +109,8 @@ paludarium: SIGSEGV: read of an unmapped address 0x0 at 0x401000
 ```
 
 The signal can be another than the fault's own: `SIGSEGV: divide error` is a
-division by zero whose `SIGFPE` handler could not be entered, as the stack was
-bad.
+divide error whose `SIGFPE` handler could not be entered, for example as the
+stack was bad.
 
 The bytes begin with the instruction paludarium could not run; the rest is
 what follows it in memory. A program that calls an unimplemented system call

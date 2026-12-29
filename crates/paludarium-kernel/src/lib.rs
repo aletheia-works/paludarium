@@ -1546,10 +1546,6 @@ pub struct Kernel {
     /// Its thread's faults are refused, for an event to sample each at its
     /// instruction ([`paludarium_mmu::faults::arm`]).
     armed: bool,
-    /// The exception whose signal waits for its thread, until the thread
-    /// takes it. Another signal that is forced, such as seccomp's SIGSYS,
-    /// has none.
-    exception: Option<ExitReason>,
     /// How far its thread runs while a sampling clock counts it or while it
     /// is a deadline task.
     pace: Pace,
@@ -1630,7 +1626,6 @@ impl Kernel {
             group,
             copies: None,
             armed: false,
-            exception: None,
             pace: Pace::default(),
             pending_child: None,
             processes,
@@ -2212,7 +2207,6 @@ impl Kernel {
                 });
         }
         if sigbus {
-            self.exception = Some(fault);
             signals::queue(
                 &mut thread.state,
                 signals::PendingSignal {
@@ -2236,6 +2230,7 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
+                    exception: Some(fault),
                 },
             );
         }
@@ -2694,9 +2689,6 @@ impl Kernel {
                 return next;
             }
             let mut signal = signals::take_pending(&mut thread.state, index);
-            // What ends the process if this signal does: the exception it is
-            // for, also where its handler cannot be entered.
-            let exception = signal.synchronous.then(|| self.exception.take()).flatten();
             // A timer's signal of an earlier setting is dropped as it is
             // taken, before a tracer sees it (`dequeue_signal`).
             if !self.group.delivers(&signal) {
@@ -2733,8 +2725,9 @@ impl Kernel {
                 .get(&signal.number)
                 .copied()
                 .unwrap_or_default();
-            // Not if the tracer gave a signal of its own.
-            let exception = exception.filter(|_| signal.synchronous);
+            // What ends the process if this signal does, also where its
+            // handler cannot be entered.
+            let exception = signal.exception;
             if signal.synchronous
                 && (action.handler <= 1
                     || thread.state.signal_mask & (1u64 << (signal.number - 1)) != 0)
@@ -3003,7 +2996,6 @@ impl Kernel {
         }
         // Its sleeps are none of those before it.
         paludarium_host::switches::over();
-        self.exception = None;
         // A deadline task's waits bring its deadline up to date as it wakes.
         let _deadline = waits::Deadline::enter(
             &self.group,
@@ -3150,6 +3142,7 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
+                    exception: Some(reason),
                 })
             }
             ExitReason::InvalidOpcode { rip, .. } => {
@@ -3171,6 +3164,7 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
+                    exception: Some(reason),
                 })
             }
             ExitReason::ArithmeticFault { rip } => {
@@ -3192,6 +3186,7 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
+                    exception: Some(reason),
                 })
             }
             // Past the end of a mapped file: BUS_ADRERR, with the page
@@ -3228,6 +3223,7 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
+                    exception: Some(reason),
                 })
             }
             ExitReason::FloatingPointFault { rip, code } | ExitReason::MathFault { rip, code } => {
@@ -3254,6 +3250,7 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
+                    exception: Some(reason),
                 })
             }
             // The single-step trap: SIGTRAP with TRAP_TRACE and the address
@@ -3280,6 +3277,7 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
+                    exception: Some(reason),
                 })
             }
             // A hardware breakpoint: SIGTRAP with TRAP_HWBKPT, or TRAP_TRACE
@@ -3306,6 +3304,7 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
+                    exception: Some(reason),
                 })
             }
             // int3: SIGTRAP from the kernel (SI_KERNEL), as do_int3_user's
@@ -3329,11 +3328,15 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
+                    exception: Some(reason),
                 })
             }
             ExitReason::SegmentFault { rip, trap, error } => {
                 thread.cpu.rip = rip;
-                Some(signals::segment_fault(trap, error))
+                Some(signals::PendingSignal {
+                    exception: Some(reason),
+                    ..signals::segment_fault(trap, error)
+                })
             }
             ExitReason::GeneralProtection { rip } | ExitReason::Halt { rip } => {
                 thread.cpu.rip = rip;
@@ -3354,12 +3357,12 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
+                    exception: Some(reason),
                 })
             }
             _ => None,
         };
         if let Some(fault) = fault {
-            self.exception = Some(reason);
             signals::queue(&mut thread.state, fault);
             return self.checkpoint(thread, mem);
         }

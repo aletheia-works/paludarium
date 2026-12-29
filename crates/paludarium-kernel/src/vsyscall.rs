@@ -274,7 +274,6 @@ impl Kernel {
             Some(addr) => (1, addr, 14, 6),
             None => (signals::SI_KERNEL, 0, 0, 0),
         };
-        self.exception = Some(stop);
         signals::queue(
             &mut thread.state,
             signals::PendingSignal {
@@ -283,6 +282,7 @@ impl Kernel {
                 trap,
                 error,
                 synchronous: true,
+                exception: Some(stop),
                 ..signals::PendingSignal::thread(signal::SIGSEGV, code)
             },
         );

@@ -363,6 +363,16 @@ fn signal_name(number: i32) -> String {
     }
 }
 
+fn access(write: bool, fetch: bool) -> &'static str {
+    if fetch {
+        "instruction fetch from"
+    } else if write {
+        "write to"
+    } else {
+        "read of"
+    }
+}
+
 /// What a CPU stop that killed the guest was, for the `paludarium:` line.
 #[must_use]
 pub fn describe_stop(reason: &ExitReason) -> Option<String> {
@@ -386,13 +396,7 @@ pub fn describe_stop(reason: &ExitReason) -> Option<String> {
             ..
         } => format!(
             "{} {} address {:#x} at {:#x}",
-            if fetch {
-                "instruction fetch from"
-            } else if write {
-                "write to"
-            } else {
-                "read of"
-            },
+            access(write, fetch),
             if mapped { "a protected" } else { "an unmapped" },
             addr.0,
             rip.0
@@ -406,13 +410,7 @@ pub fn describe_stop(reason: &ExitReason) -> Option<String> {
             ..
         } => format!(
             "{} address {:#x}, {}, at {:#x}",
-            if fetch {
-                "instruction fetch from"
-            } else if write {
-                "write to"
-            } else {
-                "read of"
-            },
+            access(write, fetch),
             addr.0,
             if poison {
                 "on a poisoned page"
@@ -439,17 +437,17 @@ pub fn describe_stop(reason: &ExitReason) -> Option<String> {
 /// As [`describe_stop`], for a guest that `signal` ended.
 fn describe_end(signal: i32, reason: &ExitReason) -> Option<String> {
     match *reason {
-        // Only a `userfaultfd` turns a page fault into SIGBUS.
+        // Only a `userfaultfd` turns a page fault into SIGBUS, for a page it
+        // has not filled or one it protects, which the fault does not tell.
         ExitReason::PageFault {
             rip,
             addr,
             write,
-            mapped: true,
-            present: false,
+            fetch,
             ..
         } if signal == paludarium_types::signal::SIGBUS => Some(format!(
-            "{} address {:#x}, a page its userfaultfd has not filled, at {:#x}",
-            if write { "write to" } else { "read of" },
+            "{} address {:#x}, a page registered with a userfaultfd, at {:#x}",
+            access(write, fetch),
             addr.0,
             rip.0
         )),
@@ -822,40 +820,29 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_page_of_a_userfaultfd_is_no_protected_address() {
+    fn a_page_fault_a_userfaultfd_answers_with_sigbus_names_it() {
         use paludarium_types::{GuestAddr, signal};
-        let fault = |write, present| ExitReason::PageFault {
+        let fault = |write, fetch, present| ExitReason::PageFault {
             rip: GuestAddr(0x10),
             addr: GuestAddr(0x2000),
             write,
-            fetch: false,
+            fetch,
             mapped: true,
             present,
         };
-        for (number, reason, text) in [
-            (
-                signal::SIGBUS,
-                fault(false, false),
-                "read of address 0x2000, a page its userfaultfd has not filled, at 0x10",
-            ),
-            (
-                signal::SIGBUS,
-                fault(true, false),
-                "write to address 0x2000, a page its userfaultfd has not filled, at 0x10",
-            ),
-            (
-                signal::SIGBUS,
-                fault(true, true),
-                "write to a protected address 0x2000 at 0x10",
-            ),
-            (
-                signal::SIGSEGV,
-                fault(false, false),
-                "read of a protected address 0x2000 at 0x10",
-            ),
+        for (reason, access) in [
+            (fault(false, false, false), "read of"),
+            (fault(true, false, true), "write to"),
+            (fault(false, true, false), "instruction fetch from"),
         ] {
-            assert_eq!(describe_end(number, &reason).as_deref(), Some(text));
+            let text =
+                format!("{access} address 0x2000, a page registered with a userfaultfd, at 0x10");
+            assert_eq!(describe_end(signal::SIGBUS, &reason), Some(text));
         }
+        assert_eq!(
+            describe_end(signal::SIGSEGV, &fault(false, false, false)).as_deref(),
+            Some("read of a protected address 0x2000 at 0x10")
+        );
     }
 
     #[test]

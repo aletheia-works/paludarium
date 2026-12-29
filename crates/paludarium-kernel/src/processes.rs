@@ -5795,7 +5795,6 @@ impl Kernel {
             group,
             copies: None,
             armed: false,
-            exception: None,
             pace: crate::Pace::default(),
             processes: self.processes.clone(),
             pending_child: None,

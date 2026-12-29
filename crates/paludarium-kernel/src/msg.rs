@@ -329,7 +329,7 @@ impl Queue {
 
 /// The queues of the calling thread's IPC namespace.
 fn queues(c: &Context<'_>) -> Queues {
-    c.group.namespaces(c.tid).ipc.msg.clone()
+    c.group.namespaces(c.tid).ipc.space.msg.clone()
 }
 
 fn result(value: Result<u64, Errno>) -> Outcome {
@@ -767,18 +767,18 @@ fn msgctl(c: &Context<'_>, id: i32, cmd: i32, buf: u64) -> Result<u64, Errno> {
 /// opener's PID namespace numbers them and its owners as the opener's user
 /// namespace shows them.
 pub(crate) fn proc_file(c: &Context<'_>, flags: u32) -> crate::seq::SeqFile {
-    let records = ProcRecords {
-        ipc: crate::namespaces::Held::new(&c.group.namespaces(c.tid).ipc),
+    let records = || ProcRecords {
+        ipc: std::sync::Arc::clone(&c.group.namespaces(c.tid).ipc.space),
         space: c.pid_space(),
         user: c.process.credentials.user.clone(),
     };
-    crate::seq::SeqFile::open(Box::new(records), flags)
+    ipc::proc_file(records, flags)
 }
 /// What `/proc/sysvipc/msg` shows, as Linux's `ipc_proc_iter` holds it
 /// from the open: the IPC namespace of the queues, and the PID and user
 /// namespaces they are shown in.
 struct ProcRecords {
-    ipc: crate::namespaces::Held,
+    ipc: std::sync::Arc<crate::namespaces::IpcSpace>,
     space: std::sync::Arc<crate::namespaces::Namespace>,
     user: crate::users::UserNs,
 }

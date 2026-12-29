@@ -172,7 +172,7 @@ use crate::events::{DEFAULT_POLLMASK, ReadinessHub};
 use crate::ipc::IPCMNI;
 use crate::mqueue::{HARD_MSGMAX, HARD_MSGSIZEMAX, Limits};
 use crate::namespace_counts::{Item, Ledger, MOST};
-use crate::namespaces::{Kind as NamespaceKind, Namespace, Seen};
+use crate::namespaces::{IpcSpace, Kind as NamespaceKind, Namespace, Seen};
 use crate::netconf::Target;
 use crate::syscalls::Context;
 use crate::users::Ids as Kind;
@@ -2080,13 +2080,13 @@ fn net_owner(c: &Context<'_>) -> (u32, u32) {
 }
 
 /// The caller's IPC namespace, which an open setting does not keep.
-fn ipc(c: &Context<'_>) -> Seen {
-    Seen::new(&c.group.namespaces(c.tid).ipc)
+fn ipc(c: &Context<'_>) -> Seen<IpcSpace> {
+    Seen::new(&c.group.namespaces(c.tid).ipc.space)
 }
 
 /// The value of a `/proc/sys/kernel` file of `ipc`, as a line: `sem`'s
 /// four with tabs between them.
-fn kernel_line(ipc: &Namespace, file: Kernel) -> Vec<u8> {
+fn kernel_line(ipc: &IpcSpace, file: Kernel) -> Vec<u8> {
     match file {
         Kernel::Shmmax => format!("{}\n", ipc.shm.with_limits(|limits| limits.max)).into_bytes(),
         Kernel::Shmall => format!("{}\n", ipc.shm.with_limits(|limits| limits.all)).into_bytes(),
@@ -2139,7 +2139,7 @@ fn kernel_line(ipc: &Namespace, file: Kernel) -> Vec<u8> {
 
 /// Takes the value of a `/proc/sys/kernel` file of `ipc` written at the
 /// start of the file: the bytes taken.
-fn kernel_write(ipc: &Namespace, file: Kernel, buf: &[u8]) -> Result<usize, Errno> {
+fn kernel_write(ipc: &IpcSpace, file: Kernel, buf: &[u8]) -> Result<usize, Errno> {
     let mni = Some((0, IPCMNI as i32));
     let int = Some((0, i32::MAX));
     match file {
@@ -2382,13 +2382,13 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
                 mode: if file.next_id() { 0o100_444 } else { 0o100_644 },
                 uid,
                 gid,
-                ..crate::proc::stat(kernel_line(&c.group.namespaces(c.tid).ipc, file).len())
+                ..crate::proc::stat(kernel_line(&c.group.namespaces(c.tid).ipc.space, file).len())
             }
         }
         Entry::Setting(setting) => {
             let (uid, gid) = owner(c);
             let namespaces = c.group.namespaces(c.tid);
-            let (value, _) = setting.of(namespaces.ipc.mq.limits());
+            let (value, _) = setting.of(namespaces.ipc.space.mq.limits());
             FileStat {
                 mode: 0o100_644,
                 uid,
@@ -2721,14 +2721,14 @@ enum Writers {
     /// The root of the user namespace that owns this IPC namespace, as it is
     /// mapped at each call: root while it is not (`mq_permissions`,
     /// `ipc_permissions`).
-    Owner(Seen),
+    Owner(Seen<IpcSpace>),
     /// Whoever has `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` over the user
     /// namespace that owns this IPC namespace (`ipc_permissions` for the
     /// `*_next_id` files).
-    Restorer(Seen),
+    Restorer(Seen<IpcSpace>),
     /// Root, or whoever has `CAP_NET_ADMIN` over this user namespace, which
     /// owns the network namespace (`net_ctl_permissions`).
-    NetAdmin(Seen),
+    NetAdmin(Seen<Namespace>),
     /// The root of the user namespace that owns this PID namespace, or
     /// whoever has `CAP_SYS_ADMIN` over it (`pid_table_root_permissions`).
     PidAdmin(Arc<Namespace>),
@@ -2742,10 +2742,8 @@ enum Writers {
     UserAdmin(Arc<Namespace>),
 }
 
-/// `checkpoint_restore_ns_capable` over the user namespace that owns
-/// `space`.
-fn may_restore(credentials: &crate::credentials::Credentials, space: &Namespace) -> bool {
-    let owner = space.owner();
+/// `checkpoint_restore_ns_capable` over the user namespace `owner`.
+fn may_restore(credentials: &crate::credentials::Credentials, owner: &Namespace) -> bool {
     credentials.capable_in(crate::credentials::CAP_CHECKPOINT_RESTORE, owner)
         || credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
 }
@@ -2761,9 +2759,9 @@ impl Writers {
                 let space = space.now()?;
                 credentials.euid == space.owner().kernel_of(Kind::User, 0).unwrap_or(0)
             }
-            Self::Restorer(space) => may_restore(credentials, &*space.now()?),
+            Self::Restorer(space) => may_restore(credentials, space.now()?.owner()),
             Self::PidRestorer(processes) => calling_pid_space(processes)
-                .is_ok_and(|(_, space)| may_restore(credentials, &space)),
+                .is_ok_and(|(_, space)| may_restore(credentials, space.owner())),
             Self::UserAdmin(user) => {
                 credentials.capable_in(crate::credentials::CAP_SYS_RESOURCE, user)
             }
@@ -2825,7 +2823,7 @@ pub(crate) fn write_as(
 /// What an open sysctl file shows.
 enum Value {
     /// Of the IPC namespace of who opened it, which it does not keep.
-    Mqueue(Seen, Setting),
+    Mqueue(Seen<IpcSpace>, Setting),
     Aio(Arc<crate::aio::Limits>, Aio),
     /// The machine's `fs.inotify.max_queued_events`.
     Inotify(Arc<crate::inotify::Notifier>),
@@ -2833,7 +2831,7 @@ enum Value {
     /// The machine's key sysctls.
     Keys(Arc<crate::keys::Limits>, Keys),
     /// An IPC namespace's, which an open file of it does not keep.
-    Kernel(Seen, Kernel),
+    Kernel(Seen<IpcSpace>, Kernel),
     /// The machine's.
     Machine(Arc<Machine>, Kernel),
     /// The UTS namespace's of the thread whose call it is.

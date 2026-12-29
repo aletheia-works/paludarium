@@ -7099,7 +7099,7 @@ kernel.
   `clone3` are `ENOSPC` and leave every count as it was. A namespace stops
   counting when the last thing that keeps it goes: a task, a descriptor of its
   `/proc/<pid>/ns` file, a mount of that file, a namespace it owns or is the parent of, for a network namespace a socket, for an IPC namespace a mapping
-  of a shared memory segment, and for a PID or user namespace a task that has
+  of a shared memory segment and an open file of `/proc/sysvipc`, and for a PID or user namespace a task that has
   ended but is not yet waited for. The others go before the task's parent can
   learn that it ended. A mount tree that is attached nowhere, as `fsmount` and
   `open_tree` with `OPEN_TREE_CLONE` make it, counts as a mount namespace too

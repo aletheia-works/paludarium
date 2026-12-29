@@ -203,7 +203,7 @@ pub(crate) struct Attachment {
     /// Whether the segment is of huge pages ([`Segment::huge`]).
     huge: bool,
     /// The segment's IPC namespace (Linux's `shm_file_data` holds it).
-    _ipc: crate::namespaces::Held,
+    _ipc: Arc<crate::namespaces::IpcSpace>,
     /// The keyrings of the credentials that attached it, which this open has,
     /// and of those that made the segment, whose own file it holds too
     /// (`shm_file_data`).
@@ -444,7 +444,7 @@ impl Table {
 
 /// The segments of the calling thread's IPC namespace.
 fn segments(c: &Context<'_>) -> Segments {
-    c.group.namespaces(c.tid).ipc.shm.clone()
+    c.group.namespaces(c.tid).ipc.space.shm.clone()
 }
 
 fn result(value: Result<u64, Errno>) -> Outcome {
@@ -621,7 +621,7 @@ fn shmat(c: &Context<'_>, id: i32, addr: u64, flag: i32) -> Result<u64, Errno> {
     let (attachment, size) = {
         let owner = ipc::capable(c, CAP_IPC_OWNER);
         let keyrings = c.files.opener.keyrings();
-        let ipc = Arc::clone(&c.group.namespaces(c.tid).ipc);
+        let ipc = Arc::clone(&c.group.namespaces(c.tid).ipc.space);
         let shm = &ipc.shm;
         let mut table = shm.lock();
         let segment = table.checked(id)?;
@@ -636,7 +636,7 @@ fn shmat(c: &Context<'_>, id: i32, addr: u64, flag: i32) -> Result<u64, Errno> {
             .unwrap_or_else(|| Arc::new(FileSize::new(segment.file_size())));
         let size = file_size.get();
         let attachment = Arc::new(Attachment {
-            _ipc: crate::namespaces::Held::new(&ipc),
+            _ipc: Arc::clone(&ipc),
             id: segment.id,
             file_size,
             name: Arc::clone(&segment.name),
@@ -943,18 +943,18 @@ fn shmid_ds(
 /// them and its owners as the opener's user namespace shows them, with the
 /// bytes of its pages in memory and none swapped.
 pub(crate) fn proc_file(c: &Context<'_>, flags: u32) -> crate::seq::SeqFile {
-    let records = ProcRecords {
-        ipc: crate::namespaces::Held::new(&c.group.namespaces(c.tid).ipc),
+    let records = || ProcRecords {
+        ipc: std::sync::Arc::clone(&c.group.namespaces(c.tid).ipc.space),
         space: c.pid_space(),
         user: c.process.credentials.user.clone(),
     };
-    crate::seq::SeqFile::open(Box::new(records), flags)
+    ipc::proc_file(records, flags)
 }
 /// What `/proc/sysvipc/shm` shows, as Linux's `ipc_proc_iter` holds it
 /// from the open: the IPC namespace of the segments, and the PID and user
 /// namespaces they are shown in.
 struct ProcRecords {
-    ipc: crate::namespaces::Held,
+    ipc: std::sync::Arc<crate::namespaces::IpcSpace>,
     space: std::sync::Arc<crate::namespaces::Namespace>,
     user: crate::users::UserNs,
 }

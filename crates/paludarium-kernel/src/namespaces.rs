@@ -15,7 +15,7 @@ use crate::namespace_counts::{Counted, Ledger};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 pub(crate) const CLONE_NEWTIME: u64 = 0x80;
@@ -262,15 +262,8 @@ pub(crate) struct Namespace {
     /// from what they hold.
     id: u64,
     names: Mutex<UtsNames>,
-    /// The System V shared memory segments of an IPC namespace, which go
-    /// with it, as Linux's `shm_exit_ns` removes them.
-    pub shm: crate::shm::Segments,
-    /// Its System V semaphore sets, which go with it (`sem_exit_ns`).
-    pub sem: crate::sem::Sets,
-    /// Its System V message queues, which go with it (`msg_exit_ns`).
-    pub msg: crate::msg::Queues,
-    /// Its POSIX message queues, the names of its `mqueue` filesystem.
-    pub mq: crate::mqueue::Queues,
+    /// What an IPC namespace has.
+    pub space: Arc<IpcSpace>,
     /// The numbers of a PID namespace.
     pids: Pids,
     /// A nested network namespace's sockets.
@@ -291,44 +284,56 @@ pub(crate) struct Namespace {
     /// Its place in the counts of its maker's namespaces; a first one, which
     /// nobody made, has none.
     counted: Option<Arc<Counted>>,
-    /// How many [`Held`] there are of it.
-    held: AtomicUsize,
 }
 
-/// A namespace that something other than a task, a descriptor of its own file
-/// or a namespace in it keeps: attached shared memory and an open file of
-/// `/proc/sysvipc` keep their IPC namespace (`get_ipc_ns`). It lives on and
-/// counts for its maker, but no one can enter it, so that `listns` leaves it
-/// out once nothing else keeps it. What only looks at one has a [`Seen`].
+/// What an IPC namespace has. The namespace holds it, and so does what Linux
+/// has a reference to the namespace for without a task being able to enter it
+/// by that (`get_ipc_ns`): attached shared memory and an open file of
+/// `/proc/sysvipc`. It goes with the last of them, and counts for the
+/// namespace's maker until then, while `listns` tells only of a
+/// [`Namespace`]. What keeps neither has a [`Seen`] of it.
 #[derive(Debug)]
-pub(crate) struct Held(Arc<Namespace>);
-impl Held {
-    pub(crate) fn new(namespace: &Arc<Namespace>) -> Self {
-        namespace.held.fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(namespace))
+pub(crate) struct IpcSpace {
+    /// The System V shared memory segments, which go with it, as Linux's
+    /// `shm_exit_ns` removes them.
+    pub shm: crate::shm::Segments,
+    /// Its System V semaphore sets, which go with it (`sem_exit_ns`).
+    pub sem: crate::sem::Sets,
+    /// Its System V message queues, which go with it (`msg_exit_ns`).
+    pub msg: crate::msg::Queues,
+    /// Its POSIX message queues, the names of its `mqueue` filesystem.
+    pub mq: crate::mqueue::Queues,
+    /// The namespace's.
+    owner: Option<Arc<Namespace>>,
+    _counted: Option<Arc<Counted>>,
+}
+impl IpcSpace {
+    fn new(owner: Option<Arc<Namespace>>, counted: Option<Arc<Counted>>) -> Arc<Self> {
+        Arc::new(Self {
+            shm: crate::shm::Segments::default(),
+            sem: crate::sem::Sets::default(),
+            msg: crate::msg::Queues::default(),
+            mq: crate::mqueue::Queues::default(),
+            owner,
+            _counted: counted,
+        })
+    }
+    /// The user namespace that owns it.
+    pub(crate) fn owner(&self) -> &Namespace {
+        self.owner.as_deref().unwrap_or(crate::users::first())
     }
 }
-impl std::ops::Deref for Held {
-    type Target = Namespace;
-    fn deref(&self) -> &Namespace {
-        &self.0
+/// A namespace, or what it has, that this does not keep, as an open file of
+/// `/proc/sys` does not: once the last that does lets go, it is not there
+/// (`ENOENT`).
+#[derive(Debug)]
+pub(crate) struct Seen<T>(Weak<T>);
+impl<T> Seen<T> {
+    pub(crate) fn new(of: &Arc<T>) -> Self {
+        Self(Arc::downgrade(of))
     }
-}
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.0.held.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-/// A namespace that this does not keep, as an open file of `/proc/sys` does
-/// not: once the last that does lets go, it is not there (`ENOENT`).
-#[derive(Clone, Debug)]
-pub(crate) struct Seen(Weak<Namespace>);
-impl Seen {
-    pub(crate) fn new(namespace: &Arc<Namespace>) -> Self {
-        Self(Arc::downgrade(namespace))
-    }
-    /// The namespace, for as long as one call looks at it.
-    pub(crate) fn now(&self) -> Result<Arc<Namespace>, Errno> {
+    /// It, for as long as one call looks at it.
+    pub(crate) fn now(&self) -> Result<Arc<T>, Errno> {
         self.0.upgrade().ok_or(Errno::ENOENT)
     }
     pub(crate) fn gone(&self) -> bool {
@@ -459,10 +464,7 @@ impl Namespace {
             inode,
             id,
             names: Mutex::new(names),
-            shm: crate::shm::Segments::default(),
-            sem: crate::sem::Sets::default(),
-            msg: crate::msg::Queues::default(),
-            mq: crate::mqueue::Queues::default(),
+            space: IpcSpace::new(owner.clone(), counted.clone()),
             pids,
             sockets: Sockets::default(),
             mounts: OnceLock::new(),
@@ -471,7 +473,6 @@ impl Namespace {
             offsets: TimeOffsets::default(),
             vvar: TimePage::default(),
             counted,
-            held: AtomicUsize::new(0),
         })
     }
     /// The first user namespace ([`crate::users::first`]).
@@ -495,10 +496,7 @@ impl Namespace {
                 host: Vec::new(),
                 domain: Vec::new(),
             }),
-            shm: crate::shm::Segments::default(),
-            sem: crate::sem::Sets::default(),
-            msg: crate::msg::Queues::default(),
-            mq: crate::mqueue::Queues::default(),
+            space: IpcSpace::new(None, None),
             pids: Pids::default(),
             sockets: Sockets::default(),
             mounts: OnceLock::new(),
@@ -507,7 +505,6 @@ impl Namespace {
             offsets: TimeOffsets::default(),
             vvar: TimePage::default(),
             counted,
-            held: AtomicUsize::new(0),
         })
     }
     /// Its ID (`ns_id`), which no other namespace of any kind has had.
@@ -1096,8 +1093,7 @@ impl Namespaces {
         made.retain(|ns| ns.strong_count() > 0);
         made.push(Arc::downgrade(new));
     }
-    /// The namespaces there are, in the order of their IDs, but those only a
-    /// [`Held`] keeps.
+    /// The namespaces there are, in the order of their IDs.
     pub(crate) fn all(&self) -> Vec<Arc<Namespace>> {
         // Let go of outside the lock: the last holder of one ends it.
         let made: Vec<_> = self
@@ -1107,13 +1103,8 @@ impl Namespaces {
             .iter()
             .filter_map(Weak::upgrade)
             .collect();
-        // Besides the one here.
-        let kept = |ns: &Arc<Namespace>| Arc::strong_count(ns) - 1;
-        let made = made
-            .into_iter()
-            .filter(|ns| kept(ns) > ns.held.load(Ordering::SeqCst));
         // A mount or network namespace being made has no ID yet.
-        let made = made.filter(|ns| ns.id() != 0);
+        let made = made.into_iter().filter(|ns| ns.id() != 0);
         let mut all: Vec<_> = self.first.iter().cloned().chain(made).collect();
         all.sort_by_key(|ns| ns.id());
         all

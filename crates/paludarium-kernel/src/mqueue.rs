@@ -767,7 +767,7 @@ fn now(c: &Context<'_>) -> i64 {
 
 /// The queues of the calling thread's IPC namespace.
 fn queues(c: &Context<'_>) -> Queues {
-    c.group.namespaces(c.tid).ipc.mq.clone()
+    c.group.namespaces(c.tid).ipc.space.mq.clone()
 }
 
 /// A name as `getname` reads it: `EFAULT`, `ENAMETOOLONG` from 4096 bytes,

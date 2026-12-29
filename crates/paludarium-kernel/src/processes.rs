@@ -599,7 +599,7 @@ impl Processes {
             exec_pages: Mutex::new(0),
             wake_clock: None,
             keys: crate::keys::Keys::default(),
-            mqueue_mount: group.namespaces(1).ipc.mq.clone(),
+            mqueue_mount: group.namespaces(1).ipc.space.mq.clone(),
             kcmp_cookies: std::sync::OnceLock::new(),
             aio: Arc::default(),
             io_uring: crate::io_uring::Polls::default(),
@@ -5094,7 +5094,7 @@ impl Kernel {
                 ));
             }
             if flags & crate::namespaces::CLONE_NEWIPC != 0 {
-                namespaces.ipc.mq.made_by(
+                namespaces.ipc.space.mq.made_by(
                     credentials.fsuid,
                     credentials.fsgid,
                     self.host.clock(ClockId::Realtime).unwrap_or(0),
@@ -5654,7 +5654,7 @@ impl Kernel {
             )
         });
         if namespaces & crate::namespaces::CLONE_NEWIPC != 0 {
-            child_namespaces.ipc.mq.made_by(
+            child_namespaces.ipc.space.mq.made_by(
                 credentials.fsuid,
                 credentials.fsgid,
                 self.host.clock(ClockId::Realtime).unwrap_or(0),

@@ -769,6 +769,22 @@ fn an_open_table_keeps_the_namespace_of_an_open_setting() {
     };
     let before = listed(&mut e);
     assert!(before >= 1, "{before}");
+    // An `O_PATH` one keeps nothing.
+    for table in ["shm", "msg", "sem"] {
+        assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+        let table = format!("/proc/sysvipc/{table}");
+        let table = e.on(2, &table, [0o10_000_000, 0]) as u64;
+        let setting = e.on(2, "/proc/sys/kernel/shmmax", [2, 0]) as u64;
+        assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+        assert_eq!(e.call(17, [setting, OUT, 32, 0, 0]), -2);
+        assert_eq!(e.call(3, [table, 0, 0, 0, 0]), 0);
+    }
+    // Attached memory.
+    assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+    let id = e.call(29, [0, 4096, 0o600, 0, 0]) as u64;
+    assert!(e.call(30, [id, 0, 0, 0, 0]) > 0);
+    assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+    assert_eq!(listed(&mut e), before + 1);
     for table in ["shm", "msg", "sem"] {
         assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
         assert_eq!(listed(&mut e), before + 1);

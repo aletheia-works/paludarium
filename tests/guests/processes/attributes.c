@@ -771,31 +771,34 @@ static int space_listed(unsigned long id) {
     return r < 0 && errno != ENOENT ? -errno : r == 1 && first == id;
 }
 /* What is not a task keeps the IPC namespace of open settings, until it lets go: shared memory that is attached, and an
-   open file of /proc/sysvipc. */
+   open file of /proc/sysvipc, but not one opened with O_PATH. */
 static int attached(void) {
     static const char *const files[] = {"/proc/sys/kernel/shmmax", "/proc/sys/fs/mqueue/msg_max"};
     static const char *const keepers[] = {"attached", "/proc/sysvipc/shm", "/proc/sysvipc/msg", "/proc/sysvipc/sem"};
-    for (unsigned keeper = 0; keeper < COUNT(keepers); keeper++) {
+    for (unsigned row = 0; row < 2 * COUNT(keepers) - 1; row++) {
+        const unsigned keeper = row < COUNT(keepers) ? row : row - COUNT(keepers) + 1;
+        const int flags = row < COUNT(keepers) ? O_RDONLY : O_PATH;
+        const char *how = flags ? " O_PATH" : "";
         int fds[COUNT(files)], table = -1;
         void *at = NULL;
         unsigned long id = 0;
         if (unshare(CLONE_NEWIPC)) return 1;
         if (!keeper && (at = shmat(shmget(IPC_PRIVATE, 4096, 0600), NULL, 0)) == (void *)-1) return 2;
-        if (keeper && (table = open(keepers[keeper], O_RDONLY)) < 0) return 3;
+        if (keeper && (table = open(keepers[keeper], flags)) < 0) return 3;
         for (unsigned i = 0; i < COUNT(files); i++)
             if ((fds[i] = open(files[i], O_RDWR)) < 0) return 4;
         int own = open("/proc/self/ns/ipc", O_RDONLY);
         if (syscall(SYS_ioctl, own, 0x8008b70dul, &id)) return 5;
         close(own);
-        printf("%s: listed %d\n", keepers[keeper], space_listed(id));
+        printf("%s%s: listed %d\n", keepers[keeper], how, space_listed(id));
         if (unshare(CLONE_NEWIPC)) return 6;
         for (int ended = 0; ended < 2; ended++) {
             /* One that ends does so a little later. */
             if (ended ? (keeper ? close(table) : shmdt(at)) || gone(fds[0]) || gone(fds[1]) : usleep(300000)) return 7;
-            printf("%s%s: listed %d\n", keepers[keeper], ended ? " ended" : "", space_listed(id));
+            printf("%s%s%s: listed %d\n", keepers[keeper], how, ended ? " ended" : "", space_listed(id));
             for (unsigned i = 0; i < COUNT(files); i++) {
                 char bytes[32];
-                printf("%s%s %s:", keepers[keeper], ended ? " ended" : "", files[i]);
+                printf("%s%s%s %s:", keepers[keeper], how, ended ? " ended" : "", files[i]);
                 say("read", told(pread(fds[i], bytes, sizeof bytes, 0)));
                 say("write", told(write(fds[i], "8192", 4)));
                 say("access", told(syscall(SYS_faccessat2, fds[i], "", W_OK, AT_EMPTY_PATH)));

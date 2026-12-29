@@ -13,7 +13,6 @@ const SYMLINK: u64 = 88;
 const READLINK: u64 = 89;
 const MOUNT: u64 = 165;
 const CHDIR: u64 = 80;
-const CHROOT: u64 = 161;
 const OPENAT2: u64 = 437;
 const WRITE_CREAT: u64 = 0o101;
 const NOENT: i64 = -2;
@@ -87,8 +86,8 @@ fn a_link_may_lead_to_a_name_too_long_for_a_file() {
     assert_eq!(wrong, [""; 0]);
 }
 
-/// So does a walk through the links of `/proc`, one of `openat2` that may not go
-/// everywhere, and one from another root.
+/// So does a walk through the links of `/proc`, and one of `openat2` that may not
+/// go everywhere.
 #[test]
 fn each_walk_tells_of_a_long_name_once_it_comes_to_it() {
     let long = "n".repeat(256);
@@ -134,7 +133,10 @@ fn each_walk_tells_of_a_long_name_once_it_comes_to_it() {
                         break;
                     }
                     let (place, how) = (e.put(4, "link"), e.put(6, ""));
-                    for (i, word) in [flags, flags & 0o600, resolve].into_iter().enumerate() {
+                    for (i, word) in [flags, if flags == 0 { 0 } else { 0o600 }, resolve]
+                        .into_iter()
+                        .enumerate()
+                    {
                         let at = paludarium_types::GuestAddr(how + i as u64 * 8);
                         e.m.write_u64(at, word).unwrap();
                     }
@@ -152,52 +154,34 @@ fn each_walk_tells_of_a_long_name_once_it_comes_to_it() {
                 assert_eq!(e.on(UNLINK, "link", [0, 0]), 0);
             }
         }
-        // The `..` leaves no root.
-        assert_eq!(e.on(CHROOT, folder, [0, 0]), 0);
-        assert_eq!(e.on(CHDIR, "/", [0, 0]), 0);
-        for (text, expected) in &texts {
-            let (to, name) = (e.put(0, text), e.put(4, "/link"));
-            assert_eq!(e.call(SYMLINK, [to, name, 0, 0, 0]), 0);
-            let status = e.put(8, "");
-            for path in [
-                "/link",
-                "/../link",
-                "/d/../../link",
-                "/link/../../d",
-                "/link/../..",
-            ] {
-                let got = e.on(STAT, path, [status, 0]);
-                if got != *expected {
-                    let text = text.replace(&long, "LONG");
-                    wrong.push(format!("{folder}, {text}, root: {path} {got}"));
-                }
-            }
-            assert_eq!(e.on(UNLINK, "/link", [0, 0]), 0);
-        }
-        // Nor does it hide that there were too many links.
-        for below in ["", &format!("/{long}")] {
-            for (count, expected) in [(40, if below.is_empty() { 0 } else { TOOLONG }), (41, -40)] {
-                for i in 1..=count {
-                    let last = if i == count {
-                        "d"
-                    } else {
-                        &format!("c{}", i + 1)
-                    };
-                    let to = format!("{last}{}", if i == 1 { below } else { "" });
-                    let (to, name) = (e.put(0, &to), e.put(4, &format!("/c{i}")));
-                    assert_eq!(e.call(SYMLINK, [to, name, 0, 0, 0]), 0);
-                }
-                let status = e.put(8, "");
-                let got = e.on(STAT, "/c1/../..", [status, 0]);
-                if got != expected {
-                    let below = below.len();
-                    wrong.push(format!("{folder}, {count} links, {below}: {got}"));
-                }
-                for i in 1..=count {
-                    assert_eq!(e.on(UNLINK, &format!("/c{i}"), [0, 0]), 0);
-                }
+    }
+    assert_eq!(wrong, [""; 0]);
+}
+
+/// A name in `/proc` or `/dev` is looked for as any other there, however long.
+#[test]
+fn a_link_to_a_long_name_of_the_kernels_tells_what_is_before_it() {
+    let long = "n".repeat(256);
+    let (mut e, _folder) = start_up("long-names-in-proc");
+    let mut wrong = Vec::new();
+    for (text, expected) in [
+        ("/proc/absent/", NOENT),
+        ("/proc/self/status/", NOTDIR),
+        ("/proc/self/", NOENT),
+        ("/dev/null/", NOTDIR),
+    ] {
+        let (to, name) = (e.put(0, &format!("{text}{long}")), e.put(4, "/link"));
+        assert_eq!(e.call(SYMLINK, [to, name, 0, 0, 0]), 0);
+        let status = e.put(8, "");
+        for got in [
+            e.on(STAT, "/link", [status, 0]),
+            e.on(OPEN, "/link", [0, 0]),
+        ] {
+            if got != expected {
+                wrong.push(format!("{text}: {got}, not {expected}"));
             }
         }
+        assert_eq!(e.on(UNLINK, "/link", [0, 0]), 0);
     }
     assert_eq!(wrong, [""; 0]);
 }

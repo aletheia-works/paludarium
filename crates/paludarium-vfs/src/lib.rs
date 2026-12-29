@@ -496,6 +496,8 @@ const SHORT_SYMLINK_LEN: usize = 128;
 /// ([`FileSystem::kept_file`]).
 #[derive(Clone)]
 pub struct KeptFile {
+    /// The device of the mount it was found on, where a mount table found it.
+    device: Option<u64>,
     inode: u64,
     node: Arc<Mutex<Node>>,
 }
@@ -505,10 +507,17 @@ impl KeptFile {
     pub fn links(&self) -> u64 {
         lock(&self.node).links
     }
-    /// Its inode number.
+    /// The same one, found on the mount with the device `device`.
+    fn on(self, device: u64) -> Self {
+        Self {
+            device: Some(device),
+            ..self
+        }
+    }
+    /// Whether it is the file numbered `inode` on the device `device`.
     #[must_use]
-    pub fn inode(&self) -> u64 {
-        self.inode
+    pub fn is(&self, (device, inode): (u64, u64)) -> bool {
+        self.device == Some(device) && self.inode == inode
     }
 }
 /// An inode's part of its file system's [`Usage`], given back when it goes.

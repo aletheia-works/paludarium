@@ -410,9 +410,6 @@ impl FileSystem for GeneratedFs {
     fn file_itself(&self, path: &[u8], follow: bool) -> Option<crate::KeptFile> {
         self.backing()?.file_itself(path, follow)
     }
-    fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
-        self.backing()?.memory_path(anchor, inode)
-    }
 }
 
 /// What a mount its user cannot change holds another mount of the same files

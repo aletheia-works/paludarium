@@ -108,19 +108,11 @@ impl InUse {
     pub(crate) fn links(&self) -> Option<u64> {
         self.file.as_ref().map(paludarium_vfs::KeptFile::links)
     }
-    /// [`Self::at`] of the FIFO numbered `inode` that was found at `path` on the
-    /// file system with the device `on`, also on one from start-up, as its pipe
-    /// tells of the file ([`Self::links`]): by another name, or none, where `path`
-    /// leads to another file by now, and none once it leads to another file
-    /// system, which numbers its files alike.
-    pub(crate) fn of_fifo(fs: &dyn FileSystem, path: &[u8], (on, inode): (u64, u64)) -> Self {
-        let same = |file: &paludarium_vfs::KeptFile| file.inode() == inode;
-        let file = fs.file_itself(path, true).filter(same).or_else(|| {
-            let other = fs.memory_path(path, inode)?;
-            fs.file_itself(&other, false).filter(same)
-        });
-        // After the look for the file: the mount is still there, so it was then.
-        let file = file.filter(|_| fs.metadata_on(path, true).is_ok_and(|(_, now)| now == on));
+    /// [`Self::at`] of the FIFO `found` (its device and inode) at `path`, also on a
+    /// file system from start-up, as its pipe tells of the file ([`Self::links`]):
+    /// without the file where `path` leads to another one by now.
+    pub(crate) fn of_fifo(fs: &dyn FileSystem, path: &[u8], found: (u64, u64)) -> Self {
+        let file = fs.file_itself(path, true).filter(|file| file.is(found));
         Self {
             file,
             ..Self::at(fs, path)

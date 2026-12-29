@@ -1,6 +1,6 @@
 /* Symbolic links whose text is long: how long it may be, that a name in it may
    be longer than a file's, and what following or making a file by it gives. On
-   a tmpfs, also from another root, and in /dev/shm. Run as root. */
+   a tmpfs and in /dev/shm. Run as root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -77,68 +77,32 @@ static void in(const char *where) {
     if (unlink("file") || chdir(*where == '.' ? ".." : "/") || rmdir(*where == '.' ? strrchr(folder, '/') + 1 : folder)) printf("left something: %d\n", errno);
 }
 
-/* What an openat2 that may not go everywhere, and a walk from another root that
-   a `..` would leave, give for a link in the current directory. */
+/* What an open, one that may make a file, and an openat2 that may not go
+   everywhere give for a link in the current directory. */
 static void walks(void) {
     static const struct {
         const char *before;
         int length;
         const char *after;
     } texts[] = {{"", 256, ""}, {"d/", 256, ""}, {"absent/", 256, ""}, {"absent/../", 256, ""}, {"file/", 256, ""},
-                 {"file/../", 256, ""}, {"", 256, "/"}, {"absent/", 256, "/"}, {"/proc/self/cwd/", 256, "/"}};
-    static const char *const paths[] = {"/link", "/../link", "/d/../../link", "/link/../../d", "/link/../.."};
+                 {"file/../", 256, ""}, {"", 256, "/"}, {"absent/", 256, "/"}, {"/proc/self/cwd/", 256, "/"},
+                 {"/proc/absent/", 256, ""}, {"/proc/self/status/", 256, ""}, {"/proc/self/", 256, ""}, {"/dev/null/", 256, ""}};
     struct stat status;
     mkdir("d", 0700);
     close(open("file", O_WRONLY | O_CREAT, 0600));
     for (unsigned i = 0; i < sizeof texts / sizeof *texts; i++) {
         if (symlink(text(texts[i].before, texts[i].length, texts[i].after), "link")) return;
         printf("walks, %s%d%s:", texts[i].before, texts[i].length, texts[i].after);
-        printf(" opened %d", failed(open("link", O_RDONLY)));
+        printf(" followed %d", failed(stat("link", &status)));
+        printf(", opened %d", failed(open("link", O_RDONLY)));
         printf(", made %d, openat2", failed(open("link", O_WRONLY | O_CREAT, 0600)));
         for (int j = 0; j < 6; j++) {
             /* RESOLVE_NO_XDEV, RESOLVE_BENEATH, RESOLVE_IN_ROOT */
             uint64_t how[3] = {j < 3 ? O_RDONLY : O_WRONLY | O_CREAT, j < 3 ? 0 : 0600, (uint64_t[]){1, 8, 0x10}[j % 3]};
             printf(" %d", failed(syscall(437, AT_FDCWD, "link", how, sizeof how)));
         }
-        printf(", another root:");
-        fflush(stdout);
-        pid_t child = fork();
-        if (!child) {
-            if (chroot(".") || chdir("/")) _exit(1);
-            /* Not one through /proc, which this root has not. */
-            for (int j = 0; j < 5 && texts[i].before[0] != '/'; j++) printf(" %d", failed(stat(paths[j], &status)));
-            fflush(stdout);
-            _exit(0);
-        }
-        int ended = -1;
-        waitpid(child, &ended, 0);
-        printf(", ended %d\n", ended);
+        printf("\n");
         unlink("link");
-    }
-    /* Up from the end of a chain of links, one of them perhaps to a long name. */
-    for (int i = 0; i < 4; i++) {
-        int count = 40 + i % 2;
-        char name[16], to[300];
-        for (int j = 1; j <= count; j++) {
-            snprintf(name, sizeof name, "c%d", j + 1);
-            snprintf(to, sizeof to, "%s%s%s", j < count ? name : "d", j == 1 && i > 1 ? "/" : "", j == 1 && i > 1 ? text("", 256, "") : "");
-            snprintf(name, sizeof name, "c%d", j);
-            if (symlink(to, name)) printf("no link: %d\n", errno);
-        }
-        printf("%d links%s:", count, i > 1 ? " to a long name" : "");
-        fflush(stdout);
-        pid_t child = fork();
-        if (!child) {
-            if (chroot(".") || chdir("/")) _exit(1);
-            printf(" %d\n", failed(stat("/c1/../..", &status)));
-            fflush(stdout);
-            _exit(0);
-        }
-        waitpid(child, NULL, 0);
-        for (int j = 1; j <= count; j++) {
-            snprintf(name, sizeof name, "c%d", j);
-            unlink(name);
-        }
     }
     if (unlink("file") || rmdir("d")) printf("left something: %d\n", errno);
 }

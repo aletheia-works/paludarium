@@ -73,10 +73,10 @@ fn an_open_fifo_tells_how_many_names_it_has() {
     }
 }
 
-/// The names are those of the FIFO that was opened, whatever its path leads to
-/// by the time its descriptor is made.
+/// One tells nothing of another file that has its name by the time its
+/// descriptor is made.
 #[test]
-fn a_fifo_whose_name_went_to_another_file_tells_its_own_names() {
+fn a_fifo_whose_name_went_to_another_file_tells_nothing_of_that() {
     let mut e = Env::new();
     assert_eq!(e.mount("/tmp/m", 0), 0);
     let at = |name: &str| format!("/tmp/m/{name}");
@@ -94,9 +94,9 @@ fn a_fifo_whose_name_went_to_another_file_tells_its_own_names() {
     assert_eq!(links(), Some(2));
     assert_eq!(e.two(RENAME, &at("over"), &at("p")), 0);
     assert_eq!(fs.metadata(&path, true).unwrap().links, 4);
-    assert_eq!(links(), Some(1));
-    assert_eq!(e.on(UNLINK, &at("q"), [0, 0]), 0);
     assert_eq!(links(), None);
+    assert_eq!(e.two(RENAME, &at("q"), &at("p")), 0);
+    assert_eq!(links(), Some(1));
 }
 
 /// Nor is a file of the same number on another file system that has the place

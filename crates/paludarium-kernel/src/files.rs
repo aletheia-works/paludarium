@@ -2524,8 +2524,6 @@ impl Files {
         // Of a link's target, how many names are still to be walked.
         let mut linked = 0_usize;
         let mut links = 0;
-        // The last link that `joined` names itself, and how many came before.
-        let mut named = (Route::from_root("/"), 0);
         let mut at = Route::from_root("/");
         while ups > 0 || linked > 0 {
             let Some(part) = left.pop_front() else {
@@ -2565,25 +2563,8 @@ impl Files {
                     at = next;
                     continue;
                 }
-                let found = fs.metadata(&next, false);
-                let link = (found.as_ref()).is_ok_and(|stat| stat.mode & 0o170000 == SYMLINK);
-                if link && written {
-                    named = (next.clone(), links);
-                }
-                if link && links == 40 {
-                    // One too many. The call's own lookup counts them again,
-                    // from the link that `joined` names, if that led to all.
-                    left.retain(|part| part != b"..");
-                    at = next;
-                    if named.1 == 0 {
-                        left.clear();
-                        at = named.0;
-                    }
-                    at = at.followed_by(b"/.");
-                    break;
-                }
-                match found {
-                    Ok(_) if link => {
+                match fs.metadata(&next, false) {
+                    Ok(stat) if stat.mode & 0o170000 == SYMLINK && links < 40 => {
                         links += 1;
                         if let Ok(target) = fs.follow_link(&next)
                             && !target.is_empty()
@@ -2639,9 +2620,8 @@ impl Files {
                 });
                 break;
             }
-            // The walk ends here: nothing below is a name to go up from, nor
-            // one that it comes to find too long.
-            left.retain(|part| part != b".." && part.len() <= NAME_MAX);
+            // The walk ends here: nothing below is a name to go up from.
+            left.retain(|part| part != b"..");
             at = at.followed_by(b"/.");
             break;
         }
@@ -4586,9 +4566,6 @@ impl HostFs for DevNames {
 impl FileSystem for DevNames {
     fn file_itself(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::KeptFile> {
         self.fs().file_itself(path, follow)
-    }
-    fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
-        self.fs().memory_path(anchor, inode)
     }
 }
 /// The root of the kernel's own devtmpfs as a new mount of it shows it
@@ -15920,9 +15897,7 @@ fn resolve_scoped(
     if link_slash || crate::permissions::slash_after_name(raw) {
         p.end_in_slash();
     }
-    if !Generated::of(&p).made()
-        && let Some(error) = ends_before_long(&c.files.fs(), &p)
-    {
+    if let Some(error) = ends_before_long(&c.files.fs(), &p) {
         return Err(error);
     }
     let bound = bound.filter(|at| at.place(&p).is_some());
@@ -16911,6 +16886,10 @@ fn open_path(
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
+                // No file has so long a name: the walk tells what is wrong first.
+                if has_long_name(&target) && Generated::of(&target).mounted() {
+                    generated_stat(c, &target, true)?.ok_or(Errno::ENOENT)?;
+                }
                 let on = mount_reached(c, None, &target, None, flags);
                 let _held = may_write_generated(c, &target, flags, on.as_deref())?;
                 if REOPENED.with_borrow(Option::is_none) && on.is_some() {
@@ -17925,10 +17904,9 @@ fn generated_target_as(
         b"" => target, // The root.
         name => target.prefix(name.len()),
     };
-    if target
-        .rsplit(|&b| b == b'/')
-        .next()
-        .is_some_and(|name| name.len() > NAME_MAX)
+    // The walk came to it ([`ends_before_long`]).
+    if !Generated::of(&target).mounted()
+        && (target.rsplit(|&b| b == b'/').next()).is_some_and(|name| name.len() > NAME_MAX)
     {
         return Err(Errno::ENAMETOOLONG);
     }
@@ -18074,12 +18052,17 @@ fn past_magic_link(c: &Context<'_>, path: Vec<u8>) -> Result<Option<(Vec<u8>, us
 }
 /// The longest name a file can have.
 const NAME_MAX: usize = 255;
+/// Whether `path` has a name longer than a file's.
+fn has_long_name(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/').any(|name| name.len() > NAME_MAX)
+}
 /// The error of a walk of `path`, a link's text in it, if that has a name too long
 /// for a file: the walk's own where it ends before it comes to that. None for a
 /// last name with a slash after it that the walk comes to, as an open that may
-/// make a file tells of the slash first (`EISDIR`).
+/// make a file tells of the slash first (`EISDIR`), nor for one in `/proc` or
+/// `/dev`, whose own lookup tells.
 fn ends_before_long(fs: &Walks, path: &Route) -> Option<Errno> {
-    if !path.split(|&b| b == b'/').any(|name| name.len() > NAME_MAX) {
+    if !has_long_name(path) || Generated::of(path).mounted() {
         return None;
     }
     let mut before = 0;

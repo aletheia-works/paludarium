@@ -5423,7 +5423,8 @@ impl FileSystem for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true).ok()?;
         let (fs, at) = self.backing(&entries, &loc);
-        fs.file_itself(&at, false)
+        let file = fs.file_itself(&at, false)?;
+        Some(file.on(self.device_of(&entries, &loc)))
     }
     /// A boot mount's too, which a remount read-only of it also checks.
     fn mount_writer(&self, path: &[u8], follow: bool) -> Result<Option<MountPin>, Errno> {

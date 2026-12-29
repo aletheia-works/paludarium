@@ -321,20 +321,19 @@ impl Execution {
             match next {
                 Next::Resume | Next::Stopped => {}
                 Next::Exit(status) => {
-                    // Not a run that another thread's exit or a signal ended:
-                    // no exception of this thread's.
-                    let excepted = !matches!(
-                        reason,
-                        ExitReason::Syscall { .. } | ExitReason::BudgetExhausted { .. }
-                    );
-                    if excepted
-                        && matches!(status, ExitStatus::Signaled(_))
+                    // Only an exception that ended the process: this thread
+                    // ended it, not another, and by the exception's signal,
+                    // not by another signal or for want of memory.
+                    let ended = Some(status);
+                    if signal_of(&reason).map(ExitStatus::Signaled) == ended
+                        && thread.state.exit_status == ended
+                        && self.group.status() == ended
                         && kernel.process().pid == 1
                     {
-                        *self
-                            .last_stop
+                        self.last_stop
                             .lock()
-                            .unwrap_or_else(PoisonError::into_inner) = Some(reason);
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get_or_insert(reason);
                     }
                     return Ok(status);
                 }
@@ -397,6 +396,26 @@ impl Execution {
             .pop()
             .unwrap_or_else(|| Err(Error::new(ErrorKind::Internal, "missing worker result")))
     }
+}
+
+/// The signal an exception sends, or none for a stop that is no exception.
+fn signal_of(reason: &ExitReason) -> Option<i32> {
+    Some(match reason {
+        ExitReason::PageFault { .. }
+        | ExitReason::GeneralProtection { .. }
+        | ExitReason::Halt { .. }
+        | ExitReason::SegmentFault { trap: 13, .. } => signal::SIGSEGV,
+        ExitReason::BusError { .. } | ExitReason::SegmentFault { .. } => signal::SIGBUS,
+        ExitReason::InvalidOpcode { .. } => signal::SIGILL,
+        ExitReason::ArithmeticFault { .. }
+        | ExitReason::FloatingPointFault { .. }
+        | ExitReason::MathFault { .. } => signal::SIGFPE,
+        ExitReason::SingleStep { .. }
+        | ExitReason::Breakpoint { .. }
+        | ExitReason::HardwareBreakpoint { .. } => signal::SIGTRAP,
+        // `Syscall`, and `BudgetExhausted`: the run stopped short.
+        _ => return None,
+    })
 }
 
 /// Holds back the host thread of a leader that an `execve` ended, until the

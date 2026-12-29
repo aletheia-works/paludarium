@@ -340,8 +340,9 @@ impl Session {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    /// The CPU stop that ended the guest, if it ended by a guest exception
-    /// (for diagnostics; not part of the guest-visible result).
+    /// The CPU stop that ended the guest in the last run, if it ended by a
+    /// guest exception (for diagnostics; not part of the guest-visible
+    /// result).
     #[must_use]
     pub fn termination_detail(&self) -> Option<ExitReason> {
         *self
@@ -393,7 +394,16 @@ impl Session {
 
     /// Runs the guest to completion (W2–W4).
     pub fn run(&self) -> Result<ExitStatus, Error> {
+        self.forget_last_stop();
         self.run_with_file_system(self.initial_file_system()?)
+    }
+
+    /// What ended one run is not told of the next.
+    fn forget_last_stop(&self) {
+        *self
+            .last_stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Creates the validated initial filesystem without executing the guest.
@@ -410,6 +420,7 @@ impl Session {
         &self,
         fs: Arc<dyn paludarium_vfs::FileSystem>,
     ) -> Result<ExitStatus, Error> {
+        self.forget_last_stop();
         let mut random = [0u8; 16];
         self.host.random_bytes(&mut random)?;
         let envp: Vec<Vec<u8>> = self

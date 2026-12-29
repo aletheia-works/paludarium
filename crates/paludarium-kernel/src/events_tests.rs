@@ -13216,6 +13216,18 @@ mod looks {
         blocks(f, out);
         (out, writes(f, into, b"x"))
     }
+    /// The same, whose event is that its only writer closes.
+    fn closing_pipe(f: &mut Fixture) -> (u64, Event) {
+        let [out, into] = pipes(f);
+        blocks(f, out);
+        let fds = Arc::clone(&f.kernel.files.fds);
+        let into = u32::try_from(into).unwrap();
+        let event = move || {
+            let gone = fds.lock().unwrap().remove(&into);
+            drop(gone.unwrap());
+        };
+        (out, Box::new(event))
+    }
     /// The address and length of an open mask, as `pselect6` takes it.
     fn open_mask(f: &mut Fixture) -> [u64; 2] {
         // It alone lets the timer's signal in.
@@ -13243,7 +13255,7 @@ mod looks {
                 (0, [0, FULL[0], 8, 0, 0, 0], Box::new(event))
             },
             gives: 1,
-            first: true,
+            first: false,
         },
         Blocked {
             name: "pipe write",
@@ -13263,6 +13275,44 @@ mod looks {
             },
             gives: 1,
             first: true,
+        },
+        Blocked {
+            name: "pipe read, the last writer gone",
+            make: |f| {
+                let (out, event) = closing_pipe(f);
+                (0, [out, FULL[0], 8, 0, 0, 0], event)
+            },
+            gives: 0,
+            first: true,
+        },
+        Blocked {
+            name: "splice from a pipe to a file, the last writer gone",
+            make: |f| {
+                let ((from, event), to) = (closing_pipe(f), memory_file(f));
+                (275, [from, 0, to, 0, 8, 0], event)
+            },
+            gives: 0,
+            first: true,
+        },
+        Blocked {
+            name: "splice from a pipe, the last writer gone",
+            make: |f| {
+                let ((from, event), [_, to]) = (closing_pipe(f), pipes(f));
+                blocks(f, to);
+                (275, [from, 0, to, 0, 8, 0], event)
+            },
+            gives: 0,
+            first: false,
+        },
+        Blocked {
+            name: "tee, the last writer gone",
+            make: |f| {
+                let ((from, event), [_, to]) = (closing_pipe(f), pipes(f));
+                blocks(f, to);
+                (276, [from, to, 8, 0, 0, 0], event)
+            },
+            gives: 0,
+            first: false,
         },
         Blocked {
             name: "splice into a full pipe",
@@ -13647,8 +13697,13 @@ mod looks {
         Signal,
         /// The call has a time limit, if there is one for it, and that is up.
         SignalAndTime,
-        /// Another thread made the file nonblocking before it sent the signal.
+        /// Another thread made the file nonblocking before it sent the signal:
+        /// not one that a poll or a splice from a file waits for.
         SignalAndNonblock,
+        /// The same without a signal, and the event only later.
+        NonblockAndLaterEvent,
+        /// Work of an io_uring ring, which ends a wait as a signal does.
+        EventAndWork,
         /// A timer's signal that ends the process.
         EventAndFatal,
         /// `execve` or a tracer.
@@ -13670,7 +13725,7 @@ mod looks {
         f.thread.cpu.gpr[reg::RSP] = DATA + 0x3800;
         let (call, args, event) = (case.make)(&mut f);
         // Which sockets have, but for those a poll or an epoll waits for.
-        let limited = with == SignalAndTime && {
+        let limited = matches!(with, SignalAndTime | EventAndWork) && {
             let limit = [0u64, 5_000].map(u64::to_le_bytes).concat();
             f.mem.write(GuestAddr(DATA + 0x600), &limit).unwrap();
             [20, 21].map(|name| f.ret(54, [args[0], 1, name, DATA + 0x600, 16, 0])) == [0; 2]
@@ -13703,18 +13758,30 @@ mod looks {
         let changed = f.kernel.files.descriptor(args[0]).ok();
         let changed = changed.map(|d| Arc::clone(&d.file));
         let (group, host) = (Arc::clone(&f.kernel.group), Arc::clone(&f.host));
+        let nonblock = move || {
+            if let Some(file) = changed {
+                file.set_flags(file.flags() | 0x800).unwrap();
+            }
+        };
+        let first = (with == NonblockAndLaterEvent).then(|| nonblock.clone());
         let ends = move || {
             if !matches!(with, Signal | SignalAndTime | SignalAndNonblock) {
                 event();
             }
-            if with == SignalAndNonblock
-                && let Some(file) = changed
-            {
-                file.set_flags(file.flags() | 0x800).unwrap();
+            if with == SignalAndNonblock {
+                nonblock();
+            }
+            if with == EventAndWork {
+                inbox.notify_signal(true);
             }
             if !matches!(
                 with,
-                Event | EventAndTimersSignal | EventAndFatal | EventAndInterruption
+                Event
+                    | EventAndTimersSignal
+                    | EventAndFatal
+                    | EventAndInterruption
+                    | NonblockAndLaterEvent
+                    | EventAndWork
             ) {
                 group.send_process_from(10, 2, 0).unwrap();
             }
@@ -13730,11 +13797,18 @@ mod looks {
             host.now.fetch_max(now + later, Ordering::SeqCst);
         };
         let host = Arc::clone(&f.host);
-        *f.host.action.lock().unwrap() = Some(if with == LaterEventAndSignal {
-            Box::new(move || *host.action.lock().unwrap() = Some(Box::new(ends)))
-        } else {
-            Box::new(ends)
-        });
+        *f.host.action.lock().unwrap() = Some(
+            if matches!(with, LaterEventAndSignal | NonblockAndLaterEvent) {
+                Box::new(move || {
+                    if let Some(first) = first {
+                        first();
+                    }
+                    *host.action.lock().unwrap() = Some(Box::new(ends));
+                })
+            } else {
+                Box::new(ends)
+            },
+        );
         // Past its instruction, which a call made again goes back to.
         f.thread.cpu.rip = GuestAddr(DATA + 0x3002);
         let next = f.next(call, args);
@@ -13750,8 +13824,14 @@ mod looks {
             EventAndSignal | LaterEventAndSignal | EventAndTimersSignal if case.first => {
                 (Next::Resume, case.gives)
             }
-            // Its time comes in the first wait.
-            LaterEventAndSignal if case.name == "timerfd read" => (Next::Resume, 8),
+            // Those look at it as each wait ends too, but for a signal.
+            NonblockAndLaterEvent if RECHECKS.contains(&case.name) => {
+                (Next::Resume, Errno::EAGAIN.to_syscall_return())
+            }
+            NonblockAndLaterEvent => (Next::Resume, case.gives),
+            EventAndWork if case.first => (Next::Resume, case.gives),
+            // Made again, but for one with a limit.
+            EventAndWork if !limited => (Next::Resume, call),
             // The timerfd's own time is what it waits for.
             SignalAndTime if case.name == "timerfd read" => (Next::Resume, 8),
             // These look at `O_NONBLOCK` before the signal as they wake.
@@ -13773,8 +13853,9 @@ mod looks {
     ];
     /// A signal that comes with what a call waits for leaves the answer to the
     /// kind of call. Without that event the signal is the answer, also where
-    /// the call's time is up. A fatal signal, and an interruption, end every
-    /// call without another look.
+    /// the call's time is up, which Linux looks at first for some of them
+    /// (docs/guide/limitations.md). A fatal signal, and an interruption, end every
+    /// call without another look. Work of io_uring ends a wait as a signal does.
     #[test]
     fn a_call_a_signal_wakes_looks_once_more_and_no_more() {
         use With::*;
@@ -13788,6 +13869,8 @@ mod looks {
                 (Signal, "a signal"),
                 (SignalAndTime, "a signal and the end of its time"),
                 (SignalAndNonblock, "a signal, made nonblocking"),
+                (NonblockAndLaterEvent, "made nonblocking, later the event"),
+                (EventAndWork, "the event and io_uring work"),
                 (EventAndFatal, "the event and a timer's fatal signal"),
                 (EventAndInterruption, "the event and an interruption"),
                 (

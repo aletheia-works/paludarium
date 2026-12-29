@@ -7671,6 +7671,8 @@ impl InetSocket {
             return Err(EOPNOTSUPP);
         }
         let wait = crate::sockets::wait_for(c, self.timeout(true))?;
+        // Read once, as Linux does as the call starts.
+        let nowait = nowait || self.nonblocking();
         let mut slept = crate::waits::Slept::default()
             .looks_again(true)
             .timed(!wait.forever());
@@ -7693,7 +7695,7 @@ impl InetSocket {
                 return Ok(accepted);
             }
             slept.nothing(c)?;
-            if nowait || self.nonblocking() {
+            if nowait {
                 return Err(Errno::EAGAIN);
             }
             let Some(deadline) = wait.deadline(c)? else {

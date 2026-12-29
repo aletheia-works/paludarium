@@ -2841,12 +2841,23 @@ still follow 7.0 and are moving to master
   read of an `AF_UNIX` stream, a `connect` to an `AF_UNIX` listener without room,
   a `msgsnd`, and a write to TCP or a terminal. Here they may do their work
   instead, and `SA_RESTART` does not make such a `connect` again, which on Linux
-  it does where the socket has no time limit. Both are being implemented. Other
-  calls give `EINTR` as a signal ends
+  it does where the socket has no time limit. Both are being implemented. A read
+  of the guest's standard input gives `EINTR` here where a signal ends its wait,
+  also if input came with it, which stays for the next read: on Linux a pipe or
+  a terminal there gives the input. Other calls give `EINTR` as a signal ends
   their wait, or do their work if they had woken before it, and were not
   compared: such as a send of an `AF_UNIX` datagram, a TCP `connect`, a read or
   write of a netlink socket, a write to the guest's standard output, a read of a
   userfaultfd, an open of a FIFO, and a file lock.
+- **A signal that comes as a call's own time is up**: every call gives `EINTR`
+  here. On Linux 7.4 a receive from an `AF_UNIX` datagram or sequenced-packet
+  socket, TCP or UDP, an `accept` and a stream write of an `AF_UNIX` socket, all
+  with a time limit of the socket, and a `semtimedop` give `EAGAIN`, and an
+  `epoll_wait` gives 0. This is being implemented.
+- **`O_NONBLOCK` set while a call waits**: a blocked read of a terminal, inotify
+  or fanotify, and a write to a pipe, look at the flag every 10 ms here, and
+  give `EAGAIN` once it is set. On Linux they look at it again only as something
+  wakes them. This is being implemented.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and

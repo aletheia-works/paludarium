@@ -288,6 +288,8 @@ fn read_signals(
         return Err(Errno::EINVAL);
     }
     let mut taken = 0;
+    // Read once, as Linux does as the call starts.
+    let nowait = nowait || file.flags.load(Ordering::SeqCst) & NONBLOCK != 0;
     let mut slept = crate::waits::Slept::default().looks_again(true);
     while taken < records {
         // Again each time, as the actions may change while it waits.
@@ -309,7 +311,7 @@ fn read_signals(
             break;
         }
         slept.nothing(c)?;
-        if nowait || file.flags.load(Ordering::SeqCst) & NONBLOCK != 0 {
+        if nowait {
             return Err(Errno::EAGAIN);
         }
         if crate::events::signalled(c) {

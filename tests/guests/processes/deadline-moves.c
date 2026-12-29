@@ -11,18 +11,19 @@
    finds both as it runs, and the row tells that these calls take what came. In
    the emulator many of them do not see the signal before they have: that they
    look again after one is for the unit test
-   `a_call_a_signal_wakes_looks_once_more_and_no_more`, which has these kinds of
-   call too, but for the queues and semaphores. Runs as root, to make deadline
-   tasks.
+   `a_call_a_signal_wakes_looks_once_more_and_no_more`, which has most of these
+   kinds of call too. Runs as root, to make deadline tasks.
 
    As waits-made-nonblocking, nothing comes a second time: this process makes the
    files the task waits for nonblocking, then sends the signal. Most calls give
    EINTR, as they read the flag when they start or return from the wait itself; a
    few look at the flag again first, and give EAGAIN. No deadline is made.
 
-   The kinds with ONLY_SIGNAL are in those two modes alone, as the emulator
-   counts the wake-up of most of them only once they have moved something
-   (docs/guide/limitations.md). Reads of an AF_UNIX stream give EINTR on Linux
+   As waits-other-ends, something else ends the wait: `endings`.
+
+   The kinds with ONLY_SIGNAL are in deadline-moves-signal and
+   waits-made-nonblocking alone, as the emulator counts the wake-up of most of
+   them only once they have moved something (docs/guide/limitations.md). Reads of an AF_UNIX stream give EINTR on Linux
    where a signal comes with a byte, and the emulator may take the byte: they are
    NO_SIGNAL. A connect, a msgsnd, and writes to TCP and a terminal, which do the
    same, are not here. */
@@ -71,6 +72,8 @@ static pid_t task;
 static volatile int64_t *over;
 /* What ended the last call: 0, or its error. */
 static volatile int *gave;
+/* As such an error: a call that gave only a part. */
+#define PART -1
 /* The row under way. */
 static const char *doing = "none";
 
@@ -350,7 +353,7 @@ static void full_queue(void) {
     mq_give();
 }
 
-/* The kinds that only deadline-moves-signal has. */
+/* The kinds with ONLY_SIGNAL. */
 static void connects(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     NEED(fd >= 0 && !connect(fd, (void *)&local, sizeof local));
@@ -434,7 +437,7 @@ static void call_receive_both(void) {
     NEED(send(out, "y", 1, 0) == 1);
     ssize_t n = recv(in, buffer, 2, MSG_WAITALL);
     NEED(n == 2 || (n == 1 && sends));
-    if (n == 1) *gave = EINTR;
+    if (n == 1) *gave = PART;
 }
 static void call_ppoll(void) {
     struct pollfd one = {in, POLLIN, 0};
@@ -678,7 +681,7 @@ static int made_nonblocking(const struct kind *kind) {
     waitpid(pid, NULL, 0);
     if (kind->end) kind->end();
     printf("%s, made nonblocking: waits=%d", kind->name, waits);
-    printf(" %s\n", !done ? "not over" : *gave == EINTR ? "EINTR" : *gave == EAGAIN ? "EAGAIN" : "done");
+    printf(" %s\n", !done ? "not over" : *gave == EINTR ? "EINTR" : *gave == EAGAIN ? "EAGAIN" : *gave == PART ? "a part" : "done");
     fflush(stdout);
     return TOLD;
 }
@@ -758,11 +761,166 @@ static int two(const struct kind *kind, int stalls, int last) {
     return TOLD;
 }
 
+/* What else ends a wait: the other end closes, and a signal comes with that; or
+   the event comes with work of the task's io_uring ring. The task sleeps past
+   its deadline, as in `row`, and finds both as it runs. A tee and a splice from
+   a pipe to a pipe give EINTR on Linux as the writer closes; the emulator may
+   find the end of the pipe before the signal, so they are in the unit test alone. */
+enum { OUT_CLOSES, IN_CLOSES, WORK };
+static ssize_t end_read(void) { return read(in, buffer, FULL); }
+static ssize_t end_receive(void) { return recv(in, buffer, FULL, 0); }
+static ssize_t end_write(void) { return write(out, buffer, FULL); }
+static ssize_t end_splice(void) { return splice(in, NULL, other, NULL, FULL, 0); }
+static ssize_t end_vmsplice_out(void) {
+    struct iovec page = {buffer, FULL};
+    return vmsplice(in, &page, 1, 0);
+}
+static ssize_t end_vmsplice(void) {
+    struct iovec page = {buffer, FULL};
+    return vmsplice(out, &page, 1, 0);
+}
+static ssize_t end_splice_into(void) { return splice(other, NULL, out, NULL, FULL, 0); }
+static ssize_t end_tee_into(void) { return tee(other, out, FULL, 0); }
+static ssize_t end_splice_file(void) {
+    loff_t from = 0;
+    return splice(other, &from, out, NULL, FULL, 0);
+}
+static ssize_t end_sendfile(void) {
+    off_t from = 0;
+    return sendfile(out, other, &from, FULL);
+}
+static ssize_t end_poll(void) {
+    struct pollfd one = {in, POLLIN, 0};
+    return poll(&one, 1, 2000);
+}
+static ssize_t end_epoll(void) {
+    struct epoll_event one;
+    return epoll_wait(other, &one, 1, 2000);
+}
+static ssize_t end_accept(void) { return accept(in, NULL, NULL) < 0 ? -1 : 1; }
+static void filled_stream(void) {
+    stream();
+    while (send(out, buffer, FULL, MSG_DONTWAIT) > 0);
+    NEED(errno == EAGAIN);
+}
+/* A poll of `in` by an io_uring ring of the task, whose work comes with the
+   event, as a signal would. The offsets are those of the structures of
+   io_uring_setup(2). */
+static void ring_poll(void) {
+    uint32_t params[30] = {0};
+    int ring = (int)syscall(425, 1, params);
+    NEED(ring >= 0);
+    char *queue = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0);
+    char *entry = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000);
+    NEED(queue != MAP_FAILED && entry != MAP_FAILED);
+    uint32_t events = POLLIN;
+    memset(entry, 0, 64);
+    entry[0] = 6;
+    memcpy(entry + 4, &in, 4);
+    memcpy(entry + 28, &events, 4);
+    *(uint32_t *)(queue + params[16]) = 0;
+    __atomic_store_n((uint32_t *)(queue + params[11]), 1, __ATOMIC_RELEASE);
+    NEED(syscall(426, ring, 1, 0, 0, NULL, 0) == 1);
+}
+static const struct ending {
+    const char *name;
+    void (*make)(void);
+    ssize_t (*call)(void);
+    int how;
+    /* For WORK, and whether the socket has a time limit. */
+    void (*event)(void);
+    int limited;
+} endings[] = {
+    {"pipe read", pipes, end_read, OUT_CLOSES},
+    {"splice from a pipe", splices, end_splice, OUT_CLOSES},
+    {"vmsplice from a pipe", pipes, end_vmsplice_out, OUT_CLOSES},
+    {"unix packet recv", packets, end_receive, OUT_CLOSES},
+    {"TCP recv", tcp, end_receive, OUT_CLOSES},
+    {"pipe write", full_pipe, end_write, IN_CLOSES},
+    {"splice into a full pipe", full_splice, end_splice_into, IN_CLOSES},
+    {"tee into a full pipe", full_splice, end_tee_into, IN_CLOSES},
+    {"splice from a file into a full pipe", full_from_file, end_splice_file, IN_CLOSES},
+    {"sendfile into a full pipe", full_from_file, end_sendfile, IN_CLOSES},
+    {"vmsplice into a full pipe", full_pipe, end_vmsplice, IN_CLOSES},
+    {"unix stream write", filled_stream, end_write, IN_CLOSES},
+    {"pipe read", pipes, end_read, WORK, give_byte},
+    {"unix stream recv", stream, end_receive, WORK, give_byte},
+    {"unix stream recv, limited", stream, end_receive, WORK, give_byte, 1},
+    {"unix datagram recv, limited", datagram, end_receive, WORK, give_byte, 1},
+    {"TCP recv, limited", tcp, end_receive, WORK, give_byte, 1},
+    {"UDP recv, limited", udp, end_receive, WORK, give_byte, 1},
+    {"TCP accept", listens, end_accept, WORK, connects},
+    {"TCP accept, limited", listens, end_accept, WORK, connects, 1},
+    {"unix accept, limited", unix_listener, end_accept, WORK, call_connect, 1},
+    {"poll", pipes, end_poll, WORK, give_byte},
+    {"epoll_wait", epolls, end_epoll, WORK, give_byte},
+};
+static int other_end(const struct ending *ending, int stalls, int last) {
+    static const char *const with[] = {"the writer closes", "the reader closes", "ring work"};
+    struct sigaction action = {.sa_handler = caught};
+    const struct timeval time = {2, 0};
+    int start_task[2];
+    char c;
+    NEED(!sigaction(SIGUSR2, &action, NULL) && signal(SIGPIPE, SIG_IGN) != SIG_ERR && !pipe(start_task));
+    ending->make();
+    if (ending->limited)
+        NEED(!setsockopt(in, SOL_SOCKET, SO_RCVTIMEO, &time, sizeof time) &&
+             !setsockopt(out > 0 ? out : in, SOL_SOCKET, SO_SNDTIMEO, &time, sizeof time));
+    over[0] = over[1] = -1;
+    pid_t pid = fork();
+    NEED(pid >= 0);
+    if (!pid) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (ending->how == OUT_CLOSES) close(out);
+        if (ending->how == IN_CLOSES) close(in);
+        if (ending->how == WORK) ring_poll();
+        NEED(read(start_task[0], &c, 1) == 1);
+        over[0] = now();
+        errno = 0;
+        over[2] = ending->call();
+        over[3] = over[2] < 0 ? errno : 0;
+        over[1] = now();
+        for (;;) pause();
+    }
+    task = pid;
+    sleeps(pid);
+    NEED(set_deadline(pid));
+    int64_t began = now();
+    NEED(write(start_task[1], "x", 1) == 1);
+    while (over[0] < 0) usleep(500);
+    usleep(2000);
+    sleeps(pid);
+    int64_t start = over[0];
+    sleep_until(start + 28000000);
+    int waits = over[1] < 0;
+    if (ending->how == OUT_CLOSES) close(out);
+    if (ending->how == IN_CLOSES) close(in);
+    if (ending->how == WORK) ending->event();
+    else NEED(!kill(pid, SIGUSR2));
+    int64_t looked = now();
+    sleep_until(start + PERIOD + 1000000);
+    for (int i = 0; i < 30 && over[1] < 0; i++) usleep(2000);
+    int64_t done = over[1];
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    if (looked >= began + PERIOD) {
+        if (last) cut("an event before the next period", __LINE__);
+        return LATE;
+    }
+    if (done < 0 && stalls < 2 && !last) return STALLED;
+    printf("%s, %s: waits=%d", ending->name, with[ending->how], waits);
+    if (done < 0) printf(" not over\n");
+    else printf(" %d %d\n", (int)over[2], (int)over[3]);
+    fflush(stdout);
+    return TOLD;
+}
+
 int main(int argc, char **argv) {
     int later = argc > 1 && !strcmp(argv[1], "deadline-moves-later");
     int signals = argc > 1 && !strcmp(argv[1], "deadline-moves-signal");
     int flags = argc > 1 && !strcmp(argv[1], "waits-made-nonblocking");
     int both = argc > 1 && !strcmp(argv[1], "deadline-moves-two");
+    int ends = argc > 1 && !strcmp(argv[1], "waits-other-ends");
     signal(SIGALRM, late);
     /* Sooner than the harness ends a run, which tells no row. */
     alarm(25);
@@ -777,22 +935,25 @@ int main(int argc, char **argv) {
     gave = (volatile int *)(over + 8);
     sends = flags ? 2 : signals;
     int again = 60;
-    size_t rows = sizeof kinds / sizeof *kinds;
+    size_t rows = ends ? sizeof endings / sizeof *endings : sizeof kinds / sizeof *kinds;
     for (size_t i = 0; i < rows; i++)
         for (int stalls = 0;;) {
-            const struct kind *kind = &kinds[i];
+            const struct kind *kind = &kinds[ends ? 0 : i];
             if (both && strcmp(kind->name, "pipe read") && strcmp(kind->name, "pipe write") &&
                 strcmp(kind->name, "unix accept"))
                 break;
-            if (!flags && kind->rows == (signals ? NO_SIGNAL : ONLY_SIGNAL)) break;
+            /* A queue or a semaphore has no file. */
+            if (flags && kind->end) break;
+            if (!ends && !flags && kind->rows == (signals ? NO_SIGNAL : ONLY_SIGNAL)) break;
             *gave = 0;
             fflush(stdout);
             int status, last = again-- <= 0;
-            doing = kind->name;
+            doing = ends ? endings[i].name : kind->name;
             pid_t pid = fork();
             NEED(pid >= 0);
             if (!pid) {
                 prctl(PR_SET_PDEATHSIG, SIGKILL);
+                if (ends) _exit(other_end(&endings[i], stalls, last));
                 if (flags) _exit(made_nonblocking(kind));
                 _exit(both ? two(kind, stalls, last) : row(kind, later, signals, stalls, last));
             }

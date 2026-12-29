@@ -45,8 +45,9 @@ pub(crate) fn out_of_memory(c: &Context<'_>) -> bool {
 /// Why a wait ended other than for a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ended {
-    /// By a signal, and nothing else. It stays pending, so a call that looks
-    /// at its file once more ends its next wait by it, if it has one.
+    /// By a signal, or by io_uring task work, which ends a wait as one does.
+    /// Both stay, so a call that looks at its file once more ends its next
+    /// wait by them, if it has one.
     Signal,
     /// By anything else, or by a signal along with it: `execve` or a tracer,
     /// which interrupt a thread once, or a signal that ends the process as
@@ -72,7 +73,7 @@ impl From<Ended> for Errno {
 /// process lives on from, as it is only decided once it is taken.
 fn ended(c: &Context<'_>, receipt: &crate::inbox::WakeReceipt) -> Ended {
     let cancelled = !c.inbox.owns_wake(c.cancellation) && c.cancellation.load(Ordering::SeqCst);
-    if crate::signals::next_pending(c.process, true).is_some()
+    if (crate::signals::next_pending(c.process, true).is_some() || c.inbox.notified())
         && !receipt.control
         && !cancelled
         && !crate::fanotify::fatal(c)

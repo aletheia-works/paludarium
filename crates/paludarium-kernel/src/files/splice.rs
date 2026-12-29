@@ -565,7 +565,12 @@ fn link(
     let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = c.files.readiness.token.value();
-        if from.unread_bytes() > 0 || !from.has_writers() {
+        let unread = from.unread_bytes() > 0;
+        if !unread {
+            // A signal goes before the end of the pipe (`ipipe_prep`).
+            slept.nothing(c)?;
+        }
+        if unread || !from.has_writers() {
             // The wait for room may be another sleep.
             slept.over(c.host);
             break;

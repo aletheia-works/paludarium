@@ -2107,15 +2107,15 @@ pub(crate) fn endpoint(file: &Arc<dyn FileHandle>) -> Option<&SocketPairEnd> {
 /// Whether a blocked read (`reads`) or write of `file` that finds both what it
 /// waits for and a signal does its work, as those of these files were seen to
 /// do on Linux 7.4. The read of an `AF_UNIX` stream and the write to TCP give
-/// `EINTR` there, and other files were not compared. The guest's standard
-/// input is a pipe or a terminal to it.
+/// `EINTR` there, and other files were not compared. Not the guest's standard
+/// input: its read is the host's, which may block with the signal waiting
+/// where another reader was first, and it may be a stream.
 pub(crate) fn looks_before_signals(file: &Arc<dyn FileHandle>, reads: bool) -> bool {
     let Some(any) = file.as_any() else {
         return false;
     };
     any.is::<PipeEnd>()
         || any.is::<crate::events::EventCounter>()
-        || reads && any.is::<crate::files::StandardFile>()
         || reads && any.is::<crate::timerfd::TimerFile>()
         || reads && crate::inet::of(file).is_some()
         || any

@@ -887,10 +887,11 @@ kernel.
   the two lowest free descriptors (`EMFILE`) and then write their numbers;
   one that cannot gives `EFAULT` and installs neither (`do_pipe2`).
 
-- `poll` waits like `epoll_wait`: until a descriptor is ready, the timeout
-  in milliseconds passes (a negative one never does) or a signal arrives
-  (`EINTR`). The host's standard input is readable only with bytes to read
-  or once it has ended (a closed `Guest.stdin` in WebAssembly, the end of
+- `poll` waits until a descriptor is ready, the timeout in milliseconds
+  passes (a negative one never does) or a signal arrives (`EINTR`, unless a
+  descriptor is ready by then). It reads its array once, so what another
+  thread writes there meanwhile changes nothing (`do_sys_poll`). The host's
+  standard input is readable only with bytes to read or once it has ended (a closed `Guest.stdin` in WebAssembly, the end of
   the descriptor on a Unix host), as a Linux terminal or pipe is. At its end
   it is also hung up (`POLLHUP`), and `read` returns 0. A `read` with
   nothing to read waits in the kernel, so a signal ends it with `EINTR`,
@@ -2798,8 +2799,8 @@ kernel.
   an edge-triggered interest in output is reported once, a level-triggered
   one only as `epoll_ctl` adds or changes it, and a `poll`, `select` or aio
   poll that waits only for room in the submission queue sleeps on until
-  another of its files wakes it or its time runs out, when `poll` and
-  `select` look a last time (`do_poll`, `do_select`).
+  another of its files wakes it, a signal comes or its time runs out, when
+  `poll` and `select` look a last time (`do_poll`, `do_select`).
 
 - `IORING_OP_NOP` takes Linux 7.0's flags, as `io_nop_prep` and `io_nop`
   do. `IORING_NOP_INJECT_RESULT` completes it with its `len`.
@@ -7995,7 +7996,12 @@ kernel.
     master reads in packet mode: the slave's flushes, the stops and starts
     of its output, and changes to whether `^S` and `^Q` control it (or to
     `EXTPROC`) come as a status byte alone, which `poll` shows as
-    `POLLPRI`, and data after a 0 byte; `TIOCGPKT` reads the mode. `TIOCGWINSZ` and `TIOCSWINSZ` (a change sends
+    `POLLPRI`, and data after a 0 byte. Of `poll`, `select` and
+    `epoll_wait`, a stop or a start ends only a wait for `POLLIN`: a
+    sleeping `poll` for `POLLPRI` or `POLLRDNORM` alone, or `select` of the
+    exceptions, sleeps on, and finds it when its time is out, a signal comes
+    or another file it waits for wakes it, as one for `POLLWRNORM` alone
+    finds room to write; `TIOCGPKT` reads the mode. `TIOCGWINSZ` and `TIOCSWINSZ` (a change sends
     `SIGWINCH` to the foreground group), `FIONREAD`, `TIOCOUTQ`, `TCFLSH`,
     `TCXONC`, `TCSBRK`, `TIOCEXCL`, `TIOCGEXCL`, `TIOCGETD` and `TIOCSETD`
     (N_TTY only), `TIOCGDEV` and `TIOCSIG` work as on Linux, and so does

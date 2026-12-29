@@ -756,8 +756,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `pipe` と `pipe2` は、フラグを確かめ（`EINVAL`）、パイプを作り、空いている最小の記述子を 2 つ取り
   （`EMFILE`）、それから番号を書きます。書けなければ `EFAULT` を返し、どちらも置きません（`do_pipe2`）。
 
-- `poll` は `epoll_wait` と同じように、どれかの記述子が準備できるか、ミリ秒の
-  タイムアウトが過ぎるか（負の値なら過ぎません）、シグナルが届くまで（`EINTR`）待ちます。
+- `poll` は、どれかの記述子が準備できるか、ミリ秒のタイムアウトが過ぎるか（負の値なら
+  過ぎません）、シグナルが届くまで（そのとき準備のできた記述子がなければ `EINTR`）待ちます。配列を読むのは最初の 1 度だけなので、その間に
+  ほかのスレッドが書きかえても何も変わりません（`do_sys_poll`）。
   ホストの標準入力は、Linux の端末やパイプと同じく、読むバイトがあるときか、入力が
   終わったとき（WebAssembly では `Guest.stdin` を閉じたとき、Unix のホストでは記述子が
   終わったとき）だけ読めるとします。終わったときは切断（`POLLHUP`）も示し、`read` は
@@ -2390,9 +2391,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   起こすのは完了だけで、Linux のキー付きの起床（`pollwake`、`ep_poll_callback`、
   `aio_poll_wake`）と同じく入力を待つものだけです。そのため、出力へのエッジトリガーの関心は
   一度だけ、レベルトリガーの関心は `epoll_ctl` が加えるか変えるときだけ報告され、投入キューの
-  空きだけを待つ `poll`、`select`、aio の poll は、ほかのファイルが起こすか時間が尽きるまで
-  眠り続けます。時間が尽きると、`poll` と `select` は最後にもう一度見ます（`do_poll`、
-  `do_select`）。
+  空きだけを待つ `poll`、`select`、aio の poll は、ほかのファイルが起こすか、シグナルが
+  届くか、時間が尽きるまで眠り続けます。シグナルが届いたときと時間が尽きたときは、
+  `poll` と `select` は最後にもう一度見ます（`do_poll`、`do_select`）。
 
 - `IORING_OP_NOP` は、`io_nop_prep` と `io_nop` と同じく Linux 7.0 のフラグを取ります。
   `IORING_NOP_INJECT_RESULT` は `len` を結果にして完了させます。`IORING_NOP_FILE` は
@@ -6698,7 +6699,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `TIOCPKT` でマスターはパケットモードで読みます。スレーブのフラッシュ、出力の
     停止と再開、`^S` と `^Q` で出力を止めるかどうか（と `EXTPROC`）の変化は、
     状態のバイト 1 つだけで届き、`poll` には `POLLPRI` として見えます。データは
-    0 のバイトの後に続きます。`TIOCGPKT` はモードを返します。
+    0 のバイトの後に続きます。`poll`、`select`、`epoll_wait` のうち、停止と再開が
+    終わらせるのは `POLLIN` の待ちだけです。`POLLPRI` か `POLLRDNORM` だけを待って眠る
+    `poll` と、例外を待つ `select` は眠り続け、時間が切れたとき、シグナルが来たとき、
+    一緒に待つほかのファイルに起こされたときに見つけます。`POLLWRNORM` だけの待ちが
+    見つける書き込みの空きも同じです。`TIOCGPKT` はモードを返します。
     `TIOCGWINSZ` と `TIOCSWINSZ`（変わるとフォアグラウンドのグループに `SIGWINCH`
     を送ります）、`FIONREAD`、`TIOCOUTQ`、`TCFLSH`、`TCXONC`、`TCSBRK`、`TIOCEXCL`、
     `TIOCGEXCL`、`TIOCGETD` と `TIOCSETD`（N_TTY だけ）、`TIOCGDEV`、`TIOCSIG` は

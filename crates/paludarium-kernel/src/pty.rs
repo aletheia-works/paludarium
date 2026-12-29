@@ -411,6 +411,11 @@ struct State {
     pktstatus: u8,
     /// Rising edges of the slave's and the master's input and output.
     edges: [u64; 4],
+    /// How many of each were wake-ups with no key ([`State::edge_all`]), and
+    /// how many of the master's input were of its packet mode's stops and
+    /// starts ([`State::heard`]).
+    unkeyed: [u64; 4],
+    flow_edges: u64,
     /// Who hears of each edge first ([`FileHandle::watch_wakes`]); each
     /// edge is one way, input or output, so only that way wakes them.
     watchers: [paludarium_host::WakeWatchers; 4],
@@ -497,6 +502,8 @@ impl State {
             packet: false,
             pktstatus: 0,
             edges: [0; 4],
+            unkeyed: [0; 4],
+            flow_edges: 0,
             watchers: Default::default(),
             ldisc_down: false,
             master_hung_up: false,
@@ -555,7 +562,31 @@ impl State {
     /// (`pty_close`) and a new `termios` (`n_tty_set_termios`) give.
     fn edge_all(&mut self, which: usize) {
         self.edges[which] = self.edges[which].wrapping_add(1);
+        self.unkeyed[which] = self.unkeyed[which].wrapping_add(1);
         self.watchers[which].woke_all();
+    }
+    /// How many wake-ups a wait for `events` heard at the side whose edges
+    /// are `input` and `output` ([`FileHandle::wakes_heard`]): those with no
+    /// key, and those with a key for some of what it waits for.
+    fn heard(&self, events: u32, input: usize, output: usize) -> u64 {
+        let input = if events & IN != 0 {
+            self.edges[input]
+        } else if events & wake_key::INPUT != 0 {
+            let flow = if input == MASTER_IN {
+                self.flow_edges
+            } else {
+                0
+            };
+            self.edges[input].wrapping_sub(flow)
+        } else {
+            self.unkeyed[input]
+        };
+        let output = if events & wake_key::OUTPUT != 0 {
+            self.edges[output]
+        } else {
+            self.unkeyed[output]
+        };
+        input.wrapping_add(output)
     }
     fn edge(&mut self, which: usize) {
         self.edges[which] = self.edges[which].wrapping_add(1);
@@ -564,6 +595,14 @@ impl State {
         } else {
             wake_key::OUTPUT
         });
+    }
+    /// [`Self::edge`] of the master's input for `EPOLLIN` alone, as
+    /// `pty_stop` and `pty_start` give in packet mode: a master that waits
+    /// only for `EPOLLPRI` or `EPOLLRDNORM` does not hear it.
+    fn flow_edge(&mut self) {
+        self.edges[MASTER_IN] = self.edges[MASTER_IN].wrapping_add(1);
+        self.flow_edges = self.flow_edges.wrapping_add(1);
+        self.watchers[MASTER_IN].woke(IN);
     }
 
     // The slave's output, as `do_output_char` and the echoes put it.
@@ -956,10 +995,9 @@ impl State {
     fn packet_event(&mut self, set: u8, clear: u8) {
         if self.packet {
             self.pktstatus = self.pktstatus & !clear | set;
-            // `pty_stop` and `pty_start` wake for input, which a master that
-            // waits only for `EPOLLPRI` does not hear; the others wake all.
+            // All but a stop and a start wake whoever waits.
             if set & (TIOCPKT_STOP | TIOCPKT_START) != 0 {
-                self.edge(MASTER_IN);
+                self.flow_edge();
             } else {
                 self.edge_all(MASTER_IN);
             }
@@ -1480,6 +1518,11 @@ impl Terminal {
             for edge in [SLAVE_OUT, MASTER_OUT] {
                 state.edge(edge);
             }
+            // The flush of its input, which packet mode tells the master of
+            // (`n_tty_packet_mode_flush`), though its event goes at once.
+            if state.packet {
+                state.edge_all(MASTER_IN);
+            }
             released
         };
         drop(released);
@@ -1511,7 +1554,9 @@ impl Terminal {
             state.master_hung_up = true;
             state.output.clear();
             state.pending.clear();
-            for edge in [MASTER_IN, MASTER_OUT, SLAVE_OUT] {
+            // Every wait for the master hears it, whatever it is for.
+            state.edge_all(MASTER_IN);
+            for edge in [MASTER_OUT, SLAVE_OUT] {
                 state.edge(edge);
             }
             Self::drop_fasync(&mut state, MASTER)
@@ -2820,6 +2865,9 @@ impl FileHandle for Master {
     fn tells_every_change(&self) -> bool {
         true
     }
+    fn wakes_heard(&self, events: u32) -> Option<u64> {
+        Some(self.terminal.lock().heard(events, MASTER_IN, MASTER_OUT))
+    }
     fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
         if out.is_empty() {
             return Ok(0);
@@ -2904,6 +2952,9 @@ impl FileHandle for Slave {
     /// As the master's.
     fn tells_every_change(&self) -> bool {
         true
+    }
+    fn wakes_heard(&self, events: u32) -> Option<u64> {
+        Some(self.terminal.lock().heard(events, SLAVE_IN, SLAVE_OUT))
     }
     fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
         self.read_once(out)

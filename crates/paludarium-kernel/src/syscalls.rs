@@ -2392,12 +2392,7 @@ fn poll_until(
     nfds: u64,
     deadline: Option<u64>,
 ) -> Result<u64, Errno> {
-    let result = wait_ready(
-        c,
-        deadline,
-        |c| poll_once(c, fds, nfds),
-        |c, keys| poll_keys(c, fds, nfds, keys),
-    );
+    let result = poll_array(c, fds, nfds, deadline);
     if result == Err(Errno(4))
         && let Some(deadline) = deadline
     {
@@ -2432,31 +2427,39 @@ fn sys_restart_syscall(c: &mut Context<'_>, _: [u64; 6]) -> Outcome {
 }
 
 /// Runs `check` until it finds something ready or `deadline` passes, waiting
-/// for readiness changes in between; EINTR when a signal can be delivered.
+/// for readiness changes in between; EINTR when a signal can be delivered and
+/// nothing is ready then.
 ///
-/// When some file it waits for has keyed wake-ups (`keys`: the events each
-/// file waits for, its descriptor, and the generations of a keyed one,
-/// [`wake_key`]), a change looks at them all again only if it woke one of
-/// them: a keyed file whose generation moved for what it waits for, as
-/// Linux's `pollwake` filters a wake-up by its key, or another that is now
-/// ready. Then it looks at all of them (`do_poll`). Without a keyed file,
-/// every change makes it look.
+/// When some file it waits for has keyed wake-ups (`keys`, [`Watched`]), a
+/// change looks at them all again only if it woke one of them: a keyed file
+/// whose generation moved for what it waits for, as Linux's `pollwake`
+/// filters a wake-up by its key, or another that is now ready. Without a
+/// keyed file, every change makes it look. That decides only whether it
+/// sleeps on: before the call ends, for a file, its time or a signal, it
+/// looks at all of them as they are (`do_poll`).
+///
+/// `check` is given what that decision found of the files it polled, to take
+/// as its own poll of them: some files tell of an event only once.
+///
+/// Once a descriptor names another file than at the first look, or none, every
+/// change makes it look too.
 ///
 /// `keys` fills the list it is given, and tells whether a keyed file is in
 /// it. With one, the call keeps that list while it sleeps, and makes the room
 /// for the next as it first goes to sleep; without one it keeps none. Only up
 /// to then is `ENOMEM` the call's answer: a list that needs more room later,
 /// as its entries changed meanwhile, and gets none makes the call look at all
-/// of them.
+/// of them at every change.
 fn wait_ready(
     c: &mut Context<'_>,
     deadline: Option<u64>,
-    mut check: impl FnMut(&mut Context<'_>) -> Result<u64, Errno>,
+    mut check: impl FnMut(&mut Context<'_>, &[Watched]) -> Result<u64, Errno>,
     mut keys: impl FnMut(&mut Context<'_>, &mut Vec<Watched>) -> Result<bool, Errno>,
 ) -> Result<u64, Errno> {
     let [mut before, mut now] = [Vec::new(), Vec::new()];
-    // Whether `before` holds what it went to sleep with.
-    let mut asleep = false;
+    // Whether its keys decide that it sleeps on: `before` holds what it went
+    // to sleep with.
+    let mut keyed = false;
     let mut first = true;
     let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
@@ -2467,22 +2470,17 @@ fn wait_ready(
         let looked_first = first;
         let look = crate::made_events::Holding::part();
         now.clear();
-        let keyed = match keys(c, &mut now) {
-            Err(e) if first => return Err(e),
-            keyed => keyed.unwrap_or(false),
-        };
-        let quiet = asleep
-            && keyed
-            && before.len() == now.len()
+        if first {
+            keyed = keys(c, &mut now)?;
+        } else if keyed {
+            keyed = keys(c, &mut now).unwrap_or(false) && same_files(&before, &now);
+        }
+        let compared = keyed && !first;
+        let quiet = compared
             && !before
                 .iter()
-                .zip(&now)
-                .any(
-                    |(&(events, fd, before), &(_, _, now))| match (before, now) {
-                        (Some(before), Some(now)) => woke(events, before, now),
-                        _ => revents_by(c, fd, events as u16, false) != 0,
-                    },
-                );
+                .zip(&mut now)
+                .any(|(before, now)| ended(c, before, now));
         let past = |c: &Context<'_>| {
             deadline.is_some_and(|end| c.host.clock(ClockId::Monotonic).is_ok_and(|now| now >= end))
         };
@@ -2491,7 +2489,7 @@ fn wait_ready(
         if !quiet || slept.ended() || past(c) {
             #[cfg(test)]
             LOOKS.set(LOOKS.get() + 1);
-            let ready = check(c)?;
+            let ready = check(c, if compared && !quiet { &now } else { &[] })?;
             if ready != 0 {
                 return Ok(ready);
             }
@@ -2502,7 +2500,6 @@ fn wait_ready(
             if std::mem::take(&mut first) && keyed {
                 make_room(&mut before, now.len())?;
             }
-            asleep = keyed;
             if keyed {
                 std::mem::swap(&mut before, &mut now);
             } else {
@@ -2515,19 +2512,80 @@ fn wait_ready(
     }
 }
 
-/// A file a wait waits for: the events, the descriptor, and the
-/// generations of a file with keyed wake-ups ([`wake_key`]).
-type Watched = (u32, i32, Option<(u64, u64)>);
+/// A file a wait waits for.
+#[derive(Clone, Copy)]
+struct Watched {
+    fd: i32,
+    events: u16,
+    /// What a poll of the file found since `key` was taken, or
+    /// [`UNPOLLED`].
+    found: u16,
+    /// Of a file with wake-ups that pass such a wait by, which file it is, by
+    /// its address, and its generations ([`wake_key`]).
+    key: Option<(usize, (u64, u64))>,
+}
+
+/// Which file it is, while it is there.
+fn address(file: &std::sync::Arc<dyn FileHandle>) -> usize {
+    std::sync::Arc::as_ptr(file).cast::<()>().addr()
+}
+
+/// No poll finds every event there is.
+const UNPOLLED: u16 = u16::MAX;
+
+/// Whether the descriptors of `now` name the files they named in `before`, as
+/// far as those have a key.
+fn same_files(before: &[Watched], now: &[Watched]) -> bool {
+    let named = |w: &Watched| w.key.map(|(file, _)| file);
+    before.len() == now.len() && before.iter().map(named).eq(now.iter().map(named))
+}
+
+/// Whether a wait that slept since `before` may have ended for this file: a
+/// keyed one that woke it, or another that is ready, which `now` then says.
+fn ended(c: &Context<'_>, before: &Watched, now: &mut Watched) -> bool {
+    if let (Some((_, before)), Some((_, key))) = (before.key, now.key) {
+        return woke(u32::from(now.events), before, key);
+    }
+    now.found = revents(c, now.fd, now.events);
+    now.found != 0
+}
+
+/// What descriptor `fd` has of `events`: as `looked`, which goes along with
+/// the wait's descriptors, found it already, or else as a poll finds it now.
+fn take_or_poll(
+    c: &Context<'_>,
+    looked: &mut std::slice::Iter<'_, Watched>,
+    fd: i32,
+    events: u16,
+) -> u16 {
+    match looked.next() {
+        Some(w) if w.found != UNPOLLED => w.found,
+        _ => revents(c, fd, events),
+    }
+}
 
 /// The events that wake a wait for input, and for output.
 pub(crate) const INPUT_KEYS: u32 = 0x1 | 0x2 | 0x40 | 0x80;
 pub(crate) const OUTPUT_KEYS: u32 = 0x4 | 0x100 | 0x200;
 
-/// The input and output generations of `file` if its wake-ups are keyed
-/// ([`FileHandle::keyed_wakeups`]).
-pub(crate) fn wake_key(file: &std::sync::Arc<dyn FileHandle>) -> Option<(u64, u64)> {
+/// Whether some wake-ups of a file may pass by a wait for `events` though it
+/// is ready after them: for `POLLPRI` or `POLLRDNORM` without `POLLIN`, or
+/// `POLLWRNORM` without `POLLOUT`, as a file shows either together and may
+/// wake for the latter alone.
+pub(crate) fn passed_by(events: u32) -> bool {
+    events & (0x2 | 0x40) != 0 && events & 0x1 == 0 || events & 0x100 != 0 && events & 0x4 == 0
+}
+
+/// The input and output generations of `file` for a wait for `events` if its
+/// wake-ups are keyed ([`FileHandle::keyed_wakeups`]), or if the file tells
+/// which of them such a wait hears ([`FileHandle::wakes_heard`]).
+pub(crate) fn wake_key(file: &std::sync::Arc<dyn FileHandle>, events: u32) -> Option<(u64, u64)> {
     if !file.keyed_wakeups() {
-        return None;
+        return if passed_by(events) {
+            file.wakes_heard(events).map(|heard| (heard, heard))
+        } else {
+            None
+        };
     }
     file.readiness()
         .ok()
@@ -2572,29 +2630,86 @@ fn make_room(keys: &mut Vec<Watched>, more: usize) -> Result<(), Errno> {
     keys.try_reserve(more).map_err(|_| Errno::ENOMEM)
 }
 
-/// Fills `keys` with what a `poll` of the `nfds` entries at `fds` waits for
-/// ([`wait_ready`]). An array that cannot be read has no keyed file.
-fn poll_keys(c: &Context<'_>, fds: u64, nfds: u64, keys: &mut Vec<Watched>) -> Result<bool, Errno> {
-    for n in 0..nfds {
-        let mut entry = [0u8; 8];
-        let at = GuestAddr(fds.wrapping_add(n * 8));
-        if c.mem.read(at, &mut entry).is_err() {
-            return Ok(false);
-        }
-        let fd = i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-        if fd < 0 {
-            continue;
-        }
-        let events = u16::from_le_bytes([entry[4], entry[5]]);
-        make_room(keys, 1)?;
-        keys.push((u32::from(events), fd, file_key(c, fd)));
-    }
-    Ok(keys.iter().any(|w| w.2.is_some()))
+/// An entry of a `poll`'s array.
+#[derive(Clone, Copy, Default)]
+struct PollFd {
+    fd: i32,
+    events: u16,
 }
 
-/// The generations of the file of `fd`, if it is open and has keyed
-/// wake-ups.
-fn file_key(c: &Context<'_>, fd: i32) -> Option<(u64, u64)> {
+/// The entries a `poll` keeps room for without asking the host.
+const FEW_ENTRIES: usize = 8;
+
+/// Waits for the `nfds` entries of the array at `fds`. They are read once, so
+/// what another thread writes there meanwhile changes nothing (`do_sys_poll`).
+/// What each has is written at every look, where Linux writes it as the call
+/// ends.
+fn poll_array(
+    c: &mut Context<'_>,
+    fds: u64,
+    nfds: u64,
+    deadline: Option<u64>,
+) -> Result<u64, Errno> {
+    let count = nfds as usize;
+    let (mut few, mut many) = (<[PollFd; FEW_ENTRIES]>::default(), Vec::new());
+    let entries = if count <= FEW_ENTRIES {
+        &mut few[..count]
+    } else {
+        many.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
+        many.resize(count, PollFd::default());
+        &mut many[..]
+    };
+    let entry_at = |n: usize| GuestAddr(fds.wrapping_add(n as u64 * 8));
+    for (n, entry) in entries.iter_mut().enumerate() {
+        let word = c.mem.read_u64(entry_at(n)).map_err(|_| Errno::EFAULT)?;
+        (entry.fd, entry.events) = (word as i32, (word >> 32) as u16);
+    }
+    let entries = &*entries;
+    wait_ready(
+        c,
+        deadline,
+        |c, looked| {
+            let mut looked = looked.iter();
+            let mut ready = 0;
+            for (n, entry) in entries.iter().enumerate() {
+                let revents = if entry.fd < 0 {
+                    0
+                } else {
+                    take_or_poll(c, &mut looked, entry.fd, entry.events)
+                };
+                c.mem
+                    .write(entry_at(n).wrapping_add(6), &revents.to_le_bytes())
+                    .map_err(|_| Errno::EFAULT)?;
+                ready += u64::from(revents != 0);
+            }
+            Ok(ready)
+        },
+        |c, keys| poll_keys(c, entries, keys),
+    )
+}
+
+/// Fills `keys` with what a `poll` of `entries` waits for ([`wait_ready`]).
+fn poll_keys(c: &Context<'_>, entries: &[PollFd], keys: &mut Vec<Watched>) -> Result<bool, Errno> {
+    for entry in entries.iter().filter(|entry| entry.fd >= 0) {
+        make_room(keys, 1)?;
+        keys.push(watched(c, entry.fd, entry.events));
+    }
+    Ok(keys.iter().any(|w| w.key.is_some()))
+}
+
+/// What a wait for `events` of `fd` keeps of it while it sleeps.
+fn watched(c: &Context<'_>, fd: i32, events: u16) -> Watched {
+    Watched {
+        events,
+        fd,
+        key: file_key(c, fd, u32::from(events)),
+        found: UNPOLLED,
+    }
+}
+
+/// Which file `fd` names and its generations for a wait for `events`
+/// ([`wake_key`]), if it is open and has any.
+fn file_key(c: &Context<'_>, fd: i32, events: u32) -> Option<(usize, (u64, u64))> {
     if (0..3).contains(&fd) && c.files.uses_original_stdio(fd as u64) {
         return None;
     }
@@ -2602,7 +2717,7 @@ fn file_key(c: &Context<'_>, fd: i32) -> Option<(u64, u64)> {
     if d.file.flags() & O_PATH != 0 {
         return None;
     }
-    wake_key(&d.file)
+    wake_key(&d.file, events).map(|generations| (address(&d.file), generations))
 }
 
 /// The length of a `struct timespec` timeout at `at` (`None` without one),
@@ -2716,16 +2831,8 @@ fn sys_ppoll(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         let mask = read_sigmask(c, a[3], a[4])?;
         let start = c.host.clock(ClockId::Monotonic)?;
         let deadline = deadline_after(start, delay);
-        let result = poll_count(c, a[1]).and_then(|nfds| {
-            with_wait_mask(c, mask, |c| {
-                wait_ready(
-                    c,
-                    deadline,
-                    |c| poll_once(c, a[0], nfds),
-                    |c, keys| poll_keys(c, a[0], nfds, keys),
-                )
-            })
-        });
+        let result = poll_count(c, a[1])
+            .and_then(|nfds| with_wait_mask(c, mask, |c| poll_array(c, a[0], nfds, deadline)));
         write_back_timeout(c, a[2], delay, start, false);
         result
     })())
@@ -2802,7 +2909,8 @@ fn select(
     for fd in 0..n {
         let bit = 1u64 << (fd % 64);
         if wanted.iter().any(|set| set[(fd / 64) as usize] & bit != 0)
-            && revents_by(c, fd as i32, 0, false) == POLLNVAL
+            && !c.files.uses_original_stdio(fd)
+            && c.files.descriptor(fd).is_err()
         {
             return Err(Errno::EBADF);
         }
@@ -2819,16 +2927,16 @@ fn select(
                 .fold(0, |events, (_, event)| events | event);
             if events != 0 {
                 make_room(keys, 1)?;
-                keys.push((u32::from(events), fd as i32, file_key(c, fd as i32)));
+                keys.push(watched(c, fd as i32, events));
             }
         }
-        Ok(keys.iter().any(|w| w.2.is_some()))
+        Ok(keys.iter().any(|w| w.key.is_some()))
     };
     let count = wait_ready(
         c,
         deadline,
-        |c| {
-            let mut count = 0;
+        |c, looked| {
+            let (mut count, mut looked) = (0, looked.iter());
             for fd in 0..n {
                 let (word, bit) = ((fd / 64) as usize, 1u64 << (fd % 64));
                 if wanted.iter().all(|set| set[word] & bit == 0) {
@@ -2841,11 +2949,7 @@ fn select(
                     .enumerate()
                     .filter(|&(kind, _)| wanted[kind][word] & bit != 0)
                     .fold(0, |events, (_, event)| events | event);
-                let mask = if path_only(c, fd as i32) {
-                    POLLNVAL
-                } else {
-                    revents(c, fd as i32, events)
-                };
+                let mask = take_or_poll(c, &mut looked, fd as i32, events);
                 // `POLLIN_SET`, `POLLOUT_SET` and `POLLEX_SET`.
                 for (kind, ready) in [
                     POLLIN | 0x18 | POLLNVAL,
@@ -2874,22 +2978,11 @@ fn select(
 }
 
 /// The poll events of descriptor `fd` among `events` (with POLLERR and
-/// POLLHUP always), POLLNVAL for one that is not open, 0 for a negative fd.
+/// POLLHUP always), POLLNVAL for one that is not open or is open
+/// with `O_PATH`, 0 for a negative fd.
 /// Asking for POLLOUT of a full datagram socket notes it (`polled_full`).
 /// It polls the file ([`crate::events::poll_file`]).
 fn revents(c: &Context<'_>, fd: i32, events: u16) -> u16 {
-    revents_by(c, fd, events, true)
-}
-
-/// [`revents`], which polls the file only with `poll` and else just looks.
-fn revents_by(c: &Context<'_>, fd: i32, events: u16, poll: bool) -> u16 {
-    let state = |file: &std::sync::Arc<dyn FileHandle>| {
-        if poll {
-            crate::events::poll_file(&**file)
-        } else {
-            file.readiness()
-        }
-    };
     match fd {
         fd if fd < 0 => 0,
         // The host's standard input is readable with bytes to read, and at
@@ -2903,7 +2996,10 @@ fn revents_by(c: &Context<'_>, fd: i32, events: u16, poll: bool) -> u16 {
         },
         1 | 2 if c.files.uses_original_stdio(fd as u64) => events & POLLOUT,
         _ => match c.files.descriptor(fd as u64) {
-            Ok(d) => match state(&d.file) {
+            // `poll` and `select` take it as Linux's `fdget` does, which
+            // refuses it, though `select` finds it open.
+            Ok(d) if d.file.flags() & O_PATH != 0 => POLLNVAL,
+            Ok(d) => match crate::events::poll_file(&*d.file) {
                 Ok((mask, _, _)) => {
                     if events & POLLOUT != 0 && mask as u16 & POLLOUT == 0 {
                         crate::sockets::polled_full(&d.file);
@@ -2916,40 +3012,6 @@ fn revents_by(c: &Context<'_>, fd: i32, events: u16, poll: bool) -> u16 {
             Err(_) => POLLNVAL,
         },
     }
-}
-
-/// Whether `fd` is open with `O_PATH`: `poll` and `select` take it as Linux's
-/// `fdget` does, which refuses it (POLLNVAL), though `select` finds it open.
-fn path_only(c: &Context<'_>, fd: i32) -> bool {
-    fd >= 0
-        && c.files
-            .descriptor(fd as u64)
-            .is_ok_and(|d| d.file.flags() & O_PATH != 0)
-}
-
-/// One pass over the `pollfd` array, writing each `revents`; returns how
-/// many descriptors have any.
-fn poll_once(c: &mut Context<'_>, fds: u64, nfds: u64) -> Result<u64, Errno> {
-    let mut ready = 0u64;
-    for n in 0..nfds {
-        let at = GuestAddr(fds.wrapping_add(n * 8));
-        let mut entry = [0u8; 8];
-        c.mem.read(at, &mut entry).map_err(|_| Errno::EFAULT)?;
-        let fd = i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-        let events = u16::from_le_bytes([entry[4], entry[5]]);
-        let revents = if path_only(c, fd) {
-            POLLNVAL
-        } else {
-            revents(c, fd, events)
-        };
-        c.mem
-            .write(at.wrapping_add(6), &revents.to_le_bytes())
-            .map_err(|_| Errno::EFAULT)?;
-        if revents != 0 {
-            ready += 1;
-        }
-    }
-    Ok(ready)
 }
 
 const MAP_SHARED: u64 = 0x01;

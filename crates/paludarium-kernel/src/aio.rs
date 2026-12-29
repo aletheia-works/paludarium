@@ -409,7 +409,7 @@ impl Ring {
             while index < state.polls.len() {
                 let poll = &state.polls[index];
                 let asleep = poll.key.is_some_and(|before| {
-                    !crate::syscalls::wake_key(&poll.open.file)
+                    !crate::syscalls::wake_key(&poll.open.file, poll.events)
                         .is_some_and(|now| crate::syscalls::woke(poll.events, before, now))
                 });
                 let mask = if polled_by_a_worker(&poll.open.file) || asleep {
@@ -871,7 +871,7 @@ fn start(
                 return Err(Errno::EINVAL);
             }
             let events = iocb.buf as u32 | POLLERR | POLLHUP;
-            let key = crate::syscalls::wake_key(file);
+            let key = crate::syscalls::wake_key(file, events);
             let (mask, queues) = polled(file);
             let mask = mask & events;
             // A file whose poll adds no waiter, or more than one, is

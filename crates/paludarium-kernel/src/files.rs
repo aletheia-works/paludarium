@@ -16080,11 +16080,11 @@ fn task_link(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
 /// records: the generated files, a link in `/proc/self/fd` opened again,
 /// or the filesystem's file.
 /// `O_TMPFILE` in the directory `p`, as Linux's `vfs_tmpfile`: a directory
-/// the thread may write and search (`EACCES`), not the immutable one of a
-/// process or a thread (`EPERM`), of a file system that makes such files
+/// the thread may write and search (`EACCES`), not an immutable one, as a
+/// process's or a thread's is (`EPERM`), of a file system that makes such files
 /// (`EOPNOTSUPP`, as `/proc`'s), and a regular file there with no name, of the
-/// mode and owner any file the thread makes there has. Its path is the directory's, with the name
-/// `#<inode>` taken away, where nothing is found.
+/// mode and owner any file the thread makes there has. Its path is the
+/// directory's, with the name `#<inode>` taken away, where nothing is found.
 fn open_tmpfile(
     c: &mut Context<'_>,
     p: &Route,

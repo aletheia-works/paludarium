@@ -424,8 +424,9 @@ kernel.
     `access` with `W_OK`, and creating or removing a name in an immutable
     directory.
   - An immutable or append-only file is not removed, renamed over or away,
-    or linked to, and its mode, owner, extended attributes and given times
-    do not change (`EPERM`). An immutable one is not touched to now either.
+    or linked to, and its mode, owner, extended attributes and times
+    do not change (`EPERM`), but for setting both times of an append-only
+    one to now.
   - Nothing is removed from an append-only directory.
   - An append-only file opens to write only with `O_APPEND` and never with
     `O_TRUNC`, and keeps `O_APPEND` (`F_SETFL`, `RWF_NOAPPEND`: `EPERM`). It

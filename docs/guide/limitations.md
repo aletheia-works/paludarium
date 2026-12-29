@@ -2271,12 +2271,13 @@ still follow 7.0 and are moving to master
   after it, is mostly `ENOENT`, where Linux goes on from the directory. From
   the descriptor of a directory that another file system covers now, `.` and
   any other path go on from what is at the directory's path. So they do from
-  one opened through a proc file system mounted elsewhere, or through a bind
-  mount of the kernel's `/proc` or `/dev`, once that mount was taken away. And an
-  open of `/proc` with a tmpfs, a sysfs or a directory mounted on it opens the
-  kernel's own directory, and one of another process's `fd` directory in `/proc`
-  with `/.` after it does not ask for the permission to search that directory.
-  All are being implemented.
+  one opened through a proc file system or a devtmpfs mounted elsewhere, or
+  through a bind mount of the kernel's `/proc` or `/dev`, once that mount was
+  taken away. From one in a proc file system that was mounted on `/proc` itself,
+  `..` then leads out of it, to what is in `/`. And an open of `/proc` with a
+  tmpfs, a sysfs or a directory mounted on it opens the kernel's own directory,
+  and one of another process's `fd` directory in `/proc` with `/.` after it does
+  not ask for the permission to search that directory. All are being implemented.
 - **Where an unnamed file is made**: an `open` with `O_TMPFILE` looks for its
   directory by path once more. It makes no file, mostly with `EOPNOTSUPP` or
   `ENOENT`, by a symbolic link that leads through a link in `/proc` to a
@@ -2839,7 +2840,9 @@ still follow 7.0 and are moving to master
   pipe, an eventfd or an `AF_UNIX` stream. Five kinds give `EINTR` on Linux: a
   read of an `AF_UNIX` stream, a `connect` to an `AF_UNIX` listener without room,
   a `msgsnd`, and a write to TCP or a terminal. Here they may do their work
-  instead, which is being implemented. Other calls give `EINTR` as a signal ends
+  instead, and `SA_RESTART` does not make such a `connect` again, which on Linux
+  it does where the socket has no time limit. Both are being implemented. Other
+  calls give `EINTR` as a signal ends
   their wait, or do their work if they had woken before it, and were not
   compared: such as a send of an `AF_UNIX` datagram, a TCP `connect`, a read or
   write of a netlink socket, a write to the guest's standard output, a read of a

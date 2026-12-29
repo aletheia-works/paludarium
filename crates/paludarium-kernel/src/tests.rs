@@ -3625,6 +3625,7 @@ fn inode_flags_read_back_and_refuse_what_linux_refuses() {
     assert_eq!(one_time(&mut f, now, omit), [eperm; 2]);
     assert_eq!(one_time(&mut f, omit, now), [eperm; 2]);
     assert_eq!(one_time(&mut f, now, now), [0; 2]);
+    assert_eq!(one_time(&mut f, omit, omit), [0; 2]);
     // Cleared, it goes.
     f.mem.write(GuestAddr(out), &0u32.to_le_bytes()).unwrap();
     assert_eq!(f.ret(16, &[fd, 0x4008_6602, out]), 0);

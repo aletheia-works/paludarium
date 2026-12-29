@@ -45319,9 +45319,10 @@ static void procm_unnamed(const char *dir) {
 static void procm_flagged_times(void) {
     char dir[] = "/tmp/proc-mount-times-XXXXXX", path[300];
     if (!mkdtemp(dir)) exit(cut_short(__LINE__));
-    printf("times: mount=%d\n", procm_result(mount("tmpfs", dir, "tmpfs", 0, NULL)));
+    if (mount("tmpfs", dir, "tmpfs", 0, NULL)) exit(cut_short(__LINE__));
     snprintf(path, sizeof path, "%s/f", dir);
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) exit(cut_short(__LINE__));
     static const unsigned flags[] = {0, 0x10, 0x20, 0x40};
     static const long at[] = {UTIME_NOW, UTIME_OMIT, 5};
     static const char *const says[] = {"now", "left out", "given"};
@@ -45333,8 +45334,9 @@ static void procm_flagged_times(void) {
         for (int i = 0; i < 9; i++) {
             const struct timespec times[2] = {{1, at[i / 3]}, {2, at[i % 3]}};
             printf(" %s, %s:", says[i / 3], says[i % 3]);
-            printf(" %d", procm_result(utimensat(AT_FDCWD, path, times, 0)));
-            printf(" %d\n", procm_result(futimens(fd, times)));
+            /* Not by the library, which may give none for both now. */
+            printf(" %d", procm_result(syscall(SYS_utimensat, AT_FDCWD, path, times, 0)));
+            printf(" %d\n", procm_result(syscall(SYS_utimensat, fd, NULL, times, 0)));
         }
     }
     unsigned none = 0;

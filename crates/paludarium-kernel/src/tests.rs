@@ -8044,7 +8044,8 @@ mod io_uring {
         assert_eq!(f.ret(242, &[q, name, 4, 0, 0]), 0);
         for size in [80, 0, 10, 60, 1000] {
             assert_eq!(f.ret(77, &[q, size, 0]), 0);
-            for (offset, left) in [(0, 60), (50, 10), (60, 0), (100, 0)] {
+            // The last one's buffer ends before the line.
+            for (offset, left) in [(0, 60), (50, 10), (60, 0), (100, 0), (0, 10)] {
                 push(&mut f, &r, 0, &read_of(q, edge - left, offset));
                 assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS, 0, 0]), 1);
                 assert_eq!(reap(&mut f, &r), [(1, left as i32)], "{size} {offset}");
@@ -20629,8 +20630,9 @@ mod inotify {
             }
         }
     }
-    /// A new root's own `/dev/mqueue` is a directory as any other: a link to
-    /// it, or to a file in it, leads to its file system for every call.
+    /// A new root's own `/dev/mqueue` is a directory as any other by a symbolic
+    /// link to it or to a file in it; the link of a descriptor that holds one
+    /// still finds it by its path (`limitations.md`).
     #[test]
     fn another_file_systems_mqueue_directory_is_its_own() {
         let mut f = fixture();
@@ -20659,7 +20661,7 @@ mod inotify {
         call(&mut f, 165, "none", "/", &[0, 1 << 14 | 1 << 18, 0]);
         let kind = put(&f, DATA + 0x600, b"tmpfs");
         call(&mut f, 165, "none", "/tmp/new", &[kind, 0, 0]);
-        for path in ["old", "proc", "dev", "dev/mqueue"] {
+        for path in ["old", "proc", "dev", "dev/mqueue", "dev/mqueue/sub", "to"] {
             make(&mut f, &format!("/tmp/new/{path}"));
         }
         let kind = put(&f, DATA + 0x600, b"proc");
@@ -20667,6 +20669,8 @@ mod inotify {
         let file = put(&f, DATA + 0x400, b"/tmp/new/dev/mqueue/g");
         assert_eq!(f.ret(2, &[file, 0o101, 0o644]), 3);
         assert_eq!(f.ret(3, &[3]), 0);
+        let fifo = put(&f, DATA + 0x400, b"/tmp/new/dev/mqueue/sub/x");
+        assert_eq!(f.ret(133, &[fifo, 0o10_644, 0]), 0);
         call(&mut f, 88, "/dev/mqueue", "/tmp/new/l", &[]);
         call(&mut f, 88, "/dev/mqueue/g", "/tmp/new/k", &[]);
         call(&mut f, 88, "/dev", "/tmp/new/d", &[]);
@@ -20691,40 +20695,42 @@ mod inotify {
                 wrong.push((path, of, watch, told));
             }
         }
-        // By the link of a descriptor that holds one, too.
-        for (path, flags) in [
-            ("/l", 0),
-            ("/l", 0o10_000_000),
-            ("/d/mqueue", 0),
-            ("/l/g", 0),
-            ("/k", 0o10_000_000),
-        ] {
+        // By the link of a descriptor that holds one, its device is its own
+        // file system's, whose mark hears of it.
+        for (path, flags) in [("/l", 0), ("/l", 0o10_000_000), ("/d/mqueue", 0)] {
             let at = put(&f, DATA + 0x400, path.as_bytes());
             let held = f.ret(2, &[at, flags, 0]);
             let link = format!("/proc/self/fd/{held}");
-            let inode = word(&mut f, 4, path, 8);
-            let of = [word(&mut f, 4, &link, 0), word(&mut f, 4, &link, 8)];
-            let on = f.ret(INIT1, &[IN_NONBLOCK]);
+            let of = word(&mut f, 4, &link, 0);
             let at = put(&f, DATA + 0x400, link.as_bytes());
-            let watch = f.ret(ADD, &[on, at, 0xfff]);
-            // The answer for the whole file system.
             let group = f.ret(300, &[0x2, 0]);
             let mark = f.ret(301, &[group, 0x101, 0x20, -100i64 as u64, at]);
             let file = put(&f, DATA + 0x400, b"/l/g");
             let fd = f.ret(2, &[file, 0, 0]);
             assert_eq!(f.ret(3, &[fd]), 0, "{path}");
-            let told: Vec<_> = events(&mut f, on).iter().map(|e| e.1).collect();
             let heard = f.ret(0, &[group, BUF, 24]);
-            for fd in [on, group, held] {
+            for fd in [group, held] {
                 assert_eq!(f.ret(3, &[fd]), 0);
             }
-            let answers = (of, watch, mark, heard, &told[..]);
-            if answers != ([device, inode], 1, 0, 24, &[0x20, 0x10]) {
-                wrong.push((path, of, watch, told));
-                eprintln!("{path} {flags:o}: {of:x?} {watch:x} {mark:x} {heard:x}");
-            }
+            assert_eq!((of, mark, heard), (device, 0, 24), "{path} {flags:o}");
         }
         assert!(wrong.is_empty(), "{device} {fsid}: {wrong:x?}");
+        // What is in it has a name: a link of it can be made, and a copy of its
+        // mount attached.
+        let fifo = put(&f, DATA + 0x400, b"/l/sub/x");
+        let held = f.ret(2, &[fifo, 0o10_000_000, 0]);
+        let link = put(&f, DATA + 0x400, format!("/proc/self/fd/{held}").as_bytes());
+        let new = put(&f, DATA + 0x500, b"/linked");
+        let here = -100i64 as u64;
+        assert_eq!(f.ret(265, &[here, link, here, new, 0x400]), 0);
+        let sub = put(&f, DATA + 0x400, b"/l/sub");
+        let held = f.ret(2, &[sub, 0, 0]);
+        let none = put(&f, DATA + 0x500, b"");
+        let tree = f.ret(428, &[held, none, 0x1000 | 1]);
+        assert!(tree < 1024, "{tree:x}");
+        let to = put(&f, DATA + 0x400, b"/to");
+        assert_eq!(f.ret(429, &[tree, none, here, to, 4]), 0);
+        assert_ne!(word(&mut f, 4, "/to/x", 0), u64::MAX);
     }
     /// `sendfile` from a queue, which has no `splice_read`, asks the pipe it
     /// is into for readers and room first, as `splice` does.
@@ -20768,28 +20774,22 @@ mod inotify {
                 let more = (after.syscr - before.syscr, after.syscw - before.syscw);
                 assert_eq!(more, (1, 1), "{state} {position}");
             }
+            // At the largest offset of its file system and past it, the call
+            // comes to no pipe, for no bytes either.
+            for position in [i32::MAX as u64, 1 << 31, 1 << 40] {
+                let at = DATA + 0x710;
+                let start = position.to_le_bytes();
+                f.mem.write(GuestAddr(at), &start).unwrap();
+                let before = f.kernel.group.io(None);
+                for count in [100, 0] {
+                    let sent = f.ret(40, &[to, q, at, count]);
+                    assert_eq!(sent, errno(Errno(75)), "{state} {position} {count}");
+                }
+                let after = f.kernel.group.io(None);
+                let more = (after.syscr - before.syscr, after.syscw - before.syscw);
+                assert_eq!(more, (0, 0), "{state} {position}");
+            }
         }
-    }
-    /// A read gives the line of the look that told its length, though the queue
-    /// changes in between.
-    #[test]
-    fn a_read_of_a_queue_is_of_one_look() {
-        let mut f = fixture();
-        let name = put(&f, DATA + 0x600, b"told");
-        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
-        let file = f.kernel.files.descriptor(q).unwrap().file;
-        let mut before = [0; 60];
-        assert_eq!(file.read(&mut before), Ok(60));
-        assert_eq!(file.seek(0, 0), Ok(0));
-        assert_eq!(crate::mqueue::left_of_line(&*file, 0), Some(60));
-        assert_eq!(f.ret(242, &[q, name, 4, 0, 0]), 0);
-        let mut line = [0; 60];
-        assert_eq!(file.read(&mut line), Ok(60));
-        assert_eq!(line, before);
-        assert_eq!(file.seek(0, 0), Ok(0));
-        // Another read makes its own.
-        assert_eq!(file.read(&mut line), Ok(60));
-        assert_eq!(&line[..12], b"QSIZE:4     ");
     }
     /// A read of a queue ends with its status line, whatever a truncate made
     /// of its size: none past it touches the buffer.
@@ -20829,6 +20829,12 @@ mod inotify {
             // A buffer as long as the line, at the end of what is mapped.
             assert_eq!(f.ret(17, &[q, edge - line, 0x1000, 0]), line, "{size}");
             assert_eq!(f.ret(17, &[q, edge - 10, 0x1000, line - 10]), 10, "{size}");
+            // One that ends before it takes what fits, and the position goes by
+            // that.
+            assert_eq!(f.ret(17, &[q, edge - 10, 0x1000, 0]), 10, "{size}");
+            assert_eq!(f.ret(8, &[q, 0, 0]), 0);
+            assert_eq!(f.ret(0, &[q, edge - 10, 0x1000]), 10, "{size}");
+            assert_eq!(f.ret(8, &[q, 0, 1]), 10, "{size}");
             // It has no `splice_read`.
             assert_eq!(f.ret(40, &[to, q, 0, 100]), errno(Errno::EINVAL));
             assert_eq!(f.ret(40, &[to, q, 0, 0]), 0);

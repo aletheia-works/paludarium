@@ -64,10 +64,11 @@ static long opened(const char *name, int flags) { return syscall(SYS_mq_open, na
 static void stops(const char *what) { fflush(stdout), dprintf(2, "cut short: %s: %s\n", what, strerror(errno)), _exit(1); }
 /* No row waits for ever: what each process printed until then is shown. */
 static void too_long(int signal) { (void)signal, errno = ETIME, stops("a call that waits"); }
-static void in_time(void) { signal(SIGALRM, too_long), alarm(20); }
-static int forked(void) {
+static void in_time(unsigned seconds) { signal(SIGALRM, too_long), alarm(seconds); }
+/* A child of a child has less time than the one that waits for it. */
+static int forked(unsigned seconds) {
     int pid = fork();
-    if (pid == 0) in_time();
+    if (pid == 0) in_time(seconds);
     return pid;
 }
 /* A watch of the queue and one of its directory in one instance, whose events
@@ -149,6 +150,8 @@ static void by_rings(void) {
     for (int i = 0; i < 4; i++) {
         ftruncate(q, sizes[i]), printf("  size %ld:", sizes[i]);
         for (int j = 0; j < 3; j++) asked(22, q, page + 4096 - left[j], 4096, 60 - left[j], 0), answered(5000);
+        /* A buffer that ends before the line. */
+        asked(22, q, page + 4096 - 10, 4096, 0, 0), answered(5000);
         puts("");
     }
     close(ring.fd), close(q), unlink(ONE);
@@ -172,6 +175,9 @@ static void reads(void) {
         long r = bytes_read(q, page + 4096 - 60, 4096, 0);
         printf(", to its end %ld", r);
         r = bytes_read(q, page + 4096 - 10, 4096, 50), printf(" %ld", r);
+        r = bytes_read(q, page + 4096 - 10, 4096, 0), printf(", before it %ld", r);
+        lseek(q, 0, SEEK_SET), r = read(q, page + 4096 - 10, 4096) < 0 ? -errno : 0;
+        printf(" %ld, at %ld", r, (long)lseek(q, 0, SEEK_CUR)), lseek(q, 0, SEEK_SET);
         r = sendfile(to, q, NULL, 100) < 0 ? -errno : 0;
         printf(", sendfile %ld", r);
         r = sendfile(to, q, NULL, 0) < 0 ? -errno : 0, printf(" %ld", r);
@@ -215,10 +221,28 @@ static void into_pipes(void) {
             printf(" sendfile %ld counted %ld %ld,", r, after[0] - before[0], after[1] - before[1]);
             r = splice(q, NULL, ends[1], NULL, 100, 0) < 0 ? -errno : 0, printf(" splice %ld", r);
         }
+        /* From the largest offset of its file system, and next to it. */
+        static const off_t far[] = {0x7ffffffe, 0x7fffffff, 0x80000000, 0x10000000000};
+        printf(", far");
+        for (int j = 0; j < 4; j++) {
+            off_t at = far[j];
+            long before[2], after[2];
+            counts(before);
+            long r = sendfile(ends[1], q, &at, 100) < 0 ? -errno : 0;
+            counts(after);
+            printf(" %ld counted %ld %ld,", r, after[0] - before[0], after[1] - before[1]);
+            r = sendfile(ends[1], q, &at, 0) < 0 ? -errno : 0, printf(" %ld", r);
+        }
         puts(""), close(ends[1]);
         if (i != 2) close(ends[0]);
     }
-    close(q), unlink(ONE);
+    int to = open("/tmp/queue-out", O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (to < 0) stops("a file");
+    off_t at = 0x7fffffff;
+    long r = sendfile(to, q, &at, 100) < 0 ? -errno : 0;
+    printf("  far, into a file to append to %ld", r);
+    r = sendfile(q, q, &at, 100) < 0 ? -errno : 0, printf(", into a queue %ld\n", r);
+    close(to), close(q), unlink(ONE);
 }
 /* A new root's own `/dev/mqueue` is a directory as any other, by a link to it. */
 static void of_its_own(void) {
@@ -226,7 +250,7 @@ static void of_its_own(void) {
     struct stat root, st;
     struct statfs of, fs;
     puts("a new root's own"), fflush(stdout);
-    int pid = forked();
+    int pid = forked(8);
     if (pid < 0) stops("fork");
     if (pid) {
         int status = 0;
@@ -241,18 +265,14 @@ static void of_its_own(void) {
     if (mkdir("/tmp/its/proc", 0755) || mount("none", "/tmp/its/proc", "proc", 0, NULL)) stops("/proc");
     if (syscall(SYS_pivot_root, "/tmp/its", "/tmp/its/old") || chdir("/")) stops("pivot_root");
     if (stat("/", &root) || statfs("/", &of)) stops("the root");
-    for (int i = 0; i < 15; i++) {
-        /* By a path, or by the link of a descriptor opened by it. */
-        char events[4096] __attribute__((aligned(8))), link[32];
-        int by = i / 5, held = by ? open(paths[i % 5], by == 1 ? O_RDONLY : O_PATH) : -1;
-        const char *name = paths[i % 5];
-        if (by) sprintf(link, "/proc/self/fd/%d", held), name = link;
+    /* Not by the link of a descriptor that holds one: `limitations.md`. */
+    for (int i = 0; i < 5; i++) {
+        char events[4096] __attribute__((aligned(8)));
+        const char *name = paths[i];
         int no = stat(name, &st) ? -errno : 0, on = inotify_init1(IN_NONBLOCK);
-        printf("  %s%s: stat %d %d", paths[i % 5], by == 0 ? "" : by == 1 ? ", open" : ", open with O_PATH", no, st.st_dev == root.st_dev);
+        printf("  %s: stat %d %d", name, no, st.st_dev == root.st_dev);
         no = statfs(name, &fs) ? -errno : 0;
-        printf(", statfs %d %d", no, fs.f_type == of.f_type);
-        /* `watch-permission` compares it by such a link. */
-        if (!by) printf(" %d", !memcmp(&fs.f_fsid, &of.f_fsid, sizeof fs.f_fsid));
+        printf(", statfs %d %d %d", no, fs.f_type == of.f_type, !memcmp(&fs.f_fsid, &of.f_fsid, sizeof fs.f_fsid));
         int all = fanotify_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, 0);
         no = fanotify_mark(all, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_OPEN, AT_FDCWD, name) ? -errno : 0;
         printf(", marked %d", no);
@@ -267,7 +287,6 @@ static void of_its_own(void) {
             printf(" %#x", ((struct inotify_event *)at)->mask);
         printf(", the mark's %d", heard > 0);
         puts(""), close(on), close(all);
-        if (by) close(held);
     }
     fflush(stdout), _exit(0);
 }
@@ -365,7 +384,7 @@ static int all(void) {
     sprintf(b, "/proc/self/fd/%d", q);
     fd = open(b, O_RDONLY), told("open by its link", fd);
     r = close(fd), told("closed", r);
-    int pid = forked();
+    int pid = forked(8);
     if (pid == 0) _exit(0);
     r = waitpid(pid, NULL, 0), told("a child ended", r);
 
@@ -430,7 +449,7 @@ static int all(void) {
     puts("open before the watch");
     q = opened("queue-events", O_RDWR | O_CREAT), told("made", q);
     watch(ONE);
-    pid = forked();
+    pid = forked(8);
     if (pid == 0) close(q), _exit(0);
     r = waitpid(pid, NULL, 0), told("a child ended", r);
     r = close(q), told("closed", r);
@@ -439,7 +458,7 @@ static int all(void) {
 
     puts("from another IPC namespace");
     fflush(stdout);
-    pid = forked();
+    pid = forked(8);
     if (pid == 0) {
         r = unshare(CLONE_NEWIPC), told("unshare", r);
         q = opened("queue-events", O_RDWR | O_CREAT), told("made", q);
@@ -480,7 +499,7 @@ static int all(void) {
     return 0;
 }
 int main(void) {
-    int status = 0, pid = forked();
+    int status = 0, pid = forked(20);
     if (pid < 0) stops("fork");
     if (pid == 0) _exit(all());
     pid_t ended = waitpid(pid, &status, 0);

@@ -5186,7 +5186,7 @@ fn found(c: &Context<'_>, p: &Route, follow: bool) -> Result<(Named, Asked), Err
                 view: crate::proc_mounts::current(),
                 held: None,
             };
-            return Ok((named_through(c, descriptor_followed(c.files, d)?)?, asked));
+            return Ok((named_through(c, d)?, asked));
         }
         let stat = match is_namespace(&d) || gone_directory(&d).is_some() {
             true => d.file.stat()?,
@@ -5338,14 +5338,6 @@ pub(crate) fn marked(
 /// The device of the file `path` names, by the mount it is in once its
 /// links are resolved, as the changes inotify hears of name it.
 fn watched_device(c: &Context<'_>, path: &Route, follow: bool) -> u64 {
-    // The queues' file system answers for its own, wherever it is mounted for
-    // the caller. A link that is still to be followed, and leads to the same
-    // text, is another file system's, whose answer is below.
-    if crate::mqueue::is_place(path)
-        && let Ok(Some((_, device, _))) = generated_stat(c, path, follow)
-    {
-        return device;
-    }
     let place = if follow {
         resolved(c.files, path)
     } else {
@@ -7091,12 +7083,14 @@ fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
         metadata.size
     }
 }
-/// The most bytes a read of a regular file at `offset` gives ([`read_limit`]).
-/// Of a message queue, whose size a truncate sets and nothing else, that is what
-/// is left of its status line.
+/// The most bytes a read of a regular file at `offset` may give ([`read_limit`]).
+/// A message queue, whose size a truncate sets and nothing else, ends where its
+/// `read` does, as `/proc`'s files do, and gives no more than a status line.
 fn read_most(file: &Arc<dyn FileHandle>, metadata: &FileStat, offset: u64) -> u64 {
-    crate::mqueue::left_of_line(&**file, offset)
-        .unwrap_or_else(|| read_limit(file, metadata).saturating_sub(offset))
+    if crate::mqueue::is_queue(&**file) {
+        return crate::mqueue::MOST_READ as u64;
+    }
+    read_limit(file, metadata).saturating_sub(offset)
 }
 /// The bytes to transfer for a request of `count` at `offset`: at most
 /// `MAX_RW_COUNT`, and for a read of a regular file no more than it holds.
@@ -7779,6 +7773,11 @@ fn send(
         return Err(Errno::EBADF);
     }
     let pipe = crate::sockets::pipe(&output);
+    let queue = crate::mqueue::is_queue(&*input);
+    // The largest offset of its file system, before the output is looked at.
+    if queue && from >= crate::mqueue::MAX_NON_LFS {
+        return Err(Errno::EOVERFLOW);
+    }
     // do_splice_direct refuses O_APPEND; a pipe output does not use it.
     if pipe.is_none() && output.flags() & 0o2000 != 0 {
         return Err(Errno::EINVAL);
@@ -7789,7 +7788,6 @@ fn send(
     let source = input.stat()?;
     // A queue has no `splice_read`, which a pipe is asked for its readers and
     // room before ([`splice::file_to_pipe`]).
-    let queue = crate::mqueue::is_queue(&*input);
     if queue {
         // The call counts whatever its splice returns.
         crate::io_accounting::reached();
@@ -8820,8 +8818,8 @@ fn writable_part(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
 /// The bytes for a read of `file` into `segments` that copies out in part
 /// ([`copies_in_part`]), at most `len`: as many as can be written. When
 /// none can, a file whose size bounds `len` has some left (`EFAULT`, with
-/// nothing read); one of size 0 in `/proc` reads one, to learn whether it
-/// has any left, as a read at its end is 0, not `EFAULT`.
+/// nothing read); one of size 0 in `/proc` and a message queue read one, to
+/// learn whether it has any left, as a read at its end is 0, not `EFAULT`.
 fn partial_read_len(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -8832,7 +8830,7 @@ fn partial_read_len(
         0 if len == 0 => Ok(0),
         0 if !file.as_any().is_some_and(|file| {
             crate::seq::is_file(file) || file.is::<crate::proc::GeneratedFile>()
-        }) =>
+        }) && !crate::mqueue::is_queue(&**file) =>
         {
             Err(Errno::EFAULT)
         }
@@ -9216,6 +9214,17 @@ fn aio_read(
     } else {
         (total, At::Position(flags & RWF_NOWAIT != 0))
     };
+    // A queue tells how much there is as it is read.
+    if crate::mqueue::is_queue(&**file) {
+        let mut line = [0; crate::mqueue::MOST_READ];
+        let count = read_from(c, file, from, &mut line[..len])?;
+        let copied = memory.scatter_in_part(c, &line[..count]);
+        return if copied == 0 && count > 0 {
+            Err(Errno::EFAULT)
+        } else {
+            Ok(copied as u64)
+        };
+    }
     memory.writable_prefix(c, len)?;
     read_to(c, file, memory, len, from)
 }
@@ -10474,8 +10483,12 @@ pub(crate) fn named(
     p: &Route,
     follow: bool,
 ) -> Result<(FileStat, u64, u64), Errno> {
-    Ok(match followed(c, p, follow)? {
-        Some(followed) => named_through(c, followed)?,
+    let linked = match follow {
+        true => linked_descriptor(c, p)?.inspect(enter_own),
+        false => None,
+    };
+    Ok(match linked {
+        Some(d) => named_through(c, d)?,
         None => match generated_stat(c, p, follow)? {
             Some((stat, device, _)) => (stat, device, path_kind(c, p, follow)),
             None => match c.files.fs().metadata(p, follow) {
@@ -10486,12 +10499,15 @@ pub(crate) fn named(
         },
     })
 }
-/// [`named`] for what a descriptor's link leads to.
-fn named_through(c: &Context<'_>, followed: Followed) -> Result<Named, Errno> {
-    Ok(match followed {
+/// [`named`] for the file that the descriptor `d` holds, whose link the path
+/// is. A queue has its file system's device, whatever is at its path for the
+/// caller.
+fn named_through(c: &Context<'_>, d: Descriptor) -> Result<Named, Errno> {
+    let queues = crate::mqueue::device(&*d.file);
+    Ok(match descriptor_followed(c.files, d)? {
         Followed::Path { path, follow } => (
             path_stat(c, &path, follow)?,
-            watched_device(c, &path, follow),
+            queues.unwrap_or_else(|| watched_device(c, &path, follow)),
             path_kind(c, &path, follow),
         ),
         Followed::File(d) => (
@@ -18552,13 +18568,6 @@ fn descriptor_named(
     }
     let inode = d.file.stat()?.inode;
     Ok(match own_path_in(&files.fs(), &d, inode) {
-        // Another file system's `/dev/mqueue`, by whose path the queues' would
-        // be found.
-        Some((path, _))
-            if crate::mqueue::is_place(&path) && crate::mqueue::device(&*d.file).is_none() =>
-        {
-            (Followed::File(d), None)
-        }
         Some((path, now)) => {
             let follow = false;
             (Followed::Path { path, follow }, now)

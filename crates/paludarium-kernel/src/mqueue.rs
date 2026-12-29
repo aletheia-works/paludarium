@@ -83,13 +83,15 @@ const TREE_NODE_SIZE: u64 = 48;
 /// The size a queue's file reports (`FILENT_SIZE`) until a truncate
 /// changes it, and the most its state line takes.
 const FILENT_SIZE: usize = 80;
+/// The most a read of a queue's file gives, its status line.
+pub(crate) const MOST_READ: usize = FILENT_SIZE - 1;
 /// The size the root's entries add to it (`DIRENT_SIZE`): it has two, `.`
 /// and `..`, and one for each queue.
 const DIRENT_SIZE: u64 = 20;
 /// The most a truncate gives a queue's file: the `mqueue` filesystem keeps
 /// the superblock's `s_maxbytes` (`MAX_NON_LFS`), which an open without
 /// `O_LARGEFILE`, as `mq_open`'s is, may not ask past (`do_ftruncate`).
-const MAX_NON_LFS: u64 = (1 << 31) - 1;
+pub(crate) const MAX_NON_LFS: u64 = (1 << 31) - 1;
 /// `struct mq_attr` and `struct sigevent`.
 const ATTR_SIZE: usize = 64;
 const SIGEVENT_SIZE: usize = 64;
@@ -687,7 +689,7 @@ impl Queue {
             state.bytes
         )
         .into_bytes();
-        line.truncate(FILENT_SIZE - 1);
+        line.truncate(MOST_READ);
         line
     }
 }
@@ -765,11 +767,7 @@ impl FileHandle for QueueFile {
             return Err(Errno::EBADF);
         }
         let at = usize::try_from(self.position.load(Ordering::SeqCst)).unwrap_or(usize::MAX);
-        let end = at.saturating_add(buf.len());
-        let line = LOOKED_AT
-            .take()
-            .filter(|(inode, line)| *inode == self.queue.inode && line.len() == end)
-            .map_or_else(|| self.queue.line(&self.space), |(_, line)| line);
+        let line = self.queue.line(&self.space);
         let Some(rest) = line.get(at..) else {
             return Ok(0);
         };
@@ -1162,11 +1160,6 @@ fn unlink_in(c: &Context<'_>, queues: &Queues, name: &[u8]) -> Result<u64, Errno
     Ok(0)
 }
 
-/// Whether `path` is `/dev/mqueue` or in it.
-pub(crate) fn is_place(path: &[u8]) -> bool {
-    path.strip_prefix(b"/dev/mqueue")
-        .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
-}
 /// The name a path under `/dev/mqueue` gives, where the first IPC
 /// namespace's `mqueue` filesystem is mounted, as systemd mounts it when
 /// Linux boots.
@@ -1437,24 +1430,6 @@ pub(crate) fn device(file: &dyn FileHandle) -> Option<u64> {
         .or_else(|| any.downcast_ref::<MountedRoot>().map(|root| &root.heard))
         .map(|heard| heard.device)
 }
-thread_local! {
-    /// The status line that told this thread's call how much there is to read,
-    /// and the inode of its queue ([`left_of_line`]).
-    static LOOKED_AT: std::cell::RefCell<Option<(u64, Vec<u8>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-/// How many bytes a read at `offset` of the queue `file` finds, by its status
-/// line as it is now. The line is kept for the read that the call goes on to
-/// make up to its end, which gives the very line whose length was told: Linux
-/// makes it once in a read, and another may be longer.
-pub(crate) fn left_of_line(file: &dyn FileHandle, offset: u64) -> Option<u64> {
-    let file = file.as_any()?.downcast_ref::<QueueFile>()?;
-    let line = file.queue.line(&file.space);
-    let left = (line.len() as u64).saturating_sub(offset);
-    LOOKED_AT.set(Some((file.queue.inode, line)));
-    Some(left)
-}
-
 /// `/dev/mqueue`'s entries: `.`, `..` (`/dev`, inode `parent`), then the
 /// queues by name.
 pub(crate) fn mounted_entries(

@@ -11382,10 +11382,10 @@ mod pid_namespaces {
     #[test]
     fn a_watch_by_link_asks_of_a_file_of_another_namespace() {
         for (hidden, own, expected) in [
-            (0, "self", [-13, 0, 0, 0]),
-            (0, "1", [-13, 0, 0, 0]),
-            (2, "self", [-13, 0, 0, 0]),
-            (2, "1", [-13, 0, 0, 0]),
+            (0, "self", [-13, 0, 0, 0, 0, 0]),
+            (0, "1", [-13, 0, 0, 0, 0, 0]),
+            (2, "self", [-13, 0, 0, 0, 0, 0]),
+            (2, "1", [-13, 0, 0, 0, 0, 0]),
         ] {
             let ((mut k, mut t, m), (mut i, mut it, im)) = namespace();
             let string = |m: &AddressSpace, at: u64, text: &str| {
@@ -11400,9 +11400,18 @@ mod pid_namespaces {
             let mount = [DATA + 64, DATA, DATA + 64, 0, DATA + 80, 0];
             assert_eq!(syscall(&mut i, &mut it, &im, 165, mount), 0);
             let mut call = |n: u64, a: [u64; 6]| syscall(&mut k, &mut t, &m, n, a);
-            let held = ["1/fdinfo", "1/stat", "uptime", "1/net/unix"].map(|name| {
+            // The symbolic link `self` itself (O_PATH | O_NOFOLLOW) at the end.
+            let held = [
+                ("1/fdinfo", 0),
+                ("1/stat", 0),
+                ("uptime", 0),
+                ("1/net/unix", 0),
+                ("1/ns/mnt", 0),
+                ("self", 0o10_400_000),
+            ]
+            .map(|(name, flags)| {
                 string(&m, DATA, &format!("/tmp/pp/{name}"));
-                let fd = call(2, [DATA, 0, 0, 0, 0, 0]);
+                let fd = call(2, [DATA, flags, 0, 0, 0, 0]);
                 assert!(fd < 1 << 12, "{name}: {}", fd as i64);
                 fd
             });
@@ -11422,6 +11431,48 @@ mod pid_namespaces {
                 marked
             });
             assert_eq!(asked, expected, "{own}, hidepid={hidden}");
+            // Its own `fdinfo` file and link of each, whose proc file system
+            // is not that of the file they are of (IN_DONT_FOLLOW,
+            // FAN_MARK_DONT_FOLLOW). The links are root's own.
+            for (fd, folder, expected) in held
+                .iter()
+                .flat_map(|fd| [(fd, "fdinfo", (1, 0)), (fd, "fd", (-13, -13))])
+            {
+                string(&m, DATA, &format!("/proc/{own}/{folder}/{fd}"));
+                let on = call(294, [0; 6]);
+                let watched = call(254, [on, DATA, 0xfff | 0x200_0000, 0, 0, 0]) as i64;
+                let group = call(300, [0x202, 0, 0, 0, 0, 0]);
+                let marked = call(301, [group, 1 | 4, 1, -100i64 as u64, DATA, 0]) as i64;
+                let what = format!("{own}/{folder}/{fd}, hidepid={hidden}");
+                assert_eq!((watched, marked), expected, "{what}");
+            }
+        }
+    }
+    /// A watch by the link of a descriptor of a namespace's file is of the
+    /// namespace that it holds, not of the one that its name leads to by now.
+    #[test]
+    fn a_watch_by_link_is_of_the_namespace_held() {
+        const NEWNS: u64 = 0x20000;
+        let (mut k, mut t, m) = setup();
+        let mut call = |n: u64, a: [u64; 6]| syscall(&mut k, &mut t, &m, n, a);
+        let string = |text: &str| {
+            m.write(GuestAddr(DATA), format!("{text}\0").as_bytes())
+                .unwrap();
+        };
+        string("/proc/self/ns/mnt");
+        let held = call(2, [DATA, 0, 0, 0, 0, 0]);
+        assert!(held < 1 << 12, "{}", held as i64);
+        let link = format!("/proc/self/fd/{held}");
+        for (left, watches) in [(false, [1, 1]), (true, [1, 2])] {
+            if left {
+                assert_eq!(call(272, [NEWNS, 0, 0, 0, 0, 0]), 0);
+            }
+            let on = call(294, [0; 6]);
+            let made = ["/proc/self/ns/mnt", &link].map(|path| {
+                string(path);
+                call(254, [on, DATA, 0xfff, 0, 0, 0])
+            });
+            assert_eq!(made, watches, "left: {left}");
         }
     }
     /// `/proc/locks` and the `lock:`, `Pid:` and `NSpid:` lines of `fdinfo`

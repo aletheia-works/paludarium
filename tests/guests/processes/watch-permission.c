@@ -48,15 +48,23 @@ static void both(const char *how, const char *path) {
     int inotify = watched(path), fanotify = marked(AT_FDCWD, path);
     printf(" %s %d %d,", how, inotify, fanotify);
 }
+/* Of a link itself. */
+static void both_of_link(const char *how, const char *path) {
+    int on = inotify_init1(IN_NONBLOCK), inotify = answer(inotify_add_watch(on, path, IN_ALL_EVENTS | IN_DONT_FOLLOW));
+    close(on), on = fanotify_init(FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_REPORT_FID, 0);
+    int fanotify = answer(fanotify_mark(on, FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW, FAN_OPEN, AT_FDCWD, path));
+    close(on), printf(" %s %d %d,", how, inotify, fanotify);
+}
 /* hidepid= hides nothing from group 0, which sudo leaves among the groups. */
 static int asks_as_another_user(void) { return !(setgroups(0, NULL) || setgid(65534) || setuid(65534)); }
 static void with(int hidden) {
     char path[96], link[64], options[16], b[1];
     int fds[NAMES], hold[2];
     printf("hidepid %d\n", hidden), fflush(stdout);
-    pipe(hold);
+    if (pipe(hold)) stops("pipe");
     if (mount("none", "/proc", "proc", 0, NULL)) stops("/proc");
     int pid = fork();
+    if (pid < 0) stops("fork");
     if (pid == 0) close(hold[1]), read(hold[0], b, 1), _exit(0);
     for (int i = 0; i < NAMES; i++) {
         int at = sprintf(path, "/proc/%d/", pid);
@@ -67,6 +75,7 @@ static void with(int hidden) {
     int again = answer(mount("none", "/proc", NULL, MS_REMOUNT, options));
     printf("  mounted again %d\n", again), fflush(stdout);
     int other = fork();
+    if (other < 0) stops("fork");
     if (other == 0) {
         printf("  not root %d\n", asks_as_another_user());
         for (int i = 0; i < NAMES; i++) {
@@ -84,9 +93,10 @@ static void with(int hidden) {
     printf("  unmounted %d\n", answer(umount("/proc"))), fflush(stdout);
 }
 /* The files of a proc file system of another PID namespace, by a descriptor's
-   link: through the caller's own number too, which a task of root has there. */
+   link: through the caller's own number too, which a task of root has there.
+   The descriptor of self is of that symbolic link itself. */
 static void of_another_namespace(int hidden) {
-    static const char *const files[] = {"1", "1/task", "1/fd", "1/fdinfo", "1/fdinfo/0", "1/stat", "1/comm", "1/net/unix", "uptime", "sys/vm/drop_caches"};
+    static const char *const files[] = {"1", "1/task", "1/fd", "1/fdinfo", "1/fdinfo/0", "1/stat", "1/comm", "1/net/unix", "1/ns/mnt", "self", "uptime", "sys/vm/drop_caches"};
     enum { FILES = sizeof files / sizeof *files };
     int ready[2], hold[2], go[2], fds[FILES], status, said = 0;
     char path[96], link[64], options[16], b[1];
@@ -95,6 +105,7 @@ static void of_another_namespace(int hidden) {
     if (mkdir("/tmp/at", 0755) && errno != EEXIST) stops("mkdir");
     sprintf(options, "hidepid=%d", hidden);
     int pid = fork();
+    if (pid < 0) stops("fork");
     if (pid == 0) {
         close(hold[1]);
         int first = unshare(CLONE_NEWPID) ? -1 : fork();
@@ -112,9 +123,10 @@ static void of_another_namespace(int hidden) {
         read(hold[0], b, 1), _exit(0);
     }
     if (read(ready[0], &said, sizeof said) != sizeof said || said) errno = said, stops("a mount of another PID namespace");
-    for (int i = 0; i < FILES; i++) sprintf(path, "/tmp/at/%s", files[i]), fds[i] = open(path, i == FILES - 1 ? O_WRONLY : O_RDONLY);
+    for (int i = 0; i < FILES; i++) sprintf(path, "/tmp/at/%s", files[i]), fds[i] = open(path, i == FILES - 1 ? O_WRONLY : *files[i] == 's' ? O_PATH | O_NOFOLLOW : O_RDONLY);
     fflush(stdout);
     int other = fork();
+    if (other < 0) stops("fork");
     if (other == 0) {
         close(hold[1]), close(go[1]), read(go[0], b, 1);
         printf("  not root %d\n", asks_as_another_user());
@@ -123,6 +135,8 @@ static void of_another_namespace(int hidden) {
             printf("  %s:", files[i]), both("name", path);
             sprintf(link, "/proc/self/fd/%d", fds[i]), both("descriptor's link", link);
             sprintf(link, "/proc/%d/fd/%d", getpid(), fds[i]), both("by its number", link);
+            both_of_link("the link", link);
+            sprintf(link, "/proc/%d/fdinfo/%d", getpid(), fds[i]), both("its fdinfo", link);
             printf(" descriptor %d\n", marked(fds[i], NULL));
         }
         fflush(stdout), _exit(0);
@@ -143,6 +157,24 @@ static void of_another_namespace(int hidden) {
     }
     for (int i = 0; i < FILES; i++) close(fds[i]);
 }
+/* By the link of a descriptor of a namespace's file that the caller has left,
+   beside a watch by the name, which leads to the one it is in now. */
+static void of_left_namespace(void) {
+    char link[64];
+    printf("a mount namespace left\n"), fflush(stdout);
+    int pid = fork();
+    if (pid < 0) stops("fork");
+    if (pid == 0) {
+        sprintf(link, "/proc/self/fd/%d", open("/proc/self/ns/mnt", O_RDONLY));
+        for (int left = 0; left < 2; left++) {
+            if (left) printf("  unshare %d\n", answer(unshare(CLONE_NEWNS)));
+            int on = inotify_init1(IN_NONBLOCK), name = inotify_add_watch(on, "/proc/self/ns/mnt", IN_ALL_EVENTS), linked = inotify_add_watch(on, link, IN_ALL_EVENTS);
+            printf("  watched %d %d, one file %d\n", name > 0, linked > 0, name == linked);
+        }
+        fflush(stdout), _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+}
 /* Of two proc file systems the one a path leads to is asked, and not the one
    that is on /proc. */
 static void of_two(int first, int second) {
@@ -156,9 +188,11 @@ static void of_two(int first, int second) {
     sprintf(options, "hidepid=%d", second);
     if (mount("none", "/tmp/at", "proc", 0, options)) stops("mount");
     int pid = fork();
+    if (pid < 0) stops("fork");
     if (pid == 0) close(hold[1]), read(hold[0], b, 1), _exit(0);
     for (int i = 0; i < 4; i++) sprintf(path, "/tmp/at/%d%s", pid, files[i]), sprintf(link, "/tmp/two%d", i), unlink(link), symlink(path, link);
     int other = fork();
+    if (other < 0) stops("fork");
     if (other == 0) {
         printf("  not root %d\n", asks_as_another_user());
         for (int i = 0; i < 4; i++) {
@@ -188,6 +222,7 @@ static void of_settings(const char *who, int user, unsigned capabilities) {
     for (int i = 0; i < 5; i++) fds[i] = open(files[i], i == 2 ? O_WRONLY : O_RDONLY);
     fflush(stdout);
     int pid = fork();
+    if (pid < 0) stops("fork");
     if (pid == 0) {
         struct head head = {0x20080522, 0};
         struct sets sets[2] = {{capabilities, capabilities, 0}};
@@ -214,6 +249,7 @@ int main(void) {
     of_two(2, 0), of_two(1, 0), of_two(0, 2), of_two(0, 1);
     /* A container's /proc/sys may be read-only. */
     if (mount("none", "/proc", "proc", 0, NULL)) stops("/proc");
+    of_left_namespace();
     of_settings("another user", 65534, 0);
     /* CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH. */
     of_settings("another user with capabilities over files", 65534, 1 << 1 | 1 << 2);

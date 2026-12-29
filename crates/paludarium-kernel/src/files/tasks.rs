@@ -137,8 +137,8 @@ fn hidden(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(), Errno> {
     Ok(())
 }
 /// The permission check of a process's own directory at `path` that an
-/// open, `access` or `chdir` makes (`proc_pid_permission`, whatever it asks
-/// for): `EPERM` where `hidepid=noaccess` hides `task` from the reader
+/// open, `access`, `chdir`, or a watch or a mark makes
+/// (`proc_pid_permission`, whatever it asks for): `EPERM` where `hidepid=noaccess` hides `task` from the reader
 /// ([`hidden`]), as a `stat` of it does not.
 pub(super) fn entered(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(), Errno> {
     if path.entry == TaskEntry::Directory

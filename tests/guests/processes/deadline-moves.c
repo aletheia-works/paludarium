@@ -11,16 +11,21 @@
    finds both as it runs, and the row tells that these calls take what came. In
    the emulator many of them do not see the signal before they have: that they
    look again after one is for the unit test
-   `a_call_a_signal_wakes_looks_once_more_and_no_more`. Runs as root, to make
-   deadline tasks.
+   `a_call_a_signal_wakes_looks_once_more_and_no_more`, which has these kinds of
+   call too, but for the queues and semaphores. Runs as root, to make deadline
+   tasks.
 
-   The kinds with ONLY_SIGNAL are in that mode alone, as the emulator counts the
-   wake-up of most of them only once they have moved something
-   (docs/guide/limitations.md). That mode has a row for each kind of call that
-   the emulator lets look again (`Slept::looks_again`). Reads of an AF_UNIX
-   stream give EINTR on Linux where a signal comes too, and the emulator may
-   take what came: they are NO_SIGNAL. A connect, a msgsnd, and writes to TCP
-   and a terminal, which do the same, are not here. */
+   As waits-made-nonblocking, nothing comes a second time: this process makes the
+   files the task waits for nonblocking, then sends the signal. Most calls give
+   EINTR, as they read the flag when they start or return from the wait itself; a
+   few look at the flag again first, and give EAGAIN. No deadline is made.
+
+   The kinds with ONLY_SIGNAL are in those two modes alone, as the emulator
+   counts the wake-up of most of them only once they have moved something
+   (docs/guide/limitations.md). Reads of an AF_UNIX stream give EINTR on Linux
+   where a signal comes with a byte, and the emulator may take the byte: they are
+   NO_SIGNAL. A connect, a msgsnd, and writes to TCP and a terminal, which do the
+   same, are not here. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -45,6 +50,7 @@
 #include <sys/prctl.h>
 #include <sys/select.h>
 #include <sys/sem.h>
+#include <sys/sendfile.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -63,7 +69,7 @@ static int in, out, other, id;
 static pid_t task;
 /* When each call was over; -1 before, as the tests' clock starts at 0. */
 static volatile int64_t *over;
-/* What ended the last call: 0, or EINTR. */
+/* What ended the last call: 0, or its error. */
 static volatile int *gave;
 /* The row under way. */
 static const char *doing = "none";
@@ -74,9 +80,10 @@ static void cut(const char *what, int line) {
     _exit(1);
 }
 #define NEED(ok) do { if (!(ok)) cut(#ok, __LINE__); } while (0)
-/* A call that a signal may end, in the rows that send one. */
+/* A call that a signal may end, in the rows that send one (1), and the flag that
+   it finds then, where that is set (2). */
 static int sends;
-#define MAY(ok) do { errno = 0; if (!(ok)) { if (errno != EINTR || !sends) cut(#ok, __LINE__); *gave = EINTR; return; } } while (0)
+#define MAY(ok) do { errno = 0; if (!(ok)) { if (!sends || (errno != EINTR && (errno != EAGAIN || sends < 2))) cut(#ok, __LINE__); *gave = errno; return; } } while (0)
 static void late(int signal) {
     static const char said[] = "cut short: out of time in ";
     if (write(2, said, sizeof said - 1) + write(2, doing, strlen(doing)) + write(2, "\n", 1)) _exit(signal);
@@ -153,6 +160,10 @@ static void full_from_file(void) {
 static void call_splice_file(void) {
     loff_t from = 0;
     MAY(splice(other, &from, out, NULL, FULL, 0) == FULL);
+}
+static void call_sendfile(void) {
+    off_t from = 0;
+    MAY(sendfile(out, other, &from, FULL) == FULL);
 }
 static void call_vmsplice(void) {
     struct iovec page = {buffer, FULL};
@@ -403,6 +414,10 @@ static void call_full(void) {
     if (!calls++) NEED(read(first[0], buffer, 1) == 1);
     else MAY(write(out, buffer, 1) == 1);
 }
+static void take_a_little(void) {
+    if (!nth++) NEED(write(first[1], "x", 1) == 1);
+    else NEED(read(in, buffer, FULL) == FULL);
+}
 static void empty(void) {
     if (!nth++) {
         NEED(write(first[1], "x", 1) == 1);
@@ -479,6 +494,7 @@ static const struct kind {
     {"splice into a full pipe", full_splice, call_splice_into, take_all, see_bytes, NULL, ONLY_SIGNAL},
     {"tee into a full pipe", full_splice, call_tee_into, take_all, see_bytes, NULL, ONLY_SIGNAL},
     {"splice from a file into a full pipe", full_from_file, call_splice_file, take_all, see_bytes, NULL, ONLY_SIGNAL},
+    {"sendfile into a full pipe", full_from_file, call_sendfile, take_all, see_bytes, NULL, ONLY_SIGNAL},
     {"vmsplice into a full pipe", full_pipe, call_vmsplice, take_all, see_bytes, NULL, ONLY_SIGNAL},
     {"vmsplice from a pipe", pipes, call_vmsplice_out, give_byte, see_bytes, NULL, ONLY_SIGNAL},
     {"terminal read", terminal, call_read_line, give_line, see_in, NULL, ONLY_SIGNAL},
@@ -496,6 +512,8 @@ static const struct kind {
     {"timerfd read", timers, call_count, expire, see_in, NULL, ONLY_SIGNAL},
     {"signalfd read", signal_file, call_read, send_signal, see_signal, NULL, ONLY_SIGNAL},
     {"unix stream write", full_stream, call_full, empty, see_in, NULL, ONLY_SIGNAL},
+    /* Too little room to wake it, which the signal does. */
+    {"unix stream write with a little room", full_stream, call_full, take_a_little, see_in, NULL, ONLY_SIGNAL},
     {"unix datagram recv", datagram, call_receive, give_byte, see_in, NULL, ONLY_SIGNAL},
     {"unix packet recv", packets, call_receive, give_byte, see_in, NULL, ONLY_SIGNAL},
 };
@@ -625,6 +643,46 @@ static int row(const struct kind *kind, int beyond, int signals, int stalls, int
     return TOLD;
 }
 
+/* The call of `kind` that waits, its files made nonblocking, then a signal. */
+static int made_nonblocking(const struct kind *kind) {
+    struct sigaction action = {.sa_handler = caught};
+    NEED(!sigaction(SIGUSR2, &action, NULL));
+    kind->make();
+    over[0] = over[1] = -1;
+    pid_t pid = fork();
+    NEED(pid >= 0);
+    if (!pid) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        for (int i = 0; i < 2; i++) {
+            kind->call();
+            over[i] = now();
+        }
+        for (;;) pause();
+    }
+    task = pid;
+    sleeps(pid);
+    kind->event();
+    while (over[0] < 0) {
+        NEED(!waitpid(pid, NULL, WNOHANG));
+        usleep(500);
+    }
+    sleeps(pid);
+    const int files[] = {in, out, other};
+    for (int i = 0; i < 3; i++)
+        if (files[i] > 2) NEED(!fcntl(files[i], F_SETFL, fcntl(files[i], F_GETFL) | O_NONBLOCK));
+    int waits = over[1] < 0;
+    NEED(!kill(pid, SIGUSR2));
+    for (int i = 0; i < 1000 && over[1] < 0; i++) usleep(2000);
+    int done = over[1] >= 0;
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    if (kind->end) kind->end();
+    printf("%s, made nonblocking: waits=%d", kind->name, waits);
+    printf(" %s\n", !done ? "not over" : *gave == EINTR ? "EINTR" : *gave == EAGAIN ? "EAGAIN" : "done");
+    fflush(stdout);
+    return TOLD;
+}
+
 /* Two wait for the same: another, no deadline task, which lay down first, and
    the task. There is something for one of them 28 ms after the task's period
    began, past its deadline, and again after 150 ms. Linux wakes the first
@@ -703,6 +761,7 @@ static int two(const struct kind *kind, int stalls, int last) {
 int main(int argc, char **argv) {
     int later = argc > 1 && !strcmp(argv[1], "deadline-moves-later");
     int signals = argc > 1 && !strcmp(argv[1], "deadline-moves-signal");
+    int flags = argc > 1 && !strcmp(argv[1], "waits-made-nonblocking");
     int both = argc > 1 && !strcmp(argv[1], "deadline-moves-two");
     signal(SIGALRM, late);
     /* Sooner than the harness ends a run, which tells no row. */
@@ -716,7 +775,7 @@ int main(int argc, char **argv) {
     over = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     NEED(over != MAP_FAILED);
     gave = (volatile int *)(over + 8);
-    sends = signals;
+    sends = flags ? 2 : signals;
     int again = 60;
     size_t rows = sizeof kinds / sizeof *kinds;
     for (size_t i = 0; i < rows; i++)
@@ -725,7 +784,7 @@ int main(int argc, char **argv) {
             if (both && strcmp(kind->name, "pipe read") && strcmp(kind->name, "pipe write") &&
                 strcmp(kind->name, "unix accept"))
                 break;
-            if (kind->rows == (signals ? NO_SIGNAL : ONLY_SIGNAL)) break;
+            if (!flags && kind->rows == (signals ? NO_SIGNAL : ONLY_SIGNAL)) break;
             *gave = 0;
             fflush(stdout);
             int status, last = again-- <= 0;
@@ -734,6 +793,7 @@ int main(int argc, char **argv) {
             NEED(pid >= 0);
             if (!pid) {
                 prctl(PR_SET_PDEATHSIG, SIGKILL);
+                if (flags) _exit(made_nonblocking(kind));
                 _exit(both ? two(kind, stalls, last) : row(kind, later, signals, stalls, last));
             }
             NEED(waitpid(pid, &status, 0) == pid);

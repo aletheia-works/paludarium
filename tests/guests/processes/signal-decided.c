@@ -235,7 +235,7 @@ static void *arms(void *x) {
     while (state(getpid(), &pending) != 'S') usleep(50);
     usleep(1000);
     if (setitimer(ITIMER_REAL, &soon, NULL) || timerfd_settime(timer_file, 0, &then, NULL)) _exit(4);
-    for (;;) pause();
+    /* Over before they fire: the leader alone is there for the signal. */
     return x;
 }
 static void with_a_file(int which) {

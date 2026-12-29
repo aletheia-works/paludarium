@@ -181,18 +181,19 @@ impl Slept {
         deadline: Option<u64>,
     ) -> Result<(), Errno> {
         self.nothing(c)?;
-        let result = crate::events::wait(c, ticket, deadline);
+        let result = crate::events::wait_for(c, ticket, deadline, true);
         self.waited();
-        if let Err(error) = result {
-            self.ended = Some(error);
-            if !(self.again && error == Errno(4) && crate::events::only_a_signal(c)) {
+        if let Err(ended) = result {
+            self.ended = Some(ended.into());
+            if !self.again || ended != crate::events::Ended::Signal {
                 return self.nothing(c);
             }
         }
         Ok(())
     }
     /// The call found nothing: the error of the wait before, if a signal
-    /// ended it.
+    /// ended it. Most calls ask this before whether the file still blocks, as
+    /// Linux reads `O_NONBLOCK` as they start, or returns from the wait itself.
     pub(crate) fn nothing(&mut self, c: &mut crate::syscalls::Context<'_>) -> Result<(), Errno> {
         let Some(error) = self.ended.take() else {
             return Ok(());

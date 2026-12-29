@@ -2833,15 +2833,17 @@ still follow 7.0 and are moving to master
   of call decides which of the two it answers. These take or give what they
   waited for here too, as compared with Linux 7.4: a read of a pipe, TCP, UDP,
   an `AF_UNIX` datagram or sequenced-packet socket, a terminal, inotify,
-  fanotify, an eventfd, a timerfd or a signalfd, an `accept`, a `splice`, `tee`
-  or `vmsplice` of a pipe, `poll`, `select` and `epoll_wait`, and a write to a
-  pipe, an eventfd or an `AF_UNIX` stream. Four kinds give `EINTR` on Linux: a
+  fanotify, an eventfd, a timerfd or a signalfd, an `accept`, a `splice`, `tee`,
+  `vmsplice` or `sendfile` that waits for a pipe, `poll`, `select` and
+  `epoll_wait`, `msgrcv`, `semop`, `mq_receive` and `mq_send`, and a write to a
+  pipe, an eventfd or an `AF_UNIX` stream. Five kinds give `EINTR` on Linux: a
   read of an `AF_UNIX` stream, a `connect` to an `AF_UNIX` listener without room,
-  and a write to TCP or a terminal. Here they may do their work instead, which
-  is being implemented. Other calls give `EINTR` as a signal ends their wait, or
-  do their work if they had woken before it, and were not compared: such as a
-  send of an `AF_UNIX` datagram, a TCP `connect`, a read or write of a netlink
-  socket, a read of a userfaultfd, an open of a FIFO, and a file lock.
+  a `msgsnd`, and a write to TCP or a terminal. Here they may do their work
+  instead, which is being implemented. Other calls give `EINTR` as a signal ends
+  their wait, or do their work if they had woken before it, and were not
+  compared: such as a send of an `AF_UNIX` datagram, a TCP `connect`, a read or
+  write of a netlink socket, a write to the guest's standard output, a read of a
+  userfaultfd, an open of a FIFO, and a file lock.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and

@@ -1110,10 +1110,10 @@ impl UnixSocket {
                 child.end.set_embryo(false);
                 return Ok(child);
             }
+            slept.nothing(c)?;
             if nowait || self.flags() & NONBLOCK != 0 {
                 return Err(Errno::EAGAIN);
             }
-            slept.nothing(c)?;
             let Some(deadline) = wait.deadline(c)? else {
                 return Err(Errno::EAGAIN);
             };

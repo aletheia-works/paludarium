@@ -49342,8 +49342,8 @@ static int slashes_case(void) {
 
 /* A connect, receive, send and accept with a time limit that a signal ends,
    each EINTR though the signal has SA_RESTART: a stream's connect to a listener
-   with no room, which no signal makes again with or without a limit, TCP on the
-   loopback of a network namespace of its own, and an accept of either kind. */
+   with no room, TCP on the loopback of a network namespace of its own, and an
+   accept of either kind. */
 static int socket_timeouts_ended_case(void) {
     struct ifreq lo = {.ifr_name = "lo", .ifr_flags = IFF_UP};
     int up;

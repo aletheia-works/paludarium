@@ -5515,7 +5515,7 @@ fn wait(
             .or(deadline)
             .map(|end| end.saturating_sub(now).saturating_add(mono).max(0) as u64);
         if let Err(e) = crate::events::wait_for(c, ticket, end, false) {
-            break Err(e);
+            break Err(e.into());
         }
         fresh = false;
     };

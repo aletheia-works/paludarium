@@ -9885,7 +9885,7 @@ pub(crate) fn wait_for_read_until<T>(
                 if e == Errno::EAGAIN
                     && !dontwait
                     && file.readiness().is_ok()
-                    && file.flags() & crate::events::NONBLOCK == 0 =>
+                    && (slept.ended() || file.flags() & crate::events::NONBLOCK == 0) =>
             {
                 slept.nothing(c)?;
                 let deadline = wait.deadline(c)?.ok_or(Errno::EAGAIN)?;
@@ -12650,6 +12650,9 @@ pub(crate) fn write_total(
     loop {
         let ticket = c.files.readiness.token.value();
         let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
+        // Of these only a pipe's looks at `O_NONBLOCK` again as it wakes, and
+        // before the signal (`pipe_write`).
+        let nonblocking = nonblocking && (!slept.ended() || crate::sockets::is_pipe(file));
         let look = || crate::sockets::look(file, false);
         let result = slept.attempt(c.host, look, || write(c, done));
         // A pipe write that finds the pipe full signals its reader before it
@@ -12686,21 +12689,20 @@ pub(crate) fn write_total(
                 }
                 // A datagram sender with no room sleeps on until a quarter
                 // of its send buffer is free, or its time is up, when it
-                // looks once more, as Linux's `sock_alloc_send_pskb` does.
+                // looks once more, as Linux's `sock_alloc_send_pskb` does. So
+                // does a stream's, which a signal wakes too: any room will do
+                // for it then.
                 if out_of_room {
                     loop {
                         let ticket = c.files.readiness.token.value();
-                        if !crate::sockets::sleeps_for_room(file) {
+                        if slept.ended() || !crate::sockets::sleeps_for_room(file) {
                             break;
                         }
                         let Some(deadline) = wait.deadline(c)? else {
                             break;
                         };
-                        if let Err(e) = crate::events::wait(c, ticket, deadline) {
-                            if !wait.forever() {
-                                c.process.restart = None;
-                            }
-                            return if done != 0 { Ok(done as u64) } else { Err(e) };
+                        if let Err(e) = slept.wait(c, ticket, deadline) {
+                            return ended(e);
                         }
                     }
                     // Its `EPIPE` raises no SIGPIPE, even on a stream.

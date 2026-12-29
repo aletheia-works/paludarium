@@ -2107,13 +2107,15 @@ pub(crate) fn endpoint(file: &Arc<dyn FileHandle>) -> Option<&SocketPairEnd> {
 /// Whether a blocked read (`reads`) or write of `file` that finds both what it
 /// waits for and a signal does its work, as those of these files were seen to
 /// do on Linux 7.4. The read of an `AF_UNIX` stream and the write to TCP give
-/// `EINTR` there, and other files were not compared.
+/// `EINTR` there, and other files were not compared. The guest's standard
+/// input is a pipe or a terminal to it.
 pub(crate) fn looks_before_signals(file: &Arc<dyn FileHandle>, reads: bool) -> bool {
     let Some(any) = file.as_any() else {
         return false;
     };
     any.is::<PipeEnd>()
         || any.is::<crate::events::EventCounter>()
+        || reads && any.is::<crate::files::StandardFile>()
         || reads && any.is::<crate::timerfd::TimerFile>()
         || reads && crate::inet::of(file).is_some()
         || any
@@ -6270,6 +6272,10 @@ pub(crate) fn error_on_waking(file: &Arc<dyn FileHandle>) -> Option<Errno> {
     let end = socket_end(file)?;
     let ended = || (end.shutdown_mask(true) & 2 != 0).then_some(Errno::EPIPE);
     end.take_error().or_else(ended)
+}
+/// Whether `file` is an end of a pipe.
+pub(crate) fn is_pipe(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|any| any.is::<PipeEnd>())
 }
 /// `file` as a socket's end, not a pipe's.
 fn socket_end(file: &Arc<dyn FileHandle>) -> Option<&SocketPairEnd> {

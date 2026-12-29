@@ -362,6 +362,9 @@ struct TestHost {
     /// many were not woken in the longest a test gives it.
     sleeps: AtomicBool,
     lost: AtomicU64,
+    /// Whether a byte waits in the standard input, once a test sets it; unset,
+    /// the host cannot tell.
+    input: Mutex<Option<bool>>,
 }
 impl Host for TestHost {
     fn connect(
@@ -404,7 +407,16 @@ impl Host for TestHost {
             .map_or(Ok(None), |route| route.map(Some))
     }
     fn read_stdin(&self, _: &mut [u8]) -> Result<usize, Errno> {
-        Ok(0)
+        Ok(usize::from(self.input.lock().unwrap().is_some()))
+    }
+    fn stdin_state(&self) -> Option<paludarium_host::StdinState> {
+        self.input.lock().unwrap().map(|there| {
+            if there {
+                paludarium_host::StdinState::Readable
+            } else {
+                paludarium_host::StdinState::Waiting
+            }
+        })
     }
     fn write_stdout(&self, b: &[u8]) -> Result<usize, Errno> {
         Ok(b.len())
@@ -13174,6 +13186,18 @@ mod looks {
         let file = file(f, fd);
         Box::new(move || while file.read(&mut [0; 0x1000]).is_ok_and(|n| n > 0) {})
     }
+    /// The thread blocks the signals of `mask`.
+    fn block(f: &mut Fixture, mask: u64) {
+        f.mem.write_u64(GuestAddr(DATA + 0x100), mask).unwrap();
+        assert_eq!(f.ret(14, [0, DATA + 0x100, 0, 8, 0, 0]), 0);
+    }
+    /// A file of eight bytes in memory.
+    fn memory_file(f: &mut Fixture) -> u64 {
+        f.mem.write(GuestAddr(DATA + 0x100), b"f\0").unwrap();
+        let fd = f.ret(319, [DATA + 0x100, 0, 0, 0, 0, 0]);
+        assert_eq!(f.ret(77, [fd, 8, 0, 0, 0, 0]), 0);
+        fd
+    }
     const ONE: &[u8] = &[1, 0, 0, 0, 0, 0, 0, 0];
     /// A receive from one of `pair`, once the other has sent a byte.
     fn received(f: &mut Fixture, [a, b]: [u64; 2]) -> (u64, [u64; 6], Event) {
@@ -13193,7 +13217,9 @@ mod looks {
         (out, writes(f, into, b"x"))
     }
     /// The address and length of an open mask, as `pselect6` takes it.
-    fn open_mask(f: &Fixture) -> [u64; 2] {
+    fn open_mask(f: &mut Fixture) -> [u64; 2] {
+        // It alone lets the timer's signal in.
+        block(f, 1 << 13);
         let words = [0, DATA + 0x700, 8].map(u64::to_le_bytes).concat();
         f.mem.write(GuestAddr(DATA + 0x700), &words).unwrap();
         [DATA + 0x700, DATA + 0x708]
@@ -13204,6 +13230,17 @@ mod looks {
             make: |f| {
                 let (out, event) = readable_pipe(f);
                 (0, [out, FULL[0], 8, 0, 0, 0], event)
+            },
+            gives: 1,
+            first: true,
+        },
+        Blocked {
+            name: "standard input read",
+            make: |f| {
+                *f.host.input.lock().unwrap() = Some(false);
+                let host = Arc::clone(&f.host);
+                let event = move || *host.input.lock().unwrap() = Some(true);
+                (0, [0, FULL[0], 8, 0, 0, 0], Box::new(event))
             },
             gives: 1,
             first: true,
@@ -13236,6 +13273,77 @@ mod looks {
                 (275, [from, 0, into, 0, 8, 0], empties(f, out))
             },
             gives: 1,
+            first: true,
+        },
+        Blocked {
+            name: "splice from a pipe to a file",
+            make: |f| {
+                let ((from, event), to) = (readable_pipe(f), memory_file(f));
+                (275, [from, 0, to, 0, 8, 0], event)
+            },
+            gives: 1,
+            first: true,
+        },
+        Blocked {
+            name: "splice from a file into a full pipe",
+            make: |f| {
+                let (from, [out, into]) = (memory_file(f), full_pipe(f));
+                (275, [from, 0, into, 0, 8, 0], empties(f, out))
+            },
+            gives: 8,
+            first: true,
+        },
+        Blocked {
+            name: "sendfile into a full pipe",
+            make: |f| {
+                let (from, [out, into]) = (memory_file(f), full_pipe(f));
+                (40, [into, from, 0, 8, 0, 0], empties(f, out))
+            },
+            gives: 8,
+            first: true,
+        },
+        Blocked {
+            name: "vmsplice into a full pipe",
+            make: |f| {
+                let [out, into] = full_pipe(f);
+                let part = [FULL[0], 8].map(u64::to_le_bytes).concat();
+                f.mem.write(GuestAddr(DATA + 0x100), &part).unwrap();
+                (278, [into, DATA + 0x100, 1, 0, 0, 0], empties(f, out))
+            },
+            gives: 8,
+            first: true,
+        },
+        Blocked {
+            name: "vmsplice from a pipe",
+            make: |f| {
+                let (out, event) = readable_pipe(f);
+                let part = [FULL[0], 8].map(u64::to_le_bytes).concat();
+                f.mem.write(GuestAddr(DATA + 0x100), &part).unwrap();
+                (278, [out, DATA + 0x100, 1, 0, 0, 0], event)
+            },
+            gives: 1,
+            first: true,
+        },
+        Blocked {
+            name: "inotify read",
+            make: |f| {
+                let fd = f.ret(294, [0; 6]);
+                let file = file(f, fd);
+                let event = move || crate::inotify::of(&file).unwrap().overflows();
+                (0, [fd, FULL[0], 64, 0, 0, 0], Box::new(event))
+            },
+            gives: 16,
+            first: true,
+        },
+        Blocked {
+            name: "fanotify read",
+            make: |f| {
+                let fd = f.ret(300, [0; 6]);
+                let file = file(f, fd);
+                let event = move || crate::fanotify::of(&file).unwrap().overflows();
+                (0, [fd, FULL[0], 64, 0, 0, 0], Box::new(event))
+            },
+            gives: 24,
             first: true,
         },
         Blocked {
@@ -13392,15 +13500,34 @@ mod looks {
         Blocked {
             name: "signalfd read",
             make: |f| {
-                let mask = 1u64 << 11;
-                f.mem.write_u64(GuestAddr(DATA + 0x100), mask).unwrap();
-                assert_eq!(f.ret(14, [0, DATA + 0x100, 0, 8, 0, 0]), 0);
+                block(f, 1 << 11);
+                // The timer's signal too, which the thread does not block.
+                f.mem
+                    .write_u64(GuestAddr(DATA + 0x100), 1 << 11 | 1 << 13)
+                    .unwrap();
                 let fd = f.ret(289, [u64::MAX, DATA + 0x100, 8, 0, 0, 0]);
                 let group = Arc::clone(&f.kernel.group);
                 let event = move || group.send_process_from(12, 2, 0).unwrap();
                 (0, [fd, FULL[0], 128, 0, 0, 0], Box::new(event))
             },
             gives: 128,
+            first: true,
+        },
+        Blocked {
+            name: "terminal read with a time",
+            make: |f| {
+                let [master, slave] = terminal(f);
+                // VMIN 0 and VTIME 1, not canonical.
+                assert_eq!(f.ret(16, [slave, 0x5401, DATA + 0x400, 0, 0, 0]), 0);
+                let flags = word(f, DATA + 0x40c) & !2;
+                f.mem
+                    .write(GuestAddr(DATA + 0x40c), &flags.to_le_bytes())
+                    .unwrap();
+                f.mem.write(GuestAddr(DATA + 0x416), &[1, 0]).unwrap();
+                assert_eq!(f.ret(16, [slave, 0x5402, DATA + 0x400, 0, 0, 0]), 0);
+                (0, [slave, FULL[0], 8, 0, 0, 0], writes(f, master, b"x"))
+            },
+            gives: 1,
             first: true,
         },
         Blocked {
@@ -13428,7 +13555,7 @@ mod looks {
                 f.mem
                     .write_u64(GuestAddr(DATA + 0x100), out | 1 << 32)
                     .unwrap();
-                (7, [DATA + 0x100, 1, 5, 0, 0, 0], event)
+                (7, [DATA + 0x100, 1, 50, 0, 0, 0], event)
             },
             gives: 1,
             first: true,
@@ -13461,12 +13588,34 @@ mod looks {
                 let ((out, event), [mask, _]) = (readable_pipe(f), open_mask(f));
                 let e = f.epoll();
                 assert_eq!(f.add(e, out, 1, 7), 0);
-                (281, [e, DATA + 0x100, 1, 5, mask, 8], event)
+                (281, [e, DATA + 0x100, 1, 50, mask, 8], event)
             },
             gives: 1,
             first: true,
         },
     ];
+    /// The write to a stream with some room, but not enough to wake it: only a
+    /// signal does, and it then writes.
+    #[test]
+    fn a_stream_write_a_signal_wakes_takes_any_room() {
+        let case = Blocked {
+            name: "stream write",
+            make: |f| {
+                let [a, b] = unix_pair(f, STREAM);
+                filled(f, (1, [a, FULL[0], FULL[1], 0, 0, 0]));
+                blocks(f, a);
+                let file = file(f, b);
+                let event = move || assert_eq!(file.read(&mut [0; 0x1000]), Ok(0x1000));
+                (1, [a, FULL[0], 1, 0, 0, 0], Box::new(event))
+            },
+            gives: 1,
+            first: true,
+        };
+        for with in [With::EventAndSignal, With::LaterEventAndSignal] {
+            let [gave, right] = answers(&case, with);
+            assert_eq!(gave, right);
+        }
+    }
     /// A terminal's master and slave.
     fn terminal(f: &mut Fixture) -> [u64; 2] {
         let open = |f: &mut Fixture, path: &str| {
@@ -13484,17 +13633,27 @@ mod looks {
         let path = format!("/dev/pts/{}\0", word(f, DATA + 0x200));
         [master, open(f, &path)]
     }
-    /// What ends a wait: the event, a signal with a handler, a timer's signal
-    /// that ends the process, an interruption by `execve` or a tracer, and the
-    /// end of the call's time.
+    /// What ends a wait, or comes with the event it waits for.
     #[derive(Clone, Copy, PartialEq)]
     enum With {
         Event,
+        /// A signal with a handler.
         EventAndSignal,
+        /// The same once the call has waited for longer than one wait lasts.
+        LaterEventAndSignal,
+        /// That of a timer, which the thread itself finds due as it wakes: not
+        /// the leader, but the one that the process's signals go to.
+        EventAndTimersSignal,
         Signal,
+        /// The call has a time limit, if there is one for it, and that is up.
         SignalAndTime,
+        /// Another thread made the file nonblocking before it sent the signal.
+        SignalAndNonblock,
+        /// A timer's signal that ends the process.
         EventAndFatal,
+        /// `execve` or a tracer.
         EventAndInterruption,
+        EventSignalAndInterruption,
     }
     /// What `case` gives as `with` ends its wait, and what it is to give.
     fn answers(case: &Blocked, with: With) -> [(Next, u64); 2] {
@@ -13504,41 +13663,80 @@ mod looks {
         let kernel = std::mem::replace(&mut f.kernel, Kernel::new(f.host.clone()));
         f.kernel = kernel.with_signal_inbox(Arc::clone(&inbox));
         f.kernel.group.register(f.thread.tid, Arc::clone(&inbox));
+        if with == EventAndTimersSignal {
+            f.kernel.group.set_process_inbox(Arc::default());
+        }
         f.thread.state.take_seat(inbox.tif(), 0);
         f.thread.cpu.gpr[reg::RSP] = DATA + 0x3800;
         let (call, args, event) = (case.make)(&mut f);
+        // Which sockets have, but for those a poll or an epoll waits for.
+        let limited = with == SignalAndTime && {
+            let limit = [0u64, 5_000].map(u64::to_le_bytes).concat();
+            f.mem.write(GuestAddr(DATA + 0x600), &limit).unwrap();
+            [20, 21].map(|name| f.ret(54, [args[0], 1, name, DATA + 0x600, 16, 0])) == [0; 2]
+        };
         let action = SignalAction {
             handler: DATA + 0x3100,
             restorer: DATA + 0x3110,
-            flags: 0x400_0000,
+            // A call with a limit is not made again, though SA_RESTART asks.
+            flags: 0x400_0000 | if limited { 0x1000_0000 } else { 0 },
             mask: 0,
         };
-        f.thread.state.signal_actions.insert(10, action);
-        f.kernel.group.set_action(10, action);
+        for signal in [10, 14] {
+            if signal == 10 || with == EventAndTimersSignal {
+                f.thread.state.signal_actions.insert(signal, action);
+                f.kernel.group.set_action(signal, action);
+            }
+        }
+        if with == EventAndTimersSignal {
+            let mask = f.thread.state.signal_mask & !(1 << 13);
+            f.mem.write_u64(GuestAddr(DATA + 0x600), mask).unwrap();
+            assert_eq!(f.ret(14, [2, DATA + 0x600, 0, 8, 0, 0]), 0);
+        }
         let now = f.host.now.load(Ordering::SeqCst);
-        if with == EventAndFatal {
+        if matches!(with, EventAndFatal | EventAndTimersSignal) {
             f.kernel.group.set_timer(signals::RealTimer {
                 deadline: Some(now + 5_000_000),
                 interval: 0,
             });
         }
+        let changed = f.kernel.files.descriptor(args[0]).ok();
+        let changed = changed.map(|d| Arc::clone(&d.file));
         let (group, host) = (Arc::clone(&f.kernel.group), Arc::clone(&f.host));
-        *f.host.action.lock().unwrap() = Some(Box::new(move || {
-            if !matches!(with, Signal | SignalAndTime) {
+        let ends = move || {
+            if !matches!(with, Signal | SignalAndTime | SignalAndNonblock) {
                 event();
             }
-            match with {
-                Event => {}
-                EventAndSignal | Signal | SignalAndTime => {
-                    group.send_process_from(10, 2, 0).unwrap();
-                }
-                EventAndFatal => {}
-                EventAndInterruption => inbox.interrupt(),
+            if with == SignalAndNonblock
+                && let Some(file) = changed
+            {
+                file.set_flags(file.flags() | 0x800).unwrap();
             }
-            if matches!(with, SignalAndTime | EventAndFatal) {
-                host.now.fetch_max(now + 5_000_000, Ordering::SeqCst);
+            if !matches!(
+                with,
+                Event | EventAndTimersSignal | EventAndFatal | EventAndInterruption
+            ) {
+                group.send_process_from(10, 2, 0).unwrap();
             }
-        }));
+            if matches!(with, EventAndInterruption | EventSignalAndInterruption) {
+                inbox.interrupt();
+            }
+            let later = match with {
+                // Past the time of each call that has one.
+                SignalAndTime => 200_000_000,
+                EventAndFatal | EventAndTimersSignal => 5_000_000,
+                _ => 0,
+            };
+            host.now.fetch_max(now + later, Ordering::SeqCst);
+        };
+        let host = Arc::clone(&f.host);
+        *f.host.action.lock().unwrap() = Some(if with == LaterEventAndSignal {
+            Box::new(move || *host.action.lock().unwrap() = Some(Box::new(ends)))
+        } else {
+            Box::new(ends)
+        });
+        // Past its instruction, which a call made again goes back to.
+        f.thread.cpu.rip = GuestAddr(DATA + 0x3002);
         let next = f.next(call, args);
         if f.thread.cpu.rip == GuestAddr(DATA + 0x3100) && with != Event {
             // What the call gave is in the handler's frame, past its return.
@@ -13549,18 +13747,34 @@ mod looks {
         let eintr = Errno(4).to_syscall_return();
         let right = match with {
             Event => (Next::Resume, case.gives),
-            EventAndSignal if case.first => (Next::Resume, case.gives),
-            EventAndSignal | Signal | EventAndInterruption => (Next::Resume, eintr),
+            EventAndSignal | LaterEventAndSignal | EventAndTimersSignal if case.first => {
+                (Next::Resume, case.gives)
+            }
+            // Its time comes in the first wait.
+            LaterEventAndSignal if case.name == "timerfd read" => (Next::Resume, 8),
             // The timerfd's own time is what it waits for.
-            SignalAndTime if case.name.starts_with("timerfd") => (Next::Resume, 8),
-            SignalAndTime => (Next::Resume, eintr),
-            EventAndFatal => (Next::Exit(ExitStatus::Signaled(14)), gave),
+            SignalAndTime if case.name == "timerfd read" => (Next::Resume, 8),
+            // These look at `O_NONBLOCK` before the signal as they wake.
+            SignalAndNonblock if RECHECKS.contains(&case.name) => {
+                (Next::Resume, Errno::EAGAIN.to_syscall_return())
+            }
+            EventAndFatal => (Next::Exit(ExitStatus::Signaled(14)), eintr),
+            _ => (Next::Resume, eintr),
         };
         [(next, gave), right]
     }
+    const RECHECKS: &[&str] = &[
+        "pipe write",
+        "terminal read",
+        "terminal read with a time",
+        "master read",
+        "inotify read",
+        "fanotify read",
+    ];
     /// A signal that comes with what a call waits for leaves the answer to the
     /// kind of call. Without that event the signal is the answer, also where
-    /// the time is up. A fatal signal, and an interruption, end every call.
+    /// the call's time is up. A fatal signal, and an interruption, end every
+    /// call without another look.
     #[test]
     fn a_call_a_signal_wakes_looks_once_more_and_no_more() {
         use With::*;
@@ -13569,10 +13783,17 @@ mod looks {
             for (with, label) in [
                 (Event, "the event"),
                 (EventAndSignal, "the event and a signal"),
+                (LaterEventAndSignal, "later, the event and a signal"),
+                (EventAndTimersSignal, "the event and a timer's signal"),
                 (Signal, "a signal"),
                 (SignalAndTime, "a signal and the end of its time"),
+                (SignalAndNonblock, "a signal, made nonblocking"),
                 (EventAndFatal, "the event and a timer's fatal signal"),
                 (EventAndInterruption, "the event and an interruption"),
+                (
+                    EventSignalAndInterruption,
+                    "the event, a signal and an interruption",
+                ),
             ] {
                 let [gave, right] = answers(case, with);
                 if gave != right {

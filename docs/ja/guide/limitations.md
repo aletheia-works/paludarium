@@ -2272,13 +2272,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **待っているものと一緒に届くシグナルの一部**：どちらを答えにするかは、Linux では呼び出しの種類で
   決まります。次のものは、Linux 7.4 と比べたとおり、ここでも待っていたものを受け取るか渡します。
   パイプ、TCP、UDP、`AF_UNIX` のデータグラムと順序付きパケット、端末、inotify、fanotify、eventfd、
-  timerfd、signalfd の読み、`accept`、パイプの `splice`、`tee`、`vmsplice`、`poll`、`select`、
-  `epoll_wait`、パイプと eventfd と `AF_UNIX` のストリームへの書き込みです。
-  Linux で `EINTR` を返すのは次の 4 種類です。`AF_UNIX` のストリームの読み、空きのない `AF_UNIX` の
-  リスナーへの `connect`、TCP への書き込み、端末への書き込みです。ここでは仕事を終えることがあり、実装中です。
+  timerfd、signalfd の読み、`accept`、パイプを待つ `splice`、`tee`、`vmsplice`、`sendfile`、`poll`、
+  `select`、`epoll_wait`、`msgrcv`、`semop`、`mq_receive`、`mq_send`、パイプと eventfd と `AF_UNIX` の
+  ストリームへの書き込みです。
+  Linux で `EINTR` を返すのは次の 5 種類です。`AF_UNIX` のストリームの読み、空きのない `AF_UNIX` の
+  リスナーへの `connect`、`msgsnd`、TCP への書き込み、端末への書き込みです。ここでは仕事を終えることがあり、
+  実装中です。
   ほかの呼び出しは、シグナルが待ちを終わらせると `EINTR` を返し、その前に起きていれば仕事を終えます。
   Linux とは比べていません。たとえば、`AF_UNIX` のデータグラムの送信、TCP の `connect`、netlink のソケットの
-  読み書き、userfaultfd の読み、FIFO を開くこと、ファイルのロックです。
+  読み書き、ゲストの標準出力への書き込み、userfaultfd の読み、FIFO を開くこと、ファイルのロックです。
 - **通知パイプ**：ウォッチキューはないので、`O_NOTIFICATION_PIPE` を付けた `pipe2` と
   io_uring の `IORING_OP_PIPE` は `EINVAL` です。`CONFIG_WATCH_QUEUE` 付きでビルドした Linux は、
   鍵とデバイスの通知が投稿されるパイプを作ります。

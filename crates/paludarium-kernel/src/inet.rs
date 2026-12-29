@@ -7692,10 +7692,10 @@ impl InetSocket {
             if let Some(accepted) = child {
                 return Ok(accepted);
             }
+            slept.nothing(c)?;
             if nowait || self.nonblocking() {
                 return Err(Errno::EAGAIN);
             }
-            slept.nothing(c)?;
             let Some(deadline) = wait.deadline(c)? else {
                 return Err(Errno::EAGAIN);
             };

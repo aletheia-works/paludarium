@@ -308,6 +308,7 @@ fn read_signals(
         if taken != 0 {
             break;
         }
+        slept.nothing(c)?;
         if nowait || file.flags.load(Ordering::SeqCst) & NONBLOCK != 0 {
             return Err(Errno::EAGAIN);
         }

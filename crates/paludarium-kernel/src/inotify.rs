@@ -1289,6 +1289,17 @@ pub(crate) struct Instance {
 /// holds, whose `Send` the compiler would otherwise follow too deep.
 type Signal = Arc<dyn Fn(FileOwner) + Send + Sync>;
 impl Instance {
+    /// Queues an event of no watch, for a test.
+    #[cfg(test)]
+    pub(crate) fn overflows(&self) {
+        self.queue().events.push_back(Event {
+            wd: -1,
+            mask: Q_OVERFLOW,
+            cookie: 0,
+            name: Vec::new(),
+        });
+        self.hub.changed();
+    }
     fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }

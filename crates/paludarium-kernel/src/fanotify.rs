@@ -1522,6 +1522,20 @@ impl Registry {
 }
 
 impl Group {
+    /// Queues an event of no mark, for a test.
+    #[cfg(test)]
+    pub(crate) fn overflows(&self) {
+        self.queue().events.push_back(Event {
+            mask: Q_OVERFLOW,
+            task: TaskRef::default(),
+            numbers: KeptPid::default(),
+            attr: None,
+            body: Body::Overflow,
+            perm: None,
+            bucket: 0,
+        });
+        self.hub.changed();
+    }
     fn queue(&self) -> MutexGuard<'_, Queue> {
         lock(&self.queue)
     }

@@ -2195,9 +2195,7 @@ still follow 7.0 and are moving to master
     elsewhere is looked up on the host. The link in `/proc/self/fd` of a
     descriptor that holds such a file, one of a new root's own `/dev/mqueue`,
     leads to that path too (in progress), so `stat` and a watch by it find the
-    queues' files. `statfs` by the link of any descriptor gives the `f_fsid` of
-    the `/proc` the link is in (in progress), where Linux gives that of the
-    file it leads to. The first namespace's root has the
+    queues' files. The first namespace's root has the
     host's boot time until a queue is made or unlinked there, where Linux's is
     when the kernel made it as it booted, a little later.
   - A `SIGEV_THREAD` cookie takes 960 bytes of its netlink socket's
@@ -2967,6 +2965,11 @@ still follow 7.0 and are moving to master
   from `/dev/zero` or `/dev/full` is `EINVAL`, where Linux sends zeros; and
   a `splice` from `/dev/null` gives 0, where Linux gives `EINVAL`. An `mmap` of
   `/proc/loadavg` or `/proc/<pid>/net/dev` is `ENODEV`, where Linux gives `EIO`.
+  A `sendfile` from a file of `/proc` at or past 2 GiB finds its end, where Linux
+  gives `EOVERFLOW`. From any file, a `sendfile` that has no bytes to send into a
+  pipe gives 0, where Linux asks the pipe first (`EAGAIN` when it is full, `EPIPE`
+  and `SIGPIPE` without a reader), and one into a file opened with `O_APPEND`
+  (`EINVAL`) is not counted in `/proc/<pid>/io`, where Linux counts it.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.
@@ -3075,7 +3078,8 @@ still follow 7.0 and are moving to master
   `EINVAL`.
 - **fanotify, in part**: being implemented: of the files the kernel makes in
   `/proc` and `/dev`, a group hears only of reads and writes, and of the end of
-  a message queue (`FAN_DELETE_SELF`), by a mark on the file itself, and a group that reports descriptors gets `ENOENT` as it reads the
+  a message queue (`FAN_DELETE_SELF`), by a mark on the file itself, but not of a
+  read of a queue that `mq_open` opened, and a group that reports descriptors gets `ENOENT` as it reads the
   event, where Linux gives it the file. `FAN_PRE_ACCESS` is `EOPNOTSUPP` (no file system here
   allows it), and `FAN_FS_ERROR` never comes, as no file system here
   reports errors. Linux's ext4 reports them, and since 7.0 its XFS, Btrfs,

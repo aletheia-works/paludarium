@@ -20732,6 +20732,27 @@ mod inotify {
         assert_eq!(f.ret(429, &[tree, none, here, to, 4]), 0);
         assert_ne!(word(&mut f, 4, "/to/x", 0), u64::MAX);
     }
+    /// A watch of a queue asks what a read of its file asks, by its path and by
+    /// the link of a descriptor that holds it.
+    #[test]
+    fn a_watch_of_a_queue_asks_for_its_mode() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x600, b"told");
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        let path = put(&f, DATA + 0x700, b"/dev/mqueue/told");
+        let link = put(&f, DATA + 0x780, format!("/proc/self/fd/{q}").as_bytes());
+        let on = f.ret(INIT1, &[IN_NONBLOCK]);
+        assert_eq!(f.ret(117, &[u64::MAX, 1000, u64::MAX]), 0);
+        for at in [path, link] {
+            assert_eq!(f.ret(ADD, &[on, at, 0xfff]), errno(Errno::EACCES));
+        }
+        assert_eq!(f.ret(117, &[u64::MAX, 0, u64::MAX]), 0);
+        assert_eq!(f.ret(91, &[q, 0o644]), 0);
+        assert_eq!(f.ret(117, &[u64::MAX, 1000, u64::MAX]), 0);
+        for at in [path, link] {
+            assert_eq!(f.ret(ADD, &[on, at, 0xfff]), 1);
+        }
+    }
     /// `sendfile` from a queue, which has no `splice_read`, asks the pipe it
     /// is into for readers and room first, as `splice` does.
     #[test]

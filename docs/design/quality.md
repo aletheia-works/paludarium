@@ -551,8 +551,10 @@ differential guest or a script alone does not run them, and a change to
 does. The Safari row of the WebAssembly checks is left out when the only
 crates a change reaches are ones the Wasm module (`paludarium-wasm`) does
 not link, such as the harness, the command or the native JIT; the Linux
-rows still run. `scripts/ci-changes.py` reads both from `cargo metadata`
-and the sources, and its self-test fails on a unit test source that builds
+rows still run. It is also left out when only Playwright is updated, which
+drives the other browsers but not Safari. `scripts/ci-changes.py` names
+Playwright's two files itself and reads the rest from `cargo metadata` and
+the sources, and its self-test fails on a unit test source that builds
 a path at run time without saying what it reads.
 
 GitHub cancels a job that no hosted runner acquires, as macOS arm64 runners

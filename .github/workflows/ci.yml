@@ -107,7 +107,8 @@ jobs:
     if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.wasm == 'true' }}
     uses: ./.github/workflows/wasm-programs.yml
     # Safari's row runs on a macOS runner, which may be scarce; it is left out
-    # when the changes reach only crates the Wasm module does not link.
+    # when the changes reach only crates the Wasm module does not link, or
+    # only Playwright, which does not drive Safari.
     with:
       safari: ${{ needs.changes.outputs.safari == 'true' }}
   # Only the targets the changes can affect. None chosen skips the job; a

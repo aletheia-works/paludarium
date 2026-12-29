@@ -271,8 +271,7 @@ test("a peer's time runs from its client's close frame, whenever the client's co
   await new Promise(resolve => setTimeout(resolve, 200));
   assert.equal(dropped, false);
   advance(6_000);
-  await new Promise(resolve => setTimeout(resolve, 300));
-  assert.equal(dropped, true);
+  assert.ok(await within(5_000, () => dropped));
 });
 
 test("a guest's connection closed with the relay's window nearly full gives a late peer all", { timeout: 60_000 }, async (t) => {

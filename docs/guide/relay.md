@@ -197,10 +197,12 @@ Once connected:
   once both sides sent `end`, after `failed`, or after the guest's run
   ended. In that last case, and where the guest closed the connection with
   the window full, the client first sends what still waits, as the credit
-  lets it. It gives up, and closes with the rest unsent, once 30 seconds
-  pass without any credit, or 5 minutes after the end of the run. So a close
-  does not tell that everything came, and a relay has to credit what it
-  wrote at least every 30 seconds while a peer goes on. The relay then ends
+  lets it. It gives up once 30 seconds pass without any credit, or 5 minutes
+  after the end of the run: with the rest unsent, it sends `end` for a
+  connection the guest closed, and closes the WebSocket after the run. So
+  neither tells that everything came, and a relay has to credit what it
+  wrote at least every 30 seconds while a peer goes on. Once the client
+  closed the WebSocket, the relay ends
   its TCP stream after what the client sent, for which the peer has 60
   seconds, and 30 seconds to end its side once it was sent all of it.
   - The relay leaves the closing to the client, so that nothing it sent

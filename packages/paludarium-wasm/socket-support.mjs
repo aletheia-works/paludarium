@@ -17,7 +17,7 @@ export function sendRest(socket, rest, { relayed, blocked, ended, ms, most }) {
     // of a write only in the queue's size, which the socket's own timeout goes by too; but what is received restarts
     // that one. Nothing more is written, so any change tells that some went: to the host's kernel, which makes room in
     // large steps, so that a peer that reads very slowly may show nothing for `ms` and is cut off too. Once all went,
-    // the peer has `ms` to read what the kernel still holds and end its side.
+    // the peer has `ms` to end its side.
     const left = () => `${socket.writableLength} ${socket._handle?.writeQueueSize}`;
     const look = before => { timer = setTimeout(() => { const now = left(); if (now !== before) look(now); else quit(); }, ms); };
     for (const bytes of rest) socket.write(bytes);

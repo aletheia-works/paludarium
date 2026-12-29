@@ -3657,11 +3657,9 @@ still follow 7.0 and are moving to master
   that reads nothing or very slowly. Without a relay, too, a peer that reads
   very slowly can be cut off then: the package sees only what the host's
   kernel takes from it, which comes in large steps, and not what the peer
-  reads. Once the kernel has everything, the peer has 30 seconds to read it
-  and to end its side. What the relay itself holds is
+  reads. What the relay itself holds is
   dropped 60 seconds after the package closed the connection to it (the 30
-  seconds the package itself used to wait first, and the relay's own 30), and
-  a peer that was sent everything has 30 seconds to end its side. Linux
+  seconds the package itself used to wait first, and the relay's own 30). Linux
   goes on sending in all of these cases. Nor are the messages of a netlink dump
   still to come, those `mq_notify` queues on a netlink socket,
   and what a UDP socket gathers with `UDP_CORK` or `MSG_MORE`; this is being

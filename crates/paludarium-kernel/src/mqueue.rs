@@ -764,8 +764,12 @@ impl FileHandle for QueueFile {
         if !self.readable() {
             return Err(Errno::EBADF);
         }
-        let line = self.queue.line(&self.space);
         let at = usize::try_from(self.position.load(Ordering::SeqCst)).unwrap_or(usize::MAX);
+        let end = at.saturating_add(buf.len());
+        let line = LOOKED_AT
+            .take()
+            .filter(|(inode, line)| *inode == self.queue.inode && line.len() == end)
+            .map_or_else(|| self.queue.line(&self.space), |(_, line)| line);
         let Some(rest) = line.get(at..) else {
             return Ok(0);
         };
@@ -1433,17 +1437,22 @@ pub(crate) fn device(file: &dyn FileHandle) -> Option<u64> {
         .or_else(|| any.downcast_ref::<MountedRoot>().map(|root| &root.heard))
         .map(|heard| heard.device)
 }
-/// The most bytes a read at `offset` of the queue `file` may find: none once
-/// its status line has ended, and else up to the longest line there is
-/// ([`Queue::line`]).
+thread_local! {
+    /// The status line that told this thread's call how much there is to read,
+    /// and the inode of its queue ([`left_of_line`]).
+    static LOOKED_AT: std::cell::RefCell<Option<(u64, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// How many bytes a read at `offset` of the queue `file` finds, by its status
+/// line as it is now. The line is kept for the read that the call goes on to
+/// make up to its end, which gives the very line whose length was told: Linux
+/// makes it once in a read, and another may be longer.
 pub(crate) fn left_of_line(file: &dyn FileHandle, offset: u64) -> Option<u64> {
     let file = file.as_any()?.downcast_ref::<QueueFile>()?;
-    let ended = offset >= file.queue.line(&file.space).len() as u64;
-    Some(if ended {
-        0
-    } else {
-        (FILENT_SIZE as u64 - 1).saturating_sub(offset)
-    })
+    let line = file.queue.line(&file.space);
+    let left = (line.len() as u64).saturating_sub(offset);
+    LOOKED_AT.set(Some((file.queue.inode, line)));
+    Some(left)
 }
 
 /// `/dev/mqueue`'s entries: `.`, `..` (`/dev`, inode `parent`), then the

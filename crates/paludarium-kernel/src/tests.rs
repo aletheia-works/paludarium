@@ -8022,6 +8022,30 @@ mod io_uring {
         out
     }
 
+    /// A ring's read of a queue takes a buffer that ends with its line.
+    #[test]
+    fn a_ring_reads_a_queue_into_a_buffer_as_long_as_its_line() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        f.mem.write(GuestAddr(DATA + 0x600), b"told\0").unwrap();
+        let name = DATA + 0x600;
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        let edge = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]) + 0x1000;
+        assert_eq!(f.ret(11, &[edge, 0x1000]), 0);
+        for size in [80, 0, 10, 60, 1000] {
+            assert_eq!(f.ret(77, &[q, size, 0]), 0);
+            for (offset, left) in [(0, 60), (50, 10), (60, 0), (100, 0)] {
+                let mut read = sqe(22, 1);
+                read[4..8].copy_from_slice(&(q as u32).to_le_bytes());
+                read[8..16].copy_from_slice(&u64::to_le_bytes(offset));
+                read[16..24].copy_from_slice(&(edge - left).to_le_bytes());
+                read[24..28].copy_from_slice(&4096u32.to_le_bytes());
+                push(&mut f, &r, 0, &read);
+                assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS, 0, 0]), 1);
+                assert_eq!(reap(&mut f, &r), [(1, left as i32)], "{size} {offset}");
+            }
+        }
+    }
     #[test]
     fn mremap_neither_grows_nor_keeps_behind_a_ring() {
         let mut f = fixture();
@@ -20630,9 +20654,11 @@ mod inotify {
         call(&mut f, 165, "none", "/", &[0, 1 << 14 | 1 << 18, 0]);
         let kind = put(&f, DATA + 0x600, b"tmpfs");
         call(&mut f, 165, "none", "/tmp/new", &[kind, 0, 0]);
-        for path in ["old", "dev", "dev/mqueue"] {
+        for path in ["old", "proc", "dev", "dev/mqueue"] {
             make(&mut f, &format!("/tmp/new/{path}"));
         }
+        let kind = put(&f, DATA + 0x600, b"proc");
+        call(&mut f, 165, "none", "/tmp/new/proc", &[kind, 0, 0]);
         let file = put(&f, DATA + 0x400, b"/tmp/new/dev/mqueue/g");
         assert_eq!(f.ret(2, &[file, 0o101, 0o644]), 3);
         assert_eq!(f.ret(3, &[3]), 0);
@@ -20658,6 +20684,39 @@ mod inotify {
             assert_eq!(f.ret(3, &[on]), 0);
             if (of, watch, &told[..]) != ([device, fsid], 1, &[0x20, 0x10]) {
                 wrong.push((path, of, watch, told));
+            }
+        }
+        // By the link of a descriptor that holds one, too.
+        for (path, flags) in [
+            ("/l", 0),
+            ("/l", 0o10_000_000),
+            ("/d/mqueue", 0),
+            ("/l/g", 0),
+            ("/k", 0o10_000_000),
+        ] {
+            let at = put(&f, DATA + 0x400, path.as_bytes());
+            let held = f.ret(2, &[at, flags, 0]);
+            let link = format!("/proc/self/fd/{held}");
+            let inode = word(&mut f, 4, path, 8);
+            let of = [word(&mut f, 4, &link, 0), word(&mut f, 4, &link, 8)];
+            let on = f.ret(INIT1, &[IN_NONBLOCK]);
+            let at = put(&f, DATA + 0x400, link.as_bytes());
+            let watch = f.ret(ADD, &[on, at, 0xfff]);
+            // The answer for the whole file system.
+            let group = f.ret(300, &[0x2, 0]);
+            let mark = f.ret(301, &[group, 0x101, 0x20, -100i64 as u64, at]);
+            let file = put(&f, DATA + 0x400, b"/l/g");
+            let fd = f.ret(2, &[file, 0, 0]);
+            assert_eq!(f.ret(3, &[fd]), 0, "{path}");
+            let told: Vec<_> = events(&mut f, on).iter().map(|e| e.1).collect();
+            let heard = f.ret(0, &[group, BUF, 24]);
+            for fd in [on, group, held] {
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            let answers = (of, watch, mark, heard, &told[..]);
+            if answers != ([device, inode], 1, 0, 24, &[0x20, 0x10]) {
+                wrong.push((path, of, watch, told));
+                eprintln!("{path} {flags:o}: {of:x?} {watch:x} {mark:x} {heard:x}");
             }
         }
         assert!(wrong.is_empty(), "{device} {fsid}: {wrong:x?}");
@@ -20697,8 +20756,35 @@ mod inotify {
                 let moved = f.ret(275, &[q, 0, to, 0, 100, 0]);
                 assert_eq!(moved, errno(expected), "{state} {position}");
                 assert_eq!(f.ret(40, &[to, q, 0, 0]), 0);
+                // The call has reached the files, whatever became of it.
+                let before = f.kernel.group.io(None);
+                assert_eq!(f.ret(40, &[to, q, 0, 100]), errno(expected));
+                let after = f.kernel.group.io(None);
+                let more = (after.syscr - before.syscr, after.syscw - before.syscw);
+                assert_eq!(more, (1, 1), "{state} {position}");
             }
         }
+    }
+    /// A read gives the line of the look that told its length, though the queue
+    /// changes in between.
+    #[test]
+    fn a_read_of_a_queue_is_of_one_look() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x600, b"told");
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        let file = f.kernel.files.descriptor(q).unwrap().file;
+        let mut before = [0; 60];
+        assert_eq!(file.read(&mut before), Ok(60));
+        assert_eq!(file.seek(0, 0), Ok(0));
+        assert_eq!(crate::mqueue::left_of_line(&*file, 0), Some(60));
+        assert_eq!(f.ret(242, &[q, name, 4, 0, 0]), 0);
+        let mut line = [0; 60];
+        assert_eq!(file.read(&mut line), Ok(60));
+        assert_eq!(line, before);
+        assert_eq!(file.seek(0, 0), Ok(0));
+        // Another read makes its own.
+        assert_eq!(file.read(&mut line), Ok(60));
+        assert_eq!(&line[..12], b"QSIZE:4     ");
     }
     /// A read of a queue ends with its status line, whatever a truncate made
     /// of its size: none past it touches the buffer.

@@ -1,8 +1,9 @@
 /* What inotify's watches of the message queue file system hear, compared with
    Linux: on the queue and on its directory, of what is done with it by
    mq_open and its kind and by its path. Of the directory's events those of
-   these queues are shown, and its own. Its mounts are in a namespace of its own,
-   and it does nothing where it gets none. */
+   these queues are shown, and its own. A child does all of it, with its mounts in a
+   namespace of its own, or fails where it gets none; the queues are the
+   machine's, so its parent removes them however the child ended. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -10,8 +11,11 @@
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/fanotify.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -82,6 +86,33 @@ static long bytes_read(int q, void *to, size_t length, long at) {
     long r = pread(q, to, length, at);
     return r < 0 ? -errno : r;
 }
+/* One read by a ring, waited for: its result. By the numbers and offsets of
+   <linux/io_uring.h>, which musl has not. */
+static int by_ring(int fd, void *to, uint32_t length, uint64_t at) {
+    static int ring = -1;
+    static char *shared;
+    static unsigned char *entries;
+    static uint32_t p[30];
+    if (ring < 0) {
+        ring = (int)syscall(SYS_io_uring_setup, 1L, p);
+        if (ring < 0) stops("io_uring_setup");
+        shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0);
+        entries = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000);
+        if (shared == MAP_FAILED || entries == MAP_FAILED) stops("a ring");
+    }
+    uint64_t address = (uintptr_t)to;
+    memset(entries, 0, 64);
+    entries[0] = 22;
+    memcpy(entries + 4, &fd, 4), memcpy(entries + 8, &at, 8), memcpy(entries + 16, &address, 8), memcpy(entries + 24, &length, 4);
+    *(uint32_t *)(shared + p[16]) = 0;
+    uint32_t tail = *(uint32_t *)(shared + p[11]), *head = (uint32_t *)(shared + p[20]);
+    __atomic_store_n((uint32_t *)(shared + p[11]), tail + 1, __ATOMIC_RELEASE);
+    if (syscall(SYS_io_uring_enter, ring, 1L, 1L, 1L, NULL, 0L) != 1) stops("io_uring_enter");
+    int32_t result;
+    memcpy(&result, shared + p[25] + 16 * (*head & *(uint32_t *)(shared + p[22])) + 8, 4);
+    __atomic_store_n(head, *head + 1, __ATOMIC_RELEASE);
+    return result;
+}
 static void reads(void) {
     static const long sizes[] = {-1, 0, 10, 1000}, offsets[] = {0, 10, 60, 61, 79, 80, 100, 5000};
     char b[256];
@@ -101,6 +132,10 @@ static void reads(void) {
         long r = bytes_read(q, page + 4096 - 60, 4096, 0);
         printf(", to its end %ld", r);
         r = bytes_read(q, page + 4096 - 10, 4096, 50), printf(" %ld", r);
+        for (int j = 0; j < 3; j++) {
+            static const int left[] = {60, 10, 0};
+            r = by_ring(q, page + 4096 - left[j], 4096, 60 - left[j]), printf(" ring %ld", r);
+        }
         r = sendfile(to, q, NULL, 100) < 0 ? -errno : 0;
         printf(", sendfile %ld", r);
         r = sendfile(to, q, NULL, 0) < 0 ? -errno : 0, printf(" %ld", r);
@@ -109,6 +144,18 @@ static void reads(void) {
         printf(", at %ld\n", (long)at);
     }
     close(q), close(to), close(ends[0]), close(ends[1]), unlink(ONE);
+}
+/* The calls that /proc/self/io counts as reads and writes, but for the reads of
+   it here. */
+static void counts(long io[2]) {
+    static long looks;
+    char text[512] = "";
+    int fd = open("/proc/self/io", O_RDONLY);
+    if (fd < 0 || read(fd, text, sizeof text - 1) <= 0) stops("/proc/self/io");
+    close(fd);
+    char *read_at = strstr(text, "syscr: "), *write_at = strstr(text, "syscw: ");
+    if (!read_at || !write_at) stops("the counts");
+    io[0] = strtol(read_at + 7, NULL, 10) - looks++, io[1] = strtol(write_at + 7, NULL, 10);
 }
 /* `sendfile` and `splice` from a queue ask the pipe they are into for room and
    readers before the queue, which has no `splice_read`. */
@@ -125,8 +172,11 @@ static void into_pipes(void) {
         printf("  into a pipe, %s:", states[i]);
         for (int j = 0; j < 2; j++) {
             lseek(q, j ? 200 : 0, SEEK_SET);
+            long before[2], after[2];
+            counts(before);
             long r = sendfile(ends[1], q, NULL, 100) < 0 ? -errno : 0;
-            printf(" sendfile %ld", r);
+            counts(after);
+            printf(" sendfile %ld counted %ld %ld,", r, after[0] - before[0], after[1] - before[1]);
             r = splice(q, NULL, ends[1], NULL, 100, 0) < 0 ? -errno : 0, printf(" splice %ld", r);
         }
         puts(""), close(ends[1]);
@@ -136,7 +186,7 @@ static void into_pipes(void) {
 }
 /* A new root's own `/dev/mqueue` is a directory as any other, by a link to it. */
 static void of_its_own(void) {
-    static const char *const names[] = {"/l", "/d/mqueue", "/l/g", "/d/mqueue/g", "/k"};
+    static const char *const paths[] = {"/l", "/d/mqueue", "/l/g", "/d/mqueue/g", "/k"};
     struct stat root, st;
     struct statfs of, fs;
     puts("a new root's own"), fflush(stdout);
@@ -152,21 +202,36 @@ static void of_its_own(void) {
     int fd = open("/tmp/its/dev/mqueue/g", O_WRONLY | O_CREAT, 0644);
     if (fd < 0 || close(fd)) stops("a file");
     if (symlink("/dev/mqueue", "/tmp/its/l") || symlink("/dev", "/tmp/its/d") || symlink("/dev/mqueue/g", "/tmp/its/k")) stops("a link");
+    if (mkdir("/tmp/its/proc", 0755) || mount("none", "/tmp/its/proc", "proc", 0, NULL)) stops("/proc");
     if (syscall(SYS_pivot_root, "/tmp/its", "/tmp/its/old") || chdir("/")) stops("pivot_root");
     if (stat("/", &root) || statfs("/", &of)) stops("the root");
-    for (int i = 0; i < 5; i++) {
-        char events[4096] __attribute__((aligned(8)));
-        int no = stat(names[i], &st) ? -errno : 0, on = inotify_init1(IN_NONBLOCK);
-        printf("  %s: stat %d %d", names[i], no, st.st_dev == root.st_dev);
-        no = statfs(names[i], &fs) ? -errno : 0;
-        printf(", statfs %d %d %d", no, fs.f_type == of.f_type, !memcmp(&fs.f_fsid, &of.f_fsid, sizeof fs.f_fsid));
-        no = inotify_add_watch(on, names[i], IN_ALL_EVENTS) < 0 ? -errno : 0;
+    for (int i = 0; i < 15; i++) {
+        /* By a path, or by the link of a descriptor opened by it. */
+        char events[4096] __attribute__((aligned(8))), link[32];
+        int by = i / 5, held = by ? open(paths[i % 5], by == 1 ? O_RDONLY : O_PATH) : -1;
+        const char *name = paths[i % 5];
+        if (by) sprintf(link, "/proc/self/fd/%d", held), name = link;
+        int no = stat(name, &st) ? -errno : 0, on = inotify_init1(IN_NONBLOCK);
+        printf("  %s%s: stat %d %d", paths[i % 5], by == 0 ? "" : by == 1 ? ", open" : ", open with O_PATH", no, st.st_dev == root.st_dev);
+        no = statfs(name, &fs) ? -errno : 0;
+        printf(", statfs %d %d", no, fs.f_type == of.f_type);
+        /* `watch-permission` compares it by such a link. */
+        if (!by) printf(" %d", !memcmp(&fs.f_fsid, &of.f_fsid, sizeof fs.f_fsid));
+        int all = fanotify_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, 0);
+        no = fanotify_mark(all, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_OPEN, AT_FDCWD, name) ? -errno : 0;
+        printf(", marked %d", no);
+        no = inotify_add_watch(on, name, IN_ALL_EVENTS) < 0 ? -errno : 0;
         printf(", watched %d:", no);
         close(open("/l/g", O_RDONLY));
+        struct fanotify_event_metadata one;
+        ssize_t heard = read(all, &one, sizeof one);
+        if (heard > 0 && one.fd >= 0) close(one.fd);
         ssize_t n = read(on, events, sizeof events);
         for (char *at = events; n > 0 && at < events + n; at += sizeof(struct inotify_event) + ((struct inotify_event *)at)->len)
             printf(" %#x", ((struct inotify_event *)at)->mask);
-        puts(""), close(on);
+        printf(", the mark's %d", heard > 0);
+        puts(""), close(on), close(all);
+        if (by) close(held);
     }
     fflush(stdout), _exit(0);
 }
@@ -210,7 +275,7 @@ static void elsewhere(int pivoted) {
     r = close(q), told("closed", r);
     r = syscall(SYS_mq_unlink, "queue-events"), told("mq_unlink", r);
 }
-int main(void) {
+static int all(void) {
     char b[64];
     long r;
     int fd, q;
@@ -374,6 +439,15 @@ int main(void) {
     into_pipes();
     of_its_own();
     elsewhere(0), elsewhere(1);
-    puts("end");
+    puts("end"), fflush(stdout);
     return 0;
+}
+int main(void) {
+    int status = 0, pid = fork();
+    if (pid < 0) stops("fork");
+    if (pid == 0) _exit(all());
+    pid_t ended = waitpid(pid, &status, 0);
+    syscall(SYS_mq_unlink, "queue-events"), syscall(SYS_mq_unlink, "queue-events-2");
+    if (ended != pid || !WIFEXITED(status)) stops("the child");
+    return WEXITSTATUS(status);
 }

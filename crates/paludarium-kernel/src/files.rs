@@ -7092,9 +7092,8 @@ fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
     }
 }
 /// The most bytes a read of a regular file at `offset` gives ([`read_limit`]).
-/// Of a message queue, whose size a truncate sets and nothing else, that is none
-/// past its status line, and before its end as many as a line can have: it may
-/// have grown when the read makes it.
+/// Of a message queue, whose size a truncate sets and nothing else, that is what
+/// is left of its status line.
 fn read_most(file: &Arc<dyn FileHandle>, metadata: &FileStat, offset: u64) -> u64 {
     crate::mqueue::left_of_line(&**file, offset)
         .unwrap_or_else(|| read_limit(file, metadata).saturating_sub(offset))
@@ -7791,6 +7790,10 @@ fn send(
     // A queue has no `splice_read`, which a pipe is asked for its readers and
     // room before ([`splice::file_to_pipe`]).
     let queue = crate::mqueue::is_queue(&*input);
+    if queue {
+        // The call counts whatever its splice returns.
+        crate::io_accounting::reached();
+    }
     if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {
         return Err(Errno::EINVAL);
     }
@@ -18549,6 +18552,13 @@ fn descriptor_named(
     }
     let inode = d.file.stat()?.inode;
     Ok(match own_path_in(&files.fs(), &d, inode) {
+        // Another file system's `/dev/mqueue`, by whose path the queues' would
+        // be found.
+        Some((path, _))
+            if crate::mqueue::is_place(&path) && crate::mqueue::device(&*d.file).is_none() =>
+        {
+            (Followed::File(d), None)
+        }
         Some((path, now)) => {
             let follow = false;
             (Followed::Path { path, follow }, now)

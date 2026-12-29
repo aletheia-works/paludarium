@@ -321,7 +321,16 @@ impl Execution {
             match next {
                 Next::Resume | Next::Stopped => {}
                 Next::Exit(status) => {
-                    if !matches!(reason, ExitReason::Syscall { .. }) && kernel.process().pid == 1 {
+                    // Not a run that another thread's exit or a signal ended:
+                    // no exception of this thread's.
+                    let excepted = !matches!(
+                        reason,
+                        ExitReason::Syscall { .. } | ExitReason::BudgetExhausted { .. }
+                    );
+                    if excepted
+                        && matches!(status, ExitStatus::Signaled(_))
+                        && kernel.process().pid == 1
+                    {
                         *self
                             .last_stop
                             .lock()

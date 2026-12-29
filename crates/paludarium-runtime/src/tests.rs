@@ -26,6 +26,35 @@ fn runs_a_program_to_exit_and_captures_output() {
     assert_eq!(s.termination_detail(), None);
 }
 
+/// A thread that still runs as another ends the process with `exit_group`
+/// has no exception, though its run stops short.
+#[test]
+fn a_thread_running_at_exit_group_leaves_no_termination_detail() {
+    let code = [
+        0xbf, 0, 0x0f, 0x01, 0, // mov edi, CLONE_VM | FS | FILES | SIGHAND | THREAD
+        0x31, 0xf6, // xor esi, esi
+        0x31, 0xd2, // xor edx, edx
+        0x45, 0x31, 0xd2, // xor r10d, r10d
+        0x45, 0x31, 0xc0, // xor r8d, r8d
+        0xb8, 56, 0, 0, 0, // mov eax, clone
+        0x0f, 0x05, // syscall
+        0x85, 0xc0, // test eax, eax
+        0x75, 0x0a, // jne the old thread's part
+        0xc6, 0x04, 0x25, 0x10, 0x20, 0x40, 0, 1, // mov byte [0x402010], 1
+        0xeb, 0xfe, // itself, for good
+        0x80, 0x3c, 0x25, 0x10, 0x20, 0x40, 0, 0, // cmp byte [0x402010], 0
+        0x74, 0xf6, // je the compare
+        0x31, 0xff, // xor edi, edi
+        0xb8, 231, 0, 0, 0, // mov eax, exit_group
+        0x0f, 0x05, // syscall
+    ];
+    for _ in 0..20 {
+        let s = session(&code, Arc::new(RecordingHost::new()));
+        assert_eq!(s.run(), Ok(ExitStatus::Exited(0)));
+        assert_eq!(s.termination_detail(), None);
+    }
+}
+
 #[test]
 fn runtime_cache_fallback_preserves_syscall_output_and_exit() {
     struct Fallback(std::sync::atomic::AtomicUsize);
@@ -152,6 +181,43 @@ fn kill_stops_an_endless_guest_at_a_budget_boundary() {
     s.kill();
     let result = runner.join().unwrap();
     assert_eq!(result, Ok(ExitStatus::Signaled(signal::SIGKILL)));
+    // The kill is in the result. The budget only cuts a run into pieces and
+    // ends no guest, so it is not told as an exception.
+    assert_eq!(s.termination_detail(), None);
+}
+
+/// The exception of one thread stays the detail, though the process it ends
+/// has another thread that runs, whose own run stops short.
+#[test]
+fn an_exception_is_told_though_another_thread_runs() {
+    let code = [
+        0xbf, 0, 0x0f, 0x01, 0, // mov edi, CLONE_VM | FS | FILES | SIGHAND | THREAD
+        0x31, 0xf6, // xor esi, esi
+        0x31, 0xd2, // xor edx, edx
+        0x45, 0x31, 0xd2, // xor r10d, r10d
+        0x45, 0x31, 0xc0, // xor r8d, r8d
+        0xb8, 56, 0, 0, 0, // mov eax, clone
+        0x0f, 0x05, // syscall
+        0x85, 0xc0, // test eax, eax
+        0x75, 0x0a, // jne the old thread's part
+        0xc6, 0x04, 0x25, 0x10, 0x20, 0x40, 0, 1, // mov byte [0x402010], 1
+        0xeb, 0xfe, // itself, for good
+        0x80, 0x3c, 0x25, 0x10, 0x20, 0x40, 0, 0, // cmp byte [0x402010], 0
+        0x74, 0xf6, // je the compare
+        0x0f, 0x0b, // ud2
+    ];
+    for _ in 0..20 {
+        let s = session(&code, Arc::new(RecordingHost::new()));
+        assert_eq!(s.run(), Ok(ExitStatus::Signaled(signal::SIGILL)));
+        assert!(
+            matches!(
+                s.termination_detail(),
+                Some(ExitReason::InvalidOpcode { .. })
+            ),
+            "{:?}",
+            s.termination_detail()
+        );
+    }
 }
 
 /// A signal (SIGTERM) sent to a thread running guest code ends its run at once, as

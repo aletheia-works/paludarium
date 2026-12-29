@@ -139,11 +139,16 @@ def child_reporting(*numbers):
             if number == signal.SIGINT:
                 os._exit(0)
 
+        # Each signal writes a byte there. A signal.pause() would sleep through one that
+        # comes between Python's last look for a signal and the call.
+        wake, woken = os.pipe()
+        os.set_blocking(woken, False)
+        signal.set_wakeup_fd(woken)
         for number in numbers:
             signal.signal(number, report)
         os.write(1, b"ready\n")
         while True:
-            signal.pause()
+            os.read(wake, 1)
     until(fd, b"ready\r\n")
     return pid, fd
 

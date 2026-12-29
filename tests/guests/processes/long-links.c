@@ -1,14 +1,18 @@
 /* Symbolic links whose text is long: how long it may be, that a name in it may
    be longer than a file's, and what following or making a file by it gives. On
-   the root, on a tmpfs and in /dev/shm. Run as root. */
+   a tmpfs, also from another root, and in /dev/shm. Run as root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failed(long result) { return result < 0 ? errno : 0; }
@@ -31,6 +35,7 @@ static void in(const char *where) {
     } texts[] = {
         {"", 1, ""}, {"", 255, ""}, {"", 256, ""}, {"", 256, "/"}, {"", 4094, ""}, {"", 4095, ""}, {"", 4096, ""},
         {"absent/", 256, ""}, {"", 256, "/child"}, {"./", 256, "/.."}, {"/", 256, ""}, {"file/", 256, ""},
+        {"/proc/self/cwd/", 256, ""}, {"/proc/self/cwd/absent/", 256, ""}, {"/proc/self/cwd/file/", 256, ""},
     };
     char folder[64], got[8192];
     struct stat status;
@@ -72,15 +77,53 @@ static void in(const char *where) {
     if (unlink("file") || chdir(*where == '.' ? ".." : "/") || rmdir(*where == '.' ? strrchr(folder, '/') + 1 : folder)) printf("left something: %d\n", errno);
 }
 
+/* What an openat2 that may not go everywhere, and a walk from another root that
+   a `..` would leave, give for a link in the current directory. */
+static void walks(void) {
+    static const struct {
+        const char *before;
+        int length;
+    } texts[] = {{"", 256}, {"d/", 256}, {"absent/", 256}, {"absent/../", 256}, {"file/", 256}, {"file/../", 256}};
+    static const char *const paths[] = {"/link", "/../link", "/d/../../link"};
+    struct stat status;
+    mkdir("d", 0700);
+    close(open("file", O_WRONLY | O_CREAT, 0600));
+    for (unsigned i = 0; i < sizeof texts / sizeof *texts; i++) {
+        if (symlink(text(texts[i].before, texts[i].length, ""), "link")) return;
+        printf("walks, %s%d:", texts[i].before, texts[i].length);
+        for (int j = 0; j < 3; j++) {
+            /* RESOLVE_NO_XDEV, RESOLVE_BENEATH, RESOLVE_IN_ROOT */
+            uint64_t how[3] = {O_RDONLY, 0, (uint64_t[]){1, 8, 0x10}[j]};
+            printf(" %d", failed(syscall(437, AT_FDCWD, "link", how, sizeof how)));
+        }
+        printf(", another root:");
+        fflush(stdout);
+        pid_t child = fork();
+        if (!child) {
+            if (chroot(".") || chdir("/")) _exit(1);
+            for (int j = 0; j < 3; j++) printf(" %d", failed(stat(paths[j], &status)));
+            fflush(stdout);
+            _exit(0);
+        }
+        int ended = -1;
+        waitpid(child, &ended, 0);
+        printf(", ended %d\n", ended);
+        unlink("link");
+    }
+    if (unlink("file") || rmdir("d")) printf("left something: %d\n", errno);
+}
+
 int main(void) {
     char point[] = "/tmp/long-links-XXXXXX";
-    in("/tmp");
+    /* What is mounted here stays out of the host's own namespace. */
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
     in("/dev/shm");
     if (!mkdtemp(point) || mount("t", point, "tmpfs", 0, NULL)) printf("no tmpfs: %d\n", errno);
     else {
         if (chdir(point)) printf("no way in: %d\n", errno);
         /* By a name that is the same in each run. */
         in(".");
+        walks();
         if (chdir("/") || umount(point)) printf("still there: %d\n", errno);
     }
     if (rmdir(point)) printf("left the folder: %d\n", errno);

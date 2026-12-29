@@ -18,10 +18,13 @@ const AT_SYMLINK_FOLLOW: u64 = 0x400;
 /// and one with none is given no other.
 #[test]
 fn an_open_fifo_tells_how_many_names_it_has() {
-    for folder in ["/tmp/a", "/tmp/m", "/dev/shm"] {
+    for folder in ["/tmp/a", "/tmp/m", "/dev/shm", "/dev", "/tmp/dev"] {
         let mut e = Env::new();
         if folder == "/tmp/m" {
             assert_eq!(e.mount(folder, 0), 0);
+        } else if folder == "/tmp/dev" {
+            assert_eq!(e.on(MKDIR, folder, [0o755, 0]), 0);
+            assert_eq!(e.bind("/dev", folder), 0);
         } else if folder == "/tmp/a" {
             assert_eq!(e.on(MKDIR, folder, [0o755, 0]), 0);
         }
@@ -68,4 +71,41 @@ fn an_open_fifo_tells_how_many_names_it_has() {
         assert_eq!(linked, -2, "{folder}");
         assert_eq!(told, [1, 2, 3, 2, 2, 1, 0].map(|n| [n; 3]), "{folder}");
     }
+}
+
+/// The names are those of the FIFO that was opened, whatever its path leads to
+/// by the time its descriptor is made.
+#[test]
+fn a_fifo_whose_name_went_to_another_file_tells_its_own_names() {
+    let mut e = Env::new();
+    assert_eq!(e.mount("/tmp/m", 0), 0);
+    let at = |name: &str| format!("/tmp/m/{name}");
+    for name in ["p", "over"] {
+        assert_eq!(e.on(MKNOD, &at(name), [0o010644, 0]), 0);
+    }
+    for (from, to) in [("p", "q"), ("over", "2"), ("over", "3"), ("over", "4")] {
+        assert_eq!(e.two(LINK, &at(from), &at(to)), 0);
+    }
+    let path = paludarium_vfs::Route::from_root(at("p"));
+    let fs = e.k.files.fs().at(&path);
+    let opened = fs.metadata(&path, true).unwrap().inode;
+    let links = || crate::page_cache::InUse::of_fifo(&*fs, &path, opened).links();
+    assert_eq!(links(), Some(2));
+    assert_eq!(e.two(RENAME, &at("over"), &at("p")), 0);
+    assert_eq!(fs.metadata(&path, true).unwrap().links, 4);
+    assert_eq!(links(), Some(1));
+    assert_eq!(e.on(UNLINK, &at("q"), [0, 0]), 0);
+    assert_eq!(links(), None);
+}
+
+/// One of a folder of the host's tells of one name (`limitations.md`).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_fifo_of_a_host_folder_tells_of_one_name() {
+    let (mut e, _folder) = crate::own_mount_tests::start_up("fifo-links");
+    assert_eq!(e.on(MKNOD, "/data/p", [0o010644, 0]), 0);
+    let fd = u64::try_from(e.on(OPEN, "/data/p", [2, 0])).unwrap();
+    assert_eq!(e.two(LINK, "/data/p", "/data/q"), 0);
+    let told = e.k.files.descriptor(fd).unwrap().file.stat().unwrap();
+    assert_eq!(told.links, 1);
 }

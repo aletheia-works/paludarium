@@ -89,7 +89,7 @@ pub(crate) fn open(
     let mount = c.files.fs().held_mount(path, true);
     // That keeps its mount and itself in use too, whatever has its name by the
     // time the open is over.
-    let in_use = crate::page_cache::InUse::of_fifo(&*c.files.fs().at(path), path);
+    let in_use = crate::page_cache::InUse::of_fifo(&*c.files.fs().at(path), path, node.inode);
     c.files.let_go_of_starts();
     #[cfg(test)]
     crate::page_cache::before_writer();

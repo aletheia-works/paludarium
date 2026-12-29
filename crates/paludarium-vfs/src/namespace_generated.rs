@@ -406,7 +406,11 @@ impl HostFs for GeneratedFs {
         }
     }
 }
-impl FileSystem for GeneratedFs {}
+impl FileSystem for GeneratedFs {
+    fn file_itself(&self, path: &[u8], follow: bool) -> Option<crate::KeptFile> {
+        self.backing()?.file_itself(path, follow)
+    }
+}
 
 /// What a mount its user cannot change holds another mount of the same files
 /// to, so that the new one is no way around it.

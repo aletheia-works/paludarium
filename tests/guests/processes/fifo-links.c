@@ -30,7 +30,9 @@ static void fifo(const char *where) {
         return;
     }
     printf("in %s\n", where);
-    int fds[5] = {open("p", O_PATH), open("p", O_RDONLY | O_NONBLOCK), open("p", O_WRONLY), open("p", O_RDWR)};
+    static const int modes[] = {O_PATH, O_RDONLY | O_NONBLOCK, O_WRONLY, O_RDWR};
+    int fds[5];
+    for (unsigned i = 0; i < COUNT(modes); i++) fds[i] = open("p", modes[i]);
     snprintf(again, sizeof again, "/proc/self/fd/%d", fds[0]);
     fds[4] = open(again, O_RDWR);
     links("a FIFO", fds, COUNT(fds));

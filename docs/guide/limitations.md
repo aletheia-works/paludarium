@@ -2488,7 +2488,8 @@ still follow 7.0 and are moving to master
   still do so just after the mount became read-only, where Linux's holds write
   access to the mount until it is through; so may an open of a message queue.
   An open of a FIFO, or of a program to run, whose
-  name is replaced just as it is looked up can keep the new file in use.
+  name is replaced just as it is looked up can keep the new file in use, and a
+  FIFO that has no name left by then says that it has one.
   All three are being implemented.
   A path with a name longer than 255 bytes is `ENAMETOOLONG` at once, where
   Linux first comes to what is wrong before that name (`ENOENT`, `ENOTDIR`), as

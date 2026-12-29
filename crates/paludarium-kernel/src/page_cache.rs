@@ -99,7 +99,8 @@ pub(crate) struct InUse {
     /// `umount2` of the mount is `EBUSY`.
     _mount: Option<paludarium_vfs::MountPin>,
     /// Once the file has no name left, a remount of its whole file system
-    /// read-only is `EBUSY`.
+    /// read-only is `EBUSY`, but for one from start-up, whose file only a FIFO
+    /// keeps here ([`Self::of_fifo`]).
     file: Option<paludarium_vfs::KeptFile>,
 }
 impl InUse {
@@ -107,10 +108,15 @@ impl InUse {
     pub(crate) fn links(&self) -> Option<u64> {
         self.file.as_ref().map(paludarium_vfs::KeptFile::links)
     }
-    /// [`Self::at`] of the FIFO at `path`, also on a file system from start-up,
-    /// as its pipe tells of the file ([`Self::links`]).
-    pub(crate) fn of_fifo(fs: &dyn FileSystem, path: &[u8]) -> Self {
-        let file = fs.file_itself(path, true);
+    /// [`Self::at`] of the FIFO numbered `inode` at `path`, also on a file system
+    /// from start-up, as its pipe tells of the file ([`Self::links`]): by another
+    /// name, or none, where `path` leads to another file by now.
+    pub(crate) fn of_fifo(fs: &dyn FileSystem, path: &[u8], inode: u64) -> Self {
+        let same = |file: &paludarium_vfs::KeptFile| file.inode() == inode;
+        let file = fs.file_itself(path, true).filter(same).or_else(|| {
+            let other = fs.memory_path(path, inode)?;
+            fs.file_itself(&other, false).filter(same)
+        });
         Self {
             file,
             ..Self::at(fs, path)

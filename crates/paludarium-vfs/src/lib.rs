@@ -496,6 +496,7 @@ const SHORT_SYMLINK_LEN: usize = 128;
 /// ([`FileSystem::kept_file`]).
 #[derive(Clone)]
 pub struct KeptFile {
+    inode: u64,
     node: Arc<Mutex<Node>>,
 }
 impl KeptFile {
@@ -503,6 +504,11 @@ impl KeptFile {
     #[must_use]
     pub fn links(&self) -> u64 {
         lock(&self.node).links
+    }
+    /// Its inode number.
+    #[must_use]
+    pub fn inode(&self) -> u64 {
+        self.inode
     }
 }
 /// An inode's part of its file system's [`Usage`], given back when it goes.

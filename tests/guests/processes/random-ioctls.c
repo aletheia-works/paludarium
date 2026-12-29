@@ -48,6 +48,8 @@ static void add(int fd) {
     /* The size itself is not there, after a count that is taken. */
     memset(two + page - 4, 0, 4);
     printf(" half %d,", failed(ioctl(fd, ADD, two + page - 4)));
+    memset(two + page - 4, 0xff, 4);
+    printf(" half, negative %d,", failed(ioctl(fd, ADD, two + page - 4)));
     printf(" nowhere %d\n", failed(ioctl(fd, ADD, NULL)));
     munmap(two, page);
 }

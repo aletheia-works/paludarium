@@ -6194,8 +6194,8 @@ kernel.
   an `SA_RESTART` handler or a stop); a nonblocking reader opens at once, and
   reads the end of the file while there is no writer, and a nonblocking
   writer without a reader gets `ENXIO`. `O_RDWR` opens both ends and waits
-  for neither. `fstat` of an open FIFO gives its node's inode, mode and
-  owner, and `/proc/self/fd` names its path. In a mounted host directory a
+  for neither. `fstat` of an open FIFO gives its node's inode, mode, owner
+  and how many names it has, and `/proc/self/fd` names its path. In a mounted host directory a
   FIFO is made on Linux hosts only (`EPERM` elsewhere), and it is the
   emulator's own pipe: a host program opening the same node does not reach
   it.

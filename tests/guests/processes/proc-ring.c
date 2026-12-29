@@ -450,7 +450,8 @@ static void hears(int way) {
         else usleep(100000);
         if ((hearers[way].late == 2 || hearers[way].late == 3) && set_up()) _exit(10);
     }
-    /* Of the last ring: the workers of one after a closed one are new. */
+    /* Of the last ring, whose workers are new after a closed one. Where the ring
+       is the first still, its worker stays where it is. */
     apart();
     for (long cpu = 0; cpu < count; cpu++) {
         int fd = (int)syscall(SYS_perf_event_open, event, of, cpu, -1L, 8L);

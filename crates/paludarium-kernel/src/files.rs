@@ -2620,8 +2620,9 @@ impl Files {
                 });
                 break;
             }
-            // The walk ends here: nothing below is a name to go up from.
-            left.retain(|part| part != b"..");
+            // The walk ends here: nothing below is a name to go up from, nor
+            // one that it comes to find too long.
+            left.retain(|part| part != b".." && part.len() <= NAME_MAX);
             at = at.followed_by(b"/.");
             break;
         }
@@ -4563,7 +4564,11 @@ impl HostFs for DevNames {
         self.fs().set_times(path, follow, atime, mtime)
     }
 }
-impl FileSystem for DevNames {}
+impl FileSystem for DevNames {
+    fn file_itself(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::KeptFile> {
+        self.fs().file_itself(path, follow)
+    }
+}
 /// The root of the kernel's own devtmpfs as a new mount of it shows it
 /// (`devtmpfs_get_tree`, which mounts the one superblock again), mounted
 /// with the flags `flags` ([`paludarium_vfs::mount_flags`]): its names, as a
@@ -15893,6 +15898,9 @@ fn resolve_scoped(
     if link_slash || crate::permissions::slash_after_name(raw) {
         p.end_in_slash();
     }
+    if !Generated::of(&p).made() && has_long_name(&p) {
+        return Err(ends_before_long(&c.files.fs(), &p));
+    }
     let bound = bound.filter(|at| at.place(&p).is_some());
     Ok(Walked {
         path: p,
@@ -18030,6 +18038,28 @@ fn past_magic_link(c: &Context<'_>, path: Vec<u8>) -> Result<Option<(Vec<u8>, us
         .and_then(|(_, at)| at)
         .map(|at| (through.into_shown(), at)))
 }
+/// The longest name a file can have.
+const NAME_MAX: usize = 255;
+fn has_long_name(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/').any(|name| name.len() > NAME_MAX)
+}
+/// The error of a walk of `path`, a link's text in it, that has a name too long
+/// for a file: the walk's own where it ends before it comes to that.
+fn ends_before_long(fs: &Walks, path: &Route) -> Errno {
+    let mut before = 0;
+    for name in path.split(|&b| b == b'/') {
+        if name.len() > NAME_MAX {
+            break;
+        }
+        before += name.len() + 1;
+    }
+    let before = path.prefix(before.min(path.len()));
+    match fs.metadata(&before, true) {
+        Ok(stat) if stat.mode & 0o170000 == DIRECTORY => Errno::ENAMETOOLONG,
+        Ok(_) => Errno::ENOTDIR,
+        Err(error) => error,
+    }
+}
 /// Where `p` leads when a symbolic link on the way goes into `/dev` or
 /// `/proc` ([`into_generated`]), jumping through the links there
 /// (`/proc/self/cwd/name`) as the path written out does, and following
@@ -18043,7 +18073,7 @@ fn through_generated_links(
     follow: bool,
 ) -> Result<Option<Route>, Errno> {
     let mut p = p.clone();
-    let mut reached = None;
+    let mut reached: Option<Route> = None;
     // Every link followed on the way, symbolic or of `/proc`, as one walk
     // counts them.
     let mut links = 0;
@@ -18051,7 +18081,10 @@ fn through_generated_links(
     loop {
         let Some((target, followed, slash)) = into_generated_counted(&c.files.fs(), &p, follow)
         else {
-            return Ok(reached);
+            return match reached {
+                Some(end) if has_long_name(&end) => Err(ends_before_long(&c.files.fs(), &end)),
+                end => Ok(end),
+            };
         };
         link_slash |= slash;
         let (mut jumped, used) = through_links_and_dots(c, credentials, target)?;

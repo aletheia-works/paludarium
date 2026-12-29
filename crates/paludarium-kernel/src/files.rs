@@ -6276,12 +6276,14 @@ fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(
 /// The name `new`, which the caller found free (`EEXIST`), for the open
 /// file of `d`, which has none, in `do_linkat`'s order: a mount that is not
 /// read-only (`EROFS`), the same mount as the file's (`EXDEV`), a directory
-/// the thread may write and search (`EACCES`), then its file system, which
-/// gives a name only to a file `O_TMPFILE` made without `O_EXCL` (else
-/// `ENOENT`).
+/// for the name (`ENOENT`, `ENOTDIR`), what Landlock allows
+/// (`security_path_link`), a directory the thread may write and search
+/// (`EACCES`), a file of status `stat` that may change (`EPERM`), then its file
+/// system, which gives a name only to a file `O_TMPFILE` made without `O_EXCL`
+/// (else `ENOENT`).
 fn link_unnamed(
     c: &Context<'_>,
-    d: &Descriptor,
+    (d, stat): (&Descriptor, &FileStat),
     (new_dir, new_raw): (u64, &[u8]),
     new: &Route,
 ) -> Result<u64, Errno> {
@@ -6290,7 +6292,17 @@ fn link_unnamed(
     if fs.mount_id(&Route::from_root(&d.path[..]).parent()) != fs.mount_id(&new.parent()) {
         return Err(EXDEV);
     }
+    parent_there(c, new)?;
+    if c.process.credentials.landlock != Default::default() {
+        // The directory the file was made in, which its path may name by way of
+        // a symbolic link.
+        let old = Route::from_root(&d.path[..]);
+        let old = landlock_target(c, &old, false).unwrap_or(old);
+        let new = landlock_target(c, new, false).ok_or(Errno::ENOENT)?;
+        crate::landlock::moved(c, crate::landlock::Move::Link, (&old, stat), (&new, None))?;
+    }
     crate::permissions::create(c, &c.process.credentials, new_dir, new_raw, false)?;
+    attributes::unchangeable(stat)?;
     fs.link_file(&*d.file, new)?;
     Ok(0)
 }
@@ -6301,7 +6313,7 @@ fn link_unnamed(
 /// (the working directory's, a directory, is EPERM). The old name is looked
 /// up, the new one must not be there (EEXIST) and be on the same mount
 /// (EXDEV), then `fs.protected_hardlinks` asks whose file it is
-/// ([`crate::permissions::may_link`]), all before `may_create`. A file no
+/// ([`crate::permissions::may_link`]) and Landlock, all before `may_create`. A file no
 /// path names any more is ENOENT, as Linux's `vfs_link` finds it with no
 /// links, and a memfd, a pipe or a socket is on a filesystem of its own
 /// (EXDEV).
@@ -6428,7 +6440,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 // which its file system may link by itself: one `O_TMPFILE`
                 // made, named or not yet. One removed has no link left.
                 if stat.mode & 0o170000 == 0o100000 {
-                    return link_unnamed(c, &d, (new_dir, &new_raw), &new);
+                    return link_unnamed(c, (&d, &stat), (new_dir, &new_raw), &new);
                 }
                 return Err(Errno::ENOENT);
             }
@@ -6454,33 +6466,35 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     let source = c.files.fs().metadata(&old, false).ok();
     // `EXDEV`, which the link finds below, is another mount's, a bind mount
     // of the same files too. It comes after `filename_create`'s walk to the
-    // new name, which is not there, and before `may_linkat`'s check, which
-    // comes before `vfs_link`'s permission to write the directory.
+    // new name, which is not there, and before `may_linkat`'s check and
+    // Landlock's (`hook_path_link`), which come before `vfs_link`'s permission
+    // to write the directory.
     let new_name = &new.prefix(crate::permissions::trimmed(&new).len());
     let one_mount =
         c.files.fs().mount_id_at(&old, false) == c.files.fs().mount_id_at(new_name, false);
     let protected = c.processes.sysctls.protected_hardlinks();
+    let restricted = c.process.credentials.landlock != Default::default();
+    // Where none of these refuses it, the link itself finds the same of the
+    // new name.
     if let Some(source) = &source
-        && (protected || !one_mount)
+        && (protected || restricted || !one_mount || attributes::unchangeable(source).is_err())
     {
         new_name_free(c, new_dir, &new_raw, new_name)?;
         parent_there(c, &new)?;
-        if one_mount {
+        if one_mount && protected {
             crate::permissions::may_link(&c.process.credentials, source)?;
         }
     }
-    if source.is_some() && one_mount {
-        crate::permissions::create(c, &c.process.credentials, new_dir, &new_raw, false)?;
-    }
-    // Landlock's check (`hook_path_link`) of a new name on the same
-    // filesystem, whatever the permission walk found.
-    if c.process.credentials.landlock != Default::default()
+    if restricted
         && one_mount
         && let (Some((old_path, Some(old_stat))), Some((new_path, None))) =
             (landlock_named(c, &old), landlock_named(c, &new))
     {
         let link = crate::landlock::Move::Link;
         crate::landlock::moved(c, link, (&old_path, &old_stat), (&new_path, None))?;
+    }
+    if source.is_some() && one_mount {
+        crate::permissions::create(c, &c.process.credentials, new_dir, &new_raw, false)?;
     }
     // `vfs_link`: no link to an append-only or immutable file (EPERM).
     if let Some(source) = &source

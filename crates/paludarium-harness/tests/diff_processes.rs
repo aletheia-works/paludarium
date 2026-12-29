@@ -2085,6 +2085,8 @@ mod linux {
         // Linux master keeps the thread that wrote or made a pair: 7.0 has no
         // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.
         processes_unix_thread_pidfds => ("unix-thread-pidfds", "process", latest),
+        // Changes what may change of files, and names them as root and as a user.
+        processes_unnamed_names => ("unnamed-names", "unnamed-names", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),
         processes_usage => ("usage", "process"),

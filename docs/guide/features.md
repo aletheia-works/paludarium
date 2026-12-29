@@ -621,7 +621,9 @@ kernel.
   directory, and a link in `/proc/self/fd` that reads
   `<directory>/#<inode> (deleted)`. `linkat` gives it a name with
   `AT_EMPTY_PATH`, or through that link with `AT_SYMLINK_FOLLOW`, unless it
-  was made with `O_EXCL` or its name was removed again (`ENOENT`). With
+  was made with `O_EXCL` or its name was removed again (`ENOENT`), and asks
+  Landlock, the permissions of the directory and the file's own flags as for
+  any other file. With
   `AT_EMPTY_PATH` a descriptor opened with other credentials than the
   thread's now, by a parent before `fork` or before the thread changed
   them, links only with `CAP_DAC_READ_SEARCH` (`ENOENT`), as Linux compares
@@ -11324,9 +11326,10 @@ one only with an `--allow-net`.
   (`FIOCLEX`, `FIONBIO`, `FIGETBSZ` and the like). A link or rename to another
   directory needs `REFER` and must not give the file more rights than it had
   (`EXDEV`); a layer that handles no file right does not ask for it. A
-  rename meets these checks after its names' own (`ENOENT`, `EEXIST`) and
-  before the caller's permissions on the directories, as Linux's
-  `security_path_rename` comes before `vfs_rename`'s. A TCP
+  link or rename meets these checks after its names' own (`ENOENT`, `EEXIST`)
+  and before the caller's permissions on the directories, as Linux's
+  `security_path_link` and `security_path_rename` come before `vfs_link`'s and
+  `vfs_rename`'s. A TCP
   socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
   `connect` `CONNECT_TCP` for the port, with Linux's checks of the address
   first; `connect` to `AF_UNSPEC` is not checked. A UDP socket's `bind` needs

@@ -65,15 +65,19 @@ static void terminal(int *q){int num=0,zero=0,i=9;char path[16]="/dev/pts/";
  if(num>=10)path[i++]='0'+num/10%10;
  path[i++]='0'+num%10;path[i]=0;q[1]=sc(257,-100,(U)path,2|0x100|NB,0,0,0);}
 static int held(I fd){int n=0;S(16,fd,0x541b,&n);return n;}
-/* Whether 20 seconds passed since it was first asked. */
-static int late(void){static U began;if(!began)began=now();return now()-began>20000000000UL;}
+/* Ends the case, and tells the line of the wait that did. */
+static void gave_up(int line){char text[]="line 000: what it waits for did not come\n";
+ for(int i=7;i>4;i--){text[i]='0'+line%10;line/=10;}
+ S(1,2,text,sizeof text-1);S(231,1,0,0);}
 /* Waits until a side of a terminal holds `n` bytes in all: a thread of the
    kernel's own hands them over, however late, and wakes who waits before
-   `FIONREAD` can count them. Only `late` ends it without them, so that a case
-   whose bytes are lost ends before the harness stops it, and is compared. */
-static void comes(I to,int n){while(held(to)<n&&!late())nap(1000);}
+   `FIONREAD` can count them. If they did not come after 10,000 naps, the case
+   fails, before the harness stops it. */
+static void waits(I to,int n,int line){for(int i=0;held(to)<n;i++){if(i==10000)gave_up(line);nap(1000);}}
+#define comes(to,n) waits(to,n,__LINE__)
 /* Writes to one side of a terminal and waits until the other has it all. */
-static void types(I from,I to,const char *b,I n){int had=held(to);S(1,from,b,n);comes(to,had+n);}
+static void typed(I from,I to,const char *b,I n,int line){int had=held(to);S(1,from,b,n);waits(to,had+n,line);}
+#define types(from,to,b,n) typed(from,to,b,n,__LINE__)
 static void toggle(I fd,int word,unsigned bit){unsigned t[16]={0};S(16,fd,0x5401,t);t[word]^=bit;S(16,fd,0x5402,t);nap(2000);}
 static void expire(I fd){U t[4]={0,0,0,1};sc(286,fd,0,(U)t,0,0,0);nap(1000);}
 static struct Src source(int k){int q[2]={-1,-1},on=1;struct Src s;
@@ -190,8 +194,8 @@ static void calls(int from,int to){for(int c=from;c<to;c++)for(int n=0;n<8;n++){
   else S(16,f,0x5412,b);                /* TIOCSTI */
   if(c==12){comes(q[0],had[0]+3);if(f==q[0])comes(q[1],had[1]+2);}
   if((c==10||c==11)&&f==q[1])comes(q[0],had[0]+1); /* a stop or start character */
-  if(c==10&&n&2&&f==q[0])while(!late()){ /* the slave's, told in a packet; looked for, as it ends no wait for `POLLPRI` alone */
-   struct Poll stopped={q[0],2,0};if(S(7,&stopped,1,0))break;nap(1000);}
+  if(c==10&&n&2&&f==q[0])for(int i=0;;i++){ /* the slave's, told in a packet; looked for, as it ends no wait for `POLLPRI` alone */
+   struct Poll stopped={q[0],2,0};if(S(7,&stopped,1,0))break;if(i==10000)gave_up(__LINE__);nap(1000);}
   nap(2000);
   for(int way=0;way<6;way++)r[way]=seen(e[way],4);
   S(1,1,r,12);

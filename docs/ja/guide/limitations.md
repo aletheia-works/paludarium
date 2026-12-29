@@ -1471,10 +1471,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （パスが dentry キャッシュにない open、ページがメモリにない通常ファイルの read）は、
   実行するときの資格情報で実行します。ここではその試みは待ちません。違いが
   見えるのは、そうした要求のリンクの残りが待ち、その間にスレッドの資格情報が変わるときだけです。
-  `IORING_REGISTER_EVENTFD_ASYNC` で
-  登録した eventfd は完了を数えません。ここでは io-wq のワーカーで動く要求がないからです。Linux は
-  多くの `IORING_OP_FSYNC` や、すべての `IORING_OP_COPY_FILE_RANGE` の完了のように、ワーカーで
-  動いた要求の完了を数えます。同じ理由で、Linux ならワーカーに渡す要求（`IORING_OP_SPLICE`、
+  そうした要求の完了は、`IORING_REGISTER_EVENTFD_ASYNC` で登録した eventfd にも数えません。
+  Linux ではワーカーの完了なので数えます。待たずに試せないファイルシステムのファイルへの書き込みが
+  その例です。`IORING_SETUP_DEFER_TASKRUN` では、Linux はワーカーの要求を、ワーカーとスレッドの
+  動く順によって 1 回か 2 回数えます。ここでは 1 回です。
+  ここでは io-wq のワーカーで動く要求がないので、Linux がいつもワーカーに渡す要求（`IORING_OP_SPLICE`、
   `IORING_OP_COPY_FILE_RANGE`、`IOSQE_ASYNC` の付いた読み込み）は、`FAN_ACCESS_PERM` の答えを、
   投入したスレッドの中で待ちます。そのスレッドが自分で答えるプログラムは、待ったままになります。
   実装中です。

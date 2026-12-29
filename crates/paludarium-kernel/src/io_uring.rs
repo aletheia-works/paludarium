@@ -417,6 +417,7 @@ const OP_SUPPORTED: u16 = 1;
 
 const ETIME: Errno = Errno(62);
 const ECANCELED: Errno = Errno(125);
+const ENOTSOCK: Errno = Errno(88);
 const EALREADY: Errno = Errno(114);
 const EOPNOTSUPP: Errno = Errno(95);
 const EEXIST: Errno = Errno(17);
@@ -575,7 +576,7 @@ pub(crate) struct Ring {
 struct RingEventfd {
     counter: Arc<dyn FileHandle>,
     /// `IORING_REGISTER_EVENTFD_ASYNC`: only completions an io-wq worker
-    /// posts count, and no request runs on one here.
+    /// posts on Linux count ([`Ring::tell_of_worker`]).
     asynchronous: bool,
     /// The completion queue's tail when it was last told
     /// (`last_cq_tail`): it is told only of new completions.
@@ -1147,7 +1148,9 @@ struct State {
     drain_disabled: bool,
     /// A request with `IOSQE_IO_DRAIN` came (`ctx->drain_active`): every
     /// link from then on is held back ([`hold_back`]), until one without
-    /// it finds nothing held back and nothing else to wait for.
+    /// it finds nothing held back and nothing else to wait for, or a
+    /// submission starts with nothing left to wait for
+    /// ([`Ring::end_drain`]).
     drain_active: bool,
     /// A request in the middle of a link had `IOSQE_IO_DRAIN`
     /// (`ctx->drain_next`): its link's first request drains, and so does
@@ -1163,6 +1166,9 @@ struct State {
     /// While [`Ring::end`] posts a batch's completions, which tell the
     /// eventfd once, at its end, as one `io_commit_cqring_flush` does.
     ending: bool,
+    /// How many of the running batch's completions a worker posts on Linux,
+    /// each telling an eventfd of `IORING_REGISTER_EVENTFD_ASYNC` by itself.
+    by_workers: u32,
     /// The registered files the requests of the running submission found,
     /// in order, which they hold until their completions are posted
     /// (`io_free_batch_list`).
@@ -1192,6 +1198,13 @@ struct Request {
     /// How many times it waited for its file since it last posted a
     /// completion ([`APOLL_MAX_RETRY`]).
     polls: u8,
+    /// `fd`, a descriptor or with `IOSQE_FIXED_FILE` a registered slot.
+    fd: i32,
+    /// Linux hands it to an io-wq worker whatever its operation: it was
+    /// prepared while `IOSQE_IO_DRAIN` was in force, is the first of a link
+    /// that drains, or goes on in a link whose request before it a worker ran
+    /// ([`forces_async`]).
+    forced: bool,
     work: Work,
     _live: Live,
 }
@@ -1510,6 +1523,9 @@ impl Ring {
         }
         state.ending = false;
         self.tell_eventfd(Some(state.cq_tail));
+        for _ in 0..std::mem::take(&mut state.by_workers) {
+            self.tell_of_worker();
+        }
         next
     }
 
@@ -1533,6 +1549,20 @@ impl Ring {
         released
     }
 
+    /// Ends a drain that is over as a submission starts: nothing is held
+    /// back and no request of the ring lives. What a submission with a
+    /// drain adds after it goes to a worker still, though the drain has
+    /// nothing to wait for; what the next one adds does not.
+    fn end_drain(&self) {
+        let mut state = self.state();
+        if state.drain_active
+            && state.held_back.is_empty()
+            && self.live.load(std::sync::atomic::Ordering::SeqCst) == 0
+        {
+            state.drain_active = false;
+        }
+    }
+
     /// Tells the registered eventfd (`io_eventfd_signal`), unless the
     /// program set `IORING_CQ_EVENTFD_DISABLED` or it was registered with
     /// `IORING_REGISTER_EVENTFD_ASYNC`. With the completion queue's tail,
@@ -1543,7 +1573,7 @@ impl Ring {
         let Some(eventfd) = eventfd.as_mut() else {
             return;
         };
-        if self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED != 0 || eventfd.asynchronous {
+        if eventfd.asynchronous || self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED != 0 {
             return;
         }
         if let Some(tail) = tail {
@@ -1551,6 +1581,26 @@ impl Ring {
                 return;
             }
             eventfd.last_tail = tail;
+        }
+        self.signal(eventfd);
+    }
+
+    /// Tells the eventfd registered with `IORING_REGISTER_EVENTFD_ASYNC` of a
+    /// completion that an io-wq worker posts on Linux.
+    fn tell_of_worker(&self) {
+        let eventfd = self.eventfd.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(eventfd) = eventfd.as_ref()
+            && eventfd.asynchronous
+        {
+            self.signal(eventfd);
+        }
+    }
+
+    /// Adds one to the eventfd's count, unless the program set
+    /// `IORING_CQ_EVENTFD_DISABLED`.
+    fn signal(&self, eventfd: &RingEventfd) {
+        if self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED != 0 {
+            return;
         }
         if let Some(counter) = eventfd
             .counter
@@ -1753,6 +1803,8 @@ impl Ring {
             credentials: None,
             notif: None,
             polls: 0,
+            fd: int_at(sqe, 4),
+            forced: false,
             work: Work::None,
             _live: Live::new(&self.live),
         };
@@ -1796,6 +1848,7 @@ impl Ring {
                 state.drain_active = true;
                 if let Some(head) = head {
                     head.flags |= IOSQE_IO_DRAIN;
+                    head.forced = true;
                     state.drain_next = true;
                 }
             }
@@ -1809,6 +1862,7 @@ impl Ring {
             state.drain_active = true;
             request.flags |= IOSQE_IO_DRAIN;
         }
+        request.forced = state.drain_active;
         let transfer = matches!(
             opcode,
             OP_READ
@@ -3264,15 +3318,11 @@ fn has_link_timeout(chain: &[Request]) -> bool {
 }
 
 /// Whether Linux master hands `request` to an io-wq worker as it is issued
-/// (`REQ_F_FORCE_ASYNC`, `io_queue_iowq`): with `IOSQE_ASYNC`, in a link
-/// with `IOSQE_IO_DRAIN` (`io_init_drain`), or as its operation's `prep`
-/// asks.
-fn forces_async(request: &Request, chain: &[Request]) -> bool {
-    request.flags & IOSQE_ASYNC != 0
-        || std::iter::once(request)
-            .chain(chain)
-            .any(|r| r.flags & IOSQE_IO_DRAIN != 0)
-        || prep_forces_async(request)
+/// (`REQ_F_FORCE_ASYNC`, `io_queue_iowq`): with `IOSQE_ASYNC`, as
+/// `IOSQE_IO_DRAIN` or its link makes it ([`Request::forced`]), or as its
+/// operation's `prep` asks.
+fn forces_async(request: &Request) -> bool {
+    request.flags & IOSQE_ASYNC != 0 || request.forced || prep_forces_async(request)
 }
 
 /// Whether `request`'s operation's `prep` hands it to io-wq
@@ -3326,7 +3376,8 @@ fn issue_link(
         mark
     };
     let mut request = chain.remove(0);
-    if forces_async(&request, &chain) {
+    let worker = forces_async(&request);
+    if worker {
         keep_credentials(c, &mut request, &mut chain);
         worker_events(c);
     }
@@ -3340,6 +3391,8 @@ fn issue_link(
         timeout::arm(c, ring, chain);
         return;
     }
+    // What a request that need not wait completes with.
+    let mut settled = None;
     if matches!(request.work, Work::Poll(_)) {
         chain.insert(0, request);
         let held = {
@@ -3347,8 +3400,12 @@ fn issue_link(
             let at = mark.min(state.held.len());
             state.held.split_off(at)
         };
-        poll::add(c, file, ring, chain, held);
-        return;
+        let Some((back, res)) = poll::add(c, file, ring, chain, held) else {
+            return;
+        };
+        chain = back;
+        request = chain.remove(0);
+        settled = Some(res.map_or_else(|e| -e.0, |events| events as i32));
     }
     if matches!(&request.work, Work::Futex(futex) if futex.waits()) {
         chain.insert(0, request);
@@ -3357,8 +3414,12 @@ fn issue_link(
             let at = mark.min(state.held.len());
             state.held.split_off(at)
         };
-        futex::wait(c, ring, chain, held);
-        return;
+        let Some((back, e)) = futex::wait(c, ring, chain, held) else {
+            return;
+        };
+        chain = back;
+        request = chain.remove(0);
+        settled = Some(-e.0);
     }
     // `io_waitid` completes at once, or waits for a child.
     let looked = match &request.work {
@@ -3381,7 +3442,10 @@ fn issue_link(
         let at = mark.min(state.held.len());
         state.held.split_off(at)
     };
-    let mut end = if let Some(waitid::Looked::Done(res)) = looked {
+    if let Some(waitid::Looked::Done(res)) = looked {
+        settled = Some(res);
+    }
+    let mut end = if let Some(res) = settled {
         (res, 0, res < 0, None)
     } else {
         loop {
@@ -3506,6 +3570,8 @@ fn issue_link(
         ltimeout: request.ltimeout,
         next: Vec::new(),
     };
+    let deferred = ring.flags & SETUP_DEFER_TASKRUN != 0;
+    let worker = worker && (deferred || !left_to_thread(c, ring, &request, res));
     if matches!(request.work, Work::Nop { tw: true, .. }) {
         let held = split_held(mark);
         queue(
@@ -3520,13 +3586,53 @@ fn issue_link(
                 failed,
             },
         );
+        if worker && deferred {
+            ring.tell_of_worker();
+        }
         return;
     }
-    ring.complete(notify(
-        finish(done, request.flags, failed, chain),
-        &request,
-        true,
-    ));
+    // A worker goes on with the link, but leaves it to the ring's own thread
+    // with `IORING_SETUP_DEFER_TASKRUN`.
+    if worker
+        && !deferred
+        && let Some(next) = chain.first_mut()
+    {
+        next.forced = true;
+    }
+    let done = notify(finish(done, request.flags, failed, chain), &request, true);
+    // The completion of one that drains is the thread's, not its worker's.
+    // With `IORING_SETUP_DEFER_TASKRUN` all are the thread's, and the eventfd
+    // counts what a worker adds to its task work: one that drains too.
+    if worker && (deferred || done.post && request.flags & IOSQE_IO_DRAIN == 0) {
+        ring.state().by_workers += 1;
+    }
+    ring.complete(done);
+}
+
+/// Whether an io-wq worker that ran `request`, which ends with `res`, leaves
+/// it to the thread that submitted it to complete: one whose own file is not
+/// there or is no socket, a read or a write that fails, and a poll that
+/// fails or that found none to remove.
+fn left_to_thread(c: &Context<'_>, ring: &Ring, request: &Request, res: i32) -> bool {
+    if res >= 0 {
+        return false;
+    }
+    let named = match &request.work {
+        Work::Transfer(_) | Work::Poll(_) | Work::PollRemove(_) => return true,
+        Work::Net(_) if res == -ENOTSOCK.0 => return true,
+        Work::Net(net) => net.names_a_file(),
+        Work::Fs(fs) => fs.names_a_file(),
+        Work::Splice(_)
+        | Work::CopyRange(_)
+        | Work::Cmd(_)
+        | Work::Msg(_)
+        | Work::EpollWait { .. }
+        | Work::Fsync { .. } => true,
+        _ => false,
+    };
+    named
+        && res == -Errno::EBADF.0
+        && file_of(c, ring, request.fd, request.flags & IOSQE_FIXED_FILE != 0).is_err()
 }
 
 /// Makes a request wait for its file (`io_arm_poll_handler`), holding the
@@ -4656,6 +4762,7 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
     };
     let total = wanted.min(available);
     let mut left = total;
+    ring.end_drain();
     ring.begin();
     let mut chain: Vec<Request> = Vec::new();
     while left > 0 {
@@ -4728,8 +4835,9 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
             }
         }
     }
-    // A link the submission left open runs as it is.
-    if !chain.is_empty() {
+    // A link the submission left open runs as it is, by a worker.
+    if let Some(first) = chain.first_mut() {
+        first.forced = true;
         complete(c, file, ring, chain);
     }
     flush_batch(c, file, ring);

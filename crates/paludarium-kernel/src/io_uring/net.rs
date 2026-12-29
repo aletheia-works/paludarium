@@ -119,6 +119,11 @@ pub(super) struct Net {
 }
 
 impl Net {
+    /// Whether its `fd` is the socket it works on.
+    pub(super) fn names_a_file(&self) -> bool {
+        !matches!(self.op, Op::Socket { .. })
+    }
+
     /// Whether its `prep` hands it to an io-wq worker
     /// (`REQ_F_FORCE_ASYNC`), as Linux master's does for a bind that makes a
     /// file (ccd25890f7, not in 7.0): one to an AF_UNIX path.

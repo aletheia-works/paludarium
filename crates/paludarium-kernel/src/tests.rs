@@ -12237,6 +12237,182 @@ mod io_uring {
         assert_eq!(count(&mut f), errno(Errno::EAGAIN));
     }
 
+    /// What an eventfd registered with `IORING_REGISTER_EVENTFD_ASYNC`
+    /// counted for the entries of `sqes`, submitted at once, and the entries'
+    /// `user_data` in the order they completed.
+    fn told_of_workers(setup: u32, sqes: &[[u8; 64]]) -> (u64, Vec<u64>) {
+        let mut f = fixture();
+        let r = ring_with(&mut f, setup);
+        let (arg, value) = (DATA + 0x300, DATA + 0x310);
+        let efd = f.ret(290, &[0, 0x800]);
+        f.mem
+            .write(GuestAddr(arg), &(efd as u32).to_le_bytes())
+            .unwrap();
+        // The name of no file.
+        f.mem.write(GuestAddr(DATA + 0x400), b"none\0").unwrap();
+        assert_eq!(f.ret(427, &[r.fd, 7, arg, 1]), 0);
+        for (slot, sqe) in (0u32..).zip(sqes) {
+            push(&mut f, &r, slot, sqe);
+        }
+        let n = sqes.len() as u64;
+        assert_eq!(f.ret(426, &[r.fd, n, n, GETEVENTS, 0, 0]), n);
+        let done = reap(&mut f, &r).into_iter().map(|(data, _)| data).collect();
+        let counted = if f.ret(0, &[efd, value, 8]) == 8 {
+            u64::from_le_bytes(bytes(&f, value, 8).try_into().unwrap())
+        } else {
+            0
+        };
+        (counted, done)
+    }
+
+    /// The counts of a run of Linux 7.4, whose workers complete the requests
+    /// made to run there, and with `IOSQE_IO_DRAIN` those prepared after one
+    /// that drains, but not that one.
+    #[test]
+    fn an_async_eventfd_is_told_of_the_completions_of_workers() {
+        const DRAIN: u8 = 1 << 1;
+        const LINK: u8 = 1 << 2;
+        const ASYNC: u8 = 1 << 4;
+        const DEFER: u32 = 1 << 12 | 1 << 13;
+        let rows: &[(&[u8], u64, u64)] = &[
+            (&[0], 0, 0),
+            (&[ASYNC], 1, 1),
+            (&[DRAIN], 0, 1),
+            (&[DRAIN, 0], 1, 2),
+            (&[DRAIN, ASYNC], 1, 2),
+            (&[0, DRAIN], 0, 1),
+            (&[DRAIN, DRAIN], 0, 2),
+            (&[DRAIN | LINK, 0], 1, 2),
+            (&[LINK, DRAIN], 0, 2),
+            (&[DRAIN | LINK, ASYNC], 1, 2),
+            (&[ASYNC | LINK, 0], 2, 1),
+            (&[ASYNC | LINK, LINK, 0], 3, 1),
+            (&[LINK, ASYNC], 1, 1),
+            (&[LINK, 0], 0, 0),
+        ];
+        for &(flags, plain, deferred) in rows {
+            let sqes: Vec<[u8; 64]> = (1u64..)
+                .zip(flags)
+                .map(|(data, &flags)| {
+                    let mut e = nop(data, 0, 0, 0, 0);
+                    e[1] = flags;
+                    e
+                })
+                .collect();
+            let order: Vec<u64> = (1..=flags.len() as u64).collect();
+            assert_eq!(
+                told_of_workers(0, &sqes),
+                (plain, order.clone()),
+                "{flags:?}"
+            );
+            assert_eq!(
+                told_of_workers(DEFER, &sqes),
+                (deferred, order),
+                "{flags:?} with IORING_SETUP_DEFER_TASKRUN"
+            );
+        }
+    }
+
+    /// The counts of a run of Linux 7.4 for requests of a worker that fail:
+    /// it leaves some to the thread to complete, but with
+    /// `IORING_SETUP_DEFER_TASKRUN` only one that fails to prepare counts none.
+    #[test]
+    fn an_async_eventfd_is_told_of_the_failures_a_worker_completes() {
+        const NONE: u64 = 99;
+        const CWD: u64 = -100i64 as u64;
+        let buffer = DATA + 0x400;
+        for (name, sqe, plain, deferred) in [
+            ("read of no file", rw(22, NONE, 0, buffer, 8), 0, 1),
+            ("fsync of no file", rw(3, NONE, 0, 0, 0), 0, 1),
+            ("send to no file", rw(26, NONE, 0, buffer, 8), 0, 1),
+            ("open of no name", rw(18, CWD, 0, buffer, 0), 1, 1),
+            ("cancel of none", rw(14, u64::from(u32::MAX), 0, 5, 0), 1, 1),
+            (
+                "poll remove of none",
+                rw(7, u64::from(u32::MAX), 0, 5, 0),
+                0,
+                1,
+            ),
+            (
+                "timeout with no time",
+                rw(11, u64::from(u32::MAX), 0, 0, 1),
+                0,
+                0,
+            ),
+        ] {
+            let mut sqe = sqe;
+            sqe[1] = 1 << 4; // IOSQE_ASYNC
+            assert_eq!(told_of_workers(0, &[sqe]).0, plain, "{name}");
+            let told = told_of_workers(1 << 12 | 1 << 13, &[sqe]).0;
+            assert_eq!(told, deferred, "{name} with IORING_SETUP_DEFER_TASKRUN");
+        }
+    }
+
+    /// The counts of a run of Linux 7.4 for submissions one after the other:
+    /// a link a submission leaves open goes to a worker, and a drain that is
+    /// over does not send what a later submission adds to one.
+    #[test]
+    fn a_worker_runs_an_open_link_and_nothing_after_a_drain_that_is_over() {
+        const DRAIN: u8 = 1 << 1;
+        const LINK: u8 = 1 << 2;
+        const ASYNC: u8 = 1 << 4;
+        const DEFER: u32 = 1 << 12 | 1 << 13;
+        /// Each submission's flags, and what the eventfd counts after it.
+        type Row = (&'static [&'static [u8]], &'static [u64]);
+        let both: &[Row] = &[
+            (&[&[LINK], &[0]], &[1, 0]),
+            (&[&[0], &[LINK]], &[0, 1]),
+            (&[&[0, LINK]], &[1]),
+            (&[&[LINK], &[LINK]], &[1, 1]),
+            (&[&[LINK, LINK, 0]], &[0]),
+            (&[&[ASYNC], &[LINK]], &[1, 1]),
+        ];
+        let plain: &[Row] = &[
+            (&[&[LINK, LINK]], &[2]),
+            (&[&[DRAIN], &[0]], &[0, 0]),
+            (&[&[DRAIN], &[DRAIN]], &[0, 0]),
+            (&[&[DRAIN, DRAIN], &[0]], &[0, 0]),
+            (&[&[DRAIN, 0], &[0]], &[1, 0]),
+            (&[&[DRAIN, 0, 0], &[0]], &[2, 0]),
+            (&[&[LINK, DRAIN], &[0]], &[0, 0]),
+            (&[&[LINK, DRAIN, 0], &[0]], &[0, 0]),
+            (&[&[LINK], &[DRAIN], &[0]], &[1, 0, 0]),
+            (&[&[DRAIN, LINK], &[0]], &[1, 0]),
+        ];
+        let deferred: &[Row] = &[(&[&[LINK, LINK]], &[1]), (&[&[DRAIN], &[DRAIN]], &[1, 1])];
+        for (setup, rows) in [(0, both), (DEFER, both), (0, plain), (DEFER, deferred)] {
+            for &(submissions, counts) in rows {
+                let mut f = fixture();
+                let r = ring_with(&mut f, setup);
+                let (arg, value) = (DATA + 0x300, DATA + 0x310);
+                let efd = f.ret(290, &[0, 0x800]);
+                f.mem
+                    .write(GuestAddr(arg), &(efd as u32).to_le_bytes())
+                    .unwrap();
+                assert_eq!(f.ret(427, &[r.fd, 7, arg, 1]), 0);
+                let mut slot = 0;
+                let mut told = Vec::new();
+                for flags in submissions {
+                    for &flags in *flags {
+                        let mut e = nop(u64::from(slot), 0, 0, 0, 0);
+                        e[1] = flags;
+                        push(&mut f, &r, slot, &e);
+                        slot += 1;
+                    }
+                    let n = flags.len() as u64;
+                    assert_eq!(f.ret(426, &[r.fd, n, n, GETEVENTS, 0, 0]), n);
+                    assert_eq!(reap(&mut f, &r).len() as u64, n);
+                    told.push(if f.ret(0, &[efd, value, 8]) == 8 {
+                        u64::from_le_bytes(bytes(&f, value, 8).try_into().unwrap())
+                    } else {
+                        0
+                    });
+                }
+                assert_eq!(told, counts, "{submissions:?}, setup {setup:#x}");
+            }
+        }
+    }
+
     #[test]
     fn msg_ring_posts_to_another_ring_and_sends_registered_files() {
         const MSG_RING: u8 = 40;
@@ -16760,6 +16936,42 @@ mod io_uring {
         assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
         assert_eq!(reap(&mut f, &r), [(2, 0)]);
         assert_eq!(u32_at(&f, r.rings + 36) & TASKRUN, 0);
+    }
+
+    /// With `IORING_SETUP_DEFER_TASKRUN` too, a worker's request completes
+    /// before a drain behind it goes on, and leaves no task work.
+    #[test]
+    fn a_workers_request_completes_before_what_drains_behind_it() {
+        const DRAIN: u8 = 1 << 1;
+        const LINK: u8 = 1 << 2;
+        const ASYNC: u8 = 1 << 4;
+        const TASKRUN: u32 = 1 << 2;
+        const DEFER: u32 = 1 << 9 | 1 << 12 | 1 << 13;
+        let tagged = |mut e: [u8; 64], flags| {
+            e[1] = flags;
+            e
+        };
+        let mut f = fixture();
+        let r = ring_with(&mut f, DEFER);
+        // A timeout of one more completion does not take the one before it.
+        let first = tagged(nop(1, 0, 0, 0, 0), ASYNC);
+        let one_more = timeout(&f, 11, 2, DATA + 0x100, 1000 * SECOND, 0, 1);
+        submit_only(&mut f, &r, &[first, tagged(one_more, DRAIN)]);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(reap(&mut f, &r), [(1, 0)]);
+        for flags in [&[DRAIN][..], &[LINK, ASYNC]] {
+            let mut f = fixture();
+            let r = ring_with(&mut f, DEFER);
+            let entries: Vec<_> = (1u64..)
+                .zip(flags)
+                .map(|(data, &flags)| tagged(nop(data, 0, 0, 0, 0), flags))
+                .collect();
+            let n = entries.len() as u64;
+            submit_only(&mut f, &r, &entries);
+            assert_eq!(f.ret(426, &[r.fd, 0, n, GETEVENTS]), 0);
+            assert_eq!(reap(&mut f, &r).len() as u64, n);
+            assert_eq!(u32_at(&f, r.rings + 36) & TASKRUN, 0, "{flags:?}");
+        }
     }
 
     const SENDMSG: u8 = 9;

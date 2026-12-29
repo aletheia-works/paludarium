@@ -142,15 +142,16 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, fixed: bool, sqe: &[u8]) -> Res
     })))
 }
 
-/// `io_poll_add`: the first request of `chain` polls its file, and
-/// completes, or waits for it. `held` is what it held as it waited before.
+/// `io_poll_add`: the first request of `chain` polls its file, and waits for
+/// it, or gives `chain` back with what it completes with. `held` is what it
+/// held as it waited before.
 pub(super) fn add(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     ring: &Ring,
     mut chain: Vec<Request>,
     held: Vec<Arc<Node>>,
-) {
+) -> Option<(Vec<Request>, Result<u32, Errno>)> {
     let mark = {
         let mut state = ring.state();
         let mark = state.held.len();
@@ -158,7 +159,7 @@ pub(super) fn add(
         mark
     };
     let Work::Poll(poll) = &mut chain[0].work else {
-        return;
+        return None;
     };
     let found = match &poll.found {
         Some(found) => Ok(found.clone()),
@@ -166,10 +167,7 @@ pub(super) fn add(
     };
     let found = match found {
         Ok(found) => found,
-        Err(e) => {
-            fail_request(ring, chain, e);
-            return;
-        }
+        Err(e) => return Some((chain, Err(e))),
     };
     poll.found = Some(found.clone());
     let mask = poll.mask();
@@ -191,13 +189,9 @@ pub(super) fn add(
         blocked: None,
         watch: None,
     };
-    if let Err((res, armed)) = start(c, file, ring, armed) {
-        ring.state().held.extend(armed.held);
-        match res {
-            Ok(events) => complete(ring, armed.chain, events, 0),
-            Err(e) => fail_request(ring, armed.chain, e),
-        }
-    }
+    let (res, armed) = start(c, file, ring, armed).err()?;
+    ring.state().held.extend(armed.held);
+    Some((armed.chain, res))
 }
 
 /// `__io_arm_poll_handler`: a poll of a file that has events already

@@ -2320,6 +2320,7 @@ mod linux {
         uring_waitid => ("uring-waitid", "uring-waitid"),
         // Only Linux master zeros the rest of a 32-byte completion that is no request's, and refuses one to a ring of 16-byte ones.
         uring_wide_latest => ("uring-wide-latest", "uring-rings-latest", latest),
+        uring_worker => ("uring-worker", "uring-worker"),
         uring_xattr => ("uring-xattr", "uring-files"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_zc_fixed => ("uring-zc-fixed", "uring-zc-fixed", root),

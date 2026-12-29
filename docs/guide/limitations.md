@@ -1882,11 +1882,14 @@ still follow 7.0 and are moving to master
   the credentials of when it runs: here that try does not wait. Only the
   rest of such a request's link sees the difference, if it waits and the
   thread's credentials change meanwhile.
-  An eventfd registered with
-  `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs
-  on an io-wq worker here; Linux counts those that do, such as those of
-  most `IORING_OP_FSYNC` and all `IORING_OP_COPY_FILE_RANGE` requests.
-  For the same reason, a request that Linux hands to a worker (an
+  Nor does such a request count on an eventfd registered with
+  `IORING_REGISTER_EVENTFD_ASYNC`, as a worker's completion does on Linux: a
+  write to a file whose filesystem cannot try it without waiting is one.
+  With `IORING_SETUP_DEFER_TASKRUN`, Linux can count a worker's request there
+  once or twice, as the worker and the thread happen to run; here it counts
+  once.
+  No request runs on an io-wq worker here, so one that Linux always hands to
+  a worker (an
   `IORING_OP_SPLICE`, an `IORING_OP_COPY_FILE_RANGE`, a read with
   `IOSQE_ASYNC`) waits for the answer to its `FAN_ACCESS_PERM` in the thread
   that submits it: a thread that would answer it itself waits for good.

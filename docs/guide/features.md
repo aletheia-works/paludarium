@@ -3313,8 +3313,8 @@ kernel.
   than `POSIX_FADV_NORMAL`, `_RANDOM` and `_SEQUENTIAL`). That request and
   the rest of its link keep the thread's credentials of then, and run with
   them, again after a wait, as with a personality (`io_prep_async_link`).
-  So does a link submitted while `IOSQE_IO_DRAIN` holds requests back,
-  with the credentials of its submission.
+  So does a link submitted while `IOSQE_IO_DRAIN` holds requests back, or
+  one that a submission leaves open, with the credentials of its submission.
 
 - `IOSQE_IO_DRAIN` holds a request back until every request submitted
   before it has completed, and the requests submitted after it until it
@@ -3325,7 +3325,8 @@ kernel.
   request of the ring is in flight, and those after it at once unless one
   of them, or one before them, drains (`io_queue_deferred`). A multishot
   request holds a drain back for as long as it goes on. Draining ends when
-  a link without the flag finds nothing held back once it may go on. An
+  a link without the flag finds nothing held back once it may go on, or
+  when a submission starts with no request of the ring left. An
   `execve` cancels the links held back up to the last one its thread
   submitted, with `ECANCELED` (`io_cancel_defer_files`); its thread's exit,
   alone or in its whole process's, leaves them held back, as Linux 7.0
@@ -3518,6 +3519,20 @@ kernel.
   sets `IORING_CQ_EVENTFD_DISABLED` in the ring's `cq_flags`. With
   `IORING_SETUP_DEFER_TASKRUN` it also counts one as task work starts the
   ring's list ([limitations](./limitations) say when).
+  `_EVENTFD_ASYNC` counts one for each completion that an io-wq worker posts
+  on Linux instead: that of a request with `IOSQE_ASYNC`, of one whose
+  operation is always handed to a worker, of one prepared after another with
+  `IOSQE_IO_DRAIN` in the same submission or while that drain goes on, of
+  the first of a link that a submission leaves open, and of what follows one
+  of these in its link. The thread completes the others itself, and they do
+  not count: a request with `IOSQE_IO_DRAIN`, one that waited (a poll, a
+  timeout, a futex or `waitid` request, a cancelled one) and what follows it
+  in its link, the completions of a multishot request with
+  `IORING_CQE_F_MORE`, and some failures (one found as the request is
+  prepared, a failed read or write, a request whose own descriptor is not
+  open or is no socket, and an `IORING_OP_POLL_REMOVE` that fails). With
+  `IORING_SETUP_DEFER_TASKRUN` a request that a worker ran counts also when
+  it drains or fails, and what follows it in its link does not.
   `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`) and gives
   `ENXIO` when none is registered.
 

@@ -151,6 +151,16 @@ enum Op {
     },
 }
 
+impl Fs {
+    /// Whether its `fd` is the open file it works on.
+    pub(super) fn names_a_file(&self) -> bool {
+        matches!(
+            self.op,
+            Op::File { .. } | Op::Xattr { .. } | Op::Install { .. }
+        )
+    }
+}
+
 /// Whether the request's `prep` hands it to an io-wq worker
 /// (`REQ_F_FORCE_ASYNC`), as Linux 7.0's does: the path requests, `statx`,
 /// `fallocate`, `sync_file_range`, `ftruncate`, the xattr requests,

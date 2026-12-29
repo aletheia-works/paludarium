@@ -12390,12 +12390,18 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let stats = path_statfs(c, &p)?;
             // A link in `/proc/self/fd` leads to its descriptor's file, on
             // that file's mount.
-            let flags = match linked_descriptor(c, &p)? {
-                Some(d) => descriptor_statfs_flags(c, &d, &stats),
+            let (flags, device) = match linked_descriptor(c, &p)? {
+                Some(d) => (
+                    descriptor_statfs_flags(c, &d, &stats),
+                    descriptor_device(c, &d),
+                ),
                 // As one in `/dev` leads to `/proc` (`/dev/fd`).
-                None => mount_statfs_flags(c, &stats, &dev_followed(&p, true), false),
+                None => (
+                    mount_statfs_flags(c, &stats, &dev_followed(&p, true), false),
+                    watched_device(c, &p, true),
+                ),
             };
-            write_statfs(c, a[1], stats, watched_device(c, &p, true), flags)
+            write_statfs(c, a[1], stats, device, flags)
         }
         138 => {
             let d = c.files.descriptor(a[0])?;
@@ -18299,7 +18305,8 @@ fn descriptor_shown(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Ve
 /// `exe` link, which leads to that file whatever its name leads to by now:
 /// `None` for any other path, and `ENOENT` for a descriptor that is not
 /// open, whose link is not there, and for every one of a leader that has
-/// ended, as a zombie's `fd` has none.
+/// ended, as a zombie's `fd` has none. It is a look alone: a call that goes on
+/// from what the link leads to goes to its proc file system ([`enter_own`]).
 fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Errno> {
     let p = crate::devices::through_link(p).unwrap_or_else(|| p.to_vec());
     let p = match crate::devices::entry(&p) {
@@ -18308,7 +18315,7 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
     };
     match own_entry(c, &p) {
         Some(crate::proc::OwnEntry::Descriptor(n)) => {
-            return own_followed(c, n).map(Some);
+            return own_numbered(c, n).map(Some);
         }
         Some(crate::proc::OwnEntry::Exe) => return Ok(c.group.program().descriptor()),
         Some(_) => return Ok(None),
@@ -18464,18 +18471,26 @@ fn enter_own(d: &Descriptor) {
         crate::proc_mounts::restore(d.proc_view.clone());
     }
 }
-/// The file the link of the own descriptor `n` leads to, in whose proc file
-/// system the call goes on: the kernel's own `/proc` too, which taking the
-/// descriptor alone does not go back to. `ENOENT` for one not open.
+/// The own descriptor `n`, by its number in a name of `fd`, as a look at it
+/// takes it: the call stays in the proc file system the name is of. `ENOENT`
+/// for one not open.
+fn own_numbered(c: &Context<'_>, n: u32) -> Result<Descriptor, Errno> {
+    match staying(|| c.files.starting_descriptor(u64::from(n))) {
+        Ok(d) => Ok(*d),
+        Err(_) => Err(Errno::ENOENT),
+    }
+}
+/// [`own_numbered`] for a call that goes on from the file the link leads to: in that
+/// one's proc file system from here on, the kernel's own `/proc` too.
 fn own_followed(c: &Context<'_>, n: u32) -> Result<Descriptor, Errno> {
-    let d = c.files.starting_descriptor(u64::from(n));
-    let d = *d.map_err(|_| Errno::ENOENT)?;
+    let d = own_numbered(c, n)?;
     enter_own(&d);
     Ok(d)
 }
 /// `look`, which takes an open file by its number in a name of `fd` or
-/// `fdinfo`: the call stays in the proc file system the name is of, and only
-/// one that follows the link goes on in that of the file ([`own_followed`]).
+/// `fdinfo`: the call stays in the proc file system the name is of. One that
+/// goes on from the file the link leads to does so in that of the file
+/// ([`own_followed`]), as one that ends with reading the link may.
 fn staying<T>(look: impl FnOnce() -> T) -> T {
     crate::proc_mounts::viewing(crate::proc_mounts::current(), look)
 }
@@ -19649,8 +19664,10 @@ fn generated_stat_entered(
     generated_directories_on_the_way(c, path, true)?;
     let stat = generated_stat_of_last_entered(c, path, follow, entered)?;
     Ok(stat.map(|(stat, device, mode)| {
+        // The device is of the proc file system the file is in already, which
+        // for one that a link leads to may be another than the path's.
         let stat = crate::proc_nodes::changed(c.files, path, !follow, stat);
-        (stat, shown_device(c, path, device), mode)
+        (stat, device, mode)
     }))
 }
 /// The device of a file of `/proc` whose path is on `device`: as a proc file
@@ -20621,14 +20638,14 @@ fn other_generated_stat(
         crate::proc::OwnEntry::Pagemap => crate::proc::private_stat(0),
         crate::proc::OwnEntry::Descriptor(n) => {
             if follow {
-                let d = own_followed(c, n).ok()?;
+                let d = own_numbered(c, n).ok()?;
                 return Some((
                     descriptor_stat(c, &d).ok()?,
                     descriptor_device(c, &d),
                     descriptor_block_size(c, &d),
                 ));
             }
-            let d = staying(|| c.files.starting_descriptor(u64::from(n))).ok()?;
+            let d = own_numbered(c, n).ok()?;
             crate::proc::link_stat(d.file.flags())
         }
     };

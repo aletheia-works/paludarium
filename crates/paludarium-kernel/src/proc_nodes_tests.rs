@@ -2914,6 +2914,170 @@ fn a_link_into_a_proc_of_another_pid_namespace_is_opened() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+/// The link of an own descriptor leads to what the file it holds is by its own
+/// name, for every call, however the link is written, in the kernel's `/proc`
+/// and in another, for a caller with the same number in both and with two.
+#[test]
+fn an_own_descriptors_link_is_its_file_for_every_call() {
+    const AT: u64 = -100i64 as u64;
+    let mut wrong = Vec::new();
+    let mut asked = 0;
+    for apart in [false, true] {
+        let mut e = Env::new();
+        let mut child = if apart {
+            // CLONE_NEWNS and CLONE_NEWPID.
+            assert_eq!(e.call(272, [0x2002_0000, 0, 0, 0, 0]), 0);
+            e.call(57, [0; 5]);
+            let (mut k, t) = e.k.take_child().unwrap();
+            let m = k.take_spawn_memory().unwrap();
+            Env { k, t, m }
+        } else {
+            e
+        };
+        let e = &mut child;
+        mounted(e, "/tmp/n");
+        assert_eq!(e.on(MKDIR, "/tmp/at", [0o755, 0]), 0);
+        let mut numbers = Vec::new();
+        for proc in ["/proc", "/tmp/n"] {
+            let (at, to) = (e.put(0, &format!("{proc}/self")), e.put(1, ""));
+            let n = e.call(89, [at, to, 16, 0, 0]);
+            let mut text = vec![0; n as usize];
+            e.m.read(GuestAddr(to), &mut text).unwrap();
+            numbers.push(String::from_utf8(text).unwrap());
+        }
+        assert_eq!(numbers[0] != numbers[1], apart, "{numbers:?}");
+        for proc in ["/proc", "/tmp/n"] {
+            for (name, below) in [
+                ("/self/oom_score_adj", ""),
+                ("/sys/fs/pipe-max-size", ""),
+                ("/uptime", ""),
+                ("/sys", "/fs/pipe-max-size"),
+                ("/self", "/oom_score_adj"),
+                ("/self", "/fd"),
+                ("", "/self/comm"),
+                ("", "/uptime"),
+            ] {
+                let holds = format!("{proc}{name}");
+                let direct = format!("{holds}{below}");
+                let held = e.on(OPEN, &holds, [0, 0]);
+                assert!(held >= 0, "{holds}: {held}");
+                for (through, number) in ["/proc", "/tmp/n"].iter().zip(&numbers) {
+                    for own in ["self", "thread-self", number] {
+                        // Past the link of a proc file system `mount` made, or
+                        // into one, most calls go on in the kernel's own yet
+                        // (`limitations.md`).
+                        if !below.is_empty() && (*through != "/proc" || own != "self") {
+                            continue;
+                        }
+                        let link = format!("{through}/{own}/fd/{held}{below}");
+                        // What the call gives, a descriptor as 0, and the
+                        // device and inode it is of.
+                        let mut answer = |call: &str, path: &str| {
+                            let p = e.put(0, path);
+                            let (out, empty) = (e.put(3, ""), e.put(4, ""));
+                            let to = e.put(5, "/tmp/at");
+                            let mut fd = None;
+                            let got = match call {
+                                "stat" => e.call(4, [p, out, 0, 0, 0]),
+                                "statx" => e.call(332, [AT, p, 0, 0x7ff, out]),
+                                "access" => e.call(21, [p, 0, 0, 0, 0]),
+                                "access to write" => e.call(21, [p, 2, 0, 0, 0]),
+                                "statfs" => e.call(137, [p, out, 0, 0, 0]),
+                                "chmod" => e.call(90, [p, 0o600, 0, 0, 0]),
+                                "chown" => e.call(92, [p, 0, 0, 0, 0]),
+                                "utimensat" => e.call(280, [AT, p, 0, 0, 0]),
+                                "truncate" => e.call(76, [p, 0, 0, 0, 0]),
+                                "listxattr" => e.call(194, [p, 0, 0, 0, 0]),
+                                "chdir" => {
+                                    let got = e.call(80, [p, 0, 0, 0, 0]);
+                                    e.on(80, "/", [0, 0]);
+                                    got
+                                }
+                                "bind" => {
+                                    let got = e.call(165, [p, to, 0, 0x1000, 0]);
+                                    e.on(166, "/tmp/at", [2, 0]);
+                                    got
+                                }
+                                _ => {
+                                    let got = match call {
+                                        "open_tree" => e.call(428, [AT, p, 1, 0, 0]),
+                                        "openat2" => {
+                                            for (i, word) in [0, 0, 0].into_iter().enumerate() {
+                                                let at = GuestAddr(out + 8 * i as u64);
+                                                e.m.write_u64(at, word).unwrap();
+                                            }
+                                            e.call(437, [AT, p, out, 24, 0])
+                                        }
+                                        "watch" => {
+                                            let on = e.call(294, [0; 5]) as u64;
+                                            let got = e.call(254, [on, p, 0xfff, 0, 0]);
+                                            e.call(3, [on, 0, 0, 0, 0]);
+                                            got
+                                        }
+                                        flags => {
+                                            let flags = u64::from_str_radix(flags, 8).unwrap();
+                                            e.call(2, [p, flags, 0, 0, 0])
+                                        }
+                                    };
+                                    if got >= 0 && call != "watch" {
+                                        fd = Some(got as u64);
+                                    }
+                                    got.min(0)
+                                }
+                            };
+                            let mut of = [0; 2];
+                            if let Some(fd) = fd {
+                                assert_eq!(e.call(262, [fd, empty, out, 0x1000, 0]), 0);
+                                e.call(3, [fd, 0, 0, 0, 0]);
+                            }
+                            if fd.is_some() || call == "stat" && got == 0 {
+                                of = [0, 8].map(|at| e.m.read_u64(GuestAddr(out + at)).unwrap());
+                            } else if call == "statfs" && got == 0 {
+                                // `f_type` and `f_fsid`.
+                                of = [0, 56].map(|at| e.m.read_u64(GuestAddr(out + at)).unwrap());
+                            }
+                            (got, of)
+                        };
+                        for call in [
+                            "stat",
+                            "statx",
+                            "access",
+                            "access to write",
+                            "statfs",
+                            "chmod",
+                            "chown",
+                            "utimensat",
+                            "truncate",
+                            "listxattr",
+                            "chdir",
+                            "bind",
+                            "open_tree",
+                            "openat2",
+                            "watch",
+                            "0",
+                            "1",
+                            "2",
+                            "1001",
+                            "101",
+                            "200000",
+                            "10000000",
+                        ] {
+                            asked += 1;
+                            let (expected, got) = (answer(call, &direct), answer(call, &link));
+                            if got != expected {
+                                wrong.push(format!(
+                                    "{call} {link} of {holds}, {apart}: {got:?}, not {expected:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                e.call(3, [held as u64, 0, 0, 0, 0]);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {asked}: {wrong:#?}", wrong.len());
+}
 /// The links of a process that `hidepid` hides are not found, which comes
 /// before a walk that follows none refuses them.
 #[test]

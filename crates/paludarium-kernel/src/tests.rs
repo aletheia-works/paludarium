@@ -24843,6 +24843,8 @@ fn an_own_descriptor_s_name_is_one_file_for_every_call() {
 /// of the new ones.
 #[test]
 fn a_mount_again_gives_the_answer_of_one_set_of_options() {
+    // More than any of the calls makes.
+    const READS: u32 = 24;
     use crate::proc_mounts::{Options, mount_again::AFTER};
     let mut f = fixture();
     // A child that stays root.
@@ -24894,7 +24896,11 @@ fn a_mount_again_gives_the_answer_of_one_set_of_options() {
                     "access" => f.ret(21, &[at, 0]),
                     _ => f.ret(2, &[at, 0]),
                 };
-                AFTER.set(None);
+                let left = AFTER.replace(None);
+                assert!(
+                    left.is_some() || change.is_none_or(|(reads, _)| reads < READS),
+                    "{call} {name} reads them more often"
+                );
                 if call == "open" && got < 1000 {
                     assert_eq!(f.ret(3, &[got]), 0);
                 }
@@ -24907,7 +24913,7 @@ fn a_mount_again_gives_the_answer_of_one_set_of_options() {
     let mut mixed = Vec::new();
     for (old, before) in &steady {
         for (new, after) in &steady {
-            for reads in 0..6 {
+            for reads in 0..=READS {
                 let now = answers(&mut f, *old, Some((reads, *new)));
                 for ((now, before), after) in now.iter().zip(before).zip(after) {
                     if now.1 != before.1 && now.1 != after.1 {

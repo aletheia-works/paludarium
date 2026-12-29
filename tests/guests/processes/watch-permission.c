@@ -22,6 +22,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -295,13 +296,42 @@ static void own_names(int mounts) {
     for (int i = 0; i < 4; i++) close(fds[i]);
     close(on);
 }
+/* What the link of an own descriptor leads to is the file it holds, for every
+   call, by whichever proc file system and however the caller is written there. */
+static void own_links(void) {
+    static const char *const proc[] = {"/proc", "/tmp/own"}, *const files[] = {"/proc/self/oom_score_adj", "/tmp/own/self/oom_score_adj", "/proc/uptime", "/tmp/own/uptime", "/dev/null"};
+    static const int flags[] = {O_RDONLY, O_WRONLY, O_RDWR, O_PATH, O_RDONLY | O_DIRECTORY, O_WRONLY | O_CREAT};
+    for (int i = 0; i < 5 * 2 * 3; i++) {
+        const char *file = files[i / 6], *in = proc[i / 3 % 2];
+        char path[96], number[16] = "", from[32];
+        struct stat held, st;
+        struct statfs of, fs;
+        int fd = open(file, O_RDONLY);
+        if (fd < 0 || fstat(fd, &held) || fstatfs(fd, &of)) stops("open");
+        sprintf(from, "%s/self", in);
+        if (readlink(from, number, sizeof number - 1) < 0) stops("readlink");
+        sprintf(path, "%s/%s/fd/%d", in, i % 3 == 0 ? "self" : i % 3 == 1 ? "thread-self" : number, fd);
+        int no = answer(stat(path, &st));
+        printf("  %s by %s's %s: stat %d %d", file, in, i % 3 == 0 ? "self" : i % 3 == 1 ? "thread-self" : "number", no, same(&st, &held));
+        no = answer(access(path, F_OK)), printf(", access %d", no);
+        no = answer(access(path, W_OK)), printf(" %d", no);
+        no = answer(statfs(path, &fs)), printf(", statfs %d %d %d", no, fs.f_type == of.f_type, !memcmp(&fs.f_fsid, &of.f_fsid, sizeof fs.f_fsid));
+        no = watched(path), printf(", watched %d, opened", no);
+        for (int j = 0; j < 6; j++) {
+            int again = open(path, flags[j], 0600);
+            no = answer(again), printf(" %d", no);
+            if (again >= 0) no = fstat(again, &st), printf("=%d", !no && same(&st, &held)), close(again);
+        }
+        printf("\n"), close(fd);
+    }
+}
 static void of_own_names(void) {
     int ready[2], hold[2], said = 0;
     char b[1];
     printf("own names, beside a second /proc\n"), fflush(stdout);
     if (mkdir("/tmp/own", 0755) && errno != EEXIST) stops("mkdir");
     if (mount("none", "/tmp/own", "proc", 0, NULL)) stops("mount");
-    own_names(2);
+    own_names(2), own_links();
     int no = answer(umount("/tmp/own"));
     printf("  unmounted %d\n", no);
     printf("own names, beside the /proc of the caller's own PID namespace\n"), fflush(stdout);
@@ -316,7 +346,7 @@ static void of_own_names(void) {
         if (first < 0) said = errno, write(ready[1], &said, sizeof said);
         if (first) close(ready[1]), waitpid(first, NULL, 0), _exit(0);
         said = answer(mount("none", "/tmp/own", "proc", 0, NULL));
-        if (!said) own_names(2), fflush(stdout);
+        if (!said) own_names(2), own_links(), fflush(stdout);
         write(ready[1], &said, sizeof said);
         read(hold[0], b, 1), _exit(0);
     }

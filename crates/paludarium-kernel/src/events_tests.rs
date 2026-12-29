@@ -13700,8 +13700,6 @@ mod looks {
         /// Another thread made the file nonblocking before it sent the signal:
         /// not one that a poll or a splice from a file waits for.
         SignalAndNonblock,
-        /// The same without a signal, and the event only later.
-        NonblockAndLaterEvent,
         /// Work of an io_uring ring, which ends a wait as a signal does.
         EventAndWork,
         /// A timer's signal that ends the process.
@@ -13763,7 +13761,6 @@ mod looks {
                 file.set_flags(file.flags() | 0x800).unwrap();
             }
         };
-        let first = (with == NonblockAndLaterEvent).then(|| nonblock.clone());
         let ends = move || {
             if !matches!(with, Signal | SignalAndTime | SignalAndNonblock) {
                 event();
@@ -13776,12 +13773,7 @@ mod looks {
             }
             if !matches!(
                 with,
-                Event
-                    | EventAndTimersSignal
-                    | EventAndFatal
-                    | EventAndInterruption
-                    | NonblockAndLaterEvent
-                    | EventAndWork
+                Event | EventAndTimersSignal | EventAndFatal | EventAndInterruption | EventAndWork
             ) {
                 group.send_process_from(10, 2, 0).unwrap();
             }
@@ -13797,18 +13789,11 @@ mod looks {
             host.now.fetch_max(now + later, Ordering::SeqCst);
         };
         let host = Arc::clone(&f.host);
-        *f.host.action.lock().unwrap() = Some(
-            if matches!(with, LaterEventAndSignal | NonblockAndLaterEvent) {
-                Box::new(move || {
-                    if let Some(first) = first {
-                        first();
-                    }
-                    *host.action.lock().unwrap() = Some(Box::new(ends));
-                })
-            } else {
-                Box::new(ends)
-            },
-        );
+        *f.host.action.lock().unwrap() = Some(if with == LaterEventAndSignal {
+            Box::new(move || *host.action.lock().unwrap() = Some(Box::new(ends)))
+        } else {
+            Box::new(ends)
+        });
         // Past its instruction, which a call made again goes back to.
         f.thread.cpu.rip = GuestAddr(DATA + 0x3002);
         let next = f.next(call, args);
@@ -13824,11 +13809,6 @@ mod looks {
             EventAndSignal | LaterEventAndSignal | EventAndTimersSignal if case.first => {
                 (Next::Resume, case.gives)
             }
-            // Those look at it as each wait ends too, but for a signal.
-            NonblockAndLaterEvent if RECHECKS.contains(&case.name) => {
-                (Next::Resume, Errno::EAGAIN.to_syscall_return())
-            }
-            NonblockAndLaterEvent => (Next::Resume, case.gives),
             EventAndWork if case.first => (Next::Resume, case.gives),
             // Made again, but for one with a limit.
             EventAndWork if !limited => (Next::Resume, call),
@@ -13854,8 +13834,9 @@ mod looks {
     /// A signal that comes with what a call waits for leaves the answer to the
     /// kind of call. Without that event the signal is the answer, also where
     /// the call's time is up, which Linux looks at first for some of them
-    /// (docs/guide/limitations.md). A fatal signal, and an interruption, end every
-    /// call without another look. Work of io_uring ends a wait as a signal does.
+    /// (docs/guide/limitations.md). A fatal signal, and an interruption, end
+    /// every call without another look. Work of io_uring ends a wait as a signal
+    /// does.
     #[test]
     fn a_call_a_signal_wakes_looks_once_more_and_no_more() {
         use With::*;
@@ -13869,7 +13850,6 @@ mod looks {
                 (Signal, "a signal"),
                 (SignalAndTime, "a signal and the end of its time"),
                 (SignalAndNonblock, "a signal, made nonblocking"),
-                (NonblockAndLaterEvent, "made nonblocking, later the event"),
                 (EventAndWork, "the event and io_uring work"),
                 (EventAndFatal, "the event and a timer's fatal signal"),
                 (EventAndInterruption, "the event and an interruption"),

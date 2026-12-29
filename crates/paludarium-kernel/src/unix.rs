@@ -1085,8 +1085,6 @@ impl UnixSocket {
     fn accept(&self, c: &mut Context<'_>, nowait: bool) -> Result<Arc<Self>, Errno> {
         let file: Arc<dyn FileHandle> = self.this.upgrade().ok_or(Errno::EBADF)? as _;
         let wait = crate::sockets::deadline(c, &file, true)?;
-        // Read once, as Linux does as the call starts.
-        let nowait = nowait || self.flags() & NONBLOCK != 0;
         let mut slept = crate::waits::Slept::default()
             .looks_again(true)
             .timed(!wait.forever());
@@ -1113,7 +1111,7 @@ impl UnixSocket {
                 return Ok(child);
             }
             slept.nothing(c)?;
-            if nowait {
+            if nowait || self.flags() & NONBLOCK != 0 {
                 return Err(Errno::EAGAIN);
             }
             let Some(deadline) = wait.deadline(c)? else {

@@ -2849,15 +2849,18 @@ still follow 7.0 and are moving to master
   compared: such as a send of an `AF_UNIX` datagram, a TCP `connect`, a read or
   write of a netlink socket, a write to the guest's standard output, a read of a
   userfaultfd, an open of a FIFO, and a file lock.
-- **A signal that comes as a call's own time is up**: every call gives `EINTR`
-  here. On Linux 7.4 a receive from an `AF_UNIX` datagram or sequenced-packet
+- **A signal that comes as a call's own time is up**: calls with a time limit
+  give `EINTR` here, but for a sleep on a CPU clock, which gives 0. On Linux 7.4 a receive from an `AF_UNIX` datagram or sequenced-packet
   socket, TCP or UDP, an `accept` and a stream write of an `AF_UNIX` socket, all
   with a time limit of the socket, and a `semtimedop` give `EAGAIN`, and an
-  `epoll_wait` gives 0. This is being implemented.
-- **`O_NONBLOCK` set while a call waits**: a blocked read of a terminal, inotify
-  or fanotify, and a write to a pipe, look at the flag every 10 ms here, and
-  give `EAGAIN` once it is set. On Linux they look at it again only as something
-  wakes them. This is being implemented.
+  `epoll_wait` gives 0. This is being implemented. A terminal read with `VTIME`,
+  a futex wait, `rt_sigtimedwait` and a sleep were not compared.
+- **`O_NONBLOCK` set while a call waits**: most blocked calls on a file or socket
+  look at the flag every 10 ms here, and end once it is set, mostly with
+  `EAGAIN`, as reads, writes, `accept` and `connect` do. On Linux time alone does
+  not make them look. With a signal, on Linux 7.4 a write to a pipe and a read of
+  a terminal, inotify or fanotify looked at the flag again and gave `EAGAIN`, and
+  the other kinds compared gave `EINTR`. This is being implemented.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and

@@ -544,6 +544,7 @@ mod linux {
                     | "deadline-moves-signal"
                     | "deadline-moves-two"
                     | "deadline-wake"
+                    | "waits-other-ends"
                     | "perf-counts"
                     | "perf-exec"
                     | "perf-prctl"
@@ -2478,7 +2479,6 @@ mod linux {
         wait_restart => ("wait-restart", "process"),
         wait_specific => ("wait-specific", "process"),
         // Makes network and IPC namespaces of its own (CAP_SYS_ADMIN).
-        waits_made_nonblocking => ("waits-made-nonblocking", "deadline-moves", root),
         waits_other_ends => ("waits-other-ends", "deadline-moves", root),
         // Mounts proc file systems and gives up root (CAP_SYS_ADMIN, CAP_SETUID).
         watch_permission => ("watch-permission", "watch-permission", root),

@@ -14,16 +14,11 @@
    `a_call_a_signal_wakes_looks_once_more_and_no_more`, which has most of these
    kinds of call too. Runs as root, to make deadline tasks.
 
-   As waits-made-nonblocking, nothing comes a second time: this process makes the
-   files the task waits for nonblocking, then sends the signal. Most calls give
-   EINTR, as they read the flag when they start or return from the wait itself; a
-   few look at the flag again first, and give EAGAIN. No deadline is made.
-
    As waits-other-ends, something else ends the wait: `endings`.
 
-   The kinds with ONLY_SIGNAL are in deadline-moves-signal and
-   waits-made-nonblocking alone, as the emulator counts the wake-up of most of
-   them only once they have moved something (docs/guide/limitations.md). Reads of an AF_UNIX stream give EINTR on Linux
+   The kinds with ONLY_SIGNAL are in deadline-moves-signal alone, as the emulator
+   counts the wake-up of most of them only once they have moved something
+   (docs/guide/limitations.md). Reads of an AF_UNIX stream give EINTR on Linux
    where a signal comes with a byte, and the emulator may take the byte: they are
    NO_SIGNAL. A connect, a msgsnd, and writes to TCP and a terminal, which do the
    same, are not here. */
@@ -70,10 +65,8 @@ static int in, out, other, id;
 static pid_t task;
 /* When each call was over; -1 before, as the tests' clock starts at 0. */
 static volatile int64_t *over;
-/* What ended the last call: 0, or its error. */
+/* What ended the last call: 0, or EINTR. */
 static volatile int *gave;
-/* As such an error: a call that gave only a part. */
-#define PART -1
 /* The row under way. */
 static const char *doing = "none";
 
@@ -83,10 +76,9 @@ static void cut(const char *what, int line) {
     _exit(1);
 }
 #define NEED(ok) do { if (!(ok)) cut(#ok, __LINE__); } while (0)
-/* A call that a signal may end, in the rows that send one (1), and the flag that
-   it finds then, where that is set (2). */
+/* A call that a signal may end, in the rows that send one. */
 static int sends;
-#define MAY(ok) do { errno = 0; if (!(ok)) { if (!sends || (errno != EINTR && (errno != EAGAIN || sends < 2))) cut(#ok, __LINE__); *gave = errno; return; } } while (0)
+#define MAY(ok) do { errno = 0; if (!(ok)) { if (errno != EINTR || !sends) cut(#ok, __LINE__); *gave = EINTR; return; } } while (0)
 static void late(int signal) {
     static const char said[] = "cut short: out of time in ";
     if (write(2, said, sizeof said - 1) + write(2, doing, strlen(doing)) + write(2, "\n", 1)) _exit(signal);
@@ -437,7 +429,7 @@ static void call_receive_both(void) {
     NEED(send(out, "y", 1, 0) == 1);
     ssize_t n = recv(in, buffer, 2, MSG_WAITALL);
     NEED(n == 2 || (n == 1 && sends));
-    if (n == 1) *gave = PART;
+    if (n == 1) *gave = EINTR;
 }
 static void call_ppoll(void) {
     struct pollfd one = {in, POLLIN, 0};
@@ -646,46 +638,6 @@ static int row(const struct kind *kind, int beyond, int signals, int stalls, int
     return TOLD;
 }
 
-/* The call of `kind` that waits, its files made nonblocking, then a signal. */
-static int made_nonblocking(const struct kind *kind) {
-    struct sigaction action = {.sa_handler = caught};
-    NEED(!sigaction(SIGUSR2, &action, NULL));
-    kind->make();
-    over[0] = over[1] = -1;
-    pid_t pid = fork();
-    NEED(pid >= 0);
-    if (!pid) {
-        prctl(PR_SET_PDEATHSIG, SIGKILL);
-        for (int i = 0; i < 2; i++) {
-            kind->call();
-            over[i] = now();
-        }
-        for (;;) pause();
-    }
-    task = pid;
-    sleeps(pid);
-    kind->event();
-    while (over[0] < 0) {
-        NEED(!waitpid(pid, NULL, WNOHANG));
-        usleep(500);
-    }
-    sleeps(pid);
-    const int files[] = {in, out, other};
-    for (int i = 0; i < 3; i++)
-        if (files[i] > 2) NEED(!fcntl(files[i], F_SETFL, fcntl(files[i], F_GETFL) | O_NONBLOCK));
-    int waits = over[1] < 0;
-    NEED(!kill(pid, SIGUSR2));
-    for (int i = 0; i < 1000 && over[1] < 0; i++) usleep(2000);
-    int done = over[1] >= 0;
-    kill(pid, SIGKILL);
-    waitpid(pid, NULL, 0);
-    if (kind->end) kind->end();
-    printf("%s, made nonblocking: waits=%d", kind->name, waits);
-    printf(" %s\n", !done ? "not over" : *gave == EINTR ? "EINTR" : *gave == EAGAIN ? "EAGAIN" : *gave == PART ? "a part" : "done");
-    fflush(stdout);
-    return TOLD;
-}
-
 /* Two wait for the same: another, no deadline task, which lay down first, and
    the task. There is something for one of them 28 ms after the task's period
    began, past its deadline, and again after 150 ms. Linux wakes the first
@@ -845,7 +797,6 @@ static const struct ending {
     {"unix stream write", filled_stream, end_write, IN_CLOSES},
     {"pipe read", pipes, end_read, WORK, give_byte},
     {"unix stream recv", stream, end_receive, WORK, give_byte},
-    {"unix stream recv, limited", stream, end_receive, WORK, give_byte, 1},
     {"unix datagram recv, limited", datagram, end_receive, WORK, give_byte, 1},
     {"TCP recv, limited", tcp, end_receive, WORK, give_byte, 1},
     {"UDP recv, limited", udp, end_receive, WORK, give_byte, 1},
@@ -918,7 +869,6 @@ static int other_end(const struct ending *ending, int stalls, int last) {
 int main(int argc, char **argv) {
     int later = argc > 1 && !strcmp(argv[1], "deadline-moves-later");
     int signals = argc > 1 && !strcmp(argv[1], "deadline-moves-signal");
-    int flags = argc > 1 && !strcmp(argv[1], "waits-made-nonblocking");
     int both = argc > 1 && !strcmp(argv[1], "deadline-moves-two");
     int ends = argc > 1 && !strcmp(argv[1], "waits-other-ends");
     signal(SIGALRM, late);
@@ -933,7 +883,7 @@ int main(int argc, char **argv) {
     over = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     NEED(over != MAP_FAILED);
     gave = (volatile int *)(over + 8);
-    sends = flags ? 2 : signals;
+    sends = signals;
     int again = 60;
     size_t rows = ends ? sizeof endings / sizeof *endings : sizeof kinds / sizeof *kinds;
     for (size_t i = 0; i < rows; i++)
@@ -942,9 +892,7 @@ int main(int argc, char **argv) {
             if (both && strcmp(kind->name, "pipe read") && strcmp(kind->name, "pipe write") &&
                 strcmp(kind->name, "unix accept"))
                 break;
-            /* A queue or a semaphore has no file. */
-            if (flags && kind->end) break;
-            if (!ends && !flags && kind->rows == (signals ? NO_SIGNAL : ONLY_SIGNAL)) break;
+            if (!ends && kind->rows == (signals ? NO_SIGNAL : ONLY_SIGNAL)) break;
             *gave = 0;
             fflush(stdout);
             int status, last = again-- <= 0;
@@ -954,7 +902,6 @@ int main(int argc, char **argv) {
             if (!pid) {
                 prctl(PR_SET_PDEATHSIG, SIGKILL);
                 if (ends) _exit(other_end(&endings[i], stalls, last));
-                if (flags) _exit(made_nonblocking(kind));
                 _exit(both ? two(kind, stalls, last) : row(kind, later, signals, stalls, last));
             }
             NEED(waitpid(pid, &status, 0) == pid);

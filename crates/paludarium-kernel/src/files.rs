@@ -9877,13 +9877,16 @@ pub(crate) fn wait_for_read_until<T>(
     wait: crate::sockets::Wait,
     mut read: impl FnMut() -> Result<T, Errno>,
 ) -> Result<T, Errno> {
-    // Read once, as Linux does as the call starts.
-    let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
     let mut slept = crate::waits::Slept::default().timed(!wait.forever());
     loop {
         let ticket = c.files.readiness.token.value();
         match slept.attempt(c.host, || crate::sockets::look(file, true), &mut read) {
-            Err(e) if e == Errno::EAGAIN && !nonblocking && file.readiness().is_ok() => {
+            Err(e)
+                if e == Errno::EAGAIN
+                    && !dontwait
+                    && file.readiness().is_ok()
+                    && (slept.ended() || file.flags() & crate::events::NONBLOCK == 0) =>
+            {
                 slept.nothing(c)?;
                 let deadline = wait.deadline(c)?.ok_or(Errno::EAGAIN)?;
                 crate::sockets::wait_data(file, true);
@@ -12643,16 +12646,13 @@ pub(crate) fn write_total(
     let wait = crate::sockets::deadline(c, file, false)?;
     let mut done = 0;
     let mut blocked = false;
-    let set = || file.flags() & crate::events::NONBLOCK != 0;
-    let mut nonblocking = dontwait || set();
     let mut slept = crate::waits::Slept::default().timed(!wait.forever());
     loop {
         let ticket = c.files.readiness.token.value();
+        let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
         // Of these only a pipe's looks at `O_NONBLOCK` again as it wakes, and
         // before the signal (`pipe_write`).
-        if crate::sockets::is_pipe(file) {
-            nonblocking = dontwait || set();
-        }
+        let nonblocking = nonblocking && (!slept.ended() || crate::sockets::is_pipe(file));
         let look = || crate::sockets::look(file, false);
         let result = slept.attempt(c.host, look, || write(c, done));
         // A pipe write that finds the pipe full signals its reader before it

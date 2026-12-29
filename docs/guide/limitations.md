@@ -567,11 +567,10 @@ still follow 7.0 and are moving to master
   mount of the same file. The mount ID `statx` gives a program run through a
   bind mount is that of the first mount of its file system. `access` with
   `W_OK` never finds the mount read-only (`EROFS`), and `statx` gives neither
-  the file's inode flags nor whether it is a mount's root. Landlock checks an
-  open by the link, as by one in `/proc/<pid>/fd`, at the link in `/proc`, not
-  at the file. On a host other than Linux, an open by the link of a program in
-  a host folder that no name shows any more is `ENXIO`. These are being
-  implemented, but for the last, as such a host opens a file only by its name.
+  the file's inode flags nor whether it is a mount's root. On a host other
+  than Linux, an open by the link of a program in a host folder that no name
+  shows any more is `ENXIO`. These are being implemented, but for the last, as
+  such a host opens a file only by its name.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
@@ -2503,8 +2502,14 @@ still follow 7.0 and are moving to master
   Linux. An open file keeps such a mount in use, so `umount2` of it is `EBUSY`.
   The terminal that `TIOCGPTPEER` opens does so where its master was opened by a
   `ptmx` in a devpts, but not by `/dev/ptmx` or by a `ptmx` that is mounted
-  alone. Once the master's mount is moved, detached or covered by another file
-  system, `TIOCGPTPEER` is `ENOENT`, where Linux opens the terminal. A mount on
+  alone. For a master opened by a `ptmx` in a bind mount of `/dev/pts` or `/dev`,
+  `TIOCGPTPEER` is `ENOENT` once that mount is moved, detached or covered by a
+  tmpfs, and `ENODEV` once a devtmpfs, or `/dev` without the mounts on it,
+  covers it. Linux opens the terminal in each of these cases but
+  where the detached mount is one of `/dev`, which is `ENODEV`. After a
+  `pivot_root` that leaves `/dev` in the old root, and a detach of that,
+  `TIOCGPTPEER` of a master from `/dev/ptmx` opens the terminal, where Linux's is
+  `ENODEV`. A mount on
   a terminal's name can still be unmounted by that name once the terminal's
   master is closed, where on Linux the name is gone (`umount2` is `ENOENT`) and
   the devpts below stays in use (`EBUSY`). These are being implemented.
@@ -2698,7 +2703,14 @@ still follow 7.0 and are moving to master
   keyrings in `/proc/keys` count their new credentials at once. An open
   checks the file its path reaches before it opens it (and the file it made
   after), so another thread renaming the name in between can make the two
-  differ.
+  differ. An open by a link in `/proc/<pid>/fd`, `map_files` or
+  `ns`, or by `cwd`, `root` or `exe`, needs the rights on the link in `/proc`, where
+  Linux asks for the file it leads to alone. It needs those on the file too where
+  the file is on an ordinary mount and has the name it was opened by or was renamed
+  to; for any other file, and for `truncate`, the link alone is asked for. For a
+  file of a proc file system mounted elsewhere than on `/proc`, the link is looked
+  for in that one. A device opened so never keeps the right to an `ioctl` under a
+  rule set that handles any right on files. These are being implemented.
 - **seccomp**: a call that `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` keeps
   waiting for its listener looks for a fatal signal every 10 ms rather than
   waking for it. Nothing is logged (`SECCOMP_FILTER_FLAG_LOG`,

@@ -153,13 +153,14 @@ impl Domain {
         places: impl Iterator<Item = Route>,
         wanted: u64,
     ) -> Vec<u64> {
+        self.rights_among(places.filter_map(|place| identity(&place)), wanted)
+    }
+    /// [`Self::rights`] by the objects at those places.
+    fn rights_among(&self, mut objects: impl Iterator<Item = Object>, wanted: u64) -> Vec<u64> {
         let mut rights: Vec<u64> = self.0.iter().map(|l| wanted & !l.files).collect();
-        for place in places {
-            if rights.iter().all(|r| *r == wanted) {
+        while rights.iter().any(|r| *r != wanted) {
+            let Some(object) = objects.next() else {
                 break;
-            }
-            let Some(object) = identity(&place) else {
-                continue;
             };
             for (right, layer) in rights.iter_mut().zip(&self.0) {
                 *right |= wanted & layer.rules.get(&object).copied().unwrap_or(0);
@@ -167,9 +168,10 @@ impl Domain {
         }
         rights
     }
-    /// What all the layers allow of `wanted` on the file at `path`.
-    fn allowed(&self, identity: Identity<'_>, path: &Route, wanted: u64) -> u64 {
-        let rights = self.rights(identity, upwards(path.clone()), wanted);
+    /// What all the layers allow of `wanted` on the file that `objects` are,
+    /// with what is above it.
+    fn allowed(&self, objects: impl Iterator<Item = Object>, wanted: u64) -> u64 {
+        let rights = self.rights_among(objects, wanted);
         rights.iter().fold(wanted, |all, r| all & r)
     }
 }
@@ -283,8 +285,18 @@ pub(crate) fn parent(path: &Route) -> Route {
 }
 
 /// `path` and the directories above it, up to `/`.
-fn upwards(path: Route) -> impl Iterator<Item = Route> {
+pub(crate) fn upwards(path: Route) -> impl Iterator<Item = Route> {
     std::iter::successors(Some(path), |at| (*at != b"/").then(|| at.parent()))
+}
+
+/// [`upwards`], for the rights that rules on all of them add up to in any order:
+/// `/proc` first, where a rule for what is below it mostly is, as each name there
+/// takes longer to look up.
+fn all_above(path: &Route) -> impl Iterator<Item = Route> {
+    let below = path.starts_with(b"/proc/");
+    let first = below.then(|| Route::from_root("/proc"));
+    let others = upwards(path.clone()).filter(move |at| !below || *at != b"/proc");
+    first.into_iter().chain(others)
 }
 
 /// How a check names the object at a resolved path.
@@ -308,8 +320,9 @@ pub(crate) fn check_with(
     path: &Route,
     request: u64,
 ) -> Result<(), Errno> {
+    let objects = all_above(path).filter_map(|place| identity(&place));
     match &landlock.0 {
-        Some(domain) if domain.allowed(identity, path, request) != request => Err(Errno::EACCES),
+        Some(domain) if domain.allowed(objects, request) != request => Err(Errno::EACCES),
         _ => Ok(()),
     }
 }
@@ -345,6 +358,19 @@ pub(crate) fn open(
     write: bool,
     exec: bool,
 ) -> Result<u64, Errno> {
+    let identity = |p| crate::files::identity(c, &p);
+    let objects = all_above(path).filter_map(identity);
+    open_among(c, objects, stat, (read, write, exec))
+}
+
+/// [`open`] by the objects of the file and what is above it, to read, write and
+/// execute as `access` tells.
+pub(crate) fn open_among(
+    c: &Context<'_>,
+    objects: impl Iterator<Item = Object>,
+    stat: &FileStat,
+    (read, write, exec): (bool, bool, bool),
+) -> Result<u64, Errno> {
     let Some(domain) = c.process.credentials.landlock.on_files() else {
         return Ok(FS);
     };
@@ -366,7 +392,7 @@ pub(crate) fn open(
     if is_device(stat) {
         full |= IOCTL_DEV;
     }
-    let allowed = domain.allowed(&|p| crate::files::identity(c, p), path, full);
+    let allowed = domain.allowed(objects, full);
     if request & !allowed != 0 {
         return Err(Errno::EACCES);
     }

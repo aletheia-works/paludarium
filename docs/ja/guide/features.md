@@ -9451,6 +9451,9 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   `LANDLOCK_ACCESS_FS_READ_FILE`、`WRITE_FILE`、`READ_DIR` を、`execve` とその
   インタープリタでは `EXECUTE` を確かめます。`execve` で確かめるのは、パスがたどり着く
   プログラムです（`/proc/self/exe` のような `/proc` のリンクを通っても同じです）。
+  `/proc/<pid>/fd` のリンクや、`cwd`、`root`、`exe` で開くときは、リンクが指すファイルが
+  普通のマウントにあれば、そのファイルへの権利も要ります（[制限事項](limitations.md)）。
+  パイプ、ソケット、memfd は、どの階層にもないので、確かめるファイルがありません。
   名前を作るときはディレクトリについて
   種類ごとの `MAKE_*` を、消すときは `REMOVE_FILE` か `REMOVE_DIR` を、切り詰めるときは
   `TRUNCATE` を確かめます。`TRUNCATE` は、開いたときの結果を開いたファイルの記述が

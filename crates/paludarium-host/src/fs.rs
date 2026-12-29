@@ -621,6 +621,11 @@ pub trait FileHandle: Send + Sync {
     fn mount_superblock(&self) -> Option<usize> {
         None
     }
+    /// What that mount and its copies in other mount namespaces have in common,
+    /// and no other mount has; none if it does not know its mount.
+    fn mount_origin(&self) -> Option<u64> {
+        None
+    }
     /// The flags that mount has now, as `mount` takes them, `MS_RDONLY` for a
     /// read-only superblock too: those it was detached with, for one that is
     /// in no namespace. None if it does not know its mount.

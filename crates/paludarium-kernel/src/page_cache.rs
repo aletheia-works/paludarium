@@ -2467,6 +2467,9 @@ impl FileHandle for CoherentFile {
     fn mount_superblock(&self) -> Option<usize> {
         self.held_mount().map(paludarium_vfs::HeldMount::superblock)
     }
+    fn mount_origin(&self) -> Option<u64> {
+        self.held_mount().map(paludarium_vfs::HeldMount::origin)
+    }
     fn mount_flags(&self) -> Option<u32> {
         self.held_mount().map(paludarium_vfs::HeldMount::flags)
     }

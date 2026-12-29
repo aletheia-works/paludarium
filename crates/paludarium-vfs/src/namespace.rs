@@ -275,6 +275,9 @@ struct Token {
     id: u64,
     /// Its ID unique until the machine ends (`mnt_id_unique`).
     unique: u64,
+    /// The unique ID of the mount that it is the copy of, as mount namespaces were
+    /// copied, or its own.
+    origin: u64,
     numbers: Arc<Numbers>,
     /// What its file system holds, which its open files keep.
     holds: Holds,
@@ -325,12 +328,13 @@ impl Token {
         }
     }
     fn new(id: u64, numbers: &Arc<Numbers>, holds: Holds, state: Arc<SuperState>) -> Arc<Self> {
-        Self::numbered(id, numbers.unique(), numbers, holds, state)
+        Self::numbered((id, numbers.unique()), None, numbers, holds, state)
     }
-    /// [`Self::new`] with the unique ID `unique`.
+    /// [`Self::new`] with the unique ID `unique`, as the copy that a new mount
+    /// namespace has of the mount `origin`.
     fn numbered(
-        id: u64,
-        unique: u64,
+        (id, unique): (u64, u64),
+        origin: Option<&Self>,
         numbers: &Arc<Numbers>,
         holds: Holds,
         state: Arc<SuperState>,
@@ -338,6 +342,7 @@ impl Token {
         Arc::new(Self {
             id,
             unique,
+            origin: origin.map_or(unique, |of| of.origin),
             numbers: Arc::clone(numbers),
             holds,
             pins: AtomicUsize::new(0),
@@ -508,6 +513,12 @@ impl HeldMount {
     #[must_use]
     pub fn superblock(&self) -> usize {
         Arc::as_ptr(&self.0.token().state).addr()
+    }
+    /// The unique ID of the mount it was before mount namespaces were copied, which
+    /// tells it and its copies there from every other mount.
+    #[must_use]
+    pub fn origin(&self) -> u64 {
+        self.0.token().origin
     }
     /// The mount's flags now ([`mount_flags`]), or those it left its
     /// namespace with, `READONLY` for a read-only superblock too.
@@ -1445,12 +1456,15 @@ impl MountTable {
             };
             entries.push(Entry {
                 token: Token::numbered(
-                    id,
-                    if e.hidden {
-                        below
-                    } else {
-                        self.numbers.unique()
-                    },
+                    (
+                        id,
+                        if e.hidden {
+                            below
+                        } else {
+                            self.numbers.unique()
+                        },
+                    ),
+                    Some(&e.token),
                     &self.numbers,
                     e.token.holds.clone(),
                     Arc::clone(&e.token.state),
@@ -2991,7 +3005,13 @@ impl NamespacedFs {
         entries.insert(
             0,
             Entry {
-                token: Token::numbered(parent, below, numbers, Holds::Nothing, Arc::default()),
+                token: Token::numbered(
+                    (parent, below),
+                    None,
+                    numbers,
+                    Holds::Nothing,
+                    Arc::default(),
+                ),
                 parent,
                 point: b"/".to_vec(),
                 backing: Backing::Boot { kind, device },
@@ -3635,7 +3655,13 @@ impl NamespacedFs {
             })
             .unwrap_or(("rootfs", 0));
         let hidden = Entry {
-            token: Token::numbered(root.parent, below, numbers, Holds::Nothing, Arc::default()),
+            token: Token::numbered(
+                (root.parent, below),
+                None,
+                numbers,
+                Holds::Nothing,
+                Arc::default(),
+            ),
             parent: root.parent,
             point: b"/".to_vec(),
             backing: Backing::Boot { kind, device },

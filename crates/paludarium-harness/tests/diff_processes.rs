@@ -1594,6 +1594,8 @@ mod linux {
         // LANDLOCK_PERMISSION_CAPABILITY_USE (Landlock's ABI version 12). Uses
         // capabilities, as root.
         processes_landlock_capabilities => ("landlock-capabilities", "landlock-latest", root, latest),
+        // Mounts file systems, as root.
+        processes_landlock_links => ("landlock-links", "landlock-links", root),
         // LANDLOCK_PERMISSION_NAMESPACE_USE (Landlock's ABI version 12). Makes
         // namespaces, as root.
         processes_landlock_namespaces => ("landlock-namespaces", "landlock-latest", root, latest),

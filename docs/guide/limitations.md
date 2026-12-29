@@ -1817,8 +1817,8 @@ still follow 7.0 and are moving to master
   busy-poll time (10 ms, df8599ee18).
   A read of a POSIX message queue's file completes at once, and so does a write,
   with its `EINVAL` (in progress): Linux 7.4 has a read wait until the queue has
-  a message, and a write until it has room. With `O_NONBLOCK` only a write and a
-  read of more bytes than are left wait there.
+  a message, and a write until it has room. With `O_NONBLOCK` only a write waits
+  there, and a read that gets some bytes, but fewer than it asks for.
   An `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC` and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so
   their completions can come before those Linux posts first, and an open of
@@ -2192,7 +2192,12 @@ still follow 7.0 and are moving to master
     `mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`,
     `utimensat` and `truncate` work as on Linux, but only on a path that names
     `/dev/mqueue` itself: one that reaches it through a symbolic link
-    elsewhere is looked up on the host. The first namespace's root has the
+    elsewhere is looked up on the host. The link in `/proc/self/fd` of a
+    descriptor that holds such a file, one of a new root's own `/dev/mqueue`,
+    leads to that path too (in progress), so `stat` and a watch by it find the
+    queues' files. `statfs` by the link of any descriptor gives the `f_fsid` of
+    the `/proc` the link is in (in progress), where Linux gives that of the
+    file it leads to. The first namespace's root has the
     host's boot time until a queue is made or unlinked there, where Linux's is
     when the kernel made it as it booted, a little later.
   - A `SIGEV_THREAD` cookie takes 960 bytes of its netlink socket's

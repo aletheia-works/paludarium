@@ -15897,9 +15897,6 @@ fn resolve_scoped(
     if link_slash || crate::permissions::slash_after_name(raw) {
         p.end_in_slash();
     }
-    if let Some(error) = ends_before_long(&c.files.fs(), &p) {
-        return Err(error);
-    }
     let bound = bound.filter(|at| at.place(&p).is_some());
     Ok(Walked {
         path: p,
@@ -17897,9 +17894,6 @@ fn generated_target_as(
         b"" => target, // The root.
         name => target.prefix(name.len()),
     };
-    if let Some(error) = ends_before_long(&c.files.fs(), &target) {
-        return Err(error);
-    }
     if slash {
         let linked = crate::devices::through_link(&target);
         let linked = &linked.map_or_else(|| target.clone(), Route::from_root);
@@ -18040,50 +18034,6 @@ fn past_magic_link(c: &Context<'_>, path: Vec<u8>) -> Result<Option<(Vec<u8>, us
         .and_then(|(_, at)| at)
         .map(|at| (through.into_shown(), at)))
 }
-/// The longest name a file can have.
-const NAME_MAX: usize = 255;
-/// The error of a walk of `path`, a link's text in it, if that has a name too long
-/// for a file: the walk's own where it ends before it comes to that. None for a
-/// last name with a slash after it that the walk comes to, as an open that may
-/// make a file tells of the slash first (`EISDIR`), nor for a walk that ends in a
-/// mount of the kernel's files, wherever that is, whose own lookup tells.
-fn ends_before_long(fs: &Walks, path: &Route) -> Option<Errno> {
-    if path
-        .split(|&b| b == b'/')
-        .all(|name| name.len() <= NAME_MAX)
-    {
-        return None;
-    }
-    let (mut end, mut kernels) = (0, false);
-    for name in path.split(|&b| b == b'/') {
-        if name.len() > NAME_MAX {
-            if kernels {
-                return None;
-            }
-            let slashed = path.ends_with(b"/");
-            let last = !crate::permissions::trimmed(&path[end..]).contains(&b'/');
-            return (!slashed || !last).then_some(Errno::ENAMETOOLONG);
-        }
-        end = (end + name.len() + 1).min(path.len());
-        if name.is_empty() && end > 1 {
-            continue;
-        }
-        let before = path.prefix(end);
-        let found = fs.metadata(&before, true);
-        // Where it ends, or the folder that a missing name is looked for in.
-        if found.is_ok() {
-            let mount = fs.held_mount(&before, true);
-            kernels = mount.is_none_or(|mount| mount.kernels_root().is_some());
-        }
-        let error = match found {
-            Ok(stat) if stat.mode & 0o170000 == DIRECTORY => continue,
-            Ok(_) => Errno::ENOTDIR,
-            Err(error) => error,
-        };
-        return (!kernels).then_some(error);
-    }
-    None
-}
 /// Where `p` leads when a symbolic link on the way goes into `/dev` or
 /// `/proc` ([`into_generated`]), jumping through the links there
 /// (`/proc/self/cwd/name`) as the path written out does, and following
@@ -18097,7 +18047,7 @@ fn through_generated_links(
     follow: bool,
 ) -> Result<Option<Route>, Errno> {
     let mut p = p.clone();
-    let mut reached: Option<Route> = None;
+    let mut reached = None;
     // Every link followed on the way, symbolic or of `/proc`, as one walk
     // counts them.
     let mut links = 0;
@@ -18105,8 +18055,7 @@ fn through_generated_links(
     loop {
         let Some((target, followed, slash)) = into_generated_counted(&c.files.fs(), &p, follow)
         else {
-            let error = (reached.as_ref()).and_then(|end| ends_before_long(&c.files.fs(), end));
-            return error.map_or(Ok(reached), Err);
+            return Ok(reached);
         };
         link_slash |= slash;
         let (mut jumped, used) = through_links_and_dots(c, credentials, target)?;

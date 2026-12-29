@@ -5,14 +5,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 static int failed(long result) { return result < 0 ? errno : 0; }
@@ -35,7 +32,6 @@ static void in(const char *where) {
     } texts[] = {
         {"", 1, ""}, {"", 255, ""}, {"", 256, ""}, {"", 256, "/"}, {"", 4094, ""}, {"", 4095, ""}, {"", 4096, ""},
         {"absent/", 256, ""}, {"", 256, "/child"}, {"./", 256, "/.."}, {"/", 256, ""}, {"file/", 256, ""},
-        {"/proc/self/cwd/", 256, ""}, {"/proc/self/cwd/absent/", 256, ""}, {"/proc/self/cwd/file/", 256, ""},
     };
     char folder[64], got[8192];
     struct stat status;
@@ -77,35 +73,6 @@ static void in(const char *where) {
     if (unlink("file") || chdir(*where == '.' ? ".." : "/") || rmdir(*where == '.' ? strrchr(folder, '/') + 1 : folder)) printf("left something: %d\n", errno);
 }
 
-/* What an open, one that may make a file, and an openat2 that may not go
-   everywhere give for a link in the current directory. */
-static void walks(void) {
-    static const struct {
-        const char *before;
-        int length;
-        const char *after;
-    } texts[] = {{"", 256, ""}, {"d/", 256, ""}, {"absent/", 256, ""}, {"absent/../", 256, ""}, {"file/", 256, ""},
-                 {"file/../", 256, ""}, {"", 256, "/"}, {"absent/", 256, "/"}, {"/proc/self/cwd/", 256, "/"}};
-    struct stat status;
-    mkdir("d", 0700);
-    close(open("file", O_WRONLY | O_CREAT, 0600));
-    for (unsigned i = 0; i < sizeof texts / sizeof *texts; i++) {
-        if (symlink(text(texts[i].before, texts[i].length, texts[i].after), "link")) return;
-        printf("walks, %s%d%s:", texts[i].before, texts[i].length, texts[i].after);
-        printf(" followed %d", failed(stat("link", &status)));
-        printf(", opened %d", failed(open("link", O_RDONLY)));
-        printf(", made %d, openat2", failed(open("link", O_WRONLY | O_CREAT, 0600)));
-        for (int j = 0; j < 6; j++) {
-            /* RESOLVE_NO_XDEV, RESOLVE_BENEATH, RESOLVE_IN_ROOT */
-            uint64_t how[3] = {j < 3 ? O_RDONLY : O_WRONLY | O_CREAT, j < 3 ? 0 : 0600, (uint64_t[]){1, 8, 0x10}[j % 3]};
-            printf(" %d", failed(syscall(437, AT_FDCWD, "link", how, sizeof how)));
-        }
-        printf("\n");
-        unlink("link");
-    }
-    if (unlink("file") || rmdir("d")) printf("left something: %d\n", errno);
-}
-
 int main(void) {
     char point[] = "/tmp/long-links-XXXXXX";
     /* What is mounted here stays out of the host's own namespace. */
@@ -116,7 +83,6 @@ int main(void) {
         if (chdir(point)) printf("no way in: %d\n", errno);
         /* By a name that is the same in each run. */
         in(".");
-        walks();
         if (chdir("/") || umount(point)) printf("still there: %d\n", errno);
     }
     if (rmdir(point)) printf("left the folder: %d\n", errno);

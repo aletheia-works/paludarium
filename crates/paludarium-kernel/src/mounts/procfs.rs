@@ -195,7 +195,7 @@ impl Procfs {
         }
         let namespaced = c.files.namespaced();
         let locks = super::revealing(c, KIND, mount_flags)?;
-        super::lock_mount(refused)?;
+        super::lock_mount(c, refused)?;
         if !super::check_mnt(c, &namespaces.mnt) {
             return Err(Errno::EINVAL);
         }

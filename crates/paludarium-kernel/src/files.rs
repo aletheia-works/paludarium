@@ -1026,6 +1026,7 @@ impl Files {
         place: impl FnOnce(&[Vec<u8>], &[Option<u64>]) -> Result<Vec<Vec<u8>>, Errno>,
     ) -> Result<(), Errno> {
         let _moving = self.caches.moving_paths();
+        self.caches.settle_places();
         let users = self.users_of(&self.mount_table());
         let placed = place(&users.paths, &users.on)?;
         self.put(&users, &placed, how);
@@ -1049,6 +1050,7 @@ impl Files {
     /// (`EINVAL` if it went, or took over the root's lock).
     pub(crate) fn take_away(&self, id: u64, detach: bool) -> Result<(), Errno> {
         let _moving = self.caches.moving_paths();
+        self.caches.settle_places();
         let there = self.namespaced();
         let now = there.target_attached(id).ok_or(Errno::EINVAL)?;
         if now.locked {

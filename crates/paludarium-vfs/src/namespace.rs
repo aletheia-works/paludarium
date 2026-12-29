@@ -1099,6 +1099,31 @@ impl Place {
             path: joined(&new.path, &relative(&old.path, &self.path)),
         })
     }
+    /// Its path from the root of its file system.
+    #[must_use]
+    pub fn path(&self) -> &[u8] {
+        &self.path
+    }
+    /// The path of the directory `up` names above it.
+    fn climbed(&self, up: usize) -> &[u8] {
+        let mut path = &self.path[..];
+        for _ in 0..up {
+            let end = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+            path = &path[..end];
+        }
+        if path.is_empty() { b"/" } else { path }
+    }
+    /// Whether what is `up` names above it is `other`.
+    #[must_use]
+    pub fn is_below(&self, up: usize, other: &Self) -> bool {
+        self.climbed(up) == other.path && self.same_files(other)
+    }
+    /// [`Self::renamed`], where the last `up` names are gone, so that a rename of
+    /// one there now moves only what another file has.
+    #[must_use]
+    pub fn renamed_above(&self, up: usize, old: &Place, new: &Place) -> Option<Place> {
+        within(self.climbed(up), &old.path).then(|| self.renamed(old, new))?
+    }
     /// The path from `root` to it, `/` for `root` itself, if it is `root`
     /// or below it.
     #[must_use]
@@ -1671,6 +1696,15 @@ impl MountTable {
     /// Whether the namespace has ended ([`Self::end`]).
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
+    }
+    /// Where the file at the resolved `path` is in its file system, as the
+    /// mount with the unique ID `on` shows it, also below what covers it, and
+    /// with no walk: none where this namespace has no such mount there.
+    #[must_use]
+    pub fn place_on(&self, on: u64, path: &[u8]) -> Option<Place> {
+        let entries = self.snapshot();
+        let mount = entries.iter().find(|e| e.token.unique == on)?;
+        within(path, &mount.point).then(|| Place::on(mount, mount.inside(path)))
     }
     /// Where the mount whose root a file at `path` is named from is, once
     /// the namespace has ended: the mount `path` is in, locked or not, as

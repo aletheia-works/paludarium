@@ -93,7 +93,7 @@ impl Sysfs {
     ) -> Result<u64, Errno> {
         let (superblock, _) = self.superblock(c, sb_flags);
         let locks = super::revealing(c, KIND, mount_flags)?;
-        super::lock_mount(refused)?;
+        super::lock_mount(c, refused)?;
         if !super::check_mnt(c, &c.group.namespaces(c.tid).mnt) {
             return Err(Errno::EINVAL);
         }

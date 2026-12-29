@@ -807,11 +807,13 @@ fn check_mnt(c: &Context<'_>, ns: &Namespace) -> bool {
 }
 
 /// `do_lock_mount`'s `cant_mount`: `ENOENT` for a target that is `refused`,
-/// as nothing can be mounted on it ([`crate::files::takes_no_mount`]).
-fn lock_mount(refused: bool) -> Result<(), Errno> {
+/// as nothing can be mounted on it ([`crate::files::takes_no_mount`]). A mount
+/// may come there now, so each open file's path is looked up before it covers one.
+fn lock_mount(c: &Context<'_>, refused: bool) -> Result<(), Errno> {
     if refused {
         return Err(Errno::ENOENT);
     }
+    c.files.caches.settle_places();
     Ok(())
 }
 /// [`lock_mount`] of the target of a move, after `do_move_mount`'s checks
@@ -835,7 +837,7 @@ fn lock_moved(
     {
         return Err(Errno::EINVAL);
     }
-    lock_mount(refused)
+    lock_mount(c, refused)
 }
 
 /// The errno of a `mount` with `flags` on the path at `ptr`, whose lookup gave
@@ -1041,7 +1043,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         );
     }
     let fs = new_tmpfs(c, kind, source, data.as_deref(), sb_flags, mount_flags)?;
-    lock_mount(refused)?;
+    lock_mount(c, refused)?;
     // do_add_mount: the parent is in the caller's namespace (`EINVAL`), then
     // graft_tree's check that a directory is mounted on a directory.
     if !check_mnt(c, &namespaces.mnt) {
@@ -1083,7 +1085,7 @@ fn bind(
     if let Some(d) = crate::files::unnamed_at(c, AT_FDCWD, &source, true, false)?
         && (crate::files::on_uncopied_mount(c, &d) || crate::files::opened_elsewhere(c, &d))
     {
-        lock_mount(refused)?;
+        lock_mount(c, refused)?;
         return Err(Errno::EINVAL);
     }
     let Some(found) = crate::files::mount_path(c, source.clone(), true)? else {
@@ -1093,14 +1095,14 @@ fn bind(
         if generated.mount_namespace.is_some_and(|of| of <= ns.id()) {
             return Err(Errno::EINVAL);
         }
-        lock_mount(refused)?;
+        lock_mount(c, refused)?;
         if !check_mnt(c, ns) {
             return Err(Errno::EINVAL);
         }
         crate::files::telling_types(c, &[target]).bind_generated(generated, target, recurse)?;
         return Ok(0);
     };
-    lock_mount(refused)?;
+    lock_mount(c, refused)?;
     if !check_mnt(c, ns) {
         return Err(Errno::EINVAL);
     }
@@ -1408,7 +1410,7 @@ fn new_devtmpfs(
         return Err(Errno::EPERM);
     }
     devtmpfs_reconfigured(c, &asked)?;
-    lock_mount(refused)?;
+    lock_mount(c, refused)?;
     if !check_mnt(c, ns) {
         return Err(Errno::EINVAL);
     }

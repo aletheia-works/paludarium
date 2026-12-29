@@ -303,24 +303,19 @@ pub(crate) struct IpcSpace {
     pub msg: crate::msg::Queues,
     /// Its POSIX message queues, the names of its `mqueue` filesystem.
     pub mq: crate::mqueue::Queues,
-    /// The namespace's.
-    owner: Option<Arc<Namespace>>,
-    _counted: Option<Arc<Counted>>,
+    /// The user namespace that owns it, which it does not keep, and its
+    /// place in the counts, which it does.
+    pub owner: crate::users::Owner,
 }
 impl IpcSpace {
-    fn new(owner: Option<Arc<Namespace>>, counted: Option<Arc<Counted>>) -> Arc<Self> {
+    fn new(owner: crate::users::Owner) -> Arc<Self> {
         Arc::new(Self {
             shm: crate::shm::Segments::default(),
             sem: crate::sem::Sets::default(),
             msg: crate::msg::Queues::default(),
             mq: crate::mqueue::Queues::default(),
             owner,
-            _counted: counted,
         })
-    }
-    /// The user namespace that owns it.
-    pub(crate) fn owner(&self) -> &Namespace {
-        self.owner.as_deref().unwrap_or(crate::users::first())
     }
 }
 /// A namespace, or what it has, that this does not keep, as an open file of
@@ -464,7 +459,7 @@ impl Namespace {
             inode,
             id,
             names: Mutex::new(names),
-            space: IpcSpace::new(owner.clone(), counted.clone()),
+            space: IpcSpace::new(crate::users::Owner::new(owner.as_ref(), counted.as_ref())),
             pids,
             sockets: Sockets::default(),
             mounts: OnceLock::new(),
@@ -496,7 +491,7 @@ impl Namespace {
                 host: Vec::new(),
                 domain: Vec::new(),
             }),
-            space: IpcSpace::new(None, None),
+            space: IpcSpace::new(crate::users::Owner::default()),
             pids: Pids::default(),
             sockets: Sockets::default(),
             mounts: OnceLock::new(),
@@ -506,6 +501,10 @@ impl Namespace {
             vvar: TimePage::default(),
             counted,
         })
+    }
+    /// Its place in the counts.
+    pub(crate) fn counted(&self) -> Option<Arc<Counted>> {
+        self.counted.clone()
     }
     /// Its ID (`ns_id`), which no other namespace of any kind has had.
     pub(crate) fn id(&self) -> u64 {

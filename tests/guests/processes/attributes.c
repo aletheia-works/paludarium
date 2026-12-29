@@ -764,12 +764,13 @@ static int own_root(void) { return held(OWNER); }
 static int left_root(void) { return held(NESTED); }
 static int unkept(void) { return held(UNKEPT); }
 
-/* Whether `listns` gives the IPC namespace of ID `id`. */
-static int space_listed(unsigned long id) {
-    unsigned long request[4] = {32, id - 1, CLONE_NEWIPC, 0}, first = 0;
+/* Whether `listns` gives the namespace of `kind` whose ID is `id`. */
+static int kind_listed(unsigned long kind, unsigned long id) {
+    unsigned long request[4] = {32, id - 1, kind, 0}, first = 0;
     long r = syscall(470, request, &first, 1, 0);
     return r < 0 && errno != ENOENT ? -errno : r == 1 && first == id;
 }
+static int space_listed(unsigned long id) { return kind_listed(CLONE_NEWIPC, id); }
 /* What is not a task keeps the IPC namespace of open settings, until it lets go: shared memory that is attached, and an
    open file of /proc/sysvipc, but not one opened with O_PATH. */
 static int attached(void) {
@@ -807,6 +808,71 @@ static int attached(void) {
             }
         }
         for (unsigned i = 0; i < COUNT(files); i++) close(fds[i]);
+    }
+    return 0;
+}
+
+/* The ID of the caller's user namespace. */
+static unsigned long user_id(void) {
+    unsigned long id = 0;
+    int own = open("/proc/self/ns/user", O_RDONLY);
+    if (syscall(SYS_ioctl, own, 0x8008b70dul, &id)) id = 0;
+    close(own);
+    return id;
+}
+/* Makes a user namespace, and one in it that owns a new IPC namespace; tells the IDs of the two and waits. */
+static void owner(int ready) {
+    unsigned long ids[2] = {0};
+    if (!unshare(CLONE_NEWUSER) && !written_to("/proc/self/setgroups", "deny") && !written_to("/proc/self/uid_map", "0 0 1") &&
+        !written_to("/proc/self/gid_map", "0 0 1")) {
+        ids[0] = user_id();
+        if (!unshare(CLONE_NEWUSER | CLONE_NEWIPC)) ids[1] = user_id();
+    }
+    if (write(ready, ids, sizeof ids) != sizeof ids) _exit(1);
+    for (;;) pause();
+}
+/* What keeps an IPC namespace without a task keeps no user namespace, neither the one that owns it nor the one around
+   that, and its settings go on asking for a capability over the owner. */
+static int owned(void) {
+    static const char *const files[] = {"/proc/sys/kernel/shmmax", "/proc/sys/kernel/shm_next_id"};
+    static const char *const keepers[] = {"nothing", "attached", "/proc/sysvipc/shm", "/proc/sysvipc/msg", "/proc/sysvipc/sem"};
+    for (unsigned keeper = 0; keeper < COUNT(keepers); keeper++) {
+        unsigned long ids[2] = {0};
+        int ready[2], fds[COUNT(files)], table = -1, own = open("/proc/self/ns/ipc", O_RDONLY);
+        void *at = NULL;
+        char path[64];
+        if (own < 0 || syscall(SYS_pipe2, ready, O_CLOEXEC)) return 1;
+        pid_t child = fork();
+        if (!child) owner(ready[1]);
+        if (read(ready[0], ids, sizeof ids) != sizeof ids || !ids[0] || !ids[1]) return 2;
+        snprintf(path, sizeof path, "/proc/%d/ns/ipc", child);
+        int space = open(path, O_RDONLY);
+        if (setns(space, CLONE_NEWIPC)) return 3;
+        close(space);
+        if (keeper == 1 && (at = shmat(shmget(IPC_PRIVATE, 4096, 0600), NULL, 0)) == (void *)-1) return 4;
+        if (keeper > 1 && (table = open(keepers[keeper], O_RDONLY)) < 0) return 5;
+        for (unsigned i = 0; i < COUNT(files); i++)
+            if ((fds[i] = open(files[i], O_RDWR)) < 0) return 6;
+        if (setns(own, CLONE_NEWIPC)) return 7;
+        printf("owners beside %s: listed %d", keepers[keeper], kind_listed(CLONE_NEWUSER, ids[0]));
+        printf(" %d", kind_listed(CLONE_NEWUSER, ids[1]));
+        kill(child, SIGKILL);
+        if (waitpid(child, NULL, 0) != child) return 8;
+        /* They end a little later. */
+        for (int tries = 0; tries < 200 && (kind_listed(CLONE_NEWUSER, ids[0]) || kind_listed(CLONE_NEWUSER, ids[1])); tries++)
+            usleep(10000);
+        if (!keeper && (gone(fds[0]) || gone(fds[1]))) return 9;
+        printf(", then %d", kind_listed(CLONE_NEWUSER, ids[0]));
+        printf(" %d,", kind_listed(CLONE_NEWUSER, ids[1]));
+        for (unsigned i = 0; i < COUNT(files); i++) say("write", told(write(fds[i], "8192", 4)));
+        if (keeper && ((keeper == 1 ? shmdt(at) : close(table)) || gone(fds[0]) || gone(fds[1]))) return 10;
+        printf(", then");
+        for (unsigned i = 0; i < COUNT(files); i++) {
+            say("write", told(write(fds[i], "8192", 4)));
+            close(fds[i]);
+        }
+        printf("\n");
+        close(own), close(ready[0]), close(ready[1]);
     }
     return 0;
 }
@@ -937,7 +1003,7 @@ int main(int argc, char **argv) {
         missed |= apart(here) | apart(moved) | apart(without_device) | apart(without_network);
         missed |= apart(other_spaces) | apart(other_user) | apart(other_root);
         missed |= apart(later_root) | apart(own_root) | apart(left_root);
-        missed |= apart(unkept) | apart(counted) | apart(attached);
+        missed |= apart(unkept) | apart(counted) | apart(attached) | apart(owned);
     }
     for (unsigned who = 0; who < COUNT(callers); who++)
         for (unsigned part = first; part < end; part++) {

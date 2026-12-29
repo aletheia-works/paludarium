@@ -198,14 +198,14 @@ Once connected:
   ended. In that last case, and where the guest closed the connection with
   the window full, the client first sends what still waits, as the credit
   lets it. It gives up once 30 seconds pass without any credit, counted anew
-  from the end of the run, or 5 minutes after that end: with the rest unsent, it sends `end` for a
-  connection the guest closed, and closes the WebSocket after the run. So
-  neither tells that everything came, and a relay has to credit what it
-  wrote at least every 30 seconds while a peer goes on. As the runtime is
-  disposed of, what waits is dropped, and the client sends neither. Once
-  the WebSocket is closed, the relay ends its TCP stream after what the
-  client sent, for which the peer has 60 seconds, and 30 seconds to end its
-  side once it was sent all of it.
+  from the end of the run, or 5 minutes after that end: with the rest
+  unsent, it sends `end` for a connection the guest closed, and closes the
+  WebSocket after the run. So neither tells that everything came, and a
+  relay has to credit what it wrote at least every 30 seconds while a peer
+  goes on. Disposing of the runtime drops what still waits for credit, and
+  that connection gets neither. Once the WebSocket is closed, the relay
+  ends its TCP stream after what the client sent, for which the peer has 60
+  seconds, and 30 seconds to end its side once it was sent all of it.
   - The relay leaves the closing to the client, so that nothing it sent
     races its close frame (WebKit has dropped such messages). It closes
     first only for a protocol error, a timeout (10 seconds without a

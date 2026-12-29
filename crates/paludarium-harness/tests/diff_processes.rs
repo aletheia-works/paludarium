@@ -386,6 +386,9 @@ mod linux {
             SampleRate::save()
         });
         let seconds = if mode == "neighbour-ageing" { 150 } else { 60 };
+        if !in_child() {
+            paludarium_harness::wait_for_icmp_errors();
+        }
         bounded(test, Duration::from_secs(seconds), || {
             let program = dir.join(binary);
             let self_path = program.to_str().unwrap().to_owned();

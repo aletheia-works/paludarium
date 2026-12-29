@@ -2841,9 +2841,9 @@ int main(int argc, char **argv) {
            seconds from its close (FIN_WAIT2, tcp_fin_timeout), then keeps
            its port in TIME_WAIT for 60 seconds from that end. The checks
            sit 10 seconds or more from each change, as Linux's timers run a
-           few seconds late. A socket that stays open gives the port it took
-           up with that TIME_WAIT (tcp_done), but keeps one it bound itself
-           (SOCK_BINDPORT_LOCK) until it closes. The clients are at an
+           few seconds late. A socket that stays open gives the port the
+           kernel chose for it up with that TIME_WAIT (tcp_done), but keeps
+           one its bind named (SOCK_BINDPORT_LOCK) until it closes. The clients are at an
            address of their own: on a real machine another process may take a
            port of 127.0.0.1 as soon as it is free. */
         int port;

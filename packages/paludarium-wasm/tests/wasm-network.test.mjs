@@ -347,8 +347,9 @@ test("after a run a peer is cut off once it takes nothing, whatever it sends", {
   const talk = socket => { const timer = setInterval(() => socket.write("x"), ms / 10); socket.on("close", () => clearInterval(timer)); };
   const [silent, slow, quick, late] = await Promise.all([
     leaves(t, size, ms, socket => { socket.pause(); talk(socket); }),
-    // It takes some all along, for longer than `ms` in all.
-    leaves(t, size, ms, (socket, count) => {
+    // It takes some all along, for longer than its time in all, which is longer than the others' so that it has enough of
+    // it to read what the host still holds once all has gone.
+    leaves(t, 3 * size, 4 * ms, (socket, count) => {
       talk(socket);
       socket.on("data", chunk => { count(chunk); socket.pause(); setTimeout(() => socket.resume(), 4); });
     }),
@@ -359,7 +360,7 @@ test("after a run a peer is cut off once it takes nothing, whatever it sends", {
     }, 4 * ms),
   ]);
   assert.ok(silent.closed && silent.after < 8 * ms && !silent.ended, JSON.stringify(silent));
-  assert.ok(slow.closed && slow.after > 2 * ms && slow.got === size && slow.ended, JSON.stringify(slow));
+  assert.ok(slow.closed && slow.after > 8 * ms && slow.got === 3 * size && slow.ended, JSON.stringify(slow));
   assert.ok(quick.closed && quick.after < 8 * ms && quick.got === size && quick.ended, JSON.stringify(quick));
   assert.ok(late.closed && late.after >= 3.9 * ms && late.after < 8 * ms && late.got < size && !late.ended, JSON.stringify(late));
 });

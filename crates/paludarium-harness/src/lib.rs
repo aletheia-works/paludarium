@@ -124,20 +124,37 @@ fn native_status(status: std::process::ExitStatus) -> Result<ExitStatus, String>
         .ok_or_else(|| format!("unexpected native status {status}"))
 }
 
-/// How long to wait, `uptime` after the machine's start, for the time to pass
-/// at which a new network namespace of Linux sends no ICMP error, as
-/// `/proc/net/snmp`'s `OutRateLimitGlobal` tells. The namespace gets what it
+/// How long to wait, `uptime` after the machine's start, so that no network
+/// namespace a case makes sends its first ICMP error where Linux sends none,
+/// as `/proc/net/snmp`'s `OutRateLimitGlobal` tells. A namespace gets what it
 /// may send by the time since its limiter ran last, which is 0 at first, and
-/// Linux's tick count comes to 0 as it wraps, 300 seconds after the start, or
-/// up to a second more by this clock. A
-/// case that makes one within 5 seconds of its own start keeps clear of it.
+/// Linux's tick count comes to 0 as it wraps, 300 seconds after the start:
+/// 300.39 to 300.46 seconds by this clock, on two machines. The latest first
+/// error of all the cases comes 15 seconds after its case's start.
 #[cfg(any(test, target_os = "linux"))]
 fn until_icmp_errors_go(uptime: Duration) -> Duration {
-    let (from, to) = (Duration::from_secs(294), Duration::from_secs(302));
+    let (from, to) = (Duration::from_secs(280), Duration::from_secs(302));
     if uptime < from {
         return Duration::ZERO;
     }
     to.saturating_sub(uptime)
+}
+
+/// Waits, up to 22 seconds, where a case started now could have Linux send no
+/// first ICMP error in a network namespace of its own. To be called outside
+/// of the case's time limit.
+///
+/// # Panics
+/// When `/proc/uptime` does not tell the time since the machine's start.
+#[cfg(target_os = "linux")]
+#[allow(clippy::panic, reason = "it runs in tests only, which it fails")]
+pub fn wait_for_icmp_errors() {
+    let text = std::fs::read_to_string("/proc/uptime").unwrap_or_default();
+    let uptime = text.split_whitespace().next().map(str::parse);
+    let Some(Ok(uptime)) = uptime else {
+        panic!("no time since the machine's start in /proc/uptime: {text:?}");
+    };
+    std::thread::sleep(until_icmp_errors_go(Duration::from_secs_f64(uptime)));
 }
 
 /// Runs `program` directly on the host with `argv0` and `args`.
@@ -153,12 +170,6 @@ pub fn run_native_within(
     args: &[String],
     limit: Duration,
 ) -> Result<Outcome, String> {
-    #[cfg(target_os = "linux")]
-    if let Ok(text) = std::fs::read_to_string("/proc/uptime")
-        && let Some(Ok(uptime)) = text.split_whitespace().next().map(str::parse)
-    {
-        std::thread::sleep(until_icmp_errors_go(Duration::from_secs_f64(uptime)));
-    }
     let started = Instant::now();
     let mut command = Command::new(program);
     #[cfg(unix)]
@@ -404,8 +415,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_runs_keep_clear_of_the_tick_counts_wrap() {
-        for (uptime, wait) in [(0, 0), (293, 0), (294, 8), (300, 2), (302, 0), (400, 0)] {
+    fn cases_keep_clear_of_the_tick_counts_wrap() {
+        for (uptime, wait) in [(0, 0), (279, 0), (280, 22), (300, 2), (302, 0), (400, 0)] {
             assert_eq!(
                 until_icmp_errors_go(Duration::from_secs(uptime)),
                 Duration::from_secs(wait),

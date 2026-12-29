@@ -436,6 +436,27 @@ pub fn describe_stop(reason: &ExitReason) -> Option<String> {
     })
 }
 
+/// As [`describe_stop`], for a guest that `signal` ended.
+fn describe_end(signal: i32, reason: &ExitReason) -> Option<String> {
+    match *reason {
+        // Only a `userfaultfd` turns a page fault into SIGBUS.
+        ExitReason::PageFault {
+            rip,
+            addr,
+            write,
+            mapped: true,
+            present: false,
+            ..
+        } if signal == paludarium_types::signal::SIGBUS => Some(format!(
+            "{} address {:#x}, a page its userfaultfd has not filled, at {:#x}",
+            if write { "write to" } else { "read of" },
+            addr.0,
+            rip.0
+        )),
+        _ => describe_stop(reason),
+    }
+}
+
 /// The command's exit code for a run result.
 #[must_use]
 pub fn exit_code(result: &Result<ExitStatus, Error>) -> i32 {
@@ -533,7 +554,7 @@ pub fn main_with(
             if let Some(detail) = session
                 .termination_detail()
                 .as_ref()
-                .and_then(describe_stop)
+                .and_then(|reason| describe_end(*number, reason))
             {
                 let _ = writeln!(stderr, "paludarium: {}: {detail}", signal_name(*number));
             }
@@ -798,6 +819,43 @@ mod tests {
             err,
             "paludarium: unimplemented system calls (they returned ENOSYS): 999\n"
         );
+    }
+
+    #[test]
+    fn a_missing_page_of_a_userfaultfd_is_no_protected_address() {
+        use paludarium_types::{GuestAddr, signal};
+        let fault = |write, present| ExitReason::PageFault {
+            rip: GuestAddr(0x10),
+            addr: GuestAddr(0x2000),
+            write,
+            fetch: false,
+            mapped: true,
+            present,
+        };
+        for (number, reason, text) in [
+            (
+                signal::SIGBUS,
+                fault(false, false),
+                "read of address 0x2000, a page its userfaultfd has not filled, at 0x10",
+            ),
+            (
+                signal::SIGBUS,
+                fault(true, false),
+                "write to address 0x2000, a page its userfaultfd has not filled, at 0x10",
+            ),
+            (
+                signal::SIGBUS,
+                fault(true, true),
+                "write to a protected address 0x2000 at 0x10",
+            ),
+            (
+                signal::SIGSEGV,
+                fault(false, false),
+                "read of a protected address 0x2000 at 0x10",
+            ),
+        ] {
+            assert_eq!(describe_end(number, &reason).as_deref(), Some(text));
+        }
     }
 
     #[test]

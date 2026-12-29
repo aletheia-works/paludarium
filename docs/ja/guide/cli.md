@@ -98,6 +98,9 @@ paludarium: SIGILL: cannot run the instruction at 0x5555556e1189 (bytes 41 0f 18
 paludarium: SIGSEGV: read of an unmapped address 0x0 at 0x401000
 ```
 
+シグナルは、フォールト本来のものと違うことがあります。`SIGSEGV: divide error` は 0 での
+除算で、スタックが壊れていて `SIGFPE` のハンドラーに入れなかったものです。
+
 バイト列の先頭が、paludarium が実行できなかった命令です。その後ろは、メモリで
 それに続くバイトです。実装していないシステムコールを呼んだプログラムは `ENOSYS` を
 受け取り、そのまま動き続けることが多いので、`--report-enosys` を付けたときだけ

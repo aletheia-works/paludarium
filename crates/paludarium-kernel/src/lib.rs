@@ -1546,8 +1546,9 @@ pub struct Kernel {
     /// Its thread's faults are refused, for an event to sample each at its
     /// instruction ([`paludarium_mmu::faults::arm`]).
     armed: bool,
-    /// The exception its thread stopped for last, if that stop was one: the
-    /// one a synchronous signal the thread takes from here on is for.
+    /// The exception whose signal waits for its thread, until the thread
+    /// takes it. Another signal that is forced, such as seccomp's SIGSYS,
+    /// has none.
     exception: Option<ExitReason>,
     /// How far its thread runs while a sampling clock counts it or while it
     /// is a deadline task.
@@ -2145,7 +2146,7 @@ impl Kernel {
         }
     }
 
-    /// The fault of `thread` on a page the `userfaultfd` numbered `context`
+    /// The `fault` of `thread` on a page the `userfaultfd` numbered `context`
     /// waits for ([`userfaultfd::fault`]): it waits, or with
     /// `UFFD_FEATURE_SIGBUS` takes SIGBUS (`BUS_ADRERR`), as Linux's
     /// `do_sigbus` sends it for the address.
@@ -2155,6 +2156,7 @@ impl Kernel {
         mem: &AddressSpace,
         context: u64,
         access: userfaultfd::Access,
+        fault: ExitReason,
     ) -> Next {
         self.files.opener.tid = thread.tid;
         memfd::enter(self.group.memlock());
@@ -2210,6 +2212,7 @@ impl Kernel {
                 });
         }
         if sigbus {
+            self.exception = Some(fault);
             signals::queue(
                 &mut thread.state,
                 signals::PendingSignal {
@@ -2691,6 +2694,9 @@ impl Kernel {
                 return next;
             }
             let mut signal = signals::take_pending(&mut thread.state, index);
+            // What ends the process if this signal does: the exception it is
+            // for, also where its handler cannot be entered.
+            let exception = signal.synchronous.then(|| self.exception.take()).flatten();
             // A timer's signal of an earlier setting is dropped as it is
             // taken, before a tracer sees it (`dequeue_signal`).
             if !self.group.delivers(&signal) {
@@ -2727,9 +2733,8 @@ impl Kernel {
                 .get(&signal.number)
                 .copied()
                 .unwrap_or_default();
-            // What ends the process if this signal does: the exception it is
-            // for, also where its handler cannot be entered.
-            let exception = self.exception.filter(|_| signal.synchronous);
+            // Not if the tracer gave a signal of its own.
+            let exception = exception.filter(|_| signal.synchronous);
             if signal.synchronous
                 && (action.handler <= 1
                     || thread.state.signal_mask & (1u64 << (signal.number - 1)) != 0)
@@ -2998,10 +3003,7 @@ impl Kernel {
         }
         // Its sleeps are none of those before it.
         paludarium_host::switches::over();
-        self.exception = match reason {
-            ExitReason::Syscall { .. } | ExitReason::BudgetExhausted { .. } => None,
-            exception => Some(exception),
-        };
+        self.exception = None;
         // A deadline task's waits bring its deadline up to date as it wakes.
         let _deadline = waits::Deadline::enter(
             &self.group,
@@ -3049,7 +3051,7 @@ impl Kernel {
         // for a VMA (`do_user_addr_fault`).
         if let Some(address) = vsyscall::entered(&reason) {
             Self::signalled_fault(thread, address, false);
-            return self.vsyscall(thread, mem, address);
+            return self.vsyscall(thread, mem, address, reason);
         }
         // A fault below a mapping that grows down extends it, and the
         // instruction runs again, as Linux's `lock_mm_and_find_vma` expands
@@ -3086,16 +3088,16 @@ impl Kernel {
             mapped: true,
             ..
         } = reason
-            && let Some((context, reason)) = mem.userfault_for(addr, write, fetch)
+            && let Some((context, missing)) = mem.userfault_for(addr, write, fetch)
         {
             thread.cpu.rip = rip;
             let access = userfaultfd::Access {
                 address: addr.0,
                 write,
                 fetch,
-                reason,
+                reason: missing,
             };
-            return self.userfault(thread, mem, context, access);
+            return self.userfault(thread, mem, context, access, reason);
         }
         // One a sampling event is to see ([`paludarium_mmu::faults::arm`]):
         // the page is brought in, and the samples and signals are those of
@@ -3357,6 +3359,7 @@ impl Kernel {
             _ => None,
         };
         if let Some(fault) = fault {
+            self.exception = Some(reason);
             signals::queue(&mut thread.state, fault);
             return self.checkpoint(thread, mem);
         }

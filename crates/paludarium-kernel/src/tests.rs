@@ -7405,6 +7405,36 @@ mod kernel_faults {
         assert!(after.1 > before.1, "{before:?} {after:?}");
     }
 
+    /// The SIGSEGV an unusable area forces as the thread gets a CPU is for no
+    /// exception, not even one it stopped for last and that was served.
+    #[test]
+    fn an_unusable_rseq_area_is_not_told_as_the_last_fault() {
+        let mut f = fixture();
+        f.mem.write(GuestAddr(DATA), &[0xff; 32]).unwrap();
+        f.mem.write(GuestAddr(DATA + 8), &[0; 8]).unwrap();
+        assert_eq!(f.ret(334, &[DATA, 32, 0, rseq::SIGNATURE]), 0);
+        assert_eq!(f.kernel.enter_cpu(&mut f.thread, &f.mem), Next::Resume);
+        // A MAP_GROWSDOWN page, and the one below it.
+        let top = 0x6000_0000;
+        assert_eq!(f.ret(9, &[top, 4096, 3, 0x132, u64::MAX, 0]), top);
+        let below = ExitReason::PageFault {
+            rip: GuestAddr(DATA),
+            addr: GuestAddr(top - 8),
+            write: true,
+            fetch: false,
+            mapped: false,
+            present: false,
+        };
+        assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, below), Next::Resume);
+        f.mem.unmap(GuestAddr(DATA), 0x1000).unwrap();
+        f.thread.state.rseq_notify = true;
+        assert_eq!(
+            f.kernel.enter_cpu(&mut f.thread, &f.mem),
+            Next::Exit(ExitStatus::Signaled(11))
+        );
+        assert_eq!(f.kernel.group.exception(), None);
+    }
+
     /// The thread's own faults, the kernel's for it and those through
     /// `get_user_pages`.
     fn all_counts(f: &Fixture) -> [u64; 3] {

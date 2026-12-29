@@ -108,6 +108,10 @@ paludarium: SIGILL: cannot run the instruction at 0x5555556e1189 (bytes 41 0f 18
 paludarium: SIGSEGV: read of an unmapped address 0x0 at 0x401000
 ```
 
+The signal can be another than the fault's own: `SIGSEGV: divide error` is a
+division by zero whose `SIGFPE` handler could not be entered, as the stack was
+bad.
+
 The bytes begin with the instruction paludarium could not run; the rest is
 what follows it in memory. A program that calls an unimplemented system call
 gets `ENOSYS` and often carries on, so nothing is printed unless you ask with

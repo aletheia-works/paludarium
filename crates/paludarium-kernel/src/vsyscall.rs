@@ -64,7 +64,8 @@ fn call(address: u64) -> Option<u64> {
 }
 
 impl Kernel {
-    /// `thread` runs `address` of the page, as Linux's `emulate_vsyscall`:
+    /// `thread` runs `address` of the page, for which it stopped with `stop`,
+    /// as Linux's `emulate_vsyscall`:
     /// the entry's call goes through seccomp, whose filters see `address` as
     /// the instruction's, but makes no system call's stops; then the thread
     /// goes on at its caller, with `rax` the result. No entry, a stack that
@@ -74,17 +75,18 @@ impl Kernel {
         thread: &mut Thread,
         mem: &AddressSpace,
         address: u64,
+        stop: ExitReason,
     ) -> Next {
         thread.cpu.rip = GuestAddr(address);
         let Some(number) = call(address) else {
-            return self.vsyscall_fault(thread, mem, None);
+            return self.vsyscall_fault(thread, mem, stop, None);
         };
         let mut caller = [0; 8];
         if mem
             .read(GuestAddr(thread.cpu.gpr[reg::RSP]), &mut caller)
             .is_err()
         {
-            return self.vsyscall_fault(thread, mem, None);
+            return self.vsyscall_fault(thread, mem, stop, None);
         }
         let caller = u64::from_le_bytes(caller);
         // `write_ok_or_segv`: the pointers of the call that lie past user
@@ -99,7 +101,7 @@ impl Kernel {
             at.checked_add(size)
                 .is_none_or(|end: u64| end > TASK_SIZE_MAX)
         }) {
-            return self.vsyscall_fault(thread, mem, Some(bad));
+            return self.vsyscall_fault(thread, mem, stop, Some(bad));
         }
         thread.state.ptrace.orig_rax = number;
         thread.cpu.gpr[reg::RAX] = Errno::ENOSYS.to_syscall_return();
@@ -125,7 +127,7 @@ impl Kernel {
                 let result = self.vsyscall_call(thread, mem, number);
                 // "With a real vsyscall, page faults cause SIGSEGV."
                 if result == Errno::EFAULT.to_syscall_return() {
-                    return self.vsyscall_fault(thread, mem, None);
+                    return self.vsyscall_fault(thread, mem, stop, None);
                 }
                 thread.cpu.gpr[reg::RAX] = result;
                 Self::vsyscall_return(thread, caller);
@@ -259,11 +261,12 @@ impl Kernel {
     }
 
     /// SIGSEGV at the entry: from the kernel, or for a pointer `bad` past
-    /// user space, as a write to it faults.
+    /// user space, as a write to it faults. `stop` is the entry's.
     fn vsyscall_fault(
         &mut self,
         thread: &mut Thread,
         mem: &AddressSpace,
+        stop: ExitReason,
         bad: Option<u64>,
     ) -> Next {
         // SEGV_MAPERR, with the error code of a user write.
@@ -271,6 +274,7 @@ impl Kernel {
             Some(addr) => (1, addr, 14, 6),
             None => (signals::SI_KERNEL, 0, 0, 0),
         };
+        self.exception = Some(stop);
         signals::queue(
             &mut thread.state,
             signals::PendingSignal {

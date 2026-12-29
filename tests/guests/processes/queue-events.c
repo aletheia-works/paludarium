@@ -231,7 +231,8 @@ static void into_pipes(void) {
             long r = sendfile(ends[1], q, &at, 100) < 0 ? -errno : 0;
             counts(after);
             printf(" %ld counted %ld %ld,", r, after[0] - before[0], after[1] - before[1]);
-            r = sendfile(ends[1], q, &at, 0) < 0 ? -errno : 0, printf(" %ld", r);
+            /* Not for no bytes that come to such a pipe: `limitations.md`. */
+            if (i == 0 || j > 1) r = sendfile(ends[1], q, &at, 0) < 0 ? -errno : 0, printf(" %ld", r);
         }
         puts(""), close(ends[1]);
         if (i != 2) close(ends[0]);

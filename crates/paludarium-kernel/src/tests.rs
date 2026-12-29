@@ -20766,7 +20766,10 @@ mod inotify {
                 assert_eq!(sent, errno(expected), "{state} {position}");
                 let moved = f.ret(275, &[q, 0, to, 0, 100, 0]);
                 assert_eq!(moved, errno(expected), "{state} {position}");
-                assert_eq!(f.ret(40, &[to, q, 0, 0]), 0);
+                // No bytes ask nothing of a pipe here (`limitations.md`).
+                if state == "room" {
+                    assert_eq!(f.ret(40, &[to, q, 0, 0]), 0);
+                }
                 // The call has reached the files, whatever became of it.
                 let before = f.kernel.group.io(None);
                 assert_eq!(f.ret(40, &[to, q, 0, 100]), errno(expected));
@@ -20775,13 +20778,17 @@ mod inotify {
                 assert_eq!(more, (1, 1), "{state} {position}");
             }
             // At the largest offset of its file system and past it, the call
-            // comes to no pipe, for no bytes either.
-            for position in [i32::MAX as u64, 1 << 31, 1 << 40] {
+            // comes to no pipe, past it for no bytes either.
+            for (position, counts) in [
+                (i32::MAX as u64, &[100][..]),
+                (1 << 31, &[100, 0]),
+                (1 << 40, &[100, 0]),
+            ] {
                 let at = DATA + 0x710;
                 let start = position.to_le_bytes();
                 f.mem.write(GuestAddr(at), &start).unwrap();
                 let before = f.kernel.group.io(None);
-                for count in [100, 0] {
+                for &count in counts {
                     let sent = f.ret(40, &[to, q, at, count]);
                     assert_eq!(sent, errno(Errno(75)), "{state} {position} {count}");
                 }

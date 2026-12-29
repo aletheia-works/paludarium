@@ -7774,8 +7774,9 @@ fn send(
     }
     let pipe = crate::sockets::pipe(&output);
     let queue = crate::mqueue::is_queue(&*input);
-    // The largest offset of its file system, before the output is looked at.
-    if queue && from >= crate::mqueue::MAX_NON_LFS {
+    // Nothing is past the largest offset of its file system, before the output
+    // is looked at.
+    if queue && from + count > crate::mqueue::MAX_NON_LFS && from >= crate::mqueue::MAX_NON_LFS {
         return Err(Errno::EOVERFLOW);
     }
     // do_splice_direct refuses O_APPEND; a pipe output does not use it.
@@ -7789,7 +7790,7 @@ fn send(
     // A queue has no `splice_read`, which a pipe is asked for its readers and
     // room before ([`splice::file_to_pipe`]).
     if queue {
-        // The call counts whatever its splice returns.
+        // The call counts whatever this splice returns.
         crate::io_accounting::reached();
     }
     if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {

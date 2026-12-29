@@ -20443,6 +20443,184 @@ mod inotify {
         assert_eq!(f.ret(3, &[fd]), 0);
         assert_eq!(told(&mut f, own), (vec![], vec![0x4000_0010]));
     }
+    /// One instance that watches a queue and its directory hears the end of an
+    /// unlinked queue before the directory loses its name, or at the last close.
+    #[test]
+    fn a_queue_nothing_has_open_ends_before_its_name_goes() {
+        let mut f = fixture();
+        let on = f.ret(INIT1, &[IN_NONBLOCK]);
+        let directory = put(&f, DATA + 0x400, b"/dev/mqueue");
+        let path = put(&f, DATA + 0x500, b"/dev/mqueue/told");
+        let name = put(&f, DATA + 0x600, b"told");
+        assert_eq!(f.ret(ADD, &[on, directory, 0xfff]), 1);
+        for (wd, by_path, open) in [(2, false, false), (3, true, false), (4, false, true)] {
+            let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+            assert_eq!(f.ret(ADD, &[on, path, 0xfff]), wd);
+            if !open {
+                assert_eq!(f.ret(3, &[q]), 0);
+            }
+            events(&mut f, on);
+            let gone = if by_path {
+                f.ret(87, &[path])
+            } else {
+                f.ret(241, &[name])
+            };
+            assert_eq!(gone, 0);
+            if open {
+                assert_eq!(f.ret(3, &[q]), 0);
+            }
+            let told: Vec<_> = events(&mut f, on).iter().map(|e| (e.0, e.1)).collect();
+            let wd = wd as i32;
+            let expected = if open {
+                vec![
+                    (wd, 0x4),
+                    (1, 0x200),
+                    (1, 0x8),
+                    (wd, 0x8),
+                    (wd, 0x400),
+                    (wd, 0x8000),
+                ]
+            } else {
+                vec![(wd, 0x4), (wd, 0x400), (wd, 0x8000), (1, 0x200)]
+            };
+            assert_eq!(told, expected, "{by_path} {open}");
+        }
+    }
+    /// A queue has one device, however it is opened and looked at and wherever
+    /// it is mounted for the caller, and its watches hear of it there.
+    #[test]
+    fn a_queue_is_on_the_device_of_its_file_system_for_everyone() {
+        for pivoted in [false, true] {
+            let mut f = fixture();
+            let on = f.ret(INIT1, &[IN_NONBLOCK]);
+            let paths = [
+                &b"/dev/mqueue"[..],
+                b"told",
+                b"tmpfs",
+                b"proc",
+                b"/tmp/new",
+                b"/tmp/new/queues",
+                b"/tmp/new/proc",
+                b"/tmp/new/old",
+                b"/old",
+                b"/",
+            ];
+            let at: Vec<u64> = (0..).map(|i| DATA + 0x400 + i * 0x20).take(10).collect();
+            for (at, path) in at.iter().zip(paths) {
+                put(&f, *at, path);
+            }
+            let [
+                directory,
+                name,
+                tmpfs,
+                proc,
+                new,
+                queues,
+                new_proc,
+                old,
+                gone,
+                root,
+            ] = at[..]
+            else {
+                unreachable!()
+            };
+            let out = DATA + 0x800;
+            let device = |f: &mut Fixture, call: u64, of: u64| {
+                assert_eq!(f.ret(call, &[of, out]), 0, "{call} {pivoted}");
+                let mut bytes = [0; 8];
+                f.mem.read(GuestAddr(out), &mut bytes).unwrap();
+                u64::from_le_bytes(bytes)
+            };
+            let own = device(&mut f, 4, directory);
+            assert_eq!(f.ret(ADD, &[on, directory, 0xfff]), 1);
+            // CLONE_NEWNS, a bind mount elsewhere, and none at its own place
+            // in a new root.
+            assert_eq!(f.ret(83, &[new, 0o755]), 0);
+            assert_eq!(f.ret(272, &[0x20000]), 0);
+            assert_eq!(f.ret(165, &[0, root, 0, 1 << 14 | 1 << 18, 0]), 0);
+            assert_eq!(f.ret(165, &[tmpfs, new, tmpfs, 0, 0]), 0);
+            for path in [queues, new_proc, old] {
+                assert_eq!(f.ret(83, &[path, 0o755]), 0);
+            }
+            assert_eq!(f.ret(165, &[directory, queues, 0, 0x1000, 0]), 0);
+            assert_eq!(f.ret(165, &[proc, new_proc, proc, 0, 0]), 0);
+            let queues = if pivoted {
+                assert_eq!(f.ret(155, &[new, old]), 0);
+                assert_eq!(f.ret(80, &[root]), 0);
+                assert_eq!(f.ret(166, &[gone, 2]), 0);
+                "/queues"
+            } else {
+                "/tmp/new/queues"
+            };
+            // The first queue there is.
+            let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+            let masks = |f: &mut Fixture, on: u64| -> Vec<u32> {
+                events(f, on).iter().map(|e| e.1).collect()
+            };
+            assert_eq!(masks(&mut f, on), [0x100, 0x20], "{pivoted}");
+            assert_eq!(device(&mut f, 5, q), own);
+            let at = put(&f, DATA + 0x900, queues.as_bytes());
+            assert_eq!(device(&mut f, 4, at), own);
+            for name in [format!("/proc/self/fd/{q}"), format!("{queues}/told")] {
+                for flags in [0o10_000_000, 0] {
+                    let case = format!("{name} {flags:o} {pivoted}");
+                    let at = put(&f, DATA + 0x900, name.as_bytes());
+                    assert_eq!(device(&mut f, 4, at), own, "{case}");
+                    let fd = f.ret(2, &[at, flags, 0]);
+                    assert_eq!(device(&mut f, 5, fd), own, "{case}");
+                    let link = put(&f, DATA + 0x940, format!("/proc/self/fd/{fd}").as_bytes());
+                    assert_eq!(device(&mut f, 4, link), own, "{case}");
+                    for watched in [at, link] {
+                        let one = f.ret(INIT1, &[IN_NONBLOCK]);
+                        assert_eq!(f.ret(ADD, &[one, watched, 0xfff]), 1);
+                        assert!(f.ret(17, &[q, BUF, 64, 0]) > 0);
+                        assert_eq!(masks(&mut f, one), [0x1], "{case}");
+                        assert_eq!(f.ret(3, &[one]), 0);
+                    }
+                    assert_eq!(f.ret(3, &[fd]), 0);
+                }
+            }
+        }
+    }
+    /// A read of a queue ends with its status line, whatever a truncate made
+    /// of its size: none past it touches the buffer.
+    #[test]
+    fn a_read_of_a_queue_ends_with_its_line() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x600, b"told");
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        let file = put(&f, DATA + 0x400, b"/tmp/out");
+        let to = f.ret(2, &[file, 0o102, 0o600]);
+        let ends = DATA + 0x700;
+        assert_eq!(f.ret(22, &[ends]), 0);
+        let mut pair = [0; 8];
+        f.mem.read(GuestAddr(ends), &mut pair).unwrap();
+        let pipe = u64::from(pair[4]);
+        let line = f.ret(17, &[q, BUF, 0x1000, 0]);
+        assert!((50..80).contains(&line), "{line}");
+        // A page no one mapped.
+        let bad: u64 = 0x7000_0000;
+        for size in [80, 0, 10, 1000] {
+            assert_eq!(f.ret(77, &[q, size, 0]), 0);
+            for (offset, left) in [(0, line), (10, line - 10), (line, 0), (100, 0), (5000, 0)] {
+                assert_eq!(
+                    f.ret(17, &[q, BUF, 0x1000, offset]),
+                    left,
+                    "{size} {offset}"
+                );
+                let part = [bad.to_le_bytes(), 64u64.to_le_bytes()].concat();
+                f.mem.write(GuestAddr(DATA + 0x740), &part).unwrap();
+                let fault = if left == 0 { 0 } else { errno(Errno::EFAULT) };
+                assert_eq!(f.ret(17, &[q, bad, 64, offset]), fault, "{size} {offset}");
+                let vector = f.ret(295, &[q, DATA + 0x740, 1, offset, 0]);
+                assert_eq!(vector, fault, "{size} {offset}");
+            }
+            // It has no `splice_read`.
+            assert_eq!(f.ret(40, &[to, q, 0, 100]), errno(Errno::EINVAL));
+            assert_eq!(f.ret(40, &[to, q, 0, 0]), 0);
+            assert_eq!(f.ret(275, &[q, 0, pipe, 0, 100, 2]), errno(Errno::EINVAL));
+        }
+    }
     /// A system call holds the file another thread closes meanwhile: its read
     /// is told, and then the close as the call ends.
     #[test]

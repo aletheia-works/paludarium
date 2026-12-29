@@ -2944,7 +2944,8 @@ still follow 7.0 and are moving to master
   pseudo-terminals of `poll` and `select` alone, and for other calls as soon
   as they let go of the file, and such a call's own event may be lost or go
   to the file that took the number;
-  and of the files the kernel makes in `/proc` and `/dev`, a `truncate` by a
+  and of the files the kernel makes in `/proc` and `/dev`, but for
+  `/dev/mqueue` and the queues in it, a `truncate` by a
   path and a change of the mode, the owner or the times tell no watch, where
   Linux tells the file's and its directory's (`IN_MODIFY`, `IN_ATTRIB`, or
   `IN_ACCESS` for the access time alone).
@@ -3061,8 +3062,8 @@ still follow 7.0 and are moving to master
 - **File leases, in part**: delegations (`F_GETDELEG` and `F_SETDELEG`) are
   `EINVAL`.
 - **fanotify, in part**: being implemented: of the files the kernel makes in
-  `/proc` and `/dev`, a group hears only of reads and writes, by a mark on the
-  file itself, and a group that reports descriptors gets `ENOENT` as it reads the
+  `/proc` and `/dev`, a group hears only of reads and writes, and of the end of
+  a message queue (`FAN_DELETE_SELF`), by a mark on the file itself, and a group that reports descriptors gets `ENOENT` as it reads the
   event, where Linux gives it the file. `FAN_PRE_ACCESS` is `EOPNOTSUPP` (no file system here
   allows it), and `FAN_FS_ERROR` never comes, as no file system here
   reports errors. Linux's ext4 reports them, and since 7.0 its XFS, Btrfs,

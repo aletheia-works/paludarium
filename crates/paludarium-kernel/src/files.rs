@@ -158,6 +158,10 @@ pub struct Files {
     pub(crate) dev_nodes: Arc<crate::devices::Changes>,
     /// The queues `/dev/mqueue` shows, whose root a walk there searches.
     pub(crate) mqueue_root: crate::mqueue::Queues,
+    /// The device of the message queue file system, as the machine made it at
+    /// its start: whoever asks, wherever it is mounted for them and whatever
+    /// covers it.
+    pub(crate) mqueue_device: u64,
     /// The modes and owners root gave `/proc`'s system-wide files, shared as
     /// `dev_nodes` is.
     pub(crate) proc_nodes: Arc<crate::proc_nodes::Nodes>,
@@ -623,6 +627,8 @@ impl Default for Files {
         );
         let readiness = Arc::default();
         released_to_notifiers(&first_mounts, &caches, &readiness);
+        let space = Space::new(lower, Arc::clone(&first_mounts), &caches);
+        let mqueue_device = space.namespaced.device(b"/dev/mqueue");
         let files = Self {
             readiness,
             terminal_size: None,
@@ -631,6 +637,7 @@ impl Default for Files {
             devpts,
             dev_nodes: Arc::default(),
             mqueue_root: crate::mqueue::Queues::default(),
+            mqueue_device,
             proc_nodes: Arc::default(),
             dev_names: paludarium_vfs::GeneratedBacking(dev_names),
             proc_super,
@@ -638,11 +645,7 @@ impl Default for Files {
             shmem_charges,
             aux_clocks,
             sys,
-            space: Arc::new(Mutex::new(Space::new(
-                lower,
-                Arc::clone(&first_mounts),
-                &caches,
-            ))),
+            space: Arc::new(Mutex::new(space)),
             first_mounts,
             fds: Arc::new(Mutex::new(BTreeMap::new())),
             table: Arc::new(Table::new()),
@@ -5337,10 +5340,18 @@ fn watched_device(c: &Context<'_>, path: &Route, follow: bool) -> u64 {
             Some(directory.join(&path[at + 1..]))
         })
     };
-    match place {
-        Some(place) => device_at(c, &place, false),
-        None => device_at(c, path, follow),
+    let (place, follow) = match place {
+        Some(place) => (place, false),
+        None => (path.clone(), follow),
+    };
+    // The queues' file system answers for its own, wherever it is mounted for
+    // the caller; another file system's `mqueue` directory is not one of them.
+    if crate::mqueue::is_place(&place)
+        && let Ok(Some((_, device, _))) = generated_stat(c, &place, follow)
+    {
+        return device;
     }
+    device_at(c, &place, follow)
 }
 /// `faccessat2(dirfd, path, mode, flags)`: with the real IDs, as Linux's
 /// `access_override_creds` gives them, or the filesystem ones with
@@ -7060,12 +7071,15 @@ fn most_bytes(file: &Arc<dyn FileHandle>) -> u64 {
     }
 }
 /// Where reads of a regular file stop: at its size, but for /proc's files,
-/// which say 0 as Linux's do and end where their `read` does, and a message
-/// queue's, whose size a truncate sets and nothing else.
+/// which say 0 as Linux's do and end where their `read` does, and at the end
+/// of a message queue's status line, whose size a truncate sets and nothing
+/// else.
 fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
+    if let Some(end) = crate::mqueue::end_of_line(&**file) {
+        return end;
+    }
     if file.as_any().is_some_and(|file| {
-        file.is::<crate::mqueue::QueueFile>()
-            || file.is::<crate::proc::PagemapFile>()
+        file.is::<crate::proc::PagemapFile>()
             || file.is::<crate::proc::MemFile>()
             || crate::sysctl::is_file(file)
             || crate::seq::is_file(file)
@@ -7766,7 +7780,8 @@ fn send(
         return Ok(0);
     }
     let source = input.stat()?;
-    if source.mode & 0o170000 != REGULAR {
+    // A queue has no `splice_read`.
+    if source.mode & 0o170000 != REGULAR || crate::mqueue::is_queue(&*input) {
         return Err(Errno::EINVAL);
     }
     let count = count.min(read_limit(&input, &source).saturating_sub(from));
@@ -10766,6 +10781,9 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
     }
     if is_namespace(d) {
         return crate::namespaces::DEVICE;
+    }
+    if let Some(device) = crate::mqueue::device(&*d.file) {
+        return device;
     }
     if let Some(told) = &d.told {
         return told.device();
@@ -20180,13 +20198,13 @@ fn known_stat(
         }
         Some(crate::devices::Entry::Mqueue) => Ok(Some((
             crate::mqueue::mounted_root_stat(c),
-            device(c, path),
+            c.files.mqueue_device,
             BLOCK_SIZE,
         ))),
         Some(crate::devices::Entry::Queue) => {
             let name = crate::mqueue::mounted_name(path).ok_or(Errno::ENOENT)?;
             let stat = crate::mqueue::mounted_stat(c, name)?;
-            Ok(Some((stat, device(c, path), BLOCK_SIZE)))
+            Ok(Some((stat, c.files.mqueue_device, BLOCK_SIZE)))
         }
         Some(
             entry @ (crate::devices::Entry::Pts | crate::devices::Entry::Ptmx { devpts: true }),

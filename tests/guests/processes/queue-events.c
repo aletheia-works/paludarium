@@ -1,7 +1,8 @@
 /* What inotify's watches of the message queue file system hear, compared with
    Linux: on the queue and on its directory, of what is done with it by
    mq_open and its kind and by its path. Of the directory's events those of
-   these queues are shown, and its own. */
+   these queues are shown, and its own. Its mounts are in a namespace of its own,
+   and it does nothing where it gets none. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,13 +13,17 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define AT "/dev/mqueue"
+#define MQUEUE_MAGIC 0x19800202
 #define ONE AT "/queue-events"
 #define TWO AT "/queue-events-2"
 static int on_it = -1, on_directory;
@@ -51,13 +56,105 @@ static void watch(const char *path) { watch_for(path, IN_ALL_EVENTS); }
 static void unwatch(void) { close(on_it), on_it = -1; }
 static struct mq_attr small = {.mq_maxmsg = 2, .mq_msgsize = 8};
 static long opened(const char *name, int flags) { return syscall(SYS_mq_open, name, flags, 0600, &small); }
+static void stops(const char *what) { printf("no place to work in, %s: %d\n", what, errno), fflush(stdout), _exit(0); }
+/* A watch of the queue and one of its directory in one instance, whose events
+   are of one order. */
+static void in_one(int kept_open, int by_path) {
+    char events[4096] __attribute__((aligned(8)));
+    int on = inotify_init1(IN_NONBLOCK), q = opened("queue-events", O_RDWR | O_CREAT);
+    int directory = inotify_add_watch(on, AT, IN_ALL_EVENTS), queue = inotify_add_watch(on, ONE, IN_ALL_EVENTS);
+    if (!kept_open) close(q);
+    read(on, events, sizeof events);
+    long r = by_path ? unlink(ONE) : syscall(SYS_mq_unlink, "queue-events");
+    printf("  %s, open %d: %d %d %ld:", by_path ? "unlink" : "mq_unlink", kept_open, directory > 0, queue > 0, r);
+    if (kept_open) close(q);
+    ssize_t n = read(on, events, sizeof events);
+    for (char *at = events; n > 0 && at < events + n;) {
+        struct inotify_event *e = (struct inotify_event *)at;
+        if (e->wd == queue) printf(" queue %#x", e->mask);
+        else if (e->len && strcmp(e->name, "queue-events") == 0) printf(" directory %#x", e->mask);
+        at += sizeof *e + e->len;
+    }
+    puts(""), close(on);
+}
+static long bytes_read(int q, void *to, size_t length, long at) {
+    long r = pread(q, to, length, at);
+    return r < 0 ? -errno : r;
+}
+static void reads(void) {
+    static const long sizes[] = {-1, 0, 10, 1000}, offsets[] = {0, 10, 60, 61, 79, 80, 100, 5000};
+    char b[256];
+    int q = opened("queue-events", O_RDWR | O_CREAT), to = open("/tmp/queue-out", O_RDWR | O_CREAT, 0600), ends[2];
+    void *none = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (to < 0 || none == MAP_FAILED || pipe(ends)) stops("a file");
+    for (int i = 0; i < 4; i++) {
+        if (sizes[i] >= 0) ftruncate(q, sizes[i]);
+        printf("  size %ld:", sizes[i]);
+        for (int j = 0; j < 8; j++) {
+            long r = bytes_read(q, b, sizeof b, offsets[j]), bad = bytes_read(q, none, 64, offsets[j]);
+            printf(" %ld %ld", r, bad);
+        }
+        long r = sendfile(to, q, NULL, 100) < 0 ? -errno : 0;
+        printf(", sendfile %ld", r);
+        r = sendfile(to, q, NULL, 0) < 0 ? -errno : 0, printf(" %ld", r);
+        r = splice(q, NULL, ends[1], NULL, 100, SPLICE_F_NONBLOCK) < 0 ? -errno : 0, printf(", splice %ld", r);
+        off_t at = lseek(q, 0, SEEK_CUR);
+        printf(", at %ld\n", (long)at);
+    }
+    close(q), close(to), close(ends[0]), close(ends[1]), unlink(ONE);
+}
+/* The queue file system elsewhere, and for a new root none at its own place,
+   for one who then makes a queue. */
+static void elsewhere(int pivoted) {
+    struct stat own, st;
+    char name[64], link[64], before[4096] __attribute__((aligned(8)));
+    const char *queues = pivoted ? "/queues" : "/tmp/new/queues";
+    printf("elsewhere, %s\n", pivoted ? "in a new root" : "beside its own place"), fflush(stdout);
+    if (!pivoted) {
+        if (mkdir("/tmp/new", 0755) || mount("none", "/tmp/new", "tmpfs", 0, NULL)) stops("/tmp/new");
+        if (mkdir("/tmp/new/queues", 0755) || mount(AT, "/tmp/new/queues", NULL, MS_BIND, NULL)) stops("a bind mount");
+        if (mkdir("/tmp/new/proc", 0755) || mount("none", "/tmp/new/proc", "proc", 0, NULL)) stops("/proc");
+        if (mkdir("/tmp/new/old", 0755)) stops("a new root");
+    } else if (syscall(SYS_pivot_root, "/tmp/new", "/tmp/new/old") || chdir("/") || umount2("/old", MNT_DETACH)) stops("pivot_root");
+    stat(queues, &own);
+    while (read(on_directory, before, sizeof before) > 0);
+    long r = opened("queue-events", O_RDWR | O_CREAT);
+    int q = r;
+    told("made", r);
+    int no = fstat(q, &st);
+    printf("  fstat %d %d", no, st.st_dev == own.st_dev);
+    snprintf(name, sizeof name, "%s/queue-events", queues);
+    no = stat(name, &st), printf(", stat %d %d\n", no, st.st_dev == own.st_dev);
+    for (int i = 0; i < 4; i++) {
+        if (i < 2) sprintf(name, "/proc/self/fd/%d", q);
+        else snprintf(name, sizeof name, "%s/queue-events", queues);
+        int fd = open(name, i % 2 ? O_RDONLY : O_PATH);
+        no = fstat(fd, &st);
+        printf("  %s, %s: %d %d\n", i < 2 ? "by its link" : "by its path", i % 2 ? "O_RDONLY" : "O_PATH", no, st.st_dev == own.st_dev);
+        sprintf(link, "/proc/self/fd/%d", fd);
+        for (int j = 0; j < 2; j++) {
+            on_it = inotify_init1(IN_NONBLOCK);
+            r = inotify_add_watch(on_it, j ? link : name, IN_ALL_EVENTS);
+            printf("  watched %d", r > 0);
+            r = pread(q, link + 32, 16, 0), told("pread", r), unwatch();
+        }
+        r = close(fd), told("closed", r);
+    }
+    r = close(q), told("closed", r);
+    r = syscall(SYS_mq_unlink, "queue-events"), told("mq_unlink", r);
+}
 int main(void) {
     char b[64];
     long r;
     int fd, q;
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
     signal(SIGUSR1, SIG_IGN);
-    mkdir(AT, 0755), mount("none", AT, "mqueue", 0, NULL);
+    if (unshare(CLONE_NEWNS)) stops("unshare");
+    if (mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL)) stops("private mounts");
+    if (mount("none", "/tmp", "tmpfs", 0, "mode=1777")) stops("/tmp");
+    struct statfs there;
+    if (statfs(AT, &there)) stops(AT);
+    if (there.f_type != MQUEUE_MAGIC && mount("none", AT, "mqueue", 0, NULL)) stops("mqueue");
     unlink(ONE), unlink(TWO);
     on_directory = inotify_init1(IN_NONBLOCK);
     if (inotify_add_watch(on_directory, AT, IN_ALL_EVENTS) < 0) printf("no watch: %d\n", errno);
@@ -203,6 +300,11 @@ int main(void) {
     r = chmod(AT, st.st_mode & 07777), told("chmod", r);
     r = utimensat(AT_FDCWD, AT, NULL, 0), told("utimensat", r);
     unwatch();
+    puts("in one instance");
+    in_one(0, 0), in_one(0, 1), in_one(1, 0), in_one(1, 1);
+    puts("reads");
+    reads();
+    elsewhere(0), elsewhere(1);
     puts("end");
     return 0;
 }

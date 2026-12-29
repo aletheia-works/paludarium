@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 const O_ACCMODE: u32 = 3;
 const O_CREAT: u32 = 0o100;
@@ -206,8 +206,6 @@ struct Table {
     /// The root's permission bits: sticky and anyone's to write (01777)
     /// until a `chmod` of `/dev/mqueue` changes them.
     mode: AtomicU32,
-    /// Whom its queues tell ([`Heard::of`]).
-    heard: OnceLock<Arc<Heard>>,
 }
 
 impl Default for Table {
@@ -219,7 +217,6 @@ impl Default for Table {
             root: Default::default(),
             mtime: AtomicI64::new(0),
             mode: AtomicU32::new(0o1777),
-            heard: OnceLock::new(),
         }
     }
 }
@@ -479,7 +476,7 @@ pub(crate) struct Queue {
     count: Arc<AtomicUsize>,
     charges: Arc<Charges>,
     charged: (Vec<(Account, u64)>, u64),
-    heard: Arc<Heard>,
+    heard: Heard,
 }
 
 /// Whom what is done with a queue, or with the root of its file system, is
@@ -492,23 +489,11 @@ struct Heard {
 }
 
 impl Heard {
-    /// That of `queues`, whose device is looked up once, as a queue made must
-    /// not wait for a lookup: that of the kernel's own mount, whatever covers
-    /// it now.
-    fn of(c: &Context<'_>, queues: &Queues) -> Arc<Self> {
-        if let Some(heard) = queues.0.heard.get() {
-            return Arc::clone(heard);
-        }
-        let own = c.files.namespaced().kernels_own_device(b"/dev/mqueue");
-        let heard = Arc::new(Self {
+    fn of(c: &Context<'_>, queues: &Queues) -> Self {
+        Self {
             caches: Arc::clone(&c.files.caches),
-            device: own.unwrap_or_default(),
+            device: c.files.mqueue_device,
             mounted: Arc::ptr_eq(&queues.0, &c.processes.mqueue_mount.0),
-        });
-        // One found where it is not mounted is not kept.
-        match own {
-            Some(_) => Arc::clone(queues.0.heard.get_or_init(|| heard)),
-            None => heard,
         }
     }
     /// The root as the directory of the queue `name`, if it is mounted.
@@ -520,6 +505,12 @@ impl Heard {
     fn made(&self, name: &[u8]) {
         if self.caches.notify.watching() {
             self.caches.notify.made_name(self.directory(name));
+        }
+    }
+    /// The queue `name` was unlinked (`fsnotify_delete`).
+    fn unlinked(&self, name: &[u8]) {
+        if self.caches.notify.watching() {
+            self.caches.notify.made_name_gone(self.directory(name));
         }
     }
     /// A change of the root (`fsnotify_change`).
@@ -618,6 +609,15 @@ impl Queue {
                 mask,
                 (opened, !self.linked.load(Ordering::SeqCst)),
             );
+        }
+    }
+    /// Tells the queue's own watches that a name of it went
+    /// (`fsnotify_link_count`).
+    fn tell_unlinked(&self) {
+        let notify = &self.heard.caches.notify;
+        if notify.watching() {
+            let file = (self.heard.device, &self.stat());
+            notify.made_event(None, file, false, crate::inotify::ATTRIB, (false, false));
         }
     }
     fn changed(&self, state: &mut State) {
@@ -1042,7 +1042,8 @@ fn open_in(
     let queue = Arc::new(create(c, queues, name, mode, attr)?);
     names.insert(name.to_vec(), Arc::clone(&queue));
     queues.0.stamp(now(c));
-    drop(names);
+    // Still under the lock of the names, as Linux's root is locked: the last
+    // event of a name tells whether it is there.
     queue.heard.made(name);
     Ok(queue)
 }
@@ -1100,7 +1101,7 @@ fn create(
         uid: AtomicU32::new(credentials.fsuid),
         gid: AtomicU32::new(credentials.fsgid),
         mode: AtomicU32::new(mode),
-        inode: crate::files::anonymous_inode(),
+        inode: own_inode(),
         mtime: AtomicI64::new(created),
         size: AtomicU64::new(FILENT_SIZE as u64),
         state: Mutex::default(),
@@ -1147,18 +1148,21 @@ fn unlink_in(c: &Context<'_>, queues: &Queues, name: &[u8]) -> Result<u64, Errno
     if let Some(queue) = names.remove(name) {
         queue.linked.store(false, Ordering::SeqCst);
         queues.0.stamp(now(c));
-        drop(names);
-        let heard = &queue.heard;
-        if heard.caches.notify.watching() {
-            heard
-                .caches
-                .notify
-                .made_unlinked(heard.directory(name), (heard.device, &queue.stat()));
-        }
+        // Under the lock of the names, as in [`open_in`]. One that nothing has
+        // open ends before its directory hears of it.
+        queue.tell_unlinked();
+        let heard = Heard::of(c, queues);
+        drop(queue);
+        heard.unlinked(name);
     }
     Ok(0)
 }
 
+/// Whether `path` is `/dev/mqueue` or in it.
+pub(crate) fn is_place(path: &[u8]) -> bool {
+    path.strip_prefix(b"/dev/mqueue")
+        .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+}
 /// The name a path under `/dev/mqueue` gives, where the first IPC
 /// namespace's `mqueue` filesystem is mounted, as systemd mounts it when
 /// Linux boots.
@@ -1201,7 +1205,7 @@ pub(crate) struct MountedRoot {
     position: Mutex<u64>,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
     status: crate::files::StatusFlags,
-    heard: Arc<Heard>,
+    heard: Heard,
 }
 
 impl MountedRoot {
@@ -1361,6 +1365,13 @@ fn empty(c: &Context<'_>, file: &Arc<dyn FileHandle>) {
     open.truncated.store(told, Ordering::SeqCst);
 }
 const MOUNTED_ROOT_INODE: u64 = 1;
+/// The inode number of a new queue, which is never its root's.
+fn own_inode() -> u64 {
+    match crate::files::anonymous_inode() {
+        MOUNTED_ROOT_INODE => crate::files::anonymous_inode(),
+        inode => inode,
+    }
+}
 
 /// The status of the queue `/dev/mqueue/<name>` names (`ENOENT` for none).
 pub(crate) fn mounted_stat(c: &Context<'_>, name: &[u8]) -> Result<FileStat, Errno> {
@@ -1412,6 +1423,20 @@ pub(crate) fn truncated(c: &Context<'_>, file: &dyn FileHandle) {
 /// Whether `file` is a queue's, whose filesystem `statfs` reports.
 pub(crate) fn is_queue(file: &dyn FileHandle) -> bool {
     file.as_any().is_some_and(|any| any.is::<QueueFile>())
+}
+/// The device of `file` if it is a queue or the root of their file system,
+/// however it was opened.
+pub(crate) fn device(file: &dyn FileHandle) -> Option<u64> {
+    let any = file.as_any()?;
+    any.downcast_ref::<QueueFile>()
+        .map(|file| &file.queue.heard)
+        .or_else(|| any.downcast_ref::<MountedRoot>().map(|root| &root.heard))
+        .map(|heard| heard.device)
+}
+/// Where a read of the queue `file` ends: with its status line as it is now.
+pub(crate) fn end_of_line(file: &dyn FileHandle) -> Option<u64> {
+    let file = file.as_any()?.downcast_ref::<QueueFile>()?;
+    Some(file.queue.line(&file.space).len() as u64)
 }
 
 /// `/dev/mqueue`'s entries: `.`, `..` (`/dev`, inode `parent`), then the

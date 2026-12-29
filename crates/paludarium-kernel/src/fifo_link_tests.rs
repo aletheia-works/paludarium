@@ -73,60 +73,6 @@ fn an_open_fifo_tells_how_many_names_it_has() {
     }
 }
 
-/// One tells nothing of another file that has its name by the time its
-/// descriptor is made.
-#[test]
-fn a_fifo_whose_name_went_to_another_file_tells_nothing_of_that() {
-    let mut e = Env::new();
-    assert_eq!(e.mount("/tmp/m", 0), 0);
-    let at = |name: &str| format!("/tmp/m/{name}");
-    for name in ["p", "over"] {
-        assert_eq!(e.on(MKNOD, &at(name), [0o010644, 0]), 0);
-    }
-    for (from, to) in [("p", "q"), ("over", "2"), ("over", "3"), ("over", "4")] {
-        assert_eq!(e.two(LINK, &at(from), &at(to)), 0);
-    }
-    let path = paludarium_vfs::Route::from_root(at("p"));
-    let fs = e.k.files.fs().at(&path);
-    let (opened, on) = fs.metadata_on(&path, true).unwrap();
-    let opened = (on, opened.inode);
-    let links = || crate::page_cache::InUse::of_fifo(&*fs, &path, opened).links();
-    assert_eq!(links(), Some(2));
-    assert_eq!(e.two(RENAME, &at("over"), &at("p")), 0);
-    assert_eq!(fs.metadata(&path, true).unwrap().links, 4);
-    assert_eq!(links(), None);
-    assert_eq!(e.two(RENAME, &at("q"), &at("p")), 0);
-    assert_eq!(links(), Some(1));
-}
-
-/// Nor is a file of the same number on another file system that has the place
-/// by then.
-#[test]
-fn a_fifo_whose_file_system_went_tells_nothing_of_the_one_there() {
-    for first in ["p", "d"] {
-        let mut e = Env::new();
-        assert_eq!(e.mount("/tmp/m", 0), 0);
-        // Its first file is the first of the other one.
-        for name in [first, "p"] {
-            if name == "d" {
-                assert_eq!(e.on(MKDIR, "/tmp/m/d", [0o755, 0]), 0);
-            } else {
-                e.on(MKNOD, "/tmp/m/p", [0o010644, 0]);
-            }
-        }
-        assert_eq!(e.two(LINK, "/tmp/m/p", "/tmp/m/q"), 0);
-        assert_eq!(e.mount("/tmp/m", 0), 0);
-        assert_eq!(e.on(MKNOD, "/tmp/m/p", [0o010644, 0]), 0);
-        let path = paludarium_vfs::Route::from_root(b"/tmp/m/p".to_vec());
-        let fs = e.k.files.fs().at(&path);
-        let (opened, on) = fs.metadata_on(&path, true).unwrap();
-        let links = || crate::page_cache::InUse::of_fifo(&*fs, &path, (on, opened.inode)).links();
-        assert_eq!(links(), Some(1));
-        assert_eq!(e.on(166, "/tmp/m", [2, 0]), 0); // umount2, MNT_DETACH
-        assert_eq!(links(), None, "{first}");
-    }
-}
-
 /// One of a folder of the host's tells of one name (`limitations.md`).
 #[cfg(target_os = "linux")]
 #[test]

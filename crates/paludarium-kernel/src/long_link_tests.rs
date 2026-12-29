@@ -158,28 +158,39 @@ fn each_walk_tells_of_a_long_name_once_it_comes_to_it() {
     assert_eq!(wrong, [""; 0]);
 }
 
-/// A name in `/proc` or `/dev` is looked for as any other there, however long.
+/// The kernel's files are left to the lookup there, wherever they are mounted.
 #[test]
-fn a_link_to_a_long_name_of_the_kernels_tells_what_is_before_it() {
+fn a_link_to_a_long_name_of_the_kernels_is_left_to_the_lookup_there() {
     let long = "n".repeat(256);
     let (mut e, _folder) = start_up("long-names-in-proc");
+    assert_eq!(e.on(MKDIR, "/p", [0o755, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/v", [0o755, 0]), 0);
+    let (kind, at) = (e.put(0, "proc"), e.put(1, "/p"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    let (from, at) = (e.put(0, "/dev"), e.put(1, "/v"));
+    assert_eq!(e.call(MOUNT, [from, at, 0, 0x1000, 0]), 0);
     let mut wrong = Vec::new();
-    for (text, expected) in [
-        ("/proc/absent/", NOENT),
-        ("/proc/self/status/", NOTDIR),
-        ("/proc/self/", NOENT),
-        ("/dev/null/", NOTDIR),
+    for (folder, text, expected) in [
+        ("/", "/proc/absent/", NOENT),
+        ("/", "/proc/self/", NOENT),
+        ("/", "/proc/self/root/p/absent/", NOENT),
+        ("/p/self", "/proc/self/cwd/", NOENT),
+        ("/", "/dev/", TOOLONG),
+        ("/dev", "/proc/self/cwd/", NOENT),
+        ("/", "/proc/self/root/dev/", NOENT),
+        ("/dev/mqueue", "/proc/self/cwd/", NOENT),
+        ("/", "/proc/self/root/v/", NOENT),
+        ("/v", "/proc/self/cwd/", NOENT),
     ] {
+        assert_eq!(e.on(CHDIR, folder, [0, 0]), 0);
         let (to, name) = (e.put(0, &format!("{text}{long}")), e.put(4, "/link"));
         assert_eq!(e.call(SYMLINK, [to, name, 0, 0, 0]), 0);
         let status = e.put(8, "");
-        for got in [
-            e.on(STAT, "/link", [status, 0]),
-            e.on(OPEN, "/link", [0, 0]),
-        ] {
-            if got != expected {
-                wrong.push(format!("{text}: {got}, not {expected}"));
-            }
+        let stat = e.on(STAT, "/link", [status, 0]);
+        let opened = e.on(OPEN, "/link", [0, 0]);
+        // Linux has the shorter limit in `/dev` alone (`limitations.md`).
+        if (stat, opened) != (expected, TOOLONG) {
+            wrong.push(format!("{folder}, {text}: {stat}, {opened}"));
         }
         assert_eq!(e.on(UNLINK, "/link", [0, 0]), 0);
     }

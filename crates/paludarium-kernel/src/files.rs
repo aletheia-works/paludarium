@@ -16861,7 +16861,7 @@ fn open_path(
         // A FIFO opens as the pipe every opener of the node shares, except
         // with O_PATH, which takes only its path.
         if flags & O_PATH == 0
-            && let Ok((node, on)) = c.files.fs().metadata_on(p, flags & O_NOFOLLOW == 0)
+            && let Ok(node) = c.files.fs().metadata(p, flags & O_NOFOLLOW == 0)
             && node.mode & 0o170000 == 0o010000
         {
             const O_DIRECTORY: u32 = 0o200000;
@@ -16872,10 +16872,7 @@ fn open_path(
                 return Err(Errno::ENOTDIR);
             }
             let key = (device(c, p), node.inode);
-            return Ok((
-                crate::fifo::open(c, p, (key, on), &node, flags)?,
-                p.to_vec(),
-            ));
+            return Ok((crate::fifo::open(c, p, key, &node, flags)?, p.to_vec()));
         }
         let open = |c: &mut Context<'_>| {
             crate::leases::breaking(c, flags, |c| {
@@ -16886,10 +16883,6 @@ fn open_path(
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
-                // No file has so long a name: the walk tells what is wrong first.
-                if has_long_name(&target) && Generated::of(&target).mounted() {
-                    generated_stat(c, &target, true)?.ok_or(Errno::ENOENT)?;
-                }
                 let on = mount_reached(c, None, &target, None, flags);
                 let _held = may_write_generated(c, &target, flags, on.as_deref())?;
                 if REOPENED.with_borrow(Option::is_none) && on.is_some() {
@@ -17904,11 +17897,8 @@ fn generated_target_as(
         b"" => target, // The root.
         name => target.prefix(name.len()),
     };
-    // The walk came to it ([`ends_before_long`]).
-    if !Generated::of(&target).mounted()
-        && (target.rsplit(|&b| b == b'/').next()).is_some_and(|name| name.len() > NAME_MAX)
-    {
-        return Err(Errno::ENAMETOOLONG);
+    if let Some(error) = ends_before_long(&c.files.fs(), &target) {
+        return Err(error);
     }
     if slash {
         let linked = crate::devices::through_link(&target);
@@ -18052,36 +18042,47 @@ fn past_magic_link(c: &Context<'_>, path: Vec<u8>) -> Result<Option<(Vec<u8>, us
 }
 /// The longest name a file can have.
 const NAME_MAX: usize = 255;
-/// Whether `path` has a name longer than a file's.
-fn has_long_name(path: &[u8]) -> bool {
-    path.split(|&b| b == b'/').any(|name| name.len() > NAME_MAX)
-}
 /// The error of a walk of `path`, a link's text in it, if that has a name too long
 /// for a file: the walk's own where it ends before it comes to that. None for a
 /// last name with a slash after it that the walk comes to, as an open that may
-/// make a file tells of the slash first (`EISDIR`), nor for one in `/proc` or
-/// `/dev`, whose own lookup tells.
+/// make a file tells of the slash first (`EISDIR`), nor for a walk that ends in a
+/// mount of the kernel's files, wherever that is, whose own lookup tells.
 fn ends_before_long(fs: &Walks, path: &Route) -> Option<Errno> {
-    if !has_long_name(path) || Generated::of(path).mounted() {
+    if path
+        .split(|&b| b == b'/')
+        .all(|name| name.len() <= NAME_MAX)
+    {
         return None;
     }
-    let mut before = 0;
+    let (mut end, mut kernels) = (0, false);
     for name in path.split(|&b| b == b'/') {
         if name.len() > NAME_MAX {
-            break;
+            if kernels {
+                return None;
+            }
+            let slashed = path.ends_with(b"/");
+            let last = !crate::permissions::trimmed(&path[end..]).contains(&b'/');
+            return (!slashed || !last).then_some(Errno::ENAMETOOLONG);
         }
-        before += name.len() + 1;
-    }
-    let before = before.min(path.len());
-    let slashed = path.ends_with(b"/");
-    let last = !crate::permissions::trimmed(&path[before..]).contains(&b'/');
-    match fs.metadata(&path.prefix(before), true) {
-        Ok(stat) if stat.mode & 0o170000 == DIRECTORY => {
-            (!slashed || !last).then_some(Errno::ENAMETOOLONG)
+        end = (end + name.len() + 1).min(path.len());
+        if name.is_empty() && end > 1 {
+            continue;
         }
-        Ok(_) => Some(Errno::ENOTDIR),
-        Err(error) => Some(error),
+        let before = path.prefix(end);
+        let found = fs.metadata(&before, true);
+        // Where it ends, or the folder that a missing name is looked for in.
+        if found.is_ok() {
+            let mount = fs.held_mount(&before, true);
+            kernels = mount.is_none_or(|mount| mount.kernels_root().is_some());
+        }
+        let error = match found {
+            Ok(stat) if stat.mode & 0o170000 == DIRECTORY => continue,
+            Ok(_) => Errno::ENOTDIR,
+            Err(error) => error,
+        };
+        return (!kernels).then_some(error);
     }
+    None
 }
 /// Where `p` leads when a symbolic link on the way goes into `/dev` or
 /// `/proc` ([`into_generated`]), jumping through the links there

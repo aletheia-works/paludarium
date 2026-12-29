@@ -2487,18 +2487,20 @@ still follow 7.0 and are moving to master
   that changes a name or an attribute (`unlink`, `mkdir`, `rename`, `chmod`) may
   still do so just after the mount became read-only, where Linux's holds write
   access to the mount until it is through; so may an open of a message queue.
-  An open of a program to run whose name is replaced just as it is looked up can
-  keep the new file in use, and a FIFO whose name is gone or leads to another file
-  by then says that it has one name.
+  An open of a FIFO, or of a program to run, whose
+  name is replaced just as it is looked up can keep the new file in use; the FIFO
+  then tells how many names that one has.
   These are being implemented.
   A path with a name longer than 255 bytes is `ENAMETOOLONG` at once, where
   Linux first comes to what is wrong before that name (`ENOENT`, `ENOTDIR`), as
-  a walk through a symbolic link does here, but for a call that makes or removes
-  a name below a link through `/proc/self/cwd`. A `stat` through such a link
-  to a second one, whose text has the long name, gives `ENOENT` where Linux gives
-  `ENAMETOOLONG`. Under a `chroot`, a path that would go up by `..` past its root
-  gives `ENAMETOOLONG` at once through a link too, and can follow more than 40
-  links (`ELOOP` on Linux). These are being implemented.
+  a walk through a symbolic link does here on an ordinary file system. Through a
+  link to such a name in `/proc` or `/dev`, or in another mount of what they show,
+  the error may be another than Linux's (`ENAMETOOLONG` for `ENOENT` or `ENOTDIR`,
+  or `ENOENT` for `ENOTDIR` or `ENAMETOOLONG`), and so it may for a call that makes
+  or removes a name below a link through `/proc/self/cwd`, for a `stat` through such
+  a link to a second one whose text has the long name, and under a `chroot`, where a
+  path goes up by `..` past its root. Such a path can also follow more than 40 links
+  (`ELOOP` on Linux). These are being implemented.
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.

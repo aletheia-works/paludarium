@@ -108,11 +108,10 @@ impl InUse {
     pub(crate) fn links(&self) -> Option<u64> {
         self.file.as_ref().map(paludarium_vfs::KeptFile::links)
     }
-    /// [`Self::at`] of the FIFO `found` (its device and inode) at `path`, also on a
-    /// file system from start-up, as its pipe tells of the file ([`Self::links`]):
-    /// without the file where `path` leads to another one by now.
-    pub(crate) fn of_fifo(fs: &dyn FileSystem, path: &[u8], found: (u64, u64)) -> Self {
-        let file = fs.file_itself(path, true).filter(|file| file.is(found));
+    /// [`Self::at`] of the FIFO at `path`, also on a file system from start-up,
+    /// as its pipe tells of the file ([`Self::links`]).
+    pub(crate) fn of_fifo(fs: &dyn FileSystem, path: &[u8]) -> Self {
+        let file = fs.file_itself(path, true);
         Self {
             file,
             ..Self::at(fs, path)

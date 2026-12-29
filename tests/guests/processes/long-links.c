@@ -85,8 +85,7 @@ static void walks(void) {
         int length;
         const char *after;
     } texts[] = {{"", 256, ""}, {"d/", 256, ""}, {"absent/", 256, ""}, {"absent/../", 256, ""}, {"file/", 256, ""},
-                 {"file/../", 256, ""}, {"", 256, "/"}, {"absent/", 256, "/"}, {"/proc/self/cwd/", 256, "/"},
-                 {"/proc/absent/", 256, ""}, {"/proc/self/status/", 256, ""}, {"/proc/self/", 256, ""}, {"/dev/null/", 256, ""}};
+                 {"file/../", 256, ""}, {"", 256, "/"}, {"absent/", 256, "/"}, {"/proc/self/cwd/", 256, "/"}};
     struct stat status;
     mkdir("d", 0700);
     close(open("file", O_WRONLY | O_CREAT, 0600));

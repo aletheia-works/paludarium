@@ -490,13 +490,8 @@ impl FileSystem for MemFs {
     }
     fn file_itself(&self, path: &[u8], follow: bool) -> Option<KeptFile> {
         let t = lock(&self.tree);
-        let inode = t.resolve(path, follow).ok()?;
-        let node = t.node(inode).ok()?;
-        Some(KeptFile {
-            device: None,
-            inode,
-            node,
-        })
+        let node = t.node(t.resolve(path, follow).ok()?).ok()?;
+        Some(KeptFile { node })
     }
     fn open_holding(
         &self,

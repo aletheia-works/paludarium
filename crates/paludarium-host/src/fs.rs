@@ -1136,6 +1136,127 @@ mod tests {
     }
 
     /// A file and a filesystem that have only the methods they must have.
+    #[test]
+    fn a_waiter_asks_once_on_its_queue_until_it_looks() {
+        let (queue, watchers) = (Arc::new(WokenQueue::default()), WakeWatchers::default());
+        let asked = || {
+            let mut asked = vec![(9, 9)];
+            queue.take(&mut asked);
+            asked
+        };
+        // Nobody watches yet: neither a look nor a wake-up finds a waiter.
+        assert!(!watchers.watched());
+        watchers.look();
+        watchers.woke(wake_key::INPUT);
+        watchers.woke_all_newest_first();
+        let waiter = Arc::new(FirstWakes::queued_on(&queue, (3, 1), wake_key::INPUT));
+        watchers.add(&waiter);
+        assert!(watchers.watched() && !waiter.asked());
+        assert_eq!(asked(), []);
+        // Two changes ask once, and a look is no wake-up.
+        watchers.look();
+        watchers.look();
+        assert!(waiter.asked());
+        assert_eq!((asked(), waiter.get()), (vec![(3, 1)], None));
+        // Taken from the queue, but its waiter has not begun to look.
+        watchers.look();
+        assert_eq!(asked(), []);
+        waiter.looking();
+        assert!(!waiter.asked());
+        // Room to write is nothing it waits for, so no wake-up, but it looks.
+        watchers.woke_with(wake_key::OUTPUT, || 5);
+        assert_eq!((asked(), waiter.get()), (vec![(3, 1)], None));
+        waiter.looking();
+        watchers.woke_with(wake_key::INPUT, || 7);
+        watchers.woke_with(wake_key::INPUT, || 8);
+        assert_eq!((asked(), waiter.get()), (vec![(3, 1)], Some(7)));
+        assert_eq!((waiter.take(), waiter.take()), (Some(7), None));
+        // One that is gone is forgotten at the next wake-up.
+        drop(waiter);
+        watchers.woke(wake_key::INPUT);
+        assert!(!watchers.watched());
+        assert_eq!(asked(), []);
+    }
+
+    #[test]
+    fn a_full_queue_keeps_each_watched_waiter_once() {
+        let queue = Arc::new(WokenQueue::default());
+        for key in [(2, 0), (1, 0), (2, 0), (3, 0)] {
+            FirstWakes::queued_on(&queue, key, wake_key::INPUT).ask();
+        }
+        let mut asked = Vec::new();
+        queue.trim(4, |_| false);
+        assert_eq!(queue.0.lock().unwrap().len(), 4, "no more than the most");
+        queue.trim(3, |&(fd, _)| fd != 3);
+        queue.take(&mut asked);
+        assert_eq!(asked, [(1, 0), (2, 0)]);
+    }
+
+    #[test]
+    fn a_waiter_in_anothers_place_hears_in_its_turn_and_the_newest_first_where_asked() {
+        // A count of its own, so that no other test's wake-ups come between.
+        let _one = MACHINES.lock().unwrap_or_else(PoisonError::into_inner);
+        let clock = WakeClock::new(Arc::new(Clocked::default()));
+        std::thread::spawn(move || {
+            WakeClock::enter(&clock);
+            let watchers = WakeWatchers::default();
+            let queue = Arc::new(WokenQueue::default());
+            let waiter = |fd| FirstWakes::queued_on(&queue, (fd, 0), wake_key::INPUT);
+            let (first, last) = (Arc::new(waiter(1)), Arc::new(waiter(2)));
+            watchers.add(&first);
+            watchers.add(&last);
+            // Waits for something else from now on, where the first stood.
+            let again = Arc::new(waiter(3).instead_of(&first));
+            watchers.add(&again);
+            drop(first);
+            let mut asked = Vec::new();
+            watchers.woke_all();
+            queue.take(&mut asked);
+            assert_eq!(asked, [(3, 0), (2, 0)]);
+            assert_eq!(again.take(), last.take(), "one wake-up, one time");
+            again.looking();
+            last.looking();
+            watchers.woke_all_newest_first();
+            queue.take(&mut asked);
+            assert_eq!(asked, [(2, 0), (3, 0)]);
+            let (newest, oldest) = (last.get().unwrap(), again.get().unwrap());
+            assert!(newest < oldest, "{newest} {oldest}");
+            // Heard already: the time stays, though both look again.
+            watchers.woke_all_newest_first();
+            assert_eq!((last.get(), again.get()), (Some(newest), Some(oldest)));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_waiter_told_of_one_way_hears_that_way_and_what_has_no_key() {
+        let watchers = WakeWatchers::default();
+        let waiter = Arc::new(FirstWakes::of(wake_key::INPUT | wake_key::OUTPUT));
+        watchers.add_ways(&waiter, wake_key::SOCKET_OUTPUT);
+        watchers.woke_with(wake_key::SOCKET_INPUT, || 3);
+        assert_eq!(waiter.take(), None);
+        watchers.woke_with(wake_key::SOCKET_OUTPUT, || 4);
+        assert_eq!(waiter.take(), Some(4));
+        watchers.woke_with(wake_key::ALL, || 5);
+        assert_eq!(waiter.take(), Some(5));
+    }
+
+    #[test]
+    fn an_access_mode_lets_a_description_read_write_both_or_neither() {
+        let lets = |flags| (lets_read(flags), lets_write(flags));
+        assert_eq!(
+            [0, 1, 2, 3].map(lets),
+            [(true, false), (false, true), (true, true), (false, false)]
+        );
+        let has = |of: Operations| (of.has(false), of.has(true));
+        assert_eq!(has(Operations::Both), (true, true));
+        assert_eq!(has(Operations::Read), (true, false));
+        assert_eq!(has(Operations::Write), (false, true));
+        assert_eq!(has(Operations::Neither), (false, false));
+        assert_eq!(has(Operations::Refusing), (true, true));
+    }
+
     struct BareFile;
     struct BareFs;
     impl FileHandle for BareFile {
@@ -1214,6 +1335,45 @@ mod tests {
         assert_eq!(file.read_at(0, &mut [0; 4]), Err(Errno::ENODEV));
         assert_eq!(file.write_at(0, b"x"), Err(Errno::ENODEV));
         assert_eq!(file.zero_range(0, 1), Err(Errno(95))); // EOPNOTSUPP
+        assert_eq!(file.write_at_unappended(0, b"x"), Err(Errno::ENODEV));
+        assert_eq!(file.write_back(0, b"x"), Err(Errno::ENODEV));
+        assert_eq!(file.with_xattrs(&mut |_| ()), Err(Errno::EOPNOTSUPP));
+        assert_eq!(file.with_attributes(&mut |_| ()), Err(Errno::EOPNOTSUPP));
+        // ENXIO, on the mount the descriptor's link leads to too.
+        assert!(!file.reopens());
+        assert_eq!(file.reopen(0).err(), Some(Errno(6)));
+        assert_eq!(file.reopen_on(0, &()).err(), Some(Errno(6)));
+    }
+
+    #[test]
+    fn a_file_without_the_optional_methods_has_nothing_to_tell_or_to_hold() {
+        let file = BareFile;
+        assert_eq!(file.operations(), Operations::Both);
+        assert!(file.opened_to_read() && !file.opened_to_write());
+        assert!(!file.refuses_past_end());
+        assert!(file.write_lock().is_none() && file.position_lock().is_none());
+        // It wakes nobody, so an epoll asks it each time.
+        assert!(!file.keyed_wakeups() && !file.tells_every_change());
+        assert!(!file.watch_wakes(&Arc::new(FirstWakes::of(wake_key::INPUT))));
+        file.catch_up();
+        // It is on no mount and has no name.
+        assert_eq!((file.dentry_path(), file.detached_name()), (None, None));
+        assert_eq!((file.mount_device(), file.mount_held()), (None, None));
+        assert_eq!((file.mount_superblock(), file.mount_flags()), (None, None));
+        assert_eq!((file.mount_statfs(), file.left_mount()), (None, None));
+        assert!(file.mount_copy().is_none() && !file.out_of_mount());
+        assert_eq!(file.file_system(), None);
+        // Nobody is told of what is done to it, and nobody can lease it.
+        assert!(!file.notify_event(1) && !file.leasable());
+        file.notify_change(1);
+        assert_eq!((file.empties(), file.empty()), (false, Ok(())));
+        assert_eq!(file.kept_open_flags(), 0);
+        // Its pages are not counted or placed, and take no memory's limit.
+        assert_eq!(file.cached_pages(0, 1), 0);
+        assert!(!file.shmem_pages() && !file.huge_placement());
+        assert_eq!((file.allocate(0, 1), file.charge(0, 1)), (Ok(()), Ok(())));
+        file.uncharge(0, 1);
+        assert_eq!(file.fault(0, 0, None), Ok(()));
     }
 
     #[test]
@@ -1238,5 +1398,26 @@ mod tests {
         assert_eq!(fs.set_mode(b"/a", 0o644), Err(Errno::EPERM));
         assert_eq!(fs.set_owner(b"/a", true, None, None), Err(Errno::EPERM));
         assert_eq!(fs.set_times(b"/a", true, None, Some(1)), Err(Errno::EPERM));
+        assert_eq!(fs.make_socket(b"/s", 0), Err(Errno::EPERM));
+        assert_eq!(fs.make_fifo(b"/p", 0), Err(Errno::EPERM));
+        assert_eq!(fs.tmpfile(b"/", 0, 0).err(), Some(Errno(95))); // EOPNOTSUPP
+        assert_eq!(fs.link_file(&BareFile, b"/f"), Err(Errno::ENOENT));
+        let nothing = fs.with_xattrs(b"/a", true, &mut |_| ());
+        assert_eq!(nothing, Err(Errno::EOPNOTSUPP));
+        let nothing = fs.with_attributes(b"/a", true, &mut |_| ());
+        assert_eq!(nothing, Err(Errno::EOPNOTSUPP));
+        // A rename with no flags is the plain one; it knows no flag.
+        assert_eq!(fs.rename_with(b"/a", b"/e", 0), Ok(()));
+        assert_eq!(fs.rename_with(b"/a", b"/e", 1), Err(Errno::EINVAL));
+        // Names are what they are, from its root.
+        assert_eq!(
+            (fs.root(), fs.follow_link(b"/c")),
+            (&b"/"[..], Ok(Vec::new()))
+        );
+        assert_eq!(
+            (fs.walk_end(b"/a", true), fs.listed_name(b"/a")),
+            (None, None)
+        );
+        assert!(!fs.takes_spellings(b"/a"));
     }
 }

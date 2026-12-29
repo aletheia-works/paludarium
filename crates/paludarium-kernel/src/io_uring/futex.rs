@@ -22,7 +22,7 @@ use paludarium_types::Errno;
 
 use super::{
     CancelKey, Deferred, Done, ECANCELED, End, Hashed, Node, Polls, Request, Ring, Work, add_work,
-    cancel_matches, downcast, int_at, live_rings, tracked, u16_at, u32_at, u64_at,
+    cancel_matches, downcast, fail_request, int_at, live_rings, tracked, u16_at, u32_at, u64_at,
 };
 use crate::futex::{Futexes, Waiter, Word};
 use crate::syscalls::Context;
@@ -129,8 +129,8 @@ impl Waiting {
                 post: true,
                 extra: None,
                 ltimeout: request.ltimeout,
-                worker: false,
                 next: Vec::new(),
+                worker: false,
             },
             held: std::mem::take(&mut self.held),
             rest: chain,
@@ -241,15 +241,10 @@ pub(super) fn wake(c: &Context<'_>, futex: &Futex) -> (i32, bool) {
 /// `EINVAL`, and fails with what they fail with. Else it waits with them,
 /// holding `held`, until a wake takes one ([`complete_woken`]) or it is
 /// cancelled.
-pub(super) fn wait(
-    c: &mut Context<'_>,
-    ring: &Ring,
-    chain: Vec<Request>,
-    held: Vec<Arc<Node>>,
-) -> Option<(Vec<Request>, Errno)> {
+pub(super) fn wait(c: &mut Context<'_>, ring: &Ring, chain: Vec<Request>, held: Vec<Arc<Node>>) {
     let request = &chain[0];
     let Work::Futex(futex) = &request.work else {
-        return None;
+        return;
     };
     let (words, vector) = match &**futex {
         Futex::Word { word, .. } => (std::slice::from_ref(word), false),
@@ -265,7 +260,8 @@ pub(super) fn wait(
         Ok(waiters) => waiters,
         Err(e) => {
             ring.state().held.extend(held);
-            return Some((chain, e));
+            fail_request(ring, chain, e);
+            return;
         }
     };
     let hashed = Hashed {
@@ -293,7 +289,6 @@ pub(super) fn wait(
     // A wake may have come since the waiters were queued, from a thread
     // whose checkpoint did not see the wait yet.
     complete_woken(polls);
-    None
 }
 
 /// The futex waits that a wake took go on, each as task work of the thread

@@ -12230,274 +12230,93 @@ mod io_uring {
         submit(&mut f, 1);
         assert_eq!(taken(&mut f), 1);
         // With IORING_REGISTER_EVENTFD_ASYNC only a worker's completions
-        // count, and this one is the thread's.
+        // count, and a plain no-op goes to none.
         assert_eq!(f.ret(427, &[r.fd, UNREGISTER_EVENTFD, 0, 0]), 0);
         assert_eq!(f.ret(427, &[r.fd, REGISTER_EVENTFD_ASYNC, arg, 1]), 0);
         submit(&mut f, 1);
         assert_eq!(count(&mut f), errno(Errno::EAGAIN));
     }
 
-    /// What an eventfd registered with `IORING_REGISTER_EVENTFD_ASYNC`
-    /// counted for the entries of `sqes`, submitted at once, and the entries'
-    /// `user_data` in the order they completed.
-    fn told_of_workers(setup: u32, sqes: &[[u8; 64]]) -> (u64, Vec<u64>) {
-        let mut f = fixture();
-        let r = ring_with(&mut f, setup);
+    /// What an eventfd registered with `opcode` counts for `sqes`, submitted at
+    /// once to a ring set up with `setup` whose queue has room for `room`.
+    fn told(opcode: u64, setup: u32, room: u32, sqes: &[[u8; 64]]) -> u64 {
+        told_in(&mut fixture(), opcode, setup, room, sqes)
+    }
+
+    fn told_in(f: &mut Fixture, opcode: u64, setup: u32, room: u32, sqes: &[[u8; 64]]) -> u64 {
+        let r = ring_with(f, setup);
+        for slot in 0..8 - room {
+            push(f, &r, slot & 3, &nop(1, 0, 0, 0, 0));
+            assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS, 0, 0]), 1);
+        }
         let (arg, value) = (DATA + 0x300, DATA + 0x310);
         let efd = f.ret(290, &[0, 0x800]);
         f.mem
             .write(GuestAddr(arg), &(efd as u32).to_le_bytes())
             .unwrap();
-        // The name of no file.
-        f.mem.write(GuestAddr(DATA + 0x400), b"none\0").unwrap();
-        assert_eq!(f.ret(427, &[r.fd, 7, arg, 1]), 0);
-        for (slot, sqe) in (0u32..).zip(sqes) {
-            push(&mut f, &r, slot, sqe);
+        assert_eq!(f.ret(427, &[r.fd, opcode, arg, 1]), 0);
+        for (slot, sqe) in (8 - room..).zip(sqes) {
+            push(f, &r, slot & 3, sqe);
         }
         let n = sqes.len() as u64;
-        assert_eq!(f.ret(426, &[r.fd, n, n, GETEVENTS, 0, 0]), n);
-        let done = reap(&mut f, &r).into_iter().map(|(data, _)| data).collect();
-        let counted = if f.ret(0, &[efd, value, 8]) == 8 {
-            u64::from_le_bytes(bytes(&f, value, 8).try_into().unwrap())
-        } else {
-            0
-        };
-        (counted, done)
+        assert_eq!(f.ret(426, &[r.fd, n, 0, GETEVENTS, 0, 0]), n);
+        match f.ret(0, &[efd, value, 8]) {
+            8 => u64::from_le_bytes(bytes(f, value, 8).try_into().unwrap()),
+            _ => 0,
+        }
     }
 
-    /// The counts of a run of Linux 7.4, whose workers complete the requests
-    /// made to run there, and with `IOSQE_IO_DRAIN` those prepared after one
-    /// that drains, but not that one. The counts with
-    /// `IORING_SETUP_DEFER_TASKRUN` are this kernel's own: workers add
-    /// completions to the thread's task work, of which the first counts, and
-    /// Linux counts another if the thread runs between them.
+    /// `IORING_REGISTER_EVENTFD_ASYNC` counts the completions a worker surely
+    /// posts on Linux, as the guest `uring_worker` shows for one at a time,
+    /// and not those left out (`docs/guide/limitations.md`), such as a
+    /// drain's; `IORING_REGISTER_EVENTFD` counts a batch once, whoever runs
+    /// it.
     #[test]
-    fn an_async_eventfd_is_told_of_the_completions_of_workers() {
+    fn an_async_eventfd_counts_what_a_worker_surely_completes() {
         const DRAIN: u8 = 1 << 1;
         const LINK: u8 = 1 << 2;
         const ASYNC: u8 = 1 << 4;
-        const DEFER: u32 = 1 << 12 | 1 << 13;
-        let rows: &[(&[u8], u64, u64)] = &[
-            (&[0], 0, 0),
-            (&[ASYNC], 1, 1),
-            (&[DRAIN], 0, 1),
-            (&[DRAIN, 0], 1, 2),
-            (&[DRAIN, ASYNC], 1, 2),
-            (&[0, DRAIN], 0, 1),
-            (&[DRAIN, DRAIN], 0, 2),
-            (&[DRAIN | LINK, 0], 1, 2),
-            (&[LINK, DRAIN], 0, 2),
-            (&[DRAIN | LINK, ASYNC], 1, 2),
-            (&[ASYNC | LINK, 0], 2, 1),
-            (&[ASYNC | LINK, LINK, 0], 3, 1),
-            (&[LINK, ASYNC], 1, 1),
-            (&[LINK, 0], 0, 0),
-            (&[LINK, LINK, DRAIN], 0, 2),
-            (&[LINK, LINK, LINK, DRAIN], 0, 2),
-            (&[LINK, LINK, DRAIN, 0], 0, 3),
-            (&[ASYNC | LINK, DRAIN], 0, 2),
-            (&[ASYNC, ASYNC, ASYNC], 3, 1),
-        ];
-        for &(flags, plain, deferred) in rows {
-            let sqes: Vec<[u8; 64]> = (1u64..)
-                .zip(flags)
-                .map(|(data, &flags)| {
-                    let mut e = nop(data, 0, 0, 0, 0);
-                    e[1] = flags;
-                    e
-                })
-                .collect();
-            let order: Vec<u64> = (1..=flags.len() as u64).collect();
-            assert_eq!(
-                told_of_workers(0, &sqes),
-                (plain, order.clone()),
-                "{flags:?}"
-            );
-            assert_eq!(
-                told_of_workers(DEFER, &sqes),
-                (deferred, order),
-                "{flags:?} with IORING_SETUP_DEFER_TASKRUN"
-            );
-        }
-    }
-
-    /// The counts of a run of Linux 7.4 for requests of a worker that fail:
-    /// it leaves some to the thread to complete. With
-    /// `IORING_SETUP_DEFER_TASKRUN` that run told only whether any counted,
-    /// and only one that fails to prepare did not.
-    #[test]
-    fn an_async_eventfd_is_told_of_the_failures_a_worker_completes() {
-        const NONE: u64 = 99;
-        const CWD: u64 = -100i64 as u64;
-        let buffer = DATA + 0x400;
-        for (name, sqe, plain, deferred) in [
-            ("read of no file", rw(22, NONE, 0, buffer, 8), 0, 1),
-            ("fsync of no file", rw(3, NONE, 0, 0, 0), 0, 1),
-            ("send to no file", rw(26, NONE, 0, buffer, 8), 0, 1),
-            ("send to no socket", rw(26, 0, 0, buffer, 8), 0, 1),
-            ("accept on no socket", rw(13, 0, 0, 0, 0), 1, 1),
-            ("connect on no socket", rw(16, 0, 16, buffer, 0), 1, 1),
-            ("command to a file", rw(46, 0, 0, 0, 0), 0, 1),
-            ("open of no name", rw(18, CWD, 0, buffer, 0), 1, 1),
-            ("cancel of none", rw(14, u64::from(u32::MAX), 0, 5, 0), 1, 1),
-            (
-                "poll remove of none",
-                rw(7, u64::from(u32::MAX), 0, 5, 0),
-                0,
-                1,
-            ),
-            (
-                "timeout with no time",
-                rw(11, u64::from(u32::MAX), 0, 0, 1),
-                0,
-                0,
-            ),
-        ] {
-            let mut sqe = sqe;
-            sqe[1] = 1 << 4; // IOSQE_ASYNC
-            assert_eq!(told_of_workers(0, &[sqe]).0, plain, "{name}");
-            let told = told_of_workers(1 << 12 | 1 << 13, &[sqe]).0;
-            assert_eq!(told, deferred, "{name} with IORING_SETUP_DEFER_TASKRUN");
-        }
-    }
-
-    /// The counts of a run of Linux 7.4 for a queue with room for some of a
-    /// worker's completions only: those that find none do not count, nor as
-    /// they go in later. The task work of `IORING_SETUP_DEFER_TASKRUN` does.
-    #[test]
-    fn an_async_eventfd_is_told_only_of_completions_that_find_room() {
-        const DEFER: u32 = 1 << 12 | 1 << 13;
-        for (setup, room, count) in [(0, 0, 0), (0, 1, 1), (0, 2, 2), (DEFER, 0, 1)] {
-            let mut f = fixture();
-            let r = ring_with(&mut f, setup);
-            let entries = 8;
-            for slot in 0..entries - room {
-                push(&mut f, &r, slot & 3, &nop(1, 0, 0, 0, 0));
-                assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS, 0, 0]), 1);
-            }
-            let (arg, value) = (DATA + 0x300, DATA + 0x310);
-            let efd = f.ret(290, &[0, 0x800]);
-            f.mem
-                .write(GuestAddr(arg), &(efd as u32).to_le_bytes())
-                .unwrap();
-            assert_eq!(f.ret(427, &[r.fd, 7, arg, 1]), 0);
-            for i in 0..3 {
-                let mut e = nop(2, 0, 0, 0, 0);
-                e[1] = 1 << 4; // IOSQE_ASYNC
-                push(&mut f, &r, (entries - room + i) & 3, &e);
-            }
-            assert_eq!(f.ret(426, &[r.fd, 3, 0, 0]), 3);
-            if setup != 0 {
-                assert_eq!(f.ret(426, &[r.fd, 0, 0, GETEVENTS]), 0);
-            }
-            let read = |f: &mut Fixture| match f.ret(0, &[efd, value, 8]) {
-                8 => u64::from_le_bytes(bytes(f, value, 8).try_into().unwrap()),
-                _ => 0,
-            };
-            assert_eq!(read(&mut f), count, "{room} free, setup {setup:#x}");
-            assert_eq!(reap(&mut f, &r).len() as u32, entries);
-            assert_eq!(f.ret(426, &[r.fd, 0, 0, GETEVENTS]), 0);
-            assert_eq!(reap(&mut f, &r).len() as u32, 3 - room);
-            assert_eq!(read(&mut f), 0);
-        }
-    }
-
-    /// The counts of a run of Linux 7.4 for a message to another ring: a
-    /// worker's counts on the eventfds of both.
-    #[test]
-    fn a_workers_message_counts_on_the_async_eventfd_of_its_target() {
-        const DEFER: u32 = 1 << 12 | 1 << 13;
-        for (from, to) in [(0, 0), (0, DEFER), (DEFER, 0), (DEFER, DEFER)] {
-            for flags in [0, 1 << 4] {
-                let mut f = fixture();
-                let rings = [ring_with(&mut f, from), ring_with(&mut f, to)];
-                let (arg, value) = (DATA + 0x300, DATA + 0x310);
-                let told = [0, 1].map(|i| {
-                    let efd = f.ret(290, &[0, 0x800]);
-                    f.mem
-                        .write(GuestAddr(arg), &(efd as u32).to_le_bytes())
-                        .unwrap();
-                    assert_eq!(f.ret(427, &[rings[i].fd, 7, arg, 1]), 0);
-                    efd
-                });
-                let mut e = rw(40, rings[1].fd, 0, 0, 7); // IORING_OP_MSG_RING
+        let row = |flags: &[u8]| -> Vec<[u8; 64]> {
+            let one = |&flags: &u8| {
+                let mut e = nop(1, 0, 0, 0, 0);
                 e[1] = flags;
-                push(&mut f, &rings[0], 0, &e);
-                assert_eq!(f.ret(426, &[rings[0].fd, 1, 1, GETEVENTS, 0, 0]), 1);
-                assert_eq!(f.ret(426, &[rings[1].fd, 0, 1, GETEVENTS, 0, 0]), 0);
-                let counts = told.map(|efd| match f.ret(0, &[efd, value, 8]) {
-                    8 => u64::from_le_bytes(bytes(&f, value, 8).try_into().unwrap()),
-                    _ => 0,
-                });
-                let count = u64::from(flags != 0);
-                assert_eq!(counts, [count, count], "{from:#x} to {to:#x}");
-            }
+                e
+            };
+            flags.iter().map(one).collect()
+        };
+        for (flags, count, batches) in [
+            (&[0][..], 0, 1),
+            (&[ASYNC], 1, 1),
+            (&[ASYNC, ASYNC, ASYNC], 3, 1),
+            (&[0, ASYNC], 1, 1),
+            (&[LINK, ASYNC], 1, 2),
+            (&[DRAIN | ASYNC], 0, 1),
+            (&[ASYNC | LINK, DRAIN], 0, 2),
+        ] {
+            assert_eq!(told(7, 0, 8, &row(flags)), count, "{flags:?}");
+            assert_eq!(told(4, 0, 8, &row(flags)), batches, "{flags:?}, ordinary");
         }
-    }
-
-    /// The counts of a run of Linux 7.4 for submissions one after the other:
-    /// a link a submission leaves open goes to a worker, and a drain that is
-    /// over does not send what a later submission adds to one.
-    #[test]
-    fn a_worker_runs_an_open_link_and_nothing_after_a_drain_that_is_over() {
-        const DRAIN: u8 = 1 << 1;
-        const LINK: u8 = 1 << 2;
-        const ASYNC: u8 = 1 << 4;
-        const DEFER: u32 = 1 << 12 | 1 << 13;
-        /// Each submission's flags, and what the eventfd counts after it.
-        type Row = (&'static [&'static [u8]], &'static [u64]);
-        let both: &[Row] = &[
-            (&[&[LINK], &[0]], &[1, 0]),
-            (&[&[0], &[LINK]], &[0, 1]),
-            (&[&[0, LINK]], &[1]),
-            (&[&[LINK], &[LINK]], &[1, 1]),
-            (&[&[LINK, LINK, 0]], &[0]),
-            (&[&[ASYNC], &[LINK]], &[1, 1]),
-        ];
-        let plain: &[Row] = &[
-            (&[&[LINK, LINK]], &[2]),
-            (&[&[DRAIN], &[0]], &[0, 0]),
-            (&[&[DRAIN], &[DRAIN]], &[0, 0]),
-            (&[&[DRAIN, DRAIN], &[0]], &[0, 0]),
-            (&[&[DRAIN, 0], &[0]], &[1, 0]),
-            (&[&[DRAIN, 0, 0], &[0]], &[2, 0]),
-            (&[&[LINK, DRAIN], &[0]], &[0, 0]),
-            (&[&[LINK, DRAIN, 0], &[0]], &[0, 0]),
-            (&[&[LINK], &[DRAIN], &[0]], &[1, 0, 0]),
-            (&[&[DRAIN, LINK], &[0]], &[1, 0]),
-        ];
-        let deferred: &[Row] = &[(&[&[LINK, LINK]], &[1]), (&[&[DRAIN], &[DRAIN]], &[1, 1])];
-        for (setup, rows) in [(0, both), (DEFER, both), (0, plain), (DEFER, deferred)] {
-            for &(submissions, counts) in rows {
-                let mut f = fixture();
-                let r = ring_with(&mut f, setup);
-                let (arg, value) = (DATA + 0x300, DATA + 0x310);
-                let efd = f.ret(290, &[0, 0x800]);
-                f.mem
-                    .write(GuestAddr(arg), &(efd as u32).to_le_bytes())
-                    .unwrap();
-                assert_eq!(f.ret(427, &[r.fd, 7, arg, 1]), 0);
-                let mut slot = 0;
-                let mut told = Vec::new();
-                for flags in submissions {
-                    for &flags in *flags {
-                        let mut e = nop(u64::from(slot), 0, 0, 0, 0);
-                        e[1] = flags;
-                        push(&mut f, &r, slot, &e);
-                        slot += 1;
-                    }
-                    let n = flags.len() as u64;
-                    assert_eq!(f.ret(426, &[r.fd, n, n, GETEVENTS, 0, 0]), n);
-                    assert_eq!(reap(&mut f, &r).len() as u64, n);
-                    told.push(if f.ret(0, &[efd, value, 8]) == 8 {
-                        u64::from_le_bytes(bytes(&f, value, 8).try_into().unwrap())
-                    } else {
-                        0
-                    });
-                }
-                assert_eq!(told, counts, "{submissions:?}, setup {setup:#x}");
-            }
+        // Only those that find room, and none by task work.
+        let three = row(&[ASYNC; 3]);
+        assert_eq!(told(7, 0, 0, &three), 0);
+        assert_eq!(told(7, 0, 2, &three), 2);
+        assert_eq!(told(7, 1 << 12 | 1 << 13, 8, &three), 0);
+        // A write to a pipe, but not one with O_DIRECT.
+        for (flags, count) in [(0, 1), (0o40000, 0)] {
+            let mut f = fixture();
+            assert_eq!(f.ret(293, &[DATA + 0x320, flags]), 0);
+            let end = u32::from_le_bytes(bytes(&f, DATA + 0x324, 4).try_into().unwrap());
+            let mut writes = rw(23, u64::from(end), 0, DATA + 0x400, 8);
+            writes[1] = ASYNC;
+            assert_eq!(told_in(&mut f, 7, 0, 8, &[writes]), count, "{flags:o}");
         }
+        // One that fails, and an operation left out.
+        let mut fails = rw(22, 99, 0, DATA + 0x400, 8);
+        fails[1] = ASYNC;
+        assert_eq!(told(7, 0, 8, &[fails]), 0);
+        let mut stops = rw(14, u64::from(u32::MAX), 0, 5, 0);
+        stops[1] = ASYNC;
+        assert_eq!(told(7, 0, 8, &[stops]), 0);
     }
 
     #[test]
@@ -17023,68 +16842,6 @@ mod io_uring {
         assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
         assert_eq!(reap(&mut f, &r), [(2, 0)]);
         assert_eq!(u32_at(&f, r.rings + 36) & TASKRUN, 0);
-    }
-
-    /// A request that drains and whose completion waits as task work holds
-    /// back what a later submission adds.
-    #[test]
-    fn nothing_overtakes_the_completion_of_a_drain_that_waits_as_task_work() {
-        const DEFER: u32 = 1 << 12 | 1 << 13;
-        let mut f = fixture();
-        let r = ring_with(&mut f, DEFER);
-        let mut drained = timeout(&f, 11, 1, DATA + 0x100, 1000 * SECOND, 0, 0);
-        drained[1] = 1 << 1; // IOSQE_IO_DRAIN
-        submit_only(&mut f, &r, &[drained]);
-        assert_eq!(f.ret(426, &[r.fd, 0, 0, GETEVENTS]), 0);
-        // IORING_REGISTER_SYNC_CANCEL of it.
-        let arg = DATA + 0x200;
-        let mut cancel = [0u8; 64];
-        cancel[0] = 1;
-        cancel[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        cancel[16..32].fill(0xff);
-        f.mem.write(GuestAddr(arg), &cancel).unwrap();
-        assert_eq!(f.ret(427, &[r.fd, 24, arg, 1]), 0);
-        submit_only(&mut f, &r, &[nop(2, 0, 0, 0, 0)]);
-        assert_eq!(f.ret(426, &[r.fd, 0, 2, GETEVENTS]), 0);
-        assert_eq!(reap(&mut f, &r), [(1, -125), (2, 0)]);
-    }
-
-    /// With `IORING_SETUP_DEFER_TASKRUN` too, a worker's request completes
-    /// before a drain behind it goes on. No task work is left once their
-    /// completions were waited for.
-    #[test]
-    fn a_workers_request_completes_before_what_drains_behind_it() {
-        const DRAIN: u8 = 1 << 1;
-        const LINK: u8 = 1 << 2;
-        const ASYNC: u8 = 1 << 4;
-        const TASKRUN: u32 = 1 << 2;
-        const DEFER: u32 = 1 << 9 | 1 << 12 | 1 << 13;
-        let tagged = |mut e: [u8; 64], flags| {
-            e[1] = flags;
-            e
-        };
-        let mut f = fixture();
-        let r = ring_with(&mut f, DEFER);
-        // A timeout of one more completion does not take the one before it.
-        let first = tagged(nop(1, 0, 0, 0, 0), ASYNC);
-        let one_more = timeout(&f, 11, 2, DATA + 0x100, 1000 * SECOND, 0, 1);
-        submit_only(&mut f, &r, &[first, tagged(one_more, DRAIN)]);
-        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
-        assert_eq!(reap(&mut f, &r), [(1, 0)]);
-        for flags in [&[DRAIN][..], &[LINK, ASYNC], &[ASYNC, DRAIN]] {
-            let mut f = fixture();
-            let r = ring_with(&mut f, DEFER);
-            let entries: Vec<_> = (1u64..)
-                .zip(flags)
-                .map(|(data, &flags)| tagged(nop(data, 0, 0, 0, 0), flags))
-                .collect();
-            let n = entries.len() as u64;
-            submit_only(&mut f, &r, &entries);
-            assert_eq!(f.ret(426, &[r.fd, 0, n, GETEVENTS]), 0);
-            let order: Vec<_> = (1..=n).map(|data| (data, 0)).collect();
-            assert_eq!(reap(&mut f, &r), order, "{flags:?}");
-            assert_eq!(u32_at(&f, r.rings + 36) & TASKRUN, 0, "{flags:?}");
-        }
     }
 
     const SENDMSG: u8 = 9;

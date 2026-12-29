@@ -3313,8 +3313,8 @@ kernel.
   than `POSIX_FADV_NORMAL`, `_RANDOM` and `_SEQUENTIAL`). That request and
   the rest of its link keep the thread's credentials of then, and run with
   them, again after a wait, as with a personality (`io_prep_async_link`).
-  So does a link submitted while `IOSQE_IO_DRAIN` holds requests back, or
-  one that a submission leaves open, with the credentials of its submission.
+  So does a link submitted while `IOSQE_IO_DRAIN` holds requests back,
+  with the credentials of its submission.
 
 - `IOSQE_IO_DRAIN` holds a request back until every request submitted
   before it has completed, and the requests submitted after it until it
@@ -3325,8 +3325,7 @@ kernel.
   request of the ring is in flight, and those after it at once unless one
   of them, or one before them, drains (`io_queue_deferred`). A multishot
   request holds a drain back for as long as it goes on. Draining ends when
-  a link without the flag finds nothing held back once it may go on, or
-  when a submission starts with no request of the ring left. An
+  a link without the flag finds nothing held back once it may go on. An
   `execve` cancels the links held back up to the last one its thread
   submitted, with `ECANCELED` (`io_cancel_defer_files`); its thread's exit,
   alone or in its whole process's, leaves them held back, as Linux 7.0
@@ -3519,16 +3518,8 @@ kernel.
   sets `IORING_CQ_EVENTFD_DISABLED` in the ring's `cq_flags`. With
   `IORING_SETUP_DEFER_TASKRUN` it also counts one as task work starts the
   ring's list ([limitations](./limitations) say when).
-  `_EVENTFD_ASYNC` counts only what an io-wq worker posts on Linux: one for
-  each completion it puts in a queue with room for it, or on a ring with
-  `IORING_SETUP_DEFER_TASKRUN` one as its task work starts the ring's list.
-  A worker runs a request with `IOSQE_ASYNC`, one whose operation is always
-  handed to a worker, one prepared while `IOSQE_IO_DRAIN` is in force, the
-  first of a link that a submission leaves open, and what follows in its
-  link a request that a worker completed. The thread completes a request
-  that drains, a multishot one, a poll, timeout, futex or `waitid` request
-  that waited, one that fails as it is prepared or as its file is found, and
-  most that fail as they use the file.
+  `_EVENTFD_ASYNC` counts one for each completion that an io-wq worker
+  surely posts on Linux, for the requests [limitations](./limitations) name.
   `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`) and gives
   `ENXIO` when none is registered.
 

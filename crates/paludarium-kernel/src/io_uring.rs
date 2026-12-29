@@ -417,7 +417,6 @@ const OP_SUPPORTED: u16 = 1;
 
 const ETIME: Errno = Errno(62);
 const ECANCELED: Errno = Errno(125);
-const ENOTSOCK: Errno = Errno(88);
 const EALREADY: Errno = Errno(114);
 const EOPNOTSUPP: Errno = Errno(95);
 const EEXIST: Errno = Errno(17);
@@ -576,11 +575,24 @@ pub(crate) struct Ring {
 struct RingEventfd {
     counter: Arc<dyn FileHandle>,
     /// `IORING_REGISTER_EVENTFD_ASYNC`: only completions an io-wq worker
-    /// posts on Linux count ([`Runner`]).
+    /// posts on Linux count ([`Ring::tell_of_workers`]).
     asynchronous: bool,
     /// The completion queue's tail when it was last told
     /// (`last_cq_tail`): it is told only of new completions.
     last_tail: u32,
+}
+
+impl RingEventfd {
+    /// Adds one to its count.
+    fn signal(&self) {
+        if let Some(counter) = self
+            .counter
+            .as_any()
+            .and_then(|v| v.downcast_ref::<crate::events::EventCounter>())
+        {
+            counter.signal();
+        }
+    }
 }
 
 /// A thread's task work for its rings without
@@ -852,43 +864,9 @@ struct Done {
     /// Its linked timeout ([`Request::ltimeout`]), which is over with it
     /// (`io_disarm_next`).
     ltimeout: Option<u64>,
-    /// A worker completes it on Linux, or with `IORING_SETUP_DEFER_TASKRUN`
-    /// adds it to the ring's task work ([`Runner`]).
+    /// An io-wq worker surely ran it to its end on Linux ([`by_worker`]).
     worker: bool,
     next: Vec<Deferred>,
-}
-
-/// Who runs, on Linux, the request that this thread runs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Runner {
-    /// The thread itself, or it runs none.
-    Thread,
-    /// An io-wq worker (`io_wq_current_is_worker`): an eventfd of
-    /// `IORING_REGISTER_EVENTFD_ASYNC` counts only what one posts.
-    Worker,
-    /// A worker that did not find the request's file, and leaves the thread
-    /// to complete it.
-    Unfound,
-}
-
-thread_local! {
-    static RUNNER: std::cell::Cell<Runner> = const { std::cell::Cell::new(Runner::Thread) };
-}
-
-impl Runner {
-    /// The thread runs a request as this until what it gives is dropped.
-    fn enter(self) -> Runs {
-        Runs(RUNNER.replace(self))
-    }
-}
-
-/// While it lives, the thread runs a request ([`Runner::enter`]).
-struct Runs(Runner);
-
-impl Drop for Runs {
-    fn drop(&mut self) {
-        RUNNER.set(self.0);
-    }
 }
 
 /// A buffer group (`struct io_buffer_list`): the buffers
@@ -1184,9 +1162,7 @@ struct State {
     drain_disabled: bool,
     /// A request with `IOSQE_IO_DRAIN` came (`ctx->drain_active`): every
     /// link from then on is held back ([`hold_back`]), until one without
-    /// it finds nothing held back and nothing else to wait for, or a
-    /// submission starts with nothing left to wait for
-    /// ([`Ring::end_drain`]).
+    /// it finds nothing held back and nothing else to wait for.
     drain_active: bool,
     /// A request in the middle of a link had `IOSQE_IO_DRAIN`
     /// (`ctx->drain_next`): its link's first request drains, and so does
@@ -1231,11 +1207,6 @@ struct Request {
     /// How many times it waited for its file since it last posted a
     /// completion ([`APOLL_MAX_RETRY`]).
     polls: u8,
-    /// Linux hands it to an io-wq worker whatever its operation: it was
-    /// prepared while `IOSQE_IO_DRAIN` was in force, is the first of a link
-    /// that drains or that a submission leaves open, or goes on in a link
-    /// whose request before it a worker completed ([`forces_async`]).
-    forced: bool,
     work: Work,
     _live: Live,
 }
@@ -1392,6 +1363,10 @@ struct Transfer {
     /// (`req->file`, `req->buf_node`): it goes on with them, whatever its
     /// descriptor or slots hold by then.
     found: Option<(crate::files::Descriptor, Option<Arc<Node>>)>,
+    /// With `IOSQE_ASYNC`, whether its file has `O_DIRECT`, as is taken until
+    /// it runs: on Linux the device may complete it later and the thread post
+    /// it, whoever ran it.
+    direct: bool,
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
@@ -1523,19 +1498,13 @@ impl Ring {
         let mut state = self.state();
         let done = state.deferred.take().unwrap_or_default();
         state.ending = true;
-        // A worker tells of each completion that finds room, or with
-        // `IORING_SETUP_DEFER_TASKRUN` of the first task work of a list.
         let mut by_workers = 0;
         for done in &done {
             if done.post {
+                let room = state.overflow.is_empty();
                 self.post(&mut state, Cqe::request(self.flags, done));
-            }
-            if done.worker {
-                if self.flags & SETUP_DEFER_TASKRUN != 0 {
-                    by_workers = 1;
-                } else if done.post && state.overflow.is_empty() {
-                    by_workers += 1;
-                }
+                // One that finds the queue full does not count.
+                by_workers += u32::from(done.worker && room && state.overflow.is_empty());
             }
         }
         let mut next = Vec::new();
@@ -1565,10 +1534,7 @@ impl Ring {
         state.ending = false;
         self.tell_eventfd(Some(state.cq_tail));
         if by_workers > 0 {
-            let _runs = Runner::Worker.enter();
-            for _ in 0..by_workers {
-                self.tell_eventfd(None);
-            }
+            self.tell_of_workers(by_workers);
         }
         next
     }
@@ -1593,29 +1559,9 @@ impl Ring {
         released
     }
 
-    /// Ends a drain that is over as a submission of the thread of `inbox`
-    /// starts: nothing is held back, no request of the ring lives and none
-    /// waits as task work to complete, before which nothing submitted later
-    /// may. What a submission with a
-    /// drain adds after it goes to a worker still, though the drain has
-    /// nothing to wait for; what the next one adds does not.
-    fn end_drain(&self, inbox: &crate::SignalInbox) {
-        if local_pending(self) || !inbox.task_work().is_empty() {
-            return;
-        }
-        let mut state = self.state();
-        if state.drain_active
-            && state.held_back.is_empty()
-            && self.live.load(std::sync::atomic::Ordering::SeqCst) == 0
-        {
-            state.drain_active = false;
-        }
-    }
-
     /// Tells the registered eventfd (`io_eventfd_signal`), unless the
-    /// program set `IORING_CQ_EVENTFD_DISABLED`, or it was registered with
-    /// `IORING_REGISTER_EVENTFD_ASYNC` and no worker posts ([`Runner`]).
-    /// With the completion queue's tail,
+    /// program set `IORING_CQ_EVENTFD_DISABLED` or it was registered with
+    /// `IORING_REGISTER_EVENTFD_ASYNC`. With the completion queue's tail,
     /// only if it moved since it was last told; without, as task work
     /// starts the list of an `IORING_SETUP_DEFER_TASKRUN` ring, always.
     fn tell_eventfd(&self, tail: Option<u32>) {
@@ -1623,9 +1569,7 @@ impl Ring {
         let Some(eventfd) = eventfd.as_mut() else {
             return;
         };
-        if eventfd.asynchronous && RUNNER.get() == Runner::Thread
-            || self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED != 0
-        {
+        if self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED != 0 || eventfd.asynchronous {
             return;
         }
         if let Some(tail) = tail {
@@ -1634,12 +1578,21 @@ impl Ring {
             }
             eventfd.last_tail = tail;
         }
-        if let Some(counter) = eventfd
-            .counter
-            .as_any()
-            .and_then(|v| v.downcast_ref::<crate::events::EventCounter>())
+        eventfd.signal();
+    }
+
+    /// Tells the eventfd registered with `IORING_REGISTER_EVENTFD_ASYNC` of
+    /// `n` completions, each of which a worker posts by itself on Linux: as
+    /// though each came once the one before it was told.
+    fn tell_of_workers(&self, n: u32) {
+        let eventfd = self.eventfd.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(eventfd) = eventfd.as_ref()
+            && eventfd.asynchronous
+            && self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED == 0
         {
-            counter.signal();
+            for _ in 0..n {
+                eventfd.signal();
+            }
         }
     }
 
@@ -1835,7 +1788,6 @@ impl Ring {
             credentials: None,
             notif: None,
             polls: 0,
-            forced: false,
             work: Work::None,
             _live: Live::new(&self.live),
         };
@@ -1879,7 +1831,6 @@ impl Ring {
                 state.drain_active = true;
                 if let Some(head) = head {
                     head.flags |= IOSQE_IO_DRAIN;
-                    head.forced = true;
                     state.drain_next = true;
                 }
             }
@@ -1893,7 +1844,6 @@ impl Ring {
             state.drain_active = true;
             request.flags |= IOSQE_IO_DRAIN;
         }
-        request.forced = state.drain_active;
         let transfer = matches!(
             opcode,
             OP_READ
@@ -1969,6 +1919,7 @@ impl Ring {
                 metadata: false,
                 kept: None,
                 found: None,
+                direct: flags & IOSQE_ASYNC != 0,
             })),
             OP_FSYNC => {
                 // `io_fsync_prep`.
@@ -2354,21 +2305,6 @@ fn file_of(
     fget(c, fd)
 }
 
-/// The file a request works on, as [`file_of`] finds it. A worker that finds
-/// none leaves the thread to complete the request.
-fn own_file(
-    c: &Context<'_>,
-    ring: &Ring,
-    fd: i32,
-    fixed: bool,
-) -> Result<crate::files::Descriptor, Errno> {
-    let found = file_of(c, ring, fd, fixed);
-    if found.is_err() && RUNNER.get() == Runner::Worker {
-        RUNNER.set(Runner::Unfound);
-    }
-    found
-}
-
 /// The open file of descriptor `fd`, as `fget` finds it: `EBADF` for none,
 /// or an `O_PATH` one.
 fn fget(c: &Context<'_>, fd: i32) -> Result<crate::files::Descriptor, Errno> {
@@ -2416,7 +2352,7 @@ struct Waits {
     edge: Option<u64>,
 }
 
-fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferred {
+fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &mut Transfer) -> Transferred {
     let (opened, buffer) = match &transfer.found {
         Some((opened, buffer)) => (opened.clone(), buffer.clone()),
         None => match file_of(c, ring, transfer.fd, transfer.fixed) {
@@ -2424,6 +2360,8 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
             Err(e) => return (Err(e), 0, None, 0),
         },
     };
+    transfer.direct = transfer.direct && opened.file.flags() & crate::files::O_DIRECT != 0;
+    let transfer = &*transfer;
     let buffer = if transfer.registered {
         buffer.or_else(|| ring.buffer_node(transfer.buf_index))
     } else {
@@ -3085,7 +3023,7 @@ fn run_in_call(
         // `fsync`; nothing is cached, so the range and `IORING_FSYNC_DATASYNC`
         // change nothing.
         &mut Work::Fsync { fd, fixed } => {
-            let found = own_file(c, ring, fd, fixed);
+            let found = file_of(c, ring, fd, fixed);
             let res = result(found.and_then(|found| found.file.sync().map(|()| 0)));
             return (res, 0, res < 0, None);
         }
@@ -3255,8 +3193,8 @@ fn complete(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, mut ch
             post: true,
             extra: None,
             ltimeout: None,
-            worker: false,
             next,
+            worker: false,
         };
         ring.complete(notify(done, &head, true));
         return;
@@ -3365,11 +3303,15 @@ fn has_link_timeout(chain: &[Request]) -> bool {
 }
 
 /// Whether Linux master hands `request` to an io-wq worker as it is issued
-/// (`REQ_F_FORCE_ASYNC`, `io_queue_iowq`): with `IOSQE_ASYNC`, as
-/// `IOSQE_IO_DRAIN` or its link makes it ([`Request::forced`]), or as its
-/// operation's `prep` asks.
-fn forces_async(request: &Request) -> bool {
-    request.flags & IOSQE_ASYNC != 0 || request.forced || prep_forces_async(request)
+/// (`REQ_F_FORCE_ASYNC`, `io_queue_iowq`): with `IOSQE_ASYNC`, in a link
+/// with `IOSQE_IO_DRAIN` (`io_init_drain`), or as its operation's `prep`
+/// asks.
+fn forces_async(request: &Request, chain: &[Request]) -> bool {
+    request.flags & IOSQE_ASYNC != 0
+        || std::iter::once(request)
+            .chain(chain)
+            .any(|r| r.flags & IOSQE_IO_DRAIN != 0)
+        || prep_forces_async(request)
 }
 
 /// Whether `request`'s operation's `prep` hands it to io-wq
@@ -3387,6 +3329,29 @@ fn prep_forces_async(request: &Request) -> bool {
         Work::Net(net) => net.forces_async(),
         _ => false,
     }
+}
+
+/// Whether an io-wq worker surely ran `request`, whose link goes on with
+/// `chain`, to its end on Linux and posted its one completion, `res`: it
+/// goes to one whatever its file, did not wait, posts nothing else, and
+/// succeeded, as a worker leaves some that fail to the thread. With
+/// `IORING_SETUP_DEFER_TASKRUN` the thread posts it.
+fn by_worker(ring: &Ring, request: &Request, chain: &[Request], res: i32) -> bool {
+    let drains = |r: &Request| r.flags & IOSQE_IO_DRAIN != 0;
+    let single = match &request.work {
+        Work::Nop { tw, .. } => !tw,
+        Work::Transfer(transfer) => !transfer.multishot && !transfer.direct,
+        Work::Net(net) => net.moves_once() && request.notif.is_none(),
+        Work::Fsync { .. } | Work::Fs(_) | Work::Splice(_) | Work::CopyRange(_) => true,
+        _ => false,
+    };
+    single
+        && res >= 0
+        && request.polls == 0
+        && ring.flags & SETUP_DEFER_TASKRUN == 0
+        && (request.flags & IOSQE_ASYNC != 0 || prep_forces_async(request))
+        && !drains(request)
+        && !chain.iter().any(drains)
 }
 
 /// `io_prep_async_link`: a request handed to an io-wq worker, and the rest
@@ -3423,19 +3388,7 @@ fn issue_link(
         mark
     };
     let mut request = chain.remove(0);
-    let worker = forces_async(&request);
-    // A worker only has a multishot request wait for its file, and the thread
-    // goes on with it.
-    let (multishot, waited) = match &request.work {
-        Work::Net(net) => (net.multishot(), net.found.is_some()),
-        Work::Transfer(transfer) => (transfer.multishot, transfer.found.is_some()),
-        _ => (false, false),
-    };
-    // Whether a worker is still to add it to the thread's task work.
-    let mut adds = worker && ring.flags & SETUP_DEFER_TASKRUN != 0 && !(multishot && waited);
-    let runs = worker && !multishot;
-    let _runs = runs.then(|| Runner::Worker.enter());
-    if worker {
+    if forces_async(&request, &chain) {
         keep_credentials(c, &mut request, &mut chain);
         worker_events(c);
     }
@@ -3449,8 +3402,6 @@ fn issue_link(
         timeout::arm(c, ring, chain);
         return;
     }
-    // What a request that need not wait completes with.
-    let mut settled = None;
     if matches!(request.work, Work::Poll(_)) {
         chain.insert(0, request);
         let held = {
@@ -3458,12 +3409,8 @@ fn issue_link(
             let at = mark.min(state.held.len());
             state.held.split_off(at)
         };
-        let Some((back, res)) = poll::add(c, file, ring, chain, held) else {
-            return;
-        };
-        chain = back;
-        request = chain.remove(0);
-        settled = Some(res.map_or_else(|e| -e.0, |events| events as i32));
+        poll::add(c, file, ring, chain, held);
+        return;
     }
     if matches!(&request.work, Work::Futex(futex) if futex.waits()) {
         chain.insert(0, request);
@@ -3472,12 +3419,8 @@ fn issue_link(
             let at = mark.min(state.held.len());
             state.held.split_off(at)
         };
-        let Some((back, e)) = futex::wait(c, ring, chain, held) else {
-            return;
-        };
-        chain = back;
-        request = chain.remove(0);
-        settled = Some(-e.0);
+        futex::wait(c, ring, chain, held);
+        return;
     }
     // `io_waitid` completes at once, or waits for a child.
     let looked = match &request.work {
@@ -3500,10 +3443,7 @@ fn issue_link(
         let at = mark.min(state.held.len());
         state.held.split_off(at)
     };
-    if let Some(waitid::Looked::Done(res)) = looked {
-        settled = Some(res);
-    }
-    let mut end = if let Some(res) = settled {
+    let mut end = if let Some(waitid::Looked::Done(res)) = looked {
         (res, 0, res < 0, None)
     } else {
         loop {
@@ -3550,10 +3490,6 @@ fn issue_link(
                 let held = split_held(mark);
                 flush_batch(c, file, ring);
                 ring.begin();
-                if std::mem::take(&mut adds) {
-                    let _runs = Runner::Worker.enter();
-                    ring.tell_eventfd(None);
-                }
                 let posted = ring.post_aux(request.user_data, res, flags | CQE_F_MORE);
                 request.polls = 0;
                 let mut state = ring.state();
@@ -3619,7 +3555,7 @@ fn issue_link(
         Work::Nop { extra, .. } => extra,
         _ => None,
     };
-    let mut done = Done {
+    let done = Done {
         user_data: request.user_data,
         res,
         flags: if extra.is_some() && ring.flags & SETUP_CQE_MIXED != 0 {
@@ -3630,7 +3566,7 @@ fn issue_link(
         post: true,
         extra,
         ltimeout: request.ltimeout,
-        worker: false,
+        worker: by_worker(ring, &request, &chain, res),
         next: Vec::new(),
     };
     if matches!(request.work, Work::Nop { tw: true, .. }) {
@@ -3649,38 +3585,11 @@ fn issue_link(
         );
         return;
     }
-    // A worker completes it and goes on with its link, but with
-    // `IORING_SETUP_DEFER_TASKRUN` only adds it to the thread's task work.
-    if ring.flags & SETUP_DEFER_TASKRUN != 0 {
-        done.worker = adds;
-    } else if runs && !left_to_thread(&request, res) {
-        done.worker = true;
-        if let Some(next) = chain.first_mut() {
-            next.forced = true;
-        }
-    }
     ring.complete(notify(
         finish(done, request.flags, failed, chain),
         &request,
         true,
     ));
-}
-
-/// Whether the io-wq worker that ran `request`, which ends with `res`, leaves
-/// the thread to complete it: one that drains, one whose own file it did not
-/// find or that is no socket (but for an accept or a connect), a command its
-/// file has not, a read or a write that fails, and a poll that fails or that
-/// finds none to remove.
-fn left_to_thread(request: &Request, res: i32) -> bool {
-    request.flags & IOSQE_IO_DRAIN != 0
-        || RUNNER.get() == Runner::Unfound
-        || res < 0
-            && match request.work {
-                Work::Transfer(_) | Work::Poll(_) | Work::PollRemove(_) => true,
-                Work::Net(ref net) => res == -ENOTSOCK.0 && !net.connects(),
-                Work::Cmd(_) => res == -EOPNOTSUPP.0,
-                _ => false,
-            }
 }
 
 /// Makes a request wait for its file (`io_arm_poll_handler`), holding the
@@ -4191,8 +4100,8 @@ fn fail_request(ring: &Ring, mut chain: Vec<Request>, e: Errno) {
         post: true,
         extra: None,
         ltimeout: request.ltimeout,
-        worker: false,
         next: Vec::new(),
+        worker: false,
     };
     ring.complete(notify(
         finish(done, request.flags, true, chain),
@@ -4211,8 +4120,8 @@ fn fail_rest(ring: &Ring, chain: Vec<Request>, skip: bool) {
             post: !skip,
             extra: None,
             ltimeout: None,
-            worker: false,
             next: Vec::new(),
+            worker: false,
         };
         ring.complete(notify(done, &request, false));
     }
@@ -4247,8 +4156,8 @@ fn notify(mut done: Done, request: &Request, more: bool) -> Done {
             post: true,
             extra: None,
             ltimeout: None,
-            worker: false,
             next: Vec::new(),
+            worker: false,
         },
         held,
         rest: Vec::new(),
@@ -4813,7 +4722,6 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
     };
     let total = wanted.min(available);
     let mut left = total;
-    ring.end_drain(c.inbox);
     ring.begin();
     let mut chain: Vec<Request> = Vec::new();
     while left > 0 {
@@ -4886,9 +4794,8 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
             }
         }
     }
-    // A link the submission left open runs as it is, by a worker.
-    if let Some(first) = chain.first_mut() {
-        first.forced = true;
+    // A link the submission left open runs as it is.
+    if !chain.is_empty() {
         complete(c, file, ring, chain);
     }
     flush_batch(c, file, ring);
@@ -6715,7 +6622,7 @@ fn epoll_wait(
 ) -> (i32, u32, bool, Option<Waits>) {
     let opened = match found {
         Some(opened) => opened.clone(),
-        None => match own_file(c, ring, fd, fixed) {
+        None => match file_of(c, ring, fd, fixed) {
             Ok(opened) => opened,
             Err(e) => return (-e.0, 0, true, None),
         },

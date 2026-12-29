@@ -14,7 +14,7 @@ use paludarium_types::Errno;
 
 use super::{
     Armed, CQE_F_MORE, Deferred, Done, EALREADY, ECANCELED, IOSQE_CQE_SKIP_SUCCESS, Node, Polls,
-    Request, Ring, Work, add_work, fail_request, finish, flush_batch, issue_link, own_file,
+    Request, Ring, Work, add_work, fail_request, file_of, finish, flush_batch, issue_link,
     poll_for, ready, u16_at, u32_at, u64_at, wake,
 };
 use crate::aio;
@@ -142,16 +142,15 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, fixed: bool, sqe: &[u8]) -> Res
     })))
 }
 
-/// `io_poll_add`: the first request of `chain` polls its file, and waits for
-/// it, or gives `chain` back with what it completes with. `held` is what it
-/// held as it waited before.
+/// `io_poll_add`: the first request of `chain` polls its file, and
+/// completes, or waits for it. `held` is what it held as it waited before.
 pub(super) fn add(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     ring: &Ring,
     mut chain: Vec<Request>,
     held: Vec<Arc<Node>>,
-) -> Option<(Vec<Request>, Result<u32, Errno>)> {
+) {
     let mark = {
         let mut state = ring.state();
         let mark = state.held.len();
@@ -159,15 +158,18 @@ pub(super) fn add(
         mark
     };
     let Work::Poll(poll) = &mut chain[0].work else {
-        return None;
+        return;
     };
     let found = match &poll.found {
         Some(found) => Ok(found.clone()),
-        None => own_file(c, ring, poll.fd, poll.fixed),
+        None => file_of(c, ring, poll.fd, poll.fixed),
     };
     let found = match found {
         Ok(found) => found,
-        Err(e) => return Some((chain, Err(e))),
+        Err(e) => {
+            fail_request(ring, chain, e);
+            return;
+        }
     };
     poll.found = Some(found.clone());
     let mask = poll.mask();
@@ -189,9 +191,13 @@ pub(super) fn add(
         blocked: None,
         watch: None,
     };
-    let (res, armed) = start(c, file, ring, armed).err()?;
-    ring.state().held.extend(armed.held);
-    Some((armed.chain, res))
+    if let Err((res, armed)) = start(c, file, ring, armed) {
+        ring.state().held.extend(armed.held);
+        match res {
+            Ok(events) => complete(ring, armed.chain, events, 0),
+            Err(e) => fail_request(ring, armed.chain, e),
+        }
+    }
 }
 
 /// `__io_arm_poll_handler`: a poll of a file that has events already
@@ -412,8 +418,8 @@ fn complete(ring: &Ring, mut chain: Vec<Request>, events: u32, flags: u32) {
             post: true,
             extra: None,
             ltimeout: request.ltimeout,
-            worker: false,
             next: Vec::new(),
+            worker: false,
         },
         request.flags,
         false,
@@ -491,8 +497,8 @@ pub(super) fn remove(
                 post: true,
                 extra: None,
                 ltimeout: request.ltimeout,
-                worker: false,
                 next: Vec::new(),
+                worker: false,
             },
             held: found.held,
             rest: found.chain,

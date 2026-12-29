@@ -303,24 +303,29 @@ pub(crate) struct IpcSpace {
     pub msg: crate::msg::Queues,
     /// Its POSIX message queues, the names of its `mqueue` filesystem.
     pub mq: crate::mqueue::Queues,
-    /// The user namespace that owns it, which it does not keep, and its
-    /// place in the counts, which it does.
-    pub owner: crate::users::Owner,
+    /// The namespace's.
+    owner: Option<Arc<Namespace>>,
+    _counted: Option<Arc<Counted>>,
 }
 impl IpcSpace {
-    fn new(owner: crate::users::Owner) -> Arc<Self> {
+    fn new(owner: Option<Arc<Namespace>>, counted: Option<Arc<Counted>>) -> Arc<Self> {
         Arc::new(Self {
             shm: crate::shm::Segments::default(),
             sem: crate::sem::Sets::default(),
             msg: crate::msg::Queues::default(),
             mq: crate::mqueue::Queues::default(),
             owner,
+            _counted: counted,
         })
     }
+    /// The user namespace that owns it.
+    pub(crate) fn owner(&self) -> &Namespace {
+        self.owner.as_deref().unwrap_or(crate::users::first())
+    }
 }
-/// A namespace, or what it has, that this does not keep, as an open file of
-/// `/proc/sys` does not: once the last that does lets go, it is not there
-/// (`ENOENT`).
+/// A namespace, or what it has, that this does not keep, as an open IPC or
+/// network setting of `/proc/sys` does not: once the last that does lets go,
+/// it is not there (`ENOENT`).
 #[derive(Debug)]
 pub(crate) struct Seen<T>(Weak<T>);
 impl<T> Seen<T> {
@@ -459,7 +464,7 @@ impl Namespace {
             inode,
             id,
             names: Mutex::new(names),
-            space: IpcSpace::new(crate::users::Owner::new(owner.as_ref(), counted.as_ref())),
+            space: IpcSpace::new(owner.clone(), counted.clone()),
             pids,
             sockets: Sockets::default(),
             mounts: OnceLock::new(),
@@ -491,7 +496,7 @@ impl Namespace {
                 host: Vec::new(),
                 domain: Vec::new(),
             }),
-            space: IpcSpace::new(crate::users::Owner::default()),
+            space: IpcSpace::new(None, None),
             pids: Pids::default(),
             sockets: Sockets::default(),
             mounts: OnceLock::new(),
@@ -501,10 +506,6 @@ impl Namespace {
             vvar: TimePage::default(),
             counted,
         })
-    }
-    /// Its place in the counts.
-    pub(crate) fn counted(&self) -> Option<Arc<Counted>> {
-        self.counted.clone()
     }
     /// Its ID (`ns_id`), which no other namespace of any kind has had.
     pub(crate) fn id(&self) -> u64 {

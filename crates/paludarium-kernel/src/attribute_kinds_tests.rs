@@ -799,55 +799,37 @@ fn an_open_table_keeps_the_namespace_of_an_open_setting() {
     }
 }
 
-/// What an open table keeps of an IPC namespace does not keep the user
-/// namespace that owns it: `listns` leaves that out too, and the settings go
-/// on asking whether the caller has a capability over it.
+/// An open setting asks for a capability over the user namespace that owns its
+/// IPC namespace, also once only an open table keeps that: root's write is
+/// taken, and one by a user without any is refused.
 #[test]
-fn an_open_table_keeps_no_user_namespace() {
+fn a_kept_setting_refuses_who_has_no_capability_over_its_owner() {
     const NEWUSER: u64 = 0x1000_0000;
     const NEWIPC: u64 = 0x0800_0000;
-    let listed = |e: &mut Env| {
-        let words = [32u64, 0, NEWUSER, 0];
-        let request: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
-        e.m.write(GuestAddr(OUT), &request).unwrap();
-        e.call(470, [OUT, OUT + 64, 16, 0, 0])
-    };
-    for keeper in [
-        "/proc/sysvipc/shm",
-        "/proc/sysvipc/msg",
-        "/proc/sysvipc/sem",
-    ] {
-        let mut e = Env::new();
-        let before = listed(&mut e);
-        let own = e.on(2, "/proc/self/ns/ipc", [0, 0]) as u64;
-        let child = e.call(57, [0; 5]) as u64;
-        let (mut k, t) = e.k.take_child().unwrap();
-        let m = k.take_spawn_memory().unwrap();
-        let mut other = Env { k, t, m };
-        assert_eq!(other.call(272, [NEWUSER | NEWIPC, 0, 0, 0, 0]), 0);
-        assert_eq!(listed(&mut e), before + 1, "{keeper}");
-        let pidfd = e.call(434, [child, 0, 0, 0, 0]) as u64;
-        assert_eq!(e.call(308, [pidfd, NEWIPC, 0, 0, 0]), 0);
-        let table = e.on(2, keeper, [0, 0]) as u64;
-        let settings = ["shmmax", "shm_next_id"]
-            .map(|name| e.on(2, &format!("/proc/sys/kernel/{name}"), [2, 0]) as u64);
-        assert_eq!(e.call(308, [own, NEWIPC, 0, 0, 0]), 0);
-        other.k.finish_thread(&mut other.t, &other.m);
-        other.k.complete_process(crate::ExitStatus::Exited(0));
-        // WNOHANG.
-        assert_eq!(e.call(61, [child, 0, 1, 0, 0]), child as i64);
-        drop(other);
-        assert_eq!(e.call(3, [pidfd, 0, 0, 0, 0]), 0);
-        assert_eq!(listed(&mut e), before, "{keeper}");
-        let text = e.put(7, "8192");
-        for setting in settings {
-            assert_eq!(e.call(1, [setting, text, 4, 0, 0]), 4, "{keeper}");
-        }
-        assert_eq!(e.call(3, [table, 0, 0, 0, 0]), 0);
-        for setting in settings {
-            assert_eq!(e.call(1, [setting, text, 4, 0, 0]), -2, "{keeper}");
-        }
-    }
+    let mut e = Env::new();
+    let own = e.on(2, "/proc/self/ns/ipc", [0, 0]) as u64;
+    let child = e.call(57, [0; 5]) as u64;
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut other = Env { k, t, m };
+    assert_eq!(other.call(272, [NEWUSER | NEWIPC, 0, 0, 0, 0]), 0);
+    let pidfd = e.call(434, [child, 0, 0, 0, 0]) as u64;
+    assert_eq!(e.call(308, [pidfd, NEWIPC, 0, 0, 0]), 0);
+    let table = e.on(2, "/proc/sysvipc/msg", [0, 0]) as u64;
+    let setting = e.on(2, "/proc/sys/kernel/shm_next_id", [2, 0]) as u64;
+    assert_eq!(e.call(308, [own, NEWIPC, 0, 0, 0]), 0);
+    other.k.finish_thread(&mut other.t, &other.m);
+    other.k.complete_process(crate::ExitStatus::Exited(0));
+    // WNOHANG.
+    assert_eq!(e.call(61, [child, 0, 1, 0, 0]), child as i64);
+    drop(other);
+    assert_eq!(e.call(3, [pidfd, 0, 0, 0, 0]), 0);
+    let text = e.put(7, "8192");
+    assert_eq!(e.call(1, [setting, text, 4, 0, 0]), 4);
+    assert_eq!(e.call(117, [1000, 1000, 1000, 0, 0]), 0);
+    assert_eq!(e.call(1, [setting, text, 4, 0, 0]), -1);
+    assert_eq!(e.call(3, [table, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(1, [setting, text, 4, 0, 0]), -2);
 }
 
 /// A segment of shared memory that is attached keeps the IPC namespace of an

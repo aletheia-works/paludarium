@@ -354,11 +354,6 @@ impl Credentials {
     pub(crate) fn capable_in(&self, cap: u64, ns: &crate::namespaces::Namespace) -> bool {
         ns.grants(&self.user, self.euid, self.effective, cap) && self.landlock.leaves(cap)
     }
-    /// The same for the user namespace that owns something, which may be
-    /// there no more.
-    pub(crate) fn capable_over(&self, cap: u64, owner: &crate::users::Owner) -> bool {
-        owner.grants(&self.user, self.euid, self.effective, cap) && self.landlock.leaves(cap)
-    }
     /// Whether the thread has all of `caps` in its own user namespace, and
     /// its Landlock domain leaves them usable. Whatever asks whether it may
     /// do something asks this or [`Self::capable_in`]; `effective` is for

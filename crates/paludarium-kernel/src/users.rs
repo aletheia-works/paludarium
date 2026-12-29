@@ -115,43 +115,10 @@ pub(crate) struct Users {
     owner: u32,
     could_setfcap: bool,
     most: Most,
-    maps: Arc<Mutex<Maps>>,
+    maps: Mutex<Maps>,
     /// How many namespaces each of its users may have; the first one's are
     /// its machine's ([`crate::namespace_counts::Ledger::limit`]).
-    pub(crate) limits: Arc<crate::namespace_counts::Limits>,
-}
-
-/// What stays of the user namespace that owns something to that thing, which
-/// does not keep the namespace itself; none of the first one, which stays.
-#[derive(Debug, Default)]
-pub(crate) struct Owner(Option<(Arc<Mutex<Maps>>, Arc<crate::namespace_counts::Counted>)>);
-impl Owner {
-    /// Of what counts as `counted` and `owner` owns.
-    pub(crate) fn new(
-        owner: Option<&Arc<Namespace>>,
-        counted: Option<&Arc<crate::namespace_counts::Counted>>,
-    ) -> Self {
-        let maps = owner.map(|owner| Arc::clone(&owner.users.maps));
-        Self(maps.zip(counted.cloned()))
-    }
-    /// The kernel user ID of its root ([`Namespace::kernel_of`]).
-    pub(crate) fn root(&self) -> Option<u32> {
-        let Some((maps, counted)) = &self.0 else {
-            return Some(0);
-        };
-        if counted.is_of_the_first() {
-            return Some(0);
-        }
-        let maps = maps.lock().unwrap_or_else(PoisonError::into_inner);
-        maps.uid.iter().find_map(|extent| extent.down(0))
-    }
-    /// As [`Namespace::grants`].
-    pub(crate) fn grants(&self, own: &Namespace, euid: u32, effective: u64, cap: u64) -> bool {
-        match &self.0 {
-            Some((_, counted)) => counted.owner_grants(own, euid, effective, cap),
-            None => crate::users::first().grants(own, euid, effective, cap),
-        }
-    }
+    pub(crate) limits: crate::namespace_counts::Limits,
 }
 
 impl Users {
@@ -203,11 +170,11 @@ impl Namespace {
             owner: creds.euid,
             could_setfcap: creds.effective & CAP_SETFCAP != 0,
             most,
-            maps: Arc::new(Mutex::new(Maps {
+            maps: Mutex::new(Maps {
                 setgroups_denied: parent.maps().setgroups_denied,
                 ..Maps::default()
-            })),
-            limits: Arc::default(),
+            }),
+            limits: crate::namespace_counts::Limits::default(),
         };
         Ok(Namespace::user(inode, users, Some(counted)))
     }

@@ -2742,11 +2742,10 @@ enum Writers {
     UserAdmin(Arc<Namespace>),
 }
 
-/// `checkpoint_restore_ns_capable`, where `capable` says whether the caller
-/// has a capability in the user namespace asked for.
-fn may_restore(capable: impl Fn(u64) -> bool) -> bool {
-    capable(crate::credentials::CAP_CHECKPOINT_RESTORE)
-        || capable(crate::credentials::CAP_SYS_ADMIN)
+/// `checkpoint_restore_ns_capable` over the user namespace `owner`.
+fn may_restore(credentials: &crate::credentials::Credentials, owner: &Namespace) -> bool {
+    credentials.capable_in(crate::credentials::CAP_CHECKPOINT_RESTORE, owner)
+        || credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
 }
 
 impl Writers {
@@ -2758,15 +2757,11 @@ impl Writers {
             Self::Root => credentials.euid == 0,
             Self::Owner(space) => {
                 let space = space.now()?;
-                credentials.euid == space.owner.root().unwrap_or(0)
+                credentials.euid == space.owner().kernel_of(Kind::User, 0).unwrap_or(0)
             }
-            Self::Restorer(space) => {
-                let space = space.now()?;
-                may_restore(|cap| credentials.capable_over(cap, &space.owner))
-            }
-            Self::PidRestorer(processes) => calling_pid_space(processes).is_ok_and(|(_, space)| {
-                may_restore(|cap| credentials.capable_in(cap, space.owner()))
-            }),
+            Self::Restorer(space) => may_restore(credentials, space.now()?.owner()),
+            Self::PidRestorer(processes) => calling_pid_space(processes)
+                .is_ok_and(|(_, space)| may_restore(credentials, space.owner())),
             Self::UserAdmin(user) => {
                 credentials.capable_in(crate::credentials::CAP_SYS_RESOURCE, user)
             }

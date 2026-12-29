@@ -210,7 +210,6 @@ pub(crate) fn seconds(host: &dyn Host) -> i64 {
         .map_or(0, |nanos| (nanos / 1_000_000_000) as i64)
 }
 
-/// The record of a `/proc/sysvipc` file at `index`, as Linux's
 /// The file of `/proc/sysvipc` that shows `records`, which an `O_PATH` open
 /// does not make: it does not run `sysvipc_proc_open`, and so keeps no
 /// namespace.
@@ -225,6 +224,7 @@ pub(crate) fn proc_file<R: crate::seq::Records + 'static>(
     };
     crate::seq::SeqFile::open(records, flags)
 }
+/// The record of a `/proc/sysvipc` file at `index`, as Linux's
 /// `sysvipc_proc_start`, `sysvipc_proc_next` and `sysvipc_find_ipc` walk
 /// them: 0 is its header, and `n` the object at index `n - 1` or, with
 /// none there, the first after it, followed by the one at its own index

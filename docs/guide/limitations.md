@@ -3431,10 +3431,11 @@ still follow 7.0 and are moving to master
   where 7.0 looks at the namespace itself alone. The unit tests alone check
   both. The inode numbers of new namespaces are not Linux's, which
   reuses freed ones. `listns` leaves out an IPC namespace that only
-  attached shared memory or an open file of `/proc/sysvipc` still keeps, and
-  the user namespaces above it, as Linux does. It still lists one that only,
-  for example, the credentials of an open file or a socket hold, where Linux
-  leaves that out too (its active reference count).
+  attached shared memory or an open file of `/proc/sysvipc` still keeps. It
+  lists any other as long as anything holds it, such as the user namespace
+  that owns such an IPC namespace, or one that only the credentials of an
+  open file or a socket hold, where Linux leaves these out too (its active
+  reference count; in progress).
 - **Files of a mounted host directory on hosts other than Linux and macOS**:
   `lseek` with `SEEK_DATA` or `SEEK_HOLE` treats the whole file as data,
   where Linux finds the holes. On Windows `st_blocks` is also the size

@@ -143,46 +143,32 @@ impl Ledger {
         owner: &Arc<Namespace>,
         maker: u32,
     ) -> Result<Arc<Counted>, Errno> {
-        let mut steps = Vec::new();
+        let item = item.into();
+        let mut counts = self.counts();
+        let mut users = Vec::new();
         let (mut at, mut user) = (&**owner, maker);
         loop {
-            let limits = (!at.is_first_user()).then(|| Arc::clone(&at.users.limits));
-            steps.push(Step {
-                place: (at.id(), user),
-                limits,
-            });
+            let place = (at.id(), user);
+            let there = counts.get(&(place, item)).copied().unwrap_or(0);
+            if there >= self.limit(at, item).load(Ordering::SeqCst) {
+                return Err(Errno(28)); // ENOSPC
+            }
+            users.push(place);
             let Some(parent) = at.users.parent() else {
                 break;
             };
             user = at.users.owner();
             at = parent;
         }
-        self.count_at(item.into(), steps, owner.counted())
-    }
-    /// Counts a new `item` at each of `steps`, or refuses it (`ENOSPC`).
-    fn count_at(
-        self: &Arc<Self>,
-        item: Item,
-        steps: Vec<Step>,
-        owner: Option<Arc<Counted>>,
-    ) -> Result<Arc<Counted>, Errno> {
-        let mut counts = self.counts();
-        for step in &steps {
-            let there = counts.get(&(step.place, item)).copied().unwrap_or(0);
-            let limits = step.limits.as_deref().unwrap_or(&self.first);
-            if there >= limits.of(item).load(Ordering::SeqCst) {
-                return Err(Errno(28)); // ENOSPC
-            }
-        }
-        for step in &steps {
-            *counts.entry((step.place, item)).or_default() += 1;
+        for &place in &users {
+            *counts.entry((place, item)).or_default() += 1;
         }
         drop(counts);
         Ok(Arc::new(Counted {
             ledger: Arc::clone(self),
             item,
-            steps,
-            owner,
+            users,
+            owner: Arc::clone(owner),
         }))
     }
     /// How many of `item` count for kernel user `user` of user namespace
@@ -197,62 +183,31 @@ impl Ledger {
     }
 }
 
-/// Whom an item counts for in one user namespace, and that namespace's
-/// limits: none for the first one, whose limits the [`Ledger`] has.
-#[derive(Clone)]
-struct Step {
-    place: User,
-    limits: Option<Arc<Limits>>,
-}
-
 /// An item's place in the counts, which its last hold gives back.
 pub(crate) struct Counted {
     ledger: Arc<Ledger>,
     item: Item,
-    /// From the user namespace it counts in up to the first one.
-    steps: Vec<Step>,
-    /// The place of the user namespace it counts in, which goes on counting
-    /// as long, though it may be there no more: `listns` leaves out one that
-    /// only this is left of, as Linux does (its active reference count).
-    owner: Option<Arc<Counted>>,
+    users: Vec<User>,
+    /// The user namespace it counts in, which stays, and counts itself, as
+    /// long.
+    owner: Arc<Namespace>,
 }
 impl Counted {
     /// Counts an `item` for the same user as this one: a watch or mark of
     /// the file this one is of.
     pub(crate) fn another(&self, item: Item) -> Result<Arc<Self>, Errno> {
-        self.ledger
-            .count_at(item, self.steps.clone(), self.owner.clone())
-    }
-    /// Whether the first user namespace is what it counts in.
-    pub(crate) fn is_of_the_first(&self) -> bool {
-        self.steps.len() == 1
-    }
-    /// What [`Namespace::grants`] says for the user namespace it counts in,
-    /// which may be there no more.
-    pub(crate) fn owner_grants(
-        &self,
-        own: &Namespace,
-        euid: u32,
-        effective: u64,
-        cap: u64,
-    ) -> bool {
-        // A step's user made the namespace of the step before.
-        self.steps
-            .iter()
-            .position(|step| step.place.0 == own.id())
-            .is_some_and(|at| effective & cap == cap || at > 0 && self.steps[at].place.1 == euid)
+        self.ledger.count(item, &self.owner, self.users[0].1)
     }
 }
 impl std::fmt::Debug for Counted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let users: Vec<_> = self.steps.iter().map(|step| step.place).collect();
-        write!(f, "Counted({:?}, {users:?})", self.item)
+        write!(f, "Counted({:?}, {:?})", self.item, self.users)
     }
 }
 impl Drop for Counted {
     fn drop(&mut self) {
         let mut counts = self.ledger.counts();
-        for &Step { place, .. } in &self.steps {
+        for &place in &self.users {
             if let Some(count) = counts.get_mut(&(place, self.item)) {
                 *count -= 1;
                 if *count == 0 {

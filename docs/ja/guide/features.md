@@ -9463,11 +9463,9 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   これも開いたときの結果を持ち続けます。ただし、どのファイルでも答えるコマンド
   （`FIOCLEX`、`FIONBIO`、`FIGETBSZ` など）は除きます。別のディレクトリへのリンクや
   名前の変更には `REFER` が要り、ファイルの権利が増えてはいけません（`EXDEV`）。
-  ファイルの権利を扱わない層は、`REFER` を求めません。リンクと名前の変更では、名前そのものの
+  ファイルの権利を扱わない層は、`REFER` を求めません。名前の変更では、名前そのものの
   確認（`ENOENT`、`EEXIST`）の後、ディレクトリへの許可の確認の前に、これらを確かめます。
-  Linux の `security_path_link` と `security_path_rename` が、`vfs_link` と `vfs_rename` の
-  確認より前にあるのと同じです。ただし、`/dev` と `/dev/pts` にあるカーネル自身の名前どうしの
-  リンクは、Linux では先に Landlock を確かめますが、ここではその前に `EPERM` です。
+  Linux の `security_path_rename` が `vfs_rename` の確認より前にあるのと同じです。
   TCP のソケットの `bind` にはそのポートの `LANDLOCK_ACCESS_NET_BIND_TCP` が、`connect`
   には `CONNECT_TCP` が要ります。その前に、Linux と同じくアドレスを確かめます。
   `AF_UNSPEC` への `connect` は確かめません。UDP のソケットの `bind` には

@@ -11326,11 +11326,9 @@ one only with an `--allow-net`.
   (`FIOCLEX`, `FIONBIO`, `FIGETBSZ` and the like). A link or rename to another
   directory needs `REFER` and must not give the file more rights than it had
   (`EXDEV`); a layer that handles no file right does not ask for it. A
-  link or rename meets these checks after its names' own (`ENOENT`, `EEXIST`)
-  and before the caller's permissions on the directories, as Linux's
-  `security_path_link` and `security_path_rename` come before `vfs_link`'s and
-  `vfs_rename`'s; a link between two of the kernel's own names in `/dev` or
-  `/dev/pts` is `EPERM` before them here, where Linux asks Landlock first. A TCP
+  rename meets these checks after its names' own (`ENOENT`, `EEXIST`) and
+  before the caller's permissions on the directories, as Linux's
+  `security_path_rename` comes before `vfs_rename`'s. A TCP
   socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
   `connect` `CONNECT_TCP` for the port, with Linux's checks of the address
   first; `connect` to `AF_UNSPEC` is not checked. A UDP socket's `bind` needs

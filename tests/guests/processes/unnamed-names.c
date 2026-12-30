@@ -51,18 +51,14 @@ static const struct {
     const char *name;
     int flag;
 } flags[] = {{"plain", 0}, {"immutable", 0x10}, {"append-only", 0x20}};
-static const char *const kinds[] = {"named", "unnamed", "exclusive", "removed"};
-// Where the new name is: on this mount, on another and on a read-only one, and
-// by l, a link of /proc to this directory.
-static char long_name[2 + 256 + 1] = "b/", long_read_only[3 + 256 + 1] = "ro/";
+static const char *const kinds[] = {"unnamed", "exclusive", "removed"};
+// Where the new name is, some by l, a link of /proc to this directory.
+static char long_name[2 + 256 + 1] = "b/";
 static char long_missing[5 + 256 + 1] = "none/", long_in_file[5 + 256 + 1] = "file/";
-static char long_other[11 + 256 + 1] = "other/none/";
 static const char *const places[] = {
-    "a/new",     "b/new",      "b/there",  "none/new",       "file/new",       "b/there/",
-    "b/new/",    "b/dangling/", "b/.",     long_name,        "other/new",      "other/there",
-    "other/none/new", "other/file/new", "ro/new", "ro/there", "ro/none/new",
-    long_read_only, long_missing, long_in_file, long_other, "l/b/new", "l/b/there/", "l/b/new/",
-    "l/none/new",
+    "a/new",     "b/new",       "b/there",  "none/new", "file/new",   "b/there/",  "b/new/",
+    "b/dangling/", "b/.",       long_name,  long_missing, long_in_file, "l/b/new", "l/b/there/",
+    "l/b/new/",  "l/none/new",
 };
 
 static void allow(int rules, const char *dir, uint64_t rights) {
@@ -153,82 +149,6 @@ static void rows(const struct domain *d, int user, int shut, int f, int by_link)
         printf("\n");
     }
     need(seteuid(0), "seteuid at the end");
-    for (size_t p = 0; p < COUNT(places); p++) {
-        change(fds[0][p], 0);
-        snprintf(name, sizeof name, "a/0-%zu", p);
-        need(unlink(name), "unlink at the end");
-    }
-    fflush(stdout);
-}
-
-// A directory is refused only after its new name was looked at, and a file that
-// is not there before that.
-static void path_rows(const struct domain *d) {
-    static const char *const sources[] = {"a", "a/none", "none/none", "file/none"};
-    restrict_to(d);
-    for (size_t s = 0; s < COUNT(sources); s++) {
-        printf("%s, %s:", sources[s], d->name);
-        for (size_t p = 0; p < COUNT(places); p++)
-            printf(" %d", link(sources[s], places[p]) < 0 ? -errno : 0);
-        printf("\n");
-    }
-    fflush(stdout);
-}
-
-// A file that is held and has lost its name is there all the same: what is
-// wrong with the new name is told first. A free name on this mount is left out,
-// and a removed working directory by /proc/self/cwd (docs/guide/limitations.md).
-static void held_rows(void) {
-    static const char *const sources[] = {"removed link", "renamed link", "removed directory"};
-    int top = open(".", O_PATH), fds[2];
-    need(top, "open the top");
-    for (int i = 0; i < 2; i++) {
-        need(symlink("nowhere", "held"), "symlink held");
-        fds[i] = open("held", O_PATH | O_NOFOLLOW);
-        need(fds[i], "open held");
-        need(i ? rename("held", "moved") : unlink("held"), "take the name");
-    }
-    need(mkdir("gone", 0755), "mkdir gone");
-    for (size_t s = 0; s < COUNT(sources); s++)
-        for (int by_link = 0; by_link < (s < 2 ? 2 : 1); by_link++) {
-            int held = s < 2 ? fds[s] : AT_FDCWD;
-            char old[64] = "";
-            if (s < 2)
-                snprintf(old, sizeof old, "/proc/self/fd/%d", held);
-            else {
-                need(chdir("gone"), "chdir gone");
-                need(unlinkat(top, "gone", AT_REMOVEDIR), "rmdir gone");
-            }
-            printf("%s, %s:", sources[s], by_link ? "link" : "empty");
-            for (size_t p = 0; p < COUNT(places); p++) {
-                const char *to = places[p];
-                // l is a link to the working directory, which is gone.
-                if (p < 2 || (to[0] == 'l' && (s == 2 || !strcmp(to, "l/b/new"))))
-                    continue;
-                long r = linkat(by_link ? AT_FDCWD : held, by_link ? old : "", top, to,
-                                by_link ? AT_SYMLINK_FOLLOW : AT_EMPTY_PATH);
-                printf(" %d", r < 0 ? -errno : 0);
-            }
-            printf("\n");
-        }
-    need(unlinkat(top, "moved", 0), "unlink moved");
-    fflush(stdout);
-}
-
-// Other calls that make a name find one too long as early as a link does.
-static void long_rows(int user, int shut) {
-    const char *const names[] = {long_name, long_read_only};
-    need(chmod("b", shut ? 0755 : 0777), "chmod");
-    if (user)
-        need(seteuid(1000), "seteuid");
-    printf("%s, b %s, too long:", user ? "user" : "root", shut ? "shut" : "open");
-    for (size_t p = 0; p < COUNT(names); p++) {
-        printf(" mkdir %d", mkdir(names[p], 0755) < 0 ? -errno : 0);
-        printf(" symlink %d", symlink("x", names[p]) < 0 ? -errno : 0);
-        printf(" mknod %d", mknod(names[p], S_IFIFO | 0644, 0) < 0 ? -errno : 0);
-        printf(" open %d", open(names[p], O_CREAT | O_WRONLY, 0644) < 0 ? -errno : 0);
-    }
-    printf("\n");
     fflush(stdout);
 }
 
@@ -255,10 +175,8 @@ int main(void) {
     int bad = 0;
     umask(0);
     memset(long_name + 2, 'x', 256);
-    memset(long_read_only + 3, 'x', 256);
     memset(long_missing + 5, 'x', 256);
     memset(long_in_file + 5, 'x', 256);
-    memset(long_other + 11, 'x', 256);
     need(unshare(CLONE_NEWNS), "unshare");
     need(mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL), "make private");
     need(mount("tmpfs", "/tmp", "tmpfs", 0, "mode=755"), "mount /tmp");
@@ -269,15 +187,6 @@ int main(void) {
     file("file");
     need(symlink("nowhere", "b/dangling"), "symlink");
     need(symlink("/proc/self/cwd", "l"), "symlink l");
-    static const char *const others[] = {"other", "ro"};
-    for (size_t i = 0; i < COUNT(others); i++) {
-        need(mkdir(others[i], 0755), others[i]);
-        need(mount("tmpfs", others[i], "tmpfs", 0, "mode=777"), "mount another");
-    }
-    file("other/there");
-    file("other/file");
-    file("ro/there");
-    need(mount("none", "ro", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL), "read-only");
     printf("to");
     for (size_t p = 0; p < COUNT(places); p++)
         printf(" %.9s", places[p]);
@@ -295,28 +204,6 @@ int main(void) {
                     }
                     bad |= ended(child);
                 }
-    for (size_t d = 0; d < COUNT(domains); d++) {
-        pid_t child = started();
-        if (child == 0) {
-            path_rows(&domains[d]);
-            _exit(0);
-        }
-        bad |= ended(child);
-    }
-    pid_t holder = started();
-    if (holder == 0) {
-        held_rows();
-        _exit(0);
-    }
-    bad |= ended(holder);
-    for (int which = 0; which < 4; which++) {
-        pid_t child = started();
-        if (child == 0) {
-            long_rows(which / 2, which % 2);
-            _exit(0);
-        }
-        bad |= ended(child);
-    }
     printf("end %d\n", bad);
     return bad;
 }

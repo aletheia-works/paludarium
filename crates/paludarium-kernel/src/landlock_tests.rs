@@ -1593,7 +1593,7 @@ fn a_file_without_a_name_gets_one_as_any_other_does() {
 }
 
 /// Nor does a file get its first name that may not change or only grow. What is
-/// at the name, and then the domain, tell first, of a file with a name too.
+/// at the name, and then the domain, tell first.
 #[test]
 fn an_unchangeable_file_without_a_name_gets_none() {
     const O_TMPFILE: u64 = 0o20_200_000;
@@ -1603,7 +1603,7 @@ fn an_unchangeable_file_without_a_name_gets_none() {
     const ENOTDIR: i64 = -20;
     for (flag, refused) in [(0x10, EPERM), (0x20, EPERM), (0x40, 0)] {
         for (domain, allowed) in [(false, refused), (true, EACCES)] {
-            for (unnamed, by_link) in [(true, false), (true, true), (false, false)] {
+            for by_link in [false, true] {
                 for (to, expected) in [
                     ("/tmp/new", allowed),
                     ("/tmp/there", EEXIST),
@@ -1612,84 +1612,29 @@ fn an_unchangeable_file_without_a_name_gets_none() {
                 ] {
                     let mut e = Env::new();
                     e.make("/tmp/there");
-                    let fd = if unnamed {
-                        e.on(OPEN, "/tmp", [O_TMPFILE | 2, 0o600])
-                    } else {
-                        e.on(OPEN, "/tmp/f", [0o102, 0o600])
-                    };
+                    let fd = e.on(OPEN, "/tmp", [O_TMPFILE | 2, 0o600]);
                     let at = e.words(0x50, &[flag]);
                     assert_eq!(e.call(16, [fd as u64, SETFLAGS, at, 0, 0]), 0);
                     if domain {
                         e.restrict(&[(MKFILE, &[])]);
                     }
                     let got = name_opened(&mut e, fd, to, by_link);
-                    assert_eq!(got, expected, "{flag:x} {domain} {unnamed} {by_link} {to}");
+                    assert_eq!(got, expected, "{flag:x} {domain} {by_link} {to}");
                 }
             }
         }
     }
 }
 
-/// The domain's answer comes before that of the directory's mode.
+/// What is wrong with a first name is told before anything that refuses the file.
 #[test]
-fn a_domain_refuses_a_name_before_the_directory_does() {
-    const CHMOD: u64 = 90;
-    for (rights, expected) in [(MKFILE, EXDEV), (MKFILE | REFER, EACCES)] {
-        let mut e = Env::new();
-        e.two_directories("/tmp/t");
-        assert_eq!(e.on(CHMOD, "/tmp/t/a", [0o777, 0]), 0);
-        let user = e.t.state.credentials.setresgid(1000, 1000, 1000).unwrap();
-        e.t.state.credentials = user.setresuid(1000, 1000, 1000).unwrap();
-        let fd = e.on(OPEN, "/tmp/t/a/mine", [0o102, 0o600]);
-        // PR_SET_NO_NEW_PRIVS.
-        assert_eq!(e.call(157, [38, 1, 0, 0, 0]), 0);
-        e.restrict(&[(MKFILE | REFER, &[("/tmp/t", rights)])]);
-        let got = name_opened(&mut e, fd, "/tmp/t/b/new", true);
-        assert_eq!(got, expected, "{rights:x}");
-    }
-}
-
-/// The descriptor of a new queue `q`.
-fn queue(e: &mut Env) -> i64 {
-    let name = e.put(1, "q");
-    e.call(240, [name, 0o102, 0o600, 0, 0])
-}
-
-/// A queue, and a file of `/dev`, is on another mount than a free name, by a
-/// link of `/proc` to the name's directory too.
-#[test]
-fn a_link_of_a_queue_leaves_its_mount() {
-    for to in ["/tmp/new", "/tmp/l/new"] {
-        for source in ["queue", "opened queue", "device"] {
-            let mut e = Env::new();
-            assert_eq!(e.two(SYMLINK, "/proc/self/root/tmp", "/tmp/l"), 0);
-            let fd = queue(&mut e);
-            assert!(fd >= 0, "{fd}");
-            let got = match source {
-                "queue" => e.two(LINK, "/dev/mqueue/q", to),
-                "device" => e.two(LINK, "/dev/null", to),
-                _ => name_opened(&mut e, fd, to, false),
-            };
-            assert_eq!(got, EXDEV, "{source} {to}");
-        }
-    }
-}
-
-/// What a link gives its new name is looked at before anything of the file:
-/// what is there, its directory, whether a file can have such a name, a slash
-/// after it and its mount, in that order. Neither how the file is named nor what
-/// would refuse it later changes an answer, nor that a file the thread holds has
-/// lost its own name.
-#[test]
-fn a_new_name_is_looked_at_before_the_file_it_is_for() {
-    const O_NOFOLLOW: u64 = 0o400_000;
-    const CHDIR: u64 = 80;
-    const RMDIR: u64 = 84;
+fn a_first_name_is_looked_at_before_its_file() {
     const O_TMPFILE: u64 = 0o20_200_000;
     const SETFLAGS: u64 = 0x4008_6602;
-    let long = ["/tmp", "/tmp/none", "/tmp/there", "/ro/none"];
+    let long = ["/tmp", "/tmp/none", "/tmp/there"];
     let long = long.map(|dir| format!("{dir}/{}", "x".repeat(256)));
-    let names = [
+    let mut wrong = Vec::new();
+    for (to, expected) in [
         ("/tmp/there", -17),
         ("/tmp/there/", -17),
         ("/tmp/dangling", -17),
@@ -1697,145 +1642,30 @@ fn a_new_name_is_looked_at_before_the_file_it_is_for() {
         ("/tmp/.", -17),
         ("/tmp/free/", ENOENT),
         ("/tmp/none/new", ENOENT),
+        ("/tmp/none/new/", ENOENT),
         ("/tmp/there/new", -20),
         (&long[0][..], -36),
         (&long[1][..], ENOENT),
         (&long[2][..], -20),
-        (&long[3][..], ENOENT),
-        // By a link of `/proc` to the same directory.
-        ("/tmp/l/there", -17),
-        ("/tmp/l/there/", -17),
-        ("/tmp/l/free/", ENOENT),
-        ("/tmp/l/none/new", ENOENT),
-        ("/tmp/lr/new", -30),
-        ("/tmp/lr/there", -17),
-        ("/ro/there", -17),
-        ("/ro/new", -30),
-        ("/ro/new/", ENOENT),
-        ("/ro/none/new", ENOENT),
-    ];
-    let mut wrong = Vec::new();
-    for source in [
-        "unnamed",
-        "opened",
-        "path",
-        "directory",
-        "device",
-        "queue",
-        "opened queue",
-        "missing",
-        "removed link",
-        "renamed link",
-        "removed working directory",
     ] {
-        for refused in ["not", "domain", "allowed", "flag"] {
-            for (to, expected) in names {
+        for refused in ["not", "domain", "flag"] {
+            for by_link in [false, true] {
                 let mut e = Env::new();
                 e.make("/tmp/there");
                 assert_eq!(e.two(SYMLINK, "nowhere", "/tmp/dangling"), 0);
-                assert_eq!(e.two(SYMLINK, "/proc/self/root/tmp", "/tmp/l"), 0);
-                assert_eq!(e.two(SYMLINK, "/proc/self/root/ro", "/tmp/lr"), 0);
-                assert_eq!(e.on(MKDIR, "/ro", [0o755, 0]), 0);
-                assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
-                let (at, kind) = (e.put(1, "/ro"), e.put(2, "tmpfs"));
-                assert_eq!(e.call(165, [at, at, kind, 0, 0]), 0);
-                e.make("/ro/there");
-                assert_eq!(e.call(165, [0, at, 0, 33, 0]), 0);
-                let fd = match source {
-                    "unnamed" => e.on(OPEN, "/tmp", [O_TMPFILE | 2, 0o600]),
-                    "directory" => e.on(OPEN, "/tmp/d", [0, 0]),
-                    "device" => e.on(OPEN, "/dev/null", [2, 0]),
-                    "queue" | "opened queue" => queue(&mut e),
-                    "removed link" | "renamed link" => {
-                        assert_eq!(e.two(SYMLINK, "nowhere", "/tmp/s"), 0);
-                        let fd = e.on(OPEN, "/tmp/s", [O_PATH | O_NOFOLLOW, 0]);
-                        let gone = match source {
-                            "removed link" => e.on(UNLINK, "/tmp/s", [0, 0]),
-                            _ => e.two(RENAME, "/tmp/s", "/tmp/s2"),
-                        };
-                        assert_eq!(gone, 0);
-                        fd
-                    }
-                    "removed working directory" => {
-                        assert_eq!(e.on(CHDIR, "/tmp/d", [0, 0]), 0);
-                        e.on(RMDIR, "/tmp/d", [0, 0])
-                    }
-                    _ => e.on(OPEN, "/tmp/f", [0o102, 0o600]),
-                };
-                assert!(fd >= 0, "{source}: {fd}");
-                let kept = ["unnamed", "opened", "path", "directory", "missing"];
-                if refused == "flag" && kept.contains(&source) {
-                    let at = e.words(0x50, &[0x10]);
-                    assert_eq!(e.call(16, [fd as u64, SETFLAGS, at, 0, 0]), 0);
-                }
+                let fd = e.on(OPEN, "/tmp", [O_TMPFILE | 2, 0o600]);
+                assert!(fd >= 0, "{fd}");
                 match refused {
-                    "domain" => e.restrict(&[(MKFILE | REFER, &[])]),
-                    "allowed" => e.restrict(&[(MKFILE, &[("/", MKFILE)])]),
+                    "domain" => e.restrict(&[(MKFILE, &[])]),
+                    "flag" => {
+                        let at = e.words(0x50, &[0x10]);
+                        assert_eq!(e.call(16, [fd as u64, SETFLAGS, at, 0, 0]), 0);
+                    }
                     _ => {}
                 }
-                let got = match source {
-                    "path" => e.two(LINK, "/tmp/f", to),
-                    "directory" => e.two(LINK, "/tmp/d", to),
-                    "queue" => e.two(LINK, "/dev/mqueue/q", to),
-                    "missing" => e.two(LINK, "/tmp/no", to),
-                    "removed working directory" => name_opened(&mut e, FDCWD as i64, to, false),
-                    // By both ways to say which file it is.
-                    "removed link" | "renamed link" => {
-                        let got = name_opened(&mut e, fd, to, false);
-                        assert_eq!(got, name_opened(&mut e, fd, to, true), "{source} {to}");
-                        got
-                    }
-                    _ => name_opened(&mut e, fd, to, source == "device"),
-                };
-                // A file that is not there is told before the new name.
-                let expected = if source == "missing" {
-                    ENOENT
-                } else {
-                    expected
-                };
+                let got = name_opened(&mut e, fd, to, by_link);
                 if got != expected {
-                    wrong.push((source, refused, to.get(..20).unwrap_or(to), got, expected));
-                }
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{} differ: {wrong:#?}", wrong.len());
-}
-
-/// Too long a name is told before the directory's mode, or its mount, refuses
-/// one, by each call that makes a name.
-#[test]
-fn a_name_too_long_is_told_before_the_directory_refuses_it() {
-    let long = "x".repeat(256);
-    let mut wrong = Vec::new();
-    for user in [false, true] {
-        let shut = if user { EACCES } else { 0 };
-        for (dir, short) in [("/tmp/shut", shut), ("/ro", -30)] {
-            for (name, expected) in [("n", short), (&long[..], -36)] {
-                for call in ["mkdir", "symlink", "mknod", "open", "link"] {
-                    let mut e = Env::new();
-                    for at in ["/tmp/shut", "/ro"] {
-                        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
-                    }
-                    let (at, kind) = (e.put(1, "/ro"), e.put(2, "tmpfs"));
-                    assert_eq!(e.call(165, [at, at, kind, 0, 0]), 0);
-                    assert_eq!(e.call(165, [0, at, 0, 33, 0]), 0);
-                    e.make("/tmp/f");
-                    if user {
-                        let ids = e.t.state.credentials.setresgid(1000, 1000, 1000).unwrap();
-                        e.t.state.credentials = ids.setresuid(1000, 1000, 1000).unwrap();
-                    }
-                    let path = format!("{dir}/{name}");
-                    let got = match call {
-                        "mkdir" => e.on(MKDIR, &path, [0o755, 0]),
-                        "symlink" => e.two(SYMLINK, "x", &path),
-                        "mknod" => e.on(133, &path, [0o010_644, 0]),
-                        "open" => e.on(OPEN, &path, [0o101, 0o600]).min(0),
-                        _ => e.two(LINK, "/tmp/f", &path),
-                    };
-                    if got != expected {
-                        wrong.push((call, dir, name.len(), user, got, expected));
-                    }
+                    wrong.push((to.get(..20).unwrap_or(to), refused, by_link, got, expected));
                 }
             }
         }

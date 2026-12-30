@@ -75,7 +75,7 @@ pub(crate) fn slash_ends(fs: &dyn paludarium_host::HostFs, path: &[u8]) -> bool 
 }
 /// `raw` without the slashes it ends in, which would have a walk follow
 /// the last name; a root stays one.
-pub(crate) fn last_itself(raw: &[u8]) -> &[u8] {
+fn last_itself(raw: &[u8]) -> &[u8] {
     match trimmed(raw) {
         [] => raw,
         name => name,
@@ -105,14 +105,6 @@ fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
         || files.path(dir, raw.to_vec()).is_ok_and(is_one)
 }
 
-/// Whether a file can have the last name of `raw` (`ENAMETOOLONG`), which the
-/// lookup of it tells before the mount or the directory's mode has a say.
-pub(crate) fn short_enough(raw: &[u8]) -> Result<(), Errno> {
-    match trimmed(raw).rsplit(|&b| b == b'/').next() {
-        Some(name) if name.len() > 255 => Err(Errno::ENAMETOOLONG),
-        _ => Ok(()),
-    }
-}
 /// What `filename_create` says of a last name to make, once the directory
 /// it is in is found, before the mount or the file system has a say: one
 /// that is no name (`.`, `..` or a root) is there (`EEXIST`), and so is
@@ -227,7 +219,7 @@ pub(crate) fn want_write_parent(files: &Files, dir: u64, raw: &[u8]) -> Result<(
     }
 }
 /// [`want_write`] for a change to the directory `parent`, if it is one.
-pub(crate) fn want_write_in(files: &Files, parent: &Route) -> Result<(), Errno> {
+fn want_write_in(files: &Files, parent: &Route) -> Result<(), Errno> {
     // A directory of the kernel's is by its own path, which the caller's
     // namespace may not have (a devtmpfs as its root): its mount says.
     if crate::files::Generated::of(parent).kernels() {
@@ -252,12 +244,10 @@ pub(crate) fn want_write_new(
     {
         return Ok(());
     }
-    // Too long a name is the call's to find, before this too.
-    let found = |p| {
-        let found = files.fs().metadata(&p, false);
-        matches!(found, Ok(_) | Err(Errno::ENAMETOOLONG))
-    };
-    if files.path(dir, trimmed(raw).to_vec()).is_ok_and(found) {
+    if files
+        .path(dir, trimmed(raw).to_vec())
+        .is_ok_and(|p| files.fs().metadata(&p, false).is_ok())
+    {
         return Ok(());
     }
     want_write_parent(files, dir, raw)
@@ -1198,7 +1188,6 @@ pub(crate) fn open(
     }
     match (found.parent, found.file) {
         (Some(parent), None) if flags & O_CREAT != 0 => {
-            short_enough(makes.map_or(raw, |name| &name[..]))?;
             may_create(creds, &parent)?;
             Ok(Some(parent))
         }
@@ -1305,9 +1294,6 @@ pub(crate) fn create(
     let files = at.files();
     // The last name is not followed with a trailing slash either.
     let found = search(at, creds, dir, last_itself(raw), false)?;
-    if found.parent.is_some() {
-        short_enough(raw)?;
-    }
     new_name(files, dir, raw, directory)?;
     if found.file.is_none() {
         want_write_new(files, dir, raw, directory)?;

@@ -82,8 +82,6 @@ impl Table {
         }
         for name in ["linked", "moved", "ours"] {
             self.e.on(UNLINK, &format!("{base}/mine/{name}"), [0, 0]);
-            // The directory `sub`, moved there.
-            self.e.on(RMDIR, &format!("{base}/mine/{name}"), [0, 0]);
         }
         for (path, owner, mode) in [
             (at("file"), 0, 0o755),

@@ -1786,44 +1786,6 @@ fn object(path: u64, fd: u64, flags: u32) -> Attr {
         .half(12, flags)
 }
 
-/// Too long a name for a pinned map is told before its mount or its file system
-/// refuses one, once its directory is found.
-#[test]
-fn a_name_too_long_for_a_pinned_map_is_told_first() {
-    let long = "x".repeat(256);
-    for read_only in [false, true] {
-        let (mut k, mut t, m) = setup();
-        let put = |at: u64, text: &str| {
-            m.write(GuestAddr(DATA + at), format!("{text}\0").as_bytes())
-                .unwrap();
-            DATA + at
-        };
-        let (dir, kind) = (put(0xa00, "/pins"), put(0xa20, "bpf"));
-        assert_eq!(syscall(&mut k, &mut t, &m, 83, [dir, 0o755, 0, 0, 0, 0]), 0);
-        let mut mount = |flags| syscall(&mut k, &mut t, &m, 165, [kind, dir, kind, flags, 0, 0]);
-        assert_eq!(mount(0), 0);
-        if read_only {
-            assert_eq!(mount(1 | 32), 0);
-        }
-        let file = put(0xa40, "/file");
-        let made = syscall(&mut k, &mut t, &m, 2, [file, 0o101, 0o600, 0, 0, 0]);
-        assert!(made < 100, "{made}");
-        let fd = make(&mut k, &mut t, &m, map(ARRAY, 4, 8, 4, 0));
-        for (path, expected) in [
-            (format!("/pins/{long}"), 36),
-            (format!("/{long}"), 36),
-            (format!("/pins/none/{long}"), 2),
-            (format!("/pins/none/{long}/m/"), 2),
-            (format!("/file/{long}"), 20),
-            ("/file/m".to_string(), 20),
-        ] {
-            let at = put(0xc00, &path);
-            let got = bpf(&mut k, &mut t, &m, OBJ_PIN, &object(at, fd, 0));
-            assert_eq!(got, errno(Errno(expected)), "{read_only} {}", path.len());
-        }
-    }
-}
-
 #[test]
 fn a_pinned_map_stays_in_a_bpf_file_system_until_its_name_goes() {
     let (mut k, mut t, m) = setup();

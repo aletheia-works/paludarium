@@ -2503,16 +2503,12 @@ still follow 7.0 and are moving to master
   These are being implemented.
   A path with a name longer than 255 bytes is `ENAMETOOLONG` at once, where
   Linux first comes to what is wrong before that name (`ENOENT`, `ENOTDIR`), as
-  a walk through a symbolic link does here, and as a link does for the last name
-  of its new path, and `BPF_OBJ_PIN` where no slash follows it. Where the walk
-  also goes through a link
+  a walk through a symbolic link does here. Where the walk also goes through a link
   of `/proc` (`/proc/self/cwd`), into `/proc` or `/dev`, or by an `openat2` with
   `RESOLVE_*`, the error may be another than Linux's there too: `ENAMETOOLONG` too
   early, or `ENOENT` in place of `ENAMETOOLONG` or `ENOTDIR`. Under a `chroot`, a path
   that would go up by `..` past its root can follow more than 40 links (`ELOOP` on
-  Linux). A link of a removed working directory by `/proc/self/cwd` is `ENOENT`
-  before anything of the new name is looked at, where Linux tells what is wrong
-  with the new name first. These are being implemented.
+  Linux). These are being implemented.
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.

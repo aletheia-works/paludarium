@@ -131,8 +131,7 @@ pub(crate) fn pin(
         return Err(Errno::ENOENT);
     }
     // The directory must be there for the checks after it.
-    crate::files::parent_there(c, &p)?;
-    crate::permissions::short_enough(&raw)?;
+    c.files.fs().metadata(&split(&p).0, true)?;
     crate::permissions::want_write_new(c.files, dir, &raw, false)?;
     let Some(at) = on_bpffs(c, &p, false) else {
         return Err(Errno::EPERM);

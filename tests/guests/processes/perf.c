@@ -2196,9 +2196,11 @@ static int case_throttle(void) {
        leader's period of 500 us never passes. Its buffer gets the
        group's THROTTLE and UNTHROTTLE records and none of its samples.
        A virtual CPU that its host stops for that long between the starts
-       of the two clocks can still give the leader one, so the case takes up to
-       20 tries of 20 ms until one shows none; the line gives the last
-       try's samples and what all of them told of the rest. */
+       of the two clocks can still give the leader one, and one that misses the
+       ticks of a try leaves it throttled at its end: the UNTHROTTLE is then the
+       next try's first record. So the case takes up to 20 tries of 20 ms until
+       one shows none of its samples and an UNTHROTTLE has come; the line gives
+       the last try's samples and what all of them told of the rest. */
     struct attr slow = software(0);
     slow.sample_period = 500000;
     slow.sample_type = SAMPLE_TID;
@@ -2216,7 +2218,7 @@ static int case_throttle(void) {
     if (sampled) {
         ioctl(sampling_leader, IOC_ID, &sl.id);
         uint64_t sl_tail = 0;
-        for (int tries = 0; tries == 0 || (tries < 20 && sl.samples); tries++) {
+        for (int tries = 0; tries == 0 || (tries < 20 && (sl.samples || !sl.unthrottles)); tries++) {
             sl.samples = 0;
             ioctl(sampling_leader, IOC_ENABLE, 0);
             spin_cpu(20000000L);

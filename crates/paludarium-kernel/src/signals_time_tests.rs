@@ -1098,6 +1098,15 @@ fn a_bad_frame_with_a_sigsegv_that_waits_ends_the_process_where_it_may_not_be_ta
     let held = &f.thread.state.pending[next];
     assert_eq!((held.number, held.synchronous), (11, true));
     assert_eq!(signals::siginfo(&f.thread.state, held), before);
+    // Nor does a timer's signal take the place of one that has only its
+    // number, once held.
+    let bare = |synchronous| PendingSignal {
+        share: crate::sigpending::Share::Bare,
+        synchronous,
+        ..own(11)
+    };
+    assert!(crate::sigpending::replaced(&bare(false), &own(11)));
+    assert!(!crate::sigpending::replaced(&bare(true), &own(11)));
     // So the process ends, as by a forced signal.
     assert_eq!(
         f.kernel.checkpoint(&mut f.thread, &f.mem),

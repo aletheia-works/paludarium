@@ -314,7 +314,11 @@ pub(crate) fn meets(pending: &[PendingSignal], signal: &PendingSignal) -> (bool,
 /// Whether `signal`, with more than its number, takes the place of `old`,
 /// which has only that.
 pub(crate) fn replaced(old: &PendingSignal, signal: &PendingSignal) -> bool {
-    old.number == signal.number && old.target == signal.target && matches!(old.share, Share::Bare)
+    // Not one a bad frame made the forced signal ([`crate::signals::hold`]).
+    old.number == signal.number
+        && old.target == signal.target
+        && matches!(old.share, Share::Bare)
+        && !old.synchronous
 }
 
 /// Whether the signal of `timer` is one with its last, which waits among

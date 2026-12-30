@@ -460,7 +460,9 @@ pub(crate) fn siginfo(process: &ThreadState, signal: &PendingSignal) -> [u8; 128
         info[16..20].copy_from_slice(&timer.id.to_le_bytes());
         info[20..24].copy_from_slice(&timer.overrun.to_le_bytes());
         info[24..32].copy_from_slice(&timer.value.to_le_bytes());
-    } else if signal.synchronous {
+    } else if signal.synchronous && signal.code > 0 {
+        // A fault's, not a sent one that a bad frame made the forced
+        // one ([`hold`]), whose code is none of the kernel's.
         info[16..24].copy_from_slice(&signal.addr.to_le_bytes());
         // `force_sig_mceerr` gives the poisoned page's size (`PAGE_SHIFT`)
         // as `si_addr_lsb`.
@@ -1105,10 +1107,12 @@ pub(crate) fn bad_frame(process: &ThreadState, traced: bool, init: bool) -> BadF
     }
 }
 /// Makes the SIGSEGV that waits for the thread the one a bad frame forced
-/// ([`BadFrame::Waiting`]): it keeps its place in the queue and the
-/// siginfo it came with, and is from now taken before any signal that
-/// comes later, and ends the process if the thread blocks or ignores it by
-/// then, as a forced signal does. A `sigaction` of another thread that
+/// ([`BadFrame::Waiting`]): it keeps its place in the queue, and from now
+/// it is taken before any signal that comes later, and ends the process if
+/// the thread blocks or ignores it by then, as a forced signal does. Its
+/// siginfo stays the one it came with ([`siginfo`] tells a sent signal from
+/// a fault's by its code), and a timer's signal does not take its place
+/// ([`crate::sigpending::replaced`]). A `sigaction` of another thread that
 /// ignores SIGSEGV meanwhile discards it like any signal that waits.
 pub(crate) fn hold(process: &mut ThreadState) {
     use paludarium_types::signal::SIGSEGV;
@@ -1117,16 +1121,9 @@ pub(crate) fn hold(process: &mut ThreadState) {
         .iter()
         .position(|s| s.number == SIGSEGV && s.target == PendingTarget::Thread);
     if let Some(index) = found {
-        let info = siginfo(process, &process.pending[index]);
-        process.pending.change(|pending| {
-            let signal = &mut pending[index];
-            if signal.queued.is_none() {
-                let mut queued = [0; 48];
-                queued.copy_from_slice(&info[..48]);
-                signal.queued = Some(queued);
-            }
-            signal.synchronous = true;
-        });
+        process
+            .pending
+            .change(|pending| pending[index].synchronous = true);
     }
 }
 /// The siginfo of the signal `number` that waits for the thread, which a

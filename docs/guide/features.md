@@ -11226,8 +11226,11 @@ one only with an `--allow-net`.
   frame is set up, and the other signals that the mask lets through are
   taken after it. The call gives 0. Where only the floating-point state of
   the frame cannot be read, the registers of the frame are restored, so the
-  handler's frame returns to them; with no frame to read the mask and the
-  registers stay.
+  handler's frame returns to them, but not where the frame's `cs` or `ss`
+  does not load either: that frame's registers are left alone. With no
+  frame to read the mask and the registers stay. Where a `SIGSEGV` waits
+  for the thread already, the process ends at once, which is not as Linux
+  ([Limitations](limitations.md)).
 - `sigaction` keeps and shows only the flags Linux knows (`UAPI_SA_FLAGS`:
   `SA_NOCLDSTOP`, `SA_NOCLDWAIT`, `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`,
   `SA_NODEFER`, `SA_RESETHAND`, `SA_EXPOSE_TAGBITS`, `SA_RESTORER`), so a

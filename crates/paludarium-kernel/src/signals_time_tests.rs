@@ -924,7 +924,9 @@ fn bad_return_of(
             match how {
                 // The floating-point state is the one the thread had.
                 Spoilt::State => assert_eq!((r12, rax, f.thread.cpu.xmm[0]), (0x1234, 0, 0xb)),
-                Spoilt::Address | Spoilt::Gone(_) => assert_eq!(rax, 0),
+                // Nor is any register of a frame whose address is refused.
+                Spoilt::Address => assert_eq!((r12 == 0x1234, rax), (false, 0)),
+                Spoilt::Gone(_) => assert_eq!(rax, 0),
                 // Nor the frame's cs.
                 Spoilt::Segment => {
                     let selectors = f.mem.read_u64(GuestAddr(base + 48 + 144)).unwrap();
@@ -972,6 +974,7 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
         assert_eq!(bad_return(State, 0, HANDLER, &[other], &[other]), Other);
         // One the frame's mask blocks waits on: its handler does not run.
         let kept = 1 << (other - 1);
+        assert_eq!(bad_return(State, kept, 0, &[other], &[]), Ends(11));
         assert_eq!(
             bad_return(State, kept, HANDLER, &[other], &[other]),
             Handler(0x80, true, 0x400000)
@@ -1010,6 +1013,7 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
     assert_eq!(bad_return(Address, SEGV, 0, &[8], &[]), Ends(11));
     assert_eq!(bad_return(Address, SEGV, 0, &[15], &[]), Ends(11));
     assert_eq!(bad_return(Address, 0, HANDLER, &[11], &[]), Ends(11));
+    assert_eq!(bad_return(Address, 0, 0, &[11], &[]), Ends(11));
     // A floating-point state that cannot be read in a frame whose cs does
     // not load either (not a guest row): no register of it is restored.
     assert_eq!(bad_return(Spoilt::Segment, SEGV, 0, &[], &[]), Ends(11));

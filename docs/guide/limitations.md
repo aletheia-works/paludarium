@@ -1650,7 +1650,10 @@ still follow 7.0 and are moving to master
   takes the forced one in and goes in its own turn among the others, so
   that a `SIGILL` or `SIGFPE` that waits, or a handler, may come first.
   After a floating-point state that could not be read, the thread keeps the
-  state it had, which was not compared with Linux. A far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
+  state it had, which was not compared with Linux. Where the frame's `cs` or
+  `ss` does not load either, none of the frame's registers is restored, so a
+  `SIGSEGV` handler sees those the thread had; this too was not compared
+  with Linux. A far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
   Intel's CPUs do, where AMD's read `m16:32`. `set_thread_area` is not implemented,
   so the GDT's thread-local entries stay empty, and the limit of the CPU
   number segment is 0. A `mov` or `pop` to `%ss` does not hold off the

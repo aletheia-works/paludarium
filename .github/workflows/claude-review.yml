@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   review:
-    uses: aletheia-works/.github/.github/workflows/claude-review.yml@68708a82e7e8623767f1f7d4c5d22168f7e21886 # v3.0.0
+    uses: aletheia-works/.github/.github/workflows/claude-review.yml@565fc40df2b7860d5181f53d4bd97621c9209193 # v3.0.2
     with:
       rules: >-
         the principles in docs/guide/introduction.md, the supported features and limitations in docs/guide/, the architecture, design decisions and verification rules in docs/design/, CONTRIBUTING.md, docs/release.md for anything touching publication, and the README.md nearest the changed code

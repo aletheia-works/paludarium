@@ -3447,7 +3447,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 - `noexec` のマウントは、Linux の `path_noexec` と同じく何も実行しません。そこにある
   プログラム、スクリプトのインタープリター、ELF のインタープリターの `execve` は、許可の
   前に `EACCES` で、通常のファイルへの `X_OK` 付きの `access` も同じです。`/proc/<pid>/fd` や
-  `map_files` のリンク、`exe` なら、リンク先のファイルのマウントで決まります（`W_OK` の `EROFS` も同じです）。そこのファイルを
+  `map_files` のリンクなら、リンク先のファイルのマウントで決まります（`W_OK` の `EROFS` も同じです）。そこのファイルを
   `PROT_EXEC` で `mmap` すると `EPERM`、`READ_IMPLIES_EXEC` はそれに `PROT_EXEC` を足さず、
   `mprotect` もそのマッピングを実行できるようにはしません（`EACCES`。VMA に `VM_MAYEXEC`
   がありません）。カーネルが作るファイルは、Linux の `/proc` と `/dev`（`/dev` は

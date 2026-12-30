@@ -480,6 +480,24 @@ pub(super) fn mapped_file(task: &Task, start: u64, end: u64) -> Option<paludariu
     let vma = task.memory()?.vma_from(start)?;
     (vma.start == start && vma.end == end && maps_file(&vma)).then_some(vma)
 }
+/// The open file of the mapping that a link of `map_files` names
+/// ([`mapped_file`], [`mapped_open_file`]), where that file is the mapping's
+/// own: the mapping and its file are of one look, so the file is the one at
+/// just this range. `None` too for shared memory, which is on no mount.
+pub(super) fn mapped_file_at(task: &Task, start: u64, end: u64) -> Option<super::Descriptor> {
+    let (vma, source) = task.memory()?.vma_with_source(start)?;
+    if vma.start != start || vma.end != end || !maps_file(&vma) {
+        return None;
+    }
+    let source = source?;
+    let attached = source
+        .as_any()
+        .is_some_and(|any| any.is::<crate::shm::Attachment>());
+    if attached {
+        return None;
+    }
+    source_open_file(&vma, &source)
+}
 /// The VMAs of files `map_files` lists, in order.
 fn mapped_files(task: &Task) -> Vec<paludarium_mmu::Vma> {
     let Some(memory) = task.memory() else {
@@ -518,10 +536,19 @@ pub(super) fn mapped_open_file(
             return Some(super::Descriptor::unnamed(std::sync::Arc::new(file), false));
         }
     };
-    if let Some(file) = crate::hugetlb::mapped_file(&*source) {
+    source_open_file(vma, &source)
+}
+/// The open file of the mapping `vma` whose file is `source`, for
+/// [`mapped_open_file`].
+fn source_open_file(
+    vma: &paludarium_mmu::Vma,
+    source: &std::sync::Arc<dyn paludarium_mmu::PageSource>,
+) -> Option<super::Descriptor> {
+    let source = &**source;
+    if let Some(file) = crate::hugetlb::mapped_file(source) {
         return Some(super::Descriptor::unnamed(file, false));
     }
-    if let Some(inode) = super::MappedInode::of(&*source) {
+    if let Some(inode) = super::MappedInode::of(source) {
         return Some(super::Descriptor::unnamed(inode, false));
     }
     let pages = source

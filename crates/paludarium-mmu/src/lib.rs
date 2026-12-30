@@ -11069,6 +11069,27 @@ impl MemoryView {
         })
         .flatten()
     }
+    /// [`Self::vma_from`] with the file of that VMA ([`Self::vma_source`]),
+    /// both of one moment: another thread may map another file there between
+    /// two looks.
+    #[must_use]
+    pub fn vma_with_source(&self, addr: u64) -> Option<(Vma, Option<Arc<dyn PageSource>>)> {
+        let data = self.data.upgrade()?;
+        let (mut vma, source) = {
+            let _serialization = self.serialization.lock();
+            data.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .vma_from(addr)?
+        };
+        // Asked with the lock released: the file's own state may take time.
+        if let (Some(file), Some(source)) = (vma.file.as_mut(), source.as_ref()) {
+            file.name = source.name();
+            vma.identity = source.identity();
+            vma.flags = source.vma_flags(vma.flags);
+        }
+        let source = source.filter(|_| vma.file.as_ref().is_some_and(|file| file.source));
+        Some((vma, source))
+    }
     /// The file of the VMA [`Self::vma_from`] gives for `addr` (Linux's
     /// `vm_file`), for reading it as perf's `build_id_parse_nofault` does;
     /// `None` for a VMA of no file of its own.

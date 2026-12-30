@@ -5467,10 +5467,21 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
             by_held = true;
         }
     }
+    // A program's `exe` link asks as before: its file is opened by its path
+    // after the exec, so it may be on another mount than the program was run
+    // from (`limitations.md`).
+    let program = follow && leads_to_program(c, &at);
     // Executing a regular file on a `noexec` mount (`path_noexec`): the
     // mount of the file a link of `/proc` leads to, not `/proc`'s.
     if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 {
         let refused = match &held {
+            Some(d) if program => {
+                let mounted_at = match descriptor_followed(c.files, d.clone())? {
+                    Followed::Path { path, .. } => path,
+                    Followed::File(d) => Route::from_root(d.path),
+                };
+                mount_says(c.files, &mounted_at, ST_NOEXEC)
+            }
             Some(d) => runs_nothing(c.files, &*d.file, &Route::from_root(&d.path[..])),
             None => mount_says(c.files, &at, ST_NOEXEC),
         };
@@ -5481,14 +5492,14 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // Writing on a read-only file system is refused before the mode is asked:
     // the superblock of the mount the file was opened on, where it knows.
     let superblock = match &held {
-        Some(d) if mode & 2 != 0 => crate::permissions::held_superblock_read_only(d),
+        Some(d) if mode & 2 != 0 && !program => crate::permissions::held_superblock_read_only(d),
         _ => None,
     };
     let kept = matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000);
     match superblock {
         Some(read_only) if read_only && kept => return Err(Errno(30)), // EROFS
         Some(_) => {}
-        None if mode & 2 != 0 && c.files.fs().any_read_only() => {
+        None if mode & 2 != 0 && !program && c.files.fs().any_read_only() => {
             let named = match held.clone() {
                 Some(d) => Some(match descriptor_followed(c.files, d)? {
                     Followed::Path { path, .. } => path,
@@ -5526,7 +5537,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
-        match held.as_ref().filter(|_| by_held) {
+        match held.as_ref().filter(|_| by_held && !program) {
             Some(d) => crate::permissions::want_write_opened(c.files, d)?,
             None => crate::permissions::want_write(c.files, &at, follow)?,
         }
@@ -5547,9 +5558,10 @@ fn mapped_link(c: &Context<'_>, path: &[u8]) -> Result<Option<Descriptor>, Errno
     let task = tasks::find(c, &path)?;
     tasks::check(c, &task, path.entry)?;
     tasks::may_follow_mapped(c)?;
-    let vma = tasks::mapped_file(&task, start, end).ok_or(Errno::ENOENT)?;
-    let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
-    Ok(Some(d).filter(|d| d.file.mount_flags().is_some()))
+    // The mapping and its file of one look: a second one may find another
+    // file there. Where there is none any more, the link's own answer stands.
+    let d = tasks::mapped_file_at(&task, start, end);
+    Ok(d.filter(|d| d.file.mount_flags().is_some()))
 }
 /// What `statfs` reports for a pipe, a socket, /proc or a terminal: an
 /// empty pseudo filesystem of type `kind`, with the page as its block, as
@@ -18590,6 +18602,11 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
         TaskEntry::Descriptor(n) => tasks::descriptor(&task, n).ok_or(Errno::ENOENT).map(Some),
         _ => Ok(tasks::program(&task).ok_or(Errno::ENOENT)?.descriptor()),
     }
+}
+/// Whether `p` is the `exe` link of the caller or of another process.
+fn leads_to_program(c: &Context<'_>, p: &[u8]) -> bool {
+    matches!(own_entry(c, p), Some(crate::proc::OwnEntry::Exe))
+        || task_path(c, p).is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Exe))
 }
 /// Whether the caller may follow the link at `p` of another process's `cwd`,
 /// `root` or `exe` (`EACCES`), and whether it leads anywhere (`ENOENT`).

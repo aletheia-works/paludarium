@@ -855,7 +855,6 @@ fn access_goes_by_the_mount_a_link_leads_to() {
         assert_eq!(e.mount("/tmp/m", REMOUNT | flags), 0);
         for of in ["self".to_owned(), pid.to_string()] {
             for (name, regular) in [
-                ("exe".to_owned(), true),
                 (format!("fd/{held}"), true),
                 (format!("map_files/{mapped:x}-{:x}", mapped + 0x1000), true),
             ] {
@@ -876,8 +875,8 @@ fn access_goes_by_the_mount_a_link_leads_to() {
     assert_eq!(e.mount("/tmp/m", 0x21), 0);
     assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
     assert_eq!(e.call(PRCTL, [4, 1, 0, 0, 0]), 0);
-    for path in ["/tmp/m/f", "/proc/self/exe"] {
-        assert_eq!(e.on(ACCESS, path, [3, 0]), -30, "{path}");
+    for path in ["/tmp/m/f".to_owned(), format!("/proc/self/fd/{held}")] {
+        assert_eq!(e.on(ACCESS, &path, [3, 0]), -30, "{path}");
     }
 }
 /// The mount asked is the one the file was opened on, where its path names

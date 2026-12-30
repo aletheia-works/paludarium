@@ -39,13 +39,13 @@ static void ask(const char *name, int dir, const char *path, int flags) {
     puts("");
 }
 static void ask_links(const char *of) {
-    /* cwd and root are asked as links only: followed, they do not find their
-       mount read-only yet, where Linux does (limitations.md). */
+    /* cwd, root and exe are asked as links only: followed, they do not ask the
+       mount Linux does yet (limitations.md). */
     static const char *const names[] = {"cwd", "root", "exe", "fd/20", "fd/21", "fd/22", "map_files/10000000-10001000", "map_files/10002000-10003000"};
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
         char path[96];
         snprintf(path, sizeof path, "/proc/%s/%s", of, names[i]);
-        if (i >= 2) ask(names[i], AT_FDCWD, path, 0);
+        if (i >= 3) ask(names[i], AT_FDCWD, path, 0);
         if (i < 4) ask("the link", AT_FDCWD, path, AT_SYMLINK_NOFOLLOW);
     }
 }

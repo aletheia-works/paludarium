@@ -5856,7 +5856,6 @@ impl Kernel {
             spawn_memory: child_mem,
             exec_memory: None,
             exec_closes: None,
-            exec_led: None,
             vfork_release: release.clone(),
             vfork_wait: None,
             unimplemented: self.unimplemented.clone(),
@@ -6917,10 +6916,10 @@ impl Kernel {
                 let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
                 crate::permissions::may_follow_links(c.files, creds, dir, &raw, follow)?;
             }
-            crate::files::exec_program_led(&c, dir, &raw, a[3])?
+            crate::files::exec_program(&c, dir, &raw, a[3])?
         };
         let (program, led) = program;
-        self.exec_led = led;
+        opens.led(led);
         // What runs: a path's program, whose scripts are followed below, or
         // the bytes of a file only a descriptor holds (`image`), which, if a
         // script, hands over to its interpreter by path.
@@ -7059,7 +7058,8 @@ impl Kernel {
                             return Err(Errno::EACCES);
                         }
                         let mut c = self.exec_context(thread, mem, n);
-                        let found = c.find(&interpreter)?;
+                        let (found, led) = c.find(&interpreter)?;
+                        opens.led(led);
                         let (first, program) =
                             take_interpreter(&mut c, &interpreter, found, &mut unread, opens)?;
                         let (loaded, program) = follow_scripts(
@@ -7264,8 +7264,8 @@ impl Kernel {
         // ` (deleted)` once its file goes.
         let program_name = match &held {
             Some(held) => held.file.name.clone(),
-            None => match self.exec_led.take() {
-                Some(by) => crate::program_name::ProgramName::led(&self.files, &loaded, &by),
+            None => match opens.2.take() {
+                Some(by) => crate::program_name::ProgramName::led(&self.files, &loaded, by),
                 None => crate::program_name::ProgramName::of(&self.files, &loaded),
             },
         };
@@ -7340,7 +7340,8 @@ impl Kernel {
             if name.is_empty() {
                 return Err(Errno::EACCES);
             }
-            let found = crate::files::exec_interpreter(&c, name)?;
+            // The ELF interpreter is not the program: its own open is not kept.
+            let (found, _) = crate::files::exec_interpreter(&c, name)?;
             let exe = failing.exe.as_ref().and_then(|exe| exe.opened());
             let (stat, may_read, open, opened) = match found {
                 crate::files::Program::Path(path) => {
@@ -7968,7 +7969,7 @@ fn unread_by(file: &paludarium_host::FileStat, may_read: bool) -> Vec<(u32, u32)
 pub(crate) trait ExecFiles: crate::permissions::Walked {
     fn credentials(&self) -> &crate::credentials::Credentials;
     /// The file an interpreter's name leads to.
-    fn find(&self, name: &[u8]) -> Result<crate::files::Program, Errno>;
+    fn find(&self, name: &[u8]) -> Result<FoundProgram, Errno>;
     /// Breaks the leases of the file `key` that exec's open of it to read
     /// conflicts with, and waits for them ([`crate::leases::opening`]):
     /// whether it did.
@@ -7982,7 +7983,7 @@ impl ExecFiles for crate::syscalls::Context<'_> {
     fn credentials(&self) -> &crate::credentials::Credentials {
         &self.process.credentials
     }
-    fn find(&self, name: &[u8]) -> Result<crate::files::Program, Errno> {
+    fn find(&self, name: &[u8]) -> Result<FoundProgram, Errno> {
         crate::files::exec_interpreter(self, name)
     }
     fn break_leases(
@@ -8242,7 +8243,8 @@ pub(crate) fn follow_scripts(
         }
         // The script's own denial, if it holds one, ends once its
         // interpreter is open.
-        let found = c.find(&interpreter)?;
+        let (found, led) = c.find(&interpreter)?;
+        opens.led(led);
         (loaded, program) = take_interpreter(c, &interpreter, found, unread, opens)?;
         named = interpreter;
         // `exec_binprm` takes six handlers at most.
@@ -8261,8 +8263,20 @@ pub(crate) fn follow_scripts(
 pub(crate) struct ExecOpens(
     Vec<Option<crate::inotify::Closing>>,
     std::cell::Cell<crate::io_accounting::Io>,
+    /// Exec's own open of the file whose descriptor led it to the program
+    /// last found ([`crate::files::Led`]), which ends with the exec unless
+    /// the program's name takes it.
+    std::cell::RefCell<Option<crate::files::Led>>,
 );
+/// What [`ExecFiles::find`] finds: a program, and the open of the descriptor
+/// that led to it.
+pub(crate) type FoundProgram = (crate::files::Program, Option<crate::files::Led>);
 impl ExecOpens {
+    /// Takes `led` for the program found last: an interpreter's replaces
+    /// its script's.
+    fn led(&self, led: Option<crate::files::Led>) {
+        *self.2.borrow_mut() = led;
+    }
     /// Makes `open`, exec's open of the file `key`, once its leases are
     /// broken: only then is it told of.
     fn open(
@@ -8371,7 +8385,11 @@ impl ExecOpens {
     /// The opens, which close once the image exec replaced has gone; the
     /// counts stay.
     fn closes(&mut self) -> Self {
-        Self(std::mem::take(&mut self.0), Default::default())
+        Self(
+            std::mem::take(&mut self.0),
+            Default::default(),
+            Default::default(),
+        )
     }
     /// What exec's reads counted.
     pub(crate) fn reads(&self) -> crate::io_accounting::Io {

@@ -571,8 +571,9 @@ still follow 7.0 and are moving to master
   bind mount is that of the first mount of its file system, and `statx` gives
   neither the file's inode flags nor whether it is a mount's root. `access`
   asks the mount of the program's file, which is opened by its path as the
-  exec ends, or is the open file of the descriptor whose link the exec was
-  given: a program run by a path through a `cwd` or `root` link is on the
+  exec ends, or, where the exec was given a descriptor or a descriptor's
+  link, for a script's interpreter too, an open of that descriptor's file on
+  its mount: a program run by a path through a `cwd` or `root` link is on the
   mount its path names then. Landlock checks an
   open by the link, as by one in `/proc/<pid>/fd`, at the link in `/proc`, not
   at the file. On a host other than Linux, an open by the link of a program in

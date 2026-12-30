@@ -19015,28 +19015,28 @@ pub(crate) enum Program {
         removed: Option<Vec<u8>>,
     },
 }
+/// The file of the descriptor that led exec to a program a path still names,
+/// opened again as exec opens it (`do_open_execat`): an open of its own, on
+/// the descriptor's mount, where the path may be on another by now.
+pub(crate) type Led = Arc<dyn FileHandle>;
+/// The program [`Program`] tells of, with exec's own open ([`Led`]) for one a
+/// descriptor led to; none where the file does not open again.
 pub(crate) fn exec_program(
     c: &Context<'_>,
     dir: u64,
     raw: &[u8],
     flags: u64,
-) -> Result<Program, Errno> {
-    exec_program_led(c, dir, raw, flags).map(|(program, _)| program)
-}
-/// [`exec_program`], with the descriptor that led to a program a path still
-/// names: the open file whose mount the program is run from, where the path
-/// may be on another by now.
-pub(crate) fn exec_program_led(
-    c: &Context<'_>,
-    dir: u64,
-    raw: &[u8],
-    flags: u64,
-) -> Result<(Program, Option<Descriptor>), Errno> {
+) -> Result<(Program, Option<Led>), Errno> {
     let led = |d: Descriptor| {
-        let by = d.clone();
-        program_of(c, descriptor_followed(c.files, d)?)
-            .map(|program| (matches!(program, Program::Path(_)).then_some(by), program))
-            .map(|(by, program)| (program, by))
+        let by = Arc::clone(&d.file);
+        let program = program_of(c, descriptor_followed(c.files, d)?)?;
+        // Told to no watch, as the open the program's name makes by a path.
+        let again =
+            || crate::inotify::unnoticed(|| crate::page_cache::nonotify(0, || by.reopen(0)));
+        let by = matches!(program, Program::Path(_))
+            .then(again)
+            .and_then(Result::ok);
+        Ok((program, by))
     };
     if raw.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
@@ -19071,7 +19071,10 @@ pub(crate) fn exec_program_led(
 /// The interpreter `name` that a script or an ELF program asks for, found
 /// as [`exec_program`] finds a program: a path, or a file no path names that
 /// a descriptor's link leads to, as Linux's `open_exec` opens it.
-pub(crate) fn exec_interpreter(c: &Context<'_>, name: &[u8]) -> Result<Program, Errno> {
+pub(crate) fn exec_interpreter(
+    c: &Context<'_>,
+    name: &[u8],
+) -> Result<(Program, Option<Led>), Errno> {
     // Before the file is looked for, as for a program: a link it may not
     // follow is refused wherever that leads.
     crate::permissions::may_follow_links(c.files, &c.process.credentials, AT_FDCWD, name, true)?;

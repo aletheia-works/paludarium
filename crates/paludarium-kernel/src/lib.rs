@@ -1564,9 +1564,6 @@ pub struct Kernel {
     /// The opens of the scripts an exec ran, which close once the image it
     /// replaced has gone ([`Kernel::exec_finished`]).
     exec_closes: Option<processes::ExecOpens>,
-    /// The descriptor that led the exec in progress to its program, whose
-    /// open file the program's name keeps ([`program_name::ProgramName::led`]).
-    exec_led: Option<files::Descriptor>,
     vfork_release: Option<Arc<AtomicBool>>,
     vfork_wait: Option<Arc<AtomicBool>>,
     /// System-call numbers the guest called that are not in the table,
@@ -1649,7 +1646,6 @@ impl Kernel {
             spawn_memory: None,
             exec_memory: None,
             exec_closes: None,
-            exec_led: None,
             vfork_release: None,
             vfork_wait: None,
             unimplemented: Arc::default(),
@@ -1801,7 +1797,7 @@ impl Kernel {
     /// The path of the interpreter `name` that the first program asks for,
     /// found as exec finds one, through the links of `/proc` too.
     pub fn first_interpreter(&mut self, name: &[u8]) -> Result<Vec<u8>, paludarium_types::Errno> {
-        match self.as_first(|c| files::exec_interpreter(c, name))? {
+        match self.as_first(|c| files::exec_interpreter(c, name))?.0 {
             files::Program::Path(path) => Ok(path.into_shown()),
             files::Program::File { .. } => Err(paludarium_types::Errno::ENOENT),
         }

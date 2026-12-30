@@ -91,27 +91,21 @@ impl ProgramName {
             found: None,
         }
     }
-    /// [`Self::of`] for a program that a descriptor led exec to, whose open
-    /// file `by` is the one it runs from: on its mount, which the path may
-    /// no longer lead to.
-    pub(crate) fn led(
-        files: &crate::files::Files,
-        path: &Route,
-        by: &crate::files::Descriptor,
-    ) -> Self {
+    /// [`Self::of`] for a program that a descriptor led exec to, with `by`,
+    /// exec's own open of that descriptor's file: on its mount, which the
+    /// path may no longer lead to.
+    pub(crate) fn led(files: &crate::files::Files, path: &Route, by: crate::files::Led) -> Self {
         let mut name = Self::of(files, path);
         let fs = files.fs();
         let resolved = crate::files::resolved(files, path).unwrap_or_else(|| path.clone());
         let named = fs.metadata_on(&resolved, false).ok();
         let named = named.map(|(stat, device)| (device, stat.inode));
-        let held = by.file.stat().ok().map(|stat| {
-            let device = fs.device_at(&Route::from_root(&by.path[..]), false);
-            (device, stat.inode)
-        });
+        // The device is the open file's own, whatever its path leads to.
+        let held = by.mount_device().zip(by.stat().ok());
+        let held = held.map(|(device, stat)| (device, stat.inode));
         // The same file, which a script's interpreter is not.
         if named.is_some() && named == held && name.file.is_some() {
-            name.file = Some(Arc::clone(&by.file));
-            name.namespace = by.mount_namespace.or(name.namespace);
+            name.file = Some(by);
         }
         name
     }

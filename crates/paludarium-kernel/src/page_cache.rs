@@ -286,6 +286,9 @@ impl Spot {
 /// wherever that is by now, also detached or in a mount namespace that ended.
 /// [`Self::at`] is a path as the renames and removals of this machine left it,
 /// and no more: see there.
+///
+/// It shares the place with the description, which for a FIFO is what the last
+/// close is told by: take one for a look and let go of it, and keep none.
 pub(crate) struct Dentry {
     #[cfg_attr(
         not(test),
@@ -309,12 +312,10 @@ impl Dentry {
     ///
     /// - until a change of names or mounts has looked at the place
     ///   ([`Place::settle`]), as nothing looks it up for this;
-    /// - for good where no change is to look: a symbolic link's own place, and
-    ///   a place that notes no mount, as one opened on a mount of the machine's
-    ///   start does;
+    /// - for good where no change is to look: a symbolic link's own place;
     /// - where the place was noted on another mount than `mount`: a copy of
-    ///   the mount, or a FIFO whose mount went elsewhere while its open waited
-    ///   for the other end.
+    ///   the mount, or a FIFO whose mount went elsewhere or was mounted over
+    ///   while its open waited for the other end.
     ///
     /// And once there, it is what this machine's renames and removals made of
     /// the path the place was noted with, which is not always where the file
@@ -323,7 +324,8 @@ impl Dentry {
     /// - a rename or a removal by another program of the host, or by another
     ///   machine on a shared folder, is not seen;
     /// - a FIFO's place is noted once its open has the other end, with the path
-    ///   the open began with: a rename during the wait is not in it;
+    ///   the open began with: a rename or a removal during the wait is not in
+    ///   it;
     /// - of the names of a file with several, it follows the one it was opened
     ///   by;
     /// - it is read at one moment, and a rename may come right after: who needs

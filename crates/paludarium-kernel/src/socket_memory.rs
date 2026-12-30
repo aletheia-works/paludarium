@@ -11,6 +11,8 @@
 //!
 //! What a `poll` of many entries keeps while it waits counts too, where Linux
 //! has only the machine's own memory for it: `ENOMEM`, and the process goes on.
+//! Up to 16 KiB of it count past a full limit, as a connection's first bytes
+//! do, so that their reader still learns of them.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -45,6 +47,14 @@ impl SocketMemory {
             memory: Some(Arc::clone(self)),
             bytes,
         })
+    }
+    /// Counts `bytes` until the guard goes, past the limit if need be.
+    pub(crate) fn hold_past(self: &Arc<Self>, bytes: usize) -> HeldBytes {
+        self.take_past(bytes);
+        HeldBytes {
+            memory: Some(Arc::clone(self)),
+            bytes,
+        }
     }
     /// Has the connections whose bytes wait for memory try again, once no
     /// more counts than the limit and what one of them needs fits, whoever

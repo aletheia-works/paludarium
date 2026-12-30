@@ -1178,7 +1178,7 @@ fn poll_and_sigaltstack() {
             assert_eq!(entries(&mut f, 3), errno(Errno::ENOMEM), "{limit}");
             crate::syscalls::ROOM_WATCHED.set(1);
             assert_eq!(entries(&mut f, 1), 0, "{limit}");
-            // Nor for the rest of a longer list, once some have it.
+            // Nor for a longer list, which asks for all its places at once.
             crate::syscalls::ROOM_WATCHED.set(1);
             assert_eq!(entries(&mut f, 8), errno(Errno::ENOMEM), "{limit}");
             crate::syscalls::ROOM_WATCHED.set(usize::MAX);

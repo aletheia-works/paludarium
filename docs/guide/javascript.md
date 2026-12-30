@@ -101,7 +101,8 @@ sockets is not counted yet ([Limitations](./limitations)). The extended
 attributes of the kernel's own files (the nodes of `/dev`, `/sys` and pidfds)
 count as well, which Linux does not limit otherwise: one that does not fit ends
 its process too. What a `poll` of more than 8 entries keeps while it waits
-counts as well, and one that does not fit fails with `ENOMEM`. File contents,
+counts as well, and one that keeps more than 16 KiB and does not fit fails
+with `ENOMEM`. File contents,
 other files' attributes and pipe buffers are not counted.
 
 `network.allow` lists the destinations the guest may reach over TCP and the

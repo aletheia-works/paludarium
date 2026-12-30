@@ -246,6 +246,13 @@ impl ReadinessHub {
             None => Some(HeldBytes::default()),
         }
     }
+    /// [`Self::hold`], past the limit if need be.
+    pub fn hold_past(&self, bytes: usize) -> HeldBytes {
+        match self.memory.get() {
+            Some(memory) => memory.hold_past(bytes),
+            None => HeldBytes::default(),
+        }
+    }
     /// [`Self::hold`] for what the running process sends: it ends where that
     /// does not fit ([`socket_memory::over`]).
     pub fn hold_sent(&self, bytes: usize) -> Result<HeldBytes, Errno> {

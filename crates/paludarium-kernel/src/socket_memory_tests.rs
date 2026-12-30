@@ -3310,7 +3310,14 @@ fn a_poll_of_many_counts_while_it_waits() {
     assert_eq!(answer, 0);
     let nine = nine.unwrap();
     assert!(nine > 9 * 8 && nine.is_multiple_of(9), "{nine}");
-    for entries in [9, 520, 521, 1000] {
+    // Up to 16 KiB count past a full limit; more has to fit, all of it.
+    let past = (16 << 10) / (nine / 9);
+    assert!(past > 9, "{past}");
+    for entries in [9, past] {
+        let all = nine / 9 * entries;
+        assert_eq!(count_of(entries, 0), (0, Some(all)), "{entries}");
+    }
+    for entries in [past + 1, 520, 521, 1000] {
         let all = nine / 9 * entries;
         assert_eq!(count_of(entries, all), (0, Some(all)), "{entries}");
         assert_eq!(count_of(entries, all - 1), (no_room, None), "{entries}");

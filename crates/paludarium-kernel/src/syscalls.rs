@@ -2435,11 +2435,15 @@ fn sys_restart_syscall(c: &mut Context<'_>, _: [u64; 6]) -> Outcome {
 /// whose generation moved for what it waits for, as Linux's `pollwake`
 /// filters a wake-up by its key, or another that is now ready. Without a
 /// keyed file, every change makes it look. That decides only whether it
-/// sleeps on: before the call ends, for a file, its time or a signal, it
-/// looks at all of them as they are (`do_poll`).
+/// sleeps on: before the call ends, for a file, its time, a signal or an
+/// interruption, it looks at all of them as they are (`do_poll`). Only a
+/// timer's signal that is to end the process ends it with no look: the call
+/// is not to take a file and leave that signal blocked again.
 ///
 /// `check` is given what that decision found of the files it polled, to take
-/// as its own poll of them: some files tell of an event only once.
+/// as its own poll of them: some files tell of an event only once. It is told
+/// too whether to write what it finds where nothing is ready: at the first
+/// look, and at one that ends the call.
 ///
 /// Once a descriptor names another file than at the first look, or none, every
 /// change makes it look too.
@@ -2453,7 +2457,7 @@ fn sys_restart_syscall(c: &mut Context<'_>, _: [u64; 6]) -> Outcome {
 fn wait_ready(
     c: &mut Context<'_>,
     deadline: Option<u64>,
-    mut check: impl FnMut(&mut Context<'_>, &[Watched]) -> Result<u64, Errno>,
+    mut check: impl FnMut(&mut Context<'_>, &[Watched], bool) -> Result<u64, Errno>,
     mut keys: impl FnMut(&mut Context<'_>, &mut Vec<Watched>) -> Result<bool, Errno>,
 ) -> Result<u64, Errno> {
     let [mut before, mut now] = [Vec::new(), Vec::new()];
@@ -2461,7 +2465,9 @@ fn wait_ready(
     // to sleep with.
     let mut keyed = false;
     let mut first = true;
-    let mut slept = crate::waits::Slept::default().looks_again(true);
+    let mut slept = crate::waits::Slept::default()
+        .looks_again(true)
+        .looks_at_the_end();
     loop {
         // Sample the ticket and the generations before inspecting readiness,
         // so no change is lost.
@@ -2486,15 +2492,17 @@ fn wait_ready(
         };
         // Once a signal came or its time is out it looks at all of them a
         // last time, as `do_poll` and `do_select` do before they give up.
-        if !quiet || slept.ended() || past(c) {
+        let last = slept.ended() || (!first && past(c));
+        if !quiet || last {
             #[cfg(test)]
             LOOKS.set(LOOKS.get() + 1);
-            let ready = check(c, if compared && !quiet { &now } else { &[] })?;
+            let looked: &[_] = if compared && !quiet { &now } else { &[] };
+            let ready = check(c, looked, first || last)?;
             if ready != 0 {
                 return Ok(ready);
             }
             slept.nothing(c)?;
-            if past(c) {
+            if last || (first && past(c)) {
                 return Ok(0);
             }
             if std::mem::take(&mut first) && keyed {
@@ -2630,11 +2638,12 @@ fn make_room(keys: &mut Vec<Watched>, more: usize) -> Result<(), Errno> {
     keys.try_reserve(more).map_err(|_| Errno::ENOMEM)
 }
 
-/// An entry of a `poll`'s array.
-#[derive(Clone, Copy, Default)]
+/// An entry of a `poll`'s array, and what the last look found of it.
+#[derive(Clone, Default)]
 struct PollFd {
     fd: i32,
     events: u16,
+    revents: std::cell::Cell<u16>,
 }
 
 /// The entries a `poll` keeps room for without asking the host.
@@ -2642,8 +2651,8 @@ const FEW_ENTRIES: usize = 8;
 
 /// Waits for the `nfds` entries of the array at `fds`. They are read once, so
 /// what another thread writes there meanwhile changes nothing (`do_sys_poll`).
-/// What each has is written at every look, where Linux writes it as the call
-/// ends.
+/// What each has is written as the call ends, as Linux does, and at the first
+/// look too. No look between writes, as another call may use the array by then.
 fn poll_array(
     c: &mut Context<'_>,
     fds: u64,
@@ -2668,19 +2677,27 @@ fn poll_array(
     wait_ready(
         c,
         deadline,
-        |c, looked| {
+        |c, looked, writes| {
             let mut looked = looked.iter();
             let mut ready = 0;
-            for (n, entry) in entries.iter().enumerate() {
+            for entry in entries {
                 let revents = if entry.fd < 0 {
                     0
                 } else {
                     take_or_poll(c, &mut looked, entry.fd, entry.events)
                 };
-                c.mem
-                    .write(entry_at(n).wrapping_add(6), &revents.to_le_bytes())
-                    .map_err(|_| Errno::EFAULT)?;
+                entry.revents.set(revents);
                 ready += u64::from(revents != 0);
+            }
+            if writes || ready != 0 {
+                for (n, entry) in entries.iter().enumerate() {
+                    c.mem
+                        .write(
+                            entry_at(n).wrapping_add(6),
+                            &entry.revents.get().to_le_bytes(),
+                        )
+                        .map_err(|_| Errno::EFAULT)?;
+                }
             }
             Ok(ready)
         },
@@ -2935,7 +2952,7 @@ fn select(
     let count = wait_ready(
         c,
         deadline,
-        |c, looked| {
+        |c, looked, _| {
             let (mut count, mut looked) = (0, looked.iter());
             for fd in 0..n {
                 let (word, bit) = ((fd / 64) as usize, 1u64 << (fd % 64));

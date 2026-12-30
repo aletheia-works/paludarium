@@ -49,9 +49,12 @@ pub(crate) enum Ended {
     /// Both stay, so a call that looks at its file once more ends its next
     /// wait by them, if it has one.
     Signal,
-    /// By anything else, or by a signal along with it: `execve` or a tracer,
-    /// which interrupt a thread once, or a signal that ends the process as
-    /// good as when it was sent, which the call is not to take.
+    /// By what interrupts a thread once, `execve` or a tracer, or as the
+    /// process has ended, with or without a signal. What the call finds
+    /// changes nothing of that, but it is not to wait again.
+    Interrupted,
+    /// By anything else: a timer's signal that ends the process as good as
+    /// when it was sent, which the call is not to take, or an error.
     Other(Errno),
 }
 impl From<Errno> for Ended {
@@ -62,7 +65,7 @@ impl From<Errno> for Ended {
 impl From<Ended> for Errno {
     fn from(ended: Ended) -> Self {
         match ended {
-            Ended::Signal => Errno(4),
+            Ended::Signal | Ended::Interrupted => Errno(4),
             Ended::Other(error) => error,
         }
     }
@@ -73,12 +76,12 @@ impl From<Ended> for Errno {
 /// process lives on from, as it is only decided once it is taken.
 fn ended(c: &Context<'_>, receipt: &crate::inbox::WakeReceipt) -> Ended {
     let cancelled = !c.inbox.owns_wake(c.cancellation) && c.cancellation.load(Ordering::SeqCst);
-    if (crate::signals::next_pending(c.process, true).is_some() || c.inbox.notified())
-        && !receipt.control
-        && !cancelled
-        && !crate::fanotify::fatal(c)
-        && !out_of_memory(c)
-    {
+    let over = c.group.status().is_some();
+    if out_of_memory(c) || (!over && crate::fanotify::fatal(c)) {
+        Ended::Other(Errno(4))
+    } else if over || cancelled || receipt.control {
+        Ended::Interrupted
+    } else if crate::signals::next_pending(c.process, true).is_some() || c.inbox.notified() {
         Ended::Signal
     } else {
         Ended::Other(Errno(4))

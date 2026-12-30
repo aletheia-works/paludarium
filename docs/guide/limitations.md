@@ -2921,19 +2921,25 @@ still follow 7.0 and are moving to master
   moment such a one names another file or none. So it can return for the new
   file, or with `POLLNVAL` for a closed descriptor, where Linux's sleeps on.
 - **When a `poll` writes its array**: Linux's writes each `revents` as the
-  call ends, and only then finds that it cannot (`EFAULT`). Here each is
-  written whenever the wait looks at its files, the first time before it
-  sleeps. So another thread or process can see them change earlier, a `poll` of
-  an array that cannot be written fails at once, and one that a timer's signal
-  ends the process in may leave an older `revents` in shared memory. Where a
-  signal ends the process though a file is ready, Linux's `select` writes its
-  sets too, and here they stay as they were.
-- **A timer's signal for a traced thread that waits for a terminal**: a
-  `ppoll` or `pselect6` whose mask alone lets the signal in, and whose default
-  is to end the process, gives `EINTR` here, and the tracer is told of the
-  signal, though a change that did not wake the wait has made the terminal
-  ready. Linux's looks once more and returns the terminal, and the signal stays
-  blocked.
+  call ends, and only then finds that it cannot (`EFAULT`). Here one that has to
+  wait also writes zeros before it sleeps. So another thread or process can see
+  those meanwhile, and a `poll` of an array that cannot be written fails at
+  once.
+- **A timer's signal that ends the process in a `poll` or a `select`**: Linux's
+  call looks at its files once more, and writes what is ready to its array or
+  its sets, which another process can see in shared memory. Here it does not
+  look, and a `poll`'s zeros or a `select`'s sets stay as they were. After any
+  other signal, or another thread's exit, it looks and writes as Linux's does.
+- **A timer's signal and a tracer, in a `ppoll` or a `pselect6`**: for a signal
+  that only the call's mask lets in, and whose default is to end the process,
+  Linux asks whether the thread it is sent to is traced, which is the leader for
+  `ITIMER_REAL`. If it is, nothing ends: the call looks at its files once more
+  and returns one that is ready, such as a terminal after a change that did not
+  wake the wait, and the signal stays blocked. If it is not, the process ends,
+  also where the thread that waits is traced. Here the call gives `EINTR`
+  without that look, and the thread that waits takes the signal: if it is
+  traced, its tracer is told and may cancel the signal, and if it is not, the
+  process ends, also where the leader is traced.
 - **When a timer's signal is decided, in part**: Linux 7.4 decides as a
   signal is sent, once, whether it ends its process, by the actions and
   masks of that moment and after what the signals before it did. Every

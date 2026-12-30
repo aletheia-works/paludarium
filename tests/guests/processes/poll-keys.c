@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/select.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -58,8 +59,11 @@ static const struct { const char *name; short events; int set; } waits[] = {
 enum { ALONE, PIPE, EPOLL_OUT, EPOLL_PRI, EPOLL_ONCE, MOUNTS, EPOLL_MOUNTS };
 /* What happens, a letter a step (`change`); `slave` is the side waited for,
    `T` first that a timer ends the process, whose signal only the mask of a
-   `ppoll` or a `pselect6` lets in, and `U` that it is caught, `plain` leaves packet mode off, `full` fills what the master
-   writes to, and `stopped` stops the slave's output first. */
+   `ppoll` or a `pselect6` lets in, and `U` that it is caught, `K` that what
+   sleeps through the steps is killed, and `I` that a tracer interrupts it and
+   the signal comes while it is stopped for that, `plain` leaves packet mode
+   off, `full` fills what the master writes to, and `stopped` stops the slave's
+   output first. */
 static const struct { const char *name, *steps; int which, slave, plain, full, stopped, with; } changes[] = {
     {"stop", "s", INPUT, 0, 0, 0, 0, ALONE},
     {"typed-stop", "S", INPUT, 0, 0, 0, 0, ALONE},
@@ -96,11 +100,19 @@ static const struct { const char *name, *steps; int which, slave, plain, full, s
     /* The array of a `poll` is written while it sleeps. One that cannot be
        written is not compared: paludarium finds that at its first look and not as
        the call ends, and what `revents` holds as a timer ends the process is
-       that of its last look (the guide's limitations). */
+       that of its first look (the guide's limitations). */
     {"array-off", "xs", POLLS, 0, 0, 0, 0, ALONE},
     {"array-off-bytes", "xb", POLLS, 0, 0, 0, 0, ALONE},
     {"array-off-mounts", "xm", POLLS, 0, 0, 0, 0, MOUNTS},
     {"array-off-pipe", "xp", POLLS, 0, 0, 0, 0, PIPE},
+    /* Another call's answer in the array stays there while this one sleeps. */
+    {"array-answer", "v", POLLS, 0, 0, 0, 0, ALONE},
+    {"array-answer-pipe", "vp", POLLS, 0, 0, 0, 0, PIPE},
+    /* What the array holds once the process is dead. */
+    {"killed", "Ks", POLLS, 0, 0, 0, 0, ALONE},
+    {"killed-nothing", "K", POLLS, 0, 0, 0, 0, ALONE},
+    {"interrupted", "Is", PRI | RDNORM | EXCEPT, 0, 0, 0, 0, ALONE},
+    {"interrupted-nothing", "I", PRI | RDNORM | EXCEPT, 0, 0, 0, 0, ALONE},
     /* The timer runs out once the terminal has what the wait slept through. A
        traced process is not compared: there Linux returns the terminal, and
        paludarium tells the tracer of the signal (the guide's limitations). */
@@ -153,7 +165,7 @@ static int watch(int fd, unsigned events) {
     return ep;
 }
 
-static int master, slave, other_master, other_slave, ends[2], waiting;
+static int master, slave, other_master, other_slave, ends[2], waiting, kept = -1;
 /* What `poll` waits for, which both processes see. */
 static struct pollfd *array;
 
@@ -183,6 +195,11 @@ static void change(char step) {
     case 'x':
         array[0].fd = array[1].fd = -1;
         array[0].events = array[1].events = 0;
+        break;
+    case 'v':
+        array[0].revents = 0x55;
+        nap(50);
+        kept = array[0].revents;
         break;
     case 'm': check(mount("none", "/tmp", "tmpfs", 0, NULL), "mount"); break;
     case 'H': check(ioctl(master, TIOCVHANGUP), "TIOCVHANGUP"); break;
@@ -245,6 +262,14 @@ static void waiter(int w, int fd, int with, int once, char first, int ready, int
     if (timed) snprintf(line + strlen(line), 20, ", caught %d", (int)alarms);
     check((int)write(result, line, strlen(line)), "result");
     _exit(0);
+}
+/* Waits until the one that is traced stops, and tells by what. */
+static int stopped(int pid) {
+    int status = 0;
+    check(waitpid(pid, &status, 0), "waitpid");
+    errno = 0;
+    if (!WIFSTOPPED(status)) fail("the one that is traced did not stop");
+    return status >> 8;
 }
 static char state_of(int pid) {
     char path[40], text[200];
@@ -319,7 +344,10 @@ static void one(int what, int w) {
     close(result[1]);
     struct pollfd begun = {ready[0], POLLIN, 0};
     errno = ETIMEDOUT;
-    if (check(poll(&begun, 1, 20000), "poll") != 1 || read(ready[0], byte, 1) != 1) fail("ready");
+    if (check(poll(&begun, 1, 20000), "poll") != 1) fail("ready");
+    errno = 0;
+    if (read(ready[0], byte, 1) != 1) fail("the one that waits ended");
+    if (first == 'I') check((int)ptrace(PTRACE_SEIZE, pid, 0, 0), "PTRACE_SEIZE");
     int over = answered(pid, result[0]), at = 0;
     for (; !over && changes[what].steps[at]; at++) {
         change(changes[what].steps[at]);
@@ -340,8 +368,27 @@ static void one(int what, int w) {
         printf("%s %s: %s\n", changes[what].name, waits[w].name, line);
         return;
     }
-    if (over) snprintf(said, sizeof said, at ? "step %d" : "at once", at);
-    else snprintf(said, sizeof said, "the signal"), check(kill(pid, SIGUSR1), "kill");
+    if (over) {
+        snprintf(said, sizeof said, at ? "step %d" : "at once", at);
+    } else if (first == 'K') {
+        int status = 0;
+        check(kill(pid, SIGTERM), "kill");
+        check(waitpid(pid, &status, 0), "waitpid");
+        printf("%s %s: ended by %d, %x\n", changes[what].name, waits[w].name, WTERMSIG(status),
+               (unsigned)array[0].revents);
+        return;
+    } else if (first == 'I') {
+        check((int)ptrace(PTRACE_INTERRUPT, pid, 0, 0), "PTRACE_INTERRUPT");
+        int by = stopped(pid);
+        check(kill(pid, SIGUSR1), "kill");
+        check((int)ptrace(PTRACE_CONT, pid, 0, 0), "PTRACE_CONT");
+        snprintf(said, sizeof said, "stops %x and %x", (unsigned)by, (unsigned)stopped(pid));
+        check((int)ptrace(PTRACE_CONT, pid, 0, SIGUSR1), "PTRACE_CONT");
+    } else {
+        snprintf(said, sizeof said, "the signal");
+        check(kill(pid, SIGUSR1), "kill");
+    }
+    if (kept >= 0) snprintf(said + strlen(said), 20, ", kept %x", (unsigned)kept);
     if (read(result[0], line, sizeof line - 1) <= 0) fail("result");
     printf("%s %s: %s, by %s\n", changes[what].name, waits[w].name, line, said);
     fflush(stdout);

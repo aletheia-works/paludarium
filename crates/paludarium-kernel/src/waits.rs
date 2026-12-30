@@ -145,6 +145,8 @@ pub(crate) struct Slept {
     asleep: bool,
     /// The call looks once more after a signal ended its wait.
     again: bool,
+    /// It does so too after what interrupts it once.
+    at_the_end: bool,
     /// The call waits no longer than a time of its own ([`Self::timed`]).
     timed: bool,
     /// The error of the wait a signal ended, until that last look is over.
@@ -161,6 +163,12 @@ impl Slept {
         self.again = again;
         self
     }
+    /// The call looks once more also after a tracer or `execve` interrupted
+    /// its wait, or the process ended ([`crate::events::Ended::Interrupted`]).
+    pub(crate) fn looks_at_the_end(mut self) -> Self {
+        self.at_the_end = true;
+        self
+    }
     /// For a socket's call with `SO_RCVTIMEO` or `SO_SNDTIMEO` where `timed`
     /// says so, which no `SA_RESTART` makes again after a signal ends it
     /// (`sock_intr_errno`).
@@ -172,8 +180,8 @@ impl Slept {
     pub(crate) fn waited(&mut self) {
         self.asleep = true;
     }
-    /// Waits as [`crate::events::wait`]. If the call looks again and only a
-    /// signal ended the wait, this gives `Ok` for that last look.
+    /// Waits as [`crate::events::wait`]. If the call looks again after what
+    /// ended the wait, this gives `Ok` for that last look.
     pub(crate) fn wait(
         &mut self,
         c: &mut crate::syscalls::Context<'_>,
@@ -185,7 +193,12 @@ impl Slept {
         self.waited();
         if let Err(ended) = result {
             self.ended = Some(ended.into());
-            if !self.again || ended != crate::events::Ended::Signal {
+            let looks = match ended {
+                crate::events::Ended::Signal => self.again,
+                crate::events::Ended::Interrupted => self.at_the_end,
+                crate::events::Ended::Other(_) => false,
+            };
+            if !looks {
                 return self.nothing(c);
             }
         }
@@ -203,7 +216,8 @@ impl Slept {
         }
         Err(error)
     }
-    /// Whether a signal ended the last wait: this is the last look.
+    /// Whether a signal, or an interruption, ended the last wait: this is the
+    /// last look.
     pub(crate) fn ended(&self) -> bool {
         self.ended.is_some()
     }

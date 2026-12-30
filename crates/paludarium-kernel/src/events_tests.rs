@@ -14570,17 +14570,33 @@ fn a_poll_of_many_reads_the_first_before_it_asks_for_room() {
         ("unmapped later", 0, end - 64, 9, error(Errno::ENOMEM)),
         ("room", 1 << 20, end - 64, 9, error(Errno::EFAULT)),
         ("no room", 8, array, 9, error(Errno::ENOMEM)),
-        ("nine", 1 << 20, array, 9, 3),
-        ("all", 1 << 20, array, count, count.div_ceil(3)),
+        // Room for the first part of them alone, which ends where nothing
+        // is mapped: the room for the rest is never asked for.
+        ("part", 520, end - 8 * 100, count, error(Errno::EFAULT)),
+        // No more room is asked for than there are entries.
+        ("nine", 9, array, 9, 3),
+        ("all", count as usize, array, count, count.div_ceil(3)),
     ] {
-        room.set(left);
+        // The list of what is watched is none of the array's room.
+        let watched = if answer < 1 << 32 {
+            entries as usize
+        } else {
+            0
+        };
+        room.set(left + watched);
         let result = f.ret(7, [at, entries, 0, 0, 0, 0]);
         room.set(usize::MAX);
         assert_eq!(result, answer, "{name}");
-    }
-    for n in 0..count {
-        let found = f.mem.read_u64(GuestAddr(array + 8 * n)).unwrap();
-        assert_eq!(found, entry(n) | u64::from(n % 3 == 0) << 48, "{n}");
+        // Each of those asked about has its answer, and no other is written.
+        let asked = if answer < 1 << 32 { entries } else { 0 };
+        for n in 0..count {
+            let found = f.mem.read_u64(GuestAddr(array + 8 * n)).unwrap();
+            let revents = match (n < asked, name) {
+                (true, _) => u64::from(n % 3 == 0),
+                (false, _) => 0x7777,
+            };
+            assert_eq!(found, entry(n) | revents << 48, "{name}, {n}");
+        }
     }
 }
 

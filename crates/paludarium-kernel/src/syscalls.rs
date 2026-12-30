@@ -2622,19 +2622,32 @@ thread_local! {
 
 /// Makes room for `more` in `list`: `ENOMEM` where the host has none.
 fn make_room<T>(list: &mut Vec<T>, more: usize) -> Result<(), Errno> {
-    #[cfg(test)]
-    let more = {
-        let new = (list.len() + more).saturating_sub(list.capacity());
-        match ROOM_WATCHED.get().checked_sub(new) {
-            Some(left) => {
-                ROOM_WATCHED.set(left);
-                more
-            }
-            // More than any host has, so that the same line fails.
-            None => usize::MAX,
-        }
-    };
+    let more = room_asked(list, list.capacity(), more);
     list.try_reserve(more).map_err(|_| Errno::ENOMEM)
+}
+
+/// [`make_room`] for a list that never holds more than `most`: it grows to
+/// twice its room where that is enough, and never past `most`.
+fn make_room_within<T>(list: &mut Vec<T>, more: usize, most: usize) -> Result<(), Errno> {
+    let grown = most.min((2 * list.capacity()).max(list.len() + more));
+    let more = room_asked(list, list.capacity(), grown.saturating_sub(list.len()));
+    list.try_reserve_exact(more).map_err(|_| Errno::ENOMEM)
+}
+
+/// `more`, which is asked of the host for `list`; in a test more than any
+/// host has once [`ROOM_WATCHED`] is used up, so that the same line fails.
+fn room_asked<T>(list: &[T], capacity: usize, more: usize) -> usize {
+    #[cfg(test)]
+    {
+        let new = (list.len() + more).saturating_sub(capacity);
+        match ROOM_WATCHED.get().checked_sub(new) {
+            Some(left) => ROOM_WATCHED.set(left),
+            None => return usize::MAX,
+        }
+    }
+    #[cfg(not(test))]
+    let _ = (list, capacity);
+    more
 }
 
 /// An entry of a `poll`'s array, and what the last look found of it.
@@ -2682,11 +2695,11 @@ fn poll_array(
     let entries = if count <= FEW_ENTRIES {
         &few[..count]
     } else {
-        make_room(&mut many, FEW_ENTRIES)?;
+        make_room_within(&mut many, FEW_ENTRIES, count)?;
         many.extend(few);
         while many.len() < count {
             let more = (count - many.len()).min(ENTRIES_AT_ONCE);
-            make_room(&mut many, more)?;
+            make_room_within(&mut many, more, count)?;
             for n in many.len()..many.len() + more {
                 many.push(PollFd::read(c, entry_at(n))?);
             }

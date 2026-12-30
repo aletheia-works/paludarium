@@ -1768,8 +1768,10 @@ fn a_signal_is_fatal_as_the_thread_chosen_for_it_takes_it() {
                 inbox.tif().wait_for(signals::bit(15));
             }
         }
-        let fatal =
-            |sent, alone| group.fatal_at_send(15, crate::targets::Sent::Thread(sent), alone);
+        let fatal = |sent, alone| {
+            let sending = group.sending();
+            group.fatal_at_send(&sending, 15, crate::targets::Sent::Thread(sent), alone)
+        };
         assert_eq!(
             [fatal(1, false), fatal(1, true), fatal(2, true)],
             expected,
@@ -1854,7 +1856,7 @@ fn a_second_signal_is_one_with_the_first_that_waits() {
         }
         handler(0);
         let mut signal = signals::PendingSignal::user(number, 0);
-        let fate = group.end_at_send(&mut signal, Sent::Thread(2), alone);
+        let fate = group.end_at_send(&group.sending(), &mut signal, Sent::Thread(2), alone);
         let case = (number, alone, taken_in, waits);
         assert_eq!(fate == Ok(Fate::Ends), ends, "{case:?}: {fate:?}");
         if waits && number < 32 && !alone {
@@ -3114,7 +3116,7 @@ fn a_change_waits_for_a_signal_that_is_being_sent() {
         }
         let sending = group.sending();
         let leader = crate::targets::Sent::Leader;
-        assert!(!group.fatal_at_send(15, leader, false));
+        assert!(!group.fatal_at_send(&sending, 15, leader, false));
         std::thread::scope(|scope| {
             let changes = scope.spawn(|| {
                 if action {

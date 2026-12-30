@@ -185,6 +185,12 @@ impl GroupStops {
     }
 }
 
+/// That [`ThreadGroup::sending`] is held: every step of sending a signal
+/// asks for it, so that none is taken without the lock, or after it is let
+/// go.
+pub(crate) struct Sending<'a> {
+    _held: std::sync::MutexGuard<'a, ()>,
+}
 /// What becomes of a signal as it is sent ([`ThreadGroup::end_at_send`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fate {
@@ -556,7 +562,13 @@ impl ThreadGroup {
     /// as it says at one moment, which is when the signal counts as sent: a
     /// process that sets a handler, then unblocks the signal, is never taken
     /// for one without.
-    pub(crate) fn fatal_at_send(&self, number: i32, sent: Sent, alone: bool) -> bool {
+    pub(crate) fn fatal_at_send(
+        &self,
+        _sending: &Sending<'_>,
+        number: i32,
+        sent: Sent,
+        alone: bool,
+    ) -> bool {
         if number == 9 {
             // A thread past its last signal is sent none, nor its process.
             let left = match sent {
@@ -601,11 +613,12 @@ impl ThreadGroup {
     /// then is the core's file made ([`Self::open_core`]).
     pub(crate) fn end_at_send(
         &self,
+        sending: &Sending<'_>,
         signal: &mut signals::PendingSignal,
         sent: Sent,
         alone: bool,
     ) -> Result<Fate, Errno> {
-        if !self.fatal_at_send(signal.number, sent, alone) {
+        if !self.fatal_at_send(sending, signal.number, sent, alone) {
             return Ok(Fate::Goes);
         }
         // Not SIGKILL: the first has ended the process.
@@ -1686,7 +1699,7 @@ impl ThreadGroup {
     /// CPU timer's too). SIGKILL and SIGSTOP pass here, as the kernel's own
     /// are forced; a sender inside the namespace drops them first
     /// ([`Self::drops_as_init`]).
-    fn prepare(&self, number: i32, sent: Sent) -> bool {
+    fn prepare(&self, _sending: &Sending<'_>, number: i32, sent: Sent) -> bool {
         if !(1..=64).contains(&number) {
             return true;
         }
@@ -1893,12 +1906,13 @@ impl ThreadGroup {
         sent: Sent,
     ) -> Result<(), Errno> {
         let number = signal.number;
-        let _sending = self.sending();
-        if !self.prepare(number, sent) {
+        let sending = self.sending();
+        let Some(fate) = self.decide(&sending, &mut signal, sent, false)? else {
             return Ok(());
-        }
-        let fate = self.end_at_send(&mut signal, sent, false)?;
-        self.queue_sent(number, fate, || self.queue_process_signal(signal, sent))
+        };
+        self.queue_sent(&sending, number, fate, || {
+            self.queue_process_signal(signal, sent)
+        })
     }
     /// The process is sent a signal while this is held: what becomes of it is
     /// decided and it is queued in one step, as under Linux's siglock. A
@@ -1916,8 +1930,26 @@ impl ThreadGroup {
     ///
     /// So no one asks for this one ([`Self::sent_before`] does too) who holds
     /// any of 3 or 4, and one who sends asks for none of 1 under it.
-    pub(crate) fn sending(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.sending.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn sending(&self) -> Sending<'_> {
+        Sending {
+            _held: self.sending.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+    /// The first steps of sending `signal` to `sent`, for the process or for
+    /// that thread `alone`: `prepare_signal` ([`Self::prepare`]), then what
+    /// becomes of it ([`Self::end_at_send`]). `None` for one that is not
+    /// sent at all, as it is ignored.
+    fn decide(
+        &self,
+        sending: &Sending<'_>,
+        signal: &mut signals::PendingSignal,
+        sent: Sent,
+        alone: bool,
+    ) -> Result<Option<Fate>, Errno> {
+        if !self.prepare(sending, signal.number, sent) {
+            return Ok(None);
+        }
+        self.end_at_send(sending, signal, sent, alone).map(Some)
     }
     /// Every signal decided by a mask or an action before it was changed is
     /// queued once this returns, so that the thread that changed it finds the
@@ -1930,6 +1962,7 @@ impl ThreadGroup {
     /// sent no other. It has ended the process, queued or not.
     fn queue_sent(
         &self,
+        _sending: &Sending<'_>,
         number: i32,
         fate: Fate,
         queue: impl FnOnce() -> Result<(), Errno>,
@@ -2006,17 +2039,19 @@ impl ThreadGroup {
             .get(&tid)
             .cloned()
             .ok_or(Errno(3))?;
-        let _sending = self.sending();
+        let sending = self.sending();
         // One past its last signal is sent none (`task_can_queue_signal`).
-        if inbox.left() || !self.prepare(number, Sent::Thread(tid)) {
+        if inbox.left() {
             return Ok(());
         }
         let mut signal = signals::PendingSignal {
             target: signals::PendingTarget::Thread,
             ..signal
         };
-        let fate = self.end_at_send(&mut signal, Sent::Thread(tid), true)?;
-        self.queue_sent(number, fate, || inbox.send_pending(signal))
+        let Some(fate) = self.decide(&sending, &mut signal, Sent::Thread(tid), true)? else {
+            return Ok(());
+        };
+        self.queue_sent(&sending, number, fate, || inbox.send_pending(signal))
     }
     /// Sends this process signal `number` from outside the emulator
     /// ([`SignalInbox::send`]). The inbox is the session's, whose next program
@@ -2036,14 +2071,11 @@ impl ThreadGroup {
             sender_uid: Some(0),
             ..signals::PendingSignal::user(number, 0)
         };
-        let _sending = self.sending();
-        if !self.prepare(number, Sent::Leader) {
-            return Ok(());
-        }
-        match self.end_at_send(&mut signal, Sent::Leader, false)? {
-            Fate::Goes => return self.queue_process_signal(signal, Sent::Leader),
-            Fate::Ends => self.inbox_of_process().clear(),
-            Fate::Dropped => {}
+        let sending = self.sending();
+        match self.decide(&sending, &mut signal, Sent::Leader, false)? {
+            Some(Fate::Goes) => return self.queue_process_signal(signal, Sent::Leader),
+            Some(Fate::Ends) => self.inbox_of_process().clear(),
+            Some(Fate::Dropped) | None => {}
         }
         Ok(())
     }
@@ -2057,12 +2089,9 @@ impl ThreadGroup {
         number: i32,
     ) {
         let sent = Sent::Itself(tid);
-        let _sending = self.sending();
-        if !self.prepare(number, sent) {
-            return;
-        }
+        let sending = self.sending();
         let mut signal = signals::PendingSignal::thread(number, 0);
-        if let Ok(Fate::Goes | Fate::Ends) = self.end_at_send(&mut signal, sent, true) {
+        if let Ok(Some(Fate::Goes | Fate::Ends)) = self.decide(&sending, &mut signal, sent, true) {
             inbox.send_own(process, signal);
         }
     }
@@ -3588,12 +3617,8 @@ impl ThreadGroup {
             .get(&tid)
             .cloned()
             .ok_or(Errno(3))?;
-        let _sending = self.sending();
-        if number == 0
-            || inbox.left()
-            || self.drops_as_init(number, false, Sent::Thread(tid))
-            || !self.prepare(number, Sent::Thread(tid))
-        {
+        let sending = self.sending();
+        if number == 0 || inbox.left() || self.drops_as_init(number, false, Sent::Thread(tid)) {
             return Ok(());
         }
         let mut signal = signals::PendingSignal {
@@ -3601,8 +3626,10 @@ impl ThreadGroup {
             sender_uid: Some(uid),
             ..signals::PendingSignal::thread(number, -6)
         };
-        let fate = self.end_at_send(&mut signal, Sent::Thread(tid), true)?;
-        self.queue_sent(number, fate, || inbox.send_pending(signal))
+        let Some(fate) = self.decide(&sending, &mut signal, Sent::Thread(tid), true)? else {
+            return Ok(());
+        };
+        self.queue_sent(&sending, number, fate, || inbox.send_pending(signal))
     }
     pub(crate) fn set_process_inbox(&self, inbox: Arc<SignalInbox>) {
         inbox.join(Arc::clone(&self.targets));

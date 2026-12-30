@@ -7816,7 +7816,8 @@ fn netlink_option(c: &Context<'_>, at: u64, len: u64) -> Result<u32, Errno> {
     Ok(u32::from_le_bytes(raw))
 }
 /// `setsockopt`: `SO_SNDBUF` and `SO_RCVBUF` (doubled, as Linux keeps
-/// them), `SO_RCVTIMEO`, and `SOL_NETLINK`'s, as `netlink_setsockopt`:
+/// them), `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` with `CAP_NET_ADMIN` over
+/// the machine (`EPERM`), `SO_RCVTIMEO`, and `SOL_NETLINK`'s, as `netlink_setsockopt`:
 /// the memberships, and the flags `NETLINK_PKTINFO` (a control message of
 /// each datagram's group), `NETLINK_BROADCAST_ERROR`, `NETLINK_NO_ENOBUFS`
 /// (which also ends a congestion), `NETLINK_LISTEN_ALL_NSID` (the
@@ -7845,14 +7846,19 @@ fn set_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
             let word = |i: usize| i64::from_le_bytes(raw[i..i + 8].try_into().unwrap_or_default());
             socket.lock().receive_timeout = Timeout::from_timeval(word(0), word(8))?;
         }
-        (SOL_SOCKET, 7 | 8) => {
+        // `SO_SNDBUF`, `SO_RCVBUF`, `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE`.
+        (SOL_SOCKET, 7 | 8 | 32 | 33) => {
             let value = option_int(c, at, len)?;
+            let forced = matches!(name, 32 | 33);
+            if forced {
+                crate::net_core::may_force(&c.process.credentials)?;
+            }
             let limits = &c.files.readiness.buffers;
             let mut s = socket.lock();
-            if name == 7 {
-                s.send_buffer = limits.send(value, false);
+            if matches!(name, 7 | 32) {
+                s.send_buffer = limits.send(value, forced);
             } else {
-                s.receive_buffer = limits.receive(value, false);
+                s.receive_buffer = limits.receive(value, forced);
             }
         }
         // `sk_may_scm_recv` lets netlink have these two.

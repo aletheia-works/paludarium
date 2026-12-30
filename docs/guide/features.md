@@ -1499,9 +1499,11 @@ kernel.
   takes them only on AF_UNIX.
 
 - Some options of an AF_UNIX socket need a capability in the user namespace
-  that owns its network namespace, and are `EPERM` without it:
-  `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` need `CAP_NET_ADMIN`; `SO_MARK`, and
-  an `SO_PRIORITY` outside 0 to 6, `CAP_NET_ADMIN` or `CAP_NET_RAW`. Turning
+  that owns its network namespace, and are `EPERM` without it: `SO_MARK`, and
+  an `SO_PRIORITY` outside 0 to 6, `CAP_NET_ADMIN` or `CAP_NET_RAW`.
+  `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE`, on every kind of socket, need
+  `CAP_NET_ADMIN` in the first user namespace (`EPERM`, also for the root of
+  another), and take a negative size as 0. Turning
   `SO_DEBUG` on needs `CAP_NET_ADMIN` in the first user namespace, and is
   `EACCES` without it. A negative `SO_BUSY_POLL` is `EINVAL`.
 
@@ -7277,7 +7279,8 @@ kernel.
     212992; each takes an `int` from the least buffer, 2304 to receive and
     4608 to send (`EINVAL`). A socket of any kind but TCP starts with the
     defaults, also where they are past the maximums, which hold back
-    `SO_SNDBUF` and `SO_RCVBUF` alone.
+    `SO_SNDBUF` and `SO_RCVBUF` alone, not `SO_SNDBUFFORCE` and
+    `SO_RCVBUFFORCE`.
   - IPv4's `forwarding` (`ip_forward` is `all`'s) needs `CAP_NET_ADMIN`
     of the writer (`EPERM`, `devinet_sysctl_forward`); `all`'s, when it
     changes, sets `default`'s and every device's, while `default`'s

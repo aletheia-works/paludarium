@@ -3753,10 +3753,10 @@ fn set_option_on(
 }
 /// Whether the caller has the capability that setting the option `name` of
 /// `socket` to `value` needs, in the user namespace that owns its network
-/// namespace: `CAP_NET_ADMIN` for a buffer past the limits
-/// (`SO_SNDBUFFORCE`, `SO_RCVBUFFORCE`), and that or `CAP_NET_RAW` for a
-/// mark or a priority outside 0 to 6 (`EPERM`). `SO_DEBUG` is turned on
-/// with `CAP_NET_ADMIN` in the first user namespace alone (`EACCES`).
+/// namespace: `CAP_NET_ADMIN` or `CAP_NET_RAW` for a mark or a priority
+/// outside 0 to 6 (`EPERM`). A buffer past the limits (`SO_SNDBUFFORCE`,
+/// `SO_RCVBUFFORCE`, [`crate::net_core::may_force`]) and `SO_DEBUG` turned
+/// on (`EACCES`) need `CAP_NET_ADMIN` in the first user namespace.
 /// `SO_BUSY_POLL` needs none, but a negative one is `EINVAL`.
 fn may_set(c: &Context<'_>, socket: &SocketPairEnd, name: u32, value: i32) -> Result<(), Errno> {
     const CAP_NET_ADMIN: u64 = 1 << 12;
@@ -3770,7 +3770,7 @@ fn may_set(c: &Context<'_>, socket: &SocketPairEnd, name: u32, value: i32) -> Re
     let credentials = &c.process.credentials;
     let admin = || credentials.capable_in(CAP_NET_ADMIN, owner);
     match name {
-        SO_SNDBUFFORCE | SO_RCVBUFFORCE if !admin() => Err(Errno::EPERM),
+        SO_SNDBUFFORCE | SO_RCVBUFFORCE => crate::net_core::may_force(credentials),
         SO_MARK if !admin() && !credentials.capable_in(CAP_NET_RAW, owner) => Err(Errno::EPERM),
         SO_PRIORITY
             if !(0..=6).contains(&value)

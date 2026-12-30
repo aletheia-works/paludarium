@@ -1291,9 +1291,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   受け付けないので、`SO_INQ` を除く 5 つは設定も読み出しも `EOPNOTSUPP` です。
 
 - AF_UNIX のソケットのオプションには、そのネットワーク名前空間を持つユーザー名前空間での
-  ケーパビリティが要るものがあり、なければ `EPERM` です。`SO_SNDBUFFORCE` と
-  `SO_RCVBUFFORCE` には `CAP_NET_ADMIN` が、`SO_MARK` と、0 から 6 までにない
-  `SO_PRIORITY` には `CAP_NET_ADMIN` か `CAP_NET_RAW` が要ります。`SO_DEBUG` を有効に
+  ケーパビリティが要るものがあり、なければ `EPERM` です。`SO_MARK` と、0 から 6 までにない
+  `SO_PRIORITY` には `CAP_NET_ADMIN` か `CAP_NET_RAW` が要ります。`SO_SNDBUFFORCE` と
+  `SO_RCVBUFFORCE` は、どの種類のソケットでも、最初のユーザー名前空間での `CAP_NET_ADMIN` が
+  要り（なければ `EPERM`、ほかのユーザー名前空間の root も同じ）、負の大きさは 0 とみなします。
+  `SO_DEBUG` を有効に
   するには最初のユーザー名前空間での `CAP_NET_ADMIN` が要り、なければ `EACCES` です。負の
   `SO_BUSY_POLL` は `EINVAL` です。
 
@@ -6118,7 +6120,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     その `connect`（または `IORING_OP_CONNECT`）が始まったときの既定で始まります。最大は Linux master の 4194304、既定は 212992 で
     始まります。どれもバッファーの最小（受信は 2304、送信は 4608）以上の `int` を取ります
     （`EINVAL`）。TCP のほかのソケットは既定の大きさで始まり、最大を超える既定でも
-    そのままです。最大が抑えるのは `SO_SNDBUF` と `SO_RCVBUF` だけです。
+    そのままです。最大が抑えるのは `SO_SNDBUF` と `SO_RCVBUF` だけで、`SO_SNDBUFFORCE` と
+    `SO_RCVBUFFORCE` は抑えません。
   - IPv4 の `forwarding`（`ip_forward` は `all` のもの）には、書き手の `CAP_NET_ADMIN` が
     要ります（`EPERM`、`devinet_sysctl_forward`）。`all` のものが変わると、`default` と
     すべてのデバイスのものも変わります。`default` のものはどのデバイスにも及びません。

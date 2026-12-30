@@ -11037,8 +11037,9 @@ struct Arriving<'a> {
 /// has no room for a datagram that takes `size`: where it would go past them
 /// while something waits, as Linux's `__udp_enqueue_schedule_skb` drops it. An
 /// empty buffer takes one of any size, unless `SO_RCVBUF` is over half of
-/// `INT_MAX`, which `net.core.rmem_default` or `rmem_max` near `INT_MAX`
-/// gives. No datagram is that large, so only the first clause drops.
+/// `INT_MAX`, which `SO_RCVBUFFORCE`, or `net.core.rmem_default` or
+/// `rmem_max` near `INT_MAX`, gives. No datagram is that large, so only the
+/// first clause drops.
 fn is_full(taken: usize, size: usize, buffer: usize) -> bool {
     taken + size > buffer && (taken > 0 || buffer > (i32::MAX >> 1) as usize)
 }
@@ -13045,7 +13046,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             let seconds = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
             socket.options().linger = (on != 0).then_some(seconds);
         }
-        (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 36 | 62)
+        (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 32 | 33 | 36 | 62)
         | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18 | 25)
         | (17, 1 | 103 | 104)
         | (0, 1)
@@ -13063,6 +13064,11 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 41 => return Err(ENOPROTOOPT),
                 _ => option_int(c, at, len)?,
             };
+            // `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE`.
+            let forced = level == 1 && matches!(name, 32 | 33);
+            if forced {
+                crate::net_core::may_force(&c.process.credentials)?;
+            }
             let mut options = socket.options();
             match (level, name) {
                 (1, 2 | 15) => {
@@ -13078,14 +13084,14 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     );
                 }
                 (1, 6) => options.broadcast = value != 0,
-                // At most `wmem_max` and `rmem_max`, doubled for Linux's
-                // bookkeeping (`sk_setsockopt`).
-                (1, 7) => {
-                    options.send_buffer = c.files.readiness.buffers.send(value, false);
+                // At most `wmem_max` and `rmem_max` unless forced, doubled
+                // for Linux's bookkeeping (`sk_setsockopt`).
+                (1, 7 | 32) => {
+                    options.send_buffer = c.files.readiness.buffers.send(value, forced);
                     options.send_buffer_set = true;
                 }
-                (1, 8) => {
-                    options.receive_buffer = c.files.readiness.buffers.receive(value, false);
+                (1, 8 | 33) => {
+                    options.receive_buffer = c.files.readiness.buffers.receive(value, forced);
                     options.receive_buffer_set = true;
                     socket.lock().stamps_follow(&options);
                 }
@@ -13214,7 +13220,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         }
         _ => return Err(ENOPROTOOPT),
     }
-    if tcp && level == 1 && matches!(name, 7 | 8) {
+    if tcp && level == 1 && matches!(name, 7 | 8 | 32 | 33) {
         let now = *socket.options();
         let stream = {
             let s = socket.lock();

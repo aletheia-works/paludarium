@@ -1011,7 +1011,8 @@ fn option_int(c: &Context<'_>, at: u64, len: u64) -> Result<i32, Errno> {
     Ok(i32::from_le_bytes(raw))
 }
 /// `setsockopt`: `SO_SNDBUF` and `SO_RCVBUF` (doubled, as Linux keeps
-/// them), `SO_RCVTIMEO`, and `SOL_MCTP`'s `MCTP_OPT_ADDR_EXT` of an `int`
+/// them), `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` with `CAP_NET_ADMIN` over
+/// the machine (`EPERM`), `SO_RCVTIMEO`, and `SOL_MCTP`'s `MCTP_OPT_ADDR_EXT` of an `int`
 /// exactly (`EINVAL`), as `mctp_setsockopt`, which takes no other level
 /// (`EINVAL`). `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD`,
 /// `SO_PASSPIDFD_THREAD` and `SO_PASSRIGHTS` are, after the `int` they
@@ -1031,14 +1032,19 @@ fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
             let word = |i: usize| i64::from_le_bytes(raw[i..i + 8].try_into().unwrap_or_default());
             socket.lock().receive_timeout = Timeout::from_timeval(word(0), word(8))?;
         }
-        (SOL_SOCKET, 7 | 8) => {
+        // `SO_SNDBUF`, `SO_RCVBUF`, `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE`.
+        (SOL_SOCKET, 7 | 8 | 32 | 33) => {
             let value = option_int(c, at, len)?;
+            let forced = matches!(name, 32 | 33);
+            if forced {
+                crate::net_core::may_force(&c.process.credentials)?;
+            }
             let limits = &c.files.readiness.buffers;
             let mut s = socket.lock();
-            if name == 7 {
-                s.send_buffer = limits.send(value, false);
+            if matches!(name, 7 | 32) {
+                s.send_buffer = limits.send(value, forced);
             } else {
-                s.receive_buffer = limits.receive(value, false);
+                s.receive_buffer = limits.receive(value, forced);
             }
         }
         (SOL_SOCKET, 16 | 34 | 76 | 83 | 86) => {

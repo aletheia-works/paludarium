@@ -11794,6 +11794,66 @@ fn the_net_core_files_bound_and_start_every_socket_s_buffers() {
     assert_eq!(f.ret(0, [kept, DATA + 0x500, 16, 0, 0, 0]) as i64, -2);
 }
 
+/// `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` pass the maximums, on every kind of
+/// socket, for whoever has `CAP_NET_ADMIN` over the machine: not another
+/// user, nor the root of a user namespace, even in a network namespace it
+/// owns. A negative size is 0. All as Linux 7.4 gave.
+#[test]
+fn forced_buffers_pass_the_maximums_for_the_machine_s_root() {
+    let mut f = network_fixture(&[]);
+    // TCP, UDP over IPv4 and IPv6, AF_UNIX's three, AF_NETLINK and AF_MCTP.
+    let kinds = [
+        [2, 1],
+        [2, 2],
+        [10, 2],
+        [1, 1],
+        [1, 2],
+        [1, 5],
+        [16, 3],
+        [45, 2],
+    ];
+    let force = |f: &mut Fixture, fd: u64, option: u64, value: i32, len: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x300), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 1, option, DATA + 0x300, len, 0]) as i64
+    };
+    let sockets =
+        |f: &mut Fixture| kinds.map(|[family, kind]| f.ret(41, [family, kind, 0, 0, 0, 0]));
+    for fd in sockets(&mut f) {
+        for (option, least) in [(7, 4608), (8, 2304)] {
+            for (value, kept) in [
+                (0, least),
+                (5000, 10_000),
+                (-1, least),
+                (i32::MIN, least),
+                (4_194_305, 8_388_610),
+                (1_073_741_822, i32::MAX - 3),
+                (1_073_741_824, i32::MAX - 1),
+                (i32::MAX, i32::MAX - 1),
+            ] {
+                assert_eq!(force(&mut f, fd, option + 25, value, 4), 0);
+                assert_eq!(int_option(&mut f, fd, 1, option), (0, kept), "{value}");
+            }
+            assert_eq!(force(&mut f, fd, option + 25, 0, 3), -22);
+            assert_eq!(int_option(&mut f, fd, 1, option + 25).0 as i64, -92);
+        }
+    }
+    // CLONE_NEWUSER, then CLONE_NEWNET too.
+    for flags in [0x1000_0000, 0x4000_0000] {
+        assert_eq!(f.ret(272, [flags, 0, 0, 0, 0, 0]), 0);
+        for fd in sockets(&mut f) {
+            for option in [7, 8] {
+                let before = int_option(&mut f, fd, 1, option);
+                assert_eq!(force(&mut f, fd, option + 25, 5000, 4), -1);
+                assert_eq!(int_option(&mut f, fd, 1, option), before);
+                // The length is looked at first.
+                assert_eq!(force(&mut f, fd, option + 25, 5000, 3), -22);
+            }
+        }
+    }
+}
+
 #[path = "socket_memory_tests.rs"]
 mod socket_memory_tests;
 /// `EPOLLEXCLUSIVE` is taken and ignored: each epoll that watches the file

@@ -7435,39 +7435,74 @@ mod kernel_faults {
         assert_eq!(f.kernel.group.exception(), None);
     }
 
-    /// A fault whose signal the thread blocks, and has one of already, ends
-    /// it all the same, by the one that waits: only that one, where a timer's
-    /// waits too, tells the exception.
+    /// A fault whose signal the thread blocks and has waiting ends it, by the
+    /// first signal it takes then: the one that waits is as it was, and only
+    /// if that ends the thread is the fault told.
     #[test]
     fn a_fault_ends_a_thread_that_blocks_a_signal_like_its_own() {
-        let mut f = fixture();
-        f.thread.state.signal_mask = 1 << 7;
-        let own = signals::PendingSignal {
+        let sent = |number| signals::PendingSignal {
             sender: Some(77),
-            ..signals::PendingSignal::thread(8, 0)
+            ..signals::PendingSignal::thread(number, 0)
         };
-        let info = signals::siginfo(&f.thread.state, &own);
-        signals::queue(&mut f.thread.state, own.clone());
-        f.thread.state.pending.push(own);
-        let rip = GuestAddr(DATA);
-        let divide = ExitReason::ArithmeticFault { rip };
-        let fault = signals::PendingSignal {
-            synchronous: true,
-            exception: Some(divide),
-            ..signals::PendingSignal::thread(8, 1)
+        // One of a timer that is no more, which is dropped as it is taken.
+        let old = signals::PendingSignal {
+            timer: Some(signals::TimerSignal {
+                id: 9,
+                made: 0,
+                overrun: 0,
+                value: 0,
+                seq: 0,
+                periodic: false,
+            }),
+            ..signals::PendingSignal::thread(11, -2)
         };
-        signals::queue(&mut f.thread.state, fault);
-        assert_eq!(f.thread.state.pending.len(), 2);
-        assert_eq!(f.thread.state.pending[1].exception, None);
-        let index = signals::next_pending(&f.thread.state, false).unwrap();
-        let taken = f.thread.state.pending[index].clone();
-        assert_eq!(taken.exception, Some(divide));
-        assert_eq!(signals::siginfo(&f.thread.state, &taken), info);
+        let fault = ExitReason::PageFault {
+            rip: GuestAddr(DATA),
+            addr: GuestAddr(8),
+            write: false,
+            fetch: false,
+            present: false,
+            mapped: false,
+        };
+        for (waiting, ends, told) in [
+            (vec![], 11, true),
+            (vec![sent(11)], 11, true),
+            (vec![sent(11), sent(8)], 8, false),
+        ] {
+            let mut f = fixture();
+            f.thread.state.signal_mask = 1 << 10;
+            for signal in &waiting {
+                f.thread.state.pending.push(signal.clone());
+            }
+            if !waiting.is_empty() {
+                let own = signals::PendingSignal {
+                    synchronous: true,
+                    ..signals::PendingSignal::thread(11, 1)
+                };
+                signals::force(&mut f.thread.state, own, fault);
+                assert_eq!(f.thread.state.pending[..], waiting[..]);
+            }
+            assert_eq!(
+                f.kernel.handle(&mut f.thread, &f.mem, fault),
+                Next::Exit(ExitStatus::Signaled(ends)),
+                "{waiting:?}"
+            );
+            let exception = f.kernel.group.exception();
+            assert_eq!(exception, told.then_some(fault), "{waiting:?}");
+        }
+        // The timer's is dropped, and the instruction runs again: now the
+        // fault's own signal ends the thread.
+        let mut f = fixture();
+        f.thread.state.signal_mask = 1 << 10;
+        signals::queue(&mut f.thread.state, old);
+        assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, fault), Next::Resume);
+        assert_eq!(f.thread.state.forced, None);
+        assert_eq!(f.thread.state.signal_mask, 0);
         assert_eq!(
-            f.kernel.handle(&mut f.thread, &f.mem, divide),
-            Next::Exit(ExitStatus::Signaled(8))
+            f.kernel.handle(&mut f.thread, &f.mem, fault),
+            Next::Exit(ExitStatus::Signaled(11))
         );
-        assert_eq!(f.kernel.group.exception(), Some(divide));
+        assert_eq!(f.kernel.group.exception(), Some(fault));
     }
 
     /// A fault at the entry of a `vsyscall` is told where a SIGSEGV was sent
@@ -7504,20 +7539,26 @@ mod kernel_faults {
             let mut f = fixture();
             let fault = signals::PendingSignal {
                 synchronous: true,
-                exception: Some(divide),
                 ..signals::PendingSignal::thread(8, 1)
             };
             if sent {
                 let other = signals::PendingSignal::thread(8, 0);
                 signals::queue(&mut f.thread.state, other);
             }
+            f.thread.state.forced = Some(signals::Forced {
+                number: 8,
+                exception: Some(divide),
+                blocked: false,
+            });
             // No tracer has it any more.
             let restart = &mut crate::ptrace::Restart::default();
             assert_eq!(f.kernel.ptrace_signal(&mut f.thread, fault, restart), None);
             assert_eq!(f.thread.state.pending.len(), 1);
-            let index = signals::next_pending(&f.thread.state, false).unwrap();
-            let again = signals::take_pending(&mut f.thread.state, index);
-            assert_eq!(again.exception, Some(divide), "{sent}");
+            assert_eq!(
+                f.kernel.checkpoint(&mut f.thread, &f.mem),
+                Next::Exit(ExitStatus::Signaled(8))
+            );
+            assert_eq!(f.kernel.group.exception(), Some(divide), "{sent}");
         }
     }
 

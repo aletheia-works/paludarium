@@ -96,10 +96,6 @@ pub(crate) struct PendingSignal {
     pub counted: bool,
     /// Its part in the signals queued for its receiver's user.
     pub share: Share,
-    /// The exception of the thread's code it was forced for, or that
-    /// [`queue`] had it stand for. One forced for another reason, such as
-    /// seccomp's SIGSYS, has none.
-    pub exception: Option<paludarium_types::ExitReason>,
 }
 /// The signal a refused segment-register load gives, as Linux's
 /// `exc_general_protection` (SIGSEGV) and `exc_segment_not_present` and
@@ -127,7 +123,6 @@ pub(crate) fn segment_fault(trap: u8, error: u16) -> PendingSignal {
         sender_uid: None,
         queued: None,
         born: generation(),
-        exception: None,
     }
 }
 /// `uc_flags` bits: the frame's `ss` is the task's (`UC_SIGCONTEXT_SS`),
@@ -518,7 +513,6 @@ impl PendingSignal {
             sender_uid: None,
             queued: None,
             born: generation(),
-            exception: None,
         }
     }
     pub fn thread(number: i32, code: i32) -> Self {
@@ -557,6 +551,18 @@ pub(crate) fn on_altstack(cpu: &CpuState, stack: AltStack) -> bool {
             .is_some_and(|offset| offset < stack.size)
 }
 pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
+    if signal.synchronous {
+        // One queued again keeps what it was forced for.
+        let exception = process
+            .forced
+            .filter(|forced| forced.number == signal.number)
+            .and_then(|forced| forced.exception);
+        process.forced = Some(Forced {
+            number: signal.number,
+            exception,
+            blocked: true,
+        });
+    }
     if signal.number == 18 {
         process.stopped = false;
         process.pending.retain(|s| !matches!(s.number, 19..=22));
@@ -580,9 +586,6 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
         }
     };
     if joined {
-        if signal.synchronous {
-            force_waiting(process, &signal);
-        }
         return;
     }
     let mut signal = signal;
@@ -610,23 +613,30 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     }
     process.pending.push(signal);
 }
-/// Has the signal that waits already, which the `forced` one is one with,
-/// stand for it: Linux unblocks a signal as it forces it
-/// (`force_sig_info_to_task`), so the one that waits, with its own siginfo,
-/// is what the thread takes next.
-fn force_waiting(process: &mut ThreadState, forced: &PendingSignal) {
-    let like = |s: &PendingSignal| s.number == forced.number && s.target == forced.target;
-    let Some(at) = process.pending.iter().position(like) else {
-        return;
-    };
-    let mut info = [0; 48];
-    info.copy_from_slice(&siginfo(process, &process.pending[at])[..48]);
-    process.pending.change(|pending| {
-        let waiting = &mut pending[at];
-        waiting.queued = Some(info);
-        waiting.synchronous = true;
-        waiting.exception = forced.exception;
+/// The signal the kernel last forced on a thread (`force_sig_info_to_task`),
+/// until the thread takes one of its number or has none left to take. It may
+/// be one with a signal that waited already, which stays as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Forced {
+    pub number: i32,
+    /// The exception of the thread's code it was forced for. One forced for
+    /// another reason, such as seccomp's SIGSYS, has none.
+    pub exception: Option<paludarium_types::ExitReason>,
+    /// The thread has yet to unblock it (`Kernel::next_signal`).
+    pub blocked: bool,
+}
+/// Forces `signal` on the thread for `exception` of its code.
+pub(crate) fn force(
+    process: &mut ThreadState,
+    signal: PendingSignal,
+    exception: paludarium_types::ExitReason,
+) {
+    process.forced = Some(Forced {
+        number: signal.number,
+        exception: Some(exception),
+        blocked: true,
     });
+    queue(process, signal);
 }
 /// Sends the calling thread SIGPIPE, as `send_sig` to `current` does.
 pub(crate) fn broken_pipe(c: &mut crate::syscalls::Context<'_>) {

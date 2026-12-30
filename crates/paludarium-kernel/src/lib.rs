@@ -1462,6 +1462,8 @@ pub struct ThreadState {
     /// `rseq.event.user_irq`): only then may it have stopped inside a
     /// robust unlock function of the vDSO ([`Kernel::fixup_robust_unlock`]).
     pub(crate) interrupted: bool,
+    /// The signal last forced on it ([`signals::Forced`]).
+    pub(crate) forced: Option<signals::Forced>,
     /// `rax` as the syscall now returning found it, upper half and all:
     /// Linux's `orig_ax`, which a restart of that same call puts back.
     pub(crate) syscall_rax: u64,
@@ -1945,6 +1947,43 @@ impl Kernel {
         Some(Next::Exit(status))
     }
 
+    /// As a signal is forced that the thread blocks or ignores, Linux
+    /// unblocks it and puts its action back to the default
+    /// (`force_sig_info_to_task`), also for the one that waited already.
+    fn unblock_forced(&mut self, thread: &mut Thread) {
+        let Some(forced) = thread.state.forced.as_mut() else {
+            return;
+        };
+        if !std::mem::take(&mut forced.blocked) {
+            return;
+        }
+        let (number, bit) = (forced.number, signals::bit(forced.number));
+        let action = thread
+            .state
+            .signal_actions
+            .get(&number)
+            .copied()
+            .unwrap_or_default();
+        if thread.state.signal_mask & bit != 0 || action.handler == 1 {
+            thread.state.signal_mask &= !bit;
+            self.group.set_action(
+                number,
+                SignalAction {
+                    handler: 0,
+                    ..action
+                },
+            );
+            self.sync_actions(thread);
+        }
+    }
+
+    /// The next signal the thread takes ([`signals::next_pending`]), with one
+    /// forced on it among them.
+    fn next_signal(&mut self, thread: &mut Thread) -> Option<usize> {
+        self.unblock_forced(thread);
+        signals::next_pending(&thread.state, false)
+    }
+
     fn terminate(&mut self, thread: &mut Thread, signal: i32) -> Next {
         self.terminate_for(thread, signal, None)
     }
@@ -2207,7 +2246,7 @@ impl Kernel {
                 });
         }
         if sigbus {
-            signals::queue(
+            signals::force(
                 &mut thread.state,
                 signals::PendingSignal {
                     counted: false,
@@ -2230,8 +2269,8 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
-                    exception: Some(fault),
                 },
+                fault,
             );
         }
         self.checkpoint(thread, mem)
@@ -2554,8 +2593,7 @@ impl Kernel {
         self.inbox.drain(&mut thread.state);
         // `get_signal` takes the process's too, for a thread with one of its
         // own.
-        if !thread.state.pending.is_empty() && signals::next_pending(&thread.state, false).is_some()
-        {
+        if !thread.state.pending.is_empty() && self.next_signal(thread).is_some() {
             self.group.take_process(&mut thread.state);
         }
         if thread.state.pending.iter().any(|s| s.number == 18) {
@@ -2681,10 +2719,10 @@ impl Kernel {
         let mut delivered = false;
         // Whether a signal was taken and dropped here with no handler run.
         let mut dropped = false;
-        if signals::next_pending(&thread.state, false).is_some() {
+        if self.next_signal(thread).is_some() {
             self.fixup_robust_unlock(thread, mem);
         }
-        while let Some(index) = signals::next_pending(&thread.state, false) {
+        while let Some(index) = self.next_signal(thread) {
             if let Some(next) = self.group_exit(thread, mem) {
                 return next;
             }
@@ -2725,9 +2763,13 @@ impl Kernel {
                 .get(&signal.number)
                 .copied()
                 .unwrap_or_default();
+            let forced = thread
+                .state
+                .forced
+                .take_if(|forced| forced.number == signal.number);
             // What ends the process if this signal does, also where its
             // handler cannot be entered.
-            let exception = signal.exception;
+            let exception = forced.and_then(|forced| forced.exception);
             if signal.synchronous
                 && (action.handler <= 1
                     || thread.state.signal_mask & (1u64 << (signal.number - 1)) != 0)
@@ -2737,9 +2779,12 @@ impl Kernel {
             }
             // The init of a nested PID namespace takes no signal it has no
             // handler for, but SIGKILL and SIGSTOP, which come only forced
-            // (Linux's SIGNAL_UNKILLABLE in `get_signal`).
-            let init_drops =
-                action.handler == 0 && !matches!(signal.number, 9 | 19) && self.group.unkillable();
+            // (Linux's SIGNAL_UNKILLABLE in `get_signal`), or one that
+            // waited as another like it was forced.
+            let init_drops = action.handler == 0
+                && !matches!(signal.number, 9 | 19)
+                && forced.is_none()
+                && self.group.unkillable();
             if signals::ignores(action.handler, signal.number, init_drops) {
                 dropped = true;
                 continue;
@@ -2860,6 +2905,11 @@ impl Kernel {
             restart.number = None;
             restart.seccomp = None;
             delivered = true;
+        }
+        // None is left to take: what was forced went with a signal that was
+        // dropped or that the tracer took away.
+        if !thread.state.stopped {
+            thread.state.forced = None;
         }
         if delivered {
             return Next::Resume;
@@ -3142,7 +3192,6 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
-                    exception: Some(reason),
                 })
             }
             ExitReason::InvalidOpcode { rip, .. } => {
@@ -3164,7 +3213,6 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
-                    exception: Some(reason),
                 })
             }
             ExitReason::ArithmeticFault { rip } => {
@@ -3186,7 +3234,6 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
-                    exception: Some(reason),
                 })
             }
             // Past the end of a mapped file: BUS_ADRERR, with the page
@@ -3223,7 +3270,6 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
-                    exception: Some(reason),
                 })
             }
             ExitReason::FloatingPointFault { rip, code } | ExitReason::MathFault { rip, code } => {
@@ -3250,7 +3296,6 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
-                    exception: Some(reason),
                 })
             }
             // The single-step trap: SIGTRAP with TRAP_TRACE and the address
@@ -3277,7 +3322,6 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
-                    exception: Some(reason),
                 })
             }
             // A hardware breakpoint: SIGTRAP with TRAP_HWBKPT, or TRAP_TRACE
@@ -3304,7 +3348,6 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
-                    exception: Some(reason),
                 })
             }
             // int3: SIGTRAP from the kernel (SI_KERNEL), as do_int3_user's
@@ -3328,15 +3371,11 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
-                    exception: Some(reason),
                 })
             }
             ExitReason::SegmentFault { rip, trap, error } => {
                 thread.cpu.rip = rip;
-                Some(signals::PendingSignal {
-                    exception: Some(reason),
-                    ..signals::segment_fault(trap, error)
-                })
+                Some(signals::segment_fault(trap, error))
             }
             ExitReason::GeneralProtection { rip } | ExitReason::Halt { rip } => {
                 thread.cpu.rip = rip;
@@ -3357,13 +3396,12 @@ impl Kernel {
                     sender_uid: None,
                     queued: None,
                     born: signals::generation(),
-                    exception: Some(reason),
                 })
             }
             _ => None,
         };
         if let Some(fault) = fault {
-            signals::queue(&mut thread.state, fault);
+            signals::force(&mut thread.state, fault, reason);
             return self.checkpoint(thread, mem);
         }
         match reason {

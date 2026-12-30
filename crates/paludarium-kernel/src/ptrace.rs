@@ -1654,13 +1654,16 @@ impl Kernel {
         let (given, edited) =
             match self.ptrace_stop(thread, signal.number, false, 0, Some(info), restart) {
                 Resumed::With(given, edited) => (given, edited.unwrap_or(info)),
-                // Killed, or the tracer has gone: the signal waits, as Linux
-                // queues it again.
+                // Killed, as Linux queues it again, or the tracer has gone:
+                // the signal waits.
                 Resumed::Not => {
                     signals::queue(&mut thread.state, signal);
                     return None;
                 }
             };
+        if given != signal.number {
+            thread.state.forced = None;
+        }
         if given == 0 {
             return None;
         }

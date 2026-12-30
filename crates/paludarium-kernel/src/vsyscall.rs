@@ -274,7 +274,7 @@ impl Kernel {
             Some(addr) => (1, addr, 14, 6),
             None => (signals::SI_KERNEL, 0, 0, 0),
         };
-        signals::queue(
+        signals::force(
             &mut thread.state,
             signals::PendingSignal {
                 target: signals::PendingTarget::Thread,
@@ -282,9 +282,9 @@ impl Kernel {
                 trap,
                 error,
                 synchronous: true,
-                exception: Some(stop),
                 ..signals::PendingSignal::thread(signal::SIGSEGV, code)
             },
+            stop,
         );
         self.vsyscall_done(thread, mem)
     }

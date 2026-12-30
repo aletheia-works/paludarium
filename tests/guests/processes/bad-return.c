@@ -1,12 +1,14 @@
 /* A return from a handler that cannot be done: the frame's mask is taken
  * first, and SIGSEGV then comes as a forced signal, ahead of those that wait.
  *
- * Left out, as the emulator ends the process at once there and Linux does
- * not (docs/guide/limitations.md): the rows in which a SIGSEGV waits for the
- * thread already and Linux gives another answer than `signal 11` (it takes
- * the forced one in and goes in its own turn), and those of a frame whose
- * instruction pointer is no canonical address in which Linux restores the
- * frame, takes the signals that wait and lets the return fault. */
+ * Left out, as the emulator is not as Linux there (docs/guide/limitations.md):
+ * the rows in which a SIGSEGV waits for the thread already and Linux gives
+ * another answer than `signal 11` (it takes the forced one in, which goes in
+ * its own turn, where the emulator ends the process at once), and those of
+ * a frame whose instruction pointer is no canonical address in which Linux
+ * restores the frame, takes the signals that wait and lets the return fault
+ * (the emulator takes the frame's mask and forces SIGSEGV as for any other
+ * frame, so a handler sees the thread's registers and not the frame's). */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>

@@ -842,6 +842,9 @@ enum Spoilt {
     State,
     /// Its instruction pointer is no canonical address.
     Address,
+    /// Its floating-point state cannot be read, and its cs is no code
+    /// segment.
+    Segment,
     /// There is no frame where the stack pointer, which is this, says.
     Gone(u64),
 }
@@ -891,6 +894,12 @@ fn bad_return_of(
     match how {
         Spoilt::State => f.mem.write_u64(GuestAddr(base + 48 + 184), 8).unwrap(),
         Spoilt::Address => f.mem.write_u64(GuestAddr(base + 48 + 128), 1 << 63).unwrap(),
+        Spoilt::Segment => {
+            f.mem.write_u64(GuestAddr(base + 48 + 184), 8).unwrap();
+            f.mem
+                .write_u64(GuestAddr(base + 48 + 144), 0x002b_0000_0000_002b)
+                .unwrap();
+        }
         Spoilt::Gone(stack) => {
             // SIGSEGV's handler has another stack to run on.
             f.thread.cpu.gpr[reg::RSP] = stack.wrapping_sub(8);
@@ -908,14 +917,19 @@ fn bad_return_of(
         Next::Resume if f.thread.cpu.rip == GuestAddr(0x400300) => {
             let base = f.thread.cpu.gpr[reg::RSP];
             assert_eq!(f.thread.cpu.gpr[reg::RDI], 11);
-            // Its frame has the registers of the frame that was read, and
-            // the 0 the call gave where there was none.
+            // Its frame has the 0 the call gave, and the registers of the
+            // frame only where its floating-point state alone was spoilt.
             let r12 = f.mem.read_u64(GuestAddr(base + 48 + 32)).unwrap();
             let rax = f.mem.read_u64(GuestAddr(base + 48 + 104)).unwrap();
             match how {
                 // The floating-point state is the one the thread had.
                 Spoilt::State => assert_eq!((r12, rax, f.thread.cpu.xmm[0]), (0x1234, 0, 0xb)),
                 Spoilt::Address | Spoilt::Gone(_) => assert_eq!(rax, 0),
+                // Nor the frame's cs.
+                Spoilt::Segment => {
+                    let selectors = f.mem.read_u64(GuestAddr(base + 48 + 144)).unwrap();
+                    assert_eq!((r12 == 0x1234, rax, selectors as u16), (false, 0, 0x33));
+                }
             }
             let mut code = [0; 4];
             f.mem.read(GuestAddr(base + 8 + 304 + 8), &mut code).unwrap();
@@ -929,8 +943,9 @@ fn bad_return_of(
         next => panic!("{next:?} at {:?}", f.thread.cpu.rip),
     }
 }
-/// Rows of the guest `bad-return`, as Linux 7.4 and master's build of
-/// 2026-12-25 give them.
+/// The rows of the guest `bad-return`, which Linux 7.4 gives so, then rows
+/// the guest has not (a stack pointer below 8, a segment that does not
+/// load), and those that are not as Linux, which the comments name.
 #[test]
 fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
     use Returned::{Ends, Handler, Other};
@@ -995,6 +1010,13 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
     assert_eq!(bad_return(Address, SEGV, 0, &[8], &[]), Ends(11));
     assert_eq!(bad_return(Address, SEGV, 0, &[15], &[]), Ends(11));
     assert_eq!(bad_return(Address, 0, HANDLER, &[11], &[]), Ends(11));
+    // A floating-point state that cannot be read in a frame whose cs does
+    // not load either (not a guest row): no register of it is restored.
+    assert_eq!(bad_return(Spoilt::Segment, SEGV, 0, &[], &[]), Ends(11));
+    assert!(matches!(
+        bad_return(Spoilt::Segment, 0, HANDLER, &[], &[]),
+        Handler(0x80, true, at) if at != 0x400000
+    ));
 }
 #[test]
 fn modify_ldt_reloads_ds_and_es_that_name_the_table() {

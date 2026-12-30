@@ -1000,7 +1000,8 @@ pub(crate) fn install(
 /// cannot be restored (`Err`), as Linux takes the mask first: the SIGSEGV
 /// that follows ([`forces_bad_frame`]) finds the signals that mask lets
 /// through. A floating-point state that cannot be read leaves the frame's
-/// registers restored. A call that fails gives 0, as the frame of
+/// registers restored, unless the return to them would fault on its cs or
+/// ss. A call that fails gives 0, as the frame of
 /// SIGSEGV's handler then shows.
 pub(crate) fn restore(
     process: &mut ThreadState,
@@ -1092,6 +1093,11 @@ fn restore_read(
                 .try_into()
                 .is_ok_and(|written| restored.restore_fx_image(written));
         if !read {
+            // A frame whose return would fault on its cs or ss as well is
+            // left alone, like any other that cannot be restored.
+            if fault.is_some() {
+                return Err(());
+            }
             // The registers of the frame are the thread's by now: the
             // handler of the SIGSEGV that follows returns to them. The
             // floating-point state stays the thread's own.

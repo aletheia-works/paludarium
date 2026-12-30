@@ -19,7 +19,14 @@ pub(crate) const MAX_HEAD: usize = PAGE - SHARED_INFO;
 pub(crate) const MAX_FRAGS_SIZE: usize = 17 * PAGE;
 /// The largest head there is, `kmalloc`'s largest piece of memory
 /// (`KMALLOC_MAX_SIZE`).
-pub(crate) const MOST_HEAD: usize = 4 << 20;
+const MOST_HEAD: usize = 4 << 20;
+/// Whether a head can hold `len` bytes, `ENOBUFS` if not.
+pub(crate) fn head_fits(len: usize) -> Result<(), paludarium_types::Errno> {
+    if len.next_multiple_of(64) + SHARED_INFO > MOST_HEAD {
+        return Err(paludarium_types::Errno(105));
+    }
+    Ok(())
+}
 /// `SKB_SMALL_HEAD_CACHE_SIZE`, the small head cache's heads, which
 /// `MAX_HEADER` sizes: 704 bytes on the CI runner's kernel, built with
 /// Hyper-V's networking (640 on Docker's).

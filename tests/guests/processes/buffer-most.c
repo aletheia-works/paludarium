@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define MOST 4194304
@@ -35,14 +36,18 @@ static int kept(int fd, int name, int value) {
     getsockopt(fd, SOL_SOCKET, name, &size, &len);
     return size;
 }
-/* A datagram of `len` bytes from `from` to `to`, and what comes of it. */
-static void whole(int from, int to, int len) {
+/* A datagram of `len` bytes from `from` to `to`, and what comes of it. One
+   that needs a large head (`head`) may find no such piece of memory. */
+static void whole(int from, int to, int len, int head) {
     bytes[0] = 'a';
     bytes[len - 1] = 'z';
     long sent = result(send(from, bytes, len, MSG_DONTWAIT));
     memset(got, 0, len);
     long came = result(recv(to, got, sizeof got, MSG_DONTWAIT));
-    printf(" %d=%ld/%ld%s", len, sent, came, came == len && got[0] == 'a' && got[len - 1] == 'z' ? "" : "!");
+    int fits = head && len > 212961 && len <= 4263616;
+    if (fits && sent == -ENOBUFS) sent = came = len;
+    else if (sent > 0 && (got[0] != 'a' || got[len - 1] != 'z')) came = 0;
+    printf(" %d=%ld/%ld", len, sent, came);
     bytes[len - 1] = 0;
 }
 /* How many sends of `len` bytes go before one does not. */
@@ -76,26 +81,41 @@ static void sizes(void) {
     }
 }
 static void local(const char *name, int type) {
-    /* The last sizes about the largest head, 4 MiB, and about the buffer. */
-    static const int lengths[] = {212960, 212961, 1000000, 4000000, 4194304, 4263616, 4263617, 5000000, 2 * MOST - 32, 2 * MOST - 31};
+    static const int lengths[] = {212960, 212961, 1000000, 4000000, 4263617, 5000000, 2 * MOST - 32, 2 * MOST - 31};
+    static const int parts[][2] = {{16000, 80000}, {4096, 1048576}};
     int fds[2];
     if (type != SOCK_STREAM) {
         need("socketpair", socketpair(AF_UNIX, type, 0, fds));
         kept(fds[0], SO_SNDBUF, MOST);
         printf("%s:", name);
-        for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) whole(fds[0], fds[1], lengths[i]);
+        for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) whole(fds[0], fds[1], lengths[i], 1);
         printf("\n");
         close(fds[0]);
         close(fds[1]);
     }
     for (int size = 1000000; size <= MOST; size += MOST - 1000000)
-        for (int len = type == SOCK_STREAM ? 4096 : 400000; len <= 1600000; len *= type == SOCK_STREAM ? 256 : 4) {
+        for (int i = 0; i < 2; i++) {
             need("socketpair", socketpair(AF_UNIX, type, 0, fds));
             printf("%s of %d:", name, kept(fds[0], SO_SNDBUF, size));
-            many(fds[0], len);
+            many(fds[0], parts[type == SOCK_STREAM][i]);
             close(fds[0]);
             close(fds[1]);
         }
+}
+/* A blocking send of `len` bytes at `at` while the buffer is full, which a
+   child empties a little later. */
+static long waited(int fds[2], const void *at, int len) {
+    while (send(fds[0], bytes, 16000, MSG_DONTWAIT) > 0) {}
+    pid_t child = fork();
+    need("fork", child);
+    if (!child) {
+        usleep(100000);
+        while (recv(fds[1], got, sizeof got, MSG_DONTWAIT) > 0) {}
+        _exit(0);
+    }
+    long r = result(send(fds[0], at, len, 0));
+    waitpid(child, NULL, 0);
+    return r;
 }
 /* What a datagram past the largest head gives beside another reason to refuse
    it: a full buffer, memory that is not there, no peer, a shutdown. */
@@ -107,11 +127,13 @@ static void past_head(const char *name, int type) {
     printf("%s past the largest head:", name);
     printf(" bad memory=%ld", result(send(fds[0], (void *)8, len, MSG_DONTWAIT)));
     printf(" no peer=%ld", result(send(lone, bytes, len, MSG_DONTWAIT)));
-    printf(" waiting=%ld", result(send(fds[0], bytes, len, 0)));
-    while (send(fds[0], bytes, 1600000, MSG_DONTWAIT) > 0) {}
+    printf(" blocking=%ld", result(send(fds[0], bytes, len, 0)));
+    while (send(fds[0], bytes, 16000, MSG_DONTWAIT) > 0) {}
     printf(" full=%ld", result(send(fds[0], bytes, len, MSG_DONTWAIT)));
     printf(" full, bad memory=%ld", result(send(fds[0], (void *)8, len, MSG_DONTWAIT)));
-    while (recv(fds[1], got, sizeof got, MSG_DONTWAIT) > 0) {}
+    printf(" waited=%ld", waited(fds, bytes, len));
+    printf(" waited, bad memory=%ld", waited(fds, (void *)8, len));
+    printf(" left=%ld", result(recv(fds[1], got, sizeof got, MSG_DONTWAIT)));
     shutdown(fds[0], SHUT_WR);
     printf(" shut=%ld\n", result(send(fds[0], bytes, len, MSG_DONTWAIT | MSG_NOSIGNAL)));
     close(lone);
@@ -120,8 +142,8 @@ static void past_head(const char *name, int type) {
 }
 static void netlink(void) {
     static const int lengths[] = {212960, 212964, 1000000, 4000000, 4194304, 5000000, 2 * MOST - 32, 2 * MOST - 28};
-    int from = socket(AF_NETLINK, SOCK_RAW, 0), to = socket(AF_NETLINK, SOCK_RAW, 0);
-    struct address at = {.family = AF_NETLINK};
+    int from = socket(AF_NETLINK, SOCK_RAW, 0), to = socket(AF_NETLINK, SOCK_RAW, 0), past = 5000000;
+    struct address at = {.family = AF_NETLINK}, group;
     socklen_t len = sizeof at;
     need("netlink", from);
     need("netlink", to);
@@ -131,8 +153,24 @@ static void netlink(void) {
     kept(from, SO_SNDBUF, MOST);
     kept(to, SO_RCVBUF, MOST);
     printf("netlink:");
-    for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) whole(from, to, lengths[i]);
+    for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) whole(from, to, lengths[i], 0);
     printf("\n");
+    /* To a group too, which needs its bytes in one head. */
+    group = at;
+    group.groups = 1;
+    printf("netlink to a group: %ld", result(sendto(from, bytes, 1000, 0, (void *)&group, sizeof group)));
+    printf(" came=%ld", result(recv(to, got, sizeof got, MSG_DONTWAIT)));
+    printf(" past the largest head=%ld", result(sendto(from, bytes, past, 0, (void *)&group, sizeof group)));
+    printf(" bad memory=%ld", result(sendto(from, (void *)8, past, 0, (void *)&group, sizeof group)));
+    printf(" past the buffer=%ld", result(sendto(from, bytes, 2 * MOST - 28, 0, (void *)&group, sizeof group)));
+    group.port = 0x7fffffff;
+    printf(" no such port=%ld", result(sendto(from, bytes, past, 0, (void *)&group, sizeof group)));
+    group.port = 0;
+    printf(" to the kernel=%ld", result(sendto(from, bytes, past, 0, (void *)&group, sizeof group)));
+    group.port = at.port;
+    need("connect", connect(from, (void *)&group, sizeof group));
+    printf(" connected=%ld", result(send(from, bytes, past, 0)));
+    printf(" left=%ld\n", result(recv(to, got, sizeof got, MSG_DONTWAIT)));
     close(from);
     close(to);
 }

@@ -1006,11 +1006,11 @@ still follow 7.0 and are moving to master
   it with `ENOPROTOOPT`. The differential tests compare it only on the
   latest kernel's job (`unix-rights-notrunc`), not on 7.0, and unit tests
   check it.
-- **The most `SO_SNDBUF` and `SO_RCVBUF` take**: it is Linux master's
-  default `wmem_max` and `rmem_max` (4194304), whatever the host sets. An
-  older kernel or a machine that sets its own has another limit, so the
-  differential tests print no size past it, and the unit tests check it with
-  the values Linux 7.4 gave.
+- **The most `SO_SNDBUF` and `SO_RCVBUF` take**: it is the default
+  `wmem_max` and `rmem_max` of Linux master (4194304, a6d4f25888b8), whatever
+  the host sets. The CI runners set a smaller `rmem_max` (1048576), so the
+  differential tests compare it only on the latest kernel's job
+  (`buffer-most`), and unit tests check it.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none

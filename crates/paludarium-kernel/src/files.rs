@@ -8444,7 +8444,7 @@ fn written_from<'s>(
     let ready = whole(len, &|at, length| c.mem.readable_now(at, length));
     if !ready {
         let (nosignal, dontwait) = (flags & RWF_NOSIGNAL != 0, flags & RWF_NOWAIT != 0);
-        crate::sockets::before_memory(c, file, nosignal, dontwait)?;
+        crate::sockets::before_memory(c, file, len, nosignal, dontwait)?;
     }
     let mut take = len;
     if !ready && !whole(len, &|at, length| c.mem.check_read(at, length).is_ok()) {

@@ -11419,6 +11419,123 @@ fn a_datagram_has_a_head_of_at_most_4_mib() {
     }
 }
 
+/// A datagram or packet that waits for room is `ENOBUFS` too once there is
+/// some, by every call, whether its memory is there or not, and none of it is
+/// sent; one a head can hold goes, or is `EFAULT`.
+#[test]
+fn a_datagram_that_waited_has_a_head_of_at_most_4_mib() {
+    const NOWHERE: u64 = 8;
+    const MOST: u64 = 4_263_616;
+    for kind in [2, 5] {
+        for call in [1, 20, 44, 46, 307] {
+            for (len, there) in [
+                (MOST, true),
+                (MOST, false),
+                (MOST + 1, true),
+                (MOST + 1, false),
+            ] {
+                let mut f = network_fixture(&[]);
+                let (from, to) = pair(&mut f, 53, [1, kind, 0, DATA, 0, 0]);
+                f.mem
+                    .write(GuestAddr(DATA + 0x300), &i32::to_le_bytes(4 << 20))
+                    .unwrap();
+                assert_eq!(f.ret(54, [from, 1, 7, DATA + 0x300, 4, 0]), 0);
+                let bytes = f.ret(9, [0, 5 << 20, 3, 0x22, u64::MAX, 0]);
+                assert!((bytes as i64) > 0);
+                for _ in 0..4 {
+                    assert_eq!(f.ret(44, [from, bytes, 1_600_000, 0x40, 0, 0]), 1_600_000);
+                }
+                assert_eq!(f.ret(44, [from, bytes, 1, 0x40, 0, 0]) as i64, -11);
+                let peer = f.kernel.files.descriptor(to).unwrap().file;
+                let waited = Arc::new(AtomicBool::new(false));
+                let seen = Arc::clone(&waited);
+                *f.host.action.lock().unwrap() = Some(Box::new(move || {
+                    seen.store(true, Ordering::SeqCst);
+                    let mut all = vec![0; 1_600_000];
+                    for _ in 0..4 {
+                        assert_eq!(peer.read(&mut all), Ok(1_600_000));
+                    }
+                }));
+                let at = if there { bytes } else { NOWHERE };
+                // An iovec, and a msghdr and mmsghdr of it.
+                let (iov, message) = (DATA + 0x2000, DATA + 0x2100);
+                f.mem.write(GuestAddr(message), &[0; 64]).unwrap();
+                for (to, value) in [
+                    (iov, at),
+                    (iov + 8, len),
+                    (message + 16, iov),
+                    (message + 24, 1),
+                ] {
+                    f.mem.write_u64(GuestAddr(to), value).unwrap();
+                }
+                let result = match call {
+                    1 | 44 => f.ret(call, [from, at, len, 0, 0, 0]),
+                    20 => f.ret(call, [from, iov, 1, 0, 0, 0]),
+                    46 => f.ret(call, [from, message, 0, 0, 0, 0]),
+                    _ => f.ret(call, [from, message, 1, 0, 0, 0]),
+                } as i64;
+                let what = format!("type {kind}, call {call}, {len}, {there}");
+                assert!(waited.load(Ordering::SeqCst), "{what}");
+                let sent = match (len, there) {
+                    (MOST, true) if call == 307 => 1,
+                    (MOST, true) => MOST as i64,
+                    (MOST, false) => -14,
+                    _ => -105,
+                };
+                assert_eq!(result, sent, "{what}");
+                let left = f.ret(45, [to, bytes, 5 << 20, 0x40, 0, 0]) as i64;
+                assert_eq!(left, if sent > 0 { MOST as i64 } else { -11 }, "{what}");
+            }
+        }
+    }
+}
+
+/// A netlink message to a group has such a head too, and one without a group
+/// is as large as the send buffer takes.
+#[test]
+fn a_netlink_message_to_a_group_has_a_head_of_at_most_4_mib() {
+    const NOWHERE: u64 = 8;
+    let mut f = network_fixture(&[]);
+    let to = f.ret(41, [16, 3 | 0x800, 0, 0, 0, 0]);
+    let from = f.ret(41, [16, 3 | 0x800, 0, 0, 0, 0]);
+    f.mem
+        .write(GuestAddr(DATA + 0x300), &i32::to_le_bytes(4 << 20))
+        .unwrap();
+    for (fd, option) in [(from, 7), (to, 8)] {
+        assert_eq!(f.ret(54, [fd, 1, option, DATA + 0x300, 4, 0]), 0);
+    }
+    let address = |f: &mut Fixture, port: u32, groups: u32| {
+        let mut raw = [0; 12];
+        raw[0] = 16;
+        raw[4..8].copy_from_slice(&port.to_le_bytes());
+        raw[8..].copy_from_slice(&groups.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+    };
+    address(&mut f, 77, 0);
+    assert_eq!(f.ret(49, [to, DATA + 0x400, 12, 0, 0, 0]), 0);
+    let bytes = f.ret(9, [0, 9 << 20, 3, 0x22, u64::MAX, 0]);
+    for (port, groups, len, at, sent) in [
+        (77, 0, 8_388_576, bytes, 8_388_576),
+        (77, 1, 4_193_984, bytes, 4_193_984),
+        (77, 1, 4_193_985, bytes, -105),
+        (77, 1, 4_193_985, NOWHERE, -105),
+        (78, 1, 4_193_985, bytes, -105),
+        (0, 1, 4_193_985, bytes, -105),
+        (77, 1, 8_388_577, bytes, -90),
+    ] {
+        address(&mut f, port, groups);
+        let what = format!("{port}, {groups}, {len}");
+        let result = f.ret(44, [from, at, len, 0, DATA + 0x400, 12]) as i64;
+        assert_eq!(result, sent, "{what}");
+        let left = f.ret(45, [to, bytes, 9 << 20, 0, 0, 0]) as i64;
+        assert_eq!(left, if sent > 0 { sent } else { -11 }, "{what}");
+    }
+    // The peer's group counts as an address's does.
+    address(&mut f, 77, 1);
+    assert_eq!(f.ret(42, [from, DATA + 0x400, 12, 0, 0, 0]), 0);
+    assert_eq!(f.ret(1, [from, bytes, 4_193_985, 0, 0, 0]) as i64, -105);
+}
+
 #[path = "socket_memory_tests.rs"]
 mod socket_memory_tests;
 /// `EPOLLEXCLUSIVE` is taken and ignored: each epoll that watches the file

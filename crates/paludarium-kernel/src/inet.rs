@@ -11639,7 +11639,7 @@ fn stream_sendable(
         return Ok(len);
     }
     let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
-    crate::sockets::before_memory(c, file, nosignal, dontwait)?;
+    crate::sockets::before_memory(c, file, len, nosignal, dontwait)?;
     if segments
         .iter()
         .all(|&(base, length)| c.mem.check_read(GuestAddr(base), length).is_ok())

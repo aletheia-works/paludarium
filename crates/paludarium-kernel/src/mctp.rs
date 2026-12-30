@@ -14,7 +14,7 @@
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
 use crate::inet::Network;
 use crate::inet::Target;
-use crate::skb::{SHARED_INFO, truesize};
+use crate::skb::truesize;
 use crate::socket_memory::HeldBytes;
 use crate::sockets::Timeout;
 use crate::syscalls::Context;
@@ -63,8 +63,6 @@ const MESSAGE_MAX: usize = 64 * 1024;
 const KEY_LIFETIME: u64 = 6_000_000_000;
 /// How many routes a lookup follows through gateways at most.
 const ROUTE_DEPTH: usize = 32;
-/// `KMALLOC_MAX_SIZE` on x86-64: the largest head `alloc_skb` makes.
-const KMALLOC_MAX: usize = 4 << 20;
 /// `LL_RESERVED_SPACE` of the loopback: its Ethernet header, aligned.
 const LL_RESERVED: usize = 16;
 const CAP_NET_BIND_SERVICE: u64 = 1 << 10;
@@ -109,7 +107,6 @@ const ESOCKTNOSUPPORT: Errno = Errno(94);
 const EOPNOTSUPP: Errno = Errno(95);
 const EAFNOSUPPORT: Errno = Errno(97);
 const EADDRINUSE: Errno = Errno(98);
-const ENOBUFS: Errno = Errno(105);
 const EHOSTUNREACH: Errno = Errno(113);
 /// `net.core.rmem_default` and `wmem_default`.
 const BUFFER_DEFAULT: i32 = 212_992;
@@ -654,10 +651,7 @@ impl MctpSocket {
         };
         // `sock_alloc_send_skb`: the header room, the type and the bytes,
         // in a head `kmalloc` can make (`ENOBUFS`).
-        let head = LL_RESERVED + HEADER + 1 + len;
-        if head.next_multiple_of(64) + SHARED_INFO > KMALLOC_MAX {
-            return Err(ENOBUFS);
-        }
+        crate::skb::head_fits(LL_RESERVED + HEADER + 1 + len)?;
         let mut message = Vec::with_capacity(1 + len);
         message.push(kind);
         message.extend(payload()?);

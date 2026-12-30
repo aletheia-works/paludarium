@@ -1163,7 +1163,8 @@ impl NetlinkSocket {
     /// What `netlink_sendmsg` checks of a send of `len` bytes to `to`
     /// before it copies them, for `sender` as the send takes it: an address
     /// another than the kernel's needs `CAP_NET_ADMIN` (`EPERM`), the socket
-    /// binds, and more than the send buffer takes is `EMSGSIZE`. Gives the
+    /// binds, more than the send buffer takes is `EMSGSIZE`, and to a group
+    /// more than a head can hold is `ENOBUFS`. Gives the
     /// destination's port and group, and this socket's port.
     fn checked(
         &self,
@@ -1184,6 +1185,10 @@ impl NetlinkSocket {
         let port = self.port(s, sender.pid)?;
         if len > usize::try_from(s.send_buffer - 32).unwrap_or(0) {
             return Err(EMSGSIZE);
+        }
+        // Without a group the head may be memory in many pieces.
+        if to.1 != 0 {
+            crate::skb::head_fits(len)?;
         }
         Ok((to, port))
     }

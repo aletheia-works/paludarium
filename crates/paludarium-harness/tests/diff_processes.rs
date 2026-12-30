@@ -856,8 +856,8 @@ mod linux {
         bpf_prog_zero_spills => ("bpf-prog-zero-spills", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_queue => ("bpf-queue", "bpf", root),
-        // It makes a network namespace. Master's wmem_max and rmem_max are
-        // 4 MiB; an older kernel's are less.
+        // It makes a network namespace. Linux's wmem_max and rmem_max are
+        // 4 MiB; the CI runners set a smaller rmem_max.
         buffer_most => ("buffer-most", "buffer-most", root, latest),
         // Opens and changes files as root and as other users.
         by_proc_links => ("by-proc-links", "by-proc-links", root),

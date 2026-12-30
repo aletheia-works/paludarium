@@ -82,9 +82,9 @@ static void show(const char *file) {
     int count = 0, tcp = !strncmp(file, "tcp", 3), unx = !strcmp(file, "unix");
     snprintf(path, sizeof path, "/proc/net/%s", file);
     long n = 0;
-    /* Linux moves netlink's sockets to a larger table a while after they are
-       bound, and a read meanwhile may tell one twice: read until two reads
-       agree. */
+    /* Linux may move netlink's sockets to a table of another size a while
+       after they are bound or closed, and a read meanwhile may tell one
+       twice: read until two reads agree. */
     static char before[sizeof text];
     int moving = !strcmp(file, "netlink");
     before[0] = 0;

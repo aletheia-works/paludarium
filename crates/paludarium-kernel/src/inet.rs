@@ -2869,10 +2869,10 @@ pub(crate) fn socket(
     );
     socket.own(c);
     if datagram {
-        // `net.core.rmem_default` and `wmem_default`.
+        let limits = &c.files.readiness.buffers;
         let mut options = socket.options();
-        options.send_buffer = 212_992;
-        options.receive_buffer = 212_992;
+        options.send_buffer = limits.get(crate::net_core::File::SendDefault);
+        options.receive_buffer = limits.get(crate::net_core::File::ReceiveDefault);
     }
     Ok(socket)
 }
@@ -3134,23 +3134,28 @@ struct Counts {
     /// The receive window scale its handshake offered, which stays
     /// (`tcp_select_initial_window`).
     rcv_wscale: u8,
+    /// The peer's, taken as that of a socket which set no buffer.
+    snd_wscale: u8,
 }
 impl Counts {
-    /// A connection that begins at `opened` with `options`.
-    fn new(opened: Option<u64>, options: &Options) -> Self {
+    /// A connection that begins at `opened` with `options`, where
+    /// `net.core.rmem_max` is `rmem_max`.
+    fn new(opened: Option<u64>, options: &Options, rmem_max: u32) -> Self {
         Self {
             opened,
-            rcv_wscale: window_scale(options),
+            rcv_wscale: window_scale(options, rmem_max),
+            snd_wscale: tcp_info::receive_wscale(None, rmem_max),
             ..Self::default()
         }
     }
 }
 /// The receive window scale a connection with `options` offers.
-fn window_scale(options: &Options) -> u8 {
+fn window_scale(options: &Options, rmem_max: u32) -> u8 {
     tcp_info::receive_wscale(
         options
             .receive_buffer_set
             .then_some(options.receive_buffer as u32),
+        rmem_max,
     )
 }
 
@@ -4688,7 +4693,13 @@ impl InetSocket {
             // Only a datagram's copy comes so.
             arrival::Way::Looped { index, .. } => ([0; 6], [0; 6], index),
         };
-        let wscale = arrival::syn_window(options.receive_buffer, way, own.is_ipv4()).2;
+        let wscale = arrival::syn_window(
+            options.receive_buffer,
+            way,
+            own.is_ipv4(),
+            self.hub.rmem_max(),
+        )
+        .2;
         let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
         let host = Arc::clone(&self.host);
         let report = self.stamp_notify();
@@ -5741,7 +5752,7 @@ impl InetSocket {
                     s.noted = false;
                     s.error = None;
                     s.eof_read = false;
-                    s.counts = Counts::new(self.now(), &options);
+                    s.counts = Counts::new(self.now(), &options, self.hub.rmem_max());
                     s.connection = Connection::Connecting;
                     s.role = Role::Connector;
                     if let Some((link, side)) = Self::joined(&s) {
@@ -8135,7 +8146,7 @@ impl InetSocket {
         own.set_clock(realtime(&child.host));
         child.hub.limit(&own);
         size_buffers(&own, &options);
-        own.set_window_scale(window_scale(&options));
+        own.set_window_scale(window_scale(&options, child.hub.rmem_max()));
         own.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
         let joined = Link::join(
             stream,
@@ -8184,7 +8195,7 @@ impl InetSocket {
         s.link = Some((own_link, 1));
         s.bound = Some(to);
         s.port_locked = locked;
-        s.counts = Counts::new(child.now(), &options);
+        s.counts = Counts::new(child.now(), &options, child.hub.rmem_max());
         // `sk_clone_lock` copies the listener's filter, which it charges
         // again (`sk_filter_charge`), and its lock (`SOCK_FILTER_LOCKED`).
         s.filtering = crate::sockets::FilterSlot {
@@ -8271,7 +8282,12 @@ impl InetSocket {
         let theirs = link.sender(1 - side);
         sent.labelled = self.network.labelled_from(way, theirs.auto_label);
         sent.tclass = theirs.tclass;
-        let window = arrival::syn_window(options.receive_buffer, way, own.is_ipv4());
+        let window = arrival::syn_window(
+            options.receive_buffer,
+            way,
+            own.is_ipv4(),
+            self.hub.rmem_max(),
+        );
         let wscale = window.2;
         let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
         let host = Arc::clone(&self.host);
@@ -8389,7 +8405,12 @@ impl InetSocket {
         sent.labelled = self.network.labelled_from(way, theirs.auto_label);
         sent.ttl = ttl;
         sent.tclass = theirs.traffic_class;
-        let window = arrival::syn_window(theirs.receive_buffer, way, from.is_ipv4());
+        let window = arrival::syn_window(
+            theirs.receive_buffer,
+            way,
+            from.is_ipv4(),
+            self.hub.rmem_max(),
+        );
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::answer(&names, now, now);
         sent.syn_kept(filter, way, window, shake, &self.host)
@@ -8579,7 +8600,12 @@ impl InetSocket {
         sent.labelled = self.network.labels(options.auto_label);
         sent.ttl = self.segment_ttl(options, from.ip(), to);
         sent.tclass = options.traffic_class;
-        let window = arrival::syn_window(options.receive_buffer, way, to.is_ipv4());
+        let window = arrival::syn_window(
+            options.receive_buffer,
+            way,
+            to.is_ipv4(),
+            self.hub.rmem_max(),
+        );
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::syn(&names, now);
         sent.syn_kept(&filter, way, window, shake, &self.host)
@@ -8820,7 +8846,7 @@ impl InetSocket {
         stream.set_clock(realtime(&self.host));
         self.hub.limit(&stream);
         size_buffers(&stream, options);
-        stream.set_window_scale(window_scale(options));
+        stream.set_window_scale(window_scale(options, self.hub.rmem_max()));
         stream.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
         match self.now() {
             Some(now) => {
@@ -10218,6 +10244,7 @@ impl InetSocket {
             since_sent: since(went),
             since_received: since(came),
             since_ack: since(acked),
+            snd_wscale: counts.snd_wscale,
             rcv_wscale: counts.rcv_wscale,
             segments,
         };

@@ -3968,7 +3968,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     空きがあれば最後のメッセージと同じ部分に入れます。
     エラーと、`NLM_F_ACK` を付けた成功には `NLMSG_ERROR` を返し、エラーのものは
     `NETLINK_CAP_ACK` がなければリクエスト全体を載せます。4193964 バイトを超える
-    リクエストへのそれは 1 つのヘッドに入らないので失われ、次の受信は `ENOBUFS` です。
+    リクエスト（`NETLINK_EXT_ACK` が足す分があれば、より小さいものも）へのそれは
+    1 つのヘッドに入らないので失われ、次の受信は `ENOBUFS` です。
     `NETLINK_EXT_ACK` を付けると、
     エラーと、ダンプをすぐに終える `NLMSG_DONE` に、Linux の `netlink_ext_ack` が持つものを
     載せます（`NLM_F_ACK_TLVS`）。Linux のメッセージ（`NLMSGERR_ATTR_MSG`）、問題の属性の
@@ -6086,7 +6087,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `ipv4/tcp_shrink_window`、`ipv4/tcp_notsent_lowat`、`ipv6/auto_flowlabels`、
   `ipv4/neigh/<デバイス>` と `ipv6/neigh/<デバイス>` の近隣の表のパラメーター、ICMP の制限の
   `ipv4/icmp_msgs_burst`、`icmp_msgs_per_sec`、
-  `icmp_ratelimit`、`icmp_ratemask` と `ipv6/icmp/ratelimit`、`ratemask` です。
+  `icmp_ratelimit`、`icmp_ratemask` と `ipv6/icmp/ratelimit`、`ratemask`、`core` にある
+  マシンのソケットのバッファーの上限と既定です。
   ファイルとディレクトリは（`/proc/sys/net` 自体を除いて）、ネットワーク名前空間を持つ
   ユーザー名前空間の root のものです。開いたファイルはその名前空間を残しません。名前空間か装置が
   なくなると、読み書きは `ENOENT` です。ファイルは 0644 です。
@@ -6097,6 +6099,13 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   IPv4 の `all` と `default` を写し、IPv6 のものは組み込みの値で始めます
   （`devconf_inherit_init_net` が 0 のとき）。その `lo` は `default` を写します。
   ハンドラーと同じく:
+  - `core/rmem_default`、`rmem_max`、`wmem_default`、`wmem_max` はマシンのもので、
+    どのネットワーク名前空間でも同じ値です。新しい名前空間では 0444 で見え、
+    誰も書き込みでは開けません（`EACCES`）。最大は Linux master の 4194304、既定は 212992 で
+    始まります。どれもバッファーの最小（受信は 2304、送信は 4608）以上の `int` を取ります
+    （`EINVAL`）。TCP のほかのソケットは既定の大きさで始まり、最大を超える既定でも
+    そのままです。最大が抑えるのは `SO_SNDBUF` と `SO_RCVBUF` だけです。TCP の接続の
+    ウィンドウスケールは `rmem_max` も収めます。
   - IPv4 の `forwarding`（`ip_forward` は `all` のもの）には、書き手の `CAP_NET_ADMIN` が
     要ります（`EPERM`、`devinet_sysctl_forward`）。`all` のものが変わると、`default` と
     すべてのデバイスのものも変わります。`default` のものはどのデバイスにも及びません。
@@ -8822,7 +8831,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     RFC 2292 のもの、`IPV6_TCLASS`（`int` で -1 から 255。ホップ限度の -1 はソケットのものですが、
     トラフィッククラスの -1 は、Linux 7.0 が 1 バイトに収めるので 0xff になります）を、ソケットの値より
     優先して取ります。グループへのものも同じです。ほかのレベルのものは読み飛ばし、ファミリーの
-    レベルか `SOL_SOCKET` の Linux の知らない種類は `EINVAL` です。`SO_SNDBUF` と `SO_RCVBUF` は、Linux master の既定の `wmem_max` と `rmem_max`（4194304）までを
+    レベルか `SOL_SOCKET` の Linux の知らない種類は `EINVAL` です。`SO_SNDBUF` と `SO_RCVBUF` は、`net.core.wmem_max` と `rmem_max`（後述）までを
     2 倍にします。新しい `IP_TOS` は、その TOS ビットから `SO_PRIORITY` も決め
     （`rt_tos2priority`）、`int` の代わりに 1 バイトでも設定できます（`do_ip_setsockopt`）。
     ECN の 2 ビットは、データグラムのソケットでは渡された値になり、TCP では自分のものを

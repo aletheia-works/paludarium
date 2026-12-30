@@ -517,6 +517,13 @@ mod linux {
             } else {
                 config
             };
+            // Its sockets and /proc/sys/net are the first network namespace's,
+            // which has none without a policy. This one allows no host.
+            let config = if mode == "net-core-files" {
+                config.with_network(paludarium::NetworkPolicy::new())
+            } else {
+                config
+            };
             let host = Arc::new(RecordingHost::new());
             if mode == "ignored-start" {
                 host.start_ignoring(1 << (2 - 1) | 1 << (3 - 1) | 1 << (13 - 1));
@@ -1267,6 +1274,9 @@ mod linux {
         // Makes user namespaces, which Ubuntu leaves without capabilities for
         // a user that is not root.
         namespace_limits => ("namespace-limits", "namespace-limits", root),
+        // Writes net.core's files, with the values they have or bad ones, and
+        // makes a network namespace (CAP_NET_ADMIN, CAP_SYS_ADMIN).
+        net_core_files => ("net-core-files", "net-core-files", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         net_dev_counters => ("net-dev-counters", "net-dev-counters", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

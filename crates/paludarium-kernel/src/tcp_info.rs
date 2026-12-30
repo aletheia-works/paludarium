@@ -139,7 +139,8 @@ pub(crate) struct Carried {
     pub(crate) since_sent: u32,
     pub(crate) since_received: u32,
     pub(crate) since_ack: u32,
-    /// This side's receive window scale.
+    /// The peer's receive window scale, and this side's.
+    pub(crate) snd_wscale: u8,
     pub(crate) rcv_wscale: u8,
     /// The segments of a loopback connection; a host's are estimated.
     pub(crate) segments: Option<Counts>,
@@ -286,7 +287,7 @@ impl TcpInfo {
             probes: counts.probes,
             backoff: counts.backoff,
             options: OPTIONS,
-            wscale: (wscale(RMEM_MAX), carried.rcv_wscale),
+            wscale: (carried.snd_wscale, carried.rcv_wscale),
             app_limited: true,
             rto: counts.rto,
             ato: counts.ato,
@@ -482,12 +483,10 @@ pub(crate) fn wscale(space: u32) -> u8 {
 }
 /// The receive window scale of a socket: Linux's default, or what a
 /// receive buffer the guest set clamps it to (`tcp_full_space`, half the
-/// buffer).
-pub(crate) fn receive_wscale(buffer: Option<u32>) -> u8 {
-    match buffer {
-        Some(buffer) => wscale((buffer / 2).min(RMEM_MAX)),
-        None => wscale(RMEM_MAX),
-    }
+/// buffer). It covers `tcp_rmem[2]` and `net.core.rmem_max`.
+pub(crate) fn receive_wscale(buffer: Option<u32>, rmem_max: u32) -> u8 {
+    let largest = RMEM_MAX.max(rmem_max);
+    wscale(buffer.map_or(largest, |buffer| (buffer / 2).min(largest)))
 }
 
 #[cfg(test)]
@@ -544,6 +543,7 @@ mod tests {
         let carried = Carried {
             sent: 100,
             received: 70_000,
+            snd_wscale: 10,
             rcv_wscale: 10,
             ..Carried::default()
         };
@@ -606,8 +606,11 @@ mod tests {
 
     #[test]
     fn window_scales_follow_the_receive_space() {
-        assert_eq!(receive_wscale(None), 10);
-        assert_eq!(receive_wscale(Some(212_992)), 1);
-        assert_eq!(receive_wscale(Some(4608)), 0);
+        assert_eq!(receive_wscale(None, 4 << 20), 10);
+        assert_eq!(receive_wscale(Some(212_992), 4 << 20), 1);
+        assert_eq!(receive_wscale(Some(4608), 4 << 20), 0);
+        // Linux 7.4 gave 10 with `rmem_max` 2304 and 14 with `INT_MAX`.
+        assert_eq!(receive_wscale(None, 2304), 10);
+        assert_eq!(receive_wscale(None, i32::MAX as u32), 14);
     }
 }

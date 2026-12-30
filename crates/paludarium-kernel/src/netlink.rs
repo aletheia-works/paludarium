@@ -45,6 +45,7 @@ use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
 use crate::inet::Network;
 use crate::inet::Target as ReadTarget;
 use crate::interface::MctpRoute;
+use crate::net_core::File;
 use crate::netdev::{LOOPBACK_INDEX, LOOPBACK_OIF};
 use crate::socket_memory::HeldBytes;
 use crate::sockets::Timeout;
@@ -417,8 +418,6 @@ const ENETUNREACH: Errno = Errno(101);
 const ENOBUFS: Errno = Errno(105);
 const ECONNREFUSED: Errno = Errno(111);
 const EHOSTUNREACH: Errno = Errno(113);
-/// `net.core.rmem_default` and `wmem_default`.
-const BUFFER_DEFAULT: i32 = 212_992;
 /// The loopback's MTU, queue length and GSO limits.
 const LO_MTU: u32 = 65536;
 const LO_TXQLEN: u32 = 1000;
@@ -807,8 +806,8 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
         uid: AtomicU32::new(credentials.fsuid),
         gid: AtomicU32::new(credentials.fsgid),
         state: Mutex::new(State {
-            receive_buffer: BUFFER_DEFAULT,
-            send_buffer: BUFFER_DEFAULT,
+            receive_buffer: c.files.readiness.buffers.get(File::ReceiveDefault),
+            send_buffer: c.files.readiness.buffers.get(File::SendDefault),
             ..State::default()
         }),
     });

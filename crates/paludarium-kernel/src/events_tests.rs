@@ -11490,8 +11490,8 @@ fn a_datagram_that_waited_has_a_head_of_at_most_4_mib() {
     }
 }
 
-/// A datagram to a name nobody has looks for room, and then for a head to hold
-/// it, before it looks the name up.
+/// A datagram to a name nobody has that does not wait, or that no head can
+/// hold, looks for room, and then for a head, before it looks the name up.
 #[test]
 fn a_datagram_to_nobody_looks_for_room_first() {
     const NOWHERE: u64 = 8;
@@ -11668,6 +11668,121 @@ fn a_waiting_netlink_send_keeps_where_it_goes() {
             }
         }
     }
+}
+
+/// The files of `/proc/sys/net/core`: what a write takes, what a new socket
+/// starts with, and what `SO_SNDBUF` and `SO_RCVBUF` take of a socket there
+/// already. A new network namespace shows the same values and no one writes
+/// them there. All as Linux 7.4 gave.
+#[test]
+fn the_net_core_files_bound_and_start_every_socket_s_buffers() {
+    let mut f = network_fixture(&[]);
+    let path = |name: &str| format!("/proc/sys/net/core/{name}\0").into_bytes();
+    let read = |f: &mut Fixture, name: &str| read_file(f, &path(name));
+    let open = |f: &mut Fixture, name: &str| {
+        f.mem.write(GuestAddr(DATA + 0x400), &path(name)).unwrap();
+        f.ret(257, [-100i64 as u64, DATA + 0x400, 1, 0, 0, 0]) as i64
+    };
+    let write = |f: &mut Fixture, name: &str, value: &str| {
+        let fd = open(f, name) as u64;
+        f.mem
+            .write(GuestAddr(DATA + 0x500), value.as_bytes())
+            .unwrap();
+        let r = f.ret(1, [fd, DATA + 0x500, value.len() as u64, 0, 0, 0]) as i64;
+        assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+        r
+    };
+    let set = |f: &mut Fixture, fd: u64, option: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x300), &value.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 1, option, DATA + 0x300, 4, 0]), 0);
+        int_option(f, fd, 1, option).1
+    };
+    let buffers = |f: &mut Fixture, fd: u64| {
+        let send = int_option(f, fd, 1, 7).1;
+        (send, int_option(f, fd, 1, 8).1)
+    };
+    for (name, first, least) in [
+        ("rmem_default", "212992\n", 2304),
+        ("rmem_max", "4194304\n", 2304),
+        ("wmem_default", "212992\n", 4608),
+        ("wmem_max", "4194304\n", 4608),
+    ] {
+        assert_eq!(read(&mut f, name), first);
+        for bad in [
+            "0",
+            "-1",
+            "2147483648",
+            "9003x",
+            " ",
+            &(least - 1).to_string(),
+        ] {
+            assert_eq!(write(&mut f, name, bad), -22, "{name} {bad}");
+        }
+        assert_eq!(write(&mut f, name, ""), 0);
+        assert_eq!(read(&mut f, name), first);
+        for (good, shown) in [
+            (least.to_string(), least),
+            ("2147483647".to_owned(), i32::MAX),
+            ("0x2000".to_owned(), 8192),
+            (" 9000\n".to_owned(), 9000),
+        ] {
+            assert_eq!(write(&mut f, name, &good), good.len() as i64);
+            assert_eq!(read(&mut f, name), format!("{shown}\n"));
+        }
+        assert_eq!(write(&mut f, name, first), first.len() as i64);
+    }
+    // UDP over IPv4 and IPv6, AF_UNIX's three, AF_NETLINK and AF_MCTP.
+    let kinds = [[2, 2], [10, 2], [1, 1], [1, 2], [1, 5], [16, 3], [45, 2]];
+    let old: Vec<u64> = kinds
+        .iter()
+        .map(|&[family, kind]| f.ret(41, [family, kind, 0, 0, 0, 0]))
+        .collect();
+    // Also past the maximums.
+    for (send, receive) in [(50_000, 60_001), (8_000_000, 9_000_000)] {
+        write(&mut f, "wmem_default", &send.to_string());
+        write(&mut f, "rmem_default", &receive.to_string());
+        for (&[family, kind], &old) in kinds.iter().zip(&old) {
+            let new = f.ret(41, [family, kind, 0, 0, 0, 0]);
+            assert_eq!(buffers(&mut f, new), (send, receive), "{family} {kind}");
+            assert_eq!(buffers(&mut f, old), (212_992, 212_992));
+            assert_eq!(f.ret(3, [new, 0, 0, 0, 0, 0]), 0);
+        }
+        // TCP has its own.
+        let tcp = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        assert_eq!(buffers(&mut f, tcp), (16_384, 131_072));
+        assert_eq!(f.ret(3, [tcp, 0, 0, 0, 0, 0]), 0);
+    }
+    write(&mut f, "wmem_max", "20000");
+    write(&mut f, "rmem_max", "30000");
+    for &fd in &old {
+        assert_eq!(buffers(&mut f, fd), (212_992, 212_992));
+        assert_eq!(set(&mut f, fd, 7, 100_000), 40_000);
+        assert_eq!(set(&mut f, fd, 8, -1), 60_000);
+        assert_eq!(set(&mut f, fd, 8, 5000), 10_000);
+    }
+    write(&mut f, "wmem_max", "2147483647");
+    write(&mut f, "rmem_max", "2147483647");
+    for &fd in &old {
+        assert_eq!(set(&mut f, fd, 7, 1 << 30), i32::MAX - 1);
+        assert_eq!(set(&mut f, fd, 8, -1), i32::MAX - 1);
+    }
+    let mode = |f: &mut Fixture| {
+        f.mem
+            .write(GuestAddr(DATA + 0x400), &path("wmem_max"))
+            .unwrap();
+        assert_eq!(f.ret(4, [DATA + 0x400, DATA + 0x500, 0, 0, 0, 0]), 0);
+        f.mem.read_u64(GuestAddr(DATA + 0x518)).unwrap() as u32
+    };
+    assert_eq!(mode(&mut f), 0o100_644);
+    // CLONE_NEWNET.
+    assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(mode(&mut f), 0o100_444);
+    assert_eq!(read(&mut f, "wmem_max"), "2147483647\n");
+    assert_eq!(open(&mut f, "wmem_max"), -13);
+    let new = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    assert_eq!(buffers(&mut f, new), (8_000_000, 9_000_000));
 }
 
 #[path = "socket_memory_tests.rs"]

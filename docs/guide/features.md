@@ -4716,7 +4716,8 @@ kernel.
     it. An error, or a success with `NLM_F_ACK`, is answered with
     `NLMSG_ERROR`, which carries the whole request with an error unless
     `NETLINK_CAP_ACK` is set. One too large for a head, of a request of more
-    than 4193964 bytes, is lost, and the next receive is `ENOBUFS`. With `NETLINK_EXT_ACK`, an error and a dump's
+    than 4193964 bytes or of less with what `NETLINK_EXT_ACK` adds, is lost,
+    and the next receive is `ENOBUFS`. With `NETLINK_EXT_ACK`, an error and a dump's
     `NLMSG_DONE` that ends it at once carry what Linux's
     `netlink_ext_ack` holds (`NLM_F_ACK_TLVS`): Linux's message
     (`NLMSGERR_ATTR_MSG`), the offset of the attribute at fault
@@ -7239,7 +7240,8 @@ kernel.
   `ipv6/auto_flowlabels`, the neighbour tables' parameters of
   `ipv4/neigh/<device>` and `ipv6/neigh/<device>`, and ICMP's limits:
   `ipv4/icmp_msgs_burst`, `icmp_msgs_per_sec`, `icmp_ratelimit` and
-  `icmp_ratemask`, and `ipv6/icmp/ratelimit` and `ratemask`. They and their
+  `icmp_ratemask`, and `ipv6/icmp/ratelimit` and `ratemask`, and the
+  machine's socket buffer limits in `core`. They and their
   directories, but not `/proc/sys/net` itself, belong to the root of the user
   namespace that owns the network namespace. An open one does not keep that
   namespace: once it or the device is gone, a read and a write are `ENOENT`. The
@@ -7251,6 +7253,15 @@ kernel.
   IPv4 `all` and `default` and starts IPv6's as built
   (`devconf_inherit_init_net` at 0), and its `lo` takes its `default`. As
   the handlers:
+  - `core/rmem_default`, `rmem_max`, `wmem_default` and `wmem_max` are the
+    machine's, the same in every network namespace: a new one shows
+    them with mode 0444, and no one opens them to write there (`EACCES`).
+    The maximums start at Linux master's 4194304 and the defaults at
+    212992; each takes an `int` from the least buffer, 2304 to receive and
+    4608 to send (`EINVAL`). A socket of any kind but TCP starts with the
+    defaults, also where they are past the maximums, which hold back
+    `SO_SNDBUF` and `SO_RCVBUF` alone. A TCP connection's window scale
+    covers `rmem_max` too.
   - IPv4's `forwarding` (`ip_forward` is `all`'s) needs `CAP_NET_ADMIN`
     of the writer (`EPERM`, `devinet_sysctl_forward`); `all`'s, when it
     changes, sets `default`'s and every device's, while `default`'s
@@ -10575,7 +10586,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     keeps it in a byte), each over the socket's own, to a group too; another level's are passed
     over, and a type that Linux knows not of the family's level or of
     `SOL_SOCKET` is `EINVAL`. `SO_SNDBUF` and `SO_RCVBUF` are at most the default
-    `wmem_max` and `rmem_max` of Linux master (4194304), doubled; a new `IP_TOS` sets
+    `net.core.wmem_max` and `rmem_max` (below), doubled; a new `IP_TOS` sets
     `SO_PRIORITY` from its TOS bits too (`rt_tos2priority`), and takes one
     byte for an `int` (`do_ip_setsockopt`); a datagram socket takes its two
     bits of ECN, and TCP keeps its own (`__ip_sock_set_tos`). A negative

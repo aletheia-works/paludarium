@@ -1150,6 +1150,12 @@ impl NetlinkSocket {
         s.peer = (port, first_group(groups));
         Ok(0)
     }
+    /// Connects it to the port and group of `peer`, for a test's other
+    /// thread.
+    #[cfg(test)]
+    pub(crate) fn connect_to(&self, peer: (u32, u32)) {
+        self.lock().peer = peer;
+    }
     /// The `sockaddr_nl` of its port and groups, or with `peer` of its peer.
     fn name(&self, peer: bool) -> [u8; 12] {
         let s = self.lock();
@@ -1164,15 +1170,15 @@ impl NetlinkSocket {
     /// before it copies them, for `sender` as the send takes it: an address
     /// another than the kernel's needs `CAP_NET_ADMIN` (`EPERM`), the socket
     /// binds, more than the send buffer takes is `EMSGSIZE`, and to a group
-    /// more than a head can hold is `ENOBUFS`. Gives the
-    /// destination's port and group, and this socket's port.
+    /// more than a head can hold is `ENOBUFS`. Gives the destination's port
+    /// and group, the peer's without an address.
     fn checked(
         &self,
         s: &mut State,
         len: usize,
         to: Option<(u32, u32)>,
         sender: Sender,
-    ) -> Result<((u32, u32), u32), Errno> {
+    ) -> Result<(u32, u32), Errno> {
         let to = match to {
             Some((port, groups)) => {
                 if (port != 0 || groups != 0) && !sender.admin {
@@ -1182,7 +1188,7 @@ impl NetlinkSocket {
             }
             None => s.peer,
         };
-        let port = self.port(s, sender.pid)?;
+        self.port(s, sender.pid)?;
         if len > usize::try_from(s.send_buffer - 32).unwrap_or(0) {
             return Err(EMSGSIZE);
         }
@@ -1190,16 +1196,15 @@ impl NetlinkSocket {
         if to.1 != 0 {
             crate::skb::head_fits(len)?;
         }
-        Ok((to, port))
+        Ok(to)
     }
-    /// Sends `bytes` to the kernel, or to the socket at `to` (a port and
-    /// group, the peer's without one), as `netlink_sendmsg`: the socket
-    /// binds first; more than the send buffer takes is `EMSGSIZE`; another
-    /// socket's port that none has is `ECONNREFUSED`.
-    fn send(&self, bytes: &[u8], to: Option<(u32, u32)>, sender: Sender) -> Result<usize, Errno> {
-        let sender = sender.sending_to(to.is_some());
+    /// Sends `bytes` to the kernel, or to the socket at `to`, the port and
+    /// group [`check_send`] gave with `sender`, as `netlink_sendmsg`: another
+    /// socket's port that none has is `ECONNREFUSED`. A send that waits keeps
+    /// them, whatever the socket is connected to meanwhile.
+    fn send(&self, bytes: &[u8], (to, group): (u32, u32), sender: Sender) -> Result<usize, Errno> {
         let mut s = self.lock();
-        let ((to, group), port) = self.checked(&mut s, bytes.len(), to, sender)?;
+        let port = self.port(&mut s, sender.pid)?;
         if to != 0 {
             drop(s);
             let target = self
@@ -1341,7 +1346,16 @@ impl NetlinkSocket {
                     let report = s.ext_ack.then(extack::take);
                     let ack =
                         acknowledgement(message, &header, port, e.0, s.cap_ack, report.as_ref());
-                    self.answer(s, ack);
+                    // It is lost where no head can hold it, and the next
+                    // receive tells of that.
+                    match crate::skb::head_fits(ack.len()) {
+                        Ok(()) => self.answer(s, ack),
+                        Err(lost) => {
+                            s.error = Some(lost);
+                            s.arrivals += 1;
+                            self.hub.changed();
+                        }
+                    }
                 }
             }
             bytes = &bytes[align(len).min(bytes.len())..];
@@ -2112,7 +2126,8 @@ impl FileHandle for NetlinkSocket {
                 gid: self.opener.gid,
             },
         };
-        self.send(buf, None, sender)
+        let (to, sender) = check_send(self, buf.len(), 0, None, sender)?;
+        self.send(buf, to, sender)
     }
     fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
         Err(Errno::ESPIPE)
@@ -7467,12 +7482,12 @@ pub(crate) fn dispatch(
             } else {
                 None
             };
-            let to = check_send(socket, len, a[3], name.as_deref(), sender)?;
+            let (to, sender) = check_send(socket, len, a[3], name.as_deref(), sender)?;
             let mut bytes = vec![0; len];
             c.mem
                 .read(GuestAddr(a[1]), &mut bytes)
                 .map_err(|_| Errno::EFAULT)?;
-            send(c, socket, &bytes, a[3], to, sender)
+            send(c, socket, &bytes, a[3], (to, name.is_some()), sender)
         }
         46 => {
             let header = crate::sockets::message_header(c, a[1], false)?;
@@ -7481,10 +7496,10 @@ pub(crate) fn dispatch(
                 None => None,
             };
             let len = header.iov.iter().map(|&(_, len)| len).sum();
-            let to = check_send(socket, len, a[2], name.as_deref(), sender)?;
+            let (to, sender) = check_send(socket, len, a[2], name.as_deref(), sender)?;
             let mut bytes = Vec::new();
             header.memory().gather(c, &mut bytes)?;
-            send(c, socket, &bytes, a[2], to, sender)
+            send(c, socket, &bytes, a[2], (to, name.is_some()), sender)
         }
         45 => {
             let len = crate::sockets::user_buffer(a[1], a[2])?;
@@ -7638,7 +7653,10 @@ pub(crate) fn write(
     dontwait: bool,
 ) -> Option<Result<u64, Errno>> {
     let socket = of(file)?;
-    let sender = socket.sender(c);
+    let (to, sender) = match check_send(socket, bytes.len(), 0, None, socket.sender(c)) {
+        Ok(checked) => checked,
+        Err(error) => return Some(Err(error)),
+    };
     let _resolved = (socket.protocol == NETLINK_ROUTE).then(|| nsid::resolve(c, bytes, false));
     let _maps = (socket.protocol == NETLINK_SOCK_DIAG).then(|| inet_diag::resolve_maps(c, bytes));
     Some(crate::files::write_with(
@@ -7647,7 +7665,7 @@ pub(crate) fn write(
         bytes,
         nosignal,
         dontwait,
-        |b| socket.send(b, None, sender),
+        |b| socket.send(b, to, sender),
     ))
 }
 /// What a receive returns: with `MSG_TRUNC`, the datagram's whole length.
@@ -7657,15 +7675,15 @@ fn returned(n: usize, length: usize, flags: u64) -> u64 {
 /// What a send of `len` bytes to the address `name`, with sendto's or
 /// sendmsg's `flags`, checks before its bytes are copied, as
 /// `netlink_sendmsg`: urgent data is `EOPNOTSUPP` and no bytes `ENODATA`,
-/// then the address ([`address`]), which it gives, and
-/// [`NetlinkSocket::checked`].
+/// then the address ([`address`]) and [`NetlinkSocket::checked`]. Gives
+/// where it goes, and `sender` as it goes there.
 fn check_send(
     socket: &NetlinkSocket,
     len: usize,
     flags: u64,
     name: Option<&[u8]>,
     sender: Sender,
-) -> Result<Option<(u32, u32)>, Errno> {
+) -> Result<((u32, u32), Sender), Errno> {
     if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -7675,7 +7693,7 @@ fn check_send(
     let to = name.map(address).transpose()?;
     let sender = sender.sending_to(to.is_some());
     let mut s = socket.lock();
-    socket.checked(&mut s, len, to, sender).map(|_| to)
+    Ok((socket.checked(&mut s, len, to, sender)?, sender))
 }
 /// [`check_send`] for a `write` of `len` bytes to `file`, if it is a
 /// netlink socket.
@@ -7698,15 +7716,14 @@ fn send(
     socket: &NetlinkSocket,
     bytes: &[u8],
     flags: u64,
-    to: Option<(u32, u32)>,
+    (to, named): ((u32, u32), bool),
     sender: Sender,
 ) -> Result<u64, Errno> {
     if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
     }
     let dontwait = flags & MSG_DONTWAIT != 0 || socket.nonblocking();
-    let _resolved =
-        (socket.protocol == NETLINK_ROUTE).then(|| nsid::resolve(c, bytes, to.is_some()));
+    let _resolved = (socket.protocol == NETLINK_ROUTE).then(|| nsid::resolve(c, bytes, named));
     let _maps = (socket.protocol == NETLINK_SOCK_DIAG).then(|| inet_diag::resolve_maps(c, bytes));
     loop {
         let ticket = c.files.readiness.token.value();

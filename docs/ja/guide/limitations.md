@@ -821,9 +821,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   差分テストは、これを 7.0 では比べず、最新のカーネルのジョブ（`unix-rights-notrunc`）で
   だけ比べます。ユニットテストでも確かめています。
 - **`SO_SNDBUF` と `SO_RCVBUF` の最大**：ホストの設定によらず、Linux master の既定の
-  `wmem_max` と `rmem_max`（4194304、a6d4f25888b8）です。CI のランナーは `rmem_max` を
-  もっと小さく（1048576）設定しているので、差分テストは最新のカーネルのジョブ
-  （`buffer-most`）でだけ比べます。ユニットテストでも確かめています。
+  `wmem_max` と `rmem_max`（4194304、a6d4f25888b8）です。CI では、ランナーを同じ値に設定します。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で

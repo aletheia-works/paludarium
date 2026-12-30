@@ -3643,7 +3643,7 @@ enum Unsent {
     Refused(Out, u8),
 }
 /// How many bytes of datagrams, by their `truesize`, wait for one
-/// neighbour at most (`unres_qlen_bytes`, `SK_WMEM_MAX`): the oldest go
+/// neighbour at most (`unres_qlen_bytes`): the oldest go
 /// past it.
 const UNRESOLVED_BYTES: usize = 212_992;
 /// Which of ICMP's destination unreachable errors comes back.

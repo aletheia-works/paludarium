@@ -838,8 +838,8 @@ impl super::Network {
 /// `ip6_default_advmss`), and the window is what half the buffer holds
 /// (`tcp_full_space`, at `TCP_DEFAULT_SCALING_RATIO`), rounded down to
 /// the MSS (`tcp_select_initial_window`), at most 65,535 unscaled; the
-/// scale is what the largest of that, `tcp_rmem[2]` (32 MiB) and
-/// `rmem_max` takes past 16 bits, at most 14.
+/// scale is what the largest of that and `tcp_rmem[2]` (32 MiB, more than
+/// `rmem_max`) takes past 16 bits, at most 14.
 pub(super) fn syn_window(rcvbuf: i32, way: Way, v4: bool) -> (u16, u16, u8) {
     let mtu = way.mtu();
     let mss = if v4 {
@@ -853,7 +853,7 @@ pub(super) fn syn_window(rcvbuf: i32, way: Way, v4: bool) -> (u16, u16, u8) {
     } else {
         space
     };
-    let largest = (window as u32).max(crate::tcp_info::RMEM_MAX).max(212_992);
+    let largest = (window as u32).max(crate::tcp_info::RMEM_MAX);
     let wscale = (largest.ilog2().saturating_sub(15)).min(14) as u8;
     (window.min(65_535) as u16, mss as u16, wscale)
 }

@@ -82,6 +82,10 @@ paludarium の正しさは、「本物の x86-64 Linux と同じ結果になる�
   `sysctl` で設定します（コンテナ自身のネットワークの名前空間ではこの値です）。それ以外の
   環境では、そう伝えて止まります。
 
+- `buffer-most` のケースでは、カーネルの既定の `net.core.wmem_max` と
+  `net.core.rmem_max` の 4194304 である必要があります。CI のランナーは `rmem_max` が
+  小さいので、`sysctl` で設定します。それ以外の環境では、そう伝えて止まります。
+
 - protected-names のケースでは、`fs.protected_hardlinks`、`fs.protected_fifos`、
   `fs.protected_regular`、`fs.protected_symlinks` が 1 以上である必要があります。
   比べるのは、そのときに Linux が断る操作だからです。ハーネスはホストの値を読んで

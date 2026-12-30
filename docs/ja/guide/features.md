@@ -1013,7 +1013,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   達している間は、送信は `EAGAIN` になるか待ちます。送り手が `poll` に書けるように
   見え、待っている送信が起きるのは、その 4 分の 1 が空いてから（`unix_writable`）か、
   待ちの `SO_SNDTIMEO` が過ぎたときで、そのとき送信はもう 1 度確かめます。`SO_SNDBUF` から
-  32 バイト引いた長さを超えるデータグラムは `EMSGSIZE` です。受け手が読んでいない
+  32 バイト引いた長さを超えるデータグラムは `EMSGSIZE` です。4263616 バイトを超えるものは、
+  Linux にそれを収める頭がないので、空きができたところで `ENOBUFS` になります。受け手が読んでいない
   バイト数では抑えません。パケットのソケット（`SOCK_SEQPACKET`）のメッセージも、
   Linux の `unix_seqpacket_sendmsg` が `unix_dgram_sendmsg` で送るのと同じく、同じ分を
   取り、同じく待ちます。長さは送信の停止（`EPIPE`）より先に確かめます。
@@ -3927,7 +3928,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     持つものは `EADDRINUSE`）を、0 ならプロセスの ID を、それが使われていれば負の ID を
     取ります。bind していないソケットは、`connect` か最初の送信で同じように bind されます。
     `getsockname` と `getpeername` はポートとグループを返し、ほかのソケットのポートへの
-    データグラムはそのソケットに届きます（なければ `ECONNREFUSED`）。`recvmsg` は送り手の
+    データグラムはそのソケットに届きます（なければ `ECONNREFUSED`）。グループへの
+    4193984 バイトを超えるものは `ENOBUFS` です。`recvmsg` は送り手の
     `sockaddr_nl` を返し、`MSG_PEEK` と `MSG_TRUNC` が使えます。`SO_RCVBUF`、
     `SO_SNDBUF`、`SO_RCVTIMEO`、`NETLINK_PKTINFO`、`NETLINK_BROADCAST_ERROR`、
     `NETLINK_NO_ENOBUFS`、`NETLINK_LISTEN_ALL_NSID`（ソケットの名前空間への

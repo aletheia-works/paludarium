@@ -1188,7 +1188,9 @@ kernel.
   sender is writable to `poll`, and a waiting send wakes, only once a
   quarter of it is free (`unix_writable`), or the wait's `SO_SNDTIMEO`
   is up, when the send looks once more; a datagram longer than `SO_SNDBUF`
-  less 32 bytes is `EMSGSIZE`. The receiver's unread bytes bound nothing.
+  less 32 bytes is `EMSGSIZE`, and one of more than 4263616 bytes
+  `ENOBUFS` once there is room, as Linux has no head to hold it. The
+  receiver's unread bytes bound nothing.
   A packet socket's messages (`SOCK_SEQPACKET`) take and wait the same,
   as Linux's `unix_seqpacket_sendmsg` sends them through
   `unix_dgram_sendmsg`: the size is checked before a shutdown (`EPIPE`).
@@ -4666,7 +4668,8 @@ kernel.
     or a negative one when that is taken; `connect` or the first send binds
     an unbound socket the same way; `getsockname` and `getpeername` give
     the port and groups; a datagram to another socket's port reaches it
-    (`ECONNREFUSED` for none). `recvmsg` gives the sender's `sockaddr_nl`,
+    (`ECONNREFUSED` for none). To a group, one of more than 4193984 bytes
+    is `ENOBUFS`. `recvmsg` gives the sender's `sockaddr_nl`,
     `MSG_PEEK` and `MSG_TRUNC` work, and `SO_RCVBUF`, `SO_SNDBUF`,
     `SO_RCVTIMEO`, `NETLINK_PKTINFO`, `NETLINK_BROADCAST_ERROR`,
     `NETLINK_NO_ENOBUFS`, `NETLINK_LISTEN_ALL_NSID` (which needs

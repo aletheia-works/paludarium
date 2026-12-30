@@ -2541,7 +2541,9 @@ fn copied_in(
     };
     let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
     let ready = |&(base, len): &(u64, usize)| c.mem.readable_now(GuestAddr(base), len);
-    if !segments.iter().all(ready) {
+    // A datagram's room comes before its address is looked up too.
+    let no_room = socket.pair.messages() && socket.sent.now() >= socket.send_buffer();
+    if no_room || !segments.iter().all(ready) {
         let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
         before_memory(c, file, total, nosignal, dontwait)?;
     }

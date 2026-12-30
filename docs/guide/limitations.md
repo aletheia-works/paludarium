@@ -1005,9 +1005,7 @@ still follow 7.0 and are moving to master
   check it.
 - **The most `SO_SNDBUF` and `SO_RCVBUF` take**: it is the default
   `wmem_max` and `rmem_max` of Linux master (4194304, a6d4f25888b8), whatever
-  the host sets. The CI runners set a smaller `rmem_max` (1048576), so the
-  differential tests compare it only on the latest kernel's job
-  (`buffer-most`), and unit tests check it.
+  the host sets. CI sets its runners to the same.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none

@@ -1,5 +1,5 @@
-//! The limits of `/proc/sys/net/core` on a socket's buffers. They are the
-//! machine's: Linux keeps one of each for every network namespace.
+//! The limits on a socket's buffers, Linux's `net.core.wmem_max` and
+//! `rmem_max`. They are the machine's: all network namespaces share them.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 

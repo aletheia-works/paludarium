@@ -89,6 +89,10 @@ CI run produces them afresh on an x86-64 Linux runner.
   sets it with `sysctl` (a container's own network namespace has it);
   elsewhere the case stops and says so.
 
+- The `buffer-most` case needs the kernel's default `net.core.wmem_max` and
+  `net.core.rmem_max` of 4194304. CI sets them with `sysctl`, as its runners
+  have a smaller `rmem_max`; elsewhere the case stops and says so.
+
 - The protected-names case needs `fs.protected_hardlinks`,
   `fs.protected_fifos`, `fs.protected_regular` and `fs.protected_symlinks` to
   be 1 or more, so that Linux refuses what it compares. The harness reads the

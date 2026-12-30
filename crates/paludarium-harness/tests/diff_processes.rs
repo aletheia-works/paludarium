@@ -371,6 +371,17 @@ mod linux {
                 "the unix-datagram case needs `sysctl net.unix.max_dgram_qlen=10`"
             );
         }
+        // The buffer-most case fills buffers to the kernel's default limits.
+        if mode == "buffer-most" {
+            for limit in ["wmem_max", "rmem_max"] {
+                let value = std::fs::read_to_string(format!("/proc/sys/net/core/{limit}"))
+                    .unwrap_or_default();
+                assert_eq!(
+                    value, "4194304\n",
+                    "the buffer-most case needs `sysctl net.core.{limit}=4194304`"
+                );
+            }
+        }
         // The throttle case sets kernel.perf_event_max_sample_rate, which
         // is the whole kernel's, to 1 while it runs: only where the
         // workflow lets it (CI). The cases run one at a time (`FIXTURE`),
@@ -878,9 +889,8 @@ mod linux {
         bpf_prog_zero_spills => ("bpf-prog-zero-spills", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_queue => ("bpf-queue", "bpf", root),
-        // It makes a network namespace. Linux's wmem_max and rmem_max are
-        // 4 MiB; the CI runners set a smaller rmem_max.
-        buffer_most => ("buffer-most", "buffer-most", root, latest),
+        // It makes a network namespace.
+        buffer_most => ("buffer-most", "buffer-most", root),
         // Opens and changes files as root and as other users.
         by_proc_links => ("by-proc-links", "by-proc-links", root),
         by_proc_links_dots => ("by-proc-links-dots", "by-proc-links", root),

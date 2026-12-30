@@ -1105,7 +1105,7 @@ fn an_epoll_finds_room_and_a_connection_no_wake_up_tells_of() {
     let (_peer, socket) = pair(&mut f, 53, [1, 1 | 0x800, 0, DATA + 0x780, 0, 0]);
     let e = f.epoll();
     // A socket is writable while a quarter of its buffer holds what waits,
-    // so the buffer starts small enough to grow that much (`wmem_max`).
+    // so a buffer that is full has to grow that much.
     let send_buffer = |f: &mut Fixture, size: u32| {
         f.mem
             .write(GuestAddr(DATA + 0x200), &size.to_le_bytes())
@@ -11490,6 +11490,35 @@ fn a_datagram_that_waited_has_a_head_of_at_most_4_mib() {
     }
 }
 
+/// A datagram to a name nobody has looks for room, and then for a head to hold
+/// it, before it looks the name up.
+#[test]
+fn a_datagram_to_nobody_looks_for_room_first() {
+    const NOWHERE: u64 = 8;
+    let mut f = network_fixture(&[]);
+    let (from, _to) = pair(&mut f, 53, [1, 2 | 0x800, 0, DATA, 0, 0]);
+    f.mem
+        .write(GuestAddr(DATA + 0x300), &i32::to_le_bytes(4 << 20))
+        .unwrap();
+    assert_eq!(f.ret(54, [from, 1, 7, DATA + 0x300, 4, 0]), 0);
+    let bytes = f.ret(9, [0, 5 << 20, 3, 0x22, u64::MAX, 0]);
+    f.mem
+        .write(GuestAddr(DATA + 0x400), b"\x01\0\0nobody")
+        .unwrap();
+    let send =
+        |f: &mut Fixture, at: u64, len: u64| f.ret(44, [from, at, len, 0, DATA + 0x400, 9]) as i64;
+    assert_eq!(send(&mut f, bytes, 1000), -111);
+    assert_eq!(send(&mut f, NOWHERE, 1000), -14);
+    assert_eq!(send(&mut f, bytes, 5_000_000), -105);
+    assert_eq!(send(&mut f, NOWHERE, 5_000_000), -105);
+    while f.ret(44, [from, bytes, 16_000, 0, 0, 0]) == 16_000 {}
+    for at in [bytes, NOWHERE] {
+        for len in [1000, 5_000_000] {
+            assert_eq!(send(&mut f, at, len), -11, "{len} at {at:#x}");
+        }
+    }
+}
+
 /// A netlink message to a group has such a head too, and one without a group
 /// is as large as the send buffer takes.
 #[test]
@@ -11534,6 +11563,93 @@ fn a_netlink_message_to_a_group_has_a_head_of_at_most_4_mib() {
     address(&mut f, 77, 1);
     assert_eq!(f.ret(42, [from, DATA + 0x400, 12, 0, 0, 0]), 0);
     assert_eq!(f.ret(1, [from, bytes, 4_193_985, 0, 0, 0]) as i64, -105);
+}
+
+/// The kernel's answer to a netlink request it refuses carries the request,
+/// and where no head can hold that it is lost: the next receive is `ENOBUFS`.
+/// With `NETLINK_CAP_ACK` it carries the request's header alone.
+#[test]
+fn an_answer_no_head_can_hold_is_lost() {
+    const NO_ENOBUFS: u64 = 5;
+    const CAP_ACK: u64 = 10;
+    for (option, len, came) in [
+        (0, 4_193_964, 4_193_984),
+        (0, 4_193_965, -105),
+        (NO_ENOBUFS, 4_193_965, -105),
+        (CAP_ACK, 4_193_965, 36),
+    ] {
+        let mut f = network_fixture(&[]);
+        let fd = f.ret(41, [16, 3 | 0x800, 0, 0, 0, 0]);
+        for (level, name, value) in [(1, 7, 4 << 20), (270, option, 1)] {
+            f.mem
+                .write(GuestAddr(DATA + 0x300), &i32::to_le_bytes(value))
+                .unwrap();
+            if name != 0 {
+                assert_eq!(f.ret(54, [fd, level, name, DATA + 0x300, 4, 0]), 0);
+            }
+        }
+        let bytes = f.ret(9, [0, 9 << 20, 3, 0x22, u64::MAX, 0]);
+        // Its length, then a type Linux has not, and `NLM_F_REQUEST`.
+        let header = len | 2000 << 32 | 1 << 48;
+        f.mem.write_u64(GuestAddr(bytes), header).unwrap();
+        let what = format!("option {option}, {len}");
+        assert_eq!(f.ret(1, [fd, bytes, len, 0, 0, 0]), len, "{what}");
+        let receive = [fd, bytes, 9 << 20, 0, 0, 0];
+        assert_eq!(f.ret(45, receive) as i64, came, "{what}");
+        assert_eq!(f.ret(45, receive) as i64, -11, "{what}");
+    }
+}
+
+/// A netlink send that waits goes where its socket was connected to as it
+/// began, whatever it is connected to meanwhile.
+#[test]
+fn a_waiting_netlink_send_keeps_where_it_goes() {
+    for len in [1000, 4_193_985] {
+        for call in [1, 44] {
+            for peer in [(77, 1), (78, 0), (78, 1)] {
+                let mut f = network_fixture(&[]);
+                let [first, second, from] = [(); 3].map(|()| f.ret(41, [16, 3, 0, 0, 0, 0]));
+                f.mem
+                    .write(GuestAddr(DATA + 0x300), &i32::to_le_bytes(4 << 20))
+                    .unwrap();
+                assert_eq!(f.ret(54, [from, 1, 7, DATA + 0x300, 4, 0]), 0);
+                for (fd, port) in [(second, 78u32), (first, 77)] {
+                    let mut raw = [0; 12];
+                    raw[0] = 16;
+                    raw[4..8].copy_from_slice(&port.to_le_bytes());
+                    f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+                    assert_eq!(f.ret(49, [fd, DATA + 0x400, 12, 0, 0, 0]), 0);
+                }
+                assert_eq!(f.ret(42, [from, DATA + 0x400, 12, 0, 0, 0]), 0);
+                let bytes = f.ret(9, [0, 5 << 20, 3, 0x22, u64::MAX, 0]);
+                let mut filled = 0;
+                while f.ret(44, [from, bytes, 100_000, 0x40, 0, 0]) == 100_000 {
+                    filled += 1;
+                }
+                let file = |f: &Fixture, fd| f.kernel.files.descriptor(fd).unwrap().file;
+                let (sender, receiver) = (file(&f, from), file(&f, first));
+                *f.host.action.lock().unwrap() = Some(Box::new(move || {
+                    crate::netlink::of(&sender).unwrap().connect_to(peer);
+                    for _ in 0..filled {
+                        assert_eq!(receiver.read(&mut [0; 100_000]), Ok(100_000));
+                    }
+                }));
+                let what = format!("call {call}, {len}, {peer:?}");
+                assert_eq!(f.ret(call, [from, bytes, len, 0, 0, 0]), len, "{what}");
+                assert!(f.host.action.lock().unwrap().is_none(), "{what}");
+                let mut receive = |fd| {
+                    f.mem
+                        .write(GuestAddr(DATA + 0x500), &12u32.to_le_bytes())
+                        .unwrap();
+                    let place = [fd, bytes, 5 << 20, 0x40, DATA + 0x400, DATA + 0x500];
+                    let came = f.ret(45, place) as i64;
+                    (came, f.mem.read_u64(GuestAddr(DATA + 0x404)).unwrap() >> 32)
+                };
+                assert_eq!(receive(first), (len as i64, 0), "{what}");
+                assert_eq!(receive(second).0, -11, "{what}");
+            }
+        }
+    }
 }
 
 #[path = "socket_memory_tests.rs"]

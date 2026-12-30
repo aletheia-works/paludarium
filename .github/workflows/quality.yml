@@ -416,6 +416,10 @@ jobs:
       # net.unix.max_dgram_qlen, which the runner's systemd raises.
       - name: Keep the default AF_UNIX datagram queue length
         run: sudo sysctl -w net.unix.max_dgram_qlen=10
+      # The buffer-most case compares the most SO_SNDBUF and SO_RCVBUF take
+      # with the kernel's default limits; the runner has a smaller rmem_max.
+      - name: Keep the default limits of the socket buffers
+        run: sudo sysctl -w net.core.wmem_max=4194304 net.core.rmem_max=4194304
       # The protected-names case compares what Linux refuses with these on, and
       # gives the guest the same values. The runner has protected_fifos and
       # protected_regular at 0: 1 covers directories others may write, 2 also
@@ -519,6 +523,10 @@ jobs:
       # net.unix.max_dgram_qlen, which the runner's systemd raises.
       - name: Keep the default AF_UNIX datagram queue length
         run: sudo sysctl -w net.unix.max_dgram_qlen=10
+      # The buffer-most case compares the most SO_SNDBUF and SO_RCVBUF take
+      # with the kernel's default limits; the runner has a smaller rmem_max.
+      - name: Keep the default limits of the socket buffers
+        run: sudo sysctl -w net.core.wmem_max=4194304 net.core.rmem_max=4194304
       # The protected-names case compares what Linux refuses with these on, and
       # gives the guest the same values. The runner has protected_fifos and
       # protected_regular at 0: 1 covers directories others may write, 2 also

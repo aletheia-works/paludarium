@@ -1,6 +1,7 @@
 /* What each kind of socket keeps for a size at, below and past wmem_max and
    rmem_max, and what a buffer of the most then holds: datagrams of up to
-   its size, how many wait in it, and how much of a stream. In a network
+   its size, how many wait in it, and how much of a stream; and what becomes
+   of large netlink messages. In a network
    namespace of its own, as root. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -36,17 +38,14 @@ static int kept(int fd, int name, int value) {
     getsockopt(fd, SOL_SOCKET, name, &size, &len);
     return size;
 }
-/* A datagram of `len` bytes from `from` to `to`, and what comes of it. One
-   that needs a large head (`head`) may find no such piece of memory. */
-static void whole(int from, int to, int len, int head) {
+/* A datagram of `len` bytes from `from` to `to`, and what comes of it. */
+static void whole(int from, int to, int len) {
     bytes[0] = 'a';
     bytes[len - 1] = 'z';
     long sent = result(send(from, bytes, len, MSG_DONTWAIT));
     memset(got, 0, len);
     long came = result(recv(to, got, sizeof got, MSG_DONTWAIT));
-    int fits = head && len > 212961 && len <= 4263616;
-    if (fits && sent == -ENOBUFS) sent = came = len;
-    else if (sent > 0 && (got[0] != 'a' || got[len - 1] != 'z')) came = 0;
+    if (sent > 0 && (got[0] != 'a' || got[len - 1] != 'z')) came = 0;
     printf(" %d=%ld/%ld", len, sent, came);
     bytes[len - 1] = 0;
 }
@@ -81,14 +80,16 @@ static void sizes(void) {
     }
 }
 static void local(const char *name, int type) {
-    static const int lengths[] = {212960, 212961, 1000000, 4000000, 4263617, 5000000, 2 * MOST - 32, 2 * MOST - 31};
+    /* Those that go need no large piece of the machine's memory, which it may
+       not have. */
+    static const int lengths[] = {1000, 80000, 4263617, 5000000, 2 * MOST - 32, 2 * MOST - 31};
     static const int parts[][2] = {{16000, 80000}, {4096, 1048576}};
     int fds[2];
     if (type != SOCK_STREAM) {
         need("socketpair", socketpair(AF_UNIX, type, 0, fds));
         kept(fds[0], SO_SNDBUF, MOST);
         printf("%s:", name);
-        for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) whole(fds[0], fds[1], lengths[i], 1);
+        for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) whole(fds[0], fds[1], lengths[i]);
         printf("\n");
         close(fds[0]);
         close(fds[1]);
@@ -140,6 +141,25 @@ static void past_head(const char *name, int type) {
     close(fds[0]);
     close(fds[1]);
 }
+/* Datagrams to a name nobody has, with room and without. */
+static void to_nobody(void) {
+    static const int lengths[] = {1000, 5000000};
+    struct sockaddr_un nobody = {.sun_family = AF_UNIX, .sun_path = "/buffer-most-nobody"};
+    int fds[2];
+    for (int full = 0; full < 2; full++) {
+        need("socketpair", socketpair(AF_UNIX, SOCK_DGRAM, 0, fds));
+        kept(fds[0], SO_SNDBUF, MOST);
+        if (full) while (send(fds[0], bytes, 16000, MSG_DONTWAIT) > 0) {}
+        printf("to nobody, %s:", full ? "full" : "with room");
+        for (int i = 0; i < 2; i++) {
+            printf(" %d=%ld", lengths[i], result(sendto(fds[0], bytes, lengths[i], MSG_DONTWAIT, (void *)&nobody, sizeof nobody)));
+            printf(", bad memory=%ld", result(sendto(fds[0], (void *)8, lengths[i], MSG_DONTWAIT, (void *)&nobody, sizeof nobody)));
+        }
+        printf("\n");
+        close(fds[0]);
+        close(fds[1]);
+    }
+}
 static void netlink(void) {
     static const int lengths[] = {212960, 212964, 1000000, 4000000, 4194304, 5000000, 2 * MOST - 32, 2 * MOST - 28};
     int from = socket(AF_NETLINK, SOCK_RAW, 0), to = socket(AF_NETLINK, SOCK_RAW, 0), past = 5000000;
@@ -153,7 +173,7 @@ static void netlink(void) {
     kept(from, SO_SNDBUF, MOST);
     kept(to, SO_RCVBUF, MOST);
     printf("netlink:");
-    for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) whole(from, to, lengths[i], 0);
+    for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) whole(from, to, lengths[i]);
     printf("\n");
     /* To a group too, which needs its bytes in one head. */
     group = at;
@@ -173,6 +193,67 @@ static void netlink(void) {
     printf(" left=%ld\n", result(recv(to, got, sizeof got, MSG_DONTWAIT)));
     close(from);
     close(to);
+}
+/* The kernel's answer to a request it refuses, which carries the request
+   unless NETLINK_CAP_ACK is set, and to a small one after it. */
+static void answers(int len, int cap_ack) {
+    struct {
+        unsigned len;
+        unsigned short type, flags;
+        unsigned seq, pid;
+    } request = {.len = len, .type = 2000, .flags = 1};
+    int fd = socket(AF_NETLINK, SOCK_RAW, 0), on = 1;
+    need("netlink", fd);
+    kept(fd, SO_SNDBUF, MOST);
+    if (cap_ack) need("NETLINK_CAP_ACK", setsockopt(fd, 270, 10, &on, sizeof on));
+    memcpy(bytes, &request, sizeof request);
+    request.len = 20;
+    memcpy(bytes + len, &request, sizeof request);
+    printf("a refused request of %d%s: %ld,", len, cap_ack ? " with NETLINK_CAP_ACK" : "", result(send(fd, bytes, len + 20, 0)));
+    for (int i = 0; i < 3; i++) printf(" %ld", result(recv(fd, got, sizeof got, MSG_DONTWAIT)));
+    printf("\n");
+    memset(bytes, 0, sizeof request);
+    memset(bytes + len, 0, sizeof request);
+    close(fd);
+}
+/* A send that waits for room at one socket, while its own is connected to
+   another or to a group. */
+static void connected_meanwhile(int another, int groups) {
+    struct address at[2], from_at;
+    int from = socket(AF_NETLINK, SOCK_RAW, 0), to[2], filled = 0, len = 5000000;
+    need("netlink", from);
+    kept(from, SO_SNDBUF, MOST);
+    for (int i = 0; i < 2; i++) {
+        socklen_t size = sizeof at[i];
+        at[i] = (struct address){.family = AF_NETLINK};
+        need("netlink", to[i] = socket(AF_NETLINK, SOCK_RAW, 0));
+        need("bind", bind(to[i], (void *)&at[i], sizeof at[i]));
+        getsockname(to[i], (void *)&at[i], &size);
+    }
+    need("connect", connect(from, (void *)&at[0], sizeof at[0]));
+    while (send(from, bytes, 100000, MSG_DONTWAIT) > 0) filled++;
+    pid_t child = fork();
+    need("fork", child);
+    if (!child) {
+        usleep(100000);
+        at[another].groups = groups;
+        if (connect(from, (void *)&at[another], sizeof at[another])) _exit(1);
+        while (filled-- > 0) recv(to[0], got, sizeof got, 0);
+        _exit(0);
+    }
+    printf("connected to %s, group %d, meanwhile: %ld", another ? "another" : "the same", groups, result(send(from, bytes, len, 0)));
+    int status = -1;
+    waitpid(child, &status, 0);
+    for (int i = 0; i < 2; i++) {
+        socklen_t size = sizeof from_at;
+        from_at.groups = 0;
+        printf(" %s=%ld", i ? "the other" : "the first", result(recvfrom(to[i], got, sizeof got, MSG_DONTWAIT, (void *)&from_at, &size)));
+        printf(" group %u", from_at.groups);
+    }
+    printf(" child=%d\n", status);
+    close(from);
+    close(to[0]);
+    close(to[1]);
 }
 static void udp(void) {
     static const int lengths[] = {1, 1400, 60000};
@@ -206,7 +287,14 @@ int main(void) {
     local("stream", SOCK_STREAM);
     past_head("datagram", SOCK_DGRAM);
     past_head("packet", SOCK_SEQPACKET);
+    to_nobody();
     netlink();
+    for (int cap_ack = 0; cap_ack < 2; cap_ack++) {
+        answers(1000, cap_ack);
+        answers(5000000, cap_ack);
+    }
+    for (int groups = 0; groups < 2; groups++)
+        for (int another = 0; another < 2; another++) connected_meanwhile(another, groups);
     udp();
     printf("done\n");
     return 0;

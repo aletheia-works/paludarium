@@ -7245,7 +7245,7 @@ kernel.
   directories, but not `/proc/sys/net` itself, belong to the root of the user
   namespace that owns the network namespace. An open one does not keep that
   namespace: once it or the device is gone, a read and a write are `ENOENT`. The
-  files are 0644, which root and whoever has
+  files are 0644 (those of `core` only in the first namespace), which root and whoever has
   `CAP_NET_ADMIN` over that namespace may open to write
   (`net_ctl_permissions`, `EACCES`, and `EPERM` at a write that may not).
   Each takes an `int` as `proc_dointvec` does. The first namespace starts
@@ -7260,8 +7260,8 @@ kernel.
     212992; each takes an `int` from the least buffer, 2304 to receive and
     4608 to send (`EINVAL`). A socket of any kind but TCP starts with the
     defaults, also where they are past the maximums, which hold back
-    `SO_SNDBUF` and `SO_RCVBUF` alone. A TCP connection's window scale
-    covers `rmem_max` too.
+    `SO_SNDBUF` and `SO_RCVBUF` alone. A socket that `accept` gives has
+    the defaults of the time of its `connect`.
   - IPv4's `forwarding` (`ip_forward` is `all`'s) needs `CAP_NET_ADMIN`
     of the writer (`EPERM`, `devinet_sysctl_forward`); `all`'s, when it
     changes, sets `default`'s and every device's, while `default`'s
@@ -10585,8 +10585,8 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     is the socket's, but a traffic class of -1 goes as 0xff, as Linux 7.0
     keeps it in a byte), each over the socket's own, to a group too; another level's are passed
     over, and a type that Linux knows not of the family's level or of
-    `SOL_SOCKET` is `EINVAL`. `SO_SNDBUF` and `SO_RCVBUF` are at most the default
-    `net.core.wmem_max` and `rmem_max` (below), doubled; a new `IP_TOS` sets
+    `SOL_SOCKET` is `EINVAL`. `SO_SNDBUF` and `SO_RCVBUF` are at most
+    `net.core.wmem_max` and `rmem_max` as they are then (above), doubled; a new `IP_TOS` sets
     `SO_PRIORITY` from its TOS bits too (`rt_tos2priority`), and takes one
     byte for an `int` (`do_ip_setsockopt`); a datagram socket takes its two
     bits of ECN, and TCP keeps its own (`__ip_sock_set_tos`). A negative

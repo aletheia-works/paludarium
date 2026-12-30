@@ -228,7 +228,8 @@ pub(crate) struct ReadinessHub {
     /// How often something changed that any file may depend on, such as a
     /// setting of `/proc/sys`: each epoll then looks at all its files once.
     pub shared: AtomicU64,
-    /// What a socket's buffers may be (`net.core.wmem_max` and `rmem_max`).
+    /// What a socket's buffers are at first and may be, the files of
+    /// `/proc/sys/net/core`.
     pub buffers: crate::net_core::BufferLimits,
 }
 impl ReadinessHub {
@@ -262,11 +263,6 @@ impl ReadinessHub {
         if let Some(memory) = self.stream_memory() {
             stream.set_memory(memory);
         }
-    }
-    /// `net.core.rmem_max`, which a connection's window scale covers.
-    pub fn rmem_max(&self) -> u32 {
-        let max = self.buffers.get(crate::net_core::File::ReceiveMax);
-        max.cast_unsigned()
     }
     pub fn changed(&self) {
         self.token.notify();

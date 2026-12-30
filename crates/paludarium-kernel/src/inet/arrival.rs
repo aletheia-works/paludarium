@@ -838,9 +838,9 @@ impl super::Network {
 /// `ip6_default_advmss`), and the window is what half the buffer holds
 /// (`tcp_full_space`, at `TCP_DEFAULT_SCALING_RATIO`), rounded down to
 /// the MSS (`tcp_select_initial_window`), at most 65,535 unscaled; the
-/// scale is what the largest of that, `tcp_rmem[2]` (32 MiB) and
-/// `rmem_max` takes past 16 bits, at most 14.
-pub(super) fn syn_window(rcvbuf: i32, way: Way, v4: bool, rmem_max: u32) -> (u16, u16, u8) {
+/// scale is what the largest of that and `tcp_rmem[2]` (32 MiB, more than
+/// `rmem_max`) takes past 16 bits, at most 14.
+pub(super) fn syn_window(rcvbuf: i32, way: Way, v4: bool) -> (u16, u16, u8) {
     let mtu = way.mtu();
     let mss = if v4 {
         (mtu - 40).min(65_495)
@@ -853,7 +853,7 @@ pub(super) fn syn_window(rcvbuf: i32, way: Way, v4: bool, rmem_max: u32) -> (u16
     } else {
         space
     };
-    let largest = (window as u32).max(crate::tcp_info::RMEM_MAX).max(rmem_max);
+    let largest = (window as u32).max(crate::tcp_info::RMEM_MAX);
     let wscale = (largest.ilog2().saturating_sub(15)).min(14) as u8;
     (window.min(65_535) as u16, mss as u16, wscale)
 }
@@ -971,11 +971,11 @@ mod tests {
     #[test]
     fn a_syn_has_linux_s_window_and_mss() {
         assert_eq!(
-            syn_window(131_072, Way::Loopback, true, 4 << 20),
+            syn_window(131_072, Way::Loopback, true),
             (65_495, 65_495, 10)
         );
         assert_eq!(
-            syn_window(131_072, Way::Loopback, false, 4 << 20),
+            syn_window(131_072, Way::Loopback, false),
             (65_476, 65_476, 10)
         );
         let veth = Way::Veth {
@@ -984,13 +984,8 @@ mod tests {
             dst: [0; 6],
             mtu: 1500,
         };
-        assert_eq!(syn_window(131_072, veth, true, 4 << 20), (64_240, 1460, 10));
-        assert_eq!(
-            syn_window(2304, Way::Loopback, true, 4 << 20),
-            (1152, 65_495, 10)
-        );
-        // The largest `rmem_max`, as Linux 7.4 gave.
-        assert_eq!(syn_window(131_072, veth, true, i32::MAX as u32).2, 14);
+        assert_eq!(syn_window(131_072, veth, true), (64_240, 1460, 10));
+        assert_eq!(syn_window(2304, Way::Loopback, true), (1152, 65_495, 10));
     }
 
     #[test]

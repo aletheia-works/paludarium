@@ -94,6 +94,9 @@ CI run produces them afresh on an x86-64 Linux runner.
   have a smaller `rmem_max`; elsewhere the case stops and says so. A
   container cannot set them: set them on its host.
 
+- The `net-core-files` case needs the machine's first network namespace,
+  where those files take a write; in a container's own it stops and says so.
+
 - The protected-names case needs `fs.protected_hardlinks`,
   `fs.protected_fifos`, `fs.protected_regular` and `fs.protected_symlinks` to
   be 1 or more, so that Linux refuses what it compares. The harness reads the

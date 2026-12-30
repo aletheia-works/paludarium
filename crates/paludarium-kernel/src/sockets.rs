@@ -3414,7 +3414,8 @@ const SO_DETACH_FILTER: u32 = 27;
 const SO_LOCK_FILTER: u32 = 44;
 const SO_BPF_EXTENSIONS: u32 = 48;
 const SO_ATTACH_BPF: u32 = 50;
-/// `net.core.wmem_default` and `rmem_default`, a socket's buffers at first.
+/// `net.core.wmem_default` and `rmem_default` at first, a socket's buffers
+/// until its pair reads those files.
 const DEFAULT_BUFFER: i32 = 212_992;
 
 /// The `SOL_SOCKET` options of one end that its `setsockopt` keeps, as
@@ -5032,6 +5033,17 @@ impl SocketPairEnd {
     /// `SO_SNDBUF` on this end, as Linux keeps it, doubled.
     fn send_buffer(&self) -> usize {
         self.pair.send_buffers[self.side].load(Ordering::SeqCst)
+    }
+    /// Gives this end the buffers a socket has at first now, as an accepted
+    /// socket has those of the time of its `connect`.
+    pub(crate) fn start_buffers(&self) {
+        let limits = &self.pair.hub.buffers;
+        let send = limits.get(File::SendDefault);
+        let mut options = self.options.lock().unwrap_or_else(PoisonError::into_inner);
+        options.send_buffer = send;
+        options.receive_buffer = limits.get(File::ReceiveDefault);
+        self.pair.send_buffers[self.side]
+            .store(usize::try_from(send).unwrap_or(0), Ordering::SeqCst);
     }
     /// Sets `SO_SNDBUF`, already doubled, as Linux keeps it.
     #[cfg(test)]

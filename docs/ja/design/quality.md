@@ -87,6 +87,9 @@ paludarium の正しさは、「本物の x86-64 Linux と同じ結果になる�
   小さいので、`sysctl` で設定します。それ以外の環境では、そう伝えて止まります。
   コンテナの中からは設定できないので、そのホストで設定します。
 
+- `net-core-files` のケースには、マシンの最初のネットワーク名前空間が要ります。そこでだけ
+  それらのファイルに書けるためです。コンテナ自身の名前空間では、そう伝えて止まります。
+
 - protected-names のケースでは、`fs.protected_hardlinks`、`fs.protected_fifos`、
   `fs.protected_regular`、`fs.protected_symlinks` が 1 以上である必要があります。
   比べるのは、そのときに Linux が断る操作だからです。ハーネスはホストの値を読んで

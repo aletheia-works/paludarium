@@ -2730,7 +2730,11 @@ fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
         // As the namespace's own, but one of the machine's, which no one
         // writes from another namespace than the first.
         Entry::Core(file) => (
-            Value::Core(Arc::clone(&c.files.readiness), file),
+            Value::Core(
+                Arc::clone(&c.files.readiness),
+                file,
+                Arc::downgrade(&c.network()?),
+            ),
             if first_network(c) {
                 Writers::NetAdmin(Seen::new(&c.group.namespaces(c.tid).net.owner_shared()))
             } else {
@@ -2888,8 +2892,13 @@ enum Value {
     /// and the host that draws a UUID.
     Constant(Constant, Arc<Machine>, Arc<dyn paludarium_host::Host>),
     Net(OpenNet),
-    /// The machine's buffer limits, which every socket looks at.
-    Core(Arc<ReadinessHub>, crate::net_core::File),
+    /// The machine's buffer limits, which every socket looks at, in the
+    /// files of a network namespace, which an open one does not keep.
+    Core(
+        Arc<ReadinessHub>,
+        crate::net_core::File,
+        Weak<crate::inet::Network>,
+    ),
     /// The machine's `vm.drop_caches`, which drops from its caches.
     DropCaches(Arc<Machine>, Arc<crate::page_cache::PageCaches>),
     /// The `kernel.pid_max` of the PID namespace of who opened it.
@@ -3352,6 +3361,7 @@ impl Value {
     fn gone(&self) -> bool {
         match self {
             Self::Net(net) => net.file().is_err(),
+            Self::Core(_, _, network) => network.strong_count() == 0,
             Self::Mqueue(ipc, _) | Self::Kernel(ipc, _) => ipc.gone(),
             _ => false,
         }
@@ -3376,7 +3386,7 @@ impl Value {
                 line
             }
             Self::Net(net) => net_line(&net.file()?.network, net.file),
-            Self::Core(hub, file) => line(hub.buffers.get(*file)),
+            Self::Core(hub, file, _) => line(hub.buffers.get(*file)),
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
             Self::PidMax(pid) => line(pid.pid_max() as i32),
             Self::NsLastPid(processes) => {
@@ -3453,7 +3463,7 @@ impl Value {
                 Ok(consumed)
             }
             // `proc_dointvec_minmax` from the least buffer to `INT_MAX`.
-            Self::Core(hub, file) => {
+            Self::Core(hub, file, _) => {
                 let (value, least) = hub.buffers.of(*file);
                 let (written, consumed) = parse(buf, Some((least, i32::MAX)))?;
                 value.store(written, Ordering::SeqCst);

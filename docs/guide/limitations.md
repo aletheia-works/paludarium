@@ -1006,6 +1006,10 @@ still follow 7.0 and are moving to master
   `/proc/sys/net/core/wmem_max` and `rmem_max`, it is their default on Linux
   master (4194304, a6d4f25888b8), whatever the host sets. CI sets its runners
   to the same.
+- **A TCP window scale and `rmem_max`**: the scale is 10, for `tcp_rmem[2]`'s
+  32 MiB, also where the guest wrote more than that to
+  `/proc/sys/net/core/rmem_max`; Linux's then covers it, up to 14. In
+  progress.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none

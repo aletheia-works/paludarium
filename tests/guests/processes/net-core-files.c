@@ -50,7 +50,7 @@ static int option(int fd, int name) {
     getsockopt(fd, SOL_SOCKET, name, &got, &size);
     return got;
 }
-static void shown(const char *where, int writable) {
+static void shown(const char *where) {
     static const char *const bad[] = {"0", "-1", "2147483648", "x", "5000x", " "};
     printf("%s\n", where);
     for (int i = 0; i < 4; i++) {
@@ -69,7 +69,9 @@ static void shown(const char *where, int writable) {
         long wrote = put(i, before);
         printf("  its own value: %s\n", wrote == (long)strlen(before) ? "taken" : wrote == -EACCES ? "EACCES" : "?");
         value(i, after);
-        printf("  as before=%d writable=%d\n", !strcmp(before, after), writable);
+        int same = !strcmp(before, after), fd = open(files[i].path, O_WRONLY), writable = fd >= 0;
+        if (writable) close(fd);
+        printf("  as before=%d writable=%d\n", same, writable);
     }
 }
 static void sockets(void) {
@@ -104,7 +106,7 @@ static void sockets(void) {
 }
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    shown("the first network namespace", 1);
+    shown("the first network namespace");
     sockets();
     fflush(stdout);
     pid_t child = fork();
@@ -116,7 +118,7 @@ int main(void) {
     }
     waitpid(child, NULL, 0);
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
-    shown("a new network namespace", 0);
+    shown("a new network namespace");
     sockets();
     return 0;
 }

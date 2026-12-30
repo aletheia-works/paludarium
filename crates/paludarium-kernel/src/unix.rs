@@ -795,6 +795,8 @@ impl UnixSocket {
         // It also takes the listener's SO_PASSCRED, SO_PASSPIDFD and
         // SO_PASSSEC as they are now (sk_scm_recv_flags).
         spare.take_passing(&self.end);
+        // And it is made now, with the buffers of now.
+        spare.start_buffers();
         spare.set_embryo(true);
         let child = Arc::new_cyclic(|this: &Weak<Self>| {
             spare.attach(Weak::clone(this));

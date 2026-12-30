@@ -382,6 +382,18 @@ mod linux {
                 );
             }
         }
+        // The net-core-files case writes those files, which only the
+        // machine's first network namespace lets it.
+        if mode == "net-core-files" {
+            use std::os::unix::fs::PermissionsExt;
+            let bits = std::fs::metadata("/proc/sys/net/core/wmem_max")
+                .map_or(0, |file| file.permissions().mode());
+            assert_eq!(
+                bits & 0o200,
+                0o200,
+                "the net-core-files case needs the machine's first network namespace"
+            );
+        }
         // The throttle case sets kernel.perf_event_max_sample_rate, which
         // is the whole kernel's, to 1 while it runs: only where the
         // workflow lets it (CI). The cases run one at a time (`FIXTURE`),

@@ -6091,7 +6091,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   マシンのソケットのバッファーの上限と既定です。
   ファイルとディレクトリは（`/proc/sys/net` 自体を除いて）、ネットワーク名前空間を持つ
   ユーザー名前空間の root のものです。開いたファイルはその名前空間を残しません。名前空間か装置が
-  なくなると、読み書きは `ENOENT` です。ファイルは 0644 です。
+  なくなると、読み書きは `ENOENT` です。ファイルは 0644 です（`core` のものは、最初の名前空間でだけ）。
   書き込みで開けるのは、root と、その名前空間への `CAP_NET_ADMIN` を持つものです
   （`net_ctl_permissions`。開けなければ `EACCES`、書き込みのときに書けなければ
   `EPERM`）。どれも `proc_dointvec` と同じく `int` を 1 つ取ります。最初の名前空間は、
@@ -6104,8 +6104,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     誰も書き込みでは開けません（`EACCES`）。最大は Linux master の 4194304、既定は 212992 で
     始まります。どれもバッファーの最小（受信は 2304、送信は 4608）以上の `int` を取ります
     （`EINVAL`）。TCP のほかのソケットは既定の大きさで始まり、最大を超える既定でも
-    そのままです。最大が抑えるのは `SO_SNDBUF` と `SO_RCVBUF` だけです。TCP の接続の
-    ウィンドウスケールは `rmem_max` も収めます。
+    そのままです。最大が抑えるのは `SO_SNDBUF` と `SO_RCVBUF` だけです。`accept` が返す
+    ソケットは、その `connect` のときの既定で始まります。
   - IPv4 の `forwarding`（`ip_forward` は `all` のもの）には、書き手の `CAP_NET_ADMIN` が
     要ります（`EPERM`、`devinet_sysctl_forward`）。`all` のものが変わると、`default` と
     すべてのデバイスのものも変わります。`default` のものはどのデバイスにも及びません。
@@ -8831,7 +8831,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     RFC 2292 のもの、`IPV6_TCLASS`（`int` で -1 から 255。ホップ限度の -1 はソケットのものですが、
     トラフィッククラスの -1 は、Linux 7.0 が 1 バイトに収めるので 0xff になります）を、ソケットの値より
     優先して取ります。グループへのものも同じです。ほかのレベルのものは読み飛ばし、ファミリーの
-    レベルか `SOL_SOCKET` の Linux の知らない種類は `EINVAL` です。`SO_SNDBUF` と `SO_RCVBUF` は、`net.core.wmem_max` と `rmem_max`（後述）までを
+    レベルか `SOL_SOCKET` の Linux の知らない種類は `EINVAL` です。`SO_SNDBUF` と `SO_RCVBUF` は、そのときの `net.core.wmem_max` と `rmem_max`（前述）までを
     2 倍にします。新しい `IP_TOS` は、その TOS ビットから `SO_PRIORITY` も決め
     （`rt_tos2priority`）、`int` の代わりに 1 バイトでも設定できます（`do_ip_setsockopt`）。
     ECN の 2 ビットは、データグラムのソケットでは渡された値になり、TCP では自分のものを

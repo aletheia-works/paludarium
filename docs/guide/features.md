@@ -11374,12 +11374,12 @@ one only with an `--allow-net`.
   path ends in (a dangling one is `ENOENT`) and a link in `/proc/self/fd` to
   the descriptor's file, and `AT_EMPTY_PATH`, which with an empty old path
   links the file a descriptor holds, an `O_PATH` one's too (a directory is
-  `EPERM`). A removed file has no name to link again (`ENOENT`). Some other
-  answers may come before that one: a directory on the way to the new name that
-  the thread may not search (`EACCES`), a new name in use (`EEXIST`) or on
-  another mount (`EXDEV`), and a file that `fs.protected_hardlinks` refuses
-  (`EPERM`); for a regular file, all that can refuse a file without a name
-  comes first. A
+  `EPERM`). A removed file has no name to link again (`ENOENT`), which is
+  told last, as on Linux: an old name that is not there comes first, then all
+  that is wrong with the new name by itself (on the way to it, a name too long
+  or in use, a read-only mount), another mount (`EXDEV`), a file that
+  `fs.protected_hardlinks` refuses (`EPERM`) and a directory the thread may not
+  write (`EACCES`). A
   memfd, a pipe, a socket or a file of `/proc` is on a filesystem of its own
   (`EXDEV`). Linux 6.10 and later also refuse `AT_EMPTY_PATH` for a file
   opened with other credentials than the caller's, without

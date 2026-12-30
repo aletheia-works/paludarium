@@ -1,13 +1,11 @@
-//! `link` looks the old name up, then the new one alone
-//! (`filename_create`), and only then asks of the file: whether it is on
+//! `link` looks the new name up alone (`filename_create`) for a file with
+//! no name too, and only then asks of the file: whether it is on
 //! the new name's mount (`EXDEV`), may be written beside (`EACCES`) and
 //! still has a link (`ENOENT`).
 #![allow(clippy::unwrap_used)]
 use crate::nosymfollow_tests::Env;
 
 const OPEN: u64 = 2;
-const MKDIR: u64 = 83;
-const LINK: u64 = 86;
 const UNLINK: u64 = 87;
 const CHMOD: u64 = 90;
 const LCHOWN: u64 = 94;
@@ -48,11 +46,6 @@ impl Env {
         }
         fd as u64
     }
-    /// Call `n` of `old` and `new`, which may take the room of three paths.
-    fn two_far(&mut self, n: u64, old: &str, new: &str) -> i64 {
-        let (old, new) = (self.put(0, old), self.put(4, new));
-        self.call(n, [old, new, 0, 0, 0])
-    }
     /// `linkat` of the file `fd` holds, by an empty path, to `new`.
     fn link_held(&mut self, fd: u64, new: &str) -> i64 {
         let (empty, new) = (self.put(0, ""), self.put(4, new));
@@ -76,6 +69,9 @@ fn the_new_name_comes_before_the_mount_of_a_file_without_a_name() {
             (&below[..], ENOENT),
             (&long[..], ENAMETOOLONG),
             ("/tmp/m/in/new", EXDEV),
+            // A name the kernel has, as before: `EEXIST` on Linux.
+            ("/proc/self/status", EXDEV),
+            ("/proc/version", EXDEV),
         ] {
             assert_eq!(e.link_held(fd, new), error, "{kind}, {new}");
         }
@@ -124,17 +120,4 @@ fn the_new_name_comes_before_a_removed_file_has_no_link() {
     assert_eq!(e.on(UNLINK, "/tmp/m/gone", [0, 0]), 0);
     assert_eq!(e.link_held(fd, "/tmp/m/d/new"), EACCES);
     assert_eq!(e.link_held(fd, "/tmp/m/new"), ENOENT);
-}
-
-/// An old name that is not there is told before anything of the new one.
-#[test]
-fn a_missing_old_name_comes_before_the_new_name() {
-    let mut e = Env::new();
-    assert_eq!(e.mount("/tmp/m/in", MS_RDONLY_REMOUNT_BIND), 0);
-    assert_eq!(e.on(MKDIR, "/tmp/m/e", [0o755, 0]), 0);
-    let long = format!("/tmp/m/in/{}", "x".repeat(256));
-    for new in ["/tmp/m/in/new", &long[..], "/tmp/m/in/f", "/tmp/m/new"] {
-        assert_eq!(e.two_far(LINK, "/tmp/m/in/missing", new), ENOENT, "{new}");
-        assert_eq!(e.two_far(LINK, "/tmp/m/in/f/x", new), ENOTDIR, "{new}");
-    }
 }

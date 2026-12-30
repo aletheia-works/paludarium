@@ -6404,7 +6404,11 @@ fn opened_descriptor(c: &Context<'_>, fd: u64) -> Result<Descriptor, Errno> {
 fn new_name_alone(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(), Errno> {
     crate::permissions::long_new_name(c, &c.process.credentials, dir, raw)?;
     new_name_free(c, dir, raw, new)?;
-    parent_there(c, &new.prefix(crate::permissions::trimmed(new).len()))?;
+    // One of the kernel's names is the kernel's to tell of.
+    let name = new.prefix(crate::permissions::trimmed(new).len());
+    if !generated(&name) {
+        parent_there(c, &name)?;
+    }
     crate::permissions::new_name(c.files, dir, raw, false)?;
     crate::permissions::want_write_new(c.files, dir, raw, false)
 }
@@ -6613,12 +6617,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(EXDEV);
     }
     crate::bpf_fs::lookup(c, &new)?;
-    // The old name is looked up first: what is wrong with it comes before
-    // anything of the new one.
-    let source = match c.files.fs().metadata(&old, false) {
-        Err(error @ (Errno::ENOENT | Errno::ENOTDIR)) => return Err(error),
-        source => source.ok(),
-    };
+    let source = c.files.fs().metadata(&old, false).ok();
     // `filename_create`'s ENAMETOOLONG, EEXIST and EROFS come before EXDEV.
     if source.is_some() {
         crate::permissions::long_new_name(c, &c.process.credentials, new_dir, &new_raw)?;

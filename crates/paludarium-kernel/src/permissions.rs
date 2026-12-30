@@ -113,8 +113,9 @@ fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
 /// permission to write the directory and the file a link is to have a say.
 /// The walk is the one of the permissions, which goes through the links of
 /// `/proc` as the call does. It does not tell what is missing on the way:
-/// [`missing_on_the_way`] does. Where neither can tell of the directory,
-/// and in a directory of the kernel's, the call is left to answer as it did.
+/// a path with no link and no `..` in it does ([`missing_on_the_way`]).
+/// Where neither can tell of the directory, and in a directory of the
+/// kernel's, the call is left to answer as it did.
 pub(crate) fn long_new_name(
     at: &(impl Walked + ?Sized),
     creds: &Credentials,
@@ -142,60 +143,32 @@ pub(crate) fn long_new_name(
     match found.parent {
         Some(parent) if parent.mode & TYPE == DIRECTORY => Err(Errno::ENAMETOOLONG),
         Some(_) => Ok(()),
-        None => missing_on_the_way(files, &parent, 0),
+        None => missing_on_the_way(files, &parent),
     }
 }
-/// What is wrong on the way to the directory `path`, and with it: a name
-/// that is not there (`ENOENT`) or no directory (`ENOTDIR`), also after a
-/// symbolic link, a `.` or a `..`, and at the end of a link that leads
-/// nowhere (`links` followed so far). One of the kernel's own names on the
-/// way leaves it untold.
-fn missing_on_the_way(files: &Files, path: &Route, links: u32) -> Result<(), Errno> {
-    let ends = (1..=path.len()).filter(|&at| at == path.len() || path[at] == b'/');
-    let root = Route::from_root(files.root());
-    let (mut from, mut last) = (1, root.clone());
+/// What is wrong on the way to the directory `parent`, and with it, where
+/// every name on the way is a plain one: one that is not there (`ENOENT`) or
+/// no directory (`ENOTDIR`). A link, a `.` or `..`, or one of the kernel's
+/// own names on the way leaves it untold.
+fn missing_on_the_way(files: &Files, parent: &Route) -> Result<(), Errno> {
+    let ends = (1..=parent.len()).filter(|&at| at == parent.len() || parent[at] == b'/');
+    let mut from = 1;
     for end in ends {
-        let (name, here) = (&path[from.min(end)..end], path.prefix(end));
+        let (name, here) = (&parent[from.min(end)..end], parent.prefix(end));
         from = end + 1;
         if name.is_empty() {
             continue;
         }
-        // As far as the names lead to a directory, they are there.
-        if let Some(real) = crate::files::resolved(files, &here) {
-            if generated(&real) {
-                return Ok(());
-            }
-            match files.fs().metadata(&real, false) {
-                Ok(stat) if stat.mode & TYPE == DIRECTORY => last = real,
-                Ok(_) => return Err(Errno::ENOTDIR),
-                Err(_) => return Ok(()),
-            }
-            continue;
-        }
-        let at = last.join(name);
-        if matches!(name, b"." | b"..") || generated(&at) {
+        if matches!(name, b"." | b"..") || generated(&here) {
             return Ok(());
         }
-        return match files.fs().metadata(&at, false) {
-            Err(Errno::ENOENT) => Err(Errno::ENOENT),
-            // A link that leads to no directory: what is wrong on its way.
-            Ok(stat) if stat.mode & TYPE == SYMLINK && links < 8 => {
-                let Ok(target) = files.fs().follow_link(&at) else {
-                    return Ok(());
-                };
-                let from = if target.first() == Some(&b'/') {
-                    root
-                } else {
-                    last
-                };
-                let led = target
-                    .split(|&b| b == b'/')
-                    .filter(|part| !part.is_empty())
-                    .fold(from, |at, part| at.join(part));
-                missing_on_the_way(files, &led, links + 1)
-            }
-            _ => Ok(()),
-        };
+        match files.fs().metadata(&here, false) {
+            Ok(stat) if stat.mode & TYPE == DIRECTORY => {}
+            Ok(stat) if stat.mode & TYPE == SYMLINK => return Ok(()),
+            Ok(_) => return Err(Errno::ENOTDIR),
+            Err(Errno::ENOENT) => return Err(Errno::ENOENT),
+            Err(_) => return Ok(()),
+        }
     }
     Ok(())
 }

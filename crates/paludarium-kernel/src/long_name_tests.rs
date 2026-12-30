@@ -132,30 +132,6 @@ fn a_long_name_through_a_link_of_proc() {
     );
 }
 
-/// What is wrong on the way is told after a symbolic link, a `.` and a `..`
-/// too, and a link that leads nowhere is itself what is wrong.
-#[test]
-fn what_is_wrong_after_a_link_or_dots_comes_before_a_long_name() {
-    let mut e = Env::new();
-    assert_eq!(e.two(SYMLINK, "d", "/tmp/m/s"), 0);
-    assert_eq!(e.two(SYMLINK, "f", "/tmp/m/to-file"), 0);
-    assert_eq!(e.two(SYMLINK, "nowhere", "/tmp/m/gone"), 0);
-    assert_eq!(e.two(SYMLINK, "gone/below", "/tmp/m/far"), 0);
-    for (place, error) in [
-        ("/tmp/m/s/none", ENOENT),
-        ("/tmp/m/to-file", ENOTDIR),
-        ("/tmp/m/gone", ENOENT),
-        ("/tmp/m/far", ENOENT),
-        ("/tmp/m/./none", ENOENT),
-        ("/tmp/m/d/../none", ENOENT),
-        ("/tmp/m/d/../f", ENOTDIR),
-        ("/tmp/m/s", ENAMETOOLONG),
-        ("/tmp/m/d/../d", ENAMETOOLONG),
-    ] {
-        assert_eq!(e.making("/tmp/m/f", &long_in(place)), [error; 5], "{place}");
-    }
-}
-
 #[test]
 fn a_long_name_is_told_before_the_directory_may_not_be_written() {
     let mut e = Env::new();

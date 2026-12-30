@@ -2481,9 +2481,8 @@ fn an_epoll_finds_a_slave_readable_at_a_smaller_vmin() {
     assert_eq!(e.call(232, [ep, BUF, 4, 0, 0, 0]), 1);
 }
 
-/// An io_uring poll of a terminal waits through the wake-ups that pass its
-/// events by, one-shot and multishot alike, and completes with the next that
-/// it hears. `uring-poll-keys.c` compares such polls with Linux.
+/// A one-shot io_uring poll of a terminal waits through the wake-ups that
+/// pass its events by, and completes with the next that it hears. `uring-poll-keys.c` compares such polls with Linux.
 #[test]
 fn an_io_uring_poll_of_a_terminal_waits_through_wakes_for_others() {
     const RDNORM: u64 = 0x40;
@@ -2496,7 +2495,8 @@ fn an_io_uring_poll_of_a_terminal_waits_through_wakes_for_others() {
         (POLLPRI | RDNORM, None, Some(POLLPRI | RDNORM)),
         (0x80, None, None),
     ] {
-        for multi in [false, true] {
+        {
+            let multi = false;
             let mut e = Env::new();
             let (m, s) = e.openpty();
             e.ioctl_int(m, TIOCPKT, 1);

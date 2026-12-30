@@ -69,8 +69,8 @@ pub(super) struct Remove {
 /// wake-up since gave that its task work has not seen: the events of the
 /// first, or 0 after more, which has it look again (`io_poll_check_events`).
 /// `heard` is the wake-ups its file says a wait for these events hears
-/// ([`crate::syscalls::wake_key`]), of a file whose other wake-ups pass it by
-/// though it would find what they tell of.
+/// ([`crate::syscalls::wake_key`]), of a file whose other wake-ups pass a
+/// one-shot poll by though it would find what they tell of.
 pub(super) struct Watch {
     multi: bool,
     heard: Option<(u64, u64)>,
@@ -219,7 +219,11 @@ fn start(
         return Ok(());
     };
     let multi = poll.events & EPOLLONESHOT == 0;
-    let heard = heard(&armed.polled, armed.mask);
+    let heard = if multi {
+        None
+    } else {
+        heard(&armed.polled, armed.mask)
+    };
     let seen = generations(&armed.polled);
     let (events, queues) = aio::polled(&armed.polled);
     let found = events & armed.mask;
@@ -275,9 +279,8 @@ fn generations(file: &Arc<dyn FileHandle>) -> (u64, u64) {
         .map_or((0, 0), |(_, input, output)| (input, output))
 }
 
-/// The wake-ups a poll of `file` for `mask` hears, where the file tells them
-/// apart from its others; a multishot poll of a file with keyed wake-ups is
-/// asked by its generations instead.
+/// The wake-ups a one-shot poll of `file` for `mask` hears, where the file
+/// tells them apart from its others.
 fn heard(file: &Arc<dyn FileHandle>, mask: u32) -> Option<(u64, u64)> {
     if file.keyed_wakeups() {
         return None;
@@ -300,39 +303,18 @@ pub(super) fn look(armed: &mut Armed) -> Look {
             Look::Waits
         };
     };
-    // A wake-up for something else passed it by, whatever the file shows.
-    if let Some(before) = watch.heard {
-        // Looked at before the wake-ups are asked for: a wake-up it hears
-        // after this look is then not among what it has seen.
-        let shown = (generations(&armed.polled), aio::polled(&armed.polled).0);
-        let now = heard(&armed.polled, armed.mask);
-        if now == Some(before) {
-            // What it showed then is not new at the wake-up it hears next.
-            watch.seen = shown.0;
-            if watch.multi {
-                watch.previous = shown.1;
-            }
-            return Look::Waits;
-        }
-        watch.heard = now;
-    }
     if !watch.multi {
-        let mut found = aio::polled(&armed.polled).0 & armed.mask;
+        // A wake-up for something else passed it by, whatever the file shows.
+        if let Some(before) = watch.heard {
+            let now = heard(&armed.polled, armed.mask);
+            if now == Some(before) {
+                return Look::Waits;
+            }
+            watch.heard = now;
+        }
+        let found = aio::polled(&armed.polled).0 & armed.mask;
         if found == 0 {
             return Look::Waits;
-        }
-        // After a wake-up that passed it by, it tells of the direction the
-        // one it heard was for, where that has any of its events.
-        if watch.heard.is_some() && found & ENDS == 0 {
-            let now = generations(&armed.polled);
-            let of_one = match (now.0 != watch.seen.0, now.1 != watch.seen.1) {
-                (true, false) => found & !OUTPUT,
-                (false, true) => found & !INPUT,
-                _ => found,
-            };
-            if of_one != 0 {
-                found = of_one;
-            }
         }
         watch.woken = Some(if found & ENDS != 0 {
             0

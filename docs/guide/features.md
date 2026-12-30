@@ -2925,7 +2925,7 @@ kernel.
   reader), or waits for them, holding its file. The events a wake-up tells
   of are those of its key: a socket polled for both directions that gets
   bytes reports `POLLIN` alone. A wake-up of a terminal for other events
-  passes a poll by, as it does a `poll`: one for `POLLPRI` or `POLLRDNORM`
+  passes a one-shot poll by, as it does a `poll`: one for `POLLPRI` or `POLLRDNORM`
   without `POLLIN` waits through a stop or a start of the output of a master
   in packet mode, and one for `POLLWRNORM` without `POLLOUT` through room to
   write, though it would find the events. With `IORING_POLL_ADD_MULTI` it posts a

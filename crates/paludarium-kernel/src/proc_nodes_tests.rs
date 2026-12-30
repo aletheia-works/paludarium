@@ -3483,3 +3483,20 @@ fn a_statfs_by_a_descriptors_link_is_of_its_file_or_none() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+/// `statx` of `/dev/fd/N` itself is of the link, not of the file system that
+/// the descriptor's file is on, whose attributes it would know.
+#[test]
+fn a_descriptors_link_in_dev_is_not_on_its_files_file_system() {
+    const AT: u64 = -100i64 as u64;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/new", [0o755, 0]), 0);
+    assert_eq!(e.mount("/tmp/new", 0), 0);
+    let held = e.on(OPEN, "/tmp/new", [0, 0]);
+    let mut known = |link: String, flags| {
+        let at = e.put(0, &link);
+        assert_eq!(e.call(332, [AT, at, flags, 0x7ff, OUT]), 0, "{link}");
+        e.m.read_u64(GuestAddr(OUT + 56)).unwrap() & 0x70
+    };
+    assert_eq!(known(format!("/proc/self/fd/{held}"), 0), 0x70);
+    assert_eq!(known(format!("/dev/fd/{held}"), 0x100), 0);
+}

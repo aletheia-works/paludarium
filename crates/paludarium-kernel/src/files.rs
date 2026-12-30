@@ -10525,10 +10525,23 @@ fn path_kind(c: &Context<'_>, p: &Route, follow: bool) -> u64 {
 /// descriptor's for a link in `fd`, the `mqueue` file system's, or that of
 /// the mounted directory holding it.
 fn path_statfs(c: &Context<'_>, p: &Route) -> Result<paludarium_host::FsStats, Errno> {
-    looked_statfs(c, p, linked_descriptor(c, p)?.as_ref())
+    // Not for `/dev/fd/N`, which is on no file system by its own path.
+    let asks = in_proc(p)
+        || matches!(
+            crate::devices::entry(p),
+            Some(crate::devices::Entry::Link(_))
+        );
+    let linked = match asks {
+        true => linked_descriptor(c, p)?,
+        false => None,
+    };
+    looked_statfs(c, p, linked.as_ref())
 }
-/// [`path_statfs`] of `p`, for which [`linked_descriptor`] gave `linked`: it is
-/// not asked again, as the number may be another file's by now.
+/// [`path_statfs`] of `p`, for which [`linked_descriptor`] gave `linked`: a
+/// descriptor is not looked up again, as the number may be another file's by
+/// now. Two that it did not find still are: the program of an `exe` link, as
+/// one that holds no file is not found either, and a descriptor of a thread
+/// with a table of its own whose process's first thread ends just then.
 fn looked_statfs(
     c: &Context<'_>,
     p: &Route,
@@ -12392,18 +12405,19 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // A link in a process's `fd` leads to its descriptor's file, on
             // that file's mount: all of the answer goes by the one look at it,
             // as the number may be another file's at the next.
-            let linked = linked_descriptor(c, &p)?;
-            let stats = looked_statfs(c, &p, linked.as_ref())?;
-            let (flags, device) = match &linked {
-                Some(d) => (
-                    descriptor_statfs_flags(c, d, &stats),
-                    descriptor_device(c, d),
-                ),
-                // As one in `/dev` leads to `/proc` (`/dev/fd`).
-                None => (
-                    mount_statfs_flags(c, &stats, &dev_followed(&p, true), false),
-                    watched_device(c, &p, true),
-                ),
+            let (stats, flags, device) = match linked_descriptor(c, &p)? {
+                // The file goes before the answer is written, which may wait.
+                Some(d) => {
+                    let stats = looked_statfs(c, &p, Some(&d))?;
+                    let flags = descriptor_statfs_flags(c, &d, &stats);
+                    (stats, flags, descriptor_device(c, &d))
+                }
+                None => {
+                    let stats = looked_statfs(c, &p, None)?;
+                    // As one in `/dev` leads to `/proc` (`/dev/fd`).
+                    let flags = mount_statfs_flags(c, &stats, &dev_followed(&p, true), false);
+                    (stats, flags, watched_device(c, &p, true))
+                }
             };
             write_statfs(c, a[1], stats, device, flags)
         }

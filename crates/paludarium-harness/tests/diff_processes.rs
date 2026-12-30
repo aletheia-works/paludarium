@@ -706,7 +706,8 @@ mod linux {
         aio_timer => ("aio-timer", "aio"),
         // Gives files trusted attributes, and a process a number (CAP_SYS_ADMIN).
         attribute_limits => ("attribute-limits", "attribute-limits", root),
-        // Linux 7.0 gives 0, not ENODATA, for a process never given an attribute.
+        // Linux 7.0 gives 0, not ENODATA, for a trusted attribute (CAP_SYS_ADMIN) of a
+        // process never given any (50704c391fbf).
         attribute_never => ("attribute-never", "attribute-limits", root, latest),
         // Gives files another owner and trusted attributes (CAP_CHOWN, CAP_SYS_ADMIN), and
         // makes network devices in a network namespace of its own (CAP_NET_ADMIN).

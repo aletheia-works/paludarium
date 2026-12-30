@@ -195,9 +195,9 @@ still follow 7.0 and are moving to master
   7.0 drops it). fanotify takes `FAN_REPORT_PIDFD` with `FAN_REPORT_TID` and
   gives the thread's pidfd (17171128513b; 7.0 gives `EINVAL`), and gives a
   pidfd of a process reaped before the read (82c6dd20479b; 7.0 gives
-  `FAN_NOPIDFD`, or `-ESRCH` with `FAN_REPORT_FD_ERROR`). An extended
-  attribute that a process does not have is `ENODATA` by its pidfd, where 7.0
-  gives 0 for a process that was never given one; the latest kernel's job
+  `FAN_NOPIDFD`, or `-ESRCH` with `FAN_REPORT_FD_ERROR`). A `trusted.*`
+  extended attribute that a process does not have is `ENODATA` by its pidfd
+  (50704c391fbf), where 7.0 gives 0 for a process that was never given one; the latest kernel's job
   compares this one too (`attribute-never`).
 - **Linux 7.0's `/proc` where master differs**: `SEEK_DATA` and `SEEK_HOLE`
   from a negative offset are `ENXIO` in `oom_score_adj` and the files of
@@ -2703,7 +2703,8 @@ still follow 7.0 and are moving to master
   CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty
   `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
   The differential tests compare a socket's attributes on the latest kernel
-  alone; unit tests cover the empty value and who may change a socket's.
+  alone; unit tests cover the empty value and who may change a socket's. Those
+  of a pidfd differ too (see the pidfds above).
 - **Landlock**: the version query gives 12, as in Linux master. Linux 7.0 has
   version 8, so unit tests cover what came later:
   version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6), version 10's

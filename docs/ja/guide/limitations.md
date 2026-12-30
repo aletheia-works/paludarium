@@ -170,8 +170,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `FAN_REPORT_PIDFD` と `FAN_REPORT_TID` を一緒に受け付けてスレッドの pidfd を示し
   （17171128513b。7.0 は `EINVAL`）、読む前に回収されたプロセスの pidfd も示します
   （82c6dd20479b。7.0 は `FAN_NOPIDFD`、`FAN_REPORT_FD_ERROR` では `-ESRCH`）。プロセスに
-  ない拡張属性を pidfd で読むと `ENODATA` です。7.0 では、属性を一度も付けられていないプロセスなら
-  0 です。これは最新のカーネルのジョブでも比べます（`attribute-never`）。
+  ない `trusted.*` の拡張属性を pidfd で読むと `ENODATA` です（50704c391fbf）。7.0 では、
+  属性を一度も付けられていないプロセスなら 0 です。これは最新のカーネルのジョブでも比べます（`attribute-never`）。
 - **master と違う Linux 7.0 の `/proc`**：`oom_score_adj` と `/proc/sys` のファイル、
   メッセージキューでは、負の位置からの `SEEK_DATA` と `SEEK_HOLE` は `ENXIO` です（7a5783cfac71）。
   7.0 では、前者は `EINVAL` で、後者は位置を 0 にします。メモリの残っていないプロセスの `map_files` で範囲の
@@ -2164,7 +2164,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   持ちます（dc0876b9846d、edc664da652c）。CI のランナーの Linux 7.0 では `EPERM` と
   `ENODATA` です。空の `security.capability` は `EINVAL` です（0f4a9e682f7f）。7.0 は
   そのまま保存します。ソケットの属性は、差分テストが最新のカーネルでだけ比べます。空の値と、
-  ソケットの属性を誰が変えられるかは、単体テストで確かめています。
+  ソケットの属性を誰が変えられるかは、単体テストで確かめています。pidfd の属性にも違いが
+  あります（上の pidfd の項目）。
 - **Landlock**：バージョンの問い合わせには、Linux master と同じく 12 を返します。Linux 7.0 は
   バージョン 8 なので、9 の `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`（ae97330d1bd6）、10 の UDP の
   権利（9a8ed15ce224、e61247a2e694）と quiet のマスク（29752205db5f）、11 の

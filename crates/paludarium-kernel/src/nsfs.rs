@@ -228,12 +228,13 @@ fn list(c: &mut Context<'_>, req: u64, ids: u64, nr: u64, flags: u64) -> Result<
         return Err(Errno::EOPNOTSUPP);
     }
     let own = c.group.namespaces(c.tid);
-    let mut all = own.all();
+    let every = own.all();
     let user = &c.process.credentials.user.0;
+    let mut all = entered(every.clone());
     if owner != 0 {
         let owner = match owner {
             CURRENT_USER => Arc::clone(user),
-            id => all
+            id => every
                 .iter()
                 .find(|ns| ns.kind == Kind::User && ns.id() == id)
                 .map(Arc::clone)
@@ -275,6 +276,37 @@ fn list(c: &mut Context<'_>, req: u64, ids: u64, nr: u64, flags: u64) -> Result<
         return Err(Errno::EFAULT);
     }
     Ok(out.len() as u64 / 8)
+}
+
+/// Those of `all` that `listns` tells of: every one but a user namespace
+/// that no task is in, no open file or mount of its link shows
+/// ([`crate::namespaces::Entered`]), and that owns none of the others it
+/// tells of, though something still keeps it.
+pub(crate) fn entered(all: Vec<Arc<Namespace>>) -> Vec<Arc<Namespace>> {
+    let first = crate::users::first();
+    let mut told: Vec<bool> = all
+        .iter()
+        .map(|ns| ns.kind != Kind::User || ns.entered() || Arc::ptr_eq(ns, first))
+        .collect();
+    loop {
+        let owners: Vec<usize> = (0..all.len())
+            .filter(|&i| !told[i])
+            .filter(|&i| {
+                let owned = |j: usize| told[j] && j != i && std::ptr::eq(all[j].owner(), &*all[i]);
+                (0..all.len()).any(owned)
+            })
+            .collect();
+        if owners.is_empty() {
+            break;
+        }
+        for i in owners {
+            told[i] = true;
+        }
+    }
+    let mut told = told.into_iter();
+    all.into_iter()
+        .filter(|_| told.next() == Some(true))
+        .collect()
 }
 
 /// `NS_MNT_GET_NEXT` and, with `previous`, `NS_MNT_GET_PREV`: opens the

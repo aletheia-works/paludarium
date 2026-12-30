@@ -4393,6 +4393,11 @@ kernel.
   `CAP_SYS_ADMIN` over it is shown only the namespaces it is in, as in
   Linux master (8d76afe84fa2). Flags and the spare word are `EINVAL`, an
   unknown kind `EOPNOTSUPP` and more than a million IDs `EOVERFLOW`.
+  A namespace is one of them while a task is in it and while an open file
+  of its link in `/proc/<pid>/ns` (with `O_PATH` too) or a mount of that
+  link shows it, and a user namespace also while one it owns is. One that
+  something else only keeps is not: a network namespace that a socket
+  keeps, or a user namespace that a file or a socket opened in it keeps.
 
 - `umount2` checks its flags (`EINVAL`) before it looks the target up, its
   last link followed unless `UMOUNT_NOFOLLOW`, stepping into a mount on

@@ -5123,7 +5123,7 @@ impl Kernel {
         if flags & NAMESPACES != 0 {
             let mut namespaces = own.unshared(flags & !EMPTY, &credentials)?;
             crate::netconf::inherit_new(&namespaces, flags, self.files.network.as_ref());
-            namespaces.user = Arc::clone(&credentials.user.0);
+            namespaces.user = crate::namespaces::Entered::new(Arc::clone(&credentials.user.0));
             if flags & NEWNS != 0 {
                 mounts = Some(crate::namespaces::copy_mounts(
                     &namespaces.mnt,
@@ -5354,7 +5354,7 @@ impl Kernel {
                 Kind::Uts => all.uts.clone(),
                 Kind::Ipc => all.ipc.clone(),
                 Kind::Pid => all.pid.clone(),
-                Kind::User => all.user.clone(),
+                Kind::User => Arc::clone(&all.user),
                 Kind::Mnt => all.mnt.clone(),
                 Kind::Cgroup => all.cgroup.clone(),
                 Kind::Time => all.time.clone(),
@@ -5437,7 +5437,7 @@ impl Kernel {
                     self.group.leave_shm(thread.tid);
                 }
                 Kind::Pid => mine.pid_for_children = new,
-                Kind::User => mine.user = new,
+                Kind::User => mine.user = crate::namespaces::Entered::new(new),
                 Kind::Mnt => {
                     self.files
                         .set_mount_table(crate::namespaces::mount_table(&new, &self.files));
@@ -5683,7 +5683,7 @@ impl Kernel {
             crate::namespaces::join_time(child_mem, &child_namespaces.time);
         }
         crate::netconf::inherit_new(&child_namespaces, namespaces, self.files.network.as_ref());
-        child_namespaces.user = Arc::clone(&credentials.user.0);
+        child_namespaces.user = crate::namespaces::Entered::new(Arc::clone(&credentials.user.0));
         let mounts = (namespaces & crate::namespaces::CLONE_NEWNS != 0).then(|| {
             crate::namespaces::copy_mounts(
                 &child_namespaces.mnt,

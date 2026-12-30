@@ -564,6 +564,54 @@ fn listns_gives_the_ids_of_the_namespaces_there_are() {
     assert_eq!(listed(&mut e, 0, 0, ALL, 100), (0, vec![]));
 }
 
+/// A user namespace is told of while a task is in it or a file of its link
+/// is open, and while one it owns is: not for as long as something keeps it.
+#[test]
+fn listns_tells_of_a_user_namespace_that_something_shows() {
+    let mut e = Env::new();
+    let (mut child, pid) = e.fork();
+    child.ok(UNSHARE, [NEWUSER | NEWUTS, 0, 0, 0]);
+    let id = |e: &mut Env, kind: &str| {
+        let fd = e.of(&pid.to_string(), kind);
+        assert_eq!(e.ioctl(fd, NS_ID), 0);
+        (fd, e.u64(ARG))
+    };
+    let (of_uts, uts) = id(&mut e, "uts");
+    let (of_user, user) = id(&mut e, "user");
+    e.ok(CLOSE, [of_user, 0, 0, 0]);
+    let mut both = vec![user, uts];
+    both.sort_unstable();
+    assert_eq!(listed(&mut e, 8, 0, 0, 100), (2, both.clone()));
+    // The file of the one it owns shows the user namespace too.
+    child.exit();
+    e.reap(pid);
+    // What the test has of the ended child's thread is in it too.
+    drop(child);
+    assert_eq!(listed(&mut e, 8, 0, 0, 100), (2, both));
+    assert_eq!(listed(&mut e, 0, NEWUTS, user, 100), (1, vec![uts]));
+    e.ok(CLOSE, [of_uts, 0, 0, 0]);
+    assert_eq!(listed(&mut e, 8, 0, 0, 100).0, ENOENT);
+    // One that is only kept is left out, until something shows it.
+    let kept = crate::namespaces::Namespace::new_user(
+        &Arc::default(),
+        crate::users::first(),
+        0xF000_3000,
+        &crate::credentials::Credentials::default(),
+        crate::users::Most::UNLIMITED,
+    )
+    .unwrap();
+    let first = Arc::clone(crate::users::first());
+    let told = |all: Vec<Arc<crate::namespaces::Namespace>>| -> Vec<u64> {
+        crate::nsfs::entered(all).iter().map(|ns| ns.id()).collect()
+    };
+    let all = vec![Arc::clone(&first), Arc::clone(&kept)];
+    assert_eq!(told(all.clone()), [first.id()]);
+    let shown = crate::namespaces::Entered::new(Arc::clone(&kept));
+    assert_eq!(told(all.clone()), [first.id(), kept.id()]);
+    drop(shown);
+    assert_eq!(told(all), [first.id()]);
+}
+
 /// One who may not see a namespace is not given its ID, but as in Linux still
 /// learns from the error that it is there: what is looked up is looked up
 /// among all of them.

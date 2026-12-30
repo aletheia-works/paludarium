@@ -15,7 +15,7 @@ use crate::namespace_counts::{Counted, Ledger};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 pub(crate) const CLONE_NEWTIME: u64 = 0x80;
@@ -284,6 +284,38 @@ pub(crate) struct Namespace {
     /// Its place in the counts of its maker's namespaces; a first one, which
     /// nobody made, has none.
     counted: Option<Arc<Counted>>,
+    /// How many [`Entered`] there are of it.
+    entered: AtomicUsize,
+}
+
+/// A namespace as what `listns` tells of it by has it (Linux's active
+/// reference): a task that is in a user namespace, an open file of a
+/// namespace's link and a mount of one. What else keeps a namespace, as the
+/// credentials of an open file do, has it without one, and `listns` leaves
+/// out a user namespace that nothing has so and that owns none it lists.
+#[derive(Debug)]
+pub(crate) struct Entered(Arc<Namespace>);
+impl Entered {
+    pub(crate) fn new(namespace: Arc<Namespace>) -> Self {
+        namespace.entered.fetch_add(1, Ordering::SeqCst);
+        Self(namespace)
+    }
+}
+impl Clone for Entered {
+    fn clone(&self) -> Self {
+        Self::new(Arc::clone(&self.0))
+    }
+}
+impl Drop for Entered {
+    fn drop(&mut self) {
+        self.0.entered.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+impl std::ops::Deref for Entered {
+    type Target = Arc<Namespace>;
+    fn deref(&self) -> &Arc<Namespace> {
+        &self.0
+    }
 }
 
 /// What an IPC namespace has. The namespace holds it, and so does what Linux
@@ -473,6 +505,7 @@ impl Namespace {
             offsets: TimeOffsets::default(),
             vvar: TimePage::default(),
             counted,
+            entered: AtomicUsize::new(0),
         })
     }
     /// The first user namespace ([`crate::users::first`]).
@@ -505,7 +538,13 @@ impl Namespace {
             offsets: TimeOffsets::default(),
             vvar: TimePage::default(),
             counted,
+            entered: AtomicUsize::new(0),
         })
+    }
+    /// Whether a task, an open file of its link or a mount of it has it
+    /// ([`Entered`]).
+    pub(crate) fn entered(&self) -> bool {
+        self.entered.load(Ordering::SeqCst) > 0
     }
     /// Its ID (`ns_id`), which no other namespace of any kind has had.
     pub(crate) fn id(&self) -> u64 {
@@ -552,7 +591,7 @@ impl Namespace {
             mount_namespace: (self.kind == Kind::Mnt).then(|| self.id()),
             instance: 0,
             kept: Some(paludarium_vfs::Kept(
-                Arc::clone(self) as Arc<dyn std::any::Any + Send + Sync>,
+                Arc::new(Entered::new(Arc::clone(self))) as Arc<dyn std::any::Any + Send + Sync>,
                 None,
             )),
             backing: None,
@@ -975,7 +1014,7 @@ pub(crate) struct Namespaces {
     pub ipc: Arc<Namespace>,
     pub pid: Arc<Namespace>,
     pub pid_for_children: Arc<Namespace>,
-    pub user: Arc<Namespace>,
+    pub user: Entered,
     pub mnt: Arc<Namespace>,
     pub cgroup: Arc<Namespace>,
     pub time: Arc<Namespace>,
@@ -1019,7 +1058,7 @@ impl Default for Namespaces {
             ipc,
             pid_for_children: pid.clone(),
             pid,
-            user,
+            user: Entered::new(user),
             mnt,
             cgroup,
             time_for_children: time.clone(),
@@ -1267,12 +1306,14 @@ pub(crate) struct NamespaceFile {
     /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
     pub namespace: Arc<Namespace>,
+    _entered: Entered,
     flags: AtomicU32,
 }
 impl NamespaceFile {
     pub(crate) fn new(namespace: Arc<Namespace>, flags: u32) -> Self {
         Self {
             position_lock: Mutex::default(),
+            _entered: Entered::new(Arc::clone(&namespace)),
             namespace,
             flags: AtomicU32::new(flags),
         }
@@ -1507,6 +1548,25 @@ mod tests {
         // `set_tid` still takes one.
         space.enter(303, &[42]).unwrap();
         assert_eq!(space.number(303), 42);
+    }
+
+    /// An open file of a namespace's link, a mount of it and a task's user
+    /// namespace count for `listns`, each until it is let go.
+    #[test]
+    fn what_shows_a_namespace_has_entered_it() {
+        let first = Namespaces::default();
+        let uts = first.uts.clone();
+        assert!(!uts.entered());
+        let file = NamespaceFile::new(uts.clone(), 0);
+        let mount = uts.mounted();
+        assert!(uts.entered());
+        drop(file);
+        assert!(uts.entered());
+        drop(mount);
+        assert!(!uts.entered());
+        let copy = first.clone();
+        drop(first);
+        assert!(copy.user.entered());
     }
 
     #[test]

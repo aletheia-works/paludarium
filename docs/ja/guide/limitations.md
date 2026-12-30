@@ -1932,9 +1932,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ほかの場所に作ったものでは、そのマウントは見えます。ただし、呼び出し元自身のファイルに重ねたものは
   `self` や `thread-self` を通すと見えず、`pivot_root` や移動でそこが `/proc` になると見えなく
   なります。
-  `fspick` のコンテキストは、指定したマウントが外れると、同じスーパーブロックがほかの場所に
-  マウントされていても設定し直せません（`EINVAL`）。Linux のものはスーパーブロックそのものを
-  持ちます（実装中）。ID をマップしたマウント（`mount_setattr` と `open_tree_attr` の
+  ID をマップしたマウント（`mount_setattr` と `open_tree_attr` の
   `MOUNT_ATTR_IDMAP`。そのユーザー名前空間のディスクリプタを確かめたあと）も
   `EOPNOTSUPP` です。
   `/proc` の `cwd`、`root`、`map_files` のリンクそのものでは、リンク先の拡張属性に届きません。

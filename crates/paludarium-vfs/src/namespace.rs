@@ -196,6 +196,17 @@ impl Numbers {
     }
 }
 
+/// A superblock, kept: what [`Namespace::target_sharing`] finds a mount of
+/// by, wherever its mounts are now, and which no other superblock is taken
+/// for while this is held.
+#[derive(Clone)]
+pub struct SuperHeld(Arc<SuperState>);
+impl std::fmt::Debug for SuperHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SuperHeld({:p})", Arc::as_ptr(&self.0))
+    }
+}
+
 /// What every mount of a superblock shares, and every file open on one:
 /// whether it is read-only (`SB_RDONLY`), and how many files are open for
 /// writing on its mounts, which a remount read-only refuses
@@ -2060,6 +2071,8 @@ pub struct Target {
     pub locks: u32,
     /// Its file system's type.
     pub kind: &'static str,
+    /// Its superblock.
+    pub superblock: SuperHeld,
     /// A tmpfs superblock's settings; none for the lower file system.
     pub settings: Option<Settings>,
     /// What the kernel keeps with a file system it makes the files of
@@ -3218,6 +3231,25 @@ impl NamespacedFs {
         let e = Self::by_id(&entries, id).filter(|e| !e.hidden)?;
         Some(self.target_entry(&entries, e, true))
     }
+    /// What [`Self::target`] finds of a mount of `superblock`, at its root,
+    /// in whichever namespace's table: one that is mounted before one that
+    /// was unmounted and is only held, and none once no table has any.
+    #[must_use]
+    pub fn target_sharing(&self, superblock: &SuperHeld) -> Option<Target> {
+        let mut tables = vec![Arc::clone(&self.table)];
+        tables.extend(self.table.numbers.tables().into_iter().map(Listed::shared));
+        let found = |held: bool| {
+            tables.iter().find_map(|table| {
+                let entries = table.snapshot();
+                let e = entries.iter().find(|e| {
+                    Arc::ptr_eq(&e.token.state, &superblock.0)
+                        && (e.hidden || e.token.unmounted.load(Ordering::SeqCst)) == held
+                })?;
+                Some(self.target_entry(&entries, e, true))
+            })
+        };
+        found(false).or_else(|| found(true))
+    }
     /// [`Self::target_of`] in this namespace alone, for a mount attached to
     /// it (`check_mnt`): none for another's, or for a detached one.
     #[must_use]
@@ -3382,6 +3414,7 @@ impl NamespacedFs {
             },
             generated: GeneratedSuper::of(&e.token.state),
             read_only: e.read_only(),
+            superblock: SuperHeld(Arc::clone(&e.token.state)),
         }
     }
     /// Mounts `new` on the directory at the resolved `path`, on top of what

@@ -905,3 +905,40 @@ fn a_context_clears_the_flags_it_named_before() {
         }
     }
 }
+
+/// A picked context keeps its superblock once the mount it was picked at is
+/// unmounted: a reconfiguration changes it as its other mount shows, not a
+/// tmpfs mounted later where the first was, and with no mount left succeeds
+/// too (Linux 7.4, the guest `fspick-gone`).
+#[test]
+fn a_picked_context_keeps_its_superblock_past_its_mount() {
+    const UMOUNT2: u64 = 166;
+    const MS_BIND: u64 = 4096;
+    let (a, b) = ("/tmp/picked-a", "/tmp/picked-b");
+    let mut e = Env::new();
+    for dir in ["/tmp", a, b] {
+        let dir = e.put(dir);
+        e.call(MKDIR, [dir, 0o755, 0, 0, 0, 0]);
+    }
+    let (at_a, at_b, tmpfs) = (e.put(a), e.put(b), e.put("tmpfs"));
+    let mount = |e: &mut Env| e.call(MOUNT, [tmpfs, at_a, tmpfs, 0, 0, 0]);
+    assert_eq!(mount(&mut e), 0);
+    assert_eq!(e.call(MOUNT, [at_a, at_b, 0, MS_BIND, 0, 0]), 0);
+    let before = e.blocks(b);
+    let picked = e.fspick(a, 0);
+    assert!(picked >= 0, "{picked}");
+    assert_eq!(e.call(UMOUNT2, [at_a, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(mount(&mut e), 0);
+    assert_eq!(e.fsconfig(picked, 1, Some("size"), Some("64k")), 0);
+    assert_eq!(e.fsconfig(picked, 7, None, None), 0);
+    assert_eq!(e.fsconfig(picked, 7, None, None), 0);
+    assert_eq!(e.blocks(b), 16);
+    assert_eq!(e.blocks(a), before);
+    // With no mount of it left.
+    assert_eq!(e.call(UMOUNT2, [at_b, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(e.fsconfig(picked, 1, Some("size"), Some("32k")), 0);
+    assert_eq!(e.fsconfig(picked, 7, None, None), 0);
+    assert_eq!(e.fsconfig(picked, 7, None, None), 0);
+    assert_eq!(e.blocks(a), before);
+    e.close(picked);
+}

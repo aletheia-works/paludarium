@@ -2444,10 +2444,7 @@ still follow 7.0 and are moving to master
   directory in a proc file system that `mount` made on `/proc`. Made at
   another place, such a mount shows there, but not by way of `self` or
   `thread-self` for a file of the caller's, nor once `pivot_root` or a move
-  makes the place `/proc`. A context `fspick` gives cannot reconfigure
-  (`EINVAL`) once
-  the mount it was picked at is unmounted, though its superblock is mounted
-  elsewhere, where Linux's holds the superblock itself (in progress). Not
+  makes the place `/proc`. Not
   supported either is an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
   `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
   The extended attributes of what a `cwd`, `root` or `map_files` link of `/proc`

@@ -4330,7 +4330,9 @@ kernel.
   descriptor keeps the detached mount until its last close
   (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock,
   the kernel's own `/proc` and `/dev` too
-  (`EINVAL` anywhere but its root), whose `FSCONFIG_CMD_RECONFIGURE`
+  (`EINVAL` anywhere but its root), which it keeps once that mount is
+  unmounted: it then changes the superblock as its other mounts show it, and
+  not a file system mounted later where the first was. Its `FSCONFIG_CMD_RECONFIGURE`
   changes the flags named and the options of a tmpfs or of `/dev` as
   `MS_REMOUNT` does (`EPERM`
   without `CAP_SYS_ADMIN` over the superblock's user namespace, which also

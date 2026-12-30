@@ -39,7 +39,7 @@ static void ask(const char *name, int dir, const char *path, int flags) {
     puts("");
 }
 static void ask_links(const char *of) {
-    static const char *const names[] = {"exe", "cwd", "root", "fd/20", "fd/21", "fd/22", "map_files/10000000-10001000"};
+    static const char *const names[] = {"exe", "cwd", "root", "fd/20", "fd/21", "fd/22", "map_files/10000000-10001000", "map_files/10002000-10003000"};
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
         char path[96];
         snprintf(path, sizeof path, "/proc/%s/%s", of, names[i]);
@@ -90,6 +90,10 @@ static int holder(const char *root) {
     int data = open(PLACE "/data", O_RDONLY);
     if (data < 0 || mmap((void *)MAPPED, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, data, 0) == MAP_FAILED) fail("map");
     close(data);
+    /* One that may be run, for what a mount that runs nothing says of it. */
+    int program = open(PLACE "/program", O_RDONLY);
+    if (program < 0 || mmap((void *)(MAPPED + 0x2000), 4096, PROT_READ, MAP_PRIVATE | MAP_FIXED, program, 0) == MAP_FAILED) fail("map");
+    close(program);
     hold_files(PLACE);
     if (chdir(PLACE)) fail("chdir");
     if (*root == 'r' && chroot(PLACE)) fail("chroot");

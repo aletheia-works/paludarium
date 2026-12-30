@@ -566,9 +566,9 @@ still follow 7.0 and are moving to master
   program's own file, but asks a mount found by the program's path, where
   Linux asks the one it was run from. So once a mount covers that path, or the
   program's mount is detached, `statfs` may describe another file system, and
-  `access` with `X_OK` and an exec may be refused for the `noexec` of a bind
-  mount of the same file, and `access` with `W_OK` as such a mount is
-  read-only. The mount ID `statx` gives a program run through a bind mount is
+  an exec may be refused for the `noexec` of a bind mount of the same file.
+  `access` asks the mount the program's file was opened on, and the path's
+  only for a program whose file did not open. The mount ID `statx` gives a program run through a bind mount is
   that of the first mount of its file system, and `statx` gives neither the
   file's inode flags nor whether it is a mount's root. Landlock checks an
   open by the link, as by one in `/proc/<pid>/fd`, at the link in `/proc`, not

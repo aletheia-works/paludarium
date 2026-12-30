@@ -2320,7 +2320,7 @@ pub(super) fn link(task: &Task, entry: TaskEntry) -> Option<Result<Vec<u8>, Errn
 }
 /// The mount the task's working directory, for `cwd`, or its root, for
 /// `root`, is on ([`super::FilesView::on_mount`]).
-pub(super) fn on_mount(task: &Task, entry: TaskEntry) -> Option<paludarium_vfs::HeldMount> {
+pub(super) fn on_mount(task: &Task, entry: TaskEntry) -> super::OnMount {
     task.public.files.on_mount(entry == TaskEntry::Root)
 }
 /// Whether the task's working directory, for `cwd`, or its root, for

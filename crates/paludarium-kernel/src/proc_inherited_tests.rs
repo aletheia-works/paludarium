@@ -919,6 +919,55 @@ fn access_goes_by_that_mount_below_another_and_in_another_namespace() {
         writes(&mut e, &links(&pid.to_string(), theirs), answers.1);
     }
 }
+/// A root stays on the mount it is on as its process takes a copy of the
+/// mount namespace, with another mount on that place since; and a process
+/// that enters a mount namespace has that one's root, on its mount.
+#[test]
+fn access_by_a_root_goes_by_its_mount_in_a_new_namespace() {
+    const CHROOT: u64 = 161;
+    const UNSHARE: u64 = 272;
+    const SETNS: u64 = 308;
+    const REMOUNT: u64 = 0x1020;
+    let mut e = Env::new();
+    let (mut other, pid) = child(&mut e);
+    let root = format!("/proc/{pid}/root");
+    assert_eq!(other.on(CHROOT, "/tmp/m", [0, 0]), 0);
+    assert_eq!(e.mount("/tmp/m", 1), 0);
+    assert_eq!(e.on(ACCESS, &root, [2, 0]), 0);
+    assert_eq!(other.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
+    assert_eq!(e.on(ACCESS, &root, [2, 0]), 0);
+    // Into the first namespace again, from a root on a read-only mount.
+    let mut e = Env::new();
+    let (mut other, pid) = child(&mut e);
+    let root = format!("/proc/{pid}/root");
+    let namespace = open(&mut other, "/proc/self/ns/mnt", 0);
+    assert_eq!(other.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
+    assert_eq!(other.mount("/tmp/m", REMOUNT | 1), 0);
+    assert_eq!(other.on(CHROOT, "/tmp/m", [0, 0]), 0);
+    assert_eq!(e.on(ACCESS, &root, [2, 0]), -30);
+    assert_eq!(other.call(SETNS, [namespace, 0x2_0000, 0, 0, 0]), 0);
+    assert_eq!(e.on(ACCESS, &root, [2, 0]), 0);
+}
+/// A mapping of a memfd is on no mount of a namespace: a read-only root
+/// does not refuse to write it.
+#[test]
+fn access_by_a_memfds_mapping_asks_no_mount() {
+    const MMAP: u64 = 9;
+    const FTRUNCATE: u64 = 77;
+    const MEMFD_CREATE: u64 = 319;
+    let mut e = Env::new();
+    let name = e.put(0, "x");
+    let memfd = e.call(MEMFD_CREATE, [name, 0, 0, 0, 0]);
+    assert!(memfd >= 0, "{memfd}");
+    assert_eq!(e.call(FTRUNCATE, [memfd as u64, 0x1000, 0, 0, 0]), 0);
+    let mapped = e.call6(MMAP, [0, 0x1000, 3, 1, memfd as u64, 0]);
+    assert!(mapped > 0, "{mapped}");
+    let path = format!("/proc/self/map_files/{mapped:x}-{:x}", mapped + 0x1000);
+    assert_eq!(e.on(ACCESS, &path, [2, 0]), 0);
+    assert_eq!(e.mount("/", 0x21), 0);
+    assert_eq!(e.on(ACCESS, "/tmp", [2, 0]), -30);
+    assert_eq!(e.on(ACCESS, &path, [2, 0]), 0);
+}
 /// An `fdinfo` held open and read again shows each change at once, as one
 /// opened now does: whatever of its number, the description and the file's own
 /// kind changed, nothing of an earlier read is left.

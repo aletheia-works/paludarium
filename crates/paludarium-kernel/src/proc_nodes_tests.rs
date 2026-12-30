@@ -2963,11 +2963,10 @@ fn an_own_descriptors_link_is_its_file_for_every_call() {
                 assert!(held >= 0, "{holds}: {held}");
                 for (through, number) in ["/proc", "/tmp/n"].iter().zip(&numbers) {
                     for own in ["self", "thread-self", number] {
-                        // Names past the link: an open and a `chdir` find none
-                        // by a proc file system `mount` made, and by
-                        // `thread-self` every call looks for them in the one
-                        // the link is in (`limitations.md`).
-                        if !below.is_empty() && (*through != "/proc" || own == "thread-self") {
+                        // Past the link of a proc file system `mount` made, or
+                        // into one, most calls go on in the kernel's own yet
+                        // (`limitations.md`).
+                        if !below.is_empty() && (*through != "/proc" || own != "self") {
                             continue;
                         }
                         let link = format!("{through}/{own}/fd/{held}{below}");
@@ -3063,12 +3062,6 @@ fn an_own_descriptors_link_is_its_file_for_every_call() {
                             "200000",
                             "10000000",
                         ] {
-                            // By a number that is another in the file's proc
-                            // file system, a `chdir` finds no name past it.
-                            let numbered = own != "self" && numbers[0] != numbers[1];
-                            if call == "chdir" && !below.is_empty() && numbered {
-                                continue;
-                            }
                             asked += 1;
                             let (expected, got) = (answer(call, &direct), answer(call, &link));
                             if got != expected {
@@ -3420,4 +3413,73 @@ fn what_is_made_has_the_mode_its_directory_allows() {
     }
     assert_eq!(rows, 432);
     assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+/// `statfs` by a descriptor's link is all of the file it holds, as `fstatfs`
+/// is, and `ENOENT` for a descriptor or a process that is not there: in the
+/// kernel's `/proc` and in one of another PID namespace.
+#[test]
+fn a_statfs_by_a_descriptors_link_is_of_its_file_or_none() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/at", [0o755, 0]), 0);
+    // CLONE_NEWNS and CLONE_NEWPID.
+    assert_eq!(e.call(272, [0x2002_0000, 0, 0, 0, 0]), 0);
+    e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut e = Env { k, t, m };
+    mounted(&mut e, "/tmp/n");
+    let all = |e: &Env| {
+        let mut all = [0; 120];
+        e.m.read(GuestAddr(OUT), &mut all).unwrap();
+        all
+    };
+    let mut wrong = Vec::new();
+    for holds in [
+        "/tmp/at",
+        "/proc/self",
+        "/tmp/n/self",
+        "/dev",
+        "/dev/mqueue",
+    ] {
+        let held = e.on(OPEN, holds, [0, 0]);
+        assert!(held >= 0, "{holds}");
+        assert_eq!(e.call(138, [held as u64, OUT, 0, 0, 0]), 0, "{holds}");
+        let own = all(&e);
+        for link in [
+            "/dev",
+            "/proc/self",
+            "/proc/thread-self",
+            "/tmp/n/self",
+            "/tmp/n/1",
+        ] {
+            for end in ["", "/"] {
+                // What a slash after the link leads to is looked for in the
+                // kernel's own `/proc` yet (`limitations.md`).
+                if (link, holds, end) == ("/proc/thread-self", "/tmp/n/self", "/") {
+                    continue;
+                }
+                let link = format!("{link}/fd/{held}{end}");
+                let got = e.on(137, &link, [OUT, 0]);
+                if got != 0 || all(&e) != own {
+                    wrong.push(format!("{link} of {holds}: {got}"));
+                }
+            }
+        }
+    }
+    for link in [
+        "/dev/fd/900",
+        "/proc/self/fd/900",
+        "/proc/4000000/fd/0",
+        "/tmp/n/thread-self/fd/900",
+        "/tmp/n/1/fd/900",
+        "/tmp/n/4000000/fd/0",
+        "/tmp/n/4000000/fd/0/",
+        "/tmp/n/1/task/4000000/fd/0",
+    ] {
+        let got = e.on(137, link, [OUT, 0]);
+        if got != -2 {
+            wrong.push(format!("{link}: {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

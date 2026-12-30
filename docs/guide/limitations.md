@@ -2339,13 +2339,9 @@ still follow 7.0 and are moving to master
   kind is mounted on `/proc`, the names in it are looked for in the kernel's own
   (`ENOENT`), and `stat`, `chmod`, `chown` and `utimensat` of `/proc` itself reach
   the proc file system it covers.
-  After a `cwd`, `root` or descriptor link of the caller's own in a proc file
-  system that `mount` made, an open and a `chdir` find no name (`ENOENT`), and
-  `stat` takes what is in the kernel's own `/proc` past such a `cwd` for a file of
-  the one the link is in. A name after a descriptor's link by `thread-self`
-  (`/proc/thread-self/fd/N/uptime`) is looked for in the proc file system the
-  link is in, not in the file's, and a `chdir` finds none by the process's number
-  in `/proc` where the file's gives it another.
+  And a name or a slash after a `cwd` or descriptor link in `/proc` that
+  leads into such a file system (`/proc/self/fd/N/uptime`) goes on in the
+  kernel's own `/proc`.
 - **A mount on a file in a process's `net`**: nothing is mounted there
   (`ENOENT`), as in Linux master (eeecea75ece2), where Linux 7.0 without that
   fix mounts on it and loses the mount at the next lookup. A unit test checks

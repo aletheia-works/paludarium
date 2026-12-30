@@ -10525,22 +10525,31 @@ fn path_kind(c: &Context<'_>, p: &Route, follow: bool) -> u64 {
 /// descriptor's for a link in `fd`, the `mqueue` file system's, or that of
 /// the mounted directory holding it.
 fn path_statfs(c: &Context<'_>, p: &Route) -> Result<paludarium_host::FsStats, Errno> {
+    looked_statfs(c, p, linked_descriptor(c, p)?.as_ref())
+}
+/// [`path_statfs`] of `p`, for which [`linked_descriptor`] gave `linked`: it is
+/// not asked again, as the number may be another file's by now.
+fn looked_statfs(
+    c: &Context<'_>,
+    p: &Route,
+    linked: Option<&Descriptor>,
+) -> Result<paludarium_host::FsStats, Errno> {
+    if let Some(d) = linked {
+        return descriptor_statfs(c, d);
+    }
     Ok(if in_proc(p) {
-        // A link in `fd` leads to its descriptor's file; one for a
-        // descriptor not open is not there (`ENOENT`).
-        if let Some(d) = linked_descriptor(c, p)? {
-            descriptor_statfs(c, &d)?
-        } else {
-            match generated_stat(c, p, true)? {
-                // A namespace's link leads to its nsfs file.
-                Some((_, device, _)) if device == crate::namespaces::DEVICE => {
-                    pseudo_fs(NSFS_MAGIC)
-                }
-                Some(_) => pseudo_fs(PROC_SUPER_MAGIC),
-                None => {
-                    c.files.fs().metadata(p, true)?;
-                    pseudo_fs(PROC_SUPER_MAGIC)
-                }
+        // The link of a descriptor that was not found is not there, though
+        // its process may be by now.
+        if is_descriptor_link(c, p) {
+            return Err(Errno::ENOENT);
+        }
+        match generated_stat(c, p, true)? {
+            // A namespace's link leads to its nsfs file.
+            Some((_, device, _)) if device == crate::namespaces::DEVICE => pseudo_fs(NSFS_MAGIC),
+            Some(_) => pseudo_fs(PROC_SUPER_MAGIC),
+            None => {
+                c.files.fs().metadata(p, true)?;
+                pseudo_fs(PROC_SUPER_MAGIC)
             }
         }
     } else if let Some(name) = paludarium_vfs::normalize_path(p)
@@ -10555,7 +10564,7 @@ fn path_statfs(c: &Context<'_>, p: &Route) -> Result<paludarium_host::FsStats, E
     } else if let Some(entry) = crate::devices::entry(p) {
         let target = dev_followed(p, true);
         if target != *p {
-            return path_statfs(c, &target);
+            return looked_statfs(c, &target, None);
         }
         generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?;
         device_statfs(c, entry)?
@@ -12380,21 +12389,21 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         // statfs, fstatfs
         137 => {
             let (p, _) = looked_up_linked(c, (-100i32) as u64, a[0], true)?;
-            // A link in `/proc/self/fd` leads to its descriptor's file, on
-            // that file's mount: all of the answer is of the one look at it,
+            // A link in a process's `fd` leads to its descriptor's file, on
+            // that file's mount: all of the answer goes by the one look at it,
             // as the number may be another file's at the next.
-            let (stats, flags, device) = match linked_descriptor(c, &p)? {
-                Some(d) => {
-                    let stats = descriptor_statfs(c, &d)?;
-                    let flags = descriptor_statfs_flags(c, &d, &stats);
-                    (stats, flags, descriptor_device(c, &d))
-                }
-                None => {
-                    let stats = path_statfs(c, &p)?;
-                    // As one in `/dev` leads to `/proc` (`/dev/fd`).
-                    let flags = mount_statfs_flags(c, &stats, &dev_followed(&p, true), false);
-                    (stats, flags, watched_device(c, &p, true))
-                }
+            let linked = linked_descriptor(c, &p)?;
+            let stats = looked_statfs(c, &p, linked.as_ref())?;
+            let (flags, device) = match &linked {
+                Some(d) => (
+                    descriptor_statfs_flags(c, d, &stats),
+                    descriptor_device(c, d),
+                ),
+                // As one in `/dev` leads to `/proc` (`/dev/fd`).
+                None => (
+                    mount_statfs_flags(c, &stats, &dev_followed(&p, true), false),
+                    watched_device(c, &p, true),
+                ),
             };
             write_statfs(c, a[1], stats, device, flags)
         }
@@ -18817,6 +18826,14 @@ fn task_path(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::TaskPath> {
     }
     Some(found)
 }
+/// Whether `path` reads as the link of a descriptor of a task that
+/// [`task_path`] finds, or would if it were there.
+fn is_descriptor_link(c: &Context<'_>, path: &[u8]) -> bool {
+    let shown = |id| shown_number(id).unwrap_or(0);
+    let (own, own_tid) = (shown(c.process.pid), shown(c.tid));
+    crate::proc::task_path(path, own, own_tid, own_as_another(c, path, own))
+        .is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Descriptor(_)))
+}
 /// [`crate::proc::dentry`] for the reading thread, its numbers taken as
 /// [`task_path`] takes them.
 fn dentry(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::Dentry> {
@@ -19659,9 +19676,8 @@ fn generated_stat_entered(
     generated_directories_on_the_way(c, path, true)?;
     let stat = generated_stat_of_last_entered(c, path, follow, entered)?;
     Ok(stat.map(|(stat, device, mode)| {
-        // The device is of the right proc file system already: for a file that a
-        // descriptor's link leads to that of the file, which may be another than
-        // the path's, and for what a `cwd` or `root` link leads to the path's.
+        // The device is of the proc file system the file is in already, which
+        // for one that a link leads to may be another than the path's.
         let stat = crate::proc_nodes::changed(c.files, path, !follow, stat);
         (stat, device, mode)
     }))

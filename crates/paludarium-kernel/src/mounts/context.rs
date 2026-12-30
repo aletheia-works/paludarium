@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
-use paludarium_vfs::{NewTmpfs, Target, mount_flags as mnt};
+use paludarium_vfs::{NewTmpfs, mount_flags as mnt};
 
 use super::bpffs::{self, Bpffs};
 use super::devptsfs::{self, Devpts};
@@ -87,8 +87,8 @@ enum Purpose {
         options: Options,
         made: Option<Made>,
     },
-    /// The superblock `picked` (`FS_CONTEXT_FOR_RECONFIGURE`), of type `kind`,
-    /// which the context keeps whatever becomes of the mount it was picked
+    /// The superblock `picked` (`FS_CONTEXT_FOR_RECONFIGURE`), which the
+    /// context keeps and changes whatever becomes of the mount it was picked
     /// at, and the options asked of it, a proc file system's own in `proc` and a
     /// devpts's in `pts`. `held` keeps the mount table of the
     /// namespace `FSMOUNT_NAMESPACE` made, and is never read: it only keeps
@@ -96,7 +96,6 @@ enum Purpose {
     /// ended, as Linux's context holds the superblock.
     Reconfigure {
         picked: paludarium_vfs::SuperHeld,
-        kind: &'static str,
         asked: Box<Tmpfs>,
         proc: Box<Procfs>,
         pts: Box<Devpts>,
@@ -361,9 +360,9 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
     if !target.root {
         return Err(Errno::EINVAL);
     }
+    let picked = c.files.namespaced().held(target.id).ok_or(Errno::EINVAL)?;
     let purpose = Purpose::Reconfigure {
-        picked: target.superblock,
-        kind: target.kind,
+        picked,
         asked: Box::new(Tmpfs::fresh(c, None)),
         proc: Box::new(Procfs::fresh(None)),
         pts: Box::default(),
@@ -497,7 +496,7 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Dev(_),
                     ..
                 } => super::DEVTMPFS,
-                Purpose::Reconfigure { kind, .. } => kind,
+                Purpose::Reconfigure { picked, .. } => picked.kind,
             };
             let parsed = match &mut state.purpose {
                 Purpose::Mount {
@@ -664,11 +663,7 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
     else {
         return Err(EBUSY);
     };
-    // No mount of it is left anywhere: nothing shows what it becomes.
-    let Some(found) = c.files.namespaced().target_sharing(picked) else {
-        state.phase = Phase::AwaitingReconf;
-        return Ok(0);
-    };
+    let found = picked.clone();
     if !over_superblock(c, &found) {
         state.phase = Phase::Failed;
         return Err(Errno::EPERM);
@@ -700,7 +695,7 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
 /// devpts's in `pts`).
 fn changed(
     c: &Context<'_>,
-    found: &Target,
+    found: &paludarium_vfs::SuperHeld,
     (asked, proc, pts): (&Tmpfs, Option<&Procfs>, Option<&Devpts>),
     mask: u64,
 ) -> Result<(), Refused> {
@@ -709,7 +704,7 @@ fn changed(
     }
     let read_only = (mask & MS_RDONLY != 0).then_some(asked.sb_set & MS_RDONLY != 0);
     let asked_of = (asked, proc, pts);
-    reconfigure_superblock(c, found, asked_of, read_only, mask, asked.sb_set, None)
+    reconfigure_superblock(c, found, None, asked_of, read_only, mask, asked.sb_set)
 }
 
 /// `fsmount(fs_fd, flags, attr_flags)`, as Linux master's: the flags
@@ -848,10 +843,9 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     };
     // `vfs_clean_context`: the context now reconfigures the new mount's
     // superblock.
-    let new = c.files.namespaced().target_of(id).ok_or(Errno::EINVAL)?;
+    let picked = c.files.namespaced().held(id).ok_or(Errno::EINVAL)?;
     state.purpose = Purpose::Reconfigure {
-        picked: new.superblock,
-        kind: new.kind,
+        picked,
         asked: Box::new(Tmpfs::fresh(c, None)),
         proc: Box::new(Procfs::fresh(None)),
         pts: Box::default(),

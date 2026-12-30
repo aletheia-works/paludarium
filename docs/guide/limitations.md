@@ -2498,9 +2498,7 @@ still follow 7.0 and are moving to master
   proc file system, and sysfs and the kernel's own devtmpfs again, as `mount` does,
   and logs no message but those of its parameters and of a
   reconfiguration; one of a superblock from start-up
-  takes only the common flags (`ro`, `sync`, ...). A context keeps its
-  superblock by its mount, so once that mount is gone its reconfiguration is
-  `EINVAL`, where Linux's keeps the superblock. A detached tree from
+  takes only the common flags (`ro`, `sync`, ...). A detached tree from
   `open_tree` belongs to the table of the mount namespace it was made in,
   where Linux gives it an anonymous namespace of its own: after an
   `unshare(CLONE_NEWNS)` its descriptor no longer reaches it, and only a

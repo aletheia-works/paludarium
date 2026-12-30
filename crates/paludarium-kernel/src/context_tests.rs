@@ -908,12 +908,15 @@ fn a_context_clears_the_flags_it_named_before() {
 
 /// A picked context keeps its superblock once the mount it was picked at is
 /// unmounted: a reconfiguration changes it as its other mount shows, not a
-/// tmpfs mounted later where the first was, and with no mount left succeeds
-/// too (Linux 7.4, the guest `fspick-gone`).
+/// tmpfs mounted later where the first was, and with no mount left changes it
+/// and refuses as with one (Linux 7.4, the guest `fspick-gone`).
 #[test]
 fn a_picked_context_keeps_its_superblock_past_its_mount() {
     const UMOUNT2: u64 = 166;
+    const FSTATFS: u64 = 138;
     const MS_BIND: u64 = 4096;
+    const MNT_DETACH: u64 = 2;
+    const O_DIRECTORY: u64 = 0o200_000;
     let (a, b) = ("/tmp/picked-a", "/tmp/picked-b");
     let mut e = Env::new();
     for dir in ["/tmp", a, b] {
@@ -934,11 +937,19 @@ fn a_picked_context_keeps_its_superblock_past_its_mount() {
     assert_eq!(e.fsconfig(picked, 7, None, None), 0);
     assert_eq!(e.blocks(b), 16);
     assert_eq!(e.blocks(a), before);
-    // With no mount of it left.
-    assert_eq!(e.call(UMOUNT2, [at_b, 0, 0, 0, 0, 0]), 0);
+    // With no mount of it left, as a directory opened on it shows.
+    let dir = e.call(OPEN, [at_b, O_DIRECTORY, 0, 0, 0, 0]);
+    assert!(dir >= 0, "{dir}");
+    assert_eq!(e.call(UMOUNT2, [at_b, MNT_DETACH, 0, 0, 0, 0]), 0);
     assert_eq!(e.fsconfig(picked, 1, Some("size"), Some("32k")), 0);
     assert_eq!(e.fsconfig(picked, 7, None, None), 0);
-    assert_eq!(e.fsconfig(picked, 7, None, None), 0);
+    assert_eq!(e.call(FSTATFS, [dir as u64, BUF, 0, 0, 0, 0]), 0);
+    assert_eq!(e.m.read_u64(GuestAddr(BUF + 16)).unwrap(), 8);
     assert_eq!(e.blocks(a), before);
+    // What a reconfiguration refuses it refuses there too, and fails.
+    assert_eq!(e.fsconfig(picked, 0, Some("dirsync"), None), 0);
+    assert_eq!(e.fsconfig(picked, 7, None, None), -22);
+    assert_eq!(e.fsconfig(picked, 7, None, None), -16);
+    e.close(dir);
     e.close(picked);
 }

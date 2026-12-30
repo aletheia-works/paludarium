@@ -2,10 +2,12 @@
    unmounted. Each line picks a tmpfs or a proc file system at one of two
    mounts of it, or at its only mount, unmounts the picked mount, plainly or
    with MNT_DETACH, and then asks the context to make the file system
-   read-only, or to change an option of its own, twice. It tells what each
-   call gave, and what the mount that is left shows: its options and its
-   superblock's in /proc/self/mountinfo, and whether a file can be made in
-   it. The mounts are in a mount namespace of the guest's own, under a tmpfs
+   read-only, or to change an option of its own, or for a flag no
+   reconfiguration takes, twice. It tells what each call gave, and what the
+   mount that is left shows: its options and its superblock's in
+   /proc/self/mountinfo, and whether a file can be made in it; and where only
+   a directory opened on the picked mount is left of it, what `fstatfs` of
+   that tells. The mounts are in a mount namespace of the guest's own, under a tmpfs
    on /tmp. No ID is printed. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -15,6 +17,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #define COUNT(a) (int)(sizeof(a) / sizeof *(a))
@@ -60,6 +63,7 @@ static const struct { const char *name, *type, *key, *value; } asks[] = {
     {"tmpfs size", "tmpfs", "size", "64k"},
     {"tmpfs mode", "tmpfs", "mode", "0700"},
     {"tmpfs unknown", "tmpfs", "bogus", "1"},
+    {"tmpfs dirsync", "tmpfs", "dirsync", NULL},
     {"proc ro", "proc", "ro", NULL},
     {"proc hidepid", "proc", "hidepid", "2"},
 };
@@ -70,12 +74,14 @@ static const struct { const char *name; int bound, at_bind; } places[] = {
     {"first of two", 1, 0},
     {"bind of two", 1, 1},
 };
-static const struct { const char *name; int flags, again; } ends[] = {
-    {"stays", -1, 0},
-    {"umount", 0, 0},
-    {"detach", MNT_DETACH, 0},
+static const struct { const char *name; int flags, again, held; } ends[] = {
+    {"stays", -1, 0, 0},
+    {"umount", 0, 0, 0},
+    {"detach", MNT_DETACH, 0, 0},
     /* Another file system of the type is mounted where the first was. */
-    {"umount, new there", 0, 1},
+    {"umount, new there", 0, 1, 0},
+    /* A directory opened on the picked mount is all that is left of it. */
+    {"detach, held", MNT_DETACH, 0, 1},
 };
 
 static void one(int ask, int place, int end) {
@@ -90,6 +96,7 @@ static void one(int ask, int place, int end) {
     if (places[place].bound) printf(" bind=%d", e(mount(a, b, NULL, MS_BIND, NULL)));
     int context = syscall(FSPICK, AT_FDCWD, picked, 0);
     printf(" fspick=%d", e(context));
+    int held = ends[end].held ? open(picked, O_RDONLY | O_DIRECTORY) : -1;
     if (ends[end].flags >= 0) printf(" umount=%d", e(umount2(picked, ends[end].flags)));
     if (ends[end].again) printf(" mount=%d", e(mount("none", picked, asks[ask].type, 0, NULL)));
     long set = asks[ask].value
@@ -99,6 +106,13 @@ static void one(int ask, int place, int end) {
     printf(" reconfigure=%d", e(syscall(FSCONFIG, context, RECONFIGURE, NULL, NULL, 0)));
     printf(" again=%d", e(syscall(FSCONFIG, context, RECONFIGURE, NULL, NULL, 0)));
     close(context);
+    if (held >= 0) {
+        /* A tmpfs's blocks before come of the machine's memory. */
+        struct statfs fs;
+        if (fstatfs(held, &fs)) printf(" fstatfs=%d", errno);
+        else printf(" held: %s%s", fs.f_flags & ST_RDONLY ? "ro" : "rw", fs.f_blocks == 16 ? ", 16 blocks" : "");
+        close(held);
+    }
     shown(a);
     shown(b);
     if (!strcmp(asks[ask].type, "tmpfs")) {

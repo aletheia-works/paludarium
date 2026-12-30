@@ -31,13 +31,20 @@ static void need(long r, const char *what) {
 // New names of 256 bytes: in a directory, in one on a read-only mount, in one
 // that is not there, below a file, in a directory only root may search, with a
 // slash after it, and by l, a link to /proc/self/cwd; and a name that can be made
-// beside each of the first two.
+// beside each of the first two (the last two places).
 static char in_b[2 + 256 + 1] = "b/", in_ro[3 + 256 + 1] = "ro/";
 static char in_none[5 + 256 + 1] = "none/", in_file[5 + 256 + 1] = "file/";
 static char in_closed[7 + 256 + 1] = "closed/", slash[2 + 256 + 2] = "b/";
 static char by_link[4 + 256 + 1] = "l/b/";
-static const char *const places[] = {in_b,  in_ro,   in_none, in_file, in_closed,
-                                     slash, by_link, "b/new", "ro/new"};
+// What is wrong on the way, after a symbolic link (s leads to b, f to the file,
+// gone nowhere), a dot and two dots.
+static char link_none[7 + 256 + 1] = "s/none/", link_file[2 + 256 + 1] = "f/";
+static char link_gone[5 + 256 + 1] = "gone/", link_in[2 + 256 + 1] = "s/";
+static char dot_none[7 + 256 + 1] = "./none/", dots_none[10 + 256 + 1] = "b/../none/";
+static char dots_file[10 + 256 + 1] = "b/../file/", dots_in[7 + 256 + 1] = "b/../b/";
+static const char *const places[] = {in_b,      in_ro,     in_none,   in_file,   in_closed, slash,
+                                     by_link,   link_none, link_file, link_gone, link_in,   dot_none,
+                                     dots_none, dots_file, dots_in,   "b/new",   "ro/new"};
 
 static void change(int fd, int flag) {
     int now = 0;
@@ -133,6 +140,14 @@ int main(int argc, char **argv) {
     memset(slash + 2, 'x', 256);
     slash[2 + 256] = '/';
     memset(by_link + 4, 'x', 256);
+    memset(link_none + 7, 'x', 256);
+    memset(link_file + 2, 'x', 256);
+    memset(link_gone + 5, 'x', 256);
+    memset(link_in + 2, 'x', 256);
+    memset(dot_none + 7, 'x', 256);
+    memset(dots_none + 10, 'x', 256);
+    memset(dots_file + 10, 'x', 256);
+    memset(dots_in + 7, 'x', 256);
     if (argc > 3) {
         int protect = open("/proc/sys/fs/protected_hardlinks", O_WRONLY);
         need(protect, "open protected_hardlinks");
@@ -147,6 +162,9 @@ int main(int argc, char **argv) {
     need(mkdir("b", 0777), "mkdir b");
     need(mkdir("closed", 0700), "mkdir closed");
     need(symlink("/proc/self/cwd", "l"), "symlink l");
+    need(symlink("b", "s"), "symlink s");
+    need(symlink("file", "f"), "symlink f");
+    need(symlink("nowhere", "gone"), "symlink gone");
     int fd = open("file", O_CREAT | O_EXCL | O_WRONLY, 0644);
     need(fd, "file");
     close(fd);

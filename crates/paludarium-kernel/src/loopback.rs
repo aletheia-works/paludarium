@@ -330,6 +330,13 @@ impl Link {
             waits
         })
     }
+    /// Whether `side`'s socket has closed and its end has reached the other
+    /// side: what it still sends is its hold's, which is no socket's
+    /// (`tcp_time_wait`).
+    pub(crate) fn held(&self, side: usize) -> bool {
+        self.ended[side].load(Ordering::SeqCst) != NOT_ENDED
+            && self.streams[side].upgrade().is_none_or(|own| gone(&own))
+    }
     /// When an open socket on `side`, which ended the connection first,
     /// gives its port up: 60 seconds after the other side's end reached it,
     /// as Linux's `tcp_fin` in `FIN_WAIT2` hands the port to a `TIME_WAIT`

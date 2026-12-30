@@ -3115,6 +3115,38 @@ fn a_listener_s_filter_sees_the_client_s_ttl_from_the_first() {
         assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
     }
 }
+/// A side that closed, once its end is acknowledged, answers the other's
+/// end as its hold in `TIME_WAIT` does, which is no socket's: with the
+/// don't fragment bit, whatever its `IP_MTU_DISCOVER` was.
+#[test]
+fn a_closed_side_s_last_acknowledgement_may_not_be_fragmented() {
+    for mode in [0u32, 1, 3, 5] {
+        let mut f = network_fixture(&[]);
+        let (listener, port) = loopback_listener(&mut f, 8);
+        let client = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &mode.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [client, 0, 10, DATA + 0x200, 4, 0]), 0);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(f.ret(42, [client, DATA + 0x100, 16, 0, 0, 0]), 0);
+        let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+        assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(f.ret(0, [server, DATA, 16, 0, 0, 0]), 0);
+        // Only a packet with the bit passes from here on.
+        let at = (-0x10_0000i32) as u32 + 6;
+        let code = [
+            (0x30, 0, 0, at),
+            (0x45, 0, 1, 0x40),
+            (0x06, 0, 0, 0xffff),
+            (0x06, 0, 0, 0),
+        ];
+        classic_filter(&mut f, server, &code);
+        assert_eq!(f.ret(48, [server, 1, 0, 0, 0, 0]), 0);
+        // `TCP_CLOSE`, as its end was acknowledged; else `TCP_LAST_ACK`.
+        assert_eq!(tcp_info(&mut f, server, 1).1[0], 7, "{mode}");
+    }
+}
 /// A request's last acknowledgement, here data, that finds its listener's
 /// queue full is dropped and counted (`ListenOverflows`, `ListenDrops`,
 /// the listener's `sk_drops`), and the request opens with what comes once

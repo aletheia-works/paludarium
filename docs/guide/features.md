@@ -9417,7 +9417,8 @@ kernel.
     `__ip_append_data` or `__ip6_append_data` puts it in pages (past
     `SKB_MAX_ALLOC` with the headers and the room they reserve), when it is
     the UDP header's.
-  - The IPv4 header has `IP_TOS`, `DF`, the TTL of `IP_TTL`, else of its
+  - The IPv4 header has `IP_TOS`, `DF` and the ID as `IP_MTU_DISCOVER`
+    says (path MTU, below), the TTL of `IP_TTL`, else of its
     route's `hoplimit` metric, else `net.ipv4.ip_default_ttl`, and a
     connected socket's IDs from the random one `connect` gives (else a
     random one); the IPv6 header the hop limit of `IPV6_UNICAST_HOPS`, else
@@ -10994,22 +10995,20 @@ one only with an `--allow-net`.
   `INTERFACE` a datagram longer than one packet of its device's MTU is
   `EMSGSIZE`, as is any IPv6 one with `IPV6_DONTFRAG`, of the socket or of
   a `sendmsg`'s control message; with the others it goes in fragments.
-  `IPV6_MTU` (0, or 1280 and more) makes the packets of IPv6 datagrams
-  shorter. An IPv4 packet that a socket filter or a transmit stamp shows
+  An IPv4 packet that a socket filter or a transmit stamp shows
   has the don't fragment bit as Linux sets it: a datagram's with `DO` and
   `PROBE`, and with `WANT` where it goes in one packet; a TCP segment's
-  with `DO` and `WANT`; a SYN-ACK's always. A segment with it, or a
-  datagram that may not be fragmented, has an ID of 0, as in Linux master
-  (`ip_select_ident_segs`). `IP_MTU` and `IPV6_MTU` read the MTU of the
-  route a connected socket keeps (at most 65,535 for IPv4), and are
-  `ENOTCONN` where it keeps none.
+  with `DO` and `WANT`; always a SYN-ACK's, and what a side that closed
+  sends once its end is acknowledged. A segment with it, or a datagram that
+  may not be fragmented, has an ID of 0, as in Linux master
+  (`ip_select_ident_segs`).
 - **UDP segments**: `UDP_SEGMENT`, of the socket or of a `sendmsg`'s
   control message (a `u16`, which goes over the socket's), cuts a datagram
   longer than it into segments of that size, the last shorter. It goes as
   one packet, all its bytes in the thread's page fragment, and the
   loopback and a veth pair carry it whole; a corked one keeps its first
   send's size. As it goes, `EMSGSIZE` refuses a segment that with its
-  headers is longer than the route's MTU or `IPV6_MTU`, and `EINVAL` more than 128
+  headers is longer than the route's MTU, and `EINVAL` more than 128
   segments. A socket without `UDP_GRO` reads each segment as a datagram of
   its own; one with it reads the datagram whole, with a `SOL_UDP`
   `UDP_GRO` control message giving the segments' size. A datagram sent

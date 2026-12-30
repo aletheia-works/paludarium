@@ -981,15 +981,6 @@ impl Network {
             from,
         })
     }
-    /// The MTU of the device a packet to `route` goes out through. The host
-    /// tells none of its own: an Ethernet's.
-    fn path_mtu(&self, route: Dest) -> usize {
-        match route {
-            Dest::Here(_) | Dest::Rejected => arrival::LO_MTU,
-            Dest::Veth(index, _) => self.veth_link(index).1,
-            Dest::Away => 1500,
-        }
-    }
     /// Whether a packet through `oif` (any for 0) takes the route `kept` at
     /// `now` (`ip6_dst_check`, `ip6_sk_dst_check`).
     fn takes_kept6(&self, kept: &Kept6, oif: u32, now: Option<u64>) -> bool {
@@ -3001,9 +2992,8 @@ enum Step<'a> {
     /// more ([`Cork`]).
     Cork(&'a [u8]),
     /// Sends what waited, which its first send checked and copied: its
-    /// page, how many sends made it, and the size of its segments and the
-    /// longest packet it goes in.
-    Push(&'a [u8], Option<Arc<PageHold>>, u32, (u16, usize)),
+    /// page, how many sends made it, and the size of its segments.
+    Push(&'a [u8], Option<Arc<PageHold>>, u32, u16),
 }
 /// What a socket counts of its changes itself, together, as each look at an
 /// idle UDP socket reads both.
@@ -3081,8 +3071,6 @@ struct State {
     old_peer: Option<IpAddr>,
     /// A connected IPv6 socket's route, which its sends take while it holds.
     kept6: Option<Kept6>,
-    /// The MTU of the route a connected datagram socket keeps.
-    path_mtu: Option<usize>,
     /// A UDP datagram corked by `MSG_MORE` or `UDP_CORK`, which later sends
     /// add to until one sends it (`up->pending`).
     cork: Option<Cork>,
@@ -3914,9 +3902,6 @@ struct Options {
     /// their way, one of `IP_PMTUDISC_DONT` (0) to `IP_PMTUDISC_OMIT` (5).
     mtu_discover: u8,
     mtu_discover6: u8,
-    /// `IPV6_MTU` (`frag_size`): the longest packet of an IPv6 datagram, 0
-    /// for its device's MTU.
-    fragment_size: u32,
     /// `IPV6_DONTFRAG`: an IPv6 datagram never goes in fragments.
     dont_fragment: bool,
     /// `IP_RECVTTL` and `IPV6_RECVHOPLIMIT`: a datagram comes with its TTL
@@ -3964,16 +3949,6 @@ struct Options {
 const WANT: u8 = 1;
 const DO: u8 = 2;
 impl Options {
-    /// The longest packet its datagrams go in out through a device of MTU
-    /// `device`, to an IPv6 address if `v6` (`cork->fragsize`): at most
-    /// `IP_MAX_MTU` or `IP6_MAX_MTU`.
-    fn packet_mtu(&self, v6: bool, device: usize) -> usize {
-        match self.fragment_size as usize {
-            _ if !v6 => device.min(65_535),
-            0 => device.min(65_575),
-            size => device.min(size),
-        }
-    }
     /// The most bytes a datagram in packets of at most `mtu` bytes holds,
     /// to an IPv6 address if `v6`: what one packet does where it may not go
     /// in fragments, as its way to discover the MTU says, or for IPv6
@@ -4075,7 +4050,6 @@ impl Default for Options {
             min_hopcount: 0,
             mtu_discover: WANT,
             mtu_discover6: WANT,
-            fragment_size: 0,
             dont_fragment: false,
             receive_ttl: false,
             receive_hops: false,
@@ -4551,42 +4525,11 @@ impl InetSocket {
             hub.changed();
         })
     }
-    /// The MTU of the route it keeps, which `IP_MTU` and `IPV6_MTU` give
-    /// (`__sk_dst_get`, `dst_mtu`), of an IPv4 one at most 65535; `None`
-    /// where it keeps none.
-    fn path_mtu(&self) -> Option<i32> {
-        let options = *self.options();
-        let s = self.lock();
-        let (peer, mtu) = if self.datagram {
-            (s.peer?, s.path_mtu?)
-        } else {
-            let (own, peer) = Self::ends(&s)?;
-            let mtu = if let Some((link, side)) = Self::joined(&s) {
-                self.network.veth_link(link.kept_route(side)?.0).1
-            } else if matches!(s.connection, Connection::Unconnected) {
-                return None;
-            } else {
-                let keys = Self::connecting(&s, peer, &options);
-                let to = SocketAddr::new(plain(peer.ip()), peer.port());
-                let through = (options.device, options.device != 0);
-                let route = self.network.route(to, Some(own), through, keys, self.now());
-                self.network.path_mtu(self.routed(to, route).ok()?)
-            };
-            (peer, mtu)
-        };
-        let most = if plain(peer.ip()).is_ipv4() {
-            65_535
-        } else {
-            mtu
-        };
-        i32::try_from(mtu.min(most)).ok()
-    }
     /// Lets the route it keeps go (`sk_dst_reset`): a connected datagram
     /// socket's, and a connection's on the guest's own networks until its
     /// next segment looks one up.
     fn drop_route(&self, s: &mut State) {
         s.kept6 = None;
-        s.path_mtu = None;
         if let Some((link, side)) = Self::joined(s) {
             link.drop_route(side);
         }
@@ -5999,7 +5942,6 @@ impl InetSocket {
                 s.old_peer = peer.map(|peer| peer.ip()).or(s.old_peer);
             }
             s.kept6 = None;
-            s.path_mtu = None;
             let bindings = State {
                 bound: s.bound.take(),
                 port_locked: s.port_locked,
@@ -6085,7 +6027,6 @@ impl InetSocket {
         let kept = self
             .network
             .kept6(route, to, source, through, keys, self.now());
-        let path_mtu = Some(self.network.path_mtu(route));
         match route {
             Dest::Here(to) => {
                 let from =
@@ -6095,7 +6036,6 @@ impl InetSocket {
                 s.bound = Some(name);
                 s.peer = Some(to);
                 s.kept6 = kept;
-                s.path_mtu = path_mtu;
                 corked_to(s, to);
             }
             // Out through a veth end, or into a rejecting route, from the
@@ -6124,7 +6064,6 @@ impl InetSocket {
                 s.bound = Some(name);
                 s.peer = Some(to);
                 s.kept6 = kept;
-                s.path_mtu = path_mtu;
                 corked_to(s, to);
             }
             Dest::Away => {
@@ -6149,7 +6088,6 @@ impl InetSocket {
                 // No route of the guest's networks to keep, nor the one an
                 // earlier connect kept (`ip6_datagram_dst_update`).
                 s.kept6 = None;
-                s.path_mtu = path_mtu;
             }
         }
         Ok(0)
@@ -6417,8 +6355,7 @@ impl InetSocket {
             return Ok(0);
         };
         let mut buffer = cork.buffer.take();
-        let packets = (cork.segment, cork.mtu);
-        let step = Step::Push(&cork.control, cork.page.clone(), cork.sends, packets);
+        let step = Step::Push(&cork.control, cork.page.clone(), cork.sends, cork.segment);
         let sent = self.send_datagram_out(
             (&cork.bytes, false, None),
             (Some(cork.to), None),
@@ -6611,15 +6548,13 @@ impl InetSocket {
         // that has one goes in a packet as long as any may be
         // (`IP_MAX_MTU`, `IP6_MAX_MTU`), and its device cuts it.
         let segment = match &step {
-            Step::Push(.., (segment, _)) => *segment,
+            Step::Push(.., segment) => *segment,
             _ => control.segment.unwrap_or(options.udp_segment),
         };
-        // The longest packet it goes in, out through a device of MTU `mtu`.
-        let carried = |v6: bool, mtu: usize| match (&step, segment, v6) {
-            (Step::Push(.., (_, mtu)), ..) => *mtu,
-            (_, 0, _) => options.packet_mtu(v6, mtu),
-            (_, _, false) => 65_535,
-            (_, _, true) => 65_575,
+        let carried = |v6: bool, mtu: usize| match (segment, v6) {
+            (0, _) => mtu,
+            (_, false) => 65_535,
+            (_, true) => 65_575,
         };
         // The most it holds then; what waited was checked as it was added.
         let dont_fragment = control.dont_fragment.unwrap_or(options.dont_fragment);
@@ -6694,9 +6629,6 @@ impl InetSocket {
                 (route, metric)
             }
         };
-        if connected {
-            s.path_mtu = Some(self.network.path_mtu(route));
-        }
         if let Dest::Veth(index, cast) = route {
             let v6 = plain_to.is_ipv6();
             if self.family == Family::V6 && options.v6_only && !v6 {
@@ -6752,10 +6684,9 @@ impl InetSocket {
                 ids,
                 (index, metric),
             );
-            sent.mtu = mtu;
             let marks = Self::marks(&mut s, &options, &control);
             Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
-            sent.segment = segments(segment, bytes.len(), v6, options.packet_mtu(v6, link_mtu))?;
+            sent.segment = segments(segment, bytes.len(), v6, link_mtu)?;
             sent.paged = segment != 0;
             if v6 {
                 flow.label = sent.label();
@@ -6953,11 +6884,9 @@ impl InetSocket {
                 ids,
                 (crate::netdev::LOOPBACK_INDEX, 0),
             );
-            sent.mtu = mtu;
             let marks = Self::marks(&mut s, &options, &control);
             Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
-            let packet = options.packet_mtu(true, arrival::LO_MTU);
-            sent.segment = segments(segment, bytes.len(), true, packet)?;
+            sent.segment = segments(segment, bytes.len(), true, arrival::LO_MTU)?;
             drop(s);
             self.network
                 .rejected(from.ip(), frames::UDP + bytes.len(), self.now());
@@ -7015,17 +6944,15 @@ impl InetSocket {
                 ids,
                 (crate::netdev::LOOPBACK_INDEX, 0),
             );
-            sent.mtu = mtu;
             let marks = Self::marks(&mut s, &options, &control);
             Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
-            let packet = options.packet_mtu(dest.is_ipv6(), arrival::LO_MTU);
-            sent.segment = segments(segment, bytes.len(), dest.is_ipv6(), packet)?;
+            sent.segment = segments(segment, bytes.len(), dest.is_ipv6(), arrival::LO_MTU)?;
             sent.paged = segment != 0;
             drop(s);
             let now = self.now();
             self.network.output(dest.ip(), now);
             stamps = marks.map(|marks| {
-                let lo = (crate::netdev::LOOPBACK_INDEX as u32, mtu);
+                let lo = (crate::netdev::LOOPBACK_INDEX as u32, arrival::LO_MTU);
                 self.stamp(marks, (&sent, hold.as_ref()), bytes, ([0; 6], [0; 6]), lo)
             });
             // Through the loopback, whatever own address it is to.
@@ -12834,14 +12761,6 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             }
             socket.options().mtu_discover6 = value as u8;
         }
-        // `IPV6_MTU`: 0 for none, or at least 1280 (`IPV6_MIN_MTU`).
-        (41, 24) if socket.family == Family::V6 => {
-            let value = option6_int(c, at, len)?;
-            if (len as u32 as i32) < 4 || value != 0 && value < 1280 {
-                return Err(Errno::EINVAL);
-            }
-            socket.options().fragment_size = value.cast_unsigned();
-        }
         // `IPV6_DONTFRAG`, which TCP takes and never uses.
         (41, 62) if socket.family == Family::V6 => {
             let value = option6_int(c, at, len)?;
@@ -13587,10 +13506,6 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (0, 10) => i32::from(options.mtu_discover),
                 (41, 23) if socket.family == Family::V6 => i32::from(options.mtu_discover6),
                 (41, 62) if socket.family == Family::V6 => i32::from(options.dont_fragment),
-                // `IP_MTU`, and `IPV6_MTU`, which gives not what it was set
-                // to but its route's too.
-                (0, 14) => socket.path_mtu().ok_or(ENOTCONN)?,
-                (41, 24) if socket.family == Family::V6 => socket.path_mtu().ok_or(ENOTCONN)?,
                 (0, 12) => i32::from(options.receive_ttl),
                 // `IPV6_UNICAST_HOPS`: while none, the `hop_limit` of the
                 // device of the route a connected socket keeps, else

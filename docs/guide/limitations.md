@@ -1184,8 +1184,8 @@ still follow 7.0 and are moving to master
   releases the socket). A connection the host made has no segments here, and its filter
   never runs. On a UDP socket no
   filter runs on the DNS stub's answers, which come through no device
-  here; a datagram that Linux sends in fragments, across a veth pair or
-  with `IPV6_MTU`, comes whole, though its filter sees the reassembled one's linear part and
+  here; a datagram that Linux sends in fragments across a veth pair comes
+  whole, though its filter sees the reassembled one's linear part and
   checksum; the IPv4 ID, the IPv6 flow label and `skb->hash` are random,
   as on Linux, but not drawn as Linux draws them.
   No JIT compiles a program: the interpreter runs it. Of the helpers'
@@ -2864,9 +2864,8 @@ still follow 7.0 and are moving to master
   TCP and UDP levels that the [features](./features) do not list, such as
   `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
   `UDP_GRO`, and `SO_RCVMARK`, which is being implemented. `IP_MTU` and
-  `IPV6_MTU` of a connection the host carries read 1500, an Ethernet's, as
-  the host does not tell its route's, and the path MTU options do not reach
-  it. An internet
+  `IPV6_MTU` are `ENOPROTOOPT` (this is being implemented), and the path
+  MTU options do not reach a connection the host carries. An internet
   socket keeps some options and gives them back, and they have no effect
   here. These have one on Linux: `SO_BUSY_POLL`, `SO_PREFER_BUSY_POLL` and
   `SO_BUSY_POLL_BUDGET` make a wait poll the device, `SO_TXREHASH` lets a

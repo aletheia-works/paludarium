@@ -57,8 +57,6 @@ pub(super) struct Sent {
     pub(super) id: Option<u16>,
     /// `IP_MTU_DISCOVER`: what an IPv4 packet does about the MTU.
     pub(super) discover: u8,
-    /// The longest packet a datagram goes in (`cork->fragsize`).
-    pub(super) mtu: usize,
     drawn: OnceLock<u16>,
     /// The identification of an IPv6 datagram's fragments, which
     /// `ipv6_select_ident` hashes from a secret: drawn at random here, once
@@ -176,7 +174,6 @@ impl Sent {
             tos,
             id,
             discover: super::WANT,
-            mtu: LO_MTU,
             drawn: OnceLock::new(),
             fragment: OnceLock::new(),
             hash,
@@ -202,7 +199,7 @@ impl Sent {
         host: &Arc<dyn paludarium_host::Host>,
     ) -> Option<usize> {
         let v4 = self.from.is_ipv4();
-        let mtu = self.mtu;
+        let mtu = way.mtu();
         let ip = if v4 { 20 } else { 40 };
         let fragmented = ip + UDP_HEADER + payload.len() > mtu;
         let data = self.udp(payload, fragmented);
@@ -555,14 +552,15 @@ impl Tap for Listening {
             // The task whose call sent it, or for a timer's the socket's
             // owner.
             sent.ids = segment.ids.unwrap_or(sender.ids);
-            // A SYN-ACK (`ip_build_and_send_pkt`) and a reset that no
-            // connection sends (`ip_send_unicast_reply`) are never
-            // fragmented.
+            // A SYN-ACK (`ip_build_and_send_pkt`), and what no socket
+            // sends (`ip_send_unicast_reply`), a reset for no connection or
+            // an answer of a closed side's hold, are never fragmented.
             sent.discover = match segment {
                 Segment { syn: true, .. }
                 | Segment {
                     reset: true, at: 0, ..
                 } => super::DO,
+                _ if link.held(self.from) => super::DO,
                 _ => sender.discover,
             };
             sent.ttl = match segment {

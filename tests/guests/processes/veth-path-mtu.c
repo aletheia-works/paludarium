@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sched.h>
 #include <stdio.h>
@@ -195,9 +196,7 @@ static struct sockaddr_in at(const char *ip, int port) {
 
 #define IP_MTU_DISCOVER_ 10
 #define IP_RECVERR_ 11
-#define IP_MTU_ 14
 #define IPV6_MTU_DISCOVER_ 23
-#define IPV6_MTU_ 24
 #define IPV6_RECVERR_ 25
 #define IPV6_DONTFRAG_ 62
 #define UDP_SEGMENT_ 103
@@ -365,9 +364,7 @@ static void values(int family, int type) {
         int level, name;
         const char *label;
     } options[] = {{IPPROTO_IP, IP_MTU_DISCOVER_, "IP_MTU_DISCOVER"},
-                   {IPPROTO_IP, IP_MTU_, "IP_MTU"},
                    {IPPROTO_IPV6, IPV6_MTU_DISCOVER_, "IPV6_MTU_DISCOVER"},
-                   {IPPROTO_IPV6, IPV6_MTU_, "IPV6_MTU"},
                    {IPPROTO_IPV6, IPV6_DONTFRAG_, "IPV6_DONTFRAG"}};
     static const int tried[] = {-1, 0, 1, 2, 3, 4, 5, 6, 1279, 1280, 1400, 65536};
     const unsigned char byte = 3;
@@ -396,17 +393,15 @@ static void sent(int fd, int v6, long len, int connected) {
     queued(fd);
     if (r >= 0) b_does(v6 ? 'R' : 'r');
 }
-static void datagrams(int v6, int mode, int dontfrag, int mtu) {
+static void datagrams(int v6, int mode, int dontfrag) {
     int level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
     int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
     printf("A: %s discover %d", v6 ? "IPv6" : "IPv4", mode);
     if (mode >= 0) printf("=%ld", set(fd, level, v6 ? IPV6_MTU_DISCOVER_ : IP_MTU_DISCOVER_, mode));
     if (dontfrag) printf(" dontfrag=%ld", set(fd, level, IPV6_DONTFRAG_, 1));
-    if (mtu) printf(" mtu %d=%ld", mtu, set(fd, level, IPV6_MTU_, mtu));
     set(fd, level, v6 ? IPV6_RECVERR_ : IP_RECVERR_, 1);
     /* The most that goes whole at MTU 1500, a byte more, and fragments. */
     long most = v6 ? 1452 : 1472;
-    if (mtu) sent(fd, v6, mtu - 48, 0), sent(fd, v6, mtu - 47, 0);
     sent(fd, v6, 100, 0), sent(fd, v6, most, 0), sent(fd, v6, most + 1, 0), sent(fd, v6, 5000, 0);
     /* Two halves held together. */
     union name n;
@@ -416,10 +411,9 @@ static void datagrams(int v6, int mode, int dontfrag, int mtu) {
     printf(" corked:%ld,%ld", first, second);
     queued(fd);
     if (second >= 0) b_does(v6 ? 'R' : 'r');
-    printf(" connect=%ld mtu=", result(connect(fd, &n.any, size)));
-    got(fd, level, v6 ? IPV6_MTU_ : IP_MTU_);
+    printf(" connect=%ld", result(connect(fd, &n.any, size)));
     sent(fd, v6, most + 1, 1);
-    /* Segments of the device's size, and past it. */
+    /* Segments a byte longer than one packet holds. */
     printf(" segment:%ld", set(fd, IPPROTO_UDP, UDP_SEGMENT_, (int)most + 1));
     printf(",%ld", result(send(fd, payload, 5000, 0)));
     queued(fd);
@@ -447,8 +441,7 @@ static void segments(int mode) {
     socklen_t size = to(&n, 0, B4, 7003);
     printf("A: stream discover %d", mode);
     if (mode >= 0) printf("=%ld", set(fd, IPPROTO_IP, IP_MTU_DISCOVER_, mode));
-    printf(" connect=%ld mtu=", result(connect(fd, &n.any, size)));
-    got(fd, IPPROTO_IP, IP_MTU_);
+    printf(" connect=%ld", result(connect(fd, &n.any, size)));
     b_does('t');
     char done;
     if (send(fd, payload, 1000, 0) != 1000 || read(to_a[0], &done, 1) != 1) printf("A: B gone\n");
@@ -478,58 +471,54 @@ static void shake(int answer, int mode, int id) {
     printf("A: %s discover %d %s: %ld\n", answer ? "SYN-ACK" : "SYN", mode, id ? "ID 0" : "whole", r);
     close(c), close(l);
 }
-static void mtus(const char *what, int fd) {
-    printf("A: %s: IP_MTU=", what);
-    got(fd, IPPROTO_IP, IP_MTU_);
-    printf(" IPV6_MTU=");
-    got(fd, IPPROTO_IPV6, IPV6_MTU_);
-    unsigned char bytes[4] = {0};
-    socklen_t two = 2;
-    printf(" two bytes=%ld", result(getsockopt(fd, IPPROTO_IP, IP_MTU_, bytes, &two)));
-    printf(",%u,%#x\n", two, bytes[0] | bytes[1] << 8 | bytes[2] << 16);
-}
-/* The loopback's MTU, as sockets connected there tell it. */
+/* The most that goes whole on the loopback, which never fragments. */
 static void loopback(void) {
     static const char *const names[] = {"127.0.0.1", "::1", "::ffff:127.0.0.1"};
     for (int i = 0; i < 3; i++) {
-        for (int stream = 0; stream < 2; stream++) {
-            char what[64];
-            union name n;
-            socklen_t size = to(&n, i > 0, names[i], 0);
-            int l = socket(n.any.sa_family, stream ? SOCK_STREAM : SOCK_DGRAM, 0);
-            int c = socket(n.any.sa_family, stream ? SOCK_STREAM : SOCK_DGRAM, 0);
-            bind(l, &n.any, size);
-            if (stream) listen(l, 8);
-            getsockname(l, &n.any, &size);
-            snprintf(what, sizeof what, "%s %s", names[i], stream ? "stream" : "datagram");
-            long r = result(connect(c, &n.any, size));
-            if (r) printf("A: connect=%ld\n", r);
-            mtus(what, c);
-            mtus("the other end", l);
-            if (stream) {
-                int a = accept(l, NULL, NULL);
-                mtus("accepted", a);
-                close(a);
-            } else {
-                struct sockaddr none = {.sa_family = AF_UNSPEC};
-                printf("A: disconnect=%ld\n", result(connect(c, &none, sizeof none)));
-                mtus("disconnected", c);
-                /* The most that goes whole, which never fragments. */
-                set(c, IPPROTO_IP, IP_MTU_DISCOVER_, 2);
-                set(c, IPPROTO_IPV6, IPV6_DONTFRAG_, 1);
-                printf("A: %ld", result(sendto(c, payload, i == 1 ? 65488 : 65507, 0, &n.any, size)));
-                printf(" %ld", result(sendto(c, payload, i == 1 ? 65489 : 65508, 0, &n.any, size)));
-                set(c, IPPROTO_IPV6, IPV6_MTU_, 1280);
-                printf(" of 1280: %ld", result(sendto(c, payload, 1232, 0, &n.any, size)));
-                printf(" %ld", result(sendto(c, payload, 1233, 0, &n.any, size)));
-                set(c, IPPROTO_IPV6, IPV6_DONTFRAG_, 0);
-                printf(" %ld\n", result(sendto(c, payload, 1233, 0, &n.any, size)));
-            }
-            close(c), close(l);
-        }
+        union name n;
+        socklen_t size = to(&n, i > 0, names[i], 0);
+        int l = socket(n.any.sa_family, SOCK_DGRAM, 0), c = socket(n.any.sa_family, SOCK_DGRAM, 0);
+        bind(l, &n.any, size);
+        getsockname(l, &n.any, &size);
+        set(c, IPPROTO_IP, IP_MTU_DISCOVER_, 2);
+        set(c, IPPROTO_IPV6, IPV6_DONTFRAG_, 1);
+        long whole = result(sendto(c, payload, i == 1 ? 65488 : 65507, 0, &n.any, size));
+        long over = result(sendto(c, payload, i == 1 ? 65489 : 65508, 0, &n.any, size));
+        printf("A: %s: %ld %ld\n", names[i], whole, over);
+        close(c), close(l);
     }
 }
-
+/* Whether the acknowledgement that a side sends after it closed, for the
+   other's end, passes a filter that asks for the don't fragment bit: the
+   state of the other side, which is closed (7) once it comes, and the
+   last acknowledgement's (9) until then. The side that closed has the way
+   `mode`. */
+static void last(int mode) {
+    struct sf f[] = {{0x30, 0, 0, (unsigned)-0x100000 + 6}, {0x45, 0, 1, 0x40}, {0x06, 0, 0, 0xffffffff}, {0x06, 0, 0, 0}};
+    struct fprog p = {4, f};
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0);
+    union name n;
+    socklen_t size = to(&n, 0, "127.0.0.1", 0);
+    bind(l, &n.any, size);
+    listen(l, 8);
+    getsockname(l, &n.any, &size);
+    set(c, IPPROTO_IP, IP_MTU_DISCOVER_, mode);
+    long r = result(connect(c, &n.any, size));
+    int a = accept(l, NULL, NULL);
+    close(c);
+    char end;
+    long ended = result(read(a, &end, 1));
+    long attached = result(setsockopt(a, SOL_SOCKET, SO_ATTACH_FILTER, &p, sizeof p));
+    long shut = result(shutdown(a, SHUT_WR));
+    unsigned char info[8] = {0};
+    for (int tries = 0; tries < 30; tries++) {
+        socklen_t room = sizeof info;
+        if (getsockopt(a, IPPROTO_TCP, TCP_INFO, info, &room) < 0 || info[0] == 7) break;
+        poll(NULL, 0, 10);
+    }
+    printf("A: last acknowledgement discover %d: connect=%ld end=%ld attach=%ld shutdown=%ld state=%u\n", mode, r, ended, attached, shut, info[0]);
+    close(a), close(l);
+}
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "veth-path-mtu")) return 99;
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
@@ -572,14 +561,13 @@ int main(int argc, char **argv) {
     b_does('u');
     carrier(links, A_INDEX, 1);
     for (int mode = -1; mode <= 5; mode++) {
-        datagrams(0, mode, 0, 0);
-        datagrams(1, mode, 0, 0);
-        datagrams(1, mode, 1, 0);
+        datagrams(0, mode, 0);
+        datagrams(1, mode, 0);
+        datagrams(1, mode, 1);
         segments(mode);
     }
-    datagrams(1, -1, 0, 1280);
-    datagrams(1, 3, 1, 1400);
     loopback();
+    for (int mode = 0; mode <= 5; mode++) last(mode);
     for (int answer = 0; answer < 2; answer++) {
         for (int mode = 0; mode <= 5; mode++) {
             shake(answer, mode, 0);

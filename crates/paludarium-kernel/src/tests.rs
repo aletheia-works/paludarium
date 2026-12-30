@@ -33927,9 +33927,10 @@ mod transmit_stamps {
         assert_eq!(option(&mut f, s, (41, 31), 1), errno(Errno(92)));
     }
 
-    /// `IPV6_MTU`, `IPV6_DONTFRAG` and `IPV6_MTU_DISCOVER` bound a datagram
-    /// on the loopback, and a message's `IPV6_DONTFRAG` goes over the
-    /// socket's; `IPV6_MTU` reads the route's.
+    /// `IPV6_DONTFRAG` and `IPV6_MTU_DISCOVER` bound a datagram on the
+    /// loopback, whose MTU is 65536, by what one packet holds, and a
+    /// message's `IPV6_DONTFRAG` goes over the socket's. `IPV6_MTU` and
+    /// `IP_MTU` are not taken.
     #[test]
     fn an_ipv6_datagram_is_as_long_as_its_path_mtu_options_say() {
         let mut f = fixture();
@@ -33942,21 +33943,23 @@ mod transmit_stamps {
         name[23] = 1;
         f.mem.write(GuestAddr(NAME), &name).unwrap();
         assert_eq!(f.ret(49, &[s, NAME, 28]), 0);
+        let long = f.ret(9, &[0, 0x11000, 3, 0x22, u64::MAX, 0]);
         // Reads what came each time, so that the buffer never fills.
         let sent = |f: &mut Fixture, len: u64| {
-            let r = f.ret(44, &[s, DATA, len, 0, NAME, 28]);
-            f.ret(45, &[s, DATA, 0x1000, 0x40, 0, 0]);
+            let r = f.ret(44, &[s, long, len, 0, NAME, 28]);
+            f.ret(45, &[s, long, 0x1000, 0x40, 0, 0]);
             r
         };
-        assert_eq!(option(&mut f, s, (41, 24), 1280), 0);
-        assert_eq!(sent(&mut f, 1233), 1233);
+        // One packet holds 65536 bytes less the two headers' 48.
+        let (whole, over) = (65_488, 65_489);
+        assert_eq!(sent(&mut f, over), over);
         assert_eq!(option(&mut f, s, (41, 62), 1), 0);
-        assert_eq!(sent(&mut f, 1232), 1232);
-        assert_eq!(sent(&mut f, 1233), too_long);
-        assert_eq!(option(&mut f, s, (41, 62), 0), 0);
-        // A sendmsg of 1233 bytes whose message says 1, or 0 over the
+        assert_eq!(get_option(&mut f, s, (41, 62)), 1);
+        assert_eq!(sent(&mut f, whole), whole);
+        assert_eq!(sent(&mut f, over), too_long);
+        // A sendmsg of that many bytes whose message says 1, or 0 over the
         // socket's 1.
-        for (own, message, expected) in [(0, 1, too_long), (1, 0, 1233)] {
+        for (own, message, expected) in [(0, 1, too_long), (1, 0, over)] {
             assert_eq!(option(&mut f, s, (41, 62), own), 0);
             let words: [u64; 13] = [
                 NAME,
@@ -33967,8 +33970,8 @@ mod transmit_stamps {
                 24,
                 0,
                 0,
-                DATA,
-                1233,
+                long,
+                over,
                 20,
                 41 | 62 << 32,
                 message,
@@ -33976,26 +33979,25 @@ mod transmit_stamps {
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             f.mem.write(GuestAddr(NAME + 0x100), &bytes).unwrap();
             assert_eq!(f.ret(46, &[s, NAME + 0x100, 0]), expected, "{message}");
-            f.ret(45, &[s, DATA, 0x1000, 0x40, 0, 0]);
+            f.ret(45, &[s, long, 0x1000, 0x40, 0, 0]);
         }
         assert_eq!(option(&mut f, s, (41, 62), 0), 0);
         for mode in 0..=5 {
             assert_eq!(option(&mut f, s, (41, 23), mode), 0);
-            let whole = matches!(mode, 2..=4);
-            let expected = if whole { too_long } else { 1233 };
-            assert_eq!(sent(&mut f, 1233), expected, "{mode}");
+            assert_eq!(get_option(&mut f, s, (41, 23)), mode as u64);
+            let one = matches!(mode, 2..=4);
+            let expected = if one { too_long } else { over };
+            assert_eq!(sent(&mut f, over), expected, "{mode}");
         }
-        assert_eq!(option(&mut f, s, (41, 23), 1), 0);
-        let not_connected = errno(Errno(107));
-        f.mem.write(GuestAddr(DATA + 0x80), &[4, 0, 0, 0]).unwrap();
-        assert_eq!(
-            f.ret(55, &[s, 41, 24, DATA + 0x90, DATA + 0x80]),
-            not_connected
-        );
-        assert_eq!(f.ret(42, &[s, NAME, 28]), 0);
-        assert_eq!(get_option(&mut f, s, (41, 24)), 65_536);
-        assert_eq!(option(&mut f, s, (41, 24), 1279), errno(Errno::EINVAL));
         assert_eq!(option(&mut f, s, (41, 23), 6), errno(Errno::EINVAL));
+        // As before this: no such option.
+        let none = errno(Errno(92));
+        assert_eq!(option(&mut f, s, (41, 24), 1280), none);
+        f.mem.write(GuestAddr(DATA + 0x80), &[4, 0, 0, 0]).unwrap();
+        for (level, name) in [(41, 24), (0, 14)] {
+            let got = f.ret(55, &[s, level, name, DATA + 0x90, DATA + 0x80]);
+            assert_eq!(got, none, "{level} {name}");
+        }
     }
 
     /// A TCP connection on the loopback: the client, whose `SO_TIMESTAMPING`

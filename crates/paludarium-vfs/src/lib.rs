@@ -935,7 +935,7 @@ impl MemFs {
             tree: Arc::clone(&self.tree),
         }
     }
-    /// Makes a regular file of mode `mode` at `path` that holds `object`,
+    /// Makes a regular file at `path`, as `new` says, that holds `object`,
     /// as `vfs_mkobj` makes a BPF file system's file of what is pinned
     /// there: `EEXIST` when something is there, `ENOENT` or `ENOTDIR` when
     /// its directory is not.

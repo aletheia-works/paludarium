@@ -85,8 +85,8 @@ const SETNEXTWD: u64 = 0x4004_4900;
 const FIONREAD: u64 = 0x541b;
 
 thread_local! {
-    /// Set while the kernel changes a file on its own account, as it gives a
-    /// new file its owner, which Linux does as it makes the inode.
+    /// Set while the kernel uses a file on its own account, as it sets the times
+    /// of a FIFO that was written to, of which Linux tells no one.
     static QUIET: Cell<bool> = const { Cell::new(false) };
 }
 

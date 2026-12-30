@@ -9,7 +9,7 @@ use paludarium_types::Errno;
 use std::{
     io::SeekFrom,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock},
 };
 
 mod position;
@@ -98,28 +98,71 @@ fn lock_err(e: std::io::Error) -> Errno {
         err(e)
     }
 }
-/// A host file's identity: its device and inode. Hosts other than Unix
-/// give the inode alone.
+/// A host file's identity: its device (on Windows its volume) and inode.
+/// Hosts that are neither Unix nor Windows give neither.
 type Key = (u64, u64);
-type Owners = std::collections::HashMap<Key, (u32, u32)>;
-/// The owners and groups `chown` gave host files, and the files a guest
-/// made took, for as long as this emulator runs. The host files themselves
-/// keep theirs, so a file with no entry shows as root's, as every host file
-/// did before. One table for the process, so that the same host file seen
-/// through two mounts has one owner. Removing a file leaves its entry, which
-/// a file made later with its inode drops ([`made`]), so the table grows
-/// with the files given an owner during the run.
-fn owners() -> std::sync::MutexGuard<'static, Owners> {
-    static OWNERS: std::sync::OnceLock<Mutex<Owners>> = std::sync::OnceLock::new();
-    OWNERS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+/// The owner and group of files of one device, by their inodes.
+type Owners = std::collections::HashMap<u64, (u32, u32)>;
+/// What the files of one host device share.
+///
+/// The order of the locks of this file is: `naming`, the lock of a
+/// [`Hidden`] file, `owners` or [`hidden_files`]; a call that takes one of them
+/// has let go of those after it. [`NativeFile::file`], which a call on an open
+/// file holds as long as the host takes, comes with none but the last two after it:
+/// no call waits for it with one of these.
+///
+/// A call that holds `naming` or `owners` asks the host for one name in a
+/// directory it has open already ([`Place`] has the exceptions), so that it waits
+/// for this device alone, and never opens a file that was there, which may be a FIFO that waits
+/// for its other end.
+#[derive(Default)]
+struct Device {
+    /// Held by each call that gives a file a name, which so come one after
+    /// another.
+    naming: Mutex<()>,
+    /// The owners and groups `chown` gave host files, and the files a guest
+    /// made took, for as long as this emulator runs. The host files themselves
+    /// keep theirs, so a file with no entry shows as root's, as every host file
+    /// did before. One table for the process, so that the same host file seen
+    /// through two mounts has one owner. Removing a file leaves its entry, which
+    /// a file made later with its inode drops ([`made`]), so the table grows
+    /// with the files given an owner during the run.
+    ///
+    /// Held while a file is made, so that no status tells of it without its
+    /// owner. Where a file system gives a file another device than its
+    /// directory's, as an overlay may, a status can come in between.
+    owners: Mutex<Owners>,
+}
+impl Device {
+    fn owners(&self) -> MutexGuard<'_, Owners> {
+        self.owners.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn naming(&self) -> MutexGuard<'_, ()> {
+        #[cfg(test)]
+        files_tests::run(&files_tests::BEFORE_NAMING);
+        self.naming.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+static DEVICES: LazyLock<RwLock<std::collections::HashMap<u64, &'static Device>>> =
+    LazyLock::new(RwLock::default);
+/// The device `number`, if [`device`] was asked for it before.
+fn known_device(number: u64) -> Option<&'static Device> {
+    let devices = DEVICES.read().unwrap_or_else(PoisonError::into_inner);
+    devices.get(&number).copied()
+}
+/// The device `number`, kept for the rest of the run.
+fn device(number: u64) -> &'static Device {
+    known_device(number).unwrap_or_else(|| {
+        let mut devices = DEVICES.write().unwrap_or_else(PoisonError::into_inner);
+        devices
+            .entry(number)
+            .or_insert_with(|| Box::leak(Box::default()))
+    })
 }
 /// `chown` of the host file `key`: `None` keeps that one as it was.
 fn record_owner(key: Key, uid: Option<u32>, gid: Option<u32>) {
-    let mut owners = owners();
-    let entry = owners.entry(key).or_insert((0, 0));
+    let mut owners = device(key.0).owners();
+    let entry = owners.entry(key.1).or_insert((0, 0));
     if let Some(uid) = uid {
         entry.0 = uid;
     }
@@ -127,25 +170,70 @@ fn record_owner(key: Key, uid: Option<u32>, gid: Option<u32>) {
         entry.1 = gid;
     }
 }
-/// Held by each call that gives a file a name, which so come one after another.
-/// Taken before [`owners`] and any other lock.
-fn naming() -> std::sync::MutexGuard<'static, ()> {
-    static NAMING: Mutex<()> = Mutex::new(());
-    NAMING.lock().unwrap_or_else(PoisonError::into_inner)
-}
-/// Records a file just made at `key` as `new` says, or with the group of the
-/// directory it is in where that gives one ([`NativeFs::group_above`]). Whoever
-/// makes it holds the table from before. An inode the host reuses for it may
+/// Records a file just made at `key` as `new` says, or with the `group` that
+/// its directory gives it ([`group_given`]). `owners` are those of the device
+/// `number`, held since before it was made. An inode the host reuses for it may
 /// still have the owner of the file that had it, which this replaces.
-fn made(owners: &mut Owners, key: Key, group: Option<u32>, new: New) {
+fn made(
+    (number, mut owners): (u64, MutexGuard<'_, Owners>),
+    key: Key,
+    group: Option<u32>,
+    new: New,
+) {
+    if key.0 != number {
+        // Never two of them at once.
+        drop(owners);
+        owners = device(key.0).owners();
+    }
     match (new.uid, group.unwrap_or(new.gid)) {
-        (0, 0) => owners.remove(&key),
-        owner => owners.insert(key, owner),
+        (0, 0) => owners.remove(&key.1),
+        owner => owners.insert(key.1, owner),
     };
 }
-/// The group that the directory `dir` gives what is made in it, if any.
-fn group_given(dir: &FileStat) -> Option<u32> {
-    (dir.mode & 0o2000 != 0).then_some(dir.gid)
+/// The group that the directory with the metadata `above`, one of the device of
+/// `owners`, gives what is made in it, if any (its set-group-ID bit).
+fn group_given(owners: &Owners, above: &cap_std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        (above.mode() & 0o2000 != 0).then(|| owners.get(&above.ino()).map_or(0, |owner| owner.1))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (owners, above);
+        None
+    }
+}
+/// Where a call gives a file a name.
+struct Place {
+    /// The directory, open, so that what the call then asks of the host is about
+    /// this one alone. None for the mount's own, and where `name` is the whole
+    /// path: on Windows, where a directory that is open keeps those above it
+    /// from being renamed, on macOS for one that may not be read, and for a last
+    /// name with a slash after it, `.` or `..`.
+    dir: Option<Dir>,
+    name: PathBuf,
+    /// The status of the directory.
+    above: cap_std::fs::Metadata,
+    /// The number of the directory's device.
+    number: u64,
+}
+impl Place {
+    /// The directory to ask, in a mount of `root`, and the name to ask it for.
+    fn at<'a>(&'a self, root: &'a Dir) -> (&'a Dir, &'a Path) {
+        (self.dir.as_ref().unwrap_or(root), &self.name)
+    }
+    /// [`Self::at`] for calls of the host's own, which would follow links in a
+    /// path out of the mount: none where the name is more than one.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    fn bare<'a>(&'a self, root: &'a Dir) -> Option<(&'a Dir, &'a Path)> {
+        let mut names = self.name.components();
+        let one = matches!(names.next(), Some(std::path::Component::Normal(_)));
+        (one && names.next().is_none()).then(|| self.at(root))
+    }
+    fn device(&self) -> &'static Device {
+        device(self.number)
+    }
 }
 /// The [`Key`] of an open host file.
 fn file_key(file: &std::fs::File) -> Result<Key, Errno> {
@@ -187,7 +275,7 @@ fn cap_key(m: &cap_std::fs::Metadata) -> Result<Key, Errno> {
         // The metadata of a path and of an open file is read from a handle
         // on Windows, so cap-std has the file index.
         use cap_fs_ext::MetadataExt;
-        Ok((0, m.ino()))
+        Ok((m.dev(), m.ino()))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -197,7 +285,9 @@ fn cap_key(m: &cap_std::fs::Metadata) -> Result<Key, Errno> {
 }
 /// The recorded owner and group of `key`, root's if none.
 fn owner_of(key: Key) -> (u32, u32) {
-    owners().get(&key).copied().unwrap_or((0, 0))
+    known_device(key.0)
+        .and_then(|device| device.owners().get(&key.1).copied())
+        .unwrap_or((0, 0))
 }
 /// A guest time (nanoseconds since the Unix epoch) as a host time.
 fn system_time(ns: i128) -> Result<std::time::SystemTime, Errno> {
@@ -449,9 +539,8 @@ impl NativeFs {
         // An open of a directory never empties a file, whatever is there.
         let truncates = f & 512 != 0 && f & 65536 == 0;
         o.read(f & 3 != 1)
-            .write(f & 3 != 0)
-            .create(f & 64 != 0)
-            .create_new(f & 192 == 192)
+            // A host empties no file it opens only to read.
+            .write(f & 3 != 0 || f & (128 | 512) != 0)
             .truncate(truncates);
         // Not `append`, which refuses O_TRUNC and opens for writing whatever
         // the access mode. The host tells of a file that is no directory before
@@ -477,9 +566,8 @@ impl NativeFs {
             o.follow(FollowSymlinks::No);
         }
         let relative = path(p)?;
-        // Whether the open may make the file: through a symbolic link unless
-        // O_NOFOLLOW, as the open itself goes. A file another process makes
-        // in between is taken as the guest's.
+        // The file that is there, through a symbolic link unless O_NOFOLLOW, as
+        // the open itself goes.
         let look = || {
             if f & 131072 != 0 {
                 self.root.symlink_metadata(&relative)
@@ -487,44 +575,32 @@ impl NativeFs {
                 self.root.metadata(&relative)
             }
         };
-        let mut found = (f & 64 != 0).then(look);
-        // One it makes, it makes with its owner.
-        let mut making = None;
-        if matches!(found, Some(Err(_))) {
-            let naming = naming();
-            making = Some((naming, self.group_above(p), owners()));
-            found = Some(look());
-        }
-        // Not every host refuses it, or with this error.
-        if f & 128 == 0 && matches!(&found, Some(Ok(there)) if there.is_dir()) {
-            return Err(Errno::EISDIR);
-        }
-        if found.is_none_or(|found| found.is_ok()) {
-            making = None;
-        }
-        let readonly_create = f & 3 == 0 && f & 64 != 0 && f & (128 | 512) == 0;
-        if readonly_create {
-            o.create(false);
-        }
-        if f & 3 == 0 && f & (128 | 512) != 0 {
-            o.write(true);
-        }
-        let file = match self.root.open_with(&relative, &o) {
-            Ok(file) => file,
-            Err(e) if readonly_create && e.kind() == std::io::ErrorKind::NotFound => {
-                let mut create = o.clone();
-                create.write(true).create_new(true);
-                match self.root.open_with(&relative, &create) {
-                    Ok(file) => file,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        self.root.open_with(&relative, &o).map_err(err)?
-                    }
+        let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        let (makes, exclusive) = (f & 64 != 0, f & 192 == 192);
+        // Opened as it is there, or made as it is not: each again if another
+        // call or process made or removed it since. A file another process
+        // makes is taken as the guest's.
+        let mut tries = 0..100;
+        let file = loop {
+            let found = (makes && !exclusive).then(look);
+            // Not every host refuses it, or with this error.
+            if f & 128 == 0 && matches!(&found, Some(Ok(there)) if there.is_dir()) {
+                return Err(Errno::EISDIR);
+            }
+            if !exclusive && !matches!(&found, Some(Err(e)) if gone(e)) {
+                match self.root.open_with(&relative, &o) {
+                    Ok(file) => break file.into_std(),
+                    Err(e) if makes && gone(&e) => {}
                     Err(e) => return Err(err(e)),
                 }
             }
-            Err(e) => return Err(err(e)),
-        }
-        .into_std();
+            if let Some(file) = self.make_file(p, f, &o, new)? {
+                return Ok(NativeFile::new(file, f));
+            }
+            if exclusive || tries.next().is_none() {
+                return Err(Errno::EEXIST);
+            }
+        };
         if f & 65536 != 0 {
             if !file.metadata().map_err(err)?.is_dir() {
                 return Err(Errno::ENOTDIR);
@@ -534,9 +610,6 @@ impl NativeFs {
                 return Err(Errno::EISDIR);
             }
         }
-        if let Some((_naming, group, mut owners)) = making {
-            made(&mut owners, file_key(&file)?, group, new);
-        }
         #[cfg(windows)]
         if empties {
             another_to_write(&file)
@@ -544,6 +617,101 @@ impl NativeFs {
                 .map_err(err)?;
         }
         Ok(NativeFile::new(file, f))
+    }
+    /// The file that an open of `p` with the flags `f`, `how` it opens one that
+    /// is there, makes; none if something is there. That one is not opened, as
+    /// the open could wait ([`Device`]).
+    fn make_file(
+        &self,
+        p: &[u8],
+        f: u32,
+        how: &OpenOptions,
+        new: New,
+    ) -> Result<Option<std::fs::File>, Errno> {
+        let mut whole = path(p)?;
+        // A link whose file is missing has it made, but for O_NOFOLLOW and
+        // O_EXCL. One link more than Linux follows is looked at.
+        let mut links = if f & (131072 | 128) == 0 { 0..41 } else { 0..0 };
+        while links.next().is_some()
+            && let Ok(found) = self.root.symlink_metadata(&whole)
+            && found.is_symlink()
+        {
+            let to = self.root.read_link_contents(&whole).map_err(err)?;
+            whole = whole.parent().unwrap_or(Path::new("")).join(to);
+        }
+        let mut how = how.clone();
+        how.write(true).create_new(true);
+        let place = self.place(&whole)?;
+        let (dir, name) = place.at(&self.root);
+        let _naming = place.device().naming();
+        let owners = place.device().owners();
+        let group = group_given(&owners, &place.above);
+        let file = match dir.open_with(name, &how) {
+            Ok(file) => file.into_std(),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(e) => return Err(err(e)),
+        };
+        #[cfg(test)]
+        files_tests::run(&files_tests::AFTER_MAKE);
+        made((place.number, owners), file_key(&file)?, group, new);
+        Ok(Some(file))
+    }
+    /// The [`Place`] of the name `whole`, whose directory must be there.
+    fn place(&self, whole: &Path) -> Result<Place, Errno> {
+        // From the host's root it would leave the mount.
+        if whole.has_root() {
+            return Err(Errno(13));
+        }
+        let p = bytes(whole);
+        let ends = |b: &u8| *b == b'/' || cfg!(windows) && *b == b'\\';
+        // Without the slashes after the name.
+        let named = &p[..p.iter().rposition(|b| !ends(b)).map_or(0, |at| at + 1)];
+        let (parent, name) = match named.iter().rposition(ends) {
+            Some(at) => (&named[..at], &named[at + 1..]),
+            None => (&b"."[..], named),
+        };
+        let parent = path(parent)?;
+        let own = parent == Path::new(".");
+        let whole_name = named.len() != p.len() || matches!(name, b"" | b"." | b"..");
+        let dir = if cfg!(windows) || own || whole_name {
+            None
+        } else {
+            self.directory(&parent)?
+        };
+        let above = match &dir {
+            Some(dir) => dir.dir_metadata(),
+            None => self.root.metadata(&parent),
+        }
+        .map_err(err)?;
+        Ok(Place {
+            name: match &dir {
+                Some(_) => path(name)?,
+                None => whole.to_path_buf(),
+            },
+            number: cap_key(&above)?.0,
+            dir,
+            above,
+        })
+    }
+    /// The directory `p`, to ask it for names; none if the host opens it only for
+    /// one who may read it, who this is not.
+    fn directory(&self, p: &Path) -> Result<Option<Dir>, Errno> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            use rustix::fs::OFlags;
+            let mut how = OpenOptions::new();
+            how.read(true)
+                .custom_flags((OFlags::PATH | OFlags::DIRECTORY).bits() as i32);
+            let dir = self.root.open_with(p, &how).map_err(err)?;
+            Ok(Some(Dir::from_std_file(dir.into_std())))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        match self.root.open_dir(p) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
+            Err(e) => Err(err(e)),
+        }
     }
     /// An open with the access mode 3, which asks the host for reading and
     /// writing and then does neither. The host's file is open only to read:
@@ -630,33 +798,27 @@ impl NativeFs {
         let name = path.split_off(path.iter().rposition(|&b| b == b'/')? + 1);
         (!name.is_empty()).then(|| std::ffi::OsString::from_vec(name))
     }
-    /// Makes the file `p`, which is no open's, with `make`, and records whose it
-    /// is ([`made`]); one that is gone already has nothing to record.
-    fn making<T>(
+    /// Makes the file `p`, which is no open's, with `make`, which is given the
+    /// directory and the name, and records whose it is ([`made`]); one that is
+    /// gone already has nothing to record.
+    fn making(
         &self,
         p: &[u8],
         new: New,
-        make: impl FnOnce() -> Result<T, Errno>,
-    ) -> Result<T, Errno> {
-        let _naming = naming();
-        let group = self.group_above(p);
-        let mut owners = owners();
-        let out = make()?;
+        make: impl FnOnce(&Dir, &Path) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let place = self.place(&path(p)?)?;
+        let (dir, name) = place.at(&self.root);
+        let _naming = place.device().naming();
+        let owners = place.device().owners();
+        let group = group_given(&owners, &place.above);
+        make(dir, name)?;
         #[cfg(test)]
         files_tests::run(&files_tests::AFTER_MAKE);
-        if let Ok(key) = self.key(p, false) {
-            made(&mut owners, key, group, new);
+        if let Ok(found) = dir.symlink_metadata(name) {
+            made((place.number, owners), cap_key(&found)?, group, new);
         }
-        Ok(out)
-    }
-    /// The group of the directory that `p` is in, if that gives it to what is
-    /// made there (its set-group-ID bit).
-    fn group_above(&self, p: &[u8]) -> Option<u32> {
-        let parent = match p.iter().rposition(|b| *b == b'/') {
-            None | Some(0) => &b"."[..],
-            Some(i) => &p[..i],
-        };
-        group_given(&self.metadata(parent, true).ok()?)
+        Ok(())
     }
 }
 struct NativeFile {
@@ -1191,7 +1353,7 @@ impl FileHandle for NativeFile {
 }
 /// On a Linux host, a node of type `kind` (a socket or a FIFO) made with
 /// `mknodat` in the mounted directory, with exactly the permission bits of
-/// `m` where `/proc` is mounted (otherwise the host's umask takes some away).
+/// `new` where `/proc` is mounted (otherwise the host's umask takes some away).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn make_node(
     fs: &NativeFs,
@@ -1199,33 +1361,28 @@ fn make_node(
     new: New,
     kind: rustix::fs::FileType,
 ) -> Result<FileStat, Errno> {
-    fs.making(p, new, || make_bare_node(fs, p, new.mode, kind))?;
+    let whole = path(p)?;
+    // The name without a slash after it.
+    let named = whole.parent().zip(whole.file_name());
+    let (above, name) = named.ok_or(Errno::EEXIST)?;
+    let p = &bytes(&above.join(name));
+    fs.making(p, new, |dir, name| {
+        make_bare_node(dir, name, new.mode, kind)
+    })?;
     fs.metadata(p, false)
 }
-/// [`make_node`] but for its owner.
+/// [`make_node`] of the one name `name` in `dir`, but for its owner.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn make_bare_node(
-    fs: &NativeFs,
-    p: &[u8],
-    m: u32,
-    kind: rustix::fs::FileType,
-) -> Result<(), Errno> {
+fn make_bare_node(dir: &Dir, name: &Path, m: u32, kind: rustix::fs::FileType) -> Result<(), Errno> {
     use rustix::fs::{FileType, Mode, OFlags};
-    let relative = path(p)?;
-    let name = relative.file_name().ok_or(Errno::EEXIST)?;
-    let dir = match relative.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) => fs.root.open_dir(parent),
-        None => fs.root.try_clone(),
-    }
-    .map_err(err)?;
     let mode = Mode::from_raw_mode(m & 0o7777);
     let fail = |e: rustix::io::Errno| err(e.into());
-    rustix::fs::mknodat(&dir, name, kind, mode, 0).map_err(fail)?;
+    rustix::fs::mknodat(dir, name, kind, mode, 0).map_err(fail)?;
     // The umask took bits away. The node itself, not whatever its name
     // may meanwhile lead to, gets them back: `fchmodat` cannot refuse
     // to follow a symbolic link, so through a descriptor of the node.
     let node = rustix::fs::openat(
-        &dir,
+        dir,
         name,
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
@@ -1279,64 +1436,17 @@ impl NativeFs {
     }
 }
 impl NativeFs {
-    /// The directory of `p` and its last name, for the `*at` calls.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn parent_of(&self, p: &[u8]) -> Result<(Dir, std::ffi::OsString), Errno> {
-        let relative = path(p)?;
-        let name = relative.file_name().ok_or(Errno::ENOENT)?.to_owned();
-        let parent = match relative.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => self.root.open_dir(dir),
-            _ => self.root.try_clone(),
-        }
-        .map_err(err)?;
-        Ok((parent, name))
-    }
-}
-impl NativeFs {
-    /// The lock of the file at `p` if it has a [`Hidden`] name, for the
+    /// The lock of the file `p` in `dir` if it has a [`Hidden`] name, for the
     /// removal of that name ([`Hidden::linkable`]); none otherwise. The
     /// file is looked up before its lock is taken, so a rename by another
     /// thread in between can leave the caller holding another file's lock.
     #[cfg(target_os = "macos")]
-    fn name_lock(&self, p: &[u8]) -> Option<Arc<Mutex<bool>>> {
+    fn name_lock((dir, p): (&Dir, &Path)) -> Option<Arc<Mutex<bool>>> {
         if HIDDEN_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return None;
         }
-        let key = self.key(p, false).ok()?;
+        let key = cap_key(&dir.symlink_metadata(p).ok()?).ok()?;
         hidden_files().get(&key).cloned()
-    }
-}
-impl NativeFs {
-    /// The symbolic link `b` to `a`, made on the host.
-    fn link_to(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
-        #[cfg(not(windows))]
-        {
-            self.root.symlink(path(a)?, path(b)?).map_err(err)?;
-        }
-        #[cfg(windows)]
-        {
-            let target = path(a)?;
-            let link = path(b)?;
-            // Windows records whether a reparse point targets a directory.
-            // Resolve the target from the link's parent through the retained
-            // capability; never inspect an ambient path to select its type.
-            let resolved = link.parent().unwrap_or(Path::new("")).join(&target);
-            // Creating a link does not access its target. Keep unresolvable
-            // targets as file links, including cross-mount guest targets which
-            // MountedFs resolves separately. Subsequent Host access still uses
-            // the retained capability and rejects targets outside that root.
-            let directory = self
-                .root
-                .metadata(resolved)
-                .is_ok_and(|metadata| metadata.is_dir());
-            if directory {
-                self.root.symlink_dir(target, link)
-            } else {
-                self.root.symlink_file(target, link)
-            }
-            .map_err(err)?;
-        }
-        Ok(())
     }
 }
 impl HostFs for NativeFs {
@@ -1350,6 +1460,7 @@ impl HostFs for NativeFs {
         use rustix::fs::{Mode, OFlags};
         let dir = if dir.is_empty() { b"." } else { dir };
         let parent = self.root.open_dir(path(dir)?).map_err(err)?;
+        let above = parent.dir_metadata().map_err(err)?;
         let mut own = OFlags::CLOEXEC
             | match flags & 3 {
                 0 => OFlags::RDONLY,
@@ -1424,8 +1535,13 @@ impl HostFs for NativeFs {
                 linkable,
             }
         };
-        let group = self.metadata(dir, true).ok().as_ref().and_then(group_given);
-        made(&mut owners(), key, group, new);
+        #[cfg(test)]
+        files_tests::run(&files_tests::AFTER_MAKE);
+        // The directory's by the handle the file was made with, not by a name
+        // that may be another's by now. No other call has this file yet, so its
+        // owner is in time.
+        let group = group_given(&device(cap_key(&above)?.0).owners(), &above);
+        made((key.0, device(key.0).owners()), key, group, new);
         let handle = NativeFile {
             #[cfg(target_os = "macos")]
             hidden: Some(hidden),
@@ -1447,21 +1563,21 @@ impl HostFs for NativeFs {
         else {
             return Err(Errno(18));
         };
-        let _naming = naming();
-        let (parent, name) = self.parent_of(new)?;
+        // A descriptor of its own, as one call on the file may hold it for
+        // long: the lock on names is not to wait for that ([`Device`]).
+        let own = {
+            let file = file.file.lock().unwrap_or_else(PoisonError::into_inner);
+            file.still().try_clone().map_err(err)?
+        };
+        let place = self.place(&path(new)?)?;
+        let (parent, name) = place.bare(&self.root).ok_or(Errno(13))?;
+        let _naming = place.device().naming();
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            let held = file.file.lock().unwrap_or_else(PoisonError::into_inner);
-            let link = format!("/proc/self/fd/{}", held.still().as_raw_fd());
-            rustix::fs::linkat(
-                rustix::fs::CWD,
-                link,
-                &parent,
-                name,
-                AtFlags::SYMLINK_FOLLOW,
-            )
-            .map_err(|e| link_err(e.into()))
+            let link = format!("/proc/self/fd/{}", own.as_raw_fd());
+            rustix::fs::linkat(rustix::fs::CWD, link, parent, name, AtFlags::SYMLINK_FOLLOW)
+                .map_err(|e| link_err(e.into()))
         }
         #[cfg(target_os = "macos")]
         {
@@ -1472,12 +1588,12 @@ impl HostFs for NativeFs {
                 .linkable
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !*linkable && file.stat()?.links == 0 {
+            if !*linkable && stat(own.metadata().map_err(err)?)?.links == 0 {
                 return Err(Errno::ENOENT);
             }
             #[cfg(test)]
             files_tests::run(&files_tests::AFTER_CHECK);
-            rustix::fs::linkat(&hidden.dir, &hidden.name, &parent, name, AtFlags::empty())
+            rustix::fs::linkat(&hidden.dir, &hidden.name, parent, name, AtFlags::empty())
                 .map_err(|e| link_err(e.into()))?;
             *linkable = false;
             Ok(())
@@ -1740,13 +1856,13 @@ impl HostFs for NativeFs {
             builder.mode(new.mode);
             builder
         };
-        self.making(p, new, || {
-            self.root.create_dir_with(path(p)?, &builder).map_err(err)
+        self.making(p, new, |dir, name| {
+            dir.create_dir_with(name, &builder).map_err(err)
         })
     }
     fn unlink(&self, p: &[u8], d: bool) -> Result<(), Errno> {
         #[cfg(target_os = "macos")]
-        let lock = self.name_lock(p);
+        let lock = Self::name_lock((&self.root, &path(p)?));
         #[cfg(target_os = "macos")]
         let _held = lock
             .as_ref()
@@ -1803,13 +1919,38 @@ impl HostFs for NativeFs {
         })
     }
     fn link(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
-        let _naming = naming();
-        self.root
-            .hard_link(path(a)?, &self.root, path(b)?)
-            .map_err(link_err)
+        let (old, new) = (self.place(&path(a)?)?, self.place(&path(b)?)?);
+        let ((from, a), (to, b)) = (old.at(&self.root), new.at(&self.root));
+        let _naming = new.device().naming();
+        from.hard_link(a, to, b).map_err(link_err)
     }
     fn symlink_as(&self, a: &[u8], b: &[u8], new: New) -> Result<(), Errno> {
-        self.making(b, new, || self.link_to(a, b))
+        let target = path(a)?;
+        #[cfg(not(windows))]
+        let make = |dir: &Dir, link: &Path| dir.symlink(&target, link).map_err(err);
+        // Windows records whether a reparse point targets a directory.
+        // Resolve the target from the link's parent through the retained
+        // capability; never inspect an ambient path to select its type.
+        // Creating a link does not access its target. Keep unresolvable
+        // targets as file links, including cross-mount guest targets which
+        // MountedFs resolves separately. Subsequent Host access still uses
+        // the retained capability and rejects targets outside that root.
+        #[cfg(windows)]
+        let directory = {
+            let resolved = path(b)?.parent().unwrap_or(Path::new("")).join(&target);
+            let found = self.root.metadata(resolved);
+            found.is_ok_and(|metadata| metadata.is_dir())
+        };
+        #[cfg(windows)]
+        let make = |dir: &Dir, link: &Path| {
+            if directory {
+                dir.symlink_dir(&target, link)
+            } else {
+                dir.symlink_file(&target, link)
+            }
+            .map_err(err)
+        };
+        self.making(b, new, make)
     }
     fn readlink(&self, p: &[u8]) -> Result<Vec<u8>, Errno> {
         self.root
@@ -1818,22 +1959,23 @@ impl HostFs for NativeFs {
             .map_err(err)
     }
     fn rename(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
-        let _naming = naming();
-        // The name it replaces goes as an unlink's does.
-        #[cfg(target_os = "macos")]
-        let lock = self.name_lock(b);
-        #[cfg(target_os = "macos")]
-        let _held = lock
-            .as_ref()
-            .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
         let rename = || -> Result<(), Errno> {
             #[cfg(windows)]
             if self.rename_ends_before(a, b)? {
                 return Ok(());
             }
-            self.root
-                .rename(path(a)?, &self.root, path(b)?)
-                .map_err(err)
+            let (old, new) = (self.place(&path(a)?)?, self.place(&path(b)?)?);
+            let (from, to) = (old.at(&self.root), new.at(&self.root));
+            // The device of both, or the host refuses it.
+            let _naming = new.device().naming();
+            // The name it replaces goes as an unlink's does.
+            #[cfg(target_os = "macos")]
+            let lock = Self::name_lock(to);
+            #[cfg(target_os = "macos")]
+            let _held = lock
+                .as_ref()
+                .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
+            from.0.rename(from.1, to.0, to.1).map_err(err)
         };
         // Of a directory `b` that `a` is in, Linux says that it is not empty
         // (`ENOTEMPTY`), once both are found on one file system; the host may
@@ -1880,7 +2022,8 @@ impl HostFs for NativeFs {
             };
             let (old_dir, old) = parent(a)?;
             let (new_dir, new) = parent(b)?;
-            let _naming = naming();
+            let number = cap_key(&new_dir.dir_metadata().map_err(err)?)?.0;
+            let _naming = device(number).naming();
             let flags = if flags == 1 {
                 RenameFlags::NOREPLACE
             } else {
@@ -2074,14 +2217,15 @@ fn cap_stat(m: cap_std::fs::Metadata) -> Result<FileStat, Errno> {
     #[cfg(not(unix))]
     {
         #[cfg(windows)]
-        let (inode, links) = {
+        let links = {
             // Read from a handle, as in `cap_key`.
             use cap_fs_ext::MetadataExt;
-            (m.ino(), m.nlink())
+            m.nlink()
         };
         #[cfg(not(windows))]
-        let (inode, links) = (0, 1);
-        let (uid, gid) = owner_of((0, inode));
+        let links = 1;
+        let key = cap_key(&m)?;
+        let (inode, (uid, gid)) = (key.1, owner_of(key));
         Ok(FileStat {
             inode,
             size: m.len(),
@@ -2112,8 +2256,10 @@ mod files_tests {
         #[cfg(target_os = "macos")]
         pub(super) static AFTER_CHECK: Hook = const { std::cell::RefCell::new(None) };
         /// Run by a call on this thread that made a file, before it records the
-        /// owner.
+        /// owner: with the locks held, but for a file without a name.
         pub(super) static AFTER_MAKE: Hook = const { std::cell::RefCell::new(None) };
+        /// Run by a call on this thread that is about to take the lock on names.
+        pub(super) static BEFORE_NAMING: Hook = const { std::cell::RefCell::new(None) };
     }
     pub(super) fn run(hook: &'static std::thread::LocalKey<Hook>) {
         hook.with(|hook| {
@@ -3132,46 +3278,196 @@ mod files_tests {
         }
         drop(file);
     }
+    /// `call`, with `then` run where `hook` is.
+    #[cfg(unix)]
+    fn hooked<T>(
+        hook: &'static std::thread::LocalKey<Hook>,
+        then: impl FnMut() + 'static,
+        call: impl FnOnce() -> T,
+    ) -> T {
+        hook.with(|hook| *hook.borrow_mut() = Some(Box::new(then)));
+        let out = call();
+        hook.with(|hook| hook.borrow_mut().take());
+        out
+    }
+    #[cfg(unix)]
+    const LONG: std::time::Duration = std::time::Duration::from_secs(5);
+    #[cfg(unix)]
+    const SHORT: std::time::Duration = std::time::Duration::from_millis(100);
+    /// Whether `call` ends on a thread of its own, within [`LONG`].
+    #[cfg(unix)]
+    fn ends(call: impl FnOnce() + Send + 'static) -> bool {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            call();
+            let _ = done.send(());
+        });
+        wait.recv_timeout(LONG).is_ok()
+    }
     /// The owner of a file goes with it, whatever other calls do with names.
     #[cfg(unix)]
     #[test]
     fn names_and_owners_go_together() {
-        for link in [false, true] {
+        use super::files_tests::{AFTER_MAKE, BEFORE_NAMING};
+        const ROOTS: [&[u8]; 3] = [b"directory", b"link", b"file"];
+        for roots in ROOTS {
             let x = Fixture::new();
             let mine = New {
                 mode: 0o711,
                 uid: 1000,
                 gid: 1000,
             };
-            if link {
-                x.fs().open(b"roots", 66, 0o600).unwrap();
-            } else {
+            if roots == b"directory" {
                 x.fs().mkdir(b"roots", 0o755).unwrap();
+            } else {
+                x.fs().open(b"roots", 66, 0o600).unwrap();
             }
             std::thread::scope(|threads| {
                 let (made, start) = std::sync::mpsc::channel();
+                let (asks, asked) = std::sync::mpsc::channel();
                 let fs = x.fs();
                 threads.spawn(move || {
                     start.recv().unwrap();
-                    fs.rename(b"roots", b"new").unwrap();
+                    let asks = move || asks.send(()).unwrap();
+                    hooked(&BEFORE_NAMING, asks, || fs.rename(b"roots", b"new")).unwrap();
                 });
-                super::files_tests::AFTER_MAKE.with(|hook| {
-                    *hook.borrow_mut() = Some(Box::new(move || {
-                        let _ = made.send(());
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }));
-                });
-                let out = if link {
-                    x.fs().symlink_as(b"to", b"new", mine)
-                } else {
-                    x.fs().mkdir_as(b"new", mine)
+                // The rename has come to the lock, and has time to go past it.
+                let wait = move || {
+                    made.send(()).unwrap();
+                    asked.recv_timeout(LONG).unwrap();
+                    std::thread::sleep(SHORT);
                 };
-                super::files_tests::AFTER_MAKE.with(|hook| hook.borrow_mut().take());
+                let out = hooked(&AFTER_MAKE, wait, || match roots {
+                    b"directory" => x.fs().mkdir_as(b"new", mine),
+                    b"link" => x.fs().symlink_as(b"to", b"new", mine),
+                    _ => x.fs().open_as(b"new", 66, mine).map(drop),
+                });
                 assert_eq!(out, Ok(()));
             });
             let moved = x.fs().metadata(b"new", false).unwrap();
-            assert_eq!((moved.uid, moved.gid), (0, 0), "{link}");
+            assert_eq!((moved.uid, moved.gid), (0, 0), "{roots:?}");
         }
+    }
+    /// While a host makes a file, however long it takes, calls on the files of
+    /// another device do not wait for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_being_made_holds_up_its_own_device_alone() {
+        use super::files_tests::AFTER_MAKE;
+        let x = Fixture::new();
+        let devices = std::sync::Arc::new(NativeFs::new(Path::new("/dev")).unwrap());
+        let of = |fs: &NativeFs, p: &[u8]| fs.key(p, true).unwrap().0;
+        assert_ne!(of(x.fs(), b"."), of(&devices, b"null"));
+        let looked = || {
+            let (devices, ended) = (devices.clone(), Arc::new(Mutex::new(None)));
+            let tell = ended.clone();
+            let look = move || {
+                let devices = devices.clone();
+                *tell.lock().unwrap() = Some(ends(move || {
+                    devices.metadata(b"null", true).unwrap();
+                    // One that gives a name, which is there.
+                    devices.mkdir(b"null", 0o700).unwrap_err();
+                }));
+            };
+            (look, ended)
+        };
+        type Make = fn(&NativeFs) -> Result<(), Errno>;
+        let ways: [(&str, Make); 3] = [
+            ("mkdir", |fs| fs.mkdir(b"d", 0o700)),
+            ("symlink", |fs| fs.symlink(b"to", b"l")),
+            ("open", |fs| fs.open(b"f", 0o102, 0o600).map(drop)),
+        ];
+        for (way, make) in ways {
+            let (look, ended) = looked();
+            assert_eq!(hooked(&AFTER_MAKE, look, || make(x.fs())), Ok(()), "{way}");
+            assert_eq!(*ended.lock().unwrap(), Some(true), "{way}");
+        }
+    }
+    /// A link to an open file that waits for a long write to it holds up no
+    /// call on other names.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_link_that_waits_for_its_file_holds_up_no_names() {
+        let x = Fixture::new();
+        // Not every file system has files without a name.
+        let Ok(file) = x.fs().tmpfile(b"", 2, 0o600.into()) else {
+            return;
+        };
+        // A second name is one that the file is asked for on every host.
+        x.fs().link_file(&*file, b"first").unwrap();
+        let native = file.as_any().unwrap().downcast_ref::<NativeFile>().unwrap();
+        let writes = native.file.lock().unwrap();
+        std::thread::scope(|threads| {
+            let (starts, started) = std::sync::mpsc::channel();
+            let (fs, linked) = (x.fs(), &file);
+            let link = threads.spawn(move || {
+                starts.send(()).unwrap();
+                fs.link_file(&**linked, b"named")
+            });
+            started.recv().unwrap();
+            std::thread::sleep(SHORT);
+            let again = NativeFs::new(&x.base.join("root")).unwrap();
+            let made = ends(move || again.mkdir(b"d", 0o700).unwrap());
+            drop(writes);
+            assert_eq!(link.join().unwrap(), Ok(()));
+            assert!(made);
+        });
+    }
+    /// The group that a file without a name takes is that of the directory it
+    /// was made in, whatever has that one's name by then.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_file_without_a_name_takes_the_group_of_the_directory_it_is_in() {
+        let x = Fixture::new();
+        x.fs().mkdir(b"d", 0o755).unwrap();
+        x.fs().set_owner(b"d", true, None, Some(60)).unwrap();
+        x.fs().set_mode(b"d", 0o2775).unwrap();
+        let root = x.base.join("root");
+        let moves = move || {
+            std::fs::rename(root.join("d"), root.join("gone")).unwrap();
+            std::fs::create_dir(root.join("d")).unwrap();
+        };
+        let new = New {
+            mode: 0o600,
+            uid: 1000,
+            gid: 1000,
+        };
+        let make = || x.fs().tmpfile(b"d", 2, new);
+        let Ok(file) = hooked(&super::files_tests::AFTER_MAKE, moves, make) else {
+            return;
+        };
+        let made = file.stat().unwrap();
+        assert_eq!((made.uid, made.gid), (1000, 60));
+    }
+    /// An open that was to make a file and finds a FIFO made meanwhile waits
+    /// for the other end of it with no lock held.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_that_waits_for_a_fifo_holds_up_no_names() {
+        let x = Fixture::new();
+        let fifo = x.base.join("root/fifo");
+        std::thread::scope(|threads| {
+            let (makes, made) = std::sync::mpsc::channel();
+            let (fs, at) = (x.fs(), fifo.clone());
+            let mut first = true;
+            let make = move || {
+                if std::mem::take(&mut first) {
+                    let run = std::process::Command::new("mkfifo").arg(&at).status();
+                    assert!(run.unwrap().success());
+                    makes.send(()).unwrap();
+                }
+            };
+            let hook = &super::files_tests::BEFORE_NAMING;
+            let open = threads.spawn(move || hooked(hook, make, || fs.open(b"fifo", 0o101, 0o600)));
+            made.recv().unwrap();
+            std::thread::sleep(SHORT);
+            let again = NativeFs::new(&x.base.join("root")).unwrap();
+            let ended = ends(move || again.mkdir(b"d", 0o700).unwrap());
+            let other = std::fs::File::open(&fifo).unwrap();
+            open.join().unwrap().unwrap();
+            drop(other);
+            assert!(ended);
+        });
     }
     #[test]
     fn native_rename_flags() {

@@ -851,7 +851,8 @@ pub trait FileHandle: Send + Sync {
 }
 /// What a call gives a file it makes, as the file appears: its permission bits
 /// and the IDs of its maker. In a set-group-ID directory the file takes that
-/// one's group, and a directory its bit, whatever `gid` says.
+/// one's group, whatever `gid` says. A directory takes the bit too, in a mounted
+/// host directory where the host gives it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct New {
     pub mode: u32,
@@ -913,7 +914,8 @@ pub trait HostFs: Send + Sync {
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
         self.symlink_as(target, path, 0o777.into())
     }
-    /// Makes a symbolic link, whose mode is 0777 whatever `new` says.
+    /// Makes a symbolic link, whose mode is not that of `new`: 0777, or in a
+    /// mounted host directory what the host gives it.
     fn symlink_as(&self, target: &[u8], path: &[u8], new: New) -> Result<(), Errno>;
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno>;
     /// [`Self::readlink`] for a walk that follows the link at `path`, whose

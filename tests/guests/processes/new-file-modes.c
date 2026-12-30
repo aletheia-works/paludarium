@@ -32,7 +32,7 @@ static void need(int good, int line) {
 static const char *const ways[] = {"open", "openat2", "by a link", "unnamed", "file", "no type", "fifo", "socket", "mkdir", "symlink", "bind"};
 #define WAYS (sizeof ways / sizeof *ways)
 
-// Makes one thing by `way`, tells its mode and group, and takes it away.
+// Makes one thing by `way`, tells its mode, user and group, and takes it away.
 static void one(unsigned way, mode_t mode) {
     struct {
         uint64_t flags, mode, resolve;
@@ -66,7 +66,7 @@ static void one(unsigned way, mode_t mode) {
         return;
     }
     NEED(!(fd >= 0 ? fstat(fd, &st) : lstat("new", &st)));
-    printf(" %s=%o:%u:%s", ways[way], st.st_mode & 07777, st.st_uid, st.st_gid == GROUP ? "directory's" : "own");
+    printf(" %s=%o:%u:%u", ways[way], st.st_mode & 07777, st.st_uid, st.st_gid);
     if (fd >= 0) close(fd);
     if (way == 8)
         NEED(!rmdir("new"));

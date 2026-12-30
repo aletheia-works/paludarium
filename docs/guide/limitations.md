@@ -2324,8 +2324,8 @@ still follow 7.0 and are moving to master
 - **The first name of an unnamed file under Landlock**: in a Landlock domain,
   `linkat` gives a file that `O_TMPFILE` made no name, with `ENOENT`, where the
   new path has a `..` at the root of a tree that `open_tree` cloned, where a
-  short path leads through a symbolic link to a directory on a mount made
-  later whose full path reaches 4096 bytes, or where a symbolic link on the way
+  short path leads through a symbolic link to a directory, on a mount made
+  while the guest runs, whose full path reaches 4096 bytes, or where a symbolic link on the way
   is exchanged during the call. Linux gives the name. This is being
   implemented.
 - **`OPENAT2_REGULAR` of a device with a slash after its name**: an `openat2`

@@ -4784,7 +4784,10 @@ fn posix_timer_signal_reaches_sigtimedwait() {
         b
     }));
     assert_eq!(timer, 0);
-    // Arm it for 20 ms, block nothing, and wait for SIGALRM.
+    // Arm it for 20 ms, block SIGALRM, which would end the process if it were
+    // left open, and wait for it.
+    f.mem.write_u64(GuestAddr(set), 1 << 13).unwrap();
+    assert_eq!(f.ret(nr::RT_SIGPROCMASK, &[0, set, 0, 8]), 0);
     for (i, v) in [0u64, 0, 0, 20_000_000].iter().enumerate() {
         f.mem.write_u64(GuestAddr(spec + 8 * i as u64), *v).unwrap();
     }

@@ -55,8 +55,8 @@ pub(crate) enum Ended {
     /// By anything else: as the process ends, or the thread for another's
     /// `execve`, or by an error. The call is not to look at its files again
     /// then, nor to write what they would give: a thread that would serve
-    /// that fault may be gone, and a timer's signal, which ends the process
-    /// as good as when it was sent, is not to be left blocked for a file.
+    /// that fault may be gone, and the signal that ended the process as it
+    /// was sent is not to be left blocked for a file.
     Other(Errno),
 }
 impl From<Errno> for Ended {

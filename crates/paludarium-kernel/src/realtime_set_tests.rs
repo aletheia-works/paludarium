@@ -282,6 +282,8 @@ fn a_set_past_an_absolute_realtime_posix_timer_sends_its_signal() {
     let at = realtime(&f) + HOUR;
     posix_arm(&mut f, timer, ABSTIME, HOUR / 6, at);
     f.mem.write_u64(GuestAddr(set), 1 << 13).unwrap(); // SIGALRM
+    // Blocked, as one left open would end the process.
+    assert_eq!(f.ret(nr::RT_SIGPROCMASK, &[0, set, 0, 8]), 0);
     f.mem.write_u64(GuestAddr(timeout), 0).unwrap();
     f.mem.write_u64(GuestAddr(timeout + 8), 0).unwrap();
     assert_eq!(

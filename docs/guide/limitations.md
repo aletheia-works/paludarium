@@ -3008,37 +3008,22 @@ still follow 7.0 and are moving to master
   decided, as by a signal that dumps no core, the memory limit or another
   thread's exit, nor as another thread's `execve` ends its thread: a `poll`'s
   zeros and a `select`'s sets stay as they were.
-- **A timer's signal and a tracer, in a `ppoll` or a `pselect6`**: for a signal
+- **A timer's signal and a tracer, in a `ppoll` or a `pselect6`**: a signal
   that only the call's mask lets in, and whose default is to end the process
-  without a core dump, Linux asks whether the thread it is sent to is traced, which is the leader for
-  `ITIMER_REAL`. If it is, nothing ends: the call looks at its files once more
-  and returns one that is ready, such as a terminal after a change that did not
-  wake the wait, and the signal stays blocked. If it is not, the process ends,
-  also where the thread that waits is traced. Here the call gives `EINTR`
-  without that look, and the thread that waits takes the signal: if it is
-  traced, its tracer is told and may cancel the signal, and if it is not, the
-  process ends, also where the leader is traced.
-- **When a timer's signal is decided, in part**: Linux 7.4 decides as a
-  signal is sent, once, whether it ends its process, by the actions and
-  masks of that moment and after what the signals before it did. Every
-  sender does so here but a timer, one of `timer_create` or `ITIMER_REAL`:
-  its signal ends the process as a thread takes it, or as a wait that only a
-  fatal signal ends looks at it. So one that waits for a parent in `vfork`
-  ends the process at once if its handler is taken away meanwhile, where the
-  parent waits on in Linux. Of two that run out at once, the second ends a
-  process asleep in `vfork` though the first waits there, where Linux
-  chooses a thread that sleeps with a signal pending for no other, so that
-  both wait. A thread that reads a signal file can take one that another
-  thread leaves open, and one in `rt_sigtimedwait` one that it leaves open
-  itself; and one that the init of a PID namespace blocks, and another of
-  its threads leaves open, does not end it. In Linux each ends the process.
-  And the waiting signal of a periodic timer that was then set anew or disarmed
-  is gone if it is unblocked while ignored, where in Linux it ends the
-  process as its action is the default again.
-  A timer's `SIGCONT` that comes just as a thread begins the stop of a signal
-  it has taken can come too early to end that stop, and takes the stop signal
-  away too late to prevent it: the process stays stopped, where in Linux it
-  goes on.
+  without a core dump, ends nothing as it is sent to a thread that is traced,
+  which is the leader for `ITIMER_REAL`. Linux's call then looks at its files
+  once more and returns one that is ready, such as a terminal after a change
+  that did not wake the wait, and the signal stays blocked. Here the call gives
+  `EINTR` without that look, and the thread that waits takes the signal: if it
+  is traced, its tracer is told and may cancel the signal, and if it is not,
+  the process ends.
+- **A timer's signal that waits, in part**: the waiting signal of a periodic
+  timer that was then set anew or disarmed is gone if it is unblocked while
+  ignored, where in Linux it ends the process as its action is the default
+  again. A timer's `SIGCONT` that comes just as a thread begins the stop of a
+  signal it has taken can come too early to end that stop, and takes the stop
+  signal away too late to prevent it: the process stays stopped, where in
+  Linux it goes on.
 - **epoll's ready list, in part**: an epoll lists the files it watches in
   the order they woke, as Linux's ready list does, only for eventfds,
   pipes, `AF_UNIX` sockets, pseudo-terminals, signal files, timerfds, TCP

@@ -4241,7 +4241,6 @@ impl Kernel {
         let Some(release) = self.vfork_wait.take() else {
             return Ok(());
         };
-        let traced = self.processes.traces.tracer_of(thread.tid).is_some();
         let _apart = crate::waits::Apart::new();
         let _sleeps = self.group.sleep_killable(&self.inbox, thread.tid);
         let _shown = self.inbox.tif().sleep_uninterruptible();
@@ -4264,10 +4263,7 @@ impl Kernel {
             // `complete_signal` leaves a traced task's signals to its tracer,
             // but for SIGKILL.
             let killed = thread.state.pending.iter().any(|s| s.number == 9);
-            let timed = !traced
-                && (signals::timer_ends(&thread.state)
-                    || self.group.timer_ends(&self.inbox, thread.state.signal_mask));
-            if killed || timed || self.group.status().is_some() {
+            if killed || self.group.status().is_some() {
                 return Ok(());
             }
             // A signal it does not take keeps its inbox's wake set.

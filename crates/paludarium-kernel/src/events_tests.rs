@@ -55,6 +55,9 @@ fn pwait_handler_uses_temporary_mask_and_returns_original() {
                 mask: action_mask,
             },
         );
+        // As `rt_sigaction` tells the process of it.
+        let action = *f.thread.state.signal_actions.get(&14).unwrap();
+        f.kernel.group.set_action(14, action);
         f.kernel.group.set_timer(signals::RealTimer {
             deadline: Some(5_000_000),
             interval: 0,
@@ -102,6 +105,9 @@ fn sigsuspend_and_pause_wait_for_a_handler() {
                 mask: 1 << 11,
             },
         );
+        // As `rt_sigaction` tells the process of it.
+        let action = *f.thread.state.signal_actions.get(&14).unwrap();
+        f.kernel.group.set_action(14, action);
         f.kernel.group.set_timer(signals::RealTimer {
             deadline: Some(5_000_000),
             interval: 0,
@@ -765,6 +771,9 @@ fn integration_timer_signal_interrupts_wait() {
             mask: 0,
         },
     );
+    // As `rt_sigaction` tells the process of it.
+    let action = *f.thread.state.signal_actions.get(&14).unwrap();
+    f.kernel.group.set_action(14, action);
     f.kernel.group.set_timer(signals::RealTimer {
         deadline: Some(5_000_000),
         interval: 0,
@@ -14497,6 +14506,9 @@ fn a_poll_looks_at_every_file_before_it_ends() {
                     mask: 0,
                 },
             );
+            // As `rt_sigaction` tells the process of it.
+            let action = *f.thread.state.signal_actions.get(&14).unwrap();
+            f.kernel.group.set_action(14, action);
             f.kernel.group.set_timer(signals::RealTimer {
                 deadline: Some(5_000_000),
                 interval: 0,

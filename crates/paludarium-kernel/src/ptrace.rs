@@ -531,8 +531,6 @@ pub(crate) struct Traces {
     /// credentials in force or has failed ([`crate::Processes::exec_looks`]).
     /// Changed and read only with `tracees` locked.
     gaining: Mutex<Vec<(Arc<crate::SignalInbox>, crate::users::UserNs)>>,
-    /// How many of those have ended ([`Self::execs_ended`]).
-    gained: AtomicU64,
 }
 
 /// An `execve` that gains by the trace it found
@@ -555,7 +553,7 @@ impl Drop for ExecLooked {
         {
             gaining.swap_remove(at);
         }
-        traces.gained.fetch_add(1, Ordering::SeqCst);
+        self.inbox.exec_ended();
     }
 }
 
@@ -633,13 +631,6 @@ impl Traces {
     #[cfg(test)]
     pub(crate) fn unsafe_exec(&self, tid: u32, user: &crate::users::UserNs) -> bool {
         (self.lock().get(&tid)).is_some_and(|t| t.credentials.makes_unsafe(user))
-    }
-    /// How many `execve`s that gained by the trace they found have ended.
-    /// Whoever asks whether a task may be traced reads it first, and
-    /// [`crate::Processes::trace_found`] has all asked again if one ended
-    /// since: the task has other credentials then.
-    pub(crate) fn execs_ended(&self) -> u64 {
-        self.gained.load(Ordering::SeqCst)
     }
     /// The process that traces task `tid`, if it is traced.
     pub(crate) fn tracer_of(&self, tid: u32) -> Option<u32> {
@@ -870,7 +861,8 @@ impl crate::Processes {
         (traced, looked)
     }
     /// [`Self::trace`] for the thread of `inbox`, which had the number `tid`
-    /// as it was looked up, when `ended` was read ([`Traces::execs_ended`]):
+    /// as it was looked up, when `ended` was read
+    /// ([`crate::SignalInbox::execs_ended`]):
     /// nothing if an `execve` gave the number to another since, ended the
     /// thread or gave it other credentials; `EPERM` if it is traced already,
     /// or runs an `execve` that gains by having found no such trace
@@ -884,7 +876,7 @@ impl crate::Processes {
         ended: u64,
     ) -> Option<Result<TraceId, Errno>> {
         let mut tracees = self.traces.lock();
-        if self.traces.execs_ended() != ended || group.number_of(inbox) != Some(tid) {
+        if inbox.execs_ended() != ended || group.number_of(inbox) != Some(tid) {
             return None;
         }
         let kept_out = (self.traces.gaining.lock())
@@ -2697,7 +2689,7 @@ impl Kernel {
         // of what it is then; the leader another one replaces is gone.
         let found = group.member(tid).ok_or(Errno::EPERM)?;
         let trace = loop {
-            let ended = self.processes.traces.execs_ended();
+            let ended = found.execs_ended();
             let tid = group.number_of(&found).ok_or(Errno::EPERM)?;
             let view = self.processes.view(pid).ok_or(esrch)?;
             let Some(public) = group.public(tid) else {
@@ -3462,8 +3454,13 @@ mod tests {
         end(trace(&root, 0));
         // Once it has ended, what was asked before no longer counts.
         drop(looked);
-        assert_eq!(processes.traces.execs_ended(), 1);
+        assert_eq!(inbox.execs_ended(), 1);
         assert_eq!(trace(&plain, 0), None);
+        // Another thread's, ended meanwhile, has nobody ask again.
+        group.register(2, Arc::default());
+        let other = group.member(2).unwrap();
+        drop(processes.exec_looks((2, &other), &user, true));
+        assert_eq!((inbox.execs_ended(), other.execs_ended()), (1, 1));
         assert!(matches!(trace(&plain, 1), Some(Ok(_))));
         // Traced like that as it looks, it gains nothing and keeps nobody out.
         let (traced, looked) = processes.exec_looks((1, &inbox), &user, true);

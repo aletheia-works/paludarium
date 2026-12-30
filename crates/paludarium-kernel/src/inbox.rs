@@ -35,6 +35,9 @@ pub struct SignalInbox {
     /// How many signals have been sent here and woken the listeners, so that
     /// a thread they woke can tell a signal from another wake.
     notices: AtomicU64,
+    /// How many `execve`s of its thread that gained by the trace they found
+    /// have ended ([`Self::execs_ended`]).
+    execs: AtomicU64,
     /// The discards of the thread group this inbox belongs to.
     discards: Mutex<Option<Arc<signals::Discards>>>,
     /// The thread group's count of the signals its threads made pending
@@ -84,6 +87,7 @@ impl Default for SignalInbox {
             tif: Arc::new(Tif::new(Arc::clone(&blocked), Arc::clone(&wake))),
             targets: Mutex::default(),
             notices: AtomicU64::default(),
+            execs: AtomicU64::default(),
             discards: Mutex::default(),
             arrivals: Mutex::default(),
             actions: Mutex::default(),
@@ -407,6 +411,17 @@ impl SignalInbox {
         if !listeners.iter().any(|existing| existing.ptr_eq(&listener)) {
             listeners.push(listener);
         }
+    }
+    /// How many `execve`s of this thread that gained by the trace they found
+    /// ([`crate::Processes::exec_looks`]) have ended. Whoever asks whether
+    /// the thread may be traced reads it first, and asks again if it moved
+    /// before the trace began: what was asked about may be other by then.
+    pub(crate) fn execs_ended(&self) -> u64 {
+        self.execs.load(Ordering::SeqCst)
+    }
+    /// Counts one more of them, with the traces locked.
+    pub(crate) fn exec_ended(&self) {
+        self.execs.fetch_add(1, Ordering::SeqCst);
     }
     /// How many signals have been sent here ([`Self::send_pending`],
     /// [`Self::send_timer`]); an interruption does not count. Read under

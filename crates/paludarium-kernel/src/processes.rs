@@ -7244,7 +7244,7 @@ impl Kernel {
         // What a trace would change of them is known before the trace is
         // looked at, so that the look decides, and nothing between it and
         // the decision's taking hold lets in a trace it did not see.
-        let (exec_credentials, _looked) = if self.files.shares_fs() {
+        let (exec_credentials, looked) = if self.files.shares_fs() {
             (after(true), None)
         } else {
             let (safe, held) = (after(false), after(true));
@@ -7718,6 +7718,8 @@ impl Kernel {
             None => publish(),
         }
         self.exec_memory = Some(memory);
+        // Its credentials are in force: who asks from here on asks of them.
+        drop(looked);
         self.release_vfork();
         Ok((closed, image.fails || copy_failed || overcommitted))
     }

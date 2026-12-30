@@ -2626,9 +2626,13 @@ fn make_room<T>(list: &mut Vec<T>, more: usize) -> Result<(), Errno> {
     list.try_reserve(more).map_err(|_| Errno::ENOMEM)
 }
 
-/// [`make_room`] for a list that never holds more than `most`: it grows to
-/// twice its room where that is enough, and never past `most`.
+/// [`make_room`] for a list that never holds more than `most`: where `more`
+/// do not fit yet it grows to twice its room, or to what they need, and never
+/// past `most`.
 fn make_room_within<T>(list: &mut Vec<T>, more: usize, most: usize) -> Result<(), Errno> {
+    if more <= list.capacity() - list.len() {
+        return Ok(());
+    }
     let grown = most.min((2 * list.capacity()).max(list.len() + more));
     let more = room_asked(list, list.capacity(), grown.saturating_sub(list.len()));
     list.try_reserve_exact(more).map_err(|_| Errno::ENOMEM)

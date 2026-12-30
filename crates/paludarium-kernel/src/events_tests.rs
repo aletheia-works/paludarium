@@ -14701,7 +14701,7 @@ fn a_poll_of_many_reads_the_first_before_it_asks_for_room() {
         ("nine", 9, array, 9, 3),
         ("all", count as usize, array, count, count.div_ceil(3)),
     ] {
-        // The list of what is watched is none of the array's room.
+        // The list of what is watched takes as much again, and no more.
         let watched = if answer < 1 << 32 {
             entries as usize
         } else {

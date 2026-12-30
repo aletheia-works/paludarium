@@ -1419,10 +1419,10 @@ pub(crate) fn truncated(c: &Context<'_>, file: &dyn FileHandle) {
 pub(crate) fn is_queue(file: &dyn FileHandle) -> bool {
     file.as_any().is_some_and(|any| any.is::<QueueFile>())
 }
-/// The device that the watches of `file` are kept by, if it is a queue or the
-/// root of their file system: the one it had at the machine's start, whatever
-/// is at its path for the caller.
-pub(crate) fn watched_device(file: &dyn FileHandle) -> Option<u64> {
+/// The device that the events of `file` go by, if it is a queue or the root of
+/// their file system: the one it had at the machine's start, whatever is at its
+/// path for the caller.
+pub(crate) fn told_device(file: &dyn FileHandle) -> Option<u64> {
     let any = file.as_any()?;
     any.downcast_ref::<QueueFile>()
         .map(|file| &file.queue.heard)
@@ -1431,7 +1431,7 @@ pub(crate) fn watched_device(file: &dyn FileHandle) -> Option<u64> {
 }
 /// Whether `file` is of the message queue file system: a queue or its root.
 pub(crate) fn is_its(file: &dyn FileHandle) -> bool {
-    watched_device(file).is_some()
+    told_device(file).is_some()
 }
 
 /// `/dev/mqueue`'s entries: `.`, `..` (`/dev`, inode `parent`), then the

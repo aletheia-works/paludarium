@@ -2532,6 +2532,12 @@ fn issue(
     // hear of it only once it ends; one that asked for `RWF_NOWAIT`, or
     // whose file cannot be polled, ends at once, and they hear of it.
     let waited = waits_for(transfer, file, &result);
+    // Linux has a request on a queue wait for a message or for room first, as
+    // none does here yet (`limitations.md`), so one that `mq_open` opened tells
+    // nothing.
+    if opened.path.is_empty() && crate::mqueue::is_queue(&**file) {
+        return result;
+    }
     if transfer.write && !waited {
         crate::files::notify_open(c, opened, crate::inotify::MODIFY);
     } else if result.is_ok() {

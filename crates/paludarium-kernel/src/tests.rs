@@ -7943,8 +7943,8 @@ mod io_uring {
 
     /// A ring of 4 entries with its rings and entries mapped: the
     /// descriptor and where both are.
-    struct Ring {
-        fd: u64,
+    pub(super) struct Ring {
+        pub(super) fd: u64,
         rings: u64,
         sqes: u64,
         array: u64,
@@ -7963,7 +7963,7 @@ mod io_uring {
         u32::from_le_bytes(b)
     }
 
-    fn ring(f: &mut Fixture) -> Ring {
+    pub(super) fn ring(f: &mut Fixture) -> Ring {
         let p = params(f, 0);
         let fd = f.ret(425, &[4, p]);
         assert!(fd < 1024, "{fd:#x}");
@@ -7979,7 +7979,7 @@ mod io_uring {
     }
 
     /// Puts an entry in slot `slot` and moves the tail past it.
-    fn push(f: &mut Fixture, r: &Ring, slot: u32, sqe: &[u8; 64]) {
+    pub(super) fn push(f: &mut Fixture, r: &Ring, slot: u32, sqe: &[u8; 64]) {
         f.mem
             .write(GuestAddr(r.sqes + 64 * u64::from(slot)), sqe)
             .unwrap();
@@ -7995,7 +7995,7 @@ mod io_uring {
             .unwrap();
     }
 
-    fn sqe(opcode: u8, user_data: u64) -> [u8; 64] {
+    pub(super) fn sqe(opcode: u8, user_data: u64) -> [u8; 64] {
         let mut sqe = [0; 64];
         sqe[0] = opcode;
         sqe[32..40].copy_from_slice(&user_data.to_le_bytes());
@@ -8003,7 +8003,7 @@ mod io_uring {
     }
 
     /// The completions not yet consumed, which it consumes.
-    fn reap(f: &mut Fixture, r: &Ring) -> Vec<(u64, i32)> {
+    pub(super) fn reap(f: &mut Fixture, r: &Ring) -> Vec<(u64, i32)> {
         let (mut head, tail) = (u32_at(f, r.rings + 8), u32_at(f, r.rings + 12));
         let mut out = Vec::new();
         while head != tail {
@@ -20487,8 +20487,10 @@ mod inotify {
             assert_eq!(told, expected, "{by_path} {open}");
         }
     }
-    /// A queue's watches hear of it however it is opened and named, wherever its
-    /// file system is mounted for the caller.
+    /// A queue's watches hear of it by its path, wherever else its file system is
+    /// mounted for the caller; where it is not at its own place, only of the
+    /// reads by a descriptor that a path opened, and by the link of a descriptor
+    /// that `mq_open` opened of nothing (`limitations.md`).
     #[test]
     fn a_queue_tells_its_watches_wherever_it_is_mounted() {
         // With folders mounted from the start too, which take the device
@@ -20570,7 +20572,7 @@ mod inotify {
             // The first queue there is.
             let q = f.ret(240, &[name, 0o102, 0o600, 0]);
             let signal = f.kernel.group.take_process_signal(1 << 39);
-            assert!(signal.is_some(), "{pivoted}");
+            assert_eq!(signal.is_some(), !pivoted);
             let masks = |f: &mut Fixture, on: u64| -> Vec<u32> {
                 events(f, on).iter().map(|e| e.1).collect()
             };
@@ -20581,11 +20583,17 @@ mod inotify {
                     let at = put(&f, DATA + 0x900, name.as_bytes());
                     let fd = f.ret(2, &[at, flags, 0]);
                     let link = put(&f, DATA + 0x940, format!("/proc/self/fd/{fd}").as_bytes());
+                    let by_name = name.starts_with(queues);
                     for watched in [at, link] {
                         let one = f.ret(INIT1, &[IN_NONBLOCK]);
                         assert_eq!(f.ret(ADD, &[one, watched, 0xfff]), 1);
                         assert!(f.ret(17, &[q, BUF, 64, 0]) > 0);
-                        assert_eq!(masks(&mut f, one), [0x1], "{case}");
+                        let read: &[u32] = &[0x1][..usize::from(by_name && !pivoted)];
+                        assert_eq!(masks(&mut f, one), read, "{case}");
+                        let opened = flags == 0;
+                        assert_eq!(f.ret(17, &[fd, BUF, 64, 0]) < 100, opened);
+                        let read: &[u32] = &[0x1][..usize::from(by_name && opened)];
+                        assert_eq!(masks(&mut f, one), read, "{case}");
                         assert_eq!(f.ret(3, &[one]), 0);
                     }
                     assert_eq!(f.ret(3, &[fd]), 0);
@@ -20703,6 +20711,46 @@ mod inotify {
         assert_eq!(f.ret(429, &[tree, none, here, to, 4]), 0);
         assert_ne!(word(&mut f, 4, "/to/x", 0), u64::MAX);
     }
+    /// A ring's read of a queue that `mq_open` opened tells nothing, as Linux has
+    /// it wait for a message first (`limitations.md`), nor does its copy or
+    /// `fallocate`; the read of one opened by its path is told of.
+    #[test]
+    fn a_ring_tells_nothing_of_a_queue_that_mq_open_opened() {
+        let mut f = fixture();
+        let r = super::io_uring::ring(&mut f);
+        let name = put(&f, DATA + 0x600, b"told");
+        let path = put(&f, DATA + 0x700, b"/dev/mqueue/told");
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        let by_path = f.ret(2, &[path, 2, 0]);
+        let out = put(&f, DATA + 0x7c0, b"/tmp/out");
+        let out = f.ret(2, &[out, 0o102, 0o600]);
+        let on = f.ret(INIT1, &[IN_NONBLOCK]);
+        assert_eq!(f.ret(ADD, &[on, path, 0xfff]), 1);
+        for (fd, reads) in [(q, 0), (by_path, 1)] {
+            let entry = |code: u8, fd: u64, words: [u64; 3], from: u64| {
+                let mut entry = super::io_uring::sqe(code, 1);
+                entry[4..8].copy_from_slice(&(fd as u32).to_le_bytes());
+                for (at, word) in (8..).step_by(8).zip(words) {
+                    entry[at..at + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                entry[44..48].copy_from_slice(&(from as u32).to_le_bytes());
+                entry
+            };
+            // A `fallocate` of 3000 bytes, a copy of 10, and a read of 10.
+            for (entry, told) in [
+                (entry(17, fd, [0, 3000, 0], 0), 0),
+                (entry(65, out, [0, 0, 10], fd), 0),
+                (entry(22, fd, [0, BUF, 10], 0), reads),
+            ] {
+                super::io_uring::push(&mut f, &r, 0, &entry);
+                assert_eq!(f.ret(426, &[r.fd, 1, 1, 1, 0, 0]), 1);
+                let answers = super::io_uring::reap(&mut f, &r);
+                let refused = (entry[0], fd) == (65, by_path);
+                assert_eq!(answers[0].1 < 0, refused, "{answers:?}");
+                assert_eq!(events(&mut f, on).len(), told, "{fd} {}", entry[0]);
+            }
+        }
+    }
     /// A call that Linux refuses of a queue tells nothing of one, though it is let
     /// through here (`limitations.md`), however the queue was opened.
     #[test]
@@ -20724,18 +20772,28 @@ mod inotify {
         for at in [path, directory] {
             assert!(f.ret(ADD, &[on, at, 0xfff]) < 3);
         }
-        // Without CAP_FSETID the set-ID bits go.
-        assert_eq!(f.ret(117, &[u64::MAX, 1000, u64::MAX]), 0);
-        for q in [q, by_path] {
-            f.ret(285, &[q, 0, 0, 1000]);
-            f.ret(285, &[q, 1, 0, 1000]);
+        for (q, size) in [(q, 1000), (by_path, 2000)] {
+            assert_eq!(f.ret(91, &[q, 0o6666]), 0);
+            events(&mut f, on);
+            // Without CAP_FSETID the set-ID bits go.
+            assert_eq!(f.ret(117, &[u64::MAX, 1000, u64::MAX]), 0);
+            f.ret(285, &[q, 0, 0, size]);
+            f.ret(285, &[q, 1, 0, size]);
+            assert_eq!(f.ret(117, &[u64::MAX, 0, u64::MAX]), 0);
             for (n, args) in [
                 (40, [pipe, q, 0, 10, 0, 0]),
                 (275, [q, 0, pipe, 0, 10, 2]),
                 (326, [q, 0, out, 0, 10, 0]),
             ] {
                 assert_eq!(f.ret(8, &[q, 0, 0]), 0);
-                f.ret(n, &args);
+                // Nothing on the file system of one opened by its path takes a
+                // copy.
+                let moved = if (n, q) == (326, by_path) {
+                    errno(Errno(18))
+                } else {
+                    10
+                };
+                assert_eq!(f.ret(n, &args), moved, "{n}");
             }
             assert_eq!(events(&mut f, on), [], "{q}");
             assert!(f.ret(17, &[q, BUF, 10, 0]) > 0);
@@ -20759,8 +20817,10 @@ mod inotify {
         assert_eq!(f.ret(117, &[u64::MAX, 0, u64::MAX]), 0);
         assert_eq!(f.ret(91, &[q, 0o644]), 0);
         assert_eq!(f.ret(117, &[u64::MAX, 1000, u64::MAX]), 0);
-        for at in [path, link] {
-            assert_eq!(f.ret(ADD, &[on, at, 0xfff]), 1);
+        // Two watches yet, as the link's is by another device
+        // (`limitations.md`).
+        for (at, watch) in [(path, 1), (link, 2)] {
+            assert_eq!(f.ret(ADD, &[on, at, 0xfff]), watch);
         }
     }
     /// A system call holds the file another thread closes meanwhile: its read

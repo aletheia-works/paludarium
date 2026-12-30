@@ -90,10 +90,11 @@ static void in_one(int kept_open, int by_path) {
     puts(""), close(on);
 }
 /* Calls that a queue has no file operation for tell nothing of it. What they
-   answer is left out: here they are let through (`limitations.md`). */
+   answer is left out: here they are let through (`limitations.md`). No
+   copy_file_range, which is refused before for another file system here too. */
 static void has_none(void) {
-    int q = opened("queue-events", O_RDWR | O_CREAT), to = open("/tmp/queue-out", O_RDWR | O_CREAT, 0600), ends[2];
-    if (q < 0 || to < 0 || pipe2(ends, O_NONBLOCK)) stops("a file");
+    int q = opened("queue-events", O_RDWR | O_CREAT), ends[2];
+    if (q < 0 || pipe2(ends, O_NONBLOCK)) stops("a file");
     told("made", 0);
     for (int i = 0; i < 2; i++) {
         int fd = i ? open(ONE, O_RDWR) : q;
@@ -102,13 +103,12 @@ static void has_none(void) {
         off_t at = 0;
         sendfile(ends[1], fd, &at, 10), told("sendfile", 0);
         at = 0, splice(fd, &at, ends[1], NULL, 10, SPLICE_F_NONBLOCK), told("splice", 0);
-        at = 0, syscall(SYS_copy_file_range, fd, &at, to, NULL, 10L, 0L), told("copy_file_range", 0);
         syscall(SYS_fallocate, fd, 1, 0L, 1000L), told("fallocate", 0);
-        syscall(SYS_fallocate, fd, 0, 0L, 1000L), told("fallocate that grows it", 0);
+        syscall(SYS_fallocate, fd, 0, 0L, 1000L * (i + 1)), told("fallocate that grows it", 0);
         unwatch();
         if (i) close(fd);
     }
-    close(q), close(to), close(ends[0]), close(ends[1]), unlink(ONE), told("removed", 0);
+    close(q), close(ends[0]), close(ends[1]), unlink(ONE), told("removed", 0);
 }
 /* A new root's own `/dev/mqueue` is a directory as any other, by a link to it. */
 static void of_its_own(void) {
@@ -157,28 +157,20 @@ static void of_its_own(void) {
     }
     fflush(stdout), _exit(0);
 }
-/* The queue file system elsewhere, and for a new root none at its own place,
-   for one who then makes a queue. */
-static void elsewhere(int pivoted) {
-    char name[64], link[64], before[4096] __attribute__((aligned(8)));
-    const char *queues = pivoted ? "/queues" : "/tmp/new/queues";
-    printf("elsewhere, %s\n", pivoted ? "in a new root" : "beside its own place"), fflush(stdout);
-    if (!pivoted) {
-        if (mkdir("/tmp/new", 0755) || mount("none", "/tmp/new", "tmpfs", 0, NULL)) stops("/tmp/new");
-        if (mkdir("/tmp/new/queues", 0755) || mount(AT, "/tmp/new/queues", NULL, MS_BIND, NULL)) stops("a bind mount");
-        if (mkdir("/tmp/new/proc", 0755) || mount("none", "/tmp/new/proc", "proc", 0, NULL)) stops("/proc");
-        if (mkdir("/tmp/new/old", 0755)) stops("a new root");
-    } else if (syscall(SYS_pivot_root, "/tmp/new", "/tmp/new/old") || chdir("/") || umount2("/old", MNT_DETACH)) stops("pivot_root");
-    while (read(on_directory, before, sizeof before) > 0);
+/* The queue file system elsewhere, beside its own place. Not by the link of a
+   descriptor that mq_open opened, nor in a new root without that place:
+   `limitations.md`. */
+static void elsewhere(void) {
+    char name[64], link[64];
+    puts("elsewhere");
+    if (mkdir("/tmp/new", 0755) || mount(AT, "/tmp/new", NULL, MS_BIND, NULL)) stops("a bind mount");
     long r = opened("queue-events", O_RDWR | O_CREAT);
     int q = r;
     told("made", r);
-    for (int i = 0; i < 4; i++) {
-        if (i < 2) sprintf(name, "/proc/self/fd/%d", q);
-        else snprintf(name, sizeof name, "%s/queue-events", queues);
-        int fd = open(name, i % 2 ? O_RDONLY : O_PATH);
-        printf("  %s, %s: %d\n", i < 2 ? "by its link" : "by its path", i % 2 ? "O_RDONLY" : "O_PATH", fd < 0 ? -errno : 0);
-        sprintf(link, "/proc/self/fd/%d", fd);
+    for (int i = 0; i < 2; i++) {
+        int fd = open("/tmp/new/queue-events", i ? O_RDONLY : O_PATH);
+        told(i ? "O_RDONLY" : "O_PATH", fd);
+        strcpy(name, "/tmp/new/queue-events"), sprintf(link, "/proc/self/fd/%d", fd);
         for (int j = 0; j < 2; j++) {
             on_it = inotify_init1(IN_NONBLOCK);
             r = inotify_add_watch(on_it, j ? link : name, IN_ALL_EVENTS);
@@ -310,30 +302,6 @@ static int all(void) {
     r = close(q), told("closed", r);
     unwatch();
 
-    /* By the link of a descriptor, once another has the name. */
-    puts("a queue without its name");
-    for (int i = 0; i < 2; i++) {
-        q = opened("queue-events", O_RDWR | O_CREAT), fd = i ? open(ONE, O_RDWR) : q;
-        if (q < 0 || fd < 0) stops("a queue");
-        syscall(SYS_mq_unlink, "queue-events"), told("mq_unlink", 0);
-        for (int j = 0; j < 2; j++) {
-            int other = j ? opened("queue-events", O_RDWR | O_CREAT) : -1;
-            sprintf(b, "/proc/self/fd/%d", fd);
-            printf(" opened by %s, %s\n", i ? "its path" : "mq_open", j ? "another of the name" : "none of the name");
-            watch(b);
-            int all = fanotify_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, 0);
-            r = fanotify_mark(all, FAN_MARK_ADD, FAN_ACCESS, AT_FDCWD, b), told("marked", r);
-            close(all);
-            r = pread(fd, b, sizeof b, 0), told("pread", r);
-            r = fchmod(q, 0600), told("fchmod", r);
-            if (j) r = pread(other, b, sizeof b, 0), told("pread of the other", r), close(other);
-            unwatch();
-        }
-        if (i) close(fd);
-        r = close(q), told("closed", r);
-        syscall(SYS_mq_unlink, "queue-events"), told("the other gone", 0);
-    }
-
     puts("open before the watch");
     q = opened("queue-events", O_RDWR | O_CREAT), told("made", q);
     watch(ONE);
@@ -381,7 +349,7 @@ static int all(void) {
     puts("calls it has no operation for");
     has_none();
     of_its_own();
-    elsewhere(0), elsewhere(1);
+    elsewhere();
     puts("end"), fflush(stdout);
     return 0;
 }

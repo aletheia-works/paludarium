@@ -159,8 +159,8 @@ pub struct Files {
     /// The queues `/dev/mqueue` shows, whose root a walk there searches.
     pub(crate) mqueue_root: crate::mqueue::Queues,
     /// The device of the message queue file system as the machine made it at
-    /// its start, which inotify's watches of it go by, wherever it is mounted
-    /// for the caller and whatever covers it.
+    /// its start, which the events of its files go by. It is the one a watch
+    /// finds wherever `/dev/mqueue` is still at its own place for the caller.
     pub(crate) mqueue_device: u64,
     /// The modes and owners root gave `/proc`'s system-wide files, shared as
     /// `dev_nodes` is.
@@ -5136,12 +5136,7 @@ pub(crate) fn watched(
     // `asked` goes whole at the end: it may hold the last of the file, whose
     // close is told by its status.
     let told = asked.held.as_ref().and_then(|d| d.told.as_ref());
-    let device = match kind {
-        // Its events go by its own device, whatever is at its path for the
-        // caller.
-        MQUEUE_MAGIC if !asked.beside_queues => c.files.mqueue_device,
-        _ => told.map_or(device, |told| told.watched_by_link()),
-    };
+    let device = told.map_or(device, |told| told.watched_by_link());
     Ok(((device, stat.inode), kind, is_directory))
 }
 /// What [`named`] gives.
@@ -5160,10 +5155,6 @@ pub(crate) struct Asked {
     /// The open file found: any that a descriptor given holds, and one the
     /// kernel makes that the link of a descriptor leads to.
     held: Option<Descriptor>,
-    /// A descriptor given holds a file of another file system than the message
-    /// queues', though at a path of theirs what is there is taken for its
-    /// status (`limitations.md`).
-    beside_queues: bool,
 }
 impl Asked {
     /// Of the file `d` holds, whose proc file system the call goes on in.
@@ -5174,7 +5165,6 @@ impl Asked {
             path: d.path.clone(),
             view: crate::proc_mounts::current(),
             held: Some(d),
-            beside_queues: false,
         }
     }
 }
@@ -5188,14 +5178,13 @@ fn found(c: &Context<'_>, p: &Route, follow: bool) -> Result<(Named, Asked), Err
     };
     if let Some(d) = linked {
         enter_own(&d);
-        if d.told.is_none() && !is_namespace(&d) {
+        if (d.told.is_none() || crate::mqueue::is_its(&*d.file)) && !is_namespace(&d) {
             // An ordinary file, or one that its mode alone decides for.
             let asked = Asked {
                 entered: Ok(()),
                 path: Vec::new(),
                 view: crate::proc_mounts::current(),
                 held: None,
-                beside_queues: !crate::mqueue::is_its(&*d.file),
             };
             return Ok((named_through(c, descriptor_followed(c.files, d)?)?, asked));
         }
@@ -5228,7 +5217,6 @@ fn found(c: &Context<'_>, p: &Route, follow: bool) -> Result<(Named, Asked), Err
         path,
         view: crate::proc_mounts::current(),
         held: None,
-        beside_queues: false,
     };
     Ok((named, asked))
 }
@@ -11097,7 +11085,12 @@ fn with_descriptor(c: &Context<'_>, fd: u64, tell: impl FnOnce(&Descriptor)) {
 /// registered). A pipe, a socket or another file no path opened has none, as
 /// Linux's pseudo files are `FMODE_NONOTIFY`.
 pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
-    if let Some(told) = d.told.as_ref().filter(|_| d.file.flags() & O_PATH == 0) {
+    let queues = crate::mqueue::told_device(&*d.file);
+    // A queue at a place where watches do not find it by its own device is
+    // told of by its path, as another file.
+    let elsewhere = !d.path.is_empty() && queues.is_some_and(|own| own != descriptor_device(c, d));
+    let told = d.told.as_ref().filter(|_| !elsewhere);
+    if let Some(told) = told.filter(|_| d.file.flags() & O_PATH == 0) {
         told.tell(mask);
         // fanotify's groups hear of its reads and writes alone, by its path.
         if !d.path.is_empty()
@@ -11115,7 +11108,7 @@ pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
         return;
     }
     // One that never tells.
-    if tells_as_made(d).is_some() {
+    if queues.is_none() && tells_as_made(d).is_some() {
         return;
     }
     if d.path.is_empty() || d.file.flags() & O_PATH != 0 || d.file.notify_event(mask) {

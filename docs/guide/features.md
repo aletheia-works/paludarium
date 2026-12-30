@@ -6276,7 +6276,8 @@ kernel.
   `/dev` first, then sysfs on `/sys`, procfs on `/proc`, devpts on
   `/dev/pts`, the tmpfs on `/dev/shm` and mqueue on `/dev/mqueue`. A tmpfs
   or a proc file system that `mount` made gives its number back once its last
-  mount is gone and nothing on it is open, and the next one takes it. An
+  mount is gone and nothing on it is open, nor a file system context of it,
+  and the next one takes it. An
   open file of a mounted proc keeps its mount in use (`umount2` gives
   `EBUSY`), and a bind mount of a file of a read-only one stays read-only. A
   bind mount shares its source's `st_dev`, as in Linux, so `df` leaves it
@@ -9831,8 +9832,9 @@ kernel.
   directory's (not with `IN_DELETE_SELF` or `IN_MOVE_SELF`, as Linux
   leaves it out). `IN_ONESHOT` removes the watch after its first event, with
   `IN_IGNORED`. When a tmpfs's superblock goes with its last mount (a bind
-  mount left keeps it, and a detached one goes with the last file open on
-  it), each watch on one of its files hears `IN_UNMOUNT`, with `IN_ISDIR`
+  mount left keeps it, a detached one goes with the last file open on
+  it, and a file system context of it that is open keeps it until it is
+  closed), each watch on one of its files hears `IN_UNMOUNT`, with `IN_ISDIR`
   for a directory, whatever it asked for, then goes with `IN_IGNORED`, as
   Linux's `fsnotify_sb_delete` ends them. The files go as
   `fsnotify_unmount_inodes` takes them, the newest connector first: the
@@ -9872,7 +9874,8 @@ kernel.
   in that mount, not of a bind mount of the same file system, and fdinfo
   shows that ID; it goes when its mount is freed (`fsnotify_vfsmount_delete`),
   so a mount that takes the ID next is not marked. As a tmpfs's superblock
-  goes with its last mount, the marks on its files and on itself go
+  goes with its last mount, or with the last file system context of it that
+  is open, the marks on its files and on itself go
   (`fsnotify_sb_delete`), so one that takes the device next is not marked.
   An evictable mark (`FAN_MARK_EVICTABLE`) holds no reference to its inode:
   once `/proc/sys/vm/drop_caches` evicts the inode, the mark goes, as

@@ -1345,8 +1345,8 @@ fn remount(
             return Err(Errno::EINVAL);
         }
     }
-    let held = c.files.namespaced().held(found.id).ok_or(Errno::EINVAL)?;
-    if !over_superblock(c, &held) {
+    let of = (found.kind, found.kept.as_ref(), found.owner.as_ref());
+    if !over_superblock(c, of) {
         return Err(Errno::EPERM);
     }
     let mask = MS_RMT_MASK | asked.sb_set | asked.sb_clear;
@@ -1356,8 +1356,8 @@ fn remount(
     let requested = (sb_flags | asked.sb_set) & !asked.sb_clear;
     reconfigure_superblock(
         c,
-        &held,
-        Some((found.id, flags)),
+        (found.kind, found.kept.as_ref()),
+        Changed::Mount(found.id, flags),
         (&asked, proc.as_ref(), pts.as_ref()),
         Some(requested & MS_RDONLY != 0),
         mask,
@@ -1427,18 +1427,19 @@ fn new_devtmpfs(
     Ok(0)
 }
 
-/// `reconfigure_super` of the superblock `held` as `asked` asks, with the
+/// `reconfigure_super` of a superblock of type `kind` that keeps `kept`, the
+/// one `changed` names, as `asked` asks, with the
 /// flags in `mask` taken from `requested` and read-only with `read_only`,
 /// or as it is with none
 /// (`EBUSY` with a file open for writing on it, or one in use that has no name
 /// left), then tmpfs's own
 /// (`shmem_reconfigure`), a proc file system's (`proc_reconfigure`, the
 /// options `proc` asks for, if any) or a devpts's (those in `pts`, if any);
-/// the mount `mount` names, if any, then takes the flags with it.
+/// a mount then takes the flags named with it.
 fn reconfigure_superblock(
     c: &Context<'_>,
-    held: &paludarium_vfs::SuperHeld,
-    mount: Option<(u64, u32)>,
+    (kind, kept): (&str, Option<&paludarium_vfs::Kept>),
+    changed: Changed<'_>,
     (asked, proc, pts): (&Tmpfs, Option<&procfs::Procfs>, Option<&devptsfs::Devpts>),
     read_only: Option<bool>,
     mask: u64,
@@ -1450,7 +1451,7 @@ fn reconfigure_superblock(
         let Some((settings, used, files)) = old else {
             // devtmpfs, whose settings and limits are its own
             // ([`DevSuper`]).
-            if held.kind == DEVTMPFS {
+            if kind == DEVTMPFS {
                 devtmpfs_reconfigured(c, asked).map_err(|refused| {
                     let errno = refused.errno;
                     said = Some(refused);
@@ -1467,7 +1468,7 @@ fn reconfigure_superblock(
                 c.files.dev_nodes.change(ptmx, mode, None, None, None);
                 return Ok(None);
             }
-            let proc_super = held.kept.as_ref().and_then(crate::proc_mounts::Super::of);
+            let proc_super = kept.and_then(crate::proc_mounts::Super::of);
             if let (Some(proc), Some(proc_super)) = (proc, proc_super) {
                 let new = proc
                     .applied(proc_super.options(), true)
@@ -1492,11 +1493,13 @@ fn reconfigure_superblock(
         Ok(Some(new.settings()))
     };
     let namespaced = c.files.namespaced();
-    let done = match mount {
-        Some((id, flags)) => {
+    let done = match changed {
+        Changed::Mount(id, flags) => {
             namespaced.reconfigure(id, read_only, Some(flags), Some(&common), &mut configure)
         }
-        None => namespaced.reconfigure_held(held, read_only, Some(&common), &mut configure),
+        Changed::Held(held) => {
+            namespaced.reconfigure_held(held, read_only, Some(&common), &mut configure)
+        }
     };
     done.map_err(|errno| said.unwrap_or_else(|| errno.into()))
 }
@@ -1516,23 +1519,33 @@ fn revealing(c: &Context<'_>, kind: &str, mount_flags: u32) -> Result<u32, Errno
         .ok_or(Errno::EPERM)
 }
 
+/// The superblock a reconfiguration changes: that of a mount, which then
+/// takes the flags, or one a context keeps.
+enum Changed<'a> {
+    Mount(u64, u32),
+    Held(&'a paludarium_vfs::SuperHeld),
+}
+
 /// Whether the caller has CAP_SYS_ADMIN over the user namespace that owns
-/// the superblock of `found`: the first one for a mount from start-up and
+/// a superblock of type `kind` that keeps `kept` and has the owner `owner`: the first one for a mount from start-up and
 /// for any sysfs, whoever owns its network namespace (`fc->global`), and
 /// its PID namespace's owner for a proc file system.
-fn over_superblock(c: &Context<'_>, found: &paludarium_vfs::SuperHeld) -> bool {
+fn over_superblock(
+    c: &Context<'_>,
+    (kind, kept, owner): (
+        &str,
+        Option<&paludarium_vfs::Kept>,
+        Option<&Arc<dyn std::any::Any + Send + Sync>>,
+    ),
+) -> bool {
     let creds = &c.process.credentials;
-    if let Some(proc) = found.kept.as_ref().and_then(crate::proc_mounts::Super::of) {
+    if let Some(proc) = kept.and_then(crate::proc_mounts::Super::of) {
         return creds.capable_in(CAP_SYS_ADMIN, proc.owner());
     }
-    if found.kind == sysfs::KIND {
+    if kind == sysfs::KIND {
         return creds.capable(CAP_SYS_ADMIN);
     }
-    match found
-        .owner
-        .as_ref()
-        .and_then(|owner| owner.downcast_ref::<Namespace>())
-    {
+    match owner.and_then(|owner| owner.downcast_ref::<Namespace>()) {
         Some(owner) => creds.capable_in(CAP_SYS_ADMIN, owner),
         None => creds.capable(CAP_SYS_ADMIN),
     }
@@ -2315,11 +2328,8 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     let creds = &c.process.credentials;
-    let over_superblock = c
-        .files
-        .namespaced()
-        .held(found.id)
-        .is_some_and(|held| over_superblock(c, &held));
+    let of = (found.kind, found.kept.as_ref(), found.owner.as_ref());
+    let over_superblock = over_superblock(c, of);
     if flags & MNT_FORCE != 0 && !over_superblock {
         return Err(Errno::EPERM);
     }

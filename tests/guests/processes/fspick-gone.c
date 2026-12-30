@@ -7,7 +7,9 @@
    mount that is left shows: its options and its superblock's in
    /proc/self/mountinfo, and whether a file can be made in it; and where only
    a directory opened on the picked mount is left of it, what `fstatfs` of
-   that tells. The mounts are in a mount namespace of the guest's own, under a tmpfs
+   that tells. Two lines at the end tell when a watch of a tmpfs's root hears
+   that it is unmounted: at the unmount, or only once a context picked at it
+   is closed. The mounts are in a mount namespace of the guest's own, under a tmpfs
    on /tmp. No ID is printed. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -15,6 +17,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -129,6 +132,39 @@ static void one(int ask, int place, int end) {
     while (!umount2(a, MNT_DETACH)) {}
 }
 
+/* What the watch `fd` has heard: each event's mask, or that there is none. */
+static void heard(int fd, const char *when) {
+    char events[1024];
+    long n = read(fd, events, sizeof events);
+    printf(" %s:", when);
+    if (n <= 0) printf(" none");
+    for (long at = 0; at < n;) {
+        struct inotify_event *event = (struct inotify_event *)(events + at);
+        printf(" %x", event->mask);
+        at += sizeof *event + event->len;
+    }
+}
+
+/* When a watch of a tmpfs's root hears of the unmount, with a context picked
+   at the mount still open or with none. */
+static void watched(int picks) {
+    const char *a = "/tmp/a";
+    printf("watch, %s:", picks ? "context open" : "no context");
+    printf(" mount=%d", e(mount("none", a, "tmpfs", 0, NULL)));
+    int watch = inotify_init1(IN_NONBLOCK);
+    printf(" watch=%d", e(inotify_add_watch(watch, a, IN_CREATE)));
+    int context = picks ? syscall(FSPICK, AT_FDCWD, a, 0) : -1;
+    if (picks) printf(" fspick=%d", e(context));
+    printf(" umount=%d", e(umount(a)));
+    heard(watch, "then");
+    if (picks) {
+        close(context);
+        heard(watch, "closed");
+    }
+    close(watch);
+    printf("\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) ||
@@ -139,5 +175,7 @@ int main(void) {
     for (int ask = 0; ask < COUNT(asks); ask++)
         for (int place = 0; place < COUNT(places); place++)
             for (int end = 0; end < COUNT(ends); end++) one(ask, place, end);
+    watched(0);
+    watched(1);
     return 0;
 }

@@ -1325,8 +1325,8 @@ pub type ReleaseHook = Arc<dyn Fn(u64) + Send + Sync>;
 /// What a machine's tables tell of a tmpfs superblock or a
 /// [`GeneratedSuper`] as it goes, as
 /// Linux's `generic_shutdown_super` calls `fsnotify_sb_delete`: its
-/// device, once its last mount is freed ([`ReleaseHook`]), before the
-/// device is free for another. A hook point for inotify's `IN_UNMOUNT`. It
+/// device, once its last mount is freed ([`ReleaseHook`]) and nothing else
+/// keeps it ([`SuperHeld`]), before the device is free for another. A hook point for inotify's `IN_UNMOUNT`. It
 /// may run while a table is being changed, so it must not use one.
 pub type SuperblockHook = Arc<dyn Fn(u64) + Send + Sync>;
 
@@ -5062,6 +5062,7 @@ impl NamespacedFs {
                 .find(|e| e.id() == id)
                 .ok_or(Errno::EINVAL)?;
             let state = Arc::clone(&e.token.state);
+            let _changing = lock(&state.changing);
             Self::reconfigure_super(&state, e.memory(), read_only, common, configure)?;
             if let Some(flags) = flags {
                 e.set_flags(flags & mount_flags::SETTABLE);
@@ -5081,6 +5082,7 @@ impl NamespacedFs {
         common: Option<&dyn Fn(u64) -> CommonFlags>,
         configure: &mut dyn FnMut(InUse<'_>) -> Result<Option<Settings>, Errno>,
     ) -> Result<(), Errno> {
+        let _changing = lock(&held.state.changing);
         Self::reconfigure_super(
             &held.state,
             held.memory.as_ref(),
@@ -5090,7 +5092,7 @@ impl NamespacedFs {
         )
     }
     /// What [`Self::reconfigure`] does to a superblock: `state`, and a
-    /// tmpfs's own in `memory`.
+    /// tmpfs's own in `memory`. The caller holds `state.changing`.
     fn reconfigure_super(
         state: &SuperState,
         memory: Option<&Arc<Superblock>>,
@@ -5098,7 +5100,6 @@ impl NamespacedFs {
         common: Option<&dyn Fn(u64) -> CommonFlags>,
         configure: &mut dyn FnMut(InUse<'_>) -> Result<Option<Settings>, Errno>,
     ) -> Result<(), Errno> {
-        let _changing = lock(&state.changing);
         let was = state.read_only.load(Ordering::SeqCst);
         let read_only = read_only.unwrap_or(was);
         if read_only

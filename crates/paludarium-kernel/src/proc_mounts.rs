@@ -372,7 +372,8 @@ pub(crate) fn reached(file: &[u8]) -> Option<Through> {
 /// The proc file system the running call goes through, without keeping it.
 pub(crate) struct Mounted(std::sync::Weak<dyn std::any::Any + Send + Sync>);
 impl Mounted {
-    /// Whether a mount, or an open file of one, keeps it.
+    /// Whether a mount, an open file of one, or a file system context keeps
+    /// it.
     pub(crate) fn there(&self) -> bool {
         self.0.strong_count() > 0
     }

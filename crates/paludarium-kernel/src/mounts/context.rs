@@ -15,8 +15,8 @@ use super::devptsfs::{self, Devpts};
 use super::procfs::{self, Procfs};
 use super::sysfs::{self, Sysfs};
 use super::{
-    AT_FDCWD, CAP_SYS_ADMIN, Logged, MS_RDONLY, MS_RMT_MASK, O_CLOEXEC, O_NOFOLLOW, O_PATH,
-    Refused, Tmpfs, Value, built_tmpfs, common_flag, may_mount, outcome, over_superblock,
+    AT_FDCWD, CAP_SYS_ADMIN, Changed, Logged, MS_RDONLY, MS_RMT_MASK, O_CLOEXEC, O_NOFOLLOW,
+    O_PATH, Refused, Tmpfs, Value, built_tmpfs, common_flag, may_mount, outcome, over_superblock,
     reconfigure_superblock, user_string,
 };
 use crate::syscalls::{Context, Outcome};
@@ -92,8 +92,8 @@ enum Purpose {
     /// at, and the options asked of it, a proc file system's own in `proc` and a
     /// devpts's in `pts`. `held` keeps the mount table of the
     /// namespace `FSMOUNT_NAMESPACE` made, and is never read: it only keeps
-    /// the table, where the mount is found, alive after the namespace has
-    /// ended, as Linux's context holds the superblock.
+    /// the table, and so the superblock's mount there, alive after the
+    /// namespace has ended.
     Reconfigure {
         picked: paludarium_vfs::SuperHeld,
         asked: Box<Tmpfs>,
@@ -664,7 +664,7 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
         return Err(EBUSY);
     };
     let found = picked.clone();
-    if !over_superblock(c, &found) {
+    if !over_superblock(c, (found.kind, found.kept.as_ref(), found.owner.as_ref())) {
         state.phase = Phase::Failed;
         return Err(Errno::EPERM);
     }
@@ -704,7 +704,9 @@ fn changed(
     }
     let read_only = (mask & MS_RDONLY != 0).then_some(asked.sb_set & MS_RDONLY != 0);
     let asked_of = (asked, proc, pts);
-    reconfigure_superblock(c, found, None, asked_of, read_only, mask, asked.sb_set)
+    let of = (found.kind, found.kept.as_ref());
+    let held = Changed::Held(found);
+    reconfigure_superblock(c, of, held, asked_of, read_only, mask, asked.sb_set)
 }
 
 /// `fsmount(fs_fd, flags, attr_flags)`, as Linux master's: the flags

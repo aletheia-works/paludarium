@@ -6105,7 +6105,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     始まります。どれもバッファーの最小（受信は 2304、送信は 4608）以上の `int` を取ります
     （`EINVAL`）。TCP のほかのソケットは既定の大きさで始まり、最大を超える既定でも
     そのままです。最大が抑えるのは `SO_SNDBUF` と `SO_RCVBUF` だけです。`accept` が返す
-    ソケットは、その `connect` のときの既定で始まります。
+    `AF_UNIX` のソケットは、その `connect` が始まったときの既定で始まります。
   - IPv4 の `forwarding`（`ip_forward` は `all` のもの）には、書き手の `CAP_NET_ADMIN` が
     要ります（`EPERM`、`devinet_sysctl_forward`）。`all` のものが変わると、`default` と
     すべてのデバイスのものも変わります。`default` のものはどのデバイスにも及びません。

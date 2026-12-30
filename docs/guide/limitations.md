@@ -1008,7 +1008,8 @@ still follow 7.0 and are moving to master
   to the same.
 - **A TCP window scale and `rmem_max`**: the scale is 10, for `tcp_rmem[2]`'s
   32 MiB, also where the guest wrote more than that to
-  `/proc/sys/net/core/rmem_max`; Linux's then covers it, up to 14. In
+  `/proc/sys/net/core/rmem_max` and set a larger `SO_RCVBUF`; Linux's then
+  covers them, up to 14. In
   progress.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master

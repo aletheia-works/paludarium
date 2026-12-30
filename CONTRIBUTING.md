@@ -67,7 +67,8 @@ On x86-64 Linux, `mise run test:diff` needs
 core-dump case, `sudo sysctl -w net.unix.max_dgram_qlen=10` for the
 unix-datagram case and
 `sudo sysctl -w net.core.wmem_max=4194304 net.core.rmem_max=4194304` for the
-buffer-most case, as CI sets. The protected-names case needs
+buffer-most case, as CI sets. The net-core-files case needs the machine's
+first network namespace (not a container's own). The protected-names case needs
 `fs.protected_hardlinks`, `fs.protected_fifos`, `fs.protected_regular` and
 `fs.protected_symlinks` to be 1 or more, and fails, naming the one, where the
 host has one at 0; CI sets `fs.protected_regular` to 2 and the others to 1.

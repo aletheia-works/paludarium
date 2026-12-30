@@ -838,8 +838,8 @@ impl super::Network {
 /// `ip6_default_advmss`), and the window is what half the buffer holds
 /// (`tcp_full_space`, at `TCP_DEFAULT_SCALING_RATIO`), rounded down to
 /// the MSS (`tcp_select_initial_window`), at most 65,535 unscaled; the
-/// scale is what the largest of that and `tcp_rmem[2]` (32 MiB, more than
-/// `rmem_max`) takes past 16 bits, at most 14.
+/// scale is what `tcp_rmem[2]` (32 MiB) takes past 16 bits, 10, also for
+/// a larger buffer, until a connection keeps the scale of its handshake.
 pub(super) fn syn_window(rcvbuf: i32, way: Way, v4: bool) -> (u16, u16, u8) {
     let mtu = way.mtu();
     let mss = if v4 {
@@ -853,8 +853,7 @@ pub(super) fn syn_window(rcvbuf: i32, way: Way, v4: bool) -> (u16, u16, u8) {
     } else {
         space
     };
-    let largest = (window as u32).max(crate::tcp_info::RMEM_MAX);
-    let wscale = (largest.ilog2().saturating_sub(15)).min(14) as u8;
+    let wscale = crate::tcp_info::RMEM_MAX.ilog2().saturating_sub(15) as u8;
     (window.min(65_535) as u16, mss as u16, wscale)
 }
 
@@ -986,6 +985,8 @@ mod tests {
         };
         assert_eq!(syn_window(131_072, veth, true), (64_240, 1460, 10));
         assert_eq!(syn_window(2304, Way::Loopback, true), (1152, 65_495, 10));
+        // A buffer past 32 MiB leaves the scale as the connection has it.
+        assert_eq!(syn_window(i32::MAX - 1, Way::Loopback, true).2, 10);
     }
 
     #[test]

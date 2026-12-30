@@ -3652,6 +3652,7 @@ impl Kernel {
                 // The actions as they are now, not as the call found them:
                 // another thread may have set one while it read the frame.
                 self.sync_actions(thread);
+                self.group.apply_discards(&mut thread.state);
                 let traced = self.traced(thread.tid);
                 let init = self.group.unkillable();
                 match signals::bad_frame(&thread.state, refused, traced, init) {
@@ -3666,7 +3667,6 @@ impl Kernel {
                     signals::BadFrame::Forced => {
                         signals::queue(&mut thread.state, rseq::forced_sigsegv());
                     }
-                    signals::BadFrame::Waiting => signals::hold(&mut thread.state),
                 }
                 self.checkpoint(thread, mem)
             }

@@ -2,15 +2,17 @@
  * first, and SIGSEGV then comes as a forced signal, ahead of those that wait.
  *
  * Where a SIGSEGV waits for the thread already, that one takes the forced
- * one in and goes in its own turn among the others.
+ * one in and goes in its own turn among the others, so a SIGFPE or SIGILL
+ * with no action that waits ends the process first.
  *
  * Left out, as the emulator is not as Linux there (docs/guide/limitations.md):
  * the rows of a frame whose instruction pointer is no canonical address in
  * which Linux restores the frame, takes the signals that wait and lets the
  * return fault (the emulator takes the frame's mask and forces SIGSEGV as
  * for any other frame, so a handler sees the thread's registers and not the
- * frame's), and rows in which a SIGSEGV with a handler waits behind another
- * signal with a handler, where the emulator ends the process at once. */
+ * frame's), and the rows in which a SIGSEGV with a handler waits that the
+ * frame does not block and no SIGFPE or SIGILL ends the process first, where
+ * Linux runs the handler and the emulator ends the process at once. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
@@ -127,7 +129,6 @@ int main(void) {
     row("state, ignored", FP | IGNORED | OPEN, 0);
     row("state, ignored, blocked by the frame", FP | IGNORED, 0);
     row("state, one waits", FP | WAITS, 0);
-    row("state, one waits, handled", FP | WAITS | HANDLED | OPEN, 0);
     row("state, one waits, handled, blocked by the frame", FP | WAITS | HANDLED, 0);
     row("state, one waits, ignored", FP | WAITS | IGNORED | OPEN, 0);
     for (int i = 0; i < 4; i++) {
@@ -135,13 +136,23 @@ int main(void) {
         row("state, open", FP | OPEN, others[i]);
         row("state, one waits", FP | WAITS, others[i]);
         row("state, handled", FP | HANDLED | OPEN, others[i]);
-        row("state, one waits, handled", FP | WAITS | HANDLED | OPEN, others[i]);
+        if (others[i] == SIGFPE || others[i] == SIGILL)
+            row("state, one waits, handled", FP | WAITS | HANDLED | OPEN, others[i]);
         row("state, the other kept blocked", FP | LOWER_KEPT, others[i]);
         row("state, the other handled", FP | LOWER_HANDLED, others[i]);
         row("state, both handled", FP | LOWER_HANDLED | HANDLED | OPEN, others[i]);
         row("state, both handled, the other kept blocked", FP | LOWER_HANDLED | LOWER_KEPT | HANDLED | OPEN, others[i]);
     }
     row("address", RIP, 0);
+    static const int more[] = {SIGTRAP, SIGBUS};
+    for (int i = 0; i < 2; i++) {
+        row("state, one waits", FP | WAITS, more[i]);
+        row("state, one waits, handled", FP | WAITS | HANDLED | OPEN, more[i]);
+    }
+    row("state, one waits, ignored", FP | WAITS | IGNORED | OPEN, SIGFPE);
+    row("state, one waits, handled, blocked by the frame", FP | WAITS | HANDLED, SIGFPE);
+    row("state, one waits, the other handled", FP | WAITS | LOWER_HANDLED, SIGFPE);
+    row("state, one waits, the other kept blocked", FP | WAITS | LOWER_KEPT, SIGFPE);
     row("address, handled, blocked by the frame", RIP | HANDLED, 0);
     row("address, one waits", RIP | WAITS, 0);
     row("no frame", NO_FRAME, 0);

@@ -1647,16 +1647,21 @@ still follow 7.0 and are moving to master
   canonical address it takes the signals that wait and lets the return
   itself fault. Where a `SIGSEGV` waits for the thread already as a frame
   cannot be restored, Linux lets the one that waits take the forced one in
-  and go in its own turn among the others. Here the process ends by
-  `SIGSEGV` at once instead in these cases: a tracer follows the thread; the
-  one that waits is a timer's; the first of `SIGILL`, `SIGTRAP`, `SIGBUS`
-  and `SIGFPE`, in that order, that waits for the thread and that it does
-  not block has a handler, is ignored or is a timer's; the process is the
-  init of a PID namespace and that first one has no action; a `SIGKILL`
-  waits as well; one of those five signals was sent to the thread with a
-  code above 0, as a fault's is; or the frame is one that only the emulator
-  refuses (its stack pointer or instruction pointer above user space, a
-  `cs` of 32-bit code, a `cs` or strict `ss` that does not load beside a
+  and go in its own turn among the others. Here the process always ends
+  then, so a handler of the `SIGSEGV` that waits never runs, as it does on
+  Linux where the thread does not block it. It ends by the first of
+  `SIGILL`, `SIGTRAP`, `SIGBUS` and `SIGFPE`, in that order, that waits for
+  the thread, not blocked and with no action, as on Linux, and else by
+  `SIGSEGV`. By `SIGSEGV` it ends too where Linux may do otherwise: a
+  tracer follows the thread; the one that waits, or that first one, is a
+  timer's; that first one has a handler or is ignored; the process is the
+  init of a PID namespace; a `SIGKILL` waits as well; `SIGILL`, `SIGTRAP`,
+  `SIGBUS`, `SIGFPE`, `SIGSEGV` or `SIGSYS` was sent to the thread with a
+  code above 0, as a fault's is; or the frame is one that the emulator
+  refuses by itself (its stack pointer or instruction pointer above user
+  space, a `cs` of 32-bit code, an alternate stack with unknown flags or a
+  range past user space, a frame of which only the word before the stack
+  pointer cannot be read, a `cs` or strict `ss` that does not load beside a
   state that cannot be read).
   After a floating-point state that could not be read, the thread keeps the
   state it had, which was not compared with Linux. Where the frame's `cs`, or

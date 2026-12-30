@@ -460,9 +460,7 @@ pub(crate) fn siginfo(process: &ThreadState, signal: &PendingSignal) -> [u8; 128
         info[16..20].copy_from_slice(&timer.id.to_le_bytes());
         info[20..24].copy_from_slice(&timer.overrun.to_le_bytes());
         info[24..32].copy_from_slice(&timer.value.to_le_bytes());
-    } else if signal.synchronous && signal.code > 0 {
-        // A fault's, not a sent one that a bad frame made the forced
-        // one ([`hold`]), whose code is none of the kernel's.
+    } else if signal.synchronous {
         info[16..24].copy_from_slice(&signal.addr.to_le_bytes());
         // `force_sig_mceerr` gives the poisoned page's size (`PAGE_SHIFT`)
         // as `si_addr_lsb`.
@@ -1017,7 +1015,13 @@ pub(crate) fn restore(
         .is_some_and(|base| mem.read(GuestAddr(base), &mut b).is_ok());
     if !read {
         cpu.gpr[reg::RAX] = 0;
-        return Err(Refused::AsLinux);
+        // Linux reads from RSP on, not the word before it.
+        let frame = mem.read(GuestAddr(cpu.gpr[reg::RSP]), &mut b[8..]).is_ok();
+        return Err(if frame {
+            Refused::Here
+        } else {
+            Refused::AsLinux
+        });
     }
     let restored = restore_read(process, cpu, mem, &b);
     if restored.is_err() {
@@ -1032,10 +1036,12 @@ pub(crate) enum Refused {
     /// As Linux refuses it: no frame could be read, or its floating-point
     /// state could not.
     AsLinux,
-    /// Only here: Linux restores the frame, or runs what it leads to
-    /// otherwise (a stack pointer or instruction pointer above user space,
-    /// a compatibility-mode cs, an alternate stack it would take, a state
-    /// that cannot be read in a frame whose cs or ss does not load).
+    /// Not known to be as Linux, which restores most of these: a stack
+    /// pointer or instruction pointer above user space, a
+    /// compatibility-mode cs, an alternate stack that is refused here, a
+    /// frame of which only the word before the stack pointer cannot be
+    /// read, and a state that cannot be read in a frame whose cs or ss
+    /// does not load either.
     Here,
 }
 /// What becomes of a signal frame that could not be restored ([`bad_frame`]).
@@ -1043,8 +1049,6 @@ pub(crate) enum Refused {
 pub(crate) enum BadFrame {
     /// SIGSEGV is forced on the thread ([`crate::rseq::forced_sigsegv`]).
     Forced,
-    /// The SIGSEGV that waits for the thread is the one it gets.
-    Waiting,
     /// The process ends by this signal.
     Ends(i32),
 }
@@ -1056,22 +1060,18 @@ pub(crate) enum BadFrame {
 /// (`SI_KERNEL`), ahead of the signals that wait, and fatal where the
 /// thread blocks or ignores it. Where a SIGSEGV waits for the thread
 /// already, that one takes the forced one in and goes in its own turn
-/// among the others. So one the thread has a handler for and does not
-/// block is taken as any signal is, and one it blocks, ignores or has no
-/// handler for ends the process, unless a SIGILL, SIGTRAP, SIGBUS or SIGFPE
-/// that waits for the thread ends it first.
+/// among the others, so a SIGILL, SIGTRAP, SIGBUS or SIGFPE that waits for
+/// the thread may end the process first.
 ///
-/// Only what this look can decide is done so: the SIGSEGV that waits is
-/// the next signal the thread takes ([`hold`] then keeps it so), or the
-/// first of those four is one with no action, which ends the process. In
-/// every other case the process ends by SIGSEGV at once, which is not
-/// always as Linux: with a tracer, where the SIGSEGV that waits is a
-/// timer's (it may be dropped as it is taken), in the init of a PID
-/// namespace before a signal with no action, where one of the four has a
-/// handler, whose frame Linux would set up first, or is ignored, where a
-/// SIGKILL or a fault's signal waits as well, or one of the five sent with
-/// a code like a fault's, and for a frame that only the emulator refuses
-/// ([`Refused::Here`]), which Linux would restore.
+/// With one that waits the process always ends here, and only the signal
+/// it ends by is decided: the first of those four that the thread does not
+/// block, where it has no action, else SIGSEGV. That is not always as
+/// Linux, which lets a handler of the SIGSEGV that waits run where the
+/// thread does not block it. By SIGSEGV it ends as well with a tracer, in
+/// the init of a PID namespace, where that first one is a timer's, where a
+/// SIGKILL or a fault's signal waits as well, or one of Linux's
+/// synchronous signals sent with a code like a fault's, and for a frame
+/// that is not known to be refused as Linux refuses it ([`Refused::Here`]).
 pub(crate) fn bad_frame(
     process: &ThreadState,
     refused: Refused,
@@ -1092,7 +1092,7 @@ pub(crate) fn bad_frame(
             i32::from_le_bytes([queued[8], queued[9], queued[10], queued[11]])
         });
         code > 0
-            && [4, 5, 7, 8, SIGSEGV]
+            && [4, 5, 7, 8, SIGSEGV, 31]
                 .into_iter()
                 .any(|number| own(s, number))
     };
@@ -1115,45 +1115,17 @@ pub(crate) fn bad_frame(
     let first = [4, 5, 7, 8]
         .into_iter()
         .find(|&number| !blocked(number) && process.pending.iter().any(|s| own(s, number)));
-    match first {
-        Some(number) => {
-            let timer_s = process
-                .pending
-                .iter()
-                .any(|s| own(s, number) && s.is_a_timer_s());
-            if handler(number) == 0 && !timer_s && !init {
-                BadFrame::Ends(number)
-            } else {
-                ends
-            }
-        }
-        None if !blocked(SIGSEGV) && handler(SIGSEGV) > 1 => {
-            match next_pending(process, false).map(|index| &process.pending[index]) {
-                Some(next) if own(next, SIGSEGV) => BadFrame::Waiting,
-                _ => ends,
-            }
-        }
-        None => ends,
-    }
-}
-/// Makes the SIGSEGV that waits for the thread the one a bad frame forced
-/// ([`BadFrame::Waiting`]): it keeps its place in the queue, and from now
-/// it is taken before any signal that comes later, and ends the process if
-/// the thread blocks or ignores it by then, as a forced signal does. Its
-/// siginfo stays the one it came with ([`siginfo`] tells a sent signal from
-/// a fault's by its code), and a timer's signal does not take its place
-/// ([`crate::sigpending::replaced`]). A `sigaction` of another thread that
-/// ignores SIGSEGV meanwhile discards it like any signal that waits.
-pub(crate) fn hold(process: &mut ThreadState) {
-    use paludarium_types::signal::SIGSEGV;
-    let found = process
+    let Some(number) = first else {
+        return ends;
+    };
+    let timer_s = process
         .pending
         .iter()
-        .position(|s| s.number == SIGSEGV && s.target == PendingTarget::Thread);
-    if let Some(index) = found {
-        process
-            .pending
-            .change(|pending| pending[index].synchronous = true);
+        .any(|s| own(s, number) && s.is_a_timer_s());
+    if handler(number) == 0 && !timer_s && !init {
+        BadFrame::Ends(number)
+    } else {
+        ends
     }
 }
 /// The siginfo of the signal `number` that waits for the thread, which a

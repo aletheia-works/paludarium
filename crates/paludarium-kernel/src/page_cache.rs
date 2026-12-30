@@ -282,7 +282,7 @@ impl Spot {
 /// ([`FileHandle::mount_place`]): the two that Linux's `struct path` of an open
 /// file holds.
 ///
-/// What a reader may take from it: `mount` is the mount the file was opened on,
+/// What a reader may take from it: `mount` is the mount the description is on,
 /// wherever that is by now, also detached or in a mount namespace that ended.
 /// [`Self::at`] is a path as the renames and removals of this machine left it,
 /// and no more: see there.
@@ -295,23 +295,35 @@ pub(crate) struct Dentry {
     place: Arc<Mutex<Place>>,
 }
 impl Dentry {
-    /// That of a file the kernel keeps itself.
+    /// That of a description on `mount` whose place is `place`.
     pub(crate) fn kept(mount: paludarium_vfs::HeldMount, place: &Arc<Mutex<Place>>) -> Self {
         Self {
             mount,
             place: Arc::clone(place),
         }
     }
-    /// The file's path in its file system, from that file system's root, with
-    /// how many of its last names are gone.
+    /// The file's path in the file system of `mount`, from that file system's
+    /// root, with how many of its last names are gone.
     ///
-    /// None until a change of names or mounts has looked at the place
-    /// ([`Place::settle`]): nothing looks it up for this. And once there, it is
-    /// what this machine's renames and removals made of the path the file was
-    /// opened by, which is not always where the file is:
+    /// None where the place does not tell it for this mount:
+    ///
+    /// - until a change of names or mounts has looked at the place
+    ///   ([`Place::settle`]), as nothing looks it up for this;
+    /// - for good where no change is to look: a symbolic link's own place, and
+    ///   a place that notes no mount, as one opened on a mount of the machine's
+    ///   start does;
+    /// - where the place was noted on another mount than `mount`: a copy of
+    ///   the mount, or a FIFO whose mount went elsewhere while its open waited
+    ///   for the other end.
+    ///
+    /// And once there, it is what this machine's renames and removals made of
+    /// the path the place was noted with, which is not always where the file
+    /// is:
     ///
     /// - a rename or a removal by another program of the host, or by another
     ///   machine on a shared folder, is not seen;
+    /// - a FIFO's place is noted once its open has the other end, with the path
+    ///   the open began with: a rename during the wait is not in it;
     /// - of the names of a file with several, it follows the one it was opened
     ///   by;
     /// - it is read at one moment, and a rename may come right after: who needs
@@ -327,6 +339,9 @@ impl Dentry {
     )]
     pub(crate) fn at(&self) -> Option<(paludarium_vfs::Place, usize)> {
         let place = self.place.lock().unwrap_or_else(PoisonError::into_inner);
+        if place.on != Some(self.mount.unique()) {
+            return None;
+        }
         let spot = place.spot.as_ref()?;
         Some((spot.at.clone(), spot.missing()))
     }
@@ -2739,10 +2754,9 @@ impl FileHandle for CoherentFile {
         let Device::Mount(_, _, place, on, _) = &self.device else {
             return None;
         };
-        let mount = on.held.clone()?;
-        // A copy of the mount that its place is on is another mount.
-        (on.unique.is_none_or(|on| on == mount.unique()))
-            .then(|| Box::new(Dentry::kept(mount, place)) as Box<_>)
+        // Also where the place is on another mount, as for a copy of that:
+        // [`Dentry::at`] tells none then.
+        Some(Box::new(Dentry::kept(on.held.clone()?, place)))
     }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.held_mount().map(paludarium_vfs::HeldMount::statfs)

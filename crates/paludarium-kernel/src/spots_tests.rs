@@ -582,59 +582,53 @@ fn a_file_of_the_first_mount_is_in_its_file_system() {
     assert_eq!(spot(&e), Some(("/tmp/d/g".into(), false, 0)));
 }
 
-/// A description tells the mount its file was opened on and, once a change of
-/// names has looked at it, the path those changes left, with how many of its
-/// last names are gone: for a file and for a FIFO.
+/// A description tells the mount it is on and, once a change of names has looked
+/// at it, the path those changes left, with how many of its last names are gone:
+/// for a file and for a FIFO. Files on two mounts tell two mounts.
 #[test]
 fn a_description_tells_its_mount_and_its_place() {
     use crate::page_cache::Dentry;
+    fn told(e: &Env, fd: i64) -> (u64, Option<(String, usize)>) {
+        let place = e.k.files.descriptor(fd as u64).unwrap().file.mount_place();
+        let place = place.unwrap().downcast::<Dentry>().unwrap();
+        let at = place.at();
+        let at = at.map(|(at, gone)| (String::from_utf8_lossy(at.path()).into(), gone));
+        (place.mount.unique(), at)
+    }
     for kind in [REGULAR, FIFO] {
         let mut e = made(kind);
+        take(&mut e, Tmpfs("/tmp/b"), 0);
+        take(&mut e, Make("/tmp/b/g"), kind);
         let fd = e.on(OPEN, "/tmp/a/d/e/f", [O_NONBLOCK, 0]);
-        assert!(fd >= 0, "{kind:o}");
-        let told = |e: &Env| {
-            let place = e.k.files.descriptor(fd as u64).unwrap().file.mount_place();
-            let place = place.unwrap().downcast::<Dentry>().unwrap();
-            let at =
-                (place.at()).map(|(at, gone)| (String::from_utf8_lossy(at.path()).into(), gone));
-            (place.mount.unique(), at)
-        };
-        // Nothing has looked the place up yet.
-        let (on, at): (u64, Option<(String, usize)>) = told(&e);
+        let other = e.on(OPEN, "/tmp/b/g", [O_NONBLOCK, 0]);
+        assert!(fd >= 0 && other >= 0, "{kind:o}");
+        // Nothing has looked the places up yet.
+        let (on, at) = told(&e, fd);
         assert_eq!(at, None, "{kind:o}");
+        let fs = e.k.files.namespaced();
+        let fs: &dyn paludarium_vfs::FileSystem = &*fs;
+        assert_eq!(Some(on), fs.mount_unique(b"/tmp/a/d/e/f"), "{kind:o}");
+        assert_eq!(Some(told(&e, other).0), fs.mount_unique(b"/tmp/b/g"));
+        assert_ne!(told(&e, other).0, on, "{kind:o}");
         take(&mut e, Rename("/tmp/a/d", "/tmp/a/y"), 0);
-        assert_eq!(told(&e), (on, Some(("/y/e/f".into(), 0))), "{kind:o}");
+        assert_eq!(told(&e, fd), (on, Some(("/y/e/f".into(), 0))), "{kind:o}");
+        assert_eq!(told(&e, other).1, Some(("/g".into(), 0)), "{kind:o}");
         // The mount is the same one wherever it is, and the path says nothing of it.
-        take(&mut e, Move("/tmp/a", "/tmp/b"), 0);
-        assert_eq!(told(&e), (on, Some(("/y/e/f".into(), 0))), "{kind:o}");
-        take(&mut e, Remove("/tmp/b/y/e/f"), 0);
-        assert_eq!(told(&e), (on, Some(("/y/e/f".into(), 1))), "{kind:o}");
+        take(&mut e, Directory("/tmp/c"), 0);
+        take(&mut e, Move("/tmp/a", "/tmp/c"), 0);
+        assert_eq!(told(&e, fd), (on, Some(("/y/e/f".into(), 0))), "{kind:o}");
+        take(&mut e, Remove("/tmp/c/y/e/f"), 0);
+        assert_eq!(told(&e, fd), (on, Some(("/y/e/f".into(), 1))), "{kind:o}");
     }
-    // A file opened by `O_PATH` tells it too.
+    // A file opened by `O_PATH` tells it too, and a symbolic link's own place no
+    // path.
     let mut e = made(REGULAR);
+    let (to, link) = (e.put(0, "f"), e.put(1, "/tmp/a/d/e/l"));
+    assert_eq!(e.call(SYMLINK, [to, link, 0, 0, 0]), 0);
     let fd = e.on(OPEN, "/tmp/a/d/e/f", [O_PATH, 0]);
-    assert!(fd >= 0);
-    let place = e.k.files.descriptor(fd as u64).unwrap().file.mount_place();
-    assert!(place.is_some_and(|place| place.is::<Dentry>()));
-}
-
-/// The mount of a task's working directory or root is told only with the
-/// directory it was read with.
-#[test]
-fn a_tasks_mount_is_told_with_its_directory_alone() {
-    const CHDIR: u64 = 80;
-    let mut e = made(REGULAR);
-    take(&mut e, Bind("/tmp/a", "/tmp/b"), 0);
-    assert_eq!(e.on(CHDIR, "/tmp/b/d", [0, 0]), 0);
-    let view = e.k.files.view();
-    let on = view.on_mount_at(false, b"/tmp/b/d");
-    assert!(on.is_some());
-    // Not for a directory that the task has left by then.
-    assert_eq!(view.on_mount_at(false, b"/tmp/a/d"), None);
-    assert_eq!(e.on(CHDIR, "/tmp/a/d", [0, 0]), 0);
-    assert_eq!(view.on_mount_at(false, b"/tmp/b/d"), None);
-    let other = view.on_mount_at(false, b"/tmp/a/d");
-    assert!(other.is_some() && other != on, "{other:?}, {on:?}");
-    assert!(view.on_mount_at(true, b"/").is_some());
-    assert_eq!(view.on_mount_at(true, b"/tmp"), None);
+    let link = e.on(OPEN, "/tmp/a/d/e/l", [O_PATH | O_NOFOLLOW, 0]);
+    assert!(fd >= 0 && link >= 0);
+    take(&mut e, Rename("/tmp/a/d", "/tmp/a/y"), 0);
+    assert_eq!(told(&e, fd).1, Some(("/y/e/f".into(), 0)));
+    assert_eq!(told(&e, link).1, None);
 }

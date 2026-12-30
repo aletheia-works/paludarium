@@ -10952,6 +10952,10 @@ pub struct MemoryView {
     serialization: Arc<SpaceMutex>,
 }
 
+/// What [`MemoryView::vma_with_source`] finds of one moment: a VMA, its file
+/// and the shared memory it shows.
+pub type MappedNow = (Vma, Option<Arc<dyn PageSource>>, Option<SharedPages>);
+
 impl MemoryView {
     /// What tells the address space apart from every other while it lives,
     /// as Linux's `kcmp` compares `mm` pointers.
@@ -11069,17 +11073,21 @@ impl MemoryView {
         })
         .flatten()
     }
-    /// [`Self::vma_from`] with the file of that VMA ([`Self::vma_source`]),
-    /// both of one moment: another thread may map another file there between
-    /// two looks.
+    /// [`Self::vma_from`] with the file of that VMA ([`Self::vma_source`])
+    /// and the shared memory it shows at its start
+    /// ([`Self::shared_pages`]), all of one moment: another thread may map
+    /// another file there between two looks.
     #[must_use]
-    pub fn vma_with_source(&self, addr: u64) -> Option<(Vma, Option<Arc<dyn PageSource>>)> {
+    pub fn vma_with_source(&self, addr: u64) -> Option<MappedNow> {
         let data = self.data.upgrade()?;
-        let (mut vma, source) = {
+        let (mut vma, source, shared) = {
             let _serialization = self.serialization.lock();
-            data.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .vma_from(addr)?
+            let space = data.lock().unwrap_or_else(PoisonError::into_inner);
+            let (vma, source) = space.vma_from(addr)?;
+            let shared = space
+                .shared_at(vma.start)
+                .map(|shared| shared.pages.alone());
+            (vma, source, shared)
         };
         // Asked with the lock released: the file's own state may take time.
         if let (Some(file), Some(source)) = (vma.file.as_mut(), source.as_ref()) {
@@ -11088,7 +11096,7 @@ impl MemoryView {
             vma.flags = source.vma_flags(vma.flags);
         }
         let source = source.filter(|_| vma.file.as_ref().is_some_and(|file| file.source));
-        Some((vma, source))
+        Some((vma, source, shared))
     }
     /// The file of the VMA [`Self::vma_from`] gives for `addr` (Linux's
     /// `vm_file`), for reading it as perf's `build_id_parse_nofault` does;

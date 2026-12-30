@@ -314,6 +314,10 @@ impl crate::Kernel {
 }
 
 impl Attachment {
+    /// Whether its segment is of huge pages (`SHM_HUGETLB`).
+    pub(crate) fn huge(&self) -> bool {
+        self.huge
+    }
     /// The size of its segment's file (Linux's `i_size_read`), whole huge
     /// pages for a huge one.
     fn bytes(&self) -> u64 {

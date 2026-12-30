@@ -58,7 +58,10 @@ int main(void) {
     if (zero < 0 || mmap((void *)(MAPPED + 0x6000), 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, zero, 0) == MAP_FAILED) fail("zero");
     close(zero);
     int segment = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
-    if (segment < 0 || shmat(segment, (void *)(MAPPED + 0x8000), 0) == (void *)-1 || shmctl(segment, IPC_RMID, NULL)) fail("segment");
+    if (segment < 0) fail("segment");
+    /* Removed whether or not it attached, so that none is left behind. */
+    void *attached = shmat(segment, (void *)(MAPPED + 0x8000), 0);
+    if (shmctl(segment, IPC_RMID, NULL) || attached == (void *)-1) fail("attach");
     char parent[16];
     snprintf(parent, sizeof parent, "%d", getpid());
     puts("root, its own");

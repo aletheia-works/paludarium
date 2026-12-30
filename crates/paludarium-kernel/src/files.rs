@@ -5474,18 +5474,17 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
         // mode with it: the range may be of another file than a moment ago.
         if held.is_none() && mode & 3 != 0 && Generated::of(&at).in_proc() {
             match mapped_link(c, &at)? {
-                Some(tasks::MappedAt::File(d)) if d.file.mount_flags().is_some() => {
+                Some(d) if d.file.mount_flags().is_some() => {
                     stat = descriptor_stat(c, &d)?;
                     held = Some(d);
                     by_held = true;
                 }
-                // A memfd is on no mount of a namespace: none is asked, and
-                // the mode is this file's.
-                Some(tasks::MappedAt::File(d)) => {
+                // A memfd and shared memory are on no mount of a namespace:
+                // none is asked, and the mode is this file's.
+                Some(d) => {
                     stat = d.file.stat()?;
                     unmounted = true;
                 }
-                Some(tasks::MappedAt::Shared) => unmounted = true,
                 None => {}
             }
         }
@@ -5571,7 +5570,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
 }
 /// The file of the mapping that the link of `map_files` at `path` leads to,
 /// for a caller that may follow it, to ask its mount: none for another path.
-fn mapped_link(c: &Context<'_>, path: &[u8]) -> Result<Option<tasks::MappedAt>, Errno> {
+fn mapped_link(c: &Context<'_>, path: &[u8]) -> Result<Option<Descriptor>, Errno> {
     let Some(path) = task_path(c, path) else {
         return Ok(None);
     };

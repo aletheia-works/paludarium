@@ -2566,7 +2566,11 @@ still follow 7.0 and are moving to master
   place since, or for a process in another mount namespace, a call by the
   descriptor asks another mount. `access` with `W_OK` by the `cwd` or `root`
   link itself never finds a mount read-only (`EROFS`), where Linux asks the
-  mount the directory is on. These are being implemented.
+  mount the directory is on. `access` with `X_OK` by the `map_files` link of
+  a mapping of huge pages (a hugetlbfs memfd, `MAP_HUGETLB` memory, a
+  `SHM_HUGETLB` segment) asks the mount of `/proc`, which runs nothing, and
+  is `EACCES`; this was not compared with Linux, as the test machines have
+  no huge pages. These are being implemented.
   `truncate` or an exec by a link in `/proc/self/fd` to a file that still has a
   name there finds the mount by the path the file was opened at, or by where it
   now is, so a remount or a mount on that path since the open counts, where

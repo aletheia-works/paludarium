@@ -1009,7 +1009,7 @@ pub(crate) fn restore(
     process: &mut ThreadState,
     cpu: &mut CpuState,
     mem: &AddressSpace,
-) -> Result<Option<SegmentFault>, ()> {
+) -> Result<Option<SegmentFault>, Refused> {
     // The restorer was reached through ret, so RSP points immediately after pretcode.
     let mut b = [0u8; 312];
     let read = cpu.gpr[reg::RSP]
@@ -1017,7 +1017,7 @@ pub(crate) fn restore(
         .is_some_and(|base| mem.read(GuestAddr(base), &mut b).is_ok());
     if !read {
         cpu.gpr[reg::RAX] = 0;
-        return Err(());
+        return Err(Refused::AsLinux);
     }
     let restored = restore_read(process, cpu, mem, &b);
     if restored.is_err() {
@@ -1025,6 +1025,18 @@ pub(crate) fn restore(
         cpu.gpr[reg::RAX] = 0;
     }
     restored
+}
+/// Why [`restore`] did not restore a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// As Linux refuses it: no frame could be read, or its floating-point
+    /// state could not.
+    AsLinux,
+    /// Only here: Linux restores the frame, or runs what it leads to
+    /// otherwise (a stack pointer or instruction pointer above user space,
+    /// a compatibility-mode cs, an alternate stack it would take, a state
+    /// that cannot be read in a frame whose cs or ss does not load).
+    Here,
 }
 /// What becomes of a signal frame that could not be restored ([`bad_frame`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1056,9 +1068,16 @@ pub(crate) enum BadFrame {
 /// always as Linux: with a tracer, where the SIGSEGV that waits is a
 /// timer's (it may be dropped as it is taken), in the init of a PID
 /// namespace before a signal with no action, where one of the four has a
-/// handler, whose frame Linux would set up first, or is ignored, and where
-/// a SIGKILL or a fault's signal waits as well.
-pub(crate) fn bad_frame(process: &ThreadState, traced: bool, init: bool) -> BadFrame {
+/// handler, whose frame Linux would set up first, or is ignored, where a
+/// SIGKILL or a fault's signal waits as well, or one of the five sent with
+/// a code like a fault's, and for a frame that only the emulator refuses
+/// ([`Refused::Here`]), which Linux would restore.
+pub(crate) fn bad_frame(
+    process: &ThreadState,
+    refused: Refused,
+    traced: bool,
+    init: bool,
+) -> BadFrame {
     use paludarium_types::signal::SIGSEGV;
     let own =
         |s: &PendingSignal, number: i32| s.number == number && s.target == PendingTarget::Thread;
@@ -1066,11 +1085,22 @@ pub(crate) fn bad_frame(process: &ThreadState, traced: bool, init: bool) -> BadF
         return BadFrame::Forced;
     }
     let ends = BadFrame::Ends(SIGSEGV);
+    // A signal sent with a code like the kernel's is one Linux takes as a
+    // fault's, ahead of the others.
+    let like_a_fault = |s: &PendingSignal| {
+        let code = s.queued.map_or(s.code, |queued| {
+            i32::from_le_bytes([queued[8], queued[9], queued[10], queued[11]])
+        });
+        code > 0
+            && [4, 5, 7, 8, SIGSEGV]
+                .into_iter()
+                .any(|number| own(s, number))
+    };
     if traced
-        || process
-            .pending
-            .iter()
-            .any(|s| own(s, SIGSEGV) && s.is_a_timer_s() || s.number == 9 || s.synchronous)
+        || refused == Refused::Here
+        || process.pending.iter().any(|s| {
+            own(s, SIGSEGV) && s.is_a_timer_s() || s.number == 9 || s.synchronous || like_a_fault(s)
+        })
     {
         return ends;
     }
@@ -1141,7 +1171,7 @@ fn restore_read(
     cpu: &mut CpuState,
     mem: &AddressSpace,
     b: &[u8; 312],
-) -> Result<Option<SegmentFault>, ()> {
+) -> Result<Option<SegmentFault>, Refused> {
     let saved = process.frames.last().cloned();
     let mut restored = saved
         .as_ref()
@@ -1151,7 +1181,7 @@ fn restore_read(
     }
     restored.rip = GuestAddr(get(b, SC + 128));
     if restored.rip.0 >= USER_ADDRESS_LIMIT || restored.gpr[reg::RSP] >= USER_ADDRESS_LIMIT {
-        return Err(());
+        return Err(Refused::Here);
     }
     let selectors = get(b, SC + 144);
     let cs = selectors as u16 | 3;
@@ -1167,7 +1197,7 @@ fn restore_read(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match segments::check_code(cs, &ldt, true) {
             Ok(segments::CodeMode::Long) => segments::check_stack(ss, &ldt).err(),
-            Ok(segments::CodeMode::Compatibility) => return Err(()),
+            Ok(segments::CodeMode::Compatibility) => return Err(Refused::Here),
             Err(fault) => Some(fault),
         }
     };
@@ -1194,7 +1224,7 @@ fn restore_read(
             // A frame whose return would fault on its cs or ss as well is
             // left alone, like any other that cannot be restored.
             if fault.is_some() {
-                return Err(());
+                return Err(Refused::Here);
             }
             // The registers of the frame are the thread's by now: the
             // handler of the SIGSEGV that follows returns to them. The
@@ -1205,7 +1235,7 @@ fn restore_read(
             restored.xmm = cpu.xmm;
             process.frames.pop();
             *cpu = restored;
-            return Err(());
+            return Err(Refused::AsLinux);
         }
     }
     if saved.as_ref().is_none_or(|saved| {
@@ -1228,7 +1258,7 @@ fn restore_read(
             .checked_add(alt.size)
             .is_none_or(|end| end > USER_ADDRESS_LIMIT)
     {
-        return Err(());
+        return Err(Refused::Here);
     }
     process.signal_mask = get(b, MASK) & !unblockable();
     process.alt_stack = alt;

@@ -144,7 +144,6 @@ int main(void) {
     row("address", RIP, 0);
     row("address, handled, blocked by the frame", RIP | HANDLED, 0);
     row("address, one waits", RIP | WAITS, 0);
-    row("address, one waits", RIP | WAITS, SIGFPE);
     row("no frame", NO_FRAME, 0);
     row("no frame, handled", NO_FRAME | HANDLED | OPEN, 0);
     row("no frame, handled, blocked", NO_FRAME | HANDLED, 0);

@@ -1649,10 +1649,15 @@ still follow 7.0 and are moving to master
   cannot be restored, Linux lets the one that waits take the forced one in
   and go in its own turn among the others. Here the process ends by
   `SIGSEGV` at once instead in these cases: a tracer follows the thread; the
-  one that waits is a timer's; a `SIGILL`, `SIGTRAP`, `SIGBUS` or `SIGFPE`
-  waits for the thread that it does not block and has a handler for or
-  ignores, or that is a timer's; the process is the init of a PID
-  namespace and such a signal has no action; or a `SIGKILL` waits as well.
+  one that waits is a timer's; the first of `SIGILL`, `SIGTRAP`, `SIGBUS`
+  and `SIGFPE`, in that order, that waits for the thread and that it does
+  not block has a handler, is ignored or is a timer's; the process is the
+  init of a PID namespace and that first one has no action; a `SIGKILL`
+  waits as well; one of those five signals was sent to the thread with a
+  code above 0, as a fault's is; or the frame is one that only the emulator
+  refuses (its stack pointer or instruction pointer above user space, a
+  `cs` of 32-bit code, a `cs` or strict `ss` that does not load beside a
+  state that cannot be read).
   After a floating-point state that could not be read, the thread keeps the
   state it had, which was not compared with Linux. Where the frame's `cs`, or
   an `ss` that it says to restore strictly, does not load either, none of the frame's registers is restored, so a

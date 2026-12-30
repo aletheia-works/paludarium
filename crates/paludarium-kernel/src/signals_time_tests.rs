@@ -1026,13 +1026,11 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
     assert_eq!(bad_return(Address, SEGV, HANDLER, &[], &[]), Ends(11));
     assert_eq!(bad_return(Address, SEGV, 0, &[8], &[]), Ends(11));
     assert_eq!(bad_return(Address, SEGV, 0, &[15], &[]), Ends(11));
-    assert_eq!(bad_return(Address, SEGV, 0, &[11, 8], &[]), Ends(8));
-    // The one that waits is taken by its handler, with the thread's
-    // registers.
-    assert!(matches!(
-        bad_return(Address, 0, HANDLER, &[11], &[]),
-        Handler(-6, true, at) if at != 1 << 63
-    ));
+    // With a SIGSEGV that waits, the process ends at once, as before:
+    // Linux would restore the frame.
+    assert_eq!(bad_return(Address, SEGV, 0, &[11, 8], &[]), Ends(11));
+    assert_eq!(bad_return(Address, 0, HANDLER, &[11], &[]), Ends(11));
+    assert_eq!(bad_return(Spoilt::Segment, 0, HANDLER, &[11], &[]), Ends(11));
     assert_eq!(bad_return(Address, SEGV, 0, &[11], &[]), Ends(11));
     // A floating-point state that cannot be read in a frame whose cs does
     // not load either (not a guest row): no register of it is restored.
@@ -1045,10 +1043,12 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
 /// A SIGSEGV that waits as a frame cannot be restored is left to be taken
 /// only where it is the next the thread takes: not with a tracer, not where
 /// it is a timer's, not behind a signal the thread takes first, and the
-/// init of a PID namespace ends by SIGSEGV, not by a signal it would drop.
-/// Held, it stays the next and ends the process once blocked or ignored.
+/// init of a PID namespace ends by SIGSEGV as before, not by another signal
+/// (not compared with Linux). Held, it stays the next and ends the process
+/// once blocked or ignored.
 #[test]
 fn a_bad_frame_with_a_sigsegv_that_waits_ends_the_process_where_it_may_not_be_taken() {
+    use signals::Refused::{AsLinux, Here};
     use signals::{BadFrame, PendingSignal, bad_frame};
     let action = |handler| SignalAction {
         handler,
@@ -1067,26 +1067,40 @@ fn a_bad_frame_with_a_sigsegv_that_waits_ends_the_process_where_it_may_not_be_ta
     };
     let own = |number| PendingSignal::thread(number, -6);
     let f = thread(&[], 0x400300, 0);
-    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Forced);
+    assert_eq!(bad_frame(&f.thread.state, AsLinux, false, false), BadFrame::Forced);
     let f = thread(&[own(11)], 0x400300, 0);
-    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Waiting);
-    assert_eq!(bad_frame(&f.thread.state, false, true), BadFrame::Waiting);
-    assert_eq!(bad_frame(&f.thread.state, true, false), BadFrame::Ends(11));
+    assert_eq!(bad_frame(&f.thread.state, AsLinux, false, false), BadFrame::Waiting);
+    assert_eq!(bad_frame(&f.thread.state, AsLinux, false, true), BadFrame::Waiting);
+    assert_eq!(bad_frame(&f.thread.state, AsLinux, true, false), BadFrame::Ends(11));
+    // A frame that only the emulator refuses: Linux would restore it, and
+    // its handler's frame may not fit where its stack pointer is.
+    assert_eq!(bad_frame(&f.thread.state, Here, false, false), BadFrame::Ends(11));
+    let g = thread(&[own(11), own(8)], 0, 1 << 10);
+    assert_eq!(bad_frame(&g.thread.state, Here, false, false), BadFrame::Ends(11));
+    let g = thread(&[], 0x400300, 0);
+    assert_eq!(bad_frame(&g.thread.state, Here, false, false), BadFrame::Forced);
+    // One sent with a code like a fault's, which Linux takes first.
+    for (first, second) in [(11, 8), (8, 11)] {
+        let g = thread(&[PendingSignal::thread(first, 1), own(second)], 0, 1 << 10);
+        assert_eq!(bad_frame(&g.thread.state, AsLinux, false, false), BadFrame::Ends(11));
+    }
+    let g = thread(&[PendingSignal::thread(11, 1)], 0x400300, 0);
+    assert_eq!(bad_frame(&g.thread.state, AsLinux, false, false), BadFrame::Ends(11));
     // One for the process is not the thread's own.
     let f = thread(&[PendingSignal::user(11, 0)], 0x400300, 0);
-    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Forced);
+    assert_eq!(bad_frame(&f.thread.state, AsLinux, false, false), BadFrame::Forced);
     // A timer's.
     let timer_s = PendingSignal {
         interval: true,
         ..own(11)
     };
     let f = thread(&[timer_s], 0x400300, 0);
-    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Ends(11));
+    assert_eq!(bad_frame(&f.thread.state, AsLinux, false, false), BadFrame::Ends(11));
     // SIGKILL is taken before it, and before a SIGFPE.
     let f = thread(&[own(11), PendingSignal::user(9, 0)], 0x400300, 0);
-    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Ends(11));
+    assert_eq!(bad_frame(&f.thread.state, AsLinux, false, false), BadFrame::Ends(11));
     let f = thread(&[own(11), own(8), PendingSignal::user(9, 0)], 0, 0);
-    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Ends(11));
+    assert_eq!(bad_frame(&f.thread.state, AsLinux, false, false), BadFrame::Ends(11));
     // Held, it goes before a SIGFPE that comes later, with the siginfo it
     // had, and though blocked since.
     let mut f = thread(&[own(11)], 0x400300, 0);
@@ -1107,7 +1121,15 @@ fn a_bad_frame_with_a_sigsegv_that_waits_ends_the_process_where_it_may_not_be_ta
     };
     assert!(crate::sigpending::replaced(&bare(false), &own(11)));
     assert!(!crate::sigpending::replaced(&bare(true), &own(11)));
-    // So the process ends, as by a forced signal.
+    // So the process ends, as by a forced signal, and so it does once
+    // ignored.
+    let mut g = thread(&[own(11)], 0x400300, 0);
+    signals::hold(&mut g.thread.state);
+    g.thread.state.signal_actions.insert(11, action(1));
+    assert_eq!(
+        g.kernel.checkpoint(&mut g.thread, &g.mem),
+        Next::Exit(ExitStatus::Signaled(11))
+    );
     assert_eq!(
         f.kernel.checkpoint(&mut f.thread, &f.mem),
         Next::Exit(ExitStatus::Signaled(11))
@@ -1116,13 +1138,13 @@ fn a_bad_frame_with_a_sigsegv_that_waits_ends_the_process_where_it_may_not_be_ta
     for segv in [0, 1, 0x400300] {
         for mask in [0, 1 << 10] {
             let f = thread(&[own(11), own(8)], segv, mask);
-            assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Ends(8));
-            assert_eq!(bad_frame(&f.thread.state, false, true), BadFrame::Ends(11));
-            assert_eq!(bad_frame(&f.thread.state, true, false), BadFrame::Ends(11));
+            assert_eq!(bad_frame(&f.thread.state, AsLinux, false, false), BadFrame::Ends(8));
+            assert_eq!(bad_frame(&f.thread.state, AsLinux, false, true), BadFrame::Ends(11));
+            assert_eq!(bad_frame(&f.thread.state, AsLinux, true, false), BadFrame::Ends(11));
             // An ignored one would be dropped first: as before.
             let mut f = thread(&[own(11), own(8)], segv, mask);
             f.thread.state.signal_actions.insert(8, action(1));
-            assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Ends(11));
+            assert_eq!(bad_frame(&f.thread.state, AsLinux, false, false), BadFrame::Ends(11));
         }
     }
 }

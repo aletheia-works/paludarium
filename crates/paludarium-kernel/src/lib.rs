@@ -3648,9 +3648,13 @@ impl Kernel {
                 self.checkpoint(thread, mem)
             }
             syscalls::Outcome::Restored => self.checkpoint(thread, mem),
-            syscalls::Outcome::BadFrame => {
+            syscalls::Outcome::BadFrame(refused) => {
+                // The actions as they are now, not as the call found them:
+                // another thread may have set one while it read the frame.
+                self.sync_actions(thread);
                 let traced = self.traced(thread.tid);
-                match signals::bad_frame(&thread.state, traced, self.group.unkillable()) {
+                let init = self.group.unkillable();
+                match signals::bad_frame(&thread.state, refused, traced, init) {
                     signals::BadFrame::Ends(number) => {
                         // With the siginfo of the one that waited, where
                         // one did.

@@ -170,7 +170,8 @@ pub(crate) enum Outcome {
     Restored,
     /// `rt_sigreturn` restored a context whose return faults on its SS.
     RestoredFault(paludarium_cpu::segments::SegmentFault),
-    BadFrame,
+    /// `rt_sigreturn` did not restore its frame.
+    BadFrame(crate::signals::Refused),
 }
 
 type Handler = fn(&mut Context<'_>, [u64; 6]) -> Outcome;
@@ -2137,7 +2138,7 @@ fn sys_rt_sigreturn(c: &mut Context<'_>, _a: [u64; 6]) -> Outcome {
     match signals::restore(c.process, c.cpu, c.mem) {
         Ok(None) => Outcome::Restored,
         Ok(Some(fault)) => Outcome::RestoredFault(fault),
-        Err(()) => Outcome::BadFrame,
+        Err(refused) => Outcome::BadFrame(refused),
     }
 }
 /// Writes `bytes` to `at` as Linux's `copy_to_user` copies them: a page at

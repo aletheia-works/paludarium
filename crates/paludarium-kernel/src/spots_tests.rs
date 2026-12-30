@@ -17,6 +17,7 @@ const PIVOT_ROOT: u64 = 155;
 const MOUNT: u64 = 165;
 const UMOUNT2: u64 = 166;
 const UNSHARE: u64 = 272;
+const OPENAT: u64 = 257;
 const RENAMEAT2: u64 = 316;
 const MS_BIND: u64 = 4096;
 const MS_MOVE: u64 = 8192;
@@ -413,12 +414,12 @@ fn two_descriptions_of_one_place_move_once() {
 fn a_file_opened_by_a_link_is_where_that_led_before_a_mount() {
     let links = [("/tmp/a/l", "d/e"), ("/tmp/b/l", "/tmp/a/d/e")];
     for how in [
-        "tmpfs", "proc", "sysfs", "devtmpfs", "bind", "unmount", "move",
+        "tmpfs", "proc", "sysfs", "devtmpfs", "bind", "unmount", "move", "expire",
     ] {
         let mut e = made(REGULAR);
         take(&mut e, Tmpfs("/tmp/b"), 0);
         take(&mut e, Directory("/tmp/c"), 0);
-        let (at, to) = links[usize::from(matches!(how, "unmount" | "move"))];
+        let (at, to) = links[usize::from(matches!(how, "unmount" | "move" | "expire"))];
         let (to, link) = (e.put(0, to), e.put(1, at));
         assert_eq!(e.call(SYMLINK, [to, link, 0, 0, 0]), 0);
         assert!(e.on(OPEN, &format!("{at}/f"), [0, 0]) >= 0);
@@ -426,6 +427,10 @@ fn a_file_opened_by_a_link_is_where_that_led_before_a_mount() {
             "bind" => take(&mut e, Bind("/tmp/b", "/tmp/a"), 0),
             "move" => take(&mut e, Move("/tmp/b", "/tmp/c"), 0),
             "unmount" => assert_eq!(e.on(UMOUNT2, "/tmp/b", [0, 0]), 0),
+            "expire" => {
+                assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_EXPIRE, 0]), EAGAIN);
+                assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_EXPIRE, 0]), 0);
+            }
             _ => {
                 let (kind, at) = (e.put(0, how), e.put(1, "/tmp/a"));
                 assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0, "{how}");
@@ -436,7 +441,8 @@ fn a_file_opened_by_a_link_is_where_that_led_before_a_mount() {
 }
 
 /// The looking up before a mount is no use of the mounts it goes through: one
-/// marked by `MNT_EXPIRE` goes at the next try.
+/// marked by `MNT_EXPIRE` goes at the next try, also with a file opened since the
+/// mark whose path is still to look up.
 #[test]
 fn looking_the_places_up_leaves_an_expiry_mark() {
     let mut e = made(REGULAR);
@@ -444,8 +450,12 @@ fn looking_the_places_up_leaves_an_expiry_mark() {
     take(&mut e, Directory("/tmp/c"), 0);
     let (to, at) = (e.put(0, "/tmp/a/d/e"), e.put(1, "/tmp/b/l"));
     assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
-    assert!(e.on(OPEN, "/tmp/b/l/f", [0, 0]) >= 0);
+    let dir = e.on(OPEN, "/tmp/a", [0, 0]);
+    assert!(dir >= 0);
     assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_EXPIRE, 0]), EAGAIN);
+    // No walk of this open ends on the marked mount.
+    let (dir, link) = (dir as u64, e.put(0, "../b/l/f"));
+    assert!(e.call(OPENAT, [dir, link, 0, 0, 0]) >= 0);
     take(&mut e, Tmpfs("/tmp/c"), 0);
     assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_EXPIRE, 0]), 0);
 }
@@ -570,4 +580,61 @@ fn a_file_of_the_first_mount_is_in_its_file_system() {
     take(&mut e, Tmpfs("/tmp/d"), 0);
     take(&mut e, Rename("/tmp/b/f", "/tmp/b/g"), 0);
     assert_eq!(spot(&e), Some(("/tmp/d/g".into(), false, 0)));
+}
+
+/// A description tells the mount its file was opened on and, once a change of
+/// names has looked at it, the path those changes left, with how many of its
+/// last names are gone: for a file and for a FIFO.
+#[test]
+fn a_description_tells_its_mount_and_its_place() {
+    use crate::page_cache::Dentry;
+    for kind in [REGULAR, FIFO] {
+        let mut e = made(kind);
+        let fd = e.on(OPEN, "/tmp/a/d/e/f", [O_NONBLOCK, 0]);
+        assert!(fd >= 0, "{kind:o}");
+        let told = |e: &Env| {
+            let place = e.k.files.descriptor(fd as u64).unwrap().file.mount_place();
+            let place = place.unwrap().downcast::<Dentry>().unwrap();
+            let at =
+                (place.at()).map(|(at, gone)| (String::from_utf8_lossy(at.path()).into(), gone));
+            (place.mount.unique(), at)
+        };
+        // Nothing has looked the place up yet.
+        let (on, at): (u64, Option<(String, usize)>) = told(&e);
+        assert_eq!(at, None, "{kind:o}");
+        take(&mut e, Rename("/tmp/a/d", "/tmp/a/y"), 0);
+        assert_eq!(told(&e), (on, Some(("/y/e/f".into(), 0))), "{kind:o}");
+        // The mount is the same one wherever it is, and the path says nothing of it.
+        take(&mut e, Move("/tmp/a", "/tmp/b"), 0);
+        assert_eq!(told(&e), (on, Some(("/y/e/f".into(), 0))), "{kind:o}");
+        take(&mut e, Remove("/tmp/b/y/e/f"), 0);
+        assert_eq!(told(&e), (on, Some(("/y/e/f".into(), 1))), "{kind:o}");
+    }
+    // A file opened by `O_PATH` tells it too.
+    let mut e = made(REGULAR);
+    let fd = e.on(OPEN, "/tmp/a/d/e/f", [O_PATH, 0]);
+    assert!(fd >= 0);
+    let place = e.k.files.descriptor(fd as u64).unwrap().file.mount_place();
+    assert!(place.is_some_and(|place| place.is::<Dentry>()));
+}
+
+/// The mount of a task's working directory or root is told only with the
+/// directory it was read with.
+#[test]
+fn a_tasks_mount_is_told_with_its_directory_alone() {
+    const CHDIR: u64 = 80;
+    let mut e = made(REGULAR);
+    take(&mut e, Bind("/tmp/a", "/tmp/b"), 0);
+    assert_eq!(e.on(CHDIR, "/tmp/b/d", [0, 0]), 0);
+    let view = e.k.files.view();
+    let on = view.on_mount_at(false, b"/tmp/b/d");
+    assert!(on.is_some());
+    // Not for a directory that the task has left by then.
+    assert_eq!(view.on_mount_at(false, b"/tmp/a/d"), None);
+    assert_eq!(e.on(CHDIR, "/tmp/a/d", [0, 0]), 0);
+    assert_eq!(view.on_mount_at(false, b"/tmp/b/d"), None);
+    let other = view.on_mount_at(false, b"/tmp/a/d");
+    assert!(other.is_some() && other != on, "{other:?}, {on:?}");
+    assert!(view.on_mount_at(true, b"/").is_some());
+    assert_eq!(view.on_mount_at(true, b"/tmp"), None);
 }

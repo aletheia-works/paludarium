@@ -818,6 +818,24 @@ impl FilesView {
             (on.root, on.cwd)
         })
     }
+    /// The unique ID of the mount that the working directory, or with `root`
+    /// the root, is on, if that directory is at `path` still: both of one
+    /// moment, as what changes either holds the lock this takes. None where
+    /// another directory is there by now, or nothing told its mount.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "asked once an open by a link goes by the mount")
+    )]
+    pub(crate) fn on_mount_at(&self, root: bool, path: &[u8]) -> Option<u64> {
+        let entering = self.entering.upgrade()?;
+        let _entering = entering.lock().unwrap_or_else(PoisonError::into_inner);
+        let (on_root, on_cwd) = self.on_mounts();
+        if root {
+            on_root.filter(|_| self.root().is_some_and(|now| now == path))
+        } else {
+            on_cwd.filter(|_| self.cwd().is_some_and(|now| now == path))
+        }
+    }
     /// The root, a path from the machine's root (`/` unless `chroot`
     /// moved it).
     pub(crate) fn root(&self) -> Option<Vec<u8>> {
@@ -13153,6 +13171,9 @@ impl FileHandle for LinkPath {
     fn mount_superblock(&self) -> Option<usize> {
         self.itself.as_ref()?.mount_superblock()
     }
+    fn mount_place(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.itself.as_ref()?.mount_place()
+    }
     fn mount_flags(&self) -> Option<u32> {
         self.itself.as_ref()?.mount_flags()
     }
@@ -13343,6 +13364,12 @@ impl FileHandle for PathOnly {
     fn mount_superblock(&self) -> Option<usize> {
         match &self.file {
             Shown::File(file) => file.mount_superblock(),
+            Shown::Node(..) => None,
+        }
+    }
+    fn mount_place(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        match &self.file {
+            Shown::File(file) => file.mount_place(),
             Shown::Node(..) => None,
         }
     }

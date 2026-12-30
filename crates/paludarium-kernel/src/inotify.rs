@@ -311,6 +311,13 @@ impl Closing {
     pub(crate) fn place(&self) -> &Arc<Mutex<Place>> {
         &self.place
     }
+    /// [`Self::mount`] and where the FIFO is on it.
+    pub(crate) fn dentry(&self) -> Option<crate::page_cache::Dentry> {
+        Some(crate::page_cache::Dentry::kept(
+            self.mount.clone()?,
+            &self.place,
+        ))
+    }
     /// The device of the file's node.
     pub(crate) fn device(&self) -> u64 {
         self.device

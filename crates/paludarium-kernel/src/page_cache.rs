@@ -278,6 +278,59 @@ impl Spot {
         moves
     }
 }
+/// An open file's mount and the place the kernel keeps of it
+/// ([`FileHandle::mount_place`]): the two that Linux's `struct path` of an open
+/// file holds.
+///
+/// What a reader may take from it: `mount` is the mount the file was opened on,
+/// wherever that is by now, also detached or in a mount namespace that ended.
+/// [`Self::at`] is a path as the renames and removals of this machine left it,
+/// and no more: see there.
+pub(crate) struct Dentry {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read once a check goes by the file's mount")
+    )]
+    pub(crate) mount: paludarium_vfs::HeldMount,
+    place: Arc<Mutex<Place>>,
+}
+impl Dentry {
+    /// That of a file the kernel keeps itself.
+    pub(crate) fn kept(mount: paludarium_vfs::HeldMount, place: &Arc<Mutex<Place>>) -> Self {
+        Self {
+            mount,
+            place: Arc::clone(place),
+        }
+    }
+    /// The file's path in its file system, from that file system's root, with
+    /// how many of its last names are gone.
+    ///
+    /// None until a change of names or mounts has looked at the place
+    /// ([`Place::settle`]): nothing looks it up for this. And once there, it is
+    /// what this machine's renames and removals made of the path the file was
+    /// opened by, which is not always where the file is:
+    ///
+    /// - a rename or a removal by another program of the host, or by another
+    ///   machine on a shared folder, is not seen;
+    /// - of the names of a file with several, it follows the one it was opened
+    ///   by;
+    /// - it is read at one moment, and a rename may come right after: who needs
+    ///   it to hold takes [`PageCaches::setting_path`] around the use;
+    /// - it tells nothing of the mount: whether the path is below the mount's
+    ///   root still, and what is mounted above, is for the reader to find.
+    ///
+    /// So a reader looks up what is at the path and compares it with the file
+    /// before it relies on the answer.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read once a check goes by the file's place")
+    )]
+    pub(crate) fn at(&self) -> Option<(paludarium_vfs::Place, usize)> {
+        let place = self.place.lock().unwrap_or_else(PoisonError::into_inner);
+        let spot = place.spot.as_ref()?;
+        Some((spot.at.clone(), spot.missing()))
+    }
+}
 impl Place {
     /// The place of an open of `path` in `fs`.
     fn new(fs: &Arc<dyn FileSystem>, path: &[u8]) -> Self {
@@ -2681,6 +2734,15 @@ impl FileHandle for CoherentFile {
     }
     fn mount_writer(&self) -> Option<Result<Box<dyn std::any::Any + Send + Sync>, Errno>> {
         self.held_mount().map(writer)
+    }
+    fn mount_place(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        let Device::Mount(_, _, place, on, _) = &self.device else {
+            return None;
+        };
+        let mount = on.held.clone()?;
+        // A copy of the mount that its place is on is another mount.
+        (on.unique.is_none_or(|on| on == mount.unique()))
+            .then(|| Box::new(Dentry::kept(mount, place)) as Box<_>)
     }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.held_mount().map(paludarium_vfs::HeldMount::statfs)

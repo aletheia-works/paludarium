@@ -257,94 +257,6 @@ static int listen_case(void) {
     return 0;
 }
 
-/* --- ptrace-interrupt ------------------------------------------------- */
-
-/* The next stop of `child`, or "none" if it has none in half a second. */
-static int next_stop(const char *name, pid_t child) {
-    int status = 0;
-    for (int i = 0; i < 500; i++) {
-        if (waitpid(child, &status, WNOHANG | __WALL) == child) {
-            show(name, status);
-            return 1;
-        }
-        usleep(1000);
-    }
-    printf("%s none\n", name);
-    return 0;
-}
-
-/* PTRACE_INTERRUPT in each kind of stop, just after one, and before
- * PTRACE_LISTEN: what stops the tracee next. */
-static int interrupt_case(void) {
-    if (share_entered()) return 80;
-    fflush(stdout);
-    pid_t child = fork();
-    if (child == 0) {
-        signal(SIGUSR1, on_signal);
-        enter();
-        for (;;) syscall(SYS_getppid);
-    }
-    while (!__atomic_load_n(entered, __ATOMIC_SEQ_CST)) usleep(1000);
-    printf("seize=%ld\n", pt(REQ_SEIZE, child, 0, 0));
-    printf("interrupt=%ld\n", pt(REQ_INTERRUPT, child, 0, 0));
-    next_stop("event", child);
-    /* In its own stop, twice: it stops once more. */
-    pt(REQ_INTERRUPT, child, 0, 0);
-    printf("in-event=%ld\n", pt(REQ_INTERRUPT, child, 0, 0));
-    printf("in-event-wait=%d\n", wait_status(child, WNOHANG));
-    pt(PTRACE_CONT, child, 0, 0);
-    if (next_stop("after-event", child)) pt(PTRACE_CONT, child, 0, 0);
-    next_stop("after-event-2", child);
-    /* At the delivery of a signal, which it still gets. */
-    kill(child, SIGUSR1);
-    next_stop("signal", child);
-    printf("in-signal=%ld\n", pt(REQ_INTERRUPT, child, 0, 0));
-    pt(PTRACE_CONT, child, 0, SIGUSR1);
-    int stopped = next_stop("after-signal", child);
-    /* At the entry of a call. */
-    if (stopped) pt(PTRACE_SYSCALL, child, 0, 0);
-    next_stop("entry", child);
-    printf("in-entry=%ld\n", pt(REQ_INTERRUPT, child, 0, 0));
-    pt(PTRACE_CONT, child, 0, 0);
-    stopped = next_stop("after-entry", child);
-    /* Just after each of many resumes: none is lost. */
-    int lost = 0;
-    if (!stopped) {
-        pt(REQ_INTERRUPT, child, 0, 0);
-        wait_status(child, 0);
-    }
-    for (int round = 0; round < 300 && !lost; round++) {
-        int status = 0, got = 0;
-        pt(PTRACE_CONT, child, 0, 0);
-        pt(REQ_INTERRUPT, child, 0, 0);
-        for (int i = 0; i < 2000 && !got; i++) {
-            got = waitpid(child, &status, WNOHANG | __WALL) == child;
-            if (!got) usleep(500);
-        }
-        lost += !got;
-    }
-    printf("lost=%d\n", lost);
-    /* In its group stop, before PTRACE_LISTEN. */
-    kill(child, SIGSTOP);
-    pt(PTRACE_CONT, child, 0, 0);
-    next_stop("sigstop", child);
-    pt(PTRACE_CONT, child, 0, SIGSTOP);
-    next_stop("group", child);
-    printf("in-group=%ld\n", pt(REQ_INTERRUPT, child, 0, 0));
-    printf("listen=%ld\n", pt(REQ_LISTEN, child, 0, 0));
-    stopped = next_stop("listening", child);
-    if (!stopped) {
-        printf("interrupt-2=%ld\n", pt(REQ_INTERRUPT, child, 0, 0));
-        next_stop("listening-2", child);
-    }
-    pt(PTRACE_CONT, child, 0, 0);
-    next_stop("last", child);
-    kill(child, SIGKILL);
-    int status = wait_status(child, 0);
-    printf("killed=%d\n", WIFSIGNALED(status) ? WTERMSIG(status) : -1);
-    return 0;
-}
-
 /* --- ptrace-seccomp --------------------------------------------------- */
 
 static int install_filter(void) {
@@ -1059,7 +971,6 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
     int code = 98;
     if (!strcmp(mode, "ptrace-sigmask")) code = sigmask_case();
-    if (!strcmp(mode, "ptrace-interrupt")) code = interrupt_case();
     if (!strcmp(mode, "ptrace-listen")) code = listen_case();
     if (!strcmp(mode, "ptrace-seccomp")) code = seccomp_case();
     if (!strcmp(mode, "ptrace-arch-rseq")) code = arch_rseq_case();

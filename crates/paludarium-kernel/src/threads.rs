@@ -843,9 +843,8 @@ impl ThreadGroup {
     }
     /// Thread `old_tid`, which runs a new program, takes the process's number,
     /// and what the group keeps by it goes along, but for what its `execve`
-    /// moved or ended before, such as its semaphore undo list
-    /// ([`crate::Processes::exec_renumber`]). What the ended threads showed,
-    /// for the caller to let go of with no lock held.
+    /// moved or ended before, such as its semaphore undo list. What the ended
+    /// threads showed, for the caller to let go of with no lock held.
     #[must_use]
     pub(crate) fn end_exec(
         &self,

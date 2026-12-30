@@ -3568,7 +3568,16 @@ still follow 7.0 and are moving to master
   of one above it has exited (`ENOMEM`), as master does since b64a9f67e082,
   where 7.0 looks at the namespace itself alone. The unit tests alone check
   both. The inode numbers of new namespaces are not Linux's, which
-  reuses freed ones.
+  reuses freed ones. `listns` leaves out an IPC namespace that only
+  attached shared memory or an open file of `/proc/sysvipc` still keeps. It
+  lists a namespace of any other kind but user as long as anything holds
+  it, and with it the user namespace that owns it: a netlink socket holds
+  its network namespace so, and an open message queue its IPC namespace.
+  It also lists a
+  user namespace while something holds a task that was in it, as an open
+  `/proc/<pid>/comm` does. Linux counts only tasks and the files and mounts
+  of a namespace's link (its active reference count); it was not measured
+  for these holders.
 - **Files of a mounted host directory on hosts other than Linux and macOS**:
   `lseek` with `SEEK_DATA` or `SEEK_HOLE` treats the whole file as data,
   where Linux finds the holes. On Windows `st_blocks` is also the size

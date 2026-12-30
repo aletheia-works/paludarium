@@ -158,6 +158,8 @@ static void one(int k, int holder, int owned, int row) {
         /* Mounts of its own, that no other row sees. */
         check(unshare(CLONE_NEWNS), "unshare");
         check(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), "private");
+        /* And a /tmp of its own, so that it makes no file of the machine's. */
+        check(mount("none", "/tmp", "tmpfs", 0, NULL), "tmpfs");
     }
     int pid = check(fork(), "fork");
     if (!pid) {
@@ -197,7 +199,6 @@ static void one(int k, int holder, int owned, int row) {
         n += snprintf(line + n, sizeof line - (size_t)n, ", let go %d", listed(kind, told.id));
         if (owned) n += snprintf(line + n, sizeof line - (size_t)n, " owner %d", listed(CLONE_NEWUSER, told.owner));
     }
-    unlink(target);
     printf("%s\n", line);
 }
 /* Whether the row is one: what a child sends holds one kind alone. */

@@ -295,10 +295,17 @@ pub(crate) struct Namespace {
 /// out a user namespace that nothing has so and that owns none it lists.
 #[derive(Debug)]
 pub(crate) struct Entered(Arc<Namespace>);
+/// Held while one is made or let go, and while `listns` looks at them all.
+static ENTERING: Mutex<()> = Mutex::new(());
 impl Entered {
     pub(crate) fn new(namespace: Arc<Namespace>) -> Self {
+        let _still = Self::still();
         namespace.entered.fetch_add(1, Ordering::SeqCst);
         Self(namespace)
+    }
+    /// While this is held, none is made or let go.
+    pub(crate) fn still() -> std::sync::MutexGuard<'static, ()> {
+        ENTERING.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 impl Clone for Entered {
@@ -308,6 +315,7 @@ impl Clone for Entered {
 }
 impl Drop for Entered {
     fn drop(&mut self) {
+        let _still = Self::still();
         self.0.entered.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -541,8 +549,8 @@ impl Namespace {
             entered: AtomicUsize::new(0),
         })
     }
-    /// Whether a task, an open file of its link or a mount of it has it
-    /// ([`Entered`]).
+    /// Whether an open file of its link or a mount of it has it, or, a user
+    /// namespace, a task ([`Entered`]).
     pub(crate) fn entered(&self) -> bool {
         self.entered.load(Ordering::SeqCst) > 0
     }
@@ -1564,9 +1572,23 @@ mod tests {
         assert!(uts.entered());
         drop(mount);
         assert!(!uts.entered());
-        let copy = first.clone();
-        drop(first);
-        assert!(copy.user.entered());
+        // A task's user namespace, for as long as a task is in it.
+        let user = Namespace::new_user(
+            &Arc::default(),
+            crate::users::first(),
+            0xF000_4000,
+            &crate::credentials::Credentials::default(),
+            crate::users::Most::UNLIMITED,
+        )
+        .unwrap();
+        let mut task = first.clone();
+        assert!(!user.entered());
+        task.user = Entered::new(user.clone());
+        let thread = task.clone();
+        drop(task);
+        assert!(user.entered());
+        drop(thread);
+        assert!(!user.entered());
     }
 
     #[test]

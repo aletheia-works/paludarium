@@ -5034,15 +5034,6 @@ impl SocketPairEnd {
     fn send_buffer(&self) -> usize {
         self.pair.send_buffers[self.side].load(Ordering::SeqCst)
     }
-    /// Gives this end the buffers to send and to receive that a socket had
-    /// at first when its `connect` began, as an accepted socket has.
-    pub(crate) fn start_buffers(&self, [send, receive]: [i32; 2]) {
-        let mut options = self.options.lock().unwrap_or_else(PoisonError::into_inner);
-        options.send_buffer = send;
-        options.receive_buffer = receive;
-        self.pair.send_buffers[self.side]
-            .store(usize::try_from(send).unwrap_or(0), Ordering::SeqCst);
-    }
     /// Sets `SO_SNDBUF`, already doubled, as Linux keeps it.
     #[cfg(test)]
     fn set_send_buffer(&self, size: i32) {

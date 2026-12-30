@@ -985,7 +985,7 @@ mod tests {
         };
         assert_eq!(syn_window(131_072, veth, true), (64_240, 1460, 10));
         assert_eq!(syn_window(2304, Way::Loopback, true), (1152, 65_495, 10));
-        // A buffer past 32 MiB leaves the scale as the connection has it.
+        // A buffer past 32 MiB leaves the scale at 10.
         assert_eq!(syn_window(i32::MAX - 1, Way::Loopback, true).2, 10);
     }
 

@@ -11673,8 +11673,7 @@ fn a_waiting_netlink_send_keeps_where_it_goes() {
 /// The files of `/proc/sys/net/core`: what a write takes, what a new socket
 /// starts with, and what `SO_SNDBUF` and `SO_RCVBUF` take of a socket there
 /// already. A new network namespace shows the same values and no one writes
-/// them there. All as Linux 7.4 gave, but for the accepted socket's buffers,
-/// which were not measured.
+/// them there. All as Linux 7.4 gave.
 #[test]
 fn the_net_core_files_bound_and_start_every_socket_s_buffers() {
     let mut f = network_fixture(&[]);
@@ -11755,21 +11754,6 @@ fn the_net_core_files_bound_and_start_every_socket_s_buffers() {
         assert_eq!(buffers(&mut f, tcp), (16_384, 131_072));
         assert_eq!(f.ret(3, [tcp, 0, 0, 0, 0, 0]), 0);
     }
-    // An accepted socket has the defaults of the time of its `connect`.
-    let [listener, client] = [(); 2].map(|()| f.ret(41, [1, 1, 0, 0, 0, 0]));
-    f.mem
-        .write(GuestAddr(DATA + 0x600), b"\x01\0\0core")
-        .unwrap();
-    assert_eq!(f.ret(49, [listener, DATA + 0x600, 7, 0, 0, 0]), 0);
-    assert_eq!(f.ret(50, [listener, 1, 0, 0, 0, 0]), 0);
-    write(&mut f, "wmem_default", "70000");
-    write(&mut f, "rmem_default", "90000");
-    assert_eq!(f.ret(42, [client, DATA + 0x600, 7, 0, 0, 0]), 0);
-    write(&mut f, "wmem_default", "80000");
-    write(&mut f, "rmem_default", "95000");
-    let accepted = f.ret(43, [listener, 0, 0, 0, 0, 0]);
-    assert_eq!(buffers(&mut f, accepted), (70_000, 90_000));
-    assert_eq!(buffers(&mut f, client), (8_000_000, 9_000_000));
     write(&mut f, "wmem_max", "20000");
     write(&mut f, "rmem_max", "30000");
     for &fd in &old {
@@ -11798,7 +11782,7 @@ fn the_net_core_files_bound_and_start_every_socket_s_buffers() {
     assert_eq!(read(&mut f, "wmem_max"), "2147483647\n");
     assert_eq!(open(&mut f, "wmem_max"), -13);
     let new = f.ret(41, [2, 2, 0, 0, 0, 0]);
-    assert_eq!(buffers(&mut f, new), (80_000, 95_000));
+    assert_eq!(buffers(&mut f, new), (8_000_000, 9_000_000));
     // An open file does not keep its network namespace: without it a read
     // is `ENOENT`.
     f.mem

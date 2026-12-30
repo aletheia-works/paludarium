@@ -714,17 +714,10 @@ impl UnixSocket {
         validate(address)?;
         let file: Arc<dyn FileHandle> = self.this.upgrade().ok_or(Errno::EBADF)? as _;
         let wait = crate::sockets::deadline(c, &file, false)?;
-        // The accepted socket's buffers are those of now, however long a
-        // full queue makes this wait.
-        let limits = &c.files.readiness.buffers;
-        let buffers = [
-            limits.get(crate::net_core::File::SendDefault),
-            limits.get(crate::net_core::File::ReceiveDefault),
-        ];
         loop {
             let ticket = c.files.readiness.token.value();
             let listener = find(c, &self.names, address, self.end.kind())?;
-            match listener.take(self, c, buffers) {
+            match listener.take(self, c) {
                 Ok(()) => return Ok(0),
                 Err(e) if e == Errno::EAGAIN => {
                     if nowait || self.flags() & NONBLOCK != 0 {
@@ -748,7 +741,7 @@ impl UnixSocket {
     /// has room, as the rest of `unix_stream_connect` does: the client's
     /// other end goes to a new socket with this one's name, waiting to be
     /// accepted.
-    fn take(&self, client: &UnixSocket, c: &Context<'_>, buffers: [i32; 2]) -> Result<(), Errno> {
+    fn take(&self, client: &UnixSocket, c: &Context<'_>) -> Result<(), Errno> {
         // A listener connecting to itself is refused as listening, once it
         // has room.
         if std::ptr::eq(self, client) {
@@ -802,8 +795,6 @@ impl UnixSocket {
         // It also takes the listener's SO_PASSCRED, SO_PASSPIDFD and
         // SO_PASSSEC as they are now (sk_scm_recv_flags).
         spare.take_passing(&self.end);
-        // And it is made by this `connect`, with the buffers of its start.
-        spare.start_buffers(buffers);
         spare.set_embryo(true);
         let child = Arc::new_cyclic(|this: &Weak<Self>| {
             spare.attach(Weak::clone(this));

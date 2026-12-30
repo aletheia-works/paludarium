@@ -824,8 +824,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `rmem_max` に書くまでは、ホストの設定によらず、Linux master の既定（4194304、
   a6d4f25888b8）です。CI では、ランナーを同じ値に設定します。
 - **TCP のウィンドウスケールと `rmem_max`**：ゲストが `/proc/sys/net/core/rmem_max` に
-  32 MiB（`tcp_rmem[2]`）より大きい値を書き、それより大きい `SO_RCVBUF` を設定しても、スケールは 10 のままです。Linux では
-  それを収める値（14 まで）になります。実装中です。
+  何を書いても、スケールは 10（`tcp_rmem[2]` の 32 MiB の分）のままです。Linux では、
+  それより大きい `rmem_max` も収める値（14 まで）になります。実装中です。
+- **`accept` が返す `AF_UNIX` のソケットのバッファー**：接続する側のソケットを作ったときの
+  `wmem_default` と `rmem_default` で始まります。Linux では、その `connect` のときの値です。
+  実装中です。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で

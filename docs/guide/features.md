@@ -7260,8 +7260,7 @@ kernel.
     212992; each takes an `int` from the least buffer, 2304 to receive and
     4608 to send (`EINVAL`). A socket of any kind but TCP starts with the
     defaults, also where they are past the maximums, which hold back
-    `SO_SNDBUF` and `SO_RCVBUF` alone. An `AF_UNIX` socket that `accept` gives has
-    the defaults of the time its `connect` began.
+    `SO_SNDBUF` and `SO_RCVBUF` alone.
   - IPv4's `forwarding` (`ip_forward` is `all`'s) needs `CAP_NET_ADMIN`
     of the writer (`EPERM`, `devinet_sysctl_forward`); `all`'s, when it
     changes, sets `default`'s and every device's, while `default`'s

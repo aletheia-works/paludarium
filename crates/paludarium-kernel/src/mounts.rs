@@ -2325,6 +2325,9 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
         if found.boot {
             return Err(EBUSY);
         }
+        // The mount may go: each open file's path is looked up first, as before
+        // any other change of the mounts.
+        c.files.caches.settle_places();
         namespaced.expire(found.id)?;
         return Ok(0);
     }

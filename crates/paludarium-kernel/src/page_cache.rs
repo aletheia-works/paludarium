@@ -63,6 +63,8 @@ pub(crate) struct PageCaches {
     opens: Mutex<HashMap<usize, Open>>,
     /// Whether a place was listed since [`Self::settle_places`] last looked.
     unsettled: std::sync::atomic::AtomicBool,
+    /// Held while [`Self::settle_places`] looks.
+    settling: Mutex<()>,
     /// The files the machine's processes hold other than by a description,
     /// each with how many [`Hold`]s hold it: working directories, as Linux's
     /// `fs->pwd` holds its dentry, and the ELF interpreters programs run
@@ -190,8 +192,8 @@ type Open = (Weak<dyn FileHandle>, Device, OnceLock<Key>);
 
 /// Where an open description's file is, as Linux's dentry keeps it, which
 /// inotify reports its events at: the path it was opened at, its symbolic
-/// links resolved, from the root it was opened from, once a rename or a
-/// removal first looks at it, moved by
+/// links resolved, from the root it was opened from, once a rename, a
+/// removal or a change of the mounts first looks at it, moved by
 /// each rename of the file or of a directory above it, and unlinked once an
 /// `unlink`, an `rmdir` or a rename onto it took that name away.
 #[derive(Default)]
@@ -230,10 +232,15 @@ struct Out {
     root: Option<Vec<u8>>,
     /// Where the mount's root and the file are in their file system, if a
     /// rename that this kernel saw moved it out: renames move both as
-    /// Linux's `d_move` moves their dentries, and the file ([`Place::spot`])
-    /// is at the mount again once under the root, whether or not a mount shows
-    /// either.
-    inner: Option<paludarium_vfs::Place>,
+    /// Linux's `d_move` moves their dentries, and the file is at the mount
+    /// again once under the root, whether or not a mount shows either.
+    inner: Option<Inner>,
+}
+/// [`Out::inner`]: where the root of the mount a place left is, and the
+/// place, in their file system.
+struct Inner {
+    root: paludarium_vfs::Place,
+    file: paludarium_vfs::Place,
 }
 /// Where an open file is in its file system, by the name it was opened by,
 /// whatever became of the mounts since: Linux's dentry and those above it.
@@ -401,14 +408,10 @@ impl Place {
                     self.out = Some(Out {
                         point: out.point.clone(),
                         root: out.root.clone(),
-                        inner: file.is_some().then(|| out.mount_root.clone()),
-                    });
-                    self.spot = self.spot.take().or_else(|| {
-                        Some(Spot {
-                            at: file?,
-                            unnamed: self.unlinked,
-                            gone: Vec::new(),
-                        })
+                        inner: file.map(|file| Inner {
+                            root: out.mount_root.clone(),
+                            file,
+                        }),
                     });
                 }
             }
@@ -897,8 +900,8 @@ impl PageCaches {
     }
     /// [`Self::all_places`], each with the unique ID of the mount it was
     /// opened on: none for a description on a mount from start-up. A place that
-    /// several descriptions share is there for each: a change takes it once
-    /// ([`once_each`]), of the few that it touches.
+    /// several descriptions share is there for each: a rename, which would move
+    /// it twice, takes it once ([`once_each`]), of the few that it touches.
     fn places_on(&self) -> Vec<Listed> {
         let mut places: Vec<_> = {
             let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
@@ -958,9 +961,13 @@ impl PageCaches {
     /// still, where no later walk follows it. Or as a mount is about to come, move
     /// or go, and each open file stays where it is in its file system.
     pub(crate) fn settle_places(&self) {
+        // One at a time, so that a change does not go on while another thread is
+        // still looking the places up for it.
+        let _one = self.settling.lock().unwrap_or_else(PoisonError::into_inner);
         // One listed after this has it look again.
         if self.unsettled.swap(false, Ordering::AcqRel) {
-            drop(self.places_on());
+            // No walk of a call's own goes here, so the mounts' expiry marks stay.
+            paludarium_vfs::keeping_expiry(|| drop(self.places_on()));
         }
     }
     /// Where each open file is in its file system ([`Spot`]): its path there,
@@ -1147,10 +1154,7 @@ impl PageCaches {
                         backward: of(backward, exchange),
                     };
                     let moves = !(entries.forward.is_empty() && entries.backward.is_empty())
-                        || inner.is_some_and(|inner| {
-                            touched(inner)
-                                || place.spot.as_ref().is_some_and(|spot| touched(&spot.at))
-                        });
+                        || inner.is_some_and(|inner| touched(&inner.root) || touched(&inner.file));
                     moves.then_some(entries)?
                 };
                 Some((kept, entries))
@@ -1250,8 +1254,6 @@ impl PageCaches {
                 .iter()
                 .any(|lead| lead.at == place.path && lead.of(on, false))
         });
-        // `removed` of a place it sees twice takes the directory away too.
-        once_each(&mut spots, |place| place);
         Unlinking {
             places: places.into_iter().map(|(place, ..)| place).collect(),
             entry: ours,
@@ -1304,12 +1306,14 @@ impl PageCaches {
                 list.iter()
                     .find_map(|(at, to)| Some((below(path, at)?.to_vec(), to.clone())))
             };
-            // The root of the mount it left follows the rename first, as its
-            // own place in the file system did.
-            if let Some(root) = place.out.as_mut().and_then(|out| out.inner.as_mut())
-                && let Some(new) = moves(root)
-            {
-                *root = new;
+            // Its place in the file system, while out, follows the rename
+            // first; one that goes out with it starts from where it goes.
+            if let Some(inner) = place.out.as_mut().and_then(|out| out.inner.as_mut()) {
+                for at in [&mut inner.root, &mut inner.file] {
+                    if let Some(new) = moves(at) {
+                        *at = new;
+                    }
+                }
             }
             if let Some((rest, to)) = first(forward, &place.path)
                 && moves_entry(&rest, place.unlinked)
@@ -1346,7 +1350,7 @@ impl PageCaches {
                 let inner = out
                     .inner
                     .as_ref()
-                    .map(|root| place.spot.as_ref()?.at.rest_from(root));
+                    .map(|inner| inner.file.rest_from(&inner.root));
                 let rest = match &inner {
                     Some(rest) => rest.as_deref()?,
                     None => below(&path, out.root.as_deref()?)?,

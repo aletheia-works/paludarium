@@ -10,6 +10,7 @@ const MKDIR: u64 = 83;
 const RMDIR: u64 = 84;
 const LINK: u64 = 86;
 const UNLINK: u64 = 87;
+const READLINK: u64 = 89;
 const SYMLINK: u64 = 88;
 const MKNOD: u64 = 133;
 const PIVOT_ROOT: u64 = 155;
@@ -20,6 +21,8 @@ const RENAMEAT2: u64 = 316;
 const MS_BIND: u64 = 4096;
 const MS_MOVE: u64 = 8192;
 const MNT_DETACH: u64 = 2;
+const MNT_EXPIRE: u64 = 4;
+const EAGAIN: i64 = -11;
 const CLONE_NEWNS: u64 = 0x2_0000;
 const RENAME_EXCHANGE: u64 = 2;
 const O_NONBLOCK: u64 = 0o4000;
@@ -430,6 +433,79 @@ fn a_file_opened_by_a_link_is_where_that_led_before_a_mount() {
         }
         assert_eq!(spot(&e), Some(("/d/e/f".into(), false, 0)), "{how}");
     }
+}
+
+/// The looking up before a mount is no use of the mounts it goes through: one
+/// marked by `MNT_EXPIRE` goes at the next try.
+#[test]
+fn looking_the_places_up_leaves_an_expiry_mark() {
+    let mut e = made(REGULAR);
+    take(&mut e, Tmpfs("/tmp/b"), 0);
+    take(&mut e, Directory("/tmp/c"), 0);
+    let (to, at) = (e.put(0, "/tmp/a/d/e"), e.put(1, "/tmp/b/l"));
+    assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+    assert!(e.on(OPEN, "/tmp/b/l/f", [0, 0]) >= 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_EXPIRE, 0]), EAGAIN);
+    take(&mut e, Tmpfs("/tmp/c"), 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_EXPIRE, 0]), 0);
+}
+
+/// What `/proc/self/fd/<fd>` reads.
+fn name(e: &mut Env, fd: i64) -> String {
+    let out = e.put(3, "");
+    let length = e.on(READLINK, &format!("/proc/self/fd/{fd}"), [out, 0x100]);
+    let mut text = vec![0; usize::try_from(length).unwrap()];
+    e.m.read(paludarium_types::GuestAddr(out), &mut text)
+        .unwrap();
+    String::from_utf8(text).unwrap()
+}
+
+/// A file that a rename took out of the mount it was opened through is at it
+/// again once under that mount's root, by where the rename took it and not by
+/// the mount it is on itself, which may be another below.
+#[test]
+fn a_file_on_a_mount_below_is_back_with_the_directory_above() {
+    for (below, out, back) in [
+        (Tmpfs("/tmp/b/x/sub"), "/", "/tmp/b/x/sub"),
+        (Bind("/tmp/a/d/z", "/tmp/b/x/sub"), "/", "/tmp/b/x/sub"),
+    ] {
+        let mut e = made(REGULAR);
+        for at in ["/tmp/a/d/x", "/tmp/a/d/x/sub", "/tmp/a/d/z"] {
+            take(&mut e, Directory(at), 0);
+        }
+        take(&mut e, Bind("/tmp/a/d", "/tmp/b"), 0);
+        take(&mut e, below, 0);
+        let fd = e.on(OPEN, "/tmp/b/x/sub", [0, 0]);
+        assert!(fd >= 0);
+        take(&mut e, Rename("/tmp/a/d/x", "/tmp/a/y"), 0);
+        assert_eq!(name(&mut e, fd), out, "{below:?}");
+        take(&mut e, Rename("/tmp/a/y", "/tmp/a/d/x"), 0);
+        assert_eq!(name(&mut e, fd), back, "{below:?}");
+    }
+}
+
+/// A removed file out of its mount stays out when the mount's root comes to the
+/// name of a directory it was in, which is gone.
+#[test]
+fn a_removed_file_is_not_back_under_a_new_directory_of_the_name() {
+    let mut e = made(REGULAR);
+    take(&mut e, Directory("/tmp/a/r"), 0);
+    take(&mut e, Make("/tmp/a/r/f"), REGULAR);
+    take(&mut e, Bind("/tmp/a/r", "/tmp/b"), 0);
+    let fd = e.on(OPEN, "/tmp/b/f", [0, 0]);
+    assert!(fd >= 0);
+    for step in [
+        Directory("/tmp/a/o"),
+        Rename("/tmp/a/r/f", "/tmp/a/o/f"),
+        Remove("/tmp/a/o/f"),
+        Make("/tmp/a/o/f"),
+        Rename("/tmp/a/o/f", "/tmp/a/z"),
+        RemoveDirectory("/tmp/a/o"),
+        Rename("/tmp/a/r", "/tmp/a/o"),
+    ] {
+        take(&mut e, step, REGULAR);
+    }
+    assert_eq!(name(&mut e, fd), "/ (deleted)");
 }
 
 /// A symbolic link opened itself is not where it leads.

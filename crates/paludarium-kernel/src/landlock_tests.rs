@@ -1592,6 +1592,51 @@ fn a_file_without_a_name_gets_one_as_any_other_does() {
     assert_eq!(answers, [EXDEV, EACCES, ENOENT, 0], "{seen:?}");
 }
 
+/// The directory of a first name is the one its path leads to: a `..` after a
+/// symbolic link goes up from where that leads.
+#[test]
+fn a_first_name_after_dots_is_asked_of_its_own_directory() {
+    const O_TMPFILE: u64 = 0o20_200_000;
+    const CONNECT_TCP: u64 = 1 << 1;
+    // Beneath /tmp/a, and beneath /tmp/b; none for a domain of network rights.
+    let all = Some((MKFILE, MKFILE));
+    for (allowed, expected) in [
+        (None, 0),
+        (all, 0),
+        (Some((0, MKFILE)), 0),
+        (Some((MKFILE, 0)), EACCES),
+    ] {
+        for to in [
+            "/tmp/a/up/../new",
+            "/tmp/a/up/../e/new",
+            "/tmp/a/./up/../e/../new",
+        ] {
+            for by_link in [false, true] {
+                let mut e = Env::new();
+                e.two_directories("/tmp/t");
+                for (dir, at) in [("/tmp/t/a", "/tmp/a"), ("/tmp/t/b", "/tmp/b")] {
+                    assert_eq!(e.two(RENAME, dir, at), 0);
+                }
+                assert_eq!(e.two(SYMLINK, "/tmp/b/e", "/tmp/a/up"), 0);
+                let fd = e.on(OPEN, "/tmp/a", [O_TMPFILE | 2, 0o600]);
+                assert!(fd >= 0, "{fd}");
+                if let Some((a, b)) = allowed {
+                    let rules: Vec<_> = [("/tmp/a", a), ("/tmp/b", b)]
+                        .into_iter()
+                        .filter(|(_, rights)| *rights != 0)
+                        .collect();
+                    e.restrict(&[(MKFILE, &rules)]);
+                } else {
+                    let ruleset = e.ruleset(&[0, CONNECT_TCP]);
+                    e.enforce(ruleset);
+                }
+                let got = name_opened(&mut e, fd, to, by_link);
+                assert_eq!(got, expected, "{allowed:?} {to} {by_link}");
+            }
+        }
+    }
+}
+
 /// Nor does a file get its first name that may not change or only grow. What is
 /// at the name, and then the domain, tell first.
 #[test]

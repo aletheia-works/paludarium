@@ -6274,7 +6274,8 @@ fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(
     Ok(())
 }
 /// The name `new`, which the caller found free (`EEXIST`), for the open
-/// file of `d`, which has none, in `do_linkat`'s order: a mount that is not
+/// file of `d`, which has none. Asked in this order, which has the first two
+/// before the third, unlike Linux: a mount that is not
 /// read-only (`EROFS`), the same mount as the file's (`EXDEV`), what is wrong
 /// with the name (`ENOENT`, `ENOTDIR`, `ENAMETOOLONG`), the right that Landlock's
 /// rules give to make such a file in the new directory, a directory
@@ -6301,9 +6302,14 @@ fn link_unnamed(
         Err(error) => return Err(error),
     }
     if c.process.credentials.landlock != Default::default() {
-        let new = landlock_target(c, new, false).ok_or(Errno::ENOENT)?;
+        // Where the walk of the name leads: a `..` in it may follow a symbolic
+        // link, so none is taken off the text.
+        let above = match name.normalized() {
+            Ok(normal) if Generated::of(&normal).kernels() => Some(normal.parent()),
+            _ => resolved(c.files, &name.parent()),
+        };
         let needs = crate::landlock::make_access(stat.mode, stat.rdev);
-        crate::landlock::check(c, &new.parent(), needs)?;
+        crate::landlock::check(c, &above.ok_or(Errno::ENOENT)?, needs)?;
     }
     crate::permissions::create(c, &c.process.credentials, new_dir, new_raw, false)?;
     attributes::unchangeable(stat)?;
@@ -6319,7 +6325,7 @@ fn link_unnamed(
 /// (EXDEV), then `fs.protected_hardlinks` asks whose file it is
 /// ([`crate::permissions::may_link`]), all before `may_create`. A file no
 /// path names any more is ENOENT, as Linux's `vfs_link` finds it with no
-/// links, and a memfd, a pipe or a socket is on a filesystem of its own
+/// links, after the checks of [`link_unnamed`] for a regular one, and a memfd, a pipe or a socket is on a filesystem of its own
 /// (EXDEV).
 fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     const AT_SYMLINK_FOLLOW: u64 = 0x400;

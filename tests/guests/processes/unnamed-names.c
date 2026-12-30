@@ -1,8 +1,9 @@
 // What linkat asks before it gives an open file a name: a file O_TMPFILE made
 // is asked what any other is. The rules of a Landlock domain, the permissions
 // of the directory, the flags of the file and what is at the name, in every
-// combination, tell which of them comes first. As root, then as a user. All of
-// it is on file systems of its own, gone with the process.
+// combination; the first two are refused by one error, so that no row tells
+// which of these two comes first. As root, then as a user. All of it is on file
+// systems of its own, gone with the process.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -52,13 +53,14 @@ static const struct {
     int flag;
 } flags[] = {{"plain", 0}, {"immutable", 0x10}, {"append-only", 0x20}};
 static const char *const kinds[] = {"unnamed", "exclusive", "removed"};
-// Where the new name is, some by l, a link of /proc to this directory.
+// Where the new name is, some by l, a link of /proc to this directory, and some by
+// a/up, a symbolic link to b/deep, from which a .. leads to b.
 static char long_name[2 + 256 + 1] = "b/";
 static char long_missing[5 + 256 + 1] = "none/", long_in_file[5 + 256 + 1] = "file/";
 static const char *const places[] = {
     "a/new",     "b/new",       "b/there",  "none/new", "file/new",   "b/there/",  "b/new/",
     "b/dangling/", "b/.",       long_name,  long_missing, long_in_file, "l/b/new", "l/b/there/",
-    "l/b/new/",  "l/none/new",
+    "l/b/new/",  "l/none/new", "a/up/../new", "a/up/../deep/new",
 };
 
 static void allow(int rules, const char *dir, uint64_t rights) {
@@ -183,6 +185,8 @@ int main(void) {
     need(chdir("/tmp"), "chdir");
     need(mkdir("a", 0777), "mkdir a");
     need(mkdir("b", 0777), "mkdir b");
+    need(mkdir("b/deep", 0777), "mkdir b/deep");
+    need(symlink("../b/deep", "a/up"), "symlink a/up");
     file("b/there");
     file("file");
     need(symlink("nowhere", "b/dangling"), "symlink");

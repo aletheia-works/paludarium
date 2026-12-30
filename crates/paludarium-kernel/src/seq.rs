@@ -62,9 +62,12 @@ impl Records for Held {
     }
 }
 
-/// Records that are the lines of a text made again for each record, as
-/// a file whose `show` writes one line for each thing there is then:
-/// the mounts of a mount namespace, the extents of an ID map.
+/// Records that are the lines of a text made again for each read, as a
+/// file whose `show` writes one line for each thing there is then: the
+/// mounts of a mount namespace, the extents of an ID map. The lines of one
+/// read are of one text, as Linux's `start` locks what they tell of until
+/// `stop` (`namespace_sem` for the mounts), and making it once keeps a read
+/// of many lines from making all of them for each.
 pub(crate) struct Lines<F>(pub F);
 impl<F: Fn() -> Vec<u8> + Send + Sync> Records for Lines<F> {
     fn record(&self, index: u64) -> Result<Option<(Vec<u8>, u64)>, Errno> {
@@ -73,6 +76,11 @@ impl<F: Fn() -> Vec<u8> + Send + Sync> Records for Lines<F> {
             .ok()
             .and_then(|index| text.split_inclusive(|&b| b == b'\n').nth(index));
         Ok(line.map(|line| (line.to_vec(), index + 1)))
+    }
+    fn held(&self) -> Option<Box<dyn Records>> {
+        let text = (self.0)();
+        let lines = text.split_inclusive(|&b| b == b'\n');
+        Some(Box::new(Held(lines.map(<[u8]>::to_vec).collect())))
     }
 }
 
@@ -798,6 +806,36 @@ mod tests {
         let n = file.read(&mut buf).unwrap();
         buf.truncate(n);
         buf
+    }
+
+    /// A read of [`Lines`] makes the text once, however many lines it takes,
+    /// and each read makes it anew.
+    #[test]
+    fn the_lines_of_one_read_are_of_one_text() {
+        let made = Arc::new(Mutex::new(0u32));
+        let count = Arc::clone(&made);
+        let text = move || {
+            let mut made = count.lock().unwrap();
+            *made += 1;
+            (0..100)
+                .map(|line| format!("{line} of {made}\n"))
+                .collect::<String>()
+                .into_bytes()
+        };
+        let file = SeqFile::open(Box::new(Lines(text)), 0);
+        let all = |made: u32| {
+            (0..100)
+                .map(|line| format!("{line} of {made}\n"))
+                .collect::<String>()
+        };
+        assert_eq!(read(&file, 4096), all(1).as_bytes());
+        assert_eq!(*made.lock().unwrap(), 1);
+        // The next read looks again, and finds the first hundred lines read.
+        assert_eq!(read(&file, 4096), b"");
+        assert_eq!(*made.lock().unwrap(), 2);
+        let again = SeqFile::open(Box::new(Lines(|| b"a\nb\n".to_vec())), 0);
+        assert_eq!(read(&again, 2), b"a\n");
+        assert_eq!(read(&again, 2), b"b\n");
     }
 
     #[test]

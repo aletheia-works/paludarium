@@ -715,6 +715,7 @@ mod linux {
         // Only master's sockets take `user.*` attributes (dc0876b9846d).
         attributes_socket => ("attributes-socket", "attributes", root, latest),
         bad_elf => ("bad-elf", "process"),
+        bad_return => ("bad-return", "bad-return"),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         bind_gone => ("bind-gone", "bind-gone", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.

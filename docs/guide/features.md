@@ -11192,6 +11192,21 @@ one only with an `--allow-net`.
   goes on the one before, with the mask that handler runs with, so the last
   frame's handler runs first, and a signal that mask blocks waits for its
   `rt_sigreturn`. Only the first can restart the call the thread was in.
+- An `rt_sigreturn` whose frame cannot be restored (a floating-point state
+  that cannot be read, say) takes the frame's mask first and then forces
+  `SIGSEGV` from the kernel (`SI_KERNEL`), as Linux: it goes ahead of the
+  signals that wait, ends the process where the thread blocks or ignores it,
+  and otherwise its handler's frame is set up and the other signals that the
+  mask lets through are taken after it. A `SIGSEGV` that waited for the
+  thread already takes the forced one in: it is then neither blocked nor
+  ignored (where it was either, its action is the default one), keeps its
+  own `siginfo`, and goes in its turn, after a `SIGILL`
+  or `SIGFPE` that waits. The registers of the frame are restored, so the
+  handler's frame returns to them. With no frame to read the mask and the
+  registers stay. A frame
+  whose instruction pointer is no canonical address is restored, the signals
+  that wait are taken, and the return itself then faults (`SIGSEGV`,
+  `SI_KERNEL`).
 - `sigaction` keeps and shows only the flags Linux knows (`UAPI_SA_FLAGS`:
   `SA_NOCLDSTOP`, `SA_NOCLDWAIT`, `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`,
   `SA_NODEFER`, `SA_RESETHAND`, `SA_EXPOSE_TAGBITS`, `SA_RESTORER`), so a

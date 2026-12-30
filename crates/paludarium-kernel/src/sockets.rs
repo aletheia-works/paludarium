@@ -1528,7 +1528,9 @@ pub(crate) fn accept_file(
 /// `connect` of the socket `file` for an io_uring request
 /// (`__sys_connect_file`), `nowait` as `O_NONBLOCK`, to the address `raw`
 /// its preparation read from `at` (`len` bytes). A netlink or MCTP
-/// socket, which never waits to connect, reads it again.
+/// socket, which never waits to connect, reads it again. `buffers` are what
+/// a new socket started with when the request was first issued, which the
+/// socket an AF_UNIX listener accepts of it has.
 pub(crate) fn connect_file(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -1536,12 +1538,13 @@ pub(crate) fn connect_file(
     at: u64,
     len: u64,
     nowait: bool,
+    buffers: [i32; 2],
 ) -> Result<u64, Errno> {
     if let Some(socket) = crate::inet::of(file) {
         return crate::inet::connect_raw(c, socket, raw, nowait);
     }
     if let Some(socket) = endpoint(file).and_then(SocketPairEnd::unix) {
-        return socket.connect(c, raw, nowait);
+        return socket.connect(c, raw, nowait, Some(buffers));
     }
     route_file(c, 42, [0, at, len, 0, 0, 0], file)
 }
@@ -5039,6 +5042,15 @@ impl SocketPairEnd {
     /// `SO_SNDBUF` on this end, as Linux keeps it, doubled.
     fn send_buffer(&self) -> usize {
         self.pair.send_buffers[self.side].load(Ordering::SeqCst)
+    }
+    /// Gives this end the buffers to send and to receive that a new socket
+    /// had when its `connect` began, as an accepted socket has.
+    pub(crate) fn start_buffers(&self, [send, receive]: [i32; 2]) {
+        let mut options = self.options.lock().unwrap_or_else(PoisonError::into_inner);
+        options.send_buffer = send;
+        options.receive_buffer = receive;
+        self.pair.send_buffers[self.side]
+            .store(usize::try_from(send).unwrap_or(0), Ordering::SeqCst);
     }
     /// Sets `SO_SNDBUF`, already doubled, as Linux keeps it.
     #[cfg(test)]

@@ -64,6 +64,11 @@ impl BufferLimits {
         self.of(file).0.load(Ordering::Relaxed)
     }
 
+    /// The buffers to send and to receive that a new socket starts with.
+    pub(crate) fn defaults(&self) -> [i32; 2] {
+        [self.get(File::SendDefault), self.get(File::ReceiveDefault)]
+    }
+
     /// The send buffer a socket keeps for `SO_SNDBUF` of `value`, or for
     /// `SO_SNDBUFFORCE` (`forced`), which no maximum holds back.
     pub(crate) fn send(&self, value: i32, forced: bool) -> i32 {

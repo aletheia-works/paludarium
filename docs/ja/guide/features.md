@@ -6114,7 +6114,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ハンドラーと同じく:
   - `core/rmem_default`、`rmem_max`、`wmem_default`、`wmem_max` はマシンのもので、
     どのネットワーク名前空間でも同じ値です。新しい名前空間では 0444 で見え、
-    誰も書き込みでは開けません（`EACCES`）。最大は Linux master の 4194304、既定は 212992 で
+    誰も書き込みでは開けません（`EACCES`）。`AF_UNIX` のリスナーが `accept` で返すソケットは、
+    その `connect`（または `IORING_OP_CONNECT`）が始まったときの既定で始まります。最大は Linux master の 4194304、既定は 212992 で
     始まります。どれもバッファーの最小（受信は 2304、送信は 4608）以上の `int` を取ります
     （`EINVAL`）。TCP のほかのソケットは既定の大きさで始まり、最大を超える既定でも
     そのままです。最大が抑えるのは `SO_SNDBUF` と `SO_RCVBUF` だけです。

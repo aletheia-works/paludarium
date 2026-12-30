@@ -276,13 +276,15 @@ enum Op {
         slot: u32,
     },
     /// The address its preparation read, and how far it got: in progress
-    /// once it gave `EINPROGRESS`, and whether it saw `ECONNABORTED`.
+    /// once it gave `EINPROGRESS`, and whether it saw `ECONNABORTED`; and
+    /// the buffers a new socket started with when it was first issued.
     Connect {
         addr: u64,
         len: u64,
         raw: Vec<u8>,
         in_progress: bool,
         seen_aborted: bool,
+        buffers: Option<[i32; 2]>,
     },
     /// A send or a receive (`struct io_sr_msg`): the buffer as it is left
     /// to go, the flags, the address a send goes to, the group a receive
@@ -497,6 +499,7 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
                 raw: Vec::new(),
                 in_progress: false,
                 seen_aborted: false,
+                buffers: None,
             }
         }
         OP_SEND | OP_RECV | OP_SENDMSG | OP_RECVMSG => {
@@ -1208,10 +1211,12 @@ fn connect(c: &mut Context<'_>, op: &mut Op, file: &Arc<dyn FileHandle>) -> Issu
         raw,
         in_progress,
         seen_aborted,
+        buffers,
     } = op
     else {
         unreachable!()
     };
+    let buffers = *buffers.get_or_insert_with(|| c.files.readiness.buffers.defaults());
     let sock_error = || {
         let res = crate::sockets::take_error(file);
         Issued::Done(res, 0, res < 0)
@@ -1219,7 +1224,7 @@ fn connect(c: &mut Context<'_>, op: &mut Op, file: &Arc<dyn FileHandle>) -> Issu
     if *in_progress && crate::aio::polled(file).0 & POLLERR != 0 {
         return sock_error();
     }
-    let result = crate::sockets::connect_file(c, file, raw, *addr, *len, true);
+    let result = crate::sockets::connect_file(c, file, raw, *addr, *len, true, buffers);
     match result {
         Err(EINPROGRESS) => {
             *in_progress = true;

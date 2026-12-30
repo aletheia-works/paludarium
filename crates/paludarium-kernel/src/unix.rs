@@ -351,7 +351,7 @@ pub(crate) fn dispatch(
     match number {
         42 => {
             let address = read_address(c, a[1], a[2])?;
-            socket.connect(c, &address, false)
+            socket.connect(c, &address, false, None)
         }
         49 => {
             let address = read_address(c, a[1], a[2])?;
@@ -705,12 +705,15 @@ impl UnixSocket {
     /// `O_NONBLOCK`), finds `EAGAIN` and a blocking one waits for, at
     /// most `SO_SNDTIMEO`; then this socket, `EISCONN` once connected,
     /// `EINVAL` listening. A datagram socket connects as
-    /// [`Self::connect_datagram`].
+    /// [`Self::connect_datagram`]. The socket the listener accepts starts
+    /// with `buffers`, or with what a new socket has as this begins, however
+    /// long it waits.
     pub(crate) fn connect(
         &self,
         c: &mut Context<'_>,
         address: &[u8],
         nowait: bool,
+        buffers: Option<[i32; 2]>,
     ) -> Result<u64, Errno> {
         if self.datagram() {
             return self.connect_datagram(c, address).map(|()| 0);
@@ -718,10 +721,11 @@ impl UnixSocket {
         validate(address)?;
         let file: Arc<dyn FileHandle> = self.this.upgrade().ok_or(Errno::EBADF)? as _;
         let wait = crate::sockets::deadline(c, &file, false)?;
+        let buffers = buffers.unwrap_or_else(|| c.files.readiness.buffers.defaults());
         loop {
             let ticket = c.files.readiness.token.value();
             let listener = find(c, &self.names, address, self.end.kind())?;
-            match listener.take(self, c) {
+            match listener.take(self, c, buffers) {
                 Ok(()) => return Ok(0),
                 Err(e) if e == Errno::EAGAIN => {
                     if nowait || self.flags() & NONBLOCK != 0 {
@@ -745,7 +749,7 @@ impl UnixSocket {
     /// has room, as the rest of `unix_stream_connect` does: the client's
     /// other end goes to a new socket with this one's name, waiting to be
     /// accepted.
-    fn take(&self, client: &UnixSocket, c: &Context<'_>) -> Result<(), Errno> {
+    fn take(&self, client: &UnixSocket, c: &Context<'_>, buffers: [i32; 2]) -> Result<(), Errno> {
         // A listener connecting to itself is refused as listening, once it
         // has room.
         if std::ptr::eq(self, client) {
@@ -799,6 +803,8 @@ impl UnixSocket {
         // It also takes the listener's SO_PASSCRED, SO_PASSPIDFD and
         // SO_PASSSEC as they are now (sk_scm_recv_flags).
         spare.take_passing(&self.end);
+        // And it is made by this `connect`, with the buffers of its start.
+        spare.start_buffers(buffers);
         spare.set_embryo(true);
         let child = Arc::new_cyclic(|this: &Weak<Self>| {
             spare.attach(Weak::clone(this));

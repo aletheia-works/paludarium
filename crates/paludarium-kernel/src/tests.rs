@@ -16810,6 +16810,64 @@ mod io_uring {
         assert_eq!(f.ret(426, &[r.fd, n, 0, 0]), n);
     }
 
+    /// The socket an AF_UNIX listener accepts starts with the buffers a new
+    /// socket had when its `connect` began: not when the connecting socket
+    /// was made, nor when a request that waited for room in the listener's
+    /// queue is issued again.
+    #[test]
+    fn an_accepted_socket_has_the_buffers_of_its_connect_s_start() {
+        use crate::net_core::File;
+        use std::sync::atomic::Ordering;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let name = DATA + 0x300;
+        f.mem.write(GuestAddr(name), b"\x01\0\0acc").unwrap();
+        let [listener, first, waits, late] = [(); 4].map(|()| f.ret(41, &[1, 1, 0]));
+        assert_eq!(f.ret(49, &[listener, name, 6]), 0);
+        assert_eq!(f.ret(50, &[listener, 0]), 0);
+        let set = |f: &Fixture, send: i32, receive: i32| {
+            let limits = &f.kernel.files.readiness.buffers;
+            limits
+                .of(File::SendDefault)
+                .0
+                .store(send, Ordering::Relaxed);
+            limits
+                .of(File::ReceiveDefault)
+                .0
+                .store(receive, Ordering::Relaxed);
+        };
+        let buffers = |f: &mut Fixture, fd: u64| {
+            [7, 8].map(|option| {
+                f.mem
+                    .write(GuestAddr(DATA + 0x410), &4u32.to_le_bytes())
+                    .unwrap();
+                assert_eq!(f.ret(55, &[fd, 1, option, DATA + 0x400, DATA + 0x410]), 0);
+                u32_at(f, DATA + 0x400)
+            })
+        };
+        assert_eq!(f.ret(42, &[first, name, 6]), 0);
+        // The queue is full: the request waits.
+        let mut connect = sqe(16, 7);
+        connect[4..8].copy_from_slice(&(waits as u32).to_le_bytes());
+        connect[8..16].copy_from_slice(&6u64.to_le_bytes());
+        connect[16..24].copy_from_slice(&name.to_le_bytes());
+        submit_only(&mut f, &r, &[connect]);
+        assert_eq!(reap(&mut f, &r), []);
+        set(&f, 70_000, 90_000);
+        let accepted = f.ret(43, &[listener, 0, 0]);
+        assert_eq!(buffers(&mut f, accepted), [212_992, 212_992]);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(reap(&mut f, &r), [(7, 0)]);
+        let accepted = f.ret(43, &[listener, 0, 0]);
+        assert_eq!(buffers(&mut f, accepted), [212_992, 212_992]);
+        // A socket made before the change that connects after it.
+        assert_eq!(f.ret(42, &[late, name, 6]), 0);
+        set(&f, 80_000, 95_000);
+        let accepted = f.ret(43, &[listener, 0, 0]);
+        assert_eq!(buffers(&mut f, accepted), [70_000, 90_000]);
+        assert_eq!(buffers(&mut f, late), [212_992, 212_992]);
+    }
+
     /// A send past the memory limit ends its process before it runs again,
     /// as the ring submits it and as task work after what it waited for.
     #[test]

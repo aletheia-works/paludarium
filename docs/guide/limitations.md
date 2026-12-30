@@ -1008,9 +1008,6 @@ still follow 7.0 and are moving to master
 - **A TCP window scale and `rmem_max`**: the scale is 10, for `tcp_rmem[2]`'s
   32 MiB, whatever the guest wrote to `/proc/sys/net/core/rmem_max`; Linux's
   covers a larger `rmem_max` too, up to 14. In progress.
-- **The buffers of an accepted `AF_UNIX` socket**: they start as
-  `wmem_default` and `rmem_default` were when the connecting socket was made;
-  on Linux, as they are at its `connect`. In progress.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none

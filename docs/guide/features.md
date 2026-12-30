@@ -7271,6 +7271,8 @@ kernel.
   - `core/rmem_default`, `rmem_max`, `wmem_default` and `wmem_max` are the
     machine's, the same in every network namespace: a new one shows
     them with mode 0444, and no one opens them to write there (`EACCES`).
+    The socket an `AF_UNIX` listener accepts has the defaults of when its
+    `connect`, or its `IORING_OP_CONNECT`, began.
     The maximums start at Linux master's 4194304 and the defaults at
     212992; each takes an `int` from the least buffer, 2304 to receive and
     4608 to send (`EINVAL`). A socket of any kind but TCP starts with the

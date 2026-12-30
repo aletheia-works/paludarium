@@ -647,7 +647,8 @@ still follow 7.0 and are moving to master
   cache. Here it is `EAGAIN` only at a magic link that would be followed, so
   these are found, or refused as without the flag, where Linux 7.4 gives
   `EAGAIN`: a name of `/proc` that is asked for again at each lookup (one in
-  `fd`, `fdinfo` or `map_files`, one that is not there, and every name that
+  `fd`, `fdinfo` or `map_files`, one below a task's `net`, one that is not
+  there, and every name that
   is not a task's, as `/proc/version` and `/proc/sys`), a directory that may
   not be searched (`EACCES` here), with `RESOLVE_NO_XDEV` another mount that
   a name or `..` leads to (`EXDEV` here), and a symbolic link whose time of

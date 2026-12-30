@@ -1,5 +1,7 @@
-//! `openat2` with `RESOLVE_CACHED`, which goes on only where Linux's walk does
-//! without waiting, and gives `EAGAIN` where it would wait.
+//! `openat2` with `RESOLVE_CACHED`, which gives `EAGAIN` at a magic link it
+//! would follow and finds every other name as if it were cached. Linux gives
+//! `EAGAIN` wherever its walk would wait: [`NAMES_ASKED_FOR_AGAIN`] has the
+//! measured rows where the two differ.
 #![allow(clippy::unwrap_used)]
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;
@@ -244,8 +246,8 @@ fn a_link_to_what_is_gone_is_there() {
     assert_eq!(open2(&mut e, "/proc/self/cwd", PATH, 0x24), 40);
 }
 
-/// A file of `/proc` that is mounted elsewhere is found where it is mounted:
-/// no name is looked up in `/proc` for it.
+/// A file of `/proc` that is mounted elsewhere is found with the flag as
+/// without it.
 #[test]
 fn a_file_of_proc_mounted_elsewhere_is_found() {
     let mut e = Env::new();

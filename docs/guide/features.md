@@ -611,7 +611,7 @@ kernel.
   (after one link too many is refused, and before `RESOLVE_NO_MAGICLINKS`
   refuses it or who may follow it is asked). Otherwise it always finds the
   file, as if every name were cached
-  ([limitations](limitations.md)).md#system-calls)).
+  ([limitations](limitations.md)).
 
 - `O_TMPFILE` makes a regular file with no name in a directory of the
   in-memory file system (`/tmp` and every directory not mounted from the

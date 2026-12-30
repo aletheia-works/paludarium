@@ -5,11 +5,11 @@
 // other name as if it were cached, so no row has a name that Linux asks for
 // again whatever is cached (one in fd, fdinfo or map_files, one of /proc
 // that is not a task's), a directory that may not be searched, or
-// RESOLVE_NO_XDEV. None follows a symbolic link of a file system either:
-// where the time of its access is to be written, Linux gives EAGAIN for it,
-// by the mount's options and the clock. The unit test
-// a_walk_that_does_not_wait_answers_as_linux has the rows as they were
-// measured on Linux 7.4.
+// RESOLVE_NO_XDEV. None follows a symbolic link made in the working
+// directory either: where the time of its access is to be written, Linux
+// gives EAGAIN for it, by the mount's options and the clock, and no test
+// keeps those rows. The unit test a_walk_that_does_not_wait_answers_as_linux
+// has the rows of /proc and /dev as they were measured on Linux 7.4.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

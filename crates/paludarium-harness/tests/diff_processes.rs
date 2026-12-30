@@ -1966,6 +1966,8 @@ mod linux {
         processes_remounts => ("remounts", "process"),
         processes_rename_names => ("rename-names", "process"),
         processes_reparent => ("reparent", "process"),
+        // As root, then as a user who may not look at another process.
+        processes_resolve_cached => ("resolve-cached", "resolve-cached", root),
         processes_rlimit => ("rlimit", "process"),
         processes_rlimit_cpu => ("rlimit-cpu", "process"),
         processes_robust_list => ("robust-list", "process"),

@@ -638,9 +638,10 @@ still follow 7.0 and are moving to master
   path (080434cbb0). Unit tests cover them. The differential tests compare
   `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
   latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
-- **`RESOLVE_CACHED` through a process's `exe` link**: `openat2` opens the
-  program, or gives the error it gives without the flag, where Linux 7.4 gives
-  `EAGAIN` as it follows the link (in progress).
+- **A namespace link of a process that may not be looked at**: an open with
+  `O_PATH | O_NOFOLLOW` of `/proc/<pid>/ns/net` is `EACCES`, where Linux 7.4
+  opens the link itself, and one with `O_NOFOLLOW` alone is `EACCES` too,
+  where Linux gives `ELOOP` (in progress).
 - **`O_CREAT | O_DIRECTORY` by a link of `/proc` that leads to no directory**
   (`/proc/self/fd/3/name`): `open` tells the link's error, where Linux gives
   `EINVAL` (in progress).

@@ -681,6 +681,7 @@ fn a_programs_link_is_refused_in_the_order_of_linux() {
     const NO_SYMLINKS: u64 = 4;
     const BENEATH: u64 = 8;
     const IN_ROOT: u64 = 16;
+    const CACHED: u64 = 32;
     let mut e = Env::new();
     assert_eq!(e.on(83, "/tmp/p", [0o755, 0]), 0);
     assert_eq!(e.on(83, "/tmp/q", [0o755, 0]), 0);
@@ -707,12 +708,14 @@ fn a_programs_link_is_refused_in_the_order_of_linux() {
             for (of, may) in [(own, true), (pid, may)] {
                 for slash in ["", "/"] {
                     let name = format!("{of}/exe{slash}");
-                    for resolve in (0..32).filter(|r| r & (BENEATH | IN_ROOT) != 24) {
+                    for resolve in (0..64).filter(|r| r & (BENEATH | IN_ROOT) != 24) {
                         for flags in [0, PATH, NOFOLLOW, PATH | NOFOLLOW] {
                             let wanted = if flags & NOFOLLOW != 0 && slash.is_empty() {
                                 if flags & PATH != 0 { 0 } else { -40 }
                             } else if resolve & NO_SYMLINKS != 0 || shut {
                                 -40
+                            } else if resolve & CACHED != 0 {
+                                -11
                             } else if !may {
                                 -13
                             } else if resolve & NO_MAGICLINKS != 0 {

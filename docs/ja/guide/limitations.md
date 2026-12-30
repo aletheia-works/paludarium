@@ -521,9 +521,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   オープンも空のパスを受け付けません（080434cbb0）。どれも単体テストで確かめています。
   `O_EMPTYPATH` は、`openat`、`openat2`、`io_uring` のオープンについて、差分テストでも
   最新のカーネルでだけ比べます。`OPENAT2_REGULAR` は単体テストだけです。
-- **プロセスの `exe` のリンクをたどる `RESOLVE_CACHED`**：`openat2` はプログラムを開くか、
-  この印がないときと同じエラーを返します。Linux 7.4 は、リンクをたどる所で `EAGAIN` を
-  返します（実装中）。
+- **見ることのできないプロセスの名前空間のリンク**：`/proc/<pid>/ns/net` を
+  `O_PATH | O_NOFOLLOW` で開くと `EACCES` です。Linux 7.4 はリンクそのものを開きます。
+  `O_NOFOLLOW` だけでも `EACCES` です。Linux は `ELOOP` を返します（実装中）。
 - **ディレクトリでないものへ続く `/proc` のリンクを通る `O_CREAT | O_DIRECTORY`**
   （`/proc/self/fd/3/name`）：`open` はリンクのエラーを返します。Linux は `EINVAL` を
   返します（実装中）。

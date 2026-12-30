@@ -2799,8 +2799,8 @@ kernel.
   an edge-triggered interest in output is reported once, a level-triggered
   one only as `epoll_ctl` adds or changes it, and a `poll`, `select` or aio
   poll that waits only for room in the submission queue sleeps on until
-  another of its files wakes it, a signal comes or its time runs out, when
-  `poll` and `select` look a last time (`do_poll`, `do_select`).
+  another of its files wakes it, a signal comes, a tracer interrupts it or
+  its time runs out, when `poll` and `select` look a last time (`do_poll`, `do_select`).
 
 - `IORING_OP_NOP` takes Linux 7.0's flags, as `io_nop_prep` and `io_nop`
   do. `IORING_NOP_INJECT_RESULT` completes it with its `len`.
@@ -7999,8 +7999,8 @@ kernel.
     `POLLPRI`, and data after a 0 byte. Of `poll`, `select` and
     `epoll_wait`, a stop or a start ends only a wait for `POLLIN`: a
     sleeping `poll` for `POLLPRI` or `POLLRDNORM` alone, or `select` of the
-    exceptions, sleeps on, and finds it when its time is out, a signal comes
-    or another file it waits for wakes it, as one for `POLLWRNORM` alone
+    exceptions, sleeps on, and finds it when its time is out, a signal comes,
+    a tracer interrupts it or another file it waits for wakes it, as one for `POLLWRNORM` alone
     finds room to write; `TIOCGPKT` reads the mode. `TIOCGWINSZ` and `TIOCSWINSZ` (a change sends
     `SIGWINCH` to the foreground group), `FIONREAD`, `TIOCOUTQ`, `TCFLSH`,
     `TCXONC`, `TCSBRK`, `TIOCEXCL`, `TIOCGEXCL`, `TIOCGETD` and `TIOCSETD`

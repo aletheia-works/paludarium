@@ -2435,10 +2435,9 @@ fn sys_restart_syscall(c: &mut Context<'_>, _: [u64; 6]) -> Outcome {
 /// whose generation moved for what it waits for, as Linux's `pollwake`
 /// filters a wake-up by its key, or another that is now ready. Without a
 /// keyed file, every change makes it look. That decides only whether it
-/// sleeps on: before the call ends, for a file, its time, a signal or an
-/// interruption, it looks at all of them as they are (`do_poll`). Only a
-/// timer's signal that is to end the process ends it with no look: the call
-/// is not to take a file and leave that signal blocked again.
+/// sleeps on: before the call ends, for a file, its time, a signal or a
+/// tracer, it looks at all of them as they are (`do_poll`). Only as its
+/// process or its thread ends is there no look ([`crate::events::Ended`]).
 ///
 /// `check` is given what that decision found of the files it polled, to take
 /// as its own poll of them: some files tell of an event only once. It is told
@@ -2467,7 +2466,7 @@ fn wait_ready(
     let mut first = true;
     let mut slept = crate::waits::Slept::default()
         .looks_again(true)
-        .looks_at_the_end();
+        .looks_when_interrupted();
     loop {
         // Sample the ticket and the generations before inspecting readiness,
         // so no change is lost.

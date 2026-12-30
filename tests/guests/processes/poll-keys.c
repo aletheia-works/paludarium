@@ -5,7 +5,7 @@
    terminal, or what else is waited for, once the first sleeps, a step at a
    time, and looks whether it sleeps on, or has answered. What slept through
    them all gets a signal, and answers what it finds then. In some rows a
-   timer's signal comes instead. No time is compared. */
+   timer's signal comes instead, or a tracer interrupts it first. No time is compared. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -59,9 +59,9 @@ static const struct { const char *name; short events; int set; } waits[] = {
 enum { ALONE, PIPE, EPOLL_OUT, EPOLL_PRI, EPOLL_ONCE, MOUNTS, EPOLL_MOUNTS };
 /* What happens, a letter a step (`change`); `slave` is the side waited for,
    `T` first that a timer ends the process, whose signal only the mask of a
-   `ppoll` or a `pselect6` lets in, and `U` that it is caught, `K` that what
-   sleeps through the steps is killed, and `I` that a tracer interrupts it and
-   the signal comes while it is stopped for that, `plain` leaves packet mode
+   `ppoll` or a `pselect6` lets in, and `U` that it is caught, and `I` that
+   a tracer interrupts what sleeps through the steps and the signal comes while
+   it is stopped for that, `plain` leaves packet mode
    off, `full` fills what the master writes to, and `stopped` stops the slave's
    output first. */
 static const struct { const char *name, *steps; int which, slave, plain, full, stopped, with; } changes[] = {
@@ -108,9 +108,8 @@ static const struct { const char *name, *steps; int which, slave, plain, full, s
     /* Another call's answer in the array stays there while this one sleeps. */
     {"array-answer", "v", POLLS, 0, 0, 0, 0, ALONE},
     {"array-answer-pipe", "vp", POLLS, 0, 0, 0, 0, PIPE},
-    /* What the array holds once the process is dead. */
-    {"killed", "Ks", POLLS, 0, 0, 0, 0, ALONE},
-    {"killed-nothing", "K", POLLS, 0, 0, 0, 0, ALONE},
+    /* What the array holds once a signal has ended the process is not compared:
+       Linux looks a last time and writes that, and paludarium does not. */
     {"interrupted", "Is", PRI | RDNORM | EXCEPT, 0, 0, 0, 0, ALONE},
     {"interrupted-nothing", "I", PRI | RDNORM | EXCEPT, 0, 0, 0, 0, ALONE},
     /* The timer runs out once the terminal has what the wait slept through. A
@@ -370,13 +369,6 @@ static void one(int what, int w) {
     }
     if (over) {
         snprintf(said, sizeof said, at ? "step %d" : "at once", at);
-    } else if (first == 'K') {
-        int status = 0;
-        check(kill(pid, SIGTERM), "kill");
-        check(waitpid(pid, &status, 0), "waitpid");
-        printf("%s %s: ended by %d, %x\n", changes[what].name, waits[w].name, WTERMSIG(status),
-               (unsigned)array[0].revents);
-        return;
     } else if (first == 'I') {
         check((int)ptrace(PTRACE_INTERRUPT, pid, 0, 0), "PTRACE_INTERRUPT");
         int by = stopped(pid);

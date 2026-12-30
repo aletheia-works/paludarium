@@ -145,11 +145,12 @@ pub(crate) struct Slept {
     asleep: bool,
     /// The call looks once more after a signal ended its wait.
     again: bool,
-    /// It does so too after what interrupts it once.
-    at_the_end: bool,
+    /// It does so too after a tracer interrupted it.
+    interrupted: bool,
     /// The call waits no longer than a time of its own ([`Self::timed`]).
     timed: bool,
-    /// The error of the wait a signal ended, until that last look is over.
+    /// The error of the wait a signal or a tracer ended, until that last look
+    /// is over.
     ended: Option<Errno>,
 }
 
@@ -163,10 +164,10 @@ impl Slept {
         self.again = again;
         self
     }
-    /// The call looks once more also after a tracer or `execve` interrupted
-    /// its wait, or the process ended ([`crate::events::Ended::Interrupted`]).
-    pub(crate) fn looks_at_the_end(mut self) -> Self {
-        self.at_the_end = true;
+    /// The call looks once more also after a tracer interrupted its wait
+    /// ([`crate::events::Ended::Interrupted`]).
+    pub(crate) fn looks_when_interrupted(mut self) -> Self {
+        self.interrupted = true;
         self
     }
     /// For a socket's call with `SO_RCVTIMEO` or `SO_SNDTIMEO` where `timed`
@@ -195,7 +196,7 @@ impl Slept {
             self.ended = Some(ended.into());
             let looks = match ended {
                 crate::events::Ended::Signal => self.again,
-                crate::events::Ended::Interrupted => self.at_the_end,
+                crate::events::Ended::Interrupted => self.interrupted,
                 crate::events::Ended::Other(_) => false,
             };
             if !looks {
@@ -204,8 +205,8 @@ impl Slept {
         }
         Ok(())
     }
-    /// The call found nothing: the error of the wait before, if a signal
-    /// ended it. Most calls ask this before whether the file still blocks, as
+    /// The call found nothing: the error of the wait before, if a signal or a
+    /// tracer ended it. Most calls ask this before whether the file still blocks, as
     /// Linux reads `O_NONBLOCK` as they start, or returns from the wait itself.
     pub(crate) fn nothing(&mut self, c: &mut crate::syscalls::Context<'_>) -> Result<(), Errno> {
         let Some(error) = self.ended.take() else {
@@ -216,8 +217,7 @@ impl Slept {
         }
         Err(error)
     }
-    /// Whether a signal, or an interruption, ended the last wait: this is the
-    /// last look.
+    /// Whether a signal or a tracer ended the last wait: this is the last look.
     pub(crate) fn ended(&self) -> bool {
         self.ended.is_some()
     }

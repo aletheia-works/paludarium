@@ -2392,7 +2392,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `aio_poll_wake`）と同じく入力を待つものだけです。そのため、出力へのエッジトリガーの関心は
   一度だけ、レベルトリガーの関心は `epoll_ctl` が加えるか変えるときだけ報告され、投入キューの
   空きだけを待つ `poll`、`select`、aio の poll は、ほかのファイルが起こすか、シグナルが
-  届くか、時間が尽きるまで眠り続けます。シグナルが届いたときと時間が尽きたときは、
+  届くか、トレーサーが割り込むか、時間が尽きるまで眠り続けます。ファイルのほかが終わらせるときは、
   `poll` と `select` は最後にもう一度見ます（`do_poll`、`do_select`）。
 
 - `IORING_OP_NOP` は、`io_nop_prep` と `io_nop` と同じく Linux 7.0 のフラグを取ります。
@@ -6702,7 +6702,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     0 のバイトの後に続きます。`poll`、`select`、`epoll_wait` のうち、停止と再開が
     終わらせるのは `POLLIN` の待ちだけです。`POLLPRI` か `POLLRDNORM` だけを待って眠る
     `poll` と、例外を待つ `select` は眠り続け、時間が切れたとき、シグナルが来たとき、
-    一緒に待つほかのファイルに起こされたときに見つけます。`POLLWRNORM` だけの待ちが
+    トレーサーが割り込んだとき、一緒に待つほかのファイルに起こされたときに見つけます。`POLLWRNORM` だけの待ちが
     見つける書き込みの空きも同じです。`TIOCGPKT` はモードを返します。
     `TIOCGWINSZ` と `TIOCSWINSZ`（変わるとフォアグラウンドのグループに `SIGWINCH`
     を送ります）、`FIONREAD`、`TIOCOUTQ`、`TCFLSH`、`TCXONC`、`TCSBRK`、`TIOCEXCL`、

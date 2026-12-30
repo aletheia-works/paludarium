@@ -3669,7 +3669,8 @@ impl ThreadGroup {
         self.stop_signal.load(Ordering::SeqCst)
     }
     /// Wakes thread `tid` from a wait, as Linux's `signal_wake_up` does
-    /// for a ptrace trap: a call it waits in ends to run again.
+    /// for a ptrace trap: a call it waits in ends to run again, but for a
+    /// `poll` or a `select` that finds a file ready then.
     pub(crate) fn interrupt_thread(&self, tid: u32) {
         if let Some(inbox) = self
             .members

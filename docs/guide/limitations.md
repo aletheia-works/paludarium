@@ -2925,14 +2925,15 @@ still follow 7.0 and are moving to master
   wait also writes zeros before it sleeps. So another thread or process can see
   those meanwhile, and a `poll` of an array that cannot be written fails at
   once.
-- **A timer's signal that ends the process in a `poll` or a `select`**: Linux's
-  call looks at its files once more, and writes what is ready to its array or
-  its sets, which another process can see in shared memory. Here it does not
-  look, and a `poll`'s zeros or a `select`'s sets stay as they were. After any
-  other signal, or another thread's exit, it looks and writes as Linux's does.
+- **A `poll` or a `select` as its process ends**: Linux's call looks at its
+  files once more, and writes what is ready to its array or its sets, which
+  another process can see in shared memory. Here it does not once the end is
+  decided, as by a signal that dumps no core, the memory limit or another
+  thread's exit, nor as another thread's `execve` ends its thread: a `poll`'s
+  zeros and a `select`'s sets stay as they were.
 - **A timer's signal and a tracer, in a `ppoll` or a `pselect6`**: for a signal
-  that only the call's mask lets in, and whose default is to end the process,
-  Linux asks whether the thread it is sent to is traced, which is the leader for
+  that only the call's mask lets in, and whose default is to end the process
+  without a core dump, Linux asks whether the thread it is sent to is traced, which is the leader for
   `ITIMER_REAL`. If it is, nothing ends: the call looks at its files once more
   and returns one that is ready, such as a terminal after a change that did not
   wake the wait, and the signal stays blocked. If it is not, the process ends,

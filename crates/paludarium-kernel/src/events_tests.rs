@@ -14152,8 +14152,10 @@ fn a_timer_ends_a_masked_poll_that_finds_a_file_ready() {
             let waits = f.mem.read_u64(GuestAddr(DATA + 0x200)).unwrap();
             assert_eq!(waits, signals::bit(14), "{call}");
         } else {
+            crate::syscalls::LOOKS.set(0);
             let next = f.next(call, args);
             assert_eq!(next, Next::Exit(ExitStatus::Signaled(14)), "{call}");
+            assert_eq!(crate::syscalls::LOOKS.get(), 1, "{call}");
         }
         assert_eq!(f.host.now.load(Ordering::SeqCst), 5_000_000, "{call}");
     }
@@ -14250,6 +14252,8 @@ fn a_poll_reads_its_array_once() {
                 let taken = 0x5555 << 48 | 0xffff_ffff_u64;
                 other.write(GuestAddr(at), &taken.to_le_bytes()).unwrap();
             }
+            // A wake-up that the first file's wait hears, with nothing there.
+            keyed.heard.fetch_add(1, Ordering::SeqCst);
             hub.changed();
             *host.action.lock().unwrap() = Some(Box::new(move || {
                 assert_eq!(revents(&other), [0x5555; 2]);
@@ -14258,7 +14262,9 @@ fn a_poll_reads_its_array_once() {
             }));
         }));
         let found = u64::from(ready);
+        crate::syscalls::LOOKS.set(0);
         assert_eq!(f.ret(7, [array, 2, 20, 0, 0, 0]), found);
+        assert_eq!(crate::syscalls::LOOKS.get(), 3);
         let slept = if ready { 0 } else { 20_000_000 };
         assert_eq!(f.host.now.load(Ordering::SeqCst), slept);
         let word = |n: u64| f.mem.read_u64(GuestAddr(array + 8 * n)).unwrap();
@@ -14292,52 +14298,65 @@ fn a_poll_that_cannot_write_its_array_fails_at_once() {
     }
 }
 
-/// A signal that has ended the process as it was sent, or another thread's
-/// exit, leaves in memory what a poll or a select finds then, though what made
-/// the file ready did not wake it.
+/// As a signal or another thread's exit ends the process, or another thread's
+/// `execve` the thread, a poll or a select neither looks again nor writes: a
+/// thread that would serve a fault of that write may be gone. A tracer's
+/// interruption ends it with what it finds.
 #[test]
-fn a_poll_writes_what_it_finds_as_its_process_ends() {
+fn a_poll_looks_no_more_as_its_process_or_its_thread_ends() {
     const PRI: u32 = 2;
-    for (call, killed) in [(7, true), (7, false), (23, true), (23, false)] {
-        let mut f = Fixture::new();
-        let file = Arc::new(Unheard::default());
-        let fd = u64::from(f.kernel.files.install(file.clone(), false, 1024).unwrap());
-        // Another in the set, which is not ready.
-        let still = f
-            .kernel
-            .files
-            .install(Arc::new(Unheard::default()), false, 1024);
-        let still = u64::from(still.unwrap());
-        let at = DATA + 64;
-        let (asked, args, found) = if call == 7 {
-            let entry = fd | u64::from(PRI) << 32;
-            let found = entry | u64::from(PRI) << 48;
-            (entry, [at, 1, u64::MAX, 0, 0, 0], found)
-        } else {
-            let both = 1 << fd | 1 << still;
-            (both, [still + 1, 0, 0, at, 0, 0], 1 << fd)
-        };
-        f.mem.write_u64(GuestAddr(at), asked).unwrap();
-        let hub = Arc::clone(&f.kernel.files.readiness);
-        let (group, host) = (Arc::clone(&f.kernel.group), Arc::clone(&f.host));
-        *f.host.action.lock().unwrap() = Some(Box::new(move || {
-            file.mask.store(PRI, Ordering::SeqCst);
-            hub.changed();
-            *host.action.lock().unwrap() = Some(Box::new(move || {
-                if killed {
-                    group.set_killed(15);
-                } else {
-                    group.stop(ExitStatus::Exited(3));
-                }
+    for call in [7, 23] {
+        for ends in ["killed", "exit", "execve", "tracer"] {
+            let mut f = Fixture::new();
+            let file = Arc::new(Unheard::default());
+            let fd = u64::from(f.kernel.files.install(file.clone(), false, 1024).unwrap());
+            let at = DATA + 64;
+            let (asked, args, found) = if call == 7 {
+                let entry = fd | u64::from(PRI) << 32;
+                let found = entry | u64::from(PRI) << 48;
+                (entry, [at, 1, u64::MAX, 0, 0, 0], found)
+            } else {
+                // Another in the set, which is not ready.
+                let still = Arc::new(Unheard::default());
+                let still = u64::from(f.kernel.files.install(still, false, 1024).unwrap());
+                let both = 1 << fd | 1 << still;
+                (both, [still + 1, 0, 0, at, 0, 0], 1 << fd)
+            };
+            f.mem.write_u64(GuestAddr(at), asked).unwrap();
+            f.kernel
+                .group
+                .register(f.thread.tid, Arc::clone(&f.kernel.inbox));
+            let hub = Arc::clone(&f.kernel.files.readiness);
+            let (group, host) = (Arc::clone(&f.kernel.group), Arc::clone(&f.host));
+            let inbox = Arc::clone(&f.kernel.inbox);
+            let other = f.thread.tid + 1;
+            *f.host.action.lock().unwrap() = Some(Box::new(move || {
+                file.mask.store(PRI, Ordering::SeqCst);
+                hub.changed();
+                *host.action.lock().unwrap() = Some(Box::new(move || match ends {
+                    "killed" => group.set_killed(15),
+                    "exit" => group.stop(ExitStatus::Exited(3)),
+                    "execve" => group.begin_exec(other).unwrap(),
+                    _ => inbox.interrupt(),
+                }));
             }));
-        }));
-        let end = if killed {
-            ExitStatus::Signaled(15)
-        } else {
-            ExitStatus::Exited(3)
-        };
-        assert_eq!(f.next(call, args), Next::Exit(end), "{call}");
-        assert_eq!(f.mem.read_u64(GuestAddr(at)), Ok(found), "{call} {killed}");
+            crate::syscalls::LOOKS.set(0);
+            let next = f.next(call, args);
+            let right = match ends {
+                "killed" => Next::Exit(ExitStatus::Signaled(15)),
+                "exit" => Next::Exit(ExitStatus::Exited(3)),
+                "execve" => Next::Exit(ExitStatus::Exited(0)),
+                _ => Next::Resume,
+            };
+            assert_eq!(next, right, "{call} {ends}");
+            let (looks, holds) = if ends == "tracer" {
+                (2, found)
+            } else {
+                (1, asked)
+            };
+            assert_eq!(crate::syscalls::LOOKS.get(), looks, "{call} {ends}");
+            assert_eq!(f.mem.read_u64(GuestAddr(at)), Ok(holds), "{call} {ends}");
+        }
     }
 }
 

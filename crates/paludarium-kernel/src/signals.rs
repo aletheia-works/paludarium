@@ -551,18 +551,6 @@ pub(crate) fn on_altstack(cpu: &CpuState, stack: AltStack) -> bool {
             .is_some_and(|offset| offset < stack.size)
 }
 pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
-    if signal.synchronous {
-        // One queued again keeps what it was forced for.
-        let exception = process
-            .forced
-            .filter(|forced| forced.number == signal.number)
-            .and_then(|forced| forced.exception);
-        process.forced = Some(Forced {
-            number: signal.number,
-            exception,
-            blocked: true,
-        });
-    }
     if signal.number == 18 {
         process.stopped = false;
         process.pending.retain(|s| !matches!(s.number, 19..=22));
@@ -613,30 +601,16 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     }
     process.pending.push(signal);
 }
-/// The signal the kernel last forced on a thread (`force_sig_info_to_task`),
-/// until the thread takes one of its number or has none left to take. It may
-/// be one with a signal that waited already, which stays as it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Forced {
-    pub number: i32,
-    /// The exception of the thread's code it was forced for. One forced for
-    /// another reason, such as seccomp's SIGSYS, has none.
-    pub exception: Option<paludarium_types::ExitReason>,
-    /// The thread has yet to unblock it (`Kernel::next_signal`).
-    pub blocked: bool,
-}
-/// Forces `signal` on the thread for `exception` of its code.
-pub(crate) fn force(
-    process: &mut ThreadState,
-    signal: PendingSignal,
-    exception: paludarium_types::ExitReason,
-) {
-    process.forced = Some(Forced {
-        number: signal.number,
-        exception: Some(exception),
-        blocked: true,
-    });
-    queue(process, signal);
+/// Where the signal `number` sent to the thread itself waits as the thread
+/// blocks it, which a fault's joins ([`queue`]). Not a timer's, which may be
+/// of an earlier setting and then goes as it is taken.
+pub(crate) fn blocked_like(process: &ThreadState, number: i32) -> Option<usize> {
+    if process.signal_mask & (1 << (number - 1)) == 0 {
+        return None;
+    }
+    process.pending.iter().position(|signal| {
+        signal.number == number && signal.target == PendingTarget::Thread && signal.timer.is_none()
+    })
 }
 /// Sends the calling thread SIGPIPE, as `send_sig` to `current` does.
 pub(crate) fn broken_pipe(c: &mut crate::syscalls::Context<'_>) {

@@ -235,8 +235,7 @@ impl fmt::Display for HexBytes<'_> {
 pub enum ExitReason {
     /// A `syscall` instruction was executed. `rip` already points past it.
     Syscall { rip: GuestAddr },
-    /// A memory access faulted (becomes SIGSEGV for the guest, or SIGBUS
-    /// where its `userfaultfd` asks for it).
+    /// A memory access faulted (becomes SIGSEGV for the guest).
     PageFault {
         rip: GuestAddr,
         addr: GuestAddr,

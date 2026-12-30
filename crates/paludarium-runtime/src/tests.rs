@@ -17,33 +17,6 @@ fn session(code: &[u8], host: Arc<RecordingHost>) -> Session {
     Session::new(config, host).unwrap()
 }
 
-fn with_data(code: &[u8], data: &[u8], host: Arc<RecordingHost>) -> Session {
-    let config =
-        Config::new("/prog", vec![b"prog".to_vec()]).with_file("/prog", tiny_exec(code, data));
-    Session::new(config, host).unwrap()
-}
-
-/// The code of a system call with these arguments, each zero-extended.
-fn call(number: u32, arguments: [u32; 6]) -> Vec<u8> {
-    // mov edi, esi, edx, r10d, r8d and r9d
-    let into: [&[u8]; 6] = [
-        &[0xbf],
-        &[0xbe],
-        &[0xba],
-        &[0x41, 0xba],
-        &[0x41, 0xb8],
-        &[0x41, 0xb9],
-    ];
-    let mut code = vec![0xb8]; // mov eax
-    code.extend(number.to_le_bytes());
-    for (into, argument) in into.into_iter().zip(arguments) {
-        code.extend(into);
-        code.extend(argument.to_le_bytes());
-    }
-    code.extend([0x0f, 0x05]);
-    code
-}
-
 /// Runs `s` beside the test, which fails, rather than waits for good, if the
 /// guest does not end.
 fn ends(s: &Arc<Session>) -> Result<ExitStatus, paludarium_types::Error> {
@@ -331,116 +304,34 @@ fn a_signal_reaches_a_guest_that_runs_without_end() {
         s.kill();
     }
     assert_eq!(result, Ok(Ok(ExitStatus::Signaled(15))));
-    assert_eq!(s.termination_detail(), None);
 }
 
-/// An exception whose handler cannot be entered, as the stack is bad, ends
-/// the guest by SIGSEGV, and is what is told.
+/// A fault whose signal the guest blocks, with one like it waiting, ends the
+/// guest and is told.
 #[test]
-fn an_exception_whose_handler_cannot_be_entered_is_told() {
-    let mut code = call(13, [8, 0x40_2000, 0, 8, 0, 0]); // rt_sigaction(SIGFPE, DATA, 0, 8)
-    code.extend([
-        0x31, 0xe4, // xor esp, esp
-        0x31, 0xc9, // xor ecx, ecx
-        0xf7, 0xf1, // div ecx
-    ]);
-    // The handler, SA_RESTORER, the restorer and no mask.
-    let action = [0x40_1000u64, 0x0400_0000, 0x40_1000, 0];
-    let data: Vec<u8> = action.into_iter().flat_map(u64::to_le_bytes).collect();
-    let s = Arc::new(with_data(&code, &data, Arc::new(RecordingHost::new())));
-    assert_eq!(ends(&s), Ok(ExitStatus::Signaled(signal::SIGSEGV)));
-    let detail = s.termination_detail();
-    assert!(
-        matches!(detail, Some(ExitReason::ArithmeticFault { .. })),
-        "{detail:?}"
-    );
-}
-
-/// A guest that touches a missing page a `userfaultfd` with `features`
-/// registered.
-fn touches_a_registered_page(features: u64) -> (Arc<Session>, Arc<RecordingHost>) {
-    const PAGE: u32 = 0x1000_0000;
+fn a_fault_that_meets_a_blocked_signal_is_told() {
     let code = [
-        call(9, [PAGE, 4096, 3, 0x32, u32::MAX, 0]), // mmap, MAP_FIXED
-        call(323, [0, 0, 0, 0, 0, 0]),               // userfaultfd, which is 3
-        call(16, [3, 0xc018_aa3f, 0x40_2000, 0, 0, 0]), // UFFDIO_API
-        call(16, [3, 0xc020_aa00, 0x40_2018, 0, 0, 0]), // UFFDIO_REGISTER
-        vec![0x85, 0xc0, 0x75, 0x30],                // test eax, eax; jne the ud2
-        call(1, [1, 0x40_2000, 1, 0, 0, 0]),         // write a byte: it is next
-        vec![0x8a, 0x04, 0x25, 0, 0, 0, 0x10, 0x90], // mov al, [PAGE]; nop
-        vec![0x0f, 0x0b],                            // ud2
-    ]
-    .concat();
-    let data: Vec<u8> = [0xaa, features, 0, u64::from(PAGE), 4096, 1, 0]
-        .into_iter()
-        .flat_map(u64::to_le_bytes)
-        .collect();
-    let host = Arc::new(RecordingHost::new());
-    (Arc::new(with_data(&code, &data, host.clone())), host)
-}
-
-/// A page fault that a `userfaultfd` turns into SIGBUS is told.
-#[test]
-fn a_fault_that_a_userfaultfd_answers_with_sigbus_is_told() {
-    let (s, _) = touches_a_registered_page(1 << 7); // UFFD_FEATURE_SIGBUS
-    assert_eq!(ends(&s), Ok(ExitStatus::Signaled(signal::SIGBUS)));
+        0xb8, 14, 0, 0, 0, // mov eax, rt_sigprocmask
+        0x31, 0xff, // xor edi, edi: SIG_BLOCK
+        0xbe, 0, 0x20, 0x40, 0, // mov esi, the data
+        0x31, 0xd2, // xor edx, edx
+        0x41, 0xba, 8, 0, 0, 0, // mov r10d, 8
+        0x0f, 0x05, // syscall
+        0xb8, 200, 0, 0, 0, // mov eax, tkill
+        0xbf, 1, 0, 0, 0, // mov edi, 1
+        0xbe, 11, 0, 0, 0, // mov esi, SIGSEGV
+        0x0f, 0x05, // syscall
+        0x8a, 0x04, 0x25, 8, 0, 0, 0, // mov al, [8]
+    ];
+    let program = tiny_exec(&code, &(1u64 << 10).to_le_bytes());
+    let config = Config::new("/prog", vec![b"prog".to_vec()]).with_file("/prog", program);
+    let s = Arc::new(Session::new(config, Arc::new(RecordingHost::new())).unwrap());
+    assert_eq!(ends(&s), Ok(ExitStatus::Signaled(signal::SIGSEGV)));
     let detail = s.termination_detail();
     assert!(
         matches!(detail, Some(ExitReason::PageFault { .. })),
         "{detail:?}"
     );
-}
-
-/// A SIGSEGV sent to a thread that waits for a page is no page fault.
-#[test]
-fn a_sent_signal_is_not_told_as_the_fault_it_interrupts() {
-    let (s, host) = touches_a_registered_page(0);
-    let sender = {
-        let s = Arc::clone(&s);
-        std::thread::spawn(move || {
-            // The page is touched right after the byte.
-            for _ in 0..2000 {
-                if !host.stdout().is_empty() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-            s.signal(signal::SIGSEGV).unwrap();
-        })
-    };
-    assert_eq!(ends(&s), Ok(ExitStatus::Signaled(signal::SIGSEGV)));
-    sender.join().unwrap();
-    assert_eq!(s.termination_detail(), None);
-}
-
-/// A guest whose filter traps `time`, which it calls through the `vsyscall`
-/// page, has no SIGSYS handler: the entry's fault is not what ends it.
-#[test]
-fn a_trap_of_seccomp_at_a_vsyscall_is_not_told_as_its_fault() {
-    let code = [
-        call(157, [38, 1, 0, 0, 0, 0]),        // prctl(PR_SET_NO_NEW_PRIVS)
-        call(317, [1, 0, 0x40_2000, 0, 0, 0]), // seccomp(SET_MODE_FILTER)
-        vec![0x31, 0xff],                      // xor edi, edi
-        vec![0x48, 0xc7, 0xc0, 0, 0x04, 0x60, 0xff], // mov rax, the entry of time
-        vec![0xff, 0xd0],                      // call rax
-        vec![0x0f, 0x0b],                      // ud2
-    ]
-    .concat();
-    let instruction = |code: u16, yes: u8, no: u8, k: u32| {
-        let k = k.to_le_bytes();
-        let code = code.to_le_bytes();
-        [code[0], code[1], yes, no, k[0], k[1], k[2], k[3]]
-    };
-    let mut data = 4u64.to_le_bytes().to_vec(); // struct sock_fprog
-    data.extend(0x40_2010u64.to_le_bytes());
-    data.extend(instruction(0x20, 0, 0, 0)); // the number
-    data.extend(instruction(0x15, 0, 1, 201)); // time
-    data.extend(instruction(0x06, 0, 0, 0x3_0000)); // SECCOMP_RET_TRAP
-    data.extend(instruction(0x06, 0, 0, 0x7fff_0000)); // SECCOMP_RET_ALLOW
-    let s = Arc::new(with_data(&code, &data, Arc::new(RecordingHost::new())));
-    assert_eq!(ends(&s), Ok(ExitStatus::Signaled(31)));
-    assert_eq!(s.termination_detail(), None);
 }
 
 /// A signal sent before a run waits for it, and what ended one run leaves

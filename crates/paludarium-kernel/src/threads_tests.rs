@@ -1793,7 +1793,7 @@ fn the_end_of_a_process_and_its_core_are_told_together() {
         let (group, _threads) = sleepers(&[1, 2]);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                assert!(group.begin_core(dump(), None));
+                assert!(group.begin_core(dump()));
                 group.open_core(file.clone());
             });
             loop {
@@ -1888,7 +1888,7 @@ fn a_core_is_of_the_signal_that_ends_the_process() {
     let credentials = crate::credentials::Credentials::default();
     for made in [false, true] {
         let (group, _threads) = sleepers(&[1, 2]);
-        assert!(group.begin_core(dump(), None));
+        assert!(group.begin_core(dump()));
         assert_eq!(group.ending(), Some((ExitStatus::Signaled(3), Core::Opens)));
         group.send(2, 9, 7, 0).unwrap();
         group.set_killed(9);
@@ -1902,41 +1902,9 @@ fn a_core_is_of_the_signal_that_ends_the_process() {
     }
     let (group, _threads) = sleepers(&[1, 2]);
     group.send(2, 9, 7, 0).unwrap();
-    assert!(!group.begin_core(dump(), None));
+    assert!(!group.begin_core(dump()));
     assert_eq!(group.status(), Some(ExitStatus::Signaled(9)));
     assert_eq!((group.dumping_core(), group.leaves_core()), (false, false));
-}
-/// Of two threads that end the process at once, by the same signal, the
-/// exception told is the one of the thread that ended it, not that of the one
-/// that came after, also while the first still makes the core's file; and a
-/// signal sent before leaves none.
-#[test]
-fn the_exception_told_is_the_one_that_ended_the_process() {
-    let at = |rip| {
-        Some(ExitReason::InvalidOpcode {
-            rip: GuestAddr(rip),
-            bytes: Default::default(),
-        })
-    };
-    let ill = ExitStatus::Signaled(4);
-    for core in [false, true] {
-        let (group, _threads) = sleepers(&[1, 2]);
-        assert_eq!(group.exception(), None);
-        if core {
-            assert!(group.begin_core(dump(), at(1)));
-            assert!(!group.begin_core(dump(), at(2)));
-        } else {
-            group.stop_for(ill, at(1));
-        }
-        group.stop_for(ill, at(2));
-        group.stop(ill);
-        assert_eq!(group.exception(), at(1), "core {core}");
-    }
-    let (group, _threads) = sleepers(&[1, 2]);
-    group.send(2, 9, 7, 0).unwrap();
-    assert!(!group.begin_core(dump(), at(1)));
-    group.stop_for(ill, at(1));
-    assert_eq!(group.exception(), None);
 }
 #[test]
 fn a_signal_wakes_the_thread_complete_signal_chooses() {

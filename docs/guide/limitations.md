@@ -2858,6 +2858,16 @@ still follow 7.0 and are moving to master
   `posixtimer_get_target` sends to the thread of the process its interrupt
   finds running, which depends on the CPU the timer was armed on and the one
   each thread runs on.
+- **A fault whose signal is blocked while one like it waits, in part**:
+  Linux unblocks the signal as it forces it, so the one that waits is taken
+  in its turn. Here it ends the process if it was sent to the thread and
+  nothing else is left to take. If something is, the instruction runs again
+  after it, but the trap of an `int3` or a single step is lost. A traced
+  thread, and one whose waiting signal is a timer's, keep it blocked and run
+  the instruction again, or go on after such a trap. The signals forced for
+  another reason than a fault of the program's code are lost as well: at the
+  `vsyscall` page, by a `userfaultfd`, `MADV_HWPOISON`, seccomp, `rseq`, a
+  uretprobe, and `rt_sigreturn` to a bad stack segment.
 - **When a timer's signal is decided, in part**: Linux 7.4 decides as a
   signal is sent, once, whether it ends its process, by the actions and
   masks of that moment and after what the signals before it did. Every

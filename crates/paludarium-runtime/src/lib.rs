@@ -217,7 +217,7 @@ pub struct Session {
     kill_requested: Arc<AtomicBool>,
     signal_inbox: Arc<SignalInbox>,
     stopped: Arc<AtomicBool>,
-    last_stop: Mutex<Option<ExitReason>>,
+    last_stop: Arc<Mutex<Option<ExitReason>>>,
     unimplemented: Arc<Mutex<BTreeSet<u64>>>,
 }
 
@@ -307,7 +307,7 @@ impl Session {
             kill_requested: Arc::new(AtomicBool::new(false)),
             signal_inbox: Arc::new(SignalInbox::default()),
             stopped: Arc::new(AtomicBool::new(false)),
-            last_stop: Mutex::new(None),
+            last_stop: Arc::new(Mutex::new(None)),
             unimplemented: Arc::default(),
         })
     }
@@ -394,17 +394,16 @@ impl Session {
 
     /// Runs the guest to completion (W2–W4).
     pub fn run(&self) -> Result<ExitStatus, Error> {
-        self.set_last_stop(None);
+        self.forget_last_stop();
         self.run_with_file_system(self.initial_file_system()?)
     }
 
-    /// The exception that ended a run, or none as one starts, so that what
-    /// ended one run is not told of the next.
-    fn set_last_stop(&self, exception: Option<ExitReason>) {
+    /// What ended one run is not told of the next.
+    fn forget_last_stop(&self) {
         *self
             .last_stop
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = exception;
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Creates the validated initial filesystem without executing the guest.
@@ -421,7 +420,7 @@ impl Session {
         &self,
         fs: Arc<dyn paludarium_vfs::FileSystem>,
     ) -> Result<ExitStatus, Error> {
-        self.set_last_stop(None);
+        self.forget_last_stop();
         let mut random = [0u8; 16];
         self.host.random_bytes(&mut random)?;
         let envp: Vec<Vec<u8>> = self
@@ -508,23 +507,21 @@ impl Session {
         let mut thread = kernel.spawn_initial(&image);
         kernel.set_executable(&loaded);
         thread.state.name_after(&self.config.program);
-        let first = kernel.thread_group();
         let execution = Arc::new(Execution::new(
             Arc::clone(&self.host),
-            Arc::clone(&first),
+            kernel.thread_group(),
             kernel.processes(),
             Arc::clone(&self.kill_requested),
             Arc::clone(&self.signal_inbox),
             Arc::clone(&self.stopped),
+            Arc::clone(&self.last_stop),
             Arc::clone(&self.code_cache),
             self.accelerated,
             self.compiler.clone(),
             self.budget,
         ));
         execution.execute(kernel, thread, Arc::new(mem));
-        let result = execution.finish();
-        self.set_last_stop(first.exception());
-        result
+        execution.finish()
     }
 }
 

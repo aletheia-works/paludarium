@@ -363,16 +363,6 @@ fn signal_name(number: i32) -> String {
     }
 }
 
-fn access(write: bool, fetch: bool) -> &'static str {
-    if fetch {
-        "instruction fetch from"
-    } else if write {
-        "write to"
-    } else {
-        "read of"
-    }
-}
-
 /// What a CPU stop that killed the guest was, for the `paludarium:` line.
 #[must_use]
 pub fn describe_stop(reason: &ExitReason) -> Option<String> {
@@ -396,7 +386,13 @@ pub fn describe_stop(reason: &ExitReason) -> Option<String> {
             ..
         } => format!(
             "{} {} address {:#x} at {:#x}",
-            access(write, fetch),
+            if fetch {
+                "instruction fetch from"
+            } else if write {
+                "write to"
+            } else {
+                "read of"
+            },
             if mapped { "a protected" } else { "an unmapped" },
             addr.0,
             rip.0
@@ -410,7 +406,13 @@ pub fn describe_stop(reason: &ExitReason) -> Option<String> {
             ..
         } => format!(
             "{} address {:#x}, {}, at {:#x}",
-            access(write, fetch),
+            if fetch {
+                "instruction fetch from"
+            } else if write {
+                "write to"
+            } else {
+                "read of"
+            },
             addr.0,
             if poison {
                 "on a poisoned page"
@@ -432,28 +434,6 @@ pub fn describe_stop(reason: &ExitReason) -> Option<String> {
         }
         _ => return None,
     })
-}
-
-/// As [`describe_stop`], for a guest that `signal` ended.
-fn describe_end(signal: i32, reason: &ExitReason) -> Option<String> {
-    match *reason {
-        // Only a `userfaultfd` turns a page fault into SIGBUS, for a page that
-        // is missing, not mapped yet or protected, which the fault does not
-        // tell.
-        ExitReason::PageFault {
-            rip,
-            addr,
-            write,
-            fetch,
-            ..
-        } if signal == paludarium_types::signal::SIGBUS => Some(format!(
-            "{} address {:#x}, a page registered with a userfaultfd, at {:#x}",
-            access(write, fetch),
-            addr.0,
-            rip.0
-        )),
-        _ => describe_stop(reason),
-    }
 }
 
 /// The command's exit code for a run result.
@@ -553,7 +533,7 @@ pub fn main_with(
             if let Some(detail) = session
                 .termination_detail()
                 .as_ref()
-                .and_then(|reason| describe_end(*number, reason))
+                .and_then(describe_stop)
             {
                 let _ = writeln!(stderr, "paludarium: {}: {detail}", signal_name(*number));
             }
@@ -817,32 +797,6 @@ mod tests {
         assert_eq!(
             err,
             "paludarium: unimplemented system calls (they returned ENOSYS): 999\n"
-        );
-    }
-
-    #[test]
-    fn a_page_fault_a_userfaultfd_answers_with_sigbus_names_it() {
-        use paludarium_types::{GuestAddr, signal};
-        let fault = |write, fetch, present| ExitReason::PageFault {
-            rip: GuestAddr(0x10),
-            addr: GuestAddr(0x2000),
-            write,
-            fetch,
-            mapped: true,
-            present,
-        };
-        for (reason, access) in [
-            (fault(false, false, false), "read of"),
-            (fault(true, false, true), "write to"),
-            (fault(false, true, false), "instruction fetch from"),
-        ] {
-            let text =
-                format!("{access} address 0x2000, a page registered with a userfaultfd, at 0x10");
-            assert_eq!(describe_end(signal::SIGBUS, &reason), Some(text));
-        }
-        assert_eq!(
-            describe_end(signal::SIGSEGV, &fault(false, false, false)).as_deref(),
-            Some("read of a protected address 0x2000 at 0x10")
         );
     }
 

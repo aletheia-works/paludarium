@@ -1462,8 +1462,6 @@ pub struct ThreadState {
     /// `rseq.event.user_irq`): only then may it have stopped inside a
     /// robust unlock function of the vDSO ([`Kernel::fixup_robust_unlock`]).
     pub(crate) interrupted: bool,
-    /// The signal last forced on it ([`signals::Forced`]).
-    pub(crate) forced: Option<signals::Forced>,
     /// `rax` as the syscall now returning found it, upper half and all:
     /// Linux's `orig_ax`, which a restart of that same call puts back.
     pub(crate) syscall_rax: u64,
@@ -1947,69 +1945,14 @@ impl Kernel {
         Some(Next::Exit(status))
     }
 
-    /// As a signal is forced that the thread blocks or ignores, Linux
-    /// unblocks it and puts its action back to the default
-    /// (`force_sig_info_to_task`), also for the one that waited already.
-    fn unblock_forced(&mut self, thread: &mut Thread) {
-        let Some(forced) = thread.state.forced.as_mut() else {
-            return;
-        };
-        if !std::mem::take(&mut forced.blocked) {
-            return;
-        }
-        let (number, bit) = (forced.number, signals::bit(forced.number));
-        let action = thread
-            .state
-            .signal_actions
-            .get(&number)
-            .copied()
-            .unwrap_or_default();
-        if thread.state.signal_mask & bit != 0 || action.handler == 1 {
-            thread.state.signal_mask &= !bit;
-            self.group.set_action(
-                number,
-                SignalAction {
-                    handler: 0,
-                    ..action
-                },
-            );
-            self.sync_actions(thread);
-        }
-    }
-
-    /// The next signal the thread takes ([`signals::next_pending`]), with one
-    /// forced on it among them.
-    fn next_signal(&mut self, thread: &mut Thread) -> Option<usize> {
-        self.unblock_forced(thread);
-        signals::next_pending(&thread.state, false)
-    }
-
     fn terminate(&mut self, thread: &mut Thread, signal: i32) -> Next {
-        self.terminate_for(thread, signal, None)
-    }
-
-    /// As [`Self::terminate`], for `exception` of the thread's code, if the
-    /// signal comes of one ([`ThreadGroup::exception`]).
-    fn terminate_for(
-        &mut self,
-        thread: &mut Thread,
-        signal: i32,
-        exception: Option<ExitReason>,
-    ) -> Next {
         let siginfo = coredump::kernel_siginfo(&thread.state, signal);
-        self.terminate_with(thread, signal, siginfo, exception)
+        self.terminate_with(thread, signal, siginfo)
     }
 
-    /// Ends the process by `signal`, whose siginfo is `siginfo`, for
-    /// `exception`, if the signal comes of one, and starts its core dump when
-    /// the signal dumps core and the process may.
-    fn terminate_with(
-        &mut self,
-        thread: &mut Thread,
-        signal: i32,
-        siginfo: [u8; 128],
-        exception: Option<ExitReason>,
-    ) -> Next {
+    /// Ends the process by `signal`, whose siginfo is `siginfo`, and starts
+    /// its core dump when the signal dumps core and the process may.
+    fn terminate_with(&mut self, thread: &mut Thread, signal: i32, siginfo: [u8; 128]) -> Next {
         let status = ExitStatus::Signaled(signal);
         if coredump::dumps_core(signal)
             && let Some(limit) = self.processes.core_limit(self.process.pid)
@@ -2025,7 +1968,7 @@ impl Kernel {
                 robust_lists: Vec::new(),
                 futex_owners: Vec::new(),
             };
-            if self.group.begin_core(dump, exception) {
+            if self.group.begin_core(dump) {
                 // The other threads end while the file is made.
                 self.group.stop(status);
                 let file = self.files.create_core(&thread.state.credentials);
@@ -2034,7 +1977,7 @@ impl Kernel {
             }
         }
         thread.state.exit_status = Some(status);
-        self.group.stop_for(status, exception);
+        self.group.stop(status);
         Next::Exit(status)
     }
 
@@ -2080,12 +2023,7 @@ impl Kernel {
                 } else {
                     // `force_sig_seccomp` forces it as `HANDLER_EXIT`.
                     self.group.force_exit_action(signal::SIGSYS);
-                    self.terminate_with(
-                        thread,
-                        signal::SIGSYS,
-                        seccomp::full_siginfo(&siginfo),
-                        None,
-                    )
+                    self.terminate_with(thread, signal::SIGSYS, seccomp::full_siginfo(&siginfo))
                 }
             }
             seccomp::Verdict::Strict => {
@@ -2180,7 +2118,7 @@ impl Kernel {
         }
     }
 
-    /// The `fault` of `thread` on a page the `userfaultfd` numbered `context`
+    /// The fault of `thread` on a page the `userfaultfd` numbered `context`
     /// waits for ([`userfaultfd::fault`]): it waits, or with
     /// `UFFD_FEATURE_SIGBUS` takes SIGBUS (`BUS_ADRERR`), as Linux's
     /// `do_sigbus` sends it for the address.
@@ -2190,7 +2128,6 @@ impl Kernel {
         mem: &AddressSpace,
         context: u64,
         access: userfaultfd::Access,
-        fault: ExitReason,
     ) -> Next {
         self.files.opener.tid = thread.tid;
         memfd::enter(self.group.memlock());
@@ -2246,7 +2183,7 @@ impl Kernel {
                 });
         }
         if sigbus {
-            signals::force(
+            signals::queue(
                 &mut thread.state,
                 signals::PendingSignal {
                     counted: false,
@@ -2270,7 +2207,6 @@ impl Kernel {
                     queued: None,
                     born: signals::generation(),
                 },
-                fault,
             );
         }
         self.checkpoint(thread, mem)
@@ -2593,7 +2529,8 @@ impl Kernel {
         self.inbox.drain(&mut thread.state);
         // `get_signal` takes the process's too, for a thread with one of its
         // own.
-        if !thread.state.pending.is_empty() && self.next_signal(thread).is_some() {
+        if !thread.state.pending.is_empty() && signals::next_pending(&thread.state, false).is_some()
+        {
             self.group.take_process(&mut thread.state);
         }
         if thread.state.pending.iter().any(|s| s.number == 18) {
@@ -2719,10 +2656,10 @@ impl Kernel {
         let mut delivered = false;
         // Whether a signal was taken and dropped here with no handler run.
         let mut dropped = false;
-        if self.next_signal(thread).is_some() {
+        if signals::next_pending(&thread.state, false).is_some() {
             self.fixup_robust_unlock(thread, mem);
         }
-        while let Some(index) = self.next_signal(thread) {
+        while let Some(index) = signals::next_pending(&thread.state, false) {
             if let Some(next) = self.group_exit(thread, mem) {
                 return next;
             }
@@ -2763,28 +2700,18 @@ impl Kernel {
                 .get(&signal.number)
                 .copied()
                 .unwrap_or_default();
-            let forced = thread
-                .state
-                .forced
-                .take_if(|forced| forced.number == signal.number);
-            // What ends the process if this signal does, also where its
-            // handler cannot be entered.
-            let exception = forced.and_then(|forced| forced.exception);
             if signal.synchronous
                 && (action.handler <= 1
                     || thread.state.signal_mask & (1u64 << (signal.number - 1)) != 0)
             {
                 let siginfo = signals::siginfo(&thread.state, &signal);
-                return self.terminate_with(thread, signal.number, siginfo, exception);
+                return self.terminate_with(thread, signal.number, siginfo);
             }
             // The init of a nested PID namespace takes no signal it has no
             // handler for, but SIGKILL and SIGSTOP, which come only forced
-            // (Linux's SIGNAL_UNKILLABLE in `get_signal`), or one that
-            // waited as another like it was forced.
-            let init_drops = action.handler == 0
-                && !matches!(signal.number, 9 | 19)
-                && forced.is_none()
-                && self.group.unkillable();
+            // (Linux's SIGNAL_UNKILLABLE in `get_signal`).
+            let init_drops =
+                action.handler == 0 && !matches!(signal.number, 9 | 19) && self.group.unkillable();
             if signals::ignores(action.handler, signal.number, init_drops) {
                 dropped = true;
                 continue;
@@ -2820,7 +2747,7 @@ impl Kernel {
             }
             if action.handler == 0 || signal.number == 9 {
                 let siginfo = signals::siginfo(&thread.state, &signal);
-                return self.terminate_with(thread, signal.number, siginfo, exception);
+                return self.terminate_with(thread, signal.number, siginfo);
             }
             // A handler ends any restart, as Linux's signal frame setup sets
             // restart_block to do_no_restart_syscall.
@@ -2860,7 +2787,7 @@ impl Kernel {
             // date sends SIGSEGV, fatal when that is the signal delivered.
             let forced = !Self::rseq_signal(thread, mem);
             if forced && signal.number == signal::SIGSEGV {
-                return self.terminate_for(thread, signal::SIGSEGV, exception);
+                return self.terminate(thread, signal::SIGSEGV);
             }
             let stepped = self.ptrace_handler_entering(thread);
             let limits = self.stack_limits(thread, mem);
@@ -2875,7 +2802,7 @@ impl Kernel {
             )
             .is_err()
             {
-                return self.terminate_for(thread, signal::SIGSEGV, exception);
+                return self.terminate(thread, signal::SIGSEGV);
             }
             if restore_mask.is_some() {
                 // Handler execution still uses the temporary mask, plus the
@@ -2905,11 +2832,6 @@ impl Kernel {
             restart.number = None;
             restart.seccomp = None;
             delivered = true;
-        }
-        // None is left to take: what was forced went with a signal that was
-        // dropped or that the tracer took away.
-        if !thread.state.stopped {
-            thread.state.forced = None;
         }
         if delivered {
             return Next::Resume;
@@ -3093,7 +3015,7 @@ impl Kernel {
         // for a VMA (`do_user_addr_fault`).
         if let Some(address) = vsyscall::entered(&reason) {
             Self::signalled_fault(thread, address, false);
-            return self.vsyscall(thread, mem, address, reason);
+            return self.vsyscall(thread, mem, address);
         }
         // A fault below a mapping that grows down extends it, and the
         // instruction runs again, as Linux's `lock_mm_and_find_vma` expands
@@ -3130,16 +3052,16 @@ impl Kernel {
             mapped: true,
             ..
         } = reason
-            && let Some((context, missing)) = mem.userfault_for(addr, write, fetch)
+            && let Some((context, reason)) = mem.userfault_for(addr, write, fetch)
         {
             thread.cpu.rip = rip;
             let access = userfaultfd::Access {
                 address: addr.0,
                 write,
                 fetch,
-                reason: missing,
+                reason,
             };
-            return self.userfault(thread, mem, context, access, reason);
+            return self.userfault(thread, mem, context, access);
         }
         // One a sampling event is to see ([`paludarium_mmu::faults::arm`]):
         // the page is brought in, and the samples and signals are those of
@@ -3401,8 +3323,28 @@ impl Kernel {
             _ => None,
         };
         if let Some(fault) = fault {
-            signals::force(&mut thread.state, fault, reason);
-            return self.checkpoint(thread, mem);
+            let number = fault.number;
+            let at = (thread.cpu.rip, thread.cpu.gpr[reg::RSP]);
+            // One like it that the thread blocks takes it in, and would leave
+            // the thread at the same instruction for good. Linux unblocks the
+            // signal as it forces it (`force_sig_info_to_task`), whatever its
+            // action, so the one that waited ends the process.
+            let lost =
+                signals::blocked_like(&thread.state, number).is_some() && !self.traced(thread.tid);
+            signals::queue(&mut thread.state, fault);
+            let next = self.checkpoint(thread, mem);
+            if lost
+                && next == Next::Resume
+                && at == (thread.cpu.rip, thread.cpu.gpr[reg::RSP])
+                && let Some(waiting) = signals::blocked_like(&thread.state, number)
+                && !self.traced(thread.tid)
+            {
+                self.fixup_robust_unlock(thread, mem);
+                let waiting = signals::take_pending(&mut thread.state, waiting);
+                let siginfo = signals::siginfo(&thread.state, &waiting);
+                return self.terminate_with(thread, number, siginfo);
+            }
+            return next;
         }
         match reason {
             ExitReason::Syscall { .. } => {

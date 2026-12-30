@@ -8,7 +8,7 @@ use paludarium_host::{ArmedStop, ClockId, Host, ThreadHandle};
 use paludarium_jit::CodeCache;
 use paludarium_kernel::{Kernel, Next, Processes, SignalInbox, Thread, ThreadGroup};
 use paludarium_mmu::AddressSpace;
-use paludarium_types::{Error, ErrorKind, ExitStatus, signal};
+use paludarium_types::{Error, ErrorKind, ExitReason, ExitStatus, signal};
 use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
@@ -65,6 +65,7 @@ pub(crate) struct Execution {
     kill: Arc<AtomicBool>,
     inbox: Arc<SignalInbox>,
     stopped: Arc<AtomicBool>,
+    last_stop: Arc<Mutex<Option<ExitReason>>>,
     cache: Arc<dyn CodeCache>,
     accelerated: bool,
     compiler: Option<Arc<dyn Compiler>>,
@@ -81,6 +82,7 @@ impl Execution {
         kill: Arc<AtomicBool>,
         inbox: Arc<SignalInbox>,
         stopped: Arc<AtomicBool>,
+        last_stop: Arc<Mutex<Option<ExitReason>>>,
         cache: Arc<dyn CodeCache>,
         accelerated: bool,
         compiler: Option<Arc<dyn Compiler>>,
@@ -93,6 +95,7 @@ impl Execution {
             kill,
             inbox,
             stopped,
+            last_stop,
             cache,
             accelerated,
             compiler,
@@ -317,7 +320,23 @@ impl Execution {
             }
             match next {
                 Next::Resume | Next::Stopped => {}
-                Next::Exit(status) => return Ok(status),
+                Next::Exit(status) => {
+                    // Only an exception that ended the process: this thread
+                    // ended it, not another, and by the exception's signal,
+                    // not by another signal or for want of memory.
+                    let ended = Some(status);
+                    if signal_of(&reason).map(ExitStatus::Signaled) == ended
+                        && thread.state.exit_status == ended
+                        && self.group.status() == ended
+                        && kernel.process().pid == 1
+                    {
+                        self.last_stop
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get_or_insert(reason);
+                    }
+                    return Ok(status);
+                }
                 _ => {
                     return Err(
                         Error::new(ErrorKind::Internal, "unexpected kernel decision")
@@ -377,6 +396,26 @@ impl Execution {
             .pop()
             .unwrap_or_else(|| Err(Error::new(ErrorKind::Internal, "missing worker result")))
     }
+}
+
+/// The signal an exception sends, or none for a stop that is no exception.
+fn signal_of(reason: &ExitReason) -> Option<i32> {
+    Some(match reason {
+        ExitReason::PageFault { .. }
+        | ExitReason::GeneralProtection { .. }
+        | ExitReason::Halt { .. }
+        | ExitReason::SegmentFault { trap: 13, .. } => signal::SIGSEGV,
+        ExitReason::BusError { .. } | ExitReason::SegmentFault { .. } => signal::SIGBUS,
+        ExitReason::InvalidOpcode { .. } => signal::SIGILL,
+        ExitReason::ArithmeticFault { .. }
+        | ExitReason::FloatingPointFault { .. }
+        | ExitReason::MathFault { .. } => signal::SIGFPE,
+        ExitReason::SingleStep { .. }
+        | ExitReason::Breakpoint { .. }
+        | ExitReason::HardwareBreakpoint { .. } => signal::SIGTRAP,
+        // `Syscall`, and `BudgetExhausted`: the run stopped short.
+        _ => return None,
+    })
 }
 
 /// Holds back the host thread of a leader that an `execve` ended, until the

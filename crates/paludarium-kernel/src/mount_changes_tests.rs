@@ -489,7 +489,8 @@ fn a_fifo_takes_the_time_of_a_write_by_the_writers_mount() {
 /// whatever becomes of the mount meanwhile.
 #[test]
 fn a_second_bind_leaves_no_file() {
-    for dir in ["/tmp/m", "/dev"] {
+    // With and without a mount made since start-up.
+    for dir in ["/tmp/m", "/dev", "/tmp"] {
         let mut e = Env::new();
         let fd = e.call(SOCKET, [1, 1, 0, 0, 0]) as u64;
         assert_eq!(bound(&mut e, fd, &format!("{dir}/one")), 0);

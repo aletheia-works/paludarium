@@ -80,7 +80,8 @@ fn a_link_of_a_descriptor_asks_the_mount_it_was_opened_on() {
         ("sysfs", ""),
     ] {
         for (read_only, covered) in [(false, false), (false, true), (true, false), (true, true)] {
-            if covered && kind == "sysfs" {
+            // A file of sysfs is asked by the mount over it in some calls.
+            if covered && kind == "sysfs" && !file.is_empty() {
                 continue;
             }
             let mut e = Env::new();
@@ -206,4 +207,24 @@ fn a_time_given_an_open_net_file_stays_with_it() {
     assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
     assert_eq!(e.on(4, "/proc/net/dev", [OUT, 0]), 0);
     assert_eq!(mtime(&e), before);
+}
+
+/// A directory of `/sys` opened on a read-only mount that is detached since is
+/// asked by its descriptor's link as its path was, but for the opens to write
+/// (`limitations.md`).
+#[test]
+fn a_detached_sys_directory_is_asked_by_its_link() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/r", [0o755, 0]), 0);
+    mount(&mut e, "sysfs", true);
+    let by_path = changes(&mut e, "/tmp/r/");
+    let fd = e.on(OPEN, "/tmp/r/", [0, 0]);
+    assert!(fd >= 0, "{fd}");
+    // MNT_DETACH.
+    let at = e.put(5, "/tmp/r");
+    assert_eq!(e.call(166, [at, 2, 0, 0, 0]), 0);
+    let own = changes(&mut e, &format!("/proc/self/fd/{fd}"));
+    assert_eq!(by_path, [-30, -30, -30, -21, -30, -30, -21, -30, -21]);
+    assert_eq!(own[..6], by_path[..6]);
+    assert_eq!(own[7], by_path[7]);
 }

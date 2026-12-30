@@ -214,6 +214,21 @@ pub(crate) fn held_superblock_read_only(d: &crate::files::Descriptor) -> Option<
         None => d.file.mount_superblock_read_only(),
     }
 }
+/// What [`want_write_opened`] would tell, for a call that only asks and
+/// changes nothing (`access`, an open that is refused): it takes no write
+/// access, so it keeps no mount from becoming read-only.
+pub(crate) fn may_write_opened(files: &Files, d: &crate::files::Descriptor) -> Result<(), Errno> {
+    let read_only = match &d.keeps {
+        Some(pin) => Some(pin.mount().flags() & paludarium_vfs::mount_flags::READONLY != 0),
+        None if crate::files::is_namespace(d) => Some(false),
+        None => held_read_only(&*d.file, &d.path),
+    };
+    match read_only {
+        Some(true) => Err(EROFS),
+        Some(false) => Ok(()),
+        None => want_write(files, &Route::from_root(&d.path[..]), false),
+    }
+}
 /// Whether the mount `file` was opened on, at `path`, is read-only: none for
 /// one that does not know its mount, and for one of the kernel's own files,
 /// whose mount its path gives.

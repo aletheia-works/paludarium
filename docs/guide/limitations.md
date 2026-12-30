@@ -605,11 +605,9 @@ still follow 7.0 and are moving to master
   where Linux gives `EACCES`. A process that is not dumpable opens its own
   `/proc/self/ns`, where Linux refuses it (`EACCES`). All of these are being
   implemented.
-  A directory of `/sys` that is open, once its mount was read-only and another
-  covers it or it is detached, is not asked by its descriptor's link in two
-  calls: a change of an extended attribute it does not have is `ENODATA`, where
-  Linux gives `EROFS`, and an open to write is `ENXIO`, where Linux gives
-  `EISDIR`; this is being implemented.
+  A directory of `/sys` that is open, once its mount was read-only and is
+  detached, is not asked by its descriptor's link in an open to write: that is
+  `ENXIO`, where Linux gives `EISDIR`; this is being implemented.
 - **Access and change times**: `stat` and `statx` give 0 for both, whatever
   the file and its file system, a mounted host directory's too: neither
   `utimensat`, a read nor a change of the file's bytes, mode or owner shows
@@ -2574,12 +2572,11 @@ still follow 7.0 and are moving to master
   `truncate` or an exec by a link in `/proc/self/fd` to a file that still has a
   name there finds the mount by the path the file was opened at, or by where it
   now is, so a remount or a mount on that path since the open counts, where
-  Linux's keep the file's own mount. The kernel's own files are asked by the
-  mount they were opened on: those of `/proc` and `/dev` for the extended
-  attributes, and those of `/proc` for `truncate`, but for a message queue, an
-  `fdinfo` file and a thread's `comm`, which still go by the path. So does an
-  open by such a link of a file in a host folder where the host is not Linux, as
-  such a host opens a file again only by its path. The link of an
+  Linux's keep the file's own mount. For `truncate` the kernel's own files of
+  `/proc` are asked by the mount they were opened on, but for an `fdinfo` file
+  and a thread's `comm`, which still go by the path, as a message queue does.
+  So does an open by such a link of a file in a host folder where the host is
+  not Linux, as such a host opens a file again only by its path. The link of an
   `O_PATH` descriptor of a symbolic link leads the calls on extended attributes
   and `file_getattr` and `file_setattr` to whatever has that symbolic link's
   path now, and, once that is another file, to the mount that path is on,

@@ -5551,7 +5551,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
         match held.as_ref().filter(|_| by_held && !program) {
-            Some(d) => crate::permissions::want_write_opened(c.files, d).map(drop)?,
+            Some(d) => crate::permissions::may_write_opened(c.files, d)?,
             None => crate::permissions::want_write(c.files, &at, follow)?,
         }
     }
@@ -17716,7 +17716,7 @@ fn reopened_descriptor(
     let read_only = held_on_mount(&d)
         && flags & O_PATH == 0
         && stat.mode & 0o170000 == 0o100000
-        && crate::permissions::want_write_opened(c.files, &d).is_err();
+        && crate::permissions::may_write_opened(c.files, &d).is_err();
     if read_only && flags & (0o1000 | 0o200000) == 0o1000 {
         return Err(Errno(30)); // EROFS
     }

@@ -1554,8 +1554,9 @@ impl Processes {
             _ => return Err(Errno::EINVAL),
         })
     }
-    /// An effective or filesystem ID of thread `tid` changed: its process
-    /// becomes as dumpable as `fs.suid_dumpable` says (0, undumpable, by
+    /// An effective or filesystem ID of thread `tid` changed, or it gained
+    /// a capability ([`crate::credentials::Credentials::resets_dumpable`]):
+    /// its process becomes as dumpable as `fs.suid_dumpable` says (0, undumpable, by
     /// default) and the thread forgets its parent-death signal, as Linux's
     /// `commit_creds` does.
     pub(crate) fn credentials_changed(&self, pid: u32, tid: u32) {

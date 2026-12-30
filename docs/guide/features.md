@@ -1069,9 +1069,10 @@ kernel.
 - `/proc/sys/fs/suid_dumpable` (0 at first) is the machine's, a root's file
   of mode 0644 that takes an `int` from 0 to 2 (`proc_dointvec_minmax`,
   `EINVAL` otherwise): how dumpable a process is after a change of its
-  effective or filesystem IDs, and after an `execve` of a program it may not
-  read or of other IDs, as Linux's `commit_creds` and `begin_new_exec` set
-  it. 0 leaves it undumpable, 1 dumpable, and 2 dumpable only as root
+  effective or filesystem IDs or one that gains a capability (a `setns`
+  into a user namespace among them), and after an `execve` of a program it
+  may not read, of other IDs or that gains a permitted capability, as
+  Linux's `commit_creds` and `begin_new_exec` set it. 0 leaves it undumpable, 1 dumpable, and 2 dumpable only as root
   (`SUID_DUMP_ROOT`), which `PR_GET_DUMPABLE` reports as 2 and every other
   check takes as undumpable: its `/proc` files are root's, it is readable
   and traceable only with `CAP_SYS_PTRACE`, and it writes no core, as Linux
@@ -6005,8 +6006,10 @@ kernel.
   clears the parent-death signal and lowers the `RLIMIT_STACK` soft limit
   to 8 MiB. The process is dumpable again after `execve` unless its
   effective IDs differed from its real ones before it, it may not read the
-  program, or the exec changed an effective or filesystem ID, which also
-  clears its parent-death signal. The auxiliary vector and
+  program, or the exec changed an effective or filesystem ID or gave it a
+  permitted capability it did not have (a program with file capabilities,
+  or root's program after root dropped one), which also clears its
+  parent-death signal. The auxiliary vector and
   `/proc/self/status` show the IDs and capabilities. The files given at the
   start belong to root, and a file, directory, symbolic link or memfd a
   thread makes belongs to its filesystem user and group IDs, until `chown`

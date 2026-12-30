@@ -2,7 +2,8 @@
    parent-death signal, which a change of credentials that gains a capability
    resets: a namespace of the process's own making and one a process of the
    same user made keep them, as does one within such a one; one that another
-   user made resets them. */
+   user made resets them. So does an execve that gives the process a permitted
+   capability it had dropped. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -11,9 +12,16 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* Ends a process that could not be set up, which would keep the output open. */
+static pid_t gone(pid_t pid) {
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    return -1;
+}
 /* A process in a user namespace it made as user `uid`, which waits; with
    `within`, one more in a namespace made inside that one, whose ID it gives.
    -1 when the namespace could not be made. */
@@ -43,18 +51,18 @@ static pid_t holder(uid_t uid, int within, pid_t *inner) {
         for (;;) pause();
     }
     close(made[1]);
-    if (read(made[0], &byte, 1) != 1) return -1;
+    if (read(made[0], &byte, 1) != 1) return gone(pid);
     /* Its own IDs are there what they are here, so that it can make one more. */
     char path[64];
     static const char *const maps[] = {"uid_map", "gid_map"};
     for (int i = 0; i < 2 && !uid; i++) {
         sprintf(path, "/proc/%d/%s", (int)pid, maps[i]);
         int fd = open(path, O_WRONLY);
-        if (fd < 0 || write(fd, "0 0 1", 5) != 5) return -1;
+        if (fd < 0 || write(fd, "0 0 1", 5) != 5) return gone(pid);
         close(fd);
     }
-    if (write(mapped[1], "", 1) != 1) return -1;
-    if (read(made[0], inner, sizeof *inner) != sizeof *inner || *inner < 0) return -1;
+    if (write(mapped[1], "", 1) != 1) return gone(pid);
+    if (read(made[0], inner, sizeof *inner) != sizeof *inner || *inner < 0) return gone(pid);
     return pid;
 }
 static void ends(pid_t pid) {
@@ -90,9 +98,46 @@ static void row(const char *what, pid_t of) {
     waitpid(pid, NULL, 0);
 }
 
-int main(void) {
+/* An execve of this program, which says what it has left: as it is, or after
+   the process gave up a permitted capability that root's program has again. */
+static void exec_row(const char *what, const char *self, int drops) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct {
+            unsigned version;
+            int pid;
+        } header = {0x20080522, 0};
+        struct {
+            unsigned effective, permitted, inheritable;
+        } sets[2];
+        prctl(PR_SET_PDEATHSIG, SIGUSR1);
+        if (drops) {
+            if (syscall(SYS_capget, &header, sets)) _exit(9);
+            sets[0].effective &= ~(1u << 21);
+            sets[0].permitted &= ~(1u << 21);
+            if (syscall(SYS_capset, &header, sets)) _exit(8);
+        }
+        execl(self, self, "shows", what, (char *)NULL);
+        _exit(7);
+    }
+    waitpid(pid, NULL, 0);
+}
+
+int main(int count, char **args) {
     pid_t none, inner;
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (count > 2 && !strcmp(args[1], "shows")) {
+        int signal = -1, dumpable = prctl(PR_GET_DUMPABLE);
+        prctl(PR_GET_PDEATHSIG, &signal);
+        printf("%s: dumpable %s, parent-death signal %d\n", args[2],
+               dumpable == 1 ? "kept" : "reset", signal);
+        return 0;
+    }
+    /* The harness gives the program's path as the second argument. */
+    const char *self = count > 2 ? args[2] : "/proc/self/exe";
+    exec_row("an execve that gains nothing", self, 0);
+    exec_row("an execve that gives back a capability it dropped", self, 1);
     row("no change", 0);
     row("a namespace of its own", 0);
     pid_t same = holder(0, 1, &inner);

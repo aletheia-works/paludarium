@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;
+use paludarium_vfs::Route;
 
 const CLOSE: u64 = 3;
 const SYMLINK: u64 = 88;
@@ -120,6 +121,13 @@ fn a_descriptors_file_changes_as_its_own_mount_allows() {
             ] {
                 let expected = if read_only { EROFS } else { 0 };
                 assert_eq!(e.call(n, a), expected, "{way} {kind:o} {removed} {n}");
+            }
+            // The name shows what changed, a FIFO's node too.
+            if !removed {
+                let shown = Route::from_root("/tmp/a/f");
+                let stat = e.k.files.fs().metadata(&shown, false).unwrap();
+                let changed = [stat.mode & 0o777, stat.uid, stat.gid] == [0o600, 1, 2];
+                assert_eq!(changed, !read_only, "{way} {kind:o} {stat:?}");
             }
         }
     }
@@ -968,4 +976,67 @@ fn a_link_from_another_namespace_names_no_mount_of_this_one() {
     // The one mount there is the last.
     assert_eq!(e.on(UMOUNT2, "/tmp/b", [0, 0]), 0);
     assert_eq!(e.on(UMOUNT2, "/tmp/b", [0, 0]), EINVAL);
+}
+
+/// A write on an open FIFO gives its time to the FIFO's node, not to the file
+/// of another mount that has its name and its number.
+#[test]
+fn a_write_on_a_fifo_gives_its_time_to_its_own_node_alone() {
+    const NANOSLEEP: u64 = 35;
+    const RENAME: u64 = 82;
+    const FSTAT: u64 = 5;
+    const STAT: u64 = 4;
+    const WRITE: u64 = 1;
+    /// The number of what `call` finds, and when it was last written.
+    fn seen(e: &mut Env, call: u64, what: u64) -> (u64, u64) {
+        let out = e.put(0x40, "");
+        assert_eq!(e.call(call, [what, out, 0, 0, 0]), 0);
+        let word = |at: u64| {
+            let mut bytes = [0; 8];
+            e.m.read(GuestAddr(out + at), &mut bytes).unwrap();
+            u64::from_le_bytes(bytes)
+        };
+        (word(8), word(88))
+    }
+    let mut e = made();
+    assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o010_777, 0]), 0);
+    let fd = e.on(OPEN, "/tmp/a/f", [2, 0]) as u64;
+    let (number, made_at) = seen(&mut e, FSTAT, fd);
+    let (at, kind) = (e.put(0, "/tmp/a"), e.put(1, "tmpfs"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    let same = (0..8).map(|n| format!("/tmp/a/{n}")).find(|name| {
+        e.make(name);
+        let name = e.put(1, name);
+        seen(&mut e, STAT, name).0 == number
+    });
+    assert_eq!(e.two(RENAME, &same.unwrap(), "/tmp/a/f"), 0);
+    let name = e.put(1, "/tmp/a/f");
+    let before = seen(&mut e, STAT, name);
+    assert_eq!(before.0, number);
+    let second = e.put(2, "");
+    e.m.write(GuestAddr(second), &[1_u64.to_le_bytes(), [0; 8]].concat())
+        .unwrap();
+    assert_eq!(e.call(NANOSLEEP, [second, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(WRITE, [fd, name, 1, 0, 0]), 1);
+    assert!(seen(&mut e, FSTAT, fd).1 > made_at);
+    let name = e.put(1, "/tmp/a/f");
+    assert_eq!(seen(&mut e, STAT, name), before);
+}
+
+/// A message queue's file system runs nothing: neither an exec of a queue nor
+/// a mapping of one to run it gets as far as to find that it has no bytes.
+#[test]
+fn a_queue_is_neither_run_nor_mapped_to_run() {
+    const MQ_OPEN: u64 = 240;
+    const EXECVEAT: u64 = 322;
+    const EACCES: i64 = -13;
+    const ENODEV: i64 = -19;
+    let mut e = Env::new();
+    let name = e.put(0, "queue");
+    let fd = e.call(MQ_OPEN, [name, 0o102, 0o700, 0, 0]) as u64;
+    let none = e.put(0, "");
+    assert_eq!(e.call(EXECVEAT, [fd, none, 0, 0, AT_EMPTY_PATH]), EACCES);
+    for (prot, answer) in [(1, ENODEV), (5, EPERM)] {
+        assert_eq!(e.call6(MMAP, [0, 4096, prot, 2, fd, 0]), answer, "{prot}");
+    }
 }

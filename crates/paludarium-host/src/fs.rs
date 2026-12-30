@@ -641,6 +641,11 @@ pub trait FileHandle: Send + Sync {
     fn mount_superblock_read_only(&self) -> Option<bool> {
         None
     }
+    /// What keeps that mount writable while it lasts, or `EROFS` where it is
+    /// read-only. None if it does not know its mount.
+    fn mount_writer(&self) -> Option<Result<Box<dyn std::any::Any + Send + Sync>, Errno>> {
+        None
+    }
     /// What `fstatfs` reports of that mount, wherever it is: the statistics
     /// of its file system, if the mount knows them, and its `f_flags`. None
     /// if it does not know its mount.
@@ -999,6 +1004,26 @@ pub trait HostFs: Send + Sync {
         _f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
         Err(Errno::EOPNOTSUPP)
+    }
+    /// [`Self::with_xattrs`] for an `f` that may change them, which a
+    /// read-only mount refuses (`EROFS`).
+    fn change_xattrs(
+        &self,
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut Xattrs),
+    ) -> Result<(), Errno> {
+        self.with_xattrs(path, follow, f)
+    }
+    /// [`Self::with_attributes`] for an `f` that may change them, which a
+    /// read-only mount refuses (`EROFS`).
+    fn change_attributes(
+        &self,
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut u32),
+    ) -> Result<(), Errno> {
+        self.with_attributes(path, follow, f)
     }
     /// `chmod`: replaces the permission bits of `path` (following a final
     /// symbolic link) with the low 12 bits of `mode`.

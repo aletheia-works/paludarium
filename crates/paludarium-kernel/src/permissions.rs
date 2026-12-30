@@ -10,8 +10,8 @@ use crate::credentials::Credentials;
 use crate::files::{Files, attributes};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
-use paludarium_vfs::Route;
 pub(crate) use paludarium_vfs::slash_after_name;
+use paludarium_vfs::{MountPin, Route};
 use std::sync::atomic::Ordering;
 
 pub(crate) const MAY_EXEC: u32 = 1;
@@ -183,17 +183,25 @@ pub(crate) fn want_write(files: &Files, path: &Route, follow: bool) -> Result<()
 /// [`want_write`] for the file `d` holds: of the mount it was opened on,
 /// wherever that is now, not of the one its path leads to. A namespace's file
 /// is on nsfs's own mount, never read-only, unless a bind mount showed it.
-pub(crate) fn want_write_opened(files: &Files, d: &crate::files::Descriptor) -> Result<(), Errno> {
-    let read_only = match &d.keeps {
-        Some(pin) => Some(pin.mount().flags() & paludarium_vfs::mount_flags::READONLY != 0),
-        None if crate::files::is_namespace(d) => Some(false),
-        None => held_read_only(&*d.file, &d.path),
-    };
-    match read_only {
-        Some(true) => Err(EROFS),
-        Some(false) => Ok(()),
-        None => want_write(files, &Route::from_root(&d.path[..]), false),
+/// What it gives keeps the mount writable, for the caller to hold until the
+/// file is changed.
+pub(crate) fn want_write_opened(
+    files: &Files,
+    d: &crate::files::Descriptor,
+) -> Result<Option<MountPin>, Errno> {
+    if let Some(pin) = &d.keeps {
+        return pin.mount().writer().map(Some);
     }
+    if crate::files::is_namespace(d) {
+        return Ok(None);
+    }
+    // One of the kernel's own files is on the mount its path gives.
+    if !crate::files::Generated::of(&d.path).kernels()
+        && let Some(writer) = d.file.mount_writer()
+    {
+        return Ok(writer?.downcast().ok().map(|writer| *writer));
+    }
+    want_write(files, &Route::from_root(&d.path[..]), false).map(|()| None)
 }
 /// Whether the superblock of the mount `d` holds its file on is read-only
 /// (`sb_rdonly`): none for a file that does not know its mount, and for one

@@ -355,11 +355,11 @@ fn file_setattr(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         ..Kattr::from_xflags(xflags as u32 & !XFLAG_RDONLY)
     };
     let target = Target::at(c, [a[0], a[1], flags], true)?;
-    target.want_write(c)?;
+    let writes = target.want_write(c)?;
     set(
         (&c.process.credentials, &c.files.caches.flagged),
         target.stat(),
-        &|f: &mut dyn FnMut(&mut u32)| target.with_attributes(c, f),
+        &|f: &mut dyn FnMut(&mut u32)| target.change_attributes(c, writes.as_ref(), f),
         fa,
     )?;
     Ok(0)
@@ -432,7 +432,7 @@ pub(crate) fn ioctl(
         let current = current?;
         match (cmd, change) {
             (_, Some(fa)) => {
-                want_write()?;
+                let _writes = want_write()?;
                 set(
                     (&c.process.credentials, &c.files.caches.flagged),
                     &file.stat()?,

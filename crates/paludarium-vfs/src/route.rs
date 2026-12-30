@@ -227,6 +227,13 @@ impl Walks {
         let below = place.start().and_then(|(on, at)| self.0.below(on, at));
         below.unwrap_or_else(|| Arc::clone(&self.0))
     }
+    /// This one where the mount of `writer` allows the changes to its file
+    /// system ([`FileSystem::allowed_by`]).
+    #[must_use]
+    pub fn allowed_by(&self, writer: Option<&MountPin>) -> Self {
+        let allowed = writer.and_then(|writer| self.0.allowed_by(writer));
+        Self(allowed.unwrap_or_else(|| Arc::clone(&self.0)))
+    }
     /// The directory that holds `place`, a path as [`Route::climb`] takes:
     /// unlike there, the one the file is in, also below what covers it. None
     /// for the root. Not for the root of a detached tree, which nothing holds:
@@ -340,6 +347,22 @@ impl<F: OfFiles> Walks<F> {
         f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
         self.walked(route, |fs, path| fs.with_attributes(path, follow, f))
+    }
+    pub fn change_xattrs(
+        &self,
+        route: &Route,
+        follow: bool,
+        f: &mut dyn FnMut(&mut Xattrs),
+    ) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.change_xattrs(path, follow, f))
+    }
+    pub fn change_attributes(
+        &self,
+        route: &Route,
+        follow: bool,
+        f: &mut dyn FnMut(&mut u32),
+    ) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.change_attributes(path, follow, f))
     }
     pub fn set_mode(&self, route: &Route, mode: u32) -> Result<(), Errno> {
         self.walked(route, |fs, path| fs.set_mode(path, mode))

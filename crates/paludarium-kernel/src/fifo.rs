@@ -129,23 +129,28 @@ pub(crate) fn reopen(
         }),
     )
 }
-/// What stamps the time of a write on the FIFO at `path`, whose node
-/// `node` describes: the coarse time now ([`coarse_now`]), unless the FIFO
+/// What stamps the time of a write on the FIFO at `path`, whose node is
+/// `key`: the coarse time now ([`coarse_now`]), unless the FIFO
 /// shows it already (Linux's `inode_needs_update_time`), which its node
 /// takes too while `path` still names it, as the node is the pipe's inode
-/// on Linux. No `IN_ATTRIB` reports it, as the write's own event does.
+/// on Linux. No `IN_ATTRIB` reports it, as the write's own event does. A write
+/// by an open on a read-only mount changes no time, wherever `path` is.
 /// The pipe may outlive the open, so it keeps the path's text alone.
-fn stamp(c: &Context<'_>, path: &Route, node: &FileStat) -> Stamp {
+fn stamp(c: &Context<'_>, path: &Route, key: (u64, u64)) -> Stamp {
     let host = Arc::clone(c.shared_host);
     let fs = c.files.fs();
     let path = Route::from_root(path.shown());
-    let inode = node.inode;
-    Box::new(move |shown| {
+    Box::new(move |shown, mount| {
         let now = coarse_now(&*host)?;
         if now == shown {
             return None;
         }
-        if fs.metadata(&path, false).is_ok_and(|n| n.inode == inode) {
+        // `file_update_time`'s, of the mount of the file that is written.
+        let writes = mount.map(paludarium_vfs::HeldMount::writer);
+        let writes = writes.transpose().ok()?;
+        let node = fs.metadata_on(&path, false);
+        if node.is_ok_and(|(node, device)| (device, node.inode) == key) {
+            let fs = fs.allowed_by(writes.as_ref());
             let _ = crate::inotify::unnoticed(|| fs.set_times(&path, false, None, Some(now)));
         }
         Some(now)
@@ -184,7 +189,7 @@ fn join(
             Some(open) => open.open_again(flags)?,
             None => {
                 let [reader, _] = PipeEnd::fifo(node, Arc::clone(&c.files.readiness))?;
-                reader.stamp_writes(stamp(c, path, node));
+                reader.stamp_writes(stamp(c, path, key));
                 // Past the hard page limit: `ENOMEM`, as `fifo_open`.
                 reader
                     .start_within(

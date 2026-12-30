@@ -2530,14 +2530,14 @@ still follow 7.0 and are moving to master
   from start-up (the root, a host folder, `/dev`, or `/dev/mqueue` by a bind mount of it) is not refused for a file that
   is unlinked but still open (Linux's `s_remove_count`); this is being implemented.
   Nor is one refused while a process has a removed directory of the file system
-  as its root since `chroot` (`EBUSY` on Linux), and a call of another thread
-  that changes a name or an attribute (`unlink`, `mkdir`, `rename`, `chmod`) may
-  still do so just after the mount became read-only, where Linux's holds write
-  access to the mount until it is through; so may an open of a message queue.
-  An open of a FIFO, or of a program to run, whose
-  name is replaced just as it is looked up can keep the new file in use; the FIFO
-  then tells how many names that one has.
-  These are being implemented.
+  as its root since `chroot` (`EBUSY` on Linux). A `chmod` or `chown` of a path,
+  and an open with `O_TMPFILE`, may still go through just after the mount became
+  read-only, where Linux's holds write access to the mount until it is through;
+  so may any change by a path in the file systems from start-up where a host
+  folder is one of them, and the file that a `bind` made for a socket that turns
+  out to have a name already may then stay. An open of a FIFO, or of a program to run, whose name is
+  replaced just as it is looked up can keep the new file in use; the FIFO then
+  tells how many names that one has. These are being implemented.
   A path with a name longer than 255 bytes is `ENAMETOOLONG` at once, where
   Linux first comes to what is wrong before that name (`ENOENT`, `ENOTDIR`), as
   a walk through a symbolic link does here. Where the walk also goes through a link
@@ -2549,8 +2549,8 @@ still follow 7.0 and are moving to master
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
-  `fchmod`, `fchown`, `futimens`, the same changes and an open by a link in
-  `/proc/self/fd`, and `fsetxattr`, `fremovexattr`, `FS_IOC_SETFLAGS` and
+  `fchmod`, `fchown`, `futimens`, the same changes, `setxattr`, `removexattr`,
+  `file_setattr` and an open by a link in `/proc/self/fd`, and `fsetxattr`, `fremovexattr`, `FS_IOC_SETFLAGS` and
   `FS_IOC_FSSETXATTR` (also of a file that keeps no flags, before `ENOTTY`)
   ask the mount the file was opened on for `EROFS`, `mmap` asks it for
   `noexec`, and `fstatfs` tells of it, wherever that mount is now, as on
@@ -2572,16 +2572,19 @@ still follow 7.0 and are moving to master
   a memfd that may be run is `EACCES`, where Linux allows it: such a
   mapping's file is on no mount here, so the mount of `/proc` is asked. These
   are being implemented.
-  A change of the extended attributes, `truncate` or an exec by a link in
-  `/proc/self/fd` to a file that still has a name there finds the mount by the
-  path the file was opened at, or by where it now is, so a remount or a mount on
-  that path since the open counts, where Linux's keep the file's own mount. The
-  kernel's own files are asked by the mount they were opened on: those of
-  `/proc` and `/dev` for the extended attributes, and those of `/proc` for
-  `truncate`, but for a message queue, an `fdinfo` file and a thread's `comm`,
-  which still go by the path.
-  So does an open by such a link of a file in a host folder where the host is
-  not Linux, as such a host opens a file again only by its path. An open by the
+  `truncate` or an exec by a link in `/proc/self/fd` to a file that still has a
+  name there finds the mount by the path the file was opened at, or by where it
+  now is, so a remount or a mount on that path since the open counts, where
+  Linux's keep the file's own mount. The kernel's own files are asked by the
+  mount they were opened on: those of `/proc` and `/dev` for the extended
+  attributes, and those of `/proc` for `truncate`, but for a message queue, an
+  `fdinfo` file and a thread's `comm`, which still go by the path. So does an
+  open by such a link of a file in a host folder where the host is not Linux, as
+  such a host opens a file again only by its path. The link of an
+  `O_PATH` descriptor of a symbolic link leads the calls on extended attributes
+  and `file_getattr` and `file_setattr` to whatever has that symbolic link's
+  path now, and, once that is another file, to the mount that path is on,
+  where Linux's leads to the symbolic link itself. An open by the
   link of an `O_PATH` descriptor of a FIFO that was removed, or that no path
   shows, since its mount is detached or another file system covers it, gives a
   descriptor that is no pipe. A mode, owner or times given by the descriptor

@@ -2278,8 +2278,12 @@ kernel.
   making a queue (`mq_open` too) and unlinking one write and search it
   (`may_create`, `may_delete`), the sticky bit limits unlinking to the
   queue's owner, the root's or `CAP_FOWNER`, and `mq_open` of a queue
-  that is there does not search it (`lookup_noperm`). Landlock checks a
-  `link` or `rename` within it (`EACCES`) before the root refuses it. The
+  that is there does not search it (`lookup_noperm`). `mq_open` and
+  `mq_unlink` go by the filesystem and not by a mount of it: while it is
+  read-only they make, open for writing and remove none (`EROFS`), and a
+  queue open for writing keeps it from becoming so (`EBUSY`), but a mount
+  that alone is read-only changes nothing for them. Landlock checks a
+  `link` or `rename` in `/dev/mqueue` (`EACCES`) before the root refuses it. The
   root has no operations but to look up, make a queue and unlink one: a
   new name there that is free (else `EEXIST`, as `/dev/mqueue` itself
   is) gives `mkdir`, `symlink` and
@@ -6178,7 +6182,8 @@ kernel.
   `sock_alloc` leaves it, and a pipe's the time it is made, which its
   reads and writes leave (`anon_pipe_write`). A write that puts bytes in a
   FIFO stamps its time, on its file too while a name still names it
-  (`fifo_pipe_write`). A FIFO's descriptor sets its file's times, and
+  (`fifo_pipe_write`), unless the mount that its writer was opened on is
+  read-only. A FIFO's descriptor sets its file's times, and
   the times set on a FIFO's file show in its open descriptors too; so do
   the mode and owner, which `fchmod` and `fchown` of a descriptor also set
   on its file while its name still names it, as they are one inode on

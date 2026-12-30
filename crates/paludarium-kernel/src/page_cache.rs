@@ -1923,6 +1923,12 @@ impl paludarium_mmu::PageSource for FilePages {
     }
 }
 
+/// [`FileHandle::mount_writer`] of a file on `mount`.
+pub(crate) fn writer(
+    mount: &paludarium_vfs::HeldMount,
+) -> Result<Box<dyn std::any::Any + Send + Sync>, Errno> {
+    Ok(Box::new(mount.writer()?))
+}
 /// The mount a description is on.
 #[derive(Clone)]
 struct OnMount {
@@ -1982,15 +1988,29 @@ struct Cut {
 }
 #[cfg(test)]
 thread_local! {
-    /// Run once by this thread's next open before it takes write access to its
-    /// mount, all it asks before that being done; or, of a FIFO, before it
-    /// waits for the other end.
+    /// Run once by this thread's next call that makes a file or changes an
+    /// owner by a path, or by its next open, before it takes write access to the mount, all it asks before that
+    /// being done; or, of a FIFO, before it waits for the other end, and of a
+    /// queue, before it is made or emptied, with that access taken.
     pub(crate) static BEFORE_WRITER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
 pub(crate) fn before_writer() {
     if let Some(run) = BEFORE_WRITER.with(|before| before.borrow_mut().take()) {
+        run();
+    }
+}
+#[cfg(test)]
+thread_local! {
+    /// Run once by this thread's next call that changes a file in several
+    /// steps, between two of them, the first of which may be to ask the mount.
+    pub(crate) static BETWEEN_STEPS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn between_steps() {
+    if let Some(run) = BETWEEN_STEPS.with(|between| between.borrow_mut().take()) {
         run();
     }
 }
@@ -2659,6 +2679,9 @@ impl FileHandle for CoherentFile {
     fn mount_superblock_read_only(&self) -> Option<bool> {
         Some(self.held_mount()?.read_only().superblock)
     }
+    fn mount_writer(&self) -> Option<Result<Box<dyn std::any::Any + Send + Sync>, Errno>> {
+        self.held_mount().map(writer)
+    }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.held_mount().map(paludarium_vfs::HeldMount::statfs)
     }
@@ -2875,6 +2898,22 @@ pub(crate) struct CoherentFs {
 }
 
 impl CoherentFs {
+    /// Runs `call`, which may change the attributes of the file at `path`, and
+    /// tells of the change it made.
+    fn telling(
+        &self,
+        path: &[u8],
+        follow: bool,
+        call: impl FnOnce() -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let (result, changed) = crate::inotify::changing_xattrs(call);
+        if result.is_ok() && changed {
+            self.caches
+                .notify
+                .changed(&*self.inner, path, follow, crate::inotify::ATTRIB);
+        }
+        result
+    }
     /// A file was made at `path`: a hint an earlier inode of its number
     /// left goes ([`crate::write_hints`]).
     fn made(&self, path: &[u8]) {
@@ -2942,6 +2981,13 @@ impl FileSystem for CoherentFs {
     fn below(&self, mount: &HeldMount, start: &[u8]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(CoherentFs {
             inner: self.inner.below(mount, start)?,
+            whole: Arc::clone(&self.whole),
+            caches: Arc::clone(&self.caches),
+        }))
+    }
+    fn allowed_by(&self, writer: &paludarium_vfs::MountPin) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(CoherentFs {
+            inner: self.inner.allowed_by(writer)?,
             whole: Arc::clone(&self.whole),
             caches: Arc::clone(&self.caches),
         }))
@@ -3373,14 +3419,15 @@ impl HostFs for CoherentFs {
         follow: bool,
         f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
     ) -> Result<(), Errno> {
-        let (result, changed) =
-            crate::inotify::changing_xattrs(|| self.inner.with_xattrs(path, follow, f));
-        if result.is_ok() && changed {
-            self.caches
-                .notify
-                .changed(&*self.inner, path, follow, crate::inotify::ATTRIB);
-        }
-        result
+        self.telling(path, follow, || self.inner.with_xattrs(path, follow, f))
+    }
+    fn change_xattrs(
+        &self,
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
+    ) -> Result<(), Errno> {
+        self.telling(path, follow, || self.inner.change_xattrs(path, follow, f))
     }
     fn with_attributes(
         &self,
@@ -3388,14 +3435,17 @@ impl HostFs for CoherentFs {
         follow: bool,
         f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
-        let (result, changed) =
-            crate::inotify::changing_xattrs(|| self.inner.with_attributes(path, follow, f));
-        if result.is_ok() && changed {
-            self.caches
-                .notify
-                .changed(&*self.inner, path, follow, crate::inotify::ATTRIB);
-        }
-        result
+        self.telling(path, follow, || self.inner.with_attributes(path, follow, f))
+    }
+    fn change_attributes(
+        &self,
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut u32),
+    ) -> Result<(), Errno> {
+        self.telling(path, follow, || {
+            self.inner.change_attributes(path, follow, f)
+        })
     }
     fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         self.inner.set_mode(path, mode)?;

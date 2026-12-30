@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -1284,6 +1285,14 @@ static int files_case(void) {
     next_second();
     put("empty", q_receive(q, 8, NULL));
     put("failed-receive-keeps", mtime_of(q) == received);
+    say("");
+    /* A file system that runs nothing, which comes before what a queue lacks. */
+    char *const words[] = {"t", NULL};
+    fchmod((int)q, 0700);
+    printf("run:");
+    put("exec", TRY(syscall(SYS_execveat, (int)q, "", words, words + 1, AT_EMPTY_PATH)));
+    put("map", TRY(syscall(SYS_mmap, NULL, 4096, PROT_READ, MAP_PRIVATE, (int)q, 0)));
+    put("map-to-run", TRY(syscall(SYS_mmap, NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, (int)q, 0)));
     say("");
     close((int)q);
     q_unlink("t");

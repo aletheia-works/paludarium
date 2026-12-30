@@ -308,6 +308,9 @@ impl FileSystem for MountedFs {
             failfs: true,
         }))
     }
+    fn alone(&self) -> bool {
+        self.mounts.is_empty()
+    }
     fn uncovered(&self, point: &[u8]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(MountedFs {
             shared: Arc::clone(&self.shared),

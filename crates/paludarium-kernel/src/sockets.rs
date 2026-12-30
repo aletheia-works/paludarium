@@ -113,8 +113,10 @@ struct Attributes(Mutex<Owned>, OnceLock<Stamp>);
 /// What a write that puts bytes in a FIFO calls with the time its ends
 /// show, as Linux's `fifo_pipe_write` updates its inode's time: it gives
 /// the time to stamp on the ends, once it stamped the node too, or `None`
-/// when the time is still the one they show.
-pub(crate) type Stamp = Box<dyn Fn(i128) -> Option<i128> + Send + Sync>;
+/// when the time is still the one they show, or the mount that the end written
+/// to was opened on is read-only.
+pub(crate) type Stamp =
+    Box<dyn Fn(i128, Option<&paludarium_vfs::HeldMount>) -> Option<i128> + Send + Sync>;
 #[derive(Clone, Copy)]
 struct Owned {
     mode: u32,
@@ -1089,7 +1091,8 @@ impl PipeEnd {
             // The shown time is read first, so that its guard is gone before
             // the stamp takes the same lock.
             let shown = self.attributes.lock().mtime_ns;
-            let Some(time) = stamp(shown) else {
+            let mount = self.closing().and_then(crate::inotify::Closing::mount);
+            let Some(time) = stamp(shown, mount) else {
                 return written;
             };
             self.attributes.set_times(Some(time));
@@ -1130,6 +1133,9 @@ impl FileHandle for PipeEnd {
     }
     fn mount_superblock_read_only(&self) -> Option<bool> {
         Some(self.closing()?.mount()?.read_only().superblock)
+    }
+    fn mount_writer(&self) -> Option<Result<Box<dyn std::any::Any + Send + Sync>, Errno>> {
+        Some(crate::page_cache::writer(self.closing()?.mount()?))
     }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         Some(self.closing()?.mount()?.statfs())

@@ -127,6 +127,8 @@ mod mempolicy;
 #[cfg(test)]
 mod mempolicy_tests;
 #[cfg(test)]
+mod mount_changes_tests;
+#[cfg(test)]
 mod mountpoint_tests;
 mod mounts;
 #[cfg(test)]
@@ -1620,6 +1622,12 @@ impl Kernel {
         files.protected_symlinks = Arc::clone(&processes.sysctls.protected_symlinks);
         // And searches the machine's `/dev/mqueue`.
         files.mqueue_root = processes.mqueue_mount.clone();
+        if let Some(mount) = files
+            .fs()
+            .held_mount(&paludarium_vfs::Route::from_root(&b"/dev/mqueue"[..]), true)
+        {
+            files.mqueue_root.shown_on(&mount);
+        }
         Kernel {
             host,
             process: Process { pid: 1 },

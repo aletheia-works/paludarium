@@ -434,6 +434,189 @@ fn a_queue_is_neither_made_nor_emptied_on_a_read_only_mount() {
     assert_eq!(wrong, [""; 0]);
 }
 
+/// What another process does to a queue's name while an open of it is under way
+/// lets the open neither make nor empty one on a read-only mount.
+#[test]
+fn a_queue_whose_name_changes_is_neither_made_nor_emptied_read_only() {
+    const FORK: u64 = 57;
+    const MQ_OPEN: u64 = 240;
+    const MQ_UNLINK: u64 = 241;
+    const TRUNC: u64 = 0o1000;
+    for (flags, there, expected) in [
+        (0o100, true, EROFS),
+        (0o100 | O_NONBLOCK, true, EROFS),
+        (0o300, true, -17),
+        (0, true, -2),
+        (TRUNC, false, -2),
+        (TRUNC | 1, false, -2),
+        (0o100 | TRUNC, false, EROFS),
+    ] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/q", [0o755, 0]), 0);
+        assert_eq!(e.bind("/dev/mqueue", "/tmp/q"), 0);
+        assert!(e.call(FORK, [0; 5]) > 0);
+        let (mut k, t) = e.k.take_child().unwrap();
+        let m = k.take_spawn_memory().unwrap();
+        let mut other = Env { k, t, m };
+        if there {
+            let fd = opened(&mut e, "/tmp/q/name", 0o100);
+            close(&mut e, fd);
+        }
+        assert_eq!(read_only(&mut e, "/tmp/q", false), 0);
+        let change = move || {
+            let name = other.put(0, "name");
+            let done = if there {
+                other.call(MQ_UNLINK, [name, 0, 0, 0, 0])
+            } else {
+                other.call(MQ_OPEN, [name, 0o102, 0o600, 0, 0])
+            };
+            assert!(done >= 0, "{done}");
+        };
+        crate::page_cache::BEFORE_WRITER.with(|before| {
+            *before.borrow_mut() = Some(Box::new(change));
+        });
+        let got = e.on(OPEN, "/tmp/q/name", [flags, 0o600]);
+        assert_eq!(got, expected, "{flags:o} {there}");
+        let left = crate::page_cache::BEFORE_WRITER.with(|before| before.borrow_mut().take());
+        if left.is_none() {
+            // The change came in between: nothing was made since.
+            assert_eq!(e.stat("/dev/mqueue/name"), -2, "{flags:o} {there}");
+        }
+    }
+}
+
+/// An open that empties a queue keeps the mount writable until its description
+/// does, whichever way it came to the queue.
+#[test]
+fn a_queue_emptied_keeps_its_mount_writable_until_it_is_open() {
+    const TRUNC: u64 = 0o1000;
+    for (way, at) in [
+        ("path", "/tmp/q"),
+        ("descriptor", "/tmp/q"),
+        ("link", "/dev/mqueue"),
+    ] {
+        for late in [false, true] {
+            let label = format!("{way} {late}");
+            let mut e = Env::new();
+            assert_eq!(e.on(MKDIR, "/tmp/q", [0o755, 0]), 0);
+            assert_eq!(e.bind("/dev/mqueue", "/tmp/q"), 0);
+            let fd = opened(&mut e, "/tmp/q/name", 0o100);
+            assert_eq!(e.two(SYMLINK, "/dev/mqueue/name", "/tmp/link"), 0);
+            let path = match way {
+                "path" => "/tmp/q/name".to_owned(),
+                "link" => "/tmp/link".to_owned(),
+                _ => format!("/proc/self/fd/{fd}"),
+            };
+            let ns = e.k.files.namespaced();
+            let id = ns.mount_id(at.as_bytes());
+            let done = Arc::new(Mutex::new(None));
+            let tell = Arc::clone(&done);
+            let remount = move || {
+                let remount = move || ns.reconfigure_mount(id, mount_flags::READONLY);
+                *tell.lock().unwrap() = Some(std::thread::spawn(remount).join().unwrap());
+            };
+            crate::page_cache::BEFORE_WRITER.with(|before| {
+                *before.borrow_mut() = Some(if late && way != "descriptor" {
+                    Box::new(move || {
+                        crate::page_cache::BEFORE_WRITER
+                            .with(|before| *before.borrow_mut() = Some(Box::new(remount)));
+                    })
+                } else {
+                    Box::new(remount)
+                });
+            });
+            let again = opened(&mut e, &path, TRUNC | 1);
+            assert_eq!(*done.lock().unwrap(), Some(Err(Errno(16))), "{label}");
+            let stat = e.k.files.descriptor(again).unwrap().file.stat().unwrap();
+            assert_eq!(stat.size, 0, "{label}");
+        }
+    }
+}
+
+/// `mq_open` and `mq_unlink` go by the queues' filesystem, whatever mounts
+/// show it: a read-only mount alone changes nothing for them.
+#[test]
+fn queues_by_name_ask_whether_their_file_system_is_read_only() {
+    const MQ_OPEN: u64 = 240;
+    const MQ_UNLINK: u64 = 241;
+    const EROFS: i64 = -30;
+    const FCHMOD: u64 = 91;
+    for whole in [false, true] {
+        let refused = |error: i64| if whole { error } else { 0 };
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/q", [0o755, 0]), 0);
+        assert_eq!(e.bind("/dev/mqueue", "/tmp/q"), 0);
+        for name in ["there", "gone"] {
+            let fd = e.on(MQ_OPEN, name, [0o102, 0o600]);
+            close(&mut e, u64::try_from(fd).unwrap());
+        }
+        let before = e.on(MQ_OPEN, "there", [0, 0]);
+        assert_eq!(read_only(&mut e, "/tmp/q", whole), 0, "{whole}");
+        for (name, flags, wanted) in [
+            ("there", 0, 0),
+            ("there", 1, refused(EROFS)),
+            ("there", 2, refused(EROFS)),
+            ("there", 0o100, 0),
+            ("there", 0o102, refused(EROFS)),
+            ("there", 0o302, -17),
+            ("there", 3, -22),
+            ("new", 2, -2),
+            ("new", 0o100, refused(EROFS)),
+            ("n/w", 0o100, -13),
+        ] {
+            let fd = e.on(MQ_OPEN, name, [flags, 0o600]);
+            assert_eq!(fd.min(0), wanted, "{whole} {name} {flags:o}");
+            if fd >= 0 {
+                close(&mut e, fd as u64);
+            }
+        }
+        for (name, wanted) in [
+            ("gone", refused(EROFS)),
+            ("none", if whole { EROFS } else { -2 }),
+        ] {
+            assert_eq!(e.on(MQ_UNLINK, name, [0, 0]), wanted, "{whole} {name}");
+        }
+        let before = u64::try_from(before).unwrap();
+        let changed = e.call(FCHMOD, [before, 0o640, 0, 0, 0]);
+        assert_eq!(changed, refused(EROFS), "{whole}");
+    }
+}
+
+/// A queue that `mq_open` gave for writing keeps its filesystem writable, and
+/// no mount of it in use; so does the call while it makes one.
+#[test]
+fn a_queue_open_by_name_for_writing_keeps_its_file_system_writable() {
+    const MQ_OPEN: u64 = 240;
+    const UMOUNT2: u64 = 166;
+    const EBUSY: i64 = -16;
+    for (flags, wanted) in [(0o100, 0), (0o101, EBUSY), (0o102, EBUSY)] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/q", [0o755, 0]), 0);
+        assert_eq!(e.bind("/dev/mqueue", "/tmp/q"), 0);
+        assert_eq!(e.on(MKDIR, "/tmp/other", [0o755, 0]), 0);
+        assert_eq!(e.bind("/dev/mqueue", "/tmp/other"), 0);
+        let ns = e.k.files.namespaced();
+        let id = ns.mount_id(b"/tmp/q");
+        let done = Arc::new(Mutex::new(None));
+        let tell = Arc::clone(&done);
+        crate::page_cache::BEFORE_WRITER.with(|before| {
+            *before.borrow_mut() = Some(Box::new(move || {
+                let remount = move || ns.reconfigure(id, true, Some(0), None, &mut |_| Ok(None));
+                *tell.lock().unwrap() = Some(std::thread::spawn(remount).join().unwrap());
+            }));
+        });
+        let fd = u64::try_from(e.on(MQ_OPEN, "name", [flags, 0o600])).unwrap();
+        assert_eq!(*done.lock().unwrap(), Some(Err(Errno(16))), "{flags:o}");
+        assert_eq!(read_only(&mut e, "/tmp/q", true), wanted, "{flags:o}");
+        if wanted != 0 {
+            assert_eq!(read_only(&mut e, "/tmp/q", false), 0, "{flags:o}");
+        }
+        assert_eq!(e.on(UMOUNT2, "/tmp/q", [0, 0]), 0, "{flags:o}");
+        close(&mut e, fd);
+        assert_eq!(read_only(&mut e, "/tmp/other", true), 0, "{flags:o}");
+    }
+}
+
 /// Another thread's remount that comes once an open of a file of `/proc` found
 /// the mount writable is through first, and the open is `EROFS`.
 #[test]

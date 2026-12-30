@@ -262,6 +262,11 @@ pub trait FileSystem: HostFs {
     fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// Whether all its files are on one mount, so that no path in it leads to
+    /// another of its own.
+    fn alone(&self) -> bool {
+        true
+    }
     /// This filesystem without its mounts below the mount point `point`,
     /// so each shows the directory it covers, as a bind mount of that
     /// mount without `MS_REC` shows it: `None` when it has no mounts.
@@ -272,6 +277,12 @@ pub trait FileSystem: HostFs {
     /// `mount`, is walked from there, below whatever covers it: none without
     /// such a mount here. All its calls walk alike.
     fn below(&self, _mount: &HeldMount, _start: &[u8]) -> Option<Arc<dyn FileSystem>> {
+        None
+    }
+    /// This file system where a change to a file of the same file system as
+    /// `writer`'s mount is allowed by that one, on whichever mount its path
+    /// finds the file: none where mounts allow all.
+    fn allowed_by(&self, _writer: &MountPin) -> Option<Arc<dyn FileSystem>> {
         None
     }
     /// The directory that holds `place`, one on `mount`, and the mount that is

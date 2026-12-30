@@ -1,6 +1,6 @@
 /* What a change of an open file's extended attributes and inode flags, and
  * fstatfs of it, take from the mount it was opened on, wherever that is by
- * now. */
+ * now; and what an open or a bind of a new name takes from the one it is on. */
 #define _GNU_SOURCE
 #include <errno.h> /* errno */
 #include <fcntl.h> /* open */
@@ -15,6 +15,7 @@
 #include <sys/socket.h> /* socket */
 #include <sys/stat.h> /* mkfifo */
 #include <sys/syscall.h> /* SYS_fsetxattr */
+#include <sys/un.h> /* sockaddr_un */
 #include <sys/vfs.h> /* fstatfs */
 #include <sys/wait.h> /* waitpid */
 #include <sys/xattr.h> /* fsetxattr */
@@ -268,6 +269,67 @@ static void unmounted(const char *what, int fd) {
     same(&s, &s);
 }
 
+/* A new name on a read-only mount: what is wrong with the name comes first. */
+static int bound(const char *path) {
+    struct sockaddr_un at = {.sun_family = AF_UNIX};
+    strcpy(at.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int result = error(bind(fd, (struct sockaddr *)&at, sizeof at));
+    close(fd);
+    return result;
+}
+static void named(enum way way, int file, enum gone gone) {
+    (void)gone;
+    static const int opens[] = {O_RDONLY, O_WRONLY, O_RDWR, O_RDONLY | O_EXCL};
+    char path[300] = "a/";
+    memset(path + 2, 'n', 256);
+    tmpfs("a", "size=1m,nr_inodes=100,mode=777");
+    fill();
+    go(way);
+    if (file) check("nobody", setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534));
+    printf("%s, new names%s: a long one", ways[way], file ? ", not the owner" : "");
+    for (size_t i = 0; i < sizeof opens / sizeof *opens; i++) printf(" %d", error(open(path, opens[i] | O_CREAT, 0600)));
+    path[8] = 0;
+    printf(", a new one");
+    for (size_t i = 0; i < sizeof opens / sizeof *opens; i++) printf(" %d", error(open(path, opens[i] | O_CREAT, 0600)));
+    printf(", bind %d", bound("a/missing/s"));
+    printf(" %d", bound("a/f/s"));
+    printf(" %d", bound("a/f"));
+    printf(" %d\n", bound("a/new"));
+}
+/* A new file where a link on a read-only mount leads, by the working directory's. */
+static void linked(enum way way, int file, enum gone gone) {
+    (void)way, (void)gone;
+    static const int opens[] = {O_RDONLY, O_WRONLY, O_RDWR};
+    struct stat made = {0};
+    tmpfs("a", "size=1m,nr_inodes=100,mode=777");
+    tmpfs("b", "size=1m,nr_inodes=100,mode=777");
+    check("link", symlink("../b/new", "a/to") || symlink("/proc/self/cwd/to", "b/l"));
+    read_only("a");
+    check("chdir", chdir("a"));
+    check("nobody", setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534));
+    int result = error(open("../b/l", opens[file] | O_CREAT, 0600));
+    int there = error(stat("../b/new", &made));
+    printf("made by links: %d %d, owner %u\n", result, there, (unsigned)made.st_uid);
+}
+/* The attributes of a file by its descriptor's link: its own mount allows them. */
+static void by_link(enum way way, int file, enum gone gone) {
+    (void)way, (void)gone;
+    tmpfs("a", "size=1m,nr_inodes=100");
+    fill();
+    int fd = open("a/f", O_RDONLY);
+    check("set", fd < 0 || fsetxattr(fd, "trusted.old", "v", 1, 0));
+    if (file) read_only("a");
+    check("bind", mount("a", "a", NULL, MS_BIND, NULL));
+    if (file) check("writable", mount(NULL, "a", NULL, MS_REMOUNT | MS_BIND, NULL));
+    if (!file) read_only("a");
+    char link[40];
+    sprintf(link, "/proc/self/fd/%d", fd);
+    printf("attributes by its link, %s: %d", file ? "read-only below" : "below a read-only one", error(setxattr(link, "trusted.a", "v", 1, 0)));
+    printf(" %d", error(removexattr(link, "trusted.old")));
+    printf(", by the path %d\n", error(setxattr("a/f", "trusted.b", "v", 1, 0)));
+}
+
 /* Runs f where its mounts are not seen by the others. */
 static void apart(void (*f)(enum way, int, enum gone), enum way way, int file, enum gone gone) {
     fflush(stdout);
@@ -302,6 +364,12 @@ int main(void) {
     }
     static const enum way places[] = {THERE, COVERED, DETACHED, REPLACED};
     for (size_t i = 0; i < sizeof places / sizeof *places; i++) apart(remounted, places[i], 0, KEPT);
+    for (int file = 0; file < 2; file++) {
+        apart(named, THERE, file, KEPT);
+        apart(named, SET, file, KEPT);
+        apart(by_link, THERE, file, KEPT);
+    }
+    for (int file = 0; file < 3; file++) apart(linked, THERE, file, KEPT);
     static const enum way kernel_ways[] = {THERE, SET, SET_COVERED, SET_DETACHED, COVERED, COVERED_BY_SET, DETACHED};
     for (size_t i = 0; i < sizeof kernel_ways / sizeof *kernel_ways; i++) {
         for (int file = 0; file < KERNELS; file++) apart(generated, kernel_ways[i], file, KEPT);

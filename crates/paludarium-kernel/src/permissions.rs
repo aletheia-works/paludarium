@@ -105,6 +105,40 @@ fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
         || files.path(dir, raw.to_vec()).is_ok_and(is_one)
 }
 
+/// A last name of `raw` that no directory can hold (`ENAMETOOLONG`), as
+/// `filename_create` and an open that may make the file find it when they
+/// look the name up: after the walk to
+/// its directory, which the thread may search (`EACCES`) and which is there
+/// (`ENOENT`) and a directory (`ENOTDIR`), and before the mount, the
+/// permission to write the directory and the file a link is to have a say.
+/// A directory of the kernel's tells it by itself.
+pub(crate) fn long_new_name(
+    at: &(impl Walked + ?Sized),
+    creds: &Credentials,
+    dir: u64,
+    raw: &[u8],
+) -> Result<(), Errno> {
+    // No path this short has such a name: most calls end here.
+    if raw.len() <= paludarium_vfs::NAME_MAX {
+        return Ok(());
+    }
+    let name = trimmed(raw).rsplit(|&b| b == b'/').next().unwrap_or(&[]);
+    if name.len() <= paludarium_vfs::NAME_MAX {
+        return Ok(());
+    }
+    search(at, creds, dir, last_itself(raw), false)?;
+    let files = at.files();
+    let Some(parent) = directory_of(files, dir, raw) else {
+        return Ok(());
+    };
+    if generated(&parent) {
+        return Ok(());
+    }
+    match files.fs().metadata(&parent, true)?.mode & TYPE {
+        DIRECTORY => Err(Errno::ENAMETOOLONG),
+        _ => Err(Errno::ENOTDIR),
+    }
+}
 /// What `filename_create` says of a last name to make, once the directory
 /// it is in is found, before the mount or the file system has a say: one
 /// that is no name (`.`, `..` or a root) is there (`EEXIST`), and so is
@@ -1180,6 +1214,9 @@ pub(crate) fn open(
     const O_TRUNC: u32 = 0o1000;
     const O_PATH: u32 = 0o10000000;
     let follow = follows(flags);
+    if flags & (O_CREAT | O_PATH) == O_CREAT {
+        long_new_name(at, creds, dir, raw)?;
+    }
     let found = search_to_open(at, creds, dir, raw, flags)?;
     open_writable(files, dir, raw, flags, follow, makes)?;
     // A device on a mount without devices (`may_open_dev`), whoever opens
@@ -1290,7 +1327,8 @@ fn open_writable(
 }
 
 /// `mkdir`, `symlink` and `link`'s new name (a `directory` for `mkdir`): a
-/// name that is not there yet goes into a directory on a mount that is
+/// name that a directory can hold ([`long_new_name`]) and
+/// that is not there yet goes into a directory on a mount that is
 /// not read-only (`EROFS`), which the thread may write and search (one
 /// that is is EEXIST, which the call finds). Returns that directory's
 /// status, for the new file's mode ([`new_mode`]).
@@ -1302,6 +1340,7 @@ pub(crate) fn create(
     directory: bool,
 ) -> Result<Option<FileStat>, Errno> {
     let files = at.files();
+    long_new_name(at, creds, dir, raw)?;
     // The last name is not followed with a trailing slash either.
     let found = search(at, creds, dir, last_itself(raw), false)?;
     new_name(files, dir, raw, directory)?;

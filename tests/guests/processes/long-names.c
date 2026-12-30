@@ -1,0 +1,164 @@
+// A last name too long to make: link, mkdir, symlink, mknod and open tell it
+// before the mount is read-only, before the directory may not be written and
+// before the file may not be linked, and after what is wrong on the way to it.
+// As root, then as a user. All of it is on file systems of its own, gone with
+// the process.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define GET_FLAGS _IOR('f', 1, long)
+#define SET_FLAGS _IOW('f', 2, long)
+#define COUNT(a) (sizeof(a) / sizeof *(a))
+
+static void need(long r, const char *what) {
+    if (r < 0) {
+        fprintf(stderr, "cut short: %s: errno %d\n", what, errno);
+        fflush(stdout);
+        _exit(1);
+    }
+}
+
+// New names of 256 bytes: in a directory, in one on a read-only mount, in one
+// that is not there, below a file and in a directory only root may search; and
+// a name that can be made beside each of the first two.
+static char in_b[2 + 256 + 1] = "b/", in_ro[3 + 256 + 1] = "ro/";
+static char in_none[5 + 256 + 1] = "none/", in_file[5 + 256 + 1] = "file/";
+static char in_closed[7 + 256 + 1] = "closed/";
+static const char *const places[] = {in_b, in_ro, in_none, in_file, in_closed, "b/new", "ro/new"};
+
+static void change(int fd, int flag) {
+    int now = 0;
+    need(ioctl(fd, GET_FLAGS, &now), "GETFLAGS");
+    int then = (now & ~0x30) | flag;
+    if (then != now)
+        need(ioctl(fd, SET_FLAGS, &then), "SETFLAGS");
+}
+
+static void undo(const char *name, int user) {
+    need(seteuid(0), "seteuid to clean");
+    if (unlink(name) < 0)
+        need(rmdir(name), "remove the new name");
+    if (user)
+        need(seteuid(1000), "seteuid on");
+}
+
+// The rows of one user and one state of b, in a child of their own: a link to a
+// file, plain and immutable, by its path, by its descriptor and by the
+// descriptor's link in /proc, to a FIFO of the user's and one of root's, then
+// the other calls that make a name.
+static void rows(int user, int shut) {
+    static const char *const olds[] = {"a/plain", "a/fixed", "a/fifo", "a/roots"};
+    need(chmod("b", shut ? 0755 : 0777), "chmod");
+    int fds[COUNT(olds)];
+    for (size_t o = 0; o < COUNT(olds); o++) {
+        if (o < 2) {
+            fds[o] = open(olds[o], O_CREAT | O_EXCL | O_RDWR, 0666);
+            need(fds[o], olds[o]);
+        } else {
+            need(mkfifo(olds[o], 0666), olds[o]);
+            fds[o] = open(olds[o], O_PATH);
+            need(fds[o], "open the FIFO");
+        }
+        if (user && o != 3)
+            need(chown(olds[o], 1000, 0), "chown");
+    }
+    change(fds[1], 0x10);
+    if (user)
+        need(seteuid(1000), "seteuid");
+    const char *who = user ? "user" : "root", *b = shut ? "shut" : "open";
+    for (size_t o = 0; o < COUNT(olds); o++)
+        for (int way = 0; way < 3; way++) {
+            char link[64];
+            snprintf(link, sizeof link, "/proc/self/fd/%d", fds[o]);
+            printf("%s, b %s, %s, %s:", who, b, olds[o],
+                   way == 0 ? "path" : way == 1 ? "empty" : "link");
+            for (size_t p = 0; p < COUNT(places); p++) {
+                long r = way == 0   ? linkat(AT_FDCWD, olds[o], AT_FDCWD, places[p], 0)
+                         : way == 1 ? linkat(fds[o], "", AT_FDCWD, places[p], AT_EMPTY_PATH)
+                                    : linkat(AT_FDCWD, link, AT_FDCWD, places[p], AT_SYMLINK_FOLLOW);
+                printf(" %d", r < 0 ? -errno : 0);
+                if (r == 0)
+                    undo(places[p], user);
+            }
+            printf("\n");
+        }
+    static const char *const calls[] = {"mkdir", "symlink", "mknod", "open"};
+    for (size_t c = 0; c < COUNT(calls); c++) {
+        printf("%s, b %s, %s:", who, b, calls[c]);
+        for (size_t p = 0; p < COUNT(places); p++) {
+            long r = c == 0   ? mkdir(places[p], 0755)
+                     : c == 1 ? symlink("x", places[p])
+                     : c == 2 ? mknod(places[p], S_IFIFO | 0644, 0)
+                              : open(places[p], O_CREAT | O_WRONLY, 0644);
+            printf(" %d", r < 0 ? -errno : 0);
+            if (r >= 0) {
+                if (c == 3)
+                    close(r);
+                undo(places[p], user);
+            }
+        }
+        printf("\n");
+    }
+    need(seteuid(0), "seteuid at the end");
+    change(fds[1], 0);
+    for (size_t o = 0; o < COUNT(olds); o++)
+        need(unlink(olds[o]), "unlink at the end");
+    fflush(stdout);
+}
+
+int main(void) {
+    int bad = 0;
+    umask(0);
+    memset(in_b + 2, 'x', 256);
+    memset(in_ro + 3, 'x', 256);
+    memset(in_none + 5, 'x', 256);
+    memset(in_file + 5, 'x', 256);
+    memset(in_closed + 7, 'x', 256);
+    // fs.protected_hardlinks is the whole machine's: where it is 0, as here at
+    // first, it is raised, so that both sides ask what a Linux of today does.
+    int protect = open("/proc/sys/fs/protected_hardlinks", O_RDWR);
+    char value = 0;
+    need(protect, "open protected_hardlinks");
+    need(read(protect, &value, 1) == 1 ? 0 : -1, "read protected_hardlinks");
+    if (value == '0')
+        need(pwrite(protect, "1", 1, 0) == 1 ? 0 : -1, "write protected_hardlinks");
+    close(protect);
+    need(unshare(CLONE_NEWNS), "unshare");
+    need(mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL), "make private");
+    need(mount("tmpfs", "/tmp", "tmpfs", 0, "mode=755"), "mount /tmp");
+    need(chdir("/tmp"), "chdir");
+    need(mkdir("a", 0777), "mkdir a");
+    need(mkdir("b", 0777), "mkdir b");
+    need(mkdir("closed", 0700), "mkdir closed");
+    int fd = open("file", O_CREAT | O_EXCL | O_WRONLY, 0644);
+    need(fd, "file");
+    close(fd);
+    // On this mount, so that no row tells of another mount.
+    need(mkdir("ro", 0777), "mkdir ro");
+    need(mount("ro", "ro", NULL, MS_BIND, NULL), "bind ro");
+    need(mount("none", "ro", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL), "read-only");
+    for (int which = 0; which < 4; which++) {
+        fflush(stdout);
+        pid_t child = fork();
+        need(child, "fork");
+        if (child == 0) {
+            rows(which / 2, which % 2);
+            _exit(0);
+        }
+        int status;
+        need(waitpid(child, &status, 0), "waitpid");
+        bad |= status != 0;
+    }
+    printf("end %d\n", bad);
+    return bad;
+}

@@ -28,6 +28,8 @@ mod inotify;
 mod landlock;
 #[cfg(test)]
 mod landlock_tests;
+#[cfg(test)]
+mod long_name_tests;
 mod made_events;
 mod permissions;
 #[cfg(test)]

@@ -1668,6 +1668,8 @@ mod linux {
         processes_listings => ("listings", "process"),
         processes_loadavg_running => ("loadavg-running", "process"),
         processes_lock_state => ("lock-state", "process"),
+        // Mounts file systems and changes IDs as root.
+        processes_long_names => ("long-names", "long-names", root),
         processes_long_waits => ("long-waits", "process"),
         // Becomes an unprivileged user, and its checks depend on CAP_SYS_RAWIO.
         processes_low_segment => ("low-segment", "process", root),

@@ -6557,8 +6557,9 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(EXDEV);
     }
     crate::bpf_fs::lookup(c, &new)?;
-    // `filename_create`'s EEXIST and EROFS come before EXDEV.
+    // `filename_create`'s ENAMETOOLONG, EEXIST and EROFS come before EXDEV.
     if c.files.fs().metadata(&old, false).is_ok() {
+        crate::permissions::long_new_name(c, &c.process.credentials, new_dir, &new_raw)?;
         crate::permissions::new_name(c.files, new_dir, &new_raw, false)?;
     }
     crate::permissions::want_write_new(c.files, new_dir, &new_raw, false)?;

@@ -3572,12 +3572,12 @@ still follow 7.0 and are moving to master
   attached shared memory or an open file of `/proc/sysvipc` still keeps. It
   lists a namespace of any other kind but user as long as anything holds
   it, and with it the user namespace that owns it: a netlink socket holds
-  its network namespace so, and an open message queue its IPC namespace.
-  It also lists a
-  user namespace while something holds a task that was in it, as an open
-  `/proc/<pid>/comm` does. Linux counts only tasks and the files and mounts
-  of a namespace's link (its active reference count); it was not measured
-  for these holders.
+  its network namespace so, and an open message queue the PID namespace of
+  the one that opened it. It also lists a user namespace while something
+  holds a task that was in it, as an open `/proc/<pid>/comm` does. Linux
+  counts only tasks and the files and mounts of a namespace's link, for it
+  and for the user namespace that owns it (its active reference count); it
+  was not measured for these holders.
 - **Files of a mounted host directory on hosts other than Linux and macOS**:
   `lseek` with `SEEK_DATA` or `SEEK_HOLE` treats the whole file as data,
   where Linux finds the holes. On Windows `st_blocks` is also the size

@@ -295,17 +295,41 @@ pub(crate) struct Namespace {
 /// out a user namespace that nothing has so and that owns none it lists.
 #[derive(Debug)]
 pub(crate) struct Entered(Arc<Namespace>);
-/// Held while one is made or let go, and while `listns` looks at them all.
-static ENTERING: Mutex<()> = Mutex::new(());
+/// Shared while one is made or let go, which do not wait for each other, and
+/// held alone while `listns` looks at them all.
+static ENTERING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+thread_local! {
+    /// Whether this thread is the one that looks ([`Still`]): what it lets
+    /// go of meanwhile does not wait for itself.
+    static LOOKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// While this is, no [`Entered`] is made or let go by another thread.
+pub(crate) struct Still(Option<std::sync::RwLockWriteGuard<'static, ()>>);
+impl Drop for Still {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            LOOKING.with(|looking| looking.set(false));
+        }
+    }
+}
 impl Entered {
     pub(crate) fn new(namespace: Arc<Namespace>) -> Self {
-        let _still = Self::still();
+        let _counted = Self::counting();
         namespace.entered.fetch_add(1, Ordering::SeqCst);
         Self(namespace)
     }
-    /// While this is held, none is made or let go.
-    pub(crate) fn still() -> std::sync::MutexGuard<'static, ()> {
-        ENTERING.lock().unwrap_or_else(PoisonError::into_inner)
+    fn counting() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+        (!LOOKING.with(std::cell::Cell::get))
+            .then(|| ENTERING.read().unwrap_or_else(PoisonError::into_inner))
+    }
+    /// For as long as `listns` takes its namespaces and their counts.
+    pub(crate) fn still() -> Still {
+        if LOOKING.with(std::cell::Cell::get) {
+            return Still(None);
+        }
+        let held = ENTERING.write().unwrap_or_else(PoisonError::into_inner);
+        LOOKING.with(|looking| looking.set(true));
+        Still(Some(held))
     }
 }
 impl Clone for Entered {
@@ -315,7 +339,7 @@ impl Clone for Entered {
 }
 impl Drop for Entered {
     fn drop(&mut self) {
-        let _still = Self::still();
+        let _counted = Self::counting();
         self.0.entered.fetch_sub(1, Ordering::SeqCst);
     }
 }

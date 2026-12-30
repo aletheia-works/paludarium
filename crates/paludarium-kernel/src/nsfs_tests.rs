@@ -602,7 +602,13 @@ fn listns_tells_of_a_user_namespace_that_something_shows() {
     .unwrap();
     let first = Arc::clone(crate::users::first());
     let told = |all: Vec<Arc<crate::namespaces::Namespace>>| -> Vec<u64> {
-        crate::nsfs::entered(all).iter().map(|ns| ns.id()).collect()
+        {
+            let shown = crate::nsfs::shown(&all);
+            crate::nsfs::told(all, shown)
+        }
+        .iter()
+        .map(|ns| ns.id())
+        .collect()
     };
     let all = vec![Arc::clone(&first), Arc::clone(&kept)];
     assert_eq!(told(all.clone()), [first.id()]);

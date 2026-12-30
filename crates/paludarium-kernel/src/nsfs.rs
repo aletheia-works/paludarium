@@ -228,9 +228,16 @@ fn list(c: &mut Context<'_>, req: u64, ids: u64, nr: u64, flags: u64) -> Result<
         return Err(Errno::EOPNOTSUPP);
     }
     let own = c.group.namespaces(c.tid);
-    let mut all = own.all();
+    // The namespaces and what shows them are of one moment: one that a task
+    // leaves for a new one it owns is not looked at between the two.
+    let (mut all, shown) = {
+        let _still = crate::namespaces::Entered::still();
+        let all = own.all();
+        let shown = shown(&all);
+        (all, shown)
+    };
     // Which of them it tells of does not change what the errors say.
-    let told = entered(all.clone());
+    let told = told(all.clone(), shown);
     let user = &c.process.credentials.user.0;
     if owner != 0 {
         let owner = match owner {
@@ -280,18 +287,20 @@ fn list(c: &mut Context<'_>, req: u64, ids: u64, nr: u64, flags: u64) -> Result<
     Ok(out.len() as u64 / 8)
 }
 
-/// Those of `all` that `listns` tells of: every one but a user namespace
-/// that no task is in, no open file or mount of its link shows
-/// ([`crate::namespaces::Entered`]), and that owns none of the others it
-/// tells of, though something still keeps it.
-pub(crate) fn entered(all: Vec<Arc<Namespace>>) -> Vec<Arc<Namespace>> {
+/// Which of `all` something shows, or is not a user namespace; to be asked
+/// while none is entered or left ([`crate::namespaces::Entered::still`]).
+pub(crate) fn shown(all: &[Arc<Namespace>]) -> Vec<bool> {
     let first = crate::users::first();
-    // No file opens or closes between the looks at two of them.
-    let _still = crate::namespaces::Entered::still();
-    let mut told: Vec<bool> = all
-        .iter()
+    all.iter()
         .map(|ns| ns.kind != Kind::User || ns.entered() || Arc::ptr_eq(ns, first))
-        .collect();
+        .collect()
+}
+
+/// Those of `all` that `listns` tells of, by which are `shown`: every one
+/// but a user namespace that no task is in, no open file or mount of its
+/// link shows ([`crate::namespaces::Entered`]), and that owns none of the
+/// others it tells of, though something still keeps it.
+pub(crate) fn told(all: Vec<Arc<Namespace>>, mut told: Vec<bool>) -> Vec<Arc<Namespace>> {
     loop {
         let owners: Vec<usize> = (0..all.len())
             .filter(|&i| !told[i])

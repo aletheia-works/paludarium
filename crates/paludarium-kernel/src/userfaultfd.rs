@@ -633,10 +633,9 @@ pub(crate) struct KernelCopies {
     /// What the thread waits on: its files' readiness.
     pub(crate) hub: Arc<ReadinessHub>,
     pub(crate) host: Arc<dyn paludarium_host::Host>,
-    /// The thread's inbox, for the signals that end the wait (with the
-    /// call's signal mask, [`CALL`]); the wait cannot take them in, nor wake
-    /// for them, as the inbox's wake token stays set until the call returns
-    /// and takes them in.
+    /// The thread's inbox, for the signals that end the wait; the wait
+    /// cannot take them in, nor wake for them, as the inbox's wake token
+    /// stays set until the call returns and takes them in.
     pub(crate) inbox: Arc<crate::inbox::SignalInbox>,
     /// Where `RLIMIT_STACK` and `RLIMIT_MEMLOCK` are, and whether the
     /// thread has `CAP_IPC_LOCK`, for a growth, as the kernel's
@@ -646,32 +645,19 @@ pub(crate) struct KernelCopies {
 }
 
 thread_local! {
-    /// The signal mask of the system call the host thread runs, as it is
-    /// now (`ppoll`, `pselect6`, `epoll_pwait`, `io_pgetevents` and
-    /// `io_uring_enter` set a temporary one, under which Linux's copies
-    /// fault too), and whether its thread has `CAP_IPC_LOCK` and
-    /// `CAP_SYS_ADMIN`.
-    static CALL: core::cell::Cell<(u64, bool, bool)> =
-        const { core::cell::Cell::new((0, false, false)) };
+    /// Whether the thread of the system call the host thread runs has
+    /// `CAP_IPC_LOCK` and `CAP_SYS_ADMIN`.
+    static CALL: core::cell::Cell<(bool, bool)> = const { core::cell::Cell::new((false, false)) };
 }
 
-/// A system call starts with `mask`, `ipc_lock` and `sys_admin`; what was
-/// there.
-pub(crate) fn enter_call(mask: u64, ipc_lock: bool, sys_admin: bool) -> (u64, bool, bool) {
-    CALL.with(|call| call.replace((mask, ipc_lock, sys_admin)))
+/// A system call starts with `ipc_lock` and `sys_admin`; what was there.
+pub(crate) fn enter_call(ipc_lock: bool, sys_admin: bool) -> (bool, bool) {
+    CALL.with(|call| call.replace((ipc_lock, sys_admin)))
 }
 
 /// What [`enter_call`] returned, back.
-pub(crate) fn leave_call(was: (u64, bool, bool)) {
+pub(crate) fn leave_call(was: (bool, bool)) {
     CALL.with(|call| call.set(was));
-}
-
-/// The call's signal mask is now `mask`.
-pub(crate) fn mask_changed(mask: u64) {
-    CALL.with(|call| {
-        let (_, ipc_lock, sys_admin) = call.get();
-        call.set((mask, ipc_lock, sys_admin));
-    });
 }
 
 impl KernelCopies {
@@ -730,14 +716,14 @@ impl paludarium_mmu::faults::Resolver for KernelCopies {
         const RLIMIT_STACK: usize = 3;
         const RLIMIT_MEMLOCK: usize = 8;
         let stack = self.processes.soft_limit(self.pid, RLIMIT_STACK);
-        let lock = if CALL.with(core::cell::Cell::get).1 {
+        let lock = if CALL.with(core::cell::Cell::get).0 {
             u64::MAX
         } else {
             self.processes.soft_limit(self.pid, RLIMIT_MEMLOCK) >> 12
         };
         // What overcommit allows, outside the space's lock, as the
         // instruction's fault weighs it.
-        let admin = CALL.with(core::cell::Cell::get).2;
+        let admin = CALL.with(core::cell::Cell::get).1;
         let total = space.size_pages().map_or(0, |(_, now)| now);
         let overcommit = self.processes.overcommit_of(total, admin);
         space.grow_down(GuestAddr(addr), stack, lock, overcommit)

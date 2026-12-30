@@ -1056,8 +1056,9 @@ fn answer_one(c: &mut Context<'_>, group: &Weak<Group>, event: Event) -> Result<
 }
 
 /// Whether the task is to die (`fatal_signal_pending`): its process has
-/// ended, as a fatal signal ends it as it is sent, a timer's too
-/// ([`crate::ThreadGroup::end_at_send`]).
+/// ended, as a fatal signal ends it as it is sent
+/// ([`crate::ThreadGroup::end_at_send`]), a timer's too
+/// ([`crate::ThreadGroup::timers_end`]).
 pub(crate) fn fatal(c: &Context<'_>) -> bool {
     c.group.status().is_some()
 }

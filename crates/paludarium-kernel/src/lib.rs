@@ -1188,20 +1188,19 @@ impl paludarium_mmu::faults::Sink for Usage {
 const FAULT_ADDRESSES: usize = 4096;
 
 /// While it lives, the calling host thread's kernel accesses that fault are
-/// resolved by a [`userfaultfd::KernelCopies`], with the call's signal mask,
+/// resolved by a [`userfaultfd::KernelCopies`], with the thread's
 /// `CAP_IPC_LOCK` and `CAP_SYS_ADMIN`; then by what was there.
 struct KernelCopies {
     resolver: Option<Arc<dyn paludarium_mmu::faults::Resolver>>,
-    call: (u64, bool, bool),
+    call: (bool, bool),
 }
 impl KernelCopies {
     fn install(
         copies: Arc<userfaultfd::KernelCopies>,
-        mask: u64,
         (ipc_lock, sys_admin): (bool, bool),
     ) -> Self {
         Self {
-            call: userfaultfd::enter_call(mask, ipc_lock, sys_admin),
+            call: userfaultfd::enter_call(ipc_lock, sys_admin),
             resolver: paludarium_mmu::faults::set_resolver(Some(copies)),
         }
     }
@@ -2325,7 +2324,6 @@ impl Kernel {
         };
         KernelCopies::install(
             copies,
-            thread.state.signal_mask,
             (
                 thread.state.credentials.capable(1 << 14),
                 thread.state.credentials.capable(1 << 21),
@@ -2621,8 +2619,8 @@ impl Kernel {
         }
         if let Ok(now) = self.host.clock(paludarium_host::ClockId::Monotonic) {
             self.group.expire_timer_running(&mut thread.state, now);
-            // Which may have ended the process, by SIGKILL at the hard limit of
-            // its CPU time.
+            // Which may have ended the process: by SIGKILL at the hard limit of
+            // its CPU time, or by a timer's signal that is fatal as it is sent.
             if self.group.killed()
                 && let Some(status) = self.group.status()
             {

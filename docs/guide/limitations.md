@@ -3017,7 +3017,17 @@ still follow 7.0 and are moving to master
   `EINTR` without that look, and the thread that waits takes the signal: if it
   is traced, its tracer is told and may cancel the signal, and if it is not,
   the process ends.
-- **A timer's signal that waits, in part**: the waiting signal of a periodic
+- **When a timer's signal is decided, in part**: a timer's signal ends its
+  process as it is sent, as any other, with these differences. The timers
+  that one look finds run out are each decided as if alone, the process's
+  before a thread's and not by their times: so of two that run out for a
+  process asleep in `vfork`, the second ends it though the first waits there,
+  where Linux chooses a thread that sleeps with a signal pending for no
+  other; and one that comes with a timer's `SIGCONT` for a stopped process
+  ends it only as a thread takes it. A signal is also left to the thread that
+  takes it if one of its number waits already where it goes, where Linux does
+  so for a POSIX timer only if that timer's own signal still waits.
+  The waiting signal of a periodic
   timer that was then set anew or disarmed is gone if it is unblocked while
   ignored, where in Linux it ends the process as its action is the default
   again. A timer's `SIGCONT` that comes just as a thread begins the stop of a

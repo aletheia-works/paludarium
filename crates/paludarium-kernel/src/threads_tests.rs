@@ -3349,6 +3349,57 @@ fn a_timers_signal_ends_its_process_if_any_thread_leaves_it_open() {
     }
 }
 
+/// Timers that one look finds run out are each decided as if alone: a
+/// handled signal that is queued first does not keep a fatal one of the
+/// same look from ending the process.
+#[test]
+fn a_timers_fatal_signal_ends_its_process_beside_a_handled_one() {
+    let (group, _threads) = sleepers(&[1]);
+    group.set_action(
+        14,
+        SignalAction {
+            handler: 0x1000,
+            ..SignalAction::default()
+        },
+    );
+    group.set_timer(signals::RealTimer {
+        deadline: Some(10),
+        interval: 0,
+    });
+    let timer = crate::timers::PosixTimer {
+        signal: Some(15),
+        thread: Some(crate::processes::TaskRef::test(1, 1)),
+        deadline: Some(9),
+        ..crate::timers::PosixTimer::default()
+    };
+    group.timers.lock().unwrap().create(timer).unwrap();
+    group.expire_due(10);
+    assert_eq!(group.status(), Some(ExitStatus::Signaled(15)));
+}
+/// A periodic timer's signal that still waits is not sent again, so its
+/// next expiry decides nothing, though the thread blocks it no more: for a
+/// thread and for the process.
+#[test]
+fn a_timers_signal_that_waits_is_not_decided_again() {
+    for thread in [None, Some(crate::processes::TaskRef::test(1, 1))] {
+        let (group, threads) = sleepers(&[1]);
+        let tif = threads[0].0.tif();
+        tif.set_blocked(signals::bit(12));
+        let timer = crate::timers::PosixTimer {
+            signal: Some(12),
+            thread,
+            deadline: Some(10),
+            interval: 10,
+            ..crate::timers::PosixTimer::default()
+        };
+        group.timers.lock().unwrap().create(timer).unwrap();
+        group.expire_due(10);
+        assert_eq!(group.status(), None, "{thread:?}");
+        tif.set_blocked(0);
+        group.expire_due(20);
+        assert_eq!(group.status(), None, "{thread:?}, open at the next expiry");
+    }
+}
 /// The init of a nested PID namespace drops the SIGKILL and the SIGSTOP of a
 /// timer, which no one forces.
 #[test]

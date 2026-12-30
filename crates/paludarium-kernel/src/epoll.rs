@@ -914,7 +914,6 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             }
             c.process.signal_mask = c.mem.read_u64(GuestAddr(a[4])).map_err(|_| Errno::EFAULT)?
                 & !((1 << 8) | (1 << 18));
-            crate::userfaultfd::mask_changed(c.process.signal_mask);
             // Sends from now see the mask (`set_current_blocked`).
             c.group.settle_mask(c.process);
             c.process.wait_own_mask = Some((c.process.signal_mask, old_mask));
@@ -963,7 +962,6 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             c.process.wait_restore_mask = Some(old_mask);
         } else {
             c.process.signal_mask = old_mask;
-            crate::userfaultfd::mask_changed(c.process.signal_mask);
         }
         result
     })();

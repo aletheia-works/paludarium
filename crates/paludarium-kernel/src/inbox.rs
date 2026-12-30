@@ -659,6 +659,7 @@ impl SignalInbox {
         (set, coming as u64)
     }
     /// Whether a signal `picks` picks is queued, without taking it in.
+    #[cfg(test)]
     pub(crate) fn queued_any(&self, picks: impl Fn(&signals::PendingSignal) -> bool) -> bool {
         self.queue
             .lock()

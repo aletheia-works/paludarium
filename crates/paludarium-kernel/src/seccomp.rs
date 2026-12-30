@@ -1153,7 +1153,7 @@ pub(crate) fn notify(c: &mut Context<'_>, notify: &Notify) -> Reply {
 /// Whether the process of `c` has ended, which ends a killable wait
 /// (`fatal_signal_pending`): by a fatal signal too, which ends it as it is
 /// sent ([`crate::ThreadGroup::end_at_send`]), one of a timer that has
-/// expired too.
+/// expired too ([`crate::ThreadGroup::timers_end`]).
 pub(crate) fn fatal_pending(c: &mut Context<'_>) -> bool {
     if let Ok(now) = c.host.clock(paludarium_host::ClockId::Monotonic) {
         c.group.expire_due(now);

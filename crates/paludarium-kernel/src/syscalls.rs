@@ -1951,7 +1951,6 @@ fn sys_rt_sigsuspend(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         let mask = c.mem.read_u64(GuestAddr(a[0])).map_err(|_| Errno::EFAULT)?;
         let old_mask = c.process.signal_mask;
         c.process.signal_mask = mask & !unblockable();
-        crate::userfaultfd::mask_changed(c.process.signal_mask);
         // Sends from now see the mask (`set_current_blocked`).
         c.group.settle_mask(c.process);
         c.process.wait_own_mask = Some((c.process.signal_mask, old_mask));
@@ -2871,7 +2870,6 @@ fn with_wait_mask(
     let old_mask = c.process.signal_mask;
     if let Some(mask) = mask {
         c.process.signal_mask = mask & !unblockable();
-        crate::userfaultfd::mask_changed(c.process.signal_mask);
         // Sends from now see the mask (`set_current_blocked`).
         c.group.settle_mask(c.process);
         c.process.wait_own_mask = Some((c.process.signal_mask, old_mask));
@@ -2882,7 +2880,6 @@ fn with_wait_mask(
             c.process.wait_restore_mask = Some(old_mask);
         } else {
             c.process.signal_mask = old_mask;
-            crate::userfaultfd::mask_changed(c.process.signal_mask);
             // Before what is left of the time is written, which can wait.
             c.group.settle_mask(c.process);
         }

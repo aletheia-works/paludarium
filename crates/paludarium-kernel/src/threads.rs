@@ -185,9 +185,13 @@ impl GroupStops {
     }
 }
 
-/// That [`ThreadGroup::sending`] is held: every step of sending a signal
-/// asks for it, so that none is taken without the lock, or after it is let
-/// go.
+/// That a [`ThreadGroup::sending`] is held. The steps that decide what
+/// becomes of a signal ask for one (`prepare`, `fatal_at_send`,
+/// `end_at_send`, `queue_sent`), so none of them is called with no such lock
+/// held. It does not say whose lock it is, nor that one lock was held from
+/// the first step to the last, and what queues a signal does not ask for it:
+/// those the senders keep to themselves.
+#[must_use = "the lock is let go as this is dropped"]
 pub(crate) struct Sending<'a> {
     _held: std::sync::MutexGuard<'a, ()>,
 }
@@ -1938,7 +1942,9 @@ impl ThreadGroup {
     /// The first steps of sending `signal` to `sent`, for the process or for
     /// that thread `alone`: `prepare_signal` ([`Self::prepare`]), then what
     /// becomes of it ([`Self::end_at_send`]). `None` for one that is not
-    /// sent at all, as it is ignored.
+    /// sent at all, as `prepare` says. For a signal that its sender has
+    /// made already: one that is made here is stamped only after `prepare`
+    /// ([`Self::send`], [`Self::send_own`]).
     fn decide(
         &self,
         sending: &Sending<'_>,
@@ -2090,8 +2096,12 @@ impl ThreadGroup {
     ) {
         let sent = Sent::Itself(tid);
         let sending = self.sending();
+        if !self.prepare(&sending, number, sent) {
+            return;
+        }
+        // Made only now: it is stamped as it is made, after `prepare`.
         let mut signal = signals::PendingSignal::thread(number, 0);
-        if let Ok(Some(Fate::Goes | Fate::Ends)) = self.decide(&sending, &mut signal, sent, true) {
+        if let Ok(Fate::Goes | Fate::Ends) = self.end_at_send(&sending, &mut signal, sent, true) {
             inbox.send_own(process, signal);
         }
     }
@@ -3618,17 +3628,20 @@ impl ThreadGroup {
             .cloned()
             .ok_or(Errno(3))?;
         let sending = self.sending();
-        if number == 0 || inbox.left() || self.drops_as_init(number, false, Sent::Thread(tid)) {
+        if number == 0
+            || inbox.left()
+            || self.drops_as_init(number, false, Sent::Thread(tid))
+            || !self.prepare(&sending, number, Sent::Thread(tid))
+        {
             return Ok(());
         }
+        // Made only now: it is stamped as it is made, after `prepare`.
         let mut signal = signals::PendingSignal {
             sender: Some(sender),
             sender_uid: Some(uid),
             ..signals::PendingSignal::thread(number, -6)
         };
-        let Some(fate) = self.decide(&sending, &mut signal, Sent::Thread(tid), true)? else {
-            return Ok(());
-        };
+        let fate = self.end_at_send(&sending, &mut signal, Sent::Thread(tid), true)?;
         self.queue_sent(&sending, number, fate, || inbox.send_pending(signal))
     }
     pub(crate) fn set_process_inbox(&self, inbox: Arc<SignalInbox>) {

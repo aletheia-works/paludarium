@@ -11026,16 +11026,7 @@ one only with an `--allow-net`.
   and only of a tracee in a ptrace stop, but for `PTRACE_KILL` and
   `PTRACE_INTERRUPT` (`ESRCH`). A task already in a group stop when it is
   attached or seized is made to report that stop to its new tracer, and the
-  call returns once it has. A `PTRACE_INTERRUPT` is kept until the tracee
-  stops for it: one that comes while the tracee is in a stop of another
-  kind has it stop again (`PTRACE_EVENT_STOP`) once that stop is over, and
-  if the stop listens by then (`PTRACE_LISTEN`), once it listens no more.
-  A wait for a file or for a signal (`read`, `poll`, `pause` and the like)
-  that the tracee begins meanwhile ends for it as for a signal, and a call
-  that a signal lets run again runs again after the stop; the waits it
-  does not end are among the limitations. A stop of another kind that
-  begins first takes the interrupt away, and none follows the
-  `PTRACE_EVENT_EXIT` stop.
+  call returns once it has.
 - A traced thread stops for its tracer at every signal it takes but
   `SIGKILL`, ignored ones too, and at a group stop, which a seized task
   reports as `PTRACE_EVENT_STOP` with its siginfo and one attached otherwise

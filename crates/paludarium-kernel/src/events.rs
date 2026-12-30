@@ -446,8 +446,9 @@ mod events_tests {
         c.read(&mut b)?;
         Ok(u64::from_le_bytes(b))
     }
-    /// A wait that only its tracer's kept interrupt ended is one a signal
-    /// ended: the call looks at its file once more, as after any signal.
+    /// An interrupt its tracer asked of a thread counts as a signal pending
+    /// for its wait, and a wait that only it ended is one a signal ended:
+    /// the call looks at its file once more, as after any signal.
     #[test]
     fn a_wait_a_kept_interrupt_ended_is_ended_as_by_a_signal() {
         let host = Arc::new(paludarium_host::testing::RecordingHost::new());
@@ -471,7 +472,9 @@ mod events_tests {
         };
         let receipt = crate::inbox::WakeReceipt::default();
         assert_eq!(ended(&c, &receipt), Ended::Other(Errno(4)));
+        assert!(!task_sigpending(&c));
         kernel.inbox.tif().set_trap(true);
+        assert!(task_sigpending(&c));
         assert_eq!(ended(&c, &receipt), Ended::Signal);
     }
     #[test]

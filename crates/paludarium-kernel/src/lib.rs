@@ -2710,10 +2710,7 @@ impl Kernel {
                             ..given
                         };
                     }
-                    None => {
-                        self.ptrace_trap_kept(thread, &mut restart);
-                        continue;
-                    }
+                    None => continue,
                 }
             }
             let action = thread
@@ -2854,7 +2851,6 @@ impl Kernel {
             restart.number = None;
             restart.seccomp = None;
             delivered = true;
-            self.ptrace_trap_kept(thread, &mut restart);
         }
         if delivered {
             return Next::Resume;

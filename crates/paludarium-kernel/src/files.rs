@@ -10567,11 +10567,6 @@ fn looked_statfs(
         return descriptor_statfs(c, d);
     }
     Ok(if in_proc(p) {
-        // The link of a descriptor that was not found is not there, though
-        // its process may be by now.
-        if is_descriptor_link(c, p) {
-            return Err(Errno::ENOENT);
-        }
         match generated_stat(c, p, true)? {
             // A namespace's link leads to its nsfs file.
             Some((_, device, _)) if device == crate::namespaces::DEVICE => pseudo_fs(NSFS_MAGIC),
@@ -12457,16 +12452,23 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // that file's mount: all of the answer goes by the one look at it,
             // as the number may be another file's at the next.
             let (stats, flags, device) = match linked_descriptor(c, &p)? {
-                // The file goes before the answer is written, which may wait.
+                // This hold of the file goes before the answer is written, which
+                // may wait; an own descriptor is held for the whole call.
                 Some(d) => {
                     let stats = looked_statfs(c, &p, Some(&d))?;
                     let flags = descriptor_statfs_flags(c, &d, &stats);
                     (stats, flags, descriptor_device(c, &d))
                 }
                 None => {
-                    let stats = looked_statfs(c, &p, None)?;
                     // As one in `/dev` leads to `/proc` (`/dev/fd`).
-                    let flags = mount_statfs_flags(c, &stats, &dev_followed(&p, true), false);
+                    let target = dev_followed(&p, true);
+                    // The link of a descriptor that was not found is not
+                    // there, though its process may be by now.
+                    if is_descriptor_link(c, &target) {
+                        return Err(Errno::ENOENT);
+                    }
+                    let stats = looked_statfs(c, &p, None)?;
+                    let flags = mount_statfs_flags(c, &stats, &target, false);
                     (stats, flags, watched_device(c, &p, true))
                 }
             };

@@ -11,8 +11,9 @@
 //!
 //! What a `poll` of many entries keeps while it waits counts too, where Linux
 //! has only the machine's own memory for it: `ENOMEM`, and the process goes on.
-//! Up to 16 KiB of it count past a full limit, as a connection's first bytes
-//! do, so that their reader still learns of them.
+//! A `poll` that keeps no more than 16 KiB in all counts past a full limit, as
+//! a connection's first bytes do, so that their reader still learns of them;
+//! one that keeps more has to fit, all of it.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

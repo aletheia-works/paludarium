@@ -14154,7 +14154,7 @@ mod looks {
         EventAndWork,
         /// A timer's signal that ends the process.
         EventAndFatal,
-        /// `execve` or a tracer.
+        /// A tracer's interruption.
         EventAndInterruption,
         EventSignalAndInterruption,
     }
@@ -14701,9 +14701,10 @@ fn a_poll_of_many_reads_the_first_before_it_asks_for_room() {
         ("nine", 9, array, 9, 3),
         ("all", count as usize, array, count, count.div_ceil(3)),
     ] {
-        // The list of what is watched takes as much again, and no more.
+        // The list of what is watched takes as much again for the entries
+        // that are not switched off, and no more.
         let watched = if answer < 1 << 32 {
-            entries as usize
+            (entries - (entries + 1) / 3) as usize
         } else {
             0
         };

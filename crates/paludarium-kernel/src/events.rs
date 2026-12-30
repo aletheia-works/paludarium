@@ -53,10 +53,10 @@ pub(crate) enum Ended {
     /// the call is not to wait again.
     Interrupted,
     /// By anything else: as the process ends, or the thread for another's
-    /// `execve`, or by an error. The call is not to touch memory then, as a
-    /// thread that would serve its fault may be gone, nor to take a file and
-    /// leave a timer's signal, which ends the process as good as when it was
-    /// sent, blocked again.
+    /// `execve`, or by an error. The call is not to look at its files again
+    /// then, nor to write what they would give: a thread that would serve
+    /// that fault may be gone, and a timer's signal, which ends the process
+    /// as good as when it was sent, is not to be left blocked for a file.
     Other(Errno),
 }
 impl From<Errno> for Ended {

@@ -108,8 +108,9 @@ static const struct { const char *name, *steps; int which, slave, plain, full, s
     /* Another call's answer in the array stays there while this one sleeps. */
     {"array-answer", "v", POLLS, 0, 0, 0, 0, ALONE},
     {"array-answer-pipe", "vp", POLLS, 0, 0, 0, 0, PIPE},
-    /* What the array holds once a signal has ended the process is not compared:
-       Linux looks a last time and writes that, and paludarium does not. */
+    /* What the array holds once a signal that dumps no core has ended the
+       process is not compared: Linux looks a last time and writes that, and
+       paludarium does not. */
     {"interrupted", "Is", PRI | RDNORM | EXCEPT, 0, 0, 0, 0, ALONE},
     {"interrupted-nothing", "I", PRI | RDNORM | EXCEPT, 0, 0, 0, 0, ALONE},
     /* The timer runs out once the terminal has what the wait slept through. A

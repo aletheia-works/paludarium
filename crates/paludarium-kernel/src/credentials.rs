@@ -213,6 +213,15 @@ impl Default for Credentials {
 }
 
 impl Credentials {
+    /// What a file that the thread makes with `mode` is given: its filesystem
+    /// IDs, as `inode_init_owner` takes them.
+    pub(crate) fn makes(&self, mode: u32) -> paludarium_host::New {
+        paludarium_host::New {
+            mode,
+            uid: self.fsuid,
+            gid: self.fsgid,
+        }
+    }
     pub(crate) fn task_ids(&self) -> TaskIds {
         TaskIds {
             uid: self.uid,

@@ -171,12 +171,12 @@ fn a_new_name_with_a_slash_takes_only_a_directory() {
             ),
             (
                 "fifo",
-                fs.make_fifo(&missing, 0o600).map(drop),
+                fs.make_fifo(&missing, 0o600.into()).map(drop),
                 Errno::ENOENT,
             ),
             (
                 "socket",
-                fs.make_socket(&missing, 0o600).map(drop),
+                fs.make_socket(&missing, 0o600.into()).map(drop),
                 Errno::ENOENT,
             ),
         ] {
@@ -614,13 +614,16 @@ mod sparse_limits {
 #[test]
 fn a_socket_file_is_made_once_and_opens_nothing() {
     let fs = MemFs::new();
-    let made = fs.make_socket(b"/s", 0o755).unwrap();
+    let made = fs.make_socket(b"/s", 0o755.into()).unwrap();
     let stat = fs.metadata(b"/s", true).unwrap();
     assert_eq!(stat, made);
     assert_eq!(stat.mode, 0o140755);
     assert_eq!(stat.size, 0);
-    assert_eq!(fs.make_socket(b"/s", 0o755), Err(Errno::EEXIST));
-    assert_eq!(fs.make_socket(b"/missing/s", 0o755), Err(Errno::ENOENT));
+    assert_eq!(fs.make_socket(b"/s", 0o755.into()), Err(Errno::EEXIST));
+    assert_eq!(
+        fs.make_socket(b"/missing/s", 0o755.into()),
+        Err(Errno::ENOENT)
+    );
     assert_eq!(fs.open(b"/s", 0, 0).err(), Some(Errno(6)));
     let entry = fs.read_dir(b"/").unwrap();
     assert!(entry.iter().any(|e| e.name == b"s" && e.kind == 12));
@@ -681,10 +684,13 @@ fn memory_path_finds_a_linked_file_the_guest_reaches() {
 fn an_object_file_holds_its_object_until_its_last_name_goes() {
     let fs = MemFs::new();
     let object: Arc<dyn std::any::Any + Send + Sync> = Arc::new(7u32);
-    let made = fs.make_object(b"/o", 0o640, Arc::clone(&object)).unwrap();
+    let made = fs
+        .make_object(b"/o", 0o640.into(), Arc::clone(&object))
+        .unwrap();
     assert_eq!((made.mode, made.size, made.links), (0o100640, 0, 1));
     assert_eq!(
-        fs.make_object(b"/o", 0o600, Arc::clone(&object)).err(),
+        fs.make_object(b"/o", 0o600.into(), Arc::clone(&object))
+            .err(),
         Some(Errno::EEXIST)
     );
     let held = fs.object(b"/o", false).unwrap().unwrap();

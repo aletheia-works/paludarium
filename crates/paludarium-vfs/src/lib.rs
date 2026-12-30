@@ -1,6 +1,6 @@
 //! Safe in-memory filesystem and the host capability mount boundary.
 #![forbid(unsafe_code)]
-pub use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs};
+pub use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs, New};
 use paludarium_types::Errno;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -355,9 +355,9 @@ pub trait FileSystem: HostFs {
         &self,
         path: &[u8],
         flags: u32,
-        mode: u32,
+        new: New,
     ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
-        Ok((self.open(path, flags, mode)?, None))
+        Ok((self.open_as(path, flags, new)?, None))
     }
     /// [`HostFs::open`], and the device of the mount among [`Self::mounts`]
     /// that the file is on where the open knows it.
@@ -365,9 +365,9 @@ pub trait FileSystem: HostFs {
         &self,
         path: &[u8],
         flags: u32,
-        mode: u32,
+        new: New,
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
-        Ok((self.open(path, flags, mode)?, None))
+        Ok((self.open_as(path, flags, new)?, None))
     }
     /// [`Self::open_on_device`], which asks `hold` between its walk and the open
     /// of what that came to: with the path it ended on, and what tells the file
@@ -376,11 +376,11 @@ pub trait FileSystem: HostFs {
         &self,
         path: &[u8],
         _flags: u32,
-        mode: u32,
+        new: New,
         hold: Hold<'_>,
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
         let flags = hold(path, &|| Err(Errno::EIO))?;
-        self.open_on_device(path, flags, mode)
+        self.open_on_device(path, flags, new)
     }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
     /// mountinfo shows.
@@ -696,6 +696,13 @@ impl Last {
         }
     }
 }
+/// `new` for a file of type `kind`, of which it gives only the other bits.
+fn of_type(kind: u32, new: New) -> New {
+    New {
+        mode: kind | new.mode & 0o7777,
+        ..new
+    }
+}
 impl Tree {
     /// The 4 KiB blocks the files and symbolic links hold, as `statfs`
     /// reports them used: every file's pages, also those of a file unlinked
@@ -741,7 +748,8 @@ impl Tree {
     }
     /// A new inode of `kind`, `ENOSPC` when the file system has no inode
     /// or (for a long symbolic link) page left (`shmem_get_inode`).
-    fn allocate(&mut self, kind: Kind, mode: u32) -> Result<u64, Errno> {
+    /// A node of `kind`, whose type is in the mode of `new`, in no directory yet.
+    fn allocate(&mut self, kind: Kind, new: New) -> Result<u64, Errno> {
         let mtime_ns = i128::from((self.clock)()?);
         let charge = Charge::take(&self.usage, Charge::pages_of(&kind))?;
         let links = if matches!(kind, Kind::Dir(_)) { 2 } else { 1 };
@@ -754,8 +762,8 @@ impl Tree {
             }
             Mutex::new(Node {
                 kind,
-                mode,
-                owner: (0, 0),
+                mode: new.mode,
+                owner: (new.uid, new.gid),
                 xattrs: Default::default(),
                 attributes: 0,
                 links,
@@ -862,7 +870,8 @@ impl Tree {
         }
         Ok((parent, name))
     }
-    fn insert(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<u64, Errno> {
+    /// Makes a file of `kind` at `path`, with the type and the rest of `new`.
+    fn insert(&mut self, path: &[u8], kind: Kind, new: New) -> Result<u64, Errno> {
         let (p, name) = self.parent(path)?;
         let arc = self.node(p)?;
         let mut n = lock(&arc);
@@ -891,7 +900,7 @@ impl Tree {
         if !directory && path.last() == Some(&b'/') {
             return Err(Errno::ENOENT);
         }
-        let id = self.allocate(kind, mode)?;
+        let id = self.allocate(kind, new)?;
         if inherited != 0 {
             lock(&*self.node(id)?).attributes = inherited;
         }
@@ -933,11 +942,11 @@ impl MemFs {
     pub fn make_object(
         &self,
         path: &[u8],
-        mode: u32,
+        new: New,
         object: Arc<dyn std::any::Any + Send + Sync>,
     ) -> Result<FileStat, Errno> {
         let mut t = lock(&self.tree);
-        let id = t.insert(path, Kind::Object(object), 0o100000 | (mode & 0o7777))?;
+        let id = t.insert(path, Kind::Object(object), of_type(0o100000, new))?;
         Ok(lock(&*t.node(id)?).stat(id))
     }
     /// Makes this a BPF file system. A missing name with a dot is `EPERM`
@@ -1099,11 +1108,15 @@ impl MemFs {
             prefix.push(b'/');
             prefix.extend_from_slice(p);
             if t.resolve(&prefix, true) == Err(Errno::ENOENT) {
-                t.insert(&prefix, Kind::Dir(BTreeMap::new()), 0o040755)?;
+                t.insert(&prefix, Kind::Dir(BTreeMap::new()), 0o040755.into())?;
             }
         }
         let contents = Contents::with_bytes(&t.usage, &file.content);
-        let id = t.insert(&path, Kind::File(contents), 0o100000 | (file.mode & 0o7777))?;
+        let id = t.insert(
+            &path,
+            Kind::File(contents),
+            of_type(0o100000, file.mode.into()),
+        )?;
         lock(&*t.node(id)?).mtime_ns = 0;
         Ok(())
     }

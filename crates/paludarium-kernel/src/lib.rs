@@ -3676,6 +3676,8 @@ mod fanotify_tests;
 #[cfg(test)]
 mod keys_tests;
 #[cfg(test)]
+mod new_owner_tests;
+#[cfg(test)]
 mod open_permission_tests;
 #[cfg(test)]
 mod perf_sample_tests;

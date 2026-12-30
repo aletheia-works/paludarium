@@ -3,7 +3,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, Xattrs};
+use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, New, Xattrs};
 use paludarium_types::Errno;
 
 use crate::{FileSystem, HeldMount, MountPin, MountPoint, ReadOnly};
@@ -281,11 +281,20 @@ impl<F: OfFiles> Walks<F> {
     pub fn open(&self, route: &Route, flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         self.walked(route, |fs, path| fs.open(path, flags, mode))
     }
+    /// [`HostFs::open_as`](paludarium_host::HostFs::open_as).
+    pub fn open_as(
+        &self,
+        route: &Route,
+        flags: u32,
+        new: New,
+    ) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.walked(route, |fs, path| fs.open_as(path, flags, new))
+    }
     pub fn walk_end(&self, route: &Route, follow: bool) -> Option<(Vec<u8>, bool)> {
         self.walked(route, |fs, path| fs.walk_end(path, follow))
     }
-    pub fn mkdir(&self, route: &Route, mode: u32) -> Result<(), Errno> {
-        self.walked(route, |fs, path| fs.mkdir(path, mode))
+    pub fn mkdir_as(&self, route: &Route, new: New) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.mkdir_as(path, new))
     }
     pub fn unlink(&self, route: &Route, directory: bool) -> Result<(), Errno> {
         self.walked(route, |fs, path| fs.unlink(path, directory))
@@ -302,19 +311,19 @@ impl<F: OfFiles> Walks<F> {
     pub fn statfs(&self, route: &Route) -> Result<FsStats, Errno> {
         self.walked(route, |fs, path| fs.statfs(path))
     }
-    pub fn make_socket(&self, route: &Route, mode: u32) -> Result<FileStat, Errno> {
-        self.walked(route, |fs, path| fs.make_socket(path, mode))
+    pub fn make_socket(&self, route: &Route, new: New) -> Result<FileStat, Errno> {
+        self.walked(route, |fs, path| fs.make_socket(path, new))
     }
-    pub fn make_fifo(&self, route: &Route, mode: u32) -> Result<FileStat, Errno> {
-        self.walked(route, |fs, path| fs.make_fifo(path, mode))
+    pub fn make_fifo(&self, route: &Route, new: New) -> Result<FileStat, Errno> {
+        self.walked(route, |fs, path| fs.make_fifo(path, new))
     }
     pub fn tmpfile(
         &self,
         route: &Route,
         flags: u32,
-        mode: u32,
+        new: New,
     ) -> Result<Arc<dyn FileHandle>, Errno> {
-        self.walked(route, |fs, path| fs.tmpfile(path, flags, mode))
+        self.walked(route, |fs, path| fs.tmpfile(path, flags, new))
     }
     pub fn with_xattrs(
         &self,
@@ -405,8 +414,8 @@ impl<F: OfFiles> Walks<F> {
     pub fn rename_with(&self, old: &Route, new: &Route, flags: u32) -> Result<(), Errno> {
         self.both((old, new), |fs| fs.rename_with(&old.path, &new.path, flags))
     }
-    pub fn symlink(&self, target: &[u8], route: &Route) -> Result<(), Errno> {
-        self.walked(route, |fs, path| fs.symlink(target, path))
+    pub fn symlink_as(&self, target: &[u8], route: &Route, new: New) -> Result<(), Errno> {
+        self.walked(route, |fs, path| fs.symlink_as(target, path, new))
     }
     pub fn link_file(&self, file: &dyn FileHandle, new: &Route) -> Result<(), Errno> {
         self.walked(new, |fs, path| fs.link_file(file, path))

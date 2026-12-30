@@ -9,7 +9,7 @@
 //! written back by `msync` and when the last mapping of the file goes away
 //! (unmapped, or with the address space of a process that exits or execs).
 use crate::inotify::Notifier;
-use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs};
+use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs, New};
 use paludarium_mmu::{FileSize, MemoryMeter, SharedPages};
 use paludarium_types::{Errno, PAGE_SIZE};
 use paludarium_vfs::{FileSystem, HeldMount, MountPoint};
@@ -1957,7 +1957,7 @@ fn reopened(
     }
     // Another file may have the name by now: a FIFO's open would wait.
     // A link is not the file, whatever it leads to.
-    let (file, on) = fs.open_held(&path, flags | O_NONBLOCK | O_NOFOLLOW, 0)?;
+    let (file, on) = fs.open_held(&path, flags | O_NONBLOCK | O_NOFOLLOW, 0.into())?;
     let device = on.map_or_else(|| fs.device_at(&path, false), |on| on.device);
     let same = device == *number && file.stat()?.inode == stat.inode;
     same.then_some(file).ok_or(error)
@@ -2843,7 +2843,7 @@ impl HostFs for CoherentFs {
     fn root(&self) -> &[u8] {
         self.inner.root()
     }
-    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn open_as(&self, path: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         const O_CREAT: u32 = 0o100;
         const O_EXCL: u32 = 0o200;
         const O_DIRECTORY: u32 = 0o200000;
@@ -2951,12 +2951,10 @@ impl HostFs for CoherentFs {
             .as_deref()
             .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
         let asked = if later { flags & !O_TRUNC } else { flags };
-        let opened = self.inner.open_held(path, asked, mode);
+        let opened = self.inner.open_held(path, asked, new);
         drop(truncating);
         let (inner, mut on) = match opened {
-            Err(Errno::EISDIR) if quiet.is_some() => {
-                self.inner.open_held(path, flags & !3, mode)?
-            }
+            Err(Errno::EISDIR) if quiet.is_some() => self.inner.open_held(path, flags & !3, new)?,
             result => result?,
         };
         let created = matches!(existed, Some(None)) && flags & O_CREAT != 0;
@@ -3030,20 +3028,20 @@ impl HostFs for CoherentFs {
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
         self.metadata_on(path, follow).map(|(stat, _)| stat)
     }
-    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        self.inner.mkdir(path, mode)?;
+    fn mkdir_as(&self, path: &[u8], new: New) -> Result<(), Errno> {
+        self.inner.mkdir_as(path, new)?;
         self.made(path);
         self.caches.notify.created(&*self.inner, path);
         Ok(())
     }
-    fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        let stat = self.inner.make_socket(path, mode)?;
+    fn make_socket(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
+        let stat = self.inner.make_socket(path, new)?;
         self.made_as(path, &stat);
         self.caches.notify.created(&*self.inner, path);
         Ok(stat)
     }
-    fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        let stat = self.inner.make_fifo(path, mode)?;
+    fn make_fifo(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
+        let stat = self.inner.make_fifo(path, new)?;
         self.made_as(path, &stat);
         self.caches.notify.created(&*self.inner, path);
         Ok(stat)
@@ -3069,8 +3067,8 @@ impl HostFs for CoherentFs {
     }
     /// The file's place is the directory's, under the name `#<inode>`
     /// taken away, as Linux's `d_path` names a file `O_TMPFILE` made.
-    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        let inner = self.inner.tmpfile(dir, flags, mode)?;
+    fn tmpfile(&self, dir: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
+        let inner = self.inner.tmpfile(dir, flags, new)?;
         if let Ok(stat) = inner.stat() {
             self.caches
                 .write_hints
@@ -3124,8 +3122,8 @@ impl HostFs for CoherentFs {
         self.caches.notify.linked(&*self.inner, new);
         Ok(())
     }
-    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
-        self.inner.symlink(target, path)?;
+    fn symlink_as(&self, target: &[u8], path: &[u8], new: New) -> Result<(), Errno> {
+        self.inner.symlink_as(target, path, new)?;
         self.made(path);
         self.caches.notify.created(&*self.inner, path);
         Ok(())

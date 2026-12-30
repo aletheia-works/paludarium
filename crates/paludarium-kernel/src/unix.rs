@@ -617,8 +617,7 @@ impl UnixSocket {
         let creds = &c.process.credentials;
         let in_use = |e| if e == Errno::EEXIST { EADDRINUSE } else { e };
         let (walked, full) = crate::files::new_socket_name(c, path.to_vec()).map_err(in_use)?;
-        let parent =
-            crate::permissions::create(c, creds, AT_FDCWD, &walked, false).map_err(in_use)?;
+        crate::permissions::create(c, creds, AT_FDCWD, &walked, false).map_err(in_use)?;
         // A host that makes no socket file refuses it before its name.
         if c.files.fs().metadata(&full, false).is_ok() {
             return Err(EADDRINUSE);
@@ -628,11 +627,8 @@ impl UnixSocket {
         let stat = c
             .files
             .fs()
-            .make_socket(&full, 0o777 & !c.files.umask())
+            .make_socket(&full, creds.makes(0o777 & !c.files.umask()))
             .map_err(in_use)?;
-        if let Some(parent) = parent {
-            crate::permissions::own(c.files, creds, &full, false, &parent);
-        }
         let key = inode(c, &full, stat.inode);
         let mut s = self.lock();
         if self.name.get().is_some() {

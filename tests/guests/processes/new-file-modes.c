@@ -1,6 +1,7 @@
-// The mode and group of what each call makes: in a directory with the
+// The mode, user and group of what each call makes: in a directory with the
 // set-group-ID bit and in one without, by root, by a user of the directory's
-// group and by one outside it, under three umasks.
+// group, by one outside it and by root with another file system user and group,
+// under three umasks.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -9,8 +10,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/fsuid.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -25,7 +29,7 @@ static void need(int good, int line) {
 }
 #define NEED(x) need((x), __LINE__)
 
-static const char *const ways[] = {"open", "openat2", "by a link", "unnamed", "file", "no type", "fifo", "socket", "mkdir"};
+static const char *const ways[] = {"open", "openat2", "by a link", "unnamed", "file", "no type", "fifo", "socket", "mkdir", "symlink", "bind"};
 #define WAYS (sizeof ways / sizeof *ways)
 
 // Makes one thing by `way`, tells its mode and group, and takes it away.
@@ -45,14 +49,24 @@ static void one(unsigned way, mode_t mode) {
     case 5: made = mknod("new", mode, 0); break;
     case 6: made = mknod("new", S_IFIFO | mode, 0); break;
     case 7: made = mknod("new", S_IFSOCK | mode, 0); break;
-    default: made = mkdir("new", mode);
+    case 8: made = mkdir("new", mode); break;
+    case 9: made = symlink("to", "new"); break;
+    default: {
+        struct sockaddr_un name = {AF_UNIX, "new"};
+        int s = socket(AF_UNIX, SOCK_STREAM, 0);
+        NEED(s >= 0);
+        made = bind(s, (struct sockaddr *)&name, sizeof name);
+        int error = errno;
+        close(s);
+        errno = error;
+    }
     }
     if (made < 0) {
         printf(" %s=error %d", ways[way], errno);
         return;
     }
-    NEED(!(fd >= 0 ? fstat(fd, &st) : stat("new", &st)));
-    printf(" %s=%o:%s", ways[way], st.st_mode & 07777, st.st_gid == GROUP ? "directory's" : "own");
+    NEED(!(fd >= 0 ? fstat(fd, &st) : lstat("new", &st)));
+    printf(" %s=%o:%u:%s", ways[way], st.st_mode & 07777, st.st_uid, st.st_gid == GROUP ? "directory's" : "own");
     if (fd >= 0) close(fd);
     if (way == 8)
         NEED(!rmdir("new"));
@@ -61,7 +75,7 @@ static void one(unsigned way, mode_t mode) {
 }
 
 int main(void) {
-    static const char *const callers[] = {"root", "member", "outsider"};
+    static const char *const callers[] = {"root", "member", "outsider", "fsuid"};
     static const mode_t dirs[] = {02777, 0777}, masks[] = {0, 010, 022};
     static const mode_t modes[] = {02775, 02765, 02711, 06755, 02010, 0775, 04755, 07775};
     char top[] = "/tmp/new-file-modes-XXXXXX";
@@ -71,14 +85,18 @@ int main(void) {
     NEED(!mkdir("in", 0777) && !symlink("in/new", "link"));
     for (int d = 0; d < 2; d++) {
         NEED(!chown("in", 0, GROUP) && !chmod("in", dirs[d]));
-        for (int who = 0; who < 3; who++) {
+        for (int who = 0; who < 4; who++) {
             fflush(stdout);
             pid_t pid = fork();
             NEED(pid >= 0);
             if (!pid) {
                 gid_t group = GROUP;
                 NEED(!chdir("in"));
-                if (who)
+                if (who == 3) {
+                    // Each tells the one before.
+                    setfsgid(USER), setfsuid(USER);
+                    NEED(setfsgid(-1) == USER && setfsuid(-1) == USER);
+                } else if (who)
                     NEED(!setgroups(who == 1, &group) && !setresgid(USER, USER, USER) && !setresuid(USER, USER, USER));
                 for (int m = 0; m < 3; m++)
                     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) {

@@ -1,6 +1,6 @@
 use crate::*;
 impl HostFs for MemFs {
-    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn open_as(&self, path: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         if flags & (64 | 65536) == 64 | 65536 {
             return Err(Errno::EINVAL);
         }
@@ -52,7 +52,7 @@ impl HostFs for MemFs {
                             break t.insert(
                                 &target,
                                 Kind::File(contents),
-                                0o100000 | (mode & 0o7777),
+                                of_type(0o100000, new),
                             )?;
                         }
                         Err(e) => return Err(e),
@@ -165,18 +165,18 @@ impl HostFs for MemFs {
             name_max: NAME_MAX as u64,
         })
     }
-    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        lock(&self.tree).insert(path, Kind::Dir(BTreeMap::new()), 0o040000 | (mode & 0o7777))?;
+    fn mkdir_as(&self, path: &[u8], new: New) -> Result<(), Errno> {
+        lock(&self.tree).insert(path, Kind::Dir(BTreeMap::new()), of_type(0o040000, new))?;
         Ok(())
     }
-    fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
+    fn make_socket(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
         let mut t = lock(&self.tree);
-        let id = t.insert(path, Kind::Special, 0o140000 | (mode & 0o7777))?;
+        let id = t.insert(path, Kind::Special, of_type(0o140000, new))?;
         Ok(lock(&*t.node(id)?).stat(id))
     }
-    fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
+    fn make_fifo(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
         let mut t = lock(&self.tree);
-        let id = t.insert(path, Kind::Special, 0o010000 | (mode & 0o7777))?;
+        let id = t.insert(path, Kind::Special, of_type(0o010000, new))?;
         Ok(lock(&*t.node(id)?).stat(id))
     }
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno> {
@@ -223,14 +223,22 @@ impl HostFs for MemFs {
         }
         Ok(())
     }
-    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn tmpfile(&self, dir: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         let mut t = lock(&self.tree);
         let at = t.resolve(dir, true)?;
-        if !matches!(lock(&*t.node(at)?).kind, Kind::Dir(_)) {
-            return Err(Errno::ENOTDIR);
+        let mut new = of_type(0o100000, new);
+        {
+            let dir = t.node(at)?;
+            let dir = lock(&dir);
+            if !matches!(dir.kind, Kind::Dir(_)) {
+                return Err(Errno::ENOTDIR);
+            }
+            if dir.mode & 0o2000 != 0 {
+                new.gid = dir.owner.1;
+            }
         }
         let contents = Contents::new(&t.usage);
-        let id = t.allocate(Kind::File(contents), 0o100000 | (mode & 0o7777))?;
+        let id = t.allocate(Kind::File(contents), new)?;
         // In no directory, so only its open files hold it.
         let node = t.nodes.remove(&id).ok_or(Errno::ENOENT)?;
         {
@@ -312,9 +320,13 @@ impl HostFs for MemFs {
         lock(&arc).links += 1;
         Ok(())
     }
-    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
+    fn symlink_as(&self, target: &[u8], path: &[u8], new: New) -> Result<(), Errno> {
         validate_text(target)?;
-        lock(&self.tree).insert(path, Kind::Symlink(target.to_vec()), 0o120777)?;
+        let link = New {
+            mode: 0o120777,
+            ..new
+        };
+        lock(&self.tree).insert(path, Kind::Symlink(target.to_vec()), link)?;
         Ok(())
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
@@ -497,11 +509,11 @@ impl FileSystem for MemFs {
         &self,
         path: &[u8],
         flags: u32,
-        mode: u32,
+        new: New,
         hold: Hold<'_>,
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
         let same = self.rooted(b"/").ok_or(Errno::EIO)?;
-        same.open_holding(path, flags, mode, hold)
+        same.open_holding(path, flags, new, hold)
     }
     /// The same tree through a [`MountedFs`] with no mounts, which keeps
     /// to `root`.

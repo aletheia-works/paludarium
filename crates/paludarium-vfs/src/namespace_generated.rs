@@ -252,9 +252,9 @@ impl GeneratedFs {
     }
 }
 impl HostFs for GeneratedFs {
-    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn open_as(&self, path: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         match self.backing() {
-            Some(fs) => fs.open(path, flags, mode),
+            Some(fs) => fs.open_as(path, flags, new),
             // The kernel opens each file it has, so it has none by this name.
             None if path != self.0.path.as_slice() => Err(Errno::ENOENT),
             None => self.refused(Errno::EOPNOTSUPP),
@@ -283,9 +283,9 @@ impl HostFs for GeneratedFs {
             Err(Errno::ENOENT)
         }
     }
-    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
+    fn mkdir_as(&self, path: &[u8], new: New) -> Result<(), Errno> {
         match self.backing() {
-            Some(fs) => fs.mkdir(path, mode),
+            Some(fs) => fs.mkdir_as(path, new),
             None => self.refused(Errno::EOPNOTSUPP),
         }
     }
@@ -301,9 +301,9 @@ impl HostFs for GeneratedFs {
             None => self.refused(Errno::EOPNOTSUPP),
         }
     }
-    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
+    fn symlink_as(&self, target: &[u8], path: &[u8], new: New) -> Result<(), Errno> {
         match self.backing() {
-            Some(fs) => fs.symlink(target, path),
+            Some(fs) => fs.symlink_as(target, path, new),
             None => self.refused(Errno::EOPNOTSUPP),
         }
     }
@@ -341,15 +341,15 @@ impl HostFs for GeneratedFs {
             None => self.refused(Errno::ENOSYS),
         }
     }
-    fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
+    fn make_socket(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
         match self.backing() {
-            Some(fs) => fs.make_socket(path, mode),
+            Some(fs) => fs.make_socket(path, new),
             None => self.refused(Errno::EPERM),
         }
     }
-    fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
+    fn make_fifo(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
         match self.backing() {
-            Some(fs) => fs.make_fifo(path, mode),
+            Some(fs) => fs.make_fifo(path, new),
             None => self.refused(Errno::EPERM),
         }
     }

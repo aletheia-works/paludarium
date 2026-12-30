@@ -45,7 +45,7 @@ mod stop_timer;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
 pub use fs::{
-    DirectoryEntry, FileHandle, FileStat, FirstWakes, FsStats, HostFs, Operations, WakeClock,
+    DirectoryEntry, FileHandle, FileStat, FirstWakes, FsStats, HostFs, New, Operations, WakeClock,
     WakeWatchers, WokenQueue, Xattrs, wake_key, wake_stamp, wake_stamp_at,
 };
 #[cfg(not(target_arch = "wasm32"))]

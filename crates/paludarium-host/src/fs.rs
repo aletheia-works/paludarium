@@ -849,6 +849,25 @@ pub trait FileHandle: Send + Sync {
         self.reopen(flags)
     }
 }
+/// What a call gives a file it makes, as the file appears: its permission bits
+/// and the IDs of its maker. In a set-group-ID directory the file takes that
+/// one's group, and a directory its bit, whatever `gid` says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct New {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+/// A file of root's.
+impl From<u32> for New {
+    fn from(mode: u32) -> Self {
+        Self {
+            mode,
+            uid: 0,
+            gid: 0,
+        }
+    }
+}
 pub trait HostFs: Send + Sync {
     /// The directory an absolute path and an absolute symbolic link start
     /// from, and that `..` does not leave: `/`, or the root a process gave
@@ -857,7 +876,13 @@ pub trait HostFs: Send + Sync {
     fn root(&self) -> &[u8] {
         b"/"
     }
-    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno>;
+    /// [`Self::open_as`], where a file it makes is root's.
+    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.open_as(path, flags, mode.into())
+    }
+    /// Opens the file at `path`, which is made as `new` says if it is not there
+    /// and `flags` have `O_CREAT`.
+    fn open_as(&self, path: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno>;
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno>;
     /// Where the walk of `path` ends, its last link followed with `follow`:
     /// the path without symbolic links, and whether the file is there (its
@@ -877,10 +902,19 @@ pub trait HostFs: Send + Sync {
     fn listed_name(&self, _path: &[u8]) -> Option<Vec<u8>> {
         None
     }
-    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno>;
+    /// [`Self::mkdir_as`] of a directory of root's.
+    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
+        self.mkdir_as(path, mode.into())
+    }
+    fn mkdir_as(&self, path: &[u8], new: New) -> Result<(), Errno>;
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno>;
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno>;
-    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno>;
+    /// [`Self::symlink_as`] of a link of root's.
+    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
+        self.symlink_as(target, path, 0o777.into())
+    }
+    /// Makes a symbolic link, whose mode is 0777 whatever `new` says.
+    fn symlink_as(&self, target: &[u8], path: &[u8], new: New) -> Result<(), Errno>;
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno>;
     /// [`Self::readlink`] for a walk that follows the link at `path`, whose
     /// directories are resolved: `ELOOP` where its mount follows none
@@ -904,23 +938,23 @@ pub trait HostFs: Send + Sync {
     fn statfs(&self, _path: &[u8]) -> Result<FsStats, Errno> {
         Err(Errno::ENOSYS)
     }
-    /// `mknod` of a socket (`S_IFSOCK`) at `path`, which must not exist, with
-    /// the permission bits of `mode`, as `bind` of an AF_UNIX socket to a
+    /// `mknod` of a socket (`S_IFSOCK`) at `path`, which must not exist, made
+    /// as `new` says, as `bind` of an AF_UNIX socket to a
     /// path makes one; its status, whose inode the socket is found by.
-    fn make_socket(&self, _path: &[u8], _mode: u32) -> Result<FileStat, Errno> {
+    fn make_socket(&self, _path: &[u8], _new: New) -> Result<FileStat, Errno> {
         Err(Errno::EPERM)
     }
-    /// Makes a FIFO at `path` with the permission bits of `mode`, as
+    /// Makes a FIFO at `path` as `new` says, as
     /// `mknod` with `S_IFIFO` makes one; its status.
-    fn make_fifo(&self, _path: &[u8], _mode: u32) -> Result<FileStat, Errno> {
+    fn make_fifo(&self, _path: &[u8], _new: New) -> Result<FileStat, Errno> {
         Err(Errno::EPERM)
     }
     /// `O_TMPFILE`: a regular file with no name in the directory `dir`,
-    /// with the permission bits of `mode`, opened with `flags`. With no
+    /// made as `new` says, opened with `flags`. With no
     /// `O_EXCL` (`0o200`) a name can be given to it later
     /// ([`Self::link_file`]). A file system that makes none gives
     /// `EOPNOTSUPP`, as Linux's without `tmpfile`.
-    fn tmpfile(&self, _dir: &[u8], _flags: u32, _mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn tmpfile(&self, _dir: &[u8], _flags: u32, _new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         Err(Errno(95))
     }
     /// Gives the open `file`, which has no name, the name `new`, as `linkat`
@@ -1286,13 +1320,13 @@ mod tests {
         }
     }
     impl HostFs for BareFs {
-        fn open(&self, _: &[u8], _: u32, _: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        fn open_as(&self, _: &[u8], _: u32, _: New) -> Result<Arc<dyn FileHandle>, Errno> {
             Ok(Arc::new(BareFile))
         }
         fn metadata(&self, _: &[u8], _: bool) -> Result<FileStat, Errno> {
             Ok(FileStat::default())
         }
-        fn mkdir(&self, _: &[u8], _: u32) -> Result<(), Errno> {
+        fn mkdir_as(&self, _: &[u8], _: New) -> Result<(), Errno> {
             Ok(())
         }
         fn unlink(&self, _: &[u8], _: bool) -> Result<(), Errno> {
@@ -1301,7 +1335,7 @@ mod tests {
         fn link(&self, _: &[u8], _: &[u8]) -> Result<(), Errno> {
             Ok(())
         }
-        fn symlink(&self, _: &[u8], _: &[u8]) -> Result<(), Errno> {
+        fn symlink_as(&self, _: &[u8], _: &[u8], _: New) -> Result<(), Errno> {
             Ok(())
         }
         fn readlink(&self, _: &[u8]) -> Result<Vec<u8>, Errno> {
@@ -1398,9 +1432,9 @@ mod tests {
         assert_eq!(fs.set_mode(b"/a", 0o644), Err(Errno::EPERM));
         assert_eq!(fs.set_owner(b"/a", true, None, None), Err(Errno::EPERM));
         assert_eq!(fs.set_times(b"/a", true, None, Some(1)), Err(Errno::EPERM));
-        assert_eq!(fs.make_socket(b"/s", 0), Err(Errno::EPERM));
-        assert_eq!(fs.make_fifo(b"/p", 0), Err(Errno::EPERM));
-        assert_eq!(fs.tmpfile(b"/", 0, 0).err(), Some(Errno(95))); // EOPNOTSUPP
+        assert_eq!(fs.make_socket(b"/s", 0.into()), Err(Errno::EPERM));
+        assert_eq!(fs.make_fifo(b"/p", 0.into()), Err(Errno::EPERM));
+        assert_eq!(fs.tmpfile(b"/", 0, 0.into()).err(), Some(Errno(95))); // EOPNOTSUPP
         assert_eq!(fs.link_file(&BareFile, b"/f"), Err(Errno::ENOENT));
         let nothing = fs.with_xattrs(b"/a", true, &mut |_| ());
         assert_eq!(nothing, Err(Errno::EOPNOTSUPP));

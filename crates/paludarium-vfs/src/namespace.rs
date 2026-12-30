@@ -2091,7 +2091,7 @@ impl NamespacedFs {
         &self,
         path: &[u8],
         flags: u32,
-        mode: u32,
+        new: New,
     ) -> Result<(Arc<dyn FileHandle>, FoundMount), Errno> {
         const O_CREAT: u32 = 0o100;
         const O_EXCL: u32 = 0o200;
@@ -2126,7 +2126,7 @@ impl NamespacedFs {
         };
         let (let_through, making) = mount.to_make(flags, there)?;
         let file = fs
-            .open(&at, let_through, mode)
+            .open_as(&at, let_through, new)
             .map_err(|error| gone_since(flags, let_through, error))?;
         let file = replaced_since(flags, let_through, file)?;
         let pin = loc.at.is_some().then(|| mount.pin());
@@ -5330,7 +5330,7 @@ impl FileSystem for NamespacedFs {
         &self,
         path: &[u8],
         flags: u32,
-        mode: u32,
+        new: New,
     ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
         const O_CREAT: u32 = 0o100;
         const O_TRUNC: u32 = 0o1000;
@@ -5339,23 +5339,21 @@ impl FileSystem for NamespacedFs {
         let mut making = None;
         let quick = self.quick(&[path], || {
             if flags & (O_CREAT | O_TRUNC) == 0 {
-                return self.view.open_on_device(path, flags, mode);
+                return self.view.open_on_device(path, flags, new);
             }
             let mut let_through = flags;
             // On the mount where the walk of the open itself ended.
-            let opened = self
-                .view
-                .open_holding(path, flags, mode, &mut |end, there| {
-                    let token = &entries[self.table.boot_index(&entries, end)].token;
-                    let mount = HeldMount(Arc::clone(token) as Arc<dyn Pinned>);
-                    // The walk tells then of one that a link leads to in `/dev`.
-                    (let_through, making) =
-                        mount.to_make(flags, there).map_err(|error| match error {
-                            Errno(30) if !self.fast() => Errno::ENOENT,
-                            _ => error,
-                        })?;
-                    Ok(let_through)
-                });
+            let opened = self.view.open_holding(path, flags, new, &mut |end, there| {
+                let token = &entries[self.table.boot_index(&entries, end)].token;
+                let mount = HeldMount(Arc::clone(token) as Arc<dyn Pinned>);
+                // The walk tells then of one that a link leads to in `/dev`.
+                (let_through, making) =
+                    mount.to_make(flags, there).map_err(|error| match error {
+                        Errno(30) if !self.fast() => Errno::ENOENT,
+                        _ => error,
+                    })?;
+                Ok(let_through)
+            });
             let (file, on) =
                 opened.map_err(|error| match gone_since(flags, let_through, error) {
                     Errno(30) if !self.fast() => error,
@@ -5365,7 +5363,7 @@ impl FileSystem for NamespacedFs {
         });
         let Some(opened) = quick else {
             drop(making);
-            let (file, on) = self.open_walked(path, flags, mode)?;
+            let (file, on) = self.open_walked(path, flags, new)?;
             return Ok((file, Some(on)));
         };
         let (file, on) = opened?;
@@ -5505,11 +5503,11 @@ impl HostFs for NamespacedFs {
     fn root(&self) -> &[u8] {
         &self.root
     }
-    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        if let Some(out) = self.quick(&[path], || self.view.open(path, flags, mode)) {
+    fn open_as(&self, path: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
+        if let Some(out) = self.quick(&[path], || self.view.open_as(path, flags, new)) {
             return out;
         }
-        Ok(self.open_walked(path, flags, mode)?.0)
+        Ok(self.open_walked(path, flags, new)?.0)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
         self.metadata_on(path, follow).map(|(stat, _)| stat)
@@ -5530,32 +5528,32 @@ impl HostFs for NamespacedFs {
         let told = !noted.climbed && !(self.below.is_some() && noted.left);
         told.then_some((loc.path, !noted.missing))
     }
-    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        if let Some(out) = self.quick(&[path], || self.view.mkdir(path, mode)) {
+    fn mkdir_as(&self, path: &[u8], new: New) -> Result<(), Errno> {
+        if let Some(out) = self.quick(&[path], || self.view.mkdir_as(path, new)) {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
         let (fs, at) = self.backing(&entries, &loc);
-        fs.mkdir(&at, mode)
+        fs.mkdir_as(&at, new)
     }
-    fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        if let Some(out) = self.quick(&[path], || self.view.make_socket(path, mode)) {
+    fn make_socket(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
+        if let Some(out) = self.quick(&[path], || self.view.make_socket(path, new)) {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
         let (fs, at) = self.backing(&entries, &loc);
-        fs.make_socket(&at, mode)
+        fs.make_socket(&at, new)
     }
-    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        if let Some(out) = self.quick(&[dir], || self.view.tmpfile(dir, flags, mode)) {
+    fn tmpfile(&self, dir: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
+        if let Some(out) = self.quick(&[dir], || self.view.tmpfile(dir, flags, new)) {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, dir, true, false, true)?;
         let (fs, at) = self.backing(&entries, &loc);
-        fs.tmpfile(&at, flags, mode)
+        fs.tmpfile(&at, flags, new)
     }
     fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
         if let Some(out) = self.quick(&[new], || self.view.link_file(file, new)) {
@@ -5567,14 +5565,14 @@ impl HostFs for NamespacedFs {
         fs.link_file(file, &at)
             .inspect(|_| self.spellings().named())
     }
-    fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        if let Some(out) = self.quick(&[path], || self.view.make_fifo(path, mode)) {
+    fn make_fifo(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
+        if let Some(out) = self.quick(&[path], || self.view.make_fifo(path, new)) {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
         let (fs, at) = self.backing(&entries, &loc);
-        fs.make_fifo(&at, mode)
+        fs.make_fifo(&at, new)
     }
     /// A mount point in this namespace is `EBUSY` to `rmdir` and `unlink`,
     /// as Linux's `vfs_rmdir` and `vfs_unlink` find it
@@ -5612,15 +5610,15 @@ impl HostFs for NamespacedFs {
         let (_, b) = self.backing(&entries, &to);
         fs.link(&a, &b).inspect(|()| self.spellings().named())
     }
-    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
-        if let Some(out) = self.quick(&[path], || self.view.symlink(target, path)) {
+    fn symlink_as(&self, target: &[u8], path: &[u8], new: New) -> Result<(), Errno> {
+        if let Some(out) = self.quick(&[path], || self.view.symlink_as(target, path, new)) {
             return out;
         }
         validate_text(target)?;
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
         let (fs, at) = self.backing(&entries, &loc);
-        fs.symlink(target, &at)
+        fs.symlink_as(target, &at, new)
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
         if let Some(out) = self.quick(&[path], || self.view.readlink(path)) {

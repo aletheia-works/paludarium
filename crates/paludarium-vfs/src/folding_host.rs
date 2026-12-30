@@ -1,6 +1,6 @@
 //! For tests here and in the kernel: a host whose directories ignore case,
 //! as macOS and Windows have them, on any host.
-use paludarium_host::{DirectoryEntry, FileHandle, FileStat, HostFs};
+use paludarium_host::{DirectoryEntry, FileHandle, FileStat, HostFs, New};
 use paludarium_types::Errno;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -107,8 +107,8 @@ impl<F: HostFs> Folding<F> {
     }
 }
 impl<F: HostFs> HostFs for Folding<F> {
-    fn open(&self, p: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        self.files.open(&self.listed(p), flags, mode)
+    fn open_as(&self, p: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.files.open_as(&self.listed(p), flags, new)
     }
     fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
         let mut stat = self.files.metadata(&self.listed(p), follow)?;
@@ -126,8 +126,8 @@ impl<F: HostFs> HostFs for Folding<F> {
         self.files.metadata(&listed, false).ok()?;
         (last(&listed) != last(p)).then(|| last(&listed).to_vec())
     }
-    fn mkdir(&self, p: &[u8], mode: u32) -> Result<(), Errno> {
-        self.files.mkdir(&self.listed(p), mode)
+    fn mkdir_as(&self, p: &[u8], new: New) -> Result<(), Errno> {
+        self.files.mkdir_as(&self.listed(p), new)
     }
     fn unlink(&self, p: &[u8], directory: bool) -> Result<(), Errno> {
         let p = self.listed(p);
@@ -136,8 +136,8 @@ impl<F: HostFs> HostFs for Folding<F> {
     fn link(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
         self.files.link(&self.listed(a), &self.listed(b))
     }
-    fn symlink(&self, target: &[u8], p: &[u8]) -> Result<(), Errno> {
-        self.files.symlink(target, &self.listed(p))
+    fn symlink_as(&self, target: &[u8], p: &[u8], new: New) -> Result<(), Errno> {
+        self.files.symlink_as(target, &self.listed(p), new)
     }
     fn readlink(&self, p: &[u8]) -> Result<Vec<u8>, Errno> {
         self.files.readlink(&self.listed(p))

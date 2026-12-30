@@ -9,7 +9,7 @@ mod starts_tests;
 mod tasks;
 pub(crate) use tasks::namespace_of;
 mod xattrs;
-use paludarium_host::{ClockId, FileHandle, FileStat};
+use paludarium_host::{ClockId, FileHandle, FileStat, New};
 use paludarium_mmu::AddressSpace;
 use paludarium_types::{Errno, GuestAddr};
 use paludarium_vfs::{FileSystem, HostFs, MemFs, OfFiles, Route, Walks};
@@ -2837,12 +2837,9 @@ impl Files {
         if crate::permissions::delete(self, creds, AT_FDCWD, b"core", false).is_ok() {
             let _ = self.fs().unlink(&path, false);
         }
-        let parent = crate::permissions::open(self, creds, AT_FDCWD, b"core", FLAGS, None, None)?;
-        let file = self.fs().open(&path, FLAGS, 0o600 & !self.umask())?;
-        if let Some(parent) = parent {
-            crate::permissions::own(self, creds, &path, false, &parent);
-        }
-        Ok(file)
+        crate::permissions::open(self, creds, AT_FDCWD, b"core", FLAGS, None, None)?;
+        let new = creds.makes(0o600 & !self.umask());
+        self.fs().open_as(&path, FLAGS, new)
     }
     /// Whether another thread shares the working directory and umask
     /// (`CLONE_FS`), as Linux's `fs_struct` counts its users.
@@ -4464,8 +4461,8 @@ impl DevNames {
     }
 }
 impl HostFs for DevNames {
-    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        self.fs().open(path, flags, mode)
+    fn open_as(&self, path: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.fs().open_as(path, flags, new)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
         if !dev_held(&[b"/dev", path].concat()) {
@@ -4477,8 +4474,8 @@ impl HostFs for DevNames {
         }
         self.fs().metadata(path, follow)
     }
-    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        self.fs().mkdir(path, mode)
+    fn mkdir_as(&self, path: &[u8], new: New) -> Result<(), Errno> {
+        self.fs().mkdir_as(path, new)
     }
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno> {
         self.fs().unlink(path, directory)
@@ -4486,8 +4483,8 @@ impl HostFs for DevNames {
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
         self.fs().link(old, new)
     }
-    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
-        self.fs().symlink(target, path)
+    fn symlink_as(&self, target: &[u8], path: &[u8], new: New) -> Result<(), Errno> {
+        self.fs().symlink_as(target, path, new)
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
         self.fs().readlink(path)
@@ -4507,14 +4504,14 @@ impl HostFs for DevNames {
     fn statfs(&self, path: &[u8]) -> Result<paludarium_host::FsStats, Errno> {
         self.fs().statfs(path)
     }
-    fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        self.fs().make_socket(path, mode)
+    fn make_socket(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
+        self.fs().make_socket(path, new)
     }
-    fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        self.fs().make_fifo(path, mode)
+    fn make_fifo(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
+        self.fs().make_fifo(path, new)
     }
-    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        self.fs().tmpfile(dir, flags, mode)
+    fn tmpfile(&self, dir: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.fs().tmpfile(dir, flags, new)
     }
     fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
         self.fs().link_file(file, new)
@@ -12262,16 +12259,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 b"" => (raw.clone(), p.clone()),
                 raw => (raw.to_vec(), named.clone()),
             };
-            let created = crate::permissions::create(c, &c.process.credentials, dir, &raw, true)?;
+            crate::permissions::create(c, &c.process.credentials, dir, &raw, true)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
                 landlock_name(c, &p, crate::landlock::MAKE_DIR)?;
             }
             // Its set-user-ID and set-group-ID bits are not the call's to give.
             let mode = mode as u32 & 0o1777 & !c.files.umask();
-            c.files.fs().mkdir(&p, mode)?;
-            if let Some(parent) = created {
-                crate::permissions::own(c.files, &c.process.credentials, &p, false, &parent);
-            }
+            let new = c.process.credentials.makes(mode);
+            c.files.fs().mkdir_as(&p, new)?;
             Ok(0)
         }
         133 | 259 => {
@@ -12360,14 +12355,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Err(error);
             }
             crate::bpf_fs::lookup(c, &p)?;
-            let created = crate::permissions::create(c, &c.process.credentials, dir, &raw, false)?;
+            crate::permissions::create(c, &c.process.credentials, dir, &raw, false)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
                 landlock_name(c, &p, crate::landlock::MAKE_SYM)?;
             }
-            c.files.fs().symlink(&target, &p)?;
-            if let Some(parent) = created {
-                crate::permissions::own(c.files, &c.process.credentials, &p, false, &parent);
-            }
+            let new = c.process.credentials.makes(0o777);
+            c.files.fs().symlink_as(&target, &p, new)?;
             Ok(0)
         }
         89 | 267 => {
@@ -14866,11 +14859,7 @@ pub(crate) fn open_with(
                 }
                 Ok((PathOnly::of(file, flags), path))
             });
-            let opened = opened.inspect(|_| {
-                if let Some(parent) = created {
-                    crate::permissions::own(c.files, &c.process.credentials, &p, true, &parent);
-                }
-            })?;
+            let opened = opened?;
             // `do_dentry_open`: `O_DIRECT` without `FMODE_CAN_ODIRECT` is
             // refused once the file is open (a FIFO too, unlike
             // `F_SETFL`), so a file it created stays, with no `IN_OPEN`.
@@ -16308,14 +16297,8 @@ fn open_tmpfile(
     crate::permissions::permission(&c.process.credentials, &dir, MAY_WRITE | MAY_EXEC)?;
     let mode = crate::permissions::new_mode(&c.process.credentials, &dir, mode);
     let mode = mode & 0o7777 & !c.files.umask();
-    let file = c.files.fs().tmpfile(p, flags, mode)?;
-    let creds = &c.process.credentials;
-    let group = if dir.mode & 0o2000 != 0 {
-        dir.gid
-    } else {
-        creds.fsgid
-    };
-    let _ = crate::inotify::unnoticed(|| file.set_owner(Some(creds.fsuid), Some(group)));
+    let new = c.process.credentials.makes(mode);
+    let file = c.files.fs().tmpfile(p, flags, new)?;
     let mut path = p.to_vec();
     if path.last() != Some(&b'/') {
         path.push(b'/');
@@ -17088,7 +17071,8 @@ fn open_path(
         }
         let open = |c: &mut Context<'_>| {
             crate::leases::breaking(c, flags, |c| {
-                c.files.fs().open(p, flags, mode & !c.files.umask())
+                let new = c.process.credentials.makes(mode & !c.files.umask());
+                c.files.fs().open_as(p, flags, new)
             })
         };
         match emptying(c, flags, open, Some(p)) {
@@ -21231,13 +21215,13 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
     let permissions = created.as_ref().map_or(mode, |parent| {
         crate::permissions::new_mode(&c.process.credentials, parent, mode)
     });
-    let permissions = permissions & 0o7777 & !c.files.umask();
+    let new = (c.process.credentials).makes(permissions & 0o7777 & !c.files.umask());
     match kind {
         0o010000 => {
-            c.files.fs().make_fifo(&p, permissions)?;
+            c.files.fs().make_fifo(&p, new)?;
         }
         0o140000 => {
-            c.files.fs().make_socket(&p, permissions)?;
+            c.files.fs().make_socket(&p, new)?;
         }
         _ => {
             // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW: a new empty file.
@@ -21245,12 +21229,9 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
             crate::inotify::unopened(|| {
                 c.files
                     .fs()
-                    .open(&p, 0o1 | 0o100 | 0o200 | 0o400000, permissions)
+                    .open_as(&p, 0o1 | 0o100 | 0o200 | 0o400000, new)
             })?;
         }
-    }
-    if let Some(parent) = created {
-        crate::permissions::own(c.files, &c.process.credentials, &p, false, &parent);
     }
     Ok(())
 }

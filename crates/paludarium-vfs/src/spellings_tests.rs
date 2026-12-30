@@ -1033,7 +1033,7 @@ fn mounts_from_start_up_are_found_in_any_order() {
             assert_eq!(mounts.len(), all, "{how}");
             for m in &mounts {
                 let file = joined(&m.path, b"/mark");
-                let (_, on) = lower.open_on_device(&file, 0o102, 0o644).unwrap();
+                let (_, on) = lower.open_on_device(&file, 0o102, 0o644.into()).unwrap();
                 assert_eq!(on, Some(m.device), "{how}: {}", m.path.escape_ascii());
                 assert_eq!(lower.device(&file), m.device, "{how}");
                 assert!(m.parent == 1 || m.parent == 21, "{how}");

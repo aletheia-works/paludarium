@@ -108,7 +108,7 @@ fn every_call_below_a_cover_is_of_the_covered_mount() {
         let under = fs.held_mount(b"/a", true).unwrap().unique();
         let below = Walks::new(Arc::clone(&fs) as _).at(&dir);
         let of = |fs: &dyn FileSystem| {
-            let (file, on) = fs.open_held(FILE, 0, 0).unwrap();
+            let (file, on) = fs.open_held(FILE, 0, 0.into()).unwrap();
             let at = |held: Option<HeldMount>| held.unwrap().unique();
             (
                 [
@@ -237,10 +237,10 @@ fn a_mount_made_read_only_is_so_for_what_is_opened_on_it() {
                 assert_eq!(fs.mount_writer(FILE, true).err(), expected);
                 let held = fs.held_mount(FILE, true).unwrap();
                 assert_eq!(held.writer().err(), expected);
-                let (_, on) = fs.open_held(FILE, RDWR, 0).unwrap();
+                let (_, on) = fs.open_held(FILE, RDWR, 0.into()).unwrap();
                 assert_eq!(on.unwrap().mount.writer().err(), expected);
                 // One that makes a file.
-                let made = fs.open_held(b"/a/dir/made", 0o102, 0o600);
+                let made = fs.open_held(b"/a/dir/made", 0o102, 0o600.into());
                 assert_eq!(made.err(), expected, "{bind} {under}");
             }
         }
@@ -262,7 +262,7 @@ fn an_open_that_may_make_its_file_finds_or_makes_it_below_the_cover() {
             assert_eq!(text(&walks, &place).as_deref(), before);
             let (file, on) = walks
                 .at(&place)
-                .open_held(&place, CREAT_RDWR, 0o600)
+                .open_held(&place, CREAT_RDWR, 0o600.into())
                 .unwrap();
             let on = on.map(|on| on.mount.unique());
             assert_eq!(on, fs.held_mount(b"/a", true).map(|on| on.unique()));

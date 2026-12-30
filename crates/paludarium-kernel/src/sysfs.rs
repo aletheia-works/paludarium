@@ -25,7 +25,7 @@ mod cpu;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs};
+use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs, New};
 use paludarium_types::Errno;
 use paludarium_vfs::{GeneratedSuper, WeakGeneratedSuper};
 
@@ -411,7 +411,7 @@ impl SysFs {
 }
 
 impl HostFs for SysFs {
-    fn open(&self, path: &[u8], flags: u32, _mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn open_as(&self, path: &[u8], flags: u32, _: New) -> Result<Arc<dyn FileHandle>, Errno> {
         let Some((node, cpus)) = self.at(path) else {
             // kernfs makes no file an open asks for.
             return Err(if flags & O_CREAT != 0 {
@@ -449,7 +449,7 @@ impl HostFs for SysFs {
             .map(|(node, cpus)| self.changes.shown(node_stat(node, cpus, self.started)))
             .ok_or(Errno::ENOENT)
     }
-    fn mkdir(&self, path: &[u8], _: u32) -> Result<(), Errno> {
+    fn mkdir_as(&self, path: &[u8], _: New) -> Result<(), Errno> {
         Err(self.made(path, Errno::EOPNOTSUPP))
     }
     fn unlink(&self, path: &[u8], _: bool) -> Result<(), Errno> {
@@ -459,7 +459,7 @@ impl HostFs for SysFs {
     fn link(&self, _: &[u8], path: &[u8]) -> Result<(), Errno> {
         Err(self.made(path, Errno::EPERM))
     }
-    fn symlink(&self, _: &[u8], path: &[u8]) -> Result<(), Errno> {
+    fn symlink_as(&self, _: &[u8], path: &[u8], _: New) -> Result<(), Errno> {
         Err(self.made(path, Errno::EPERM))
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {

@@ -127,17 +127,21 @@ impl MemFs {
                     }
                     None => {
                         t.place(path)?;
-                        t.insert(path, Kind::Dir(BTreeMap::new()), 0o040000 | entry.mode)?;
+                        t.insert(
+                            path,
+                            Kind::Dir(BTreeMap::new()),
+                            (0o040000 | entry.mode).into(),
+                        )?;
                     }
                 },
                 EntryKind::File(content) => {
                     t.place(path)?;
                     let contents = Contents::with_bytes(&t.usage, content);
-                    t.insert(path, Kind::File(contents), 0o100000 | entry.mode)?;
+                    t.insert(path, Kind::File(contents), (0o100000 | entry.mode).into())?;
                 }
                 EntryKind::Symlink(target) => {
                     t.place(path)?;
-                    t.insert(path, Kind::Symlink(target.clone()), 0o120777)?;
+                    t.insert(path, Kind::Symlink(target.clone()), 0o120777.into())?;
                 }
                 EntryKind::HardLink(old) => {
                     t.place(path)?;

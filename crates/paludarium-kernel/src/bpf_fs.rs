@@ -140,22 +140,8 @@ pub(crate) fn pin(
     if let Some(parent) = &found.parent {
         crate::permissions::may_create(creds, parent)?;
     }
-    let mode = 0o600 & !c.files.umask();
-    at.fs.make_object(&at.path, mode, object)?;
-    if let Some(parent) = &found.parent {
-        crate::permissions::own(c.files, creds, &p, false, parent);
-    } else {
-        let group = c
-            .files
-            .fs()
-            .metadata(&split(&p).0, true)
-            .ok()
-            .filter(|d| d.mode & 0o2000 == 0)
-            .map(|_| creds.fsgid);
-        let _ = crate::inotify::unnoticed(|| {
-            c.files.fs().set_owner(&p, false, Some(creds.fsuid), group)
-        });
-    }
+    let new = creds.makes(0o600 & !c.files.umask());
+    at.fs.make_object(&at.path, new, object)?;
     c.files.caches.notify.created(&*c.files.namespaced(), &p);
     Ok(0)
 }

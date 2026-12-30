@@ -343,7 +343,7 @@ impl FileSystem for MountedFs {
         &self,
         p: &[u8],
         f: u32,
-        m: u32,
+        m: New,
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
         self.open_holding(p, f, m, &mut |_, _| Ok(f))
     }
@@ -351,14 +351,14 @@ impl FileSystem for MountedFs {
         &self,
         p: &[u8],
         f: u32,
-        m: u32,
+        m: New,
         hold: Hold<'_>,
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
         let (p, there) = self.opening(p, f)?;
         let f = hold(&p, &|| there.then(|| self.raw_metadata(&p)).transpose())?;
         let device = self.device_of(&p);
         let (_, fs, p) = self.route(&p)?;
-        Ok((fs.open(&p, f, m)?, Some(device)))
+        Ok((fs.open_as(&p, f, m)?, Some(device)))
     }
     fn file_itself(&self, p: &[u8], follow: bool) -> Option<KeptFile> {
         let p = self.resolve(p, follow, false).ok()?;
@@ -380,7 +380,7 @@ impl HostFs for MountedFs {
     fn root(&self) -> &[u8] {
         &self.root
     }
-    fn open(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn open_as(&self, p: &[u8], f: u32, m: New) -> Result<Arc<dyn FileHandle>, Errno> {
         self.open_on_device(p, f, m).map(|(file, _)| file)
     }
     fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
@@ -397,17 +397,17 @@ impl HostFs for MountedFs {
         let (_, fs, p) = self.route(p).ok()?;
         (p != b".").then(|| fs.listed_name(&p))?
     }
-    fn mkdir(&self, p: &[u8], m: u32) -> Result<(), Errno> {
+    fn mkdir_as(&self, p: &[u8], m: New) -> Result<(), Errno> {
         let p = self.resolve(p, false, true)?;
         let (_, fs, p) = self.route(&p)?;
-        fs.mkdir(&p, m)
+        fs.mkdir_as(&p, m)
     }
-    fn make_socket(&self, p: &[u8], m: u32) -> Result<FileStat, Errno> {
+    fn make_socket(&self, p: &[u8], m: New) -> Result<FileStat, Errno> {
         let p = self.resolve(p, false, true)?;
         let (_, fs, p) = self.route(&p)?;
         fs.make_socket(&p, m)
     }
-    fn tmpfile(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn tmpfile(&self, p: &[u8], f: u32, m: New) -> Result<Arc<dyn FileHandle>, Errno> {
         let p = self.resolve(p, true, false)?;
         let (_, fs, p) = self.route(&p)?;
         fs.tmpfile(&p, f, m)
@@ -417,7 +417,7 @@ impl HostFs for MountedFs {
         let (_, fs, new) = self.route(&new)?;
         fs.link_file(file, &new)
     }
-    fn make_fifo(&self, p: &[u8], m: u32) -> Result<FileStat, Errno> {
+    fn make_fifo(&self, p: &[u8], m: New) -> Result<FileStat, Errno> {
         let p = self.resolve(p, false, true)?;
         let (_, fs, p) = self.route(&p)?;
         fs.make_fifo(&p, m)
@@ -443,12 +443,12 @@ impl HostFs for MountedFs {
         }
         fs.link(&a, &b)
     }
-    fn symlink(&self, target: &[u8], p: &[u8]) -> Result<(), Errno> {
+    fn symlink_as(&self, target: &[u8], p: &[u8], new: New) -> Result<(), Errno> {
         validate_text(target)?;
         let p = self.resolve(p, false, true)?;
         let (i, fs, relative) = self.route(&p)?;
         if i == self.mounts.len() {
-            return fs.symlink(target, &relative);
+            return fs.symlink_as(target, &relative, new);
         }
         let root = &self.mounts[i].0;
         let stored = if target[0] != b'/' {
@@ -479,7 +479,7 @@ impl HostFs for MountedFs {
         } else {
             b".paludarium-guest-namespace-target".to_vec()
         };
-        fs.symlink(&stored, &relative)?;
+        fs.symlink_as(&stored, &relative, new)?;
         let inode = fs.metadata(&relative, false)?.inode;
         lock(&self.targets).insert((i, inode), target.to_vec());
         Ok(())
@@ -1068,10 +1068,12 @@ mod mount_tests {
                 Some(found.unwrap().device)
             };
             for (path, point) in [("/f", "/"), ("/a/f", "/a"), ("/longer/f", "/longer")] {
-                let (_, on) = fs.open_on_device(path.as_bytes(), 0o102, 0o600).unwrap();
+                let (_, on) = fs
+                    .open_on_device(path.as_bytes(), 0o102, 0o600.into())
+                    .unwrap();
                 assert_eq!(on, at(point.as_bytes()), "{path} {rooted}");
             }
-            let (_, on) = fs.open_on_device(b"/l", 0, 0).unwrap();
+            let (_, on) = fs.open_on_device(b"/l", 0, 0.into()).unwrap();
             assert_eq!(on, at(b"/longer"), "{rooted}");
         }
     }

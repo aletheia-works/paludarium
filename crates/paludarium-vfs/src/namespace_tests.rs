@@ -728,14 +728,16 @@ fn an_open_tells_the_mount_its_own_way_led_to() {
     fs.symlink(b"/tmp/b/made", b"/tmp/l").unwrap();
     let id = fs.mount_id(b"/tmp/b");
     for (path, flags) in [(&b"/tmp/l"[..], 0o102), (b"/tmp/b/made", 0), (b"/tmp/b", 0)] {
-        let (_, on) = fs.open_held(path, flags, 0o600).unwrap();
+        let (_, on) = fs.open_held(path, flags, 0o600.into()).unwrap();
         let on = on.unwrap();
         fs.bind(b"/tmp/m", b"/tmp/b", false).unwrap();
         assert_ne!(fs.held_mount(b"/tmp/b", true).unwrap().id(), id);
         assert_eq!((on.mount.id(), on.pin.is_some()), (id, true));
         fs.umount(fs.target(b"/tmp/b").unwrap().id, false).unwrap();
     }
-    let (_, on) = fs.open_held(b"/tmp/l", 0o400000 | 0o10000000, 0).unwrap();
+    let (_, on) = fs
+        .open_held(b"/tmp/l", 0o400000 | 0o10000000, 0.into())
+        .unwrap();
     let on = on.unwrap();
     assert_eq!(
         (on.mount.id(), on.pin.is_some()),
@@ -1348,7 +1350,7 @@ fn an_open_makes_a_file_where_a_link_leads_from_a_read_only_mount() {
     assert!(fs.fast_for(b"/tmp/link") && !fs.fast());
     let root = fs.target(b"/").unwrap().id;
     fs.reconfigure_mount(root, mount_flags::READONLY).unwrap();
-    let error = |path: &[u8]| fs.open_held(path, MAKE, 0o600).err();
+    let error = |path: &[u8]| fs.open_held(path, MAKE, 0o600.into()).err();
     assert_eq!(error(b"/tmp/own"), Some(Errno(30)));
     assert_eq!(error(b"/tmp/link"), None);
     assert!(fs.metadata(b"/dev/shm/new", true).is_ok());
@@ -1471,7 +1473,8 @@ fn a_read_only_mount_refuses_only_what_a_writable_one_makes() {
         let cases: Vec<_> = names.flat_map(|n| ways.map(|w| (n.clone(), w))).collect();
         let open = |(name, way): &(String, u32)| {
             let path = format!("{at}/{name}");
-            fs.open_held(path.as_bytes(), CREAT | way, 0o600).err()
+            fs.open_held(path.as_bytes(), CREAT | way, 0o600.into())
+                .err()
         };
         let mut made = 0;
         let wanted: Vec<_> = (cases.iter())
@@ -1746,7 +1749,7 @@ fn an_open_stays_on_the_mount_it_took_write_access_to() {
         super::BETWEEN.with(|between| {
             *between.borrow_mut() = Some(Box::new(move || lower.rename(other, b"/l").unwrap()));
         });
-        let (file, on) = fs.open_held(b"/l", flags, 0o600).unwrap();
+        let (file, on) = fs.open_held(b"/l", flags, 0o600.into()).unwrap();
         assert!(super::BETWEEN.with(|between| between.borrow().is_none()));
         let left = if flags & 0o1000 == 0 { 4 } else { 0 };
         assert_eq!(file.stat().unwrap().size, left, "{flags:o}");
@@ -1768,7 +1771,7 @@ fn a_file_put_in_place_of_a_socket_is_not_opened_to_empty_it() {
             fs.mount(b"/tmp/a", tmpfs(0)).unwrap();
             fs.bind(b"/tmp/a", b"/tmp/b", false).unwrap();
         }
-        fs.make_socket(b"/tmp/a/f", 0o600).unwrap();
+        fs.make_socket(b"/tmp/a/f", 0o600.into()).unwrap();
         fs.open(b"/tmp/a/g", 0o101, 0o600)
             .unwrap()
             .write(b"text")
@@ -1791,7 +1794,7 @@ fn a_file_put_in_place_of_a_socket_is_not_opened_to_empty_it() {
                 }
             }));
         });
-        let opened = fs.open_held(seen, 0o1000, 0).map(|_| ());
+        let opened = fs.open_held(seen, 0o1000, 0.into()).map(|_| ());
         assert!(super::BETWEEN.with(|between| between.borrow().is_none()));
         assert_eq!(opened, Err(EROFS), "{bound}");
         assert_eq!(fs.metadata(seen, false).unwrap().size, 4, "{bound}");

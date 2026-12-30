@@ -948,18 +948,18 @@ struct Midway {
 }
 
 impl paludarium_vfs::HostFs for Midway {
-    fn open(
+    fn open_as(
         &self,
         path: &[u8],
         flags: u32,
-        mode: u32,
+        new: paludarium_host::New,
     ) -> Result<Arc<dyn paludarium_host::FileHandle>, Errno> {
         if path == self.path
             && let Some(during) = self.during.lock().unwrap().take()
         {
             during();
         }
-        self.inner.open(path, flags, mode)
+        self.inner.open_as(path, flags, new)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<paludarium_host::FileStat, Errno> {
         self.inner.metadata(path, follow)
@@ -967,8 +967,8 @@ impl paludarium_vfs::HostFs for Midway {
     fn statfs(&self, path: &[u8]) -> Result<paludarium_host::FsStats, Errno> {
         self.inner.statfs(path)
     }
-    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        self.inner.mkdir(path, mode)
+    fn mkdir_as(&self, path: &[u8], new: paludarium_host::New) -> Result<(), Errno> {
+        self.inner.mkdir_as(path, new)
     }
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno> {
         self.inner.unlink(path, directory)
@@ -976,8 +976,13 @@ impl paludarium_vfs::HostFs for Midway {
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
         self.inner.link(old, new)
     }
-    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
-        self.inner.symlink(target, path)
+    fn symlink_as(
+        &self,
+        target: &[u8],
+        path: &[u8],
+        new: paludarium_host::New,
+    ) -> Result<(), Errno> {
+        self.inner.symlink_as(target, path, new)
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
         self.inner.readlink(path)
@@ -1052,13 +1057,13 @@ fn at(path: &[u8]) -> Vec<u8> {
 }
 
 impl paludarium_vfs::HostFs for Disk {
-    fn open(
+    fn open_as(
         &self,
         path: &[u8],
         flags: u32,
-        mode: u32,
+        new: paludarium_host::New,
     ) -> Result<Arc<dyn paludarium_host::FileHandle>, Errno> {
-        self.0.open(&at(path), flags, mode)
+        self.0.open_as(&at(path), flags, new)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<paludarium_host::FileStat, Errno> {
         self.0.metadata(&at(path), follow)
@@ -1070,8 +1075,8 @@ impl paludarium_vfs::HostFs for Disk {
             ..self.0.statfs(&at(path))?
         })
     }
-    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        self.0.mkdir(&at(path), mode)
+    fn mkdir_as(&self, path: &[u8], new: paludarium_host::New) -> Result<(), Errno> {
+        self.0.mkdir_as(&at(path), new)
     }
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno> {
         self.0.unlink(&at(path), directory)
@@ -1079,8 +1084,13 @@ impl paludarium_vfs::HostFs for Disk {
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
         self.0.link(&at(old), &at(new))
     }
-    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
-        self.0.symlink(target, &at(path))
+    fn symlink_as(
+        &self,
+        target: &[u8],
+        path: &[u8],
+        new: paludarium_host::New,
+    ) -> Result<(), Errno> {
+        self.0.symlink_as(target, &at(path), new)
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
         self.0.readlink(&at(path))
@@ -1091,8 +1101,12 @@ impl paludarium_vfs::HostFs for Disk {
     fn read_dir(&self, path: &[u8]) -> Result<Vec<paludarium_host::DirectoryEntry>, Errno> {
         self.0.read_dir(&at(path))
     }
-    fn make_fifo(&self, path: &[u8], mode: u32) -> Result<paludarium_host::FileStat, Errno> {
-        self.0.make_fifo(&at(path), mode)
+    fn make_fifo(
+        &self,
+        path: &[u8],
+        new: paludarium_host::New,
+    ) -> Result<paludarium_host::FileStat, Errno> {
+        self.0.make_fifo(&at(path), new)
     }
 }
 

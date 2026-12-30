@@ -1150,10 +1150,9 @@ fn follows(flags: u32) -> bool {
 /// `open`'s checks (`may_open`, `may_o_create`): reading or writing the
 /// file it opens, as its access mode and `O_TRUNC` ask, or writing and
 /// searching the directory a new file goes into. Returns that directory's
-/// status when the call creates the file, which then takes the thread's
-/// owner ([`own`]). `looked_up` is a path the call has looked up already, as
-/// this open follows it, with the file there, if any. `makes` is where the
-/// walk ended if it found no file there, past any links: the name of the file
+/// status when the call creates the file, for its mode ([`new_mode`]).
+/// `looked_up` is a path the call has looked up already, as this open follows
+/// it, with the file there, if any. `makes` is where the walk ended if it found no file there, past any links: the name of the file
 /// the call makes.
 pub(crate) fn open(
     at: &(impl Walked + ?Sized),
@@ -1283,7 +1282,7 @@ fn open_writable(
 /// name that is not there yet goes into a directory on a mount that is
 /// not read-only (`EROFS`), which the thread may write and search (one
 /// that is is EEXIST, which the call finds). Returns that directory's
-/// status, for the new file's owner ([`own`]).
+/// status, for the new file's mode ([`new_mode`]).
 pub(crate) fn create(
     at: &(impl Walked + ?Sized),
     creds: &Credentials,
@@ -1302,23 +1301,6 @@ pub(crate) fn create(
         (Some(parent), None) => may_create(creds, &parent).map(|()| Some(parent)),
         _ => Ok(None),
     }
-}
-
-/// Makes a file the thread just made at `path` its own: its filesystem
-/// user ID, and its filesystem group ID unless the directory `parent` is
-/// set-group-ID, whose group the file already took. In a mounted host
-/// directory these are kept for the run, not on the host file.
-pub(crate) fn own(
-    files: &Files,
-    creds: &Credentials,
-    path: &Route,
-    follow: bool,
-    parent: &FileStat,
-) {
-    let group = (parent.mode & 0o2000 == 0).then_some(creds.fsgid);
-    // Linux gives the inode its owner as it makes it: no `IN_ATTRIB`.
-    let _ =
-        crate::inotify::unnoticed(|| files.fs().set_owner(path, follow, Some(creds.fsuid), group));
 }
 
 /// `unlink` and `rmdir` (`directory`): a directory on a mount that is not

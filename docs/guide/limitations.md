@@ -605,9 +605,10 @@ still follow 7.0 and are moving to master
   where Linux gives `EACCES`. A process that is not dumpable opens its own
   `/proc/self/ns`, where Linux refuses it (`EACCES`). All of these are being
   implemented.
-  A directory of `/sys` that is open, once its mount was read-only and is
-  detached, is not asked by its descriptor's link in an open to write: that is
-  `ENXIO`, where Linux gives `EISDIR`; this is being implemented.
+  A directory of `/sys` that is open, once its mount was read-only and a file
+  system of another kind covers it or it is detached, is not asked by its
+  descriptor's link in an open to write: that is `ENXIO`, where Linux gives
+  `EISDIR`; this is being implemented.
 - **Access and change times**: `stat` and `statx` give 0 for both, whatever
   the file and its file system, a mounted host directory's too: neither
   `utimensat`, a read nor a change of the file's bytes, mode or owner shows

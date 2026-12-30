@@ -228,3 +228,20 @@ fn a_detached_sys_directory_is_asked_by_its_link() {
     assert_eq!(own[..6], by_path[..6]);
     assert_eq!(own[7], by_path[7]);
 }
+
+/// The same once a file system of another kind covers it; one of its own kind
+/// leaves the opens to write as they were by the path
+/// ([`a_link_of_a_descriptor_asks_the_mount_it_was_opened_on`]).
+#[test]
+fn a_sys_directory_below_another_file_system_is_asked_by_its_link() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/r", [0o755, 0]), 0);
+    mount(&mut e, "sysfs", true);
+    let by_path = changes(&mut e, "/tmp/r/");
+    let fd = e.on(OPEN, "/tmp/r/", [0, 0]);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(e.mount("/tmp/r", 0), 0);
+    let own = changes(&mut e, &format!("/proc/self/fd/{fd}"));
+    assert_eq!(own[..6], by_path[..6]);
+    assert_eq!(own[7], by_path[7]);
+}

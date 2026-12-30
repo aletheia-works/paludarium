@@ -489,12 +489,16 @@ fn a_fifo_takes_the_time_of_a_write_by_the_writers_mount() {
 /// whatever becomes of the mount meanwhile.
 #[test]
 fn a_second_bind_leaves_no_file() {
-    // With and without a mount made since start-up.
-    for dir in ["/tmp/m", "/dev", "/tmp"] {
-        let mut e = Env::new();
+    // On a mount made since start-up, on `/dev`, and with no mount made since.
+    for (dir, on, bare) in [
+        ("/tmp/m", "/tmp/m", false),
+        ("/dev", "/dev", false),
+        ("/tmp", "/", true),
+    ] {
+        let mut e = if bare { Env::bare() } else { Env::new() };
         let fd = e.call(SOCKET, [1, 1, 0, 0, 0]) as u64;
         assert_eq!(bound(&mut e, fd, &format!("{dir}/one")), 0);
-        let told = read_only_between(&e, dir);
+        let told = read_only_between(&e, on);
         assert_eq!(bound(&mut e, fd, &format!("{dir}/two")), -22, "{dir}");
         assert_eq!(*told.lock().unwrap(), EBUSY, "{dir}");
         assert_eq!(e.stat(&format!("{dir}/two")), -2, "{dir}");

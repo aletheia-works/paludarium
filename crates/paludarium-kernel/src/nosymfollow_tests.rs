@@ -70,23 +70,7 @@ impl Env {
     /// and `proc` to `/proc/self`, and a tmpfs on `in` with a link of its
     /// own; `/tmp/out` leads to `/tmp/m/f`.
     pub(super) fn new() -> Self {
-        let k = Box::new(Kernel::new(Arc::new(
-            paludarium_host::testing::RecordingHost::new(),
-        )));
-        k.enter_thread(1);
-        let t = Thread::new(
-            1,
-            CpuState::new(GuestAddr(0x40_0000), GuestAddr(DATA + SIZE)),
-        );
-        let m = Arc::new(AddressSpace::new());
-        m.map_shared(
-            Some(GuestAddr(DATA)),
-            SIZE,
-            Prot::READ_WRITE,
-            MappingKind::Anonymous,
-        )
-        .unwrap();
-        let mut e = Self { k, t, m };
+        let mut e = Self::bare();
         assert_eq!(e.on(MKDIR, "/tmp/m", [0o755, 0]), 0);
         assert_eq!(e.mount("/tmp/m", 0), 0);
         e.make("/tmp/m/f");
@@ -106,6 +90,26 @@ impl Env {
         e.make("/tmp/m/in/f");
         assert_eq!(e.two(SYMLINK, "f", "/tmp/m/in/l"), 0);
         e
+    }
+    /// A machine as it starts, with no mount made since.
+    pub(super) fn bare() -> Self {
+        let k = Box::new(Kernel::new(Arc::new(
+            paludarium_host::testing::RecordingHost::new(),
+        )));
+        k.enter_thread(1);
+        let t = Thread::new(
+            1,
+            CpuState::new(GuestAddr(0x40_0000), GuestAddr(DATA + SIZE)),
+        );
+        let m = Arc::new(AddressSpace::new());
+        m.map_shared(
+            Some(GuestAddr(DATA)),
+            SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+        Self { k, t, m }
     }
     /// The same, with `/tmp/m` remounted `nosymfollow` (`MS_BIND` too).
     pub(super) fn flagged() -> Self {

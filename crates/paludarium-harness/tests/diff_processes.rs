@@ -2355,6 +2355,8 @@ mod linux {
         uring_napi => ("uring-napi", "uring-napi"),
         uring_no_mmap => ("uring-no-mmap", "uring-no-mmap"),
         uring_pbuf_pin => ("uring-pbuf-pin", "uring-pbuf-pin"),
+        // Hangs terminals up.
+        uring_poll_keys => ("uring-poll-keys", "uring-poll-keys", root),
         uring_provided_zero => ("uring-provided-zero", "uring-latest", root),
         uring_pty => ("uring-pty", "uring-pty"),
         uring_query => ("uring-query", "uring-query"),

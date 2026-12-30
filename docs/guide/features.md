@@ -2924,7 +2924,11 @@ kernel.
   that end any poll (`POLLERR`, `POLLHUP`, `POLLNVAL`, and `POLLRDHUP` for a
   reader), or waits for them, holding its file. The events a wake-up tells
   of are those of its key: a socket polled for both directions that gets
-  bytes reports `POLLIN` alone. With `IORING_POLL_ADD_MULTI` it posts a
+  bytes reports `POLLIN` alone. A wake-up of a terminal for other events
+  passes a poll by, as it does a `poll`: one for `POLLPRI` or `POLLRDNORM`
+  without `POLLIN` waits through a stop or a start of the output of a master
+  in packet mode, and one for `POLLWRNORM` without `POLLOUT` through room to
+  write, though it would find the events. With `IORING_POLL_ADD_MULTI` it posts a
   completion with `IORING_CQE_F_MORE` for the events there and then for each
   wake-up, those before its task work runs as one, until the queue has no
   room. A file without `poll` completes at once (`EINVAL` without the

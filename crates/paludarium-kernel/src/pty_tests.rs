@@ -2481,6 +2481,64 @@ fn an_epoll_finds_a_slave_readable_at_a_smaller_vmin() {
     assert_eq!(e.call(232, [ep, BUF, 4, 0, 0, 0]), 1);
 }
 
+/// An io_uring poll of a terminal waits through the wake-ups that pass its
+/// events by, one-shot and multishot alike, and completes with the next that
+/// it hears. `uring-poll-keys.c` compares such polls with Linux.
+#[test]
+fn an_io_uring_poll_of_a_terminal_waits_through_wakes_for_others() {
+    const RDNORM: u64 = 0x40;
+    // The events, and the completions after a stop of the output and after
+    // a flush then.
+    for (events, stopped, flushed) in [
+        (POLLIN, Some(POLLIN), Some(POLLIN)),
+        (POLLPRI, None, Some(POLLPRI)),
+        (RDNORM, None, Some(RDNORM)),
+        (POLLPRI | RDNORM, None, Some(POLLPRI | RDNORM)),
+        (0x80, None, None),
+    ] {
+        for multi in [false, true] {
+            let mut e = Env::new();
+            let (m, s) = e.openpty();
+            e.ioctl_int(m, TIOCPKT, 1);
+            let (_, mut t) = e.get_termios(s);
+            (t.iflag, t.oflag, t.lflag) = (IXON, 0, 0);
+            assert_eq!(e.set_termios(s, &t), 0);
+            e.put(ARG, &[0; 120]);
+            let ring = e.call(425, [4, ARG, 0, 0, 0, 0]) as u64;
+            assert!((ring as i64) >= 0, "{ring}");
+            let word = |e: &Env, at: u64| e.int(at) as u32;
+            let (array, cq_tail) = (u64::from(word(&e, ARG + 64)), u64::from(word(&e, ARG + 84)));
+            let cqes = u64::from(word(&e, ARG + 100));
+            let rings = e.call(9, [0, 0x1000, 3, 1, ring, 0]) as u64;
+            let sqes = e.call(9, [0, 0x1000, 3, 1, ring, 0x1000_0000]) as u64;
+            let mut sqe = [0; 64];
+            sqe[0] = 6;
+            sqe[4..8].copy_from_slice(&(m as i32).to_le_bytes());
+            sqe[24..28].copy_from_slice(&u32::from(multi).to_le_bytes());
+            sqe[28..32].copy_from_slice(&(events as u32).to_le_bytes());
+            e.put(sqes, &sqe);
+            e.put(rings + array, &0u32.to_le_bytes());
+            e.put(rings + 4, &1u32.to_le_bytes());
+            assert_eq!(e.call(426, [ring, 1, 0, 0, 0, 0]), 1);
+            let label = format!("{events:x} multi: {multi}");
+            let expect = |e: &mut Env, found: Option<u64>, at: &str| {
+                assert_eq!(e.call(426, [ring, 0, 0, 1, 0, 0]), 0);
+                let done = (word(e, rings + cq_tail) > 0).then(|| {
+                    let more = word(e, rings + cqes + 12) & 2 != 0;
+                    assert_eq!(more, multi, "{label} {at}");
+                    u64::from(word(e, rings + cqes + 8))
+                });
+                assert_eq!(done, found, "{label} {at}");
+            };
+            expect(&mut e, None, "armed");
+            assert_eq!(e.ioctl(s, TCXONC, 0), 0);
+            expect(&mut e, stopped, "stopped");
+            assert_eq!(e.ioctl(s, TCFLSH, 0), 0);
+            expect(&mut e, flushed.map(|f| stopped.unwrap_or(f)), "flushed");
+        }
+    }
+}
+
 /// The wake-ups of a terminal that a sleeping `poll`, `select` or
 /// `epoll_wait` for `POLLPRI`, `POLLRDNORM` or `POLLWRNORM` alone hears: not a
 /// stop or a start of the output, which wakes the master for `POLLIN`, nor

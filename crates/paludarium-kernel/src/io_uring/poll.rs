@@ -68,8 +68,12 @@ pub(super) struct Remove {
 /// is, its file's generations and events when it last looked, and what a
 /// wake-up since gave that its task work has not seen: the events of the
 /// first, or 0 after more, which has it look again (`io_poll_check_events`).
+/// `heard` is the wake-ups its file says a wait for these events hears
+/// ([`crate::syscalls::wake_key`]), of a file whose other wake-ups pass it by
+/// though it would find what they tell of.
 pub(super) struct Watch {
     multi: bool,
+    heard: Option<(u64, u64)>,
     seen: (u64, u64),
     previous: u32,
     woken: Option<u32>,
@@ -215,6 +219,7 @@ fn start(
         return Ok(());
     };
     let multi = poll.events & EPOLLONESHOT == 0;
+    let heard = heard(&armed.polled, armed.mask);
     let seen = generations(&armed.polled);
     let (events, queues) = aio::polled(&armed.polled);
     let found = events & armed.mask;
@@ -234,6 +239,7 @@ fn start(
     armed.id = id;
     armed.watch = Some(Watch {
         multi,
+        heard,
         seen,
         previous: events,
         woken: (found != 0).then_some(found),
@@ -269,6 +275,16 @@ fn generations(file: &Arc<dyn FileHandle>) -> (u64, u64) {
         .map_or((0, 0), |(_, input, output)| (input, output))
 }
 
+/// The wake-ups a poll of `file` for `mask` hears, where the file tells them
+/// apart from its others; a file with keyed wake-ups is asked by its
+/// generations instead.
+fn heard(file: &Arc<dyn FileHandle>, mask: u32) -> Option<(u64, u64)> {
+    if file.keyed_wakeups() {
+        return None;
+    }
+    crate::syscalls::wake_key(file, mask)
+}
+
 /// `io_poll_wake`: whether a wake-up came for the request `armed`, and its
 /// task work.
 pub(super) fn look(armed: &mut Armed) -> Look {
@@ -284,6 +300,14 @@ pub(super) fn look(armed: &mut Armed) -> Look {
             Look::Waits
         };
     };
+    // A wake-up for something else passed it by, whatever the file shows.
+    if let Some(before) = watch.heard {
+        let now = heard(&armed.polled, armed.mask);
+        if now == Some(before) {
+            return Look::Waits;
+        }
+        watch.heard = now;
+    }
     if !watch.multi {
         let found = aio::polled(&armed.polled).0 & armed.mask;
         if found == 0 {

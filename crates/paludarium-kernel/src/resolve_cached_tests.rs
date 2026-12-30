@@ -113,10 +113,13 @@ const LINUX: &str = "\
 ";
 
 fn open2(e: &mut Env, path: &str, flags: u64, resolve: u64) -> i64 {
+    open_from(e, (-100_i64) as u64, path, flags, resolve)
+}
+fn open_from(e: &mut Env, from: u64, path: &str, flags: u64, resolve: u64) -> i64 {
     let at = e.put(0, path);
     let how = [flags, 0, resolve].map(u64::to_le_bytes).concat();
     e.m.write(GuestAddr(OUT), &how).unwrap();
-    let fd = e.call(437, [(-100_i64) as u64, at, OUT, 24, 0]);
+    let fd = e.call(437, [from, at, OUT, 24, 0]);
     if fd >= 0 {
         e.call(3, [fd as u64, 0, 0, 0, 0]);
     }
@@ -157,4 +160,78 @@ fn a_walk_that_does_not_wait_answers_as_linux() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An absolute path asks nothing of the descriptor it is given with, as
+/// without `RESOLVE_*` flags.
+#[test]
+fn an_absolute_path_goes_by_no_descriptor() {
+    let mut e = Env::new();
+    let file = e.on(2, "/tmp/m/f", [0, 0]) as u64;
+    for from in [(-1_i64) as u64, 900, file] {
+        for resolve in [0x20, 0x04, 0x02, 0x24] {
+            assert_eq!(
+                open_from(&mut e, from, "/tmp/m/f", 0, resolve),
+                0,
+                "{from} {resolve:x}"
+            );
+        }
+        // One that stays below it starts in it.
+        assert_ne!(open_from(&mut e, from, "/tmp/m/f", 0, 0x08), 0, "{from}");
+    }
+}
+
+/// A magic link that is there is not followed, whatever it leads to: one to a
+/// directory that is removed is opened itself as without the flag.
+#[test]
+fn a_link_to_what_is_gone_is_there() {
+    let mut e = Env::new();
+    assert_eq!(e.on(83, "/tmp/m/gone", [0o755, 0]), 0);
+    assert_eq!(e.on(80, "/tmp/m/gone", [0, 0]), 0);
+    assert_eq!(e.on(84, "/tmp/m/gone", [0, 0]), 0);
+    for resolve in [0, 0x20] {
+        assert_eq!(
+            open2(&mut e, "/proc/self/cwd", PATH | NOFOLLOW, resolve),
+            0,
+            "{resolve:x}"
+        );
+        assert_eq!(
+            open2(&mut e, "/proc/self/cwd", NOFOLLOW, resolve),
+            40,
+            "{resolve:x}"
+        );
+    }
+    assert_eq!(open2(&mut e, "/proc/self/cwd", PATH, 0x20), 11);
+    assert_eq!(open2(&mut e, "/proc/self/cwd", PATH, 0x24), 40);
+}
+
+/// A file of `/proc` that is mounted elsewhere is found where it is mounted:
+/// no name is looked up in `/proc` for it.
+#[test]
+fn a_file_of_proc_mounted_elsewhere_is_found() {
+    let mut e = Env::new();
+    e.make("/tmp/m/v");
+    let (from, at) = (e.put(4, "/proc/version"), e.put(5, "/tmp/m/v"));
+    // MS_BIND.
+    assert_eq!(e.call(165, [from, at, 0, 0x1000, 0]), 0);
+    assert_eq!(open2(&mut e, "/tmp/m/v", 0, 0x20), 0);
+    assert_eq!(open2(&mut e, "/proc/version", 0, 0x20), 11);
+}
+
+/// The namespace link of a process the caller may not look at: that the walk
+/// would wait is told before who may follow the link, and after a walk that
+/// follows none refuses it.
+#[test]
+fn a_namespace_link_waits_before_it_is_refused() {
+    let mut e = Env::new();
+    let pid = e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let _child = Env { k, t, m };
+    assert_eq!(e.call(117, [1000, 1000, 1000, 0, 0]), 0);
+    let link = format!("/proc/{pid}/ns/net");
+    assert_eq!(open2(&mut e, &link, 0, 0), 13);
+    assert_eq!(open2(&mut e, &link, 0, 0x20), 11);
+    assert_eq!(open2(&mut e, &link, 0, 0x22), 11);
+    assert_eq!(open2(&mut e, &link, 0, 0x24), 40);
 }

@@ -2639,8 +2639,9 @@ still follow 7.0 and are moving to master
   A name opened from a directory that something has since been mounted on
   (`openat` with its descriptor, a relative path in it as the working
   directory) is looked up in what covers it, where Linux opens the file of the
-  covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
-  name leads to a mount on what covers the directory. A name from a directory
+  covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` (`EAGAIN`
+  with `RESOLVE_CACHED` too) where the name leads to a mount on what covers the
+  directory. A name from a directory
   opened before the process took another mount namespace (`unshare`, `setns`),
   also as the working directory since `fchdir`, is looked up by its path in the
   new namespace, where Linux goes on in the mounts of the old one; so `mount`

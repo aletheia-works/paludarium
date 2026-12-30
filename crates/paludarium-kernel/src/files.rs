@@ -14764,7 +14764,8 @@ pub(crate) fn open_with(
     }
     let regular = resolve & OPENAT2_REGULAR != 0;
     let resolve = resolve & !OPENAT2_REGULAR;
-    if resolve == 0
+    // `RESOLVE_CACHED` finds the end of such a path as a walk without it.
+    if resolve & !RESOLVE_CACHED == 0
         && !raw.is_empty()
         && let Some(end) = c.files.gone_end(dir, &raw)?
     {
@@ -15644,7 +15645,7 @@ pub(crate) fn open_how(
     }
     // `RESOLVE_CACHED` would only look in the dentry cache, so an open that
     // may change a file never tries; anything else this walk always finds,
-    // but for a link that only a walk which may wait follows
+    // but for where Linux's would wait whatever is cached
     // ([`resolve_scoped`]).
     if resolve & RESOLVE_CACHED != 0 && flags & (O_TRUNC | O_CREAT | O_TMPFILE) != 0 {
         return Err(Errno::EAGAIN);
@@ -15961,16 +15962,28 @@ fn resolve_scoped(
     // before may have entered another.
     crate::proc_mounts::restore(None);
     // One value for the whole walk: other threads may change what `dir` is.
-    let from = c.files.walk_from(dir)?;
+    // An absolute path asks nothing of `dir`, which need not be a directory
+    // or open at all then, but for a scoped walk, which starts in it.
+    let from = if raw.first() == Some(&b'/') && !scoped {
+        None
+    } else {
+        Some(c.files.walk_from(dir)?)
+    };
     let own_root = c.files.root();
-    let start = (c.files).joined_from(&own_root, Some(from.clone()), b".".to_vec())?;
-    let start = c.files.reached_by(c.files.kept_in(&own_root, start));
-    let mut start = start.normalized()?.into_shown();
+    let mut start = match &from {
+        Some(from) => {
+            let start = (c.files).joined_from(&own_root, Some(from.clone()), b".".to_vec())?;
+            let start = c.files.reached_by(c.files.kept_in(&own_root, start));
+            start.normalized()?.into_shown()
+        }
+        None => own_root.clone(),
+    };
     // In a mounted proc file system it is the one that the directory is in,
     // whatever is mounted over its place now.
     let own = match &from {
-        WalkFrom::Cwd(cwd) => cwd.on.and_then(|on| InProc::of_cwd(c.files, &cwd.path, on)),
-        WalkFrom::Descriptor(d) => InProc::of(c.files, d),
+        Some(WalkFrom::Cwd(cwd)) => cwd.on.and_then(|on| InProc::of_cwd(c.files, &cwd.path, on)),
+        Some(WalkFrom::Descriptor(d)) => InProc::of(c.files, d),
+        None => None,
     };
     let mut view = own.map(|(file, view)| {
         start = file;
@@ -15980,23 +15993,18 @@ fn resolve_scoped(
     // directory's own path: it is on that while it is below the mount's root.
     let mut bound = match &from {
         _ if view.is_some() => None,
-        WalkFrom::Descriptor(d) => InProc::bound(c.files, d),
-        WalkFrom::Cwd(cwd) => (cwd.on).and_then(|on| InProc::bound_cwd(c.files, &cwd.path, on)),
+        Some(WalkFrom::Descriptor(d)) => InProc::bound(c.files, d),
+        Some(WalkFrom::Cwd(cwd)) => {
+            (cwd.on).and_then(|on| InProc::bound_cwd(c.files, &cwd.path, on))
+        }
+        None => None,
     };
-    if raw.first() == Some(&b'/') && !scoped {
-        view = None;
-        bound = None;
-    }
     InProc::see(&view);
     // In a mounted proc file system `leave` tells, and an absolute path starts
     // at the root as it is.
-    let on = if resolve & RESOLVE_NO_XDEV != 0
-        && view.is_none()
-        && (scoped || raw.first() != Some(&b'/'))
-    {
-        WalkedMount::of(c, &from)
-    } else {
-        None
+    let on = match &from {
+        Some(from) if resolve & RESOLVE_NO_XDEV != 0 && view.is_none() => WalkedMount::of(c, from),
+        _ => None,
     };
     let mut root = split(if scoped { &start } else { &own_root });
     // Where a scoped walk starts again.
@@ -16154,10 +16162,16 @@ fn resolve_scoped(
                 None
             };
             let file = shown.as_ref().unwrap_or(&candidate);
-            if in_proc(file)
-                && found_only_waiting(file, || {
-                    matches!(walked_to(c, &candidate, &view), Err(Errno::ENOENT))
-                })
+            // A name looked up in a directory of a proc file system: what is
+            // mounted from one is found where it is mounted.
+            let directory = if elsewhere {
+                shown_as(c, &here, &view)
+            } else {
+                None
+            };
+            if in_proc(directory.as_ref().unwrap_or(&here))
+                && in_proc(file)
+                && found_only_waiting(file, || not_there(c, &candidate, &view))
             {
                 return Err(Errno::EAGAIN);
             }
@@ -16274,6 +16288,18 @@ fn resolve_scoped(
             }
             found = None;
         }
+        // A namespace's link is a magic link too: a walk that does not wait
+        // says so before who may follow it is asked.
+        if cached
+            && made
+            && task_path(c, &file)
+                .is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Namespace(_)))
+        {
+            if resolve & RESOLVE_NO_SYMLINKS != 0 || follows_none(c, &candidate, &view) {
+                return Err(Errno(40)); // ELOOP
+            }
+            return Err(Errno::EAGAIN);
+        }
         let Some(link) = LinkPath::of(c, &candidate)? else {
             continue;
         };
@@ -16283,14 +16309,6 @@ fn resolve_scoped(
         }
         if resolve & RESOLVE_NO_SYMLINKS != 0 || made && follows_none(c, &candidate, &view) {
             return Err(Errno(40)); // ELOOP
-        }
-        // A namespace's link is a magic link too.
-        if cached
-            && made
-            && task_path(c, &file)
-                .is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Namespace(_)))
-        {
-            return Err(Errno::EAGAIN);
         }
         links += 1;
         if links > 40 {
@@ -16413,6 +16431,18 @@ fn walked_to(c: &Context<'_>, path: &Route, view: &ProcView) -> Result<FileStat,
         }
         c.files.fs().metadata(path, false)
     })
+}
+/// Whether no file has the name `path`, a link there not followed.
+fn not_there(c: &Context<'_>, path: &Route, view: &ProcView) -> bool {
+    let found = crate::proc_mounts::viewing(crate::proc_mounts::current(), || {
+        if let Some(file) = shown_as(c, path, view)
+            && let Some((stat, ..)) = generated_stat_of_last(c, &file, false)?
+        {
+            return Ok(stat);
+        }
+        c.files.fs().metadata(path, false)
+    });
+    matches!(found, Err(Errno::ENOENT))
 }
 /// [`tasks::entered`] for a process's own directory at `path`, if it is one;
 /// its `fdinfo` asks for who may read the task (`proc_fdinfo_permission`).

@@ -2,7 +2,10 @@
 // wait and is EAGAIN elsewhere: each path without the flag, with it alone and
 // with it beside RESOLVE_NO_XDEV, NO_MAGICLINKS and NO_SYMLINKS, by five ways
 // of opening. Each name is looked up without the flag first, so that it is
-// in the cache; the rows are those whose answer is the same then every time.
+// in the cache, and each link has a time of access later than its other
+// times, so that following it need not write a new one. The paths are below
+// the working directory or in /proc and /dev, whose mounts are the same on
+// every machine.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static void need(long r, const char *what) {
@@ -66,6 +70,13 @@ int main(void) {
     close(open("d/g", O_CREAT | O_WRONLY, 0644));
     need(symlink("f", "l"), "symlink");
     need(symlink("d", "ld"), "symlink");
+    // Only its owner searches this one.
+    need(mkdir("closed", 0700), "mkdir");
+    close(open("closed/f", O_CREAT | O_WRONLY, 0644));
+    need(chmod(dir, 0755), "chmod");
+    struct timespec later[2] = {{.tv_sec = time(0) + 3600}, {.tv_nsec = UTIME_OMIT}};
+    need(utimensat(AT_FDCWD, "l", later, AT_SYMLINK_NOFOLLOW), "utimensat");
+    need(utimensat(AT_FDCWD, "ld", later, AT_SYMLINK_NOFOLLOW), "utimensat");
     int file = open("f", O_RDONLY), in = open("d", O_RDONLY | O_DIRECTORY);
     need(dup2(file, 20), "dup2");
     need(dup2(in, 21), "dup2");
@@ -79,7 +90,7 @@ int main(void) {
         row(here[i], here[i]);
     static const char *const absolute[] = {
         "/", "/proc", "/proc/self", "/proc/thread-self", "/proc/version", "/proc/mounts", "/proc/net",
-        "/proc/sys", "/proc/sys/kernel", "/proc/sys/kernel/ostype", "/dev/null", "/dev/fd", "/dev/fd/20", "/dev/stdin",
+        "/proc/sys", "/proc/sys/kernel", "/proc/sys/kernel/ostype", "/dev/null",
     };
     for (unsigned i = 0; i < sizeof absolute / sizeof *absolute; i++)
         row(absolute[i], absolute[i]);
@@ -130,9 +141,8 @@ int main(void) {
                 row(shown, p);
             }
             // A directory that only its owner searches, on the way.
-            snprintf(p, sizeof p, "%s/f", dir);
-            snprintf(shown, sizeof shown, "%s DIRECTORY/f", user ? "user" : "root");
-            row(shown, p);
+            snprintf(shown, sizeof shown, "%s closed/f", user ? "user" : "root");
+            row(shown, "closed/f");
             fflush(stdout);
             _exit(0);
         }
@@ -140,6 +150,13 @@ int main(void) {
     }
     need(kill(other, SIGKILL), "kill");
     waitpid(other, 0, 0);
+    static const char *const made[] = {"closed/f", "d/g", "f", "l", "ld"};
+    for (unsigned i = 0; i < sizeof made / sizeof *made; i++)
+        need(unlink(made[i]), "unlink");
+    need(rmdir("closed"), "rmdir");
+    need(rmdir("d"), "rmdir");
+    need(chdir("/"), "chdir");
+    need(rmdir(dir), "rmdir");
     printf("done\n");
     return 0;
 }

@@ -624,16 +624,20 @@ impl UnixSocket {
         }
         // Landlock's MAKE_SOCK on its directory, for a name not there yet.
         crate::files::landlock_name(c, &full, crate::landlock::MAKE_SOCK)?;
-        let stat = c
-            .files
-            .fs()
-            .make_socket(&full, creds.makes(0o777 & !c.files.umask()))
-            .map_err(in_use)?;
+        let new = creds.makes(0o777 & !c.files.umask());
+        // What the file was made with, of its mount, is held until it is the
+        // socket's name, or gone again.
+        let (made, writes) =
+            paludarium_vfs::keeping_writer(|| c.files.fs().make_socket(&full, new));
+        let stat = made.map_err(in_use)?;
         let key = inode(c, &full, stat.inode);
         let mut s = self.lock();
         if self.name.get().is_some() {
             drop(s);
-            let _ = c.files.fs().unlink(&full, false);
+            #[cfg(test)]
+            crate::page_cache::between_steps();
+            let fs = c.files.fs().allowed_by(writes.as_ref());
+            let _ = fs.unlink(&full, false);
             return Err(Errno::EINVAL);
         }
         self.names.files().insert(key, Weak::clone(&self.this));

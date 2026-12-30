@@ -1988,10 +1988,10 @@ struct Cut {
 }
 #[cfg(test)]
 thread_local! {
-    /// Run once by this thread's next call that makes a file or changes an
-    /// owner by a path, or by its next open, before it takes write access to the mount, all it asks before that
-    /// being done; or, of a FIFO, before it waits for the other end, and of a
-    /// queue, before it is made or emptied, with that access taken.
+    /// Run once by this thread's next open before it takes write access to the
+    /// mount, all it asks before that being done; or, of a FIFO, before it
+    /// waits for the other end, and of a queue, before it is made or emptied,
+    /// with that access taken.
     pub(crate) static BEFORE_WRITER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }

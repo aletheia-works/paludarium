@@ -2534,8 +2534,7 @@ still follow 7.0 and are moving to master
   and an open with `O_TMPFILE`, may still go through just after the mount became
   read-only, where Linux's holds write access to the mount until it is through;
   so may any change by a path in the file systems from start-up where a host
-  folder is one of them, and the file that a `bind` made for a socket that turns
-  out to have a name already may then stay. An open of a FIFO, or of a program to run, whose name is
+  folder is one of them. An open of a FIFO, or of a program to run, whose name is
   replaced just as it is looked up can keep the new file in use; the FIFO then
   tells how many names that one has. These are being implemented.
   A path with a name longer than 255 bytes is `ENAMETOOLONG` at once, where

@@ -1153,7 +1153,8 @@ pub use namespace::{
     GeneratedBacking, GeneratedSource, GeneratedSuper, HeldMount, InUse, Kept, Leaving, MemoryAt,
     MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation,
     Reach, ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying, SuperblockHook,
-    Target, UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, mount_flags, next_namespace_id,
+    Target, UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, keeping_writer, mount_flags,
+    next_namespace_id,
 };
 
 mod open_file;

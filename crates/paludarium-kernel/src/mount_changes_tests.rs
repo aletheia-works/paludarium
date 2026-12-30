@@ -484,3 +484,18 @@ fn a_fifo_takes_the_time_of_a_write_by_the_writers_mount() {
         assert_eq!(later, [taken; 2], "{writer}");
     }
 }
+
+/// A `bind` of a socket that has a name takes the file it made away again,
+/// whatever becomes of the mount meanwhile.
+#[test]
+fn a_second_bind_leaves_no_file() {
+    for dir in ["/tmp/m", "/dev"] {
+        let mut e = Env::new();
+        let fd = e.call(SOCKET, [1, 1, 0, 0, 0]) as u64;
+        assert_eq!(bound(&mut e, fd, &format!("{dir}/one")), 0);
+        let told = read_only_between(&e, dir);
+        assert_eq!(bound(&mut e, fd, &format!("{dir}/two")), -22, "{dir}");
+        assert_eq!(*told.lock().unwrap(), EBUSY, "{dir}");
+        assert_eq!(e.stat(&format!("{dir}/two")), -2, "{dir}");
+    }
+}

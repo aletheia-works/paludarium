@@ -6304,8 +6304,6 @@ fn chown_there(
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
     let fs = c.files.fs();
     fs.set_owner(path, follow, uid, gid)?;
-    #[cfg(test)]
-    crate::page_cache::between_steps();
     if let Some(mode) = mode_after_chown(stat.mode, keeps_sgid) {
         fs.set_mode(path, mode)?;
     }

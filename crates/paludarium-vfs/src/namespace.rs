@@ -317,6 +317,22 @@ pub fn keeping_expiry<T>(f: impl FnOnce() -> T) -> T {
     KEEPING.with(|keeping| keeping.set(was));
     value
 }
+thread_local! {
+    /// What the socket file that this thread made last held of its mount,
+    /// while [`keeping_writer`] runs.
+    static WROTE: std::cell::RefCell<Option<Option<MountPin>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Runs `f`, which makes a socket's file, and gives what that held of the
+/// file's mount too: with it held on, the mount stays writable for a step that
+/// takes the file away again. None if `f` made none, or on no mount that is
+/// asked.
+pub fn keeping_writer<T>(f: impl FnOnce() -> T) -> (T, Option<MountPin>) {
+    let outer = WROTE.with(|wrote| wrote.replace(Some(None)));
+    let value = f();
+    let wrote = WROTE.with(|wrote| wrote.replace(outer));
+    (value, wrote.flatten())
+}
 impl Token {
     /// `mntput`: a use of the mount ends, which clears its expiry mark.
     fn used(&self) {
@@ -426,6 +442,14 @@ impl MountPin {
     #[must_use]
     pub fn mount(&self) -> HeldMount {
         HeldMount(Arc::clone(&self.0))
+    }
+    /// Leaves this to [`keeping_writer`] where that runs.
+    fn keep_writer(self) {
+        WROTE.with(|wrote| {
+            if let Some(kept) = &mut *wrote.borrow_mut() {
+                *kept = Some(self);
+            }
+        });
     }
     fn take(&self) {
         let token = self.0.token();
@@ -2290,6 +2314,16 @@ impl NamespacedFs {
         paths: &[&[u8]],
         call: impl FnOnce() -> Result<T, Errno>,
     ) -> Option<Result<T, Errno>> {
+        self.quick_held(paths, call, false)
+    }
+    /// [`Self::quick_change`], which with `kept` leaves what it held to
+    /// [`keeping_writer`] if the change was made.
+    fn quick_held<T>(
+        &self,
+        paths: &[&[u8]],
+        call: impl FnOnce() -> Result<T, Errno>,
+        kept: bool,
+    ) -> Option<Result<T, Errno>> {
         if !self.lower.alone() {
             return self.quick(paths, call);
         }
@@ -2298,8 +2332,12 @@ impl NamespacedFs {
         }
         let entries = self.table.snapshot();
         let on = &entries[self.table.boot_index(&entries, b"/")];
-        let _writes = self.writer_on(on).ok()?;
-        self.quick(paths, call)
+        let writes = self.writer_on(on).ok()?;
+        let out = self.quick(paths, call)?;
+        if kept && out.is_ok() {
+            writes.keep_writer();
+        }
+        Some(out)
     }
     /// The index of the mount numbered `id` that `mount` made, none for a
     /// boot one.
@@ -5676,14 +5714,20 @@ impl HostFs for NamespacedFs {
         fs.mkdir_as(&at, new)
     }
     fn make_socket(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
-        if let Some(out) = self.quick_change(&[path], || self.view.make_socket(path, new)) {
+        let quick = self.quick_held(&[path], || self.view.make_socket(path, new), true);
+        if let Some(out) = quick {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
-        let _writes = self.new_writer(&entries, &loc)?;
+        let writes = self.new_writer(&entries, &loc)?;
         let (fs, at) = self.backing(&entries, &loc);
-        fs.make_socket(&at, new)
+        let made = fs.make_socket(&at, new);
+        // For a `bind` that takes the file away again.
+        if let (Some(writes), Ok(_)) = (writes, &made) {
+            writes.keep_writer();
+        }
+        made
     }
     fn tmpfile(&self, dir: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         if let Some(out) = self.quick(&[dir], || self.view.tmpfile(dir, flags, new)) {

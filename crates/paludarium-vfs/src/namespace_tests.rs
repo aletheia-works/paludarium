@@ -2943,8 +2943,9 @@ fn a_walks_end_is_its_path_without_links_there_or_not() {
     }
 }
 
-/// Each call that changes a file or a name below `/tmp/w` by its path alone,
-/// with whether what it names is new.
+/// The calls that change a file or a name below `/tmp/w` by its path alone and
+/// hold its mount meanwhile, with whether what each names is new. A mode, an
+/// owner and an unnamed file are not among them.
 type Change = fn(&NamespacedFs) -> Result<(), Errno>;
 fn changes() -> Vec<(&'static str, bool, Change)> {
     const WRITE: u32 = 1;
@@ -3016,8 +3017,8 @@ fn writable(kind: &str) -> (NamespacedFs, &'static [u8]) {
     (fs, if later { b"/tmp/w" } else { b"/" })
 }
 
-/// A change by a path is refused by the mount that its own walk finds,
-/// whatever the caller asked before.
+/// Each of those changes ([`changes`]) is refused by the mount that its own
+/// walk finds, whatever the caller asked before.
 #[test]
 fn no_change_is_made_on_a_read_only_mount() {
     let shown = |fs: &NamespacedFs| {

@@ -998,22 +998,21 @@ pub(crate) fn install(
 ///
 /// A frame that was read gives the thread its mask also where the rest
 /// cannot be restored (`Err`), as Linux takes the mask first: the SIGSEGV
-/// that follows finds the signals that mask lets through
-/// ([`force_bad_frame`]). A floating-point state that cannot be read
-/// leaves the frame's registers restored. An instruction pointer that is
-/// not canonical is
-/// restored as any other, and the return to it faults
-/// ([`returns_nowhere`]).
+/// that follows ([`forces_bad_frame`]) finds the signals that mask lets
+/// through. A floating-point state that cannot be read leaves the frame's
+/// registers restored. A call that fails gives 0, as the frame of
+/// SIGSEGV's handler then shows.
 pub(crate) fn restore(
     process: &mut ThreadState,
     cpu: &mut CpuState,
     mem: &AddressSpace,
 ) -> Result<Option<SegmentFault>, ()> {
     // The restorer was reached through ret, so RSP points immediately after pretcode.
-    let base = cpu.gpr[reg::RSP].checked_sub(8).ok_or(())?;
     let mut b = [0u8; 312];
-    // A call that fails gives 0, as the frame of SIGSEGV's handler shows.
-    if mem.read(GuestAddr(base), &mut b).is_err() {
+    let read = cpu.gpr[reg::RSP]
+        .checked_sub(8)
+        .is_some_and(|base| mem.read(GuestAddr(base), &mut b).is_ok());
+    if !read {
         cpu.gpr[reg::RAX] = 0;
         return Err(());
     }
@@ -1024,42 +1023,18 @@ pub(crate) fn restore(
     }
     restored
 }
-/// Whether a return to `rip` faults as one to no canonical address does
-/// (`#GP`): above user space and below the upper half of the addresses.
-pub(crate) fn returns_nowhere(rip: GuestAddr) -> bool {
-    (USER_ADDRESS_LIMIT..0u64.wrapping_sub(USER_ADDRESS_LIMIT)).contains(&rip.0)
-}
-/// Forces SIGSEGV on a thread whose signal frame cannot be restored, as
-/// Linux's `force_sig` does: from the kernel (`SI_KERNEL`), ahead of the
-/// signals that wait, and fatal where the thread blocks or ignores it. One
-/// that waits for the thread already takes it in, with its own siginfo and
-/// in its own turn among the others (after a SIGILL or SIGFPE that waits,
-/// before a SIGTERM), now neither blocked nor ignored: where it was either,
-/// its action is the default one. Gives that action to set for the process,
-/// if it changed.
-pub(crate) fn force_bad_frame(process: &mut ThreadState) -> Option<SignalAction> {
-    let number = paludarium_types::signal::SIGSEGV;
-    let bit = 1u64 << (number - 1);
-    let waits = process
+/// Whether the SIGSEGV of a signal frame that could not be restored is
+/// forced on the thread as Linux's `force_sig` does it: from the kernel
+/// (`SI_KERNEL`), ahead of the signals that wait, and fatal where the
+/// thread blocks or ignores it ([`crate::rseq::forced_sigsegv`]). Not where
+/// a SIGSEGV waits for the thread already: Linux lets that one take the
+/// forced one in, in its own turn among the others, and here the process
+/// ends at once.
+pub(crate) fn forces_bad_frame(process: &ThreadState) -> bool {
+    !process
         .pending
         .iter()
-        .any(|s| s.number == number && s.target == PendingTarget::Thread);
-    let mut changed = None;
-    if waits {
-        let mut action = process
-            .signal_actions
-            .get(&number)
-            .copied()
-            .unwrap_or_default();
-        if process.signal_mask & bit != 0 || action.handler == 1 {
-            action.handler = 0;
-            process.signal_actions.insert(number, action);
-            process.signal_mask &= !bit;
-            changed = Some(action);
-        }
-    }
-    queue(process, crate::rseq::forced_sigsegv());
-    changed
+        .any(|s| s.number == paludarium_types::signal::SIGSEGV && s.target == PendingTarget::Thread)
 }
 /// [`restore`], of the frame `b`.
 fn restore_read(
@@ -1076,9 +1051,7 @@ fn restore_read(
         restored.gpr[*reg] = get(b, SC + slot * 8);
     }
     restored.rip = GuestAddr(get(b, SC + 128));
-    if restored.rip.0 >= USER_ADDRESS_LIMIT && !returns_nowhere(restored.rip)
-        || restored.gpr[reg::RSP] >= USER_ADDRESS_LIMIT
-    {
+    if restored.rip.0 >= USER_ADDRESS_LIMIT || restored.gpr[reg::RSP] >= USER_ADDRESS_LIMIT {
         return Err(());
     }
     let selectors = get(b, SC + 144);
@@ -1120,8 +1093,12 @@ fn restore_read(
                 .is_ok_and(|written| restored.restore_fx_image(written));
         if !read {
             // The registers of the frame are the thread's by now: the
-            // handler of the SIGSEGV that follows returns to them.
+            // handler of the SIGSEGV that follows returns to them. The
+            // floating-point state stays the thread's own.
             restored.repeat_continuation = None;
+            restored.x87 = cpu.x87;
+            restored.mxcsr = cpu.mxcsr;
+            restored.xmm = cpu.xmm;
             process.frames.pop();
             *cpu = restored;
             return Err(());

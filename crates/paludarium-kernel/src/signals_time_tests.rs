@@ -842,8 +842,8 @@ enum Spoilt {
     State,
     /// Its instruction pointer is no canonical address.
     Address,
-    /// There is no frame.
-    Gone,
+    /// There is no frame where the stack pointer, which is this, says.
+    Gone(u64),
 }
 /// A return from a handler through a frame spoilt as `how`, whose mask is
 /// SIGUSR2 and `frame`, in a thread that blocks SIGSEGV and the signals of
@@ -879,8 +879,10 @@ fn bad_return_of(
         f.thread.state.signal_mask |= 1 << (number - 1);
         signals::queue(&mut f.thread.state, signals::PendingSignal::thread(number, -6));
     }
+    f.thread.cpu.xmm[0] = 0xa;
     f.kernel.queue_signal(&mut f.thread, 10).unwrap();
     assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
+    f.thread.cpu.xmm[0] = 0xb;
     let base = f.thread.cpu.gpr[reg::RSP];
     f.mem.write_u64(GuestAddr(base + 8 + 296), frame | USR2).unwrap();
     // The frame's r12 and rax.
@@ -889,9 +891,9 @@ fn bad_return_of(
     match how {
         Spoilt::State => f.mem.write_u64(GuestAddr(base + 48 + 184), 8).unwrap(),
         Spoilt::Address => f.mem.write_u64(GuestAddr(base + 48 + 128), 1 << 63).unwrap(),
-        Spoilt::Gone => {
+        Spoilt::Gone(stack) => {
             // SIGSEGV's handler has another stack to run on.
-            f.thread.cpu.gpr[reg::RSP] = 16;
+            f.thread.cpu.gpr[reg::RSP] = stack.wrapping_sub(8);
             f.thread.state.alt_stack.sp = DATA + 0x800;
             f.thread.state.alt_stack.size = 0x800;
             f.thread.state.alt_stack.flags = 0;
@@ -900,7 +902,7 @@ fn bad_return_of(
             }
         }
     }
-    f.thread.cpu.gpr[reg::RSP] += 8;
+    f.thread.cpu.gpr[reg::RSP] = f.thread.cpu.gpr[reg::RSP].wrapping_add(8);
     match f.call(nr::RT_SIGRETURN, &[]) {
         Next::Exit(ExitStatus::Signaled(signal)) => Returned::Ends(signal),
         Next::Resume if f.thread.cpu.rip == GuestAddr(0x400300) => {
@@ -911,9 +913,9 @@ fn bad_return_of(
             let r12 = f.mem.read_u64(GuestAddr(base + 48 + 32)).unwrap();
             let rax = f.mem.read_u64(GuestAddr(base + 48 + 104)).unwrap();
             match how {
-                Spoilt::Gone => assert_eq!(rax, 0),
-                Spoilt::State => assert_eq!((r12, rax), (0x1234, 0)),
-                Spoilt::Address => assert_eq!((r12, rax), (0x1234, 7)),
+                // The floating-point state is the one the thread had.
+                Spoilt::State => assert_eq!((r12, rax, f.thread.cpu.xmm[0]), (0x1234, 0, 0xb)),
+                Spoilt::Address | Spoilt::Gone(_) => assert_eq!(rax, 0),
             }
             let mut code = [0; 4];
             f.mem.read(GuestAddr(base + 8 + 304 + 8), &mut code).unwrap();
@@ -945,57 +947,54 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
     assert_eq!(bad_return(State, SEGV, HANDLER, &[], &[]), Ends(11));
     assert_eq!(bad_return(State, 0, 1, &[], &[]), Ends(11));
     assert_eq!(bad_return(State, SEGV, 1, &[], &[]), Ends(11));
-    // One that waits takes it in: its siginfo, neither blocked nor ignored.
-    assert_eq!(bad_return(State, SEGV, 0, &[11], &[]), Ends(11));
-    assert_eq!(bad_return(State, SEGV, 1, &[11], &[]), Ends(11));
-    assert_eq!(
-        bad_return(State, 0, HANDLER, &[11], &[]),
-        Handler(-6, true, 0x400000)
-    );
-    assert_eq!(bad_return(State, SEGV, HANDLER, &[11], &[]), Ends(11));
-    assert_eq!(bad_return(State, 0, 1, &[11], &[]), Ends(11));
-    for (other, with_one) in [(8, 8), (4, 4), (15, 11), (2, 11)] {
-        // The forced one goes first; one that waited goes in its turn.
+    for other in [8, 4, 15, 2] {
+        // The forced one goes first.
         assert_eq!(bad_return(State, SEGV, 0, &[other], &[]), Ends(11));
         assert_eq!(bad_return(State, 0, 0, &[other], &[]), Ends(11));
-        assert_eq!(bad_return(State, SEGV, 0, &[11, other], &[]), Ends(with_one));
         // After its handler's frame the other signal is taken.
         assert_eq!(bad_return(State, 0, HANDLER, &[other], &[]), Ends(other));
-        assert_eq!(
-            bad_return(State, 0, HANDLER, &[11, other], &[]),
-            Ends(other)
-        );
-        // One the frame's mask blocks waits on; a handler of it never runs.
-        let kept = 1 << (other - 1);
-        assert_eq!(bad_return(State, SEGV | kept, 0, &[other], &[]), Ends(11));
         assert_eq!(bad_return(State, SEGV, 0, &[other], &[other]), Ends(11));
         assert_eq!(bad_return(State, 0, HANDLER, &[other], &[other]), Other);
+        // One the frame's mask blocks waits on: its handler does not run.
+        let kept = 1 << (other - 1);
+        assert_eq!(
+            bad_return(State, kept, HANDLER, &[other], &[other]),
+            Handler(0x80, true, 0x400000)
+        );
     }
-    // No canonical address: the return itself faults, after the signals
-    // that wait, and the handler's frame has the address.
+    // No frame: the mask stays as it was, and the call gives 0, also with
+    // a stack pointer that has no room for a frame's start below it.
+    assert_eq!(bad_return(Gone(24), 0, 0, &[], &[]), Ends(11));
+    assert_eq!(bad_return(Gone(24), 0, HANDLER, &[], &[]), Ends(11));
+    assert_eq!(bad_return(Gone(24), 0, 0, &[8], &[]), Ends(11));
+    for stack in [24, 4] {
+        assert!(matches!(
+            bad_return_of(Gone(stack), 0, HANDLER, &[], &[], false),
+            Handler(0x80, false, _)
+        ));
+    }
+    // Not as Linux, which lets a SIGSEGV that waits for the thread take
+    // the forced one in, in its turn among the others (after a SIGFPE,
+    // with its own siginfo for a handler): the process ends at once.
+    for frame in [0, SEGV] {
+        for segv in [0, 1, HANDLER] {
+            assert_eq!(bad_return(State, frame, segv, &[11], &[]), Ends(11));
+            assert_eq!(bad_return(State, frame, segv, &[11, 8], &[]), Ends(11));
+            assert_eq!(bad_return(Gone(24), frame, segv, &[11, 8], &[]), Ends(11));
+        }
+    }
+    // Nor as Linux, which restores an instruction pointer that is no
+    // canonical address, takes the signals that wait and lets the return
+    // fault: such a frame is one that cannot be restored, registers and all.
     assert_eq!(bad_return(Address, SEGV, 0, &[], &[]), Ends(11));
-    assert_eq!(
-        bad_return(Address, 0, HANDLER, &[], &[]),
-        Handler(0x80, true, 1 << 63)
-    );
-    assert_eq!(bad_return(Address, SEGV, HANDLER, &[], &[]), Ends(11));
-    assert_eq!(bad_return(Address, SEGV, 0, &[8], &[]), Ends(8));
-    assert_eq!(bad_return(Address, SEGV, 0, &[11, 8], &[]), Ends(8));
-    assert_eq!(bad_return(Address, SEGV, 0, &[15], &[]), Ends(15));
-    assert_eq!(bad_return(Address, SEGV, 0, &[11], &[]), Ends(11));
-    assert_eq!(
-        bad_return(Address, 0, HANDLER, &[11], &[]),
-        Handler(-6, true, 1 << 63)
-    );
-    // No frame: the mask stays as it was.
-    assert_eq!(bad_return(Gone, 0, 0, &[], &[]), Ends(11));
-    assert_eq!(bad_return(Gone, 0, HANDLER, &[], &[]), Ends(11));
-    assert_eq!(bad_return(Gone, 0, 0, &[8], &[]), Ends(11));
-    assert_eq!(bad_return(Gone, 0, 0, &[11, 8], &[]), Ends(11));
     assert!(matches!(
-        bad_return_of(Gone, 0, HANDLER, &[], &[], false),
-        Handler(0x80, false, _)
+        bad_return(Address, 0, HANDLER, &[], &[]),
+        Handler(0x80, true, at) if at != 1 << 63
     ));
+    assert_eq!(bad_return(Address, SEGV, HANDLER, &[], &[]), Ends(11));
+    assert_eq!(bad_return(Address, SEGV, 0, &[8], &[]), Ends(11));
+    assert_eq!(bad_return(Address, SEGV, 0, &[15], &[]), Ends(11));
+    assert_eq!(bad_return(Address, 0, HANDLER, &[11], &[]), Ends(11));
 }
 #[test]
 fn modify_ldt_reloads_ds_and_es_that_name_the_table() {

@@ -4097,7 +4097,7 @@ fn a_fault_a_tracer_may_have_mended_does_not_end_its_thread() {
             other => panic!("{other:?}"),
         }
     });
-    // It has looked at the fault and at its tracer, and not yet stopped.
+    // It has looked at the fault and at how often it stopped, not yet at its tracer.
     come.recv_timeout(MEETS).unwrap();
     assert_eq!(g.pt(SEIZE, child, 0, 0), 0);
     assert_eq!(g.pt(INTERRUPT, child, 0, 0), 0);

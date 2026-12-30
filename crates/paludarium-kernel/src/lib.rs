@@ -3637,51 +3637,13 @@ impl Kernel {
                 thread.cpu.gpr[reg::RAX] = value;
                 self.checkpoint(thread, mem)
             }
-            syscalls::Outcome::Restored => {
-                let next = self.checkpoint(thread, mem);
-                // The signals that wait are taken first, and a handler's
-                // frame keeps the address; only the return itself faults.
-                if next == Next::Resume && signals::returns_nowhere(thread.cpu.rip) {
-                    // One like it that the thread blocks takes it in, and
-                    // ends the process as the fault forces it, as below.
-                    let stops = thread.state.ptrace.stops;
-                    signals::queue(&mut thread.state, signals::segment_fault(13, 0));
-                    let next = self.checkpoint(thread, mem);
-                    if next == Next::Resume
-                        && signals::returns_nowhere(thread.cpu.rip)
-                        && stops == thread.state.ptrace.stops
-                        && !self.traced(thread.tid)
-                        && let Some(waiting) = signals::blocked_like(&thread.state, signal::SIGSEGV)
-                    {
-                        self.fixup_robust_unlock(thread, mem);
-                        let waiting = signals::take_pending(&mut thread.state, waiting);
-                        let siginfo = signals::siginfo(&thread.state, &waiting);
-                        return self.terminate_with(thread, signal::SIGSEGV, siginfo);
-                    }
-                    return next;
-                }
-                next
-            }
+            syscalls::Outcome::Restored => self.checkpoint(thread, mem),
             syscalls::Outcome::BadFrame => {
-                let at = (thread.cpu.rip, thread.cpu.gpr[reg::RSP]);
-                let stops = thread.state.ptrace.stops;
-                let unblocked = signals::force_bad_frame(&mut thread.state);
-                if let Some(action) = unblocked {
-                    self.group.set_action(signal::SIGSEGV, action);
-                }
-                let next = self.checkpoint(thread, mem);
-                // One that waited, was let through and yet was not taken
-                // (the init of a PID namespace drops what has no handler)
-                // ends the process all the same, as a forced signal does.
-                if unblocked.is_some()
-                    && next == Next::Resume
-                    && at == (thread.cpu.rip, thread.cpu.gpr[reg::RSP])
-                    && stops == thread.state.ptrace.stops
-                    && !self.traced(thread.tid)
-                {
+                if !signals::forces_bad_frame(&thread.state) {
                     return self.terminate(thread, signal::SIGSEGV);
                 }
-                next
+                signals::queue(&mut thread.state, rseq::forced_sigsegv());
+                self.checkpoint(thread, mem)
             }
             // The return to the restored context faults on its SS, as
             // Linux's `iret` does, at the restored instruction.

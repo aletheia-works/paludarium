@@ -1572,7 +1572,8 @@ fn a_copy_under_ppoll_s_temporary_mask_ends_for_a_fatal_signal_it_unblocks() {
     assert!((child as i64) > 0, "{child:#x}");
     let (mut kernel, mut thread) = f.kernel.take_child().unwrap();
     let done = AtomicBool::new(false);
-    let (main_kernel, main_thread, mem) = (&mut f.kernel, &mut f.thread, &f.mem);
+    let (main_kernel, main_thread) = (&mut f.kernel, &mut f.thread);
+    let (mem, done) = (&f.mem, &done);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for _ in 0..300 {
@@ -1602,9 +1603,15 @@ fn a_copy_under_ppoll_s_temporary_mask_ends_for_a_fatal_signal_it_unblocks() {
                 std::thread::yield_now();
             }
             assert_eq!(call(TGKILL, &[pid, main_tid, SIGTERM]), 0);
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            // Entries of fd -1, which poll passes over, should the copy have
-            // waited on.
+            // The page stays empty until the copy has ended, however late its
+            // thread runs: it asks whether the page was filled first.
+            for _ in 0..1000 {
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Entries of fd -1, which poll passes over, as the copy waited on.
             mem.write(GuestAddr(SRC), &[0xff; PAGE as usize]).unwrap();
             let copy = DATA + 0x5000;
             let words: Vec<u8> = [AREA, SRC, PAGE, 0, 0]

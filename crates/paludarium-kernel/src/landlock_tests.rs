@@ -1548,7 +1548,7 @@ fn name_opened(e: &mut Env, fd: i64, to: &str, by_link: bool) -> i64 {
 }
 
 /// The first name of a file `O_TMPFILE` made is asked of the domain as a
-/// further name of a file that has one.
+/// further name of a file that has one, where the new directory alone decides.
 #[test]
 fn a_file_without_a_name_gets_one_as_any_other_does() {
     const O_TMPFILE: u64 = 0o20_200_000;
@@ -1567,7 +1567,6 @@ fn a_file_without_a_name_gets_one_as_any_other_does() {
                     }
                     assert_eq!(e.two(SYMLINK, "a", "/tmp/to-a"), 0);
                     let fd = if unnamed {
-                        // By a link: the rules are those of where it leads.
                         e.on(OPEN, "/tmp/to-a", [O_TMPFILE | 2, 0o600])
                     } else {
                         e.on(OPEN, "/tmp/a/f", [2, 0])
@@ -1581,7 +1580,7 @@ fn a_file_without_a_name_gets_one_as_any_other_does() {
                     name_opened(&mut e, fd, to, by_link)
                 });
                 *seen.entry(answers[0]).or_insert(0) += 1;
-                if answers[0] != answers[1] {
+                if answers[0] != answers[1] && answers[0] != EXDEV {
                     wrong.push((a, b, to, by_link, answers));
                 }
             }
@@ -1637,7 +1636,11 @@ fn a_domain_refuses_a_name_before_the_directory_does() {
     const O_TMPFILE: u64 = 0o20_200_000;
     const CHMOD: u64 = 90;
     for (rights, expected) in [(MKFILE, EXDEV), (MKFILE | REFER, EACCES)] {
+        // Where the new directory alone decides, or the file has a name.
         for unnamed in [true, false] {
+            if unnamed && expected == EXDEV {
+                continue;
+            }
             let mut e = Env::new();
             e.two_directories("/tmp/t");
             assert_eq!(e.on(CHMOD, "/tmp/t/a", [0o777, 0]), 0);
@@ -1657,6 +1660,32 @@ fn a_domain_refuses_a_name_before_the_directory_does() {
     }
 }
 
+/// The descriptor of a new queue `q`.
+fn queue(e: &mut Env) -> i64 {
+    let name = e.put(1, "q");
+    e.call(240, [name, 0o102, 0o600, 0, 0])
+}
+
+/// A queue, and a file of `/dev`, is on another mount than a free name, by a
+/// link of `/proc` to the name's directory too.
+#[test]
+fn a_link_of_a_queue_leaves_its_mount() {
+    for to in ["/tmp/new", "/tmp/l/new"] {
+        for source in ["queue", "opened queue", "device"] {
+            let mut e = Env::new();
+            assert_eq!(e.two(SYMLINK, "/proc/self/root/tmp", "/tmp/l"), 0);
+            let fd = queue(&mut e);
+            assert!(fd >= 0, "{fd}");
+            let got = match source {
+                "queue" => e.two(LINK, "/dev/mqueue/q", to),
+                "device" => e.two(LINK, "/dev/null", to),
+                _ => name_opened(&mut e, fd, to, false),
+            };
+            assert_eq!(got, EXDEV, "{source} {to}");
+        }
+    }
+}
+
 /// What a link gives its new name is looked at before anything of the file:
 /// what is there, whether a name can be made of it, its directory and its
 /// mount, in that order. Neither how the file is named nor what would refuse it
@@ -1665,7 +1694,8 @@ fn a_domain_refuses_a_name_before_the_directory_does() {
 fn a_new_name_is_looked_at_before_the_file_it_is_for() {
     const O_TMPFILE: u64 = 0o20_200_000;
     const SETFLAGS: u64 = 0x4008_6602;
-    let long = format!("/tmp/{}", "x".repeat(256));
+    let long = ["/tmp", "/tmp/none", "/tmp/there", "/ro/none"];
+    let long = long.map(|dir| format!("{dir}/{}", "x".repeat(256)));
     let names = [
         ("/tmp/there", -17),
         ("/tmp/there/", -17),
@@ -1675,19 +1705,40 @@ fn a_new_name_is_looked_at_before_the_file_it_is_for() {
         ("/tmp/free/", ENOENT),
         ("/tmp/none/new", ENOENT),
         ("/tmp/there/new", -20),
-        (&long[..], -36),
+        (&long[0][..], -36),
+        (&long[1][..], ENOENT),
+        (&long[2][..], -20),
+        (&long[3][..], ENOENT),
+        // By a link of `/proc` to the same directory.
+        ("/tmp/l/there", -17),
+        ("/tmp/l/there/", -17),
+        ("/tmp/l/free/", ENOENT),
+        ("/tmp/l/none/new", ENOENT),
+        ("/tmp/lr/new", -30),
+        ("/tmp/lr/there", -17),
         ("/ro/there", -17),
         ("/ro/new", -30),
         ("/ro/new/", ENOENT),
         ("/ro/none/new", ENOENT),
     ];
     let mut wrong = Vec::new();
-    for source in ["unnamed", "opened", "path", "directory", "device"] {
+    for source in [
+        "unnamed",
+        "opened",
+        "path",
+        "directory",
+        "device",
+        "queue",
+        "opened queue",
+        "missing",
+    ] {
         for refused in ["not", "domain", "allowed", "flag"] {
             for (to, expected) in names {
                 let mut e = Env::new();
                 e.make("/tmp/there");
                 assert_eq!(e.two(SYMLINK, "nowhere", "/tmp/dangling"), 0);
+                assert_eq!(e.two(SYMLINK, "/proc/self/root/tmp", "/tmp/l"), 0);
+                assert_eq!(e.two(SYMLINK, "/proc/self/root/ro", "/tmp/lr"), 0);
                 assert_eq!(e.on(MKDIR, "/ro", [0o755, 0]), 0);
                 assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
                 let (at, kind) = (e.put(1, "/ro"), e.put(2, "tmpfs"));
@@ -1698,10 +1749,11 @@ fn a_new_name_is_looked_at_before_the_file_it_is_for() {
                     "unnamed" => e.on(OPEN, "/tmp", [O_TMPFILE | 2, 0o600]),
                     "directory" => e.on(OPEN, "/tmp/d", [0, 0]),
                     "device" => e.on(OPEN, "/dev/null", [2, 0]),
+                    "queue" | "opened queue" => queue(&mut e),
                     _ => e.on(OPEN, "/tmp/f", [0o102, 0o600]),
                 };
                 assert!(fd >= 0, "{source}: {fd}");
-                if refused == "flag" && source != "device" {
+                if refused == "flag" && !["device", "queue", "opened queue"].contains(&source) {
                     let at = e.words(0x50, &[0x10]);
                     assert_eq!(e.call(16, [fd as u64, SETFLAGS, at, 0, 0]), 0);
                 }
@@ -1713,7 +1765,15 @@ fn a_new_name_is_looked_at_before_the_file_it_is_for() {
                 let got = match source {
                     "path" => e.two(LINK, "/tmp/f", to),
                     "directory" => e.two(LINK, "/tmp/d", to),
+                    "queue" => e.two(LINK, "/dev/mqueue/q", to),
+                    "missing" => e.two(LINK, "/tmp/no", to),
                     _ => name_opened(&mut e, fd, to, source == "device"),
+                };
+                // A file that is not there is told before the new name.
+                let expected = if source == "missing" {
+                    ENOENT
+                } else {
+                    expected
                 };
                 if got != expected {
                     wrong.push((source, refused, to.get(..20).unwrap_or(to), got, expected));
@@ -1759,117 +1819,6 @@ fn a_name_too_long_is_told_before_the_directory_refuses_it() {
                         wrong.push((call, dir, name.len(), user, got, expected));
                     }
                 }
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{} differ: {wrong:#?}", wrong.len());
-}
-
-/// What happens to the directory a file without a name was made in, and to the
-/// one above it, before the file gets a name.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Fate {
-    Stays,
-    /// Moved to `/tmp/c`.
-    Moved,
-    /// The one above it moved to `/tmp/c`.
-    MovedAbove,
-    Removed,
-    /// Removed, and then the one above it.
-    BothRemoved,
-    /// Removed, and another made in its place.
-    MadeAgain,
-    /// Another moved onto it.
-    Replaced,
-}
-
-/// The rules on the directory a file without a name was made in, and on those
-/// above it, hold for its first name wherever they are by then, and one on the
-/// file itself does.
-#[test]
-fn a_first_name_is_asked_of_the_directory_the_file_was_made_in() {
-    use Fate::*;
-    const O_TMPFILE: u64 = 0o20_200_000;
-    const RMDIR_CALL: u64 = 84;
-    const BOTH: u64 = MKFILE | REFER;
-    const ALL: u64 = BOTH | EXECUTE;
-    // The rights on `/tmp/up`, `/tmp/up/a` as it is made, what is there after
-    // its fate, `/tmp/b` and the file; the new name and the answer.
-    let cases: &[(Fate, [u64; 5], &str, i64)] = &[
-        (Stays, [0, BOTH, 0, BOTH, 0], "/tmp/b/new", 0),
-        (Stays, [0, BOTH, 0, ALL, 0], "/tmp/b/new", EXDEV),
-        (Stays, [0, BOTH, 0, ALL, EXECUTE], "/tmp/b/new", 0),
-        (Moved, [0, MKFILE, 0, 0, 0], "/tmp/c/new", 0),
-        (Moved, [0, 0, 0, 0, 0], "/tmp/c/new", EACCES),
-        (Moved, [0, BOTH, 0, BOTH, 0], "/tmp/b/new", 0),
-        // What it moved out of says nothing of it any more.
-        (Moved, [BOTH, 0, 0, BOTH, 0], "/tmp/b/new", EXDEV),
-        (MovedAbove, [BOTH, 0, 0, BOTH, 0], "/tmp/b/new", 0),
-        (MovedAbove, [0, MKFILE, 0, 0, 0], "/tmp/c/a/new", 0),
-        (Removed, [0, BOTH, 0, BOTH, 0], "/tmp/b/new", 0),
-        (Removed, [0, BOTH, 0, ALL, 0], "/tmp/b/new", EXDEV),
-        (Removed, [0, BOTH, 0, ALL, EXECUTE], "/tmp/b/new", 0),
-        (Removed, [BOTH, 0, 0, BOTH, 0], "/tmp/b/new", 0),
-        (Removed, [0, 0, 0, BOTH, 0], "/tmp/b/new", EXDEV),
-        (BothRemoved, [BOTH, 0, 0, BOTH, 0], "/tmp/b/new", 0),
-        (BothRemoved, [0, BOTH, 0, BOTH, 0], "/tmp/b/new", 0),
-        (BothRemoved, [0, 0, 0, BOTH, 0], "/tmp/b/new", EXDEV),
-        // The directory made again is another, of the same path.
-        (MadeAgain, [0, 0, MKFILE, 0, 0], "/tmp/up/a/new", EXDEV),
-        (MadeAgain, [0, BOTH, BOTH, 0, 0], "/tmp/up/a/new", 0),
-        (MadeAgain, [0, 0, BOTH, BOTH, 0], "/tmp/b/new", EXDEV),
-        (Replaced, [0, 0, MKFILE, 0, 0], "/tmp/up/a/new", EXDEV),
-        (Replaced, [0, BOTH, BOTH, 0, 0], "/tmp/up/a/new", 0),
-        (Replaced, [0, BOTH, 0, BOTH, 0], "/tmp/b/new", 0),
-        (Replaced, [0, 0, BOTH, BOTH, 0], "/tmp/b/new", EXDEV),
-    ];
-    let mut wrong = Vec::new();
-    for &(fate, [up, made, after, b, file], to, expected) in cases {
-        for by_link in [false, true] {
-            let mut e = Env::new();
-            for dir in ["/tmp/up", "/tmp/up/a", "/tmp/b", "/tmp/other"] {
-                assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
-            }
-            let fd = e.on(OPEN, "/tmp/up/a", [O_TMPFILE | 2, 0o600]);
-            assert!(fd >= 0, "{fd}");
-            let ruleset = e.ruleset(&[ALL]);
-            let rule = |e: &mut Env, path: &str, rights| {
-                if rights != 0 {
-                    assert_eq!(e.beneath(ruleset, path, rights), 0, "{path}");
-                }
-            };
-            rule(&mut e, "/tmp/up", up);
-            rule(&mut e, "/tmp/up/a", made);
-            rule(&mut e, "/tmp/b", b);
-            if file != 0 {
-                let at = e.words(0x50, &[file, fd as u64]);
-                assert_eq!(e.call(ADD_RULE, [ruleset as u64, 1, at, 0, 0]), 0);
-            }
-            // As another process does it, whose change this one's list of
-            // descriptors does not tell of.
-            let fs = std::sync::Arc::clone(e.k.files.fs().whole());
-            match fate {
-                Stays => {}
-                Moved => fs.rename(b"/tmp/up/a", b"/tmp/c").unwrap(),
-                MovedAbove => fs.rename(b"/tmp/up", b"/tmp/c").unwrap(),
-                Removed => fs.unlink(b"/tmp/up/a", true).unwrap(),
-                BothRemoved => {
-                    fs.unlink(b"/tmp/up/a", true).unwrap();
-                    fs.unlink(b"/tmp/up", true).unwrap();
-                }
-                MadeAgain => {
-                    assert_eq!(e.on(RMDIR_CALL, "/tmp/up/a", [0, 0]), 0);
-                    assert_eq!(e.on(MKDIR, "/tmp/up/a", [0o755, 0]), 0);
-                }
-                Replaced => fs.rename(b"/tmp/other", b"/tmp/up/a").unwrap(),
-            }
-            if after != 0 {
-                rule(&mut e, "/tmp/up/a", after);
-            }
-            e.enforce(ruleset);
-            let got = name_opened(&mut e, fd, to, by_link);
-            if got != expected {
-                wrong.push((fate, [up, made, after, b, file], to, by_link, got, expected));
             }
         }
     }

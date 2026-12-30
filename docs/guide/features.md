@@ -621,10 +621,9 @@ kernel.
   directory, and a link in `/proc/self/fd` that reads
   `<directory>/#<inode> (deleted)`. `linkat` gives it a name with
   `AT_EMPTY_PATH`, or through that link with `AT_SYMLINK_FOLLOW`, unless it
-  was made with `O_EXCL` or its name was removed again (`ENOENT`), and asks
-  Landlock, the permissions of the directory and the file's own flags as for
-  any other file. Landlock's rules are those of the directory the file was made
-  in, also once that was moved, removed or replaced, and of the file itself. With
+  was made with `O_EXCL` or its name was removed again (`ENOENT`), once
+  Landlock lets the thread make such a file in the new directory, then that
+  directory's permissions, then the file's own flags allow it. With
   `AT_EMPTY_PATH` a descriptor opened with other credentials than the
   thread's now, by a parent before `fork` or before the thread changed
   them, links only with `CAP_DAC_READ_SEARCH` (`ENOENT`), as Linux compares
@@ -11305,7 +11304,7 @@ one only with an `--allow-net`.
   memfd, a pipe, a socket or a file of `/proc` is on a filesystem of its own
   (`EXDEV`). Linux 6.10 and later also refuse `AT_EMPTY_PATH` for a file
   opened with other credentials than the caller's, without
-  `CAP_DAC_READ_SEARCH` (`ENOENT`); this is not checked.
+  `CAP_DAC_READ_SEARCH` (`ENOENT`).
 - Landlock restricts a thread's access to file hierarchies and TCP and UDP
   ports and what it may reach outside its domain, at ABI version 12 with errata 1 to 5:
   `landlock_create_ruleset` (and its version and errata queries),

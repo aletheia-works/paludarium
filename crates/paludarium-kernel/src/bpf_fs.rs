@@ -127,11 +127,12 @@ pub(crate) fn pin(
     if c.files.fs().metadata(&p, false).is_ok() {
         return Err(Errno::EEXIST);
     }
+    // The directory must be there for the checks after it.
+    crate::files::parent_there(c, &p.prefix(crate::permissions::trimmed(&p).len()))?;
+    crate::permissions::short_enough(&raw)?;
     if raw.last() == Some(&b'/') {
         return Err(Errno::ENOENT);
     }
-    // The directory must be there for the checks after it.
-    c.files.fs().metadata(&split(&p).0, true)?;
     crate::permissions::want_write_new(c.files, dir, &raw, false)?;
     let Some(at) = on_bpffs(c, &p, false) else {
         return Err(Errno::EPERM);

@@ -6266,28 +6266,41 @@ fn opened_descriptor(c: &Context<'_>, fd: u64) -> Result<Descriptor, Errno> {
 }
 /// What a link asks of the name `new`, `raw` from `dir`, before anything of the
 /// file it is for, in Linux's order: the directories on the way may be
-/// searched, nothing is there (`EEXIST`), a file can have such a name
-/// (`ENAMETOOLONG`) in a directory that is there (`ENOENT`, `ENOTDIR`), no slash
-/// ends it (`ENOENT`), and its mount is not read-only (`EROFS`).
+/// searched, nothing is there (`EEXIST`), its directory is (`ENOENT`,
+/// `ENOTDIR`), a file can have such a name (`ENAMETOOLONG`), no slash ends it
+/// (`ENOENT`), and its mount is not read-only (`EROFS`). `new` is where the walk
+/// led, past the links of `/proc`, which `raw` is not. A name in the kernel's own
+/// directories is left to the comparison of the mounts.
 fn new_link_name(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(), Errno> {
-    use crate::permissions::{last_itself, new_name, search, trimmed, want_write_new};
+    use crate::permissions::{last_is_name, last_itself, new_name, search, short_enough};
+    use crate::permissions::{trimmed, want_write_in};
     // A slash after the name has nothing followed.
     search(c, &c.process.credentials, dir, last_itself(raw), false)?;
-    new_name(c.files, dir, raw, false)?;
+    if !last_is_name(raw) {
+        new_name(c.files, dir, raw, false)?;
+    }
     let name = &new.prefix(trimmed(new).len());
     match c.files.fs().metadata(name, false) {
         Ok(_) => return Err(Errno::EEXIST),
-        // The kernel's own directories, whose mount says more.
         Err(_) if generated(name) => return Ok(()),
-        Err(Errno::ENOENT) => parent_there(c, name)?,
+        // Too long a name is told before any walk.
+        Err(Errno::ENOENT | Errno::ENAMETOOLONG) => parent_there(c, name)?,
         Err(error) => return Err(error),
     }
-    want_write_new(c.files, dir, raw, false)
+    short_enough(raw)?;
+    if last_is_name(raw) && raw.last() == Some(&b'/') {
+        return Err(Errno::ENOENT);
+    }
+    if !last_is_name(raw) || !c.files.fs().any_read_only() {
+        return Ok(());
+    }
+    want_write_in(c.files, &name.parent())
 }
 /// The name `new`, which [`new_link_name`] allows on the file's own mount,
-/// for the open file of `d`, which has none: what Landlock allows, a directory
-/// the thread may write and search (`EACCES`), a file of status `stat` that
-/// may change (`EPERM`), then its file system, which gives a name only to a
+/// for the open file of `d`, which its own path does not name: the right
+/// that Landlock's rules give to make such a file in the new directory, a
+/// directory the thread may write and search (`EACCES`), a file of status `stat`
+/// that may change (`EPERM`), then its file system, which gives a name only to a
 /// file `O_TMPFILE` made without `O_EXCL` (else `ENOENT`).
 fn link_unnamed(
     c: &Context<'_>,
@@ -6296,30 +6309,9 @@ fn link_unnamed(
     new: &Route,
 ) -> Result<u64, Errno> {
     if c.process.credentials.landlock != Default::default() {
-        // Where the file is now, not where it was made: another process may
-        // have moved the directory, or removed it.
-        let old = d.file.guest_path_hint().unwrap_or_else(|| d.path.clone());
-        let old = Route::from_root(&old[..]);
-        let old = landlock_target(c, &old, false).unwrap_or(old);
-        let own = (descriptor_device(c, d), stat.inode);
-        let removed = d.file.removed_above();
-        // How many names lead to it, none to the root.
-        let depth = |path: &Route| match &path[..] {
-            b"/" => 0,
-            path => path.iter().filter(|&&b| b == b'/').count(),
-        };
-        let was = |path: &Route| {
-            if *path == old {
-                return Some(own);
-            }
-            let above = depth(&old).saturating_sub(depth(path));
-            match removed.iter().find(|(names, _)| *names == above) {
-                Some((_, directory)) => Some(*directory),
-                None => identity(c, path),
-            }
-        };
         let new = landlock_target(c, new, false).ok_or(Errno::ENOENT)?;
-        crate::landlock::named(c, (&old, &was, stat), &new)?;
+        let needs = crate::landlock::make_access(stat.mode, stat.rdev);
+        crate::landlock::check(c, &new.parent(), needs)?;
     }
     crate::permissions::create(c, &c.process.credentials, new_dir, new_raw, false)?;
     attributes::unchangeable(stat)?;
@@ -6331,7 +6323,8 @@ fn link_unnamed(
 /// path ends in, and a link in `/proc/self/fd` to the descriptor's file, and
 /// `AT_EMPTY_PATH` with an empty old path links the file `olddir` holds
 /// (the working directory's, a directory, is EPERM). The old name is looked
-/// up, then the new one ([`new_link_name`]), which must be on the same mount
+/// up, then the new one ([`new_link_name`], or for one in `/dev` or `/proc`
+/// [`generated_names::link_to`] where a path names the file), which must be on the same mount
 /// (EXDEV), then `fs.protected_hardlinks` asks whose file it is
 /// ([`crate::permissions::may_link`]) and Landlock, all before `may_create`. A file no
 /// path names any more is ENOENT, as Linux's `vfs_link` finds it with no
@@ -6353,12 +6346,13 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         let new_raw = name_path(c, new_ptr)?;
         let old_path = path_from(c, old_dir, &old_raw);
         let old_name = queue_name(&searched_first(c, old_dir, &old_raw, old_path)?);
-        let new_name = queue_name(&named_parent_through(c, new_dir, new_raw.clone())?);
+        let new = named_parent_through(c, new_dir, new_raw.clone())?;
+        let new_name = queue_name(&new);
         if old_name.is_some() || new_name.is_some() {
             return link_queue(
                 c,
                 (old_dir, old_raw, follow),
-                (new_dir, &new_raw),
+                (new_dir, &new_raw, &new),
                 (old_name, new_name),
             );
         }
@@ -6478,8 +6472,8 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(EXDEV);
     }
     crate::bpf_fs::lookup(c, &new)?;
-    let source = c.files.fs().metadata(&old, false).ok();
-    // `EXDEV`, which the link finds below, is another mount's, a bind mount
+    let source = &c.files.fs().metadata(&old, false)?;
+    // `EXDEV` is another mount's, a bind mount
     // of the same files too. It comes after `filename_create`'s walk to the
     // new name, which is not there, and before `may_linkat`'s check and
     // Landlock's (`hook_path_link`), which come before `vfs_link`'s permission
@@ -6489,41 +6483,39 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         c.files.fs().mount_id_at(&old, false) == c.files.fs().mount_id_at(new_name, false);
     let protected = c.processes.sysctls.protected_hardlinks();
     let restricted = c.process.credentials.landlock != Default::default();
-    // Where nothing later can refuse the file, `create` and the link itself
-    // find the same of the new name.
-    let refusable = |source: &FileStat| {
-        let directory = source.mode & 0o170000 == DIRECTORY;
-        protected
-            || restricted
-            || !one_mount
-            || directory
-            || attributes::unchangeable(source).is_err()
-    };
-    if let Some(source) = &source
-        && refusable(source)
+    // Where nothing later can refuse the file, `create` finds the same of a new
+    // name that a file can have, on a mount that is written.
+    let odd = new_raw.last() == Some(&b'/')
+        || crate::permissions::short_enough(&new_raw).is_err()
+        || c.files.fs().any_read_only();
+    if odd
+        || protected
+        || restricted
+        || !one_mount
+        || source.mode & 0o170000 == DIRECTORY
+        || attributes::unchangeable(source).is_err()
     {
         new_link_name(c, new_dir, &new_raw, &new)?;
-        if one_mount && protected {
-            crate::permissions::may_link(&c.process.credentials, source)?;
-        }
     }
-    if restricted
-        && one_mount
-        && let (Some((old_path, Some(old_stat))), Some((new_path, None))) =
-            (landlock_named(c, &old), landlock_named(c, &new))
-    {
+    if !one_mount {
+        return Err(EXDEV);
+    }
+    if protected {
+        crate::permissions::may_link(&c.process.credentials, source)?;
+    }
+    if restricted {
+        let (old_path, old_stat) = landlock_named(c, &old).ok_or(Errno::ENOENT)?;
+        let old_stat = old_stat.ok_or(Errno::ENOENT)?;
+        let (new_path, there) = landlock_named(c, &new).ok_or(Errno::ENOENT)?;
+        if there.is_some() {
+            return Err(Errno::EEXIST);
+        }
         let link = crate::landlock::Move::Link;
         crate::landlock::moved(c, link, (&old_path, &old_stat), (&new_path, None))?;
     }
-    if source.is_some() && one_mount {
-        crate::permissions::create(c, &c.process.credentials, new_dir, &new_raw, false)?;
-    }
+    crate::permissions::create(c, &c.process.credentials, new_dir, &new_raw, false)?;
     // `vfs_link`: no link to an append-only or immutable file (EPERM).
-    if let Some(source) = &source
-        && one_mount
-    {
-        attributes::unchangeable(source)?;
-    }
+    attributes::unchangeable(source)?;
     c.files.fs().link(&old, &new)?;
     Ok(0)
 }
@@ -13115,12 +13107,6 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
-    fn removed_above(&self) -> Vec<(usize, (u64, u64))> {
-        match &self.file {
-            Shown::File(file) => file.removed_above(),
-            Shown::Stat(_) => Vec::new(),
-        }
-    }
     fn mount_device(&self) -> Option<u64> {
         match &self.file {
             Shown::File(file) => file.mount_device(),
@@ -13281,9 +13267,6 @@ impl FileHandle for DetachedRoot {
     }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         self.file.dentry_path()
-    }
-    fn removed_above(&self) -> Vec<(usize, (u64, u64))> {
-        self.file.removed_above()
     }
     fn mount_device(&self) -> Option<u64> {
         self.file.mount_device()
@@ -18906,7 +18889,7 @@ fn queue_root(p: &[u8]) -> bool {
 }
 /// The check `filename_parentat` makes of the directory a path's last name
 /// is in: it is there (`ENOENT`) and a directory (`ENOTDIR`).
-fn parent_there(c: &Context<'_>, p: &Route) -> Result<(), Errno> {
+pub(crate) fn parent_there(c: &Context<'_>, p: &Route) -> Result<(), Errno> {
     if c.files.fs().metadata(&p.parent(), true)?.mode & 0o170000 != 0o040000 {
         return Err(Errno::ENOTDIR);
     }
@@ -18919,7 +18902,7 @@ fn parent_there(c: &Context<'_>, p: &Route) -> Result<(), Errno> {
 fn link_queue(
     c: &Context<'_>,
     (old_dir, old_raw, follow): (u64, Vec<u8>, bool),
-    (new_dir, new_raw): (u64, &[u8]),
+    (new_dir, new_raw, new): (u64, &[u8], &Route),
     (old_name, new_name): (Option<Vec<u8>>, Option<Vec<u8>>),
 ) -> Result<u64, Errno> {
     match &old_name {
@@ -18935,14 +18918,13 @@ fn link_queue(
             }
         }
     }
-    let new = c.files.path(new_dir, new_raw.to_vec())?;
     match &new_name {
         Some(name) => {
             if crate::mqueue::mounted_there(c, name)? {
                 return Err(Errno::EEXIST);
             }
         }
-        None => new_link_name(c, new_dir, new_raw, &new)?,
+        None => new_link_name(c, new_dir, new_raw, new)?,
     }
     let (Some(old_name), Some(new_name)) = (old_name, new_name) else {
         return Err(EXDEV);

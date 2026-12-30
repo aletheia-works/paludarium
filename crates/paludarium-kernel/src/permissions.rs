@@ -107,7 +107,7 @@ fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
 
 /// Whether a file can have the last name of `raw` (`ENAMETOOLONG`), which the
 /// lookup of it tells before the mount or the directory's mode has a say.
-fn short_enough(raw: &[u8]) -> Result<(), Errno> {
+pub(crate) fn short_enough(raw: &[u8]) -> Result<(), Errno> {
     match trimmed(raw).rsplit(|&b| b == b'/').next() {
         Some(name) if name.len() > 255 => Err(Errno::ENAMETOOLONG),
         _ => Ok(()),
@@ -227,7 +227,7 @@ pub(crate) fn want_write_parent(files: &Files, dir: u64, raw: &[u8]) -> Result<(
     }
 }
 /// [`want_write`] for a change to the directory `parent`, if it is one.
-fn want_write_in(files: &Files, parent: &Route) -> Result<(), Errno> {
+pub(crate) fn want_write_in(files: &Files, parent: &Route) -> Result<(), Errno> {
     // A directory of the kernel's is by its own path, which the caller's
     // namespace may not have (a devtmpfs as its root): its mount says.
     if crate::files::Generated::of(parent).kernels() {

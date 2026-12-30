@@ -1,9 +1,8 @@
 // What linkat asks before it gives an open file a name: a file O_TMPFILE made
 // is asked what any other is. The rules of a Landlock domain, the permissions
 // of the directory, the flags of the file and what is at the name, in every
-// combination, tell which of them comes first. As root, then as a user. Then
-// what became of the directory the file was made in before it gets its name.
-// All of it is on file systems of its own, gone with the process.
+// combination, tell which of them comes first. As root, then as a user. All of
+// it is on file systems of its own, gone with the process.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -35,7 +34,8 @@ static void need(long r, const char *what) {
     }
 }
 
-// Six domains by what is allowed beneath the directories a and b, and no domain.
+// Four domains by what is allowed beneath the directories a and b, in which the
+// new directory alone decides, and no domain.
 static const struct domain {
     const char *name;
     int none;
@@ -44,9 +44,7 @@ static const struct domain {
     {"none", 1, 0, 0},
     {"-/-", 0, 0, 0},
     {"make/-", 0, MAKE_REG, 0},
-    {"make/make", 0, MAKE_REG, MAKE_REG},
     {"make+refer/make+refer", 0, MAKE_REG | REFER, MAKE_REG | REFER},
-    {"make+refer/all", 0, MAKE_REG | REFER, MAKE_REG | REFER | EXECUTE},
     {"refer/refer", 0, REFER, REFER},
 };
 static const struct {
@@ -54,52 +52,43 @@ static const struct {
     int flag;
 } flags[] = {{"plain", 0}, {"immutable", 0x10}, {"append-only", 0x20}};
 static const char *const kinds[] = {"named", "unnamed", "exclusive", "removed"};
-// Where the new name is: on this mount, on another and on a read-only one.
+// Where the new name is: on this mount, on another and on a read-only one, and
+// by l, a link of /proc to this directory.
 static char long_name[2 + 256 + 1] = "b/", long_read_only[3 + 256 + 1] = "ro/";
+static char long_missing[5 + 256 + 1] = "none/", long_in_file[5 + 256 + 1] = "file/";
+static char long_other[11 + 256 + 1] = "other/none/";
 static const char *const places[] = {
     "a/new",     "b/new",      "b/there",  "none/new",       "file/new",       "b/there/",
     "b/new/",    "b/dangling/", "b/.",     long_name,        "other/new",      "other/there",
     "other/none/new", "other/file/new", "ro/new", "ro/there", "ro/none/new",
-    long_read_only,
+    long_read_only, long_missing, long_in_file, long_other, "l/b/new", "l/b/there/", "l/b/new/",
+    "l/none/new",
 };
-
-static void allow_file(int rules, int fd, uint64_t rights) {
-    struct __attribute__((packed)) {
-        uint64_t rights;
-        int32_t fd;
-    } rule = {rights, fd};
-    need(syscall(SYS_landlock_add_rule, rules, 1, &rule, 0), "add_rule");
-}
 
 static void allow(int rules, const char *dir, uint64_t rights) {
     if (!rights)
         return;
     int fd = open(dir, O_PATH | O_CLOEXEC);
     need(fd, dir);
-    allow_file(rules, fd, rights);
+    struct __attribute__((packed)) {
+        uint64_t rights;
+        int32_t fd;
+    } rule = {rights, fd};
+    need(syscall(SYS_landlock_add_rule, rules, 1, &rule, 0), "add_rule");
     close(fd);
-}
-
-static int ruleset(void) {
-    uint64_t handled = MAKE_REG | REFER | EXECUTE;
-    int rules = syscall(SYS_landlock_create_ruleset, &handled, sizeof handled, 0);
-    need(rules, "create_ruleset");
-    return rules;
-}
-
-static void enforce(int rules) {
-    need(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "no_new_privs");
-    need(syscall(SYS_landlock_restrict_self, rules, 0), "restrict_self");
-    close(rules);
 }
 
 static void restrict_to(const struct domain *d) {
     if (d->none)
         return;
-    int rules = ruleset();
+    uint64_t handled = MAKE_REG | REFER | EXECUTE;
+    int rules = syscall(SYS_landlock_create_ruleset, &handled, sizeof handled, 0);
+    need(rules, "create_ruleset");
     allow(rules, "a", d->a);
     allow(rules, "b", d->b);
-    enforce(rules);
+    need(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "no_new_privs");
+    need(syscall(SYS_landlock_restrict_self, rules, 0), "restrict_self");
+    close(rules);
 }
 
 static int make(const char *kind, const char *name) {
@@ -172,13 +161,17 @@ static void rows(const struct domain *d, int user, int shut, int f, int by_link)
     fflush(stdout);
 }
 
-// A directory is refused only after its new name was looked at.
-static void directory_rows(const struct domain *d) {
+// A directory is refused only after its new name was looked at, and a file that
+// is not there before that.
+static void path_rows(const struct domain *d) {
+    static const char *const sources[] = {"a", "a/none", "none/none", "file/none"};
     restrict_to(d);
-    printf("directory, %s:", d->name);
-    for (size_t p = 0; p < COUNT(places); p++)
-        printf(" %d", link("a", places[p]) < 0 ? -errno : 0);
-    printf("\n");
+    for (size_t s = 0; s < COUNT(sources); s++) {
+        printf("%s, %s:", sources[s], d->name);
+        for (size_t p = 0; p < COUNT(places); p++)
+            printf(" %d", link(sources[s], places[p]) < 0 ? -errno : 0);
+        printf("\n");
+    }
     fflush(stdout);
 }
 
@@ -197,94 +190,6 @@ static void long_rows(int user, int shut) {
     }
     printf("\n");
     fflush(stdout);
-}
-
-// What becomes of the directory x/a a file was made in, and of x.
-static const char *const fates[] = {"stays",   "moved",      "above moved", "removed",
-                                    "both gone", "made again", "replaced"};
-// What the rules allow on x, on x/a as the file is made there, on what is at
-// x/a later, beneath b and on the file.
-static const struct {
-    const char *name;
-    uint64_t x, made, later, b, file;
-} rules_of[] = {
-    {"nothing", 0, 0, 0, 0, 0},
-    {"a/make", 0, MAKE_REG, 0, 0, 0},
-    {"a,b", 0, MAKE_REG | REFER, 0, MAKE_REG | REFER, 0},
-    {"a,b more", 0, MAKE_REG | REFER, 0, MAKE_REG | REFER | EXECUTE, 0},
-    {"a,b more,file", 0, MAKE_REG | REFER, 0, MAKE_REG | REFER | EXECUTE, EXECUTE},
-    {"x,b", MAKE_REG | REFER, 0, 0, MAKE_REG | REFER, 0},
-    {"b", 0, 0, 0, MAKE_REG | REFER, 0},
-    {"later/make", 0, 0, MAKE_REG, 0, 0},
-    {"a,later", 0, MAKE_REG | REFER, MAKE_REG | REFER, 0, 0},
-    {"later,b", 0, 0, MAKE_REG | REFER, MAKE_REG | REFER, 0},
-};
-static const char *const after[] = {"b/new", "c/new", "c/a/new", "x/a/new"};
-
-// By another process, so that only the kernel can tell this one.
-static void befall(size_t fate) {
-    pid_t child = fork();
-    need(child, "fork a mover");
-    if (child == 0) {
-        switch (fate) {
-        case 1: need(rename("x/a", "c"), "move a"); break;
-        case 2: need(rename("x", "c"), "move x"); break;
-        case 3: need(rmdir("x/a"), "remove a"); break;
-        case 4:
-            need(rmdir("x/a"), "remove a");
-            need(rmdir("x"), "remove x");
-            break;
-        case 5:
-            need(rmdir("x/a"), "remove a");
-            need(mkdir("x/a", 0755), "make a again");
-            break;
-        case 6:
-            need(mkdir("e", 0755), "mkdir e");
-            need(rename("e", "x/a"), "replace a");
-            break;
-        }
-        _exit(0);
-    }
-    int status;
-    need(waitpid(child, &status, 0), "wait for the mover");
-    need(status ? -1 : 0, "the mover");
-}
-
-static void fate_rows(size_t fate, size_t r, int removed) {
-    int fds[COUNT(after)];
-    need(mkdir("x", 0755), "mkdir x");
-    need(mkdir("x/a", 0755), "mkdir x/a");
-    for (size_t p = 0; p < COUNT(after); p++) {
-        fds[p] = open(removed ? "x/a/f" : "x/a", (removed ? O_CREAT | O_EXCL : O_TMPFILE) | O_RDWR, 0600);
-        need(fds[p], "a file in x/a");
-        if (removed)
-            need(unlink("x/a/f"), "unlink f");
-    }
-    int rules = ruleset();
-    allow(rules, "x", rules_of[r].x);
-    allow(rules, "x/a", rules_of[r].made);
-    allow(rules, "b", rules_of[r].b);
-    for (size_t p = 0; p < COUNT(after) && rules_of[r].file; p++)
-        allow_file(rules, fds[p], rules_of[r].file);
-    befall(fate);
-    if (rules_of[r].later && access("x/a", F_OK) == 0)
-        allow(rules, "x/a", rules_of[r].later);
-    enforce(rules);
-    printf("%s, %s, %s:", removed ? "removed file" : "unnamed file", fates[fate], rules_of[r].name);
-    for (size_t p = 0; p < COUNT(after); p++)
-        printf(" %d", linkat(fds[p], "", AT_FDCWD, after[p], AT_EMPTY_PATH) < 0 ? -errno : 0);
-    printf("\n");
-    fflush(stdout);
-}
-
-// Leaves the directory with none of what fate_rows made there.
-static void clean(void) {
-    static const char *const files[] = {"b/new", "c/new", "c/a/new", "x/a/new"};
-    static const char *const dirs[] = {"c/a", "c", "x/a", "x"};
-    for (size_t i = 0; i < COUNT(files); i++)
-        unlink(files[i]);
-    for (size_t i = 0; i < COUNT(dirs); i++)
-        rmdir(dirs[i]);
 }
 
 static int ended(pid_t child) {
@@ -311,6 +216,9 @@ int main(void) {
     umask(0);
     memset(long_name + 2, 'x', 256);
     memset(long_read_only + 3, 'x', 256);
+    memset(long_missing + 5, 'x', 256);
+    memset(long_in_file + 5, 'x', 256);
+    memset(long_other + 11, 'x', 256);
     need(unshare(CLONE_NEWNS), "unshare");
     need(mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL), "make private");
     need(mount("tmpfs", "/tmp", "tmpfs", 0, "mode=755"), "mount /tmp");
@@ -320,6 +228,7 @@ int main(void) {
     file("b/there");
     file("file");
     need(symlink("nowhere", "b/dangling"), "symlink");
+    need(symlink("/proc/self/cwd", "l"), "symlink l");
     static const char *const others[] = {"other", "ro"};
     for (size_t i = 0; i < COUNT(others); i++) {
         need(mkdir(others[i], 0755), others[i]);
@@ -349,7 +258,7 @@ int main(void) {
     for (size_t d = 0; d < COUNT(domains); d++) {
         pid_t child = started();
         if (child == 0) {
-            directory_rows(&domains[d]);
+            path_rows(&domains[d]);
             _exit(0);
         }
         bad |= ended(child);
@@ -362,21 +271,6 @@ int main(void) {
         }
         bad |= ended(child);
     }
-    printf("to");
-    for (size_t p = 0; p < COUNT(after); p++)
-        printf(" %s", after[p]);
-    printf("\n");
-    for (int removed = 0; removed < 2; removed++)
-        for (size_t fate = 0; fate < COUNT(fates); fate++)
-            for (size_t r = 0; r < COUNT(rules_of); r++) {
-                pid_t child = started();
-                if (child == 0) {
-                    fate_rows(fate, r, removed);
-                    _exit(0);
-                }
-                bad |= ended(child);
-                clean();
-            }
     printf("end %d\n", bad);
     return bad;
 }

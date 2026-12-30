@@ -6,11 +6,13 @@
 use crate::nosymfollow_tests::Env;
 
 const OPEN: u64 = 2;
+const MKDIR: u64 = 83;
 const UNLINK: u64 = 87;
 const CHMOD: u64 = 90;
 const LCHOWN: u64 = 94;
 const SETRESUID: u64 = 117;
 const MKNOD: u64 = 133;
+const MOUNT: u64 = 165;
 const LINKAT: u64 = 265;
 
 const FDCWD: u64 = (-100i64) as u64;
@@ -27,7 +29,28 @@ const ENOTDIR: i64 = -20;
 const EROFS: i64 = -30;
 const ENAMETOOLONG: i64 = -36;
 
+/// New names in `/proc` and `/dev`, in a proc file system mounted at
+/// `/tmp/m/p` and below a mount over `/dev/over`.
+const AT_KERNELS: [&str; 11] = [
+    "/proc/self/status",
+    "/proc/version",
+    "/proc/missing/new",
+    "/proc/version/new",
+    "/dev/null",
+    "/dev/null/new",
+    "/tmp/m/p/version",
+    "/tmp/m/p/missing/new",
+    "/tmp/m/p/version/new",
+    "/dev/over/new",
+    "/dev/over/missing/new",
+];
+
 impl Env {
+    /// `mount` of a file system of `kind` at `at`.
+    fn mount_of(&mut self, kind: &str, at: &str, flags: u64) -> i64 {
+        let (none, at, kind) = (self.put(0, "none"), self.put(1, at), self.put(2, kind));
+        self.call(MOUNT, [none, at, kind, flags, 0])
+    }
     /// A descriptor of a file no name leads to any more: a regular file
     /// or a FIFO made at `/tmp/m/gone` and removed, or what `O_TMPFILE`
     /// with `O_EXCL` made in `/tmp/m`.
@@ -69,9 +92,6 @@ fn the_new_name_comes_before_the_mount_of_a_file_without_a_name() {
             (&below[..], ENOENT),
             (&long[..], ENAMETOOLONG),
             ("/tmp/m/in/new", EXDEV),
-            // A name the kernel has, as before: `EEXIST` on Linux.
-            ("/proc/self/status", EXDEV),
-            ("/proc/version", EXDEV),
         ] {
             assert_eq!(e.link_held(fd, new), error, "{kind}, {new}");
         }
@@ -84,6 +104,29 @@ fn the_new_name_comes_before_the_mount_of_a_file_without_a_name() {
         ] {
             assert_eq!(e.link_held(fd, new), error, "{kind}, read-only, {new}");
         }
+    }
+}
+
+/// A new name among the kernel's files is told of as before, whether in
+/// `/proc` and `/dev`, in a proc file system mounted at another place or
+/// below a mount over a name in `/dev`, read-only or not: Linux tells what
+/// is wrong with the name there too (`EEXIST`, `ENOENT`, `ENOTDIR`).
+#[test]
+fn a_new_name_among_the_kernels_files_is_told_as_before() {
+    for kind in ["removed", "tmpfile", "fifo"] {
+        let mut e = Env::new();
+        let fd = e.unnamed(kind);
+        assert_eq!(e.on(MKDIR, "/tmp/m/p", [0o755, 0]), 0);
+        assert_eq!(e.mount_of("proc", "/tmp/m/p", 0), 0);
+        assert_eq!(e.on(MKDIR, "/dev/over", [0o755, 0]), 0);
+        assert_eq!(e.mount_of("tmpfs", "/dev/over", 0), 0);
+        let here: Vec<i64> = AT_KERNELS.iter().map(|new| e.link_held(fd, new)).collect();
+        assert_eq!(here, [EXDEV; 11], "{kind}, {AT_KERNELS:?}");
+        for at in ["/proc", "/dev", "/tmp/m/p", "/dev/over"] {
+            assert_eq!(e.mount_of("none", at, MS_RDONLY_REMOUNT_BIND), 0, "{at}");
+        }
+        let here: Vec<i64> = AT_KERNELS.iter().map(|new| e.link_held(fd, new)).collect();
+        assert_eq!(here, [EXDEV; 11], "{kind}, read-only, {AT_KERNELS:?}");
     }
 }
 

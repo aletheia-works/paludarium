@@ -11376,7 +11376,7 @@ one only with an `--allow-net`.
   links the file a descriptor holds, an `O_PATH` one's too (a directory is
   `EPERM`). A removed file has no name to link again (`ENOENT`), which is
   told last for a file or a FIFO, as on Linux: all
-  that is wrong with the new name by itself comes first (on the way to it, a name too long
+  that is wrong with a new name outside `/proc` and `/dev` by itself comes first (on the way to it, a name too long
   or in use, a read-only mount), then another mount (`EXDEV`), a file that
   `fs.protected_hardlinks` refuses (`EPERM`) and a directory the thread may not
   write (`EACCES`). A

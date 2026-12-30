@@ -2037,9 +2037,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （`ENOENT`、`ENOTDIR`）が先に見つかります。シンボリックリンクを通した探索は、
   ここでも Linux と同じです。`mkdir`、`symlink`、`mknod`、`link`、`O_CREAT` を付けた `open` で、長すぎるのが
   最後の名前（これから作る名前）だけで、誤りの前にシンボリックリンク、`.`、`..` がないときも、Linux と同じです
-  （それらのあとでは、`link` のほかの 4 つは `ENAMETOOLONG` のままです）。カーネルのファイルへの
-  `link` は、先に `EXDEV` を答えることがあります。名前のないファイルを、`/proc` や `/dev` にカーネルが持つ名前へ
-  `link` するときも `EXDEV` です（Linux では `EEXIST`）。ただし、探索が `/proc` のリンク（`/proc/self/cwd`）を通るとき、`/proc` や
+  （それらのあとでは、`ENAMETOOLONG` のままのことがあります）。カーネルのファイルへの
+  `link` は、先に `EXDEV` を答えることがあります。名前のないファイルを、`/proc` や `/dev` の中の新しい名前へ
+  `link` するときも `EXDEV` です（Linux は、その名前の誤りを先に答えます。`EEXIST`、`ENOENT`、`ENOTDIR`）。ただし、探索が `/proc` のリンク（`/proc/self/cwd`）を通るとき、`/proc` や
   `/dev` に入るとき、`RESOLVE_*` を付けた `openat2` で探すときは、エラーが Linux と違うことがあります。
   `ENAMETOOLONG` が早すぎるか、`ENAMETOOLONG` や `ENOTDIR` の代わりに `ENOENT` になります。
   `chroot` の下で、ルートより上へ `..` でさかのぼるはずのパスは、リンクを 40 個より多くたどることが

@@ -6396,19 +6396,36 @@ fn opened_descriptor(c: &Context<'_>, fd: u64) -> Result<Descriptor, Errno> {
     }
     Ok(d)
 }
-/// All that `filename_create` says of the new name `raw` of a link, `new`
+/// Whether the name `name`, or the directory it is in, is in `/proc` or
+/// `/dev` by its path ([`Generated::of`], `/dev/shm` apart) or in a mount
+/// that shows files the kernel makes, wherever that is
+/// (`NamespacedFs::generated_in`).
+fn among_the_kernels(c: &Context<'_>, name: &Route) -> bool {
+    let by_path = |path: &Route| {
+        let place = path.normalized().unwrap_or_else(|_| path.clone());
+        !matches!(Generated::of(&place), Generated::Outside | Generated::Shm)
+    };
+    let (namespaced, root) = (c.files.namespaced(), c.files.root());
+    let shown = |path: &Route| namespaced.generated_in(&root, path, true).is_some();
+    let parent = name.parent();
+    by_path(name) || by_path(&parent) || shown(name) || shown(&parent)
+}
+/// What `filename_create` says of the new name `raw` of a link, `new`
 /// from `dir`, before the file to link has a say: a last name too long
 /// (`ENAMETOOLONG`), a directory that is searched, there (`ENOENT`) and one
 /// (`ENOTDIR`), a name not in use (`EEXIST`) that ends in no slash
-/// (`ENOENT`), and a mount that is not read-only (`EROFS`).
+/// (`ENOENT`), and a mount that is not read-only (`EROFS`). Of a name in
+/// `/proc` or `/dev`, or in a mount that shows the kernel's files or covers
+/// a name there ([`among_the_kernels`]), only [`new_name_free`] is asked, as
+/// before there was this.
 fn new_name_alone(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(), Errno> {
+    let name = new.prefix(crate::permissions::trimmed(new).len());
+    if among_the_kernels(c, &name) {
+        return new_name_free(c, dir, raw, new);
+    }
     crate::permissions::long_new_name(c, &c.process.credentials, dir, raw)?;
     new_name_free(c, dir, raw, new)?;
-    // One of the kernel's names is the kernel's to tell of.
-    let name = new.prefix(crate::permissions::trimmed(new).len());
-    if !generated(&name) {
-        parent_there(c, &name)?;
-    }
+    parent_there(c, &name)?;
     crate::permissions::new_name(c.files, dir, raw, false)?;
     crate::permissions::want_write_new(c.files, dir, raw, false)
 }

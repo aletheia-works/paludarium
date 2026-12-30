@@ -2874,7 +2874,9 @@ still follow 7.0 and are moving to master
   corked datagram that a `connect` sends another way goes out by the new
   route, in fragments where that route's MTU is less, though it was checked
   against the first route's and the way to discover the MTU may not allow
-  fragments; Linux sends it by the first route. An internet
+  fragments; one corked with `UDP_SEGMENT` goes in its segments, or is
+  `EMSGSIZE` and lost where a segment is longer than that MTU. Linux sends
+  it by the first route. An internet
   socket keeps some options and gives them back, and they have no effect
   here. These have one on Linux: `SO_BUSY_POLL`, `SO_PREFER_BUSY_POLL` and
   `SO_BUSY_POLL_BUDGET` make a wait poll the device, `SO_TXREHASH` lets a

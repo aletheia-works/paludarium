@@ -12380,19 +12380,21 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         // statfs, fstatfs
         137 => {
             let (p, _) = looked_up_linked(c, (-100i32) as u64, a[0], true)?;
-            let stats = path_statfs(c, &p)?;
             // A link in `/proc/self/fd` leads to its descriptor's file, on
-            // that file's mount.
-            let (flags, device) = match linked_descriptor(c, &p)? {
-                Some(d) => (
-                    descriptor_statfs_flags(c, &d, &stats),
-                    descriptor_device(c, &d),
-                ),
-                // As one in `/dev` leads to `/proc` (`/dev/fd`).
-                None => (
-                    mount_statfs_flags(c, &stats, &dev_followed(&p, true), false),
-                    watched_device(c, &p, true),
-                ),
+            // that file's mount: all of the answer is of the one look at it,
+            // as the number may be another file's at the next.
+            let (stats, flags, device) = match linked_descriptor(c, &p)? {
+                Some(d) => {
+                    let stats = descriptor_statfs(c, &d)?;
+                    let flags = descriptor_statfs_flags(c, &d, &stats);
+                    (stats, flags, descriptor_device(c, &d))
+                }
+                None => {
+                    let stats = path_statfs(c, &p)?;
+                    // As one in `/dev` leads to `/proc` (`/dev/fd`).
+                    let flags = mount_statfs_flags(c, &stats, &dev_followed(&p, true), false);
+                    (stats, flags, watched_device(c, &p, true))
+                }
             };
             write_statfs(c, a[1], stats, device, flags)
         }
@@ -19657,8 +19659,9 @@ fn generated_stat_entered(
     generated_directories_on_the_way(c, path, true)?;
     let stat = generated_stat_of_last_entered(c, path, follow, entered)?;
     Ok(stat.map(|(stat, device, mode)| {
-        // The device is of the proc file system the file is in already, which
-        // for one that a link leads to may be another than the path's.
+        // The device is of the right proc file system already: for a file that a
+        // descriptor's link leads to that of the file, which may be another than
+        // the path's, and for what a `cwd` or `root` link leads to the path's.
         let stat = crate::proc_nodes::changed(c.files, path, !follow, stat);
         (stat, device, mode)
     }))

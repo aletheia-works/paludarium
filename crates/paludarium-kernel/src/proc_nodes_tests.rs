@@ -2963,10 +2963,11 @@ fn an_own_descriptors_link_is_its_file_for_every_call() {
                 assert!(held >= 0, "{holds}: {held}");
                 for (through, number) in ["/proc", "/tmp/n"].iter().zip(&numbers) {
                     for own in ["self", "thread-self", number] {
-                        // Past the link of a proc file system `mount` made, or
-                        // into one, most calls go on in the kernel's own yet
-                        // (`limitations.md`).
-                        if !below.is_empty() && (*through != "/proc" || own != "self") {
+                        // Names past the link: an open and a `chdir` find none
+                        // by a proc file system `mount` made, and by
+                        // `thread-self` every call looks for them in the one
+                        // the link is in (`limitations.md`).
+                        if !below.is_empty() && (*through != "/proc" || own == "thread-self") {
                             continue;
                         }
                         let link = format!("{through}/{own}/fd/{held}{below}");
@@ -3062,6 +3063,12 @@ fn an_own_descriptors_link_is_its_file_for_every_call() {
                             "200000",
                             "10000000",
                         ] {
+                            // By a number that is another in the file's proc
+                            // file system, a `chdir` finds no name past it.
+                            let numbered = own != "self" && numbers[0] != numbers[1];
+                            if call == "chdir" && !below.is_empty() && numbered {
+                                continue;
+                            }
                             asked += 1;
                             let (expected, got) = (answer(call, &direct), answer(call, &link));
                             if got != expected {

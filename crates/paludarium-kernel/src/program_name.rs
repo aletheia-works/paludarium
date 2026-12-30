@@ -21,6 +21,8 @@ pub(crate) struct ProgramName {
     namespace: Option<u64>,
     /// The path the file was found at, where `path` is what the link reads.
     found: Option<Vec<u8>>,
+    /// Whether `file` is on the mount the program runs from.
+    placed: bool,
 }
 
 impl std::fmt::Debug for ProgramName {
@@ -89,25 +91,19 @@ impl ProgramName {
             file,
             namespace: Some(files.mount_table().namespace_id()),
             found: None,
+            placed: true,
         }
     }
-    /// [`Self::of`] for a program that a descriptor led exec to, with `by`,
-    /// exec's own open of that descriptor's file: on its mount, which the
-    /// path may no longer lead to.
-    pub(crate) fn led(files: &crate::files::Files, path: &Route, by: crate::files::Led) -> Self {
-        let mut name = Self::of(files, path);
-        let fs = files.fs();
-        let resolved = crate::files::resolved(files, path).unwrap_or_else(|| path.clone());
-        let named = fs.metadata_on(&resolved, false).ok();
-        let named = named.map(|(stat, device)| (device, stat.inode));
-        // The device is the open file's own, whatever its path leads to.
-        let held = by.mount_device().zip(by.stat().ok());
-        let held = held.map(|(device, stat)| (device, stat.inode));
-        // The same file, which a script's interpreter is not.
-        if named.is_some() && named == held && name.file.is_some() {
-            name.file = Some(by);
-        }
-        name
+    /// The same, for a program that a descriptor led exec to: its open, made
+    /// by the path, is not known to be on the mount the program runs from.
+    pub(crate) fn unplaced(mut self) -> Self {
+        self.placed = false;
+        self
+    }
+    /// Whether the open file is on the mount the program runs from: of a
+    /// program that exec found by a path alone ([`Self::of`]).
+    pub(crate) fn placed(&self) -> bool {
+        self.placed
     }
     /// The program `file`, which exec opened at `place`, in the mount
     /// namespace numbered `namespace`, and which that place's name may no
@@ -123,6 +119,7 @@ impl ProgramName {
             file: Some(file),
             namespace: Some(namespace),
             found: None,
+            placed: false,
         }
     }
     /// The name as Linux's `d_path` gives it now: where its place is,

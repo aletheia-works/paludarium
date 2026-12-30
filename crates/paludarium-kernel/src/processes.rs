@@ -7264,10 +7264,10 @@ impl Kernel {
         // ` (deleted)` once its file goes.
         let program_name = match &held {
             Some(held) => held.file.name.clone(),
-            None => match opens.2.take() {
-                Some(by) => crate::program_name::ProgramName::led(&self.files, &loaded, by),
-                None => crate::program_name::ProgramName::of(&self.files, &loaded),
-            },
+            None => {
+                let name = crate::program_name::ProgramName::of(&self.files, &loaded);
+                if opens.2.get() { name.unplaced() } else { name }
+            }
         };
         let program_keep = program_name.keep(None);
         let start = StartInfo {
@@ -8263,19 +8263,17 @@ pub(crate) fn follow_scripts(
 pub(crate) struct ExecOpens(
     Vec<Option<crate::inotify::Closing>>,
     std::cell::Cell<crate::io_accounting::Io>,
-    /// Exec's own open of the file whose descriptor led it to the program
-    /// last found ([`crate::files::Led`]), which ends with the exec unless
-    /// the program's name takes it.
-    std::cell::RefCell<Option<crate::files::Led>>,
+    /// Whether a descriptor led exec to the program found last.
+    std::cell::Cell<bool>,
 );
-/// What [`ExecFiles::find`] finds: a program, and the open of the descriptor
-/// that led to it.
-pub(crate) type FoundProgram = (crate::files::Program, Option<crate::files::Led>);
+/// What [`ExecFiles::find`] finds: a program, and whether a descriptor led
+/// to it.
+pub(crate) type FoundProgram = (crate::files::Program, bool);
 impl ExecOpens {
     /// Takes `led` for the program found last: an interpreter's replaces
     /// its script's.
-    fn led(&self, led: Option<crate::files::Led>) {
-        *self.2.borrow_mut() = led;
+    fn led(&self, led: bool) {
+        self.2.set(led);
     }
     /// Makes `open`, exec's open of the file `key`, once its leases are
     /// broken: only then is it told of.

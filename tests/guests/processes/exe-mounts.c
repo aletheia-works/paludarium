@@ -1,10 +1,8 @@
 /* What access answers by the exe link of a process as the mount its program
    was run from changes: remounted, covered by another mount, in another mount
-   namespace than the program's process, and detached; and of a program run
-   by a descriptor (by its link, by the descriptor itself that was opened
-   through a symbolic link, and as the interpreter a script names by the
-   link), whose path leads to another mount by then. For root and for nobody,
-   a process's own link and another's. */
+   namespace than the program's process, and detached. For root and for
+   nobody, a process's own link and another's. The programs are run by their
+   paths: one a descriptor led exec to is not asked here (`limitations.md`). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -20,10 +18,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern char **environ;
 #define PLACE "/tmp/exe-mounts"
-#define BESIDE "/tmp/exe-beside"
-enum { NEXT = 23, ANSWER, LED = 30, HOLDERS = 6 };
+enum { NEXT = 23, ANSWER, HOLDERS = 3 };
 
 static void fail(const char *what) {
     fflush(stdout);
@@ -92,8 +88,7 @@ static void copy_program(void) {
 static int next[HOLDERS][2], answers[HOLDERS][2];
 static pid_t held[HOLDERS];
 static void scene(const char *name) {
-    static const char *const who[HOLDERS] = {"another's", "another's in a copy of the mounts", "another's whose own copy runs nothing", "another's run by a link",
-                                             "another's run by a descriptor", "another's run by a script"};
+    static const char *const who[HOLDERS] = {"another's", "another's in a copy of the mounts", "another's whose own copy runs nothing"};
     char byte;
     printf("%s\n", name);
     for (int j = 0; j < HOLDERS; j++) {
@@ -116,9 +111,6 @@ int main(int argc, char **argv) {
     if (mount("tmpfs", "/tmp", "tmpfs", 0, "mode=755") || mkdir(PLACE, 0755)) fail("tmp");
     if (mount("tmpfs", PLACE, "tmpfs", 0, "mode=755")) fail("place");
     copy_program();
-    int script = open(PLACE "/here-script", O_CREAT | O_EXCL | O_WRONLY, 0755);
-    static const char line[] = "#!/proc/self/fd/30 hold\n";
-    if (script < 0 || write(script, line, sizeof line - 1) != sizeof line - 1 || close(script)) fail("script");
     char byte;
     for (int i = 0; i < HOLDERS; i++) {
         if (pipe2(next[i], O_CLOEXEC) || pipe2(answers[i], O_CLOEXEC)) fail("pipe");
@@ -126,29 +118,6 @@ int main(int argc, char **argv) {
         if (held[i] < 0) fail("fork");
         if (held[i] == 0) {
             if (dup2(next[i][0], NEXT) < 0 || dup2(answers[i][1], ANSWER) < 0) fail("dup2");
-            if (i >= 3) {
-                /* Opened on a mount beside the place, which a read-only one
-                   then covers: the descriptor leads to the file that was
-                   opened. */
-                char beside[40], program[64];
-                snprintf(beside, sizeof beside, BESIDE "-%d", i);
-                snprintf(program, sizeof program, "%s/program", beside);
-                if (mkdir(beside, 0755) || mount(PLACE, beside, NULL, MS_BIND, NULL)) fail("beside");
-                if (i == 4 && symlink(program, "/tmp/exe-link")) fail("symlink");
-                int opened = open(i == 4 ? "/tmp/exe-link" : program, O_RDONLY);
-                if (opened < 0 || dup2(opened, LED) < 0 || close(opened)) fail("open beside");
-                if (mount(PLACE, beside, NULL, MS_BIND, NULL)) fail("a cover");
-                if (mount(NULL, beside, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL)) fail("a read-only cover");
-                if (i == 3) execl("/proc/self/fd/30", "program", "hold", "here", NULL);
-                if (i == 4) {
-                    char *const arguments[] = {"program", "hold", "here", NULL};
-                    syscall(SYS_execveat, LED, "", arguments, environ, AT_EMPTY_PATH);
-                }
-                /* The script is run by a name that begins as "here" does,
-                   which is what its interpreter is told to hold as. */
-                if (i == 5 && !chdir(PLACE)) execl("here-script", "here-script", NULL);
-                fail("exec by a descriptor");
-            }
             execl(PLACE "/program", "program", "hold", i == 0 ? "here" : i == 1 ? "apart" : "own", NULL);
             fail("exec");
         }

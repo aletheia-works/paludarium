@@ -2865,7 +2865,16 @@ still follow 7.0 and are moving to master
   `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
   `UDP_GRO`, and `SO_RCVMARK`, which is being implemented. `IP_MTU` and
   `IPV6_MTU` are `ENOPROTOOPT` (this is being implemented), and the path
-  MTU options do not reach a connection the host carries. An internet
+  MTU options do not reach a connection the host carries. What a closed
+  side of a connection sends once its end has reached the other side always
+  has the don't fragment bit; what Linux does where the other side
+  acknowledges that end only together with its own was not measured, nor
+  what a socket that set `IP_MTU_DISCOVER` sends between its close and
+  then, which here follows the option as an open socket's does. A
+  corked datagram that a `connect` sends another way goes out by the new
+  route, in fragments where that route's MTU is less, though it was checked
+  against the first route's and the way to discover the MTU may not allow
+  fragments; Linux sends it by the first route. An internet
   socket keeps some options and gives them back, and they have no effect
   here. These have one on Linux: `SO_BUSY_POLL`, `SO_PREFER_BUSY_POLL` and
   `SO_BUSY_POLL_BUDGET` make a wait poll the device, `SO_TXREHASH` lets a

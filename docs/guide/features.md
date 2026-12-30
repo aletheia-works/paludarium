@@ -10999,7 +10999,7 @@ one only with an `--allow-net`.
   has the don't fragment bit as Linux sets it: a datagram's with `DO` and
   `PROBE`, and with `WANT` where it goes in one packet; a TCP segment's
   with `DO` and `WANT`; always a SYN-ACK's, and what a side that closed
-  sends once its end is acknowledged. A segment with it, or a datagram that
+  sends once its end has reached the other side. A segment with it, or a datagram that
   may not be fragmented, has an ID of 0, as in Linux master
   (`ip_select_ident_segs`).
 - **UDP segments**: `UDP_SEGMENT`, of the socket or of a `sendmsg`'s

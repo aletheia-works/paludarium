@@ -1,14 +1,15 @@
 /* The path MTU options of IPv4 and IPv6 sockets, across a veth pair of MTU
    1500 (so as root): a child, B, in a network namespace of its own, has one
    end, and the parent, A, in another has the other. First each option's
-   values, on stream and datagram sockets: IP_MTU_DISCOVER, IP_MTU,
-   IPV6_MTU_DISCOVER, IPV6_MTU and IPV6_DONTFRAG. Then for each way to
+   values, on stream and datagram sockets: IP_MTU_DISCOVER,
+   IPV6_MTU_DISCOVER and IPV6_DONTFRAG. Then for each way to
    discover the MTU what A's datagrams to B do about it: a size past it is
    sent in fragments or is EMSGSIZE, with an error queued that tells the MTU;
    B tells the length that came, and by a filter which keeps as many bytes
    as the byte of the IPv4 header with the don't fragment bit, that bit. The
-   same of a connection's segments, its SYN and its answer, and the MTU of
-   the loopback, which connected sockets tell. */
+   same of a connection's segments, its SYN and its answer, the most a
+   datagram on the loopback holds, and whether what a closed side sends
+   last passes a filter that asks for the bit. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -492,7 +493,9 @@ static void loopback(void) {
    other's end, passes a filter that asks for the don't fragment bit: the
    state of the other side, which is closed (7) once it comes, and the
    last acknowledgement's (9) until then. The side that closed has the way
-   `mode`. */
+   `mode`. The wait is longer than the time until an end is sent again, so
+   an acknowledgement that answers the first end cannot be told from one
+   that answers the second. */
 static void last(int mode) {
     struct sf f[] = {{0x30, 0, 0, (unsigned)-0x100000 + 6}, {0x45, 0, 1, 0x40}, {0x06, 0, 0, 0xffffffff}, {0x06, 0, 0, 0}};
     struct fprog p = {4, f};

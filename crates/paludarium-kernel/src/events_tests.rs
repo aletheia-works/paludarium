@@ -3115,11 +3115,11 @@ fn a_listener_s_filter_sees_the_client_s_ttl_from_the_first() {
         assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
     }
 }
-/// A side that closed, once its end is acknowledged, answers the other's
-/// end as its hold in `TIME_WAIT` does, which is no socket's: with the
-/// don't fragment bit, whatever its `IP_MTU_DISCOVER` was.
+/// What a side sends after it closed and its end reached the other side
+/// has the don't fragment bit, whatever its `IP_MTU_DISCOVER` was, as it
+/// had before that option was taken: here its answer to the other's end.
 #[test]
-fn a_closed_side_s_last_acknowledgement_may_not_be_fragmented() {
+fn what_a_closed_side_sends_after_its_end_came_may_not_be_fragmented() {
     for mode in [0u32, 1, 3, 5] {
         let mut f = network_fixture(&[]);
         let (listener, port) = loopback_listener(&mut f, 8);
@@ -3143,7 +3143,7 @@ fn a_closed_side_s_last_acknowledgement_may_not_be_fragmented() {
         ];
         classic_filter(&mut f, server, &code);
         assert_eq!(f.ret(48, [server, 1, 0, 0, 0, 0]), 0);
-        // `TCP_CLOSE`, as its end was acknowledged; else `TCP_LAST_ACK`.
+        // `TCP_CLOSE`, as the answer to its end passed; else `TCP_LAST_ACK`.
         assert_eq!(tcp_info(&mut f, server, 1).1[0], 7, "{mode}");
     }
 }

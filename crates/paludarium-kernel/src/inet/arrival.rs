@@ -554,7 +554,8 @@ impl Tap for Listening {
             sent.ids = segment.ids.unwrap_or(sender.ids);
             // A SYN-ACK (`ip_build_and_send_pkt`), and what no socket
             // sends (`ip_send_unicast_reply`), a reset for no connection or
-            // an answer of a closed side's hold, are never fragmented.
+            // what a closed side sends once its end has come, are never
+            // fragmented.
             sent.discover = match segment {
                 Segment { syn: true, .. }
                 | Segment {

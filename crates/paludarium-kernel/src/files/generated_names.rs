@@ -766,14 +766,12 @@ pub(crate) fn create_of_directory(raw: &[u8], exclusive: bool) -> Errno {
 /// for an open that goes on: a file that is there and no directory, without
 /// `O_EXCL`, or a name in `/dev` the kernel does not make ([`added`]).
 pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &Route, flags: u32) -> Option<Errno> {
-    const O_CREAT: u32 = 0o100;
-    const O_EXCL: u32 = 0o200;
-    const O_NOFOLLOW: u32 = 0o400000;
-    if flags & O_CREAT == 0 {
+    let intent = crate::permissions::OpenIntent::of(flags);
+    if !intent.create {
         return None;
     }
-    let exclusive = flags & O_EXCL != 0;
-    let follow = !exclusive && flags & O_NOFOLLOW == 0;
+    let exclusive = intent.exclusive;
+    let follow = !exclusive && intent.may_follow();
     // A file that is there: `EEXIST` with `O_EXCL`, `EISDIR` for a
     // directory, else the open goes on.
     let there = |stat: &FileStat| -> Option<Errno> {

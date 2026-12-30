@@ -1194,14 +1194,14 @@ pub(crate) fn search_to_open(
     flags: u32,
 ) -> Result<Found, Errno> {
     let files = at.files();
-    const O_CREAT: u32 = 0o100;
     const O_DIRECTORY: u32 = 0o200000;
-    const O_PATH: u32 = 0o10000000;
-    let follow = follows(flags);
+    let intent = OpenIntent::of(flags);
+    let follow = intent.follows_last();
+    let make = intent.makes();
     // A name with a trailing slash is no file to make, whatever is there,
     // once the directory it is in is found: a link there is not followed
     // first (`open_last_lookups`).
-    if flags & (O_CREAT | O_PATH) == O_CREAT && slash_after_name(raw) {
+    if make && slash_after_name(raw) {
         // Where the open's own walk went on from is told of the whole path.
         let name = trimmed(raw);
         let jumped = files
@@ -1224,7 +1224,6 @@ pub(crate) fn search_to_open(
             return Err(Errno::EISDIR);
         }
     }
-    let make = flags & (O_CREAT | O_PATH) == O_CREAT;
     may_follow_to(files, creds, dir, raw, follow, make)?;
     let found = searched(at, creds, dir, raw, follow, make)?;
     if found.link_slash && make && found.parent.is_some() {
@@ -1240,12 +1239,52 @@ pub(crate) fn search_to_open(
     }
     Ok(found)
 }
-/// Whether an open with `flags` follows its last link.
-fn follows(flags: u32) -> bool {
-    const O_CREAT: u32 = 0o100;
-    const O_EXCL: u32 = 0o200;
-    const O_NOFOLLOW: u32 = 0o400000;
-    flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL
+/// What the flags of an open ask of the last name of its path: read once
+/// from the flags, never kept, so that each place that asks reads the same
+/// bits the same way. What a slash after the name asks is not here, as each
+/// place looks at another text for it (the path given, or the one reached).
+#[derive(Clone, Copy)]
+pub(crate) struct OpenIntent {
+    /// `O_NOFOLLOW`.
+    nofollow: bool,
+    /// `O_CREAT`.
+    pub(crate) create: bool,
+    /// `O_EXCL`, whatever `O_CREAT` is.
+    pub(crate) exclusive: bool,
+    /// `O_PATH`.
+    path: bool,
+}
+impl OpenIntent {
+    pub(crate) const fn of(flags: u32) -> Self {
+        const O_CREAT: u32 = 0o100;
+        const O_EXCL: u32 = 0o200;
+        const O_NOFOLLOW: u32 = 0o400000;
+        const O_PATH: u32 = 0o10000000;
+        Self {
+            nofollow: flags & O_NOFOLLOW != 0,
+            create: flags & O_CREAT != 0,
+            exclusive: flags & O_EXCL != 0,
+            path: flags & O_PATH != 0,
+        }
+    }
+    /// Without `O_NOFOLLOW`: what follows a last link unless making the file
+    /// alone keeps it from that.
+    pub(crate) const fn may_follow(self) -> bool {
+        !self.nofollow
+    }
+    /// `O_CREAT | O_EXCL`: the open makes the file or fails, and follows no
+    /// last link, as `O_NOFOLLOW` does not.
+    pub(crate) const fn makes_only(self) -> bool {
+        self.create && self.exclusive
+    }
+    /// Whether the open follows its last link.
+    pub(crate) const fn follows_last(self) -> bool {
+        !self.nofollow && !self.makes_only()
+    }
+    /// Whether the open may make the file: `O_CREAT`, which `O_PATH` drops.
+    pub(crate) const fn makes(self) -> bool {
+        self.create && !self.path
+    }
 }
 
 /// `open`'s checks (`may_open`, `may_o_create`): reading or writing the
@@ -1269,7 +1308,7 @@ pub(crate) fn open(
     const O_EXCL: u32 = 0o200;
     const O_TRUNC: u32 = 0o1000;
     const O_PATH: u32 = 0o10000000;
-    let follow = follows(flags);
+    let follow = OpenIntent::of(flags).follows_last();
     let found = search_to_open(at, creds, dir, raw, flags)?;
     // After what a slash after the name is told (`EISDIR`).
     if flags & (O_CREAT | O_PATH) == O_CREAT {

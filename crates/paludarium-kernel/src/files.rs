@@ -14834,13 +14834,13 @@ pub(crate) fn open_with(
     let walked = no_dev_link_from_failfs(c, &p, flags & 0o400000 == 0);
     none_free_first(c, reserve, walked)?;
     // `O_CREAT | O_EXCL` follows no last link, as `O_NOFOLLOW` does not.
-    let excl = flags & 0o300 == 0o300;
+    let intent = crate::permissions::OpenIntent::of(flags);
     // The walk with `RESOLVE_*` flags asks the mount of each link it comes to.
     if resolve == 0 {
-        let walked = no_generated_link_followed(c, dir, &raw, flags & 0o400000 == 0 && !excl);
+        let walked = no_generated_link_followed(c, dir, &raw, intent.follows_last());
         none_free_first(c, reserve, walked)?;
     }
-    let walked = jumped_links_within_limit(c, &p, flags & 0o400000 == 0 && !excl);
+    let walked = jumped_links_within_limit(c, &p, intent.follows_last());
     none_free_first(c, reserve, walked)?;
     // A file the kernel generates, through a bind mount of it: its own
     // path, and the place its link in `/proc/self/fd` names.
@@ -14848,7 +14848,7 @@ pub(crate) fn open_with(
     const O_DIRECTORY: u32 = 0o200000;
     const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
     const O_CREAT: u32 = 0o100;
-    let (p, mut shown) = match generated_place(c, &p, flags & O_NOFOLLOW == 0) {
+    let (p, mut shown) = match generated_place(c, &p, intent.may_follow()) {
         Some((file, shown)) => (file, Some(shown)),
         None => (p, None),
     };
@@ -14878,7 +14878,7 @@ pub(crate) fn open_with(
     // The walk of `openat2` with `RESOLVE_*` flags, which ends at a path
     // the rest of the open takes as it is.
     let (dir, raw, p) = if let Some(reached) = reached {
-        let p = match generated_place(c, &reached, flags & O_NOFOLLOW == 0 && !excl) {
+        let p = match generated_place(c, &reached, intent.follows_last()) {
             Some((file, place)) => {
                 shown = Some(place);
                 file
@@ -14902,7 +14902,7 @@ pub(crate) fn open_with(
             came = Some(view.keeps);
             p
         } else {
-            let place = generated_place(c, &p, flags & O_NOFOLLOW == 0);
+            let place = generated_place(c, &p, intent.may_follow());
             // The walk went by the files' own paths, unless a mount on one led
             // it elsewhere.
             let bound = bound.filter(|_| place.as_ref().is_none_or(|(_, place)| p == place));
@@ -15254,9 +15254,8 @@ fn creating_through_link(
     p: &Route,
     flags: u32,
 ) -> Result<PastLink, Errno> {
-    const O_EXCL: u32 = 0o200;
-    const O_NOFOLLOW: u32 = 0o400000;
-    let exclusive = flags & O_EXCL != 0;
+    let intent = crate::permissions::OpenIntent::of(flags);
+    let exclusive = intent.exclusive;
     let fs = c.files.fs();
     if Generated::of(p).kernels() {
         return Ok((None, None));
@@ -15267,7 +15266,7 @@ fn creating_through_link(
     } else {
         p
     };
-    let follow = flags & O_NOFOLLOW == 0 && !exclusive && !slash;
+    let follow = intent.may_follow() && !exclusive && !slash;
     // Where the walk ended, unless a slash keeps the open from making it.
     let made = |end: Route| {
         let slash =
@@ -15383,22 +15382,20 @@ fn open_empty(
 /// its open has an effect. The walk to it comes first, and what `O_CREAT`
 /// finds: `EEXIST` with `O_EXCL`, and `EISDIR`.
 fn only_regular(c: &Context<'_>, dir: u64, raw: &[u8], p: &Route, flags: u32) -> Result<(), Errno> {
-    const O_CREAT: u32 = 0o100;
-    const O_EXCL: u32 = 0o200;
-    const O_NOFOLLOW: u32 = 0o400000;
-    if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+    let intent = crate::permissions::OpenIntent::of(flags);
+    if intent.makes_only() {
         return Ok(());
     }
     // A slash after a name to make is `EISDIR`, whatever is there, which the
     // open finds.
-    if flags & O_CREAT != 0 && crate::permissions::slash_after_name(raw) {
+    if intent.create && crate::permissions::slash_after_name(raw) {
         return Ok(());
     }
-    let follow = flags & O_NOFOLLOW == 0;
+    let follow = intent.may_follow();
     let credentials = &c.process.credentials;
     crate::permissions::search_to_open(c, credentials, dir, raw, flags)?;
     match named(c, p, follow).map(|(stat, ..)| stat.mode & 0o170000) {
-        Ok(0o040000) if flags & O_CREAT != 0 => Err(Errno::EISDIR),
+        Ok(0o040000) if intent.create => Err(Errno::EISDIR),
         Ok(kind) if kind != 0o100000 => Err(EFTYPE),
         _ => Ok(()),
     }
@@ -15907,7 +15904,6 @@ fn resolve_scoped(
     flags: u32,
     resolve: u64,
 ) -> Result<Walked, Errno> {
-    const O_NOFOLLOW: u32 = 0o400000;
     let join = |parts: &[Vec<u8>]| -> Route {
         if parts.is_empty() {
             return Route::from_root("/");
@@ -15984,7 +15980,7 @@ fn resolve_scoped(
     };
     // `O_CREAT | O_EXCL` follows no last link either, as `build_open_flags`
     // walks with `O_NOFOLLOW` then.
-    let follow_last = flags & O_NOFOLLOW == 0 && flags & 0o300 != 0o300;
+    let follow_last = crate::permissions::OpenIntent::of(flags).follows_last();
     let trailing_slash = raw.last() == Some(&b'/');
     let mut pending: Vec<Vec<u8>> = raw
         .split(|&b| b == b'/')
@@ -17475,7 +17471,6 @@ fn kept_by_folder(
     flags: u32,
     resolve: u64,
 ) -> Option<Arc<paludarium_vfs::MountPin>> {
-    const O_NOFOLLOW: u32 = 0o400000;
     let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
     if dir as i32 == -100 || raw.first() == Some(&b'/') && !scoped {
         return None;
@@ -17506,7 +17501,7 @@ fn kept_by_folder(
             .map(<[u8]>::to_vec)
             .collect()
     };
-    let follow_last = flags & O_NOFOLLOW == 0 && flags & 0o300 != 0o300;
+    let follow_last = crate::permissions::OpenIntent::of(flags).follows_last();
     let mut at = folder.clone();
     let mut left = names(raw);
     let mut links = 0;

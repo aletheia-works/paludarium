@@ -4006,25 +4006,79 @@ exit: parent exited=1 code=15",
     );
 }
 
-/// A tracer that stops a thread as it takes a fault, whose signal it blocks
-/// with one like it waiting, may mend the cause and let it go: the thread
-/// then runs the instruction again. A second fault, with no tracer, ends it.
+/// A host whose next clock read, once it is to, tells the test and waits for
+/// it to go on.
+struct MeetingHost {
+    inner: Arc<dyn Host>,
+    meets: std::sync::atomic::AtomicBool,
+    here: std::sync::mpsc::SyncSender<()>,
+    on: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl Host for MeetingHost {
+    fn clock(&self, clock: paludarium_host::ClockId) -> Result<u64, Errno> {
+        if self.meets.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.here.send(()).unwrap();
+            self.on.lock().unwrap().recv_timeout(MEETS).unwrap();
+        }
+        self.inner.clock(clock)
+    }
+    fn wait_until(
+        &self,
+        clock: paludarium_host::ClockId,
+        deadline: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<paludarium_host::WaitOutcome, Errno> {
+        self.inner.wait_until(clock, deadline, cancel)
+    }
+    fn wait_on(
+        &self,
+        token: &paludarium_host::WaitToken,
+        expected: u32,
+        deadline: Option<(paludarium_host::ClockId, u64)>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<paludarium_host::WaitOutcome, Errno> {
+        self.inner.wait_on(token, expected, deadline, cancel)
+    }
+    fn wake(&self, token: &paludarium_host::WaitToken) {
+        self.inner.wake(token);
+    }
+    fn read_stdin(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.inner.read_stdin(buf)
+    }
+    fn write_stdout(&self, buf: &[u8]) -> Result<usize, Errno> {
+        self.inner.write_stdout(buf)
+    }
+    fn write_stderr(&self, buf: &[u8]) -> Result<usize, Errno> {
+        self.inner.write_stderr(buf)
+    }
+    fn random_bytes(&self, buf: &mut [u8]) -> Result<(), paludarium_types::Error> {
+        self.inner.random_bytes(buf)
+    }
+}
+const MEETS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A tracer that comes as a thread takes a fault, whose signal it blocks
+/// with one like it waiting, and stops it, may mend the cause and let it go:
+/// the thread then runs the instruction again. A second fault, with no
+/// tracer, ends it.
 #[test]
 fn a_fault_a_tracer_may_have_mended_does_not_end_its_thread() {
     const SIGSEGV: u64 = 11;
     let mut g = Tracer::new();
-    let attached = Arc::new(Entered::new(0));
-    let seen = Arc::clone(&attached);
+    let (here, come) = std::sync::mpsc::sync_channel(1);
+    let (go, on) = std::sync::mpsc::channel();
     let (child, thread) = g.fork(move |c| {
         c.m.write(GuestAddr(HEAP), &(1u64 << (SIGSEGV - 1)).to_le_bytes())
             .unwrap();
         c.sys(RT_SIGPROCMASK, [0, HEAP, 0, 8, 0, 0]).unwrap();
         let tid = u64::from(c.t.tid);
         c.sys(TKILL, [tid, SIGSEGV, 0, 0, 0, 0]).unwrap();
-        seen.store(1, std::sync::atomic::Ordering::SeqCst);
-        while seen.load(std::sync::atomic::Ordering::SeqCst) != 2 {
-            std::thread::yield_now();
-        }
+        c.k.host = Arc::new(MeetingHost {
+            inner: Arc::clone(&c.k.host),
+            meets: true.into(),
+            here,
+            on: Mutex::new(on),
+        });
         let rip = c.t.cpu.rip;
         let mut fault = || {
             let reason = ExitReason::PageFault {
@@ -4043,13 +4097,13 @@ fn a_fault_a_tracer_may_have_mended_does_not_end_its_thread() {
             other => panic!("{other:?}"),
         }
     });
-    while attached.load(std::sync::atomic::Ordering::SeqCst) != 1 {
-        std::thread::yield_now();
-    }
-    assert_eq!(g.pt(ATTACH, child, 0, 0), 0);
-    attached.store(2, std::sync::atomic::Ordering::SeqCst);
-    let status = g.wait(child, WALL);
-    g.stop("attach", status);
+    // It has looked at the fault and at its tracer, and not yet stopped.
+    come.recv_timeout(MEETS).unwrap();
+    assert_eq!(g.pt(SEIZE, child, 0, 0), 0);
+    assert_eq!(g.pt(INTERRUPT, child, 0, 0), 0);
+    go.send(()).unwrap();
+    // PTRACE_EVENT_STOP with SIGTRAP.
+    assert_eq!(g.wait(child, WALL), 0x80_057f);
     assert_eq!(g.pt(DETACH, child, 0, 0), 0);
     let status = g.wait(child, 0);
     thread.join().unwrap();

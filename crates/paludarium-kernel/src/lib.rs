@@ -3336,8 +3336,9 @@ impl Kernel {
         if let Some(fault) = fault {
             let number = fault.number;
             let at = (thread.cpu.rip, thread.cpu.gpr[reg::RSP]);
-            // One like it that the thread blocks takes it in, and would leave
-            // the thread at the same instruction for good. Linux unblocks the
+            // One like it that the thread blocks takes it in, and the thread
+            // would go on as if nothing had happened: at the same instruction
+            // for good, or past an `int3` or a step. Linux unblocks the
             // signal as it forces it (`force_sig_info_to_task`), whatever its
             // action, so the one that waited ends the process. Not if a tracer
             // has it or stopped it meanwhile, and may have mended the fault.

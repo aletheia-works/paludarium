@@ -1211,12 +1211,12 @@ mod signals_time_tests {
     include!("signals_time_tests.rs");
 
     /// A fault whose signal the thread blocks ends it, also with one like it
-    /// waiting, once no other signal is left to take.
+    /// waiting, once no other signal is left to take. One of a timer that
+    /// waits takes the fault's in, and the thread goes on as before.
     #[test]
     fn a_fault_ends_a_thread_that_blocks_a_signal_like_its_own() {
         let sent = |number| signals::PendingSignal::thread(number, 0);
-        // One of a timer that is no more.
-        let old = signals::PendingSignal {
+        let timed = signals::PendingSignal {
             timer: Some(signals::TimerSignal {
                 id: 9,
                 made: 0,
@@ -1240,20 +1240,31 @@ mod signals_time_tests {
             (vec![], exit(11)),
             (vec![sent(11)], exit(11)),
             (vec![sent(11), sent(8)], exit(8)),
-            (vec![old], Next::Resume),
+            // The other signal's handler runs first.
+            (vec![sent(11), sent(10)], Next::Resume),
+            (vec![timed], Next::Resume),
         ] {
             let mut f = fixture();
             let handled = SignalAction {
                 handler: 0x7000,
                 ..Default::default()
             };
+            f.kernel.group.set_action(10, handled);
             f.kernel.group.set_action(11, handled);
             f.thread.state.signal_mask = 1 << 10;
+            f.thread.cpu.gpr[reg::RSP] = DATA + 0x2000;
             for signal in &waiting {
                 signals::queue(&mut f.thread.state, signal.clone());
             }
             let got = f.kernel.handle(&mut f.thread, &f.mem, fault);
             assert_eq!(got, next, "{waiting:?}");
+            if next == Next::Resume {
+                let handles = waiting.len() == 2;
+                assert_eq!(f.thread.cpu.rip == GuestAddr(0x7000), handles);
+                assert_eq!(f.thread.state.signal_mask & 1 << 10, 1 << 10);
+                let left: Vec<_> = f.thread.state.pending.iter().map(|s| s.number).collect();
+                assert_eq!(left, [11]);
+            }
         }
     }
 }

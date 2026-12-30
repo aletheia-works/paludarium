@@ -2474,7 +2474,10 @@ kernel.
   process that has exited, reaped or not, or one whose leader has ended while
   other threads go on, is `ESRCH`, and a descriptor it does not have `EBADF`.
   The copy shares the open file description and gets the lowest free number,
-  close-on-exec (`EMFILE` at `RLIMIT_NOFILE`).
+  close-on-exec (`EMFILE` at `RLIMIT_NOFILE`). `setns` by a pidfd of a
+  process whose leader has ended while other threads go on is `ESRCH` too,
+  whichever namespaces it asks for; a pidfd of a thread that goes on
+  (`PIDFD_THREAD`) enters that thread's.
 
 - Whether a caller may read or attach to a thread of another process is
   decided as Linux's `__ptrace_may_access` with the capability module and

@@ -1006,8 +1006,9 @@ still follow 7.0 and are moving to master
   master (4194304, a6d4f25888b8), whatever the host sets. CI sets its runners
   to the same.
 - **A TCP window scale and `rmem_max`**: the scale is 10, for `tcp_rmem[2]`'s
-  32 MiB, whatever the guest wrote to `/proc/sys/net/core/rmem_max`; Linux's
-  covers a larger `rmem_max` too, up to 14. In progress.
+  32 MiB, whatever the guest wrote to `/proc/sys/net/core/rmem_max` or set
+  with `SO_RCVBUFFORCE`; Linux's covers a larger buffer too, up to 14. In
+  progress.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none
@@ -3534,7 +3535,8 @@ still follow 7.0 and are moving to master
   MCTP address or route. MCTP messages go between the loopback's own
   endpoint IDs alone, as there is no other interface; a tag's key runs out
   by the host's monotonic clock. An `AF_MCTP` socket has `SO_SNDBUF`,
-  `SO_RCVBUF` and `SO_RCVTIMEO` alone of the `SOL_SOCKET` options (the
+  `SO_RCVBUF`, `SO_RCVTIMEO` and, to set, `SO_SNDBUFFORCE` and
+  `SO_RCVBUFFORCE` alone of the `SOL_SOCKET` options (the
   others are `ENOPROTOOPT`), no timestamps, and of the `ioctl` requests
   Linux answers for every socket only those paludarium has for any. A send
   by hardware address while the loopback has no MCTP address goes from

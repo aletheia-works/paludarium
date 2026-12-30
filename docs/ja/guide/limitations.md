@@ -824,8 +824,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `rmem_max` に書くまでは、ホストの設定によらず、Linux master の既定（4194304、
   a6d4f25888b8）です。CI では、ランナーを同じ値に設定します。
 - **TCP のウィンドウスケールと `rmem_max`**：ゲストが `/proc/sys/net/core/rmem_max` に
-  何を書いても、スケールは 10（`tcp_rmem[2]` の 32 MiB の分）のままです。Linux では、
-  それより大きい `rmem_max` も収める値（14 まで）になります。実装中です。
+  何を書いても、`SO_RCVBUFFORCE` で何を設定しても、スケールは 10（`tcp_rmem[2]` の
+  32 MiB の分）のままです。Linux では、それより大きいバッファーも収める値（14 まで）に
+  なります。実装中です。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で
@@ -2830,7 +2831,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   経路も取りません。ほかのインターフェースはないので、MCTP のメッセージはループバック
   自身のエンドポイント ID の間だけを行き来します。タグの鍵はホストの単調時計で期限が
   切れます。`AF_MCTP` のソケットが持つ `SOL_SOCKET` のオプションは `SO_SNDBUF`、
-  `SO_RCVBUF`、`SO_RCVTIMEO` だけで（ほかは `ENOPROTOOPT`）、タイムスタンプはなく、
+  `SO_RCVBUF`、`SO_RCVTIMEO` と、設定だけの `SO_SNDBUFFORCE`、`SO_RCVBUFFORCE` だけで
+  （ほかは `ENOPROTOOPT`）、タイムスタンプはなく、
   Linux がどのソケットにも答える `ioctl` の要求は、paludarium がどのソケットにも持つもの
   だけです。ループバックに MCTP のアドレスがないときのハードウェアアドレスでの送信は、
   Linux master（8af20defc4ed）と同じく `MCTP_ADDR_NULL` から送ります。CI ランナーの

@@ -11795,9 +11795,9 @@ fn the_net_core_files_bound_and_start_every_socket_s_buffers() {
 }
 
 /// `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` pass the maximums, on every kind of
-/// socket, for whoever has `CAP_NET_ADMIN` over the machine: not another
-/// user, nor the root of a user namespace, even in a network namespace it
-/// owns. A negative size is 0. All as Linux 7.4 gave.
+/// socket, for whoever has `CAP_NET_ADMIN` over the machine: not the root of
+/// a user namespace, even in a network namespace it owns. A negative size is
+/// 0. All as Linux 7.4 gave, but for `AF_MCTP`, which its kernel had not.
 #[test]
 fn forced_buffers_pass_the_maximums_for_the_machine_s_root() {
     let mut f = network_fixture(&[]);

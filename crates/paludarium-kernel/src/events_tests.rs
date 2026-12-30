@@ -156,6 +156,78 @@ fn stopped_in_sigsuspend(original: u64) -> Fixture {
     f
 }
 
+/// A signal that comes while a traced thread is in the stop of an interrupt
+/// made in the stop of a signal its tracer cancelled is taken in the same
+/// pass: the call that first signal ended gives EINTR, and does not run again.
+#[test]
+fn a_signal_in_the_stop_of_a_kept_interrupt_ends_the_call() {
+    use std::sync::atomic::AtomicBool;
+    let mut f = Fixture::new();
+    f.thread.cpu.gpr[reg::RSP] = DATA + 0x4000;
+    for number in [10, 12] {
+        f.thread.state.signal_actions.insert(
+            number,
+            SignalAction {
+                handler: DATA + 0x1000,
+                restorer: DATA + 0x1010,
+                flags: 0x4000000,
+                mask: 0,
+            },
+        );
+    }
+    let (group, inbox) = (f.kernel.group.clone(), Arc::clone(&f.kernel.inbox));
+    let processes = Arc::clone(&f.kernel.processes);
+    group.register(1, Arc::clone(&inbox));
+    processes.seize(1, 1, &group);
+    // A pause that SIGUSR1 ended.
+    f.thread.state.restart = Some(34);
+    f.thread.cpu.rip = GuestAddr(0x40_1002);
+    f.thread.cpu.gpr[reg::RAX] = Errno(4).to_syscall_return();
+    f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // The tracer: it interrupts in the stop of SIGUSR1, which it cancels,
+        // sends SIGUSR2 in the stop of the interrupt, and passes that on.
+        scope.spawn(|| {
+            let traces = &processes.traces;
+            let until = |code: i32| {
+                while traces.open_stop(1) != Some(code) {
+                    if done.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    std::thread::yield_now();
+                }
+                true
+            };
+            let go = |signal| {
+                traces.resume(1, signal);
+                processes.changed().notify();
+            };
+            if until(10) {
+                traces.interrupt_task(1);
+                go(0);
+            }
+            if until(5 | 128 << 8) {
+                let sent = signals::PendingSignal::thread(12, signals::SI_TKILL);
+                inbox.send_pending(sent).unwrap();
+                go(0);
+            }
+            if until(12) {
+                go(12);
+            }
+        });
+        let next = f.kernel.checkpoint(&mut f.thread, &f.mem);
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(next, Next::Resume);
+    });
+    // SIGUSR2's handler runs, and its frame returns past the call with EINTR.
+    assert_eq!(f.thread.cpu.rip, GuestAddr(DATA + 0x1000));
+    let frame = f.thread.cpu.gpr[reg::RSP];
+    let saved = |at| f.mem.read_u64(GuestAddr(frame + at)).unwrap();
+    assert_eq!(saved(152), Errno(4).to_syscall_return());
+    assert_eq!(saved(176), 0x40_1002);
+}
+
 #[test]
 fn sigsuspend_stopped_keeps_its_mask_and_restarts() {
     let original = (1 << 13) | (1 << 9);

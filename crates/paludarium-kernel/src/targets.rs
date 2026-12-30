@@ -182,8 +182,10 @@ impl Tif {
     pub(crate) fn set_trap(&self, trap: bool) {
         self.trap.store(trap, Ordering::SeqCst);
     }
-    /// Whether its tracer has it stop: a wait of it ends for that as for a
-    /// signal, as Linux counts the trap in `recalc_sigpending`.
+    /// Whether its tracer has it stop: a wait of it that asks
+    /// [`crate::events::task_sigpending`] ends for that as for a signal, as
+    /// Linux counts the trap in `recalc_sigpending`; its other waits do not
+    /// ask yet (`docs/guide/limitations.md`).
     pub(crate) fn trap(&self) -> bool {
         self.trap.load(Ordering::SeqCst)
     }

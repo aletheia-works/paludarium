@@ -2254,6 +2254,13 @@ still follow 7.0 and are moving to master
     `CAP_SYS_PTRACE` that comes while an `execve` is to give the process IDs
     or capabilities, if that `execve` then fails, or if the caller may
     attach to the process as it is after it.
+  - A `PTRACE_INTERRUPT` that came while the tracee was in a stop does not
+    end these waits once the tracee goes on, where Linux ends them as for
+    a signal: `nanosleep` and `clock_nanosleep`, `wait4` and `waitid`, a
+    futex wait, `flock`, a record lock, the open of a FIFO and the break of
+    a lease, `semop`, `msgsnd` and `msgrcv`, a POSIX message queue, and
+    `rt_sigtimedwait`. The tracee stops for the interrupt when such a call
+    ends by itself.
   - A process whose threads each end with `exit` has the status of the
     thread that is gone last. In Linux it is that of the thread that began
     its `exit` last. The two differ when a thread is held in its exit while

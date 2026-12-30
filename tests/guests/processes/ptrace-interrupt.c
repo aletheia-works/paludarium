@@ -1,7 +1,9 @@
 /* PTRACE_INTERRUPT that comes while the tracee is in a stop of another kind.
    It is kept: the tracee stops for it (PTRACE_EVENT_STOP) once it goes on,
-   unless a stop of another kind begins first, which takes it. A call that
-   waits ends for it as for a signal and runs again after the stop.
+   unless a stop of another kind begins first, which takes it. The calls
+   tried here, pause and a read of an empty pipe, end for it as for a signal
+   and run again after the stop.
+   One that comes in a stop that then listens does not end it.
    Each row says where the interrupt came, the stop that followed with rax,
    orig_rax and where rip is from the call's entry, how many more stops of
    those kinds came, whether the call ran again, and what it gave. */
@@ -26,6 +28,9 @@
 #ifndef PTRACE_INTERRUPT
 #define PTRACE_INTERRUPT 0x4207
 #endif
+#ifndef PTRACE_LISTEN
+#define PTRACE_LISTEN 0x4208
+#endif
 #define EVENT_STOP 128
 
 /* As in <linux/filter.h> and <linux/seccomp.h>, which musl does not have. */
@@ -46,12 +51,28 @@ struct program {
 
 enum { PAUSE, READ, CALLS };
 static const char *const calls[] = {"pause", "read"};
-enum { ENTRY, SECCOMP, PASSED, CANCELLED, TWICE, STEPPED, SIGNALLED, RAX, ORIG, LATE, KINDS };
+enum {
+    ENTRY,
+    SECCOMP,
+    PASSED,
+    CANCELLED,
+    TRAPPED,
+    BOTH,
+    TWICE,
+    STEPPED,
+    SIGNALLED,
+    RAX,
+    ORIG,
+    LATE,
+    KINDS
+};
 static const char *const kinds[] = {
     "in the entry stop",
     "in the seccomp stop",
     "in the stop of a signal passed on",
     "in the stop of a signal cancelled",
+    "in the stop of a signal cancelled, a signal sent in its stop",
+    "in the stop of a signal cancelled, another signal pending",
     "twice in the entry stop",
     "in the entry stop, on to the next syscall stop",
     "in the entry stop with a signal sent",
@@ -187,11 +208,14 @@ static void row(int call, int kind) {
         break;
     case PASSED:
     case CANCELLED:
+    case TRAPPED:
+    case BOTH:
         must(ptrace(PTRACE_CONT, pid, 0, 0), "PTRACE_CONT");
         syscall(SYS_tkill, pid, SIGUSR1);
         status = next(pid);
         if (status == -1 || !WIFSTOPPED(status) || WSTOPSIG(status) != SIGUSR1 || status >> 16)
             fail("no signal stop");
+        if (kind == BOTH) syscall(SYS_tkill, pid, SIGUSR2);
         break;
     case SIGNALLED:
         syscall(SYS_tkill, pid, SIGUSR1);
@@ -224,6 +248,7 @@ static void row(int call, int kind) {
         if (kind == RAX) regs.rax = 77;
         if (kind == ORIG) regs.orig_rax = (unsigned long)-1;
         if (kind == RAX || kind == ORIG) must(ptrace(PTRACE_SETREGS, pid, 0, &regs), "SETREGS");
+        if (kind == TRAPPED) syscall(SYS_tkill, pid, SIGUSR2);
         /* On by syscall stops, so that the call's entry tells that it runs
            again, where what ends it is sent; no stop of the kinds counted is
            right from here on, but the seccomp stop of a call that runs again. */
@@ -314,6 +339,37 @@ static void event_row(int kind) {
     close(go[1]);
 }
 
+/* The tracee's stop or end 100 ms on, where none is right. */
+static int soon(pid_t pid) {
+    int status;
+    usleep(100000);
+    return waitpid(pid, &status, WNOHANG | __WALL) == pid ? status : -1;
+}
+/* An interrupt in a stop that then listens does not end it; the next does,
+   and one stop follows for both. */
+static void listen_row(void) {
+    char text[48];
+    pid_t pid = fork();
+    if (pid == 0)
+        for (;;) syscall(SYS_pause);
+    seize(pid, 0);
+    must(ptrace(PTRACE_INTERRUPT, pid, 0, 0), "PTRACE_INTERRUPT");
+    must(ptrace(PTRACE_LISTEN, pid, 0, 0), "PTRACE_LISTEN");
+    int status = soon(pid);
+    printf("in a stop that then listens: %s", names(status, text));
+    must(ptrace(PTRACE_INTERRUPT, pid, 0, 0), "PTRACE_INTERRUPT");
+    status = next(pid);
+    printf(", after a second: %s", names(status, text));
+    if (status == -1) lost = 1;
+    if (status != -1 && WIFSTOPPED(status)) {
+        must(ptrace(PTRACE_CONT, pid, 0, 0), "PTRACE_CONT");
+        status = soon(pid);
+        printf(", then %s", names(status, text));
+    }
+    printf("\n");
+    end(pid);
+}
+
 int main(int count, char **args) {
     if (count > 1 && !strcmp(args[1], "ptrace-interrupt-image"))
         for (;;) syscall(SYS_pause);
@@ -325,6 +381,7 @@ int main(int count, char **args) {
     for (int kind = 0; kind < KINDS && !lost; kind++)
         for (int call = 0; call < CALLS && !lost; call++) row(call, kind);
     for (int kind = 0; kind < EVENTS && !lost; kind++) event_row(kind);
+    if (!lost) listen_row();
     puts(lost ? "a stop did not come" : "done");
     return lost;
 }

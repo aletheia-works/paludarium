@@ -432,6 +432,9 @@ struct Stop {
     /// in (`group_stopped`) changes or an interrupt comes, when it traps
     /// again.
     listening: bool,
+    /// An interrupt came in it before it listened: the task is to stop for
+    /// it once this stop is over ([`Tracee::set_trap`]), not sooner.
+    interrupted: bool,
     group_stopped: bool,
     /// The thread's `TIF_FORCED_TF`, which a tracer's requests change.
     forced_tf: bool,
@@ -480,8 +483,9 @@ pub(crate) struct Tracee {
     mode: Mode,
     /// `JOBCTL_TRAP_STOP`: an interrupt, an attach to a stopped task, or a
     /// change that wakes a listening one ([`Kernel::ptrace_stop`]), until a
-    /// stop of the task begins, or it ends. Set and cleared by
-    /// [`Self::set_trap`] alone, which tells the task's waits.
+    /// stop of the task begins, or it ends. Changed by [`Self::set_trap`],
+    /// which tells the task's waits, and by [`Self::unmark`] as the trace
+    /// ends.
     trap_stop: bool,
     stop: Option<Stop>,
     /// The tracee has exited, and its tracer has not waited for it.
@@ -581,6 +585,40 @@ pub(crate) struct Waiter {
     pub pid: u32,
     pub tid: u32,
     pub only_thread: bool,
+}
+
+#[cfg(test)]
+impl Traces {
+    /// For the tests of other modules, as a tracer would by its requests:
+    /// the code of the stop task `tid` is in, unless its tracer ended it.
+    pub(crate) fn open_stop(&self, tid: u32) -> Option<i32> {
+        let tracees = self.lock();
+        let stop = tracees.get(&tid)?.stop.as_ref()?;
+        stop.resumed.is_none().then_some(stop.code)
+    }
+    /// Ends that stop with `signal`.
+    pub(crate) fn resume(&self, tid: u32, signal: i32) {
+        if let Some(stop) = self.lock().get_mut(&tid).and_then(|t| t.stop.as_mut()) {
+            stop.resumed = Some(signal);
+        }
+    }
+    /// `PTRACE_INTERRUPT` of task `tid`.
+    pub(crate) fn interrupt_task(&self, tid: u32) {
+        let id = self.lock().get(&tid).map(|t| t.id);
+        self.interrupt(id.unwrap());
+    }
+}
+#[cfg(test)]
+impl crate::Processes {
+    /// Seizes task `tid` of process `pid` for task 9, with root's credentials.
+    pub(crate) fn seize(&self, tid: u32, pid: u32, group: &Arc<crate::ThreadGroup>) {
+        let credentials = TracerCredentials {
+            credentials: crate::credentials::Credentials::default(),
+            _keyrings: crate::keys::Keyrings::default(),
+        };
+        self.trace(tid, pid, group, (9, 9, credentials), true, 0)
+            .unwrap();
+    }
 }
 
 impl Traces {
@@ -755,7 +793,12 @@ impl Traces {
     fn interrupt(&self, id: TraceId) -> Option<bool> {
         self.with(id, |tid, tracee| {
             if tracee.seized {
-                tracee.set_trap(true);
+                // In a stop it does not disturb that stop, but one that
+                // listens, which it ends.
+                match &mut tracee.stop {
+                    Some(stop) if !stop.listening => stop.interrupted = true,
+                    _ => tracee.set_trap(true),
+                }
                 tracee.group.interrupt_thread(tid);
             }
             tracee.seized
@@ -1327,6 +1370,7 @@ impl Kernel {
                 rseq: thread.state.rseq,
                 seccomp: thread.state.seccomp.clone(),
                 listening: false,
+                interrupted: false,
                 group_stopped: self.group.is_stopped(),
                 forced_tf: thread.state.ptrace.forced_tf,
                 debug: thread.state.ptrace.debug,
@@ -1362,7 +1406,11 @@ impl Kernel {
                 match tracees.get_mut(&thread.tid) {
                     Some(tracee) => {
                         if let Some(signal) = tracee.stop.as_ref().and_then(|stop| stop.resumed) {
-                            break Some((signal, tracee.stop.take()));
+                            let stop = tracee.stop.take();
+                            if stop.as_ref().is_some_and(|stop| stop.interrupted) {
+                                tracee.set_trap(true);
+                            }
+                            break Some((signal, stop));
                         }
                         // A listening tracee traps again once its group
                         // stop changes or an interrupt comes
@@ -2002,9 +2050,10 @@ impl Kernel {
     }
 
     /// The stop its tracer asked of the thread while it was in the stop of
-    /// a signal, taken once no signal is left to take and before the call
-    /// that signal ended runs again, as Linux's `get_signal` looks for the
-    /// trap before each signal it takes.
+    /// a signal, taken before the next signal is, as Linux's `get_signal`
+    /// looks for the trap before each signal it takes: a signal that comes
+    /// in this stop is taken in the same pass, which still knows of the
+    /// call to run again.
     pub(crate) fn ptrace_trap_kept(&mut self, thread: &mut Thread, restart: &mut Restart) {
         if !self.group.traced() {
             return;
@@ -2976,6 +3025,7 @@ mod tests {
             rseq: None,
             seccomp: crate::seccomp::Seccomp::default(),
             listening: false,
+            interrupted: false,
             group_stopped: false,
             forced_tf: false,
             debug: Debug::default(),
@@ -3419,8 +3469,44 @@ mod tests {
         assert!(inbox.interrupted());
     }
 
-    /// An interrupt that comes in a stop is kept past it, and the thread's
-    /// waits see it, until its next stop begins or its trace ends.
+    /// An interrupt that came in a stop does not end the stop once it
+    /// listens: the thread stops for it when that stop is over.
+    #[test]
+    fn an_interrupt_before_a_listen_leaves_the_stop_listening() {
+        let mut kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+        let mut thread = Thread::new(1, CpuState::default());
+        let (group, inbox) = (kernel.group.clone(), Arc::clone(&kernel.inbox));
+        group.register(1, Arc::clone(&inbox));
+        kernel.processes.seize(1, 1, &group);
+        let processes = Arc::clone(&kernel.processes);
+        let mut stays = false;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let traces = &processes.traces;
+                while !traces.in_stop(1) {
+                    std::thread::yield_now();
+                }
+                traces.interrupt_task(1);
+                let listen = |t: &mut Tracee| t.stop.as_mut().unwrap().listening = true;
+                listen(traces.lock().get_mut(&1).unwrap());
+                processes.changed().notify();
+                // Longer than the stop's own look, every 10 ms.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                stays = traces.in_stop(1);
+                traces.resume(1, 0);
+                processes.changed().notify();
+            });
+            let mut restart = Restart::default();
+            kernel.ptrace_stop(&mut thread, 5 | 128 << 8, false, 0, None, &mut restart);
+        });
+        assert!(stays);
+        let kept = (processes.traces.lock().get(&1)).map(|t| t.trap_stop);
+        assert_eq!((kept, inbox.tif().trap()), (Some(true), true));
+    }
+
+    /// An interrupt that comes in a stop is kept past it, as the flag the
+    /// thread's waits read tells too, until its next stop begins or its
+    /// trace ends.
     #[test]
     fn an_interrupt_in_a_stop_is_kept_until_the_next_stop() {
         for interrupts in [false, true] {
@@ -3446,11 +3532,10 @@ mod tests {
                         while !traces.in_stop(1) {
                             std::thread::yield_now();
                         }
-                        if interrupts {
-                            assert_eq!(traces.interrupt(trace), Some(true));
-                        }
+                        let seized = interrupts.then(|| traces.interrupt(trace));
                         traces.with(trace, |_, t| t.stop.as_mut().unwrap().resumed = Some(0));
                         processes.changed().notify();
+                        assert_eq!(seized.flatten(), interrupts.then_some(true));
                     });
                     let mut restart = Restart::default();
                     kernel.ptrace_stop(&mut thread, 10, false, 0, None, &mut restart);

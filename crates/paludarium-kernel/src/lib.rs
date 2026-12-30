@@ -2710,7 +2710,10 @@ impl Kernel {
                             ..given
                         };
                     }
-                    None => continue,
+                    None => {
+                        self.ptrace_trap_kept(thread, &mut restart);
+                        continue;
+                    }
                 }
             }
             let action = thread
@@ -2851,12 +2854,10 @@ impl Kernel {
             restart.number = None;
             restart.seccomp = None;
             delivered = true;
+            self.ptrace_trap_kept(thread, &mut restart);
         }
         if delivered {
             return Next::Resume;
-        }
-        if !thread.state.stopped {
-            self.ptrace_trap_kept(thread, &mut restart);
         }
         // The temporary wait mask ends with no handler run, unless the
         // thread is still stopped (above).

@@ -825,7 +825,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   a6d4f25888b8）です。CI では、ランナーを同じ値に設定します。
 - **TCP のウィンドウスケールと `rmem_max`**：ゲストが `/proc/sys/net/core/rmem_max` に
   何を書いても、`SO_RCVBUFFORCE` で何を設定しても、スケールは 10（`tcp_rmem[2]` の
-  32 MiB の分）のままです。Linux では、それより大きいバッファーも収める値（14 まで）に
+  32 MiB の分）までです。Linux では、それより大きいバッファーも収める値（14 まで）に
   なります。実装中です。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の

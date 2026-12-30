@@ -2222,6 +2222,9 @@ still follow 7.0 and are moving to master
     succeed here which Linux refuses (`EPERM`): one by the number of a
     leader that another thread's program replaces, whose trace then ends
     with the leader, or one the process let trace it (`PR_SET_PTRACER`).
+  - A `PTRACE_INTERRUPT` that comes while the tracee is in a stop, or just
+    after its tracer resumed it, is lost, but in `PTRACE_LISTEN`'s stop. In
+    Linux the tracee stops again once that stop is over.
   - A process whose threads each end with `exit` has the status of the
     thread that is gone last. In Linux it is that of the thread that began
     its `exit` last. The two differ when a thread is held in its exit while

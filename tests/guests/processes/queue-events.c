@@ -261,7 +261,6 @@ static int all(void) {
     r = fchown(q, 0, 0), told("fchown back", r);
     r = futimens(q, NULL), told("futimens", r);
     r = ftruncate(q, 0), told("ftruncate", r);
-    /* A read of an empty one gives nothing here (`limitations.md`). */
     r = ftruncate(q, 80), told("ftruncate back", r);
     fd = dup(q), r = close(fd), told("a dup closed", r);
     sprintf(b, "/proc/self/fd/%d", q);

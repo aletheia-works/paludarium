@@ -1529,10 +1529,13 @@ fn dev_mqueue_s_paths_change_a_queue_s_file_as_simple_setattr_does() {
     let cut = e.call(READ, [d as u64, BUF, 100, 0, 0, 0]);
     let rest = e.call(17, [d as u64, BUF, 100, 10, 0, 0]);
     ftruncate(&mut e, d, 500);
+    // From the line's end on a read is of nothing, and asks nothing of an
+    // address that is not mapped; before it, it faults.
+    let unmapped = [70, 4000, 3].map(|at| e.call(17, [d as u64, 8, 100, at, 0, 0]));
     out.push(format!(
         "ftruncate: mq_open={by_mq_open} size={size} past-lfs={past} read-only={read_only} \
          opened-past-lfs={opened_past} seek-end={end} read={read} short={short} cut={cut} \
-         rest={rest}"
+         rest={rest} unmapped={unmapped:?}"
     ));
     let t = e.on_path(
         OPEN,
@@ -1596,7 +1599,7 @@ fn dev_mqueue_s_paths_change_a_queue_s_file_as_simple_setattr_does() {
             "truncate: path=0 size=1000 path-keeps-mtime=1 past-lfs=-27 lfs=0 lfs-size=2147483647 \
              negative=-22 missing=-2",
             "ftruncate: mq_open=0 size=500 past-lfs=-22 read-only=-22 opened-past-lfs=-27 \
-             seek-end=500 read=60 short=0 cut=60 rest=50",
+             seek-end=500 read=60 short=0 cut=60 rest=50 unmapped=[0, 0, -14]",
             "o_trunc: open=1 size=0 made=1 made-size=80 other-kept=300",
             "statfs-root: statfs=0 type=19800202 bsize=4096 namelen=255 frsize=4096 blocks=0 bfree=0 files=0",
             "statfs-queue: statfs=0 type=19800202 bsize=4096 namelen=255 frsize=4096 blocks=0 bfree=0 files=0",

@@ -2246,7 +2246,7 @@ still follow 7.0 and are moving to master
     refuses them, as does a `copy_file_range` to a file that counts as being on
     the queue's device here: for one that `mq_open` opened, or opened by a path
     in a new root without `/dev/mqueue`, a file of that root. Those calls tell no
-    watch of the queue, nor does a `read` or `pread` that so gives nothing. A read
+    watch of the queue. A read
     or write of one by a ring completes at once, where Linux has it wait for a
     message or for room (with `O_NONBLOCK`, only a write, and a read that got
     fewer bytes than it asked for but not none), and tells a watch only of a

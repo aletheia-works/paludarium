@@ -1466,6 +1466,11 @@ pub(crate) fn truncated(c: &Context<'_>, file: &dyn FileHandle) {
 pub(crate) fn is_queue(file: &dyn FileHandle) -> bool {
     file.as_any().is_some_and(|any| any.is::<QueueFile>())
 }
+/// The length of the state line a read of `file` gives now, if it is a queue's.
+pub(crate) fn line_length(file: &dyn FileHandle) -> Option<u64> {
+    let file = file.as_any()?.downcast_ref::<QueueFile>()?;
+    Some(file.queue.line(&file.space).len() as u64)
+}
 /// The device that the events of `file` go by, if it is a queue or the root of
 /// their file system: the one it had at the machine's start, whatever is at its
 /// path for the caller.

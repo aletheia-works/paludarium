@@ -7247,19 +7247,21 @@ fn most_bytes(file: &Arc<dyn FileHandle>) -> u64 {
     }
 }
 /// Where reads of a regular file stop: at its size, but for /proc's files,
-/// which say 0 as Linux's do and end where their `read` does, and for a
-/// message queue's, whose size a truncate sets and whose line it does not cut.
+/// which say 0 as Linux's do and end where their `read` does. A message
+/// queue's stop at the end of its state line, whatever size a truncate gave
+/// the file: a read from there on is of no bytes, and asks nothing of its
+/// buffer.
 fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
-    if crate::mqueue::is_queue(&**file)
-        || file.as_any().is_some_and(|file| {
-            file.is::<crate::proc::PagemapFile>()
-                || file.is::<crate::proc::MemFile>()
-                || crate::sysctl::is_file(file)
-                || crate::seq::is_file(file)
-                || file.is::<crate::proc::GeneratedFile>()
-        })
-    {
+    if file.as_any().is_some_and(|file| {
+        file.is::<crate::proc::PagemapFile>()
+            || file.is::<crate::proc::MemFile>()
+            || crate::sysctl::is_file(file)
+            || crate::seq::is_file(file)
+            || file.is::<crate::proc::GeneratedFile>()
+    }) {
         u64::MAX
+    } else if let Some(line) = crate::mqueue::line_length(&**file) {
+        line
     } else {
         metadata.size
     }

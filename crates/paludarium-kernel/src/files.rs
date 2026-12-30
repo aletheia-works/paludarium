@@ -11129,26 +11129,30 @@ fn with_descriptor(c: &Context<'_>, fd: u64, tell: impl FnOnce(&Descriptor)) {
 /// Linux's pseudo files are `FMODE_NONOTIFY`.
 pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
     let queues = crate::mqueue::told_device(&*d.file);
+    let there = queues
+        .filter(|_| !d.path.is_empty())
+        .map(|_| descriptor_device(c, d));
     // A queue at a place where watches do not find it by its own device is
-    // told of by its path, as another file.
-    let elsewhere = !d.path.is_empty() && queues.is_some_and(|own| own != descriptor_device(c, d));
-    let told = d.told.as_ref().filter(|_| !elsewhere);
-    if let Some(told) = told.filter(|_| d.file.flags() & O_PATH == 0) {
+    // told of by its path as well, as another file.
+    let elsewhere = there.is_some_and(|there| queues != Some(there));
+    if let Some(told) = d.told.as_ref().filter(|_| d.file.flags() & O_PATH == 0) {
         told.tell(mask);
-        // fanotify's groups hear of its reads and writes alone, by its path.
-        if !d.path.is_empty()
-            && let Ok(stat) = d.file.stat()
-        {
-            let fs = c.files.fs();
-            c.files.caches.notify.fan_event(
-                (&**fs.whole(), &d.path, false),
-                descriptor_device(c, d),
-                &stat,
-                mask,
-                &|| crate::fanotify::path_opener(fs.whole(), &d.path),
-            );
+        if !elsewhere {
+            // fanotify's groups hear of its reads and writes alone, by its path.
+            if !d.path.is_empty()
+                && let Ok(stat) = d.file.stat()
+            {
+                let fs = c.files.fs();
+                c.files.caches.notify.fan_event(
+                    (&**fs.whole(), &d.path, false),
+                    there.unwrap_or_else(|| descriptor_device(c, d)),
+                    &stat,
+                    mask,
+                    &|| crate::fanotify::path_opener(fs.whole(), &d.path),
+                );
+            }
+            return;
         }
-        return;
     }
     // One that never tells.
     if queues.is_none() && tells_as_made(d).is_some() {
@@ -11165,7 +11169,7 @@ pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
     let opener = || crate::fanotify::path_opener(fs, &d.path);
     c.files.caches.notify.file_event(
         Some((&**fs, &d.path, false)),
-        descriptor_device(c, d),
+        there.unwrap_or_else(|| descriptor_device(c, d)),
         &stat,
         mask,
         d.file.mount_held(),

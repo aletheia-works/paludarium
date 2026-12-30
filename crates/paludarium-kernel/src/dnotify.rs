@@ -153,14 +153,14 @@ impl Watches {
         &self,
         table: u64,
         file: &Arc<dyn FileHandle>,
-        directory: Option<Key>,
+        directories: Vec<Key>,
         connectors: &crate::fanotify::Registry,
     ) {
         if !self.active() && !self.marking() {
             return;
         }
         let mut list = self.list();
-        let mut touched: Vec<Key> = directory.into_iter().collect();
+        let mut touched = directories;
         list.retain(|w| {
             let gone = w.file.strong_count() == 0 || w.table == table && same(&w.file, file);
             if gone {
@@ -273,7 +273,7 @@ pub(crate) fn fcntl(c: &Context<'_>, d: &Descriptor, fd: u64, arg: u32) -> Resul
     let table = c.files.table();
     // No events: the watch is taken back.
     if arg & !DN_MULTISHOT == 0 {
-        watches.flush(table, &d.file, directory_of(c, d), &notify.fan);
+        watches.flush(table, &d.file, directories_of(c, d), &notify.fan);
         return Ok(0);
     }
     let stat = d.file.stat()?;
@@ -310,15 +310,24 @@ pub(crate) fn fcntl(c: &Context<'_>, d: &Descriptor, fd: u64, arg: u32) -> Resul
     Ok(0)
 }
 
-/// The directory the open file of `d` is, which a flush takes the mark of.
-fn directory_of(c: &Context<'_>, d: &Descriptor) -> Option<Key> {
-    directory_in(&**c.files.fs().whole(), d)
+/// The directory the open file of `d` is, which a flush takes the mark of. The
+/// queues' own has the device it had at the start too, as it may have been
+/// marked by that before the caller's root changed.
+fn directories_of(c: &Context<'_>, d: &Descriptor) -> Vec<Key> {
+    directories_in(&**c.files.fs().whole(), d)
 }
-/// [`directory_of`] for a descriptor of a table seen through `fs`.
-pub(crate) fn directory_in(fs: &dyn paludarium_vfs::FileSystem, d: &Descriptor) -> Option<Key> {
-    let stat = d.file.stat().ok()?;
-    (stat.mode & 0o170000 == 0o040000)
-        .then(|| (crate::files::descriptor_device_in(fs, d), stat.inode))
+/// [`directories_of`] for a descriptor of a table seen through `fs`.
+pub(crate) fn directories_in(fs: &dyn paludarium_vfs::FileSystem, d: &Descriptor) -> Vec<Key> {
+    match d.file.stat() {
+        Ok(stat) if stat.mode & 0o170000 == 0o040000 => {
+            let device = crate::files::descriptor_device_in(fs, d);
+            std::iter::once(device)
+                .chain(crate::mqueue::told_device(&*d.file))
+                .map(|device| (device, stat.inode))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// After a close of `d` through this task's table (`filp_flush`).
@@ -329,7 +338,7 @@ pub(crate) fn closed(c: &Context<'_>, d: &Descriptor) {
     }
     notify
         .dn
-        .flush(c.files.table(), &d.file, directory_of(c, d), &notify.fan);
+        .flush(c.files.table(), &d.file, directories_of(c, d), &notify.fan);
 }
 
 #[cfg(test)]

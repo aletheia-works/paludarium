@@ -182,6 +182,35 @@ static void elsewhere(void) {
     r = close(q), told("closed", r);
     r = syscall(SYS_mq_unlink, "queue-events"), told("mq_unlink", r);
 }
+/* What a process whose root has no `/dev/mqueue` does with a queue by another
+   place of it, as the watches of the queue's own place hear it. */
+static void from_another_root(void) {
+    char b[64];
+    puts("from another root");
+    long r = opened("queue-events", O_RDWR | O_CREAT);
+    int q = r, before = open(ONE, O_RDONLY);
+    if (q < 0 || before < 0) stops("the queue");
+    told("made", 0), watch(ONE), fflush(stdout);
+    int pid = forked(8), status = 0;
+    if (pid == 0) {
+        if (unshare(CLONE_NEWNS) || mkdir("/tmp/root", 0755) || mount("none", "/tmp/root", "tmpfs", 0, NULL)) stops("/tmp/root");
+        if (mkdir("/tmp/root/old", 0755) || mkdir("/tmp/root/queues", 0755)) stops("a directory");
+        if (mount(AT, "/tmp/root/queues", NULL, MS_BIND, NULL)) stops("a bind mount");
+        if (syscall(SYS_pivot_root, "/tmp/root", "/tmp/root/old") || chdir("/") || umount2("/old", MNT_DETACH)) stops("pivot_root");
+        r = pread(q, b, 16, 0), told("pread by mq_open's", r);
+        r = pread(before, b, 16, 0), told("pread by one opened before", r);
+        int fd = open("/queues/queue-events", O_RDONLY);
+        told("open there", fd);
+        r = pread(fd, b, 16, 0), told("pread", r);
+        r = close(fd), told("closed", r);
+        fflush(stdout), _exit(0);
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || status) stops("another root");
+    r = close(before), told("closed", r);
+    r = close(q), told("closed", r);
+    r = syscall(SYS_mq_unlink, "queue-events"), told("mq_unlink", r);
+    unwatch();
+}
 static int all(void) {
     char b[64];
     long r;
@@ -350,6 +379,7 @@ static int all(void) {
     has_none();
     of_its_own();
     elsewhere();
+    from_another_root();
     puts("end"), fflush(stdout);
     return 0;
 }

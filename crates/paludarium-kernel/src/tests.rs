@@ -20617,10 +20617,64 @@ mod inotify {
             assert_eq!(told, expected, "{by_path} {open}");
         }
     }
+    /// The close of a descriptor of the queues' directory takes off the mark that
+    /// a used-up `F_NOTIFY` left, in a root without that directory too.
+    #[test]
+    fn a_used_up_notify_of_the_queues_leaves_no_mark_in_a_new_root() {
+        let mut f = fixture();
+        let [directory, name, tmpfs, new, old, root] = [
+            &b"/dev/mqueue"[..],
+            b"told",
+            b"tmpfs",
+            b"/tmp/new",
+            b"/tmp/new/old",
+            b"/",
+        ]
+        .map({
+            let mut at = DATA + 0x400;
+            let f = &f;
+            move |path| {
+                at += 0x20;
+                put(f, at, path)
+            }
+        });
+        f.thread.state.signal_mask = 1 << 28;
+        let held = f.ret(2, &[directory, 0o200_000, 0]);
+        // `DN_CREATE`, once: SIGIO.
+        assert_eq!(f.ret(72, &[held, 1026, 4]), 0);
+        assert!(f.ret(240, &[name, 0o102, 0o600, 0]) < 100);
+        assert!(f.kernel.group.take_process_signal(1 << 28).is_some());
+        assert_eq!(f.ret(83, &[new, 0o755]), 0);
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        assert_eq!(f.ret(165, &[0, root, 0, 1 << 14 | 1 << 18, 0]), 0);
+        assert_eq!(f.ret(165, &[tmpfs, new, tmpfs, 0, 0]), 0);
+        assert_eq!(f.ret(83, &[old, 0o755]), 0);
+        assert_eq!(f.ret(155, &[new, old]), 0);
+        assert!(f.kernel.files.caches.notify.dn.marking());
+        assert_eq!(f.ret(3, &[held]), 0);
+        assert!(!f.kernel.files.caches.notify.dn.marking());
+    }
+    /// A file of `/tmp` whose inode number is not that of the queue `q`: here
+    /// both count as being on one device, and a copy to itself is refused.
+    fn file_beside(f: &mut Fixture, q: u64) -> u64 {
+        let number = |f: &mut Fixture, fd: u64| {
+            assert_eq!(f.ret(5, &[fd, BUF]), 0);
+            f.mem.read_u64(GuestAddr(BUF + 8)).unwrap()
+        };
+        let own = number(f, q);
+        for name in [&b"/tmp/out"[..], b"/tmp/other"] {
+            let name = put(f, DATA + 0x7c0, name);
+            let out = f.ret(2, &[name, 0o102, 0o600]);
+            if number(f, out) != own {
+                return out;
+            }
+        }
+        unreachable!("two files of one number")
+    }
     /// A queue's watches hear of it by its path, wherever else its file system is
-    /// mounted for the caller; where it is not at its own place, only of the
-    /// reads by a descriptor that a path opened, and by the link of a descriptor
-    /// that `mq_open` opened of nothing (`limitations.md`).
+    /// mounted for the caller, and those of its own place hear of all of it.
+    /// Where it is not at its own place, one by its path there hears only of
+    /// the reads by a descriptor opened there (`limitations.md`).
     #[test]
     fn a_queue_tells_its_watches_wherever_it_is_mounted() {
         // With folders mounted from the start too, which take the device
@@ -20714,6 +20768,8 @@ mod inotify {
                     let fd = f.ret(2, &[at, flags, 0]);
                     let link = put(&f, DATA + 0x940, format!("/proc/self/fd/{fd}").as_bytes());
                     let by_name = name.starts_with(queues);
+                    // The watch of its own place hears of all of it.
+                    masks(&mut f, on);
                     for watched in [at, link] {
                         let one = f.ret(INIT1, &[IN_NONBLOCK]);
                         assert_eq!(f.ret(ADD, &[one, watched, 0xfff]), 1);
@@ -20721,7 +20777,10 @@ mod inotify {
                         let read: &[u32] = &[0x1][..usize::from(by_name && !pivoted)];
                         assert_eq!(masks(&mut f, one), read, "{case}");
                         let opened = flags == 0;
+                        assert_eq!(masks(&mut f, on), [0x1], "{case}");
                         assert_eq!(f.ret(17, &[fd, BUF, 64, 0]) < 100, opened);
+                        let read: &[u32] = &[0x1][..usize::from(opened)];
+                        assert_eq!(masks(&mut f, on), read, "{case}");
                         let read: &[u32] = &[0x1][..usize::from(by_name && opened)];
                         assert_eq!(masks(&mut f, one), read, "{case}");
                         assert_eq!(f.ret(3, &[one]), 0);
@@ -20852,8 +20911,7 @@ mod inotify {
         let path = put(&f, DATA + 0x700, b"/dev/mqueue/told");
         let q = f.ret(240, &[name, 0o102, 0o600, 0]);
         let by_path = f.ret(2, &[path, 2, 0]);
-        let out = put(&f, DATA + 0x7c0, b"/tmp/out");
-        let out = f.ret(2, &[out, 0o102, 0o600]);
+        let out = file_beside(&mut f, q);
         let on = f.ret(INIT1, &[IN_NONBLOCK]);
         assert_eq!(f.ret(ADD, &[on, path, 0xfff]), 1);
         for (fd, reads) in [(q, 0), (by_path, 1)] {
@@ -20896,8 +20954,7 @@ mod inotify {
         let mut pair = [0; 8];
         f.mem.read(GuestAddr(ends), &mut pair).unwrap();
         let pipe = u64::from(pair[4]);
-        let out = put(&f, DATA + 0x7c0, b"/tmp/out");
-        let out = f.ret(2, &[out, 0o102, 0o600]);
+        let out = file_beside(&mut f, q);
         let on = f.ret(INIT1, &[IN_NONBLOCK]);
         for at in [path, directory] {
             assert!(f.ret(ADD, &[on, at, 0xfff]) < 3);

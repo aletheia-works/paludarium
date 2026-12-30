@@ -5959,7 +5959,10 @@ kernel.
   ID does the same for the filesystem capabilities. A change of
   an effective or filesystem ID leaves the process as dumpable as
   `/proc/sys/fs/suid_dumpable` says (undumpable at first) and clears its
-  parent-death signal. `execve`
+  parent-death signal. So does a change that gains a capability: a
+  permitted one more, or a `setns` into a user namespace that is not below
+  the thread's own through one its effective user made there (a namespace
+  of its own making, by `unshare`, keeps both). `execve`
   of a set-user-ID program makes its owner the effective user ID, and of a
   set-group-ID program its group the effective group ID when the group may
   execute it. With `PR_SET_NO_NEW_PRIVS` it ignores those bits, and an exec

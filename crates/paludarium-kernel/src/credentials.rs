@@ -648,14 +648,34 @@ impl Credentials {
         Some(new)
     }
 
+    /// Whether `new` has no capability these lack: in the same user
+    /// namespace no permitted one more; in another only when that one is
+    /// below this one, through a namespace this effective user made here.
+    fn holds_all_of(&self, new: &Self) -> bool {
+        let own: &crate::namespaces::Namespace = &self.user.0;
+        let mut at: &crate::namespaces::Namespace = &new.user.0;
+        if std::ptr::eq(own, at) {
+            return new.permitted & !self.permitted == 0;
+        }
+        while let Some(parent) = at.users.parent() {
+            if std::ptr::eq(&**parent, own) && at.users.owner() == self.euid {
+                return true;
+            }
+            at = parent;
+        }
+        false
+    }
+
     /// Whether a change to `new` makes the process undumpable and clears
     /// its parent-death signal, as Linux's `commit_creds` does when an
-    /// effective or filesystem ID changes.
+    /// effective or filesystem ID changes, or the new ones have a
+    /// capability the old ones lack ([`Self::holds_all_of`]).
     pub(crate) fn resets_dumpable(&self, new: &Self) -> bool {
         self.euid != new.euid
             || self.egid != new.egid
             || self.fsuid != new.fsuid
             || self.fsgid != new.fsgid
+            || !self.holds_all_of(new)
     }
 
     /// The credentials `access` checks with (`access_override_creds`): the
@@ -1296,6 +1316,42 @@ mod credentials_tests {
             .unwrap()
             .task_ids();
         assert_eq!([groups.gid, groups.egid, groups.sgid], [1, 2, 3]);
+    }
+    /// Credentials with a capability the old ones lack reset what a change
+    /// of IDs resets: a permitted one more in the same user namespace, or a
+    /// user namespace that is not below the old one through one the
+    /// effective user made there.
+    #[test]
+    fn credentials_that_gain_a_capability_reset_dumpable() {
+        use crate::namespaces::Namespace;
+        use crate::users::{Ids, UserNs, first};
+        let made = |parent: &std::sync::Arc<Namespace>, by: &Credentials, inode| {
+            let ledger = std::sync::Arc::default();
+            Namespace::new_user(&ledger, parent, inode, by, crate::users::Most::UNLIMITED).unwrap()
+        };
+        let root = Credentials::default();
+        let fewer = Credentials {
+            permitted: root.permitted & !CAP_SYS_ADMIN,
+            effective: root.effective & !CAP_SYS_ADMIN,
+            ..root.clone()
+        };
+        assert!(fewer.resets_dumpable(&root));
+        assert!(!root.resets_dumpable(&fewer));
+        assert!(!fewer.resets_dumpable(&fewer));
+        // A namespace of its own making, and one within that.
+        let own = made(first(), &root, 0xF000_2100);
+        let entered = root.in_user_namespace(UserNs(own.clone()));
+        assert!(!root.resets_dumpable(&entered));
+        assert!(!fewer.resets_dumpable(&fewer.in_user_namespace(UserNs(own.clone()))));
+        own.write_map(Ids::User, b"0 0 1", &root, &root).unwrap();
+        own.write_map(Ids::Group, b"0 0 1", &root, &root).unwrap();
+        let within = made(&own, &entered, 0xF000_2101);
+        assert!(!root.resets_dumpable(&root.in_user_namespace(UserNs(within))));
+        // One that another user made, and the way back up.
+        let user = root.setresuid(1000, 1000, 1000).unwrap();
+        let theirs = made(first(), &user, 0xF000_2102);
+        assert!(root.resets_dumpable(&root.in_user_namespace(UserNs(theirs))));
+        assert!(entered.resets_dumpable(&root));
     }
     #[test]
     fn an_undumpable_task_needs_cap_sys_ptrace_where_its_program_runs() {

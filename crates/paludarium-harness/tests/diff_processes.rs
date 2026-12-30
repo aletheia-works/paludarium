@@ -2302,6 +2302,8 @@ mod linux {
         set_id_events => ("set-id-events", "set-id-events", root),
         // Enters namespaces by a pidfd (CAP_SYS_ADMIN).
         setns_pidfd_leader => ("setns-pidfd-leader", "setns-pidfd-leader", root),
+        // Enters user namespaces other processes made (CAP_SYS_ADMIN).
+        setns_user_dumpable => ("setns-user-dumpable", "setns-user-dumpable", root),
         signalfd_calls => ("signalfd-calls", "signalfd"),
         signalfd_child => ("signalfd-child", "signalfd"),
         signalfd_edges => ("signalfd-edges", "signalfd"),

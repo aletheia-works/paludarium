@@ -5467,6 +5467,11 @@ impl Kernel {
             {
                 task.enter(credentials.place());
             }
+            // As any change of credentials (`commit_creds`).
+            if thread.state.credentials.resets_dumpable(&credentials) {
+                self.processes
+                    .credentials_changed(self.process.pid, thread.tid);
+            }
             self.group.set_task_ids(thread.tid, credentials.task_ids());
             self.group.own_keyrings(thread.tid);
             thread.state.credentials = credentials;

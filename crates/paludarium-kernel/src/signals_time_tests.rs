@@ -974,7 +974,7 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
         assert_eq!(bad_return(State, 0, HANDLER, &[other], &[other]), Other);
         // One the frame's mask blocks waits on: its handler does not run.
         let kept = 1 << (other - 1);
-        assert_eq!(bad_return(State, kept, 0, &[other], &[]), Ends(11));
+        assert_eq!(bad_return(State, SEGV | kept, 0, &[other], &[]), Ends(11));
         assert_eq!(
             bad_return(State, kept, HANDLER, &[other], &[other]),
             Handler(0x80, true, 0x400000)
@@ -1013,7 +1013,7 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
     assert_eq!(bad_return(Address, SEGV, 0, &[8], &[]), Ends(11));
     assert_eq!(bad_return(Address, SEGV, 0, &[15], &[]), Ends(11));
     assert_eq!(bad_return(Address, 0, HANDLER, &[11], &[]), Ends(11));
-    assert_eq!(bad_return(Address, 0, 0, &[11], &[]), Ends(11));
+    assert_eq!(bad_return(Address, SEGV, 0, &[11], &[]), Ends(11));
     // A floating-point state that cannot be read in a frame whose cs does
     // not load either (not a guest row): no register of it is restored.
     assert_eq!(bad_return(Spoilt::Segment, SEGV, 0, &[], &[]), Ends(11));

@@ -12366,6 +12366,66 @@ mod io_uring {
         assert_eq!(told(7, 0, 8, &[stops]), 0);
     }
 
+    const ACCESS_PERM: u64 = 0x2_0000;
+
+    /// A group that is asked for the opens or the reads (`mask`) of a file,
+    /// and the file.
+    fn asked_group(f: &mut Fixture, mask: u64) -> (u64, u64) {
+        let path = DATA + 0x500;
+        f.mem.write(GuestAddr(path), b"/tmp/asked\0").unwrap();
+        let made = f.ret(2, &[path, 0o102, 0o600]);
+        f.mem.write(GuestAddr(DATA + 0x520), b"content!").unwrap();
+        assert_eq!(f.ret(1, &[made, DATA + 0x520, 8]), 8);
+        // FAN_CLASS_CONTENT | FAN_NONBLOCK, FAN_MARK_ADD and AT_FDCWD.
+        let group = f.ret(300, &[4 | 2, 0]);
+        assert_eq!(f.ret(301, &[group, 1, mask, -100i64 as u64, path]), 0);
+        // Only a file opened since asks for its reads; an open would ask now.
+        let file = if mask == ACCESS_PERM {
+            f.ret(2, &[path, 0, 0])
+        } else {
+            made
+        };
+        (group, file)
+    }
+
+    /// A request that Linux hands to a worker waits for the answer in its
+    /// thread, here until the signal that ends it (docs/guide/limitations.md).
+    #[test]
+    fn the_thread_of_a_request_waits_for_fanotify() {
+        const OPEN_PERM: u64 = 0x1_0000;
+        const ASYNC: u8 = 1 << 4;
+        for name in ["a read", "a worker's read", "a splice", "a copy", "an open"] {
+            let mut f = fixture();
+            let r = ring(&mut f);
+            let opens = name == "an open";
+            let (group, file) = asked_group(&mut f, if opens { OPEN_PERM } else { ACCESS_PERM });
+            f.ret(293, &[DATA + 0x580, 0]);
+            let pipe = u64::from(u32_at(&f, DATA + 0x584));
+            f.mem.write(GuestAddr(DATA + 0x590), b"/tmp/to\0").unwrap();
+            let to = f.ret(2, &[DATA + 0x590, 0o102, 0o600]);
+            let mut e = match name {
+                "a splice" => rw(30, pipe, u64::MAX, 0, 8),
+                "a copy" => rw(65, to, 0, 0, 8),
+                "an open" => rw(18, -100i64 as u64, 0, DATA + 0x500, 0),
+                _ => rw(22, file, 0, DATA + 0x600, 8),
+            };
+            e[1] = if name == "a read" { 0 } else { ASYNC };
+            if matches!(name, "a splice" | "a copy") {
+                e[44..48].copy_from_slice(&(file as u32).to_le_bytes());
+            }
+            push(&mut f, &r, 0, &e);
+            let events = f.kernel.files.descriptor(group).unwrap().file;
+            let before = events.readiness().unwrap().1;
+            f.kernel.group.stop(ExitStatus::Signaled(9));
+            let ended = Next::Exit(ExitStatus::Signaled(9));
+            assert_eq!(f.call(426, &[r.fd, 1, 0, 0, 0, 0]), ended, "{name}");
+            // It asked, and its question went with it.
+            let (ready, asked, _) = events.readiness().unwrap();
+            assert_ne!(asked, before, "{name}");
+            assert_eq!(ready, 0, "{name}");
+        }
+    }
+
     #[test]
     fn msg_ring_posts_to_another_ring_and_sends_registered_files() {
         const MSG_RING: u8 = 40;

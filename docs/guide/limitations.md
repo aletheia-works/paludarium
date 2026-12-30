@@ -1884,20 +1884,26 @@ still follow 7.0 and are moving to master
   `IORING_REGISTER_EVENTFD_ASYNC` counts only some of the completions that an
   io-wq worker posts on Linux: those of a no-op, read, write, send, receive,
   shutdown, splice, copy or other file request that has `IOSQE_ASYNC` or that
-  Linux always hands to a worker, did not wait, succeeded and found room in
-  the queue. It does not count one that failed, waited, was skipped
+  Linux always hands to a worker, did not wait for its file, ended without an
+  error (with fewer bytes than asked too) and found room in the queue. It does
+  not count one that waited for its file, ended with an error, was skipped
   (`IOSQE_CQE_SKIP_SUCCESS`), posts more than one completion, reads or writes
-  with `O_DIRECT`, has `IOSQE_IO_DRAIN` in its link or goes to a worker only
-  because of a drain, one that follows a worker's in its link without
-  `IOSQE_ASYNC`, a no-op with `IORING_NOP_TW`, a message, a command or another
-  operation, nor any on a ring with `IORING_SETUP_DEFER_TASKRUN`; Linux counts
-  many of these. Where several workers complete at once, each counts here;
-  Linux may count some of them together.
-  No request runs on a worker here, so one that Linux hands to a worker (an
-  `IORING_OP_SPLICE`, an `IORING_OP_COPY_FILE_RANGE`, a read with
-  `IOSQE_ASYNC`) waits for the answer to its `FAN_ACCESS_PERM` in the thread
-  that submits it: a thread that would answer it itself waits for good.
-  This is being added. With `IORING_SETUP_DEFER_TASKRUN`, the count for
+  with `O_DIRECT`, has `IOSQE_IO_DRAIN` or stands before such a request in its
+  link, a no-op with `IORING_NOP_TW`, a message, a command or another
+  operation, one that goes to a worker only because of a drain, of the
+  worker's request before it in its link or of a link that a submission left
+  open, the completion that tells of a registered file's or buffer's tag, nor
+  any on a ring with `IORING_SETUP_DEFER_TASKRUN`; Linux counts many of these.
+  Where several workers complete at once, each counts here; Linux may count
+  some of them together. Where two threads use one ring at once, a completion
+  that one of them posts as the other ends its batch may not count.
+  No request runs on a worker here, so one that Linux hands to a worker (a read
+  or an open with `IOSQE_ASYNC`, an `IORING_OP_SPLICE` or `_COPY_FILE_RANGE`) waits
+  for the answer to its fanotify permission event in the thread that submits it.
+  Its call returns once the answer is there, where on Linux it returns at once: a
+  thread that would answer it itself waits for good, no other request of the
+  thread runs meanwhile, and no cancellation finds it. With
+  `IORING_SETUP_DEFER_TASKRUN`, the count for
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after
   an RCU grace period (`IOU_F_TWQ_IN_WAKE`). A task's restrictions

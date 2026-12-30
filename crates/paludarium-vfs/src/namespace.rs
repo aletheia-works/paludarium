@@ -1536,7 +1536,7 @@ impl MountTable {
                     .map(|copy| (e.token.unique, copy.token.unique)),
             );
         }
-        Self::registered(Self {
+        let copy = Self::registered(Self {
             entries: RwLock::new(Arc::new(entries)),
             boot_only: AtomicBool::default(),
             generated: AtomicBool::default(),
@@ -1552,7 +1552,12 @@ impl MountTable {
             namespace,
             owner: Mutex::default(),
             numbers: Arc::clone(&self.numbers),
-        })
+        });
+        // Until its first change it goes by the mounts it was copied from,
+        // those it left behind too (a mount namespace's file, a detached
+        // tree): a path into one of them is walked here, as before.
+        copy.shortcuts_kept(&snapshot);
+        copy
     }
     /// A pin of this namespace's copy of the mount whose unique ID is
     /// `unique` in the namespace it was copied from ([`Self::copy`]).
@@ -1773,7 +1778,8 @@ impl MountTable {
     /// which of them go straight through ([`NamespacedFs::fast_for`]), and
     /// what the kernel asks of the files it generates. Each is of these
     /// mounts alone, so a table has them from its own, as it is made
-    /// ([`Self::registered`]) and at each change ([`Self::update`]).
+    /// ([`Self::registered`]) and at each change ([`Self::update`]); a copy
+    /// starts with those of the mounts it was copied from ([`Self::copy`]).
     fn shortcuts_kept(&self, entries: &[Entry]) {
         // The lower filesystem follows every link, so a mount that follows
         // none has each call walk here.

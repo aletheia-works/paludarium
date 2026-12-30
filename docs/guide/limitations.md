@@ -1900,9 +1900,11 @@ still follow 7.0 and are moving to master
   No request runs on a worker here, so one that Linux hands to a worker (a read
   or an open with `IOSQE_ASYNC`, an `IORING_OP_SPLICE` or `_COPY_FILE_RANGE`) waits
   for the answer to its fanotify permission event in the thread that submits it.
-  Its call returns once the answer is there, where on Linux it returns at once: a
-  thread that would answer it itself waits for good, no other request of the
-  thread runs meanwhile, and no cancellation finds it. With
+  The call that runs it returns once the answer is there, where on Linux it
+  returns at once: mostly the call that submits it, but a later call of the
+  thread where the request first waits for its file or follows such a request in
+  its link. A thread that would answer it itself waits for good, no other
+  request of the thread runs meanwhile, and no cancellation finds it. With
   `IORING_SETUP_DEFER_TASKRUN`, the count for
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after

@@ -100,8 +100,8 @@ static void limits(const char *kind, int fd, const char *space) {
 
 static int opened(pid_t pid) { return (int)syscall(SYS_pidfd_open, pid, 0); }
 /* A process that was never given an attribute answers a question for one with
-   0 on older kernels, so all cases but the third, `never`, give it one first
-   and take it away. */
+   0 on older kernels, so every case but `never` gives it one and takes it
+   away before the answers that follow. */
 static int never;
 static int without(pid_t pid) {
     int fd = opened(pid);

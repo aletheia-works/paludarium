@@ -2,6 +2,9 @@
 //! the mount it was opened on says whether it may be changed.
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::nosymfollow_tests::Env;
+use paludarium_types::GuestAddr;
+
+const OUT: u64 = 0x60_4000;
 
 const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
@@ -98,6 +101,10 @@ fn a_link_of_a_descriptor_asks_the_mount_it_was_opened_on() {
             let _child = Env { k, t, m };
             assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
             let other = changes(&mut e, &format!("/proc/{pid}/fd/{fd}"));
+            // The answers are not only alike: a read-only mount refuses.
+            if read_only && file == "version" {
+                assert_eq!(own, [-30, -30, -30, -30, -30, -30, -30, -30, -30]);
+            }
             if own != by_path || other != by_path {
                 differ.push(format!(
                     "{kind} {file}, read-only: {read_only}, covered: {covered}\n  \
@@ -107,4 +114,96 @@ fn a_link_of_a_descriptor_asks_the_mount_it_was_opened_on() {
         }
     }
     assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// An open by the link on a read-only mount tells first who may write a
+/// setting, as by its path, and takes access mode 3, which writes nothing.
+#[test]
+fn an_open_by_a_link_on_a_read_only_mount_asks_as_by_the_path() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/r", [0o755, 0]), 0);
+    mount(&mut e, "proc", true);
+    for (file, flags, answer) in [
+        // No one may write it (`EACCES`), which the mount comes after.
+        ("sys/kernel/ostype", 1, -13),
+        ("sys/kernel/ostype", 2, -13),
+        ("sys/kernel/threads-max", 1, -30),
+        ("version", 1, -30),
+    ] {
+        let path = format!("/tmp/r/{file}");
+        let by_path = e.open(&path, flags);
+        let fd = e.on(OPEN, &path, [0, 0]);
+        assert!(fd >= 0, "{file}: {fd}");
+        let by_link = e.open(&format!("/proc/self/fd/{fd}"), flags);
+        assert_eq!((by_path, by_link), (answer, answer), "{file} {flags}");
+        // Access mode 3 by the link, as before this mount was asked.
+        // A setting no one may write refuses that too.
+        let third = if file.ends_with("ostype") { -13 } else { 0 };
+        assert_eq!(e.open(&format!("/proc/self/fd/{fd}"), 3), third, "{file}");
+        assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+    }
+}
+
+/// `truncate` by the link goes by the path, as before, for the root of a proc
+/// file system, a message queue and an `fdinfo` file; and the attributes of
+/// `/dev/mqueue/` are asked as those of `/dev/mqueue`.
+#[test]
+fn what_a_link_leaves_to_the_path_is_as_by_the_path() {
+    let mut e = Env::new();
+    let link = |fd: i64| format!("/proc/self/fd/{fd}");
+    // O_CREAT | O_RDWR.
+    let queue = e.on(OPEN, "/dev/mqueue/q", [0o102, 0o600]);
+    assert!(queue >= 0, "{queue}");
+    assert_eq!(e.on(87, "/dev/mqueue/q", [0, 0]), 0);
+    // No false success: nothing stores the size by this link.
+    assert_eq!(e.on(76, &link(queue), [100, 0]), -2);
+    let info = e.on(OPEN, "/proc/self/fdinfo/0", [0, 0]);
+    assert!(info >= 0, "{info}");
+    let by_path = e.on(76, "/proc/self/fdinfo/0", [0, 0]);
+    assert_eq!(e.on(76, &link(info), [0, 0]), by_path);
+    let root = e.on(OPEN, "/proc", [0, 0]);
+    assert_eq!(e.on(76, &link(root), [0, 0]), -21);
+    let name = e.put(6, "user.x");
+    for (opened, bare) in [
+        ("/dev/mqueue", "user.x"),
+        ("/dev/mqueue/", "user.x"),
+        ("/dev/mqueue/", "user."),
+    ] {
+        let fd = e.on(OPEN, opened, [0, 0]);
+        assert!(fd >= 0, "{opened}: {fd}");
+        let name = if bare == "user.x" {
+            name
+        } else {
+            e.put(7, bare)
+        };
+        let at = e.put(0, &link(fd));
+        // getxattr: EOPNOTSUPP.
+        assert_eq!(e.call(191, [at, name, OUT, 16, 0]), -95, "{opened} {bare}");
+    }
+}
+
+/// A new time of an open file of `/proc/net` is that file's: `fstat` shows
+/// it, and the name in the namespace does not.
+#[test]
+fn a_time_given_an_open_net_file_stays_with_it() {
+    let mut e = Env::new();
+    let mtime = |e: &Env| {
+        let mut stat = [0; 144];
+        e.m.read(GuestAddr(OUT), &mut stat).unwrap();
+        i64::from_le_bytes(stat[88..96].try_into().unwrap())
+    };
+    assert_eq!(e.on(4, "/proc/net/dev", [OUT, 0]), 0);
+    let before = mtime(&e);
+    let fd = e.on(OPEN, "/proc/net/dev", [0, 0]);
+    assert!(fd >= 0, "{fd}");
+    // Both times: 77 seconds.
+    let times = [77_i64, 0, 77, 0].map(i64::to_le_bytes).concat();
+    e.m.write(GuestAddr(OUT + 0x200), &times).unwrap();
+    let at = e.put(0, &format!("/proc/self/fd/{fd}"));
+    assert_eq!(e.call(280, [FDCWD, at, OUT + 0x200, 0, 0]), 0);
+    assert_eq!(e.call(5, [fd as u64, OUT, 0, 0, 0]), 0);
+    assert_eq!(mtime(&e), 77);
+    assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+    assert_eq!(e.on(4, "/proc/net/dev", [OUT, 0]), 0);
+    assert_eq!(mtime(&e), before);
 }

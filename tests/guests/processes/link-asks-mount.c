@@ -1,8 +1,8 @@
 /* Changes of the kernel's own files by the link of a descriptor, the caller's
  * or another process's: the mount the file was opened on says whether it may
  * be changed, also once another mount shows its path or none does. Through a
- * mount that is not read-only only files of /proc are changed, each to what
- * it is already. */
+ * mount that is not read-only only files of /proc and of a tmpfs made here
+ * are changed: the mode and owner to what they are, the times to now. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

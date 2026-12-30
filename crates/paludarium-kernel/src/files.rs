@@ -5446,7 +5446,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
         };
         (stat, p, follow)
     };
-    // Looked up once, as another thread may put another file there.
+    // Looked up once more only, as another thread may put another file there.
     if follow {
         held = linked_descriptor(c, &at)?;
     }
@@ -5488,8 +5488,16 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
-        match &held {
-            // The mount it was opened on, not that of the link.
+        // The mount it was opened on, not that of the link, while it is the
+        // file whose kind and mode were asked: another may have its number
+        // by now.
+        let same = |d: &Descriptor| {
+            let now = descriptor_stat(c, d).or_else(|_| d.file.stat());
+            now.is_ok_and(|now| (now.inode, now.mode) == (stat.inode, stat.mode))
+        };
+        // A program's `exe` link asks the link's mount yet (`limitations.md`).
+        let program = follow && leads_to_program(c, &at);
+        match held.as_ref().filter(|d| !program && same(d)) {
             Some(d) => crate::permissions::want_write_opened(c.files, d)?,
             None => crate::permissions::want_write(c.files, &at, follow)?,
         }
@@ -5644,7 +5652,8 @@ fn own_file_system(c: &Context<'_>, d: &Descriptor, mounted: bool, mode: u32) ->
     if is_terminal(c, d) {
         return Some(DEVPTS_SUPER_MAGIC);
     }
-    if crate::mqueue::is_queue(&*d.file) || d.path == b"/dev/mqueue" {
+    // As `/dev/mqueue/` too.
+    if crate::mqueue::is_its(&*d.file) || crate::permissions::trimmed(&d.path) == b"/dev/mqueue" {
         return Some(MQUEUE_MAGIC);
     }
     match crate::devices::entry(&d.path) {
@@ -11800,7 +11809,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // open directory of it is one wherever the caller is by now.
                 // So is one of the kernel's own that knows its mount.
                 if let Some(d) = linked_descriptor(c, &p)?
-                    && (held_on_mount(&d) || crate::sysctl::opened_gone(&*d.file).is_some())
+                    && (truncated_as_held(c, &d) || crate::sysctl::opened_gone(&*d.file).is_some())
                 {
                     enter_own(&d);
                     confined(c)?;
@@ -17561,7 +17570,15 @@ fn reopened_descriptor(
         return Err(Errno(3)); // ESRCH
     }
     may_open_linked(c, &stat, flags)?;
-    if read_only && opens_to_write(flags) {
+    // Access mode 3 takes no write access to the mount.
+    if read_only && paludarium_host::fs::lets_write(flags) {
+        // A setting says who may write it before its mount is asked, as by
+        // its path.
+        let creds = &c.process.credentials;
+        let mask = u64::from(open_mask(flags));
+        if let Some(allowed) = crate::sysctl::opened_permission(&d.file, creds, mask) {
+            allowed?;
+        }
         return Err(Errno(30)); // EROFS
     }
     if let Some(held) = left {
@@ -18496,6 +18513,11 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
         _ => Ok(tasks::program(&task).ok_or(Errno::ENOENT)?.descriptor()),
     }
 }
+/// Whether `p` is the `exe` link of the caller or of another process.
+fn leads_to_program(c: &Context<'_>, p: &[u8]) -> bool {
+    matches!(own_entry(c, p), Some(crate::proc::OwnEntry::Exe))
+        || task_path(c, p).is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Exe))
+}
 /// Whether the caller may follow the link at `p` of another process's `cwd`,
 /// `root` or `exe` (`EACCES`), and whether it leads anywhere (`ENOENT`).
 fn may_follow_task_link(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
@@ -19297,6 +19319,28 @@ fn held_on_mount(d: &Descriptor) -> bool {
     d.keeps.is_some()
         && Generated::of(&d.path).kernels()
         && !d.file.as_any().is_some_and(|v| v.is::<LinkPath>())
+}
+/// Whether `truncate` by the link of the open file `d` asks the file it holds
+/// ([`held_on_mount`]). Not these, which go by their path as before: the root
+/// of a proc file system, which is a directory before Landlock is asked; a
+/// message queue and their directory, as a queue's size is stored by its path;
+/// and a thread's `comm` and an `fdinfo` file, which ask for their task.
+fn truncated_as_held(c: &Context<'_>, d: &Descriptor) -> bool {
+    use crate::proc::TaskEntry;
+    if !held_on_mount(d)
+        || crate::permissions::trimmed(&d.path) == b"/proc"
+        || crate::mqueue::is_its(&*d.file)
+    {
+        return false;
+    }
+    let task = crate::proc_mounts::viewing(d.proc_view.clone(), || {
+        crate::proc::task_path(&d.path, c.process.pid, c.tid, true)
+    });
+    !task.is_some_and(|held| match held.entry {
+        TaskEntry::DescriptorInfo(_) => true,
+        TaskEntry::Comm => held.tid.is_some(),
+        _ => false,
+    })
 }
 /// [`reached`] for a call that changes the file's mode, owner or times. The
 /// link of a descriptor leads to its file, one of the kernel's own through the

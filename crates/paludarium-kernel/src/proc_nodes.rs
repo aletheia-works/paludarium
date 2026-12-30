@@ -2,7 +2,8 @@
 //! Linux keeps a new mode and owner of a system-wide file for the machine,
 //! whichever proc file system it came through; the root of each proc file
 //! system, its links and all times are the file system's own, and the files
-//! in `/proc/net` are their network namespace's.
+//! in `/proc/net` are their network namespace's; an open one of those keeps a
+//! new modification time for itself.
 use crate::files::{Files, Generated};
 use paludarium_host::FileStat;
 use std::borrow::Cow;
@@ -53,8 +54,8 @@ impl Nodes {
 /// An open file of `/proc/net`, whose mode and owner its network namespace
 /// keeps by its name there. The open file shows those it was opened with
 /// and what was changed through itself; such a change gives the namespace's
-/// file all three. An open by its link in `fd` is of the same inode, so it
-/// shares this.
+/// file all three. A new modification time stays with the open file. An open
+/// by its link in `fd` is of the same inode, so it shares this.
 pub(crate) struct Opened {
     pub(crate) nodes: Arc<Nodes>,
     pub(crate) name: &'static [u8],
@@ -78,7 +79,8 @@ impl Opened {
                 mode: Some(stat.mode),
                 uid: Some(stat.uid),
                 gid: Some(stat.gid),
-                mtime_ns: new.mtime_ns,
+                // A time is the open file's alone, as its inode's on Linux.
+                mtime_ns: None,
             },
         );
     }

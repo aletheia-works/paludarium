@@ -5396,7 +5396,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     // The descriptor asked about, by its number or through its link.
     let mut held = None;
-    let (stat, at, follow) = if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
+    let (mut stat, at, follow) = if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
         if dir as i32 == -100 {
             let cwd = c.files.cwd_reached()?;
             (named(c, &cwd, true)?.0, cwd, true)
@@ -5446,9 +5446,16 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
         };
         (stat, p, follow)
     };
-    // Looked up once more only, as another thread may put another file there.
+    // Looked up once, as another thread may put another file there: what
+    // follows asks the file this look gave, by its own status. One that has
+    // none (its task is gone) is asked by the link, as before.
+    let mut by_held = held.is_some();
     if follow {
         held = linked_descriptor(c, &at)?;
+        if let Some(now) = held.as_ref().and_then(|d| descriptor_stat(c, d).ok()) {
+            stat = now;
+            by_held = true;
+        }
     }
     // Executing a regular file on a `noexec` mount (`path_noexec`): the
     // mount of the file a link in `/proc/self/fd` leads to, not `/proc`'s.
@@ -5488,16 +5495,11 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
-        // The mount it was opened on, not that of the link, while it is the
-        // file whose kind and mode were asked: another may have its number
-        // by now.
-        let same = |d: &Descriptor| {
-            let now = descriptor_stat(c, d).or_else(|_| d.file.stat());
-            now.is_ok_and(|now| (now.inode, now.mode) == (stat.inode, stat.mode))
-        };
-        // A program's `exe` link asks the link's mount yet (`limitations.md`).
+        // The mount it was opened on, not that of the link, when its own
+        // status was asked. A program's `exe` link asks the link's mount yet
+        // (`limitations.md`).
         let program = follow && leads_to_program(c, &at);
-        match held.as_ref().filter(|d| !program && same(d)) {
+        match held.as_ref().filter(|_| by_held && !program) {
             Some(d) => crate::permissions::want_write_opened(c.files, d)?,
             None => crate::permissions::want_write(c.files, &at, follow)?,
         }

@@ -3400,9 +3400,10 @@ fn a_timers_signal_that_waits_is_not_decided_again() {
         assert_eq!(group.status(), None, "{thread:?}, open at the next expiry");
     }
 }
-/// A timer's signal is one with a signal of its number that was sent to
-/// the process and that no thread has taken in yet, or with a timer's for
-/// the thread that is decided and still on its way: it decides nothing.
+/// A timer's signal is one with a signal of its number that was sent
+/// where it goes and that no thread has taken in yet: it decides nothing.
+/// For the process that is one sent to the process; for a thread, one sent
+/// to that thread.
 #[test]
 fn a_timers_signal_is_one_with_a_signal_not_taken_in_yet() {
     let (group, threads) = sleepers(&[1]);
@@ -3417,17 +3418,74 @@ fn a_timers_signal_is_one_with_a_signal_not_taken_in_yet() {
     group.expire_due(10);
     assert_eq!(group.status(), None, "sent to the process before");
 
+    for waits in [true, false] {
+        let (group, threads) = sleepers(&[1]);
+        let tif = threads[0].0.tif();
+        if waits {
+            tif.set_blocked(signals::bit(12));
+            threads[0].0.send_thread(12, 0).unwrap();
+            tif.set_blocked(0);
+        }
+        let timer = crate::timers::PosixTimer {
+            signal: Some(12),
+            thread: Some(crate::processes::TaskRef::test(1, 1)),
+            deadline: Some(10),
+            ..crate::timers::PosixTimer::default()
+        };
+        group.timers.lock().unwrap().create(timer).unwrap();
+        group.expire_due(10);
+        let ended = (!waits).then_some(ExitStatus::Signaled(12));
+        assert_eq!(group.status(), ended, "sent to the thread before: {waits}");
+    }
+}
+/// What waits in the process's inbox for the leader alone is not the
+/// process's: a timer's signal for the process is not one with it.
+#[test]
+fn a_timers_signal_is_not_one_with_the_leaders_own() {
     let (group, threads) = sleepers(&[1]);
-    let timer = crate::timers::PosixTimer {
-        signal: Some(12),
-        thread: Some(crate::processes::TaskRef::test(1, 1)),
+    let tif = threads[0].0.tif();
+    tif.set_blocked(signals::bit(14));
+    group.inbox_of_process().send_thread(14, 0).unwrap();
+    tif.set_blocked(0);
+    group.set_timer(signals::RealTimer {
         deadline: Some(10),
-        ..crate::timers::PosixTimer::default()
-    };
-    group.timers.lock().unwrap().create(timer).unwrap();
-    assert_eq!(threads[0].0.expect(12), 0);
+        interval: 0,
+    });
     group.expire_due(10);
-    assert_eq!(group.status(), None, "on its way to the thread");
+    assert_eq!(group.status(), Some(ExitStatus::Signaled(14)));
+}
+/// Two timers that send one thread the same signal are each queued, and the
+/// first that finds none of its number pending for the thread decides: it
+/// ends the process if the thread leaves it open, and with it blocked
+/// neither does, at this expiry or at the next.
+#[test]
+fn two_timers_of_one_number_for_one_thread_are_decided_once() {
+    for blocked in [false, true] {
+        let (group, threads) = sleepers(&[1]);
+        let tif = threads[0].0.tif();
+        if blocked {
+            tif.set_blocked(signals::bit(12));
+        }
+        for (deadline, interval) in [(9, 10), (10, 10)] {
+            let timer = crate::timers::PosixTimer {
+                signal: Some(12),
+                thread: Some(crate::processes::TaskRef::test(1, 1)),
+                deadline: Some(deadline),
+                interval,
+                ..crate::timers::PosixTimer::default()
+            };
+            group.timers.lock().unwrap().create(timer).unwrap();
+        }
+        group.expire_due(10);
+        let ended = (!blocked).then_some(ExitStatus::Signaled(12));
+        assert_eq!(group.status(), ended, "{blocked}");
+        if blocked {
+            assert_eq!(group.own_pending(1), signals::bit(12));
+            tif.set_blocked(0);
+            group.expire_due(20);
+            assert_eq!(group.status(), None, "open at the next expiry");
+        }
+    }
 }
 /// The init of a nested PID namespace drops the SIGKILL and the SIGSTOP of a
 /// timer, which no one forces.

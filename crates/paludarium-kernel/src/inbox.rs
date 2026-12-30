@@ -71,9 +71,6 @@ pub struct SignalInbox {
     /// Its thread takes no signal of its own any more ([`Self::leave`]); set
     /// under `queue`'s lock.
     left: AtomicBool,
-    /// The timers' signals for its thread that are decided and not queued
-    /// here yet, as a signal set ([`Self::expect`]).
-    coming: AtomicU64,
     /// Whom the signals sent to its thread count for.
     account: Mutex<Account>,
     /// The process whose signals come here from outside ([`Self::serve`]).
@@ -101,7 +98,6 @@ impl Default for SignalInbox {
             notify: AtomicBool::default(),
             exits: AtomicBool::default(),
             left: AtomicBool::default(),
-            coming: AtomicU64::default(),
             account: Mutex::default(),
             process: Mutex::default(),
             wake,
@@ -323,6 +319,15 @@ impl SignalInbox {
         drop(queue);
         self.notify_listeners();
         Some((timer.id, timer.overrun))
+    }
+    /// The signals for the process that wait here until a thread takes them
+    /// in, as a signal set: not those for this inbox's own thread, which
+    /// wait in the same queue.
+    pub(crate) fn queued_for_process(&self) -> u64 {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting: Vec<Shown> = queue.iter().map(Shown::from).collect();
+        drop(queue);
+        self.kept(&waiting, signals::PendingTarget::Process)
     }
     pub(crate) fn send_pending(&self, signal: signals::PendingSignal) -> Result<(), Errno> {
         self.send_to(signal, Sent::Leader)
@@ -683,19 +688,6 @@ impl SignalInbox {
     pub(crate) fn enter(&self) {
         self.exits.store(false, Ordering::SeqCst);
         self.left.store(false, Ordering::Relaxed);
-        self.coming.store(0, Ordering::SeqCst);
-    }
-    /// A timer's signal `number` for the thread was decided and comes here
-    /// once the timers' locks are let go: the signals that came so before
-    /// it and are not here yet, as a signal set. Until [`Self::arrived`] the
-    /// next of its number is one with it, as with one that waits here.
-    pub(crate) fn expect(&self, number: i32) -> u64 {
-        self.coming.fetch_or(signals::bit(number), Ordering::SeqCst)
-    }
-    /// The signal [`Self::expect`] told of is queued here, or dropped.
-    pub(crate) fn arrived(&self, number: i32) {
-        self.coming
-            .fetch_and(!signals::bit(number), Ordering::SeqCst);
     }
     /// Whether [`Self::leave`] ran.
     pub(crate) fn left(&self) -> bool {

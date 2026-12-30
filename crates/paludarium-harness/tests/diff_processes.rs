@@ -2163,6 +2163,8 @@ mod linux {
         ptrace_detach_sender => ("ptrace-detach-sender", "ptrace"),
         ptrace_events => ("ptrace-events", "ptrace-syscalls"),
         // Makes a set-user-ID program of root's.
+        ptrace_exec_begins => ("ptrace-exec-begins", "ptrace-syscalls", root),
+        // Makes a set-user-ID program of root's.
         ptrace_exec_owner => ("ptrace-exec-owner", "ptrace-syscalls", root),
         ptrace_exec_whose => ("ptrace-exec-whose", "ptrace-syscalls"),
         ptrace_exit_core => ("ptrace-exit-core", "ptrace-requests"),

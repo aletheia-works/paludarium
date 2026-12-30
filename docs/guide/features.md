@@ -11005,7 +11005,12 @@ one only with an `--allow-net`.
   `PTRACE_SEIZE` both refuse a task of
   the caller's own process, one already traced or exited, and one the caller
   may not attach to (`ptrace_may_access` with the real IDs, and Yama's
-  `ptrace_scope`), with `EPERM`. Only the tracer thread may make requests,
+  `ptrace_scope`), with `EPERM`. So is one that runs an `execve` which gives
+  it a user ID, a group ID or capabilities because it found no trace that
+  keeps it from them, unless the caller's trace would not have kept it from
+  them either (`CAP_SYS_PTRACE` in the task's user namespace): the program
+  has what a trace would have kept from it only untraced, or traced by one
+  that may trace any task. Only the tracer thread may make requests,
   and only of a tracee in a ptrace stop, but for `PTRACE_KILL` and
   `PTRACE_INTERRUPT` (`ESRCH`). A task already in a group stop when it is
   attached or seized is made to report that stop to its new tracer, and the

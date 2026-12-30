@@ -7232,16 +7232,27 @@ impl Kernel {
         // Linux takes the new credentials once the loader has read the
         // program and opened its interpreter (`begin_new_exec`), so their
         // error comes after the loader's.
-        let exec_credentials = thread.state.credentials.after_exec(
-            program.as_ref().filter(|_| may_suid),
-            capabilities.as_deref().filter(|_| may_suid),
-            no_new_privs,
-            self.files.shares_fs()
-                || self
-                    .processes
-                    .traces
-                    .unsafe_exec(thread.tid, &thread.state.credentials.user),
-        );
+        let own = &thread.state.credentials;
+        let after = |is_unsafe| {
+            own.after_exec(
+                program.as_ref().filter(|_| may_suid),
+                capabilities.as_deref().filter(|_| may_suid),
+                no_new_privs,
+                is_unsafe,
+            )
+        };
+        // What a trace would change of them is known before the trace is
+        // looked at, so that the look decides, and nothing between it and
+        // the decision's taking hold lets in a trace it did not see.
+        let (exec_credentials, _looked) = if self.files.shares_fs() {
+            (after(true), None)
+        } else {
+            let (safe, held) = (after(false), after(true));
+            let gains = safe.is_ok() && safe != held;
+            let task = (thread.tid, &self.inbox);
+            let (traced, looked) = self.processes.exec_looks(task, &own.user, gains);
+            (if traced { held } else { safe }, looked)
+        };
         let (credentials, secure) = exec_credentials
             .clone()
             .unwrap_or_else(|_| (thread.state.credentials.clone(), false));

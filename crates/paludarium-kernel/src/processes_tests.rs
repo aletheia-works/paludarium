@@ -3876,6 +3876,35 @@ mod exec {
         m.write(GuestAddr(DATA + 0x5f0), b"\0").unwrap();
         DATA + 0x5f0
     }
+    /// A trace that begins while an `execve` waits for its interpreter, the
+    /// trace looked at already: it is refused if it would have kept the
+    /// program from its owner's ID, which the program has, and it begins if
+    /// not.
+    #[test]
+    fn a_trace_begun_as_an_exec_waits_leaves_what_the_exec_decided() {
+        const CAP_SETUID: u64 = 1 << 7;
+        let mut linker = paludarium_loader::testing::tiny_exec(&[0x90], b"");
+        linker[16] = 3;
+        for (capable, seized) in [(false, -1), (true, 0)] {
+            let mut parent = with_scripts(&[("/ok", &asks_for(b"/ld\0")), ("/ld", &linker)]);
+            let (k, t, _) = &mut parent;
+            let fs = Arc::clone(k.files.fs().whole());
+            fs.set_owner(b"/ok", true, Some(1001), None).unwrap();
+            fs.set_mode(b"/ok", 0o4755).unwrap();
+            // Its user, 0, may not take another's ID all the same, so that a
+            // trace counts.
+            t.state.credentials.permitted = crate::credentials::ALL_CAPABILITIES & !CAP_SETUID;
+            t.state.credentials.effective = t.state.credentials.permitted;
+            let (.., ran) = exec_waiting(&mut parent, b"/ld", b"/ok", |k, t, m| {
+                if !capable {
+                    t.state.credentials.effective = 0;
+                }
+                let seize = [0x4206, u64::from(t.tid + 1), 0, 0, 0, 0];
+                assert_eq!(syscall(k, t, m, 101, seize) as i64, seized);
+            });
+            assert_eq!(ran.user, 1001, "capable {capable}");
+        }
+    }
     /// The first page of a new image's stack is weighed once, before the
     /// arguments are read: memory gone while an interpreter's open waits is
     /// missed past the point of no return, by SIGSEGV.

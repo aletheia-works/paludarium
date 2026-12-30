@@ -3,8 +3,10 @@
  * exec and exit events, and the clone of a thread of a seized tracee.
  * No address or PID is printed, only which task a number names. */
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -772,6 +774,148 @@ static int exec_owner_case(const char *self) {
     return 0;
 }
 
+/* --- ptrace-exec-begins ----------------------------------------------- */
+
+/* A trace asked for while a program begins. The open of its interpreter
+ * waits for a lease, and by then the process has looked at who traces it.
+ * Linux has the request wait for the program and answers by what the process
+ * is then, so what is told is its answer, and what the program is once it
+ * runs: traced or not, and with its owner's user ID or the caller's. */
+#define BEGINS_LOADER "/tmp/paludarium-exec-begins-loader"
+#define BEGINS_OWNERS "/tmp/paludarium-exec-begins-owners"
+#define BEGINS_OWN "/tmp/paludarium-exec-begins-own"
+
+/* A program at address `at` that names an interpreter, or the interpreter:
+ * it reads a byte of its input, then ends with 21 as root, 20 as another. */
+static int begins_put(const char *name, uint64_t at, const char *interpreter, uid_t owner, mode_t mode) {
+    /* mov rsi, rsp; xor edi, edi; mov edx, 1; xor eax, eax; syscall (read);
+     * mov eax, 107; syscall (geteuid); cmp eax, 1; sbb edi, edi; and edi, 1;
+     * add edi, 20; mov eax, 231; syscall (exit_group) */
+    static const unsigned char run[] = {0x48, 0x89, 0xe6, 0x31, 0xff, 0xba, 1,    0,    0,    0,    0x31, 0xc0,
+                                        0x0f, 0x05, 0xb8, 107,  0,    0,    0,    0x0f, 0x05, 0x83, 0xf8, 0x01,
+                                        0x19, 0xff, 0x83, 0xe7, 0x01, 0x83, 0xc7, 20,   0xb8, 231,  0,    0,
+                                        0,    0x0f, 0x05};
+    unsigned char image[512] = {0};
+    Elf64_Ehdr head = {.e_ident = {0x7f, 'E', 'L', 'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT},
+        .e_type = ET_EXEC,
+        .e_machine = EM_X86_64,
+        .e_version = EV_CURRENT,
+        .e_entry = at + 0x180,
+        .e_phoff = sizeof head,
+        .e_ehsize = sizeof head,
+        .e_phentsize = sizeof(Elf64_Phdr),
+        .e_phnum = interpreter ? 2 : 1};
+    Elf64_Phdr named = {.p_type = PT_INTERP, .p_flags = PF_R, .p_offset = 0x100, .p_vaddr = at + 0x100,
+        .p_paddr = at + 0x100, .p_align = 1};
+    Elf64_Phdr load = {.p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_vaddr = at, .p_paddr = at,
+        .p_filesz = sizeof image, .p_memsz = sizeof image, .p_align = 0x1000};
+    unsigned char *next = image + sizeof head;
+    memcpy(image, &head, sizeof head);
+    if (interpreter) {
+        named.p_filesz = named.p_memsz = strlen(interpreter) + 1;
+        memcpy(next, &named, sizeof named);
+        next += sizeof named;
+        memcpy(image + 0x100, interpreter, named.p_filesz);
+    }
+    memcpy(next, &load, sizeof load);
+    memcpy(image + 0x180, run, sizeof run);
+    unlink(name);
+    int fd = open(name, O_CREAT | O_EXCL | O_WRONLY, 0700);
+    if (fd < 0 || write(fd, image, sizeof image) != sizeof image) return -1;
+    /* The mode last: a change of owner takes the set-user-ID bit away. */
+    if (fchown(fd, owner, owner) || fchmod(fd, mode)) return -1;
+    return close(fd);
+}
+static int begins_told(int fd) {
+    char byte;
+    struct pollfd ready = {fd, POLLIN, 0};
+    return poll(&ready, 1, 10000) == 1 && read(fd, &byte, 1) == 1;
+}
+/* Holds a lease of the interpreter, tells of its break, and gives it up a
+ * while later, whoever waits for what by then. */
+static void begins_holder(int up, int broke) {
+    sigset_t breaks;
+    siginfo_t info;
+    char byte = 0;
+    sigemptyset(&breaks);
+    sigaddset(&breaks, SIGRTMIN);
+    sigprocmask(SIG_BLOCK, &breaks, NULL);
+    int fd = open(BEGINS_LOADER, O_RDONLY);
+    if (fd < 0 || fcntl(fd, F_SETSIG, SIGRTMIN) || fcntl(fd, F_SETLEASE, F_WRLCK)) _exit(5);
+    if (write(up, &byte, 1) != 1) _exit(5);
+    if (sigwaitinfo(&breaks, &info) != SIGRTMIN || write(broke, &byte, 1) != 1) _exit(5);
+    usleep(200000);
+    fcntl(fd, F_SETLEASE, F_UNLCK);
+    _exit(0);
+}
+/* One program begun by a process of user 1000, to which it `changes` unless
+ * it is that already, which the caller asks to trace once the program's
+ * interpreter is being opened. */
+static void begins_round(const char *name, const char *program, int changes) {
+    int up[2], go[2], broke[2], on[2], status = 0, failed = 0, refused = 0;
+    char byte = 0, traced = '?', process[16];
+    if (pipe(up) || pipe(go) || pipe(broke) || pipe(on)) return;
+    pid_t holder = fork();
+    if (holder == 0) begins_holder(up[1], broke[1]);
+    pid_t child = fork();
+    if (child == 0) {
+        if (changes && (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000))) _exit(5);
+        if (dup2(on[0], 0) || read(go[0], &byte, 1) != 1) _exit(5);
+        execl(program, program, (char *)NULL);
+        _exit(6);
+    }
+    if (!begins_told(up[0])) failed = 7;
+    else if (write(go[1], &byte, 1) != 1) failed = 8;
+    else if (!begins_told(broke[0])) failed = 9;
+    if (!failed) {
+        pt(REQ_SEIZE, child, 0, 0);
+        refused = errno;
+        snprintf(process, sizeof process, "%d", child);
+        traced = whose_traced(process);
+        if (write(on[1], &byte, 1) != 1) failed = 10;
+    }
+    if (failed) {
+        kill(child, SIGKILL);
+        kill(holder, SIGKILL);
+    }
+    while (waitpid(child, &status, 0) == child && WIFSTOPPED(status))
+        pt(PTRACE_CONT, child, 0, 0);
+    waitpid(holder, NULL, 0);
+    int *pipes[] = {up, go, broke, on};
+    for (unsigned p = 0; p < sizeof pipes / sizeof *pipes; p++) {
+        close(pipes[p][0]);
+        close(pipes[p][1]);
+    }
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (failed || code < 20 || code > 21) printf("%s: failed %d, %#x\n", name, failed, status);
+    else printf("%s: seize errno %d, traced %c, its owner's %d\n", name, refused, traced, code - 20);
+}
+static int exec_begins_case(void) {
+    int status = 0;
+    if (begins_put(BEGINS_LOADER, 0x10000000, NULL, 1000, 0755) ||
+        begins_put(BEGINS_OWNERS, 0x400000, BEGINS_LOADER, 0, 04755) ||
+        begins_put(BEGINS_OWN, 0x400000, BEGINS_LOADER, 1000, 0755))
+        return 2;
+    begins_round("root's program, asked by one that may trace any", BEGINS_OWNERS, 1);
+    fflush(stdout);
+    pid_t user = fork();
+    if (user == 0) {
+        if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(3);
+        /* A change of IDs left it not dumpable, which its user may not trace. */
+        if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)) _exit(4);
+        begins_round("root's program, asked by its user", BEGINS_OWNERS, 0);
+        begins_round("its user's program, asked by its user", BEGINS_OWN, 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(user, &status, 0);
+    unlink(BEGINS_LOADER);
+    unlink(BEGINS_OWNERS);
+    unlink(BEGINS_OWN);
+    printf("done %#x\n", status);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "exec-whose"))
         return whose_program(atoi(argv[2]), atoi(argv[3]));
@@ -789,6 +933,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "ptrace-thread-exec")) code = thread_exec_case(self);
     if (!strcmp(mode, "ptrace-exec-whose")) code = exec_whose_case(self);
     if (!strcmp(mode, "ptrace-exec-owner")) code = exec_owner_case(self);
+    if (!strcmp(mode, "ptrace-exec-begins")) code = exec_begins_case();
     fflush(stdout);
     return code;
 }

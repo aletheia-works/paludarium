@@ -446,6 +446,14 @@ pub(crate) struct TracerCredentials {
     credentials: crate::credentials::Credentials,
     _keyrings: crate::keys::Keyrings,
 }
+impl TracerCredentials {
+    /// Whether a trace that began with these makes an `execve` unsafe whose
+    /// new credentials are of user namespace `user`: they lack
+    /// `CAP_SYS_PTRACE` there (Linux's `ptracer_capable`).
+    fn makes_unsafe(&self, user: &crate::users::UserNs) -> bool {
+        !(self.credentials).capable_in(crate::credentials::CAP_SYS_PTRACE, user)
+    }
+}
 
 /// One trace, from its beginning to its end, whichever number its task has:
 /// an `execve` gives a task its process's number, and a number may name
@@ -517,6 +525,38 @@ pub(crate) struct Traces {
     released: Mutex<BTreeMap<u32, (i32, Stop)>>,
     /// How many traces have begun, which tells one from another.
     begun: AtomicU64,
+    /// The threads, by their inboxes, whose `execve` found no trace that
+    /// makes it unsafe and so gives them IDs or capabilities, each with the
+    /// user namespace it asked about, until the `execve` has its new
+    /// credentials in force or has failed ([`crate::Processes::exec_looks`]).
+    /// Changed and read only with `tracees` locked.
+    gaining: Mutex<Vec<(Arc<crate::SignalInbox>, crate::users::UserNs)>>,
+    /// How many of those have ended ([`Self::execs_ended`]).
+    gained: AtomicU64,
+}
+
+/// An `execve` that gains by the trace it found
+/// ([`crate::Processes::exec_looks`]), until it is dropped.
+pub(crate) struct ExecLooked {
+    processes: Arc<crate::Processes>,
+    inbox: Arc<crate::SignalInbox>,
+}
+impl Drop for ExecLooked {
+    fn drop(&mut self) {
+        let traces = &self.processes.traces;
+        let _tracees = traces.lock();
+        let mut gaining = traces
+            .gaining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = gaining
+            .iter()
+            .position(|(of, _)| Arc::ptr_eq(of, &self.inbox))
+        {
+            gaining.swap_remove(at);
+        }
+        traces.gained.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// The tracer as a wait sees a tracee: whether `tid` of `pid` may report
@@ -590,12 +630,16 @@ impl Traces {
     /// `check_unsafe_exec` and `ptracer_capable`: it is traced, and the
     /// credentials its trace began with lack `CAP_SYS_PTRACE` in `user`,
     /// the user namespace of the credentials the exec gives.
+    #[cfg(test)]
     pub(crate) fn unsafe_exec(&self, tid: u32, user: &crate::users::UserNs) -> bool {
-        self.lock().get(&tid).is_some_and(|t| {
-            !t.credentials
-                .credentials
-                .capable_in(crate::credentials::CAP_SYS_PTRACE, user)
-        })
+        (self.lock().get(&tid)).is_some_and(|t| t.credentials.makes_unsafe(user))
+    }
+    /// How many `execve`s that gained by the trace they found have ended.
+    /// Whoever asks whether a task may be traced reads it first, and
+    /// [`crate::Processes::trace_found`] has all asked again if one ended
+    /// since: the task has other credentials then.
+    pub(crate) fn execs_ended(&self) -> u64 {
+        self.gained.load(Ordering::SeqCst)
     }
     /// The process that traces task `tid`, if it is traced.
     pub(crate) fn tracer_of(&self, tid: u32) -> Option<u32> {
@@ -796,23 +840,63 @@ impl crate::Processes {
         let task = (tid, pid, group);
         (self.traces).link(&mut self.traces.lock(), task, tracer, seized, options)
     }
+    /// An `execve` of the thread of `inbox`, numbered `tid`, looks at its
+    /// trace: whether that makes it unsafe for new credentials of user
+    /// namespace `user`, as Linux's `check_unsafe_exec` and
+    /// `ptracer_capable`: it is traced, and the credentials its trace began
+    /// with lack `CAP_SYS_PTRACE` there. If it is not, and `gains` says that
+    /// this answer gives the program IDs or capabilities the other would
+    /// not, then until what is returned is dropped a trace of the thread
+    /// begins only if it would have left the answer as it is
+    /// ([`Self::trace_found`]). Linux has whoever attaches wait for the
+    /// `execve` (`cred_guard_mutex`) and asks about the new credentials.
+    pub(crate) fn exec_looks(
+        self: &Arc<Self>,
+        (tid, inbox): (u32, &Arc<crate::SignalInbox>),
+        user: &crate::users::UserNs,
+        gains: bool,
+    ) -> (bool, Option<ExecLooked>) {
+        let tracees = self.traces.lock();
+        let traced = (tracees.get(&tid)).is_some_and(|t| t.credentials.makes_unsafe(user));
+        let looked = (gains && !traced).then(|| {
+            (self.traces.gaining.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((Arc::clone(inbox), user.clone()));
+            ExecLooked {
+                processes: Arc::clone(self),
+                inbox: Arc::clone(inbox),
+            }
+        });
+        (traced, looked)
+    }
     /// [`Self::trace`] for the thread of `inbox`, which had the number `tid`
-    /// as it was looked up: nothing if an `execve` gave the number to
-    /// another since, or ended the thread; `EPERM` if it is traced already.
+    /// as it was looked up, when `ended` was read ([`Traces::execs_ended`]):
+    /// nothing if an `execve` gave the number to another since, ended the
+    /// thread or gave it other credentials; `EPERM` if it is traced already,
+    /// or runs an `execve` that gains by having found no such trace
+    /// ([`Self::exec_looks`]).
     fn trace_found(
         &self,
         inbox: &Arc<crate::SignalInbox>,
         (tid, pid, group): (u32, u32, &Arc<crate::ThreadGroup>),
         tracer: (u32, u32, TracerCredentials),
-        seized: bool,
-        options: u32,
+        (seized, options): (bool, u32),
+        ended: u64,
     ) -> Option<Result<TraceId, Errno>> {
         let mut tracees = self.traces.lock();
-        (group.number_of(inbox) == Some(tid)).then(|| {
-            (self.traces)
-                .link(&mut tracees, (tid, pid, group), tracer, seized, options)
-                .ok_or(Errno::EPERM)
-        })
+        if self.traces.execs_ended() != ended || group.number_of(inbox) != Some(tid) {
+            return None;
+        }
+        let kept_out = (self.traces.gaining.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(of, user)| Arc::ptr_eq(of, inbox) && tracer.2.makes_unsafe(user));
+        if kept_out {
+            return Some(Err(Errno::EPERM));
+        }
+        let task = (tid, pid, group);
+        let begun = (self.traces).link(&mut tracees, task, tracer, seized, options);
+        Some(begun.ok_or(Errno::EPERM))
     }
     /// Lets go of the tracee of trace `id`, as Linux's `__ptrace_detach`: one
     /// in a ptrace stop goes on with `signal`, or for a tracer that exits,
@@ -2613,6 +2697,7 @@ impl Kernel {
         // of what it is then; the leader another one replaces is gone.
         let found = group.member(tid).ok_or(Errno::EPERM)?;
         let trace = loop {
+            let ended = self.processes.traces.execs_ended();
             let tid = group.number_of(&found).ok_or(Errno::EPERM)?;
             let view = self.processes.view(pid).ok_or(esrch)?;
             let Some(public) = group.public(tid) else {
@@ -2628,9 +2713,8 @@ impl Kernel {
                 return Err(Errno::EPERM);
             }
             let tracer = (thread.tid, self.process.pid, self.credentials_of(thread));
-            let task = (tid, pid, &group);
-            if let Some(begun) = (self.processes).trace_found(&found, task, tracer, seize, options)
-            {
+            let (task, how) = ((tid, pid, &group), (seize, options));
+            if let Some(begun) = (self.processes).trace_found(&found, task, tracer, how, ended) {
                 break begun?;
             }
         };
@@ -3290,8 +3374,13 @@ mod tests {
             credentials: crate::credentials::Credentials::default(),
             _keyrings: crate::keys::Keyrings::default(),
         };
-        let begun =
-            (kernel.processes).trace_found(&inbox, (2, 1, &group), (9, 9, credentials), true, 0);
+        let begun = (kernel.processes).trace_found(
+            &inbox,
+            (2, 1, &group),
+            (9, 9, credentials),
+            (true, 0),
+            0,
+        );
         let trace = begun.unwrap().unwrap();
         kernel.processes.exec_renumber(&group, (2, 1), &inbox);
         kernel.processes.traces.trap(trace);
@@ -3318,7 +3407,8 @@ mod tests {
                 _keyrings: crate::keys::Keyrings::default(),
             };
             let tracer = (9, 9, credentials);
-            let begun = (kernel.processes).trace_found(&inbox, (2, 1, &group), tracer, true, 0);
+            let begun =
+                (kernel.processes).trace_found(&inbox, (2, 1, &group), tracer, (true, 0), 0);
             let trace = begun.unwrap().unwrap();
             if exec {
                 kernel.processes.exec_renumber(&group, (2, 1), &inbox);
@@ -3328,6 +3418,56 @@ mod tests {
             traces.trap(trace);
             assert_eq!(traces.with(trace, |_, t| t.trap_stop), Some(false));
         }
+    }
+
+    /// A trace that begins while an `execve` gains by having found none is
+    /// one that would have let it gain all the same, and whoever asked
+    /// before that `execve` ended asks again.
+    #[test]
+    fn a_trace_begins_in_an_exec_that_gains_only_if_it_lets_it() {
+        let kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+        let group = kernel.group.clone();
+        group.register(1, Arc::default());
+        let inbox = group.member(1).unwrap();
+        let root = crate::credentials::Credentials::default();
+        let mut plain = root.setresuid(1000, 1000, 1000).unwrap();
+        plain.effective = 0;
+        let user = root.user.clone();
+        let processes = &kernel.processes;
+        let trace = |credentials: &crate::credentials::Credentials, ended| {
+            let credentials = TracerCredentials {
+                credentials: credentials.clone(),
+                _keyrings: crate::keys::Keyrings::default(),
+            };
+            processes.trace_found(
+                &inbox,
+                (1, 1, &group),
+                (9, 9, credentials),
+                (true, 0),
+                ended,
+            )
+        };
+        let end = |begun: Option<Result<TraceId, Errno>>| {
+            processes.untrace(begun.unwrap().unwrap(), None);
+        };
+        // One that gains nothing by it keeps nobody out.
+        let (traced, looked) = processes.exec_looks((1, &inbox), &user, false);
+        assert!(!traced && looked.is_none());
+        end(trace(&plain, 0));
+        // One that gains keeps out whoever would have had it gain nothing.
+        let (traced, looked) = processes.exec_looks((1, &inbox), &user, true);
+        assert!(!traced && looked.is_some());
+        assert_eq!(trace(&plain, 0), Some(Err(Errno::EPERM)));
+        assert!(!processes.traces.any());
+        end(trace(&root, 0));
+        // Once it has ended, what was asked before no longer counts.
+        drop(looked);
+        assert_eq!(processes.traces.execs_ended(), 1);
+        assert_eq!(trace(&plain, 0), None);
+        assert!(matches!(trace(&plain, 1), Some(Ok(_))));
+        // Traced like that as it looks, it gains nothing and keeps nobody out.
+        let (traced, looked) = processes.exec_looks((1, &inbox), &user, true);
+        assert!(traced && looked.is_none());
     }
 
     /// A trace is of the thread it was asked for: one whose number an
@@ -3346,7 +3486,7 @@ mod tests {
                 _keyrings: crate::keys::Keyrings::default(),
             };
             let task = (tid, 1, &group);
-            (kernel.processes).trace_found(found, task, (9, 9, credentials), true, 0)
+            (kernel.processes).trace_found(found, task, (9, 9, credentials), (true, 0), 0)
         };
         kernel.processes.exec_renumber(&group, (2, 1), &inbox);
         assert_eq!((trace(&leader, 1), trace(&inbox, 2)), (None, None));

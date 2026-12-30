@@ -2245,6 +2245,10 @@ still follow 7.0 and are moving to master
     succeed here which Linux refuses (`EPERM`): one by the number of a
     leader that another thread's program replaces, whose trace then ends
     with the leader, or one the process let trace it (`PR_SET_PTRACER`).
+    And one is refused here (`EPERM`) which Linux lets through: one without
+    `CAP_SYS_PTRACE` that comes while an `execve` is to give the process IDs
+    or capabilities, if that `execve` then fails, or if the caller may
+    attach to the process as it is after it.
   - A `PTRACE_INTERRUPT` that comes while the tracee is in a stop, or just
     after its tracer resumed it, is lost, but in `PTRACE_LISTEN`'s stop. In
     Linux the tracee stops again once that stop is over.

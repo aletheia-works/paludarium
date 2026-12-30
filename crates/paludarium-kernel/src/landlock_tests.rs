@@ -1633,30 +1633,19 @@ fn an_unchangeable_file_without_a_name_gets_none() {
 /// The domain's answer comes before that of the directory's mode.
 #[test]
 fn a_domain_refuses_a_name_before_the_directory_does() {
-    const O_TMPFILE: u64 = 0o20_200_000;
     const CHMOD: u64 = 90;
     for (rights, expected) in [(MKFILE, EXDEV), (MKFILE | REFER, EACCES)] {
-        // Where the new directory alone decides, or the file has a name.
-        for unnamed in [true, false] {
-            if unnamed && expected == EXDEV {
-                continue;
-            }
-            let mut e = Env::new();
-            e.two_directories("/tmp/t");
-            assert_eq!(e.on(CHMOD, "/tmp/t/a", [0o777, 0]), 0);
-            let user = e.t.state.credentials.setresgid(1000, 1000, 1000).unwrap();
-            e.t.state.credentials = user.setresuid(1000, 1000, 1000).unwrap();
-            let fd = if unnamed {
-                e.on(OPEN, "/tmp/t/a", [O_TMPFILE | 2, 0o600])
-            } else {
-                e.on(OPEN, "/tmp/t/a/mine", [0o102, 0o600])
-            };
-            // PR_SET_NO_NEW_PRIVS.
-            assert_eq!(e.call(157, [38, 1, 0, 0, 0]), 0);
-            e.restrict(&[(MKFILE | REFER, &[("/tmp/t", rights)])]);
-            let got = name_opened(&mut e, fd, "/tmp/t/b/new", true);
-            assert_eq!(got, expected, "{rights:x} {unnamed}");
-        }
+        let mut e = Env::new();
+        e.two_directories("/tmp/t");
+        assert_eq!(e.on(CHMOD, "/tmp/t/a", [0o777, 0]), 0);
+        let user = e.t.state.credentials.setresgid(1000, 1000, 1000).unwrap();
+        e.t.state.credentials = user.setresuid(1000, 1000, 1000).unwrap();
+        let fd = e.on(OPEN, "/tmp/t/a/mine", [0o102, 0o600]);
+        // PR_SET_NO_NEW_PRIVS.
+        assert_eq!(e.call(157, [38, 1, 0, 0, 0]), 0);
+        e.restrict(&[(MKFILE | REFER, &[("/tmp/t", rights)])]);
+        let got = name_opened(&mut e, fd, "/tmp/t/b/new", true);
+        assert_eq!(got, expected, "{rights:x}");
     }
 }
 
@@ -1687,11 +1676,15 @@ fn a_link_of_a_queue_leaves_its_mount() {
 }
 
 /// What a link gives its new name is looked at before anything of the file:
-/// what is there, whether a name can be made of it, its directory and its
-/// mount, in that order. Neither how the file is named nor what would refuse it
-/// later changes an answer.
+/// what is there, its directory, whether a file can have such a name, a slash
+/// after it and its mount, in that order. Neither how the file is named nor what
+/// would refuse it later changes an answer, nor that a file the thread holds has
+/// lost its own name.
 #[test]
 fn a_new_name_is_looked_at_before_the_file_it_is_for() {
+    const O_NOFOLLOW: u64 = 0o400_000;
+    const CHDIR: u64 = 80;
+    const RMDIR: u64 = 84;
     const O_TMPFILE: u64 = 0o20_200_000;
     const SETFLAGS: u64 = 0x4008_6602;
     let long = ["/tmp", "/tmp/none", "/tmp/there", "/ro/none"];
@@ -1731,6 +1724,9 @@ fn a_new_name_is_looked_at_before_the_file_it_is_for() {
         "queue",
         "opened queue",
         "missing",
+        "removed link",
+        "renamed link",
+        "removed working directory",
     ] {
         for refused in ["not", "domain", "allowed", "flag"] {
             for (to, expected) in names {
@@ -1750,10 +1746,25 @@ fn a_new_name_is_looked_at_before_the_file_it_is_for() {
                     "directory" => e.on(OPEN, "/tmp/d", [0, 0]),
                     "device" => e.on(OPEN, "/dev/null", [2, 0]),
                     "queue" | "opened queue" => queue(&mut e),
+                    "removed link" | "renamed link" => {
+                        assert_eq!(e.two(SYMLINK, "nowhere", "/tmp/s"), 0);
+                        let fd = e.on(OPEN, "/tmp/s", [O_PATH | O_NOFOLLOW, 0]);
+                        let gone = match source {
+                            "removed link" => e.on(UNLINK, "/tmp/s", [0, 0]),
+                            _ => e.two(RENAME, "/tmp/s", "/tmp/s2"),
+                        };
+                        assert_eq!(gone, 0);
+                        fd
+                    }
+                    "removed working directory" => {
+                        assert_eq!(e.on(CHDIR, "/tmp/d", [0, 0]), 0);
+                        e.on(RMDIR, "/tmp/d", [0, 0])
+                    }
                     _ => e.on(OPEN, "/tmp/f", [0o102, 0o600]),
                 };
                 assert!(fd >= 0, "{source}: {fd}");
-                if refused == "flag" && !["device", "queue", "opened queue"].contains(&source) {
+                let kept = ["unnamed", "opened", "path", "directory", "missing"];
+                if refused == "flag" && kept.contains(&source) {
                     let at = e.words(0x50, &[0x10]);
                     assert_eq!(e.call(16, [fd as u64, SETFLAGS, at, 0, 0]), 0);
                 }
@@ -1767,6 +1778,13 @@ fn a_new_name_is_looked_at_before_the_file_it_is_for() {
                     "directory" => e.two(LINK, "/tmp/d", to),
                     "queue" => e.two(LINK, "/dev/mqueue/q", to),
                     "missing" => e.two(LINK, "/tmp/no", to),
+                    "removed working directory" => name_opened(&mut e, FDCWD as i64, to, false),
+                    // By both ways to say which file it is.
+                    "removed link" | "renamed link" => {
+                        let got = name_opened(&mut e, fd, to, false);
+                        assert_eq!(got, name_opened(&mut e, fd, to, true), "{source} {to}");
+                        got
+                    }
                     _ => name_opened(&mut e, fd, to, source == "device"),
                 };
                 // A file that is not there is told before the new name.

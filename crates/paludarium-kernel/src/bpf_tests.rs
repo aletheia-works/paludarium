@@ -1811,9 +1811,9 @@ fn a_name_too_long_for_a_pinned_map_is_told_first() {
         let fd = make(&mut k, &mut t, &m, map(ARRAY, 4, 8, 4, 0));
         for (path, expected) in [
             (format!("/pins/{long}"), 36),
-            (format!("/pins/{long}/"), 36),
             (format!("/{long}"), 36),
             (format!("/pins/none/{long}"), 2),
+            (format!("/pins/none/{long}/m/"), 2),
             (format!("/file/{long}"), 20),
             ("/file/m".to_string(), 20),
         ] {

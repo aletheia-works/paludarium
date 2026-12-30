@@ -6379,7 +6379,8 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
             return Err(Errno::EPERM);
         }
     }
-    let target = if old_raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
+    let mut held = old_raw.is_empty() && flags & AT_EMPTY_PATH != 0;
+    let target = if held {
         if old_dir as i32 == -100 {
             Followed::Path {
                 path: c.files.path(old_dir, b".".to_vec())?,
@@ -6404,7 +6405,10 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     } else {
         let (old, _) = lookup_linked(c, old_dir, old_raw.clone(), follow)?;
         match followed(c, &old, follow)? {
-            Some(target) => target,
+            Some(target) => {
+                held = true;
+                target
+            }
             // A slash or a dot after a file, its link's own too.
             None if follow && c.files.fs().metadata(&old, true).err() == Some(Errno::ENOTDIR) => {
                 return Err(Errno::ENOTDIR);
@@ -6472,19 +6476,24 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(EXDEV);
     }
     crate::bpf_fs::lookup(c, &new)?;
-    let source = &c.files.fs().metadata(&old, false)?;
+    // A file the thread holds is there also without its name: that it cannot be
+    // linked is told after what is wrong with the new name.
+    let source = match c.files.fs().metadata(&old, false) {
+        Err(error) if !held => return Err(error),
+        source => source,
+    };
     // `EXDEV` is another mount's, a bind mount
     // of the same files too. It comes after `filename_create`'s walk to the
     // new name, which is not there, and before `may_linkat`'s check and
     // Landlock's (`hook_path_link`), which come before `vfs_link`'s permission
     // to write the directory.
     let new_name = &new.prefix(crate::permissions::trimmed(&new).len());
-    let one_mount =
-        c.files.fs().mount_id_at(&old, false) == c.files.fs().mount_id_at(new_name, false);
+    let mount = c.files.fs().mount_id_at(&old, false);
+    let one_mount = mount == c.files.fs().mount_id_at(new_name, false);
     let protected = c.processes.sysctls.protected_hardlinks();
     let restricted = c.process.credentials.landlock != Default::default();
-    // Where nothing later can refuse the file, `create` finds the same of a new
-    // name that a file can have, on a mount that is written.
+    // Where nothing later can refuse the file, `create` and the link itself find
+    // the same of a new name that a file can have, on a mount that is written.
     let odd = new_raw.last() == Some(&b'/')
         || crate::permissions::short_enough(&new_raw).is_err()
         || c.files.fs().any_read_only();
@@ -6492,14 +6501,18 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         || protected
         || restricted
         || !one_mount
-        || source.mode & 0o170000 == DIRECTORY
-        || attributes::unchangeable(source).is_err()
+        || !source.as_ref().is_ok_and(|source| {
+            source.mode & 0o170000 != DIRECTORY && attributes::unchangeable(source).is_ok()
+        })
     {
         new_link_name(c, new_dir, &new_raw, &new)?;
     }
-    if !one_mount {
+    // The name is free now, and so on its directory's mount, also where another
+    // was mounted on it a moment ago.
+    if !one_mount && mount != mount_of_name(c, new_name) {
         return Err(EXDEV);
     }
+    let source = &source?;
     if protected {
         crate::permissions::may_link(&c.process.credentials, source)?;
     }

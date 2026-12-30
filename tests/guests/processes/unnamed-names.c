@@ -175,6 +175,46 @@ static void path_rows(const struct domain *d) {
     fflush(stdout);
 }
 
+// A file that is held and has lost its name is there all the same: what is
+// wrong with the new name is told first. A free name on this mount is left out,
+// and a removed working directory by /proc/self/cwd (docs/guide/limitations.md).
+static void held_rows(void) {
+    static const char *const sources[] = {"removed link", "renamed link", "removed directory"};
+    int top = open(".", O_PATH), fds[2];
+    need(top, "open the top");
+    for (int i = 0; i < 2; i++) {
+        need(symlink("nowhere", "held"), "symlink held");
+        fds[i] = open("held", O_PATH | O_NOFOLLOW);
+        need(fds[i], "open held");
+        need(i ? rename("held", "moved") : unlink("held"), "take the name");
+    }
+    need(mkdir("gone", 0755), "mkdir gone");
+    for (size_t s = 0; s < COUNT(sources); s++)
+        for (int by_link = 0; by_link < (s < 2 ? 2 : 1); by_link++) {
+            int held = s < 2 ? fds[s] : AT_FDCWD;
+            char old[64] = "";
+            if (s < 2)
+                snprintf(old, sizeof old, "/proc/self/fd/%d", held);
+            else {
+                need(chdir("gone"), "chdir gone");
+                need(unlinkat(top, "gone", AT_REMOVEDIR), "rmdir gone");
+            }
+            printf("%s, %s:", sources[s], by_link ? "link" : "empty");
+            for (size_t p = 0; p < COUNT(places); p++) {
+                const char *to = places[p];
+                // l is a link to the working directory, which is gone.
+                if (p < 2 || (to[0] == 'l' && (s == 2 || !strcmp(to, "l/b/new"))))
+                    continue;
+                long r = linkat(by_link ? AT_FDCWD : held, by_link ? old : "", top, to,
+                                by_link ? AT_SYMLINK_FOLLOW : AT_EMPTY_PATH);
+                printf(" %d", r < 0 ? -errno : 0);
+            }
+            printf("\n");
+        }
+    need(unlinkat(top, "moved", 0), "unlink moved");
+    fflush(stdout);
+}
+
 // Other calls that make a name find one too long as early as a link does.
 static void long_rows(int user, int shut) {
     const char *const names[] = {long_name, long_read_only};
@@ -263,6 +303,12 @@ int main(void) {
         }
         bad |= ended(child);
     }
+    pid_t holder = started();
+    if (holder == 0) {
+        held_rows();
+        _exit(0);
+    }
+    bad |= ended(holder);
     for (int which = 0; which < 4; which++) {
         pid_t child = started();
         if (child == 0) {

@@ -29,12 +29,15 @@ static void need(long r, const char *what) {
 }
 
 // New names of 256 bytes: in a directory, in one on a read-only mount, in one
-// that is not there, below a file and in a directory only root may search; and
-// a name that can be made beside each of the first two.
+// that is not there, below a file, in a directory only root may search, with a
+// slash after it, and by l, a link to /proc/self/cwd; and a name that can be made
+// beside each of the first two.
 static char in_b[2 + 256 + 1] = "b/", in_ro[3 + 256 + 1] = "ro/";
 static char in_none[5 + 256 + 1] = "none/", in_file[5 + 256 + 1] = "file/";
-static char in_closed[7 + 256 + 1] = "closed/";
-static const char *const places[] = {in_b, in_ro, in_none, in_file, in_closed, "b/new", "ro/new"};
+static char in_closed[7 + 256 + 1] = "closed/", slash[2 + 256 + 2] = "b/";
+static char by_link[4 + 256 + 1] = "l/b/";
+static const char *const places[] = {in_b,  in_ro,   in_none, in_file, in_closed,
+                                     slash, by_link, "b/new", "ro/new"};
 
 static void change(int fd, int flag) {
     int now = 0;
@@ -116,7 +119,10 @@ static void rows(int user, int shut) {
     fflush(stdout);
 }
 
-int main(void) {
+// The test gives the emulator Linux's fs.protected_hardlinks as a further
+// argument, the emulator's being 0 at first; Linux's own, the whole
+// machine's, is never written.
+int main(int argc, char **argv) {
     int bad = 0;
     umask(0);
     memset(in_b + 2, 'x', 256);
@@ -124,15 +130,15 @@ int main(void) {
     memset(in_none + 5, 'x', 256);
     memset(in_file + 5, 'x', 256);
     memset(in_closed + 7, 'x', 256);
-    // fs.protected_hardlinks is the whole machine's: where it is 0, as here at
-    // first, it is raised, so that both sides ask what a Linux of today does.
-    int protect = open("/proc/sys/fs/protected_hardlinks", O_RDWR);
-    char value = 0;
-    need(protect, "open protected_hardlinks");
-    need(read(protect, &value, 1) == 1 ? 0 : -1, "read protected_hardlinks");
-    if (value == '0')
-        need(pwrite(protect, "1", 1, 0) == 1 ? 0 : -1, "write protected_hardlinks");
-    close(protect);
+    memset(slash + 2, 'x', 256);
+    slash[2 + 256] = '/';
+    memset(by_link + 4, 'x', 256);
+    if (argc > 3) {
+        int protect = open("/proc/sys/fs/protected_hardlinks", O_WRONLY);
+        need(protect, "open protected_hardlinks");
+        need(write(protect, argv[3], strlen(argv[3])) > 0 ? 0 : -1, "write protected_hardlinks");
+        close(protect);
+    }
     need(unshare(CLONE_NEWNS), "unshare");
     need(mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL), "make private");
     need(mount("tmpfs", "/tmp", "tmpfs", 0, "mode=755"), "mount /tmp");
@@ -140,6 +146,7 @@ int main(void) {
     need(mkdir("a", 0777), "mkdir a");
     need(mkdir("b", 0777), "mkdir b");
     need(mkdir("closed", 0700), "mkdir closed");
+    need(symlink("/proc/self/cwd", "l"), "symlink l");
     int fd = open("file", O_CREAT | O_EXCL | O_WRONLY, 0644);
     need(fd, "file");
     close(fd);

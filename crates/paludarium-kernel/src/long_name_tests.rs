@@ -9,7 +9,9 @@ use paludarium_types::GuestAddr;
 const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const IOCTL: u64 = 16;
+const CHDIR: u64 = 80;
 const MKDIR: u64 = 83;
+const RMDIR: u64 = 84;
 const LINK: u64 = 86;
 const UNLINK: u64 = 87;
 const SYMLINK: u64 = 88;
@@ -27,6 +29,7 @@ const ENOENT: i64 = -2;
 const EACCES: i64 = -13;
 const EEXIST: i64 = -17;
 const ENOTDIR: i64 = -20;
+const EISDIR: i64 = -21;
 const EROFS: i64 = -30;
 const ENAMETOOLONG: i64 = -36;
 
@@ -101,6 +104,31 @@ fn what_is_wrong_on_the_way_comes_before_a_long_name() {
     assert_eq!(
         e.making("/tmp/m/own", &long_in("/tmp/m/closed")),
         [EACCES; 5]
+    );
+}
+
+/// A slash after the name is told first by an open that may make the file
+/// (`EISDIR`), and a directory is made by a name with one.
+#[test]
+fn a_slash_after_a_long_name() {
+    let mut e = Env::new();
+    let long = format!("{}/", long_in("/tmp/m"));
+    let [open, mkdir, ..] = e.making("/tmp/m/f", &long);
+    assert_eq!((open, mkdir), (EISDIR, ENAMETOOLONG));
+}
+
+/// Through a link to a link of `/proc`, the directory is the one the call
+/// itself comes to.
+#[test]
+fn a_long_name_through_a_link_of_proc() {
+    let mut e = Env::new();
+    assert_eq!(e.two(SYMLINK, "/proc/self/cwd", "/tmp/m/cwd"), 0);
+    assert_eq!(e.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+    assert_eq!(e.making("/tmp/m/f", "/tmp/m/cwd/new")[1], 0);
+    assert_eq!(e.on(RMDIR, "/tmp/m/d/new", [0, 0]), 0);
+    assert_eq!(
+        e.making("/tmp/m/f", &long_in("/tmp/m/cwd")),
+        [ENAMETOOLONG; 5]
     );
 }
 

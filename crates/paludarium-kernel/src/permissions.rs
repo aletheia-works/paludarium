@@ -111,7 +111,11 @@ fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
 /// its directory, which the thread may search (`EACCES`) and which is there
 /// (`ENOENT`) and a directory (`ENOTDIR`), and before the mount, the
 /// permission to write the directory and the file a link is to have a say.
-/// A directory of the kernel's tells it by itself.
+/// The walk is the one of the permissions, which goes through the links of
+/// `/proc` as the call does. It does not tell what is missing on the way:
+/// a path with no link and no `..` in it does ([`missing_on_the_way`]).
+/// Where neither can tell of the directory, and in a directory of the
+/// kernel's, the call is left to answer as it did.
 pub(crate) fn long_new_name(
     at: &(impl Walked + ?Sized),
     creds: &Credentials,
@@ -126,18 +130,47 @@ pub(crate) fn long_new_name(
     if name.len() <= paludarium_vfs::NAME_MAX {
         return Ok(());
     }
-    search(at, creds, dir, last_itself(raw), false)?;
     let files = at.files();
+    let name = last_itself(raw);
+    // Root's too, whose calls are not walked for their permissions.
+    let found = walk(at, creds, dir, name, files.jumped(name), false, false)?;
     let Some(parent) = directory_of(files, dir, raw) else {
         return Ok(());
     };
     if generated(&parent) {
         return Ok(());
     }
-    match files.fs().metadata(&parent, true)?.mode & TYPE {
-        DIRECTORY => Err(Errno::ENAMETOOLONG),
-        _ => Err(Errno::ENOTDIR),
+    match found.parent {
+        Some(parent) if parent.mode & TYPE == DIRECTORY => Err(Errno::ENAMETOOLONG),
+        Some(_) => Ok(()),
+        None => missing_on_the_way(files, &parent),
     }
+}
+/// What is wrong on the way to the directory `parent`, and with it, where
+/// every name on the way is a plain one: one that is not there (`ENOENT`) or
+/// no directory (`ENOTDIR`). A link, a `.` or `..`, or one of the kernel's
+/// own names on the way leaves it untold.
+fn missing_on_the_way(files: &Files, parent: &Route) -> Result<(), Errno> {
+    let ends = (1..=parent.len()).filter(|&at| at == parent.len() || parent[at] == b'/');
+    let mut from = 1;
+    for end in ends {
+        let (name, here) = (&parent[from.min(end)..end], parent.prefix(end));
+        from = end + 1;
+        if name.is_empty() {
+            continue;
+        }
+        if matches!(name, b"." | b"..") || generated(&here) {
+            return Ok(());
+        }
+        match files.fs().metadata(&here, false) {
+            Ok(stat) if stat.mode & TYPE == DIRECTORY => {}
+            Ok(stat) if stat.mode & TYPE == SYMLINK => return Ok(()),
+            Ok(_) => return Err(Errno::ENOTDIR),
+            Err(Errno::ENOENT) => return Err(Errno::ENOENT),
+            Err(_) => return Ok(()),
+        }
+    }
+    Ok(())
 }
 /// What `filename_create` says of a last name to make, once the directory
 /// it is in is found, before the mount or the file system has a say: one
@@ -1214,10 +1247,11 @@ pub(crate) fn open(
     const O_TRUNC: u32 = 0o1000;
     const O_PATH: u32 = 0o10000000;
     let follow = follows(flags);
+    let found = search_to_open(at, creds, dir, raw, flags)?;
+    // After what a slash after the name is told (`EISDIR`).
     if flags & (O_CREAT | O_PATH) == O_CREAT {
         long_new_name(at, creds, dir, raw)?;
     }
-    let found = search_to_open(at, creds, dir, raw, flags)?;
     open_writable(files, dir, raw, flags, follow, makes)?;
     // A device on a mount without devices (`may_open_dev`), whoever opens
     // it, before its permission. One of the kernel's own is refused where

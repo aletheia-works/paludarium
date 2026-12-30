@@ -2542,7 +2542,8 @@ still follow 7.0 and are moving to master
   Linux first comes to what is wrong before that name (`ENOENT`, `ENOTDIR`), as
   a walk through a symbolic link does here, and as `mkdir`, `symlink`, `mknod`,
   `link` and an `open` with `O_CREAT` do where the name too long is the last
-  one, the name to make. Where the walk also goes through a link
+  one, the name to make; a `link` of a file that has no name, or of one of the
+  kernel's, may still answer `EXDEV` or `ENOENT` first. Where the walk also goes through a link
   of `/proc` (`/proc/self/cwd`), into `/proc` or `/dev`, or by an `openat2` with
   `RESOLVE_*`, the error may be another than Linux's there too: `ENAMETOOLONG` too
   early, or `ENOENT` in place of `ENAMETOOLONG` or `ENOTDIR`. Under a `chroot`, a path

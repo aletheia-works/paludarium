@@ -102,7 +102,7 @@ jobs:
         uses: ./.github/actions/drop-microsoft-apt-source
       - name: Install Playwright browser
         if: matrix.environment == 'chromium' || matrix.environment == 'firefox' || matrix.environment == 'webkit'
-        uses: aletheia-works/.github/actions/install-playwright@f93318b815c157e860bf158ea2899940624df8c0 # v1.8.0
+        uses: aletheia-works/.github/actions/install-playwright@ff8a89828194b6afe8e1a4f2de0a55a493a4d7f0 # v1.10.0
         with:
           browsers: ${{ matrix.environment }}
           command: node spikes/wasm-threads/node_modules/playwright/cli.js

@@ -3400,6 +3400,35 @@ fn a_timers_signal_that_waits_is_not_decided_again() {
         assert_eq!(group.status(), None, "{thread:?}, open at the next expiry");
     }
 }
+/// A timer's signal is one with a signal of its number that was sent to
+/// the process and that no thread has taken in yet, or with a timer's for
+/// the thread that is decided and still on its way: it decides nothing.
+#[test]
+fn a_timers_signal_is_one_with_a_signal_not_taken_in_yet() {
+    let (group, threads) = sleepers(&[1]);
+    let tif = threads[0].0.tif();
+    tif.set_blocked(signals::bit(14));
+    group.send_process_from(14, 2, 0).unwrap();
+    tif.set_blocked(0);
+    group.set_timer(signals::RealTimer {
+        deadline: Some(10),
+        interval: 0,
+    });
+    group.expire_due(10);
+    assert_eq!(group.status(), None, "sent to the process before");
+
+    let (group, threads) = sleepers(&[1]);
+    let timer = crate::timers::PosixTimer {
+        signal: Some(12),
+        thread: Some(crate::processes::TaskRef::test(1, 1)),
+        deadline: Some(10),
+        ..crate::timers::PosixTimer::default()
+    };
+    group.timers.lock().unwrap().create(timer).unwrap();
+    assert_eq!(threads[0].0.expect(12), 0);
+    group.expire_due(10);
+    assert_eq!(group.status(), None, "on its way to the thread");
+}
 /// The init of a nested PID namespace drops the SIGKILL and the SIGSTOP of a
 /// timer, which no one forces.
 #[test]

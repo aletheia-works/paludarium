@@ -1340,7 +1340,7 @@ impl ThreadGroup {
                 .iter()
                 .map(|s| (s.number, Sent::Leader))
                 .collect();
-            let ends = self.timers_end(&pending.pending[..queued], &fired, &directed);
+            let ends = self.timers_end(&pending, queued, &fired, &directed);
             let armed = timers.foreign_armed(task);
             drop(timers);
             if let Some(number) = ends {
@@ -1608,6 +1608,9 @@ impl ThreadGroup {
             };
             let number = signal.number;
             let sent = inbox.send_timer(signal, queued);
+            if queued {
+                inbox.arrived(number);
+            }
             let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
             match sent {
                 Some((id, overrun)) => timers.set_overrun(id, overrun),
@@ -1687,7 +1690,7 @@ impl ThreadGroup {
                 }
             }
             let fired = queued.then_some((number, caller.map_or(Sent::Leader, Sent::Thread)));
-            let ends = self.timers_end(&pending.pending[..before], fired.as_slice(), &directed);
+            let ends = self.timers_end(&pending, before, fired.as_slice(), &directed);
             drop(timers);
             if let Some(number) = ends {
                 self.set_killed(number);
@@ -1706,41 +1709,58 @@ impl ThreadGroup {
         self.send_directed(directed);
     }
     /// The signal that ends the process, of those its timers send now: of
-    /// `fired`, queued for the process after `before` and each sent to the
-    /// task beside it, and of `directed`, each for one thread. One ends it
-    /// if it is fatal as it is sent, as one of any other sender
+    /// `fired`, queued in `pending`, the process's, from `before` on and each
+    /// sent to the task beside it, and of `directed`, each for one thread.
+    /// One ends it if it is fatal as it is sent, as one of any other sender
     /// ([`Self::fatal_at_send`]), and no signal of its number waits already
     /// where it goes: then the expiry may only add to the count of the
     /// timer's last signal, which is sent no more, and it is left to the
-    /// thread that takes it.
+    /// thread that takes it. One waits for the process in `pending`, in the
+    /// process's inbox or in a thread's hands; for a thread in its inbox, in
+    /// its hands, or on its way there since an earlier expiry
+    /// ([`SignalInbox::expect`]).
     ///
     /// Asked under [`Self::sending`], the process's pending signals' lock
     /// and the timers', as the signals are queued or about to be: so none is
     /// seen before it is decided, and a timer is neither set anew nor
     /// deleted between its expiry and this. Each is asked as if it came
-    /// alone: the threads are told only after the locks.
+    /// alone: the threads are told, and a thread's signal is queued
+    /// ([`Self::send_directed`]), only after the locks.
     fn timers_end(
         &self,
-        before: &[signals::PendingSignal],
+        pending: &ThreadState,
+        before: usize,
         fired: &[(i32, Sent)],
         directed: &[crate::timers::Directed],
     ) -> Option<i32> {
         if fired.is_empty() && directed.iter().all(|d| !d.queued) {
             return None;
         }
-        let waits = self.shared_pending_of(before);
-        let of_process = fired.iter().find_map(|&(number, sent)| {
-            (waits & signals::bit(number) == 0 && self.fatal_at_send(number, sent, false))
-                .then_some(number)
-        });
-        of_process.or_else(|| {
-            directed.iter().filter(|d| d.queued).find_map(|d| {
+        let of_process = (!fired.is_empty())
+            .then(|| {
+                let waits = self.shared_pending_of(&pending.pending[..before])
+                    | self.inbox_of_process().queued_set(pending).0;
+                fired.iter().find_map(|&(number, sent)| {
+                    (waits & signals::bit(number) == 0 && self.fatal_at_send(number, sent, false))
+                        .then_some(number)
+                })
+            })
+            .flatten();
+        // Every one of them is on its way from here on, the first that ends
+        // the process or not.
+        let of_thread: Vec<i32> = directed
+            .iter()
+            .filter(|d| d.queued)
+            .filter_map(|d| {
                 let number = d.signal.number;
-                (self.own_pending(d.tid) & signals::bit(number) == 0
+                let inbox = self.member(d.tid)?;
+                let waits = inbox.own_pending() | inbox.expect(number);
+                (waits & signals::bit(number) == 0
                     && self.fatal_at_send(number, Sent::Thread(d.tid), true))
                 .then_some(number)
             })
-        })
+            .collect();
+        of_process.or(of_thread.first().copied())
     }
     /// `prepare_signal` of signal `number`, sent to `sent`: a stop signal
     /// takes the pending SIGCONTs away, and SIGCONT the stop signals. Whether
@@ -1967,8 +1987,9 @@ impl ThreadGroup {
     }
     /// The process is sent a signal while this is held: what becomes of it is
     /// decided and it is queued in one step, as under Linux's siglock. A
-    /// timer's signal is decided under this too, and under the locks it is
-    /// queued under ([`Self::timers_end`]).
+    /// timer's signal is decided under this too ([`Self::timers_end`]): one
+    /// for the process under the lock it is queued under, and one for a
+    /// thread before it is queued, after this is let go.
     ///
     /// The order of the locks, each taken before those after it:
     /// 1. The table of processes, or the tracees', then the CPU timers'.
@@ -2007,7 +2028,10 @@ impl ThreadGroup {
     }
     /// Every signal decided by a mask or an action before it was changed is
     /// queued once this returns, so that the thread that changed it finds the
-    /// signal there: it was not decided to end a wait that begins later.
+    /// signal there: it was not decided to end a wait that begins later. A
+    /// timer's signal for one thread that was decided not to end the process
+    /// may still be on its way ([`Self::send_directed`]), and wakes the thread
+    /// as it comes.
     fn sent_before(&self) {
         drop(self.sending());
     }
@@ -2571,7 +2595,7 @@ impl ThreadGroup {
                 (s.number, sent)
             })
             .collect();
-        let ends = self.timers_end(&pending.pending[..queued], &fired, &directed);
+        let ends = self.timers_end(&pending, queued, &fired, &directed);
         drop(timers);
         if let Some(number) = ends {
             self.set_killed(number);

@@ -1410,10 +1410,10 @@ impl MountTable {
             .collect();
         Self::registered(Self {
             entries: RwLock::new(Arc::new(entries)),
-            boot_only: AtomicBool::default(),
-            generated: AtomicBool::default(),
-            generated_nosymfollow: AtomicBool::default(),
-            devices_only: AtomicBool::default(),
+            boot_only: AtomicBool::new(true),
+            generated: AtomicBool::new(false),
+            generated_nosymfollow: AtomicBool::new(false),
+            devices_only: AtomicBool::new(false),
             lower_points: Arc::new(mounts.iter().map(|m| m.path.clone()).collect()),
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
@@ -1433,14 +1433,10 @@ impl MountTable {
         let entries = self.snapshot();
         entries.iter().find(|e| !e.hidden).map(Entry::id)
     }
-    /// `table`, which the changes of a peer group now reach, with what its
-    /// own mounts say of its calls ([`Self::shortcuts_kept`]): every table
-    /// is made here.
+    /// `table`, which the changes of a peer group now reach.
     fn registered(table: Self) -> Arc<Self> {
         let table = Arc::new(table);
-        let entries = table.snapshot();
-        table.shortcuts_kept(&entries);
-        Self::flags_kept(&entries);
+        Self::flags_kept(&table.snapshot());
         let listed: Arc<dyn Listed> = Arc::clone(&table) as Arc<dyn Listed>;
         lock(&table.numbers.tables).push(Arc::downgrade(&listed));
         table
@@ -1536,12 +1532,14 @@ impl MountTable {
                     .map(|copy| (e.token.unique, copy.token.unique)),
             );
         }
-        let copy = Self::registered(Self {
+        Self::registered(Self {
             entries: RwLock::new(Arc::new(entries)),
-            boot_only: AtomicBool::default(),
-            generated: AtomicBool::default(),
-            generated_nosymfollow: AtomicBool::default(),
-            devices_only: AtomicBool::default(),
+            boot_only: AtomicBool::new(self.boot_only.load(Ordering::SeqCst)),
+            generated: AtomicBool::new(self.generated.load(Ordering::SeqCst)),
+            generated_nosymfollow: AtomicBool::new(
+                self.generated_nosymfollow.load(Ordering::SeqCst),
+            ),
+            devices_only: AtomicBool::new(self.devices_only.load(Ordering::SeqCst)),
             lower_points: Arc::clone(&self.lower_points),
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
@@ -1552,12 +1550,7 @@ impl MountTable {
             namespace,
             owner: Mutex::default(),
             numbers: Arc::clone(&self.numbers),
-        });
-        // Until its first change it goes by the mounts it was copied from,
-        // those it left behind too (a mount namespace's file, a detached
-        // tree): a path into one of them is walked here, as before.
-        copy.shortcuts_kept(&snapshot);
-        copy
+        })
     }
     /// A pin of this namespace's copy of the mount whose unique ID is
     /// `unique` in the namespace it was copied from ([`Self::copy`]).
@@ -1603,10 +1596,10 @@ impl MountTable {
         };
         Self::registered(Self {
             entries: RwLock::new(Arc::new(vec![root])),
-            boot_only: AtomicBool::default(),
-            generated: AtomicBool::default(),
-            generated_nosymfollow: AtomicBool::default(),
-            devices_only: AtomicBool::default(),
+            boot_only: AtomicBool::new(false),
+            generated: AtomicBool::new(false),
+            generated_nosymfollow: AtomicBool::new(false),
+            devices_only: AtomicBool::new(false),
             lower_points: Arc::clone(&self.lower_points),
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
@@ -1774,12 +1767,17 @@ impl MountTable {
             hook(changes, false);
         }
     }
-    /// Notes what the mounts `entries` of the table say of the calls on it:
-    /// which of them go straight through ([`NamespacedFs::fast_for`]), and
-    /// what the kernel asks of the files it generates. Each is of these
-    /// mounts alone, so a table has them from its own, as it is made
-    /// ([`Self::registered`]) and at each change ([`Self::update`]); a copy
-    /// starts with those of the mounts it was copied from ([`Self::copy`]).
+    /// Notes what the mounts `entries` say of the calls on the table: which
+    /// of them go straight through ([`NamespacedFs::fast_for`]), and what
+    /// the kernel asks of the files it generates. Each change of the table
+    /// does ([`Self::update`]).
+    ///
+    /// A table does not start with what its own mounts say. The first has
+    /// `devices_only` unset though it holds boot mounts alone, and a copy
+    /// takes what the table it copies has noted ([`Self::copy`]), also of
+    /// the mounts it leaves behind: a path into a detached tree left behind
+    /// is walked here, where the lower filesystem would answer otherwise.
+    /// Both are so until the table's first change.
     fn shortcuts_kept(&self, entries: &[Entry]) {
         // The lower filesystem follows every link, so a mount that follows
         // none has each call walk here.
@@ -3828,10 +3826,10 @@ impl NamespacedFs {
         new.insert(0, hidden);
         let table = MountTable::registered(MountTable {
             entries: RwLock::new(Arc::new(Vec::new())),
-            boot_only: AtomicBool::default(),
-            generated: AtomicBool::default(),
-            generated_nosymfollow: AtomicBool::default(),
-            devices_only: AtomicBool::default(),
+            boot_only: AtomicBool::new(false),
+            generated: AtomicBool::new(false),
+            generated_nosymfollow: AtomicBool::new(false),
+            devices_only: AtomicBool::new(false),
             lower_points: Arc::clone(&self.table.lower_points),
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),

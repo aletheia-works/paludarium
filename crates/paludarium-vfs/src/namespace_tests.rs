@@ -1972,6 +1972,41 @@ fn pivot_root_is_checked_in_linux_order() {
     assert!(!fs.target(b"/old").unwrap().locked);
 }
 
+/// What a table notes of its mounts for the calls on it, as it starts:
+/// the first as it always did, a copy what the table it copies has noted,
+/// also of a detached tree it leaves behind, and so the copy of a copy.
+#[test]
+fn a_table_starts_with_what_its_maker_noted() {
+    let noted = |table: &MountTable| {
+        [
+            &table.boot_only,
+            &table.generated,
+            &table.generated_nosymfollow,
+            &table.devices_only,
+        ]
+        .map(|flag| flag.load(Ordering::SeqCst))
+    };
+    let (_, first) = machine();
+    assert_eq!(noted(first.table()), [true, false, false, false]);
+    assert_eq!(
+        noted(&first.table().copy(false)),
+        [true, false, false, false]
+    );
+    assert_eq!(noted(&first.table().emptied(false)), [false; 4]);
+    let fs = started_machine();
+    assert_eq!(noted(fs.table()), [false, false, false, true]);
+    // A detached tree is a mount elsewhere than `/proc`, `/dev` and `/sys`.
+    let (tree, _pin) = fs
+        .clone_tree(b"/dev/shm", true, (false, false), || Ok(Arc::new(())))
+        .unwrap();
+    assert!(tree.starts_with(b"/\0"));
+    assert_eq!(noted(fs.table()), [false; 4]);
+    // The copy leaves the tree behind, and goes by it all the same.
+    let copy = fs.table().copy(false);
+    assert!(copy.snapshot().iter().all(|e| !detached(&e.point)));
+    assert_eq!(noted(&copy), [false; 4]);
+    assert_eq!(noted(&copy.copy(true)), [false; 4]);
+}
 #[test]
 fn a_detached_tree_is_reached_by_its_name_only_and_attaches() {
     let (_, fs) = machine();

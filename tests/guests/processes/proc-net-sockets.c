@@ -5,7 +5,7 @@
    addresses, the references, `sl`, a timer's time and how TCP sends (the RTO
    and what follows it) are not printed, the lines are sorted, as their order
    is a hash's, and a file is read again until nothing waits to be
-   acknowledged. */
+   acknowledged, netlink's until two reads agree. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -82,9 +82,19 @@ static void show(const char *file) {
     int count = 0, tcp = !strncmp(file, "tcp", 3), unx = !strcmp(file, "unix");
     snprintf(path, sizeof path, "/proc/net/%s", file);
     long n = 0;
+    /* Linux moves netlink's sockets to a larger table a while after they are
+       bound, and a read meanwhile may tell one twice: read until two reads
+       agree. */
+    static char before[sizeof text];
+    int moving = !strcmp(file, "netlink");
+    before[0] = 0;
     for (int tries = 0; tries < 200; tries++) {
         n = slurp(path);
-        if (!tcp || !sending(text)) break;
+        if (moving && n >= 0 && strcmp(before, text)) {
+            strcpy(before, text);
+        } else if (!tcp || !sending(text)) {
+            break;
+        }
         poll(NULL, 0, 10);
     }
     if (n < 0) {

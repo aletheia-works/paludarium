@@ -607,15 +607,11 @@ kernel.
   `RESOLVE_IN_ROOT` takes the directory as the root, where those stay but
   a magic link (`EXDEV`). With both scoping flags the call is `EINVAL`.
   `RESOLVE_CACHED` gives `EAGAIN` with `O_CREAT`, `O_TRUNC` or `O_TMPFILE`,
-  and where Linux's walk would always wait: at a magic link it would follow
-  (before `RESOLVE_NO_MAGICLINKS` refuses it or who may follow it is asked),
-  at a name of `/proc` that is asked for again at each lookup (one in `fd`,
-  `fdinfo` or `map_files`, one below a task's `net`, one that is not there,
-  and every name that is not a task's, as `/proc/version` and `/proc/sys`),
-  at a directory that may not be searched (not `EACCES`) and, with
-  `RESOLVE_NO_XDEV`, at another mount that a name or `..` leads to (not
-  `EXDEV`). Otherwise it always finds the file, as if every name were cached,
-  where Linux gives `EAGAIN` for one that is not.
+  and at a magic link it would follow, where Linux's walk would always wait
+  (after one link too many is refused, and before `RESOLVE_NO_MAGICLINKS`
+  refuses it or who may follow it is asked). Otherwise it always finds the
+  file, as if every name were cached
+  ([limitations](limitations.md)).md#system-calls)).
 
 - `O_TMPFILE` makes a regular file with no name in a directory of the
   in-memory file system (`/tmp` and every directory not mounted from the

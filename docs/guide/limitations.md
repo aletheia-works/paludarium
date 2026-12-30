@@ -642,6 +642,16 @@ still follow 7.0 and are moving to master
   `O_PATH | O_NOFOLLOW` of `/proc/<pid>/ns/net` is `EACCES`, where Linux 7.4
   opens the link itself, and one with `O_NOFOLLOW` alone is `EACCES` too,
   where Linux gives `ELOOP` (in progress).
+- **`RESOLVE_CACHED` finds every name but a magic link**: Linux gives
+  `EAGAIN` wherever its walk would wait, also for a name that is not in its
+  cache. Here it is `EAGAIN` only at a magic link that would be followed, so
+  these are found, or refused as without the flag, where Linux 7.4 gives
+  `EAGAIN`: a name of `/proc` that is asked for again at each lookup (one in
+  `fd`, `fdinfo` or `map_files`, one that is not there, and every name that
+  is not a task's, as `/proc/version` and `/proc/sys`), a directory that may
+  not be searched (`EACCES` here), with `RESOLVE_NO_XDEV` another mount that
+  a name or `..` leads to (`EXDEV` here), and a symbolic link whose time of
+  access is to be written.
 - **`O_CREAT | O_DIRECTORY` by a link of `/proc` that leads to no directory**
   (`/proc/self/fd/3/name`): `open` tells the link's error, where Linux gives
   `EINVAL` (in progress).
@@ -2639,9 +2649,8 @@ still follow 7.0 and are moving to master
   A name opened from a directory that something has since been mounted on
   (`openat` with its descriptor, a relative path in it as the working
   directory) is looked up in what covers it, where Linux opens the file of the
-  covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` (`EAGAIN`
-  with `RESOLVE_CACHED` too) where the name leads to a mount on what covers the
-  directory. A name from a directory
+  covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
+  name leads to a mount on what covers the directory. A name from a directory
   opened before the process took another mount namespace (`unshare`, `setns`),
   also as the working directory since `fchdir`, is looked up by its path in the
   new namespace, where Linux goes on in the mounts of the old one; so `mount`

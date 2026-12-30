@@ -15645,7 +15645,7 @@ pub(crate) fn open_how(
     }
     // `RESOLVE_CACHED` would only look in the dentry cache, so an open that
     // may change a file never tries; anything else this walk always finds,
-    // but for where Linux's would wait whatever is cached
+    // but for a magic link, which only a walk that may wait follows
     // ([`resolve_scoped`]).
     if resolve & RESOLVE_CACHED != 0 && flags & (O_TRUNC | O_CREAT | O_TMPFILE) != 0 {
         return Err(Errno::EAGAIN);
@@ -15661,38 +15661,6 @@ pub(crate) fn open_how(
         string(c, at)?
     };
     Ok((flags, resolve | regular, raw))
-}
-/// Whether a walk that does not wait (`RESOLVE_CACHED`) finds no file by the
-/// name `file` of a proc file system, `missing` telling that none is there.
-/// Linux asks for such a name again at each lookup, which waits: one that is
-/// not there, an entry of `fd`, `fdinfo` or `map_files`, what is below a
-/// task's `net`, and every name that is not a task's (`version`, `sys` and
-/// what is below it). A task's directory, `self` and `thread-self`, and the
-/// other names in a task's directory, are found.
-fn found_only_waiting(file: &[u8], missing: impl FnOnce() -> bool) -> bool {
-    let Some(rest) = file.strip_prefix(b"/proc/") else {
-        return false;
-    };
-    let mut names = rest.split(|&b| b == b'/').filter(|name| !name.is_empty());
-    let Some(first) = names.next() else {
-        return false;
-    };
-    let task = |name: &[u8]| !name.is_empty() && name.iter().all(u8::is_ascii_digit);
-    if !task(first) && first != b"self" && first != b"thread-self" {
-        return true;
-    }
-    let mut names = names.peekable();
-    // A thread's directory holds the same names.
-    let mut threads = names.clone();
-    if threads.next() == Some(&b"task"[..]) && threads.next().is_some() && threads.peek().is_some()
-    {
-        names = threads;
-    }
-    let below = match names.next() {
-        Some(b"fd" | b"fdinfo" | b"map_files" | b"net") => names.next().is_some(),
-        _ => false,
-    };
-    below || missing()
 }
 /// What a walk starts from, read once.
 #[derive(Clone)]
@@ -15916,13 +15884,10 @@ impl WalkedMount {
 /// - `RESOLVE_BENEATH` stays in `dir`: an absolute path or link, `..` out
 ///   of it and a magic link are `EXDEV`. `RESOLVE_IN_ROOT` takes `dir` as
 ///   the root, where those stay, but for a magic link (`EXDEV`).
-/// - `RESOLVE_CACHED` goes on only where Linux's walk does without waiting
-///   (`EAGAIN` otherwise): it follows no magic link, told after a walk that
-///   follows no link refuses it and before who may follow it is asked; it
-///   finds no name of `/proc` that is asked for again at each lookup
-///   ([`found_only_waiting`]); a directory that may not be searched and,
-///   with `RESOLVE_NO_XDEV`, another mount by a name or `..` are told so
-///   too, not `EACCES` and `EXDEV`.
+/// - `RESOLVE_CACHED` follows no magic link (`EAGAIN`), as Linux's walk
+///   would wait there: told after a walk that follows no link, or one link
+///   too many, refuses it, and before who may follow it is asked. Every
+///   other name it finds as if it were cached.
 ///
 /// The last name is followed as `open` follows it (not with `O_NOFOLLOW`
 /// or `O_CREAT | O_EXCL`); a magic link there is left for the open to take
@@ -16028,21 +15993,13 @@ fn resolve_scoped(
         .collect();
     let mut links = 0;
     let cached = resolve & RESOLVE_CACHED != 0;
-    // Another mount by a name or `..`, which a walk that does not wait only
-    // finds it may not cross once it would wait.
-    let other_mount = if cached { Errno::EAGAIN } else { EXDEV };
-    // That a directory may not be searched it would only tell after waiting.
-    let searched = |refused: Errno| match refused {
-        Errno::EACCES if cached => Errno::EAGAIN,
-        refused => refused,
-    };
     // Has the walk leave the mount at its `file`, which `RESOLVE_NO_XDEV`
     // refuses: the names it goes on from, and those of a scoped walk's root. Where
     // nothing tells the place, they are those of the files' own paths.
     let leave = |view: &mut ProcView, file: &[u8], root: &mut Vec<Vec<u8>>| {
         let known = view.as_ref().is_some_and(|at| at.root.is_some());
         if known && resolve & RESOLVE_NO_XDEV != 0 {
-            return Err(other_mount);
+            return Err(EXDEV);
         }
         let left = view.take();
         InProc::see(view);
@@ -16087,10 +16044,9 @@ fn resolve_scoped(
             }
         }
         if elsewhere || generated(&here) {
-            searched_on_way(c, &here, &part, known, &view).map_err(searched)?;
+            searched_on_way(c, &here, &part, known, &view)?;
         } else {
-            crate::permissions::search_one(c.files, &c.process.credentials, &here, &part, known)
-                .map_err(searched)?;
+            crate::permissions::search_one(c.files, &c.process.credentials, &here, &part, known)?;
         }
         match &part[..] {
             b"." => continue,
@@ -16108,7 +16064,7 @@ fn resolve_scoped(
                     }
                     // What covers the directory it comes back to is on top of it.
                     if on.as_ref().is_some_and(|on| on.covered(c, &here)) {
-                        return Err(other_mount);
+                        return Err(EXDEV);
                     }
                     if covered(&view, &here) {
                         parts = leave(&mut view, &here, &mut root)?;
@@ -16132,7 +16088,7 @@ fn resolve_scoped(
                     None => mount_of(c, &parent) != mount_of(c, &here),
                 };
                 if resolve & RESOLVE_NO_XDEV != 0 && crossed() {
-                    return Err(other_mount);
+                    return Err(EXDEV);
                 }
                 parts.pop();
                 if covered(&view, &parent) {
@@ -16153,28 +16109,7 @@ fn resolve_scoped(
             None => mount_of(c, &candidate) != mount_of(c, &here),
         };
         if resolve & RESOLVE_NO_XDEV != 0 && crossed() {
-            return Err(other_mount);
-        }
-        if cached {
-            let shown = if elsewhere {
-                shown_as(c, &candidate, &view)
-            } else {
-                None
-            };
-            let file = shown.as_ref().unwrap_or(&candidate);
-            // A name looked up in a directory of a proc file system: what is
-            // mounted from one is found where it is mounted.
-            let directory = if elsewhere {
-                shown_as(c, &here, &view)
-            } else {
-                None
-            };
-            if in_proc(directory.as_ref().unwrap_or(&here))
-                && in_proc(file)
-                && found_only_waiting(file, || not_there(c, &candidate, &view))
-            {
-                return Err(Errno::EAGAIN);
-            }
+            return Err(EXDEV);
         }
         let last = pending.iter().all(|p| p.is_empty());
         // With `O_CREAT`, a name with a trailing slash, or one in the last
@@ -16237,9 +16172,14 @@ fn resolve_scoped(
                 return Err(Errno(40)); // ELOOP
             }
             // Where it leads is found only by a walk that may wait, which
-            // `RESOLVE_CACHED` does not become (`ECHILD` of `get_link`).
+            // `RESOLVE_CACHED` does not become (`ECHILD` of `get_link`). One
+            // link too many is counted before that.
             if resolve & RESOLVE_CACHED != 0 {
-                return Err(Errno::EAGAIN);
+                return Err(if links >= 40 {
+                    Errno(40)
+                } else {
+                    Errno::EAGAIN
+                });
             }
             // Who may not follow it is told so before the jump is refused.
             may_follow_task_link(c, &file)?;
@@ -16295,7 +16235,10 @@ fn resolve_scoped(
             && task_path(c, &file)
                 .is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Namespace(_)))
         {
-            if resolve & RESOLVE_NO_SYMLINKS != 0 || follows_none(c, &candidate, &view) {
+            if resolve & RESOLVE_NO_SYMLINKS != 0
+                || links >= 40
+                || follows_none(c, &candidate, &view)
+            {
                 return Err(Errno(40)); // ELOOP
             }
             return Err(Errno::EAGAIN);
@@ -16431,18 +16374,6 @@ fn walked_to(c: &Context<'_>, path: &Route, view: &ProcView) -> Result<FileStat,
         }
         c.files.fs().metadata(path, false)
     })
-}
-/// Whether no file has the name `path`, a link there not followed.
-fn not_there(c: &Context<'_>, path: &Route, view: &ProcView) -> bool {
-    let found = crate::proc_mounts::viewing(crate::proc_mounts::current(), || {
-        if let Some(file) = shown_as(c, path, view)
-            && let Some((stat, ..)) = generated_stat_of_last(c, &file, false)?
-        {
-            return Ok(stat);
-        }
-        c.files.fs().metadata(path, false)
-    });
-    matches!(found, Err(Errno::ENOENT))
 }
 /// [`tasks::entered`] for a process's own directory at `path`, if it is one;
 /// its `fdinfo` asks for who may read the task (`proc_fdinfo_permission`).

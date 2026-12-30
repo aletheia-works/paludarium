@@ -4005,6 +4005,56 @@ exit: parent exited=1 code=15",
     );
 }
 
+/// A tracer that stops a thread as it takes a fault, whose signal it blocks
+/// with one like it waiting, may mend the cause and let it go: the thread
+/// then runs the instruction again. A second fault, with no tracer, ends it.
+#[test]
+fn a_fault_a_tracer_may_have_mended_does_not_end_its_thread() {
+    const SIGSEGV: u64 = 11;
+    let mut g = Tracer::new();
+    let attached = Arc::new(Entered::new(0));
+    let seen = Arc::clone(&attached);
+    let (child, thread) = g.fork(move |c| {
+        c.m.write(GuestAddr(HEAP), &(1u64 << (SIGSEGV - 1)).to_le_bytes())
+            .unwrap();
+        c.sys(RT_SIGPROCMASK, [0, HEAP, 0, 8, 0, 0]).unwrap();
+        let tid = u64::from(c.t.tid);
+        c.sys(TKILL, [tid, SIGSEGV, 0, 0, 0, 0]).unwrap();
+        seen.store(1, std::sync::atomic::Ordering::SeqCst);
+        while seen.load(std::sync::atomic::Ordering::SeqCst) != 2 {
+            std::thread::yield_now();
+        }
+        let rip = c.t.cpu.rip;
+        let mut fault = || {
+            let reason = ExitReason::PageFault {
+                rip,
+                addr: GuestAddr(8),
+                write: false,
+                fetch: false,
+                present: false,
+                mapped: false,
+            };
+            c.k.handle(&mut c.t, &c.m, reason)
+        };
+        assert_eq!(fault(), Next::Resume);
+        match fault() {
+            Next::Exit(status) => status,
+            other => panic!("{other:?}"),
+        }
+    });
+    while attached.load(std::sync::atomic::Ordering::SeqCst) != 1 {
+        std::thread::yield_now();
+    }
+    assert_eq!(g.pt(ATTACH, child, 0, 0), 0);
+    attached.store(2, std::sync::atomic::Ordering::SeqCst);
+    let status = g.wait(child, WALL);
+    g.stop("attach", status);
+    assert_eq!(g.pt(DETACH, child, 0, 0), 0);
+    let status = g.wait(child, 0);
+    thread.join().unwrap();
+    assert_eq!(status & 0x7f, SIGSEGV as i64);
+}
+
 /// `ptrace-stop-signal`: a signal sent to a tracee in a stop is taken as
 /// the stop ends, before the call the stop interrupted runs again, as
 /// Linux's `get_signal` goes on past `ptrace_stop`: the tracer sees its

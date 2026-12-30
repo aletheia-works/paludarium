@@ -225,6 +225,9 @@ pub(crate) struct Local {
     /// The debug registers a tracer set (`ptrace_bps`, `ptrace_dr7`,
     /// `virtual_dr6`), which a new task does not take and exec clears.
     pub(crate) debug: Debug,
+    /// How many times it stopped for a tracer, which may have changed
+    /// anything of it meanwhile.
+    pub(crate) stops: u64,
 }
 
 /// DR6's single-step bit (`DR_STEP`).
@@ -1073,6 +1076,7 @@ impl Kernel {
                 cpu.gpr[reg::RAX] = shown;
             }
             tracee.trap_stop = false;
+            thread.state.ptrace.stops += 1;
             restart.traced = true;
             let (queued, shared) = self.pending_siginfos(thread);
             tracee.stop = Some(Stop {

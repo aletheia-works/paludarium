@@ -96,6 +96,7 @@ pub(crate) fn task_sigpending(c: &Context<'_>) -> bool {
     c.group.status().is_some()
         || out_of_memory(c)
         || crate::signals::next_pending(c.process, true).is_some()
+        || c.inbox.tif().trap()
         || (!c.inbox.owns_wake(c.cancellation) && c.cancellation.load(Ordering::SeqCst))
 }
 

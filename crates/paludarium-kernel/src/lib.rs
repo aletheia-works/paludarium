@@ -2855,6 +2855,9 @@ impl Kernel {
         if delivered {
             return Next::Resume;
         }
+        if !thread.state.stopped {
+            self.ptrace_trap_kept(thread, &mut restart);
+        }
         // The temporary wait mask ends with no handler run, unless the
         // thread is still stopped (above).
         if !thread.state.stopped

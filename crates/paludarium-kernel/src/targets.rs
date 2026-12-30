@@ -33,6 +33,9 @@ pub(crate) struct Tif {
     /// It is in a group stop, or in a ptrace stop its tracer has not ended.
     halted: AtomicBool,
     trapped: AtomicBool,
+    /// Its tracer has it stop, and no stop of it has begun since
+    /// (`JOBCTL_TRAP_STOP`).
+    trap: AtomicBool,
     /// How many traces have it as theirs: it is traced (`t->ptrace`) if any
     /// does.
     traced: AtomicU32,
@@ -175,6 +178,14 @@ impl Tif {
             // `recalc_sigpending` as the stop ends.
             self.set_look();
         }
+    }
+    pub(crate) fn set_trap(&self, trap: bool) {
+        self.trap.store(trap, Ordering::SeqCst);
+    }
+    /// Whether its tracer has it stop: a wait of it ends for that as for a
+    /// signal, as Linux counts the trap in `recalc_sigpending`.
+    pub(crate) fn trap(&self) -> bool {
+        self.trap.load(Ordering::SeqCst)
     }
     pub(crate) fn set_trapped(&self, trapped: bool) {
         self.trapped.store(trapped, Ordering::SeqCst);

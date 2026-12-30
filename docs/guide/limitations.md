@@ -2254,9 +2254,6 @@ still follow 7.0 and are moving to master
     `CAP_SYS_PTRACE` that comes while an `execve` is to give the process IDs
     or capabilities, if that `execve` then fails, or if the caller may
     attach to the process as it is after it.
-  - A `PTRACE_INTERRUPT` that comes while the tracee is in a stop, or just
-    after its tracer resumed it, is lost, but in `PTRACE_LISTEN`'s stop. In
-    Linux the tracee stops again once that stop is over.
   - A process whose threads each end with `exit` has the status of the
     thread that is gone last. In Linux it is that of the thread that began
     its `exit` last. The two differ when a thread is held in its exit while

@@ -1767,8 +1767,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     `/dev/mqueue` はいつも最初の IPC 名前空間のものです。そこでは `open`、`stat`、
     `access`、`getdents`、`unlink`、`rmdir`、`statfs`、`mkdir`、`mknod`、`symlink`、`link`、`rename`、`chmod`、`chown`、`utimensat`、`truncate` が
     Linux と同じに動きます。ただし、パスが `/dev/mqueue` そのものを指すときだけです。ほかの
-    場所のシンボリックリンクを通ってそこに着くパスは、ホストで引きます。truncate で状態の
-    行より短くしたキューのファイルの読み取りは、その大きさで終わりますが、Linux は行を全部返します。
+    場所のシンボリックリンクを通ってそこに着くパスは、ホストで引きます。
     `sendfile`、`splice`、`fallocate` はキューを受け付けますが、Linux は断ります。`copy_file_range` も、
     ここでキューと同じ装置にあるとみなすファイルへなら受け付けます。`mq_open` で開いたキューと、
     `/dev/mqueue` のない新しいルートでパスから開いたキューでは、そのルートのファイルがそうです。

@@ -2286,6 +2286,7 @@ mod linux {
         // Gives a queue another owner and makes an IPC namespace (CAP_CHOWN,
         // CAP_SYS_ADMIN).
         queue_events => ("queue-events", "queue-events", root),
+        queue_reads => ("queue-reads", "queue-reads"),
         // Root gives a random device entropy (CAP_SYS_ADMIN).
         random_ioctls => ("random-ioctls", "random-ioctls", root),
         // It asks as root for what CAP_BPF and CAP_SYS_ADMIN give. Master looks

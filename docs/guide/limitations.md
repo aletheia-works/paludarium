@@ -2242,9 +2242,7 @@ still follow 7.0 and are moving to master
     `mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`,
     `utimensat` and `truncate` work as on Linux, but only on a path that names
     `/dev/mqueue` itself: one that reaches it through a symbolic link
-    elsewhere is looked up on the host. A read of a queue's file that a
-    truncate made shorter than its status line ends there, where Linux gives the
-    whole line, and `sendfile`, `splice` and `fallocate` take a queue, where Linux
+    elsewhere is looked up on the host. `sendfile`, `splice` and `fallocate` take a queue, where Linux
     refuses them, as does a `copy_file_range` to a file that counts as being on
     the queue's device here: for one that `mq_open` opened, or opened by a path
     in a new root without `/dev/mqueue`, a file of that root. Those calls tell no

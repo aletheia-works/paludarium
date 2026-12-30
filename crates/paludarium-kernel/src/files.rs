@@ -7247,15 +7247,18 @@ fn most_bytes(file: &Arc<dyn FileHandle>) -> u64 {
     }
 }
 /// Where reads of a regular file stop: at its size, but for /proc's files,
-/// which say 0 as Linux's do and end where their `read` does.
+/// which say 0 as Linux's do and end where their `read` does, and for a
+/// message queue's, whose size a truncate sets and whose line it does not cut.
 fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
-    if file.as_any().is_some_and(|file| {
-        file.is::<crate::proc::PagemapFile>()
-            || file.is::<crate::proc::MemFile>()
-            || crate::sysctl::is_file(file)
-            || crate::seq::is_file(file)
-            || file.is::<crate::proc::GeneratedFile>()
-    }) {
+    if crate::mqueue::is_queue(&**file)
+        || file.as_any().is_some_and(|file| {
+            file.is::<crate::proc::PagemapFile>()
+                || file.is::<crate::proc::MemFile>()
+                || crate::sysctl::is_file(file)
+                || crate::seq::is_file(file)
+                || file.is::<crate::proc::GeneratedFile>()
+        })
+    {
         u64::MAX
     } else {
         metadata.size

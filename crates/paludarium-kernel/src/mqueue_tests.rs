@@ -1523,9 +1523,16 @@ fn dev_mqueue_s_paths_change_a_queue_s_file_as_simple_setattr_does() {
     let end = e.call(LSEEK, [d as u64, 0, 2, 0, 0, 0]);
     e.call(LSEEK, [d as u64, 0, 0, 0, 0, 0]);
     let read = e.call(READ, [d as u64, BUF, 100, 0, 0, 0]);
+    // A size below the state line does not cut what a read gives.
+    let short = ftruncate(&mut e, d, 5);
+    e.call(LSEEK, [d as u64, 0, 0, 0, 0, 0]);
+    let cut = e.call(READ, [d as u64, BUF, 100, 0, 0, 0]);
+    let rest = e.call(17, [d as u64, BUF, 100, 10, 0, 0]);
+    ftruncate(&mut e, d, 500);
     out.push(format!(
         "ftruncate: mq_open={by_mq_open} size={size} past-lfs={past} read-only={read_only} \
-         opened-past-lfs={opened_past} seek-end={end} read={read}"
+         opened-past-lfs={opened_past} seek-end={end} read={read} short={short} cut={cut} \
+         rest={rest}"
     ));
     let t = e.on_path(
         OPEN,
@@ -1589,7 +1596,7 @@ fn dev_mqueue_s_paths_change_a_queue_s_file_as_simple_setattr_does() {
             "truncate: path=0 size=1000 path-keeps-mtime=1 past-lfs=-27 lfs=0 lfs-size=2147483647 \
              negative=-22 missing=-2",
             "ftruncate: mq_open=0 size=500 past-lfs=-22 read-only=-22 opened-past-lfs=-27 \
-             seek-end=500 read=60",
+             seek-end=500 read=60 short=0 cut=60 rest=50",
             "o_trunc: open=1 size=0 made=1 made-size=80 other-kept=300",
             "statfs-root: statfs=0 type=19800202 bsize=4096 namelen=255 frsize=4096 blocks=0 bfree=0 files=0",
             "statfs-queue: statfs=0 type=19800202 bsize=4096 namelen=255 frsize=4096 blocks=0 bfree=0 files=0",

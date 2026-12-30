@@ -8,6 +8,9 @@
 //! does not fit does, and Linux's OOM killer. What no running process sent
 //! (a timer's, the kernel's own answers) is dropped, as for a full buffer,
 //! and what the host has for a connection waits there, but for its first 16 KiB.
+//!
+//! What a `poll` of many entries keeps while it waits counts too, where Linux
+//! has only the machine's own memory for it: `ENOMEM`, and the process goes on.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -128,6 +131,14 @@ impl HeldBytes {
             memory.give(self.bytes - bytes);
             self.bytes = bytes;
         }
+    }
+    /// Counts `bytes` more; whether they fit.
+    pub(crate) fn grow(&mut self, bytes: usize) -> bool {
+        let fits = self.memory.as_ref().is_none_or(|memory| memory.take(bytes));
+        if fits {
+            self.bytes += bytes;
+        }
+        fits
     }
     /// Hands `bytes` of its own to another guard, which counts them from now
     /// on.

@@ -3282,3 +3282,37 @@ fn an_epoll_hears_of_what_comes_once_memory_is_given_back() {
         }
     }
 }
+
+/// What a `poll` of more than a few entries keeps counts against the limit
+/// while it waits: `ENOMEM` where it does not fit, and the process goes on.
+#[test]
+fn a_poll_of_many_counts_while_it_waits() {
+    let count_of = |entries: u64, max: u64| {
+        let (mut f, meter) = limited(&[], max);
+        for n in 0..entries {
+            let entry = GuestAddr(DATA + 0x1000 + 8 * n);
+            f.mem.write_u64(entry, 1 << 32 | 0xffff_ffff).unwrap();
+        }
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (now, look) = (Arc::clone(&meter), Arc::clone(&seen));
+        *f.host.action.lock().unwrap() = Some(Box::new(move || {
+            *look.lock().unwrap() = Some(now.used());
+        }));
+        let answer = f.ret(7, [DATA + 0x1000, entries, 20, 0, 0, 0]);
+        assert_eq!(meter.used(), 0, "{entries} of {max}");
+        let seen = *seen.lock().unwrap();
+        (answer, seen)
+    };
+    let no_room = Errno::ENOMEM.to_syscall_return();
+    // A few count nothing.
+    assert_eq!(count_of(8, 0), (0, Some(0)));
+    let (answer, nine) = count_of(9, PLENTY);
+    assert_eq!(answer, 0);
+    let nine = nine.unwrap();
+    assert!(nine > 9 * 8 && nine.is_multiple_of(9), "{nine}");
+    for entries in [9, 520, 521, 1000] {
+        let all = nine / 9 * entries;
+        assert_eq!(count_of(entries, all), (0, Some(all)), "{entries}");
+        assert_eq!(count_of(entries, all - 1), (no_room, None), "{entries}");
+    }
+}

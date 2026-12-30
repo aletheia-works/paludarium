@@ -3965,7 +3965,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     アドレスとリンクのダンプでは、`inet6_dump_ifaddr` と `inet6_dump_ifinfo` と同じく、
     空きがあれば最後のメッセージと同じ部分に入れます。
     エラーと、`NLM_F_ACK` を付けた成功には `NLMSG_ERROR` を返し、エラーのものは
-    `NETLINK_CAP_ACK` がなければリクエスト全体を載せます。`NETLINK_EXT_ACK` を付けると、
+    `NETLINK_CAP_ACK` がなければリクエスト全体を載せます。4193964 バイトを超える
+    リクエストへのそれは 1 つのヘッドに入らないので失われ、次の受信は `ENOBUFS` です。
+    `NETLINK_EXT_ACK` を付けると、
     エラーと、ダンプをすぐに終える `NLMSG_DONE` に、Linux の `netlink_ext_ack` が持つものを
     載せます（`NLM_F_ACK_TLVS`）。Linux のメッセージ（`NLMSGERR_ATTR_MSG`）、問題の属性の
     オフセット（`NLMSGERR_ATTR_OFFS`）、その属性を拒んだポリシー（`NLMSGERR_ATTR_POLICY`）

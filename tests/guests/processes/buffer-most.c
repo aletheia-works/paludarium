@@ -5,6 +5,7 @@
    namespace of its own, as root. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sched.h>
@@ -216,8 +217,19 @@ static void answers(int len, int cap_ack) {
     memset(bytes + len, 0, sizeof request);
     close(fd);
 }
+/* Whether process `pid` sleeps, as its state in /proc says. */
+static int asleep(pid_t pid) {
+    char path[64], text[256];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY);
+    long count = fd < 0 ? 0 : read(fd, text, sizeof text - 1);
+    if (fd >= 0) close(fd);
+    text[count > 0 ? count : 0] = 0;
+    const char *end = strrchr(text, ')');
+    return end && end[1] == ' ' && end[2] == 'S';
+}
 /* A send that waits for room at one socket, while its own is connected to
-   another or to a group. */
+   another or to a group once the sender sleeps. */
 static void connected_meanwhile(int another, int groups) {
     struct address at[2], from_at;
     int from = socket(AF_NETLINK, SOCK_RAW, 0), to[2], filled = 0, len = 5000000;
@@ -235,7 +247,7 @@ static void connected_meanwhile(int another, int groups) {
     pid_t child = fork();
     need("fork", child);
     if (!child) {
-        usleep(100000);
+        for (int tries = 0; tries < 20000 && !asleep(getppid()); tries++) usleep(500);
         at[another].groups = groups;
         if (connect(from, (void *)&at[another], sizeof at[another])) _exit(1);
         while (filled-- > 0) recv(to[0], got, sizeof got, 0);

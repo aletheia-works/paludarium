@@ -11517,6 +11517,10 @@ fn a_datagram_to_nobody_looks_for_room_first() {
             assert_eq!(send(&mut f, at, len), -11, "{len} at {at:#x}");
         }
     }
+    // One that would wait for room does so in the send itself, after the
+    // name, under its one timeout.
+    assert_eq!(f.ret(72, [from, 4, 2, 0, 0, 0]), 0);
+    assert_eq!(send(&mut f, bytes, 1000), -111);
 }
 
 /// A netlink message to a group has such a head too, and one without a group
@@ -11598,6 +11602,20 @@ fn an_answer_no_head_can_hold_is_lost() {
         assert_eq!(f.ret(45, receive) as i64, came, "{what}");
         assert_eq!(f.ret(45, receive) as i64, -11, "{what}");
     }
+}
+
+/// A `sendfile` to a netlink socket from a file at its end sends nothing.
+#[test]
+fn a_sendfile_of_nothing_to_netlink_is_nothing() {
+    let mut f = network_fixture(&[]);
+    let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    f.mem
+        .write(GuestAddr(DATA + 0x340), b"/proc/version\0")
+        .unwrap();
+    let from = f.ret(2, [DATA + 0x340, 0, 0, 0, 0, 0]);
+    assert!((from as i64) > 0);
+    f.mem.write_u64(GuestAddr(DATA + 0x360), 1 << 20).unwrap();
+    assert_eq!(f.ret(40, [fd, from, DATA + 0x360, 4096, 0, 0]), 0);
 }
 
 /// A netlink send that waits goes where its socket was connected to as it

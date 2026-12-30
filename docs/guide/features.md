@@ -4713,7 +4713,8 @@ kernel.
     that part has room, as `inet6_dump_ifaddr` and `inet6_dump_ifinfo` put
     it. An error, or a success with `NLM_F_ACK`, is answered with
     `NLMSG_ERROR`, which carries the whole request with an error unless
-    `NETLINK_CAP_ACK` is set. With `NETLINK_EXT_ACK`, an error and a dump's
+    `NETLINK_CAP_ACK` is set. One too large for a head, of a request of more
+    than 4193964 bytes, is lost, and the next receive is `ENOBUFS`. With `NETLINK_EXT_ACK`, an error and a dump's
     `NLMSG_DONE` that ends it at once carry what Linux's
     `netlink_ext_ack` holds (`NLM_F_ACK_TLVS`): Linux's message
     (`NLMSGERR_ATTR_MSG`), the offset of the attribute at fault

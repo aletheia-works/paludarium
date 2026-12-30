@@ -91,7 +91,8 @@ CI run produces them afresh on an x86-64 Linux runner.
 
 - The `buffer-most` case needs the kernel's default `net.core.wmem_max` and
   `net.core.rmem_max` of 4194304. CI sets them with `sysctl`, as its runners
-  have a smaller `rmem_max`; elsewhere the case stops and says so.
+  have a smaller `rmem_max`; elsewhere the case stops and says so. A
+  container cannot set them: set them on its host.
 
 - The protected-names case needs `fs.protected_hardlinks`,
   `fs.protected_fifos`, `fs.protected_regular` and `fs.protected_symlinks` to

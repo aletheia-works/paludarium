@@ -2126,6 +2126,9 @@ impl FileHandle for NetlinkSocket {
                 gid: self.opener.gid,
             },
         };
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let (to, sender) = check_send(self, buf.len(), 0, None, sender)?;
         self.send(buf, to, sender)
     }
@@ -7653,6 +7656,11 @@ pub(crate) fn write(
     dontwait: bool,
 ) -> Option<Result<u64, Errno>> {
     let socket = of(file)?;
+    // A `sendfile` whose file is at its end sends nothing, and it is no
+    // message of no bytes.
+    if bytes.is_empty() {
+        return Some(Ok(0));
+    }
     let (to, sender) = match check_send(socket, bytes.len(), 0, None, socket.sender(c)) {
         Ok(checked) => checked,
         Err(error) => return Some(Err(error)),

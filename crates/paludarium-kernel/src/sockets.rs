@@ -2501,8 +2501,9 @@ pub(crate) fn access_ok_u64(at: u64, len: u64) -> Result<(), Errno> {
 /// memory, the one order for every kind: its pending error, whether it is
 /// connected and its sending has not ended, then room, which a blocking send
 /// waits for (`tcp_sendmsg_locked`, `sock_alloc_send_pskb`). A send whose
-/// memory is all there leaves these to the send itself; any other does them
-/// first, as the memory may be `EFAULT`, or take a `userfaultfd`'s time.
+/// memory is all there leaves these to the send itself, but a datagram that
+/// they end ([`copied_in`]); any other does them first, as the memory may be
+/// `EFAULT`, or take a `userfaultfd`'s time.
 /// Nothing for a file that is no such socket; a UDP socket's come with its
 /// route ([`crate::inet`]'s `datagram_sendable`), a netlink socket's before
 /// this.
@@ -2541,10 +2542,14 @@ fn copied_in(
     };
     let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
     let ready = |&(base, len): &(u64, usize)| c.mem.readable_now(GuestAddr(base), len);
-    // A datagram's room comes before its address is looked up too.
-    let no_room = socket.pair.messages() && socket.sent.now() >= socket.send_buffer();
-    if no_room || !segments.iter().all(ready) {
-        let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
+    let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
+    // A datagram's room comes before its address is looked up too. Here it
+    // is only what ends the send: one that would wait for room waits in the
+    // send itself, under its one timeout.
+    let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
+    let full = nonblocking && socket.sent.now() >= socket.send_buffer();
+    let ends = socket.pair.messages() && (full || head_fits(total).is_err());
+    if ends || !segments.iter().all(ready) {
         before_memory(c, file, total, nosignal, dontwait)?;
     }
     let mut bytes = Vec::new();

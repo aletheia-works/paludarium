@@ -145,7 +145,7 @@ impl Watches {
         self.marks.store(marked.len(), Ordering::SeqCst);
     }
     /// `dnotify_flush`: a close of `file` through `table` drops what that
-    /// table asked of it, and the mark of the directory it is, `directory`,
+    /// table asked of it, and the marks of the directory it is, `directories`,
     /// once no watch is left. A watch whose open file is gone goes too
     /// (only a close missed on its way could leave one), with its
     /// directory's mark when none is left.

@@ -20674,7 +20674,7 @@ mod inotify {
     /// A queue's watches hear of it by its path, wherever else its file system is
     /// mounted for the caller, and those of its own place hear of all of it.
     /// Where it is not at its own place, one by its path there hears only of
-    /// the reads by a descriptor opened there (`limitations.md`).
+    /// the reads by a descriptor that a path opened (`limitations.md`).
     #[test]
     fn a_queue_tells_its_watches_wherever_it_is_mounted() {
         // With folders mounted from the start too, which take the device
@@ -20768,7 +20768,8 @@ mod inotify {
                     let fd = f.ret(2, &[at, flags, 0]);
                     let link = put(&f, DATA + 0x940, format!("/proc/self/fd/{fd}").as_bytes());
                     let by_name = name.starts_with(queues);
-                    // The watch of its own place hears of all of it.
+                    // The watch of its own place hears each read too; its
+                    // opens and closes are the guest's rows.
                     masks(&mut f, on);
                     for watched in [at, link] {
                         let one = f.ret(INIT1, &[IN_NONBLOCK]);

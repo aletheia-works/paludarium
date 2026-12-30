@@ -2995,7 +2995,7 @@ still follow 7.0 and are moving to master
   the device of the new root, so a watch by that place does not hear of one
   opened before, as on Linux it does; in a root without the
   queues' `/dev/mqueue`, a watch of a queue by another place of it hears only of
-  the reads by a descriptor opened by such a path, and one of that place's
+  the reads by a descriptor that a path opened, and one of that place's
   directory hears of nothing done with its queues; one by the link in
   `/proc/self/fd` of a descriptor that `mq_open` opened hears no more than that,
   and nothing at all elsewhere, nor does one of a descriptor that holds a new

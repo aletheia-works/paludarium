@@ -10557,7 +10557,8 @@ fn path_statfs(c: &Context<'_>, p: &Route) -> Result<paludarium_host::FsStats, E
 /// descriptor is not looked up again, as the number may be another file's by
 /// now. Two that it did not find still are: the program of an `exe` link, as
 /// one that holds no file is not found either, and a descriptor of a thread
-/// with a table of its own whose process's first thread ends just then.
+/// with a table of its own whose process's first thread ends just then. For a
+/// call other than `statfs` every link not found is, as before.
 fn looked_statfs(
     c: &Context<'_>,
     p: &Route,

@@ -1646,9 +1646,13 @@ still follow 7.0 and are moving to master
   user space, which Linux restores: for an instruction pointer that is no
   canonical address it takes the signals that wait and lets the return
   itself fault. Where a `SIGSEGV` waits for the thread already as a frame
-  cannot be restored, the process ends at once; on Linux the one that waits
-  takes the forced one in and goes in its own turn among the others, so
-  that a `SIGILL` or `SIGFPE` that waits, or a handler, may come first.
+  cannot be restored, Linux lets the one that waits take the forced one in
+  and go in its own turn among the others. Here the process ends by
+  `SIGSEGV` at once instead in these cases: a tracer follows the thread; the
+  one that waits is a timer's; a `SIGILL`, `SIGTRAP`, `SIGBUS` or `SIGFPE`
+  waits for the thread that it does not block and has a handler for or
+  ignores, or that is a timer's; the process is the init of a PID
+  namespace and such a signal has no action; or a `SIGKILL` waits as well.
   After a floating-point state that could not be read, the thread keeps the
   state it had, which was not compared with Linux. Where the frame's `cs`, or
   an `ss` that it says to restore strictly, does not load either, none of the frame's registers is restored, so a

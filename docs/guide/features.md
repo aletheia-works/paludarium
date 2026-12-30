@@ -11240,7 +11240,11 @@ one only with an `--allow-net`.
   an `ss` that it says to restore strictly (`UC_STRICT_RESTORE_SS`), does
   not load either: that frame's registers are left alone. With no
   frame to read the mask and the registers stay. Where a `SIGSEGV` waits
-  for the thread already, the process ends at once, which is not as Linux
+  for the thread already, that one takes the forced one in, as on Linux:
+  with a handler and not blocked it is taken in its own turn, with its own
+  `siginfo`, and otherwise the process ends, by a `SIGILL`, `SIGTRAP`,
+  `SIGBUS` or `SIGFPE` that waits for the thread, not blocked and with no
+  action, if there is one, else by `SIGSEGV`. Some cases end the process at once instead
   ([Limitations](limitations.md)).
 - `sigaction` keeps and shows only the flags Linux knows (`UAPI_SA_FLAGS`:
   `SA_NOCLDSTOP`, `SA_NOCLDWAIT`, `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`,

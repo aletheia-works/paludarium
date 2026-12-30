@@ -3649,10 +3649,21 @@ impl Kernel {
             }
             syscalls::Outcome::Restored => self.checkpoint(thread, mem),
             syscalls::Outcome::BadFrame => {
-                if !signals::forces_bad_frame(&thread.state) {
-                    return self.terminate(thread, signal::SIGSEGV);
+                let traced = self.traced(thread.tid);
+                match signals::bad_frame(&thread.state, traced, self.group.unkillable()) {
+                    signals::BadFrame::Ends(number) => {
+                        // With the siginfo of the one that waited, where
+                        // one did.
+                        return match signals::own_siginfo(&thread.state, number) {
+                            Some(siginfo) => self.terminate_with(thread, number, siginfo),
+                            None => self.terminate(thread, number),
+                        };
+                    }
+                    signals::BadFrame::Forced => {
+                        signals::queue(&mut thread.state, rseq::forced_sigsegv());
+                    }
+                    signals::BadFrame::Waiting => signals::hold(&mut thread.state),
                 }
-                signals::queue(&mut thread.state, rseq::forced_sigsegv());
                 self.checkpoint(thread, mem)
             }
             // The return to the restored context faults on its SS, as

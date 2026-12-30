@@ -991,15 +991,29 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
             Handler(0x80, false, _)
         ));
     }
-    // Not as Linux, which lets a SIGSEGV that waits for the thread take
-    // the forced one in, in its turn among the others (after a SIGFPE,
-    // with its own siginfo for a handler): the process ends at once.
-    for frame in [0, SEGV] {
-        for segv in [0, 1, HANDLER] {
-            assert_eq!(bad_return(State, frame, segv, &[11], &[]), Ends(11));
-            assert_eq!(bad_return(State, frame, segv, &[11, 8], &[]), Ends(11));
-            assert_eq!(bad_return(Gone(24), frame, segv, &[11, 8], &[]), Ends(11));
-        }
+    // A SIGSEGV that waits for the thread takes the forced one in. With a
+    // handler, and not blocked, it is taken with its own siginfo, after a
+    // SIGFPE with no action and before a SIGTERM.
+    assert_eq!(
+        bad_return(State, 0, HANDLER, &[11], &[]),
+        Handler(-6, true, 0x400000)
+    );
+    assert_eq!(bad_return(State, 0, HANDLER, &[11, 8], &[]), Ends(8));
+    assert_eq!(bad_return(State, 0, HANDLER, &[11, 15], &[]), Ends(15));
+    // Not as Linux, which sets up the frame of the SIGFPE's handler first,
+    // whose mask may keep the SIGSEGV waiting: the process ends.
+    assert_eq!(bad_return(State, 0, HANDLER, &[11, 8], &[8]), Ends(11));
+    // Blocked, ignored or with no handler it ends the process, after a
+    // SIGFPE or SIGILL that does so by itself, not after a SIGTERM.
+    for (frame, segv) in [(0, 0), (0, 1), (SEGV, 0), (SEGV, 1), (SEGV, HANDLER)] {
+        assert_eq!(bad_return(State, frame, segv, &[11], &[]), Ends(11));
+        assert_eq!(bad_return(State, frame, segv, &[11, 8], &[]), Ends(8));
+        assert_eq!(bad_return(State, frame, segv, &[11, 4], &[]), Ends(4));
+        assert_eq!(bad_return(State, frame, segv, &[11, 15], &[]), Ends(11));
+        // Not after one that has a handler, or that stays blocked.
+        assert_eq!(bad_return(State, frame, segv, &[11, 8], &[8]), Ends(11));
+        assert_eq!(bad_return(State, frame | 1 << 7, segv, &[11, 8], &[]), Ends(11));
+        assert_eq!(bad_return(Gone(24), frame, segv, &[11, 8], &[]), Ends(11));
     }
     // Nor as Linux, which restores an instruction pointer that is no
     // canonical address, takes the signals that wait and lets the return
@@ -1012,7 +1026,13 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
     assert_eq!(bad_return(Address, SEGV, HANDLER, &[], &[]), Ends(11));
     assert_eq!(bad_return(Address, SEGV, 0, &[8], &[]), Ends(11));
     assert_eq!(bad_return(Address, SEGV, 0, &[15], &[]), Ends(11));
-    assert_eq!(bad_return(Address, 0, HANDLER, &[11], &[]), Ends(11));
+    assert_eq!(bad_return(Address, SEGV, 0, &[11, 8], &[]), Ends(8));
+    // The one that waits is taken by its handler, with the thread's
+    // registers.
+    assert!(matches!(
+        bad_return(Address, 0, HANDLER, &[11], &[]),
+        Handler(-6, true, at) if at != 1 << 63
+    ));
     assert_eq!(bad_return(Address, SEGV, 0, &[11], &[]), Ends(11));
     // A floating-point state that cannot be read in a frame whose cs does
     // not load either (not a guest row): no register of it is restored.
@@ -1021,6 +1041,81 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
         bad_return(Spoilt::Segment, 0, HANDLER, &[], &[]),
         Handler(0x80, true, at) if at != 0x400000
     ));
+}
+/// A SIGSEGV that waits as a frame cannot be restored is left to be taken
+/// only where it is the next the thread takes: not with a tracer, not where
+/// it is a timer's, not behind a signal the thread takes first, and the
+/// init of a PID namespace ends by SIGSEGV, not by a signal it would drop.
+/// Held, it stays the next and ends the process once blocked or ignored.
+#[test]
+fn a_bad_frame_with_a_sigsegv_that_waits_ends_the_process_where_it_may_not_be_taken() {
+    use signals::{BadFrame, PendingSignal, bad_frame};
+    let action = |handler| SignalAction {
+        handler,
+        flags: 0,
+        restorer: 0x400200,
+        mask: 0,
+    };
+    let thread = |waits: &[PendingSignal], segv: u64, mask: u64| {
+        let mut f = signal_fixture();
+        f.thread.state.signal_actions.insert(11, action(segv));
+        f.thread.state.signal_mask = mask;
+        for signal in waits {
+            signals::queue(&mut f.thread.state, signal.clone());
+        }
+        f
+    };
+    let own = |number| PendingSignal::thread(number, -6);
+    let f = thread(&[], 0x400300, 0);
+    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Forced);
+    let f = thread(&[own(11)], 0x400300, 0);
+    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Waiting);
+    assert_eq!(bad_frame(&f.thread.state, false, true), BadFrame::Waiting);
+    assert_eq!(bad_frame(&f.thread.state, true, false), BadFrame::Ends(11));
+    // One for the process is not the thread's own.
+    let f = thread(&[PendingSignal::user(11, 0)], 0x400300, 0);
+    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Forced);
+    // A timer's.
+    let timer_s = PendingSignal {
+        interval: true,
+        ..own(11)
+    };
+    let f = thread(&[timer_s], 0x400300, 0);
+    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Ends(11));
+    // SIGKILL is taken before it, and before a SIGFPE.
+    let f = thread(&[own(11), PendingSignal::user(9, 0)], 0x400300, 0);
+    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Ends(11));
+    let f = thread(&[own(11), own(8), PendingSignal::user(9, 0)], 0, 0);
+    assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Ends(11));
+    // Held, it goes before a SIGFPE that comes later, with the siginfo it
+    // had, and though blocked since.
+    let mut f = thread(&[own(11)], 0x400300, 0);
+    let before = signals::siginfo(&f.thread.state, &f.thread.state.pending[0]);
+    signals::hold(&mut f.thread.state);
+    signals::queue(&mut f.thread.state, own(8));
+    f.thread.state.signal_mask = 1 << 10;
+    let next = signals::next_pending(&f.thread.state, false).unwrap();
+    let held = &f.thread.state.pending[next];
+    assert_eq!((held.number, held.synchronous), (11, true));
+    assert_eq!(signals::siginfo(&f.thread.state, held), before);
+    // So the process ends, as by a forced signal.
+    assert_eq!(
+        f.kernel.checkpoint(&mut f.thread, &f.mem),
+        Next::Exit(ExitStatus::Signaled(11))
+    );
+    // A SIGFPE with no action ends the process first, but not its init.
+    for segv in [0, 1, 0x400300] {
+        for mask in [0, 1 << 10] {
+            let f = thread(&[own(11), own(8)], segv, mask);
+            assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Ends(8));
+            assert_eq!(bad_frame(&f.thread.state, false, true), BadFrame::Ends(11));
+            assert_eq!(bad_frame(&f.thread.state, true, false), BadFrame::Ends(11));
+            // An ignored one would be dropped first: as before.
+            let mut f = thread(&[own(11), own(8)], segv, mask);
+            f.thread.state.signal_actions.insert(8, action(1));
+            assert_eq!(bad_frame(&f.thread.state, false, false), BadFrame::Ends(11));
+        }
+    }
 }
 #[test]
 fn modify_ldt_reloads_ds_and_es_that_name_the_table() {

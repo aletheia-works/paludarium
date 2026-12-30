@@ -998,7 +998,7 @@ pub(crate) fn install(
 ///
 /// A frame that was read gives the thread its mask also where the rest
 /// cannot be restored (`Err`), as Linux takes the mask first: the SIGSEGV
-/// that follows ([`forces_bad_frame`]) finds the signals that mask lets
+/// that follows ([`bad_frame`]) finds the signals that mask lets
 /// through. A floating-point state that cannot be read leaves the frame's
 /// registers restored, unless the return to them would fault on its cs or
 /// ss. A call that fails gives 0, as the frame of
@@ -1024,18 +1024,119 @@ pub(crate) fn restore(
     }
     restored
 }
-/// Whether the SIGSEGV of a signal frame that could not be restored is
-/// forced on the thread as Linux's `force_sig` does it: from the kernel
+/// What becomes of a signal frame that could not be restored ([`bad_frame`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BadFrame {
+    /// SIGSEGV is forced on the thread ([`crate::rseq::forced_sigsegv`]).
+    Forced,
+    /// The SIGSEGV that waits for the thread is the one it gets.
+    Waiting,
+    /// The process ends by this signal.
+    Ends(i32),
+}
+/// What a signal frame that could not be restored leads to, in a thread
+/// that a tracer follows (`traced`) or not, of a process that is the init
+/// of its PID namespace (`init`) or not.
+///
+/// Linux forces SIGSEGV on the thread (`force_sig`): from the kernel
 /// (`SI_KERNEL`), ahead of the signals that wait, and fatal where the
-/// thread blocks or ignores it ([`crate::rseq::forced_sigsegv`]). Not where
-/// a SIGSEGV waits for the thread already: Linux lets that one take the
-/// forced one in, in its own turn among the others, and here the process
-/// ends at once.
-pub(crate) fn forces_bad_frame(process: &ThreadState) -> bool {
-    !process
+/// thread blocks or ignores it. Where a SIGSEGV waits for the thread
+/// already, that one takes the forced one in and goes in its own turn
+/// among the others. So one the thread has a handler for and does not
+/// block is taken as any signal is, and one it blocks, ignores or has no
+/// handler for ends the process, unless a SIGILL, SIGTRAP, SIGBUS or SIGFPE
+/// that waits for the thread ends it first.
+///
+/// Only what this look can decide is done so: the SIGSEGV that waits is
+/// the next signal the thread takes ([`hold`] then keeps it so), or the
+/// first of those four is one with no action, which ends the process. In
+/// every other case the process ends by SIGSEGV at once, which is not
+/// always as Linux: with a tracer, where the SIGSEGV that waits is a
+/// timer's (it may be dropped as it is taken), in the init of a PID
+/// namespace before a signal with no action, where one of the four has a
+/// handler, whose frame Linux would set up first, or is ignored, and where
+/// a SIGKILL or a fault's signal waits as well.
+pub(crate) fn bad_frame(process: &ThreadState, traced: bool, init: bool) -> BadFrame {
+    use paludarium_types::signal::SIGSEGV;
+    let own =
+        |s: &PendingSignal, number: i32| s.number == number && s.target == PendingTarget::Thread;
+    if !process.pending.iter().any(|s| own(s, SIGSEGV)) {
+        return BadFrame::Forced;
+    }
+    let ends = BadFrame::Ends(SIGSEGV);
+    if traced
+        || process
+            .pending
+            .iter()
+            .any(|s| own(s, SIGSEGV) && s.is_a_timer_s() || s.number == 9 || s.synchronous)
+    {
+        return ends;
+    }
+    let blocked = |number: i32| process.signal_mask & (1u64 << (number - 1)) != 0;
+    let handler = |number: i32| {
+        process
+            .signal_actions
+            .get(&number)
+            .map_or(0, |action| action.handler)
+    };
+    // Those `next_pending` gives before a SIGSEGV of the thread's own.
+    let first = [4, 5, 7, 8]
+        .into_iter()
+        .find(|&number| !blocked(number) && process.pending.iter().any(|s| own(s, number)));
+    match first {
+        Some(number) => {
+            let timer_s = process
+                .pending
+                .iter()
+                .any(|s| own(s, number) && s.is_a_timer_s());
+            if handler(number) == 0 && !timer_s && !init {
+                BadFrame::Ends(number)
+            } else {
+                ends
+            }
+        }
+        None if !blocked(SIGSEGV) && handler(SIGSEGV) > 1 => {
+            match next_pending(process, false).map(|index| &process.pending[index]) {
+                Some(next) if own(next, SIGSEGV) => BadFrame::Waiting,
+                _ => ends,
+            }
+        }
+        None => ends,
+    }
+}
+/// Makes the SIGSEGV that waits for the thread the one a bad frame forced
+/// ([`BadFrame::Waiting`]): it keeps its place in the queue and the
+/// siginfo it came with, and is from now taken before any signal that
+/// comes later, and ends the process if the thread blocks or ignores it by
+/// then, as a forced signal does. A `sigaction` of another thread that
+/// ignores SIGSEGV meanwhile discards it like any signal that waits.
+pub(crate) fn hold(process: &mut ThreadState) {
+    use paludarium_types::signal::SIGSEGV;
+    let found = process
         .pending
         .iter()
-        .any(|s| s.number == paludarium_types::signal::SIGSEGV && s.target == PendingTarget::Thread)
+        .position(|s| s.number == SIGSEGV && s.target == PendingTarget::Thread);
+    if let Some(index) = found {
+        let info = siginfo(process, &process.pending[index]);
+        process.pending.change(|pending| {
+            let signal = &mut pending[index];
+            if signal.queued.is_none() {
+                let mut queued = [0; 48];
+                queued.copy_from_slice(&info[..48]);
+                signal.queued = Some(queued);
+            }
+            signal.synchronous = true;
+        });
+    }
+}
+/// The siginfo of the signal `number` that waits for the thread, which a
+/// process a bad frame ends by it ([`BadFrame::Ends`]) is ended with.
+pub(crate) fn own_siginfo(process: &ThreadState, number: i32) -> Option<[u8; 128]> {
+    process
+        .pending
+        .iter()
+        .find(|s| s.number == number && s.target == PendingTarget::Thread && !s.is_a_timer_s())
+        .map(|signal| siginfo(process, signal))
 }
 /// [`restore`], of the frame `b`.
 fn restore_read(

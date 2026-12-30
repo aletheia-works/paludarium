@@ -17,7 +17,7 @@ for (const name of ["probe", "aube"]) {
   if (hash(guests[name]) !== oracle.binary_hashes[name]) throw new Error(`Guest ${name} differs from native oracle`);
 }
 const fixture = {};
-for (const [source, path] of [["app/package.json", "/package.json"], ["app/filedep/package.json", "/filedep/package.json"], ["outside/linked/package.json", "/outside/linked/package.json"]]) fixture[path] = new Uint8Array(await readFile(resolve("tests/guests/programs/fixtures", source)));
+for (const [source, path] of [["app/package.json", "/package.json"], ["app/filedep/package.json", "/filedep/package.json"], ["outside/linked/package.json", "/outside/linked/package.json"], ["outside/ca-certificates.pem", "/outside/ca-certificates.pem"]]) fixture[path] = new Uint8Array(await readFile(resolve("tests/guests/programs/fixtures", source)));
 const config = JSON.parse(await readFile("tests/guests/programs/cases.json", "utf8"));
 const report = { schema: 1, baseline: true, module_sha256: hash(await readFile(modulePath)), oracle_sha256: hash(await readFile(oraclePath)), guest_hashes: oracle.binary_hashes, rows: {}, gaps: ["current config_file has no 0644 mode override", "current run has no persistent filesystem borrow", "current wasm spawn and ticket wait return ENOSYS"] };
 await mkdir(outputDirectory, { recursive: true });

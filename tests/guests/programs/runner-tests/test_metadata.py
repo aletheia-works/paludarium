@@ -28,6 +28,7 @@ class MetadataTests(unittest.TestCase):
                 "/package.json": 0o644,
                 "/filedep/package.json": 0o644,
                 "/outside/linked/package.json": 0o644,
+                "/outside/ca-certificates.pem": 0o644,
             },
         )
 
@@ -50,7 +51,7 @@ class MetadataTests(unittest.TestCase):
         generated = self.fixture / "app/node_modules/package/package.json"
         generated.parent.mkdir(parents=True)
         generated.write_text("{}")
-        self.assertEqual(len(metadata.fixture_inputs(self.fixture)), 3)
+        self.assertEqual(len(metadata.fixture_inputs(self.fixture)), 4)
 
     def test_native_child_retains_regular_type_bits(self):
         stream = io.StringIO()

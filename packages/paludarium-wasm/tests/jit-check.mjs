@@ -3,6 +3,7 @@ import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
+import { FIXTURE_FILES } from "./wasm-contract.mjs";
 import { runBrowser } from "./wasm-browser-driver.mjs";
 import { runJitSuite } from "./jit-suite.mjs";
 import { createJitHandler } from "./jit-http.mjs";
@@ -17,7 +18,7 @@ if (hash(probe) !== oracle.binary_hashes.probe || hash(aube) !== oracle.binary_h
 const coreutilsCases = JSON.parse(await readFile("tests/guests/programs/coreutils-cases.json", "utf8")).cases, coreutilsFixture = await readCoreutilsFixture();
 const ripgrepCases = JSON.parse(await readFile("tests/guests/programs/ripgrep-cases.json", "utf8")).cases;
 const fixtures = {};
-for (const name of ["app/package.json", "app/filedep/package.json", "outside/linked/package.json"]) fixtures[name] = new Uint8Array(await readFile("tests/guests/programs/fixtures/" + name));
+for (const name of FIXTURE_FILES) fixtures[name] = new Uint8Array(await readFile("tests/guests/programs/fixtures/" + name));
 const input = { oracle, config: oracle.case_config, probe: new Uint8Array(probe), aube: new Uint8Array(aube), ripgrep: new Uint8Array(ripgrep), ripgrepCases, coreutils: new Uint8Array(coreutils), coreutilsCases, coreutilsFixture, fixtures };
 if (!input.config) throw new Error("Exact fresh native case config missing");
 const report = { schema: 1, environment, module_sha256: hash(await readFile(modulePath)), oracle_sha256: hash(rawOracle),

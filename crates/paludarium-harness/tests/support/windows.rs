@@ -126,12 +126,13 @@ pub fn operation() {
     }));
     let fixture_modes = if std::env::var_os("PALUDARIUM_WINDOWS_MOUNTED").is_some() {
         let fixture = PathBuf::from(std::env::var_os("PALUDARIUM_WINDOWS_FIXTURE").unwrap());
-        // The files the operation lists, or else aube's three package.json files.
+        // The files the operation lists, or else aube's four input files.
         let listed =
             std::fs::read_to_string(directory.join("fixture-files")).unwrap_or_else(|_| {
                 "app/package.json\t/package.json\n\
              app/filedep/package.json\t/filedep/package.json\n\
-             outside/linked/package.json\t/outside/linked/package.json\n"
+             outside/linked/package.json\t/outside/linked/package.json\n\
+             outside/ca-certificates.pem\t/outside/ca-certificates.pem\n"
                     .to_owned()
             });
         listed

@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { createPaludarium } from "../index.mjs";
-import { validateOracle } from "./wasm-contract.mjs";
+import { FIXTURE_FILES, validateOracle } from "./wasm-contract.mjs";
 import { compare, observeCoreutils, observeProgram, observeRipgrep, probeCases } from "./wasm-programs.mjs";
 import { readCoreutilsFixture } from "./coreutils-fixture.mjs";
 import { compareFilesystem } from "./wasm-filesystem.mjs";
@@ -35,7 +35,7 @@ if (slice !== "--probe-only") {
   const ripgrep = new Uint8Array(await readFile(resolve(guestDirectory, "ripgrep")));
   if (hash(ripgrep) !== oracle.ripgrep?.binary_sha256) throw new Error("ripgrep differs from fresh native binary");
   const ripgrepCases = JSON.parse(await readFile("tests/guests/programs/ripgrep-cases.json", "utf8")).cases, fixtures = {};
-  for (const relative of ["app/package.json", "app/filedep/package.json", "outside/linked/package.json"]) fixtures[relative] = new Uint8Array(await readFile("tests/guests/programs/fixtures/" + relative));
+  for (const relative of FIXTURE_FILES) fixtures[relative] = new Uint8Array(await readFile("tests/guests/programs/fixtures/" + relative));
   report.ripgrep = await observeRipgrep(() => createPaludarium({ wasmUrl: pathToFileURL(resolve(modulePath)) }), { ripgrep, cases: ripgrepCases, oracle, fixtures, onRow: async (name, row) => {
     report.ripgrep = { ...report.ripgrep, [name]: row }; await persist(); console.log(JSON.stringify({ name: "ripgrep-" + name, exit: row.exit, pass: row.pass, timed_out: row.timed_out, errors: row.errors }));
   } });
@@ -52,7 +52,7 @@ if (slice !== "--probe-only") {
   const fixtureRoot = oracle.fixture_root + "/fixture", cwd = fixtureRoot + "/app";
   files[environment.HOME + "/.keep"] = new Uint8Array();
   files[environment.TMPDIR + "/.keep"] = new Uint8Array();
-  for (const relative of ["app/package.json", "app/filedep/package.json", "outside/linked/package.json"]) {
+  for (const relative of FIXTURE_FILES) {
     const path = fixtureRoot + "/" + relative;
     files[path] = new Uint8Array(await readFile("tests/guests/programs/fixtures/" + relative)); fileModes[path] = 0o644;
   }

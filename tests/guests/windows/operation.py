@@ -32,7 +32,7 @@ def operation(
         (directory / "stdin").write_bytes(stdin)
     if fixture is not None and mounted and inputs is not fixture_inputs:
         # The files whose modes the Rust side reads back on a mounted fixture;
-        # without this list it reads aube's three package.json files.
+        # without this list it reads aube's four input files.
         (directory / "fixture-files").write_text(
             "".join(source + "\t" + guest + "\n" for source, guest in fixture_files(fixture)),
             encoding="utf-8",

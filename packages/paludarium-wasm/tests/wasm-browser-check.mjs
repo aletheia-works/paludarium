@@ -4,6 +4,7 @@ import { resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { runBrowser } from "./wasm-browser-driver.mjs";
 import { readCoreutilsFixture } from "./coreutils-fixture.mjs";
+import { FIXTURE_FILES } from "./wasm-contract.mjs";
 import { serveInputs } from "./wasm-browser-guests.mjs";
 const [browser, modulePath, oraclePath, guestDirectory, outputDirectory] = process.argv.slice(2);
 if (!outputDirectory) throw new Error("usage: wasm-browser-check.mjs browser module oracle guests output");
@@ -15,7 +16,7 @@ const coreutilsCases = JSON.parse(await readFile("tests/guests/programs/coreutil
 const coreutilsFixture = Object.fromEntries(Object.entries(await readCoreutilsFixture()).map(([path, bytes]) => [path, encode(bytes)]));
 const ripgrepCases = JSON.parse(await readFile("tests/guests/programs/ripgrep-cases.json", "utf8")).cases;
 const fixtures = {};
-for (const path of ["app/package.json", "app/filedep/package.json", "outside/linked/package.json"]) fixtures[path] = encode(await readFile("tests/guests/programs/fixtures/" + path));
+for (const path of FIXTURE_FILES) fixtures[path] = encode(await readFile("tests/guests/programs/fixtures/" + path));
 // The guests are served raw at /guest/<name>; input.json keeps the oracle, the configs and the fixtures.
 const guests = { probe, aube, ripgrep, coreutils };
 const input = Buffer.from(JSON.stringify({ oracle, config: oracle.case_config ?? JSON.parse(await readFile("tests/guests/programs/cases.json", "utf8")), ripgrepCases, coreutilsCases, coreutilsFixture, fixtures }));

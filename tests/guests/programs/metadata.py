@@ -20,9 +20,10 @@ def fixture_inputs(directory):
         ("app/package.json", "/package.json"),
         ("app/filedep/package.json", "/filedep/package.json"),
         ("outside/linked/package.json", "/outside/linked/package.json"),
+        ("outside/ca-certificates.pem", "/outside/ca-certificates.pem"),
     ]:
         result[guest] = stat.S_IMODE((directory / source).stat().st_mode)
-    if len(result) != 3 or any(mode != 0o644 for mode in result.values()):
+    if len(result) != 4 or any(mode != 0o644 for mode in result.values()):
         raise ValueError("fixture metadata changed from native 0644 inputs")
     return result
 

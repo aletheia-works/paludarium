@@ -82,6 +82,10 @@ def observe(guests, output, config, *, extra_snapshot=None, prepare_fixture=None
             (output / "observations.json").write_text(json.dumps(observations, indent=2) + "\n")
             if row["exit"] != 0 or row["timed_out"]:
                 raise ValueError("native aube failed: " + case["name"])
+            # aube prints this as often as it finds no certificates to keep,
+            # which differs from run to run, so a row with it compares nothing.
+            if "WARN_AUBE_BUNDLED_ROOTS_FALLBACK" in row["stderr"]:
+                raise ValueError("native aube did not load SSL_CERT_FILE: " + case["name"])
         observations["native_complete"] = True
         (output / "observations.json").write_text(json.dumps(observations, indent=2) + "\n")
     print(

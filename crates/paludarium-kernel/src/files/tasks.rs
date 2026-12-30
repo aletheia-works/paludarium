@@ -2318,11 +2318,6 @@ pub(super) fn link(task: &Task, entry: TaskEntry) -> Option<Result<Vec<u8>, Errn
     };
     Some(target.ok_or(Errno::ENOENT))
 }
-/// The mount the task's working directory, for `cwd`, or its root, for
-/// `root`, is on ([`super::FilesView::on_mount`]).
-pub(super) fn on_mount(task: &Task, entry: TaskEntry) -> super::OnMount {
-    task.public.files.on_mount(entry == TaskEntry::Root)
-}
 /// Whether the task's working directory, for `cwd`, or its root, for
 /// `root`, left its mount, which `readlink` then reads as `/`.
 pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {

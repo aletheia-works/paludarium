@@ -731,17 +731,6 @@ struct OnMounts {
     cwd: Option<u64>,
     root: Option<u64>,
 }
-/// The mount a working directory or a root is on ([`OnMounts`]), for what it
-/// says now.
-pub(crate) enum OnMount {
-    /// Nothing told which it is: its path names it.
-    Untold,
-    /// The namespace has it no longer, or not yet: an unmount that keeps it
-    /// for who is on it, or a change of namespace, is on its way.
-    Gone,
-    /// The mount, wherever it is now.
-    Known(paludarium_vfs::HeldMount),
-}
 /// The mounts a process sees ([`FilesView::mount_view`]).
 pub(crate) struct MountView {
     /// The filesystem of its mount namespace, from its root.
@@ -820,22 +809,6 @@ impl FilesView {
     pub(crate) fn cwd(&self) -> Option<Vec<u8>> {
         let cwd = self.cwd.upgrade()?;
         Some(cwd.lock().unwrap_or_else(PoisonError::into_inner).clone())
-    }
-    /// The mount the working directory, or with `root` the root, is on
-    /// ([`OnMount`]).
-    pub(crate) fn on_mount(&self, root: bool) -> OnMount {
-        let (of_root, of_cwd) = self.on_mounts();
-        self.mount_of(if root { of_root } else { of_cwd })
-    }
-    /// The mount of this namespace whose unique ID is `unique`, as one of
-    /// [`OnMounts`].
-    fn mount_of(&self, unique: Option<u64>) -> OnMount {
-        let (Some(unique), Some(view)) = (unique, self.mount_view()) else {
-            return OnMount::Untold;
-        };
-        view.table
-            .mount_held(unique)
-            .map_or(OnMount::Gone, OnMount::Known)
     }
     /// The unique IDs of the mounts the root and the working directory are
     /// on ([`OnMounts`]).
@@ -1534,13 +1507,7 @@ impl Files {
                 drop(last);
             }
         } else {
-            // On the copy of the mount it was on, whatever covers that.
-            let on = self.on.lock().unwrap_or_else(PoisonError::into_inner).root;
-            let copy = on.and_then(|on| table.copy_of(on));
             let _ = self.set_root(root);
-            if let Some(copy) = copy {
-                self.on.lock().unwrap_or_else(PoisonError::into_inner).root = Some(copy.unique());
-            }
         }
         let cwd = self
             .cwd
@@ -2899,8 +2866,6 @@ impl Files {
         let _setting = self.caches.setting_path();
         let _entering = self.entering();
         *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        self.on.lock().unwrap_or_else(PoisonError::into_inner).root =
-            self.machine_fs().mount_unique(b"/");
         self.starts_changed();
         self.failfs
             .lock()
@@ -5484,64 +5449,40 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // follows asks the file this look gave, by its own status. One that has
     // none (its task is gone) is asked by the link, as before.
     let mut by_held = held.is_some();
-    let mut place = None;
-    let mut on = OnMount::Untold;
     if follow {
         held = linked_descriptor(c, &at)?;
         if let Some(now) = held.as_ref().and_then(|d| descriptor_stat(c, d).ok()) {
             stat = now;
             by_held = true;
         }
-        // Only `X_OK` and `W_OK` ask the mount.
-        if held.is_none() && mode & 3 != 0 && Generated::of(&at).in_proc() {
-            let found = mount_link(c, &at)?;
-            // What the link led to for the mode may be another file by now:
-            // the mount found is asked only if the link still leads to it.
-            let still = || -> Result<bool, Errno> {
-                let again = generated_stat(c, &at, follow)?;
-                Ok(again.is_some_and(|(again, ..)| {
-                    (again.inode, again.mode, again.uid, again.gid)
-                        == (stat.inode, stat.mode, stat.uid, stat.gid)
-                }))
-            };
-            match found {
-                MountLink::None => {}
-                _ if !still()? => {}
-                MountLink::Mapped(d) => {
-                    held = Some(d);
-                    by_held = true;
-                }
-                MountLink::On(path, mount) => {
-                    place = Some(Route::from_root(path));
-                    on = mount;
-                }
-            }
+        // Only `X_OK` and `W_OK` ask the mount of a mapping's file, and its
+        // mode with it: the range may be of another file than a moment ago.
+        if held.is_none()
+            && mode & 3 != 0
+            && Generated::of(&at).in_proc()
+            && let Some(d) = mapped_link(c, &at)?
+        {
+            stat = descriptor_stat(c, &d)?;
+            held = Some(d);
+            by_held = true;
         }
     }
-    // The mount asked is the one of the file a link of `/proc` leads to, not
-    // `/proc`'s.
-    let place = place.as_ref().unwrap_or(&at);
-    // Executing a regular file on a `noexec` mount (`path_noexec`).
+    // Executing a regular file on a `noexec` mount (`path_noexec`): the
+    // mount of the file a link of `/proc` leads to, not `/proc`'s.
     if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 {
         let refused = match &held {
             Some(d) => runs_nothing(c.files, &*d.file, &Route::from_root(&d.path[..])),
-            None => mount_says(c.files, place, ST_NOEXEC),
+            None => mount_says(c.files, &at, ST_NOEXEC),
         };
         if refused {
             return Err(Errno::EACCES);
         }
     }
-    // Writing on a read-only file system is refused before the mode is asked.
-    // The superblock is the one of the mount the link leads to, where that is
-    // known, in another mount namespace or below another mount too.
-    let superblock = match (&held, &on) {
-        _ if mode & 2 == 0 => None,
-        (Some(d), _) => crate::permissions::held_superblock_read_only(d),
-        (None, OnMount::Known(mount)) => Some(mount.read_only().superblock),
-        // What the mount said is not known: nothing refuses, as nothing did
-        // before the mount was asked.
-        (None, OnMount::Gone) => Some(false),
-        (None, OnMount::Untold) => None,
+    // Writing on a read-only file system is refused before the mode is asked:
+    // the superblock of the mount the file was opened on, where it knows.
+    let superblock = match &held {
+        Some(d) if mode & 2 != 0 => crate::permissions::held_superblock_read_only(d),
+        _ => None,
     };
     let kept = matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000);
     match superblock {
@@ -5555,7 +5496,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
                 }),
                 None => None,
             };
-            let named = named.as_ref().unwrap_or(place);
+            let named = named.as_ref().unwrap_or(&at);
             crate::permissions::superblock_writable(c.files, named, follow, &stat)?;
         }
         None => {}
@@ -5585,80 +5526,30 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
-        match (held.as_ref().filter(|_| by_held), &on) {
-            (Some(d), _) => crate::permissions::want_write_opened(c.files, d)?,
-            (None, OnMount::Known(mount)) if mount.read_only().mount => {
-                return Err(Errno(30)); // EROFS
-            }
-            (None, OnMount::Known(_) | OnMount::Gone) => {}
-            (None, OnMount::Untold) => crate::permissions::want_write(c.files, place, follow)?,
+        match held.as_ref().filter(|_| by_held) {
+            Some(d) => crate::permissions::want_write_opened(c.files, d)?,
+            None => crate::permissions::want_write(c.files, &at, follow)?,
         }
     }
     Ok(0)
 }
-/// What a link of a process's `/proc` directory that is no descriptor's leads
-/// to, for what the mount there says.
-enum MountLink {
-    /// The file of a mapping (`map_files`).
-    Mapped(Descriptor),
-    /// Where `exe`, `cwd` or `root` leads, and for the two directories the
-    /// mount each is on, which the path may name no longer.
-    On(Vec<u8>, OnMount),
-    /// It is no such link, or is one of a directory that left its mount, or
-    /// of a mapping whose file is on no mount of a namespace (a memfd).
-    None,
-}
-/// The [`MountLink`] at `path`, for a caller that may follow it.
-fn mount_link(c: &Context<'_>, path: &[u8]) -> Result<MountLink, Errno> {
-    use crate::proc::{OwnEntry, TaskEntry};
-    match own_entry(c, path) {
-        Some(entry @ (OwnEntry::Exe | OwnEntry::Cwd | OwnEntry::Root)) => {
-            if own_left(c, entry) {
-                return Ok(MountLink::None);
-            }
-            let target = own_link(c, entry).ok_or(Errno::ENOENT)?;
-            let on = match entry {
-                OwnEntry::Exe => OnMount::Untold,
-                // The mount of the moment the call read the path at.
-                OwnEntry::Cwd => c.files.view().mount_of(c.files.current_cwd().on),
-                _ => c.files.view().on_mount(true),
-            };
-            return Ok(MountLink::On(target, on));
-        }
-        Some(_) => return Ok(MountLink::None),
-        None => {}
-    }
+/// The file of the mapping that the link of `map_files` at `path` leads to,
+/// for a caller that may follow it, to ask its mount: none for another path,
+/// and for a mapping whose file is on no mount of a namespace (a memfd),
+/// whose name is no path's.
+fn mapped_link(c: &Context<'_>, path: &[u8]) -> Result<Option<Descriptor>, Errno> {
     let Some(path) = task_path(c, path) else {
-        return Ok(MountLink::None);
+        return Ok(None);
     };
-    match path.entry {
-        TaskEntry::MappedFile(start, end) => {
-            let task = tasks::find(c, &path)?;
-            tasks::check(c, &task, path.entry)?;
-            tasks::may_follow_mapped(c)?;
-            let vma = tasks::mapped_file(&task, start, end).ok_or(Errno::ENOENT)?;
-            let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
-            // One that knows no mount has a name that is no path's.
-            Ok(match d.file.mount_flags() {
-                Some(_) => MountLink::Mapped(d),
-                None => MountLink::None,
-            })
-        }
-        TaskEntry::Exe | TaskEntry::Cwd | TaskEntry::Root => {
-            let task = tasks::find(c, &path)?;
-            if tasks::left(&task, path.entry) {
-                return Ok(MountLink::None);
-            }
-            let target = tasks::link(&task, path.entry).ok_or(Errno::ENOENT)?;
-            tasks::check(c, &task, path.entry)?;
-            let on = match path.entry {
-                TaskEntry::Exe => OnMount::Untold,
-                entry => tasks::on_mount(&task, entry),
-            };
-            target.map(|target| MountLink::On(target, on))
-        }
-        _ => Ok(MountLink::None),
-    }
+    let crate::proc::TaskEntry::MappedFile(start, end) = path.entry else {
+        return Ok(None);
+    };
+    let task = tasks::find(c, &path)?;
+    tasks::check(c, &task, path.entry)?;
+    tasks::may_follow_mapped(c)?;
+    let vma = tasks::mapped_file(&task, start, end).ok_or(Errno::ENOENT)?;
+    let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
+    Ok(Some(d).filter(|d| d.file.mount_flags().is_some()))
 }
 /// What `statfs` reports for a pipe, a socket, /proc or a terminal: an
 /// empty pseudo filesystem of type `kind`, with the page as its block, as

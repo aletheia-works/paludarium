@@ -567,10 +567,11 @@ still follow 7.0 and are moving to master
   Linux asks the one it was run from. So once a mount covers that path, or the
   program's mount is detached, `statfs` may describe another file system, and
   an exec may be refused for the `noexec` of a bind mount of the same file.
-  `access` asks the mount the program's file was opened on, and the path's
-  only for a program whose file did not open. The mount ID `statx` gives a program run through a bind mount is
-  that of the first mount of its file system, and `statx` gives neither the
-  file's inode flags nor whether it is a mount's root. Landlock checks an
+  `access` asks the mount the program's file was opened on, and none for a
+  program whose file did not open. The mount ID `statx` gives a program run
+  through a bind mount is that of the first mount of its file system, and
+  `statx` gives neither the file's inode flags nor whether it is a mount's
+  root. Landlock checks an
   open by the link, as by one in `/proc/<pid>/fd`, at the link in `/proc`, not
   at the file. On a host other than Linux, an open by the link of a program in
   a host folder that no name shows any more is `ENXIO`. These are being
@@ -2556,8 +2557,10 @@ still follow 7.0 and are moving to master
   A descriptor that an open through the `cwd` or `root` link of a process's
   `/proc` directory gives is on the mount its path names now, where on Linux
   it is on the mount that directory is on: so with another mount on that
-  place since, or for a process in another mount namespace, `access` by the
-  descriptor asks another mount than `access` by the link does.
+  place since, or for a process in another mount namespace, a call by the
+  descriptor asks another mount. `access` with `W_OK` by the `cwd` or `root`
+  link itself never finds a mount read-only (`EROFS`), where Linux asks the
+  mount the directory is on. These are being implemented.
   A change of the extended attributes, `truncate` or an exec by a link in
   `/proc/self/fd` to a file that still has a name there finds the mount by the
   path the file was opened at, or by where it now is, so a remount or a mount on

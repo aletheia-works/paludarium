@@ -858,7 +858,6 @@ fn access_goes_by_the_mount_a_link_leads_to() {
                 ("exe".to_owned(), true),
                 (format!("fd/{held}"), true),
                 (format!("map_files/{mapped:x}-{:x}", mapped + 0x1000), true),
-                ("cwd".to_owned(), false),
             ] {
                 let path = format!("/proc/{of}/{name}");
                 let runs = if regular { runs } else { 0 };
@@ -877,13 +876,13 @@ fn access_goes_by_the_mount_a_link_leads_to() {
     assert_eq!(e.mount("/tmp/m", 0x21), 0);
     assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
     assert_eq!(e.call(PRCTL, [4, 1, 0, 0, 0]), 0);
-    for path in ["/tmp/m/f", "/proc/self/exe", "/proc/self/cwd"] {
+    for path in ["/tmp/m/f", "/proc/self/exe"] {
         assert_eq!(e.on(ACCESS, path, [3, 0]), -30, "{path}");
     }
 }
-/// The mount asked is the one the directory or the file is on, where the
-/// link's path names another by now: a mount put on it since, and the same
-/// place in another mount namespace.
+/// The mount asked is the one the file was opened on, where its path names
+/// another by now: a mount put on it since, and the same place in another
+/// mount namespace.
 #[test]
 fn access_goes_by_that_mount_below_another_and_in_another_namespace() {
     const CHDIR: u64 = 80;
@@ -893,7 +892,7 @@ fn access_goes_by_that_mount_below_another_and_in_another_namespace() {
     let mut e = Env::new();
     assert_eq!(e.on(CHDIR, "/tmp/m", [0, 0]), 0);
     let held = open(&mut e, "/tmp/m/f", 0);
-    let links = |of: &str, fd: u64| [format!("/proc/{of}/cwd"), format!("/proc/{of}/fd/{fd}")];
+    let links = |of: &str, fd: u64| [format!("/proc/{of}/fd/{fd}")];
     let writes = |e: &mut Env, paths: &[String], answer: i64| {
         for path in paths {
             assert_eq!(e.on(ACCESS, path, [2, 0]), answer, "{path}");
@@ -918,35 +917,6 @@ fn access_goes_by_that_mount_below_another_and_in_another_namespace() {
         writes(&mut e, &links("self", held), answers.0);
         writes(&mut e, &links(&pid.to_string(), theirs), answers.1);
     }
-}
-/// A root stays on the mount it is on as its process takes a copy of the
-/// mount namespace, with another mount on that place since; and a process
-/// that enters a mount namespace has that one's root, on its mount.
-#[test]
-fn access_by_a_root_goes_by_its_mount_in_a_new_namespace() {
-    const CHROOT: u64 = 161;
-    const UNSHARE: u64 = 272;
-    const SETNS: u64 = 308;
-    const REMOUNT: u64 = 0x1020;
-    let mut e = Env::new();
-    let (mut other, pid) = child(&mut e);
-    let root = format!("/proc/{pid}/root");
-    assert_eq!(other.on(CHROOT, "/tmp/m", [0, 0]), 0);
-    assert_eq!(e.mount("/tmp/m", 1), 0);
-    assert_eq!(e.on(ACCESS, &root, [2, 0]), 0);
-    assert_eq!(other.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
-    assert_eq!(e.on(ACCESS, &root, [2, 0]), 0);
-    // Into the first namespace again, from a root on a read-only mount.
-    let mut e = Env::new();
-    let (mut other, pid) = child(&mut e);
-    let root = format!("/proc/{pid}/root");
-    let namespace = open(&mut other, "/proc/self/ns/mnt", 0);
-    assert_eq!(other.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
-    assert_eq!(other.mount("/tmp/m", REMOUNT | 1), 0);
-    assert_eq!(other.on(CHROOT, "/tmp/m", [0, 0]), 0);
-    assert_eq!(e.on(ACCESS, &root, [2, 0]), -30);
-    assert_eq!(other.call(SETNS, [namespace, 0x2_0000, 0, 0, 0]), 0);
-    assert_eq!(e.on(ACCESS, &root, [2, 0]), 0);
 }
 /// A mapping of a memfd is on no mount of a namespace: a read-only root
 /// does not refuse to write it.

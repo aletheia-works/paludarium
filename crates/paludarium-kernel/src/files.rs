@@ -6282,10 +6282,12 @@ fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(
     Ok(())
 }
 /// The name `new`, which the caller found free (`EEXIST`), for the open
-/// file of `d`, which has none. Asked in this order, which has the first two
-/// before the third, unlike Linux: a mount that is not
-/// read-only (`EROFS`), the same mount as the file's (`EXDEV`), what is wrong
-/// with the name (`ENOENT`, `ENOTDIR`, `ENAMETOOLONG`), the right that Landlock's
+/// file of `d`, which has none. Asked in this order, which has the second
+/// before the third, unlike Linux, and the first before a name that is too
+/// long: a mount that is not read-only (`EROFS`, only where the directory is
+/// there and the name ends in no slash), the same mount as the file's
+/// (`EXDEV`), what is wrong with the name (`ENOENT`, `ENOTDIR`,
+/// `ENAMETOOLONG`), the right that Landlock's
 /// rules give to make such a file in the new directory, a directory
 /// the thread may write and search (`EACCES`), a file of status `stat` that may
 /// change (`EPERM`), then its file system, which

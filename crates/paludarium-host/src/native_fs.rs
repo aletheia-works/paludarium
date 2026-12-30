@@ -3731,10 +3731,19 @@ mod files_tests {
             uid: 1000,
             gid: 1000,
         };
+        // The directory for temporary files may give its group to this one.
+        x.fs().set_mode(b".", 0o755).unwrap();
         x.fs().mkdir(b"given", 0o755).unwrap();
         x.fs().set_owner(b"given", true, None, Some(60)).unwrap();
         x.fs().set_mode(b"given", 0o2775).unwrap();
-        for (dir, group) in [(&b"."[..], 1000), (b"given", 60)] {
+        for dir in [&b"."[..], b"given"] {
+            // A host may not let this user set the bit, or take it away.
+            let above = x.fs().metadata(dir, true).unwrap();
+            let group = if above.mode & 0o2000 == 0 {
+                1000
+            } else {
+                above.gid
+            };
             let at = |name: &str| [dir, b"/", name.as_bytes()].concat();
             let whose = |name: &str| {
                 let made = x.fs().metadata(&at(name), false).unwrap();
@@ -3746,7 +3755,10 @@ mod files_tests {
             assert_eq!(whose("dir"), (1000, group));
             x.fs().symlink_as(b"to", &at("link"), new).unwrap();
             assert_eq!(whose("link"), (1000, group));
-            if x.fs().make_fifo(&at("fifo"), new).is_ok() {
+            // Only a Linux host makes one.
+            let fifo = x.fs().make_fifo(&at("fifo"), new);
+            assert!(fifo.is_ok() || !cfg!(target_os = "linux"), "{fifo:?}");
+            if fifo.is_ok() {
                 assert_eq!(whose("fifo"), (1000, group));
             }
             // One that was there keeps its owner.
@@ -3763,6 +3775,9 @@ mod files_tests {
         x.fs().mkdir(b"d", 0o755).unwrap();
         x.fs().set_owner(b"d", true, None, Some(60)).unwrap();
         x.fs().set_mode(b"d", 0o2775).unwrap();
+        // A host may not let this user set the bit.
+        let above = x.fs().metadata(b"d", true).unwrap();
+        let group = if above.mode & 0o2000 == 0 { 1000 } else { 60 };
         let root = x.base.join("root");
         let new = New {
             mode: 0o600,
@@ -3777,10 +3792,12 @@ mod files_tests {
         });
         let file = x.fs().tmpfile(b"d", 2, new);
         super::files_tests::AFTER_TMPFILE.with(|hook| hook.borrow_mut().take());
-        let Ok(file) = file else {
-            return;
+        // A file system that makes no such file has nothing to show.
+        let file = match file {
+            Err(Errno(95)) => return,
+            file => file.unwrap(),
         };
         let made = file.stat().unwrap();
-        assert_eq!((made.uid, made.gid), (1000, 60));
+        assert_eq!((made.uid, made.gid), (1000, group));
     }
 }

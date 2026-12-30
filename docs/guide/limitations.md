@@ -2321,6 +2321,12 @@ still follow 7.0 and are moving to master
   a name after it makes a file. And an `open` of `/dev`, or of a devtmpfs mounted
   elsewhere, is `EOPNOTSUPP`, where Linux makes a file. All are being
   implemented.
+- **The first name of an unnamed file under Landlock**: in a Landlock domain,
+  `linkat` gives a file that `O_TMPFILE` made no name, with `ENOENT`, where the
+  new path has a `..` at the root of a tree that `open_tree` cloned, where the
+  full path of the new directory reaches 4096 bytes, or where a symbolic link
+  on the way is exchanged during the call. Linux gives the name. This is being
+  implemented.
 - **`OPENAT2_REGULAR` of a device with a slash after its name**: an `openat2`
   gives `ENOTDIR`, where Linux gives `EFTYPE`. This is being implemented.
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory

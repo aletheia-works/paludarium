@@ -2067,6 +2067,8 @@ static void see_leader_throttled(const uint64_t *record, void *with) {
 struct sampling_leader {
     uint64_t id;
     int samples, throttles, unthrottles, in_order, others;
+    /* Whether this try has a THROTTLE, and an UNTHROTTLE after one. */
+    int stopped, let_go;
 };
 
 static void see_sampling_leader(const uint64_t *record, void *with) {
@@ -2081,6 +2083,8 @@ static void see_sampling_leader(const uint64_t *record, void *with) {
             l->throttles++;
         else
             l->unthrottles++;
+        l->stopped |= throttle;
+        l->let_go |= !throttle && l->stopped;
     } else {
         l->others++;
     }
@@ -2196,11 +2200,12 @@ static int case_throttle(void) {
        leader's period of 500 us never passes. Its buffer gets the
        group's THROTTLE and UNTHROTTLE records and none of its samples.
        A virtual CPU that its host stops for that long between the starts
-       of the two clocks can still give the leader one, and one that misses the
-       ticks of a try leaves it throttled at its end: the UNTHROTTLE is then the
-       next try's first record. So the case takes up to 20 tries of 20 ms until
-       one shows none of its samples and an UNTHROTTLE has come; the line gives
-       the last try's samples and what all of them told of the rest. */
+       of the two clocks can still give the leader one. One that misses the
+       ticks of a try leaves it with no UNTHROTTLE after the THROTTLE, as that
+       comes only with the next try. So the case takes up to 20 tries of 20 ms
+       until one shows none of the leader's samples and an UNTHROTTLE after a
+       THROTTLE. The lines give what the last try has of these, and what all of
+       them told of the rest. */
     struct attr slow = software(0);
     slow.sample_period = 500000;
     slow.sample_type = SAMPLE_TID;
@@ -2218,8 +2223,8 @@ static int case_throttle(void) {
     if (sampled) {
         ioctl(sampling_leader, IOC_ID, &sl.id);
         uint64_t sl_tail = 0;
-        for (int tries = 0; tries == 0 || (tries < 20 && (sl.samples || !sl.unthrottles)); tries++) {
-            sl.samples = 0;
+        for (int tries = 0; tries == 0 || (tries < 20 && (sl.samples || !sl.let_go)); tries++) {
+            sl.samples = sl.stopped = sl.let_go = 0;
             ioctl(sampling_leader, IOC_ENABLE, 0);
             spin_cpu(20000000L);
             ioctl(sampling_leader, IOC_DISABLE, 0);
@@ -2231,6 +2236,7 @@ static int case_throttle(void) {
     say("sampling leader: opened %d samples %d throttled %d unthrottled %d in order %d others %d", sampled,
         sl.samples, sl.throttles > 0, sl.unthrottles > 0, sl.in_order, sl.others);
     say("sampling leader: a try with none of its samples %d", without);
+    say("sampling leader: let go within the last try %d", sl.let_go);
     say("mapped %d", mapped);
     say("group: opened %d leader stopped %d member stopped %d alone counts all %d", grouped,
         leader_stopped, member_stopped, alone_all);

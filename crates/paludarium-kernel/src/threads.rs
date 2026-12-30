@@ -4719,6 +4719,7 @@ impl Kernel {
             spawn_memory: None,
             exec_memory: None,
             exec_closes: None,
+            exec_led: None,
             vfork_release: self.vfork_release.clone(),
             vfork_wait: None,
             unimplemented: self.unimplemented.clone(),

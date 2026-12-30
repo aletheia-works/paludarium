@@ -5856,6 +5856,7 @@ impl Kernel {
             spawn_memory: child_mem,
             exec_memory: None,
             exec_closes: None,
+            exec_led: None,
             vfork_release: release.clone(),
             vfork_wait: None,
             unimplemented: self.unimplemented.clone(),
@@ -6916,8 +6917,10 @@ impl Kernel {
                 let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
                 crate::permissions::may_follow_links(c.files, creds, dir, &raw, follow)?;
             }
-            crate::files::exec_program(&c, dir, &raw, a[3])?
+            crate::files::exec_program_led(&c, dir, &raw, a[3])?
         };
+        let (program, led) = program;
+        self.exec_led = led;
         // What runs: a path's program, whose scripts are followed below, or
         // the bytes of a file only a descriptor holds (`image`), which, if a
         // script, hands over to its interpreter by path.
@@ -7261,7 +7264,10 @@ impl Kernel {
         // ` (deleted)` once its file goes.
         let program_name = match &held {
             Some(held) => held.file.name.clone(),
-            None => crate::program_name::ProgramName::of(&self.files, &loaded),
+            None => match self.exec_led.take() {
+                Some(by) => crate::program_name::ProgramName::led(&self.files, &loaded, &by),
+                None => crate::program_name::ProgramName::of(&self.files, &loaded),
+            },
         };
         let program_keep = program_name.keep(None);
         let start = StartInfo {

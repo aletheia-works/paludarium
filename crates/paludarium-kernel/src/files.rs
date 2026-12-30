@@ -5489,21 +5489,10 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
             }
         }
     }
-    // A program's `exe` link asks as before: its file is opened by its path
-    // after the exec, so it may be on another mount than the program was run
-    // from (`limitations.md`).
-    let program = follow && leads_to_program(c, &at);
     // Executing a regular file on a `noexec` mount (`path_noexec`): the
     // mount of the file a link of `/proc` leads to, not `/proc`'s.
     if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 {
         let refused = match &held {
-            Some(d) if program => {
-                let mounted_at = match descriptor_followed(c.files, d.clone())? {
-                    Followed::Path { path, .. } => path,
-                    Followed::File(d) => Route::from_root(d.path),
-                };
-                mount_says(c.files, &mounted_at, ST_NOEXEC)
-            }
             Some(d) => runs_nothing(c.files, &*d.file, &Route::from_root(&d.path[..])),
             // Not `/proc`'s, which runs nothing.
             None if unmounted => false,
@@ -5516,14 +5505,14 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // Writing on a read-only file system is refused before the mode is asked:
     // the superblock of the mount the file was opened on, where it knows.
     let superblock = match &held {
-        Some(d) if mode & 2 != 0 && !program => crate::permissions::held_superblock_read_only(d),
+        Some(d) if mode & 2 != 0 => crate::permissions::held_superblock_read_only(d),
         _ => None,
     };
     let kept = matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000);
     match superblock {
         Some(read_only) if read_only && kept => return Err(Errno(30)), // EROFS
         Some(_) => {}
-        None if mode & 2 != 0 && !program && c.files.fs().any_read_only() => {
+        None if mode & 2 != 0 && c.files.fs().any_read_only() => {
             let named = match held.clone() {
                 Some(d) => Some(match descriptor_followed(c.files, d)? {
                     Followed::Path { path, .. } => path,
@@ -5561,7 +5550,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
-        match held.as_ref().filter(|_| by_held && !program) {
+        match held.as_ref().filter(|_| by_held) {
             Some(d) => crate::permissions::may_write_opened(c.files, d)?,
             None => crate::permissions::want_write(c.files, &at, follow)?,
         }
@@ -18692,11 +18681,6 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
         _ => Ok(tasks::program(&task).ok_or(Errno::ENOENT)?.descriptor()),
     }
 }
-/// Whether `p` is the `exe` link of the caller or of another process.
-fn leads_to_program(c: &Context<'_>, p: &[u8]) -> bool {
-    matches!(own_entry(c, p), Some(crate::proc::OwnEntry::Exe))
-        || task_path(c, p).is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Exe))
-}
 /// Whether the caller may follow the link at `p` of another process's `cwd`,
 /// `root` or `exe` (`EACCES`), and whether it leads anywhere (`ENOENT`).
 fn may_follow_task_link(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
@@ -19037,15 +19021,31 @@ pub(crate) fn exec_program(
     raw: &[u8],
     flags: u64,
 ) -> Result<Program, Errno> {
+    exec_program_led(c, dir, raw, flags).map(|(program, _)| program)
+}
+/// [`exec_program`], with the descriptor that led to a program a path still
+/// names: the open file whose mount the program is run from, where the path
+/// may be on another by now.
+pub(crate) fn exec_program_led(
+    c: &Context<'_>,
+    dir: u64,
+    raw: &[u8],
+    flags: u64,
+) -> Result<(Program, Option<Descriptor>), Errno> {
+    let led = |d: Descriptor| {
+        let by = d.clone();
+        program_of(c, descriptor_followed(c.files, d)?)
+            .map(|program| (matches!(program, Program::Path(_)).then_some(by), program))
+            .map(|(by, program)| (program, by))
+    };
     if raw.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return Err(Errno::ENOENT);
         }
         if dir as i32 == -100 {
-            return Ok(Program::Path(c.files.path(dir, b".".to_vec())?));
+            return Ok((Program::Path(c.files.path(dir, b".".to_vec())?), None));
         }
-        let held = *c.files.starting_descriptor(dir)?;
-        return program_of(c, descriptor_followed(c.files, held)?);
+        return led(*c.files.starting_descriptor(dir)?);
     }
     let raw = &single_slashes(raw.to_vec());
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
@@ -19060,12 +19060,12 @@ pub(crate) fn exec_program(
         return if is_symlink(c.files, &path) {
             Err(Errno(40)) // ELOOP
         } else {
-            Ok(Program::Path(path))
+            Ok((Program::Path(path), None))
         };
     }
-    match followed(c, &path, true)? {
-        Some(target) => program_of(c, target),
-        None => Ok(Program::Path(path)),
+    match linked_descriptor(c, &path)?.inspect(enter_own) {
+        Some(d) => led(d),
+        None => Ok((Program::Path(path), None)),
     }
 }
 /// The interpreter `name` that a script or an ELF program asks for, found

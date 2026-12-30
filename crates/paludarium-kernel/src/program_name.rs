@@ -91,6 +91,30 @@ impl ProgramName {
             found: None,
         }
     }
+    /// [`Self::of`] for a program that a descriptor led exec to, whose open
+    /// file `by` is the one it runs from: on its mount, which the path may
+    /// no longer lead to.
+    pub(crate) fn led(
+        files: &crate::files::Files,
+        path: &Route,
+        by: &crate::files::Descriptor,
+    ) -> Self {
+        let mut name = Self::of(files, path);
+        let fs = files.fs();
+        let resolved = crate::files::resolved(files, path).unwrap_or_else(|| path.clone());
+        let named = fs.metadata_on(&resolved, false).ok();
+        let named = named.map(|(stat, device)| (device, stat.inode));
+        let held = by.file.stat().ok().map(|stat| {
+            let device = fs.device_at(&Route::from_root(&by.path[..]), false);
+            (device, stat.inode)
+        });
+        // The same file, which a script's interpreter is not.
+        if named.is_some() && named == held && name.file.is_some() {
+            name.file = Some(Arc::clone(&by.file));
+            name.namespace = by.mount_namespace.or(name.namespace);
+        }
+        name
+    }
     /// The program `file`, which exec opened at `place`, in the mount
     /// namespace numbered `namespace`, and which that place's name may no
     /// longer lead to.

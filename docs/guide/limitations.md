@@ -563,14 +563,17 @@ still follow 7.0 and are moving to master
   `ENOENT`, where Linux gives `EPERM` once someone who may see it has looked
   it up.
 - **The mount of a program, in part**: a call by `/proc/<pid>/exe` reaches the
-  program's own file, but asks a mount found by the program's path, where
-  Linux asks the one it was run from. So once a mount covers that path, or the
-  program's mount is detached, `statfs` may describe another file system, and
-  `access` with `X_OK` and an exec may be refused for the `noexec` of a bind
+  program's own file, but, other than `access`, asks a mount found by the
+  program's path, where Linux asks the one it was run from. So once a mount
+  covers that path, or the program's mount is detached, `statfs` may describe
+  another file system, and an exec may be refused for the `noexec` of a bind
   mount of the same file. The mount ID `statx` gives a program run through a
-  bind mount is that of the first mount of its file system. `access` with
-  `W_OK` never finds the mount read-only (`EROFS`), and `statx` gives neither
-  the file's inode flags nor whether it is a mount's root. Landlock checks an
+  bind mount is that of the first mount of its file system, and `statx` gives
+  neither the file's inode flags nor whether it is a mount's root. `access`
+  asks the mount of the program's file, which is opened by its path as the
+  exec ends, or is the open file of the descriptor whose link the exec was
+  given: a program run by a path through a `cwd` or `root` link is on the
+  mount its path names then. Landlock checks an
   open by the link, as by one in `/proc/<pid>/fd`, at the link in `/proc`, not
   at the file. On a host other than Linux, an open by the link of a program in
   a host folder that no name shows any more is `ENXIO`. These are being

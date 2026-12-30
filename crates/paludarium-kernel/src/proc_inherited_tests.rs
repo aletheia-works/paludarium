@@ -857,6 +857,8 @@ fn access_goes_by_the_mount_a_link_leads_to() {
             for (name, regular) in [
                 (format!("fd/{held}"), true),
                 (format!("map_files/{mapped:x}-{:x}", mapped + 0x1000), true),
+                // The program's own file, on the mount it was run from.
+                ("exe".to_owned(), true),
             ] {
                 let path = format!("/proc/{of}/{name}");
                 let runs = if regular { runs } else { 0 };

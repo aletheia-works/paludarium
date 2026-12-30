@@ -1564,6 +1564,9 @@ pub struct Kernel {
     /// The opens of the scripts an exec ran, which close once the image it
     /// replaced has gone ([`Kernel::exec_finished`]).
     exec_closes: Option<processes::ExecOpens>,
+    /// The descriptor that led the exec in progress to its program, whose
+    /// open file the program's name keeps ([`program_name::ProgramName::led`]).
+    exec_led: Option<files::Descriptor>,
     vfork_release: Option<Arc<AtomicBool>>,
     vfork_wait: Option<Arc<AtomicBool>>,
     /// System-call numbers the guest called that are not in the table,
@@ -1646,6 +1649,7 @@ impl Kernel {
             spawn_memory: None,
             exec_memory: None,
             exec_closes: None,
+            exec_led: None,
             vfork_release: None,
             vfork_wait: None,
             unimplemented: Arc::default(),

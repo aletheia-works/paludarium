@@ -1,6 +1,8 @@
 // A last name too long to make: link, mkdir, symlink, mknod and open tell it
 // before the mount is read-only, before the directory may not be written and
 // before the file may not be linked, and after what is wrong on the way to it.
+// And link asks the old name, then the new one alone, then of the file, one
+// that has no name any more too.
 // As root, then as a user. All of it is on file systems of its own, gone with
 // the process.
 #define _GNU_SOURCE
@@ -42,9 +44,13 @@ static char link_none[7 + 256 + 1] = "s/none/", link_file[2 + 256 + 1] = "f/";
 static char link_gone[5 + 256 + 1] = "gone/", link_in[2 + 256 + 1] = "s/";
 static char dot_none[7 + 256 + 1] = "./none/", dots_none[10 + 256 + 1] = "b/../none/";
 static char dots_file[10 + 256 + 1] = "b/../file/", dots_in[7 + 256 + 1] = "b/../b/";
+static char in_other[6 + 256 + 1] = "other/";
 static const char *const places[] = {in_b,      in_ro,     in_none,   in_file,   in_closed, slash,
                                      by_link,   link_none, link_file, link_gone, link_in,   dot_none,
-                                     dots_none, dots_file, dots_in,   "b/new",   "ro/new"};
+                                     dots_none, dots_file, dots_in,   "b/new",   "ro/new",
+                                     // On another mount: a name that can be made, one in a
+                                     // directory that is not there, one below a file.
+                                     "other/new", "other/none/new", "other/file/new", in_other};
 
 static void change(int fd, int flag) {
     int now = 0;
@@ -67,11 +73,13 @@ static void undo(const char *name, int user) {
 // descriptor's link in /proc, to a FIFO of the user's and one of root's, then
 // the other calls that make a name.
 static void rows(int user, int shut) {
-    static const char *const olds[] = {"a/plain", "a/fixed", "a/fifo", "a/roots"};
+    // The last two are removed once they are open: by their paths they are
+    // old names that are not there.
+    static const char *const olds[] = {"a/plain", "a/fixed", "a/fifo", "a/roots", "a/gone", "a/lost"};
     need(chmod("b", shut ? 0755 : 0777), "chmod");
     int fds[COUNT(olds)];
     for (size_t o = 0; o < COUNT(olds); o++) {
-        if (o < 2) {
+        if (o < 2 || o == 4) {
             fds[o] = open(olds[o], O_CREAT | O_EXCL | O_RDWR, 0666);
             need(fds[o], olds[o]);
         } else {
@@ -83,6 +91,8 @@ static void rows(int user, int shut) {
             need(chown(olds[o], 1000, 0), "chown");
     }
     change(fds[1], 0x10);
+    need(unlink(olds[4]), "unlink the file");
+    need(unlink(olds[5]), "unlink the FIFO");
     if (user)
         need(seteuid(1000), "seteuid");
     const char *who = user ? "user" : "root", *b = shut ? "shut" : "open";
@@ -121,7 +131,7 @@ static void rows(int user, int shut) {
     }
     need(seteuid(0), "seteuid at the end");
     change(fds[1], 0);
-    for (size_t o = 0; o < COUNT(olds); o++)
+    for (size_t o = 0; o < 4; o++)
         need(unlink(olds[o]), "unlink at the end");
     fflush(stdout);
 }
@@ -148,6 +158,7 @@ int main(int argc, char **argv) {
     memset(dots_none + 10, 'x', 256);
     memset(dots_file + 10, 'x', 256);
     memset(dots_in + 7, 'x', 256);
+    memset(in_other + 6, 'x', 256);
     if (argc > 3) {
         int protect = open("/proc/sys/fs/protected_hardlinks", O_WRONLY);
         need(protect, "open protected_hardlinks");
@@ -168,10 +179,15 @@ int main(int argc, char **argv) {
     int fd = open("file", O_CREAT | O_EXCL | O_WRONLY, 0644);
     need(fd, "file");
     close(fd);
-    // On this mount, so that no row tells of another mount.
+    // On this mount, so that its rows tell of no other mount.
     need(mkdir("ro", 0777), "mkdir ro");
     need(mount("ro", "ro", NULL, MS_BIND, NULL), "bind ro");
     need(mount("none", "ro", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL), "read-only");
+    need(mkdir("other", 0777), "mkdir other");
+    need(mount("tmpfs", "other", "tmpfs", 0, "mode=777"), "mount other");
+    fd = open("other/file", O_CREAT | O_EXCL | O_WRONLY, 0644);
+    need(fd, "other/file");
+    close(fd);
     for (int which = 0; which < 4; which++) {
         fflush(stdout);
         pid_t child = fork();

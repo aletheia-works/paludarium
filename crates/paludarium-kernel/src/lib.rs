@@ -29,6 +29,8 @@ mod landlock;
 #[cfg(test)]
 mod landlock_tests;
 #[cfg(test)]
+mod link_new_name_tests;
+#[cfg(test)]
 mod long_name_tests;
 mod made_events;
 mod permissions;

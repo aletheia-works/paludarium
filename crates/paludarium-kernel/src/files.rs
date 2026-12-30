@@ -6396,6 +6396,18 @@ fn opened_descriptor(c: &Context<'_>, fd: u64) -> Result<Descriptor, Errno> {
     }
     Ok(d)
 }
+/// All that `filename_create` says of the new name `raw` of a link, `new`
+/// from `dir`, before the file to link has a say: a last name too long
+/// (`ENAMETOOLONG`), a directory that is searched, there (`ENOENT`) and one
+/// (`ENOTDIR`), a name not in use (`EEXIST`) that ends in no slash
+/// (`ENOENT`), and a mount that is not read-only (`EROFS`).
+fn new_name_alone(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(), Errno> {
+    crate::permissions::long_new_name(c, &c.process.credentials, dir, raw)?;
+    new_name_free(c, dir, raw, new)?;
+    parent_there(c, &new.prefix(crate::permissions::trimmed(new).len()))?;
+    crate::permissions::new_name(c.files, dir, raw, false)?;
+    crate::permissions::want_write_new(c.files, dir, raw, false)
+}
 /// The checks `filename_create` makes of a new name before a link that
 /// fails later: its directory is searched, and the name is not there.
 fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(), Errno> {
@@ -6405,13 +6417,9 @@ fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(
     }
     Ok(())
 }
-/// The name `new`, which the caller found free (`EEXIST`), for the open
-/// file of `d`, which has none. Asked in this order, which has the second
-/// before the third, unlike Linux, and the first before a name that is too
-/// long: a mount that is not read-only (`EROFS`, only where the directory is
-/// there and the name ends in no slash), the same mount as the file's
-/// (`EXDEV`), what is wrong with the name (`ENOENT`, `ENOTDIR`,
-/// `ENAMETOOLONG`), the right that Landlock's
+/// The name `new`, which the caller found to be one that can be made
+/// ([`new_name_alone`]), for the open file of `d`, which has none. Asked in
+/// this order: the same mount as the file's (`EXDEV`), the right that Landlock's
 /// rules give to make such a file in the new directory, a directory
 /// the thread may write and search (`EACCES`), a file of status `stat` that may
 /// change (`EPERM`), then its file system, which
@@ -6565,7 +6573,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         Followed::Path { path, .. } => path,
         // Not linkable: the new name is still looked up first.
         Followed::File(d) => {
-            new_name_free(c, new_dir, &new_raw, &new)?;
+            new_name_alone(c, new_dir, &new_raw, &new)?;
             let named = !d.path.is_empty()
                 && d.file
                     .as_any()
@@ -6586,6 +6594,9 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 if stat.mode & 0o170000 == 0o100000 {
                     return link_unnamed(c, (&d, &stat), (new_dir, &new_raw), &new);
                 }
+                // `vfs_link` asks the directory before it finds no link.
+                let creds = &c.process.credentials;
+                crate::permissions::create(c, creds, new_dir, &new_raw, false)?;
                 return Err(Errno::ENOENT);
             }
             return Err(EXDEV);
@@ -6602,13 +6613,18 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(EXDEV);
     }
     crate::bpf_fs::lookup(c, &new)?;
+    // The old name is looked up first: what is wrong with it comes before
+    // anything of the new one.
+    let source = match c.files.fs().metadata(&old, false) {
+        Err(error @ (Errno::ENOENT | Errno::ENOTDIR)) => return Err(error),
+        source => source.ok(),
+    };
     // `filename_create`'s ENAMETOOLONG, EEXIST and EROFS come before EXDEV.
-    if c.files.fs().metadata(&old, false).is_ok() {
+    if source.is_some() {
         crate::permissions::long_new_name(c, &c.process.credentials, new_dir, &new_raw)?;
         crate::permissions::new_name(c.files, new_dir, &new_raw, false)?;
     }
     crate::permissions::want_write_new(c.files, new_dir, &new_raw, false)?;
-    let source = c.files.fs().metadata(&old, false).ok();
     // `EXDEV`, which the link finds below, is another mount's, a bind mount
     // of the same files too. It comes after `filename_create`'s walk to the
     // new name, which is not there, and before `may_linkat`'s check, which

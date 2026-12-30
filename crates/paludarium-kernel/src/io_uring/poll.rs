@@ -76,9 +76,6 @@ pub(super) struct Watch {
     heard: Option<(u64, u64)>,
     seen: (u64, u64),
     previous: u32,
-    /// What it showed of its events at the wake-ups that passed it by since
-    /// its last completion.
-    passed: u32,
     woken: Option<u32>,
 }
 
@@ -245,7 +242,6 @@ fn start(
         heard,
         seen,
         previous: events,
-        passed: 0,
         woken: (found != 0).then_some(found),
     });
     let (inbox, hub) = (Arc::clone(&armed.inbox), Arc::clone(&armed.hub));
@@ -279,18 +275,6 @@ fn generations(file: &Arc<dyn FileHandle>) -> (u64, u64) {
         .map_or((0, 0), |(_, input, output)| (input, output))
 }
 
-/// `found` without what the poll showed already as a wake-up passed it by:
-/// the one it hears tells of what is new with it, where there is any and
-/// nothing has ended.
-fn fresh(watch: &mut Watch, found: u32) -> u32 {
-    let passed = std::mem::take(&mut watch.passed);
-    if found & ENDS == 0 && found & !passed != 0 {
-        found & !passed
-    } else {
-        found
-    }
-}
-
 /// The wake-ups a poll of `file` for `mask` hears, where the file tells them
 /// apart from its others; a multishot poll of a file with keyed wake-ups is
 /// asked by its generations instead.
@@ -318,14 +302,15 @@ pub(super) fn look(armed: &mut Armed) -> Look {
     };
     // A wake-up for something else passed it by, whatever the file shows.
     if let Some(before) = watch.heard {
+        // Looked at before the wake-ups are asked for: a wake-up it hears
+        // after this look is then not among what it has seen.
+        let shown = (generations(&armed.polled), aio::polled(&armed.polled).0);
         let now = heard(&armed.polled, armed.mask);
         if now == Some(before) {
             // What it showed then is not new at the wake-up it hears next.
-            let shown = aio::polled(&armed.polled).0;
-            watch.passed |= shown & armed.mask;
+            watch.seen = shown.0;
             if watch.multi {
-                watch.seen = generations(&armed.polled);
-                watch.previous = shown;
+                watch.previous = shown.1;
             }
             return Look::Waits;
         }
@@ -336,7 +321,19 @@ pub(super) fn look(armed: &mut Armed) -> Look {
         if found == 0 {
             return Look::Waits;
         }
-        found = fresh(watch, found);
+        // After a wake-up that passed it by, it tells of the direction the
+        // one it heard was for, where that has any of its events.
+        if watch.heard.is_some() && found & ENDS == 0 {
+            let now = generations(&armed.polled);
+            let of_one = match (now.0 != watch.seen.0, now.1 != watch.seen.1) {
+                (true, false) => found & !OUTPUT,
+                (false, true) => found & !INPUT,
+                _ => found,
+            };
+            if of_one != 0 {
+                found = of_one;
+            }
+        }
         watch.woken = Some(if found & ENDS != 0 {
             0
         } else {
@@ -365,7 +362,6 @@ pub(super) fn look(armed: &mut Armed) -> Look {
     } else {
         return Look::Waits;
     };
-    let key = fresh(watch, key);
     // A poll of a ring that its own completions may wake reports once
     // (`EPOLL_URING_WAKE`).
     if armed.polled.as_any().is_some_and(|any| any.is::<Ring>()) && watch.woken.is_none() {

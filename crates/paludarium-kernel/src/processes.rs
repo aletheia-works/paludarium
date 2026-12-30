@@ -5343,6 +5343,11 @@ impl Kernel {
                 {
                     return Err(Errno::EPERM);
                 }
+                // A leader that ended before its other threads has let go
+                // of its namespaces, and there are none of it to enter.
+                if task == pid && !view.group.has_member(pid) {
+                    return Err(Errno(3));
+                }
                 (flags, Ok(view.group.namespaces(task)))
             } else {
                 return Err(Errno::EINVAL);

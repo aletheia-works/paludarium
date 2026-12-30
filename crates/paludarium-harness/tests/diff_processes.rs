@@ -2297,6 +2297,8 @@ mod linux {
         route6_source_device => ("route6-source-device", "route6-source-device", root),
         // Mounts a tmpfs in a mount namespace of its own (CAP_SYS_ADMIN).
         set_id_events => ("set-id-events", "set-id-events", root),
+        // Enters namespaces by a pidfd (CAP_SYS_ADMIN).
+        setns_pidfd_leader => ("setns-pidfd-leader", "setns-pidfd-leader", root),
         signalfd_calls => ("signalfd-calls", "signalfd"),
         signalfd_child => ("signalfd-child", "signalfd"),
         signalfd_edges => ("signalfd-edges", "signalfd"),

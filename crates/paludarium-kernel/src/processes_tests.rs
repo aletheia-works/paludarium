@@ -17072,6 +17072,39 @@ mod id_reuse {
     }
 }
 
+/// `setns` by a pidfd of a process whose leader has ended while a thread
+/// goes on is `ESRCH`, whatever namespaces it asks for: the leader has none
+/// left to enter.
+#[test]
+fn setns_finds_no_namespaces_in_a_leader_that_ended() {
+    const KINDS: [u64; 5] = [
+        0x0400_0000,
+        0x0800_0000,
+        0x4000_0000,
+        0x0002_0000,
+        0x2000_0000,
+    ];
+    let (mut k, mut t, m) = setup();
+    let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+    syscall(&mut c, &mut ct, &cm, 56, [0x10f00, 0, 0, 0, 0, 0]);
+    let (_other, _ot) = c.take_child().unwrap();
+    let pidfd = syscall(&mut k, &mut t, &m, 434, [u64::from(ct.tid), 0, 0, 0, 0, 0]);
+    assert!(pidfd < 1 << 12);
+    for kind in KINDS {
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 308, [pidfd, kind, 0, 0, 0, 0]),
+            0
+        );
+    }
+    syscall(&mut c, &mut ct, &cm, 60, [0; 6]);
+    c.finish_thread(&mut ct, &cm);
+    let esrch = Errno(3).to_syscall_return();
+    for kind in KINDS {
+        let entered = syscall(&mut k, &mut t, &m, 308, [pidfd, kind, 0, 0, 0, 0]);
+        assert_eq!(entered, esrch, "{kind:#x}");
+    }
+}
+
 /// `pidfd_getfd` of a process whose leader has ended while a thread goes
 /// on is `ESRCH`, as Linux's `__pidfd_fget` finds the leader exiting: for
 /// another process and for the thread itself.

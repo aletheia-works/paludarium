@@ -2014,7 +2014,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   FIFO は、そのファイルの名前の数を答えます。いずれも実装中です。
   255 バイトより長い名前のあるパスは、すぐに `ENAMETOOLONG` になります。Linux では、その名前より前にある誤り
   （`ENOENT`、`ENOTDIR`）が先に見つかります。シンボリックリンクを通した探索は、
-  ここでも Linux と同じです。ただし、探索が `/proc` のリンク（`/proc/self/cwd`）を通るとき、`/proc` や
+  ここでも Linux と同じです。`mkdir`、`symlink`、`mknod`、`link`、`O_CREAT` を付けた `open` で、長すぎるのが
+  最後の名前（これから作る名前）だけのときも、Linux と同じです。ただし、探索が `/proc` のリンク（`/proc/self/cwd`）を通るとき、`/proc` や
   `/dev` に入るとき、`RESOLVE_*` を付けた `openat2` で探すときは、エラーが Linux と違うことがあります。
   `ENAMETOOLONG` が早すぎるか、`ENAMETOOLONG` や `ENOTDIR` の代わりに `ENOENT` になります。
   `chroot` の下で、ルートより上へ `..` でさかのぼるはずのパスは、リンクを 40 個より多くたどることが

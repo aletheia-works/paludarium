@@ -36,7 +36,7 @@ thread_local! {
 
 /// Notes that every check `vfs_read` and `vfs_write` make has passed, so that
 /// an `EINVAL` from here on is the file's own and the call counts
-/// ([`account`]), or that `sendfile` came to its splice, which counts too.
+/// ([`account`]).
 pub(crate) fn reached() {
     REACHED.set(true);
 }

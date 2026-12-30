@@ -1815,10 +1815,6 @@ still follow 7.0 and are moving to master
   take the entry left (78f9c9cffef0). All of CI's 7.0 kernels have master's
   limits on a query's size (`E2BIG` past a page, ba77efee1b) and on a
   busy-poll time (10 ms, df8599ee18).
-  A read of a POSIX message queue's file completes at once, and so does a write,
-  with its `EINVAL` (in progress): Linux 7.4 has a read wait until the queue has
-  a message, and a write until it has room. With `O_NONBLOCK` only a write waits
-  there, and a read that gets some bytes, but fewer than it asks for.
   An `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC` and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so
   their completions can come before those Linux posts first, and an open of
@@ -1950,9 +1946,7 @@ still follow 7.0 and are moving to master
   open to read and write, and a character device (a terminal). A ring holds
   exactly one request fewer than its events, where Linux's per-CPU counts
   can stop one sooner; and the I/O priority of `IOCB_FLAG_IOPRIO` is checked
-  but changes nothing. A read of a POSIX message queue's file gives its bytes, and
-  a write is `EINVAL` in its event (in progress), where Linux 7.4 refuses both at
-  `io_submit` (`EINVAL`).
+  but changes nothing.
 - **CPUs (in progress)**: the CPUs that may be brought up are the online
   ones, none is offline, and there is no cpuset, so
   `IORING_REGISTER_IOWQ_AFF` refuses no CPU in its mask, where Linux
@@ -2192,10 +2186,11 @@ still follow 7.0 and are moving to master
     `mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`,
     `utimensat` and `truncate` work as on Linux, but only on a path that names
     `/dev/mqueue` itself: one that reaches it through a symbolic link
-    elsewhere is looked up on the host. The link in `/proc/self/fd` of a
-    descriptor that holds such a file, one of a new root's own `/dev/mqueue`,
-    leads to that path too (in progress), so `stat` and a watch by it find the
-    queues' files. The first namespace's root has the
+    elsewhere is looked up on the host. A read of a queue's file that a
+    truncate made shorter than its status line ends there, where Linux gives the
+    whole line, and `sendfile`, `splice`, `copy_file_range` and `fallocate` take a
+    queue, where Linux refuses them (both in progress); those calls, and a
+    `read` or `pread` that so gives nothing, tell no watch. The first namespace's root has the
     host's boot time until a queue is made or unlinked there, where Linux's is
     when the kernel made it as it booted, a little later.
   - A `SIGEV_THREAD` cookie takes 960 bytes of its netlink socket's
@@ -2944,15 +2939,19 @@ still follow 7.0 and are moving to master
   no watch of the removal, where Linux tells `/dev/pts`'s `IN_DELETE`, and the
   slave's `IN_DELETE_SELF` and `IN_IGNORED` at its last close; a slave that
   `TIOCCONS` gave the console's output tells its close with its last
-  descriptor, where Linux's waits for the end of that too; a file of `/dev`,
-  but for `/dev/mqueue` and the queues in it,
+  descriptor, where Linux's waits for the end of that too; a file of `/dev`
   opened by a bind mount after `pivot_root` to a root without that name has
   the device of the new root, so a watch by that place does not hear of one
-  opened before, as on Linux it does; when another thread closes a
+  opened before, as on Linux it does (of `/dev/mqueue` and its queues an inotify
+  watch hears, but a fanotify mark there hears of no queue's end); a watch by the
+  link in `/proc/self/fd` of a descriptor that holds a new root's own
+  `/dev/mqueue`, of another file system, hears nothing of it; the end of an IPC
+  namespace does not tell the watches of its queues `IN_UNMOUNT`; when another thread closes a
   descriptor that a call still uses, the close is told as that call ends, as
   on Linux, for `read`, `readv`, `vmsplice` and the FIFOs and
   pseudo-terminals of `poll` and `select` alone, and for other calls as soon
-  as they let go of the file, and such a call's own event may be lost or go
+  as they let go of the file, or at once for `mq_timedsend` and
+  `mq_timedreceive`, and such a call's own event may be lost or go
   to the file that took the number;
   and of the files the kernel makes in `/proc` and `/dev`, but for
   `/dev/mqueue` and the queues in it, a `truncate` by a
@@ -2965,11 +2964,6 @@ still follow 7.0 and are moving to master
   from `/dev/zero` or `/dev/full` is `EINVAL`, where Linux sends zeros; and
   a `splice` from `/dev/null` gives 0, where Linux gives `EINVAL`. An `mmap` of
   `/proc/loadavg` or `/proc/<pid>/net/dev` is `ENODEV`, where Linux gives `EIO`.
-  A `sendfile` from a file of `/proc` at or past 2 GiB finds its end, where Linux
-  gives `EOVERFLOW`. From any file, a `sendfile` that has no bytes to send into a
-  pipe gives 0, where Linux asks the pipe first (`EAGAIN` when it is full, `EPIPE`
-  and `SIGPIPE` without a reader), and one into a file opened with `O_APPEND`
-  (`EINVAL`) is not counted in `/proc/<pid>/io`, where Linux counts it.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.

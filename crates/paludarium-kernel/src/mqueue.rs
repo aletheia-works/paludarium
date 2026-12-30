@@ -83,15 +83,13 @@ const TREE_NODE_SIZE: u64 = 48;
 /// The size a queue's file reports (`FILENT_SIZE`) until a truncate
 /// changes it, and the most its state line takes.
 const FILENT_SIZE: usize = 80;
-/// The most a read of a queue's file gives, its status line.
-pub(crate) const MOST_READ: usize = FILENT_SIZE - 1;
 /// The size the root's entries add to it (`DIRENT_SIZE`): it has two, `.`
 /// and `..`, and one for each queue.
 const DIRENT_SIZE: u64 = 20;
 /// The most a truncate gives a queue's file: the `mqueue` filesystem keeps
 /// the superblock's `s_maxbytes` (`MAX_NON_LFS`), which an open without
 /// `O_LARGEFILE`, as `mq_open`'s is, may not ask past (`do_ftruncate`).
-pub(crate) const MAX_NON_LFS: u64 = (1 << 31) - 1;
+const MAX_NON_LFS: u64 = (1 << 31) - 1;
 /// `struct mq_attr` and `struct sigevent`.
 const ATTR_SIZE: usize = 64;
 const SIGEVENT_SIZE: usize = 64;
@@ -689,7 +687,7 @@ impl Queue {
             state.bytes
         )
         .into_bytes();
-        line.truncate(MOST_READ);
+        line.truncate(FILENT_SIZE - 1);
         line
     }
 }
@@ -766,8 +764,8 @@ impl FileHandle for QueueFile {
         if !self.readable() {
             return Err(Errno::EBADF);
         }
-        let at = usize::try_from(self.position.load(Ordering::SeqCst)).unwrap_or(usize::MAX);
         let line = self.queue.line(&self.space);
+        let at = usize::try_from(self.position.load(Ordering::SeqCst)).unwrap_or(usize::MAX);
         let Some(rest) = line.get(at..) else {
             return Ok(0);
         };
@@ -1421,15 +1419,21 @@ pub(crate) fn truncated(c: &Context<'_>, file: &dyn FileHandle) {
 pub(crate) fn is_queue(file: &dyn FileHandle) -> bool {
     file.as_any().is_some_and(|any| any.is::<QueueFile>())
 }
-/// The device of `file` if it is a queue or the root of their file system,
-/// however it was opened.
-pub(crate) fn device(file: &dyn FileHandle) -> Option<u64> {
+/// The device that the watches of `file` are kept by, if it is a queue or the
+/// root of their file system: the one it had at the machine's start, whatever
+/// is at its path for the caller.
+pub(crate) fn watched_device(file: &dyn FileHandle) -> Option<u64> {
     let any = file.as_any()?;
     any.downcast_ref::<QueueFile>()
         .map(|file| &file.queue.heard)
         .or_else(|| any.downcast_ref::<MountedRoot>().map(|root| &root.heard))
         .map(|heard| heard.device)
 }
+/// Whether `file` is of the message queue file system: a queue or its root.
+pub(crate) fn is_its(file: &dyn FileHandle) -> bool {
+    watched_device(file).is_some()
+}
+
 /// `/dev/mqueue`'s entries: `.`, `..` (`/dev`, inode `parent`), then the
 /// queues by name.
 pub(crate) fn mounted_entries(

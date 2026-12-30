@@ -55,14 +55,14 @@ fn pipe(file: &Arc<dyn FileHandle>) -> Option<&PipeEnd> {
 }
 /// Whether `file` has the `splice_read` and `splice_write` of its kind: a
 /// regular file, a device, a socket or one of the host's standard streams,
-/// but not a directory, a message queue, nor an eventfd, a timerfd, a signalfd
-/// or another file of no type.
+/// but not a directory, nor an eventfd, a timerfd, a signalfd or another
+/// file of no type.
 fn spliceable(file: &Arc<dyn FileHandle>) -> Result<bool, Errno> {
     Ok(super::standard(file).is_some()
         || matches!(
             file.stat()?.mode & 0o170000,
             REGULAR | CHARACTER | BLOCK | SOCKET
-        ) && !crate::mqueue::is_queue(&**file))
+        ))
 }
 /// Whether an offset for `file` is ESPIPE: a pipe's, or that of one of the
 /// host's standard streams with a pipe behind it (or nothing the host can

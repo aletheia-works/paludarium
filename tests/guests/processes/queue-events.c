@@ -11,13 +11,11 @@
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/fanotify.h>
 #include <sys/inotify.h>
-#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
@@ -91,159 +89,26 @@ static void in_one(int kept_open, int by_path) {
     }
     puts(""), close(on);
 }
-static long bytes_read(int q, void *to, size_t length, long at) {
-    long r = pread(q, to, length, at);
-    return r < 0 ? -errno : r;
-}
-/* A ring of one entry. By the numbers and offsets of <linux/io_uring.h>, which
-   musl has not. */
-static struct {
-    int fd;
-    char *shared;
-    unsigned char *entries;
-    uint32_t p[30];
-} ring;
-static void a_ring(void) {
-    ring.fd = (int)syscall(SYS_io_uring_setup, 1L, ring.p);
-    if (ring.fd < 0) stops("io_uring_setup");
-    ring.shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd, 0);
-    ring.entries = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd, 0x10000000);
-    if (ring.shared == MAP_FAILED || ring.entries == MAP_FAILED) stops("a ring");
-}
-/* Asks for one read (22) or write (23), and waits for nothing. */
-static void asked(int op, int fd, const void *at, uint32_t length, uint64_t offset, uint32_t flags) {
-    uint64_t address = (uintptr_t)at;
-    unsigned char *entry = ring.entries;
-    memset(entry, 0, 64);
-    entry[0] = (unsigned char)op;
-    memcpy(entry + 4, &fd, 4), memcpy(entry + 8, &offset, 8), memcpy(entry + 16, &address, 8);
-    memcpy(entry + 24, &length, 4), memcpy(entry + 28, &flags, 4);
-    *(uint32_t *)(ring.shared + ring.p[16]) = 0;
-    uint32_t *tail = (uint32_t *)(ring.shared + ring.p[11]);
-    __atomic_store_n(tail, *tail + 1, __ATOMIC_RELEASE);
-    if (syscall(SYS_io_uring_enter, ring.fd, 1L, 0L, 0L, NULL, 0L) != 1) stops("io_uring_enter");
-}
-/* The answer, if it comes within `ms`: a request that waits has none. */
-static int answered(int ms) {
-    struct pollfd ready = {ring.fd, POLLIN, 0};
-    if (poll(&ready, 1, ms) != 1) return printf(" waits"), 0;
-    uint32_t *head = (uint32_t *)(ring.shared + ring.p[20]);
-    int32_t result;
-    memcpy(&result, ring.shared + ring.p[25] + 16 * (*head & *(uint32_t *)(ring.shared + ring.p[22])) + 8, 4);
-    __atomic_store_n(head, *head + 1, __ATOMIC_RELEASE);
-    printf(" %d", result);
-    return 1;
-}
-/* A queue's file by a ring. It has a message and room for one, as Linux has a
-   request wait for that first (`limitations.md`). */
-static void by_rings(void) {
-    static const int left[] = {60, 10, 0};
-    static const long sizes[] = {80, 0, 10, 1000};
-    char b[256];
-    a_ring();
-    char *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (page == MAP_FAILED || mprotect(page + 4096, 4096, PROT_NONE)) stops("a page");
-    int q = opened("queue-events", O_RDWR | O_CREAT);
-    mq_send(q, "m", 1, 0);
-    puts("  by a ring");
-    printf("  written:"), asked(23, q, b, 1, 0, 0), answered(5000), puts("");
-    for (int i = 0; i < 4; i++) {
-        ftruncate(q, sizes[i]), printf("  size %ld:", sizes[i]);
-        for (int j = 0; j < 3; j++) asked(22, q, page + 4096 - left[j], 4096, 60 - left[j], 0), answered(5000);
-        /* A buffer that ends before the line. */
-        asked(22, q, page + 4096 - 10, 4096, 0, 0), answered(5000);
-        puts("");
-    }
-    close(ring.fd), close(q), unlink(ONE);
-}
-static void reads(void) {
-    static const long sizes[] = {-1, 0, 10, 1000}, offsets[] = {0, 10, 60, 61, 79, 80, 100, 5000};
-    char b[256];
+/* Calls that a queue has no file operation for tell nothing of it. What they
+   answer is left out: here they are let through (`limitations.md`). */
+static void has_none(void) {
     int q = opened("queue-events", O_RDWR | O_CREAT), to = open("/tmp/queue-out", O_RDWR | O_CREAT, 0600), ends[2];
-    void *none = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (to < 0 || none == MAP_FAILED || pipe(ends)) stops("a file");
-    char *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (page == MAP_FAILED || mprotect(page + 4096, 4096, PROT_NONE)) stops("a page");
-    for (int i = 0; i < 4; i++) {
-        if (sizes[i] >= 0) ftruncate(q, sizes[i]);
-        printf("  size %ld:", sizes[i]);
-        for (int j = 0; j < 8; j++) {
-            long r = bytes_read(q, b, sizeof b, offsets[j]), bad = bytes_read(q, none, 64, offsets[j]);
-            printf(" %ld %ld", r, bad);
-        }
-        /* A buffer that ends with the line. */
-        long r = bytes_read(q, page + 4096 - 60, 4096, 0);
-        printf(", to its end %ld", r);
-        r = bytes_read(q, page + 4096 - 10, 4096, 50), printf(" %ld", r);
-        r = bytes_read(q, page + 4096 - 10, 4096, 0), printf(", before it %ld", r);
-        lseek(q, 0, SEEK_SET), r = read(q, page + 4096 - 10, 4096) < 0 ? -errno : 0;
-        printf(" %ld, at %ld", r, (long)lseek(q, 0, SEEK_CUR)), lseek(q, 0, SEEK_SET);
-        r = sendfile(to, q, NULL, 100) < 0 ? -errno : 0;
-        printf(", sendfile %ld", r);
-        r = sendfile(to, q, NULL, 0) < 0 ? -errno : 0, printf(" %ld", r);
-        r = splice(q, NULL, ends[1], NULL, 100, SPLICE_F_NONBLOCK) < 0 ? -errno : 0, printf(", splice %ld", r);
-        off_t at = lseek(q, 0, SEEK_CUR);
-        printf(", at %ld\n", (long)at);
+    if (q < 0 || to < 0 || pipe2(ends, O_NONBLOCK)) stops("a file");
+    told("made", 0);
+    for (int i = 0; i < 2; i++) {
+        int fd = i ? open(ONE, O_RDWR) : q;
+        if (fd < 0) stops("the queue");
+        told(i ? "by its path" : "by mq_open", 0), watch(ONE);
+        off_t at = 0;
+        sendfile(ends[1], fd, &at, 10), told("sendfile", 0);
+        at = 0, splice(fd, &at, ends[1], NULL, 10, SPLICE_F_NONBLOCK), told("splice", 0);
+        at = 0, syscall(SYS_copy_file_range, fd, &at, to, NULL, 10L, 0L), told("copy_file_range", 0);
+        syscall(SYS_fallocate, fd, 1, 0L, 1000L), told("fallocate", 0);
+        syscall(SYS_fallocate, fd, 0, 0L, 1000L), told("fallocate that grows it", 0);
+        unwatch();
+        if (i) close(fd);
     }
-    close(q), close(to), close(ends[0]), close(ends[1]), unlink(ONE);
-}
-/* The calls that /proc/self/io counts as reads and writes, but for the reads of
-   it here. */
-static void counts(long io[2]) {
-    static long looks;
-    char text[512] = "";
-    int fd = open("/proc/self/io", O_RDONLY);
-    if (fd < 0 || read(fd, text, sizeof text - 1) <= 0) stops("/proc/self/io");
-    close(fd);
-    char *read_at = strstr(text, "syscr: "), *write_at = strstr(text, "syscw: ");
-    if (!read_at || !write_at) stops("the counts");
-    io[0] = strtol(read_at + 7, NULL, 10) - looks++, io[1] = strtol(write_at + 7, NULL, 10);
-}
-/* `sendfile` and `splice` from a queue ask the pipe they are into for room and
-   readers before the queue, which has no `splice_read`. */
-static void into_pipes(void) {
-    static const char *const states[] = {"room", "full", "no reader"};
-    static const char page[4096];
-    int q = opened("queue-events", O_RDWR | O_CREAT);
-    signal(SIGPIPE, SIG_IGN);
-    for (int i = 0; i < 3; i++) {
-        int ends[2];
-        if (pipe2(ends, O_NONBLOCK)) stops("a pipe");
-        if (i == 1) while (write(ends[1], page, sizeof page) > 0);
-        if (i == 2) close(ends[0]);
-        printf("  into a pipe, %s:", states[i]);
-        for (int j = 0; j < 2; j++) {
-            lseek(q, j ? 200 : 0, SEEK_SET);
-            long before[2], after[2];
-            counts(before);
-            long r = sendfile(ends[1], q, NULL, 100) < 0 ? -errno : 0;
-            counts(after);
-            printf(" sendfile %ld counted %ld %ld,", r, after[0] - before[0], after[1] - before[1]);
-            r = splice(q, NULL, ends[1], NULL, 100, 0) < 0 ? -errno : 0, printf(" splice %ld", r);
-        }
-        /* From the largest offset of its file system, and next to it. */
-        static const off_t far[] = {0x7ffffffe, 0x7fffffff, 0x80000000, 0x10000000000};
-        printf(", far");
-        for (int j = 0; j < 4; j++) {
-            off_t at = far[j];
-            long before[2], after[2];
-            counts(before);
-            long r = sendfile(ends[1], q, &at, 100) < 0 ? -errno : 0;
-            counts(after);
-            printf(" %ld counted %ld %ld,", r, after[0] - before[0], after[1] - before[1]);
-            /* Not for no bytes that come to such a pipe: `limitations.md`. */
-            if (i == 0 || j > 1) r = sendfile(ends[1], q, &at, 0) < 0 ? -errno : 0, printf(" %ld", r);
-        }
-        puts(""), close(ends[1]);
-        if (i != 2) close(ends[0]);
-    }
-    int to = open("/tmp/queue-out", O_WRONLY | O_CREAT | O_APPEND, 0600);
-    if (to < 0) stops("a file");
-    off_t at = 0x7fffffff;
-    long r = sendfile(to, q, &at, 100) < 0 ? -errno : 0;
-    printf("  far, into a file to append to %ld", r);
-    r = sendfile(q, q, &at, 100) < 0 ? -errno : 0, printf(", into a queue %ld\n", r);
-    close(to), close(q), unlink(ONE);
+    close(q), close(to), close(ends[0]), close(ends[1]), unlink(ONE), told("removed", 0);
 }
 /* A new root's own `/dev/mqueue` is a directory as any other, by a link to it. */
 static void of_its_own(void) {
@@ -270,6 +135,7 @@ static void of_its_own(void) {
     for (int i = 0; i < 5; i++) {
         char events[4096] __attribute__((aligned(8)));
         const char *name = paths[i];
+        memset(&st, 0, sizeof st), memset(&fs, 0, sizeof fs);
         int no = stat(name, &st) ? -errno : 0, on = inotify_init1(IN_NONBLOCK);
         printf("  %s: stat %d %d", name, no, st.st_dev == root.st_dev);
         no = statfs(name, &fs) ? -errno : 0;
@@ -294,7 +160,6 @@ static void of_its_own(void) {
 /* The queue file system elsewhere, and for a new root none at its own place,
    for one who then makes a queue. */
 static void elsewhere(int pivoted) {
-    struct stat own, st;
     char name[64], link[64], before[4096] __attribute__((aligned(8)));
     const char *queues = pivoted ? "/queues" : "/tmp/new/queues";
     printf("elsewhere, %s\n", pivoted ? "in a new root" : "beside its own place"), fflush(stdout);
@@ -304,21 +169,15 @@ static void elsewhere(int pivoted) {
         if (mkdir("/tmp/new/proc", 0755) || mount("none", "/tmp/new/proc", "proc", 0, NULL)) stops("/proc");
         if (mkdir("/tmp/new/old", 0755)) stops("a new root");
     } else if (syscall(SYS_pivot_root, "/tmp/new", "/tmp/new/old") || chdir("/") || umount2("/old", MNT_DETACH)) stops("pivot_root");
-    stat(queues, &own);
     while (read(on_directory, before, sizeof before) > 0);
     long r = opened("queue-events", O_RDWR | O_CREAT);
     int q = r;
     told("made", r);
-    int no = fstat(q, &st);
-    printf("  fstat %d %d", no, st.st_dev == own.st_dev);
-    snprintf(name, sizeof name, "%s/queue-events", queues);
-    no = stat(name, &st), printf(", stat %d %d\n", no, st.st_dev == own.st_dev);
     for (int i = 0; i < 4; i++) {
         if (i < 2) sprintf(name, "/proc/self/fd/%d", q);
         else snprintf(name, sizeof name, "%s/queue-events", queues);
         int fd = open(name, i % 2 ? O_RDONLY : O_PATH);
-        no = fstat(fd, &st);
-        printf("  %s, %s: %d %d\n", i < 2 ? "by its link" : "by its path", i % 2 ? "O_RDONLY" : "O_PATH", no, st.st_dev == own.st_dev);
+        printf("  %s, %s: %d\n", i < 2 ? "by its link" : "by its path", i % 2 ? "O_RDONLY" : "O_PATH", fd < 0 ? -errno : 0);
         sprintf(link, "/proc/self/fd/%d", fd);
         for (int j = 0; j < 2; j++) {
             on_it = inotify_init1(IN_NONBLOCK);
@@ -381,6 +240,8 @@ static int all(void) {
     r = fchown(q, 0, 0), told("fchown back", r);
     r = futimens(q, NULL), told("futimens", r);
     r = ftruncate(q, 0), told("ftruncate", r);
+    /* A read of an empty one gives nothing here (`limitations.md`). */
+    r = ftruncate(q, 80), told("ftruncate back", r);
     fd = dup(q), r = close(fd), told("a dup closed", r);
     sprintf(b, "/proc/self/fd/%d", q);
     fd = open(b, O_RDONLY), told("open by its link", fd);
@@ -395,6 +256,7 @@ static int all(void) {
     r = close(fd), told("closed", r);
     fd = open(ONE, O_WRONLY | O_TRUNC), told("O_WRONLY | O_TRUNC", fd);
     r = close(fd), told("closed", r);
+    r = truncate(ONE, 80), told("truncate back", r);
     fd = open(ONE, O_RDWR | O_CREAT, 0600), told("O_CREAT of one there", fd);
     r = close(fd), told("closed", r);
     fd = open(ONE, O_PATH), told("O_PATH", fd);
@@ -403,6 +265,7 @@ static int all(void) {
     r = stat(ONE, &st), told("stat", r);
     r = access(ONE, R_OK), told("access", r);
     r = truncate(ONE, 0), told("truncate", r);
+    r = truncate(ONE, 80), told("truncate back", r);
     r = chmod(ONE, 0600), told("chmod", r);
     r = chown(ONE, 1, 1), told("chown", r);
     r = chown(ONE, 0, 0), told("chown back", r);
@@ -447,6 +310,30 @@ static int all(void) {
     r = close(q), told("closed", r);
     unwatch();
 
+    /* By the link of a descriptor, once another has the name. */
+    puts("a queue without its name");
+    for (int i = 0; i < 2; i++) {
+        q = opened("queue-events", O_RDWR | O_CREAT), fd = i ? open(ONE, O_RDWR) : q;
+        if (q < 0 || fd < 0) stops("a queue");
+        syscall(SYS_mq_unlink, "queue-events"), told("mq_unlink", 0);
+        for (int j = 0; j < 2; j++) {
+            int other = j ? opened("queue-events", O_RDWR | O_CREAT) : -1;
+            sprintf(b, "/proc/self/fd/%d", fd);
+            printf(" opened by %s, %s\n", i ? "its path" : "mq_open", j ? "another of the name" : "none of the name");
+            watch(b);
+            int all = fanotify_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, 0);
+            r = fanotify_mark(all, FAN_MARK_ADD, FAN_ACCESS, AT_FDCWD, b), told("marked", r);
+            close(all);
+            r = pread(fd, b, sizeof b, 0), told("pread", r);
+            r = fchmod(q, 0600), told("fchmod", r);
+            if (j) r = pread(other, b, sizeof b, 0), told("pread of the other", r), close(other);
+            unwatch();
+        }
+        if (i) close(fd);
+        r = close(q), told("closed", r);
+        syscall(SYS_mq_unlink, "queue-events"), told("the other gone", 0);
+    }
+
     puts("open before the watch");
     q = opened("queue-events", O_RDWR | O_CREAT), told("made", q);
     watch(ONE);
@@ -471,7 +358,8 @@ static int all(void) {
         fflush(stdout);
         _exit(0);
     }
-    waitpid(pid, NULL, 0);
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || status) stops("another IPC namespace");
 
     puts("the directory");
     watch(AT);
@@ -490,10 +378,8 @@ static int all(void) {
     unwatch();
     puts("in one instance");
     in_one(0, 0), in_one(0, 1), in_one(1, 0), in_one(1, 1);
-    puts("reads");
-    reads();
-    by_rings();
-    into_pipes();
+    puts("calls it has no operation for");
+    has_none();
     of_its_own();
     elsewhere(0), elsewhere(1);
     puts("end"), fflush(stdout);

@@ -555,7 +555,7 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> i32 {
                     let range = (a[1] as i64, a[2] as i64);
                     let done = crate::files::fallocate_open(c, &found, a[0] as u32, range);
                     if done.is_ok() {
-                        crate::files::notify_open(c, &found, crate::inotify::MODIFY);
+                        crate::files::notify_moved(c, &found, crate::inotify::MODIFY);
                     }
                     res(done)
                 }

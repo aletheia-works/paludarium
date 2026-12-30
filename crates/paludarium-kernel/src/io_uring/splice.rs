@@ -157,8 +157,8 @@ fn issue(
         Ok(count) => {
             if count > 0 {
                 // `fsnotify_modify(out)`, then `fsnotify_access(in)`.
-                crate::files::notify_open(c, out, crate::inotify::MODIFY);
-                crate::files::notify_open(c, input, crate::inotify::ACCESS);
+                crate::files::notify_moved(c, out, crate::inotify::MODIFY);
+                crate::files::notify_moved(c, input, crate::inotify::ACCESS);
             }
             Ok(count)
         }

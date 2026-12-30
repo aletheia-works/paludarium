@@ -56,8 +56,8 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, copy: &Copy) -> (i32, bool) 
         let copied = copied?;
         if copied > 0 {
             // `fsnotify_access(in)`, then `fsnotify_modify(out)`.
-            crate::files::notify_open(c, &input, crate::inotify::ACCESS);
-            crate::files::notify_open(c, &out, crate::inotify::MODIFY);
+            crate::files::notify_moved(c, &input, crate::inotify::ACCESS);
+            crate::files::notify_moved(c, &out, crate::inotify::MODIFY);
         }
         Ok(copied)
     });

@@ -140,7 +140,8 @@ impl Opened {
             device: if crate::files::in_proc(&d.path) {
                 crate::proc_mounts::device(c.files, view.as_deref())
             } else {
-                crate::files::descriptor_device(c, d)
+                crate::mqueue::watched_device(&*d.file)
+                    .unwrap_or_else(|| crate::files::descriptor_device(c, d))
             },
             file: Arc::downgrade(&d.file),
             path: d.path.clone(),

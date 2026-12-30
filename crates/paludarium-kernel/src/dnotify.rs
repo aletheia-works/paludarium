@@ -280,7 +280,7 @@ pub(crate) fn fcntl(c: &Context<'_>, d: &Descriptor, fd: u64, arg: u32) -> Resul
     if stat.mode & 0o170000 != 0o040000 {
         return Err(Errno::ENOTDIR);
     }
-    let directory = (crate::files::descriptor_device(c, d), stat.inode);
+    let directory = (device(&**c.files.fs().whole(), d), stat.inode);
     // `__f_setown` without force: the caller's process owns a file that has
     // no owner yet.
     let owner = c.processes.file_owner(&d.file);
@@ -317,8 +317,12 @@ fn directory_of(c: &Context<'_>, d: &Descriptor) -> Option<Key> {
 /// [`directory_of`] for a descriptor of a table seen through `fs`.
 pub(crate) fn directory_in(fs: &dyn paludarium_vfs::FileSystem, d: &Descriptor) -> Option<Key> {
     let stat = d.file.stat().ok()?;
-    (stat.mode & 0o170000 == 0o040000)
-        .then(|| (crate::files::descriptor_device_in(fs, d), stat.inode))
+    (stat.mode & 0o170000 == 0o040000).then(|| (device(fs, d), stat.inode))
+}
+/// The device that the events of `d` go by.
+fn device(fs: &dyn paludarium_vfs::FileSystem, d: &Descriptor) -> u64 {
+    crate::mqueue::watched_device(&*d.file)
+        .unwrap_or_else(|| crate::files::descriptor_device_in(fs, d))
 }
 
 /// After a close of `d` through this task's table (`filp_flush`).

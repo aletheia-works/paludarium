@@ -12400,7 +12400,9 @@ mod io_uring {
     }
 
     /// A request that Linux hands to a worker waits for the answer in its
-    /// thread, here until the signal that ends it (docs/guide/limitations.md).
+    /// thread, here until the signal that ends it (docs/guide/limitations.md),
+    /// as does a read without `IOSQE_ASYNC`, which waits in its thread on Linux
+    /// too.
     #[test]
     fn the_thread_of_a_request_waits_for_fanotify() {
         const OPEN_PERM: u64 = 0x1_0000;

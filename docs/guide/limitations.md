@@ -1909,7 +1909,9 @@ still follow 7.0 and are moving to master
   but a request that starts later (once its file is ready, after a drain or an
   earlier request of its link, or as deferred task work) stops the thread in a
   later call, or between two calls. A thread that would answer it itself waits for good, no other
-  request of the thread runs meanwhile, and no cancellation finds it. With
+  request of the thread runs meanwhile, and no cancellation finds it. Another
+  thread that submits to the same ring waits as well, so a listener must not
+  answer through that ring. With
   `IORING_SETUP_DEFER_TASKRUN`, the count for
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after

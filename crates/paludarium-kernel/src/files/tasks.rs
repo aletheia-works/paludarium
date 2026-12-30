@@ -483,20 +483,35 @@ pub(super) fn mapped_file(task: &Task, start: u64, end: u64) -> Option<paludariu
 /// The open file of the mapping that a link of `map_files` names
 /// ([`mapped_file`], [`mapped_open_file`]), where that file is the mapping's
 /// own: the mapping and its file are of one look, so the file is the one at
-/// just this range. `None` too for shared memory, which is on no mount.
-pub(super) fn mapped_file_at(task: &Task, start: u64, end: u64) -> Option<super::Descriptor> {
+/// just this range. Shared memory of no name, of `/dev/zero` and of System V
+/// has no such file and is on no mount ([`MappedAt::Shared`]); `None` too for
+/// a mapping of a hugetlbfs file.
+pub(super) fn mapped_file_at(task: &Task, start: u64, end: u64) -> Option<MappedAt> {
     let (vma, source) = task.memory()?.vma_with_source(start)?;
     if vma.start != start || vma.end != end || !maps_file(&vma) {
         return None;
     }
-    let source = source?;
+    let Some(source) = source else {
+        return Some(MappedAt::Shared);
+    };
+    if crate::hugetlb::mapped_file(&*source).is_some() {
+        return None;
+    }
     let attached = source
         .as_any()
         .is_some_and(|any| any.is::<crate::shm::Attachment>());
     if attached {
-        return None;
+        return Some(MappedAt::Shared);
     }
-    source_open_file(&vma, &source)
+    source_open_file(&vma, &source).map(MappedAt::File)
+}
+/// What [`mapped_file_at`] finds at a range.
+pub(super) enum MappedAt {
+    /// The mapping's own file.
+    File(super::Descriptor),
+    /// Shared memory that no file of its own backs: its link shows a regular
+    /// file that anyone may read, write and run.
+    Shared,
 }
 /// The VMAs of files `map_files` lists, in order.
 fn mapped_files(task: &Task) -> Vec<paludarium_mmu::Vma> {

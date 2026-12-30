@@ -917,8 +917,9 @@ fn access_goes_by_that_mount_below_another_and_in_another_namespace() {
         writes(&mut e, &links(&pid.to_string(), theirs), answers.1);
     }
 }
-/// A mapping of a memfd is on no mount of a namespace: a read-only root
-/// does not refuse to write it.
+/// A mapping of a memfd, or of shared memory of no name, is on no mount of a
+/// namespace: a read-only root does not refuse to write it, and the mount of
+/// `/proc`, which runs nothing, does not refuse to run it.
 #[test]
 fn access_by_a_memfds_mapping_asks_no_mount() {
     const MMAP: u64 = 9;
@@ -933,9 +934,21 @@ fn access_by_a_memfds_mapping_asks_no_mount() {
     assert!(mapped > 0, "{mapped}");
     let path = format!("/proc/self/map_files/{mapped:x}-{:x}", mapped + 0x1000);
     assert_eq!(e.on(ACCESS, &path, [2, 0]), 0);
+    // It may be run if its mode says so, whatever the mount of `/proc` runs.
+    assert_eq!(e.on(ACCESS, &path, [1, 0]), 0);
+    assert_eq!(e.call(FCHMOD, [memfd as u64, 0o666, 0, 0, 0]), 0);
+    assert_eq!(e.on(ACCESS, &path, [1, 0]), -13);
+    assert_eq!(e.call(FCHMOD, [memfd as u64, 0o777, 0, 0, 0]), 0);
+    assert_eq!(e.on(ACCESS, &path, [1, 0]), 0);
+    // So may shared memory of no name, which shows a file anyone may run.
+    let shared = e.call6(MMAP, [0, 0x1000, 3, 0x21, u64::MAX, 0]);
+    assert!(shared > 0, "{shared}");
+    let unnamed = format!("/proc/self/map_files/{shared:x}-{:x}", shared + 0x1000);
+    assert_eq!(e.on(ACCESS, &unnamed, [3, 0]), 0);
     assert_eq!(e.mount("/", 0x21), 0);
     assert_eq!(e.on(ACCESS, "/tmp", [2, 0]), -30);
     assert_eq!(e.on(ACCESS, &path, [2, 0]), 0);
+    assert_eq!(e.on(ACCESS, &unnamed, [3, 0]), 0);
 }
 /// An `fdinfo` held open and read again shows each change at once, as one
 /// opened now does: whatever of its number, the description and the file's own

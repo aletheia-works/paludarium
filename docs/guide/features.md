@@ -4119,7 +4119,8 @@ kernel.
   program there, a script's interpreter there and an ELF interpreter
   there are `EACCES` before their permission, as is `access` with `X_OK`
   of a regular file, by the mount of the file that a link in `/proc/<pid>/fd`
-  or `map_files` leads to (as `W_OK` is `EROFS` by it); `mmap` of a file there with `PROT_EXEC` is `EPERM`,
+  or `map_files` leads to (as `W_OK` is `EROFS` by it; a memfd and shared
+  memory are on no mount, so none is asked); `mmap` of a file there with `PROT_EXEC` is `EPERM`,
   `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to it, and `mprotect` gives its
   mapping none (`EACCES`, the VMA without `VM_MAYEXEC`). The files the
   kernel generates are on `noexec` mounts, as `/proc` and `/dev` are on

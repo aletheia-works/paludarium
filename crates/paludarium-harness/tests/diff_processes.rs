@@ -703,6 +703,8 @@ mod linux {
         )*};
     }
     cases!(
+        // Follows links of `map_files`, and asks as nobody too.
+        access_maps => ("access-maps", "access-maps", root),
         // Mounts file systems, and asks as nobody too.
         access_mounts => ("access-mounts", "access-mounts", root),
         aio_calls => ("aio-calls", "aio"),

@@ -5462,6 +5462,8 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // follows asks the file this look gave, by its own status. One that has
     // none (its task is gone) is asked by the link, as before.
     let mut by_held = held.is_some();
+    // A mapping's link to memory that is on no mount.
+    let mut unmounted = false;
     if follow {
         held = linked_descriptor(c, &at)?;
         if let Some(now) = held.as_ref().and_then(|d| descriptor_stat(c, d).ok()) {
@@ -5470,14 +5472,22 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
         }
         // Only `X_OK` and `W_OK` ask the mount of a mapping's file, and its
         // mode with it: the range may be of another file than a moment ago.
-        if held.is_none()
-            && mode & 3 != 0
-            && Generated::of(&at).in_proc()
-            && let Some(d) = mapped_link(c, &at)?
-        {
-            stat = descriptor_stat(c, &d)?;
-            held = Some(d);
-            by_held = true;
+        if held.is_none() && mode & 3 != 0 && Generated::of(&at).in_proc() {
+            match mapped_link(c, &at)? {
+                Some(tasks::MappedAt::File(d)) if d.file.mount_flags().is_some() => {
+                    stat = descriptor_stat(c, &d)?;
+                    held = Some(d);
+                    by_held = true;
+                }
+                // A memfd is on no mount of a namespace: none is asked, and
+                // the mode is this file's.
+                Some(tasks::MappedAt::File(d)) => {
+                    stat = d.file.stat()?;
+                    unmounted = true;
+                }
+                Some(tasks::MappedAt::Shared) => unmounted = true,
+                None => {}
+            }
         }
     }
     // A program's `exe` link asks as before: its file is opened by its path
@@ -5496,6 +5506,8 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
                 mount_says(c.files, &mounted_at, ST_NOEXEC)
             }
             Some(d) => runs_nothing(c.files, &*d.file, &Route::from_root(&d.path[..])),
+            // Not `/proc`'s, which runs nothing.
+            None if unmounted => false,
             None => mount_says(c.files, &at, ST_NOEXEC),
         };
         if refused {
@@ -5558,10 +5570,8 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     Ok(0)
 }
 /// The file of the mapping that the link of `map_files` at `path` leads to,
-/// for a caller that may follow it, to ask its mount: none for another path,
-/// and for a mapping whose file is on no mount of a namespace (a memfd),
-/// whose name is no path's.
-fn mapped_link(c: &Context<'_>, path: &[u8]) -> Result<Option<Descriptor>, Errno> {
+/// for a caller that may follow it, to ask its mount: none for another path.
+fn mapped_link(c: &Context<'_>, path: &[u8]) -> Result<Option<tasks::MappedAt>, Errno> {
     let Some(path) = task_path(c, path) else {
         return Ok(None);
     };
@@ -5573,8 +5583,7 @@ fn mapped_link(c: &Context<'_>, path: &[u8]) -> Result<Option<Descriptor>, Errno
     tasks::may_follow_mapped(c)?;
     // The mapping and its file of one look: a second one may find another
     // file there. Where there is none any more, the link's own answer stands.
-    let d = tasks::mapped_file_at(&task, start, end);
-    Ok(d.filter(|d| d.file.mount_flags().is_some()))
+    Ok(tasks::mapped_file_at(&task, start, end))
 }
 /// What `statfs` reports for a pipe, a socket, /proc or a terminal: an
 /// empty pseudo filesystem of type `kind`, with the page as its block, as

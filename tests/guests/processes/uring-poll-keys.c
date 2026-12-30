@@ -66,9 +66,12 @@ static const struct { const char *name; unsigned events; } waits[] = {
     {"rdband", POLLRDBAND}, {"pri-rdnorm", POLLPRI | POLLRDNORM},
     /* From here on they wait for room to write. */
     {"out", POLLOUT}, {"wrnorm", POLLWRNORM}, {"pri-wrnorm", POLLPRI | POLLWRNORM},
+    /* For input, and for room that a wake-up for it does not tell of. */
+    {"in-wrnorm", POLLIN | POLLWRNORM},
 };
 #define INPUT 0x3f
 #define OUTPUT 0x1c0
+#define IN_WRNORM (1 << 9)
 /* What happens, a letter a step (`change`); `slave` is the side polled,
    `plain` leaves packet mode off, `full` fills what the master writes to, and
    `stopped` stops the slave's output first. */
@@ -86,6 +89,11 @@ static const struct { const char *name, *steps; int which, slave, plain, full, s
     {"close", "c", INPUT, 0, 0, 0, 0},
     {"hang-up", "H", INPUT, 0, 0, 0, 0},
     {"nothing", "", INPUT, 0, 0, 0, 0},
+    /* What passed a poll by is there at the wake-up it hears next. */
+    /* Not a start of the output and then bytes for POLLPRI|POLLRDNORM: the
+     * emulator adds the POLLPRI that is still there, which Linux leaves out
+     * (limitations.md). */
+    {"room-bytes", "Rb", IN_WRNORM, 0, 0, 1, 0},
     {"slave-start", "r", INPUT | OUTPUT, 1, 0, 0, 1},
     {"slave-bytes", "B", INPUT, 1, 0, 0, 0},
     {"slave-termios", "i", INPUT, 1, 0, 0, 0},
@@ -178,7 +186,8 @@ static void waiter(int w, int multi, int fd, int ready, int result) {
     if (n < 0) n = -errno;
     uint32_t tail = __atomic_load_n((uint32_t *)(rings + p.cq_off.tail), __ATOMIC_ACQUIRE);
     struct cqe *c = (struct cqe *)(rings + p.cq_off.cqes);
-    if (tail) snprintf(line, sizeof line, "%ld, %u: %x/%x", n, tail, (unsigned)c->res, c->flags);
+    /* The first alone: how many a multishot poll has by now is a matter of time. */
+    if (tail) snprintf(line, sizeof line, "%ld, %x/%x", n, (unsigned)c->res, c->flags);
     else snprintf(line, sizeof line, "%ld, none", n);
     check((int)write(result, line, strlen(line)), "result");
     _exit(0);

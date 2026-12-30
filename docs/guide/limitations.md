@@ -1950,6 +1950,11 @@ still follow 7.0 and are moving to master
   stopped sending too, as on Linux master (`io_poll_unmask`, 74c1f1048e44).
   On 7.0 that event wakes it again and again, and it may end with `EAGAIN`
   first, so the differential tests do not compare it.
+  A poll that a wake-up of a terminal passed by may report, at the wake-up
+  it hears next, an event of its own that the terminal shows beside those of
+  that wake-up: after a start of a packet-mode master's output and then
+  bytes, one for `POLLPRI | POLLRDNORM` reports both, where Linux reports
+  `POLLRDNORM` alone.
 - **Native AIO, in part**: every read, write and sync runs as `io_submit`
   takes it, as Linux's buffered I/O does; one of a file opened with
   `O_DIRECT` does not run in the background as on Linux, and a sync's event

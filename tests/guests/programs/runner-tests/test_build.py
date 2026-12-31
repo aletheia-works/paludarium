@@ -32,6 +32,18 @@ LICENSE_FIXTURES = {
         "LICENSE-CC0",
         "Creative Commons CC0 1.0 Universal full fixture Statement of Purpose",
     ),
+    "tiny-keccak": ("CC0-1.0", "LICENSE", "CC0 1.0 Universal full fixture Statement of Purpose"),
+    "terminfo": (
+        "WTFPL",
+        "LICENSE",
+        "DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE full fixture Version 2",
+    ),
+    "colored": ("MPL-2.0", "LICENSE", "Mozilla Public License Version 2.0 full fixture"),
+    "indent": (
+        "MPL-2.0",
+        "LICENSES/MPL-2.0.txt",
+        "Mozilla Public License Version 2.0 full fixture",
+    ),
 }
 
 
@@ -70,15 +82,28 @@ class BuildIntegration(unittest.TestCase):
         self.lock["coreutils"] = dict(
             self.lock["coreutils"], lock_sha256=evidence.digest(self.coreutils / "Cargo.lock")
         )
+        self.brush = self.directory / "source/brush"
+        self.brush.mkdir(parents=True)
+        (self.brush / "Cargo.lock").write_text("version = 4 # brush\n")
+        (self.brush / "Cargo.toml").write_text('[package]\nname="brush"\nversion="1.0.0"\n')
+        self.lock["brush"] = dict(
+            self.lock["brush"], lock_sha256=evidence.digest(self.brush / "Cargo.lock")
+        )
         self.metadata = {"packages": []}
         for exception in [
             *self.lock["guest_license_exceptions"],
             *self.lock["coreutils_license_exceptions"],
+            # notify is coreutils' too: one package of it.
+            *[
+                e
+                for e in self.lock["brush_license_exceptions"]
+                if e not in self.lock["coreutils_license_exceptions"]
+            ],
         ]:
             name, version = exception["crate"].split("@")
             license, file_name, text = LICENSE_FIXTURES[name]
             package = self.directory / "registry" / f"{name}-{version}"
-            package.mkdir(parents=True)
+            (package / file_name).parent.mkdir(parents=True)
             (package / file_name).write_text(text)
             self.metadata["packages"].append(
                 {
@@ -100,7 +125,12 @@ class BuildIntegration(unittest.TestCase):
             if failure and failure in str(log):
                 raise subprocess.CalledProcessError(1, args)
             if "build" in args:
-                outputs = {"aube": "aube", "ripgrep": "rg", "coreutils": "coreutils"}
+                outputs = {
+                    "aube": "aube",
+                    "ripgrep": "rg",
+                    "coreutils": "coreutils",
+                    "brush": "brush",
+                }
                 name = next((n for n in outputs if n in args), "probe")
                 output = outputs.get(name, "paludarium-probe")
                 binary = (
@@ -156,7 +186,7 @@ class BuildIntegration(unittest.TestCase):
         self.assertEqual(len(ripgrep_commands), 3)
         self.assertIn(str(self.directory / "ripgrep-deny.toml"), ripgrep_commands[0])
         self.assertIn(str(self.directory / "ripgrep-deny.toml"), ripgrep_commands[1])
-        self.assertEqual(receipt["audits"], {"probe": 0, "aube": 0, "ripgrep": 0, "coreutils": 0})
+        self.assertEqual(receipt["audits"], dict.fromkeys(evidence.GUESTS, 0))
         self.assertEqual(receipt["ripgrep_source_before"], evidence.snapshot(self.ripgrep))
         self.assertEqual(receipt["coreutils_source_before"], evidence.snapshot(self.coreutils))
         coreutils_commands = [
@@ -180,9 +210,23 @@ class BuildIntegration(unittest.TestCase):
             (self.directory / "licenses/notify-8.2.2-CC0-1.0.txt").read_text(),
             LICENSE_FIXTURES["notify"][2],
         )
+        self.assertEqual(receipt["brush_source_before"], evidence.snapshot(self.brush))
+        brush_commands = [args for args in commands if str(self.brush / "Cargo.toml") in args]
+        self.assertEqual(len(brush_commands), 3)
+        self.assertIn(str(self.directory / "brush-deny.toml"), brush_commands[0])
+        self.assertIn(str(self.directory / "brush-deny.toml"), brush_commands[1])
+        self.assertEqual(brush_commands[2][-4:], ["-p", "brush-shell", "--bin", "brush"])
+        self.assertEqual(
+            sorted(receipt["brush_license_policy"]["licenses"]),
+            sorted(e["crate"] for e in evidence.BRUSH_LICENSE_EXCEPTIONS),
+        )
+        self.assertEqual(
+            (self.directory / "licenses/indent-0.1.1-MPL-2.0.txt").read_text(),
+            LICENSE_FIXTURES["indent"][2],
+        )
         # Every audit runs before any guest is compiled.
         kinds = ["deny" if "deny" in args else "build" for args in commands[1:]]
-        self.assertEqual(kinds, ["deny"] * 9 + ["build"] * 4)
+        self.assertEqual(kinds, ["deny"] * 11 + ["build"] * 5)
         # The advisory database is fetched once; each guest's index is
         # fetched, and then the guest is checked offline against that copy.
         deny = [args for args in commands[1:] if "deny" in args]
@@ -211,6 +255,16 @@ class BuildIntegration(unittest.TestCase):
         self.assertEqual(
             receipt["coreutils_license_policy"]["advisories"],
             evidence.COREUTILS_ADVISORY_EXCEPTIONS,
+        )
+        # brush gets the root policy and its own exceptions only.
+        brush = evidence.advisory_ignore(evidence.BRUSH_ADVISORY_EXCEPTIONS)
+        self.assertEqual(
+            (self.directory / "brush-deny.toml").read_bytes(),
+            root.replace(evidence.ROOT_IGNORE, brush) + evidence.BRUSH_LICENSE_SUFFIX,
+        )
+        self.assertEqual(
+            receipt["brush_license_policy"]["advisories"],
+            evidence.BRUSH_ADVISORY_EXCEPTIONS,
         )
         # ripgrep gets the root policy and its own advisory exceptions only.
         ripgrep = evidence.advisory_ignore(evidence.RIPGREP_ADVISORY_EXCEPTIONS)
@@ -260,7 +314,7 @@ class BuildIntegration(unittest.TestCase):
             self.run_build()
 
     def test_lock_digest_mismatch_rejected(self):
-        for name in ("aube", "ripgrep", "coreutils"):
+        for name in ("aube", "ripgrep", "coreutils", "brush"):
             with self.subTest(name=name):
                 self.setUp()
                 self.lock[name]["lock_sha256"] = "0" * 64
@@ -282,6 +336,17 @@ class BuildIntegration(unittest.TestCase):
         def hook(args):
             if "build" in args and "coreutils" in args:
                 (self.coreutils / "Cargo.toml").write_text("changed")
+
+        with self.assertRaises(ValueError):
+            self.run_build(hook=hook)
+        receipt = self.receipt()
+        self.assertEqual(receipt["exit"], 1)
+        self.assertFalse(receipt["source_unchanged"])
+
+    def test_brush_source_mutation_invalidates_success(self):
+        def hook(args):
+            if "build" in args and "brush" in args:
+                (self.brush / "Cargo.toml").write_text("changed")
 
         with self.assertRaises(ValueError):
             self.run_build(hook=hook)
@@ -343,6 +408,7 @@ class BuildIntegration(unittest.TestCase):
             self.directory / "aube-deny.toml",
             self.directory / "ripgrep-deny.toml",
             self.directory / "coreutils-deny.toml",
+            self.directory / "brush-deny.toml",
         ]:
             advisories = tomllib.loads(config.read_text())["advisories"]
             self.assertNotIn("db-urls", advisories, config)

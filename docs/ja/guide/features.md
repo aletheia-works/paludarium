@@ -9719,6 +9719,12 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   コピー・移動・リンク・分割・削除を、ファイルがない、ディレクトリが空でないといった
   エラーも含めて比べます。`id`、`uname`、`pwd`、`env` は比べていません。ホストの
   ユーザー、パス、環境を表示するためです。
+- **brush**：bash に合わせて Rust で書かれたシェル（brush-shell-v0.5.0）。24 のスクリプトが、
+  本物の Linux と同じ出力と終了コードになります。変数と計算、ループ、関数、`case` と
+  グロブ、コマンド置換、パイプライン、サブシェル、配列、`trap`、バックグラウンドのジョブと
+  `wait`、`set -e`、`pipefail` を使います。動かすのは brush 自身の組み込みコマンドだけで、
+  brush を起動したパスで名乗るメッセージは比べていません。
 
-これらはすべて、Linux・macOS・Windows と、Node.js・Chromium・Firefox・Safari
-のすべてで、本物の x86-64 Linux と同じ結果になることを確かめています。
+brush のほかはすべて、Linux・macOS・Windows と、Node.js・Chromium・Firefox・Safari
+のすべてで、本物の x86-64 Linux と同じ結果になることを確かめています。brush を比べているのは、
+いまは Linux だけです。

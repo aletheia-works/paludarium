@@ -13,6 +13,7 @@ import urllib.request
 from evidence import (
     LICENSE_TEXTS,
     REGISTRY,
+    brush_policy,
     coreutils_policy,
     digest,
     guest_policy,
@@ -114,6 +115,7 @@ def build(directory):
         "aube": lock["aube"],
         "ripgrep": lock["ripgrep"],
         "coreutils": lock["coreutils"],
+        "brush": lock["brush"],
         "binaries": {},
         "audits": {},
     }
@@ -123,6 +125,7 @@ def build(directory):
     upstream = source / "aube"
     ripgrep = source / "ripgrep"
     coreutils = source / "coreutils"
+    brush = source / "brush"
     try:
         # cargo-deny's graph/config arguments are top-level options,
         # before `check`. Validate parsing before downloading/building guests.
@@ -140,9 +143,13 @@ def build(directory):
         fetch(source, "coreutils", "uutils/coreutils", lock["coreutils"]["revision"], directory)
         if digest(coreutils / "Cargo.lock") != lock["coreutils"]["lock_sha256"]:
             raise ValueError("fixed coreutils Cargo.lock mismatch")
+        fetch(source, "brush", "reubeno/brush", lock["brush"]["revision"], directory)
+        if digest(brush / "Cargo.lock") != lock["brush"]["lock_sha256"]:
+            raise ValueError("fixed brush Cargo.lock mismatch")
         receipt["source_before"] = snapshot(upstream)
         receipt["ripgrep_source_before"] = snapshot(ripgrep)
         receipt["coreutils_source_before"] = snapshot(coreutils)
+        receipt["brush_source_before"] = snapshot(brush)
         root_policy = (ROOT / "deny.toml").read_bytes()
         guest_config = directory / "aube-deny.toml"
         guest_config.write_bytes(
@@ -211,6 +218,39 @@ def build(directory):
                 coreutils_metadata, lock["coreutils_license_exceptions"], directory
             ),
         }
+        # brush keeps its own config the same way.
+        brush_config = directory / "brush-deny.toml"
+        brush_config.write_bytes(
+            brush_policy(
+                root_policy,
+                lock["brush_license_exceptions"],
+                lock["brush_advisory_exceptions"],
+            )
+        )
+        brush_metadata = json.loads(
+            subprocess.check_output(
+                [
+                    "cargo",
+                    "+" + lock["toolchain"],
+                    "metadata",
+                    "--locked",
+                    "--all-features",
+                    "--manifest-path",
+                    str(brush / "Cargo.toml"),
+                    "--format-version",
+                    "1",
+                ],
+                text=True,
+            )
+        )
+        receipt["brush_license_policy"] = {
+            "exceptions": lock["brush_license_exceptions"],
+            "advisories": lock["brush_advisory_exceptions"],
+            "guest_config_sha256": digest(brush_config),
+            "licenses": retain_licenses(
+                brush_metadata, lock["brush_license_exceptions"], directory
+            ),
+        }
         # ripgrep keeps the root policy with only its approved advisory
         # exceptions; it needs no license exception.
         ripgrep_config = directory / "ripgrep-deny.toml"
@@ -244,6 +284,7 @@ def build(directory):
             ("aube", upstream / "Cargo.toml", guest_config),
             ("ripgrep", ripgrep / "Cargo.toml", ripgrep_config),
             ("coreutils", coreutils / "Cargo.toml", coreutils_config),
+            ("brush", brush / "Cargo.toml", brush_config),
         ]:
             log = directory / f"{name}-dependencies.log"
             retried([*deny(manifest, config), "fetch", "index"], ROOT, log)
@@ -269,6 +310,7 @@ def build(directory):
                 ],
                 "coreutils",
             ),
+            ("brush", brush / "Cargo.toml", ["-p", "brush-shell", "--bin", "brush"], "brush"),
         ]:
             args = [
                 *cargo,
@@ -306,6 +348,7 @@ def build(directory):
             record_source_after(upstream, receipt)
             record_source_after(ripgrep, receipt, "ripgrep_source")
             record_source_after(coreutils, receipt, "coreutils_source")
+            record_source_after(brush, receipt, "brush_source")
         except Exception as error:
             receipt["exit"] = 1
             receipt["source_unchanged"] = False

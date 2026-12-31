@@ -12,16 +12,15 @@ paludarium was built from the ground up in these stages.
 | Release | Publish to crates.io, npm and JSR | crates.io and npm since 0.1.0, JSR from the first release after 0.15.0 ([releases](https://github.com/aletheia-works/paludarium/releases)) |
 
 Each stage moved on only after differential tests showed that its programs give
-the same results as a real x86-64 Linux. ripgrep and uutils coreutils have
-since joined probe and aube as verified programs ([Supported features](../guide/features#programs-verified)).
+the same results as a real x86-64 Linux. ripgrep, uutils coreutils and the
+brush shell have since joined probe and aube as verified programs ([Supported features](../guide/features#programs-verified)).
 
 ## Next
 
 Nothing here is a promise, but these are on the table:
 
-- One more verified program, the brush shell, once its next release passes
-  the guest audit (the current one is held back by yanked crates and
-  security advisories in its dependencies).
+- Comparing the brush shell on macOS, Windows and in WebAssembly too; it is
+  compared on Linux only so far.
 - Moving the areas that still follow Linux 7.0 to the latest Linux
   ([Which Linux it reproduces](./quality#which-linux-it-reproduces)).
 - More system calls and instructions (see [Limitations](../guide/limitations)).

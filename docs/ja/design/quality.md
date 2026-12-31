@@ -345,11 +345,11 @@ lock 付きの命令のフェンスを外しても、テストはすべて通り
 
 | いつ | 何を |
 |---|---|
-| プルリクエストごと | Linux・macOS・Windows の単体テスト（変更が届くとき。下を参照）、lint、依存の検査、WebAssembly のビルド、x86-64 Linux での差分テスト（ネイティブの JIT ありでも）、カバレッジ、probe・aube・ripgrep・coreutils の差分テスト、4 つの WebAssembly の環境（Safari は変更が Wasm のモジュールに届くとき。下を参照）と x86-64 Linux の WebKit での受け入れのテスト（x87 のプロセスのケースを x86-64 Linux とバイト単位で比べるものを含みます）、プルリクエストの 7 つの対象のうち変更が届くもののファジング（上を参照） |
+| プルリクエストごと | Linux・macOS・Windows の単体テスト（変更が届くとき。下を参照）、lint、依存の検査、WebAssembly のビルド、x86-64 Linux での差分テスト（ネイティブの JIT ありでも）、カバレッジ、probe・aube・ripgrep・coreutils・brush の差分テスト、4 つの WebAssembly の環境（Safari は変更が Wasm のモジュールに届くとき。下を参照）と x86-64 Linux の WebKit での受け入れのテスト（x87 のプロセスのケースを x86-64 Linux とバイト単位で比べるものを含みます）、プルリクエストの 7 つの対象のうち変更が届くもののファジング（上を参照） |
 | main への push ごと | lint、clippy、Linux の単体テスト、依存の検査、ファジングの対象のビルド。workspace の版のタグがまだない間は、`ci.yml` のすべてのジョブ（下を参照） |
 | 毎晩 | 15 の対象のファジング、最新のタグのカーネルの x86-64 Linux と、macOS と Windows での差分テスト、x86-64 Linux での Debian のプログラム（ネイティブの JIT ありとなし）、4 つの WebAssembly の環境と x86-64 Linux の WebKit での JIT ありとなし、速さの測定 |
 | 毎日 | 定期実行のワークフローが時間どおりに始まったかを確かめます。始まらなかった、動かなかった、無効になっていたときは Issue を立てます |
-| 毎週 | Release Please が release PR を開き、チェックが通ると自動でマージします（[リリースの流れ](../release)）。毎晩の差分テストのカーネルを最新のタグへ上げます。そのプルリクエストは新しいカーネルで差分テストを動かし、人がマージします。また、固定した nightly の Rust、workspace の `rust-version`（最新の stable の Rust）、aube・ripgrep・coreutils のゲストを最新のリリースへ上げます。それぞれのプルリクエストは、検査が通ると自分でマージされます |
+| 毎週 | Release Please が release PR を開き、チェックが通ると自動でマージします（[リリースの流れ](../release)）。毎晩の差分テストのカーネルを最新のタグへ上げます。そのプルリクエストは新しいカーネルで差分テストを動かし、人がマージします。また、固定した nightly の Rust、workspace の `rust-version`（最新の stable の Rust）、aube・ripgrep・coreutils・brush のゲストを最新のリリースへ上げます。それぞれのプルリクエストは、検査が通ると自分でマージされます |
 | 公開の前 | 公開する同じコードで、上のすべて（下を参照） |
 
 ふだんの main への push では、速いジョブだけが動きます。重いジョブはプルリクエストで通っているためで、マシンの時間は約 4 時間半から約 10 分になります。workspace の版のタグがまだない間（release PR のマージから、そのリリースの公開が終わるまで）は、push ですべてのジョブが動きます。リリースの証拠が、公開する head そのものの `ci.yml` の push の実行を使うためです。`scripts/ci-changes.py --push` は、証拠と同じコードで GitHub にタグを問い合わせ、答えが得られなければすべてのジョブを動かします。そのため、別々には通り、合わさると main を壊す 2 つのプルリクエストは、main では速いジョブでしか見つからず、それ以外は毎晩の実行か次のプルリクエストで見つかります。
@@ -373,16 +373,19 @@ Issue にコメントします。制限時間を超えたジョブも、GitHub �
 なりません。ビルドは RustSec のデータベースを 1 回だけ（3 回まで試して）取得し、どのゲストも
 そのデータベースで、ネットワークを使わずに検査します。検査の前には、ゲストの crates.io の
 インデックスを取得します（これも 3 回まで試します）。そのため、yank された版も今までどおり
-見つかります。取得に失敗するとビルドが止まるだけで、検査が通ることはありません。例外があるのは aube、ripgrep、coreutils だけです。coreutils のライセンスの
+見つかります。取得に失敗するとビルドが止まるだけで、検査が通ることはありません。例外があるのは aube、ripgrep、coreutils、brush だけです。coreutils のライセンスの
 例外は、coreutils だけに認めた 1 つで、`uu_tail` が使う `notify` 8.2.2 の CC0-1.0 の
 ライセンスです。ビルドはそのライセンスの全文を残します。aube の例外は、2 つのクレートの
-ライセンスです。ripgrep にライセンスの例外はありません。どれにも、アドバイザリーの例外が
+ライセンスです。ripgrep にライセンスの例外はありません。brush の例外は、brush だけに認めた
+5 つです。`notify` 8.2.2 と `tiny-keccak` 2.0.2（CC0-1.0）、`terminfo` 0.9.0（WTFPL）、
+テストだけが使う `colored` 3.1.1 と `indent` 0.1.1（MPL-2.0）で、ビルドはそれぞれの
+ライセンスの全文を残します。どれにも、アドバイザリーの例外が
 あることがあります。RustSec のアドバイザリーか、yank されたクレートの版で、固定している
 リリースが該当するクレートの版を固定しなくなるまで、ユーザーが認めたものです。いまは、
-3 つとも yank された `serde`、`serde_core`、`serde_derive`
+ripgrep、coreutils、brush が、yank された `serde`、`serde_core`、`serde_derive`
 1.0.229 と、`serde_json` の 3 つのアドバイザリー（RUSTSEC-2026-0649、RUSTSEC-2026-0650、
 RUSTSEC-2026-0659）を認めています。coreutils は、tokio を通して固定している yank された
-`pin-project-lite` 0.2.17 も認めています。
+`pin-project-lite` 0.2.17 も、brush は yank された `pin-project-lite` 0.2.18 も認めています。
 それぞれ ignore の項目に理由を書いています。どのクレートにも当たらなくなった例外は、
 監査を失敗させます。そのため、リリースの `Cargo.lock` にそのクレートがなくなったら、
 毎週の更新（`scripts/bump-pins.py`）が同じプルリクエストで例外を外します。例外はすべて

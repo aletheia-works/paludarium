@@ -6,7 +6,7 @@ import struct
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # The guest binaries every build produces.
-GUESTS = ("probe", "aube", "ripgrep", "coreutils")
+GUESTS = ("probe", "aube", "ripgrep", "coreutils", "brush")
 # Guest-only license exceptions for the fixed aube source. Each crate's full
 # license text is retained from its crates.io package: (file, required text).
 LICENSE_EXCEPTIONS = [
@@ -20,6 +20,10 @@ LICENSE_TEXTS = {
         "LICENSE-CC0",
         (b"Creative Commons CC0 1.0 Universal", b"Statement of Purpose"),
     ),
+    "tiny-keccak@2.0.2": ("LICENSE", (b"CC0 1.0 Universal", b"Statement of Purpose")),
+    "terminfo@0.9.0": ("LICENSE", (b"DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE", b"Version 2")),
+    "colored@3.1.1": ("LICENSE", (b"Mozilla Public License Version 2.0",)),
+    "indent@0.1.1": ("LICENSES/MPL-2.0.txt", (b"Mozilla Public License Version 2.0",)),
 }
 # The coreutils guest's only license exception, which the user allowed on
 # 2026-10-22 for coreutils alone: notify, which uu_tail uses, is CC0-1.0.
@@ -28,6 +32,22 @@ COREUTILS_LICENSE_EXCEPTIONS = [{"crate": "notify@8.2.2", "allow": ["CC0-1.0"]}]
 COREUTILS_LICENSE_SUFFIX = (
     b'\n[[licenses.exceptions]]\ncrate = "notify@8.2.2"\nallow = ["CC0-1.0"]\n'
 )
+# The brush guest's license exceptions, which the user allowed on 2026-10-23
+# for brush alone: notify (through uu_tail) and tiny-keccak (through uu_env's
+# rust-ini) are CC0-1.0, terminfo (brush-core) is WTFPL, and colored and
+# indent, which only brush-shell's tests use, are MPL-2.0. The brush audit
+# uses the root policy with these added.
+BRUSH_LICENSE_EXCEPTIONS = [
+    {"crate": "notify@8.2.2", "allow": ["CC0-1.0"]},
+    {"crate": "tiny-keccak@2.0.2", "allow": ["CC0-1.0"]},
+    {"crate": "terminfo@0.9.0", "allow": ["WTFPL"]},
+    {"crate": "colored@3.1.1", "allow": ["MPL-2.0"]},
+    {"crate": "indent@0.1.1", "allow": ["MPL-2.0"]},
+]
+BRUSH_LICENSE_SUFFIX = "".join(
+    f'\n[[licenses.exceptions]]\ncrate = "{e["crate"]}"\nallow = ["{e["allow"][0]}"]\n'
+    for e in BRUSH_LICENSE_EXCEPTIONS
+).encode()
 # What a guest's audit ignores for now, each approved by the user until the
 # pinned release no longer locks the crate, with the reason its ignore entry
 # gives: a RustSec advisory (`id`), or with no `id` the crate version being
@@ -40,6 +60,9 @@ COREUTILS_LICENSE_SUFFIX = (
 # allowed the same way until aube, ripgrep and coreutils lock 1.0.230.
 # serde_json 1.0.151 (coreutils) and 1.0.154 (aube, ripgrep) have three advisories
 # filed on 2026-12-06; the user allowed them on 2026-12-11 until each locks 1.0.157.
+# brush 0.5.0 locks the yanked pin-project-lite 0.2.18, the yanked serde crates
+# and serde_json 1.0.154; the user allowed these seven for brush alone on
+# 2027-01-01, the same way.
 ADVISORY_EXCEPTIONS = []
 COREUTILS_ADVISORY_EXCEPTIONS = [
     {
@@ -75,6 +98,39 @@ COREUTILS_ADVISORY_EXCEPTIONS = [
     },
 ]
 RIPGREP_ADVISORY_EXCEPTIONS = [
+    {
+        "crate": "serde@1.0.229",
+        "reason": "is yanked",
+    },
+    {
+        "crate": "serde_core@1.0.229",
+        "reason": "is yanked; locked through serde",
+    },
+    {
+        "crate": "serde_derive@1.0.229",
+        "reason": "is yanked; locked through serde",
+    },
+    {
+        "id": "RUSTSEC-2026-0649",
+        "crate": "serde_json@1.0.154",
+        "reason": "lets a RawValue from a Map skip JSON validation; fixed in 1.0.157",
+    },
+    {
+        "id": "RUSTSEC-2026-0650",
+        "crate": "serde_json@1.0.154",
+        "reason": "can overflow the stack past the nesting limit; fixed in 1.0.157",
+    },
+    {
+        "id": "RUSTSEC-2026-0659",
+        "crate": "serde_json@1.0.154",
+        "reason": "can give a non-UTF-8 error for a bool map key; fixed in 1.0.156",
+    },
+]
+BRUSH_ADVISORY_EXCEPTIONS = [
+    {
+        "crate": "pin-project-lite@0.2.18",
+        "reason": "is yanked",
+    },
     {
         "crate": "serde@1.0.229",
         "reason": "is yanked",
@@ -159,6 +215,17 @@ def ripgrep_policy(root_bytes, advisories):
     return root_bytes.replace(ROOT_IGNORE, advisory_ignore(advisories))
 
 
+def brush_policy(root_bytes, exceptions, advisories):
+    """The root policy with brush's approved exceptions, and nothing else."""
+    if exceptions != BRUSH_LICENSE_EXCEPTIONS:
+        raise ValueError("unapproved brush license exception")
+    if advisories != BRUSH_ADVISORY_EXCEPTIONS:
+        raise ValueError("unapproved brush advisory exception")
+    if root_bytes.count(ROOT_IGNORE) != 1:
+        raise ValueError("root policy lacks one empty advisory ignore list")
+    return root_bytes.replace(ROOT_IGNORE, advisory_ignore(advisories)) + BRUSH_LICENSE_SUFFIX
+
+
 def license_file_name(exception):
     name, version = exception["crate"].split("@")
     return f"{name}-{version}-{exception['allow'][0]}.txt"
@@ -212,7 +279,25 @@ def policy_receipt_valid(directory, receipt, root_bytes):
         raise ValueError("ripgrep config does not inherit exact root policy")
     if digest(config) != ripgrep["guest_config_sha256"]:
         raise ValueError("ripgrep config hash differs")
-    if receipt["audits"] != {"probe": 0, "aube": 0, "ripgrep": 0, "coreutils": 0}:
+    brush = receipt["brush_license_policy"]
+    if brush["exceptions"] != BRUSH_LICENSE_EXCEPTIONS:
+        raise ValueError("unapproved brush license exception")
+    if brush["advisories"] != BRUSH_ADVISORY_EXCEPTIONS:
+        raise ValueError("unapproved brush advisory exception")
+    config = directory / "brush-deny.toml"
+    if config.read_bytes() != brush_policy(root_bytes, brush["exceptions"], brush["advisories"]):
+        raise ValueError("brush config does not inherit exact root policy")
+    if digest(config) != brush["guest_config_sha256"]:
+        raise ValueError("brush config hash differs")
+    if set(brush["licenses"]) != {e["crate"] for e in BRUSH_LICENSE_EXCEPTIONS}:
+        raise ValueError("brush license text set differs")
+    for exception in BRUSH_LICENSE_EXCEPTIONS:
+        retained = brush["licenses"][exception["crate"]]
+        if digest(directory / "licenses" / license_file_name(exception)) != retained["sha256"]:
+            raise ValueError("license text hash differs")
+        if retained["source"] != REGISTRY:
+            raise ValueError("license exception crate is not from crates.io")
+    if receipt["audits"] != dict.fromkeys(GUESTS, 0):
         raise ValueError("full guest dependency audits did not pass")
 
 

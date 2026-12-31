@@ -68,14 +68,14 @@ class BuildEvidence(unittest.TestCase):
     def test_rejects_tampered_binary_hash(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
-            for name in ("probe", "aube", "ripgrep", "coreutils"):
+            for name in ("probe", "aube", "ripgrep", "coreutils", "brush"):
                 (root / name).write_bytes(elf())
             receipt = {
                 "exit": 0,
                 "source_unchanged": True,
                 "binaries": {
                     n: {"sha256": digest(root / n)}
-                    for n in ("probe", "aube", "ripgrep", "coreutils")
+                    for n in ("probe", "aube", "ripgrep", "coreutils", "brush")
                 },
             }
             (root / "aube").write_bytes(b"tampered")

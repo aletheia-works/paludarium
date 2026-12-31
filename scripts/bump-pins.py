@@ -7,6 +7,7 @@
     bump-pins.py aube --body body.md           # source-lock.json, evidence.py, the feature pages
     bump-pins.py ripgrep --body body.md        # the same for ripgrep
     bump-pins.py coreutils --body body.md      # the same for uutils coreutils
+    bump-pins.py brush --body body.md          # the same for brush
     bump-pins.py --self-test
 
 A guest's bump also drops each of its advisory exceptions whose crate the
@@ -45,6 +46,7 @@ GUESTS = {
     "aube": "aubepkg/aube",
     "ripgrep": "BurntSushi/ripgrep",
     "coreutils": "uutils/coreutils",
+    "brush": "reubeno/brush",
 }
 # The guests whose audit ignores advisories: the source-lock.json key and the
 # evidence.py list that both hold the exceptions.
@@ -52,6 +54,7 @@ GUEST_ADVISORIES = {
     "aube": ("guest_advisory_exceptions", "ADVISORY_EXCEPTIONS"),
     "ripgrep": ("ripgrep_advisory_exceptions", "RIPGREP_ADVISORY_EXCEPTIONS"),
     "coreutils": ("coreutils_advisory_exceptions", "COREUTILS_ADVISORY_EXCEPTIONS"),
+    "brush": ("brush_advisory_exceptions", "BRUSH_ADVISORY_EXCEPTIONS"),
 }
 # What a guest's bump must also check, beyond its build, audit and tests.
 GUEST_NOTES = {
@@ -60,6 +63,14 @@ GUEST_NOTES = {
         "coreutils_license_exceptions in source-lock.json names notify by its exact",
         "version (CC0-1.0, allowed for coreutils only). If the release moves notify,",
         "the build stops there: update the version in source-lock.json and",
+        "tests/guests/programs/evidence.py, and only for the same license.",
+    ],
+    "brush": [
+        "",
+        "brush_license_exceptions in source-lock.json names five crates by their exact",
+        "versions (notify and tiny-keccak CC0-1.0, terminfo WTFPL, colored and indent",
+        "MPL-2.0, allowed for brush only). If the release moves one of them, the build",
+        "stops there: update the version in source-lock.json and",
         "tests/guests/programs/evidence.py, and only for the same license.",
     ],
 }

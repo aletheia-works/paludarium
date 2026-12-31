@@ -205,8 +205,8 @@ jobs:
       matrix:
         pin: >-
           ${{ fromJSON(github.event.schedule == '0 6 * * 1' && '["kernel"]'
-          || github.event.schedule && '["toolchain", "rust-version", "aube", "ripgrep", "coreutils"]'
-          || '["toolchain", "rust-version", "kernel", "aube", "ripgrep", "coreutils"]') }}
+          || github.event.schedule && '["toolchain", "rust-version", "aube", "ripgrep", "coreutils", "brush"]'
+          || '["toolchain", "rust-version", "kernel", "aube", "ripgrep", "coreutils", "brush"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

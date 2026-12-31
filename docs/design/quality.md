@@ -505,11 +505,11 @@ every test passing.
 
 | When | What |
 |---|---|
-| Every pull request | unit tests on Linux, macOS and Windows (when the change can reach them, below); lint; dependency checks; the WebAssembly build; differential tests on x86-64 Linux, also with the native JIT; coverage; probe, aube, ripgrep and coreutils differential tests; acceptance tests in the four WebAssembly environments (Safari when the change can reach the Wasm module, below) and in WebKit on x86-64 Linux, which include the x87 process cases compared byte for byte with x86-64 Linux; fuzzing of the seven pull-request targets the change can affect (above) |
+| Every pull request | unit tests on Linux, macOS and Windows (when the change can reach them, below); lint; dependency checks; the WebAssembly build; differential tests on x86-64 Linux, also with the native JIT; coverage; probe, aube, ripgrep, coreutils and brush differential tests; acceptance tests in the four WebAssembly environments (Safari when the change can reach the Wasm module, below) and in WebKit on x86-64 Linux, which include the x87 process cases compared byte for byte with x86-64 Linux; fuzzing of the seven pull-request targets the change can affect (above) |
 | Every push to main | lint, clippy, the unit tests on Linux, the dependency checks and the build of the fuzz targets; every job of `ci.yml` while the workspace version has no tag yet (below) |
 | Every night | fuzzing of the 15 targets; differential tests on x86-64 Linux with the newest tagged kernel, and on macOS and Windows; Debian's own programs on x86-64 Linux, with and without the native JIT; the four WebAssembly environments and WebKit on x86-64 Linux with and without the JIT; the performance measurement |
 | Every day | every scheduled workflow is checked to have started on time; one that failed to start, did not run or was disabled opens an Issue |
-| Every week | Release Please opens the release PR, which merges itself once its checks pass ([Release process](../release)); the kernel of the nightly differential tests moves to the newest tag, in a pull request that runs them on it and waits for a person; the pinned nightly Rust, the workspace's `rust-version` (the latest stable Rust) and the aube, ripgrep and coreutils guests move to their latest releases, each in a pull request that merges itself once its checks pass |
+| Every week | Release Please opens the release PR, which merges itself once its checks pass ([Release process](../release)); the kernel of the nightly differential tests moves to the newest tag, in a pull request that runs them on it and waits for a person; the pinned nightly Rust, the workspace's `rust-version` (the latest stable Rust) and the aube, ripgrep, coreutils and brush guests move to their latest releases, each in a pull request that merges itself once its checks pass |
 | Before a release | all of the above on the exact code being released (below) |
 
 An ordinary push to main runs only the cheap jobs, about ten machine minutes
@@ -600,16 +600,20 @@ under the root policy. The build fetches the RustSec database once, trying
 up to three times, and checks every guest offline against that same copy,
 after fetching the guest's crates.io index entries (also tried up to three
 times), so that a yanked version is still found. A failed fetch only stops
-the build; it never lets a check pass. Only aube, ripgrep and coreutils have exceptions.
+the build; it never lets a check pass. Only aube, ripgrep, coreutils and brush have exceptions.
 coreutils has one license exception, for itself alone: the CC0-1.0 license of
 `notify` 8.2.2, which `uu_tail` uses; the build keeps its full license text.
-aube has the licenses of two crates. ripgrep has no license exception. Each may
+aube has the licenses of two crates. ripgrep has no license exception. brush
+has five, for itself alone: `notify` 8.2.2 and `tiny-keccak` 2.0.2 (CC0-1.0),
+`terminfo` 0.9.0 (WTFPL), and `colored` 3.1.1 and `indent` 0.1.1 (MPL-2.0),
+which only its tests use; the build keeps each full license text. Each may
 have advisory exceptions that the user allowed until the pinned release no
 longer locks the affected crate version: a RustSec advisory, or a yanked crate
-version. All three now allow the yanked `serde`, `serde_core` and
-`serde_derive` 1.0.229 and three `serde_json` advisories (RUSTSEC-2026-0649,
-RUSTSEC-2026-0650 and RUSTSEC-2026-0659); coreutils also allows the yanked
-`pin-project-lite` 0.2.17, which it locks through tokio. Each gives its reason
+version. ripgrep, coreutils and brush now allow the yanked `serde`,
+`serde_core` and `serde_derive` 1.0.229 and three `serde_json` advisories
+(RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659); coreutils also
+allows the yanked `pin-project-lite` 0.2.17, which it locks through tokio, and
+brush the yanked `pin-project-lite` 0.2.18. Each gives its reason
 in its ignore entry. An exception that no crate matches fails the audit. So when a release's `Cargo.lock` no
 longer has the crate, the weekly bump (`scripts/bump-pins.py`) removes the
 exception in the same pull request. `tests/guests/programs/evidence.py`

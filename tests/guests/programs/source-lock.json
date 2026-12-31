@@ -5,12 +5,20 @@
   "aube": {"repository": "https://github.com/aubepkg/aube", "tag": "v2.14.0", "revision": "6ac08c63a1a14513a4606c860ed3a34ae6c1e722", "lock_sha256": "805cc97ed0d3f65a83e7f590870ddd519f7ddf660e5b8f758d8f601280750f33", "primer": "empty file, outside unmodified source tree"},
   "ripgrep": {"repository": "https://github.com/BurntSushi/ripgrep", "tag": "16.0.0", "revision": "669cb4c755db20b26c3af3d923c042ae224c7496", "lock_sha256": "4216c9689e2f80812a51abde30731dbbf5f36d404fda3945bb50f10973336361"},
   "coreutils": {"repository": "https://github.com/uutils/coreutils", "tag": "0.13.0", "revision": "07b76df463390fd56856725201ae52df5df0a063", "lock_sha256": "a86913b2ebcbff692b0ebb7c998b65ff4ee4cdce7f12f95e4ce0dff148178b8f"},
+  "brush": {"repository": "https://github.com/reubeno/brush", "tag": "brush-shell-v0.5.0", "revision": "fb37b00bc81218559ed9271376938133c334e9ba", "lock_sha256": "db3abd6e51aff16e4ab06e6e7dd5e9abef0a23e71cf83f0c29b9039bf7fc38f5"},
   "guest_license_exceptions": [
     {"crate": "webpki-root-certs@1.0.10", "allow": ["CDLA-Permissive-2.0"]},
     {"crate": "option-ext@0.2.0", "allow": ["MPL-2.0"]}
   ],
   "coreutils_license_exceptions": [
     {"crate": "notify@8.2.2", "allow": ["CC0-1.0"]}
+  ],
+  "brush_license_exceptions": [
+    {"crate": "notify@8.2.2", "allow": ["CC0-1.0"]},
+    {"crate": "tiny-keccak@2.0.2", "allow": ["CC0-1.0"]},
+    {"crate": "terminfo@0.9.0", "allow": ["WTFPL"]},
+    {"crate": "colored@3.1.1", "allow": ["MPL-2.0"]},
+    {"crate": "indent@0.1.1", "allow": ["MPL-2.0"]}
   ],
   "guest_advisory_exceptions": [],
   "coreutils_advisory_exceptions": [
@@ -47,6 +55,39 @@
     }
   ],
   "ripgrep_advisory_exceptions": [
+    {
+      "crate": "serde@1.0.229",
+      "reason": "is yanked"
+    },
+    {
+      "crate": "serde_core@1.0.229",
+      "reason": "is yanked; locked through serde"
+    },
+    {
+      "crate": "serde_derive@1.0.229",
+      "reason": "is yanked; locked through serde"
+    },
+    {
+      "id": "RUSTSEC-2026-0649",
+      "crate": "serde_json@1.0.154",
+      "reason": "lets a RawValue from a Map skip JSON validation; fixed in 1.0.157"
+    },
+    {
+      "id": "RUSTSEC-2026-0650",
+      "crate": "serde_json@1.0.154",
+      "reason": "can overflow the stack past the nesting limit; fixed in 1.0.157"
+    },
+    {
+      "id": "RUSTSEC-2026-0659",
+      "crate": "serde_json@1.0.154",
+      "reason": "can give a non-UTF-8 error for a bool map key; fixed in 1.0.156"
+    }
+  ],
+  "brush_advisory_exceptions": [
+    {
+      "crate": "pin-project-lite@0.2.18",
+      "reason": "is yanked"
+    },
     {
       "crate": "serde@1.0.229",
       "reason": "is yanked"

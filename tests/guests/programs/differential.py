@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 
+from brush import arguments, compare_brush
 from comparison import compare, probe_pass
 from comparison_args import compare_original, comparison_config
 from coreutils import compare_coreutils, runner
@@ -178,6 +179,26 @@ def differential(executable, *, original_argv=False):
             runner(operation, executable, guests, scratch, operations, config["environment"]),
             record_coreutils,
         )
+        observations["brush"] = {}
+
+        def record_brush(name, row):
+            observations["brush"][name] = row
+            (output / "observations.json").write_text(json.dumps(observations, indent=2) + "\n")
+
+        compare_brush(
+            native,
+            guests,
+            lambda case: operation(
+                executable,
+                guests / "brush",
+                arguments(case),
+                operations / ("brush-" + case["name"]),
+                config["environment"],
+                fixture,
+                program="/brush",
+            ),
+            record_brush,
+        )
         for case in config["aube"][:2]:
             name = "default-" + case["name"]
             row = operation(
@@ -224,7 +245,7 @@ def differential(executable, *, original_argv=False):
         (output / "observations.json").write_text(json.dumps(observations, indent=2) + "\n")
     print(
         "fixed guest programs differential: eight probe items, four aube commands"
-        ", the ripgrep searches and the coreutils cases passed"
+        ", the ripgrep searches, the coreutils cases and the brush scripts passed"
     )
 
 

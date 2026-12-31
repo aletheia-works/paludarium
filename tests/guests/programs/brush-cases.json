@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "note": "Each case runs `brush -c <script>` in fixtures/app before aube changes it, and writes no file. A script is one line: the emulator's operation takes one argument a line. Only brush's own builtins run: PATH has no program. A command that is not found, $0, pwd and the messages that name brush by its argv[0] are left out: that is its host path natively and /brush in the emulator. A glob names the fixture's files, not `*`: the emulator's directory also has /brush, /home, /tmp and /outside. The children of many-children write one line each into a pipe, in the order they are scheduled; the lines are counted, not printed. wait-status prints 0 for a child that exited with 5: brush 0.5.0 gives that on Linux too, where bash gives 5.",
+  "cases": [
+    {"name": "variables", "script": "x=5; y=$((x * 3 + 1)); echo \"x=$x y=$y ${#y}\""},
+    {"name": "for-loop", "script": "for i in 1 2 3; do printf '%s,' \"$i\"; done; echo"},
+    {"name": "while-arithmetic", "script": "i=0; s=0; while [ $i -lt 10 ]; do s=$((s + i)); i=$((i + 1)); done; echo $s"},
+    {"name": "function-status", "script": "f() { echo \"in $1\"; return 3; }; f a; echo \"status $?\""},
+    {"name": "case-glob", "script": "for f in *.json filedep/* missing/*; do case $f in p*) echo \"p: $f\";; *) echo \"other: $f\";; esac; done"},
+    {"name": "command-substitution", "script": "v=$(echo inner; echo two); echo \"[$v]\""},
+    {"name": "pipeline-read", "script": "echo a b c | while read -r x y z; do echo \"$z $y $x\"; done"},
+    {"name": "subshell", "script": "(exit 7); echo $?; (x=1; echo $x); echo \"${x:-unset}\""},
+    {"name": "here-string", "script": "read -r a b <<< \"one two\"; echo \"$b-$a\""},
+    {"name": "read-file", "script": "n=0; while IFS= read -r line; do n=$((n + 1)); done < package.json; echo \"lines $n\""},
+    {"name": "parameter-expansion", "script": "v=hello_world; echo \"${v%_*} ${v#*_} ${v^^} ${v/o/0} ${v:2:3}\""},
+    {"name": "arrays", "script": "a=(x y z); a+=(w); echo \"${#a[@]} ${a[1]} ${a[@]:2}\"; declare -A m=([k]=v); echo \"${m[k]}\""},
+    {"name": "exit-status", "script": "exit 42"},
+    {"name": "and-or", "script": "false || echo or; true && echo and; ! true; echo $?"},
+    {"name": "background-wait", "script": "(echo bg) & wait $!; echo \"waited $?\""},
+    {"name": "wait-status", "script": "(exit 5) & wait $!; echo \"waited $?\""},
+    {"name": "exit-trap", "script": "trap 'echo bye' EXIT; echo hi"},
+    {"name": "stderr", "script": "echo err >&2; echo out"},
+    {"name": "file-tests", "script": "[ -f package.json ] && echo file; [ -d filedep ] && echo dir; [ -e missing ] || echo none"},
+    {"name": "printf", "script": "printf '%5.2f|%-4s|%03d|%x\\n' 3.14159 ab 7 255"},
+    {"name": "errexit", "script": "set -e; false; echo not"},
+    {"name": "change-directory", "script": "cd filedep && [ -f package.json ] && echo in; cd .. && [ -d filedep ] && echo back"},
+    {"name": "pipefail", "script": "set -o pipefail; false | true; echo $?; true | false; echo $?"},
+    {"name": "many-children", "script": "for i in 1 2 3 4 5 6 7 8; do (echo $i) & done | { n=0; while read -r line; do n=$((n + 1)); done; echo $n; }"}
+  ]
+}

@@ -12,15 +12,14 @@ paludarium は、土台から順に、次の段階で作りました。
 | 公開 | crates.io、npm、JSR に公開する | crates.io と npm は 0.1.0 から、JSR は 0.15.0 の次のリリースから（[リリース](https://github.com/aletheia-works/paludarium/releases)） |
 
 それぞれの段階では、「その段階のプログラムが、本物の x86-64 Linux と同じ結果になる」ことを、
-差分テストで確かめてから次へ進みました。その後、probe と aube に加えて、ripgrep と
-uutils の coreutils も確かめたプログラムになりました（[対応している機能](../guide/features#programs-verified)）。
+差分テストで確かめてから次へ進みました。その後、probe と aube に加えて、ripgrep、
+uutils の coreutils、brush シェルも確かめたプログラムになりました（[対応している機能](../guide/features#programs-verified)）。
 
 ## これから
 
 決まった予定ではありませんが、次のようなことを考えています。
 
-- 確かめるプログラムに、brush シェルを加える。今のリリースは、依存先の取り下げられた
-  クレートやセキュリティのアドバイザリのためにゲストの監査を通らないので、次のリリースを待っています。
+- brush シェルを、macOS・Windows と WebAssembly でも比べる。いま比べているのは Linux だけです。
 - まだ Linux 7.0 に従っている部分を最新の Linux に合わせる
   （[どの Linux を再現するか](./quality#which-linux-it-reproduces)）。
 - 対応するシステムコールと命令を増やす（[制限](../guide/limitations) を参照）。

@@ -11,6 +11,9 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from evidence import (
     ADVISORY_EXCEPTIONS,
+    BRUSH_ADVISORY_EXCEPTIONS,
+    BRUSH_LICENSE_EXCEPTIONS,
+    BRUSH_LICENSE_SUFFIX,
     COREUTILS_ADVISORY_EXCEPTIONS,
     COREUTILS_LICENSE_EXCEPTIONS,
     COREUTILS_LICENSE_SUFFIX,
@@ -20,6 +23,7 @@ from evidence import (
     RIPGREP_ADVISORY_EXCEPTIONS,
     ROOT_IGNORE,
     advisory_ignore,
+    brush_policy,
     coreutils_policy,
     digest,
     guest_policy,
@@ -151,6 +155,45 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 policy(root)
 
+    def test_brush_policy_adds_only_its_exceptions(self):
+        lock = json_source_lock()
+        self.assertEqual(lock["brush_license_exceptions"], BRUSH_LICENSE_EXCEPTIONS)
+        self.assertEqual(lock["brush_advisory_exceptions"], BRUSH_ADVISORY_EXCEPTIONS)
+        config = brush_policy(EMPTY, BRUSH_LICENSE_EXCEPTIONS, BRUSH_ADVISORY_EXCEPTIONS)
+        self.assertEqual(
+            config,
+            b"[advisories]\n" + advisory_ignore(BRUSH_ADVISORY_EXCEPTIONS) + BRUSH_LICENSE_SUFFIX,
+        )
+        parsed = tomllib.loads(config.decode())
+        self.assertEqual(parsed["licenses"]["exceptions"], BRUSH_LICENSE_EXCEPTIONS)
+        self.assertEqual(parsed_ignores(config), ignored(BRUSH_ADVISORY_EXCEPTIONS))
+        # Each entry has a reason of its own.
+        self.assertTrue(all(a["reason"] for a in BRUSH_ADVISORY_EXCEPTIONS))
+        for advisories in (
+            [*BRUSH_ADVISORY_EXCEPTIONS, OTHER_ADVISORY],
+            BRUSH_ADVISORY_EXCEPTIONS[:-1],
+            BRUSH_ADVISORY_EXCEPTIONS[1:],
+        ):
+            with self.subTest(advisories=advisories), self.assertRaises(ValueError):
+                brush_policy(EMPTY, BRUSH_LICENSE_EXCEPTIONS, advisories)
+        for exceptions in (
+            [],
+            BRUSH_LICENSE_EXCEPTIONS[:-1],
+            [
+                {**BRUSH_LICENSE_EXCEPTIONS[0], "crate": "notify@8.2.3"},
+                *BRUSH_LICENSE_EXCEPTIONS[1:],
+            ],
+            [
+                {**BRUSH_LICENSE_EXCEPTIONS[0], "allow": ["CC0-1.0", "MIT"]},
+                *BRUSH_LICENSE_EXCEPTIONS[1:],
+            ],
+            [*BRUSH_LICENSE_EXCEPTIONS, *LICENSE_EXCEPTIONS[:1]],
+        ):
+            with self.subTest(exceptions=exceptions), self.assertRaises(ValueError):
+                brush_policy(EMPTY, exceptions, BRUSH_ADVISORY_EXCEPTIONS)
+        with self.assertRaises(ValueError):
+            brush_policy(b"", BRUSH_LICENSE_EXCEPTIONS, BRUSH_ADVISORY_EXCEPTIONS)
+
     def test_other_advisory_exceptions_rejected(self):
         cases = [[*ADVISORY_EXCEPTIONS, OTHER_ADVISORY]]
         # A changed or missing entry, while there is one to change.
@@ -213,10 +256,27 @@ class PolicyTests(unittest.TestCase):
                     "source": REGISTRY,
                     "sha256": digest(license_file),
                 }
+            brush_config = directory / "brush-deny.toml"
+            brush_whole = brush_policy(root, BRUSH_LICENSE_EXCEPTIONS, BRUSH_ADVISORY_EXCEPTIONS)
+            brush_config.write_bytes(brush_whole)
+            brush_licenses = {}
+            for exception in BRUSH_LICENSE_EXCEPTIONS:
+                license_file = directory / "licenses" / license_file_name(exception)
+                license_file.write_bytes(b"complete test license fixture\n")
+                brush_licenses[exception["crate"]] = {
+                    "source": REGISTRY,
+                    "sha256": digest(license_file),
+                }
             ripgrep_config = directory / "ripgrep-deny.toml"
             ripgrep_config.write_bytes(ripgrep_policy(root, RIPGREP_ADVISORY_EXCEPTIONS))
             receipt = {
-                "audits": {"probe": 0, "aube": 0, "ripgrep": 0, "coreutils": 0},
+                "audits": {"probe": 0, "aube": 0, "ripgrep": 0, "coreutils": 0, "brush": 0},
+                "brush_license_policy": {
+                    "exceptions": copy.deepcopy(BRUSH_LICENSE_EXCEPTIONS),
+                    "advisories": copy.deepcopy(BRUSH_ADVISORY_EXCEPTIONS),
+                    "guest_config_sha256": digest(brush_config),
+                    "licenses": brush_licenses,
+                },
                 "ripgrep_advisory_policy": {
                     "advisories": copy.deepcopy(RIPGREP_ADVISORY_EXCEPTIONS),
                     "guest_config_sha256": digest(ripgrep_config),
@@ -315,6 +375,42 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 policy_receipt_valid(directory, receipt, root)
             ripgrep["guest_config_sha256"] = digest(ripgrep_config)
+            policy_receipt_valid(directory, receipt, root)
+            brush = receipt["brush_license_policy"]
+            brush_config.write_bytes(root)
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            brush_config.write_bytes(brush_whole)
+            wtfpl = directory / "licenses/terminfo-0.9.0-WTFPL.txt"
+            wtfpl.write_bytes(b"truncated")
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            wtfpl.write_bytes(b"complete test license fixture\n")
+            brush["exceptions"] = BRUSH_LICENSE_EXCEPTIONS[:-1]
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            brush["exceptions"] = copy.deepcopy(BRUSH_LICENSE_EXCEPTIONS)
+            brush["advisories"] = [*BRUSH_ADVISORY_EXCEPTIONS, OTHER_ADVISORY]
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            brush["advisories"] = copy.deepcopy(BRUSH_ADVISORY_EXCEPTIONS)
+            brush["licenses"]["terminfo@0.9.0"]["source"] = "git+https://example.invalid"
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            brush["licenses"]["terminfo@0.9.0"]["source"] = REGISTRY
+            removed = brush["licenses"].pop("indent@0.1.1")
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            brush["licenses"]["indent@0.1.1"] = removed
+            brush["guest_config_sha256"] = "0" * 64
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            brush["guest_config_sha256"] = digest(brush_config)
+            policy_receipt_valid(directory, receipt, root)
+            receipt["audits"]["brush"] = 4
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            receipt["audits"]["brush"] = 0
             policy_receipt_valid(directory, receipt, root)
 
     def test_failure_still_records_source_after(self):

@@ -11625,6 +11625,13 @@ one only with an `--allow-net`.
   split and remove files, with errors such as a missing file or a directory
   that is not empty. `id`, `uname`, `pwd` and `env` are not compared, because
   they print the host's identity, path and environment.
+- **brush**: a shell written in Rust that follows bash (brush-shell-v0.5.0).
+  24 scripts give the same output and exit status as on real Linux. They use
+  variables and arithmetic, loops, functions, `case` and globs, command
+  substitution, pipelines, subshells, arrays, `trap`, background jobs with
+  `wait`, `set -e` and `pipefail`. Only brush's own builtins run, and the
+  messages that name brush by the path it was started with are not compared.
 
-All of them give the same results as a real x86-64 Linux on Linux, macOS and
-Windows, and on Node.js, Chromium, Firefox and Safari.
+All of them but brush give the same results as a real x86-64 Linux on Linux,
+macOS and Windows, and on Node.js, Chromium, Firefox and Safari. brush is
+compared on Linux only so far.

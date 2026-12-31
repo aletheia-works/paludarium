@@ -247,6 +247,17 @@ pub fn mount_device(mounts: &[MountPoint], path: &[u8]) -> u64 {
 /// ([`FileSystem::open_holding`]).
 pub type Hold<'a> =
     &'a mut dyn FnMut(&[u8], &dyn Fn() -> Result<Option<FileStat>, Errno>) -> Result<u32, Errno>;
+/// Where a step up from a directory a walk started in leads
+/// ([`FileSystem::step_up`]).
+pub enum StepUp {
+    /// To this directory, on the topmost of the mounts on it.
+    To(HeldMount, Vec<u8>),
+    /// The mount is here and no directory holds this one, as the root of all
+    /// and the root of a tree that was taken off.
+    Stays,
+    /// The mount is not here.
+    NotHere,
+}
 pub trait FileSystem: HostFs {
     /// This filesystem seen by a process whose root is the directory at
     /// `root`, a resolved path from the machine's root ([`HostFs::root`]):
@@ -284,6 +295,13 @@ pub trait FileSystem: HostFs {
     /// finds the file: none where mounts allow all.
     fn allowed_by(&self, _writer: &MountPin) -> Option<Arc<dyn FileSystem>> {
         None
+    }
+    /// Where a step up from `place` leads, a directory a walk started in on
+    /// `mount`: the directory that holds it, as [`Self::above`], with the
+    /// topmost mount on that one, as [`Self::over`], both from one look at the
+    /// mounts.
+    fn step_up(&self, _mount: &HeldMount, _place: &[u8]) -> StepUp {
+        StepUp::NotHere
     }
     /// The topmost of the mounts on `place`, a directory on `mount`, or that
     /// mount where none is on it: where a walk that comes to the directory

@@ -549,12 +549,15 @@ fn a_step_up_comes_to_where_the_walk_does() {
             &names,
             &on_top,
         );
+        put(&*fs, "/a/later", "later");
+        let later = ["later", "beside", "dir/both"];
+        let found = [Some("later"), None, None];
         same(
             &walks,
             "from the start, into a later mount",
             &dir,
-            &beside,
-            &[None; 3],
+            &later,
+            &found,
         );
         same(
             &walks,
@@ -589,17 +592,14 @@ fn a_step_up_comes_to_where_the_walk_does() {
             &[Some("cover"), Some("on top"), None],
         );
     }
-    let (fs, _) = covered(true);
-    let on = fs.held_mount(b"/a/dir", true).unwrap();
-    let gone = Route::on(on, b"/a/dir".to_vec());
-    fs.umount(fs.mount_id(b"/a/dir"), false).unwrap();
-    let walks = Walks::new(fs);
-    let names = ["beside", "dir/both", "dir/cover"];
-    same(
-        &walks,
-        "a mount not here",
-        &gone,
-        &names,
-        &[Some("beside"), Some("below"), None],
-    );
+    for bind in [false, true] {
+        let (fs, _) = covered(bind);
+        let on = fs.held_mount(b"/a/dir", true).unwrap();
+        let gone = Route::on(on, b"/a/dir".to_vec());
+        fs.umount(fs.mount_id(b"/a/dir"), false).unwrap();
+        let walks = Walks::new(fs);
+        let names = ["beside", "dir/both", "dir/cover"];
+        let found = [Some("beside"), Some("below"), None];
+        same(&walks, "a mount not here", &gone, &names, &found);
+    }
 }

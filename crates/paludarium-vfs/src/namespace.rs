@@ -5397,6 +5397,32 @@ impl FileSystem for NamespacedFs {
             allowed: Some(writer.clone()),
         }))
     }
+    fn step_up(&self, mount: &HeldMount, place: &[u8]) -> crate::StepUp {
+        let entries = self.table.snapshot();
+        let Some(mut on) = entries
+            .iter()
+            .position(|e| e.token.unique == mount.unique() && within(place, &e.point))
+        else {
+            return crate::StepUp::NotHere;
+        };
+        while entries[on].point == place {
+            let under = entries.iter().position(|e| e.id() == entries[on].parent);
+            match under {
+                Some(under) if under != on => on = under,
+                _ => return crate::StepUp::Stays,
+            }
+        }
+        let above = parent_path(place);
+        let top = self.cross(
+            &entries,
+            Loc {
+                at: Some(on),
+                path: above.clone(),
+            },
+        );
+        let top = &entries[top.at.unwrap_or(on)];
+        crate::StepUp::To(HeldMount(Arc::clone(&top.token) as Arc<dyn Pinned>), above)
+    }
     fn over(&self, mount: &HeldMount, place: &[u8]) -> Option<HeldMount> {
         let entries = self.table.snapshot();
         let on = entries

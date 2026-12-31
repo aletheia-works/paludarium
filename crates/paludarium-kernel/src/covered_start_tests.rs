@@ -216,6 +216,9 @@ fn a_step_up_from_below_a_cover_is_told_through_the_page_cache() {
         assert_eq!((top.shown(), size(&top)), (&b"/tmp/t/dir"[..], Ok(5)));
         let above = fs.up(&below).unwrap();
         assert_eq!(above.shown(), b"/tmp/t");
+        // On its mount, not the path from the root.
+        assert_eq!(Some(&above), fs.holder(&below).as_ref());
+        assert_ne!(above, Route::from_root("/tmp/t"));
         assert_eq!(size(&above.join(b"dir")), Ok(5), "bind {bind}");
         let dots = fs.normalized(&below.join(b"sub/../name")).unwrap();
         assert_eq!(fs.metadata(&dots, true).map(|stat| stat.size), Ok(5));

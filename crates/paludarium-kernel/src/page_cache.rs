@@ -3083,6 +3083,9 @@ impl FileSystem for CoherentFs {
             caches: Arc::clone(&self.caches),
         }))
     }
+    fn step_up(&self, mount: &HeldMount, place: &[u8]) -> paludarium_vfs::StepUp {
+        self.inner.step_up(mount, place)
+    }
     fn over(&self, mount: &HeldMount, place: &[u8]) -> Option<HeldMount> {
         self.inner.over(mount, place)
     }

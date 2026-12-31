@@ -6,7 +6,7 @@ use std::sync::Arc;
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, New, Xattrs};
 use paludarium_types::Errno;
 
-use crate::{FileSystem, HeldMount, MountPin, MountPoint, ReadOnly};
+use crate::{FileSystem, HeldMount, MountPin, MountPoint, ReadOnly, StepUp};
 
 /// Where the walk of a [`Route`]'s path starts.
 #[derive(Clone)]
@@ -285,20 +285,16 @@ impl Walks {
         if above.path.len() > at.len() {
             return Some(above);
         }
-        let held = match place.path == at {
-            true => self.0.above(on, at),
-            false => Some((on.clone(), at.to_vec())),
-        };
-        match held {
-            Some((on, above)) => {
-                let top = self.0.over(&on, &above).unwrap_or(on);
-                Some(Route::on(top, above))
-            }
-            // The mount is here and no directory holds this one, as the
-            // root of a tree that was taken off: the step stays.
-            None if self.0.over(on, at).is_some() => None,
-            // The mount is not here: by the text, as the place is walked.
-            None => Some(above),
+        if place.path != at {
+            let top = self.0.over(on, at).unwrap_or_else(|| on.clone());
+            return Some(Route::on(top, at.to_vec()));
+        }
+        // One look at the mounts tells which of the three it is.
+        match self.0.step_up(on, at) {
+            StepUp::To(top, above) => Some(Route::on(top, above)),
+            StepUp::Stays => None,
+            // By the text, as the place is walked.
+            StepUp::NotHere => Some(above),
         }
     }
     /// [`Route::normalized`], with each `..` leading where [`Self::up`] says.

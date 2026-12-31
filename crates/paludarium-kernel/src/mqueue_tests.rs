@@ -1414,17 +1414,18 @@ fn a_state_line_is_shorter_than_a_new_queue_s_file() {
     assert!(most.len() < FILENT_SIZE, "{}", most.len());
 }
 
-/// The reads of a queue's file that this leaves as they were, where its
-/// file was made shorter than its line: one by `io_submit`, a `sendfile` and
-/// a `splice` end at the file's size, and a `preadv2` with `RWF_NOWAIT` is
-/// refused, into a buffer that cannot be written too.
+/// What is not a plain read of a queue's file, with the answers of
+/// `tests/guests/processes/queue-copies.c` on Linux 7.4: `io_submit` refuses
+/// a read of one as it is submitted, `sendfile` and `splice` refuse one to
+/// take from unless they are asked for nothing, and a `preadv2` with
+/// `RWF_NOWAIT` is refused. A file made empty (the size of a new queue's
+/// here) answers the same.
 #[test]
-fn a_shortened_queue_s_other_reads_stay_as_they_were() {
+fn a_queue_s_file_is_not_spliced_and_not_read_by_io_submit() {
     const END: u64 = DATA + 4 * PAGE_SIZE;
     const CTX: u64 = DATA + 0xc00;
     const IOCB: u64 = DATA + 0xc40;
     const POINTER: u64 = DATA + 0xc80;
-    const EVENTS: u64 = DATA + 0xd00;
     const OFFSET: u64 = DATA + 0xe00;
     const IOV: u64 = DATA + 0xe40;
     let mut e = Env::new();
@@ -1434,47 +1435,49 @@ fn a_shortened_queue_s_other_reads_stay_as_they_were() {
     assert!(q >= 0, "{q}");
     let q = q as u64;
     let truncate = |e: &mut Env, size: u64| e.call(dev::FTRUNCATE, [q, size, 0, 0, 0, 0]);
-
-    // io_submit: a read of 100 into the 5 bytes before a page not mapped.
-    assert_eq!(truncate(&mut e, 5), 0);
     assert_eq!(e.call(206, [1, CTX, 0, 0, 0, 0]), 0);
     let ctx = e.long(CTX) as u64;
-    let mut iocb = [0u8; 64];
-    iocb[20..24].copy_from_slice(&(q as u32).to_le_bytes());
-    iocb[24..32].copy_from_slice(&(END - 5).to_le_bytes());
-    iocb[32..40].copy_from_slice(&100u64.to_le_bytes());
-    e.put(IOCB, &iocb);
-    e.put(POINTER, &IOCB.to_le_bytes());
-    assert_eq!(e.call(209, [ctx, 1, POINTER, 0, 0, 0]), 1);
-    assert_eq!(e.call(208, [ctx, 1, 1, EVENTS, 0, 0]), 1);
-    assert_eq!(e.long(EVENTS + 16), 5);
-    assert_eq!(e.get(END - 5, 5), b"QSIZE");
-
+    assert_eq!(e.call(PIPE2, [FDS, 0, 0, 0, 0, 0]), 0);
+    let write = u64::from(u32::from_le_bytes(e.get(FDS + 4, 4).try_into().unwrap()));
+    for size in [80, 5, 0, 1000] {
+        assert_eq!(truncate(&mut e, size), 0);
+        // io_submit: a read (0), a write (1), and those of parts (7, 8).
+        for opcode in [0u16, 1, 7, 8] {
+            let mut iocb = [0u8; 64];
+            iocb[16..18].copy_from_slice(&opcode.to_le_bytes());
+            iocb[20..24].copy_from_slice(&(q as u32).to_le_bytes());
+            iocb[24..32].copy_from_slice(&DATA.to_le_bytes());
+            iocb[32..40].copy_from_slice(&1u64.to_le_bytes());
+            e.put(IOCB, &iocb);
+            e.put(POINTER, &IOCB.to_le_bytes());
+            assert_eq!(
+                e.call(209, [ctx, 1, POINTER, 0, 0, 0]),
+                -22,
+                "{size} {opcode}"
+            );
+        }
+        for from in [0u64, 30, 70, 2000] {
+            e.put(OFFSET, &from.to_le_bytes());
+            assert_eq!(
+                e.call(40, [write, q, OFFSET, 100, 0, 0]),
+                -22,
+                "{size} {from}"
+            );
+            e.put(OFFSET, &from.to_le_bytes());
+            assert_eq!(
+                e.call(275, [q, OFFSET, write, 0, 100, 0]),
+                -22,
+                "{size} {from}"
+            );
+        }
+        assert_eq!(e.call(40, [write, q, 0, 0, 0, 0]), 0);
+        assert_eq!(e.call(275, [q, 0, write, 0, 0, 0]), 0);
+    }
     // preadv2 with RWF_NOWAIT at the file's position, into a page not mapped.
     assert_eq!(truncate(&mut e, 0), 0);
     e.put(IOV, &[END.to_le_bytes(), 100u64.to_le_bytes()].concat());
     let minus = u64::MAX;
     assert_eq!(e.call(327, [q, IOV, 1, minus, minus, 8]), -95);
-
-    // sendfile and splice from past the line's end, in a file of 80 bytes.
-    assert_eq!(truncate(&mut e, 80), 0);
-    let refs = e.name(b"/proc/self/clear_refs");
-    let out = e.call(OPEN, [refs, 1, 0, 0, 0, 0]);
-    assert!(out >= 0, "{out}");
-    e.put(OFFSET, &70u64.to_le_bytes());
-    assert_eq!(e.call(40, [out as u64, q, OFFSET, 100, 0, 0]), -22);
-    assert_eq!(e.call(PIPE2, [FDS, 0, 0, 0, 0, 0]), 0);
-    let write = u64::from(u32::from_le_bytes(e.get(FDS + 4, 4).try_into().unwrap()));
-    e.put(OFFSET, &70u64.to_le_bytes());
-    let spliced = e.call(275, [q, OFFSET, write, 0, 100, 0]);
-    // From a file of 5 bytes, both stop at its size.
-    assert_eq!(truncate(&mut e, 5), 0);
-    e.put(OFFSET, &0u64.to_le_bytes());
-    let short = e.call(275, [q, OFFSET, write, 0, 100, 0]);
-    assert_eq!((spliced, short), (0, 5));
-    // Past that size a `sendfile` has nothing to send, whatever takes it.
-    e.put(OFFSET, &10u64.to_le_bytes());
-    assert_eq!(e.call(40, [out as u64, q, OFFSET, 100, 0, 0]), 0);
 }
 
 /// `dev_paths`: the calls on a queue's path in `/dev/mqueue`, which change

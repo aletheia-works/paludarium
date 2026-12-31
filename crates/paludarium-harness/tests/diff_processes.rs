@@ -2287,6 +2287,7 @@ mod linux {
         pty_vhangup => ("pty-vhangup", "pty", root),
         // Gives a queue another owner and makes an IPC namespace (CAP_CHOWN,
         // CAP_SYS_ADMIN).
+        queue_copies => ("queue-copies", "queue-copies"),
         queue_events => ("queue-events", "queue-events", root),
         queue_reads => ("queue-reads", "queue-reads"),
         // Root gives a random device entropy (CAP_SYS_ADMIN).

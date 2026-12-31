@@ -21036,8 +21036,9 @@ mod inotify {
         assert_ne!(word(&mut f, 4, "/to/x", 0), u64::MAX);
     }
     /// A ring's read of a queue that `mq_open` opened tells nothing, as Linux has
-    /// it wait for a message first (`limitations.md`), nor does its copy or
-    /// `fallocate`; the read of one opened by its path is told of.
+    /// it wait for a message first (`limitations.md`), nor does its
+    /// `fallocate`, nor its copy, which is refused; the read of one opened by
+    /// its path is told of.
     #[test]
     fn a_ring_tells_nothing_of_a_queue_that_mq_open_opened() {
         let mut f = fixture();
@@ -21068,14 +21069,16 @@ mod inotify {
                 super::io_uring::push(&mut f, &r, 0, &entry);
                 assert_eq!(f.ret(426, &[r.fd, 1, 1, 1, 0, 0]), 1);
                 let answers = super::io_uring::reap(&mut f, &r);
-                let refused = (entry[0], fd) == (65, by_path);
+                let refused = entry[0] == 65;
                 assert_eq!(answers[0].1 < 0, refused, "{answers:?}");
                 assert_eq!(events(&mut f, on).len(), told, "{fd} {}", entry[0]);
             }
         }
     }
-    /// A call that Linux refuses of a queue tells nothing of one, though it is let
-    /// through here (`limitations.md`), however the queue was opened.
+    /// A call that Linux refuses of a queue tells nothing of one, however the
+    /// queue was opened: a `sendfile`, a `splice` and a `copy_file_range` from
+    /// one are refused here too, and a `fallocate` is let through
+    /// (`limitations.md`).
     #[test]
     fn a_queue_tells_nothing_of_a_call_it_has_no_operation_for() {
         let mut f = fixture();
@@ -21108,14 +21111,10 @@ mod inotify {
                 (326, [q, 0, out, 0, 10, 0]),
             ] {
                 assert_eq!(f.ret(8, &[q, 0, 0]), 0);
-                // Nothing on the file system of one opened by its path takes a
-                // copy.
-                let moved = if (n, q) == (326, by_path) {
-                    errno(Errno(18))
-                } else {
-                    10
-                };
-                assert_eq!(f.ret(n, &args), moved, "{n}");
+                // A queue's file has nothing to splice from, and nothing on
+                // another file system takes a copy of it.
+                let refused = if n == 326 { Errno(18) } else { Errno::EINVAL };
+                assert_eq!(f.ret(n, &args), errno(refused), "{n}");
             }
             assert_eq!(events(&mut f, on), [], "{q}");
             assert!(f.ret(17, &[q, BUF, 10, 0]) > 0);

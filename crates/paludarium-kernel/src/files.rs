@@ -7219,7 +7219,7 @@ fn most_bytes(file: &Arc<dyn FileHandle>) -> u64 {
 /// Where reads of a regular file stop: at its size, but for /proc's files,
 /// which say 0 as Linux's do and end where their `read` does. A message
 /// queue's stop no sooner than its state line can end, whatever size a
-/// truncate gave the file ([`kept_limit`] for the reads left as they were).
+/// truncate gave the file.
 fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
     if file.as_any().is_some_and(|file| {
         file.is::<crate::proc::PagemapFile>()
@@ -7233,15 +7233,6 @@ fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
         metadata.size.max(crate::mqueue::FILENT_SIZE as u64)
     } else {
         metadata.size
-    }
-}
-/// [`read_limit`] for a ring's read, `sendfile` and `splice`, which still
-/// stop at the size of a message queue's file (`limitations.md`).
-fn kept_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
-    if crate::mqueue::is_queue(&**file) {
-        metadata.size
-    } else {
-        read_limit(file, metadata)
     }
 }
 /// The bytes to transfer for a request of `count` at `offset`: at most
@@ -7801,9 +7792,10 @@ pub(crate) fn copy_range(
     {
         return Err(Errno::EBADF);
     }
-    // Both files must be on one filesystem.
+    // Both files must be on one filesystem, and a message queue's file is
+    // on one that copies to no other and has no copy of its own.
     let same_mount = descriptor_device(c, input) == descriptor_device(c, output);
-    if !same_mount {
+    if !same_mount || crate::mqueue::is_queue(&*input.file) {
         return Err(Errno(18));
     }
     // An immutable file is not written (`generic_copy_file_checks`).
@@ -7939,10 +7931,11 @@ fn send(
         return Ok(0);
     }
     let source = input.stat()?;
-    if source.mode & 0o170000 != REGULAR {
+    // A message queue's file has only a plain read, which nothing splices.
+    if source.mode & 0o170000 != REGULAR || crate::mqueue::is_queue(&*input) {
         return Err(Errno::EINVAL);
     }
-    let count = count.min(kept_limit(&input, &source).saturating_sub(from));
+    let count = count.min(read_limit(&input, &source).saturating_sub(from));
     if count == 0 {
         return Ok(0);
     }
@@ -9354,19 +9347,24 @@ fn aio_read(
         return result;
     }
     let (len, from) = if aio_positioned(file) {
-        let len = request(file, total as u64, offset, true)?;
-        // A queue's file is read up to its size, as before.
-        let len = if crate::mqueue::is_queue(&**file) {
-            let kept = kept_limit(file, &file.stat()?).saturating_sub(offset);
-            len.min(usize::try_from(kept).unwrap_or(len))
-        } else {
-            len
-        };
-        (len, At::Offset(offset))
+        (
+            request(file, total as u64, offset, true)?,
+            At::Offset(offset),
+        )
     } else {
         (total, At::Position(flags & RWF_NOWAIT != 0))
     };
-    memory.writable_prefix(c, len)?;
+    // A message queue's file has a plain read, which gives a ring what it
+    // gives `read`: as much as can be written ([`partial_read_len`]).
+    let len = match memory {
+        Memory::Guest(segments) if crate::mqueue::is_queue(&**file) => {
+            partial_read_len(c, file, segments, len)?
+        }
+        _ => {
+            memory.writable_prefix(c, len)?;
+            len
+        }
+    };
     read_to(c, file, memory, len, from)
 }
 

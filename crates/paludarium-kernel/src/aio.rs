@@ -686,8 +686,8 @@ pub(crate) fn woken(file: &Arc<dyn FileHandle>, mask: u32, events: u32) -> u32 {
 
 /// Whether `file` has the `read_iter` (or with `write`, `write_iter`)
 /// operation an aio read or write needs (`EINVAL` without): a directory,
-/// an epoll instance, an io_uring ring, a pidfd and an inotify instance
-/// have neither, an eventfd, a signalfd and a timerfd only read, and so do
+/// an epoll instance, an io_uring ring, a pidfd, an inotify instance and a
+/// message queue have neither, an eventfd, a signalfd and a timerfd only read, and so do
 /// `/dev/full` and the files of `/proc` (their write is a plain `write`).
 fn transfers(file: &Arc<dyn FileHandle>, write: bool) -> bool {
     if file.stat().is_ok_and(|stat| stat.mode & S_IFMT == S_IFDIR) {
@@ -700,6 +700,7 @@ fn transfers(file: &Arc<dyn FileHandle>, write: bool) -> bool {
         || any.is::<crate::io_uring::Ring>()
         || any.is::<crate::processes::PidFd>()
         || any.is::<crate::inotify::Instance>()
+        || crate::mqueue::is_queue(&**file)
     {
         return false;
     }

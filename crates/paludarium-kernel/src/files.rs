@@ -8993,7 +8993,8 @@ fn writable_part(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
 /// none can, a file whose size bounds `len` has some left (`EFAULT`, with
 /// nothing read); one of size 0 in `/proc` reads one, to learn whether it
 /// has any left, as a read at its end is 0, not `EFAULT`, and so does a
-/// message queue's, whose line ends before its size.
+/// message queue's, whose line ends before where its reads stop
+/// ([`read_limit`]).
 fn partial_read_len(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,

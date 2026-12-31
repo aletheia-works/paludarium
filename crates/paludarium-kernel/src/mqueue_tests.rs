@@ -1401,12 +1401,6 @@ impl Env {
     }
 }
 
-/// `dev_paths`: the calls on a queue's path in `/dev/mqueue`, which change
-/// its file as `simple_setattr` does, a truncate, `O_TRUNC`, `statfs` and
-/// the root's size, with the lines of `tests/guests/processes/mqueue.c`'s
-/// `mqueue-dev` case. A field that compares a time with the clock's
-/// (`*-stamped`) is left out, and so are the other users' lines, which
-/// need processes of their own.
 /// A queue's state line is shorter than the size its file starts with,
 /// whatever its numbers are: a read that stops there has all of it.
 #[test]
@@ -1423,7 +1417,7 @@ fn a_state_line_is_shorter_than_a_new_queue_s_file() {
 /// The reads of a queue's file that this leaves as they were, where its
 /// file was made shorter than its line: one by `io_submit`, a `sendfile` and
 /// a `splice` end at the file's size, and a `preadv2` with `RWF_NOWAIT` is
-/// refused before its buffer is asked.
+/// refused, into a buffer that cannot be written too.
 #[test]
 fn a_shortened_queue_s_other_reads_stay_as_they_were() {
     const END: u64 = DATA + 4 * PAGE_SIZE;
@@ -1478,8 +1472,17 @@ fn a_shortened_queue_s_other_reads_stay_as_they_were() {
     e.put(OFFSET, &0u64.to_le_bytes());
     let short = e.call(275, [q, OFFSET, write, 0, 100, 0]);
     assert_eq!((spliced, short), (0, 5));
+    // Past that size a `sendfile` has nothing to send, whatever takes it.
+    e.put(OFFSET, &10u64.to_le_bytes());
+    assert_eq!(e.call(40, [out as u64, q, OFFSET, 100, 0, 0]), 0);
 }
 
+/// `dev_paths`: the calls on a queue's path in `/dev/mqueue`, which change
+/// its file as `simple_setattr` does, a truncate, `O_TRUNC`, `statfs` and
+/// the root's size, with the lines of `tests/guests/processes/mqueue.c`'s
+/// `mqueue-dev` case. A field that compares a time with the clock's
+/// (`*-stamped`) is left out, and so are the other users' lines, which
+/// need processes of their own.
 #[test]
 fn dev_mqueue_s_paths_change_a_queue_s_file_as_simple_setattr_does() {
     let mut e = Env::new();

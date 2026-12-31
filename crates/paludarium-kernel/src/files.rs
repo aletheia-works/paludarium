@@ -271,6 +271,8 @@ struct Cwd {
     path: Vec<u8>,
     /// The unique ID of the mount it is on ([`OnMounts`]).
     on: Option<u64>,
+    /// The file that is held as it, by device and inode.
+    held: Option<crate::page_cache::Key>,
     /// The mount it left, if it did.
     left: Option<Left>,
     task: Option<crate::proc::Held>,
@@ -788,6 +790,22 @@ impl FilesView {
         let fs = self.fs_struct.upgrade()?;
         let fs = fs.lock().unwrap_or_else(PoisonError::into_inner);
         Some(read(&fs))
+    }
+    /// Whether the file held as the working directory is at its path in the
+    /// mount namespace `space`, below what covers that place ([`still_at`]).
+    /// Read first, and looked up with nothing locked.
+    fn cwd_stays(&self, space: &Mutex<Space>) -> bool {
+        let found = || {
+            let held = (self.fs_holds.upgrade()?.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .home
+                .as_ref()
+                .map(crate::page_cache::Hold::key)?;
+            let (on, path) = self.read(|fs| (fs.on.cwd, fs.cwd.clone()))?;
+            let machine = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
+            Some(still_at(&Walks::new(machine), on, &path, held))
+        };
+        found().unwrap_or(false)
     }
     /// Whether the working directory it shows is still there.
     pub(crate) fn alive(&self) -> bool {
@@ -1340,8 +1358,14 @@ impl Files {
             // All of one moment: what changes them holds this lock, a
             // `pivot_root` too ([`FilesView::relocate`]).
             let _entering = self.entering();
+            let held = self
+                .fs_holds()
+                .home
+                .as_ref()
+                .map(crate::page_cache::Hold::key);
             let fs = self.fs_struct();
             Cwd {
+                held,
                 path: fs.cwd.clone(),
                 on: fs.on.cwd,
                 left: fs.left.cwd.clone(),
@@ -1723,17 +1747,27 @@ impl Files {
     /// last one or the root left if it is under that one ([`Left`]), as
     /// a walk from there stays on that mount.
     fn change_directory(&self, path: Vec<u8>) {
-        self.change_directory_out(path, None, None);
+        self.change_directory_out(Route::from_root(path), None, None);
     }
     /// [`Self::change_directory`], or with `out` given, `fchdir`'s to the
     /// directory of a descriptor: out of the root of the mount the
     /// descriptor's own place left, if it did, as Linux's mark follows the
     /// dentry and not the path. One that did not stays out only under a
     /// root that left a mount. It is on the mount of unique ID `on`, the
-    /// descriptor's, if given, else on the one that is there now.
-    fn change_directory_out(&self, path: Vec<u8>, out: Option<Option<Left>>, on: Option<u64>) {
-        let home = self.caches.hold(&**self.fs().whole(), &path);
-        let mount = on.or_else(|| self.machine_fs().mount_unique(&path));
+    /// descriptor's, if given, else on the one that is there now: for a path
+    /// walked from a directory below a cover, the one that walk ended on.
+    fn change_directory_out(&self, path: Route, out: Option<Option<Left>>, on: Option<u64>) {
+        let fs = self.fs();
+        let there = fs.at(&path);
+        let home = self.caches.hold(&*there, &path);
+        let mount = on.or_else(|| {
+            if Arc::ptr_eq(&there, fs.whole()) {
+                self.machine_fs().mount_unique(&path)
+            } else {
+                there.mount_unique(&path)
+            }
+        });
+        let path = path.into_shown();
         let root = self.root();
         let mut locked = self.fs_struct();
         let fs = &mut *locked;
@@ -1758,7 +1792,7 @@ impl Files {
     /// ([`Self::set_cwd_task`]), as `chdir` and `fchdir` do.
     fn enter_directory(
         &self,
-        path: Vec<u8>,
+        path: Route,
         out: Option<Option<Left>>,
         on: Option<u64>,
         task: Option<crate::proc::Held>,
@@ -1811,7 +1845,102 @@ impl Files {
         if cwd.in_failfs {
             return Err(Errno::EOPNOTSUPP);
         }
-        Ok((Route::from_root(cwd.path), cwd.on))
+        let at = self.cwd_start(&cwd).or_path(|| cwd.path.clone());
+        Ok((at, cwd.on))
+    }
+    /// Where a walk from the working directory `cwd` starts ([`Start`]): one
+    /// that knows no mount, or that left its mount, goes by its path.
+    fn cwd_start(&self, cwd: &Cwd) -> Start {
+        match cwd.on.filter(|_| cwd.left.is_none()) {
+            Some(on) => self.covered_on(on, &cwd.path, || cwd.held),
+            None => Start::Path,
+        }
+    }
+    /// Where a walk starts from the directory `place` on the mount of unique
+    /// ID `on`, which is the file `held` ([`Start`]). The one place that
+    /// decides it, for the working directory and for a descriptor.
+    fn covered_on(
+        &self,
+        on: u64,
+        place: &[u8],
+        held: impl FnOnce() -> Option<crate::page_cache::Key>,
+    ) -> Start {
+        // With a `..` the path does not tell which directory it is.
+        let Some(place) = without_dots(place) else {
+            return Start::Lost;
+        };
+        let fs = self.fs();
+        match fs.covered(on, &place) {
+            paludarium_vfs::Covered::No => Start::Path,
+            paludarium_vfs::Covered::Unknown => Start::Lost,
+            // The caller's root is where every absolute path starts, and a
+            // `..` stays at its path.
+            paludarium_vfs::Covered::Below(_) if place == self.root() => Start::Lost,
+            // A rename or a move of its mount since: another file is there
+            // by now, or none.
+            paludarium_vfs::Covered::Below(at) => match fs.metadata_on(&at, false) {
+                Ok((stat, device)) if Some((device, stat.inode)) == held() => Start::Below(at),
+                _ => Start::Lost,
+            },
+        }
+    }
+    /// Where a walk starts from the open `file`, which is at `path`
+    /// ([`Start`]): a file that is on no mount goes by its path.
+    fn start_of(&self, file: &dyn FileHandle, path: &[u8]) -> Start {
+        match mount_unique_of(file) {
+            Some(on) => self.covered_on(on, path, || {
+                Some((file.mount_device()?, file.stat().ok()?.inode))
+            }),
+            None => Start::Path,
+        }
+    }
+    /// Where the file `file` is, which was opened at `path`: on the mount it
+    /// was opened on, below what covers it since, if that is known.
+    pub(crate) fn place_of(&self, file: &dyn FileHandle, path: Vec<u8>) -> Route {
+        self.start_of(file, &path).or_path(|| path)
+    }
+    /// Where the file of the descriptor `d` is: where a walk from it starts
+    /// if that is below a cover, so that a call on the descriptor and a name
+    /// from it are of one file, and else at its path.
+    pub(crate) fn place_of_descriptor(&self, d: &Descriptor) -> Route {
+        if d.file.left_mount().is_some() {
+            return Route::from_root(&d.path[..]);
+        }
+        match self.start_of(&*d.file, &walk_base(d)) {
+            Start::Below(at) => at,
+            Start::Path | Start::Lost => Route::from_root(&d.path[..]),
+        }
+    }
+    /// Whether a walk from `dir`, a descriptor or `AT_FDCWD`, starts in a
+    /// directory that a mount covers since and that is not known below it
+    /// ([`Start::Lost`]): a relative path from there is walked by the path of
+    /// the directory, and finds what the cover shows. So what such a walk
+    /// tells of the directory's own names is not to be relied on. False where
+    /// `dir` is no start of a walk.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "for the calls that tell of a name before its lookup"
+        )
+    )]
+    pub(crate) fn start_lost(&self, dir: u64) -> bool {
+        match self.walk_from(dir) {
+            Ok(WalkFrom::Cwd(cwd)) => matches!(self.cwd_start(&cwd), Start::Lost),
+            // One that left its mount goes by its path, out of that mount.
+            Ok(WalkFrom::Descriptor(d)) => {
+                d.file.left_mount().is_none()
+                    && matches!(self.start_of(&*d.file, &walk_base(&d)), Start::Lost)
+            }
+            Err(_) => false,
+        }
+    }
+    /// Whether the open `file` is still at `path` below what covers that
+    /// place ([`still_at`]).
+    fn still_at(&self, file: &dyn FileHandle, path: &[u8]) -> bool {
+        let held = || Some((file.mount_device()?, file.stat().ok()?.inode));
+        let on = mount_unique_of(file);
+        held().is_some_and(|held| still_at(&self.fs(), on, path, held))
     }
     /// The file the working directory holds.
     #[cfg(test)]
@@ -2727,6 +2856,7 @@ impl Files {
         }
         let base = match from.ok_or(Errno::ENOENT)? {
             WalkFrom::Cwd(place) => {
+                let start = self.cwd_start(&place);
                 let cwd = place.path;
                 if place.task.as_ref().is_some_and(crate::proc::Held::gone) {
                     walk_gone_or(place.task.as_ref(), &cwd, &p, cwd == root, named)?;
@@ -2751,7 +2881,7 @@ impl Files {
                         }));
                     }
                 }
-                Route::from_root(cwd)
+                start.or_path(|| cwd)
             }
             WalkFrom::Descriptor(d) => {
                 // A directory of a task that is gone is one still, though its
@@ -2771,13 +2901,7 @@ impl Files {
                     walk_gone_or(task, &d.path, &p, at == root, named)?;
                 }
                 let left = d.file.left_mount();
-                // One opened through a mount of a generated directory goes on
-                // from where that mount shows it, through the mount again.
-                let base = d
-                    .shown
-                    .clone()
-                    .or_else(|| d.file.guest_path_hint())
-                    .unwrap_or(d.path);
+                let base = walk_base(&d);
                 if let Some((point, mount_root)) = left {
                     if let OutWalk::Leaves(p) =
                         walk_out(&*self.machine_fs(), root, &base, &p, false)?
@@ -2789,8 +2913,10 @@ impl Files {
                         point,
                         root: mount_root,
                     }));
+                    Route::from_root(base)
+                } else {
+                    self.place_of(&*d.file, base)
                 }
-                Route::from_root(base)
             }
         };
         Ok(base.join(&p))
@@ -6702,7 +6828,10 @@ fn directory_entries(
             .files
             .devpts
             .entries(crate::devices::directory_stat().inode),
-        _ => c.files.fs().read_dir(&Route::from_root(&d.path[..]))?,
+        _ => {
+            let place = c.files.place_of_descriptor(&d);
+            c.files.fs().read_dir(&place)?
+        }
     };
     // Asked for with the first entry, which the last call has none of.
     let numbers = std::cell::OnceCell::new();
@@ -12100,13 +12229,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 end.permission(c, &inode, crate::permissions::MAY_EXEC)?;
                 c.files
-                    .enter_directory(end.path, None, None, Some(end.task));
+                    .enter_directory(Route::from_root(end.path), None, None, Some(end.task));
                 return Ok(0);
             }
             // The mount the descriptor `fchdir` takes left, if it did.
             let mut out: Option<Option<Left>> = None;
             // And the one it is on, where another covers its place.
             let mut on = None;
+            // The open file `fchdir` takes, whose place may be below a cover.
+            let mut entered_file = None;
             let (p, stat) = if n == 80 {
                 directory_named(c, path(c, a[0])?)?
             } else {
@@ -12117,6 +12248,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         .map(|(point, root)| Left { point, root }),
                 );
                 let held = d.file.mount_held();
+                entered_file = Some(Arc::clone(&d.file));
                 let entered = descriptor_entered(c, d)?;
                 if let Some(held) = held.filter(|&held| held != mount_of(c, &entered.0)) {
                     let mounts = c.files.fs().mounts();
@@ -12140,7 +12272,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let p = p.prefix(crate::permissions::trimmed(&p).len().max(1));
             // By way of `self`, the directory of the process that walks
             // it, which a child's working directory stays too.
-            let p = own_proc(c, &p);
+            let own = own_proc(c, &p);
+            let p = if p == own { p } else { Route::from_root(own) };
+            // A descriptor's directory is entered where it is, below what
+            // covers it since.
+            let p = match entered_file {
+                // Not one that left its mount, which goes by its path.
+                Some(file) if matches!(out, Some(None)) => c.files.place_of(&*file, p.into_shown()),
+                _ => p,
+            };
             // The root keeps its own task, which may be gone and its ID
             // handed out again.
             let task = if p == c.files.root() {
@@ -12329,6 +12469,23 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // The paths of descriptors under a name that moved; an exchange
             // moves both names.
             let moved = |p: &[u8]| renamed_path(p, &old, &new, flags == 2);
+            // Not one whose file is where it was: the rename was of another
+            // file by that path, on the other side of a mount that covers one
+            // of the two. Looked at without the lock, which a lookup in
+            // `/proc` takes, and by the open file, which copies share.
+            let under: Vec<_> = {
+                let fds = c.files.fds.lock().unwrap_or_else(PoisonError::into_inner);
+                (fds.values())
+                    .filter(|d| moved(&d.path).is_some())
+                    .map(|d| (Arc::clone(&d.file), d.path.clone()))
+                    .collect()
+            };
+            let stays: Vec<_> = (under.into_iter())
+                .filter(|(file, path)| c.files.still_at(&**file, path))
+                .collect();
+            let stays = |d: &Descriptor| {
+                (stays.iter()).any(|(file, path)| Arc::ptr_eq(file, &d.file) && *path == d.path)
+            };
             for d in c
                 .files
                 .fds
@@ -12336,7 +12493,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 .unwrap_or_else(PoisonError::into_inner)
                 .values_mut()
             {
-                if let Some(p) = moved(&d.path) {
+                if let Some(p) = moved(&d.path)
+                    && !stays(d)
+                {
                     d.path = p;
                 }
             }
@@ -19841,6 +20000,88 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
         }
     })
 }
+/// `place`, a path from the root, without its `.` names and the slashes that
+/// name nothing, which lead nowhere else: an open of `.` keeps one. None with
+/// a `..`, which leads where the names before it do, links among them.
+fn without_dots(place: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    // Most paths are plain already.
+    let plain = place.first() == Some(&b'/')
+        && (place.len() == 1
+            || place[1..]
+                .split(|&b| b == b'/')
+                .all(|name| !matches!(name, b"" | b"." | b"..")));
+    if plain {
+        return Some(std::borrow::Cow::Borrowed(place));
+    }
+    let mut plain = Vec::with_capacity(place.len());
+    for name in place.split(|&b| b == b'/') {
+        match name {
+            b"" | b"." => {}
+            b".." => return None,
+            name => {
+                plain.push(b'/');
+                plain.extend_from_slice(name);
+            }
+        }
+    }
+    if plain.is_empty() {
+        plain.push(b'/');
+    }
+    Some(std::borrow::Cow::Owned(plain))
+}
+/// The path a walk from the directory of `d` goes on from. One opened through
+/// a mount of a generated directory goes on from where that mount shows it,
+/// through the mount again.
+fn walk_base(d: &Descriptor) -> Vec<u8> {
+    (d.shown.clone())
+        .or_else(|| d.file.guest_path_hint())
+        .unwrap_or_else(|| d.path.clone())
+}
+/// How a walk starts from a directory that a call holds, its working directory
+/// or a descriptor's, as [`Files::covered_on`] decides it. Nothing is kept of
+/// it: each walk asks again.
+enum Start {
+    /// By the directory's path: no mount covers it, or it is on no mount this
+    /// kernel knows.
+    Path,
+    /// On its own mount, below the mount that covers it since.
+    Below(Route),
+    /// By the directory's path, though a mount covers it since, or may: where
+    /// it is below that is not known, as its path has a link, a `..` or a name
+    /// that is no directory on the way, or another file is there by now; or
+    /// it is the caller's root. The walk then finds what the cover shows.
+    Lost,
+}
+impl Start {
+    /// The start below a cover, or else at `path`.
+    fn or_path(self, path: impl FnOnce() -> Vec<u8>) -> Route {
+        match self {
+            Self::Below(at) => at,
+            Self::Path | Self::Lost => Route::from_root(path()),
+        }
+    }
+}
+/// The unique ID of the mount the open `file` is on, wherever that mount is
+/// by now ([`crate::page_cache::Dentry`]): none for a file that is on none.
+fn mount_unique_of(file: &dyn FileHandle) -> Option<u64> {
+    let kept = file.mount_place()?;
+    let kept = kept.downcast::<crate::page_cache::Dentry>().ok()?;
+    Some(kept.mount.unique())
+}
+/// Whether the file `held` is at `path` on the mount `on`, below what covers
+/// the place: a rename of that path was then of another file, on the cover.
+/// Not where nothing covers the place, as the path leads to the file there
+/// and moves with it.
+fn still_at(fs: &Walks, on: Option<u64>, path: &[u8], held: crate::page_cache::Key) -> bool {
+    let is = |at: &Route| {
+        (fs.metadata_on(at, false)).is_ok_and(|(stat, device)| (device, stat.inode) == held)
+    };
+    let below = |on| match fs.covered(on, &without_dots(path)?) {
+        paludarium_vfs::Covered::Below(at) => Some(at),
+        _ => None,
+    };
+    on.and_then(below).is_some_and(|at| is(&at))
+}
 /// Where `p` is after a rename of `old` to `new` moved it, if it is at
 /// `old` or under it; with `exchange`, one at `new` or under it moves to
 /// `old`.
@@ -20009,6 +20250,10 @@ impl Renaming {
             let (Some(space), Some(cell)) = (view.space.upgrade(), view.fs_struct.upgrade()) else {
                 continue;
             };
+            // Not a working directory that is where it was: the rename was
+            // of another directory by that path, on the other side of a mount
+            // that covers one of the two.
+            let stays = view.cwd_stays(&space);
             // No mount namespace is entered meanwhile: the caller keeps the
             // paths from being set ([`crate::page_cache::PageCaches::moving_paths`]).
             let machine = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
@@ -20016,7 +20261,9 @@ impl Renaming {
             // moment for a reader, from the first change to the last.
             let mut locked = cell.lock().unwrap_or_else(PoisonError::into_inner);
             let fs = &mut *locked;
-            follow(&mut fs.cwd, &mut fs.left.cwd, moves);
+            if !stays {
+                follow(&mut fs.cwd, &mut fs.left.cwd, moves);
+            }
             let mut at = (fs.root.as_ref()).map_or_else(|| b"/".to_vec(), |root| root.path.clone());
             if !follow(&mut at, &mut fs.left.root, moves) {
                 continue;

@@ -983,6 +983,8 @@ mod linux {
         // Makes a UTS namespace of its own (CAP_SYS_ADMIN).
         copy_range_counts => ("copy-range-counts", "copy-range-counts", root),
         copy_range_end => ("copy-range-end", "copy-range-end"),
+        // Mounts file systems in a mount namespace of its own (CAP_SYS_ADMIN).
+        covered_calls => ("covered-calls", "covered-calls", root),
         // `Mems_allowed` is as wide as the machine's nodes only in master
         // (c4f392a35c4f), so this one does not print how wide it is.
         cpus_allowed => ("cpus-allowed", "cpus-allowed"),

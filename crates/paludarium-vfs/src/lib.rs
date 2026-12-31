@@ -65,6 +65,20 @@ fn validate_text(path: &[u8]) -> Result<(), Errno> {
     }
     Ok(())
 }
+/// What is known of a directory on a mount, by the path it has there
+/// ([`FileSystem::covered_there`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Covered<T> {
+    /// No other mount is on the directory or above it there, or this file
+    /// system has no such mount: the path itself leads to the directory.
+    No,
+    /// Another mount covers it, and the path does not tell where it is below
+    /// that: a name on the way is a link or no directory, `.` or `..`.
+    Unknown,
+    /// Another mount covers it, and it is there below that.
+    Below(T),
+}
+
 pub fn normalize_path(path: &[u8]) -> Result<Vec<u8>, Errno> {
     validate(path)?;
     if path[0] != b'/' {
@@ -284,6 +298,12 @@ pub trait FileSystem: HostFs {
     /// finds the file: none where mounts allow all.
     fn allowed_by(&self, _writer: &MountPin) -> Option<Arc<dyn FileSystem>> {
         None
+    }
+    /// Whether another mount covers `place`, or a directory above it, on the
+    /// mount of unique ID `on`, and that mount where each name of `place`
+    /// below the mount's root is a directory's own there ([`Covered`]).
+    fn covered_there(&self, _on: u64, _place: &[u8]) -> Covered<HeldMount> {
+        Covered::No
     }
     /// The directory that holds `place`, one on `mount`, and the mount that is
     /// on, whatever covers it: none for the root and without such a mount.

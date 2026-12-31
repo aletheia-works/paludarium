@@ -2129,6 +2129,38 @@ pub struct NamespacedFs {
     /// The writer that allows changes ([`FileSystem::allowed_by`]).
     allowed: Option<MountPin>,
 }
+/// The mount of unique ID `on`, where another covers `place` or a directory
+/// above it.
+fn covered_start(entries: &[Entry], on: u64, place: &[u8]) -> Option<HeldMount> {
+    // A name's length tells of most mounts that they are not above the
+    // place, without a look at the name.
+    let ends = |at: usize| at <= 1 || at == place.len() || place.get(at) == Some(&b'/');
+    let above = |e: &&Entry| !e.hidden && ends(e.point.len()) && within(place, &e.point);
+    let on = entries
+        .iter()
+        .filter(above)
+        .find(|e| e.token.unique == on)?;
+    // The mounts the walk to it goes through, from it down, are no cover:
+    // each is the parent of the one before, and above the place too.
+    let on_the_way = |other: &Entry| {
+        let mut at = on;
+        loop {
+            if other.id() == at.parent {
+                return true;
+            }
+            match (entries.iter().filter(above)).find(|e| e.id() == at.parent) {
+                Some(under) if !std::ptr::eq(under, at) => at = under,
+                _ => return false,
+            }
+        }
+    };
+    // Those from start-up are all on the first one, by their parents.
+    let around =
+        |e: &Entry| e.start_up && on.start_up && e.point != on.point && within(&on.point, &e.point);
+    (entries.iter().filter(above))
+        .any(|e| !std::ptr::eq(e, on) && !on_the_way(e) && !around(e))
+        .then(|| HeldMount(Arc::clone(&on.token) as Arc<dyn Pinned>))
+}
 /// A directory by its mount, which something may cover.
 #[derive(Clone)]
 struct Below {
@@ -5365,6 +5397,44 @@ impl FileSystem for NamespacedFs {
             below: None,
             allowed: None,
         }))
+    }
+    fn covered_there(&self, on: u64, place: &[u8]) -> Covered<HeldMount> {
+        // No name of a detached tree is that of another place.
+        if self.table.boot_only.load(Ordering::SeqCst) || place.starts_with(b"/\0") {
+            return Covered::No;
+        }
+        let entries = self.table.snapshot();
+        let Some(held) = covered_start(&entries, on, place) else {
+            return Covered::No;
+        };
+        let Some(i) = (entries.iter()).position(|e| e.token.unique == held.unique()) else {
+            return Covered::No;
+        };
+        // Each name from the mount's root to the place is a directory's own
+        // there. One that is a link, `.` or `..` leads elsewhere than the
+        // text says, and the place is then known by its path alone.
+        let point = &entries[i].point;
+        let names = place[point.len().min(place.len())..].trim_prefix(b"/");
+        let mut loc = Loc {
+            at: entries[i].runtime().then_some(i),
+            path: point.clone(),
+        };
+        for name in names.split(|&b| b == b'/').filter(|_| !names.is_empty()) {
+            if matches!(name, b"" | b"." | b"..") {
+                return Covered::Unknown;
+            }
+            if loc.path != b"/" {
+                loc.path.push(b'/');
+            }
+            loc.path.extend_from_slice(name);
+            let Ok(stat) = self.lstat(&entries, &loc) else {
+                return Covered::Unknown;
+            };
+            if stat.mode & 0o170000 != 0o040000 {
+                return Covered::Unknown;
+            }
+        }
+        Covered::Below(held)
     }
     fn below(&self, mount: &HeldMount, start: &[u8]) -> Option<Arc<dyn FileSystem>> {
         let below = Below {

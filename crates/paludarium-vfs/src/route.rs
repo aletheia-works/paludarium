@@ -6,7 +6,7 @@ use std::sync::Arc;
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, New, Xattrs};
 use paludarium_types::Errno;
 
-use crate::{FileSystem, HeldMount, MountPin, MountPoint, ReadOnly};
+use crate::{Covered, FileSystem, HeldMount, MountPin, MountPoint, ReadOnly};
 
 /// Where the walk of a [`Route`]'s path starts.
 #[derive(Clone)]
@@ -272,6 +272,16 @@ impl<F: OfFiles> Walks<F> {
         match route.start().and_then(|(on, at)| fs.below(on, at)) {
             Some(below) => call(&*below, &route.path),
             None => call(fs, &route.path),
+        }
+    }
+    /// The directory `place` on the mount of unique ID `on`, as a walk starts
+    /// in it below what covers it since ([`Covered`]).
+    #[must_use]
+    pub fn covered(&self, on: u64, place: &[u8]) -> Covered<Route> {
+        match self.0.files().covered_there(on, place) {
+            Covered::No => Covered::No,
+            Covered::Unknown => Covered::Unknown,
+            Covered::Below(mount) => Covered::Below(Route::on(mount, place.to_vec())),
         }
     }
     /// The root that a `..` stays at, a path from the machine's.

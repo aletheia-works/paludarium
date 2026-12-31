@@ -2655,11 +2655,22 @@ still follow 7.0 and are moving to master
   what that `--mount` covers shows the file too, where Linux shows the covered
   directory without it: the file has another device there, and one moved onto
   it there shows in the `--mount` as well. This is being implemented.
-  A name opened from a directory that something has since been mounted on
-  (`openat` with its descriptor, a relative path in it as the working
-  directory) is looked up in what covers it, where Linux opens the file of the
-  covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
-  name leads to a mount on what covers the directory. A name from a directory
+  A name from a directory that something has since been mounted on (a call
+  with its descriptor, a relative path in it as the working directory) is
+  looked up in the covered directory, as on Linux. It is still looked up in
+  what covers the directory, where Linux finds the directory's own, in these
+  cases: the directory is the process's root (after `chroot(".")` there);
+  the call is `openat2` with a
+  `RESOLVE_*` flag, and with `RESOLVE_NO_XDEV` it gives `EXDEV` where the name
+  leads to a mount on what covers the directory; or the name comes after a
+  link of `/proc` to the directory (`/proc/self/cwd/name`,
+  `/proc/self/fd/3/name`). Such a link, and one to a file opened below a
+  cover, still shows the name the file had before a rename there. The mount
+  `statmount` gives by such a descriptor is not the one `statx` gives for its
+  name, and `open_tree` with `OPEN_TREE_CLONE` of such a descriptor itself
+  copies what covers the directory. A `rename` or `link` between two directories that are
+  both covered is `EXDEV`, and so is a `linkat` of an unnamed file into one,
+  where Linux does them. This is being implemented. A name from a directory
   opened before the process took another mount namespace (`unshare`, `setns`),
   also as the working directory since `fchdir`, is looked up by its path in the
   new namespace, where Linux goes on in the mounts of the old one; so `mount`
@@ -2700,12 +2711,7 @@ still follow 7.0 and are moving to master
   A detached
   mount's open files keep working, and so does a working directory or a
   root on it, but a descriptor of a directory in it is used by its path,
-  which no longer leads there (`fchdir` to it, a lookup from it). For the
-  same reason a lookup from a working directory entered before a mount was put
-  on top of it, or from one in a mount moved beneath another
-  (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
-  finds those of the mount it entered; once `MNT_DETACH` takes the mount on
-  top away, it is on the mount it entered again, as on Linux.
+  which no longer leads there (`fchdir` to it, a lookup from it).
   `umount2`, `mount` and the calls beside them take a link in
   `/proc/<pid>/fd` by that path too: once the mount the file was opened on is
   moved or detached and another is in its place, they act on that one, where

@@ -151,7 +151,6 @@ impl Hold {
         hold
     }
     /// The file it holds.
-    #[cfg(test)]
     pub(crate) fn key(&self) -> Key {
         self.key
     }
@@ -290,10 +289,6 @@ impl Spot {
 /// It shares the place with the description, which for a FIFO is what the last
 /// close is told by: take one for a look and let go of it, and keep none.
 pub(crate) struct Dentry {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read once a check goes by the file's mount")
-    )]
     pub(crate) mount: paludarium_vfs::HeldMount,
     place: Arc<Mutex<Place>>,
 }
@@ -3058,6 +3053,9 @@ impl FileSystem for CoherentFs {
             whole: Arc::clone(&self.whole),
             caches: Arc::clone(&self.caches),
         }))
+    }
+    fn covered_there(&self, on: u64, place: &[u8]) -> paludarium_vfs::Covered<HeldMount> {
+        self.inner.covered_there(on, place)
     }
     fn below(&self, mount: &HeldMount, start: &[u8]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(CoherentFs {

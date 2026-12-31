@@ -282,8 +282,8 @@ fn a_new_file_keeps_a_set_group_id_bit_only_by_a_group_of_its_makers() {
     }
 }
 
-/// A new file's group and whether it keeps a set-group-ID bit are both
-/// decided by the directory it is made in, as that is when it is made.
+/// A new file has no set-group-ID bit beside a group that its directory gives
+/// only by the time the file is made.
 #[test]
 fn a_new_files_group_and_its_set_group_id_bit_agree() {
     for member in [false, true] {
@@ -291,12 +291,38 @@ fn a_new_files_group_and_its_set_group_id_bit_agree() {
             (0o777, (0o2777, false), (70, 0)),
             (0o777, (0o2777, true), (80, 0)),
             (0o2777, (0o2777, true), (80, 0)),
-            (0o2777, (0o777, false), (1000, 0o2000)),
-            (0o2777, (0o777, true), (1000, 0o2000)),
         ] {
             let all = vec![found; 5];
             let made = agreed(member, directory, Some(later));
             assert_eq!(made, all, "{member} {directory:o} {later:?}");
         }
     }
+}
+
+/// A new file that keeps its maker's group has the set-group-ID bit that the
+/// call chose, and no other.
+#[test]
+fn a_new_file_of_its_makers_group_has_the_bit_the_call_chose() {
+    for (member, chosen) in [(false, 0), (true, 0o2000)] {
+        for other in [false, true] {
+            let made = agreed(member, 0o2777, Some((0o777, other)));
+            assert_eq!(made, vec![(1000, chosen); 5], "{member} {other}");
+        }
+    }
+}
+
+/// So in `/dev`, whose mode the kernel keeps: a file made there by one who
+/// is not of its group has no set-group-ID bit.
+#[test]
+fn a_new_file_in_a_set_group_id_dev_has_no_bit_for_another() {
+    let mut e = Env::new();
+    assert_eq!(e.on(CHMOD, "/dev", [0o2777, 0]), 0);
+    e.t.state.credentials = (e.t.state.credentials.setresgid(1000, 1000, 1000))
+        .unwrap()
+        .setresuid(1000, 1000, 1000)
+        .unwrap();
+    assert!(e.on(OPEN, "/dev/new", [0o301, 0o2775]) >= 0);
+    let at = paludarium_vfs::Route::from_root(&b"/dev/new"[..]);
+    let made = e.k.files.fs().metadata(&at, false).unwrap();
+    assert_eq!(made.mode & 0o7777, 0o775 & !e.k.files.umask());
 }

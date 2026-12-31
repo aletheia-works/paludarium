@@ -455,18 +455,14 @@ pub(crate) fn new_mode(creds: &Credentials, parent: &FileStat, mode: u32) -> u32
 #[derive(Clone, Copy)]
 pub(crate) struct Chosen {
     pub(crate) mode: u32,
-    pub(crate) above: Option<paludarium_host::Look>,
+    pub(crate) above: Option<Option<u32>>,
 }
 impl Chosen {
     /// [`new_mode`] of `mode` in `parent`, with the group `parent` gives.
     pub(crate) fn of(creds: &Credentials, parent: &FileStat, mode: u32) -> Self {
-        let chosen = new_mode(creds, parent, mode);
         Self {
-            mode: chosen,
-            above: Some(paludarium_host::Look {
-                group: (parent.mode & 0o2000 != 0).then_some(parent.gid),
-                lost: chosen != mode,
-            }),
+            mode: new_mode(creds, parent, mode),
+            above: Some((parent.mode & 0o2000 != 0).then_some(parent.gid)),
         }
     }
     /// What `creds` makes with it, less `umask`.

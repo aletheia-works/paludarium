@@ -896,36 +896,24 @@ pub struct New {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    /// What the maker saw of the directory when it chose `mode` for a file
-    /// that is no directory, for the file system to hold against the
-    /// directory it makes the file in ([`New::settled`]). `None` where the
-    /// maker did not look.
-    pub above: Option<Look>,
-}
-/// A maker's look at the directory a file goes into.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Look {
-    /// The group the directory gave then, if it was set-group-ID.
-    pub group: Option<u32>,
-    /// Whether the maker took a set-group-ID bit out of the mode for that
-    /// group, of which it is no member.
-    pub lost: bool,
+    /// The group the directory gave when the maker chose `mode` for a file
+    /// that is no directory (`Some(None)`: none), for the file system to hold
+    /// against the directory it makes the file in ([`New::settled`]). `None`
+    /// where the maker did not look.
+    pub above: Option<Option<u32>>,
 }
 impl New {
     /// The mode of a file that is no directory, made in a directory that
-    /// gives the group `now` (`None`: the file keeps its maker's). The file's
-    /// group and its set-group-ID bit are so decided by this one directory,
-    /// as Linux's `inode_init_owner` and `mode_strip_sgid` decide them: the
-    /// maker's choice where it saw the same, the bit back where the directory
-    /// gives no group after all, and no bit beside a group the maker did not
-    /// see, as for one who is not of it.
+    /// gives the group `now`: `mode`, less the set-group-ID bit where that
+    /// group is not the one the maker chose `mode` for and the file would
+    /// run as it. So no file has the bit beside a group that its maker's
+    /// choice was not about; the bit is never given here.
     pub fn settled(self, now: Option<u32>) -> u32 {
         const RUNS_AS_GROUP: u32 = 0o2010;
         match (self.above, now) {
-            (None, _) => self.mode,
-            (Some(look), now) if look.group == now => self.mode,
-            (Some(look), None) if look.lost => self.mode | 0o2000,
-            (Some(_), Some(_)) if self.mode & RUNS_AS_GROUP == RUNS_AS_GROUP => self.mode & !0o2000,
+            (Some(seen), Some(_)) if seen != now && self.mode & RUNS_AS_GROUP == RUNS_AS_GROUP => {
+                self.mode & !0o2000
+            }
             _ => self.mode,
         }
     }

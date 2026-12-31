@@ -1449,7 +1449,8 @@ fn new_devpts(
     let (read_only, common) = (sb_flags & MS_RDONLY != 0, common_flags(sb_flags));
     let namespaced = c.files.namespaced();
     // The devpts keeps its superblock, so its device is its own for as long
-    // as a mount or an open terminal keeps the devpts.
+    // as a mount, a file open on one or an open side of a terminal keeps
+    // the devpts.
     let superblock = namespaced.generated_super(read_only, common);
     let creds = &c.process.credentials;
     let reserve = Arc::ptr_eq(&c.files.mount_table(), c.files.first_mounts());

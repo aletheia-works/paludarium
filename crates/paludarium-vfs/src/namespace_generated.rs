@@ -35,7 +35,7 @@ pub struct GeneratedSource {
     /// The file system it is of, when that is not the kernel's own (0): a
     /// proc file system `mount` made, as the device minor
     /// [`NamespacedFs::mount_generated`] gave it, by which the kernel knows
-    /// what it shows.
+    /// what it shows; a devpts `mount` made, as its superblock's device.
     pub instance: u64,
     /// What the kernel keeps of that file system (the PID namespace a proc
     /// file system shows), which a walk into it hands back.
@@ -78,8 +78,8 @@ pub struct CommonFlags {
 }
 /// The superblock of a file system the kernel generates the files of, which
 /// any number of mounts show ([`NamespacedFs::mount_generated_super`]): a
-/// sysfs's, one for each network namespace it is mounted in, and the one
-/// devtmpfs's. A remount of
+/// sysfs's, one for each network namespace it is mounted in, the one
+/// devtmpfs's, and the one of each devpts `mount` made. A remount of
 /// one mount changes it for all of them. Its mounts, the files open on them
 /// and whoever has one of these keep it.
 #[derive(Clone)]
@@ -681,11 +681,14 @@ impl NamespacedFs {
     /// own.
     #[must_use]
     pub fn generated_super(&self, read_only: bool, common: CommonFlags) -> GeneratedSuper {
+        // A detached mount nothing holds any more gives its number back
+        // first.
+        self.swept();
         GeneratedSuper::new(&self.table.numbers, read_only, common)
     }
     /// [`Self::mount_generated`] of a file system the kernel generates whose
     /// superblock `superblock` other mounts may show already (`mount -t
-    /// sysfs`, or `devtmpfs`), with its device: `EBUSY` on the root of a mount of the same
+    /// sysfs`, or `devtmpfs`; a new `devpts`'s, which no other shows yet), with its device: `EBUSY` on the root of a mount of the same
     /// superblock, also one that came there since the call began, before
     /// `ENOTDIR`.
     pub fn mount_generated_super(

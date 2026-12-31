@@ -176,6 +176,10 @@ int main(void) {
     printf(" getcwd=%s", getcwd(cwd, sizeof cwd) ? cwd + strlen(base) : "none");
     printf(" .. is the directory above=%d\n", !stat("..", &up) && !stat(base, &above) && up.st_ino == above.st_ino && up.st_dev == above.st_dev);
     if (chdir("/")) return 2;
+    /* Not here: a master opened through the directory's link
+       (/proc/self/fd/N/ptmx). Linux 7.4 opens its slave by TIOCGPTPEER
+       (/a/2); the emulator notes no place for it and answers ENOENT, which
+       limitations.md has. */
     close(folder);
     close(by_master);
     close(path);
@@ -221,9 +225,11 @@ int main(void) {
     /* Not its TIOCGPTPEER: Linux opens the slave, named /0, and the emulator
        has no name for it (ENOENT, a documented limitation). */
     close(b0);
-    /* One without a terminal open is not; a directory of it that is open
-       still shows it, detached. */
+    /* One with a directory of it open is in use too; detached, the directory
+       still shows it. */
     devpts("b", 0, NULL);
+    struct stat attached;
+    if (stat(at("b"), &attached)) return 2;
     folder = open(at("b"), O_RDONLY | O_DIRECTORY);
     unmount("b", 0);
     unmount("b", MNT_DETACH);
@@ -234,7 +240,9 @@ int main(void) {
     DIR *still = fdopendir(dup(folder));
     while (still && readdir(still)) listed++;
     if (still) closedir(still);
-    printf("b detached, by its directory: names=%d on its file system=%d\n", listed, on(folder, at("a")) == 0);
+    struct stat detached;
+    printf("b detached, by its directory: names=%d on its file system=%d\n", listed,
+           !fstat(folder, &detached) && detached.st_dev == attached.st_dev);
     close(folder);
 
     /* The options. */

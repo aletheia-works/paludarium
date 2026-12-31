@@ -2469,8 +2469,12 @@ still follow 7.0 and are moving to master
   not shown. The option `max=0` is `EINVAL`, as on Linux 7.4; the Linux 7.0
   of CI's runners takes it, so the differential test leaves it out and a
   unit test has it. Once its mount is detached, an open directory of it still lists
-  its names, but a walk from that directory finds none (`ENOENT`), where
-  Linux opens them (in progress). All devpts together have 4096 pairs, of which one mounted
+  its names, but `openat` and the other calls that take that directory's
+  descriptor find none (`ENOENT`), where Linux opens them (in progress). A
+  master opened through the link of a directory's descriptor
+  (`/proc/self/fd/N/ptmx`) in a devpts `mount` made gets `ENOENT` from
+  `TIOCGPTPEER` and does not keep the mount in use, where Linux opens its
+  terminal. All devpts together have 4096 pairs, of which one mounted
   from another mount namespace than the first leaves 1024, as Linux's
   `kernel.pty.max` and `kernel.pty.reserve` start (not measured). A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks

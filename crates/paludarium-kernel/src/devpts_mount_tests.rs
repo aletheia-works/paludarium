@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;
+use std::sync::Arc;
 
 const DATA: u64 = 0x60_0000;
 const OUT: u64 = DATA + 0x4000;
@@ -16,6 +17,8 @@ const SETRESUID: u64 = 117;
 const SETFSGID: u64 = 123;
 const GETDENTS64: u64 = 217;
 const UNSHARE: u64 = 272;
+const OPEN_TREE: u64 = 428;
+const MOVE_MOUNT: u64 = 429;
 const PRLIMIT64: u64 = 302;
 const IOCTL: u64 = 16;
 const GETCWD: u64 = 79;
@@ -222,7 +225,8 @@ fn a_devpts_in_use_is_busy_and_lives_on_detached() {
     let peer_of = |e: &mut Env, fd: i64| e.call(IOCTL, [fd as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
     assert_eq!(peer_of(&mut e, b0), ENOENT);
     // A new one there is another: the old one's terminal is not in it, and
-    // the old master does not take its slave from it.
+    // the old master does not take its slave from it (not compared with
+    // Linux, which opens the slave of a master of the devpts's own `ptmx`).
     assert_eq!(devpts(&mut e, "/b", ""), 0);
     assert_eq!(e.stat("/b/0"), ENOENT);
     let new = master(&mut e, "/b/ptmx");
@@ -392,8 +396,8 @@ fn the_pairs_of_every_devpts_count_together() {
     assert!(fd >= 0, "{fd}");
 }
 
-/// Not compared with Linux, which gives `ptmx` the filesystem IDs of the
-/// caller of `mount` (`mknod_ptmx`).
+/// The `source=x` row and the group of `ptmx` are compared with Linux 7.4
+/// in the guest; a group with `ptmxmode=060` is not.
 #[test]
 fn the_ptmx_of_a_new_devpts_is_its_mounters() {
     let mut e = Env::new();
@@ -407,7 +411,7 @@ fn the_ptmx_of_a_new_devpts_is_its_mounters() {
     assert_eq!(devpts(&mut e, "/b", "source=x"), EINVAL);
 }
 
-/// Not compared with Linux: `may_lookup` of the directory a walk starts in.
+/// Compared with Linux 7.4 in the guest, but for `fchdir`.
 #[test]
 fn a_walk_from_a_devpts_asks_to_search_its_root() {
     let mut e = Env::new();
@@ -426,6 +430,7 @@ fn a_walk_from_a_devpts_asks_to_search_its_root() {
     let _ = a0;
 }
 
+/// Not compared with Linux: the guest leaves the machine's console alone.
 #[test]
 fn the_console_is_given_back_by_a_terminal_of_any_devpts() {
     let mut e = Env::new();
@@ -456,4 +461,65 @@ fn a_devpts_is_not_mounted_in_a_user_namespace_yet() {
         0
     );
     assert_eq!(devpts(&mut e, "/a", ""), EPERM);
+}
+
+/// Not compared with Linux, which attaches such a mount too.
+#[test]
+fn a_mount_of_one_file_of_a_devpts_is_a_place_of_it() {
+    let mut e = Env::new();
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    let made = e.on(OPEN, "/x", [0o101, 0o600]);
+    assert!(made >= 0, "{made}");
+    let from = e.put(0, "/a/ptmx");
+    let at_fdcwd = (-100i64) as u64;
+    let tree = e.call(OPEN_TREE, [at_fdcwd, from, 1, 0, 0]);
+    assert!(tree >= 0, "{tree}");
+    let (empty, to) = (e.put(1, ""), e.put(2, "/x"));
+    assert_eq!(e.call(MOVE_MOUNT, [tree as u64, empty, at_fdcwd, to, 4]), 0);
+    let x0 = master(&mut e, "/x");
+    assert_eq!(number(&mut e, x0), 0);
+    assert_eq!(e.stat("/a/0"), 0);
+}
+
+/// A master opened through the link of a directory's descriptor. In the
+/// machine's own devpts it is as it was before a devpts could be mounted;
+/// in one `mount` made no place is noted for it, so its slave has no name
+/// (Linux 7.4 opens it; in `limitations.md`).
+#[test]
+fn a_master_opened_through_a_directory_link() {
+    let mut e = Env::new();
+    let own = e.on(OPEN, "/dev/pts", [DIRECTORY, 0]);
+    let m = master(&mut e, &format!("/proc/self/fd/{own}/ptmx"));
+    assert!(m >= 0, "{m}");
+    let n = number(&mut e, m);
+    assert_eq!(peer(&mut e, m), format!("/dev/pts/{n}"));
+    let at = e.put(1, "/dev/pts");
+    assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), EINVAL);
+    if devpts(&mut e, "/a", "") != 0 {
+        return;
+    }
+    let dir = e.on(OPEN, "/a", [DIRECTORY, 0]);
+    let m = master(&mut e, &format!("/proc/self/fd/{dir}/ptmx"));
+    assert!(m >= 0, "{m}");
+    assert_eq!(number(&mut e, m), 0);
+    let peer = e.call(IOCTL, [m as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
+    assert_eq!(peer, ENOENT);
+}
+
+#[test]
+fn what_all_devpts_share_goes_with_the_machine() {
+    let mut e = Env::new();
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    let a0 = master(&mut e, "/a/ptmx");
+    let slave = e.on(OPEN, "/a/0", [RDWR_NOCTTY, 0]);
+    // As `TIOCCONS` leaves it when the master's close goes between its
+    // look at the terminal and its note of the file: nothing takes the
+    // console back from the slave.
+    let file = Arc::clone(&e.k.files.descriptor(slave as u64).unwrap().file);
+    assert_eq!(e.call(CLOSE, [a0 as u64, 0, 0, 0, 0]), 0);
+    e.k.files.devpts.console_left_to(file);
+    let shared = e.k.files.devpts.shared_by_all();
+    assert!(shared.upgrade().is_some());
+    drop(e);
+    assert!(shared.upgrade().is_none());
 }

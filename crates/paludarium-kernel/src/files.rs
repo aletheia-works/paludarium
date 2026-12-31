@@ -15363,7 +15363,8 @@ pub(crate) fn in_net(path: &[u8]) -> bool {
     path.windows(5).any(|part| part == b"/net/") && !path.starts_with(b"/proc/sys/")
 }
 /// Whether the place the file of `d` was opened at still shows the devpts
-/// `mount` made that the file is in: a walk that goes on from that place
+/// `mount` made that the file is in, by a mount of the devpts or of one
+/// file of it: a walk that goes on from that place
 /// finds nothing where the mount is gone from it, or another is there. So
 /// for any other file.
 pub(crate) fn shows_its_devpts(files: &Files, d: &Descriptor) -> bool {
@@ -15371,9 +15372,10 @@ pub(crate) fn shows_its_devpts(files: &Files, d: &Descriptor) -> bool {
     else {
         return true;
     };
-    let root = crate::devices::pts_root(made);
+    // The mount there is of that devpts: of its root, or of one file of it.
+    let of = |root: &[u8]| crate::devices::pts_made(root).map(|(made, _)| made);
     let there = files.namespaced().held_mount(place, false);
-    there.is_some_and(|mount| mount.kernels_root() == Some(&root[..]))
+    there.is_some_and(|mount| mount.kernels_root().and_then(of) == Some(made))
 }
 /// Fills number `n` with the slave `file` at `path` that an open with `flags`
 /// of its master's (`TIOCGPTPEER`) gave, at the place `shown` if its devpts

@@ -1311,8 +1311,11 @@ pub(crate) struct Devpts {
     reserve: bool,
     options: Mutex<MountOptions>,
     terminals: Mutex<BTreeMap<u32, Weak<Terminal>>>,
-    /// What the machine has one of, whichever devpts a terminal is of.
-    all: Arc<All>,
+    /// What the machine has one of, whichever devpts a terminal is of. The
+    /// machine's own devpts alone keeps it (`_shared`): the file the console
+    /// goes to keeps its terminal, and through it the devpts that is of.
+    all: Weak<All>,
+    _shared: Option<Arc<All>>,
 }
 /// What every devpts of a machine shares.
 #[derive(Default)]
@@ -1324,10 +1327,11 @@ struct All {
     redirect: Mutex<Option<Arc<dyn FileHandle>>>,
 }
 /// One pair counted in [`All::pairs`], for as long as its terminal lasts.
-struct Counted(Arc<All>);
+struct Counted(Weak<All>);
 impl Counted {
     /// Counts one more unless there are `most` already (`ENOSPC`).
-    fn take(all: &Arc<All>, most: usize) -> Result<Self, Errno> {
+    fn take(shared: &Weak<All>, most: usize) -> Result<Self, Errno> {
+        let all = shared.upgrade().ok_or(ENOSPC)?;
         let mut pairs = all.pairs.load(Ordering::SeqCst);
         while let Err(now) =
             (all.pairs).compare_exchange(pairs, pairs + 1, Ordering::SeqCst, Ordering::SeqCst)
@@ -1338,16 +1342,23 @@ impl Counted {
             all.pairs.fetch_sub(1, Ordering::SeqCst);
             return Err(ENOSPC);
         }
-        Ok(Self(Arc::clone(all)))
+        Ok(Self(Weak::clone(shared)))
+    }
+    /// What every devpts shares, while the machine lasts.
+    fn all(&self) -> Option<Arc<All>> {
+        self.0.upgrade()
     }
 }
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.0.pairs.fetch_sub(1, Ordering::SeqCst);
+        if let Some(all) = self.all() {
+            all.pairs.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 impl Default for Devpts {
     fn default() -> Self {
+        let shared = Arc::new(All::default());
         Self {
             made: 0,
             others: Mutex::default(),
@@ -1357,7 +1368,8 @@ impl Default for Devpts {
             reserve: true,
             options: Mutex::new(MountOptions::from_start_up()),
             terminals: Mutex::default(),
-            all: Arc::default(),
+            all: Arc::downgrade(&shared),
+            _shared: Some(shared),
         }
     }
 }
@@ -1383,7 +1395,8 @@ impl Devpts {
             options: Mutex::new(options),
             superblock: Some(superblock),
             reserve,
-            all: Arc::clone(&self.all),
+            all: Weak::clone(&self.all),
+            _shared: None,
             ..Self::default()
         });
         let ptmx = crate::devices::Entry::Ptmx { devpts: true };
@@ -1441,6 +1454,20 @@ impl Devpts {
     pub(crate) fn nodes(&self, own: &Arc<crate::devices::Changes>) -> Arc<crate::devices::Changes> {
         Arc::clone(if self.made == 0 { own } else { &self.nodes })
     }
+    /// What every devpts of the machine shares, to see in a test whether it
+    /// is gone with the machine.
+    #[cfg(test)]
+    pub(crate) fn shared_by_all(&self) -> Weak<dyn std::any::Any + Send + Sync> {
+        self.all.clone() as Weak<dyn std::any::Any + Send + Sync>
+    }
+    /// Has the console's output go to `file`, with none of `TIOCCONS`'s
+    /// checks.
+    #[cfg(test)]
+    pub(crate) fn console_left_to(&self, file: Arc<dyn FileHandle>) {
+        if let Some(all) = self.all.upgrade() {
+            *all.redirect.lock().unwrap_or_else(PoisonError::into_inner) = Some(file);
+        }
+    }
     /// The one a mount keeps ([`Self::kept`]).
     pub(crate) fn of(kept: &paludarium_vfs::Kept) -> Option<Arc<Self>> {
         Arc::clone(&kept.0).downcast().ok()
@@ -1491,7 +1518,7 @@ impl Devpts {
             counted,
             hub: Arc::clone(hub),
             processes: Arc::downgrade(processes),
-            devpts: Arc::clone(self),
+            devpts: Arc::downgrade(self),
             node: Arc::new(SlaveNode {
                 index,
                 attributes: Mutex::new(Attributes {
@@ -1554,8 +1581,9 @@ pub(crate) struct Terminal {
     index: u32,
     hub: Arc<ReadinessHub>,
     processes: Weak<Processes>,
-    /// Its devpts, which lasts while a side of it is open.
-    devpts: Arc<Devpts>,
+    /// Its devpts, which its open sides keep (`Master::devpts`,
+    /// `Slave::_devpts`), not the terminal itself.
+    devpts: Weak<Devpts>,
     node: Arc<SlaveNode>,
     state: Mutex<State>,
     /// Its place in the count of all pairs, and what all devpts share.
@@ -1700,15 +1728,14 @@ impl Terminal {
         };
         drop(released);
         // The redirect goes after the lock, as dropping it may close a slave.
-        let redirect = {
-            let all = &self.counted.0;
+        let redirect = self.counted.all().and_then(|all| {
             let mut redirect = all.redirect.lock().unwrap_or_else(PoisonError::into_inner);
             let ours = redirect
                 .as_ref()
                 .and_then(side)
                 .is_some_and(|side| Arc::ptr_eq(side.terminal(), self));
             if ours { redirect.take() } else { None }
-        };
+        });
         drop(redirect);
         self.changed();
         if let Some(processes) = self.processes.upgrade() {
@@ -1863,6 +1890,10 @@ pub(crate) struct Slave {
     /// `/dev/tty`'s node, for an `alias`: its `fstat`, `fchmod` and
     /// `fchown` are that node's, not the terminal's.
     node: Option<crate::devices::Node>,
+    /// The devpts `mount` made that its terminal is of, which lasts while
+    /// it is open, as while a master is; none for the machine's own, which
+    /// the machine keeps.
+    _devpts: Option<Arc<Devpts>>,
 }
 impl Drop for Slave {
     fn drop(&mut self) {
@@ -1891,8 +1922,7 @@ impl Slave {
 /// The device of the devpts `mount` made that the terminal file `file` is
 /// of; none for another file, and for a terminal of the machine's own.
 pub(crate) fn device_of(file: &Arc<dyn FileHandle>) -> Option<u64> {
-    let side = side(file)?;
-    let devpts = &side.terminal().devpts;
+    let devpts = side(file)?.terminal().devpts.upgrade()?;
     (devpts.made != 0).then(|| devpts.device())
 }
 /// Opens `/dev/ptmx`, or with `own` a devpts's own `ptmx`, which the kernel
@@ -1980,6 +2010,7 @@ fn open_slave(
         alias,
         node: alias
             .then(|| crate::devices::Node::new(crate::devices::Entry::Tty, &c.files.dev_nodes)),
+        _devpts: (terminal.devpts.upgrade()).filter(|devpts| devpts.made != 0),
     });
     terminal.changed();
     if flags & O_NOCTTY == 0 && !alias && paludarium_host::fs::lets_read(flags) {
@@ -2617,12 +2648,8 @@ fn terminal_ioctl(
                 return Err(Errno::EBADF);
             }
             // One for the machine, whichever devpts the terminal is of.
-            let mut redirect = terminal
-                .counted
-                .0
-                .redirect
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let all = terminal.counted.all().ok_or(EIO)?;
+            let mut redirect = all.redirect.lock().unwrap_or_else(PoisonError::into_inner);
             if redirect.is_some() {
                 return Err(EBUSY);
             }

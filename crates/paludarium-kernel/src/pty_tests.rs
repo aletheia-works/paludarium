@@ -2618,6 +2618,13 @@ fn an_io_uring_poll_of_a_terminal_completes_with_its_wake_ups_events() {
             &[Some((4, MORE)), Some((1, MORE))],
         ),
         ("bR", b'f', POLLIN | WRNORM, true, &[Some((1, MORE)), None]),
+        (
+            "bR",
+            b'f',
+            POLLIN | POLLOUT,
+            true,
+            &[Some((1, MORE)), Some((4, MORE))],
+        ),
     ];
     for &(steps, first, events, multi, expected) in rows {
         let mut e = Env::new();
@@ -2679,6 +2686,96 @@ fn an_io_uring_poll_of_a_terminal_completes_with_its_wake_ups_events() {
             }
             assert_eq!(came(&mut e), *expected, "{label} after {}", step as char);
         }
+    }
+}
+
+/// What main did where one look of an io_uring poll finds more than one
+/// wake-up of a terminal, a wake-up whose events are gone again, or a
+/// hang-up that is over before its task work runs; none of these was
+/// compared with Linux.
+#[test]
+fn an_io_uring_poll_of_a_terminal_looks_again_where_a_key_is_not_enough() {
+    const ISIG: u32 = 0x1;
+    // The ring, and its completions since the last look: the events of all.
+    fn ring(e: &mut Env, fd: i64, events: u64, multi: bool, defer: bool) -> (u64, u64) {
+        e.put(ARG, &[0; 120]);
+        if defer {
+            // IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN.
+            e.put(ARG + 8, &(0x3000u32).to_le_bytes());
+        }
+        let ring = e.call(425, [16, ARG, 0, 0, 0, 0]) as u64;
+        assert!((ring as i64) >= 0, "{ring}");
+        let array = u64::from(e.int(ARG + 64) as u32);
+        let rings = e.call(9, [0, 0x1000, 3, 1, ring, 0]) as u64;
+        let sqes = e.call(9, [0, 0x1000, 3, 1, ring, 0x1000_0000]) as u64;
+        let mut sqe = [0; 64];
+        sqe[0] = 6;
+        sqe[4..8].copy_from_slice(&(fd as i32).to_le_bytes());
+        sqe[24..28].copy_from_slice(&u32::from(multi).to_le_bytes());
+        sqe[28..32].copy_from_slice(&(events as u32).to_le_bytes());
+        e.put(sqes, &sqe);
+        e.put(rings + array, &0u32.to_le_bytes());
+        e.put(rings + 4, &1u32.to_le_bytes());
+        assert_eq!(e.call(426, [ring, 1, 0, 0, 0, 0]), 1);
+        (ring, rings)
+    }
+    fn came(e: &mut Env, (ring, rings): (u64, u64), head: &mut u32) -> Option<u64> {
+        assert_eq!(e.call(426, [ring, 0, 0, 1, 0, 0]), 0);
+        let (cq_tail, cqes) = (
+            u64::from(e.int(ARG + 84) as u32),
+            u64::from(e.int(ARG + 100) as u32),
+        );
+        let tail = e.int(rings + cq_tail) as u32;
+        let mut found = None;
+        for at in *head..tail {
+            let res = e.int(rings + cqes + 16 * u64::from(at) + 8) as u32;
+            found = Some(u64::from(res) | found.unwrap_or(0));
+        }
+        *head = tail;
+        found
+    }
+    // A stop and a start typed in one write: the status of both shows.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        e.ioctl_int(m, TIOCPKT, 1);
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (IXON, 0, 0);
+        assert_eq!(e.set_termios(s, &t), 0);
+        let at = ring(&mut e, m, POLLIN | POLLPRI, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), None);
+        assert_eq!(e.write(m, b"\x13\x11"), 2);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN | POLLPRI));
+    }
+    // Input that an interrupt character discards again: nothing to read.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (0, 0, ISIG);
+        assert_eq!(e.set_termios(s, &t), 0);
+        let at = ring(&mut e, s, POLLIN | POLLOUT, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLOUT));
+        assert_eq!(e.write(m, b"a\x03"), 2);
+        assert_eq!(came(&mut e, at, &mut head), None);
+    }
+    // A slave that closed and is open again before the task work runs.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        let at = ring(&mut e, m, POLLIN, false, true);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), None);
+        let (r, number) = e.ioctl_int(m, TIOCGPTN, -1);
+        assert_eq!(r, 0);
+        e.close(s);
+        let again = e.open(&format!("/dev/pts/{number}"), O_RDWR | O_NOCTTY);
+        assert!(again >= 0, "{again}");
+        assert_eq!(came(&mut e, at, &mut head), None);
+        assert_eq!(e.write(again, b"b"), 1);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN));
     }
 }
 

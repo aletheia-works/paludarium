@@ -1211,8 +1211,12 @@ impl State {
     /// as `n_tty_check_unthrottle` does before the flip buffer refills it.
     fn after_read(&mut self, signals: &mut Signals) {
         let low = self.chars_in_buffer() <= UNTHROTTLE;
+        let woken = self.edges[MASTER_OUT];
         self.receive(signals);
-        self.edge(MASTER_OUT);
+        // One wake-up a read, whether or not it took pending input.
+        if self.edges[MASTER_OUT] == woken {
+            self.edge(MASTER_OUT);
+        }
         if low {
             self.wakeup(MASTER);
         }

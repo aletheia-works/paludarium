@@ -4,7 +4,9 @@
 //! A poll that waits is looked at with the requests that wait for their
 //! files ([`super::complete_ready`]). Its file's generations stand for the
 //! wake-ups Linux gives it ([`FileHandle::readiness`]), and what it reports
-//! of one is the wake-up's key ([`crate::aio::woken`]).
+//! of one is the wake-up's key ([`crate::aio::woken`]); a file that counts
+//! its wake-ups by key ([`FileHandle::wakes_by_key`], a terminal) tells the
+//! key itself ([`told`]).
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
@@ -279,22 +281,33 @@ fn generations(file: &Arc<dyn FileHandle>) -> (u64, u64) {
 }
 
 /// What the wake-ups of `file` since it had `before` tell a poll for `mask`
-/// ([`FileHandle::wakes_by_key`]), and the counts now: the events of their
-/// keys, or with one that had no key what the file shows; 0 with no wake-up
-/// for it, or with nothing of its events left to find.
-fn told(file: &Arc<dyn FileHandle>, before: &[(u32, u64); 4], mask: u32) -> (u32, [(u32, u64); 4]) {
+/// ([`FileHandle::wakes_by_key`]), whether the poll is to look at the file
+/// again in its task work, and the counts now. The poll hears a wake-up
+/// whose key has some of its events, and one without a key. One wake-up
+/// tells the events of its key that the file still shows. One that had no
+/// key, or more than one, tells what the file shows, and has the poll look
+/// again. 0 with no wake-up that it hears, or with nothing of those events
+/// left to find.
+fn told(
+    file: &Arc<dyn FileHandle>,
+    before: &[(u32, u64); 4],
+    mask: u32,
+) -> (u32, bool, [(u32, u64); 4]) {
     // The counts before the look at the file, as in `start`.
     let now = file.wakes_by_key().unwrap_or(*before);
-    let (mut keys, mut plain) = (0, false);
+    let (mut keys, mut plain, mut wakes) = (0, false, 0u64);
     for ((key, was), (_, is)) in before.iter().zip(now) {
-        if *was != is {
-            keys |= key;
-            plain |= *key == 0;
+        if *was == is || *key != 0 && key & mask == 0 {
+            continue;
         }
+        keys |= key;
+        plain |= *key == 0;
+        wakes = wakes.saturating_add(is.wrapping_sub(*was));
     }
     let shown = aio::polled(file).0 & mask;
-    let events = if plain { shown } else { keys & mask };
-    (if shown == 0 { 0 } else { events }, now)
+    let again = plain || wakes > 1;
+    let events = if again { shown } else { keys & shown };
+    (if wakes == 0 { 0 } else { events }, again, now)
 }
 
 /// `io_poll_wake`: whether a wake-up came for the request `armed`, and its
@@ -313,14 +326,15 @@ pub(super) fn look(armed: &mut Armed) -> Look {
         };
     };
     if let Some(before) = watch.keys {
-        let (events, now) = told(&armed.polled, &before, armed.mask);
+        let (events, again, now) = told(&armed.polled, &before, armed.mask);
         watch.keys = Some(now);
         // A wake-up for something else passed it by, whatever the file shows.
         if events == 0 {
             return Look::Waits;
         }
         if !watch.multi {
-            watch.woken = Some(events);
+            // Its task work looks again after a wake-up without a key.
+            watch.woken = Some(if again { 0 } else { events });
             return Look::Goes;
         }
         // More wake-ups than its task work has seen: that looks again.

@@ -2934,12 +2934,15 @@ kernel.
   reader), or waits for them, holding its file. The events a wake-up tells
   of are those of its key: a socket polled for both directions that gets
   bytes reports `POLLIN` alone. A wake-up of a terminal for other events
-  passes a one-shot poll by, as it does a `poll`: one for `POLLPRI` or `POLLRDNORM`
+  passes a poll by, one-shot or multishot, as it does a `poll`: one for `POLLPRI` or `POLLRDNORM`
   without `POLLIN` waits through a stop or a start of the output of a master
   in packet mode, and one for `POLLWRNORM` without `POLLOUT` through room to
-  write, though it would find the events. With `IORING_POLL_ADD_MULTI` it posts a
+  write, though it would find the events. A poll of a terminal completes with the
+  events of its wake-up that the terminal still shows, and with all that it
+  shows of the poll's after a wake-up that tells of none (a flush, a new
+  `termios`, a close, a hang-up) or after more than one. With `IORING_POLL_ADD_MULTI` it posts a
   completion with `IORING_CQE_F_MORE` for the events there and then for each
-  wake-up, those before its task work runs as one, until the queue has no
+  wake-up that does not pass it by, those before its task work runs as one, until the queue has no
   room. A file without `poll` completes at once (`EINVAL` without the
   events). `IORING_OP_POLL_REMOVE` ends the latest poll of a `user_data`
   with `ECANCELED` (`ENOENT` for none, `EALREADY` for one whose task work is

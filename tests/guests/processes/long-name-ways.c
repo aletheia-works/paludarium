@@ -31,8 +31,9 @@ static void need(long r, const char *what) {
 }
 
 // The ways to a name of 256 bytes, which is put after each. s and to lead to b
-// (to by a path from the root), gone to nothing, file to a file, round to
-// itself, and l to /proc/self/cwd; closed and ns/b/shut are root's alone; ns
+// (to by a path from the root), gone to nothing, tofile to the file named
+// file (b has no such name, so s/file is not there), round to itself, and l
+// to /proc/self/cwd; closed and ns/b/shut are root's alone; ns
 // follows no link, and closed/n leads to its link ns/s.
 static const char *const ways[] = {
     "s/",

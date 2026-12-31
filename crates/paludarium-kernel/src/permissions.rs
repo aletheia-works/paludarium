@@ -656,9 +656,10 @@ fn may_follow_to(
 
 /// What a path walk found: the directory that holds the last component and
 /// the file it names. A file that is not there has a directory and no
-/// file; with neither, the walk could not tell (a missing or non-directory
-/// component, a path paludarium makes itself, too many links), which the
-/// call then reports itself.
+/// file; with neither, the walk came to no directory: for a missing or
+/// non-directory component and a link that is not followed it says which
+/// ([`Found::stopped`]), and for a path paludarium makes itself or too many
+/// links it could not tell, which the call then reports itself.
 #[derive(Default)]
 pub(crate) struct Found {
     pub(crate) parent: Option<FileStat>,
@@ -666,10 +667,11 @@ pub(crate) struct Found {
     /// The last name was a link whose text ends in a slash, which only a
     /// directory takes, whether or not the walk came as far as `parent`.
     link_slash: bool,
-    /// What stopped the walk on the way, before the last name: a name that
-    /// is not there (`ENOENT`), or one with a name after it that is no
-    /// directory (`ENOTDIR`), or a link on a mount that follows none
-    /// (`ELOOP`). None where it stopped for another reason.
+    /// What stopped the walk: on the way, before the last name, a name that
+    /// is not there (`ENOENT`) or one with a name after it that is no
+    /// directory (`ENOTDIR`); and a link it was to follow, the last one
+    /// too, on a mount that follows none (`ELOOP`). None where it stopped
+    /// for another reason.
     stopped: Option<Errno>,
 }
 impl Found {
@@ -850,8 +852,11 @@ fn walk(
             }
         };
         if directory.mode & TYPE != DIRECTORY {
+            // The walk comes to a link here only where the name changed
+            // under it, and Linux would have followed that link.
+            let stopped = (directory.mode & TYPE != SYMLINK).then_some(Errno::ENOTDIR);
             return Ok(Found {
-                stopped: Some(Errno::ENOTDIR),
+                stopped,
                 ..Found::default()
             });
         }

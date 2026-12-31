@@ -297,8 +297,22 @@ impl<F: OfFiles> Walks<F> {
     ) -> Result<Arc<dyn FileHandle>, Errno> {
         self.walked(route, |fs, path| fs.open_as(path, flags, new))
     }
-    pub fn walk_end(&self, route: &Route, follow: bool) -> Option<(Vec<u8>, bool)> {
-        self.walked(route, |fs, path| fs.walk_end(path, follow))
+    /// [`HostFs::walk_end`](paludarium_host::HostFs::walk_end), with the
+    /// end as a place: from the start of `route` where that is a directory
+    /// below a cover, which a walk that is told here has not left.
+    pub fn walk_end(&self, route: &Route, follow: bool) -> Option<(Route, bool)> {
+        let fs = self.0.files();
+        match route.start().and_then(|(on, at)| fs.below(on, at)) {
+            Some(below) => {
+                let (path, there) = below.walk_end(&route.path, follow)?;
+                let start = route.start.clone();
+                Some((Route { start, path }, there))
+            }
+            None => {
+                let (path, there) = fs.walk_end(&route.path, follow)?;
+                Some((Route::from_root(path), there))
+            }
+        }
     }
     pub fn mkdir_as(&self, route: &Route, new: New) -> Result<(), Errno> {
         self.walked(route, |fs, path| fs.mkdir_as(path, new))

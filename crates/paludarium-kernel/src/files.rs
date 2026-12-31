@@ -15276,7 +15276,7 @@ fn creating_through_link(
     // Under another root no link leads there.
     if fs.root() != b"/" {
         let end = fs.walk_end(name, follow).filter(|&(_, there)| !there);
-        return Ok((None, end.and_then(|(end, _)| made(Route::from_root(end)))));
+        return Ok((None, end.and_then(|(end, _)| made(end))));
     }
     // One walk tells for nearly every path. It fails at a link to a file of
     // the kernel's, and ends in `/proc` or `/dev` where the file system has
@@ -15286,20 +15286,13 @@ fn creating_through_link(
             if end == b"/dev/shm"
                 && *name != end
                 && fs
-                    .metadata(&Route::from_root(&end[..]), false)
+                    .metadata(&end, false)
                     .is_ok_and(|stat| stat.mode & 0o170_000 == 0o040_000) =>
         {
             Err(generated_names::create_of_directory(raw, exclusive))
         }
         Some((end, there)) if !Generated::of(&end).mounted() => {
-            return Ok((
-                None,
-                if there {
-                    None
-                } else {
-                    made(Route::from_root(end))
-                },
-            ));
+            return Ok((None, if there { None } else { made(end) }));
         }
         _ => through_generated_links(c, &c.process.credentials, name, follow),
     };

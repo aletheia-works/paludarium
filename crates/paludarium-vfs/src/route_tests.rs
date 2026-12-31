@@ -219,6 +219,29 @@ fn a_place_on_a_mount_that_is_not_here_is_walked_from_the_root() {
 }
 
 #[test]
+fn the_end_of_a_walk_starts_where_the_walk_did() {
+    for bind in [false, true] {
+        let (fs, dir) = covered(bind);
+        let walks = Walks::new(fs);
+        // Below the cover, where the file is and where one would be made.
+        let both = dir.join(b"both");
+        assert_eq!(walks.walk_end(&both, true), Some((both.clone(), true)));
+        assert_eq!(text(&walks, &both).as_deref(), Some("below"));
+        let new = dir.join(b"new");
+        assert_eq!(walks.walk_end(&new, true), Some((new, false)));
+        // A walk that leaves the directory tells no place.
+        assert_eq!(walks.walk_end(&dir.join(b"sub/../both"), true), None);
+        // From the root it is the path, on the cover.
+        let top = Route::from_root("/a/dir/both");
+        let end = walks.walk_end(&top, true).unwrap();
+        assert_eq!(end, (top, true));
+        assert_ne!(end.0, both);
+        let new = Route::from_root("/a/dir/new");
+        assert_eq!(walks.walk_end(&new, true), Some((new, false)));
+    }
+}
+
+#[test]
 fn a_mount_made_read_only_is_so_for_what_is_opened_on_it() {
     const FILE: &[u8] = b"/a/dir/both";
     const RDWR: u32 = 2;

@@ -2539,6 +2539,149 @@ fn an_io_uring_poll_of_a_terminal_waits_through_wakes_for_others() {
     }
 }
 
+/// An io_uring poll of a terminal, one-shot or multishot, completes with the
+/// events its wake-up told of, and with what the terminal shows only after a
+/// wake-up that told of none (a flush); one for other events passes it by.
+/// `uring-poll-steps.c` compares such polls with Linux, step after step.
+#[test]
+fn an_io_uring_poll_of_a_terminal_completes_with_its_wake_ups_events() {
+    const RDNORM: u64 = 0x40;
+    const WRNORM: u64 = 0x100;
+    const MORE: u32 = 2;
+    // The steps, whether the master's side is full or the output stopped
+    // first, the events, whether it is multishot, and the completion each
+    // step gives: its events and flags.
+    type Row = (&'static str, u8, u64, bool, &'static [Option<(u64, u32)>]);
+    let rows: &[Row] = &[
+        (
+            "sr",
+            b' ',
+            POLLIN,
+            true,
+            &[Some((1, MORE)), Some((1, MORE))],
+        ),
+        ("sr", b' ', POLLPRI, true, &[None, None]),
+        ("sr", b' ', POLLIN | POLLPRI, false, &[Some((1, 0)), None]),
+        (
+            "sr",
+            b' ',
+            POLLIN | POLLPRI,
+            true,
+            &[Some((1, MORE)), Some((1, MORE))],
+        ),
+        ("bs", b' ', RDNORM, true, &[Some((0x40, MORE)), None]),
+        (
+            "bs",
+            b' ',
+            POLLPRI | RDNORM,
+            true,
+            &[Some((0x40, MORE)), None],
+        ),
+        (
+            "bs",
+            b' ',
+            POLLIN | POLLPRI,
+            true,
+            &[Some((1, MORE)), Some((1, MORE))],
+        ),
+        (
+            "rb",
+            b's',
+            POLLPRI | RDNORM,
+            false,
+            &[None, Some((0x40, 0))],
+        ),
+        ("rb", b's', RDNORM, true, &[None, Some((0x40, MORE))]),
+        ("fb", b' ', POLLPRI, true, &[Some((2, MORE)), None]),
+        (
+            "fb",
+            b' ',
+            POLLPRI | RDNORM,
+            true,
+            &[Some((0x42, MORE)), Some((0x40, MORE))],
+        ),
+        (
+            "fb",
+            b' ',
+            POLLIN | POLLPRI,
+            true,
+            &[Some((3, MORE)), Some((1, MORE))],
+        ),
+        ("Rb", b'f', POLLOUT, true, &[Some((4, MORE)), None]),
+        ("Rb", b'f', WRNORM, true, &[None, None]),
+        ("Rb", b'f', POLLIN | WRNORM, false, &[None, Some((1, 0))]),
+        (
+            "Rb",
+            b'f',
+            POLLIN | POLLOUT,
+            true,
+            &[Some((4, MORE)), Some((1, MORE))],
+        ),
+        ("bR", b'f', POLLIN | WRNORM, true, &[Some((1, MORE)), None]),
+    ];
+    for &(steps, first, events, multi, expected) in rows {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        e.ioctl_int(m, TIOCPKT, 1);
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (IXON, 0, 0);
+        assert_eq!(e.set_termios(s, &t), 0);
+        assert_eq!(e.fcntl(m, 4, 0x802), 0);
+        assert_eq!(e.fcntl(s, 4, 0x802), 0);
+        match first {
+            b's' => assert_eq!(e.ioctl(s, TCXONC, 0), 0),
+            b'f' => while e.write(m, &[b'x'; 1024]) > 0 {},
+            _ => {}
+        }
+        while e.read(m, 64).0 > 0 {}
+        e.put(ARG, &[0; 120]);
+        // Room for a completion at every read that makes room to write.
+        let ring = e.call(425, [128, ARG, 0, 0, 0, 0]) as u64;
+        assert!((ring as i64) >= 0, "{ring}");
+        let word = |e: &Env, at: u64| e.int(at) as u32;
+        let (array, cq_tail) = (u64::from(word(&e, ARG + 64)), u64::from(word(&e, ARG + 84)));
+        let cqes = u64::from(word(&e, ARG + 100));
+        let rings = e.call(9, [0, 0x2000, 3, 1, ring, 0]) as u64;
+        let sqes = e.call(9, [0, 0x2000, 3, 1, ring, 0x1000_0000]) as u64;
+        let mut sqe = [0; 64];
+        sqe[0] = 6;
+        sqe[4..8].copy_from_slice(&(m as i32).to_le_bytes());
+        sqe[24..28].copy_from_slice(&u32::from(multi).to_le_bytes());
+        sqe[28..32].copy_from_slice(&(events as u32).to_le_bytes());
+        e.put(sqes, &sqe);
+        e.put(rings + array, &0u32.to_le_bytes());
+        e.put(rings + 4, &1u32.to_le_bytes());
+        assert_eq!(e.call(426, [ring, 1, 0, 0, 0, 0]), 1);
+        let label = format!("{steps} {events:x} multi: {multi}");
+        let mut head = 0;
+        // The completions since the last look: the events of all, and the
+        // flags of the last.
+        let mut came = |e: &mut Env| {
+            assert_eq!(e.call(426, [ring, 0, 0, 1, 0, 0]), 0);
+            let tail = word(e, rings + cq_tail);
+            let mut found = None;
+            for at in head..tail {
+                let cqe = rings + cqes + 16 * u64::from(at);
+                let events = u64::from(word(e, cqe + 8)) | found.map_or(0, |(events, _)| events);
+                found = Some((events, word(e, cqe + 12)));
+            }
+            head = tail;
+            found
+        };
+        assert_eq!(came(&mut e), None, "{label} armed");
+        for (step, expected) in steps.bytes().zip(expected) {
+            match step {
+                b's' => assert_eq!(e.ioctl(s, TCXONC, 0), 0),
+                b'r' => assert_eq!(e.ioctl(s, TCXONC, 1), 0),
+                b'f' => assert_eq!(e.ioctl(s, TCFLSH, 0), 0),
+                b'b' => assert_eq!(e.write(s, b"b"), 1),
+                _ => while e.read(s, 4096).0 > 0 {},
+            }
+            assert_eq!(came(&mut e), *expected, "{label} after {}", step as char);
+        }
+    }
+}
+
 /// The wake-ups of a terminal that a sleeping `poll`, `select` or
 /// `epoll_wait` for `POLLPRI`, `POLLRDNORM` or `POLLWRNORM` alone hears: not a
 /// stop or a start of the output, which wakes the master for `POLLIN`, nor

@@ -575,6 +575,13 @@ pub trait FileHandle: Send + Sync {
     fn wakes_heard(&self, _events: u32) -> Option<u64> {
         None
     }
+    /// How many wake-ups a file without [`Self::keyed_wakeups`] has given,
+    /// counted apart by the events each told of (its key, [`wake_key`]), and
+    /// under 0 those that told of none, if the file can tell. An io_uring
+    /// poll completes with the key of the wake-up that it hears.
+    fn wakes_by_key(&self) -> Option<[(u32, u64); 4]> {
+        None
+    }
     /// Has the file tell `waiter` of its first wake-ups since the waiter
     /// last looked ([`FirstWakes`]), so that an epoll puts a file that woke
     /// on its ready list at its first wake-up, as Linux's `rdllist` does;

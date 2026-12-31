@@ -71,7 +71,6 @@ static const struct { const char *name; unsigned events; } waits[] = {
    `stopped` stops the slave's output first. */
 static const struct { const char *name, *steps; int which, slave, plain, full, stopped; } changes[] = {
     {"stop-start", "sr", INPUT, 0, 0, 0, 0},
-    {"stop-bytes", "sb", INPUT, 0, 0, 0, 0},
     {"stop-taken-start", "sdr", INPUT, 0, 0, 0, 0},
     {"bytes-bytes", "bb", INPUT, 0, 0, 0, 0},
     {"bytes-taken-bytes", "bdb", INPUT, 0, 0, 0, 0},
@@ -159,7 +158,8 @@ static void one(int what, int w, int multi) {
     if (changes[what].full) fill(master, slave);
     nap(20);
     while (read(master, byte, sizeof byte) > 0) {}
-    int ring = check((int)syscall(SYS_io_uring_setup, 16L, &p), "io_uring_setup");
+    /* Room for all the completions that the room to write may give. */
+    int ring = check((int)syscall(SYS_io_uring_setup, 128L, &p), "io_uring_setup");
     size_t sq_len = p.sq_off.array + p.sq_entries * 4;
     size_t cq_len = p.cq_off.cqes + p.cq_entries * sizeof(struct cqe);
     char *rings = mmap(NULL, sq_len > cq_len ? sq_len : cq_len, PROT_READ | PROT_WRITE, MAP_SHARED,

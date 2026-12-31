@@ -2,10 +2,9 @@
    asked for none, and one from the end of its file, to a pipe with room, a
    pipe with no room, a pipe with no reader, a plain file and one opened to
    append, from a plain file and from a message queue's, with what
-   /proc/self/io counts of each and whether a SIGPIPE came; then one that
-   waits for a pipe while its file grows, and one to a file opened to append
-   whose position has no room. The queue is the machine's and is removed at
-   the end. */
+   /proc/self/io counts of each and whether a SIGPIPE came; then one to a
+   file opened to append whose position has no room. The queue is the
+   machine's and is removed at the end. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -85,8 +84,9 @@ static void to(const char *name, int out, int plain, int empty, int queue) {
 }
 int main(void) {
     char bytes[4096] = "";
-    char path[] = "/tmp/sendfile-none-XXXXXX", empty_path[] = "/tmp/sendfile-none-XXXXXX";
-    char taking_path[] = "/tmp/sendfile-none-XXXXXX";
+    /* A name each: mkstemp makes its names of the time, which may stand. */
+    char path[] = "/tmp/sendfile-none-XXXXXX", empty_path[] = "/tmp/sendfile-empty-XXXXXX";
+    char taking_path[] = "/tmp/sendfile-taking-XXXXXX";
     struct sigaction on_pipe = {.sa_handler = broken};
     alarm(40);
     if (sigaction(SIGPIPE, &on_pipe, NULL)) fail("sigaction");
@@ -121,22 +121,6 @@ int main(void) {
     waiting_calls(1);
     to("to a pipe with no room that waits", waiting[1], plain, empty, queue);
     waiting_calls(0);
-    /* The file grows and the pipe is emptied while the call waits: it looks
-       at the file once the pipe has room. */
-    pid_t child = fork();
-    if (child < 0) fail("fork");
-    if (child == 0) {
-        usleep(100000);
-        if (pwrite(plain, bytes, 10, 100) != 10) _exit(1);
-        if (fcntl(waiting[0], F_SETFL, O_NONBLOCK)) _exit(2);
-        while (read(waiting[0], bytes, sizeof bytes) > 0) {
-        }
-        _exit(0);
-    }
-    sent(" 50 of a file from its end, which grows by 10 as the pipe empties", waiting[1], plain, 100, 50);
-    int status;
-    if (waitpid(child, &status, 0) != child || status) fail("the child that empties the pipe");
-    if (ftruncate(plain, 100)) fail("ftruncate");
     to("to a pipe with no reader", closed[1], plain, empty, queue);
     to("to a full pipe with no reader", closed_full[1], plain, empty, queue);
     to("to a file", taking, plain, empty, queue);

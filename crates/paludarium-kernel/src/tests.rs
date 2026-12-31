@@ -21319,41 +21319,102 @@ mod inotify {
             assert_eq!(counted, [1; 2], "{name}");
         }
     }
-    /// A `sendfile` that moved nothing leaves the file's position alone: one
-    /// from the end of its file that waits for a full pipe returns 0 once the
-    /// pipe has room, and a position another thread set meanwhile stays.
-    #[test]
-    fn a_sendfile_that_moved_nothing_leaves_the_position() {
-        let mut f = fixture();
-        let plain = put(&f, DATA + 0x640, b"/tmp/plain");
-        let file = f.ret(2, &[plain, 0o102, 0o600]);
-        f.mem.write(GuestAddr(BUF), &[7; 4096]).unwrap();
-        assert_eq!(f.ret(1, &[file, BUF, 100]), 100);
+    /// A full pipe that does not wait, and the descriptors that read and
+    /// write it, with the bytes it holds.
+    fn full_pipe(f: &mut Fixture) -> ([u64; 2], usize) {
         assert_eq!(f.ret(293, &[DATA + 0x780, 0o4000]), 0);
         let mut pair = [0; 8];
         f.mem.read(GuestAddr(DATA + 0x780), &mut pair).unwrap();
-        let [read, write] = [u64::from(pair[0]), u64::from(pair[4])];
+        let ends = [u64::from(pair[0]), u64::from(pair[4])];
+        f.mem.write(GuestAddr(BUF), &[7; 4096]).unwrap();
         let mut filled = 0;
         loop {
-            let wrote = f.ret(1, &[write, BUF, 4096]) as i64;
+            let wrote = f.ret(1, &[ends[1], BUF, 4096]) as i64;
             if wrote <= 0 {
-                break;
+                break (ends, filled);
             }
             filled += wrote as usize;
         }
+    }
+    /// What a `sendfile` with `args` returns while another thread holds the
+    /// pipe `read` reads. That thread does `then` once the call sleeps for
+    /// the pipe, or has returned, and only then lets the pipe go: no time
+    /// orders the two.
+    fn sent_while_held(
+        f: &mut Fixture,
+        read: u64,
+        args: [u64; 4],
+        then: impl FnOnce(&crate::sockets::PipeEnd) + Send + 'static,
+    ) -> u64 {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let reader = f.kernel.files.descriptor(read).unwrap().file;
+        // The flag the kernel's waits set while it handles a call.
+        let flag = Arc::clone(f.kernel.inbox.blocked_flag());
+        let returned = Arc::new(AtomicBool::new(false));
+        let (taken, takes) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn({
+            let (flag, returned) = (Arc::clone(&flag), Arc::clone(&returned));
+            move || {
+                let pipe = crate::sockets::pipe(&reader).unwrap();
+                let hold = pipe.hold();
+                taken.send(()).unwrap();
+                while !flag.load(SeqCst) && !returned.load(SeqCst) {
+                    std::thread::yield_now();
+                }
+                then(pipe);
+                drop(hold);
+            }
+        });
+        takes.recv().unwrap();
+        let result = f.ret(40, &args);
+        returned.store(true, SeqCst);
+        holder.join().unwrap();
+        result
+    }
+    /// A `sendfile` from the end of its file that waited for a pipe returns 0
+    /// and leaves the file as it is: what the file grew by during the wait is
+    /// not sent, and a position another thread set meanwhile stays.
+    #[test]
+    fn a_sendfile_that_waited_with_nothing_to_move_leaves_the_file() {
+        let mut f = fixture();
+        let plain = put(&f, DATA + 0x640, b"/tmp/plain");
+        let file = f.ret(2, &[plain, 0o102, 0o600]);
+        let ([read, write], filled) = full_pipe(&mut f);
+        assert_eq!(f.ret(1, &[file, BUF, 100]), 100);
         // The pipe waits from here on.
         assert_eq!(f.ret(72, &[write, 4, 1]), 0);
-        let reader = f.kernel.files.descriptor(read).unwrap().file;
         let moved = f.kernel.files.descriptor(file).unwrap().file;
-        let other = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        let sent = sent_while_held(&mut f, read, [write, file, 0, 4096], move |pipe| {
+            assert_eq!(moved.write_at(100, &[7; 10]), Ok(10));
             assert_eq!(moved.seek(0, 0), Ok(0));
-            crate::sockets::pipe(&reader).unwrap().take(filled).unwrap();
-            crate::sockets::pipe_read_ended(&reader);
+            pipe.take(filled).unwrap();
         });
-        assert_eq!(f.ret(40, &[write, file, 0, 4096]), 0);
-        other.join().unwrap();
+        assert_eq!(sent, 0);
         assert_eq!(f.ret(8, &[file, 0, 1]), 0);
+        assert_eq!(f.ret(72, &[write, 4, 0o4001]), 0);
+        assert_eq!(f.ret(1, &[write, BUF, 4096]), 4096);
+    }
+    /// So does one from a secret memfd, which is given a size during the
+    /// wait: 0, counted as a read and a write.
+    #[test]
+    fn a_sendfile_that_waited_reads_nothing_of_a_secret_given_a_size() {
+        let mut f = fixture();
+        let ([read, write], filled) = full_pipe(&mut f);
+        assert_eq!(f.ret(72, &[write, 4, 1]), 0);
+        let secret = f.ret(447, &[0]);
+        assert!((secret as i64) >= 0, "{}", secret as i64);
+        let sized = f.kernel.files.descriptor(secret).unwrap().file;
+        let before = f.kernel.group.io(None);
+        let sent = sent_while_held(&mut f, read, [write, secret, 0, 16], move |pipe| {
+            assert_eq!(sized.truncate(4096), Ok(()));
+            pipe.take(filled).unwrap();
+        });
+        assert_eq!(sent, 0);
+        let after = f.kernel.group.io(None);
+        assert_eq!(
+            [after.syscr - before.syscr, after.syscw - before.syscw],
+            [1; 2]
+        );
     }
     /// A `sendfile` to a pipe from a file that has nothing to read asks the
     /// file for nothing: files that refuse a read are given 0, and counted,
@@ -21391,34 +21452,11 @@ mod inotify {
         let mut f = fixture();
         let plain = put(&f, DATA + 0x640, b"/tmp/plain");
         let file = f.ret(2, &[plain, 0o102, 0o600]);
-        assert_eq!(f.ret(293, &[DATA + 0x780, 0o4000]), 0);
-        let mut pair = [0; 8];
-        f.mem.read(GuestAddr(DATA + 0x780), &mut pair).unwrap();
-        let [read, write] = [u64::from(pair[0]), u64::from(pair[4])];
-        f.mem.write(GuestAddr(BUF), &[7; 4096]).unwrap();
-        let mut filled = 0;
-        loop {
-            let wrote = f.ret(1, &[write, BUF, 4096]) as i64;
-            if wrote <= 0 {
-                break;
-            }
-            filled += wrote as usize;
-        }
-        let reader = f.kernel.files.descriptor(read).unwrap().file;
-        let (taken, held) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
-        let holder = std::thread::spawn(move || {
-            let pipe = crate::sockets::pipe(&reader).unwrap();
-            let hold = pipe.hold();
-            taken.0.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        let ([read, write], filled) = full_pipe(&mut f);
+        let sent = sent_while_held(&mut f, read, [write, file, 0, 0], move |pipe| {
             pipe.take(filled).unwrap();
-            drop(hold);
-            held.0.send(()).unwrap();
         });
-        taken.1.recv().unwrap();
-        assert_eq!(f.ret(40, &[write, file, 0, 0]), 0);
-        held.1.recv().unwrap();
-        holder.join().unwrap();
+        assert_eq!(sent, 0);
     }
     /// A watch of a queue asks what a read of its file asks, by its path and by
     /// the link of a descriptor that holds it.

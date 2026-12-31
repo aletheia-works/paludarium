@@ -7938,8 +7938,8 @@ fn send(
         return Ok(0);
     }
     let source = input.stat()?;
-    // A pipe answers for its room and its readers before a regular file is
-    // asked for anything, and so with nothing to move too.
+    // A pipe answers for its room and its readers though there is nothing
+    // to move, once the file's size has said so.
     let nothing = |c: &mut Context<'_>| match pipe {
         Some(to) => splice::room_for_a_file(c, &output, to).map(|()| 0),
         None => Ok(0),
@@ -7961,21 +7961,14 @@ fn send(
     if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {
         return Err(Errno::EINVAL);
     }
-    let asked = count;
-    let mut count = match queue {
+    let count = match queue {
         true => count,
         false => count.min(read_limit(&input, &source).saturating_sub(from)),
     };
     if count == 0 {
-        // The file may have grown while the call waited for the pipe; if it
-        // has not, the call ends here, with the position where it was.
-        nothing(c)?;
-        if pipe.is_some() {
-            count = asked.min(read_limit(&input, &input.stat()?).saturating_sub(from));
-        }
-        if count == 0 {
-            return Ok(0);
-        }
+        // The file is not looked at again after a wait for the pipe, nor
+        // is its position touched: what it grew by meanwhile is not sent.
+        return nothing(c);
     }
     if !has_write_iter(&*output) {
         return Err(Errno::EINVAL);

@@ -3148,6 +3148,10 @@ still follow 7.0 and are moving to master
   from `/dev/zero` or `/dev/full` is `EINVAL`, where Linux sends zeros; and
   a `splice` from `/dev/null` gives 0, where Linux gives `EINVAL`. An `mmap` of
   `/proc/loadavg` or `/proc/<pid>/net/dev` is `ENODEV`, where Linux gives `EIO`.
+- **`sendfile` from the end of a file that grows while the call waits for a
+  pipe**: a `sendfile` that starts at or past the end of its file and waits for
+  room in a pipe returns 0 once the pipe has room. Linux looks at the file
+  after the wait, and sends what the file grew by meanwhile.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.

@@ -2624,6 +2624,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `/dev/zero` と `/dev/full` からの `sendfile` は `EINVAL` ですが、Linux はゼロを送ります。
   `/dev/null` からの `splice` は 0 を返しますが、Linux は `EINVAL` です。
   `/proc/loadavg` と `/proc/<pid>/net/dev` の `mmap` は `ENODEV` ですが、Linux は `EIO` です。
+- **パイプを待つ間に伸びたファイルの末尾からの `sendfile`**：ファイルの末尾かその先から始めて、
+  パイプの空きを待つ `sendfile` は、パイプに空きができると 0 を返します。Linux は待ったあとで
+  ファイルを見て、その間に伸びた分を送ります。
 - **名前空間で Linux 7.0 と違うところ**：Linux master に従います。CI のランナーの
   Linux 7.0 には、次の変更がありません。chroot したスレッドは、自分のユーザーの名前空間での
   `CAP_SYS_CHROOT` がなければほかのものに入れません（2f5b01184af4）。exec の確かめのための

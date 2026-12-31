@@ -201,7 +201,7 @@ with a `PaludariumError` whose `kind` is `"unimplemented"`, `"internal"`,
 If a Worker traps, the whole shared runtime is discarded, because the
 abandoned Worker may have held a lock. Such an error also keeps the shared
 memory's size in bytes when the Worker trapped (`memoryBytes`), and what the
-launcher's heap reserve did at its start (`heapReserve`, null outside WebKit;
+launcher's heap reserve did at its start (`heapReserve`, null where none ran;
 see the design decisions).
 
 ## Requirements in the browser

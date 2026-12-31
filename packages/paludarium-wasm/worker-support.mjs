@@ -6,6 +6,24 @@ export const isNode = typeof process !== "undefined" && Boolean(process.versions
 export function isWebKit(userAgent) {
   return typeof userAgent === "string" && userAgent.includes("AppleWebKit/") && !userAgent.includes("Chrome/");
 }
+/**
+ * Whether the V8 of `version` (`process.versions.v8`) fails a thread that uses, with a bulk or an atomic
+ * instruction, pages another thread has just grown a shared memory by ("memory access out of bounds"):
+ * those before 15.7.100, whose tag is the first with V8's change of it. One that is not a version is none.
+ */
+export function failsGrownMemory(version) {
+  const parts = /^(\d+)\.(\d+)\.(\d+)/.exec(typeof version === "string" ? version : "");
+  if (!parts) return false;
+  const [major, minor, build] = parts.slice(1).map(Number);
+  return major !== 15 ? major < 15 : minor !== 7 ? minor < 7 : build < 100;
+}
+/**
+ * Whether the launcher reserves its heap at its start: in WebKit, and in such a Node.js but on Windows,
+ * where a grown memory counts against the system's commit limit at once.
+ */
+export function reservesHeap({ userAgent, platform, v8 }) {
+  return isWebKit(userAgent) || (platform !== undefined && platform !== "win32" && failsGrownMemory(v8));
+}
 export async function channel() {
   if (isNode) {
     const { parentPort } = await import("node:worker_threads");

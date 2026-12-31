@@ -3,6 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PaludariumError, createPaludarium } from "../index.mjs";
+import { reservesHeap } from "../worker-support.mjs";
 import { WASM_PROBES } from "./wasm-contract.mjs";
 import { observeProgram, trappedProbe } from "./wasm-programs.mjs";
 
@@ -44,11 +45,14 @@ test("an error without a memory size leaves no trap record", async () => {
   assert.equal(row.errors.length, 3);
 });
 
-test("diagnostics() reports the memory's size, and no heap reserve outside WebKit", async () => {
+test("diagnostics() reports the memory's size, and the heap reserve where this Node.js needs one", async () => {
   const launcher = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url) });
   try {
     const diagnostics = await launcher.diagnostics();
-    assert.equal(diagnostics.heapReserve, null);
+    if (reservesHeap({ platform: process.platform, v8: process.versions.v8 })) {
+      assert.equal(diagnostics.heapReserve.bytesAfter, 1 << 30);
+      assert.equal(diagnostics.memoryBytes, 1 << 30);
+    } else assert.equal(diagnostics.heapReserve, null);
     assert.ok(Number.isInteger(diagnostics.memoryBytes) && diagnostics.memoryBytes > 0 && diagnostics.memoryBytes % 65536 === 0);
   } finally { await launcher.dispose(); }
 });

@@ -173,11 +173,26 @@ the real work started.
   WebKit browsers are told apart by their user agent: `AppleWebKit/` without
   `Chrome/`, which includes every browser on iOS. `diagnostics()` reports what
   the reserve returned and the memory's size before and after it
-  (`heapReserve`, null in other browsers), as does the host error of a Worker
+  (`heapReserve`, null where none ran), as does the host error of a Worker
   that traps, and the browser checks log both. The crash is reported as
   [WebKit bug 330591](https://bugs.webkit.org/show_bug.cgi?id=330591), with a
   reproduction that needs no paludarium; once it is fixed, WebKit may not need
   this.
+- On Node.js with a V8 before 15.7.100, the launcher reserves the heap in the
+  same way, except on Windows. In such a V8, a thread that did not grow a
+  shared memory checks its bulk and atomic instructions (`memory.copy`,
+  `memory.fill`, `memory.atomic.notify`) against a size it read earlier, so it
+  fails with "memory access out of bounds" on pages another thread has just
+  grown; plain loads and stores do not. A test program of some 50 lines showed
+  it in Node.js 22, 24, 25, 26 and 27.0.0-alpha.0 (V8 12.4 to 15.6), and not in
+  the nightly builds with V8 15.9 and 16.2, nor in Chromium, Firefox or WebKit.
+  V8's change is in its tags from 15.7.100, which is where the launcher stops
+  reserving. A network test of paludarium failed so in CI now and then. Calling
+  `memory.grow(0)` at each of the guest's system calls did not stop it (2 of 50
+  runs of the tests failed) and made a loop of system calls about 10% slower.
+  With the reserve the loop was as fast as without, within 1%, and the tests
+  used as much physical memory. That the reserve ends the failures was not
+  shown: 50 runs passed with it, and 50 without it.
 - A finished Worker waits for the next thread, and only ends with the launcher.
   In WebKit, a Worker with an instance of a shared memory ending while another
   thread grows that memory crashes the page.

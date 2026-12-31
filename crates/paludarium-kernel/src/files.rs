@@ -2808,9 +2808,12 @@ impl Files {
         self.fs().open_as(&path, FLAGS, new)
     }
     /// Whether another thread shares the working directory and umask
-    /// (`CLONE_FS`), as Linux's `fs_struct` counts its users.
+    /// (`CLONE_FS`), as Linux's `fs_struct` counts its users. The umask's cell
+    /// is counted: only the tasks that share it hold it, while one that reads
+    /// the working directory or the root of another ([`FilesView`]) holds
+    /// theirs for as long as it reads.
     pub(crate) fn shares_fs(&self) -> bool {
-        Arc::strong_count(&self.fs_struct) > 1
+        Arc::strong_count(&self.umask) > 1
     }
     /// Whether the root is not the mount namespace's, as Linux's
     /// `current_chrooted` finds it.

@@ -312,7 +312,10 @@ impl Dentry {
     ///
     /// - until a change of names or mounts has looked at the place
     ///   ([`Place::settle`]), as nothing looks it up for this;
-    /// - for good where no change is to look: a symbolic link's own place;
+    /// - for good where no change is to look: a symbolic link's own place, and
+    ///   a file on a mount below a detached copy of a tree (`open_tree`) whose
+    ///   descriptor was closed before any change looked at the place, as no
+    ///   path leads there after;
     /// - where the place was noted on another mount than `mount`: a copy of
     ///   the mount, or a FIFO whose mount went elsewhere or was mounted over
     ///   while its open waited for the other end.
@@ -332,8 +335,6 @@ impl Dentry {
     ///   it to hold takes [`PageCaches::setting_path`] around the use;
     /// - it tells nothing of the mount: whether the path is below the mount's
     ///   root still, and what is mounted above, is for the reader to find.
-    /// - a file on a mount below a detached copy of a tree (`open_tree`) whose
-    ///   descriptor was closed tells none, for good: no path leads there.
     ///
     /// So a reader looks up what is at the path and compares it with the file
     /// before it relies on the answer.

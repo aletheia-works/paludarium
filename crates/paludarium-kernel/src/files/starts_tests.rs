@@ -93,6 +93,22 @@ fn a_call_keeps_the_start_that_it_read_first() {
     renumber(files, a, &first);
     assert_eq!(path(files, a), b"/tmp/a/name");
 }
+/// A reader of another task's working directory is not one that shares it.
+#[test]
+fn a_reader_of_the_directories_does_not_share_them() {
+    let e = two_directories().0;
+    let files = &e.k.files;
+    let view = files.view();
+    let reading = view.fs_struct.upgrade().unwrap();
+    assert!(!files.shares_fs());
+    drop(reading);
+    let shared = files.for_clone(true, true).unwrap();
+    assert!(files.shares_fs() && shared.shares_fs());
+    let own = files.for_clone(true, false).unwrap();
+    assert!(!own.shares_fs());
+    drop(shared);
+    assert!(!files.shares_fs());
+}
 #[test]
 fn a_call_keeps_its_root() {
     let mut e = two_directories().0;

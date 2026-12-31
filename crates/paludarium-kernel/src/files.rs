@@ -18074,10 +18074,16 @@ fn landlock_target(c: &Context<'_>, p: &Route, follow: bool) -> Option<Route> {
             .map_or(1, |last| last + 1);
         let named = p.prefix(end.min(p.len()));
         let at = named.iter().rposition(|&b| b == b'/')?;
+        // The way there is one the walk takes: each name on it a directory,
+        // and no link where the mount follows none.
+        let comes_to = |way: &Route| {
+            let found = c.files.fs().metadata(way, false).ok()?;
+            (found.mode & 0o170_000 == 0o040_000).then(|| looked_up_at(c.files, way))?
+        };
         match &named[at + 1..] {
             // No name of its own: the directory it comes to.
-            b"" | b"." | b".." => resolved(c.files, &named),
-            name => Some(resolved(c.files, &named.prefix(at.max(1)))?.join(name)),
+            b"" | b"." | b".." => comes_to(&named),
+            name => Some(comes_to(&named.prefix(at.max(1)))?.join(name)),
         }
     };
     // Where the walk comes to none, the call fails by itself: the path is
@@ -18455,6 +18461,10 @@ pub(crate) fn landlock_socket(
 }
 /// The resolved path of the name `p` itself, and whether a file is there.
 fn landlock_named(c: &Context<'_>, p: &Route) -> Option<(Route, Option<FileStat>)> {
+    // Only a domain's check asks for it.
+    if c.process.credentials.landlock == Default::default() {
+        return None;
+    }
     let target = landlock_target(c, p, false)?;
     let stat = landlock_stat(c, &target);
     Some((target, stat))

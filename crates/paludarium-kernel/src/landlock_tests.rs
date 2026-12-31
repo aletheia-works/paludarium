@@ -620,6 +620,41 @@ fn a_name_is_asked_of_the_directory_it_is_made_or_removed_in() {
     }
 }
 
+/// What a walk refuses on the way to a name is told before Landlock is
+/// asked of a directory the walk does not come to: a file that is no
+/// directory, and a link on a mount that follows none.
+#[test]
+fn a_way_that_the_walk_refuses_is_told_before_landlock() {
+    const RMDIR_CALL: u64 = 84;
+    const MOUNT: u64 = 165;
+    const ENOTDIR: i64 = -20;
+    const ELOOP: i64 = -40;
+    let mut e = Env::new();
+    for dir in ["/tmp/yes", "/tmp/no", "/tmp/no/sub", "/tmp/held"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    for file in ["/tmp/no/f", "/tmp/no/sub/f", "/tmp/no/x"] {
+        assert!(e.on(OPEN, file, [0o101, 0o644]) >= 0);
+    }
+    assert_eq!(e.two(SYMLINK, "/tmp/no/f", "/tmp/yes/fl"), 0);
+    assert_eq!(e.two(SYMLINK, "/tmp/no/sub", "/tmp/yes/l"), 0);
+    // A mount that follows no link, with a link in it.
+    let (kind, at) = (e.put(0, "tmpfs"), e.put(1, "/tmp/held"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 256, 0]), 0);
+    assert_eq!(e.two(SYMLINK, "/tmp/no/sub", "/tmp/held/l"), 0);
+    let rights = MOVE | (1 << 12);
+    e.restrict(&[(rights, &[("/tmp/yes", rights), ("/tmp/held", rights)])]);
+    let got = [
+        e.on(MKDIR, "/tmp/yes/fl/../made", [0o755, 0]),
+        e.two(SYMLINK, "to", "/tmp/yes/fl/../link"),
+        e.on(UNLINK, "/tmp/yes/fl/../x", [0, 0]),
+        e.on(RMDIR_CALL, "/tmp/yes/l/f/..", [0, 0]),
+        e.on(MKDIR, "/tmp/held/l/../made", [0o755, 0]),
+        e.on(UNLINK, "/tmp/held/l/../x", [0, 0]),
+    ];
+    assert_eq!(got, [ENOTDIR, ENOTDIR, ENOTDIR, ENOTDIR, ELOOP, ELOOP]);
+}
+
 /// A read-only mount where links lead is told before Landlock is asked, and
 /// a link is read from the caller's root.
 #[test]

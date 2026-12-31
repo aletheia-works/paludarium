@@ -54545,8 +54545,14 @@ int main(int argc, char **argv) {
         snprintf(own, sizeof own, "%s/own", a);
         snprintf(out, sizeof out, "%s/out", a);
         snprintf(taken, sizeof taken, "%s/taken", a);
-        if (mkdir(sub, 0755) || symlink(sub, way))
+        /* A link to a file, which a walk does not go up from. */
+        char file_link[112], past[2][160];
+        snprintf(file_link, sizeof file_link, "%s/fl", a);
+        snprintf(tmp, sizeof tmp, "%s/file", b);
+        if (mkdir(sub, 0755) || symlink(sub, way) || symlink(tmp, file_link))
             return 91;
+        snprintf(past[0], sizeof past[0], "%s/../dir", file_link);
+        snprintf(past[1], sizeof past[1], "%s/../from", file_link);
         const char *comes[] = {b, ways};
         for (int by = 0; by < 4; by++) {
             const char *at = comes[by / 2];
@@ -54566,13 +54572,21 @@ int main(int argc, char **argv) {
             close(open(out, O_CREAT | O_WRONLY, 0644));
             pid = child();
             if (pid == 0) {
-                unsigned long long names_of = LL_MAKE_DIR | LL_MAKE_FIFO | LL_MAKE_SYM | LL_MAKE_REG |
+                unsigned long long names_of = LL_MAKE_DIR | LL_MAKE_FIFO | LL_MAKE_SYM | LL_MAKE_REG | LL_MAKE_SOCK |
                                               LL_REMOVE_FILE | LL_REMOVE_DIR | LL_REFER;
                 long r = ll_ruleset(names_of);
                 ll_rule(r, a, names_of);
                 if (allowed)
                     ll_rule(r, b, names_of);
                 ll_enforce(r);
+                int no_way = ll_call(mkdir(past[0], 0755));
+                printf("name-past-a-file-%d=%d,%d\n", by, no_way, ll_call(unlink(past[1])));
+                struct sockaddr_un named_at = {.sun_family = AF_UNIX};
+                snprintf(named_at.sun_path, sizeof named_at.sun_path, "%s/sock", at);
+                int unix_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+                int bound = ll_call(bind(unix_fd, (struct sockaddr *)&named_at, sizeof named_at));
+                close(unix_fd);
+                printf("name-asked-bind-%d-%d=%d\n", by / 2, allowed, bound);
                 int got[8];
                 got[0] = ll_call(mkdir(in[0], 0755));
                 got[1] = ll_call(mkfifo(in[1], 0644));
@@ -54593,8 +54607,8 @@ int main(int argc, char **argv) {
                 snprintf(tmp, sizeof tmp, "%s/%s", b, left[i]);
                 rmdir(tmp);
             }
-            const char *files[] = {"fifo", "link", "hard", "in", "from", "file"};
-            for (int i = 0; i < 6; i++) {
+            const char *files[] = {"fifo", "link", "hard", "in", "from", "file", "sock"};
+            for (int i = 0; i < 7; i++) {
                 snprintf(tmp, sizeof tmp, "%s/%s", b, files[i]);
                 unlink(tmp);
             }
@@ -54602,6 +54616,7 @@ int main(int argc, char **argv) {
             unlink(out);
             unlink(taken);
         }
+        unlink(file_link);
         unlink(way);
         rmdir(sub);
 

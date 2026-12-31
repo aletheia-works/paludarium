@@ -2565,8 +2565,7 @@ fn the_check_of_a_links_file_lets_nothing_more_through() {
                 ("/s".into(), file.clone()),
                 ("/proc/self/cwd".into(), below("/a", covered)),
                 ("/proc/self/root".into(), Some(vec!["/"])),
-                // The link alone, as for the directories' links.
-                ("/proc/self/exe".into(), None),
+                ("/proc/self/exe".into(), below("/a", state != "running")),
             ];
             let above = [
                 file,
@@ -3470,10 +3469,10 @@ fn a_file_is_below_its_mount_wherever_the_mounts_went() {
     assert_eq!(wrong, [""; 0]);
 }
 
-/// The `exe` link and those of `map_files` are asked for as links alone: a rule on
-/// `/proc` opens what they lead to, wherever that is.
+/// The `exe` link is asked for its program, and those of `map_files` as links
+/// alone: a rule on `/proc` opens what these lead to, wherever that is.
 #[test]
-fn the_links_of_a_program_and_its_mappings_are_asked_for_alone() {
+fn the_links_of_a_programs_mappings_are_asked_for_alone() {
     const MMAP: u64 = 9;
     let mut e = Env::new();
     e.dirs(&["/a"]);
@@ -3486,7 +3485,247 @@ fn the_links_of_a_program_and_its_mappings_are_asked_for_alone() {
     assert_eq!(at, 0x7000_0000);
     e.restrict(&[(READ, &[("/proc", READ)])]);
     assert_eq!(e.relink(fd, 0), EACCES);
-    assert!(e.open("/proc/self/exe", 0) >= 0);
+    assert_eq!(e.open("/proc/self/exe", 0), EACCES);
     let link = "/proc/self/map_files/70000000-70001000";
     assert!(e.open(link, 0) >= 0);
+}
+
+/// So does one by the link of the current directory or the root, and one of a
+/// directory's descriptor.
+#[test]
+fn an_open_by_a_directorys_link_asks_for_the_directory() {
+    const READ_DIR: u64 = 1 << 3;
+    const CHDIR: u64 = 80;
+    for (rule, allowed) in PLACES {
+        if rule == "/a/f" {
+            continue;
+        }
+        let mut e = Env::new();
+        for dir in ["/a", "/b"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        let fd = e.on(OPEN, "/a", [O_PATH, 0]);
+        assert_eq!(e.on(CHDIR, "/a", [0, 0]), 0);
+        e.restrict_by_link(READ_DIR, &[(rule, READ_DIR)]);
+        let by_fd = format!("/proc/self/fd/{fd}");
+        for link in ["/proc/self/cwd", "/proc/thread-self/cwd", &by_fd] {
+            assert_eq!(e.open(link, 0).min(0), allowed, "{link}, rule on {rule}");
+            assert_eq!(e.open(link, 1), -21, "{link}, rule on {rule}");
+        }
+        let root = if rule == "/" { 0 } else { EACCES };
+        assert_eq!(e.open("/proc/self/root", 0).min(0), root, "rule on {rule}");
+    }
+}
+
+/// What a link leads to that has the name of the removed current directory now
+/// needs a rule of its own.
+#[test]
+fn a_link_with_the_name_of_the_removed_current_directory_needs_a_rule_there() {
+    const READ_DIR: u64 = 1 << 3;
+    for to in ["/secret", "/secret/f"] {
+        let mut e = Env::new();
+        for dir in ["/ok", "/ok/d", "/secret"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        e.make("/secret/f");
+        assert_eq!(e.on(CHDIR, "/ok/d", [0, 0]), 0);
+        assert_eq!(e.on(RMDIR_CALL, "/ok/d", [0, 0]), 0);
+        assert_eq!(e.two(SYMLINK, to, "/ok/d"), 0);
+        // A child with a rule there gets to it.
+        let (mut child, _) = e.fork();
+        child.restrict_by_link(WHOLE | READ_DIR, &[("/secret", WHOLE | READ_DIR)]);
+        assert_eq!(child.open("/proc/self/cwd", 0), 0, "{to}");
+        e.restrict_by_link(WHOLE | READ_DIR, &[("/ok", WHOLE | READ_DIR)]);
+        for flags in [0, 2, 0o1000] {
+            let got = e.open("/proc/self/cwd", flags);
+            assert!(got < 0, "{to}, {flags:o}: {got}");
+        }
+    }
+}
+
+/// What an open refuses of the file itself comes before
+/// Landlock: a read-only mount and a directory to empty.
+#[test]
+fn an_open_by_a_link_is_refused_for_its_file_first() {
+    const EROFS: i64 = -30;
+    const EISDIR: i64 = -21;
+    const REMOUNT_BIND_RO: u64 = 0x1021;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/ro", [0o755, 0]), 0);
+    assert_eq!(e.bind("/ro", "/ro"), 0);
+    e.make("/ro/f");
+    assert_eq!(e.mount("/ro", REMOUNT_BIND_RO), 0);
+    let file = e.on(OPEN, "/ro/f", [0, 0]);
+    let directory = e.on(OPEN, "/ro", [O_PATH, 0]);
+    assert_eq!(e.on(CHDIR, "/ro", [0, 0]), 0);
+    e.restrict_by_link(WHOLE | 1 << 3, &[]);
+    let link = |fd: i64| format!("/proc/self/fd/{fd}");
+    for flags in [1, 2, 0o1000, 0o1001] {
+        assert_eq!(e.open(&link(file), flags), EROFS, "{flags:o}");
+        for path in [&link(directory), "/proc/self/cwd"] {
+            assert_eq!(e.open(path, flags), EISDIR, "{path}, {flags:o}");
+        }
+    }
+}
+
+/// An open to write a running program is `ETXTBSY` before Landlock is asked, and
+/// one to read that empties it is once Landlock lets it be read.
+#[test]
+fn a_running_program_is_refused_in_order() {
+    const ETXTBSY: i64 = -26;
+    for (rights, emptied) in [(0, EACCES), (READ, ETXTBSY)] {
+        let mut e = Env::new();
+        e.make("/prog");
+        e.k.set_executable(b"/prog");
+        let fd = e.on(OPEN, "/prog", [0, 0]);
+        let rules: &[(&str, u64)] = &[("/prog", rights)];
+        e.restrict_by_link(WHOLE, if rights == 0 { &[] } else { rules });
+        for path in [&format!("/proc/self/fd/{fd}"), "/proc/self/exe"] {
+            for (flags, error) in [(1, ETXTBSY), (0o1001, ETXTBSY), (0o1000, emptied)] {
+                assert_eq!(e.open(path, flags), error, "{path}, {flags:o}, {rights}");
+            }
+        }
+    }
+}
+
+/// `O_PATH` asks nothing, whatever has the name of the removed directory.
+#[test]
+fn an_o_path_open_of_the_current_directory_asks_nothing() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/a", [0o755, 0]), 0);
+    assert_eq!(e.on(CHDIR, "/a", [0, 0]), 0);
+    e.restrict_by_link(WHOLE | 1 << 3, &[]);
+    assert_eq!(e.open("/proc/self/cwd", 0), EACCES);
+    assert!(e.open("/proc/self/cwd", O_PATH) >= 0);
+}
+
+/// The current directory by a path that a symbolic link is on by now is asked
+/// for where that leads.
+#[test]
+fn a_link_on_the_way_to_the_current_directory_is_followed() {
+    const READ_DIR: u64 = 1 << 3;
+    for (rule, allowed) in [("/ok", EACCES), ("/secret", 0)] {
+        let mut e = Env::new();
+        for dir in ["/ok", "/ok/d", "/ok/d/e", "/secret", "/secret/e"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        assert_eq!(e.on(CHDIR, "/ok/d/e", [0, 0]), 0);
+        assert_eq!(e.on(RMDIR_CALL, "/ok/d/e", [0, 0]), 0);
+        assert_eq!(e.on(RMDIR_CALL, "/ok/d", [0, 0]), 0);
+        assert_eq!(e.two(SYMLINK, "/secret", "/ok/d"), 0);
+        e.restrict_by_link(READ_DIR, &[(rule, READ_DIR)]);
+        let got = e.open("/proc/self/cwd", 0).min(0);
+        assert_eq!(got, allowed, "rule on {rule}");
+    }
+}
+
+/// An open that Landlock refuses for a link's file is told to nobody.
+#[test]
+fn an_open_by_a_link_that_is_refused_tells_no_watch() {
+    const INOTIFY_INIT1: u64 = 294;
+    const INOTIFY_ADD_WATCH: u64 = 254;
+    const NONBLOCK: u64 = 0o4000;
+    const EAGAIN: i64 = -11;
+    for by_name in [false, true] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/a", [0o755, 0]), 0);
+        e.make("/a/f");
+        let fd = e.on(OPEN, "/a/f", [O_PATH, 0]);
+        assert_eq!(e.on(CHDIR, "/a", [0, 0]), 0);
+        let watch = e.call(INOTIFY_INIT1, [NONBLOCK, 0, 0, 0, 0]) as u64;
+        for path in ["/a", "/a/f"] {
+            let path = e.put(1, path);
+            // IN_OPEN
+            assert!(e.call(INOTIFY_ADD_WATCH, [watch, path, 0x20, 0, 0]) > 0);
+        }
+        let rule = if by_name { "/a" } else { "/dev" };
+        e.restrict_by_link(WHOLE | 1 << 3, &[(rule, WHOLE | 1 << 3)]);
+        for link in ["/proc/self/cwd", &format!("/proc/self/fd/{fd}")] {
+            let refused = if by_name { 0 } else { EACCES };
+            assert_eq!(e.open(link, 0).min(0), refused, "{link}");
+            let buffer = e.put(9, &" ".repeat(64));
+            let got = e.call(0, [watch, buffer, 64, 0, 0]);
+            assert_eq!(got > 0, by_name, "{link}: {got}");
+            assert!(got > 0 || got == EAGAIN, "{link}: {got}");
+        }
+    }
+}
+
+/// For a current directory that a rename took out of the mount it was entered
+/// on, the link alone is asked for, as before.
+#[test]
+fn a_current_directory_out_of_its_mount_is_asked_for_by_its_link_alone() {
+    const READ_DIR: u64 = 1 << 3;
+    for rule in ["/m", "/b", "/", "/a"] {
+        let mut e = Env::new();
+        e.dirs(&["/a", "/a/d", "/a/d/s", "/b", "/m"]);
+        assert_eq!(e.bind("/a/d", "/m"), 0);
+        assert_eq!(e.on(CHDIR, "/m/s", [0, 0]), 0);
+        let ruleset = e.ruleset(&[READ_DIR]);
+        for place in [rule, "/proc"] {
+            assert_eq!(e.beneath(ruleset, place, READ_DIR), 0);
+        }
+        assert_eq!(e.two(RENAME, "/a/d/s", "/b/s"), 0);
+        e.enforce(ruleset);
+        let alone = by_the_link_alone(|| e.open("/proc/self/cwd", 0)).min(0);
+        let got = e.open("/proc/self/cwd", 0).min(0);
+        assert_eq!(got, alone, "rule on {rule}");
+    }
+}
+
+/// Where a mount covers the current directory, the open is asked for what it comes
+/// to.
+#[test]
+fn a_directory_that_covers_the_current_one_is_checked_itself() {
+    const READ_DIR: u64 = 1 << 3;
+    for (rule, allowed) in [("/m/d", 0), ("/a/d", EACCES)] {
+        let mut e = Env::new();
+        e.dirs(&["/a", "/a/d", "/m"]);
+        assert_eq!(e.bind("/a", "/m"), 0);
+        assert_eq!(e.on(CHDIR, "/m/d", [0, 0]), 0);
+        assert_eq!(e.mount("/m", 0), 0);
+        e.dirs(&["/m/d"]);
+        e.restrict_by_link(READ_DIR, &[(rule, READ_DIR)]);
+        let got = e.open("/proc/self/cwd", 0).min(0);
+        assert_eq!(got, allowed, "rule on {rule}");
+    }
+}
+
+/// The current directory in a mount of the kernel's files is below where that
+/// mount is.
+#[test]
+fn a_current_directory_of_the_kernels_is_below_its_mount() {
+    const READ_DIR: u64 = 1 << 3;
+    for (rule, allowed) in [("/jail", 0), ("/jail/dev", 0), ("/", 0), ("/b", EACCES)] {
+        for (from, dir) in [("/dev", "/jail/dev"), ("/dev", "/jail/dev/pts")] {
+            let mut e = Env::new();
+            e.dirs(&["/jail", "/jail/dev", "/b"]);
+            e.mount_from(from, "/jail/dev", 0x5000);
+            assert_eq!(e.on(CHDIR, dir, [0, 0]), 0);
+            e.restrict_by_link(READ_DIR, &[(rule, READ_DIR)]);
+            let got = e.open("/proc/self/cwd", 0).min(0);
+            assert_eq!(got, allowed, "{dir}, rule on {rule}");
+        }
+    }
+}
+
+/// The mount of a task's working directory or root is told only with the
+/// directory it was read with.
+#[test]
+fn a_tasks_mount_is_told_with_its_directory_alone() {
+    let mut e = Env::new();
+    e.dirs(&["/a", "/a/d", "/m"]);
+    assert_eq!(e.bind("/a", "/m"), 0);
+    assert_eq!(e.on(CHDIR, "/m/d", [0, 0]), 0);
+    let view = e.k.files.view();
+    let on = view.on_mount_at(false, b"/m/d");
+    assert!(on.is_some());
+    // Not for a directory that the task has left by then.
+    assert_eq!(view.on_mount_at(false, b"/a/d"), None);
+    assert_eq!(e.on(CHDIR, "/a/d", [0, 0]), 0);
+    assert_eq!(view.on_mount_at(false, b"/m/d"), None);
+    let other = view.on_mount_at(false, b"/a/d");
+    assert!(other.is_some() && other != on, "{other:?}, {on:?}");
+    assert!(view.on_mount_at(true, b"/").is_some());
+    assert_eq!(view.on_mount_at(true, b"/a"), None);
 }

@@ -3439,6 +3439,21 @@ impl NamespacedFs {
     }
     /// The table of the mount namespace, not one that has ended, that has the mount
     /// with the unique ID `on`, and its mounts as they were when it was looked at.
+    /// What is at `path`, the directory that a process has on the mount with the
+    /// unique ID `on`, and each directory above it, as [`Self::above_on`] finds
+    /// them: none for one that a rename took out of the mount, which no path of
+    /// the mount tells.
+    #[must_use]
+    pub fn above_path(&self, on: u64, path: &[u8]) -> Option<Vec<Level>> {
+        let (table, entries) = self.table_with(on)?;
+        let mount = entries.iter().find(|e| e.token.unique == on)?;
+        let root = Place::on(mount, mount.root.clone());
+        let kernels = mount.token.shows.get().map(Vec::as_slice);
+        let place = within(path, &mount.point).then(|| Place::on(mount, mount.inside(path)))?;
+        let mut levels = self.above(&place, (&root, kernels))?;
+        self.above_in(&table, &entries, on, &mut levels)?;
+        Some(levels)
+    }
     fn table_with(&self, on: u64) -> Option<(Arc<MountTable>, Arc<Vec<Entry>>)> {
         // One that has ended has let go of each of its mounts.
         let has = |t: &MountTable| {

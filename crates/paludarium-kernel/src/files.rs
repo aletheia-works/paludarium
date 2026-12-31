@@ -830,6 +830,21 @@ impl FilesView {
     pub(crate) fn cwd(&self) -> Option<Vec<u8>> {
         self.read(|fs| fs.cwd.clone())
     }
+    /// The unique ID of the mount that the working directory, or with `root`
+    /// the root, is on, if that directory is at `path` still: both of one
+    /// moment. None where another directory is there by now, or nothing told
+    /// its mount.
+    pub(crate) fn on_mount_at(&self, root: bool, path: &[u8]) -> Option<u64> {
+        self.read(|fs| {
+            if root {
+                let now = fs.root.as_ref().map_or(&b"/"[..], |root| &root.path[..]);
+                fs.on.root.filter(|_| now == path)
+            } else {
+                fs.on.cwd.filter(|_| fs.cwd == path)
+            }
+        })
+        .flatten()
+    }
     /// The unique IDs of the mounts the root and the working directory are
     /// on ([`OnMounts`]).
     fn on_mounts(&self) -> (Option<u64>, Option<u64>) {
@@ -17222,7 +17237,8 @@ fn open_path(
             // `exe`, `cwd`, `thread-self`, `net` and `mounts` are links,
             // which O_NOFOLLOW does not follow; the last three's are
             // relative to /proc.
-            let mut target = jumped_to(target?)?;
+            let led = target?;
+            let mut target = jumped_to(led.clone())?;
             if intent.refuses_link() {
                 return Err(Errno(40)); // ELOOP
             }
@@ -17238,9 +17254,12 @@ fn open_path(
                     return Err(Errno::EEXIST);
                 }
                 let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
-                return reopen_descriptor(c, &holder, d, flags, mode, false);
+                return reopen_descriptor(c, &holder, d, flags, mode, true);
             } else {
-                return open_jumped(c, target, flags, mode);
+                // The mount of the directory the link led to, not of one
+                // the task went to since.
+                let on = tasks::on_mount(&task, path.entry, &led);
+                return open_jumped(c, (target, on), flags, mode);
             }
             return open_path(c, &target, flags, chosen);
         } else {
@@ -17336,9 +17355,16 @@ fn open_path(
                     return Err(Errno::EEXIST);
                 }
                 let holder = Holder::of(c);
-                return reopen_descriptor(c, &holder, d, flags, mode, false);
+                return reopen_descriptor(c, &holder, d, flags, mode, true);
             }
-            return open_jumped(c, jumped_to(target)?, flags, mode);
+            let on = match entry {
+                crate::proc::OwnEntry::Cwd => c.files.current_cwd().on,
+                // Another thread may have changed the root since the link was
+                // read.
+                crate::proc::OwnEntry::Root => c.files.view().on_mount_at(true, &target),
+                _ => None,
+            };
+            return open_jumped(c, (jumped_to(target)?, on), flags, mode);
         }
         let number = owner.number;
         let own_directory = |stat| FileStat {
@@ -17780,28 +17806,73 @@ fn may_open_linked(c: &Context<'_>, stat: &FileStat, flags: u32) -> Result<(), E
     crate::permissions::permission(creds, stat, mask)?;
     attributes::may_open(creds, stat, flags)
 }
-/// [`may_open_linked`] of the file at `target`, where a process's `exe`,
-/// `cwd` or `root` leads; one that is not there is the open's to tell.
-fn may_open_target(c: &Context<'_>, target: &Route, flags: u32) -> Result<(), Errno> {
-    match named(c, target, true) {
-        Ok((stat, ..)) => may_open_linked(c, &stat, flags),
-        Err(_) => Ok(()),
+/// The status and the device of [`named`] of the file at `target`, where a process's
+/// `cwd` or `root` leads, by one lookup of a file that is not the kernel's.
+fn jumped_stat(c: &Context<'_>, target: &Route) -> Result<(FileStat, u64), Errno> {
+    if !Generated::of(target).kernels()
+        && let Ok(found) = metadata_on(c, target, true)
+    {
+        return Ok(found);
     }
+    named(c, target, true).map(|(stat, device, _)| (stat, device))
 }
-/// The open of `target`, where a process's `exe`, `cwd` or `root` leads: the
-/// open file is at the place of that file, and keeps the mount there.
+/// The open of `target`, where a process's `cwd` or `root` leads, on the mount
+/// with the unique ID `on`: the open file is at the place of that file, and keeps
+/// the mount there. In a Landlock domain the directory is asked for too
+/// ([`landlock_linked`]).
 fn open_jumped(
     c: &mut Context<'_>,
-    target: Route,
+    (target, on): (Route, Option<u64>),
     flags: u32,
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     // The place it leads to, from outside the file system the link is in.
     crate::proc_mounts::end_own_paths();
     let (file, place) = jumped_place(c, target);
-    may_open_target(c, &file, flags)?;
+    // One that is not there is the open's to tell.
+    let found = jumped_stat(c, &file).ok();
+    if let Some((stat, _)) = &found {
+        may_open_linked(c, stat, flags)?;
+    }
     let keeps = mount_reached(c, None, &file, place.as_deref(), flags);
-    REOPENED.set(Some((place, keeps, None)));
+    REOPENED.set(Some((place, keeps.clone(), None)));
+    if !landlock_asks(c, flags) {
+        return open_path(c, &file, flags, mode.into());
+    }
+    let confined = |c: &Context<'_>| {
+        let Some((stat, device)) = found else {
+            return Ok(());
+        };
+        let mount = || crate::permissions::want_write(c.files, &file, true);
+        let running = || {
+            let key = c.files.fs().metadata_on(&file, true);
+            key.map_or(Ok(()), |(stat, device)| {
+                c.files.caches.write_access((device, stat.inode)).map(drop)
+            })
+        };
+        landlock_linked(&stat, flags, mount, running, |(read, write)| {
+            let target = landlock_target(c, &file, true)?;
+            // No walk of the call's own goes to these, so the mounts' expiry
+            // marks stay.
+            let objects = paludarium_vfs::keeping_expiry(|| {
+                objects_at(c, &target, (keeps.as_deref(), on), (&stat, device))
+            })?;
+            Some(crate::landlock::open_among(
+                c,
+                objects.into_iter(),
+                &stat,
+                (read, write, false),
+            ))
+        })
+    };
+    // An open of a file in `/proc` changes nothing, and tells its own error
+    // first.
+    if generated(&file) && in_proc(&file) {
+        let opened = open_path(c, &file, flags, mode.into())?;
+        confined(c)?;
+        return Ok(opened);
+    }
+    confined(c)?;
     open_path(c, &file, flags, mode.into())
 }
 /// The directory of a task `d` holds, once the task is gone.
@@ -18361,8 +18432,8 @@ pub(crate) fn landlock_peer(
     let named = |p: &Route| identity(c, if *p == place { &path } else { p });
     crate::landlock::open_as(c, &named, &place, &stat, access)
 }
-/// Whether an open with `flags` by a link of a process's directory asks
-/// Landlock for the file it leads to.
+/// Whether an open with `flags` by a link of a process's directory that has the
+/// file asked for (one of `fd`, or `cwd`, `root` or `exe`) asks Landlock for it.
 fn landlock_asks(c: &Context<'_>, flags: u32) -> bool {
     #[cfg(test)]
     if LINK_ALONE.get() {
@@ -18542,6 +18613,44 @@ fn objects_above(
     let mut objects = vec![file];
     objects.extend(objects_of(c, levels)?);
     Some(objects)
+}
+/// [`objects_above`] of the file with status `stat` at `target`, where a process's
+/// `cwd` or `root` leads, on the mount with the unique ID `on`; for one the kernel
+/// makes, reached by the mount of `keeps`.
+fn objects_at(
+    c: &Context<'_>,
+    target: &Route,
+    (keeps, on): (Option<&paludarium_vfs::MountPin>, Option<u64>),
+    (stat, device): (&FileStat, u64),
+) -> Option<Vec<crate::landlock::Object>> {
+    let fs = c.files.namespaced();
+    if Generated::of(target).kernels() {
+        let kept = keeps.map(|pin| pin.mount());
+        let mount = kept.or_else(|| kernels_mount(c, target))?;
+        let mut objects = kernels_above(c, target, &mount, (device, stat.inode))?;
+        objects.extend(objects_of(c, fs.above_mount(mount.unique())?)?);
+        return Some(objects);
+    }
+    let levels = {
+        let _setting = c.files.caches.setting_path();
+        // The open walks to the path: what it finds there is what is checked, also
+        // where that covers the directory.
+        let fits = |levels: &Vec<paludarium_vfs::Level>| {
+            let found = levels.first().map(|level| level.found);
+            found.is_some_and(|found| found.is_none_or(|found| found == (device, stat.inode)))
+        };
+        let there = || {
+            let held = c.files.fs().held_there(target)?;
+            fs.above_path(held.unique(), target).filter(fits)
+        };
+        // Where nothing tells what is above the directory on its own mount, the
+        // path tells no more.
+        match on.map(|on| fs.above_path(on, target)) {
+            Some(levels) => Some(levels?).filter(fits).or_else(there)?,
+            None => there()?,
+        }
+    };
+    objects_of(c, levels)
 }
 /// Landlock's check of making or removing the name `p`: `request` on the
 /// directory that holds it. Nothing when the thread has no domain.

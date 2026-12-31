@@ -2357,6 +2357,16 @@ pub(super) fn link(task: &Task, entry: TaskEntry) -> Option<Result<Vec<u8>, Errn
     };
     Some(target.ok_or(Errno::ENOENT))
 }
+/// The unique ID of the mount that the task's working directory, for `cwd`, or its
+/// root, for `root`, is on, if that is at `led` still, where the link led: none
+/// once the task went elsewhere ([`super::FilesView::on_mount_at`]).
+pub(super) fn on_mount(task: &Task, entry: TaskEntry, led: &[u8]) -> Option<u64> {
+    match entry {
+        TaskEntry::Cwd => task.public.files.on_mount_at(false, led),
+        TaskEntry::Root => task.public.files.on_mount_at(true, led),
+        _ => None,
+    }
+}
 /// Whether the task's working directory, for `cwd`, or its root, for
 /// `root`, left its mount, which `readlink` then reads as `/`.
 pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {

@@ -11495,7 +11495,8 @@ one only with an `--allow-net`.
   checks `LANDLOCK_ACCESS_FS_READ_FILE`, `WRITE_FILE`, `READ_DIR` and, for
   `execve` and its interpreters, `EXECUTE`, on the program a path reaches
   (through a link in `/proc`, such as `/proc/self/exe`, too). An open by a link
-  in `/proc/<pid>/fd` needs the rights on the file the link leads to as well: a
+  in `/proc/<pid>/fd`, or by a `cwd`, `root` or `exe` link, needs the rights on
+  the file or directory the link leads to as well: a
   rule counts on the file, on the directories above it on the mount it was
   opened on, and on those above that mount, wherever the mount is now and
   whatever covers it ([limitations](limitations.md)). A pipe, a socket and a

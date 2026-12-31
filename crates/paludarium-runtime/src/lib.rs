@@ -524,8 +524,13 @@ impl Session {
             self.compiler.clone(),
             self.budget,
         ));
+        let group = kernel.thread_group();
         execution.execute(kernel, thread, Arc::new(mem));
-        execution.finish()
+        let result = execution.finish();
+        // Whatever still holds the process, a signal from outside is the
+        // next program's from here.
+        self.signal_inbox.release(&group);
+        result
     }
 }
 

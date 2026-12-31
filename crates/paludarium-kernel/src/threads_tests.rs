@@ -3207,6 +3207,44 @@ fn a_thread_that_becomes_the_leader_holds_its_namespaces() {
     assert!(group.held_namespaces(1).is_some());
     assert!(group.held_namespaces(2).is_none());
 }
+/// A signal from outside that comes once a program's run is over waits for
+/// the session's next program, though something still holds the process
+/// that ended: that program takes it at its first look, and the one after
+/// it finds none. While the run goes on it is the running program's.
+#[test]
+fn a_signal_after_a_run_is_over_waits_for_the_next_program() {
+    for signal in [9, 15, 2] {
+        let inbox = Arc::new(SignalInbox::default());
+        let mut held = Vec::new();
+        for round in 0..3 {
+            let group = Arc::new(ThreadGroup::default());
+            group.set_process_inbox(Arc::clone(&inbox));
+            group.register(1, Arc::clone(&inbox));
+            inbox.serve(&group);
+            let mut state = ThreadState::default();
+            state.take_seat(inbox.tif(), state.signal_mask);
+            inbox.drain(&mut state);
+            group.drain_process(&mut state);
+            let taken: Vec<_> = state.pending.iter().map(|s| s.number).collect();
+            let waited = if round == 1 { vec![signal] } else { Vec::new() };
+            assert_eq!(taken, waited, "signal {signal}, program {round}");
+            if round == 0 {
+                // It runs: the signal is this program's, and ends it.
+                inbox.send(signal).unwrap();
+                assert_eq!(group.status(), Some(ExitStatus::Signaled(signal)));
+            } else {
+                group.stop(ExitStatus::Exited(0));
+            }
+            group.begin_exit(1);
+            group.exit_signals(1, &mut state);
+            inbox.release(&group);
+            held.push(group);
+            if round == 0 {
+                inbox.send(signal).unwrap();
+            }
+        }
+    }
+}
 /// A thread that took the leader's number in an `execve` is still found by the
 /// one it had, until a new thread has that; one that exited is not, and no
 /// other stands for it.

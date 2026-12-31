@@ -260,6 +260,24 @@ fn an_exception_is_not_told_of_the_next_run() {
     assert_eq!(s.termination_detail(), None);
 }
 
+/// A signal sent between two runs is the next run's, once: it ends that
+/// run, and the one after it ends as the program does.
+#[test]
+fn a_signal_between_two_runs_ends_the_next_one_alone() {
+    let code = [
+        0x31, 0xff, // xor edi, edi
+        0xb8, 231, 0, 0, 0, // mov eax, exit_group
+        0x0f, 0x05, // syscall
+    ];
+    for number in [9, 15, 2] {
+        let s = session(&code, Arc::new(RecordingHost::new()));
+        assert_eq!(s.run(), Ok(ExitStatus::Exited(0)));
+        s.signal(number).unwrap();
+        assert_eq!(s.run(), Ok(ExitStatus::Signaled(number)));
+        assert_eq!(s.run(), Ok(ExitStatus::Exited(0)));
+    }
+}
+
 /// A write that finds no memory under the limit ends the guest by SIGKILL:
 /// the fault it stopped with is not what ended it.
 #[test]

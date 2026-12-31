@@ -6443,9 +6443,13 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     if !(old_raw.is_empty() && flags & AT_EMPTY_PATH != 0) {
         let new_raw = name_path(c, new_ptr)?;
         let old_path = path_from(c, old_dir, &old_raw);
-        let old_name = queue_name(&searched_first(c, old_dir, &old_raw, old_path)?);
+        let old_path = searched_first(c, old_dir, &old_raw, old_path)?;
+        let old_name = queue_name(&old_path);
+        // A file that is no queue and none of the kernel's in `/proc` or
+        // `/dev`: the new name's own lookup answers for such a one only.
+        let plain = old_name.is_none() && !generated(&old_path);
         // The old name is looked up before the new one.
-        if let Err(error) = queue_long(c, new_dir, &new_raw) {
+        if plain && let Err(error) = queue_long(c, new_dir, &new_raw) {
             link_old_there(c, (old_dir, &old_raw, follow), old_name.as_deref())?;
             return Err(error);
         }
@@ -6456,6 +6460,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 (old_dir, old_raw, follow),
                 (new_dir, &new_raw),
                 (old_name, new_name),
+                plain,
             );
         }
     }
@@ -19415,14 +19420,15 @@ fn link_old_there(
 }
 /// `link` with a name in `/dev/mqueue`, the `mqueue` filesystem, as
 /// `do_linkat` checks it: the old name is there (`ENOENT`), the new one is
-/// not (`EEXIST`) and, not being there, ends in no slash (`ENOENT`), both
-/// are on one mount (`EXDEV`), and the `mqueue` root has no `link`
-/// (`EPERM`).
+/// not (`EEXIST`) and, not being there, ends in no slash (`ENOENT`, for an
+/// old file that is `plain`: no queue and none of the kernel's), both are
+/// on one mount (`EXDEV`), and the `mqueue` root has no `link` (`EPERM`).
 fn link_queue(
     c: &Context<'_>,
     (old_dir, old_raw, follow): (u64, Vec<u8>, bool),
     (new_dir, new_raw): (u64, &[u8]),
     (old_name, new_name): (Option<Vec<u8>>, Option<Vec<u8>>),
+    plain: bool,
 ) -> Result<u64, Errno> {
     link_old_there(c, (old_dir, &old_raw, follow), old_name.as_deref())?;
     let new = c.files.path(new_dir, new_raw.to_vec())?;
@@ -19432,7 +19438,7 @@ fn link_queue(
                 return Err(Errno::EEXIST);
             }
             // A name that is not there ends in no slash.
-            if new_raw.ends_with(b"/") && way_searched(c, new_dir, new_raw) {
+            if plain && new_raw.ends_with(b"/") && way_searched(c, new_dir, new_raw) {
                 return Err(Errno::ENOENT);
             }
         }

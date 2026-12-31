@@ -6535,8 +6535,10 @@ kernel.
   `O_CREAT` (`EISDIR`, as below), a `.` or `..` after it is `ENOENT`, and
   a name of more than 255 bytes is `ENAMETOOLONG` before the permission to
   write the directory and before the `EXDEV` of a `link` from a file of
-  another mount; a `link` from a queue or from a name of `/dev` answers as
-  it did.
+  another mount. A `link` is answered so from a file that is no queue and
+  none of the kernel's in `/proc` or `/dev`, and in `/dev` itself the calls
+  only for a path written without a `..`, on a way the caller may search,
+  with `/dev` not read-only; the rest answer as they did before.
 
 - Slashes at the end of a path, or of the text of the symbolic link it ends
   at, ask for a directory, however many there are: a file there is

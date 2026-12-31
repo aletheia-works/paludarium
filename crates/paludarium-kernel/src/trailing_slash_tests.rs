@@ -348,6 +348,9 @@ fn dev_mqueue_makes_no_name_with_a_slash_or_too_long() {
         e.put(8, &format!("/dev/mqueue/{long}/.")),
     );
     assert_eq!(e.call(86, [old, new, 0, 0, 0]), ENOENT);
+    // From one of the kernel's own names the link answers as it did.
+    let (old, new) = (e.put(0, "/dev/null"), e.put(8, "/dev/mqueue/new/"));
+    assert_eq!(e.call(86, [old, new, 0, 0, 0]), EXDEV);
 }
 
 /// The rows of Linux 7.4 for names `/dev` does not have, of root and of a
@@ -394,16 +397,18 @@ fn dev_makes_no_name_with_a_slash_or_too_long() {
             }
         }
         assert!(wrong.is_empty(), "user {uid}\n{}", wrong.join("\n"));
-        // A way with a `..` in it is walked as written first, as it was,
-        // and an old name that is not there comes first too.
+        // A way with a `..` in it is walked as written first, as it was.
         let at = e.put(8, "/tmp/m/f/../../../dev/new/");
         let target = e.put(1, "x");
         assert_eq!(e.call(SYMLINK, [target, at, 0, 0, 0]), ENOTDIR);
         assert_eq!(e.call(133, [at, 0o010644, 0, 0, 0]), ENOTDIR);
+        // An old name of `/dev` that is not there comes first. One of
+        // another mount gives `EXDEV`, the answer it had, which is not
+        // Linux's (`ENOENT`).
         let (old, new) = (e.put(0, "/dev/missing"), e.put(8, &format!("/dev/{long}")));
         assert_eq!(e.call(86, [old, new, 0, 0, 0]), ENOENT);
         let old = e.put(0, "/tmp/m/missing");
-        assert_ne!(e.call(86, [old, new, 0, 0, 0]), -36);
+        assert_eq!(e.call(86, [old, new, 0, 0, 0]), EXDEV);
     }
 }
 

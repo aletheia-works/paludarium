@@ -291,7 +291,8 @@ fn added_new(
     }
 }
 
-/// [`added_new`]'s answer, whatever the way to the name is.
+/// [`added_new`]'s answer, whatever the way to the name is and whether or
+/// not the mount is read-only.
 fn added_lookup(c: &Context<'_>, name: &Name, directory: bool) -> Result<(), Errno> {
     if name.dir != b"/dev" || name.goes_up {
         return Ok(());
@@ -829,7 +830,7 @@ pub(crate) fn create_of_directory(raw: &[u8], exclusive: bool) -> Errno {
 /// one that is not there is `ENOENT` in `/proc`, which makes no file. None
 /// for an open that goes on: a file that is there and no directory, without
 /// `O_EXCL`, or a name in `/dev` the kernel does not make ([`added`]) that
-/// is not too long ([`added_new`]).
+/// is not too long ([`added_lookup`]).
 pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &Route, flags: u32) -> Option<Errno> {
     let intent = crate::permissions::OpenIntent::of(flags);
     if !intent.create {

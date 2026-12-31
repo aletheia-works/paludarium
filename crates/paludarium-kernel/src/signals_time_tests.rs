@@ -688,7 +688,86 @@ fn signal_write_restart_frame_matches_native_context() {
             .read(GuestAddr(base + 48 + 16 * 8), &mut bytes)
             .unwrap();
         assert_eq!(u64::from_le_bytes(bytes), expected_rip);
+        // The handler itself starts with 0 in rax either way.
+        assert_eq!(f.thread.cpu.gpr[reg::RAX], 0);
     }
+}
+/// A call that a handler without `SA_RESTART` interrupts is not run again
+/// for a second handler set up on the first, with `SA_RESTART` or for the
+/// SIGSEGV that an `rseq` area which cannot be read forces: that handler
+/// starts where it is set, not two bytes before.
+#[test]
+fn a_second_handler_is_not_moved_back_as_a_restart() {
+    for forced in [false, true] {
+        let mut f = fixture();
+        f.kernel = Kernel::new(Arc::new(InterruptedWriteHost));
+        f.thread.cpu.rip = GuestAddr(0x400002);
+        f.thread.cpu.gpr[reg::RSP] = DATA + 0x2000;
+        let second = if forced { 11 } else { 12 };
+        for (number, handler, flags) in [(10, 0x400100, 0), (second, 0x400300, 0x10000000)] {
+            f.thread.state.signal_actions.insert(
+                number,
+                SignalAction {
+                    handler,
+                    flags,
+                    restorer: 0x400200,
+                    mask: 0,
+                },
+            );
+        }
+        if forced {
+            f.thread.state.rseq = Some(crate::rseq::Registration {
+                address: 0x10,
+                length: 32,
+                signature: 0,
+            });
+        } else {
+            f.kernel.queue_signal(&mut f.thread, 12).unwrap();
+        }
+        f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+        let next = f.call(nr::WRITE, &[1, DATA, 1]);
+        if forced {
+            // The area is as bad for the SIGSEGV's own handler: the
+            // SIGSEGV ends the process.
+            assert!(matches!(next, Next::Exit(_)), "{next:?}");
+            continue;
+        }
+        assert_eq!(next, Next::Resume);
+        assert_eq!(f.thread.cpu.rip, GuestAddr(0x400300));
+        let frame = f.thread.cpu.gpr[reg::RSP];
+        let saved = |slot: u64| f.mem.read_u64(GuestAddr(frame + 48 + slot * 8)).unwrap();
+        assert_eq!(saved(16), 0x400100);
+    }
+}
+/// A handler starts with 0 in rax, and its frame keeps the rax it
+/// interrupted: of two handlers set up one after the other, the second's
+/// frame keeps the 0 the first would have started with.
+#[test]
+fn a_handler_starts_with_0_in_rax_and_its_frame_keeps_the_old_one() {
+    let mut f = signal_fixture();
+    f.thread.state.signal_actions.insert(
+        12,
+        SignalAction {
+            handler: 0x400300,
+            flags: 0,
+            restorer: 0x400200,
+            mask: 0,
+        },
+    );
+    f.thread.cpu.gpr[reg::RAX] = 7;
+    f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+    f.kernel.queue_signal(&mut f.thread, 12).unwrap();
+    // One checkpoint sets up both, the second on the first.
+    assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
+    assert_eq!(f.thread.cpu.rip, GuestAddr(0x400300));
+    assert_eq!(f.thread.cpu.gpr[reg::RAX], 0);
+    let saved = |base: u64, slot: u64| f.mem.read_u64(GuestAddr(base + 48 + slot * 8)).unwrap();
+    // The second's frame returns to the first's start, with its 0; the
+    // first's, at the stack pointer that one kept, to the program with 7.
+    let second = f.thread.cpu.gpr[reg::RSP];
+    assert_eq!((saved(second, 13), saved(second, 16)), (0, 0x400100));
+    let first = saved(second, 15);
+    assert_eq!((saved(first, 13), saved(first, 16)), (7, 0x400000));
 }
 
 fn signal_fixture() -> Fixture {

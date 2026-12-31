@@ -511,7 +511,15 @@ impl Fixture {
         }
     }
     fn ret(&mut self, n: u64, args: [u64; 6]) -> u64 {
+        let frames = self.thread.state.frames.len();
         assert_eq!(self.next(n, args), Next::Resume);
+        if self.thread.state.frames.len() > frames {
+            // A handler was set up as the call ended: what the call
+            // returned is in its frame, and the handler starts with 0.
+            assert_eq!(self.thread.cpu.gpr[reg::RAX], 0);
+            let frame = self.thread.cpu.gpr[reg::RSP];
+            return self.mem.read_u64(GuestAddr(frame + 48 + 13 * 8)).unwrap();
+        }
         self.thread.cpu.gpr[reg::RAX]
     }
     /// What comes after a call.

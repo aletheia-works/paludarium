@@ -91,7 +91,8 @@ to master ([Which Linux it reproduces](../design/quality#which-linux-it-reproduc
   ([Limitations](./limitations)). They load and store packed decimals (`FBLD`,
   `FBSTP`), and save and restore the unit with `FNSAVE`, `FRSTOR`, `FNSTENV` and
   `FLDENV`, also in their 16-bit forms (with a `0x66` prefix). A signal handler
-  starts with the x87 and SSE state as after a reset, as on Linux.
+  starts with the x87 and SSE state as after a reset, as on Linux, and with 0
+  in `rax`: its frame keeps the `rax` that it interrupted.
 - AVX, AVX-512 and MMX are out of scope: `CPUID` reports MMX because glibc
   requires it, but its instructions stop with `SIGILL`.
 

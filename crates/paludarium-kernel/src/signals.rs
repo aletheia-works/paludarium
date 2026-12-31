@@ -975,6 +975,9 @@ pub(crate) fn install(
     cpu.gpr[reg::RDI] = signal.number as u64;
     cpu.gpr[reg::RSI] = base + INFO as u64;
     cpu.gpr[reg::RDX] = base + UC as u64;
+    // A handler starts with 0 in rax, as on Linux; the frame keeps the
+    // value it interrupted.
+    cpu.gpr[reg::RAX] = 0;
     cpu.rflags &= !(flag::DF | flag::TF | flag::RF);
     cpu.repeat_continuation = None;
     // The handler runs in `__USER_CS`, on the task's SS if that is still a

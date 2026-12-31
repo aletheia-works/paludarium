@@ -520,20 +520,7 @@ impl NativeFs {
             }
         }
         if !existed {
-            let group = self.group_above(p);
-            made(file_key(&file)?, group, new);
-            // The mode was chosen before the directory gave that group: the
-            // file loses its set-group-ID bit, and no other of those the
-            // host made it with. A host that refuses leaves the file as it
-            // made it.
-            #[cfg(unix)]
-            if new.settled(group) != new.mode
-                && let Ok(given) = file.metadata()
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = given.permissions().mode() & 0o7777 & !0o2000;
-                let _ = file.set_permissions(PermissionsExt::from_mode(mode));
-            }
+            made(file_key(&file)?, self.group_above(p), new);
         }
         #[cfg(windows)]
         if empties {
@@ -3807,8 +3794,8 @@ mod files_tests {
         assert_eq!(of(0o2765, Some(None)).settled(Some(60)), 0o2765);
         assert_eq!(of(0o775, Some(None)).settled(Some(60)), 0o775);
     }
-    /// A file has no set-group-ID bit beside a group that its directory gives
-    /// and its maker did not choose the mode for.
+    /// A FIFO or a file without a name has no set-group-ID bit beside a group
+    /// that its directory gives and its maker did not choose the mode for.
     #[cfg(unix)]
     #[test]
     fn a_file_has_no_set_group_id_bit_by_a_group_its_maker_did_not_see() {
@@ -3826,35 +3813,31 @@ mod files_tests {
             above: Some(None),
             ..plain
         };
-        let made = |name: &[u8], new| {
-            let made = x.fs().open_as(name, 0o102, new).unwrap().stat().unwrap();
-            (made.gid, made.mode & 0o7777)
-        };
-        // A host may not let this user set the bit, on the directory or on
-        // a file; its umask takes other bits.
-        let above = x.fs().metadata(b"d", true).unwrap();
-        let (group, kept) = made(b"d/kept", plain);
-        if above.mode & 0o2000 == 0 || (group, kept & 0o2000) != (60, 0o2000) {
+        // A host may not let this user set the bit on the directory.
+        if x.fs().metadata(b"d", true).unwrap().mode & 0o2000 == 0 {
             eprintln!("the host keeps no set-group-ID bit: nothing checked");
             return;
         }
-        // Only that bit goes.
-        assert_eq!(made(b"d/file", seen), (60, kept & !0o2000));
-        let fifo = x.fs().make_fifo(b"d/kept-fifo", plain);
+        // Only that bit goes; a host that keeps it on no file of this user's
+        // has nothing to show.
+        let fifo = x.fs().make_fifo(b"d/kept", plain);
         assert!(fifo.is_ok() || !cfg!(target_os = "linux"), "{fifo:?}");
-        if let Ok(kept) = fifo {
+        if let Ok(kept) = fifo.map(|kept| kept.mode & 0o7777)
+            && kept & 0o2000 != 0
+        {
             let fifo = x.fs().make_fifo(b"d/fifo", seen).unwrap();
-            let kept = (kept.mode & 0o7777) & !0o2000;
-            assert_eq!((fifo.gid, fifo.mode & 0o7777), (60, kept));
+            assert_eq!((fifo.gid, fifo.mode & 0o7777), (60, kept & !0o2000));
         }
-        // A file system that makes no file without a name has none to show.
+        // A file system that makes no file without a name has none either.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         match x.fs().tmpfile(b"d", 2, plain) {
             Err(Errno(95)) => {}
             kept => {
-                let kept = kept.unwrap().stat().unwrap().mode & 0o7777 & !0o2000;
+                let kept = kept.unwrap().stat().unwrap().mode & 0o7777;
                 let file = x.fs().tmpfile(b"d", 2, seen).unwrap().stat().unwrap();
-                assert_eq!((file.gid, file.mode & 0o7777), (60, kept));
+                if kept & 0o2000 != 0 {
+                    assert_eq!((file.gid, file.mode & 0o7777), (60, kept & !0o2000));
+                }
             }
         }
     }

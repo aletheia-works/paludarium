@@ -559,12 +559,16 @@ fn a_step_up_comes_to_where_the_walk_does() {
             &later,
             &found,
         );
+        fs.mkdir(b"/a/dir", 0o755).unwrap();
+        fs.mkdir(b"/a/dir/sub", 0o755).unwrap();
+        put(&*fs, "/a/dir/both", "later too");
+        let found = [Some("later too"), None, None];
         same(
             &walks,
             "no start, below a later mount",
             &plain,
             &names,
-            &[None; 3],
+            &found,
         );
 
         // The root, covered since.

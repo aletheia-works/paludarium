@@ -747,6 +747,21 @@ fn walk(
             _ => return Ok(Found::default()),
         },
     };
+    walk_on(at, creds, start, raw, follow, make, climbs)
+}
+/// [`walk`] of `raw` from the directory `start`, which it keeps as the place
+/// the walk started in: `climbs` where that is the place of a mount of the
+/// kernel's files it goes up out of.
+pub(crate) fn walk_on(
+    at: &(impl Walked + ?Sized),
+    creds: &Credentials,
+    start: Route,
+    raw: &[u8],
+    follow: bool,
+    make: bool,
+    climbs: bool,
+) -> Result<Found, Errno> {
+    let files = at.files();
     let components = |path: &[u8]| -> Vec<Vec<u8>> {
         path.split(|&b| b == b'/')
             .filter(|part| !part.is_empty())
@@ -850,8 +865,11 @@ fn walk(
         match &part[..] {
             b"." => continue,
             b".." => {
-                if here != root {
-                    place.climb();
+                // The root by its path, whatever mount the walk is on there.
+                if here.shown() != root.shown() {
+                    // From the directory the walk started in and above, on
+                    // the mount it started on.
+                    place = files.fs().up(&place).unwrap_or(place);
                 }
                 continue;
             }

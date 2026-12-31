@@ -197,6 +197,21 @@ fn a_covered_start_of_a_walk_is_told() {
     );
 }
 
+/// A working directory and a descriptor whose mount was taken off while
+/// they held it: a name is still found from them, on that mount, though the
+/// path from the root leads there no more. That is no lost start.
+#[test]
+fn a_start_that_left_its_mount_is_not_told_as_lost() {
+    let (mut e, fd) = uncovered();
+    let at = e.put(0, "/tmp/t");
+    assert_eq!(e.call(166, [at, 2, 0, 0, 0]), 0);
+    assert_eq!(size(&mut e, CWD, "/tmp/t/dir/name"), -2);
+    assert_eq!(
+        (told(&mut e, fd), told(&mut e, CWD)),
+        ((false, 3), (false, 3))
+    );
+}
+
 /// A step up from below a cover is the same through the kernel's own layers
 /// over the file system as in it: into the cover from inside the directory,
 /// and from the directory to the one that holds it.
@@ -222,5 +237,87 @@ fn a_step_up_from_below_a_cover_is_told_through_the_page_cache() {
         assert_eq!(size(&above.join(b"dir")), Ok(5), "bind {bind}");
         let dots = fs.normalized(&below.join(b"sub/../name")).unwrap();
         assert_eq!(fs.metadata(&dots, true).map(|stat| stat.size), Ok(5));
+    }
+}
+
+/// The walk of the permissions from a directory it is handed with its mount
+/// looks names up below what covers that, steps up into the cover and above
+/// it on that mount, and from the same path alone finds what main finds.
+#[test]
+fn the_walk_of_the_permissions_steps_up_on_the_mount_it_started_on() {
+    use crate::permissions::walk_on;
+    use paludarium_vfs::Route;
+    for bind in [false, true] {
+        let (mut e, _fd) = uncovered();
+        let dir = Route::from_root("/tmp/t/dir");
+        let held = e.k.files.fs().held_there(&dir).unwrap();
+        cover(&mut e, bind);
+        let below = Route::on(held, b"/tmp/t/dir".to_vec());
+        let creds = crate::credentials::Credentials::default();
+        let size = |e: &Env, start: &Route, raw: &[u8]| {
+            let found = walk_on(&e.k.files, &creds, start.clone(), raw, true, false, false);
+            found.unwrap().file.map(|stat| stat.size)
+        };
+        let names: [&[u8]; 7] = [
+            b"name",
+            b"sub/name",
+            b"./sub/./name",
+            b"sub/../name",
+            b"../dir/name",
+            b"sub/../../dir/sub/name",
+            b"../../t/dir/name",
+        ];
+        let sizes = |e: &Env, start: &Route| names.map(|raw| size(e, start, raw));
+        // By the path alone, all on top, as on main.
+        assert_eq!(sizes(&e, &dir), [Some(5); 7], "bind {bind}");
+        let own = [
+            Some(3),
+            Some(3),
+            Some(3),
+            Some(5),
+            Some(5),
+            Some(5),
+            Some(5),
+        ];
+        assert_eq!(sizes(&e, &below), own, "bind {bind}");
+        // A mount above since, on the directory that holds the mount the
+        // walk started on, hides the path, not the way up to that mount.
+        mount(&mut e, "", "/tmp");
+        assert_eq!(sizes(&e, &dir), [None; 7], "bind {bind}");
+        let own = [Some(3), Some(3), Some(3), Some(5), Some(5), Some(5), None];
+        assert_eq!(sizes(&e, &below), own, "bind {bind}");
+    }
+}
+
+/// The walk of the permissions stays at the root of the process, also where
+/// it is handed that directory with its mount, below what covers it.
+#[test]
+fn the_walk_of_the_permissions_stays_at_a_root_it_started_below() {
+    use crate::permissions::walk_on;
+    use paludarium_vfs::Route;
+    const CHROOT: u64 = 161;
+    for bind in [false, true] {
+        let (mut e, _fd) = uncovered();
+        let dir = Route::from_root("/tmp/t/dir");
+        let held = e.k.files.fs().held_there(&dir).unwrap();
+        cover(&mut e, bind);
+        assert_eq!(on(&mut e, CHROOT, "/tmp/t/dir"), 0);
+        let below = Route::on(held, b"/tmp/t/dir".to_vec());
+        let creds = crate::credentials::Credentials::default();
+        for (start, size) in [(&dir, 5), (&below, 3)] {
+            for raw in [
+                &b"name"[..],
+                b"../name",
+                b"sub/../../name",
+                b"../../../name",
+            ] {
+                let found = walk_on(&e.k.files, &creds, start.clone(), raw, true, false, false);
+                let found = found.unwrap().file.map(|stat| stat.size);
+                let what = String::from_utf8_lossy(raw);
+                // From inside it, a step up to the root comes into its cover.
+                let size = if raw.starts_with(b"sub/") { 5 } else { size };
+                assert_eq!(found, Some(size), "bind {bind}, {what}");
+            }
+        }
     }
 }

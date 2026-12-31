@@ -1796,13 +1796,6 @@ impl MountTable {
         let mount = entries.iter().find(|e| e.token.unique == on)?;
         within(path, &mount.point).then(|| Place::on(mount, mount.inside(path)))
     }
-    /// Where the root of the mount with the unique ID `on` is in its file system.
-    #[must_use]
-    pub fn root_on(&self, on: u64) -> Option<Place> {
-        let entries = self.snapshot();
-        let mount = entries.iter().find(|e| e.token.unique == on)?;
-        Some(Place::on(mount, mount.root.clone()))
-    }
     /// Where the mount whose root a file at `path` is named from is, once
     /// the namespace has ended: the mount `path` is in, locked or not, as
     /// the kernel the comparisons run on detaches each. None where that is
@@ -2490,12 +2483,15 @@ impl NamespacedFs {
     }
     /// The mount the file at `path` is on and its path from the machine's
     /// root, its last name not followed and perhaps missing: for what a
-    /// rename changes in other tables, so none without one.
+    /// rename changes in other tables, or in this one where a mount made since
+    /// start-up shows the lower file system's files again, so none without
+    /// either: no mount is on or below a name that such a rename can take then.
     fn seen_elsewhere(&self, path: &[u8]) -> Option<(Entry, Vec<u8>)> {
-        if self.table.numbers.tables().len() < 2 {
+        let entries = self.table.snapshot();
+        let again = |e: &Entry| matches!(e.backing, Backing::Lower { .. });
+        if self.table.numbers.tables().len() < 2 && !entries.iter().any(again) {
             return None;
         }
-        let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false).ok()?;
         Some((self.entry(&entries, &loc).clone(), loc.path))
     }

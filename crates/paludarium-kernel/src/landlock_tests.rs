@@ -1823,7 +1823,7 @@ fn a_refused_terminal_leaves_nothing() {
 }
 
 /// What rules there are for an open by a link of `/proc`, and whether they
-/// reach a file that is in `/a`, or was.
+/// reach a file that is in `/a`.
 /// The path of the link itself is asked for first, which `/proc` has a rule for.
 const PLACES: [(&str, i64); 6] = [
     ("/", 0),
@@ -1835,7 +1835,7 @@ const PLACES: [(&str, i64); 6] = [
 ];
 
 /// An open by a descriptor's link asks for the file the descriptor holds, where
-/// that is, or was once no name is left of it, besides the link.
+/// that is, besides the link, and for the link alone once no name is left of it.
 #[test]
 fn an_open_by_a_descriptors_link_asks_for_its_file() {
     const MKNOD: u64 = 133;
@@ -2337,7 +2337,8 @@ fn the_check_of_a_links_file_lets_nothing_more_through() {
                 ("/s".into(), file.clone()),
                 ("/proc/self/cwd".into(), below("/a", covered)),
                 ("/proc/self/root".into(), Some(vec!["/"])),
-                ("/proc/self/exe".into(), below("/a", state != "running")),
+                // The link alone, as for the directories' links.
+                ("/proc/self/exe".into(), None),
             ];
             let above = [
                 file,
@@ -2417,7 +2418,7 @@ fn an_ordinary_dev_counts_in_the_view_of_another_process() {
         let pid = e.call(39, [0; 5]); // getpid
         let (mut child, _) = e.fork();
         assert_eq!(child.call(272, NEW_MOUNTS), 0);
-        // `pivot_root` moved the mounts: the link alone is asked for since.
+        // `pivot_root` moved the mounts: the file is asked for where it is now.
         let link = format!("/proc/{pid}/fd/{fd}");
         let alone = by_the_link_alone(|| child.open(&link, 0)).min(0);
         assert_eq!(alone, 0);
@@ -3132,6 +3133,11 @@ fn a_file_is_below_its_mount_wherever_the_mounts_went() {
             false,
         ),
         ("moved, then the namespace copied", false, false),
+        (
+            "out of what shows it, then the namespace copied",
+            true,
+            false,
+        ),
         ("renamed, then a recursive copy", false, true),
         ("renamed, then moved beneath", false, true),
     ];
@@ -3193,6 +3199,15 @@ fn a_file_is_below_its_mount_wherever_the_mounts_went() {
                     // On the copies of the mounts.
                     files = vec![e.on(OPEN, "/m/d/f", [0, 0]), e.on(OPEN, "/x/p/g", [0, 0])];
                 }
+                "out of what shows it, then the namespace copied" => {
+                    e.new_mount("tmpfs", "/m/d/s", "");
+                    assert_eq!(e.two(RENAME, "/a/d", "/b/d"), 0);
+                    // The copy of the namespace has its mark.
+                    assert_eq!(e.call(272, NEW_MOUNTS), 0);
+                    e.dirs(&["/a/d"]);
+                    e.make("/a/d/f");
+                    files = vec![e.on(OPEN, "/m/d/f", [0, 0]), e.on(OPEN, "/x/p/g", [0, 0])];
+                }
                 "renamed, then a recursive copy" => {
                     assert_eq!(below(&mut e), 0);
                     e.mount_from("/z", "/y", RECURSIVE_BIND);
@@ -3225,4 +3240,25 @@ fn a_file_is_below_its_mount_wherever_the_mounts_went() {
         }
     }
     assert_eq!(wrong, [""; 0]);
+}
+
+/// The `exe` link and those of `map_files` are asked for as links alone: a rule on
+/// `/proc` opens what they lead to, wherever that is.
+#[test]
+fn the_links_of_a_program_and_its_mappings_are_asked_for_alone() {
+    const MMAP: u64 = 9;
+    let mut e = Env::new();
+    e.dirs(&["/a"]);
+    e.make("/a/prog");
+    e.make("/a/mapped");
+    e.k.set_executable(b"/a/prog");
+    let fd = e.on(OPEN, "/a/mapped", [2, 0]);
+    assert_eq!(e.call(FTRUNCATE, [fd as u64, 0x1000, 0, 0, 0]), 0);
+    let at = e.call(MMAP, [0x7000_0000, 0x1000, 1, 0x11, fd as u64]);
+    assert_eq!(at, 0x7000_0000);
+    e.restrict(&[(READ, &[("/proc", READ)])]);
+    assert_eq!(e.relink(fd, 0), EACCES);
+    assert!(e.open("/proc/self/exe", 0) >= 0);
+    let link = "/proc/self/map_files/70000000-70001000";
+    assert!(e.open(link, 0) >= 0);
 }

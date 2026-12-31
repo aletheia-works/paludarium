@@ -2402,7 +2402,9 @@ still follow 7.0 and are moving to master
   every file there as root's again.
 - **proc file systems, in part**: Landlock checks a file of a proc file system mounted elsewhere, or
   of a bind mount of `/proc`, by its path in the kernel's own `/proc`, so
-  a rule on the mount's directory does not reach it. A call that takes two
+  a rule on the mount's directory does not reach it (an open by a link in
+  `/proc/<pid>/fd` asks for the directories above the mount the file was
+  opened through as well). A call that takes two
   paths or descriptors, one through a proc file system `mount` or
   `fsmount` made, reads the other through that file system's view too
   (which can only matter where both are in `/proc`, which most such calls
@@ -2824,14 +2826,17 @@ still follow 7.0 and are moving to master
   after), so another thread renaming the name in between can make the two
   differ. An open by a link in `/proc/<pid>/fd` needs the rights on the link in
   `/proc` too, where Linux asks for the file it leads to alone. The link alone
-  is asked for by `truncate`, and where nothing tells where the file is: for a
+  is asked for by `truncate`, by the `exe` link and the links of `map_files`,
+  and where nothing tells where the file is: for a
   file whose name or whose directory was removed, one that another file has the
-  name of, one that a rename took out of its mount, one whose mount was detached
-  or whose mount namespace has ended, and one that another program of the host
+  name of, one that a rename took out of its mount, one whose mount is in no mount
+  namespace any more (detached with nothing left that uses it, or of a
+  namespace that has ended), and one that another program of the host
   renamed or removed in a `--mount` folder. So it is, too, for every file of a
   mount namespace once a rename took a directory that a mount is on or below
   out of the mount that shows it; a namespace copied from it after that is the
-  same. These are being implemented.
+  same. A file the kernel makes in `/proc`, `/dev` or `/sys` is still asked
+  for on a detached mount, by its own path there. These are being implemented.
 - **seccomp**: a call that `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` keeps
   waiting for its listener looks for a fatal signal every 10 ms rather than
   waking for it. Nothing is logged (`SECCOMP_FILTER_FLAG_LOG`,

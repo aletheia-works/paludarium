@@ -221,8 +221,9 @@ pub(crate) struct Place {
     /// detached its mounts (`put_mnt_ns`): Linux's `d_path` then names it
     /// from that mount's root.
     detached: Option<Vec<u8>>,
-    /// Where it is in its file system, once a change of names or mounts has
-    /// looked at it ([`Place::settle`]).
+    /// Where it is in its file system, once a change of names or mounts, or
+    /// Landlock for an open by its link ([`Dentry::above`]), has looked at it
+    /// ([`Place::settle`]).
     spot: Option<Spot>,
     /// Whether a change has looked for that, or none is to, as this is a symbolic
     /// link's own place, whose path would lead on to another file.
@@ -318,8 +319,8 @@ impl Dentry {
     ///
     /// None where the place does not tell it for this mount:
     ///
-    /// - until a change of names or mounts has looked at the place
-    ///   ([`Place::settle`]), as nothing looks it up for this;
+    /// - until a change of names or mounts, or [`Dentry::above`], has looked at
+    ///   the place ([`Place::settle`]), as nothing looks it up for this;
     /// - for good where no change is to look: a symbolic link's own place, and
     ///   a file on a mount below a detached copy of a tree (`open_tree`) whose
     ///   descriptor was closed before any change looked at the place, as no
@@ -528,7 +529,8 @@ impl Place {
         }
     }
     /// Notes where it is in its file system, the first time a change of names or
-    /// mounts comes, before that is made: its path still leads there then. `table`
+    /// mounts comes, before that is made, or [`Dentry::above`] asks: its path
+    /// still leads there then. `table`
     /// has the mount it was opened on.
     fn settle(&mut self, table: Option<&paludarium_vfs::MountTable>) {
         if std::mem::replace(&mut self.settled, true) || self.spot.is_some() {

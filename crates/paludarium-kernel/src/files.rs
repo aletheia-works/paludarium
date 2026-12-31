@@ -17059,7 +17059,7 @@ fn open_path(
                 return Err(Errno(40)); // ELOOP
             }
             let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
-            return reopen_descriptor(c, &holder, d, flags, mode);
+            return reopen_descriptor(c, &holder, d, flags, mode, true);
         }
         // A link of `map_files` opens the mapping's file again, for a
         // caller that may follow it (`EPERM`), as Linux's
@@ -17078,7 +17078,7 @@ fn open_path(
             let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
             tasks::ends_as_its_file(c, &d);
             let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
-            return reopen_descriptor(c, &holder, d, flags, mode);
+            return reopen_descriptor(c, &holder, d, flags, mode, false);
         }
         if let Some(content) = tasks::content(c, &task, path.entry) {
             let file = crate::proc::GeneratedFile::open(content, flags);
@@ -17111,7 +17111,7 @@ fn open_path(
                     return Err(Errno::EEXIST);
                 }
                 let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
-                return reopen_descriptor(c, &holder, d, flags, mode);
+                return reopen_descriptor(c, &holder, d, flags, mode, false);
             } else {
                 return open_jumped(c, target, flags, mode);
             }
@@ -17209,7 +17209,7 @@ fn open_path(
                     return Err(Errno::EEXIST);
                 }
                 let holder = Holder::of(c);
-                return reopen_descriptor(c, &holder, d, flags, mode);
+                return reopen_descriptor(c, &holder, d, flags, mode, false);
             }
             return open_jumped(c, jumped_to(target)?, flags, mode);
         }
@@ -17623,7 +17623,7 @@ fn reopen(
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     let d = own_followed(c, n)?;
     let holder = Holder::of(c);
-    reopen_descriptor(c, &holder, d, flags, mode)
+    reopen_descriptor(c, &holder, d, flags, mode, true)
 }
 /// `may_open` of the file with status `stat` that a link of `/proc` leads
 /// to, as `permissions::open` has it for a file a path names: the caller
@@ -17733,16 +17733,21 @@ fn held_inode(d: &Descriptor) -> Option<crate::proc::Owner> {
 }
 /// [`reopen`] of descriptor `d`, this process's or another's. The link leads
 /// to the file's inode, whose owner then decides who may open it, and no
-/// name is looked up, whether the open succeeds or not.
+/// name is looked up, whether the open succeeds or not. `numbered` for a link
+/// of `fd`, the only ones Landlock is asked for the file of
+/// ([`landlock_reopened`]).
 fn reopen_descriptor(
     c: &mut Context<'_>,
     h: &Holder,
     d: Descriptor,
     flags: u32,
     mode: u32,
+    numbered: bool,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     let inode = held_inode(&d);
-    crate::proc::by_open_file(inode, || reopened_descriptor(c, h, d, flags, mode))
+    crate::proc::by_open_file(inode, || {
+        reopened_descriptor(c, h, d, flags, mode, numbered)
+    })
 }
 fn reopened_descriptor(
     c: &mut Context<'_>,
@@ -17750,6 +17755,7 @@ fn reopened_descriptor(
     d: Descriptor,
     flags: u32,
     mode: u32,
+    numbered: bool,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     const ENXIO: Errno = Errno(6);
     // Whatever it holds, a symbolic link itself too: what is opened is of the
@@ -17869,7 +17875,7 @@ fn reopened_descriptor(
         && in_proc(&d.path)
         && stat.mode & 0o170000 != 0o010000
         && !crate::mqueue::is_queue(&*d.file);
-    if !of_proc {
+    if numbered && !of_proc {
         landlock_reopened(c, h, &d, &stat, flags)?;
     }
     // A FIFO a path opened: its node opened again, at the same dentry.
@@ -17912,7 +17918,7 @@ fn reopened_descriptor(
         _ if d.path.is_empty() => Err(ENXIO),
         _ if generated(&d.path) => {
             let opened = open_path(c, &Route::from_root(&d.path[..]), flags, mode.into())?;
-            if of_proc {
+            if numbered && of_proc {
                 landlock_reopened(c, h, &d, &stat, flags)?;
             }
             Ok(opened)
@@ -18212,7 +18218,9 @@ fn landlock_reopened(
         c.files.caches.write_access(key).map(drop)
     };
     landlock_linked(stat, flags, mount, running, |(read, write)| {
-        let objects = objects_above(c, h, d, stat)?.into_iter();
+        // No walk of the call's own goes to these, so the mounts' expiry marks stay.
+        let objects = paludarium_vfs::keeping_expiry(|| objects_above(c, h, d, stat))?;
+        let objects = objects.into_iter();
         Some(crate::landlock::open_among(
             c,
             objects,

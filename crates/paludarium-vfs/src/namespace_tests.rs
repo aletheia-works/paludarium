@@ -3202,3 +3202,29 @@ fn a_change_of_a_missing_name_tells_that_it_is_missing() {
     assert_eq!(fs.unlink(none, false), missing);
     assert_eq!(fs.rename_with(b"/tmp", none, 2), missing);
 }
+
+/// A mount below a directory that a bind mount in `/dev` shows again goes with a
+/// rename of that directory, where the mounts made since start-up are all in
+/// `/dev`: it is found by the new name, and marked once it left what shows it.
+#[test]
+fn a_mount_below_a_bind_mount_in_dev_goes_with_a_rename() {
+    for (to, by) in [("/tmp/a/e", Some("/dev/shm/m/e/s/f")), ("/tmp/b", None)] {
+        let fs = started_machine();
+        for dir in ["/tmp/a", "/tmp/a/d", "/tmp/a/d/s", "/dev/shm/m"] {
+            fs.mkdir(dir.as_bytes(), 0o755).unwrap();
+        }
+        fs.bind(b"/tmp/a", b"/dev/shm/m", false).unwrap();
+        fs.mount(b"/dev/shm/m/d/s", tmpfs(0)).unwrap();
+        fs.open(b"/dev/shm/m/d/s/f", 66, 0o600).unwrap();
+        fs.rename(b"/tmp/a/d", to.as_bytes()).unwrap();
+        fs.mkdir(b"/tmp/a/d", 0o755).unwrap();
+        fs.mkdir(b"/tmp/a/d/s", 0o755).unwrap();
+        match by {
+            Some(by) => {
+                assert!(fs.metadata(b"/dev/shm/m/d/s/f", true).is_err(), "{to}");
+                assert!(fs.metadata(by.as_bytes(), true).is_ok(), "{to}");
+            }
+            None => assert!(fs.table().strayed.load(Ordering::Acquire), "{to}"),
+        }
+    }
+}

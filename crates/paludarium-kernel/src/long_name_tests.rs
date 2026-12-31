@@ -32,6 +32,7 @@ const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
 const EROFS: i64 = -30;
 const ENAMETOOLONG: i64 = -36;
+const ELOOP: i64 = -40;
 
 /// `directory` and a name of 256 bytes in it.
 fn long_in(directory: &str) -> String {
@@ -105,6 +106,83 @@ fn what_is_wrong_on_the_way_comes_before_a_long_name() {
         e.making("/tmp/m/own", &long_in("/tmp/m/closed")),
         [EACCES; 5]
     );
+}
+
+/// So it does where the way goes by a symbolic link, a dot or two dots, as
+/// the walk of the permissions finds it: `ld` leads to the directory `d`,
+/// `none` to nothing, `l` to a file.
+#[test]
+fn what_is_wrong_past_a_link_or_dots_comes_before_a_long_name() {
+    let mut e = Env::new();
+    assert_eq!(e.two(SYMLINK, "/proc/self/cwd", "/tmp/m/cwd"), 0);
+    assert_eq!(e.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+    for (way, error) in [
+        ("/tmp/m/ld/missing", ENOENT),
+        ("/tmp/m/ld/g", ENOTDIR),
+        ("/tmp/m/ld/../missing", ENOENT),
+        ("/tmp/m/ld/../f", ENOTDIR),
+        ("/tmp/m/d/../missing", ENOENT),
+        ("/tmp/m/d/../f", ENOTDIR),
+        ("/tmp/m/d/./missing", ENOENT),
+        ("/tmp/m/./missing", ENOENT),
+        ("/tmp/m/./f", ENOTDIR),
+        ("/tmp/m/none", ENOENT),
+        ("/tmp/m/none/missing", ENOENT),
+        ("/tmp/m/l", ENOTDIR),
+        ("/tmp/m/cwd/missing", ENOENT),
+        ("/tmp/m/cwd/../ld/missing", ENOENT),
+        // Nothing is wrong on these.
+        ("/tmp/m/ld", ENAMETOOLONG),
+        ("/tmp/m/d/../d", ENAMETOOLONG),
+    ] {
+        assert_eq!(e.making("/tmp/m/f", &long_in(way)), [error; 5], "{way}");
+    }
+}
+
+/// A link on the way, on a mount that follows none, is where the walk stops
+/// (`ELOOP`), whatever is past it.
+#[test]
+fn a_link_that_is_not_followed_comes_before_a_long_name() {
+    let mut e = Env::new();
+    assert_eq!(e.mount("/tmp/m", 32 | 4096 | 256), 0);
+    for way in ["/tmp/m/ld/missing", "/tmp/m/ld"] {
+        let made = e.making("/tmp/m/f", &long_in(way));
+        assert_eq!(made, [ELOOP; 5], "{way}");
+    }
+    // With no link on the way, the mount changes nothing.
+    assert_eq!(
+        e.making("/tmp/m/f", &long_in("/tmp/m/d/../missing")),
+        [ENOENT; 5]
+    );
+}
+
+/// A directory the user may not search, before such a link and past it: the
+/// first is told (`EACCES`), the second is not come to.
+#[test]
+fn a_closed_directory_and_a_link_that_is_not_followed() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/m/closed", [0o700, 0]), 0);
+    assert_eq!(e.two(SYMLINK, "../d", "/tmp/m/closed/in"), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/m/d/shut", [0o700, 0]), 0);
+    assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
+    assert_eq!(e.mount("/tmp/m", 32 | 4096 | 256), 0);
+    e.as_user(1000);
+    e.make("/tmp/m/own");
+    let rows: Vec<[i64; 5]> = [
+        "/tmp/m/closed/in",
+        "/tmp/m/closed/in/missing",
+        "/tmp/m/ld/shut",
+        "/tmp/m/ld/shut/missing",
+        "/tmp/m/d/shut",
+        "/tmp/m/d/shut/missing",
+    ]
+    .iter()
+    .map(|way| e.making("/tmp/m/own", &long_in(way)))
+    .collect();
+    // Past the link, the answer was `ENAMETOOLONG` before the walk told of
+    // the link.
+    let told = [EACCES, EACCES, ELOOP, ELOOP, EACCES, EACCES];
+    assert_eq!(rows, told.map(|error| [error; 5]));
 }
 
 /// A slash after the name is told first by an open that may make the file

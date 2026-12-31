@@ -5262,6 +5262,17 @@ impl InetSocket {
         let _state = self.lock();
         self.peek_offset.load(Ordering::SeqCst)
     }
+    /// Puts `SO_PEEK_OFF` back by the `count` bytes a peek moved it on,
+    /// which then could not be copied out: not below 0.
+    pub(crate) fn unpeek(&self, count: usize) {
+        let _state = self.lock();
+        let at = self.peek_offset.load(Ordering::SeqCst);
+        if at >= 0 {
+            let count = i32::try_from(count).unwrap_or(i32::MAX);
+            self.peek_offset
+                .store(at.saturating_sub(count).max(0), Ordering::SeqCst);
+        }
+    }
     /// Where a receive that `take`s so starts with `SO_PEEK_OFF` at `at`,
     /// if not at the first byte.
     fn starts(at: i32, take: Take) -> Option<usize> {
@@ -5309,7 +5320,7 @@ impl InetSocket {
     /// `tcp_recvmsg`; a socket never connected is `ENOTCONN`. Whether the
     /// call `waits` matters to a UDP socket shut down for reading, and how
     /// many bytes of `buf` there is `room` to copy out to a UDP socket's
-    /// counters.
+    /// counters and to `SO_PEEK_OFF`.
     fn receive(
         &self,
         buf: &mut Target<'_>,
@@ -10778,12 +10789,9 @@ pub(crate) fn dispatch(
             let (received, faulted) =
                 receive_in_part(c, file, socket, (&mut bytes, len), a[3], room)?;
             if a[3] & MSG_TRUNC == 0 || socket.datagram {
-                fault_copied(
-                    c,
-                    crate::files::Memory::Guest(&segments),
-                    &bytes,
-                    (received.count, room, faulted),
-                )?;
+                let memory = crate::files::Memory::Guest(&segments);
+                let found = (&received, room, faulted);
+                peek_copied(c, socket, memory, &bytes, found, a[3])?;
             }
             if a[4] != 0 {
                 let address = received
@@ -10908,7 +10916,8 @@ pub(crate) fn dispatch(
             let (received, faulted) =
                 receive_in_part(c, file, socket, (&mut bytes, total), a[2], room)?;
             if a[2] & MSG_TRUNC == 0 || socket.datagram {
-                fault_copied(c, header.memory(), &bytes, (received.count, room, faulted))?;
+                let found = (&received, room, faulted);
+                peek_copied(c, socket, header.memory(), &bytes, found, a[2])?;
             }
             let mut flags = 0u32;
             if received.truncated {
@@ -12218,11 +12227,29 @@ fn fault_copied(
     }
     Ok(())
 }
+/// [`fault_copied`] for recvfrom and recvmsg. A peek had moved
+/// `SO_PEEK_OFF` on if there was room for what it found; should a page
+/// have gone since, it goes back.
+fn peek_copied(
+    c: &Context<'_>,
+    socket: &InetSocket,
+    memory: crate::files::Memory<'_>,
+    bytes: &[u8],
+    (received, room, faulted): (&Received, usize, bool),
+    flags: u64,
+) -> Result<(), Errno> {
+    let copied = fault_copied(c, memory, bytes, (received.count, room, faulted));
+    let peeked = flags & MSG_PEEK != 0 && (socket.datagram || flags & MSG_OOB == 0);
+    if copied.is_err() && peeked && !faulted {
+        socket.unpeek(returned(received, flags, socket.datagram));
+    }
+    copied
+}
 /// Receives for recvfrom or recvmsg, as `take` says: `MSG_PEEK` keeps the
 /// bytes, and on TCP `MSG_WAITALL` waits until the buffer is full, the
 /// input ends or the read reaches the urgent mark, and `MSG_OOB` takes the
 /// urgent byte (UDP ignores it, as Linux's `udp_recvmsg`). `room` is
-/// [`InetSocket::receive_datagram`]'s.
+/// [`InetSocket::receive`]'s.
 fn receive(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,

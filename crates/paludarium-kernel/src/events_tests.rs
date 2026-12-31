@@ -5828,6 +5828,15 @@ fn a_peek_that_faults_leaves_the_peek_offset() {
     assert_eq!(socket_int(&mut f, server, 42, None), 0);
     assert_eq!(f.ret(45, [server, end - 8, 8, PEEK, 0, 0]), 6);
     assert_eq!(socket_int(&mut f, server, 42, None), 6);
+    // As it goes back where the page went after the peek looked.
+    let file = Arc::clone(&f.kernel.files.descriptor(server).unwrap().file);
+    crate::inet::of(&file).unwrap().unpeek(4);
+    assert_eq!(socket_int(&mut f, server, 42, None), 2);
+    crate::inet::of(&file).unwrap().unpeek(4);
+    assert_eq!(socket_int(&mut f, server, 42, None), 0);
+    socket_int(&mut f, server, 42, Some(-1));
+    crate::inet::of(&file).unwrap().unpeek(4);
+    assert_eq!(socket_int(&mut f, server, 42, None), -1);
 
     let socket = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
     inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);

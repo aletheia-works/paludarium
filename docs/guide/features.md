@@ -10733,7 +10733,8 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     address only when transparent (else `ENETUNREACH`; an IPv6 socket's
     address is then an IPv4-mapped one), and to an IPv6 address always; the
     answers go to that address, so a connection from it times out and the
-    DNS stub is not asked. The address a connection off the loopback took
+    DNS stub is not asked; through a veth end it sends nothing
+    (`ENETUNREACH`). The address a connection off the loopback took
     for a socket is not such an address. An accepted socket has its
     listener's options.
     `IP_UNICAST_IF`, of IPv4 and IPv6 sockets and TCP's too, takes the

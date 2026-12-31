@@ -5716,6 +5716,14 @@ impl InetSocket {
                         && let Some(bound) = s.bound
                     {
                         self.checked_source(bound, s.named().is_some(), &options)?;
+                    } else if plain_to.is_ipv4()
+                        && !options.transparent
+                        && matches!(s.named(), Some(IpAddr::V4(_)))
+                        && self.bound_elsewhere(&s)
+                    {
+                        // The address a disconnect kept without its port
+                        // is the source as well.
+                        return Err(ENETUNREACH);
                     }
                     // `ip_route_connect`, `tcp_v6_connect`: one with no port
                     // of its own yet hashes a random one
@@ -5791,6 +5799,9 @@ impl InetSocket {
                             return Err(ENETUNREACH);
                         }
                         Dest::Veth(index, Cast::Unicast) => {
+                            if self.leaves_from_elsewhere(&s, &options, index) {
+                                return Err(ENETUNREACH);
+                            }
                             match self.open_veth(&mut s, index, plain_to, &options)? {
                                 Some(stream) => Some(stream),
                                 // The far namespace answers with a reset.
@@ -6142,6 +6153,9 @@ impl InetSocket {
                     return Err(EADDRNOTAVAIL);
                 }
                 if let Dest::Veth(index, cast) = route {
+                    if self.leaves_from_elsewhere(s, options, index) {
+                        return Err(ENETUNREACH);
+                    }
                     if to.is_ipv4()
                         && plain(from.ip()).is_loopback()
                         && index != crate::netdev::LOOPBACK_INDEX
@@ -6205,18 +6219,21 @@ impl InetSocket {
         let IpAddr::V4(ip) = bound.ip() else {
             return Ok(());
         };
-        let now = self.now();
-        // An address that is here, as most are, is one look.
-        if named
-            && !options.transparent
-            && !self.network.addresses_at(now).is_local4(ip)
-            && !self.network.broadcast4(ip, now)
-        {
-            return Err(ENETUNREACH);
+        // An address that is here, as most are, is one look, with no
+        // clock read: one whose time is over counts until the route's
+        // lookup, which comes next, takes it away.
+        let checked = named && !options.transparent;
+        if checked && !self.network.addresses().is_local4(ip) {
+            let now = self.now();
+            let here = self.network.addresses_at(now).is_local4(ip);
+            if !here && !self.network.broadcast4(ip, now) {
+                return Err(ENETUNREACH);
+            }
         }
         if self.family != Family::V6 {
             return Ok(());
         }
+        let now = self.now();
         if ip.is_broadcast() || ip.is_multicast() {
             return Err(Errno::EINVAL);
         }
@@ -6646,15 +6663,9 @@ impl InetSocket {
             && let Some(bound) = s.bound
         {
             // One sent as connected goes by the route `connect` found, though
-            // the socket is no longer transparent, and what is added to one
-            // that waits by the route its first send found (`udp_sendmsg`'s
-            // `do_append_data`, `udp_push_pending_frames`).
-            let found = connected || s.cork.is_some() || matches!(step, Step::Push(..));
-            let as_found = Options {
-                transparent: options.transparent || found,
-                ..options
-            };
-            self.checked_source(bound, !found && s.named().is_some(), &as_found)?;
+            // the socket is no longer transparent. One that waited is
+            // checked as it is pushed, as any other is.
+            self.checked_source(bound, !connected && s.named().is_some(), &options)?;
         }
         // Then sendmsg's control messages, by the destination's family
         // (`udp_sendmsg`, `udpv6_sendmsg`).
@@ -6753,6 +6764,9 @@ impl InetSocket {
         if let Dest::Veth(index, cast) = route {
             let v6 = plain_to.is_ipv6();
             if self.family == Family::V6 && options.v6_only && !v6 {
+                return Err(ENETUNREACH);
+            }
+            if self.leaves_from_elsewhere(&s, &options, index) {
                 return Err(ENETUNREACH);
             }
             // `udp_sendmsg`'s first check, then the route's source, then
@@ -7070,7 +7084,7 @@ impl InetSocket {
             sent.segment = segments(segment, bytes.len(), dest.is_ipv6(), arrival::LO_MTU)?;
             sent.paged = segment != 0;
             // As the binding is now, under the lock the source came from.
-            let elsewhere = self.bound_elsewhere(&s);
+            let named = s.named();
             drop(s);
             let now = self.now();
             self.network.output(dest.ip(), now);
@@ -7115,7 +7129,7 @@ impl InetSocket {
                 // (`__udp4_lib_err`).
                 // To an address this namespace does not have, it goes
                 // nowhere here.
-                if elsewhere {
+                if self.elsewhere(named) {
                     return Ok(bytes.len());
                 }
                 self.network.output(from.ip(), now);
@@ -7129,7 +7143,7 @@ impl InetSocket {
                 return Ok(bytes.len());
             }
             // The stub's answer too goes to that address, not to the socket.
-            if elsewhere {
+            if self.elsewhere(named) {
                 Leaving {
                     buffer: buffer.take(),
                     stamps,
@@ -7733,11 +7747,37 @@ impl InetSocket {
     /// Whether the guest bound `s` to an address its namespace does not
     /// have ([`State::named`]): what answers it goes elsewhere.
     fn bound_elsewhere(&self, s: &State) -> bool {
-        let now = self.now();
-        s.named().is_some_and(|ip| match ip {
-            IpAddr::V4(ip) => !self.network.addresses_at(now).is_local4(ip),
-            ip @ IpAddr::V6(_) => !ip.is_multicast() && !self.network.is_local(ip, now),
+        self.elsewhere(s.named())
+    }
+    /// [`Self::bound_elsewhere`] of the address [`State::named`] gave: none
+    /// costs no look at the namespace's addresses, nor at the clock.
+    fn elsewhere(&self, named: Option<IpAddr>) -> bool {
+        named.is_some_and(|ip| match ip {
+            // A group's or a broadcast address, which an IPv6 socket keeps
+            // IPv4-mapped, is every namespace's.
+            IpAddr::V4(ip) => {
+                let now = self.now();
+                let here = self.network.addresses_at(now).is_local4(ip);
+                !here && !self.network.broadcast4(ip, now)
+            }
+            ip @ IpAddr::V6(_) => !ip.is_multicast() && !self.network.is_local(ip, self.now()),
         })
+    }
+    /// Whether `s` sends from an address its namespace does not have that
+    /// one of `options` or the namespace's file let it bind
+    /// ([`Self::binds_any`]): such a socket sends nothing out through a
+    /// veth end (`ENETUNREACH`), where its neighbours would hear of the
+    /// address.
+    fn leaves_from_elsewhere(&self, s: &State, options: &Options, index: i32) -> bool {
+        // A socket that named no address, as most, costs no look.
+        let named = s.named();
+        if named.is_none() || index == crate::netdev::LOOPBACK_INDEX {
+            return false;
+        }
+        let may = options.freebind
+            || options.transparent
+            || self.network.addresses().nonlocal_bind != [0; 2];
+        may && self.elsewhere(named)
     }
     /// `bind` of a TCP or UDP socket, with Linux's checks in its order
     /// (`__inet_bind`, `__inet6_bind`). The guest's own addresses are the
@@ -7753,9 +7793,9 @@ impl InetSocket {
         let taken = |s: &State| s.bound.is_some() || s.stream.is_some();
         // The addresses the loopback's routes have, which IPv4's local
         // routes keep while it is down.
+        // Asked only of an address the namespace does not have.
         let any = |v6| self.binds_any(&options, v6);
-        let (any4, any6) = (any(false), any(true));
-        let own = |ip: Ipv4Addr| any4 || self.network.bindable(IpAddr::V4(ip), self.now());
+        let own = |ip: Ipv4Addr| self.network.bindable(IpAddr::V4(ip), self.now()) || any(false);
         let address = match self.family {
             Family::V4 => {
                 if raw.len() < 16 {
@@ -7830,9 +7870,9 @@ impl InetSocket {
                         Err(Errno::EINVAL)
                     } else if device != 0 && !self.network.has_device(device) {
                         Err(ENODEV)
-                    } else if any6
-                        || ip.is_multicast()
+                    } else if ip.is_multicast()
                         || self.network.bindable6_on(ip, device, self.now())
+                        || any(true)
                     {
                         Ok(SocketAddr::from((ip, port)))
                     } else {

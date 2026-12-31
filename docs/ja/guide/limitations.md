@@ -600,11 +600,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     （ほかは `EADDRNOTAVAIL`。Linux ではマシンのどのアドレスも取れます）。`IP_FREEBIND`、
     `IP_TRANSPARENT`、`ip_nonlocal_bind` のどれかがあれば、どのアドレスも取ります。
   - 名前空間にないアドレス（[`IP_FREEBIND`](./features#network)）からの接続が待っているあいだに
-    そのアドレスができても、送り直しません。接続は `ETIMEDOUT` で終わります。こうしたソケットについて
-    Linux と比べていないもの: `IP_TRANSPARENT` のソケットがマルチキャストのグループへ送る場合
-    （ここでは `ENETUNREACH`）、制限ブロードキャストのアドレスや拒否する経路へ送る場合、veth の相手へ送る場合
-    （ARP の要求がそのアドレスを載せます）、`ENETUNREACH` と制御メッセージのエラーの順番、その
-    `ENETUNREACH` が数えない `OutNoRoutes`。
+    そのアドレスができても、送り直しません。接続は `ETIMEDOUT` で終わります。続きを待つデータグラム
+    （`MSG_MORE`、`UDP_CORK`）は、送り出すときに検査します。そのときソケットがもう `IP_TRANSPARENT` で
+    なければ、送り出しは `ENETUNREACH` になり、データグラムは失われます。ポート 0 で bind したこうした
+    ソケットを 2 回切断すると、そのアドレスは失われ、次の接続はループバックのアドレスから出て、答えられます。
+    こうしたソケットは
+    veth の端からは何も送りません（`ENETUNREACH`）。Linux では `IP_TRANSPARENT` のソケットと IPv6 の
+    ソケットは送るはずですが、比べていません。こうしたソケットについて、ほかに Linux と比べていないもの:
+    `IP_TRANSPARENT` のソケットがマルチキャストのグループへ送る場合（ここでは `ENETUNREACH`）、
+    拒否する経路へ送る場合（ここではその経路のエラーを受け取ります）、`ENETUNREACH` と制御メッセージの
+    エラーの順番、その `ENETUNREACH` が数えない `OutNoRoutes`。
   - UDP のソケットが届くのは、DNS の代わりと、ループバックの上のゲスト自身のソケット
     だけです。ほかのアドレスへのデータグラムは `ENETUNREACH` です。ポリシーが許さない
     ほかの相手へ接続したソケットと、ホストの経路が見えない WebAssembly で接続した

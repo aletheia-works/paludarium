@@ -729,13 +729,19 @@ still follow 7.0 and are moving to master
     `ip_nonlocal_bind`.
   - From an address its namespace does not have
     ([`IP_FREEBIND`](./features#network)), a connection that waits is not
-    sent again when the address comes: it still ends in `ETIMEDOUT`. Not
-    compared with Linux for such a socket: a transparent one that sends to
-    a multicast group (`ENETUNREACH` here), to the limited broadcast
-    address or into a route that rejects, or to a veth peer (its ARP request
-    carries that address); the order of `ENETUNREACH` and a control
-    message's error; and `OutNoRoutes`, which that `ENETUNREACH` does not
-    count.
+    sent again when the address comes: it still ends in `ETIMEDOUT`. A
+    datagram that waits for more (`MSG_MORE`, `UDP_CORK`) is checked as it
+    is pushed: if the socket is transparent no longer by then, the push is
+    `ENETUNREACH` and the datagram is lost. Once such a socket, bound with
+    port 0, has been disconnected twice, it has lost that address, and its
+    next connection goes from the loopback's and is answered. Such a
+    socket sends nothing out through a veth end (`ENETUNREACH`), where
+    Linux is expected to send for a transparent or an IPv6 one; that is not
+    compared. Nor are, for such a socket: a transparent one that sends to a
+    multicast group (`ENETUNREACH` here); one that sends into a route that
+    rejects (it gets the route's error here); the order of `ENETUNREACH`
+    and a control message's error; and `OutNoRoutes`, which that
+    `ENETUNREACH` does not count.
   - A UDP socket reaches the DNS stub and the guest's own sockets on the
     loopback; a datagram to any other address is `ENETUNREACH`. One
     connected elsewhere to a peer the policy does not allow, or in

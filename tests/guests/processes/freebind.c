@@ -223,9 +223,10 @@ static void sends(const char *from, const char *to) {
     close(l);
 }
 /* Gives lo an IPv4 address by netlink, RTM_NEWADDR (20) asked with
-   NLM_F_REQUEST, NLM_F_ACK and NLM_F_CREATE: the answer's error. Laid out
-   here, as the guests' headers have no <linux/netlink.h>. */
-static int add_address(const char *text) {
+   NLM_F_REQUEST, NLM_F_ACK and NLM_F_CREATE, or takes it away, RTM_DELADDR
+   (21): the answer's error. Laid out here, as the guests' headers have no
+   <linux/netlink.h>. */
+static int change_address(const char *text, int kind) {
     struct {
         unsigned length;
         unsigned short type, flags;
@@ -237,8 +238,8 @@ static int add_address(const char *text) {
         unsigned short size, kind;
         struct in_addr address;
     } ask = {.length = sizeof ask,
-             .type = 20,
-             .flags = 0x405,
+             .type = kind,
+             .flags = kind == 20 ? 0x405 : 5,
              .sequence = 1,
              .family = AF_INET,
              .prefix = 32,
@@ -254,6 +255,30 @@ static int add_address(const char *text) {
     recv(fd, answer, sizeof answer, 0);
     close(fd);
     return answer[4];
+}
+static int add_address(const char *text) { return change_address(text, 20); }
+/* Sockets bound, with no option, to an address that is then taken away. */
+static void removed(void) {
+    struct sockaddr_storage there;
+    int r = socket(AF_INET, SOCK_DGRAM, 0), l = socket(AF_INET, SOCK_STREAM, 0);
+    bind_to(r, "127.0.0.1", 0), bind_to(l, "127.0.0.1", 0);
+    listen(l, 4);
+    printf("removed: address %d", add_address("198.51.100.9"));
+    int u = socket(AF_INET, SOCK_DGRAM, 0), c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    printf(" bind %ld", bind_to(u, "198.51.100.9", 0));
+    printf(" %ld", bind_to(c, "198.51.100.9", 0));
+    printf(" gone %d", change_address("198.51.100.9", 21));
+    socklen_t size = address(&there, "127.0.0.1", bound_port(r));
+    printf(" send %ld", result(sendto(u, "x", 1, 0, (void *)&there, size)));
+    printf(" connect %ld", result(connect(u, (void *)&there, size)));
+    printf(" send %ld", result(send(u, "y", 1, 0)));
+    char byte;
+    while (recv(r, &byte, 1, MSG_DONTWAIT) > 0) printf(" came %c", byte);
+    size = address(&there, "127.0.0.1", bound_port(l));
+    printf(" tcp %ld", result(connect(c, (void *)&there, size)));
+    struct pollfd p = {.fd = l, .events = POLLIN};
+    printf(" accepts %d\n", poll(&p, 1, 50));
+    close(c), close(u), close(l), close(r);
 }
 /* A listener and a datagram socket on an address that comes later. */
 static void later(void) {
@@ -323,6 +348,7 @@ int main(int argc, char **argv) {
     sends("192.0.2.1", "127.0.0.1");
     sends("2001:db8::1", "::1");
     later();
+    removed();
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {

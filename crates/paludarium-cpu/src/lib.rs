@@ -2501,14 +2501,14 @@ mod tests {
     /// else a general protection fault, with every register as it was
     /// (Linux 7.4 on two AMD processors and one of Intel, `noncanon-access`).
     /// At a canonical address that is not mapped it takes the page fault as
-    /// before.
+    /// before. So do the far forms and a `pop` to memory.
     #[test]
     fn an_access_at_no_canonical_address_is_no_page_fault() {
         const DATA: u64 = STACK_TOP - 0x100;
         // The code, the register that holds the address, another register
         // and its value, the exception, and whether it writes under `rsp`.
         type Form = (&'static [u8], usize, (usize, u64), u8, bool);
-        let forms: [Form; 28] = [
+        let forms: [Form; 32] = [
             // mov rcx, [rax]; mov [rax], rcx; ss: mov rcx, [rax]
             (&[0x48, 0x8b, 0x08], reg::RAX, (reg::RCX, 7), 13, false),
             (&[0x48, 0x89, 0x08], reg::RAX, (reg::RCX, 7), 13, false),
@@ -2587,6 +2587,13 @@ mod tests {
             (&[0x8f, 0x00], reg::RAX, (reg::RCX, 7), 13, false),
             // push [rax], its stack at the address
             (&[0xff, 0x30], reg::RSP, (reg::RAX, DATA), 12, true),
+            // pop [rax] and pop fs:[rax], their stack at the address, which
+            // they read first
+            (&[0x8f, 0x00], reg::RSP, (reg::RAX, DATA), 12, false),
+            (&[0x64, 0x8f, 0x00], reg::RSP, (reg::RAX, 0), 12, false),
+            // retf; rex.W call far [rax], its stack at the address
+            (&[0xcb], reg::RSP, (reg::RCX, 7), 12, false),
+            (&[0x48, 0xff, 0x18], reg::RSP, (reg::RAX, DATA), 12, true),
             // rep movsb to it; rep stosb
             (&[0xf3, 0xa4], reg::RDI, (reg::RSI, DATA), 13, false),
             (&[0xf3, 0xaa], reg::RDI, (reg::RSI, DATA), 13, false),
@@ -2600,6 +2607,9 @@ mod tests {
             for stepping in [false, true] {
                 let stopped = |address: u64| {
                     let (mut s, mem) = machine(code);
+                    // A far pointer into the code, for the far call.
+                    mem.write(GuestAddr(DATA), &CODE.to_le_bytes()).unwrap();
+                    mem.write(GuestAddr(DATA + 8), &[0x33, 0]).unwrap();
                     if code[0] == 0xf3 {
                         s.gpr[reg::RCX] = 16;
                     }
@@ -2666,6 +2676,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A `pop` to `fs:[rsp]` whose stack is good and whose destination, by
+    /// the `fs` base, is at no canonical address: a general protection
+    /// fault, though the destination is counted from the stack pointer after
+    /// the pop (Linux 7.4 on a Xeon 6975P-C and an EPYC 9V45, which have four
+    /// levels of page tables; with five the address is canonical).
+    #[test]
+    fn a_pop_to_no_canonical_address_by_fs_is_a_general_protection_fault() {
+        // push rax; pop fs:[rsp]
+        let (mut s, mem) = machine(&[0x50, 0x64, 0x8f, 0x04, 0x24]);
+        s.fs_base = 0x7fff_ffff_f000;
+        assert_eq!(
+            run(&mut s, &mem, 10),
+            ExitReason::SegmentFault {
+                rip: GuestAddr(CODE + 1),
+                trap: 13,
+                error: 0
+            }
+        );
+        assert_eq!(s.gpr[reg::RSP], STACK_TOP - 8);
     }
 
     /// A near `jmp`, `call` or `ret` whose target, from a register, from

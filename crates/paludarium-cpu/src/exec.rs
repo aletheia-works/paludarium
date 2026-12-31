@@ -361,6 +361,12 @@ pub(crate) fn fails_cleanly(i: &Instruction) -> bool {
 /// fault. By the stack segment go the stack of a push, a pop, a call, a
 /// return, `leave` and `enter`, and a memory operand whose base is `rsp` or
 /// `rbp` with no `fs` or `gs` before it. `s` is as before the instruction.
+///
+/// An instruction with both a stack and another memory operand has the
+/// exception of the access that faulted. A pop reads its stack first, so the
+/// fault is the stack's where `addr` is in the slot at `rsp` (its operand is
+/// written after `rsp` moved, and is not looked for); the others read their
+/// operand first, so the fault is the operand's where `addr` is in it.
 #[cold]
 #[inline(never)]
 pub(crate) fn not_canonical_access(
@@ -374,7 +380,9 @@ pub(crate) fn not_canonical_access(
         Mnemonic::Push
             | Mnemonic::Pop
             | Mnemonic::Call
+            | Mnemonic::CallFar
             | Mnemonic::Ret
+            | Mnemonic::RetFar
             | Mnemonic::Leave
             | Mnemonic::Enter
             | Mnemonic::Pushf
@@ -396,9 +404,19 @@ pub(crate) fn not_canonical_access(
                     Some(Register::Gpr { index, .. })
                         if matches!(usize::from(index), reg::RSP | reg::RBP)
                 );
-            // Its own stack, unless the fault is the operand's.
-            let at = Exec { s, mem, i }.linear(&m).0;
-            based_on_stack || (uses_stack && addr.0.wrapping_sub(at) >= u64::from(m.size.max(1)))
+            let rsp = s.gpr[reg::RSP];
+            let of_operand = if i.mnemonic == Mnemonic::Pop {
+                addr.0.wrapping_sub(rsp) >= u64::from(i.implicit_size)
+            } else {
+                // A far pointer is up to ten bytes.
+                let size = if i.mnemonic == Mnemonic::CallFar {
+                    10
+                } else {
+                    u64::from(m.size.max(1))
+                };
+                addr.0.wrapping_sub(Exec { s, mem, i }.linear(&m).0) < size
+            };
+            based_on_stack || (uses_stack && !of_operand)
         }
         None => uses_stack,
     };
@@ -674,8 +692,10 @@ impl Exec<'_> {
     fn ret_far(&mut self) -> Result<u64> {
         let size = self.i.implicit_size;
         let rsp = self.s.gpr[reg::RSP];
-        let offset = self.load(GuestAddr(rsp), size)?;
+        // CS first, as the fault of a stack that cannot be read is at its
+        // slot (Linux 7.4 on a Xeon Platinum 8573C and an EPYC 7763).
         let selector = self.load(GuestAddr(rsp.wrapping_add(u64::from(size))), size)? as u16;
+        let offset = self.load(GuestAddr(rsp), size)?;
         let cs = self.far_target(selector, offset, true)?;
         let extra = match self.i.operand(0) {
             Some(Operand::Immediate(extra)) => extra & 0xffff,

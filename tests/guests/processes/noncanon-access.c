@@ -10,14 +10,19 @@
  * would differ by the machine: so none has bit 47 or bit 56 as its highest
  * (under bit 56 alone, and under the first address of the kernel's half, a
  * machine with five levels has canonical addresses, and a push there takes a
- * page fault on a Xeon Platinum 8573C). No access runs over the last
- * canonical address. */
+ * page fault on a Xeon Platinum 8573C). For the same reason there is no pop
+ * to a destination that only an fs or gs base puts at no canonical address,
+ * with a good stack: the sum of two user addresses is canonical with five
+ * levels (with four it is #GP: Linux 7.4 on a Xeon 6975P-C and an EPYC 9V45,
+ * with a gs base of 0x7fffffffe000 and `pop %gs:(%rsp)`). No access runs over
+ * the last canonical address. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <ucontext.h>
@@ -29,13 +34,16 @@
 #define LAST "lea 1f(%rip), %r12\n mov %rsp, %r13\n1: "
 #define DONE "\n mov $60, %eax\n mov $1, %edi\n syscall\n"
 char buffer[64];
+/* A page under 4 GiB that exits with 1, for a far call that goes. */
+char *low;
 void go_read(uint64_t), go_write(uint64_t), go_read_bp(uint64_t), go_read_bp_ds(uint64_t), go_read_ss(uint64_t),
     go_push(uint64_t), go_pop(uint64_t), go_read_sp(uint64_t), go_ret(uint64_t), go_call(uint64_t), go_leave(uint64_t),
     go_movs_to(uint64_t), go_movs_from(uint64_t), go_stos(uint64_t), go_movaps(uint64_t), go_movaps_off(uint64_t),
     go_movups(uint64_t), go_read_bp_gs(uint64_t), go_read_index(uint64_t), go_read_bp_index(uint64_t),
     go_read_index_bp(uint64_t), go_call_at(uint64_t), go_jmp_at(uint64_t), go_push_at(uint64_t), go_pop_at(uint64_t),
     go_push_at_sp(uint64_t), go_add(uint64_t), go_enter(uint64_t), go_pushf(uint64_t), go_popf(uint64_t),
-    go_fld(uint64_t);
+    go_fld(uint64_t), go_pop_at_sp(uint64_t), go_pop_at_same(uint64_t), go_lret(uint64_t),
+    go_lcall_at(uint64_t), go_lcall_at_sp(uint64_t);
 __asm__(".text\n"
         "go_read: mov %rdi, %rax\n" LAST "mov (%rax), %rcx" DONE
         "go_write: mov %rdi, %rax\n" LAST "mov %rcx, (%rax)" DONE
@@ -67,7 +75,15 @@ __asm__(".text\n"
         "go_enter: mov %rdi, %rsp\n" LAST "enter $0, $0" DONE
         "go_pushf: mov %rdi, %rsp\n" LAST "pushf" DONE
         "go_popf: mov %rdi, %rsp\n" LAST "popf" DONE
-        "go_fld: mov %rdi, %rax\n" LAST "fldl (%rax)" DONE);
+        "go_fld: mov %rdi, %rax\n" LAST "fldl (%rax)" DONE
+        "go_pop_at_sp: lea buffer(%rip), %rax\n mov %rdi, %rsp\n" LAST "pop (%rax)" DONE
+        "go_pop_at_same: mov %rdi, %rax\n mov %rdi, %rsp\n" LAST "pop (%rax)" DONE
+        "go_lret: mov %rdi, %rsp\n" LAST "lretq" DONE
+        "go_lcall_at: mov %rdi, %rax\n" LAST "rex.W lcall *(%rax)" DONE
+        /* A far pointer with an offset of 32 bits, which AMD's processors take too, to the page at `low`, in the
+         * code segment of a 64-bit task. */
+        "go_lcall_at_sp: lea buffer(%rip), %rax\n mov low(%rip), %rdx\n mov %edx, (%rax)\n movw $0x33, 4(%rax)\n"
+        " mov %rdi, %rsp\n" LAST "lcall *(%rax)" DONE);
 
 static uint64_t target;
 static const char *where(char *text, size_t size, uint64_t value) {
@@ -132,7 +148,14 @@ int main(void) {
         {"call through memory", go_call_at}, {"jmp through memory", go_jmp_at}, {"push from memory", go_push_at},
         {"pop to memory", go_pop_at}, {"push from memory onto", go_push_at_sp}, {"add to memory", go_add},
         {"enter", go_enter}, {"pushf", go_pushf}, {"popf", go_popf}, {"fld", go_fld},
+        {"pop to memory from", go_pop_at_sp}, {"pop to memory, both", go_pop_at_same},
+        {"lret", go_lret},
+        {"lcall through memory", go_lcall_at}, {"lcall through memory onto", go_lcall_at_sp},
     };
+    static const unsigned char leave_with_one[] = {0xb8, 60, 0, 0, 0, 0xbf, 1, 0, 0, 0, 0x0f, 0x05};
+    low = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (low == MAP_FAILED) return 1;
+    memcpy(low, leave_with_one, sizeof leave_with_one);
     char name[96];
     for (unsigned i = 0; i < sizeof places / sizeof *places; i++)
         for (unsigned how = 0; how < sizeof hows / sizeof *hows; how++) {

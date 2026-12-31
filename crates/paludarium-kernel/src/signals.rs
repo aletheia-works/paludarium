@@ -97,7 +97,8 @@ pub(crate) struct PendingSignal {
     /// Its part in the signals queued for its receiver's user.
     pub share: Share,
 }
-/// The signal a refused segment-register load gives, as Linux's
+/// The signal a refused segment-register load, or a read or write at an
+/// address that is not canonical (error code 0), gives, as Linux's
 /// `exc_general_protection` (SIGSEGV) and `exc_segment_not_present` and
 /// `exc_stack_segment` (SIGBUS) do: `SI_KERNEL`, no address, and the
 /// vector and error code in the frame's `trapno` and `err`.

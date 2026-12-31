@@ -272,10 +272,11 @@ pub enum ExitReason {
     /// A general-protection exception, e.g. a misaligned `movaps` operand
     /// (SIGSEGV, as on Linux).
     GeneralProtection { rip: GuestAddr },
-    /// A segment-register load the CPU refused: `trap` is the vector,
-    /// 13 for #GP (SIGSEGV), 11 for #NP or 12 for #SS (SIGBUS, as on Linux),
-    /// and `error` its error code, the selector without its RPL bits (0 for
-    /// a null SS).
+    /// A segment-register load the CPU refused, or a read or write at an
+    /// address that is not canonical: `trap` is the vector, 13 for #GP
+    /// (SIGSEGV), 11 for #NP or 12 for #SS (SIGBUS, as on Linux), and `error`
+    /// its error code, the selector without its RPL bits for a load (0 for
+    /// a null SS) and 0 for an address.
     SegmentFault {
         rip: GuestAddr,
         trap: u8,

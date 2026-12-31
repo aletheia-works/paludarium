@@ -427,6 +427,15 @@ pub fn describe_stop(reason: &ExitReason) -> Option<String> {
         ExitReason::GeneralProtection { rip } => {
             format!("general-protection fault at {:#x}", rip.0)
         }
+        ExitReason::SegmentFault { rip, trap, .. } => format!(
+            "{} fault at {:#x}",
+            match trap {
+                12 => "stack-segment",
+                11 => "segment-not-present",
+                _ => "general-protection",
+            },
+            rip.0
+        ),
         ExitReason::ArithmeticFault { rip } => format!("divide error at {:#x}", rip.0),
         ExitReason::FloatingPointFault { rip, .. } => {
             format!("SIMD floating-point exception at {:#x}", rip.0)
@@ -813,6 +822,22 @@ mod tests {
                 "general-protection fault at 0x10",
             ),
             (ExitReason::ArithmeticFault { rip }, "divide error at 0x10"),
+            (
+                ExitReason::SegmentFault {
+                    rip,
+                    trap: 12,
+                    error: 0,
+                },
+                "stack-segment fault at 0x10",
+            ),
+            (
+                ExitReason::SegmentFault {
+                    rip,
+                    trap: 13,
+                    error: 0,
+                },
+                "general-protection fault at 0x10",
+            ),
             (
                 ExitReason::FloatingPointFault { rip, code: 1 },
                 "SIMD floating-point exception at 0x10",

@@ -228,10 +228,11 @@ fn an_owner_belongs_to_the_file_not_the_name() {
     }
 }
 
-/// A new file's group and whether it keeps a set-group-ID bit are decided by
-/// the directory it is made in, as that is when it is made.
-#[test]
-fn a_new_files_group_and_its_set_group_id_bit_agree() {
+/// What a call that asks for a set-group-ID file gets, as (group, bit): in a
+/// directory of the mode `directory`, which by the time the file is made has
+/// the mode `later.0` and, with `later.1`, is another one of group 80. With
+/// `member` the maker is of group 70, the first directory's.
+fn agreed(member: bool, directory: u64, later: Option<(u32, bool)>) -> Vec<(u32, u32)> {
     const CALLS: [(&str, u64, [u64; 2]); 5] = [
         ("open", OPEN, [0o101, 0o2775]),
         ("file", MKNOD, [0o102_775, 0]),
@@ -239,40 +240,63 @@ fn a_new_files_group_and_its_set_group_id_bit_agree() {
         ("socket", MKNOD, [0o142_775, 0]),
         ("unnamed", OPEN, [O_TMPFILE | 2, 0o2775]),
     ];
-    for (call, number, arguments) in CALLS {
-        for (directory, later, group, bit) in [
-            (0o777, None, 1000, 0o2000),
-            (0o777, Some(0o2777), 70, 0),
-            (0o2777, None, 70, 0),
-            (0o2777, Some(0o2777), 70, 0),
-            (0o2777, Some(0o777), 1000, 0o2000),
+    let made = CALLS.map(|(call, number, arguments)| {
+        let (mut e, files) = watched(directory);
+        if member {
+            e.t.state.credentials.groups = vec![70];
+        }
+        *files.later.lock().unwrap() = later.map(|later| later.0);
+        *files.other.lock().unwrap() = later.is_some_and(|later| later.1);
+        let path = if call == "unnamed" {
+            "/data/d"
+        } else {
+            "/data/d/new"
+        };
+        assert!(e.on(number, path, arguments) >= 0, "{call}");
+        let seen = files.seen.lock().unwrap().clone();
+        let [(mode, uid, gid)] = seen[..] else {
+            panic!("{call}: {seen:?}");
+        };
+        assert_eq!(uid, 1000, "{call}");
+        (gid, mode & 0o2000)
+    });
+    made.to_vec()
+}
+
+/// A new file takes the group of a set-group-ID directory, and keeps a
+/// set-group-ID bit of its own only beside a group its maker is of.
+#[test]
+fn a_new_file_keeps_a_set_group_id_bit_only_by_a_group_of_its_makers() {
+    for (member, directory, found) in [
+        (false, 0o777, (1000, 0o2000)),
+        (false, 0o2777, (70, 0)),
+        (true, 0o777, (1000, 0o2000)),
+        (true, 0o2777, (70, 0o2000)),
+    ] {
+        let all = vec![found; 5];
+        assert_eq!(
+            agreed(member, directory, None),
+            all,
+            "{member} {directory:o}"
+        );
+    }
+}
+
+/// A new file's group and whether it keeps a set-group-ID bit are both
+/// decided by the directory it is made in, as that is when it is made.
+#[test]
+fn a_new_files_group_and_its_set_group_id_bit_agree() {
+    for member in [false, true] {
+        for (directory, later, found) in [
+            (0o777, (0o2777, false), (70, 0)),
+            (0o777, (0o2777, true), (80, 0)),
+            (0o2777, (0o2777, true), (80, 0)),
+            (0o2777, (0o777, false), (1000, 0o2000)),
+            (0o2777, (0o777, true), (1000, 0o2000)),
         ] {
-            for other in [false, true] {
-                let (mut e, files) = watched(directory);
-                *files.later.lock().unwrap() = later;
-                *files.other.lock().unwrap() = other;
-                let group = if other && later.is_some() && group == 70 {
-                    80
-                } else {
-                    group
-                };
-                let path = if call == "unnamed" {
-                    "/data/d"
-                } else {
-                    "/data/d/new"
-                };
-                assert!(e.on(number, path, arguments) >= 0, "{call}");
-                let seen = files.seen.lock().unwrap().clone();
-                let [(mode, uid, gid)] = seen[..] else {
-                    panic!("{call}: {seen:?}");
-                };
-                let found = (uid, gid, mode & 0o2000);
-                assert_eq!(
-                    found,
-                    (1000, group, bit),
-                    "{call} {directory:o} {later:?} {other}"
-                );
-            }
+            let all = vec![found; 5];
+            let made = agreed(member, directory, Some(later));
+            assert_eq!(made, all, "{member} {directory:o} {later:?}");
         }
     }
 }

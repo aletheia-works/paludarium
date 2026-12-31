@@ -18031,7 +18031,8 @@ fn landlock_before_open(
     if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
         return Ok(Some(crate::landlock::FS));
     }
-    let follow = flags & 0x20000 == 0;
+    let intent = crate::permissions::OpenIntent::of(flags);
+    let follow = intent.may_follow();
     let Some(target) = landlock_target(c, p, follow) else {
         return Ok(Some(crate::landlock::FS));
     };
@@ -18059,7 +18060,7 @@ fn landlock_before_open(
     }
     match found {
         // O_CREAT | O_EXCL on a file that is there is EEXIST first.
-        Some(_) if flags & 192 == 192 => Ok(None),
+        Some(_) if intent.makes_only() => Ok(None),
         Some(stat) => {
             let (read, write) = (
                 paludarium_host::fs::lets_read(flags),
@@ -18074,8 +18075,8 @@ fn landlock_before_open(
             }
             Ok(Some(rights))
         }
-        None if flags & 64 != 0 && !named => Ok(None),
-        None if flags & 64 != 0 => {
+        None if intent.create && !named => Ok(None),
+        None if intent.create => {
             let dir = target.parent();
             // A name in a file is ENOTDIR, which the open finds.
             if landlock_stat(c, &dir).is_none_or(|stat| stat.mode & 0o170000 == DIRECTORY) {
@@ -18120,7 +18121,9 @@ fn landlock_named(c: &Context<'_>, p: &Route) -> Option<(Route, Option<FileStat>
 }
 /// Landlock's check of an open that made the file at `p`.
 fn landlock_after_open(c: &Context<'_>, p: &Route, flags: u32) -> Result<u64, Errno> {
-    let Some(target) = landlock_target(c, p, flags & 0x20000 == 0) else {
+    let Some(target) =
+        landlock_target(c, p, crate::permissions::OpenIntent::of(flags).may_follow())
+    else {
         return Ok(crate::landlock::FS);
     };
     let Some(stat) = landlock_stat(c, &target) else {

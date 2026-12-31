@@ -263,9 +263,13 @@ impl Walks {
     /// mount the walk started on, whatever was mounted above it since. It is
     /// the step of a walk: what asks which directory holds a file, as a check
     /// that goes upwards does, takes [`Self::holder`], which enters no mount.
-    /// It knows no root of a process either: its caller stops there. None
-    /// for the root, and for a start that no directory here holds; unless the walk started there below what is mounted on
-    /// it since: the step stays at the root and goes on into that.
+    /// It knows no root of a process either: its caller stops there.
+    ///
+    /// None for the root, unless the walk started there below what is mounted
+    /// on it since: the step stays at the root and goes on into that. None
+    /// too for a start that is on a mount here which no directory holds, as
+    /// the root of a tree that was taken off. A start whose mount is not
+    /// here is walked by its text, and so is the step up from it.
     #[must_use]
     pub fn up(&self, place: &Route) -> Option<Route> {
         if place.path == b"/" {
@@ -281,15 +285,21 @@ impl Walks {
         if above.path.len() > at.len() {
             return Some(above);
         }
-        // Nothing holds the directory the walk started in where its mount
-        // is on none here, as the root of a tree that was taken off: the
-        // step stays there, and does not go by the text.
-        let (on, above) = match place.path == at {
-            true => self.0.above(on, at)?,
-            false => (on.clone(), at.to_vec()),
+        let held = match place.path == at {
+            true => self.0.above(on, at),
+            false => Some((on.clone(), at.to_vec())),
         };
-        let top = self.0.over(&on, &above).unwrap_or(on);
-        Some(Route::on(top, above))
+        match held {
+            Some((on, above)) => {
+                let top = self.0.over(&on, &above).unwrap_or(on);
+                Some(Route::on(top, above))
+            }
+            // The mount is here and no directory holds this one, as the
+            // root of a tree that was taken off: the step stays.
+            None if self.0.over(on, at).is_some() => None,
+            // The mount is not here: by the text, as the place is walked.
+            None => Some(above),
+        }
     }
     /// [`Route::normalized`], with each `..` leading where [`Self::up`] says.
     ///

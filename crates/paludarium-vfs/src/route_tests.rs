@@ -32,7 +32,15 @@ fn put(fs: &dyn FileSystem, path: &str, text: &str) {
 /// it: a bind mount of `/other`, or a mount in memory.
 fn covered(bind: bool) -> (Arc<NamespacedFs>, Route) {
     let base = MemFs::new();
-    for dir in ["/a", "/a/dir", "/a/dir/sub", "/other", "/other/sub"] {
+    let dirs = [
+        "/a",
+        "/a/dir",
+        "/a/dir/sub",
+        "/a/dir/sub/more",
+        "/other",
+        "/other/sub",
+    ];
+    for dir in dirs {
         base.mkdir(dir.as_bytes(), 0o755).unwrap();
     }
     for (path, text) in [
@@ -40,6 +48,7 @@ fn covered(bind: bool) -> (Arc<NamespacedFs>, Route) {
         ("/a/dir/both", "below"),
         ("/a/dir/own", "own"),
         ("/a/dir/sub/deep", "deep below"),
+        ("/a/dir/sub/more/far", "far below"),
         ("/other/both", "on top"),
         ("/other/cover", "cover"),
         ("/other/sub/deep", "deep on top"),
@@ -216,13 +225,32 @@ fn a_place_on_a_mount_that_is_not_here_is_walked_from_the_root() {
     let walks = Walks::new(fs);
     assert_eq!(text(&walks, &gone.join(b"both")).as_deref(), Some("below"));
     assert_eq!(text(&walks, &dir.join(b"both")).as_deref(), Some("below"));
-    // A step up from it stays: nothing here holds that directory.
-    assert_eq!(walks.up(&gone), None);
-    assert_eq!(
-        walks.normalized(&gone.join(b"../beside")).unwrap(),
-        gone.join(b"beside")
-    );
+    // A step up from it goes by the text too, to the file the walk finds.
+    let beside = gone.join(b"../beside");
+    assert_eq!(text(&walks, &beside).as_deref(), Some("beside"));
+    let dots = walks.normalized(&beside).unwrap();
+    assert_eq!(text(&walks, &dots).as_deref(), Some("beside"));
+    assert_eq!(walks.up(&gone), Some(Route::from_root(b"/a".to_vec())));
     assert_eq!(walks.up(&gone.join(b"sub/deep")), Some(gone.join(b"sub")));
+}
+
+/// A step up at the root of a tree that was taken off stays there: no
+/// directory holds it.
+#[test]
+fn a_step_up_at_the_root_of_a_detached_tree_stays() {
+    let (fs, _) = covered(true);
+    let admit = || Ok(Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>);
+    let (point, _pin) = fs
+        .clone_tree(b"/other", true, (false, false), admit)
+        .unwrap();
+    let walks = Walks::new(Arc::clone(&fs) as _);
+    let tree = Route::on(fs.held_mount(&point, true).unwrap(), point.clone());
+    assert_eq!(text(&walks, &tree.join(b"cover")).as_deref(), Some("cover"));
+    assert_eq!(walks.up(&tree), None);
+    assert_eq!(walks.up(&tree.join(b"sub")), Some(tree.clone()));
+    let dots = walks.normalized(&tree.join(b"sub/../../cover")).unwrap();
+    assert_eq!(dots, tree.join(b"cover"));
+    assert_eq!(text(&walks, &dots).as_deref(), Some("cover"));
 }
 
 #[test]
@@ -461,4 +489,117 @@ fn a_step_up_at_a_covered_root_goes_into_its_cover() {
         let at = walks.normalized(&root.join(dots)).unwrap();
         assert_eq!(text(&walks, &at).as_deref(), Some("cover"), "{dots:?}");
     }
+}
+
+/// A step up comes to where the walk itself comes by `..`, for each kind of
+/// place: the file found from what [`Walks::up`] gives (from the place itself
+/// where that is none) is the one found by the name after `..` from the place.
+#[test]
+fn a_step_up_comes_to_where_the_walk_does() {
+    fn same(walks: &Walks, what: &str, place: &Route, names: &[&str], found: &[Option<&str>]) {
+        let up = walks.up(place);
+        for (name, found) in names.iter().zip(found) {
+            let by_walk = text(walks, &place.join(format!("../{name}").as_bytes()));
+            let from = up.as_ref().unwrap_or(place);
+            let by_step = text(walks, &from.join(name.as_bytes()));
+            assert_eq!(by_step, by_walk, "{what}: {name}");
+            assert_eq!(by_walk.as_deref(), *found, "{what}: {name}");
+        }
+    }
+    for bind in [false, true] {
+        let (fs, dir) = covered(bind);
+        let walks = Walks::new(Arc::clone(&fs) as _);
+        let root = Route::on(fs.held_there(b"/").unwrap(), b"/".to_vec());
+        let top = Route::on(fs.held_mount(b"/a/dir", true).unwrap(), b"/a/dir".to_vec());
+        let plain = Route::from_root(b"/a/dir/sub".to_vec());
+        let on_top = [Some("on top"), Some("cover"), None];
+        let names = ["both", "cover", "own"];
+        same(&walks, "no start", &plain, &names, &on_top);
+        let more = dir.join(b"sub/more");
+        let inside = [Some("deep below"), Some("far below")];
+        same(
+            &walks,
+            "inside the start",
+            &more,
+            &["deep", "more/far"],
+            &inside,
+        );
+        same(&walks, "to the start", &dir.join(b"sub"), &names, &on_top);
+        let beside = ["beside", "dir/both", "dir/own"];
+        let above = [Some("beside"), Some("on top"), None];
+        same(&walks, "from the start", &dir, &beside, &above);
+        same(&walks, "from its cover", &top, &beside, &above);
+        let at_root = ["a/beside", "a/dir/both", "none"];
+        let there = [Some("beside"), Some("on top"), None];
+        same(&walks, "the root", &root, &at_root, &there);
+        same(
+            &walks,
+            "no start, the root",
+            &Route::from_root(b"/".to_vec()),
+            &at_root,
+            &there,
+        );
+
+        // A mount since on the directory above.
+        fs.mount(b"/a", tmpfs()).unwrap();
+        same(
+            &walks,
+            "to the start, below a later mount",
+            &dir.join(b"sub"),
+            &names,
+            &on_top,
+        );
+        same(
+            &walks,
+            "from the start, into a later mount",
+            &dir,
+            &beside,
+            &[None; 3],
+        );
+        same(
+            &walks,
+            "no start, below a later mount",
+            &plain,
+            &names,
+            &[None; 3],
+        );
+
+        // The root, covered since.
+        fs.bind(b"/other", b"/", false).unwrap();
+        let covers = ["cover", "both", "a/beside"];
+        same(
+            &walks,
+            "a covered root",
+            &root,
+            &covers,
+            &[Some("cover"), Some("on top"), None],
+        );
+
+        // A tree that was taken off, and a mount that is here no more.
+        let admit = || Ok(Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>);
+        let (point, _pin) = fs
+            .clone_tree(b"/other", true, (false, false), admit)
+            .unwrap();
+        let tree = Route::on(fs.held_mount(&point, true).unwrap(), point);
+        same(
+            &walks,
+            "a detached root",
+            &tree,
+            &covers,
+            &[Some("cover"), Some("on top"), None],
+        );
+    }
+    let (fs, _) = covered(true);
+    let on = fs.held_mount(b"/a/dir", true).unwrap();
+    let gone = Route::on(on, b"/a/dir".to_vec());
+    fs.umount(fs.mount_id(b"/a/dir"), false).unwrap();
+    let walks = Walks::new(fs);
+    let names = ["beside", "dir/both", "dir/cover"];
+    same(
+        &walks,
+        "a mount not here",
+        &gone,
+        &names,
+        &[Some("beside"), Some("below"), None],
+    );
 }

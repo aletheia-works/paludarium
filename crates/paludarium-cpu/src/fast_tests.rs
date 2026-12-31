@@ -638,8 +638,9 @@ fn every_form_does_what_the_interpreter_does() {
             let mut data: Vec<u8> = (0..DATA_LEN).map(|_| random.next() as u8).collect();
             // A word of random bytes is seldom a canonical address, so a
             // `jmp`, `call` or `ret` that takes its target from them mostly
-            // faults; one round in four has such a word where a RIP-relative
-            // operand reads (`DATA + 6`), and one in four is all ones, a
+            // faults; one round in four has such a word at `DATA + 6`,
+            // where the RIP-relative operand of an instruction of six bytes
+            // reads, as `ff 25` is, and one in four is all ones, a
             // canonical address wherever it is read.
             match round % 4 {
                 1 => {

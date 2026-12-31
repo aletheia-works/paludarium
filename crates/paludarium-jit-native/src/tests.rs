@@ -631,9 +631,11 @@ fn warm(mem: &AddressSpace) {
 
 /// The data of a round: random bytes. A word of them is seldom a canonical
 /// address, so a `jmp`, `call` or `ret` that takes its target from them
-/// mostly faults; one round in four has such a word where a RIP-relative
-/// operand of the first instruction reads (`DATA + 6`), and one in four is
-/// all ones, a canonical address wherever it is read.
+/// mostly faults; one round in four has such a word at `DATA + 6`, where
+/// the RIP-relative operand of a first instruction of six bytes reads, as
+/// `ff 25` is, and one in four is all ones, a canonical address wherever it
+/// is read. [`compare`] fills the slots in four rounds of eight, so that
+/// each kind of data is met with them filled and not.
 fn data(random: &mut Random, round: usize) -> Vec<u8> {
     let mut data: Vec<u8> = (0..DATA_LEN).map(|_| random.next() as u8).collect();
     match round % 4 {
@@ -647,8 +649,8 @@ fn data(random: &mut Random, round: usize) -> Vec<u8> {
     data
 }
 
-/// Runs `code` compiled and in the interpreter from random states, every
-/// other one with the slots of the pages filled ([`warm`]).
+/// Runs `code` compiled and in the interpreter from random states, four
+/// rounds of eight with the slots of the pages filled ([`warm`]).
 fn compare(compiler: &NativeCompiler, code: &[u8], random: &mut Random, rounds: usize) -> usize {
     let forms = forms(code);
     let compiled = compiler
@@ -659,7 +661,7 @@ fn compare(compiler: &NativeCompiler, code: &[u8], random: &mut Random, rounds: 
         let data = data(random, round);
         let before = state(random);
         let (fast_memory, slow_memory) = (space(code, &data), space(code, &data));
-        if round % 2 == 0 {
+        if (round / 4).is_multiple_of(2) {
             warm(&fast_memory);
         }
         let generation = fast_memory.code_generation_cached();

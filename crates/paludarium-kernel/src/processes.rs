@@ -7699,7 +7699,8 @@ impl Kernel {
         // Linux decides from the IDs before exec, then installs the new ones
         // as a change of credentials (`commit_creds`). A program the thread
         // may not read runs as dumpable as `fs.suid_dumpable` says
-        // (`would_dump`), and so does one of other IDs.
+        // (`would_dump`), and so does one of other IDs or with a permitted
+        // capability the thread did not have.
         let changed = old.resets_dumpable(&credentials);
         let dumpable = old.euid == old.uid && old.egid == old.gid && unread.is_empty() && !changed;
         self.processes.executed_as(

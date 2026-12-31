@@ -909,7 +909,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   受け取る root のモード 0644 のファイルです（`proc_dointvec_minmax`、それ以外は
   `EINVAL`）。Linux の `commit_creds` と `begin_new_exec` と同じく、実効 ID か
   ファイルシステム用の ID が変わったあと、ケーパビリティが増える変更（ユーザー名前空間への
-  `setns` を含みます）のあと、読めないプログラムや ID の違う `execve`、許可された
+  `setns` は、その名前空間がスレッド自身の名前空間の下に、その実効ユーザーがそこで作った
+  名前空間を通してつながっていないときだけ、これに当たります）のあと、読めないプログラムや ID の違う `execve`、許可された
   ケーパビリティが増える `execve` のあとに、プロセスがどれだけダンプできるかを決めます。0 ならダンプできず、1 なら
   でき、2 なら root としてだけできます（`SUID_DUMP_ROOT`）。2 は `PR_GET_DUMPABLE`
   が 2 と返し、ほかの確認はすべてダンプできないものとして扱います。`/proc` の
@@ -5371,8 +5372,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `pagemap`、`wchan`、`sched`、`schedstat`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
   `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`patch_state`、`arch_status`、`ksm_merging_pages`、`ksm_stat`、`autogroup`、`timens_offsets`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
-  プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えてから
-  `PR_SET_DUMPABLE` まで）root です。この root は、そのプログラムが動くユーザー名前空間の
+  プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えるか
+  ケーパビリティが増えてから `PR_SET_DUMPABLE` まで）root です。この root は、そのプログラムが動くユーザー名前空間の
   root で、その名前空間が root を対応づけていなければ最初の名前空間の root です。終わったタスクでも同じです。ディレクトリ、`task`、`fdinfo`（0555）はどちらでも
   プロセスのもので、`/proc/self` そのものは root のものです。`stat` は
   その持ち主とモード（`environ`、`auxv`、`pagemap`、`io`、`personality`、`syscall` は 0400、`comm` は 0644、`mem` は 0600、
@@ -7137,7 +7138,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   終わったスレッドは、開いたイベントの持ち主でなくなります（`perf_event_exit_task`）。それを
   数えるイベントは Linux の `EXIT` の状態になり、数えなくなり、最後の数と時間は読めるまま残り、
   グループに残り、新しいグループを率いられません（`ENODEV`）。プロセスがユーザーとしては
-  ダンプできなくなる `execve`（セット ID のプログラムや、実 ID と実効 ID が違うとき）も、
+  ダンプできなくなる `execve`（セット ID のプログラム、実 ID と実効 ID が違うとき、
+  持っていなかった許可されたケーパビリティを得るとき）も、
   `begin_new_exec` が新しい資格情報を入れた後に `perf_event_exit_task` を呼ぶのと同じく、
   そうします。スレッドを数えるイベントは、新しいプログラムの `PERF_RECORD_COMM`、次に
   `PERF_RECORD_EXIT` を受け取って切断され（`POLLHUP`）、新しいプログラムのマッピングは

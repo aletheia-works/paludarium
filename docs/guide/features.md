@@ -1069,8 +1069,10 @@ kernel.
 - `/proc/sys/fs/suid_dumpable` (0 at first) is the machine's, a root's file
   of mode 0644 that takes an `int` from 0 to 2 (`proc_dointvec_minmax`,
   `EINVAL` otherwise): how dumpable a process is after a change of its
-  effective or filesystem IDs or one that gains a capability (a `setns`
-  into a user namespace among them), and after an `execve` of a program it
+  effective or filesystem IDs or one that gains a capability (which a
+  `setns` into a user namespace is only when that namespace is not below
+  the thread's own through one its effective user made there), and after
+  an `execve` of a program it
   may not read, of other IDs or that gains a permitted capability, as
   Linux's `commit_creds` and `begin_new_exec` set it. 0 leaves it undumpable, 1 dumpable, and 2 dumpable only as root
   (`SUID_DUMP_ROOT`), which `PR_GET_DUMPABLE` reports as 2 and every other
@@ -6387,7 +6389,8 @@ kernel.
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
   `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `patch_state`, `arch_status`, `ksm_merging_pages`, `ksm_stat`, `autogroup`, `timens_offsets`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
   effective user and group, or by root once it is not dumpable (after a
-  change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
+  change of its IDs or one that gains a capability, until
+  `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
   one's where that namespace maps no root, also once it has ended; the directory, `task` and `fdinfo` (0555) are the process's
   either way, and `/proc/self` itself is root's. `stat` shows that owner and
@@ -8522,7 +8525,8 @@ kernel.
   `EXIT` state: they count no more, keep their last count and times to be
   read, stay in their group and lead no new group (`ENODEV`). So does an
   `execve` that leaves the process not dumpable by its user (a set-ID
-  program, or real and effective IDs that differ), as `begin_new_exec` runs
+  program, real and effective IDs that differ, or a permitted capability
+  the process did not have), as `begin_new_exec` runs
   `perf_event_exit_task` once the new credentials are in place: the events
   that count the thread take the new program's `PERF_RECORD_COMM`, then its
   `PERF_RECORD_EXIT`, and are hung up (`POLLHUP`), and none of the new

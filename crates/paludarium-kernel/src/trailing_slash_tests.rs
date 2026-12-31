@@ -412,28 +412,112 @@ fn dev_makes_no_name_with_a_slash_or_too_long() {
     }
 }
 
-/// A new name behind a directory the caller may not search is left to the
-/// walk, which has `EACCES` for it: through a link to `/dev` and one to
-/// `/dev/mqueue`, the calls answer as they did.
+/// The way to a new name is searched before anything behind it answers: a
+/// call that makes a name gives `EACCES` for a directory on the way that
+/// the caller may not search, whatever the name is and wherever the way
+/// leads, written from the root or from a descriptor. An open already did.
 #[test]
-fn a_way_that_is_not_searched_comes_before_a_new_name() {
-    const EXDEV: i64 = -18;
+fn a_way_that_is_not_searched_answers_for_every_new_name() {
     let long = "n".repeat(256);
     let mut e = Env::new();
     e.directory("/tmp/priv", 0o700, 0);
-    assert_eq!(e.two(SYMLINK, "/dev", "/tmp/priv/l"), 0);
-    assert_eq!(e.two(SYMLINK, "/dev/mqueue", "/tmp/priv/q"), 0);
-    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
-    for (path, made, linked) in [
-        ("/tmp/priv/l/new/".to_owned(), EACCES, EXDEV),
-        (format!("/tmp/priv/l/{long}"), EACCES, EXDEV),
-        ("/tmp/priv/q/new/".to_owned(), EPERM, EXDEV),
+    e.directory("/tmp/priv/plain", 0o777, 0);
+    for (to, link) in [
+        ("/dev", "/tmp/priv/dev"),
+        ("/dev/mqueue", "/tmp/priv/queues"),
     ] {
-        let at = e.put(8, &path);
-        let target = e.put(1, "x");
-        let from = e.put(0, "/tmp/m/f");
-        assert_eq!(e.call(SYMLINK, [target, at, 0, 0, 0]), made, "{path}");
-        assert_eq!(e.call(133, [at, 0o010644, 0, 0, 0]), made, "{path}");
-        assert_eq!(e.call(86, [from, at, 0, 0, 0]), linked, "{path}");
+        assert_eq!(e.two(SYMLINK, to, link), 0);
+    }
+    assert_eq!(e.two(SYMLINK, "/proc", "/tmp/priv/proc"), 0);
+    let queue = e.put(8, "/dev/mqueue/there");
+    assert_eq!(e.call(133, [queue, 0o100644, 0, 0, 0]), 0);
+    let closed = e.put(8, "/tmp/priv");
+    let fd = e.call(2, [closed, 0o200000 | 0o10000000, 0, 0, 0]);
+    assert!(fd >= 0);
+    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+    let mut wrong = Vec::new();
+    for dir in ["dev", "queues", "proc", "plain"] {
+        for name in [
+            "null",
+            "there",
+            "self",
+            "new",
+            "new/",
+            ".",
+            "..",
+            long.as_str(),
+        ] {
+            let path = format!("/tmp/priv/{dir}/{name}");
+            let at = e.put(8, &path);
+            let (target, from) = (e.put(1, "x"), e.put(0, "/tmp/m/f"));
+            let mut answers = vec![
+                e.call(MKDIR, [at, 0o755, 0, 0, 0]),
+                e.call(133, [at, 0o100644, 0, 0, 0]),
+                e.call(133, [at, 0o010644, 0, 0, 0]),
+                e.call(SYMLINK, [target, at, 0, 0, 0]),
+                e.call(86, [from, at, 0, 0, 0]),
+                e.call(2, [at, 0o100, 0o644, 0, 0]),
+                e.call(2, [at, 0, 0, 0, 0]),
+            ];
+            let rel = e.put(8, &path["/tmp/priv/".len()..]);
+            let fd = fd as u64;
+            answers.extend([
+                e.call(258, [fd, rel, 0o755, 0, 0]),
+                e.call(259, [fd, rel, 0o010644, 0, 0]),
+                e.call(266, [target, fd, rel, 0, 0]),
+                e.call(265, [(-100i64) as u64, from, fd, rel, 0]),
+            ]);
+            if answers.iter().any(|&answer| answer != EACCES) {
+                let shown = &path[..path.len().min(28)];
+                wrong.push(format!("{shown}: {answers:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // An old name that is not there still comes before the new name's way.
+    let (old, new) = (
+        e.put(0, "/tmp/m/missing"),
+        e.put(8, "/tmp/priv/queues/there"),
+    );
+    assert_eq!(e.call(86, [old, new, 0, 0, 0]), ENOENT);
+}
+
+/// Where a new name in `/dev` or `/dev/mqueue` is left to the call as it
+/// was: a `/dev` that is read-only, a `/dev` the caller may not search
+/// (`EACCES`), and a `link` from one of the kernel's names. The answers of
+/// the first and the last are the ones the calls had, which Linux was not
+/// asked for.
+#[test]
+fn a_new_name_in_dev_is_left_alone_where_the_call_stops_earlier() {
+    const EXDEV: i64 = -18;
+    let long = "n".repeat(256);
+    let mut e = Env::new();
+    let (old, new) = (
+        e.put(0, "/dev/null"),
+        e.put(8, &format!("/dev/mqueue/{long}")),
+    );
+    assert_eq!(e.call(86, [old, new, 0, 0, 0]), EXDEV);
+    assert_eq!(e.mount("/dev", MS_RDONLY_REMOUNT_BIND), 0);
+    for path in [format!("/dev/{long}"), "/dev/new/".to_owned()] {
+        let (at, target) = (e.put(8, &path), e.put(1, "x"));
+        assert_eq!(
+            e.call(133, [at, 0o010644, 0, 0, 0]),
+            if path.ends_with('/') { ENOENT } else { EROFS },
+            "{path}"
+        );
+        assert_eq!(e.call(SYMLINK, [target, at, 0, 0, 0]), EROFS, "{path}");
+    }
+    let mut e = Env::new();
+    assert_eq!(e.on(CHMOD, "/dev", [0o700, 0]), 0);
+    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+    for path in [
+        format!("/dev/mqueue/{long}"),
+        "/dev/mqueue/new/".to_owned(),
+        format!("/dev/{long}"),
+    ] {
+        let (at, target, from) = (e.put(8, &path), e.put(1, "x"), e.put(0, "/tmp/m/f"));
+        assert_eq!(e.call(133, [at, 0o010644, 0, 0, 0]), EACCES, "{path}");
+        assert_eq!(e.call(SYMLINK, [target, at, 0, 0, 0]), EACCES, "{path}");
+        assert_eq!(e.call(86, [from, at, 0, 0, 0]), EACCES, "{path}");
     }
 }

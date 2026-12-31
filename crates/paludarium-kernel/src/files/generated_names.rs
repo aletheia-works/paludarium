@@ -413,6 +413,12 @@ pub(crate) enum New {
     Other,
 }
 
+/// Whether `raw`, which leads to `p`, names a directory the kernel
+/// generates or a name in one: what [`make`] and [`link_to`] answer for.
+pub(crate) fn holds(raw: &[u8], p: &[u8]) -> bool {
+    top(raw, p).is_some() || name(raw, p).is_some()
+}
+
 /// `mkdir`, `mknod` and `symlink` (of a `new` name) of the name
 /// `raw` resolves to at `p`, when it is in a generated directory: Linux's
 /// error. None for a name elsewhere, or one in `/dev` the kernel does not

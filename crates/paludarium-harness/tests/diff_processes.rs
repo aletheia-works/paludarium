@@ -1303,6 +1303,8 @@ mod linux {
         multicast_groups6 => ("multicast-groups6", "multicast-groups6", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         multicast_sources => ("multicast-sources", "multicast-sources", root),
+        // Closes a directory to another user and asks as that user.
+        names_behind => ("names-behind", "names-behind", root),
         // Makes names in /dev and asks as another user, which root does.
         names_not_there => ("names-not-there", "names-not-there", root),
         // Mounts a BPF file system and pins a map, which need CAP_SYS_ADMIN.

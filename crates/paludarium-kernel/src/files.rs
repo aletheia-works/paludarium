@@ -6504,6 +6504,11 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         }
         let new_name = queue_name(&named_parent_through(c, new_dir, new_raw.clone())?);
         if old_name.is_some() || new_name.is_some() {
+            // The old name is looked up before the new one's way is asked.
+            if !way_searched(c, new_dir, &new_raw) {
+                link_old_there(c, (old_dir, &old_raw, follow), old_name.as_deref())?;
+                return Err(Errno::EACCES);
+            }
             return link_queue(
                 c,
                 (old_dir, old_raw, follow),
@@ -6519,7 +6524,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         let d = *c.files.starting_descriptor(old_dir)?;
         if crate::mqueue::is_queue(&*d.file) {
             let new_raw = name_path(c, new_ptr)?;
-            let new = named_parent_through(c, new_dir, new_raw.clone())?;
+            let new = linked_parent_through(c, new_dir, &new_raw)?;
             let name = queue_name(&new);
             match &name {
                 Some(name) if crate::mqueue::mounted_there(c, name)? => {
@@ -6580,7 +6585,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         }
     };
     let new_raw = name_path(c, new_ptr)?;
-    let new = named_parent_through(c, new_dir, new_raw.clone())?;
+    let new = linked_parent_through(c, new_dir, &new_raw)?;
     if let Followed::Path { path, .. } = &target
         && let Some(found) = generated_names::link_from(c, &old_raw, path, follow)
     {
@@ -12451,7 +12456,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (a[0], name_path(c, a[1])?, a[2])
             };
             queue_long(c, dir, &raw)?;
-            let p = named_parent_through(c, dir, raw.clone())?;
+            let p = new_parent_through(c, dir, &raw)?;
             let queue = queue_new(c, (dir, &raw), &p, true)?;
             if queue_root(&p) {
                 return Err(Errno::EEXIST);
@@ -12563,7 +12568,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (a[1], name_path(c, a[2])?)
             };
             queue_long(c, dir, &raw)?;
-            let p = named_parent_through(c, dir, raw.clone())?;
+            let p = new_parent_through(c, dir, &raw)?;
             let queue = queue_new(c, (dir, &raw), &p, false)?;
             if queue_root(&p) {
                 return Err(Errno::EEXIST);
@@ -19656,6 +19661,28 @@ fn way_searched(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
     let searched = crate::permissions::search(c, &c.process.credentials, dir, raw, false);
     !matches!(searched, Err(Errno::EACCES))
 }
+/// [`named_parent_through`] for a call that makes the name `raw` from
+/// `dir`: a name in a directory the kernel generates, or in `/dev/mqueue`,
+/// is answered by what is there, so the way to it is searched first
+/// (`EACCES`), as the walk of any other name is by the call that makes it.
+fn new_parent_through(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Errno> {
+    let p = named_parent_through(c, dir, raw.to_vec())?;
+    // A name no directory can hold is in `/dev/mqueue` as it is written.
+    let queues = queue_root(&p) || queue_name(&p).is_some() || p.starts_with(b"/dev/mqueue/");
+    if (queues || generated_names::holds(raw, &p)) && !way_searched(c, dir, raw) {
+        return Err(Errno::EACCES);
+    }
+    Ok(p)
+}
+/// [`named_parent_through`] for a `link`'s new name `raw` from `dir`, whose
+/// way is searched (`EACCES`) before anything is asked of the name.
+fn linked_parent_through(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Errno> {
+    let p = named_parent_through(c, dir, raw.to_vec())?;
+    if !way_searched(c, dir, raw) {
+        return Err(Errno::EACCES);
+    }
+    Ok(p)
+}
 /// A path `raw` from `dir`, as written, whose first name in `/dev/mqueue` no
 /// directory can hold: `ENAMETOOLONG` from the root's lookup, once the root
 /// is searched (`EACCES`), whatever is written after the name, where the
@@ -19974,7 +20001,7 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
     let (raw, p) = jumped(
         raw,
         |raw| through_to_name(c, raw),
-        |raw| named_parent_through(c, AT_FDCWD, raw.to_vec()),
+        |raw| new_parent_through(c, AT_FDCWD, raw),
     )?;
     let queue = queue_new(c, (AT_FDCWD, &raw), &p, false)?;
     if queue_root(&p) {
@@ -21905,7 +21932,7 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         0 | 0o100000 | 0o010000 | 0o140000 | 0o020000 | 0o060000
     ) {
         queue_long(c, dir, raw)?;
-        let p = named_parent_through(c, dir, raw.to_vec())?;
+        let p = new_parent_through(c, dir, raw)?;
         let queue = queue_new(c, (dir, raw), &p, false)?;
         if queue_root(&p) {
             return Err(Errno::EEXIST);

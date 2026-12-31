@@ -6547,8 +6547,11 @@ kernel.
   write the directory and before the `EXDEV` of a `link` from a file of
   another mount. A `link` is answered so from a file that is no queue and
   none of the kernel's in `/proc` or `/dev`, and in `/dev` itself the calls
-  only for a path written without a `..`, on a way the caller may search,
-  with `/dev` not read-only; the rest answer as they did before.
+  only for a path written without a `..`, with `/dev` not read-only; the
+  rest answer as they did before. A directory on the way to the name that
+  the caller may not search comes before all of it (`EACCES`), for any name
+  in a directory the kernel generates or in `/dev/mqueue`, and for a
+  `link`'s new name anywhere once its old name is found.
 
 - Slashes at the end of a path, or of the text of the symbolic link it ends
   at, ask for a directory, however many there are: a file there is

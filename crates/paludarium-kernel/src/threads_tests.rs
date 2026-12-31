@@ -3454,21 +3454,45 @@ fn a_timers_signal_is_not_one_with_the_leaders_own() {
     group.expire_due(10);
     assert_eq!(group.status(), Some(ExitStatus::Signaled(14)));
 }
-/// Two timers that send one thread the same signal are each queued, and the
-/// first that finds none of its number pending for the thread decides: it
-/// ends the process if the thread leaves it open, and with it blocked
-/// neither does, at this expiry or at the next.
+/// Two timers for one thread that one look finds run out are each decided as
+/// if alone, before either is queued: a handled signal, though its timer
+/// comes first, does not keep the other's fatal one from ending the process.
+/// Nor does one of the same number, which the first decides.
 #[test]
-fn two_timers_of_one_number_for_one_thread_are_decided_once() {
-    for blocked in [false, true] {
-        let (group, threads) = sleepers(&[1]);
-        let tif = threads[0].0.tif();
-        if blocked {
-            tif.set_blocked(signals::bit(12));
-        }
-        for (deadline, interval) in [(9, 10), (10, 10)] {
+fn a_threads_fatal_timer_signal_ends_its_process_beside_a_handled_one() {
+    for first in [10, 15] {
+        let (group, _threads) = sleepers(&[1]);
+        group.set_action(
+            10,
+            SignalAction {
+                handler: 0x1000,
+                ..SignalAction::default()
+            },
+        );
+        for (signal, deadline) in [(first, 10), (15, 9)] {
             let timer = crate::timers::PosixTimer {
-                signal: Some(12),
+                signal: Some(signal),
+                thread: Some(crate::processes::TaskRef::test(1, 1)),
+                deadline: Some(deadline),
+                ..crate::timers::PosixTimer::default()
+            };
+            group.timers.lock().unwrap().create(timer).unwrap();
+        }
+        group.expire_due(10);
+        assert_eq!(group.status(), Some(ExitStatus::Signaled(15)), "{first}");
+    }
+}
+/// A thread's periodic timer's stop signal that runs out in one look with a
+/// timer's SIGCONT is queued after the SIGCONT takes the stop signals away:
+/// the thread takes it away as it catches up, and hands it over to be kept
+/// aside for its timer. So is a SIGCONT beside a stop signal.
+#[test]
+fn a_threads_timer_signal_is_queued_after_what_takes_it_away() {
+    for (first, last) in [(20, 18), (18, 20)] {
+        let (group, mut threads) = sleepers(&[1]);
+        for (signal, deadline, interval) in [(first, 9, 10), (last, 10, 0)] {
+            let timer = crate::timers::PosixTimer {
+                signal: Some(signal),
                 thread: Some(crate::processes::TaskRef::test(1, 1)),
                 deadline: Some(deadline),
                 interval,
@@ -3477,14 +3501,12 @@ fn two_timers_of_one_number_for_one_thread_are_decided_once() {
             group.timers.lock().unwrap().create(timer).unwrap();
         }
         group.expire_due(10);
-        let ended = (!blocked).then_some(ExitStatus::Signaled(12));
-        assert_eq!(group.status(), ended, "{blocked}");
-        if blocked {
-            assert_eq!(group.own_pending(1), signals::bit(12));
-            tif.set_blocked(0);
-            group.expire_due(20);
-            assert_eq!(group.status(), None, "open at the next expiry");
-        }
+        let (inbox, state) = &mut threads[0];
+        inbox.drain(state);
+        assert_eq!(group.own_pending(1) & signals::bit(first), 0, "{first}");
+        // What was kept aside comes back as the signal is asked for again.
+        group.unignore_timers(first, None);
+        assert_ne!(group.own_pending(1) & signals::bit(first), 0, "{first}");
     }
 }
 /// The init of a nested PID namespace drops the SIGKILL and the SIGSTOP of a

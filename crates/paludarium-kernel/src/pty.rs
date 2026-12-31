@@ -1313,7 +1313,8 @@ pub(crate) struct Devpts {
     terminals: Mutex<BTreeMap<u32, Weak<Terminal>>>,
     /// What the machine has one of, whichever devpts a terminal is of. The
     /// machine's own devpts alone keeps it (`_shared`): the file the console
-    /// goes to keeps its terminal, and through it the devpts that is of.
+    /// goes to is a slave, which keeps the devpts `mount` made that it is of
+    /// (`Slave::_devpts`).
     all: Weak<All>,
     _shared: Option<Arc<All>>,
 }

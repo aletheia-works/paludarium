@@ -482,7 +482,8 @@ fn a_mount_of_one_file_of_a_devpts_is_a_place_of_it() {
 }
 
 /// A master opened through the link of a directory's descriptor. In the
-/// machine's own devpts it is as it was before a devpts could be mounted;
+/// machine's own devpts it is as it was before a devpts could be mounted
+/// (its `umount2` is the emulator's answer, not compared with Linux);
 /// in one `mount` made no place is noted for it, so its slave has no name
 /// (Linux 7.4 opens it; in `limitations.md`).
 #[test]
@@ -495,9 +496,7 @@ fn a_master_opened_through_a_directory_link() {
     assert_eq!(peer(&mut e, m), format!("/dev/pts/{n}"));
     let at = e.put(1, "/dev/pts");
     assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), EINVAL);
-    if devpts(&mut e, "/a", "") != 0 {
-        return;
-    }
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
     let dir = e.on(OPEN, "/a", [DIRECTORY, 0]);
     let m = master(&mut e, &format!("/proc/self/fd/{dir}/ptmx"));
     assert!(m >= 0, "{m}");
@@ -522,4 +521,60 @@ fn what_all_devpts_share_goes_with_the_machine() {
     assert!(shared.upgrade().is_some());
     drop(e);
     assert!(shared.upgrade().is_none());
+}
+
+/// A devpts has no name below one of its files or below a name it does not
+/// have, whatever else is mounted.
+#[test]
+fn a_devpts_has_no_names_but_its_own() {
+    let mut e = Env::new();
+    let at = e.put(1, "/a");
+    for _ in 0..39 {
+        assert_eq!(devpts(&mut e, "/a", ""), 0);
+        assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), 0);
+    }
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    let dir = e.on(OPEN, "/a", [DIRECTORY, 0]);
+    let at_fdcwd = (-100i64) as u64;
+    for _ in 0..60 {
+        let from = e.put(0, "/tmp/m");
+        let tree = e.call(OPEN_TREE, [at_fdcwd, from, 1, 0, 0]);
+        assert!(tree >= 0, "{tree}");
+    }
+    for name in ["d/g", "f", "d"] {
+        let found = e.on(OPEN, &format!("/proc/self/fd/{dir}/{name}"), [O_PATH, 0]);
+        assert_eq!(found, ENOENT, "{name}");
+    }
+}
+
+/// A file of the machine's own devpts opened through the link of a
+/// directory's descriptor is on its device and reads as its name, as before
+/// a devpts could be mounted. In a devpts `mount` made such a file has no
+/// place noted (`limitations.md`). Not compared with Linux.
+#[test]
+fn a_file_of_the_machines_devpts_opened_through_a_directory_link() {
+    let mut e = Env::new();
+    let dir = e.on(OPEN, "/dev/pts", [DIRECTORY, 0]);
+    let m = master(&mut e, "/dev/pts/ptmx");
+    let n = number(&mut e, m);
+    let on = device(&mut e, "/dev/pts/ptmx");
+    for (name, flags) in [
+        ("ptmx", O_PATH),
+        (&n.to_string()[..], O_PATH),
+        (".", DIRECTORY),
+    ] {
+        let fd = e.on(OPEN, &format!("/proc/self/fd/{dir}/{name}"), [flags, 0]);
+        assert!(fd >= 0, "{name}: {fd}");
+        assert_eq!(e.call(FSTAT, [fd as u64, OUT, 0, 0, 0]), 0);
+        assert_eq!(e.m.read_u64(GuestAddr(OUT)).unwrap(), on, "{name}");
+        let shown = link(&mut e, &format!("/proc/self/fd/{fd}"));
+        let named = if name == "." {
+            "/dev/pts".to_owned()
+        } else {
+            format!("/dev/pts/{name}")
+        };
+        assert_eq!(shown, named);
+    }
+    let at = e.put(1, "/dev/pts");
+    assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), EINVAL);
 }

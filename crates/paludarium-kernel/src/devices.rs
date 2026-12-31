@@ -80,16 +80,20 @@ fn inode(entry: Entry) -> u64 {
 }
 /// Where the machine's own devpts is.
 const PTS: &[u8] = b"/dev/pts";
+/// What the name of the root of a devpts `mount` made starts with, below
+/// [`PTS`], before its number.
+const MADE: &[u8] = b"/\0p";
 /// The root of the devpts file system `mount` made as the one with the
 /// number `made` (0 is the machine's own, `/dev/pts`), as the kernel names
 /// it: a path no program can name, since a name it gives ends at its first
 /// NUL, and a name the kernel walks may only start with one
-/// ([`paludarium_vfs::normalize_path`]). The files of that file system are
-/// below it, by their names.
+/// ([`paludarium_vfs::normalize_path`]). The letter after the NUL keeps it
+/// apart from the root of a detached tree of mounts, which is a NUL and a
+/// number alone. The files of that file system are below it, by their names.
 pub(crate) fn pts_root(made: u64) -> Vec<u8> {
     match made {
         0 => PTS.to_vec(),
-        made => [PTS, b"/\0", made.to_string().as_bytes()].concat(),
+        made => [PTS, MADE, made.to_string().as_bytes()].concat(),
     }
 }
 /// The number of the devpts `mount` made that `path` is in
@@ -97,7 +101,7 @@ pub(crate) fn pts_root(made: u64) -> Vec<u8> {
 /// root itself); `None` for a path anywhere else, the machine's own
 /// `/dev/pts` too.
 pub(crate) fn pts_made(path: &[u8]) -> Option<(u64, &[u8])> {
-    let named = path.strip_prefix(PTS)?.strip_prefix(b"/\0")?;
+    let named = path.strip_prefix(PTS)?.strip_prefix(MADE)?;
     let digits = named.iter().take_while(|b| b.is_ascii_digit()).count();
     let rest = &named[digits..];
     if !rest.is_empty() && rest[0] != b'/' {

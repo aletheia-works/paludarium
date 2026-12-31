@@ -1947,8 +1947,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マウントを切り離したあとも、開いているそのディレクトリは名前を並べますが、`openat` など
   そのディレクトリの記述子を受け取る呼び出しは何も見つけません（`ENOENT`。Linux は開きます。
   実装中）。`mount` が作った devpts の中で、ディレクトリの記述子のリンク越し
-  （`/proc/self/fd/N/ptmx`）に開いたマスターは、`TIOCGPTPEER` が `ENOENT` になり、マウントを
-  使用中にもしません。Linux は端末を開きます。
+  （`/proc/self/fd/N/ptmx`）に開いたファイルは、場所が記録されません。マスターは
+  `TIOCGPTPEER` が `ENOENT` になります（Linux は端末を開きます）。そのファイルはマウントを
+  使用中にせず、`fstat` は `/dev/pts` の devpts のデバイスを返し、`/proc/self/fd` のリンクは
+  devpts の根からの名前だけを示します（実装中）。
   端末の組は、すべての devpts を合わせて 4096 までで、最初のマウント名前空間以外からマウントした
   devpts はそのうち 1024 を残します。Linux の `kernel.pty.max` と `kernel.pty.reserve` の初めの値
   です（測っていません）。

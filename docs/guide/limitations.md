@@ -2471,10 +2471,12 @@ still follow 7.0 and are moving to master
   unit test has it. Once its mount is detached, an open directory of it still lists
   its names, but `openat` and the other calls that take that directory's
   descriptor find none (`ENOENT`), where Linux opens them (in progress). A
-  master opened through the link of a directory's descriptor
-  (`/proc/self/fd/N/ptmx`) in a devpts `mount` made gets `ENOENT` from
-  `TIOCGPTPEER` and does not keep the mount in use, where Linux opens its
-  terminal. All devpts together have 4096 pairs, of which one mounted
+  file opened through the link of a directory's descriptor
+  (`/proc/self/fd/N/ptmx`) in a devpts `mount` made has no place noted: a
+  master gets `ENOENT` from `TIOCGPTPEER`, where Linux opens its terminal;
+  the file does not keep the mount in use, `fstat` of it gives the device of
+  the devpts on `/dev/pts`, and its link in `/proc/self/fd` reads as its name
+  from the devpts's root alone (in progress). All devpts together have 4096 pairs, of which one mounted
   from another mount namespace than the first leaves 1024, as Linux's
   `kernel.pty.max` and `kernel.pty.reserve` start (not measured). A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks

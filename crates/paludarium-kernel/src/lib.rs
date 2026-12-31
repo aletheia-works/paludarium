@@ -20,6 +20,8 @@ mod attribute_kinds_tests;
 mod attribute_settings_tests;
 mod aux_clocks;
 mod coredump;
+#[cfg(test)]
+mod covered_start_tests;
 mod cpuinfo;
 mod cpus;
 mod credentials;

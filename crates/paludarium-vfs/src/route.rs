@@ -274,6 +274,13 @@ impl<F: OfFiles> Walks<F> {
             None => call(fs, &route.path),
         }
     }
+    /// Whether another mount covers the directory `place` on the mount of
+    /// unique ID `on`, or a directory above it there
+    /// ([`FileSystem::covered_there`]).
+    #[must_use]
+    pub fn covered(&self, on: u64, place: &[u8]) -> bool {
+        self.0.files().covered_there(on, place).is_some()
+    }
     /// The root that a `..` stays at, a path from the machine's.
     #[must_use]
     pub fn root(&self) -> &[u8] {

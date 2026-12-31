@@ -2129,6 +2129,38 @@ pub struct NamespacedFs {
     /// The writer that allows changes ([`FileSystem::allowed_by`]).
     allowed: Option<MountPin>,
 }
+/// The mount of unique ID `on`, where another covers `place` or a directory
+/// above it.
+fn covered_start(entries: &[Entry], on: u64, place: &[u8]) -> Option<HeldMount> {
+    // A name's length tells of most mounts that they are not above the
+    // place, without a look at the name.
+    let ends = |at: usize| at <= 1 || at == place.len() || place.get(at) == Some(&b'/');
+    let above = |e: &&Entry| !e.hidden && ends(e.point.len()) && within(place, &e.point);
+    let on = entries
+        .iter()
+        .filter(above)
+        .find(|e| e.token.unique == on)?;
+    // The mounts the walk to it goes through, from it down, are no cover:
+    // each is the parent of the one before, and above the place too.
+    let on_the_way = |other: &Entry| {
+        let mut at = on;
+        loop {
+            if other.id() == at.parent {
+                return true;
+            }
+            match (entries.iter().filter(above)).find(|e| e.id() == at.parent) {
+                Some(under) if !std::ptr::eq(under, at) => at = under,
+                _ => return false,
+            }
+        }
+    };
+    // Those from start-up are all on the first one, by their parents.
+    let around =
+        |e: &Entry| e.start_up && on.start_up && e.point != on.point && within(&on.point, &e.point);
+    (entries.iter().filter(above))
+        .any(|e| !std::ptr::eq(e, on) && !on_the_way(e) && !around(e))
+        .then(|| HeldMount(Arc::clone(&on.token) as Arc<dyn Pinned>))
+}
 /// A directory by its mount, which something may cover.
 #[derive(Clone)]
 struct Below {
@@ -5365,6 +5397,13 @@ impl FileSystem for NamespacedFs {
             below: None,
             allowed: None,
         }))
+    }
+    fn covered_there(&self, on: u64, place: &[u8]) -> Option<HeldMount> {
+        // No name of a detached tree is that of another place.
+        if self.table.boot_only.load(Ordering::SeqCst) || place.starts_with(b"/\0") {
+            return None;
+        }
+        covered_start(&self.table.snapshot(), on, place)
     }
     fn below(&self, mount: &HeldMount, start: &[u8]) -> Option<Arc<dyn FileSystem>> {
         let below = Below {

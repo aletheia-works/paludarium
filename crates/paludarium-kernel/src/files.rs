@@ -1813,6 +1813,39 @@ impl Files {
         }
         Ok((Route::from_root(cwd.path), cwd.on))
     }
+    /// Whether a mount covers the directory `place` on the mount of unique ID
+    /// `on`, or may: one put on it or on a directory above it since. With a
+    /// `..` the path does not tell which directory it is.
+    fn covered_at(&self, on: u64, place: &[u8]) -> bool {
+        without_dots(place).is_none_or(|place| self.fs().covered(on, &place))
+    }
+    /// Whether a walk from `dir`, a descriptor or `AT_FDCWD`, starts in a
+    /// directory that a mount covers since, or may: a relative path from
+    /// there is walked by the path of the directory, and finds what the cover
+    /// shows (`docs/guide/limitations.md`). So what such a walk tells of the
+    /// directory's own names is not to be relied on. False where `dir` is no
+    /// start of a walk, on no mount this kernel knows, or out of its mount.
+    /// Nothing is kept of it: each call asks again.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "for the calls that tell of a name before its lookup"
+        )
+    )]
+    pub(crate) fn start_lost(&self, dir: u64) -> bool {
+        match self.walk_from(dir) {
+            Ok(WalkFrom::Cwd(cwd)) => {
+                cwd.left.is_none() && cwd.on.is_some_and(|on| self.covered_at(on, &cwd.path))
+            }
+            Ok(WalkFrom::Descriptor(d)) => {
+                d.file.left_mount().is_none()
+                    && mount_unique_of(&*d.file)
+                        .is_some_and(|on| self.covered_at(on, &walk_base(&d)))
+            }
+            Err(_) => false,
+        }
+    }
     /// The file the working directory holds.
     #[cfg(test)]
     pub(crate) fn held_home(&self) -> Option<(u64, u64)> {
@@ -2773,11 +2806,7 @@ impl Files {
                 let left = d.file.left_mount();
                 // One opened through a mount of a generated directory goes on
                 // from where that mount shows it, through the mount again.
-                let base = d
-                    .shown
-                    .clone()
-                    .or_else(|| d.file.guest_path_hint())
-                    .unwrap_or(d.path);
+                let base = walk_base(&d);
                 if let Some((point, mount_root)) = left {
                     if let OutWalk::Leaves(p) =
                         walk_out(&*self.machine_fs(), root, &base, &p, false)?
@@ -3316,6 +3345,50 @@ fn generated_mount_at(
         file: [&at.file[..], rest].concat(),
         ..at
     })
+}
+/// `place`, a path from the root, without its `.` names and the slashes that
+/// name nothing, which lead nowhere else: an open of `.` keeps one. None with
+/// a `..`, which leads where the names before it do, links among them.
+fn without_dots(place: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    // Most paths are plain already.
+    let plain = place.first() == Some(&b'/')
+        && (place.len() == 1
+            || place[1..]
+                .split(|&b| b == b'/')
+                .all(|name| !matches!(name, b"" | b"." | b"..")));
+    if plain {
+        return Some(std::borrow::Cow::Borrowed(place));
+    }
+    let mut plain = Vec::with_capacity(place.len());
+    for name in place.split(|&b| b == b'/') {
+        match name {
+            b"" | b"." => {}
+            b".." => return None,
+            name => {
+                plain.push(b'/');
+                plain.extend_from_slice(name);
+            }
+        }
+    }
+    if plain.is_empty() {
+        plain.push(b'/');
+    }
+    Some(std::borrow::Cow::Owned(plain))
+}
+/// The path a walk from the directory of `d` goes on from. One opened through
+/// a mount of a generated directory goes on from where that mount shows it,
+/// through the mount again.
+fn walk_base(d: &Descriptor) -> Vec<u8> {
+    (d.shown.clone())
+        .or_else(|| d.file.guest_path_hint())
+        .unwrap_or_else(|| d.path.clone())
+}
+/// The unique ID of the mount the open `file` is on, wherever that mount is
+/// by now ([`crate::page_cache::Dentry`]): none for a file that is on none.
+fn mount_unique_of(file: &dyn FileHandle) -> Option<u64> {
+    let kept = file.mount_place()?;
+    let kept = kept.downcast::<crate::page_cache::Dentry>().ok()?;
+    Some(kept.mount.unique())
 }
 /// The path a walk that follows a link in `/proc` to `target` goes on
 /// at: none for failfs's root, which refuses the jump (`EOPNOTSUPP`, its

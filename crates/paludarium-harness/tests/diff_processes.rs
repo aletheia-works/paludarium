@@ -2331,6 +2331,7 @@ mod linux {
         sigpending_thread_timers => ("sigpending-thread-timers", "sigpending", root),
         // Becomes users of its own, whose timers it counts.
         sigpending_timers => ("sigpending-timers", "sigpending", root),
+        sigreturn_kernel_rip => ("sigreturn-kernel-rip", "sigreturn-kernel-rip"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         socket_empty_fault => ("socket-empty-fault", "socket-empty-fault", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).

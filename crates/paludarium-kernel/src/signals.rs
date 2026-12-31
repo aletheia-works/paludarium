@@ -125,6 +125,8 @@ pub(crate) fn segment_fault(trap: u8, error: u16) -> PendingSignal {
         born: generation(),
     }
 }
+/// Where the upper half of the canonical addresses, the kernel's, starts.
+const KERNEL_HALF: u64 = !0 << 47;
 /// `uc_flags` bits: the frame's `ss` is the task's (`UC_SIGCONTEXT_SS`),
 /// and `rt_sigreturn` restores it as it is (`UC_STRICT_RESTORE_SS`). With
 /// no XSAVE on the virtual CPU there is no `UC_FP_XSTATE`.
@@ -1049,7 +1051,18 @@ fn restore_read(
         restored.gpr[*reg] = get(b, SC + slot * 8);
     }
     restored.rip = GuestAddr(get(b, SC + 128));
-    if restored.rip.0 >= USER_ADDRESS_LIMIT || restored.gpr[reg::RSP] >= USER_ADDRESS_LIMIT {
+    // An instruction pointer in the kernel's half is restored, as Linux
+    // does: the return to it is the page fault of a fetch there, which the
+    // signals that wait come before. Not one in the `vsyscall` page, whose
+    // entries would run, nor one that is no canonical address, where the
+    // return is another fault (#GP), nor a stack pointer above user space:
+    // those frames cannot be restored. Nor is one in the kernel's half whose
+    // segments do not load or whose floating-point state cannot be read,
+    // which were not compared with Linux.
+    let rip = restored.rip.0;
+    let fetch_faults =
+        rip >= KERNEL_HALF && !(crate::vsyscall::START..crate::vsyscall::END).contains(&rip);
+    if rip >= USER_ADDRESS_LIMIT && !fetch_faults || restored.gpr[reg::RSP] >= USER_ADDRESS_LIMIT {
         return Err(());
     }
     let selectors = get(b, SC + 144);
@@ -1070,6 +1083,9 @@ fn restore_read(
             Err(fault) => Some(fault),
         }
     };
+    if fetch_faults && fault.is_some() {
+        return Err(());
+    }
     // DS, ES, FS and GS are the thread's, not members of the frame.
     restored.segments = cpu.segments;
     restored.segments[segments::CS] = cs;
@@ -1091,8 +1107,9 @@ fn restore_read(
                 .is_ok_and(|written| restored.restore_fx_image(written));
         if !read {
             // A frame whose return would fault on its cs or ss as well is
-            // left alone, like any other that cannot be restored.
-            if fault.is_some() {
+            // left alone, like any other that cannot be restored; so is
+            // one that returns to the kernel's half.
+            if fault.is_some() || fetch_faults {
                 return Err(());
             }
             // The registers of the frame are the thread's by now: the

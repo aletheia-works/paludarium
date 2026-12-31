@@ -921,6 +921,17 @@ enum Spoilt {
     State,
     /// Its instruction pointer is no canonical address.
     Address,
+    /// Its instruction pointer is this address above user space.
+    At(u64),
+    /// Its instruction pointer is this address, and its stack pointer no
+    /// canonical address.
+    Both(u64),
+    /// Its instruction pointer is this address, and its floating-point
+    /// state cannot be read.
+    StateAt(u64),
+    /// Its instruction pointer is this address, and its cs is no code
+    /// segment.
+    CodeAt(u64),
     /// Its floating-point state cannot be read, and its cs is no code
     /// segment.
     Segment,
@@ -973,6 +984,21 @@ fn bad_return_of(
     match how {
         Spoilt::State => f.mem.write_u64(GuestAddr(base + 48 + 184), 8).unwrap(),
         Spoilt::Address => f.mem.write_u64(GuestAddr(base + 48 + 128), 1 << 63).unwrap(),
+        Spoilt::At(at) => f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap(),
+        Spoilt::Both(at) => {
+            f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap();
+            f.mem.write_u64(GuestAddr(base + 48 + 120), 1 << 63).unwrap();
+        }
+        Spoilt::StateAt(at) => {
+            f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap();
+            f.mem.write_u64(GuestAddr(base + 48 + 184), 8).unwrap();
+        }
+        Spoilt::CodeAt(at) => {
+            f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap();
+            f.mem
+                .write_u64(GuestAddr(base + 48 + 144), 0x002b_0000_0000_002b)
+                .unwrap();
+        }
         Spoilt::Segment => {
             f.mem.write_u64(GuestAddr(base + 48 + 184), 8).unwrap();
             f.mem
@@ -991,7 +1017,29 @@ fn bad_return_of(
         }
     }
     f.thread.cpu.gpr[reg::RSP] = f.thread.cpu.gpr[reg::RSP].wrapping_add(8);
-    match f.call(nr::RT_SIGRETURN, &[]) {
+    let mut next = f.call(nr::RT_SIGRETURN, &[]);
+    // Where the thread goes on at the frame's instruction pointer.
+    let restored = |f: &Fixture| match how {
+        Spoilt::At(at) => f.thread.cpu.rip == GuestAddr(at),
+        _ => false,
+    };
+    if next == Next::Resume && restored(&f) {
+        // The frame is the thread's, and running there is the fault of a
+        // fetch above user space.
+        let cpu = &f.thread.cpu;
+        assert_eq!((cpu.gpr[reg::R12], cpu.gpr[reg::RAX]), (0x1234, 7));
+        assert_eq!(f.thread.state.signal_mask, frame | USR2);
+        let fault = ExitReason::PageFault {
+            rip: cpu.rip,
+            addr: cpu.rip,
+            write: false,
+            fetch: true,
+            mapped: false,
+            present: false,
+        };
+        next = f.kernel.handle(&mut f.thread, &f.mem, fault);
+    }
+    match next {
         Next::Exit(ExitStatus::Signaled(signal)) => Returned::Ends(signal),
         Next::Resume if f.thread.cpu.rip == GuestAddr(0x400300) => {
             let base = f.thread.cpu.gpr[reg::RSP];
@@ -1004,7 +1052,16 @@ fn bad_return_of(
                 // The floating-point state is the one the thread had.
                 Spoilt::State => assert_eq!((r12, rax, f.thread.cpu.xmm[0]), (0x1234, 0, 0xb)),
                 // Nor is any register of a frame whose address is refused.
-                Spoilt::Address => assert_eq!((r12 == 0x1234, rax), (false, 0)),
+                Spoilt::Address | Spoilt::Both(_) | Spoilt::StateAt(_) | Spoilt::CodeAt(_) => {
+                    assert_eq!((r12 == 0x1234, rax), (false, 0))
+                }
+                // One whose address is taken is restored whole, so that
+                // SIGSEGV's handler returns to that address; the callers
+                // say which it is.
+                Spoilt::At(at) => {
+                    let to = f.mem.read_u64(GuestAddr(base + 48 + 128)).unwrap();
+                    assert_eq!((r12 == 0x1234, rax == 7), (to == at, to == at));
+                }
                 Spoilt::Gone(_) => assert_eq!(rax, 0),
                 // Nor the frame's cs.
                 Spoilt::Segment => {
@@ -1014,6 +1071,14 @@ fn bad_return_of(
             }
             let mut code = [0; 4];
             f.mem.read(GuestAddr(base + 8 + 304 + 8), &mut code).unwrap();
+            if i32::from_le_bytes(code) == 1 {
+                // The fault of the fetch: a page that is there for no user
+                // (`err`), at the address (`si_addr`, `cr2`).
+                let at = f.mem.read_u64(GuestAddr(base + 48 + 128)).unwrap();
+                assert_eq!(f.mem.read_u64(GuestAddr(base + 48 + 152)).unwrap(), 0x15);
+                assert_eq!(f.mem.read_u64(GuestAddr(base + 48 + 176)).unwrap(), at);
+                assert_eq!(f.mem.read_u64(GuestAddr(base + 8 + 304 + 16)).unwrap(), at);
+            }
             Returned::Handler(
                 i32::from_le_bytes(code),
                 f.thread.state.signal_mask & USR2 != 0,
@@ -1022,6 +1087,92 @@ fn bad_return_of(
         }
         Next::Resume if f.thread.cpu.rip == GuestAddr(0x400400) => Returned::Other,
         next => panic!("{next:?} at {:?}", f.thread.cpu.rip),
+    }
+}
+/// The frames above user space that are not restored, as before: an
+/// instruction pointer that is no canonical address or in the `vsyscall`
+/// page, any with a stack pointer that is no canonical address, and one in
+/// the kernel's half whose floating-point state cannot be read or whose cs
+/// does not load. Each gives what a frame with bit 63 alone as its
+/// instruction pointer does.
+#[test]
+fn a_return_to_an_address_that_is_not_taken_is_as_it_was() {
+    use Spoilt::{Address, At, Both, CodeAt, StateAt};
+    const SEGV: u64 = 1 << 10;
+    const HANDLER: u64 = 0x400300;
+    let (gate, last) = (crate::vsyscall::START, 0xffff_ffff_ffff_f000);
+    let spoilt = [
+        At(1 << 56),
+        At(1 << 62),
+        At(1 << 47),
+        At((!0 << 47) - 1),
+        At(gate),
+        At(gate + 0x400),
+        At(gate + 0xfff),
+        Both(last),
+        Both(1 << 63),
+        StateAt(last),
+        CodeAt(last),
+    ];
+    for how in spoilt {
+        for frame in [0, SEGV] {
+            for segv in [0, 1, HANDLER] {
+                for (waits, handled) in [
+                    (&[][..], &[][..]),
+                    (&[8], &[]),
+                    (&[8], &[8]),
+                    (&[15], &[]),
+                    (&[11], &[]),
+                    (&[11, 8], &[8]),
+                ] {
+                    assert_eq!(
+                        bad_return(how, frame, segv, waits, handled),
+                        bad_return(Address, frame, segv, waits, handled),
+                        "{frame:#x} {segv:#x} {waits:?} {handled:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+/// The rows of the guest `sigreturn-kernel-rip` for an instruction pointer
+/// in the kernel's half, which Linux 7.4 gives so for the first two of
+/// these addresses (the others are not in the guest): the frame is
+/// restored, mask and registers, the signals that wait are taken, and the
+/// return is the page fault of a fetch at that address. The fault itself is
+/// made up here; that a fetch there gives it is the guest's to show.
+#[test]
+fn a_return_to_the_kernel_s_half_restores_the_frame_and_faults_there() {
+    use Returned::{Ends, Handler, Other};
+    use Spoilt::At;
+    const SEGV: u64 = 1 << 10;
+    const HANDLER: u64 = 0x400300;
+    let gate = crate::vsyscall::START;
+    for at in [0xffff_ffff_ffff_f000, !0 << 47, gate - 1, gate + 0x1000, !0] {
+        // Nothing waits: the fault's SIGSEGV, fatal with no handler, where
+        // ignored and where the frame blocks it.
+        assert_eq!(bad_return(At(at), 0, 0, &[], &[]), Ends(11));
+        assert_eq!(bad_return(At(at), 0, 1, &[], &[]), Ends(11));
+        assert_eq!(bad_return(At(at), SEGV, HANDLER, &[], &[]), Ends(11));
+        assert_eq!(bad_return(At(at), 0, HANDLER, &[], &[]), Handler(1, true, at));
+        // A SIGSEGV that waits is taken first, its handler's frame going
+        // back to the address; one the frame blocks waits on.
+        assert_eq!(bad_return(At(at), 0, 0, &[11], &[]), Ends(11));
+        assert_eq!(bad_return(At(at), 0, HANDLER, &[11], &[]), Handler(-6, true, at));
+        assert_eq!(bad_return(At(at), SEGV, HANDLER, &[11], &[]), Ends(11));
+        for other in [8, 15] {
+            // So is another signal: it ends the process, or its handler
+            // runs; one the frame keeps blocked leaves the fault.
+            assert_eq!(bad_return(At(at), 0, 0, &[other], &[]), Ends(other));
+            assert_eq!(bad_return(At(at), 0, HANDLER, &[other], &[]), Ends(other));
+            assert_eq!(bad_return(At(at), 0, 0, &[other], &[other]), Other);
+            assert_eq!(bad_return(At(at), 0, HANDLER, &[other], &[other]), Other);
+            let kept = 1 << (other - 1);
+            assert_eq!(
+                bad_return(At(at), kept, HANDLER, &[other], &[other]),
+                Handler(1, true, at)
+            );
+        }
     }
 }
 /// The rows of the guest `bad-return`, which Linux 7.4 gives so, then rows

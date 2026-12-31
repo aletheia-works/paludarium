@@ -5257,17 +5257,20 @@ impl InetSocket {
         let _state = self.lock();
         self.peek_offset.store(value, Ordering::SeqCst);
     }
-    /// Where a receive that `take`s so starts, if not at the first byte.
-    /// The caller holds the state's lock until [`Self::move_peek`].
-    fn starts(&self, take: Take) -> Option<usize> {
-        usize::try_from(self.peek_offset.load(Ordering::SeqCst))
-            .ok()
-            .filter(|_| take == Take::Look)
+    /// `SO_PEEK_OFF`, as it is between two receives.
+    fn peek(&self) -> i32 {
+        let _state = self.lock();
+        self.peek_offset.load(Ordering::SeqCst)
     }
-    /// Moves `SO_PEEK_OFF` by the `count` bytes a receive returned: on for
-    /// a peek, back for a read, not below 0.
-    fn move_peek(&self, count: usize, take: Take) {
-        let at = self.peek_offset.load(Ordering::SeqCst);
+    /// Where a receive that `take`s so starts with `SO_PEEK_OFF` at `at`,
+    /// if not at the first byte.
+    fn starts(at: i32, take: Take) -> Option<usize> {
+        usize::try_from(at).ok().filter(|_| take == Take::Look)
+    }
+    /// Moves `SO_PEEK_OFF` from `at`, where the receive found it, by the
+    /// `count` bytes it returned: on for a peek, back for a read, not
+    /// below 0. The caller has held the state's lock since it read `at`.
+    fn move_peek(&self, at: i32, count: usize, take: Take) {
         let count = i32::try_from(count).unwrap_or(i32::MAX);
         let to = match take {
             _ if at < 0 => return,
@@ -5321,7 +5324,8 @@ impl InetSocket {
         let inline = self.options().out_of_band_inline;
         let peek = take.leaves();
         let mut s = self.lock();
-        let from = self.starts(take).unwrap_or(0);
+        let at = self.peek_offset.load(Ordering::SeqCst);
+        let from = Self::starts(at, take).unwrap_or(0);
         s.note();
         let Some(stream) = s.stream.clone() else {
             // An error kept over a disconnect goes first ([`Self::renew`]).
@@ -5355,7 +5359,10 @@ impl InetSocket {
                     s.counts.read += n as u64;
                     s.counts.came = self.now();
                 }
-                self.move_peek(n, take);
+                // What the call returns, unless its copy faults.
+                if n <= room {
+                    self.move_peek(at, n, take);
+                }
                 Ok(Received {
                     at_mark,
                     came,
@@ -7412,7 +7419,8 @@ impl InetSocket {
         }
         refill(&mut s);
         let peek = how.leaves();
-        let offset = self.starts(how);
+        let at = self.peek_offset.load(Ordering::SeqCst);
+        let offset = Self::starts(at, how);
         let mut skip = offset.unwrap_or(0);
         let (mut queries, mut inbox) = (0, 0);
         let found = loop {
@@ -7491,7 +7499,7 @@ impl InetSocket {
         buf[..n].copy_from_slice(&bytes[skip..skip + n]);
         // What the call returns, unless its copy faults.
         if n <= room {
-            self.move_peek(if whole { bytes.len() } else { n }, how);
+            self.move_peek(at, if whole { bytes.len() } else { n }, how);
         }
         let came = if answer && stamped {
             self.host.clock(paludarium_host::ClockId::Realtime).ok()
@@ -13648,7 +13656,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (1, 7) => options.send_buffer,
                 (1, 8) => options.receive_buffer,
                 (1, 9) => i32::from(options.keep_alive),
-                (1, 42) => socket.peek_offset.load(Ordering::SeqCst),
+                (1, 42) => socket.peek(),
                 (1, 10) => i32::from(options.out_of_band_inline),
                 (1, 12) => options.priority,
                 (1, 15) => i32::from(options.reuse_port),

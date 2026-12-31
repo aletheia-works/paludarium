@@ -5813,6 +5813,34 @@ fn a_receive_for_all_of_a_faulting_buffer_does_not_wait_to_look() {
     assert_eq!(r, 2);
     assert!((90..190).contains(&waited), "{waited}");
 }
+/// A peek whose copy faults leaves `SO_PEEK_OFF` where it was, on a
+/// connection and on a datagram socket.
+#[test]
+fn a_peek_that_faults_leaves_the_peek_offset() {
+    const PEEK: u64 = 2;
+    let mut f = network_fixture(&[]);
+    let (server, client) = patient_pair(&mut f);
+    let end = DATA + 0x4000;
+    let efault = Errno::EFAULT.to_syscall_return();
+    socket_int(&mut f, server, 42, Some(0));
+    send_bytes(&mut f, client, b"abcdef", 0);
+    assert_eq!(f.ret(45, [server, end - 4, 8, PEEK, 0, 0]), efault);
+    assert_eq!(socket_int(&mut f, server, 42, None), 0);
+    assert_eq!(f.ret(45, [server, end - 8, 8, PEEK, 0, 0]), 6);
+    assert_eq!(socket_int(&mut f, server, 42, None), 6);
+
+    let socket = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
+    assert_eq!(f.ret(49, [socket, DATA + 0x100, 16, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, socket);
+    let own = u16::from_be_bytes([name[2], name[3]]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], own);
+    assert_eq!(f.ret(42, [socket, DATA + 0x100, 16, 0, 0, 0]), 0);
+    socket_int(&mut f, socket, 42, Some(0));
+    send_bytes(&mut f, socket, b"abcdef", 0);
+    assert_eq!(f.ret(45, [socket, end - 4, 8, PEEK, 0, 0]), efault);
+    assert_eq!(socket_int(&mut f, socket, 42, None), 0);
+}
 /// A read through io_uring of a datagram socket shut down for reading
 /// completes with 0, though the ring itself reads without waiting.
 #[test]

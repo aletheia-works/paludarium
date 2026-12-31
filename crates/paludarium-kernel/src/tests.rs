@@ -21161,7 +21161,8 @@ mod inotify {
     /// `sendfile` is a read and a write once it has its files, whatever takes
     /// it, a `splice` is neither, and a `copy_file_range` is both only between
     /// queues, where it came to copying. The rows are Linux 7.4's
-    /// (`queue-copies.c`).
+    /// (`queue-copies.c`, and `sendfile-none.c` for the file opened to
+    /// append).
     #[test]
     fn a_refused_copy_from_a_queue_counts_as_its_call_does() {
         let mut f = fixture();
@@ -21177,6 +21178,14 @@ mod inotify {
         let out = file_beside(&mut f, q);
         let appended = put(&f, DATA + 0x680, b"/tmp/appended");
         let end = f.ret(2, &[appended, 0o2101, 0o600]);
+        // A file in memory takes the last position, after which 10 bytes do
+        // not fit.
+        let last = f.ret(319, &[appended, 0]);
+        assert_eq!(f.ret(72, &[last, 4, 0o2000]), 0);
+        assert_eq!(
+            f.ret(8, &[last, i64::MAX as u64 - 5, 0]),
+            i64::MAX as u64 - 5
+        );
         let (none, at) = (Errno::EINVAL, DATA + 0x7c0);
         for (name, n, args, result, counts) in [
             (
@@ -21205,6 +21214,20 @@ mod inotify {
                 "sendfile to append",
                 40,
                 [end, q, at, 10, 0, 0],
+                Err(none),
+                1,
+            ),
+            (
+                "sendfile to no room",
+                40,
+                [last, q, at, 10, 0, 0],
+                Err(none),
+                0,
+            ),
+            (
+                "of none to no room",
+                40,
+                [last, q, at, 0, 0, 0],
                 Err(none),
                 1,
             ),
@@ -21275,6 +21298,7 @@ mod inotify {
             ("none, room", room, file, 0, 0, Ok(0)),
             ("none, a file", taking, file, 0, 0, Ok(0)),
             ("none, full", full, file, 0, 0, Err(again)),
+            ("from the end, room", room, file, 100, 10, Ok(0)),
             ("from the end, full", full, file, 100, 10, Err(again)),
             ("past the end, full", full, file, 5000, 10, Err(again)),
             ("an empty file, full", full, empty, 0, 0, Err(again)),
@@ -21294,6 +21318,43 @@ mod inotify {
             let counted = [after.syscr - before.syscr, after.syscw - before.syscw];
             assert_eq!(counted, [1; 2], "{name}");
         }
+    }
+    /// A `sendfile` with nothing to move takes its pipe before it looks at the
+    /// room, though the pipe does not wait: while another thread holds a full
+    /// pipe and takes its bytes, the call waits for it and then finds room.
+    #[test]
+    fn a_sendfile_with_nothing_to_move_waits_for_what_holds_its_pipe() {
+        let mut f = fixture();
+        let plain = put(&f, DATA + 0x640, b"/tmp/plain");
+        let file = f.ret(2, &[plain, 0o102, 0o600]);
+        assert_eq!(f.ret(293, &[DATA + 0x780, 0o4000]), 0);
+        let mut pair = [0; 8];
+        f.mem.read(GuestAddr(DATA + 0x780), &mut pair).unwrap();
+        let [read, write] = [u64::from(pair[0]), u64::from(pair[4])];
+        f.mem.write(GuestAddr(BUF), &[7; 4096]).unwrap();
+        let mut filled = 0;
+        loop {
+            let wrote = f.ret(1, &[write, BUF, 4096]) as i64;
+            if wrote <= 0 {
+                break;
+            }
+            filled += wrote as usize;
+        }
+        let reader = f.kernel.files.descriptor(read).unwrap().file;
+        let (taken, held) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let holder = std::thread::spawn(move || {
+            let pipe = crate::sockets::pipe(&reader).unwrap();
+            let hold = pipe.hold();
+            taken.0.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            pipe.take(filled).unwrap();
+            drop(hold);
+            held.0.send(()).unwrap();
+        });
+        taken.1.recv().unwrap();
+        assert_eq!(f.ret(40, &[write, file, 0, 0]), 0);
+        held.1.recv().unwrap();
+        holder.join().unwrap();
     }
     /// A watch of a queue asks what a read of its file asks, by its path and by
     /// the link of a descriptor that holds it.

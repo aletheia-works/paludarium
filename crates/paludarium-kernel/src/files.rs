@@ -7925,9 +7925,13 @@ fn send(
     }
     let pipe = crate::sockets::pipe(&output);
     // do_splice_direct refuses O_APPEND; a pipe output does not use it.
-    // It has both files by then, so the call counts.
+    // It has both files by then, so the call counts, unless the bytes have
+    // no room after the file's position, which is looked at before.
     if pipe.is_none() && output.flags() & 0o2000 != 0 {
-        crate::io_accounting::reached();
+        let end = output.seek(0, 1).unwrap_or(0).checked_add(count);
+        if end.is_some_and(|end| end <= i64::MAX as u64) {
+            crate::io_accounting::reached();
+        }
         return Err(Errno::EINVAL);
     }
     if count == 0 && pipe.is_none() {
@@ -7957,12 +7961,14 @@ fn send(
     if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {
         return Err(Errno::EINVAL);
     }
-    let count = match queue {
+    // A pipe is asked for its room before the file for its size
+    // ([`splice::file_to_pipe`]): the file may grow while the call waits.
+    let count = match queue || pipe.is_some() {
         true => count,
         false => count.min(read_limit(&input, &source).saturating_sub(from)),
     };
     if count == 0 {
-        return nothing(c);
+        return Ok(0);
     }
     if !has_write_iter(&*output) {
         return Err(Errno::EINVAL);

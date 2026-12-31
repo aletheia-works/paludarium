@@ -6531,9 +6531,12 @@ kernel.
   points in the root's directory: `rmdir` and `rename` of them are
   `EBUSY`, `unlink` `EISDIR` and the calls that make them `EEXIST`.
   A name that is not there in `/dev` itself or `/dev/mqueue` and ends in a slash is
-  `ENOENT` to every call that makes it but `mkdir`, a `.` or `..` after it
-  is `ENOENT`, and a name of more than 255 bytes is `ENAMETOOLONG` before
-  the permission to write the directory and before `link`'s `EXDEV`.
+  `ENOENT` to every call that makes it but `mkdir` and an `open` with
+  `O_CREAT` (`EISDIR`, as below), a `.` or `..` after it is `ENOENT`, and
+  a name of more than 255 bytes is `ENAMETOOLONG` before the permission to
+  write the directory and before the `EXDEV` of a `link` from a file of
+  another mount; a `link` from a queue or from a name of `/dev` answers as
+  it did.
 
 - Slashes at the end of a path, or of the text of the symbolic link it ends
   at, ask for a directory, however many there are: a file there is

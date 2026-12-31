@@ -57,6 +57,8 @@ struct Name {
     last: Last,
     /// The path ends in a slash.
     trailing: bool,
+    /// The path as written has a `..` in it.
+    goes_up: bool,
     holder: Holder,
 }
 
@@ -79,6 +81,7 @@ fn name(raw: &[u8], p: &[u8]) -> Option<Name> {
         path: Route::from_root(path),
         last,
         trailing: raw.len() > raw_end,
+        goes_up: raw.split(|&b| b == b'/').any(|part| part == b".."),
         holder,
     })
 }
@@ -265,15 +268,15 @@ fn deletable(c: &Context<'_>, name: &Name, dir: &FileStat, victim: &FileStat) ->
 }
 
 /// What the lookup of a name [`added`] to `/dev` itself finds before a call
-/// that makes it goes on as on any file system (a name in a directory added
-/// there is left to that, which checks the directory first): a name no
-/// directory can hold
+/// that makes it goes on as it did (a name in a directory added there is
+/// left as it was, and so is a path with a `..` in it, whose way the walk
+/// has yet to check as written): a name no directory can hold
 /// (`ENAMETOOLONG`), before the permission to write the directory and before
 /// a link's two mounts are compared, and a name that is not there and ends
 /// in a slash, which only a call that makes a directory (`directory`) goes
 /// on with (`ENOENT`).
 fn added_new(c: &Context<'_>, name: &Name, directory: bool) -> Result<(), Errno> {
-    if name.dir != b"/dev" {
+    if name.dir != b"/dev" || name.goes_up {
         return Ok(());
     }
     let last = name.path.rsplit(|&b| b == b'/').next().unwrap_or_default();
@@ -453,7 +456,12 @@ pub(crate) fn link_to(c: &Context<'_>, old: &[u8], raw: &[u8], p: &[u8]) -> Opti
     // before the mounts are compared, else the link goes on (`EXDEV`
     // across mounts).
     if added(c, &name) && crate::devices::entry(old).is_none() {
-        if let Err(error) = added_new(c, &name, false) {
+        // The old name is looked up first: only a file that is there, on
+        // another mount, has the new name's lookup answer before `EXDEV`.
+        let old_there = holder_of(old) != Some(Holder::Dev)
+            && !old.ends_with(b"/")
+            && c.files.fs().metadata(&Route::from_root(old), false).is_ok();
+        if old_there && let Err(error) = added_new(c, &name, false) {
             return Some(error);
         }
         return match looked_up(c, &name) {

@@ -386,7 +386,7 @@ pub struct ThreadGroup {
     /// What is due in the session with no system call.
     deadlines: std::sync::OnceLock<Arc<crate::deadlines::Deadlines>>,
     /// The process table the group is in, whose parent hears of a continue
-    /// a timer makes ([`Self::timer_prepares`]).
+    /// a timer makes ([`Self::continue_stopped`]).
     processes: std::sync::OnceLock<std::sync::Weak<crate::Processes>>,
 }
 /// An interval timer of the process's CPU time, as Linux's `cpu_itimer`:
@@ -1348,10 +1348,11 @@ impl ThreadGroup {
             continues = self.timer_prepares(&sending, &mut pending, &prepares.take());
             let ends = ends.or(self.send_directed(&sending, &mut timers, directed));
             let armed = timers.foreign_armed(task);
-            drop(timers);
+            // Before the timers' lock is let go: see [`Self::send_directed`].
             if let Some(number) = ends {
                 self.set_killed(number);
             }
+            drop(timers);
             (armed, fired)
         };
         drop(sending);
@@ -1554,7 +1555,9 @@ impl ThreadGroup {
     /// order they had when all of this came after the locks: of those that
     /// expired together only the last takes others away, and a thread's,
     /// queued after that, is taken away as its thread catches up, which
-    /// keeps a periodic timer's aside. So nothing that is sent later, as a
+    /// keeps a periodic timer's aside (but beside what takes it away for
+    /// the same thread, which takes it away in the thread's hands, on main
+    /// too). So nothing that is sent later, as a
     /// thread's handler of the SIGCONT raises a stop signal, is taken away
     /// with them. Whether a SIGCONT found the process stopped: the caller
     /// continues it once the locks are let go
@@ -1620,8 +1623,12 @@ impl ThreadGroup {
     /// and that of `timers`, as [`Self::timers_end`] is. Every sender holds
     /// the first, so between the look and the queueing no other sends the
     /// thread a signal; the thread itself can take in what waits, and
-    /// queue one that is forced on it, which is fatal by itself. No signal
-    /// is decided in one place and queued in another, after the locks.
+    /// queue one that is forced on it. No signal is decided in one place
+    /// and queued in another, after the locks. The caller ends the process
+    /// by what this gives before it lets the timers' lock go: a thread
+    /// that reads its signals as data (a signal file, `rt_sigtimedwait`)
+    /// takes that lock first, so it does not get the fatal one of a
+    /// process that is not yet ended.
     fn send_directed(
         &self,
         sending: &Sending<'_>,
@@ -1730,10 +1737,11 @@ impl ThreadGroup {
             let fired = queued.then_some((number, caller.map_or(Sent::Leader, Sent::Thread)));
             let ends = self.timers_end(&sending, &pending, before, fired.as_slice());
             let ends = ends.or(self.send_directed(&sending, &mut timers, directed));
-            drop(timers);
+            // Before the timers' lock is let go: see [`Self::send_directed`].
             if let Some(number) = ends {
                 self.set_killed(number);
             }
+            drop(timers);
             self.count_queued(&mut pending, before);
             pending
                 .pending
@@ -1760,8 +1768,8 @@ impl ThreadGroup {
     /// and the timers', as the signals are queued: so none is seen before it
     /// is decided, and a timer is neither set anew nor deleted between its
     /// expiry and this. Each is asked as if it came alone: the threads are
-    /// told only after the locks. A thread's own are decided as they are
-    /// queued ([`Self::send_directed`]).
+    /// told of the process's only after the locks. A thread's own are
+    /// decided before any of them is queued ([`Self::send_directed`]).
     fn timers_end(
         &self,
         sending: &Sending<'_>,
@@ -2635,10 +2643,11 @@ impl ThreadGroup {
             .change(|list| crate::sigpending::replace_bare(list, queued));
         let continues = self.timer_prepares(&sending, &mut pending, &prepares.take());
         let ends = ends.or(self.send_directed(&sending, &mut timers, directed));
-        drop(timers);
+        // Before the timers' lock is let go: see [`Self::send_directed`].
         if let Some(number) = ends {
             self.set_killed(number);
         }
+        drop(timers);
         drop(pending);
         drop(sending);
         if continues {

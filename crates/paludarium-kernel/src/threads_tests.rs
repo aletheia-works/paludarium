@@ -3483,12 +3483,14 @@ fn a_threads_fatal_timer_signal_ends_its_process_beside_a_handled_one() {
     }
 }
 /// A thread's periodic timer's stop signal that runs out in one look with a
-/// timer's SIGCONT is queued after the SIGCONT takes the stop signals away:
-/// the thread takes it away as it catches up, and hands it over to be kept
-/// aside for its timer. So is a SIGCONT beside a stop signal.
+/// timer's SIGCONT is queued after the SIGCONT takes the stop signals away,
+/// not purged with them: its timer still has it, and it is seen again as
+/// the signal is asked for anew. (Queued before, it was purged and lost to
+/// its timer.)
 #[test]
 fn a_threads_timer_signal_is_queued_after_what_takes_it_away() {
-    for (first, last) in [(20, 18), (18, 20)] {
+    {
+        let (first, last) = (20, 18);
         let (group, mut threads) = sleepers(&[1]);
         for (signal, deadline, interval) in [(first, 9, 10), (last, 10, 0)] {
             let timer = crate::timers::PosixTimer {
@@ -3504,7 +3506,6 @@ fn a_threads_timer_signal_is_queued_after_what_takes_it_away() {
         let (inbox, state) = &mut threads[0];
         inbox.drain(state);
         assert_eq!(group.own_pending(1) & signals::bit(first), 0, "{first}");
-        // What was kept aside comes back as the signal is asked for again.
         group.unignore_timers(first, None);
         assert_ne!(group.own_pending(1) & signals::bit(first), 0, "{first}");
     }

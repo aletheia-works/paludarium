@@ -207,7 +207,7 @@ impl OfFiles for &dyn FileSystem {
 }
 /// A file system whose files are found by [`Route`]s alone: a path from the
 /// root has to be said to be one ([`Route::from_root`]). That is also how a
-/// place is lost whose text alone was kept, as that of [`Self::walk_end`].
+/// place is lost whose text alone was kept ([`Route::into_shown`]).
 #[derive(Clone)]
 pub struct Walks<F = Arc<dyn FileSystem>>(F);
 impl Walks {

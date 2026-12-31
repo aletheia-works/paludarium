@@ -15284,7 +15284,7 @@ fn creating_through_link(
     let reached = match fs.walk_end(name, follow) {
         Some((end, true))
             if end == b"/dev/shm"
-                && *name != end
+                && name.shown() != end.shown()
                 && fs
                     .metadata(&end, false)
                     .is_ok_and(|stat| stat.mode & 0o170_000 == 0o040_000) =>

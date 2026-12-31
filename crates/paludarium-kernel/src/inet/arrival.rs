@@ -869,11 +869,12 @@ impl super::Network {
 /// buffer the guest set.
 pub(super) fn syn_window((buffer, set): (i32, bool), mtu: usize, v4: bool, answer: bool) -> Offer {
     let mss = if v4 {
-        (mtu - 40).min(65_495)
+        mtu.saturating_sub(40).min(65_495)
     } else {
-        (mtu - 60).min(65_535)
+        mtu.saturating_sub(60).min(65_535)
     };
-    let segment = if answer { mss - 12 } else { mss };
+    // A device's MTU may leave less than the timestamps take.
+    let segment = if answer { mss.saturating_sub(12) } else { mss }.max(1);
     let space = usize::try_from(buffer).unwrap_or(0) / 2;
     let window = if space > segment {
         space - space % segment
@@ -1050,6 +1051,13 @@ mod tests {
         assert_eq!(small, [(1152, 65_495, 0); 2]);
         for (buffer, scale) in [(131_068, 0), (131_072, 1), (400_000, 2)] {
             assert_eq!(syn_window((buffer, true), 1500, true, false).2, scale);
+        }
+        // An MTU that leaves no room for a segment, or for the timestamps.
+        for mtu in [0, 40, 60, 68, 71, 72, 73] {
+            for (v4, answer) in [(true, false), (true, true), (false, false), (false, true)] {
+                let (_, mss, _) = syn_window(unset, mtu, v4, answer);
+                assert_eq!(mss as usize, mtu.saturating_sub(if v4 { 40 } else { 60 }));
+            }
         }
     }
 

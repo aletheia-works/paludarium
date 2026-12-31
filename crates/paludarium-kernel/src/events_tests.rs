@@ -3224,6 +3224,54 @@ fn a_reset_for_a_client_that_is_gone_has_the_default_ttl() {
         assert_eq!(tcp_counts(&mut f)[2], before + 1, "{v6}");
     }
 }
+/// A SYN-ACK sent again offers the MSS and window of the first: here on a
+/// connection to the namespace's own address on a veth end, which goes
+/// through the loopback, whatever the MTU of the device that has the
+/// address. The client's filter passes only a SYN-ACK with the loopback's
+/// MSS, and answers those sent again.
+#[test]
+fn a_syn_ack_sent_again_offers_what_the_first_did() {
+    let mut f = veth_fixture();
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = 10 * SECOND + millis * (SECOND / 1000);
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    at(&mut f, 0);
+    let listener = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [10, 0, 0, 1], 0);
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 8, 0, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, listener);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    // Only SYNs pass: the connection stays a request.
+    let syns = [
+        (0x30, 0, 0, 13),
+        (0x45, 0, 1, 2),
+        (0x06, 0, 0, 0xffff),
+        (0x06, 0, 0, 0),
+    ];
+    classic_filter(&mut f, listener, &syns);
+    let client = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    // A SYN-ACK passes only with an MSS of 65,495, and all else does.
+    let loopback_mss = [
+        (0x30, 0, 0, 13),
+        (0x45, 0, 2, 2),
+        (0x28, 0, 0, 22),
+        (0x15, 0, 1, 65_495),
+        (0x06, 0, 0, 0xffff),
+        (0x06, 0, 0, 0),
+    ];
+    classic_filter(&mut f, client, &loopback_mss);
+    inet_address(&f, DATA + 0x100, [10, 0, 0, 1], port);
+    assert_eq!(f.ret(42, [client, DATA + 0x100, 16, 0, 0, 0]), 0);
+    // Two more SYN-ACKs come in 3 seconds (`InSegs`), and the client
+    // answers each that its filter passes; the listener's drops the answers.
+    let before = tcp_counts(&mut f)[5];
+    at(&mut f, 3_000);
+    assert_eq!(tcp_counts(&mut f)[5] - before, 4);
+}
 /// A veth pair, `va` (1000) and `vb` (1001), both up, in a new network
 /// namespace, with 10.0.0.1/24 and 2001:db8::1/64 on `va`.
 fn veth_fixture() -> Fixture {
@@ -5279,8 +5327,8 @@ fn a_full_window_rounded_up_drops_nothing_and_is_probed() {
     assert!(tcp_ext(&mut f, "TCPWinProbe") > probes);
 }
 /// Each end of a connection offers the window scale of the `SO_RCVBUF` it
-/// had as it connected or listened, which its peer reads in `TCP_INFO` as
-/// that of what it sends; one set later changes neither.
+/// had at the handshake, which its peer reads in `TCP_INFO` as that of
+/// what it sends; one set later changes neither.
 #[test]
 fn tcp_info_has_the_scale_each_end_s_buffer_gave() {
     for (client_buffer, server_buffer, scales) in [
@@ -5356,8 +5404,8 @@ fn a_smaller_receive_buffer_drops_what_does_not_fit_unless_the_window_shrinks() 
                 .unwrap();
             assert_eq!(call(f, 54, &[fd, 1, 8, DATA + 0x200, 4]), 0);
         };
-        // A receive buffer of 256 KiB, with a window scale of 2, on the
-        // listener or on the socket that connects.
+        // A receive buffer the guest set, with a window scale of its own, on
+        // the listener or on the socket that connects.
         let listener = call(&mut f, 41, &[2, 1]);
         if !connecting {
             set_buffer(&mut f, listener, 256 << 10);

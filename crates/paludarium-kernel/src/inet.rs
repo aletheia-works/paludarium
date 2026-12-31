@@ -258,9 +258,14 @@ type Waits = (u64, (i32, IpAddr));
 /// What became of a connection's first SYN: [`Fail`]'s `sends` and `repath`,
 /// and what it waits for.
 type FirstSyn = (Option<(i32, usize)>, bool, Option<Waits>);
-/// A connection's client: its namespace, what its segments go with, and the
-/// receive buffer it connected with ([`State::buffer`]).
-type Client<'a> = (&'a Network, crate::loopback::Sender, (i32, bool));
+/// A connection's client: its namespace, what its segments go with, the
+/// receive buffer it connected with ([`State::buffer`]), and the MTUs its
+/// SYN and the SYN-ACK to it go with ([`InetSocket::shake_mtus`]).
+type Client<'a> = (
+    &'a Network,
+    crate::loopback::Sender,
+    ((i32, bool), [usize; 2]),
+);
 /// When a neighbour nobody answers ARP or neighbour discovery for gives
 /// up, in seconds after what first asked for it: its three probes, a
 /// second apart (`mcast_probes` with `retrans_time`), fail, and each
@@ -8079,7 +8084,8 @@ impl InetSocket {
                 notify,
                 client.zip(ttls).map(|(client, (options, _))| {
                     let sender = client.sender(&options, Some((from.ip(), to)));
-                    (&*client.network, sender, client.lock().buffer)
+                    let mtus = client.shake_mtus((from, to), veth);
+                    (&*client.network, sender, (client.lock().buffer, mtus))
                 }),
             ),
             (
@@ -8174,19 +8180,18 @@ impl InetSocket {
             .store(self.uid.load(Ordering::SeqCst), Ordering::SeqCst);
         child.embryo.store(true, Ordering::SeqCst);
         let own = Stream::new(from);
-        let buffers = [
-            // A client gone since has none that matters.
-            client.map_or((0, false), |(_, _, buffer)| buffer),
-            options.receive_space(),
-        ];
-        let (client, sender) = client.map(|(client, sender, _)| (client, sender)).unzip();
         let mtu = self.network.veth_link(dif.cast_signed()).1;
+        // A client gone since has none that matters.
+        let (buffer, mtus) = client.map_or(((0, false), [mtu; 2]), |(_, _, shake)| shake);
+        let buffers = [buffer, options.receive_space()];
+        let (client, sender) = client.map(|(client, sender, _)| (client, sender)).unzip();
         own.set_waker(stream_waker(&child.signals, &child.hub, &own));
         own.set_clock(realtime(&child.host));
         child.hub.limit(&own);
         size_buffers(&own, &options);
         let v4 = plain(to.ip()).is_ipv4();
-        let offers = [0, 1].map(|side| arrival::syn_window(buffers[side], mtu, v4, side == 1));
+        let offers =
+            [0, 1].map(|side| arrival::syn_window(buffers[side], mtus[side], v4, side == 1));
         for (stream, offer) in [stream, &own].into_iter().zip(offers) {
             stream.set_window_scale(offer.2);
         }
@@ -8404,6 +8409,17 @@ impl InetSocket {
             listener.segment_ttl(theirs, to.ip(), from),
             [least(options), least(theirs)],
         )
+    }
+    /// The MTUs that the SYN of this socket's connection from `from` to
+    /// `to`, out through the veth end `veth` or on the loopback, and the
+    /// SYN-ACK to it go with: those of the packets [`Self::syn_kept`] and
+    /// [`Self::answer_kept`] show, which what the connection keeps of its
+    /// handshake is worked out from too.
+    fn shake_mtus(&self, (from, to): (SocketAddr, SocketAddr), veth: Option<i32>) -> [usize; 2] {
+        let syn = veth.map_or(arrival::LO_MTU, |index| self.network.veth_link(index).1);
+        let to = SocketAddr::new(plain(to.ip()), to.port());
+        let answer = self.network.way(plain(from.ip()), to, self.now()).mtu();
+        [syn, answer]
     }
     /// Whether this connecting socket's filter keeps the SYN-ACK that comes
     /// from `to` to it at `from`, from a listener of options `theirs`, with
@@ -9023,7 +9039,7 @@ impl InetSocket {
                     Some((
                         &self.network,
                         self.sender(options, Some((from.ip(), to))),
-                        s.buffer,
+                        (s.buffer, self.shake_mtus((from, to), veth)),
                     )),
                 ),
                 (

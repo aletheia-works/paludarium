@@ -526,8 +526,12 @@ impl NativeFs {
             #[cfg(unix)]
             if new.settled(group) != new.mode {
                 let mode = new.settled(group) & 0o7777;
-                file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))
-                    .map_err(err)?;
+                let set = file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode));
+                // A host that gives the bit back to none leaves a file
+                // without it, which is made all the same.
+                if mode & 0o2000 == 0 {
+                    set.map_err(err)?;
+                }
             }
         }
         #[cfg(windows)]
@@ -625,9 +629,9 @@ impl NativeFs {
     }
     /// [`made`] for the file just made at `p`, which is `new`'s; one that is
     /// gone already has nothing to record.
-    fn made(&self, p: &[u8], new: New) {
+    fn made(&self, p: &[u8], group: Option<u32>, new: New) {
         if let Ok(key) = self.key(p, false) {
-            made(key, self.group_above(p), new);
+            made(key, group, new);
         }
     }
     /// The group of the directory that `p` is in, if that gives it to what is
@@ -1214,9 +1218,10 @@ fn make_node(
     let own = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&node));
     // The directory it is in may give it a group that the mode was not
     // chosen for.
-    let mode = Mode::from_raw_mode(new.settled(fs.group_above(p)) & 0o7777);
+    let group = fs.group_above(p);
+    let mode = Mode::from_raw_mode(new.settled(group) & 0o7777);
     let _ = rustix::fs::chmod(own.as_str(), mode);
-    fs.made(p, new);
+    fs.made(p, group, new);
     fs.metadata(p, false)
 }
 
@@ -1699,7 +1704,7 @@ impl HostFs for NativeFs {
             builder
         };
         self.root.create_dir_with(path(p)?, &builder).map_err(err)?;
-        self.made(p, new);
+        self.made(p, self.group_above(p), new);
         Ok(())
     }
     fn unlink(&self, p: &[u8], d: bool) -> Result<(), Errno> {
@@ -1793,7 +1798,7 @@ impl HostFs for NativeFs {
             }
             .map_err(err)?;
         }
-        self.made(b, new);
+        self.made(b, self.group_above(b), new);
         Ok(())
     }
     fn readlink(&self, p: &[u8]) -> Result<Vec<u8>, Errno> {
@@ -3779,6 +3784,29 @@ mod files_tests {
             assert_eq!(whose("file"), (1000, group));
         }
     }
+    /// The mode [`New::settled`] gives for the group a directory gives, by
+    /// what the maker saw.
+    #[test]
+    fn a_mode_is_settled_by_the_group_a_directory_gives() {
+        let of = |mode, above| New {
+            mode,
+            above,
+            ..New::default()
+        };
+        let look = |group, lost| Some(crate::Look { group, lost });
+        // No look, or the same group as at the look: the mode as it is.
+        assert_eq!(of(0o2775, None).settled(Some(60)), 0o2775);
+        assert_eq!(of(0o775, look(Some(60), true)).settled(Some(60)), 0o775);
+        assert_eq!(of(0o2775, look(Some(60), false)).settled(Some(60)), 0o2775);
+        assert_eq!(of(0o2775, look(None, false)).settled(None), 0o2775);
+        // No group after all: the bit that was taken out, and no other.
+        assert_eq!(of(0o775, look(Some(60), true)).settled(None), 0o2775);
+        assert_eq!(of(0o775, look(Some(60), false)).settled(None), 0o775);
+        // A group that was not seen: no bit with the group's execute bit.
+        assert_eq!(of(0o2775, look(None, false)).settled(Some(60)), 0o775);
+        assert_eq!(of(0o2775, look(Some(70), false)).settled(Some(60)), 0o775);
+        assert_eq!(of(0o2765, look(None, false)).settled(Some(60)), 0o2765);
+    }
     /// A file has no set-group-ID bit beside a group that its directory gives
     /// and its maker did not choose the mode for.
     #[cfg(unix)]
@@ -3806,6 +3834,7 @@ mod files_tests {
         // a file.
         let above = x.fs().metadata(b"d", true).unwrap();
         if above.mode & 0o2000 == 0 || made(b"d/kept", plain) != (60, 0o2000) {
+            eprintln!("the host keeps no set-group-ID bit: nothing checked");
             return;
         }
         assert_eq!(made(b"d/file", seen), (60, 0));

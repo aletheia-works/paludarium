@@ -16,7 +16,7 @@ mod space_lock;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{
     Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
     RwLockWriteGuard, Weak,
@@ -10941,6 +10941,11 @@ pub struct AddressSpace {
     /// the 8-byte descriptors `modify_ldt` wrote, as many as the highest
     /// entry written; a fork's copy keeps it, a new space (exec) has none.
     ldt: Mutex<Vec<u64>>,
+    /// The kernel's dumpable value for this space, as Linux keeps it in
+    /// the `mm`'s flags: 1 at first, and a new space (exec) starts so; a
+    /// fork's copy keeps it. Every process that runs in the space has this
+    /// one value, which a [`MemoryView`] still reads once the space is gone.
+    dumpable: Arc<AtomicU8>,
 }
 
 /// An address space's VMAs for as long as a thread uses it, as Linux's
@@ -10950,6 +10955,8 @@ pub struct AddressSpace {
 pub struct MemoryView {
     data: Weak<Mutex<AddressSpaceData>>,
     serialization: Arc<SpaceMutex>,
+    /// The space's [`AddressSpace::dumpable`].
+    dumpable: Arc<AtomicU8>,
 }
 
 /// What [`MemoryView::vma_with_source`] finds of one moment: a VMA, its file
@@ -10967,6 +10974,12 @@ impl MemoryView {
     #[must_use]
     pub fn id(&self) -> Option<u64> {
         self.with_data(AddressSpaceData::id)
+    }
+    /// [`AddressSpace::dumpable`] of the space, as it was last if the space
+    /// is gone. No lock is taken.
+    #[must_use]
+    pub fn dumpable(&self) -> &AtomicU8 {
+        &self.dumpable
     }
     /// Whether this is a view of `space`, while it lives.
     #[must_use]
@@ -11689,6 +11702,7 @@ impl AddressSpace {
             ended_out_of_memory: AtomicBool::new(false),
             membarrier: AtomicU32::new(0),
             ldt: Mutex::new(Vec::new()),
+            dumpable: Arc::new(AtomicU8::new(1)),
         }
     }
     fn locked(&self) -> AddressSpaceGuard<'_> {
@@ -11789,6 +11803,10 @@ impl AddressSpace {
         child
             .membarrier
             .store(self.membarrier.load(Ordering::SeqCst), Ordering::SeqCst);
+        // And its flags, the dumpable value among them.
+        child
+            .dumpable
+            .store(self.dumpable.load(Ordering::SeqCst), Ordering::SeqCst);
         // ldt_dup_context copies the parent's LDT.
         child
             .ldt()
@@ -12137,7 +12155,14 @@ impl AddressSpace {
         MemoryView {
             data: Arc::downgrade(&self.data),
             serialization: Arc::clone(&self.serialization),
+            dumpable: Arc::clone(&self.dumpable),
         }
+    }
+    /// The kernel's dumpable value for this space, shared by every process
+    /// that runs in it.
+    #[must_use]
+    pub fn dumpable(&self) -> &AtomicU8 {
+        &self.dumpable
     }
     /// A consistent mapping snapshot; borrowed entries cannot outlive the lock.
     pub fn mappings(&self) -> impl Iterator<Item = Mapping> {

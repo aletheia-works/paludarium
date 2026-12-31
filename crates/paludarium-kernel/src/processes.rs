@@ -64,6 +64,19 @@ pub(crate) enum Dumpable {
 impl Dumpable {
     /// What a change of credentials, or an exec not of the same IDs, leaves
     /// a process when `fs.suid_dumpable` is `value` (`set_dumpable`).
+    /// The value address space `space` holds, which every process that
+    /// runs in it shares: the one place a process's value is kept.
+    fn of(space: &AddressSpace) -> OfSpace<'_> {
+        OfSpace(space.dumpable())
+    }
+    /// What an address space's value `value` says.
+    pub(crate) fn read(value: &std::sync::atomic::AtomicU8) -> Self {
+        match value.load(Ordering::SeqCst) {
+            1 => Self::User,
+            2 => Self::Root,
+            _ => Self::Disable,
+        }
+    }
     fn after_change(value: i32) -> Self {
         match value {
             1 => Self::User,
@@ -75,6 +88,18 @@ impl Dumpable {
     /// check but the core dump's asks (`get_dumpable(mm) != SUID_DUMP_USER`).
     pub(crate) fn user(self) -> bool {
         self == Self::User
+    }
+}
+
+/// An address space's dumpable value ([`Dumpable::of`]).
+struct OfSpace<'a>(&'a std::sync::atomic::AtomicU8);
+
+impl OfSpace<'_> {
+    fn value(&self) -> i32 {
+        Dumpable::read(self.0) as i32
+    }
+    fn set(&self, to: Dumpable) {
+        self.0.store(to as u8, Ordering::SeqCst);
     }
 }
 
@@ -106,6 +131,10 @@ struct Entry {
     arrived: u64,
     group: Arc<ThreadGroup>,
     status: Option<ExitStatus>,
+    /// How dumpable it was as it ended ([`Processes::finish`], the one place
+    /// that writes it): a process that has ended is in no memory, and is
+    /// seen so whatever a process still in that memory sets after it.
+    ended_dumpable: Option<Dumpable>,
     /// Process group ID; inherited on fork and kept across exec.
     pgid: u32,
     /// Session ID, inherited the same way. The first process's session is
@@ -132,8 +161,6 @@ struct Entry {
     /// The IDs of the last of its threads to exit, which its children's
     /// parent-death signals come from.
     last_thread: Option<(u32, TaskIds)>,
-    /// PR_SET_DUMPABLE, recorded for PR_GET_DUMPABLE.
-    dumpable: Dumpable,
     /// The user namespace its program runs in, where a reader of an
     /// undumpable process needs `CAP_SYS_PTRACE` (Linux's
     /// `exec_state->user_ns`): set at exec, kept across fork.
@@ -186,6 +213,11 @@ struct Entry {
     held: bool,
 }
 impl Entry {
+    /// Whether, and to whom, the process is dumpable: the value of the
+    /// memory it runs in, or the one it ended with.
+    fn dumpable(&self) -> Dumpable {
+        self.ended_dumpable.unwrap_or_else(|| self.group.dumpable())
+    }
     /// The resource limits as they are now: the `RLIMIT_CPU` soft limit is
     /// the thread group's, which sending SIGXCPU raises.
     fn limits(&self) -> [(u64, u64); RLIMITS] {
@@ -620,6 +652,7 @@ impl Processes {
                     arrived: arrival(),
                     group,
                     status: None,
+                    ended_dumpable: None,
                     // Like its session, the first process's group is outside
                     // the emulator, and Linux shows an ID outside a PID
                     // namespace as 0. So the process is no group's leader and
@@ -631,7 +664,6 @@ impl Processes {
                     limits: DEFAULT_LIMITS,
                     death_signals: BTreeMap::new(),
                     last_thread: None,
-                    dumpable: Dumpable::User,
                     exec_user: crate::users::UserNs::default(),
                     stop_report: None,
                     continue_report: false,
@@ -1042,14 +1074,14 @@ impl Processes {
         space: Arc<Namespace>,
     ) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let (pgid, sid, limits, (dumpable, exec_user), oom, (terminal, autogroup)) =
+        let (pgid, sid, limits, exec_user, oom, (terminal, autogroup)) =
             entries.get(&parent).map_or_else(
                 || {
                     (
                         pid,
                         0,
                         DEFAULT_LIMITS,
-                        (Dumpable::User, Default::default()),
+                        crate::users::UserNs::default(),
                         (0, 0),
                         (None, self.autogroups.make()),
                     )
@@ -1059,7 +1091,7 @@ impl Processes {
                         p.pgid,
                         p.sid,
                         p.limits(),
-                        (p.dumpable, p.exec_user.clone()),
+                        p.exec_user.clone(),
                         p.oom,
                         (p.terminal.clone(), Arc::clone(&p.autogroup)),
                     )
@@ -1093,6 +1125,7 @@ impl Processes {
                 arrived: arrival(),
                 group,
                 status: None,
+                ended_dumpable: None,
                 pgid,
                 sid,
                 executed: false,
@@ -1100,7 +1133,6 @@ impl Processes {
                 limits,
                 death_signals: BTreeMap::new(),
                 last_thread: None,
-                dumpable,
                 exec_user,
                 stop_report: None,
                 continue_report: false,
@@ -1122,7 +1154,13 @@ impl Processes {
         );
     }
     /// `prctl` options kept per process.
-    fn prctl(&self, pid: u32, tid: u32, option: u64, a: [u64; 6]) -> Result<Option<i32>, Errno> {
+    fn prctl(
+        &self,
+        (pid, tid): (u32, u32),
+        space: &AddressSpace,
+        option: u64,
+        a: [u64; 6],
+    ) -> Result<Option<i32>, Errno> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = entries.get_mut(&pid).ok_or(Errno(3))?;
         match option {
@@ -1144,13 +1182,15 @@ impl Processes {
             // PR_GET_DUMPABLE, PR_SET_DUMPABLE
             // PR_GET_DUMPABLE gives 2 too, which PR_SET_DUMPABLE does not
             // take (`EINVAL`).
-            3 => Ok(Some(entry.dumpable as i32)),
+            // The value is the address space's, which every process that
+            // runs in it reads and sets (`get_dumpable(mm)`).
+            3 => Ok(Some(Dumpable::of(space).value())),
             4 if a[1] <= 1 => {
-                entry.dumpable = if a[1] == 1 {
+                Dumpable::of(space).set(if a[1] == 1 {
                     Dumpable::User
                 } else {
                     Dumpable::Disable
-                };
+                });
                 Ok(None)
             }
             // PR_SET_CHILD_SUBREAPER, PR_GET_CHILD_SUBREAPER (written out by
@@ -1559,11 +1599,11 @@ impl Processes {
     /// its process becomes as dumpable as `fs.suid_dumpable` says (0, undumpable, by
     /// default) and the thread forgets its parent-death signal, as Linux's
     /// `commit_creds` does.
-    pub(crate) fn credentials_changed(&self, pid: u32, tid: u32) {
+    pub(crate) fn credentials_changed(&self, pid: u32, tid: u32, space: &AddressSpace) {
         let after = Dumpable::after_change(self.sysctls.suid_dumpable());
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        Dumpable::of(space).set(after);
         if let Some(entry) = entries.get_mut(&pid) {
-            entry.dumpable = after;
             entry.death_signals.remove(&tid);
         }
     }
@@ -1703,7 +1743,8 @@ impl Processes {
         }
     }
     /// After exec, the process is dumpable, or with `dumpable` false as
-    /// dumpable as `fs.suid_dumpable` says, its program runs in user
+    /// dumpable as `fs.suid_dumpable` says, which is given back for the
+    /// program's new address space to hold; its program runs in user
     /// namespace `exec_user`, it may forget its parent-death signal, and a
     /// secure exec lowers its RLIMIT_STACK soft limit to 8 MiB (`_STK_LIM`),
     /// as Linux's `begin_new_exec` does.
@@ -1713,7 +1754,7 @@ impl Processes {
         (dumpable, exec_user): (bool, crate::users::UserNs),
         forget_death_signal: bool,
         secure: bool,
-    ) {
+    ) -> Dumpable {
         let dumpable = if dumpable {
             Dumpable::User
         } else {
@@ -1721,7 +1762,6 @@ impl Processes {
         };
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get_mut(&pid) {
-            entry.dumpable = dumpable;
             entry.exec_user = exec_user;
             if forget_death_signal {
                 entry.death_signals.clear();
@@ -1730,6 +1770,7 @@ impl Processes {
                 entry.limits[3].0 = entry.limits[3].0.min(8 << 20);
             }
         }
+        dumpable
     }
     pub(crate) fn mark_executed(&self, pid: u32) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1920,7 +1961,7 @@ impl Processes {
             rss_limit: entry.limits[5].0,
             queue_limit: entry.limits[crate::sigpending::RLIMIT_SIGPENDING].0,
             limits: entry.limits(),
-            dumpable: entry.dumpable,
+            dumpable: entry.dumpable(),
             exec_user: entry.exec_user.clone(),
             zombie: entry.status.is_some(),
             exit_code: wait_code(entry.status, entry.dumped, &entry.group),
@@ -2014,6 +2055,7 @@ impl Processes {
                 return;
             }
             entry.status = Some(entry.group.status().unwrap_or(status));
+            entry.ended_dumpable = Some(entry.group.dumpable());
         } else {
             return;
         }
@@ -2727,7 +2769,7 @@ impl Processes {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = entries.get(&pid)?;
         let limit = entry.limits[4].0;
-        (entry.dumpable.user() && limit >= crate::coredump::MIN_LIMIT).then_some(limit)
+        (entry.dumpable().user() && limit >= crate::coredump::MIN_LIMIT).then_some(limit)
     }
     /// Who `pid` is, for its core, whose leader has the IDs `leader`.
     pub(crate) fn core_identity(
@@ -4093,7 +4135,7 @@ impl PidFd {
             pid,
             parent: entry.parent,
             credentials,
-            dumpable: entry.dumpable,
+            dumpable: entry.dumpable(),
         })
     }
     /// What `/proc/self/fdinfo` adds for it, as Linux's
@@ -4717,7 +4759,7 @@ impl Kernel {
         }
         match self
             .processes
-            .prctl(self.process.pid, thread.tid, a[0], a)?
+            .prctl((self.process.pid, thread.tid), mem, a[0], a)?
         {
             Some(value) if a[0] == 2 || a[0] == 37 => {
                 mem.write(GuestAddr(a[1]), &value.to_le_bytes())
@@ -5472,7 +5514,7 @@ impl Kernel {
             // As any change of credentials (`commit_creds`).
             if thread.state.credentials.resets_dumpable(&credentials) {
                 self.processes
-                    .credentials_changed(self.process.pid, thread.tid);
+                    .credentials_changed(self.process.pid, thread.tid, mem);
             }
             self.group.set_task_ids(thread.tid, credentials.task_ids());
             self.group.own_keyrings(thread.tid);
@@ -7704,7 +7746,7 @@ impl Kernel {
         // capability the thread did not have.
         let changed = old.resets_dumpable(&credentials);
         let dumpable = old.euid == old.uid && old.egid == old.gid && unread.is_empty() && !changed;
-        self.processes.executed_as(
+        let dumpable = self.processes.executed_as(
             self.process.pid,
             (dumpable, old.exec_user(&unread)),
             secure || changed,
@@ -7719,6 +7761,9 @@ impl Kernel {
         thread.state.credentials = credentials;
         self.processes.mark_executed(self.process.pid);
         let memory = Arc::new(memory);
+        // The new space has the program's dumpable value before any other
+        // process can see the process in it; the one it leaves keeps its own.
+        Dumpable::of(&memory).set(dumpable);
         // The address space it leaves keeps its peak (`exec_mm_put_old`).
         self.group.keep_peak(mem.resident_pages().0);
         // The process runs in the new space from here on, before its parent

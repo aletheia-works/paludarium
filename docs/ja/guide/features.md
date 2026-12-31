@@ -8437,7 +8437,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   親になったスレッドが終わるたびにまた送ります）、`PR_SET_DUMPABLE`
   （0 か 1 で、ほかは `EINVAL`。`fs.suid_dumpable` の 2 がそうしたあとは
   `PR_GET_DUMPABLE` が 2 も返します。`execve` は、上に書いた場合のほかは、また
-  ダンプできるようにします）、
+  ダンプできるようにします。この値は、Linux が `mm` に持つのと同じく、アドレス空間の
+  ものです。メモリーを共有するプロセス（`vfork`、`CLONE_VM`）は、どれかがこの呼び出しや
+  ID の変更で決めた値を、どれも読みます。`fork` の写しと新しいプログラムのメモリーは、
+  それぞれの値を持ちます）、
   `PR_SET_KEEPCAPS`（スレッドごとで、`execve` で消えます）、ケーパビリティモジュールの
   `PR_CAPBSET_READ`、`PR_CAPBSET_DROP`（`CAP_SETPCAP` が要ります）、`PR_GET_SECUREBITS`、
   `PR_SET_SECUREBITS`（ロックされたビットは変えません。`CAP_SETPCAP` がなければ、

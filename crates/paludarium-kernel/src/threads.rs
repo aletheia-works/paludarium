@@ -3619,6 +3619,18 @@ impl ThreadGroup {
             .get(&tid)
             .is_some_and(|inbox| inbox.tif().uninterruptible())
     }
+    /// Whether, and to whom, the process is dumpable (`get_dumpable`), for
+    /// whoever asks from outside it: the value of the address space it runs
+    /// in, as its threads last published it; as a process is at first while
+    /// none has shown its memory.
+    pub(crate) fn dumpable(&self) -> crate::processes::Dumpable {
+        self.tasks()
+            .by_tid
+            .values()
+            .find_map(|task| task.public.as_ref()?.memory.as_ref())
+            .map(|view| crate::processes::Dumpable::read(view.dumpable()))
+            .unwrap_or_default()
+    }
     /// Whether a thread of this group runs in `space`, as it last published.
     pub(crate) fn uses_memory(&self, space: &paludarium_mmu::AddressSpace) -> bool {
         self.tasks().by_tid.values().any(|task| {

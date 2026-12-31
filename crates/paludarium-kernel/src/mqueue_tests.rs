@@ -1417,9 +1417,10 @@ fn a_state_line_is_shorter_than_a_new_queue_s_file() {
 /// What is not a plain read of a queue's file, with the answers of
 /// `tests/guests/processes/queue-copies.c` on Linux 7.4: `io_submit` refuses
 /// a read of one as it is submitted, `sendfile` and `splice` refuse one to
-/// take from unless they are asked for nothing, and a `preadv2` with
-/// `RWF_NOWAIT` is refused. A file made empty (the size of a new queue's
-/// here) answers the same.
+/// take from unless they are asked for nothing, once a pipe that takes it
+/// has room and a reader, and a copy to another queue or within the queue
+/// is refused as one with no way to write. A `preadv2` with `RWF_NOWAIT` is
+/// refused (`queue-reads.c`). A file of any size answers the same.
 #[test]
 fn a_queue_s_file_is_not_spliced_and_not_read_by_io_submit() {
     const END: u64 = DATA + 4 * PAGE_SIZE;
@@ -1473,6 +1474,34 @@ fn a_queue_s_file_is_not_spliced_and_not_read_by_io_submit() {
         assert_eq!(e.call(40, [write, q, 0, 0, 0, 0]), 0);
         assert_eq!(e.call(275, [q, 0, write, 0, 0, 0]), 0);
     }
+    // A pipe with no room answers before the queue is looked at, and so does
+    // one with no reader.
+    assert_eq!(e.call(PIPE2, [FDS + 8, 0o4000, 0, 0, 0, 0]), 0);
+    let ends = e.get(FDS + 8, 8);
+    let [read, full] =
+        [0, 4].map(|at| u64::from(u32::from_le_bytes(ends[at..at + 4].try_into().unwrap())));
+    e.put(DATA, &[0; 4096]);
+    while e.call(1, [full, DATA, 4096, 0, 0, 0]) > 0 {}
+    e.put(OFFSET, &0u64.to_le_bytes());
+    assert_eq!(e.call(40, [full, q, OFFSET, 100, 0, 0]), -11);
+    assert_eq!(e.call(275, [q, OFFSET, full, 0, 100, 0]), -11);
+    assert_eq!(e.call(3, [read, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(40, [full, q, OFFSET, 100, 0, 0]), -32);
+    assert_eq!(e.call(275, [q, OFFSET, full, 0, 100, 0]), -32);
+    // To another queue, and within the queue: nothing writes one, and no
+    // bytes are none.
+    let other = Env::dev_path("-kept-other");
+    let at = e.name(&other);
+    let to = e.call(OPEN, [at, O_RDWR | O_CREAT | O_EXCL, 0o600, 0, 0, 0]);
+    assert!(to >= 0, "{to}");
+    for to in [to as u64, q] {
+        e.put(OFFSET, &0u64.to_le_bytes());
+        e.put(OFFSET + 8, &30u64.to_le_bytes());
+        assert_eq!(e.call(326, [q, OFFSET, to, OFFSET + 8, 10, 0]), -22);
+        assert_eq!(e.call(326, [q, OFFSET, to, OFFSET + 8, 0, 0]), 0);
+    }
+    assert_eq!(e.call(40, [to as u64, q, OFFSET, 10, 0, 0]), -22);
+    assert_eq!(e.call(40, [to as u64, q, OFFSET, 0, 0, 0]), 0);
     // preadv2 with RWF_NOWAIT at the file's position, into a page not mapped.
     assert_eq!(truncate(&mut e, 0), 0);
     e.put(IOV, &[END.to_le_bytes(), 100u64.to_le_bytes()].concat());

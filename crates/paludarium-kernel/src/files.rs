@@ -7793,9 +7793,10 @@ pub(crate) fn copy_range(
         return Err(Errno::EBADF);
     }
     // Both files must be on one filesystem, and a message queue's file is
-    // on one that copies to no other and has no copy of its own.
+    // on one with only the queues.
     let same_mount = descriptor_device(c, input) == descriptor_device(c, output);
-    if !same_mount || crate::mqueue::is_queue(&*input.file) {
+    let queues = [input, output].map(|d| crate::mqueue::is_queue(&*d.file));
+    if !same_mount || queues == [true, false] {
         return Err(Errno(18));
     }
     // An immutable file is not written (`generic_copy_file_checks`).
@@ -7931,11 +7932,17 @@ fn send(
         return Ok(0);
     }
     let source = input.stat()?;
-    // A message queue's file has only a plain read, which nothing splices.
-    if source.mode & 0o170000 != REGULAR || crate::mqueue::is_queue(&*input) {
+    // A message queue's file has only a plain read, which nothing splices:
+    // a pipe answers first for its room and its readers
+    // ([`splice::file_to_pipe`]), anything else not at all.
+    let queue = crate::mqueue::is_queue(&*input);
+    if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {
         return Err(Errno::EINVAL);
     }
-    let count = count.min(read_limit(&input, &source).saturating_sub(from));
+    let count = match queue {
+        true => count,
+        false => count.min(read_limit(&input, &source).saturating_sub(from)),
+    };
     if count == 0 {
         return Ok(0);
     }
@@ -9355,10 +9362,20 @@ fn aio_read(
         (total, At::Position(flags & RWF_NOWAIT != 0))
     };
     // A message queue's file has a plain read, which gives a ring what it
-    // gives `read`: as much as can be written ([`partial_read_len`]).
+    // gives `read`: as much as can be written ([`partial_read_len`]) of the
+    // bytes the read is of, and no page past them is asked.
     let len = match memory {
         Memory::Guest(segments) if crate::mqueue::is_queue(&**file) => {
-            partial_read_len(c, file, segments, len)?
+            let mut left = len;
+            let asked: Vec<_> = segments
+                .iter()
+                .map(|&(base, length)| {
+                    let length = length.min(left);
+                    left -= length;
+                    (base, length)
+                })
+                .collect();
+            partial_read_len(c, file, &asked, len)?
         }
         _ => {
             memory.writable_prefix(c, len)?;

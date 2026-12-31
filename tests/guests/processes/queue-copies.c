@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mqueue.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,7 +148,10 @@ static void copies(const char *scene, int fd, int rings) {
         told(what, fd, aio(fd, bad, 100, place));
         if (!rings) continue;
         snprintf(what, sizeof what, " ring read at %ld", place);
-        told(what, fd, ring(fd, line, 100, place));
+        memset(line, 0, sizeof line);
+        long got = ring(fd, line, 100, place);
+        told(what, fd, got);
+        printf(" [%.*s]\n", got > 1 ? (int)got - 1 : 0, line);
         snprintf(what, sizeof what, " ring read at %ld into a bad address", place);
         told(what, fd, ring(fd, bad, 100, place));
         snprintf(what, sizeof what, " ring read at %ld of 100 into 5 bytes before a bad address", place);
@@ -182,9 +186,62 @@ static void copies(const char *scene, int fd, int rings) {
     told(" io_submit write of parts", fd, aio_of(8, fd, (char *)&part, 1, 0));
     fflush(stdout);
 }
+/* The result of a call, or its error. */
+static void said(const char *what, long result) {
+    printf("%s: %ld\n", what, result < 0 ? -(long)errno : result);
+    fflush(stdout);
+}
+/* The copies whose other end would answer first: a pipe that is full, one
+   with no reader, and another queue or the queue itself to copy to. */
+static void corners(int fd) {
+    int full[2], closed[2];
+    char bytes[4096] = "";
+    off_t from;
+    loff_t start, to;
+    puts("to other ends");
+    if (pipe2(full, O_NONBLOCK)) fail("pipe2");
+    while (write(full[1], bytes, sizeof bytes) > 0) {
+    }
+    from = 0;
+    said(" sendfile to a full pipe", sendfile(full[1], fd, &from, 100));
+    /* Not asked: a sendfile of no bytes to a full pipe, which Linux has wait
+       for room (EAGAIN) and the emulator answers with 0 (`limitations.md`). */
+    start = 0;
+    said(" splice to a full pipe", splice(fd, &start, full[1], NULL, 100, 0));
+    said(" splice to a full pipe that would not wait", splice(fd, &start, full[1], NULL, 100, SPLICE_F_NONBLOCK));
+    if (pipe2(closed, O_NONBLOCK) || close(closed[0])) fail("pipe2");
+    from = 0;
+    said(" sendfile to a pipe with no reader", sendfile(closed[1], fd, &from, 100));
+    start = 0;
+    said(" splice to a pipe with no reader", splice(fd, &start, closed[1], NULL, 100, 0));
+    struct mq_attr attr = {.mq_maxmsg = 2, .mq_msgsize = 16};
+    mq_unlink(NAME "-other");
+    int other = mq_open(NAME "-other", O_CREAT | O_EXCL | O_RDWR, 0600, &attr);
+    if (other < 0) fail("mq_open of another");
+    start = 0;
+    said(" copy_file_range to another queue", copy_file_range(fd, &start, other, NULL, 10, 0));
+    start = 0;
+    said(" copy_file_range of none to another queue", copy_file_range(fd, &start, other, NULL, 0, 0));
+    start = 0, to = 30;
+    said(" copy_file_range within the queue", copy_file_range(fd, &start, fd, &to, 10, 0));
+    start = 0, to = 30;
+    said(" copy_file_range of none within the queue", copy_file_range(fd, &start, fd, &to, 0, 0));
+    start = 0, to = 0;
+    said(" copy_file_range onto the same place", copy_file_range(fd, &start, fd, &to, 10, 0));
+    from = 0;
+    said(" sendfile to another queue", sendfile(other, fd, &from, 10));
+    from = 0;
+    said(" sendfile of none to another queue", sendfile(other, fd, &from, 0));
+    if (mq_unlink(NAME "-other")) fail("mq_unlink of another");
+    close(other);
+    close(full[0]);
+    close(full[1]);
+    close(closed[1]);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
     alarm(40);
+    signal(SIGPIPE, SIG_IGN);
     bad = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (bad == MAP_FAILED) fail("mmap");
     bad += 4096;
@@ -201,6 +258,7 @@ int main(void) {
     copies("as made", fd, 0);
     if (mq_send(fd, "abc", 3, 0)) fail("mq_send");
     copies("with a message", fd, 1);
+    corners(fd);
     printf("ftruncate to 5: %d\n", ftruncate(fd, 5) ? -errno : 0);
     copies("made shorter", fd, 1);
     printf("ftruncate to 0: %d\n", ftruncate(fd, 0) ? -errno : 0);

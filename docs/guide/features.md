@@ -214,7 +214,7 @@ kernel.
   of a file, 2⁶³ - 1 bytes, or 2³¹ - 1 in `/proc`, on, `EINVAL` for an overlap in one file, and
   `EINVAL` for a negative offset); it stops at that size. `RLIMIT_FSIZE` and
   that size count only when there is something to copy.
-  `sendfile` reads a regular file into any writable file; into a
+  `sendfile` reads a regular file, but not a message queue's (`EINVAL`), into any writable file; into a
   pipe it is a `splice`, as Linux's `splice_file_to_pipe`: once the pipe has
   room it takes what fits and does not wait for more, waiting first only
   when the pipe is not `O_NONBLOCK`. Both update the given offsets or the

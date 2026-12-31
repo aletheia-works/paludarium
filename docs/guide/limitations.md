@@ -2259,7 +2259,9 @@ still follow 7.0 and are moving to master
     elsewhere is looked up on the host. `fallocate` takes a queue, where Linux
     refuses it, and tells no watch of the queue. What `sendfile`, `splice` and
     `copy_file_range` do with a queue to write to has not been compared with
-    Linux; from one, they are refused as Linux refuses them. A read
+    Linux; from one, they are refused as Linux refuses them, but for a
+    `sendfile` of no bytes to a pipe with no room, which gives 0 where Linux
+    gives `EAGAIN`. A read
     or write of one by a ring completes at once, where Linux has it wait for a
     message or for room (with `O_NONBLOCK`, only a write, and a read that got
     fewer bytes than it asked for but not none), and tells a watch only of a

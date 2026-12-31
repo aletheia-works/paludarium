@@ -11,6 +11,9 @@
 // The memory grows when more stacks overlap than ever before, and later
 // executions use that room again. What an execution keeps for good makes the
 // memory grow over and over instead.
+//
+// The launchers here take no heap reserve (reserveHeap: false): with one the
+// memory is at its maximum from the start, and these could tell nothing.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -76,7 +79,7 @@ async function run(launcher, program, started = () => {}) {
 
 /** Checks that after `warm` rounds of `round`, a series of `more` further ones comes, among the first `TRIES`, that does not make the memory grow at all. */
 async function bounded(warm, more, round) {
-  const launcher = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url) });
+  const launcher = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url), reserveHeap: false });
   const memory = shared;
   try {
     for (let i = 0; i < warm; i++) await round(launcher);
@@ -110,7 +113,7 @@ test("a run leaves no memory in use, however it ends", async t => {
 const MiB = 1024 * KiB, WRITES = "b80900000031ffbe00001000ba0300000041ba2200000049c7c0ffffffff4531c90f054885c0784d4889c331c031ff488d7424f8ba010000000f054885c0742c78334989dc41bd00001000b801000000bf010000004c89e64c89ea0f054885c07e134901c44929c575e1ebbfb83c00000031ff0f05b83c000000bf010000000f05";
 
 test("output that was handed over is not kept, however long the run", async () => {
-  const launcher = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url) });
+  const launcher = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url), reserveHeap: false });
   const memory = shared;
   try {
     const running = launcher.run({ program: "/guest", args: ["/guest"], files: { "/guest": elf(WRITES) } });

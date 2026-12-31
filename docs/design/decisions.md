@@ -185,14 +185,20 @@ the real work started.
   fails with "memory access out of bounds" on pages another thread has just
   grown; plain loads and stores do not. A test program of some 50 lines showed
   it in Node.js 22, 24, 25, 26 and 27.0.0-alpha.0 (V8 12.4 to 15.6), and not in
-  the nightly builds with V8 15.9 and 16.2, nor in Chromium, Firefox or WebKit.
-  V8's change is in its tags from 15.7.100, which is where the launcher stops
-  reserving. A network test of paludarium failed so in CI now and then. Calling
-  `memory.grow(0)` at each of the guest's system calls did not stop it (2 of 50
-  runs of the tests failed) and made a loop of system calls about 10% slower.
-  With the reserve the loop was as fast as without, within 1%, and the tests
-  used as much physical memory. That the reserve ends the failures was not
-  shown: 50 runs passed with it, and 50 without it.
+  the nightly builds with V8 15.9 and 16.2, nor in Chromium 161, Firefox 162 or
+  WebKit 27.2; older browsers were not run. V8's change is in its tags from
+  15.7.100, which is where the launcher stops reserving. A network test of
+  paludarium failed with this message in CI now and then; that it was this
+  fault was not shown. Calling `memory.grow(0)` at each of the guest's system
+  calls and after each wait did not stop it (2 of 50 runs of the tests failed)
+  and made a loop of 2,000,000 system calls about 10% slower. Without the
+  reserve that loop's medians were 4383 to 4620 ms, and with it 4326 to
+  4471 ms; the tests' largest resident size was 767 and 768 MiB. That the
+  reserve ends the failures was not shown: 50 runs passed with it, and 50
+  without it. On Linux a grown page counts against a strict commit limit
+  (`vm.overcommit_memory=2`) or a limit on the data size; what the reserve
+  costs there was not measured. `createPaludarium({ reserveHeap: false })`
+  leaves it out, and `true` takes it anywhere.
 - A finished Worker waits for the next thread, and only ends with the launcher.
   In WebKit, a Worker with an instance of a shared memory ending while another
   thread grows that memory crashes the page.

@@ -472,12 +472,13 @@ port.listen(async message => {
       // In WebKit, growing a shared memory while other threads run in it fails them ("Out of bounds
       // memory access") or crashes the page, so grow it to close to its maximum now, before any guest
       // runs (heap_reserve takes smaller blocks once a 64 MiB one no longer fits). The heap is
-      // reserved untouched, so the pages are not resident until used. Only in WebKit: on
-      // Windows, and in Firefox on Linux, the grown memory counts against the commit limit at once.
-      // Node.js with a V8 before 15.7.100 fails such threads too, where they use a bulk or an atomic
-      // instruction on the new pages before they learn of them: so there as well, but on Windows.
+      // reserved untouched, so the pages are not resident until used. Node.js with a V8 before
+      // 15.7.100 fails such threads too, where they use a bulk or an atomic instruction on the new
+      // pages before they learn of them: so there as well, but on Windows. Nowhere else: on Windows,
+      // and in Firefox on Linux, the grown memory counts against the commit limit at once. The
+      // launcher's reserveHeap option says otherwise.
       const host = { userAgent: globalThis.navigator?.userAgent, ...(isNode && { platform: process.platform, v8: process.versions.v8 }) };
-      if (typeof e.heap_reserve === "function" && reservesHeap(host)) {
+      if (typeof e.heap_reserve === "function" && (message.reserveHeap ?? reservesHeap(host))) {
         const before = memory.buffer.byteLength, reserved = e.heap_reserve(0xffffffff);
         heapReserve = { reserved, bytesBefore: before, bytesAfter: memory.buffer.byteLength };
       }

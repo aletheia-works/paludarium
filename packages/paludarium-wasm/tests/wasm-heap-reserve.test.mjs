@@ -1,9 +1,10 @@
-// In WebKit, the coordinator grows the memory to its maximum before any guest
-// runs, since WebKit fails threads or crashes the page when a shared memory
-// grows while other threads run in it. These check that the reserve takes
+// In WebKit, and on Node.js with a V8 before 15.7.100 but on Windows, the
+// coordinator grows the memory to its maximum before any guest runs, since
+// they fail threads (WebKit can crash the page) when a shared memory grows
+// while other threads run in it. These check that the reserve takes
 // smaller blocks once a whole one no longer fits, that it grows the memory to
 // its maximum wherever the heap ends, that later allocations reuse it instead
-// of growing it, and which browsers count as WebKit.
+// of growing it, which browsers count as WebKit and which Node.js reserve.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -53,7 +54,7 @@ test("allocations after the reserve do not grow the memory", () => {
   assert.equal(memory.buffer.byteLength, before);
 });
 
-test("only WebKit browsers reserve the heap", () => {
+test("of the browsers, only WebKit ones reserve the heap", () => {
   const webkit = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15",
     "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/158.0.8127.18 Mobile/15E148 Safari/604.1",

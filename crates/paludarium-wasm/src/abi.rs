@@ -232,7 +232,7 @@ const RESERVE_BLOCKS: usize = 128;
 /// allocator, which keeps them, so that later allocations need not grow the
 /// memory while guests run. In WebKit, growing a shared memory while other
 /// threads run in it makes them fail with "Out of bounds memory access" or
-/// crashes the page. It takes blocks of [`RESERVE_CHUNK`] while they fit,
+/// crashes the page; Node.js with a V8 before 15.7.100 fails them too. It takes blocks of [`RESERVE_CHUNK`] while they fit,
 /// then of half that size and so on down to [`RESERVE_LEAST`], so that the
 /// memory ends at its maximum rather than a block short of it. The list of
 /// blocks is allocated first, since growing it once the heap is full would

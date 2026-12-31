@@ -56,3 +56,14 @@ test("diagnostics() reports the memory's size, and the heap reserve where this N
     assert.ok(Number.isInteger(diagnostics.memoryBytes) && diagnostics.memoryBytes > 0 && diagnostics.memoryBytes % 65536 === 0);
   } finally { await launcher.dispose(); }
 });
+
+test("reserveHeap decides the heap reserve, whatever runs the launcher", async () => {
+  for (const reserveHeap of [false, true]) {
+    const launcher = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url), reserveHeap });
+    try {
+      const diagnostics = await launcher.diagnostics();
+      if (reserveHeap) assert.equal(diagnostics.heapReserve.bytesAfter, 1 << 30);
+      else { assert.equal(diagnostics.heapReserve, null); assert.ok(diagnostics.memoryBytes < 1 << 30); }
+    } finally { await launcher.dispose(); }
+  }
+});

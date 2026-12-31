@@ -6,7 +6,7 @@ export class PaludariumError extends Error {
   syscall?: number;
   /** When a Worker trapped: the shared memory's size in bytes then. */
   memoryBytes?: number;
-  /** When a Worker trapped: what the launcher's heap reserve did at its start, null where none ran (outside WebKit and the Node.js that need it). */
+  /** When a Worker trapped: what the launcher's heap reserve did at its start, null where none ran (see `reserveHeap`). */
   heapReserve?: { reserved: number; bytesBefore: number; bytesAfter: number } | null;
 }
 /**
@@ -134,7 +134,14 @@ export interface Launcher {
   diagnostics(): Promise<unknown>;
   dispose(): Promise<void>;
 }
-export interface PaludariumOptions { wasmUrl: string | URL; }
+export interface PaludariumOptions {
+  wasmUrl: string | URL;
+  /**
+   * Whether the launcher grows its memory to the maximum of 1 GiB at its start. Left out, it does where growing later can
+   * fail running threads: in WebKit, and on Node.js with a V8 before 15.7.100 but on Windows. `false` grows as needed there too.
+   */
+  reserveHeap?: boolean;
+}
 export type RunningGuest = Guest;
 export type Paludarium = Launcher;
 export function createPaludarium(options: PaludariumOptions): Promise<Paludarium>;

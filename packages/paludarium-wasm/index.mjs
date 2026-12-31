@@ -96,7 +96,7 @@ function entryPlan({ entries, files, filesystem }) {
   return { nodes, links };
 }
 /** C12: all Rust execution and locking takes place in dedicated Workers. */
-export async function createPaludarium({ wasmUrl }) {
+export async function createPaludarium({ wasmUrl, reserveHeap }) {
   const module = await WebAssembly.compile(await moduleBytes(wasmUrl));
   const memory = new WebAssembly.Memory({ initial: 128, maximum: 16384, shared: true });
   const coordinator = await spawnWorker(new URL("coordinator.mjs", import.meta.url));
@@ -133,7 +133,7 @@ export async function createPaludarium({ wasmUrl }) {
     } else if (report.type === "diagnostics") { pending.delete(report.id); clearTimeout(job.timer); job.resolve(report.diagnostics); }
     else if (report.type === "control") { pending.delete(report.id); job.resolve(report.value); }
   }, cause => void failAll(new PaludariumError("internal", String(cause))));
-  coordinator.postMessage({ type: "init", module, memory });
+  coordinator.postMessage({ type: "init", module, memory, reserveHeap });
   await ready;
   return {
     async createFileSystem(options = {}) {

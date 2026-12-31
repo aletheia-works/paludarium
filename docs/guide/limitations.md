@@ -1663,7 +1663,16 @@ still follow 7.0 and are moving to master
   state it had, which was not compared with Linux. Where the frame's `cs`, or
   an `ss` that it says to restore strictly, does not load either, none of the frame's registers is restored, so a
   `SIGSEGV` handler sees those the thread had; this too was not compared
-  with Linux. A far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
+  with Linux. A near `jmp`, `call` or `ret` to an address that is not
+  canonical gives the `SIGSEGV` of a page that is not mapped (`SEGV_MAPERR`
+  with the address, trap 14, error code 0x15, the instruction pointer at
+  the target), where Linux gives that of a general protection fault
+  (`SI_KERNEL`, address 0, trap 13, error code 0, the instruction pointer
+  not at the target). This was measured on Linux 7.4 for an indirect `jmp`
+  and `call` through a register and for a `ret`, to four such addresses;
+  whether the `ret` has taken its address off the stack by then, far
+  transfers, `iret` and `sysret` to such an address were not measured. A
+  far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
   Intel's CPUs do, where AMD's read `m16:32`. `set_thread_area` is not implemented,
   so the GDT's thread-local entries stay empty, and the limit of the CPU
   number segment is 0. A `mov` or `pop` to `%ss` does not hold off the

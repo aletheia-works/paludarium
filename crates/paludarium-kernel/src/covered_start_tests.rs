@@ -1,7 +1,7 @@
 //! A directory that something was mounted on since: a walk from it goes by its
 //! path and finds what covers it (`docs/guide/limitations.md`), and
-//! [`crate::files::Files::start_lost`] tells so. Each case compares what it
-//! says with the `name` that a lookup from the directory finds.
+//! [`crate::files::Files::start_lost`] tells so. Each case of a directory
+//! compares what it says with the `name` that a lookup from there finds.
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;
@@ -162,6 +162,20 @@ fn a_covered_start_of_a_walk_is_told() {
         (told(&mut e, fd), told(&mut e, CWD)),
         ((false, 3), (false, 3))
     );
+    // One that left the mount it was opened through, by a rename, and has
+    // a mount on its new path.
+    let (mut e, _) = uncovered();
+    for dir in ["/tmp/t/a", "/tmp/t/b", "/tmp/t/a/in"] {
+        assert_eq!(on(&mut e, 83, dir), 0);
+    }
+    make(&mut e, "/tmp/t/a/in/name", "own");
+    mount(&mut e, "/tmp/t/a", "/tmp/t/b");
+    let out = open(&mut e, CWD, "/tmp/t/b/in", DIRECTORY) as u64;
+    let (from, to) = (e.put(0, "/tmp/t/a/in"), e.put(1, "/tmp/t/out"));
+    assert_eq!(e.call(82, [from, to, 0, 0, 0]), 0);
+    let before = told(&mut e, out);
+    mount(&mut e, "/tmp/t/other", "/tmp/t/out");
+    assert_eq!((before, told(&mut e, out)), ((false, 3), (true, 5)));
     // A mount beside it covers nothing of it.
     let (mut e, fd) = uncovered();
     mount(&mut e, "", "/tmp/t/other");

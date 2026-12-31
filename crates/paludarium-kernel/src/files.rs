@@ -1821,10 +1821,14 @@ impl Files {
     /// directory's own names is not to be relied on. It walks that path to
     /// tell, each time it is asked: nothing is kept.
     ///
-    /// False where `dir` is no directory to start a walk in, where it left its
-    /// mount and is walked out of that, and where the file does not tell the
-    /// device it is on, as a directory the kernel makes (`/proc`, `/dev`):
-    /// of those a cover is not told.
+    /// False where `dir` is no directory to start a walk in, and where the
+    /// open file does not tell the device it is on, as a descriptor of a
+    /// directory the kernel makes (`/proc`, `/dev`): of those a cover is not
+    /// told. Nor is it told of a working directory whose hold was taken by
+    /// its path when a mount covered that already (`fchdir` to a covered
+    /// descriptor, a `pivot_root` since): the cover is what is held then. The
+    /// path and the hold of the working directory are read one after the
+    /// other, so a `chdir` of a thread that shares them may come between.
     #[cfg_attr(
         not(test),
         expect(
@@ -1833,18 +1837,19 @@ impl Files {
         )
     )]
     pub(crate) fn start_lost(&self, dir: u64) -> bool {
+        // One that left its mount goes by its path too, for a plain name.
         let (held, base) = match self.walk_from(dir) {
-            Ok(WalkFrom::Cwd(cwd)) if cwd.left.is_none() => {
+            Ok(WalkFrom::Cwd(cwd)) => {
                 let held = self.fs_holds().home.as_ref().map(|home| home.key());
                 (held, cwd.path)
             }
-            Ok(WalkFrom::Descriptor(d)) if d.file.left_mount().is_none() => {
+            Ok(WalkFrom::Descriptor(d)) => {
                 let held = (d.file.stat().ok())
                     .filter(|stat| stat.mode & 0o170_000 == 0o040_000)
                     .and_then(|stat| Some((d.file.mount_device()?, stat.inode)));
                 (held, walk_base(&d))
             }
-            _ => return false,
+            Err(_) => return false,
         };
         let Some(held) = held else {
             return false;

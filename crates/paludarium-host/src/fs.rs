@@ -896,6 +896,18 @@ pub struct New {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
+    /// The group the directory gives, as the maker saw it when it chose
+    /// `mode`: the file takes this one, so that its group and its
+    /// set-group-ID bit come of one look at the directory. `None` where the
+    /// maker did not look, and the file system does.
+    pub above: Option<Option<u32>>,
+}
+impl New {
+    /// The group the directory gives the file, if any: what the maker saw,
+    /// or else what `now` finds.
+    pub fn given(self, now: impl FnOnce() -> Option<u32>) -> Option<u32> {
+        self.above.unwrap_or_else(now)
+    }
 }
 /// A file of root's.
 impl From<u32> for New {
@@ -904,6 +916,7 @@ impl From<u32> for New {
             mode,
             uid: 0,
             gid: 0,
+            above: None,
         }
     }
 }

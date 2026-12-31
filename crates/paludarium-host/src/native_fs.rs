@@ -520,7 +520,7 @@ impl NativeFs {
             }
         }
         if !existed {
-            made(file_key(&file)?, self.group_above(p), new);
+            made(file_key(&file)?, new.given(|| self.group_above(p)), new);
         }
         #[cfg(windows)]
         if empties {
@@ -619,7 +619,7 @@ impl NativeFs {
     /// gone already has nothing to record.
     fn made(&self, p: &[u8], new: New) {
         if let Ok(key) = self.key(p, false) {
-            made(key, self.group_above(p), new);
+            made(key, new.given(|| self.group_above(p)), new);
         }
     }
     /// The group of the directory that `p` is in, if that gives it to what is
@@ -1368,7 +1368,8 @@ impl HostFs for NativeFs {
                 hook();
             }
         });
-        made(key, group_given(above.1, owner_of(above.0).1), new);
+        let group = new.given(|| group_given(above.1, owner_of(above.0).1));
+        made(key, group, new);
         let handle = NativeFile {
             #[cfg(target_os = "macos")]
             hidden: Some(hidden),
@@ -3730,6 +3731,7 @@ mod files_tests {
             mode: 0o640,
             uid: 1000,
             gid: 1000,
+            above: None,
         };
         // The directory for temporary files may give its group to this one.
         x.fs().set_mode(b".", 0o755).unwrap();
@@ -3783,6 +3785,7 @@ mod files_tests {
             mode: 0o600,
             uid: 1000,
             gid: 1000,
+            above: None,
         };
         super::files_tests::AFTER_TMPFILE.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {

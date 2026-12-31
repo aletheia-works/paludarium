@@ -20,6 +20,8 @@ struct Watched {
     files: paludarium_vfs::MemFs,
     seen: Mutex<Vec<(u32, u32, u32)>>,
     replaces: Mutex<bool>,
+    /// A mode the directory has by the time a file is made in it.
+    later: Mutex<Option<u32>>,
 }
 fn at(path: &[u8]) -> Vec<u8> {
     match path {
@@ -28,6 +30,11 @@ fn at(path: &[u8]) -> Vec<u8> {
     }
 }
 impl Watched {
+    fn turn(&self) {
+        if let Some(mode) = *self.later.lock().unwrap() {
+            self.files.set_mode(b"/d", mode).unwrap();
+        }
+    }
     fn look(&self, path: &[u8]) {
         let stat = self.files.metadata(&at(path), false).unwrap();
         self.seen
@@ -43,6 +50,9 @@ impl Watched {
 impl HostFs for Watched {
     fn open_as(&self, path: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         let there = self.files.metadata(&at(path), true).is_ok();
+        if !there {
+            self.turn();
+        }
         let file = self.files.open_as(&at(path), flags, new)?;
         if !there {
             self.look(path);
@@ -66,16 +76,19 @@ impl HostFs for Watched {
         Ok(())
     }
     fn make_fifo(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
+        self.turn();
         let stat = self.files.make_fifo(&at(path), new)?;
         self.look(path);
         Ok(stat)
     }
     fn make_socket(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
+        self.turn();
         let stat = self.files.make_socket(&at(path), new)?;
         self.look(path);
         Ok(stat)
     }
     fn tmpfile(&self, dir: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.turn();
         let file = self.files.tmpfile(&at(dir), flags, new)?;
         let stat = file.stat()?;
         self.seen
@@ -158,6 +171,7 @@ fn watched(directory: u64) -> (Env, Arc<Watched>) {
         files: paludarium_vfs::MemFs::new(),
         seen: Mutex::default(),
         replaces: Mutex::new(false),
+        later: Mutex::default(),
     });
     let mut mounted = paludarium_vfs::MountedFs::new(paludarium_vfs::MemFs::new());
     mounted
@@ -203,5 +217,41 @@ fn an_owner_belongs_to_the_file_not_the_name() {
         };
         assert_eq!(whose(b"/d/new"), (0, 0), "{call}");
         assert_eq!(whose(b"/made"), (1000, 1000), "{call}");
+    }
+}
+
+/// A new file's group and whether it keeps a set-group-ID bit are decided by
+/// one look at its directory, so the two always agree.
+#[test]
+fn a_new_files_group_and_its_set_group_id_bit_agree() {
+    const CALLS: [(&str, u64, [u64; 2]); 5] = [
+        ("open", OPEN, [0o101, 0o2775]),
+        ("file", MKNOD, [0o102_775, 0]),
+        ("fifo", MKNOD, [0o012_775, 0]),
+        ("socket", MKNOD, [0o142_775, 0]),
+        ("unnamed", OPEN, [O_TMPFILE | 2, 0o2775]),
+    ];
+    for (call, number, arguments) in CALLS {
+        for (directory, later, group, bit) in [
+            (0o777, None, 1000, 0o2000),
+            (0o777, Some(0o2777), 1000, 0o2000),
+            (0o2777, None, 70, 0),
+            (0o2777, Some(0o777), 70, 0),
+        ] {
+            let (mut e, files) = watched(directory);
+            *files.later.lock().unwrap() = later;
+            let path = if call == "unnamed" {
+                "/data/d"
+            } else {
+                "/data/d/new"
+            };
+            assert!(e.on(number, path, arguments) >= 0, "{call}");
+            let seen = files.seen.lock().unwrap().clone();
+            let [(mode, uid, gid)] = seen[..] else {
+                panic!("{call}: {seen:?}");
+            };
+            let found = (uid, gid, mode & 0o2000);
+            assert_eq!(found, (1000, group, bit), "{call} {directory:o} {later:?}");
+        }
     }
 }

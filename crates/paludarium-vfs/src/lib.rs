@@ -889,6 +889,8 @@ impl Tree {
         // inode_init_owner: in a set-group-ID directory a new file takes the
         // directory's group, and a new directory the bit as well.
         let group = (n.mode & 0o2000 != 0).then_some(n.owner.1);
+        let seen = new.above.filter(|_| !matches!(kind, Kind::Dir(_)));
+        let group = seen.unwrap_or(group);
         // tmpfs's `SHMEM_FL_INHERITED`: FS_NODUMP_FL and FS_NOATIME_FL.
         let inherited = n.attributes & (0x40 | 0x80);
         let Kind::Dir(children) = &mut n.kind else {

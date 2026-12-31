@@ -220,6 +220,7 @@ impl Credentials {
             mode,
             uid: self.fsuid,
             gid: self.fsgid,
+            above: None,
         }
     }
     pub(crate) fn task_ids(&self) -> TaskIds {

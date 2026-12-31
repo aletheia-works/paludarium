@@ -450,6 +450,35 @@ pub(crate) fn new_mode(creds: &Credentials, parent: &FileStat, mode: u32) -> u32
     mode
 }
 
+/// The mode a call makes a file with and, where it chose that by a look at the
+/// file's directory ([`new_mode`]), the group that directory gave then.
+#[derive(Clone, Copy)]
+pub(crate) struct Chosen {
+    pub(crate) mode: u32,
+    pub(crate) above: Option<Option<u32>>,
+}
+impl Chosen {
+    /// [`new_mode`] of `mode` in `parent`, with the group `parent` gives.
+    pub(crate) fn of(creds: &Credentials, parent: &FileStat, mode: u32) -> Self {
+        Self {
+            mode: new_mode(creds, parent, mode),
+            above: Some((parent.mode & 0o2000 != 0).then_some(parent.gid)),
+        }
+    }
+    /// What `creds` makes with it, less `umask`.
+    pub(crate) fn made_by(self, creds: &Credentials, umask: u32) -> paludarium_host::New {
+        paludarium_host::New {
+            above: self.above,
+            ..creds.makes(self.mode & !umask)
+        }
+    }
+}
+impl From<u32> for Chosen {
+    fn from(mode: u32) -> Self {
+        Self { mode, above: None }
+    }
+}
+
 /// `may_create`: writing and searching the directory a name goes into.
 pub(crate) fn may_create(creds: &Credentials, parent: &FileStat) -> Result<(), Errno> {
     permission(creds, parent, MAY_WRITE | MAY_EXEC)

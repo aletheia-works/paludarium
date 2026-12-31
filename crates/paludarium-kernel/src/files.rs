@@ -1,4 +1,5 @@
 //! Linux x86-64 file ABI and descriptor table. All guest memory is checked.
+use crate::permissions::Chosen;
 use crate::syscalls::{Context, Outcome};
 pub(crate) mod attributes;
 mod generated_names;
@@ -15016,10 +15017,10 @@ pub(crate) fn open_with(
                 let (file, path) = if flags & O_TMPFILE == O_TMPFILE {
                     open_tmpfile(c, &p, flags, mode)?
                 } else {
-                    let mode = created.as_ref().map_or(mode, |parent| {
-                        crate::permissions::new_mode(&c.process.credentials, parent, mode)
+                    let chosen = created.as_ref().map_or(mode.into(), |parent| {
+                        Chosen::of(&c.process.credentials, parent, mode)
                     });
-                    open_granted(c, &p, (flags, granted), mode)?
+                    open_granted(c, &p, (flags, granted), chosen)?
                 };
                 // A generated file that is no directory, as `do_open` refuses
                 // it (an `O_TMPFILE` open has `O_DIRECTORY` too), or as the walk
@@ -16499,9 +16500,8 @@ fn open_tmpfile(
         return Err(Errno::EOPNOTSUPP);
     }
     crate::permissions::permission(&c.process.credentials, &dir, MAY_WRITE | MAY_EXEC)?;
-    let mode = crate::permissions::new_mode(&c.process.credentials, &dir, mode);
-    let mode = mode & 0o7777 & !c.files.umask();
-    let new = c.process.credentials.makes(mode);
+    let chosen = Chosen::of(&c.process.credentials, &dir, mode & 0o7777);
+    let new = chosen.made_by(&c.process.credentials, c.files.umask());
     let file = c.files.fs().tmpfile(p, flags, new)?;
     let mut path = p.to_vec();
     if path.last() != Some(&b'/') {
@@ -16562,15 +16562,16 @@ fn open_path(
     c: &mut Context<'_>,
     p: &Route,
     flags: u32,
-    mode: u32,
+    chosen: Chosen,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
+    let mode = chosen.mode;
     let intent = crate::permissions::OpenIntent::of(flags);
     let dotted = generated_dots(c, p)?;
     if dotted != *p {
-        return open_path(c, &dotted, flags, mode);
+        return open_path(c, &dotted, flags, chosen);
     }
     if let Some(target) = crate::devices::through_link(p) {
-        return open_path(c, &Route::from_root(target), flags, mode);
+        return open_path(c, &Route::from_root(target), flags, chosen);
     }
     if outside_subset(c, p) {
         return Err(Errno::ENOENT);
@@ -16751,7 +16752,7 @@ fn open_path(
                 return Err(Errno(40)); // ELOOP
             }
             crate::devices::Entry::Link(target) => {
-                return open_path(c, &Route::from_root(target), flags, mode);
+                return open_path(c, &Route::from_root(target), flags, chosen);
             }
         }
     } else if let Some(namespace) = namespace_at(c, p, false)? {
@@ -17044,7 +17045,7 @@ fn open_path(
             } else {
                 return open_jumped(c, target, flags, mode);
             }
-            return open_path(c, &target, flags, mode);
+            return open_path(c, &target, flags, chosen);
         } else {
             let (mut stat, ..) = tasks::stat(c, p, &task, path.entry, false)?;
             if opens_to_write(flags) {
@@ -17271,7 +17272,7 @@ fn open_path(
         }
         let open = |c: &mut Context<'_>| {
             crate::leases::breaking(c, flags, |c| {
-                let new = c.process.credentials.makes(mode & !c.files.umask());
+                let new = chosen.made_by(&c.process.credentials, c.files.umask());
                 c.files.fs().open_as(p, flags, new)
             })
         };
@@ -17286,7 +17287,7 @@ fn open_path(
                 if REOPENED.with_borrow(Option::is_none) && on.is_some() {
                     REOPENED.set(Some((None, held.clone().or(on), None)));
                 }
-                let opened = open_granted(c, &target, (flags, granted), mode);
+                let opened = open_granted(c, &target, (flags, granted), chosen);
                 drop(held);
                 return opened;
             }
@@ -17301,9 +17302,9 @@ fn open_granted(
     c: &mut Context<'_>,
     p: &Route,
     (flags, granted): (u32, u32),
-    mode: u32,
+    chosen: Chosen,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
-    open_path(c, p, granted, mode).map_err(|error| match error {
+    open_path(c, p, granted, chosen).map_err(|error| match error {
         Errno::ENOENT if granted != flags => Errno(30),
         error => error,
     })
@@ -17601,7 +17602,7 @@ fn open_jumped(
     may_open_target(c, &file, flags)?;
     let keeps = mount_reached(c, None, &file, place.as_deref(), flags);
     REOPENED.set(Some((place, keeps, None)));
-    open_path(c, &file, flags, mode)
+    open_path(c, &file, flags, mode.into())
 }
 /// The directory of a task `d` holds, once the task is gone.
 fn gone_directory(d: &Descriptor) -> Option<GoneEnd> {
@@ -17827,7 +17828,7 @@ fn reopened_descriptor(
             Ok((PathOnly::of(Arc::clone(&d.file), flags), Vec::new()))
         }
         _ if d.path.is_empty() => Err(ENXIO),
-        _ if generated(&d.path) => open_path(c, &Route::from_root(&d.path[..]), flags, mode),
+        _ if generated(&d.path) => open_path(c, &Route::from_root(&d.path[..]), flags, mode.into()),
         // A path in another file system than this process's (another
         // process's root or mount namespace) is not this one's to open:
         // the link leads to the file itself.
@@ -17838,7 +17839,7 @@ fn reopened_descriptor(
             if own.as_ref().is_err_and(|e| *e == ENXIO)
                 && let Some((path, _)) = own_path_in(&c.files.fs(), &d, stat.inode)
             {
-                return open_path(c, &path, flags, mode);
+                return open_path(c, &path, flags, mode.into());
             }
             Ok((own?, d.path.clone()))
         }
@@ -17856,7 +17857,7 @@ fn reopened_descriptor(
                         file => return Ok((file?, d.path.clone())),
                     }
                 }
-                open_path(c, &path, flags, mode)
+                open_path(c, &path, flags, mode.into())
             }
             None => Ok((open_itself(c, &d, &stat, flags)?, d.path.clone())),
         },
@@ -21522,10 +21523,10 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
     if device {
         return Err(Errno::EPERM);
     }
-    let permissions = created.as_ref().map_or(mode, |parent| {
-        crate::permissions::new_mode(&c.process.credentials, parent, mode)
+    let chosen = created.as_ref().map_or((mode & 0o7777).into(), |parent| {
+        Chosen::of(&c.process.credentials, parent, mode & 0o7777)
     });
-    let new = (c.process.credentials).makes(permissions & 0o7777 & !c.files.umask());
+    let new = chosen.made_by(&c.process.credentials, c.files.umask());
     match kind {
         0o010000 => {
             c.files.fs().make_fifo(&p, new)?;

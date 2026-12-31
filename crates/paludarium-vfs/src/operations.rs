@@ -233,8 +233,9 @@ impl HostFs for MemFs {
             if !matches!(dir.kind, Kind::Dir(_)) {
                 return Err(Errno::ENOTDIR);
             }
-            if dir.mode & 0o2000 != 0 {
-                new.gid = dir.owner.1;
+            let now = || (dir.mode & 0o2000 != 0).then_some(dir.owner.1);
+            if let Some(group) = new.given(now) {
+                new.gid = group;
             }
         }
         let contents = Contents::new(&t.usage);

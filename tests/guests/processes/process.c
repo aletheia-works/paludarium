@@ -54492,6 +54492,44 @@ int main(int argc, char **argv) {
         }
         waitpid(pid, NULL, 0);
 
+        /* A file that an open makes where links lead is made in its own
+           directory, which is asked for MAKE_REG by however many links. */
+        char l1[112], l2[112], l3[112], far[160], made[112], plain[112];
+        snprintf(made, sizeof made, "%s/made", b);
+        snprintf(l1, sizeof l1, "%s/l1", a);
+        snprintf(l2, sizeof l2, "%s/l2", a);
+        snprintf(l3, sizeof l3, "%s/l3", a);
+        snprintf(far, sizeof far, "/dev/..%s", l1);
+        snprintf(plain, sizeof plain, "%s/plain", a);
+        if (symlink(made, l1) || symlink("l1", l2) || symlink(far, l3))
+            return 91;
+        for (int allowed = 0; allowed < 2; allowed++) {
+            pid = child();
+            if (pid == 0) {
+                long r = ll_ruleset(LL_MAKE_REG);
+                ll_rule(r, a, LL_MAKE_REG);
+                if (allowed)
+                    ll_rule(r, b, LL_MAKE_REG);
+                ll_enforce(r);
+                const char *links[] = {l1, l2, l3};
+                for (int i = 0; i < 3; i++) {
+                    int made_by = ll_call(open(links[i], O_CREAT | O_WRONLY, 0644));
+                    printf("made-by-%d-links-%d=%d there=%d\n", i + 1, allowed, made_by,
+                           ll_call(access(made, F_OK)));
+                    unlink(made);
+                }
+                result("made-by-name", ll_call(open(plain, O_CREAT | O_WRONLY, 0644)));
+                fflush(stdout);
+                _exit(0);
+            }
+            waitpid(pid, NULL, 0);
+            unlink(made);
+            unlink(plain);
+        }
+        unlink(l1);
+        unlink(l2);
+        unlink(l3);
+
         /* Landlock sees a rename before the permissions on its directories:
            where neither directory may be written and no layer gives REFER,
            the move is EXDEV, not EACCES. As nobody where the guest is root,

@@ -17987,6 +17987,19 @@ fn landlock_before_open(
     if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
         return Ok(Some(crate::landlock::FS));
     }
+    // As many links as a walk follows (`MAXSYMLINKS`); past them the open
+    // itself refuses.
+    landlock_before_open_at(c, p, flags, named, 40)
+}
+/// [`landlock_before_open`] of a domain's, where `p` may be the end of `links`
+/// more links that lead to no file yet.
+fn landlock_before_open_at(
+    c: &Context<'_>,
+    p: &Route,
+    flags: u32,
+    named: bool,
+    links: u8,
+) -> Result<Option<u64>, Errno> {
     let intent = crate::permissions::OpenIntent::of(flags);
     let follow = intent.may_follow();
     let Some(target) = landlock_target(c, p, follow) else {
@@ -18011,6 +18024,25 @@ fn landlock_before_open(
         Some(_) => follow && c.files.fs().metadata(p, true).is_err(),
         None => false,
     };
+    // A link to no file is no refusal where the open makes the file it
+    // leads to: that one's directory is asked, as were it named.
+    if refused
+        && links > 0
+        && intent.create
+        && !intent.makes_only()
+        && found.is_some_and(|stat| stat.mode & 0o170000 == 0o120000)
+        && c.files.fs().metadata(p, true).err() == Some(Errno::ENOENT)
+        && let Ok(to) = c.files.fs().readlink(&target)
+        // One that ends in a slash or in no name makes none (`EISDIR`,
+        // `ENOENT`), which the open finds.
+        && !matches!(to.rsplit(|&b| b == b'/').next(), Some(b"" | b"." | b".."))
+    {
+        let to = match to.first() {
+            Some(b'/') => Route::from_root(to),
+            _ => target.parent().join(&to),
+        };
+        return landlock_before_open_at(c, &to, flags, named, links - 1);
+    }
     if refused {
         return Ok(None);
     }

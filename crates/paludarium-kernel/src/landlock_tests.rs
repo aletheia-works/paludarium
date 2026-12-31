@@ -521,6 +521,50 @@ fn an_open_adds_up_the_rules_above_the_file() {
     }
 }
 
+/// A file that an open makes where links lead is made in its own directory,
+/// and that one is asked for the right, by however many links it comes.
+#[test]
+fn a_file_made_through_links_is_asked_of_its_own_directory() {
+    const CREATE: u64 = 0o101;
+    for (opened, links) in [
+        ("/tmp/yes/one", &[("/tmp/no/new", "/tmp/yes/one")][..]),
+        ("/tmp/yes/one", &[("../no/new", "/tmp/yes/one")]),
+        (
+            "/tmp/yes/two",
+            &[("/tmp/no/new", "/tmp/yes/one"), ("one", "/tmp/yes/two")],
+        ),
+        (
+            "/tmp/yes/far",
+            &[
+                ("/tmp/no/new", "/tmp/yes/one"),
+                ("/dev/../tmp/yes/one", "/tmp/yes/far"),
+            ],
+        ),
+    ] {
+        for allowed in [false, true] {
+            let mut e = Env::new();
+            for dir in ["/tmp/yes", "/tmp/no"] {
+                assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+            }
+            for (to, at) in links {
+                assert_eq!(e.two(SYMLINK, to, at), 0);
+            }
+            let rules = [("/tmp/yes", MKFILE), ("/tmp/no", MKFILE)];
+            e.restrict(&[(MKFILE, &rules[..1 + usize::from(allowed)])]);
+            let made = e.on(OPEN, opened, [CREATE, 0o644]);
+            let there = e.on(OPEN, "/tmp/no/new", [O_PATH, 0]);
+            let what = format!("{opened} by {links:?}, allowed {allowed}");
+            if allowed {
+                assert!(made >= 0 && there >= 0, "{what}: {made} {there}");
+            } else {
+                assert_eq!((made, there), (EACCES, ENOENT), "{what}");
+            }
+            // One named in the directory that has the right is made.
+            assert!(e.on(OPEN, "/tmp/yes/plain", [CREATE, 0o644]) >= 0);
+        }
+    }
+}
+
 /// What `bind` and `connect` of a TCP socket are refused for, where no rule
 /// allows the port: a short address, then a family of another kind, then
 /// the port.

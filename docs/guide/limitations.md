@@ -1661,7 +1661,11 @@ still follow 7.0 and are moving to master
   instruction pointer is no canonical address or in the `vsyscall` page,
   which Linux restores: for an instruction pointer that is no canonical
   address it takes the signals that wait and lets the return itself fault.
-  What a return to the `vsyscall` page does on Linux was not measured. Where a `SIGSEGV` waits for the thread already as a frame
+  What a return to the `vsyscall` page does on Linux was not measured.
+  A frame whose instruction pointer is in the kernel's half is restored, but
+  not where its floating-point state cannot be read, or its `cs` or an `ss`
+  that it says to restore strictly does not load: none of its registers is
+  restored then, which was not compared with Linux. Where a `SIGSEGV` waits for the thread already as a frame
   cannot be restored, the process ends at once; on Linux the one that waits
   takes the forced one in and goes in its own turn among the others, so
   that a `SIGILL` or `SIGFPE` that waits, or a handler, may come first.

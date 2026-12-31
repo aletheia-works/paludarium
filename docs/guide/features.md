@@ -11280,11 +11280,16 @@ one only with an `--allow-net`.
   handler's frame returns to them, but not where the frame's `cs`, or
   an `ss` that it says to restore strictly (`UC_STRICT_RESTORE_SS`), does
   not load either: that frame's registers are left alone. With no
-  frame to read the mask and the registers stay. A frame whose instruction
-  pointer is in the kernel's half of the addresses (not in the `vsyscall`
-  page) is restored like any other, as on Linux: the signals that wait are
-  taken, and the return is the page fault of a fetch at that address. Where a `SIGSEGV` waits
-  for the thread already, the process ends at once, which is not as Linux
+  frame to read the mask and the registers stay. Where a `SIGSEGV` waits
+  for the thread already as a frame cannot be restored, the process ends at
+  once, which is not as Linux ([Limitations](limitations.md)).
+- An `rt_sigreturn` frame whose instruction pointer is in the kernel's half
+  of the addresses (not in the `vsyscall` page) is no such frame: it is
+  restored, as on Linux, the signals that wait are taken, a `SIGSEGV` among
+  them in its turn, and the return is the page fault of a fetch at that
+  address. Not where its floating-point state cannot be read, or its `cs`
+  or an `ss` that it says to restore strictly does not load: that one
+  cannot be restored, registers and all
   ([Limitations](limitations.md)).
 - `sigaction` keeps and shows only the flags Linux knows (`UAPI_SA_FLAGS`:
   `SA_NOCLDSTOP`, `SA_NOCLDWAIT`, `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`,

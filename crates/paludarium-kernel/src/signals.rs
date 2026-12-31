@@ -1000,8 +1000,11 @@ pub(crate) fn install(
 /// that follows ([`forces_bad_frame`]) finds the signals that mask lets
 /// through. A floating-point state that cannot be read leaves the frame's
 /// registers restored, unless the return to them would fault on its cs or
-/// ss. A call that fails gives 0, as the frame of
-/// SIGSEGV's handler then shows.
+/// ss, or its instruction pointer is in the kernel's half. A frame with
+/// such an instruction pointer (not in the `vsyscall` page) is restored
+/// otherwise, and the return to it is the fault of a fetch; with a cs or
+/// an ss that does not load it is one that cannot be restored. A call
+/// that fails gives 0, as the frame of SIGSEGV's handler then shows.
 pub(crate) fn restore(
     process: &mut ThreadState,
     cpu: &mut CpuState,

@@ -7936,6 +7936,10 @@ fn send(
     // a pipe answers first for its room and its readers
     // ([`splice::file_to_pipe`]), anything else not at all.
     let queue = crate::mqueue::is_queue(&*input);
+    if queue && pipe.is_none() {
+        // Linux has come to the file by now, and counts the call.
+        crate::io_accounting::reached();
+    }
     if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {
         return Err(Errno::EINVAL);
     }

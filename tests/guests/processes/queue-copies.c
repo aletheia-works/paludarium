@@ -238,6 +238,99 @@ static void corners(int fd) {
     close(full[1]);
     close(closed[1]);
 }
+/* /proc/self/io's four counts of reads and writes. */
+struct counts {
+    long rchar, wchar, syscr, syscw;
+};
+static int io_file;
+/* The counts, less what reading them added to the ones read before. */
+static struct counts counts(void) {
+    static long own_bytes, own_reads;
+    char text[512] = "";
+    struct counts now = {0};
+    long got = pread(io_file, text, sizeof text - 1, 0);
+    if (got <= 0) fail("pread of /proc/self/io");
+    if (sscanf(text, "rchar: %ld wchar: %ld syscr: %ld syscw: %ld", &now.rchar, &now.wchar, &now.syscr,
+               &now.syscw) != 4)
+        fail("/proc/self/io's lines");
+    now.rchar -= own_bytes;
+    now.syscr -= own_reads;
+    own_bytes += got;
+    own_reads++;
+    return now;
+}
+static struct counts before;
+static void counted(const char *what, long result) {
+    int error = errno;
+    struct counts now = counts();
+    printf("%s: %ld, reads %ld of %ld bytes, writes %ld of %ld bytes\n", what, result < 0 ? -(long)error : result,
+           now.syscr - before.syscr, now.rchar - before.rchar, now.syscw - before.syscw, now.wchar - before.wchar);
+    fflush(stdout);
+    before = counts();
+}
+/* What /proc/self/io counts of the calls above, refused or not. */
+static void counting(int fd) {
+    char line[200];
+    off_t from;
+    loff_t start, to;
+    int full[2], closed[2];
+    char bytes[4096] = "";
+    puts("counted");
+    io_file = open("/proc/self/io", O_RDONLY | O_CLOEXEC);
+    if (io_file < 0) fail("open of /proc/self/io");
+    struct mq_attr attr = {.mq_maxmsg = 2, .mq_msgsize = 16};
+    mq_unlink(NAME "-other");
+    int other = mq_open(NAME "-other", O_CREAT | O_EXCL | O_RDWR, 0600, &attr);
+    if (other < 0) fail("mq_open of another");
+    if (pipe2(full, O_NONBLOCK)) fail("pipe2");
+    while (write(full[1], bytes, sizeof bytes) > 0) {
+    }
+    if (pipe2(closed, O_NONBLOCK) || close(closed[0])) fail("pipe2");
+    before = counts();
+    counted(" nothing", 0);
+    counted(" pread", pread(fd, line, 100, 0));
+    from = 0;
+    counted(" sendfile to a file", sendfile(plain, fd, &from, 100));
+    from = 0;
+    counted(" sendfile to a pipe", sendfile(pipes[1], fd, &from, 100));
+    from = 0;
+    counted(" sendfile of none to a pipe", sendfile(pipes[1], fd, &from, 0));
+    from = 0;
+    counted(" sendfile to a full pipe", sendfile(full[1], fd, &from, 100));
+    from = 0;
+    counted(" sendfile to a pipe with no reader", sendfile(closed[1], fd, &from, 100));
+    from = 0;
+    counted(" sendfile to another queue", sendfile(other, fd, &from, 10));
+    from = 0;
+    counted(" sendfile of none to another queue", sendfile(other, fd, &from, 0));
+    start = 0;
+    counted(" splice", splice(fd, &start, pipes[1], NULL, 100, 0));
+    start = 0;
+    counted(" splice of none", splice(fd, &start, pipes[1], NULL, 0, 0));
+    start = 0;
+    counted(" splice to a full pipe", splice(fd, &start, full[1], NULL, 100, 0));
+    start = 0;
+    counted(" copy_file_range to a file", copy_file_range(fd, &start, plain, NULL, 100, 0));
+    start = 0;
+    counted(" copy_file_range of none to a file", copy_file_range(fd, &start, plain, NULL, 0, 0));
+    start = 0;
+    counted(" copy_file_range to another queue", copy_file_range(fd, &start, other, NULL, 10, 0));
+    start = 0;
+    counted(" copy_file_range of none to another queue", copy_file_range(fd, &start, other, NULL, 0, 0));
+    start = 0, to = 30;
+    counted(" copy_file_range within the queue", copy_file_range(fd, &start, fd, &to, 10, 0));
+    counted(" io_submit read", aio(fd, line, 100, 0));
+    counted(" io_submit write", aio_of(1, fd, line, 1, 0));
+    counted(" ring read", ring(fd, line, 100, 0));
+    counted(" ring read past the line", ring(fd, line, 100, 70));
+    counted(" ring read into a bad address", ring(fd, bad, 100, 0));
+    if (mq_unlink(NAME "-other")) fail("mq_unlink of another");
+    close(other);
+    close(full[0]);
+    close(full[1]);
+    close(closed[1]);
+    close(io_file);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
     alarm(40);
@@ -259,6 +352,7 @@ int main(void) {
     if (mq_send(fd, "abc", 3, 0)) fail("mq_send");
     copies("with a message", fd, 1);
     corners(fd);
+    counting(fd);
     printf("ftruncate to 5: %d\n", ftruncate(fd, 5) ? -errno : 0);
     copies("made shorter", fd, 1);
     printf("ftruncate to 0: %d\n", ftruncate(fd, 0) ? -errno : 0);

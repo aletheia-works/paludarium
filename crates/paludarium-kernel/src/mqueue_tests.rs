@@ -1420,7 +1420,8 @@ fn a_state_line_is_shorter_than_a_new_queue_s_file() {
 /// take from unless they are asked for nothing, once a pipe that takes it
 /// has room and a reader, and a copy to another queue or within the queue
 /// is refused as one with no way to write. A `preadv2` with `RWF_NOWAIT` is
-/// refused (`queue-reads.c`). A file of any size answers the same.
+/// refused (`queue-reads.c`). The copies to a queue are asked of a file of
+/// 1000 bytes, the rest of one of 80, 5, 0 and 1000.
 #[test]
 fn a_queue_s_file_is_not_spliced_and_not_read_by_io_submit() {
     const END: u64 = DATA + 4 * PAGE_SIZE;

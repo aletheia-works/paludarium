@@ -382,8 +382,13 @@ fn to_pipe(
     let len = len.min(to.room() as u64);
     verify_area(start, len)?;
     let len = len.min(MAX_RW_COUNT as u64);
-    // A message queue's file has only a plain read, which nothing splices.
-    if !spliceable(input)? || crate::mqueue::is_queue(&**input) {
+    // A message queue's file has only a plain read, which nothing splices:
+    // a `sendfile` of one has come to the file by now, and counts.
+    if crate::mqueue::is_queue(&**input) {
+        crate::io_accounting::reached();
+        return Err(Errno::EINVAL);
+    }
+    if !spliceable(input)? {
         return Err(Errno::EINVAL);
     }
     let metadata = input.stat()?;

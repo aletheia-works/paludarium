@@ -21075,6 +21075,42 @@ mod inotify {
             }
         }
     }
+    /// A ring's read of a queue asks only the pages of the bytes it is of: one
+    /// of two pages, whose second a userfaultfd has and nothing serves, has
+    /// the line in the first and leaves the second alone. A read that asked
+    /// the second would wait for the fault for ever.
+    #[test]
+    fn a_ring_s_read_of_a_queue_asks_only_the_pages_it_reads_into() {
+        const BASE: u64 = 0x4000_0000;
+        const PAGE: u64 = 4096;
+        let mut f = fixture();
+        let r = super::io_uring::ring(&mut f);
+        let name = put(&f, DATA + 0x600, b"cut");
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        assert_eq!(
+            f.ret(syscalls::nr::MMAP, &[BASE, 2 * PAGE, 3, 0x32, u64::MAX, 0]),
+            BASE
+        );
+        let uffd = f.ret(323, &[0]);
+        for (ioctl, words) in [
+            (0xC018_AA3Fu64, [0xAA, 0, 0]),
+            (0xC020_AA00, [BASE + PAGE, PAGE, 1]),
+        ] {
+            for (at, word) in (DATA..).step_by(8).zip(words) {
+                f.mem.write_u64(GuestAddr(at), word).unwrap();
+            }
+            assert_eq!(f.ret(16, &[uffd, ioctl, DATA]), 0);
+        }
+        let mut entry = super::io_uring::sqe(22, 1);
+        entry[4..8].copy_from_slice(&(q as u32).to_le_bytes());
+        entry[16..24].copy_from_slice(&BASE.to_le_bytes());
+        entry[24..28].copy_from_slice(&(2 * PAGE as u32).to_le_bytes());
+        super::io_uring::push(&mut f, &r, 0, &entry);
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, 1, 0, 0]), 1);
+        assert_eq!(super::io_uring::reap(&mut f, &r)[0].1, 60);
+        assert_eq!(memory_bytes(&f, BASE, 5), b"QSIZE");
+        assert_eq!(f.mem.resident(GuestAddr(BASE + PAGE)), Some(false));
+    }
     /// A call that Linux refuses of a queue tells nothing of one, however the
     /// queue was opened: a `sendfile`, a `splice` and a `copy_file_range` from
     /// one are refused here too, and a `fallocate` is let through
@@ -21119,6 +21155,75 @@ mod inotify {
             assert_eq!(events(&mut f, on), [], "{q}");
             assert!(f.ret(17, &[q, BUF, 10, 0]) > 0);
             assert_eq!(events(&mut f, on).len(), 2, "{q}");
+        }
+    }
+    /// What `/proc/self/io` counts of a copy from a queue that is refused: a
+    /// `sendfile` is a read and a write once it has its files, whatever takes
+    /// it, a `splice` is neither, and a `copy_file_range` is both only between
+    /// queues, where it came to copying. The rows are Linux 7.4's
+    /// (`queue-copies.c`).
+    #[test]
+    fn a_refused_copy_from_a_queue_counts_as_its_call_does() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x600, b"counted");
+        let other = put(&f, DATA + 0x640, b"counted-other");
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        let to = f.ret(240, &[other, 0o102, 0o600, 0]);
+        let ends = DATA + 0x780;
+        assert_eq!(f.ret(293, &[ends, 0o4000]), 0);
+        let mut pair = [0; 8];
+        f.mem.read(GuestAddr(ends), &mut pair).unwrap();
+        let pipe = u64::from(pair[4]);
+        let out = file_beside(&mut f, q);
+        let (none, at) = (Errno::EINVAL, DATA + 0x7c0);
+        for (name, n, args, result, counts) in [
+            (
+                "sendfile to a file",
+                40,
+                [out, q, at, 10, 0, 0],
+                Err(none),
+                1,
+            ),
+            (
+                "sendfile to a pipe",
+                40,
+                [pipe, q, at, 10, 0, 0],
+                Err(none),
+                1,
+            ),
+            (
+                "sendfile to a queue",
+                40,
+                [to, q, at, 10, 0, 0],
+                Err(none),
+                1,
+            ),
+            ("sendfile of none", 40, [pipe, q, at, 0, 0, 0], Ok(0), 1),
+            ("splice", 275, [q, at, pipe, 0, 10, 0], Err(none), 0),
+            (
+                "copy to a file",
+                326,
+                [q, at, out, 0, 10, 0],
+                Err(Errno(18)),
+                0,
+            ),
+            ("copy to a queue", 326, [q, at, to, 0, 10, 0], Err(none), 1),
+            (
+                "copy of none to a queue",
+                326,
+                [q, at, to, 0, 0, 0],
+                Ok(0),
+                0,
+            ),
+        ] {
+            f.mem.write_u64(GuestAddr(at), 0).unwrap();
+            let before = f.kernel.group.io(None);
+            assert_eq!(f.ret(n, &args), result.unwrap_or_else(errno), "{name}");
+            let after = f.kernel.group.io(None);
+            let counted = [after.syscr - before.syscr, after.syscw - before.syscw];
+            assert_eq!(counted, [counts; 2], "{name}");
+            let bytes = [after.rchar - before.rchar, after.wchar - before.wchar];
+            assert_eq!(bytes, [0; 2], "{name}");
         }
     }
     /// A watch of a queue asks what a read of its file asks, by its path and by

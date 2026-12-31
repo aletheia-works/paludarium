@@ -1717,3 +1717,107 @@ fn a_first_name_is_looked_at_before_its_file() {
     }
     assert!(wrong.is_empty(), "{} differ: {wrong:#?}", wrong.len());
 }
+
+/// The errors, or 0, of an open of the terminal and of `TCGETS` on it.
+fn opened_terminal(e: &mut Env, fd: i64) -> [i64; 2] {
+    let at = e.put(3, "");
+    let told = match u64::try_from(fd) {
+        Ok(fd) => {
+            let told = e.call(IOCTL, [fd, 0x5401, at, 0, 0]);
+            e.call(CLOSE, [fd, 0, 0, 0, 0]);
+            told
+        }
+        Err(_) => 0,
+    };
+    [fd.min(0), told]
+}
+
+const IOCTL_DEV: u64 = 1 << 15;
+const TIOCGPTPEER: u64 = 0x5441;
+const NOCTTY: u64 = 0o400;
+
+/// The master at `path`, whose terminal is unlocked.
+fn master_of(e: &mut Env, path: &str) -> u64 {
+    let master = u64::try_from(e.on(OPEN, path, [NOCTTY | 2, 0])).unwrap();
+    let zero = e.put(1, "\0\0\0");
+    assert_eq!(e.call(IOCTL, [master, 0x4004_5431, zero, 0, 0]), 0);
+    master
+}
+
+/// `TIOCGPTPEER` asks as an open of the terminal by its name does, in the
+/// devpts its master is in.
+#[test]
+fn a_terminal_by_its_master_asks_as_by_its_name() {
+    for (devpts, rule, handled, allowed) in [
+        ("/dev/pts", None, READ | WRITE, [EACCES, 0]),
+        ("/dev/pts", None, IOCTL_DEV, [0, EACCES]),
+        (
+            "/dev/pts",
+            Some("/dev/pts"),
+            READ | WRITE | IOCTL_DEV,
+            [0, 0],
+        ),
+        ("/dev/pts", Some("/dev"), READ | WRITE | IOCTL_DEV, [0, 0]),
+        (
+            "/dev/pts",
+            Some("/tmp"),
+            READ | WRITE | IOCTL_DEV,
+            [EACCES, 0],
+        ),
+        ("/tmp/p", Some("/tmp"), READ | WRITE | IOCTL_DEV, [0, 0]),
+        ("/tmp/p", Some("/dev/pts"), READ | WRITE | IOCTL_DEV, [0, 0]),
+        (
+            "/tmp/p",
+            Some("/dev"),
+            READ | WRITE | IOCTL_DEV,
+            [EACCES, 0],
+        ),
+    ] {
+        for mode in 0..3 {
+            let mut e = Env::new();
+            assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+            if devpts != "/dev/pts" {
+                assert_eq!(e.bind("/dev/pts", devpts), 0);
+            }
+            let master = master_of(&mut e, &format!("{devpts}/ptmx"));
+            let rules: Vec<_> = rule.iter().map(|rule| (*rule, handled)).collect();
+            e.restrict(&[(handled, &rules)]);
+            let what = format!("{devpts}, rule on {rule:?} of {handled:#x}, {mode}");
+            // The open by its name is the one in `/dev/pts`.
+            if devpts == "/dev/pts" {
+                let named = e.on(OPEN, "/dev/pts/0", [NOCTTY | mode, 0]);
+                let got = opened_terminal(&mut e, named);
+                assert_eq!(got, allowed, "by its name: {what}");
+            }
+            let peer = e.call(IOCTL, [master, TIOCGPTPEER, NOCTTY | mode, 0, 0]);
+            assert_eq!(opened_terminal(&mut e, peer), allowed, "{what}");
+        }
+    }
+}
+
+/// One refused leaves no number, no terminal open and no controlling one.
+#[test]
+fn a_refused_terminal_leaves_nothing() {
+    const READ_CALL: u64 = 0;
+    const SETSID: u64 = 112;
+    const EAGAIN: i64 = -11;
+    let mut e = Env::new();
+    e.call(SETSID, [0; 5]);
+    let master = master_of(&mut e, "/dev/ptmx");
+    e.restrict(&[(READ | WRITE, &[("/tmp", READ | WRITE)])]);
+    let next = e.on(OPEN, "/tmp", [O_PATH, 0]);
+    e.call(CLOSE, [u64::try_from(next).unwrap(), 0, 0, 0, 0]);
+    // Before it finds that another holds the terminal, too.
+    for _ in 0..2 {
+        assert_eq!(e.call(IOCTL, [master, TIOCGPTPEER, 2, 0, 0]), EACCES);
+        let one = e.put(1, "\x01\0\0");
+        assert_eq!(e.call(IOCTL, [master, 0x4004_5431, one, 0, 0]), 0);
+    }
+    assert_eq!(e.on(OPEN, "/tmp", [O_PATH, 0]), next);
+    let at = e.put(3, "");
+    assert_eq!(e.call(72, [master, 4, 0o4002, 0, 0]), 0);
+    // EIO once a terminal was opened and closed.
+    assert_eq!(e.call(READ_CALL, [master, at, 1, 0, 0]), EAGAIN);
+    // TIOCGSID: the terminal is no session's.
+    assert_eq!(e.call(IOCTL, [master, 0x5429, at, 0, 0]), -25);
+}

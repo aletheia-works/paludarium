@@ -2624,18 +2624,22 @@ fn terminal_ioctl(
                 .map(|place| c.files.namespaced().devpts_of(place, true))
                 .transpose()
                 .inspect_err(|_| c.files.unreserve(fd))?;
-            match open_slave(c, &terminal, flags, false) {
-                Ok(slave) => {
-                    let path = format!("/dev/pts/{}", terminal.index).into_bytes();
-                    let shown = devpts
-                        .map(|dir| [&dir[..], format!("/{}", terminal.index).as_bytes()].concat());
+            let path = format!("/dev/pts/{}", terminal.index).into_bytes();
+            let shown =
+                devpts.map(|dir| [&dir[..], format!("/{}", terminal.index).as_bytes()].concat());
+            let place = shown.as_deref().unwrap_or(&path);
+            // Landlock is asked before the terminal is.
+            let opened = crate::files::landlock_peer(c, &path, place, flags)
+                .and_then(|rights| Ok((open_slave(c, &terminal, flags, false)?, rights)));
+            match opened {
+                Ok((slave, rights)) => {
                     // The mount the master is on, wherever that is now, if it
                     // is of the devpts: that of a `ptmx` of `/dev` is not.
                     let keeps = descriptor
                         .keeps
                         .clone()
                         .filter(|pin| pin.mount().kernels_root() == Some(&b"/dev/pts"[..]));
-                    crate::files::fill_peer(c, fd, slave, (path, shown), keeps, flags);
+                    crate::files::fill_peer(c, fd, (slave, rights), (path, shown), keeps, flags);
                     Ok(u64::from(fd))
                 }
                 Err(e) => {

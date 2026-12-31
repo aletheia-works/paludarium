@@ -1692,6 +1692,8 @@ mod linux {
         // LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS (Landlock's ABI version 11).
         processes_landlock_new_privs => ("landlock-new-privs", "landlock-latest", latest),
         processes_landlock_proc_memory => ("landlock-proc-memory", "process", root),
+        // Mounts file systems, as root.
+        processes_landlock_terminal => ("landlock-terminal", "landlock-terminal", root),
         // UDP ports and the quiet masks (Landlock's ABI version 10). Makes a
         // network namespace, as root.
         processes_landlock_udp => ("landlock-udp", "landlock-latest", root, latest),

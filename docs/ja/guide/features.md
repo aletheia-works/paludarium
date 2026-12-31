@@ -9551,7 +9551,8 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   `LANDLOCK_ACCESS_FS_READ_FILE`、`WRITE_FILE`、`READ_DIR` を、`execve` とその
   インタープリタでは `EXECUTE` を確かめます。`execve` で確かめるのは、パスがたどり着く
   プログラムです（`/proc/self/exe` のような `/proc` のリンクを通っても同じです）。
-  名前を作るときはディレクトリについて
+  `TIOCGPTPEER` は、マスターを開いた devpts で端末を名前で開くときと同じく確かめ、
+  断ったときは記述子も制御端末も残しません。名前を作るときはディレクトリについて
   種類ごとの `MAKE_*` を、消すときは `REMOVE_FILE` か `REMOVE_DIR` を、切り詰めるときは
   `TRUNCATE` を確かめます。`TRUNCATE` は、開いたときの結果を開いたファイルの記述が
   持ち続けます。キャラクタデバイスとブロックデバイスへの `ioctl` には `IOCTL_DEV` が要り、

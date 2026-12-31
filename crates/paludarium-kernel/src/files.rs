@@ -15179,7 +15179,7 @@ pub(crate) fn in_net(path: &[u8]) -> bool {
 pub(crate) fn fill_peer(
     c: &Context<'_>,
     n: u32,
-    file: Arc<dyn FileHandle>,
+    (file, landlock): (Arc<dyn FileHandle>, u64),
     (path, shown): (Vec<u8>, Option<Vec<u8>>),
     keeps: Option<Arc<paludarium_vfs::MountPin>>,
     flags: u32,
@@ -15188,6 +15188,7 @@ pub(crate) fn fill_peer(
         path,
         shown,
         keeps,
+        landlock,
         ..Descriptor::unnamed(file, flags & 0x80000 != 0)
     };
     d.told = made_opened(c, &d, flags, None);
@@ -18019,6 +18020,28 @@ fn landlock_before_open(
         }
         None => Ok(Some(crate::landlock::FS)),
     }
+}
+/// Landlock's check of an open with `flags` of the terminal `path` by its
+/// master, in the devpts where it is at `place`: as of one by that name,
+/// whatever is mounted on that. Gives the rights its description keeps.
+pub(crate) fn landlock_peer(
+    c: &Context<'_>,
+    path: &[u8],
+    place: &[u8],
+    flags: u32,
+) -> Result<u64, Errno> {
+    if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
+        return Ok(crate::landlock::FS);
+    }
+    let (path, place) = (Route::from_root(path), Route::from_root(place));
+    let stat = landlock_stat(c, &path).ok_or(Errno(5))?;
+    let access = (
+        paludarium_host::fs::lets_read(flags),
+        paludarium_host::fs::lets_write(flags),
+        false,
+    );
+    let named = |p: &Route| identity(c, if *p == place { &path } else { p });
+    crate::landlock::open_as(c, &named, &place, &stat, access)
 }
 /// Landlock's check of making or removing the name `p`: `request` on the
 /// directory that holds it. Nothing when the thread has no domain.

@@ -17137,6 +17137,16 @@ fn a_task_that_let_go_of_its_namespaces_has_none_for_a_pidfd() {
     }
     let given = syscall(&mut k, &mut t, &m, 16, [pidfd, GET_NET, 0, 0, 0, 0]);
     assert_eq!(given, esrch);
+    // Its links are gone too, but those of its PID and user namespaces.
+    let mut link = |name: &str| {
+        let path = format!("/proc/{}/ns/{name}\0", ct.tid);
+        m.write(GuestAddr(DATA), path.as_bytes()).unwrap();
+        syscall(&mut k, &mut t, &m, 89, [DATA, DATA + 512, 256, 0, 0, 0])
+    };
+    assert_eq!(link("net"), Errno::ENOENT.to_syscall_return());
+    assert_eq!(link("mnt"), Errno::ENOENT.to_syscall_return());
+    assert!(link("pid") < 256);
+    assert!(link("user") < 256);
 }
 
 /// `pidfd_getfd` of a process whose leader has ended while a thread goes

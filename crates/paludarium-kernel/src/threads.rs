@@ -114,8 +114,8 @@ impl Task {
 }
 /// A task's namespaces: those it lives in, or what its exit left of them
 /// ([`crate::namespaces::Namespaces::of_ended`]; none kept for a task that
-/// lived in the group's first ones), which is no set of namespaces for
-/// another task to enter or to look at.
+/// had no record of its own, and so lived in the group's first ones), which
+/// is no set of namespaces for another task to enter or to look at.
 enum Held {
     Whole(Arc<crate::namespaces::Namespaces>),
     Left(Option<Arc<crate::namespaces::Namespaces>>),
@@ -931,6 +931,16 @@ impl ThreadGroup {
             tasks.entry(pid).login = Some(value);
         }
         tasks.take_others(pid, |task| task.login.take());
+        // Its namespaces are the leader's too, in place of what the old
+        // leader's exit left, which waits under the old number for
+        // `reset_namespaces` to let go of with no lock held.
+        if old_tid != pid {
+            let own = tasks.take(old_tid, |task| task.namespaces.take());
+            let left = std::mem::replace(&mut tasks.entry(pid).namespaces, own);
+            if left.is_some() {
+                tasks.entry(old_tid).namespaces = left;
+            }
+        }
         // So is the record of the thread that ran it, until it publishes
         // what the new program shows.
         let mut ended = Vec::new();

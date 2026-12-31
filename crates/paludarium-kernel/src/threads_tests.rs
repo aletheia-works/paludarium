@@ -3196,6 +3196,18 @@ fn a_second_program_on_the_inbox_starts_without_the_firsts_end() {
         }
     }
 }
+/// A thread that takes the leader's number in an `execve` brings its
+/// namespaces along: what the old leader's exit left is not the process's.
+#[test]
+fn a_thread_that_becomes_the_leader_holds_its_namespaces() {
+    let (group, threads) = sleepers(&[1, 2]);
+    group.leave_namespaces(1);
+    assert!(group.held_namespaces(1).is_none());
+    assert!(group.held_namespaces(2).is_some());
+    drop(group.end_exec(2, 1, Arc::clone(&threads[1].0)));
+    assert!(group.held_namespaces(1).is_some());
+    assert!(group.held_namespaces(2).is_none());
+}
 /// A thread that took the leader's number in an `execve` is still found by the
 /// one it had, until a new thread has that; one that exited is not, and no
 /// other stands for it.

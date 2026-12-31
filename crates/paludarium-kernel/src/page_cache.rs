@@ -3083,6 +3083,9 @@ impl FileSystem for CoherentFs {
             caches: Arc::clone(&self.caches),
         }))
     }
+    fn over(&self, mount: &HeldMount, place: &[u8]) -> Option<HeldMount> {
+        self.inner.over(mount, place)
+    }
     fn above(&self, mount: &HeldMount, place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {
         self.inner.above(mount, place)
     }

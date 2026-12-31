@@ -285,6 +285,12 @@ pub trait FileSystem: HostFs {
     fn allowed_by(&self, _writer: &MountPin) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// The topmost of the mounts on `place`, a directory on `mount`, or that
+    /// mount where none is on it: where a walk that comes to the directory
+    /// goes on. None without such a mount here.
+    fn over(&self, _mount: &HeldMount, _place: &[u8]) -> Option<HeldMount> {
+        None
+    }
     /// The directory that holds `place`, one on `mount`, and the mount that is
     /// on, whatever covers it: none for the root and without such a mount.
     fn above(&self, _mount: &HeldMount, _place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {

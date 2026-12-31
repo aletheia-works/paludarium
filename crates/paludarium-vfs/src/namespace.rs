@@ -5397,6 +5397,21 @@ impl FileSystem for NamespacedFs {
             allowed: Some(writer.clone()),
         }))
     }
+    fn over(&self, mount: &HeldMount, place: &[u8]) -> Option<HeldMount> {
+        let entries = self.table.snapshot();
+        let on = entries
+            .iter()
+            .position(|e| e.token.unique == mount.unique() && within(place, &e.point))?;
+        let top = self.cross(
+            &entries,
+            Loc {
+                at: Some(on),
+                path: place.to_vec(),
+            },
+        );
+        let top = &entries[top.at?];
+        Some(HeldMount(Arc::clone(&top.token) as Arc<dyn Pinned>))
+    }
     fn above(&self, mount: &HeldMount, place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {
         let entries = self.table.snapshot();
         let mut on = entries

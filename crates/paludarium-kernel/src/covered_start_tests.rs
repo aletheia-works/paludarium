@@ -47,16 +47,20 @@ fn size(e: &mut Env, dir: u64, path: &str) -> i64 {
 /// directory, and since covered by one with a `name` of 5 bytes and `cover`.
 fn covered(bind: bool) -> (Env, u64) {
     let (mut e, fd) = uncovered();
-    if bind {
-        mount(&mut e, "/tmp/t/other", "/tmp/t/dir");
-    } else {
-        mount(&mut e, "", "/tmp/t/dir");
-        make(&mut e, "/tmp/t/dir/name", "cover");
-        make(&mut e, "/tmp/t/dir/cover", "");
-        assert_eq!(on(&mut e, 83, "/tmp/t/dir/sub"), 0);
-        make(&mut e, "/tmp/t/dir/sub/name", "cover");
-    }
+    cover(&mut e, bind);
     (e, fd)
+}
+/// Covers the directory of [`uncovered`].
+fn cover(e: &mut Env, bind: bool) {
+    if bind {
+        mount(e, "/tmp/t/other", "/tmp/t/dir");
+    } else {
+        mount(e, "", "/tmp/t/dir");
+        make(e, "/tmp/t/dir/name", "cover");
+        make(e, "/tmp/t/dir/cover", "");
+        assert_eq!(on(e, 83, "/tmp/t/dir/sub"), 0);
+        make(e, "/tmp/t/dir/sub/name", "cover");
+    }
 }
 /// [`covered`] before anything is mounted there.
 fn uncovered() -> (Env, u64) {
@@ -191,4 +195,29 @@ fn a_covered_start_of_a_walk_is_told() {
         (told(&mut e, fd), told(&mut e, CWD)),
         ((false, 3), (false, 3))
     );
+}
+
+/// A step up from below a cover is the same through the kernel's own layers
+/// over the file system as in it: into the cover from inside the directory,
+/// and from the directory to the one that holds it.
+#[test]
+fn a_step_up_from_below_a_cover_is_told_through_the_page_cache() {
+    use paludarium_vfs::Route;
+    for bind in [false, true] {
+        let (mut e, _fd) = uncovered();
+        let dir = Route::from_root("/tmp/t/dir");
+        let held = e.k.files.fs().held_there(&dir).unwrap();
+        cover(&mut e, bind);
+        let fs = e.k.files.fs();
+        let below = Route::on(held, b"/tmp/t/dir".to_vec());
+        let size = |at: &Route| fs.metadata(&at.join(b"name"), true).map(|stat| stat.size);
+        assert_eq!(size(&below), Ok(3), "bind {bind}");
+        let top = fs.up(&below.join(b"sub")).unwrap();
+        assert_eq!((top.shown(), size(&top)), (&b"/tmp/t/dir"[..], Ok(5)));
+        let above = fs.up(&below).unwrap();
+        assert_eq!(above.shown(), b"/tmp/t");
+        assert_eq!(size(&above.join(b"dir")), Ok(5), "bind {bind}");
+        let dots = fs.normalized(&below.join(b"sub/../name")).unwrap();
+        assert_eq!(fs.metadata(&dots, true).map(|stat| stat.size), Ok(5));
+    }
 }

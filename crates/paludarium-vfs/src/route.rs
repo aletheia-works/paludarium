@@ -256,6 +256,54 @@ impl Walks {
         above.start = place.start.clone();
         Some(above)
     }
+    /// Where `..` leads from `place`, a path as [`Route::climb`] takes: the
+    /// directory that holds it, and on into what is mounted on that one. Like
+    /// [`Route::climb`] while that directory is inside the one the walk
+    /// started in; at that one and above it, the directory is the one on the
+    /// mount the walk started on, whatever was mounted above it since. None
+    /// for the root.
+    #[must_use]
+    pub fn up(&self, place: &Route) -> Option<Route> {
+        if place.path == b"/" {
+            return None;
+        }
+        let mut above = place.clone();
+        above.climb();
+        let Some((on, at)) = place.start() else {
+            return Some(above);
+        };
+        if above.path.len() > at.len() {
+            return Some(above);
+        }
+        let held = match place.path == at {
+            true => self.0.above(on, at),
+            false => Some((on.clone(), at.to_vec())),
+        };
+        Some(held.map_or(above, |(on, above)| {
+            let top = self.0.over(&on, &above).unwrap_or(on);
+            Route::on(top, above)
+        }))
+    }
+    /// [`Route::normalized`], with each `..` leading where [`Self::up`] says.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`crate::normalize_path`].
+    pub fn normalized(&self, place: &Route) -> Result<Route, Errno> {
+        let whole = place.normalized()?;
+        let Some((_, start)) = place.start() else {
+            return Ok(whole);
+        };
+        let mut at = place.prefix(start.len());
+        for name in place.path[start.len()..].split(|&b| b == b'/') {
+            match name {
+                b"" | b"." => {}
+                b".." => at = self.up(&at).unwrap_or(at),
+                name => at = at.join(name),
+            }
+        }
+        Ok(at)
+    }
 }
 impl<'a> Walks<&'a dyn FileSystem> {
     /// The walks of a file system that is another's.

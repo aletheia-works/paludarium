@@ -1984,6 +1984,11 @@ still follow 7.0 and are moving to master
   stopped sending too, as on Linux master (`io_poll_unmask`, 74c1f1048e44).
   On 7.0 that event wakes it again and again, and it may end with `EAGAIN`
   first, so the differential tests do not compare it.
+  A one-shot poll of a terminal that two wake-ups reach before it looks
+  reports what the terminal shows, where Linux reports the events of the
+  first: after a stop and a start of the output typed to a master in packet
+  mode in one write, one for `POLLIN | POLLPRI` reports both, Linux `POLLIN`
+  alone. The differential tests do not compare it, as it is a matter of time.
 - **Native AIO, in part**: every read, write and sync runs as `io_submit`
   takes it, as Linux's buffered I/O does; one of a file opened with
   `O_DIRECT` does not run in the background as on Linux, and a sync's event

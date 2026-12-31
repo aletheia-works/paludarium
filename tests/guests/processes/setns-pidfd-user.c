@@ -28,7 +28,11 @@ static pid_t holder(uid_t uid, int more) {
     char byte;
     if (pipe(made)) return -1;
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        close(made[0]);
+        close(made[1]);
+        return -1;
+    }
     if (pid == 0) {
         close(made[0]);
         if (uid && (setresgid(uid, uid, uid) || setresuid(uid, uid, uid))) _exit(9);
@@ -109,7 +113,10 @@ int main(void) {
     row("the same user's mount namespace", same, CLONE_NEWNS, -1);
     row("the same user's, without CAP_SYS_CHROOT", same, CLONE_NEWNS, CHROOT);
     row("the same user's, without CAP_SYS_ADMIN", same, CLONE_NEWNS, ADMIN);
-    row("the same user's network namespace, without CAP_SYS_ADMIN", same, CLONE_NEWNET, ADMIN);
+    /* Its network namespace is the first one: the user namespace's step
+       passes, and the one after it asks in the first user namespace. */
+    row("the same user's, with the first network namespace, without CAP_SYS_ADMIN", same,
+        CLONE_NEWNET, ADMIN);
     ends(same);
     puts("done");
     return 0;

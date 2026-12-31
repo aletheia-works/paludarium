@@ -13112,6 +13112,29 @@ mod user_namespaces {
         assert_eq!(enters(NEWNS, 0, NEWNS), (0, false));
         assert_eq!(enters(NEWNS, CHROOT, NEWNS), (e(Errno::EPERM), true));
         assert_eq!(enters(NEWNS, ADMIN, NEWNS), (e(Errno::EPERM), true));
+        // The user who made the user namespace has every capability in it,
+        // and none in the first one, which owns the network namespace: the
+        // user namespace's step passes and the one after it refuses.
+        let (mut k, mut t, m) = user();
+        let pid = syscall(&mut k, &mut t, &m, 56, [NEWUSER | 17, 0, 0, 0, 0, 0]);
+        assert!(pid < 1 << 20);
+        let _child = k.take_child().unwrap();
+        let before = t.state.credentials.clone();
+        let pidfd = syscall(&mut k, &mut t, &m, 434, [pid, 0, 0, 0, 0, 0]);
+        assert!(pidfd < 1024);
+        let both = syscall(
+            &mut k,
+            &mut t,
+            &m,
+            308,
+            [pidfd, NEWUSER | 0x4000_0000, 0, 0, 0, 0],
+        );
+        assert_eq!(both, e(Errno::EPERM));
+        assert_eq!(t.state.credentials, before);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 308, [pidfd, NEWUSER, 0, 0, 0, 0]),
+            0
+        );
     }
     #[test]
     fn another_user_namespace_sees_through_its_own() {

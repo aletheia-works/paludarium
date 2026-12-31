@@ -4532,12 +4532,15 @@ kernel.
   `nstype` names, with Linux's checks in Linux's order: a user namespace
   must not be the thread's own, nor be entered by a thread that shares its
   memory or working directory (`EINVAL`), nor by a chrooted one without
-  `CAP_SYS_CHROOT` in its own (`EPERM`), and needs `CAP_SYS_ADMIN` in it,
-  which then gives the thread every capability there; a time namespace
+  `CAP_SYS_CHROOT` in its own (`EPERM`), and needs `CAP_SYS_ADMIN` in it;
+  the checks after it still ask the thread's capabilities as they are, as
+  nothing is the thread's until each check has passed; a time namespace
   needs the thread alone in its memory (`EUSERS`), a mount namespace,
   entered by itself or with others, a working directory no other thread
-  shares (`EINVAL`) and `CAP_SYS_CHROOT`, and each one `CAP_SYS_ADMIN` in
-  the user namespace that owns it and in the thread's own (`EPERM`), and a
+  shares (`EINVAL`) and `CAP_SYS_CHROOT`, both in the user namespace the
+  thread is to be in (the one entered with it, or else its own), and each
+  one `CAP_SYS_ADMIN` in the user namespace that owns it and in the one the
+  thread is to be in (`EPERM`), and a
   PID namespace must be the thread's own or one nested in it (`EINVAL`).
   Entering a mount namespace moves the working directory to its root, and
   entering a PID namespace makes it the one the thread's children are

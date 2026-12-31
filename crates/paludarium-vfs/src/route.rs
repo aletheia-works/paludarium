@@ -261,11 +261,14 @@ impl Walks {
     /// [`Route::climb`] while that directory is inside the one the walk
     /// started in; at that one and above it, the directory is the one on the
     /// mount the walk started on, whatever was mounted above it since. None
-    /// for the root.
+    /// for the root, unless the walk started there below what is mounted on
+    /// it since: the step stays at the root and goes on into that.
     #[must_use]
     pub fn up(&self, place: &Route) -> Option<Route> {
         if place.path == b"/" {
-            return None;
+            let (on, at) = place.start()?;
+            let top = self.0.over(on, at)?;
+            return (top.unique() != on.unique()).then(|| Route::on(top, at.to_vec()));
         }
         let mut above = place.clone();
         above.climb();

@@ -400,10 +400,19 @@ fn a_step_up_goes_on_into_what_is_mounted_there() {
         assert_eq!(text(&walks, &dots).as_deref(), Some("on top"));
         assert_eq!(walks.normalized(&dir.join(b"sub//deep")).unwrap(), deep);
 
+        // The directory that holds it is the one of its mount, not the text
+        // from the root.
+        assert_eq!(walks.up(&dir), walks.holder(&dir));
+        assert_ne!(walks.up(&dir), Some(Route::from_root(b"/a".to_vec())));
+
         // A mount on the directory above, made since: the text from the root
         // finds that one, and the step up the directory below it.
         let sub = dir.join(b"sub");
         fs.mount(b"/a", tmpfs()).unwrap();
+        let dots = walks.normalized(&sub.join(b"../both")).unwrap();
+        assert_eq!(text(&walks, &dots).as_deref(), Some("on top"));
+        let by_text = sub.join(b"../both").normalized().unwrap();
+        assert_eq!(text(&walks, &by_text), None);
         assert_eq!(text(&walks, &Route::from_root(b"/a/beside".to_vec())), None);
         let top = walks.up(&sub).unwrap();
         assert_eq!(both(&top).as_deref(), Some("on top"), "bind {bind}");
@@ -419,5 +428,30 @@ fn a_step_up_goes_on_into_what_is_mounted_there() {
             walks.holder(&dir).map(|a| text(&walks, &a.join(b"beside"))),
             Some(Some("beside".to_owned()))
         );
+    }
+}
+
+/// A step up at the root a walk started on stays there, and goes on into what
+/// was mounted on the root since, as a step up to it from below does. A walk
+/// from the root does not go into that.
+#[test]
+fn a_step_up_at_a_covered_root_goes_into_its_cover() {
+    let (fs, _) = covered(true);
+    let walks = Walks::new(Arc::clone(&fs) as _);
+    let root = Route::on(fs.held_there(b"/").unwrap(), b"/".to_vec());
+    assert_eq!(walks.up(&root), None);
+    fs.bind(b"/other", b"/", false).unwrap();
+    let cover = |at: &Route| text(&walks, &at.join(b"cover"));
+    assert_eq!(cover(&root), None);
+    assert_eq!(cover(&Route::from_root(b"/".to_vec())), None);
+    let beside = text(&walks, &root.join(b"a/beside"));
+    assert_eq!(beside.as_deref(), Some("beside"));
+    let top = walks.up(&root).unwrap();
+    assert_eq!(top.shown(), b"/");
+    assert_eq!(cover(&top).as_deref(), Some("cover"));
+    assert_eq!(walks.up(&top), None);
+    for dots in [&b"../cover"[..], b"a/../cover", b"a/../../cover"] {
+        let at = walks.normalized(&root.join(dots)).unwrap();
+        assert_eq!(text(&walks, &at).as_deref(), Some("cover"), "{dots:?}");
     }
 }

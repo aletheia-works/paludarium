@@ -1285,6 +1285,15 @@ impl OpenIntent {
     pub(crate) const fn makes(self) -> bool {
         self.create && !self.path
     }
+    /// `O_NOFOLLOW` without `O_PATH`: the open takes no link as its last
+    /// name, and does not follow one.
+    pub(crate) const fn refuses_link(self) -> bool {
+        self.nofollow && !self.path
+    }
+    /// `O_PATH | O_NOFOLLOW`: the open takes a link at its last name itself.
+    pub(crate) const fn takes_link(self) -> bool {
+        self.nofollow && self.path
+    }
 }
 
 /// `open`'s checks (`may_open`, `may_o_create`): reading or writing the
@@ -1304,14 +1313,13 @@ pub(crate) fn open(
     makes: Option<&Route>,
 ) -> Result<Option<FileStat>, Errno> {
     let files = at.files();
-    const O_CREAT: u32 = 0o100;
-    const O_EXCL: u32 = 0o200;
     const O_TRUNC: u32 = 0o1000;
     const O_PATH: u32 = 0o10000000;
-    let follow = OpenIntent::of(flags).follows_last();
+    let intent = OpenIntent::of(flags);
+    let follow = intent.follows_last();
     let found = search_to_open(at, creds, dir, raw, flags)?;
     // After what a slash after the name is told (`EISDIR`).
-    if flags & (O_CREAT | O_PATH) == O_CREAT {
+    if intent.makes() {
         long_new_name(at, creds, dir, raw)?;
     }
     open_writable(files, dir, raw, flags, follow, makes)?;
@@ -1330,14 +1338,12 @@ pub(crate) fn open(
         return Err(Errno::EACCES);
     }
     match (found.parent, found.file) {
-        (Some(parent), None) if flags & O_CREAT != 0 => {
+        (Some(parent), None) if intent.create => {
             may_create(creds, &parent)?;
             Ok(Some(parent))
         }
         // An existing file with O_EXCL is EEXIST, which open finds.
-        (_, Some(file))
-            if flags & O_PATH == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL =>
-        {
+        (_, Some(file)) if flags & O_PATH == 0 && !intent.makes_only() => {
             let mut mask = match flags & 3 {
                 0 => MAY_READ,
                 1 => MAY_WRITE,
@@ -1350,7 +1356,7 @@ pub(crate) fn open(
                 // A symbolic link not followed is ELOOP, and a directory
                 // opened to write or with O_CREAT EISDIR, which open finds.
                 SYMLINK => Ok(None),
-                DIRECTORY if mask & MAY_WRITE != 0 || flags & O_CREAT != 0 => Ok(None),
+                DIRECTORY if mask & MAY_WRITE != 0 || intent.create => Ok(None),
                 _ => {
                     permission(creds, &file, mask)?;
                     attributes::may_open(creds, &file, flags).map(|()| None)
@@ -1375,8 +1381,7 @@ fn open_writable(
     follow: bool,
     makes: Option<&Route>,
 ) -> Result<(), Errno> {
-    const O_CREAT: u32 = 0o100;
-    const O_EXCL: u32 = 0o200;
+    let intent = OpenIntent::of(flags);
     const O_TRUNC: u32 = 0o1000;
     const O_DIRECTORY: u32 = 0o200000;
     const O_PATH: u32 = 0o10000000;
@@ -1401,14 +1406,14 @@ fn open_writable(
     }
     let stat = match files.fs().metadata(&path, follow) {
         Ok(stat) => stat,
-        Err(Errno::ENOENT) if flags & O_CREAT != 0 => {
+        Err(Errno::ENOENT) if intent.create => {
             return want_write_new(files, dir, raw, false);
         }
         // Of a name no file can have, as the open's own walk tells.
         Err(_) => return Ok(()),
     };
     let kind = stat.mode & TYPE;
-    if flags & O_CREAT != 0 && (flags & O_EXCL != 0 || kind == DIRECTORY)
+    if intent.create && (intent.exclusive || kind == DIRECTORY)
         || flags & O_DIRECTORY != 0 && kind != DIRECTORY
     {
         return Ok(());

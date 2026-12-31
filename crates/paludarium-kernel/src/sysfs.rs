@@ -42,8 +42,6 @@ const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
 const EBUSY: Errno = Errno(16);
 const O_ACCMODE: u32 = 3;
-const O_CREAT: u32 = 0o100;
-const O_EXCL: u32 = 0o200;
 
 /// The directory of the auxiliary clocks.
 const AUX_CLOCKS: &[u8] = b"/kernel/time/aux_clocks";
@@ -412,19 +410,20 @@ impl SysFs {
 
 impl HostFs for SysFs {
     fn open_as(&self, path: &[u8], flags: u32, _: New) -> Result<Arc<dyn FileHandle>, Errno> {
+        let intent = crate::permissions::OpenIntent::of(flags);
         let Some((node, cpus)) = self.at(path) else {
             // kernfs makes no file an open asks for.
-            return Err(if flags & O_CREAT != 0 {
+            return Err(if intent.create {
                 Errno::EOPNOTSUPP
             } else {
                 Errno::ENOENT
             });
         };
         // What an open to create finds is there already.
-        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+        if intent.makes_only() {
             return Err(Errno::EEXIST);
         }
-        if node.directory() && (flags & O_CREAT != 0 || crate::files::opens_to_write(flags)) {
+        if node.directory() && (intent.create || crate::files::opens_to_write(flags)) {
             return Err(Errno::EISDIR);
         }
         // Nor does it open for writing a file with nothing to write.
@@ -729,6 +728,7 @@ impl FileHandle for Opened {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const O_CREAT: u32 = 0o100;
     use paludarium_vfs::FileSystem;
 
     use std::sync::atomic::{AtomicU64, Ordering};

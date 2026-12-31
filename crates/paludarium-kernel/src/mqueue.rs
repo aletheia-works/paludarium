@@ -1062,7 +1062,7 @@ fn open_in(
     let root = queues.root_stat(c);
     let mut names = queues.0.names();
     if let Some(queue) = names.get(name) {
-        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+        if crate::permissions::OpenIntent::of(flags).makes_only() {
             return Err(Errno::EEXIST);
         }
         if flags & O_ACCMODE == 3 {
@@ -1074,7 +1074,7 @@ fn open_in(
         crate::permissions::permission(&c.process.credentials, &queue.stat(), mask)?;
         return Ok(Arc::clone(queue));
     }
-    if flags & O_CREAT == 0 {
+    if !crate::permissions::OpenIntent::of(flags).create {
         return Err(Errno::ENOENT);
     }
     refused(true)?;
@@ -1527,10 +1527,10 @@ pub(crate) fn open_mounted(
     look_up(name)?;
     let queues = mounted(c);
     let exists = queues.0.names().contains_key(name);
-    if exists && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+    if exists && crate::permissions::OpenIntent::of(flags).makes_only() {
         return Err(Errno::EEXIST);
     }
-    if flags & O_DIRECTORY != 0 && (exists || flags & O_CREAT == 0) {
+    if flags & O_DIRECTORY != 0 && (exists || !crate::permissions::OpenIntent::of(flags).create) {
         return Err(if exists {
             Errno::ENOTDIR
         } else {
@@ -1590,9 +1590,9 @@ pub(crate) fn before_open(
     look_up(name)?;
     let there = mounted(c).0.names().get(name).map(|queue| queue.stat());
     match there {
-        None if flags & O_CREAT != 0 => Err(error),
+        None if crate::permissions::OpenIntent::of(flags).create => Err(error),
         None => Err(Errno::ENOENT),
-        Some(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => Err(Errno::EEXIST),
+        Some(_) if crate::permissions::OpenIntent::of(flags).makes_only() => Err(Errno::EEXIST),
         Some(_) if flags & O_DIRECTORY != 0 => Err(Errno::ENOTDIR),
         Some(queue) => {
             // Another thread may have made the mount writable since.

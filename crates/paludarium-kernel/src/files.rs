@@ -10605,8 +10605,8 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             // an open, `O_CREAT` finds it there (`EEXIST` with `O_EXCL`,
             // `EISDIR` for a directory), and a symbolic link is not followed.
             let flags = path_flags(flags);
-            if flags & O_CREAT != 0 {
-                if flags & O_EXCL != 0 {
+            if crate::permissions::OpenIntent::of(flags).create {
+                if crate::permissions::OpenIntent::of(flags).exclusive {
                     return Err(Errno::EEXIST);
                 }
                 if is_directory {
@@ -14826,6 +14826,8 @@ pub(crate) fn open_with(
     if flags & 0o100 == 0 && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw)) {
         flags &= !0o400000;
     }
+    // `O_CREAT | O_EXCL` follows no last link, as `O_NOFOLLOW` does not.
+    let intent = crate::permissions::OpenIntent::of(flags);
     // The walk with `RESOLVE_*` flags meets each link itself, and refuses one
     // before what is past it.
     let p = if resolve == 0 {
@@ -14840,10 +14842,8 @@ pub(crate) fn open_with(
         let p = c.files.joined(&c.files.root(), dir, raw.clone());
         none_free_first(c, reserve, p)?
     };
-    let walked = no_dev_link_from_failfs(c, &p, flags & 0o400000 == 0);
+    let walked = no_dev_link_from_failfs(c, &p, intent.may_follow());
     none_free_first(c, reserve, walked)?;
-    // `O_CREAT | O_EXCL` follows no last link, as `O_NOFOLLOW` does not.
-    let intent = crate::permissions::OpenIntent::of(flags);
     // The walk with `RESOLVE_*` flags asks the mount of each link it comes to.
     if resolve == 0 {
         let walked = no_generated_link_followed(c, dir, &raw, intent.follows_last());
@@ -14864,7 +14864,7 @@ pub(crate) fn open_with(
     REOPENED.set(None);
     // An open that may make the file, by a symbolic link into `/proc` or
     // `/dev`: the rest of the open takes the path the walk reached.
-    let (reached, makes) = if resolve == 0 && flags & 0o100 != 0 && shown.is_none() {
+    let (reached, makes) = if resolve == 0 && intent.create && shown.is_none() {
         let found = creating_through_link(c, dir, &raw, &p, flags);
         none_free_first(c, reserve, found)?
     } else {
@@ -15417,10 +15417,8 @@ fn only_regular(c: &Context<'_>, dir: u64, raw: &[u8], p: &Route, flags: u32) ->
 /// The kernel's own files are in no sticky directory but `/dev/mqueue`.
 /// Returns the file at `p` itself where it looked it up.
 fn create_in_sticky(c: &Context<'_>, p: &Route, flags: u32) -> Result<Option<FileStat>, Errno> {
-    const O_CREAT: u32 = 0o100;
-    const O_EXCL: u32 = 0o200;
-    const O_NOFOLLOW: u32 = 0o400000;
-    if flags & (O_CREAT | O_EXCL) != O_CREAT {
+    let intent = crate::permissions::OpenIntent::of(flags);
+    if !intent.create || intent.exclusive {
         return Ok(None);
     }
     let credentials = &c.process.credentials;
@@ -15446,7 +15444,7 @@ fn create_in_sticky(c: &Context<'_>, p: &Route, flags: u32) -> Result<Option<Fil
         .map(|()| None);
     }
     let fs = c.files.fs();
-    let Ok(file) = fs.metadata(&p, flags & O_NOFOLLOW == 0) else {
+    let Ok(file) = fs.metadata(&p, intent.may_follow()) else {
         return Ok(None);
     };
     let found = (p == *named).then_some(file);
@@ -15478,14 +15476,13 @@ fn open_gone(
     end: &GoneEnd,
     flags: u32,
 ) -> Option<Result<Arc<dyn FileHandle>, Errno>> {
-    const O_CREAT: u32 = 0o100;
     const O_TMPFILE: u32 = 0o20000000;
     if flags & O_TMPFILE != 0 {
         return None;
     }
     let inode = end.inode(c)?;
     Some((|| {
-        if flags & O_CREAT != 0 {
+        if crate::permissions::OpenIntent::of(flags).create {
             return Err(Errno::EISDIR);
         }
         if flags & O_PATH == 0 {
@@ -15989,7 +15986,8 @@ fn resolve_scoped(
     };
     // `O_CREAT | O_EXCL` follows no last link either, as `build_open_flags`
     // walks with `O_NOFOLLOW` then.
-    let follow_last = crate::permissions::OpenIntent::of(flags).follows_last();
+    let intent = crate::permissions::OpenIntent::of(flags);
+    let follow_last = intent.follows_last();
     let trailing_slash = raw.last() == Some(&b'/');
     let mut pending: Vec<Vec<u8>> = raw
         .split(|&b| b == b'/')
@@ -16121,8 +16119,7 @@ fn resolve_scoped(
         // link's text, is `EISDIR`, which the open finds, before any link
         // there is followed.
         if last
-            && (!follow_last && !trailing_slash
-                || (trailing_slash || link_slash) && flags & 0o100 != 0)
+            && (!follow_last && !trailing_slash || (trailing_slash || link_slash) && intent.create)
         {
             break;
         }
@@ -16465,8 +16462,7 @@ fn open_tmpfile(
         name => &p.prefix(name.len()),
     };
     // A last link that is not followed is no directory.
-    const O_NOFOLLOW: u32 = 0o400000;
-    if flags & O_NOFOLLOW != 0 {
+    if !crate::permissions::OpenIntent::of(flags).may_follow() {
         let last = if generated(p) {
             generated_stat(c, p, false)?.map(|(stat, ..)| stat)
         } else {
@@ -16577,8 +16573,7 @@ fn open_path(
     flags: u32,
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
-    const O_CREAT: u32 = 0o100;
-    const O_NOFOLLOW: u32 = 0o400000;
+    let intent = crate::permissions::OpenIntent::of(flags);
     let dotted = generated_dots(c, p)?;
     if dotted != *p {
         return open_path(c, &dotted, flags, mode);
@@ -16589,8 +16584,8 @@ fn open_path(
     if outside_subset(c, p) {
         return Err(Errno::ENOENT);
     }
-    generated_directories_on_the_way(c, p, flags & O_CREAT == 0)?;
-    if flags & (O_PATH | O_NOFOLLOW) == O_PATH | O_NOFOLLOW
+    generated_directories_on_the_way(c, p, !intent.create)?;
+    if intent.takes_link()
         && let Some(mut link) = LinkPath::of(c, p)?
     {
         // The link's inode, as `lstat` of the path shows it.
@@ -16761,7 +16756,7 @@ fn open_path(
                 )?;
                 Arc::new(crate::userfaultfd::Device::new(flags, &c.files.dev_nodes))
             }
-            crate::devices::Entry::Link(_) if flags & O_NOFOLLOW != 0 => {
+            crate::devices::Entry::Link(_) if !intent.may_follow() => {
                 return Err(Errno(40)); // ELOOP
             }
             crate::devices::Entry::Link(target) => {
@@ -16770,7 +16765,7 @@ fn open_path(
         }
     } else if let Some(namespace) = namespace_at(c, p, false)? {
         // The namespace a mount shows here, whose file is no link.
-        if flags & 0o300 == 0o300 {
+        if intent.makes_only() {
             return Err(Errno::EEXIST);
         }
         Arc::new(opened_namespace(c, namespace, flags)?)
@@ -16844,10 +16839,7 @@ fn open_path(
             use crate::proc::TaskEntry::{Cwd, Exe, Root};
             let checked = tasks::check(c, &task, path.entry);
             // An open that follows no link does not come to that check.
-            if checked.is_err()
-                && flags & (O_NOFOLLOW | O_PATH) == O_NOFOLLOW
-                && matches!(path.entry, Cwd | Root | Exe)
-            {
+            if checked.is_err() && intent.refuses_link() && matches!(path.entry, Cwd | Root | Exe) {
                 return Err(Errno(40)); // ELOOP
             }
             checked?;
@@ -16857,10 +16849,10 @@ fn open_path(
         if let crate::proc::TaskEntry::Namespace(entry) = path.entry {
             const O_DIRECTORY: u32 = 0o200000;
             let namespace = tasks::namespace(&task, entry).ok_or(Errno::ENOENT)?;
-            if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
+            if intent.refuses_link() {
                 return Err(Errno(40)); // ELOOP
             }
-            if flags & 0o300 == 0o300 {
+            if intent.makes_only() {
                 return Err(Errno::EEXIST);
             }
             if flags & O_DIRECTORY != 0 {
@@ -16998,10 +16990,10 @@ fn open_path(
         // process's own does.
         if let crate::proc::TaskEntry::Descriptor(n) = path.entry {
             let d = tasks::descriptor(&task, n).ok_or(Errno::ENOENT)?;
-            if flags & 0o300 == 0o300 {
+            if intent.makes_only() {
                 return Err(Errno::EEXIST);
             }
-            if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
+            if intent.refuses_link() {
                 return Err(Errno(40)); // ELOOP
             }
             let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
@@ -17012,13 +17004,13 @@ fn open_path(
         // `proc_map_files_get_link` jumps to it.
         if let crate::proc::TaskEntry::MappedFile(start, end) = path.entry {
             let vma = tasks::mapped_file(&task, start, end).ok_or(Errno::ENOENT)?;
-            if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
+            if intent.refuses_link() {
                 return Err(Errno(40)); // ELOOP
             }
-            if flags & (O_NOFOLLOW | O_PATH) != O_NOFOLLOW | O_PATH {
+            if !intent.takes_link() {
                 tasks::may_follow_mapped(c)?;
             }
-            if flags & 0o300 == 0o300 {
+            if intent.makes_only() {
                 return Err(Errno::EEXIST);
             }
             let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
@@ -17042,7 +17034,7 @@ fn open_path(
             // which O_NOFOLLOW does not follow; the last three's are
             // relative to /proc.
             let mut target = jumped_to(target?)?;
-            if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
+            if intent.refuses_link() {
                 return Err(Errno(40)); // ELOOP
             }
             if matches!(
@@ -17053,7 +17045,7 @@ fn open_path(
             ) {
                 target = Route::from_root("/proc/").followed_by(&target);
             } else if let Some(d) = linked_descriptor(c, p)? {
-                if flags & 0o300 == 0o300 {
+                if intent.makes_only() {
                     return Err(Errno::EEXIST);
                 }
                 let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
@@ -17147,11 +17139,11 @@ fn open_path(
         }
         // `exe` and `cwd` are links, which O_NOFOLLOW does not follow.
         if let Some(target) = own_link(c, entry) {
-            if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
+            if intent.refuses_link() {
                 return Err(Errno(40)); // ELOOP
             }
             if let Some(d) = linked_descriptor(c, p)? {
-                if flags & 0o300 == 0o300 {
+                if intent.makes_only() {
                     return Err(Errno::EEXIST);
                 }
                 let holder = Holder::of(c);
@@ -17166,7 +17158,7 @@ fn open_path(
         };
         match entry {
             // `/proc/self` is a link, which O_NOFOLLOW does not follow.
-            crate::proc::OwnEntry::Directory if p == b"/proc/self" && flags & O_NOFOLLOW != 0 => {
+            crate::proc::OwnEntry::Directory if p == b"/proc/self" && !intent.may_follow() => {
                 return Err(Errno(40)); // ELOOP
             }
             // A directory opens only for reading.
@@ -17260,10 +17252,10 @@ fn open_path(
                 c.files
                     .starting_descriptor(u64::from(n))
                     .map_err(|_| Errno::ENOENT)?;
-                if flags & 0o300 == 0o300 {
+                if intent.makes_only() {
                     return Err(Errno::EEXIST);
                 }
-                if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
+                if intent.refuses_link() {
                     return Err(Errno(40)); // ELOOP
                 }
                 return reopen(c, n, flags, mode);
@@ -17273,11 +17265,11 @@ fn open_path(
         // A FIFO opens as the pipe every opener of the node shares, except
         // with O_PATH, which takes only its path.
         if flags & O_PATH == 0
-            && let Ok(node) = c.files.fs().metadata(p, flags & O_NOFOLLOW == 0)
+            && let Ok(node) = c.files.fs().metadata(p, intent.may_follow())
             && node.mode & 0o170000 == 0o010000
         {
             const O_DIRECTORY: u32 = 0o200000;
-            if flags & 0o300 == 0o300 {
+            if intent.makes_only() {
                 return Err(Errno::EEXIST);
             }
             if flags & O_DIRECTORY != 0 {
@@ -17295,7 +17287,7 @@ fn open_path(
         match emptying(c, flags, open, Some(p)) {
             // A link on the way to a file the kernel generates.
             Err(e) => {
-                let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
+                let target = generated_target(c, p, intent.may_follow(), e)?;
                 let on = mount_reached(c, None, &target, None, flags);
                 let (granted, held) = may_write_generated(c, &target, flags, on.as_deref())?;
                 // What was held of the mount goes on to the descriptor.
@@ -17345,8 +17337,7 @@ thread_local! {
 /// Whether an open of `p` with `flags` gives the file there, and not one that
 /// a link of a process's directory leads to.
 fn stays_on_mount(p: &[u8], flags: u32) -> bool {
-    const O_NOFOLLOW: u32 = 0o400000;
-    flags & O_NOFOLLOW != 0 || !crate::proc::leads_out(p)
+    !crate::permissions::OpenIntent::of(flags).may_follow() || !crate::proc::leads_out(p)
 }
 /// Whether an open with `flags` of a regular file keeps its mount writable.
 fn keeps_writable(flags: u32) -> bool {
@@ -17402,7 +17393,6 @@ fn mount_reached(
     flags: u32,
 ) -> Option<Arc<paludarium_vfs::MountPin>> {
     use crate::proc_mounts::Through;
-    const O_NOFOLLOW: u32 = 0o400000;
     // By a link of `/dev`, as a walk from the caller's root finds it.
     let led = |target: &[u8]| {
         let root = c.files.root();
@@ -17442,7 +17432,7 @@ fn mount_reached(
     if let Some(target) = crate::devices::through_link(p) {
         return led(&target);
     }
-    if (flags & O_NOFOLLOW == 0 || p.ends_with(b"/"))
+    if (crate::permissions::OpenIntent::of(flags).may_follow() || p.ends_with(b"/"))
         && let Some(crate::devices::Entry::Link(target)) =
             crate::devices::entry(crate::permissions::trimmed(p))
     {
@@ -17577,7 +17567,6 @@ fn reopen(
 /// opened to write, which the open finds (`EISDIR`); a file opened as a
 /// directory is `ENOTDIR` first.
 fn may_open_linked(c: &Context<'_>, stat: &FileStat, flags: u32) -> Result<(), Errno> {
-    const O_CREAT: u32 = 0o100;
     const O_DIRECTORY: u32 = 0o200000;
     if flags & O_PATH != 0 {
         return Ok(());
@@ -17585,7 +17574,10 @@ fn may_open_linked(c: &Context<'_>, stat: &FileStat, flags: u32) -> Result<(), E
     let mask = open_mask(flags);
     match stat.mode & 0o170000 {
         0o120000 => return Ok(()),
-        0o040000 if flags & O_CREAT != 0 || mask & crate::permissions::MAY_WRITE != 0 => {
+        0o040000
+            if crate::permissions::OpenIntent::of(flags).create
+                || mask & crate::permissions::MAY_WRITE != 0 =>
+        {
             return Ok(());
         }
         0o040000 => {}
@@ -17890,12 +17882,11 @@ fn open_itself(
     flags: u32,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
     const ENXIO: Errno = Errno(6);
-    const O_CREAT: u32 = 0o100;
     if flags & O_PATH != 0 {
         return d.file.reopen(flags);
     }
     match stat.mode & 0o170000 {
-        0o040000 if flags & O_CREAT != 0 => return Err(Errno::EISDIR),
+        0o040000 if crate::permissions::OpenIntent::of(flags).create => return Err(Errno::EISDIR),
         0o120000 if flags & 0o200000 != 0 => return Err(Errno::ENOTDIR),
         0o120000 => return Err(Errno(40)), // ELOOP
         0o140000 => return Err(ENXIO),
@@ -20813,7 +20804,6 @@ fn may_write_generated(
     flags: u32,
     on: Option<&paludarium_vfs::MountPin>,
 ) -> Result<(u32, Option<paludarium_vfs::MountPin>), Errno> {
-    const O_NOFOLLOW: u32 = 0o400000;
     const O_DIRECTORY: u32 = 0o200000;
     if flags & O_PATH == 0
         && let (Some(name), Some(pin)) = (crate::mqueue::mounted_name(p), on)
@@ -20823,7 +20813,8 @@ fn may_write_generated(
     if flags & O_PATH == 0
         && opens_to_write(flags)
         && in_proc(p)
-        && let Ok(Some((stat, ..))) = generated_stat(c, p, flags & O_NOFOLLOW == 0)
+        && let Ok(Some((stat, ..))) =
+            generated_stat(c, p, crate::permissions::OpenIntent::of(flags).may_follow())
         && stat.mode & 0o170000 == 0o100000
     {
         if flags & O_DIRECTORY != 0 {

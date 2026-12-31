@@ -3157,10 +3157,10 @@ impl HostFs for CoherentFs {
     }
     fn open_as(&self, path: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         const O_CREAT: u32 = 0o100;
-        const O_EXCL: u32 = 0o200;
         const O_DIRECTORY: u32 = 0o200000;
+        let intent = crate::permissions::OpenIntent::of(flags);
         // A new name (`O_CREAT | O_EXCL`) is no link followed either.
-        let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
+        let follow = intent.follows_last();
         // The file the path names before the open, with its device: looked
         // up once, at the first check that needs it, and shared by those
         // after it, as nothing between them changes the file system.
@@ -3207,13 +3207,12 @@ impl HostFs for CoherentFs {
             .then(|| lookup().ok().map(|(_, stat)| stat));
         // Whether the open makes the file, for the write hints: only looked
         // at while some file has one.
-        let making =
-            flags & O_CREAT != 0 && !self.caches.write_hints.is_empty() && lookup().is_err();
+        let making = intent.create && !self.caches.write_hints.is_empty() && lookup().is_err();
         // Nothing is emptied on a read-only mount, whatever the calls before
         // found. That none is made there is for the open's own walk to tell.
         if flags & O_TRUNC != 0
             && flags & O_PATH == 0
-            && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL
+            && !intent.makes_only()
             && self.inner.read_only(path, follow).mount
             && lookup().is_ok_and(|(_, stat)| stat.mode & 0o170000 == REGULAR)
         {
@@ -3224,7 +3223,7 @@ impl HostFs for CoherentFs {
         // mount.
         if flags & O_PATH == 0
             && crate::leases::any(&self.caches)
-            && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL
+            && !intent.makes_only()
             && flags & O_DIRECTORY == 0
             && let Ok((device, stat)) = lookup()
             && stat.mode & 0o170000 == REGULAR
@@ -3256,7 +3255,7 @@ impl HostFs for CoherentFs {
         // The open itself takes write access to the one mount its walk ends on
         // before it makes or empties a file there (`mnt_want_write`).
         #[cfg(test)]
-        if truncation.is_some() || flags & O_CREAT != 0 {
+        if truncation.is_some() || intent.create {
             before_writer();
         }
         let truncating = truncation
@@ -3269,7 +3268,7 @@ impl HostFs for CoherentFs {
             Err(Errno::EISDIR) if quiet.is_some() => self.inner.open_held(path, flags & !3, new)?,
             result => result?,
         };
-        let created = matches!(existed, Some(None)) && flags & O_CREAT != 0;
+        let created = matches!(existed, Some(None)) && intent.create;
         if created {
             notify.created(&*self.inner, path);
         }

@@ -3266,8 +3266,8 @@ fn a_signal_after_a_run_is_over_waits_for_the_next_program() {
     assert_eq!(waits_for_the_next_program(10, &[15]), [15]);
     assert_eq!(waits_for_the_next_program(10, &[2]), [2]);
     assert_eq!(waits_for_the_next_program(10, &[19, 18, 19]), [19]);
+    // Those three were lost: a SIGCONT is ignored unless it has a handler.
     assert_eq!(waits_for_the_next_program(10, &[18, 19, 18]), [18]);
-    // Those two were lost.
     assert_eq!(waits_for_the_next_program(10, &[10]), [10]);
     assert_eq!(waits_for_the_next_program(10, &[9]), [9]);
 }

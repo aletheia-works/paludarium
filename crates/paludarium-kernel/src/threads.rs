@@ -855,11 +855,6 @@ impl ThreadGroup {
             members.values().all(|inbox| inbox.exits())
         }
     }
-    /// Whether the process has ended and its last thread is gone: nothing of
-    /// it is left to take a signal. Not while it ends, which leaves threads.
-    fn run_is_over(&self) -> bool {
-        self.status().is_some() && self.active_threads() == 0
-    }
     /// Whether signal `number` is sent to the process no more, as it exits
     /// (`prepare_signal`): a SIGKILL does not end it again, nor the stop for
     /// its exit a thread of it is in.
@@ -2206,22 +2201,35 @@ impl ThreadGroup {
     pub(crate) fn send_outside(&self, number: i32) -> Result<(), Errno> {
         // As `kill` has it, SIGCONT comes wholly before or after a stop that a
         // thread begins ([`crate::Processes::job_stop`]).
-        match self.processes.get().and_then(std::sync::Weak::upgrade) {
-            Some(processes) if number == 18 => processes.locked(|| self.send_as_outside(number)),
-            _ => self.send_as_outside(number),
+        let table = self.processes.get().and_then(std::sync::Weak::upgrade);
+        // The run is over once no process of its table has a thread left, as
+        // the run itself waits for: a process that ended with others left is
+        // sent the signal as while it ran. Read before the send's lock, which
+        // the table's lock comes before; a table without threads gets none
+        // again, as only a thread makes one.
+        let over = table.as_ref().map_or_else(
+            || self.active_threads() == 0,
+            |processes| processes.active_threads() == 0,
+        );
+        match table {
+            Some(processes) if number == 18 => {
+                processes.locked(|| self.send_as_outside(number, over))
+            }
+            _ => self.send_as_outside(number, over),
         }
     }
-    fn send_as_outside(&self, number: i32) -> Result<(), Errno> {
+    fn send_as_outside(&self, number: i32, over: bool) -> Result<(), Errno> {
         let mut signal = signals::PendingSignal {
             sender: Some(0),
             sender_uid: Some(0),
             ..signals::PendingSignal::user(number, 0)
         };
         let sending = self.sending();
-        // Its run is over, though something still holds it: this is for the
-        // session's next program to decide, by its own actions. Only stops
-        // and SIGCONT take each other away, as they do when sent.
-        if self.run_is_over() {
+        // The run is over, though something still holds this process: the
+        // signal is for the session's next program to decide, by its own
+        // actions. Only stops and SIGCONT take each other away, as they do
+        // when sent.
+        if over {
             match number {
                 18 => (19..=22).for_each(|stop| self.flush(stop)),
                 19..=22 => self.flush(18),
@@ -5829,6 +5837,33 @@ mod exec_thread_tests {
 #[cfg(test)]
 mod fault_count_tests {
     use super::*;
+    /// A send from outside that found a thread left in the run just before
+    /// the last one went is decided as while the program ran: a SIGKILL is
+    /// sent a process that has ended no more.
+    #[test]
+    fn a_send_that_read_the_run_as_going_is_decided_as_before() {
+        let inbox = Arc::new(SignalInbox::default());
+        let group = ThreadGroup::default();
+        group.set_process_inbox(Arc::clone(&inbox));
+        group.register(1, Arc::clone(&inbox));
+        group.stop(ExitStatus::Exited(0));
+        group.unregister(1);
+        // What the next program on the inbox finds.
+        let next = || {
+            let group = ThreadGroup::default();
+            group.set_process_inbox(Arc::clone(&inbox));
+            group.register(1, Arc::clone(&inbox));
+            let mut state = ThreadState::default();
+            state.take_seat(inbox.tif(), state.signal_mask);
+            inbox.drain(&mut state);
+            group.drain_process(&mut state);
+            state.pending.len()
+        };
+        group.send_as_outside(9, false).unwrap();
+        assert_eq!(next(), 0);
+        group.send_as_outside(9, true).unwrap();
+        assert_eq!(next(), 1);
+    }
     use std::sync::atomic::Ordering::SeqCst;
 
     #[test]

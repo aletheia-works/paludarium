@@ -198,6 +198,53 @@ fn fork(
     let memory = child.take_spawn_memory().unwrap();
     (child, thread, memory)
 }
+/// The signals that the next program on `k`'s inbox finds, which it takes.
+fn waiting(k: &Kernel) -> Vec<i32> {
+    let group = ThreadGroup::default();
+    group.set_process_inbox(Arc::clone(&k.inbox));
+    group.register(1, Arc::clone(&k.inbox));
+    let mut state = ThreadState::default();
+    state.take_seat(k.inbox.tif(), state.signal_mask);
+    k.inbox.drain(&mut state);
+    group.drain_process(&mut state);
+    let mut found: Vec<_> = state.pending.iter().map(|s| s.number).collect();
+    found.sort_unstable();
+    found
+}
+/// While a process that the first one made still has a thread, the run goes
+/// on: a signal from outside is sent the first process as while it ran,
+/// though it has ended. Once no thread is left it waits for the next program.
+#[test]
+fn a_signal_from_outside_waits_only_once_the_whole_run_is_over() {
+    let (mut k, mut t, m) = setup();
+    // The first program ignores signal 10.
+    let mut action = [0; 32];
+    action[0] = 1;
+    m.write(GuestAddr(DATA), &action).unwrap();
+    assert_eq!(syscall(&mut k, &mut t, &m, 13, [10, DATA, 0, 8, 0, 0]), 0);
+    let (mut child, mut thread, memory) = fork(&mut k, &mut t, &m);
+    k.group.stop(ExitStatus::Exited(0));
+    finish(&mut k, &mut t, &m, ExitStatus::Exited(0));
+    assert_eq!(k.group.active_threads(), 0);
+    for number in [9, 10, 18] {
+        k.group.send_outside(number).unwrap();
+    }
+    assert_eq!(waiting(&k), []);
+    finish(&mut child, &mut thread, &memory, ExitStatus::Signaled(9));
+    for number in [9, 10, 18] {
+        k.group.send_outside(number).unwrap();
+    }
+    assert_eq!(waiting(&k), [9, 10, 18]);
+}
+/// A run whose last thread ended by `exit` alone is over as any other.
+#[test]
+fn a_signal_from_outside_waits_after_a_last_thread_that_exits() {
+    let (mut k, mut t, m) = setup();
+    finish(&mut k, &mut t, &m, ExitStatus::Exited(0));
+    assert_eq!(k.group.status(), None);
+    k.group.send_outside(9).unwrap();
+    assert_eq!(waiting(&k), [9]);
+}
 fn finish(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, status: ExitStatus) {
     k.finish_thread(t, m);
     k.complete_process(status);

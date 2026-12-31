@@ -835,6 +835,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   何を書いても、`SO_RCVBUFFORCE` で何を設定しても、スケールは 10（`tcp_rmem[2]` の
   32 MiB の分）までです。Linux では、それより大きいバッファーも収める値（14 まで）に
   なります。実装中です。
+- **分割できない IPv4 のパケットの ID**：接続のセグメントと SYN、接続したソケットのデータグラムでは、
+  Linux master と同じく 0 です。CI のランナーの古いカーネルは別の ID を付けるので、ここは単体テストと
+  最新のカーネルとの比較だけで確かめています。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で

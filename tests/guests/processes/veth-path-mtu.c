@@ -258,6 +258,11 @@ static void got(int fd, int level, int name) {
    that comes. */
 /* Keeps one byte more than: the byte of the IPv4 header with the don't
    fragment bit, 0x40, and 1 where that is set and the packet's ID is not 0. */
+/* Whether it is the mode of the rows that only Linux master matches: there
+   the ID of a packet with the don't fragment bit is 0 for a connection's
+   segments and SYN and a connected socket's datagrams. The other mode does
+   not tell those IDs. */
+static int ids;
 static void flags_only(int fd, int tcp) {
     struct sf head[] = {
         {0x30, 0, 0, 12}, /* TCP's data offset */
@@ -309,15 +314,16 @@ static void child(int in, int out) {
             }
             flags_only(fds[2], 0);
             printf("B: listen=%ld\n", result(listen(fds[3], 8)));
-        } else if (command == 'r' || command == 'R' || command == 'f' || command == 'g') {
+        } else if (command == 'r' || command == 'R' || command == 'f' || command == 'F' || command == 'g') {
             ready.fd = fds[command == 'r' ? 0 : command == 'R' ? 1 : 2];
             if (poll(&ready, 1, 5000) <= 0) printf(" nothing came");
             else {
                 long n = result(recv(ready.fd, buf, sizeof buf, MSG_DONTWAIT));
-                if (n > 0 && command == 'f') n -= 1;
+                if (n > 0 && (command == 'f' || command == 'F')) n -= 1;
+                if (command == 'F' && !ids) n &= ~1L;
                 /* The ID is random. */
                 if (command == 'g') n = (n - 1) & ~1L;
-                printf(command == 'f' || command == 'g' ? " flags=%#lx" : " came=%ld", n);
+                printf(command == 'r' || command == 'R' ? " came=%ld" : " flags=%#lx", n);
             }
         } else if (command == 't') {
             ready.fd = fds[3];
@@ -330,7 +336,10 @@ static void child(int in, int out) {
             if (write(out, "a", 1) != 1) _exit(2);
             ready.fd = s;
             if (poll(&ready, 1, 5000) <= 0) printf(" nothing came");
-            else printf(" flags=%#lx\n", result(recv(s, buf, sizeof buf, MSG_DONTWAIT)) - 1);
+            else {
+                long flags = result(recv(s, buf, sizeof buf, MSG_DONTWAIT)) - 1;
+                printf(" flags=%#lx\n", ids ? flags : flags & ~1L);
+            }
             close(s);
         } else if (command == 'x') {
             fflush(stdout);
@@ -394,6 +403,18 @@ static void sent(int fd, int v6, long len, int connected) {
     queued(fd);
     if (r >= 0) b_does(v6 ? 'R' : 'r');
 }
+/* A connected socket's datagram to B, and its flags there. */
+static void connected(int mode) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    union name n;
+    socklen_t size = to(&n, 0, B4, 7002);
+    if (mode >= 0) set(fd, IPPROTO_IP, IP_MTU_DISCOVER_, mode);
+    connect(fd, &n.any, size);
+    printf("A: IPv4 discover %d, connected: %ld", mode, result(send(fd, payload, 1000, 0)));
+    b_does(mode == 2 || mode == 3 ? 'F' : 'g');
+    printf("\n");
+    close(fd);
+}
 static void datagrams(int v6, int mode, int dontfrag) {
     int level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
     int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
@@ -430,11 +451,8 @@ static void datagrams(int v6, int mode, int dontfrag) {
         if (r >= 0) b_does(mode == 2 || mode == 3 ? 'f' : 'g');
         printf("\n");
     }
-    connect(fd, &n.any, size);
-    printf("A: IPv4 discover %d, connected: %ld", mode, result(send(fd, payload, 1000, 0)));
-    b_does(mode == 2 || mode == 3 ? 'f' : 'g');
-    printf("\n");
     close(fd);
+    connected(mode);
 }
 static void segments(int mode) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -523,7 +541,8 @@ static void last(int mode) {
     close(a), close(l);
 }
 int main(int argc, char **argv) {
-    if (argc < 2 || strcmp(argv[1], "veth-path-mtu")) return 99;
+    if (argc < 2 || (strcmp(argv[1], "veth-path-mtu") && strcmp(argv[1], "veth-path-mtu-ids"))) return 99;
+    ids = !strcmp(argv[1], "veth-path-mtu-ids");
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
     if (pipe(to_b) < 0 || pipe(to_a) < 0) return 98;
     pid_t b = fork();
@@ -535,10 +554,12 @@ int main(int argc, char **argv) {
     char ready;
     if (read(to_a[0], &ready, 1) != 1) return 97;
     printf("A: unshare=%ld\n", result(unshare(CLONE_NEWNET)));
-    values(AF_INET, SOCK_STREAM);
-    values(AF_INET, SOCK_DGRAM);
-    values(AF_INET6, SOCK_STREAM);
-    values(AF_INET6, SOCK_DGRAM);
+    if (!ids) {
+        values(AF_INET, SOCK_STREAM);
+        values(AF_INET, SOCK_DGRAM);
+        values(AF_INET6, SOCK_STREAM);
+        values(AF_INET6, SOCK_DGRAM);
+    }
     int ctl = route_socket(0), links = route_socket(1);
     struct body m = {0};
     const unsigned char mac_a[6] = {2, 0, 0, 0, 0, 0x0a}, mac_b[6] = {2, 0, 0, 0, 0, 0x0b};
@@ -563,18 +584,25 @@ int main(int argc, char **argv) {
     set_link(ctl, A_INDEX, 1, "up va");
     b_does('u');
     carrier(links, A_INDEX, 1);
-    for (int mode = -1; mode <= 5; mode++) {
-        datagrams(0, mode, 0);
-        datagrams(1, mode, 0);
-        datagrams(1, mode, 1);
-        segments(mode);
-    }
-    loopback();
-    for (int mode = 0; mode <= 5; mode++) last(mode);
-    for (int answer = 0; answer < 2; answer++) {
-        for (int mode = 0; mode <= 5; mode++) {
-            shake(answer, mode, 0);
-            shake(answer, mode, 1);
+    if (ids) {
+        segments(-1), segments(1), segments(2);
+        connected(2), connected(3);
+        shake(0, 1, 1), shake(0, 2, 1);
+    } else {
+        for (int mode = -1; mode <= 5; mode++) {
+            datagrams(0, mode, 0);
+            datagrams(1, mode, 0);
+            datagrams(1, mode, 1);
+            segments(mode);
+        }
+        loopback();
+        for (int mode = 0; mode <= 5; mode++) last(mode);
+        for (int answer = 0; answer < 2; answer++) {
+            for (int mode = 0; mode <= 5; mode++) {
+                shake(answer, mode, 0);
+                /* A SYN's ID with the bit is the other mode's row. */
+                if (answer || (mode != 1 && mode != 2)) shake(answer, mode, 1);
+            }
         }
     }
     fflush(stdout);

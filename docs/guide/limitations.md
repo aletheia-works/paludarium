@@ -1021,6 +1021,11 @@ still follow 7.0 and are moving to master
   `tcp_rmem[2]`'s 32 MiB, whatever the guest wrote to
   `/proc/sys/net/core/rmem_max` or set with `SO_RCVBUFFORCE`; Linux's covers
   a larger buffer too, up to 14. In progress.
+- **The ID of an IPv4 packet that may not be fragmented**: it is 0, as in
+  Linux master, for a connection's segments and SYN and for a connected
+  socket's datagrams. The CI runners' older kernel gives these other IDs, so
+  the unit tests and the comparison with the latest kernel alone check
+  them.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none

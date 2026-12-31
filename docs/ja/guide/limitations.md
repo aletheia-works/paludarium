@@ -1949,8 +1949,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   実装中）。`mount` が作った devpts の中で、ディレクトリの記述子のリンク越し
   （`/proc/self/fd/N/ptmx`）に開いたファイルは、場所が記録されません。マスターは
   `TIOCGPTPEER` が `ENOENT` になります（Linux は端末を開きます）。そのファイルはマウントを
-  使用中にせず、`fstat` は `/dev/pts` の devpts のデバイスを返し、`/proc/self/fd` のリンクは
-  devpts の根からの名前だけを示します（実装中）。
+  使用中にせず、`/proc/self/fd` のリンクは devpts の根からの名前だけを示します。そうして開いた
+  マスターとスレーブの `fstat` はその devpts 自身のデバイスを返しますが、ディレクトリと
+  `O_PATH` の記述子では `/dev/pts` の devpts のデバイスを返します（実装中）。`mount` が作った
+  devpts のファイルやディレクトリの記述子を指定した `statmount`（`STATMOUNT_BY_FD`）は
+  `ENOENT` になります。Linux はそのマウントを答えます（比べていません。実装中）。
   端末の組は、すべての devpts を合わせて 4096 までで、最初のマウント名前空間以外からマウントした
   devpts はそのうち 1024 を残します。Linux の `kernel.pty.max` と `kernel.pty.reserve` の初めの値
   です（測っていません）。

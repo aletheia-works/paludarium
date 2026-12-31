@@ -523,8 +523,8 @@ fn what_all_devpts_share_goes_with_the_machine() {
     assert!(shared.upgrade().is_none());
 }
 
-/// A devpts has no name below one of its files or below a name it does not
-/// have, whatever else is mounted.
+/// A devpts has no name it does not have itself, nor one below such a name
+/// (`d/g`), whatever else is mounted.
 #[test]
 fn a_devpts_has_no_names_but_its_own() {
     let mut e = Env::new();
@@ -577,4 +577,33 @@ fn a_file_of_the_machines_devpts_opened_through_a_directory_link() {
     }
     let at = e.put(1, "/dev/pts");
     assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), EINVAL);
+}
+
+/// What `limitations.md` says of a file opened through the link of a
+/// directory's descriptor in a devpts `mount` made: a master and a slave
+/// are on that devpts's device, a directory and an `O_PATH` descriptor on
+/// the device of the devpts on `/dev/pts`. Not compared with Linux, where
+/// all four should be on the devpts's own.
+#[test]
+fn the_device_of_a_file_opened_through_a_directory_link_in_a_new_devpts() {
+    let mut e = Env::new();
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    let dir = e.on(OPEN, "/a", [DIRECTORY, 0]);
+    let (own, machines) = (device(&mut e, "/a/ptmx"), device(&mut e, "/dev/pts/ptmx"));
+    assert_ne!(own, machines);
+    let m = master(&mut e, &format!("/proc/self/fd/{dir}/ptmx"));
+    assert!(m >= 0, "{m}");
+    for (name, flags, on) in [
+        ("ptmx", RDWR_NOCTTY, own),
+        ("0", RDWR_NOCTTY, own),
+        (".", DIRECTORY, machines),
+        ("ptmx", O_PATH, machines),
+        ("0", O_PATH, machines),
+    ] {
+        let fd = e.on(OPEN, &format!("/proc/self/fd/{dir}/{name}"), [flags, 0]);
+        assert!(fd >= 0, "{name}: {fd}");
+        assert_eq!(e.call(FSTAT, [fd as u64, OUT, 0, 0, 0]), 0);
+        let device = e.m.read_u64(GuestAddr(OUT)).unwrap();
+        assert_eq!(device, on, "{name} {flags:o}");
+    }
 }

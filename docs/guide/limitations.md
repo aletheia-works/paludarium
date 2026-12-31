@@ -2474,9 +2474,13 @@ still follow 7.0 and are moving to master
   file opened through the link of a directory's descriptor
   (`/proc/self/fd/N/ptmx`) in a devpts `mount` made has no place noted: a
   master gets `ENOENT` from `TIOCGPTPEER`, where Linux opens its terminal;
-  the file does not keep the mount in use, `fstat` of it gives the device of
-  the devpts on `/dev/pts`, and its link in `/proc/self/fd` reads as its name
-  from the devpts's root alone (in progress). All devpts together have 4096 pairs, of which one mounted
+  the file does not keep the mount in use, and its link in `/proc/self/fd`
+  reads as its name from the devpts's root alone. `fstat` of a master or a
+  slave opened so gives the devpts's own device, but of a directory or an
+  `O_PATH` descriptor the device of the devpts on `/dev/pts` (in progress).
+  `statmount` by a descriptor (`STATMOUNT_BY_FD`) of a file or directory of
+  a devpts `mount` made is `ENOENT`, where Linux describes the mount (not
+  compared; in progress). All devpts together have 4096 pairs, of which one mounted
   from another mount namespace than the first leaves 1024, as Linux's
   `kernel.pty.max` and `kernel.pty.reserve` start (not measured). A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks

@@ -274,8 +274,25 @@ fn deletable(c: &Context<'_>, name: &Name, dir: &FileStat, victim: &FileStat) ->
 /// (`ENAMETOOLONG`), before the permission to write the directory and before
 /// a link's two mounts are compared, and a name that is not there and ends
 /// in a slash, which only a call that makes a directory (`directory`) goes
-/// on with (`ENOENT`).
-fn added_new(c: &Context<'_>, name: &Name, directory: bool) -> Result<(), Errno> {
+/// on with (`ENOENT`). Where the way to the name, from `dir` as `raw` is
+/// written, is not searched, or the mount is read-only, the call is left
+/// as it was too.
+fn added_new(
+    c: &Context<'_>,
+    (dir, raw): (u64, &[u8]),
+    name: &Name,
+    directory: bool,
+) -> Result<(), Errno> {
+    match added_lookup(c, name, directory) {
+        Err(error) if writable_mount(c, name).is_ok() && super::way_searched(c, dir, raw) => {
+            Err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`added_new`]'s answer, whatever the way to the name is.
+fn added_lookup(c: &Context<'_>, name: &Name, directory: bool) -> Result<(), Errno> {
     if name.dir != b"/dev" || name.goes_up {
         return Ok(());
     }
@@ -402,13 +419,20 @@ pub(crate) enum New {
 /// lookup refuses nothing ([`added_new`]).
 ///
 /// `request` is Landlock's right to make it.
-pub(crate) fn make(c: &Context<'_>, raw: &[u8], p: &[u8], new: New, request: u64) -> Option<Errno> {
+pub(crate) fn make(
+    c: &Context<'_>,
+    dir: u64,
+    raw: &[u8],
+    p: &[u8],
+    new: New,
+    request: u64,
+) -> Option<Errno> {
     if top(raw, p).is_some() {
         return Some(Errno::EEXIST);
     }
     let name = name(raw, p)?;
     if added(c, &name) {
-        return added_new(c, &name, new == New::Directory).err();
+        return added_new(c, (dir, raw), &name, new == New::Directory).err();
     }
     Some(made(c, &name, new, request).err().unwrap_or(Errno::ENOENT))
 }
@@ -446,7 +470,13 @@ fn made(c: &Context<'_>, name: &Name, new: New, request: u64) -> Result<(), Errn
 /// is on that file system, and else the permission to write the directory
 /// (`may_create_dentry`) and `EPERM`, as procfs links nothing. None for a
 /// name elsewhere.
-pub(crate) fn link_to(c: &Context<'_>, old: &[u8], raw: &[u8], p: &[u8]) -> Option<Errno> {
+pub(crate) fn link_to(
+    c: &Context<'_>,
+    dir: u64,
+    old: &[u8],
+    raw: &[u8],
+    p: &[u8],
+) -> Option<Errno> {
     if top(raw, p).is_some() {
         return Some(Errno::EEXIST);
     }
@@ -461,7 +491,7 @@ pub(crate) fn link_to(c: &Context<'_>, old: &[u8], raw: &[u8], p: &[u8]) -> Opti
         let old_there = holder_of(old) != Some(Holder::Dev)
             && !old.ends_with(b"/")
             && c.files.fs().metadata(&Route::from_root(old), false).is_ok();
-        if old_there && let Err(error) = added_new(c, &name, false) {
+        if old_there && let Err(error) = added_new(c, (dir, raw), &name, false) {
             return Some(error);
         }
         return match looked_up(c, &name) {
@@ -846,7 +876,7 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &Route, flags: u32) ->
     if added(c, &name) {
         // A slash after the name is `EISDIR` before any lookup.
         return (!name.trailing)
-            .then(|| added_new(c, &name, false).err())
+            .then(|| added_lookup(c, &name, false).err())
             .flatten();
     }
     let opened = || -> Result<Option<Errno>, Errno> {

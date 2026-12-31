@@ -406,3 +406,29 @@ fn dev_makes_no_name_with_a_slash_or_too_long() {
         assert_ne!(e.call(86, [old, new, 0, 0, 0]), -36);
     }
 }
+
+/// A new name behind a directory the caller may not search is left to the
+/// walk, which has `EACCES` for it: through a link to `/dev` and one to
+/// `/dev/mqueue`, the calls answer as they did.
+#[test]
+fn a_way_that_is_not_searched_comes_before_a_new_name() {
+    const EXDEV: i64 = -18;
+    let long = "n".repeat(256);
+    let mut e = Env::new();
+    e.directory("/tmp/priv", 0o700, 0);
+    assert_eq!(e.two(SYMLINK, "/dev", "/tmp/priv/l"), 0);
+    assert_eq!(e.two(SYMLINK, "/dev/mqueue", "/tmp/priv/q"), 0);
+    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+    for (path, made, linked) in [
+        ("/tmp/priv/l/new/".to_owned(), EACCES, EXDEV),
+        (format!("/tmp/priv/l/{long}"), EACCES, EXDEV),
+        ("/tmp/priv/q/new/".to_owned(), EPERM, EXDEV),
+    ] {
+        let at = e.put(8, &path);
+        let target = e.put(1, "x");
+        let from = e.put(0, "/tmp/m/f");
+        assert_eq!(e.call(SYMLINK, [target, at, 0, 0, 0]), made, "{path}");
+        assert_eq!(e.call(133, [at, 0o010644, 0, 0, 0]), made, "{path}");
+        assert_eq!(e.call(86, [from, at, 0, 0, 0]), linked, "{path}");
+    }
+}

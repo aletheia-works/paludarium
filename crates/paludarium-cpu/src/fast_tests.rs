@@ -627,8 +627,28 @@ fn every_form_does_what_the_interpreter_does() {
         let instruction = decode(code, GuestAddr(CODE)).unwrap();
         let fast = exec::Fast::of(&instruction);
         assert_ne!(fast, exec::Fast::None, "{code:02x?} has no form");
-        for _ in 0..400 {
-            let data: Vec<u8> = (0..DATA_LEN).map(|_| random.next() as u8).collect();
+        // How often a form that takes its target from memory went to one
+        // that is not 0.
+        let from_memory = matches!(
+            fast,
+            exec::Fast::JmpLoad(_) | exec::Fast::CallLoad(_) | exec::Fast::Ret
+        );
+        let mut went = 0;
+        for round in 0..400 {
+            let mut data: Vec<u8> = (0..DATA_LEN).map(|_| random.next() as u8).collect();
+            // A word of random bytes is seldom a canonical address, so a
+            // `jmp`, `call` or `ret` that takes its target from them mostly
+            // faults; one round in four has such a word where a RIP-relative
+            // operand reads (`DATA + 6`), and one in four is all ones, a
+            // canonical address wherever it is read.
+            match round % 4 {
+                1 => {
+                    let target = ((random.next() << 16) as i64 >> 16) as u64 | 1;
+                    data[6..14].copy_from_slice(&target.to_le_bytes());
+                }
+                3 => data.fill(0xff),
+                _ => {}
+            }
             let before = state(&mut random);
             let (fast_memory, slow_memory) = (space(code, &data), space(code, &data));
             let mut fast_state = before.clone();
@@ -653,6 +673,7 @@ fn every_form_does_what_the_interpreter_does() {
                         contents(&slow_memory),
                         "{code:02x?}"
                     );
+                    went += usize::from(fast_state.rip.0 != 0);
                 }
                 Err(_) => {
                     faults += 1;
@@ -662,6 +683,7 @@ fn every_form_does_what_the_interpreter_does() {
                 }
             }
         }
+        assert!(!from_memory || went >= 20, "{code:02x?} went {went} times");
     }
     assert!(faults > 0);
 }

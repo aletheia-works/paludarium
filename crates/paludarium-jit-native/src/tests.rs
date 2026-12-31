@@ -629,6 +629,24 @@ fn warm(mem: &AddressSpace) {
     }
 }
 
+/// The data of a round: random bytes. A word of them is seldom a canonical
+/// address, so a `jmp`, `call` or `ret` that takes its target from them
+/// mostly faults; one round in four has such a word where a RIP-relative
+/// operand of the first instruction reads (`DATA + 6`), and one in four is
+/// all ones, a canonical address wherever it is read.
+fn data(random: &mut Random, round: usize) -> Vec<u8> {
+    let mut data: Vec<u8> = (0..DATA_LEN).map(|_| random.next() as u8).collect();
+    match round % 4 {
+        1 => {
+            let target = ((random.next() << 16) as i64 >> 16) as u64 | 1;
+            data[6..14].copy_from_slice(&target.to_le_bytes());
+        }
+        3 => data.fill(0xff),
+        _ => {}
+    }
+    data
+}
+
 /// Runs `code` compiled and in the interpreter from random states, every
 /// other one with the slots of the pages filled ([`warm`]).
 fn compare(compiler: &NativeCompiler, code: &[u8], random: &mut Random, rounds: usize) -> usize {
@@ -638,7 +656,7 @@ fn compare(compiler: &NativeCompiler, code: &[u8], random: &mut Random, rounds: 
         .unwrap_or_else(|| panic!("{code:02x?} did not compile"));
     let mut stopped = 0;
     for round in 0..rounds {
-        let data: Vec<u8> = (0..DATA_LEN).map(|_| random.next() as u8).collect();
+        let data = data(random, round);
         let before = state(random);
         let (fast_memory, slow_memory) = (space(code, &data), space(code, &data));
         if round % 2 == 0 {

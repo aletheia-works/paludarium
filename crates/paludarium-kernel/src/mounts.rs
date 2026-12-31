@@ -879,11 +879,17 @@ fn refused_target(c: &Context<'_>, ptr: u64, flags: u64, e: Errno) -> Errno {
 /// CAP_SYS_ADMIN over its mount namespace (`EPERM`) before the flags pick
 /// what is done.
 fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
+    // Only the low 32 bits are flags (`do_change_type` takes an int).
+    let mut flags = a[3] & 0xffff_ffff;
+    if flags & MS_MGC_MSK == MS_MGC_VAL {
+        flags &= !MS_MGC_MSK;
+    }
     // A move takes the lock of the paths itself ([`crate::files::Files::relocate`]);
     // what else is done looks up where the mount goes and puts it there with no
-    // rename between ([`crate::page_cache::PageCaches::setting_path`]).
+    // rename between ([`crate::page_cache::PageCaches::setting_path`]). The flags
+    // pick a move below where none of `others` is set.
     let others = MS_REMOUNT | MS_BIND | MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE;
-    let moves = a[3] & MS_MOVE != 0 && a[3] & others == 0;
+    let moves = flags & MS_MOVE != 0 && flags & others == 0;
     let caches = Arc::clone(&c.files.caches);
     let _setting = (!moves).then(|| caches.setting_path());
     let kind = mount_string(c, a[2])?;
@@ -891,11 +897,6 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let data = mount_options(c, a[4])?;
     let target =
         crate::files::mount_target(c, a[1], true).map_err(|e| refused_target(c, a[1], a[3], e))?;
-    // Only the low 32 bits are flags (`do_change_type` takes an int).
-    let mut flags = a[3] & 0xffff_ffff;
-    if flags & MS_MGC_MSK == MS_MGC_VAL {
-        flags &= !MS_MGC_MSK;
-    }
     if flags & MS_NOUSER != 0 {
         return Err(Errno::EINVAL);
     }

@@ -92,6 +92,9 @@ pub(crate) struct PageCaches {
     /// write while it finds them and moves them; `chdir`, `chroot` and a
     /// copy hold it to read while they look a path up and set it. On Linux
     /// each `fs_struct` holds a dentry, which a rename moves, not a path.
+    /// A rename moves the mounts of each table too, so what adds a mount or
+    /// copies mounts holds it to read from its look-up until the mount, or
+    /// the copy, is in its table.
     paths: std::sync::RwLock<()>,
 }
 
@@ -873,6 +876,7 @@ impl PageCaches {
         self.paths.write().unwrap_or_else(PoisonError::into_inner)
     }
     /// Held while a working directory or a root is looked up and set, or
+    /// copied, and while a mount is looked up and added, or mounts are
     /// copied.
     pub(crate) fn setting_path(&self) -> std::sync::RwLockReadGuard<'_, ()> {
         self.paths.read().unwrap_or_else(PoisonError::into_inner)

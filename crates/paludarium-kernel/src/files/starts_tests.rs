@@ -290,7 +290,8 @@ fn a_call_reads_the_working_directory_with_its_own_mount() {
 }
 /// What adds a mount or copies a tree of mounts waits while a rename holds the
 /// paths, and is done once that lets go. (A copy of a namespace's mounts waits
-/// in any case, where the task comes to see through it.)
+/// in any case: its task copies its directories, and comes to see through the
+/// copy, under the same lock.)
 #[test]
 fn what_adds_or_copies_mounts_waits_for_a_rename() {
     const MOUNT: u64 = 165;
@@ -324,6 +325,24 @@ fn what_adds_or_copies_mounts_waits_for_a_rename() {
         assert!(done.load(Ordering::SeqCst), "{way}");
     }
     assert_eq!(early, [""; 0]);
+}
+/// A move of a mount ends, with the old magic number in its flags as without:
+/// it takes the paths once.
+#[test]
+fn a_move_of_a_mount_ends_with_the_old_magic_too() {
+    const MOUNT: u64 = 165;
+    const MOVE: u64 = 8192;
+    for magic in [0, 0xc0ed_0000] {
+        let mut e = two_directories().0;
+        let (from, to, kind) = (e.put(0, "/tmp/a"), e.put(1, "/tmp/b"), e.put(2, "tmpfs"));
+        assert_eq!(e.call(MOUNT, [from, from, kind, 0, 0]), 0);
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(e.call(MOUNT, [from, to, 0, magic | MOVE, 0]));
+        });
+        let limit = std::time::Duration::from_secs(30);
+        assert_eq!(got.recv_timeout(limit), Ok(0), "{magic:#x}");
+    }
 }
 /// Mounts are added, copied and taken away while the paths are held again and
 /// again, as renames hold them: each call ends, as none takes the paths twice.

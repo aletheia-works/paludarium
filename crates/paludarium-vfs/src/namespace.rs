@@ -1117,6 +1117,14 @@ impl Backing {
         }
     }
 }
+/// A directory (or file) on the way up from a file ([`NamespacedFs::above`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Level {
+    /// Its device and inode, as its file system has them.
+    pub found: Option<(u64, u64)>,
+    /// For one the kernel makes, its own path for it and its device.
+    pub kernels: Option<(Vec<u8>, u64)>,
+}
 /// Where a file is in its file system ([`NamespacedFs::place_of`]), which
 /// another table may show at other paths
 /// ([`NamespacedFs::paths_showing`]).
@@ -1136,6 +1144,7 @@ impl Place {
             path,
         }
     }
+    /// Whether both are in one file system.
     fn same_files(&self, other: &Self) -> bool {
         self.backing.same_files(&other.backing) && self.base == other.base
     }
@@ -1159,6 +1168,12 @@ impl Place {
     #[must_use]
     pub fn path(&self) -> &[u8] {
         &self.path
+    }
+    /// How many names it is below `root`, if it is `root` or below it.
+    #[must_use]
+    pub fn depth_below(&self, root: &Place) -> Option<usize> {
+        let rest = self.rest_from(root)?;
+        Some(rest.split(|&b| b == b'/').filter(|n| !n.is_empty()).count())
     }
     /// The path of the directory `up` names above it.
     fn climbed(&self, up: usize) -> &[u8] {
@@ -1376,6 +1391,9 @@ pub struct MountTable {
     changes: std::sync::atomic::AtomicU64,
     /// Whether the namespace has ended ([`MountTable::end`]).
     ended: AtomicBool,
+    /// Whether a rename ever took what one of its mounts is on out of what
+    /// shows it ([`MountTable::strayed`]). It stays set.
+    strayed: AtomicBool,
     /// The unique IDs of its mounts by those of the mounts they were copied
     /// from ([`MountTable::copy_of`]).
     copies: BTreeMap<u64, u64>,
@@ -1440,6 +1458,7 @@ impl MountTable {
             end_hook: Mutex::default(),
             changes: Default::default(),
             ended: AtomicBool::new(false),
+            strayed: AtomicBool::new(false),
             copies: BTreeMap::new(),
             below,
             namespace,
@@ -1566,6 +1585,7 @@ impl MountTable {
             end_hook: Mutex::default(),
             changes: Default::default(),
             ended: AtomicBool::new(false),
+            strayed: AtomicBool::new(self.strayed()),
             copies,
             below,
             namespace,
@@ -1626,6 +1646,7 @@ impl MountTable {
             end_hook: Mutex::default(),
             changes: Default::default(),
             ended: AtomicBool::new(false),
+            strayed: AtomicBool::new(false),
             copies: BTreeMap::new(),
             below: numbers.unique(),
             namespace: next_namespace_id(),
@@ -1682,6 +1703,19 @@ impl MountTable {
     /// options alone, or of a detached tree.
     pub fn changes(&self) -> u64 {
         self.changes.load(Ordering::SeqCst)
+    }
+    /// Whether a rename ever took a directory that a mount of this namespace is
+    /// on or below out of what shows it: by a name that is not below the root
+    /// of the mount the directory is seen through. That mount is on its
+    /// directory still, where no path of the namespace leads and its point no
+    /// longer tells. The namespaces copied from this one since have the mark
+    /// too. Every other change leaves each point telling where its mount is.
+    ///
+    /// Set by a rename ([`NamespacedFs::renamed`]) alone, and carried by a copy
+    /// of the namespace ([`Self::copy`], [`NamespacedFs::new_namespace`]).
+    #[must_use]
+    pub fn strayed(&self) -> bool {
+        self.strayed.load(Ordering::Acquire)
     }
     /// Counts a change of its mounts, once it is made, and tells of it.
     fn changed(&self) {
@@ -1761,6 +1795,13 @@ impl MountTable {
         let entries = self.snapshot();
         let mount = entries.iter().find(|e| e.token.unique == on)?;
         within(path, &mount.point).then(|| Place::on(mount, mount.inside(path)))
+    }
+    /// Where the root of the mount with the unique ID `on` is in its file system.
+    #[must_use]
+    pub fn root_on(&self, on: u64) -> Option<Place> {
+        let entries = self.snapshot();
+        let mount = entries.iter().find(|e| e.token.unique == on)?;
+        Some(Place::on(mount, mount.root.clone()))
     }
     /// Where the mount whose root a file at `path` is named from is, once
     /// the namespace has ended: the mount `path` is in, locked or not, as
@@ -2111,6 +2152,9 @@ pub struct NamespacedFs {
     lower: Arc<dyn FileSystem>,
     /// The same from `root`, which the calls of a table of boot mounts go to.
     view: Arc<dyn FileSystem>,
+    /// The same for the paths where a walk of `view` or `lower` ended
+    /// ([`FileSystem::settled`]).
+    settled: Option<Arc<dyn FileSystem>>,
     table: Arc<MountTable>,
     root: Vec<u8>,
     /// Whether the root is failfs's, where no link's absolute target is
@@ -2168,6 +2212,7 @@ impl NamespacedFs {
     pub fn new(lower: Arc<dyn FileSystem>, table: Arc<MountTable>) -> Self {
         Self {
             view: Arc::clone(&lower),
+            settled: lower.settled(),
             lower_devices: GENERATED_PLACES
                 .iter()
                 .any(|place| lower.metadata(place, false).is_ok()),
@@ -2288,11 +2333,20 @@ impl NamespacedFs {
     /// The device of the mount that holds `loc`.
     fn device_of(&self, entries: &[Entry], loc: &Loc) -> u64 {
         match loc.at.map(|i| &entries[i].backing) {
-            Some(Backing::Memory(sb)) => sb.device(),
-            Some(Backing::Generated(fs)) => fs.0.device,
-            // Its own boot mount's, whose files it shows (not those below).
-            Some(Backing::Lower { device, .. }) => *device,
+            Some(
+                backing @ (Backing::Memory(_) | Backing::Generated(_) | Backing::Lower { .. }),
+            ) => self.device_in(backing, b"/"),
             _ => self.lower.device(&self.backing(entries, loc).1),
+        }
+    }
+    /// The device of the file at `path` in the file system of `backing`.
+    fn device_in(&self, backing: &Backing, path: &[u8]) -> u64 {
+        match backing {
+            Backing::Memory(sb) => sb.device(),
+            Backing::Generated(fs) => fs.0.device,
+            // Its own boot mount's, whose files it shows (not those below).
+            Backing::Lower { device, .. } => *device,
+            Backing::Boot { .. } => self.lower.device(path),
         }
     }
     /// `call` straight through when [`Self::fast_for`] `paths`: its result,
@@ -2502,14 +2556,19 @@ impl NamespacedFs {
     }
     /// The file system whose files the mount `e` shows.
     fn files_of<'a>(&'a self, e: &'a Entry) -> &'a dyn FileSystem {
-        match &e.backing {
+        self.files_in(&e.backing)
+    }
+    /// The files of the file system of `backing`.
+    fn files_in<'a>(&'a self, backing: &'a Backing) -> &'a dyn FileSystem {
+        match backing {
             Backing::Generated(fs) => &**fs,
             Backing::Lower { base, view, .. } => &**view.get_or_init(|| {
                 self.lower
                     .uncovered(base)
                     .unwrap_or_else(|| Arc::clone(&self.lower))
             }),
-            _ => e.memory().map_or(&*self.lower, |sb| &*sb.fs),
+            Backing::Memory(sb) => &*sb.fs,
+            Backing::Boot { .. } => &*self.lower,
         }
     }
     fn lstat(&self, entries: &[Entry], loc: &Loc) -> Result<FileStat, Errno> {
@@ -3001,7 +3060,9 @@ impl NamespacedFs {
             }
             // The mount of the topmost of its ancestors still below `old`.
             let mut at = e;
+            // The root of a tree in no namespace is its own parent.
             while let Some(i) = Self::runtime_index(entries, at.parent)
+                && entries[i].id() != at.id()
                 && below(&entries[i].point)
             {
                 at = &entries[i];
@@ -3045,6 +3106,23 @@ impl NamespacedFs {
             }
         }
         (moves, roots)
+    }
+    /// Whether a rename of `a` to `b`, paths in the file system of `on`, takes
+    /// what a mount of `entries`, a table's, is on or below out of what shows
+    /// it, or brings such a one in: one of the two names is below the root of a
+    /// mount of that file system, with a mount on or below it there, and the
+    /// other is not. The mount is on its directory still, where its point no
+    /// longer leads.
+    fn strays(entries: &[Entry], on: &Entry, a: &[u8], b: &[u8]) -> bool {
+        let at = |m: &Entry, p: &[u8]| {
+            within(p, &m.root).then(|| joined(&m.point, &relative(&m.root, p)))
+        };
+        let on_it = |m: &Entry, at: &[u8]| !Self::moved_in(entries, m.id(), at, at).is_empty();
+        let mut same = entries.iter().filter(|m| !m.hidden && m.same_files(on));
+        same.any(|m| match (at(m, a), at(m, b)) {
+            (Some(p), None) | (None, Some(p)) => on_it(m, &p),
+            _ => false,
+        })
     }
     /// Whether `old` and `new` name one file through one mount, so that a
     /// rename of one to the other does nothing.
@@ -3091,8 +3169,9 @@ impl NamespacedFs {
         let tables = self.table.numbers.tables();
         if let Some(base) = on.base() {
             let moves = |table: &Arc<dyn Listed>| {
-                let (moves, roots) = Self::followed(&table.table().snapshot(), on, &a, &b, swap);
-                !moves.is_empty() || !roots.is_empty()
+                let entries = table.table().snapshot();
+                let (moves, roots) = Self::followed(&entries, on, &a, &b, swap);
+                !moves.is_empty() || !roots.is_empty() || Self::strays(&entries, on, &a, &b)
             };
             if !tables.iter().any(moves) {
                 return Ok(());
@@ -3108,7 +3187,13 @@ impl NamespacedFs {
         }
         for table in tables {
             let table = table.shared();
-            let (moves, roots) = Self::followed(&table.snapshot(), on, &a, &b, swap);
+            let entries = table.snapshot();
+            let (moves, roots) = Self::followed(&entries, on, &a, &b, swap);
+            // Where no point changes: a mount went along to where none of its
+            // parent's paths leads.
+            if Self::strays(&entries, on, &a, &b) {
+                table.strayed.store(true, Ordering::Release);
+            }
             if moves.is_empty() && roots.is_empty() {
                 continue;
             }
@@ -3313,6 +3398,138 @@ impl NamespacedFs {
         let loc = self.walk_keeping(&entries, path, false, true, false)?;
         let e = self.entry(&entries, &loc);
         Ok(Place::on(e, e.inside(&loc.path)))
+    }
+    /// [`Self::above`] of `place`, in the file system of the mount with the unique
+    /// ID `on`, up to where that mount's root is now, in whichever mount namespace,
+    /// and then [`Self::above_mount`] of that mount: both by the table as it is at
+    /// one moment. None for a mount in no tree of mounts any more: nothing tells
+    /// its root.
+    #[must_use]
+    pub fn above_on(&self, on: u64, place: &Place) -> Option<Vec<Level>> {
+        let (table, entries) = self.table_with(on)?;
+        let mount = entries.iter().find(|e| e.token.unique == on)?;
+        let root = Place::on(mount, mount.root.clone());
+        let kernels = mount.token.shows.get().map(Vec::as_slice);
+        let mut levels = self.above(place, (&root, kernels))?;
+        self.above_in(&table, &entries, on, &mut levels)?;
+        Some(levels)
+    }
+    /// What is at `place` and each directory above that up to `root`, the root of
+    /// the mount it was reached by. Nothing covers one, as no walk goes there;
+    /// none where one is not found, or where `place` is not below `root`. The
+    /// kernel names `root` `kernels` if it makes it ([`HeldMount::kernels_root`]).
+    #[must_use]
+    pub fn above(
+        &self,
+        place: &Place,
+        (root, kernels): (&Place, Option<&[u8]>),
+    ) -> Option<Vec<Level>> {
+        let mut levels = Vec::new();
+        place.depth_below(root)?;
+        let root = (&root.path[..], kernels);
+        self.climb(&place.backing, root, &place.path, &mut levels)?;
+        Some(levels)
+    }
+    /// The table of the mount namespace, not one that has ended, that has the mount
+    /// with the unique ID `on`, and its mounts as they were when it was looked at.
+    fn table_with(&self, on: u64) -> Option<(Arc<MountTable>, Arc<Vec<Entry>>)> {
+        // One that has ended has let go of each of its mounts.
+        let has = |t: &MountTable| {
+            let entries = (!t.ended()).then(|| t.snapshot())?;
+            entries
+                .iter()
+                .any(|e| e.token.unique == on)
+                .then_some(entries)
+        };
+        if let Some(entries) = has(&self.table) {
+            return Some((Arc::clone(&self.table), entries));
+        }
+        let tables = self.table.numbers.tables();
+        tables.into_iter().find_map(|t| {
+            let entries = has(t.table())?;
+            Some((t.shared(), entries))
+        })
+    }
+    /// The directories above the root of the mount with the unique ID `on`, by
+    /// where it is mounted now, in whichever mount namespace: none above one that is
+    /// in no tree of mounts any more. What a mount is on is hidden by it, and is not
+    /// one of them. `None` where one of them is not found, and in a namespace
+    /// where a rename took what a mount is on out of what shows it
+    /// ([`MountTable::strayed`]): a point there no longer tells where its mount
+    /// is.
+    #[must_use]
+    pub fn above_mount(&self, on: u64) -> Option<Vec<Level>> {
+        let mut levels = Vec::new();
+        if let Some((table, entries)) = self.table_with(on) {
+            self.above_in(&table, &entries, on, &mut levels)?;
+        }
+        Some(levels)
+    }
+    /// Adds [`Self::above_mount`] of the mount `on` of `table`, whose mounts were
+    /// `entries`, to `levels`.
+    fn above_in(
+        &self,
+        table: &MountTable,
+        entries: &[Entry],
+        on: u64,
+        levels: &mut Vec<Level>,
+    ) -> Option<()> {
+        // The mark is set before the table changes: read after the mounts were,
+        // it tells of these mounts.
+        if table.strayed() {
+            return None;
+        }
+        let mut at = entries.iter().find(|e| e.token.unique == on);
+        while let Some(e) = at.filter(|e| e.parent != e.id()) {
+            let Some(parent) = Self::by_id(entries, e.parent).filter(|p| !p.hidden) else {
+                break;
+            };
+            let kernels = parent.token.shows.get().map(Vec::as_slice);
+            let from = parent.inside(&e.point);
+            if from != parent.root {
+                let end = from.iter().rposition(|&b| b == b'/')?;
+                let from = if end == 0 { b"/" } else { &from[..end] };
+                self.climb(&parent.backing, (&parent.root, kernels), from, levels)?;
+            }
+            at = Some(parent);
+        }
+        Some(())
+    }
+    /// Adds to `levels` what is at `from` in the file system of `backing` and each
+    /// directory above it up to `root`, which the kernel names `kernels` if it makes
+    /// it.
+    fn climb(
+        &self,
+        backing: &Backing,
+        (root, kernels): (&[u8], Option<&[u8]>),
+        from: &[u8],
+        levels: &mut Vec<Level>,
+    ) -> Option<()> {
+        let mut at = from;
+        loop {
+            // No link is on the way.
+            let found = match (backing, &self.settled) {
+                (Backing::Boot { .. }, Some(settled)) => settled.metadata_on(at, false).ok(),
+                _ => (self.files_in(backing).metadata(at, false).ok())
+                    .map(|stat| (stat, self.device_in(backing, at))),
+            };
+            let device = found.map_or_else(|| self.device_in(backing, at), |(_, device)| device);
+            // The names in `/dev` have no inode of their own there.
+            let found = found.filter(|(stat, _)| stat.inode != 0);
+            let level = Level {
+                found: found.map(|(stat, _)| (device, stat.inode)),
+                kernels: kernels.map(|named| (joined(named, &relative(root, at)), device)),
+            };
+            if level.found.is_none() && level.kernels.is_none() {
+                return None;
+            }
+            levels.push(level);
+            if at == root {
+                return Some(());
+            }
+            let end = at.iter().rposition(|&b| b == b'/')?;
+            at = if end == 0 { b"/" } else { &at[..end] };
+        }
     }
     /// Where a rename takes the file at `old` from and to
     /// ([`Self::place_of`] of each): to the name as it was given where that
@@ -3878,6 +4095,7 @@ impl NamespacedFs {
             end_hook: Mutex::default(),
             changes: Default::default(),
             ended: AtomicBool::new(false),
+            strayed: AtomicBool::new(self.table.strayed()),
             copies: BTreeMap::new(),
             below,
             namespace,
@@ -5344,6 +5562,7 @@ impl FileSystem for NamespacedFs {
         Some(Arc::new(Self {
             lower: Arc::clone(&self.lower),
             view,
+            settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: root.to_vec(),
             failfs: false,
@@ -5357,6 +5576,7 @@ impl FileSystem for NamespacedFs {
         Some(Arc::new(Self {
             lower: Arc::clone(&self.lower),
             view: self.lower.failfs_rooted()?,
+            settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: b"/".to_vec(),
             failfs: true,
@@ -5375,6 +5595,7 @@ impl FileSystem for NamespacedFs {
         Some(Arc::new(Self {
             lower: Arc::clone(&self.lower),
             view: Arc::clone(&self.view),
+            settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: self.root.clone(),
             failfs: self.failfs,
@@ -5388,6 +5609,7 @@ impl FileSystem for NamespacedFs {
         Some(Arc::new(Self {
             lower: Arc::clone(&self.lower),
             view: Arc::clone(&self.view),
+            settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: self.root.clone(),
             failfs: self.failfs,

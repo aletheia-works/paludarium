@@ -299,12 +299,10 @@ impl Spot {
 /// It shares the place with the description, which for a FIFO is what the last
 /// close is told by: take one for a look and let go of it, and keep none.
 pub(crate) struct Dentry {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read once a check goes by the file's mount")
-    )]
     pub(crate) mount: paludarium_vfs::HeldMount,
     place: Arc<Mutex<Place>>,
+    /// What the place was opened in, by which it is looked up the first time.
+    opened: Opened,
 }
 impl Dentry {
     /// That of a description on `mount` whose place is `place`.
@@ -312,6 +310,7 @@ impl Dentry {
         Self {
             mount,
             place: Arc::clone(place),
+            opened: Opened::Kept(None),
         }
     }
     /// The file's path in the file system of `mount`, from that file system's
@@ -347,10 +346,6 @@ impl Dentry {
     ///
     /// So a reader looks up what is at the path and compares it with the file
     /// before it relies on the answer.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read once a check goes by the file's place")
-    )]
     pub(crate) fn at(&self) -> Option<(paludarium_vfs::Place, usize)> {
         let place = self.place.lock().unwrap_or_else(PoisonError::into_inner);
         if place.on != Some(self.mount.unique()) {
@@ -358,6 +353,31 @@ impl Dentry {
         }
         let spot = place.spot.as_ref()?;
         Some((spot.at.clone(), spot.missing()))
+    }
+    /// The file with the key `file` and each directory above it up to the root of
+    /// its mount, then those above that mount where it is now, by `fs`, as Linux's
+    /// dentry of it and its mount lead up. None where nothing
+    /// tells it: where [`Self::at`] tells no path, a name of the path is gone, the
+    /// mount is in no tree of mounts any more, a directory is not found, or
+    /// another file is at the path (a change that this machine did not see). The
+    /// caller holds [`PageCaches::setting_path`].
+    pub(crate) fn above(
+        &self,
+        caches: &PageCaches,
+        fs: &paludarium_vfs::NamespacedFs,
+        file: Key,
+    ) -> Option<Vec<paludarium_vfs::Level>> {
+        // Nothing has looked at the place before the first change of names or
+        // mounts. No walk of the call's own goes here, so the mounts' expiry
+        // marks stay.
+        paludarium_vfs::keeping_expiry(|| caches.settle(&self.place, &self.opened));
+        let (at, missing) = self.at()?;
+        if missing != 0 {
+            return None;
+        }
+        let levels = fs.above_on(self.mount.unique(), &at)?;
+        let found = levels.first().and_then(|level| level.found);
+        found.is_none_or(|found| found == file).then_some(levels)
     }
 }
 impl Place {
@@ -1018,26 +1038,28 @@ impl PageCaches {
             }));
         }
         for (place, of, _) in &places {
-            let new = {
-                let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
-                place.resolve();
-                (!place.settled).then(|| place.table.clone())
-            };
-            if let Some(kept) = new {
-                // Let go of with the place unlocked, as a mount namespace that
-                // ends with it looks at the places.
-                let table = match of {
-                    Opened::Description(of) => {
-                        self.namespaced_of(of).map(|of| Arc::clone(of.table()))
-                    }
-                    Opened::Kept(Some(of)) => Some(Arc::clone(of.table())),
-                    Opened::Kept(None) => kept.and_then(|kept| kept.upgrade()),
-                };
-                let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
-                place.settle(table.as_deref());
-            }
+            self.settle(place, of);
         }
         places
+    }
+    /// [`Place::settle`] of `place`, opened in `of`, with its links resolved.
+    fn settle(&self, place: &Mutex<Place>, of: &Opened) {
+        let new = {
+            let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            place.resolve();
+            (!place.settled).then(|| place.table.clone())
+        };
+        if let Some(kept) = new {
+            // Let go of with the place unlocked, as a mount namespace that
+            // ends with it looks at the places.
+            let table = match of {
+                Opened::Description(of) => self.namespaced_of(of).map(|of| Arc::clone(of.table())),
+                Opened::Kept(Some(of)) => Some(Arc::clone(of.table())),
+                Opened::Kept(None) => kept.and_then(|kept| kept.upgrade()),
+            };
+            let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            place.settle(table.as_deref());
+        }
     }
     /// Has every open file's place resolved by now, as a mount has become
     /// `nosymfollow`: a link on it that an open went through leads there
@@ -2766,12 +2788,16 @@ impl FileHandle for CoherentFile {
         self.held_mount().map(writer)
     }
     fn mount_place(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
-        let Device::Mount(_, _, place, on, _) = &self.device else {
+        let Device::Mount(_, _, place, on, of) = &self.device else {
             return None;
         };
         // Also where the place is on another mount, as for a copy of that:
         // [`Dentry::at`] tells none then.
-        Some(Box::new(Dentry::kept(on.held.clone()?, place)))
+        Some(Box::new(Dentry {
+            mount: on.held.clone()?,
+            place: Arc::clone(place),
+            opened: Opened::Description(Arc::clone(of)),
+        }))
     }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.held_mount().map(paludarium_vfs::HeldMount::statfs)

@@ -1092,6 +1092,7 @@ impl NamespacedFs {
         Self {
             lower: Arc::clone(&self.lower),
             view: Arc::clone(&self.view),
+            settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: root.to_vec(),
             failfs: false,
@@ -1109,6 +1110,7 @@ impl NamespacedFs {
         Self {
             lower: Arc::clone(&self.lower),
             view: Arc::clone(&self.view),
+            settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: self.root.clone(),
             failfs: self.failfs,

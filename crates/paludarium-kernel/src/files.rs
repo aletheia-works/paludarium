@@ -14920,6 +14920,7 @@ pub(crate) fn open_with(
         None => (p, None),
     };
     REOPENED.set(None);
+    LINKED.set(None);
     // An open that may make the file, by a symbolic link into `/proc` or
     // `/dev`: the rest of the open takes the path the walk reached.
     let (reached, makes) = if resolve == 0 && intent.create && shown.is_none() {
@@ -15111,6 +15112,8 @@ pub(crate) fn open_with(
                 Some(rights) => rights,
                 None => landlock_after_open(c, named_or_made, flags)?,
             };
+            // Those of the link's file too.
+            let landlock = landlock & LINKED.take().unwrap_or(u64::MAX);
             if crate::fanotify::answers(c, pending)? {
                 opened.0.notify_event(crate::inotify::OPEN);
             }
@@ -17392,6 +17395,9 @@ thread_local! {
     static REOPENED: std::cell::RefCell<Option<OpenedAt>> = const {
         std::cell::RefCell::new(None)
     };
+    /// The rights that Landlock's rules give the running open on the file which
+    /// a link of a process's directory led it to ([`landlock_linked`]).
+    static LINKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 /// Whether an open of `p` with `flags` gives the file there, and not one that
 /// a link of a process's directory leads to.
@@ -17857,6 +17863,15 @@ fn reopened_descriptor(
         let file = tasks::reopened(c, &d.file, held.entry, flags, stat)?;
         return Ok((file, d.path));
     }
+    // An open of a file in `/proc` changes nothing, and tells its own error
+    // first.
+    let of_proc = generated(&d.path)
+        && in_proc(&d.path)
+        && stat.mode & 0o170000 != 0o010000
+        && !crate::mqueue::is_queue(&*d.file);
+    if !of_proc {
+        landlock_reopened(c, h, &d, &stat, flags)?;
+    }
     // A FIFO a path opened: its node opened again, at the same dentry.
     if stat.mode & 0o170000 == 0o010000
         && let Some(result) = crate::fifo::reopen(c, &d.file, &stat, flags)
@@ -17895,7 +17910,13 @@ fn reopened_descriptor(
             Ok((PathOnly::of(Arc::clone(&d.file), flags), Vec::new()))
         }
         _ if d.path.is_empty() => Err(ENXIO),
-        _ if generated(&d.path) => open_path(c, &Route::from_root(&d.path[..]), flags, mode.into()),
+        _ if generated(&d.path) => {
+            let opened = open_path(c, &Route::from_root(&d.path[..]), flags, mode.into())?;
+            if of_proc {
+                landlock_reopened(c, h, &d, &stat, flags)?;
+            }
+            Ok(opened)
+        }
         // A path in another file system than this process's (another
         // process's root or mount namespace) is not this one's to open:
         // the link leads to the file itself.
@@ -18113,6 +18134,186 @@ pub(crate) fn landlock_peer(
     );
     let named = |p: &Route| identity(c, if *p == place { &path } else { p });
     crate::landlock::open_as(c, &named, &place, &stat, access)
+}
+/// Whether an open with `flags` by a link of a process's directory asks
+/// Landlock for the file it leads to.
+fn landlock_asks(c: &Context<'_>, flags: u32) -> bool {
+    #[cfg(test)]
+    if LINK_ALONE.get() {
+        return false;
+    }
+    flags & O_PATH == 0 && c.process.credentials.landlock.handles_fs()
+}
+#[cfg(test)]
+thread_local! {
+    /// Leaves Landlock's check of the path a call names alone, without that of
+    /// the file which a link of `/proc` leads to.
+    pub(crate) static LINK_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Landlock's check of an open with `flags` of the file with status `stat` a
+/// link of a process's directory leads to, after that of the path the call
+/// names ([`landlock_before_open`]), and before the file is opened, but for one
+/// whose own open tells its errors first and changes nothing:
+/// `rights` gives those on the file of an open to read and to write, which the
+/// open's description keeps no more than, or none where nothing tells for certain
+/// where the file is: the check of the link's own path is all there is then. Where
+/// they are too few, what the open itself refuses is told first, in Linux's order:
+/// a directory to write (`EISDIR`), and what `mount` has of a file's mount and
+/// `running` of a program that runs from it.
+fn landlock_linked(
+    stat: &FileStat,
+    flags: u32,
+    mount: impl Fn() -> Result<(), Errno>,
+    running: impl Fn() -> Result<(), Errno>,
+    rights: impl FnOnce((bool, bool)) -> Option<Result<u64, Errno>>,
+) -> Result<(), Errno> {
+    let writes = paludarium_host::fs::lets_write(flags);
+    let kind = stat.mode & 0o170000;
+    let empties = flags & 0o1000 != 0 && kind == 0o100000;
+    let Some(rights) = rights((paludarium_host::fs::lets_read(flags), writes)) else {
+        return Ok(());
+    };
+    if let Ok(rights) = rights
+        && (!empties || rights & crate::landlock::TRUNCATE != 0)
+    {
+        LINKED.set(Some(rights & LINKED.take().unwrap_or(u64::MAX)));
+        return Ok(());
+    }
+    if kind == DIRECTORY && (opens_to_write(flags) || flags & 0o100 != 0) {
+        return Err(Errno::EISDIR);
+    }
+    if empties {
+        mount()?;
+    }
+    if kind == 0o100000 && writes {
+        running()?;
+        mount()?;
+    }
+    // One to empty that may be read is open by then.
+    if empties && rights.is_ok() {
+        running()?;
+    }
+    Err(Errno::EACCES)
+}
+/// [`landlock_linked`] of the file of `d`, a descriptor of `h`.
+fn landlock_reopened(
+    c: &Context<'_>,
+    h: &Holder,
+    d: &Descriptor,
+    stat: &FileStat,
+    flags: u32,
+) -> Result<(), Errno> {
+    if !landlock_asks(c, flags) {
+        return Ok(());
+    }
+    let mount = || crate::permissions::want_write_opened(c.files, d).map(drop);
+    let running = || {
+        let key = (descriptor_device_in(&*h.fs, d), stat.inode);
+        c.files.caches.write_access(key).map(drop)
+    };
+    landlock_linked(stat, flags, mount, running, |(read, write)| {
+        let objects = objects_above(c, h, d, stat)?.into_iter();
+        Some(crate::landlock::open_among(
+            c,
+            objects,
+            stat,
+            (read, write, false),
+        ))
+    })
+}
+/// The mount the kernel's own file at `path` is on, where nothing else is noted.
+fn kernels_mount(c: &Context<'_>, path: &[u8]) -> Option<paludarium_vfs::HeldMount> {
+    let (_, base, _) = generated_mount(path)?;
+    c.files.namespaced().kernels_own(base)
+}
+/// The object at the kernel's own path `path`, on `device`, or on that of the
+/// `/proc` the call came through.
+fn kernels_object(c: &Context<'_>, path: &[u8], device: u64) -> Option<crate::landlock::Object> {
+    let route = Route::from_root(path);
+    let stat = crate::proc::by_open_file(None, || generated_stat(c, &route, false));
+    let (stat, own, _) = stat.ok()??;
+    Some((if in_proc(path) { own } else { device }, stat.inode))
+}
+/// `file` at the kernel's own path `path` on `mount`, and each directory above it
+/// there. None where one of these is not found.
+fn kernels_above(
+    c: &Context<'_>,
+    path: &[u8],
+    mount: &paludarium_vfs::HeldMount,
+    file: crate::landlock::Object,
+) -> Option<Vec<crate::landlock::Object>> {
+    let root = mount.kernels_root()?;
+    let below = path.strip_prefix(root)?;
+    if below.first().is_some_and(|&next| next != b'/') {
+        return None;
+    }
+    let mut objects = vec![file];
+    objects.extend(kernels_object(c, path, file.0));
+    let above = crate::landlock::upwards(Route::from_root(path));
+    let on_it = above.take_while(|at| at.len() >= root.len());
+    for at in on_it.skip(1) {
+        objects.push(kernels_object(c, &at, file.0)?);
+    }
+    Some(objects)
+}
+/// The objects of `levels`, as the kernel names its own files and as their file
+/// system has them: a rule may hold either. None where one has neither.
+fn objects_of(
+    c: &Context<'_>,
+    levels: Vec<paludarium_vfs::Level>,
+) -> Option<Vec<crate::landlock::Object>> {
+    let mut objects = Vec::with_capacity(levels.len());
+    for level in levels {
+        let kernels = level
+            .kernels
+            .filter(|(path, _)| Generated::of(path).kernels());
+        let named = kernels.and_then(|(path, device)| kernels_object(c, &path, device));
+        if named.is_none() && level.found.is_none() {
+            return None;
+        }
+        objects.extend(named.into_iter().chain(level.found));
+    }
+    Some(objects)
+}
+/// The objects a Landlock rule on the open file of `d`, a descriptor of `h`, may
+/// name: the file itself, the directories above it on the mount it was opened on,
+/// and those above that mount, wherever it is now.
+///
+/// None for a file in no hierarchy (a pipe, a socket, a memfd, a namespace), and
+/// where nothing tells where the file is ([`crate::page_cache::Dentry::above`]).
+fn objects_above(
+    c: &Context<'_>,
+    h: &Holder,
+    d: &Descriptor,
+    stat: &FileStat,
+) -> Option<Vec<crate::landlock::Object>> {
+    if d.path.is_empty() || is_namespace(d) {
+        return None;
+    }
+    let file = (descriptor_device_in(&*h.fs, d), stat.inode);
+    let fs = c.files.namespaced();
+    let place = d.file.mount_place();
+    let dentry = (place.as_ref()).and_then(|at| at.downcast_ref::<crate::page_cache::Dentry>());
+    let kernels = Generated::of(&d.path).kernels();
+    let by_itself = |at: &&crate::page_cache::Dentry| !kernels || at.mount.kernels_root().is_none();
+    let Some(dentry) = dentry.filter(by_itself) else {
+        let kept = d.keeps.as_ref().map(|pin| pin.mount());
+        // One that notes no mount was found at the kernel's own path.
+        let own = || kernels_mount(c, &d.path).filter(|_| d.shown.is_none());
+        let known = || dentry.map(|at| at.mount.clone());
+        let mount = kept.or_else(known).or_else(own)?;
+        let mut objects = kernels_above(c, &d.path, &mount, file)?;
+        objects.extend(objects_of(c, fs.above_mount(mount.unique())?)?);
+        return Some(objects);
+    };
+    let levels = {
+        // All of it as it is before a rename, a removal or a move, or after it.
+        let _setting = c.files.caches.setting_path();
+        dentry.above(&c.files.caches, &fs, file)?
+    };
+    let mut objects = vec![file];
+    objects.extend(objects_of(c, levels)?);
+    Some(objects)
 }
 /// Landlock's check of making or removing the name `p`: `request` on the
 /// directory that holds it. Nothing when the thread has no domain.

@@ -571,8 +571,7 @@ still follow 7.0 and are moving to master
   bind mount is that of the first mount of its file system. `access` with
   `W_OK` never finds the mount read-only (`EROFS`), and `statx` gives neither
   the file's inode flags nor whether it is a mount's root. Landlock checks an
-  open by the link, as by one in `/proc/<pid>/fd`, at the link in `/proc`, not
-  at the file. On a host other than Linux, an open by the link of a program in
+  open by the link at the link in `/proc`, not at the file. On a host other than Linux, an open by the link of a program in
   a host folder that no name shows any more is `ENXIO`. These are being
   implemented, but for the last, as such a host opens a file only by its name.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
@@ -2823,7 +2822,16 @@ still follow 7.0 and are moving to master
   keyrings in `/proc/keys` count their new credentials at once. An open
   checks the file its path reaches before it opens it (and the file it made
   after), so another thread renaming the name in between can make the two
-  differ.
+  differ. An open by a link in `/proc/<pid>/fd` needs the rights on the link in
+  `/proc` too, where Linux asks for the file it leads to alone. The link alone
+  is asked for by `truncate`, and where nothing tells where the file is: for a
+  file whose name or whose directory was removed, one that another file has the
+  name of, one that a rename took out of its mount, one whose mount was detached
+  or whose mount namespace has ended, and one that another program of the host
+  renamed or removed in a `--mount` folder. So it is, too, for every file of a
+  mount namespace once a rename took a directory that a mount is on or below
+  out of the mount that shows it; a namespace copied from it after that is the
+  same. These are being implemented.
 - **seccomp**: a call that `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` keeps
   waiting for its listener looks for a fatal signal every 10 ms rather than
   waking for it. Nothing is logged (`SECCOMP_FILTER_FLAG_LOG`,

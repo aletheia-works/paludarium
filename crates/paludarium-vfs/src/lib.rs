@@ -267,6 +267,11 @@ pub trait FileSystem: HostFs {
     fn alone(&self) -> bool {
         true
     }
+    /// This filesystem for paths where a walk of it ended, which it takes as
+    /// they are, with no second walk. `None` when it cannot be.
+    fn settled(&self) -> Option<Arc<dyn FileSystem>> {
+        None
+    }
     /// This filesystem without its mounts below the mount point `point`,
     /// so each shows the directory it covers, as a bind mount of that
     /// mount without `MS_REC` shows it: `None` when it has no mounts.
@@ -1157,11 +1162,11 @@ pub use mount::MountedFs;
 mod namespace;
 pub use namespace::{
     Along, CommonFlags, Departure, EndHook, Escape, FIRST_NAMESPACE_ID, FoundMount, GeneratedAt,
-    GeneratedBacking, GeneratedSource, GeneratedSuper, HeldMount, InUse, Kept, Leaving, MemoryAt,
-    MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation,
-    Reach, ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying, SuperHeld,
-    SuperblockHook, Target, UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, keeping_writer,
-    mount_flags, next_namespace_id,
+    GeneratedBacking, GeneratedSource, GeneratedSuper, HeldMount, InUse, Kept, Leaving, Level,
+    MemoryAt, MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place,
+    Propagation, Reach, ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying,
+    SuperHeld, SuperblockHook, Target, UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry,
+    keeping_writer, mount_flags, next_namespace_id,
 };
 
 mod open_file;

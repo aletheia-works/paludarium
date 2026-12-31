@@ -54536,6 +54536,75 @@ int main(int argc, char **argv) {
         unlink(l3);
         unlink(l4);
 
+        /* A name is asked of the directory it is made in or removed from,
+           by the directory's own name and by a way that comes to it. */
+        char sub[112], way[112], ways[128], own[112], out[112], taken[112];
+        snprintf(sub, sizeof sub, "%s/sub", b);
+        snprintf(way, sizeof way, "%s/way", a);
+        snprintf(ways, sizeof ways, "%s/..", way);
+        snprintf(own, sizeof own, "%s/own", a);
+        snprintf(out, sizeof out, "%s/out", a);
+        snprintf(taken, sizeof taken, "%s/taken", a);
+        if (mkdir(sub, 0755) || symlink(sub, way))
+            return 91;
+        const char *comes[] = {b, ways};
+        for (int by = 0; by < 4; by++) {
+            const char *at = comes[by / 2];
+            int allowed = by % 2;
+            char in[8][160];
+            const char *names[] = {"dir", "fifo", "link", "hard", "in", "from", "file", "old"};
+            for (int i = 0; i < 8; i++)
+                snprintf(in[i], sizeof in[i], "%s/%s", at, names[i]);
+            snprintf(tmp, sizeof tmp, "%s/old", b);
+            if (mkdir(tmp, 0755))
+                return 91;
+            snprintf(tmp, sizeof tmp, "%s/file", b);
+            close(open(tmp, O_CREAT | O_WRONLY, 0644));
+            snprintf(tmp, sizeof tmp, "%s/from", b);
+            close(open(tmp, O_CREAT | O_WRONLY, 0644));
+            close(open(own, O_CREAT | O_WRONLY, 0644));
+            close(open(out, O_CREAT | O_WRONLY, 0644));
+            pid = child();
+            if (pid == 0) {
+                unsigned long long names_of = LL_MAKE_DIR | LL_MAKE_FIFO | LL_MAKE_SYM | LL_MAKE_REG |
+                                              LL_REMOVE_FILE | LL_REMOVE_DIR | LL_REFER;
+                long r = ll_ruleset(names_of);
+                ll_rule(r, a, names_of);
+                if (allowed)
+                    ll_rule(r, b, names_of);
+                ll_enforce(r);
+                int got[8];
+                got[0] = ll_call(mkdir(in[0], 0755));
+                got[1] = ll_call(mkfifo(in[1], 0644));
+                got[2] = ll_call(symlink("to", in[2]));
+                got[3] = ll_call(link(own, in[3]));
+                got[4] = ll_call(rename(out, in[4]));
+                got[5] = ll_call(rename(in[5], taken));
+                got[6] = ll_call(unlink(in[6]));
+                got[7] = ll_call(rmdir(in[7]));
+                printf("name-asked-%d-%d=%d,%d,%d,%d,%d,%d,%d,%d\n", by / 2, allowed, got[0], got[1],
+                       got[2], got[3], got[4], got[5], got[6], got[7]);
+                fflush(stdout);
+                _exit(0);
+            }
+            waitpid(pid, NULL, 0);
+            const char *left[] = {"dir", "old"};
+            for (int i = 0; i < 2; i++) {
+                snprintf(tmp, sizeof tmp, "%s/%s", b, left[i]);
+                rmdir(tmp);
+            }
+            const char *files[] = {"fifo", "link", "hard", "in", "from", "file"};
+            for (int i = 0; i < 6; i++) {
+                snprintf(tmp, sizeof tmp, "%s/%s", b, files[i]);
+                unlink(tmp);
+            }
+            unlink(own);
+            unlink(out);
+            unlink(taken);
+        }
+        unlink(way);
+        rmdir(sub);
+
         /* Landlock sees a rename before the permissions on its directories:
            where neither directory may be written and no layer gives REFER,
            the move is EXDEV, not EACCES. As nobody where the guest is root,

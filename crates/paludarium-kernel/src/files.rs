@@ -18065,10 +18065,29 @@ fn landlock_target(c: &Context<'_>, p: &Route, follow: bool) -> Option<Route> {
             return None;
         }
     }
-    let normal = p.normalized().ok()?;
-    let at = normal.iter().rposition(|&b| b == b'/')?;
-    let dir = resolved(c.files, &normal.parent())?;
-    Some(dir.join(&normal[at + 1..]))
+    // Its directory is where the walk comes to, links and `..` on the way
+    // taken as the walk takes them, each from where the one before it led.
+    let walked = || {
+        let end = p
+            .iter()
+            .rposition(|&b| b != b'/')
+            .map_or(1, |last| last + 1);
+        let named = p.prefix(end.min(p.len()));
+        let at = named.iter().rposition(|&b| b == b'/')?;
+        match &named[at + 1..] {
+            // No name of its own: the directory it comes to.
+            b"" | b"." | b".." => resolved(c.files, &named),
+            name => Some(resolved(c.files, &named.prefix(at.max(1)))?.join(name)),
+        }
+    };
+    // Where the walk comes to none, the call fails by itself: the path is
+    // then taken by its text.
+    walked().or_else(|| {
+        let normal = p.normalized().ok()?;
+        let at = normal.iter().rposition(|&b| b == b'/')?;
+        let dir = resolved(c.files, &normal.parent())?;
+        Some(dir.join(&normal[at + 1..]))
+    })
 }
 /// The status of the file at the resolved `path`, `/proc` and `/dev` too.
 fn landlock_stat(c: &Context<'_>, path: &Route) -> Option<FileStat> {

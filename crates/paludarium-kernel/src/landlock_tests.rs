@@ -573,6 +573,53 @@ fn a_file_made_through_links_is_asked_of_its_own_directory() {
     }
 }
 
+/// A name is asked of the directory it is made in or removed from, however
+/// the path comes there: the calls that make or remove a name answer as they
+/// do for the name given in that directory itself.
+#[test]
+fn a_name_is_asked_of_the_directory_it_is_made_or_removed_in() {
+    const MKNOD: u64 = 133;
+    const RMDIR_CALL: u64 = 84;
+    const FIFO: u64 = 0o010_644;
+    let rights = MOVE | (1 << 9) | (1 << 10) | (1 << 12);
+    // The same directory by its own name, and by a way that comes to it.
+    for way in ["/tmp/no", "/tmp/yes/l/.."] {
+        for allowed in [false, true] {
+            let mut e = Env::new();
+            for dir in ["/tmp/yes", "/tmp/no", "/tmp/no/sub", "/tmp/no/old"] {
+                assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+            }
+            for file in [
+                "/tmp/no/file",
+                "/tmp/no/from",
+                "/tmp/yes/own",
+                "/tmp/yes/out",
+            ] {
+                assert!(e.on(OPEN, file, [0o101, 0o644]) >= 0);
+            }
+            assert_eq!(e.two(SYMLINK, "/tmp/no/sub", "/tmp/yes/l"), 0);
+            let rules = [("/tmp/yes", rights), ("/tmp/no", rights)];
+            e.restrict(&[(rights, &rules[..1 + usize::from(allowed)])]);
+            let at = |name: &str| format!("{way}/{name}");
+            let socket = e.unix(STREAM);
+            let (path, len) = e.address(0x50, &at("socket"));
+            let got = [
+                e.on(MKDIR, &at("made"), [0o755, 0]),
+                e.on(MKNOD, &at("fifo"), [FIFO, 0]),
+                e.two(SYMLINK, "to", &at("link")),
+                e.two(LINK, "/tmp/yes/own", &at("hard")),
+                e.two(RENAME, "/tmp/yes/out", &at("in")),
+                e.two(RENAME, &at("from"), "/tmp/yes/taken"),
+                e.call(BIND, [socket, path, len, 0, 0]),
+                e.on(UNLINK, &at("file"), [0, 0]),
+                e.on(RMDIR_CALL, &at("old"), [0, 0]),
+            ];
+            let want = if allowed { 0 } else { EACCES };
+            assert_eq!(got, [want; 9], "{way}, allowed {allowed}");
+        }
+    }
+}
+
 /// A read-only mount where links lead is told before Landlock is asked, and
 /// a link is read from the caller's root.
 #[test]

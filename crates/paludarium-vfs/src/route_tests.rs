@@ -216,6 +216,13 @@ fn a_place_on_a_mount_that_is_not_here_is_walked_from_the_root() {
     let walks = Walks::new(fs);
     assert_eq!(text(&walks, &gone.join(b"both")).as_deref(), Some("below"));
     assert_eq!(text(&walks, &dir.join(b"both")).as_deref(), Some("below"));
+    // A step up from it stays: nothing here holds that directory.
+    assert_eq!(walks.up(&gone), None);
+    assert_eq!(
+        walks.normalized(&gone.join(b"../beside")).unwrap(),
+        gone.join(b"beside")
+    );
+    assert_eq!(walks.up(&gone.join(b"sub/deep")), Some(gone.join(b"sub")));
 }
 
 #[test]

@@ -260,8 +260,11 @@ impl Walks {
     /// directory that holds it, and on into what is mounted on that one. Like
     /// [`Route::climb`] while that directory is inside the one the walk
     /// started in; at that one and above it, the directory is the one on the
-    /// mount the walk started on, whatever was mounted above it since. None
-    /// for the root, unless the walk started there below what is mounted on
+    /// mount the walk started on, whatever was mounted above it since. It is
+    /// the step of a walk: what asks which directory holds a file, as a check
+    /// that goes upwards does, takes [`Self::holder`], which enters no mount.
+    /// It knows no root of a process either: its caller stops there. None
+    /// for the root, and for a start that no directory here holds; unless the walk started there below what is mounted on
     /// it since: the step stays at the root and goes on into that.
     #[must_use]
     pub fn up(&self, place: &Route) -> Option<Route> {
@@ -278,14 +281,15 @@ impl Walks {
         if above.path.len() > at.len() {
             return Some(above);
         }
-        let held = match place.path == at {
-            true => self.0.above(on, at),
-            false => Some((on.clone(), at.to_vec())),
+        // Nothing holds the directory the walk started in where its mount
+        // is on none here, as the root of a tree that was taken off: the
+        // step stays there, and does not go by the text.
+        let (on, above) = match place.path == at {
+            true => self.0.above(on, at)?,
+            false => (on.clone(), at.to_vec()),
         };
-        Some(held.map_or(above, |(on, above)| {
-            let top = self.0.over(&on, &above).unwrap_or(on);
-            Route::on(top, above)
-        }))
+        let top = self.0.over(&on, &above).unwrap_or(on);
+        Some(Route::on(top, above))
     }
     /// [`Route::normalized`], with each `..` leading where [`Self::up`] says.
     ///

@@ -13061,6 +13061,58 @@ mod user_namespaces {
         t.state.credentials = root;
         assert_eq!(syscall(&mut k, &mut t, &m, 308, enter), 0);
     }
+    /// `setns` by a pidfd asks every capability of the caller as it is, in
+    /// the user namespace that owns the namespace and in the one the caller
+    /// is to be in: entering a user namespace with others gives the caller
+    /// nothing to enter those with. A refusal leaves the caller as it was.
+    #[test]
+    fn setns_asks_the_caller_as_it_is_of_every_namespace() {
+        const CHROOT: u64 = 1 << 18;
+        const ADMIN: u64 = 1 << 21;
+        // What root without `dropped` is given as it enters the user
+        // namespace of user 1000's child, made with `made`, and `kinds`;
+        // and whether root is then as it was.
+        let enters = |made: u64, dropped: u64, kinds: u64| {
+            let (mut k, mut t, m) = user();
+            let pid = syscall(&mut k, &mut t, &m, 56, [NEWUSER | made | 17, 0, 0, 0, 0, 0]);
+            assert!(pid < 1 << 20);
+            let _child = k.take_child().unwrap();
+            let mut root = crate::credentials::Credentials::default();
+            root.effective &= !dropped;
+            t.state.credentials = root.clone();
+            let pidfd = syscall(&mut k, &mut t, &m, 434, [pid, 0, 0, 0, 0, 0]);
+            assert!(pidfd < 1024);
+            let before = k.group.namespaces(t.tid);
+            let given = syscall(
+                &mut k,
+                &mut t,
+                &m,
+                308,
+                [pidfd, NEWUSER | kinds, 0, 0, 0, 0],
+            );
+            let same = t.state.credentials == root
+                && Arc::ptr_eq(&before.user, &k.group.namespaces(t.tid).user);
+            (given, same)
+        };
+        // A namespace that the first user namespace owns: root has what it
+        // takes there.
+        for kind in [
+            0x400_0000,
+            0x800_0000,
+            0x4000_0000,
+            0x2000_0000,
+            0x200_0000,
+            0x80,
+        ] {
+            assert_eq!(enters(0, 0, kind), (0, false), "{kind:#x}");
+        }
+        // A mount namespace of the child's user namespace, which another
+        // user made: root's own capabilities are asked there.
+        const NEWNS: u64 = 0x2_0000;
+        assert_eq!(enters(NEWNS, 0, NEWNS), (0, false));
+        assert_eq!(enters(NEWNS, CHROOT, NEWNS), (e(Errno::EPERM), true));
+        assert_eq!(enters(NEWNS, ADMIN, NEWNS), (e(Errno::EPERM), true));
+    }
     #[test]
     fn another_user_namespace_sees_through_its_own() {
         let (mut k, mut t, m) = user();

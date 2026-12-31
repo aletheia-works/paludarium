@@ -5284,14 +5284,15 @@ impl Kernel {
     /// entered by a thread sharing its memory or working directory
     /// (`EINVAL`), nor by a chrooted one without CAP_SYS_CHROOT in its own
     /// (`EPERM`, since Linux's 2f5b01184af4; 7.0 lets it), and needs
-    /// CAP_SYS_ADMIN in it (`EPERM`), which then gives
-    /// the thread every capability there, for the checks after it; a mount
+    /// CAP_SYS_ADMIN in it (`EPERM`), and is then the one the thread is to
+    /// be in for the checks after it, which still ask the thread's
+    /// capabilities as they are: nothing is its until each has passed; a mount
     /// namespace needs CAP_SYS_ADMIN and CAP_SYS_CHROOT, and a working
     /// directory no other thread shares (with other kinds too since Linux's
     /// 948e604aca8a; 7.0 then looks at a copy of it); a
     /// time namespace a thread alone in its memory (`EUSERS`); every one
     /// CAP_SYS_ADMIN over it, in the user namespace that owns it, and in
-    /// the thread's own (`EPERM`); a PID namespace is the thread's own or
+    /// the one the thread is to be in (`EPERM`); a PID namespace is the thread's own or
     /// one nested in it (`EINVAL`). Entering a mount namespace moves the
     /// working directory to its root; a PID namespace is the one children
     /// take, and a time namespace is the thread's and its children's.
@@ -5359,7 +5360,8 @@ impl Kernel {
                 Kind::Time => all.time.clone(),
             },
         };
-        let mut credentials = thread.state.credentials.clone();
+        let caller = thread.state.credentials.clone();
+        let mut credentials = caller.clone();
         let order = [
             Kind::User,
             Kind::Mnt,
@@ -5377,8 +5379,12 @@ impl Kernel {
         for &kind in &entered {
             credentials.landlock.namespaces(kind.flag())?;
             let target = namespace(kind);
-            let admin = credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, target.owner())
-                && credentials.administers_own();
+            // The caller is asked as it is: what the user namespace's step
+            // prepared says only which user namespace the second question
+            // names, as nothing is the thread's until every step has passed.
+            let has = |cap: u64, ns: &ns::Namespace| caller.capable_in(cap, ns);
+            let admin = has(crate::credentials::CAP_SYS_ADMIN, target.owner())
+                && has(crate::credentials::CAP_SYS_ADMIN, &credentials.user.0);
             match kind {
                 // userns_install.
                 Kind::User => {
@@ -5397,7 +5403,9 @@ impl Kernel {
                     credentials =
                         credentials.in_user_namespace(crate::users::UserNs(Arc::clone(&target)));
                 }
-                Kind::Mnt if !admin || !credentials.may_chroot() => {
+                Kind::Mnt
+                    if !admin || !has(crate::credentials::CAP_SYS_CHROOT, &credentials.user.0) =>
+                {
                     return Err(Errno::EPERM);
                 }
                 Kind::Mnt if self.files.shares_fs() => {

@@ -264,6 +264,28 @@ fn deletable(c: &Context<'_>, name: &Name, dir: &FileStat, victim: &FileStat) ->
     Ok(())
 }
 
+/// What the lookup of a name [`added`] to `/dev` itself finds before a call
+/// that makes it goes on as on any file system (a name in a directory added
+/// there is left to that, which checks the directory first): a name no
+/// directory can hold
+/// (`ENAMETOOLONG`), before the permission to write the directory and before
+/// a link's two mounts are compared, and a name that is not there and ends
+/// in a slash, which only a call that makes a directory (`directory`) goes
+/// on with (`ENOENT`).
+fn added_new(c: &Context<'_>, name: &Name, directory: bool) -> Result<(), Errno> {
+    if name.dir != b"/dev" {
+        return Ok(());
+    }
+    let last = name.path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    if last.len() > paludarium_vfs::NAME_MAX {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    if name.trailing && !directory && looked_up(c, name)?.is_none() {
+        return Err(Errno::ENOENT);
+    }
+    Ok(())
+}
+
 /// Whether the name is one in `/dev` (or in a directory added there) that
 /// the kernel does not make: one root added, or none yet, which devtmpfs
 /// keeps as any file system keeps its names ([`crate::files::Files::dev_names`]),
@@ -373,7 +395,8 @@ pub(crate) enum New {
 /// `mkdir`, `mknod` and `symlink` (of a `new` name) of the name
 /// `raw` resolves to at `p`, when it is in a generated directory: Linux's
 /// error. None for a name elsewhere, or one in `/dev` the kernel does not
-/// make ([`added`]), which devtmpfs makes as any file system does.
+/// make ([`added`]), which devtmpfs makes as any file system does, once its
+/// lookup refuses nothing ([`added_new`]).
 ///
 /// `request` is Landlock's right to make it.
 pub(crate) fn make(c: &Context<'_>, raw: &[u8], p: &[u8], new: New, request: u64) -> Option<Errno> {
@@ -382,7 +405,7 @@ pub(crate) fn make(c: &Context<'_>, raw: &[u8], p: &[u8], new: New, request: u64
     }
     let name = name(raw, p)?;
     if added(c, &name) {
-        return None;
+        return added_new(c, &name, new == New::Directory).err();
     }
     Some(made(c, &name, new, request).err().unwrap_or(Errno::ENOENT))
 }
@@ -430,6 +453,9 @@ pub(crate) fn link_to(c: &Context<'_>, old: &[u8], raw: &[u8], p: &[u8]) -> Opti
     // before the mounts are compared, else the link goes on (`EXDEV`
     // across mounts).
     if added(c, &name) && crate::devices::entry(old).is_none() {
+        if let Err(error) = added_new(c, &name, false) {
+            return Some(error);
+        }
         return match looked_up(c, &name) {
             Ok(Some(_)) => Some(Errno::EEXIST),
             // A file on another mount (`EXDEV`), before the permission.
@@ -764,7 +790,8 @@ pub(crate) fn create_of_directory(raw: &[u8], exclusive: bool) -> Errno {
 /// a file that is there `EEXIST` with `O_EXCL` and a directory `EISDIR`;
 /// one that is not there is `ENOENT` in `/proc`, which makes no file. None
 /// for an open that goes on: a file that is there and no directory, without
-/// `O_EXCL`, or a name in `/dev` the kernel does not make ([`added`]).
+/// `O_EXCL`, or a name in `/dev` the kernel does not make ([`added`]) that
+/// is not too long ([`added_new`]).
 pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &Route, flags: u32) -> Option<Errno> {
     let intent = crate::permissions::OpenIntent::of(flags);
     if !intent.create {
@@ -809,7 +836,10 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &Route, flags: u32) ->
     }
     let name = name(raw, p)?;
     if added(c, &name) {
-        return None;
+        // A slash after the name is `EISDIR` before any lookup.
+        return (!name.trailing)
+            .then(|| added_new(c, &name, false).err())
+            .flatten();
     }
     let opened = || -> Result<Option<Errno>, Errno> {
         let dir = directory(c, &name)?;

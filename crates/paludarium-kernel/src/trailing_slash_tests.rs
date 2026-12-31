@@ -255,3 +255,144 @@ fn names_in_proc_and_dev_with_a_slash() {
     assert!(e.there("/dev/mine") && !e.there("/dev/other"));
     assert_eq!(e.on(UNLINK, "/dev/mine", [0, 0]), 0);
 }
+
+/// What the calls that make `path` give, a name that is not there: `mkdir`, `mknod` of a regular file and of a
+/// FIFO, `symlink`, `link` from a file of another mount, and the opens with
+/// `O_CREAT`, plain, with `O_EXCL`, with `O_NOFOLLOW` and with both.
+fn makes(e: &mut Env, path: &str) -> [i64; 9] {
+    const MKNOD: u64 = 133;
+    const LINK: u64 = 86;
+    const OPEN: u64 = 2;
+    // A path may be longer than a slot: the last one, with room after it.
+    let at = e.put(8, path);
+    let from = e.put(0, "/tmp/m/f");
+    let target = e.put(1, "x");
+    let mut row = [0; 9];
+    let calls: [(u64, [u64; 5]); 5] = [
+        (MKDIR, [at, 0o755, 0, 0, 0]),
+        (MKNOD, [at, 0o100644, 0, 0, 0]),
+        (MKNOD, [at, 0o010644, 0, 0, 0]),
+        (SYMLINK, [target, at, 0, 0, 0]),
+        (LINK, [from, at, 0, 0, 0]),
+    ];
+    let gone = |e: &mut Env| {
+        if e.call(UNLINK, [at, 0, 0, 0, 0]) != 0 {
+            e.call(RMDIR, [at, 0, 0, 0, 0]);
+        }
+    };
+    for (i, (n, a)) in calls.into_iter().enumerate() {
+        row[i] = e.call(n, a);
+        gone(e);
+    }
+    for (i, flags) in [0o100, 0o300, 0o400100, 0o400300].into_iter().enumerate() {
+        let fd = e.call(OPEN, [at, flags | 0o2004000, 0o644, 0, 0]);
+        row[5 + i] = fd.min(0);
+        if fd >= 0 {
+            e.call(3, [fd as u64, 0, 0, 0, 0]);
+        }
+        gone(e);
+    }
+    row
+}
+
+/// The rows of Linux 7.4 for names `/dev/mqueue` does not have, but for
+/// `mkdir` of a name that could be made, which is `EPERM` there and
+/// `EOPNOTSUPP` on master after it: a name that ends in a slash is not there
+/// for any call but `mkdir` (`ENOENT`) and is a directory to an open that
+/// may make it (`EISDIR`), nothing is under a name that is not there, and a
+/// name no directory can hold is `ENAMETOOLONG` before all of it. The opens
+/// of such a name with something after it are not compared: they give
+/// `ENAMETOOLONG` after a slash and `ENOENT` after a dot still, where Linux
+/// has `EISDIR` and `ENAMETOOLONG`.
+#[test]
+fn dev_mqueue_makes_no_name_with_a_slash_or_too_long() {
+    const EOPNOTSUPP: i64 = -95;
+    const EXDEV: i64 = -18;
+    const LONG: i64 = -36;
+    let mut e = Env::new();
+    let long = "n".repeat(256);
+    let rows: [(&str, [i64; 9]); 8] = [
+        ("new", [EOPNOTSUPP, 0, EPERM, EPERM, EXDEV, 0, 0, 0, 0]),
+        (
+            "new/",
+            [
+                EOPNOTSUPP, ENOENT, ENOENT, ENOENT, ENOENT, EISDIR, EISDIR, EISDIR, EISDIR,
+            ],
+        ),
+        ("new/.", [ENOENT; 9]),
+        ("new/..", [ENOENT; 9]),
+        ("LONG", [LONG; 9]),
+        (
+            "LONG/",
+            [LONG, LONG, LONG, LONG, LONG, EISDIR, EISDIR, EISDIR, EISDIR],
+        ),
+        ("LONG/.", [LONG; 9]),
+        ("LONG/..", [LONG; 9]),
+    ];
+    let mut wrong = Vec::new();
+    for (name, wanted) in rows {
+        let path = format!("/dev/mqueue/{}", name.replace("LONG", &long));
+        let got = makes(&mut e, &path);
+        let compared = if name.starts_with("LONG/") { 5 } else { 9 };
+        if got[..compared] != wanted[..compared] {
+            wrong.push(format!("{name}: {got:?}, not {wanted:?}"));
+        }
+        if e.on(UNLINK, "/dev/mqueue/new", [0, 0]) == 0 {
+            wrong.push(format!("{name} left a queue"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // An old name that is not there comes first, as it did.
+    let (old, new) = (
+        e.put(0, "/tmp/m/missing"),
+        e.put(8, &format!("/dev/mqueue/{long}/.")),
+    );
+    assert_eq!(e.call(86, [old, new, 0, 0, 0]), ENOENT);
+}
+
+/// The rows of Linux 7.4 for names `/dev` does not have, of root and of a
+/// user who may not write it: a name that ends in a slash is not there for
+/// any call but `mkdir` (`ENOENT`), and a name no directory can hold is
+/// `ENAMETOOLONG` before the permission to write `/dev` (`EACCES`) and
+/// before a link from another mount (`EXDEV`).
+#[test]
+fn dev_makes_no_name_with_a_slash_or_too_long() {
+    const EXDEV: i64 = -18;
+    const LONG: i64 = -36;
+    let long = "n".repeat(256);
+    let slash = [EISDIR; 4];
+    let row = |first: [i64; 5], opens: [i64; 4]| -> [i64; 9] {
+        let mut row = [0; 9];
+        row[..5].copy_from_slice(&first);
+        row[5..].copy_from_slice(&opens);
+        row
+    };
+    for uid in [0, 1000] {
+        let mut e = Env::new();
+        assert_eq!(e.call(SETRESUID, [uid, uid, uid, 0, 0]), 0);
+        let may = if uid == 0 { 0 } else { EACCES };
+        let rows = [
+            ("new", row([may, may, may, may, EXDEV], [may; 4])),
+            ("new/", row([may, ENOENT, ENOENT, ENOENT, ENOENT], slash)),
+            ("new/.", [ENOENT; 9]),
+            ("new/..", [ENOENT; 9]),
+            ("LONG", [LONG; 9]),
+            ("LONG/", row([LONG; 5], slash)),
+            ("LONG/.", [LONG; 9]),
+            ("LONG/..", [LONG; 9]),
+        ];
+        let mut wrong = Vec::new();
+        for (name, wanted) in rows {
+            let path = format!("/dev/{}", name.replace("LONG", &long));
+            let got = makes(&mut e, &path);
+            if got != wanted {
+                wrong.push(format!("{name}: {got:?}, not {wanted:?}"));
+            }
+            if e.there("/dev/new") {
+                wrong.push(format!("{name} left a name"));
+                e.on(UNLINK, "/dev/new", [0, 0]);
+            }
+        }
+        assert!(wrong.is_empty(), "user {uid}\n{}", wrong.join("\n"));
+    }
+}

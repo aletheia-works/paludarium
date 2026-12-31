@@ -2256,7 +2256,10 @@ still follow 7.0 and are moving to master
     `mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`,
     `utimensat` and `truncate` work as on Linux, but only on a path that names
     `/dev/mqueue` itself: one that reaches it through a symbolic link
-    elsewhere is looked up on the host. `fallocate` takes a queue, where Linux
+    elsewhere is looked up on the host. An `open` with `O_CREAT` of a name of
+    more than 255 bytes there with a slash after it is `ENAMETOOLONG`, and
+    with a `.` or `..` after it `ENOENT`, where Linux has `EISDIR` and
+    `ENAMETOOLONG`. `fallocate` takes a queue, where Linux
     refuses it, and tells no watch of the queue. What `sendfile`, `splice` and
     `copy_file_range` do with a queue to write to has been compared with
     Linux only for a `sendfile` and a `copy_file_range` from a queue. From

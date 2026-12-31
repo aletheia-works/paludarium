@@ -1781,6 +1781,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     `access`、`getdents`、`unlink`、`rmdir`、`statfs`、`mkdir`、`mknod`、`symlink`、`link`、`rename`、`chmod`、`chown`、`utimensat`、`truncate` が
     Linux と同じに動きます。ただし、パスが `/dev/mqueue` そのものを指すときだけです。ほかの
     場所のシンボリックリンクを通ってそこに着くパスは、ホストで引きます。
+    255 バイトを超える名前のあとにスラッシュを付けた `O_CREAT` の `open` は `ENAMETOOLONG`、`.` か `..` を付けたものは `ENOENT` です（Linux は `EISDIR` と `ENAMETOOLONG`）。
     `fallocate` はキューを受け付けますが、Linux は断ります。この呼び出しは、キューのウォッチに何も知らせません。
     キューへ書く `sendfile`、`splice`、`copy_file_range` のうち、Linux と比べたのは、キューから読む `sendfile` と `copy_file_range` だけです。キューから読むものは、
     Linux と同じく断ります。ただし、次の 3 つは違います。パイプへ 0 バイトを送る `sendfile` は 0 を返します（Linux は、空きのないパイプなら `EAGAIN`、読み手のいないパイプなら `EPIPE`）。`mq_open` で開いたキューとパスで開いたキューの間の `copy_file_range` は `EXDEV` を返します（Linux は `EINVAL`、0 バイトなら 0）。リングでのキューからの `splice` は、Linux と比べていません。リングでの読み書きはすぐに完了しますが、Linux はメッセージか空きを待ちます

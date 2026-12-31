@@ -1809,6 +1809,7 @@ mod linux {
         processes_new_file_modes => ("new-file-modes", "new-file-modes", root),
         processes_no_name => ("no-name", "process"),
         processes_nofile_limit => ("nofile-limit", "process"),
+        processes_noncanon_access => ("noncanon-access", "noncanon-access"),
         processes_noncanon_jump => ("noncanon-jump", "noncanon-jump"),
         processes_nosymfollow => ("nosymfollow", "process"),
         // Makes PID namespaces, and its writes ask for capabilities.

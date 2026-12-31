@@ -355,6 +355,55 @@ pub(crate) fn fails_cleanly(i: &Instruction) -> bool {
     }
 }
 
+/// The exception of the access of `i` at `addr`, an address that is not
+/// canonical and so the business of no page table: 12, a stack fault, where
+/// the access goes by the stack segment, else 13, a general protection
+/// fault. By the stack segment go the stack of a push, a pop, a call, a
+/// return, `leave` and `enter`, and a memory operand whose base is `rsp` or
+/// `rbp` with no `fs` or `gs` before it. `s` is as before the instruction.
+#[cold]
+#[inline(never)]
+pub(crate) fn not_canonical_access(
+    s: &mut CpuState,
+    mem: &AddressSpace,
+    i: &Instruction,
+    addr: GuestAddr,
+) -> u8 {
+    let uses_stack = matches!(
+        i.mnemonic,
+        Mnemonic::Push
+            | Mnemonic::Pop
+            | Mnemonic::Call
+            | Mnemonic::Ret
+            | Mnemonic::Leave
+            | Mnemonic::Enter
+            | Mnemonic::Pushf
+            | Mnemonic::Pushfq
+            | Mnemonic::Popf
+            | Mnemonic::Popfq
+            | Mnemonic::PushSegment
+            | Mnemonic::PopSegment
+    );
+    let operand = i.operands().find_map(|o| match o {
+        Operand::Memory(m) => Some(m),
+        _ => None,
+    });
+    let by_stack = match operand {
+        Some(m) => {
+            let based_on_stack = m.segment == Segment::None
+                && matches!(
+                    m.base,
+                    Some(Register::Gpr { index, .. })
+                        if matches!(usize::from(index), reg::RSP | reg::RBP)
+                );
+            // Its own stack, unless the fault is the operand's.
+            let at = Exec { s, mem, i }.linear(&m).0;
+            based_on_stack || (uses_stack && addr.0.wrapping_sub(at) >= u64::from(m.size.max(1)))
+        }
+        None => uses_stack,
+    };
+    if by_stack { 12 } else { 13 }
+}
 pub(crate) fn is_string(m: Mnemonic) -> bool {
     is_comparison_string(m)
         || matches!(

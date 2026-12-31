@@ -1679,7 +1679,16 @@ still follow 7.0 and are moving to master
   A relative `jmp`, `call` or conditional jump whose target is not
   canonical, and running on past the last canonical address, still give
   the `SIGSEGV` of a page that is not mapped, at the target; Linux was not
-  measured for these, nor for `iret` and `sysret` to such an address. A
+  measured for these, nor for `iret` and `sysret` to such an address. Of
+  the instructions that read or write at an address that is not canonical,
+  Linux was measured for the general-purpose ones, the string instructions,
+  `movaps`, `movups` and `fld`; the others follow the same rule unmeasured.
+  An access that begins at a canonical address and runs over the last one
+  still gives the `SIGSEGV` of a page that is not mapped, unmeasured too.
+  Canonical is what four levels of page tables make it (48 bits): an
+  address that only five levels make canonical is none here, so a `push`
+  just under the kernel's half is `SIGBUS` where a machine with five levels
+  (a Xeon Platinum 8573C) gives the `SIGSEGV` of a page fault. A
   far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
   Intel's CPUs do, where AMD's read `m16:32`. `set_thread_area` is not implemented,
   so the GDT's thread-local entries stay empty, and the limit of the CPU

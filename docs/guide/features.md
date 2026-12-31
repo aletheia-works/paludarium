@@ -34,7 +34,13 @@ to master ([Which Linux it reproduces](../design/quality#which-linux-it-reproduc
   for #NP, with nothing moved. A near `jmp`, `call` or `ret` that takes its
   target from a register, from memory or from the stack is `SIGSEGV` for
   #GP too where the target is not canonical, at the instruction and with
-  nothing moved, as Linux 7.4 gives it. A selector that is not null gives `%fs` or `%gs` the 32-bit
+  nothing moved, as Linux 7.4 gives it. An instruction that reads or
+  writes at an address that is not canonical takes no page fault: where the
+  access goes by the stack segment (the stack of a `push`, `pop`, `call`,
+  `ret`, `leave`, `enter`, `pushf` or `popf`, and a memory operand based on
+  `%rsp` or `%rbp` with no `%fs` or `%gs` before it) it is `SIGBUS` for #SS,
+  and else `SIGSEGV` for #GP, both with code `SI_KERNEL` and address 0, at
+  the instruction and with nothing moved, as Linux 7.4 gives them. A selector that is not null gives `%fs` or `%gs` the 32-bit
   base of its descriptor, and a null one clears it, as Intel's CPUs and
   AMD's since Zen 2 do; in 64-bit mode the other segments have no base.
   `arch_prctl`'s `ARCH_SET_FS` and `ARCH_SET_GS`, `PTRACE_ARCH_PRCTL` and

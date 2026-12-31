@@ -315,6 +315,13 @@ fn write_goes_to_host_streams_only_for_fd_1_and_2() {
     assert_eq!(f.ret(nr::WRITE, &[3, DATA, 5]), errno(Errno::EBADF));
     // A bad buffer is EFAULT; a buffer running off the mapping is partial.
     assert_eq!(f.ret(nr::WRITE, &[1, 0x1000, 5]), errno(Errno::EFAULT));
+    // So is one at an address that is not canonical, and one that runs up
+    // to the first of them: only an instruction takes an exception there.
+    for buffer in [1 << 63, 1 << 56, 0x7fff_ffff_ffff_f000, 0x7fff_ffff_fffe] {
+        assert_eq!(f.ret(nr::WRITE, &[1, buffer, 5]), errno(Errno::EFAULT));
+        // `read`.
+        assert_eq!(f.ret(0, &[0, buffer, 5]), errno(Errno::EFAULT));
+    }
     assert_eq!(
         f.ret(nr::WRITE, &[1, DATA + 0x2000 - 3, 1 << 20]),
         errno(Errno::EFAULT)

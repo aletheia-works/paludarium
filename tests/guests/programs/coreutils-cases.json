@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "note": "Each case runs `coreutils <utility> ...` in a fresh copy of coreutils-fixture/app, with ../outside beside it. Cases marked writes run on the copy mounted at the guest's /, and the copy's files are compared afterwards too; the rest run on the emulator's own file system. Usage errors are left out: they name the multicall binary by argv[0], which is its host path natively and /coreutils in the emulator. id, uname, pwd and env are left out: they print the host's identity, path and environment, which differ by design.",
+  "note": "Each case runs `coreutils <utility> ...` in a fresh copy of coreutils-fixture/app, with ../outside beside it. Cases marked writes run on the copy mounted at the guest's /, and the copy's files are compared afterwards too; the rest run on the emulator's own file system. Usage errors are left out: they name the multicall binary by argv[0], which is its host path natively and /coreutils in the emulator. id, uname, pwd and env are left out: they print the host's identity, path and environment, which differ by design. The recursive cp and rm run without -v: its lines come in the order the directory gives its entries, which is the host file system's natively and the emulator's own in WebAssembly; the files they leave are compared.",
   "cases": [
     {"name": "cat-number", "args": ["cat", "-n", "fruits.txt", "docs/short.txt"]},
     {"name": "cat-show-all", "args": ["cat", "-A", "docs/notes.txt"]},
@@ -58,10 +58,10 @@
     {"name": "mkdir", "args": ["mkdir", "-v", "-p", "made/deeper"], "writes": true},
     {"name": "mkdir-exists", "args": ["mkdir", "docs"], "writes": true},
     {"name": "cp", "args": ["cp", "-v", "fruits.txt", "docs/copy.txt"], "writes": true},
-    {"name": "cp-recursive", "args": ["cp", "-r", "-v", "docs", "docs-copy"], "writes": true},
+    {"name": "cp-recursive", "args": ["cp", "-r", "docs", "docs-copy"], "writes": true},
     {"name": "mv", "args": ["mv", "-v", "table.csv", "docs/moved.csv"], "writes": true},
     {"name": "rm", "args": ["rm", "-v", "left.txt", "right.txt"], "writes": true},
-    {"name": "rm-recursive", "args": ["rm", "-r", "-v", "docs"], "writes": true},
+    {"name": "rm-recursive", "args": ["rm", "-r", "docs"], "writes": true},
     {"name": "rm-missing", "args": ["rm", "missing.txt"], "writes": true},
     {"name": "rmdir-not-empty", "args": ["rmdir", "docs"], "writes": true},
     {"name": "ln-symbolic", "args": ["ln", "-s", "-v", "fruits.txt", "link.txt"], "writes": true},

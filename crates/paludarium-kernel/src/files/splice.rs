@@ -4,8 +4,8 @@
 //! no write merges into ([`PipeBuf`]), and go out of one as they lie, with
 //! none of a read's packet ends.
 use super::{
-    MAX_RW_COUNT, O_APPEND, O_PATH, REGULAR, buffer, iovecs_checked, offset_argument, read_at,
-    read_limit, read_waiting, size_room, write_at, write_io_spliced,
+    MAX_RW_COUNT, O_APPEND, O_PATH, REGULAR, buffer, iovecs_checked, kept_limit, offset_argument,
+    read_at, read_waiting, size_room, write_at, write_io_spliced,
 };
 use crate::sockets::{PipeBuf, PipeEnd};
 use crate::syscalls::Context;
@@ -388,7 +388,7 @@ fn to_pipe(
     let metadata = input.stat()?;
     let regular = metadata.mode & 0o170000 == REGULAR;
     let read = if regular {
-        let len = len.min(read_limit(input, &metadata).saturating_sub(start));
+        let len = len.min(kept_limit(input, &metadata).saturating_sub(start));
         let mut piece = buffer(usize::try_from(len).unwrap_or(usize::MAX))?;
         let read = read_at(input, start, &mut piece)?;
         piece.truncate(read);

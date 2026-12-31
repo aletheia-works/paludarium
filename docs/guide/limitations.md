@@ -2250,7 +2250,9 @@ still follow 7.0 and are moving to master
     or write of one by a ring completes at once, where Linux has it wait for a
     message or for room (with `O_NONBLOCK`, only a write, and a read that got
     fewer bytes than it asked for but not none), and tells a watch only of a
-    queue that a path opened. A read by `io_submit` gives its bytes, where Linux
+    queue that a path opened, and such a read, like a `sendfile` or a `splice`
+    from one, ends at the size a truncate gave the queue's file, where a `read`
+    gives the whole state line as Linux does. A read by `io_submit` gives its bytes, where Linux
     refuses it (`EINVAL`), and tells no watch. These are in progress. The first namespace's root has the
     host's boot time until a queue is made or unlinked there, where Linux's is
     when the kernel made it as it booted, a little later.

@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -71,6 +72,14 @@ static void reads(const char *scene, int fd) {
     told(" readv whose first part is bad", fd, readv(fd, first, 2));
     if (lseek(fd, 2000, SEEK_SET) != 2000) fail("lseek");
     told(" readv past the end whose first part is bad", fd, readv(fd, first, 2));
+    /* RWF_NOWAIT, which a queue's file does not take, at the file's position. */
+    if (lseek(fd, 0, SEEK_SET)) fail("lseek");
+    struct iovec whole = {line, 100}, none = {bad, 100};
+    told(" preadv2 that would not wait", fd, syscall(SYS_preadv2, fd, &whole, 1, -1L, -1L, 8));
+    told(" preadv2 that would not wait, into a bad address", fd,
+         syscall(SYS_preadv2, fd, &none, 1, -1L, -1L, 8));
+    told(" preadv2 at 0 that would not wait, into a bad address", fd,
+         syscall(SYS_preadv2, fd, &none, 1, 0L, 0L, 8));
     fflush(stdout);
 }
 int main(void) {

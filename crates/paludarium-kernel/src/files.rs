@@ -7248,9 +7248,8 @@ fn most_bytes(file: &Arc<dyn FileHandle>) -> u64 {
 }
 /// Where reads of a regular file stop: at its size, but for /proc's files,
 /// which say 0 as Linux's do and end where their `read` does. A message
-/// queue's stop at the end of its state line, whatever size a truncate gave
-/// the file: a read from there on is of no bytes, and asks nothing of its
-/// buffer.
+/// queue's stop no sooner than its state line can end, whatever size a
+/// truncate gave the file ([`kept_limit`] for the reads left as they were).
 fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
     if file.as_any().is_some_and(|file| {
         file.is::<crate::proc::PagemapFile>()
@@ -7260,10 +7259,19 @@ fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
             || file.is::<crate::proc::GeneratedFile>()
     }) {
         u64::MAX
-    } else if let Some(line) = crate::mqueue::line_length(&**file) {
-        line
+    } else if crate::mqueue::is_queue(&**file) {
+        metadata.size.max(crate::mqueue::FILENT_SIZE as u64)
     } else {
         metadata.size
+    }
+}
+/// [`read_limit`] for a ring's read, `sendfile` and `splice`, which still
+/// stop at the size of a message queue's file (`limitations.md`).
+fn kept_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
+    if crate::mqueue::is_queue(&**file) {
+        metadata.size
+    } else {
+        read_limit(file, metadata)
     }
 }
 /// The bytes to transfer for a request of `count` at `offset`: at most
@@ -7964,7 +7972,7 @@ fn send(
     if source.mode & 0o170000 != REGULAR {
         return Err(Errno::EINVAL);
     }
-    let count = count.min(read_limit(&input, &source).saturating_sub(from));
+    let count = count.min(kept_limit(&input, &source).saturating_sub(from));
     if count == 0 {
         return Ok(0);
     }
@@ -8984,7 +8992,8 @@ fn writable_part(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
 /// ([`copies_in_part`]), at most `len`: as many as can be written. When
 /// none can, a file whose size bounds `len` has some left (`EFAULT`, with
 /// nothing read); one of size 0 in `/proc` reads one, to learn whether it
-/// has any left, as a read at its end is 0, not `EFAULT`.
+/// has any left, as a read at its end is 0, not `EFAULT`, and so does a
+/// message queue's, whose line ends before its size.
 fn partial_read_len(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -8994,7 +9003,9 @@ fn partial_read_len(
     match writable_part(c, segments).min(len) {
         0 if len == 0 => Ok(0),
         0 if !file.as_any().is_some_and(|file| {
-            crate::seq::is_file(file) || file.is::<crate::proc::GeneratedFile>()
+            crate::seq::is_file(file)
+                || file.is::<crate::proc::GeneratedFile>()
+                || file.is::<crate::mqueue::QueueFile>()
         }) =>
         {
             Err(Errno::EFAULT)
@@ -9372,10 +9383,15 @@ fn aio_read(
         return result;
     }
     let (len, from) = if aio_positioned(file) {
-        (
-            request(file, total as u64, offset, true)?,
-            At::Offset(offset),
-        )
+        let len = request(file, total as u64, offset, true)?;
+        // A queue's file is read up to its size, as before.
+        let len = if crate::mqueue::is_queue(&**file) {
+            let kept = kept_limit(file, &file.stat()?).saturating_sub(offset);
+            len.min(usize::try_from(kept).unwrap_or(len))
+        } else {
+            len
+        };
+        (len, At::Offset(offset))
     } else {
         (total, At::Position(flags & RWF_NOWAIT != 0))
     };

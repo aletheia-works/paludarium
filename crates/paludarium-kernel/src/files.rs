@@ -18055,7 +18055,10 @@ fn landlock_before_open_at(
             b"/" => Route::from_root(inside),
             root => Route::from_root([root, &inside[..]].concat()),
         };
-        return landlock_before_open_at(c, &to, flags, named, links - 1);
+        // Only a refusal is taken from there: what the descriptor may do
+        // is asked of the file once it is open, as without the link.
+        landlock_before_open_at(c, &to, flags, named, links - 1)?;
+        return Ok(None);
     }
     if refused {
         return Ok(None);

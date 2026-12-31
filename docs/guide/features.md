@@ -218,7 +218,8 @@ kernel.
   `sendfile` reads a regular file, but not a message queue's (`EINVAL`), into any writable file; into a
   pipe it is a `splice`, as Linux's `splice_file_to_pipe`: once the pipe has
   room it takes what fits and does not wait for more, waiting first only
-  when the pipe is not `O_NONBLOCK`. Both update the given offsets or the
+  when the pipe is not `O_NONBLOCK`; the pipe is asked for its room and its
+  reader with nothing to send too. Both update the given offsets or the
   file positions; `sendfile` writes its offset back even after an error.
 
 - `splice` moves bytes between a pipe (or FIFO) and a regular file, a

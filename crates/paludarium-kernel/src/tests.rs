@@ -21175,6 +21175,8 @@ mod inotify {
         f.mem.read(GuestAddr(ends), &mut pair).unwrap();
         let pipe = u64::from(pair[4]);
         let out = file_beside(&mut f, q);
+        let appended = put(&f, DATA + 0x680, b"/tmp/appended");
+        let end = f.ret(2, &[appended, 0o2101, 0o600]);
         let (none, at) = (Errno::EINVAL, DATA + 0x7c0);
         for (name, n, args, result, counts) in [
             (
@@ -21199,6 +21201,13 @@ mod inotify {
                 1,
             ),
             ("sendfile of none", 40, [pipe, q, at, 0, 0, 0], Ok(0), 1),
+            (
+                "sendfile to append",
+                40,
+                [end, q, at, 10, 0, 0],
+                Err(none),
+                1,
+            ),
             ("splice", 275, [q, at, pipe, 0, 10, 0], Err(none), 0),
             (
                 "copy to a file",
@@ -21224,6 +21233,66 @@ mod inotify {
             assert_eq!(counted, [counts; 2], "{name}");
             let bytes = [after.rchar - before.rchar, after.wchar - before.wchar];
             assert_eq!(bytes, [0; 2], "{name}");
+        }
+    }
+    /// A `sendfile` with nothing to move, asked for none or at the end of its
+    /// file, has a pipe answer first: one with no room refuses it (`EAGAIN`)
+    /// and one with no reader breaks (`EPIPE`), from a regular file and from
+    /// a queue's, and each counts as a read and a write. What is no regular
+    /// file is given 0 as before. The rows are Linux 7.4's
+    /// (`sendfile-none.c`), but for the last.
+    #[test]
+    fn a_sendfile_with_nothing_to_move_asks_its_pipe_first() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x600, b"none");
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        let plain = put(&f, DATA + 0x640, b"/tmp/plain");
+        let file = f.ret(2, &[plain, 0o102, 0o600]);
+        let empty = put(&f, DATA + 0x660, b"/tmp/empty");
+        let empty = f.ret(2, &[empty, 0o102, 0o600]);
+        let taking = put(&f, DATA + 0x680, b"/tmp/taking");
+        let taking = f.ret(2, &[taking, 0o102, 0o600]);
+        f.mem.write(GuestAddr(BUF), &[7; 4096]).unwrap();
+        assert_eq!(f.ret(1, &[file, BUF, 100]), 100);
+        let ends = |f: &mut Fixture| {
+            assert_eq!(f.ret(293, &[DATA + 0x780, 0o4000]), 0);
+            let mut pair = [0; 8];
+            f.mem.read(GuestAddr(DATA + 0x780), &mut pair).unwrap();
+            [u64::from(pair[0]), u64::from(pair[4])]
+        };
+        let [_, room] = ends(&mut f);
+        let [from_full, full] = ends(&mut f);
+        while (f.ret(1, &[full, BUF, 4096]) as i64) > 0 {}
+        let [reader, broken] = ends(&mut f);
+        assert_eq!(f.ret(3, &[reader]), 0);
+        // SIGPIPE is ignored, so that the broken pipe's is not the end.
+        let action = DATA + 0x7e0;
+        f.mem.write(GuestAddr(action), &[0; 32]).unwrap();
+        f.mem.write_u64(GuestAddr(action), 1).unwrap();
+        assert_eq!(f.ret(13, &[13, action, 0, 8]), 0);
+        let (at, again, pipe) = (DATA + 0x7c0, Errno::EAGAIN, Errno(32));
+        for (name, out, input, from, count, result) in [
+            ("none, room", room, file, 0, 0, Ok(0)),
+            ("none, a file", taking, file, 0, 0, Ok(0)),
+            ("none, full", full, file, 0, 0, Err(again)),
+            ("from the end, full", full, file, 100, 10, Err(again)),
+            ("past the end, full", full, file, 5000, 10, Err(again)),
+            ("an empty file, full", full, empty, 0, 0, Err(again)),
+            ("10 of an empty file, full", full, empty, 0, 10, Err(again)),
+            ("none of a queue, full", full, q, 0, 0, Err(again)),
+            ("none, no reader", broken, file, 0, 0, Err(pipe)),
+            ("from the end, no reader", broken, file, 100, 10, Err(pipe)),
+            ("none of a queue, no reader", broken, q, 0, 0, Err(pipe)),
+            ("none of a pipe, full", full, from_full, u64::MAX, 0, Ok(0)),
+        ] {
+            f.mem.write_u64(GuestAddr(at), from).unwrap();
+            let offset = if from == u64::MAX { 0 } else { at };
+            let before = f.kernel.group.io(None);
+            let got = f.ret(40, &[out, input, offset, count]);
+            assert_eq!(got, result.unwrap_or_else(errno), "{name}");
+            let after = f.kernel.group.io(None);
+            let counted = [after.syscr - before.syscr, after.syscw - before.syscw];
+            assert_eq!(counted, [1; 2], "{name}");
         }
     }
     /// A watch of a queue asks what a read of its file asks, by its path and by

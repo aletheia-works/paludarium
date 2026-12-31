@@ -204,8 +204,8 @@ static void corners(int fd) {
     }
     from = 0;
     said(" sendfile to a full pipe", sendfile(full[1], fd, &from, 100));
-    /* Not asked: a sendfile of no bytes to a full pipe, which Linux has wait
-       for room (EAGAIN) and the emulator answers with 0 (`limitations.md`). */
+    from = 0;
+    said(" sendfile of none to a full pipe", sendfile(full[1], fd, &from, 0));
     start = 0;
     said(" splice to a full pipe", splice(fd, &start, full[1], NULL, 100, 0));
     said(" splice to a full pipe that would not wait", splice(fd, &start, full[1], NULL, 100, SPLICE_F_NONBLOCK));

@@ -439,6 +439,17 @@ pub(super) fn file_to_pipe(
         How::new(0, nonblocking(output)),
     )
 }
+/// What [`file_to_pipe`] asks of the pipe `to` (the description `output`)
+/// before it asks the file for anything: room, waiting for it as the pipe's
+/// own `O_NONBLOCK` says, and a reader. A `sendfile` with nothing to move
+/// asks it too.
+pub(super) fn room_for_a_file(
+    c: &mut Context<'_>,
+    output: &Arc<dyn FileHandle>,
+    to: &PipeEnd,
+) -> Result<(), Errno> {
+    wait_for_space(c, to, nonblocking(output))
+}
 /// Two pipes, as `splice_pipe_to_pipe`: once the input has data and the
 /// output room (`ipipe_prep`, `opipe_prep`), as much as both allow, up to
 /// `len`, taken from the input.

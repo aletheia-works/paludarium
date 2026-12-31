@@ -2261,12 +2261,11 @@ still follow 7.0 and are moving to master
     refuses it, and tells no watch of the queue. What `sendfile`, `splice` and
     `copy_file_range` do with a queue to write to has been compared with
     Linux only for a `sendfile` and a `copy_file_range` from a queue. From
-    one, they are refused as Linux refuses them, but for three cases: a
-    `sendfile` of no bytes to a pipe gives 0 where Linux gives `EAGAIN` for a
-    pipe with no room and `EPIPE` for one with no reader; a `copy_file_range`
-    between a queue that `mq_open` opened and one that a path opened gives
-    `EXDEV`, where Linux gives `EINVAL`, and 0 for no bytes; and a ring's
-    splice from a queue has not been compared with Linux. A read
+    one, they are refused as Linux refuses them, but for two cases: a
+    `copy_file_range` between a queue that `mq_open` opened and one that a
+    path opened gives `EXDEV`, where Linux gives `EINVAL`, and 0 for no
+    bytes; and a ring's splice from a queue has not been compared with
+    Linux. A read
     or write of one by a ring completes at once, where Linux has it wait for a
     message or for room (with `O_NONBLOCK`, only a write, and a read that got
     fewer bytes than it asked for but not none), and tells a watch only of a

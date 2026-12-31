@@ -7925,13 +7925,27 @@ fn send(
     }
     let pipe = crate::sockets::pipe(&output);
     // do_splice_direct refuses O_APPEND; a pipe output does not use it.
+    // It has both files by then, so the call counts.
     if pipe.is_none() && output.flags() & 0o2000 != 0 {
+        crate::io_accounting::reached();
         return Err(Errno::EINVAL);
     }
-    if count == 0 {
+    if count == 0 && pipe.is_none() {
         return Ok(0);
     }
     let source = input.stat()?;
+    // A pipe answers for its room and its readers before a regular file is
+    // asked for anything, and so with nothing to move too.
+    let nothing = |c: &mut Context<'_>| match pipe {
+        Some(to) => splice::room_for_a_file(c, &output, to).map(|()| 0),
+        None => Ok(0),
+    };
+    if count == 0 {
+        return match source.mode & 0o170000 == REGULAR {
+            true => nothing(c),
+            false => Ok(0),
+        };
+    }
     // A message queue's file has only a plain read, which nothing splices:
     // a pipe answers first for its room and its readers
     // ([`splice::file_to_pipe`]), anything else not at all.
@@ -7948,7 +7962,7 @@ fn send(
         false => count.min(read_limit(&input, &source).saturating_sub(from)),
     };
     if count == 0 {
-        return Ok(0);
+        return nothing(c);
     }
     if !has_write_iter(&*output) {
         return Err(Errno::EINVAL);

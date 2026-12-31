@@ -2590,8 +2590,7 @@ still follow 7.0 and are moving to master
   Linux first comes to what is wrong before that name (`ENOENT`, `ENOTDIR`), as
   a walk through a symbolic link does here, and as `mkdir`, `symlink`, `mknod`,
   `link` and an `open` with `O_CREAT` do where the name too long is the last
-  one, the name to make, and no symbolic link, `.` or `..` comes before what is
-  wrong (after one, they may still answer `ENAMETOOLONG`); a
+  one, the name to make; a
   `link` of one of the kernel's files may still answer `EXDEV` first, and so
   does a `link` of a file without a name to any new name in `/proc` or `/dev`,
   where Linux first tells what is wrong with that name (`EEXIST`, `ENOENT`,

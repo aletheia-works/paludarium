@@ -112,10 +112,11 @@ fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
 /// (`ENOENT`) and a directory (`ENOTDIR`), and before the mount, the
 /// permission to write the directory and the file a link is to have a say.
 /// The walk is the one of the permissions, which goes through the links of
-/// `/proc` as the call does. It does not tell what is missing on the way:
-/// a path with no link and no `..` in it does ([`missing_on_the_way`]).
-/// Where neither can tell of the directory, and in a directory of the
-/// kernel's, the call is left to answer as it did.
+/// `/proc` as the call does, and tells where it stopped on the way
+/// ([`Found::stopped`]); a path with no link and no `..` in it is asked of
+/// the file system first ([`missing_on_the_way`]). Where neither can tell
+/// of the directory, and in a directory of the kernel's, the call is left
+/// to answer as it did.
 pub(crate) fn long_new_name(
     at: &(impl Walked + ?Sized),
     creds: &Credentials,
@@ -143,7 +144,10 @@ pub(crate) fn long_new_name(
     match found.parent {
         Some(parent) if parent.mode & TYPE == DIRECTORY => Err(Errno::ENAMETOOLONG),
         Some(_) => Ok(()),
-        None => missing_on_the_way(files, &parent),
+        None => {
+            missing_on_the_way(files, &parent)?;
+            found.stopped.map_or(Ok(()), Err)
+        }
     }
 }
 /// What is wrong on the way to the directory `parent`, and with it, where
@@ -662,6 +666,11 @@ pub(crate) struct Found {
     /// The last name was a link whose text ends in a slash, which only a
     /// directory takes, whether or not the walk came as far as `parent`.
     link_slash: bool,
+    /// What stopped the walk on the way, before the last name: a name that
+    /// is not there (`ENOENT`), or one with a name after it that is no
+    /// directory (`ENOTDIR`), or a link on a mount that follows none
+    /// (`ELOOP`). None where it stopped for another reason.
+    stopped: Option<Errno>,
 }
 impl Found {
     /// The file `stat` describes, found with no walk.
@@ -841,7 +850,10 @@ fn walk(
             }
         };
         if directory.mode & TYPE != DIRECTORY {
-            return Ok(Found::default());
+            return Ok(Found {
+                stopped: Some(Errno::ENOTDIR),
+                ..Found::default()
+            });
         }
         // The kernel's files in a mount are checked where it makes them.
         if !climbs || !shows(files, &here, |file, _| file.starts_with(b"/proc")) {
@@ -861,8 +873,8 @@ fn walk(
         if make && link_slash && last {
             return Ok(Found {
                 parent: Some(directory),
-                file: None,
                 link_slash,
+                ..Found::default()
             });
         }
         let candidate = here.join(&part);
@@ -910,7 +922,7 @@ fn walk(
                 {
                     return Err(Errno::ENOENT);
                 }
-                Err(_) => {
+                Err(error) => {
                     // The file system has no names of the kernel's files that a
                     // mount shows at another place.
                     if let Some((led, rest)) =
@@ -924,14 +936,22 @@ fn walk(
                         parent: last.then_some(directory),
                         file: None,
                         link_slash,
+                        stopped: (!last && error == Errno::ENOENT).then_some(error),
                     });
                 }
             }
         };
         if stat.mode & TYPE == SYMLINK && (!last || follow) {
             links += 1;
-            let Ok(target) = files.fs().follow_link(&candidate) else {
-                return Ok(Found::default());
+            let target = match files.fs().follow_link(&candidate) {
+                Ok(target) => target,
+                // A mount that follows no link (`nosymfollow`).
+                Err(error) => {
+                    return Ok(Found {
+                        stopped: (error == Errno(40)).then_some(error),
+                        ..Found::default()
+                    });
+                }
             };
             // The call's own walk goes on past a link of `/proc` with a new
             // count, so what is after this link must not be left unchecked.
@@ -954,6 +974,7 @@ fn walk(
                 parent: Some(directory),
                 file: Some(stat),
                 link_slash,
+                ..Found::default()
             });
         }
         place = candidate;
@@ -966,9 +987,9 @@ fn walk(
         return Ok(Found::default());
     }
     Ok(Found {
-        parent: None,
         file: files.fs().metadata(&end, false).ok(),
         link_slash,
+        ..Found::default()
     })
 }
 

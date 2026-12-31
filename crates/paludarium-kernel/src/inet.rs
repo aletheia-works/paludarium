@@ -3783,6 +3783,17 @@ impl State {
             transmitted.follow(options, self.tskey);
         }
     }
+    /// The address the guest named with `bind` and sends from, which a
+    /// disconnect keeps, with the port or without: not the one a connection
+    /// took for it, nor one it sends from its route's source instead of.
+    fn named(&self) -> Option<IpAddr> {
+        let ip = match self.bound {
+            Some(bound) => self.address_locked.then_some(bound.ip()),
+            None => self.address,
+        };
+        ip.map(plain)
+            .filter(|ip| !ip.is_unspecified() && !self.device_source)
+    }
     /// The source a route from this socket is looked up with: the address
     /// it is bound to, unless that is one it sends from the route's source
     /// instead of.
@@ -5704,7 +5715,7 @@ impl InetSocket {
                     if plain_to.is_ipv4()
                         && let Some(bound) = s.bound
                     {
-                        self.checked_source(bound, &options)?;
+                        self.checked_source(bound, s.named().is_some(), &options)?;
                     }
                     // `ip_route_connect`, `tcp_v6_connect`: one with no port
                     // of its own yet hashes a random one
@@ -6078,7 +6089,7 @@ impl InetSocket {
     ) -> Result<u64, Errno> {
         let to = SocketAddr::new(plain(address.ip()), address.port());
         if to.is_ipv4() {
-            self.checked_source(bound, options)?;
+            self.checked_source(bound, s.named().is_some(), options)?;
         }
         // Bound to a broadcast or multicast address, the socket keeps it as
         // its name, which takes the datagrams (`__ip4_datagram_connect`
@@ -6182,16 +6193,24 @@ impl InetSocket {
     /// broadcast address and a group are `EINVAL`, and a subnet's
     /// broadcast address, which no device has, `ENETUNREACH`. So is any
     /// other address the namespace does not have, of an IPv4 socket too,
-    /// unless it is transparent (`FLOWI_FLAG_ANYSRC`).
-    fn checked_source(&self, bound: SocketAddr, options: &Options) -> Result<(), Errno> {
+    /// unless it is transparent (`FLOWI_FLAG_ANYSRC`): only for one the
+    /// guest `named` ([`State::named`]), as the one a connection off the
+    /// loopback took is the host's.
+    fn checked_source(
+        &self,
+        bound: SocketAddr,
+        named: bool,
+        options: &Options,
+    ) -> Result<(), Errno> {
         let IpAddr::V4(ip) = bound.ip() else {
             return Ok(());
         };
         let now = self.now();
-        if !options.transparent
-            && !ip.is_unspecified()
-            && !self.network.broadcast4(ip, now)
+        // An address that is here, as most are, is one look.
+        if named
+            && !options.transparent
             && !self.network.addresses_at(now).is_local4(ip)
+            && !self.network.broadcast4(ip, now)
         {
             return Err(ENETUNREACH);
         }
@@ -6627,12 +6646,15 @@ impl InetSocket {
             && let Some(bound) = s.bound
         {
             // One sent as connected goes by the route `connect` found, though
-            // the socket is no longer transparent.
-            let found = Options {
-                transparent: options.transparent || connected,
+            // the socket is no longer transparent, and what is added to one
+            // that waits by the route its first send found (`udp_sendmsg`'s
+            // `do_append_data`, `udp_push_pending_frames`).
+            let found = connected || s.cork.is_some() || matches!(step, Step::Push(..));
+            let as_found = Options {
+                transparent: options.transparent || found,
                 ..options
             };
-            self.checked_source(bound, &found)?;
+            self.checked_source(bound, !found && s.named().is_some(), &as_found)?;
         }
         // Then sendmsg's control messages, by the destination's family
         // (`udp_sendmsg`, `udpv6_sendmsg`).
@@ -7047,6 +7069,8 @@ impl InetSocket {
             Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
             sent.segment = segments(segment, bytes.len(), dest.is_ipv6(), arrival::LO_MTU)?;
             sent.paged = segment != 0;
+            // As the binding is now, under the lock the source came from.
+            let elsewhere = self.bound_elsewhere(&s);
             drop(s);
             let now = self.now();
             self.network.output(dest.ip(), now);
@@ -7091,7 +7115,7 @@ impl InetSocket {
                 // (`__udp4_lib_err`).
                 // To an address this namespace does not have, it goes
                 // nowhere here.
-                if self.bound_elsewhere(&self.lock()) {
+                if elsewhere {
                     return Ok(bytes.len());
                 }
                 self.network.output(from.ip(), now);
@@ -7104,6 +7128,15 @@ impl InetSocket {
                 self.unreachable(Unreachable::Port, dest, bytes, device);
                 return Ok(bytes.len());
             }
+            // The stub's answer too goes to that address, not to the socket.
+            if elsewhere {
+                Leaving {
+                    buffer: buffer.take(),
+                    stamps,
+                }
+                .show();
+                return Ok(bytes.len());
+            }
         } else if to.port() != DNS {
             return Err(ENETUNREACH);
         } else {
@@ -7113,11 +7146,13 @@ impl InetSocket {
             if fault.is_some() {
                 return Err(Errno::EFAULT);
             }
-            // From an address that is not here, its answer goes elsewhere.
+            // From an address that is not here, its answer goes elsewhere,
+            // once its segments are checked as any datagram's.
+            let v6 = plain(to.ip()).is_ipv6();
             if !corks && self.bound_elsewhere(&s) {
+                segments(segment, bytes.len(), v6, arrival::LO_MTU)?;
                 return Ok(bytes.len());
             }
-            let v6 = plain(to.ip()).is_ipv6();
             if corks {
                 let cork = Cork::new(
                     to,
@@ -7695,12 +7730,11 @@ impl InetSocket {
             || options.transparent
             || self.network.addresses().nonlocal_bind[usize::from(v6)] != 0
     }
-    /// Whether `s` is bound to an address its namespace does not have: what
-    /// answers it goes elsewhere.
+    /// Whether the guest bound `s` to an address its namespace does not
+    /// have ([`State::named`]): what answers it goes elsewhere.
     fn bound_elsewhere(&self, s: &State) -> bool {
         let now = self.now();
-        s.bound.is_some_and(|bound| match plain(bound.ip()) {
-            ip if ip.is_unspecified() || s.device_source => false,
+        s.named().is_some_and(|ip| match ip {
             IpAddr::V4(ip) => !self.network.addresses_at(now).is_local4(ip),
             ip @ IpAddr::V6(_) => !ip.is_multicast() && !self.network.is_local(ip, now),
         })

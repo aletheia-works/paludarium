@@ -10729,10 +10729,13 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     turning `IP_TRANSPARENT` on needs `CAP_NET_RAW` or `CAP_NET_ADMIN`
     (`EPERM`). With either, or with `ip_nonlocal_bind`, a socket may bind an
     address its namespace does not have, and hears what comes to it once it
-    does. From such an address an IPv4 socket sends and connects only when
-    transparent (else `ENETUNREACH`), an IPv6 one always; the answers go to
-    that address, so a connection from it times out. An accepted socket has
-    its listener's options.
+    does. From such an address a socket sends and connects to an IPv4
+    address only when transparent (else `ENETUNREACH`; an IPv6 socket's
+    address is then an IPv4-mapped one), and to an IPv6 address always; the
+    answers go to that address, so a connection from it times out and the
+    DNS stub is not asked. The address a connection off the loopback took
+    for a socket is not such an address. An accepted socket has its
+    listener's options.
     `IP_UNICAST_IF`, of IPv4 and IPv6 sockets and TCP's too, takes the
     index of a device in network byte order (`EADDRNOTAVAIL` for one there
     is not) in an `int` exactly (`EINVAL` for another length), 0 for none,
@@ -10893,7 +10896,9 @@ one only with an `--allow-net`.
   port leaves none out, but a connection to a loopback port a guest socket
   holds is refused on the guest's loopback, not sent to the host), with
   Linux's checks in
-  its order: `EADDRNOTAVAIL` for another address (of IPv4; an IPv6 one's
+  its order: `EADDRNOTAVAIL` for another address, unless `IP_FREEBIND`,
+  `IP_TRANSPARENT` or `ip_nonlocal_bind` lets the socket bind it (of IPv4;
+  an IPv6 one's
   comes after the next two), `EACCES` for a port from 1 to 1023 without
   `CAP_NET_BIND_SERVICE` in the user namespace of the network one (Linux's
   first `ip_unprivileged_port_start`), `EINVAL` once bound,

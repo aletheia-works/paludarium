@@ -722,9 +722,20 @@ still follow 7.0 and are moving to master
   sockets and name resolution work ([Network](./features#network)):
   - A guest serves only its own sockets, on its loopback
     ([Loopback servers](./features#loopback-servers)): neither the host nor
-    another machine can connect to it, and `bind` takes only the loopback's
-    addresses and the unspecified one (`EADDRNOTAVAIL` for any other, where
-    Linux takes each of the machine's own).
+    another machine can connect to it, and `bind` takes only the addresses
+    of the guest's network namespace and the unspecified one
+    (`EADDRNOTAVAIL` for any other, where Linux takes each of the machine's
+    own), or any address with `IP_FREEBIND`, `IP_TRANSPARENT` or
+    `ip_nonlocal_bind`.
+  - From an address its namespace does not have
+    ([`IP_FREEBIND`](./features#network)), a connection that waits is not
+    sent again when the address comes: it still ends in `ETIMEDOUT`. Not
+    compared with Linux for such a socket: a transparent one that sends to
+    a multicast group (`ENETUNREACH` here), to the limited broadcast
+    address or into a route that rejects, or to a veth peer (its ARP request
+    carries that address); the order of `ENETUNREACH` and a control
+    message's error; and `OutNoRoutes`, which that `ENETUNREACH` does not
+    count.
   - A UDP socket reaches the DNS stub and the guest's own sockets on the
     loopback; a datagram to any other address is `ENETUNREACH`. One
     connected elsewhere to a peer the policy does not allow, or in

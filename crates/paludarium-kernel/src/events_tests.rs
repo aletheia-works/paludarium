@@ -5472,7 +5472,89 @@ fn a_socket_binds_an_address_that_is_not_here_when_asked() {
         inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
         assert_eq!(call(&mut f, 42, &[client, DATA + 0x100, 16]), connected);
         assert_eq!(readable(&mut f, listener) & 1, 0);
+        if connected != error(115) {
+            continue;
+        }
+        // Disconnected, it keeps the address without its port, and the
+        // next connection from it is answered no more than the first.
+        f.mem.write(GuestAddr(DATA + 0x100), &[0u8; 16]).unwrap();
+        assert_eq!(call(&mut f, 42, &[client, DATA + 0x100, 16]), 0);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(call(&mut f, 42, &[client, DATA + 0x100, 16]), connected);
+        assert_eq!(readable(&mut f, listener) & 1, 0);
     }
+
+    // The stub's answer goes to that address too: it is not asked, at the
+    // loopback's port 53 or at one the host would carry it to. The
+    // datagram's segments are checked as any other's.
+    let asks = |f: &mut Fixture, bind: bool, to: [u8; 4], segment: i32| {
+        let socket = call(f, 41, &[2, 2]);
+        assert_eq!(set(f, socket, 0, 19, 1, 4), 0);
+        if bind {
+            assert_eq!(away(f, socket), 0);
+        }
+        assert_eq!(set(f, socket, 17, 103, segment, 4), 0);
+        let query = dns_query(f, DATA + 0x2000, "example.com", 1);
+        let len = if segment == 0 { query } else { 200 };
+        inet_address(f, DATA + 0x100, to, 53);
+        let sent = call(f, 44, &[socket, DATA + 0x2000, len, 0, DATA + 0x100, 16]);
+        (sent, sent == len, readable(f, socket) & 1)
+    };
+    for to in [[127, 0, 0, 53], [192, 0, 2, 9]] {
+        // The stub refuses a name the policy does not allow, at once.
+        let here = asks(&mut f, false, to, 0);
+        assert_eq!((here.1, here.2), (true, 1), "{to:?} {}", here.0 as i64);
+        let there = asks(&mut f, true, to, 0);
+        assert_eq!((there.1, there.2), (true, 0), "{to:?} {}", there.0 as i64);
+        // More segments than one send carries, from there as from here.
+        let refused = asks(&mut f, false, to, 1);
+        assert_eq!((refused.1, refused.2), (false, 0), "{to:?}");
+        assert_eq!(asks(&mut f, true, to, 1), refused, "{to:?}");
+    }
+
+    // What waits for more goes by the route its first send found, though the
+    // socket is transparent no longer.
+    let corked = call(&mut f, 41, &[2, 2]);
+    assert_eq!(set(&mut f, corked, 0, 19, 1, 4), 0);
+    assert_eq!(away(&mut f, corked), 0);
+    let name = name_of(&mut f, 51, receiver);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    let more = [corked, DATA, 1, 0x8000, DATA + 0x100, 16];
+    assert_eq!(call(&mut f, 44, &more), 1);
+    assert_eq!(set(&mut f, corked, 0, 19, 0, 4), 0);
+    assert_eq!(call(&mut f, 44, &[corked, DATA, 2, 0, DATA + 0x100, 16]), 2);
+    assert_eq!(call(&mut f, 45, &[receiver, DATA + 0x1000, 8, 0x40]), 3);
+    // A new datagram is checked again.
+    let again = [corked, DATA, 1, 0, DATA + 0x100, 16];
+    assert_eq!(call(&mut f, 44, &again), error(101));
+}
+/// The address a connection off the loopback took for a socket is the
+/// host's, which the guest's namespace need not have: it is not one the
+/// guest bound, so the socket sends, asks the stub and connects again.
+#[test]
+fn a_source_a_connection_took_is_not_one_the_guest_bound() {
+    let mut f = network_fixture(&["192.0.2.1", "example.com:443"]);
+    *f.host.route.lock().unwrap() = Some(Ok(core::net::IpAddr::from([10, 0, 2, 15])));
+    let receiver = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
+    assert_eq!(f.ret(49, [receiver, DATA + 0x100, 16, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, receiver);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    let u = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [192, 0, 2, 1], 53);
+    assert_eq!(f.ret(42, [u, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(&name_of(&mut f, 51, u)[4..8], &[10, 0, 2, 15]);
+    let len = dns_query(&f, DATA + 0x2000, "example.com", 1);
+    assert_eq!(f.ret(44, [u, DATA + 0x2000, len, 0, 0, 0]), len);
+    assert_eq!(f.host.lookups.lock().unwrap().len(), 1);
+    // To an address it names, and connected anew, to the loopback.
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    assert_eq!(f.ret(44, [u, DATA, 1, 0, DATA + 0x100, 16]), 1);
+    assert_eq!(f.ret(42, [u, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(44, [u, DATA, 2, 0, 0, 0]), 2);
+    assert_eq!(f.ret(45, [receiver, DATA + 0x1000, 8, 0x40, 0, 0]), 1);
+    assert_eq!(f.ret(45, [receiver, DATA + 0x1000, 8, 0x40, 0, 0]), 2);
 }
 /// A listener on an address its namespace does not have yet (`IP_FREEBIND`)
 /// is not reached before that comes, and is once it has.

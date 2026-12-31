@@ -76,7 +76,7 @@ struct Task {
     keyrings: Option<crate::keys::Keyrings>,
     /// Its namespaces (`nsproxy`), for the thread itself and for other
     /// processes to read; a thread without them has the group's first ones.
-    namespaces: Option<Arc<crate::namespaces::Namespaces>>,
+    namespaces: Option<Held>,
     /// The head `set_robust_list` gave it.
     robust_list: Option<u64>,
     /// Its System V semaphore undo list, once it has one, which
@@ -110,6 +110,23 @@ impl Task {
             && self.public.is_none()
             && self.rename.is_none()
             && self.io.is_none()
+    }
+}
+/// A task's namespaces: those it lives in, or what its exit left of them
+/// ([`crate::namespaces::Namespaces::of_ended`]; none kept for a task that
+/// lived in the group's first ones), which is no set of namespaces for
+/// another task to enter or to look at.
+enum Held {
+    Whole(Arc<crate::namespaces::Namespaces>),
+    Left(Option<Arc<crate::namespaces::Namespaces>>),
+}
+impl Held {
+    /// Those kept here, if any: a task without has the group's first ones.
+    fn kept(&self) -> Option<&Arc<crate::namespaces::Namespaces>> {
+        match self {
+            Self::Whole(all) => Some(all),
+            Self::Left(left) => left.as_ref(),
+        }
     }
 }
 /// The records of a group's threads ([`Task`]), and the read and write
@@ -2904,21 +2921,39 @@ impl ThreadGroup {
     pub(crate) fn namespaces(&self, tid: u32) -> Arc<crate::namespaces::Namespaces> {
         self.tasks()
             .get(tid)
-            .and_then(|task| task.namespaces.clone())
-            .unwrap_or_else(|| self.first_namespaces.clone())
+            .and_then(|task| task.namespaces.as_ref())
+            .and_then(Held::kept)
+            .map_or_else(|| self.first_namespaces.clone(), Arc::clone)
+    }
+    /// The namespaces thread `tid` lives in, for another task to enter or
+    /// to look at: none once its exit let go of them, and none for a thread
+    /// that is no more, as Linux's task then has no `nsproxy`. The exit
+    /// writes what it leaves ([`Self::leave_namespaces`]) before the thread
+    /// stops being a member, and this reads in that order too, so a thread
+    /// that is still a member afterwards had not been removed when its
+    /// record was read: it lived in what was read, or had left already.
+    pub(crate) fn held_namespaces(&self, tid: u32) -> Option<Arc<crate::namespaces::Namespaces>> {
+        let held = match self
+            .tasks()
+            .get(tid)
+            .and_then(|task| task.namespaces.as_ref())
+        {
+            Some(Held::Left(_)) => return None,
+            Some(Held::Whole(all)) => all.clone(),
+            None => self.first_namespaces.clone(),
+        };
+        self.has_member(tid).then_some(held)
     }
     /// Thread `tid`, which ends, lets go of its namespaces but its PID and
     /// user ones ([`crate::namespaces::Namespaces::of_ended`]).
     pub(crate) fn leave_namespaces(&self, tid: u32) {
         let mut tasks = self.tasks();
-        let old = tasks
-            .by_tid
-            .get_mut(&tid)
-            .and_then(|task| task.namespaces.as_mut())
-            .map(|own| {
-                let left = own.of_ended(&self.first_namespaces);
-                std::mem::replace(own, Arc::new(left))
-            });
+        let own = &mut tasks.entry(tid).namespaces;
+        let left = own
+            .as_ref()
+            .and_then(Held::kept)
+            .map(|all| Arc::new(all.of_ended(&self.first_namespaces)));
+        let old = own.replace(Held::Left(left));
         drop(tasks);
         drop(old);
     }
@@ -2927,14 +2962,19 @@ impl ThreadGroup {
             .tasks()
             .entry(tid)
             .namespaces
-            .replace(Arc::new(namespaces));
+            .replace(Held::Whole(Arc::new(namespaces)));
         drop(old);
     }
     /// After exec, thread `pid` is all there is, with `namespaces`.
     pub(crate) fn reset_namespaces(&self, pid: u32, namespaces: crate::namespaces::Namespaces) {
         let mut tasks = self.tasks();
         let mut old = tasks.take_others(pid, |task| task.namespaces.take());
-        old.extend(tasks.entry(pid).namespaces.replace(Arc::new(namespaces)));
+        old.extend(
+            tasks
+                .entry(pid)
+                .namespaces
+                .replace(Held::Whole(Arc::new(namespaces))),
+        );
         drop(tasks);
         drop(old);
     }
@@ -3111,7 +3151,7 @@ impl ThreadGroup {
         drop(ids);
         drop(keyrings);
         // Its number goes with it; the leader's waits for the process.
-        if let Some(namespaces) = namespaces {
+        if let Some(namespaces) = namespaces.as_ref().and_then(Held::kept) {
             namespaces.pid.leave(tid);
         }
         self.forget_seccomp(tid);

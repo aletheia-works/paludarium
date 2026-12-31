@@ -17105,6 +17105,40 @@ fn setns_finds_no_namespaces_in_a_leader_that_ended() {
     }
 }
 
+/// A task whose exit has let go of its namespaces has none for `setns` by
+/// its pidfd to enter, nor for the pidfd to give, though it has not yet
+/// stopped being a thread of its process: both are `ESRCH`.
+#[test]
+fn a_task_that_let_go_of_its_namespaces_has_none_for_a_pidfd() {
+    const KINDS: [u64; 5] = [
+        0x0400_0000,
+        0x0800_0000,
+        0x4000_0000,
+        0x0002_0000,
+        0x2000_0000,
+    ];
+    // PIDFD_GET_NET_NAMESPACE.
+    const GET_NET: u64 = 0xff04;
+    let (mut k, mut t, m) = setup();
+    let (c, ct, _cm) = fork(&mut k, &mut t, &m);
+    let pidfd = syscall(&mut k, &mut t, &m, 434, [u64::from(ct.tid), 0, 0, 0, 0, 0]);
+    assert!(pidfd < 1 << 12);
+    for kind in KINDS {
+        let entered = syscall(&mut k, &mut t, &m, 308, [pidfd, kind, 0, 0, 0, 0]);
+        assert_eq!(entered, 0, "{kind:#x}");
+    }
+    assert!(syscall(&mut k, &mut t, &m, 16, [pidfd, GET_NET, 0, 0, 0, 0]) < 1 << 12);
+    c.group.leave_namespaces(ct.tid);
+    assert!(c.group.has_member(ct.tid));
+    let esrch = Errno(3).to_syscall_return();
+    for kind in KINDS {
+        let entered = syscall(&mut k, &mut t, &m, 308, [pidfd, kind, 0, 0, 0, 0]);
+        assert_eq!(entered, esrch, "{kind:#x}");
+    }
+    let given = syscall(&mut k, &mut t, &m, 16, [pidfd, GET_NET, 0, 0, 0, 0]);
+    assert_eq!(given, esrch);
+}
+
 /// `pidfd_getfd` of a process whose leader has ended while a thread goes
 /// on is `ESRCH`, as Linux's `__pidfd_fget` finds the leader exiting: for
 /// another process and for the thread itself.

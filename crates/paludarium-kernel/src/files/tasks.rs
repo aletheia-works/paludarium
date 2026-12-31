@@ -2378,8 +2378,12 @@ pub(super) fn namespace(
     entry: crate::namespaces::Entry,
 ) -> Option<std::sync::Arc<crate::namespaces::Namespace>> {
     use crate::namespaces::Entry;
-    let kept = matches!(entry, Entry::Pid | Entry::User) || task.holds();
-    kept.then(|| task.view.group.namespaces(task.tid).entry(entry).clone())
+    let group = &task.view.group;
+    if matches!(entry, Entry::Pid | Entry::User) {
+        return Some(group.namespaces(task.tid).entry(entry).clone());
+    }
+    let held = group.held_namespaces(task.tid).filter(|_| task.holds())?;
+    Some(held.entry(entry).clone())
 }
 
 /// The namespace `entry` of task `id`, which a pidfd names, as Linux's
@@ -2404,10 +2408,9 @@ pub(crate) fn namespace_of(
     if !task.may_access(c) {
         return Err(Errno::EACCES);
     }
-    if !task.holds() {
-        return Err(ESRCH);
-    }
-    Ok(task.view.group.namespaces(task.tid).entry(entry).clone())
+    let held = task.view.group.held_namespaces(task.tid);
+    let held = held.filter(|_| task.holds()).ok_or(ESRCH)?;
+    Ok(held.entry(entry).clone())
 }
 
 /// What keeps the mode and owner of the file at `path` when it is one of a

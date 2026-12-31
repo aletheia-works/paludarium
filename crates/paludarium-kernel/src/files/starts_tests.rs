@@ -288,6 +288,77 @@ fn a_call_reads_the_working_directory_with_its_own_mount() {
     });
     files.call_ends();
 }
+/// What adds a mount or copies a tree of mounts waits while a rename holds the
+/// paths, and is done once that lets go. (A copy of a namespace's mounts waits
+/// in any case, where the task comes to see through it.)
+#[test]
+fn what_adds_or_copies_mounts_waits_for_a_rename() {
+    const MOUNT: u64 = 165;
+    const OPEN_TREE: u64 = 428;
+    const BIND: u64 = 4096;
+    let ways = ["a new mount", "a bind mount", "a copy of a tree"];
+    let mut early = Vec::new();
+    for way in ways {
+        let mut e = two_directories().0;
+        let caches = Arc::clone(&e.k.files.caches);
+        let (from, to, kind) = (e.put(0, "/tmp/a"), e.put(1, "/tmp/b"), e.put(2, "tmpfs"));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            let moving = caches.moving_paths();
+            let (e, done) = (&mut e, &done);
+            threads.spawn(move || {
+                let result = match way {
+                    "a new mount" => e.call(MOUNT, [from, to, kind, 0, 0]),
+                    "a bind mount" => e.call(MOUNT, [from, to, 0, BIND, 0]),
+                    _ => e.call(OPEN_TREE, [FDCWD, from, 1, 0, 0]).min(0),
+                };
+                done.store(true, Ordering::SeqCst);
+                assert_eq!(result, 0, "{way}");
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if done.load(Ordering::SeqCst) {
+                early.push(way);
+            }
+            drop(moving);
+        });
+        assert!(done.load(Ordering::SeqCst), "{way}");
+    }
+    assert_eq!(early, [""; 0]);
+}
+/// Mounts are added, copied and taken away while the paths are held again and
+/// again, as renames hold them: each call ends, as none takes the paths twice.
+#[test]
+fn mounts_change_while_the_paths_are_held_again_and_again() {
+    const MOUNT: u64 = 165;
+    const UMOUNT: u64 = 166;
+    const UNSHARE: u64 = 272;
+    const OPEN_TREE: u64 = 428;
+    let mut e = two_directories().0;
+    let caches = Arc::clone(&e.k.files.caches);
+    let (from, to, kind) = (e.put(0, "/tmp/a"), e.put(1, "/tmp/b"), e.put(2, "tmpfs"));
+    let over = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        let (over, caches) = (&over, &caches);
+        threads.spawn(move || {
+            while !over.load(Ordering::Relaxed) {
+                drop(caches.moving_paths());
+                std::thread::yield_now();
+            }
+        });
+        for round in 0..300 {
+            let flags = if round % 2 == 0 { 4096 } else { 0 };
+            assert_eq!(e.call(MOUNT, [from, to, kind, flags, 0]), 0);
+            let tree = e.call(OPEN_TREE, [FDCWD, to, 1, 0, 0]);
+            assert!(tree >= 0, "{tree}");
+            assert_eq!(e.call(CLOSE, [tree as u64, 0, 0, 0, 0]), 0);
+            assert_eq!(e.call(UMOUNT, [to, 0, 0, 0, 0]), 0);
+            if round % 30 == 0 {
+                assert_eq!(e.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
+            }
+        }
+        over.store(true, Ordering::Relaxed);
+    });
+}
 /// The results of requests given in one `io_uring_enter`, in order, each its
 /// operation, `addr`, `addr2` and `len`, from the working directory.
 fn ring(e: &mut Env, requests: &[(u8, u64, u64, i32)]) -> Vec<i32> {

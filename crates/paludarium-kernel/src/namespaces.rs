@@ -207,6 +207,9 @@ pub(crate) fn copy_mounts(
     empty: bool,
 ) -> Arc<paludarium_vfs::MountTable> {
     let locked = !std::ptr::eq(old.owner(), owner);
+    // Copied and listed with no rename between, which moves the mounts of each
+    // table listed ([`crate::page_cache::PageCaches::setting_path`]).
+    let _setting = files.caches.setting_path();
     let table = if empty {
         // Its root is immutable, so root's walks check again.
         files

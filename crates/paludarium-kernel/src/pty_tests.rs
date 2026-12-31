@@ -2692,7 +2692,8 @@ fn an_io_uring_poll_of_a_terminal_completes_with_its_wake_ups_events() {
 /// What main did, and this does: where one look of an io_uring poll finds
 /// two wake-ups of a terminal, or one for more than a byte, a wake-up whose
 /// events are gone again, or a hang-up that is over before its task work
-/// runs. Not compared with Linux by a test that stays.
+/// runs. But for two bytes typed to a raw slave (the guest
+/// `uring-poll-steps`), not compared with Linux by a test that stays.
 #[test]
 fn an_io_uring_poll_of_a_terminal_looks_again_where_a_key_is_not_enough() {
     const ISIG: u32 = 0x1;
@@ -2833,6 +2834,36 @@ fn an_io_uring_poll_of_a_terminal_looks_again_where_a_key_is_not_enough() {
         assert_eq!(e.write(s, b"ab"), 2);
         assert_eq!(e.read(m, 16).0, 2);
         assert_eq!(came(&mut e, at, &mut head), Some(POLLIN));
+    }
+    // A byte typed to a slave that echoes: a wake-up for the master's input
+    // and one for its output, so all that the master shows.
+    {
+        let mut e = Env::new();
+        let (m, _s) = e.openpty();
+        let at = ring(&mut e, m, POLLIN | POLLOUT | 0x100, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLOUT | 0x100));
+        assert_eq!(e.write(m, b"a"), 1);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN | POLLOUT | 0x100));
+    }
+    // An echo held while the output is stopped: the start wakes the
+    // master's input for its status and for the echo, so the status shows.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        e.ioctl_int(m, TIOCPKT, 1);
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (IXON, 0, ECHO);
+        assert_eq!(e.set_termios(s, &t), 0);
+        assert_eq!(e.ioctl(s, TCXONC, 0), 0);
+        assert!(e.read(m, 16).0 > 0);
+        let at = ring(&mut e, m, POLLIN | POLLPRI, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), None);
+        assert_eq!(e.write(m, b"a"), 1);
+        assert_eq!(came(&mut e, at, &mut head), None);
+        assert_eq!(e.ioctl(s, TCXONC, 1), 0);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN | POLLPRI));
     }
 }
 

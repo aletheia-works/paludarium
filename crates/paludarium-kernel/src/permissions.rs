@@ -113,10 +113,11 @@ fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
 /// permission to write the directory and the file a link is to have a say.
 /// The walk is the one of the permissions, which goes through the links of
 /// `/proc` as the call does, and tells where it stopped on the way
-/// ([`Found::stopped`]); a path with no link and no `..` in it is asked of
-/// the file system first ([`missing_on_the_way`]). Where neither can tell
-/// of the directory, and in a directory of the kernel's, the call is left
-/// to answer as it did.
+/// ([`Found::stopped`]), which is taken where the walk starts as the call's
+/// does ([`starts_as_held`]); a path with no link and no `..` in it is asked
+/// of the file system first ([`missing_on_the_way`]). Where neither can
+/// tell of the directory, and in a directory of the kernel's, the call is
+/// left to answer as it did.
 pub(crate) fn long_new_name(
     at: &(impl Walked + ?Sized),
     creds: &Credentials,
@@ -146,9 +147,25 @@ pub(crate) fn long_new_name(
         Some(_) => Ok(()),
         None => {
             missing_on_the_way(files, &parent)?;
-            found.stopped.map_or(Ok(()), Err)
+            match found.stopped {
+                Some(stopped) if starts_as_held(files, dir, raw) => Err(stopped),
+                _ => Ok(()),
+            }
         }
     }
+}
+/// Whether the walk of `raw` from `dir` starts where the call's own does,
+/// so that where it stopped is where the call's stops: at the root, or in a
+/// directory that is still the one held as `dir` ([`Files::start_lost`]).
+/// Not in a directory of the kernel's, of which that is not told.
+fn starts_as_held(files: &Files, dir: u64, raw: &[u8]) -> bool {
+    if raw.first() == Some(&b'/') {
+        return true;
+    }
+    let Ok(start) = files.path(dir, b".".to_vec()) else {
+        return false;
+    };
+    !generated(&start) && !files.start_lost(dir)
 }
 /// What is wrong on the way to the directory `parent`, and with it, where
 /// every name on the way is a plain one: one that is not there (`ENOENT`) or

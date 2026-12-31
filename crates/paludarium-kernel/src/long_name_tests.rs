@@ -8,6 +8,7 @@ use paludarium_types::GuestAddr;
 
 const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
+const CWD: u64 = -100i64 as u64;
 const IOCTL: u64 = 16;
 const CHDIR: u64 = 80;
 const MKDIR: u64 = 83;
@@ -183,6 +184,81 @@ fn a_closed_directory_and_a_link_that_is_not_followed() {
     // the link.
     let told = [EACCES, EACCES, ELOOP, ELOOP, EACCES, EACCES];
     assert_eq!(rows, told.map(|error| [error; 5]));
+}
+
+/// [`Env::making`] by the calls that take a directory to start in.
+fn making_at(e: &mut Env, dir: u64, new: &str) -> [i64; 5] {
+    let (old, new) = (e.put(0, "/tmp/m/f"), e.put(4, new));
+    [
+        e.call(257, [dir, new, 0o101, 0o644, 0]),
+        e.call(258, [dir, new, 0o755, 0, 0]),
+        e.call(266, [old, dir, new, 0, 0]),
+        e.call(259, [dir, new, FIFO, 0, 0]),
+        e.call(265, [CWD, old, dir, new, 0]),
+    ]
+}
+
+/// `/tmp/m/d` with the directories `sub` and `other`, open and the working
+/// directory.
+fn held() -> (Env, u64) {
+    let mut e = Env::new();
+    for name in ["/tmp/m/d/sub", "/tmp/m/d/other"] {
+        assert_eq!(e.on(MKDIR, name, [0o755, 0]), 0);
+    }
+    let fd = e.on(OPEN, "/tmp/m/d", [0o200_000, 0]) as u64;
+    assert_eq!(e.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+    (e, fd)
+}
+
+/// Where the walk stopped is told from a directory that is still the one
+/// held, by a descriptor or as the working directory.
+#[test]
+fn where_a_walk_stopped_is_told_from_the_directory_that_is_held() {
+    let (mut e, fd) = held();
+    for dir in [fd, CWD] {
+        for (way, error) in [
+            ("./sub/../missing", ENOENT),
+            ("./sub/../g", ENOTDIR),
+            ("./sub", ENAMETOOLONG),
+        ] {
+            assert_eq!(making_at(&mut e, dir, &long_in(way)), [error; 5], "{way}");
+        }
+    }
+}
+
+/// From one a mount covers since, the walk goes by the cover and is not
+/// asked: the call answers as it did before the walk told, whether the
+/// cover lacks the name on the way (`sub`) or has a file by it (`other`).
+#[test]
+fn where_a_walk_stopped_is_not_told_from_a_covered_directory() {
+    let (mut e, fd) = held();
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    e.make("/tmp/m/d/other");
+    // `link` looked its new name up in the cover before, and still does.
+    let l = ENAMETOOLONG;
+    for dir in [fd, CWD] {
+        for (way, link) in [("./sub", ENOENT), ("./other", ENOTDIR)] {
+            let made = making_at(&mut e, dir, &long_in(way));
+            assert_eq!(made, [l, l, l, l, link], "{way} from {}", dir as i64);
+        }
+    }
+}
+
+/// Nor is it asked from a directory the kernel makes, of which a cover is
+/// not told: there too the call answers as it did.
+#[test]
+fn where_a_walk_stopped_is_not_told_from_a_directory_of_the_kernel() {
+    let mut e = Env::new();
+    for start in ["/dev", "/proc/self"] {
+        let fd = e.on(OPEN, start, [0o200_000, 0]) as u64;
+        assert_eq!(e.on(CHDIR, start, [0, 0]), 0);
+        let up = if start == "/dev" { ".." } else { "../.." };
+        for dir in [fd, CWD] {
+            let way = format!("{up}/tmp/m/ld/missing");
+            let made = making_at(&mut e, dir, &long_in(&way));
+            assert_eq!(made, [ENAMETOOLONG; 5], "{start}");
+        }
+    }
 }
 
 /// A slash after the name is told first by an open that may make the file

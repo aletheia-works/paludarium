@@ -1830,13 +1830,6 @@ impl Files {
     /// descriptor, a `pivot_root` since): the cover is what is held then. The
     /// path and the hold of the working directory are read one after the
     /// other, so a `chdir` of a thread that shares them may come between.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "for the calls that tell of a name before its lookup"
-        )
-    )]
     pub(crate) fn start_lost(&self, dir: u64) -> bool {
         // One that left its mount goes by its path too, for a plain name.
         let (held, base) = match self.walk_from(dir) {

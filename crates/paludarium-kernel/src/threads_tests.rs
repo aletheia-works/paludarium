@@ -3207,42 +3207,141 @@ fn a_thread_that_becomes_the_leader_holds_its_namespaces() {
     assert!(group.held_namespaces(1).is_some());
     assert!(group.held_namespaces(2).is_none());
 }
-/// A signal from outside that comes once a program's run is over waits for
-/// the session's next program, though something still holds the process
-/// that ended: that program takes it at its first look, and the one after
-/// it finds none. While the run goes on it is the running program's.
-#[test]
-fn a_signal_after_a_run_is_over_waits_for_the_next_program() {
-    for signal in [9, 15, 2] {
-        let inbox = Arc::new(SignalInbox::default());
-        let mut held = Vec::new();
-        for round in 0..3 {
-            let group = Arc::new(ThreadGroup::default());
-            group.set_process_inbox(Arc::clone(&inbox));
-            group.register(1, Arc::clone(&inbox));
-            inbox.serve(&group);
-            let mut state = ThreadState::default();
-            state.take_seat(inbox.tif(), state.signal_mask);
-            inbox.drain(&mut state);
-            group.drain_process(&mut state);
-            let taken: Vec<_> = state.pending.iter().map(|s| s.number).collect();
-            let waited = if round == 1 { vec![signal] } else { Vec::new() };
-            assert_eq!(taken, waited, "signal {signal}, program {round}");
-            if round == 0 {
-                // It runs: the signal is this program's, and ends it.
-                inbox.send(signal).unwrap();
-                assert_eq!(group.status(), Some(ExitStatus::Signaled(signal)));
-            } else {
-                group.stop(ExitStatus::Exited(0));
-            }
-            group.begin_exit(1);
-            group.exit_signals(1, &mut state);
-            inbox.release(&group);
-            held.push(group);
-            if round == 0 {
-                inbox.send(signal).unwrap();
+/// What a session's next program finds at its first look when `sent` came
+/// from outside after the run of a program that ignored signal `ignored`
+/// was over, with that process still held; and the program after it, which
+/// must find nothing.
+fn waits_for_the_next_program(ignored: i32, sent: &[i32]) -> Vec<i32> {
+    let inbox = Arc::new(SignalInbox::default());
+    let mut held = Vec::new();
+    let mut found = Vec::new();
+    for round in 0..3 {
+        let group = Arc::new(ThreadGroup::default());
+        group.set_process_inbox(Arc::clone(&inbox));
+        group.register(1, Arc::clone(&inbox));
+        inbox.serve(&group);
+        let mut state = ThreadState::default();
+        state.take_seat(inbox.tif(), state.signal_mask);
+        inbox.drain(&mut state);
+        group.drain_process(&mut state);
+        let taken: Vec<_> = state.pending.iter().map(|s| s.number).collect();
+        match round {
+            0 => assert_eq!(taken, Vec::<i32>::new()),
+            1 => found = taken,
+            _ => assert_eq!(taken, Vec::<i32>::new(), "after {sent:?}"),
+        }
+        if round == 0 {
+            let action = SignalAction {
+                handler: 1,
+                ..SignalAction::default()
+            };
+            group.set_action(ignored, action);
+            // While it runs, a signal it ignores is dropped.
+            inbox.send(ignored).unwrap();
+            assert_eq!(group.shared_pending(), 0);
+        }
+        group.stop(ExitStatus::Exited(0));
+        group.begin_exit(1);
+        group.exit_signals(1, &mut state);
+        // While it ends, with a thread left, SIGKILL is sent it no more.
+        if round == 0 {
+            inbox.send(9).unwrap();
+        }
+        group.unregister(1);
+        held.push(group);
+        if round == 0 {
+            for &number in sent {
+                inbox.send(number).unwrap();
             }
         }
+    }
+    found
+}
+/// A signal from outside that comes once a program's run is over waits for
+/// the session's next program, though something still holds the process
+/// that ended: SIGKILL, and one that program ignored, as one it did not.
+/// Stops and SIGCONT take each other away as they wait.
+#[test]
+fn a_signal_after_a_run_is_over_waits_for_the_next_program() {
+    assert_eq!(waits_for_the_next_program(10, &[15]), [15]);
+    assert_eq!(waits_for_the_next_program(10, &[2]), [2]);
+    assert_eq!(waits_for_the_next_program(10, &[19, 18, 19]), [19]);
+    assert_eq!(waits_for_the_next_program(10, &[18, 19, 18]), [18]);
+    // Those two were lost.
+    assert_eq!(waits_for_the_next_program(10, &[10]), [10]);
+    assert_eq!(waits_for_the_next_program(10, &[9]), [9]);
+}
+/// A process whose run is over, still held, and the session's inbox.
+fn over() -> (Arc<ThreadGroup>, Arc<SignalInbox>) {
+    let inbox = Arc::new(SignalInbox::default());
+    let group = Arc::new(ThreadGroup::default());
+    group.set_process_inbox(Arc::clone(&inbox));
+    group.register(1, Arc::clone(&inbox));
+    inbox.serve(&group);
+    let mut state = ThreadState::default();
+    state.take_seat(inbox.tif(), state.signal_mask);
+    group.stop(ExitStatus::Exited(0));
+    group.begin_exit(1);
+    group.exit_signals(1, &mut state);
+    group.unregister(1);
+    (group, inbox)
+}
+/// What the next program on `inbox` finds as it looks.
+fn next_finds(inbox: &Arc<SignalInbox>) -> Vec<i32> {
+    let group = Arc::new(ThreadGroup::default());
+    group.set_process_inbox(Arc::clone(inbox));
+    group.register(1, Arc::clone(inbox));
+    inbox.serve(&group);
+    let mut state = ThreadState::default();
+    state.take_seat(inbox.tif(), state.signal_mask);
+    inbox.drain(&mut state);
+    group.drain_process(&mut state);
+    state.pending.iter().map(|s| s.number).collect()
+}
+/// A signal from outside waits for a send to the process whose run is over
+/// that is under way, so what that send takes out of the inbox as it ends
+/// is not the later signal.
+#[test]
+fn a_send_under_way_does_not_take_a_later_signal_away() {
+    let (group, inbox) = over();
+    let sending = group.sending();
+    let (done, sent) = std::sync::mpsc::channel();
+    let later = Arc::clone(&inbox);
+    let sender = std::thread::spawn(move || done.send(later.send(2)).unwrap());
+    let short = std::time::Duration::from_millis(20);
+    assert!(sent.recv_timeout(short).is_err());
+    // What the send under way does last.
+    inbox.clear();
+    drop(sending);
+    let long = std::time::Duration::from_secs(20);
+    assert_eq!(sent.recv_timeout(long), Ok(Ok(())));
+    sender.join().unwrap();
+    assert_eq!(next_finds(&inbox), [2]);
+}
+/// A send that found the process whose run is over as the next program
+/// began reaches that program, once, at its next look.
+#[test]
+fn a_send_that_meets_the_next_programs_start_reaches_it() {
+    for number in [9, 15] {
+        let (old, inbox) = over();
+        let group = Arc::new(ThreadGroup::default());
+        group.set_process_inbox(Arc::clone(&inbox));
+        group.register(1, Arc::clone(&inbox));
+        inbox.serve(&group);
+        let mut state = ThreadState::default();
+        state.take_seat(inbox.tif(), state.signal_mask);
+        inbox.drain(&mut state);
+        group.drain_process(&mut state);
+        assert!(state.pending.is_empty());
+        old.send_outside(number).unwrap();
+        inbox.drain(&mut state);
+        group.drain_process(&mut state);
+        let taken: Vec<_> = state.pending.iter().map(|s| s.number).collect();
+        assert_eq!(taken, [number]);
+        state.pending.clear();
+        inbox.drain(&mut state);
+        group.drain_process(&mut state);
+        assert!(state.pending.is_empty());
     }
 }
 /// A thread that took the leader's number in an `execve` is still found by the

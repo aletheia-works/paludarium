@@ -855,6 +855,11 @@ impl ThreadGroup {
             members.values().all(|inbox| inbox.exits())
         }
     }
+    /// Whether the process has ended and its last thread is gone: nothing of
+    /// it is left to take a signal. Not while it ends, which leaves threads.
+    fn run_is_over(&self) -> bool {
+        self.status().is_some() && self.active_threads() == 0
+    }
     /// Whether signal `number` is sent to the process no more, as it exits
     /// (`prepare_signal`): a SIGKILL does not end it again, nor the stop for
     /// its exit a thread of it is in.
@@ -2213,6 +2218,17 @@ impl ThreadGroup {
             ..signals::PendingSignal::user(number, 0)
         };
         let sending = self.sending();
+        // Its run is over, though something still holds it: this is for the
+        // session's next program to decide, by its own actions. Only stops
+        // and SIGCONT take each other away, as they do when sent.
+        if self.run_is_over() {
+            match number {
+                18 => (19..=22).for_each(|stop| self.flush(stop)),
+                19..=22 => self.flush(18),
+                _ => {}
+            }
+            return self.inbox_of_process().send_pending(signal);
+        }
         match self.decide(&sending, &mut signal, Sent::Leader, false)? {
             Some(Fate::Goes) => return self.queue_process_signal(signal, Sent::Leader),
             Some(Fate::Ends) => self.inbox_of_process().clear(),
@@ -2684,6 +2700,14 @@ impl ThreadGroup {
             self.inbox_of_process().queued_elsewhere(number, sent);
         }
         timer
+    }
+    /// The thread is gone, as its end leaves the group.
+    #[cfg(test)]
+    pub(crate) fn unregister(&self, tid: u32) {
+        self.members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&tid);
     }
     pub(crate) fn register(&self, tid: u32, inbox: Arc<SignalInbox>) {
         inbox.attach(Arc::clone(&self.discards), self.signal_arrivals());

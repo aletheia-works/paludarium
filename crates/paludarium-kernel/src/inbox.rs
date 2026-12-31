@@ -262,17 +262,6 @@ impl SignalInbox {
         let group: Arc<dyn Served> = Arc::<crate::ThreadGroup>::clone(group);
         *self.process.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&group));
     }
-    /// The run of the process of `group` is over: [`Self::send`] sends to no
-    /// process until the next [`Self::serve`], and what it is given waits
-    /// here for the next program, though something still holds `group`. Not
-    /// for another group, whose run began meanwhile.
-    pub fn release(&self, group: &Arc<crate::ThreadGroup>) {
-        let mut process = self.process.lock().unwrap_or_else(PoisonError::into_inner);
-        let served = process.as_ref().map(std::sync::Weak::as_ptr);
-        if served.is_some_and(|served| std::ptr::addr_eq(served, Arc::as_ptr(group))) {
-            *process = None;
-        }
-    }
     /// Queues a signal that process `sender`, of real user ID `uid`, sent
     /// (`SI_USER`).
     pub(crate) fn send_from(&self, number: i32, sender: u32, uid: u32) -> Result<(), Errno> {

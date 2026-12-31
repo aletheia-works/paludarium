@@ -1101,7 +1101,7 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         inet_diag_device => ("inet-diag-device", "inet-diag-device", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
-        inet_lowat_peek => ("inet-lowat-peek", "inet-lowat-peek", root),
+        inet_peek_off => ("inet-peek-off", "inet-peek-off", root),
         inotify_calls => ("inotify-calls", "inotify"),
         inotify_close_order => ("inotify-close-order", "inotify"),
         inotify_content => ("inotify-content", "inotify"),

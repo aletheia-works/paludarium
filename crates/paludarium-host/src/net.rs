@@ -150,8 +150,6 @@ struct State {
     told: usize,
     told_at: u64,
     came: u64,
-    /// The most bytes that came at once, as far as it is told of.
-    largest: usize,
     /// The receive window's scale, and the size of the segments that come.
     scale: u8,
     segment: usize,
@@ -212,13 +210,6 @@ pub struct Stream {
 }
 
 impl State {
-    /// Whether little more can come before a read: seven eighths of the
-    /// buffer hold bytes, or the window a sender was told has no more than
-    /// a segment left, by the largest that came and at least 536 bytes.
-    fn nearly_full(&self) -> bool {
-        self.received.len() >= self.receive_limit - self.receive_limit / 8
-            || (self.segment != BUFFER && self.window_left() <= self.largest.max(536))
-    }
     /// What is left of the window the sender last heard of.
     fn window_left(&self) -> usize {
         let end = self.told_at + self.told as u64;
@@ -560,7 +551,6 @@ impl Stream {
                 told: 0,
                 told_at: 0,
                 came: 0,
-                largest: 0,
                 scale: 0,
                 segment: BUFFER,
                 shrink: None,
@@ -853,17 +843,6 @@ impl Stream {
         };
         (ready, s.phase())
     }
-    /// Whether a reader that waits for `low` bytes need wait no more: they
-    /// have come, or some have and little more can before a read, or the
-    /// input ended or the connection failed.
-    #[must_use]
-    pub fn holds(&self, low: usize) -> bool {
-        let s = self.lock();
-        let n = s.received.len();
-        s.received_end
-            || matches!(s.phase(), Phase::Failed(_))
-            || (n > 0 && (n >= low || s.nearly_full()))
-    }
     /// The bytes waiting to be read and waiting to be sent.
     #[must_use]
     pub fn queued(&self) -> (usize, usize) {
@@ -1064,7 +1043,6 @@ impl Stream {
             }
         }
         s.came += n as u64;
-        s.largest = s.largest.max(n);
         if n > 0 {
             s.arrivals += 1;
             // Read under the lock, so a later delivery's time is the

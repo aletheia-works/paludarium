@@ -332,6 +332,8 @@ impl Dentry {
     ///   it to hold takes [`PageCaches::setting_path`] around the use;
     /// - it tells nothing of the mount: whether the path is below the mount's
     ///   root still, and what is mounted above, is for the reader to find.
+    /// - a file on a mount below a detached copy of a tree (`open_tree`) whose
+    ///   descriptor was closed tells none, for good: no path leads there.
     ///
     /// So a reader looks up what is at the path and compares it with the file
     /// before it relies on the answer.

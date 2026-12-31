@@ -204,40 +204,18 @@ pub struct Files {
     /// The machine's `fs.protected_symlinks`
     /// ([`crate::permissions::may_follow_links`]).
     pub(crate) protected_symlinks: Arc<std::sync::atomic::AtomicI32>,
-    cwd: Arc<Mutex<Vec<u8>>>,
+    /// The working directory and the root with what goes with each
+    /// ([`FsStruct`]), which `CLONE_FS` shares.
+    fs_struct: Arc<Mutex<FsStruct>>,
+    /// The holds of the working directory and the root ([`FsHolds`]), shared
+    /// as they are, and let go of by a task that exits ([`Self::release_home`]).
+    fs_holds: Arc<Mutex<FsHolds>>,
     /// Held while a call sets the working directory or the root, each with
     /// its mount, hold and task, or copies or reads them together, as
     /// `fs->seq` is; shared with the cwd ([`Self::entering`]).
     entering: Arc<Mutex<()>>,
-    /// Whether the working directory is failfs's root ([`InFailfs`]);
-    /// shared with the cwd.
-    failfs: Arc<Mutex<InFailfs>>,
-    /// The working directory's hold on its file, as `fs->pwd` holds its
-    /// dentry; shared with the cwd.
-    home: Arc<Mutex<Option<crate::page_cache::Hold>>>,
-    /// The task of a working directory in its `/proc` directory, as the
-    /// dentry `fs->pwd` holds keeps its `struct pid`, so that nothing is
-    /// found from it once the task is gone, even when its ID is handed out
-    /// again; shared with the cwd.
-    cwd_task: Arc<Mutex<Option<crate::proc::Held>>>,
-    /// The task of a root in its `/proc` directory, as [`Self::cwd_task`]
-    /// is the working directory's: `fs->root` holds its `struct pid` too;
-    /// shared with the cwd.
-    root_task: Arc<Mutex<Option<crate::proc::Held>>>,
     /// Shared with the cwd: `CLONE_FS` shares both, as on Linux.
     umask: Arc<AtomicU32>,
-    /// The root `chroot` gave, `None` for the machine's: Linux's
-    /// `fs->root`, shared with the cwd.
-    root: Arc<Mutex<Option<Root>>>,
-    /// What keeps the root's mount in use, shared with the root, and let go
-    /// of with the working directory.
-    root_pin: Arc<Mutex<Option<paludarium_vfs::MountPin>>>,
-    /// The mounts the working directory and the root left, shared with
-    /// them ([`Left`]).
-    left: Arc<Mutex<Lefts>>,
-    /// The mounts the working directory and the root are on, shared with
-    /// them ([`OnMounts`]).
-    on: Arc<Mutex<OnMounts>>,
     /// The page caches of the files mapped shared, which `fs` keeps its
     /// files in step with; one for the whole machine.
     pub(crate) caches: Arc<crate::page_cache::PageCaches>,
@@ -658,17 +636,18 @@ impl Default for Files {
             slots: Arc::new(AtomicU32::new(Slots::FIRST)),
             nr_open: Arc::new(AtomicU32::new(crate::sysctl::NR_OPEN)),
             protected_symlinks: Arc::default(),
-            cwd: Arc::new(Mutex::new(b"/".to_vec())),
-            failfs: Arc::default(),
-            home: Arc::default(),
+            fs_struct: Arc::new(Mutex::new(FsStruct {
+                cwd: b"/".to_vec(),
+                failfs: InFailfs::default(),
+                cwd_task: None,
+                root_task: None,
+                root: None,
+                left: Lefts::default(),
+                on: OnMounts::default(),
+            })),
+            fs_holds: Arc::default(),
             entering: Arc::default(),
-            cwd_task: Arc::default(),
-            root_task: Arc::default(),
             umask: Arc::new(AtomicU32::new(0o022)),
-            root: Arc::default(),
-            root_pin: Arc::default(),
-            left: Arc::default(),
-            on: Arc::default(),
             caches,
             host: None,
             opener: Opener::default(),
@@ -678,7 +657,7 @@ impl Default for Files {
             link_counts: std::cell::RefCell::default(),
         };
         let unique = files.machine_fs().mount_unique(b"/");
-        *files.on.lock().unwrap_or_else(PoisonError::into_inner) = OnMounts {
+        files.fs_struct().on = OnMounts {
             cwd: unique,
             root: unique,
         };
@@ -722,6 +701,42 @@ struct Lefts {
     cwd: Option<Left>,
     root: Option<Left>,
 }
+/// The working directory and the root of the tasks that share them, with what
+/// goes with each: Linux's `fs_struct`, under one lock. Nothing is looked up
+/// with it locked but where a comment says so, and a root that a change takes
+/// out is dropped after.
+struct FsStruct {
+    /// The working directory, a path from the machine's root.
+    cwd: Vec<u8>,
+    /// Whether the working directory or the root is failfs's ([`InFailfs`]).
+    failfs: InFailfs,
+    /// The task of a working directory in its `/proc` directory, as the
+    /// dentry `fs->pwd` holds keeps its `struct pid`, so that nothing is
+    /// found from it once the task is gone, even when its ID is handed out
+    /// again.
+    cwd_task: Option<crate::proc::Held>,
+    /// The task of a root in its `/proc` directory, as `cwd_task` is the
+    /// working directory's: `fs->root` holds its `struct pid` too.
+    root_task: Option<crate::proc::Held>,
+    /// The root `chroot` gave, `None` for the machine's: Linux's `fs->root`.
+    root: Option<Root>,
+    /// The mounts the working directory and the root left ([`Left`]).
+    left: Lefts,
+    /// The mounts the working directory and the root are on ([`OnMounts`]).
+    on: OnMounts,
+}
+/// What the working directory and the root keep in use, apart from
+/// [`FsStruct`] as a task that exits lets go of its share of these alone, and
+/// under a lock of their own: one that a change takes out is dropped with it
+/// unlocked.
+#[derive(Default)]
+struct FsHolds {
+    /// The working directory's hold on its file, as `fs->pwd` holds its
+    /// dentry.
+    home: Option<crate::page_cache::Hold>,
+    /// What keeps the root's mount in use.
+    root_pin: Option<paludarium_vfs::MountPin>,
+}
 /// The unique IDs of the mounts the working directory and the root are
 /// on, taken where each was set, as Linux's `fs->pwd` and `fs->root` keep
 /// the mount with the directory: a mount put on top of one later does not
@@ -746,17 +761,13 @@ pub(crate) struct MountView {
 /// they last.
 #[derive(Clone, Default)]
 pub(crate) struct FilesView {
-    cwd: std::sync::Weak<Mutex<Vec<u8>>>,
-    failfs: std::sync::Weak<Mutex<InFailfs>>,
-    root: std::sync::Weak<Mutex<Option<Root>>>,
+    /// The working directory and the root with what goes with each.
+    fs_struct: std::sync::Weak<Mutex<FsStruct>>,
     /// The holds of the root and the working directory on their mounts,
     /// which a move of them takes along ([`Files::relocate`]).
-    root_pin: std::sync::Weak<Mutex<Option<paludarium_vfs::MountPin>>>,
-    left: std::sync::Weak<Mutex<Lefts>>,
-    on: std::sync::Weak<Mutex<OnMounts>>,
+    fs_holds: std::sync::Weak<Mutex<FsHolds>>,
     /// Held while the working directory changes with what goes with it.
     entering: std::sync::Weak<Mutex<()>>,
-    home: std::sync::Weak<Mutex<Option<crate::page_cache::Hold>>>,
     space: std::sync::Weak<Mutex<Space>>,
     umask: std::sync::Weak<AtomicU32>,
     fds: std::sync::Weak<Mutex<BTreeMap<u32, Descriptor>>>,
@@ -765,18 +776,25 @@ pub(crate) struct FilesView {
     table: u64,
 }
 impl FilesView {
+    /// What `read` takes from the working directory and the root, of one
+    /// moment. `None` once the process has ended.
+    fn read<T>(&self, read: impl FnOnce(&FsStruct) -> T) -> Option<T> {
+        let fs = self.fs_struct.upgrade()?;
+        let fs = fs.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(read(&fs))
+    }
     /// Whether the working directory it shows is still there.
     pub(crate) fn alive(&self) -> bool {
-        self.cwd.strong_count() > 0
+        self.fs_struct.strong_count() > 0
     }
     /// Whose descriptors these are, as [`Holder::of`] tells this
     /// process's: the file system its root sees.
     /// `None` once the process has ended.
     pub(crate) fn holder(&self) -> Option<Holder> {
         let space = self.space.upgrade()?;
-        let root = self.root.upgrade()?;
-        let fs = match &*root.lock().unwrap_or_else(PoisonError::into_inner) {
-            Some(root) => Arc::clone(&root.fs),
+        let root = self.read(|fs| fs.root.as_ref().map(|root| Arc::clone(&root.fs)))?;
+        let fs = match root {
+            Some(fs) => fs,
             None => Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine),
         };
         Some(Holder { fs })
@@ -784,49 +802,37 @@ impl FilesView {
     /// Whether the working directory, or with `root` the root, left its
     /// mount ([`Left`]).
     pub(crate) fn left(&self, root: bool) -> bool {
-        self.left.upgrade().is_some_and(|left| {
-            let left = left.lock().unwrap_or_else(PoisonError::into_inner);
+        self.read(|fs| {
             if root {
-                left.root.is_some()
+                fs.left.root.is_some()
             } else {
-                left.cwd.is_some()
+                fs.left.cwd.is_some()
             }
         })
+        .unwrap_or(false)
     }
     /// Whether the working directory is in failfs ([`InFailfs`]).
     pub(crate) fn cwd_in_failfs(&self) -> bool {
-        self.failfs
-            .upgrade()
-            .is_some_and(|failfs| failfs.lock().unwrap_or_else(PoisonError::into_inner).cwd)
+        self.read(|fs| fs.failfs.cwd).unwrap_or(false)
     }
     /// Whether the root is failfs's ([`InFailfs`]), which no mount of a
     /// namespace moves.
     pub(crate) fn root_in_failfs(&self) -> bool {
-        self.failfs
-            .upgrade()
-            .is_some_and(|failfs| failfs.lock().unwrap_or_else(PoisonError::into_inner).root)
+        self.read(|fs| fs.failfs.root).unwrap_or(false)
     }
     pub(crate) fn cwd(&self) -> Option<Vec<u8>> {
-        let cwd = self.cwd.upgrade()?;
-        Some(cwd.lock().unwrap_or_else(PoisonError::into_inner).clone())
+        self.read(|fs| fs.cwd.clone())
     }
     /// The unique IDs of the mounts the root and the working directory are
     /// on ([`OnMounts`]).
     fn on_mounts(&self) -> (Option<u64>, Option<u64>) {
-        self.on.upgrade().map_or((None, None), |on| {
-            let on = on.lock().unwrap_or_else(PoisonError::into_inner);
-            (on.root, on.cwd)
-        })
+        self.read(|fs| (fs.on.root, fs.on.cwd))
+            .unwrap_or((None, None))
     }
     /// The root, a path from the machine's root (`/` unless `chroot`
     /// moved it).
     pub(crate) fn root(&self) -> Option<Vec<u8>> {
-        let root = self.root.upgrade()?;
-        let root = root.lock().unwrap_or_else(PoisonError::into_inner);
-        Some(
-            root.as_ref()
-                .map_or_else(|| b"/".to_vec(), |root| root.path.clone()),
-        )
+        self.read(|fs| (fs.root.as_ref()).map_or_else(|| b"/".to_vec(), |root| root.path.clone()))
     }
     /// The filesystem of its mount namespace and its root in it, for
     /// `/proc/<pid>/mountinfo` and `mounts`, which an open keeps to list
@@ -834,8 +840,7 @@ impl FilesView {
     /// `mounts_open_common` takes the `mnt_namespace` and the root).
     pub(crate) fn mount_view(&self) -> Option<MountView> {
         let space = self.space.upgrade()?;
-        let root = self.root.upgrade()?;
-        let root = root.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let root = self.read(|fs| fs.root.clone())?;
         let space = space.lock().unwrap_or_else(PoisonError::into_inner);
         let table = Arc::clone(space.namespaced.table());
         let (fs, root) = match root {
@@ -946,14 +951,14 @@ impl FilesView {
         cwd: &[u8],
         how: Relocation,
     ) {
-        let (Some(space), Some(root_cell), Some(cwd_cell), Some(entering)) = (
+        let (Some(space), Some(cell), Some(entering)) = (
             self.space.upgrade(),
-            self.root.upgrade(),
-            self.cwd.upgrade(),
+            self.fs_struct.upgrade(),
             self.entering.upgrade(),
         ) else {
             return;
         };
+        let locked = || cell.lock().unwrap_or_else(PoisonError::into_inner);
         // A call of another thread reads the working directory and the mount
         // it is on together ([`Files::current_cwd`]).
         let _entering = entering.lock().unwrap_or_else(PoisonError::into_inner);
@@ -975,38 +980,38 @@ impl FilesView {
         let root_on = (how == Relocation::Pivot && !failfs_root)
             .then(|| machine.mount_unique(&root))
             .flatten();
-        if let Some(pin) = self.root_pin.upgrade().filter(|_| !stays && !failfs_root) {
-            *pin.lock().unwrap_or_else(PoisonError::into_inner) =
-                machine.held_mount(&root, true).map(|mount| mount.pin());
-        }
-        if !failfs_root {
-            *root_cell.lock().unwrap_or_else(PoisonError::into_inner) =
-                (root != b"/").then(|| Root {
-                    path: root,
-                    fs: Arc::clone(&fs),
-                });
-        }
-        if let Some(home) = self.home.upgrade().filter(|_| !stays) {
-            let hold = caches.hold(&*machine, cwd);
-            let last = std::mem::replace(
-                &mut *home.lock().unwrap_or_else(PoisonError::into_inner),
-                hold,
-            );
+        let holds = self.fs_holds.upgrade().filter(|_| !stays);
+        if let Some(holds) = holds.as_ref().filter(|_| !failfs_root) {
+            let pin = machine.held_mount(&root, true).map(|mount| mount.pin());
+            let mut holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
+            let last = std::mem::replace(&mut holds.root_pin, pin);
+            drop(holds);
             drop(last);
         }
-        let was = std::mem::replace(
-            &mut *cwd_cell.lock().unwrap_or_else(PoisonError::into_inner),
-            cwd.to_vec(),
-        );
+        if !failfs_root {
+            let new = (root != b"/").then(|| Root {
+                path: root,
+                fs: Arc::clone(&fs),
+            });
+            let last = std::mem::replace(&mut locked().root, new);
+            drop(last);
+        }
+        if let Some(holds) = &holds {
+            let hold = caches.hold(&*machine, cwd);
+            let mut holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
+            let last = std::mem::replace(&mut holds.home, hold);
+            drop(holds);
+            drop(last);
+        }
+        let was = std::mem::replace(&mut locked().cwd, cwd.to_vec());
         // `pivot_root` puts the old root's users on the new root's mount;
         // a move or an unmount leaves each on the mount it was on.
-        if how == Relocation::Pivot
-            && let Some(on) = self.on.upgrade()
-        {
-            let mut on = on.lock().unwrap_or_else(PoisonError::into_inner);
-            on.root = root_on;
-            if was != cwd {
-                on.cwd = machine.mount_unique(cwd);
+        if how == Relocation::Pivot {
+            let on_cwd = (was != cwd).then(|| machine.mount_unique(cwd));
+            let mut fs = locked();
+            fs.on.root = root_on;
+            if let Some(on_cwd) = on_cwd {
+                fs.on.cwd = on_cwd;
             }
         }
     }
@@ -1135,7 +1140,7 @@ impl Files {
                         .table(),
                     table,
                 )
-            }) && seen.insert(v.root.as_ptr().addr())
+            }) && seen.insert(v.fs_struct.as_ptr().addr())
         });
         let mut paths = Vec::with_capacity(views.len() * 2);
         let mut mounts = Vec::with_capacity(views.len() * 2);
@@ -1203,11 +1208,10 @@ impl Files {
                 view.space.upgrade(),
                 view.root(),
                 view.cwd(),
-                view.left.upgrade(),
+                view.read(|fs| fs.left.clone()),
             ) else {
                 continue;
             };
-            let left = left.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let (theirs, namespaced) = {
                 let space = space.lock().unwrap_or_else(PoisonError::into_inner);
                 (Arc::clone(&space.machine), Arc::clone(&space.namespaced))
@@ -1249,14 +1253,9 @@ impl Files {
     /// This process's files as [`FilesView`] shows them to others.
     pub(crate) fn view(&self) -> FilesView {
         FilesView {
-            cwd: Arc::downgrade(&self.cwd),
-            failfs: Arc::downgrade(&self.failfs),
-            root: Arc::downgrade(&self.root),
-            root_pin: Arc::downgrade(&self.root_pin),
-            left: Arc::downgrade(&self.left),
-            on: Arc::downgrade(&self.on),
+            fs_struct: Arc::downgrade(&self.fs_struct),
+            fs_holds: Arc::downgrade(&self.fs_holds),
             entering: Arc::downgrade(&self.entering),
-            home: Arc::downgrade(&self.home),
             space: Arc::downgrade(&self.space),
             umask: Arc::downgrade(&self.umask),
             fds: Arc::downgrade(&self.fds),
@@ -1266,7 +1265,7 @@ impl Files {
     /// What [`Self::view`] holds, to tell when it changes.
     pub(crate) fn identity(&self) -> [usize; 3] {
         [
-            Arc::as_ptr(&self.cwd).addr(),
+            Arc::as_ptr(&self.fs_struct).addr(),
             Arc::as_ptr(&self.umask).addr(),
             Arc::as_ptr(&self.fds).addr(),
         ]
@@ -1302,8 +1301,8 @@ impl Files {
             .mount_namespace_ended(u64::from(crate::namespaces::FIRST_MOUNT_INODE));
         *self.space.lock().unwrap_or_else(PoisonError::into_inner) =
             Space::new(fs, Arc::clone(&self.first_mounts), &self.caches);
-        *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.put_root(None);
+        self.put_root_pin(None);
     }
     /// The filesystem as this process sees it: from its root.
     pub(crate) fn fs(&self) -> Walks {
@@ -1315,10 +1314,7 @@ impl Files {
     /// The root of the running call's paths ([`Starts`]), none for the
     /// machine's.
     fn current_root(&self) -> Option<Root> {
-        let now = || {
-            let root = self.root.lock().unwrap_or_else(PoisonError::into_inner);
-            root.clone()
-        };
+        let now = || self.fs_struct().root.clone();
         if !self.starts.running {
             return now();
         }
@@ -1338,18 +1334,13 @@ impl Files {
             // All of one moment: what changes them holds this lock, a
             // `pivot_root` too ([`FilesView::relocate`]).
             let _entering = self.entering();
-            let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
-            let path = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
+            let fs = self.fs_struct();
             Cwd {
-                path: path.clone(),
-                on: self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd,
-                left: left.cwd.clone(),
-                task: self
-                    .cwd_task
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-                in_failfs: self.cwd_in_failfs(),
+                path: fs.cwd.clone(),
+                on: fs.on.cwd,
+                left: fs.left.cwd.clone(),
+                task: fs.cwd_task.clone(),
+                in_failfs: fs.failfs.cwd,
             }
         };
         if self.starts.running {
@@ -1385,10 +1376,7 @@ impl Files {
     }
     /// The mount the root of the running call's paths left ([`Starts`]).
     fn root_left(&self) -> Option<Left> {
-        let now = || {
-            let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
-            left.root.clone()
-        };
+        let now = || self.fs_struct().left.root.clone();
         if !self.starts.running {
             return now();
         }
@@ -1460,15 +1448,12 @@ impl Files {
     /// directory become its root, as `copy_mnt_ns` sets `fs->root` and
     /// `fs->pwd`, which takes the process out of a `chroot` too.
     pub(crate) fn set_empty_mount_table(&self, table: Arc<paludarium_vfs::MountTable>) {
-        *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        *self
-            .root_task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Lefts::default();
-        *self.cwd.lock().unwrap_or_else(PoisonError::into_inner) = b"/".to_vec();
-        *self.failfs.lock().unwrap_or_else(PoisonError::into_inner) = InFailfs::default();
+        self.put_root(None);
+        self.put_root_pin(None);
+        self.set_root_task(None);
+        self.fs_struct().left = Lefts::default();
+        self.fs_struct().cwd = b"/".to_vec();
+        self.fs_struct().failfs = InFailfs::default();
         self.starts_changed();
         self.set_mount_table(table);
     }
@@ -1480,11 +1465,7 @@ impl Files {
         let _setting = self.caches.setting_path();
         let _entering = self.entering();
         // Each stays out of the copy of the mount it left.
-        let left = self
-            .left
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let left = self.fs_struct().left.clone();
         {
             let mut space = self.space.lock().unwrap_or_else(PoisonError::into_inner);
             let lower = Arc::clone(&space.lower);
@@ -1496,47 +1477,42 @@ impl Files {
             let _ = self.enter_failfs_root();
         } else if root == b"/" {
             let machine = self.machine_fs();
-            self.on.lock().unwrap_or_else(PoisonError::into_inner).root =
-                machine.mount_unique(&root);
-            // One that a `chroot` to it holds is now the copy's.
-            let mut pin = self.root_pin.lock().unwrap_or_else(PoisonError::into_inner);
-            if pin.is_some() {
+            let on = machine.mount_unique(&root);
+            self.fs_struct().on.root = on;
+            // One that a `chroot` to it holds is now the copy's. The mount is
+            // looked up with the holds locked, as nothing else may set the
+            // root's between the look and the change.
+            let mut holds = self.fs_holds();
+            if holds.root_pin.is_some() {
                 let copy = machine.held_mount(&root, true).map(|mount| mount.pin());
-                let last = std::mem::replace(&mut *pin, copy);
-                drop(pin);
+                let last = std::mem::replace(&mut holds.root_pin, copy);
+                drop(holds);
                 drop(last);
             }
         } else {
             let _ = self.set_root(root);
         }
-        let cwd = self
-            .cwd
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let cwd = self.fs_struct().cwd.clone();
         // One in failfs stays there: failfs is in no mount namespace.
         if !self.cwd_in_failfs() {
-            let on = self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd;
+            let on = self.fs_struct().on.cwd;
             let copy = on.and_then(|on| table.copy_of(on));
             let held = self
+                .fs_holds()
                 .home
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
                 .map(crate::page_cache::Hold::copy);
             self.change_directory(cwd);
             // On the copy of the mount it was on, whatever covers that: the
             // same file, which now keeps that copy in use.
             if let Some(copy) = copy {
-                self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd = Some(copy.unique());
-                let last = std::mem::replace(
-                    &mut *self.home.lock().unwrap_or_else(PoisonError::into_inner),
-                    held.map(|held| held.on_mount(copy)),
-                );
+                self.fs_struct().on.cwd = Some(copy.unique());
+                let held = held.map(|held| held.on_mount(copy));
+                let last = std::mem::replace(&mut self.fs_holds().home, held);
                 drop(last);
             }
         }
-        *self.left.lock().unwrap_or_else(PoisonError::into_inner) = left;
+        self.fs_struct().left = left;
     }
     /// Where the walk of `path`, as the current call read it, goes on from
     /// a magic link on the way (`/proc/self/fd/3/name`): the length of the
@@ -1640,32 +1616,67 @@ impl Files {
     fn entering(&self) -> std::sync::MutexGuard<'_, ()> {
         self.entering.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// Makes `root` the root, alone: the last one is let go of with nothing
+    /// locked.
+    fn put_root(&self, root: Option<Root>) {
+        let last = std::mem::replace(&mut self.fs_struct().root, root);
+        drop(last);
+    }
+    /// Keeps the root's mount in use by `pin`, alone: the last hold is let go
+    /// of with nothing locked.
+    fn put_root_pin(&self, pin: Option<paludarium_vfs::MountPin>) {
+        let last = std::mem::replace(&mut self.fs_holds().root_pin, pin);
+        drop(last);
+    }
+    /// The holds of the working directory and the root, locked ([`FsHolds`]).
+    fn fs_holds(&self) -> std::sync::MutexGuard<'_, FsHolds> {
+        self.fs_holds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The working directory and the root, locked ([`FsStruct`]).
+    fn fs_struct(&self) -> std::sync::MutexGuard<'_, FsStruct> {
+        self.fs_struct
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
     /// The unique number of the mount that the root keeps in use.
     #[cfg(test)]
     pub(crate) fn root_keeps(&self) -> Option<u64> {
-        let pin = self.root_pin.lock().unwrap_or_else(PoisonError::into_inner);
-        pin.as_ref().map(paludarium_vfs::MountPin::unique)
+        let holds = self.fs_holds();
+        holds
+            .root_pin
+            .as_ref()
+            .map(paludarium_vfs::MountPin::unique)
     }
     /// Makes the directory at the resolved `path` the root, for every task
     /// that shares it (`set_fs_root`); `EINVAL` where the filesystem cannot
     /// keep to one.
     pub(crate) fn set_root(&self, path: Vec<u8>) -> Result<(), Errno> {
+        self.set_root_back(path, false)
+    }
+    /// [`Self::set_root`], and with `back` the root is in the mount it is on
+    /// again ([`Left`]), which is seen together with the new root.
+    fn set_root_back(&self, path: Vec<u8>, back: bool) -> Result<(), Errno> {
         let machine = self.machine_fs();
         let pin = machine.held_mount(&path, true).map(|mount| mount.pin());
-        self.on.lock().unwrap_or_else(PoisonError::into_inner).root = machine.mount_unique(&path);
+        let on = machine.mount_unique(&path);
+        self.fs_struct().on.root = on;
         let root = if path == b"/" {
             None
         } else {
             let fs = machine.rooted(&path).ok_or(Errno::EINVAL)?;
             Some(Root { path, fs })
         };
-        *self.root.lock().unwrap_or_else(PoisonError::into_inner) = root;
+        let last = {
+            let mut fs = self.fs_struct();
+            if back {
+                fs.left.root = None;
+            }
+            std::mem::replace(&mut fs.root, root)
+        };
+        drop(last);
         self.starts_changed();
-        *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = pin;
-        self.failfs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .root = false;
+        self.put_root_pin(pin);
+        self.fs_struct().failfs.root = false;
         Ok(())
     }
     /// Makes failfs's root the root, for every task that shares it, as
@@ -1674,30 +1685,21 @@ impl Files {
     /// on no mount of the namespace.
     fn enter_failfs_root(&self) -> Result<(), Errno> {
         let fs = self.machine_fs().failfs_rooted().ok_or(Errno::EINVAL)?;
-        self.on.lock().unwrap_or_else(PoisonError::into_inner).root = None;
-        *self.root.lock().unwrap_or_else(PoisonError::into_inner) = Some(Root {
+        self.fs_struct().on.root = None;
+        self.put_root(Some(Root {
             path: b"/".to_vec(),
             fs,
-        });
+        }));
         self.starts_changed();
-        *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        self.left
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .root = None;
-        self.failfs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .root = true;
+        self.put_root_pin(None);
+        self.fs_struct().left.root = None;
+        self.fs_struct().failfs.root = true;
         self.set_root_task(None);
         Ok(())
     }
     /// Whether the root is failfs's ([`InFailfs`]).
     pub(crate) fn root_in_failfs(&self) -> bool {
-        self.failfs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .root
+        self.fs_struct().failfs.root
     }
     pub(crate) fn set_current_directory(&mut self, path: &[u8]) -> Result<(), Errno> {
         let caches = Arc::clone(&self.caches);
@@ -1727,30 +1729,23 @@ impl Files {
         let home = self.caches.hold(&**self.fs().whole(), &path);
         let mount = on.or_else(|| self.machine_fs().mount_unique(&path));
         let root = self.root();
-        // Locked as [`Renaming::apply`] locks them.
-        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
-        left.cwd = if let Some(Some(out)) = out {
+        let mut locked = self.fs_struct();
+        let fs = &mut *locked;
+        fs.left.cwd = if let Some(Some(out)) = out {
             Some(out)
-        } else if out.is_none() && left.cwd.is_some() && below(&path, &cwd).is_some() {
-            left.cwd.take()
-        } else if left.root.is_some() && below(&path, &root).is_some() {
-            left.root.clone()
+        } else if out.is_none() && fs.left.cwd.is_some() && below(&path, &fs.cwd).is_some() {
+            fs.left.cwd.take()
+        } else if fs.left.root.is_some() && below(&path, &root).is_some() {
+            fs.left.root.clone()
         } else {
             None
         };
-        *cwd = path;
+        fs.cwd = path;
         self.starts_changed();
-        self.failfs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cwd = false;
-        self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd = mount;
-        drop((cwd, left));
-        let last = std::mem::replace(
-            &mut *self.home.lock().unwrap_or_else(PoisonError::into_inner),
-            home,
-        );
+        fs.failfs.cwd = false;
+        fs.on.cwd = mount;
+        drop(locked);
+        let last = std::mem::replace(&mut self.fs_holds().home, home);
         drop(last);
     }
     /// [`Self::change_directory_out`] with the directory's task
@@ -1771,31 +1766,19 @@ impl Files {
     /// task and mount are let go of ([`InFailfs`]).
     fn enter_failfs_cwd(&self) {
         let _entering = self.entering();
-        // Locked as [`Self::change_directory_out`] locks them.
-        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
-        let cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
-        left.cwd = None;
+        let mut fs = self.fs_struct();
+        fs.left.cwd = None;
         self.starts_changed();
-        self.failfs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cwd = true;
-        self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd = None;
-        drop((cwd, left));
-        let last = self
-            .home
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        fs.failfs.cwd = true;
+        fs.on.cwd = None;
+        drop(fs);
+        let last = self.fs_holds().home.take();
         drop(last);
         self.set_cwd_task(None);
     }
     /// Whether the working directory is in failfs ([`InFailfs`]).
     pub(crate) fn cwd_in_failfs(&self) -> bool {
-        self.failfs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cwd
+        self.fs_struct().failfs.cwd
     }
     /// The working directory, a path from the machine's root, for a call
     /// that takes it as its file (`AT_EMPTY_PATH` with `AT_FDCWD`):
@@ -1827,8 +1810,8 @@ impl Files {
     /// The file the working directory holds.
     #[cfg(test)]
     pub(crate) fn held_home(&self) -> Option<(u64, u64)> {
-        let home = self.home.lock().unwrap_or_else(PoisonError::into_inner);
-        home.as_ref().map(crate::page_cache::Hold::key)
+        let holds = self.fs_holds();
+        holds.home.as_ref().map(crate::page_cache::Hold::key)
     }
     /// What the mappings of the ELF interpreter at `path` keep: a hold on
     /// its file, as each of Linux's mappings holds its file (`vm_file`).
@@ -1839,53 +1822,44 @@ impl Files {
     /// Keeps `task` as the task of the working directory, which is in its
     /// `/proc` directory, or none.
     fn set_cwd_task(&self, task: Option<crate::proc::Held>) {
-        *self.cwd_task.lock().unwrap_or_else(PoisonError::into_inner) = task;
+        let last = std::mem::replace(&mut self.fs_struct().cwd_task, task);
+        drop(last);
     }
     /// Whether the working directory is in the `/proc` directory of a task
     /// that is gone.
     fn cwd_task_gone(&self) -> bool {
-        self.cwd_task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(crate::proc::Held::gone)
+        let task = self.fs_struct().cwd_task.clone();
+        task.as_ref().is_some_and(crate::proc::Held::gone)
     }
     /// Keeps `task` as the task of the root, which is in its `/proc`
     /// directory, or none.
     fn set_root_task(&self, task: Option<crate::proc::Held>) {
-        *self
-            .root_task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = task;
+        let last = std::mem::replace(&mut self.fs_struct().root_task, task);
+        drop(last);
     }
     /// The task of the root, which is in its `/proc` directory, or none.
     fn root_task(&self) -> Option<crate::proc::Held> {
-        self.root_task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.fs_struct().root_task.clone()
     }
     /// Whether the working directory is the `/proc` directory of a process
     /// or a thread that is gone ([`unlinked_with_task`]): `getcwd` finds it
     /// unlinked (`ENOENT`).
     fn cwd_unlinked(&self) -> bool {
-        self.cwd_task_gone()
-            && below_task(&self.cwd.lock().unwrap_or_else(PoisonError::into_inner))
-                .is_some_and(|below| unlinked_with_task(&below))
+        if !self.cwd_task_gone() {
+            return false;
+        }
+        let cwd = self.fs_struct().cwd.clone();
+        below_task(&cwd).is_some_and(|below| unlinked_with_task(&below))
     }
     /// Whether the root is the `/proc` directory of a task that is gone.
     fn root_task_gone(&self) -> bool {
-        self.root_task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(crate::proc::Held::gone)
+        let task = self.root_task();
+        task.as_ref().is_some_and(crate::proc::Held::gone)
     }
     /// Lets go of the working directory, as an exiting task's `exit_fs`
     /// does: the last task sharing it ends its hold on the directory.
     pub(crate) fn release_home(&mut self) {
-        self.home = Arc::default();
-        self.root_pin = Arc::default();
+        self.fs_holds = Arc::default();
     }
     /// An exiting task's `exit_task_namespaces`: it no longer sees the
     /// files through its mount namespace's table, which the tasks that
@@ -2635,16 +2609,13 @@ impl Files {
             }
             // All of one moment, as [`Self::current_cwd`] takes it.
             let _entering = self.entering();
-            let now = self
-                .root
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+            let fs = self.fs_struct();
             // The call keeps its root through another thread's `chroot`, whose
             // mount that is not.
-            if now.is_some_and(|now| now.path == root) {
-                started = self.on.lock().unwrap_or_else(PoisonError::into_inner).root;
+            if fs.root.as_ref().is_some_and(|now| now.path == root) {
+                started = fs.on.root;
             }
+            drop(fs);
             (root.clone(), self.root_task(), true)
         } else if p.is_empty() || dir as i32 != -100 {
             let Ok(d) = self.starting_descriptor(dir) else {
@@ -2839,36 +2810,25 @@ impl Files {
     /// Whether another thread shares the working directory and umask
     /// (`CLONE_FS`), as Linux's `fs_struct` counts its users.
     pub(crate) fn shares_fs(&self) -> bool {
-        Arc::strong_count(&self.cwd) > 1
+        Arc::strong_count(&self.fs_struct) > 1
     }
     /// Whether the root is not the mount namespace's, as Linux's
     /// `current_chrooted` finds it.
     pub(crate) fn chrooted(&self) -> bool {
         // Failfs's root is a `Root` of `/` ([`Self::enter_failfs_root`]).
-        let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
-        left.root.is_some()
-            || self
-                .root
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some()
+        let fs = self.fs_struct();
+        fs.left.root.is_some() || fs.root.is_some()
     }
     /// Entering a mount namespace: the working directory is its root, as
     /// Linux's `mntns_install` sets it.
     pub(crate) fn enter_root(&self) {
         let _setting = self.caches.setting_path();
         let _entering = self.entering();
-        *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.put_root(None);
         self.starts_changed();
-        self.failfs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .root = false;
-        *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        self.left
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .root = None;
+        self.fs_struct().failfs.root = false;
+        self.put_root_pin(None);
+        self.fs_struct().left.root = None;
         self.change_directory(b"/".to_vec());
         self.set_cwd_task(None);
         self.set_root_task(None);
@@ -2924,56 +2884,26 @@ impl Files {
             let _setting = self.caches.setting_path();
             let _entering = self.entering();
             child.entering = Arc::default();
-            child.cwd = Arc::new(Mutex::new(
-                self.cwd
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-            ));
-            child.failfs = Arc::new(Mutex::new(
-                *self.failfs.lock().unwrap_or_else(PoisonError::into_inner),
-            ));
-            child.home = Arc::new(Mutex::new(
-                self.home
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
-                    .map(crate::page_cache::Hold::copy),
-            ));
-            child.cwd_task = Arc::new(Mutex::new(
-                self.cwd_task
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-            ));
-            child.root_task = Arc::new(Mutex::new(
-                self.root_task
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-            ));
+            child.fs_struct = Arc::new(Mutex::new({
+                let fs = self.fs_struct();
+                FsStruct {
+                    cwd: fs.cwd.clone(),
+                    failfs: fs.failfs,
+                    cwd_task: fs.cwd_task.clone(),
+                    root_task: fs.root_task.clone(),
+                    root: fs.root.clone(),
+                    left: fs.left.clone(),
+                    on: fs.on,
+                }
+            }));
+            child.fs_holds = Arc::new(Mutex::new({
+                let holds = self.fs_holds();
+                FsHolds {
+                    home: holds.home.as_ref().map(crate::page_cache::Hold::copy),
+                    root_pin: holds.root_pin.clone(),
+                }
+            }));
             child.umask = Arc::new(AtomicU32::new(self.umask.load(Ordering::SeqCst)));
-            child.root = Arc::new(Mutex::new(
-                self.root
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-            ));
-            child.root_pin = Arc::new(Mutex::new(
-                self.root_pin
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-            ));
-            child.left = Arc::new(Mutex::new(
-                self.left
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-            ));
-            child.on = Arc::new(Mutex::new(
-                *self.on.lock().unwrap_or_else(PoisonError::into_inner),
-            ));
             child.space = Arc::new(Mutex::new(
                 self.space
                     .lock()
@@ -12076,12 +12006,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Ok(p.len() as u64);
             }
             let cwd = c.files.cwd_path()?;
-            let left = c
-                .files
-                .left
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+            let left = c.files.fs_struct().left.clone();
             // Below failfs's root no directory is: the walk up ends at the
             // namespace's root, unreachable.
             let shown = if c.files.root_in_failfs() {
@@ -20031,32 +19956,34 @@ impl Renaming {
     /// files and mounts they are on stay the same.
     pub(crate) fn apply(self) {
         for (view, moves) in &self.views {
-            let (Some(space), Some(root), Some(cwd), Some(left)) = (
-                view.space.upgrade(),
-                view.root.upgrade(),
-                view.cwd.upgrade(),
-                view.left.upgrade(),
-            ) else {
+            let (Some(space), Some(cell)) = (view.space.upgrade(), view.fs_struct.upgrade()) else {
                 continue;
             };
-            let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
-            follow(
-                &mut cwd.lock().unwrap_or_else(PoisonError::into_inner),
-                &mut left.cwd,
-                moves,
-            );
-            let Some(mut at) = view.root() else {
-                continue;
-            };
-            if !follow(&mut at, &mut left.root, moves) {
-                continue;
-            }
+            // No mount namespace is entered meanwhile: the caller keeps the
+            // paths from being set ([`crate::page_cache::PageCaches::moving_paths`]).
             let machine = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
-            if at == b"/" {
-                *root.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            } else if let Some(fs) = machine.rooted(&at) {
-                *root.lock().unwrap_or_else(PoisonError::into_inner) = Some(Root { path: at, fs });
+            // The working directory, the root and what each left are of one
+            // moment for a reader, from the first change to the last.
+            let mut locked = cell.lock().unwrap_or_else(PoisonError::into_inner);
+            let fs = &mut *locked;
+            follow(&mut fs.cwd, &mut fs.left.cwd, moves);
+            let mut at = (fs.root.as_ref()).map_or_else(|| b"/".to_vec(), |root| root.path.clone());
+            if !follow(&mut at, &mut fs.left.root, moves) {
+                continue;
             }
+            let last = if at == b"/" {
+                fs.root.take()
+            } else if let Some(rooted) = machine.rooted(&at) {
+                fs.root.replace(Root {
+                    path: at,
+                    fs: rooted,
+                })
+            } else {
+                None
+            };
+            // The old root is let go of with nothing locked.
+            drop(locked);
+            drop(last);
         }
     }
 }
@@ -20438,12 +20365,8 @@ fn enter_root(c: &mut Context<'_>, p: &Route) -> Result<u64, Errno> {
     };
     let task = held_task(c, &root);
     let _entering = c.files.entering();
-    // The new root and its cleared mark are seen together, locked as
-    // [`Renaming::apply`] locks them.
-    let mut left = c.files.left.lock().unwrap_or_else(PoisonError::into_inner);
-    c.files.set_root(root.into_shown())?;
-    left.root = None;
-    drop(left);
+    // The new root and its cleared mark are seen together.
+    c.files.set_root_back(root.into_shown(), true)?;
     c.files.set_root_task(task);
     Ok(0)
 }

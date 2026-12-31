@@ -74,6 +74,8 @@ mod dev_limits_tests;
 mod dev_mounts_tests;
 mod devices;
 #[cfg(test)]
+mod devpts_mount_tests;
+#[cfg(test)]
 mod devpts_remount_tests;
 mod dnotify;
 #[cfg(test)]

@@ -376,8 +376,9 @@ impl Target {
             }
             Self::Generated { path, follow, .. } => {
                 let entry = crate::devices::entry(&super::dev_followed(path, *follow));
+                let target = super::dev_followed(path, *follow);
                 c.files
-                    .dev_nodes
+                    .nodes_of(&target)
                     .with_xattrs(entry.ok_or(Errno::EOPNOTSUPP)?, f)
             }
         }

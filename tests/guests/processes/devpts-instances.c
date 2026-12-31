@@ -1,0 +1,367 @@
+/* New devpts file systems: each mount is an instance with terminals and
+   numbers of its own. What a mount of one shows (its options, its directory,
+   its ptmx), the numbers its terminals take, what a second instance and the
+   machine's own see of them, its options, a mount that is in use, copies of
+   the mounts, and a ptmx device beside one. All of it is in a mount namespace
+   of its own, on directories of this program's, so it needs CAP_SYS_ADMIN and
+   leaves the machine's /dev as it is. Each result is 0 or the errno. */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/vfs.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int failed(long r) { return r < 0 ? errno : 0; }
+static char base[] = "/tmp/devpts-instances-XXXXXX";
+static const char *at(const char *name) {
+    static char buf[8][256];
+    static int n;
+    char *b = buf[n++ % 8];
+    snprintf(b, 256, "%s/%s", base, name);
+    return b;
+}
+/* The names in a directory, in order, or its errno. */
+static void names(const char *label, const char *path) {
+    char found[32][32];
+    int n = 0;
+    DIR *d = opendir(path);
+    printf("%s names:", label);
+    if (!d) {
+        printf(" errno=%d\n", errno);
+        return;
+    }
+    for (struct dirent *e; n < 32 && (e = readdir(d));) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        int to = n++;
+        for (; to > 0 && strcmp(found[to - 1], e->d_name) > 0; to--) strcpy(found[to], found[to - 1]);
+        snprintf(found[to], sizeof found[to], "%s", e->d_name);
+    }
+    closedir(d);
+    for (int i = 0; i < n; i++) printf(" %s", found[i]);
+    printf("%s\n", n ? "" : " none");
+}
+/* How many names the machine's own /dev/pts has. */
+static int own_count(void) {
+    int n = 0;
+    DIR *d = opendir("/dev/pts");
+    while (d && readdir(d)) n++;
+    if (d) closedir(d);
+    return n;
+}
+static void node(const char *label, const char *path) {
+    struct stat st;
+    int s = failed(stat(path, &st));
+    printf("%s stat=%d", label, s);
+    if (!s)
+        printf(" mode=%o uid=%d gid=%d ino=%ld nlink=%d rdev=%d:%d", st.st_mode, (int)st.st_uid, (int)st.st_gid,
+               (long)st.st_ino, (int)st.st_nlink, (int)major(st.st_rdev), (int)minor(st.st_rdev));
+    printf("\n");
+}
+/* The mount at a place of this program's: its root, flags, type, source and
+   the file system's options. */
+static void shown(const char *name) {
+    char line[1024], found[1024] = "";
+    const char *place = at(name);
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        char root[256], where[256], flags[128];
+        char *kind = strstr(line, " - ");
+        if (sscanf(line, "%*d %*d %*s %255s %255s %127s", root, where, flags) != 3 || !kind) continue;
+        if (strcmp(where, place)) continue;
+        kind[strcspn(kind, "\n")] = 0;
+        snprintf(found, sizeof found, "root=%s flags=%s%s", root, flags, kind);
+    }
+    if (f) fclose(f);
+    printf("%s mountinfo: %s\n", name, *found ? found : "none");
+}
+/* Opens a ptmx and unlocks its terminal: the descriptor, and the number told. */
+static int master(const char *label, const char *path) {
+    int fd = open(path, O_RDWR | O_NOCTTY), zero = 0, n = -1;
+    printf("%s open=%d", label, failed(fd));
+    if (fd >= 0) {
+        ioctl(fd, TIOCSPTLCK, &zero);
+        printf(" number=%d", ioctl(fd, TIOCGPTN, &n) ? -errno : n);
+    }
+    printf("\n");
+    return fd;
+}
+/* Where TIOCGPTPEER opens a master's terminal, by the name of the descriptor. */
+static void peer(const char *label, int fd) {
+    int slave = ioctl(fd, 0x5441, O_RDWR | O_NOCTTY);
+    printf("%s peer=%d", label, failed(slave));
+    if (slave >= 0) {
+        char link[64], name[256];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", slave);
+        ssize_t len = readlink(link, name, sizeof name - 1);
+        name[len < 0 ? 0 : len] = 0;
+        printf(" name=%s", !strncmp(name, base, strlen(base)) ? name + strlen(base) : name);
+        close(slave);
+    }
+    printf("\n");
+}
+static int devpts(const char *name, unsigned long flags, const char *options) {
+    int r = failed(mount("devpts", at(name), "devpts", flags, options));
+    printf("mount %s flags=%lx options=%s: %d\n", name, flags, options ? options : "none", r);
+    return r;
+}
+static void unmount(const char *name, int flags) {
+    printf("umount %s flags=%d: %d\n", name, flags, failed(umount2(at(name), flags)));
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) {
+        printf("namespace: %d\n", errno);
+        return 1;
+    }
+    if (!mkdtemp(base)) return 2;
+    const char *directories[] = {"a", "b", "c", "o", "n", "n/pts", "t"};
+    for (int i = 0; i < 7; i++)
+        if (mkdir(at(directories[i]), 0755)) return 2;
+    close(open(at("file"), O_WRONLY | O_CREAT, 0600));
+
+    /* A new instance: what it shows before it has a terminal. */
+    int own = own_count();
+    devpts("a", 0, NULL);
+    shown("a");
+    node("a", at("a"));
+    node("a/ptmx", at("a/ptmx"));
+    names("a", at("a"));
+    struct statfs fs;
+    int s = failed(statfs(at("a"), &fs));
+    printf("a statfs=%d type=%lx bsize=%ld namelen=%ld\n", s, s ? 0L : (long)fs.f_type, s ? 0L : (long)fs.f_bsize,
+           s ? 0L : (long)fs.f_namelen);
+    struct stat mine, machine;
+    if (!stat(at("a"), &mine) && !stat("/dev/pts", &machine))
+        printf("a is the machine's: %d\n", mine.st_dev == machine.st_dev);
+
+    /* Its terminals take its own numbers, and the machine's sees none of them. */
+    int a0 = master("a first", at("a/ptmx"));
+    int a1 = master("a second", at("a/ptmx"));
+    names("a", at("a"));
+    node("a/0", at("a/0"));
+    peer("a first", a0);
+    printf("the machine's has more names: %d\n", own_count() - own);
+    int slave = open(at("a/1"), O_RDWR | O_NOCTTY);
+    printf("a/1 open=%d", failed(slave));
+    printf(" written=%d", failed(write(slave, "x", 1)));
+    char byte = 0;
+    int got = failed(read(a1, &byte, 1));
+    printf(" read by its master=%d %c\n", got, byte ? byte : '-');
+    close(slave);
+
+    /* A second instance starts at 0 again, with another terminal. */
+    devpts("b", 0, NULL);
+    names("b", at("b"));
+    int b0 = master("b first", at("b/ptmx"));
+    names("b", at("b"));
+    struct stat first, second;
+    if (!stat(at("a/0"), &first) && !stat(at("b/0"), &second))
+        printf("a/0 and b/0: one device=%d one file system=%d one inode=%d\n", first.st_rdev == second.st_rdev,
+               first.st_dev == second.st_dev, first.st_ino == second.st_ino);
+    peer("b first", b0);
+    /* The number freed is the next one given. */
+    close(a0);
+    names("a after a close", at("a"));
+    a0 = master("a again", at("a/ptmx"));
+
+    /* A bind of an instance is that instance. */
+    printf("bind a on c=%d\n", failed(mount(at("a"), at("c"), NULL, MS_BIND, NULL)));
+    names("c", at("c"));
+    shown("c");
+    int c2 = master("c", at("c/ptmx"));
+    peer("c", c2);
+    names("a", at("a"));
+    close(c2);
+    unmount("c", 0);
+
+    /* In use while a terminal of it is open; detached, the master goes on. */
+    unmount("b", 0);
+    unmount("b", MNT_DETACH);
+    names("b", at("b"));
+    int n = -1;
+    printf("b detached number=%d", ioctl(b0, TIOCGPTN, &n) ? -errno : n);
+    printf(" written=%d\n", failed(write(b0, "x", 1)));
+    peer("b detached", b0);
+    close(b0);
+    /* One without a terminal open is not. */
+    devpts("b", 0, NULL);
+    unmount("b", 0);
+
+    /* The options. */
+    devpts("o", 0, "newinstance,mode=600,ptmxmode=666,gid=5,max=2");
+    shown("o");
+    node("o/ptmx", at("o/ptmx"));
+    int o0 = master("o first", at("o/ptmx"));
+    int o1 = master("o second", at("o/ptmx"));
+    int o2 = master("o third", at("o/ptmx"));
+    node("o/0", at("o/0"));
+    close(o2);
+    printf("remount o=%d\n", failed(mount("devpts", at("o"), "devpts", MS_REMOUNT, "mode=620,max=3")));
+    shown("o");
+    node("o/ptmx", at("o/ptmx"));
+    node("o/0", at("o/0"));
+    o2 = master("o third", at("o/ptmx"));
+    node("o/2", at("o/2"));
+    close(o0);
+    close(o1);
+    close(o2);
+    unmount("o", 0);
+    const char *options[] = {"uid=7,gid=8", "mode=1777", "ptmxmode=7777", "max=0", "max=-1", "bogus", "mode=9", "gid=x", "newinstance=1", ""};
+    for (int i = 0; i < 10; i++) {
+        if (devpts("o", 0, options[i])) continue;
+        shown("o");
+        int fd = master("o", at("o/ptmx"));
+        if (fd >= 0) node("o/0", at("o/0"));
+        close(fd);
+        unmount("o", 0);
+    }
+    const unsigned long flags[] = {MS_RDONLY, MS_NOSUID | MS_NOEXEC | MS_NODEV, MS_NOATIME};
+    for (int i = 0; i < 3; i++) {
+        if (devpts("o", flags[i], NULL)) continue;
+        shown("o");
+        int fd = master("o", at("o/ptmx"));
+        close(fd);
+        unmount("o", 0);
+    }
+    /* Where it cannot be mounted, and what cannot be made in it. */
+    printf("mount on a file=%d\n", failed(mount("devpts", at("file"), "devpts", 0, NULL)));
+    printf("mount on nothing=%d\n", failed(mount("devpts", at("none"), "devpts", 0, NULL)));
+    /* Not mkdir and a new regular file: Linux master answers them otherwise
+       than 7.4 (48bcdb86d9ff), and unit tests have master's answers. */
+    printf("in a: mknod=%d", failed(mknod(at("a/node"), S_IFCHR | 0600, makedev(1, 3))));
+    printf(" unlink ptmx=%d", failed(unlink(at("a/ptmx"))));
+    printf(" unlink 0=%d", failed(unlink(at("a/0"))));
+    printf(" rename=%d", failed(rename(at("a/0"), at("a/9"))));
+    printf(" chmod ptmx=%d", failed(chmod(at("a/ptmx"), 0666)));
+    printf(" chown 0=%d\n", failed(chown(at("a/0"), 1, 1)));
+    node("a/ptmx", at("a/ptmx"));
+    node("a/0", at("a/0"));
+
+    /* The ptmx of a devtmpfs looks for the devpts on pts beside it. */
+    printf("devtmpfs on n=%d\n", failed(mount("none", at("n"), "devtmpfs", 0, NULL)));
+    int lone = master("n/ptmx without pts", at("n/ptmx"));
+    close(lone);
+    printf("bind a on n/pts=%d\n", failed(mount(at("a"), at("n/pts"), NULL, MS_BIND, NULL)));
+    int beside = master("n/ptmx beside a", at("n/ptmx"));
+    peer("n/ptmx beside a", beside);
+    names("a", at("a"));
+    close(beside);
+    unmount("n/pts", 0);
+
+    /* Copies of the mounts have the same instance: open_tree's, and a new
+       mount namespace's. */
+    printf("tmpfs on t=%d", failed(mount("none", at("t"), "tmpfs", 0, NULL)));
+    printf(" mkdir=%d", failed(mkdir(at("t/pts"), 0755)));
+    printf(" bind a=%d\n", failed(mount(at("a"), at("t/pts"), NULL, MS_BIND, NULL)));
+    for (int recursive = 0; recursive < 2; recursive++) {
+        int tree = (int)syscall(SYS_open_tree, AT_FDCWD, at("t"), 1 | (recursive ? 0x8000 : 0));
+        printf("open_tree recursive=%d errno=%d", recursive, failed(tree));
+        int fd = openat(tree, "pts/ptmx", O_RDWR | O_NOCTTY);
+        printf(" pts/ptmx=%d", failed(fd));
+        int zero = 0;
+        n = -1;
+        ioctl(fd, TIOCSPTLCK, &zero);
+        if (fd >= 0) printf(" number=%d", ioctl(fd, TIOCGPTN, &n) ? -errno : n);
+        printf("\n");
+        names("a with the copy's terminal", at("a"));
+        close(fd);
+        close(tree);
+    }
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        printf("child unshare=%d\n", failed(unshare(CLONE_NEWNS)));
+        int fd = master("child a", at("a/ptmx"));
+        names("child a", at("a"));
+        unmount("t/pts", 0);
+        printf("child umount a with its terminal open=%d\n", failed(umount2(at("a"), 0)));
+        close(fd);
+        printf("child umount a=%d\n", failed(umount2(at("a"), 0)));
+        names("child a", at("a"));
+        _exit(0);
+    }
+    int status;
+    waitpid(child, &status, 0);
+    printf("child status=%x\n", status);
+    names("a after the child", at("a"));
+
+    /* What a Landlock domain says of a terminal of the instance, opened by
+       its name and by its master, with its rule on each of these places. */
+    const char *ruled[] = {NULL, at("a"), base, "/dev/pts", "/dev"};
+    const char *called[] = {"nothing", "the instance", "the directory above it", "/dev/pts", "/dev"};
+    for (int i = 0; i < 5; i++) {
+        fflush(stdout);
+        child = fork();
+        if (child == 0) {
+            unsigned long long handled = 1ull << 1 | 1ull << 2 | 1ull << 15;
+            struct __attribute__((packed)) {
+                unsigned long long access;
+                int fd;
+            } rule = {handled, ruled[i] ? open(ruled[i], O_PATH | O_CLOEXEC) : -1};
+            int n = -1, rules = (int)syscall(SYS_landlock_create_ruleset, &handled, sizeof handled, 0);
+            char name[300];
+            ioctl(a1, TIOCGPTN, &n);
+            snprintf(name, sizeof name, "%s/%d", at("a"), n);
+            printf("landlock rule on %s: ruleset=%d", called[i], failed(rules));
+            if (ruled[i]) printf(" rule=%d", failed(syscall(SYS_landlock_add_rule, rules, 1, &rule, 0)));
+            printf(" no_new_privs=%d", failed(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)));
+            printf(" restrict=%d", failed(syscall(SYS_landlock_restrict_self, rules, 0)));
+            printf(" by its name=%d", failed(open(name, O_RDWR | O_NOCTTY)));
+            printf(" by its master=%d\n", failed(ioctl(a1, 0x5441, O_RDWR | O_NOCTTY)));
+            _exit(0);
+        }
+        waitpid(child, &status, 0);
+        printf("landlock status=%x\n", status);
+    }
+
+    /* In a user namespace of its own. */
+    fflush(stdout);
+    child = fork();
+    if (child == 0) {
+        printf("userns=%d", failed(unshare(CLONE_NEWUSER | CLONE_NEWNS)));
+        const char *files[] = {"/proc/self/setgroups", "/proc/self/uid_map", "/proc/self/gid_map"};
+        const char *texts[] = {"deny", "0 0 1", "0 0 1"};
+        for (int i = 0; i < 3; i++) {
+            int fd = open(files[i], O_WRONLY);
+            printf(" %d", failed(write(fd, texts[i], strlen(texts[i]))));
+            close(fd);
+        }
+        printf("\n");
+        devpts("b", 0, NULL);
+        shown("b");
+        int fd = master("userns b", at("b/ptmx"));
+        node("b/0", at("b/0"));
+        close(fd);
+        devpts("o", 0, "gid=5");
+        int old = master("userns a", at("a/ptmx"));
+        close(old);
+        _exit(0);
+    }
+    waitpid(child, &status, 0);
+    printf("userns status=%x\n", status);
+
+    close(a0);
+    close(a1);
+    names("a", at("a"));
+    unmount("t/pts", 0);
+    unmount("t", 0);
+    unmount("a", 0);
+    unmount("n", 0);
+    printf("unlink file=%d\n", failed(unlink(at("file"))));
+    const char *last[] = {"n/pts", "n", "t", "o", "c", "b", "a", ""};
+    for (int i = 0; i < 8; i++) printf("rmdir %s=%d\n", last[i], failed(rmdir(at(last[i]))));
+    return 0;
+}

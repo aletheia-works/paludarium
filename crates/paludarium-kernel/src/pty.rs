@@ -19,7 +19,7 @@ use crate::syscalls::Context;
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, wake_key};
 use paludarium_types::{Errno, GuestAddr};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 const EINTR: Errno = Errno(4);
@@ -1287,6 +1287,21 @@ impl State {
 
 /// One devpts instance: the pairs by number.
 pub(crate) struct Devpts {
+    /// Which one it is: 0 the machine's own on `/dev/pts`, another number
+    /// one `mount` made ([`crate::devices::pts_root`]). No two ever have
+    /// one number, so a path of one that is gone names none.
+    made: u64,
+    /// In the machine's own: those `mount` made, by number, for as long as
+    /// a mount or an open terminal keeps one, and the number of the last.
+    others: Mutex<(u64, BTreeMap<u64, Weak<Devpts>>)>,
+    /// What `chmod`, `chown` and `utimensat` changed of the directory and
+    /// the `ptmx` of one `mount` made. The machine's own are in
+    /// [`crate::files::Files::dev_nodes`].
+    nodes: Arc<crate::devices::Changes>,
+    /// In the machine's own: whether `mount` ever made one.
+    ever: AtomicBool,
+    /// The device of one `mount` made ([`Self::device`]).
+    device: std::sync::atomic::AtomicU64,
     options: Mutex<MountOptions>,
     terminals: Mutex<BTreeMap<u32, Weak<Terminal>>>,
     /// Linux's `redirect`: the terminal file `TIOCCONS` gave the console's
@@ -1296,6 +1311,11 @@ pub(crate) struct Devpts {
 impl Default for Devpts {
     fn default() -> Self {
         Self {
+            made: 0,
+            others: Mutex::default(),
+            nodes: Arc::default(),
+            ever: AtomicBool::new(false),
+            device: std::sync::atomic::AtomicU64::new(0),
             options: Mutex::new(MountOptions::from_start_up()),
             terminals: Mutex::default(),
             redirect: Mutex::default(),
@@ -1303,6 +1323,70 @@ impl Default for Devpts {
     }
 }
 impl Devpts {
+    /// A new devpts with `options` (`devpts_fill_super`), `self` being the
+    /// machine's own: one with terminals and numbers of its own, whose
+    /// `ptmx` has the options' mode.
+    pub(crate) fn another(&self, options: MountOptions) -> Arc<Self> {
+        let mut others = self.others.lock().unwrap_or_else(PoisonError::into_inner);
+        others.1.retain(|_, other| other.strong_count() != 0);
+        others.0 += 1;
+        self.ever.store(true, Ordering::Relaxed);
+        let new = Arc::new(Self {
+            made: others.0,
+            options: Mutex::new(options),
+            ..Self::default()
+        });
+        let ptmx = crate::devices::Entry::Ptmx { devpts: true };
+        new.nodes
+            .change(ptmx, Some(options.ptmx_mode), None, None, None);
+        others.1.insert(new.made, Arc::downgrade(&new));
+        new
+    }
+    /// The devpts a path the kernel has for a file is in
+    /// ([`crate::devices::pts_made`]), `this` being the machine's own:
+    /// that one for a path in `/dev/pts`, and none for one of a devpts that
+    /// is gone.
+    pub(crate) fn at(this: &Arc<Self>, path: &[u8]) -> Option<Arc<Self>> {
+        match crate::devices::pts_made(path) {
+            None => Some(Arc::clone(this)),
+            Some((made, _)) => {
+                let others = this.others.lock().unwrap_or_else(PoisonError::into_inner);
+                others.1.get(&made)?.upgrade()
+            }
+        }
+    }
+    /// Whether no devpts `mount` made is left, `self` being the machine's
+    /// own.
+    fn alone(&self) -> bool {
+        // Most machines never make one: no lock for them.
+        if !self.ever.load(Ordering::Relaxed) {
+            return true;
+        }
+        let others = self.others.lock().unwrap_or_else(PoisonError::into_inner);
+        others.1.values().all(|other| other.strong_count() == 0)
+    }
+    /// Its root as the kernel names it ([`crate::devices::pts_root`]).
+    pub(crate) fn root(&self) -> Vec<u8> {
+        crate::devices::pts_root(self.made)
+    }
+    /// The device of its superblock, which its mount gave it: 0 for the
+    /// machine's own, whose device the mount table has.
+    pub(crate) fn device(&self) -> u64 {
+        self.device.load(Ordering::Relaxed)
+    }
+    /// Notes the device its mount gave it, once, as it is mounted.
+    pub(crate) fn mounted(&self, device: u64) {
+        self.device.store(device, Ordering::Relaxed);
+    }
+    /// What keeps the changes of its directory and its `ptmx`: `own`, the
+    /// machine's, for the machine's own devpts.
+    pub(crate) fn nodes(&self, own: &Arc<crate::devices::Changes>) -> Arc<crate::devices::Changes> {
+        Arc::clone(if self.made == 0 { own } else { &self.nodes })
+    }
+    /// The one a mount keeps ([`Self::kept`]).
+    pub(crate) fn of(kept: &paludarium_vfs::Kept) -> Option<Arc<Self>> {
+        Arc::clone(&kept.0).downcast().ok()
+    }
     fn options(&self) -> MountOptions {
         *self.options.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1431,9 +1515,9 @@ struct Attributes {
     named: bool,
 }
 impl SlaveNode {
-    /// That of the slave `/dev/pts/<index>` names.
-    pub(crate) fn named(c: &Context<'_>, index: u32) -> Result<Arc<Self>, Errno> {
-        let terminal = c.files.devpts.named(index).ok_or(Errno::ENOENT)?;
+    /// That of the slave `path` names, `<index>` in its devpts.
+    pub(crate) fn named(c: &Context<'_>, path: &[u8], index: u32) -> Result<Arc<Self>, Errno> {
+        let terminal = devpts_at(c, path)?.named(index).ok_or(Errno::ENOENT)?;
         Ok(Arc::clone(&terminal.node))
     }
     fn attributes(&self) -> MutexGuard<'_, Attributes> {
@@ -1665,8 +1749,8 @@ pub(crate) fn ptmx_stat(devpts: bool) -> FileStat {
 }
 /// The `stat` of `/dev/pts/<index>`, or `ENOENT` when no open master has
 /// that number.
-pub(crate) fn slave_stat(c: &Context<'_>, index: u32) -> Result<FileStat, Errno> {
-    Ok(SlaveNode::named(c, index)?.stat())
+pub(crate) fn slave_stat(c: &Context<'_>, path: &[u8], index: u32) -> Result<FileStat, Errno> {
+    Ok(SlaveNode::named(c, path, index)?.stat())
 }
 /// `chmod`, `chown` or `utimensat` of `/dev/pts/<index>` by its path: the
 /// slave's permission bits (the low 12 of `mode`), owner, group and
@@ -1674,13 +1758,14 @@ pub(crate) fn slave_stat(c: &Context<'_>, index: u32) -> Result<FileStat, Errno>
 /// set them; `None` leaves one as it is.
 pub(crate) fn set_slave(
     c: &Context<'_>,
+    path: &[u8],
     index: u32,
     mode: Option<u32>,
     uid: Option<u32>,
     gid: Option<u32>,
     mtime_ns: Option<i128>,
 ) -> Result<(), Errno> {
-    SlaveNode::named(c, index)?.change(mode, uid, gid, mtime_ns);
+    SlaveNode::named(c, path, index)?.change(mode, uid, gid, mtime_ns);
     Ok(())
 }
 
@@ -1694,6 +1779,11 @@ pub(crate) struct Master {
     /// Where that node is, when it was opened through a mount other than
     /// the kernel's own: the slave's directory is found from there.
     place: Option<Vec<u8>>,
+    /// The devpts its terminal is of, which stays for as long as it is
+    /// open, with no mount of it left too.
+    devpts: Arc<Devpts>,
+    /// It was opened by that devpts's own `ptmx`, not by `/dev/ptmx`.
+    own: bool,
 }
 impl Drop for Master {
     /// `pty_close` of the master: the slave hangs up, its name goes, and
@@ -1739,30 +1829,48 @@ impl Slave {
     }
 }
 
-/// Opens `/dev/ptmx`, or with `devpts` `/dev/pts/ptmx`: a new pair, whose
-/// locked slave's number `TIOCGPTN` gives. With `place`, `ptmx` is at that
-/// path in another mount, and devtmpfs's needs a devpts beside it there
+/// Opens `/dev/ptmx`, or with `own` a devpts's own `ptmx`, which the kernel
+/// has at that path: a new pair of that devpts, whose locked slave's number
+/// `TIOCGPTN` gives. With `place`, `ptmx` is at that path in another mount,
+/// and devtmpfs's needs a devpts beside it there, whose the pair is
 /// (`devpts_acquire`, [`paludarium_vfs::NamespacedFs::devpts_of`]).
+/// `/dev/ptmx` where the kernel has it opens a pair of the devpts on
+/// `/dev/pts`, the machine's own when it finds none.
 pub(crate) fn open_master(
     c: &mut Context<'_>,
     flags: u32,
-    devpts: bool,
+    own: Option<&[u8]>,
     place: Option<Vec<u8>>,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
-    if !devpts && let Some(place) = &place {
-        c.files.namespaced().devpts_of(place, false)?;
-    }
+    let beside = |kept: Option<paludarium_vfs::Kept>| kept.as_ref().and_then(Devpts::of);
+    let found = match (own, &place) {
+        (Some(path), _) => Some(devpts_at(c, path)?),
+        (None, Some(place)) => beside(c.files.namespaced().devpts_of(place, false)?.1),
+        // No walk while the machine has no devpts but its own.
+        (None, None) if !c.files.devpts.alone() => {
+            let there = c.files.namespaced().devpts_of(b"/dev/ptmx", false);
+            there.ok().and_then(|(_, kept)| beside(kept))
+        }
+        (None, None) => None,
+    };
+    let devpts = found.unwrap_or_else(|| Arc::clone(&c.files.devpts));
     let creds = &c.process.credentials;
     let owner = (creds.fsuid, creds.fsgid);
-    let terminal = c
-        .files
-        .devpts
-        .create(&c.files.readiness, c.processes, owner)?;
+    let terminal = devpts.create(&c.files.readiness, c.processes, owner)?;
+    let entry = crate::devices::Entry::Ptmx {
+        devpts: own.is_some(),
+    };
+    let nodes = match own {
+        Some(_) => devpts.nodes(&c.files.dev_nodes),
+        None => Arc::clone(&c.files.dev_nodes),
+    };
     Ok(Arc::new(Master {
         terminal,
         flags: AtomicU32::new(flags & (3 | NONBLOCK)),
-        node: crate::devices::Node::new(crate::devices::Entry::Ptmx { devpts }, &c.files.dev_nodes),
+        node: crate::devices::Node::new(entry, &nodes),
         place,
+        devpts,
+        own: own.is_some(),
     }))
 }
 
@@ -1815,13 +1923,20 @@ fn open_slave(
     Ok(slave)
 }
 
-/// Opens `/dev/pts/<index>` (`ENOENT` when no open master has the number).
+/// The devpts the kernel's `path` is in ([`Devpts::at`]): `ENOENT` for one
+/// that is gone.
+fn devpts_at(c: &Context<'_>, path: &[u8]) -> Result<Arc<Devpts>, Errno> {
+    Devpts::at(&c.files.devpts, path).ok_or(Errno::ENOENT)
+}
+/// Opens `<index>` of the devpts `path` is in (`ENOENT` when no open master
+/// has the number).
 pub(crate) fn open_named(
     c: &mut Context<'_>,
+    path: &[u8],
     index: u32,
     flags: u32,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
-    let terminal = c.files.devpts.named(index).ok_or(Errno::ENOENT)?;
+    let terminal = devpts_at(c, path)?.named(index).ok_or(Errno::ENOENT)?;
     Ok(open_slave(c, &terminal, flags, false)?)
 }
 
@@ -2642,15 +2757,27 @@ fn terminal_ioctl(
             let fd = c.files.reserve(c.group.nofile())?;
             // The slave in the devpts the master finds now, by the mount it
             // was opened through (`devpts_mntget`).
-            let place = match side {
-                Side::Master(master) => master.place.as_deref(),
-                Side::Slave(_) => None,
+            let (place, root) = match side {
+                Side::Master(master) => (master.place.as_deref(), master.devpts.root()),
+                Side::Slave(_) => (None, crate::devices::pts_root(0)),
             };
+            // A master opened by the `ptmx` of a devpts `mount` made is in
+            // that devpts wherever its mount is; one no place shows any
+            // more names its slave from its own root. Not for a thread in a
+            // Landlock domain, which is refused as before: what Linux
+            // answers it there is not measured.
+            let free = c.process.credentials.landlock == Default::default();
+            let own = free
+                && matches!(side, Side::Master(master) if master.own && master.devpts.made != 0);
             let devpts = place
-                .map(|place| c.files.namespaced().devpts_of(place, true))
+                .map(|place| match c.files.namespaced().devpts_of(place, true) {
+                    Ok((dir, _)) => Ok(dir),
+                    Err(_) if own => Ok(Vec::new()),
+                    Err(e) => Err(e),
+                })
                 .transpose()
                 .inspect_err(|_| c.files.unreserve(fd))?;
-            let path = format!("/dev/pts/{}", terminal.index).into_bytes();
+            let path = [&root[..], format!("/{}", terminal.index).as_bytes()].concat();
             let shown =
                 devpts.map(|dir| [&dir[..], format!("/{}", terminal.index).as_bytes()].concat());
             let place = shown.as_deref().unwrap_or(&path);
@@ -2664,7 +2791,7 @@ fn terminal_ioctl(
                     let keeps = descriptor
                         .keeps
                         .clone()
-                        .filter(|pin| pin.mount().kernels_root() == Some(&b"/dev/pts"[..]));
+                        .filter(|pin| pin.mount().kernels_root() == Some(&root[..]));
                     crate::files::fill_peer(c, fd, (slave, rights), (path, shown), keeps, flags);
                     Ok(u64::from(fd))
                 }

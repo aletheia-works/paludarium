@@ -2955,7 +2955,7 @@ kernel.
   both; with all that it shows of the poll's for input after two wake-ups for
   a stop or a start of the output, or one for that and one for bytes. With `IORING_POLL_ADD_MULTI` it posts a
   completion with `IORING_CQE_F_MORE` for the events there and then for each
-  wake-up that does not pass it by, those before its task work runs as one, until the queue has no
+  wake-up that does not pass it by, those before its task work runs as one (with all that the file shows of the poll's events then), until the queue has no
   room. A file without `poll` completes at once (`EINVAL` without the
   events). `IORING_OP_POLL_REMOVE` ends the latest poll of a `user_data`
   with `ECANCELED` (`ENOENT` for none, `EALREADY` for one whose task work is
@@ -4097,6 +4097,24 @@ kernel.
   opened and written to all the same; on a `nodev` one the slaves and
   `/dev/pts/ptmx` open with `EACCES`. A `/proc` or `/dev` remounted
   read-only refuses such changes to its own files too.
+
+- `mount` of type `devpts` makes a new devpts each time, with or without
+  `newinstance`, as Linux 7.4 does: a file system with terminals and numbers
+  of its own, from 0, that the machine's `/dev/pts` and other mounts of the
+  type do not show. It takes the options a remount takes, with the same
+  defaults (`mode=600,ptmxmode=000`), and needs `CAP_SYS_ADMIN` in the
+  caller's user namespace, so it can be mounted in a user namespace of the
+  caller's own (`EINVAL` there for a `uid` or `gid` the namespace does not
+  map). Its `ptmx` opens a terminal of it, and so does the `ptmx` of a
+  devtmpfs that has it on `pts` beside it. Bind mounts of it, and the copies
+  `open_tree` and a new mount namespace make, show the same terminals; a
+  remount of any of them changes that devpts alone. `umount2` of it while a
+  terminal of it is open is `EBUSY`; detached with `MNT_DETACH`, it stays for
+  as long as a terminal of it is open, and a master opened by its `ptmx`
+  still opens its slave with `TIOCGPTPEER`. A Landlock domain is asked for
+  its terminals where it is mounted, by their names and by `TIOCGPTPEER`
+  alike: a rule on `/dev` or on the machine's `/dev/pts` allows nothing in
+  it.
 
 - `mount` of type `sysfs`, and `fsopen("sysfs")`, mount the sysfs of the
   caller's network namespace, with the same files as `/sys`. They need

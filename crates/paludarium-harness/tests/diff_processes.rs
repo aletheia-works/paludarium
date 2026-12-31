@@ -998,6 +998,8 @@ mod linux {
         deadline_moves_two => ("deadline-moves-two", "deadline-moves", root),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
         dev_mounts => ("dev-mounts", "dev-mounts", root),
+        // Mounts devpts file systems in a mount namespace of its own.
+        devpts_instances => ("devpts-instances", "devpts-instances", root),
         // Mounts in a user namespace of its own, whose maps take root's number.
         dir_in_tree => ("dir-in-tree", "dir-in-tree", root),
         // Mounts a tmpfs and a devtmpfs in a namespace it makes, and makes and

@@ -122,8 +122,8 @@ impl Listed for MountTable {
 }
 impl Numbers {
     /// The last mount of the superblock with the device minor `minor` is
-    /// freed (`deactivate_super`): the hook hears of it before the device is
-    /// free for another.
+    /// freed (`deactivate_super`), once no file system context keeps it
+    /// either: the hook hears of it before the device is free for another.
     fn superblock_gone(&self, minor: u64) {
         let hook = lock(&self.superblocks).clone();
         if let Some(hook) = hook {

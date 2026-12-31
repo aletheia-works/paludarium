@@ -2457,8 +2457,15 @@ still follow 7.0 and are moving to master
   file systems and bind mounts, and mounts sysfs and the kernel's own
   devtmpfs again;
   any other type is `ENODEV`, as from a kernel without it, for `fsopen`
-  too. That includes a new devpts, which Linux mounts as an instance with
-  terminals of its own (in progress). A proc file system may be mounted, or moved
+  too. `mount` makes a new devpts as well, but `fsopen("devpts")` is
+  `ENODEV` (in progress; Linux makes one). In a devpts `mount` made, a new
+  directory or regular file is `EOPNOTSUPP`, as Linux master answers, where
+  Linux 7.4 answers `EPERM` and `EACCES`; and once its mount is moved or
+  covered by another file system, the terminal `TIOCGPTPEER` opens is named
+  from the devpts's root (`/0`), where Linux names it where the mount is
+  now (not measured). A thread in a Landlock domain gets `ENOENT` from
+  `TIOCGPTPEER` once the master's mount is detached, where what Linux
+  answers is not measured. A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks
   before them pass, any other mount on or a move of the generated `/proc` or
   `/dev` (or a file in them, but for `/dev/shm`, the names root made in
@@ -2616,7 +2623,8 @@ still follow 7.0 and are moving to master
   The terminal that `TIOCGPTPEER` opens does so where its master was opened by a
   `ptmx` in a devpts, but not by `/dev/ptmx` or by a `ptmx` that is mounted
   alone. Once the master's mount is moved, detached or covered by another file
-  system, `TIOCGPTPEER` is `ENOENT`, where Linux opens the terminal. A mount on
+  system, `TIOCGPTPEER` is `ENOENT`, where Linux opens the terminal (but
+  for a devpts `mount` made, which opens it). A mount on
   a terminal's name can still be unmounted by that name once the terminal's
   master is closed, where on Linux the name is gone (`umount2` is `ENOENT`) and
   the devpts below stays in use (`EBUSY`). These are being implemented.

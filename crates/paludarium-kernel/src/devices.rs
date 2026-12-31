@@ -78,9 +78,42 @@ fn inode(entry: Entry) -> u64 {
         .position(|&(_, e)| e == entry)
         .map_or(DIRECTORY_INODE, |i| i as u64 + 2)
 }
+/// Where the machine's own devpts is.
+const PTS: &[u8] = b"/dev/pts";
+/// The root of the devpts file system `mount` made as the one with the
+/// number `made` (0 is the machine's own, `/dev/pts`), as the kernel names
+/// it: a path no program can name, since a name it gives ends at its first
+/// NUL, and a name the kernel walks may only start with one
+/// ([`paludarium_vfs::normalize_path`]). The files of that file system are
+/// below it, by their names.
+pub(crate) fn pts_root(made: u64) -> Vec<u8> {
+    match made {
+        0 => PTS.to_vec(),
+        made => [PTS, b"/\0", made.to_string().as_bytes()].concat(),
+    }
+}
+/// The number of the devpts `mount` made that `path` is in
+/// ([`pts_root`]), and its path from that file system's root (none for the
+/// root itself); `None` for a path anywhere else, the machine's own
+/// `/dev/pts` too.
+pub(crate) fn pts_made(path: &[u8]) -> Option<(u64, &[u8])> {
+    let named = path.strip_prefix(PTS)?.strip_prefix(b"/\0")?;
+    let digits = named.iter().take_while(|b| b.is_ascii_digit()).count();
+    let rest = &named[digits..];
+    if !rest.is_empty() && rest[0] != b'/' {
+        return None;
+    }
+    let made = std::str::from_utf8(&named[..digits]).ok()?.parse().ok()?;
+    Some((made, rest))
+}
 pub(crate) fn entry(path: &[u8]) -> Option<Entry> {
     if path == b"/dev" || path == b"/dev/" {
         return Some(Entry::Directory);
+    }
+    // A file of a devpts `mount` made is what the same name is in the
+    // machine's own; whose it is, the path tells ([`pts_made`]).
+    if let Some((_, rest)) = pts_made(path) {
+        return entry(&[PTS, rest].concat());
     }
     let name = path.strip_prefix(b"/dev/")?;
     if name == b"pts/" {

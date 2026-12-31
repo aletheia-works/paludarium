@@ -2,10 +2,10 @@
 //! then, and what a read-only or `nodev` one refuses. The expected results
 //! are Linux 7.4's.
 //!
-//! No differential test compares them. A native run would change the options
-//! of the one devpts the machine's other tests make terminals in, and a
-//! devpts of the guest's own, mounted over `/dev/pts`, is not supported here
-//! (`mount` of type `devpts` is `ENODEV`).
+//! No differential test compares them: a native run would change the options
+//! of the one devpts the machine's other tests make terminals in. The
+//! `devpts_instances` differential test compares a remount of a devpts of
+//! the guest's own.
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;

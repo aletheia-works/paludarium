@@ -554,14 +554,16 @@ impl NamespacedFs {
     /// alone has not (`path_pts`), and `ENODEV` with no devpts's root on it.
     /// With `up`, as the peer of an open master is found
     /// (`devpts_mntget`), a mount of `ptmx` alone is left for the directory
-    /// it is on, and a devpts that `path` itself is on is the one.
-    pub fn devpts_of(&self, path: &[u8], up: bool) -> Result<Vec<u8>, Errno> {
+    /// it is on, and a devpts that `path` itself is on is the one. With the
+    /// path comes what the kernel keeps of that devpts
+    /// ([`GeneratedSource::kept`]).
+    pub fn devpts_of(&self, path: &[u8], up: bool) -> Result<(Vec<u8>, Option<Kept>), Errno> {
         const ENODEV: Errno = Errno(19);
         let entries = self.table.snapshot();
         let devpts = |loc: &Loc| {
             let e = &entries[loc.at?];
             match &e.backing {
-                Backing::Generated(fs) if fs.0.kind == "devpts" => Some(e),
+                Backing::Generated(fs) if fs.0.kind == "devpts" => Some((e, fs.0.kept.clone())),
                 _ => None,
             }
         };
@@ -574,14 +576,14 @@ impl NamespacedFs {
             }
             loc.at = Self::runtime_index(&entries, entries[i].parent);
         }
-        if up && let Some(e) = devpts(&loc) {
-            return Ok(e.point.clone());
+        if up && let Some((e, kept)) = devpts(&loc) {
+            return Ok((e.point.clone(), kept));
         }
         loc.path = child_path(&parent_path(&loc.path), b"pts");
         self.lstat(&entries, &loc)?;
         let loc = self.cross(&entries, loc);
         match devpts(&loc) {
-            Some(e) if e.root == b"/" && e.point == loc.path => Ok(e.point.clone()),
+            Some((e, kept)) if e.root == b"/" && e.point == loc.path => Ok((e.point.clone(), kept)),
             _ => Err(ENODEV),
         }
     }
@@ -653,7 +655,8 @@ impl NamespacedFs {
     /// superblock with a device of its own, as `proc_get_tree` makes one
     /// every time, which it gives as its
     /// [`GeneratedSource::instance`] and returns. The device is free again
-    /// once its last mount is gone and nothing on one is open. With
+    /// once its last mount is gone, nothing on one is open and no file
+    /// system context keeps the superblock. With
     /// `read_only` the superblock is, and `common` are its other flags.
     pub fn mount_generated(
         &self,

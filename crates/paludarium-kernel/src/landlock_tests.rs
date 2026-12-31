@@ -1904,6 +1904,43 @@ fn a_terminal_by_its_master_asks_as_by_its_name() {
     }
 }
 
+/// A devpts `mount` made is asked for as where it is mounted: a rule on the
+/// machine's own `/dev/pts` or on `/dev` allows nothing in it. The open by
+/// its name and `TIOCGPTPEER` ask alike. Linux 7.4's answers, which the
+/// `devpts_instances` differential test compares too.
+#[test]
+fn a_terminal_of_a_new_devpts_asks_as_where_it_is_mounted() {
+    for (rule, allowed) in [
+        (None, [EACCES, 0]),
+        (Some("/tmp/p"), [0, 0]),
+        (Some("/tmp"), [0, 0]),
+        (Some("/dev/pts"), [EACCES, 0]),
+        (Some("/dev"), [EACCES, 0]),
+    ] {
+        for mode in 0..3 {
+            let mut e = Env::new();
+            assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+            let (at, kind) = (e.put(1, "/tmp/p"), e.put(2, "devpts"));
+            assert_eq!(e.call(165, [kind, at, kind, 0, 0]), 0);
+            let own = master_of(&mut e, "/dev/ptmx");
+            let master = master_of(&mut e, "/tmp/p/ptmx");
+            let handled = READ | WRITE | IOCTL_DEV;
+            let rules: Vec<_> = rule.iter().map(|rule| (*rule, handled)).collect();
+            e.restrict(&[(handled, &rules)]);
+            let what = format!("rule on {rule:?}, {mode}");
+            let named = e.on(OPEN, "/tmp/p/0", [NOCTTY | mode, 0]);
+            assert_eq!(
+                opened_terminal(&mut e, named),
+                allowed,
+                "by its name: {what}"
+            );
+            let peer = e.call(IOCTL, [master, TIOCGPTPEER, NOCTTY | mode, 0, 0]);
+            assert_eq!(opened_terminal(&mut e, peer), allowed, "{what}");
+            let _ = own;
+        }
+    }
+}
+
 /// One refused leaves no number, no terminal open and no controlling one.
 #[test]
 fn a_refused_terminal_leaves_nothing() {

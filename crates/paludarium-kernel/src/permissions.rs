@@ -1166,8 +1166,8 @@ fn as_it_is(files: &Files, path: &[u8], stat: FileStat) -> FileStat {
         return stat;
     }
     let shown = files.namespaced().generated_in(&files.root(), path, false);
-    match shown.and_then(|at| crate::devices::entry(&at.file)) {
-        Some(entry @ (Entry::Directory | Entry::Pts)) => files.dev_nodes.stat(entry),
+    match shown.and_then(|at| Some((crate::devices::entry(&at.file)?, at))) {
+        Some((entry @ (Entry::Directory | Entry::Pts), at)) => files.nodes_of(&at.file).stat(entry),
         _ => stat,
     }
 }

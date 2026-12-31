@@ -216,6 +216,11 @@ pub struct Files {
     entering: Arc<Mutex<()>>,
     /// Shared with the cwd: `CLONE_FS` shares both, as on Linux.
     umask: Arc<AtomicU32>,
+    /// Held by the tasks that share the working directory and the root and by
+    /// nothing else, for [`Self::shares_fs`] to count them: what reads the
+    /// others' cells from outside ([`FilesView`]) holds them meanwhile, and
+    /// has no reference to this one.
+    sharers: Arc<()>,
     /// The page caches of the files mapped shared, which `fs` keeps its
     /// files in step with; one for the whole machine.
     pub(crate) caches: Arc<crate::page_cache::PageCaches>,
@@ -648,6 +653,7 @@ impl Default for Files {
             fs_holds: Arc::default(),
             entering: Arc::default(),
             umask: Arc::new(AtomicU32::new(0o022)),
+            sharers: Arc::default(),
             caches,
             host: None,
             opener: Opener::default(),
@@ -2808,12 +2814,10 @@ impl Files {
         self.fs().open_as(&path, FLAGS, new)
     }
     /// Whether another thread shares the working directory and umask
-    /// (`CLONE_FS`), as Linux's `fs_struct` counts its users. The umask's cell
-    /// is counted: only the tasks that share it hold it, while one that reads
-    /// the working directory or the root of another ([`FilesView`]) holds
-    /// theirs for as long as it reads.
+    /// (`CLONE_FS`), as Linux's `fs_struct` counts its users: one that reads
+    /// them from outside ([`FilesView`]) is not one.
     pub(crate) fn shares_fs(&self) -> bool {
-        Arc::strong_count(&self.umask) > 1
+        Arc::strong_count(&self.sharers) > 1
     }
     /// Whether the root is not the mount namespace's, as Linux's
     /// `current_chrooted` finds it.
@@ -2907,6 +2911,7 @@ impl Files {
                 }
             }));
             child.umask = Arc::new(AtomicU32::new(self.umask.load(Ordering::SeqCst)));
+            child.sharers = Arc::default();
             child.space = Arc::new(Mutex::new(
                 self.space
                     .lock()

@@ -99,7 +99,13 @@ fn a_reader_of_the_directories_does_not_share_them() {
     let e = two_directories().0;
     let files = &e.k.files;
     let view = files.view();
-    let reading = view.fs_struct.upgrade().unwrap();
+    let reading = (
+        view.fs_struct.upgrade().unwrap(),
+        view.fs_holds.upgrade().unwrap(),
+        view.entering.upgrade().unwrap(),
+        view.umask.upgrade().unwrap(),
+        view.fs(),
+    );
     assert!(!files.shares_fs());
     drop(reading);
     let shared = files.for_clone(true, true).unwrap();

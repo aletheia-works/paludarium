@@ -92,6 +92,9 @@ pub(crate) struct PageCaches {
     /// write while it finds them and moves them; `chdir`, `chroot` and a
     /// copy hold it to read while they look a path up and set it. On Linux
     /// each `fs_struct` holds a dentry, which a rename moves, not a path.
+    /// A rename moves the mounts of each table too, so what adds a mount or
+    /// copies mounts holds it to read from its look-up until the mount, or
+    /// the copy, is in its table.
     paths: std::sync::RwLock<()>,
 }
 
@@ -151,7 +154,13 @@ impl Hold {
         hold
     }
     /// The file it holds.
-    #[cfg(test)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by `Files::start_lost`, which nothing calls yet"
+        )
+    )]
     pub(crate) fn key(&self) -> Key {
         self.key
     }
@@ -290,6 +299,10 @@ impl Spot {
 /// It shares the place with the description, which for a FIFO is what the last
 /// close is told by: take one for a look and let go of it, and keep none.
 pub(crate) struct Dentry {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read once a check goes by the file's mount")
+    )]
     pub(crate) mount: paludarium_vfs::HeldMount,
     place: Arc<Mutex<Place>>,
 }
@@ -869,6 +882,7 @@ impl PageCaches {
         self.paths.write().unwrap_or_else(PoisonError::into_inner)
     }
     /// Held while a working directory or a root is looked up and set, or
+    /// copied, and while a mount is looked up and added, or mounts are
     /// copied.
     pub(crate) fn setting_path(&self) -> std::sync::RwLockReadGuard<'_, ()> {
         self.paths.read().unwrap_or_else(PoisonError::into_inner)
@@ -3054,9 +3068,6 @@ impl FileSystem for CoherentFs {
             whole: Arc::clone(&self.whole),
             caches: Arc::clone(&self.caches),
         }))
-    }
-    fn covered_there(&self, on: u64, place: &[u8]) -> Option<HeldMount> {
-        self.inner.covered_there(on, place)
     }
     fn below(&self, mount: &HeldMount, start: &[u8]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(CoherentFs {

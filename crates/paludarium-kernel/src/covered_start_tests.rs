@@ -1,6 +1,7 @@
 //! A directory that something was mounted on since: a walk from it goes by its
 //! path and finds what covers it (`docs/guide/limitations.md`), and
-//! [`crate::files::Files::start_lost`] tells so.
+//! [`crate::files::Files::start_lost`] tells so. Each case compares what it
+//! says with the `name` that a lookup from the directory finds.
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;
@@ -90,9 +91,12 @@ fn a_covered_start_of_a_walk_is_told() {
         (told(&mut e, fd), told(&mut e, CWD)),
         ((false, 3), (false, 3))
     );
-    // A file that is on no mount, and no descriptor.
-    let proc = open(&mut e, CWD, "/proc/self", DIRECTORY) as u64;
-    assert!(!e.k.files.start_lost(proc) && !e.k.files.start_lost(999));
+    // A directory the kernel makes, no descriptor, and a file that is none.
+    let proc = open(&mut e, CWD, "/proc/self", DIRECTORY);
+    assert!(proc >= 0 && !e.k.files.start_lost(proc as u64) && !e.k.files.start_lost(999));
+    let file = open(&mut e, CWD, "/tmp/t/dir/name", 0);
+    mount(&mut e, "", "/tmp/t/dir");
+    assert!(file >= 0 && !e.k.files.start_lost(file as u64));
     // A mount on it, of either kind: the walk finds the cover's.
     for bind in [false, true] {
         let (mut e, fd) = covered(bind);
@@ -121,6 +125,42 @@ fn a_covered_start_of_a_walk_is_told() {
     assert_eq!(
         (told(&mut e, plain), told(&mut e, by_link)),
         ((true, 5), (true, 5))
+    );
+    // One opened by a `..`: its path leads to the cover as the others' do.
+    let (mut e, _) = uncovered();
+    let back = open(&mut e, CWD, "/tmp/t/dir/sub/..", DIRECTORY) as u64;
+    mount(&mut e, "/tmp/t/other", "/tmp/t/dir");
+    assert_eq!(told(&mut e, back), (true, 5));
+    // A cover that is moved away covers no more, and one moved there does.
+    let (mut e, fd) = covered(false);
+    assert_eq!(on(&mut e, 83, "/tmp/t/away"), 0);
+    let (from, to) = (e.put(0, "/tmp/t/dir"), e.put(1, "/tmp/t/away"));
+    assert_eq!(e.call(165, [from, to, 0, 8192, 0]), 0);
+    // The working directory's path goes with the mount that was on it.
+    assert_eq!(
+        (told(&mut e, fd), told(&mut e, CWD)),
+        ((false, 3), (true, 5))
+    );
+    let (from, to) = (e.put(0, "/tmp/t/away"), e.put(1, "/tmp/t/dir"));
+    assert_eq!(e.call(165, [from, to, 0, 8192, 0]), 0);
+    assert_eq!(
+        (told(&mut e, fd), told(&mut e, CWD)),
+        ((true, 5), (true, 5))
+    );
+    // A mount made in another mount namespace, whose mounts are others.
+    let (mut e, fd) = uncovered();
+    assert_eq!(e.call(272, [0x2_0000, 0, 0, 0, 0]), 0);
+    mount(&mut e, "/tmp/t/other", "/tmp/t/dir");
+    assert_eq!(
+        (told(&mut e, fd), told(&mut e, CWD)),
+        ((true, 5), (true, 5))
+    );
+    // A bind of the directory on itself shows the same files.
+    let (mut e, fd) = uncovered();
+    mount(&mut e, "/tmp/t/dir", "/tmp/t/dir");
+    assert_eq!(
+        (told(&mut e, fd), told(&mut e, CWD)),
+        ((false, 3), (false, 3))
     );
     // A mount beside it covers nothing of it.
     let (mut e, fd) = uncovered();

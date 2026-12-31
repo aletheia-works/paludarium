@@ -285,12 +285,6 @@ pub trait FileSystem: HostFs {
     fn allowed_by(&self, _writer: &MountPin) -> Option<Arc<dyn FileSystem>> {
         None
     }
-    /// The mount of unique ID `on`, where another mount covers the directory
-    /// `place` on it or a directory above that: one put there since. None
-    /// where none does, or where this file system has no such mount.
-    fn covered_there(&self, _on: u64, _place: &[u8]) -> Option<HeldMount> {
-        None
-    }
     /// The directory that holds `place`, one on `mount`, and the mount that is
     /// on, whatever covers it: none for the root and without such a mount.
     fn above(&self, _mount: &HeldMount, _place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {

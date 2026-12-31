@@ -7961,14 +7961,21 @@ fn send(
     if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {
         return Err(Errno::EINVAL);
     }
-    // A pipe is asked for its room before the file for its size
-    // ([`splice::file_to_pipe`]): the file may grow while the call waits.
-    let count = match queue || pipe.is_some() {
+    let asked = count;
+    let mut count = match queue {
         true => count,
         false => count.min(read_limit(&input, &source).saturating_sub(from)),
     };
     if count == 0 {
-        return Ok(0);
+        // The file may have grown while the call waited for the pipe; if it
+        // has not, the call ends here, with the position where it was.
+        nothing(c)?;
+        if pipe.is_some() {
+            count = asked.min(read_limit(&input, &input.stat()?).saturating_sub(from));
+        }
+        if count == 0 {
+            return Ok(0);
+        }
     }
     if !has_write_iter(&*output) {
         return Err(Errno::EINVAL);

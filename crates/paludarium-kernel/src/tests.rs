@@ -21319,7 +21319,71 @@ mod inotify {
             assert_eq!(counted, [1; 2], "{name}");
         }
     }
-    /// A `sendfile` with nothing to move takes its pipe before it looks at the
+    /// A `sendfile` that moved nothing leaves the file's position alone: one
+    /// from the end of its file that waits for a full pipe returns 0 once the
+    /// pipe has room, and a position another thread set meanwhile stays.
+    #[test]
+    fn a_sendfile_that_moved_nothing_leaves_the_position() {
+        let mut f = fixture();
+        let plain = put(&f, DATA + 0x640, b"/tmp/plain");
+        let file = f.ret(2, &[plain, 0o102, 0o600]);
+        f.mem.write(GuestAddr(BUF), &[7; 4096]).unwrap();
+        assert_eq!(f.ret(1, &[file, BUF, 100]), 100);
+        assert_eq!(f.ret(293, &[DATA + 0x780, 0o4000]), 0);
+        let mut pair = [0; 8];
+        f.mem.read(GuestAddr(DATA + 0x780), &mut pair).unwrap();
+        let [read, write] = [u64::from(pair[0]), u64::from(pair[4])];
+        let mut filled = 0;
+        loop {
+            let wrote = f.ret(1, &[write, BUF, 4096]) as i64;
+            if wrote <= 0 {
+                break;
+            }
+            filled += wrote as usize;
+        }
+        // The pipe waits from here on.
+        assert_eq!(f.ret(72, &[write, 4, 1]), 0);
+        let reader = f.kernel.files.descriptor(read).unwrap().file;
+        let moved = f.kernel.files.descriptor(file).unwrap().file;
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(moved.seek(0, 0), Ok(0));
+            crate::sockets::pipe(&reader).unwrap().take(filled).unwrap();
+            crate::sockets::pipe_read_ended(&reader);
+        });
+        assert_eq!(f.ret(40, &[write, file, 0, 4096]), 0);
+        other.join().unwrap();
+        assert_eq!(f.ret(8, &[file, 0, 1]), 0);
+    }
+    /// A `sendfile` to a pipe from a file that has nothing to read asks the
+    /// file for nothing: files that refuse a read are given 0, and counted,
+    /// as before.
+    #[test]
+    fn a_sendfile_to_a_pipe_reads_nothing_of_a_file_with_nothing() {
+        let mut f = fixture();
+        assert_eq!(f.ret(293, &[DATA + 0x780, 0o4000]), 0);
+        let mut pair = [0; 8];
+        f.mem.read(GuestAddr(DATA + 0x780), &mut pair).unwrap();
+        let pipe = u64::from(pair[4]);
+        let namespace = put(&f, DATA + 0x600, b"/proc/self/ns/net");
+        let namespace = f.ret(2, &[namespace, 0, 0]);
+        let clear = put(&f, DATA + 0x640, b"/proc/self/clear_refs");
+        let clear = f.ret(2, &[clear, 0, 0]);
+        let secret = f.ret(447, &[0]);
+        for (name, input) in [
+            ("ns/net", namespace),
+            ("clear_refs", clear),
+            ("memfd_secret", secret),
+        ] {
+            assert!((input as i64) >= 0, "{name}: {}", input as i64);
+            let before = f.kernel.group.io(None);
+            assert_eq!(f.ret(40, &[pipe, input, 0, 16]), 0, "{name}");
+            let after = f.kernel.group.io(None);
+            let counted = [after.syscr - before.syscr, after.syscw - before.syscw];
+            assert_eq!(counted, [1; 2], "{name}");
+        }
+    }
+    /// A `sendfile` asked for no bytes takes its pipe before it looks at the
     /// room, though the pipe does not wait: while another thread holds a full
     /// pipe and takes its bytes, the call waits for it and then finds room.
     #[test]

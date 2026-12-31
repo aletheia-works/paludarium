@@ -260,12 +260,6 @@ int main(void) {
         for (int row = 0; row < COUNT(waits) * 2; row++) {
             int w = row / 2;
             if (!(changes[what].which >> w & 1)) continue;
-            /* Not a multishot poll for what a wake-up may pass by: the
-             * emulator completes it at such a wake-up (limitations.md). */
-            unsigned events = waits[w].events;
-            int passed = (events & (POLLPRI | POLLRDNORM) && !(events & POLLIN)) ||
-                         (events & POLLWRNORM && !(events & POLLOUT));
-            if (row % 2 && passed) continue;
             /* At most 40 at a time. */
             for (; started - ended >= 40; ended++) {
                 long n = read(rows[ended].from, text, sizeof text);

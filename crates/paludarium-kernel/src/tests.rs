@@ -21336,14 +21336,17 @@ mod inotify {
             filled += wrote as usize;
         }
     }
-    /// What a `sendfile` with `args` returns while another thread holds the
-    /// pipe `read` reads. That thread does `then` once the call sleeps for
-    /// the pipe, or has returned, and only then lets the pipe go: no time
-    /// orders the two.
-    fn sent_while_held(
+    /// What a `sendfile` with `args` returns while another thread does
+    /// `then` to the pipe `read` reads, once the call sleeps or has returned:
+    /// no time orders the two. With `held` that thread holds the pipe from
+    /// before the call until `then` is done, so that the call sleeps for the
+    /// pipe; without, the call sleeps for room. If `then` fails, the pipe is
+    /// emptied, so that the call returns and the failure is told.
+    fn sent_while(
         f: &mut Fixture,
         read: u64,
         args: [u64; 4],
+        held: bool,
         then: impl FnOnce(&crate::sockets::PipeEnd) + Send + 'static,
     ) -> u64 {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -21352,24 +21355,45 @@ mod inotify {
         let flag = Arc::clone(f.kernel.inbox.blocked_flag());
         let returned = Arc::new(AtomicBool::new(false));
         let (taken, takes) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn({
+        let other = std::thread::spawn({
             let (flag, returned) = (Arc::clone(&flag), Arc::clone(&returned));
             move || {
                 let pipe = crate::sockets::pipe(&reader).unwrap();
-                let hold = pipe.hold();
+                let hold = held.then(|| pipe.hold());
                 taken.send(()).unwrap();
                 while !flag.load(SeqCst) && !returned.load(SeqCst) {
                     std::thread::yield_now();
                 }
-                then(pipe);
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| then(pipe)));
+                if done.is_err() {
+                    pipe.take(pipe.unread_bytes()).unwrap();
+                }
                 drop(hold);
+                crate::sockets::pipe_read_ended(&reader);
+                if let Err(failure) = done {
+                    std::panic::resume_unwind(failure);
+                }
             }
         });
         takes.recv().unwrap();
         let result = f.ret(40, &args);
         returned.store(true, SeqCst);
-        holder.join().unwrap();
+        other.join().unwrap();
         result
+    }
+    /// A `sendfile` with nothing to move sleeps for room in a full pipe that
+    /// waits, and returns 0 once the pipe is emptied.
+    #[test]
+    fn a_sendfile_with_nothing_to_move_sleeps_for_room() {
+        let mut f = fixture();
+        let plain = put(&f, DATA + 0x640, b"/tmp/plain");
+        let file = f.ret(2, &[plain, 0o102, 0o600]);
+        let ([read, write], filled) = full_pipe(&mut f);
+        assert_eq!(f.ret(72, &[write, 4, 1]), 0);
+        let sent = sent_while(&mut f, read, [write, file, 0, 16], false, move |pipe| {
+            pipe.take(filled).unwrap();
+        });
+        assert_eq!(sent, 0);
     }
     /// A `sendfile` from the end of its file that waited for a pipe returns 0
     /// and leaves the file as it is: what the file grew by during the wait is
@@ -21384,20 +21408,19 @@ mod inotify {
         // The pipe waits from here on.
         assert_eq!(f.ret(72, &[write, 4, 1]), 0);
         let moved = f.kernel.files.descriptor(file).unwrap().file;
-        let sent = sent_while_held(&mut f, read, [write, file, 0, 4096], move |pipe| {
+        let sent = sent_while(&mut f, read, [write, file, 0, 4096], true, move |pipe| {
             assert_eq!(moved.write_at(100, &[7; 10]), Ok(10));
             assert_eq!(moved.seek(0, 0), Ok(0));
             pipe.take(filled).unwrap();
         });
         assert_eq!(sent, 0);
         assert_eq!(f.ret(8, &[file, 0, 1]), 0);
-        assert_eq!(f.ret(72, &[write, 4, 0o4001]), 0);
-        assert_eq!(f.ret(1, &[write, BUF, 4096]), 4096);
     }
-    /// So does one from a secret memfd, which is given a size during the
-    /// wait: 0, counted as a read and a write.
+    /// One from a secret memfd that waited for its pipe is refused then, and
+    /// counted as a read and a write, whatever size the file was given
+    /// meanwhile.
     #[test]
-    fn a_sendfile_that_waited_reads_nothing_of_a_secret_given_a_size() {
+    fn a_sendfile_of_a_secret_that_waited_is_refused_and_counted() {
         let mut f = fixture();
         let ([read, write], filled) = full_pipe(&mut f);
         assert_eq!(f.ret(72, &[write, 4, 1]), 0);
@@ -21405,45 +21428,186 @@ mod inotify {
         assert!((secret as i64) >= 0, "{}", secret as i64);
         let sized = f.kernel.files.descriptor(secret).unwrap().file;
         let before = f.kernel.group.io(None);
-        let sent = sent_while_held(&mut f, read, [write, secret, 0, 16], move |pipe| {
+        let sent = sent_while(&mut f, read, [write, secret, 0, 16], true, move |pipe| {
             assert_eq!(sized.truncate(4096), Ok(()));
             pipe.take(filled).unwrap();
         });
-        assert_eq!(sent, 0);
+        assert_eq!(sent, errno(Errno::EINVAL));
         let after = f.kernel.group.io(None);
         assert_eq!(
             [after.syscr - before.syscr, after.syscw - before.syscw],
             [1; 2]
         );
     }
-    /// A `sendfile` to a pipe from a file that has nothing to read asks the
-    /// file for nothing: files that refuse a read are given 0, and counted,
-    /// as before.
-    #[test]
-    fn a_sendfile_to_a_pipe_reads_nothing_of_a_file_with_nothing() {
-        let mut f = fixture();
-        assert_eq!(f.ret(293, &[DATA + 0x780, 0o4000]), 0);
+    /// What the fixture's `sendfile` of `count` bytes of `input` to `out`
+    /// gives, with an offset of 0 or none, and the reads and writes counted.
+    fn sent_and_counted(
+        f: &mut Fixture,
+        out: u64,
+        input: u64,
+        at: bool,
+        count: u64,
+    ) -> (i64, [u64; 2]) {
+        f.mem.write_u64(GuestAddr(DATA + 0x7c0), 0).unwrap();
+        let before = f.kernel.group.io(None);
+        let sent = f.ret(40, &[out, input, if at { DATA + 0x7c0 } else { 0 }, count]) as i64;
+        let after = f.kernel.group.io(None);
+        (
+            sent,
+            [after.syscr - before.syscr, after.syscw - before.syscw],
+        )
+    }
+    /// A pipe with room, a full one that does not wait and a plain file, to
+    /// send to.
+    fn outputs(f: &mut Fixture) -> [(&'static str, u64); 3] {
+        assert_eq!(f.ret(293, &[DATA + 0x7a0, 0o4000]), 0);
         let mut pair = [0; 8];
-        f.mem.read(GuestAddr(DATA + 0x780), &mut pair).unwrap();
-        let pipe = u64::from(pair[4]);
+        f.mem.read(GuestAddr(DATA + 0x7a0), &mut pair).unwrap();
+        let ([_, full], _) = full_pipe(f);
+        let plain = put(f, DATA + 0x6c0, b"/tmp/taking");
+        let plain = f.ret(2, &[plain, 0o101, 0o600]);
+        [
+            ("room", u64::from(pair[4])),
+            ("full", full),
+            ("file", plain),
+        ]
+    }
+    /// A `sendfile` from a file with no read to give is refused with EINVAL
+    /// and counted, after a pipe it is sent to has answered: a namespace
+    /// file, a pidfd and a secret memfd, even with no bytes asked for unless
+    /// to a pipe, and `clear_refs` once bytes are asked for. A namespace file
+    /// and a pidfd take an offset; a secret memfd does not (ESPIPE, not
+    /// counted).
+    #[test]
+    fn a_sendfile_from_a_file_with_no_read_is_refused_after_its_pipe() {
+        let mut f = fixture();
+        let outputs = outputs(&mut f);
         let namespace = put(&f, DATA + 0x600, b"/proc/self/ns/net");
         let namespace = f.ret(2, &[namespace, 0, 0]);
         let clear = put(&f, DATA + 0x640, b"/proc/self/clear_refs");
         let clear = f.ret(2, &[clear, 0, 0]);
         let secret = f.ret(447, &[0]);
-        for (name, input) in [
-            ("ns/net", namespace),
-            ("clear_refs", clear),
-            ("memfd_secret", secret),
+        let pidfd = f.ret(434, &[f.thread.tid.into(), 0]);
+        let (refused, full) = (-(Errno::EINVAL.0 as i64), -(Errno::EAGAIN.0 as i64));
+        let mut wrong = Vec::new();
+        // The kinds, whether one has no read at all, and whether it takes an
+        // offset.
+        for (name, input, at_all, offsets) in [
+            ("ns/net", namespace, true, true),
+            ("pidfd", pidfd, true, true),
+            ("memfd_secret", secret, true, false),
+            ("clear_refs", clear, false, true),
         ] {
             assert!((input as i64) >= 0, "{name}: {}", input as i64);
-            let before = f.kernel.group.io(None);
-            assert_eq!(f.ret(40, &[pipe, input, 0, 16]), 0, "{name}");
-            let after = f.kernel.group.io(None);
-            let counted = [after.syscr - before.syscr, after.syscw - before.syscw];
-            assert_eq!(counted, [1; 2], "{name}");
+            for (out_name, out) in outputs {
+                for (at, count) in [(false, 0), (false, 16), (true, 0), (true, 16)] {
+                    let expected = if at && !offsets {
+                        (-(Errno::ESPIPE.0 as i64), [0; 2])
+                    } else {
+                        let result = match out_name {
+                            "full" => full,
+                            "room" if count == 0 => 0,
+                            "file" if count == 0 && !at_all => 0,
+                            _ => refused,
+                        };
+                        (result, [1; 2])
+                    };
+                    let got = sent_and_counted(&mut f, out, input, at, count);
+                    if got != expected {
+                        wrong.push(format!(
+                            "{name} to {out_name}, at {at}, {count}: {got:?}, not {expected:?}"
+                        ));
+                    }
+                }
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+    /// Other files that are not plain ones answer a `sendfile` as they did:
+    /// the pipe is not asked first for one that is no regular file, and a
+    /// file of `/proc` with text sends it.
+    #[test]
+    fn a_sendfile_from_other_special_files_is_as_it_was() {
+        let mut f = fixture();
+        let outputs = outputs(&mut f);
+        let event = f.ret(290, &[0, 0]);
+        let zero = put(&f, DATA + 0x600, b"/dev/zero");
+        let zero = f.ret(2, &[zero, 0, 0]);
+        let status = put(&f, DATA + 0x640, b"/proc/self/comm");
+        let status = f.ret(2, &[status, 0, 0]);
+        assert_eq!(f.ret(293, &[DATA + 0x7b0, 0]), 0);
+        let mut pair = [0; 8];
+        f.mem.read(GuestAddr(DATA + 0x7b0), &mut pair).unwrap();
+        let piped = u64::from(pair[0]);
+        let mut all = Vec::new();
+        for (name, input) in [
+            ("eventfd", event),
+            ("zero", zero),
+            ("comm", status),
+            ("pipe", piped),
+        ] {
+            assert!((input as i64) >= 0, "{name}: {}", input as i64);
+            for (out_name, out) in outputs {
+                for (at, count) in [(false, 0), (false, 2), (true, 0), (true, 2)] {
+                    let (sent, counted) = sent_and_counted(&mut f, out, input, at, count);
+                    all.push(format!(
+                        "{name} {out_name} {at} {count}: {sent} {counted:?}"
+                    ));
+                }
+            }
+        }
+        assert_eq!(all.join("\n"), OTHER_SPECIAL_FILES.trim());
+    }
+    const OTHER_SPECIAL_FILES: &str = "
+eventfd room false 0: 0 [1, 1]
+eventfd room false 2: -22 [0, 0]
+eventfd room true 0: -29 [0, 0]
+eventfd room true 2: -29 [0, 0]
+eventfd full false 0: 0 [1, 1]
+eventfd full false 2: -22 [0, 0]
+eventfd full true 0: -29 [0, 0]
+eventfd full true 2: -29 [0, 0]
+eventfd file false 0: 0 [1, 1]
+eventfd file false 2: -22 [0, 0]
+eventfd file true 0: -29 [0, 0]
+eventfd file true 2: -29 [0, 0]
+zero room false 0: 0 [1, 1]
+zero room false 2: -22 [0, 0]
+zero room true 0: 0 [1, 1]
+zero room true 2: -22 [0, 0]
+zero full false 0: 0 [1, 1]
+zero full false 2: -22 [0, 0]
+zero full true 0: 0 [1, 1]
+zero full true 2: -22 [0, 0]
+zero file false 0: 0 [1, 1]
+zero file false 2: -22 [0, 0]
+zero file true 0: 0 [1, 1]
+zero file true 2: -22 [0, 0]
+comm room false 0: 0 [1, 1]
+comm room false 2: 1 [1, 1]
+comm room true 0: 0 [1, 1]
+comm room true 2: 1 [1, 1]
+comm full false 0: -11 [1, 1]
+comm full false 2: -11 [1, 1]
+comm full true 0: -11 [1, 1]
+comm full true 2: -11 [1, 1]
+comm file false 0: 0 [1, 1]
+comm file false 2: 0 [1, 1]
+comm file true 0: 0 [1, 1]
+comm file true 2: 1 [1, 1]
+pipe room false 0: 0 [1, 1]
+pipe room false 2: -22 [0, 0]
+pipe room true 0: -29 [0, 0]
+pipe room true 2: -29 [0, 0]
+pipe full false 0: 0 [1, 1]
+pipe full false 2: -22 [0, 0]
+pipe full true 0: -29 [0, 0]
+pipe full true 2: -29 [0, 0]
+pipe file false 0: 0 [1, 1]
+pipe file false 2: -22 [0, 0]
+pipe file true 0: -29 [0, 0]
+pipe file true 2: -29 [0, 0]
+";
     /// A `sendfile` asked for no bytes takes its pipe before it looks at the
     /// room, though the pipe does not wait: while another thread holds a full
     /// pipe and takes its bytes, the call waits for it and then finds room.
@@ -21453,7 +21617,7 @@ mod inotify {
         let plain = put(&f, DATA + 0x640, b"/tmp/plain");
         let file = f.ret(2, &[plain, 0o102, 0o600]);
         let ([read, write], filled) = full_pipe(&mut f);
-        let sent = sent_while_held(&mut f, read, [write, file, 0, 0], move |pipe| {
+        let sent = sent_while(&mut f, read, [write, file, 0, 0], true, move |pipe| {
             pipe.take(filled).unwrap();
         });
         assert_eq!(sent, 0);

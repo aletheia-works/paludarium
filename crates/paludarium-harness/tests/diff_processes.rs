@@ -2319,6 +2319,9 @@ mod linux {
         // A sendfile with nothing to move, to each kind of pipe and file, with
         // what /proc/self/io counts of it.
         sendfile_none => ("sendfile-none", "sendfile-none"),
+        // A sendfile from files with no read to give, to each kind of pipe and
+        // file; opens /proc/self/clear_refs to read (root).
+        sendfile_special => ("sendfile-special", "sendfile-special", root),
         // Mounts a tmpfs in a mount namespace of its own (CAP_SYS_ADMIN).
         set_id_events => ("set-id-events", "set-id-events", root),
         // Enters namespaces by a pidfd (CAP_SYS_ADMIN).

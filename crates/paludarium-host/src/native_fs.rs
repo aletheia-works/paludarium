@@ -520,7 +520,15 @@ impl NativeFs {
             }
         }
         if !existed {
-            made(file_key(&file)?, new.given(|| self.group_above(p)), new);
+            let group = self.group_above(p);
+            made(file_key(&file)?, group, new);
+            // The mode was chosen before the directory gave that group.
+            #[cfg(unix)]
+            if new.settled(group) != new.mode {
+                let mode = new.settled(group) & 0o7777;
+                file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))
+                    .map_err(err)?;
+            }
         }
         #[cfg(windows)]
         if empties {
@@ -619,7 +627,7 @@ impl NativeFs {
     /// gone already has nothing to record.
     fn made(&self, p: &[u8], new: New) {
         if let Ok(key) = self.key(p, false) {
-            made(key, new.given(|| self.group_above(p)), new);
+            made(key, self.group_above(p), new);
         }
     }
     /// The group of the directory that `p` is in, if that gives it to what is
@@ -1204,6 +1212,9 @@ fn make_node(
     // Without `/proc` (a chroot, a minimal container) the node keeps
     // the bits the host's umask left it, still a node that works.
     let own = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&node));
+    // The directory it is in may give it a group that the mode was not
+    // chosen for.
+    let mode = Mode::from_raw_mode(new.settled(fs.group_above(p)) & 0o7777);
     let _ = rustix::fs::chmod(own.as_str(), mode);
     fs.made(p, new);
     fs.metadata(p, false)
@@ -1368,14 +1379,14 @@ impl HostFs for NativeFs {
                 hook();
             }
         });
-        let group = new.given(|| group_given(above.1, owner_of(above.0).1));
+        let group = group_given(above.1, owner_of(above.0).1);
         made(key, group, new);
         let handle = NativeFile {
             #[cfg(target_os = "macos")]
             hidden: Some(hidden),
             ..NativeFile::new(file, flags)
         };
-        FileHandle::set_mode(&handle, new.mode)?;
+        FileHandle::set_mode(&handle, new.settled(group))?;
         Ok(Arc::new(handle))
     }
     /// The name `new` for `file`, which has none: on a Linux host as the
@@ -3766,6 +3777,48 @@ mod files_tests {
             // One that was there keeps its owner.
             x.fs().open_as(&at("file"), 0o102, 0o600.into()).unwrap();
             assert_eq!(whose("file"), (1000, group));
+        }
+    }
+    /// A file has no set-group-ID bit beside a group that its directory gives
+    /// and its maker did not choose the mode for.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_has_no_set_group_id_bit_by_a_group_its_maker_did_not_see() {
+        let x = Fixture::new();
+        x.fs().mkdir(b"d", 0o755).unwrap();
+        x.fs().set_owner(b"d", true, None, Some(60)).unwrap();
+        x.fs().set_mode(b"d", 0o2775).unwrap();
+        let plain = New {
+            mode: 0o2775,
+            uid: 1000,
+            gid: 1000,
+            above: None,
+        };
+        let seen = New {
+            above: Some(crate::Look::default()),
+            ..plain
+        };
+        let made = |name: &[u8], new| {
+            let made = x.fs().open_as(name, 0o102, new).unwrap().stat().unwrap();
+            (made.gid, made.mode & 0o2000)
+        };
+        // A host may not let this user set the bit, on the directory or on
+        // a file.
+        let above = x.fs().metadata(b"d", true).unwrap();
+        if above.mode & 0o2000 == 0 || made(b"d/kept", plain) != (60, 0o2000) {
+            return;
+        }
+        assert_eq!(made(b"d/file", seen), (60, 0));
+        let fifo = x.fs().make_fifo(b"d/fifo", seen);
+        assert!(fifo.is_ok() || !cfg!(target_os = "linux"), "{fifo:?}");
+        if let Ok(fifo) = fifo {
+            assert_eq!((fifo.gid, fifo.mode & 0o2000), (60, 0));
+        }
+        // A file system that makes no file without a name has none to show.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Ok(file) = x.fs().tmpfile(b"d", 2, seen) {
+            let file = file.stat().unwrap();
+            assert_eq!((file.gid, file.mode & 0o2000), (60, 0));
         }
     }
     /// The group that a file without a name takes is that of the directory it

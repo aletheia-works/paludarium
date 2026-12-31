@@ -22,6 +22,8 @@ struct Watched {
     replaces: Mutex<bool>,
     /// A mode the directory has by the time a file is made in it.
     later: Mutex<Option<u32>>,
+    /// Whether that is another directory, of group 80, by the same name.
+    other: Mutex<bool>,
 }
 fn at(path: &[u8]) -> Vec<u8> {
     match path {
@@ -32,6 +34,11 @@ fn at(path: &[u8]) -> Vec<u8> {
 impl Watched {
     fn turn(&self) {
         if let Some(mode) = *self.later.lock().unwrap() {
+            if *self.other.lock().unwrap() {
+                self.files.rename(b"/d", b"/gone").unwrap();
+                self.files.mkdir_as(b"/d", 0o755.into()).unwrap();
+                self.files.set_owner(b"/d", true, None, Some(80)).unwrap();
+            }
             self.files.set_mode(b"/d", mode).unwrap();
         }
     }
@@ -172,6 +179,7 @@ fn watched(directory: u64) -> (Env, Arc<Watched>) {
         seen: Mutex::default(),
         replaces: Mutex::new(false),
         later: Mutex::default(),
+        other: Mutex::default(),
     });
     let mut mounted = paludarium_vfs::MountedFs::new(paludarium_vfs::MemFs::new());
     mounted
@@ -221,7 +229,7 @@ fn an_owner_belongs_to_the_file_not_the_name() {
 }
 
 /// A new file's group and whether it keeps a set-group-ID bit are decided by
-/// one look at its directory, so the two always agree.
+/// the directory it is made in, as that is when it is made.
 #[test]
 fn a_new_files_group_and_its_set_group_id_bit_agree() {
     const CALLS: [(&str, u64, [u64; 2]); 5] = [
@@ -234,24 +242,37 @@ fn a_new_files_group_and_its_set_group_id_bit_agree() {
     for (call, number, arguments) in CALLS {
         for (directory, later, group, bit) in [
             (0o777, None, 1000, 0o2000),
-            (0o777, Some(0o2777), 1000, 0o2000),
+            (0o777, Some(0o2777), 70, 0),
             (0o2777, None, 70, 0),
-            (0o2777, Some(0o777), 70, 0),
+            (0o2777, Some(0o2777), 70, 0),
+            (0o2777, Some(0o777), 1000, 0o2000),
         ] {
-            let (mut e, files) = watched(directory);
-            *files.later.lock().unwrap() = later;
-            let path = if call == "unnamed" {
-                "/data/d"
-            } else {
-                "/data/d/new"
-            };
-            assert!(e.on(number, path, arguments) >= 0, "{call}");
-            let seen = files.seen.lock().unwrap().clone();
-            let [(mode, uid, gid)] = seen[..] else {
-                panic!("{call}: {seen:?}");
-            };
-            let found = (uid, gid, mode & 0o2000);
-            assert_eq!(found, (1000, group, bit), "{call} {directory:o} {later:?}");
+            for other in [false, true] {
+                let (mut e, files) = watched(directory);
+                *files.later.lock().unwrap() = later;
+                *files.other.lock().unwrap() = other;
+                let group = if other && later.is_some() && group == 70 {
+                    80
+                } else {
+                    group
+                };
+                let path = if call == "unnamed" {
+                    "/data/d"
+                } else {
+                    "/data/d/new"
+                };
+                assert!(e.on(number, path, arguments) >= 0, "{call}");
+                let seen = files.seen.lock().unwrap().clone();
+                let [(mode, uid, gid)] = seen[..] else {
+                    panic!("{call}: {seen:?}");
+                };
+                let found = (uid, gid, mode & 0o2000);
+                assert_eq!(
+                    found,
+                    (1000, group, bit),
+                    "{call} {directory:o} {later:?} {other}"
+                );
+            }
         }
     }
 }

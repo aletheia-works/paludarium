@@ -186,6 +186,17 @@ impl Emitter<'_, '_> {
         self.leave_if(off, count, rip);
     }
 
+    /// Goes on in a new block when `target`, which a near `jmp`, `call` or
+    /// `ret` got from a register or from memory, is a canonical address, and
+    /// leaves with `count` run at `rip` otherwise: the interpreter gives the
+    /// fault of the instruction itself.
+    fn unless_not_canonical(&mut self, target: Value, count: usize, rip: u64) {
+        let high = self.b.ins().ishl_imm_s(target, 16);
+        let extended = self.b.ins().sshr_imm_s(high, 16);
+        let off = self.b.ins().icmp(IntCC::NotEqual, extended, target);
+        self.leave_if(off, count, rip);
+    }
+
     /// Leaves after the instruction just emitted, the `count`th, when
     /// `status` says the code changed.
     fn unless_changed(&mut self, status: Value, count: usize, next: u64) {
@@ -1844,6 +1855,7 @@ impl Emitter<'_, '_> {
             }
             Fast::JmpRegister(r) => {
                 let target = self.gpr(r);
+                self.unless_not_canonical(target, n, rip);
                 self.leave(n + 1, target);
                 return false;
             }
@@ -1851,11 +1863,13 @@ impl Emitter<'_, '_> {
                 let address = self.linear(&mem);
                 let (target, status) = self.load(address, 8);
                 self.unless_failed(status, n, rip);
+                self.unless_not_canonical(target, n, rip);
                 self.leave(n + 1, target);
                 return false;
             }
             Fast::CallRegister(r) => {
                 let target = self.gpr(r);
+                self.unless_not_canonical(target, n, rip);
                 self.call(n, rip, next, target);
                 return false;
             }
@@ -1863,6 +1877,7 @@ impl Emitter<'_, '_> {
                 let address = self.linear(&mem);
                 let (target, status) = self.load(address, 8);
                 self.unless_failed(status, n, rip);
+                self.unless_not_canonical(target, n, rip);
                 self.call(n, rip, next, target);
                 return false;
             }
@@ -1870,6 +1885,7 @@ impl Emitter<'_, '_> {
                 let rsp = self.gpr(4);
                 let (v, status) = self.load(rsp, 8);
                 self.unless_failed(status, n, rip);
+                self.unless_not_canonical(v, n, rip);
                 let up = self.b.ins().iadd_imm_s(rsp, 8);
                 self.set_gpr(4, up);
                 self.leave(n + 1, v);

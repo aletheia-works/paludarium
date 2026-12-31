@@ -15,9 +15,9 @@ use paludarium_types::GuestAddr;
 
 use paludarium_mmu::AtomicOp;
 
-use super::{Exec, Result, Stop, atomic_width};
+use super::{Exec, Result, Stop, atomic_width, near_target};
 use crate::alu::{self, sign_extend, size_mask};
-use crate::state::{CpuState, flag};
+use crate::state::{CpuState, flag, reg};
 
 /// An arithmetic or logic operation of [`Fast`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1331,23 +1331,28 @@ pub(crate) fn execute(
             }
         }
         Fast::Jmp(target) => target,
-        Fast::JmpRegister(r) => x.s.gpr[usize::from(r)],
-        Fast::JmpLoad(mem) => x.load(x.fast_linear(&mem), 8)?,
+        Fast::JmpRegister(r) => near_target(x.s.gpr[usize::from(r)])?,
+        Fast::JmpLoad(mem) => near_target(x.load(x.fast_linear(&mem), 8)?)?,
         Fast::Call(target) => {
             x.push(next, 8)?;
             target
         }
         Fast::CallRegister(r) => {
-            let target = x.s.gpr[usize::from(r)];
+            let target = near_target(x.s.gpr[usize::from(r)])?;
             x.push(next, 8)?;
             target
         }
         Fast::CallLoad(mem) => {
-            let target = x.load(x.fast_linear(&mem), 8)?;
+            let target = near_target(x.load(x.fast_linear(&mem), 8)?)?;
             x.push(next, 8)?;
             target
         }
-        Fast::Ret => x.pop(8)?,
+        Fast::Ret => {
+            let rsp = x.s.gpr[reg::RSP];
+            let target = near_target(x.load(GuestAddr(rsp), 8)?)?;
+            x.s.gpr[reg::RSP] = rsp.wrapping_add(8);
+            target
+        }
         Fast::Alu { op, dst, src } => {
             let size = dst.size();
             let b = x.source(src, size);

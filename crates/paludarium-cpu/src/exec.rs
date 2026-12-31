@@ -280,6 +280,29 @@ pub(crate) fn is_floating(m: Mnemonic) -> bool {
     )
 }
 
+/// `target` as a near `jmp`, `call` or `ret` got it from a register, from
+/// memory or from the stack: an address that is not canonical is a
+/// general-protection fault of the instruction itself, before it moves the
+/// stack pointer. One that is canonical and cannot run faults as it is
+/// fetched, at the target. A `call` faults before it writes the return
+/// address, as AMD's processors do, the vendor CPUID names; Intel's write
+/// it first and leave the stack pointer.
+#[inline(always)]
+pub(crate) fn near_target(target: u64) -> Result<u64> {
+    if (target as i64) << 16 >> 16 == target as i64 {
+        Ok(target)
+    } else {
+        not_canonical()
+    }
+}
+
+/// The fault of [`near_target`], kept out of the instructions' own code.
+#[cold]
+#[inline(never)]
+fn not_canonical() -> Result<u64> {
+    Err(Stop::GeneralProtection)
+}
+
 /// Whether `i` changes no register before the last thing that can make it
 /// fail, so that a failure leaves nothing to put back: its handler below
 /// reads, then writes its one destination, and sets the flags, the stack
@@ -2479,17 +2502,32 @@ pub(crate) fn execute(s: &mut CpuState, mem: &AddressSpace, i: &Instruction) -> 
         }
         Mnemonic::Call => {
             let t = x.branch_target()?;
+            // A relative one's target is not looked at.
+            let t = match i.operand(0) {
+                Some(Operand::Branch(_)) => t,
+                _ => near_target(t)?,
+            };
             x.push(next.0, 8)?;
             target = Some(t);
         }
         Mnemonic::Ret => {
-            let t = x.pop(8)?;
-            if let Some(Operand::Immediate(extra)) = i.operand(0) {
-                x.s.gpr[reg::RSP] = x.s.gpr[reg::RSP].wrapping_add(extra & 0xffff);
-            }
+            let rsp = x.s.gpr[reg::RSP];
+            let t = near_target(x.load(GuestAddr(rsp), 8)?)?;
+            let extra = match i.operand(0) {
+                Some(Operand::Immediate(extra)) => extra & 0xffff,
+                _ => 0,
+            };
+            x.s.gpr[reg::RSP] = rsp.wrapping_add(8).wrapping_add(extra);
             target = Some(t);
         }
-        Mnemonic::Jmp => target = Some(x.branch_target()?),
+        Mnemonic::Jmp => {
+            let t = x.branch_target()?;
+            // A relative one's target is not looked at.
+            target = Some(match i.operand(0) {
+                Some(Operand::Branch(_)) => t,
+                _ => near_target(t)?,
+            });
+        }
         Mnemonic::JmpFar => {
             let (offset, cs) = x.far_pointer()?;
             x.s.segments[segments::CS] = cs;

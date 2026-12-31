@@ -31,7 +31,10 @@ to master ([Which Linux it reproduces](../design/quality#which-linux-it-reproduc
   address in slots of the offset's size; a null selector, data, a system
   descriptor, the kernel's code or a return to an offset that is not
   canonical is `SIGSEGV` for #GP, and a code segment not present `SIGBUS`
-  for #NP, with nothing moved. A selector that is not null gives `%fs` or `%gs` the 32-bit
+  for #NP, with nothing moved. A near `jmp`, `call` or `ret` that takes its
+  target from a register, from memory or from the stack is `SIGSEGV` for
+  #GP too where the target is not canonical, at the instruction and with
+  nothing moved, as Linux 7.4 gives it. A selector that is not null gives `%fs` or `%gs` the 32-bit
   base of its descriptor, and a null one clears it, as Intel's CPUs and
   AMD's since Zen 2 do; in 64-bit mode the other segments have no base.
   `arch_prctl`'s `ARCH_SET_FS` and `ARCH_SET_GS`, `PTRACE_ARCH_PRCTL` and

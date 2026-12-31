@@ -2472,6 +2472,96 @@ mod tests {
         );
     }
 
+    /// A near `jmp`, `call` or `ret` whose target, from a register, from
+    /// memory or from the stack, is no canonical address is a
+    /// general-protection fault of the instruction, with the stack pointer
+    /// where it was (Linux 7.4 on two AMD processors and one of Intel,
+    /// `noncanon-jump`), and for a `call` nothing written under it, as on
+    /// AMD's. To a canonical address that cannot run, the `vsyscall` page's
+    /// entries among them, it goes, and the fetch there faults as before.
+    #[test]
+    fn a_near_jump_to_no_canonical_address_faults_where_it_is() {
+        // After `push rax`, but for the first and the call by a register:
+        // jmp rax; jmp [rsp]; ret; ret 16; rep ret, which has no fast form;
+        // call rax; call [rsp]. With how far below the top the stack pointer
+        // is after one that goes.
+        let forms: [(&[u8], u64, u64); 7] = [
+            (&[0xff, 0xe0], 0, 0),
+            (&[0x50, 0xff, 0x24, 0x24], 1, 8),
+            (&[0x50, 0xc3], 1, 0),
+            (&[0x50, 0xc2, 0x10, 0x00], 1, 0u64.wrapping_sub(16)),
+            (&[0x50, 0xf3, 0xc3], 1, 0),
+            (&[0xff, 0xd0], 0, 8),
+            (&[0x50, 0xff, 0x14, 0x24], 1, 16),
+        ];
+        let stopped = |code: &[u8], target: u64, stepping: bool| {
+            let (mut s, mem) = machine(code);
+            s.gpr[reg::RAX] = target;
+            let reason = if stepping {
+                loop {
+                    if let Err(reason) = step(&mut s, &mem) {
+                        break reason;
+                    }
+                }
+            } else {
+                run(&mut s, &mem, 10)
+            };
+            (reason, s, mem)
+        };
+        for (code, at, below) in forms {
+            for stepping in [false, true] {
+                for target in [
+                    1 << 63,
+                    1 << 56,
+                    1 << 62,
+                    1 << 47,
+                    u64::MAX >> 1,
+                    0xffff_7fff_ffff_ffff,
+                ] {
+                    let (reason, s, mem) = stopped(code, target, stepping);
+                    let rip = GuestAddr(CODE + at);
+                    assert_eq!(
+                        reason,
+                        ExitReason::GeneralProtection { rip },
+                        "{code:02x?} to {target:#x}"
+                    );
+                    assert_eq!(s.rip, rip, "{code:02x?} to {target:#x}");
+                    assert_eq!(s.gpr[reg::RSP], STACK_TOP - 8 * at, "{code:02x?}");
+                    // The stack began as zeros: a call wrote no return address.
+                    let mut under = [0; 8];
+                    mem.read(GuestAddr(s.gpr[reg::RSP] - 8), &mut under)
+                        .unwrap();
+                    assert_eq!(under, [0; 8], "{code:02x?} to {target:#x}");
+                }
+                for target in [
+                    0xffff_8000_0000_0000,
+                    0xffff_ffff_ff60_0000,
+                    0xffff_ffff_ff60_0400,
+                    0xffff_ffff_ff60_0800,
+                    0xffff_ffff_ffff_f000,
+                    0x7fff_ffff_f000,
+                    0x1_0000,
+                ] {
+                    let (reason, s, _) = stopped(code, target, stepping);
+                    assert!(
+                        matches!(
+                            reason,
+                            ExitReason::PageFault { rip, addr, fetch: true, write: false, .. }
+                                if rip.0 == target && addr.0 == target
+                        ),
+                        "{code:02x?} to {target:#x}: {reason:?}"
+                    );
+                    assert_eq!(s.rip.0, target);
+                    assert_eq!(
+                        s.gpr[reg::RSP],
+                        STACK_TOP.wrapping_sub(below),
+                        "{code:02x?} to {target:#x}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn call_ret_push_pop_use_the_stack() {
         // call +1; hlt; (target:) push 5; pop rbx; ret

@@ -2827,6 +2827,9 @@ impl Files {
                     // it was opened through.
                     walk_gone_or(task, &d.path, &p, at == root, named)?;
                 }
+                if !shows_its_devpts(self, &d) {
+                    return Err(Errno::ENOENT);
+                }
                 let left = d.file.left_mount();
                 // One opened through a mount of a generated directory goes on
                 // from where that mount shows it, through the mount again.
@@ -4381,7 +4384,15 @@ pub(crate) fn generated_source(
         flags,
         shallow: false,
         mount_namespace: None,
-        instance: view.as_ref().map_or(0, |view| view.device),
+        // A devpts `mount` made is the file system of its device, as its
+        // first mount has it ([`devpts_root`]).
+        instance: match &view {
+            Some(view) => view.device,
+            None if kind == "devpts" => {
+                crate::pty::Devpts::at(&c.files.devpts, &p).map_or(0, |devpts| devpts.device())
+            }
+            None => 0,
+        },
         kept: match view {
             Some(view) => Some(view.kept_again()),
             None if kind == "proc" => Some(crate::proc_mounts::Super::kept(&c.files.proc_super)),
@@ -4611,8 +4622,8 @@ pub(crate) fn devtmpfs_root(
 }
 /// The root of the new devpts `devpts` (`devpts_fill_super`), mounted with
 /// the flags `flags` ([`paludarium_vfs::mount_flags`]): the kernel has its
-/// files below [`crate::pty::Devpts::root`], and the mount gives it its
-/// device.
+/// files below [`crate::pty::Devpts::root`], and it is the file system of
+/// the devpts's device.
 pub(crate) fn devpts_root(
     c: &Context<'_>,
     flags: u32,
@@ -4629,7 +4640,7 @@ pub(crate) fn devpts_root(
         flags,
         shallow: false,
         mount_namespace: None,
-        instance: 0,
+        instance: devpts.device(),
         kept: Some(crate::pty::Devpts::kept(devpts)),
         backing: None,
     }
@@ -4974,6 +4985,9 @@ pub(crate) fn mount_at(
     // One opened through a mount of a generated file names that mount,
     // where it is (`fsmount`'s own, a bind's).
     let d = *c.files.starting_descriptor(dir)?;
+    if !shows_its_devpts(c.files, &d) {
+        return Err(Errno::ENOENT);
+    }
     mount_path_in(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false)
 }
 /// Whether the file of descriptor `fd` is on one of the kernel's internal
@@ -11116,6 +11130,20 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
     if let Some(told) = d.told.as_ref().filter(|_| !crate::mqueue::is_its(&*d.file)) {
         return told.device();
     }
+    // A file of a devpts `mount` made is on that devpts's superblock: the
+    // one of the mount it was opened on, or for a slave a master found from
+    // elsewhere (`TIOCGPTPEER`), of its terminal's devpts.
+    if crate::devices::pts_made(&d.path).is_some() {
+        let held = d.keeps.as_ref().map(|pin| pin.mount());
+        let made = |path: &[u8]| crate::devices::pts_made(path).map(|(made, _)| made);
+        let held = held.filter(|mount| mount.kernels_root().and_then(made) == made(&d.path));
+        if let Some(device) = held
+            .and_then(|mount| mount.generated_device())
+            .or_else(|| crate::pty::device_of(&d.file))
+        {
+            return device;
+        }
+    }
     if !d.path.is_empty() {
         let device = d.file.mount_device().unwrap_or_else(|| {
             // A file the kernel makes in `/proc` is on that mount, whatever
@@ -15333,6 +15361,19 @@ pub(crate) fn name_gone(file: &dyn FileHandle, path: &[u8]) -> bool {
 /// no later open.
 pub(crate) fn in_net(path: &[u8]) -> bool {
     path.windows(5).any(|part| part == b"/net/") && !path.starts_with(b"/proc/sys/")
+}
+/// Whether the place the file of `d` was opened at still shows the devpts
+/// `mount` made that the file is in: a walk that goes on from that place
+/// finds nothing where the mount is gone from it, or another is there. So
+/// for any other file.
+pub(crate) fn shows_its_devpts(files: &Files, d: &Descriptor) -> bool {
+    let (Some((made, _)), Some(place)) = (crate::devices::pts_made(&d.path), d.shown.as_deref())
+    else {
+        return true;
+    };
+    let root = crate::devices::pts_root(made);
+    let there = files.namespaced().held_mount(place, false);
+    there.is_some_and(|mount| mount.kernels_root() == Some(&root[..]))
 }
 /// Fills number `n` with the slave `file` at `path` that an open with `flags`
 /// of its master's (`TIOCGPTPEER`) gave, at the place `shown` if its devpts

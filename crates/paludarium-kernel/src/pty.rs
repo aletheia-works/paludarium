@@ -19,7 +19,7 @@ use crate::syscalls::Context;
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, wake_key};
 use paludarium_types::{Errno, GuestAddr};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 const EINTR: Errno = Errno(4);
@@ -46,6 +46,9 @@ const TIOCPKT_IOCTL: u8 = 0x40;
 
 /// `kernel.pty.max`: how many pairs may be open at once.
 const PTY_MAX: usize = 4096;
+/// `kernel.pty.reserve`: the pairs of them that only a devpts mounted from
+/// the first mount namespace takes.
+const PTY_RESERVE: usize = 1024;
 /// The line discipline's buffer, `N_TTY_BUF_SIZE`.
 const BUFFER: usize = 4096;
 /// What a side's flip buffer holds before a write to it waits
@@ -1300,13 +1303,48 @@ pub(crate) struct Devpts {
     nodes: Arc<crate::devices::Changes>,
     /// In the machine's own: whether `mount` ever made one.
     ever: AtomicBool,
-    /// The device of one `mount` made ([`Self::device`]).
-    device: std::sync::atomic::AtomicU64,
+    /// The superblock of one `mount` made, which it keeps, and its device
+    /// with it, for as long as it lasts ([`Self::device`]).
+    superblock: Option<paludarium_vfs::GeneratedSuper>,
+    /// Whether it was mounted from the first mount namespace, as the
+    /// machine's own is: the others leave [`PTY_RESERVE`] pairs for these.
+    reserve: bool,
     options: Mutex<MountOptions>,
     terminals: Mutex<BTreeMap<u32, Weak<Terminal>>>,
+    /// What the machine has one of, whichever devpts a terminal is of.
+    all: Arc<All>,
+}
+/// What every devpts of a machine shares.
+#[derive(Default)]
+struct All {
+    /// Linux's `pty_count`: the pairs there are, in all of them.
+    pairs: AtomicUsize,
     /// Linux's `redirect`: the terminal file `TIOCCONS` gave the console's
     /// output, which it holds open until its terminal hangs up.
     redirect: Mutex<Option<Arc<dyn FileHandle>>>,
+}
+/// One pair counted in [`All::pairs`], for as long as its terminal lasts.
+struct Counted(Arc<All>);
+impl Counted {
+    /// Counts one more unless there are `most` already (`ENOSPC`).
+    fn take(all: &Arc<All>, most: usize) -> Result<Self, Errno> {
+        let mut pairs = all.pairs.load(Ordering::SeqCst);
+        while let Err(now) =
+            (all.pairs).compare_exchange(pairs, pairs + 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            pairs = now;
+        }
+        if pairs >= most {
+            all.pairs.fetch_sub(1, Ordering::SeqCst);
+            return Err(ENOSPC);
+        }
+        Ok(Self(Arc::clone(all)))
+    }
+}
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.pairs.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 impl Default for Devpts {
     fn default() -> Self {
@@ -1315,18 +1353,27 @@ impl Default for Devpts {
             others: Mutex::default(),
             nodes: Arc::default(),
             ever: AtomicBool::new(false),
-            device: std::sync::atomic::AtomicU64::new(0),
+            superblock: None,
+            reserve: true,
             options: Mutex::new(MountOptions::from_start_up()),
             terminals: Mutex::default(),
-            redirect: Mutex::default(),
+            all: Arc::default(),
         }
     }
 }
 impl Devpts {
     /// A new devpts with `options` (`devpts_fill_super`), `self` being the
     /// machine's own: one with terminals and numbers of its own, whose
-    /// `ptmx` has the options' mode.
-    pub(crate) fn another(&self, options: MountOptions) -> Arc<Self> {
+    /// `ptmx` has the options' mode and the `owner` who mounts it
+    /// (`mknod_ptmx`), of the superblock `superblock`, with `reserve` when
+    /// it is mounted from the first mount namespace.
+    pub(crate) fn another(
+        &self,
+        options: MountOptions,
+        superblock: paludarium_vfs::GeneratedSuper,
+        owner: (u32, u32),
+        reserve: bool,
+    ) -> Arc<Self> {
         let mut others = self.others.lock().unwrap_or_else(PoisonError::into_inner);
         others.1.retain(|_, other| other.strong_count() != 0);
         others.0 += 1;
@@ -1334,11 +1381,15 @@ impl Devpts {
         let new = Arc::new(Self {
             made: others.0,
             options: Mutex::new(options),
+            superblock: Some(superblock),
+            reserve,
+            all: Arc::clone(&self.all),
             ..Self::default()
         });
         let ptmx = crate::devices::Entry::Ptmx { devpts: true };
+        let (uid, gid) = owner;
         new.nodes
-            .change(ptmx, Some(options.ptmx_mode), None, None, None);
+            .change(ptmx, Some(options.ptmx_mode), Some(uid), Some(gid), None);
         others.1.insert(new.made, Arc::downgrade(&new));
         new
     }
@@ -1369,14 +1420,21 @@ impl Devpts {
     pub(crate) fn root(&self) -> Vec<u8> {
         crate::devices::pts_root(self.made)
     }
-    /// The device of its superblock, which its mount gave it: 0 for the
-    /// machine's own, whose device the mount table has.
+    /// The device of its superblock: 0 for the machine's own, whose device
+    /// the mount table has.
     pub(crate) fn device(&self) -> u64 {
-        self.device.load(Ordering::Relaxed)
+        self.superblock
+            .as_ref()
+            .map_or(0, paludarium_vfs::GeneratedSuper::device)
     }
-    /// Notes the device its mount gave it, once, as it is mounted.
-    pub(crate) fn mounted(&self, device: u64) {
-        self.device.store(device, Ordering::Relaxed);
+    /// Whether `kept`, what a mount of a devpts keeps
+    /// ([`paludarium_vfs::NamespacedFs::devpts_of`]), is of this one: the
+    /// machine's own for a mount that keeps none.
+    fn is(self: &Arc<Self>, kept: Option<&paludarium_vfs::Kept>) -> bool {
+        match kept.and_then(Self::of) {
+            Some(found) => Arc::ptr_eq(&found, self),
+            None => self.made == 0,
+        }
     }
     /// What keeps the changes of its directory and its `ptmx`: `own`, the
     /// machine's, for the machine's own devpts.
@@ -1410,7 +1468,9 @@ impl Devpts {
             .unwrap_or_else(PoisonError::into_inner)
     }
     /// A new pair with the lowest free number (`ENOSPC` past
-    /// `kernel.pty.max`, or for a number past the option `max`), its slave
+    /// `kernel.pty.max` pairs in every devpts together, less
+    /// `kernel.pty.reserve` for one not mounted from the first mount
+    /// namespace, or for a number past the option `max`), its slave
     /// locked, and owned by `uid` and `gid` unless the options name others.
     fn create(
         self: &Arc<Self>,
@@ -1421,17 +1481,17 @@ impl Devpts {
         let options = self.options();
         let mut terminals = self.lock();
         terminals.retain(|_, terminal| terminal.strong_count() != 0);
-        if terminals.len() >= PTY_MAX {
-            return Err(ENOSPC);
-        }
+        let most = PTY_MAX - if self.reserve { 0 } else { PTY_RESERVE };
+        let counted = Counted::take(&self.all, most)?;
         let index = (0..options.max)
             .find(|n| !terminals.contains_key(n))
             .ok_or(ENOSPC)?;
         let terminal = Arc::new(Terminal {
             index,
+            counted,
             hub: Arc::clone(hub),
             processes: Arc::downgrade(processes),
-            devpts: Arc::downgrade(self),
+            devpts: Arc::clone(self),
             node: Arc::new(SlaveNode {
                 index,
                 attributes: Mutex::new(Attributes {
@@ -1494,9 +1554,12 @@ pub(crate) struct Terminal {
     index: u32,
     hub: Arc<ReadinessHub>,
     processes: Weak<Processes>,
-    devpts: Weak<Devpts>,
+    /// Its devpts, which lasts while a side of it is open.
+    devpts: Arc<Devpts>,
     node: Arc<SlaveNode>,
     state: Mutex<State>,
+    /// Its place in the count of all pairs, and what all devpts share.
+    counted: Counted,
 }
 /// The inode of a slave. The terminal has it, and so has an `O_PATH`
 /// descriptor of the slave, which does not keep the terminal, nor its number,
@@ -1637,17 +1700,15 @@ impl Terminal {
         };
         drop(released);
         // The redirect goes after the lock, as dropping it may close a slave.
-        let redirect = self.devpts.upgrade().and_then(|devpts| {
-            let mut redirect = devpts
-                .redirect
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+        let redirect = {
+            let all = &self.counted.0;
+            let mut redirect = all.redirect.lock().unwrap_or_else(PoisonError::into_inner);
             let ours = redirect
                 .as_ref()
                 .and_then(side)
                 .is_some_and(|side| Arc::ptr_eq(side.terminal(), self));
             if ours { redirect.take() } else { None }
-        });
+        };
         drop(redirect);
         self.changed();
         if let Some(processes) = self.processes.upgrade() {
@@ -1782,8 +1843,6 @@ pub(crate) struct Master {
     /// The devpts its terminal is of, which stays for as long as it is
     /// open, with no mount of it left too.
     devpts: Arc<Devpts>,
-    /// It was opened by that devpts's own `ptmx`, not by `/dev/ptmx`.
-    own: bool,
 }
 impl Drop for Master {
     /// `pty_close` of the master: the slave hangs up, its name goes, and
@@ -1829,6 +1888,13 @@ impl Slave {
     }
 }
 
+/// The device of the devpts `mount` made that the terminal file `file` is
+/// of; none for another file, and for a terminal of the machine's own.
+pub(crate) fn device_of(file: &Arc<dyn FileHandle>) -> Option<u64> {
+    let side = side(file)?;
+    let devpts = &side.terminal().devpts;
+    (devpts.made != 0).then(|| devpts.device())
+}
 /// Opens `/dev/ptmx`, or with `own` a devpts's own `ptmx`, which the kernel
 /// has at that path: a new pair of that devpts, whose locked slave's number
 /// `TIOCGPTN` gives. With `place`, `ptmx` is at that path in another mount,
@@ -1870,7 +1936,6 @@ pub(crate) fn open_master(
         node: crate::devices::Node::new(entry, &nodes),
         place,
         devpts,
-        own: own.is_some(),
     }))
 }
 
@@ -2551,8 +2616,10 @@ fn terminal_ioctl(
             if !paludarium_host::fs::lets_write(side.flags()) {
                 return Err(Errno::EBADF);
             }
-            let devpts = &c.files.devpts;
-            let mut redirect = devpts
+            // One for the machine, whichever devpts the terminal is of.
+            let mut redirect = terminal
+                .counted
+                .0
                 .redirect
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -2756,24 +2823,26 @@ fn terminal_ioctl(
             let flags = arg as u32;
             let fd = c.files.reserve(c.group.nofile())?;
             // The slave in the devpts the master finds now, by the mount it
-            // was opened through (`devpts_mntget`).
+            // was opened through (`devpts_mntget`): its own, or none
+            // (`ENODEV`) where the place has another devpts by now.
             let (place, root) = match side {
                 Side::Master(master) => (master.place.as_deref(), master.devpts.root()),
                 Side::Slave(_) => (None, crate::devices::pts_root(0)),
             };
-            // A master opened by the `ptmx` of a devpts `mount` made is in
-            // that devpts wherever its mount is; one no place shows any
-            // more names its slave from its own root. Not for a thread in a
-            // Landlock domain, which is refused as before: what Linux
-            // answers it there is not measured.
-            let free = c.process.credentials.landlock == Default::default();
-            let own = free
-                && matches!(side, Side::Master(master) if master.own && master.devpts.made != 0);
+            let its = |kept: Option<&paludarium_vfs::Kept>| match side {
+                Side::Master(master) => master.devpts.is(kept),
+                Side::Slave(_) => true,
+            };
+            // One of a devpts `mount` made is found by a place only.
+            let unplaced = place.is_none() && !its(None);
             let devpts = place
-                .map(|place| match c.files.namespaced().devpts_of(place, true) {
-                    Ok((dir, _)) => Ok(dir),
-                    Err(_) if own => Ok(Vec::new()),
-                    Err(e) => Err(e),
+                .ok_or(Errno::ENOENT)
+                .map(Some)
+                .or_else(|e| if unplaced { Err(e) } else { Ok(None) })
+                .inspect_err(|_| c.files.unreserve(fd))?
+                .map(|place| {
+                    let (dir, kept) = c.files.namespaced().devpts_of(place, true)?;
+                    its(kept.as_ref()).then_some(dir).ok_or(Errno(19))
                 })
                 .transpose()
                 .inspect_err(|_| c.files.unreserve(fd))?;

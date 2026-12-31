@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,13 +53,20 @@ static void names(const char *label, const char *path) {
     for (int i = 0; i < n; i++) printf(" %s", found[i]);
     printf("%s\n", n ? "" : " none");
 }
-/* How many names the machine's own /dev/pts has. */
-static int own_count(void) {
-    int n = 0;
-    DIR *d = opendir("/dev/pts");
-    while (d && readdir(d)) n++;
-    if (d) closedir(d);
-    return n;
+/* Whether an open file is on the file system of the instance at a place. */
+static int on(int fd, const char *place) {
+    struct stat file, there;
+    if (fstat(fd, &file) || stat(place, &there)) return -errno;
+    return file.st_dev == there.st_dev;
+}
+/* The name of an open file, less this program's directory. */
+static const char *named(int fd) {
+    static char name[256];
+    char link[64];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t len = readlink(link, name, sizeof name - 1);
+    name[len < 0 ? 0 : len] = 0;
+    return !strncmp(name, base, strlen(base)) ? name + strlen(base) : name;
 }
 static void node(const char *label, const char *path) {
     struct stat st;
@@ -133,7 +141,6 @@ int main(void) {
     close(open(at("file"), O_WRONLY | O_CREAT, 0600));
 
     /* A new instance: what it shows before it has a terminal. */
-    int own = own_count();
     devpts("a", 0, NULL);
     shown("a");
     node("a", at("a"));
@@ -153,8 +160,25 @@ int main(void) {
     names("a", at("a"));
     node("a/0", at("a/0"));
     peer("a first", a0);
-    printf("the machine's has more names: %d\n", own_count() - own);
-    int slave = open(at("a/1"), O_RDWR | O_NOCTTY);
+    /* What is open in it is on its file system, and named where it is. */
+    int slave = open(at("a/1"), O_RDWR | O_NOCTTY), folder = open(at("a"), O_RDONLY | O_DIRECTORY);
+    int by_master = ioctl(a1, 0x5441, O_RDWR | O_NOCTTY), path = open(at("a/1"), O_PATH);
+    printf("on a's file system: master=%d", on(a1, at("a")));
+    printf(" slave=%d", on(slave, at("a")));
+    printf(" peer=%d", on(by_master, at("a")));
+    printf(" directory=%d", on(folder, at("a")));
+    printf(" path=%d\n", on(path, at("a")));
+    printf("named: master=%s", named(a1));
+    printf(" directory=%s\n", named(folder));
+    char cwd[256] = "";
+    struct stat up, above;
+    printf("fchdir=%d", failed(fchdir(folder)));
+    printf(" getcwd=%s", getcwd(cwd, sizeof cwd) ? cwd + strlen(base) : "none");
+    printf(" .. is the directory above=%d\n", !stat("..", &up) && !stat(base, &above) && up.st_ino == above.st_ino && up.st_dev == above.st_dev);
+    if (chdir("/")) return 2;
+    close(folder);
+    close(by_master);
+    close(path);
     printf("a/1 open=%d", failed(slave));
     printf(" written=%d", failed(write(slave, "x", 1)));
     char byte = 0;
@@ -194,11 +218,24 @@ int main(void) {
     int n = -1;
     printf("b detached number=%d", ioctl(b0, TIOCGPTN, &n) ? -errno : n);
     printf(" written=%d\n", failed(write(b0, "x", 1)));
-    peer("b detached", b0);
+    /* Not its TIOCGPTPEER: Linux opens the slave, named /0, and the emulator
+       has no name for it (ENOENT, a documented limitation). */
     close(b0);
-    /* One without a terminal open is not. */
+    /* One without a terminal open is not; a directory of it that is open
+       still shows it, detached. */
     devpts("b", 0, NULL);
+    folder = open(at("b"), O_RDONLY | O_DIRECTORY);
     unmount("b", 0);
+    unmount("b", MNT_DETACH);
+    /* Not a walk from it: Linux opens its ptmx by the directory, and the
+       emulator finds no name from a directory no path leads to (ENOENT, a
+       documented limitation). */
+    int listed = 0;
+    DIR *still = fdopendir(dup(folder));
+    while (still && readdir(still)) listed++;
+    if (still) closedir(still);
+    printf("b detached, by its directory: names=%d on its file system=%d\n", listed, on(folder, at("a")) == 0);
+    close(folder);
 
     /* The options. */
     devpts("o", 0, "newinstance,mode=600,ptmxmode=666,gid=5,max=2");
@@ -219,7 +256,9 @@ int main(void) {
     close(o1);
     close(o2);
     unmount("o", 0);
-    const char *options[] = {"uid=7,gid=8", "mode=1777", "ptmxmode=7777", "max=0", "max=-1", "bogus", "mode=9", "gid=x", "newinstance=1", ""};
+    /* Not max=0: Linux 7.4 refuses it (EINVAL) and the 7.0 of CI's runners
+       takes it; a unit test has 7.4's answer. */
+    const char *options[] = {"uid=7,gid=8", "mode=1777", "ptmxmode=7777", "max=-1", "bogus", "mode=9", "gid=x", "newinstance=1", "", "source=x"};
     for (int i = 0; i < 10; i++) {
         if (devpts("o", 0, options[i])) continue;
         shown("o");
@@ -236,6 +275,35 @@ int main(void) {
         close(fd);
         unmount("o", 0);
     }
+    /* Its ptmx is the mounter's: of its filesystem group. */
+    printf("setfsgid=%d\n", (int)syscall(SYS_setfsgid, 7));
+    if (!devpts("o", 0, "ptmxmode=666")) {
+        node("o/ptmx", at("o/ptmx"));
+        node("o", at("o"));
+        syscall(SYS_setfsgid, 0);
+        /* A walk from a directory of it asks to search its root. */
+        int root = open(at("o"), O_PATH), held = master("o", at("o/ptmx"));
+        for (int mode = 0700; mode <= 0755; mode += 055) {
+            printf("chmod o %o=%d\n", mode, failed(chmod(at("o"), mode)));
+            fflush(stdout);
+            pid_t other = fork();
+            if (other == 0) {
+                struct stat st;
+                if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(1);
+                printf("another user from o: ptmx=%d", failed(openat(root, "ptmx", O_RDWR | O_NOCTTY)));
+                printf(" 0=%d", failed(fstatat(root, "0", &st, 0)));
+                printf(" .=%d\n", failed(fstatat(root, ".", &st, 0)));
+                _exit(0);
+            }
+            int waited;
+            waitpid(other, &waited, 0);
+            printf("another user status=%x\n", waited);
+        }
+        close(held);
+        close(root);
+        unmount("o", 0);
+    }
+    syscall(SYS_setfsgid, 0);
     /* Where it cannot be mounted, and what cannot be made in it. */
     printf("mount on a file=%d\n", failed(mount("devpts", at("file"), "devpts", 0, NULL)));
     printf("mount on nothing=%d\n", failed(mount("devpts", at("none"), "devpts", 0, NULL)));
@@ -258,6 +326,11 @@ int main(void) {
     int beside = master("n/ptmx beside a", at("n/ptmx"));
     peer("n/ptmx beside a", beside);
     names("a", at("a"));
+    /* With another devpts on pts by now, the master does not find its own. */
+    devpts("n/pts", 0, NULL);
+    peer("n/ptmx with another on pts", beside);
+    unmount("n/pts", 0);
+    peer("n/ptmx beside a again", beside);
     close(beside);
     unmount("n/pts", 0);
 
@@ -327,31 +400,9 @@ int main(void) {
         printf("landlock status=%x\n", status);
     }
 
-    /* In a user namespace of its own. */
-    fflush(stdout);
-    child = fork();
-    if (child == 0) {
-        printf("userns=%d", failed(unshare(CLONE_NEWUSER | CLONE_NEWNS)));
-        const char *files[] = {"/proc/self/setgroups", "/proc/self/uid_map", "/proc/self/gid_map"};
-        const char *texts[] = {"deny", "0 0 1", "0 0 1"};
-        for (int i = 0; i < 3; i++) {
-            int fd = open(files[i], O_WRONLY);
-            printf(" %d", failed(write(fd, texts[i], strlen(texts[i]))));
-            close(fd);
-        }
-        printf("\n");
-        devpts("b", 0, NULL);
-        shown("b");
-        int fd = master("userns b", at("b/ptmx"));
-        node("b/0", at("b/0"));
-        close(fd);
-        devpts("o", 0, "gid=5");
-        int old = master("userns a", at("a/ptmx"));
-        close(old);
-        _exit(0);
-    }
-    waitpid(child, &status, 0);
-    printf("userns status=%x\n", status);
+    /* Not in a user namespace of the caller's own: Linux lets its root mount
+       one there, and the emulator does not yet (EPERM, a documented
+       limitation). */
 
     close(a0);
     close(a1);

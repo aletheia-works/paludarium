@@ -1,6 +1,7 @@
 //! Mounts of type devpts: each is a devpts of its own, with its own
-//! terminals and numbers. The expected results are Linux 7.4's, which the
-//! `devpts_instances` differential test compares too.
+//! terminals and numbers. The expected results are Linux 7.4's where the
+//! `devpts_instances` differential test has the same rows; a test says so
+//! where its results are not compared there.
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;
@@ -10,6 +11,12 @@ const OUT: u64 = DATA + 0x4000;
 const READ: u64 = 0;
 const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
+const FSTAT: u64 = 5;
+const SETRESUID: u64 = 117;
+const SETFSGID: u64 = 123;
+const GETDENTS64: u64 = 217;
+const UNSHARE: u64 = 272;
+const PRLIMIT64: u64 = 302;
 const IOCTL: u64 = 16;
 const GETCWD: u64 = 79;
 const FCHDIR: u64 = 81;
@@ -26,8 +33,15 @@ const DIRECTORY: u64 = 0o200_000;
 const TIOCGPTN: u64 = 0x8004_5430;
 const TIOCSPTLCK: u64 = 0x4004_5431;
 const TIOCGPTPEER: u64 = 0x5441;
+const TIOCCONS: u64 = 0x541d;
+const O_PATH: u64 = 0o10_000_000;
+const CLONE_NEWNS: u64 = 0x2_0000;
+const CLONE_NEWUSER: u64 = 0x1000_0000;
 
+const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
+const EACCES: i64 = -13;
+const ENODEV: i64 = -19;
 const EBUSY: i64 = -16;
 const ENOTDIR: i64 = -20;
 const EINVAL: i64 = -22;
@@ -203,12 +217,19 @@ fn a_devpts_in_use_is_busy_and_lives_on_detached() {
     assert_eq!(e.call(UMOUNT2, [at, MNT_DETACH, 0, 0, 0]), 0);
     assert_eq!(e.stat("/b/0"), ENOENT);
     assert_eq!(number(&mut e, b0), 0);
-    assert_eq!(peer(&mut e, b0), "/0");
-    // A new one there is another: the old one's terminal is not in it.
+    // No place shows its devpts: no name for its slave (Linux opens it and
+    // names it `/0`).
+    let peer_of = |e: &mut Env, fd: i64| e.call(IOCTL, [fd as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
+    assert_eq!(peer_of(&mut e, b0), ENOENT);
+    // A new one there is another: the old one's terminal is not in it, and
+    // the old master does not take its slave from it.
     assert_eq!(devpts(&mut e, "/b", ""), 0);
     assert_eq!(e.stat("/b/0"), ENOENT);
     let new = master(&mut e, "/b/ptmx");
     assert_eq!(number(&mut e, new), 0);
+    assert_eq!(e.stat("/b/0"), 0);
+    assert_eq!(peer_of(&mut e, b0), ENODEV);
+    assert_eq!(peer(&mut e, new), "/b/0");
     close(&mut e, new);
     close(&mut e, b0);
     assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), 0);
@@ -252,4 +273,187 @@ fn a_new_devpts_takes_its_options() {
     assert_eq!(e.call(MOUNT, [source, at, kind, 0, 0]), ENOTDIR);
     let at = e.put(1, "/none");
     assert_eq!(e.call(MOUNT, [source, at, kind, 0, 0]), ENOENT);
+}
+
+/// `st_dev` of the open file `fd`.
+fn held_device(e: &mut Env, fd: i64) -> u64 {
+    assert_eq!(e.call(FSTAT, [fd as u64, OUT, 0, 0, 0]), 0);
+    e.m.read_u64(GuestAddr(OUT)).unwrap()
+}
+/// The owner and the group of `path`.
+fn owner(e: &mut Env, path: &str) -> (u32, u32) {
+    assert_eq!(e.stat(path), 0, "{path}");
+    let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+    ((word(24) >> 32) as u32, word(32) as u32)
+}
+
+#[test]
+fn a_file_open_in_a_new_devpts_is_on_its_device() {
+    let mut e = Env::new();
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    let (its, machines) = (device(&mut e, "/a"), device(&mut e, "/dev/pts"));
+    assert_ne!(its, machines);
+    let a0 = master(&mut e, "/a/ptmx");
+    let slave = e.on(OPEN, "/a/0", [RDWR_NOCTTY, 0]);
+    let by_master = e.call(IOCTL, [a0 as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
+    let directory = e.on(OPEN, "/a", [DIRECTORY, 0]);
+    let path = e.on(OPEN, "/a/0", [O_PATH, 0]);
+    for fd in [a0, slave, by_master, directory, path] {
+        assert!(fd >= 0, "{fd}");
+        assert_eq!(held_device(&mut e, fd), its, "{fd}");
+    }
+    // So too the slave a master of `/dev`'s kind of `ptmx` opens, which is
+    // on no mount of the devpts.
+    e.on(MKDIR, "/n", [0o755, 0]);
+    let (source, at, kind) = (e.put(0, "none"), e.put(1, "/n"), e.put(2, "devtmpfs"));
+    assert_eq!(e.call(MOUNT, [source, at, kind, 0, 0]), 0);
+    assert_eq!(devpts(&mut e, "/n/pts", ""), 0);
+    let beside = master(&mut e, "/n/ptmx");
+    let found = e.call(IOCTL, [beside as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
+    assert!(found >= 0, "{found}");
+    let theirs = device(&mut e, "/n/pts");
+    assert_ne!(theirs, its);
+    assert_eq!(held_device(&mut e, found), theirs);
+    // With another devpts on `pts` by now, the master finds none that is
+    // its own (`ENODEV`, as Linux 7.4).
+    assert_eq!(devpts(&mut e, "/n/pts", ""), 0);
+    let lost = e.call(IOCTL, [beside as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
+    assert_eq!(lost, ENODEV);
+    // The slave keeps its devpts, and is on its device, with its master
+    // closed and no mount of it left.
+    close(&mut e, beside);
+    let at = e.put(1, "/n/pts");
+    assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(UMOUNT2, [at, MNT_DETACH, 0, 0, 0]), 0);
+    assert_eq!(held_device(&mut e, found), theirs);
+}
+
+#[test]
+fn a_new_devpts_keeps_its_device_and_shows_its_names_while_a_directory_of_it_is_open() {
+    let mut e = Env::new();
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    let its = device(&mut e, "/a");
+    let directory = e.on(OPEN, "/a", [DIRECTORY, 0]);
+    let at = e.put(1, "/a");
+    assert_eq!(e.call(UMOUNT2, [at, MNT_DETACH, 0, 0, 0]), 0);
+    // No other file system takes its device meanwhile.
+    for place in ["/b", "/c"] {
+        assert_eq!(devpts(&mut e, place, ""), 0);
+        assert_ne!(device(&mut e, place), its);
+    }
+    assert_eq!(held_device(&mut e, directory), its);
+    assert!(e.call(GETDENTS64, [directory as u64, OUT, 0x1000, 0, 0]) > 0);
+    // A walk from it finds no name yet (Linux opens `ptmx` by it): as from
+    // any directory whose mount no path leads to, which is being changed.
+    let name = e.put(2, "ptmx");
+    let a0 = e.call(OPENAT, [directory as u64, name, RDWR_NOCTTY, 0, 0]);
+    assert_eq!(a0, ENOENT);
+    // Nor in another devpts that is mounted there by now.
+    assert_eq!(devpts(&mut e, "/a", "ptmxmode=666"), 0);
+    let other = master(&mut e, "/a/ptmx");
+    for name in ["ptmx", "0"] {
+        let name = e.put(2, name);
+        let fd = e.call(OPENAT, [directory as u64, name, O_PATH, 0, 0]);
+        assert_eq!(fd, ENOENT);
+    }
+    let through = format!("/proc/self/fd/{directory}/0");
+    assert_eq!(e.stat(&through), ENOENT);
+    assert_eq!(e.stat("/a/0"), 0);
+    assert_eq!(link(&mut e, &format!("/proc/self/fd/{directory}")), "/a");
+    close(&mut e, other);
+}
+
+/// Not compared with Linux: `kernel.pty.max` and `kernel.pty.reserve` are
+/// as its documentation has them.
+#[test]
+fn the_pairs_of_every_devpts_count_together() {
+    let mut e = Env::new();
+    let limits = e.put(0, "");
+    e.m.write(GuestAddr(limits), &[8192u64.to_le_bytes(); 2].concat())
+        .unwrap();
+    assert_eq!(e.call(PRLIMIT64, [0, 7, limits, 0, 0]), 0);
+    // One mounted from another mount namespace leaves 1024 of the 4096.
+    assert_eq!(e.call(UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0]), 0);
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    for n in 0..3072 {
+        let fd = e.on(OPEN, "/a/ptmx", [RDWR_NOCTTY, 0]);
+        assert!(fd >= 0, "{n}: {fd}");
+    }
+    assert_eq!(e.on(OPEN, "/a/ptmx", [RDWR_NOCTTY, 0]), ENOSPC);
+    // The machine's own takes them, and no more than all together.
+    for n in 3072..4096 {
+        let fd = e.on(OPEN, "/dev/ptmx", [RDWR_NOCTTY, 0]);
+        assert!(fd >= 0, "{n}: {fd}");
+    }
+    assert_eq!(e.on(OPEN, "/dev/ptmx", [RDWR_NOCTTY, 0]), ENOSPC);
+    // A pair that goes leaves room for one of any of them.
+    close(&mut e, 3);
+    let fd = e.on(OPEN, "/dev/ptmx", [RDWR_NOCTTY, 0]);
+    assert!(fd >= 0, "{fd}");
+}
+
+/// Not compared with Linux, which gives `ptmx` the filesystem IDs of the
+/// caller of `mount` (`mknod_ptmx`).
+#[test]
+fn the_ptmx_of_a_new_devpts_is_its_mounters() {
+    let mut e = Env::new();
+    e.on(MKDIR, "/a", [0o755, 0]);
+    e.call(SETFSGID, [7, 0, 0, 0, 0]);
+    assert_eq!(devpts(&mut e, "/a", "ptmxmode=060"), 0);
+    e.call(SETFSGID, [0, 0, 0, 0, 0]);
+    assert_eq!(owner(&mut e, "/a/ptmx"), (0, 7));
+    assert_eq!(owner(&mut e, "/a"), (0, 0));
+    // The source the call names is the one it has: another is a second.
+    assert_eq!(devpts(&mut e, "/b", "source=x"), EINVAL);
+}
+
+/// Not compared with Linux: `may_lookup` of the directory a walk starts in.
+#[test]
+fn a_walk_from_a_devpts_asks_to_search_its_root() {
+    let mut e = Env::new();
+    assert_eq!(devpts(&mut e, "/a", "ptmxmode=666"), 0);
+    let a0 = master(&mut e, "/a/ptmx");
+    assert_eq!(e.on(CHMOD, "/a", [0o700, 0]), 0);
+    let directory = e.on(OPEN, "/a", [O_PATH, 0]);
+    assert!(directory >= 0);
+    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+    for name in ["ptmx", "0", "./ptmx"] {
+        let name = e.put(2, name);
+        let fd = e.call(OPENAT, [directory as u64, name, O_PATH, 0, 0]);
+        assert_eq!(fd, EACCES);
+    }
+    assert_eq!(e.call(FCHDIR, [directory as u64, 0, 0, 0, 0]), EACCES);
+    let _ = a0;
+}
+
+#[test]
+fn the_console_is_given_back_by_a_terminal_of_any_devpts() {
+    let mut e = Env::new();
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    let a0 = master(&mut e, "/a/ptmx");
+    let slave = e.on(OPEN, "/a/0", [RDWR_NOCTTY, 0]);
+    assert_eq!(e.call(IOCTL, [slave as u64, TIOCCONS, 0, 0, 0]), 0);
+    let own = master(&mut e, "/dev/ptmx");
+    let name = format!("/dev/pts/{}", number(&mut e, own));
+    let other = e.on(OPEN, &name, [RDWR_NOCTTY, 0]);
+    assert_eq!(e.call(IOCTL, [other as u64, TIOCCONS, 0, 0, 0]), EBUSY);
+    // Its master closed, the terminal hangs up and the console is free.
+    close(&mut e, a0);
+    assert_eq!(e.call(IOCTL, [other as u64, TIOCCONS, 0, 0, 0]), 0);
+    // And the number the slave held is.
+    close(&mut e, slave);
+    let again = master(&mut e, "/a/ptmx");
+    assert_eq!(number(&mut e, again), 0);
+}
+
+/// Linux lets the root of a user namespace mount one; not here yet.
+#[test]
+fn a_devpts_is_not_mounted_in_a_user_namespace_yet() {
+    let mut e = Env::new();
+    e.on(MKDIR, "/a", [0o755, 0]);
+    assert_eq!(
+        e.call(UNSHARE, [CLONE_NEWUSER | CLONE_NEWNS, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(devpts(&mut e, "/a", ""), EPERM);
 }

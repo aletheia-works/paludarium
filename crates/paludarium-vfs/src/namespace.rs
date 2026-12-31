@@ -400,6 +400,10 @@ enum Holds {
     Memory(Arc<Superblock>),
     /// The names the kernel does not make ([`GeneratedSource::backing`]).
     Generated(GeneratedBacking),
+    /// What the kernel keeps with a file system it makes all the files of
+    /// ([`GeneratedSource::kept`]): a file open on a mount of it keeps that
+    /// as the mount does, once the mount is gone too.
+    Kept { _held: Kept },
 }
 impl Drop for Token {
     fn drop(&mut self) {
@@ -573,6 +577,13 @@ impl HeldMount {
             superblock: self.0.token().state.read_only.load(Ordering::SeqCst),
         }
     }
+    /// The device of its superblock, for one of a file system the kernel
+    /// makes the files of that has a device of its own
+    /// ([`GeneratedSuper::device`]), wherever the mount is.
+    #[must_use]
+    pub fn generated_device(&self) -> Option<u64> {
+        GeneratedSuper::of(&self.0.token().state).map(|superblock| superblock.device())
+    }
     /// For a mount of files the kernel makes, the kernel's own path of the one
     /// at its root, wherever the mount is.
     #[must_use]
@@ -586,7 +597,7 @@ impl HeldMount {
     pub fn statfs(&self) -> (Option<FsStats>, u64) {
         let token = self.0.token();
         let stats = match &token.holds {
-            Holds::Nothing => None,
+            Holds::Nothing | Holds::Kept { .. } => None,
             Holds::Memory(sb) => sb.stats(sb.fs.statfs(b"/")).ok(),
             Holds::Generated(names) => names.0.statfs(b"/").ok(),
         };

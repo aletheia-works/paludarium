@@ -1407,11 +1407,12 @@ fn devtmpfs_reconfigured(c: &Context<'_>, asked: &Tmpfs) -> Result<(), Refused> 
 }
 
 /// `do_new_mount` of type devpts, with `source` its name: its options
-/// (`devpts_parse_param`, `EINVAL`), then CAP_SYS_ADMIN in the caller's
-/// user namespace (`mount_capable`, as the type is `FS_USERNS_MOUNT`,
-/// `EPERM`), then a new devpts with terminals of its own
+/// (`devpts_parse_param`, `EINVAL`, a second source too), then
+/// CAP_SYS_ADMIN in the first user namespace (`EPERM`; Linux asks for it in
+/// the caller's own, as the type is `FS_USERNS_MOUNT`, which is not here
+/// yet), then a new devpts with terminals of its own
 /// (`devpts_fill_super`: every mount is one, with or without
-/// `newinstance`), mounted on the target with the flags `mount_flags`
+/// `newinstance`), its `ptmx` owned by the caller's filesystem IDs, mounted on the target with the flags `mount_flags`
 /// ([`lock_mount`], `check_mnt`, `ENOTDIR` for a target that is no
 /// directory), its superblock with the flags `sb_flags` and those the
 /// options name.
@@ -1424,14 +1425,17 @@ fn new_devpts(
     ns: &Namespace,
 ) -> Result<u64, Errno> {
     let mut common = Tmpfs::fresh(c, None);
-    let mut asked = devptsfs::Devpts::default();
+    // The call's own source is the first one named.
+    let mut asked = devptsfs::Devpts::sourced(source.is_some());
     for option in data.map(split_options).unwrap_or_default() {
         let Some((key, value)) = option_pair(option) else {
             continue;
         };
         asked.parse(c, &mut common, key, Value::of(value))?;
     }
-    if !c.process.credentials.administers_own() {
+    // Not yet in a user namespace of the caller's own, where Linux lets its
+    // root mount one.
+    if !c.process.credentials.capable(CAP_SYS_ADMIN) {
         return Err(Errno::EPERM);
     }
     lock_mount(c, refused)?;
@@ -1442,12 +1446,18 @@ fn new_devpts(
         return Err(Errno::ENOTDIR);
     }
     let sb_flags = (sb_flags | common.sb_set) & !common.sb_clear;
-    let devpts = c.files.devpts.another(asked.options);
-    let root = crate::files::devpts_root(c, mount_flags, &devpts);
-    let source = source.unwrap_or_else(|| b"none".to_vec());
     let (read_only, common) = (sb_flags & MS_RDONLY != 0, common_flags(sb_flags));
     let namespaced = c.files.namespaced();
-    devpts.mounted(namespaced.mount_generated(target, root, source, 0, read_only, common)?);
+    // The devpts keeps its superblock, so its device is its own for as long
+    // as a mount or an open terminal keeps the devpts.
+    let superblock = namespaced.generated_super(read_only, common);
+    let creds = &c.process.credentials;
+    let reserve = Arc::ptr_eq(&c.files.mount_table(), c.files.first_mounts());
+    let owner = (creds.fsuid, creds.fsgid);
+    let devpts = (c.files.devpts).another(asked.options, superblock.clone(), owner, reserve);
+    let root = crate::files::devpts_root(c, mount_flags, &devpts);
+    let source = source.unwrap_or_else(|| b"none".to_vec());
+    namespaced.mount_generated_super(target, root, &superblock, source, 0)?;
     Ok(0)
 }
 

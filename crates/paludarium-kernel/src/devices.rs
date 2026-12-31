@@ -166,9 +166,10 @@ pub(crate) fn directory_stat() -> FileStat {
     }
 }
 /// What `chmod`, `chown` and `utimensat` changed of `/dev`'s own nodes and
-/// of devpts's directory and `ptmx`, one devtmpfs and one devpts for the
-/// whole machine, by whose the node is and its inode: Linux keeps them in
-/// the node's inode for as long as the machine runs.
+/// of a devpts's directory and `ptmx`, by whose the node is and its inode:
+/// one for the machine's devtmpfs and the devpts it starts with, and one
+/// for each devpts `mount` made ([`crate::pty::Devpts::nodes`]). Linux
+/// keeps them in the node's inode for as long as its file system lasts.
 #[derive(Default)]
 pub(crate) struct Changes {
     nodes: Mutex<BTreeMap<(bool, u64), Changed>>,

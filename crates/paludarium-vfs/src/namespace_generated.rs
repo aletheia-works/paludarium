@@ -834,7 +834,11 @@ impl NamespacedFs {
     ) -> Entry {
         let numbers = &self.table.numbers;
         let names = source.backing.clone();
-        let holds = names.map_or(Holds::Nothing, Holds::Generated);
+        // A devpts lives while a file on a mount of it is open; what the
+        // other kinds keep goes with their mounts.
+        let kept = source.kept.clone().filter(|_| source.kind == "devpts");
+        let kept = kept.map_or(Holds::Nothing, |_held| Holds::Kept { _held });
+        let holds = names.map_or(kept, Holds::Generated);
         let entry = Entry {
             token: Token::new(Numbers::take(&numbers.ids, 21), numbers, holds, state),
             parent,

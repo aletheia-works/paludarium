@@ -18,6 +18,14 @@ pub(super) struct Devpts {
     source: bool,
 }
 impl Devpts {
+    /// The options of a call that named a source itself, with `source`
+    /// (`mount`'s first argument): one more in its options is a second.
+    pub(super) fn sourced(source: bool) -> Self {
+        Self {
+            source,
+            ..Self::default()
+        }
+    }
     /// One parameter: a common superblock flag, which `common` keeps, one of
     /// devpts's own, or the source; any other, or a value of the wrong kind,
     /// is refused with the message Linux logs.

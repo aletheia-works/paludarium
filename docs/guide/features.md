@@ -4103,15 +4103,15 @@ kernel.
   of its own, from 0, that the machine's `/dev/pts` and other mounts of the
   type do not show. It takes the options a remount takes, with the same
   defaults (`mode=600,ptmxmode=000`), and needs `CAP_SYS_ADMIN` in the
-  caller's user namespace, so it can be mounted in a user namespace of the
-  caller's own (`EINVAL` there for a `uid` or `gid` the namespace does not
-  map). Its `ptmx` opens a terminal of it, and so does the `ptmx` of a
-  devtmpfs that has it on `pts` beside it. Bind mounts of it, and the copies
-  `open_tree` and a new mount namespace make, show the same terminals; a
-  remount of any of them changes that devpts alone. `umount2` of it while a
-  terminal of it is open is `EBUSY`; detached with `MNT_DETACH`, it stays for
-  as long as a terminal of it is open, and a master opened by its `ptmx`
-  still opens its slave with `TIOCGPTPEER`. A Landlock domain is asked for
+  first user namespace. Its `ptmx`, which has the filesystem user and group
+  of the caller of `mount`, opens a terminal of it, and so does the `ptmx`
+  of a devtmpfs that has it on `pts` beside it. Bind mounts of it, and the
+  copies `open_tree` and a new mount namespace make, show the same
+  terminals; a remount of any of them changes that devpts alone. The
+  terminals of every devpts count together against the most a machine has.
+  `umount2` of it while a file on it is open is `EBUSY`; detached with
+  `MNT_DETACH`, it stays for as long as a terminal of it or a file on it is
+  open. A Landlock domain is asked for
   its terminals where it is mounted, by their names and by `TIOCGPTPEER`
   alike: a rule on `/dev` or on the machine's `/dev/pts` allows nothing in
   it.

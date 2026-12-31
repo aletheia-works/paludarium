@@ -513,6 +513,9 @@ impl Walk<'_, '_> {
         if held.is_none() && d.file.stat()?.mode & TYPE != DIRECTORY {
             return Ok(Link::Unmounted);
         }
+        if !super::shows_its_devpts(self.c.files, &d) {
+            return Err(Errno::ENOENT);
+        }
         let namespace = held.or(d.mount_namespace).unwrap_or(self.own);
         let path = match d.shown.clone() {
             Some(shown) => shown,

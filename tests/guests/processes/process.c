@@ -54494,14 +54494,18 @@ int main(int argc, char **argv) {
 
         /* A file that an open makes where links lead is made in its own
            directory, which is asked for MAKE_REG by however many links. */
-        char l1[112], l2[112], l3[112], far[160], made[112], plain[112];
+        char l1[112], l2[112], l3[112], l4[112], far[160], made[112], plain[112];
         snprintf(made, sizeof made, "%s/made", b);
         snprintf(l1, sizeof l1, "%s/l1", a);
         snprintf(l2, sizeof l2, "%s/l2", a);
         snprintf(l3, sizeof l3, "%s/l3", a);
+        snprintf(l4, sizeof l4, "%s/l4", a);
         snprintf(far, sizeof far, "/dev/..%s", l1);
         snprintf(plain, sizeof plain, "%s/plain", a);
         if (symlink(made, l1) || symlink("l1", l2) || symlink(far, l3))
+            return 91;
+        snprintf(far, sizeof far, "/dev/..%s", l2);
+        if (symlink(far, l4))
             return 91;
         for (int allowed = 0; allowed < 2; allowed++) {
             pid = child();
@@ -54511,10 +54515,11 @@ int main(int argc, char **argv) {
                 if (allowed)
                     ll_rule(r, b, LL_MAKE_REG);
                 ll_enforce(r);
-                const char *links[] = {l1, l2, l3};
-                for (int i = 0; i < 3; i++) {
+                /* One link, two, and each of those by a link through /dev. */
+                const char *links[] = {l1, l2, l3, l4};
+                for (int i = 0; i < 4; i++) {
                     int made_by = ll_call(open(links[i], O_CREAT | O_WRONLY, 0644));
-                    printf("made-by-%d-links-%d=%d there=%d\n", i + 1, allowed, made_by,
+                    printf("made-by-l%d-%d=%d there=%d\n", i + 1, allowed, made_by,
                            ll_call(access(made, F_OK)));
                     unlink(made);
                 }
@@ -54529,6 +54534,7 @@ int main(int argc, char **argv) {
         unlink(l1);
         unlink(l2);
         unlink(l3);
+        unlink(l4);
 
         /* Landlock sees a rename before the permissions on its directories:
            where neither directory may be written and no layer gives REFER,

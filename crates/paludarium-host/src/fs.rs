@@ -176,6 +176,12 @@ pub mod wake_key {
     pub const ALL: u32 = !0;
 }
 
+/// What [`FileHandle::wakes_by_key`] tells: for each key a count that moves
+/// with every wake-up of that key, and whether it moves by one a wake-up, so
+/// that a move by two is two wake-ups; a count that does not may move by
+/// more for one wake-up, and tells only that there was one.
+pub type WakesByKey = [(u32, u64, bool); 4];
+
 /// The keys for input, and those for output.
 const WAYS: [u32; 2] = [wake_key::SOCKET_INPUT, wake_key::SOCKET_OUTPUT];
 /// When a file first woke a waiter for something it waits for, since the
@@ -575,11 +581,11 @@ pub trait FileHandle: Send + Sync {
     fn wakes_heard(&self, _events: u32) -> Option<u64> {
         None
     }
-    /// How many wake-ups a file without [`Self::keyed_wakeups`] has given,
-    /// counted apart by the events each told of (its key, [`wake_key`]), and
-    /// under 0 those that told of none, if the file can tell. An io_uring
+    /// The wake-ups a file without [`Self::keyed_wakeups`] has given, apart
+    /// by the events each told of (its key, [`wake_key`]), and under 0 those
+    /// that told of none, if the file can tell ([`WakesByKey`]). An io_uring
     /// poll completes with the key of the wake-up that it hears.
-    fn wakes_by_key(&self) -> Option<[(u32, u64); 4]> {
+    fn wakes_by_key(&self) -> Option<WakesByKey> {
         None
     }
     /// Has the file tell `waiter` of its first wake-ups since the waiter

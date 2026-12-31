@@ -77,6 +77,8 @@ static const struct { const char *name, *steps; int which, slave, plain, full, s
     {"bytes-stop", "bs", INPUT, 0, 0, 0, 0},
     {"start-bytes", "rb", INPUT, 0, 0, 0, 1},
     {"flush-bytes", "fb", INPUT, 0, 0, 0, 0},
+    {"flush-two-bytes", "fw", INPUT, 0, 0, 0, 0},
+    {"two-bytes-two-bytes", "ww", INPUT, 0, 0, 0, 0},
     {"flow-bytes", "ib", INPUT, 0, 0, 0, 0},
     {"plain-bytes-bytes", "bb", INPUT, 0, 1, 0, 0},
     {"plain-bytes-taken-bytes", "bdb", INPUT, 0, 1, 0, 0},
@@ -87,6 +89,7 @@ static const struct { const char *name, *steps; int which, slave, plain, full, s
     {"bytes-close", "bc", INPUT, 0, 0, 0, 0},
     {"stop-hang-up", "sH", INPUT, 0, 0, 0, 0},
     {"slave-bytes-bytes", "BB", INPUT, 1, 0, 0, 0},
+    {"slave-two-bytes", "W", INPUT | OUTPUT, 1, 0, 0, 0},
     {"slave-start-bytes", "rB", INPUT | OUTPUT, 1, 0, 0, 1},
     {"slave-bytes-hang-up", "BH", INPUT, 1, 0, 0, 0},
 };
@@ -144,6 +147,8 @@ static void change(char step) {
         break;
     case 'b': check((int)write(slave, "b", 1), "bytes"); break;
     case 'B': check((int)write(master, "b", 1), "slave's bytes"); break;
+    case 'w': check((int)write(slave, "ab", 2), "two bytes"); break;
+    case 'W': check((int)write(master, "ab", 2), "slave's two bytes"); break;
     case 'd': while (read(master, taken, sizeof taken) > 0) {} break;
     case 'R': while (read(slave, big, sizeof big) > 0) nap(5); break;
     case 'c': close(slave); break;

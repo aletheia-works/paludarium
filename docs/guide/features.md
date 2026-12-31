@@ -2940,7 +2940,8 @@ kernel.
   write, though it would find the events. A poll of a terminal completes with the
   events of its wake-up that the terminal still shows, and with all that it
   shows of the poll's after a wake-up that tells of none (a flush, a new
-  `termios`, a close, a hang-up) or after more than one. With `IORING_POLL_ADD_MULTI` it posts a
+  `termios`, a close, a hang-up), after wake-ups for input and for output
+  both, and after two for a stop or a start of the output. With `IORING_POLL_ADD_MULTI` it posts a
   completion with `IORING_CQE_F_MORE` for the events there and then for each
   wake-up that does not pass it by, those before its task work runs as one, until the queue has no
   room. A file without `poll` completes at once (`EINVAL` without the

@@ -11,7 +11,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use paludarium_host::FileHandle;
+use paludarium_host::{FileHandle, WakesByKey};
 use paludarium_types::Errno;
 
 use super::{
@@ -76,7 +76,7 @@ pub(super) struct Remove {
 /// one for other events passes it by though it would find what it tells of.
 pub(super) struct Watch {
     multi: bool,
-    keys: Option<[(u32, u64); 4]>,
+    keys: Option<WakesByKey>,
     seen: (u64, u64),
     previous: u32,
     woken: Option<u32>,
@@ -281,33 +281,41 @@ fn generations(file: &Arc<dyn FileHandle>) -> (u64, u64) {
 }
 
 /// What the wake-ups of `file` since it had `before` tell a poll for `mask`
-/// ([`FileHandle::wakes_by_key`]), whether the poll is to look at the file
-/// again in its task work, and the counts now. The poll hears a wake-up
-/// whose key has some of its events, and one without a key. One wake-up
-/// tells the events of its key that the file still shows. One that had no
-/// key, or more than one, tells what the file shows, and has the poll look
-/// again. 0 with no wake-up that it hears, or with nothing of those events
-/// left to find.
-fn told(
-    file: &Arc<dyn FileHandle>,
-    before: &[(u32, u64); 4],
-    mask: u32,
-) -> (u32, bool, [(u32, u64); 4]) {
+/// ([`FileHandle::wakes_by_key`]), and the counts now. The poll hears a
+/// wake-up whose key has some of its events, and one without a key. The
+/// wake-ups of one key tell the events of that key that the file still
+/// shows. What the file shows of the poll's events is told instead after a
+/// wake-up without a key, and after wake-ups for input and for output both;
+/// what it shows of them for input after wake-ups for input of two keys, or
+/// two of one whose count tells them apart. 0 with no wake-up that it hears,
+/// or with nothing of those events left to find.
+fn told(file: &Arc<dyn FileHandle>, before: &WakesByKey, mask: u32) -> (u32, WakesByKey) {
     // The counts before the look at the file, as in `start`.
     let now = file.wakes_by_key().unwrap_or(*before);
-    let (mut keys, mut plain, mut wakes) = (0, false, 0u64);
-    for ((key, was), (_, is)) in before.iter().zip(now) {
+    let (mut keys, mut plain, mut inputs, mut two, mut output) = (0, false, 0, false, false);
+    for ((key, was, each), (_, is, _)) in before.iter().zip(now) {
         if *was == is || *key != 0 && key & mask == 0 {
             continue;
         }
         keys |= key;
-        plain |= *key == 0;
-        wakes = wakes.saturating_add(is.wrapping_sub(*was));
+        if *key == 0 {
+            plain = true;
+        } else if key & INPUT != 0 {
+            inputs += 1;
+            two |= *each && is.wrapping_sub(*was) > 1;
+        } else {
+            output = true;
+        }
     }
     let shown = aio::polled(file).0 & mask;
-    let again = plain || wakes > 1;
-    let events = if again { shown } else { keys & shown };
-    (if wakes == 0 { 0 } else { events }, again, now)
+    let events = if plain || inputs != 0 && output {
+        shown
+    } else if inputs > 1 || two {
+        shown & !OUTPUT
+    } else {
+        keys & shown
+    };
+    (events, now)
 }
 
 /// `io_poll_wake`: whether a wake-up came for the request `armed`, and its
@@ -326,15 +334,15 @@ pub(super) fn look(armed: &mut Armed) -> Look {
         };
     };
     if let Some(before) = watch.keys {
-        let (events, again, now) = told(&armed.polled, &before, armed.mask);
+        let (events, now) = told(&armed.polled, &before, armed.mask);
         watch.keys = Some(now);
         // A wake-up for something else passed it by, whatever the file shows.
         if events == 0 {
             return Look::Waits;
         }
         if !watch.multi {
-            // Its task work looks again after a wake-up without a key.
-            watch.woken = Some(if again { 0 } else { events });
+            // Its task work looks again at what ends a poll.
+            watch.woken = Some(if events & ENDS != 0 { 0 } else { events });
             return Look::Goes;
         }
         // More wake-ups than its task work has seen: that looks again.
@@ -393,8 +401,8 @@ pub(super) fn look(armed: &mut Armed) -> Look {
 }
 
 /// `io_poll_task_func` for a poll that waits no more: it was cancelled, or
-/// completes with the events of its wake-up, those its file has now if that
-/// carried no key, or waits again with none.
+/// completes with the events of its wake-up, those its file has now if the
+/// look left that to it ([`look`]), or waits again with none.
 pub(super) fn finished(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, armed: Armed) {
     if ring.unhash(armed.id) {
         cancelled(ring, armed);

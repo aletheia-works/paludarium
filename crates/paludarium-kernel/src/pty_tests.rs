@@ -2540,7 +2540,7 @@ fn an_io_uring_poll_of_a_terminal_waits_through_wakes_for_others() {
 }
 
 /// An io_uring poll of a terminal, one-shot or multishot, completes with the
-/// events its wake-up told of, and with what the terminal shows only after a
+/// events its wake-up told of, and here with what the terminal shows after a
 /// wake-up that told of none (a flush); one for other events passes it by.
 /// `uring-poll-steps.c` compares such polls with Linux, step after step.
 #[test]
@@ -2689,10 +2689,10 @@ fn an_io_uring_poll_of_a_terminal_completes_with_its_wake_ups_events() {
     }
 }
 
-/// What main did where one look of an io_uring poll finds more than one
-/// wake-up of a terminal, a wake-up whose events are gone again, or a
-/// hang-up that is over before its task work runs; none of these was
-/// compared with Linux.
+/// What main did, and this does: where one look of an io_uring poll finds
+/// two wake-ups of a terminal, or one for more than a byte, a wake-up whose
+/// events are gone again, or a hang-up that is over before its task work
+/// runs. Not compared with Linux by a test that stays.
 #[test]
 fn an_io_uring_poll_of_a_terminal_looks_again_where_a_key_is_not_enough() {
     const ISIG: u32 = 0x1;
@@ -2775,6 +2775,63 @@ fn an_io_uring_poll_of_a_terminal_looks_again_where_a_key_is_not_enough() {
         assert!(again >= 0, "{again}");
         assert_eq!(came(&mut e, at, &mut head), None);
         assert_eq!(e.write(again, b"b"), 1);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN));
+    }
+    // Two bytes of the slave's in one write, and a byte at a time: input.
+    for opost in [true, false] {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        if !opost {
+            let (_, mut t) = e.get_termios(s);
+            (t.iflag, t.oflag, t.lflag) = (0, 0, 0);
+            assert_eq!(e.set_termios(s, &t), 0);
+        }
+        let at = ring(&mut e, m, POLLIN | POLLOUT, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLOUT));
+        assert_eq!(e.write(s, b"ab"), 2);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN), "{opost}");
+        assert_eq!(e.write(s, b"c"), 1);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN), "{opost}");
+        assert_eq!(e.write(s, b"d"), 1);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN), "{opost}");
+    }
+    // Two bytes typed to a raw slave in one write.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (0, 0, 0);
+        assert_eq!(e.set_termios(s, &t), 0);
+        let at = ring(&mut e, s, POLLIN | POLLOUT, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLOUT));
+        assert_eq!(e.write(m, b"ab"), 2);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN));
+    }
+    // Two bytes that an interrupt character discards again.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (0, 0, ISIG);
+        assert_eq!(e.set_termios(s, &t), 0);
+        let at = ring(&mut e, s, POLLIN | POLLOUT, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLOUT));
+        assert_eq!(e.write(m, b"ab\x03"), 3);
+        assert_eq!(came(&mut e, at, &mut head), None);
+    }
+    // Two bytes that the master reads before the task work of a one-shot
+    // poll runs: the events of the look.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        let at = ring(&mut e, m, POLLIN, false, true);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), None);
+        assert_eq!(e.write(s, b"ab"), 2);
+        assert_eq!(e.read(m, 16).0, 2);
         assert_eq!(came(&mut e, at, &mut head), Some(POLLIN));
     }
 }

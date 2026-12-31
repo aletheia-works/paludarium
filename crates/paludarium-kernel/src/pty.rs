@@ -590,8 +590,9 @@ impl State {
     }
     /// The wake-ups at the side whose edges are `input` and `output`, by
     /// their keys ([`FileHandle::wakes_by_key`]): with none, for `EPOLLIN`
-    /// alone ([`Self::flow_edge`]), for input and for output.
-    fn by_key(&self, input: usize, output: usize) -> [(u32, u64); 4] {
+    /// alone ([`Self::flow_edge`], one a wake-up), for input and for output
+    /// (one a byte or a read, so more than one a wake-up).
+    fn by_key(&self, input: usize, output: usize) -> paludarium_host::WakesByKey {
         let flow = if input == MASTER_IN {
             self.flow_edges
         } else {
@@ -599,13 +600,18 @@ impl State {
         };
         let (plain_in, plain_out) = (self.unkeyed[input], self.unkeyed[output]);
         [
-            (0, plain_in.wrapping_add(plain_out)),
-            (IN, flow),
+            (0, plain_in.wrapping_add(plain_out), false),
+            (IN, flow, true),
             (
                 wake_key::INPUT,
                 self.edges[input].wrapping_sub(plain_in).wrapping_sub(flow),
+                false,
             ),
-            (wake_key::OUTPUT, self.edges[output].wrapping_sub(plain_out)),
+            (
+                wake_key::OUTPUT,
+                self.edges[output].wrapping_sub(plain_out),
+                false,
+            ),
         ]
     }
     fn edge(&mut self, which: usize) {
@@ -1211,12 +1217,8 @@ impl State {
     /// as `n_tty_check_unthrottle` does before the flip buffer refills it.
     fn after_read(&mut self, signals: &mut Signals) {
         let low = self.chars_in_buffer() <= UNTHROTTLE;
-        let woken = self.edges[MASTER_OUT];
         self.receive(signals);
-        // One wake-up a read, whether or not it took pending input.
-        if self.edges[MASTER_OUT] == woken {
-            self.edge(MASTER_OUT);
-        }
+        self.edge(MASTER_OUT);
         if low {
             self.wakeup(MASTER);
         }
@@ -2892,7 +2894,7 @@ impl FileHandle for Master {
     fn wakes_heard(&self, events: u32) -> Option<u64> {
         Some(self.terminal.lock().heard(events, MASTER_IN, MASTER_OUT))
     }
-    fn wakes_by_key(&self) -> Option<[(u32, u64); 4]> {
+    fn wakes_by_key(&self) -> Option<paludarium_host::WakesByKey> {
         Some(self.terminal.lock().by_key(MASTER_IN, MASTER_OUT))
     }
     fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
@@ -2983,7 +2985,7 @@ impl FileHandle for Slave {
     fn wakes_heard(&self, events: u32) -> Option<u64> {
         Some(self.terminal.lock().heard(events, SLAVE_IN, SLAVE_OUT))
     }
-    fn wakes_by_key(&self) -> Option<[(u32, u64); 4]> {
+    fn wakes_by_key(&self) -> Option<paludarium_host::WakesByKey> {
         Some(self.terminal.lock().by_key(SLAVE_IN, SLAVE_OUT))
     }
     fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {

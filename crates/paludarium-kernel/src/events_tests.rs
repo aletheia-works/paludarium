@@ -5667,11 +5667,7 @@ fn a_group_or_broadcast_address_is_not_elsewhere() {
         assert_eq!(bound, 0, "{last:?}");
         loopback6(&f, DATA + 0x100, 10, port);
         let connected = f.ret(42, [client, DATA + 0x100, 28, 0, 0, 0]);
-        assert_eq!(
-            connected,
-            Errno::EAFNOSUPPORT.to_syscall_return(),
-            "{last:?}"
-        );
+        assert_eq!(connected, Errno(97).to_syscall_return(), "{last:?}");
         assert_eq!(readable(&mut f, listener) & 1, 0, "{last:?}");
     }
 }

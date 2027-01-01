@@ -2329,6 +2329,8 @@ mod linux {
         read_write_order => ("read-write-order", "read-write-order", root, latest),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         remount_in_use => ("remount-in-use", "remount-in-use", root),
+        // Becomes another user, and makes a mount namespace.
+        removed_working_directory => ("removed-working-directory", "removed-working-directory", root),
         // Mounts, and becomes another user.
         rename_dots => ("rename-dots", "rename-dots", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);

@@ -270,6 +270,8 @@ impl Clone for Starts {
 #[derive(Clone)]
 struct Cwd {
     path: Vec<u8>,
+    /// Whether it was removed ([`FsStruct::removed`]).
+    removed: bool,
     /// The unique ID of the mount it is on ([`OnMounts`]).
     on: Option<u64>,
     /// The mount it left, if it did.
@@ -644,6 +646,7 @@ impl Default for Files {
             protected_symlinks: Arc::default(),
             fs_struct: Arc::new(Mutex::new(FsStruct {
                 cwd: b"/".to_vec(),
+                removed: false,
                 failfs: InFailfs::default(),
                 cwd_task: None,
                 root_task: None,
@@ -715,6 +718,9 @@ struct Lefts {
 struct FsStruct {
     /// The working directory, a path from the machine's root.
     cwd: Vec<u8>,
+    /// Whether the working directory was removed since it was entered: no
+    /// name is found in it, nor made there, whatever has its path by now.
+    removed: bool,
     /// Whether the working directory or the root is failfs's ([`InFailfs`]).
     failfs: InFailfs,
     /// The task of a working directory in its `/proc` directory, as the
@@ -817,6 +823,10 @@ impl FilesView {
             }
         })
         .unwrap_or(false)
+    }
+    /// Whether the working directory was removed.
+    pub(crate) fn cwd_removed(&self) -> bool {
+        self.read(|fs| fs.removed).unwrap_or(false)
     }
     /// Whether the working directory is in failfs ([`InFailfs`]).
     pub(crate) fn cwd_in_failfs(&self) -> bool {
@@ -1272,6 +1282,28 @@ impl Files {
         }
         Renaming { views }
     }
+    /// The file at `path`, as a hold knows it, if it is a directory.
+    fn directory_key(&self, path: &[u8]) -> Option<(u64, u64)> {
+        let (stat, device) = (self.fs().metadata_on(&Route::from_root(path), false)).ok()?;
+        (stat.mode & 0o170_000 == 0o040_000).then_some((device, stat.inode))
+    }
+    /// The directory `key` was removed, by `rmdir` or a rename onto it: each
+    /// process, in whatever mount namespace, whose working directory it is
+    /// keeps it ([`FsStruct::removed`]). The caller holds
+    /// [`crate::page_cache::PageCaches::moving_paths`] since it found the key.
+    fn directory_removed(&self, key: Option<(u64, u64)>) {
+        let Some(key) = key else { return };
+        for view in self.caches.fs_structs() {
+            let held = view.fs_holds.upgrade().is_some_and(|holds| {
+                let holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
+                holds.home.as_ref().is_some_and(|home| home.key() == key)
+            });
+            if held && let Some(cell) = view.fs_struct.upgrade() {
+                cell.lock().unwrap_or_else(PoisonError::into_inner).removed = true;
+            }
+        }
+        self.starts_changed();
+    }
     /// This process's files as [`FilesView`] shows them to others.
     pub(crate) fn view(&self) -> FilesView {
         FilesView {
@@ -1359,6 +1391,7 @@ impl Files {
             let fs = self.fs_struct();
             Cwd {
                 path: fs.cwd.clone(),
+                removed: fs.removed,
                 on: fs.on.cwd,
                 left: fs.left.cwd.clone(),
                 task: fs.cwd_task.clone(),
@@ -1763,6 +1796,7 @@ impl Files {
             None
         };
         fs.cwd = path;
+        fs.removed = false;
         self.starts_changed();
         fs.failfs.cwd = false;
         fs.on.cwd = mount;
@@ -1791,6 +1825,7 @@ impl Files {
         let mut fs = self.fs_struct();
         fs.left.cwd = None;
         self.starts_changed();
+        fs.removed = false;
         fs.failfs.cwd = true;
         fs.on.cwd = None;
         drop(fs);
@@ -1826,6 +1861,9 @@ impl Files {
         let cwd = self.current_cwd();
         if cwd.in_failfs {
             return Err(Errno::EOPNOTSUPP);
+        }
+        if cwd.removed {
+            return Err(Errno::ENOENT);
         }
         Ok((Route::from_root(cwd.path), cwd.on))
     }
@@ -1907,10 +1945,13 @@ impl Files {
     fn root_task(&self) -> Option<crate::proc::Held> {
         self.fs_struct().root_task.clone()
     }
-    /// Whether the working directory is the `/proc` directory of a process
-    /// or a thread that is gone ([`unlinked_with_task`]): `getcwd` finds it
-    /// unlinked (`ENOENT`).
+    /// Whether the working directory was removed, or is the `/proc` directory
+    /// of a process or a thread that is gone ([`unlinked_with_task`]):
+    /// `getcwd` finds it unlinked (`ENOENT`).
     fn cwd_unlinked(&self) -> bool {
+        if self.fs_struct().removed {
+            return true;
+        }
         if !self.cwd_task_gone() {
             return false;
         }
@@ -2819,6 +2860,15 @@ impl Files {
         let base = match from.ok_or(Errno::ENOENT)? {
             WalkFrom::Cwd(place) => {
                 let cwd = place.path;
+                // A removed one has no name in it any more. What goes up from
+                // it goes by its path.
+                if place.removed
+                    && p.split(|&b| b == b'/')
+                        .find(|name| !name.is_empty() && *name != b".")
+                        != Some(b"..")
+                {
+                    return Err(Errno::ENOENT);
+                }
                 if place.task.as_ref().is_some_and(crate::proc::Held::gone) {
                     walk_gone_or(place.task.as_ref(), &cwd, &p, cwd == root, named)?;
                 }
@@ -2985,6 +3035,7 @@ impl Files {
                 let fs = self.fs_struct();
                 FsStruct {
                     cwd: fs.cwd.clone(),
+                    removed: fs.removed,
                     failfs: fs.failfs,
                     cwd_task: fs.cwd_task.clone(),
                     root_task: fs.root_task.clone(),
@@ -5191,7 +5242,11 @@ fn read_link(c: &mut Context<'_>, p: Route) -> Result<Vec<u8>, Errno> {
             // Only a link is checked: another file is `EINVAL`.
             Some(target) => {
                 tasks::check(c, &task, path.entry)?;
-                link_name(c, target?, tasks::left(&task, path.entry))
+                let (left, removed) = (
+                    tasks::left(&task, path.entry),
+                    tasks::removed(&task, path.entry),
+                );
+                deleted(link_name(c, target?, left), removed)
             }
             None if path.entry == crate::proc::TaskEntry::Missing => {
                 return Err(Errno::ENOENT);
@@ -5205,7 +5260,10 @@ fn read_link(c: &mut Context<'_>, p: Route) -> Result<Vec<u8>, Errno> {
         target.to_vec()
     } else if let Some(entry) = own_entry(c, &p) {
         if let Some(target) = own_link(c, entry) {
-            link_name(c, target, own_left(c, entry))
+            deleted(
+                link_name(c, target, own_left(c, entry)),
+                own_removed(c, entry),
+            )
         } else {
             let crate::proc::OwnEntry::Descriptor(n) = entry else {
                 return Err(Errno::EINVAL);
@@ -12666,7 +12724,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 Vec::new()
             };
+            // A rename of a directory onto itself does nothing.
+            let removed = (flags & 2 == 0)
+                .then(|| c.files.directory_key(&new))
+                .flatten()
+                .filter(|key| c.files.directory_key(&old) != Some(*key));
             c.files.fs().rename_with(&old, &new, flags)?;
+            c.files.directory_removed(removed);
             c.files.detach_mounts(replaced);
             // The paths of descriptors under a name that moved; an exchange
             // moves both names.
@@ -12793,7 +12857,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let caches = Arc::clone(&c.files.caches);
             let moving = caches.moving_paths();
             let on = c.files.namespaced().mounts_elsewhere(&p);
+            let removed = if dir { c.files.directory_key(&p) } else { None };
             c.files.fs().unlink(&p, dir)?;
+            c.files.directory_removed(removed);
             c.files.detach_mounts(on);
             drop(moving);
             Ok(0)
@@ -13463,7 +13529,9 @@ impl LinkPath {
         match &self.target {
             LinkTarget::Fixed(target) => Ok(target.clone()),
             LinkTarget::OwnProcess => Ok(own_number(c)?.to_string().into_bytes()),
-            LinkTarget::Task(path) => task_link(c, path),
+            LinkTarget::Task(path) => {
+                task_link(c, path).map(|name| deleted(name, task_link_removed(c, path)))
+            }
         }
     }
     /// What `readlinkat(fd, "")` of the link gives: a symbolic link's text,
@@ -16796,6 +16864,17 @@ fn task_link(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
         return target.map(|_| b"/".to_vec());
     }
     target
+}
+/// Whether the link of a process's `/proc` directory at `path` is the
+/// `cwd` of one whose working directory was removed, which `readlink` marks
+/// ([`deleted`]).
+fn task_link_removed(c: &Context<'_>, path: &[u8]) -> bool {
+    if let Some(entry) = own_entry(c, path) {
+        return own_removed(c, entry);
+    }
+    task_path(c, path).is_some_and(|path| {
+        tasks::find(c, &path).is_ok_and(|task| tasks::removed(&task, path.entry))
+    })
 }
 /// The file that opening guest path `p` gives, and the path its descriptor
 /// records: the generated files, a link in `/proc/self/fd` opened again,
@@ -20971,7 +21050,13 @@ impl Renaming {
             // moment for a reader, from the first change to the last.
             let mut locked = cell.lock().unwrap_or_else(PoisonError::into_inner);
             let fs = &mut *locked;
-            follow(&mut fs.cwd, &mut fs.left.cwd, moves);
+            // What has the path of a removed one is another directory: only
+            // those above it take it along.
+            let there: Vec<Move> = (moves.iter())
+                .filter(|(from, _)| !fs.removed || *from != fs.cwd)
+                .cloned()
+                .collect();
+            follow(&mut fs.cwd, &mut fs.left.cwd, &there);
             let mut at = (fs.root.as_ref()).map_or_else(|| b"/".to_vec(), |root| root.path.clone());
             if !follow(&mut at, &mut fs.left.root, moves) {
                 continue;
@@ -22097,6 +22182,18 @@ fn link_name(c: &Context<'_>, target: Vec<u8>, left: bool) -> Vec<u8> {
     } else {
         from_reader(c, target)
     }
+}
+/// The `name` of a link's file, marked once that is `removed`, as Linux's
+/// `d_path` marks it.
+fn deleted(mut name: Vec<u8>, removed: bool) -> Vec<u8> {
+    if removed {
+        name.extend_from_slice(b" (deleted)");
+    }
+    name
+}
+/// Whether this process's `cwd`, if `entry` is that, was removed.
+fn own_removed(c: &Context<'_>, entry: crate::proc::OwnEntry) -> bool {
+    entry == crate::proc::OwnEntry::Cwd && c.files.current_cwd().removed
 }
 /// Whether this process's `cwd` or `root` `entry` left its mount
 /// ([`Left`]).

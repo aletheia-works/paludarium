@@ -3872,7 +3872,11 @@ kernel.
   permission (`ESRCH` for the process's directory and `task`, but for an
   `O_PATH` open). `getcwd` in the
   process's or a thread's directory is `ENOENT`, as `proc_flush_pid` takes
-  them out of the dentry cache; in `fd` or `task` it gives the path. The generated `/proc` and `/dev` are under
+  them out of the dentry cache; in `fd` or `task` it gives the path. A
+  working directory that `rmdir` or a rename onto it removed, by whatever
+  process and in whatever mount namespace, is `ENOENT` to `getcwd` too, its
+  `/proc/<pid>/cwd` reads with ` (deleted)` after it, and no name is found or
+  made in it, though another directory has its path by then. The generated `/proc` and `/dev` are under
   another root only where a bind mount of them or a proc file system
   mounted there puts them.
 

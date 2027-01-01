@@ -61,9 +61,13 @@ still follow 7.0 and are moving to master
   sees only those made through the mount it left. A `..` in the target of
   a symbolic link that a call follows as its last name goes up, where
   Linux refuses it.
-- **The link of a removed working directory**: a `/proc/<pid>/cwd` link of a
-  working directory that was removed leads to what has its name by now,
-  where on Linux it leads to the removed directory itself.
+- **A removed working directory itself**: from a working directory that was
+  removed, `.` and an empty path with `AT_EMPTY_PATH` are `ENOENT`, where
+  Linux still has the directory, with no name in it. A path that begins with
+  `..` and the `/proc/<pid>/cwd` link go by the path it had: to what has that
+  path by now, or to `ENOENT`, where Linux's `..` goes up from it and its link
+  leads to the removed directory itself. Only a removal by a process of the
+  emulator is seen, not one by another program of the host.
 - **A file opened from a working directory out of its mount's root**: a
   file opened by a walk from a working directory that a rename moved out of
   the root of the mount it was entered through is named `/`, as on Linux,

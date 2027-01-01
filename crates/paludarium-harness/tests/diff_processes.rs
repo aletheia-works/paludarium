@@ -2352,6 +2352,7 @@ mod linux {
         // Enters user namespaces other processes made (CAP_SYS_ADMIN).
         setns_pidfd_user => ("setns-pidfd-user", "setns-pidfd-user", root),
         setns_user_dumpable => ("setns-user-dumpable", "setns-user-dumpable", root),
+        shared_memory_end => ("shared-memory-end", "shared-memory-end"),
         signalfd_calls => ("signalfd-calls", "signalfd"),
         signalfd_child => ("signalfd-child", "signalfd"),
         signalfd_edges => ("signalfd-edges", "signalfd"),

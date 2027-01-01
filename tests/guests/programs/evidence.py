@@ -402,19 +402,21 @@ def record_source_after(upstream, receipt, key="source"):
 def tree_digest(directory):
     """One hash of all of `directory`: each file by its path and content, each
     symbolic link by its path and text. Directories count only by what they
-    hold. `scripts/bump-pins.py` gives the same for a release's archive. A
-    link's text counts as `normpath` gives it, which is how unpacking an
-    archive may write it."""
+    hold. File modes and empty directories are not counted. A link counts by
+    the text it has here; `scripts/bump-pins.py` gives the same for a
+    release's archive as the build unpacks it. A name or a link's text with a
+    line break is refused, so that no two trees give the same lines."""
     import os
-    import posixpath
 
     entries = []
     for root, directories, files in os.walk(directory):
         for name in [*directories, *files]:
             path = pathlib.Path(root, name)
             relative = path.relative_to(directory).as_posix()
+            if "\n" in relative or (path.is_symlink() and "\n" in os.readlink(path)):
+                raise ValueError(f"{relative!r} has a line break in its name or text")
             if path.is_symlink():
-                entries.append(f"l {relative}\0{posixpath.normpath(os.readlink(path))}\n")
+                entries.append(f"l {relative}\0{os.readlink(path)}\n")
             elif path.is_file():
                 entries.append(f"f {relative}\0{digest(path)}\n")
             elif not path.is_dir():

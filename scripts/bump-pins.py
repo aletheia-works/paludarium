@@ -307,12 +307,15 @@ def archive_tree(archive, top):
             relative = member.name[len(top) + 1 :]
             if any(part in ("", ".", "..") for part in relative.split("/")):
                 raise SystemExit(f"the archive holds {member.name}, which is no plain path")
+            if "\n" in member.name or (member.issym() and "\n" in member.linkname):
+                raise SystemExit(f"the archive's {member.name!r} has a line break")
             if member.isdir():
                 continue
             files.pop(relative, None)
             links.pop(relative, None)
             if member.issym():
-                # As unpacking may write it, and as `tree_digest` counts it.
+                # As the build's unpacking writes it (tarfile's data filter),
+                # which is the text `tree_digest` then reads.
                 links[relative] = posixpath.normpath(member.linkname)
             elif member.isreg() or member.islnk():
                 files[relative] = tar.extractfile(member).read()
@@ -638,9 +641,13 @@ def self_test():
 
             return get
 
-        def archive_of(top, beside=None):
+        def archive_of(top, beside=None, kind=tarfile.REGTYPE):
             packed = io.BytesIO()
             with tarfile.open(fileobj=packed, mode="w:gz") as tar:
+                # A name given twice counts by what comes last, as unpacked.
+                earlier = tarfile.TarInfo(f"{top}/src/main.rs")
+                earlier.type, earlier.linkname = tarfile.SYMTYPE, "elsewhere"
+                tar.addfile(earlier)
                 for name, data in [(f"{top}/Cargo.lock", LOCK), (f"{top}/src/main.rs", b"fn")]:
                     member = tarfile.TarInfo(name)
                     member.size = len(data)
@@ -649,7 +656,9 @@ def self_test():
                 link.type, link.linkname = tarfile.SYMTYPE, "./src//main.rs"
                 tar.addfile(link)
                 if beside:
-                    tar.addfile(tarfile.TarInfo(beside))
+                    other = tarfile.TarInfo(beside)
+                    other.type = kind
+                    tar.addfile(other)
             return packed.getvalue()
 
         def tree_of(lock):
@@ -675,6 +684,16 @@ def self_test():
             assert "no plain path" in str(refused), refused
         else:
             raise AssertionError("an archive with a path that climbs was taken")
+        for beside, kind, said in (
+            ("a-1/pipe", tarfile.FIFOTYPE, "no file, link or directory"),
+            ("a-1/two\nlines", tarfile.REGTYPE, "has a line break"),
+        ):
+            try:
+                archive_tree(archive_of("a-1", beside=beside, kind=kind), "a-1")
+            except SystemExit as refused:
+                assert said in str(refused), refused
+            else:
+                raise AssertionError(f"an archive with {beside!r} was taken")
         assert bump_guest("aube", aube_get("v2.8.1")) is None
         assert bump_guest("aube", aube_get("v2.7.9")) is None
         # A release of another package of the repository is refused.

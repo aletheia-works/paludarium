@@ -380,6 +380,12 @@ class BuildIntegration(unittest.TestCase):
                     evidence.validate(self.directory, receipt, self.lock)
                 receipt[key] = kept
         for name in ("aube", "ripgrep", "coreutils", "brush"):
+            with self.subTest(tree=name):
+                kept = receipt[name]
+                receipt[name] = dict(kept, tree_sha256="0" * 64)
+                with self.assertRaisesRegex(ValueError, "fixed guests"):
+                    evidence.validate(self.directory, receipt, self.lock)
+                receipt[name] = kept
             with self.subTest(binary=name):
                 kept = receipt["binaries"][name]["lock_sha256"]
                 receipt["binaries"][name]["lock_sha256"] = "0" * 64
@@ -536,23 +542,32 @@ class BuildIntegration(unittest.TestCase):
         (self.upstream / "crates/deep").mkdir(parents=True)
         (self.upstream / "crates/deep/lib.rs").write_text("pub fn f() {}")
         (self.upstream / "crates/link").symlink_to("deep/lib.rs")
-        # Link texts that unpacking may write another way.
-        (self.upstream / "crates/dotted").symlink_to("./deep//lib.rs")
-        (self.upstream / "crates/around").symlink_to("deep/../deep/")
         (self.upstream / "crates/empty").mkdir()
         archive = self.directory / "aube.tar.gz"
-        with tarfile.open(archive, "w:gz") as tar:
-            tar.add(self.upstream, arcname="aube-0123")
-        digest, files = bump.archive_tree(archive.read_bytes(), "aube-0123")
+
+        def packed():
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.add(self.upstream, arcname="aube-0123")
+            return bump.archive_tree(archive.read_bytes(), "aube-0123")
+
+        digest, files = packed()
         self.assertEqual(digest, evidence.tree_digest(self.upstream))
-        # And for the tree as the build unpacks it.
+        # Link texts that unpacking writes another way: the archive's hash is
+        # of the tree as the build unpacks it, and a tree counts each link by
+        # the very text it has.
+        (self.upstream / "crates/dotted").symlink_to("./deep//lib.rs")
+        (self.upstream / "crates/around").symlink_to("deep/../deep/")
+        digest, files = packed()
         unpacked = self.directory / "unpacked"
         with tarfile.open(archive) as tar:
             tar.extractall(unpacked, filter="data")
         self.assertEqual(digest, evidence.tree_digest(unpacked / "aube-0123"))
-        (unpacked / "aube-0123/crates/around").unlink()
-        (unpacked / "aube-0123/crates/around").symlink_to("deep/lib.rs")
-        self.assertNotEqual(digest, evidence.tree_digest(unpacked / "aube-0123"))
+        self.assertNotEqual(digest, evidence.tree_digest(self.upstream))
+        for odd in (self.upstream / "crates/two\nlines", self.upstream / "crates/to"):
+            odd.symlink_to("deep" if odd.name != "to" else "two\nlines")
+            with self.assertRaisesRegex(ValueError, "line break"):
+                evidence.tree_digest(self.upstream)
+            odd.unlink()
         self.assertEqual(files["Cargo.lock"], (self.upstream / "Cargo.lock").read_bytes())
 
     def test_archive_without_the_fixed_revision_is_refused(self):

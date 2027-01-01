@@ -7714,6 +7714,7 @@ impl Kernel {
             fragment: std::mem::take(&mut thread.state.fragment),
             cpu,
             personality,
+            last_fault: thread.state.last_fault,
             arrivals: thread.state.arrivals,
             process_notices: thread.state.process_notices,
             // exec keeps the seccomp mode and filters.

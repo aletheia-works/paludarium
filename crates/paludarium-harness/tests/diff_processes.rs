@@ -1217,6 +1217,7 @@ mod linux {
         keys_sysctl => ("keys-sysctl", "keys", root),
         // Sets up keyrings as root and becomes other users.
         keys_threads => ("keys-threads", "keys", root),
+        last_fault => ("last-fault", "last-fault"),
         // Marks files for fanotify, which takes CAP_SYS_ADMIN.
         lease_opens => ("lease-opens", "lease-opens", root),
         // Mounts in a mount namespace of its own (CAP_SYS_ADMIN).

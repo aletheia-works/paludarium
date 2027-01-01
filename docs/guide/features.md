@@ -11400,6 +11400,10 @@ one only with an `--allow-net`.
   handler has run, which runs with that mask; the original mask is back after
   it. The mask stays through a stop, as on Linux, so a signal that only it
   unblocks, sent while the thread is stopped, is taken as the stop ends.
+- A handler's frame has the `trapno`, `err` and `cr2` of the last exception
+  of the thread's own code that gave a signal, whatever the signal it handles
+  is of, as Linux keeps them for the task: a new thread or process starts
+  with its maker's, and an exec keeps them.
 - On its way back to user space a thread takes every signal it may, as
   Linux's `exit_to_user_mode_loop`: its own pending ones by number, then the
   process's by number (`dequeue_signal`), the synchronous ones (`SIGSEGV`,

@@ -1201,6 +1201,72 @@ fn a_return_with_a_stack_above_user_space_restores_the_frame() {
         }
     }
 }
+/// Where the frame of a handler cannot be written, the signal is a SIGSEGV from
+/// the kernel, which its handler takes on the alternate stack, with the action
+/// and the masks as the guest `unwritable-frame` shows them on Linux. It ends
+/// the process where that handler has no other stack, where the thread ignores
+/// or blocks SIGSEGV, and where the frame was of SIGSEGV's own handler.
+#[test]
+fn a_frame_that_cannot_be_written_is_a_sigsegv_for_its_handler() {
+    const ONSTACK: u64 = 0x0800_0000;
+    const RESETHAND: u64 = 0x8000_0000;
+    const HANDLER: u64 = 0x400400;
+    const BAD: u64 = 0xffff_ffff_ffff_f800;
+    const SEGV: u64 = 1 << 10;
+    const OTHER: u64 = 1 << 11;
+    const WAITED: u64 = 1 << 14;
+    let ends = Next::Exit(ExitStatus::Signaled(11));
+    for (number, segv, blocked, runs) in [
+        (12, (HANDLER, ONSTACK), 0, true),
+        (12, (HANDLER, ONSTACK), 1 << 14, true),
+        (12, (HANDLER, ONSTACK), SEGV, false),
+        (12, (HANDLER, 0), 0, false),
+        (12, (0, 0), 0, false),
+        (12, (1, 0), 0, false),
+        (11, (HANDLER, 0), 0, false),
+    ] {
+        for (flags, waits) in [(0, false), (RESETHAND, false), (0, true)] {
+            let what = format!("{number}, {segv:x?}, {blocked:#x}, {flags:#x}, {waits}");
+            let mut f = signal_fixture();
+            let action = |(handler, flags)| SignalAction {
+                handler,
+                flags,
+                restorer: 0x400200,
+                mask: 0,
+            };
+            f.thread.state.signal_actions.insert(12, action((0x400500, flags)));
+            f.thread.state.signal_actions.insert(11, action(segv));
+            f.thread.state.alt_stack.sp = DATA + 0x800;
+            f.thread.state.alt_stack.size = 0x800;
+            f.thread.state.alt_stack.flags = 0;
+            f.thread.state.signal_mask = blocked;
+            f.thread.state.wait_restore_mask = waits.then_some(OTHER | WAITED);
+            f.thread.cpu.gpr[reg::RSP] = BAD;
+            let rip = f.thread.cpu.rip.0;
+            f.kernel.queue_signal(&mut f.thread, number).unwrap();
+            let next = f.kernel.checkpoint(&mut f.thread, &f.mem);
+            if !runs {
+                assert_eq!(next, ends, "{what}");
+                continue;
+            }
+            assert_eq!(next, Next::Resume, "{what}");
+            let (state, cpu) = (&f.thread.state, &f.thread.cpu);
+            assert_eq!(cpu.rip, GuestAddr(HANDLER), "{what}");
+            assert_eq!(cpu.gpr[reg::RDI], 11, "{what}");
+            let base = cpu.gpr[reg::RSP];
+            assert!((DATA + 0x800..DATA + 0x1000).contains(&base), "{what}");
+            let word = |at: u64| f.mem.read_u64(GuestAddr(base + at)).unwrap();
+            assert_eq!((word(48 + 120), word(48 + 128)), (BAD, rip), "{what}");
+            assert_eq!(word(312 + 8) as u32, 0x80, "{what}");
+            let kept = if waits { OTHER | WAITED } else { blocked };
+            assert_eq!(word(8 + 296), kept, "{what}");
+            assert_eq!(state.signal_mask, blocked | SEGV, "{what}");
+            assert_eq!(state.wait_restore_mask, None, "{what}");
+            let reset = state.signal_actions[&12].handler == 0;
+            assert_eq!(reset, flags == RESETHAND, "{what}");
+        }
+    }
+}
 /// The rows of the guest `sigreturn-kernel-rip` for an instruction pointer
 /// in the kernel's half, which Linux 7.4 gives so for the first two of
 /// these addresses (the others are not in the guest): the frame is

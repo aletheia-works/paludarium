@@ -513,6 +513,13 @@ fn only_the_start_directory_is_taken_into_its_cover() {
     let sub = start.join(b"sub");
     assert_eq!(walks.into_cover(&sub), None);
     assert!(walks.into_cover(&start).is_some());
+    // From the root the names go into the mount on `/other`, and the one on
+    // `/other/sub` of the root's mount stays hidden.
+    let root = Route::on(fs.held_there(b"/").unwrap(), b"/".to_vec());
+    let hidden = root.join(b"other/sub");
+    assert_eq!(text(&walks, &hidden.join(b"seen")).as_deref(), Some("seen"));
+    assert_eq!(text(&walks, &hidden.join(b"hidden")), None);
+    assert_eq!(walks.into_cover(&hidden), None);
     // The root of a tree that was taken off.
     let admit = || Ok(Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>);
     let (point, _pin) = fs.clone_tree(b"/a", true, (false, false), admit).unwrap();

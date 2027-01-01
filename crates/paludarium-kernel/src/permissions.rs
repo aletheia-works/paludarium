@@ -814,11 +814,11 @@ pub(crate) fn walk_on(
         if in_proc.is_some() && crate::files::generated(&here) {
             match &part[..] {
                 b"." => continue,
-                b".." if here != b"/proc" && here != root => {
+                b".." if here != b"/proc" && here.shown() != root.shown() => {
                     place.climb();
                     continue;
                 }
-                b".." if here == root => continue,
+                b".." if here.shown() == root.shown() => continue,
                 _ => {}
             }
         }
@@ -871,7 +871,8 @@ pub(crate) fn walk_on(
                     // the mount it started on.
                     files.fs().up(&place).unwrap_or(place)
                 } else {
-                    // It stays, and goes on into what covers the root since.
+                    // It stays, and where the walk started in this directory
+                    // goes on into what covers it since.
                     files.fs().into_cover(&place).unwrap_or(place)
                 };
                 continue;

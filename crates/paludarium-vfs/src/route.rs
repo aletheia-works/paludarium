@@ -151,8 +151,9 @@ impl Route {
             self.start = Start::Root;
         }
     }
-    /// Whether it keeps the mount a walk started on, and is not one walked from
-    /// the root by its text.
+    /// Whether it keeps the mount a walk started on. One that keeps none is
+    /// walked from the root by its text; so is one whose mount is no longer
+    /// here ([`Walks::at`]).
     #[must_use]
     pub fn keeps_start(&self) -> bool {
         matches!(self.start, Start::Mount { .. })

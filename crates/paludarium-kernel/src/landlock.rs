@@ -286,8 +286,8 @@ pub(crate) fn may_trace(tracer: &Landlock, tracee: &Landlock) -> bool {
 }
 
 /// The directory that holds the file at the resolved path `path`: the one
-/// it is in, and for the root of a mount the one the mount is on; `/` is its
-/// own.
+/// it is in, and for the root of a mount the one the mount point is in; `/`
+/// is its own.
 pub(crate) fn parent(c: &Context<'_>, path: &Route) -> Route {
     Identity::of(c, &|_| None).parent(path)
 }
@@ -301,7 +301,7 @@ pub(crate) fn upwards(path: Route) -> impl Iterator<Item = Route> {
 /// How a check names the object at a resolved path, and how it finds the
 /// directory that holds a place: the one the file is in, also below what
 /// covers that since (`Walks::holder`), for the root of a mount the one the
-/// mount is on, and none for the root.
+/// mount point is in, and none for the root.
 #[derive(Clone, Copy)]
 pub(crate) struct Identity<'a> {
     object: &'a dyn Fn(&Route) -> Option<Object>,

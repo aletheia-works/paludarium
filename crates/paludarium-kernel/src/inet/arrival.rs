@@ -71,8 +71,9 @@ pub(super) struct Sent {
     /// `auto_flowlabels` and its socket's `IPV6_AUTOFLOWLABEL` say
     /// (`ip6_make_flowlabel`), else none.
     pub(super) labelled: bool,
-    /// `sk_priority`.
+    /// `sk_priority` and `sk_mark`, or what sendmsg gave.
     pub(super) priority: u32,
+    pub(super) mark: u32,
     /// The real user and group IDs of the task that sends it: the receive
     /// runs in that task, in the softirq that the send raises
     /// ([`crate::proc::caller_ids`]). A TCP segment that a timer sends runs
@@ -159,13 +160,22 @@ impl Sent {
             0
         }
     }
+    /// The mark and the priority it has as it comes `way` (`skb->mark`,
+    /// `skb->priority`), both of which `____dev_forward_skb` clears on the
+    /// way into another namespace.
+    pub(super) fn marks(&self, way: Way) -> (u32, u32) {
+        match way {
+            Way::Veth { .. } => (0, 0),
+            Way::Loopback | Way::Looped { .. } => (self.mark, self.priority),
+        }
+    }
     pub(super) fn new(
         from: SocketAddr,
         to: SocketAddr,
         tos: u8,
         id: Option<u16>,
         hash: u32,
-        priority: u32,
+        (priority, mark): (u32, u32),
         ids: (u32, u32),
     ) -> Self {
         Self {
@@ -179,6 +189,7 @@ impl Sent {
             hash,
             labelled: true,
             priority,
+            mark,
             ids,
             ttl: HOPS,
             tclass: 0,
@@ -282,12 +293,8 @@ impl Sent {
                 Way::Veth { .. } => HOST,
                 Way::Looped { .. } => LOOPED,
             },
-            mark: 0,
-            // `____dev_forward_skb` clears it.
-            priority: match way {
-                Way::Veth { .. } => 0,
-                _ => self.priority,
-            },
+            mark: self.marks(way).0,
+            priority: self.marks(way).1,
             protocol: if v4 { [0x08, 0x00] } else { [0x86, 0xdd] },
             ingress_ifindex: index,
             hash: self.hash,
@@ -547,6 +554,7 @@ impl Tap for Listening {
         if let Some(link) = self.link.upgrade() {
             let sender = link.sender(self.from);
             sent.priority = sender.priority;
+            sent.mark = sender.mark;
             sent.tos = sender.tos;
             sent.tclass = sender.tclass;
             // The task whose call sent it, or for a timer's the socket's
@@ -984,7 +992,7 @@ mod tests {
             0,
             Some(1),
             0,
-            0,
+            (0, 0),
             (0, 0),
         );
         assert_eq!(fold(add(0, &sent.ipv4(UDP, 12, 1, true))), 0xffff);
@@ -1003,7 +1011,7 @@ mod tests {
             0,
             Some(7),
             0,
-            0,
+            (0, 0),
             (0, 0),
         );
         // Whether each kind has DF, and its ID: a datagram in one packet and

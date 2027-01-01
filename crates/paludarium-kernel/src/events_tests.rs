@@ -2924,6 +2924,146 @@ fn a_priority_over_6_needs_a_capability() {
     }
     assert_eq!(int_option(&mut f, fd, 1, 12), (0, 6));
 }
+/// A datagram carries its sender's mark and priority, or those of its
+/// `sendmsg`, to `SO_RCVMARK`, `SO_RCVPRIORITY` and a filter; those of a
+/// corked one are its first part's.
+#[test]
+fn a_datagram_tells_its_mark_and_priority() {
+    const MARK: u32 = 36;
+    const PRIORITY: u32 = 12;
+    let eperm = Errno::EPERM.to_syscall_return();
+    for v6 in [false, true] {
+        let mut f = network_fixture(&[]);
+        let (family, len) = if v6 { (10, 28) } else { (2, 16) };
+        let mut address = vec![0; len as usize];
+        address[0] = family as u8;
+        if v6 {
+            address[23] = 1;
+        } else {
+            address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        }
+        let (to, from) = (
+            f.ret(41, [family, 2, 0, 0, 0, 0]),
+            f.ret(41, [family, 2, 0, 0, 0, 0]),
+        );
+        f.mem.write(GuestAddr(DATA + 0x100), &address).unwrap();
+        assert_eq!(f.ret(49, [to, DATA + 0x100, len, 0, 0, 0]), 0);
+        let name = name_of(&mut f, 51, to);
+        address[2..4].copy_from_slice(&name[2..4]);
+        f.mem.write(GuestAddr(DATA + 0x100), &address).unwrap();
+        assert_eq!(f.ret(42, [from, DATA + 0x100, len, 0, 0, 0]), 0);
+        let set = |f: &mut Fixture, fd: u64, level: u64, name: u64, value: i32| {
+            f.mem
+                .write(GuestAddr(DATA + 0x280), &value.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(54, [fd, level, name, DATA + 0x280, 4, 0]), 0);
+        };
+        // A send of 3 bytes with control messages of `SOL_SOCKET`.
+        let send = |f: &mut Fixture, messages: &[(u32, u32)]| {
+            for (i, (kind, value)) in messages.iter().enumerate() {
+                control(f, CONTROL + 24 * i as u64, 1, *kind, &[*value]);
+            }
+            let len = 24 * messages.len() as u64;
+            message(f, SEND, (0, 0), &[(BYTES, 3)], (CONTROL, len));
+            f.ret(46, [from, SEND, 0, 0, 0, 0])
+        };
+        // The types and values of what comes beside, or the error.
+        let receive = |f: &mut Fixture| -> Result<Vec<(u32, u32)>, u64> {
+            message(f, RECEIVE, (0, 0), &[(IN, 64)], (RECEIVED, 128));
+            let got = f.ret(47, [to, RECEIVE, 0x40, 0, 0, 0]);
+            if (got as i64) < 0 {
+                return Err(got);
+            }
+            let used = read_u64(f, RECEIVE + 40);
+            Ok((0..used / 24)
+                .map(|i| RECEIVED + 24 * i)
+                .map(|at| {
+                    assert_eq!((read_u64(f, at), read_u32(f, at + 8)), (20, 1));
+                    (read_u32(f, at + 12), read_u32(f, at + 16))
+                })
+                .collect())
+        };
+        set(&mut f, from, 1, 36, 0x77);
+        set(&mut f, from, 1, 12, 3);
+        assert_eq!(send(&mut f, &[]), 3);
+        assert_eq!(receive(&mut f), Ok(vec![]));
+        for (name, value) in [(75, 5), (82, 1)] {
+            assert_eq!(int_option(&mut f, to, 1, name), (0, 0));
+            set(&mut f, to, 1, name, value);
+            assert_eq!(int_option(&mut f, to, 1, name), (0, 1));
+        }
+        for (messages, wanted) in [
+            (&[][..], (0x77, 3)),
+            (&[(MARK, 0x1234)], (0x1234, 3)),
+            (&[(PRIORITY, 9)], (0x77, 9)),
+            (&[(MARK, 0), (PRIORITY, 0)], (0, 0)),
+        ] {
+            assert_eq!(send(&mut f, messages), 3);
+            let wanted = vec![(MARK, wanted.0), (PRIORITY, wanted.1)];
+            assert_eq!(receive(&mut f), Ok(wanted), "{messages:x?} {v6}");
+        }
+        // Corked (`UDP_CORK`): the first part's, whatever comes after it.
+        set(&mut f, from, 17, 1, 1);
+        assert_eq!(send(&mut f, &[(MARK, 0x55)]), 3);
+        set(&mut f, from, 1, 12, 5);
+        assert_eq!(send(&mut f, &[(MARK, 0x66), (PRIORITY, 1)]), 3);
+        set(&mut f, from, 17, 1, 0);
+        assert_eq!(receive(&mut f), Ok(vec![(MARK, 0x55), (PRIORITY, 3)]));
+        // A filter that takes a mark of 0x1234 alone (`SKF_AD_MARK`).
+        let code = [
+            (0x20, 0, 0, 0xffff_f014),
+            (0x15, 0, 1, 0x1234),
+            (0x06, 0, 0, 0xffff),
+            (0x06, 0, 0, 0),
+        ];
+        classic_filter(&mut f, to, &code);
+        assert_eq!(send(&mut f, &[]), 3);
+        let again = Errno::EAGAIN.to_syscall_return();
+        assert_eq!(receive(&mut f), Err(again));
+        assert_eq!(send(&mut f, &[(MARK, 0x1234)]), 3);
+        assert_eq!(receive(&mut f), Ok(vec![(MARK, 0x1234), (PRIORITY, 5)]));
+        classic_filter(&mut f, to, &[]);
+        // Without the capabilities, a mark is refused, and so is a priority
+        // outside 0 to 6.
+        assert_eq!(f.ret(105, [1000, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(send(&mut f, &[(MARK, 0)]), eperm);
+        for (value, answer) in [(6, 3), (7, eperm), (u32::MAX, eperm)] {
+            assert_eq!(send(&mut f, &[(PRIORITY, value)]), answer, "{value}");
+        }
+    }
+}
+/// A segment carries its sender's mark to the filter of the other end, a
+/// SYN to the listener's too.
+#[test]
+fn a_segment_tells_its_mark() {
+    let mut f = network_fixture(&[]);
+    let (listener, connect) = version_listener(&mut f, false);
+    let code = [
+        (0x20, 0, 0, 0xffff_f014),
+        (0x15, 0, 1, 0x1234),
+        (0x06, 0, 0, 0xffff),
+        (0x06, 0, 0, 0),
+    ];
+    let before = connect(&mut f, 1);
+    classic_filter(&mut f, listener, &code);
+    let accepted = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    classic_filter(&mut f, accepted, &code);
+    let read = |f: &mut Fixture| f.ret(45, [accepted, IN, 64, 0x40, 0, 0]);
+    let again = Errno::EAGAIN.to_syscall_return();
+    assert_eq!(f.ret(1, [before, BYTES, 3, 0, 0, 0]), 3);
+    assert_eq!(read(&mut f), again);
+    f.mem
+        .write(GuestAddr(DATA + 0x280), &0x1234u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [before, 1, 36, DATA + 0x280, 4, 0]), 0);
+    // The next segment; the one dropped comes again before it.
+    assert_eq!(f.ret(1, [before, BYTES, 4, 0, 0, 0]), 4);
+    f.host.now.fetch_add(1_500_000_000, Ordering::SeqCst);
+    let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+    let now = f.host.now.load(Ordering::SeqCst);
+    deadlines.run(|| Some(now));
+    assert_eq!(read(&mut f), 7);
+}
 /// The options kept that change nothing ([`crate::inet`]'s `kept`): what
 /// each reads as first and after each value, as run on Linux 7.4.
 #[test]

@@ -929,6 +929,12 @@ impl Network {
         now: Option<u64>,
     ) -> crate::interface::Metrics {
         let metrics = match to.ip() {
+            // `__mkroute_output` takes none of a route to the limited
+            // broadcast address, nor does a group's, which goes by its
+            // source's device.
+            IpAddr::V4(ip) if ip.is_broadcast() || ip.is_multicast() => {
+                return crate::interface::NO_METRICS;
+            }
             IpAddr::V6(ip) => self
                 .route6(ip, from, (oif, strict), keys, now)
                 .map(|(route, _)| route.metrics),
@@ -6817,6 +6823,13 @@ impl InetSocket {
             Ok(())
         };
         let plain_to = SocketAddr::new(plain(to.ip()), to.port());
+        // `udp_sendmsg`'s first check, which queues no error.
+        if plain_to.is_ipv4()
+            && !(self.family == Family::V6 && options.v6_only)
+            && bytes.len() > 65_535
+        {
+            return Err(EMSGSIZE);
+        }
         // `udpv6_sendmsg` hands a datagram to an IPv4 address to
         // `udp_sendmsg` after IPV6_V6ONLY's check; that checks its length,
         // then looks its route up from the bound source.
@@ -6893,11 +6906,17 @@ impl InetSocket {
         // or keeps the one it looks up (`ip6_sk_dst_lookup_flow`): but one to
         // a group, where the socket has no device of its own.
         let own = options.device != 0 || options.pktinfo_device != 0;
-        let keeps = connected && plain_to.is_ipv6() && (own || !plain_to.ip().is_multicast());
+        // One with a control message of IPv6's goes as of a socket that is
+        // not connected.
+        let keeps = connected
+            && !control.of_ip
+            && plain_to.is_ipv6()
+            && (own || !plain_to.ip().is_multicast());
         let now = self.now();
         let kept = s
             .kept6
             .filter(|kept| keeps && self.network.takes_kept6(kept, oif, now));
+        let mut keep4 = None;
         let (route, metric) = match kept {
             Some(kept) => {
                 flow.src = kept.from;
@@ -6916,8 +6935,11 @@ impl InetSocket {
                     s.kept4 = None;
                 }
                 // One that no longer holds goes, whether another is found or
-                // not (`sk_dst_check`).
-                if keeps {
+                // not (`sk_dst_check`); one of another device stays.
+                if keeps
+                    && let Some(kept) = s.kept6
+                    && !self.network.takes_kept6(&kept, 0, now)
+                {
                     s.kept6 = None;
                 }
                 let route = self.routed(
@@ -6925,7 +6947,7 @@ impl InetSocket {
                     self.network
                         .route(plain_to, source, through, flow.keys(), now),
                 )?;
-                if keeps && !control.of_ip {
+                if keeps {
                     s.kept6 =
                         self.network
                             .kept6(route, plain_to, source, through, flow.keys(), now);
@@ -6941,10 +6963,8 @@ impl InetSocket {
                     Dest::Here(_) => Some(LO_HOP),
                     _ => None,
                 };
-                let closed = matches!(route, Dest::Veth(_, Cast::Broadcast)) && !options.broadcast;
-                if keeps4 && !closed {
-                    s.kept4 = found;
-                }
+                // Kept once the rest of the lookup passes.
+                keep4 = found.filter(|_| keeps4);
                 (route, found.map_or(0, |hop| hop.hoplimit))
             }
         };
@@ -6956,13 +6976,9 @@ impl InetSocket {
             if self.leaves_from_elsewhere(&s, index) {
                 return Err(ENETUNREACH);
             }
-            // `udp_sendmsg`'s first check, then the route's source, then
-            // its type, then what a datagram holds (`__ip_append_data`).
-            // IPv6 has no first check, and its source may be none
+            // The route's source, then its type, then what a datagram holds
+            // (`__ip_append_data`). IPv6's source may be none
             // (`ip6_dst_lookup_tail`: `EADDRNOTAVAIL`).
-            if !v6 && bytes.len() > 65_535 {
-                return Err(EMSGSIZE);
-            }
             let scope = options.route_scope(dont_route);
             let from = self.datagram_source(&mut s, (plain_to, oif, scope), &options)?;
             if v6 && from.ip().is_unspecified() {
@@ -6975,6 +6991,7 @@ impl InetSocket {
             if cast == Cast::Broadcast && !options.broadcast {
                 return Err(Errno::EACCES);
             }
+            s.kept4 = keep4.or(s.kept4);
             let (own_mac, link_mtu) = self.network.veth_link(index);
             let mtu = carried(v6, link_mtu);
             if bytes.len() > most(v6, mtu) {
@@ -7224,11 +7241,7 @@ impl InetSocket {
             if self.family == Family::V6 && options.v6_only && dest.is_ipv4() {
                 return Err(ENETUNREACH);
             }
-            // Past 65535 bytes an IPv4 one goes no further
-            // (`udp_sendmsg`), and is no error to queue.
-            if dest.is_ipv4() && bytes.len() > 65_535 {
-                return Err(EMSGSIZE);
-            }
+            s.kept4 = keep4.or(s.kept4);
             let mtu = carried(dest.is_ipv6(), arrival::LO_MTU);
             if bytes.len() > most(dest.is_ipv6(), mtu) {
                 if self.too_long(&mut s, &options, dest, mtu) {
@@ -9056,10 +9069,13 @@ impl InetSocket {
         let joined = Self::joined(&s);
         let kept = match (s.kept4, s.kept6) {
             (Some(kept), _) => Some(kept),
-            (None, Some(kept)) => Some(match kept.dest {
-                Dest::Veth(index, _) => hop(index, kept.route.metrics),
-                _ => hop(crate::netdev::LOOPBACK_INDEX, kept.route.metrics),
-            }),
+            (None, Some(kept)) => {
+                let index = match kept.dest {
+                    Dest::Veth(index, _) => index,
+                    _ => crate::netdev::LOOPBACK_INDEX,
+                };
+                Some(hop(index, self.network.addresses().metrics6(&kept.route)))
+            }
             (None, None) => joined
                 .as_ref()
                 .and_then(|(link, side)| link.kept_route(*side)),
@@ -9086,6 +9102,18 @@ impl InetSocket {
                 }
             }
         };
+        // What is kept of a local route has no metrics: they are looked for
+        // as they are asked for.
+        let lo = kept.device == crate::netdev::LOOPBACK_INDEX;
+        let mtu = if lo && kept.mtu == 0 {
+            let through = (options.device, options.device != 0);
+            let keys = crate::multipath::Flow::default();
+            self.network
+                .hop_metrics(peer, own, through, keys, self.now())[MTU_METRIC]
+        } else {
+            kept.mtu
+        };
+        let kept = Hop { mtu, ..kept };
         Ok(self.network.hop_mtu(kept, peer.is_ipv6()))
     }
     /// Its own address and its peer's, where its state `s` has both.

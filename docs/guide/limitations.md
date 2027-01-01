@@ -3003,7 +3003,10 @@ still follow 7.0 and are moving to master
   the host's network, whose MTU is not known here, and the path MTU options
   do not reach a connection the host carries. `IPV6_MTU` is not set, and
   `IPV6_RECVPATHMTU` is not here (`ENOPROTOOPT`). A route's own MTU
-  (`RTAX_MTU`) is what these tell, and does not cut what is sent. What a closed
+  (`RTAX_MTU`) is what these tell, and does not cut what is sent. Once the
+  routes have changed, a UDP socket tells of the new one after its next
+  send; Linux looks it up as any call that locks the socket ends, such as
+  most `setsockopt`. What a closed
   side of a connection sends once its end has reached the other side always
   has the don't fragment bit; what Linux does where the other side
   acknowledges that end only together with its own was not measured, nor

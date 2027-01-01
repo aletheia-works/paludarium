@@ -2647,6 +2647,16 @@ impl Addresses {
         events.splice(at..at, gone);
         self.mc_down6(index, events, was_ready)
     }
+    /// The metrics of the IPv6 route that a socket keeps as `kept`: its
+    /// own, which a change of its device's MTU reaches
+    /// ([`Self::device_mtu6`]), or what they were if it has gone.
+    pub(crate) fn metrics6(&self, kept: &Route6) -> Metrics {
+        let metrics = kept.metrics;
+        self.routes6
+            .iter()
+            .find(|route| Route6 { metrics, ..**route } == *kept)
+            .map_or(metrics, |route| route.metrics)
+    }
     /// The MTU of the veth end `index` is `mtu`, and was `was`: so is that
     /// of each of its IPv6 routes that has one, and does not lock it, where
     /// it is no less, or was the device's (`rt6_mtu_change`), without a

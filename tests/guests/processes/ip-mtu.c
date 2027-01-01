@@ -169,6 +169,22 @@ static long route(int s, int type, const char *to, int bits, int mtu) {
     need(recv(s, answer, sizeof answer, 0), "its answer");
     return answer[4];
 }
+/* A local route of the local table through `lo`. */
+static long local(int s, const char *to, int bits, int mtu) {
+    unsigned char fixed[12] = {AF_INET, (unsigned char)bits, 0, 0, 255, 4, 254 /* host */, 2};
+    int32_t index = 1, answer[256];
+    struct in_addr a;
+    begin(24, fixed, sizeof fixed);
+    need(inet_pton(AF_INET, to, &a) - 1, to);
+    put(1 /* RTA_DST */, &a, 4);
+    put(4 /* RTA_OIF */, &index, 4);
+    uint32_t metrics = put(8 /* RTA_METRICS */, NULL, 0);
+    put(2 /* RTAX_MTU */, &mtu, 4);
+    close_nest(metrics);
+    need(send(s, &message, message.len, 0), "a route");
+    need(recv(s, answer, sizeof answer, 0), "its answer");
+    return answer[4];
+}
 static void send_one(int s, const char *what) {
     long n = send(s, "x", 1, MSG_DONTWAIT);
     printf("%s: sent %ld,", what, n < 0 ? -errno : n);
@@ -308,6 +324,38 @@ int main(void) {
     tell(s, "set to stay on the link");
     need(setsockopt(s, IPPROTO_IP, IP_TOS, &twelve, sizeof twelve), "its TOS");
     tell(s, "of another TOS");
+    close(s);
+
+    /* A route's own MTU to an address of this side, and to a group and all. */
+    s = datagrams();
+    printf("a local route: %ld,", local(netlink, "10.9.0.0", 16, 1300));
+    printf(" connected %ld,", join(s, "10.9.1.1", 7000));
+    tell(s, " which has");
+    send_one(s, "a send");
+    tell(s, " and then");
+    close(s);
+    printf("one to all: %ld,", route(netlink, 24, "0.0.0.0", 0, 1250));
+    s = datagrams();
+    printf(" connected %ld,", join(s, "192.0.2.1", 7000));
+    tell(s, " which has");
+    close(s);
+    s = datagrams();
+    need(join(s, "224.1.2.3", 7000), "connect");
+    tell(s, "to a group");
+    close(s);
+    s = datagrams();
+    need(setsockopt(s, SOL_SOCKET, SO_BROADCAST, &on, sizeof on), "broadcasts");
+    need(join(s, "255.255.255.255", 7000), "connect");
+    tell(s, "to all");
+    close(s);
+    s = datagrams();
+    need(join(s, "192.0.2.1", 7000), "connect");
+    printf("without: %ld,", route(netlink, 25, "0.0.0.0", 0, 0));
+    static char many[70000];
+    printf(" too many: %ld,", send(s, many, sizeof many, 0) < 0 ? -(long)errno : 0);
+    tell(s, " which has");
+    send_one(s, "a send");
+    tell(s, " and then");
     close(s);
 
     /* Connections. */

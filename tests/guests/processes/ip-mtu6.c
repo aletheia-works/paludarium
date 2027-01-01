@@ -289,6 +289,37 @@ int main(void) {
         close(c);
     }
 
+    /* A route's own MTU follows its device's down. */
+    s = datagrams();
+    printf("a route of 1400: %ld,", route(netlink, 24, "2001:db8:2::", 48, 1400));
+    printf(" connected %ld,", join(s, "2001:db8:2::5", 7000));
+    tell(s, " which has");
+    set_mtu("one", 1300);
+    tell(s, "of 1300");
+    send_one(s, "a send");
+    tell(s, " and then");
+    set_mtu("one", 1500);
+    tell(s, "of 1500");
+    close(s);
+    /* A send with a control message keeps no route, nor lets one go. */
+    s = datagrams();
+    need(join(s, "2001:db8:2::5", 7000), "connect");
+    printf("one of 1350: %ld,", route(netlink, 24, "2001:db8:2::", 64, 1350));
+    union {
+        struct cmsghdr head;
+        char bytes[CMSG_SPACE(4)];
+    } control = {.head = {CMSG_LEN(4), IPPROTO_IPV6, 52 /* IPV6_HOPLIMIT */}};
+    int hops = 9;
+    memcpy(CMSG_DATA(&control.head), &hops, 4);
+    struct iovec part = {"x", 1};
+    struct msghdr message = {
+        .msg_iov = &part, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
+    printf(" with a hop limit: sent %ld,", sendmsg(s, &message, 0));
+    tell(s, " which has");
+    send_one(s, "a send");
+    tell(s, " and then");
+    close(s);
+
     /* IPv6 goes from the end, and the end itself. */
     s = datagrams();
     need(join(s, "2001:db8::9", 5000), "connect");

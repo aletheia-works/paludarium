@@ -8000,6 +8000,26 @@ fn send(
         return Err(Errno::EBADF);
     }
     let pipe = crate::sockets::pipe(&output);
+    // A file with no read to give is refused first by the greatest size of
+    // a file of /proc, which either of the two may be: bytes that would
+    // end past it are `EOVERFLOW` from it on, and not counted, and are cut
+    // to it from before it.
+    let no_read = gives_no_read(&input);
+    let most = [&input, &output]
+        .into_iter()
+        .filter(|file| made_by_kernel(file))
+        .map(most_bytes)
+        .min()
+        .filter(|_| no_read.is_some());
+    let count = match most {
+        Some(most) if from.saturating_add(count) > most => {
+            if from >= most {
+                return Err(Errno::EOVERFLOW);
+            }
+            most - from
+        }
+        _ => count,
+    };
     // do_splice_direct refuses O_APPEND; a pipe output does not use it.
     // It has both files by then, so the call counts, unless the bytes have
     // no room after the file's position, which is looked at before.
@@ -8022,20 +8042,11 @@ fn send(
     // So it does before a file with no read to give is refused, which
     // counts. None of such a file is 0 to a pipe; to anything else only
     // where the file has a read to refuse.
-    if let Some(at_all) = gives_no_read(&input) {
-        // Neither counts: an offset at or past the greatest size of a file
-        // of /proc, which either of the two may be, and bytes that have no
-        // room after the position of what is no pipe.
-        let most = [&input, &output]
-            .into_iter()
-            .filter(|file| made_by_kernel(file))
-            .map(most_bytes)
-            .min();
-        if most.is_some_and(|most| from >= most) {
-            return Err(Errno::EOVERFLOW);
-        }
-        if pipe.is_none() && !fits() {
-            return Err(Errno::EINVAL);
+    if let Some(at_all) = no_read {
+        // Not counted either: bytes that what is no pipe has no room for
+        // after its position.
+        if pipe.is_none() {
+            area(&output, count, output.seek(0, 1).unwrap_or(0))?;
         }
         nothing(c)?;
         if count == 0 && (pipe.is_some() || !at_all) {

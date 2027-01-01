@@ -3173,9 +3173,7 @@ still follow 7.0 and are moving to master
   output is no pipe and has no room for them after its position, and where
   the output is a file of `/proc` and the offset is 2³¹ - 1 or more. Linux
   refuses the first with `EINVAL` and the second with `EOVERFLOW`, and
-  counts neither in `/proc/<pid>/io`. An `lseek` of a plain file to
-  2⁶³ - 1 succeeds, where Linux refuses a position past the greatest size
-  the file's file system allows (`EINVAL`).
+  counts neither in `/proc/<pid>/io`.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.

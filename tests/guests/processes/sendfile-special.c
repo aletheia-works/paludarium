@@ -98,6 +98,28 @@ static void to(const char *name, int out) {
     }
     fflush(stdout);
 }
+/* Rows at the greatest size of a file of /proc, and one byte to each side
+   of it, for none, one and 16 bytes. */
+static void edges(const char *name, int out) {
+    static const char *const places[3] = {"one below the most", "the most", "one past the most"};
+    static const size_t asked[3] = {0, 1, 16};
+    char what[128];
+    puts(name);
+    at_name = "";
+    for (int i = 0; i < sent_inputs; i++) {
+        if (inputs[i] < 0) continue;
+        for (int place = 0; place < 3; place++) {
+            for (int count = 0; count < 3; count++) {
+                at = (off_t)INT32_MAX - 1 + place;
+                snprintf(what, sizeof what, " %zu of %s, at %s", asked[count], names[i], places[place]);
+                sent(what, out, inputs[i], 1, asked[count]);
+            }
+        }
+    }
+    at = 0;
+    at_name = "at 0";
+    fflush(stdout);
+}
 static void fill(int out) {
     char bytes[4096] = "";
     int flags = fcntl(out, F_GETFL);
@@ -137,6 +159,13 @@ int main(void) {
     int last = memfd_create("last", 0), comm = open("/proc/self/comm", O_WRONLY);
     if (last < 0 || comm < 0) fail("the files with no room");
     long placed = lseek(last, INT64_MAX, SEEK_SET) == INT64_MAX ? 0 : -(long)errno;
+    int near = memfd_create("near", 0), comm_appending = open("/proc/self/comm", O_WRONLY | O_APPEND);
+    int high = open("/proc/self/mem", O_WRONLY), half = open("/proc/self/mem", O_WRONLY);
+    if (near < 0 || lseek(near, INT64_MAX - 5, SEEK_SET) < 0 || comm_appending < 0 || high < 0 || half < 0)
+        fail("the files at far positions");
+    /* A position of /proc/<pid>/mem is an address, which may have its top bit. */
+    int high_placed = lseek(high, -4096, SEEK_SET) == -4096;
+    int half_placed = lseek(half, INT64_MIN, SEEK_SET) == INT64_MIN;
     if (pipe(room) || pipe2(full, O_NONBLOCK) || pipe(waits) || pipe(gone) || pipe(gone_full)) fail("pipe");
     fill(full[1]);
     fill(waits[1]);
@@ -172,8 +201,27 @@ int main(void) {
     at_name = "at 2 GiB";
     to("to a pipe with room", room[1]);
     to("to a plain file", plain);
+    /* Nor from here on, where the positions are far. */
     sent_inputs = INPUTS - 1;
     to("to a file of /proc", comm);
+    to("to a file opened to append", appending);
+    to("to a file of /proc opened to append", comm_appending);
+    at = 0;
+    at_name = "at 0";
+    to("to a file of /proc opened to append", comm_appending);
+    to("to a memfd 5 bytes before the last position", near);
+    printf("the positions of /proc/self/mem: %d %d\n", high_placed, half_placed);
+    to("to /proc/self/mem at -4096", high);
+    to("to /proc/self/mem at half its positions", half);
+    edges("to a pipe with room", room[1]);
+    edges("to a pipe with no room that does not wait", full[1]);
+    edges("to a plain file", plain);
+    edges("to a file of /proc", comm);
+    edges("to a file opened to append", appending);
+    edges("to a file of /proc opened to append", comm_appending);
+    edges("to a memfd 5 bytes before the last position", near);
+    edges("to a memfd at the last position", last);
+    edges("to /proc/self/mem at -4096", high);
     puts("done");
     return 0;
 }

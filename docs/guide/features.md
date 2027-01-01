@@ -224,8 +224,9 @@ kernel.
   `EINVAL` and counts as a read and a write, but that none of the bytes is 0 to a pipe, and
   from `clear_refs` to any file. A namespace's file and a pidfd take an offset for it. Not
   counted are bytes with no room after the position of an output that is no pipe (`EINVAL`)
-  and an offset of 2³¹ - 1 or more where `clear_refs` is read or a file of `/proc` written
-  (`EOVERFLOW`). Into a
+  and bytes that would end past 2³¹ - 1, from that offset on, where `clear_refs` is read or a
+  file of `/proc` written (`EOVERFLOW`, before an output opened to append is refused); from
+  before that offset they are cut to it. Into a
   pipe it is a `splice`, as Linux's `splice_file_to_pipe`: once the pipe has
   room it takes what fits and does not wait for more, waiting first only
   when the pipe is not `O_NONBLOCK`; the pipe is asked for its room and its
@@ -6884,7 +6885,7 @@ kernel.
   read after it took what it read; an `EINVAL` of the file's own read or
   write counts, as an eventfd's for too small a buffer or too large a value
   or `clear_refs`'s for a bad number, but not one for a file that has none;
-  a `sendfile` from a file with no read to give counts, as told below).
+  a `sendfile` from a file with no read to give counts, as told with `sendfile` above).
   A `copy_file_range` counts once it has something to copy past its checks,
   failing or not. `splice`, `tee`, `vmsplice`, the `recv` and `send` families
   and `io_uring` count nothing, as on Linux, but an `IORING_OP_COPY_FILE_RANGE`

@@ -21543,10 +21543,12 @@ mod inotify {
     }
     /// What refuses such a `sendfile` before the file with no read does is
     /// not counted: bytes that have no room after the position of an output
-    /// that is no pipe (EINVAL), and an offset at or past the greatest size
-    /// of a file of `/proc`, which `clear_refs` is and the output may be
-    /// (EOVERFLOW). A namespace file and a pidfd take such an offset to
-    /// other files. The rows are Linux 7.4's (`sendfile-special.c`).
+    /// that is no pipe (EINVAL), and bytes that would end past the greatest
+    /// size of a file of `/proc`, which `clear_refs` is and the output may
+    /// be, from that size on (EOVERFLOW), also to a file opened to append;
+    /// from before it they are cut to it. A namespace file and a pidfd take
+    /// such an offset to other files, and `/proc/<pid>/mem` has room at
+    /// any position. The rows are Linux 7.4's (`sendfile-special.c`).
     #[test]
     fn a_sendfile_from_a_file_with_no_read_counts_no_refusal_before_it() {
         let mut f = fixture();
@@ -21563,6 +21565,20 @@ mod inotify {
         let secret = f.ret(447, &[0]);
         let pidfd = f.ret(434, &[f.thread.tid.into(), 0]);
         let far = Some(1 << 31);
+        let (most, below) = (Some(i32::MAX as u64), Some(i32::MAX as u64 - 1));
+        let name = put(&f, DATA + 0x6a0, b"near");
+        let near = f.ret(319, &[name, 0]);
+        assert_eq!(
+            f.ret(8, &[near, i64::MAX as u64 - 5, 0]),
+            i64::MAX as u64 - 5
+        );
+        let appending = put(&f, DATA + 0x6c0, b"/tmp/taking");
+        let appending = f.ret(2, &[appending, 0o2001, 0]);
+        let comm_appending = put(&f, DATA + 0x680, b"/proc/self/comm");
+        let comm_appending = f.ret(2, &[comm_appending, 0o2001, 0]);
+        let mem = put(&f, DATA + 0x6e0, b"/proc/self/mem");
+        let mem = f.ret(2, &[mem, 1, 0]);
+        assert_eq!(f.ret(8, &[mem, -4096i64 as u64, 0]), -4096i64 as u64);
         let (refused, over) = (-(Errno::EINVAL.0 as i64), -(Errno::EOVERFLOW.0 as i64));
         let mut wrong = Vec::new();
         for (what, out, input, at, count, expected) in [
@@ -21662,6 +21678,87 @@ mod inotify {
                 (refused, [1; 2]),
             ),
             ("pidfd to a file", plain, pidfd, far, 16, (refused, [1; 2])),
+            (
+                "ns/net to comm, appending",
+                comm_appending,
+                namespace,
+                far,
+                16,
+                (over, [0; 2]),
+            ),
+            (
+                "pidfd to comm, appending",
+                comm_appending,
+                pidfd,
+                far,
+                0,
+                (over, [0; 2]),
+            ),
+            (
+                "clear_refs to a file, appending",
+                appending,
+                clear,
+                far,
+                0,
+                (over, [0; 2]),
+            ),
+            (
+                "clear_refs to a file, appending",
+                appending,
+                clear,
+                most,
+                1,
+                (over, [0; 2]),
+            ),
+            ("clear_refs to a pipe", room, clear, most, 0, (0, [1; 2])),
+            ("clear_refs to a pipe", room, clear, most, 1, (over, [0; 2])),
+            (
+                "clear_refs to a file",
+                plain,
+                clear,
+                below,
+                16,
+                (refused, [1; 2]),
+            ),
+            (
+                "ns/net to comm",
+                comm,
+                namespace,
+                most,
+                0,
+                (refused, [1; 2]),
+            ),
+            ("ns/net to comm", comm, namespace, most, 1, (over, [0; 2])),
+            (
+                "clear_refs near the last position",
+                near,
+                clear,
+                below,
+                16,
+                (refused, [1; 2]),
+            ),
+            (
+                "clear_refs near the last position",
+                near,
+                clear,
+                None,
+                16,
+                (refused, [0; 2]),
+            ),
+            (
+                "ns/net near the last position",
+                near,
+                namespace,
+                None,
+                16,
+                (refused, [0; 2]),
+            ),
+            ("ns/net to mem", mem, namespace, None, 0, (refused, [1; 2])),
+            ("ns/net to mem", mem, namespace, None, 16, (refused, [1; 2])),
+            ("clear_refs to mem", mem, clear, None, 0, (0, [1; 2])),
+            ("clear_refs to mem", mem, clear, None, 16, (refused, [1; 2])),
+            ("ns/net to mem", mem, namespace, most, 0, (refused, [1; 2])),
+            ("ns/net to mem", mem, namespace, most, 1, (over, [0; 2])),
         ] {
             for fd in [out, input] {
                 assert!((fd as i64) >= 0, "{what}: {}", fd as i64);

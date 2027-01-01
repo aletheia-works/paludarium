@@ -2714,15 +2714,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IN_MODIFY` か `IN_ATTRIB`（アクセス時刻だけなら `IN_ACCESS`）が届きます。
 - **カーネルが作るファイルの `sendfile`、`splice`、`mmap` の一部**：実装中です。`/proc/<pid>/stat`、
   `comm`、`/proc/<pid>/net` のファイルからはバイトを動かしますが、Linux は `EINVAL` です。
-  `/dev/zero` と `/dev/full` からの `sendfile` は `EINVAL` ですが、Linux はゼロを送ります。
-  `/dev/null` からの `splice` は 0 を返しますが、Linux は `EINVAL` です。
   `/proc/loadavg` と `/proc/<pid>/net/dev` の `mmap` は `ENODEV` ですが、Linux は `EIO` です。
 - **パイプを待つ間に伸びたファイルの末尾からの `sendfile`**：ファイルの末尾かその先から始めて、
   パイプの空きを待つ `sendfile` は、パイプに空きができると 0 を返します。Linux は待ったあとで
   ファイルを見て、その間に伸びた分を送ります。（読み出しを持たないファイルは、Linux と同じく
   待ったあとで断られます。）
-- **eventfd への `sendfile`**：ファイルのバイトを `write` と同じく書き込みます。Linux は、
-  eventfd への `splice` と同じく `EINVAL` を返します。
 - **netlink ソケットの `O_ASYNC`**：`F_SETFL` が落とします。Linux は残します。シグナルは
   届きません。
 - **追記で開いた `/proc/<pid>/mem` への `sendfile`**：最上位ビットの立った位置にあると、

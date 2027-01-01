@@ -61,9 +61,11 @@ GUEST_NOTES = {
     "coreutils": [
         "",
         "coreutils_license_exceptions in source-lock.json names notify by its exact",
-        "version (CC0-1.0, allowed for coreutils only). If the release moves notify,",
-        "the build stops there: update the version in source-lock.json and",
-        "tests/guests/programs/evidence.py, and only for the same license.",
+        "version (CC0-1.0, allowed for coreutils and, apart from it, for brush). If the",
+        "release moves notify, the build stops there: update the version in",
+        "source-lock.json and tests/guests/programs/evidence.py, and only for the same",
+        "license. brush may still lock the old version: then add the new version's",
+        "entry to LICENSE_TEXTS in evidence.py beside the old one, not in its place.",
     ],
     "brush": [
         "",
@@ -71,7 +73,9 @@ GUEST_NOTES = {
         "versions (notify and tiny-keccak CC0-1.0, terminfo WTFPL, colored and indent",
         "MPL-2.0, allowed for brush only). If the release moves one of them, the build",
         "stops there: update the version in source-lock.json and",
-        "tests/guests/programs/evidence.py, and only for the same license.",
+        "tests/guests/programs/evidence.py, and only for the same license. coreutils",
+        "has its own exception for notify: if it still locks the old version, add the",
+        "new version's entry to LICENSE_TEXTS in evidence.py beside the old one.",
     ],
 }
 # The hosts CI and contributors build on; each needs the whole toolchain.

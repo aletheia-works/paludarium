@@ -174,6 +174,10 @@ class PolicyTests(unittest.TestCase):
             BRUSH_ADVISORY_EXCEPTIONS[:-1],
             BRUSH_ADVISORY_EXCEPTIONS[1:],
         ):
+            # Once a bump has dropped every entry, a shortened list is the
+            # approved one.
+            if advisories == BRUSH_ADVISORY_EXCEPTIONS:
+                continue
             with self.subTest(advisories=advisories), self.assertRaises(ValueError):
                 brush_policy(EMPTY, BRUSH_LICENSE_EXCEPTIONS, advisories)
         for exceptions in (
@@ -345,6 +349,15 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 policy_receipt_valid(directory, receipt, root)
             cc0.write_bytes(b"complete test license fixture\n")
+            # brush keeps the same file, so a hash of one receipt alone tells
+            # that each guest's own comparison is made.
+            for guest in (coreutils, receipt["brush_license_policy"]):
+                kept = guest["licenses"]["notify@8.2.2"]["sha256"]
+                guest["licenses"]["notify@8.2.2"]["sha256"] = "0" * 64
+                with self.assertRaises(ValueError):
+                    policy_receipt_valid(directory, receipt, root)
+                guest["licenses"]["notify@8.2.2"]["sha256"] = kept
+            policy_receipt_valid(directory, receipt, root)
             coreutils["exceptions"] = []
             with self.assertRaises(ValueError):
                 policy_receipt_valid(directory, receipt, root)

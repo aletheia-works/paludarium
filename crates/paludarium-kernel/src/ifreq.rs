@@ -239,7 +239,8 @@ fn list(
     }
     if buffer != 0 {
         entries.truncate(usize::try_from(room).unwrap_or(0) / REQUEST);
-        for (at, entry) in (buffer..).step_by(REQUEST).zip(&entries) {
+        for (i, entry) in entries.iter().enumerate() {
+            let at = buffer.wrapping_add((i * REQUEST) as u64);
             c.mem
                 .write(GuestAddr(at), entry)
                 .map_err(|_| Errno::EFAULT)?;

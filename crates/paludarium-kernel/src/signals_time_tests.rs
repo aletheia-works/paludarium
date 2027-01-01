@@ -1080,8 +1080,14 @@ fn bad_return_of(
             let r12 = f.mem.read_u64(GuestAddr(base + 48 + 32)).unwrap();
             let rax = f.mem.read_u64(GuestAddr(base + 48 + 104)).unwrap();
             match how {
-                // The floating-point state is the one the thread had.
-                Spoilt::State => assert_eq!((r12, rax, f.thread.cpu.xmm[0]), (0x1234, 0, 0xb)),
+                // The frame's floating-point state is the one the thread had,
+                // and the handler has none of it.
+                Spoilt::State => {
+                    let state = f.mem.read_u64(GuestAddr(base + 48 + 184)).unwrap();
+                    let kept = f.mem.read_u64(GuestAddr(state + 160)).unwrap();
+                    assert_eq!((r12, rax, kept), (0x1234, 0, 0xb));
+                    assert_eq!(f.thread.cpu.xmm[0], 0);
+                }
                 // Nor is any register of a frame whose address is refused.
                 Spoilt::Address | Spoilt::Both(_) | Spoilt::StateAt(_) | Spoilt::CodeAt(_) => {
                     assert_eq!((r12 == 0x1234, rax), (false, 0))

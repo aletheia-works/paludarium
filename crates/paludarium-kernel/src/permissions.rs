@@ -149,10 +149,14 @@ pub(crate) fn long_new_name(
 /// What is wrong on the way to the directory `parent`, and with it, where
 /// every name on the way is a plain one: one that is not there (`ENOENT`) or
 /// no directory (`ENOTDIR`). A link, a `.` or `..`, or one of the kernel's
-/// own names on the way leaves it untold.
-fn missing_on_the_way(files: &Files, parent: &Route) -> Result<(), Errno> {
-    let ends = (1..=parent.len()).filter(|&at| at == parent.len() || parent[at] == b'/');
-    let mut from = 1;
+/// own names on the way leaves it untold. Of a place that keeps the mount its
+/// walk started on, the names to the directory it started in are not looked
+/// up: the walk did not go by them, and something may cover them since.
+pub(crate) fn missing_on_the_way(files: &Files, parent: &Route) -> Result<(), Errno> {
+    let start = parent.len() - parent.parted().1.len();
+    let ends = (start.max(1)..=parent.len()).filter(|&at| at == parent.len() || parent[at] == b'/');
+    // The first name after the start, and after the slash that ends it.
+    let mut from = (start + usize::from(parent.get(start) == Some(&b'/'))).max(1);
     for end in ends {
         let (name, here) = (&parent[from.min(end)..end], parent.prefix(end));
         from = end + 1;

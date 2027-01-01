@@ -372,3 +372,149 @@ fn the_walk_of_the_permissions_stays_at_a_root_it_started_below() {
         }
     }
 }
+
+/// What is missing on the way to a directory is told from the directory the
+/// walk started in, on its mount: not by what covers that since, nor by the
+/// names to it, which a mount above may hide.
+#[test]
+fn what_is_missing_on_the_way_is_told_from_the_start() {
+    use crate::permissions::missing_on_the_way;
+    use paludarium_types::Errno;
+    const ENOENT: Errno = Errno::ENOENT;
+    const ENOTDIR: Errno = Errno::ENOTDIR;
+    use paludarium_vfs::Route;
+    for bind in [false, true] {
+        let (mut e, _fd) = uncovered();
+        // Directories of one side each.
+        assert_eq!(on(&mut e, 83, "/tmp/t/dir/below"), 0);
+        assert_eq!(on(&mut e, 83, "/tmp/t/other/above"), 0);
+        let dir = Route::from_root("/tmp/t/dir");
+        let held = e.k.files.fs().held_there(&dir).unwrap();
+        cover(&mut e, bind);
+        if !bind {
+            assert_eq!(on(&mut e, 83, "/tmp/t/dir/above"), 0);
+        }
+        let below = Route::on(held, b"/tmp/t/dir".to_vec());
+        let told = |e: &Env, start: &Route| {
+            [
+                "",
+                "/",
+                "/sub",
+                "/below",
+                "/above",
+                "/sub/gone/x",
+                "/own/x",
+                "/cover/x",
+            ]
+            .map(|rest| missing_on_the_way(&e.k.files, &start.clone().followed_by(rest.as_bytes())))
+        };
+        // By the path alone: of the cover, as on main.
+        let of_cover = [
+            Ok(()),
+            Ok(()),
+            Ok(()),
+            Err(ENOENT),
+            Ok(()),
+            Err(ENOENT),
+            Err(ENOENT),
+            Err(ENOTDIR),
+        ];
+        assert_eq!(told(&e, &dir), of_cover, "bind {bind}");
+        let own = [
+            Ok(()),
+            Ok(()),
+            Ok(()),
+            Ok(()),
+            Err(ENOENT),
+            Err(ENOENT),
+            Err(ENOTDIR),
+            Err(ENOENT),
+        ];
+        assert_eq!(told(&e, &below), own, "bind {bind}");
+        // A mount above since hides the path, not the directory.
+        mount(&mut e, "", "/tmp");
+        assert_eq!(told(&e, &dir), [Err(ENOENT); 8], "bind {bind}");
+        assert_eq!(told(&e, &below), own, "bind {bind}");
+    }
+}
+
+/// So is what is missing from a start that is the root, whose path ends in
+/// its slash.
+#[test]
+fn what_is_missing_from_a_covered_root_is_told_below_the_cover() {
+    use crate::permissions::missing_on_the_way;
+    use paludarium_types::Errno;
+    use paludarium_vfs::Route;
+    let (mut e, _fd) = uncovered();
+    let held = e.k.files.fs().held_there(&Route::from_root("/")).unwrap();
+    mount(&mut e, "", "/");
+    let root = Route::on(held, b"/".to_vec());
+    let told =
+        |rest: &str| missing_on_the_way(&e.k.files, &root.clone().followed_by(rest.as_bytes()));
+    assert_eq!(
+        [told(""), told("tmp"), told("gone/x")],
+        [Ok(()), Ok(()), Err(Errno::ENOENT)]
+    );
+}
+
+/// A path resolved by hand stays at the root of the process, and where it
+/// started in that directory, below what covers it, a `..` goes on into the
+/// cover: the answers of the walk of the permissions.
+#[test]
+fn a_path_resolved_by_hand_stays_at_a_root_it_started_below() {
+    use crate::files::looked_up_at;
+    use paludarium_vfs::Route;
+    const CHROOT: u64 = 161;
+    for bind in [false, true] {
+        let (mut e, _fd) = uncovered();
+        let dir = Route::from_root("/tmp/t/dir");
+        let held = e.k.files.fs().held_there(&dir).unwrap();
+        cover(&mut e, bind);
+        assert_eq!(on(&mut e, CHROOT, "/tmp/t/dir"), 0);
+        let below = Route::on(held, b"/tmp/t/dir".to_vec());
+        for (start, size) in [(&dir, 5), (&below, 3)] {
+            for raw in ["name", "../name", "sub/../../name", "../../../name"] {
+                let files = &e.k.files;
+                let way = start.clone().followed_by(b"/").followed_by(raw.as_bytes());
+                let found = looked_up_at(files, &way).unwrap();
+                let found = files.fs().metadata(&found, true).map(|stat| stat.size);
+                let size = if raw == "name" { size } else { 5 };
+                assert_eq!(found, Ok(size), "bind {bind}, {raw}");
+            }
+        }
+    }
+}
+
+/// The walk of the permissions stays at a root of the process that is one of
+/// `/proc`'s directories, also where it is handed that with its mount: it does
+/// not search `/proc`, which the caller may not.
+#[test]
+fn the_walk_of_the_permissions_stays_at_a_root_in_proc() {
+    use crate::permissions::walk_on;
+    use paludarium_vfs::Route;
+    const CHMOD: u64 = 90;
+    const CHROOT: u64 = 161;
+    const SETRESUID: u64 = 117;
+    let mut e = Env::new();
+    let dir = Route::from_root("/proc/sysvipc");
+    let held = e.k.files.fs().held_there(&dir).unwrap();
+    let below = Route::on(held, b"/proc/sysvipc".to_vec());
+    let path = e.put(0, "/proc");
+    assert_eq!(e.call(CHMOD, [path, 0o700, 0, 0, 0]), 0);
+    let walked = |e: &Env, start: &Route| {
+        let creds = &e.t.state.credentials;
+        walk_on(
+            &e.k.files,
+            creds,
+            start.clone(),
+            b"../msg",
+            true,
+            false,
+            false,
+        )
+        .map(|_| ())
+    };
+    assert_eq!(on(&mut e, CHROOT, "/proc/sysvipc"), 0);
+    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+    assert_eq!([walked(&e, &dir), walked(&e, &below)], [Ok(()); 2]);
+}

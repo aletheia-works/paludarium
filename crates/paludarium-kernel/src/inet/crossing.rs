@@ -212,8 +212,7 @@ impl Network {
         self.end_path(index, &flow, (end.own.ip(), end.peer.ip()), there, now)
     }
     /// The route a lookup for `end`'s segments finds at `now`, as a socket
-    /// keeps it for its hop limit: the veth end it goes out through and its
-    /// hop limit metric; none where it fails or does not go out through a
+    /// keeps it: the veth end it goes out through and its metrics; none where it fails or does not go out through a
     /// veth end.
     fn hop_of(&self, end: &End, now: Option<u64>) -> Option<Hop> {
         let keys = crate::multipath::Flow {
@@ -236,7 +235,8 @@ impl Network {
             }
         };
         let index = if oif == end.bound { index } else { end.out };
-        Some((index, self.hop_metric(to, from, (oif, false), keys, now)))
+        let metrics = self.hop_metrics(to, from, (oif, false), keys, now);
+        Some(super::hop(index, metrics))
     }
     /// What a segment from `from` to `to` out through the veth end `index`
     /// meets at `now`: no carrier, as its peer is down; a neighbour that

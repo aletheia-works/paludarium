@@ -2998,9 +2998,12 @@ still follow 7.0 and are moving to master
   `AF_UNSPEC` ends loses it. A blocking `MSG_PEEK` under it is not held
   back and takes what there is; with `MSG_WAITALL`, one that found nothing
   at first ends as soon as all it asks for has come. Whether Linux finds such a connection
-  readable before its buffer is full was not compared. `IP_MTU` and
-  `IPV6_MTU` are `ENOPROTOOPT` (this is being implemented), and the path
-  MTU options do not reach a connection the host carries. What a closed
+  readable before its buffer is full was not compared. `IP_MTU`,
+  `IPV6_MTU` and `IPV6_PATHMTU` are `ENOPROTOOPT` of a socket connected to
+  the host's network, whose MTU is not known here, and the path MTU options
+  do not reach a connection the host carries. `IPV6_MTU` is not set, and
+  `IPV6_RECVPATHMTU` is not here (`ENOPROTOOPT`). A route's own MTU
+  (`RTAX_MTU`) is what these tell, and does not cut what is sent. What a closed
   side of a connection sends once its end has reached the other side always
   has the don't fragment bit; what Linux does where the other side
   acknowledges that end only together with its own was not measured, nor

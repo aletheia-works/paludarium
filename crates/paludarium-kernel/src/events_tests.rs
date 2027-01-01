@@ -3382,6 +3382,88 @@ fn a_veth_end_takes_another_mtu() {
         assert_eq!(ask(&mut f, name, 0x8922, 1400), errno(1));
     }
 }
+/// `IP_MTU`, `IPV6_MTU` and `IPV6_PATHMTU` tell the MTU of the route a
+/// socket keeps: from its connect, until it disconnects or a send finds
+/// none; to the host's network, which has none known here, nothing.
+#[test]
+fn a_socket_tells_the_mtu_of_the_route_it_keeps() {
+    let mut f = veth_fixture();
+    let tell = |f: &mut Fixture, fd: u64, level: u64, name: u64, room: u32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x308), &room.to_le_bytes())
+            .unwrap();
+        let r = f.ret(55, [fd, level, name, DATA + 0x310, DATA + 0x308, 0]) as i64;
+        if r < 0 {
+            r
+        } else {
+            i64::from(read_u32(f, DATA + 0x310 + u64::from(room) - 4))
+        }
+    };
+    let v4 = |ip: [u8; 4]| {
+        let mut name = vec![2, 0, 0x1b, 0x58];
+        name.extend(ip);
+        name.resize(16, 0);
+        name
+    };
+    let v6 = |ip: [u8; 16]| {
+        let mut name = vec![10, 0, 0x1b, 0x58, 0, 0, 0, 0];
+        name.extend(ip);
+        name.resize(28, 0);
+        name
+    };
+    let connect = |f: &mut Fixture, fd: u64, name: &[u8]| {
+        f.mem.write(GuestAddr(DATA + 0x100), name).unwrap();
+        f.ret(42, [fd, DATA + 0x100, name.len() as u64, 0, 0, 0]) as i64
+    };
+    let request = |f: &mut Fixture, fd: u64, name: u64, value: i32| {
+        let mut raw = [0; 40];
+        raw[..2].copy_from_slice(b"va");
+        raw[16..20].copy_from_slice(&value.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        assert_eq!(f.ret(16, [fd, name, DATA + 0x400, 0, 0, 0]), 0);
+    };
+    let mut there = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+    let fd = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let six = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    let all = |f: &mut Fixture| {
+        [
+            tell(f, fd, 0, 14, 4),
+            tell(f, six, 41, 24, 4),
+            tell(f, six, 41, 61, 32),
+            tell(f, six, 0, 14, 4),
+        ]
+    };
+    assert_eq!(all(&mut f), [-107; 4]);
+    assert_eq!(connect(&mut f, fd, &v4([10, 0, 0, 9])), 0);
+    assert_eq!(connect(&mut f, six, &v6(there)), 0);
+    assert_eq!(all(&mut f), [1500; 4]);
+    assert_eq!(tell(&mut f, six, 41, 61, 31), -22);
+    request(&mut f, fd, 0x8922, 1400);
+    assert_eq!(all(&mut f), [1400; 4]);
+    // Of a route gone with its device's flag, until the next send.
+    request(&mut f, fd, 0x8914, 0);
+    assert_eq!(all(&mut f), [1400; 4]);
+    for fd in [fd, six] {
+        assert_eq!(f.ret(44, [fd, DATA, 1, 0, 0, 0]) as i64, -101);
+    }
+    assert_eq!(all(&mut f), [-107; 4]);
+    // On the loopback, whose MTU no IPv4 packet has.
+    assert_eq!(connect(&mut f, fd, &v4([127, 0, 0, 1])), 0);
+    there = [0; 16];
+    there[15] = 1;
+    assert_eq!(connect(&mut f, six, &v6(there)), 0);
+    assert_eq!(all(&mut f), [65_535, 65_536, 65_536, 65_536]);
+    for fd in [fd, six] {
+        assert_eq!(connect(&mut f, fd, &[0; 16]), 0);
+    }
+    assert_eq!(all(&mut f), [-107; 4]);
+    // To the host's network.
+    let mut f = network_fixture(&["example.com"]);
+    let fd = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    assert_eq!(tell(&mut f, fd, 0, 14, 4), -107);
+    assert_eq!(connect(&mut f, fd, &v4([203, 0, 113, 1])), 0);
+    assert_eq!(tell(&mut f, fd, 0, 14, 4), -92);
+}
 /// A veth pair, `va` (1000) and `vb` (1001), both up, in a new network
 /// namespace, with 10.0.0.1/24 and 2001:db8::1/64 on `va`.
 fn veth_fixture() -> Fixture {

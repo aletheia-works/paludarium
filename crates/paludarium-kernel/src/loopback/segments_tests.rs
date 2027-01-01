@@ -892,17 +892,24 @@ fn a_veth_s_mss_is_its_mtu_s() {
 /// dropped route is none until then (`sk_dst_reset`).
 #[test]
 fn a_side_keeps_its_route_until_its_next_packet() {
+    let hop = |device, hoplimit| {
+        Some(Hop {
+            device,
+            hoplimit,
+            mtu: 0,
+        })
+    };
     let mut f = flows();
-    f.look_route(0, Some((1000, 0)), true);
-    f.look_route(1, Some((1001, 0)), true);
-    f.look_route(0, Some((1000, 9)), false);
-    assert_eq!(f.kept_route(0), Some((1000, 0)));
+    f.look_route(0, hop(1000, 0), true);
+    f.look_route(1, hop(1001, 0), true);
+    f.look_route(0, hop(1000, 9), false);
+    assert_eq!(f.kept_route(0), hop(1000, 0));
     write(&mut f, 0, 10, PLAIN, 0);
-    assert_eq!(f.kept_route(0), Some((1000, 9)));
+    assert_eq!(f.kept_route(0), hop(1000, 9));
     f.drop_route(0);
     assert_eq!(f.kept_route(0), None);
     write(&mut f, 0, 10, PLAIN, 0);
-    assert_eq!(f.kept_route(0), Some((1000, 9)));
+    assert_eq!(f.kept_route(0), hop(1000, 9));
     // A lookup that fails leaves none kept.
     f.look_route(0, None, false);
     write(&mut f, 0, 10, PLAIN, 0);

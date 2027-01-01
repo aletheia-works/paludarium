@@ -1166,6 +1166,10 @@ mod linux {
         // Connects on the loopback of a network namespace of its own (so as
         // root).
         ip_minttl => ("ip-minttl", "ip-minttl", root),
+        // Makes network namespaces, and changes devices and routes there.
+        ip_mtu => ("ip-mtu", "ip-mtu", root),
+        // Makes network namespaces, and changes devices and routes there.
+        ip_mtu6 => ("ip-mtu6", "ip-mtu6", root),
         // Makes a network namespace (so as root), and its last rows run as
         // nobody, without CAP_NET_RAW or CAP_NET_ADMIN.
         ip_option_checks => ("ip-option-checks", "ip-options", root),

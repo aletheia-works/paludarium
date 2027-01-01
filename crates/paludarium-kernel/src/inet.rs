@@ -16,7 +16,7 @@ use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, Reason, Registration};
 use crate::interface::{Flow6, Route6};
 use crate::loopback::segments::{Ask, Push, SenderTimer};
-use crate::loopback::{Binding, Link, Ports};
+use crate::loopback::{Binding, Hop, Link, Ports};
 use crate::socket_memory::HeldBytes;
 use crate::sockets::{Timeout, Timestamps};
 use crate::syscalls::Context;
@@ -913,10 +913,21 @@ impl Network {
         &self,
         to: SocketAddr,
         from: Option<IpAddr>,
-        (oif, strict): (u32, bool),
+        through: (u32, bool),
         keys: crate::multipath::Flow,
         now: Option<u64>,
     ) -> u32 {
+        self.hop_metrics(to, from, through, keys, now)[HOPLIMIT_METRIC]
+    }
+    /// The metrics of that route, each 0 for none.
+    fn hop_metrics(
+        &self,
+        to: SocketAddr,
+        from: Option<IpAddr>,
+        (oif, strict): (u32, bool),
+        keys: crate::multipath::Flow,
+        now: Option<u64>,
+    ) -> crate::interface::Metrics {
         let metrics = match to.ip() {
             IpAddr::V6(ip) => self
                 .route6(ip, from, (oif, strict), keys, now)
@@ -932,7 +943,27 @@ impl Network {
                     .map(|route| route.metrics)
             }
         };
-        metrics.map_or(0, |metrics| metrics[HOPLIMIT_METRIC])
+        metrics.unwrap_or_default()
+    }
+    /// The MTU of `hop`, of an IPv6 route (`v6`) or not (`ip6_mtu`,
+    /// `ipv4_mtu`): the route's own metric, or its device's MTU now, which of
+    /// a device gone is `blackhole_netdev`'s and of one too small for IPv6
+    /// the least IPv6 takes; at most what a packet of its family holds.
+    fn hop_mtu(&self, hop: Hop, v6: bool) -> u32 {
+        const ETH_MIN_MTU: u32 = 68;
+        let of_device = || {
+            let devices = self.devices();
+            let Some(device) = devices.by_index(hop.device) else {
+                return ETH_MIN_MTU;
+            };
+            match &device.veth {
+                None => arrival::LO_MTU as u32,
+                Some(veth) if v6 => veth.mtu.max(1280),
+                Some(veth) => veth.mtu,
+            }
+        };
+        let mtu = if hop.mtu != 0 { hop.mtu } else { of_device() };
+        mtu.min(if v6 { 65_575 } else { 65_535 })
     }
     /// The IPv6 route of [`Self::route`] to `ip`, and the state of the
     /// tables it was found in.
@@ -3082,6 +3113,10 @@ struct State {
     old_peer: Option<IpAddr>,
     /// A connected IPv6 socket's route, which its sends take while it holds.
     kept6: Option<Kept6>,
+    /// The route a connected UDP socket keeps to an IPv4 address: the one its
+    /// connect found, then each of its sends, until one finds none. Each send
+    /// looks it up again: it is for what the socket tells of it.
+    kept4: Option<Hop>,
     /// A UDP datagram corked by `MSG_MORE` or `UDP_CORK`, which later sends
     /// add to until one sends it (`up->pending`).
     cork: Option<Cork>,
@@ -3456,6 +3491,22 @@ struct Kept6 {
 }
 /// Where `RTAX_HOPLIMIT` (10) is in a route's metrics.
 const HOPLIMIT_METRIC: usize = 9;
+/// Where `RTAX_MTU` (2) is in them.
+const MTU_METRIC: usize = 1;
+/// The route out through `device` of `metrics`, as a socket keeps it.
+fn hop(device: i32, metrics: crate::interface::Metrics) -> Hop {
+    Hop {
+        device,
+        hoplimit: metrics[HOPLIMIT_METRIC],
+        mtu: metrics[MTU_METRIC],
+    }
+}
+/// The loopback's route, which has no metrics.
+const LO_HOP: Hop = Hop {
+    device: crate::netdev::LOOPBACK_INDEX,
+    hoplimit: 0,
+    mtu: 0,
+};
 /// Where a connection or datagram goes ([`Network::route`]).
 #[derive(Clone, Copy)]
 enum Dest {
@@ -4567,6 +4618,7 @@ impl InetSocket {
     /// next segment looks one up.
     fn drop_route(&self, s: &mut State) {
         s.kept6 = None;
+        s.kept4 = None;
         if let Some((link, side)) = Self::joined(s) {
             link.drop_route(side);
         }
@@ -6141,6 +6193,7 @@ impl InetSocket {
                 s.old_peer = peer.map(|peer| peer.ip()).or(s.old_peer);
             }
             s.kept6 = None;
+            s.kept4 = None;
             let bindings = State {
                 bound: s.bound.take(),
                 port_locked: s.port_locked,
@@ -6195,6 +6248,10 @@ impl InetSocket {
     ) -> Result<u64, Errno> {
         let to = SocketAddr::new(plain(address.ip()), address.port());
         if to.is_ipv4() {
+            // `__ip4_datagram_connect` lets the route go before it looks
+            // for one, which may fail.
+            s.kept6 = None;
+            s.kept4 = None;
             self.checked_source(bound, s.taken_absent().is_some(), options)?;
         }
         // Bound to a broadcast or multicast address, the socket keeps it as
@@ -6227,6 +6284,15 @@ impl InetSocket {
         let kept = self
             .network
             .kept6(route, to, source, through, keys, self.now());
+        let kept4 = match route {
+            Dest::Here(to) if to.is_ipv4() => Some(LO_HOP),
+            Dest::Veth(index, _) if to.is_ipv4() => Some(hop(
+                index,
+                self.network
+                    .hop_metrics(to, source, through, keys, self.now()),
+            )),
+            _ => None,
+        };
         match route {
             Dest::Here(to) => {
                 let from =
@@ -6236,6 +6302,7 @@ impl InetSocket {
                 s.bound = Some(name);
                 s.peer = Some(to);
                 s.kept6 = kept;
+                s.kept4 = kept4;
                 corked_to(s, to);
             }
             // Out through a veth end, or into a rejecting route, from the
@@ -6267,6 +6334,7 @@ impl InetSocket {
                 s.bound = Some(name);
                 s.peer = Some(to);
                 s.kept6 = kept;
+                s.kept4 = kept4;
                 corked_to(s, to);
             }
             Dest::Away => {
@@ -6291,6 +6359,7 @@ impl InetSocket {
                 // No route of the guest's networks to keep, nor the one an
                 // earlier connect kept (`ip6_datagram_dst_update`).
                 s.kept6 = None;
+                s.kept4 = None;
             }
         }
         Ok(0)
@@ -6835,24 +6904,48 @@ impl InetSocket {
                 (kept.dest, kept.route.metrics[HOPLIMIT_METRIC])
             }
             None => {
+                // `udp_sendmsg` keeps what it finds of one sent as
+                // connected, but to a group, on the link alone, or with a
+                // control message of IP's.
+                let keeps4 = connected
+                    && plain_to.is_ipv4()
+                    && !plain_to.ip().is_multicast()
+                    && !control.of_ip
+                    && options.route_scope(dont_route) != crate::interface::SCOPE_LINK;
+                if keeps4 {
+                    s.kept4 = None;
+                }
+                // One that no longer holds goes, whether another is found or
+                // not (`sk_dst_check`).
+                if keeps {
+                    s.kept6 = None;
+                }
                 let route = self.routed(
                     plain_to,
                     self.network
                         .route(plain_to, source, through, flow.keys(), now),
                 )?;
-                if keeps {
+                if keeps && !control.of_ip {
                     s.kept6 =
                         self.network
                             .kept6(route, plain_to, source, through, flow.keys(), now);
                 }
-                let metric = match route {
-                    Dest::Veth(..) => {
-                        self.network
-                            .hop_metric(plain_to, source, through, flow.keys(), now)
+                let found = match route {
+                    Dest::Veth(index, _) => {
+                        let keys = flow.keys();
+                        let metrics = self
+                            .network
+                            .hop_metrics(plain_to, source, through, keys, now);
+                        Some(hop(index, metrics))
                     }
-                    _ => 0,
+                    Dest::Here(_) => Some(LO_HOP),
+                    _ => None,
                 };
-                (route, metric)
+                let closed = matches!(route, Dest::Veth(_, Cast::Broadcast)) && !options.broadcast;
+                if keeps4 && !closed {
+                    s.kept4 = found;
+                }
+                (route, found.map_or(0, |hop| hop.hoplimit))
             }
         };
         if let Dest::Veth(index, cast) = route {
@@ -8832,8 +8925,7 @@ impl InetSocket {
         };
         let Some(out) = veth else {
             // On the loopback each side keeps the loopback's route.
-            let lo = Some((crate::netdev::LOOPBACK_INDEX, 0));
-            joined.look_routes([lo, lo], true);
+            joined.look_routes([Some(LO_HOP); 2], true);
             return;
         };
         let theirs = *child.options();
@@ -8946,6 +9038,55 @@ impl InetSocket {
             ..*options
         };
         self.segment_ttl(&none, own, peer)
+    }
+    /// The MTU of the route it keeps (`IP_MTU`, `IPV6_MTU`), which is the
+    /// route's metric or else its device's now: `ENOTCONN` for none. To the
+    /// host's network it is not known here (`ENOPROTOOPT`).
+    fn kept_mtu(&self) -> Result<u32, Errno> {
+        let options = *self.options();
+        let s = self.lock();
+        let (own, peer) = if self.datagram {
+            (s.bound.map(|bound| bound.ip()), s.peer)
+        } else {
+            let ends = Self::ends(&s);
+            (ends.map(|(own, _)| own), ends.map(|(_, peer)| peer))
+        };
+        let peer = peer.ok_or(ENOTCONN)?;
+        let peer = SocketAddr::new(plain(peer.ip()), peer.port());
+        let joined = Self::joined(&s);
+        let kept = match (s.kept4, s.kept6) {
+            (Some(kept), _) => Some(kept),
+            (None, Some(kept)) => Some(match kept.dest {
+                Dest::Veth(index, _) => hop(index, kept.route.metrics),
+                _ => hop(crate::netdev::LOOPBACK_INDEX, kept.route.metrics),
+            }),
+            (None, None) => joined
+                .as_ref()
+                .and_then(|(link, side)| link.kept_route(*side)),
+        };
+        drop(s);
+        let kept = match kept {
+            Some(kept) => kept,
+            None if joined.is_some() => return Err(ENOTCONN),
+            // A connection to a guest's network before its answer, or what
+            // the host carries.
+            None => {
+                let proto = if self.datagram { FLOW_UDP } else { FLOW_TCP };
+                let keys = crate::multipath::Flow::socket(proto, 0, peer.port());
+                let through = (options.device, options.device != 0);
+                let now = self.now();
+                match self.network.route(peer, own, through, keys, now) {
+                    Ok(Dest::Away) => return Err(ENOPROTOOPT),
+                    Ok(Dest::Veth(index, _)) if !self.datagram => hop(
+                        index,
+                        self.network.hop_metrics(peer, own, through, keys, now),
+                    ),
+                    Ok(Dest::Here(_)) if !self.datagram => LO_HOP,
+                    _ => return Err(ENOTCONN),
+                }
+            }
+        };
+        Ok(self.network.hop_mtu(kept, peer.is_ipv6()))
     }
     /// Its own address and its peer's, where its state `s` has both.
     fn ends(s: &State) -> Option<(IpAddr, SocketAddr)> {
@@ -12811,6 +12952,9 @@ struct DatagramControl {
     segment: Option<u16>,
     /// `IPV6_DONTFRAG`, in place of the socket's.
     dont_fragment: Option<bool>,
+    /// It has a message of another level than UDP's, so that it goes as one
+    /// of a socket not connected (`udp_cmsg_send`'s 1), which keeps no route.
+    of_ip: bool,
 }
 impl DatagramControl {
     /// The control buffer `control` of a datagram to an IPv4 address (`v4`)
@@ -12859,6 +13003,7 @@ impl DatagramControl {
         let int = |data: &[u8]| -> Option<i32> { Some(i32::from_le_bytes(data.try_into().ok()?)) };
         let mut read = Self {
             segment,
+            of_ip: messages.iter().any(|(level, ..)| *level != 17),
             ..Self::default()
         };
         for (level, kind, data) in messages {
@@ -14067,6 +14212,15 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             name.push(0);
             name
         }
+        // `IPV6_PATHMTU`: an `ip6_mtuinfo` of no address.
+        (41, 61) if socket.family == Family::V6 => {
+            if room < 32 {
+                return Err(Errno::EINVAL);
+            }
+            let mut info = vec![0; 28];
+            info.extend(socket.kept_mtu()?.to_le_bytes());
+            info
+        }
         // `IP_MULTICAST_IF`: the address, whatever the device.
         (0, 32) => options.multicast4.1.octets().to_vec(),
         (1, 13) => {
@@ -14138,6 +14292,8 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (0, 21) => i32::from(options.min_ttl),
                 (41, 73) if socket.family == Family::V6 => i32::from(options.min_hopcount),
                 (0, 10) => i32::from(options.mtu_discover),
+                (0, 14) => socket.kept_mtu()?.cast_signed(),
+                (41, 24) if socket.family == Family::V6 => socket.kept_mtu()?.cast_signed(),
                 (41, 23) if socket.family == Family::V6 => i32::from(options.mtu_discover6),
                 (41, 62) if socket.family == Family::V6 => i32::from(options.dont_fragment),
                 (0, 12) => i32::from(options.receive_ttl),
@@ -14169,15 +14325,15 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                                     Dest::Veth(index, _) => index,
                                     _ => crate::netdev::LOOPBACK_INDEX,
                                 };
-                                (index, kept.route.metrics[HOPLIMIT_METRIC])
+                                hop(index, kept.route.metrics)
                             }),
                         };
                         let devices = socket.network.devices();
                         match kept {
                             // The route's hoplimit metric first.
-                            Some((_, metric @ 1..)) => metric.cast_signed(),
-                            Some((index, _)) => devices
-                                .by_index(index)
+                            Some(hop) if hop.hoplimit != 0 => hop.hoplimit.cast_signed(),
+                            Some(hop) => devices
+                                .by_index(hop.device)
                                 .map_or(devices.all6.hop_limit, |d| d.conf6.hop_limit),
                             None => devices.all6.hop_limit,
                         }

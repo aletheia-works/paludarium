@@ -11170,7 +11170,13 @@ one only with an `--allow-net`.
   with `DO` and `WANT`; always a SYN-ACK's, and what a side that closed
   sends once its end has reached the other side. A segment with it, or a datagram that
   may not be fragmented, has an ID of 0, as in Linux master
-  (`ip_select_ident_segs`).
+  (`ip_select_ident_segs`). `IP_MTU`, `IPV6_MTU` and `IPV6_PATHMTU` tell the
+  MTU of the route a connected socket keeps, on the loopback and out through
+  a veth end: the route's `RTAX_MTU` or else its device's MTU as it is
+  then, at most 65535 of an IPv4 route. They are `ENOTCONN` of a socket that
+  keeps none: one not connected, a listener, and one whose last send found no
+  route or whose `connect` to an IPv4 address failed. A change of the routes
+  shows once the socket has sent again.
 - **UDP segments**: `UDP_SEGMENT`, of the socket or of a `sendmsg`'s
   control message (a `u16`, which goes over the socket's), cuts a datagram
   longer than it into segments of that size, the last shorter. It goes as

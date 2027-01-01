@@ -8493,15 +8493,16 @@ fn check_held(
     // (a memfd is in no hierarchy).
     if let Some(path) = removed {
         let device = on(path);
+        let object = |p: &Route| {
+            if *p == path {
+                Some((device, stat.inode))
+            } else {
+                crate::files::file_identity(files, p)
+            }
+        };
         crate::landlock::check_with(
             &creds.landlock,
-            &|p| {
-                if *p == path {
-                    Some((device, stat.inode))
-                } else {
-                    crate::files::file_identity(files, p)
-                }
-            },
+            crate::landlock::Identity::on(files, &object),
             &Route::from_root(path),
             crate::landlock::READ_FILE | crate::landlock::EXECUTE,
         )?;

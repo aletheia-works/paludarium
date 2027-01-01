@@ -1913,7 +1913,7 @@ pub(crate) fn exec(
     if let Some(resolved) = crate::files::resolved(files, path) {
         crate::landlock::check_with(
             &creds.landlock,
-            &|p| crate::files::file_identity(files, p),
+            crate::landlock::Identity::on(files, &|p| crate::files::file_identity(files, p)),
             &resolved,
             crate::landlock::READ_FILE | crate::landlock::EXECUTE,
         )?;

@@ -153,7 +153,7 @@ impl Domain {
         places: impl Iterator<Item = Route>,
         wanted: u64,
     ) -> Vec<u64> {
-        self.rights_among(places.filter_map(|place| identity(&place)), wanted)
+        self.rights_among(places.filter_map(|place| (identity.object)(&place)), wanted)
     }
     /// [`Self::rights`] by the objects at those places. Looks at no more of them
     /// than it takes.
@@ -171,7 +171,7 @@ impl Domain {
     }
     /// What all the layers allow of `wanted` on the file at `path`.
     fn allowed(&self, identity: Identity<'_>, path: &Route, wanted: u64) -> u64 {
-        let rights = self.rights(identity, upwards(path.clone()), wanted);
+        let rights = self.rights(identity, identity.upwards(path.clone()), wanted);
         rights.iter().fold(wanted, |all, r| all & r)
     }
     /// What all the layers allow of `wanted` on the file that `objects` are, with
@@ -285,25 +285,57 @@ pub(crate) fn may_trace(tracer: &Landlock, tracee: &Landlock) -> bool {
         .is_none_or(|newest| tracee.inside(newest))
 }
 
-/// The parent directory of an absolute, normalised path; `/` is its own.
-pub(crate) fn parent(path: &Route) -> Route {
-    path.parent()
+/// The directory that holds the file at the resolved path `path`, on the
+/// mount the file is on; `/` is its own.
+pub(crate) fn parent(c: &Context<'_>, path: &Route) -> Route {
+    Identity::of(c, &|_| None).parent(path)
 }
 
-/// `path` and the directories above it, up to `/`.
+/// `path`, the kernel's own name of a file, and the directories above it by
+/// that name, up to `/`.
 pub(crate) fn upwards(path: Route) -> impl Iterator<Item = Route> {
     std::iter::successors(Some(path), |at| (*at != b"/").then(|| at.parent()))
 }
 
-/// How a check names the object at a resolved path.
-type Identity<'a> = &'a dyn Fn(&Route) -> Option<Object>;
+/// How a check names the object at a resolved path, and how it finds the
+/// directory that holds a place: the one the file is in, on the mount it is
+/// on, also below what covers that since (`Walks::holder`), and none for the
+/// root.
+#[derive(Clone, Copy)]
+pub(crate) struct Identity<'a> {
+    object: &'a dyn Fn(&Route) -> Option<Object>,
+    files: &'a crate::files::Files,
+}
+impl<'a> Identity<'a> {
+    /// One that names objects with `object` and goes up as the files of the
+    /// caller hold one another.
+    pub(crate) fn of(c: &'a Context<'_>, object: &'a dyn Fn(&Route) -> Option<Object>) -> Self {
+        Self::on(c.files, object)
+    }
+    /// [`Self::of`] for a caller with no context.
+    pub(crate) fn on(
+        files: &'a crate::files::Files,
+        object: &'a dyn Fn(&Route) -> Option<Object>,
+    ) -> Self {
+        Self { object, files }
+    }
+    /// `path` and the directories above it, up to the root.
+    fn upwards(self, path: Route) -> impl Iterator<Item = Route> + 'a {
+        std::iter::successors(Some(path), move |at| self.files.fs().holder(at))
+    }
+    /// The directory that holds `path`; the root is its own.
+    fn parent(self, path: &Route) -> Route {
+        let held = self.files.fs().holder(path);
+        held.unwrap_or_else(|| Route::from_root("/"))
+    }
+}
 
 /// `request` on the file or directory at the resolved path `path`, `EACCES`
 /// when a layer does not allow it.
 pub(crate) fn check(c: &Context<'_>, path: &Route, request: u64) -> Result<(), Errno> {
     check_with(
         &c.process.credentials.landlock,
-        &|p| crate::files::identity(c, p),
+        Identity::of(c, &|p| crate::files::identity(c, p)),
         path,
         request,
     )
@@ -330,8 +362,9 @@ pub(crate) fn resolve_unix(c: &Context<'_>, path: &Route, server: &Landlock) -> 
     let Some(domain) = c.process.credentials.landlock.on_files() else {
         return Ok(());
     };
-    let identity = |p: &Route| crate::files::identity(c, p);
-    let rights = domain.rights(&identity, upwards(path.clone()), RESOLVE_UNIX);
+    let object = |p: &Route| crate::files::identity(c, p);
+    let identity = Identity::of(c, &object);
+    let rights = domain.rights(identity, identity.upwards(path.clone()), RESOLVE_UNIX);
     let mut layers = rights.iter().zip(&domain.0);
     if layers.all(|(right, layer)| *right != 0 || server.inside(layer)) {
         Ok(())
@@ -355,7 +388,7 @@ pub(crate) fn open(
 ) -> Result<u64, Errno> {
     open_as(
         c,
-        &|p| crate::files::identity(c, p),
+        Identity::of(c, &|p| crate::files::identity(c, p)),
         path,
         stat,
         (read, write, exec),
@@ -630,9 +663,15 @@ pub(crate) fn moved(
         }
     };
     let arriving = arriving | made(old_stat);
-    let identity = |p: &Route| crate::files::identity(c, p);
-    if parent(old) == parent(new) {
-        return check_with(landlock, &identity, &parent(new), leaving | arriving);
+    let object = |p: &Route| crate::files::identity(c, p);
+    let identity = Identity::of(c, &object);
+    if identity.parent(old) == identity.parent(new) {
+        return check_with(
+            landlock,
+            identity,
+            &identity.parent(new),
+            leaving | arriving,
+        );
     }
     let from = End {
         path: old,
@@ -644,8 +683,8 @@ pub(crate) fn moved(
         needs: arriving,
         leaves: new_stat.filter(|_| how == Move::Exchange),
     };
-    let mount = c.files.fs().mount_root(&parent(new));
-    between(domain, &identity, &mount, &from, &to)
+    let mount = c.files.fs().mount_root(&identity.parent(new));
+    between(domain, identity, &mount, &from, &to)
 }
 
 /// A move between the directories of `a` and `b`, on the mount at `mount`.
@@ -663,7 +702,8 @@ fn between(
     // mount had a right, so it is apart from what those below it allow.
     let root = Route::from_root("/");
     let below = |end: &End<'_>| {
-        let places = upwards(parent(end.path)).filter(|p| *p != b"/" || mount == b"/");
+        let above = identity.upwards(identity.parent(end.path));
+        let places = above.filter(|p| *p != b"/" || mount == b"/");
         domain.rights(identity, places, FS)
     };
     let (at_a, at_b) = (below(a), below(b));

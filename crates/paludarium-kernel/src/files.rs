@@ -18308,7 +18308,8 @@ fn landlock_before_open_at(
             let rights = match place {
                 Some(place) => {
                     let named = |p: &Route| identity(c, if *p == place { &target } else { p });
-                    crate::landlock::open_as(c, &named, &place, &stat, (read, write, false))?
+                    let named = crate::landlock::Identity::of(c, &named);
+                    crate::landlock::open_as(c, named, &place, &stat, (read, write, false))?
                 }
                 None => crate::landlock::open(c, &target, &stat, read, write, false)?,
             };
@@ -18359,7 +18360,8 @@ pub(crate) fn landlock_peer(
         false,
     );
     let named = |p: &Route| identity(c, if *p == place { &path } else { p });
-    crate::landlock::open_as(c, &named, &place, &stat, access)
+    let named = crate::landlock::Identity::of(c, &named);
+    crate::landlock::open_as(c, named, &place, &stat, access)
 }
 /// Whether an open with `flags` by a link of a process's directory asks
 /// Landlock for the file it leads to.
@@ -18550,7 +18552,7 @@ pub(crate) fn landlock_name(c: &Context<'_>, p: &Route, request: u64) -> Result<
         return Ok(());
     }
     match landlock_target(c, p, false) {
-        Some(target) => crate::landlock::check(c, &crate::landlock::parent(&target), request),
+        Some(target) => crate::landlock::check(c, &crate::landlock::parent(c, &target), request),
         None => Ok(()),
     }
 }

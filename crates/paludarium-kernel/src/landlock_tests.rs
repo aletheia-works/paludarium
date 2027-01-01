@@ -655,6 +655,42 @@ fn a_way_that_the_walk_refuses_is_told_before_landlock() {
     assert_eq!(got, [ENOTDIR, ENOTDIR, ENOTDIR, ENOTDIR, ELOOP, ELOOP]);
 }
 
+/// A check goes up from a file by the directories that hold one another on
+/// its mount: for a place below what covers a directory above it since, the
+/// rule on that directory still counts, as it does for the file by its path
+/// before the cover.
+#[test]
+fn a_check_goes_up_by_the_directories_that_hold_the_file() {
+    use crate::files::file_identity;
+    use crate::landlock::{Identity, check_with};
+    use paludarium_vfs::Route;
+    const MOUNT: u64 = 165;
+    let mut e = Env::new();
+    for dir in ["/tmp/t", "/tmp/t/dir"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    assert!(e.on(OPEN, "/tmp/t/dir/name", [0o101, 0o644]) >= 0);
+    let dir = Route::from_root("/tmp/t/dir");
+    let held = e.k.files.fs().held_there(&dir).unwrap();
+    let ruleset = e.ruleset(&[READ]);
+    assert_eq!(e.beneath(ruleset, "/tmp/t", READ), 0);
+    let asked = |e: &Env, place: &Route| {
+        let files = &e.k.files;
+        let object = |p: &Route| file_identity(files, p);
+        let domain = &e.t.state.credentials.landlock;
+        check_with(domain, Identity::on(files, &object), place, READ).is_ok()
+    };
+    let by_path = dir.join(b"name");
+    let below = Route::on(held, b"/tmp/t/dir".to_vec()).join(b"name");
+    // A mount since on a directory above, and then the domain.
+    let (kind, at) = (e.put(0, "tmpfs"), e.put(1, "/tmp"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    e.enforce(ruleset);
+    // The path leads to no file by now; the place is where it was.
+    assert!(!asked(&e, &by_path));
+    assert!(asked(&e, &below));
+}
+
 /// A read-only mount where links lead is told before Landlock is asked, and
 /// a link is read from the caller's root.
 #[test]

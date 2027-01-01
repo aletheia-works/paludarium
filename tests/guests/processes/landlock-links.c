@@ -585,6 +585,8 @@ int main(void) {
         }
         done(child);
     }
+    // No row has a working directory that was removed: it is kept by its name
+    // here, so its link leads elsewhere than on Linux (limitations.md).
     for (int i = 0; i < 6; i++) {
         char own[32];
         snprintf(own, sizeof own, "%d", row++);

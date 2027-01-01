@@ -61,6 +61,9 @@ still follow 7.0 and are moving to master
   sees only those made through the mount it left. A `..` in the target of
   a symbolic link that a call follows as its last name goes up, where
   Linux refuses it.
+- **The link of a removed working directory**: a `/proc/<pid>/cwd` link of a
+  working directory that was removed leads to what has its name by now,
+  where on Linux it leads to the removed directory itself.
 - **A file opened from a working directory out of its mount's root**: a
   file opened by a walk from a working directory that a rename moved out of
   the root of the mount it was entered through is named `/`, as on Linux,

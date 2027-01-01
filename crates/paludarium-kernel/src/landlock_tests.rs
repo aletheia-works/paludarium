@@ -3523,25 +3523,54 @@ fn an_open_by_a_directorys_link_asks_for_the_directory() {
 #[test]
 fn a_link_with_the_name_of_the_removed_current_directory_needs_a_rule_there() {
     const READ_DIR: u64 = 1 << 3;
-    for to in ["/secret", "/secret/f"] {
+    // Whichever of the two is on a mount of its own.
+    let mounts = [(false, false), (true, false), (false, true), (true, true)];
+    for (to, (own, others)) in ["/secret", "/secret/f"]
+        .into_iter()
+        .flat_map(|to| mounts.map(|m| (to, m)))
+    {
         let mut e = Env::new();
-        for dir in ["/ok", "/ok/d", "/secret"] {
-            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        e.dirs(&["/src", "/src/d", "/ok", "/real", "/secret"]);
+        if own {
+            assert_eq!(e.bind("/src", "/ok"), 0);
+        } else {
+            assert_eq!(e.on(MKDIR, "/ok/d", [0o755, 0]), 0);
         }
-        e.make("/secret/f");
+        if others {
+            e.make("/real/f");
+            assert_eq!(e.bind("/real", "/secret"), 0);
+        } else {
+            e.make("/secret/f");
+        }
         assert_eq!(e.on(CHDIR, "/ok/d", [0, 0]), 0);
         assert_eq!(e.on(RMDIR_CALL, "/ok/d", [0, 0]), 0);
         assert_eq!(e.two(SYMLINK, to, "/ok/d"), 0);
         // A child with a rule there gets to it.
         let (mut child, _) = e.fork();
         child.restrict_by_link(WHOLE | READ_DIR, &[("/secret", WHOLE | READ_DIR)]);
-        assert_eq!(child.open("/proc/self/cwd", 0), 0, "{to}");
+        assert_eq!(child.open("/proc/self/cwd", 0), 0, "{to}, {own}, {others}");
         e.restrict_by_link(WHOLE | READ_DIR, &[("/ok", WHOLE | READ_DIR)]);
         for flags in [0, 2, 0o1000] {
             let got = e.open("/proc/self/cwd", flags);
-            assert!(got < 0, "{to}, {flags:o}: {got}");
+            assert!(got < 0, "{to}, {own}, {others}, {flags:o}: {got}");
         }
     }
+}
+
+/// The link of a working directory that was removed leads to what has its name
+/// by now (on Linux to the removed directory itself: limitations.md).
+#[test]
+fn the_link_of_a_removed_working_directory_leads_to_what_has_its_name() {
+    let mut e = Env::new();
+    e.dirs(&["/a", "/a/d"]);
+    assert_eq!(e.on(CHDIR, "/a/d", [0, 0]), 0);
+    assert_eq!(e.on(RMDIR_CALL, "/a/d", [0, 0]), 0);
+    // Nothing has the name.
+    assert_eq!(e.open("/proc/self/cwd", 0), -2);
+    e.dirs(&["/a/d"]);
+    e.make("/a/d/f");
+    assert!(e.open("/proc/self/cwd", 0) >= 0);
+    assert!(e.open("/proc/self/cwd/f", 0) >= 0);
 }
 
 /// What an open refuses of the file itself comes before

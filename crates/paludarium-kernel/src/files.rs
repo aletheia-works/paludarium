@@ -17926,6 +17926,9 @@ fn open_jumped(
             let target = landlock_target(c, &file, true)?;
             // No walk of the call's own goes to these, so the mounts' expiry
             // marks stay.
+            // The mount is that of the directory the link led to: where a link
+            // has its name by now, what that leads to is on a mount of its own.
+            let on = on.filter(|_| target == file);
             let objects = paludarium_vfs::keeping_expiry(|| {
                 objects_at(c, &target, (keeps.as_deref(), on), (&stat, device))
             })?;

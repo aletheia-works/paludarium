@@ -1435,7 +1435,7 @@ impl Network {
         if from.is_loopback() || to.is_loopback() {
             return Reach::Dropped;
         }
-        if !there.addresses_at(now).local6(to) {
+        if !there.addresses_at(now).takes6(to) {
             return Reach::Dropped;
         }
         // To a link-local address the answer goes out through the device
@@ -1475,7 +1475,8 @@ impl Network {
     /// with the device `oif` named (0 for none): its next hop must be an
     /// address of the end it comes in on, as neighbour discovery finds it
     /// ([`crate::interface::Addresses::nd_target`]), and this namespace must
-    /// have `from`, not tentative. An ICMPv6 error takes the hop of the
+    /// take what is for `from` in ([`crate::interface::Addresses::takes6`]). An
+    /// ICMPv6 error takes the hop of the
     /// packet it tells of (`icmp6_send`), and a listener's answer that of
     /// its request's random hash (`ip6_ecmp_set_mp_hash`).
     fn back6(
@@ -1497,7 +1498,7 @@ impl Network {
         let own = self.own_end(there, back)?;
         let hop = route.gateway.unwrap_or(from);
         let addresses = self.addresses_at(now);
-        (addresses.local6(from) && addresses.nd_target(own, hop)).then_some((back, own))
+        (addresses.takes6(from) && addresses.nd_target(own, hop)).then_some((back, own))
     }
     /// The address that answers an IPv4 datagram from `from` to `to` which
     /// came in here, `IP_PKTINFO`'s `ipi_spec_dst`: `to` itself when it is
@@ -7857,8 +7858,7 @@ impl InetSocket {
             IpAddr::V6(ip) => {
                 let now = self.now();
                 let addresses = self.network.addresses_at(now);
-                let here = addresses.local6(ip) || addresses.routed_here6(ip);
-                !here && !ip.is_multicast()
+                !addresses.takes6(ip) && !ip.is_multicast()
             }
         })
     }

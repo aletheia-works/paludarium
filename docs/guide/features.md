@@ -10149,6 +10149,7 @@ kernel.
   A thread may have `CLONE_VFORK` too: its maker sleeps until the thread ends
   or runs another program, and it keeps its maker's alternate signal stack, as
   the child of a vfork does.
+
 - `clone3` checks its `struct clone_args` as Linux does (`E2BIG` for a
   longer struct whose extra part is not zero) and then runs as the `clone` it
   describes; `CLONE_CLEAR_SIGHAND` resets the child's actions as `execve` does.

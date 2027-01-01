@@ -970,9 +970,11 @@ pub(crate) fn install(
     {
         process.alt_stack = AltStack::default();
     }
-    // A handler starts with the x87 and SSE state as after a reset.
+    // A handler starts with the x87 and SSE state, the XMM registers among
+    // it, as after a reset (`fpu__clear_user_states`).
     cpu.x87 = X87::default();
     cpu.mxcsr = INITIAL_MXCSR;
+    cpu.xmm = [0; 16];
     cpu.rip = GuestAddr(action.handler);
     cpu.gpr[reg::RSP] = base;
     cpu.gpr[reg::RDI] = signal.number as u64;

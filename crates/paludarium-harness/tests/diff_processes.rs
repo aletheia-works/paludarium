@@ -1102,6 +1102,7 @@ mod linux {
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         fspick_gone => ("fspick-gone", "fspick-gone", root),
         handler_rax => ("handler-rax", "handler-rax"),
+        handler_registers => ("handler-registers", "handler-registers"),
         // Mounts in namespaces of its own, whose map of root needs root.
         held_in_tree => ("held-in-tree", "held-in-tree", root),
         hw_probe_fxrstor => ("hw-probe-fxrstor", "single-step"),

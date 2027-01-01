@@ -290,7 +290,8 @@ fn the_walk_of_the_permissions_steps_up_on_the_mount_it_started_on() {
 }
 
 /// The walk of the permissions stays at the root of the process, also where
-/// it is handed that directory with its mount, below what covers it.
+/// it is handed that directory with its mount, below what covers it: a `..`
+/// there goes on into the cover, as each step of a lookup does.
 #[test]
 fn the_walk_of_the_permissions_stays_at_a_root_it_started_below() {
     use crate::permissions::walk_on;
@@ -314,8 +315,9 @@ fn the_walk_of_the_permissions_stays_at_a_root_it_started_below() {
                 let found = walk_on(&e.k.files, &creds, start.clone(), raw, true, false, false);
                 let found = found.unwrap().file.map(|stat| stat.size);
                 let what = String::from_utf8_lossy(raw);
-                // From inside it, a step up to the root comes into its cover.
-                let size = if raw.starts_with(b"sub/") { 5 } else { size };
+                // A step up at the root, or to it from inside, comes into
+                // its cover.
+                let size = if raw == b"name" { size } else { 5 };
                 assert_eq!(found, Some(size), "bind {bind}, {what}");
             }
         }

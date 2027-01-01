@@ -866,11 +866,14 @@ pub(crate) fn walk_on(
             b"." => continue,
             b".." => {
                 // The root by its path, whatever mount the walk is on there.
-                if here.shown() != root.shown() {
+                place = if here.shown() != root.shown() {
                     // From the directory the walk started in and above, on
                     // the mount it started on.
-                    place = files.fs().up(&place).unwrap_or(place);
-                }
+                    files.fs().up(&place).unwrap_or(place)
+                } else {
+                    // It stays, and goes on into what covers the root since.
+                    files.fs().into_cover(&place).unwrap_or(place)
+                };
                 continue;
             }
             _ => {}

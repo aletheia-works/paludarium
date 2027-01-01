@@ -2144,6 +2144,41 @@ impl Kernel {
         }
     }
 
+    /// `reason`, where it is a fetch from a page that is not there and may be
+    /// read but not run, as Linux has it once it brought the page in: the
+    /// fault of a page that is there, or SIGBUS past the end of a file.
+    fn refused_fetch(mem: &AddressSpace, reason: ExitReason) -> ExitReason {
+        let ExitReason::PageFault {
+            rip,
+            addr,
+            write: false,
+            fetch: true,
+            mapped: true,
+            present: false,
+        } = reason
+        else {
+            return reason;
+        };
+        match mem.bring_in(addr) {
+            Ok(()) => ExitReason::PageFault {
+                rip,
+                addr,
+                write: false,
+                fetch: true,
+                mapped: true,
+                present: true,
+            },
+            Err(fault) if fault.bus => ExitReason::BusError {
+                rip,
+                addr,
+                write: false,
+                fetch: true,
+                present: false,
+                poison: fault.poison,
+            },
+            Err(_) => reason,
+        }
+    }
     /// The fault of `thread` on a page the `userfaultfd` numbered `context`
     /// waits for ([`userfaultfd::fault`]): it waits, or with
     /// `UFFD_FEATURE_SIGBUS` takes SIGBUS (`BUS_ADRERR`), as Linux's
@@ -3075,9 +3110,13 @@ impl Kernel {
             write,
             fetch,
             mapped: true,
-            ..
+            present,
         } = reason
-            && let Some((context, reason)) = mem.userfault_for(addr, write, fetch)
+            && let Some((context, reason)) = mem.userfault_for(addr, write, fetch).or_else(|| {
+                // One that may not run the page waits for it as a read.
+                let absent = fetch && !present;
+                absent.then(|| mem.userfault_for(addr, false, false))?
+            })
         {
             thread.cpu.rip = rip;
             let access = userfaultfd::Access {
@@ -3088,6 +3127,7 @@ impl Kernel {
             };
             return self.userfault(thread, mem, context, access);
         }
+        let reason = Self::refused_fetch(mem, reason);
         // One a sampling event is to see ([`paludarium_mmu::faults::arm`]):
         // the page is brought in, and the samples and signals are those of
         // the instruction, which then runs again, as Linux's return from the

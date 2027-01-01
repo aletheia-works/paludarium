@@ -6291,10 +6291,10 @@ impl InetSocket {
                 } else {
                     None
                 };
-                s.hosts = route.map(plain);
-                let from = s
-                    .hosts
-                    .map_or(bound, |ip| SocketAddr::new(ip, bound.port()));
+                let route = route.map(plain);
+                // One that an earlier connection gave stays the socket's.
+                s.hosts = route.or(s.hosts);
+                let from = route.map_or(bound, |ip| SocketAddr::new(ip, bound.port()));
                 self.ports().connect(&self.this, from, Some(to));
                 s.bound = Some(from);
                 s.peer = Some(address);

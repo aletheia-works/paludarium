@@ -7551,6 +7551,12 @@ fn a_udp_connect_off_the_loopback_takes_the_route_source() {
     let name = name_of(&mut f, 51, u);
     assert_eq!(&name[4..8], &[10, 0, 2, 15]);
     let port = u16::from_be_bytes([name[2], name[3]]);
+    // It keeps that address as it connects again, there and here.
+    for to in [[192, 0, 2, 1], [192, 0, 2, 1], [127, 0, 0, 1]] {
+        inet_address(&f, DATA + 0x100, to, 9);
+        assert_eq!(f.ret(42, [u, DATA + 0x100, 16, 0, 0, 0]), 0, "{to:?}");
+        assert_eq!(name_of(&mut f, 51, u), name);
+    }
     // The port is held on that address only: the loopback's is free, every
     // address is not.
     let bind_on = |f: &mut Fixture, ip: [u8; 4]| {

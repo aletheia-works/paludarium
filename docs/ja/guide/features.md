@@ -8971,7 +8971,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     送る IPv6 のソケットの `IPV6_PKTINFO` は、ソケットが bind したアドレスの代わりの送信元
     （`ipi_spec_dst`）と、0 でなければソケットのデバイスの代わりに通るデバイス（`ipi_ifindex`）を
     決めます。送信元が `0.0.0.0` なら経路のもの、名前空間にないアドレスなら `ENETUNREACH`、
-    グループか制限ブロードキャストのアドレスなら `EINVAL`、ないデバイスなら `ENODEV` です。`IPV6_V6ONLY` はヌルポインターなら 0 です。
+    グループか制限ブロードキャストのアドレスなら `EINVAL`、ないデバイスなら `ENODEV` です。
+    IPv6 のアドレスへの `IPV6_PKTINFO` も同じで、送信元が `::` ならソケットのものを使います。
+    名前空間にない送信元、そのデバイスのものでないリンクローカルの送信元、宛先のスコープやソケットが
+    決めたものと違うデバイスは `EINVAL` です。`IPV6_V6ONLY` はヌルポインターなら 0 です。
     ソケットにないレベルを読むと、IPv4 のソケットでは `EOPNOTSUPP`、IPv6 のソケットでは
     `ENOPROTOOPT` です。`SO_TIMESTAMP` とその仲間、`SO_TIMESTAMPING` は AF_UNIX のソケットと同じく
     設定して読み出せ、`SOF_TIMESTAMPING_OPT_ID` には TCP のソケットの接続が要ります

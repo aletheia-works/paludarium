@@ -1395,6 +1395,7 @@ mod linux {
         // Makes two network namespaces and pairs of devices between them
         // (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         packet_info_source => ("packet-info-source", "packet-info-source", root),
+        packet_info_source6 => ("packet-info-source6", "packet-info-source6", root),
         // What a process that exited still has pending is Linux master's; the CI
         // runner's kernel was not asked.
         pending_table_ends => ("pending-table-ends", "pending-table", latest),

@@ -3121,6 +3121,85 @@ fn a_datagram_goes_from_the_source_its_send_names() {
         assert_eq!(f.ret(3, [from, 0, 0, 0, 0, 0]), 0);
     }
 }
+/// `IPV6_PKTINFO` of a send to an IPv6 address: the source, where it is not
+/// `::`, and the device, checked as `ip6_datagram_send_ctl` does.
+#[test]
+fn a_datagram_goes_from_the_ipv6_source_its_send_names() {
+    let mut f = veth_fixture();
+    let errno = |e: i32| Errno(e).to_syscall_return();
+    let ip = |text: &str| text.parse::<core::net::Ipv6Addr>().unwrap().octets();
+    let address = |to: [u8; 16], port: u16, scope: u32| {
+        let mut raw = vec![10, 0];
+        raw.extend(port.to_be_bytes());
+        raw.extend([0; 4]);
+        raw.extend(to);
+        raw.extend(scope.to_le_bytes());
+        raw
+    };
+    let to = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    f.mem
+        .write(GuestAddr(DATA + 0x40), &address([0; 16], 5000, 0))
+        .unwrap();
+    assert_eq!(f.ret(49, [to, DATA + 0x40, 28, 0, 0, 0]), 0);
+    for bound in [false, true] {
+        let from = f.ret(41, [10, 2, 0, 0, 0, 0]);
+        if bound {
+            f.mem
+                .write(GuestAddr(DATA + 0x40), &address(ip("2001:db8::1"), 0, 0))
+                .unwrap();
+            assert_eq!(f.ret(49, [from, DATA + 0x40, 28, 0, 0, 0]), 0);
+        }
+        // `::` leaves the source to the socket, and else to the route.
+        let own = if bound { "2001:db8::1" } else { "::1" };
+        for (at, scope, source, device, wanted) in [
+            ("::1", 0, "::", 0, Ok(own)),
+            ("::1", 0, "::1", 0, Ok("::1")),
+            ("::1", 0, "2001:db8::1", 1, Ok("2001:db8::1")),
+            ("2001:db8::1", 0, "::1", 0, Ok("::1")),
+            // No address here, and one of another device's link.
+            ("::1", 0, "2001:db8::2", 0, Err(22)),
+            ("::1", 0, "ff02::1", 0, Err(22)),
+            ("::1", 0, "::ffff:127.0.0.1", 0, Err(22)),
+            ("::1", 0, "::1", 1000, Err(22)),
+            // A link-local source and no device.
+            ("::1", 0, "fe80::1", 0, Err(22)),
+            // No device, which is looked at before the source.
+            ("::1", 0, "::1", 77, Err(19)),
+            ("::1", 0, "2001:db8::2", 77, Err(19)),
+            ("::1", 0, "::", -1, Err(19)),
+            // Another device than the address's.
+            ("fe80::1", 1000, "::", 1001, Err(22)),
+            ("fe80::1", 1000, "::", 77, Err(22)),
+        ] {
+            f.mem
+                .write(GuestAddr(DATA + 0x40), &address(ip(at), 5000, scope))
+                .unwrap();
+            let mut info = ip(source).to_vec();
+            info.extend(i32::to_le_bytes(device));
+            let words: Vec<u32> = info
+                .chunks(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                .collect();
+            let control_len = control(&f, CONTROL, 41, 50, &words);
+            let name = (DATA + 0x40, 28);
+            message(&f, SEND, name, &[(BYTES, 3)], (CONTROL, control_len));
+            let sent = f.ret(46, [from, SEND, 0, 0, 0, 0]);
+            let what = format!("{at}%{scope} from {source} by {device}, {bound}");
+            match wanted {
+                Ok(source) => {
+                    assert_eq!(sent, 3, "{what}");
+                    message(&f, RECEIVE, (NAME, 28), &[(IN, 64)], (0, 0));
+                    assert_eq!(f.ret(47, [to, RECEIVE, 0x40, 0, 0, 0]), 3, "{what}");
+                    let mut came = [0; 16];
+                    f.mem.read(GuestAddr(NAME + 8), &mut came).unwrap();
+                    assert_eq!(came, ip(source), "{what}");
+                }
+                Err(e) => assert_eq!(sent, errno(e), "{what}"),
+            }
+        }
+        assert_eq!(f.ret(3, [from, 0, 0, 0, 0, 0]), 0);
+    }
+}
 /// A segment carries its sender's mark to the filter of the other end, a
 /// SYN to the listener's too.
 #[test]

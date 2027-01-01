@@ -10772,7 +10772,11 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     goes out through (`ipi_ifindex`), in place of the socket's: a source of
     `0.0.0.0` is the route's, one the namespace does not have is
     `ENETUNREACH`, a group's or the limited broadcast address `EINVAL`, and
-    a device there is not `ENODEV`.
+    a device there is not `ENODEV`. `IPV6_PKTINFO` does so to an IPv6
+    address, where a source of `::` leaves the socket's: `EINVAL` are a
+    source the namespace does not have, a link-local one that is not the
+    device's, and a device other than the one the address's scope or the
+    socket names.
     `IPV6_V6ONLY` of a null pointer is 0. A level the socket does not have
     reads as `EOPNOTSUPP` on an IPv4 socket and as `ENOPROTOOPT` on an IPv6
     one.

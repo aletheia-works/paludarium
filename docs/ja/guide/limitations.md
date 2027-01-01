@@ -2433,7 +2433,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENETUNREACH` でなく `EACCES` です。サブネットのブロードキャストアドレスは、`EINVAL` でなく
   `ENETUNREACH` です。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
-  ことはしません。`IP_RETOPTS`、`IP_PROTOCOL`、IPv6 のアドレスへの `IPV6_PKTINFO`、`IPV6_FLOWINFO`、
+  ことはしません。`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_FLOWINFO`、
   拡張ヘッダー（長さだけ）です。
   ホストが運ぶ TCP の接続は、
   `IPV6_UNICAST_HOPS` が -1 のとき、セグメントが今通る経路のホップ数の上限を読みます。

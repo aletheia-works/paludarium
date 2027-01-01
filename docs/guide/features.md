@@ -11422,11 +11422,12 @@ one only with an `--allow-net`.
   for the thread already as a frame cannot be restored, the process ends at
   once, which is not as Linux ([Limitations](limitations.md)).
 - An `rt_sigreturn` frame whose instruction pointer is in the kernel's half
-  of the addresses (not in the `vsyscall` page), or is no canonical address,
+  of the addresses, or is no canonical address,
   is no such frame: it is restored, as on Linux, the signals that wait are
   taken, a `SIGSEGV` among them in its turn, and the return is the page fault
   of a fetch at that address, or #GP's `SIGSEGV` (`SI_KERNEL`, trap 13) where
-  the address is not canonical. So it is where a tracer sets such an
+  the address is not canonical; in the `vsyscall` page it runs the entry there,
+  as a call of it does. So it is where a tracer sets such an
   instruction pointer. Not where its floating-point state cannot be read, or its `cs`
   or an `ss` that it says to restore strictly does not load: that one
   cannot be restored, registers and all

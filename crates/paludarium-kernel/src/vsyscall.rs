@@ -271,18 +271,16 @@ impl Kernel {
             Some(addr) => (1, addr, 14, 6),
             None => (signals::SI_KERNEL, 0, 0, 0),
         };
-        signals::queue(
-            &mut thread.state,
-            signals::PendingSignal {
-                target: signals::PendingTarget::Thread,
-                addr,
-                trap,
-                error,
-                synchronous: true,
-                ..signals::PendingSignal::thread(signal::SIGSEGV, code)
-            },
-        );
-        self.vsyscall_done(thread, mem)
+        let fault = signals::PendingSignal {
+            addr,
+            trap,
+            error,
+            synchronous: true,
+            ..signals::PendingSignal::thread(signal::SIGSEGV, code)
+        };
+        thread.state.restart = None;
+        thread.state.syscall_rax = thread.cpu.gpr[reg::RAX];
+        self.force(thread, mem, fault)
     }
 }
 

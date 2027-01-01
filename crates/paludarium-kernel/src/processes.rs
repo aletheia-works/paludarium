@@ -6999,11 +6999,16 @@ impl Kernel {
                 name,
                 entry,
                 removed,
+                above,
             } => {
                 let mut c = self.exec_context(thread, mem, n);
                 let creds = &c.process.credentials;
-                let (stat, readable, device) =
-                    check_held(c.files, creds, &file, removed.as_deref())?;
+                let (stat, readable, device) = check_held(
+                    c.files,
+                    creds,
+                    &file,
+                    (removed.as_deref(), above.as_deref()),
+                )?;
                 // `do_open_execat` opens the descriptor's file again.
                 let open = crate::inotify::Closing::of_handle(
                     &c.files.caches,
@@ -7397,11 +7402,16 @@ impl Kernel {
                     file,
                     name,
                     removed,
+                    above,
                     ..
                 } => {
                     let creds = &c.process.credentials;
-                    let (stat, may_read, device) =
-                        check_held(c.files, creds, &file, removed.as_deref())?;
+                    let (stat, may_read, device) = check_held(
+                        c.files,
+                        creds,
+                        &file,
+                        (removed.as_deref(), above.as_deref()),
+                    )?;
                     let (caches, fs) = (&c.files.caches, c.files.fs());
                     let open = crate::inotify::Closing::of_handle(
                         caches,
@@ -8186,9 +8196,14 @@ fn take_interpreter(
             name,
             entry,
             removed,
+            above,
         } => {
-            let (stat, may_read, device) =
-                check_held(c.files(), c.credentials(), &file, removed.as_deref())?;
+            let (stat, may_read, device) = check_held(
+                c.files(),
+                c.credentials(),
+                &file,
+                (removed.as_deref(), above.as_deref()),
+            )?;
             let files = c.files();
             let open = crate::inotify::Closing::of_handle(
                 &files.caches,
@@ -8501,12 +8516,12 @@ fn exec_open(
 /// that had the path `removed`) before it runs it, as the program or as an
 /// interpreter, as Linux's `do_open_execat` checks the file a descriptor's
 /// link leads to: its status, whether the caller may read it, and the device
-/// it is on.
+/// it is on. `above` are the objects that Landlock's rules may name.
 fn check_held(
     files: &crate::files::Files,
     creds: &crate::credentials::Credentials,
     file: &Arc<dyn paludarium_host::FileHandle>,
-    removed: Option<&[u8]>,
+    (removed, above): (Option<&[u8]>, Option<&[crate::landlock::Object]>),
 ) -> Result<(paludarium_host::FileStat, bool, u64), Errno> {
     let stat = file.stat()?;
     let on = |path: &[u8]| files.fs().device_at(&Route::from_root(path), false);
@@ -8522,10 +8537,14 @@ fn check_held(
     crate::permissions::permission(creds, &stat, crate::permissions::MAY_EXEC)?;
     let readable =
         crate::permissions::permission(creds, &stat, crate::permissions::MAY_READ).is_ok();
-    // Landlock's check of the open for execution, which for a removed file
-    // walks up from where it was, the file itself still the object it was
-    // (a memfd is in no hierarchy).
-    if let Some(path) = removed {
+    // Landlock's check of the open for execution, of the file and what is
+    // above it, wherever it is now; where nothing tells that, up from where it
+    // was, the file itself still the object it was (a memfd is in no
+    // hierarchy).
+    let request = crate::landlock::READ_FILE | crate::landlock::EXECUTE;
+    if let Some(above) = above {
+        crate::landlock::check_among(&creds.landlock, above, request)?;
+    } else if let Some(path) = removed {
         let device = on(path);
         let object = |p: &Route| {
             if *p == path {
@@ -8538,7 +8557,7 @@ fn check_held(
             &creds.landlock,
             crate::landlock::Identity::on(files, &object),
             &Route::from_root(path),
-            crate::landlock::READ_FILE | crate::landlock::EXECUTE,
+            request,
         )?;
     }
     // A memfd is on a device of its own, a secret or huge one on its file

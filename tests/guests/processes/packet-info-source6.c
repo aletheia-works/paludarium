@@ -118,7 +118,8 @@ static void set(int s, int level, int option, int value) {
     need(setsockopt(s, level, option, &value, sizeof value), "an option");
 }
 static struct sockaddr_in6 at(const char *ip, int port, int scope) {
-    struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port), .sin6_scope_id = (uint32_t)scope};
+    struct sockaddr_in6 a = {
+        .sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port), .sin6_scope_id = (uint32_t)scope};
     need(inet_pton(AF_INET6, ip, &a.sin6_addr) - 1, ip);
     return a;
 }
@@ -142,8 +143,12 @@ static void came(const char *who, int s, int wait) {
     struct iovec v = {bytes, sizeof bytes};
     struct pollfd p = {s, POLLIN, 0};
     while (poll(&p, 1, wait) > 0) {
-        struct msghdr m = {.msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &v, .msg_iovlen = 1,
-                           .msg_control = &control, .msg_controllen = sizeof control};
+        struct msghdr m = {.msg_name = &from,
+                           .msg_namelen = sizeof from,
+                           .msg_iov = &v,
+                           .msg_iovlen = 1,
+                           .msg_control = &control,
+                           .msg_controllen = sizeof control};
         long n = need(recvmsg(s, &m, 0), who);
         printf(" %s %ld from %s%%%u", who, n, inet_ntop(AF_INET6, &from.sin6_addr, text, sizeof text),
                from.sin6_scope_id);
@@ -169,8 +174,8 @@ static long give(int s, const char *to, int scope, int device, const char *sourc
     need(inet_pton(AF_INET6, source, &info.ipi6_addr) - 1, source);
     struct iovec v = {"abc", 3};
     struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
-    control.align = (struct cmsghdr){
-        .cmsg_len = CMSG_LEN(sizeof info), .cmsg_level = IPPROTO_IPV6, .cmsg_type = IPV6_PKTINFO};
+    control.align =
+        (struct cmsghdr){.cmsg_len = CMSG_LEN(sizeof info), .cmsg_level = IPPROTO_IPV6, .cmsg_type = IPV6_PKTINFO};
     memcpy(CMSG_DATA(&control.align), &info, sizeof info);
     if (to) {
         a = at(to, port, scope);
@@ -203,14 +208,18 @@ static void twice(int s, int device, const char *source, int then, const char *o
     struct in6_pktinfo info[2] = {{.ipi6_ifindex = (unsigned)device}, {.ipi6_ifindex = (unsigned)then}};
     struct sockaddr_in6 a = at("2001:db8:1::9", 5000, 0);
     struct iovec v = {"abc", 3};
-    struct msghdr m = {.msg_name = &a, .msg_namelen = sizeof a, .msg_iov = &v, .msg_iovlen = 1,
-                       .msg_control = &control, .msg_controllen = sizeof control};
+    struct msghdr m = {.msg_name = &a,
+                       .msg_namelen = sizeof a,
+                       .msg_iov = &v,
+                       .msg_iovlen = 1,
+                       .msg_control = &control,
+                       .msg_controllen = sizeof control};
     need(inet_pton(AF_INET6, source, &info[0].ipi6_addr) - 1, source);
     need(inet_pton(AF_INET6, other, &info[1].ipi6_addr) - 1, other);
     for (int i = 0; i < 2; i++) {
         struct cmsghdr *c = (struct cmsghdr *)(control.bytes + i * CMSG_SPACE(sizeof *info));
-        *c = (struct cmsghdr){
-            .cmsg_len = CMSG_LEN(sizeof *info), .cmsg_level = IPPROTO_IPV6, .cmsg_type = IPV6_PKTINFO};
+        *c =
+            (struct cmsghdr){.cmsg_len = CMSG_LEN(sizeof *info), .cmsg_level = IPPROTO_IPV6, .cmsg_type = IPV6_PKTINFO};
         memcpy(CMSG_DATA(c), &info[i], sizeof *info);
     }
     long n = sendmsg(s, &m, 0);
@@ -238,14 +247,38 @@ static void refusal(int s, int device, const char *source) {
     printf(" %d\n", error);
 }
 
+/* Waits for the route of the end `name` to groups, which comes with its
+   carrier. */
+static void settled(const char *name) {
+    for (int tries = 0; tries < 500; tries++) {
+        char line[256];
+        FILE *f = fopen("/proc/thread-self/net/ipv6_route", "r");
+        need(f ? 0 : -1, "the routes");
+        while (fgets(line, sizeof line, f)) {
+            size_t at = strcspn(line, "\n"), len = strlen(name);
+            line[at] = 0;
+            while (at && line[at - 1] == ' ') line[--at] = 0;
+            if (!strncmp(line, "ff00", 4) && at > len && !strcmp(line + at - len, name)) {
+                fclose(f);
+                return;
+            }
+        }
+        fclose(f);
+        usleep(10000);
+    }
+    errno = ETIMEDOUT;
+    need(-1, name);
+}
+
 int main(void) {
     static const struct {
         const char *ip;
         int scope;
     } to[] = {{"::1", 0},        {"2001:db8:1::1", 0}, {"2001:db8:1::9", 0}, {"2001:db8:9::9", 0}, {"fe80::9", 0},
               {"fe80::9", 1000}, {"fe80::9", 1002},    {"ff02::1", 0},       {"ff02::1", 1000}};
-    static const char *const from[] = {"::",      "::1",     "2001:db8:1::1", "2001:db8:1::2",   "2001:db8:2::1", "fe80::1",
-                                       "fe80::2", "fe80::9", "2001:db8:1::9", "::ffff:127.0.0.1", "ff02::1"};
+    static const char *const from[] = {"::",      "::1",     "2001:db8:1::1", "2001:db8:1::2", "2001:db8:2::1",
+                                       "fe80::1", "fe80::2", "fe80::9",       "2001:db8:1::9", "::ffff:127.0.0.1",
+                                       "ff02::1"};
     static const int devices[] = {0, 1, 1000, 1002, 77};
     setvbuf(stdout, NULL, _IOLBF, 0);
     need(unshare(CLONE_NEWNET), "the peer's namespace");
@@ -262,10 +295,20 @@ int main(void) {
     int theirs = (int)need(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0), "netlink");
     up("lo");
     up("peer");
+    need(setns(own, CLONE_NEWNET), "back");
+    /* One pair after the other: a lookup that names no device takes the one
+       whose routes came first. */
+    up("one");
+    settled("one");
+    need(setns(peers, CLONE_NEWNET), "there");
+    settled("peer");
     up("last");
     need(setns(own, CLONE_NEWNET), "back");
-    up("one");
     up("two");
+    settled("two");
+    need(setns(peers, CLONE_NEWNET), "there");
+    settled("last");
+    need(setns(own, CLONE_NEWNET), "back");
     address(netlink, 1000, 64, "2001:db8:1::1");
     address(netlink, 1000, 64, "2001:db8:1::2");
     address(netlink, 1000, 64, "fe80::1");
@@ -306,9 +349,11 @@ int main(void) {
     static const struct {
         int device;
         const char *source;
-    } names[] = {{0, "::"}, {1000, "::"}, {1002, "::"}, {0, "2001:db8:1::1"}, {1000, "2001:db8:1::2"}, {0, "9::9"}, {77, "::"}};
+    } names[] = {{0, "::"},   {1000, "::"}, {1002, "::"}, {0, "2001:db8:1::1"}, {1000, "2001:db8:1::2"},
+                 {0, "9::9"}, {77, "::"}};
     for (unsigned a = 0; a < COUNT(names); a++)
-        for (unsigned b = 0; b < COUNT(names); b++) twice(s, names[a].device, names[a].source, names[b].device, names[b].source);
+        for (unsigned b = 0; b < COUNT(names); b++)
+            twice(s, names[a].device, names[a].source, names[b].device, names[b].source);
 
     /* Sockets that have an address, a peer or a device of their own. */
     static const struct {
@@ -332,15 +377,15 @@ int main(void) {
             struct sockaddr_in6 a = at(sockets[i].peer, 5000, 0);
             need(connect(of, (struct sockaddr *)&a, sizeof a), "connect");
         }
-        if (sockets[i].device)
-            need(setsockopt(of, SOL_SOCKET, SO_BINDTODEVICE, sockets[i].device, 4), "a device");
+        if (sockets[i].device) need(setsockopt(of, SOL_SOCKET, SO_BINDTODEVICE, sockets[i].device, 4), "a device");
         if (sockets[i].sticky) {
             struct in6_pktinfo info = {.ipi6_ifindex = (unsigned)sockets[i].by};
             need(inet_pton(AF_INET6, sockets[i].sticky, &info.ipi6_addr) - 1, "sticky");
             need(setsockopt(of, IPPROTO_IPV6, IPV6_PKTINFO, &info, sizeof info), "sticky");
         }
         if (sockets[i].group) set(of, IPPROTO_IPV6, IPV6_MULTICAST_IF, sockets[i].group);
-        if (sockets[i].unicast) set(of, IPPROTO_IPV6, 76 /* IPV6_UNICAST_IF */, (int)htonl((uint32_t)sockets[i].unicast));
+        if (sockets[i].unicast)
+            set(of, IPPROTO_IPV6, 76 /* IPV6_UNICAST_IF */, (int)htonl((uint32_t)sockets[i].unicast));
         static const char *const where[] = {NULL, "::1", "2001:db8:1::9", "ff02::1"};
         for (unsigned t = sockets[i].peer ? 0 : 1; t < COUNT(where); t++)
             for (unsigned f = 0; f < COUNT(few); f++)

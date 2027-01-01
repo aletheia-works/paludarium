@@ -757,10 +757,7 @@ still follow 7.0 and are moving to master
     one that sends to a multicast group (`ENETUNREACH` here); one that
     sends into a route that rejects; the order of `ENETUNREACH` and a
     control message's error; and `OutNoRoutes`, which that `ENETUNREACH`
-    does not count. An IPv6 address that no device has and a local route
-    covers (`ip -6 route add local`) is not here: a connection from a
-    socket bound to it with `IPV6_FREEBIND` times out, where Linux 7.4
-    answers it. A link-local address or `::1` that only another device
+    does not count. A link-local address or `::1` that only another device
     than the one the socket names has is missing to `bind` alone, which
     takes it with `IP_FREEBIND`, `IP_TRANSPARENT` or `ip_nonlocal_bind`,
     or IPv6's own of them: the socket then goes on as one

@@ -825,9 +825,10 @@ impl Network {
                         .output4(ip, 0, 0, source4(from), keys, &order)
                         .map(Some),
                     IpAddr::V6(ip) => match self.route6(ip, from, (0, false), keys, now) {
-                        // An anycast address's route takes it in, as a
-                        // local one does (`ip6_rt_get_dev_rcu`).
-                        Ok((route, _)) if route.kind == Kind::Anycast => {
+                        // An anycast address's route takes it in, as does a
+                        // local one that covers an address no device has
+                        // (`ip6_rt_get_dev_rcu`).
+                        Ok((route, _)) if matches!(route.kind, Kind::Anycast | Kind::Local) => {
                             return if up {
                                 Ok(Dest::Here(to))
                             } else {
@@ -7853,7 +7854,12 @@ impl InetSocket {
                 let here = self.network.addresses_at(now).is_local4(ip);
                 !here && !self.network.broadcast4(ip, now)
             }
-            ip @ IpAddr::V6(_) => !ip.is_multicast() && !self.network.is_local(ip, self.now()),
+            IpAddr::V6(ip) => {
+                let now = self.now();
+                let addresses = self.network.addresses_at(now);
+                let here = addresses.local6(ip) || addresses.routed_here6(ip);
+                !here && !ip.is_multicast()
+            }
         })
     }
     /// Whether `s` sends from an address its namespace does not have that

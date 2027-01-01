@@ -1711,9 +1711,7 @@ still follow 7.0 and are moving to master
   A frame whose instruction pointer is in the kernel's half is restored, but
   not where its floating-point state cannot be read, or its `cs` or an `ss`
   that it says to restore strictly does not load: none of its registers is
-  restored then, which was not compared with Linux. Where the frame of a
-  signal's handler cannot be written, the process ends by `SIGSEGV`; Linux
-  then runs the handler of `SIGSEGV`, where that one has an alternate stack. Where a `SIGSEGV` waits for the thread already as a frame
+  restored then, which was not compared with Linux. Where a `SIGSEGV` waits for the thread already as a frame
   cannot be restored, the process ends at once; on Linux the one that waits
   takes the forced one in and goes in its own turn among the others, so
   that a `SIGILL` or `SIGFPE` that waits, or a handler, may come first.

@@ -1489,6 +1489,7 @@ mod linux {
         processes_alarm_clocks => ("alarm-clocks", "process"),
         processes_anon_reopen => ("anon-reopen", "process"),
         processes_anon_thp_placement => ("anon-thp-placement", "process"),
+        processes_arch_base_bounds => ("arch-base-bounds", "arch-base-bounds"),
         processes_autoreap => ("autoreap", "process"),
         processes_beneath => ("beneath", "process"),
         processes_binds => ("binds", "process"),

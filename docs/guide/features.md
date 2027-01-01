@@ -44,7 +44,9 @@ to master ([Which Linux it reproduces](../design/quality#which-linux-it-reproduc
   base of its descriptor, and a null one clears it, as Intel's CPUs and
   AMD's since Zen 2 do; in 64-bit mode the other segments have no base.
   `arch_prctl`'s `ARCH_SET_FS` and `ARCH_SET_GS`, `PTRACE_ARCH_PRCTL` and
-  `CLONE_SETTLS` make the selector of the base they set null. A system call
+  `CLONE_SETTLS` make the selector of the base they set null; `arch_prctl`
+  takes a base below `TASK_SIZE_MAX` (a page under bit 47) and refuses
+  another with `EPERM`. A system call
   gives back `__USER_CS` and `__USER_DS` in `%cs` and `%ss`. A signal frame
   shows the task's `%ss`, and its handler runs on it while it still loads
   (`force_valid_ss`); `rt_sigreturn` restores it, and a return to one that

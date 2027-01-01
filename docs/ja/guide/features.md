@@ -39,7 +39,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   消します。Intel の CPU と Zen 2 以降の AMD の CPU と同じです。64 ビットモードでは、ほかの
   セグメントにベースはありません。`arch_prctl` の `ARCH_SET_FS` と `ARCH_SET_GS`、
   `PTRACE_ARCH_PRCTL`、`CLONE_SETTLS` は、ベースを設定したセグメントのセレクタを null に
-  します。システムコールは `%cs` と `%ss` を `__USER_CS` と `__USER_DS` に戻します。
+  します。`arch_prctl` は `TASK_SIZE_MAX`（ビット 47 の 1 ページ下）より下のベースを
+  受け付け、ほかは `EPERM` で断ります。システムコールは `%cs` と `%ss` を `__USER_CS` と `__USER_DS` に戻します。
   シグナルのフレームはタスクの `%ss` を示し、ハンドラはそれがまだ読み込める間はその上で
   動きます（`force_valid_ss`）。`rt_sigreturn` はそれを戻し、もう読み込めないものへ戻ると、
   Linux の `iret` と同じくそこでフォールトします。fork はセレクタを保ち、exec は Linux と

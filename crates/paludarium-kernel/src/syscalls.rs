@@ -5741,7 +5741,8 @@ fn sys_arch_prctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (code, addr) = (a[0], a[1]);
     match code {
         ARCH_SET_FS | ARCH_SET_GS => {
-            if addr >= USER_ADDRESS_LIMIT {
+            // `TASK_SIZE_MAX`: the last page of the lower half is no base.
+            if addr >= USER_ADDRESS_LIMIT - 4096 {
                 return err(Errno::EPERM);
             }
             // The selector becomes null, as Linux's `loadseg(FS, 0)`.

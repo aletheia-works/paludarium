@@ -1139,6 +1139,17 @@ fn process_setup_syscalls() {
         f.ret(nr::ARCH_PRCTL, &[0x1002, u64::MAX]),
         errno(Errno::EPERM)
     );
+    // A base is below `TASK_SIZE_MAX`, a page under bit 47, as Linux 7.4
+    // has it with four levels of page tables.
+    for code in [0x1001, 0x1002] {
+        assert_eq!(f.ret(nr::ARCH_PRCTL, &[code, 0x7fff_ffff_efff]), 0);
+        for base in [0x7fff_ffff_f000, 0x7fff_ffff_ffff, 1 << 47] {
+            assert_eq!(f.ret(nr::ARCH_PRCTL, &[code, base]), errno(Errno::EPERM));
+        }
+    }
+    assert_eq!(f.thread.cpu.fs_base, 0x7fff_ffff_efff);
+    assert_eq!(f.thread.cpu.gs_base, 0x7fff_ffff_efff);
+    assert_eq!(f.ret(nr::ARCH_PRCTL, &[0x1002, 0x7000_0000]), 0);
     assert_eq!(f.ret(nr::ARCH_PRCTL, &[0x9999, 0]), errno(Errno::EINVAL));
     assert_eq!(f.ret(nr::SET_TID_ADDRESS, &[DATA]), 1);
     assert_eq!(f.thread.state.clear_child_tid, DATA);

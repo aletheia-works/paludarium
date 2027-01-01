@@ -31,8 +31,10 @@
 
 static void need(long r, const char *what) {
     if (r < 0) {
-        printf("SETUP %s: errno %d\n", what, errno);
+        int error = errno;
+        printf("SETUP %s: errno %d\n", what, error);
         fflush(stdout);
+        dprintf(2, "cut short: %s: errno %d\n", what, error);
         _exit(1);
     }
 }
@@ -88,7 +90,9 @@ static void enforce(int ruleset) {
     close(ruleset);
 }
 
-// The rows that ended early: none of them told what it was for.
+// The rows of the first process that ended early: none of them told what it
+// was for. Any process that ends early is told on the standard error, which
+// the comparison refuses.
 static int cut_short;
 
 static void done(pid_t child) {
@@ -96,6 +100,8 @@ static void done(pid_t child) {
     need(waitpid(child, &status, 0), "waitpid");
     if (status) {
         printf(" ended with %x\n", status);
+        fflush(stdout);
+        dprintf(2, "cut short: a row ended with %x\n", status);
         cut_short++;
     }
 }

@@ -11500,7 +11500,7 @@ one only with an `--allow-net`.
   rule counts on the file, on the directories above it on the mount it was
   opened on, and on those above that mount, wherever the mount is now and
   whatever covers it; where another directory covers a working directory or
-  a root, the open comes to that directory, which is then the one asked for
+  a root other than `/`, the open comes to that directory, which is then the one asked for
   ([limitations](limitations.md)). A pipe, a socket and a
   memfd are in no hierarchy, so there is no file to ask for. `TIOCGPTPEER`
   asks as an open of the terminal by its name does, in the devpts its master

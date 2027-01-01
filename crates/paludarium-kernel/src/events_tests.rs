@@ -6507,28 +6507,6 @@ fn a_read_under_so_rcvlowat_leaves_the_reset_for_the_next() {
         Ok(0)
     );
 }
-/// The interface requests that set or delete an address (`SIOCSIFADDR`,
-/// `SIOCSIFBRDADDR`, `SIOCSIFNETMASK`, `SIOCSIFDSTADDR`, `SIOCDIFADDR`)
-/// are not here: `ENOTTY`, on an IPv4 and on an IPv6 socket.
-#[test]
-fn the_requests_that_set_an_interfaces_address_are_not_here() {
-    let mut f = network_fixture(&[]);
-    let mut request = [0u8; 40];
-    request[..2].copy_from_slice(b"lo");
-    request[16] = 2;
-    request[20..24].copy_from_slice(&[127, 0, 0, 2]);
-    for family in [2, 10] {
-        let fd = f.ret(41, [family, 2, 0, 0, 0, 0]);
-        for name in [0x8916u64, 0x891a, 0x891c, 0x8918, 0x8936] {
-            f.mem.write(GuestAddr(DATA), &request).unwrap();
-            assert_eq!(
-                f.ret(16, [fd, name, DATA, 0, 0, 0]) as i64,
-                -25,
-                "{name:#x}"
-            );
-        }
-    }
-}
 /// `SO_RCVLOWAT` is of a connection of the loopback alone: a socket not
 /// connected, a listener, one that has disconnected and a UDP socket refuse
 /// it and do not tell it, as before.

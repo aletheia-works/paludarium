@@ -6432,6 +6432,37 @@ fn sys_set_tid_address(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 }
 
 #[cfg(test)]
+mod room_tests {
+    use super::{ROOM_WATCHED, make_room_within};
+    use paludarium_types::Errno;
+
+    /// [`make_room_within`] asks for nothing where the list has the room, and
+    /// else for twice the list's room or what is needed, and never past the
+    /// most the list may hold.
+    #[test]
+    fn room_within_a_bound_is_asked_for_only_when_it_lacks() {
+        let mut list: Vec<u64> = Vec::with_capacity(8);
+        list.extend(0..5);
+        // None to be had: the room it has is enough for three more.
+        ROOM_WATCHED.set(0);
+        assert_eq!(make_room_within(&mut list, 3, 100), Ok(()));
+        assert_eq!(list.capacity(), 8);
+        // A fourth needs more, and there is none.
+        assert_eq!(make_room_within(&mut list, 4, 100), Err(Errno::ENOMEM));
+        ROOM_WATCHED.set(usize::MAX);
+        // Twice its room, though one more would do.
+        assert_eq!(make_room_within(&mut list, 4, 100), Ok(()));
+        assert_eq!(list.capacity(), 16);
+        // What is needed, where that is more than twice.
+        assert_eq!(make_room_within(&mut list, 40, 100), Ok(()));
+        assert_eq!(list.capacity(), 45);
+        // Never past the most it may hold.
+        assert_eq!(make_room_within(&mut list, 46, 60), Ok(()));
+        assert_eq!(list.capacity(), 60);
+    }
+}
+
+#[cfg(test)]
 mod copy_out_tests {
     use super::copy_out;
     use paludarium_mmu::{AddressSpace, MappingKind, Prot};

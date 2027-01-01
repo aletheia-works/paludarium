@@ -657,7 +657,7 @@ sleep for), and those of `diff_events` and `diff_threads` with the command's
 `--jit=1`, which compiles in the background. The cases that call the
 interpreter itself rather than run a guest program run as without it. The
 `jit_native` fuzz target compares compiled code with the interpreter for
-arbitrary instruction bytes. Half of the unit tests' runs start with the slots of the thread's TLB filled, so that compiled
+arbitrary instruction bytes. About half of the unit tests' runs start with the slots of the thread's TLB filled, so that compiled
 code loads and stores through them, and the MMU's tests check which pages a
 slot lets it read and write after `mprotect`, `fork`, `clear_refs` and
 `UFFDIO_WRITEPROTECT`. Stores through a slot that a load just filled again

@@ -408,9 +408,9 @@ pub(crate) fn not_canonical_access(
             let of_operand = if i.mnemonic == Mnemonic::Pop {
                 addr.0.wrapping_sub(rsp) >= u64::from(i.implicit_size)
             } else {
-                // A far pointer is up to ten bytes.
+                // A far pointer: the offset, then the selector.
                 let size = if i.mnemonic == Mnemonic::CallFar {
-                    10
+                    u64::from(i.implicit_size) + 2
                 } else {
                     u64::from(m.size.max(1))
                 };

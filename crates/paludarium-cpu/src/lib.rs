@@ -2678,6 +2678,60 @@ mod tests {
         }
     }
 
+    /// A `pop` to memory whose stack and destination are at the same address,
+    /// which is not canonical: the stack is read first, so a stack fault
+    /// (Linux 7.4 on a Xeon 6975P-C and an EPYC 9V45, `noncanon-access`).
+    #[test]
+    fn a_pop_to_its_own_stack_at_no_canonical_address_is_a_stack_fault() {
+        // pop [rax]
+        let (mut s, mem) = machine(&[0x8f, 0x00]);
+        for address in [1 << 63, 1 << 60, 0x7fff_ffff_ffff_f000] {
+            s.gpr[reg::RAX] = address;
+            s.gpr[reg::RSP] = address;
+            assert_eq!(
+                run(&mut s, &mem, 10),
+                ExitReason::SegmentFault {
+                    rip: GuestAddr(CODE),
+                    trap: 12,
+                    error: 0
+                },
+                "{address:#x}"
+            );
+            assert_eq!(s.gpr[reg::RSP], address);
+        }
+    }
+
+    /// A far `call` through a pointer of six bytes that ends at the last
+    /// canonical address of the lower half, with its stack just past it:
+    /// what faults is the stack, though it is within ten bytes of the
+    /// pointer's start, so a stack fault. (Linux maps nothing there.)
+    #[test]
+    fn a_far_call_tells_its_stack_from_the_end_of_its_pointer() {
+        const END: u64 = 1 << 47;
+        // call far [rax], with an offset of 32 bits
+        let (mut s, mut mem) = machine(&[0xff, 0x18]);
+        mem.map(
+            Some(GuestAddr(END - 0x1000)),
+            0x1000,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+        mem.write(GuestAddr(END - 6), &(CODE as u32).to_le_bytes())
+            .unwrap();
+        mem.write(GuestAddr(END - 2), &[0x33, 0]).unwrap();
+        s.gpr[reg::RAX] = END - 6;
+        s.gpr[reg::RSP] = END + 4;
+        assert_eq!(
+            run(&mut s, &mem, 10),
+            ExitReason::SegmentFault {
+                rip: GuestAddr(CODE),
+                trap: 12,
+                error: 0
+            }
+        );
+    }
+
     /// A `pop` to `fs:[rsp]` whose stack is good and whose destination, by
     /// the `fs` base, is at no canonical address: a general protection
     /// fault, though the destination is counted from the stack pointer after

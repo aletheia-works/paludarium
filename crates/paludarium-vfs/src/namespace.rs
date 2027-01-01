@@ -2161,6 +2161,9 @@ pub struct NamespacedFs {
     settled: Option<Arc<dyn FileSystem>>,
     table: Arc<MountTable>,
     root: Vec<u8>,
+    /// The directory that the walk to the root started in, below what covers
+    /// it ([`FileSystem::rooted`]): none for a root by its path.
+    root_from: Option<Below>,
     /// Whether the root is failfs's, where no link's absolute target is
     /// found ([`FileSystem::failfs_rooted`]).
     failfs: bool,
@@ -2223,6 +2226,7 @@ impl NamespacedFs {
             lower,
             table,
             root: b"/".to_vec(),
+            root_from: None,
             failfs: false,
             types: Vec::new(),
             below: None,
@@ -2741,11 +2745,14 @@ impl NamespacedFs {
         }
     }
     /// Where the process's root is: its path walked from the machine's
-    /// root, stepping into each mount on the way.
+    /// root, or from the directory it was found from ([`Self::root_from`]),
+    /// stepping into each mount on the way.
     fn root_loc(&self, entries: &[Entry]) -> Loc {
         let names = self.names();
-        let mut loc = Self::start(entries);
-        for part in self.root.split(|b| *b == b'/').filter(|p| !p.is_empty()) {
+        let from = (self.root_from.as_ref())
+            .and_then(|from| Some((from.found(entries)?, from.rest(&self.root)?)));
+        let (mut loc, rest) = from.unwrap_or_else(|| (Self::start(entries), &self.root));
+        for part in rest.split(|b| *b == b'/').filter(|p| !p.is_empty()) {
             loc.path = child_path(&loc.path, part);
             if let Some(names) = &names
                 && let Ok(stat) = self.lstat(entries, &loc)
@@ -2866,13 +2873,15 @@ impl NamespacedFs {
                     }
                     current.path = parent_path(&current.path);
                 }
-                // Only the start is below a cover (`step_into`).
-                if self.below.is_some() && !tree_root {
+                // Only the start is below a cover (`step_into`), or the root
+                // that an absolute link started at.
+                let at_root = self.root_from.is_some() && current.path == *own_root;
+                if (self.below.is_some() || at_root) && !tree_root {
                     let on = current.at;
                     current = self.cross(entries, current);
                     noted.left |= current.at != on
-                        || !(self.below.as_ref())
-                            .is_some_and(|below| within(&current.path, &below.path));
+                        || (self.below.as_ref())
+                            .is_some_and(|below| !within(&current.path, &below.path));
                 }
                 continue;
             }
@@ -5587,6 +5596,7 @@ impl FileSystem for NamespacedFs {
             settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: root.to_vec(),
+            root_from: (self.below.clone()).filter(|from| from.rest(root).is_some()),
             failfs: false,
             lower_devices: self.lower_devices,
             types: Vec::new(),
@@ -5601,6 +5611,7 @@ impl FileSystem for NamespacedFs {
             settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: b"/".to_vec(),
+            root_from: None,
             failfs: true,
             lower_devices: self.lower_devices,
             types: Vec::new(),
@@ -5620,6 +5631,7 @@ impl FileSystem for NamespacedFs {
             settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: self.root.clone(),
+            root_from: self.root_from.clone(),
             failfs: self.failfs,
             lower_devices: self.lower_devices,
             types: self.types.clone(),
@@ -5634,6 +5646,7 @@ impl FileSystem for NamespacedFs {
             settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: self.root.clone(),
+            root_from: self.root_from.clone(),
             failfs: self.failfs,
             lower_devices: self.lower_devices,
             types: self.types.clone(),
@@ -5681,6 +5694,13 @@ impl FileSystem for NamespacedFs {
         );
         let top = &entries[top.at?];
         Some(HeldMount(Arc::clone(&top.token) as Arc<dyn Pinned>))
+    }
+    fn root_mount(&self) -> Option<HeldMount> {
+        let from = self.root_from.as_ref()?;
+        let entries = self.table.snapshot();
+        from.found(&entries)?;
+        let on = self.entry(&entries, &self.root_loc(&entries));
+        Some(HeldMount(Arc::clone(&on.token) as Arc<dyn Pinned>))
     }
     fn above(&self, mount: &HeldMount, place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {
         let entries = self.table.snapshot();
@@ -6070,8 +6090,9 @@ impl HostFs for NamespacedFs {
         // The kernel's own links there (`/proc/self/cwd`) are not followed
         // here, so a `..` after one goes elsewhere.
         // Nor is a path told that would lead below the cover, for a file that
-        // the walk found on it.
-        let told = !noted.climbed && !(self.below.is_some() && noted.left);
+        // the walk found on it, or the other way round.
+        let below = self.below.is_some() || self.root_from.is_some();
+        let told = !noted.climbed && !(below && noted.left);
         told.then_some((loc.path, !noted.missing))
     }
     fn mkdir_as(&self, path: &[u8], new: New) -> Result<(), Errno> {

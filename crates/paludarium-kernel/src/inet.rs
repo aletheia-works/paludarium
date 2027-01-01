@@ -971,6 +971,16 @@ impl Network {
         let mtu = if hop.mtu != 0 { hop.mtu } else { of_device() };
         mtu.min(if v6 { 65_575 } else { 65_535 })
     }
+    /// The MTU of the packets of a connection from `from` to `to` out
+    /// through the device `index`: their route's own, or else the
+    /// device's.
+    fn out_mtu(&self, index: i32, from: IpAddr, to: SocketAddr, now: Option<u64>) -> usize {
+        let keys = crate::multipath::Flow::default();
+        match self.hop_metrics(to, Some(from), (0, false), keys, now)[MTU_METRIC] {
+            0 => self.veth_link(index).1,
+            own => own as usize,
+        }
+    }
     /// The IPv6 route of [`Self::route`] to `ip`, and the state of the
     /// tables it was found in.
     fn route6(
@@ -4024,6 +4034,9 @@ struct Options {
 /// fragmented where its sender need not do so itself, or always.
 const WANT: u8 = 1;
 const DO: u8 = 2;
+/// `IP_PMTUDISC_PROBE`: from here on a socket goes by its device's MTU
+/// (`ip_sk_use_pmtu`).
+const PROBE: u8 = 3;
 impl Options {
     /// The receive buffer, and whether the guest set it (`SOCK_RCVBUF_LOCK`).
     fn receive_space(&self) -> (i32, bool) {
@@ -6917,9 +6930,15 @@ impl InetSocket {
             .kept6
             .filter(|kept| keeps && self.network.takes_kept6(kept, oif, now));
         let mut keep4 = None;
+        // The route's own MTU, 0 for its device's.
+        let own_mtu;
         let (route, metric) = match kept {
             Some(kept) => {
                 flow.src = kept.from;
+                own_mtu = match kept.route.metrics[MTU_METRIC] {
+                    0 => 0,
+                    _ => self.network.addresses().metrics6(&kept.route)[MTU_METRIC],
+                };
                 (kept.dest, kept.route.metrics[HOPLIMIT_METRIC])
             }
             None => {
@@ -6965,7 +6984,9 @@ impl InetSocket {
                 };
                 // Kept once the rest of the lookup passes.
                 keep4 = found.filter(|_| keeps4);
-                (route, found.map_or(0, |hop| hop.hoplimit))
+                let found = found.unwrap_or_default();
+                own_mtu = found.mtu;
+                (route, found.hoplimit)
             }
         };
         if let Dest::Veth(index, cast) = route {
@@ -6992,7 +7013,17 @@ impl InetSocket {
                 return Err(Errno::EACCES);
             }
             s.kept4 = keep4.or(s.kept4);
-            let (own_mac, link_mtu) = self.network.veth_link(index);
+            let (own_mac, mut link_mtu) = self.network.veth_link(index);
+            // `ip_setup_cork`, `ip6_setup_cork`: the route's own MTU, but for
+            // a socket that probes or goes by its device's.
+            let discover = if v6 {
+                options.mtu_discover6
+            } else {
+                options.mtu_discover
+            };
+            if own_mtu != 0 && discover < PROBE {
+                link_mtu = own_mtu as usize;
+            }
             let mtu = carried(v6, link_mtu);
             if bytes.len() > most(v6, mtu) {
                 if self.too_long(&mut s, &options, plain_to, mtu) {
@@ -8636,7 +8667,10 @@ impl InetSocket {
             .store(self.uid.load(Ordering::SeqCst), Ordering::SeqCst);
         child.embryo.store(true, Ordering::SeqCst);
         let own = Stream::new(from);
-        let mtu = self.network.veth_link(dif.cast_signed()).1;
+        let back = SocketAddr::new(plain(from.ip()), from.port());
+        let mtu = self
+            .network
+            .out_mtu(dif.cast_signed(), plain(to.ip()), back, self.now());
         // A client gone since has none that matters.
         let (buffer, mtus) = client.map_or(((0, false), [mtu; 2]), |(_, _, shake)| shake);
         let buffers = [buffer, options.receive_space()];
@@ -8874,8 +8908,9 @@ impl InetSocket {
     /// [`Self::answer_kept`] show, which what the connection keeps of its
     /// handshake is worked out from too.
     fn shake_mtus(&self, (from, to): (SocketAddr, SocketAddr), veth: Option<i32>) -> [usize; 2] {
-        let syn = veth.map_or(arrival::LO_MTU, |index| self.network.veth_link(index).1);
         let to = SocketAddr::new(plain(to.ip()), to.port());
+        let out = veth.unwrap_or(crate::netdev::LOOPBACK_INDEX);
+        let syn = self.network.out_mtu(out, plain(from.ip()), to, self.now());
         let answer = self.network.way(plain(from.ip()), to, self.now()).mtu();
         [syn, answer]
     }
@@ -9140,8 +9175,12 @@ impl InetSocket {
         let way = match veth {
             None => arrival::Way::Loopback,
             Some(index) => {
-                let (src, mtu) = self.network.veth_link(index);
+                let (src, _) = self.network.veth_link(index);
                 let peer = self.network.peer_index(index);
+                let to = SocketAddr::new(plain(to.ip()), to.port());
+                let mtu = self
+                    .network
+                    .out_mtu(index, plain(from.ip()), to, self.now());
                 arrival::Way::Veth {
                     index: peer,
                     src,

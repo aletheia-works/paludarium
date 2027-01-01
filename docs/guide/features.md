@@ -11159,7 +11159,11 @@ one only with an `--allow-net`.
   ICMP answer reaches a socket connected there: its next send or receive
   is `ECONNREFUSED`, once, as `SO_ERROR` and `POLLERR` show. A datagram to
   port 53 that no guest socket takes goes to the DNS stub, as before.
-- **Path MTU**: `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` take
+- **Path MTU**: what goes out through a veth end is cut by the MTU of its
+  route (`RTAX_MTU`), which a socket with `IP_PMTUDISC_PROBE`, `INTERFACE` or
+  `OMIT` does not ask, or else by its device's. A connection's segments are
+  as long as the lesser of both sides' as it is made.
+  `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` take
   `IP_PMTUDISC_DONT` to `IP_PMTUDISC_OMIT`. With `DO`, `PROBE` and
   `INTERFACE` a datagram longer than one packet of its device's MTU is
   `EMSGSIZE`, as is any IPv6 one with `IPV6_DONTFRAG`, of the socket or of

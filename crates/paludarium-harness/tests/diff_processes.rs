@@ -2342,6 +2342,10 @@ mod linux {
         remount_in_use => ("remount-in-use", "remount-in-use", root),
         // Mounts, and becomes another user.
         rename_dots => ("rename-dots", "rename-dots", root),
+        // Makes network namespaces, and changes the routes there.
+        route_mtu => ("route-mtu", "route-mtu", root),
+        // Makes network namespaces, and changes the routes there.
+        route_mtu6 => ("route-mtu6", "route-mtu6", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);
         // makes a network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         route6_named_device => ("route6-named-device", "route6-named-device", root, latest),

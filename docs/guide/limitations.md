@@ -3002,8 +3002,9 @@ still follow 7.0 and are moving to master
   `IPV6_MTU` and `IPV6_PATHMTU` are `ENOPROTOOPT` of a socket connected to
   the host's network, whose MTU is not known here, and the path MTU options
   do not reach a connection the host carries. `IPV6_MTU` is not set, and
-  `IPV6_RECVPATHMTU` is not here (`ENOPROTOOPT`). A route's own MTU
-  (`RTAX_MTU`) is what these tell, and does not cut what is sent. Once the
+  `IPV6_RECVPATHMTU` is not here (`ENOPROTOOPT`). The own MTU
+  (`RTAX_MTU`) of a local route is what these tell, and does not cut what is
+  sent there. Once the
   routes have changed, a UDP socket tells of the new one after its next
   send; Linux looks it up as any call that locks the socket ends, such as
   most `setsockopt`. What a closed

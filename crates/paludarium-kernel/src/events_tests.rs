@@ -3464,6 +3464,78 @@ fn a_socket_tells_the_mtu_of_the_route_it_keeps() {
     assert_eq!(connect(&mut f, fd, &v4([203, 0, 113, 1])), 0);
     assert_eq!(tell(&mut f, fd, 0, 14, 4), -92);
 }
+/// A route's own MTU (`RTAX_MTU`) is the longest packet that goes by it,
+/// but for a socket that goes by its device's (`IP_PMTUDISC_PROBE` on), and
+/// the longest segment of a connection.
+#[test]
+fn a_route_s_own_mtu_cuts_what_goes_by_it() {
+    let mut f = veth_fixture();
+    let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    // 10.9.0.0/16 and 2001:db8:9::/48 through `va`, of an MTU of 1300.
+    let attribute = |kind: u16, value: &[u8]| {
+        let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+        out.extend(kind.to_le_bytes());
+        out.extend(value);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    };
+    let mut there = [0; 16];
+    there[..6].copy_from_slice(&[0x20, 1, 0xd, 0xb8, 0, 9]);
+    for (head, to) in [
+        ([2u8, 16, 0, 0, 254, 4, 253, 1], &[10, 9, 0, 0][..]),
+        ([10, 48, 0, 0, 254, 4, 0, 1], &there[..]),
+    ] {
+        let payload = [
+            &head[..],
+            &[0; 4],
+            &attribute(1, to),
+            &attribute(4, &1000u32.to_le_bytes()),
+            &attribute(8, &attribute(2, &1300u32.to_le_bytes())),
+        ]
+        .concat();
+        let len = netlink_request(&f, DATA, 24, 0x605, 1, &payload);
+        assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4]);
+    }
+    let long = f.ret(9, [0, 0x1000, 3, 0x22, u64::MAX, 0]);
+    for (family, level, name, headers) in [(2u64, 0u64, 10u64, 28), (10, 41, 23, 48)] {
+        let mut to = vec![family as u8, 0, 0x1b, 0x58];
+        if family == 2 {
+            to.extend([10, 9, 0, 9]);
+            to.resize(16, 0);
+        } else {
+            there[15] = 9;
+            to.extend([0; 4]);
+            to.extend(there);
+            to.resize(28, 0);
+        }
+        f.mem.write(GuestAddr(DATA + 0x100), &to).unwrap();
+        for connected in [false, true] {
+            let fd = f.ret(41, [family, 2, 0, 0, 0, 0]);
+            let (mut at, mut size) = (DATA + 0x100, to.len() as u64);
+            if connected {
+                assert_eq!(f.ret(42, [fd, at, size, 0, 0, 0]), 0);
+                (at, size) = (0, 0);
+            }
+            for (discover, most) in [(2u32, 1300), (3, 1500), (4, 1500)] {
+                f.mem
+                    .write(GuestAddr(DATA + 0x200), &discover.to_le_bytes())
+                    .unwrap();
+                assert_eq!(f.ret(54, [fd, level, name, DATA + 0x200, 4, 0]), 0);
+                for (len, gives) in [
+                    (most - headers, most - headers),
+                    (most - headers + 1, Errno(90).to_syscall_return()),
+                ] {
+                    assert_eq!(
+                        f.ret(44, [fd, long, len, 0, at, size]),
+                        gives,
+                        "{family} {connected} {discover} {len}"
+                    );
+                }
+            }
+        }
+    }
+}
 /// A veth pair, `va` (1000) and `vb` (1001), both up, in a new network
 /// namespace, with 10.0.0.1/24 and 2001:db8::1/64 on `va`.
 fn veth_fixture() -> Fixture {

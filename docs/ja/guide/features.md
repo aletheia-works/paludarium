@@ -9309,7 +9309,10 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   `ECONNREFUSED` になります（`SO_ERROR` と `POLLERR` にも出ます）。53 番ポートへの
   データグラムで、受け取るゲストのソケットがないものは、これまでどおり DNS の代わりに
   届きます。
-- **経路 MTU**：`IP_MTU_DISCOVER` と `IPV6_MTU_DISCOVER` は `IP_PMTUDISC_DONT` から
+- **経路 MTU**：veth の端から出るものは、経路の MTU（`RTAX_MTU`）で分けます。なければ
+  デバイスの MTU です。`IP_PMTUDISC_PROBE`、`INTERFACE`、`OMIT` のソケットは経路の MTU を
+  見ません。接続のセグメントの長さは、接続したときの両側の MTU の小さいほうで決まります。
+  `IP_MTU_DISCOVER` と `IPV6_MTU_DISCOVER` は `IP_PMTUDISC_DONT` から
   `IP_PMTUDISC_OMIT` までを取ります。`DO`、`PROBE`、`INTERFACE` では、デバイスの MTU の
   パケット 1 つに収まらないデータグラムは `EMSGSIZE` です。ソケットか `sendmsg` の制御メッセージに
   `IPV6_DONTFRAG` がある IPv6 のデータグラムも同じです。ほかの値ではフラグメントに分けて送ります。

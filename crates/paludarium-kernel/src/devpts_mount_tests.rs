@@ -496,9 +496,9 @@ fn remount(e: &mut Env, at: &str, data: &str) -> i64 {
 /// own or without CAP_SYS_ADMIN there, name an ID it does not map, or
 /// remount or unmount one its parent mounted. The two `EPERM` of `mount`
 /// come from the check of the mount namespace, which answers before that of
-/// the caller's own user namespace for every caller here;
-/// `a_context_asks_for_the_capability_when_it_makes_a_devpts` has the
-/// latter alone. Not compared with Linux here; the guest has the rows of a
+/// the caller's own user namespace for every caller here: no test has a
+/// caller that passes the first without the capability in its own user
+/// namespace, so `mount`'s own check has no test. Not compared with Linux here; the guest has the rows of a
 /// user namespace with no mount namespace of its own, of IDs and of the
 /// parent's devpts, where a runner lets it make a user namespace.
 #[test]
@@ -624,7 +624,8 @@ fn a_context_is_of_the_user_namespace_it_was_opened_in() {
 }
 
 /// `FSCONFIG_CMD_CREATE` of a devpts asks for CAP_SYS_ADMIN itself: a
-/// caller that had it for `fsopen` and has none since makes nothing.
+/// caller that had it for `fsopen` and has none since makes nothing. Not
+/// compared with Linux.
 #[test]
 fn a_context_asks_for_the_capability_when_it_makes_a_devpts() {
     for own in [false, true] {

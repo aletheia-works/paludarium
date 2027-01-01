@@ -3008,7 +3008,24 @@ impl Kernel {
         // for good, or past an `int3` or a step. Linux unblocks the
         // signal as it forces it (`force_sig_info_to_task`), whatever its
         // action, so the one that waited ends the process. Not if a tracer
-        // has it or stopped it meanwhile, and may have mended the fault.
+        // has it or stopped it meanwhile, and may have mended the fault: it
+        // is told of the one that waited, and finds the signal unblocked and
+        // its action the default.
+        if self.traced(thread.tid) {
+            let bit = 1u64 << (number - 1);
+            let blocked = thread.state.signal_mask & bit != 0;
+            let actions = &mut thread.state.signal_actions;
+            let action = actions.get(&number).copied().unwrap_or_default();
+            if blocked || action.handler == 1 {
+                let default = SignalAction {
+                    handler: 0,
+                    ..action
+                };
+                actions.insert(number, default);
+                self.group.set_action(number, default);
+                thread.state.signal_mask &= !bit;
+            }
+        }
         let lost = signals::blocked_like(&thread.state, number).is_some();
         let stops = thread.state.ptrace.stops;
         signals::queue(&mut thread.state, fault);

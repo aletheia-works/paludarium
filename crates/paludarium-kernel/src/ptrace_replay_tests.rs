@@ -2126,6 +2126,66 @@ signal=31",
     );
 }
 
+/// `forced-signal-traced`: a fault's SIGSEGV, which the thread blocks with one
+/// sent before. It is unblocked as it is forced, so the tracer is told of the
+/// one sent, then of the fault's own as the thread runs again.
+#[test]
+fn blocked_fault() {
+    let mut g = Tracer::new();
+    let (child, thread) = g.fork(|c| {
+        c.catch(11, 0);
+        assert_eq!(c.sys(PTRACE, [TRACEME, 0, 0, 0, 0, 0]), Ok(0));
+        c.raise(SIGSTOP, &mut |_, _, _| None).unwrap();
+        let mask = HEAP + 0x900;
+        c.m.write_u64(GuestAddr(mask), 1 << 10).unwrap();
+        assert_eq!(c.sys(RT_SIGPROCMASK, [0, mask, 0, 8, 0, 0]), Ok(0));
+        let pid = c.sys(GETPID, [0; 6]).unwrap();
+        assert_eq!(c.sys(TGKILL, [pid, pid, 11, 0, 0, 0]), Ok(0));
+        let fault = || ExitReason::PageFault {
+            rip: GuestAddr(CODE),
+            addr: GuestAddr(8),
+            write: true,
+            fetch: false,
+            mapped: false,
+            present: false,
+        };
+        for _ in 0..2 {
+            c.t.cpu.rip = GuestAddr(CODE);
+            if let Next::Exit(status) = c.k.handle(&mut c.t, &c.m, fault()) {
+                return status;
+            }
+            assert_eq!(c.t.state.signal_mask & 1 << 10, 0);
+            assert_eq!(c.t.state.signal_actions[&11].handler, 0);
+        }
+        panic!("the thread goes on")
+    });
+    let status = g.wait(child, 0);
+    g.show("stop", status);
+    for (name, gives) in [("sent", 0), ("its own", 11)] {
+        g.pt(CONT, child, 0, 0);
+        let status = g.wait(child, 0);
+        g.show(name, status);
+        let (_, signal, code, _) = g.siginfo(child);
+        g.lines.push(format!("signal={signal} code={code}"));
+        if gives != 0 {
+            g.pt(CONT, child, 0, gives);
+        }
+    }
+    let status = g.wait(child, 0);
+    thread.join().unwrap();
+    g.show("then", status);
+    g.say("signal", status & 0x7f);
+    g.check(
+        "stop: stopped=1 signal=19 event=0
+sent: stopped=1 signal=11 event=0
+signal=11 code=-6
+its own: stopped=1 signal=11 event=0
+signal=11 code=1
+then: stopped=0 signal=-1 event=0
+signal=11",
+    );
+}
+
 /// `ptrace-thread`: a tracer attaches to one thread of a process, whose
 /// other thread stays untraced, and waits for that thread's exit.
 #[test]

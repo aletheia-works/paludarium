@@ -1093,6 +1093,7 @@ mod linux {
         // Gives a new process the number of one that ended.
         fdinfo_table => ("fdinfo-table", "fdinfo-table", root),
         fifo_links => ("fifo-links", "fifo-links"),
+        forced_signal_traced => ("forced-signal-traced", "forced-signal-traced"),
         // Makes a network namespace, and its checks depend on CAP_NET_ADMIN.
         freebind => ("freebind", "freebind", root),
         fsize_signal => ("fsize-signal", "fsize-signal"),

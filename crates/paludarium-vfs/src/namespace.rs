@@ -1968,7 +1968,7 @@ fn alone(id: u64) -> Vec<u8> {
 }
 /// Whether `point` is in a detached tree ([`NamespacedFs::clone_tree`]),
 /// whose names start with a 0 that no path a program gives can hold.
-fn detached(point: &[u8]) -> bool {
+pub(crate) fn detached(point: &[u8]) -> bool {
     point.starts_with(b"/\0")
 }
 /// Whether `stat` is a directory's.

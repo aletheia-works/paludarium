@@ -491,6 +491,35 @@ fn a_step_up_at_a_covered_root_goes_into_its_cover() {
     }
 }
 
+/// Only the directory a walk started in is taken into what covers it: a
+/// place below it is come to by its names, and what is mounted at its path on
+/// the start's mount may lie under another mount.
+#[test]
+fn only_the_start_directory_is_taken_into_its_cover() {
+    let (fs, dir) = covered(true);
+    let walks = Walks::new(Arc::clone(&fs) as _);
+    assert!(walks.into_cover(&dir).is_some());
+    assert_eq!(
+        walks.into_cover(&Route::from_root(b"/a/dir".to_vec())),
+        None
+    );
+    // A mount below the start directory, and since one on that directory.
+    let start = Route::on(fs.held_there(b"/other").unwrap(), b"/other".to_vec());
+    fs.mount(b"/other/sub", tmpfs()).unwrap();
+    put(&*fs, "/other/sub/hidden", "hidden");
+    fs.mount(b"/other", tmpfs()).unwrap();
+    fs.mkdir(b"/other/sub", 0o755).unwrap();
+    put(&*fs, "/other/sub/seen", "seen");
+    let sub = start.join(b"sub");
+    assert_eq!(walks.into_cover(&sub), None);
+    assert!(walks.into_cover(&start).is_some());
+    // The root of a tree that was taken off.
+    let admit = || Ok(Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>);
+    let (point, _pin) = fs.clone_tree(b"/a", true, (false, false), admit).unwrap();
+    let tree = Route::on(fs.held_mount(&point, true).unwrap(), point);
+    assert_eq!(walks.into_cover(&tree), None);
+}
+
 /// A step up comes to where the walk itself comes by `..`, for each kind of
 /// place: the file found from what [`Walks::up`] gives (from the place itself
 /// where that is none) is the one found by the name after `..` from the place.

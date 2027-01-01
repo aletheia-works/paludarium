@@ -123,12 +123,14 @@ static void a_process(int sig) {
             do plain = waitpid(child, &status, 0);
             while (plain < 0 && errno == EINTR);
             int why = plain < 0 ? errno : 0;
+            const char *wait = why ? strerror(why) : "has it";
             pid_t all = plain;
             if (plain < 0)
                 do all = waitpid(child, &status, __WALL);
                 while (all < 0 && errno == EINTR);
-            printf("made, /proc says %d, wait %s, then %d, hears %d\n", at ? atoi(at) : -1, why ? strerror(why) : "has it",
-                   all == child ? WEXITSTATUS(status) : -1, heard);
+            int shown = at ? atoi(at) : -1;
+            printf("made, /proc says %d, wait %s, then %d, hears %d\n", shown, wait, all == child ? WEXITSTATUS(status) : -1,
+                   heard);
         }
     });
 }

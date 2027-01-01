@@ -1,7 +1,8 @@
-/* What PR_GET_DUMPABLE gives processes that share their memory: the value is
-   the memory's, so each of them reads what any of them set, by
+/* Whether PR_GET_DUMPABLE gives 1 to processes that share their memory: they
+   have one value, so each of them reads what any of them set, by
    PR_SET_DUMPABLE or by a change of its IDs. A process with memory of its
-   own, after a fork or an execve, has a value of its own. */
+   own, after a fork or an execve, has a value of its own. One that has ended
+   and is not waited for yet has the value still, as the other sets it. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <sched.h>
@@ -15,8 +16,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* Whether the caller is dumpable as its user. What a change of IDs leaves
+   instead is the machine's fs.suid_dumpable, 0 or 2. */
 static int value(void) {
-    return prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+    return prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 1;
 }
 static void sets(int to) {
     if (prctl(PR_SET_DUMPABLE, to, 0, 0, 0)) printf("PR_SET_DUMPABLE %d failed\n", to);
@@ -25,6 +28,17 @@ static void sets(int to) {
 static int owner(void) {
     struct stat st;
     return stat("/proc/self/maps", &st) ? -1 : (int)st.st_uid;
+}
+/* And one of process `pid`'s. */
+static int owner_of(pid_t pid) {
+    char path[64];
+    struct stat st;
+    snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
+    return stat(path, &st) ? -1 : (int)st.st_uid;
+}
+static int ends_at_once(void *unused) {
+    (void)unused;
+    return 0;
 }
 static int waits(pid_t pid) {
     int status = 0;
@@ -41,7 +55,7 @@ static int sharer(void *unused) {
     syscall(SYS_prctl, PR_SET_DUMPABLE, 0, 0, 0, 0);
     if (write(from_sharer[1], "", 1) != 1) return 1;
     if (read(to_sharer[0], &byte, 1) != 1) return 2;
-    sharer_read = (int)syscall(SYS_prctl, PR_GET_DUMPABLE, 0, 0, 0, 0);
+    sharer_read = syscall(SYS_prctl, PR_GET_DUMPABLE, 0, 0, 0, 0) == 1;
     return 0;
 }
 static void shared(void) {
@@ -171,6 +185,20 @@ int main(int argc, char **argv) {
         sets(1);
         now = value();
         printf("set to 1 again: %d, owner %d\n", now, owner());
+        /* A process in its memory that has ended, before it is waited for. */
+        char *stack = mmap(0, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        siginfo_t info;
+        pid_t gone = stack == MAP_FAILED ? -1 : clone(ends_at_once, stack + 65536, CLONE_VM | SIGCHLD, 0);
+        if (gone < 0 || waitid(P_PID, gone, &info, WEXITED | WNOWAIT)) {
+            puts("ended process: not set up");
+        } else {
+            printf("a process in its memory that ended: owner %d\n", owner_of(gone));
+            sets(0);
+            printf("after this one set 0: owner %d\n", owner_of(gone));
+            sets(1);
+            printf("after this one set 1: owner %d\n", owner_of(gone));
+            waits(gone);
+        }
         fflush(stdout);
         _exit(0);
     }

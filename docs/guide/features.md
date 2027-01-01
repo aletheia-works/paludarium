@@ -10133,11 +10133,13 @@ kernel.
   the process exits, even if the parent goes on, and again as each thread
   the process is then a child of exits), `PR_SET_DUMPABLE` (0 or 1, else
   `EINVAL`; `PR_GET_DUMPABLE` gives 2 too after `fs.suid_dumpable` 2 set it;
-  `execve` makes the process dumpable again, but for the cases above; the
-  value is the address space's, as Linux keeps it in the `mm`, so processes
-  that share their memory (`vfork`, `CLONE_VM`) read what any of them set,
-  by this or by a change of its IDs, while a `fork`'s copy and a new
-  program's memory have values of their own), `PR_SET_KEEPCAPS` (per thread, cleared
+  `execve` makes the process dumpable again, but for the cases above; processes
+  that share their memory (`vfork`, `CLONE_VM`) have one value, so each reads
+  what any of them set, by this or by a change of its IDs, from when the
+  child is made until it runs a program; one that has ended and is not
+  waited for yet has the value still, as the others set it. A `fork`'s child
+  starts with its parent's value and has its own from then on, and so has a
+  new program), `PR_SET_KEEPCAPS` (per thread, cleared
   by `execve`), the capability module's `PR_CAPBSET_READ`, `PR_CAPBSET_DROP`
   (with `CAP_SETPCAP`), `PR_GET_SECUREBITS`, `PR_SET_SECUREBITS` (which
   changes no locked bit; without `CAP_SETPCAP` only the two bits for exec's

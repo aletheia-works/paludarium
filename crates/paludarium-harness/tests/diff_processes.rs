@@ -1029,6 +1029,7 @@ mod linux {
         epoll_tell_signals => ("epoll-tell-signals", "epoll-tell", root),
         epoll_tell_sleeping => ("epoll-tell-sleeping", "epoll-tell", root),
         epoll_tell_terminals => ("epoll-tell-terminals", "epoll-tell", root),
+        eventfd_writes => ("eventfd-writes", "eventfd-writes"),
         // Mounts, confines itself and marks files for fanotify.
         exec_check => ("exec-check", "exec-check", root),
         exec_fault => ("exec-fault", "process"),

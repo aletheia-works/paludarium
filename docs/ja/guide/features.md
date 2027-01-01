@@ -744,7 +744,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   なっているかもしれないワードに印を付けることはありません。
 
 - `futex`・`epoll`・`eventfd` は paludarium の中で実装していて、ホストの同じ機能には
-  頼りません。そのため、macOS・Windows・WebAssembly でも同じように動きます。
+  頼りません。そのため、macOS・Windows・WebAssembly でも同じように動きます。eventfd への書き込みは
+  8 バイトだけを受け付け、`writev` の各部分は、リングからのものも含めて、それぞれ 1 回の書き込みです。eventfd への
+  `sendfile`、`splice`、aio と、`RWF_HIPRI` 以外のフラグを付けた `pwritev2` は、単純な `write` しか
+  持たないファイルと同じく断ります。
 
 - [ネットワーク](#network)がなければ、新しいネットワーク名前空間の外では、`socket()` は `AF_INET`、`AF_INET6`、`AF_NETLINK`、`AF_MCTP` に
   `EAFNOSUPPORT` を返します。

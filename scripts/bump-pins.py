@@ -360,6 +360,10 @@ def bump_guest(name, get=fetch):
     lock = json.loads((ROOT / SOURCE_LOCK).read_text())[name]
     release = json.loads(get(f"https://api.github.com/repos/{repository}/releases/latest"))
     tag = release["tag_name"]
+    # A repository may release other packages too; only a tag named like the
+    # pinned one, up to its version, is a release of the guest.
+    if re.sub(r"\d.*", "", tag) != re.sub(r"\d.*", "", lock["tag"]):
+        raise SystemExit(f"{repository}'s latest release {tag} is not named like {lock['tag']}")
     if version(tag) <= version(lock["tag"]):
         return None
     commit = json.loads(get(f"https://api.github.com/repos/{repository}/commits/{tag}"))["sha"]
@@ -590,6 +594,13 @@ def self_test():
         LOCK = b'version = 4\n\n[[package]]\nname = "kept"\nversion = "1.0.0"\n'
         assert bump_guest("aube", aube_get("v2.8.1")) is None
         assert bump_guest("aube", aube_get("v2.7.9")) is None
+        # A release of another package of the repository is refused.
+        try:
+            bump_guest("aube", aube_get("aube-core-v9.0.0"))
+        except SystemExit as refused:
+            assert "is not named like v2" in str(refused), refused
+        else:
+            raise AssertionError("a release with another name was taken")
         title, body = bump_guest("aube", aube_get("v2.10.0"))
         assert title == "chore(guests): bump aube to v2.10.0", title
         locks = json.loads((ROOT / SOURCE_LOCK).read_text())

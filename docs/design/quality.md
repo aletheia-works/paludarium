@@ -620,9 +620,11 @@ exact crate version an exception names. So when a release's `Cargo.lock` no
 longer has the crate, the weekly bump (`scripts/bump-pins.py`) removes the
 exception in the same pull request. `tests/guests/programs/evidence.py`
 lists every exception, and `source-lock.json` names them with the exact crate
-versions. A job that receives the built guests checks them against the build's
-receipt, and the receipt against `source-lock.json` of its own checkout: the
-toolchain, the target, and each guest's revision and `Cargo.lock` hash.
+versions. The native Linux, macOS and Windows oracles check the built guests
+they receive against the build's receipt, and the receipt against
+`source-lock.json` of their own checkout: the toolchain, the target, and the
+revision and `Cargo.lock` hash of aube, ripgrep, coreutils and brush. The
+probe is this repository's own code and has no entry there.
 
 ## Acceptance before a release
 

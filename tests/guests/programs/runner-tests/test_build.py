@@ -304,35 +304,51 @@ class BuildIntegration(unittest.TestCase):
 
     def test_exception_for_a_version_the_guest_does_not_lock_stops_the_build(self):
         # An exception is for the crate version it names, and for no other.
-        for name, source in (
-            ("ripgrep", self.ripgrep),
-            ("coreutils", self.coreutils),
-            ("brush", self.brush),
+        # The entries are made up, so that a guest with no exception left is
+        # checked the same way.
+        for name, key, source in (
+            ("aube", "guest", self.upstream),
+            ("ripgrep", "ripgrep", self.ripgrep),
+            ("coreutils", "coreutils", self.coreutils),
+            ("brush", "brush", self.brush),
         ):
-            with self.subTest(guest=name):
-                kept = (source / "Cargo.lock").read_text()
-                advisory = self.lock[f"{name}_advisory_exceptions"][-1]
-                crate, version = advisory["crate"].split("@")
-                moved = kept.replace(
-                    f'name = "{crate}"\nversion = "{version}"',
-                    f'name = "{crate}"\nversion = "{version}9"',
-                )
-                self.assertNotEqual(moved, kept)
-                (source / "Cargo.lock").write_text(moved)
-                self.lock[name] = dict(
-                    self.lock[name], lock_sha256=evidence.digest(source / "Cargo.lock")
-                )
-                with self.assertRaisesRegex(ValueError, "which is not locked"):
+            kept_lock = (source / "Cargo.lock").read_text()
+            kept = self.lock[f"{key}_advisory_exceptions"]
+            (source / "Cargo.lock").write_text(
+                kept_lock + '\n[[package]]\nname = "held"\nversion = "1.0.0"\n'
+            )
+            self.lock[name] = dict(
+                self.lock[name], lock_sha256=evidence.digest(source / "Cargo.lock")
+            )
+            for crate in ("held@1.0.1", "absent@1.0.0"):
+                for made_up in (
+                    {"crate": crate, "reason": "made up"},
+                    {"id": "RUSTSEC-0000-0000", "crate": crate, "reason": "made up"},
+                ):
+                    with self.subTest(guest=name, advisory=made_up):
+                        self.lock[f"{key}_advisory_exceptions"] = [*kept, made_up]
+                        with self.assertRaisesRegex(ValueError, "which is not locked"):
+                            self.run_build()
+                        receipt = self.receipt()
+                        self.assertEqual(receipt["exit"], 1)
+                        self.assertIn(crate, receipt["error"])
+                        self.assertEqual(receipt["audits"], {})
+                        self.assertEqual(receipt["binaries"], {})
+            # The version the guest does lock gets past this check; the list
+            # is then refused as another than the approved one.
+            self.lock[f"{key}_advisory_exceptions"] = [
+                *kept,
+                {"crate": "held@1.0.0", "reason": "made up"},
+            ]
+            with self.subTest(guest=name, advisory="held@1.0.0"):
+                with self.assertRaises(ValueError) as refused:
                     self.run_build()
-                receipt = self.receipt()
-                self.assertEqual(receipt["exit"], 1)
-                self.assertIn(advisory["crate"], receipt["error"])
-                self.assertEqual(receipt["audits"], {})
-                self.assertEqual(receipt["binaries"], {})
-                (source / "Cargo.lock").write_text(kept)
-                self.lock[name] = dict(
-                    self.lock[name], lock_sha256=evidence.digest(source / "Cargo.lock")
-                )
+                self.assertNotIn("which is not locked", str(refused.exception))
+            self.lock[f"{key}_advisory_exceptions"] = kept
+            (source / "Cargo.lock").write_text(kept_lock)
+            self.lock[name] = dict(
+                self.lock[name], lock_sha256=evidence.digest(source / "Cargo.lock")
+            )
 
     def test_receipt_of_other_guests_than_the_fixed_ones_is_refused(self):
         receipt, _ = self.run_build()

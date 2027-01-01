@@ -2142,7 +2142,7 @@ impl Network {
                         }
                     }
                     // Its socket has gone.
-                    Some(Unsent::Refused(out, _)) => self.mib.icmp_unheard(out.v6, 1),
+                    Some(Unsent::Refused(out, ..)) => self.mib.icmp_unheard(out.v6, 1),
                     None => {}
                 }
             }
@@ -2370,10 +2370,31 @@ impl Network {
                 // Where the memory limit has no room for it, its process ends.
                 let _ = deliver(copies, from, bytes, (sent, page.as_ref()), leaving);
             }
-            None if refused => return Some(Unsent::Refused(out, icmp_ttl)),
+            None if refused => {
+                let teller = there.teller(to.ip(), from.ip(), now);
+                return Some(Unsent::Refused(out, icmp_ttl, teller));
+            }
             None => {}
         }
         None
+    }
+    /// The address that an ICMP error of this namespace comes from, which
+    /// tells `back` of a packet to `to`: `to` itself, but for an IPv6
+    /// address that is no device's nor an anycast one, as one that a local
+    /// route covers, the one that the route back gives (`icmp6_send`).
+    fn teller(&self, to: IpAddr, back: IpAddr, now: Option<u64>) -> IpAddr {
+        let order = self.devices().order();
+        let anycast = self.anycast6(to, now);
+        let addresses = self.addresses_at(now);
+        match (to, back) {
+            (IpAddr::V6(ip), IpAddr::V6(back))
+                if ip.to_ipv4_mapped().is_none() && !anycast && !addresses.local6(ip) =>
+            {
+                let flow = crate::interface::Flow6::default();
+                IpAddr::V6(addresses.source6_through(back, 0, &flow, &order))
+            }
+            _ => to,
+        }
     }
     /// Whether an ICMP error it sends out through a veth end at the host's
     /// monotonic `now` goes, as its limits let it
@@ -3650,8 +3671,9 @@ enum Unsent {
     /// It waits for its neighbour, at the address given, until the time
     /// given ([`Reach::Unanswered`]).
     Waits(u64, IpAddr, Out),
-    /// Nobody takes its port, and ICMP's port unreachable comes back.
-    Refused(Out, u8),
+    /// Nobody takes its port, and ICMP's port unreachable comes back, with
+    /// the TTL and from the address given.
+    Refused(Out, u8, IpAddr),
 }
 /// How many bytes of datagrams, by their `truesize`, wait for one
 /// neighbour at most (`unres_qlen_bytes`): the oldest go
@@ -3661,8 +3683,8 @@ const UNRESOLVED_BYTES: usize = 212_992;
 #[derive(Clone, Copy)]
 enum Unreachable {
     /// No socket has the port (`ICMP_PORT_UNREACH`, `ICMPV6_PORT_UNREACH`),
-    /// from the destination.
-    Port,
+    /// from the address given ([`Network::teller`]).
+    Port(IpAddr),
     /// The neighbour gave up (`ICMP_HOST_UNREACH`, `ICMPV6_ADDR_UNREACH`),
     /// from this namespace's own address the datagram went from.
     Host(IpAddr),
@@ -4914,7 +4936,7 @@ impl InetSocket {
         }
         let v4 = to.is_ipv4();
         let errno = match which {
-            Unreachable::Port => ECONNREFUSED,
+            Unreachable::Port(_) => ECONNREFUSED,
             Unreachable::Host(_) => EHOSTUNREACH,
             Unreachable::NoRoute(_) => ENETUNREACH,
         };
@@ -4924,8 +4946,7 @@ impl InetSocket {
             options.receive_errors6
         } {
             let (code, offender) = match which {
-                // The destination answers from the address it was sent to.
-                Unreachable::Port => (if v4 { 3 } else { 4 }, to.ip()),
+                Unreachable::Port(from) => (if v4 { 3 } else { 4 }, from),
                 Unreachable::Host(from) => (if v4 { 1 } else { 3 }, from),
                 Unreachable::NoRoute(from) => (0, from),
             };
@@ -4996,10 +5017,10 @@ impl InetSocket {
                     self.wait_for_neighbour(at, (out.index, hop), out);
                 }
             }
-            Some(Unsent::Refused(out, ttl)) => {
+            Some(Unsent::Refused(out, ttl, teller)) => {
                 let packet = IcmpPacket::about(&out.sent, ttl);
                 let device = (out.index as u32, packet);
-                self.unreachable(Unreachable::Port, out.to, &out.bytes, device);
+                self.unreachable(Unreachable::Port(teller), out.to, &out.bytes, device);
             }
             None => {}
         }
@@ -7232,7 +7253,7 @@ impl InetSocket {
                 self.network.mib.icmp_in(v6, dest_unreach(v6), 1);
                 let packet = IcmpPacket::about(&sent, self.network.stack_ttl(v6, lo, 0));
                 let device = (crate::netdev::LOOPBACK_OIF, packet);
-                self.unreachable(Unreachable::Port, dest, bytes, device);
+                self.unreachable(Unreachable::Port(dest.ip()), dest, bytes, device);
                 return Ok(bytes.len());
             }
             // The stub's answer too goes to that address, not to the socket.

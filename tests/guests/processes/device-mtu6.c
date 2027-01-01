@@ -200,21 +200,27 @@ static void route(int s, const char *to, uint32_t mtu, int lock) {
     }
     ask_netlink(s, to);
 }
+static int by_text(const void *a, const void *b) { return strcmp(a, b); }
 /* The lines of a file of /proc that name the device "one", by its columns from
-   `first` up to `last`. */
+   `first` up to `last`; those of if_inet6, which has them as the namespace
+   hashes them, sorted. */
 static void lines(const char *path, int first, int last) {
-    char line[256];
+    char line[256], shown[16][256];
+    int count = 0;
     FILE *f = fopen(path, "r");
     need(f ? 0 : -1, path);
     while (fgets(line, sizeof line, f)) {
         if (!strstr(line, " one")) continue;
-        printf("  %s:", strrchr(path, '/') + 1);
+        if (count == 16) break;
+        char *at = shown[count++];
+        *at = 0;
         int i = 0;
         for (char *word = strtok(line, " \n"); word; word = strtok(NULL, " \n"), i++)
-            if (i >= first && i < last) printf(" %s", word);
-        puts("");
+            if (i >= first && i < last) at += sprintf(at, " %s", word);
     }
     fclose(f);
+    if (strstr(path, "if_inet6")) qsort(shown, (size_t)count, sizeof shown[0], by_text);
+    for (int i = 0; i < count; i++) printf("  %s:%s\n", strrchr(path, '/') + 1, shown[i]);
 }
 static void setting(const char *value) {
     char text[32] = "";

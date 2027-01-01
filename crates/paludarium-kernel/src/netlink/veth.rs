@@ -713,7 +713,7 @@ fn switch(
         tell(own, network, notices, list);
         tell(own, network, notices, own_list);
         // IPv6's `addrconf_ifdown`.
-        let list = super::device_down6(network, index);
+        let list = super::device_down6(network, index, || network.groups_told6());
         tell(own, network, notices, list);
         if let Some((n, i)) = &peer {
             tell(own, n, notices, peer_list.unwrap_or_default());
@@ -840,7 +840,8 @@ fn unregister(
                 tell(own, network, notices, list);
                 let list = super::device_changed4(network, device.index, false, false);
                 tell(own, network, notices, list);
-                let list = super::device_down6(network, device.index);
+                let index = device.index;
+                let list = super::device_down6(network, index, || network.sync6_out(device));
                 tell(own, network, notices, list);
                 let list = super::groups_told_out(network, device, false);
                 tell(own, network, notices, list);
@@ -1270,6 +1271,69 @@ mod tests {
                 (link, RTM_DELLINK, 1001),
             ]
         );
+    }
+
+    /// An IPv6 address that goes is told of, then its anycast address, then
+    /// its solicited-node group with the last address of it, as
+    /// `__ipv6_ifa_notify` leaves them, before the next address.
+    #[test]
+    fn an_address_that_goes_leaves_its_group_before_the_next_goes() {
+        const ADDRESS: u32 = super::super::RTNLGRP_IPV6_IFADDR;
+        const DEL: u16 = super::super::RTM_DELADDR;
+        type Case = (&'static str, fn(&Arc<Network>, &mut Vec<Notice>));
+        let cases: [Case; 4] = [
+            ("down", |n, told| set_up(n, n, 1000, false, 0, told)),
+            ("no IPv6", |n, told| {
+                set_mtu(n, n, 1000, 1000, 0, told).unwrap();
+            }),
+            ("gone", |n, told| delete(n, n, 1000, told)),
+            ("off", |n, told| {
+                told.extend(super::super::device_down6(n, 1000, || n.groups_told6()));
+            }),
+        ];
+        for (what, goes) in cases {
+            let network = Arc::new(Network::isolated(crate::users::first()));
+            let (made, _) = create(&network, &pair(b"va\0", 1000, b"vb\0", 1001, &[]));
+            assert_eq!(made, Ok(Some(())));
+            for index in [1000, 1001] {
+                set_up(&network, &network, index, true, 0, &mut Vec::new());
+            }
+            // The first and the last have one group.
+            for (high, low) in [(1, 7), (2, 9), (3, 7)] {
+                let mut payload = vec![10, 64, 2, 0];
+                payload.extend_from_slice(&1000i32.to_le_bytes());
+                let mut address = [0; 16];
+                (address[0], address[5], address[15]) = (0xfd, high, low);
+                attribute(&mut payload, 2, &address);
+                let header = Header {
+                    len: 0,
+                    kind: super::super::RTM_NEWADDR,
+                    flags: 0,
+                    seq: 1,
+                };
+                super::super::change_address(&network, &header, &payload, 0).unwrap();
+            }
+            super::super::groups_told(&network);
+            let mut notices = Vec::new();
+            goes(&network, &mut notices);
+            let told: Vec<_> = notices
+                .iter()
+                .filter(|n| matches!(n.group, ADDRESS | RTNLGRP_IPV6_MCADDR))
+                .map(|n| {
+                    let b = &n.bytes;
+                    (u16::from_le_bytes([b[4], b[5]]), b[43])
+                })
+                .collect();
+            // `va` is link-local too, of its own group, and last.
+            let last = [(DEL, 0x0a), (RTM_DELMULTICAST, 0x0a)];
+            assert_eq!(
+                told[..3],
+                [(DEL, 7), (DEL, 9), (RTM_DELMULTICAST, 9)],
+                "{what}"
+            );
+            assert_eq!(told[3..5], [(DEL, 7), (RTM_DELMULTICAST, 7)], "{what}");
+            assert_eq!(told[5..7], last, "{what}");
+        }
     }
 
     #[test]

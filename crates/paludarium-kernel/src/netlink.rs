@@ -1576,7 +1576,10 @@ impl NetlinkSocket {
                 Ok(false)
             }
             RTM_NEWADDR | RTM_DELADDR if matches!(family, AF_INET | AF_INET6) => {
-                let events = change_address(&self.network, header, payload, now)?;
+                let mut events = change_address(&self.network, header, payload, now)?;
+                if header.kind == RTM_DELADDR && family == AF_INET6 {
+                    events = with_leaves6(events, self.network.groups_told6());
+                }
                 let echo = header.flags & NLM_F_ECHO != 0;
                 let told = told(events, header.seq, port, echo, false, now);
                 if echo {
@@ -7208,18 +7211,59 @@ pub(crate) fn set_ipv6_on(network: &Network, index: i32, on: bool, now: u64) {
             _ => Vec::new(),
         }
     } else {
-        device_down6(network, index)
+        device_down6(network, index, || network.groups_told6())
     };
     notify(network, notices, None);
 }
+/// `events` and what the groups then tell, `told`, as Linux tells of them:
+/// an address that goes leaves its solicited-node group right after it is
+/// told of and has left its anycast address (`__ipv6_ifa_notify`), for good
+/// with the last address of that group; the rest comes after all.
+fn with_leaves6(
+    events: Vec<crate::interface::Event>,
+    mut told: Vec<crate::multicast::Told6>,
+) -> Vec<crate::interface::Event> {
+    use crate::interface::Event;
+    let group = |event: &Event| match event {
+        Event::DelAddr6(a) => Some((a.index, crate::multicast::solicited(a.address))),
+        _ => None,
+    };
+    let groups: Vec<_> = events.iter().map(group).collect();
+    let mut all = Vec::with_capacity(events.len() + told.len());
+    let mut left = None;
+    let mut leave = |all: &mut Vec<Event>, left: Option<(i32, core::net::Ipv6Addr)>| {
+        let at = |t: &crate::multicast::Told6| !t.joined && Some((t.index, t.group)) == left;
+        if let Some(at) = told.iter().position(at) {
+            all.push(Event::Group6(told.remove(at)));
+        }
+    };
+    for (i, event) in events.into_iter().enumerate() {
+        if !matches!(event, Event::Anycast6(..)) {
+            leave(&mut all, left.take());
+        }
+        if groups[i].is_some() && !groups[i + 1..].contains(&groups[i]) {
+            left = groups[i];
+        }
+        all.push(event);
+    }
+    leave(&mut all, left);
+    all.extend(told.into_iter().map(Event::Group6));
+    all
+}
 /// What `network` tells of IPv6 as its veth end `index` goes down or
-/// away ([`crate::interface::Addresses::device_down6`]).
-pub(crate) fn device_down6(network: &Network, index: i32) -> Vec<Notice> {
+/// away ([`crate::interface::Addresses::device_down6`]), its groups by
+/// `groups`.
+pub(crate) fn device_down6(
+    network: &Network,
+    index: i32,
+    groups: impl FnOnce() -> Vec<crate::multicast::Told6>,
+) -> Vec<Notice> {
     let (events, now) = {
         let mut addresses = network.addresses();
         let events = addresses.device_down6(index);
         (events, addresses.seen())
     };
+    let events = with_leaves6(events, groups());
     told(events, 0, 0, false, false, now)
 }
 /// What `network` tells of IPv6 as its veth end `index`, up or down, has
@@ -7230,6 +7274,7 @@ fn device_off6(network: &Network, index: i32) -> Vec<Notice> {
         let events = addresses.device_off6(index);
         (events, addresses.seen())
     };
+    let events = with_leaves6(events, network.groups_told6());
     told(events, 0, 0, false, false, now)
 }
 /// `network`'s device of `index` goes down (`NETDEV_DOWN`), or, up, has

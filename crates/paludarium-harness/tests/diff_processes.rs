@@ -1101,6 +1101,8 @@ mod linux {
         fsmount_namespace => ("fsmount-namespace", "fsmount-namespace", root, latest),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         fspick_gone => ("fspick-gone", "fspick-gone", root),
+        // Takes an address from the loopback of a network namespace of its own.
+        gone_source_address => ("gone-source-address", "gone-source-address", root),
         handler_rax => ("handler-rax", "handler-rax"),
         // Mounts in namespaces of its own, whose map of root needs root.
         held_in_tree => ("held-in-tree", "held-in-tree", root),

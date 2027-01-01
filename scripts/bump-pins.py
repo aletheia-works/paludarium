@@ -25,6 +25,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import sys
 import tarfile
@@ -68,7 +69,8 @@ GUEST_NOTES = {
         "source-lock.json and tests/guests/programs/evidence.py, and only for the same",
         "license. brush may still lock the old version: then add the new version's",
         "entry to LICENSE_TEXTS in evidence.py beside the old one, not in its place.",
-        "tests/guests/programs/runner-tests/test_policy.py names the version too.",
+        "tests/guests/programs/runner-tests/test_policy.py and test_build.py name",
+        "the version too.",
     ],
     "brush": [
         "",
@@ -303,12 +305,15 @@ def archive_tree(archive, top):
             if not member.name.startswith(top + "/"):
                 raise SystemExit(f"the archive holds {member.name}, outside {top}")
             relative = member.name[len(top) + 1 :]
+            if any(part in ("", ".", "..") for part in relative.split("/")):
+                raise SystemExit(f"the archive holds {member.name}, which is no plain path")
             if member.isdir():
                 continue
             files.pop(relative, None)
             links.pop(relative, None)
             if member.issym():
-                links[relative] = member.linkname
+                # As unpacking may write it, and as `tree_digest` counts it.
+                links[relative] = posixpath.normpath(member.linkname)
             elif member.isreg() or member.islnk():
                 files[relative] = tar.extractfile(member).read()
             else:
@@ -641,7 +646,7 @@ def self_test():
                     member.size = len(data)
                     tar.addfile(member, io.BytesIO(data))
                 link = tarfile.TarInfo(f"{top}/link")
-                link.type, link.linkname = tarfile.SYMTYPE, "src/main.rs"
+                link.type, link.linkname = tarfile.SYMTYPE, "./src//main.rs"
                 tar.addfile(link)
                 if beside:
                     tar.addfile(tarfile.TarInfo(beside))
@@ -664,6 +669,12 @@ def self_test():
             assert "outside a-1" in str(refused), refused
         else:
             raise AssertionError("an archive with a second name was taken")
+        try:
+            archive_tree(archive_of("a-1", beside="a-1/../b"), "a-1")
+        except SystemExit as refused:
+            assert "no plain path" in str(refused), refused
+        else:
+            raise AssertionError("an archive with a path that climbs was taken")
         assert bump_guest("aube", aube_get("v2.8.1")) is None
         assert bump_guest("aube", aube_get("v2.7.9")) is None
         # A release of another package of the repository is refused.

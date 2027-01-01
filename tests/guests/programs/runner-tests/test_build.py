@@ -536,13 +536,39 @@ class BuildIntegration(unittest.TestCase):
         (self.upstream / "crates/deep").mkdir(parents=True)
         (self.upstream / "crates/deep/lib.rs").write_text("pub fn f() {}")
         (self.upstream / "crates/link").symlink_to("deep/lib.rs")
+        # Link texts that unpacking may write another way.
+        (self.upstream / "crates/dotted").symlink_to("./deep//lib.rs")
+        (self.upstream / "crates/around").symlink_to("deep/../deep/")
         (self.upstream / "crates/empty").mkdir()
         archive = self.directory / "aube.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(self.upstream, arcname="aube-0123")
         digest, files = bump.archive_tree(archive.read_bytes(), "aube-0123")
         self.assertEqual(digest, evidence.tree_digest(self.upstream))
+        # And for the tree as the build unpacks it.
+        unpacked = self.directory / "unpacked"
+        with tarfile.open(archive) as tar:
+            tar.extractall(unpacked, filter="data")
+        self.assertEqual(digest, evidence.tree_digest(unpacked / "aube-0123"))
+        (unpacked / "aube-0123/crates/around").unlink()
+        (unpacked / "aube-0123/crates/around").symlink_to("deep/lib.rs")
+        self.assertNotEqual(digest, evidence.tree_digest(unpacked / "aube-0123"))
         self.assertEqual(files["Cargo.lock"], (self.upstream / "Cargo.lock").read_bytes())
+
+    def test_archive_without_the_fixed_revision_is_refused(self):
+        staged = self.directory / "staged"
+        self.upstream.rename(staged)
+
+        def urlretrieve(url, archive):
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.add(staged, arcname="aube-renamed")
+
+        with (
+            patch.object(builder.urllib.request, "urlretrieve", side_effect=urlretrieve),
+            self.assertRaisesRegex(ValueError, "aube archive does not hold exactly"),
+        ):
+            self.run_build()
+        self.assertFalse(self.upstream.exists())
 
     def test_download_extracts_fixed_revision(self):
         revision = self.lock["aube"]["revision"]

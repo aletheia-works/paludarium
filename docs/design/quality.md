@@ -601,8 +601,9 @@ The source of aube, ripgrep, coreutils and brush is fixed in
 content, every symbolic link by its path and text). The build unpacks each
 archive in a directory of its own, which must hold that revision's directory
 and nothing beside it, and compares the tree with that hash, also where the
-source directory was already there. The weekly bump writes the three from the
-archive of the new release.
+source directory was already there. The weekly bump takes the revision of the
+new release's tag from GitHub and writes the two hashes from that revision's
+archive.
 
 Before a guest program is built, its dependencies must pass `cargo deny`
 under the root policy. The build fetches the RustSec database once, trying

@@ -102,16 +102,19 @@ def fetch(source, name, repository, revision, directory):
         urllib.request.urlretrieve(
             f"https://codeload.github.com/{repository}/tar.gz/{revision}", archive
         )
-        unpacked = directory / f"{name}-unpacked"
+        # Beside where it goes, so that the move stays on one file system.
+        unpacked = source / f"{name}-unpacked"
         shutil.rmtree(unpacked, ignore_errors=True)
         unpacked.mkdir()
-        with tarfile.open(archive) as tar:
-            tar.extractall(unpacked, filter="data")
-        top = f"{repository.split('/')[1]}-{revision}"
-        if [path.name for path in unpacked.iterdir()] != [top]:
-            raise ValueError(f"the {name} archive holds more than {top}")
-        (unpacked / top).rename(upstream)
-        unpacked.rmdir()
+        try:
+            with tarfile.open(archive) as tar:
+                tar.extractall(unpacked, filter="data")
+            top = f"{repository.split('/')[1]}-{revision}"
+            if [path.name for path in unpacked.iterdir()] != [top]:
+                raise ValueError(f"the {name} archive does not hold exactly {top}")
+            (unpacked / top).rename(upstream)
+        finally:
+            shutil.rmtree(unpacked, ignore_errors=True)
     return upstream
 
 

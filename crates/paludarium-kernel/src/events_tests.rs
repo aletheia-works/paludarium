@@ -5480,6 +5480,22 @@ fn a_socket_binds_an_address_that_is_not_here_when_asked() {
         inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
         assert_eq!(call(&mut f, 42, &[client, DATA + 0x100, 16]), connected);
         assert_eq!(readable(&mut f, listener) & 1, 0);
+        // Disconnected twice in a row, it keeps the address still. Only a
+        // connection that then went out from it, which a refused one did
+        // not, lets the next disconnect drop it, as any socket's: the
+        // connection after that is from the loopback's address and heard.
+        for _ in 0..2 {
+            f.mem.write(GuestAddr(DATA + 0x100), &[0u8; 16]).unwrap();
+            assert_eq!(call(&mut f, 42, &[client, DATA + 0x100, 16]), 0);
+        }
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(call(&mut f, 42, &[client, DATA + 0x100, 16]), connected);
+        assert_eq!(readable(&mut f, listener) & 1, 0);
+        f.mem.write(GuestAddr(DATA + 0x100), &[0u8; 16]).unwrap();
+        assert_eq!(call(&mut f, 42, &[client, DATA + 0x100, 16]), 0);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(call(&mut f, 42, &[client, DATA + 0x100, 16]), connected);
+        assert_eq!(readable(&mut f, listener) & 1, u32::from(option == 19));
     }
 
     // The stub's answer goes to that address too: it is not asked, at the
@@ -5621,6 +5637,26 @@ fn nothing_leaves_a_veth_end_from_an_address_that_is_not_here() {
         }
         assert_eq!(f.ret(42, [socket, DATA + 0x100, 16, 0, 0, 0]), error(101));
     }
+    // How it was bound decides, not what the socket may do now.
+    let six = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    assert_eq!(f.ret(54, [six, 41, 78, DATA + 0x200, 4, 0]), 0);
+    let at = |f: &Fixture, last: u8, port: u16| {
+        let mut raw = [0; 28];
+        raw[0] = 10;
+        raw[2..4].copy_from_slice(&port.to_be_bytes());
+        raw[8..24].copy_from_slice(&documentation(last));
+        f.mem.write(GuestAddr(DATA + 0x100), &raw).unwrap();
+    };
+    at(&f, 0x99, 0);
+    assert_eq!(f.ret(49, [six, DATA + 0x100, 28, 0, 0, 0]), 0);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &0u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [six, 41, 78, DATA + 0x200, 4, 0]), 0);
+    at(&f, 2, 9);
+    let to = [six, DATA, 1, 0, DATA + 0x100, 28];
+    assert_eq!(f.ret(44, to), error(101));
+    assert_eq!(f.ret(42, [six, DATA + 0x100, 28, 0, 0, 0]), error(101));
     enter(&mut f, ns_b);
     let neighbours = read_file(&mut f, b"/proc/net/arp\0");
     assert!(!neighbours.contains("192.0.2.1"), "{neighbours}");
@@ -5652,12 +5688,12 @@ fn a_source_a_connection_took_is_not_one_the_guest_bound() {
     assert_eq!(f.ret(45, [receiver, DATA + 0x1000, 8, 0x40, 0, 0]), 1);
     assert_eq!(f.ret(45, [receiver, DATA + 0x1000, 8, 0x40, 0, 0]), 2);
 }
-/// Sockets bound, with no option, to an address that is then taken away:
-/// the guest's rows `removed` of `freebind`, which Linux 7.4 answers alike.
-/// Nothing is sent from it, connected or not, and a connection from it is
-/// refused.
+/// Sockets bound, with no option, to an address that is then taken away
+/// are not sockets bound elsewhere: they send, connect and push a datagram
+/// that waited as they did before there were such sockets. Linux 7.4
+/// refuses the first four (`ENETUNREACH`; the last `EDESTADDRREQ`).
 #[test]
-fn a_socket_whose_address_is_taken_away_sends_no_more() {
+fn a_socket_whose_address_is_taken_away_is_as_before() {
     let mut f = network_fixture(&[]);
     assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
     let request = |f: &mut Fixture, kind: u16, flags: u16, payload: &[u8]| {
@@ -5685,22 +5721,94 @@ fn a_socket_whose_address_is_taken_away_sends_no_more() {
     let (listener, listens) = loopback_listener(&mut f, 4);
     request(&mut f, 20, 0x405, &address);
     let udp = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let waits = f.ret(41, [2, 2, 0, 0, 0, 0]);
     let tcp = f.ret(41, [2, 1 | 0o4000, 0, 0, 0, 0]);
-    for socket in [udp, tcp] {
+    for socket in [udp, waits, tcp] {
         inet_address(&f, DATA + 0x100, there, 0);
         assert_eq!(f.ret(49, [socket, DATA + 0x100, 16, 0, 0, 0]), 0);
     }
+    // `MSG_MORE`: the datagram waits while the address goes.
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    assert_eq!(f.ret(44, [waits, DATA, 1, 0x8000, DATA + 0x100, 16]), 1);
     request(&mut f, 21, 5, &address);
     inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
-    let to = [udp, DATA, 1, 0, DATA + 0x100, 16];
-    let sent = f.ret(44, to);
+    let sent = f.ret(44, [udp, DATA, 1, 0, DATA + 0x100, 16]);
     let connected = f.ret(42, [udp, DATA + 0x100, 16, 0, 0, 0]);
     let then = f.ret(44, [udp, DATA, 1, 0, 0, 0]);
+    let pushed = f.ret(44, [waits, DATA, 2, 0, DATA + 0x100, 16]);
+    let taken = [0; 3].map(|_| f.ret(45, [receiver, DATA + 0x400, 64, 0x40, 0, 0]) as i64);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], listens);
+    let stream = f.ret(42, [tcp, DATA + 0x100, 16, 0, 0, 0]);
+    let heard = readable(&mut f, listener) & 1;
+    let rows = [sent, connected, then, pushed, stream].map(|r| r as i64);
+    assert_eq!((rows, taken, heard), ([1, 0, 1, 2, -115], [1, 1, 3], 1));
+}
+/// The same at a veth end. An IPv6 socket whose address is taken away
+/// sends to the peer whatever IPv4's `ip_nonlocal_bind` says, and a TCP
+/// socket bound to a subnet's broadcast address connects after two
+/// disconnects and the subnet's end.
+#[test]
+fn an_address_taken_away_at_a_veth_end_changes_nothing() {
+    let mut f = Fixture::new();
+    f.host.now.store(10_000_000_000, Ordering::SeqCst);
+    let (ns_a, _) = pair_of_namespaces(&mut f);
+    enter(&mut f, ns_a);
+    let request = |f: &mut Fixture, kind: u16, flags: u16, payload: &[u8]| {
+        let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+        let len = netlink_request(f, DATA, kind, flags, 1, payload);
+        assert_eq!(f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(f, fd)[0].4[..4], [0; 4], "{kind}");
+    };
+    request(
+        &mut f,
+        16,
+        0x405,
+        &[0u32, 1, 1, 1].map(u32::to_le_bytes).concat(),
+    );
+    let (listener, listens) = loopback_listener(&mut f, 4);
+    let at = |f: &Fixture, last: u8, port: u16| {
+        let mut raw = [0; 28];
+        raw[0] = 10;
+        raw[2..4].copy_from_slice(&port.to_be_bytes());
+        raw[8..24].copy_from_slice(&documentation(last));
+        f.mem.write(GuestAddr(DATA + 0x100), &raw).unwrap();
+    };
+    // A second address of the end's prefix, whose route stays without it.
+    // `IFA_F_NODAD`: it is there at once.
+    let mut second = vec![10, 64, 2, 0];
+    second.extend(1000u32.to_le_bytes());
+    second.extend([20, 0, 2, 0]);
+    second.extend(documentation(0x33));
+    request(&mut f, 20, 0x405, &second);
+    let six = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    at(&f, 0x33, 0);
+    assert_eq!(f.ret(49, [six, DATA + 0x100, 28, 0, 0, 0]), 0);
+    let tcp = f.ret(41, [2, 1 | 0o4000, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [10, 0, 0, 255], 0);
+    assert_eq!(f.ret(49, [tcp, DATA + 0x100, 16, 0, 0, 0]), 0);
+    for _ in 0..2 {
+        f.mem.write(GuestAddr(DATA + 0x100), &[0; 16]).unwrap();
+        assert_eq!(f.ret(42, [tcp, DATA + 0x100, 16, 0, 0, 0]), 0);
+    }
+    request(&mut f, 21, 5, &second);
+    let mut subnet = vec![2, 24, 0, 0];
+    subnet.extend(1000u32.to_le_bytes());
+    subnet.extend([8, 0, 2, 0, 10, 0, 0, 1]);
+    request(&mut f, 21, 5, &subnet);
+    let path = b"/proc/sys/net/ipv4/ip_nonlocal_bind\0";
+    f.mem.write(GuestAddr(DATA), path).unwrap();
+    let file = f.ret(257, [-100i64 as u64, DATA, 1, 0, 0, 0]);
+    f.mem.write(GuestAddr(DATA + 0x800), b"1\n").unwrap();
+    assert_eq!(f.ret(1, [file, DATA + 0x800, 2, 0, 0, 0]), 2);
+    at(&f, 2, 9);
+    let sent = f.ret(44, [six, DATA, 1, 0, DATA + 0x100, 28]);
+    let connected = f.ret(42, [six, DATA + 0x100, 28, 0, 0, 0]);
+    let then = f.ret(44, [six, DATA, 1, 0, 0, 0]);
     inet_address(&f, DATA + 0x100, [127, 0, 0, 1], listens);
     let stream = f.ret(42, [tcp, DATA + 0x100, 16, 0, 0, 0]);
     let heard = readable(&mut f, listener) & 1;
     let rows = [sent, connected, then, stream].map(|r| r as i64);
-    assert_eq!((rows, heard), ([-101, -101, -89, -101], 0));
+    assert_eq!((rows, heard), ([1, 0, 1, -115], 1));
 }
 /// A listener on an address its namespace does not have yet (`IP_FREEBIND`)
 /// is not reached before that comes, and is once it has.

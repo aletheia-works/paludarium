@@ -730,18 +730,24 @@ still follow 7.0 and are moving to master
   - From an address its namespace does not have
     ([`IP_FREEBIND`](./features#network)), a connection that waits is not
     sent again when the address comes: it still ends in `ETIMEDOUT`. A
-    datagram that waits for more (`MSG_MORE`, `UDP_CORK`) is checked as it
-    is pushed: if the socket is transparent no longer by then, the push is
-    `ENETUNREACH` and the datagram is lost. Once such a socket, bound with
-    port 0, has been disconnected twice, it has lost that address, and its
-    next connection goes from the loopback's and is answered. Such a
-    socket sends nothing out through a veth end (`ENETUNREACH`), where
-    Linux is expected to send for a transparent or an IPv6 one; that is not
-    compared. Nor are, for such a socket: a transparent one that sends to a
-    multicast group (`ENETUNREACH` here); one that sends into a route that
-    rejects (it gets the route's error here); the order of `ENETUNREACH`
-    and a control message's error; and `OutNoRoutes`, which that
-    `ENETUNREACH` does not count.
+    datagram to an IPv4 address that waits for more (`MSG_MORE`,
+    `UDP_CORK`) is checked as it is pushed: if the socket is transparent
+    no longer by then, the push is `ENETUNREACH` and the datagram is lost.
+    A disconnect keeps the address. A TCP socket bound with port 0 and
+    disconnected twice in a row loses its address with the disconnect
+    after its next connection, whatever it was bound to: a transparent
+    one's connection after that goes from the loopback's address and is
+    answered. Such a socket sends nothing
+    out through a veth end (`ENETUNREACH`), whatever its options are by
+    then, where Linux is expected to send for a transparent or an IPv6
+    one; that is not compared. Nor are, for such a socket: a transparent
+    one that sends to a multicast group (`ENETUNREACH` here); one that
+    sends into a route that rejects; the order of `ENETUNREACH` and a
+    control message's error; and `OutNoRoutes`, which that `ENETUNREACH`
+    does not count.
+  - A socket bound to an address that was there and is then taken away
+    from the namespace goes on as if it were there: it sends and connects from it
+    on the loopback. Linux 7.4 refuses each with `ENETUNREACH`.
   - A UDP socket reaches the DNS stub and the guest's own sockets on the
     loopback; a datagram to any other address is `ENETUNREACH`. One
     connected elsewhere to a peer the policy does not allow, or in

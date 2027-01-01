@@ -285,8 +285,9 @@ pub(crate) fn may_trace(tracer: &Landlock, tracee: &Landlock) -> bool {
         .is_none_or(|newest| tracee.inside(newest))
 }
 
-/// The directory that holds the file at the resolved path `path`, on the
-/// mount the file is on; `/` is its own.
+/// The directory that holds the file at the resolved path `path`: the one
+/// it is in, and for the root of a mount the one the mount is on; `/` is its
+/// own.
 pub(crate) fn parent(c: &Context<'_>, path: &Route) -> Route {
     Identity::of(c, &|_| None).parent(path)
 }
@@ -298,9 +299,9 @@ pub(crate) fn upwards(path: Route) -> impl Iterator<Item = Route> {
 }
 
 /// How a check names the object at a resolved path, and how it finds the
-/// directory that holds a place: the one the file is in, on the mount it is
-/// on, also below what covers that since (`Walks::holder`), and none for the
-/// root.
+/// directory that holds a place: the one the file is in, also below what
+/// covers that since (`Walks::holder`), for the root of a mount the one the
+/// mount is on, and none for the root.
 #[derive(Clone, Copy)]
 pub(crate) struct Identity<'a> {
     object: &'a dyn Fn(&Route) -> Option<Object>,
@@ -321,12 +322,23 @@ impl<'a> Identity<'a> {
     }
     /// `path` and the directories above it, up to the root.
     fn upwards(self, path: Route) -> impl Iterator<Item = Route> + 'a {
-        std::iter::successors(Some(path), move |at| self.files.fs().holder(at))
+        std::iter::successors(Some(path), move |at| self.holder(at))
     }
     /// The directory that holds `path`; the root is its own.
     fn parent(self, path: &Route) -> Route {
-        let held = self.files.fs().holder(path);
+        let held = self.holder(path);
         held.unwrap_or_else(|| Route::from_root("/"))
+    }
+    /// The directory that holds `at`, and none for the root. A place with no
+    /// start is held by what its text tells, with no look at the mounts: the
+    /// root for the empty path of a file that has none.
+    fn holder(self, at: &Route) -> Option<Route> {
+        if !at.keeps_start() {
+            return (*at != b"/").then(|| at.parent());
+        }
+        // Each step up has a shorter path, so the way up ends.
+        let held = self.files.fs().holder(at)?;
+        (held.len() < at.len()).then_some(held)
     }
 }
 

@@ -151,6 +151,12 @@ impl Route {
             self.start = Start::Root;
         }
     }
+    /// Whether it keeps the mount a walk started on, and is not one walked from
+    /// the root by its text.
+    #[must_use]
+    pub fn keeps_start(&self) -> bool {
+        matches!(self.start, Start::Mount { .. })
+    }
     /// The mount the walk starts on and its directory there, if not at the
     /// root.
     fn start(&self) -> Option<(&HeldMount, &[u8])> {
@@ -237,17 +243,19 @@ impl Walks {
     /// The directory that holds `place`, a path as [`Route::climb`] takes:
     /// unlike there, the one the file is in, also below what covers it. None
     /// for the root. Not for the root of a detached tree, which nothing holds:
-    /// this gives the machine's for it.
+    /// this gives the machine's for it. A place with no start is held by what
+    /// its text tells ([`Route::parent`]): the root for one that names no
+    /// directory, as the empty path of a file that has none.
     #[must_use]
     pub fn holder(&self, place: &Route) -> Option<Route> {
         if place.path == b"/" {
             return None;
         }
+        let Some((on, at)) = place.start() else {
+            return Some(place.parent());
+        };
         let mut above = place.clone();
         above.climb();
-        let Some((on, at)) = place.start() else {
-            return Some(above);
-        };
         if place.path == at {
             let held = self.0.above(on, at);
             return Some(held.map_or(above, |(on, above)| Route::on(on, above)));

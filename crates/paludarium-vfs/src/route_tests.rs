@@ -206,6 +206,12 @@ fn a_step_up_leaves_the_covered_directory_and_what_holds_a_file_does_not() {
     );
     let root = walks.holder(&above).unwrap();
     assert_eq!((root.shown(), walks.holder(&root)), (&b"/"[..], None));
+    // A path that names no directory, as the empty one of a file that has
+    // none, is held by the root.
+    for none in ["", "name"] {
+        let held = walks.holder(&Route::from_root(none)).unwrap();
+        assert_eq!(held.shown(), b"/", "{none:?}");
+    }
     // Out of a mount by its root, to the directory that one is in.
     let on = fs.held_mount(b"/a/dir", true).unwrap();
     let cover = Route::on(on, b"/a/dir".to_vec());

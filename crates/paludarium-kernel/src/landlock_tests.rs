@@ -655,6 +655,31 @@ fn a_way_that_the_walk_refuses_is_told_before_landlock() {
     assert_eq!(got, [ENOTDIR, ENOTDIR, ENOTDIR, ENOTDIR, ELOOP, ELOOP]);
 }
 
+/// A file of no path, as one that standard input holds, is asked of the root
+/// alone: a rule on the root allows it, and one on another directory does not.
+#[test]
+fn a_file_of_no_path_is_asked_of_the_root() {
+    use crate::files::file_identity;
+    use crate::landlock::{Identity, check_with};
+    use paludarium_vfs::Route;
+    for (rule, allowed) in [("/", true), ("/tmp", false)] {
+        let mut e = Env::new();
+        let ruleset = e.ruleset(&[READ]);
+        assert_eq!(e.beneath(ruleset, rule, READ), 0);
+        e.enforce(ruleset);
+        let files = &e.k.files;
+        // The file itself is one that no rule names.
+        let object = |p: &Route| match p.shown() {
+            b"" => Some((u64::MAX, 1)),
+            _ => file_identity(files, p),
+        };
+        let domain = &e.t.state.credentials.landlock;
+        let none = Route::from_root("");
+        let asked = check_with(domain, Identity::on(files, &object), &none, READ);
+        assert_eq!(asked.is_ok(), allowed, "{rule}");
+    }
+}
+
 /// A check goes up from a file by the directories that hold one another on
 /// its mount: for a place below what covers a directory above it since, the
 /// rule on that directory still counts, as it does for the file by its path

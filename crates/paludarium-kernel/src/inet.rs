@@ -1991,7 +1991,11 @@ impl Network {
             (IpAddr::V4(src), IpAddr::V4(group)) if group.is_multicast() => {
                 self.in_group4(index, src, group)
             }
-            (IpAddr::V6(src), IpAddr::V6(group)) => self.in_group6(index, src, group),
+            // `ip6_rcv_core`: `::1` comes in on the loopback alone.
+            (IpAddr::V6(src), IpAddr::V6(group)) => {
+                let strays = src.is_loopback() && index != crate::netdev::LOOPBACK_INDEX;
+                !strays && self.in_group6(index, src, group)
+            }
             _ => true,
         };
         if loops && joined {

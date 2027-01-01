@@ -5328,15 +5328,13 @@ impl InetSocket {
             || s.stream.as_ref().is_none_or(|stream| !stream.unheard())
     }
     /// Whether a read that has some bytes takes no more: an error waits,
-    /// which the next call is to find, or the input is over and read.
-    fn spent(&self) -> bool {
-        let s = self.lock();
-        let Some(stream) = s.stream.as_ref() else {
-            return true;
-        };
+    /// which the next call is to find, the urgent mark is next, or the input
+    /// is over and read.
+    fn spent(s: &State, stream: &Stream) -> bool {
         let ready = stream.readiness();
         s.error.is_some()
             || ready.failed
+            || Self::joined(s).is_some_and(|(link, side)| link.urgent_state(side).2 == Some(0))
             || (stream.queued().0 == 0 && (s.read_shut || ready.read_closed))
     }
     /// `SO_PEEK_OFF`, as it is between two receives.
@@ -5384,7 +5382,7 @@ impl InetSocket {
         let to = match take {
             _ if at < 0 => return,
             Take::Look | Take::On(_) => at.saturating_add(count),
-            Take::Away => at.saturating_sub(count).max(0),
+            Take::Away | Take::More => at.saturating_sub(count).max(0),
             Take::Spliced | Take::Ahead => return,
         };
         self.peek_offset.store(to, Ordering::SeqCst);
@@ -5422,7 +5420,7 @@ impl InetSocket {
     /// `tcp_recvmsg`; a socket never connected is `ENOTCONN`. Whether the
     /// call `waits` matters to a UDP socket shut down for reading, and how
     /// many bytes of `buf` there is `room` to copy out to a UDP socket's
-    /// counters and to `SO_PEEK_OFF`.
+    /// counters, to `SO_PEEK_OFF` and to [`Take::More`].
     fn receive(
         &self,
         buf: &mut Target<'_>,
@@ -5453,6 +5451,9 @@ impl InetSocket {
         {
             return Ok(Received::bytes(0));
         }
+        if take == Take::More && Self::spent(&s, &stream) {
+            return Ok(Received::bytes(0));
+        }
         let ends = !peek && buf.len() > 0;
         let queued = stream.queued().0.saturating_sub(from);
         if s.read_shut && queued == 0 {
@@ -5460,7 +5461,17 @@ impl InetSocket {
             return Ok(Received::bytes(0));
         }
         // At least a byte, so that nothing queued yet still waits.
-        let buf = buf.sized(queued.max(1))?;
+        let mut buf = buf.sized(queued.max(1))?;
+        if take == Take::More && room < buf.len() {
+            let ahead = match Self::joined(&s) {
+                Some((link, side)) => link.read(side, &stream, buf, (Some(0), inline))?.0,
+                None => stream.peek_from(0, buf)?.0,
+            };
+            if ahead > room {
+                return Ok(Received::bytes(0));
+            }
+            buf = &mut buf[..ahead];
+        }
         let read = match Self::joined(&s) {
             Some((link, side)) => link.read(side, &stream, buf, (peek.then_some(from), inline)),
             None if peek => stream
@@ -5490,7 +5501,7 @@ impl InetSocket {
             }
             Err(e) if e == Errno::EAGAIN => Err(e),
             // The error is for the call after one that has bytes.
-            Err(_) if matches!(take, Take::On(_)) => Ok(Received::bytes(0)),
+            Err(_) if matches!(take, Take::On(_) | Take::More) => Ok(Received::bytes(0)),
             Err(_) => match s.take_error() {
                 Some(error) => Err(error),
                 None => Ok(Received::bytes(0)),
@@ -5521,6 +5532,16 @@ impl InetSocket {
             urgent: true,
             ..Received::bytes(count)
         })
+    }
+    /// A `send` of `bytes` with `MSG_OOB`, from where no task calls.
+    #[cfg(test)]
+    pub(crate) fn send_urgent(&self, bytes: &[u8]) -> Result<usize, Errno> {
+        let push = Push {
+            urgent: true,
+            ..Push::default()
+        };
+        self.send_ended(bytes, None, (push, None), (0, 0))
+            .map(|(n, _)| n)
     }
     /// Whether the next read is at the urgent mark, for `SIOCATMARK`.
     pub(crate) fn at_mark(&self) -> bool {
@@ -12318,6 +12339,16 @@ impl Target<'_> {
             Target::Grow(_, cap) => *cap,
         }
     }
+    /// This one with room for `count` bytes at most.
+    fn first(&mut self, count: usize) -> Target<'_> {
+        match self {
+            Target::Slice(buf) => {
+                let count = count.min(buf.len());
+                Target::Slice(&mut buf[..count])
+            }
+            Target::Grow(buf, cap) => Target::Grow(buf, count.min(*cap)),
+        }
+    }
     /// The buffer for a receive of `available` bytes at most: all of the
     /// caller's, or a grown one of that many, within the cap; `ENOMEM` when
     /// there is no memory for that.
@@ -12341,6 +12372,9 @@ impl Target<'_> {
 enum Take {
     /// Takes it, and `SO_PEEK_OFF` moves back.
     Away,
+    /// Takes it for a read that has some bytes: nothing where it ends with
+    /// those ([`InetSocket::spent`]), nor what it cannot copy out whole.
+    More,
     /// Takes it as a splice does.
     Spliced,
     /// Leaves it, starting from `SO_PEEK_OFF`, which moves on: `MSG_PEEK`.
@@ -12391,7 +12425,9 @@ pub(crate) fn splice(
 /// ([`InetSocket::receive_datagram`]), but a peek leaves it. Stream data
 /// that runs past it stays, as `tcp_recvmsg_locked` takes an skb only once
 /// it is copied; the received data counts here as one skb, as loopback's
-/// small segments coalesce. A stream read takes at most `room` bytes. Gives
+/// small segments coalesce. A stream read takes at most `room` bytes; one
+/// that goes on for more ends with what it has where the rest runs past it.
+/// Gives
 /// whether the copy faults, when the call gives `EFAULT` after the bytes up
 /// to the fault ([`fault_copied`]).
 /// It takes at most `len` bytes, into `buf` grown to what it takes
@@ -12426,7 +12462,7 @@ fn receive_in_part(
     if socket.datagram || peek {
         return Ok((received, false));
     }
-    let mut target = Target::Grow(buf, room);
+    let mut target = Target::Grow(buf, len);
     let how = (take, room);
     Ok((receive(c, file, socket, &mut target, flags, how)?, false))
 }
@@ -12540,8 +12576,8 @@ fn wait_marked<T>(
 /// above 1, as `tcp_recvmsg` does: it goes on until it has `target` bytes,
 /// the mark or the buffer's length, or with `MSG_WAITALL` the buffer's
 /// length, unless the input ends, it reaches the urgent mark, an error
-/// waits, its time is up or it does not wait. An error that comes once it
-/// has bytes stays for the next call.
+/// waits, what comes runs past `room`, its time is up or it does not wait.
+/// An error that comes once it has bytes stays for the next call.
 fn receive_marked(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -12551,10 +12587,9 @@ fn receive_marked(
     (dontwait, wait): (bool, crate::sockets::Wait),
 ) -> Result<Received, Errno> {
     let waits = !dontwait && !socket.nonblocking();
-    let how = (Take::Away, false);
     let wait = (dontwait, wait);
     let mut received = wait_marked(c, file, socket, wait, || {
-        socket.receive(buf, how, waits, room)
+        socket.receive(&mut buf.first(room), (Take::Away, false), waits, room)
     })?;
     // One buffer for the rest, grown again on each turn.
     let mut more_bytes = Vec::new();
@@ -12563,14 +12598,12 @@ fn receive_marked(
             Target::Slice(buf) => Target::Slice(&mut buf[received.count..]),
             Target::Grow(_, cap) => Target::Grow(&mut more_bytes, *cap - received.count),
         };
+        let room = room.saturating_sub(received.count);
         let more = wait_marked(c, file, socket, wait, || {
-            if socket.spent() {
-                return Ok(None);
-            }
-            socket.receive(&mut rest, how, waits, room).map(Some)
+            socket.receive(&mut rest, (Take::More, false), waits, room)
         });
         match more {
-            Ok(Some(more)) if more.count > 0 => {
+            Ok(more) if more.count > 0 => {
                 if let Target::Grow(buf, _) = buf {
                     join_rest(
                         buf,
@@ -12593,7 +12626,7 @@ fn receive_marked(
 /// input ends or the read reaches the urgent mark, a peek too
 /// ([`InetSocket::peeked_all`]), and `MSG_OOB` takes the urgent byte (UDP
 /// ignores it, as Linux's `udp_recvmsg`). `room` is
-/// [`InetSocket::receive`]'s. A peek for all whose further bytes run past
+/// [`InetSocket::receive`]'s. A receive for all whose further bytes run past
 /// it ends with those before them.
 fn receive(
     c: &mut Context<'_>,
@@ -12623,7 +12656,11 @@ fn receive(
         }
     }
     let mut received = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-        socket.receive(buf, how, waits, room)
+        if take == Take::Away && !socket.datagram {
+            socket.receive(&mut buf.first(room), how, waits, room)
+        } else {
+            socket.receive(buf, how, waits, room)
+        }
     })?;
     if socket.datagram || flags & MSG_WAITALL == 0 || take == Take::Ahead {
         return Ok(received);
@@ -12646,7 +12683,7 @@ fn receive(
             })
         } else {
             crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-                socket.receive(&mut rest, (take, false), waits, room)
+                socket.receive(&mut rest, (Take::More, false), waits, room)
             })
         };
         match more {

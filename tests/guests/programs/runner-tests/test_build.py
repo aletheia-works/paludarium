@@ -57,6 +57,15 @@ def elf():
     return data
 
 
+def locking(advisories, note):
+    """A Cargo.lock that locks the crate versions `advisories` name."""
+    crates = sorted({advisory["crate"] for advisory in advisories})
+    packages = "".join(
+        '\n[[package]]\nname = "{}"\nversion = "{}"\n'.format(*crate.split("@")) for crate in crates
+    )
+    return f"version = 4 # {note}\n{packages}"
+
+
 class BuildIntegration(unittest.TestCase):
     def setUp(self):
         self.directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -69,6 +78,10 @@ class BuildIntegration(unittest.TestCase):
         (self.ripgrep / "Cargo.lock").write_text("version = 4 # ripgrep\n")
         (self.ripgrep / "Cargo.toml").write_text('[package]\nname="ripgrep"\nversion="1.0.0"\n')
         self.lock = evidence.json_source_lock()
+        for name, key in (("aube", "guest"), ("ripgrep", "ripgrep")):
+            (self.directory / "source" / name / "Cargo.lock").write_text(
+                locking(self.lock[f"{key}_advisory_exceptions"], name)
+            )
         self.lock["aube"] = dict(
             self.lock["aube"], lock_sha256=evidence.digest(self.upstream / "Cargo.lock")
         )
@@ -77,14 +90,18 @@ class BuildIntegration(unittest.TestCase):
         )
         self.coreutils = self.directory / "source/coreutils"
         self.coreutils.mkdir(parents=True)
-        (self.coreutils / "Cargo.lock").write_text("version = 4 # coreutils\n")
+        (self.coreutils / "Cargo.lock").write_text(
+            locking(self.lock["coreutils_advisory_exceptions"], "coreutils")
+        )
         (self.coreutils / "Cargo.toml").write_text('[package]\nname="coreutils"\nversion="1.0.0"\n')
         self.lock["coreutils"] = dict(
             self.lock["coreutils"], lock_sha256=evidence.digest(self.coreutils / "Cargo.lock")
         )
         self.brush = self.directory / "source/brush"
         self.brush.mkdir(parents=True)
-        (self.brush / "Cargo.lock").write_text("version = 4 # brush\n")
+        (self.brush / "Cargo.lock").write_text(
+            locking(self.lock["brush_advisory_exceptions"], "brush")
+        )
         (self.brush / "Cargo.toml").write_text('[package]\nname="brush"\nversion="1.0.0"\n')
         self.lock["brush"] = dict(
             self.lock["brush"], lock_sha256=evidence.digest(self.brush / "Cargo.lock")
@@ -167,7 +184,7 @@ class BuildIntegration(unittest.TestCase):
     def test_successful_build_receipt_validates(self):
         receipt, commands = self.run_build()
         self.assertEqual(receipt["exit"], 0)
-        evidence.validate(self.directory, receipt)
+        evidence.validate(self.directory, receipt, self.lock)
         self.assertEqual(
             receipt["binaries"]["aube"]["lock_sha256"], self.lock["aube"]["lock_sha256"]
         )
@@ -284,6 +301,63 @@ class BuildIntegration(unittest.TestCase):
         self.assertEqual(receipt["exit"], 1)
         self.assertNotIn("aube", receipt["audits"])
         self.assertEqual(receipt["binaries"], {})
+
+    def test_exception_for_a_version_the_guest_does_not_lock_stops_the_build(self):
+        # An exception is for the crate version it names, and for no other.
+        for name, source in (
+            ("ripgrep", self.ripgrep),
+            ("coreutils", self.coreutils),
+            ("brush", self.brush),
+        ):
+            with self.subTest(guest=name):
+                kept = (source / "Cargo.lock").read_text()
+                advisory = self.lock[f"{name}_advisory_exceptions"][-1]
+                crate, version = advisory["crate"].split("@")
+                moved = kept.replace(
+                    f'name = "{crate}"\nversion = "{version}"',
+                    f'name = "{crate}"\nversion = "{version}9"',
+                )
+                self.assertNotEqual(moved, kept)
+                (source / "Cargo.lock").write_text(moved)
+                self.lock[name] = dict(
+                    self.lock[name], lock_sha256=evidence.digest(source / "Cargo.lock")
+                )
+                with self.assertRaisesRegex(ValueError, "which is not locked"):
+                    self.run_build()
+                receipt = self.receipt()
+                self.assertEqual(receipt["exit"], 1)
+                self.assertIn(advisory["crate"], receipt["error"])
+                self.assertEqual(receipt["audits"], {})
+                self.assertEqual(receipt["binaries"], {})
+                (source / "Cargo.lock").write_text(kept)
+                self.lock[name] = dict(
+                    self.lock[name], lock_sha256=evidence.digest(source / "Cargo.lock")
+                )
+
+    def test_receipt_of_other_guests_than_the_fixed_ones_is_refused(self):
+        receipt, _ = self.run_build()
+        evidence.validate(self.directory, receipt, self.lock)
+        # Against the checkout's own source-lock.json the fixture's lock
+        # hashes are not the fixed ones.
+        with self.assertRaisesRegex(ValueError, "fixed guests"):
+            evidence.validate(self.directory, receipt)
+        for key in ("toolchain", "target", "aube", "ripgrep", "coreutils", "brush"):
+            with self.subTest(key=key):
+                kept = receipt[key]
+                receipt[key] = (
+                    dict(kept, revision="0" * 40) if isinstance(kept, dict) else kept + "-other"
+                )
+                with self.assertRaisesRegex(ValueError, "fixed guests"):
+                    evidence.validate(self.directory, receipt, self.lock)
+                receipt[key] = kept
+        for name in ("aube", "ripgrep", "coreutils", "brush"):
+            with self.subTest(binary=name):
+                kept = receipt["binaries"][name]["lock_sha256"]
+                receipt["binaries"][name]["lock_sha256"] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "fixed guests"):
+                    evidence.validate(self.directory, receipt, self.lock)
+                receipt["binaries"][name]["lock_sha256"] = kept
+        evidence.validate(self.directory, receipt, self.lock)
 
     def test_source_mutation_invalidates_success(self):
         with self.assertRaises(ValueError):

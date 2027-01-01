@@ -183,6 +183,22 @@ def advisory_ignore(advisories):
     return f'unused-ignored-advisory = "deny"\nignore = [\n{entries}]\n'.encode()
 
 
+def exceptions_locked(cargo_lock, advisories):
+    """Refuse an exception of `advisories` for a crate version that
+    `cargo_lock`, the text of the guest's Cargo.lock, does not lock. An entry
+    with an advisory's id is ignored by that id, for every version the advisory
+    is about, so the version it was allowed for is checked here."""
+    import tomllib
+
+    locked = {
+        f"{package['name']}@{package['version']}"
+        for package in tomllib.loads(cargo_lock).get("package", [])
+    }
+    for advisory in advisories:
+        if advisory["crate"] not in locked:
+            raise ValueError(f"advisory exception for {advisory['crate']}, which is not locked")
+
+
 def guest_policy(root_bytes, exceptions, advisories):
     """The root policy with the approved guest exceptions, and nothing else."""
     if exceptions != LICENSE_EXCEPTIONS:
@@ -349,7 +365,9 @@ def static_elf(data):
     return True
 
 
-def validate(directory, receipt):
+def validate(directory, receipt, lock=None):
+    """Check the guests in `directory` against their receipt, and the receipt
+    against `lock`: source-lock.json of this checkout unless one is given."""
     if receipt["exit"] != 0 or not receipt["source_unchanged"]:
         raise ValueError("build failure or modified upstream source")
     for name in GUESTS:
@@ -357,6 +375,14 @@ def validate(directory, receipt):
         if digest(binary) != receipt["binaries"][name]["sha256"]:
             raise ValueError("binary hash differs")
         static_elf(binary.read_bytes())
+    # The receipt comes with the binaries; what the guests are fixed to is in
+    # the checkout.
+    lock = json_source_lock() if lock is None else lock
+    fixed = [name for name in GUESTS if name in lock]
+    if any(receipt[key] != lock[key] for key in ("toolchain", "target", *fixed)) or any(
+        receipt["binaries"][name]["lock_sha256"] != lock[name]["lock_sha256"] for name in fixed
+    ):
+        raise ValueError("the receipt is not of the fixed guests")
     root_bytes = (pathlib.Path(__file__).resolve().parents[3] / "deny.toml").read_bytes()
     policy_receipt_valid(directory, receipt, root_bytes)
 

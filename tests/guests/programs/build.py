@@ -16,6 +16,7 @@ from evidence import (
     brush_policy,
     coreutils_policy,
     digest,
+    exceptions_locked,
     guest_policy,
     license_file_name,
     record_source_after,
@@ -137,15 +138,21 @@ def build(directory):
         fetch(source, "aube", "aubepkg/aube", lock["aube"]["revision"], directory)
         if digest(upstream / "Cargo.lock") != lock["aube"]["lock_sha256"]:
             raise ValueError("fixed aube Cargo.lock mismatch")
+        exceptions_locked((upstream / "Cargo.lock").read_text(), lock["guest_advisory_exceptions"])
         fetch(source, "ripgrep", "BurntSushi/ripgrep", lock["ripgrep"]["revision"], directory)
         if digest(ripgrep / "Cargo.lock") != lock["ripgrep"]["lock_sha256"]:
             raise ValueError("fixed ripgrep Cargo.lock mismatch")
+        exceptions_locked((ripgrep / "Cargo.lock").read_text(), lock["ripgrep_advisory_exceptions"])
         fetch(source, "coreutils", "uutils/coreutils", lock["coreutils"]["revision"], directory)
         if digest(coreutils / "Cargo.lock") != lock["coreutils"]["lock_sha256"]:
             raise ValueError("fixed coreutils Cargo.lock mismatch")
+        exceptions_locked(
+            (coreutils / "Cargo.lock").read_text(), lock["coreutils_advisory_exceptions"]
+        )
         fetch(source, "brush", "reubeno/brush", lock["brush"]["revision"], directory)
         if digest(brush / "Cargo.lock") != lock["brush"]["lock_sha256"]:
             raise ValueError("fixed brush Cargo.lock mismatch")
+        exceptions_locked((brush / "Cargo.lock").read_text(), lock["brush_advisory_exceptions"])
         receipt["source_before"] = snapshot(upstream)
         receipt["ripgrep_source_before"] = snapshot(ripgrep)
         receipt["coreutils_source_before"] = snapshot(coreutils)

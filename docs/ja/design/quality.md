@@ -387,10 +387,13 @@ ripgrep、coreutils、brush が、yank された `serde`、`serde_core`、`serde
 RUSTSEC-2026-0659）を認めています。coreutils は、tokio を通して固定している yank された
 `pin-project-lite` 0.2.17 も、brush は yank された `pin-project-lite` 0.2.18 も認めています。
 それぞれ ignore の項目に理由を書いています。どのクレートにも当たらなくなった例外は、
-監査を失敗させます。そのため、リリースの `Cargo.lock` にそのクレートがなくなったら、
+監査を失敗させます。例外が名前を挙げたクレートの版そのものをゲストの `Cargo.lock` が
+固定していなければ、ビルドは監査の前に止まります。そのため、リリースの `Cargo.lock` にそのクレートがなくなったら、
 毎週の更新（`scripts/bump-pins.py`）が同じプルリクエストで例外を外します。例外はすべて
 `tests/guests/programs/evidence.py` に並んでいて、`source-lock.json` はクレートの版まで
-書いて例外を挙げています。
+書いて例外を挙げています。ビルドしたゲストを受け取るジョブは、ゲストをビルドの記録と照らし、
+その記録を自分のチェックアウトの `source-lock.json` と照らします。照らすのは、ツールチェーン、
+ターゲット、それぞれのゲストのリビジョンと `Cargo.lock` のハッシュです。
 
 ## 公開の前の受け入れの確かめ
 

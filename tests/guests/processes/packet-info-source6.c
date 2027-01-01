@@ -193,6 +193,32 @@ static void row(const char *what, int s, const char *to, int scope, int device, 
     printf("\n");
 }
 
+/* Two in one send: each is looked at in turn, and what the second leaves out
+   is the first's. */
+static void twice(int s, int device, const char *source, int then, const char *other) {
+    union {
+        char bytes[2 * CMSG_SPACE(sizeof(struct in6_pktinfo))];
+        struct cmsghdr align;
+    } control = {0};
+    struct in6_pktinfo info[2] = {{.ipi6_ifindex = (unsigned)device}, {.ipi6_ifindex = (unsigned)then}};
+    struct sockaddr_in6 a = at("2001:db8:1::9", 5000, 0);
+    struct iovec v = {"abc", 3};
+    struct msghdr m = {.msg_name = &a, .msg_namelen = sizeof a, .msg_iov = &v, .msg_iovlen = 1,
+                       .msg_control = &control, .msg_controllen = sizeof control};
+    need(inet_pton(AF_INET6, source, &info[0].ipi6_addr) - 1, source);
+    need(inet_pton(AF_INET6, other, &info[1].ipi6_addr) - 1, other);
+    for (int i = 0; i < 2; i++) {
+        struct cmsghdr *c = (struct cmsghdr *)(control.bytes + i * CMSG_SPACE(sizeof *info));
+        *c = (struct cmsghdr){
+            .cmsg_len = CMSG_LEN(sizeof *info), .cmsg_level = IPPROTO_IPV6, .cmsg_type = IPV6_PKTINFO};
+        memcpy(CMSG_DATA(c), &info[i], sizeof *info);
+    }
+    long n = sendmsg(s, &m, 0);
+    printf("from %s by %d, then %s by %d: %ld,", source, device, other, then, n < 0 ? -errno : n);
+    came("there", there, n < 0 ? 0 : 50);
+    printf("\n");
+}
+
 /* What the sender, which is bound to no device, is told of a port there is
    nothing at: the answer comes back by the other side's route to the source. */
 static void refusal(int s, int device, const char *source) {
@@ -267,6 +293,22 @@ int main(void) {
         for (unsigned d = 0; d < 4; d++)
             if (d != 1) refusal(told, devices[d], ours[f]);
     close(told);
+    /* One with an address hears of what it sent from that alone. */
+    told = (int)need(socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0), "a sender");
+    struct sockaddr_in6 second = at("2001:db8:1::2", 0, 0);
+    need(bind(told, (struct sockaddr *)&second, sizeof second), "bind");
+    set(told, IPPROTO_IPV6, IPV6_RECVERR, 1);
+    refusal(told, 0, "::");
+    refusal(told, 0, "2001:db8:1::1");
+    refusal(told, 0, "2001:db8:1::2");
+    close(told);
+
+    static const struct {
+        int device;
+        const char *source;
+    } names[] = {{0, "::"}, {1000, "::"}, {1002, "::"}, {0, "2001:db8:1::1"}, {1000, "2001:db8:1::2"}, {0, "9::9"}, {77, "::"}};
+    for (unsigned a = 0; a < COUNT(names); a++)
+        for (unsigned b = 0; b < COUNT(names); b++) twice(s, names[a].device, names[a].source, names[b].device, names[b].source);
 
     /* Sockets that have an address, a peer or a device of their own. */
     static const struct {
@@ -307,6 +349,8 @@ int main(void) {
     }
     set(s, IPPROTO_IPV6, 75 /* IPV6_TRANSPARENT */, 1);
     row("transparent", s, "::1", 0, 0, "2001:db8:9::9");
+    row("transparent", s, "::1", 0, 0, "::ffff:127.0.0.1");
+    row("transparent", s, "::1", 0, 0, "::ffff:9.9.9.9");
     puts("end");
     return 0;
 }

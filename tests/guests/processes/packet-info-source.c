@@ -21,7 +21,7 @@
 #include <unistd.h>
 
 #define COUNT(a) (sizeof(a) / sizeof *(a))
-enum { NEWLINK = 16, NEWADDR = 20, REQUEST_ACK_CREATE_EXCL = 0x605 };
+enum { NEWLINK = 16, NEWADDR = 20, DELADDR = 21, NEWROUTE = 24, REQUEST_ACK_CREATE_EXCL = 0x605 };
 
 static long need(long r, const char *what) {
     if (r >= 0) return r;
@@ -78,6 +78,24 @@ static void address(int s, int index, int bits, const char *local, const char *p
     }
     if (label) put(3 /* IFA_LABEL */, label, strlen(label) + 1);
     ask_netlink(s, local);
+}
+
+static void address_goes(int s, int index, int bits, const char *local) {
+    unsigned char fixed[8] = {AF_INET, (unsigned char)bits};
+    struct in_addr a;
+    memcpy(fixed + 4, &index, 4);
+    begin(DELADDR, fixed, sizeof fixed);
+    message.flags = 5 /* NLM_F_REQUEST, NLM_F_ACK */;
+    need(inet_pton(AF_INET, local, &a) - 1, local);
+    put(2 /* IFA_LOCAL */, &a, 4);
+    ask_netlink(s, local);
+}
+/* A default route out through the device `index`. */
+static void default_route(int s, int index) {
+    static const unsigned char fixed[12] = {AF_INET, 0, 0, 0, 254, 3, 253, 1};
+    begin(NEWROUTE, fixed, sizeof fixed);
+    put(4 /* RTA_OIF */, &index, 4);
+    ask_netlink(s, "a route");
 }
 
 /* A veth pair, `name` of index `index` and `other` of `index` + 1 in the
@@ -196,13 +214,13 @@ static void row(const char *what, int s, const char *to, int device, const char 
 
 /* What the sender, which is bound to no device, is told of a port there is
    nothing at: the answer comes back by the other side's route to the source. */
-static void refusal(int s, int device, const char *source) {
+static void refusal(int s, const char *to, int device, const char *source) {
     struct pollfd p = {s, 0, 0};
     char bytes[64];
     port = 5001;
-    long n = give(s, "10.0.0.9", device, source, "0.0.0.0");
+    long n = give(s, to, device, source, "0.0.0.0");
     port = 5000;
-    printf("refused, from %s by %d: %ld", source, device, n);
+    printf("refused by %s, from %s by %d: %ld", to, source, device, n);
     int woken = poll(&p, 1, 200);
     struct iovec v = {bytes, sizeof bytes};
     struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
@@ -265,8 +283,22 @@ int main(void) {
     static const char *const ours[] = {"0.0.0.0", "10.0.0.2", "11.0.0.1"};
     for (unsigned f = 0; f < COUNT(ours); f++)
         for (unsigned d = 0; d < 4; d++)
-            if (d != 1) refusal(told, devices[d], ours[f]);
+            if (d != 1) refusal(told, "10.0.0.9", devices[d], ours[f]);
     close(told);
+    /* One with an address hears of what it sent from that alone. */
+    static const char *const ends[][3] = {{"10.0.0.2", "10.0.0.9", "10.0.0.1"}, {"127.0.0.1", "127.0.0.1", "127.0.0.2"}};
+    for (unsigned e = 0; e < COUNT(ends); e++)
+        for (int connects = 0; connects < 2; connects++) {
+            struct sockaddr_in a = at(ends[e][0], 0), closed = at(ends[e][1], 5001);
+            told = (int)need(socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), "a sender");
+            need(bind(told, (struct sockaddr *)&a, sizeof a), "bind");
+            if (!connects) set(told, IPPROTO_IP, IP_RECVERR, 1);
+            if (connects) need(connect(told, (struct sockaddr *)&closed, sizeof closed), "connect");
+            refusal(told, ends[e][1], 0, "0.0.0.0");
+            refusal(told, ends[e][1], 0, ends[e][2]);
+            refusal(told, ends[e][1], 0, ends[e][0]);
+            close(told);
+        }
 
     /* Sockets that have an address, a peer or a device of their own. */
     static const struct {
@@ -314,6 +346,16 @@ int main(void) {
         close(of);
     }
 
+    /* One whose source goes as it waits. */
+    address(netlink, 1000, 24, "10.0.0.3", NULL, "10.0.0.255", NULL);
+    set(s, IPPROTO_UDP, 1, 1);
+    long waits = give(s, "10.0.0.9", 0, "10.0.0.3", "0.0.0.0");
+    address_goes(netlink, 1000, 24, "10.0.0.3");
+    printf("its source goes: %ld %d,", waits, setsockopt(s, IPPROTO_UDP, 1, &(int){0}, sizeof(int)) ? errno : 0);
+    came("there", there, 50);
+    printf("\n");
+    row("after it", s, "10.0.0.9", 0, "10.0.0.3");
+
     /* A device that is down, and a transparent socket's source. */
     struct ifreq down = {.ifr_name = "two"};
     need(ioctl(s, SIOCGIFFLAGS, &down), "two");
@@ -323,6 +365,17 @@ int main(void) {
     set(s, IPPROTO_IP, IP_TRANSPARENT, 1);
     row("transparent", s, "127.0.0.1", 0, "9.9.9.9");
     row("transparent", s, "127.0.0.1", 0, "224.0.0.7");
+
+    /* From no address, which the default route there says nothing of. */
+    up("two");
+    need(setns(peers, CLONE_NEWNET), "there");
+    default_route(theirs, 1001);
+    need(setns(own, CLONE_NEWNET), "back");
+    address_goes(netlink, 1000, 24, "10.0.0.2");
+    address_goes(netlink, 1000, 24, "10.0.0.1");
+    address_goes(netlink, 1002, 24, "11.0.0.1");
+    address_goes(netlink, 1, 32, "12.0.0.1");
+    row("from none", s, "255.255.255.255", 1002, "0.0.0.0");
     puts("end");
     return 0;
 }

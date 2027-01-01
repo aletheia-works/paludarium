@@ -1503,7 +1503,8 @@ impl Network {
     /// (`fib_compute_spec_dst`): `to` itself when it is one of the
     /// namespace's own addresses, or the loopback took it as one (`own`),
     /// else, for a broadcast or a group, the source of the route back to
-    /// `from`, or where none goes the device's address; 0.0.0.0 for none.
+    /// `from`, or where none goes, or from an address of 0.0.0.0/8, the
+    /// device's address; 0.0.0.0 for none.
     fn answering(
         &self,
         from: Ipv4Addr,
@@ -1521,10 +1522,15 @@ impl Network {
             return to;
         }
         let order = self.devices().order();
+        let zero = from.octets()[0] == 0;
         match addresses.lookup4(from) {
-            Ok(route) => addresses.source4(&route, from, &order),
-            Err(_) => {
-                let scope = crate::interface::SCOPE_UNIVERSE;
+            Ok(route) if !zero => addresses.source4(&route, from, &order),
+            _ => {
+                let scope = if zero {
+                    crate::interface::SCOPE_LINK
+                } else {
+                    crate::interface::SCOPE_UNIVERSE
+                };
                 addresses.select4(iif.cast_signed(), Some(from), scope, &order)
             }
         }
@@ -4918,8 +4924,9 @@ impl InetSocket {
     }
     /// ICMP's destination unreachable error `which` for the datagram of
     /// `bytes` this socket sent to `to`, which comes back in on `device`
-    /// (`__udp4_lib_err`, `__udp6_lib_err`). A socket connected elsewhere
-    /// is not the one it finds. One that asked for the errors of the
+    /// (`__udp4_lib_err`, `__udp6_lib_err`). A socket connected elsewhere,
+    /// or bound to another address than the datagram named as its source, is
+    /// not the one it finds. One that asked for the errors of the
     /// packet's family (`IP_RECVERR`, `IPV6_RECVERR`) queues it, with as
     /// much of the payload as the error holds, and takes it as its pending
     /// error; else only a socket connected there takes it, and only the
@@ -4934,7 +4941,8 @@ impl InetSocket {
         let options = *self.options();
         let mut s = self.lock();
         let to_peer = s.peer == Some(to);
-        if s.peer.is_some() && !to_peer {
+        let own = s.source().map(plain).filter(|ip| !ip.is_unspecified());
+        if s.peer.is_some() && !to_peer || own.is_some_and(|ip| ip != packet.to) {
             self.network.mib.icmp_unheard(plain(to.ip()).is_ipv6(), 1);
             return;
         }
@@ -6825,7 +6833,10 @@ impl InetSocket {
             if bytes.len() > 65_535 {
                 return Err(EMSGSIZE);
             }
-            self.routed(plain_to, self.named_source(ip, &options))?;
+            // One that waited was checked as its first part came.
+            if !matches!(step, Step::Push(..)) {
+                self.routed(plain_to, self.named_source(ip, &options))?;
+            }
             if device != 0 {
                 if !self.network.has_device(device) {
                     return Err(ENODEV);

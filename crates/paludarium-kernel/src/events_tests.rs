@@ -5953,8 +5953,8 @@ fn an_ipv4_mapped_source_reaches_ipv4_alone() {
     }
 }
 /// An IPv6 socket bound to an IPv4-mapped multicast or broadcast address,
-/// which every namespace takes, is not bound elsewhere: what it connects to
-/// answers it.
+/// which every namespace takes, connects to no IPv6 address, as from any
+/// other IPv4-mapped one (`ip6_dst_lookup_tail`).
 #[test]
 fn a_group_or_broadcast_address_is_not_elsewhere() {
     let mut f = network_fixture(&[]);
@@ -5974,8 +5974,9 @@ fn a_group_or_broadcast_address_is_not_elsewhere() {
         let bound = f.ret(49, [client, DATA + 0x100, 28, 0, 0, 0]);
         assert_eq!(bound, 0, "{last:?}");
         loopback6(&f, DATA + 0x100, 10, port);
-        f.ret(42, [client, DATA + 0x100, 28, 0, 0, 0]);
-        assert_eq!(readable(&mut f, listener) & 1, 1, "{last:?}");
+        let connected = f.ret(42, [client, DATA + 0x100, 28, 0, 0, 0]);
+        assert_eq!(connected, Errno(97).to_syscall_return(), "{last:?}");
+        assert_eq!(readable(&mut f, listener) & 1, 0, "{last:?}");
     }
 }
 /// From an address its namespace does not have, a socket sends nothing out

@@ -26,7 +26,8 @@ static const char *name(const void *p) {
 }
 static void print(const char *what, int r, const stack_t *s) {
     char line[200];
-    int n = snprintf(line, sizeof line, "%s: %s, sp %s size %zx flags %x\n", what, r ? strerror(errno) : "0", name(s->ss_sp), s->ss_size, s->ss_flags);
+    const char *error = r ? strerror(errno) : "0", *where = name(s->ss_sp);
+    int n = snprintf(line, sizeof line, "%s: %s, sp %s size %zx flags %x\n", what, error, where, s->ss_size, s->ss_flags);
     if (write(1, line, n) != n) _exit(9);
 }
 static void show(const char *what) { stack_t s = {0}; errno = 0; int r = syscall(SYS_sigaltstack, 0, &s); print(what, r, &s); }

@@ -655,8 +655,8 @@ kernel.
   `<directory>/#<inode> (deleted)`. `linkat` gives it a name with
   `AT_EMPTY_PATH`, or through that link with `AT_SYMLINK_FOLLOW`, unless it
   was made with `O_EXCL` or its name was removed again (`ENOENT`), once
-  Landlock lets the thread make such a file in the new directory, then that
-  directory's permissions, then the file's own flags allow it. With
+  Landlock lets the thread link a file of the directory it was made in to the
+  new one, then that directory's permissions, then the file's own flags allow it. With
   `AT_EMPTY_PATH` a descriptor opened with other credentials than the
   thread's now, by a parent before `fork` or before the thread changed
   them, links only with `CAP_DAC_READ_SEARCH` (`ENOENT`), as Linux compares

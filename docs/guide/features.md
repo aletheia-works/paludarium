@@ -9540,8 +9540,8 @@ kernel.
     `PACKET_BROADCAST` or `PACKET_LOOPBACK`; `ifindex` and
     `ingress_ifindex` the loopback's (1) or the veth end it came in on;
     `priority` and `mark` the sender's `SO_PRIORITY` and `SO_MARK`, or what
-    its `sendmsg` gave, or 0 across a veth pair
-    (`____dev_forward_skb`); `hash` a connected socket's `sk_txhash`, the
+    its `sendmsg` gave, but 0 across a veth pair (`____dev_forward_skb`),
+    the mark only into another namespace; `hash` a connected socket's `sk_txhash`, the
     flow's for IPv6, else 0; the rest 0. Classic loads see the same, with
     `SKF_AD_HATYPE` `ARPHRD_LOOPBACK` or `ARPHRD_ETHER` and
     `SKF_AD_PAY_OFFSET` 8. The helpers run as the sending task, in whose
@@ -10760,10 +10760,11 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `int`'s (`EINVAL`) and a bad pointer (`EFAULT`) are told of before the
     name is looked at, but for `SO_BINDTODEVICE`. `SO_PRIORITY` is 0 to 6,
     or any value with `CAP_NET_RAW` or `CAP_NET_ADMIN` (`EPERM` else).
-    A packet carries its sender's `SO_MARK` and `SO_PRIORITY`, but not
-    across a veth pair, and a datagram those of its `sendmsg`'s control
-    messages, which need the same capabilities; an `IP_TOS` message sets
-    its priority too. A UDP socket with `SO_RCVMARK` or `SO_RCVPRIORITY`
+    A packet carries its sender's `SO_MARK` and `SO_PRIORITY`, and a
+    datagram those of its `sendmsg`'s control messages, which need the same
+    capabilities; an `IP_TOS` message sets its priority too. A veth pair
+    clears the priority, and the mark where it leads into another network
+    namespace. A UDP socket with `SO_RCVMARK` or `SO_RCVPRIORITY`
     receives them as control messages (`SO_MARK`, `SO_PRIORITY`), after a
     timestamp; TCP and AF_UNIX keep both options and give nothing.
     A datagram's `IP_PKTINFO`, or an IPv6 socket's `IPV6_PKTINFO` to an

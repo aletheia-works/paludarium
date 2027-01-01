@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
@@ -157,6 +158,91 @@ static int receiver(struct sockaddr_in *at) {
     return s;
 }
 
+/* A veth pair, "va" here and "vb" in the network namespace `other`. */
+static void pair(int other) {
+    struct attribute {
+        uint16_t len, type;
+    };
+    struct link {
+        uint8_t family, pad;
+        uint16_t kind;
+        int32_t index;
+        uint32_t flags, change;
+    };
+    struct {
+        uint32_t len;
+        uint16_t type, flags;
+        uint32_t seq, pid;
+        struct link a;
+        struct attribute a_name;
+        char va[4];
+        struct attribute info, kind;
+        char veth[4];
+        struct attribute data, peer;
+        struct link b;
+        struct attribute b_name;
+        char vb[4];
+        struct attribute in;
+        int32_t other;
+    } make = {.len = sizeof make,
+              .type = 16 /* RTM_NEWLINK */,
+              .flags = 0x605 /* NLM_F_REQUEST, _ACK, _EXCL, _CREATE */,
+              .a_name = {7, 3 /* IFLA_IFNAME */},
+              .va = "va",
+              .info = {52, 18 /* IFLA_LINKINFO */},
+              .kind = {8, 1 /* IFLA_INFO_KIND */},
+              .veth = {'v', 'e', 't', 'h'},
+              .data = {40, 2 /* IFLA_INFO_DATA */},
+              .peer = {36, 1 /* VETH_INFO_PEER */},
+              .b_name = {7, 3},
+              .vb = "vb",
+              .in = {8, 28 /* IFLA_NET_NS_FD */},
+              .other = other};
+    int answer[64] = {0};
+    int s = (int)need(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0), "netlink");
+    need(send(s, &make, sizeof make, 0), "a pair");
+    need(recv(s, answer, sizeof answer, 0), "its answer");
+    errno = -answer[4];
+    need(answer[4], "a pair");
+    close(s);
+}
+/* A broadcast from "va" to `vb`'s end of a pair, in this namespace or another:
+   its ends have no address. */
+static void across(const char *what, int other, int vb) {
+    const int mark = 0x1234, priority = 5;
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_port = htons(7000)};
+    struct ifreq up = {.ifr_name = "vb", .ifr_flags = IFF_UP};
+    struct pollfd p = {vb, POLLIN, 0};
+    pair(other);
+    need(ioctl(vb, SIOCSIFFLAGS, &up), "vb");
+    need(setsockopt(vb, SOL_SOCKET, SO_BINDTODEVICE, "vb", 3), "to vb");
+    need(bind(vb, (struct sockaddr *)&at, sizeof at), "bind");
+    set(vb, SOL_SOCKET, RCVMARK, 1);
+    set(vb, SOL_SOCKET, RCVPRIORITY, 1);
+    int va = (int)need(socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), "a sender");
+    strcpy(up.ifr_name, "va");
+    need(ioctl(va, SIOCSIFFLAGS, &up), "va");
+    need(setsockopt(va, SOL_SOCKET, SO_BINDTODEVICE, "va", 3), "to va");
+    set(va, SOL_SOCKET, SO_BROADCAST, 1);
+    set(va, SOL_SOCKET, SO_MARK, 0x77);
+    at.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    /* Its carrier may come a little later. */
+    for (int i = 0; i < 200; i++) {
+        struct ifreq va_is = {.ifr_name = "va"};
+        need(ioctl(va, SIOCGIFFLAGS, &va_is), "va");
+        if (va_is.ifr_flags & IFF_RUNNING) break;
+        poll(NULL, 0, 10);
+    }
+    give(what, va, &at, NULL, &priority);
+    poll(&p, 1, 1000);
+    take(what, vb, 512, 0);
+    only(vb, 0x1234);
+    give(what, va, &at, &mark, NULL);
+    poll(&p, 1, 100);
+    take(what, vb, 512, 0);
+    close(va);
+}
+
 int main(void) {
     const int mark = 0x1234, high = -2, priority = 5, zero = 0;
     struct sockaddr_in at, other;
@@ -300,6 +386,18 @@ int main(void) {
         }
         close(t);
     }
+
+    /* Across a pair of this namespace's, and one into another's. */
+    int here = (int)need(open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC), "the namespace");
+    int vb = (int)need(socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), "vb's");
+    across("a pair here", here, vb);
+    close(vb);
+    need(unshare(CLONE_NEWNET), "unshare");
+    vb = (int)need(socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), "vb's");
+    int there = (int)need(open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC), "the other namespace");
+    need(unshare(CLONE_NEWNET), "unshare");
+    across("a pair into another namespace", there, vb);
+    need(setns(here, CLONE_NEWNET), "setns");
 
     need(setresuid(1000, 1000, 1000), "uid");
     int u = (int)need(socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), "a user's");

@@ -577,6 +577,12 @@ impl HeldMount {
             superblock: self.0.token().state.read_only.load(Ordering::SeqCst),
         }
     }
+    /// Its superblock's other flags now ([`CommonFlags::flags`]), wherever
+    /// it is.
+    #[must_use]
+    pub fn common(&self) -> u64 {
+        self.0.token().state.common.load(Ordering::SeqCst)
+    }
     /// The device of its superblock, for one of a file system the kernel
     /// makes the files of that has a device of its own
     /// ([`GeneratedSuper::device`]), wherever the mount is.

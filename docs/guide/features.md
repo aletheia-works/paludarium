@@ -11408,6 +11408,13 @@ one only with an `--allow-net`.
   goes on the one before, with the mask that handler runs with, so the last
   frame's handler runs first, and a signal that mask blocks waits for its
   `rt_sigreturn`. Only the first can restart the call the thread was in.
+- An alternate signal stack has Linux's rules, from `sigaltstack` and from the
+  frame of an `rt_sigreturn`: one that the call would refuse, or that the
+  thread runs on, is left as it is and the frame is restored all the same.
+  The stack's top is on it and its lowest address is not, and a thread is
+  never on one with `SS_AUTODISARM`, which any handler's start takes away. A
+  signal whose frame would leave the alternate stack is not delivered: the
+  thread gets `SIGSEGV`.
 - An `rt_sigreturn` whose frame cannot be restored takes the mask of a
   frame that it could read first, and then forces `SIGSEGV` from the kernel
   (`SI_KERNEL`), as Linux: it goes ahead of the signals that wait and ends

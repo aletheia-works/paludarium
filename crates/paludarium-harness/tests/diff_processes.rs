@@ -750,6 +750,7 @@ mod linux {
         aio_signalfd => ("aio-signalfd", "aio"),
         aio_streams => ("aio-streams", "aio"),
         aio_timer => ("aio-timer", "aio"),
+        alternate_stack => ("alternate-stack", "alternate-stack"),
         // Gives files trusted attributes, and a process a number (CAP_SYS_ADMIN).
         attribute_limits => ("attribute-limits", "attribute-limits", root),
         // Linux 7.0 gives 0, not ENODATA, for a trusted attribute (CAP_SYS_ADMIN) of a

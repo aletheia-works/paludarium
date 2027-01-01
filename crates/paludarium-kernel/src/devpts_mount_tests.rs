@@ -10,6 +10,12 @@ use std::sync::Arc;
 const DATA: u64 = 0x60_0000;
 const OUT: u64 = DATA + 0x4000;
 const READ: u64 = 0;
+const WRITE: u64 = 1;
+const CAPSET: u64 = 126;
+const FSOPEN: u64 = 430;
+const FSCONFIG: u64 = 431;
+const FSMOUNT: u64 = 432;
+const MS_REMOUNT: u64 = 32;
 const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const FSTAT: u64 = 5;
@@ -451,16 +457,156 @@ fn the_console_is_given_back_by_a_terminal_of_any_devpts() {
     assert_eq!(number(&mut e, again), 0);
 }
 
-/// Linux lets the root of a user namespace mount one; not here yet.
+/// Writes `text` to the caller's own `/proc/self/<file>`.
+fn map(e: &mut Env, file: &str, text: &str) {
+    let fd = e.on(OPEN, &format!("/proc/self/{file}"), [1, 0]);
+    assert!(fd >= 0, "{file}: {fd}");
+    let at = e.put(5, text);
+    let wrote = e.call(WRITE, [fd as u64, at, text.len() as u64, 0, 0]);
+    assert_eq!(wrote, text.len() as i64, "{file}");
+    close(e, fd);
+}
+/// A user namespace and a mount namespace of the caller's own, where it is
+/// root.
+fn own_namespaces(e: &mut Env) {
+    let both = CLONE_NEWUSER | CLONE_NEWNS;
+    assert_eq!(e.call(UNSHARE, [both, 0, 0, 0, 0]), 0);
+    map(e, "uid_map", "0 0 1");
+    map(e, "setgroups", "deny");
+    map(e, "gid_map", "0 0 1");
+}
+fn remount(e: &mut Env, at: &str, data: &str) -> i64 {
+    let (none, at, data) = (e.put(0, ""), e.put(1, at), e.put(3, data));
+    e.call(MOUNT, [none, at, none, MS_REMOUNT, data])
+}
+
+/// What a user namespace does not let its root do with a devpts, as before
+/// one could be mounted in it: mount one without a mount namespace of its
+/// own or without CAP_SYS_ADMIN there, name an ID it does not map, or
+/// remount or unmount one its parent mounted. Not compared with Linux here;
+/// the guest has those rows a runner lets it run.
 #[test]
-fn a_devpts_is_not_mounted_in_a_user_namespace_yet() {
+fn a_user_namespace_is_refused_what_is_not_its_own() {
+    // No mount namespace of its own.
     let mut e = Env::new();
     e.on(MKDIR, "/a", [0o755, 0]);
+    assert_eq!(e.call(UNSHARE, [CLONE_NEWUSER, 0, 0, 0, 0]), 0);
+    assert_eq!(devpts(&mut e, "/a", ""), EPERM);
+    // No CAP_SYS_ADMIN in its own.
+    let mut e = Env::new();
+    e.on(MKDIR, "/a", [0o755, 0]);
+    own_namespaces(&mut e);
+    let header = e.put(4, "");
+    let words: Vec<u8> = [0x2008_0522u32, 0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    e.m.write(GuestAddr(header), &words).unwrap();
+    e.m.write(GuestAddr(OUT), &[0; 24]).unwrap();
+    assert_eq!(e.call(CAPSET, [header, OUT, 0, 0, 0]), 0);
+    assert_eq!(devpts(&mut e, "/a", ""), EPERM);
+    // An ID the namespace does not map.
+    let mut e = Env::new();
+    e.on(MKDIR, "/a", [0o755, 0]);
+    own_namespaces(&mut e);
+    assert_eq!(devpts(&mut e, "/a", "uid=5"), EINVAL);
+    assert_eq!(devpts(&mut e, "/a", "gid=5"), EINVAL);
+    // One its parent mounted.
+    let mut e = Env::new();
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    own_namespaces(&mut e);
+    assert_eq!(remount(&mut e, "/a", "mode=600"), EPERM);
+    let at = e.put(1, "/a");
+    assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), EINVAL);
+    assert_eq!(e.call(UMOUNT2, [at, MNT_DETACH, 0, 0, 0]), EINVAL);
+}
+
+/// The root of a user namespace mounts a devpts in a mount namespace of its
+/// own, and remounts and unmounts it; its `ptmx` is the caller's.
+#[test]
+fn a_devpts_is_mounted_in_a_user_namespace_of_the_callers_own() {
+    let mut e = Env::new();
+    e.on(MKDIR, "/a", [0o755, 0]);
+    own_namespaces(&mut e);
+    assert_eq!(devpts(&mut e, "/a", "uid=0,mode=620"), 0);
+    let a0 = master(&mut e, "/a/ptmx");
+    assert_eq!(number(&mut e, a0), 0);
+    assert_eq!(remount(&mut e, "/a", "mode=600"), 0);
+    close(&mut e, a0);
+    let at = e.put(1, "/a");
+    assert_eq!(e.call(UMOUNT2, [at, 0, 0, 0, 0]), 0);
+}
+
+/// `fsopen` makes a devpts as `mount` does: its parameters are the options
+/// of a `mount`, and `fsmount` gives its mount, which is one of its own.
+#[test]
+fn fsopen_makes_a_devpts() {
+    let mut e = Env::new();
+    assert_eq!(devpts(&mut e, "/a", ""), 0);
+    e.on(MKDIR, "/b", [0o755, 0]);
+    let kind = e.put(0, "devpts");
+    let context = e.call(FSOPEN, [kind, 0, 0, 0, 0]);
+    assert!(context >= 0, "{context}");
+    let set = |e: &mut Env, key: &str, value: &str| {
+        let (key, value) = (e.put(1, key), e.put(2, value));
+        e.call(FSCONFIG, [context as u64, 1, key, value, 0])
+    };
+    assert_eq!(set(&mut e, "mode", "640"), 0);
+    assert_eq!(set(&mut e, "ptmxmode", "666"), 0);
+    assert_eq!(set(&mut e, "bogus", "1"), EINVAL);
+    assert_eq!(set(&mut e, "max", "0"), EINVAL);
+    assert_eq!(set(&mut e, "source", "named"), 0);
+    assert_eq!(set(&mut e, "source", "again"), EINVAL);
+    // Not before the superblock is made.
+    assert_eq!(e.call(FSMOUNT, [context as u64, 0, 0, 0, 0]), EINVAL);
+    assert_eq!(e.call(FSCONFIG, [context as u64, 6, 0, 0, 0]), 0);
+    assert_eq!(set(&mut e, "mode", "600"), EBUSY);
+    let mount = e.call(FSMOUNT, [context as u64, 0, 0, 0, 0]);
+    assert!(mount >= 0, "{mount}");
+    assert_eq!(e.call(FSMOUNT, [context as u64, 0, 0, 0, 0]), EBUSY);
+    // Its `ptmx` opens before the mount has a place.
+    let ptmx = e.put(1, "ptmx");
+    let b0 = e.call(OPENAT, [mount as u64, ptmx, RDWR_NOCTTY, 0, 0]);
+    assert!(b0 >= 0, "{b0}");
+    let zero = e.put(4, "\0\0\0");
+    assert_eq!(e.call(IOCTL, [b0 as u64, TIOCSPTLCK, zero, 0, 0]), 0);
+    let at_fdcwd = (-100i64) as u64;
+    let (empty, to) = (e.put(1, ""), e.put(2, "/b"));
     assert_eq!(
-        e.call(UNSHARE, [CLONE_NEWUSER | CLONE_NEWNS, 0, 0, 0, 0]),
+        e.call(MOVE_MOUNT, [mount as u64, empty, at_fdcwd, to, 4]),
         0
     );
-    assert_eq!(devpts(&mut e, "/a", ""), EPERM);
+    let a0 = master(&mut e, "/a/ptmx");
+    assert_eq!((number(&mut e, a0), number(&mut e, b0)), (0, 0));
+    // A master opened before the mount had a place has none noted, so its
+    // slave has no name yet (`limitations.md`; Linux should open `/b/0`).
+    let peer = e.call(IOCTL, [b0 as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
+    assert_eq!(peer, ENOENT);
+    assert_ne!(device(&mut e, "/a/ptmx"), device(&mut e, "/b/ptmx"));
+    assert_eq!(node(&mut e, "/b/ptmx").0 & 0o7777, 0o666);
+    assert_eq!(node(&mut e, "/b/0").0 & 0o7777, 0o640);
+    assert!(
+        shown(&mut e, "/b").contains(" named "),
+        "{}",
+        shown(&mut e, "/b")
+    );
+    assert!(
+        shown(&mut e, "/b").contains("mode=640"),
+        "{}",
+        shown(&mut e, "/b")
+    );
+}
+
+/// A context is of the user namespace of the caller of `fsopen`: one who
+/// has since left for a user namespace of its own makes nothing with it.
+#[test]
+fn a_context_is_of_the_user_namespace_it_was_opened_in() {
+    let mut e = Env::new();
+    let kind = e.put(0, "devpts");
+    let context = e.call(FSOPEN, [kind, 0, 0, 0, 0]);
+    assert!(context >= 0, "{context}");
+    own_namespaces(&mut e);
+    assert_eq!(e.call(FSCONFIG, [context as u64, 6, 0, 0, 0]), EPERM);
 }
 
 /// Not compared with Linux, which attaches such a mount too.

@@ -135,8 +135,8 @@ int main(void) {
         return 1;
     }
     if (!mkdtemp(base)) return 2;
-    const char *directories[] = {"a", "b", "c", "o", "n", "n/pts", "t"};
-    for (int i = 0; i < 7; i++)
+    const char *directories[] = {"a", "b", "c", "o", "n", "n/pts", "t", "f", "u"};
+    for (int i = 0; i < 9; i++)
         if (mkdir(at(directories[i]), 0755)) return 2;
     close(open(at("file"), O_WRONLY | O_CREAT, 0600));
 
@@ -408,9 +408,105 @@ int main(void) {
         printf("landlock status=%x\n", status);
     }
 
-    /* Not in a user namespace of the caller's own: Linux lets its root mount
-       one there, and the emulator does not yet (EPERM, a documented
-       limitation). */
+    /* fsopen makes one too, with the options of a mount as its parameters. */
+    {
+        int context = (int)syscall(SYS_fsopen, "devpts", 0);
+        printf("fsopen=%d", failed(context));
+        printf(" mode=%d", failed(syscall(SYS_fsconfig, context, 1, "mode", "640", 0)));
+        printf(" mode again=%d", failed(syscall(SYS_fsconfig, context, 1, "mode", "600", 0)));
+        printf(" bogus=%d", failed(syscall(SYS_fsconfig, context, 1, "bogus", "1", 0)));
+        printf(" max=%d", failed(syscall(SYS_fsconfig, context, 1, "max", "x", 0)));
+        printf(" source=%d", failed(syscall(SYS_fsconfig, context, 1, "source", "named", 0)));
+        printf(" source again=%d", failed(syscall(SYS_fsconfig, context, 1, "source", "again", 0)));
+        printf(" fsmount too early=%d", failed(syscall(SYS_fsmount, context, 0, 0)));
+        printf(" create=%d", failed(syscall(SYS_fsconfig, context, 6, NULL, NULL, 0)));
+        printf(" mode after=%d", failed(syscall(SYS_fsconfig, context, 1, "mode", "640", 0)));
+        int made = (int)syscall(SYS_fsmount, context, 0, 0);
+        printf(" fsmount=%d", failed(made));
+        printf(" fsmount again=%d\n", failed(syscall(SYS_fsmount, context, 0, 0)));
+        int inside = openat(made, "ptmx", O_RDWR | O_NOCTTY), zero = 0, number = -1;
+        printf("fsmount's ptmx before it is placed=%d", failed(inside));
+        ioctl(inside, TIOCSPTLCK, &zero);
+        printf(" number=%d", ioctl(inside, TIOCGPTN, &number) ? -errno : number);
+        printf(" move=%d\n", failed(syscall(SYS_move_mount, made, "", AT_FDCWD, at("f"), 4)));
+        shown("f");
+        node("f/ptmx", at("f/ptmx"));
+        node("f/0", at("f/0"));
+        names("f", at("f"));
+        names("a beside f", at("a"));
+        close(inside);
+        close(made);
+        close(context);
+        unmount("f", 0);
+    }
+
+    /* A user namespace with no mount namespace of its own mounts none. */
+    fflush(stdout);
+    child = fork();
+    if (child == 0) {
+        int r = failed(unshare(CLONE_NEWUSER));
+        if (r) {
+            printf("cut short: no user namespace here: %d\n", r);
+            _exit(0);
+        }
+        devpts("u", 0, NULL);
+        printf("fsopen without a mount namespace=%d\n", failed(syscall(SYS_fsopen, "devpts", 0)));
+        _exit(0);
+    }
+    waitpid(child, &status, 0);
+    printf("user namespace alone status=%x\n", status);
+
+    /* In a user namespace and a mount namespace of its own, its root mounts
+       one and changes it; one its parent mounted it may open, not change. */
+    fflush(stdout);
+    child = fork();
+    if (child == 0) {
+        int before = (int)syscall(SYS_fsopen, "devpts", 0);
+        int r = failed(unshare(CLONE_NEWUSER | CLONE_NEWNS));
+        if (r) {
+            printf("cut short: no user namespace here: %d\n", r);
+            _exit(0);
+        }
+        const char *files[] = {"/proc/self/setgroups", "/proc/self/uid_map", "/proc/self/gid_map"};
+        const char *texts[] = {"deny", "0 0 1", "0 0 1"};
+        printf("maps:");
+        for (int i = 0; i < 3; i++) {
+            int fd = open(files[i], O_WRONLY);
+            printf(" %d", failed(write(fd, texts[i], strlen(texts[i]))));
+            close(fd);
+        }
+        printf("\n");
+        devpts("u", 0, "gid=5");
+        devpts("u", 0, "uid=5");
+        devpts("u", 0, "uid=0,gid=0,mode=620");
+        shown("u");
+        node("u", at("u"));
+        node("u/ptmx", at("u/ptmx"));
+        int fd = master("user namespace u", at("u/ptmx"));
+        node("u/0", at("u/0"));
+        printf("remount u=%d", failed(mount(NULL, at("u"), NULL, MS_REMOUNT, "mode=600")));
+        printf(" remount a=%d", failed(mount(NULL, at("a"), NULL, MS_REMOUNT, "mode=600")));
+        printf(" umount a=%d", failed(umount2(at("a"), 0)));
+        printf(" detach a=%d\n", failed(umount2(at("a"), MNT_DETACH)));
+        shown("u");
+        int old = master("user namespace a", at("a/ptmx"));
+        close(old);
+        printf("a context opened before the user namespace: create=%d\n",
+               failed(syscall(SYS_fsconfig, before, 6, NULL, NULL, 0)));
+        close(before);
+        int context = (int)syscall(SYS_fsopen, "devpts", 0);
+        printf("user namespace fsopen=%d", failed(context));
+        printf(" create=%d", failed(syscall(SYS_fsconfig, context, 6, NULL, NULL, 0)));
+        int made = (int)syscall(SYS_fsmount, context, 0, 0);
+        printf(" fsmount=%d\n", failed(made));
+        close(made);
+        close(context);
+        close(fd);
+        unmount("u", 0);
+        _exit(0);
+    }
+    waitpid(child, &status, 0);
+    printf("user namespace status=%x\n", status);
 
     close(a0);
     close(a1);
@@ -420,7 +516,7 @@ int main(void) {
     unmount("a", 0);
     unmount("n", 0);
     printf("unlink file=%d\n", failed(unlink(at("file"))));
-    const char *last[] = {"n/pts", "n", "t", "o", "c", "b", "a", ""};
-    for (int i = 0; i < 8; i++) printf("rmdir %s=%d\n", last[i], failed(rmdir(at(last[i]))));
+    const char *last[] = {"n/pts", "n", "t", "o", "c", "b", "a", "f", "u", ""};
+    for (int i = 0; i < 10; i++) printf("rmdir %s=%d\n", last[i], failed(rmdir(at(last[i]))));
     return 0;
 }

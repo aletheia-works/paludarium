@@ -102,6 +102,7 @@ impl Devpts {
                 if std::mem::replace(&mut self.source, true) {
                     return Err(Refused::plain("Multiple sources".into()));
                 }
+                common.source = Some(text.to_vec());
             }
             _ => return refused(format!("Unknown parameter '{name}'")),
         }

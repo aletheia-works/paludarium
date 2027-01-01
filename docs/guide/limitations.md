@@ -2489,10 +2489,7 @@ still follow 7.0 and are moving to master
   file systems and bind mounts, and mounts sysfs and the kernel's own
   devtmpfs again;
   any other type is `ENODEV`, as from a kernel without it, for `fsopen`
-  too. `mount` makes a new devpts as well, but `fsopen("devpts")` is
-  `ENODEV` (in progress; Linux makes one), and `mount` makes one only with
-  `CAP_SYS_ADMIN` in the first user namespace (`EPERM` in a user namespace
-  of the caller's own, where Linux lets its root mount one; in progress).
+  too, but for devpts, which both make anew.
   In a devpts `mount` made, a new
   directory or regular file is `EOPNOTSUPP`, as Linux master answers, where
   Linux 7.4 answers `EPERM` and `EACCES`; `rename` and `link` from one
@@ -2504,7 +2501,8 @@ still follow 7.0 and are moving to master
   its names, but `openat` and the other calls that take that directory's
   descriptor find none (`ENOENT`), where Linux opens them (in progress). A
   file opened through the link of a directory's descriptor
-  (`/proc/self/fd/N/ptmx`) in a devpts `mount` made has no place noted: a
+  (`/proc/self/fd/N/ptmx`) in a devpts `mount` made, or by a descriptor of
+  a mount `fsmount` gave before it has a place, has no place noted: a
   master gets `ENOENT` from `TIOCGPTPEER`, where Linux opens its terminal;
   the file does not keep the mount in use, and its link in `/proc/self/fd`
   reads as its name from the devpts's root alone. `fstat` of a master or a

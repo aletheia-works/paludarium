@@ -1317,6 +1317,10 @@ pub(crate) struct Devpts {
     /// (`Slave::_devpts`).
     all: Weak<All>,
     _shared: Option<Arc<All>>,
+    /// The user namespace that owns its superblock, the one of whoever
+    /// made it (`sget_fc`'s `fc->user_ns`); none for the first, which owns
+    /// the machine's own.
+    owner: Option<Arc<crate::namespaces::Namespace>>,
 }
 /// What every devpts of a machine shares.
 #[derive(Default)]
@@ -1371,6 +1375,7 @@ impl Default for Devpts {
             terminals: Mutex::default(),
             all: Arc::downgrade(&shared),
             _shared: Some(shared),
+            owner: None,
         }
     }
 }
@@ -1385,6 +1390,7 @@ impl Devpts {
         options: MountOptions,
         superblock: paludarium_vfs::GeneratedSuper,
         owner: (u32, u32),
+        user: &Arc<crate::namespaces::Namespace>,
         reserve: bool,
     ) -> Arc<Self> {
         let mut others = self.others.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1398,6 +1404,7 @@ impl Devpts {
             reserve,
             all: Weak::clone(&self.all),
             _shared: None,
+            owner: (!Arc::ptr_eq(user, crate::users::first())).then(|| Arc::clone(user)),
             ..Self::default()
         });
         let ptmx = crate::devices::Entry::Ptmx { devpts: true };
@@ -1406,6 +1413,10 @@ impl Devpts {
             .change(ptmx, Some(options.ptmx_mode), Some(uid), Some(gid), None);
         others.1.insert(new.made, Arc::downgrade(&new));
         new
+    }
+    /// The user namespace that owns its superblock.
+    pub(crate) fn owner(&self) -> &crate::namespaces::Namespace {
+        self.owner.as_ref().unwrap_or(crate::users::first())
     }
     /// The devpts a path the kernel has for a file is in
     /// ([`crate::devices::pts_made`]), `this` being the machine's own:

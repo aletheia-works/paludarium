@@ -111,10 +111,14 @@ enum Options {
     Sys(Box<Sysfs>),
     /// The kernel's own devtmpfs again, which takes tmpfs's options.
     Dev(Box<Tmpfs>),
+    /// A devpts's, the common flags it names, and the user namespace of
+    /// the caller of `fsopen` (`fc->user_ns`), which is asked for
+    /// CAP_SYS_ADMIN when it is made and then owns it.
+    Pts(Box<(Devpts, Tmpfs, Arc<crate::namespaces::Namespace>)>),
 }
 
-/// The superblock `FSCONFIG_CMD_CREATE` made: a tmpfs's or a BPF file
-/// system's, or a proc file system's, whose files are the kernel's own
+/// The superblock `FSCONFIG_CMD_CREATE` made: a tmpfs's, a BPF file
+/// system's or a devpts's, or a proc file system's, whose files are the kernel's own
 /// `/proc`'s and whose mount `fsmount` makes.
 enum Made {
     Memory(NewTmpfs),
@@ -125,6 +129,12 @@ enum Made {
     /// The kernel's own devtmpfs, reconfigured with these options, which
     /// `fsmount` mounts again.
     Dev(Box<Tmpfs>),
+    /// A new devpts, with its superblock and the source it was given.
+    Pts(
+        Arc<crate::pty::Devpts>,
+        paludarium_vfs::GeneratedSuper,
+        Option<Vec<u8>>,
+    ),
 }
 
 struct State {
@@ -272,8 +282,8 @@ fn installed(c: &mut Context<'_>, context: FsContext, cloexec: bool) -> Result<u
 /// `fsopen(fs_name, flags)`: `CAP_SYS_ADMIN` over the caller's mount
 /// namespace (`EPERM`), the flags (`EINVAL`), the name (`EFAULT`, `EINVAL`
 /// beyond a page), then the type: tmpfs, the BPF file system, proc, sysfs
-/// (`EPERM` without CAP_SYS_ADMIN over the caller's network namespace) or
-/// devtmpfs, or `ENODEV` for any other, as from a kernel without it. The
+/// (`EPERM` without CAP_SYS_ADMIN over the caller's network namespace),
+/// devtmpfs or devpts, or `ENODEV` for any other, as from a kernel without it. The
 /// context starts from the type's defaults (`shmem_init_fs_context`,
 /// `bpf_init_fs_context`), devtmpfs's from none, as it reconfigures the
 /// kernel's own (`devtmpfs_init_fs_context`).
@@ -292,6 +302,10 @@ fn fsopen(c: &mut Context<'_>, name: u64, flags: u64) -> Result<u64, Errno> {
         b"proc" => Options::Proc(Box::new(Procfs::fresh(None))),
         b"sysfs" => Options::Sys(Box::new(Sysfs::fresh(c, None)?)),
         super::DEVTMPFS_NAME => Options::Dev(Box::new(Tmpfs::fresh(c, None))),
+        b"devpts" => {
+            let user = Arc::clone(&c.process.credentials.user.0);
+            Options::Pts(Box::new((Devpts::default(), Tmpfs::fresh(c, None), user)))
+        }
         _ => return Err(super::ENODEV),
     };
     let purpose = Purpose::Mount {
@@ -496,6 +510,10 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Dev(_),
                     ..
                 } => super::DEVTMPFS,
+                Purpose::Mount {
+                    options: Options::Pts(_),
+                    ..
+                } => devptsfs::KIND,
                 Purpose::Reconfigure { picked, .. } => picked.kind,
             };
             let parsed = match &mut state.purpose {
@@ -519,6 +537,14 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Dev(options),
                     ..
                 } => options.parse(c, &key, value),
+                // As `mount`'s options of the type are.
+                Purpose::Mount {
+                    options: Options::Pts(options),
+                    ..
+                } => {
+                    let (asked, common, _) = &mut **options;
+                    asked.parse(c, common, &key, value)
+                }
                 Purpose::Reconfigure { asked, .. }
                     if kind == "tmpfs" || kind == super::DEVTMPFS =>
                 {
@@ -595,6 +621,11 @@ fn create(c: &Context<'_>, state: &mut State, exclusive: bool) -> Result<u64, Er
             options: Options::Dev(_),
             ..
         } => c.process.credentials.capable(super::CAP_SYS_ADMIN),
+        // The user namespace the context was opened in.
+        Purpose::Mount {
+            options: Options::Pts(options),
+            ..
+        } => (c.process.credentials).capable_in(super::CAP_SYS_ADMIN, &options.2),
         _ => c.process.credentials.administers_own(),
     };
     if !capable {
@@ -626,6 +657,13 @@ fn create(c: &Context<'_>, state: &mut State, exclusive: bool) -> Result<u64, Er
         // refusal logs.
         Options::Dev(options) => {
             super::devtmpfs_reconfigured(c, options).map(|()| Made::Dev(options.clone()))
+        }
+        // A devpts of its own, as each `mount` of the type makes one.
+        Options::Pts(options) => {
+            let (asked, common, user) = &**options;
+            let sb_flags = common.sb_set & !common.sb_clear;
+            let (devpts, superblock) = super::made_devpts(c, asked.options, sb_flags, user);
+            Ok(Made::Pts(devpts, superblock, common.source.clone()))
         }
     };
     match built {
@@ -804,7 +842,7 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     // (`EMFILE`) leaves the context cleaned, and the mount goes with the
     // last hold on it (`dissolve_on_fput`), so a second `fsmount` is
     // `EBUSY` there too. Making the mount itself does not fail.
-    let proc = matches!(new, Made::Proc(_) | Made::Dev(_));
+    let proc = matches!(new, Made::Proc(_) | Made::Dev(_) | Made::Pts(..));
     let (point, pin, id) = match new {
         Made::Memory(mut new) => {
             new.flags = mount_flags;
@@ -838,6 +876,19 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
                 Ok(made) => made,
                 Err(errno) => {
                     *made = Some(Made::Dev(options));
+                    return Err(errno);
+                }
+            }
+        }
+        Made::Pts(devpts, superblock, source) => {
+            let root = crate::files::devpts_root(c, mount_flags, &devpts);
+            let from = source.clone().unwrap_or_else(|| b"none".to_vec());
+            let mounted =
+                (c.files.namespaced()).mount_detached_generated_super(root, &superblock, from, 0);
+            match mounted {
+                Ok(made) => made,
+                Err(errno) => {
+                    *made = Some(Made::Pts(devpts, superblock, source));
                     return Err(errno);
                 }
             }

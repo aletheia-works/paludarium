@@ -1958,9 +1958,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **mount と umount2 の一部**：`mount` が作るのは tmpfs、BPF ファイルシステム、proc
   ファイルシステム、バインドマウントと、sysfs とカーネル自身の devtmpfs をもう一度マウントするもの
   だけで、ほかの型は、それがないカーネルと同じく `ENODEV` です。`fsopen` も同じです。
-  `mount` は新しい devpts も作りますが、`fsopen("devpts")` は `ENODEV` です（実装中。Linux は
-  作ります）。また `mount` が作るのは、最初のユーザー名前空間での `CAP_SYS_ADMIN` があるときだけ
-  です（自分のユーザー名前空間の中では `EPERM`。Linux はその root にマウントさせます。実装中）。
+  ただし devpts は、`mount` も `fsopen` も新しく作ります。
   `mount` が作った devpts の中で新しいディレクトリや通常のファイルを作ろうとすると、
   Linux master と同じく `EOPNOTSUPP` です。Linux 7.4 は `EPERM` と `EACCES` を返します。ある
   devpts から別の devpts への `rename` と `link` は `EPERM` ですが、Linux は `EXDEV` です。
@@ -1970,7 +1968,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マウントを切り離したあとも、開いているそのディレクトリは名前を並べますが、`openat` など
   そのディレクトリの記述子を受け取る呼び出しは何も見つけません（`ENOENT`。Linux は開きます。
   実装中）。`mount` が作った devpts の中で、ディレクトリの記述子のリンク越し
-  （`/proc/self/fd/N/ptmx`）に開いたファイルは、場所が記録されません。マスターは
+  （`/proc/self/fd/N/ptmx`）に開いたファイルと、`fsmount` が返したマウントを場所に付ける前に
+  その記述子から開いたファイルは、場所が記録されません。マスターは
   `TIOCGPTPEER` が `ENOENT` になります（Linux は端末を開きます）。そのファイルはマウントを
   使用中にせず、`/proc/self/fd` のリンクは devpts の根からの名前だけを示します。そうして開いた
   マスターとスレーブの `fstat` はその devpts 自身のデバイスを返しますが、ディレクトリと

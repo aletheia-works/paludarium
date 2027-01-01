@@ -1408,9 +1408,8 @@ fn devtmpfs_reconfigured(c: &Context<'_>, asked: &Tmpfs) -> Result<(), Refused> 
 
 /// `do_new_mount` of type devpts, with `source` its name: its options
 /// (`devpts_parse_param`, `EINVAL`, a second source too), then
-/// CAP_SYS_ADMIN in the first user namespace (`EPERM`; Linux asks for it in
-/// the caller's own, as the type is `FS_USERNS_MOUNT`, which is not here
-/// yet), then a new devpts with terminals of its own
+/// CAP_SYS_ADMIN in the caller's own user namespace (`EPERM`; the type is
+/// `FS_USERNS_MOUNT`), then a new devpts with terminals of its own
 /// (`devpts_fill_super`: every mount is one, with or without
 /// `newinstance`), its `ptmx` owned by the caller's filesystem IDs, mounted on the target with the flags `mount_flags`
 /// ([`lock_mount`], `check_mnt`, `ENOTDIR` for a target that is no
@@ -1433,9 +1432,8 @@ fn new_devpts(
         };
         asked.parse(c, &mut common, key, Value::of(value))?;
     }
-    // Not yet in a user namespace of the caller's own, where Linux lets its
-    // root mount one.
-    if !c.process.credentials.capable(CAP_SYS_ADMIN) {
+    // The type is `FS_USERNS_MOUNT`: the caller's own user namespace's.
+    if !c.process.credentials.administers_own() {
         return Err(Errno::EPERM);
     }
     lock_mount(c, refused)?;
@@ -1446,20 +1444,35 @@ fn new_devpts(
         return Err(Errno::ENOTDIR);
     }
     let sb_flags = (sb_flags | common.sb_set) & !common.sb_clear;
-    let (read_only, common) = (sb_flags & MS_RDONLY != 0, common_flags(sb_flags));
+    let user = &c.process.credentials.user.0;
+    let (devpts, superblock) = made_devpts(c, asked.options, sb_flags, user);
+    let root = crate::files::devpts_root(c, mount_flags, &devpts);
+    let source = (source.or(common.source)).unwrap_or_else(|| b"none".to_vec());
     let namespaced = c.files.namespaced();
+    namespaced.mount_generated_super(target, root, &superblock, source, 0)?;
+    Ok(0)
+}
+
+/// A new devpts with `options` and the superblock flags `sb_flags`, and
+/// its superblock (`devpts_fill_super`): its `ptmx` has the caller's
+/// filesystem IDs, `user` owns it, and it leaves the reserve unless the
+/// caller's mount namespace is the first.
+fn made_devpts(
+    c: &Context<'_>,
+    options: crate::pty::MountOptions,
+    sb_flags: u64,
+    user: &Arc<crate::namespaces::Namespace>,
+) -> (Arc<crate::pty::Devpts>, paludarium_vfs::GeneratedSuper) {
+    let (read_only, common) = (sb_flags & MS_RDONLY != 0, common_flags(sb_flags));
     // The devpts keeps its superblock, so its device is its own for as long
     // as a mount, a file open on one or an open side of a terminal keeps
     // the devpts.
-    let superblock = namespaced.generated_super(read_only, common);
+    let superblock = c.files.namespaced().generated_super(read_only, common);
     let creds = &c.process.credentials;
     let reserve = Arc::ptr_eq(&c.files.mount_table(), c.files.first_mounts());
     let owner = (creds.fsuid, creds.fsgid);
-    let devpts = (c.files.devpts).another(asked.options, superblock.clone(), owner, reserve);
-    let root = crate::files::devpts_root(c, mount_flags, &devpts);
-    let source = source.unwrap_or_else(|| b"none".to_vec());
-    namespaced.mount_generated_super(target, root, &superblock, source, 0)?;
-    Ok(0)
+    let devpts = (c.files.devpts).another(options, superblock.clone(), owner, user, reserve);
+    (devpts, superblock)
 }
 
 /// `do_new_mount` of type devtmpfs, which mounts the kernel's own devtmpfs
@@ -1626,6 +1639,9 @@ fn over_superblock(
     }
     if kind == sysfs::KIND {
         return creds.capable(CAP_SYS_ADMIN);
+    }
+    if let Some(devpts) = kept.and_then(crate::pty::Devpts::of) {
+        return creds.capable_in(CAP_SYS_ADMIN, devpts.owner());
     }
     match owner.and_then(|owner| owner.downcast_ref::<Namespace>()) {
         Some(owner) => creds.capable_in(CAP_SYS_ADMIN, owner),

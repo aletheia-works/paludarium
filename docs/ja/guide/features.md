@@ -3440,8 +3440,17 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 - 型が `devpts` の `mount` は、Linux 7.4 と同じく、`newinstance` があってもなくても、毎回新しい
   devpts を作ります。自分だけの端末と 0 からの番号を持つファイルシステムで、マシンの `/dev/pts` や
   同じ型のほかのマウントには見えません。受け取るオプションと既定値（`mode=600,ptmxmode=000`）は
-  マウントし直しと同じです。最初のユーザー名前空間での `CAP_SYS_ADMIN` が要ります。その `ptmx` は
-  `mount` の呼び出し元のファイルシステムのユーザーとグループのもので、そこの端末を開きます。
+  マウントし直しと同じです。呼び出し元のユーザー名前空間での `CAP_SYS_ADMIN` が要り、その
+  ユーザー名前空間が持ち主になります。ユーザー名前空間の root は、自分のマウント名前空間の中で
+  devpts をマウントでき（`uid` と `gid` はその名前空間の ID として読み、対応のない ID は
+  `EINVAL`）、マウントし直しもできます。マウントし直しには、その devpts を持つユーザー名前空間に
+  対する `CAP_SYS_ADMIN` が要るので（`EPERM`）、その root は親がマウントしたものを変えられません。
+  `fsopen("devpts")` も同じ作り方で 1 つ作ります。`fsconfig` のパラメーターは
+  そのオプションで（その中の `source` は、マウントが示す名前になります）、`fsmount` が
+  そのマウントを返し、場所に付ける前でもその `ptmx` を開けます。作るときに `CAP_SYS_ADMIN` を
+  尋ねる先は `fsopen` の呼び出し元のユーザー名前空間で、それが持ち主になります。
+  その `ptmx` は
+  `mount` か `FSCONFIG_CMD_CREATE` の呼び出し元のファイルシステムのユーザーとグループのもので、そこの端末を開きます。
   それを隣の `pts` に持つ devtmpfs の `ptmx` も同じです。そのバインドマウントと、`open_tree` や
   新しいマウント名前空間が作る写しは、同じ端末を見せ、どれをマウントし直しても、その devpts
   だけが変わります。端末の数は、すべての devpts を合わせて、マシンの上限まで数えます。その上の
@@ -3645,7 +3654,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 
 - `fsopen`、`fsconfig`、`fsmount`、`fspick`（Linux master の `fs/fsopen.c`）は、
   ファイルシステムのコンテキストを通して tmpfs、BPF ファイルシステム、
-  proc ファイルシステムを作り、sysfs とカーネル自身の devtmpfs をもう一度マウントします。コンテキストはディスクリプタ
+  proc ファイルシステム、devpts を作り、sysfs とカーネル自身の devtmpfs をもう一度マウントします。コンテキストはディスクリプタ
   （`anon_inode:[fscontext]`）で、`fsconfig` が中身を入れて操作します。
   `fsopen` はマウント名前空間に対する `CAP_SYS_ADMIN`（`EPERM`）と知っているフラグ
   （`EINVAL`）を求め、それら以外の型は `ENODEV` です。`fsconfig` はコマンドごとの

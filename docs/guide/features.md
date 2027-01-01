@@ -4109,8 +4109,19 @@ kernel.
   of its own, from 0, that the machine's `/dev/pts` and other mounts of the
   type do not show. It takes the options a remount takes, with the same
   defaults (`mode=600,ptmxmode=000`), and needs `CAP_SYS_ADMIN` in the
-  first user namespace. Its `ptmx`, which has the filesystem user and group
-  of the caller of `mount`, opens a terminal of it, and so does the `ptmx`
+  caller's own user namespace, which then owns it: the root of a user
+  namespace mounts one in a mount namespace of its own, with `uid` and `gid`
+  read as that namespace's IDs (`EINVAL` for one it does not map), and may
+  remount it; a remount needs `CAP_SYS_ADMIN` over the user namespace that
+  owns the devpts (`EPERM`), so that root does not change one its parent
+  mounted.
+  `fsopen("devpts")` makes one the same way, its `fsconfig` parameters
+  being those options (a `source` among them is the name the mount shows),
+  and `fsmount` gives its mount, whose `ptmx` opens
+  before the mount has a place; the user namespace of the caller of
+  `fsopen` is the one asked for `CAP_SYS_ADMIN` when it is made, and owns
+  it. Its `ptmx`, which has the filesystem user and group
+  of the caller of `mount` or of `FSCONFIG_CMD_CREATE`, opens a terminal of it, and so does the `ptmx`
   of a devtmpfs that has it on `pts` beside it. Bind mounts of it, and the
   copies `open_tree` and a new mount namespace make, show the same
   terminals; a remount of any of them changes that devpts alone. The
@@ -4338,8 +4349,8 @@ kernel.
   slave (`EINVAL`).
 
 - `fsopen`, `fsconfig`, `fsmount` and `fspick` (Linux master's
-  `fs/fsopen.c`) make a tmpfs, a BPF file system or a proc file system,
-  or mount sysfs or the kernel's own devtmpfs again, through a file system context,
+  `fs/fsopen.c`) make a tmpfs, a BPF file system, a proc file system or a
+  devpts, or mount sysfs or the kernel's own devtmpfs again, through a file system context,
   a descriptor (`anon_inode:[fscontext]`) that `fsconfig` fills and acts
   on. `fsopen` needs `CAP_SYS_ADMIN` over the
   mount namespace (`EPERM`) and known flags (`EINVAL`), and any type but

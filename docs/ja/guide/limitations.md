@@ -2818,12 +2818,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   要求、読み出し、poll のときのもので伝えます。Linux は消えるときのもので伝えます。
   作るときに取るのはそれぞれの端の名前、アドレス、MTU
   だけで（ほかの属性は `EOPNOTSUPP`）、`ifinfomsg` のフラグは取りません。変えるときに
-  取るのは `IFF_UP` と名前空間だけです。アドレスを指さなかった veth の端のアドレスは、
+  取るのは `IFF_UP`、MTU、名前空間だけです。アドレスを指さなかった veth の端のアドレスは、
   カーネルの乱数ではなく emulator 自身の列から取ります。リンクの監視はすぐに働きます。
   Linux では 1 秒遅れることがあります。そのため動作状態は、伝えるときに決まります。送受信のキューはそれぞれ 1 つで、Linux では
   ありうる CPU ごとに 1 つです。`IFLA_AF_SPEC` はありません。インターフェースの
-  リクエストと netlink は `IFF_UP` のほかのフラグも、作ったあとのデバイスの MTU（`lo` を含む）も変えません
-  （`SIOCSIFMTU` は `ENOTTY` です）。MTU の変更は実装中です。アドレスを設定したり消したりする
+  リクエストと netlink は `IFF_UP` のほかのフラグも、`lo` の MTU も変えません（`SIOCSIFMTU` は
+  `ENOTTY`、`IFLA_MTU` は `EOPNOTSUPP` です）。接続は、作られたときのデバイスの MTU に従い続けます。
+  Linux では、セグメントの大きさが MTU の変更に従います。また、veth の端は自分の MTU で受け取れる
+  長さを超えたパケットも受け取ります。Linux はこれを捨てます。アドレスを設定したり消したりする
   インターフェースのリクエスト（`SIOCSIFADDR`、`SIOCSIFBRDADDR`、`SIOCSIFNETMASK`、
   `SIOCSIFDSTADDR`、`SIOCDIFADDR`）も `ENOTTY` です。アドレスは netlink で設定します。名前、
   ハードウェアアドレス、キューの長さ、マップを設定するリクエストと `SIOCETHTOOL` も `ENOTTY` です。

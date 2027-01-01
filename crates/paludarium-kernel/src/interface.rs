@@ -2623,6 +2623,28 @@ impl Addresses {
         self.forwarding6.retain(|&i| i != index);
         events
     }
+    /// IPv6's part of the veth end `index` having it no longer, as its MTU
+    /// is below 1280 (`addrconf_ifdown` for `NETDEV_UNREGISTER`, of a
+    /// device that stays).
+    pub(crate) fn device_off6(&mut self, index: i32) -> Vec<Event> {
+        let was_ready = self.ready6.contains(&index);
+        let events = self.device_gone6(index);
+        self.mc_down6(index, events, was_ready)
+    }
+    /// The MTU of the veth end `index` is `mtu`, and was `was`: so is that
+    /// of each of its IPv6 routes that has one, and does not lock it, where
+    /// it is no less, or was the device's (`rt6_mtu_change`), without a
+    /// word.
+    pub(crate) fn device_mtu6(&mut self, index: i32, was: u32, mtu: u32) {
+        let oif = index.unsigned_abs();
+        for route in self.routes6.iter_mut().filter(|r| r.oif == oif) {
+            // `RTAX_LOCK`'s bit of `RTAX_MTU`, and that.
+            let [lock, own, ..] = &mut route.metrics;
+            if *lock & (1 << 2) == 0 && (*own >= mtu || *own == was) {
+                *own = mtu;
+            }
+        }
+    }
     /// The IPv6 routes through the device of `oif` as it goes down
     /// (`fib6_ifdown` for `NETDEV_DOWN`), told of in the order of a dump:
     /// each goes, but a multipath sibling, which turns `RTNH_F_DEAD` and

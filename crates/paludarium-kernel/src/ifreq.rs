@@ -18,6 +18,7 @@ const SIOCGIFNETMASK: u64 = 0x891b;
 const SIOCGIFMETRIC: u64 = 0x891d;
 const SIOCGIFMEM: u64 = 0x891f;
 const SIOCGIFMTU: u64 = 0x8921;
+const SIOCSIFMTU: u64 = 0x8922;
 const SIOCGIFHWADDR: u64 = 0x8927;
 const SIOCGIFSLAVE: u64 = 0x8929;
 const SIOCGIFTXQLEN: u64 = 0x8942;
@@ -51,6 +52,7 @@ pub(crate) fn ioctl(
             | SIOCGIFMETRIC
             | SIOCGIFMEM
             | SIOCGIFMTU
+            | SIOCSIFMTU
             | SIOCGIFHWADDR
             | SIOCGIFSLAVE
             | SIOCGIFTXQLEN
@@ -116,6 +118,19 @@ fn ask(
             network.interface(name, command, flags, admin, now)?;
             return Ok(0);
         }
+        if command == SIOCSIFMTU {
+            // `dev_ioctl` checks the capability before it looks the name
+            // up.
+            let admin = c
+                .process
+                .credentials
+                .capable_in(CAP_NET_ADMIN, network.owner());
+            if !admin {
+                return Err(Errno::EPERM);
+            }
+            let mtu = i32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+            return set_mtu(network, name, mtu, now).map(|()| 0);
+        }
         answer(network, inet, command, name, value, now)?;
     }
     c.mem
@@ -124,10 +139,37 @@ fn ask(
     Ok(0)
 }
 
+/// The name of a device in `name`, an `ifr_name`: to its NUL, and without
+/// a `:` and what follows it, which make the label of an address.
+fn device_name(name: &[u8]) -> &[u8] {
+    let label = name.split(|&b| b == 0).next().unwrap_or(name);
+    label.split(|&b| b == b':').next().unwrap_or(label)
+}
+
+/// `SIOCSIFMTU` of the device `name` names, which netlink's listeners are
+/// told of: a veth end's alone is taken, and `ENOTTY` is `lo`'s.
+fn set_mtu(
+    network: &Arc<crate::inet::Network>,
+    name: &[u8],
+    mtu: i32,
+    now: u64,
+) -> Result<(), Errno> {
+    let device = network
+        .devices()
+        .by_name(device_name(name))
+        .cloned()
+        .ok_or(ENODEV)?;
+    if device.veth.is_none() {
+        return Err(Errno::ENOTTY);
+    }
+    let mut notices = Vec::new();
+    let set = crate::netlink::veth_set_mtu(network, network, device.index, mtu, now, &mut notices);
+    crate::netlink::notify_link(network, notices);
+    set
+}
+
 /// Puts what `command` asks of the device `name` names in `value`, the 24
-/// bytes after the name, and leaves the rest of them. A `:` and what
-/// follows it, which make the label of an address, are no part of the
-/// device's name.
+/// bytes after the name, and leaves the rest of them.
 fn answer(
     network: &Arc<crate::inet::Network>,
     inet: bool,
@@ -137,7 +179,7 @@ fn answer(
     now: u64,
 ) -> Result<(), Errno> {
     let label = name.split(|&b| b == 0).next().unwrap_or(name);
-    let device = label.split(|&b| b == b':').next().unwrap_or(label);
+    let device = device_name(name);
     let address = matches!(
         command,
         SIOCGIFADDR | SIOCGIFDSTADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK

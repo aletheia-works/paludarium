@@ -724,6 +724,92 @@ fn switch(
         }
     }
 }
+/// Gives `network`'s veth end `index` an MTU of `mtu` bytes
+/// (`netif_set_mtu_ext`): nothing for the one it has, and `EINVAL` past 68
+/// to 65535. It is told of with no change (`NETDEV_CHANGEMTU`). Then
+/// IPv6's `addrconf_notify`: below 1280 the end has no IPv6, whose routes,
+/// addresses, groups and settings go as when it is taken away; at 1280 or
+/// more it has it again at `now`, with the settings of `default`, and is
+/// made ready where it is up with its carrier; and where it had and has
+/// it, the MTU of its routes follows
+/// ([`crate::interface::Addresses::device_mtu6`]).
+pub(crate) fn set_mtu(
+    own: &Arc<Network>,
+    network: &Arc<Network>,
+    index: i32,
+    mtu: i32,
+    now: u64,
+    notices: &mut Vec<Notice>,
+) -> Result<(), Errno> {
+    let mut device = network
+        .devices()
+        .by_index(index)
+        .cloned()
+        .ok_or(super::ENODEV)?;
+    let gone = by_family(crate::netconf::unregistered(&device)).1;
+    let veth = device.veth.as_mut().ok_or(super::ENODEV)?;
+    let was = veth.mtu;
+    let wanted = mtu.unsigned_abs();
+    if mtu >= 0 && wanted == was {
+        return Ok(());
+    }
+    if mtu < 0 || wanted < ETH_MIN_MTU {
+        return Err(extack::message(
+            Errno::EINVAL,
+            "mtu less than device minimum",
+        ));
+    }
+    if wanted > ETH_MAX_MTU {
+        return Err(extack::message(
+            Errno::EINVAL,
+            "mtu greater than device maximum",
+        ));
+    }
+    veth.mtu = wanted;
+    let ready = veth.up && veth.carrier;
+    let list = told_of(network, &device, RTM_NEWLINK, 0, false);
+    tell(own, network, notices, list);
+    match (was >= 1280, wanted >= 1280) {
+        (true, false) => {
+            let list = super::device_off6(network, index);
+            tell(own, network, notices, list);
+            network.destroy6(index);
+            let list = super::groups_told(network);
+            tell(own, network, notices, list);
+            change(network, index, |v| v.mtu = wanted);
+            tell_netconf(own, network, notices, gone);
+        }
+        (false, true) => {
+            let settings = {
+                let mut devices = network.devices();
+                let default = (devices.default6, devices.neigh6.parms.copied());
+                let Some(device) = devices.by_index_mut(index) else {
+                    return Err(super::ENODEV);
+                };
+                (device.conf6, device.neigh6) = default;
+                if let Some(v) = device.veth.as_mut() {
+                    v.mtu = wanted;
+                }
+                by_family(crate::netconf::registered(device)).1
+            };
+            tell_netconf(own, network, notices, settings);
+            network.register6(index, now);
+            let list = super::groups_told(network);
+            tell(own, network, notices, list);
+            if ready {
+                let list = super::link_ready6(network, index, now);
+                tell(own, network, notices, list);
+            }
+        }
+        (had, _) => {
+            change(network, index, |v| v.mtu = wanted);
+            if had {
+                network.addresses().device_mtu6(index, was, wanted);
+            }
+        }
+    }
+    Ok(())
+}
 /// Takes the devices of `gone`, each out of its namespace, away as
 /// `unregister_netdevice_many_notify` does: each up is closed first, told
 /// of with `IFF_UP` and `IFF_RUNNING` changed (`netif_close_many`), its

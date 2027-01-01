@@ -64,7 +64,9 @@ mod inet_diag;
 mod link_groups;
 mod nsid;
 mod veth;
-pub(crate) use veth::{ioctl_flags as veth_ioctl_flags, peers_gone, set_up as veth_set_up};
+pub(crate) use veth::{
+    ioctl_flags as veth_ioctl_flags, peers_gone, set_mtu as veth_set_mtu, set_up as veth_set_up,
+};
 
 const AF_NETLINK: u16 = 16;
 const NETLINK_ROUTE: u32 = 0;
@@ -1701,7 +1703,8 @@ impl NetlinkSocket {
                 }
                 let (flags, change, _, device, moving) = self.find_link(payload, header, None)?;
                 if device.kind == crate::netdev::DeviceKind::Veth {
-                    // `do_setlink`: the namespace first, then the flags.
+                    // `do_setlink`: the namespace first, then the MTU and
+                    // the flags.
                     let mut network = Arc::clone(&self.network);
                     let mut index = device.index;
                     if let Some(to) = moving.filter(|to| !Arc::ptr_eq(to, &self.network)) {
@@ -1711,6 +1714,12 @@ impl NetlinkSocket {
                             .by_name(&device.name)
                             .map_or(index, |d| d.index);
                         network = to;
+                    }
+                    // `netif_set_mtu_ext`.
+                    let given = by_type(&attributes(&payload[16..]));
+                    if let Some(mtu) = given.get(&IFLA_MTU) {
+                        let mtu = s32_value(mtu);
+                        veth::set_mtu(&self.network, &network, index, mtu, now, notices)?;
                     }
                     if flags != 0 || change != 0 {
                         let now_up = device.veth.as_ref().is_some_and(|v| v.up);
@@ -1761,8 +1770,8 @@ impl NetlinkSocket {
     ///   are;
     /// - a move to another namespace is `EINVAL`, as `lo` may not move
     ///   (`__dev_change_net_namespace`);
-    /// - of the other attributes only the name and `IFLA_EXT_MASK` are
-    ///   taken (`EOPNOTSUPP` for others), as `do_setlink` looks at them
+    /// - of the other attributes only the name, `IFLA_EXT_MASK` and a veth
+    ///   end's `IFLA_MTU` are taken (`EOPNOTSUPP` for others), as `do_setlink` looks at them
     ///   after the move.
     ///
     /// To get, `strict` is `Some` with whether the socket checks strictly,
@@ -1934,6 +1943,7 @@ impl NetlinkSocket {
                 kind,
                 IFLA_IFNAME | IFLA_ALT_IFNAME | IFLA_EXT_MASK | IFLA_PACING_OFFLOAD
             ) && !namespaces.contains(&kind)
+                && !(veth && kind == IFLA_MTU)
         }) {
             return Err(EOPNOTSUPP);
         }
@@ -7208,6 +7218,16 @@ pub(crate) fn device_down6(network: &Network, index: i32) -> Vec<Notice> {
     let (events, now) = {
         let mut addresses = network.addresses();
         let events = addresses.device_down6(index);
+        (events, addresses.seen())
+    };
+    told(events, 0, 0, false, false, now)
+}
+/// What `network` tells of IPv6 as its veth end `index`, up or down, has
+/// it no longer ([`crate::interface::Addresses::device_off6`]).
+fn device_off6(network: &Network, index: i32) -> Vec<Notice> {
+    let (events, now) = {
+        let mut addresses = network.addresses();
+        let events = addresses.device_off6(index);
         (events, addresses.seen())
     };
     told(events, 0, 0, false, false, now)

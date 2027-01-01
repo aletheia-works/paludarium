@@ -3530,14 +3530,16 @@ still follow 7.0 and are moving to master
   namespace, where Linux takes the time it goes. Making one takes
   only a name, an address and an MTU for each end (`EOPNOTSUPP` for the
   other attributes) and none of the `ifinfomsg`s' flags; changing one,
-  only `IFF_UP` and its namespace. A veth end's address without one asked
+  only `IFF_UP`, its MTU and its namespace. A veth end's address without one asked
   comes from a sequence of the emulator's own, not the kernel's random
   numbers; its link watch comes at once, where Linux's may come a second
   later, and so its operational state is found as it is told of; it has one
   queue each way, where Linux's has one for each possible CPU, and no
   `IFLA_AF_SPEC`. The interface requests and netlink change no other flag
-  than `IFF_UP`, and no device's MTU once it is made, `lo`'s included
-  (`SIOCSIFMTU` is `ENOTTY`); changing the MTU is being implemented. The
+  than `IFF_UP`, and not `lo`'s MTU (`SIOCSIFMTU` is `ENOTTY`, `IFLA_MTU`
+  `EOPNOTSUPP`). A connection keeps to the MTU its devices had as it was
+  made, where Linux's segments follow a change, and a veth end takes a
+  packet longer than its MTU lets in, which Linux drops. The
   interface requests that set or delete an address (`SIOCSIFADDR`,
   `SIOCSIFBRDADDR`, `SIOCSIFNETMASK`, `SIOCSIFDSTADDR`, `SIOCDIFADDR`) are
   `ENOTTY` too: netlink sets the addresses. So are those that set a name, a

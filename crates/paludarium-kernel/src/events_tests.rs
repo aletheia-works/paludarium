@@ -10347,6 +10347,7 @@ fn interface_requests_set_addresses() {
         (0x8936, 0),
         (0x8936, error(99)),
         (0x8918, error(19)),
+        (0x8916, 0),
     ] {
         assert_eq!(
             f.ret(16, [socket, command, AT, 0, 0, 0]),
@@ -10354,6 +10355,10 @@ fn interface_requests_set_addresses() {
             "{command:#x}"
         );
     }
+    // The length goes before whether the address is there.
+    six[16] = 129;
+    f.mem.write(GuestAddr(AT), &six).unwrap();
+    assert_eq!(f.ret(16, [socket, 0x8916, AT, 0, 0, 0]), error(22));
 }
 #[test]
 fn interface_requests_take_unix_and_netlink_sockets() {

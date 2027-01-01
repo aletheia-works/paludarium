@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -60,23 +61,23 @@ static void ask_netlink(int s, const char *what) {
     errno = -answer[4];
     need(answer[4] ? -1 : 0, what);
 }
-static void pair(int s) {
-    static const unsigned char one[6] = {2, 0, 0, 0, 0, 1}, two[6] = {2, 0, 0, 0, 0, 2};
-    int32_t fixed[4] = {0, 1001, 0, 0};
-    uint32_t mtu = 1400;
+/* A veth pair, `one` of index `index` and of `mtu`, and `two` of `index` - 1. */
+static void pair(int s, int index, uint32_t mtu, const char *first, const char *second) {
+    unsigned char one[6] = {2, 0, 0, 0, (unsigned char)(index & 2), 1}, two[6] = {2, 0, 0, 0, (unsigned char)(index & 2), 2};
+    int32_t fixed[4] = {0, index, 0, 0};
     begin(NEWLINK, fixed, sizeof fixed);
     put(1 /* IFLA_ADDRESS */, one, 6);
-    put(3 /* IFLA_IFNAME */, "one", 4);
+    put(3 /* IFLA_IFNAME */, first, strlen(first) + 1);
     put(4 /* IFLA_MTU */, &mtu, 4);
     uint32_t info = put(18 /* IFLA_LINKINFO */, NULL, 0);
     put(1 /* IFLA_INFO_KIND */, "veth", 4);
     uint32_t data = put(2 /* IFLA_INFO_DATA */, NULL, 0);
     uint32_t peer = put(1 /* VETH_INFO_PEER */, NULL, 0);
-    fixed[1] = 1000;
+    fixed[1] = index - 1;
     memcpy((char *)&message + message.len, fixed, sizeof fixed);
     message.len += sizeof fixed;
     put(1, two, 6);
-    put(3, "two", 4);
+    put(3, second, strlen(second) + 1);
     close_nest(peer);
     close_nest(data);
     close_nest(info);
@@ -90,18 +91,20 @@ static void say(const char *before, const void *ip) {
     if (ip) inet_ntop(AF_INET6, ip, text, sizeof text);
     printf("%s%s", before, text);
 }
-/* The notices there are of addresses and routes. */
-static void heard(void) {
+/* The notices of addresses, routes and groups that come until there is none for
+   `wait` milliseconds: a new address is told of again once the kernel's work
+   has begun to use it. */
+static void heard(int wait) {
     static _Alignas(8) char got[65536];
-    for (;;) {
-        long n = recv(hears, got, sizeof got, MSG_DONTWAIT);
-        if (n < 0) return;
+    struct pollfd p = {hears, POLLIN, 0};
+    while (poll(&p, 1, wait) > 0) {
+        long n = need(recv(hears, got, sizeof got, 0), "a notice");
         for (long at = 0; at < n;) {
             uint32_t len;
             uint16_t type;
             memcpy(&len, got + at, 4), memcpy(&type, got + at + 4, 2);
             const unsigned char *fixed = (unsigned char *)got + at + 16;
-            int is_route = type >= 24, index = 0;
+            int is_route = type == 24 || type == 25, index = 0;
             const void *value[32] = {0};
             for (long a = at + 16 + (is_route ? 12 : 8); a + 4 <= at + len;) {
                 uint16_t h[2];
@@ -114,6 +117,10 @@ static void heard(void) {
                 if (value[4]) memcpy(&index, value[4], 4);
                 say(type == 24 ? "    new route " : "    gone route ", value[1]);
                 printf("/%d kind %d table %d by %d\n", fixed[1], fixed[7], fixed[4], index);
+            } else if (type > 25) {
+                memcpy(&index, fixed + 4, 4);
+                say(type == 56 /* RTM_NEWMULTICAST */ ? "    joined " : "    left ", value[7]);
+                printf(" on %d, scope %d\n", index, fixed[3]);
             } else {
                 uint32_t flags = fixed[2];
                 memcpy(&index, fixed + 4, 4);
@@ -125,11 +132,16 @@ static void heard(void) {
         }
     }
 }
+static int by_text(const void *a, const void *b) { return strcmp(a, b); }
 static void list(void) {
     FILE *f = fopen("/proc/thread-self/net/if_inet6", "r");
     need(f ? 0 : -1, "if_inet6");
-    char line[128];
-    while (fgets(line, sizeof line, f)) printf("    has %s", line);
+    /* It lists them by a hash with a random number. */
+    static char lines[64][128];
+    int n = 0;
+    while (n < 64 && fgets(lines[n], sizeof lines[n], f)) n++;
+    qsort(lines, (size_t)n, sizeof lines[0], by_text);
+    for (int i = 0; i < n; i++) printf("    has %s", lines[i]);
     fclose(f);
 }
 struct request {
@@ -147,7 +159,7 @@ static void ask(int s, const char *of, unsigned r, int index, const char *ip, ui
     need(inet_pton(AF_INET6, ip, &q.in6.ip), ip);
     int done = ioctl(s, r, &q);
     printf("  %s%s of %d, %s/%u: %d %s\n", of, r == SIOCSIFADDR ? "set" : r == SIOCDIFADDR ? "delete" : "peer", index, ip, len, done, done ? strerror(errno) : "");
-    heard();
+    heard(done ? 0 : 30);
 }
 static void up(const char *name, int is) {
     struct ifreq q = {0};
@@ -170,7 +182,9 @@ int main(void) {
     off("/proc/sys/net/ipv6/conf/all/accept_dad", "0");
     off("/proc/sys/net/ipv6/conf/default/accept_dad", "0");
     int netlink = (int)need(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0), "netlink");
-    pair(netlink);
+    pair(netlink, 1001, 1400, "one", "two");
+    /* An end too small for IPv6. */
+    pair(netlink, 1003, 1000, "small", "its");
     ours = (int)need(socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0), "a socket");
     hears = (int)need(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0), "netlink");
     uint32_t a[3] = {AF_NETLINK, 0, 0x100 | 0x400 /* RTMGRP_IPV6_IFADDR, _ROUTE */};
@@ -178,13 +192,19 @@ int main(void) {
     static const struct {
         const char *ip;
         uint32_t len;
-    } each[] = {{"2001:db8::1", 64},  {"2001:db8::1", 64}, {"2001:db8::1", 48}, {"2001:db8::2", 128}, {"2001:db8::3", 0},  {"2001:db8::4", 129},
+    } each[] = {{"2001:db8::1", 64},  {"2001:db8::1", 64}, {"2001:db8::1", 48}, {"2001:db8::1", 129}, {"2001:db8::2", 128}, {"2001:db8::3", 0},  {"2001:db8::4", 129},
                 {"2001:db8::4", 256}, {"2001:db8::4", 320}, {"2001:db8::4", 0xffffffff}, {"fe80::1", 64}, {"fe80::1", 10}, {"::1", 128},
                 {"::", 64},           {"::ffff:10.0.0.1", 96}, {"ff02::5", 64}, {"fec0::1", 64}};
-    static const int of[] = {1001, 1, 0, -1, 77};
+    static const int of[] = {1001, 1, 0, -1, 77, 1003};
     for (int is = 0; is < 2; is++) {
         printf("%s\n", is ? "up" : "down");
-        if (is) up("one", 1), up("two", 1), up("lo", 1), heard();
+        if (is) {
+            up("one", 1), up("two", 1), up("lo", 1), up("small", 1), up("its", 1);
+            heard(300);
+            /* The groups of what comes now. */
+            int groups = 38 /* RTNLGRP_IPV6_MCADDR */;
+            need(setsockopt(hears, 270 /* SOL_NETLINK */, 1 /* NETLINK_ADD_MEMBERSHIP */, &groups, sizeof groups), "groups");
+        }
         for (size_t d = 0; d < COUNT(of); d++) {
             for (size_t i = 0; i < COUNT(each); i++) ask(ours, "", SIOCSIFADDR, of[d], each[i].ip, each[i].len);
             list();
@@ -195,7 +215,7 @@ int main(void) {
     }
     puts("without IPv6");
     off("/proc/sys/net/ipv6/conf/two/disable_ipv6", "1");
-    heard();
+    heard(100);
     ask(ours, "", SIOCSIFADDR, 1000, "2001:db8:1::1", 64), ask(ours, "", SIOCDIFADDR, 1000, "2001:db8:1::1", 64);
 
     puts("other sockets, and who may");

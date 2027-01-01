@@ -59,6 +59,7 @@ pub(crate) const FOREVER: u32 = u32::MAX;
 const SECOND: u64 = 1_000_000_000;
 /// The scopes of addresses and routes (`RT_SCOPE_*`).
 pub(crate) const SCOPE_UNIVERSE: u8 = 0;
+pub(crate) const SCOPE_SITE: u8 = 200;
 pub(crate) const SCOPE_LINK: u8 = 253;
 pub(crate) const SCOPE_HOST: u8 = 254;
 pub(crate) const SCOPE_NOWHERE: u8 = 255;
@@ -464,6 +465,8 @@ fn scope6(ip: Ipv6Addr) -> u8 {
         SCOPE_HOST
     } else if ip.segments()[0] & 0xffc0 == 0xfe80 {
         SCOPE_LINK
+    } else if ip.segments()[0] & 0xffc0 == 0xfec0 {
+        SCOPE_SITE
     } else {
         SCOPE_UNIVERSE
     }

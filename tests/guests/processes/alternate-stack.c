@@ -111,7 +111,7 @@ static void executes(unsigned flags) {
 }
 
 int main(int argc, char **argv) {
-    (void)argv; if (argc > 1) executed();
+    if (argc > 1 && !strcmp(argv[1], "executed")) executed();
     setvbuf(stdout, 0, _IOFBF, 65536);
     one = mmap(0, 3 * SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); two = one + 2 * SIZE;
     show("at first");

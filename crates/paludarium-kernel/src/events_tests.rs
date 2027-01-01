@@ -13154,6 +13154,38 @@ fn a_netlink_group_hears_what_a_program_sends_it() {
     }
 }
 
+/// Without `CAP_NET_ADMIN` no group of `NETLINK_USERSOCK` is joined, left or
+/// bound to, whichever it is and whatever else is wrong.
+#[test]
+fn a_usersock_group_needs_cap_net_admin_first() {
+    let mut f = network_fixture(&[]);
+    let fd = f.ret(41, [16, 3, 2, 0, 0, 0]);
+    let bind = |f: &mut Fixture, port: u32, groups: u32| {
+        let mut raw = [0; 12];
+        raw[0] = 16;
+        raw[4..8].copy_from_slice(&port.to_le_bytes());
+        raw[8..].copy_from_slice(&groups.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        f.ret(49, [fd, DATA + 0x400, 12, 0, 0, 0]) as i64
+    };
+    let option = |f: &mut Fixture, name: u64, group: u32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x400), &group.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 270, name, DATA + 0x400, 4, 0]) as i64
+    };
+    assert_eq!(bind(&mut f, 71, 0), 0);
+    assert_eq!(
+        [0, 1, 33].map(|group| option(&mut f, 1, group)),
+        [-22, 0, -22]
+    );
+    assert_eq!(f.ret(105, [1000, 0, 0, 0, 0, 0]), 0);
+    for group in [0, 1, 32, 33] {
+        assert_eq!([1, 2].map(|name| option(&mut f, name, group)), [-1, -1]);
+    }
+    assert_eq!((bind(&mut f, 72, 1), bind(&mut f, 72, 0)), (-1, -22));
+}
+
 /// A netlink send that waits goes where its socket was connected to as it
 /// began, whatever it is connected to meanwhile.
 #[test]

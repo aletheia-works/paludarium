@@ -872,6 +872,11 @@ impl NetlinkSocket {
             _ => false,
         }
     }
+    /// Whether `sender` may name groups to receive at all (`netlink_allowed`
+    /// of `NL_CFG_F_NONROOT_RECV`), which is asked before which they are.
+    fn listens_freely(&self, sender: Sender) -> bool {
+        self.protocol != NETLINK_USERSOCK || sender.current_admin
+    }
     /// Whether anyone may send to another than the kernel
     /// (`NL_CFG_F_NONROOT_SEND`), rather than `CAP_NET_ADMIN` alone.
     fn sends_freely(&self) -> bool {
@@ -1130,6 +1135,9 @@ impl NetlinkSocket {
     /// (`rtnetlink_bind`, `EPERM`).
     fn bind(&self, raw: &[u8], sender: Sender) -> Result<u64, Errno> {
         let (port, groups) = address(raw)?;
+        if groups != 0 && !self.listens_freely(sender) {
+            return Err(Errno::EPERM);
+        }
         let mut s = self.lock();
         if let Some(own) = s.port
             && own != port
@@ -7942,6 +7950,9 @@ fn set_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
             // `EINVAL`, and joining a multicast routing one needs
             // `CAP_NET_ADMIN` (`rtnetlink_bind`).
             let group = netlink_option(c, at, len)?;
+            if !socket.listens_freely(socket.sender(c)) {
+                return Err(Errno::EPERM);
+            }
             if group == 0 || group > socket.groups() {
                 return Err(Errno::EINVAL);
             }

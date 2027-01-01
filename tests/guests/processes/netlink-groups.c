@@ -17,6 +17,7 @@
 
 #define SOL_NETLINK_ 270
 #define ADD_MEMBERSHIP 1
+#define DROP_MEMBERSHIP 2
 #define PKTINFO 3
 #define LISTEN_ALL_NSID 8
 #define LIST_MEMBERSHIPS 9
@@ -182,6 +183,16 @@ static void plain_user(void) {
     printf(" join: %ld", result(setsockopt(a, SOL_NETLINK_, ADD_MEMBERSHIP, &one, 4)));
     own.groups = 0;
     printf(" bind to none: %ld\n", result(bind(a, (void *)&own, sizeof own)));
+    /* What may not be named is not looked at. */
+    own.port = 403;
+    own.groups = GROUP(1);
+    printf("another port: %ld", result(bind(a, (void *)&own, sizeof own)));
+    static const int groups[] = {0, 1, 32, 33};
+    for (unsigned i = 0; i < 4; i++) {
+        printf(" join %d: %ld", groups[i], result(setsockopt(a, SOL_NETLINK_, ADD_MEMBERSHIP, &groups[i], 4)));
+        printf(" leave: %ld", result(setsockopt(a, SOL_NETLINK_, DROP_MEMBERSHIP, &groups[i], 4)));
+    }
+    printf("\n");
     printf("port: %ld", sent(a, "port", 4, 401, 0, 0));
     printf(" group: %ld", sent(a, "group", 5, 0, GROUP(1), 0));
     printf(" connect: %ld\n", result(connect(a, (void *)&to, sizeof to)));

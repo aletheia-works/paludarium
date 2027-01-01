@@ -738,6 +738,8 @@ mod linux {
         access_maps => ("access-maps", "access-maps", root),
         // Mounts file systems, and asks as nobody too.
         access_mounts => ("access-mounts", "access-mounts", root),
+        // Gives devices addresses in a network namespace of its own.
+        address_broadcast_routes => ("address-broadcast-routes", "address-broadcast-routes", root),
         aio_calls => ("aio-calls", "aio"),
         aio_copy_out => ("copy-out-aio", "copy-out-ipc"),
         aio_full => ("aio-full", "aio"),

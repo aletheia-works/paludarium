@@ -4945,7 +4945,11 @@ kernel.
     through the end (`RTA_OIF`); coming up brings them for its addresses
     after its link message, going down takes all but the local ones
     without a word, and while it is up without its carrier they are
-    `RTNH_F_LINKDOWN` (`fib_check_nh_nongw`, `NETDEV_CHANGE`). A route the
+    `RTNH_F_LINKDOWN` (`fib_check_nh_nongw`, `NETDEV_CHANGE`). One taken
+    away takes the routes from its primary address, but for a broadcast or
+    local one that another address of that primary has (`fib_del_ifaddr`).
+    An address that is a broadcast route's already has its local route alone
+    (`fib_valid_prefsrc`). A route the
     guest adds through an end without a gateway is taken as well
     (`ENETDOWN` while the end is down, `ENODEV` for a device there is
     not), and one with a gateway (`RTA_GATEWAY`) goes through the end it

@@ -3733,4 +3733,6 @@ mod trailing_slash_tests;
 #[cfg(test)]
 mod userfaultfd_tests;
 #[cfg(test)]
+mod walk_over_mounts_tests;
+#[cfg(test)]
 mod wasm_tests;

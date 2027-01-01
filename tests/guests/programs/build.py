@@ -23,6 +23,7 @@ from evidence import (
     ripgrep_policy,
     snapshot,
     static_elf,
+    tree_digest,
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -92,17 +93,35 @@ def retain_licenses(metadata, exceptions, directory):
 
 
 def fetch(source, name, repository, revision, directory):
-    """Extract `repository` at `revision` to source/name, unless it is there."""
+    """Extract `repository` at `revision` to source/name, unless it is there.
+    The archive is unpacked in a directory of its own, and must hold the one
+    directory of that revision and nothing beside it."""
     upstream = source / name
     if not upstream.exists():
         archive = directory / f"{name}-source.tar.gz"
         urllib.request.urlretrieve(
             f"https://codeload.github.com/{repository}/tar.gz/{revision}", archive
         )
+        unpacked = directory / f"{name}-unpacked"
+        shutil.rmtree(unpacked, ignore_errors=True)
+        unpacked.mkdir()
         with tarfile.open(archive) as tar:
-            tar.extractall(source, filter="data")
-        (source / f"{repository.split('/')[1]}-{revision}").rename(upstream)
+            tar.extractall(unpacked, filter="data")
+        top = f"{repository.split('/')[1]}-{revision}"
+        if [path.name for path in unpacked.iterdir()] != [top]:
+            raise ValueError(f"the {name} archive holds more than {top}")
+        (unpacked / top).rename(upstream)
+        unpacked.rmdir()
     return upstream
+
+
+def fixed_source(upstream, name, lock):
+    """Refuse a source tree of `name` that is not the one source-lock.json
+    fixes: its Cargo.lock, then every file and link of it."""
+    if digest(upstream / "Cargo.lock") != lock[name]["lock_sha256"]:
+        raise ValueError(f"fixed {name} Cargo.lock mismatch")
+    if tree_digest(upstream) != lock[name]["tree_sha256"]:
+        raise ValueError(f"fixed {name} source tree mismatch")
 
 
 def build(directory):
@@ -136,22 +155,18 @@ def build(directory):
             directory / "cli-dependencies.log",
         )
         fetch(source, "aube", "aubepkg/aube", lock["aube"]["revision"], directory)
-        if digest(upstream / "Cargo.lock") != lock["aube"]["lock_sha256"]:
-            raise ValueError("fixed aube Cargo.lock mismatch")
+        fixed_source(upstream, "aube", lock)
         exceptions_locked((upstream / "Cargo.lock").read_text(), lock["guest_advisory_exceptions"])
         fetch(source, "ripgrep", "BurntSushi/ripgrep", lock["ripgrep"]["revision"], directory)
-        if digest(ripgrep / "Cargo.lock") != lock["ripgrep"]["lock_sha256"]:
-            raise ValueError("fixed ripgrep Cargo.lock mismatch")
+        fixed_source(ripgrep, "ripgrep", lock)
         exceptions_locked((ripgrep / "Cargo.lock").read_text(), lock["ripgrep_advisory_exceptions"])
         fetch(source, "coreutils", "uutils/coreutils", lock["coreutils"]["revision"], directory)
-        if digest(coreutils / "Cargo.lock") != lock["coreutils"]["lock_sha256"]:
-            raise ValueError("fixed coreutils Cargo.lock mismatch")
+        fixed_source(coreutils, "coreutils", lock)
         exceptions_locked(
             (coreutils / "Cargo.lock").read_text(), lock["coreutils_advisory_exceptions"]
         )
         fetch(source, "brush", "reubeno/brush", lock["brush"]["revision"], directory)
-        if digest(brush / "Cargo.lock") != lock["brush"]["lock_sha256"]:
-            raise ValueError("fixed brush Cargo.lock mismatch")
+        fixed_source(brush, "brush", lock)
         exceptions_locked((brush / "Cargo.lock").read_text(), lock["brush_advisory_exceptions"])
         receipt["source_before"] = snapshot(upstream)
         receipt["ripgrep_source_before"] = snapshot(ripgrep)

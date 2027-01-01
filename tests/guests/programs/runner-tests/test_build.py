@@ -106,6 +106,14 @@ class BuildIntegration(unittest.TestCase):
         self.lock["brush"] = dict(
             self.lock["brush"], lock_sha256=evidence.digest(self.brush / "Cargo.lock")
         )
+        self.sources = {
+            "aube": self.upstream,
+            "ripgrep": self.ripgrep,
+            "coreutils": self.coreutils,
+            "brush": self.brush,
+        }
+        for name, source in self.sources.items():
+            self.lock[name] = dict(self.lock[name], tree_sha256=evidence.tree_digest(source))
         self.metadata = {"packages": []}
         for exception in [
             *self.lock["guest_license_exceptions"],
@@ -318,7 +326,9 @@ class BuildIntegration(unittest.TestCase):
                 kept_lock + '\n[[package]]\nname = "held"\nversion = "1.0.0"\n'
             )
             self.lock[name] = dict(
-                self.lock[name], lock_sha256=evidence.digest(source / "Cargo.lock")
+                self.lock[name],
+                lock_sha256=evidence.digest(source / "Cargo.lock"),
+                tree_sha256=evidence.tree_digest(source),
             )
             for crate in ("held@1.0.1", "absent@1.0.0"):
                 for made_up in (
@@ -340,14 +350,17 @@ class BuildIntegration(unittest.TestCase):
                 *kept,
                 {"crate": "held@1.0.0", "reason": "made up"},
             ]
-            with self.subTest(guest=name, advisory="held@1.0.0"):
-                with self.assertRaises(ValueError) as refused:
-                    self.run_build()
-                self.assertNotIn("which is not locked", str(refused.exception))
+            with (
+                self.subTest(guest=name, advisory="held@1.0.0"),
+                self.assertRaisesRegex(ValueError, f"unapproved {key} advisory exception"),
+            ):
+                self.run_build()
             self.lock[f"{key}_advisory_exceptions"] = kept
             (source / "Cargo.lock").write_text(kept_lock)
             self.lock[name] = dict(
-                self.lock[name], lock_sha256=evidence.digest(source / "Cargo.lock")
+                self.lock[name],
+                lock_sha256=evidence.digest(source / "Cargo.lock"),
+                tree_sha256=evidence.tree_digest(source),
             )
 
     def test_receipt_of_other_guests_than_the_fixed_ones_is_refused(self):
@@ -443,6 +456,93 @@ class BuildIntegration(unittest.TestCase):
         receipt = self.receipt()
         self.assertEqual(receipt["exit"], 1)
         self.assertFalse(receipt["source_unchanged"])
+
+    def test_source_tree_that_is_not_the_fixed_one_stops_the_build(self):
+        # The same Cargo.lock, and one other file that differs, is added or
+        # is a link: a directory that is already there is checked too.
+        def changed(source):
+            (source / "Cargo.toml").write_text("changed")
+
+        def added(source):
+            (source / "build.rs").write_text("fn main() {}")
+
+        def linked(source):
+            (source / "Cargo.toml").unlink()
+            (source / "Cargo.toml").symlink_to("Cargo.lock")
+
+        for name, source in self.sources.items():
+            for other in (changed, added, linked):
+                with self.subTest(guest=name, other=other.__name__):
+                    kept = {p: p.read_bytes() for p in source.iterdir()}
+                    other(source)
+                    with self.assertRaisesRegex(ValueError, f"fixed {name} source tree"):
+                        self.run_build()
+                    receipt = self.receipt()
+                    self.assertEqual(receipt["exit"], 1)
+                    self.assertEqual(receipt["audits"], {})
+                    self.assertEqual(receipt["binaries"], {})
+                    for path in source.iterdir():
+                        path.unlink()
+                    for path, data in kept.items():
+                        path.write_bytes(data)
+        receipt, _ = self.run_build()
+        self.assertEqual(receipt["exit"], 0)
+
+    def test_tree_digest_tells_files_links_and_names_apart(self):
+        tree = self.directory / "tree"
+        (tree / "a").mkdir(parents=True)
+        (tree / "a/file").write_text("text")
+        first = evidence.tree_digest(tree)
+        self.assertEqual(first, evidence.tree_digest(tree))
+        (tree / "a/file").rename(tree / "a/other")
+        renamed = evidence.tree_digest(tree)
+        (tree / "a/other").unlink()
+        (tree / "a/other").symlink_to("text")
+        linked = evidence.tree_digest(tree)
+        (tree / "empty").mkdir()
+        self.assertEqual(linked, evidence.tree_digest(tree))
+        self.assertEqual(len({first, renamed, linked}), 3)
+
+    def test_archive_with_more_than_the_fixed_revision_is_refused(self):
+        revision = self.lock["aube"]["revision"]
+        staged = self.directory / "staged"
+        self.upstream.rename(staged)
+
+        def urlretrieve(url, archive):
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.add(staged, arcname=f"aube-{revision}")
+                # A second name at the top, which would land beside the guests.
+                tar.add(staged, arcname="ripgrep")
+
+        ripgrep = evidence.snapshot(self.ripgrep)
+        with (
+            patch.object(builder.urllib.request, "urlretrieve", side_effect=urlretrieve),
+            self.assertRaisesRegex(ValueError, "aube archive"),
+        ):
+            self.run_build()
+        self.assertFalse(self.upstream.exists())
+        self.assertEqual(evidence.snapshot(self.ripgrep), ripgrep)
+        self.assertEqual(
+            sorted(p.name for p in (self.directory / "source").iterdir()),
+            ["brush", "coreutils", "ripgrep"],
+        )
+
+    def test_the_weekly_bump_gives_the_tree_digest_the_build_checks(self):
+        spec = importlib.util.spec_from_file_location(
+            "bump_pins_tests", HERE.parents[2] / "scripts/bump-pins.py"
+        )
+        bump = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bump)
+        (self.upstream / "crates/deep").mkdir(parents=True)
+        (self.upstream / "crates/deep/lib.rs").write_text("pub fn f() {}")
+        (self.upstream / "crates/link").symlink_to("deep/lib.rs")
+        (self.upstream / "crates/empty").mkdir()
+        archive = self.directory / "aube.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(self.upstream, arcname="aube-0123")
+        digest, files = bump.archive_tree(archive.read_bytes(), "aube-0123")
+        self.assertEqual(digest, evidence.tree_digest(self.upstream))
+        self.assertEqual(files["Cargo.lock"], (self.upstream / "Cargo.lock").read_bytes())
 
     def test_download_extracts_fixed_revision(self):
         revision = self.lock["aube"]["revision"]

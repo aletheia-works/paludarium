@@ -2,10 +2,10 @@
   "schema": 1,
   "toolchain": "nightly-2026-12-31",
   "target": "x86_64-unknown-linux-musl",
-  "aube": {"repository": "https://github.com/aubepkg/aube", "tag": "v2.14.0", "revision": "6ac08c63a1a14513a4606c860ed3a34ae6c1e722", "lock_sha256": "805cc97ed0d3f65a83e7f590870ddd519f7ddf660e5b8f758d8f601280750f33", "primer": "empty file, outside unmodified source tree"},
-  "ripgrep": {"repository": "https://github.com/BurntSushi/ripgrep", "tag": "16.0.0", "revision": "669cb4c755db20b26c3af3d923c042ae224c7496", "lock_sha256": "4216c9689e2f80812a51abde30731dbbf5f36d404fda3945bb50f10973336361"},
-  "coreutils": {"repository": "https://github.com/uutils/coreutils", "tag": "0.13.0", "revision": "07b76df463390fd56856725201ae52df5df0a063", "lock_sha256": "a86913b2ebcbff692b0ebb7c998b65ff4ee4cdce7f12f95e4ce0dff148178b8f"},
-  "brush": {"repository": "https://github.com/reubeno/brush", "tag": "brush-shell-v0.5.0", "revision": "fb37b00bc81218559ed9271376938133c334e9ba", "lock_sha256": "db3abd6e51aff16e4ab06e6e7dd5e9abef0a23e71cf83f0c29b9039bf7fc38f5"},
+  "aube": {"repository": "https://github.com/aubepkg/aube", "tag": "v2.14.0", "revision": "6ac08c63a1a14513a4606c860ed3a34ae6c1e722", "lock_sha256": "805cc97ed0d3f65a83e7f590870ddd519f7ddf660e5b8f758d8f601280750f33", "tree_sha256": "793a41d8ad211cbcf01be8a9fcc9af00b28a59b44d20d78b32f332c738dcde72", "primer": "empty file, outside unmodified source tree"},
+  "ripgrep": {"repository": "https://github.com/BurntSushi/ripgrep", "tag": "16.0.0", "revision": "669cb4c755db20b26c3af3d923c042ae224c7496", "lock_sha256": "4216c9689e2f80812a51abde30731dbbf5f36d404fda3945bb50f10973336361", "tree_sha256": "7e443bbe53ec3d34b21fc965333d2c21cbdf85342a72d18035f8b9a275be12ee"},
+  "coreutils": {"repository": "https://github.com/uutils/coreutils", "tag": "0.13.0", "revision": "07b76df463390fd56856725201ae52df5df0a063", "lock_sha256": "a86913b2ebcbff692b0ebb7c998b65ff4ee4cdce7f12f95e4ce0dff148178b8f", "tree_sha256": "f2e6d845b061d930b50870a9b13dedb8ee293df6037dabaa9a21edaead42c0e5"},
+  "brush": {"repository": "https://github.com/reubeno/brush", "tag": "brush-shell-v0.5.0", "revision": "fb37b00bc81218559ed9271376938133c334e9ba", "lock_sha256": "db3abd6e51aff16e4ab06e6e7dd5e9abef0a23e71cf83f0c29b9039bf7fc38f5", "tree_sha256": "ea418d2d096606325b3e004c06f0f368fb14a3c74c70b76f75fa6d9da6af711c"},
   "guest_license_exceptions": [
     {"crate": "webpki-root-certs@1.0.10", "allow": ["CDLA-Permissive-2.0"]},
     {"crate": "option-ext@0.2.0", "allow": ["MPL-2.0"]}

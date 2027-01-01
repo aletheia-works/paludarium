@@ -22,10 +22,12 @@ import argparse
 import ast
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
 import sys
+import tarfile
 import tomllib
 import urllib.error
 import urllib.request
@@ -66,6 +68,7 @@ GUEST_NOTES = {
         "source-lock.json and tests/guests/programs/evidence.py, and only for the same",
         "license. brush may still lock the old version: then add the new version's",
         "entry to LICENSE_TEXTS in evidence.py beside the old one, not in its place.",
+        "tests/guests/programs/runner-tests/test_policy.py names the version too.",
     ],
     "brush": [
         "",
@@ -76,6 +79,8 @@ GUEST_NOTES = {
         "tests/guests/programs/evidence.py, and only for the same license. coreutils",
         "has its own exception for notify: if it still locks the old version, add the",
         "new version's entry to LICENSE_TEXTS in evidence.py beside the old one.",
+        "tests/guests/programs/runner-tests/test_policy.py and test_build.py name",
+        "these versions too.",
     ],
 }
 # The hosts CI and contributors build on; each needs the whole toolchain.
@@ -285,6 +290,36 @@ def edit_line(path, marker, old, new):
     file.write_text("".join(lines))
 
 
+def archive_tree(archive, top):
+    """The hash of the tree in `archive`, the bytes of a tar file that holds
+    the one directory `top`, as `tree_digest` of tests/guests/programs/evidence.py
+    gives it for that directory unpacked; and the content of each file by
+    its path."""
+    files, links = {}, {}
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        for member in tar.getmembers():
+            if member.name == top and member.isdir():
+                continue
+            if not member.name.startswith(top + "/"):
+                raise SystemExit(f"the archive holds {member.name}, outside {top}")
+            relative = member.name[len(top) + 1 :]
+            if member.isdir():
+                continue
+            files.pop(relative, None)
+            links.pop(relative, None)
+            if member.issym():
+                links[relative] = member.linkname
+            elif member.isreg() or member.islnk():
+                files[relative] = tar.extractfile(member).read()
+            else:
+                raise SystemExit(f"the archive's {member.name} is no file, link or directory")
+    entries = [f"l {path}\0{text}\n" for path, text in links.items()] + [
+        f"f {path}\0{hashlib.sha256(data).hexdigest()}\n" for path, data in files.items()
+    ]
+    text = "".join(sorted(entries))
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest(), files
+
+
 def locked_crates(cargo_lock):
     """Every package of a Cargo.lock as "name@version"."""
     packages = tomllib.loads(cargo_lock.decode()).get("package", [])
@@ -367,13 +402,18 @@ def bump_guest(name, get=fetch):
     if version(tag) <= version(lock["tag"]):
         return None
     commit = json.loads(get(f"https://api.github.com/repos/{repository}/commits/{tag}"))["sha"]
-    cargo_lock = get(f"https://raw.githubusercontent.com/{repository}/{commit}/Cargo.lock")
+    # The archive the guest build fetches: its whole tree is fixed, and its
+    # Cargo.lock is read from it.
+    archive = get(f"https://codeload.github.com/{repository}/tar.gz/{commit}")
+    tree_sha256, files = archive_tree(archive, f"{repository.split('/')[1]}-{commit}")
+    cargo_lock = files["Cargo.lock"]
     lock_sha256 = hashlib.sha256(cargo_lock).hexdigest()
     # source-lock.json holds each guest on one line.
     marker = f'"{name}": {{'
     edit_line(SOURCE_LOCK, marker, f'"tag": "{lock["tag"]}"', f'"tag": "{tag}"')
     edit_line(SOURCE_LOCK, marker, lock["revision"], commit)
     edit_line(SOURCE_LOCK, marker, lock["lock_sha256"], lock_sha256)
+    edit_line(SOURCE_LOCK, marker, lock["tree_sha256"], tree_sha256)
     for page in FEATURE_PAGES:
         edit_line(page, f"**{name}**", lock["tag"], tag)
     dropped = drop_unused_advisories(name, locked_crates(cargo_lock))
@@ -389,6 +429,7 @@ def bump_guest(name, get=fetch):
             f"- Release notes: {release['html_url']}",
             f"- Changes: https://github.com/{repository}/compare/{lock['tag']}...{tag}",
             f"- Cargo.lock SHA-256: `{lock_sha256}`",
+            f"- Source tree SHA-256: `{tree_sha256}`",
             *notes,
             "",
             "If the guest build, its audit or the differential tests fail, fix the cause",
@@ -533,7 +574,7 @@ def self_test():
         def guest_line(name, tag, revision, digest):
             return (
                 f'  "{name}": {{"tag": "{tag}", "revision": "{revision}", '
-                f'"lock_sha256": "{digest}"}}'
+                f'"lock_sha256": "{digest}", "tree_sha256": "{"9" * 64}"}}'
             )
 
         advisories = [
@@ -587,11 +628,42 @@ def self_test():
                     ).encode()
                 if "/commits/" in url:
                     return json.dumps({"sha": "c" * 40}).encode()
-                return LOCK
+                assert "codeload.github.com" in url and url.endswith("/tar.gz/" + "c" * 40), url
+                return archive_of(url.split("/")[4] + "-" + "c" * 40)
 
             return get
 
+        def archive_of(top, beside=None):
+            packed = io.BytesIO()
+            with tarfile.open(fileobj=packed, mode="w:gz") as tar:
+                for name, data in [(f"{top}/Cargo.lock", LOCK), (f"{top}/src/main.rs", b"fn")]:
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+                link = tarfile.TarInfo(f"{top}/link")
+                link.type, link.linkname = tarfile.SYMTYPE, "src/main.rs"
+                tar.addfile(link)
+                if beside:
+                    tar.addfile(tarfile.TarInfo(beside))
+            return packed.getvalue()
+
+        def tree_of(lock):
+            entries = [
+                f"f Cargo.lock\0{hashlib.sha256(lock).hexdigest()}\n",
+                "f src/main.rs\0" + hashlib.sha256(b"fn").hexdigest() + "\n",
+                "l link\0src/main.rs\n",
+            ]
+            return hashlib.sha256("".join(sorted(entries)).encode()).hexdigest()
+
         LOCK = b'version = 4\n\n[[package]]\nname = "kept"\nversion = "1.0.0"\n'
+        assert archive_tree(archive_of("a-1"), "a-1")[0] == tree_of(LOCK)
+        # An archive with a name beside the one directory is refused.
+        try:
+            archive_tree(archive_of("a-1", beside="b-2"), "a-1")
+        except SystemExit as refused:
+            assert "outside a-1" in str(refused), refused
+        else:
+            raise AssertionError("an archive with a second name was taken")
         assert bump_guest("aube", aube_get("v2.8.1")) is None
         assert bump_guest("aube", aube_get("v2.7.9")) is None
         # A release of another package of the repository is refused.
@@ -609,6 +681,7 @@ def self_test():
             "tag": "v2.10.0",
             "revision": "c" * 40,
             "lock_sha256": hashlib.sha256(LOCK).hexdigest(),
+            "tree_sha256": tree_of(LOCK),
         }, lock
         # The exception whose crate the release no longer locks goes from both
         # files; the other stays, and so does the rest of evidence.py.

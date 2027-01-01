@@ -10307,12 +10307,24 @@ pub(crate) fn wait_for_read_until<T>(
     file: &Arc<dyn FileHandle>,
     dontwait: bool,
     wait: crate::sockets::Wait,
+    read: impl FnMut() -> Result<T, Errno>,
+) -> Result<T, Errno> {
+    let look = || crate::sockets::look(file, true);
+    wait_for_read_looking(c, file, (dontwait, wait), look, read)
+}
+/// [`wait_for_read_until`] with a `look` of its own at whether the read
+/// that slept has woken ([`crate::waits::Slept::attempt`]).
+pub(crate) fn wait_for_read_looking<T>(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    (dontwait, wait): (bool, crate::sockets::Wait),
+    look: impl Fn() -> crate::waits::Found,
     mut read: impl FnMut() -> Result<T, Errno>,
 ) -> Result<T, Errno> {
     let mut slept = crate::waits::Slept::default().timed(!wait.forever());
     loop {
         let ticket = c.files.readiness.token.value();
-        match slept.attempt(c.host, || crate::sockets::look(file, true), &mut read) {
+        match slept.attempt(c.host, &look, &mut read) {
             Err(e)
                 if e == Errno::EAGAIN
                     && !dontwait

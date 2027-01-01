@@ -899,6 +899,18 @@ impl Stream {
     pub fn holds_past(&self, skip: usize) -> bool {
         self.lock().heard(skip)
     }
+    /// Whether the bytes waiting to be read cannot come to be `count` before
+    /// a read: they fill the buffer, its driver has no memory for more, or
+    /// what is left of the window a sender was told takes fewer, and no more
+    /// than a segment.
+    #[must_use]
+    pub fn full(&self, count: usize) -> bool {
+        let s = self.lock();
+        let n = s.received.len();
+        s.starved.is_some()
+            || n >= s.receive_limit
+            || (s.stopped() && n.saturating_add(s.window_left()) < count)
+    }
     /// The bytes waiting to be read and waiting to be sent.
     #[must_use]
     pub fn queued(&self) -> (usize, usize) {
@@ -2228,6 +2240,33 @@ mod tests {
         assert!(stream.readiness().read_closed);
         assert_eq!(stream.read(&mut buf, false), Ok(0));
         assert!(wakes.load(Ordering::SeqCst) >= 5);
+    }
+
+    /// Whether as many bytes as a reader wants cannot come before a read: a
+    /// full buffer, a window told to the sender that ends before them with
+    /// no more than a segment left, and no memory for the driver.
+    #[test]
+    fn a_stream_is_full_for_more_than_can_come() {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        stream.connected(None);
+        stream.set_limits(BUFFER, 10000);
+        assert_eq!(stream.receive(&[0; 9000]), 9000);
+        assert!(!stream.full(20000));
+        assert_eq!(stream.receive(&[0; 9000]), 1000);
+        assert!(stream.full(20000));
+        // 5000 more may come, and then 1000, of the 9000 it is told of.
+        let told = Stream::new("127.0.0.1:80".parse().unwrap());
+        told.connected(None);
+        told.set_limits(BUFFER, 10000);
+        assert_eq!(told.advertise(3000), 9000);
+        assert_eq!(told.receive(&[0; 4000]), 4000);
+        assert!(!told.full(9001));
+        assert_eq!(told.receive(&[0; 4000]), 4000);
+        assert_eq!([9000, 9001].map(|n| told.full(n)), [false, true]);
+        let starved = open_under(&Limit::new(0));
+        assert!(!starved.full(20000));
+        assert_eq!(starved.receive(&[7; FIRST + 1]), FIRST);
+        assert!(starved.full(20000));
     }
 
     /// A full stream reads as writable again only once the room is at

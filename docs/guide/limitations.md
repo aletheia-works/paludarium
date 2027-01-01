@@ -3002,7 +3002,8 @@ still follow 7.0 and are moving to master
   connected, a listener, a connection the host carries and a UDP socket
   refuse it and do not tell it, and a connection that `connect` with
   `AF_UNSPEC` ends loses it. A blocking `MSG_PEEK` under it is not held
-  back and takes what there is. Whether Linux finds such a connection
+  back and takes what there is; with `MSG_WAITALL`, one that found nothing
+  at first ends as soon as all it asks for has come. Whether Linux finds such a connection
   readable before its buffer is full was not compared. `IP_MTU` and
   `IPV6_MTU` are `ENOPROTOOPT` (this is being implemented), and the path
   MTU options do not reach a connection the host carries. What a closed
@@ -3064,6 +3065,12 @@ still follow 7.0 and are moving to master
   with AppArmor `SO_PEERSEC` gives the peer's label. `SO_RCVTIMEO` and
   `SO_SNDTIMEO` round to a 1000 Hz tick, where Linux rounds to its own
   `CONFIG_HZ`.
+- **A peek for all of its buffer, in part**: a blocking `recv` with
+  `MSG_PEEK` and `MSG_WAITALL` on TCP that asks for more than the receive
+  buffer holds returns what there is once that is full, where Linux waits
+  until its time is up, for good without one. One whose bytes another call
+  reads as it waits returns those it had found, where Linux goes on with
+  what comes next.
 - **Signals ignored at the start**: in WebAssembly and on a Windows host no
   signal starts ignored, where Linux's `execve` keeps the ones the program
   was started with ignored.

@@ -8807,7 +8807,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `SO_ERROR` で）。
   - **データ**：`read`、`write`、`send`／`recv`、`sendto`／`recvfrom`、
     `sendmsg`／`recvmsg` を、`MSG_PEEK`、`MSG_WAITALL`、`MSG_DONTWAIT`、
-    `MSG_NOSIGNAL` とともに使えます。書き込みはすべて送るまで続きます。相手が
+    `MSG_NOSIGNAL` とともに使えます。TCP でブロックする `MSG_PEEK` は、`MSG_WAITALL` と一緒なら、
+    Linux と同じく、求めたバイトがすべて届くまで待ち、データを残します。時間切れ、入力の終わり、
+    エラー、シグナル、すぐ次に来た緊急バイトでは、それより少なくても返します。バッファーに
+    書き込めないバイトが届いたときは、その手前までを返します。`SO_PEEK_OFF` は、見つけた分ずつ
+    進みます。書き込みはすべて送るまで続きます。相手が
     リセットした接続は、その誤りを 1 回返し、そのあとは入力の終わりです。接続したことの
     ないソケットや、`shutdown(SHUT_WR)` のあとの送信は `EPIPE` で、`SIGPIPE` も
     送ります。接続したことのないソケットの受信は `ENOTCONN`、読み込みを閉じたあとなら

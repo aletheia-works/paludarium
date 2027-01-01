@@ -5358,7 +5358,23 @@ impl InetSocket {
     /// Where a receive that `take`s so starts with `SO_PEEK_OFF` at `at`,
     /// if not at the first byte.
     fn starts(at: i32, take: Take) -> Option<usize> {
-        usize::try_from(at).ok().filter(|_| take == Take::Look)
+        match take {
+            Take::Look => usize::try_from(at).ok(),
+            Take::On((start, _)) => Some(start),
+            _ => None,
+        }
+    }
+    /// Whether a peek for all that goes on from `start`, once `read` bytes
+    /// had been read, is over with what it has: another call took bytes
+    /// since, the urgent mark is next, or nothing more is there and an
+    /// error waits, which the next call is to find, or `len` more bytes
+    /// cannot come before a read ([`Stream::full`]).
+    fn peeked_all(s: &State, stream: &Stream, (start, read): (usize, u64), len: usize) -> bool {
+        let mark = Self::joined(s).and_then(|(link, side)| link.urgent_state(side).2);
+        s.counts.read != read
+            || mark == Some(start)
+            || (stream.queued().0 <= start
+                && (s.error.is_some() || stream.full(start.saturating_add(len))))
     }
     /// Moves `SO_PEEK_OFF` from `at`, where the receive found it, by the
     /// `count` bytes it returned: on for a peek, back for a read, not
@@ -5367,7 +5383,7 @@ impl InetSocket {
         let count = i32::try_from(count).unwrap_or(i32::MAX);
         let to = match take {
             _ if at < 0 => return,
-            Take::Look => at.saturating_add(count),
+            Take::Look | Take::On(_) => at.saturating_add(count),
             Take::Away => at.saturating_sub(count).max(0),
             Take::Spliced | Take::Ahead => return,
         };
@@ -5432,6 +5448,11 @@ impl InetSocket {
                 None => Err(ENOTCONN),
             };
         };
+        if let Take::On(peeked) = take
+            && Self::peeked_all(&s, &stream, peeked, buf.len())
+        {
+            return Ok(Received::bytes(0));
+        }
         let ends = !peek && buf.len() > 0;
         let queued = stream.queued().0.saturating_sub(from);
         if s.read_shut && queued == 0 {
@@ -5444,13 +5465,13 @@ impl InetSocket {
             Some((link, side)) => link.read(side, &stream, buf, (peek.then_some(from), inline)),
             None if peek => stream
                 .peek_from(from, buf)
-                .map(|(n, stamp)| (n, false, stamp)),
+                .map(|(n, stamp)| (n, 0, false, stamp)),
             None => stream
                 .read_stamped(buf, false)
-                .map(|(n, stamp)| (n, false, stamp)),
+                .map(|(n, stamp)| (n, 0, false, stamp)),
         };
         match read {
-            Ok((n, at_mark, came)) => {
+            Ok((n, passed, at_mark, came)) => {
                 s.eof_read |= n == 0 && ends && stream.readiness().read_closed;
                 if n > 0 && !peek {
                     s.counts.read += n as u64;
@@ -5463,10 +5484,13 @@ impl InetSocket {
                 Ok(Received {
                     at_mark,
                     came,
+                    peeked: (from + passed + n, s.counts.read),
                     ..Received::bytes(n)
                 })
             }
             Err(e) if e == Errno::EAGAIN => Err(e),
+            // The error is for the call after one that has bytes.
+            Err(_) if matches!(take, Take::On(_)) => Ok(Received::bytes(0)),
             Err(_) => match s.take_error() {
                 Some(error) => Err(error),
                 None => Ok(Received::bytes(0)),
@@ -9851,6 +9875,10 @@ struct Received {
     arrival: Option<Arrival>,
     /// The size of the segments a datagram taken whole was sent in, else 0.
     segment: u16,
+    /// Of a stream's receive, how far into the bytes that waited it went,
+    /// an urgent byte it passed over too, and how many had been read by
+    /// then: where a peek goes on.
+    peeked: (usize, u64),
 }
 impl Received {
     fn bytes(count: usize) -> Self {
@@ -9866,6 +9894,7 @@ impl Received {
             tos: 0,
             arrival: None,
             segment: 0,
+            peeked: (0, 0),
         }
     }
 }
@@ -12317,6 +12346,9 @@ enum Take {
     Spliced,
     /// Leaves it, starting from `SO_PEEK_OFF`, which moves on: `MSG_PEEK`.
     Look,
+    /// Leaves it, as a `MSG_PEEK` for all does that goes on from
+    /// [`Received::peeked`] of its turn before; `SO_PEEK_OFF` moves on.
+    On((usize, u64)),
     /// Leaves it from the first byte, to tell what [`Take::Away`] would
     /// take.
     Ahead,
@@ -12324,7 +12356,7 @@ enum Take {
 impl Take {
     /// Whether what it finds stays.
     fn leaves(self) -> bool {
-        matches!(self, Self::Look | Self::Ahead)
+        matches!(self, Self::Look | Self::On(_) | Self::Ahead)
     }
 }
 /// A splice from an inet socket into `buf`, without waiting if `nowait`.
@@ -12473,10 +12505,12 @@ pub(crate) fn read(
     let how = (Take::Away, usize::MAX);
     Some(receive(c, file, socket, &mut Target::Slice(buf), flags, how).map(|got| got.count))
 }
-/// Waits for a connection's input with `read` under `SO_RCVLOWAT` above 1.
-/// As `tcp_data_ready` wakes a sleeping read only once that many bytes
-/// wait, a read that has slept takes nothing until then
-/// ([`InetSocket::heard`]); as its time is up it takes what there is.
+/// Waits for a connection's input with `read` under `SO_RCVLOWAT` above 1,
+/// or for a peek for all that goes on past the bytes it has: of neither
+/// does a look at the socket tell whether it is ready. As `tcp_data_ready`
+/// wakes a sleeping read only once that many bytes wait, a read that has
+/// slept takes nothing until then ([`InetSocket::heard`]); as its time is up
+/// it takes what there is.
 fn wait_marked<T>(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -12487,7 +12521,8 @@ fn wait_marked<T>(
     let mut slept = false;
     // Bytes may wait that this read has not looked at.
     let mut held = false;
-    let result = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
+    let look = || crate::waits::Found::Other;
+    let result = crate::files::wait_for_read_looking(c, file, (dontwait, wait), look, || {
         held = std::mem::replace(&mut slept, true) && !socket.heard();
         if held {
             return Err(Errno::EAGAIN);
@@ -12556,9 +12591,11 @@ fn receive_marked(
 }
 /// Receives for recvfrom or recvmsg, as `take` says: `MSG_PEEK` keeps the
 /// bytes, and on TCP `MSG_WAITALL` waits until the buffer is full, the
-/// input ends or the read reaches the urgent mark, and `MSG_OOB` takes the
-/// urgent byte (UDP ignores it, as Linux's `udp_recvmsg`). `room` is
-/// [`InetSocket::receive`]'s.
+/// input ends or the read reaches the urgent mark, a peek too
+/// ([`InetSocket::peeked_all`]), and `MSG_OOB` takes the urgent byte (UDP
+/// ignores it, as Linux's `udp_recvmsg`). `room` is
+/// [`InetSocket::receive`]'s. A peek for all whose further bytes run past
+/// it ends with those before them.
 fn receive(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -12589,21 +12626,32 @@ fn receive(
     let mut received = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
         socket.receive(buf, how, waits, room)
     })?;
-    if socket.datagram || flags & MSG_WAITALL == 0 || take != Take::Away {
+    if socket.datagram || flags & MSG_WAITALL == 0 || take == Take::Ahead {
         return Ok(received);
     }
     // One buffer for the rest, grown again on each turn.
     let mut more_bytes = Vec::new();
     while received.count > 0 && received.count < buf.len() && !received.at_mark {
+        // What its copy has room for; the first turn's may fault.
+        let Some(room) = room.checked_sub(received.count) else {
+            break;
+        };
         let mut rest = match buf {
             Target::Slice(buf) => Target::Slice(&mut buf[received.count..]),
             Target::Grow(_, cap) => Target::Grow(&mut more_bytes, *cap - received.count),
         };
-        let more = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-            socket.receive(&mut rest, (Take::Away, false), waits, room)
-        });
+        let more = if take == Take::Look {
+            let how = (Take::On(received.peeked), false);
+            wait_marked(c, file, socket, (dontwait, wait), || {
+                socket.receive(&mut rest, how, waits, room)
+            })
+        } else {
+            crate::files::wait_for_read_until(c, file, dontwait, wait, || {
+                socket.receive(&mut rest, (take, false), waits, room)
+            })
+        };
         match more {
-            Ok(more) if more.count > 0 => {
+            Ok(more) if (1..=room).contains(&more.count) => {
                 if let Target::Grow(buf, _) = buf {
                     join_rest(
                         buf,
@@ -12614,6 +12662,7 @@ fn receive(
                 received.count += more.count;
                 received.at_mark = more.at_mark;
                 received.came = more.came.or(received.came);
+                received.peeked = more.peeked;
             }
             _ => break,
         }

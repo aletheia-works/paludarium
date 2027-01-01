@@ -6673,16 +6673,193 @@ fn a_ring_read_of_a_datagram_socket_shut_for_reading_ends() {
     assert_eq!((word(&f, rings + 8), word(&f, rings + 12)), (0, 1));
     assert_eq!((word(&f, rings + 64), word(&f, rings + 72)), (1, 0));
 }
-/// A peek for all of its buffer returns what has come.
+/// `MSG_PEEK` and `MSG_WAITALL`.
+const PEEK_ALL: u64 = 0x102;
+/// A peek for all of `len` bytes, as `then` happens once it sleeps: what it
+/// gives, and whether it waited to its time ([`patient_pair`]).
+fn peek_all(
+    f: &mut Fixture,
+    fd: u64,
+    len: u64,
+    then: impl FnOnce() + Send + 'static,
+) -> (Result<String, i64>, bool) {
+    *f.host.action.lock().unwrap() = Some(Box::new(then));
+    let (r, waited) = timed_receive(f, [fd, DATA + 0x400, len, PEEK_ALL]);
+    *f.host.action.lock().unwrap() = None;
+    let got = usize::try_from(r).map_err(|_| r).map(|n| {
+        let mut got = vec![0; n];
+        f.mem.read(GuestAddr(DATA + 0x400), &mut got).unwrap();
+        String::from_utf8(got).unwrap()
+    });
+    (got, waited >= 90)
+}
+/// A peek for all of its buffer waits until so many bytes have come, or its
+/// time is up, and leaves them; one that does not wait takes what there is.
+/// `SO_PEEK_OFF` moves on by each part.
 #[test]
-fn a_peek_for_all_returns_what_has_come() {
-    const PEEK: u64 = 2;
-    const WAITALL: u64 = 0x100;
+fn a_peek_for_all_waits_for_all() {
+    const DONTWAIT: u64 = 0x40;
     let mut f = network_fixture(&[]);
     let (server, client) = patient_pair(&mut f);
+    let text = |text: &str| Ok(text.to_owned());
     send_bytes(&mut f, client, b"01234567", 0);
-    let got = timed_receive(&mut f, [server, DATA + 0x400, 9, PEEK | WAITALL]);
+    assert_eq!(
+        peek_all(&mut f, server, 8, || ()),
+        (text("01234567"), false)
+    );
+    assert_eq!(peek_all(&mut f, server, 9, || ()), (text("01234567"), true));
+    let got = timed_receive(&mut f, [server, DATA + 0x400, 9, PEEK_ALL | DONTWAIT]);
     assert_eq!(got, (8, 0));
+    let sender = Arc::clone(&f.kernel.files.descriptor(client).unwrap().file);
+    let send = |bytes: &'static [u8]| {
+        let sender = Arc::clone(&sender);
+        move || assert_eq!(sender.write(bytes), Ok(bytes.len()))
+    };
+    let got = peek_all(&mut f, server, 10, send(b"89a"));
+    assert_eq!(got, (text("0123456789"), false));
+    socket_int(&mut f, server, 42, Some(9));
+    let got = peek_all(&mut f, server, 4, send(b"bcd"));
+    assert_eq!(got, (text("9abc"), false));
+    assert_eq!(socket_int(&mut f, server, 42, None), 13);
+    // With fewer as its time is up, it has moved on by those.
+    assert_eq!(peek_all(&mut f, server, 4, || ()), (text("d"), true));
+    assert_eq!(socket_int(&mut f, server, 42, None), 14);
+    let all = receive_bytes(&mut f, server, 20, DONTWAIT).unwrap();
+    assert_eq!(all, b"0123456789abcd");
+}
+/// A peek for all that started at the urgent mark goes on past the bytes it
+/// has and the urgent byte; one that reaches a mark ends there.
+#[test]
+fn a_peek_for_all_passes_the_urgent_byte_once() {
+    let mut f = network_fixture(&[]);
+    let (server, client) = patient_pair(&mut f);
+    send_bytes(&mut f, client, b"X", 1);
+    send_bytes(&mut f, client, b"ab", 0);
+    let sender = Arc::clone(&f.kernel.files.descriptor(client).unwrap().file);
+    let got = peek_all(&mut f, server, 4, move || {
+        sender.write(b"cd").unwrap();
+    });
+    assert_eq!(got, (Ok("abcd".to_owned()), false));
+    send_bytes(&mut f, client, b"Y", 1);
+    let got = peek_all(&mut f, server, 9, || ());
+    assert_eq!(got, (Ok("abcd".to_owned()), false));
+}
+/// What ends a peek for all with fewer: bytes that another call reads as it
+/// sleeps, and a buffer that holds no more, which a read would have to
+/// empty first.
+#[test]
+fn a_peek_for_all_ends_where_no_wait_gives_it_all() {
+    let mut f = network_fixture(&[]);
+    let (server, client) = patient_pair(&mut f);
+    send_bytes(&mut f, client, b"abcd", 0);
+    let reader = Arc::clone(&f.kernel.files.descriptor(server).unwrap().file);
+    let got = peek_all(&mut f, server, 6, move || {
+        assert_eq!(reader.read(&mut [0; 3]), Ok(3));
+    });
+    assert_eq!(got, (Ok("abcd".to_owned()), false));
+    assert_eq!(receive_bytes(&mut f, server, 9, 0).unwrap(), b"d");
+    // `SO_RCVBUF` of 1000 doubles to 2304, whose half is for the bytes.
+    assert_eq!(socket_int(&mut f, server, 8, Some(1000)), 2304);
+    send_bytes(&mut f, client, &[b'z'; 1000], 0);
+    let got = timed_receive(&mut f, [server, DATA + 0x400, 1100, PEEK_ALL]);
+    assert_eq!((got.0, got.1 >= 90), (1000, true));
+    send_bytes(&mut f, client, &[b'z'; 152], 0);
+    for (len, all) in [(1152, 1152), (1153, 1152), (0x2000, 1152)] {
+        let got = timed_receive(&mut f, [server, DATA + 0x400, len, PEEK_ALL]);
+        assert_eq!(got, (all, 0), "{len}");
+    }
+}
+/// A peek for all whose further bytes run past the memory it can write ends
+/// with those before them; where the first do, it is `EFAULT`.
+#[test]
+fn a_peek_for_all_ends_before_bytes_that_fault() {
+    let mut f = network_fixture(&[]);
+    let (server, client) = patient_pair(&mut f);
+    let at = DATA + 0x4000 - 5;
+    let sender = Arc::clone(&f.kernel.files.descriptor(client).unwrap().file);
+    socket_int(&mut f, server, 42, Some(0));
+    send_bytes(&mut f, client, b"abc", 0);
+    *f.host.action.lock().unwrap() = Some(Box::new(move || {
+        sender.write(b"def").unwrap();
+    }));
+    assert_eq!(timed_receive(&mut f, [server, at, 8, PEEK_ALL]).0, 3);
+    assert_eq!(socket_int(&mut f, server, 42, None), 3);
+    socket_int(&mut f, server, 42, Some(0));
+    let got = timed_receive(&mut f, [server, at, 8, PEEK_ALL]);
+    assert_eq!(got, (-i64::from(Errno::EFAULT.0), 0));
+    assert_eq!(socket_int(&mut f, server, 42, None), 0);
+}
+/// A peek for all of a connection the host carries waits for more, and
+/// returns what there is once the stream is full or fails; the error is the
+/// next call's that finds nothing.
+#[test]
+fn a_peek_for_all_of_a_host_connection_ends_at_a_full_buffer() {
+    const FULL: usize = paludarium_host::net::BUFFER;
+    let mut f = network_fixture(&["127.0.0.1"]);
+    let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 80);
+    let connecting = Errno(115).to_syscall_return();
+    assert_eq!(f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]), connecting);
+    let stream = f.host.streams.lock().unwrap()[0].clone();
+    stream.connected(None);
+    assert_eq!(f.ret(72, [fd, 4, 0, 0, 0, 0]), 0);
+    let room = f.ret(9, [0, 2 * FULL as u64, 3, 0x22, u64::MAX, 0]);
+    let started = f.host.now.load(Ordering::SeqCst);
+    let mut peek = |then: Action| {
+        *f.host.action.lock().unwrap() = Some(then);
+        f.ret(45, [fd, room, 2 * FULL as u64, PEEK_ALL, 0, 0]) as i64
+    };
+    // It has no time of its own: only what comes ends it.
+    stream.receive(&[7; 10]);
+    let host = Arc::clone(&stream);
+    let fills = Box::new(move || assert_eq!(host.receive(&[7; FULL]), FULL - 10));
+    assert_eq!(peek(fills), FULL as i64);
+    assert_eq!(peek(Box::new(|| panic!("it waited"))), FULL as i64);
+    assert_eq!(stream.read(&mut vec![0; FULL - 5], false), Ok(FULL - 5));
+    let host = Arc::clone(&stream);
+    assert_eq!(peek(Box::new(move || host.fail(Errno(104)))), 5);
+    assert_eq!(f.host.now.load(Ordering::SeqCst), started);
+    *f.host.action.lock().unwrap() = None;
+    assert_eq!(receive_bytes(&mut f, fd, 9, 0).map(|b| b.len()), Ok(5));
+    assert_eq!(receive_bytes(&mut f, fd, 9, 0), Err(-104));
+}
+/// A deadline task that sleeps in a peek for all, with bytes there, has not
+/// woken until the call is over, whatever else ends a wait of it: its new
+/// period starts then.
+#[test]
+fn a_deadline_task_sleeps_on_in_a_peek_for_all() {
+    const MS: u64 = 1_000_000;
+    let mut f = network_fixture(&[]);
+    let (server, client) = patient_pair(&mut f);
+    send_bytes(&mut f, client, b"abc", 0);
+    // 1 ms every 30.
+    let attr = [48 | 6 << 32, 0, 0, MS, 30 * MS, 30 * MS].map(u64::to_le_bytes);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &attr.concat())
+        .unwrap();
+    assert_eq!(f.ret(314, [0, DATA + 0x200, 0, 0, 0, 0]), 0);
+    let group = Arc::clone(&f.kernel.group);
+    let used = crate::Usage::default();
+    used.deadline.store(true, Ordering::SeqCst);
+    let entered = crate::waits::Deadline::enter(&group, f.thread.tid, &used, Some(0));
+    assert!(entered.is_some());
+    let event = f.event(0);
+    let event = Arc::clone(&f.kernel.files.descriptor(event).unwrap().file);
+    let (host, of, tid) = (Arc::clone(&f.host), Arc::clone(&group), f.thread.tid);
+    let (tell, told) = std::sync::mpsc::channel();
+    let before = group.sched(tid).dl.deadline;
+    let got = peek_all(&mut f, server, 5, move || {
+        // Past its deadline another file wakes it, and it sleeps again.
+        host.now.store(80 * MS, Ordering::SeqCst);
+        event.write(&1u64.to_le_bytes()).unwrap();
+        *host.action.lock().unwrap() = Some(Box::new(move || {
+            tell.send(of.sched(tid).dl.deadline).unwrap();
+        }));
+    });
+    assert_eq!(got, (Ok("abc".to_owned()), true));
+    assert_eq!(told.recv(), Ok(before));
+    assert_eq!(f.host.now.load(Ordering::SeqCst), 100 * MS);
+    assert_eq!(group.sched(tid).dl.deadline, 130 * MS);
 }
 /// A connection's bytes are what a read that slept wakes for, unless
 /// `SO_PEEK_OFF` may start its peek past them.

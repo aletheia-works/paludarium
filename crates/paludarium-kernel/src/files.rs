@@ -19669,10 +19669,11 @@ pub(crate) fn shown_number(id: u32) -> Option<u32> {
 fn way_searched(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
     // Without the slashes after the last name, which would have a link
     // there followed: the call that makes the name follows none. A way
-    // that jumped through a magic link is known by its text as read.
+    // that jumped through a magic link is known by its text as read, so
+    // one with such slashes is left to the call.
     let raw = match crate::permissions::trimmed(raw) {
         b"" => raw,
-        _ if c.files.jumped(raw).is_some() => raw,
+        trimmed if trimmed.len() < raw.len() && c.files.jumped(raw).is_some() => return true,
         trimmed => trimmed,
     };
     let searched = crate::permissions::search(c, &c.process.credentials, dir, raw, false);
@@ -19691,8 +19692,9 @@ fn new_parent_through(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Er
     }
     Ok(p)
 }
-/// [`named_parent_through`] for a `link`'s new name `raw` from `dir`, whose
-/// way is searched (`EACCES`) before anything is asked of the name.
+/// [`named_parent_through`] for the new name `raw`, from `dir`, of a `link`
+/// of a queue's descriptor, whose way is searched (`EACCES`) before anything
+/// is asked of the name.
 fn linked_parent_through(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Errno> {
     let p = named_parent_through(c, dir, raw.to_vec())?;
     if !way_searched(c, dir, raw) {

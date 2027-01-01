@@ -506,6 +506,18 @@ fn a_link_with_a_slash_is_the_name_not_the_way() {
         let at = e.put(8, path);
         assert_eq!(e.call(MKDIR, [at, 0o755, 0, 0, 0]), EEXIST, "mkdir {path}");
     }
+    // Through the working directory's own link as well.
+    for (cwd, path) in [("/tmp", "/proc/self/cwd/l/"), ("/dev", "/proc/self/cwd/l/")] {
+        let at = e.put(8, cwd);
+        assert_eq!(e.call(80, [at, 0, 0, 0, 0]), 0);
+        assert_eq!(e.two(86, "/tmp/m/f", path), EEXIST, "link {cwd} {path}");
+        let at = e.put(8, path);
+        assert_eq!(
+            e.call(MKDIR, [at, 0o755, 0, 0, 0]),
+            EEXIST,
+            "mkdir {cwd} {path}"
+        );
+    }
 }
 
 /// Where a new name in `/dev` or `/dev/mqueue` is left to the call as it

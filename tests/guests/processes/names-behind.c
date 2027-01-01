@@ -63,6 +63,12 @@ static void others(void) {
         printf("a link%s: link=%d", ends[e], link(source, name) ? errno : 0);
         printf(" mkdir=%d\n", mkdir(name, 0755) ? errno : 0);
     }
+    /* The same link through the working directory's own link. */
+    char name[128];
+    snprintf(name, sizeof name, "/proc/self/cwd/%s-link/", closed + sizeof "/tmp/" - 1);
+    printf("from here: %d", chdir("/tmp") ? errno : 0);
+    printf(" link=%d", link(source, name) ? errno : 0);
+    printf(" mkdir=%d\n", mkdir(name, 0755) ? errno : 0);
 }
 
 static void all(void) {

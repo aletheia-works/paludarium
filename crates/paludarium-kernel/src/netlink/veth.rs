@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `VETH_INFO_PEER`: the peer's `ifinfomsg` and attributes.
 pub(super) const VETH_INFO_PEER: u16 = 1;
-const ARPHRD_ETHER: u16 = 1;
+pub(super) const ARPHRD_ETHER: u16 = 1;
 const IFF_BROADCAST: u32 = 0x2;
 const IFF_MULTICAST: u32 = 0x1000;
 const IF_OPER_DOWN: u8 = 2;
@@ -135,7 +135,7 @@ pub(super) fn link_message(
     if mask & super::RTEXT_FILTER_NAME_ONLY != 0 {
         return (message(kind, nl_flags, seq, port, &body), Vec::new());
     }
-    attribute(&mut body, super::IFLA_TXQLEN, &u32_of(1000));
+    attribute(&mut body, super::IFLA_TXQLEN, &u32_of(super::TXQLEN));
     let operstate = operstate(network, v);
     attribute(&mut body, super::IFLA_OPERSTATE, &[operstate]);
     attribute(&mut body, super::IFLA_LINKMODE, &[0]);

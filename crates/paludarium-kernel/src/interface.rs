@@ -175,6 +175,10 @@ impl Lifetimes {
     };
 }
 impl V4 {
+    /// The mask of its subnet (`ifa_mask`).
+    pub(crate) fn netmask(&self) -> Ipv4Addr {
+        mask4(self.prefix).into()
+    }
     /// An address the guest asks for on `lo`: `local`, `address` (its
     /// peer, or the same), `prefix` and `scope`.
     pub(crate) fn new(local: Ipv4Addr, address: Ipv4Addr, prefix: u8, scope: u8) -> Self {

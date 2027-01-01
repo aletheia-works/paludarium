@@ -96,6 +96,7 @@ mod fifo_link_tests;
 mod files;
 mod filesystems;
 mod hugetlb;
+mod ifreq;
 mod inet;
 mod interface;
 mod io_accounting;

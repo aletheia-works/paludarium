@@ -235,7 +235,8 @@ static void connection(int listening, const struct sockaddr_in *to) {
     int c = (int)need(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), "a client");
     need(connect(c, (const struct sockaddr *)to, sizeof *to), "connect");
     int d = (int)need(accept4(listening, NULL, NULL, SOCK_CLOEXEC), "accept");
-    printf(" segments of %u and %u", segments(c), segments(d));
+    printf(" segments of %u", segments(c));
+    printf(" and %u", segments(d));
     close(c);
     close(d);
 }

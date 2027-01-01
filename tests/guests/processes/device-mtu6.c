@@ -112,7 +112,6 @@ static void no_detection(void) {
     close(f);
 }
 
-
 /* The attributes of a message that `show` takes. */
 static void show(const unsigned char *at, uint32_t len) {
     uint16_t type;
@@ -144,7 +143,8 @@ static void show(const unsigned char *at, uint32_t len) {
                     m += (metric[0] + 3) & ~3;
                 }
         } else if (type >= 28 && type <= 30) {
-            if (head[1] == 1 /* NDA_DST */) inet_ntop(body[0] == AF_INET6 ? AF_INET6 : AF_INET, value, text, sizeof text);
+            if (head[1] == 1 /* NDA_DST */)
+                inet_ntop(body[0] == AF_INET6 ? AF_INET6 : AF_INET, value, text, sizeof text);
         } else if (head[1] == (type >= 56 ? 7 /* IFA_MULTICAST */ : 1 /* IFA_ADDRESS */))
             inet_ntop(AF_INET6, value, text, sizeof text);
         a += (size_t)((head[0] + 3) & ~3);
@@ -191,7 +191,8 @@ static int route_socket(void) {
     return s;
 }
 static void route(int s, const char *to, uint32_t mtu, int lock) {
-    unsigned char fixed[12] = {AF_INET6, 64, 0, 0, 254 /* RT_TABLE_MAIN */, 3 /* RTPROT_BOOT */, 0, 1 /* RTN_UNICAST */};
+    unsigned char fixed[12] = {AF_INET6, 64, 0, 0, 254 /* RT_TABLE_MAIN */, 3 /* RTPROT_BOOT */,
+                               0,        1 /* RTN_UNICAST */};
     struct in6_addr a;
     int index = 1000;
     uint32_t locked = 1 << 2;
@@ -207,22 +208,22 @@ static void route(int s, const char *to, uint32_t mtu, int lock) {
     }
     ask_netlink(s, to);
 }
-/* Permanent neighbours, of IPv4 and IPv6. */
+/* A permanent neighbour of IPv4 and one of IPv6: more would be told in the
+   order of a hash made with a random number. */
 static void neighbours(int s) {
-    for (int v6 = 0; v6 < 2; v6++)
-        for (int i = 0; i < 2; i++) {
-            unsigned char fixed[12] = {v6 ? AF_INET6 : AF_INET}, mac[6] = {2, 0, 0, 0, 0, 9};
-            int index = 1000, state = 0x80 /* NUD_PERMANENT */;
-            unsigned char to[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 1, [15] = (unsigned char)(8 + i)};
-            unsigned char to4[4] = {10, 0, 0, (unsigned char)(8 + i)};
-            memcpy(fixed + 4, &index, 4);
-            memcpy(fixed + 8, &state, 2);
-            begin(28 /* RTM_NEWNEIGH */, fixed, sizeof fixed);
-            message.flags = 0x505 /* NLM_F_REQUEST, _ACK, _REPLACE, _CREATE */;
-            put(1, v6 ? to : to4, v6 ? 16 : 4);
-            put(2, mac, 6);
-            ask_netlink(s, "a neighbour");
-        }
+    for (int v6 = 0; v6 < 2; v6++) {
+        unsigned char fixed[12] = {v6 ? AF_INET6 : AF_INET}, mac[6] = {2, 0, 0, 0, 0, 9};
+        int index = 1000, state = 0x80 /* NUD_PERMANENT */;
+        unsigned char to[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 1, [15] = 9};
+        unsigned char to4[4] = {10, 0, 0, 9};
+        memcpy(fixed + 4, &index, 4);
+        memcpy(fixed + 8, &state, 2);
+        begin(28 /* RTM_NEWNEIGH */, fixed, sizeof fixed);
+        message.flags = 0x505 /* NLM_F_REQUEST, _ACK, _REPLACE, _CREATE */;
+        put(1, v6 ? to : to4, v6 ? 16 : 4);
+        put(2, mac, 6);
+        ask_netlink(s, "a neighbour");
+    }
 }
 static int by_text(const void *a, const void *b) { return strcmp(a, b); }
 /* The lines of a file of /proc that name the device "one", by its columns from
@@ -294,7 +295,8 @@ static void device(const char *name, int is_up, int mtu) {
 
 int main(void) {
     static const int ready[] = {1450, 1400, 1300, 1400, 1280, 1279, 1000, 1280, 1500, 9000};
-    static const int groups[] = {1 /* RTNLGRP_LINK */, 3 /* RTNLGRP_NEIGH */, 9 /* RTNLGRP_IPV6_IFADDR */, 11 /* RTNLGRP_IPV6_ROUTE */,
+    static const int groups[] = {1 /* RTNLGRP_LINK */,          3 /* RTNLGRP_NEIGH */,
+                                 9 /* RTNLGRP_IPV6_IFADDR */,   11 /* RTNLGRP_IPV6_ROUTE */,
                                  25 /* RTNLGRP_IPV6_NETCONF */, 38 /* RTNLGRP_IPV6_MCADDR */};
     setvbuf(stdout, NULL, _IOLBF, 0);
     need(unshare(CLONE_NEWNET), "the peer's namespace");

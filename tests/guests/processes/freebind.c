@@ -301,6 +301,100 @@ static void later(void) {
     close(e), close(d), close(t), close(a), close(c), close(s), close(u), close(l);
 }
 
+/* Gives lo a local route to 2001:db8:5::/64, which no device has an address
+   of, by netlink: RTM_NEWROUTE (24) in the local table (255), of the host's
+   scope (254) and the type RTN_LOCAL (2). The answer's error. */
+static int add_local_route(void) {
+    struct {
+        unsigned length;
+        unsigned short type, flags;
+        unsigned sequence, port;
+        /* struct rtmsg */
+        unsigned char family, dst_len, src_len, tos, table, protocol, scope, kind;
+        unsigned route_flags;
+        /* RTA_DST, RTA_OIF */
+        unsigned short dst_size, dst_kind;
+        struct in6_addr dst;
+        unsigned short oif_size, oif_kind;
+        unsigned oif;
+    } ask = {.length = sizeof ask,
+             .type = 24,
+             .flags = 0x405,
+             .sequence = 1,
+             .family = AF_INET6,
+             .dst_len = 64,
+             .table = 255,
+             .protocol = 3,
+             .scope = 254,
+             .kind = 2,
+             .dst_size = 20,
+             .dst_kind = 1,
+             .oif_size = 8,
+             .oif_kind = 4,
+             .oif = if_nametoindex("lo")};
+    int answer[80] = {0};
+    answer[4] = -99;
+    int fd = socket(AF_NETLINK, SOCK_RAW, 0);
+    /* An answer that does not come is shown, rather than waited for. */
+    struct timeval most = {5, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof most);
+    inet_pton(AF_INET6, "2001:db8:5::", &ask.dst);
+    send(fd, &ask, sizeof ask, 0);
+    recv(fd, answer, sizeof answer, 0);
+    close(fd);
+    return answer[4];
+}
+/* An address only a local route covers: who may bind it, and whether a
+   datagram from it comes. Whether a connection from it is answered is not
+   shown: Linux 7.4 answers it, and here it times out, as no route leads
+   back to such an address (docs/guide/limitations.md). */
+static void routed(void) {
+    struct sockaddr_storage there;
+    printf("routed: route %d\n", add_local_route());
+    int l = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0), r = socket(AF_INET6, SOCK_DGRAM, 0);
+    socklen_t size = address(&there, "::1", 0);
+    bind(l, (void *)&there, size), bind(r, (void *)&there, size);
+    listen(l, 4);
+    for (int way = 0; way < 2; way++) {
+        int c = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        int u = socket(AF_INET6, SOCK_DGRAM, 0);
+        set(c, IPPROTO_IPV6, IPV6_FREEBIND, way), set(u, IPPROTO_IPV6, IPV6_FREEBIND, way);
+        printf("routed, %s: bind %ld", ways[way], bind_to(c, "2001:db8:5::1", 0));
+        printf(" %ld", bind_to(u, "2001:db8:5::1", 0));
+        size = address(&there, "::1", bound_port(l));
+        printf(" connect %ld", result(connect(c, (void *)&there, size)));
+        size = address(&there, "::1", bound_port(r));
+        printf(" send %ld", result(sendto(u, "r", 1, 0, (void *)&there, size)));
+        struct pollfd q = {r, POLLIN, 0};
+        printf(" comes %d\n", poll(&q, 1, 50));
+        while (recv(r, &there, 1, MSG_DONTWAIT) > 0) {}
+        close(u), close(c);
+    }
+    close(r), close(l);
+}
+/* An IPv6 socket bound to an IPv6 address that is not here takes no IPv4
+   peer: what its connection to an IPv4-mapped address is, on the loopback
+   and where no route leads. */
+static void mapped(void) {
+    static const char *const to[] = {"::ffff:127.0.0.1", "::ffff:192.0.2.9"};
+    struct sockaddr_storage there;
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    socklen_t size = address(&there, "127.0.0.1", 0);
+    bind(l, (void *)&there, size);
+    listen(l, 4);
+    for (int i = 0; i < 2; i++) {
+        int c = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        set(c, IPPROTO_IPV6, IPV6_FREEBIND, 1);
+        printf("mapped, to %s: bind %ld", to[i], bind_to(c, "2001:db8::1", 0));
+        printf(" only %d", get(c, IPPROTO_IPV6, IPV6_V6ONLY));
+        size = address(&there, to[i], bound_port(l));
+        printf(" connect %ld", result(connect(c, (void *)&there, size)));
+        printf(" error %d\n", get(c, SOL_SOCKET, SO_ERROR));
+        close(c);
+    }
+    close(l);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "freebind")) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -323,6 +417,8 @@ int main(int argc, char **argv) {
     sends("192.0.2.1", "127.0.0.1");
     sends("2001:db8::1", "::1");
     later();
+    routed();
+    mapped();
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {

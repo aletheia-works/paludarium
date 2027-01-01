@@ -5691,7 +5691,8 @@ fn a_source_a_connection_took_is_not_one_the_guest_bound() {
 /// Sockets bound, with no option, to an address that is then taken away
 /// are not sockets bound elsewhere: they send, connect and push a datagram
 /// that waited as they did before there were such sockets. Linux 7.4
-/// refuses the first four (`ENETUNREACH`; the last `EDESTADDRREQ`).
+/// answers `ENETUNREACH` to the `sendto` and to both connects, so that the
+/// send after the UDP one is `EDESTADDRREQ` there; the push is not compared.
 #[test]
 fn a_socket_whose_address_is_taken_away_is_as_before() {
     let mut f = network_fixture(&[]);

@@ -1755,10 +1755,10 @@ fn a_return_takes_the_alternate_stack_that_sigaltstack_would() {
 #[test]
 fn a_frame_that_would_leave_the_alternate_stack_ends_the_process() {
     const DISARM: u32 = 1 << 31;
-    let (low, size) = (DATA + 0x2000, 0x2000);
+    let (low, size) = (DATA + 0x1000, 0x1000);
     for (flags, at, onstack, stays) in [
-        (0, 0x1000, false, true),
-        (0, 0x1000, true, true),
+        (0, 0x800, false, true),
+        (0, 0x800, true, true),
         (0, 0x100, false, false),
         (0, 0x100, true, false),
         // Below the red zone it is off the stack, and starts at its top.

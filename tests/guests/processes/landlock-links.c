@@ -88,11 +88,16 @@ static void enforce(int ruleset) {
     close(ruleset);
 }
 
+// The rows that ended early: none of them told what it was for.
+static int cut_short;
+
 static void done(pid_t child) {
     int status;
     need(waitpid(child, &status, 0), "waitpid");
-    if (status)
+    if (status) {
         printf(" ended with %x\n", status);
+        cut_short++;
+    }
 }
 
 static pid_t begin(void) {
@@ -176,9 +181,9 @@ static void of_directories(const char *place) {
     make("a/f");
     int fd = open("a", O_PATH), rules = ruleset();
     need(fd, "a");
-    need(chdir("a"), "a");
     if (place)
         beneath(rules, place);
+    need(chdir("a"), "a");
     let_links(rules);
     enforce(rules);
     char path[64];
@@ -291,7 +296,6 @@ static void refused_first(void) {
     end();
 }
 
-// The kernel's files by a descriptor.
 // The running program under a domain that lets it be read, or written too, but
 // not emptied.
 static void of_the_program(uint64_t allowed) {
@@ -315,6 +319,8 @@ static void of_the_program(uint64_t allowed) {
     printf("/%d", opens(link, O_WRONLY | O_TRUNC));
     end();
 }
+
+// The kernel's files by a descriptor.
 static void of_the_kernels(const char *place) {
     int status = open("/proc/self/status", O_RDONLY), null = open("/dev/null", O_PATH);
     int rules = ruleset();
@@ -671,6 +677,10 @@ int main(void) {
     need(chdir("/"), "/");
     need(umount2(top, MNT_DETACH), top);
     need(rmdir(top), top);
+    if (cut_short) {
+        printf("cut short: %d rows\n", cut_short);
+        return 1;
+    }
     puts("the end");
     return 0;
 }

@@ -17807,7 +17807,8 @@ fn may_open_linked(c: &Context<'_>, stat: &FileStat, flags: u32) -> Result<(), E
     attributes::may_open(creds, stat, flags)
 }
 /// The status and the device of [`named`] of the file at `target`, where a process's
-/// `cwd` or `root` leads, by one lookup of a file that is not the kernel's.
+/// `cwd` or `root` leads, or the `exe` of one whose program no open file holds,
+/// by one lookup of a file that is not the kernel's.
 fn jumped_stat(c: &Context<'_>, target: &Route) -> Result<(FileStat, u64), Errno> {
     if !Generated::of(target).kernels()
         && let Ok(found) = metadata_on(c, target, true)
@@ -17819,7 +17820,8 @@ fn jumped_stat(c: &Context<'_>, target: &Route) -> Result<(FileStat, u64), Errno
 /// The open of `target`, where a process's `cwd` or `root` leads, on the mount
 /// with the unique ID `on`: the open file is at the place of that file, and keeps
 /// the mount there. In a Landlock domain the directory is asked for too
-/// ([`landlock_linked`]).
+/// ([`landlock_linked`]). An `exe` whose program no open file holds comes here
+/// with no mount, and is asked for by the mount found at its path.
 fn open_jumped(
     c: &mut Context<'_>,
     (target, on): (Route, Option<u64>),
@@ -17932,8 +17934,8 @@ fn held_inode(d: &Descriptor) -> Option<crate::proc::Owner> {
 /// [`reopen`] of descriptor `d`, this process's or another's. The link leads
 /// to the file's inode, whose owner then decides who may open it, and no
 /// name is looked up, whether the open succeeds or not. `numbered` for a link
-/// of `fd`, the only ones Landlock is asked for the file of
-/// ([`landlock_reopened`]).
+/// of `fd` and for `exe`, which Landlock is asked for the file of
+/// ([`landlock_reopened`]), not for one of `map_files`.
 fn reopen_descriptor(
     c: &mut Context<'_>,
     h: &Holder,

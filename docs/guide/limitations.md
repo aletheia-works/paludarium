@@ -2413,8 +2413,9 @@ still follow 7.0 and are moving to master
 - **proc file systems, in part**: Landlock checks a file of a proc file system mounted elsewhere, or
   of a bind mount of `/proc`, by its path in the kernel's own `/proc`, so
   a rule on the mount's directory does not reach it (an open by a link in
-  `/proc/<pid>/fd` asks for the directories above the mount the file was
-  opened through as well). A call that takes two
+  `/proc/<pid>/fd`, or by a `cwd` or `root` link, asks for the directories
+  above the mount the file was opened through, or the directory is on, as
+  well). A call that takes two
   paths or descriptors, one through a proc file system `mount` or
   `fsmount` made, reads the other through that file system's view too
   (which can only matter where both are in `/proc`, which most such calls

@@ -3588,7 +3588,8 @@ fn a_running_program_is_refused_in_order() {
     }
 }
 
-/// `O_PATH` asks nothing, whatever has the name of the removed directory.
+/// `O_PATH` asks nothing of the current directory, which an open to read is
+/// refused.
 #[test]
 fn an_o_path_open_of_the_current_directory_asks_nothing() {
     let mut e = Env::new();

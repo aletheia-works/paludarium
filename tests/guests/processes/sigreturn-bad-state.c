@@ -96,7 +96,15 @@ static void sees(int sig, siginfo_t *info, void *context) {
     SAY(", mxcsr %#x, xmm9 %#x", u->uc_mcontext.fpregs->mxcsr, *(unsigned *)&u->uc_mcontext.fpregs->_xmm[9]);
     if (sig != SIGSEGV) return;
     /* Not what the last fault left, where this one is none. */
-    if (!own) SAY(", err %#llx, trap %lld", r[REG_ERR], r[REG_TRAPNO]);
+    if (!own) {
+        /* A return that refuses a selector names it, but not where the CPU
+           returns by FRED's instruction. */
+        unsigned cs = s & 0xfffc, ss = (unsigned)(s >> 48) & 0xfffc;
+        unsigned long long err = (unsigned long long)r[REG_ERR];
+        int names = r[REG_TRAPNO] == 13 && (cs != 0x30 || ss != 0x28) && (err == 0 || err == cs || err == ss);
+        if (names) SAY(", err of the selector or none, trap 13");
+        else SAY(", err %#llx, trap %lld", err, r[REG_TRAPNO]);
+    }
     if (info->si_code == SEGV_MAPERR) SAY(", at %#llx, cr2 %#llx", (unsigned long long)(uintptr_t)info->si_addr, r[REG_CR2]);
     done();
     _exit(0);

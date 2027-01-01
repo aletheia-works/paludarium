@@ -168,8 +168,6 @@ pub(crate) enum Outcome {
     Return(u64),
     Exit(i32),
     Restored,
-    /// `rt_sigreturn` restored a context whose return faults on its SS.
-    RestoredFault(paludarium_cpu::segments::SegmentFault),
     BadFrame,
 }
 
@@ -2134,8 +2132,7 @@ fn sys_clock_nanosleep(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 }
 fn sys_rt_sigreturn(c: &mut Context<'_>, _a: [u64; 6]) -> Outcome {
     match signals::restore(c.process, c.cpu, c.mem) {
-        Ok(None) => Outcome::Restored,
-        Ok(Some(fault)) => Outcome::RestoredFault(fault),
+        Ok(()) => Outcome::Restored,
         Err(()) => Outcome::BadFrame,
     }
 }

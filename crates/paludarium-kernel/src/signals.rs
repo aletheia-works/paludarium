@@ -1,7 +1,7 @@
 //! Checked Linux x86-64 signal frame codec. Offsets are observed by signals-14.
 use crate::sigpending::Share;
 use crate::{AltStack, SS_DISABLE, SignalAction, ThreadState};
-use paludarium_cpu::segments::{self, SegmentFault};
+use paludarium_cpu::segments;
 use paludarium_cpu::{CpuState, FX_WRITTEN, INITIAL_MXCSR, X87, flag, reg};
 use paludarium_host::ClockId;
 use paludarium_mmu::AddressSpace;
@@ -997,24 +997,23 @@ pub(crate) fn install(
 /// with RPL 3; a cs of compatibility mode, which the virtual CPU does not
 /// run, is refused. An ss that is no stack segment is replaced by `__USER_DS`
 /// unless the frame says to restore it strictly (`force_valid_ss`); then the
-/// context is restored and the return to it faults, as Linux's `iret` does,
-/// which `Ok(Some(fault))` gives; so does a cs that is no code segment.
+/// context is restored and the return to it faults, after the signals that
+/// wait, as Linux's `iret` does ([`segments::return_fault`]); so does a cs
+/// that is no code segment.
 ///
 /// A frame that was read gives the thread its mask also where the rest
 /// cannot be restored (`Err`), as Linux takes the mask first: the SIGSEGV
 /// that follows ([`forces_bad_frame`]) finds the signals that mask lets
 /// through. A floating-point state that cannot be read leaves the frame's
-/// registers restored, unless the return to them would fault on its cs or
-/// ss, or its instruction pointer is above user space. A frame with such
-/// an instruction pointer is restored
-/// otherwise, and the return to it is the fault of a fetch; with a cs or
-/// an ss that does not load it is one that cannot be restored. A call
-/// that fails gives 0, as the frame of SIGSEGV's handler then shows.
+/// registers restored, whatever they are, and the thread with the state of
+/// a new one. A frame with an instruction pointer above user space is
+/// restored, and the return to it is the fault of a fetch. A call that
+/// fails gives 0, as the frame of SIGSEGV's handler then shows.
 pub(crate) fn restore(
     process: &mut ThreadState,
     cpu: &mut CpuState,
     mem: &AddressSpace,
-) -> Result<Option<SegmentFault>, ()> {
+) -> Result<(), ()> {
     // The restorer was reached through ret, so RSP points immediately after pretcode.
     let mut b = [0u8; 312];
     let read = cpu.gpr[reg::RSP]
@@ -1051,7 +1050,7 @@ fn restore_read(
     cpu: &mut CpuState,
     mem: &AddressSpace,
     b: &[u8; 312],
-) -> Result<Option<SegmentFault>, ()> {
+) -> Result<(), ()> {
     let saved = process.frames.last().cloned();
     let mut restored = saved
         .as_ref()
@@ -1063,31 +1062,23 @@ fn restore_read(
     // An instruction pointer above user space is restored, as Linux does:
     // the return to it is the fault of a fetch there, which the signals that
     // wait come before, and which runs an entry of the `vsyscall` page
-    // ([`crate::vsyscall`]). Not where the segments do not load or the floating-point
-    // state cannot be read, which were not compared with Linux: those frames
-    // cannot be restored. Any stack pointer is restored: an instruction that
+    // ([`crate::vsyscall`]). Any stack pointer is restored: an instruction that
     // uses it faults as at any other time, and so does the frame of a signal
     // put below it ([`install`]).
-    let fetch_faults = restored.rip.0 >= USER_ADDRESS_LIMIT;
     let selectors = get(b, SC + 144);
     let cs = selectors as u16 | 3;
     let mut ss = (selectors >> 48) as u16 | 3;
     if get(b, UC) & UC_STRICT_RESTORE_SS == 0 {
         ss = valid_stack(ss, mem);
     }
-    // `iret` checks CS before SS.
-    let fault = {
+    let mode = {
         let ldt = mem
             .ldt()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match segments::check_code(cs, &ldt, true) {
-            Ok(segments::CodeMode::Long) => segments::check_stack(ss, &ldt).err(),
-            Ok(segments::CodeMode::Compatibility) => return Err(()),
-            Err(fault) => Some(fault),
-        }
+        segments::check_code(cs, &ldt, true)
     };
-    if fetch_faults && fault.is_some() {
+    if mode == Ok(segments::CodeMode::Compatibility) {
         return Err(());
     }
     // DS, ES, FS and GS are the thread's, not members of the frame.
@@ -1101,8 +1092,17 @@ fn restore_read(
     // FS/GS bases are thread state, not members of Linux sigcontext.
     restored.fs_base = cpu.fs_base;
     restored.gs_base = cpu.gs_base;
+    // `fpu__clear_user_states`, where the frame has no state or one that
+    // cannot be read (`fpu__restore_sig`).
+    let clear = |cpu: &mut CpuState| {
+        cpu.x87 = X87::default();
+        cpu.mxcsr = INITIAL_MXCSR;
+        cpu.xmm = [0; 16];
+    };
     let fp = get(b, SC + 184);
-    if fp != 0 {
+    if fp == 0 {
+        clear(&mut restored);
+    } else {
         let mut f = [0u8; 512];
         let read = fp & 15 == 0
             && mem.read(GuestAddr(fp), &mut f).is_ok()
@@ -1110,19 +1110,11 @@ fn restore_read(
                 .try_into()
                 .is_ok_and(|written| restored.restore_fx_image(written));
         if !read {
-            // A frame whose return would fault on its cs or ss as well is
-            // left alone, like any other that cannot be restored; so is
-            // one that returns to above user space.
-            if fault.is_some() || fetch_faults {
-                return Err(());
-            }
-            // The registers of the frame are the thread's by now: the
-            // handler of the SIGSEGV that follows returns to them. The
-            // floating-point state stays the thread's own.
+            // The registers of the frame are the thread's by now, whatever
+            // they are: the handler of the SIGSEGV that follows returns to
+            // them.
             restored.repeat_continuation = None;
-            restored.x87 = cpu.x87;
-            restored.mxcsr = cpu.mxcsr;
-            restored.xmm = cpu.xmm;
+            clear(&mut restored);
             process.frames.pop();
             *cpu = restored;
             return Err(());
@@ -1154,7 +1146,7 @@ fn restore_read(
     process.alt_stack = alt;
     process.frames.pop();
     *cpu = restored;
-    Ok(fault)
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

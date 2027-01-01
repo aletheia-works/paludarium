@@ -895,13 +895,25 @@ fn sigreturn_to_a_stack_segment_that_does_not_load_faults_there() {
         .write_u64(GuestAddr(base + 48 + 144), 0x0017_0000_0000_0033)
         .unwrap();
     f.thread.cpu.gpr[reg::RSP] += 8;
+    assert_eq!(f.call(nr::RT_SIGRETURN, &[]), Next::Resume);
     // The return's #SS(0x14) is SIGBUS, with no handler: the end.
+    let fault = return_fault(&f).unwrap();
     assert_eq!(
-        f.call(nr::RT_SIGRETURN, &[]),
+        f.kernel.handle(&mut f.thread, &f.mem, fault),
         Next::Exit(ExitStatus::Signaled(7))
     );
     assert_eq!(f.thread.cpu.rip, GuestAddr(0x400000));
     assert_eq!(f.thread.cpu.segments[SS], 0x17);
+}
+/// What the thread does instead of running, where its cs or ss does not
+/// load, as its way back to user space finds.
+fn return_fault(f: &Fixture) -> Option<ExitReason> {
+    let fault = paludarium_cpu::segments::return_fault(&f.thread.cpu, &f.mem)?;
+    Some(ExitReason::SegmentFault {
+        rip: f.thread.cpu.rip,
+        trap: fault.trap(),
+        error: fault.error(),
+    })
 }
 /// What a return that cannot be done gives ([`bad_return`]).
 #[derive(Debug, PartialEq)]
@@ -1010,23 +1022,25 @@ fn bad_return_of(
     let mut next = f.call(nr::RT_SIGRETURN, &[]);
     // Where the thread goes on at the frame's instruction pointer.
     let restored = |f: &Fixture| match how {
-        Spoilt::At(at) => f.thread.cpu.rip == GuestAddr(at),
+        Spoilt::At(at) | Spoilt::CodeAt(at) => f.thread.cpu.rip == GuestAddr(at),
         _ => false,
     };
     if next == Next::Resume && restored(&f) {
-        // The frame is the thread's, and running there is the fault of a
-        // fetch above user space.
+        // The frame is the thread's. The return to it is the fault of its
+        // cs, or else running there that of a fetch above user space.
         let cpu = &f.thread.cpu;
         assert_eq!((cpu.gpr[reg::R12], cpu.gpr[reg::RAX]), (0x1234, 7));
         assert_eq!(f.thread.state.signal_mask, frame | USR2);
-        let fault = ExitReason::PageFault {
+        let fault = return_fault(&f);
+        assert_eq!(fault.is_some(), matches!(how, Spoilt::CodeAt(_)));
+        let fault = fault.unwrap_or(ExitReason::PageFault {
             rip: cpu.rip,
             addr: cpu.rip,
             write: false,
             fetch: true,
             mapped: false,
             present: false,
-        };
+        });
         next = f.kernel.handle(&mut f.thread, &f.mem, fault);
     }
     match next {
@@ -1034,31 +1048,28 @@ fn bad_return_of(
         Next::Resume if f.thread.cpu.rip == GuestAddr(0x400300) => {
             let base = f.thread.cpu.gpr[reg::RSP];
             assert_eq!(f.thread.cpu.gpr[reg::RDI], 11);
-            // Its frame has the 0 the call gave, and the registers of the
-            // frame only where its floating-point state alone was spoilt.
-            let r12 = f.mem.read_u64(GuestAddr(base + 48 + 32)).unwrap();
-            let rax = f.mem.read_u64(GuestAddr(base + 48 + 104)).unwrap();
+            // Its frame has the registers of the spoilt one, with the 0
+            // the call gave where that could not be restored.
+            let at = |offset| f.mem.read_u64(GuestAddr(base + 48 + offset)).unwrap();
+            let (r12, rax, to, cs) = (at(32), at(104), at(128), at(144) as u16);
             match how {
-                // The floating-point state is the one the thread had.
-                Spoilt::State => assert_eq!((r12, rax, f.thread.cpu.xmm[0]), (0x1234, 0, 0xb)),
-                // No register is of a frame that goes to above user space and
-                // cannot be restored.
-                Spoilt::StateAt(_) | Spoilt::CodeAt(_) => {
-                    assert_eq!((r12 == 0x1234, rax), (false, 0))
+                // The floating-point state is a new thread's.
+                Spoilt::State | Spoilt::StateAt(_) | Spoilt::Segment => {
+                    assert_eq!((r12, rax, f.thread.cpu.xmm[0]), (0x1234, 0, 0));
+                    let spoilt = matches!(how, Spoilt::Segment);
+                    assert_eq!(cs, if spoilt { 0x2b } else { 0x33 });
                 }
                 // One whose address is taken is restored whole, so that
                 // SIGSEGV's handler returns to that address; the callers
                 // say which it is.
                 Spoilt::At(at) => {
-                    let to = f.mem.read_u64(GuestAddr(base + 48 + 128)).unwrap();
                     assert_eq!((r12 == 0x1234, rax == 7), (to == at, to == at));
                 }
-                Spoilt::Gone(_) => assert_eq!(rax, 0),
-                // Nor the frame's cs.
-                Spoilt::Segment => {
-                    let selectors = f.mem.read_u64(GuestAddr(base + 48 + 144)).unwrap();
-                    assert_eq!((r12 == 0x1234, rax, selectors as u16), (false, 0, 0x33));
+                // So is one whose cs does not load.
+                Spoilt::CodeAt(at) => {
+                    assert_eq!((r12, rax, to, cs), (0x1234, 7, at, 0x2b));
                 }
+                Spoilt::Gone(_) => assert_eq!(rax, 0),
             }
             let mut code = [0; 4];
             f.mem.read(GuestAddr(base + 8 + 304 + 8), &mut code).unwrap();
@@ -1080,39 +1091,39 @@ fn bad_return_of(
         next => panic!("{next:?} at {:?}", f.thread.cpu.rip),
     }
 }
-/// The frames that go to above user space and are not restored: those whose
-/// floating-point state cannot be read or whose cs does not load, in the
-/// `vsyscall` page or elsewhere. Each gives the same.
+/// The rows of the guest `sigreturn-bad-state`: a frame that goes to above
+/// user space, in the `vsyscall` page or elsewhere, is as one that does not,
+/// where its floating-point state cannot be read or its cs does not load.
 #[test]
-fn a_return_to_an_address_that_is_not_taken_is_as_it_was() {
+fn a_frame_s_bad_state_or_segment_is_the_same_wherever_it_goes() {
+    use Returned::{Ends, Handler, Other};
     use Spoilt::{CodeAt, StateAt};
     const SEGV: u64 = 1 << 10;
     const HANDLER: u64 = 0x400300;
     let (gate, last) = (crate::vsyscall::START, 0xffff_ffff_ffff_f000);
-    let spoilt = [
-        StateAt(gate),
-        CodeAt(gate),
-        StateAt(gate + 0xfff),
-        StateAt(last),
-        StateAt(1 << 63),
-        CodeAt(1 << 63),
-    ];
-    for how in spoilt {
+    for at in [0x400000, gate, gate + 0xfff, last, 1 << 63] {
         for frame in [0, SEGV] {
             for segv in [0, 1, HANDLER] {
-                for (waits, handled) in [
-                    (&[][..], &[][..]),
-                    (&[8], &[]),
-                    (&[8], &[8]),
-                    (&[15], &[]),
-                    (&[11], &[]),
-                    (&[11, 8], &[8]),
-                ] {
-                    assert_eq!(
-                        bad_return(how, frame, segv, waits, handled),
-                        bad_return(CodeAt(last), frame, segv, waits, handled),
-                        "{frame:#x} {segv:#x} {waits:?} {handled:?}"
-                    );
+                let what = format!("{at:#x} {frame:#x} {segv:#x}");
+                let forced = if (frame, segv) == (0, HANDLER) {
+                    Handler(0x80, true, at)
+                } else {
+                    Ends(11)
+                };
+                // The SIGSEGV of a state that cannot be read is forced in
+                // the call, ahead of the signals that wait; that of a cs
+                // comes as the thread returns, after them.
+                let goes = |how, waits: &[i32], handled: &[i32]| {
+                    bad_return(how, frame, segv, waits, handled)
+                };
+                assert_eq!(goes(StateAt(at), &[], &[]), forced, "{what}");
+                assert_eq!(goes(CodeAt(at), &[], &[]), forced, "{what}");
+                for other in [8, 15] {
+                    assert_eq!(goes(CodeAt(at), &[other], &[]), Ends(other), "{what}");
+                    assert_eq!(goes(CodeAt(at), &[other], &[other]), Other, "{what}");
+                    let handled = (frame, segv) == (0, HANDLER);
+                    let first = if handled { Ends(other) } else { Ends(11) };
+                    assert_eq!(goes(StateAt(at), &[other], &[]), first, "{what}");
                 }
             }
         }
@@ -1356,7 +1367,7 @@ fn a_return_to_above_user_space_restores_the_frame_and_faults_there() {
 #[test]
 fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
     use Returned::{Ends, Handler, Other};
-    use Spoilt::{CodeAt, Gone, State};
+    use Spoilt::{Gone, State};
     const SEGV: u64 = 1 << 10;
     const HANDLER: u64 = 0x400300;
     // Forced: fatal where blocked or ignored, and with the frame's mask.
@@ -1406,27 +1417,12 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
             assert_eq!(bad_return(Gone(24), frame, segv, &[11, 8], &[]), Ends(11));
         }
     }
-    // An instruction pointer above user space and a cs that is no code
-    // segment (not a guest row): registers and all, such a frame is one that
-    // cannot be restored.
-    let no_way = CodeAt(0xffff_ffff_ffff_f000);
-    assert_eq!(bad_return(no_way, SEGV, 0, &[], &[]), Ends(11));
-    assert!(matches!(
-        bad_return(no_way, 0, HANDLER, &[], &[]),
-        Handler(0x80, true, at) if at != 0xffff_ffff_ffff_f000
-    ));
-    assert_eq!(bad_return(no_way, SEGV, HANDLER, &[], &[]), Ends(11));
-    assert_eq!(bad_return(no_way, SEGV, 0, &[8], &[]), Ends(11));
-    assert_eq!(bad_return(no_way, SEGV, 0, &[15], &[]), Ends(11));
-    assert_eq!(bad_return(no_way, 0, HANDLER, &[11], &[]), Ends(11));
-    assert_eq!(bad_return(no_way, SEGV, 0, &[11], &[]), Ends(11));
-    // A floating-point state that cannot be read in a frame whose cs does
-    // not load either (not a guest row): no register of it is restored.
+    // Its cs, which would not load either, is the thread's all the same.
     assert_eq!(bad_return(Spoilt::Segment, SEGV, 0, &[], &[]), Ends(11));
-    assert!(matches!(
+    assert_eq!(
         bad_return(Spoilt::Segment, 0, HANDLER, &[], &[]),
-        Handler(0x80, true, at) if at != 0x400000
-    ));
+        Handler(0x80, true, 0x400000)
+    );
 }
 #[test]
 fn modify_ldt_reloads_ds_and_es_that_name_the_table() {

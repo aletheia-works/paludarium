@@ -214,7 +214,15 @@ impl Execution {
             if breakpoints.is_none() {
                 thread.cpu.rflags &= !flag::RF;
             }
-            let reason = if let Some(breakpoints) = &breakpoints {
+            // The return to user space, where it cannot be made.
+            let fault = paludarium_cpu::segments::return_fault(&thread.cpu, memory);
+            let reason = if let Some(fault) = fault {
+                ExitReason::SegmentFault {
+                    rip: thread.cpu.rip,
+                    trap: fault.trap(),
+                    error: fault.error(),
+                }
+            } else if let Some(breakpoints) = &breakpoints {
                 // A tracer's hardware breakpoints: one instruction at a time,
                 // one alone with the trap flag.
                 let budget = if thread.cpu.rflags & flag::TF != 0 {

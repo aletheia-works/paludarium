@@ -3698,13 +3698,6 @@ impl Kernel {
             }
             // The return to the restored context faults on its SS, as
             // Linux's `iret` does, at the restored instruction.
-            syscalls::Outcome::RestoredFault(fault) => {
-                signals::queue(
-                    &mut thread.state,
-                    signals::segment_fault(fault.trap(), fault.error()),
-                );
-                self.checkpoint(thread, mem)
-            }
             syscalls::Outcome::Exit(code) => {
                 let status = ExitStatus::Exited(code & 0xff);
                 thread.state.exit_status = Some(status);

@@ -7,6 +7,8 @@
 //! selectors of the others are kept for `mov` from them, ptrace and the
 //! signal frame.
 
+use paludarium_mmu::AddressSpace;
+
 /// `sreg` numbers, as the `reg` field of `mov` to and from a segment
 /// register encodes them, and indices of [`crate::CpuState::segments`].
 pub const ES: usize = 0;
@@ -251,6 +253,23 @@ pub fn check_code(selector: u16, ldt: &[u64], returning: bool) -> Result<CodeMod
     } else {
         CodeMode::Compatibility
     })
+}
+
+/// The fault of a return to user space (`iret`) with the CS and SS of
+/// `state`, which `rt_sigreturn` and a tracer can make ones that do not
+/// load: CS is checked before SS.
+#[must_use]
+pub fn return_fault(state: &crate::CpuState, mem: &AddressSpace) -> Option<SegmentFault> {
+    let (cs, ss) = (state.segments[CS], state.segments[SS]);
+    if (cs, ss) == (USER_CS, USER_DS) {
+        return None;
+    }
+    let ldt = mem
+        .ldt()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let code = check_code(cs, &ldt, true).err();
+    code.or_else(|| check_stack(ss, &ldt).err())
 }
 
 /// Loads `selector` into segment register `sreg` (not CS) of `state`, as

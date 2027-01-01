@@ -11413,11 +11413,10 @@ one only with an `--allow-net`.
   (`SI_KERNEL`), as Linux: it goes ahead of the signals that wait and ends
   the process where the thread blocks or ignores it. Otherwise its handler's
   frame is set up, and the other signals that the mask lets through are
-  taken after it. The call gives 0. Where only the floating-point state of
-  the frame cannot be read, the registers of the frame are restored, so the
-  handler's frame returns to them, but not where the frame's `cs`, or
-  an `ss` that it says to restore strictly (`UC_STRICT_RESTORE_SS`), does
-  not load either: that frame's registers are left alone. With no
+  taken after it. The call gives 0. Where the floating-point state of the
+  frame cannot be read, the registers of the frame are restored, whatever they
+  are, so the handler's frame returns to them, and the thread has the
+  floating-point state of a new one. With no
   frame to read the mask and the registers stay. Where a `SIGSEGV` waits
   for the thread already as a frame cannot be restored, the process ends at
   once, which is not as Linux ([Limitations](limitations.md)).
@@ -11428,10 +11427,11 @@ one only with an `--allow-net`.
   of a fetch at that address, or #GP's `SIGSEGV` (`SI_KERNEL`, trap 13) where
   the address is not canonical; in the `vsyscall` page it runs the entry there,
   as a call of it does. So it is where a tracer sets such an
-  instruction pointer. Not where its floating-point state cannot be read, or its `cs`
-  or an `ss` that it says to restore strictly does not load: that one
-  cannot be restored, registers and all
-  ([Limitations](limitations.md)). Nor is a frame whose stack pointer is
+  instruction pointer. Nor is a frame whose `cs`, or an `ss` that it says to
+  restore strictly (`UC_STRICT_RESTORE_SS`), does not load: the thread has the
+  frame's registers, those two among them, and its return to user space
+  faults after the signals that wait, with the selector as the error code. So
+  does that of a tracee whose tracer sets such a `cs` or `ss`. Nor is a frame whose stack pointer is
   above user space: the thread goes on with it, an instruction that uses
   it faults there.
 - A signal whose handler's frame cannot be written, as on such a stack,

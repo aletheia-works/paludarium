@@ -1703,18 +1703,11 @@ still follow 7.0 and are moving to master
   segment (`__USER32_CS`, or any code segment `modify_ldt` writes, which
   Linux never makes 64-bit) is `SIGILL` at the transfer, where Linux runs
   32-bit code there, and an `rt_sigreturn` frame whose `cs` is one is a bad
-  frame. A frame whose
-  instruction pointer is above user space is restored, but not where its floating-point state cannot be read, or its `cs` or an `ss`
-  that it says to restore strictly does not load: none of its registers is
-  restored then, which was not compared with Linux. Where a `SIGSEGV` waits for the thread already as a frame
+  frame. Where a `SIGSEGV` waits for the thread already as a frame
   cannot be restored, the process ends at once; on Linux the one that waits
   takes the forced one in and goes in its own turn among the others, so
   that a `SIGILL` or `SIGFPE` that waits, or a handler, may come first.
-  After a floating-point state that could not be read, the thread keeps the
-  state it had, which was not compared with Linux. Where the frame's `cs`, or
-  an `ss` that it says to restore strictly, does not load either, none of the frame's registers is restored, so a
-  `SIGSEGV` handler sees those the thread had; this too was not compared
-  with Linux. A near `call` to an address that is not canonical faults before it
+  A near `call` to an address that is not canonical faults before it
   writes the return address, as AMD's processors do; Intel's write it under
   the stack pointer first, and then fault with the stack pointer where it
   was (Linux 7.4 on a Xeon 6975P-C, on an EPYC 9V45 and on an EPYC 7763).

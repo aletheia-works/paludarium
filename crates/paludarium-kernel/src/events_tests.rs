@@ -10545,6 +10545,14 @@ fn interface_requests_tell_of_devices_and_their_addresses() {
         }
         assert_eq!(f.ret(16, [fd, 0x8921, 8, 0, 0, 0]), errno(14));
         assert_eq!(f.ret(16, [fd, 0x8912, 8, 0, 0, 0]), errno(14));
+        // A buffer at the very end of the addresses, with room and without.
+        for (room, answer) in [(40, errno(14)), (0, 0)] {
+            f.mem
+                .write(GuestAddr(DATA + 0x400), &u64::to_le_bytes(room))
+                .unwrap();
+            f.mem.write(GuestAddr(DATA + 0x408), &[0xff; 8]).unwrap();
+            assert_eq!(f.ret(16, [fd, 0x8912, DATA + 0x400, 0, 0, 0]), answer);
+        }
         assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
     }
 }

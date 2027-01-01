@@ -63,7 +63,8 @@ static void ask_netlink(int s, const char *what) {
 }
 /* A veth pair, `one` of index `index` and of `mtu`, and `two` of `index` - 1. */
 static void pair(int s, int index, uint32_t mtu, const char *first, const char *second) {
-    unsigned char one[6] = {2, 0, 0, 0, (unsigned char)(index & 2), 1}, two[6] = {2, 0, 0, 0, (unsigned char)(index & 2), 2};
+    unsigned char one[6] = {2, 0, 0, 0, (unsigned char)(index & 2), 1},
+                  two[6] = {2, 0, 0, 0, (unsigned char)(index & 2), 2};
     int32_t fixed[4] = {0, index, 0, 0};
     begin(NEWLINK, fixed, sizeof fixed);
     put(1 /* IFLA_ADDRESS */, one, 6);
@@ -84,18 +85,20 @@ static void pair(int s, int index, uint32_t mtu, const char *first, const char *
     ask_netlink(s, "a pair");
 }
 
-
 static int hears, ours;
-static void say(const char *before, const void *ip) {
-    char text[INET6_ADDRSTRLEN] = "none";
-    if (ip) inet_ntop(AF_INET6, ip, text, sizeof text);
-    printf("%s%s", before, text);
+static const char *shown(const void *ip) {
+    static char text[INET6_ADDRSTRLEN];
+    return ip ? inet_ntop(AF_INET6, ip, text, sizeof text) : "none";
 }
+static int by_text(const void *a, const void *b) { return strcmp(a, b); }
 /* The notices of addresses, routes and groups that come until there is none for
    `wait` milliseconds: a new address is told of again once the kernel's work
-   has begun to use it. */
+   has begun to use it. In the order of their text, as some of them come from
+   work the kernel does on the side, in an order of its own. */
 static void heard(int wait) {
     static _Alignas(8) char got[65536];
+    static char lines[256][128];
+    int count = 0;
     struct pollfd p = {hears, POLLIN, 0};
     while (poll(&p, 1, wait) > 0) {
         long n = need(recv(hears, got, sizeof got, 0), "a notice");
@@ -104,6 +107,7 @@ static void heard(int wait) {
             uint16_t type;
             memcpy(&len, got + at, 4), memcpy(&type, got + at + 4, 2);
             const unsigned char *fixed = (unsigned char *)got + at + 16;
+            char *line = lines[need(count < (int)COUNT(lines) ? count++ : -1, "room for the notices")];
             int is_route = type == 24 || type == 25, index = 0;
             const void *value[32] = {0};
             for (long a = at + 16 + (is_route ? 12 : 8); a + 4 <= at + len;) {
@@ -115,24 +119,25 @@ static void heard(int wait) {
             }
             if (is_route) {
                 if (value[4]) memcpy(&index, value[4], 4);
-                say(type == 24 ? "    new route " : "    gone route ", value[1]);
-                printf("/%d kind %d table %d by %d\n", fixed[1], fixed[7], fixed[4], index);
+                snprintf(line, sizeof lines[0], "%s route %s/%d kind %d table %d by %d", type == 24 ? "new" : "gone",
+                         shown(value[1]), fixed[1], fixed[7], fixed[4], index);
             } else if (type > 25) {
                 memcpy(&index, fixed + 4, 4);
-                say(type == 56 /* RTM_NEWMULTICAST */ ? "    joined " : "    left ", value[7]);
-                printf(" on %d, scope %d\n", index, fixed[3]);
+                snprintf(line, sizeof lines[0], "%s %s on %d, scope %d",
+                         type == 56 /* RTM_NEWMULTICAST */ ? "joined" : "left", shown(value[7]), index, fixed[3]);
             } else {
                 uint32_t flags = fixed[2];
                 memcpy(&index, fixed + 4, 4);
                 if (value[8]) memcpy(&flags, value[8], 4);
-                say(type == NEWADDR ? "    new address " : "    gone address ", value[1]);
-                printf("/%d on %d, scope %d, flags %#x\n", fixed[1], index, fixed[3], flags);
+                snprintf(line, sizeof lines[0], "%s address %s/%d on %d, scope %d, flags %#x",
+                         type == NEWADDR ? "new" : "gone", shown(value[1]), fixed[1], index, fixed[3], flags);
             }
             at += (len + 3) & ~3u;
         }
     }
+    qsort(lines, (size_t)count, sizeof lines[0], by_text);
+    for (int i = 0; i < count; i++) printf("    %s\n", lines[i]);
 }
-static int by_text(const void *a, const void *b) { return strcmp(a, b); }
 static void list(void) {
     FILE *f = fopen("/proc/thread-self/net/if_inet6", "r");
     need(f ? 0 : -1, "if_inet6");
@@ -158,8 +163,12 @@ static void ask(int s, const char *of, unsigned r, int index, const char *ip, ui
     q.in6.len = len, q.in6.index = index;
     need(inet_pton(AF_INET6, ip, &q.in6.ip), ip);
     int done = ioctl(s, r, &q);
-    printf("  %s%s of %d, %s/%u: %d %s\n", of, r == SIOCSIFADDR ? "set" : r == SIOCDIFADDR ? "delete" : "peer", index, ip, len, done, done ? strerror(errno) : "");
-    heard(done ? 0 : 30);
+    printf("  %s%s of %d, %s/%u: %d %s\n", of,
+           r == SIOCSIFADDR   ? "set"
+           : r == SIOCDIFADDR ? "delete"
+                              : "peer",
+           index, ip, len, done, done ? strerror(errno) : "");
+    heard(done ? 0 : 60);
 }
 static void up(const char *name, int is) {
     struct ifreq q = {0};
@@ -192,9 +201,23 @@ int main(void) {
     static const struct {
         const char *ip;
         uint32_t len;
-    } each[] = {{"2001:db8::1", 64},  {"2001:db8::1", 64}, {"2001:db8::1", 48}, {"2001:db8::1", 129}, {"2001:db8::2", 128}, {"2001:db8::3", 0},  {"2001:db8::4", 129},
-                {"2001:db8::4", 256}, {"2001:db8::4", 320}, {"2001:db8::4", 0xffffffff}, {"fe80::1", 64}, {"fe80::1", 10}, {"::1", 128},
-                {"::", 64},           {"::ffff:10.0.0.1", 96}, {"ff02::5", 64}, {"fec0::1", 64}};
+    } each[] = {{"2001:db8::1", 64},
+                {"2001:db8::1", 64},
+                {"2001:db8::1", 48},
+                {"2001:db8::1", 129},
+                {"2001:db8::2", 128},
+                {"2001:db8::3", 0},
+                {"2001:db8::4", 129},
+                {"2001:db8::4", 256},
+                {"2001:db8::4", 320},
+                {"2001:db8::4", 0xffffffff},
+                {"fe80::1", 64},
+                {"fe80::1", 10},
+                {"::1", 128},
+                {"::", 64},
+                {"::ffff:10.0.0.1", 96},
+                {"ff02::5", 64},
+                {"fec0::1", 64}};
     static const int of[] = {1001, 1, 0, -1, 77, 1003};
     for (int is = 0; is < 2; is++) {
         printf("%s\n", is ? "up" : "down");
@@ -203,7 +226,8 @@ int main(void) {
             heard(300);
             /* The groups of what comes now. */
             int groups = 38 /* RTNLGRP_IPV6_MCADDR */;
-            need(setsockopt(hears, 270 /* SOL_NETLINK */, 1 /* NETLINK_ADD_MEMBERSHIP */, &groups, sizeof groups), "groups");
+            need(setsockopt(hears, 270 /* SOL_NETLINK */, 1 /* NETLINK_ADD_MEMBERSHIP */, &groups, sizeof groups),
+                 "groups");
         }
         for (size_t d = 0; d < COUNT(of); d++) {
             for (size_t i = 0; i < COUNT(each); i++) ask(ours, "", SIOCSIFADDR, of[d], each[i].ip, each[i].len);
@@ -219,10 +243,13 @@ int main(void) {
     ask(ours, "", SIOCSIFADDR, 1000, "2001:db8:1::1", 64), ask(ours, "", SIOCDIFADDR, 1000, "2001:db8:1::1", 64);
 
     puts("other sockets, and who may");
-    int stream = (int)need(socket(AF_INET6, SOCK_STREAM, 0), "a stream"), four = (int)need(socket(AF_INET, SOCK_DGRAM, 0), "one of IPv4"),
+    int stream = (int)need(socket(AF_INET6, SOCK_STREAM, 0), "a stream"),
+        four = (int)need(socket(AF_INET, SOCK_DGRAM, 0), "one of IPv4"),
         local = (int)need(socket(AF_UNIX, SOCK_DGRAM, 0), "a local one");
-    ask(stream, "a stream's ", SIOCSIFADDR, 1001, "2001:db8:2::1", 64), ask(stream, "a stream's ", SIOCDIFADDR, 1001, "2001:db8:2::1", 64);
-    ask(four, "IPv4's ", SIOCDIFADDR, 1001, "2001:db8:2::1", 64), ask(local, "a local one's ", SIOCSIFADDR, 1001, "2001:db8:2::1", 64);
+    ask(stream, "a stream's ", SIOCSIFADDR, 1001, "2001:db8:2::1", 64),
+        ask(stream, "a stream's ", SIOCDIFADDR, 1001, "2001:db8:2::1", 64);
+    ask(four, "IPv4's ", SIOCDIFADDR, 1001, "2001:db8:2::1", 64),
+        ask(local, "a local one's ", SIOCSIFADDR, 1001, "2001:db8:2::1", 64);
     ask(ours, "", SIOCSIFNETMASK, 1001, "2001:db8:2::1", 64), ask(ours, "", SIOCSIFBRDADDR, 1001, "2001:db8:2::1", 64);
     for (int user = 0; user < 2; user++) {
         if (user) need(setresuid(1000, 1000, 1000), "a user");

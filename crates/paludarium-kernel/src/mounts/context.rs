@@ -403,7 +403,7 @@ enum Given {
 /// gathering them (`EBUSY` otherwise), as `mount`'s options are, a refused
 /// one logging Linux's message; `FSCONFIG_CMD_CREATE` (and `_EXCL`) makes
 /// the superblock, needing `CAP_SYS_ADMIN` over the caller's user namespace
-/// (`EPERM`), and `FSCONFIG_CMD_RECONFIGURE` changes a picked or mounted
+/// (`EPERM`; for a devpts, over that of the caller of `fsopen`), and `FSCONFIG_CMD_RECONFIGURE` changes a picked or mounted
 /// one, as `MS_REMOUNT` does but only for the flags named; a context that
 /// failed takes nothing more (`EBUSY`).
 fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
@@ -597,8 +597,8 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 }
 
 /// `vfs_cmd_create`: a context gathering parameters for a new superblock
-/// (`EBUSY`), `CAP_SYS_ADMIN` over the caller's user namespace
-/// (`mount_capable`, `EPERM`), then the superblock (`vfs_get_tree`), which
+/// (`EBUSY`), `CAP_SYS_ADMIN` over the caller's user namespace, or for a
+/// devpts over that of the caller of `fsopen` (`mount_capable`, `EPERM`), then the superblock (`vfs_get_tree`), which
 /// a failure leaves the context without. With `exclusive` a superblock that
 /// is there already, which only sysfs's can be, is `EBUSY`.
 fn create(c: &Context<'_>, state: &mut State, exclusive: bool) -> Result<u64, Errno> {

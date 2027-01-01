@@ -1447,7 +1447,9 @@ fn new_devpts(
     let user = &c.process.credentials.user.0;
     let (devpts, superblock) = made_devpts(c, asked.options, sb_flags, user);
     let root = crate::files::devpts_root(c, mount_flags, &devpts);
-    let source = (source.or(common.source)).unwrap_or_else(|| b"none".to_vec());
+    // A `source` among the options of a call that named none is taken, not
+    // shown (`limitations.md`).
+    let source = source.unwrap_or_else(|| b"none".to_vec());
     let namespaced = c.files.namespaced();
     namespaced.mount_generated_super(target, root, &superblock, source, 0)?;
     Ok(0)

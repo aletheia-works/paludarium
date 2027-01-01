@@ -2501,13 +2501,16 @@ still follow 7.0 and are moving to master
   its names, but `openat` and the other calls that take that directory's
   descriptor find none (`ENOENT`), where Linux opens them (in progress). A
   file opened through the link of a directory's descriptor
-  (`/proc/self/fd/N/ptmx`) in a devpts `mount` made, or by a descriptor of
-  a mount `fsmount` gave before it has a place, has no place noted: a
+  (`/proc/self/fd/N/ptmx`) in a devpts `mount` made has no place noted: a
   master gets `ENOENT` from `TIOCGPTPEER`, where Linux opens its terminal;
   the file does not keep the mount in use, and its link in `/proc/self/fd`
   reads as its name from the devpts's root alone. `fstat` of a master or a
   slave opened so gives the devpts's own device, but of a directory or an
   `O_PATH` descriptor the device of the devpts on `/dev/pts` (in progress).
+  A master opened by the descriptor of a mount `fsmount` gave, before
+  `move_mount` gives the mount a place, opens its terminal by `TIOCGPTPEER`
+  until then, and gets `ENOENT` from it afterwards, as it keeps the place
+  it was opened at (not compared with Linux; in progress).
   `statmount` by a descriptor (`STATMOUNT_BY_FD`) of a file or directory of
   a devpts `mount` made is `ENOENT`, where Linux describes the mount (not
   compared; in progress). All devpts together have 4096 pairs, of which one mounted
@@ -2578,7 +2581,7 @@ still follow 7.0 and are moving to master
   privileged owner a bind mount of `/proc` without `MS_REC` is made, where
   Linux refuses it (`EINVAL`) if it has a locked mount below, as
   `binfmt_misc`'s. A file system context makes only a tmpfs, a BPF, a
-  proc file system, and sysfs and the kernel's own devtmpfs again, as `mount` does,
+  proc file system, a devpts, and sysfs and the kernel's own devtmpfs again, as `mount` does,
   and logs no message but those of its parameters and of a
   reconfiguration; one of a superblock from start-up
   takes only the common flags (`ro`, `sync`, ...). A detached tree from

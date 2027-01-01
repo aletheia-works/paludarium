@@ -446,7 +446,7 @@ int main(void) {
     if (child == 0) {
         int r = failed(unshare(CLONE_NEWUSER));
         if (r) {
-            printf("cut short: no user namespace here: %d\n", r);
+            dprintf(2, "cut short: no user namespace here: %d\n", r);
             _exit(0);
         }
         devpts("u", 0, NULL);
@@ -464,7 +464,7 @@ int main(void) {
         int before = (int)syscall(SYS_fsopen, "devpts", 0);
         int r = failed(unshare(CLONE_NEWUSER | CLONE_NEWNS));
         if (r) {
-            printf("cut short: no user namespace here: %d\n", r);
+            dprintf(2, "cut short: no user namespace here: %d\n", r);
             _exit(0);
         }
         const char *files[] = {"/proc/self/setgroups", "/proc/self/uid_map", "/proc/self/gid_map"};

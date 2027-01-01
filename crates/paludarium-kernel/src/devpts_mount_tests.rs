@@ -475,6 +475,17 @@ fn own_namespaces(e: &mut Env) {
     map(e, "setgroups", "deny");
     map(e, "gid_map", "0 0 1");
 }
+/// Leaves the caller no capability.
+fn drop_capabilities(e: &mut Env) {
+    let header = e.put(4, "");
+    let words: Vec<u8> = [0x2008_0522u32, 0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    e.m.write(GuestAddr(header), &words).unwrap();
+    e.m.write(GuestAddr(OUT), &[0; 24]).unwrap();
+    assert_eq!(e.call(CAPSET, [header, OUT, 0, 0, 0]), 0);
+}
 fn remount(e: &mut Env, at: &str, data: &str) -> i64 {
     let (none, at, data) = (e.put(0, ""), e.put(1, at), e.put(3, data));
     e.call(MOUNT, [none, at, none, MS_REMOUNT, data])
@@ -483,8 +494,13 @@ fn remount(e: &mut Env, at: &str, data: &str) -> i64 {
 /// What a user namespace does not let its root do with a devpts, as before
 /// one could be mounted in it: mount one without a mount namespace of its
 /// own or without CAP_SYS_ADMIN there, name an ID it does not map, or
-/// remount or unmount one its parent mounted. Not compared with Linux here;
-/// the guest has those rows a runner lets it run.
+/// remount or unmount one its parent mounted. The two `EPERM` of `mount`
+/// come from the check of the mount namespace, which answers before that of
+/// the caller's own user namespace for every caller here;
+/// `a_context_asks_for_the_capability_when_it_makes_a_devpts` has the
+/// latter alone. Not compared with Linux here; the guest has the rows of a
+/// user namespace with no mount namespace of its own, of IDs and of the
+/// parent's devpts, where a runner lets it make a user namespace.
 #[test]
 fn a_user_namespace_is_refused_what_is_not_its_own() {
     // No mount namespace of its own.
@@ -496,14 +512,7 @@ fn a_user_namespace_is_refused_what_is_not_its_own() {
     let mut e = Env::new();
     e.on(MKDIR, "/a", [0o755, 0]);
     own_namespaces(&mut e);
-    let header = e.put(4, "");
-    let words: Vec<u8> = [0x2008_0522u32, 0]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    e.m.write(GuestAddr(header), &words).unwrap();
-    e.m.write(GuestAddr(OUT), &[0; 24]).unwrap();
-    assert_eq!(e.call(CAPSET, [header, OUT, 0, 0, 0]), 0);
+    drop_capabilities(&mut e);
     assert_eq!(devpts(&mut e, "/a", ""), EPERM);
     // An ID the namespace does not map.
     let mut e = Env::new();
@@ -522,7 +531,7 @@ fn a_user_namespace_is_refused_what_is_not_its_own() {
 }
 
 /// The root of a user namespace mounts a devpts in a mount namespace of its
-/// own, and remounts and unmounts it; its `ptmx` is the caller's.
+/// own, and remounts and unmounts it.
 #[test]
 fn a_devpts_is_mounted_in_a_user_namespace_of_the_callers_own() {
     let mut e = Env::new();
@@ -570,6 +579,10 @@ fn fsopen_makes_a_devpts() {
     assert!(b0 >= 0, "{b0}");
     let zero = e.put(4, "\0\0\0");
     assert_eq!(e.call(IOCTL, [b0 as u64, TIOCSPTLCK, zero, 0, 0]), 0);
+    // Its terminal opens while the mount has no place.
+    let early = e.call(IOCTL, [b0 as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
+    assert!(early >= 0, "{early}");
+    close(&mut e, early);
     let at_fdcwd = (-100i64) as u64;
     let (empty, to) = (e.put(1, ""), e.put(2, "/b"));
     assert_eq!(
@@ -578,8 +591,9 @@ fn fsopen_makes_a_devpts() {
     );
     let a0 = master(&mut e, "/a/ptmx");
     assert_eq!((number(&mut e, a0), number(&mut e, b0)), (0, 0));
-    // A master opened before the mount had a place has none noted, so its
-    // slave has no name yet (`limitations.md`; Linux should open `/b/0`).
+    // A master opened before the mount had a place keeps the place it was
+    // opened at, which is gone, so its slave has no name
+    // (`limitations.md`; not compared with Linux).
     let peer = e.call(IOCTL, [b0 as u64, TIOCGPTPEER, RDWR_NOCTTY, 0, 0]);
     assert_eq!(peer, ENOENT);
     assert_ne!(device(&mut e, "/a/ptmx"), device(&mut e, "/b/ptmx"));
@@ -607,6 +621,24 @@ fn a_context_is_of_the_user_namespace_it_was_opened_in() {
     assert!(context >= 0, "{context}");
     own_namespaces(&mut e);
     assert_eq!(e.call(FSCONFIG, [context as u64, 6, 0, 0, 0]), EPERM);
+}
+
+/// `FSCONFIG_CMD_CREATE` of a devpts asks for CAP_SYS_ADMIN itself: a
+/// caller that had it for `fsopen` and has none since makes nothing.
+#[test]
+fn a_context_asks_for_the_capability_when_it_makes_a_devpts() {
+    for own in [false, true] {
+        let mut e = Env::new();
+        if own {
+            own_namespaces(&mut e);
+        }
+        let kind = e.put(0, "devpts");
+        let context = e.call(FSOPEN, [kind, 0, 0, 0, 0]);
+        assert!(context >= 0, "{context}");
+        drop_capabilities(&mut e);
+        let made = e.call(FSCONFIG, [context as u64, 6, 0, 0, 0]);
+        assert_eq!(made, EPERM, "{own}");
+    }
 }
 
 /// Not compared with Linux, which attaches such a mount too.

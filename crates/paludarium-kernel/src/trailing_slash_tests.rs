@@ -520,6 +520,43 @@ fn a_link_with_a_slash_is_the_name_not_the_way() {
     }
 }
 
+/// A new name written with a slash after it, on a way through a magic link
+/// and behind a directory that is closed: the call itself refuses, as it
+/// did before the way was asked first.
+#[test]
+fn a_new_name_with_a_slash_through_a_magic_link_is_refused_by_the_call() {
+    let mut e = Env::new();
+    e.directory("/tmp/priv", 0o700, 0);
+    e.directory("/tmp/priv/plain", 0o777, 0);
+    assert_eq!(e.two(SYMLINK, "/dev", "/tmp/priv/dev"), 0);
+    let socket = e.call(41, [1, 1, 0, 0, 0]);
+    assert!(socket >= 0);
+    let at = e.put(8, "/tmp");
+    assert_eq!(e.call(80, [at, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+    for path in [
+        "/proc/self/cwd/priv/dev/new/",
+        "/proc/self/cwd/priv/plain/new/",
+    ] {
+        let (at, target) = (e.put(8, path), e.put(0, "x"));
+        assert_eq!(e.call(MKDIR, [at, 0o755, 0, 0, 0]), EACCES, "mkdir {path}");
+        assert_eq!(e.call(133, [at, 0o010644, 0, 0, 0]), EACCES, "fifo {path}");
+        assert_eq!(e.call(133, [at, 0o100644, 0, 0, 0]), EACCES, "file {path}");
+        assert_eq!(
+            e.call(SYMLINK, [target, at, 0, 0, 0]),
+            EACCES,
+            "symlink {path}"
+        );
+        let address = e.put(8, &format!("\u{1}\u{0}{path}"));
+        let length = (2 + path.len() + 1) as u64;
+        assert_eq!(
+            e.call(49, [socket as u64, address, length, 0, 0]),
+            EACCES,
+            "bind {path}"
+        );
+    }
+}
+
 /// Where a new name in `/dev` or `/dev/mqueue` is left to the call as it
 /// was: a `/dev` that is read-only, a `/dev` the caller may not search
 /// (`EACCES`), and a `link` from one of the kernel's names. The answers of

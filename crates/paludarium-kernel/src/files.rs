@@ -6505,7 +6505,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         let new_name = queue_name(&named_parent_through(c, new_dir, new_raw.clone())?);
         if old_name.is_some() || new_name.is_some() {
             // The old name is looked up before the new one's way is asked.
-            if !way_searched(c, new_dir, &new_raw) {
+            if way_closed(c, new_dir, &new_raw) {
                 link_old_there(c, (old_dir, &old_raw, follow), old_name.as_deref())?;
                 return Err(Errno::EACCES);
             }
@@ -6592,7 +6592,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         found?;
     }
     // The new name's way is searched once the old name is found.
-    if !way_searched(c, new_dir, &new_raw) {
+    if way_closed(c, new_dir, &new_raw) {
         if let Followed::Path { path, .. } = &target
             && !generated(path)
         {
@@ -19667,17 +19667,24 @@ pub(crate) fn shown_number(id: u32) -> Option<u32> {
 /// from `dir`: a call that makes the last name answers by that name only
 /// then, and is left as it was where the walk has `EACCES` to give first.
 fn way_searched(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
-    // Without the slashes after the last name, which would have a link
-    // there followed: the call that makes the name follows none. A way
-    // that jumped through a magic link is known by its text as read, so
-    // one with such slashes is left to the call.
-    let raw = match crate::permissions::trimmed(raw) {
-        b"" => raw,
-        trimmed if trimmed.len() < raw.len() && c.files.jumped(raw).is_some() => return true,
-        trimmed => trimmed,
-    };
     let searched = crate::permissions::search(c, &c.process.credentials, dir, raw, false);
     !matches!(searched, Err(Errno::EACCES))
+}
+/// Whether a directory on the way to the new name `raw`, from `dir`, may
+/// not be searched, asked before the call looks at the name: without the
+/// slashes after the last name, which would have a link there followed,
+/// where the call that makes the name follows none. A way that jumped
+/// through a magic link is known by its text as read, so one with such
+/// slashes is not asked here and is left to the call.
+fn way_closed(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
+    let trimmed = match crate::permissions::trimmed(raw) {
+        b"" => raw,
+        trimmed => trimmed,
+    };
+    if trimmed.len() < raw.len() && c.files.jumped(raw).is_some() {
+        return false;
+    }
+    !way_searched(c, dir, trimmed)
 }
 /// [`named_parent_through`] for a call that makes the name `raw` from
 /// `dir`: a name in a directory the kernel generates, or in `/dev/mqueue`,
@@ -19687,7 +19694,7 @@ fn new_parent_through(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Er
     let p = named_parent_through(c, dir, raw.to_vec())?;
     // A name no directory can hold is in `/dev/mqueue` as it is written.
     let queues = queue_root(&p) || queue_name(&p).is_some() || p.starts_with(b"/dev/mqueue/");
-    if (queues || generated_names::holds(raw, &p)) && !way_searched(c, dir, raw) {
+    if (queues || generated_names::holds(raw, &p)) && way_closed(c, dir, raw) {
         return Err(Errno::EACCES);
     }
     Ok(p)
@@ -19697,7 +19704,7 @@ fn new_parent_through(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Er
 /// is asked of the name.
 fn linked_parent_through(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Errno> {
     let p = named_parent_through(c, dir, raw.to_vec())?;
-    if !way_searched(c, dir, raw) {
+    if way_closed(c, dir, raw) {
         return Err(Errno::EACCES);
     }
     Ok(p)

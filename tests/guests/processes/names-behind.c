@@ -69,6 +69,12 @@ static void others(void) {
     printf("from here: %d", chdir("/tmp") ? errno : 0);
     printf(" link=%d", link(source, name) ? errno : 0);
     printf(" mkdir=%d\n", mkdir(name, 0755) ? errno : 0);
+    /* And a new name so written, behind the closed directory. */
+    snprintf(name, sizeof name, "/proc/self/cwd/%s/dev/new/", closed + sizeof "/tmp/" - 1);
+    printf("from here, behind: mkdir=%d", mkdir(name, 0755) ? errno : 0);
+    printf(" file=%d", mknod(name, S_IFREG | 0644, 0) ? errno : 0);
+    printf(" fifo=%d", mknod(name, S_IFIFO | 0644, 0) ? errno : 0);
+    printf(" symlink=%d\n", symlink("x", name) ? errno : 0);
 }
 
 static void all(void) {

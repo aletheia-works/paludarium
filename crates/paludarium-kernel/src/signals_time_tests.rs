@@ -1653,6 +1653,32 @@ fn signal_changed_rep_return_discards_continuation() {
     f.call(nr::RT_SIGRETURN, &[]);
     assert!(f.thread.cpu.repeat_continuation.is_none());
 }
+#[test]
+fn signal_nested_altstack_frames_do_not_overlap() {
+    let mut f = signal_fixture();
+    f.thread.state.alt_stack = AltStack {
+        sp: DATA,
+        size: 8192,
+        flags: 0,
+    };
+    f.thread.state.signal_actions.get_mut(&10).unwrap().flags =
+        signals::SA_ONSTACK | signals::SA_NODEFER;
+    f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+    f.kernel.checkpoint(&mut f.thread, &f.mem);
+    let first = f.thread.cpu.gpr[reg::RSP];
+    f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+    f.kernel.checkpoint(&mut f.thread, &f.mem);
+    let second = f.thread.cpu.gpr[reg::RSP];
+    assert!(second + 1024 < first);
+    assert_eq!(first & 15, 8);
+    assert_eq!(second & 15, 8);
+    f.thread.cpu.gpr[reg::RSP] += 8;
+    f.call(nr::RT_SIGRETURN, &[]);
+    assert_eq!(f.thread.cpu.gpr[reg::RSP], first);
+    f.thread.cpu.gpr[reg::RSP] += 8;
+    f.call(nr::RT_SIGRETURN, &[]);
+    assert_eq!(f.thread.cpu.gpr[reg::RSP], DATA + 8192);
+}
 /// The rows of the guest `last-fault`: a handler's frame says of exceptions
 /// what the last one of the thread's own code was, whatever its signal is of.
 #[test]
@@ -1701,32 +1727,6 @@ fn a_handler_s_frame_shows_the_thread_s_last_exception() {
             assert_eq!(said, shown, "{fault:?}, {signal}");
         }
     }
-}
-#[test]
-fn signal_nested_altstack_frames_do_not_overlap() {
-    let mut f = signal_fixture();
-    f.thread.state.alt_stack = AltStack {
-        sp: DATA,
-        size: 8192,
-        flags: 0,
-    };
-    f.thread.state.signal_actions.get_mut(&10).unwrap().flags =
-        signals::SA_ONSTACK | signals::SA_NODEFER;
-    f.kernel.queue_signal(&mut f.thread, 10).unwrap();
-    f.kernel.checkpoint(&mut f.thread, &f.mem);
-    let first = f.thread.cpu.gpr[reg::RSP];
-    f.kernel.queue_signal(&mut f.thread, 10).unwrap();
-    f.kernel.checkpoint(&mut f.thread, &f.mem);
-    let second = f.thread.cpu.gpr[reg::RSP];
-    assert!(second + 1024 < first);
-    assert_eq!(first & 15, 8);
-    assert_eq!(second & 15, 8);
-    f.thread.cpu.gpr[reg::RSP] += 8;
-    f.call(nr::RT_SIGRETURN, &[]);
-    assert_eq!(f.thread.cpu.gpr[reg::RSP], first);
-    f.thread.cpu.gpr[reg::RSP] += 8;
-    f.call(nr::RT_SIGRETURN, &[]);
-    assert_eq!(f.thread.cpu.gpr[reg::RSP], DATA + 8192);
 }
 #[test]
 fn default_stop_is_not_process_termination() {

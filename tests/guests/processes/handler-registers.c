@@ -1,12 +1,14 @@
 /* The x87 and SSE state that a signal handler starts with, which is that of a
    new program, whatever it interrupts; the one its frame keeps; and the one
-   that is there after it, if it returns or jumps out. */
+   that is there after it, if it returns or jumps out; and whether the time
+   stamp counter may be read after a handler that set it. */
 #define _GNU_SOURCE
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -69,6 +71,21 @@ static void shown(const char *name) {
     show("after", after);
     depth = 0;
 }
+/* PR_SET_TSC in a handler, which the thread keeps. */
+static int counter;
+static void sets(int sig) {
+    if (sig == SIGSEGV) siglongjmp(back, 1);
+    prctl(PR_SET_TSC, counter, 0, 0, 0);
+}
+static void counted(int set) {
+    int is = 0;
+    counter = set;
+    raise(SIGUSR2);
+    prctl(PR_GET_TSC, &is, 0, 0, 0);
+    int faulted = sigsetjmp(back, 1);
+    if (!faulted) __asm__ volatile("rdtsc" : : : "rax", "rdx");
+    printf("PR_SET_TSC %d in a handler: %d, and rdtsc %s\n", set, is, faulted ? "faults" : "runs");
+}
 
 int main(void) {
     static char stack[65536];
@@ -102,5 +119,9 @@ int main(void) {
     __asm__ volatile("fxsave64 %0" : "=m"(after));
     memset(after + 160, 0, 256);
     shown("jumps out");
+    signal(SIGUSR2, sets);
+    signal(SIGSEGV, sets);
+    counted(PR_TSC_SIGSEGV);
+    counted(PR_TSC_ENABLE);
     return 0;
 }

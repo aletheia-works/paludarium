@@ -791,11 +791,14 @@ fn a_handler_starts_with_no_floating_point_state_of_what_it_interrupts() {
         let kept = f.mem.read_u64(GuestAddr(state + 160 + 16 * i as u64));
         assert_eq!(kept, Ok(*xmm as u64), "xmm{i}");
     }
+    // What the handler sets of the time stamp counter is the thread's.
+    f.thread.cpu.tsc_faults = true;
     f.thread.cpu.gpr[reg::RSP] += 8;
     assert_eq!(f.call(nr::RT_SIGRETURN, &[]), Next::Resume);
     let cpu = &f.thread.cpu;
     assert_eq!((cpu.xmm, cpu.mxcsr), (was.xmm, was.mxcsr));
     assert_eq!(cpu.x87, was.x87);
+    assert!(cpu.tsc_faults);
 }
 
 fn signal_fixture() -> Fixture {

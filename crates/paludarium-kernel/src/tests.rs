@@ -21780,6 +21780,41 @@ mod inotify {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+    /// `/proc/<pid>/mem` opened to append, at a position with its top bit,
+    /// refuses a `sendfile` from a file with no read to give, and from a
+    /// plain one, and counts nothing. This is what the emulator does; Linux
+    /// was not measured there.
+    #[test]
+    fn a_sendfile_to_the_memory_file_opened_to_append_is_not_counted() {
+        let mut f = fixture();
+        let mem = put(&f, DATA + 0x6e0, b"/proc/self/mem");
+        let mem = f.ret(2, &[mem, 0o2001, 0]);
+        assert_eq!(f.ret(8, &[mem, -4096i64 as u64, 0]), -4096i64 as u64);
+        let namespace = put(&f, DATA + 0x600, b"/proc/self/ns/net");
+        let namespace = f.ret(2, &[namespace, 0, 0]);
+        let clear = put(&f, DATA + 0x640, b"/proc/self/clear_refs");
+        let clear = f.ret(2, &[clear, 0, 0]);
+        let secret = f.ret(447, &[0]);
+        let pidfd = f.ret(434, &[f.thread.tid.into(), 0]);
+        let empty = put(&f, DATA + 0x6c0, b"/tmp/nothing-in-it");
+        let empty = f.ret(2, &[empty, 0o100, 0o600]);
+        let mut wrong = Vec::new();
+        for (what, input) in [
+            ("an empty file", empty),
+            ("ns/net", namespace),
+            ("clear_refs", clear),
+            ("memfd_secret", secret),
+            ("pidfd", pidfd),
+        ] {
+            for count in [0, 16] {
+                let got = sent_from(&mut f, mem, input, None, count);
+                if got != (-(Errno::EINVAL.0 as i64), [0; 2]) {
+                    wrong.push(format!("{count} of {what}: {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
     /// Other files that are not plain ones answer a `sendfile` as they did:
     /// the pipe is not asked first for one that is no regular file, and a
     /// file of `/proc` with text sends it.

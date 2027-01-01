@@ -232,7 +232,8 @@ kernel.
   counted are bytes with no room after the position of an output that is no pipe (`EINVAL`)
   and bytes that would end past 2³¹ - 1, from that offset on, where `clear_refs` is read or a
   file of `/proc` written (`EOVERFLOW`, before an output opened to append is refused); from
-  before that offset they are cut to it. Into a
+  before that offset they are cut to it. Nor is the `EINVAL` of `/proc/<pid>/mem` opened to
+  append, at a position with its top bit, counted. Into a
   pipe it is a `splice`, as Linux's `splice_file_to_pipe`: once the pipe has
   room it takes what fits and does not wait for more, waiting first only
   when the pipe is not `O_NONBLOCK`; the pipe is asked for its room and its

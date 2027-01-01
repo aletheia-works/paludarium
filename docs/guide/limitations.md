@@ -3242,10 +3242,14 @@ still follow 7.0 and are moving to master
   after its position, and where the output is a file of `/proc` and the
   offset is 2³¹ - 1 or more; where that file of `/proc` is opened to
   append, they are `EINVAL` and counted. Linux refuses the first with
-  `EINVAL` and the others with `EOVERFLOW`, and counts none of them in
-  `/proc/<pid>/io`. No bytes of `/proc/<pid>/clear_refs` into a socket or
-  an eventfd that `fcntl` set to append are 0, where Linux refuses them
-  (`EINVAL`).
+  `EINVAL`, as measured with a memfd at its last position, and the others
+  with `EOVERFLOW`, and counts none of them in `/proc/<pid>/io`.
+  `/proc/<pid>/mem` at a position with its top bit is not among these
+  outputs: what Linux gives a plain file there was not measured, and
+  opened to append at such a position it gives an `EINVAL` that is not
+  counted here. No bytes of `/proc/<pid>/clear_refs` into a socket or an
+  eventfd that `fcntl` set to append are 0, where Linux refuses them
+  (`EINVAL`); only those two kinds of file were measured.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.

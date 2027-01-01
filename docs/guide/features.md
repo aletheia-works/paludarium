@@ -1705,6 +1705,7 @@ kernel.
 - A run of memory that may be read but not run brings its page in first, as
   Linux handles that fault as a read's: the `SIGSEGV` is that of a page that
   is there (`err` 0x15), and past the end of a file it is `SIGBUS`.
+
 - `madvise`: `MADV_DONTNEED` empties private pages and drops their entries.
   Anonymous ones then read as zeros, and those of a file mapping read the
   file again at their next access, as it is then, as Linux faults them in

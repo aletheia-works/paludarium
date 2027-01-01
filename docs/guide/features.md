@@ -46,7 +46,8 @@ to master ([Which Linux it reproduces](../design/quality#which-linux-it-reproduc
   `arch_prctl`'s `ARCH_SET_FS` and `ARCH_SET_GS`, `PTRACE_ARCH_PRCTL` and
   `CLONE_SETTLS` make the selector of the base they set null; `arch_prctl`
   and `clone` with `CLONE_SETTLS` take a base below `TASK_SIZE_MAX` (a page
-  under bit 47) and refuse another with `EPERM`. A system call
+  under bit 47) and refuse another with `EPERM`, `clone` once its limits and
+  new namespaces are looked at; its stack may be anywhere. A system call
   gives back `__USER_CS` and `__USER_DS` in `%cs` and `%ss`. A signal frame
   shows the task's `%ss`, and its handler runs on it while it still loads
   (`force_valid_ss`); `rt_sigreturn` restores it, and a return to one that

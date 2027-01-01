@@ -2363,6 +2363,7 @@ impl Network {
                     src: own_mac,
                     dst: there.veth_link(peer_index as i32).0,
                     mtu,
+                    crosses: !core::ptr::eq(&*there, self),
                 };
                 let copies = [(receiver, peer_index, way)];
                 // Where the memory limit has no room for it, its process ends.
@@ -7010,6 +7011,7 @@ impl InetSocket {
                     stamps = Some(self.stamp(marks, sent, bytes, link, (index as u32, mtu)));
                 }
                 let peer_index = self.network.peer_index(index);
+                let crosses = self.network.crosses(index);
                 let copies = copies.into_iter().map(|(receiver, own)| {
                     let way = match own {
                         true if on_lo => arrival::Way::Loopback,
@@ -7022,6 +7024,7 @@ impl InetSocket {
                             src: own_mac,
                             dst,
                             mtu,
+                            crosses,
                         },
                     };
                     let iif = if own { index as u32 } else { peer_index };
@@ -9005,6 +9008,7 @@ impl InetSocket {
                     src,
                     dst: there.veth_link(peer as i32).0,
                     mtu,
+                    crosses: !core::ptr::eq(there, &*self.network),
                 }
             }
         };

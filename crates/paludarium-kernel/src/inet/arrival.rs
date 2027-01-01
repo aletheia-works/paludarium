@@ -127,12 +127,14 @@ pub(super) enum Way {
     /// Through the loopback, to an address of this namespace.
     Loopback,
     /// In through the veth end `index` of the peer's namespace, from the
-    /// Ethernet address `src` to `dst`, out through an end of MTU `mtu`.
+    /// Ethernet address `src` to `dst`, out through an end of MTU `mtu`. It
+    /// `crosses` where that is another namespace than the sender's.
     Veth {
         index: u32,
         src: [u8; 6],
         dst: [u8; 6],
         mtu: usize,
+        crosses: bool,
     },
     /// A broadcast's or a group's copy that `ip_mc_output` loops back on the sending
     /// veth end `index` (`dev_loopback_xmit`), of MTU `mtu`.
@@ -161,11 +163,12 @@ impl Sent {
         }
     }
     /// The mark and the priority it has as it comes `way` (`skb->mark`,
-    /// `skb->priority`), both of which `____dev_forward_skb` clears on the
-    /// way into another namespace.
+    /// `skb->priority`): `____dev_forward_skb` clears the priority on its way
+    /// across a veth pair, and the mark (`skb_scrub_packet`) where that is
+    /// into another namespace.
     pub(super) fn marks(&self, way: Way) -> (u32, u32) {
         match way {
-            Way::Veth { .. } => (0, 0),
+            Way::Veth { crosses, .. } => (if crosses { 0 } else { self.mark }, 0),
             Way::Loopback | Way::Looped { .. } => (self.mark, self.priority),
         }
     }
@@ -856,7 +859,15 @@ impl super::Network {
             src,
             dst,
             mtu,
+            crosses: self.crosses(index.cast_signed()),
         }
+    }
+    /// Whether the peer of its veth end `index` is another namespace's.
+    pub(super) fn crosses(&self, index: i32) -> bool {
+        let devices = self.devices();
+        let veth = devices.by_index(index).and_then(|d| d.veth.as_ref());
+        veth.and_then(|v| v.peer.as_ref())
+            .is_none_or(|peer| !core::ptr::eq(peer.network.as_ptr(), self))
     }
 
     /// The Ethernet address and MTU of its veth end `index`, if it has one.

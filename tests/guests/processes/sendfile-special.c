@@ -1,14 +1,16 @@
 /* What a sendfile from a file that has no read to give gives, compared with
    Linux: none and 16 bytes of a namespace's file, of /proc/self/clear_refs,
    of a secret memfd with no size and with one, and of a pidfd, with an
-   offset and without, to each kind of pipe and to other files, with what
-   /proc/self/io counts of each and whether a SIGPIPE came; an empty plain
-   file is beside them. Opening clear_refs to read takes root. */
+   offset and without, to each kind of pipe and to other files, also where
+   the bytes have no room after the output's position or the offset is
+   2 GiB, with what /proc/self/io counts of each and whether a SIGPIPE came;
+   an empty plain file is beside them. Opening clear_refs to read takes root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,9 +57,12 @@ static void waiting_calls(int waits) {
     if (setitimer(ITIMER_REAL, &none, NULL) || sigaction(SIGALRM, &on_alarm, NULL)) fail("sigaction");
     if (waits ? setitimer(ITIMER_REAL, &each, NULL) : (int)alarm(40) < 0) fail("setitimer");
 }
+/* The offset a call is given, and what the rows call it. */
+static off_t at;
+static const char *at_name = "at 0";
 static void sent(const char *what, int out, int in, int positioned, size_t count) {
     long reads, writes, read_after, written_after;
-    off_t from = 0;
+    off_t from = at;
     counts(&reads, &writes);
     pipes_broken = alarms = 0;
     long result = sendfile(out, in, positioned ? &from : NULL, count);
@@ -70,12 +75,14 @@ static void sent(const char *what, int out, int in, int positioned, size_t count
 }
 #define INPUTS 6
 static int inputs[INPUTS];
+/* How many of them a section sends: all, or all but the empty file. */
+static int sent_inputs = INPUTS;
 static const char *names[INPUTS] = {"a namespace's file", "clear_refs",    "a secret memfd",
                                     "a secret memfd of a page", "a pidfd", "an empty file"};
 static void to(const char *name, int out) {
     char what[96];
     puts(name);
-    for (int i = 0; i < INPUTS; i++) {
+    for (int i = 0; i < sent_inputs; i++) {
         if (inputs[i] < 0) {
             printf(" %s: not opened, %d\n", names[i], inputs[i]);
             continue;
@@ -84,9 +91,9 @@ static void to(const char *name, int out) {
         sent(what, out, inputs[i], 0, 0);
         snprintf(what, sizeof what, " 16 of %s", names[i]);
         sent(what, out, inputs[i], 0, 16);
-        snprintf(what, sizeof what, " none of %s, at 0", names[i]);
+        snprintf(what, sizeof what, " none of %s, %s", names[i], at_name);
         sent(what, out, inputs[i], 1, 0);
-        snprintf(what, sizeof what, " 16 of %s, at 0", names[i]);
+        snprintf(what, sizeof what, " 16 of %s, %s", names[i], at_name);
         sent(what, out, inputs[i], 1, 16);
     }
     fflush(stdout);
@@ -126,6 +133,10 @@ int main(void) {
     if (plain < 0 || unlink(taking_path) || null < 0 || appending < 0 || zero < 0 || unwritten < 0 || event < 0)
         fail("the files to send to");
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) fail("socketpair");
+    /* A memfd: a file of tmpfs may be as long as a position may be far. */
+    int last = memfd_create("last", 0), comm = open("/proc/self/comm", O_WRONLY);
+    if (last < 0 || comm < 0) fail("the files with no room");
+    long placed = lseek(last, INT64_MAX, SEEK_SET) == INT64_MAX ? 0 : -(long)errno;
     if (pipe(room) || pipe2(full, O_NONBLOCK) || pipe(waits) || pipe(gone) || pipe(gone_full)) fail("pipe");
     fill(full[1]);
     fill(waits[1]);
@@ -147,6 +158,22 @@ int main(void) {
     to("to a socket", sockets[1]);
     to("to an eventfd", event);
     to("to a file not opened to write", unwritten);
+    /* Where the bytes asked for have no room after the output's position,
+       and where the offset is past what a file of /proc may be long. */
+    printf("the last position of a memfd: %ld\n", placed);
+    /* Not the empty file: bytes of a plain file with no room after the
+       output's position, or from past what a file of /proc may be long,
+       are 0 and not refused, a difference the guide lists. */
+    sent_inputs = INPUTS - 1;
+    if (!placed) to("to a memfd at the last position", last);
+    sent_inputs = INPUTS;
+    to("to a file of /proc", comm);
+    at = (off_t)1 << 31;
+    at_name = "at 2 GiB";
+    to("to a pipe with room", room[1]);
+    to("to a plain file", plain);
+    sent_inputs = INPUTS - 1;
+    to("to a file of /proc", comm);
     puts("done");
     return 0;
 }

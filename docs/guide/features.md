@@ -218,7 +218,14 @@ kernel.
   of a file, 2⁶³ - 1 bytes, or 2³¹ - 1 in `/proc`, on, `EINVAL` for an overlap in one file, and
   `EINVAL` for a negative offset); it stops at that size. `RLIMIT_FSIZE` and
   that size count only when there is something to copy.
-  `sendfile` reads a regular file, but not a message queue's (`EINVAL`), into any writable file; into a
+  `sendfile` reads a regular file, but not a message queue's (`EINVAL`), into any writable file. A
+  namespace's file, a pidfd, a secret memfd and `/proc/<pid>/clear_refs` have no read to
+  give it: a pipe it sends to answers first for its readers and its room, then the call is
+  `EINVAL` and counts as a read and a write, but that none of the bytes is 0 to a pipe, and
+  from `clear_refs` to any file. A namespace's file and a pidfd take an offset for it. Not
+  counted are bytes with no room after the position of an output that is no pipe (`EINVAL`)
+  and an offset of 2³¹ - 1 or more where `clear_refs` is read or a file of `/proc` written
+  (`EOVERFLOW`). Into a
   pipe it is a `splice`, as Linux's `splice_file_to_pipe`: once the pipe has
   room it takes what fits and does not wait for more, waiting first only
   when the pipe is not `O_NONBLOCK`; the pipe is asked for its room and its
@@ -6876,7 +6883,8 @@ kernel.
   as does that of an inotify, fanotify, signal file, eventfd or timerfd
   read after it took what it read; an `EINVAL` of the file's own read or
   write counts, as an eventfd's for too small a buffer or too large a value
-  or `clear_refs`'s for a bad number, but not one for a file that has none).
+  or `clear_refs`'s for a bad number, but not one for a file that has none;
+  a `sendfile` from a file with no read to give counts, as told below).
   A `copy_file_range` counts once it has something to copy past its checks,
   failing or not. `splice`, `tee`, `vmsplice`, the `recv` and `send` families
   and `io_uring` count nothing, as on Linux, but an `IORING_OP_COPY_FILE_RANGE`

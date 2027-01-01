@@ -37,8 +37,8 @@ thread_local! {
 /// Notes that every check `vfs_read` and `vfs_write` make has passed, so that
 /// an `EINVAL` from here on is the file's own and the call counts
 /// ([`account`]). A `sendfile` notes it where it has both its files and one
-/// of them refuses it: a message queue's to take from, one opened to append
-/// to send to.
+/// of them refuses it: a message queue's or one with no read to give to take
+/// from, one opened to append to send to.
 pub(crate) fn reached() {
     REACHED.set(true);
 }

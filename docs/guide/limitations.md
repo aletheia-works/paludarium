@@ -3166,7 +3166,16 @@ still follow 7.0 and are moving to master
 - **`sendfile` from the end of a file that grows while the call waits for a
   pipe**: a `sendfile` that starts at or past the end of its file and waits for
   room in a pipe returns 0 once the pipe has room. Linux looks at the file
-  after the wait, and sends what the file grew by meanwhile.
+  after the wait, and sends what the file grew by meanwhile. (A file with no
+  read to give is refused after the wait, as on Linux.)
+- **`sendfile` of a plain file past what its output can take**: bytes asked
+  of a plain file, though it has none at its position, are 0 where the
+  output is no pipe and has no room for them after its position, and where
+  the output is a file of `/proc` and the offset is 2³¹ - 1 or more. Linux
+  refuses the first with `EINVAL` and the second with `EOVERFLOW`, and
+  counts neither in `/proc/<pid>/io`. An `lseek` of a plain file to
+  2⁶³ - 1 succeeds, where Linux refuses a position past the greatest size
+  the file's file system allows (`EINVAL`).
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.

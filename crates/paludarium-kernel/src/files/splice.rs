@@ -445,9 +445,10 @@ pub(super) fn file_to_pipe(
 }
 /// What [`file_to_pipe`] asks of the pipe `to` (the description `output`)
 /// before it asks the file for anything: room, waiting for it as the pipe's
-/// own `O_NONBLOCK` says, and a reader. A `sendfile` with nothing to move
-/// asks it too. The pipe is taken first, so that what holds it has done
-/// with it (which `O_NONBLOCK` does not skip) before its room is looked at.
+/// own `O_NONBLOCK` says, and a reader. A `sendfile` with nothing to move,
+/// or from a file it then refuses, asks it too. The pipe is taken first, so
+/// that what holds it has done with it (which `O_NONBLOCK` does not skip)
+/// before its room is looked at.
 pub(super) fn room_for_a_file(
     c: &mut Context<'_>,
     output: &Arc<dyn FileHandle>,

@@ -21262,7 +21262,7 @@ mod inotify {
     /// file, has a pipe answer first: one with no room refuses it (`EAGAIN`)
     /// and one with no reader breaks (`EPIPE`), from a regular file and from
     /// a queue's, and each counts as a read and a write. What is no regular
-    /// file is given 0 as before. The rows are Linux 7.4's
+    /// file, and has a read to give, is given 0 as before. The rows are Linux 7.4's
     /// (`sendfile-none.c`), but for the last.
     #[test]
     fn a_sendfile_with_nothing_to_move_asks_its_pipe_first() {
@@ -21340,8 +21340,9 @@ mod inotify {
     /// `then` to the pipe `read` reads, once the call sleeps or has returned:
     /// no time orders the two. With `held` that thread holds the pipe from
     /// before the call until `then` is done, so that the call sleeps for the
-    /// pipe; without, the call sleeps for room. If `then` fails, the pipe is
-    /// emptied, so that the call returns and the failure is told.
+    /// pipe; without, the call sleeps for room. It fails unless the call
+    /// slept before `then` was done. If `then` fails, the pipe is emptied, so
+    /// that the call returns and the failure is told.
     fn sent_while(
         f: &mut Fixture,
         read: u64,
@@ -21364,6 +21365,8 @@ mod inotify {
                 while !flag.load(SeqCst) && !returned.load(SeqCst) {
                     std::thread::yield_now();
                 }
+                // A call that sleeps does not return before `then`.
+                let slept = flag.load(SeqCst) && !returned.load(SeqCst);
                 let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| then(pipe)));
                 if done.is_err() {
                     pipe.take(pipe.unread_bytes()).unwrap();
@@ -21373,12 +21376,14 @@ mod inotify {
                 if let Err(failure) = done {
                     std::panic::resume_unwind(failure);
                 }
+                slept
             }
         });
         takes.recv().unwrap();
         let result = f.ret(40, &args);
         returned.store(true, SeqCst);
-        other.join().unwrap();
+        let slept = other.join().unwrap();
+        assert!(slept, "the call did not sleep: {}", result as i64);
         result
     }
     /// A `sendfile` with nothing to move sleeps for room in a full pipe that
@@ -21448,9 +21453,22 @@ mod inotify {
         at: bool,
         count: u64,
     ) -> (i64, [u64; 2]) {
-        f.mem.write_u64(GuestAddr(DATA + 0x7c0), 0).unwrap();
+        sent_from(f, out, input, at.then_some(0), count)
+    }
+    /// The same, with any offset.
+    fn sent_from(
+        f: &mut Fixture,
+        out: u64,
+        input: u64,
+        at: Option<u64>,
+        count: u64,
+    ) -> (i64, [u64; 2]) {
+        f.mem
+            .write_u64(GuestAddr(DATA + 0x7c0), at.unwrap_or(0))
+            .unwrap();
         let before = f.kernel.group.io(None);
-        let sent = f.ret(40, &[out, input, if at { DATA + 0x7c0 } else { 0 }, count]) as i64;
+        let offset = at.map_or(0, |_| DATA + 0x7c0);
+        let sent = f.ret(40, &[out, input, offset, count]) as i64;
         let after = f.kernel.group.io(None);
         (
             sent,
@@ -21519,6 +21537,140 @@ mod inotify {
                         ));
                     }
                 }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+    /// What refuses such a `sendfile` before the file with no read does is
+    /// not counted: bytes that have no room after the position of an output
+    /// that is no pipe (EINVAL), and an offset at or past the greatest size
+    /// of a file of `/proc`, which `clear_refs` is and the output may be
+    /// (EOVERFLOW). A namespace file and a pidfd take such an offset to
+    /// other files. The rows are Linux 7.4's (`sendfile-special.c`).
+    #[test]
+    fn a_sendfile_from_a_file_with_no_read_counts_no_refusal_before_it() {
+        let mut f = fixture();
+        let [(_, room), _, (_, plain)] = outputs(&mut f);
+        let name = put(&f, DATA + 0x600, b"last");
+        let last = f.ret(319, &[name, 0]);
+        assert_eq!(f.ret(8, &[last, i64::MAX as u64, 0]), i64::MAX as u64);
+        let comm = put(&f, DATA + 0x680, b"/proc/self/comm");
+        let comm = f.ret(2, &[comm, 1, 0]);
+        let namespace = put(&f, DATA + 0x600, b"/proc/self/ns/net");
+        let namespace = f.ret(2, &[namespace, 0, 0]);
+        let clear = put(&f, DATA + 0x640, b"/proc/self/clear_refs");
+        let clear = f.ret(2, &[clear, 0, 0]);
+        let secret = f.ret(447, &[0]);
+        let pidfd = f.ret(434, &[f.thread.tid.into(), 0]);
+        let far = Some(1 << 31);
+        let (refused, over) = (-(Errno::EINVAL.0 as i64), -(Errno::EOVERFLOW.0 as i64));
+        let mut wrong = Vec::new();
+        for (what, out, input, at, count, expected) in [
+            (
+                "ns/net to the last position",
+                last,
+                namespace,
+                None,
+                16,
+                (refused, [0; 2]),
+            ),
+            (
+                "ns/net to the last position",
+                last,
+                namespace,
+                None,
+                0,
+                (refused, [1; 2]),
+            ),
+            (
+                "pidfd to the last position",
+                last,
+                pidfd,
+                None,
+                16,
+                (refused, [0; 2]),
+            ),
+            (
+                "pidfd to the last position",
+                last,
+                pidfd,
+                None,
+                0,
+                (refused, [1; 2]),
+            ),
+            (
+                "memfd_secret to the last position",
+                last,
+                secret,
+                None,
+                16,
+                (refused, [0; 2]),
+            ),
+            (
+                "memfd_secret to the last position",
+                last,
+                secret,
+                None,
+                0,
+                (refused, [1; 2]),
+            ),
+            (
+                "clear_refs to the last position",
+                last,
+                clear,
+                None,
+                16,
+                (refused, [0; 2]),
+            ),
+            (
+                "clear_refs to the last position",
+                last,
+                clear,
+                None,
+                0,
+                (0, [1; 2]),
+            ),
+            ("ns/net to comm", comm, namespace, far, 0, (over, [0; 2])),
+            ("ns/net to comm", comm, namespace, far, 16, (over, [0; 2])),
+            ("pidfd to comm", comm, pidfd, far, 0, (over, [0; 2])),
+            ("pidfd to comm", comm, pidfd, far, 16, (over, [0; 2])),
+            (
+                "ns/net to comm",
+                comm,
+                namespace,
+                Some(0),
+                16,
+                (refused, [1; 2]),
+            ),
+            ("clear_refs to a pipe", room, clear, far, 0, (over, [0; 2])),
+            ("clear_refs to a pipe", room, clear, far, 16, (over, [0; 2])),
+            (
+                "clear_refs to a file",
+                plain,
+                clear,
+                far,
+                16,
+                (over, [0; 2]),
+            ),
+            ("ns/net to a pipe", room, namespace, far, 0, (0, [1; 2])),
+            (
+                "ns/net to a pipe",
+                room,
+                namespace,
+                far,
+                16,
+                (refused, [1; 2]),
+            ),
+            ("pidfd to a file", plain, pidfd, far, 16, (refused, [1; 2])),
+        ] {
+            for fd in [out, input] {
+                assert!((fd as i64) >= 0, "{what}: {}", fd as i64);
+            }
+            let got = sent_from(&mut f, out, input, at, count);
+            if got != expected {
+                wrong.push(format!(
+                    "{what}, at {at:?}, {count}: {got:?}, not {expected:?}"
+                ));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));

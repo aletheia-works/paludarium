@@ -7106,10 +7106,10 @@ fn positioned_without_seek(file: &Arc<dyn FileHandle>) -> bool {
         any.is::<crate::processes::PidFd>() || any.is::<crate::namespaces::NamespaceFile>()
     })
 }
-/// Whether `sendfile` finds no read to take from the file, and if so whether
-/// it finds none at all: a pidfd, a namespace file and a secret memfd have
-/// none, and are refused even when no bytes are asked for;
-/// `/proc/<pid>/clear_refs` has one that refuses, once bytes are asked for.
+/// Whether `sendfile` is refused what it asks of the file, and if so whether
+/// it is refused even no bytes when it sends to what is no pipe: so it is
+/// from a pidfd, a namespace file and a secret memfd, and not from
+/// `/proc/<pid>/clear_refs`, which refuses only once bytes are asked for.
 fn gives_no_read(file: &Arc<dyn FileHandle>) -> Option<bool> {
     let any = file.as_any()?;
     if any.is::<crate::proc::ClearRefsFile>() {
@@ -8003,9 +8003,12 @@ fn send(
     // do_splice_direct refuses O_APPEND; a pipe output does not use it.
     // It has both files by then, so the call counts, unless the bytes have
     // no room after the file's position, which is looked at before.
-    if pipe.is_none() && output.flags() & 0o2000 != 0 {
+    let fits = || {
         let end = output.seek(0, 1).unwrap_or(0).checked_add(count);
-        if end.is_some_and(|end| end <= i64::MAX as u64) {
+        end.is_some_and(|end| end <= i64::MAX as u64)
+    };
+    if pipe.is_none() && output.flags() & 0o2000 != 0 {
+        if fits() {
             crate::io_accounting::reached();
         }
         return Err(Errno::EINVAL);
@@ -8020,6 +8023,20 @@ fn send(
     // counts. None of such a file is 0 to a pipe; to anything else only
     // where the file has a read to refuse.
     if let Some(at_all) = gives_no_read(&input) {
+        // Neither counts: an offset at or past the greatest size of a file
+        // of /proc, which either of the two may be, and bytes that have no
+        // room after the position of what is no pipe.
+        let most = [&input, &output]
+            .into_iter()
+            .filter(|file| made_by_kernel(file))
+            .map(most_bytes)
+            .min();
+        if most.is_some_and(|most| from >= most) {
+            return Err(Errno::EOVERFLOW);
+        }
+        if pipe.is_none() && !fits() {
+            return Err(Errno::EINVAL);
+        }
         nothing(c)?;
         if count == 0 && (pipe.is_some() || !at_all) {
             return Ok(0);

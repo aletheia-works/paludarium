@@ -762,6 +762,8 @@ mod linux {
         attributes_socket => ("attributes-socket", "attributes", root, latest),
         bad_elf => ("bad-elf", "process"),
         bad_return => ("bad-return", "bad-return"),
+        // Mounts binds in a namespace of its own, which needs CAP_SYS_ADMIN.
+        behind_binds => ("behind-binds", "behind-binds", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         bind_gone => ("bind-gone", "bind-gone", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.

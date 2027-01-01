@@ -115,7 +115,8 @@ static void set(int s, int level, int option, int value) {
     need(setsockopt(s, level, option, &value, sizeof value), "an option");
 }
 static struct sockaddr_in6 at(const char *ip, int port, int scope) {
-    struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port), .sin6_scope_id = (uint32_t)scope};
+    struct sockaddr_in6 a = {
+        .sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port), .sin6_scope_id = (uint32_t)scope};
     need(inet_pton(AF_INET6, ip, &a.sin6_addr) - 1, ip);
     return a;
 }
@@ -213,6 +214,24 @@ static void exchange(const char *what, const char *from, const char *to, int r, 
     close(c);
 }
 
+/* Waits until a datagram to `r` comes, and one back: the kernel turns a new
+   pair's ends on a little later, and they then ask for each other. */
+static void warm(int r) {
+    struct sockaddr_in6 a = at("2001:db8:1::9", 5000, 0), peer;
+    socklen_t size = sizeof peer;
+    char byte;
+    int u = opened(SOCK_DGRAM, "2001:db8:1::1", 0), back = 0;
+    for (int tries = 0; tries < 50 && !back; tries++) {
+        need(sendto(u, "u", 1, 0, (struct sockaddr *)&a, sizeof a), "a first datagram");
+        while (ready(r, POLLIN) > 0)
+            if (recvfrom(r, &byte, 1, 0, (struct sockaddr *)&peer, &size) == 1)
+                sendto(r, "v", 1, 0, (struct sockaddr *)&peer, size);
+        back = ready(u, POLLIN) > 0;
+    }
+    need(back - 1, "the pair");
+    close(u);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     need(unshare(CLONE_NEWNET), "the peer's namespace");
@@ -237,6 +256,7 @@ int main(void) {
     int r = opened(SOCK_DGRAM, "::", 5000), l = opened(SOCK_STREAM, "::", 5000);
     need(listen(l, 4), "listen");
     need(setns(own, CLONE_NEWNET), "back");
+    warm(r);
     exchange("plain", "2001:db8:1::1", "2001:db8:1::9", r, l);
     route(netlink, "2001:db8:5::", "2001:db8:1::9");
     exchange("not there", "2001:db8:1::1", "2001:db8:5::1", r, l);

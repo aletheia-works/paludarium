@@ -74,6 +74,9 @@ pub(super) struct Sent {
     /// `sk_priority` and `sk_mark`, or what sendmsg gave.
     pub(super) priority: u32,
     pub(super) mark: u32,
+    /// The loopback takes it in as to an address of its own, whatever that
+    /// is (`RTCF_LOCAL`).
+    pub(super) local: bool,
     /// The real user and group IDs of the task that sends it: the receive
     /// runs in that task, in the softirq that the send raises
     /// ([`crate::proc::caller_ids`]). A TCP segment that a timer sends runs
@@ -190,6 +193,7 @@ impl Sent {
             labelled: true,
             priority,
             mark,
+            local: false,
             ids,
             ttl: HOPS,
             tclass: 0,

@@ -18172,10 +18172,10 @@ fn landlock_target(c: &Context<'_>, p: &Route, follow: bool) -> Option<Route> {
             .map_or(1, |last| last + 1);
         let named = p.prefix(end.min(p.len()));
         let at = named.iter().rposition(|&b| b == b'/')?;
-        // The way there is one the walk takes: each name on it a directory,
-        // and no link where the mount follows none.
+        // The way there is one the walk takes: each name on it a directory
+        // or a link to one, and no link where the mount follows none.
         let comes_to = |way: &Route| {
-            let found = c.files.fs().metadata(way, false).ok()?;
+            let found = c.files.fs().metadata(way, true).ok()?;
             (found.mode & 0o170_000 == 0o040_000).then(|| looked_up_at(c.files, way))?
         };
         match &named[at + 1..] {

@@ -583,7 +583,7 @@ fn a_name_is_asked_of_the_directory_it_is_made_or_removed_in() {
     const FIFO: u64 = 0o010_644;
     let rights = MOVE | (1 << 9) | (1 << 10) | (1 << 12);
     // The same directory by its own name, and by a way that comes to it.
-    for way in ["/tmp/no", "/tmp/yes/l/.."] {
+    for way in ["/tmp/no", "/tmp/yes/l/..", "/tmp/yes/l/../k"] {
         for allowed in [false, true] {
             let mut e = Env::new();
             for dir in ["/tmp/yes", "/tmp/no", "/tmp/no/sub", "/tmp/no/old"] {
@@ -598,6 +598,7 @@ fn a_name_is_asked_of_the_directory_it_is_made_or_removed_in() {
                 assert!(e.on(OPEN, file, [0o101, 0o644]) >= 0);
             }
             assert_eq!(e.two(SYMLINK, "/tmp/no/sub", "/tmp/yes/l"), 0);
+            assert_eq!(e.two(SYMLINK, "/tmp/no", "/tmp/no/k"), 0);
             let rules = [("/tmp/yes", rights), ("/tmp/no", rights)];
             e.restrict(&[(rights, &rules[..1 + usize::from(allowed)])]);
             let at = |name: &str| format!("{way}/{name}");

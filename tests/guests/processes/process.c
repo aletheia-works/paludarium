@@ -54538,10 +54538,12 @@ int main(int argc, char **argv) {
 
         /* A name is asked of the directory it is made in or removed from,
            by the directory's own name and by a way that comes to it. */
-        char sub[112], way[112], ways[128], own[112], out[112], taken[112];
+        char sub[112], way[112], ways[128], linked[112], by_link[136], own[112], out[112], taken[112];
         snprintf(sub, sizeof sub, "%s/sub", b);
         snprintf(way, sizeof way, "%s/way", a);
         snprintf(ways, sizeof ways, "%s/..", way);
+        snprintf(linked, sizeof linked, "%s/k", b);
+        snprintf(by_link, sizeof by_link, "%s/../k", way);
         snprintf(own, sizeof own, "%s/own", a);
         snprintf(out, sizeof out, "%s/out", a);
         snprintf(taken, sizeof taken, "%s/taken", a);
@@ -54549,12 +54551,12 @@ int main(int argc, char **argv) {
         char file_link[112], past[2][160];
         snprintf(file_link, sizeof file_link, "%s/fl", a);
         snprintf(tmp, sizeof tmp, "%s/file", b);
-        if (mkdir(sub, 0755) || symlink(sub, way) || symlink(tmp, file_link))
+        if (mkdir(sub, 0755) || symlink(sub, way) || symlink(tmp, file_link) || symlink(b, linked))
             return 91;
         snprintf(past[0], sizeof past[0], "%s/../dir", file_link);
         snprintf(past[1], sizeof past[1], "%s/../from", file_link);
-        const char *comes[] = {b, ways};
-        for (int by = 0; by < 4; by++) {
+        const char *comes[] = {b, ways, by_link};
+        for (int by = 0; by < 6; by++) {
             const char *at = comes[by / 2];
             int allowed = by % 2;
             char in[8][160];
@@ -54617,6 +54619,7 @@ int main(int argc, char **argv) {
             unlink(taken);
         }
         unlink(file_link);
+        unlink(linked);
         unlink(way);
         rmdir(sub);
 

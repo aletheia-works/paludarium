@@ -3980,7 +3980,7 @@ pub(crate) struct Described {
     /// Its process's parent.
     pub parent: u32,
     pub credentials: crate::credentials::Credentials,
-    /// How dumpable its process is, or was as it ended.
+    /// How dumpable its process is; one that has ended has the value still.
     pub dumpable: Dumpable,
 }
 /// What pidfs keeps of a task that pidfds name (Linux's `struct
@@ -6238,7 +6238,7 @@ impl Kernel {
     /// Whether the caller may read a thread of another process, as Linux's
     /// `__ptrace_may_access` with `PTRACE_MODE_READ_REALCREDS` decides
     /// ([`crate::credentials::Credentials::may_read_task`] with the real
-    /// IDs). A zombie keeps the dumpability it had, as Linux 7.1 and later
+    /// IDs). A zombie keeps its dumpability, as Linux 7.1 and later
     /// keep it in the task's `exec_state` (before, a task with no `mm`
     /// skipped the check).
     fn may_read(

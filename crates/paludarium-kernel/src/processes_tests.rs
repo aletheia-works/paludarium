@@ -427,7 +427,7 @@ mod process {
         }
     }
     /// A copy of the memory (`fork`) and a new program have values of their
-    /// own, and so has a program that one of several threads runs.
+    /// own.
     #[test]
     fn a_copy_of_the_memory_and_a_new_program_have_values_of_their_own() {
         let (mut k, mut t, m) = exec_setup();

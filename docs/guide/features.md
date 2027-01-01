@@ -826,7 +826,8 @@ kernel.
   `get_robust_list` gives another process's thread's head to a caller that may
   read it, as Linux's `ptrace_may_access` with `PTRACE_MODE_READ_REALCREDS`
   decides (`EPERM` before the addresses are written), and 0 for a zombie. A
-  zombie keeps the dumpability it had for that check, and for `kcmp`,
+  zombie keeps its dumpability (with what the processes still in the memory
+  it shared set after it) for that check, and for `kcmp`,
   `pidfd_getfd`, `migrate_pages` and `move_pages`, as Linux 7.1 and later keep
   it (before, a process with no memory left skipped it).
 
@@ -6694,7 +6695,7 @@ kernel.
   process with no memory before they check the reader, nor does its
   `smaps_rollup` (`ESRCH` for any reader, `smaps_rollup_open`), as for a
   leader that ended before its other threads. Its files stay its
-  own, as in Linux master (see limitations), or root's if it was not dumpable,
+  own, as in Linux master (see limitations), or root's while it is not dumpable,
   and a reader their mode does not let open them gets `EACCES`.
 
 - `personality` of a process or of a thread, 0400 and of size 0, is the

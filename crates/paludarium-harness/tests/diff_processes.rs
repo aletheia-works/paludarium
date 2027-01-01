@@ -1012,6 +1012,10 @@ mod linux {
         double_reap => ("double-reap", "process"),
         // Changes its IDs in processes it makes.
         dumpable_shared_memory => ("dumpable-shared-memory", "dumpable-shared-memory", root),
+        // Only master keeps the files of a process that has ended its user's
+        // (6b1c66c9; root's in 7.0), so only there do they follow what those
+        // still in its memory set.
+        dumpable_shared_memory_ended => ("dumpable-shared-memory-ended", "dumpable-shared-memory", root, latest),
         // Only master has unshare's UNSHARE_EMPTY_MNTNS and clone3's
         // CLONE_EMPTY_MNTNS (9d4e752a24f7), which need CAP_SYS_ADMIN.
         empty_mntns => ("empty-mntns", "empty-mntns", root, latest),

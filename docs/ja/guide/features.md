@@ -715,7 +715,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `PTRACE_MODE_READ_REALCREDS` で読めるとする呼び出し元には返します（`EPERM` は
   アドレスに書く前です）。ゾンビなら 0 です。この検査と、`kcmp`、`pidfd_getfd`、
   `migrate_pages`、`move_pages` の検査では、Linux 7.1 以降と同じく、ゾンビもダンプ
-  できるかどうかをそのまま持ちます（それより前は、メモリのなくなったプロセスでは
+  できるかどうかを持ち続けます。メモリーを共有していたプロセスがそのあと決めた値も、
+  ゾンビの値になります（それより前は、メモリのなくなったプロセスでは
   この判定を飛ばしていました）。
 
 - `WAKE` か `WAKE_BITSET` に `FUTEX_ROBUST_UNLOCK`（Linux master）を付けると、ワードの
@@ -5615,7 +5616,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ゾンビの `smaps_rollup` も、Linux の `smaps_rollup_open` と同じく、どの読み手にも開けません
   （`ESRCH`）。ほかのスレッドより先に終わったリーダーも同じです。
   ゾンビのファイルは、Linux の master と同じく自分のもののままです（制限事項を参照。
-  dumpable でなかったものは root のものです）。モードが開くのを許さない読み手には `EACCES` です。
+  dumpable でない間は root のものです）。モードが開くのを許さない読み手には `EACCES` です。
 
 - プロセスやスレッドの `personality` は 0400 で大きさは 0 で、Linux の
   `proc_pid_personality` と同じく、読んだときにスレッドの実行ドメインとフラグを 16 進数 8 桁と

@@ -1,7 +1,8 @@
 /* A return from a handler with a stack pointer above user space: the thread
  * has it, and what follows is what the instruction there or the delivery of
  * a signal that waits makes of it. Each address is no user address with four
- * levels of page tables and with five, and so is the one 128 below it. */
+ * levels of page tables and with five, and so is the one 128 below it. Not
+ * one just above user space, which is there with five. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
@@ -110,7 +111,6 @@ int main(void) {
         {"the kernel's text", 0xffffffff81000000ull},
         {"no canonical address", 0x8000000000000000ull},
         {"no canonical address, below", 0x4000000000000000ull},
-        {"above user space", 0x7ffffffff800ull},
     };
     static const struct { const char *name; char *at; } codes[] = {
         {"push", at_push}, {"pop", at_pop}, {"call", at_call}, {"ret", at_ret}, {"load", at_load}, {"store", at_store},

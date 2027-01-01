@@ -3273,15 +3273,12 @@ still follow 7.0 and are moving to master
   room in a pipe returns 0 once the pipe has room. Linux looks at the file
   after the wait, and sends what the file grew by meanwhile. (A file with no
   read to give is refused after the wait, as on Linux.)
-- **`sendfile` into a file set to append**: a socket, an eventfd, a pidfd,
-  a timerfd and a signalfd do not keep the `O_APPEND` that
-  `fcntl(F_SETFL)` sets, and `F_GETFL` does not show it, where Linux's
-  does. So a `sendfile` into one is not refused for it: no bytes of
-  `/proc/<pid>/clear_refs`, and bytes of a plain file that has none at
-  its position, are 0, where Linux gives `EINVAL`. A plain file that has
-  bytes there was not measured. Only those five kinds of file were
-  measured. `/proc/<pid>/mem` opened to append, at a
-  position with its top bit, gives an `EINVAL` that is not counted in
+- **`sendfile` into an eventfd**: bytes of a file are written to it, as by
+  a `write`, where Linux gives `EINVAL`, as for a `splice` into one.
+- **`O_ASYNC` of a netlink socket**: `F_SETFL` drops it, where Linux keeps
+  it; no signal comes of it.
+- **`sendfile` into `/proc/<pid>/mem` opened to append**: at a position
+  with its top bit, it gives an `EINVAL` that is not counted in
   `/proc/<pid>/io`; Linux was not measured there.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from

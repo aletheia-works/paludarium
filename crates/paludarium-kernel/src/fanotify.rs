@@ -2830,10 +2830,7 @@ impl FileHandle for Group {
         self.status.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        self.status.store(
-            2 | flags & (0o4000 | crate::fasync::O_ASYNC),
-            Ordering::SeqCst,
-        );
+        crate::files::keep_setfl(&self.status, flags);
         Ok(())
     }
 }

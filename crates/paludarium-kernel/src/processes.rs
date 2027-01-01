@@ -4222,13 +4222,7 @@ impl paludarium_host::FileHandle for PidFd {
         self.flags.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        // The access stays what it was opened with, and so do
-        // `PIDFD_THREAD`, `PIDFD_AUTOKILL` and `O_CLOEXEC`, which `F_SETFL`
-        // cannot change.
-        let kept = self.flags.load(Ordering::SeqCst)
-            & (3 | PIDFD_THREAD as u32 | PIDFD_AUTOKILL | O_CLOEXEC);
-        self.flags
-            .store(kept | flags & PIDFD_NONBLOCK as u32, Ordering::SeqCst);
+        crate::files::keep_setfl(&self.flags, flags);
         Ok(())
     }
 }

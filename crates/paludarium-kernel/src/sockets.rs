@@ -2,6 +2,7 @@
 //! `O_ASYNC` sends. Buffers and peer lifetime belong to the Kernel.
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, PRI, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
+use crate::files::{O_APPEND, O_DIRECT, O_NOATIME};
 use crate::net_core::File;
 use crate::socket_memory::HeldBytes;
 use crate::syscalls::{Context, Outcome};
@@ -77,8 +78,11 @@ pub(crate) struct PipeEnd {
     /// again through `/proc/self/fd` has of its own ([`FileHandle::reopen`]).
     nonblocking: AtomicBool,
     /// `O_DIRECT` of this description (`pipe2`, `F_SETFL`): its writes
-    /// are packets ([`PipeBuf`]). An open refuses it (`do_dentry_open`).
+    /// are packets ([`PipeBuf`], `is_packetized`). An open refuses it (`do_dentry_open`).
     direct: AtomicBool,
+    /// `O_APPEND` and `O_NOATIME` of this description: a pipe keeps and
+    /// tells them, and no more.
+    unused: AtomicU32,
     /// The pipe's read and write ends, while some description holds each,
     /// which an open of the other end through a link takes.
     ends: Arc<Mutex<[Weak<SocketPairEnd>; 2]>>,
@@ -527,8 +531,6 @@ impl Drop for PipeCharge {
             .change(self.user, self.held.load(Ordering::SeqCst), 0);
     }
 }
-/// `O_DIRECT`, which makes a pipe's writes packets (`is_packetized`).
-const O_DIRECT: u32 = 0o40000;
 /// One of a pipe's buffers, as Linux's `struct pipe_buffer` keeps it: its
 /// unread bytes start `offset` into its page. A write of its own appends
 /// to one that may `merge` (`PIPE_BUF_FLAG_CAN_MERGE`); a read stops at
@@ -614,6 +616,7 @@ impl PipeEnd {
                 nonblocking: AtomicBool::new(flags & NONBLOCK != 0),
                 // `__do_pipe_flags` gives O_DIRECT to the write end only.
                 direct: AtomicBool::new(false),
+                unused: AtomicU32::new(0),
                 ends: Arc::clone(&ends),
                 writer: None,
                 signalling: Arc::default(),
@@ -626,6 +629,7 @@ impl PipeEnd {
                 attributes,
                 nonblocking: AtomicBool::new(flags & NONBLOCK != 0),
                 direct: AtomicBool::new(flags & O_DIRECT != 0),
+                unused: AtomicU32::new(0),
                 ends,
                 writer: None,
                 signalling: Arc::default(),
@@ -664,6 +668,7 @@ impl PipeEnd {
             attributes: Arc::clone(&self.attributes),
             nonblocking: AtomicBool::new(flags & NONBLOCK != 0),
             direct: AtomicBool::new(false),
+            unused: AtomicU32::new(flags & (O_APPEND | O_NOATIME)),
             ends: Arc::clone(&self.ends),
             writer,
             signalling: Arc::default(),
@@ -1220,14 +1225,16 @@ impl FileHandle for PipeEnd {
         } else {
             0
         };
-        access | nonblocking | signals | direct
+        access | nonblocking | signals | direct | self.unused.load(Ordering::SeqCst)
     }
-    /// `O_NONBLOCK` and `O_DIRECT`; `O_ASYNC` is this description's
+    /// Every flag [`crate::files::setfl`] changes; `O_ASYNC` is this description's
     /// registration, which [`crate::fasync::set_flags`] makes.
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
         self.nonblocking
             .store(flags & NONBLOCK != 0, Ordering::SeqCst);
         self.direct.store(flags & O_DIRECT != 0, Ordering::SeqCst);
+        self.unused
+            .store(flags & (O_APPEND | O_NOATIME), Ordering::SeqCst);
         Ok(())
     }
     fn reopens(&self) -> bool {
@@ -6585,8 +6592,7 @@ impl FileHandle for SocketPairEnd {
         self.flags.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        self.flags
-            .store(2 | flags & (NONBLOCK | O_ASYNC), Ordering::SeqCst);
+        crate::files::keep_setfl(&self.flags, flags);
         Ok(())
     }
 }

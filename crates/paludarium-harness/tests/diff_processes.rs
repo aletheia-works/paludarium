@@ -2342,6 +2342,9 @@ mod linux {
         sendfile_special => ("sendfile-special", "sendfile-special", root),
         // Mounts a tmpfs in a mount namespace of its own (CAP_SYS_ADMIN).
         set_id_events => ("set-id-events", "set-id-events", root),
+        // What F_SETFL leaves of the flags of files no open by a name makes;
+        // its network namespace, a fanotify group and a BPF map need root.
+        setfl_kinds => ("setfl-kinds", "setfl-kinds", root),
         // Enters namespaces by a pidfd (CAP_SYS_ADMIN).
         setns_pidfd_leader => ("setns-pidfd-leader", "setns-pidfd-leader", root),
         // Enters user namespaces other processes made (CAP_SYS_ADMIN).

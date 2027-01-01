@@ -31,7 +31,7 @@ use paludarium_types::{Errno, GuestAddr};
 
 use crate::ThreadState;
 use crate::bpf_classic::{self, SockFilter};
-use crate::events::{IN, NONBLOCK, OUT, ReadinessHub};
+use crate::events::{IN, OUT, ReadinessHub};
 use crate::files::{Descriptor, Files};
 use crate::syscalls::{Context, Outcome};
 
@@ -1019,7 +1019,7 @@ impl FileHandle for Listener {
         self.flags.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        self.flags.store(2 | flags & NONBLOCK, Ordering::SeqCst);
+        crate::files::keep_setfl(&self.flags, flags);
         Ok(())
     }
 }

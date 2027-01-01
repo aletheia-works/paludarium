@@ -954,7 +954,10 @@ kernel.
   with `O_DIRECTORY`.
   `F_SETFL` changes only `O_APPEND`, `O_NONBLOCK`, `O_DIRECT`, `O_NOATIME`
   and, on a file that signals, `O_ASYNC`; the access mode and the other
-  flags stay, as Linux's `setfl` keeps them.
+  flags stay, as Linux's `setfl` keeps them. A file that no open makes (a
+  pipe, a socket, an eventfd, a pidfd and the like) keeps them too: set to
+  append, it takes a `write` as before, and is refused as the output of a
+  `sendfile` or a `splice` (`EINVAL`) unless it is a pipe.
 
 - An `O_PATH` descriptor holds only a path, as Linux's `fdget` refuses it:
   reading and writing it, `lseek`, `flock`, `getdents`, `getdents64`, `sendfile`,

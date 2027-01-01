@@ -2177,7 +2177,7 @@ impl FileHandle for NetlinkSocket {
         self.flags.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        self.flags.store(2 | (flags & NONBLOCK), Ordering::SeqCst);
+        crate::files::keep_setfl(&self.flags, flags);
         Ok(())
     }
 }

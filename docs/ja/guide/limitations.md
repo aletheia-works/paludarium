@@ -2721,14 +2721,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   パイプの空きを待つ `sendfile` は、パイプに空きができると 0 を返します。Linux は待ったあとで
   ファイルを見て、その間に伸びた分を送ります。（読み出しを持たないファイルは、Linux と同じく
   待ったあとで断られます。）
-- **追記にしたファイルへの `sendfile`**：ソケット、eventfd、pidfd、timerfd、signalfd は、
-  `fcntl(F_SETFL)` で付けた `O_APPEND` を持たず、`F_GETFL` にも出ません。Linux では残ります。
-  そのため、これらへの `sendfile` は追記を理由に断られません。`/proc/<pid>/clear_refs` の
-  0 バイトと、その位置にバイトのないふつうのファイルのバイトは 0 になり、Linux は `EINVAL` を
-  返します。その位置にバイトのあるふつうのファイルは測っていません。測ったのは、この 5 種類の
-  ファイルだけです。追記で開いた `/proc/<pid>/mem` が
-  最上位ビットの立った位置にあると、`EINVAL` を返しますが `/proc/<pid>/io` に数えません。
-  そこでの Linux の答えは測っていません。
+- **eventfd への `sendfile`**：ファイルのバイトを `write` と同じく書き込みます。Linux は、
+  eventfd への `splice` と同じく `EINVAL` を返します。
+- **netlink ソケットの `O_ASYNC`**：`F_SETFL` が落とします。Linux は残します。シグナルは
+  届きません。
+- **追記で開いた `/proc/<pid>/mem` への `sendfile`**：最上位ビットの立った位置にあると、
+  `EINVAL` を返しますが `/proc/<pid>/io` に数えません。そこでの Linux の答えは測っていません。
 - **名前空間で Linux 7.0 と違うところ**：Linux master に従います。CI のランナーの
   Linux 7.0 には、次の変更がありません。chroot したスレッドは、自分のユーザーの名前空間での
   `CAP_SYS_CHROOT` がなければほかのものに入れません（2f5b01184af4）。exec の確かめのための

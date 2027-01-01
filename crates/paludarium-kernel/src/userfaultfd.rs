@@ -85,7 +85,6 @@ const API: u64 = 0xaa;
 const USER_MODE_ONLY: u32 = 1;
 const O_NONBLOCK: u32 = 0o4000;
 const O_CLOEXEC: u32 = 0o2000000;
-const O_ASYNC: u32 = crate::fasync::O_ASYNC;
 /// `POLLERR`.
 const ERR: u32 = 8;
 const CAP_SYS_PTRACE: u64 = 1 << 19;
@@ -1843,8 +1842,7 @@ impl FileHandle for UserfaultFile {
         self.status.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        self.status
-            .store(flags & (O_NONBLOCK | O_ASYNC), Ordering::SeqCst);
+        crate::files::keep_setfl(&self.status, flags);
         Ok(())
     }
 }

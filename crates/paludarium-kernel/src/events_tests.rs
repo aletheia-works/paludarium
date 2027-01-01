@@ -12790,6 +12790,104 @@ fn an_answer_no_head_can_hold_is_lost() {
     }
 }
 
+/// `F_SETFL` leaves the same flags on each file that no open makes, and the
+/// access mode it was made with: `O_APPEND`, `O_NONBLOCK` and `O_NOATIME`,
+/// `O_DIRECT` on a pipe alone (`EINVAL`), and `O_ASYNC` where the file
+/// signals. Set to append, all but a pipe refuse a `sendfile` of nothing.
+/// The rows are Linux's (`setfl-kinds.c`, `sendfile-special.c`).
+#[test]
+fn f_setfl_is_kept_by_the_files_no_open_makes() {
+    const APPEND: u64 = 0o2000;
+    const NONBLOCK: u64 = 0o4000;
+    const ASYNC: u64 = 0o20000;
+    const DIRECT: u64 = 0o40000;
+    const NOATIME: u64 = 0o1000000;
+    const PIPE: u8 = 1;
+    const SIGNALS: u8 = 2;
+    let mut f = network_fixture(&[]);
+    let ends = |f: &mut Fixture, number: u64, args: [u64; 6]| {
+        assert_eq!(f.ret(number, args), 0);
+        let mut raw = [0; 8];
+        f.mem.read(GuestAddr(DATA), &mut raw).unwrap();
+        [0, 4].map(|at| u64::from(u32::from_le_bytes(raw[at..at + 4].try_into().unwrap())))
+    };
+    let [read, write] = ends(&mut f, 22, [DATA, 0, 0, 0, 0, 0]);
+    let [stream, _] = ends(&mut f, 53, [1, 1, 0, DATA, 0, 0]);
+    let [datagram, _] = ends(&mut f, 53, [1, 2, 0, DATA, 0, 0]);
+    f.mem.write(GuestAddr(DATA + 0x100), &[0; 8]).unwrap();
+    f.mem.write(GuestAddr(DATA + 0x140), b"queue\0").unwrap();
+    let pid = f.ret(39, [0; 6]);
+    let mut made = vec![
+        ("pipe, reading", read, 0, PIPE | SIGNALS),
+        ("pipe, writing", write, 1, PIPE | SIGNALS),
+        ("unix stream", stream, 2, SIGNALS),
+        ("unix datagram", datagram, 2, SIGNALS),
+    ];
+    for (what, number, args, access, kind) in [
+        ("TCP", 41, [2, 1, 0, 0, 0, 0], 2, SIGNALS),
+        ("UDP", 41, [2, 2, 0, 0, 0, 0], 2, SIGNALS),
+        ("netlink", 41, [16, 3, 0, 0, 0, 0], 2, 0),
+        ("eventfd", 290, [0; 6], 2, 0),
+        ("timerfd", 283, [1, 0, 0, 0, 0, 0], 2, 0),
+        ("signalfd", 289, [u64::MAX, DATA + 0x100, 8, 0, 0, 0], 2, 0),
+        ("pidfd", 434, [pid, 0, 0, 0, 0, 0], 2, 0),
+        ("epoll", 291, [0; 6], 2, 0),
+        ("inotify", 294, [0; 6], 0, SIGNALS),
+        ("fanotify", 300, [0; 6], 2, 0),
+        ("userfaultfd", 323, [0; 6], 0, 0),
+        ("queue", 240, [DATA + 0x140, 0o102, 0o600, 0, 0, 0], 2, 0),
+    ] {
+        let fd = f.ret(number, args);
+        assert!(fd < 1024, "{what}: {}", fd as i64);
+        made.push((what, fd, access, kind));
+    }
+    f.mem
+        .write(GuestAddr(DATA + 0x180), b"/proc/version\0")
+        .unwrap();
+    let from = f.ret(2, [DATA + 0x180, 0, 0, 0, 0, 0]);
+    assert!(from < 1024);
+    let mut wrong = Vec::new();
+    for &(what, fd, access, kind) in &made {
+        let direct = if kind & PIPE != 0 { DIRECT } else { 0 };
+        let signals = if kind & SIGNALS != 0 { ASYNC } else { 0 };
+        let mut before = access;
+        for (asked, kept) in [
+            (APPEND, APPEND),
+            (APPEND | NONBLOCK, APPEND | NONBLOCK),
+            (NOATIME, NOATIME),
+            (DIRECT, direct),
+            (ASYNC | APPEND, signals | APPEND),
+            // An access mode, `O_TRUNC` and `O_SYNC`.
+            (1 | 0o1000 | 0o4010000, 0),
+            (NONBLOCK, NONBLOCK),
+            (0, 0),
+        ] {
+            let refused = asked == DIRECT && direct == 0;
+            let set = f.ret(72, [fd, 4, asked, 0, 0, 0]) as i64;
+            let shown = f.ret(72, [fd, 3, 0, 0, 0, 0]);
+            let after = if refused { before } else { access | kept };
+            let expected = (if refused { -22 } else { 0 }, after);
+            if (set, shown) != expected {
+                wrong.push(format!(
+                    "{what}, {asked:#o}: {set}, {shown:#o}, not {expected:?}"
+                ));
+            }
+            before = after;
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for (what, fd, _, kind) in made.into_iter().filter(|&(_, _, access, _)| access != 0) {
+        assert_eq!(f.ret(72, [fd, 4, APPEND | NONBLOCK, 0, 0, 0]), 0);
+        f.mem.write_u64(GuestAddr(DATA + 0x200), 1 << 20).unwrap();
+        let sent = f.ret(40, [fd, from, DATA + 0x200, 4096, 0, 0]) as i64;
+        let expected = if kind & PIPE != 0 { 0 } else { -22 };
+        if sent != expected {
+            wrong.push(format!("{what}, sendfile: {sent}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A `sendfile` to a netlink socket from a file at its end sends nothing.
 #[test]
 fn a_sendfile_of_nothing_to_netlink_is_nothing() {

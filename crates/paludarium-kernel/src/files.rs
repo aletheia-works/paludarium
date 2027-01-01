@@ -9285,7 +9285,7 @@ const S_IFREG: u32 = 0o100000;
 const S_IFSOCK: u32 = 0o140000;
 const S_IFIFO: u32 = 0o010000;
 const S_IFCHR: u32 = 0o020000;
-const O_APPEND: u32 = 0o2000;
+pub(crate) const O_APPEND: u32 = 0o2000;
 
 /// What a regular file's file system takes, as Linux master's: `RWF_NOWAIT`
 /// (`FMODE_NOWAIT`), a buffered write with it, and `RWF_DONTCACHE`
@@ -14083,6 +14083,14 @@ const SETFL_FLAGS: u32 = 0o2000 | 0o4000 | 0o40000 | 0o1000000;
 /// `fasync` keeps it itself ([`crate::fasync::set_flags`]).
 pub(crate) fn setfl(before: u32, asked: u32) -> u32 {
     (before & !SETFL_FLAGS) | (asked & SETFL_FLAGS)
+}
+/// Keeps in `status`, the word a file has its flags in, what `F_SETFL` asks
+/// for ([`setfl`]), with `O_ASYNC`, which [`crate::fasync::set_flags`] has
+/// taken out for a file without `fasync`.
+pub(crate) fn keep_setfl(status: &AtomicU32, asked: u32) {
+    const O_ASYNC: u32 = crate::fasync::O_ASYNC;
+    let before = status.load(Ordering::SeqCst) & !O_ASYNC;
+    status.store(setfl(before, asked) | asked & O_ASYNC, Ordering::SeqCst);
 }
 /// The flags of a file whose other flags are fixed: those `F_SETFL` last
 /// set, and those of its open that stay, as Linux's `f_flags` keeps them.

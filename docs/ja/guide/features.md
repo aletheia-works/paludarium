@@ -813,7 +813,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   付けると `ENOTDIR` です。
   `F_SETFL` が変えるのは `O_APPEND`、`O_NONBLOCK`、`O_DIRECT`、`O_NOATIME` と、
   シグナルを送れるファイルでの `O_ASYNC` だけで、アクセスモードとほかのフラグは
-  Linux の `setfl` と同じく残ります。
+  Linux の `setfl` と同じく残ります。開いて作るのではないファイル（パイプ、ソケット、
+  eventfd、pidfd など）も同じです。追記にすると、`write` は前と同じで、パイプのほかは
+  `sendfile` と `splice` の送り先にすると断ります（`EINVAL`）。
 
 - `O_PATH` のディスクリプタはパスだけを持ち、Linux の `fdget` と同じく受け付けません。
   読み書き、`lseek`、`flock`、`getdents`、`getdents64`、`sendfile`、`copy_file_range`、`splice`、`tee`、`vmsplice`、`fsync`、

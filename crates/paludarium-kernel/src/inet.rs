@@ -13,7 +13,7 @@
 //! socket listens reaches it in the kernel, whatever the policy allows.
 use crate::deadlines::{Due, NEVER};
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
-use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
+use crate::fasync::{FileOwner, Notice, Reason, Registration};
 use crate::interface::{Flow6, Route6};
 use crate::loopback::segments::{Ask, Push, SenderTimer};
 use crate::loopback::{Binding, Link, Ports};
@@ -10050,8 +10050,7 @@ impl FileHandle for InetSocket {
         self.flags.load(Ordering::SeqCst)
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
-        self.flags
-            .store(2 | (flags & (NONBLOCK | O_ASYNC)), Ordering::SeqCst);
+        crate::files::keep_setfl(&self.flags, flags);
         Ok(())
     }
 }

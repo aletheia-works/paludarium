@@ -2,9 +2,10 @@
    Linux: none and 16 bytes of a namespace's file, of /proc/self/clear_refs,
    of a secret memfd with no size and with one, and of a pidfd, with an
    offset and without, to each kind of pipe and to other files, also where
-   the bytes have no room after the output's position or the offset is
-   2 GiB, with what /proc/self/io counts of each and whether a SIGPIPE came;
-   an empty plain file is beside them. Opening clear_refs to read takes root. */
+   the bytes have no room after the output's position, and none, one and
+   16 bytes at offsets about 2 GiB, with what /proc/self/io counts of each
+   and whether a SIGPIPE came; an empty plain file is beside them. Opening
+   clear_refs to read takes root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -120,6 +121,22 @@ static void edges(const char *name, int out) {
     at_name = "at 0";
     fflush(stdout);
 }
+/* Rows that ask for one byte less than an output has left before its last
+   position, for as many and for more. */
+static void more(const char *name, int out, size_t left) {
+    char what[128];
+    puts(name);
+    for (int i = 0; i < sent_inputs; i++) {
+        if (inputs[i] < 0) continue;
+        for (int count = -1; count < 2; count++) {
+            for (int positioned = 0; positioned < 2; positioned++) {
+                snprintf(what, sizeof what, " %zu of %s%s", left + count, names[i], positioned ? ", at 0" : "");
+                sent(what, out, inputs[i], positioned, left + count);
+            }
+        }
+    }
+    fflush(stdout);
+}
 static void fill(int out) {
     char bytes[4096] = "";
     int flags = fcntl(out, F_GETFL);
@@ -165,6 +182,10 @@ int main(void) {
         fail("the files at far positions");
     /* A position of /proc/<pid>/mem is an address, which may have its top bit. */
     int high_placed = lseek(high, -4096, SEEK_SET) == -4096;
+    /* Not a socket or an eventfd set to append, to which none of clear_refs
+       is 0 and not refused, a difference the guide lists. */
+    int null_appending = open("/dev/null", O_WRONLY | O_APPEND), zero_appending = open("/dev/zero", O_WRONLY | O_APPEND);
+    if (null_appending < 0 || zero_appending < 0) fail("the other files to send to");
     int half_placed = lseek(half, INT64_MIN, SEEK_SET) == INT64_MIN;
     if (pipe(room) || pipe2(full, O_NONBLOCK) || pipe(waits) || pipe(gone) || pipe(gone_full)) fail("pipe");
     fill(full[1]);
@@ -222,6 +243,33 @@ int main(void) {
     edges("to a memfd 5 bytes before the last position", near);
     edges("to a memfd at the last position", last);
     edges("to /proc/self/mem at -4096", high);
+    more("to /proc/self/mem at -4096", high, 4096);
+    /* The other files, at far offsets and opened to append. */
+    struct named {
+        const char *name;
+        int out;
+    } others[] = {
+        {"to a pipe with no reader", gone[1]},
+        {"to /dev/null", null},
+        {"to /dev/zero", zero},
+        {"to a socket", sockets[1]},
+        {"to an eventfd", event},
+        {"to /dev/null opened to append", null_appending},
+        {"to /dev/zero opened to append", zero_appending},
+    };
+    for (size_t i = 0; i < sizeof others / sizeof *others; i++) {
+        if (others[i].out < 0) continue;
+        to(others[i].name, others[i].out);
+        at = (off_t)1 << 31;
+        at_name = "at 2 GiB";
+        to(others[i].name, others[i].out);
+        edges(others[i].name, others[i].out);
+    }
+    at = (off_t)1 << 31;
+    at_name = "at 2 GiB";
+    waiting_calls(1);
+    to("to a pipe with no room", waits[1]);
+    waiting_calls(0);
     puts("done");
     return 0;
 }

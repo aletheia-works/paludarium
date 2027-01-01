@@ -21548,7 +21548,8 @@ mod inotify {
     /// be, from that size on (EOVERFLOW), also to a file opened to append;
     /// from before it they are cut to it. A namespace file and a pidfd take
     /// such an offset to other files, and `/proc/<pid>/mem` has room at
-    /// any position. The rows are Linux 7.4's (`sendfile-special.c`).
+    /// a position with its top bit. The rows are Linux 7.4's
+    /// (`sendfile-special.c`).
     #[test]
     fn a_sendfile_from_a_file_with_no_read_counts_no_refusal_before_it() {
         let mut f = fixture();

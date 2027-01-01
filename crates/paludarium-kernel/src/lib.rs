@@ -1570,6 +1570,9 @@ pub struct Kernel {
     /// replaced has gone ([`Kernel::exec_finished`]).
     exec_closes: Option<processes::ExecOpens>,
     vfork_release: Option<Arc<AtomicBool>>,
+    /// What the thread's own exec or exit sets, where `CLONE_VFORK` made it
+    /// (Linux's `vfork_done` of a thread).
+    thread_release: Option<Arc<AtomicBool>>,
     vfork_wait: Option<Arc<AtomicBool>>,
     /// System-call numbers the guest called that are not in the table,
     /// shared by every thread and process (diagnostics only).
@@ -1652,6 +1655,7 @@ impl Kernel {
             exec_memory: None,
             exec_closes: None,
             vfork_release: None,
+            thread_release: None,
             vfork_wait: None,
             unimplemented: Arc::default(),
             task: None,

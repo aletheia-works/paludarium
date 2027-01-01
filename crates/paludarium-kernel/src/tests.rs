@@ -1148,6 +1148,59 @@ fn a_clone_takes_an_fs_base_below_the_end_of_user_space() {
     assert_eq!(thread.cpu.fs_base, 0x7fff_ffff_efff);
 }
 
+/// The flags of `clone` that are a process's too: a thread has them, and its
+/// low byte says nothing. One made with `CLONE_VFORK` has its maker sleep
+/// until it ends, and keeps its maker's alternate stack, as a process does.
+#[test]
+fn a_thread_is_made_with_any_exit_signal_and_as_a_vfork() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const THREAD: u64 = 0x10900;
+    const VFORK: u64 = 0x4000;
+    const VM: u64 = 0x100;
+    let stack = AltStack {
+        sp: DATA,
+        flags: 0,
+        size: 4096,
+    };
+    for (flags, keeps) in [
+        (THREAD, false),
+        (THREAD | 17, false),
+        (THREAD | 0xff, false),
+        (THREAD | 0x2000, false),
+        (THREAD | 0x80_0000, false),
+        (THREAD | VFORK, true),
+        (THREAD | VFORK | 17, true),
+        // Processes, one with an exit signal that is no signal.
+        (17, true),
+        (0xff, true),
+        (VM | 17, false),
+        (VM | VFORK | 17, true),
+        (VFORK | 17, true),
+    ] {
+        let mut f = fixture();
+        f.thread.state.alt_stack = stack;
+        let child = f.ret(56, &[flags, DATA + 0x1000, 0, 0, 0]);
+        assert!((child as i64) > 0, "{flags:#x}: {}", child as i64);
+        let (mut kernel, mut thread) = f.kernel.take_child().unwrap();
+        let left = if keeps { stack } else { AltStack::default() };
+        assert_eq!(thread.state.alt_stack, left, "{flags:#x}");
+        if flags & (VFORK | 0x10000) != VFORK | 0x10000 {
+            continue;
+        }
+        // Its maker is not let go of before the thread ends.
+        let (kill, over) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                over.store(true, Ordering::SeqCst);
+                kernel.finish_thread(&mut thread, &f.mem);
+            });
+            f.kernel.child_started(&mut f.thread, true, &kill).unwrap();
+            assert!(over.load(Ordering::SeqCst), "{flags:#x}");
+        });
+    }
+}
+
 /// The base of a `clone` is looked at as `copy_thread` does: after the limit
 /// on tasks and the new namespaces, whose errors come first, and before the
 /// task has an ID. Its stack is where the caller says, whatever is there.

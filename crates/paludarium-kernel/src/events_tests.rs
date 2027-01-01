@@ -10301,6 +10301,82 @@ fn netlink_dumps_the_routes_of_a_new_namespaces_loopback() {
     );
     assert_eq!(lookup(&mut f, 10, 0, &one, 18), (2, 0, 0, -101));
 }
+/// `SIOCSIFADDR` and the requests beside it, as the guests
+/// `interface-addresses` and `interface-addresses6` measure them.
+#[test]
+fn interface_requests_set_addresses() {
+    const AT: u64 = DATA + 0x400;
+    let mut f = network_fixture(&[]);
+    let error = |n: i32| Errno(n).to_syscall_return();
+    let socket = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let request = |f: &mut Fixture, name: &[u8], command: u64, ip: [u8; 4]| {
+        let mut raw = [0; 40];
+        raw[..name.len()].copy_from_slice(name);
+        raw[16] = 2;
+        raw[20..24].copy_from_slice(&ip);
+        f.mem.write(GuestAddr(AT), &raw).unwrap();
+        let done = f.ret(16, [socket, command, AT, 0, 0, 0]);
+        f.mem.read(GuestAddr(AT + 20), &mut raw[20..24]).unwrap();
+        (done, [raw[20], raw[21], raw[22], raw[23]])
+    };
+    // What each gives: the address, its mask, broadcast address and peer.
+    let of = |f: &mut Fixture, name: &[u8]| {
+        [0x8915, 0x891b, 0x8919, 0x8917].map(|get| request(f, name, get, [0; 4]))
+    };
+    let ok = |values: [[u8; 4]; 4]| values.map(|value| (0, value));
+    // `lo` has no broadcast address of its own.
+    assert_eq!(request(&mut f, b"lo:1", 0x8916, [10, 1, 2, 3]).0, 0);
+    let (local, none) = ([10, 1, 2, 3], [0; 4]);
+    assert_eq!(
+        of(&mut f, b"lo:1"),
+        ok([local, [255, 0, 0, 0], none, local])
+    );
+    for (command, value) in [
+        (0x891c, [255, 255, 255, 0]),
+        (0x891a, [10, 1, 2, 9]),
+        (0x8918, [10, 1, 2, 4]),
+    ] {
+        assert_eq!(request(&mut f, b"lo:1", command, value).0, 0);
+    }
+    let set = ok([local, [255, 255, 255, 0], [10, 1, 2, 9], [10, 1, 2, 4]]);
+    assert_eq!(of(&mut f, b"lo:1"), set);
+    for (name, command, value, gives) in [
+        (&b"lo:1"[..], 0x8916, [224, 0, 0, 1], 22),
+        (b"lo:1", 0x891c, [255, 0, 255, 0], 22),
+        (b"lo:2", 0x891c, [255, 0, 0, 0], 99),
+        (b"none", 0x8916, local, 19),
+        (b"lo:2", 0x8914, none, 99),
+    ] {
+        assert_eq!(request(&mut f, name, command, value).0, error(gives));
+    }
+    assert_eq!(of(&mut f, b"lo:1"), set);
+    // `SIOCSIFFLAGS` of a label, without `IFF_UP` (the family's place).
+    let mut raw = [0; 40];
+    raw[..4].copy_from_slice(b"lo:1");
+    f.mem.write(GuestAddr(AT), &raw).unwrap();
+    assert_eq!(f.ret(16, [socket, 0x8914, AT, 0, 0, 0]), 0);
+    assert_eq!(of(&mut f, b"lo:1")[0].0, error(99));
+    assert_eq!(of(&mut f, b"lo")[0], (0, [127, 0, 0, 1]));
+    // An IPv6 socket's name a device by its index.
+    let socket = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    let mut six = [0; 24];
+    six[..2].copy_from_slice(&[0x20, 1]);
+    (six[16], six[20]) = (64, 1);
+    f.mem.write(GuestAddr(AT), &six).unwrap();
+    for (command, gives) in [
+        (0x8916, 0),
+        (0x8916, error(17)),
+        (0x8936, 0),
+        (0x8936, error(99)),
+        (0x8918, error(19)),
+    ] {
+        assert_eq!(
+            f.ret(16, [socket, command, AT, 0, 0, 0]),
+            gives,
+            "{command:#x}"
+        );
+    }
+}
 #[test]
 fn interface_requests_take_unix_and_netlink_sockets() {
     let mut f = network_fixture(&[]);

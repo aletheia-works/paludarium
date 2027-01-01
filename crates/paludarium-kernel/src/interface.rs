@@ -174,6 +174,31 @@ impl Lifetimes {
         preferred: FOREVER,
     };
 }
+/// What [`Addresses::set_v4`] sets of an IPv4 address.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Value4 {
+    /// Itself, its peer with it, in the subnet of its class.
+    Local(Ipv4Addr),
+    Broadcast(Ipv4Addr),
+    Peer(Ipv4Addr),
+    Mask(Ipv4Addr),
+    /// Nothing, but that there is one.
+    Kept,
+    /// Nothing: it goes.
+    Gone,
+}
+/// The length of the prefix that `ip`'s class has (`inet_abc_len`): 0 for
+/// 0.0.0.0 and 255.255.255.255, and `None` for a group.
+fn class_len(ip: Ipv4Addr) -> Option<u8> {
+    match ip.octets()[0] {
+        _ if ip.is_broadcast() || ip.is_unspecified() => Some(0),
+        0..128 => Some(8),
+        128..192 => Some(16),
+        192..224 => Some(24),
+        224..240 => None,
+        240.. => Some(32),
+    }
+}
 impl V4 {
     /// The mask of its subnet (`ifa_mask`).
     pub(crate) fn netmask(&self) -> Ipv4Addr {
@@ -2690,9 +2715,20 @@ impl Addresses {
         up: bool,
         now: u64,
     ) -> Result<Vec<Event>, Errno> {
-        new.flags &= !SECONDARY;
         new.set_life(lifetimes, now);
         new.life.created = now;
+        self.insert_v4(new, replace.then_some(lifetimes), up, now)
+    }
+    /// [`Self::add_v4`] of an address that has its lifetimes; with
+    /// `replace`, those one that is there takes.
+    fn insert_v4(
+        &mut self,
+        mut new: V4,
+        replace: Option<Lifetimes>,
+        up: bool,
+        now: u64,
+    ) -> Result<Vec<Event>, Errno> {
+        new.flags &= !SECONDARY;
         let start = self.v4.partition_point(|a| a.index < new.index);
         let end = self.v4.partition_point(|a| a.index <= new.index);
         let mut last_primary = start;
@@ -2702,12 +2738,12 @@ impl Addresses {
             }
             if old.mask() == new.mask() && old.covers(new.address) {
                 if old.local == new.local {
-                    if !replace {
+                    let Some(lifetimes) = replace else {
                         return Err(extack::message(
                             Errno::EEXIST,
                             "ipv4: Address already assigned",
                         ));
-                    }
+                    };
                     return Ok(self.change_v4(i, &new, lifetimes, up, now));
                 }
                 // `__inet_insert_ifa`: a subnet has one scope.
@@ -2727,6 +2763,97 @@ impl Addresses {
             self.kernel_add4(route, &mut events);
         }
         Ok(events)
+    }
+    /// Sets one value of the first address of `label` on `device`, which is
+    /// `up` and may have `broadcast` addresses, as `devinet_ioctl` does: the
+    /// address goes ([`Self::remove_v4`]) and comes again with the new one,
+    /// or not at all where that is 0.0.0.0. Without one of that label,
+    /// `EADDRNOTAVAIL`, but for [`Value4::Local`], which makes it. What Linux
+    /// tells of it, which an error may come after.
+    pub(crate) fn set_v4(
+        &mut self,
+        (device, label, broadcast): (i32, &[u8], bool),
+        value: Value4,
+        up: bool,
+        now: u64,
+    ) -> (Vec<Event>, Result<(), Errno>) {
+        let done = |result| (Vec::new(), result);
+        let found = self
+            .v4
+            .iter()
+            .position(|a| a.index == device && a.label == label);
+        let mut new = match (found, value) {
+            (Some(i), _) => self.v4[i].clone(),
+            (None, Value4::Local(_)) => V4 {
+                index: device,
+                label: label.to_vec(),
+                ..V4::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED, 0, 0)
+            },
+            (None, _) => return done(Err(EADDRNOTAVAIL)),
+        };
+        let all = |v: &V4| Some(v.local | !v.netmask()).filter(|_| broadcast && v.prefix < 31);
+        match value {
+            Value4::Local(ip) => {
+                let Some(prefix) = class_len(ip) else {
+                    return done(Err(Errno::EINVAL));
+                };
+                if found.is_some() && new.local == ip {
+                    return done(Ok(()));
+                }
+                (new.local, new.address, new.prefix) = (ip, ip, prefix);
+                new.broadcast = all(&new);
+                // `inet_set_ifa`.
+                new.scope = if ip.is_loopback() { SCOPE_HOST } else { 0 };
+                new.set_life(Lifetimes::FOREVER, now);
+                if found.is_none() {
+                    new.life.created = now;
+                }
+            }
+            Value4::Broadcast(ip) => {
+                let ip = Some(ip).filter(|ip| !ip.is_unspecified());
+                if new.broadcast == ip {
+                    return done(Ok(()));
+                }
+                new.broadcast = ip;
+            }
+            Value4::Peer(ip) => {
+                if new.address == ip {
+                    return done(Ok(()));
+                }
+                if class_len(ip).is_none() {
+                    return done(Err(Errno::EINVAL));
+                }
+                new.address = ip;
+            }
+            Value4::Mask(mask) => {
+                // `bad_mask`.
+                if mask.to_bits().leading_ones() + mask.to_bits().trailing_zeros() < 32 {
+                    return done(Err(Errno::EINVAL));
+                }
+                if new.netmask() == mask {
+                    return done(Ok(()));
+                }
+                let old = new.local | !new.netmask();
+                new.prefix = mask.to_bits().count_ones() as u8;
+                // A broadcast address of the old mask's follows the new one.
+                if new.broadcast == Some(old) && all(&new).is_some() {
+                    new.broadcast = all(&new);
+                }
+            }
+            Value4::Kept => return done(Ok(())),
+            Value4::Gone => {}
+        }
+        let mut events = found.map_or_else(Vec::new, |i| self.remove_v4(i));
+        if matches!(value, Value4::Gone) || new.local.is_unspecified() {
+            return (events, Ok(()));
+        }
+        // `inet_insert_ifa`, whose error is that of setting an address alone.
+        match self.insert_v4(new, None, up, now) {
+            Ok(came) => events.extend(came),
+            Err(e) if matches!(value, Value4::Local(_)) => return (events, Err(e)),
+            Err(_) => {}
+        }
+        (events, Ok(()))
     }
     /// The IPv4 address at `i` replaced by `new`, as `inet_rtm_newaddr`
     /// changes one it has.

@@ -7355,6 +7355,58 @@ pub(crate) fn expire(network: &Network, now: u64) {
         notify(network, told(events, 0, 0, false, false, now), None);
     }
 }
+/// Sets `value` of the address of `label` on `network`'s device of `index`,
+/// as the interface requests do ([`crate::interface::Addresses::set_v4`]),
+/// and tells netlink's members of what comes of it.
+pub(crate) fn set_address4(
+    network: &Network,
+    index: i32,
+    label: &[u8],
+    value: crate::interface::Value4,
+    now: u64,
+) -> Result<(), Errno> {
+    expire(network, now);
+    let (_, up) = device_state(network, index.cast_unsigned()).ok_or(ENODEV)?;
+    // A veth end has `IFF_BROADCAST`, `lo` not.
+    let device = (index, label, index != LOOPBACK_INDEX);
+    let (events, done) = extack::quietly(|| network.addresses().set_v4(device, value, up, now));
+    notify(network, told(events, 0, 0, false, false, now), None);
+    done
+}
+/// Gives `network`'s device of `index` the IPv6 address `ip` in a prefix of
+/// `len`, or takes it away unless `add`, as `addrconf_add_ifaddr` and
+/// `addrconf_del_ifaddr` do for the interface requests: what
+/// [`change_address`] does for a netlink request without flags.
+pub(crate) fn set_address6(
+    network: &Network,
+    add: bool,
+    index: i32,
+    ip: core::net::Ipv6Addr,
+    len: u32,
+    now: u64,
+) -> Result<(), Errno> {
+    expire(network, now);
+    if index <= 0 || !network.has_device(index.cast_unsigned()) {
+        // A removal looks at the length first (`inet6_addr_del`).
+        return Err(if !add && len > 128 {
+            Errno::EINVAL
+        } else {
+            ENODEV
+        });
+    }
+    let header = Header {
+        len: 0,
+        kind: if add { RTM_NEWADDR } else { RTM_DELADDR },
+        flags: 0,
+        seq: 0,
+    };
+    let mut payload = vec![AF_INET6, u8::try_from(len).unwrap_or(u8::MAX), 0, 0];
+    payload.extend_from_slice(&index.to_le_bytes());
+    attribute(&mut payload, IFA_LOCAL, &ip.octets());
+    let events = extack::quietly(|| change_address(network, &header, &payload, now))?;
+    notify(network, told(events, 0, 0, false, false, now), None);
+    Ok(())
+}
 /// The MTU of `device`.
 pub(crate) fn mtu(device: &crate::netdev::Device) -> u32 {
     device.veth.as_ref().map_or(LO_MTU, |veth| veth.mtu)

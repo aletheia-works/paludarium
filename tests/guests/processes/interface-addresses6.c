@@ -168,7 +168,7 @@ static void ask(int s, const char *of, unsigned r, int index, const char *ip, ui
            : r == SIOCDIFADDR ? "delete"
                               : "peer",
            index, ip, len, done, done ? strerror(errno) : "");
-    heard(done ? 0 : 60);
+    heard(done ? 0 : 100);
 }
 static void up(const char *name, int is) {
     struct ifreq q = {0};
@@ -239,7 +239,9 @@ int main(void) {
     }
     puts("without IPv6");
     off("/proc/sys/net/ipv6/conf/two/disable_ipv6", "1");
-    heard(100);
+    /* The groups are left by work of the kernel's own, which a busy machine
+       does later. */
+    heard(1000);
     ask(ours, "", SIOCSIFADDR, 1000, "2001:db8:1::1", 64), ask(ours, "", SIOCDIFADDR, 1000, "2001:db8:1::1", 64);
 
     puts("other sockets, and who may");

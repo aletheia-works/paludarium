@@ -2496,6 +2496,8 @@ mod linux {
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_faults => ("userfaultfd-faults", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
+        userfaultfd_fetch => ("userfaultfd-fetch", "userfaultfd-fetch", root),
+        // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_gup => ("userfaultfd-gup", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_held => ("userfaultfd-held", "userfaultfd", root),

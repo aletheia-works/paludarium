@@ -2227,7 +2227,7 @@ impl Kernel {
             mem.retry_own_fault(
                 paludarium_types::GuestAddr(access.address),
                 access.write,
-                access.fetch,
+                access.runs(),
             );
         } else {
             // Not tried again, it ends here: `page-faults` counted it as it
@@ -3112,19 +3112,10 @@ impl Kernel {
             mapped: true,
             present,
         } = reason
-            && let Some((context, reason)) = mem.userfault_for(addr, write, fetch).or_else(|| {
-                // One that may not run the page waits for it as a read.
-                let absent = fetch && !present;
-                absent.then(|| mem.userfault_for(addr, false, false))?
-            })
+            && let Some((context, access)) =
+                userfaultfd::Access::of(mem, addr, write, fetch, present)
         {
             thread.cpu.rip = rip;
-            let access = userfaultfd::Access {
-                address: addr.0,
-                write,
-                fetch,
-                reason,
-            };
             return self.userfault(thread, mem, context, access);
         }
         let reason = Self::refused_fetch(mem, reason);

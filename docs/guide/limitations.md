@@ -858,7 +858,9 @@ still follow 7.0 and are moving to master
     and waits for its acknowledgement takes no room of `SO_SNDBUF`, though
     `SIOCOUTQ` counts it. A connection across a veth pair has segments of
     its device's MTU, but the loopback's path MTU, advertised MSS and
-    windows. A segment is lost only when a socket filter drops or cuts it
+    windows; across one whose ends' MTUs differ, with the smaller under 296,
+    both ends send segments of the smaller one's size, where Linux's other
+    end sends 244 bytes. A segment is lost only when a socket filter drops or cuts it
     ([System calls](./features#system-calls)); its recovery is Linux's with its
     default congestion control, cubic, but past the slow start threshold the
     window grows by a segment a window, where cubic's grows with the time

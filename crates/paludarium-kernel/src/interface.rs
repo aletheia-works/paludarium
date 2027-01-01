@@ -2628,7 +2628,23 @@ impl Addresses {
     /// device that stays).
     pub(crate) fn device_off6(&mut self, index: i32) -> Vec<Event> {
         let was_ready = self.ready6.contains(&index);
-        let events = self.device_gone6(index);
+        let mut events = self.device_gone6(index);
+        // `rt6_disable_ip`: its neighbours after its routes, before the
+        // addresses.
+        let (gone, kept) = self
+            .neighbours
+            .drain(..)
+            .partition::<Vec<_>, _>(|n| n.index == index && n.ip.is_ipv6());
+        self.neighbours = kept;
+        let at = events
+            .iter()
+            .position(|event| matches!(event, Event::DelAddr6(_)))
+            .unwrap_or(events.len());
+        let gone = gone.into_iter().rev().map(|mut n| {
+            n.timer = false;
+            Event::DelNeighbour(n)
+        });
+        events.splice(at..at, gone);
         self.mc_down6(index, events, was_ready)
     }
     /// The MTU of the veth end `index` is `mtu`, and was `was`: so is that

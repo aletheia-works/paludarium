@@ -728,7 +728,7 @@ fn switch(
 /// (`netif_set_mtu_ext`): nothing for the one it has, and `EINVAL` past 68
 /// to 65535. It is told of with no change (`NETDEV_CHANGEMTU`). Then
 /// IPv6's `addrconf_notify`: below 1280 the end has no IPv6, whose routes,
-/// addresses, groups and settings go as when it is taken away; at 1280 or
+/// neighbours, addresses, groups and settings go as when it is taken away; at 1280 or
 /// more it has it again at `now`, with the settings of `default`, and is
 /// made ready where it is up with its carrier; and where it had and has
 /// it, the MTU of its routes follows

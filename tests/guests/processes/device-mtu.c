@@ -305,7 +305,8 @@ int main(void) {
     /* The first finds the other end's link address. */
     need(send(s, bytes, 1, 0), "a datagram");
     need(recv(there, bytes, 1, 0), "it");
-    static const int ends[][2] = {{1500, 1500}, {1000, 1500}, {1000, 1000}, {9000, 9000}, {68, 1500}, {1500, 1500}};
+    static const int ends[][2] = {{1500, 1500}, {1000, 1500}, {1000, 1000}, {9000, 9000}, {68, 1500},
+                                 {296, 1500},  {100, 100},   {88, 88},     {68, 68},     {1500, 1500}};
     for (unsigned i = 0; i < COUNT(ends); i++) {
         need(by_request("one", ends[i][0]), "its MTU");
         need(setns(peers, CLONE_NEWNET), "there");
@@ -317,7 +318,9 @@ int main(void) {
         datagram(s, there, IP_PMTUDISC_DO, most + 1);
         datagram(s, there, IP_PMTUDISC_DONT, most + 1);
         datagram(s, there, IP_PMTUDISC_DONT, 3000);
-        if (ends[i][0] >= 576) connection(listening, &a);
+        /* An end whose MTU is less than the other's 296 or more is offered a
+           greater MSS than its own, which one MSS for both has not. */
+        if (ends[i][0] >= 296 || ends[i][1] < 296) connection(listening, &a);
         printf("\n");
     }
 

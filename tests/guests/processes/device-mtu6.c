@@ -1,8 +1,8 @@
 /* IPv6 on a veth end whose MTU changes: below 1280 the end has none, at 1280
    and more it has it again, up with its carrier, up without, and down. Each
    change gives what netlink's listeners are told in its order, then the end's
-   routes and their MTUs, addresses, groups and settings. Runs as root, in
-   network namespaces of its own. */
+   routes and their MTUs, neighbours, addresses, groups and settings. Runs as
+   root, in network namespaces of its own. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -120,7 +120,7 @@ static void show(const unsigned char *at, uint32_t len) {
     char text[INET6_ADDRSTRLEN] = "";
     int32_t index = 0;
     uint32_t mtu = 0, lock = 0, count = 0;
-    size_t fixed = type <= 17 ? 16 : type >= 80 ? 4 : type >= 24 && type <= 26 ? 12 : 8;
+    size_t fixed = type <= 17 ? 16 : type >= 80 ? 4 : type >= 24 && type <= 30 ? 12 : 8;
     const unsigned char *body = at + 16;
     if (type <= 17 || type == 20 || type == 21 || type == 56 || type == 57) memcpy(&index, body + 4, 4);
     for (size_t a = 16 + fixed; a + 4 <= len;) {
@@ -143,6 +143,8 @@ static void show(const unsigned char *at, uint32_t len) {
                     if (metric[1] == 2 /* RTAX_MTU */) memcpy(&mtu, m + 4, 4);
                     m += (metric[0] + 3) & ~3;
                 }
+        } else if (type >= 28 && type <= 30) {
+            if (head[1] == 1 /* NDA_DST */) inet_ntop(body[0] == AF_INET6 ? AF_INET6 : AF_INET, value, text, sizeof text);
         } else if (head[1] == (type >= 56 ? 7 /* IFA_MULTICAST */ : 1 /* IFA_ADDRESS */))
             inet_ntop(AF_INET6, value, text, sizeof text);
         a += (size_t)((head[0] + 3) & ~3);
@@ -152,6 +154,11 @@ static void show(const unsigned char *at, uint32_t len) {
         printf("  route %d: %s/%d of table %d, kind %d, by %d", type, text, body[1], body[4], body[7], body[5]);
         if (mtu) printf(", an MTU of %u", mtu);
         if (lock) printf(" locked");
+    } else if (type >= 28 && type <= 30) {
+        uint16_t state;
+        memcpy(&state, body + 8, 2);
+        if (state != 0x80 /* NUD_PERMANENT */) return;
+        printf("  neighbour %d: %s", type, text);
     } else if (type >= 80)
         printf("  settings %d: of %d, %u of them", type, index, count);
     else if (type <= 17)
@@ -200,6 +207,23 @@ static void route(int s, const char *to, uint32_t mtu, int lock) {
     }
     ask_netlink(s, to);
 }
+/* Permanent neighbours, of IPv4 and IPv6. */
+static void neighbours(int s) {
+    for (int v6 = 0; v6 < 2; v6++)
+        for (int i = 0; i < 2; i++) {
+            unsigned char fixed[12] = {v6 ? AF_INET6 : AF_INET}, mac[6] = {2, 0, 0, 0, 0, 9};
+            int index = 1000, state = 0x80 /* NUD_PERMANENT */;
+            unsigned char to[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 1, [15] = (unsigned char)(8 + i)};
+            unsigned char to4[4] = {10, 0, 0, (unsigned char)(8 + i)};
+            memcpy(fixed + 4, &index, 4);
+            memcpy(fixed + 8, &state, 2);
+            begin(28 /* RTM_NEWNEIGH */, fixed, sizeof fixed);
+            message.flags = 0x505 /* NLM_F_REQUEST, _ACK, _REPLACE, _CREATE */;
+            put(1, v6 ? to : to4, v6 ? 16 : 4);
+            put(2, mac, 6);
+            ask_netlink(s, "a neighbour");
+        }
+}
 static int by_text(const void *a, const void *b) { return strcmp(a, b); }
 /* The lines of a file of /proc that name the device "one", by its columns from
    `first` up to `last`; those of if_inet6, which has them as the namespace
@@ -246,6 +270,10 @@ static void now(int dumps, int listener, const char *what, int mtu) {
     message.flags = 0x301 /* NLM_F_REQUEST | NLM_F_DUMP */;
     need(send(dumps, &message, message.len, 0), "a dump");
     hear(dumps, 1000, 0);
+    begin(30 /* RTM_GETNEIGH */, fixed, sizeof fixed);
+    message.flags = 0x301;
+    need(send(dumps, &message, message.len, 0), "a dump");
+    hear(dumps, 1000, 0);
     lines("/proc/self/net/if_inet6", 0, 4);
     lines("/proc/self/net/igmp6", 2, 4);
     setting(NULL);
@@ -266,7 +294,7 @@ static void device(const char *name, int is_up, int mtu) {
 
 int main(void) {
     static const int ready[] = {1450, 1400, 1300, 1400, 1280, 1279, 1000, 1280, 1500, 9000};
-    static const int groups[] = {1 /* RTNLGRP_LINK */, 9 /* RTNLGRP_IPV6_IFADDR */, 11 /* RTNLGRP_IPV6_ROUTE */,
+    static const int groups[] = {1 /* RTNLGRP_LINK */, 3 /* RTNLGRP_NEIGH */, 9 /* RTNLGRP_IPV6_IFADDR */, 11 /* RTNLGRP_IPV6_ROUTE */,
                                  25 /* RTNLGRP_IPV6_NETCONF */, 38 /* RTNLGRP_IPV6_MCADDR */};
     setvbuf(stdout, NULL, _IOLBF, 0);
     need(unshare(CLONE_NEWNET), "the peer's namespace");
@@ -290,13 +318,17 @@ int main(void) {
     route(netlink, "2001:db8:7::", 1350, 0);
     route(netlink, "2001:db8:8::", 1500, 1);
     setting("33");
+    neighbours(netlink);
     /* The link watch tells of it within a second. */
     hear(listener, 1500, 1);
     now(netlink, listener, "up", 1500);
     for (unsigned i = 0; i < COUNT(ready); i++) {
         device("one", 0, ready[i]);
         now(netlink, listener, "up", ready[i]);
-        if (ready[i] == 1280 && i > 5) route(netlink, "2001:db8:6::", 1280, 0);
+        if (ready[i] == 1280 && i > 5) {
+            route(netlink, "2001:db8:6::", 1280, 0);
+            neighbours(netlink);
+        }
         hear(listener, 100, 1);
     }
     /* Without its carrier. */

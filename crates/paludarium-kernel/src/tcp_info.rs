@@ -465,10 +465,11 @@ impl TcpInfo {
 }
 
 /// The MSS a connection of IPv4 or IPv6 advertises through a device of
-/// `mtu`, less its timestamps (`ipv4_default_advmss`, `ip6_default_advmss`).
+/// `mtu`, less its timestamps (`ipv4_default_advmss`, `ip6_default_advmss`),
+/// and no less than it sends whatever the MTU (`tcp_min_snd_mss`).
 pub(crate) fn advertised_mss(v4: bool, mtu: usize) -> u32 {
     let headers = if v4 { 40 } else { 60 };
-    let mss = mtu.saturating_sub(headers).min(MSS_MAX);
+    let mss = mtu.saturating_sub(headers).clamp(48, MSS_MAX);
     u32::try_from(mss).unwrap_or(0).saturating_sub(TIMESTAMPS)
 }
 /// The segments `bytes` take, of [`SND_MSS`] each.

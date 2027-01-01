@@ -7039,6 +7039,8 @@ impl InetSocket {
                 return Err(ENETUNREACH);
             }
             let absent = match named {
+                // One that waited goes by the route that its first part found.
+                Some(_) if matches!(step, Step::Push(..)) => None,
                 Some(_) => bound,
                 None => s.taken_absent(),
             };

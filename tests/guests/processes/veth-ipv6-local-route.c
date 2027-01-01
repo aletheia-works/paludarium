@@ -170,27 +170,29 @@ static void exchange(const char *what, const char *from, const char *to, int r, 
         printf(" back %ld", n < 0 ? -errno : n);
         printf(" comes %d", ready(u, POLLIN));
     }
-    /* A port there is nothing at. */
-    a.sin6_port = htons(5001);
-    set(u, IPPROTO_IPV6, IPV6_RECVERR, 1);
-    n = sendto(u, "w", 1, 0, (struct sockaddr *)&a, sizeof a);
-    printf("; to none %ld", n < 0 ? -errno : n);
-    int error = ready(u, 0);
-    if (error) {
-        char control[512];
-        struct msghdr m = {.msg_control = control, .msg_controllen = sizeof control};
-        n = recvmsg(u, &m, MSG_ERRQUEUE);
-        for (struct cmsghdr *c = n < 0 ? NULL : CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
-            if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR) {
-                /* A `struct sock_extended_err` of 16 bytes, then who told. */
-                uint32_t code;
-                memcpy(&code, CMSG_DATA(c), 4);
-                memcpy(&peer, CMSG_DATA(c) + 16, sizeof peer);
-                printf(" is %u", code);
-                show("by", &peer);
-            }
-    } else {
-        printf(" says nothing");
+    /* A port there is nothing at, where the address is there. */
+    if (came) {
+        a.sin6_port = htons(5001);
+        set(u, IPPROTO_IPV6, IPV6_RECVERR, 1);
+        n = sendto(u, "w", 1, 0, (struct sockaddr *)&a, sizeof a);
+        printf("; to none %ld", n < 0 ? -errno : n);
+        int error = ready(u, 0);
+        if (error) {
+            char control[512];
+            struct msghdr m = {.msg_control = control, .msg_controllen = sizeof control};
+            n = recvmsg(u, &m, MSG_ERRQUEUE);
+            for (struct cmsghdr *c = n < 0 ? NULL : CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+                if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR) {
+                    /* A `struct sock_extended_err` of 16 bytes, then who told. */
+                    uint32_t code;
+                    memcpy(&code, CMSG_DATA(c), 4);
+                    memcpy(&peer, CMSG_DATA(c) + 16, sizeof peer);
+                    printf(" is %u", code);
+                    show("by", &peer);
+                }
+        } else {
+            printf(" says nothing");
+        }
     }
     close(u);
 

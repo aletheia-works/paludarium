@@ -2373,7 +2373,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ローカルの `EMSGSIZE`、UDP のデータグラムと、ループバックか veth のペアを通る TCP の接続の
   送信のタイムスタンプだけです。TCP の接続はそうした ICMP のエラーを積みません。Linux は
   SYN が持ち帰ったものを積みます（`tcp_v4_err`、`tcp_v6_err`）。これは実装中です。`MSG_ZEROCOPY` の通知と、ホストを通る TCP の接続の
-  タイムスタンプは積まず、`SOF_TIMESTAMPING_OPT_STATS` があっても
+  タイムスタンプは積みません。ICMPv6 の no route は、送る側の名前空間の拒否する経路からしか来ません。
+  veth のペアの先の名前空間に経路がないアドレスへのパケットは、ここでは失われ、Linux ではこの
+  エラーが返ります。`SOF_TIMESTAMPING_OPT_STATS` があっても
   `SCM_TIMESTAMPING_OPT_STATS`（`tcp_get_timestamping_opt_stats`）を加えません。バッファーが
   いっぱいで途中で終わったノンブロッキングの TCP の書き込みは、どのバイトにも印を付けません。
   Linux は受け取った最後のバイトに付けます。TCP のタイムスタンプは、そのバイトのバッファーが

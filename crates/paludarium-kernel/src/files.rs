@@ -1240,9 +1240,6 @@ impl Files {
             };
             let mut moves = Vec::new();
             for (from, to, at, places) in &names {
-                if Arc::ptr_eq(namespaced.table(), ours.table()) {
-                    moves.push((from.to_vec(), paludarium_vfs::Shown::At(to.to_vec())));
-                }
                 if let (Some(at), Some((place, to))) = (at, places) {
                     moves.extend(
                         namespaced
@@ -1254,6 +1251,12 @@ impl Files {
                                     || namespaced.place_of(from).is_ok_and(|p| p.is(place))
                             }),
                     );
+                }
+                // By the text of the names where they tell no place. The
+                // new one may be spelled with `..`, `.` or a link in it, so
+                // what the mounts show comes first.
+                if Arc::ptr_eq(namespaced.table(), ours.table()) {
+                    moves.push((from.to_vec(), paludarium_vfs::Shown::At(to.to_vec())));
                 }
             }
             // Those that move one of them, or where another mount shows the

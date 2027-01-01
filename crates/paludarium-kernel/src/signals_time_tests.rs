@@ -1716,7 +1716,7 @@ fn a_handler_s_frame_shows_the_thread_s_last_exception() {
             f.thread.cpu.gpr[reg::RSP] = DATA + 0x2000;
             f.thread.state.signal_mask = 0;
             let next = if signal == 0 {
-                f.kernel.handle(&mut f.thread, &f.mem, fault.clone().unwrap())
+                f.kernel.handle(&mut f.thread, &f.mem, fault.unwrap())
             } else {
                 f.kernel.queue_signal(&mut f.thread, signal).unwrap();
                 f.kernel.checkpoint(&mut f.thread, &f.mem)

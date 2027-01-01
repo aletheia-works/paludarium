@@ -3334,22 +3334,25 @@ fn a_check_of_a_covered_file_is_no_use_of_what_covers_it() {
     }
 }
 
-/// Nor does `truncate` ask for more than the link.
+/// A `truncate` by a link asks for its file too, also once the mount of that is
+/// moved and another is in its place.
 #[test]
-fn a_truncate_by_a_link_asks_for_the_link_alone() {
+fn a_truncate_by_a_link_asks_for_its_file_on_a_moved_mount() {
     for moved in [false, true] {
-        let mut e = Env::new();
-        e.dirs(&["/a", "/m", "/n"]);
-        e.make("/a/f");
-        assert_eq!(e.bind("/a", "/m"), 0);
-        let fd = e.on(OPEN, "/m/f", [2, 0]);
-        if moved {
-            e.mount_from("/m", "/n", 0x2000);
+        for (rules, expected) in [(&[][..], EACCES), (&[("/a", WHOLE)], 0)] {
+            let mut e = Env::new();
+            e.dirs(&["/a", "/m", "/n"]);
+            e.make("/a/f");
             assert_eq!(e.bind("/a", "/m"), 0);
+            let fd = e.on(OPEN, "/m/f", [2, 0]);
+            if moved {
+                e.mount_from("/m", "/n", 0x2000);
+                assert_eq!(e.bind("/a", "/m"), 0);
+            }
+            e.restrict_by_link(WHOLE, rules);
+            let got = e.on(TRUNCATE_CALL, &format!("/proc/self/fd/{fd}"), [0, 0]);
+            assert_eq!(got, expected, "moved {moved}, rules {rules:?}");
         }
-        e.restrict_by_link(WHOLE, &[]);
-        let got = e.on(TRUNCATE_CALL, &format!("/proc/self/fd/{fd}"), [0, 0]);
-        assert_eq!(got, 0, "moved {moved}");
     }
 }
 
@@ -3531,25 +3534,85 @@ fn a_file_is_below_its_mount_wherever_the_mounts_went() {
     assert_eq!(wrong, [""; 0]);
 }
 
-/// The `exe` link is asked for its program, and those of `map_files` as links
-/// alone: a rule on `/proc` opens what these lead to, wherever that is.
+/// The `exe` link is asked for its program, and those of `map_files` for the
+/// file of the mapping: a rule on `/proc` alone opens none of them.
 #[test]
-fn the_links_of_a_programs_mappings_are_asked_for_alone() {
+fn the_links_of_a_programs_mappings_are_asked_for_their_files() {
     const MMAP: u64 = 9;
-    let mut e = Env::new();
-    e.dirs(&["/a"]);
-    e.make("/a/prog");
-    e.make("/a/mapped");
-    e.k.set_executable(b"/a/prog");
-    let fd = e.on(OPEN, "/a/mapped", [2, 0]);
-    assert_eq!(e.call(FTRUNCATE, [fd as u64, 0x1000, 0, 0, 0]), 0);
-    let at = e.call(MMAP, [0x7000_0000, 0x1000, 1, 0x11, fd as u64]);
-    assert_eq!(at, 0x7000_0000);
-    e.restrict(&[(READ, &[("/proc", READ)])]);
-    assert_eq!(e.relink(fd, 0), EACCES);
-    assert_eq!(e.open("/proc/self/exe", 0), EACCES);
-    let link = "/proc/self/map_files/70000000-70001000";
-    assert!(e.open(link, 0) >= 0);
+    const LINK: &str = "/proc/self/map_files/70000000-70001000";
+    for (rule, allowed) in PLACES {
+        let mut e = Env::new();
+        e.dirs(&["/a", "/b"]);
+        e.make("/a/prog");
+        e.make("/a/f");
+        e.k.set_executable(b"/a/prog");
+        let fd = e.on(OPEN, "/a/f", [2, 0]);
+        assert_eq!(e.call(FTRUNCATE, [fd as u64, 0x1000, 0, 0, 0]), 0);
+        let at = e.call(MMAP, [0x7000_0000, 0x1000, 1, 0x11, fd as u64]);
+        assert_eq!(at, 0x7000_0000);
+        e.restrict_by_link(READ, &[(rule, READ)]);
+        assert_eq!(e.relink(fd, 0).min(0), allowed, "rule on {rule}");
+        assert_eq!(e.open(LINK, 0).min(0), allowed, "rule on {rule}");
+        let program = if rule == "/a/f" { EACCES } else { allowed };
+        let got = e.open("/proc/self/exe", 0).min(0);
+        assert_eq!(got, program, "rule on {rule}");
+    }
+}
+
+/// A `truncate` by a link to an open file asks for that file, where it is by
+/// now, and not for the link; for the link alone once no name is left of the
+/// file, and for nothing of a file in no hierarchy.
+#[test]
+fn a_truncate_by_a_link_asks_for_its_file() {
+    const MMAP: u64 = 9;
+    const MEMFD: u64 = 319;
+    for links in [false, true] {
+        for (rule, allowed) in PLACES {
+            for state in ["there", "moved", "removed"] {
+                let mut e = Env::new();
+                e.dirs(&["/a", "/b"]);
+                e.make("/a/f");
+                let fd = e.on(OPEN, "/a/f", [2, 0]);
+                assert_eq!(e.call(FTRUNCATE, [fd as u64, 0x1000, 0, 0, 0]), 0);
+                let at = e.call(MMAP, [0x7000_0000, 0x1000, 1, 0x11, fd as u64]);
+                assert_eq!(at, 0x7000_0000);
+                let memory = e.on(MEMFD, "m", [0, 0]);
+                let ruleset = e.ruleset(&[TRUNCATE]);
+                assert_eq!(e.beneath(ruleset, rule, TRUNCATE), 0);
+                if links {
+                    assert_eq!(e.beneath(ruleset, "/proc", TRUNCATE), 0);
+                }
+                let through = links || ["/", "/proc"].contains(&rule);
+                let expected = match state {
+                    "there" => allowed,
+                    "moved" => {
+                        assert_eq!(e.two(RENAME, "/a/f", "/b/f"), 0);
+                        match rule {
+                            "/a" => EACCES,
+                            "/b" => 0,
+                            _ => allowed,
+                        }
+                    }
+                    _ => {
+                        assert_eq!(e.on(UNLINK, "/a/f", [0, 0]), 0);
+                        if through { 0 } else { EACCES }
+                    }
+                };
+                e.enforce(ruleset);
+                for link in [
+                    format!("/proc/self/fd/{fd}"),
+                    format!("/proc/thread-self/fd/{fd}"),
+                    "/proc/self/map_files/70000000-70001000".to_owned(),
+                ] {
+                    let got = e.on(TRUNCATE_CALL, &link, [1, 0]);
+                    let what = format!("{link}, {state}, rule on {rule}, links {links}");
+                    assert_eq!(got, expected, "{what}");
+                }
+                let link = format!("/proc/self/fd/{memory}");
+                assert_eq!(e.on(TRUNCATE_CALL, &link, [1, 0]), 0);
+            }
+        }
+    }
 }
 
 /// So does one by the link of the current directory or the root, and one of a

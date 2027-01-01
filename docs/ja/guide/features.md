@@ -7945,7 +7945,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `ETH_P_IPV6`、`pkt_type` は `PACKET_HOST`、`PACKET_BROADCAST` か
     `PACKET_LOOPBACK`、`ifindex` と `ingress_ifindex` はループバック（1）か、届いた veth
     の端、`priority` と `mark` は送り手の `SO_PRIORITY` と `SO_MARK`、または `sendmsg` で
-    渡した値で、veth ペアを越えると 0（`____dev_forward_skb`）、`hash` は接続したソケットの `sk_txhash`、IPv6 ではフロー
+    渡した値（veth ペアを越えると 0。`mark` は別の名前空間へ越えたときだけ。
+    `____dev_forward_skb`）、`hash` は接続したソケットの `sk_txhash`、IPv6 ではフロー
     のもの、ほかは 0 で、残りは 0 です。古典的な読み出しも同じものを見て、`SKF_AD_HATYPE`
     は `ARPHRD_LOOPBACK` か `ARPHRD_ETHER`、`SKF_AD_PAY_OFFSET` は 8 です。ヘルパーは
     送ったタスクとして動きます。Linux のソフト割り込みが受信をそのコンテキストで動かすため
@@ -8963,7 +8964,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `SO_BINDTODEVICE` を除き、`int` より短い長さ（`EINVAL`）と読めないポインター（`EFAULT`）を、
     名前を見る前に調べます。`SO_PRIORITY` は 0 から 6 までで、`CAP_NET_RAW` か `CAP_NET_ADMIN` が
     あればどの値でも設定できます（なければ `EPERM`）。パケットは送り手の `SO_MARK` と
-    `SO_PRIORITY` を運び、veth ペアを越えると失います。データグラムでは、`sendmsg` の同じ名前の
+    `SO_PRIORITY` を運びます。veth ペアを越えると優先度は消え、別のネットワーク名前空間へ越えると
+    マークも消えます。データグラムでは、`sendmsg` の同じ名前の
     制御メッセージがその代わりになり、同じケーパビリティが要ります。`IP_TOS` のメッセージも優先度を
     決めます。`SO_RCVMARK` や `SO_RCVPRIORITY` を設定した UDP のソケットは、それらを制御メッセージ
     （`SO_MARK`、`SO_PRIORITY`）として、タイムスタンプの次に受け取ります。TCP と AF_UNIX は両方の

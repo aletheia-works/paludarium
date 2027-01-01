@@ -3529,8 +3529,8 @@ still follow 7.0 and are moving to master
   their lifetimes as of the last netlink request, read or poll in its
   namespace, where Linux takes the time it goes. Making one takes
   only a name, an address and an MTU for each end (`EOPNOTSUPP` for the
-  other attributes) and none of the `ifinfomsg`s' flags; changing one,
-  only `IFF_UP` and its namespace. A veth end's address without one asked
+  other attributes), and of the `ifinfomsg`s' flags only `IFF_UP`; changing
+  one, only `IFF_UP` and its namespace. A veth end's address without one asked
   comes from a sequence of the emulator's own, not the kernel's random
   numbers; its link watch comes at once, where Linux's may come a second
   later, and so its operational state is found as it is told of; it has one

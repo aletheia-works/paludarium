@@ -1149,7 +1149,7 @@ fn a_clone_takes_an_fs_base_below_the_end_of_user_space() {
 }
 
 /// The flags of `clone` that are a process's too: a thread has them, and its
-/// low byte says nothing. One made with `CLONE_VFORK` has its maker sleep
+/// low byte is a signal that says nothing. One made with `CLONE_VFORK` has its maker sleep
 /// until it ends, and keeps its maker's alternate stack, as a process does.
 #[test]
 fn a_thread_is_made_with_any_exit_signal_and_as_a_vfork() {
@@ -1165,14 +1165,13 @@ fn a_thread_is_made_with_any_exit_signal_and_as_a_vfork() {
     for (flags, keeps) in [
         (THREAD, false),
         (THREAD | 17, false),
-        (THREAD | 0xff, false),
+        (THREAD | 64, false),
         (THREAD | 0x2000, false),
         (THREAD | 0x80_0000, false),
         (THREAD | VFORK, true),
         (THREAD | VFORK | 17, true),
-        // Processes, one with an exit signal that is no signal.
+        // Processes.
         (17, true),
-        (0xff, true),
         (VM | 17, false),
         (VM | VFORK | 17, true),
         (VFORK | 17, true),
@@ -1198,6 +1197,13 @@ fn a_thread_is_made_with_any_exit_signal_and_as_a_vfork() {
             f.kernel.child_started(&mut f.thread, true, &kill).unwrap();
             assert!(over.load(Ordering::SeqCst), "{flags:#x}");
         });
+    }
+    // What is no signal is no exit signal, of a thread neither.
+    for byte in [65, 0x7f, 0x80, 0xff] {
+        for flags in [byte, VM | byte, THREAD | byte] {
+            let got = fixture().ret(56, &[flags, DATA + 0x1000, 0, 0, 0]);
+            assert_eq!(got, Errno::EINVAL.to_syscall_return(), "{flags:#x}");
+        }
     }
 }
 

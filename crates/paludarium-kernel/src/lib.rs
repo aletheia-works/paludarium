@@ -1970,7 +1970,13 @@ impl Kernel {
     /// begun the end, or a fatal signal been sent, while this one was in a
     /// tracer's stop with a signal of its own.
     fn group_exit(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Option<Next> {
-        let status = self.group.status()?;
+        // Or another's exec ends it, its `SIGKILL` too.
+        let retired = || {
+            self.group
+                .retired(thread.tid)
+                .then_some(ExitStatus::Exited(0))
+        };
+        let status = self.group.status().or_else(retired)?;
         self.fixup_robust_unlock(thread, mem);
         Some(Next::Exit(status))
     }

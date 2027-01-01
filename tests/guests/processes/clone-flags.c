@@ -1,6 +1,6 @@
 /* What clone makes of each flag of a thread, among them the exit signal it
- * ignores, CLONE_VFORK, CLONE_PTRACE and CLONE_UNTRACED, and of an exit signal
- * of a process that is no signal. */
+ * ignores, CLONE_VFORK, CLONE_PTRACE and CLONE_UNTRACED, and what a tracer sees
+ * as a thread that it stopped, or a vfork that it follows, meets an exec. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <sched.h>
@@ -134,8 +134,9 @@ static void a_process(int sig) {
         }
     });
 }
-/* What a tracer that asks for every event sees of a thread's making. */
-static void traced(const char *name, int flags, long options) {
+/* What a tracer that asks for every event sees of a thread's making. The thread
+   runs `does`; without one it is left at its first stop, and its maker execs. */
+static void traced(const char *name, int flags, long options, int (*does)(void *)) {
     printf("traced, %s:", name);
     fflush(stdout);
     pid_t child = fork();
@@ -143,7 +144,8 @@ static void traced(const char *name, int flags, long options) {
         stack = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         ptrace(PTRACE_TRACEME, 0, NULL, NULL);
         raise(SIGSTOP);
-        clone(ends, stack + SIZE, THREAD | flags, NULL);
+        clone(does ? does : ends, stack + SIZE, THREAD | flags, NULL);
+        if (!does) execs(NULL);
         await();
         _exit(0);
     }
@@ -160,7 +162,7 @@ static void traced(const char *name, int flags, long options) {
             if (status >> 16 == PTRACE_EVENT_VFORK_DONE) done = 1;
             else if (status >> 16) event = status >> 16;
         }
-        if (WIFSTOPPED(status)) ptrace(PTRACE_CONT, who, NULL, NULL);
+        if (WIFSTOPPED(status) && (does || who == child)) ptrace(PTRACE_CONT, who, NULL, NULL);
     }
     printf(" event %d, the thread stops with %d, vfork done %d\n", event, of_thread, done);
 }
@@ -172,7 +174,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     a_thread("no more", 0);
-    for (int bit = 0; bit < 8; bit++) {
+    for (int bit = 0; bit < 7; bit++) {
         char name[20];
         snprintf(name, sizeof name, "signal %d", 1 << bit);
         a_thread(name, 1 << bit);
@@ -203,18 +205,20 @@ int main(int argc, char **argv) {
         printf("its maker goes on, the other over %d\n", over);
         await();
     });
-    static const int signals[] = {0, SIGUSR1, SIGCHLD, 65, 100, 127, 128, 200, 255};
+    static const int signals[] = {0, SIGUSR1, SIGCHLD, 64};
     for (unsigned i = 0; i < sizeof signals / sizeof *signals; i++) a_process(signals[i]);
     const long all = PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACEVFORKDONE;
     for (int asks = 0; asks < 2; asks++) {
         long options = asks ? all : 0;
         printf("-- events %d\n", asks);
-        traced("no more", 0, options);
-        traced("SIGCHLD", SIGCHLD, options);
-        traced("CLONE_PTRACE", CLONE_PTRACE, options);
-        traced("CLONE_UNTRACED", CLONE_UNTRACED, options);
-        traced("CLONE_VFORK", CLONE_VFORK, options);
-        traced("CLONE_VFORK and CLONE_UNTRACED", CLONE_VFORK | CLONE_UNTRACED, options);
+        traced("no more", 0, options, ends);
+        traced("SIGCHLD", SIGCHLD, options, ends);
+        traced("CLONE_PTRACE", CLONE_PTRACE, options, ends);
+        traced("CLONE_UNTRACED", CLONE_UNTRACED, options, ends);
+        traced("CLONE_VFORK", CLONE_VFORK, options, ends);
+        traced("CLONE_VFORK and CLONE_UNTRACED", CLONE_VFORK | CLONE_UNTRACED, options, ends);
+        traced("CLONE_VFORK, and it execs", CLONE_VFORK, options, execs);
     }
+    traced("left at its stop as its maker execs", 0, all, NULL);
     return 0;
 }

@@ -2469,8 +2469,7 @@ impl Processes {
                 number == SIGCONT && parent.status.is_none() && parent.group.is_stopped();
             let cpu = entry.group.process_times();
             parent.group.notify_exit(
-                // `clone` takes one that is no signal, which sends none.
-                if number > 64 { 0 } else { number },
+                number,
                 code,
                 signals::ChildSignal {
                     pid: parent.space.number(pid),
@@ -5671,7 +5670,7 @@ impl Kernel {
         {
             return Err(Errno::EINVAL);
         }
-        if flags & 0x800 != 0 && flags & 0x100 == 0 {
+        if flags & 0x800 != 0 && flags & 0x100 == 0 || flags & 0xff > 64 {
             return Err(Errno::EINVAL);
         }
         // The init of a PID namespace makes no sibling.

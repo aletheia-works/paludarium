@@ -4772,8 +4772,9 @@ impl Kernel {
         const THREAD: u64 = 0x10000;
         use crate::processes::CLONE_PARENT;
         let flags = a[0];
-        // A thread has no exit signal: what the low byte says is ignored.
-        // CLONE_PTRACE and CLONE_UNTRACED are `ptrace_cloned`'s.
+        // A thread has no exit signal: a signal the low byte says is ignored
+        // (`kernel_clone` refuses what is none). CLONE_PTRACE and
+        // CLONE_UNTRACED are `ptrace_cloned`'s.
         let known = 0xff
             | VM
             | 0x200
@@ -4830,7 +4831,7 @@ impl Kernel {
         if flags & THREAD == 0 {
             return Err(Errno::ENOSYS);
         } // Process clone/fork is handled by the processes code.
-        if flags & !known != 0 || flags & VM == 0 {
+        if flags & !known != 0 || flags & VM == 0 || flags & 0xff > 64 {
             return Err(Errno::EINVAL);
         }
         crate::processes::pidfd_allowed(flags, &a, &parent.state.credentials)?;

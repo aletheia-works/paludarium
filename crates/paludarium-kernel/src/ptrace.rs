@@ -1322,7 +1322,9 @@ impl Kernel {
             && self
                 .group
                 .status()
-                .is_some_and(|status| own.is_none_or(|own| own == status));
+                .map_or(own.is_none() && self.group.retired(thread.tid), |status| {
+                    own.is_none_or(|own| own == status)
+                });
         if self.fatal_pending(thread) && !stays {
             return Resumed::Not;
         }
@@ -1519,13 +1521,15 @@ impl Kernel {
 
     /// Whether a fatal signal waits for the thread, which ends any ptrace
     /// stop but one for its exit with its process: SIGKILL, or the end of its process that
-    /// another thread began (Linux sends those threads SIGKILL).
+    /// another thread began or another's exec (Linux sends those threads
+    /// SIGKILL).
     fn fatal_pending(&self, thread: &mut Thread) -> bool {
         // A stopped thread takes none of the process's signals.
         self.group.pass_process(&mut thread.state);
         self.inbox.drain(&mut thread.state);
         (self.group.status().is_some() && thread.state.exit_status.is_none())
             || self.group.killed()
+            || self.group.retired(thread.tid)
             || thread.state.pending.iter().any(|s| s.number == SIGKILL)
     }
 

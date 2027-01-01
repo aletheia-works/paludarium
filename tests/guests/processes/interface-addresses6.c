@@ -85,11 +85,10 @@ static void pair(int s) {
 
 
 static int hears, ours;
-static const char *text_of(const void *ip) {
-    static char text[4][INET6_ADDRSTRLEN];
-    static int at;
-    at = (at + 1) % 4;
-    return ip ? inet_ntop(AF_INET6, ip, text[at], sizeof text[at]) : "none";
+static void say(const char *before, const void *ip) {
+    char text[INET6_ADDRSTRLEN] = "none";
+    if (ip) inet_ntop(AF_INET6, ip, text, sizeof text);
+    printf("%s%s", before, text);
 }
 /* The notices there are of addresses and routes. */
 static void heard(void) {
@@ -113,13 +112,14 @@ static void heard(void) {
             }
             if (is_route) {
                 if (value[4]) memcpy(&index, value[4], 4);
-                printf("    %s route %s/%d kind %d table %d by %d\n", type == 24 ? "new" : "gone", value[1] ? text_of(value[1]) : "all", fixed[1], fixed[7],
-                       fixed[4], index);
+                say(type == 24 ? "    new route " : "    gone route ", value[1]);
+                printf("/%d kind %d table %d by %d\n", fixed[1], fixed[7], fixed[4], index);
             } else {
                 uint32_t flags = fixed[2];
                 memcpy(&index, fixed + 4, 4);
                 if (value[8]) memcpy(&flags, value[8], 4);
-                printf("    %s address %s/%d on %d, scope %d, flags %#x\n", type == NEWADDR ? "new" : "gone", text_of(value[1]), fixed[1], index, fixed[3], flags);
+                say(type == NEWADDR ? "    new address " : "    gone address ", value[1]);
+                printf("/%d on %d, scope %d, flags %#x\n", fixed[1], index, fixed[3], flags);
             }
             at += (len + 3) & ~3u;
         }

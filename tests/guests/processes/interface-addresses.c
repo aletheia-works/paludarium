@@ -103,11 +103,10 @@ static void pair(int s) {
 
 
 static int hears;
-static const char *dotted(const void *ip) {
-    static char text[4][INET_ADDRSTRLEN];
-    static int at;
-    at = (at + 1) % 4;
-    return ip ? inet_ntop(AF_INET, ip, text[at], sizeof text[at]) : "none";
+static void say(const char *before, const void *ip) {
+    char text[INET_ADDRSTRLEN] = "none";
+    if (ip) inet_ntop(AF_INET, ip, text, sizeof text);
+    printf("%s%s", before, text);
 }
 /* The notices there are of addresses and routes. */
 static void heard(void) {
@@ -132,15 +131,20 @@ static void heard(void) {
             if (is_route) {
                 int out = 0;
                 if (value[4]) memcpy(&out, value[4], 4);
-                printf("    %s route %s/%d kind %d scope %d table %d by %d from %s\n", type == 24 ? "new" : "gone", value[1] ? dotted(value[1]) : "all",
-                       fixed[1], fixed[7], fixed[6], fixed[4], out, dotted(value[7]));
+                say(type == 24 ? "    new route " : "    gone route ", value[1]);
+                printf("/%d kind %d scope %d table %d by %d", fixed[1], fixed[7], fixed[6], fixed[4], out);
+                say(" from ", value[7]);
+                printf("\n");
             } else {
                 int index;
                 uint32_t flags = fixed[2];
                 memcpy(&index, fixed + 4, 4);
                 if (value[8]) memcpy(&flags, value[8], 4);
-                printf("    %s address %s of %s/%d on %d, scope %d, flags %#x, broadcast %s, label %s\n", type == NEWADDR ? "new" : "gone", dotted(value[2]),
-                       dotted(value[1]), fixed[1], index, fixed[3], flags, dotted(value[4]), value[3] ? (const char *)value[3] : "none");
+                say(type == NEWADDR ? "    new address " : "    gone address ", value[2]);
+                say(" of ", value[1]);
+                printf("/%d on %d, scope %d, flags %#x", fixed[1], index, fixed[3], flags);
+                say(", broadcast ", value[4]);
+                printf(", label %s\n", value[3] ? (const char *)value[3] : "none");
             }
             at += (len + 3) & ~3u;
         }
@@ -154,12 +158,13 @@ static void list(int s) {
     printf("    now");
     for (size_t i = 0; i < (size_t)conf.ifc_len / sizeof *entry; i++) {
         struct sockaddr_in *a = (struct sockaddr_in *)&entry[i].ifr_addr;
-        printf(" %s %s", entry[i].ifr_name, dotted(&a->sin_addr));
+        printf(" %s", entry[i].ifr_name);
+        say(" ", &a->sin_addr);
         static const unsigned asks[] = {SIOCGIFNETMASK, SIOCGIFBRDADDR, SIOCGIFDSTADDR};
         for (unsigned k = 0; k < 3; k++) {
             struct ifreq r = entry[i];
             need(ioctl(s, asks[k], &r), "an address's");
-            printf(" %s", dotted(&((struct sockaddr_in *)&r.ifr_addr)->sin_addr));
+            say(" ", &((struct sockaddr_in *)&r.ifr_addr)->sin_addr);
         }
         printf(";");
     }
@@ -181,7 +186,9 @@ static void set_on(int s, const char *of, unsigned r, const char *device, const 
     strncpy(q.ifr_name, device, sizeof q.ifr_name);
     errno = 0;
     int done = ioctl(s, r, &q);
-    printf("  %s%s of %.16s to %s: %d %s\n", of, name_of(r), device, ip, done, done ? strerror(errno) : "");
+    int failed = done ? errno : 0;
+    printf("  %s%s", of, name_of(r));
+    printf(" of %.16s to %s: %d %s\n", device, ip, done, failed ? strerror(failed) : "");
     heard();
 }
 static void set(unsigned r, const char *device, const char *ip) {
@@ -270,7 +277,7 @@ int main(void) {
     heard(), list(ours);
     for (int user = 0; user < 2; user++) {
         if (user) need(setresuid(1000, 1000, 1000), "a user");
-        for (unsigned r = 0; r < 4; r++) printf("%s, from nowhere: %d\n", name_of(each[r]), ioctl(ours, each[r], (void *)8) ? errno : 0);
+        for (unsigned r = 0; r < 4; r++) printf("%s", name_of(each[r])), printf(", from nowhere: %d\n", ioctl(ours, each[r], (void *)8) ? errno : 0);
         printf("an IPv6 one's alone: %d\n", ioctl(ours, SIOCDIFADDR, page) ? errno : 0);
         if (!user) continue;
         for (unsigned n = 0; n < 4; n++)

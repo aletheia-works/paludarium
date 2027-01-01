@@ -552,17 +552,19 @@ class BuildIntegration(unittest.TestCase):
 
         digest, files = packed()
         self.assertEqual(digest, evidence.tree_digest(self.upstream))
-        # Link texts that unpacking writes another way: the archive's hash is
-        # of the tree as the build unpacks it, and a tree counts each link by
-        # the very text it has.
-        (self.upstream / "crates/dotted").symlink_to("./deep//lib.rs")
-        (self.upstream / "crates/around").symlink_to("deep/../deep/")
-        digest, files = packed()
+        # And for the tree as the build unpacks it.
         unpacked = self.directory / "unpacked"
         with tarfile.open(archive) as tar:
             tar.extractall(unpacked, filter="data")
         self.assertEqual(digest, evidence.tree_digest(unpacked / "aube-0123"))
+        # A tree counts each link by the very text it has, and the bump takes
+        # no archive with a link whose text unpacking may write another way.
+        (self.upstream / "crates/link").unlink()
+        (self.upstream / "crates/link").symlink_to("./deep//lib.rs")
         self.assertNotEqual(digest, evidence.tree_digest(self.upstream))
+        with self.assertRaisesRegex(SystemExit, "not normalized"):
+            packed()
+        (self.upstream / "crates/link").unlink()
         for odd in (self.upstream / "crates/two\nlines", self.upstream / "crates/to"):
             odd.symlink_to("deep" if odd.name != "to" else "two\nlines")
             with self.assertRaisesRegex(ValueError, "line break"):

@@ -311,12 +311,18 @@ def archive_tree(archive, top):
                 raise SystemExit(f"the archive's {member.name!r} has a line break")
             if member.isdir():
                 continue
-            files.pop(relative, None)
-            links.pop(relative, None)
+            # Unpacking writes a second entry of a name over or through the
+            # first, so its result is not told from the entries alone.
+            if relative in files or relative in links:
+                raise SystemExit(f"the archive holds {member.name} twice")
             if member.issym():
-                # As the build's unpacking writes it (tarfile's data filter),
-                # which is the text `tree_digest` then reads.
-                links[relative] = posixpath.normpath(member.linkname)
+                # Unpacking may write such a text another way, by the version
+                # of Python; any other is on disk as it is here.
+                if posixpath.normpath(member.linkname) != member.linkname:
+                    raise SystemExit(
+                        f"the archive's link {member.name} has a text that is not normalized"
+                    )
+                links[relative] = member.linkname
             elif member.isreg() or member.islnk():
                 files[relative] = tar.extractfile(member).read()
             else:
@@ -641,23 +647,19 @@ def self_test():
 
             return get
 
-        def archive_of(top, beside=None, kind=tarfile.REGTYPE):
+        def archive_of(top, beside=None, kind=tarfile.REGTYPE, text=""):
             packed = io.BytesIO()
             with tarfile.open(fileobj=packed, mode="w:gz") as tar:
-                # A name given twice counts by what comes last, as unpacked.
-                earlier = tarfile.TarInfo(f"{top}/src/main.rs")
-                earlier.type, earlier.linkname = tarfile.SYMTYPE, "elsewhere"
-                tar.addfile(earlier)
                 for name, data in [(f"{top}/Cargo.lock", LOCK), (f"{top}/src/main.rs", b"fn")]:
                     member = tarfile.TarInfo(name)
                     member.size = len(data)
                     tar.addfile(member, io.BytesIO(data))
                 link = tarfile.TarInfo(f"{top}/link")
-                link.type, link.linkname = tarfile.SYMTYPE, "./src//main.rs"
+                link.type, link.linkname = tarfile.SYMTYPE, "src/main.rs"
                 tar.addfile(link)
                 if beside:
                     other = tarfile.TarInfo(beside)
-                    other.type = kind
+                    other.type, other.linkname = kind, text
                     tar.addfile(other)
             return packed.getvalue()
 
@@ -684,12 +686,17 @@ def self_test():
             assert "no plain path" in str(refused), refused
         else:
             raise AssertionError("an archive with a path that climbs was taken")
-        for beside, kind, said in (
-            ("a-1/pipe", tarfile.FIFOTYPE, "no file, link or directory"),
-            ("a-1/two\nlines", tarfile.REGTYPE, "has a line break"),
+        for beside, kind, text, said in (
+            ("a-1/pipe", tarfile.FIFOTYPE, "", "no file, link or directory"),
+            ("a-1/two\nlines", tarfile.REGTYPE, "", "has a line break"),
+            ("a-1/to", tarfile.SYMTYPE, "two\nlines", "has a line break"),
+            ("a-1/dotted", tarfile.SYMTYPE, "./src", "not normalized"),
+            ("a-1/around", tarfile.SYMTYPE, "src/../src", "not normalized"),
+            ("a-1/src/main.rs", tarfile.SYMTYPE, "elsewhere", "twice"),
+            ("a-1/link", tarfile.REGTYPE, "", "twice"),
         ):
             try:
-                archive_tree(archive_of("a-1", beside=beside, kind=kind), "a-1")
+                archive_tree(archive_of("a-1", beside=beside, kind=kind, text=text), "a-1")
             except SystemExit as refused:
                 assert said in str(refused), refused
             else:

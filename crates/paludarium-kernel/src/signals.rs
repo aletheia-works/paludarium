@@ -1059,14 +1059,16 @@ fn restore_read(
     // does: the return to it is the page fault of a fetch there, which the
     // signals that wait come before. Not one in the `vsyscall` page, whose
     // entries would run, nor one that is no canonical address, where the
-    // return is another fault (#GP), nor a stack pointer above user space:
-    // those frames cannot be restored. Nor is one in the kernel's half whose
-    // segments do not load or whose floating-point state cannot be read,
-    // which were not compared with Linux.
+    // return is another fault (#GP): those frames cannot be restored. Nor is
+    // one in the kernel's half whose segments do not load or whose
+    // floating-point state cannot be read, which were not compared with
+    // Linux. Any stack pointer is restored: an instruction that uses it
+    // faults as at any other time, and so does the frame of a signal put
+    // below it ([`install`]).
     let rip = restored.rip.0;
     let fetch_faults =
         rip >= KERNEL_HALF && !(crate::vsyscall::START..crate::vsyscall::END).contains(&rip);
-    if rip >= USER_ADDRESS_LIMIT && !fetch_faults || restored.gpr[reg::RSP] >= USER_ADDRESS_LIMIT {
+    if rip >= USER_ADDRESS_LIMIT && !fetch_faults {
         return Err(());
     }
     let selectors = get(b, SC + 144);

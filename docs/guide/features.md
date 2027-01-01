@@ -11415,7 +11415,10 @@ one only with an `--allow-net`.
   address. Not where its floating-point state cannot be read, or its `cs`
   or an `ss` that it says to restore strictly does not load: that one
   cannot be restored, registers and all
-  ([Limitations](limitations.md)).
+  ([Limitations](limitations.md)). Nor is a frame whose stack pointer is
+  above user space: the thread goes on with it, an instruction that uses
+  it faults there, and a signal whose handler would run on that stack
+  becomes a `SIGSEGV`.
 - `sigaction` keeps and shows only the flags Linux knows (`UAPI_SA_FLAGS`:
   `SA_NOCLDSTOP`, `SA_NOCLDWAIT`, `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`,
   `SA_NODEFER`, `SA_RESETHAND`, `SA_EXPOSE_TAGBITS`, `SA_RESTORER`), so a

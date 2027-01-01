@@ -1091,8 +1091,7 @@ fn bad_return_of(
 }
 /// The frames above user space that are not restored, as before: an
 /// instruction pointer that is no canonical address or in the `vsyscall`
-/// page, any with a stack pointer that is no canonical address, and one in
-/// the kernel's half whose floating-point state cannot be read or whose cs
+/// page, whatever the stack pointer, and one in the kernel's half whose floating-point state cannot be read or whose cs
 /// does not load. Each gives what a frame with bit 63 alone as its
 /// instruction pointer does.
 #[test]
@@ -1109,7 +1108,6 @@ fn a_return_to_an_address_that_is_not_taken_is_as_it_was() {
         At(gate),
         At(gate + 0x400),
         At(gate + 0xfff),
-        Both(last),
         Both(1 << 63),
         StateAt(last),
         CodeAt(last),
@@ -1130,6 +1128,74 @@ fn a_return_to_an_address_that_is_not_taken_is_as_it_was() {
                         bad_return(Address, frame, segv, waits, handled),
                         "{frame:#x} {segv:#x} {waits:?} {handled:?}"
                     );
+                }
+            }
+        }
+    }
+}
+/// The rows of the guest `sigreturn-bad-rsp`, as Linux gives them: a frame
+/// whose stack pointer is above user space is restored, with that stack
+/// pointer, and the thread goes on. A signal that waits is taken: its
+/// handler runs on the alternate stack, whose frame has the stack pointer,
+/// and where it has none of its own the SIGSEGV of a frame that cannot be
+/// written ends the process. So with an instruction pointer in the kernel's
+/// half beside it.
+#[test]
+fn a_return_with_a_stack_above_user_space_restores_the_frame() {
+    use paludarium_types::USER_ADDRESS_LIMIT;
+    const ONSTACK: u64 = 0x0800_0000;
+    for stack in [
+        USER_ADDRESS_LIMIT - 0x1000,
+        USER_ADDRESS_LIMIT,
+        1 << 62,
+        1 << 63,
+        0xffff_ffff_8100_0000,
+        0xffff_ffff_ffff_f800,
+        u64::MAX,
+    ] {
+        for to in [0x400000, 0xffff_ffff_ffff_f000] {
+            for (waits, flags) in [(false, 0), (true, 0), (true, ONSTACK)] {
+                let what = format!("{stack:#x}, to {to:#x}, {waits}, {flags:#x}");
+                let mut f = signal_fixture();
+                let other = SignalAction {
+                    handler: 0x400400,
+                    flags,
+                    restorer: 0x400200,
+                    mask: 0,
+                };
+                f.thread.state.signal_actions.insert(12, other);
+                f.thread.state.alt_stack.sp = DATA + 0x800;
+                f.thread.state.alt_stack.size = 0x800;
+                f.thread.state.alt_stack.flags = 0;
+                if waits {
+                    f.thread.state.signal_mask = 1 << 11;
+                    signals::queue(&mut f.thread.state, signals::PendingSignal::thread(12, -6));
+                }
+                f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+                assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
+                let base = f.thread.cpu.gpr[reg::RSP];
+                f.mem.write_u64(GuestAddr(base + 8 + 296), 0).unwrap();
+                f.mem.write_u64(GuestAddr(base + 48 + 32), 0x1234).unwrap();
+                f.mem.write_u64(GuestAddr(base + 48 + 120), stack).unwrap();
+                f.mem.write_u64(GuestAddr(base + 48 + 128), to).unwrap();
+                f.thread.cpu.gpr[reg::RSP] = base + 8;
+                let next = f.call(nr::RT_SIGRETURN, &[]);
+                let cpu = &f.thread.cpu;
+                if waits && flags == 0 {
+                    assert_eq!(next, Next::Exit(ExitStatus::Signaled(11)), "{what}");
+                    continue;
+                }
+                assert_eq!(next, Next::Resume, "{what}");
+                assert_eq!(cpu.gpr[reg::R12], 0x1234, "{what}");
+                if waits {
+                    assert_eq!(cpu.rip, GuestAddr(0x400400), "{what}");
+                    let base = cpu.gpr[reg::RSP];
+                    assert!((DATA + 0x800..DATA + 0x1000).contains(&base), "{what}");
+                    let saved = f.mem.read_u64(GuestAddr(base + 48 + 120)).unwrap();
+                    assert_eq!(saved, stack, "{what}");
+                } else {
+                    let at = (cpu.rip, cpu.gpr[reg::RSP]);
+                    assert_eq!(at, (GuestAddr(to), stack), "{what}");
                 }
             }
         }

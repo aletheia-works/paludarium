@@ -755,10 +755,12 @@ still follow 7.0 and are moving to master
     does not count. An IPv6 address that no device has and a local route
     covers (`ip -6 route add local`) is not here: a connection from a
     socket bound to it with `IPV6_FREEBIND` times out, where Linux 7.4
-    answers it. A link-local address or `::1` on another device than the
-    one the socket names counts as one the namespace does not have; what
-    Linux does with such a socket once the address is taken away is not
-    compared.
+    answers it. A link-local address or `::1` that only another device
+    than the one the socket names has is missing to `bind` alone, which
+    takes it with one of those options: the socket then goes on as one
+    bound to an address that is here, while any device has it, and counts
+    as bound to one that is not once none does. Neither is compared with
+    Linux.
   - A socket bound to an address that was there and is then taken away
     from the namespace goes on as if it were there: it sends and connects from it
     on the loopback. Linux 7.4 answers `ENETUNREACH` to an IPv4 socket's

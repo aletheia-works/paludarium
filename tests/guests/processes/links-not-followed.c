@@ -59,10 +59,12 @@ static void links(const char *map) {
         if (strncmp(name, "/dev/fd/", 8)) printf(" new %d", opens(name, O_CREAT | O_EXCL | O_NOFOLLOW));
         printf(" tmpfile %d; slash", names[i] && !strcmp(name, "/dev/fd/50") ? 0 : opens(name, O_TMPFILE | O_RDWR | O_NOFOLLOW));
         for (unsigned f = 0; f < COUNT(flags); f++) printf(" %d", opens(slash, flags[f] | O_NOFOLLOW));
-        printf("; none %d %d", opens2(name, O_RDONLY, NO_SYMLINKS), opens2(name, O_DIRECTORY, NO_SYMLINKS));
+        printf("; none %d", opens2(name, O_RDONLY, NO_SYMLINKS));
+        printf(" %d", opens2(name, O_DIRECTORY, NO_SYMLINKS));
         printf(", no magic %d", opens2(name, O_NOFOLLOW, NO_MAGICLINKS));
         printf(" %d; followed", opens2(name, O_NOFOLLOW | O_DIRECTORY, NO_MAGICLINKS));
-        printf(" %d %d\n", opens(name, O_DIRECTORY), opens(name, O_PATH | O_DIRECTORY));
+        printf(" %d", opens(name, O_DIRECTORY));
+        printf(" %d\n", opens(name, O_PATH | O_DIRECTORY));
     }
 }
 

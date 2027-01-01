@@ -13022,7 +13022,7 @@ struct Marks {
 /// numbers its stamps (`numbered`). The
 /// other types Linux knows are checked as Linux checks their lengths and do
 /// nothing more here, and one it knows not is `EINVAL`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct DatagramControl {
     ttl: Option<u8>,
     tos: Option<u8>,

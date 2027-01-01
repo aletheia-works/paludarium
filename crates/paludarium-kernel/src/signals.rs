@@ -573,6 +573,11 @@ pub(crate) fn take_altstack(
     if on_altstack(process.alt_stack, sp) {
         return Err(Errno::EPERM);
     }
+    // No change is none, though it could not be made, as of no stack with
+    // the flags that an `execve` left.
+    if process.alt_stack == new && matches!(new.flags & !SS_AUTODISARM, 0..=SS_DISABLE) {
+        return Ok(());
+    }
     process.alt_stack = match new.flags & !SS_AUTODISARM {
         SS_DISABLE => AltStack {
             flags: new.flags,

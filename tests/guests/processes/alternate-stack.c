@@ -96,7 +96,22 @@ static void deep(const char *what, long offset, int flags, unsigned disarm, int 
     int status; waitpid(p, &status, 0);
     printf("%s: %s %d\n", what, WIFSIGNALED(status) ? "signal" : "exit", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
 }
-int main(void) {
+/* A program run by one with a stack has none, but its flags still. */
+static void executed(void) {
+    show("  executed");
+    struct sigaction a = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO}; sigaction(SIGUSR1, &a, 0); raise(SIGUSR1);
+    set("  nothing of no flags", 0, 0, 0); set("  nothing of SS_ONSTACK", 0, 0, SS_ONSTACK); set("  nothing that disarms", 0, 0, SS_AUTODISARM);
+    _exit(0);
+}
+static void executes(unsigned flags) {
+    printf("flags %x, and exec\n", flags); fflush(stdout);
+    pid_t child = fork(); int status;
+    if (!child) { stack_t s = stack(one, SIZE, flags); syscall(SYS_sigaltstack, &s, 0); execl("/proc/self/exe", "alternate-stack", "executed", (char *)0); _exit(9); }
+    waitpid(child, &status, 0); if (status) printf("  status %x\n", status);
+}
+
+int main(int argc, char **argv) {
+    (void)argv; if (argc > 1) executed();
     setvbuf(stdout, 0, _IOFBF, 65536);
     one = mmap(0, 3 * SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); two = one + 2 * SIZE;
     show("at first");
@@ -127,5 +142,7 @@ int main(void) {
         printf("onstack %d disarms %u off %d\n", f, d, off); int g = f ? SA_ONSTACK : 0; unsigned q = d ? SS_AUTODISARM : 0;
         deep(" half", SIZE / 2, g, q, off); deep(" 256 left", 256, g, q, off); deep(" 128 left", 128, g, q, off); deep(" 64 left", 64, g, q, off); deep(" the top", SIZE, g, q, off); deep(" none left", 0, g, q, off);
     }
+    static const unsigned flags[] = {0, SS_ONSTACK, SS_AUTODISARM, SS_DISABLE, SS_DISABLE | SS_AUTODISARM};
+    for (unsigned i = 0; i < 5; i++) executes(flags[i]);
     fflush(stdout); return 0;
 }

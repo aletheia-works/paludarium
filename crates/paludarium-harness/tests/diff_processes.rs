@@ -1248,6 +1248,8 @@ mod linux {
         made_events_more => ("made-events-more", "made-events-more", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         mapped_source => ("mapped-source", "mapped-source", root),
+        // Makes a network namespace.
+        mapped_to_ipv6 => ("mapped-to-ipv6", "mapped-to-ipv6", root),
         // Makes a network namespace (CAP_SYS_ADMIN).
         mctp_full_buffer => ("mctp-full-buffer", "mctp-full-buffer", root),
         // Linux master sends from an MCTP interface with no address (8af20defc4ed);

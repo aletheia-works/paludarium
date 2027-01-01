@@ -480,6 +480,32 @@ fn a_way_that_is_not_searched_answers_for_every_new_name() {
         e.put(8, "/tmp/priv/queues/there"),
     );
     assert_eq!(e.call(86, [old, new, 0, 0, 0]), ENOENT);
+    for (old, answer) in [
+        ("/tmp/m/missing", ENOENT),
+        ("/tmp/m/f/x", ENOTDIR),
+        ("/proc/missing", ENOENT),
+    ] {
+        for new in ["/tmp/priv/x", "/tmp/priv/plain/x", "/tmp/priv/dev/x"] {
+            assert_eq!(e.two(86, old, new), answer, "{old} {new}");
+        }
+    }
+}
+
+/// A link that is there is the name, with a slash after it too: the way is
+/// searched to the link, not through it, and the call finds the name there
+/// (`EEXIST`) though the link leads behind a directory that is closed.
+#[test]
+fn a_link_with_a_slash_is_the_name_not_the_way() {
+    let mut e = Env::new();
+    e.directory("/tmp/priv", 0o700, 0);
+    assert_eq!(e.two(SYMLINK, "/tmp/priv/x", "/tmp/l"), 0);
+    assert_eq!(e.two(SYMLINK, "/tmp/priv/x", "/dev/l"), 0);
+    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+    for path in ["/tmp/l/", "/dev/l/", "/tmp/l", "/dev/l"] {
+        assert_eq!(e.two(86, "/tmp/m/f", path), EEXIST, "link {path}");
+        let at = e.put(8, path);
+        assert_eq!(e.call(MKDIR, [at, 0o755, 0, 0, 0]), EEXIST, "mkdir {path}");
+    }
 }
 
 /// Where a new name in `/dev` or `/dev/mqueue` is left to the call as it

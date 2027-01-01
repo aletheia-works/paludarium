@@ -43,6 +43,28 @@ static void ask(const char *label, int dir, const char *name) {
     printf("\n");
 }
 
+/* A link's old name that is not there comes before the new name's way,
+   and a link that is there is the name, with a slash after it too, though
+   it leads behind the closed directory. */
+static void others(void) {
+    static const char *const olds[] = {"-missing", "-file/x", NULL};
+    static const char *const news[] = {"x", "plain/x", "dev/x"};
+    for (unsigned o = 0; o < COUNT(olds); o++)
+        for (unsigned n = 0; n < COUNT(news); n++) {
+            char old[128], new[128];
+            snprintf(old, sizeof old, "%s%s", closed, olds[o] ? olds[o] : "");
+            snprintf(new, sizeof new, "%s/%s", closed, news[n]);
+            printf("old %u to %s: %d\n", o, news[n], link(olds[o] ? old : "/proc/missing", new) ? errno : 0);
+        }
+    static const char *const ends[] = {"", "/"};
+    for (unsigned e = 0; e < COUNT(ends); e++) {
+        char name[128];
+        snprintf(name, sizeof name, "%s-link%s", closed, ends[e]);
+        printf("a link%s: link=%d", ends[e], link(source, name) ? errno : 0);
+        printf(" mkdir=%d\n", mkdir(name, 0755) ? errno : 0);
+    }
+}
+
 static void all(void) {
     static const char *const links[] = {"dev", "queues", "proc", "plain"};
     static const char *const names[] = {"null", QUEUE, "self", "new", "new/", LONG};
@@ -77,6 +99,10 @@ int main(void) {
     if (symlink("/proc", name)) return 1;
     snprintf(name, sizeof name, "%s/plain", closed);
     if (mkdir(name, 0777) || chmod(name, 0777)) return 1;
+    char behind[128];
+    snprintf(behind, sizeof behind, "%s/x", closed);
+    snprintf(name, sizeof name, "%s-link", closed);
+    if (symlink(behind, name)) return 1;
     closed_fd = open(closed, O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (closed_fd < 0) return 1;
     fflush(stdout);
@@ -84,6 +110,7 @@ int main(void) {
     if (!child) {
         if (setegid(65534) || seteuid(65534)) _exit(1);
         all();
+        others();
         fflush(stdout);
         _exit(0);
     }
@@ -104,6 +131,8 @@ int main(void) {
     snprintf(name, sizeof name, "%s/proc", closed);
     unlink(name);
     rmdir(closed);
+    snprintf(name, sizeof name, "%s-link", closed);
+    unlink(name);
     unlink(source);
     printf("the end\n");
     return 0;

@@ -6585,11 +6585,20 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         }
     };
     let new_raw = name_path(c, new_ptr)?;
-    let new = linked_parent_through(c, new_dir, &new_raw)?;
+    let new = named_parent_through(c, new_dir, new_raw.clone())?;
     if let Followed::Path { path, .. } = &target
         && let Some(found) = generated_names::link_from(c, &old_raw, path, follow)
     {
         found?;
+    }
+    // The new name's way is searched once the old name is found.
+    if !way_searched(c, new_dir, &new_raw) {
+        if let Followed::Path { path, .. } = &target
+            && !generated(path)
+        {
+            c.files.fs().metadata(path, false)?;
+        }
+        return Err(Errno::EACCES);
     }
     let old = match target {
         Followed::Path { path, follow: true } => resolved(c.files, &path).unwrap_or(path),
@@ -19658,6 +19667,14 @@ pub(crate) fn shown_number(id: u32) -> Option<u32> {
 /// from `dir`: a call that makes the last name answers by that name only
 /// then, and is left as it was where the walk has `EACCES` to give first.
 fn way_searched(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
+    // Without the slashes after the last name, which would have a link
+    // there followed: the call that makes the name follows none. A way
+    // that jumped through a magic link is known by its text as read.
+    let raw = match crate::permissions::trimmed(raw) {
+        b"" => raw,
+        _ if c.files.jumped(raw).is_some() => raw,
+        trimmed => trimmed,
+    };
     let searched = crate::permissions::search(c, &c.process.credentials, dir, raw, false);
     !matches!(searched, Err(Errno::EACCES))
 }

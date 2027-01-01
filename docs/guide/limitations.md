@@ -1703,13 +1703,9 @@ still follow 7.0 and are moving to master
   segment (`__USER32_CS`, or any code segment `modify_ldt` writes, which
   Linux never makes 64-bit) is `SIGILL` at the transfer, where Linux runs
   32-bit code there, and an `rt_sigreturn` frame whose `cs` is one is a bad
-  frame. So is a frame whose
-  instruction pointer is no canonical address or in the `vsyscall` page,
-  which Linux restores: for an instruction pointer that is no canonical
-  address it takes the signals that wait and lets the return itself fault.
-  What a return to the `vsyscall` page does on Linux was not measured.
-  A frame whose instruction pointer is in the kernel's half is restored, but
-  not where its floating-point state cannot be read, or its `cs` or an `ss`
+  frame. So is a frame whose instruction pointer is in the `vsyscall` page;
+  what a return there does on Linux was not measured. A frame whose
+  instruction pointer is elsewhere above user space is restored, but not where its floating-point state cannot be read, or its `cs` or an `ss`
   that it says to restore strictly does not load: none of its registers is
   restored then, which was not compared with Linux. Where a `SIGSEGV` waits for the thread already as a frame
   cannot be restored, the process ends at once; on Linux the one that waits
@@ -1724,9 +1720,10 @@ still follow 7.0 and are moving to master
   the stack pointer first, and then fault with the stack pointer where it
   was (Linux 7.4 on a Xeon 6975P-C, on an EPYC 9V45 and on an EPYC 7763).
   A relative `jmp`, `call` or conditional jump whose target is not
-  canonical, and running on past the last canonical address, still give
-  the `SIGSEGV` of a page that is not mapped, at the target; Linux was not
-  measured for these, nor for `iret` and `sysret` to such an address. Of
+  canonical gives its `SIGSEGV` at the target, where Linux gives it at the
+  jump (Linux 6.18 on an Intel Xeon), and running on past the last canonical
+  address at the one after it; Linux was not measured for that, nor for
+  `iret` to such an address. Of
   the instructions that read or write at an address that is not canonical,
   Linux was measured for the general-purpose ones, the string instructions,
   `movaps`, `movups` and `fld`; the others follow the same rule unmeasured.

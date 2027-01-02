@@ -2084,7 +2084,7 @@ impl FileHandle for OwnDirectory {
         Err(Errno::EISDIR)
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn flags(&self) -> u32 {
         self.status.of(0)
@@ -2959,7 +2959,7 @@ impl FileHandle for GeneratedFile {
         Err(Errno::EINVAL)
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn flags(&self) -> u32 {
         self.status.of(self.access)
@@ -3556,7 +3556,7 @@ impl FileHandle for PagemapFile {
         Err(Errno::EINVAL)
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn flags(&self) -> u32 {
         self.status.of(self.access)
@@ -3697,7 +3697,7 @@ impl FileHandle for MemFile {
         Err(Errno::EINVAL)
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn flags(&self) -> u32 {
         self.status.of(self.access)
@@ -3866,7 +3866,7 @@ impl FileHandle for ClearRefsFile {
         Err(Errno::EINVAL)
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn flags(&self) -> u32 {
         self.status.of(self.access)

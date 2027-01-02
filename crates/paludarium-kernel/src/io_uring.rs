@@ -6855,7 +6855,7 @@ impl FileHandle for Ring {
         Err(Errno::EINVAL)
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn flags(&self) -> u32 {
         self.status.of(2)

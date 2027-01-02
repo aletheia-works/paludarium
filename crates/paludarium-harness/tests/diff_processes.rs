@@ -1122,6 +1122,8 @@ mod linux {
         fdinfo_table => ("fdinfo-table", "fdinfo-table", root),
         fetch_refused => ("fetch-refused", "fetch-refused"),
         fifo_links => ("fifo-links", "fifo-links"),
+        // Makes a network namespace for its internet and netlink sockets.
+        flock_any_file => ("flock-any-file", "flock-any-file", root),
         // Makes a network namespace, and its checks depend on CAP_NET_ADMIN.
         freebind => ("freebind", "freebind", root),
         fsize_signal => ("fsize-signal", "fsize-signal"),

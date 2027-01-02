@@ -715,7 +715,7 @@ impl FileHandle for Opened {
         Ok(())
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn flags(&self) -> u32 {
         self.status.of(self.flags & O_ACCMODE)

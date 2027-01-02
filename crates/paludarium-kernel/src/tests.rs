@@ -6630,6 +6630,41 @@ fn timerfd_counts_expirations() {
     assert_eq!(f.ret(286, &[fd, 0, DATA, 0x1000]), errno(Errno::EFAULT));
 }
 
+/// `flock` of files with no locks of their own: two descriptions of one inode
+/// are in each other's way, which the ends of a pipe have, and all the files
+/// that share the kernel's own (`flock-any-file.c`).
+#[test]
+fn flock_takes_a_file_of_any_kind() {
+    const SHARED: u64 = 1 | 4;
+    const EXCLUSIVE: u64 = 2 | 4;
+    let mut f = fixture();
+    let again = errno(Errno::EAGAIN);
+    assert_eq!(f.ret(22, &[DATA]), 0);
+    let ends = f.mem.read_u64(GuestAddr(DATA)).unwrap();
+    f.mem.write(GuestAddr(DATA), b"/dev/null\0").unwrap();
+    let null = [0; 2].map(|_| f.ret(2, &[DATA, 0]));
+    let made = [f.ret(290, &[0, 0]), f.ret(291, &[0])]; // eventfd2, epoll_create1
+    for [one, other] in [[ends & 0xffff_ffff, ends >> 32], null, made] {
+        let mut flock = |fd, how| f.ret(73, &[fd, how]);
+        assert_eq!(flock(one, SHARED), 0);
+        assert_eq!(flock(other, SHARED), 0);
+        // A change that fails gives up the lock there was.
+        assert_eq!(flock(one, EXCLUSIVE), again);
+        assert_eq!(flock(other, EXCLUSIVE), 0);
+        assert_eq!(flock(one, SHARED), again);
+        assert_eq!(flock(other, 8), 0);
+        assert_eq!(flock(one, EXCLUSIVE), 0);
+        assert_eq!(f.ret(3, &[one]), 0);
+        assert_eq!(f.ret(73, &[other, EXCLUSIVE]), 0);
+        assert_eq!(f.ret(3, &[other]), 0);
+    }
+    // Each socket has an inode of its own.
+    assert_eq!(f.ret(53, &[1, 1, 0, DATA]), 0);
+    let pair = f.mem.read_u64(GuestAddr(DATA)).unwrap();
+    for end in [pair & 0xffff_ffff, pair >> 32] {
+        assert_eq!(f.ret(73, &[end, EXCLUSIVE]), 0);
+    }
+}
 #[test]
 fn select_family_timeouts_and_errors() {
     let mut f = fixture();

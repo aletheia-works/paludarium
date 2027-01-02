@@ -1801,7 +1801,7 @@ fn name_opened(e: &mut Env, fd: i64, to: &str, by_link: bool) -> i64 {
 }
 
 /// The first name of a file `O_TMPFILE` made is asked of the domain as a
-/// further name of a file that has one, where the new directory alone decides.
+/// further name of a file that has one in the directory it was made in.
 #[test]
 fn a_file_without_a_name_gets_one_as_any_other_does() {
     const O_TMPFILE: u64 = 0o20_200_000;
@@ -1833,7 +1833,7 @@ fn a_file_without_a_name_gets_one_as_any_other_does() {
                     name_opened(&mut e, fd, to, by_link)
                 });
                 *seen.entry(answers[0]).or_insert(0) += 1;
-                if answers[0] != answers[1] && answers[0] != EXDEV {
+                if answers[0] != answers[1] {
                     wrong.push((a, b, to, by_link, answers));
                 }
             }
@@ -1874,11 +1874,9 @@ fn a_first_name_after_dots_is_asked_of_its_own_directory() {
                 let fd = e.on(OPEN, "/tmp/a", [O_TMPFILE | 2, 0o600]);
                 assert!(fd >= 0, "{fd}");
                 if let Some((a, b)) = allowed {
-                    let rules: Vec<_> = [("/tmp/a", a), ("/tmp/b", b)]
-                        .into_iter()
-                        .filter(|(_, rights)| *rights != 0)
-                        .collect();
-                    e.restrict(&[(MKFILE, &rules)]);
+                    // Out of the directory it was made in.
+                    let rules = [("/tmp/a", a | REFER), ("/tmp/b", b | REFER)];
+                    e.restrict(&[(MKFILE | REFER, &rules)]);
                 } else {
                     let ruleset = e.ruleset(&[0, CONNECT_TCP]);
                     e.enforce(ruleset);

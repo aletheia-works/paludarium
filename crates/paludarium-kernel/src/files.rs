@@ -6580,8 +6580,8 @@ fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(
 }
 /// The name `new`, which the caller found to be one that can be made
 /// ([`new_name_alone`]), for the open file of `d`, which has none. Asked in
-/// this order: the same mount as the file's (`EXDEV`), the right that Landlock's
-/// rules give to make such a file in the new directory, a directory
+/// this order: the same mount as the file's (`EXDEV`), Landlock's check of a
+/// link to the new directory from the one the file was made in, a directory
 /// the thread may write and search (`EACCES`), a file of status `stat` that may
 /// change (`EPERM`), then its file system, which
 /// gives a name only to a file `O_TMPFILE` made without `O_EXCL` (else
@@ -6611,8 +6611,14 @@ fn link_unnamed(
             Ok(normal) if Generated::of(&normal).kernels() => Some(normal.parent()),
             _ => resolved(c.files, &name.parent()),
         };
-        let needs = crate::landlock::make_access(stat.mode, stat.rdev);
-        crate::landlock::check(c, &above.ok_or(Errno::ENOENT)?, needs)?;
+        let last = name.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+        let named = above.ok_or(Errno::ENOENT)?.join(&name[last..]);
+        // The file itself has no name there, which another may have.
+        let old = Route::from_root(&d.path[..]);
+        let itself = (descriptor_device(c, d), stat.inode);
+        let object = |p: &Route| (*p == old).then_some(itself).or_else(|| identity(c, p));
+        let link = crate::landlock::Move::Link;
+        crate::landlock::moved_as(c, &object, link, (&old, stat), (&named, None))?;
     }
     crate::permissions::create(c, &c.process.credentials, new_dir, new_raw, false)?;
     attributes::unchangeable(stat)?;
@@ -16964,8 +16970,11 @@ fn open_tmpfile(
     crate::permissions::permission(&c.process.credentials, &dir, MAY_WRITE | MAY_EXEC)?;
     let chosen = Chosen::of(&c.process.credentials, &dir, mode & 0o7777);
     let new = chosen.made_by(&c.process.credentials, c.files.umask());
-    let file = c.files.fs().tmpfile(p, flags, new)?;
-    let mut path = p.to_vec();
+    // The directory itself, its `.`, `..` and links taken, as Linux keeps its
+    // dentry for the file's parent.
+    let p = resolved(c.files, p).unwrap_or_else(|| p.clone());
+    let file = c.files.fs().tmpfile(&p, flags, new)?;
+    let mut path = p.into_shown();
     if path.last() != Some(&b'/') {
         path.push(b'/');
     }

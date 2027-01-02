@@ -667,6 +667,17 @@ struct End<'a> {
 pub(crate) fn moved(
     c: &Context<'_>,
     how: Move,
+    old: (&Route, &FileStat),
+    new: (&Route, Option<&FileStat>),
+) -> Result<(), Errno> {
+    moved_as(c, &|p| crate::files::identity(c, p), how, old, new)
+}
+
+/// [`moved`] with the objects that `object` names.
+pub(crate) fn moved_as(
+    c: &Context<'_>,
+    object: &dyn Fn(&Route) -> Option<Object>,
+    how: Move,
     (old, old_stat): (&Route, &FileStat),
     (new, new_stat): (&Route, Option<&FileStat>),
 ) -> Result<(), Errno> {
@@ -687,8 +698,7 @@ pub(crate) fn moved(
         }
     };
     let arriving = arriving | made(old_stat);
-    let object = |p: &Route| crate::files::identity(c, p);
-    let identity = Identity::of(c, &object);
+    let identity = Identity::of(c, object);
     if identity.parent(old) == identity.parent(new) {
         return check_with(
             landlock,

@@ -401,10 +401,7 @@ impl FileHandle for EventCounter {
         Ok(8)
     }
     fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
-        if buf.len() < 8 {
-            return Err(Errno::EINVAL);
-        }
-        let value = u64::from_le_bytes(buf[..8].try_into().map_err(|_| Errno::EINVAL)?);
+        let value = u64::from_le_bytes(buf.try_into().map_err(|_| Errno::EINVAL)?);
         if value == u64::MAX {
             return Err(Errno::EINVAL);
         }

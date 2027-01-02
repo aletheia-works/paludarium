@@ -1429,3 +1429,64 @@ fn a_tasks_directories_count_the_ones_in_them() {
         assert_eq!(links(&mut e, FSTAT, fd), count, "{path}, held");
     }
 }
+/// An open with `O_NOFOLLOW` of a link, one of a process's directory too, is
+/// `ELOOP`, or `ENOTDIR` where it asks for a directory, and with `O_PATH` the link
+/// itself. Whether the caller may look at the process is asked where a link is
+/// followed: only the directories of descriptors, which others may not search, ask
+/// it of a name. `ns` is searched by all and read by its owner.
+#[test]
+fn a_link_that_an_open_does_not_follow_asks_for_no_look_at_its_process() {
+    const NOFOLLOW: u64 = 0o400_000;
+    const DIRECTORY: u64 = 0o200_000;
+    const OK: i64 = 0;
+    const ENOENT: i64 = -2;
+    const EACCES: i64 = -13;
+    const ENOTDIR: i64 = -20;
+    const ELOOP: i64 = -40;
+    let not_followed = [ELOOP, ENOTDIR, OK, OK];
+    let refused = [ELOOP, ENOTDIR, OK, EACCES];
+    for (user, links, descriptors, held) in [
+        (0, not_followed, not_followed, [OK, ENOTDIR, OK, OK]),
+        (1000, refused, [EACCES; 4], [EACCES; 4]),
+    ] {
+        let mut e = Env::new();
+        e.make("/tmp/file");
+        let (to, at) = (e.put(4, "/tmp/file"), e.put(5, "/tmp/link"));
+        assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+        let fd = open(&mut e, "/tmp/file", 0);
+        let (mut other, _) = sharing(&mut e);
+        let pid = e.call(39, [0; 5]);
+        if user != 0 {
+            assert_eq!(other.call(SETRESUID, [user, user, user, 0, 0]), 0);
+        }
+        let of = format!("/proc/{pid}");
+        let directory = match user {
+            0 => [OK; 4],
+            _ => [EACCES, EACCES, OK, EACCES],
+        };
+        for (path, wanted) in [
+            ("/tmp/link".to_owned(), not_followed),
+            ("/proc/self".to_owned(), not_followed),
+            ("/dev/fd".to_owned(), not_followed),
+            (format!("{of}/cwd"), links),
+            (format!("{of}/root"), links),
+            (format!("{of}/ns/uts"), links),
+            (format!("{of}/ns/none"), [ENOENT; 4]),
+            (format!("{of}/fd/{fd}"), descriptors),
+            (format!("{of}/fdinfo/{fd}"), held),
+            (format!("{of}/ns"), directory),
+            (format!("{of}/fd"), directory),
+        ] {
+            let flags = [NOFOLLOW, NOFOLLOW | DIRECTORY, LINK_ITSELF, 0];
+            let got = flags.map(|flags| other.on(OPEN, &path, [flags, 0]).min(0));
+            assert_eq!(got, wanted, "{path} as {user}");
+            // To read the link itself is to look at its process.
+            if wanted == links && path.starts_with(&of) {
+                let itself = open(&mut other, &path, LINK_ITSELF);
+                let name = other.put(6, "");
+                let read = other.call(267, [itself, name, OUT, ROOM, 0]);
+                assert_eq!(read.min(0), wanted[3], "{path} as {user}");
+            }
+        }
+    }
+}

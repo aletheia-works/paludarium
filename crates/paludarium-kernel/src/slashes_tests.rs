@@ -217,3 +217,65 @@ fn a_rename_takes_no_dots() {
     assert_eq!(e.stat("/tmp/r/d/in"), 0);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Two paths that each have something wrong: both ways are walked before either
+/// last name of a `rename` is looked up, and a path is not read before its turn
+/// has come. A `link` looks its old file up first, and refuses a new name that
+/// is there before a directory or another mount's file. The answers are Linux
+/// 7.4's (the differential case `rename_link_order`).
+#[test]
+fn the_ways_are_walked_before_the_names_are_looked_up() {
+    let mut e = Env::new();
+    for at in ["/tmp/r", "/tmp/r/d", "/tmp/r/full", "/tmp/r/other"] {
+        assert_eq!(e.on(83, at, [0o755, 0]), 0);
+    }
+    e.make("/tmp/r/file");
+    assert_eq!(e.two(88, "loop", "/tmp/r/loop"), 0);
+    assert_eq!(e.mount("/tmp/r/other", 0), 0);
+    e.make("/tmp/r/other/file");
+    assert_eq!(e.on(80, "/tmp/r", [0, 0]), 0);
+    let long = "n".repeat(300);
+    let far = "./".repeat(2500);
+    let (rename, link) = (82, 86);
+    let mut wrong = Vec::new();
+    for (call, old, new, expected) in [
+        (rename, "gone", "file/x", -20),
+        (rename, "gone", "loop/x", -40),
+        (rename, "gone/", "file/x", -20),
+        (rename, "gone", "none/x", -2),
+        (rename, "none/x", "file/x", -2),
+        (rename, "file/x", "none/x", -20),
+        (rename, "file/x", "", -20),
+        (rename, "loop/x", &far, -40),
+        (rename, "gone", &far, -36),
+        (rename, "file", "", -2),
+        (rename, "gone", &long, -2),
+        (link, "file/x", "", -20),
+        (link, "file/", &far, -20),
+        (link, "gone", &far, -2),
+        (link, "file", &far, -36),
+        (link, "d", "file", -17),
+        (link, "d", "full", -17),
+        (link, "d", "d", -17),
+        (link, "d", "new", -1),
+        (link, "d", "none/x", -2),
+        (link, "other/file", "other", -17),
+        (link, "other/file", "file", -17),
+        (link, "other/file", "new", -18),
+    ] {
+        let (a, b) = (e.put(0, old), e.put(6, new));
+        let got = e.call(call, [a, b, 0, 0, 0]);
+        if got != expected {
+            wrong.push(format!("{call} {old} {new:.9}: {got}, not {expected}"));
+        }
+        // An address there is nothing at is found wrong in the same turn.
+        if new == far {
+            let got = e.call(call, [a, 8, 0, 0, 0]);
+            let expected = if expected == -36 { -14 } else { expected };
+            if got != expected {
+                wrong.push(format!("{call} {old} at 8: {got}, not {expected}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

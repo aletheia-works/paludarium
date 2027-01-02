@@ -11592,7 +11592,8 @@ one only with an `--allow-net`.
   directory and `ENOTDIR` for anything else, a link to a directory too,
   once the name is found and before the permission to write its directory;
   `rmdir` asks that permission of the link's own directory first. `rename`
-  is `EXDEV` between two mounts, then looks both names up (`ENOENT`,
+  walks the way to the old name, then the way to the new one (`ENOENT`,
+  `ENOTDIR`), is `EXDEV` between two mounts, then looks both names up (`ENOENT`,
   `EEXIST`), then refuses a directory the other name is in (`EINVAL`,
   `ENOTEMPTY`) and a slash after either name of what is no directory
   (`ENOTDIR`), all before any permission to write the directories.

@@ -6652,7 +6652,13 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     let follow = flags & AT_SYMLINK_FOLLOW != 0;
     let old_raw = path(c, old_ptr)?;
     if !(old_raw.is_empty() && flags & AT_EMPTY_PATH != 0) {
-        let new_raw = name_path(c, new_ptr)?;
+        // What is wrong with the new path is told once the old one is found.
+        let new_raw = name_path(c, new_ptr).and_then(|raw| match raw.is_empty() {
+            true => Err(Errno::ENOENT),
+            false => Ok(raw),
+        });
+        let new_raw = new_raw
+            .or_else(|e| link_old_there(c, (old_dir, &old_raw, follow), None).and(Err(e)))?;
         let old_path = path_from(c, old_dir, &old_raw);
         let old_path = searched_first(c, old_dir, &old_raw, old_path)?;
         let old_name = queue_name(&old_path);
@@ -6732,6 +6738,10 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
             None if follow && c.files.fs().metadata(&old, true).err() == Some(Errno::ENOTDIR) => {
                 return Err(Errno::ENOTDIR);
             }
+            None if follow && generated_stat(c, &old, true)?.is_some() => Followed::Path {
+                path: old,
+                follow: false,
+            },
             // A dangling symbolic link leads nowhere (ENOENT).
             None if follow => Followed::Path {
                 path: looked_up_at(c.files, &old).ok_or_else(|| {
@@ -6798,12 +6808,15 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     };
     let new_seen = c.files.beside_a_node(&new, &old);
     if let Some(error) = generated_names::link_to(c, new_dir, &old, &new_raw, &new_seen) {
+        if !generated(&old) {
+            c.files.fs().metadata(&old, false)?;
+        }
         return Err(error);
     }
     // A file of `/proc` or `/dev` (a link in `/proc/self/fd` not followed)
     // is on procfs or devtmpfs, which the new name is not.
     if generated(&old) {
-        new_name_free(c, new_dir, &new_raw, &new)?;
+        new_name_alone(c, new_dir, &new_raw, &new)?;
         return Err(EXDEV);
     }
     crate::bpf_fs::lookup(c, &new)?;
@@ -6845,13 +6858,17 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         crate::landlock::moved(c, link, (&old_path, &old_stat), (&new_path, None))?;
     }
     // `vfs_link`: no link to an append-only or immutable file (EPERM).
-    if let Some(source) = &source
-        && one_mount
-    {
-        attributes::unchangeable(source)?;
+    let linked = match &source {
+        Some(source) if one_mount => attributes::unchangeable(source),
+        _ => Ok(()),
     }
-    c.files.fs().link(&old, &new)?;
-    Ok(0)
+    .and_then(|()| c.files.fs().link(&old, &new));
+    // A new name that is there comes before what refuses the old one's file, as
+    // a directory (`EPERM`) or one on another mount (`EXDEV`).
+    if linked.is_err() && source.is_some() {
+        new_name_free(c, new_dir, &new_raw, new_name)?;
+    }
+    linked.map(|()| 0)
 }
 /// `getdents` and `getdents64(fd, buf, count)`: the directory's entries
 /// from its position on, as many as fit in `count` bytes, as Linux's
@@ -12679,14 +12696,17 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // it moves found and moved, with no other change of one between.
             let caches = Arc::clone(&c.files.caches);
             let _moving = caches.moving_paths();
-            let ((old_dir, old_raw), (new_dir, new_raw)) = if n == 82 {
-                (
-                    ((-100i32) as u64, name_path(c, a[0])?),
-                    ((-100i32) as u64, name_path(c, a[1])?),
-                )
+            let ((old_dir, old_ptr), (new_dir, new_ptr)) = if n == 82 {
+                (((-100i32) as u64, a[0]), ((-100i32) as u64, a[1]))
             } else {
-                ((a[0], name_path(c, a[1])?), (a[2], name_path(c, a[3])?))
+                ((a[0], a[1]), (a[2], a[3]))
             };
+            let old_raw = name_path(c, old_ptr)?;
+            // What is wrong with the new path is told as its walk begins.
+            let new_raw = name_path(c, new_ptr).or_else(|e| {
+                let old = (!old_raw.is_empty()).then_some((old_dir, &old_raw[..]));
+                holder_mount(c, old.ok_or(Errno::ENOENT)?).and(Err(e))
+            })?;
             renames_no_dots(c, (old_dir, &old_raw), (new_dir, &new_raw), flags)?;
             let old = named_parent_through(c, old_dir, old_raw.clone())?;
             let new = named_parent_through(c, new_dir, new_raw.clone())?;
@@ -20520,39 +20540,42 @@ fn queue_path(name: &[u8]) -> Route {
 /// A path as a call's walk takes it: the directory it starts from
 /// (`AT_FDCWD` or a descriptor) and the path as given.
 type Walk<'a> = (u64, &'a [u8]);
+/// The mount of the directory that holds the last name of a path, as a walk
+/// comes to it (`filename_parentat`).
+fn holder_mount(c: &Context<'_>, (dir, raw): Walk<'_>) -> Result<u64, Errno> {
+    let raw = crate::permissions::trimmed(raw);
+    let end = raw.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    let holds = if raw.is_empty() {
+        b"/.".to_vec()
+    } else {
+        [&raw[..end], b"."].concat()
+    };
+    let found =
+        lookup_linked(c, dir, holds, true).and_then(|(p, _)| path_stat(c, &p, true).map(|_| p));
+    match found {
+        Ok(p) => Ok(c.files.fs().mount_id_at(&p, true)),
+        // A directory that is gone still leads to itself and up.
+        Err(Errno::ENOENT) => mount_of_a_gone_start(c, (dir, raw))?.ok_or(Errno::ENOENT),
+        Err(e) => Err(e),
+    }
+}
 /// What a rename gives when one of its paths ends in `.` or `..`, or is a root,
 /// wherever it leads: the walks to the two directories come first, then two
 /// mounts (`EXDEV`), and then the old path (`EBUSY`) and the new one, which is
-/// there for `RENAME_NOREPLACE` (`EEXIST`).
+/// there for `RENAME_NOREPLACE` (`EEXIST`). An empty one is `ENOENT` as its turn
+/// to be walked comes.
 fn renames_no_dots(c: &Context<'_>, old: Walk<'_>, new: Walk<'_>, flags: u32) -> Result<(), Errno> {
     use crate::permissions::last_is_name;
-    // Copied before either is walked.
-    if old.1.is_empty() || new.1.is_empty() {
+    if old.1.is_empty() {
         return Err(Errno::ENOENT);
+    }
+    if new.1.is_empty() {
+        return holder_mount(c, old).and(Err(Errno::ENOENT));
     }
     if last_is_name(old.1) && last_is_name(new.1) {
         return Ok(());
     }
-    let mount = |(dir, raw): Walk<'_>| -> Result<u64, Errno> {
-        // The directory that holds the last name, as a walk comes to it.
-        let raw = crate::permissions::trimmed(raw);
-        let end = raw.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
-        let holds = [&raw[..end], b"."].concat();
-        let holds = if raw.is_empty() {
-            b"/.".to_vec()
-        } else {
-            holds
-        };
-        let found =
-            lookup_linked(c, dir, holds, true).and_then(|(p, _)| path_stat(c, &p, true).map(|_| p));
-        match found {
-            Ok(p) => Ok(c.files.fs().mount_id_at(&p, true)),
-            // A directory that is gone still leads to itself and up.
-            Err(Errno::ENOENT) => mount_of_a_gone_start(c, (dir, raw))?.ok_or(Errno::ENOENT),
-            Err(e) => Err(e),
-        }
-    };
-    if mount(old)? != mount(new)? {
+    if holder_mount(c, old)? != holder_mount(c, new)? {
         return Err(Errno(18));
     }
     if !last_is_name(old.1) || flags & 1 == 0 {

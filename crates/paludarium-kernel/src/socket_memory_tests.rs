@@ -3081,7 +3081,7 @@ fn a_connection_takes_its_first_bytes_at_the_limit_whoever_waits() {
                     _ => stream.fail(Errno(104)),
                 }
                 let last = match end {
-                    2 if !shut => Errno(104).to_syscall_return(),
+                    2 => Errno(104).to_syscall_return(),
                     _ => 0,
                 };
                 assert_eq!(drain(&mut f), (FIRST as u64, last), "{case}");

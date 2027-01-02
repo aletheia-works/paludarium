@@ -2137,6 +2137,7 @@ mod linux {
         processes_sysinfo => ("sysinfo", "process"),
         // Makes IPC and PID namespaces, for its IDs and PIDs.
         processes_sysvipc_proc => ("sysvipc-proc", "process", root),
+        processes_terminal_echoes => ("terminal-echoes", "terminal-echoes"),
         processes_thread_caps_status => ("thread-caps-status", "process"),
         processes_thread_name => ("thread-name", "process"),
         processes_thread_own_counters => ("thread-own-counters", "process"),

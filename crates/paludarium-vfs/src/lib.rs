@@ -296,6 +296,25 @@ pub trait FileSystem: HostFs {
     fn below(&self, _mount: &HeldMount, _start: &[u8]) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// [`Self::below`] for a call on two paths, one from each of `_starts`, both
+    /// directories on the mount.
+    fn below_either(&self, _mount: &HeldMount, _starts: [&[u8]; 2]) -> Option<Arc<dyn FileSystem>> {
+        None
+    }
+    /// The mount that a walk of `_path` ends on, its last link followed, and where
+    /// that is: none where there are no mounts.
+    ///
+    /// # Errors
+    ///
+    /// Those of the walk.
+    fn place(&self, _path: &[u8]) -> Result<Option<(HeldMount, Vec<u8>)>, Errno> {
+        Ok(None)
+    }
+    /// [`NamespacedFs::place_of`] the entry `_path`: none where there are no
+    /// mounts, and where its directory is not found.
+    fn entry_place(&self, _path: &[u8]) -> Option<Place> {
+        None
+    }
     /// This file system where a change to a file of the same file system as
     /// `writer`'s mount is allowed by that one, on whichever mount its path
     /// finds the file: none where mounts allow all.
@@ -389,6 +408,13 @@ pub trait FileSystem: HostFs {
     /// The mount holding `path`, for a file opened there, a last symbolic
     /// link itself unless `_follow`: none where there are no mounts.
     fn held_mount(&self, _path: &[u8], _follow: bool) -> Option<HeldMount> {
+        None
+    }
+    /// The mount of unique ID `_on` where another one covers the directory
+    /// `_place` on it, a path with no symbolic link: none where a walk from the
+    /// root comes to that directory, and where the mount is not in this
+    /// namespace.
+    fn covered(&self, _on: u64, _place: &[u8]) -> Option<HeldMount> {
         None
     }
     /// [`Self::held_mount`] of a path that has no symbolic link on its way,

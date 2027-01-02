@@ -234,7 +234,9 @@ pub struct Files {
     /// the last magic link on the way led to, where its walk goes on from,
     /// or none when it went through no such link ([`Self::jumped`]).
     /// Emptied as each call begins.
-    jumps: std::cell::RefCell<Vec<(Vec<u8>, Option<usize>)>>,
+    jumps: std::cell::RefCell<Vec<Jump>>,
+    /// The directories those links led to that something covers since.
+    jumped_to: std::cell::RefCell<Vec<Route>>,
     /// The paths the current call read through links of `/proc` or `/dev`,
     /// each with how many links the walk followed to get there
     /// ([`Self::links_used`]). Emptied as each call begins.
@@ -279,11 +281,15 @@ struct Cwd {
     task: Option<crate::proc::Held>,
     in_failfs: bool,
 }
+/// A path as a call read it, and how much of it a magic link on the way led to,
+/// if one did.
+type Jump = (Vec<u8>, Option<usize>);
 /// What the paths of a call are known by ([`Files::jumped`],
 /// [`Files::links_used`], [`Files::led`]) and start from ([`Starts`]), set
 /// aside while a request of an io_uring runs, a call of its own.
 pub(crate) struct CallWalks {
-    jumps: Vec<(Vec<u8>, Option<usize>)>,
+    jumps: Vec<Jump>,
+    jumped_to: Vec<Route>,
     link_counts: Vec<(Vec<u8>, usize)>,
     led: Vec<LedWay>,
     starts: Starts,
@@ -662,6 +668,7 @@ impl Default for Files {
             host: None,
             opener: Opener::default(),
             jumps: std::cell::RefCell::default(),
+            jumped_to: std::cell::RefCell::default(),
             led: std::cell::RefCell::default(),
             starts: Starts::default(),
             link_counts: std::cell::RefCell::default(),
@@ -891,6 +898,12 @@ impl FilesView {
         })
         .flatten()
     }
+    /// The file that the working directory holds.
+    fn cwd_held(&self) -> Option<(u64, u64)> {
+        let holds = self.fs_holds.upgrade()?;
+        let holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
+        holds.home.as_ref().map(crate::page_cache::Hold::key)
+    }
     /// The unique IDs of the mounts the root and the working directory are
     /// on ([`OnMounts`]).
     fn on_mounts(&self) -> (Option<u64>, Option<u64>) {
@@ -1102,7 +1115,27 @@ impl Files {
         let _moving = self.caches.moving_paths();
         self.caches.settle_places();
         let users = self.users_of(&self.mount_table());
-        let placed = place(&users.paths, &users.on)?;
+        let there = self.namespaced();
+        let points = || -> BTreeMap<u64, Vec<u8>> {
+            let mounts = there.mounts().into_iter();
+            mounts.map(|mount| (mount.unique, mount.path)).collect()
+        };
+        let before = (how == Relocation::Move).then(points);
+        let mut placed = place(&users.paths, &users.on)?;
+        // A move takes along those on a mount that moves, whatever is on top
+        // of the directory each is in.
+        if let Some(before) = before {
+            let now = points();
+            let known = users.paths.iter().zip(&users.on).zip(&mut placed);
+            for ((path, on), placed) in known {
+                if let Some(on) = on
+                    && let (Some(was), Some(now)) = (before.get(on), now.get(on))
+                    && let Some(rest) = below(path, was.trim_suffix(b"/"))
+                {
+                    *placed = under(now, rest.trim_suffix(b"/"));
+                }
+            }
+        }
         self.put(&users, &placed, how);
         Ok(())
     }
@@ -1251,8 +1284,7 @@ impl Files {
     /// holds
     /// [`crate::page_cache::PageCaches::moving_paths`] until
     /// [`Renaming::apply`] has moved them, once the rename is made.
-    pub(crate) fn renaming(&self, old: &[u8], new: &[u8], exchange: bool) -> Renaming {
-        let machine = self.machine_fs();
+    pub(crate) fn renaming(&self, old: &Route, new: &Route, exchange: bool) -> Renaming {
         let ours = self.namespaced();
         let key = |fs: &dyn FileSystem, path: &[u8]| {
             let (stat, device) = fs.metadata_on(path, false).ok()?;
@@ -1262,14 +1294,7 @@ impl Files {
         // in its file system and where it goes there.
         let names: Vec<_> = std::iter::once((old, new))
             .chain(exchange.then_some((new, old)))
-            .map(|(from, to)| {
-                (
-                    from,
-                    to,
-                    key(&*machine, from),
-                    ours.places_of_rename(from, to),
-                )
-            })
+            .map(|(from, to)| (from, to, self.key_of(from), ours.places_of_rename(from, to)))
             .collect();
         let mut views = Vec::new();
         for view in self.caches.fs_structs() {
@@ -1287,21 +1312,29 @@ impl Files {
             };
             let mut moves = Vec::new();
             for (from, to, at, places) in &names {
-                if Arc::ptr_eq(namespaced.table(), ours.table()) {
-                    moves.push((from.to_vec(), paludarium_vfs::Shown::At(to.to_vec())));
-                }
+                let mut shown = Vec::new();
                 if let (Some(at), Some((place, to))) = (at, places) {
-                    moves.extend(
-                        namespaced
-                            .paths_showing(place, to)
-                            .into_iter()
-                            // There, or under a mount on it, which goes along.
-                            .filter(|(from, _)| {
-                                key(&*theirs, from).as_ref() == Some(at)
-                                    || namespaced.place_of(from).is_ok_and(|p| p.is(place))
-                            }),
-                    );
+                    let showings = namespaced.showings(place, to).into_iter();
+                    shown.extend(showings.map(|showing| Move {
+                        // There, or under a mount on it, which goes along.
+                        visible: key(&*theirs, &showing.path).as_ref() == Some(at)
+                            || (namespaced.place_of(&showing.path)).is_ok_and(|p| p.is(place)),
+                        from: showing.path,
+                        to: showing.shown,
+                        mounts: Some(showing.mounts),
+                    }));
                 }
+                if Arc::ptr_eq(namespaced.table(), ours.table())
+                    && !shown.iter().any(|shown| **from == shown.from)
+                {
+                    moves.push(Move {
+                        from: from.to_vec(),
+                        to: paludarium_vfs::Shown::At(to.to_vec()),
+                        mounts: None,
+                        visible: true,
+                    });
+                }
+                moves.append(&mut shown);
             }
             // Those that move one of them, or where another mount shows the
             // root of a mount one of them left.
@@ -1312,16 +1345,21 @@ impl Files {
                 .into_iter()
                 .chain(roots.map(|root| &root[..]))
                 .collect();
-            moves.retain(|(from, _)| paths.iter().any(|p| below(p, from).is_some()));
+            moves.retain(|taken| paths.iter().any(|p| below(p, &taken.from).is_some()));
             if !moves.is_empty() {
                 views.push((view, moves));
             }
         }
         Renaming { views }
     }
+    /// The file at `path`, a link itself, as a hold knows it.
+    fn key_of(&self, path: &Route) -> Option<(u64, u64)> {
+        let (stat, device) = self.fs().metadata_on(path, false).ok()?;
+        Some((device, stat.inode))
+    }
     /// The file at `path`, as a hold knows it, if it is a directory.
-    fn directory_key(&self, path: &[u8]) -> Option<(u64, u64)> {
-        let (stat, device) = (self.fs().metadata_on(&Route::from_root(path), false)).ok()?;
+    fn directory_key(&self, path: &Route) -> Option<(u64, u64)> {
+        let (stat, device) = self.fs().metadata_on(path, false).ok()?;
         (stat.mode & 0o170_000 == 0o040_000).then_some((device, stat.inode))
     }
     /// The directory `key` was removed, by `rmdir` or a rename onto it: each
@@ -1405,7 +1443,22 @@ impl Files {
     /// The root of the running call's paths ([`Starts`]), none for the
     /// machine's.
     fn current_root(&self) -> Option<Root> {
-        let now = || self.fs_struct().root.clone();
+        let now = || {
+            let (root, on) = {
+                let fs = self.fs_struct();
+                (fs.root.clone(), fs.on.root)
+            };
+            if root.as_ref().is_some_and(|root| root.from_start) {
+                return root;
+            }
+            let machine = self.machine_fs();
+            let path = root.as_ref().map_or(&b"/"[..], |root| &root.path);
+            let Some(mount) = on.and_then(|on| machine.covered(on, path)) else {
+                return root;
+            };
+            let below = Root::at(&machine, Route::on(mount, path.to_vec()));
+            below.ok().flatten().or(root)
+        };
         if !self.starts.running {
             return now();
         }
@@ -1604,7 +1657,7 @@ impl Files {
                 .home
                 .as_ref()
                 .map(crate::page_cache::Hold::copy);
-            self.change_directory(cwd);
+            self.change_directory(Route::from_root(cwd));
             // On the copy of the mount it was on, whatever covers that: the
             // same file, which now keeps that copy in use.
             if let Some(copy) = copy {
@@ -1628,6 +1681,27 @@ impl Files {
             landed = Some((*at)?);
         }
         landed
+    }
+    /// The place of `path` from the directory that a magic link on the way led
+    /// to ([`Self::jumped`]), where that is below what covers it since.
+    fn jumped_below(&self, path: &[u8]) -> Option<Route> {
+        if self.jumped_to.borrow().is_empty() {
+            return None;
+        }
+        let landed = self.jumped(path)?;
+        let led = self.jumped_to.borrow();
+        let place = led
+            .iter()
+            .rev()
+            .find(|place| place.shown() == &path[..landed])?;
+        Some(place.clone().followed_by(&path[landed..]))
+    }
+    /// A walk of the call is at `path`, `landed` of it a magic link's target.
+    fn jumps_to(&self, path: &Route, landed: Option<usize>) {
+        if let Some(landed) = landed.filter(|_| path.keeps_start()) {
+            self.jumped_to.borrow_mut().push(path.prefix(landed));
+        }
+        self.jumps.borrow_mut().push((path.to_vec(), landed));
     }
     /// How many links the walk to `path`, as the current call read it,
     /// followed on the way through `/proc` and `/dev`: 0 when it went
@@ -1667,6 +1741,7 @@ impl Files {
     /// Forgets the paths the last call read ([`Self::jumped`]).
     pub(crate) fn call_begins(&mut self) {
         self.jumps.get_mut().clear();
+        self.jumped_to.get_mut().clear();
         self.led.get_mut().clear();
         self.link_counts.get_mut().clear();
         self.starts = Starts {
@@ -1685,6 +1760,7 @@ impl Files {
     pub(crate) fn request_begins(&mut self) -> CallWalks {
         let aside = CallWalks {
             jumps: self.jumps.take(),
+            jumped_to: self.jumped_to.take(),
             link_counts: self.link_counts.take(),
             led: self.led.take(),
             starts: std::mem::take(&mut self.starts),
@@ -1695,6 +1771,7 @@ impl Files {
     /// The request ended: the call goes on with its own paths.
     pub(crate) fn request_ends(&mut self, aside: CallWalks) {
         *self.jumps.get_mut() = aside.jumps;
+        *self.jumped_to.get_mut() = aside.jumped_to;
         *self.link_counts.get_mut() = aside.link_counts;
         *self.led.get_mut() = aside.led;
         self.starts = aside.starts;
@@ -1818,14 +1895,14 @@ impl Files {
             return Err(Errno::ENOTDIR);
         }
         let _entering = self.entering();
-        self.change_directory(path);
+        self.change_directory(Route::from_root(path));
         Ok(())
     }
     /// Makes the directory at `path` the working directory, holding its
     /// file instead of the last one (`set_fs_pwd`): out of the mount the
     /// last one or the root left if it is under that one ([`Left`]), as
     /// a walk from there stays on that mount.
-    fn change_directory(&self, path: Vec<u8>) {
+    fn change_directory(&self, path: Route) {
         self.change_directory_out(path, None, None);
     }
     /// [`Self::change_directory`], or with `out` given, `fchdir`'s to the
@@ -1834,9 +1911,11 @@ impl Files {
     /// dentry and not the path. One that did not stays out only under a
     /// root that left a mount. It is on the mount of unique ID `on`, the
     /// descriptor's, if given, else on the one that is there now.
-    fn change_directory_out(&self, path: Vec<u8>, out: Option<Option<Left>>, on: Option<u64>) {
-        let home = self.caches.hold(&**self.fs().whole(), &path);
-        let mount = on.or_else(|| self.machine_fs().mount_unique(&path));
+    fn change_directory_out(&self, path: Route, out: Option<Option<Left>>, on: Option<u64>) {
+        let home = self.caches.hold(&*self.fs().at(&path), &path);
+        let machine = Walks::new(self.machine_fs());
+        let mount = on.or_else(|| machine.held_mount(&path, true).map(|on| on.unique()));
+        let path = path.into_shown();
         let root = self.root();
         let mut locked = self.fs_struct();
         let fs = &mut *locked;
@@ -1862,7 +1941,7 @@ impl Files {
     /// ([`Self::set_cwd_task`]), as `chdir` and `fchdir` do.
     fn enter_directory(
         &self,
-        path: Vec<u8>,
+        path: Route,
         out: Option<Option<Left>>,
         on: Option<u64>,
         task: Option<crate::proc::Held>,
@@ -1919,7 +1998,8 @@ impl Files {
         if cwd.removed {
             return Err(Errno::ENOENT);
         }
-        Ok((Route::from_root(cwd.path), cwd.on))
+        let on = cwd.on;
+        Ok((self.cwd_start(cwd), on))
     }
     /// Whether a walk from `dir`, a descriptor or `AT_FDCWD`, starts elsewhere
     /// than in the directory that is held as it: a relative path from there is
@@ -1946,23 +2026,23 @@ impl Files {
     )]
     pub(crate) fn start_lost(&self, dir: u64) -> bool {
         // One that left its mount goes by its path too, for a plain name.
-        let (held, base) = match self.walk_from(dir) {
+        let (held, start) = match self.walk_from(dir) {
             Ok(WalkFrom::Cwd(cwd)) => {
                 let held = self.fs_holds().home.as_ref().map(|home| home.key());
-                (held, cwd.path)
+                (held, self.cwd_start(*cwd))
             }
             Ok(WalkFrom::Descriptor(d)) => {
                 let held = (d.file.stat().ok())
                     .filter(|stat| stat.mode & 0o170_000 == 0o040_000)
                     .and_then(|stat| Some((d.file.mount_device()?, stat.inode)));
-                (held, walk_base(&d))
+                (held, walk_start_of(&self.fs(), &d, walk_base(&d)))
             }
             Err(_) => return false,
         };
         let Some(held) = held else {
             return false;
         };
-        let found = self.fs().metadata_on(&Route::from_root(base), true);
+        let found = self.fs().metadata_on(&start, true);
         !found.is_ok_and(|(stat, device)| (device, stat.inode) == held)
     }
     /// The file the working directory holds.
@@ -2917,6 +2997,9 @@ impl Files {
             if root_left.is_some() {
                 walk_out(&*self.machine_fs(), root, root, &p, true)?;
             }
+            if let Some(place) = self.jumped_below(&p) {
+                return Ok(place);
+            }
             let at = self.root_place();
             if root == b"/" && !at.keeps_start() {
                 return Ok(Route::from_root(p));
@@ -2930,7 +3013,7 @@ impl Files {
         }
         let base = match from.ok_or(Errno::ENOENT)? {
             WalkFrom::Cwd(place) => {
-                let cwd = place.path;
+                let cwd = &place.path[..];
                 // A removed one has no name in it any more. What goes up from
                 // it goes by its path.
                 if place.removed
@@ -2941,11 +3024,10 @@ impl Files {
                     return Err(Errno::ENOENT);
                 }
                 if place.task.as_ref().is_some_and(crate::proc::Held::gone) {
-                    walk_gone_or(place.task.as_ref(), &cwd, &p, cwd == root, named)?;
+                    walk_gone_or(place.task.as_ref(), cwd, &p, cwd == root, named)?;
                 }
                 if let Some(out) = &place.left {
-                    if let OutWalk::Leaves(p) =
-                        walk_out(&*self.machine_fs(), root, &cwd, &p, false)?
+                    if let OutWalk::Leaves(p) = walk_out(&*self.machine_fs(), root, cwd, &p, false)?
                     {
                         return self.joined_from(root, None, p);
                     }
@@ -2954,7 +3036,7 @@ impl Files {
                     let from_root = root_left
                         .as_ref()
                         .is_some_and(|left| left.point == out.point)
-                        && below(&cwd, root).is_some();
+                        && below(cwd, root).is_some();
                     if !from_root {
                         crate::page_cache::walking_from_out(Some(crate::page_cache::OutStart {
                             from: cwd.to_vec(),
@@ -2963,7 +3045,7 @@ impl Files {
                         }));
                     }
                 }
-                Route::from_root(cwd)
+                self.cwd_start(*place)
             }
             WalkFrom::Descriptor(d) => {
                 // A directory of a task that is gone is one still, though its
@@ -3001,10 +3083,18 @@ impl Files {
                         root: mount_root,
                     }));
                 }
-                Route::from_root(base)
+                walk_start_of(&self.fs(), &d, base)
             }
         };
         Ok(base.join(&p))
+    }
+    /// Where the working directory of one moment is: below what covers it since
+    /// on the mount it is on.
+    fn cwd_start(&self, cwd: Cwd) -> Route {
+        let held = || self.fs_holds().home.as_ref().map(|home| home.key());
+        let fs = self.fs();
+        let below = cwd.on.and_then(|on| covered(&fs, on, &cwd.path, held));
+        below.unwrap_or_else(|| Route::from_root(cwd.path))
     }
     /// The file a core dump goes to: `core` in the working directory, made
     /// afresh with mode 0600 less the umask, as Linux's `do_coredump` removes
@@ -3059,7 +3149,7 @@ impl Files {
         self.fs_struct().failfs.root = false;
         self.put_root_pin(None);
         self.fs_struct().left.root = None;
-        self.change_directory(b"/".to_vec());
+        self.change_directory(Route::from_root("/"));
         self.set_cwd_task(None);
         self.set_root_task(None);
     }
@@ -3408,7 +3498,7 @@ fn through_links_of(c: &Context<'_>, mut p: Route) -> Result<Route, Errno> {
     // The links followed on the way, as Linux counts each one.
     let mut links = 0;
     let done = |p: Route, landed: Option<usize>, links: usize| {
-        c.files.jumps.borrow_mut().push((p.to_vec(), landed));
+        c.files.jumps_to(&p, landed);
         c.files.used_links(&p, links);
         Ok(p)
     };
@@ -3556,6 +3646,62 @@ fn walk_base(d: &Descriptor) -> Vec<u8> {
         .or_else(|| d.file.guest_path_hint())
         .unwrap_or_else(|| d.path.clone())
 }
+/// Where the directory of `d` is for a walk from it: at `base`
+/// ([`walk_base`]), below what covers it since on the mount it was opened on.
+fn walk_start_of<F: OfFiles>(fs: &Walks<F>, d: &Descriptor, base: Vec<u8>) -> Route {
+    let held = || Some((d.file.mount_device()?, d.file.stat().ok()?.inode));
+    let below = opened_on(d).and_then(|on| covered(fs, on, &base, held));
+    below.unwrap_or_else(|| Route::from_root(base))
+}
+/// The place of the file of `d` at the path it was opened by: below what covers
+/// that since on its mount.
+fn descriptor_at(files: &Files, d: &Descriptor) -> Route {
+    let held = || Some((d.file.mount_device()?, d.file.stat().ok()?.inode));
+    let below = opened_on(d).and_then(|on| covered_file(&files.fs(), on, &d.path, held));
+    below.unwrap_or_else(|| Route::from_root(&d.path[..]))
+}
+/// The unique ID of the mount that the file of `d` was opened on, which it is on
+/// wherever that mount is now.
+fn opened_on(d: &Descriptor) -> Option<u64> {
+    let place = d.file.mount_place()?;
+    let dentry = place.downcast_ref::<crate::page_cache::Dentry>()?;
+    Some(dentry.mount.unique())
+}
+/// The directory at the resolved path `path` on the mount of unique ID `on`, which
+/// another mount covers since, as the start of a walk, where the file `held` names
+/// is there: its device and its inode. None where no mount covers it, and where
+/// another file has the path by now.
+fn covered<F: OfFiles>(
+    fs: &Walks<F>,
+    on: u64,
+    path: &[u8],
+    held: impl FnOnce() -> Option<(u64, u64)>,
+) -> Option<Route> {
+    let place = fs.covered(on, &paludarium_vfs::normalize_path(path).ok()?)?;
+    leads_to(fs, &place, held()?).then_some(place)
+}
+/// [`covered`] of a file as a name in the directory that holds it, where that is
+/// covered too: whoever watches that directory hears of the file.
+fn covered_file<F: OfFiles>(
+    fs: &Walks<F>,
+    on: u64,
+    path: &[u8],
+    held: impl FnOnce() -> Option<(u64, u64)>,
+) -> Option<Route> {
+    let path = &paludarium_vfs::normalize_path(path).ok()?;
+    let own = fs.covered(on, path)?;
+    let held = held()?;
+    let end = path.iter().rposition(|&b| b == b'/')?;
+    let holder = fs.covered(on, &path[..end.max(1)]);
+    let named = holder.map(|holder| holder.join(&path[end + 1..]));
+    let places = named.into_iter().chain([own]);
+    places.into_iter().find(|place| leads_to(fs, place, held))
+}
+/// Whether the file at `place`, no link followed, is the one of `held`.
+fn leads_to<F: OfFiles>(fs: &Walks<F>, place: &Route, held: (u64, u64)) -> bool {
+    let found = fs.metadata_on(place, false);
+    found.is_ok_and(|(stat, device)| (device, stat.inode) == held)
+}
 /// The path a walk that follows a link in `/proc` to `target` goes on
 /// at: none for failfs's root, which refuses the jump (`EOPNOTSUPP`, its
 /// `d_weak_revalidate`).
@@ -3564,6 +3710,20 @@ fn jumped_to(target: Vec<u8>) -> Result<Route, Errno> {
         return Err(Errno::EOPNOTSUPP);
     }
     Ok(Route::from_root(target))
+}
+/// Where the `cwd`, `root` or `exe` link of this process's own leads, whose text
+/// is `target`: the working directory and the root on their mounts, whatever
+/// covers them since.
+fn own_led(c: &Context<'_>, entry: crate::proc::OwnEntry, target: Vec<u8>) -> Result<Route, Errno> {
+    let led = jumped_to(target)?;
+    let place = match entry {
+        // One that was removed too, by its path.
+        crate::proc::OwnEntry::Cwd => c.files.cwd_start(c.files.current_cwd()),
+        crate::proc::OwnEntry::Root => c.files.root_place(),
+        _ => return Ok(led),
+    };
+    // Another thread may have changed either since its text was read.
+    Ok(if place == led.shown() { place } else { led })
 }
 /// Whether `path` is a link of a process that leads to a file of whatever
 /// file system by no descriptor: `cwd`, `root` or one of `map_files`.
@@ -3596,7 +3756,7 @@ fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Route, Er
             Some(if entry == crate::proc::OwnEntry::Exe {
                 Err(ENOTDIR)
             } else {
-                jumped_to(target)
+                own_led(c, entry, target)
             })
         }
         _ => {
@@ -3619,7 +3779,7 @@ fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Route, Er
                     if task_path.entry == crate::proc::TaskEntry::Exe {
                         return Err(ENOTDIR);
                     }
-                    jumped_to(target)
+                    jumped_to(target).map(|led| tasks::place(c, &task, task_path.entry, led))
                 })()),
                 _ => None,
             }
@@ -5601,7 +5761,7 @@ pub(crate) fn marked(
         let device = descriptor_device(c, &d);
         let mount = d.file.mount_held();
         let found = (stat, device, descriptor_kind(c, &d)?);
-        let path = Route::from_root(d.path.clone());
+        let path = descriptor_at(c.files, &d);
         (found, path, mount, Asked::of(d))
     } else {
         let (p, _) = looked_up(c, dir, ptr, follow || directory)?;
@@ -5611,7 +5771,7 @@ pub(crate) fn marked(
         }
         match &asked.held {
             Some(d) => {
-                let path = Route::from_root(d.path.clone());
+                let path = descriptor_at(c.files, &d);
                 (found, path, d.file.mount_held(), asked)
             }
             None => (found, p, None, asked),
@@ -5673,11 +5833,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
             (named(c, &cwd, true)?.0, cwd, true)
         } else {
             let d = *c.files.starting_descriptor(dir)?;
-            let found = (
-                descriptor_stat(c, &d)?,
-                Route::from_root(&d.path[..]),
-                false,
-            );
+            let found = (descriptor_stat(c, &d)?, descriptor_at(c.files, &d), false);
             held = Some(d);
             found
         }
@@ -5763,7 +5919,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
                 };
                 mount_says(c.files, &mounted_at, ST_NOEXEC)
             }
-            Some(d) => runs_nothing(c.files, &*d.file, &Route::from_root(&d.path[..])),
+            Some(d) => runs_nothing(c.files, &*d.file, &descriptor_at(c.files, &d)),
             // Not `/proc`'s, which runs nothing.
             None if unmounted => false,
             None => mount_says(c.files, &at, ST_NOEXEC),
@@ -6030,8 +6186,8 @@ fn own_file_system(c: &Context<'_>, d: &Descriptor, mounted: bool, mode: u32) ->
 fn unheld_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host::FsStats, Errno> {
     let device = descriptor_device(c, d);
     let fs = c.files.fs();
-    if fs.device(&Route::from_root(&d.path[..])) == device
-        && let Ok(stats) = fs.statfs(&Route::from_root(&d.path[..]))
+    if fs.device(&descriptor_at(c.files, &d)) == device
+        && let Ok(stats) = fs.statfs(&descriptor_at(c.files, &d))
     {
         return Ok(stats);
     }
@@ -6155,7 +6311,7 @@ fn descriptor_statfs_flags(
     }
     match d.file.mount_statfs() {
         Some((stats, flags)) if stats.is_some() || !generated(&d.path) => flags,
-        _ => mount_statfs_flags(c, stats, &Route::from_root(&d.path[..]), true),
+        _ => mount_statfs_flags(c, stats, &descriptor_at(c.files, &d), true),
     }
 }
 /// Linux's 120-byte `struct statfs` of the file system on `device`, with
@@ -6411,9 +6567,9 @@ fn set_descriptor_times(
     if let Some(inode) = d.file.as_any().and_then(crate::proc::task_inode) {
         return inode.change_mtime(mtime);
     }
-    if fifo_named(c, &*d.file, &Route::from_root(&d.path[..]), stat) {
+    if fifo_named(c, &*d.file, &descriptor_at(c.files, &d), stat) {
         c.files.fs().allowed_by(writes).set_times(
-            &Route::from_root(&d.path[..]),
+            &descriptor_at(c.files, &d),
             false,
             atime,
             mtime,
@@ -6502,7 +6658,7 @@ fn mode_after_chown(mode: u32, keeps_sgid: bool) -> Option<u32> {
 }
 /// `fchown(fd, owner, group)` of the descriptor `d`.
 fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64, Errno> {
-    let (file, path) = (&d.file, &Route::from_root(&d.path[..]));
+    let (file, path) = (&d.file, &descriptor_at(c.files, &d));
     if crate::proc_nodes::kept(path, true) {
         let (uid, gid) = owner_ids(c, uid, gid)?;
         return change_generated_file(c, path, false, Some(d), Change::Owner(uid, gid));
@@ -6612,7 +6768,7 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             }
             let mode = crate::permissions::chmod(&c.process.credentials, &stat, a[2] as u32)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d.file, &Route::from_root(&d.path[..]));
+            fifo_node_takes_attributes(c, &d.file, &descriptor_at(c.files, &d));
             return Ok(0);
         }
         let cwd = c.files.cwd_reached()?;
@@ -6721,7 +6877,8 @@ fn link_unnamed(
 ) -> Result<u64, Errno> {
     crate::permissions::want_write_new(c.files, new_dir, new_raw, false)?;
     let fs = c.files.fs();
-    if fs.mount_id(&Route::from_root(&d.path[..]).parent()) != fs.mount_id(&new.parent()) {
+    let on = (d.file.mount_held()).unwrap_or_else(|| mount_of_name(c, &descriptor_at(c.files, d)));
+    if on != fs.mount_id(&new.parent()) {
         return Err(EXDEV);
     }
     let name = &new.prefix(crate::permissions::trimmed(new).len());
@@ -6741,7 +6898,7 @@ fn link_unnamed(
         let last = name.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
         let named = above.ok_or(Errno::ENOENT)?.join(&name[last..]);
         // The file itself has no name there, which another may have.
-        let old = Route::from_root(&d.path[..]);
+        let old = descriptor_at(c.files, &d);
         let itself = (descriptor_device(c, d), stat.inode);
         let object = |p: &Route| (*p == old).then_some(itself).or_else(|| identity(c, p));
         let link = crate::landlock::Move::Link;
@@ -6898,7 +7055,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                     .is_none_or(|v| !v.is::<crate::memfd::Memfd>());
             let on = || {
                 (d.file.mount_held())
-                    .unwrap_or_else(|| mount_of_name(c, &Route::from_root(&d.path[..])))
+                    .unwrap_or_else(|| mount_of_name(c, &descriptor_at(c.files, &d)))
             };
             let new_name = &new.prefix(crate::permissions::trimmed(&new).len());
             if named && on() == mount_of_name(c, new_name) {
@@ -7062,7 +7219,7 @@ fn directory_entries(
                 .ok_or(Errno::ENOENT)?
                 .entries(crate::devices::directory_stat().inode)
         }
-        _ => c.files.fs().read_dir(&Route::from_root(&d.path[..]))?,
+        _ => c.files.fs().read_dir(&descriptor_at(c.files, &d))?,
     };
     // Asked for with the first entry, which the last call has none of.
     let numbers = std::cell::OnceCell::new();
@@ -7239,7 +7396,7 @@ fn chmod_followed(
             let _writes = crate::permissions::want_write_opened(c.files, &d)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d.file, &Route::from_root(&d.path[..]));
+            fifo_node_takes_attributes(c, &d.file, &descriptor_at(c.files, &d));
             Ok(0)
         }
     }
@@ -10750,8 +10907,8 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     device,
                     descriptor_block_size(c, &d),
                     d.file.with_attributes(noop).is_ok(),
-                    Route::from_root(&d.path[..]),
-                    Route::from_root(&d.path[..]),
+                    descriptor_at(c.files, &d),
+                    descriptor_at(c.files, &d),
                     on_tmpfs,
                 )
             }
@@ -10964,7 +11121,7 @@ fn name_to_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 d.file.stat()?,
                 descriptor_device(c, &d),
                 descriptor_kind(c, &d)?,
-                Route::from_root(&d.path[..]),
+                descriptor_at(c.files, &d),
             )
         }
     } else {
@@ -12517,7 +12674,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 {
                     enter_own(d);
                     confined(c)?;
-                    let path = Route::from_root(&d.path[..]);
+                    let path = descriptor_at(c.files, &d);
                     let changed = change_generated_file(c, &path, false, Some(d), Change::Size);
                     return truncate_generated(c, &path, Some(d), a[1], changed);
                 }
@@ -12680,7 +12837,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 end.permission(c, &inode, crate::permissions::MAY_EXEC)?;
                 c.files
-                    .enter_directory(end.path, None, None, Some(end.task));
+                    .enter_directory(Route::from_root(end.path), None, None, Some(end.task));
                 return Ok(0);
             }
             // The mount the descriptor `fchdir` takes left, if it did.
@@ -12720,7 +12877,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let p = p.prefix(crate::permissions::trimmed(&p).len().max(1));
             // By way of `self`, the directory of the process that walks
             // it, which a child's working directory stays too.
-            let p = own_proc(c, &p);
+            let p = numbered(c, &p).map_or(p, Route::from_root);
             // The root keeps its own task, which may be gone and its ID
             // handed out again.
             let task = if p == c.files.root() {
@@ -12912,7 +13069,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             let others = c.files.renaming(&old, &new, flags == 2);
             let replaced = if flags & 2 == 0 {
-                c.files.namespaced().mounts_replaced(&old, &new)
+                mounts_replaced(c, &old, &new)
             } else {
                 Vec::new()
             };
@@ -13048,7 +13205,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             let caches = Arc::clone(&c.files.caches);
             let moving = caches.moving_paths();
-            let on = c.files.namespaced().mounts_elsewhere(&p);
+            let on = c.files.namespaced().starting_in(&p).mounts_elsewhere(&p);
             let removed = if dir { c.files.directory_key(&p) } else { None };
             c.files.fs().unlink(&p, dir)?;
             c.files.directory_removed(removed);
@@ -13174,7 +13331,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[1] as u32)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d.file, &Route::from_root(&d.path[..]));
+            fifo_node_takes_attributes(c, &d.file, &descriptor_at(c.files, &d));
             Ok(0)
         }
         452 => fchmodat2(c, a),
@@ -17703,7 +17860,8 @@ fn open_path(
             // which O_NOFOLLOW does not follow; the last three's are
             // relative to /proc.
             let led = target?;
-            let mut target = jumped_to(led.clone())?;
+            let target = jumped_to(led.clone())?;
+            let mut target = tasks::place(c, &task, path.entry, target);
             if intent.refuses_link() {
                 return Err(Errno(40)); // ELOOP
             }
@@ -17829,7 +17987,7 @@ fn open_path(
                 crate::proc::OwnEntry::Root => c.files.view().on_mount_at(true, &target),
                 _ => None,
             };
-            return open_jumped(c, (jumped_to(target)?, on), flags, mode);
+            return open_jumped(c, (own_led(c, entry, target)?, on), flags, mode);
         }
         let number = owner.number;
         let own_directory = |stat| FileStat {
@@ -18388,7 +18546,7 @@ fn left_behind(c: &Context<'_>, d: &Descriptor) -> Option<crate::proc::TaskPath>
         }
         let there = task_path(c, &d.path).is_some_and(|path| tasks::there(c, &path))
             || own_entry(c, &d.path).is_some();
-        let same = || match stat(&Route::from_root(&d.path[..])) {
+        let same = || match stat(&descriptor_at(c.files, &d)) {
             Ok(Some((now, ..))) => d.file.stat().is_ok_and(|stat| stat.inode == now.inode),
             // Hidden from the caller, among others.
             _ => true,
@@ -18581,7 +18739,7 @@ fn reopened_descriptor(
         }
         _ if d.path.is_empty() => Err(ENXIO),
         _ if generated(&d.path) => {
-            let opened = open_path(c, &Route::from_root(&d.path[..]), flags, mode.into())?;
+            let opened = open_path(c, &descriptor_at(c.files, &d), flags, mode.into())?;
             if of_proc {
                 landlock_reopened(c, h, &d, &stat, flags)?;
             }
@@ -18653,7 +18811,7 @@ fn emptying(
     c: &mut Context<'_>,
     flags: u32,
     open: impl FnOnce(&mut Context<'_>) -> Result<Arc<dyn FileHandle>, Errno>,
-    path: Option<&[u8]>,
+    path: Option<&Route>,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
     const O_TRUNC: u32 = 0o1000;
     if flags & (O_TRUNC | O_PATH) != O_TRUNC {
@@ -18670,11 +18828,8 @@ fn emptying(
     let file = file?;
     match path {
         Some(path) => {
-            let fs = c.files.fs();
-            c.files
-                .caches
-                .notify
-                .changed(&**fs.whole(), path, true, told);
+            let fs = c.files.fs().at(path);
+            c.files.caches.notify.changed(&*fs, path, true, told);
         }
         None => file.notify_change(told),
     }
@@ -19274,7 +19429,7 @@ pub(crate) fn rule_object(
     // The file the descriptor holds, as `fstat` names it, wherever it is
     // now; a file of /proc or /dev by its path, which nothing renames.
     let object = if generated(&d.path) {
-        identity(c, &Route::from_root(&d.path[..])).ok_or(Errno(77))?
+        identity(c, &descriptor_at(c.files, &d)).ok_or(Errno(77))?
     } else {
         (descriptor_device(c, &d), stat.inode)
     };
@@ -19821,9 +19976,12 @@ fn current_path_in<F: OfFiles>(fs: &Walks<F>, d: &Descriptor, inode: u64) -> Opt
         };
         (now.inode == inode).then_some(path)
     };
-    d.file
-        .guest_path_hint()
-        .and_then(|p| names(&p))
+    let hint = d.file.guest_path_hint();
+    let held = || Some((d.file.mount_device()?, inode));
+    let below =
+        opened_on(d).and_then(|on| covered_file(fs, on, hint.as_ref().unwrap_or(&d.path), held));
+    below
+        .or_else(|| hint.and_then(|p| names(&p)))
         .or_else(|| names(&d.path))
 }
 /// [`current_path_in`] where that name leads to the descriptor's own file,
@@ -20031,7 +20189,7 @@ fn descriptor_entered(c: &Context<'_>, d: Descriptor) -> Result<(Route, FileStat
     }
     let made = if Generated::of(&d.path).kernels() {
         crate::proc::by_open_file(held_inode(&d), || {
-            generated_stat(c, &Route::from_root(&d.path[..]), true)
+            generated_stat(c, &descriptor_at(c.files, &d), true)
         })?
     } else {
         None
@@ -20125,7 +20283,7 @@ fn descriptor_named(
         return Ok((Followed::File(d), None));
     }
     if generated(&d.path) {
-        let path = Route::from_root(&d.path[..]);
+        let path = descriptor_at(files, &d);
         let follow = true;
         return Ok((Followed::Path { path, follow }, None));
     }
@@ -21276,30 +21434,71 @@ fn under(at: &[u8], rest: &[u8]) -> Vec<u8> {
 pub(crate) struct Renaming {
     views: Vec<(FilesView, Vec<Move>)>,
 }
-/// A path, from the machine's root, that a rename moves, and what a mount
-/// shows of where to.
-type Move = (Vec<u8>, paludarium_vfs::Shown);
-/// Moves `path`, a working directory or a root, as the first of `moves`
+/// The mounts that a rename of `old` to `new` takes away with the file there
+/// ([`paludarium_vfs::NamespacedFs::mounts_replaced`]).
+fn mounts_replaced(
+    c: &Context<'_>,
+    old: &Route,
+    new: &Route,
+) -> Vec<(paludarium_vfs::NamespacedFs, u64)> {
+    let there = c.files.namespaced();
+    if !old.keeps_start() && !new.keeps_start() {
+        return there.mounts_replaced(old, new);
+    }
+    let on = there.starting_in(new).mounts_elsewhere(new);
+    let one_file = || c.files.key_of(old) == c.files.key_of(new);
+    if on.is_empty() || one_file() {
+        Vec::new()
+    } else {
+        on
+    }
+}
+/// A path that a rename moves.
+#[derive(Clone)]
+struct Move {
+    /// From the machine's root.
+    from: Vec<u8>,
+    /// What the mount that shows it shows of where to.
+    to: paludarium_vfs::Shown,
+    /// That mount and those on it: none where that is not known.
+    mounts: Option<paludarium_vfs::Along>,
+    /// Whether the path leads to the file that moves, and not to one of a mount
+    /// on top.
+    visible: bool,
+}
+impl Move {
+    /// Whether a directory on the mount `on` that has the path goes along, as a
+    /// directory of the same path on another mount, covered or on top, does not:
+    /// by what the path leads to where its mount is not known.
+    fn takes(&self, on: Option<u64>) -> bool {
+        match &self.mounts {
+            Some(mounts) if on.is_some() => mounts.takes(on),
+            _ => self.visible,
+        }
+    }
+}
+/// Moves `path`, a working directory or a root on the mount `on`, as the first of `moves`
 /// under which it is takes it, into or out of the mount it was entered
 /// through as `left` says: out of it once it is not under its root, where
 /// another mount shows it, and back at the mount once a rename brings it
 /// under that root again. `false` if no move takes it.
-fn follow(path: &mut Vec<u8>, left: &mut Option<Left>, moves: &[Move]) -> bool {
+fn follow(path: &mut Vec<u8>, on: Option<u64>, left: &mut Option<Left>, moves: &[Move]) -> bool {
     use paludarium_vfs::Shown;
     // Where another mount shows the root of the mount it left goes along.
     if let Some(Left {
         root: Some(root), ..
     }) = left
-        && let Some(new) = moves.iter().find_map(|(from, to)| match to {
-            Shown::At(to) => Some(under(to, below(root, from)?)),
-            Shown::Out(_) => None,
+        && let Some(new) = moves.iter().find_map(|taken| match &taken.to {
+            Shown::At(to) if taken.visible => Some(under(to, below(root, &taken.from)?)),
+            _ => None,
         })
     {
         *root = new;
     }
     let Some((rest, to)) = moves
         .iter()
-        .find_map(|(from, to)| Some((below(path, from)?.to_vec(), to)))
+        .filter(|taken| taken.takes(on))
+        .find_map(|taken| Some((below(path, &taken.from)?.to_vec(), &taken.to)))
     else {
         return false;
     };
@@ -21351,12 +21550,13 @@ impl Renaming {
             // What has the path of a removed one is another directory: only
             // those above it take it along.
             let there: Vec<Move> = (moves.iter())
-                .filter(|(from, _)| !fs.removed || *from != fs.cwd)
+                .filter(|taken| !fs.removed || taken.from != fs.cwd)
                 .cloned()
                 .collect();
-            follow(&mut fs.cwd, &mut fs.left.cwd, &there);
+            let (root_on, cwd_on) = (fs.on.root, fs.on.cwd);
+            follow(&mut fs.cwd, cwd_on, &mut fs.left.cwd, &there);
             let mut at = (fs.root.as_ref()).map_or_else(|| b"/".to_vec(), |root| root.path.clone());
-            if !follow(&mut at, &mut fs.left.root, moves) {
+            if !follow(&mut at, root_on, &mut fs.left.root, moves) {
                 continue;
             }
             // A rename leaves it on its mount, whatever covers that, unless it
@@ -22097,7 +22297,7 @@ fn descriptor_stat(c: &Context<'_>, d: &Descriptor) -> Result<FileStat, Errno> {
 /// The change `change` of the file `d` holds when it is one of `/proc`'s own
 /// that keeps it: that of its path.
 fn change_open(c: &Context<'_>, d: &Descriptor, change: Change) -> Option<Result<u64, Errno>> {
-    let path = &Route::from_root(&d.path[..]);
+    let path = &descriptor_at(c.files, &d);
     let keeps = match change {
         Change::Times { .. } => crate::proc_nodes::times_kept(path, true),
         _ => crate::proc_nodes::kept(path, true),
@@ -22374,7 +22574,7 @@ fn other_generated_stat(
         return Some((crate::proc::root_stat(), device(c, path), SMALL_BLOCK_SIZE));
     }
     let entry = own_entry(c, path)?;
-    if let Some(target) = own_link(c, entry).map(Route::from_root) {
+    if let Some(target) = own_link(c, entry) {
         if follow {
             if let Ok(Some(d)) = linked_descriptor(c, path) {
                 return Some((
@@ -22383,6 +22583,7 @@ fn other_generated_stat(
                     descriptor_block_size(c, &d),
                 ));
             }
+            let target = own_led(c, entry, target).ok()?;
             let stat = c.files.fs().metadata(&target, true).ok()?;
             return Some((stat, device(c, &target), BLOCK_SIZE));
         }

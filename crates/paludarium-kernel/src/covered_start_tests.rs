@@ -106,7 +106,7 @@ fn a_covered_start_of_a_walk_is_told() {
         let (mut e, fd) = covered(bind);
         assert_eq!(
             (told(&mut e, fd), told(&mut e, CWD)),
-            ((true, 5), (true, 5)),
+            ((false, 3), (false, 3)),
             "{bind}"
         );
     }
@@ -117,7 +117,7 @@ fn a_covered_start_of_a_walk_is_told() {
     mount(&mut e, "/tmp/t/other", "/tmp/t/dir");
     assert_eq!(
         (told(&mut e, sub), told(&mut e, CWD)),
-        ((true, 5), (true, 5))
+        ((false, 3), (false, 3))
     );
     // One opened by a `.` at its end, or through a link.
     let (mut e, _) = uncovered();
@@ -128,13 +128,13 @@ fn a_covered_start_of_a_walk_is_told() {
     mount(&mut e, "/tmp/t/other", "/tmp/t/dir");
     assert_eq!(
         (told(&mut e, plain), told(&mut e, by_link)),
-        ((true, 5), (true, 5))
+        ((false, 3), (false, 3))
     );
     // One opened by a `..`: its path leads to the cover as the others' do.
     let (mut e, _) = uncovered();
     let back = open(&mut e, CWD, "/tmp/t/dir/sub/..", DIRECTORY) as u64;
     mount(&mut e, "/tmp/t/other", "/tmp/t/dir");
-    assert_eq!(told(&mut e, back), (true, 5));
+    assert_eq!(told(&mut e, back), (false, 3));
     // A cover that is moved away covers no more, and one moved there does.
     let (mut e, fd) = covered(false);
     assert_eq!(on(&mut e, 83, "/tmp/t/away"), 0);
@@ -143,21 +143,22 @@ fn a_covered_start_of_a_walk_is_told() {
     // The working directory's path goes with the mount that was on it.
     assert_eq!(
         (told(&mut e, fd), told(&mut e, CWD)),
-        ((false, 3), (true, 5))
+        ((false, 3), (false, 3))
     );
     let (from, to) = (e.put(0, "/tmp/t/away"), e.put(1, "/tmp/t/dir"));
     assert_eq!(e.call(165, [from, to, 0, 8192, 0]), 0);
     assert_eq!(
         (told(&mut e, fd), told(&mut e, CWD)),
-        ((true, 5), (true, 5))
+        ((false, 3), (false, 3))
     );
-    // A mount made in another mount namespace, whose mounts are others.
+    // A mount made in another mount namespace, whose mounts are others:
+    // the working directory is on the copy of its own, the descriptor on none here.
     let (mut e, fd) = uncovered();
     assert_eq!(e.call(272, [0x2_0000, 0, 0, 0, 0]), 0);
     mount(&mut e, "/tmp/t/other", "/tmp/t/dir");
     assert_eq!(
         (told(&mut e, fd), told(&mut e, CWD)),
-        ((true, 5), (true, 5))
+        ((true, 5), (false, 3))
     );
     // A bind of the directory on itself shows the same files.
     let (mut e, fd) = uncovered();

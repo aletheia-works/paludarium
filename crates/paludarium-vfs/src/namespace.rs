@@ -2192,6 +2192,8 @@ struct Below {
     /// The mount's unique ID.
     on: u64,
     path: Vec<u8>,
+    /// Another directory on that mount, where the other path of a call starts.
+    other: Option<Vec<u8>>,
 }
 impl Below {
     /// What is left of `path` from the directory: none if it does not start
@@ -2202,6 +2204,20 @@ impl Below {
         }
         let rest = path.strip_prefix(&self.path[..])?;
         (rest.is_empty() || rest[0] == b'/').then_some(rest)
+    }
+    /// The one of the two directories that `path` starts in, the deeper where it
+    /// could be in both.
+    fn of(&self, path: &[u8]) -> Self {
+        let other = self.other.as_ref().map(|other| Self {
+            on: self.on,
+            path: other.clone(),
+            other: None,
+        });
+        let deeper = other.filter(|other| {
+            other.rest(path).is_some()
+                && (self.rest(path).is_none() || other.path.len() > self.path.len())
+        });
+        deeper.unwrap_or_else(|| self.clone())
     }
     fn found(&self, entries: &[Entry]) -> Option<Loc> {
         let i = (entries.iter())
@@ -2242,6 +2258,22 @@ impl NamespacedFs {
     #[must_use]
     pub fn table(&self) -> &Arc<MountTable> {
         &self.table
+    }
+    /// This one for paths into the directory of `below`.
+    fn starting(&self, below: Below) -> Self {
+        Self {
+            lower: Arc::clone(&self.lower),
+            view: Arc::clone(&self.view),
+            settled: self.settled.clone(),
+            table: Arc::clone(&self.table),
+            root: self.root.clone(),
+            root_from: self.root_from.clone(),
+            failfs: self.failfs,
+            lower_devices: self.lower_devices,
+            types: self.types.clone(),
+            below: Some(below),
+            allowed: None,
+        }
     }
     fn fast(&self) -> bool {
         self.below.is_none() && self.table.boot_only.load(Ordering::SeqCst)
@@ -2818,7 +2850,8 @@ impl NamespacedFs {
         let mut queue = Pending::new(path);
         let mut current = Self::start(entries);
         // Below what covers the directory it starts in.
-        if let Some(below) = &self.below
+        let below = self.below.as_ref().map(|below| below.of(path));
+        if let Some(below) = &below
             && let Some(rest) = below.rest(path)
         {
             current = below.found(entries).ok_or(Errno::ENOENT)?;
@@ -2886,7 +2919,7 @@ impl NamespacedFs {
                     let on = current.at;
                     current = self.cross(entries, current);
                     noted.left |= current.at != on
-                        || (self.below.as_ref())
+                        || (below.as_ref())
                             .is_some_and(|below| !within(&current.path, &below.path));
                 }
                 continue;
@@ -3572,8 +3605,9 @@ impl NamespacedFs {
     /// ([`Self::place_of`] of each): to the name as it was given where that
     /// is another spelling of the old one.
     #[must_use]
-    pub fn places_of_rename(&self, old: &[u8], new: &[u8]) -> Option<(Place, Place)> {
-        let (from, mut to) = (self.place_of(old).ok()?, self.place_of(new).ok()?);
+    pub fn places_of_rename(&self, old: &Route, new: &Route) -> Option<(Place, Place)> {
+        let place = |at: &Route| self.starting_in(at).place_of(at).ok();
+        let (from, mut to) = (place(old)?, place(new)?);
         if from.same_files(&to) {
             to.path = Self::spelled_anew(&from.path, to.path, new);
         }
@@ -5629,21 +5663,35 @@ impl FileSystem for NamespacedFs {
         let below = Below {
             on: mount.unique(),
             path: start.to_vec(),
+            other: None,
         };
         below.found(&self.table.snapshot())?;
-        Some(Arc::new(Self {
-            lower: Arc::clone(&self.lower),
-            view: Arc::clone(&self.view),
-            settled: self.settled.clone(),
-            table: Arc::clone(&self.table),
-            root: self.root.clone(),
-            root_from: self.root_from.clone(),
-            failfs: self.failfs,
-            lower_devices: self.lower_devices,
-            types: self.types.clone(),
-            below: Some(below),
-            allowed: None,
-        }))
+        Some(Arc::new(self.starting(below)))
+    }
+    fn below_either(
+        &self,
+        mount: &HeldMount,
+        [start, other]: [&[u8]; 2],
+    ) -> Option<Arc<dyn FileSystem>> {
+        let below = Below {
+            on: mount.unique(),
+            path: start.to_vec(),
+            other: Some(other.to_vec()),
+        };
+        let entries = self.table.snapshot();
+        below.found(&entries)?;
+        below.of(other).found(&entries)?;
+        Some(Arc::new(self.starting(below)))
+    }
+    fn place(&self, path: &[u8]) -> Result<Option<(HeldMount, Vec<u8>)>, Errno> {
+        let entries = self.table.snapshot();
+        let loc = self.walk(&entries, path, true, false, true)?;
+        let token = &self.entry(&entries, &loc).token;
+        let mount = HeldMount(Arc::clone(token) as Arc<dyn Pinned>);
+        Ok(Some((mount, loc.path)))
+    }
+    fn entry_place(&self, path: &[u8]) -> Option<Place> {
+        self.place_of(path).ok()
     }
     fn allowed_by(&self, writer: &MountPin) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(Self {
@@ -5964,6 +6012,24 @@ impl FileSystem for NamespacedFs {
             &self.entry(&entries, &loc).token
         };
         Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))
+    }
+    /// By the paths that the mounts are at: another one covers the place if it
+    /// is at it or at a directory above it that is on this mount.
+    fn covered(&self, on: u64, place: &[u8]) -> Option<HeldMount> {
+        if self.fast() {
+            return None;
+        }
+        let entries = self.table.snapshot();
+        let held = (entries.iter()).find(|e| e.token.unique == on && within(place, &e.point))?;
+        let over = |e: &Entry| {
+            e.token.unique != on && e.point.len() >= held.point.len() && within(place, &e.point)
+        };
+        if !entries.iter().any(over) {
+            return None;
+        }
+        let loc = crate::keeping_expiry(|| self.locate(&entries, place, true));
+        (self.entry(&entries, &loc).token.unique != on)
+            .then(|| HeldMount(Arc::clone(&held.token) as Arc<dyn Pinned>))
     }
     /// Without another walk where the path alone says which boot mount it is
     /// on ([`Self::fast_for`]): it has no link that could lead elsewhere.

@@ -3978,7 +3978,11 @@ kernel.
   its `nosuid`, `nodev`, `noexec`, `noatime`, `nodiratime`,
   `relatime` and `nosymfollow`, and tmpfs's options as Linux's `shmem_show_options` prints them. A path
   steps into the topmost mount on each directory it passes, and `..` at a
-  mount's root goes to where it is mounted; `rename` and `link` from one
+  mount's root goes to where it is mounted. A directory that something is
+  mounted on later stays itself for whoever has it: a name from its
+  descriptor or from it as the working directory, an absolute path from it
+  as the root, and a name after a link of `/proc` to it are its own files',
+  and `..` back to it is in the mount on top. `rename` and `link` from one
   mount to another are `EXDEV`. `rmdir`, `unlink` and `rename` of a mount
   point, and a rename onto one, are `EBUSY`, also through another mount of
   the file system in the same mount namespace, once the names are of the

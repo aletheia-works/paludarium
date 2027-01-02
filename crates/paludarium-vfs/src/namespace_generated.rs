@@ -1111,6 +1111,11 @@ impl NamespacedFs {
         }
         self.started_at(root, path).generated_mount_of(path, follow)
     }
+    /// The same file system for paths into where `place` starts.
+    #[must_use]
+    pub fn starting_in(&self, place: &Route) -> Self {
+        self.started_at(&Route::from_root(&self.root[..]), place)
+    }
     /// The same file system for a process whose root is the directory `root`,
     /// and for paths into where `path` starts.
     fn started_at(&self, root: &Route, path: &Route) -> Self {
@@ -1121,6 +1126,7 @@ impl NamespacedFs {
             let below = Below {
                 on: on.unique(),
                 path: path.to_vec(),
+                other: None,
             };
             below.found(&entries).map(|_| below)
         };

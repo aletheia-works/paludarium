@@ -1157,11 +1157,8 @@ impl PageCaches {
         let here = self.namespaced_of(whole);
         // Where the renamed entries are in this mount namespace, and the
         // file at each (none at a new name the rename makes).
-        let ours = here.as_ref().and_then(|namespaced| {
-            let places = namespaced
-                .place_of(&old_entry)
-                .ok()
-                .zip(namespaced.place_of(&new_entry).ok())?;
+        let ours = here.as_ref().and_then(|_| {
+            let places = fs.entry_place(&old_entry).zip(fs.entry_place(&new_entry))?;
             Some((places, key(&**fs, &old_entry)?, key(&**fs, &new_entry)))
         });
         // The entries as a namespace's mounts show the renamed files (the
@@ -1199,7 +1196,7 @@ impl PageCaches {
         let mut entries = vec![{
             let (forward, backward) = here.as_deref().map(shown).unwrap_or_default();
             let with = |leads: Vec<Lead>, at: &Vec<u8>, to: &Vec<u8>| -> Vec<Lead> {
-                let known = leads.iter().any(|lead| lead.visible && lead.at == *at);
+                let known = leads.iter().any(|lead| lead.at == *at);
                 let own = (!known).then(|| Lead {
                     at: at.clone(),
                     to: paludarium_vfs::Shown::At(to.clone()),
@@ -1308,7 +1305,7 @@ impl PageCaches {
         // Where the removed entry is in this mount namespace, and its file.
         let ours = here
             .as_ref()
-            .and_then(|namespaced| Some((namespaced.place_of(&entry).ok()?, key(&**fs, &entry)?)));
+            .and_then(|_| Some((fs.entry_place(&entry)?, key(&**fs, &entry)?)));
         // The paths at which a namespace's mounts show the removed entry.
         let shown = |theirs: &paludarium_vfs::NamespacedFs| -> Vec<Lead> {
             let Some((at, file)) = &ours else {
@@ -1329,7 +1326,7 @@ impl PageCaches {
         // bind mount) shows it.
         let mut entries = vec![{
             let leads = here.as_deref().map(shown).unwrap_or_default();
-            let known = leads.iter().any(|lead| lead.visible && lead.at == entry);
+            let known = leads.iter().any(|lead| lead.at == entry);
             let own = (!known).then(|| Lead {
                 at: entry.clone(),
                 to: paludarium_vfs::Shown::At(entry),
@@ -3097,6 +3094,19 @@ impl FileSystem for CoherentFs {
             caches: Arc::clone(&self.caches),
         }))
     }
+    fn below_either(&self, mount: &HeldMount, starts: [&[u8]; 2]) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(CoherentFs {
+            inner: self.inner.below_either(mount, starts)?,
+            whole: Arc::clone(&self.whole),
+            caches: Arc::clone(&self.caches),
+        }))
+    }
+    fn place(&self, path: &[u8]) -> Result<Option<(HeldMount, Vec<u8>)>, Errno> {
+        self.inner.place(path)
+    }
+    fn entry_place(&self, path: &[u8]) -> Option<paludarium_vfs::Place> {
+        self.inner.entry_place(path)
+    }
     fn allowed_by(&self, writer: &paludarium_vfs::MountPin) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(CoherentFs {
             inner: self.inner.allowed_by(writer)?,
@@ -3166,6 +3176,9 @@ impl FileSystem for CoherentFs {
     }
     fn held_there(&self, path: &[u8]) -> Option<paludarium_vfs::HeldMount> {
         self.inner.held_there(path)
+    }
+    fn covered(&self, on: u64, place: &[u8]) -> Option<paludarium_vfs::HeldMount> {
+        self.inner.covered(on, place)
     }
     fn mount_writer(
         &self,

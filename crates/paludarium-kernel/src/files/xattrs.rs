@@ -368,7 +368,7 @@ impl Target {
             Self::Path { path, follow, .. } => c.files.fs().with_xattrs(path, *follow, f),
             // An open FIFO is its node, while that has its name.
             Self::File { d, stat } => {
-                let path = Route::from_root(&d.path[..]);
+                let path = super::descriptor_at(c.files, d);
                 if super::fifo_named(c, &*d.file, &path, stat) {
                     c.files.fs().with_xattrs(&path, false, f)
                 } else {

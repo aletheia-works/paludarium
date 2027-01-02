@@ -525,7 +525,9 @@ impl Walk<'_, '_> {
         let path = match d.shown.clone() {
             Some(shown) => shown,
             None => match super::descriptor_place(self.c.files, d)? {
-                Some(path) => path.into_shown(),
+                Some(path) if !path.keeps_start() => path.into_shown(),
+                // Below what covers it since: these calls go by paths.
+                Some(_) => return Ok(Link::Unnamed),
                 None if held.is_none() => Vec::new(),
                 None => return Ok(Link::Unnamed),
             },
@@ -558,17 +560,18 @@ impl Walk<'_, '_> {
                     return Link::Removed(false);
                 }
                 return match super::descriptor_followed(self.c.files, d) {
-                    Ok(super::Followed::Path { path, .. }) => {
+                    Ok(super::Followed::Path { path, .. }) if !path.keeps_start() => {
                         Link::File(path.into_shown(), self.own)
                     }
                     _ => Link::Removed(false),
                 };
             }
             if held == Some(self.own)
-                && matches!(
-                    super::descriptor_followed(self.c.files, d),
-                    Ok(super::Followed::File(_))
-                )
+                && match super::descriptor_followed(self.c.files, d) {
+                    Ok(super::Followed::File(_)) => true,
+                    Ok(super::Followed::Path { path, .. }) => path.keeps_start(),
+                    Err(_) => false,
+                }
                 && !program
                     .followed()
                     .is_some_and(|(path, _)| self.fs.target(&path).is_ok_and(|at| at.root))

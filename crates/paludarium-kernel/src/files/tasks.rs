@@ -2373,6 +2373,17 @@ pub(super) fn on_mount(task: &Task, entry: TaskEntry, led: &[u8]) -> Option<u64>
         _ => None,
     }
 }
+/// Where the task's `cwd` or `root` link leads, whose text is `led`: that
+/// directory on its mount, whatever covers it since. Any other link is its text,
+/// and so is a directory on a mount that the caller's namespace has not.
+pub(super) fn place(c: &Context<'_>, task: &Task, entry: TaskEntry, led: Route) -> Route {
+    let fs = c.files.fs();
+    let below = on_mount(task, entry, &led).and_then(|on| match entry {
+        TaskEntry::Cwd => super::covered(&fs, on, &led, || task.public.files.cwd_held()),
+        _ => fs.covered(on, &led),
+    });
+    below.unwrap_or(led)
+}
 /// Whether the task's working directory, for `cwd`, or its root, for
 /// `root`, left its mount, which `readlink` then reads as `/`.
 pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {
@@ -2563,6 +2574,7 @@ pub(super) fn stat(
                 ));
             }
             let target = Route::from_root(link(task, entry).ok_or(Errno::ENOENT)??);
+            let target = place(c, task, entry, target);
             let stat = c.files.fs().metadata(&target, true)?;
             return Ok((stat, device(c, &target), BLOCK_SIZE));
         }

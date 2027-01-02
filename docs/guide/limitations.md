@@ -2420,11 +2420,10 @@ still follow 7.0 and are moving to master
   directory, or of a process's `/proc` directory once the process has ended, a
   path with `..` or a name, and one by its link in `/proc/self/fd` with a slash
   after it, is mostly `ENOENT`, where Linux goes on from the directory. From
-  the descriptor of a directory that another file system covers now, `.` and
-  any other path go on from what is at the directory's path. So they do from
-  one opened through a proc file system or a devtmpfs mounted elsewhere, or
-  through a bind mount of the kernel's `/proc` or `/dev`, once that mount was
-  taken away. From one in a proc file system that was mounted on `/proc` itself,
+  the descriptor of one opened through a proc file system or a devtmpfs
+  mounted elsewhere, or through a bind mount of the kernel's `/proc` or
+  `/dev`, `.` and any other path go on from what is at the directory's path
+  once that mount was taken away. From one in a proc file system that was mounted on `/proc` itself,
   `..` then leads out of it, to what is in `/`. And an open of `/proc` with a
   tmpfs, a sysfs or a directory mounted on it opens the kernel's own directory,
   and one of another process's `fd` directory in `/proc` with `/.` after it does
@@ -2564,11 +2563,12 @@ still follow 7.0 and are moving to master
   implemented. From a working directory outside of the process's root, a path
   that goes on after a link of `/proc` to a file outside of it too (`fd/3/.`)
   is `ENOENT`, where Linux finds the file, and `UMOUNT_NOFOLLOW` with a slash
-  after the link (`fd/3/`) still takes the link itself. After a `cwd` link to
-  a directory that a mount covers, names are those of the covering mount,
-  where Linux's are the directory's; so a program that a mount covers is not
-  bound by its `exe` link, nor is what `open_tree` copied by it attached (both
-  `ENOENT`), nor is it linked by it (`EXDEV`), where Linux does all three.
+  after the link (`fd/3/`) still takes the link itself. From a directory that a
+  mount covers, as the working directory, by its descriptor or after a link of
+  `/proc` to it, these calls take the names of the covering mount, where
+  Linux's are the directory's; so a program that a mount covers is not bound
+  by its `exe` link, nor is what `open_tree` copied by it attached (both
+  `ENOENT`), where Linux does both.
   Where the mount is on the program itself, both take the file that covers it.
   `open_tree` of an `exe` link itself (`AT_SYMLINK_NOFOLLOW` with
   `OPEN_TREE_CLONE`) is `EOPNOTSUPP` in the kernel's own `/proc`, where Linux
@@ -2738,11 +2738,11 @@ still follow 7.0 and are moving to master
   what that `--mount` covers shows the file too, where Linux shows the covered
   directory without it: the file has another device there, and one moved onto
   it there shows in the `--mount` as well. This is being implemented.
-  A name opened from a directory that something has since been mounted on
-  (`openat` with its descriptor, a relative path in it as the working
-  directory) is looked up in what covers it, where Linux opens the file of the
-  covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
-  name leads to a mount on what covers the directory. A name from a directory
+  An `openat2` with a `RESOLVE_*` flag of a name from a directory that
+  something has since been mounted on (its descriptor, or the working
+  directory) looks it up in what covers the directory, where Linux opens the
+  file of the covered one. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where
+  the name leads to a mount on what covers the directory. A name from a directory
   opened before the process took another mount namespace (`unshare`, `setns`),
   also as the working directory since `fchdir`, is looked up by its path in the
   new namespace, where Linux goes on in the mounts of the old one; so `mount`
@@ -2783,12 +2783,7 @@ still follow 7.0 and are moving to master
   A detached
   mount's open files keep working, and so does a working directory or a
   root on it, but a descriptor of a directory in it is used by its path,
-  which no longer leads there (`fchdir` to it, a lookup from it). For the
-  same reason a lookup from a working directory entered before a mount was put
-  on top of it, or from one in a mount moved beneath another
-  (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
-  finds those of the mount it entered; once `MNT_DETACH` takes the mount on
-  top away, it is on the mount it entered again, as on Linux.
+  which no longer leads there (`fchdir` to it, a lookup from it).
   `umount2`, `mount` and the calls beside them take a link in
   `/proc/<pid>/fd` by that path too: once the mount the file was opened on is
   moved or detached and another is in its place, they act on that one, where

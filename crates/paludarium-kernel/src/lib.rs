@@ -22,6 +22,8 @@ mod aux_clocks;
 mod coredump;
 #[cfg(test)]
 mod covered_start_tests;
+#[cfg(test)]
+mod covered_walk_tests;
 mod cpuinfo;
 mod cpus;
 mod credentials;

@@ -3858,12 +3858,12 @@ fn a_current_directory_out_of_its_mount_is_asked_for_by_its_link_alone() {
     }
 }
 
-/// Where a mount covers the current directory, the open is asked for what it comes
-/// to.
+/// Where a mount covers the current directory, the open by its link comes to the
+/// directory itself and is asked for that, not for what covers it.
 #[test]
-fn a_directory_that_covers_the_current_one_is_checked_itself() {
+fn a_current_directory_below_a_mount_is_checked_itself() {
     const READ_DIR: u64 = 1 << 3;
-    for (rule, allowed) in [("/m/d", 0), ("/a/d", EACCES)] {
+    for (rule, allowed) in [("/m/d", EACCES), ("/a/d", 0)] {
         let mut e = Env::new();
         e.dirs(&["/a", "/a/d", "/m"]);
         assert_eq!(e.bind("/a", "/m"), 0);

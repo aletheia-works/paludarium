@@ -295,6 +295,14 @@ impl<'a> Walks<&'a dyn FileSystem> {
 }
 /// The calls of a [`FileSystem`], each on a [`Route`].
 impl<F: OfFiles> Walks<F> {
+    /// The place at `path`, which has no symbolic link, on the mount of unique
+    /// ID `on`, where another mount covers it ([`FileSystem::covered`]): none
+    /// where its path alone leads there.
+    #[must_use]
+    pub fn covered(&self, on: u64, path: &[u8]) -> Option<Route> {
+        let mount = self.0.files().covered(on, path)?;
+        Some(Route::on(mount, path.to_vec()))
+    }
     /// `place` on the topmost of the mounts on it, for the directory a walk
     /// started in on a mount below one that covers it since: where a `..`
     /// leads that stays there, at the root of all or of a process.
@@ -537,24 +545,48 @@ impl<F: OfFiles> Walks<F> {
     pub fn memory_path(&self, route: &Route, inode: u64) -> Option<Vec<u8>> {
         self.walked(route, |fs, path| fs.memory_path(path, inode))
     }
-    /// `old` and `new` are walked by one file system, which has one start:
-    /// two that start in different directories are `EXDEV`.
+    /// `call` with the file system that walks both paths, and those. Two that
+    /// start in different directories are walked from the directories that hold
+    /// their last names, which one file system can where those are on one mount:
+    /// on two they are `EXDEV`, as in `do_renameat2` before its last lookups.
     fn both<T>(
         &self,
         (old, new): (&Route, &Route),
-        call: impl FnOnce(&dyn FileSystem) -> Result<T, Errno>,
+        call: impl FnOnce(&dyn FileSystem, &[u8], &[u8]) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
+        const EXDEV: Errno = Errno(18);
         let start = |route: &Route| route.start().map(|(on, at)| (on.unique(), at.to_vec()));
-        if start(old) != start(new) {
-            return Err(Errno(18)); // EXDEV
+        if start(old) == start(new) {
+            return self.walked(old, |fs, _| call(fs, &old.path, &new.path));
         }
-        self.walked(old, |fs, _| call(fs))
+        let ((on, from), (other, to)) = (self.held_name(old)?, self.held_name(new)?);
+        if on.unique() != other.unique() {
+            return Err(EXDEV);
+        }
+        let fs = self
+            .0
+            .files()
+            .below_either(&on, [&from.0, &to.0])
+            .ok_or(EXDEV)?;
+        let named = |(at, name): (Vec<u8>, &[u8])| Route::from_root(at).join(name).into_shown();
+        call(&*fs, &named(from), &named(to))
+    }
+    /// The directory that holds the last name of `route`, by its mount and its
+    /// place there, and that name with the slashes after it.
+    fn held_name<'a>(&self, route: &'a Route) -> Result<(HeldMount, (Vec<u8>, &'a [u8])), Errno> {
+        let end = route.path.iter().rposition(|&b| b != b'/').unwrap_or(0);
+        let slash = route.path[..end].iter().rposition(|&b| b == b'/');
+        let name = slash.map_or(0, |at| at + 1);
+        let holder = route.prefix(name.max(1));
+        let place = self.walked(&holder, |fs, path| fs.place(path))?;
+        let (on, at) = place.ok_or(Errno(18))?; // EXDEV
+        Ok((on, (at, &route.path[name..])))
     }
     pub fn link(&self, old: &Route, new: &Route) -> Result<(), Errno> {
-        self.both((old, new), |fs| fs.link(&old.path, &new.path))
+        self.both((old, new), |fs, old, new| fs.link(old, new))
     }
     pub fn rename_with(&self, old: &Route, new: &Route, flags: u32) -> Result<(), Errno> {
-        self.both((old, new), |fs| fs.rename_with(&old.path, &new.path, flags))
+        self.both((old, new), |fs, old, new| fs.rename_with(old, new, flags))
     }
     pub fn symlink_as(&self, target: &[u8], route: &Route, new: New) -> Result<(), Errno> {
         self.walked(route, |fs, path| fs.symlink_as(target, path, new))

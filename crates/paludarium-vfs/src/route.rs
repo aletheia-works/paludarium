@@ -460,6 +460,7 @@ impl<F: OfFiles> Walks<F> {
         let fs = self.0.files();
         let root = fs.root().to_vec();
         match fs.root_mount() {
+            Some(on) if let Some(inode) = fs.root_removed() => Route::removed(on, root, inode),
             Some(on) => Route::on(on, root),
             None => Route::from_root(root),
         }

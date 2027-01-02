@@ -366,6 +366,11 @@ pub trait FileSystem: HostFs {
     fn root_mount(&self) -> Option<HeldMount> {
         None
     }
+    /// The number of the root on [`Self::root_mount`], where it was there and is
+    /// removed ([`Self::removed_on`]).
+    fn root_removed(&self) -> Option<u64> {
+        None
+    }
     /// The directory that holds `place`, one on `mount`, and the mount that is
     /// on, whatever covers it: none for the root and without such a mount.
     fn above(&self, _mount: &HeldMount, _place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {

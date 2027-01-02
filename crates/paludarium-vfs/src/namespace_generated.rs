@@ -1144,7 +1144,7 @@ impl NamespacedFs {
             on: on.unique(),
             path: path.to_vec(),
             other: None,
-            removed: None,
+            removed: place.removed_start(),
         };
         below.found(&self.table.snapshot()).map(|_| below)
     }

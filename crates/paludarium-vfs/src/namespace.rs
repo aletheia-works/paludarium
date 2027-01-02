@@ -4894,7 +4894,7 @@ impl NamespacedFs {
     /// whether that was a directory.
     #[must_use]
     pub fn on_removed_root(&self, path: &[u8], follow: bool) -> Option<bool> {
-        if !self.table.numbers.binds.load(Ordering::SeqCst) {
+        if !self.table.numbers.binds.load(Ordering::SeqCst) && !self.is_removed(path) {
             return None;
         }
         let entries = self.table.snapshot();
@@ -5882,6 +5882,10 @@ impl FileSystem for NamespacedFs {
         );
         let top = &entries[top.at?];
         Some(HeldMount(Arc::clone(&top.token) as Arc<dyn Pinned>))
+    }
+    fn root_removed(&self) -> Option<u64> {
+        let from = self.root_from.as_ref()?;
+        from.removed.filter(|_| from.path == self.root)
     }
     fn root_mount(&self) -> Option<HeldMount> {
         let from = self.root_from.as_ref()?;

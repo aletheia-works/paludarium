@@ -2378,8 +2378,14 @@ pub(super) fn on_mount(task: &Task, entry: TaskEntry, led: &[u8]) -> Option<u64>
 /// and so is a directory on a mount that the caller's namespace has not.
 pub(super) fn place(c: &Context<'_>, task: &Task, entry: TaskEntry, led: Route) -> Route {
     let fs = c.files.fs();
-    let below = on_mount(task, entry, &led).and_then(|on| match entry {
-        TaskEntry::Cwd => super::covered(&fs, on, &led, || task.public.files.cwd_held()),
+    let files = &task.public.files;
+    let removed = |on| super::removed_of(&fs, files, entry == TaskEntry::Cwd, (on, &led));
+    let on = on_mount(task, entry, &led);
+    if let Some(removed) = on.and_then(removed) {
+        return removed;
+    }
+    let below = on.and_then(|on| match entry {
+        TaskEntry::Cwd => super::covered(&fs, on, &led, || files.cwd_held()),
         _ => fs.covered(on, &led),
     });
     below.unwrap_or(led)
@@ -2393,10 +2399,14 @@ pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {
         _ => false,
     }
 }
-/// Whether the task's working directory, for `cwd`, was removed, which
-/// `readlink` marks.
+/// Whether the task's working directory, for `cwd`, or its root, for `root`, was
+/// removed, which `readlink` marks.
 pub(super) fn removed(task: &Task, entry: TaskEntry) -> bool {
-    entry == TaskEntry::Cwd && task.public.files.cwd_removed()
+    match entry {
+        TaskEntry::Cwd => task.public.files.cwd_removed(),
+        TaskEntry::Root => task.public.files.removed_root().is_some(),
+        _ => false,
+    }
 }
 /// The namespace a link of the task's `ns` names; none once it has ended,
 /// as Linux's task then has no `nsproxy`. `pid_for_children` names a PID

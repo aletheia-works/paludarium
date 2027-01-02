@@ -2827,7 +2827,26 @@ impl Kernel {
             )
             .is_err()
             {
-                return self.terminate(thread, signal::SIGSEGV);
+                // A frame that cannot be written is fatal where it is of
+                // SIGSEGV's own handler. Of another signal, which is gone with
+                // it, it is a SIGSEGV from the kernel (`force_sigsegv`), whose
+                // handler may have another stack.
+                if number == signal::SIGSEGV || !signals::forces_bad_frame(&thread.state) {
+                    return self.terminate(thread, signal::SIGSEGV);
+                }
+                if action.flags & signals::SA_RESETHAND != 0 {
+                    let default = SignalAction::default();
+                    thread.state.signal_actions.insert(number, default);
+                    self.group.set_action(number, default);
+                }
+                if restore_mask.is_some() {
+                    thread.state.signal_mask = delivery_mask;
+                    thread.state.wait_restore_mask = restore_mask;
+                }
+                restart.number = None;
+                restart.seccomp = None;
+                signals::queue(&mut thread.state, rseq::forced_sigsegv());
+                continue;
             }
             if restore_mask.is_some() {
                 // Handler execution still uses the temporary mask, plus the

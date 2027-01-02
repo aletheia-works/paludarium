@@ -11437,8 +11437,13 @@ one only with an `--allow-net`.
   cannot be restored, registers and all
   ([Limitations](limitations.md)). Nor is a frame whose stack pointer is
   above user space: the thread goes on with it, an instruction that uses
-  it faults there, and a signal whose handler would run on that stack
-  becomes a `SIGSEGV`.
+  it faults there.
+- A signal whose handler's frame cannot be written, as on such a stack,
+  becomes a `SIGSEGV` from the kernel, as by Linux's `force_sigsegv`. A
+  handler of `SIGSEGV` with an alternate stack takes it, with the registers
+  and the masks the thread had; with none, or with `SIGSEGV` blocked or
+  ignored, it ends the process, and so does a frame of `SIGSEGV`'s own
+  handler that cannot be written.
 - `sigaction` keeps and shows only the flags Linux knows (`UAPI_SA_FLAGS`:
   `SA_NOCLDSTOP`, `SA_NOCLDWAIT`, `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`,
   `SA_NODEFER`, `SA_RESETHAND`, `SA_EXPOSE_TAGBITS`, `SA_RESTORER`), so a

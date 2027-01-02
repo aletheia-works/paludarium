@@ -1027,7 +1027,8 @@ pub(crate) fn restore(
     }
     restored
 }
-/// Whether the SIGSEGV of a signal frame that could not be restored is
+/// Whether the SIGSEGV of a signal frame that could not be restored, or not
+/// written, is
 /// forced on the thread as Linux's `force_sig` does it: from the kernel
 /// (`SI_KERNEL`), ahead of the signals that wait, and fatal where the
 /// thread blocks or ignores it ([`crate::rseq::forced_sigsegv`]). Not where

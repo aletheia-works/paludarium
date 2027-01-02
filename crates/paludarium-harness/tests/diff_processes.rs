@@ -2441,6 +2441,7 @@ mod linux {
         udp_tx_timestamps => ("udp-tx-timestamps", "udp-tx-timestamps", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         umount_links => ("umount-links", "umount-links", root),
+        unwritable_frame => ("unwritable-frame", "unwritable-frame"),
         uring_bind_listen => ("uring-bind-listen", "uring-files"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_cmd => ("uring-cmd", "uring-cmd", root),

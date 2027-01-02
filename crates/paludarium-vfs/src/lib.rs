@@ -261,7 +261,8 @@ pub enum StepUp {
 pub trait FileSystem: HostFs {
     /// This filesystem seen by a process whose root is the directory at
     /// `root`, a resolved path from the machine's root ([`HostFs::root`]):
-    /// `None` when it cannot be.
+    /// `None` when it cannot be. Of a file system whose paths start below a
+    /// cover ([`Self::below`]), the root is the directory found from there.
     fn rooted(&self, _root: &[u8]) -> Option<Arc<dyn FileSystem>> {
         None
     }
@@ -312,6 +313,12 @@ pub trait FileSystem: HostFs {
     /// mount where none is on it: where a walk that comes to the directory
     /// goes on. None without such a mount here.
     fn over(&self, _mount: &HeldMount, _place: &[u8]) -> Option<HeldMount> {
+        None
+    }
+    /// The mount that the root is on, where it was found from a directory below
+    /// a cover ([`Self::rooted`]): none for a root that is told by its path, and
+    /// where that directory's mount is not here.
+    fn root_mount(&self) -> Option<HeldMount> {
         None
     }
     /// The directory that holds `place`, one on `mount`, and the mount that is

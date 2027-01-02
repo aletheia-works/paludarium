@@ -452,6 +452,10 @@ impl PageSource for RingPages {
     fn fixed(&self) -> bool {
         true
     }
+    /// `io_uring_get_unmapped_area`.
+    fn places(&self) -> bool {
+        true
+    }
     /// `io_region_mmap` adds `VM_DONTEXPAND`, and `vm_insert_pages`
     /// `VM_MIXEDMAP`; the ring's anonymous inode runs nothing.
     fn vma_flags(&self, flags: u64) -> u64 {

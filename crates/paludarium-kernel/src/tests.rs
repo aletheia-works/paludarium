@@ -1110,10 +1110,10 @@ fn memory_syscalls_map_protect_unmap_and_brk() {
         f.ret(nr::MMAP, &[0, 0, 3, anon_private, u64::MAX, 0]),
         errno(Errno::EINVAL)
     );
-    assert_eq!(
-        f.ret(nr::MMAP, &[0, 4096, 8, anon_private, u64::MAX, 0]),
-        errno(Errno::EINVAL)
-    );
+    // A bit of the protection that says nothing of it counts for nothing.
+    let other = f.ret(nr::MMAP, &[0, 4096, 8, anon_private, u64::MAX, 0]);
+    assert!(other < USER_ADDRESS_LIMIT && other.is_multiple_of(4096));
+    assert_eq!(f.ret(nr::MUNMAP, &[other, 4096]), 0);
     assert_eq!(f.ret(nr::MPROTECT, &[a + 1, 4096, 1]), errno(Errno::EINVAL));
     // brk.
     assert_eq!(f.ret(nr::BRK, &[0]), 0x20_0000);
@@ -3168,6 +3168,63 @@ fn set_and_get_robust_list_check_their_arguments() {
     );
 }
 
+/// `F_OFD_GETLK` of `F_UNLCK` tells of the description's own first record
+/// lock in the range, which `F_GETLK` refuses; a range that goes past the
+/// greatest offset from the file's position is `EOVERFLOW`; and `flock`
+/// looks at its request before its descriptor, and does nothing with
+/// `LOCK_MAND` (`own-lock-query.c`).
+#[test]
+fn a_description_asks_for_its_own_locks() {
+    let mut f = fixture();
+    let at = DATA + 0x600;
+    f.mem.write(GuestAddr(at), b"/locked\0").unwrap();
+    let fd = f.ret(2, &[at, 0o102, 0o600]);
+    let other = f.ret(2, &[at, 2, 0]);
+    let (unlocked, write) = (2, 1);
+    let lock = |f: &mut Fixture, fd, command, kind: u64, whence: u64, start: i64, len: i64| {
+        f.mem.write_u64(GuestAddr(at), kind | whence << 16).unwrap();
+        f.mem.write_u64(GuestAddr(at + 8), start as u64).unwrap();
+        f.mem.write_u64(GuestAddr(at + 16), len as u64).unwrap();
+        f.mem.write_u64(GuestAddr(at + 24), 0).unwrap();
+        let ret = f.ret(72, &[fd, command, at]);
+        let mut found = [0; 4];
+        for (n, word) in found.iter_mut().enumerate() {
+            *word = f.mem.read_u64(GuestAddr(at + 8 * n as u64)).unwrap();
+        }
+        (ret, found)
+    };
+    let (query, get, set) = (36, 5, 37);
+    for (start, len) in [(0, 10), (20, 5)] {
+        assert_eq!(lock(&mut f, fd, set, write, 0, start, len).0, 0);
+    }
+    let whoever = u64::from(u32::MAX);
+    for (start, len, expected) in [
+        (0, 0, [write, 0, 10, whoever]),
+        (12, 0, [write, 20, 5, whoever]),
+        (12, 3, [unlocked, 12, 3, 0]),
+    ] {
+        let found = lock(&mut f, fd, query, unlocked, 0, start, len);
+        assert_eq!(found, (0, expected), "{start}, {len}");
+        let found = lock(&mut f, other, query, unlocked, 0, start, len);
+        assert_eq!(found, (0, [unlocked, start as u64, len as u64, 0]));
+    }
+    let (invalid, over) = (errno(Errno::EINVAL), errno(Errno::EOVERFLOW));
+    assert_eq!(lock(&mut f, fd, get, unlocked, 0, 0, 0).0, invalid);
+    assert_eq!(lock(&mut f, fd, query, 3, 0, 0, 0).0, invalid);
+    assert_eq!(f.ret(8, &[fd, 10, 0]), 10);
+    for command in [query, get, set] {
+        assert_eq!(lock(&mut f, fd, command, write, 1, i64::MAX, 1).0, over);
+    }
+    for (fd, request, expected) in [
+        (99, 0, invalid),
+        (99, 64 | 2, invalid),
+        (99, 2, errno(Errno::EBADF)),
+        (99, 32 | 2, 0),
+        (fd, 32, 0),
+    ] {
+        assert_eq!(f.ret(73, &[fd, request]), expected, "{request}");
+    }
+}
 #[test]
 fn memory_locks_check_their_range_and_flags() {
     let mut f = fixture();
@@ -6796,10 +6853,10 @@ mod stdin_readiness {
         assert_eq!(poll(&mut f, 0), (0, 0, 0));
         assert_eq!(poll(&mut f, 50), (0, 0, 50));
         assert_eq!(select(&mut f), 0);
-        // Closed: readable and hung up, as a pipe whose writer is gone, and
-        // read gives its end.
+        // Closed: hung up, as a pipe whose writer is gone, and read gives its
+        // end.
         f.host.close_stdin();
-        assert_eq!(poll(&mut f, 50), (1, (POLLIN | 0x10) as u16, 0));
+        assert_eq!(poll(&mut f, 50), (1, 0x10, 0));
         assert_eq!(select(&mut f), 1);
         assert_eq!(f.ret(0, &[0, DATA + 256, 16]), 0);
     }
@@ -7007,6 +7064,38 @@ mod stdin_readiness {
         let mut f = fixture();
         assert_eq!(poll(&mut f, 50), (1, POLLIN as u16, 0));
     }
+    /// `epoll_ctl` looks at the event, the two descriptors, whether the file
+    /// can be polled, and then at the epoll and the operation
+    /// (`do_epoll_ctl_file`, in Linux 7.4's order; `epoll-ctl-order.c`).
+    #[test]
+    fn epoll_ctl_refuses_in_linuxs_order() {
+        let mut f = fixture();
+        let epoll = f.ret(291, &[0]);
+        assert_eq!(f.ret(22, &[DATA + 72]), 0);
+        let pipe = f.mem.read_u64(GuestAddr(DATA + 72)).unwrap() & 0xffff_ffff;
+        let plain = put(&mut f, 0x600, b"/not-polled");
+        let plain = f.ret(2, &[plain, 0o102, 0o600]);
+        let (none, event) = (99, DATA + 512);
+        for (epfd, op, fd, event, expected) in [
+            (none, 1, none, 0, Errno::EFAULT),
+            (pipe, 7, pipe, 0, Errno::EFAULT),
+            (none, 2, none, 0, Errno::EBADF),
+            (pipe, 1, none, event, Errno::EBADF),
+            (none, 1, plain, event, Errno::EBADF),
+            (pipe, 1, plain, event, Errno::EPERM),
+            (epoll, 7, plain, event, Errno::EPERM),
+            (epoll, 2, plain, 0, Errno::EPERM),
+            (pipe, 1, pipe, event, Errno::EINVAL),
+            (epoll, 7, pipe, event, Errno::EINVAL),
+            (epoll, 2, pipe, 0, Errno::ENOENT),
+        ] {
+            assert_eq!(
+                f.ret(233, &[epfd, op, fd, event]),
+                errno(expected),
+                "{epfd} {op} {fd} {event:#x}"
+            );
+        }
+    }
     /// `epoll_wait` for one event, without waiting.
     fn epoll_wait(f: &mut Fixture, epfd: u64) -> u64 {
         f.ret(232, &[epfd, DATA + 512, 1, 0])
@@ -7038,12 +7127,91 @@ mod stdin_readiness {
         f.host.push_stdin(b"c");
         assert_eq!(epoll_wait(&mut f, edge), 1);
         assert_eq!(f.ret(0, &[0, DATA + 256, 16]), 1);
-        // At its end: EPOLLIN | EPOLLHUP.
+        // At its end: EPOLLHUP.
         f.host.close_stdin();
         assert_eq!(epoll_wait(&mut f, level), 1);
         let mut events = [0u8; 4];
         f.mem.read(GuestAddr(DATA + 512), &mut events).unwrap();
-        assert_eq!(u32::from_le_bytes(events), 1 | 0x10);
+        assert_eq!(u32::from_le_bytes(events), 0x10);
+    }
+    /// A regular file and `/dev/null` have no poll: they are ready for
+    /// reading and writing at once, and no epoll takes them. An output stream
+    /// has room unless its reader is behind (`poll-standard-streams.c`).
+    #[test]
+    fn a_poll_of_a_standard_stream_goes_by_the_file_behind_it() {
+        use paludarium_host::StreamId;
+        let mut f = fixture();
+        let polled = |f: &mut Fixture, fd: u64| {
+            f.mem.write_u64(GuestAddr(DATA), fd | 0xffff << 32).unwrap();
+            f.ret(7, &[DATA, 1, 0]);
+            f.mem.read_u64(GuestAddr(DATA)).unwrap() >> 48
+        };
+        f.host.open_stdin();
+        assert_eq!([0, 1, 2].map(|fd| polled(&mut f, fd)), [0, 0x104, 0x104]);
+        f.host.set_output_full(1, true);
+        assert_eq!([1, 2].map(|fd| polled(&mut f, fd)), [0, 0x104]);
+        let mut f = fixture();
+        f.host.make_null(StreamId::Stdin);
+        f.host.make_regular(StreamId::Stdout);
+        assert_eq!([0, 1].map(|fd| polled(&mut f, fd)), [0x145; 2]);
+        let epoll = f.ret(291, &[0]);
+        f.mem.write_u64(GuestAddr(DATA + 448), 1).unwrap();
+        for fd in [0, 1] {
+            let refused = f.ret(233, &[epoll, 1, fd, DATA + 448]);
+            assert_eq!(refused, Errno::EPERM.to_syscall_return(), "{fd}");
+        }
+    }
+    /// A pipe and a socket give `POLLRDNORM` with `POLLIN` and `POLLWRNORM`
+    /// with `POLLOUT`, and a Unix socket `POLLWRBAND` too, to a poll and to an
+    /// epoll that ask for it alone (`poll-normal-bits.c`).
+    #[test]
+    fn pipes_and_sockets_give_the_normal_bits_of_a_poll() {
+        let mut f = fixture();
+        let pair = |f: &mut Fixture| {
+            let both = f.mem.read_u64(GuestAddr(DATA + 72)).unwrap();
+            (both & 0xffff_ffff, both >> 32)
+        };
+        assert_eq!(f.ret(22, &[DATA + 72]), 0);
+        let (reader, writer) = pair(&mut f);
+        assert_eq!(f.ret(1, &[writer, DATA, 1]), 1);
+        let mut rows = vec![
+            ("a pipe's reader", reader, 0x41),
+            ("a pipe's writer", writer, 0x104),
+        ];
+        for (name, kind) in [("a stream", 1), ("a datagram socket", 2)] {
+            assert_eq!(f.ret(53, &[1, kind, 0, DATA + 72]), 0);
+            let (one, other) = pair(&mut f);
+            assert_eq!(f.ret(1, &[other, DATA, 1]), 1);
+            rows.push((name, one, 0x345));
+        }
+        // An epoll with an event, and a message queue with a message.
+        let epoll = f.ret(291, &[0]);
+        f.mem.write_u64(GuestAddr(DATA + 512), 1).unwrap();
+        assert_eq!(f.ret(233, &[epoll, 1, reader, DATA + 512]), 0);
+        rows.push(("an epoll", epoll, 0x41));
+        f.mem.write(GuestAddr(DATA + 80), b"queue\0").unwrap();
+        let queue = f.ret(240, &[DATA + 80, 0x42, 0o600, 0]);
+        assert_eq!(f.ret(242, &[queue, DATA, 1, 0, 0]), 0);
+        rows.push(("a message queue", queue, 0x145));
+        let at = DATA + 512;
+        for (name, fd, expected) in rows {
+            let asked = 0x1f_u64 | 0x3c0;
+            f.mem.write_u64(GuestAddr(at), fd | asked << 32).unwrap();
+            f.ret(7, &[at, 1, 0]);
+            let found = f.mem.read_u64(GuestAddr(at)).unwrap() >> 48;
+            assert_eq!(found, expected, "{name}: {found:#x}");
+            for bit in [0x40, 0x100, 0x200] {
+                let epoll = f.ret(291, &[0]);
+                f.mem.write_u64(GuestAddr(at), bit).unwrap();
+                assert_eq!(f.ret(233, &[epoll, 1, fd, at]), 0);
+                let found = expected & (bit | 0x18);
+                assert_eq!(f.ret(232, &[epoll, at, 1, 0]), u64::from(found != 0));
+                if found != 0 {
+                    let got = f.mem.read_u64(GuestAddr(at)).unwrap() & 0xffff_ffff;
+                    assert_eq!(got, found, "{name}, {bit:#x}");
+                }
+            }
+        }
     }
 }
 
@@ -7720,7 +7888,7 @@ mod pkeys {
         assert_eq!(f.ret(330, &[0, 4]), einval);
         assert_eq!(f.ret(330, &[0, 1 << 32]), einval);
         for rights in 0..4 {
-            assert_eq!(f.ret(330, &[0, rights]), errno(Errno::ENOSPC));
+            assert_eq!(f.ret(330, &[0, rights]), einval);
         }
     }
 
@@ -20145,6 +20313,60 @@ mod old_forms {
     const MAP_SHARED: u64 = 1;
     const MAP_PRIVATE: u64 = 2;
     const MAP_ANONYMOUS: u64 = 0x20;
+    /// Shared memory of no file has the size it was made with, however far a
+    /// mapping of it grows (`shmem_fault`'s `SIGBUS`).
+    #[test]
+    fn a_grown_mapping_of_shared_memory_ends_where_the_memory_does() {
+        let mut f = fixture();
+        let read = |f: &Fixture, addr: u64| {
+            let mut b = [0];
+            let got = f.mem.read(GuestAddr(addr), &mut b);
+            got.map(|()| b[0]).map_err(|fault| fault.bus)
+        };
+        let segment = f.ret(29, &[0, 0x2000, 0o1600]);
+        for segment in [None, Some(segment)] {
+            let at = match segment {
+                Some(id) => f.ret(30, &[id, 0, 0]),
+                None => f.ret(9, &[0, 0x2000, 3, MAP_SHARED | MAP_ANONYMOUS, u64::MAX, 0]),
+            };
+            f.mem.write(GuestAddr(at), b"a").unwrap();
+            f.mem.write(GuestAddr(at + 0x1000), b"b").unwrap();
+            // Within it a mapping grows as it was.
+            assert_eq!(f.ret(25, &[at, 0x2000, 0x1000, 0, 0]), at);
+            let to = f.ret(25, &[at, 0x1000, 0x2000, 1, 0]);
+            assert_eq!(read(&f, to + 0x1000), Ok(b'b'));
+            let to = f.ret(25, &[to, 0x2000, 0x4000, 1, 0]);
+            assert_eq!([0, 0x1000].map(|n| read(&f, to + n)), [Ok(b'a'), Ok(b'b')]);
+            assert_eq!([0x2000, 0x3000].map(|n| read(&f, to + n)), [Err(true); 2]);
+            // A second mapping of it from its second page.
+            let second = f.ret(25, &[to + 0x1000, 0, 0x2000, 1, 0]);
+            assert_eq!(
+                [0, 0x1000].map(|n| read(&f, second + n)),
+                [Ok(b'b'), Err(true)]
+            );
+        }
+        let at = f.ret(9, &[0, 0x2000, 3, MAP_SHARED | MAP_ANONYMOUS, u64::MAX, 0]);
+        assert_eq!(f.ret(216, &[at, 0x2000, 0, 1, 0]), 0);
+        assert_eq!([0, 0x1000].map(|n| read(&f, at + n)), [Ok(0), Err(true)]);
+    }
+    /// A locked private mapping that becomes writable has pages of its own
+    /// at once (`mprotect_fixup`), when a hole then fails the call too.
+    #[test]
+    fn a_locked_mapping_gets_its_own_pages_when_mprotect_fails_later() {
+        let mut f = fixture();
+        let at = f.ret(9, &[0, 0x3000, 1, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0]);
+        assert_eq!(f.ret(11, &[at + 0x2000, 0x1000]), 0);
+        assert_eq!(f.ret(149, &[at, 0x2000]), 0);
+        let own = |f: &Fixture| {
+            f.mem
+                .view()
+                .usage(at, at + 0x2000)
+                .map(|usage| usage.anonymous)
+        };
+        let before = own(&f);
+        assert_eq!(f.ret(10, &[at, 0x3000, 3]), errno(Errno::ENOMEM));
+        assert_eq!((before, own(&f)), (Some(0), Some(2)));
+    }
     #[test]
     fn remap_file_pages_maps_other_pages_of_shared_memory() {
         let mut f = fixture();
@@ -21386,7 +21608,14 @@ mod inotify {
             ("none, no reader", broken, file, 0, 0, Err(pipe)),
             ("from the end, no reader", broken, file, 100, 10, Err(pipe)),
             ("none of a queue, no reader", broken, q, 0, 0, Err(pipe)),
-            ("none of a pipe, full", full, from_full, u64::MAX, 0, Ok(0)),
+            (
+                "none of a pipe, full",
+                full,
+                from_full,
+                u64::MAX,
+                0,
+                Err(again),
+            ),
         ] {
             f.mem.write_u64(GuestAddr(at), from).unwrap();
             let offset = if from == u64::MAX { 0 } else { at };
@@ -21616,6 +21845,74 @@ mod inotify {
                         ));
                     }
                 }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+    /// A `sendfile` from a file that is no regular one: a pipe takes what a
+    /// `splice` of the file gives, after it has answered for its room, and
+    /// anything else only what can be sought in and a `splice` reads, as
+    /// `/dev/zero`; a stream is refused (EINVAL) even with no bytes asked
+    /// for. An eventfd and `/dev/full` have nothing that a splice writes
+    /// with. All are counted. The rows are Linux 7.4's
+    /// (`sendfile-other-files.c`).
+    #[test]
+    fn a_sendfile_from_a_file_of_another_kind_goes_as_a_splice_does() {
+        let mut f = fixture();
+        let outputs = outputs(&mut f);
+        let mut open = |at: u64, name: &[u8]| {
+            let name = put(&f, DATA + at, name);
+            f.ret(2, &[name, 2, 0])
+        };
+        let (zero, null) = (open(0x600, b"/dev/zero"), open(0x640, b"/dev/null"));
+        let no_splice = open(0x680, b"/dev/full");
+        let event = f.ret(290, &[7, 0]);
+        assert_eq!(f.ret(53, &[1, 1, 0, DATA + 0x7a0]), 0);
+        let mut pair = [0; 8];
+        f.mem.read(GuestAddr(DATA + 0x7a0), &mut pair).unwrap();
+        let (stream, other) = (u64::from(pair[0]), u64::from(pair[4]));
+        let text = put(&f, DATA + 0x6c0, b"some text");
+        assert_eq!(f.ret(1, &[other, text, 9]), 9);
+        let (refused, unseekable) = (-(Errno::EINVAL.0 as i64), -(Errno::ESPIPE.0 as i64));
+        let full = -(Errno::EAGAIN.0 as i64);
+        let mut wrong = Vec::new();
+        // What a pipe with room and a file take of 16 bytes, whether the
+        // file can be sought in, and whether it takes an offset.
+        for (name, input, to_pipe, to_file, seeks, offsets) in [
+            ("zero", zero, 16, 16, true, true),
+            ("full", no_splice, 16, 16, true, true),
+            ("null", null, refused, refused, true, true),
+            ("a stream", stream, 9, refused, false, false),
+            ("an eventfd", event, refused, refused, true, false),
+        ] {
+            assert!((input as i64) >= 0, "{name}: {}", input as i64);
+            for (out_name, out) in outputs {
+                for (at, count) in [(false, 0), (false, 16), (true, 16)] {
+                    let result = match out_name {
+                        _ if at && !offsets => unseekable,
+                        "full" => full,
+                        "room" if count == 0 => 0,
+                        "room" => to_pipe,
+                        _ if count == 0 && seeks => 0,
+                        _ => to_file,
+                    };
+                    let counts = [u64::from(result != unseekable); 2];
+                    let got = sent_and_counted(&mut f, out, input, at, count);
+                    if got != (result, counts) {
+                        wrong.push(format!(
+                            "{name} to {out_name}, at {at}, {count}: {got:?}, not {result}"
+                        ));
+                    }
+                }
+            }
+        }
+        let plain = put(&f, DATA + 0x6c0, b"/tmp/some-text");
+        let plain = f.ret(2, &[plain, 0o102, 0o600]);
+        assert_eq!(f.ret(1, &[plain, text, 9]), 9);
+        for (name, out) in [("an eventfd", event), ("/dev/full", no_splice)] {
+            let got = sent_and_counted(&mut f, out, plain, true, 8);
+            if got != (refused, [1; 2]) {
+                wrong.push(format!("a file to {name}: {got:?}"));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -21966,11 +22263,11 @@ mod inotify {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
-    /// Other files that are not plain ones answer a `sendfile` as they did:
-    /// the pipe is not asked first for one that is no regular file, and a
-    /// file of `/proc` with text sends it.
+    /// Other files that are not plain ones answer a `sendfile` with what a
+    /// `splice` of them gives, after the pipe it goes to, and a file of
+    /// `/proc` with text sends it.
     #[test]
-    fn a_sendfile_from_other_special_files_is_as_it_was() {
+    fn a_sendfile_from_other_special_files_asks_its_pipe_first() {
         let mut f = fixture();
         let outputs = outputs(&mut f);
         let event = f.ret(290, &[0, 0]);
@@ -22003,29 +22300,29 @@ mod inotify {
     }
     const OTHER_SPECIAL_FILES: &str = "
 eventfd room false 0: 0 [1, 1]
-eventfd room false 2: -22 [0, 0]
+eventfd room false 2: -22 [1, 1]
 eventfd room true 0: -29 [0, 0]
 eventfd room true 2: -29 [0, 0]
-eventfd full false 0: 0 [1, 1]
-eventfd full false 2: -22 [0, 0]
+eventfd full false 0: -11 [1, 1]
+eventfd full false 2: -11 [1, 1]
 eventfd full true 0: -29 [0, 0]
 eventfd full true 2: -29 [0, 0]
 eventfd file false 0: 0 [1, 1]
-eventfd file false 2: -22 [0, 0]
+eventfd file false 2: -22 [1, 1]
 eventfd file true 0: -29 [0, 0]
 eventfd file true 2: -29 [0, 0]
 zero room false 0: 0 [1, 1]
-zero room false 2: -22 [0, 0]
+zero room false 2: 2 [1, 1]
 zero room true 0: 0 [1, 1]
-zero room true 2: -22 [0, 0]
-zero full false 0: 0 [1, 1]
-zero full false 2: -22 [0, 0]
-zero full true 0: 0 [1, 1]
-zero full true 2: -22 [0, 0]
+zero room true 2: 2 [1, 1]
+zero full false 0: -11 [1, 1]
+zero full false 2: -11 [1, 1]
+zero full true 0: -11 [1, 1]
+zero full true 2: -11 [1, 1]
 zero file false 0: 0 [1, 1]
-zero file false 2: -22 [0, 0]
+zero file false 2: 2 [1, 1]
 zero file true 0: 0 [1, 1]
-zero file true 2: -22 [0, 0]
+zero file true 2: 2 [1, 1]
 comm room false 0: 0 [1, 1]
 comm room false 2: 1 [1, 1]
 comm room true 0: 0 [1, 1]
@@ -22039,15 +22336,15 @@ comm file false 2: 0 [1, 1]
 comm file true 0: 0 [1, 1]
 comm file true 2: 1 [1, 1]
 pipe room false 0: 0 [1, 1]
-pipe room false 2: -22 [0, 0]
+pipe room false 2: -22 [1, 1]
 pipe room true 0: -29 [0, 0]
 pipe room true 2: -29 [0, 0]
-pipe full false 0: 0 [1, 1]
-pipe full false 2: -22 [0, 0]
+pipe full false 0: -11 [1, 1]
+pipe full false 2: -11 [1, 1]
 pipe full true 0: -29 [0, 0]
 pipe full true 2: -29 [0, 0]
-pipe file false 0: 0 [1, 1]
-pipe file false 2: -22 [0, 0]
+pipe file false 0: -22 [1, 1]
+pipe file false 2: -22 [1, 1]
 pipe file true 0: -29 [0, 0]
 pipe file true 2: -29 [0, 0]
 ";
@@ -25662,6 +25959,35 @@ mod admin {
         assert_eq!(f.ret(443, &[dir, info, 0, 0]), errno(Errno::ENOSYS));
         assert_eq!(f.ret(443, &[dir, info | 3, 0, 0]), einval);
         assert_eq!(f.ret(443, &[99, info, 0, 0]), errno(Errno::EBADF));
+    }
+}
+/// Files that the kernel makes take no blocks whatever their size; a directory
+/// of `/proc/sys` has one link, and a message queue without its name none
+/// (`made-file-status.c`).
+#[test]
+fn files_that_the_kernel_makes_take_no_blocks() {
+    let mut f = fixture();
+    // st_nlink, st_size and st_blocks.
+    let status =
+        |f: &Fixture| [16, 48, 64].map(|at| f.mem.read_u64(GuestAddr(DATA + 0x200 + at)).unwrap());
+    for (path, expected) in [
+        (&b"/proc/mounts"[..], [1, 11, 0]),
+        (b"/proc/self/fd/1", [1, 64, 0]),
+        (b"/proc/sys/kernel", [1, 0, 0]),
+        (b"/sys/devices/system/cpu/online", [1, 4096, 0]),
+    ] {
+        let name = put(&mut f, 0, path);
+        // lstat
+        assert_eq!(f.ret(6, &[name, DATA + 0x200]), 0);
+        assert_eq!(status(&f), expected, "{}", path.escape_ascii());
+    }
+    let name = put(&mut f, 0, b"queue");
+    let queue = f.ret(240, &[name, 0x42, 0o600, 0]);
+    for links in [1, 0] {
+        assert_eq!(f.ret(5, &[queue, DATA + 0x200]), 0);
+        assert_eq!(status(&f), [links, 80, 0]);
+        // mq_unlink
+        f.ret(241, &[name]);
     }
 }
 /// Writes `text` and a 0 at `DATA + at`, for a call's string argument.
@@ -29896,6 +30222,116 @@ fn a_directory_opened_is_named_as_the_walk_ends() {
         }
         f.ret(3, &[fd]);
     }
+}
+/// A working directory that `rmdir`, or a rename onto it, removed has no name
+/// in it any more, whatever has its path by now: `getcwd` is `ENOENT` and its
+/// link in `/proc` says that it is deleted, in a process it was copied to as
+/// well. A rename of a directory above it still moves it, and one of what has
+/// its path does not.
+#[test]
+fn a_removed_working_directory_has_no_names() {
+    const ENOENT: i64 = -2;
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        f.mem
+            .write(GuestAddr(DATA), &[text, b"\0"].concat())
+            .unwrap();
+        DATA
+    };
+    let read = |f: &mut Fixture, n: u64| -> Vec<u8> {
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out
+    };
+    let rename = |f: &mut Fixture, from: &[u8], to: &[u8]| {
+        let p = s(f, from);
+        let to = [to, b"\0"].concat();
+        f.mem.write(GuestAddr(DATA + 0x800), &to).unwrap();
+        assert_eq!(f.ret(82, &[p, DATA + 0x800]), 0);
+    };
+    let mut f = fixture();
+    let call = |f: &mut Fixture, number: u64, path: &[u8], more: u64| {
+        let p = s(f, path);
+        f.ret(number, &[p, more, 0]) as i64
+    };
+    // What the link of its `cwd` in `/proc` reads, and what `getcwd` gives.
+    let named = |f: &mut Fixture| {
+        let p = s(f, b"/proc/self/cwd");
+        let n = f.ret(89, &[p, DATA + 0x1000, 256]);
+        let link = read(f, n);
+        (link, f.ret(79, &[DATA + 0x1000, 256]) as i64)
+    };
+    for onto in [false, true] {
+        for dir in [&b"/tmp/d"[..], b"/tmp/d/w"] {
+            assert_eq!(call(&mut f, 83, dir, 0o755), 0);
+        }
+        assert_eq!(call(&mut f, 80, b"/tmp/d/w", 0), 0);
+        if onto {
+            assert_eq!(call(&mut f, 83, b"/tmp/d/v", 0o755), 0);
+            rename(&mut f, b"/tmp/d/v", b"/tmp/d/w");
+        } else {
+            assert_eq!(call(&mut f, 84, b"/tmp/d/w", 0), 0);
+            assert_eq!(named(&mut f), (b"/tmp/d/w (deleted)".to_vec(), ENOENT));
+            assert_eq!(call(&mut f, 83, b"/tmp/d/w", 0o755), 0);
+        }
+        // Another directory has its path now, with a name in it.
+        assert_eq!(call(&mut f, 83, b"/tmp/d/w/in", 0o755), 0);
+        for name in [&b"in"[..], b"./in", b"in/..", b"none"] {
+            assert_eq!(call(&mut f, 21, name, 0), ENOENT, "access {name:?}");
+            assert_eq!(call(&mut f, 83, name, 0o755), ENOENT, "mkdir {name:?}");
+        }
+        assert_eq!(named(&mut f), (b"/tmp/d/w (deleted)".to_vec(), ENOENT));
+        rename(&mut f, b"/tmp/d/w", b"/tmp/d/u");
+        assert_eq!(named(&mut f).0, b"/tmp/d/w (deleted)");
+        rename(&mut f, b"/tmp/d", b"/tmp/e");
+        assert_eq!(named(&mut f).0, b"/tmp/e/w (deleted)");
+        // Another is as any, and the one before is not missed.
+        assert_eq!(call(&mut f, 80, b"/tmp/e/u", 0), 0);
+        assert_eq!(named(&mut f).0, b"/tmp/e/u");
+        assert_eq!(call(&mut f, 84, b"in", 0), 0);
+        assert_eq!(call(&mut f, 80, b"/tmp", 0), 0);
+        assert_eq!(call(&mut f, 84, b"/tmp/e/u", 0), 0);
+        assert_eq!(call(&mut f, 84, b"/tmp/e", 0), 0);
+    }
+}
+/// A rename moves the working directory to where the new name is, however
+/// that is spelled: with `..` or a link in it, and when the link goes.
+#[test]
+fn a_rename_spelled_otherwise_moves_the_working_directory() {
+    let mut f = fixture();
+    let call = |f: &mut Fixture, number: u64, first: &[u8], second: &[u8]| {
+        for (at, name) in [(DATA, first), (DATA + 0x800, second)] {
+            f.mem.write(GuestAddr(at), &[name, b"\0"].concat()).unwrap();
+        }
+        let second = if second.is_empty() {
+            0o755
+        } else {
+            DATA + 0x800
+        };
+        f.ret(number, &[DATA, second, 0])
+    };
+    for dir in [&b"/tmp/d"[..], b"/tmp/d/w", b"/tmp/d/w/in"] {
+        assert_eq!(call(&mut f, 83, dir, b""), 0);
+    }
+    assert_eq!(call(&mut f, 88, b"d", b"/tmp/l"), 0);
+    for below in [&b""[..], b"/in"] {
+        assert_eq!(call(&mut f, 80, &[b"/tmp/d/w", below].concat(), b""), 0);
+        for (from, to, at) in [
+            (&b"/tmp/d/w"[..], &b"/tmp/d/../d/v"[..], &b"/tmp/d/v"[..]),
+            (b"/tmp/l/v", b"/tmp/./d//w", b"/tmp/d/w"),
+            (b"/tmp/d/w", b"/tmp/l/v", b"/tmp/d/v"),
+            (b"/tmp/d/../l/v", b"/tmp/d/w", b"/tmp/d/w"),
+        ] {
+            assert_eq!(call(&mut f, 82, from, to), 0);
+            let at = [at, below, b"\0"].concat();
+            assert_eq!(f.ret(79, &[DATA + 0x1000, 256]), at.len() as u64);
+            let mut cwd = vec![0; at.len()];
+            f.mem.read(GuestAddr(DATA + 0x1000), &mut cwd).unwrap();
+            assert_eq!(cwd, at, "{}", String::from_utf8_lossy(to));
+        }
+    }
+    assert_eq!(call(&mut f, 82, b"/tmp/d/w", b"/tmp/l/v"), 0);
+    assert_eq!(call(&mut f, 87, b"/tmp/l", b""), 0);
+    assert_eq!(call(&mut f, 84, b"../in", b""), 0);
 }
 /// A directory a descriptor holds is named where a rename moved it, by
 /// itself or with the directory above it, as Linux's `d_move` moves its

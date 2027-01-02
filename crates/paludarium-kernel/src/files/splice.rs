@@ -64,6 +64,16 @@ fn spliceable(file: &Arc<dyn FileHandle>) -> Result<bool, Errno> {
             REGULAR | CHARACTER | BLOCK | SOCKET
         ))
 }
+/// Whether a splice reads from `file` (its `splice_read`): [`spliceable`],
+/// but not `/dev/null`, whose plain reads alone end at once.
+pub(super) fn gives(file: &Arc<dyn FileHandle>) -> Result<bool, Errno> {
+    let null = crate::devices::is(&**file, crate::devices::Kind::Null);
+    Ok(!null && spliceable(file)?)
+}
+/// Whether a splice writes to `file`, which is no pipe (its `splice_write`).
+pub(super) fn takes(file: &Arc<dyn FileHandle>) -> Result<bool, Errno> {
+    Ok(spliceable(file)? && super::has_write_iter(&**file))
+}
 /// Whether an offset for `file` is ESPIPE: a pipe's, or that of one of the
 /// host's standard streams with a pipe behind it (or nothing the host can
 /// tell), which stands for the pipe it is on Linux. A stream with a regular
@@ -262,7 +272,7 @@ pub(crate) fn do_splice(
                 return Err(Errno::EINVAL);
             }
             verify_area(start, len)?;
-            if !spliceable(output)? || !super::has_write_iter(&**output) {
+            if !takes(output)? {
                 return Err(Errno::EINVAL);
             }
             let how = How::new(flags, nonblocking(input));
@@ -388,7 +398,7 @@ fn to_pipe(
         crate::io_accounting::reached();
         return Err(Errno::EINVAL);
     }
-    if !spliceable(input)? {
+    if !gives(input)? {
         return Err(Errno::EINVAL);
     }
     let metadata = input.stat()?;
@@ -422,13 +432,14 @@ fn to_pipe(
     Ok(to.write_buffers(&read, bufs)? as u64)
 }
 /// `sendfile` into the pipe `to` (the description `output`), which Linux's
-/// `do_sendfile` does with `splice_file_to_pipe`: from the regular file
-/// `input` at `start`, at most what fits once there is room, waiting for
-/// it as the pipe's own `O_NONBLOCK` says.
+/// `do_sendfile` does with `splice_file_to_pipe`: from the file `input`, a
+/// regular one, or another that is given an offset, at `start`, at most what
+/// fits once there is room, waiting for it as the pipe's own `O_NONBLOCK`
+/// says.
 pub(super) fn file_to_pipe(
     c: &mut Context<'_>,
     input: &Arc<dyn FileHandle>,
-    start: u64,
+    (start, at_offset): (u64, bool),
     output: &Arc<dyn FileHandle>,
     to: &PipeEnd,
     len: u64,
@@ -437,7 +448,7 @@ pub(super) fn file_to_pipe(
         c,
         input,
         start,
-        true,
+        at_offset,
         to,
         len,
         How::new(0, nonblocking(output)),

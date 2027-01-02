@@ -189,6 +189,14 @@ pub(crate) const IN: u32 = 1;
 /// `POLLPRI`: a stream's out-of-band byte waits.
 pub(crate) const PRI: u32 = 2;
 pub(crate) const OUT: u32 = 4;
+/// `POLLIN | POLLRDNORM`, which a pipe or a socket with input gives
+/// (`pipe_poll`, `tcp_poll`, `unix_poll`, `datagram_poll`).
+pub(crate) const INPUT: u32 = IN | 0x40;
+/// `POLLOUT | POLLWRNORM`, which a pipe or a TCP socket with room gives.
+pub(crate) const ROOM: u32 = OUT | 0x100;
+/// [`ROOM`] and `POLLWRBAND`, which an `AF_UNIX` socket or one that
+/// `datagram_poll` polls gives with room.
+pub(crate) const ROOM_BAND: u32 = ROOM | 0x200;
 pub(crate) const NONBLOCK: u32 = 0x800;
 pub(crate) const CLOEXEC: u32 = 0x80000;
 

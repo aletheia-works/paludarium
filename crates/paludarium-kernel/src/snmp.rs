@@ -14,9 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// An item of the UDP counters (`UDP_MIB_*`), by its place in the files.
-/// Nothing here counts `SndbufErrors` (5), as a send never runs out of
-/// buffer, nor `InCsumErrors` (6) or `MemErrors` (8), as no datagram is
-/// corrupted and no memory runs out.
+/// Nothing here counts `InCsumErrors` (6) or `MemErrors` (8), as no datagram
+/// is corrupted and no memory runs out.
 #[derive(Clone, Copy)]
 pub(crate) enum Udp {
     InDatagrams = 0,
@@ -24,6 +23,9 @@ pub(crate) enum Udp {
     InErrors = 2,
     OutDatagrams = 3,
     RcvbufErrors = 4,
+    /// A datagram a veth end dropped as it was sent: no send runs out of
+    /// buffer.
+    SndbufErrors = 5,
     IgnoredMulti = 7,
 }
 /// The names of [`Udp`]'s items.

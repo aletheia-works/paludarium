@@ -49,7 +49,8 @@ static void show(void) {
     while (fgets(line, sizeof line, f)) {
         if (sscanf(line, "%lx-%lx %7s %lx", &start, &end, access, &offset) != 4) continue;
         if (start < (unsigned long)AT(0) || start >= (unsigned long)AT(AREA)) continue;
-        printf("   %lu-%lu %s", (start - (unsigned long)AT(0)) / PAGE, (end - (unsigned long)AT(0)) / PAGE, access);
+        unsigned long base = (unsigned long)AT(0), from = (start - base) / PAGE, to = (end - base) / PAGE;
+        printf("   %lu-%lu %s", from, to, access);
         if (strchr(line, '/')) printf(" %lu", offset / PAGE);
         printf(" ");
         for (unsigned long at = start; at < end; at += PAGE) {

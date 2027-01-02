@@ -7581,6 +7581,43 @@ fn sockets_sharing_a_port_share_its_connections_and_datagrams() {
     assert_eq!(f.ret(44, [peer, DATA, 1, 0, DATA + 0x100, 16]), 1);
     assert_eq!(received(&mut f, c), 1);
 }
+/// What waits in a socket shut for reading is read, then the end. A TCP one
+/// shut both ways fails once bytes come, and the error waits for a read; its
+/// peer, which had its end, reads that alone (`shut-for-reading.c`).
+#[test]
+fn a_socket_shut_for_reading_gives_what_waits() {
+    for (number, kind) in [(53, 1), (53, 5), (288, 1)] {
+        for how in [0, 2] {
+            let mut f = network_fixture(&[]);
+            let [one, other] = if number == 53 {
+                assert_eq!(f.ret(53, [1, kind, 0, DATA + 0x40, 0, 0]), 0);
+                [0x40, 0x44].map(|at| u64::from(read_u32(&f, DATA + at)))
+            } else {
+                let (listener, port) = loopback_listener(&mut f, 4);
+                let client = loopback_client(&mut f, port);
+                [f.ret(43, [listener, 0, 0, 0, 0, 0]), client]
+            };
+            assert_eq!(f.ret(1, [other, DATA, 5, 0, 0, 0]), 5);
+            assert_eq!(f.ret(48, [one, how, 0, 0, 0, 0]), 0);
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), 5);
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), 0);
+            if number == 53 {
+                continue;
+            }
+            assert_eq!(f.ret(1, [other, DATA, 3, 0, 0, 0]), 3);
+            let (got, its) = if how == 0 {
+                (3, None)
+            } else {
+                (Errno(104).to_syscall_return(), Some(0))
+            };
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), got);
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), 0);
+            if let Some(its) = its {
+                assert_eq!(f.ret(0, [other, DATA + 8, 16, 0, 0, 0]), its);
+            }
+        }
+    }
+}
 #[test]
 fn a_udp_shutdown_ends_reads_and_refuses_sends() {
     let mut f = network_fixture(&[]);

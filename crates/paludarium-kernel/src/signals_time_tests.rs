@@ -952,13 +952,8 @@ enum Returned {
 enum Spoilt {
     /// Its floating-point state cannot be read.
     State,
-    /// Its instruction pointer is in the `vsyscall` page.
-    Address,
     /// Its instruction pointer is this address above user space.
     At(u64),
-    /// Its instruction pointer is this address, and its stack pointer no
-    /// canonical address.
-    Both(u64),
     /// Its instruction pointer is this address, and its floating-point
     /// state cannot be read.
     StateAt(u64),
@@ -1016,15 +1011,7 @@ fn bad_return_of(
     f.mem.write_u64(GuestAddr(base + 48 + 104), 7).unwrap();
     match how {
         Spoilt::State => f.mem.write_u64(GuestAddr(base + 48 + 184), 8).unwrap(),
-        Spoilt::Address => {
-            let at = crate::vsyscall::START;
-            f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap();
-        }
         Spoilt::At(at) => f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap(),
-        Spoilt::Both(at) => {
-            f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap();
-            f.mem.write_u64(GuestAddr(base + 48 + 120), 1 << 63).unwrap();
-        }
         Spoilt::StateAt(at) => {
             f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap();
             f.mem.write_u64(GuestAddr(base + 48 + 184), 8).unwrap();
@@ -1093,8 +1080,9 @@ fn bad_return_of(
                     assert_eq!((r12, rax, kept), (0x1234, 0, 0xb));
                     assert_eq!(f.thread.cpu.xmm[0], 0);
                 }
-                // Nor is any register of a frame whose address is refused.
-                Spoilt::Address | Spoilt::Both(_) | Spoilt::StateAt(_) | Spoilt::CodeAt(_) => {
+                // No register is of a frame that goes to above user space and
+                // cannot be restored.
+                Spoilt::StateAt(_) | Spoilt::CodeAt(_) => {
                     assert_eq!((r12 == 0x1234, rax), (false, 0))
                 }
                 // One whose address is taken is restored whole, so that
@@ -1131,22 +1119,20 @@ fn bad_return_of(
         next => panic!("{next:?} at {:?}", f.thread.cpu.rip),
     }
 }
-/// The frames that go to above user space and are not restored: an
-/// instruction pointer in the `vsyscall` page, whatever the stack pointer, and
-/// any other whose floating-point state cannot be read or whose cs does not
-/// load. Each gives what the first address of that page does.
+/// The frames that go to above user space and are not restored: those whose
+/// floating-point state cannot be read or whose cs does not load, in the
+/// `vsyscall` page or elsewhere. Each gives the same.
 #[test]
 fn a_return_to_an_address_that_is_not_taken_is_as_it_was() {
-    use Spoilt::{Address, At, Both, CodeAt, StateAt};
+    use Spoilt::{CodeAt, StateAt};
     const SEGV: u64 = 1 << 10;
     const HANDLER: u64 = 0x400300;
     let (gate, last) = (crate::vsyscall::START, 0xffff_ffff_ffff_f000);
     let spoilt = [
-        At(gate + 0x400),
-        At(gate + 0xfff),
-        Both(gate),
+        StateAt(gate),
+        CodeAt(gate),
+        StateAt(gate + 0xfff),
         StateAt(last),
-        CodeAt(last),
         StateAt(1 << 63),
         CodeAt(1 << 63),
     ];
@@ -1163,12 +1149,57 @@ fn a_return_to_an_address_that_is_not_taken_is_as_it_was() {
                 ] {
                     assert_eq!(
                         bad_return(how, frame, segv, waits, handled),
-                        bad_return(Address, frame, segv, waits, handled),
+                        bad_return(CodeAt(last), frame, segv, waits, handled),
                         "{frame:#x} {segv:#x} {waits:?} {handled:?}"
                     );
                 }
             }
         }
+    }
+}
+/// A return to an entry of the `vsyscall` page runs it, as a call does: the
+/// thread goes on where the frame's stack pointer says, with the result.
+/// With nothing to read there it is the page's SIGSEGV, at the entry.
+#[test]
+fn a_return_to_an_entry_of_the_vsyscall_page_runs_it() {
+    let entry = crate::vsyscall::START + 0x400;
+    for caller in [DATA + 0x700, 1 << 63] {
+        let mut f = signal_fixture();
+        let action = |handler| SignalAction {
+            handler,
+            flags: 0,
+            restorer: 0x400200,
+            mask: 0,
+        };
+        f.thread.state.signal_actions.insert(11, action(0x400300));
+        f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+        assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
+        let base = f.thread.cpu.gpr[reg::RSP];
+        f.mem.write_u64(GuestAddr(DATA + 0x700), 0x400500).unwrap();
+        // The frame's rdi (`time`'s pointer), rax, rsp and rip.
+        for (at, value) in [(64, 0), (104, 7), (120, caller), (128, entry)] {
+            f.mem.write_u64(GuestAddr(base + 48 + at), value).unwrap();
+        }
+        f.thread.cpu.gpr[reg::RSP] = base + 8;
+        assert_eq!(f.call(nr::RT_SIGRETURN, &[]), Next::Resume);
+        assert_eq!((f.thread.cpu.rip, f.thread.cpu.gpr[reg::RAX]), (GuestAddr(entry), 7));
+        let fetch = ExitReason::PageFault {
+            rip: f.thread.cpu.rip,
+            addr: f.thread.cpu.rip,
+            write: false,
+            fetch: true,
+            mapped: false,
+            present: false,
+        };
+        let next = f.kernel.handle(&mut f.thread, &f.mem, fetch);
+        let cpu = &f.thread.cpu;
+        if caller == 1 << 63 {
+            assert!(matches!(next, Next::Exit(ExitStatus::Signaled(11))), "{next:?}");
+            continue;
+        }
+        assert_eq!(next, Next::Resume);
+        assert_eq!((cpu.rip, cpu.gpr[reg::RSP]), (GuestAddr(0x400500), caller + 8));
+        assert_ne!(cpu.gpr[reg::RAX], 7);
     }
 }
 /// The rows of the guest `sigreturn-bad-rsp`, as Linux gives them: a frame
@@ -1322,6 +1353,9 @@ fn a_return_to_above_user_space_restores_the_frame_and_faults_there() {
         (1, 0xffff_ffff_ffff_f000),
         (1, !0 << 47),
         (1, gate - 1),
+        // No entry of the `vsyscall` page.
+        (0x80, gate + 1),
+        (0x80, gate + 0xc00),
         (1, gate + 0x1000),
         (1, !0),
         (0x80, 1 << 63),
@@ -1361,7 +1395,7 @@ fn a_return_to_above_user_space_restores_the_frame_and_faults_there() {
 #[test]
 fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
     use Returned::{Ends, Handler, Other};
-    use Spoilt::{Address, Gone, State};
+    use Spoilt::{CodeAt, Gone, State};
     const SEGV: u64 = 1 << 10;
     const HANDLER: u64 = 0x400300;
     // Forced: fatal where blocked or ignored, and with the frame's mask.
@@ -1411,19 +1445,20 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
             assert_eq!(bad_return(Gone(24), frame, segv, &[11, 8], &[]), Ends(11));
         }
     }
-    // An instruction pointer in the `vsyscall` page, for which Linux was not
-    // measured: such a frame is one that cannot be restored, registers and
-    // all.
-    assert_eq!(bad_return(Address, SEGV, 0, &[], &[]), Ends(11));
+    // An instruction pointer above user space and a cs that is no code
+    // segment (not a guest row): registers and all, such a frame is one that
+    // cannot be restored.
+    let no_way = CodeAt(0xffff_ffff_ffff_f000);
+    assert_eq!(bad_return(no_way, SEGV, 0, &[], &[]), Ends(11));
     assert!(matches!(
-        bad_return(Address, 0, HANDLER, &[], &[]),
-        Handler(0x80, true, at) if at != crate::vsyscall::START
+        bad_return(no_way, 0, HANDLER, &[], &[]),
+        Handler(0x80, true, at) if at != 0xffff_ffff_ffff_f000
     ));
-    assert_eq!(bad_return(Address, SEGV, HANDLER, &[], &[]), Ends(11));
-    assert_eq!(bad_return(Address, SEGV, 0, &[8], &[]), Ends(11));
-    assert_eq!(bad_return(Address, SEGV, 0, &[15], &[]), Ends(11));
-    assert_eq!(bad_return(Address, 0, HANDLER, &[11], &[]), Ends(11));
-    assert_eq!(bad_return(Address, SEGV, 0, &[11], &[]), Ends(11));
+    assert_eq!(bad_return(no_way, SEGV, HANDLER, &[], &[]), Ends(11));
+    assert_eq!(bad_return(no_way, SEGV, 0, &[8], &[]), Ends(11));
+    assert_eq!(bad_return(no_way, SEGV, 0, &[15], &[]), Ends(11));
+    assert_eq!(bad_return(no_way, 0, HANDLER, &[11], &[]), Ends(11));
+    assert_eq!(bad_return(no_way, SEGV, 0, &[11], &[]), Ends(11));
     // A floating-point state that cannot be read in a frame whose cs does
     // not load either (not a guest row): no register of it is restored.
     assert_eq!(bad_return(Spoilt::Segment, SEGV, 0, &[], &[]), Ends(11));

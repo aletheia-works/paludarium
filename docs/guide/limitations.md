@@ -2674,12 +2674,7 @@ still follow 7.0 and are moving to master
   Linux. An open file keeps such a mount in use, so `umount2` of it is `EBUSY`.
   The terminal that `TIOCGPTPEER` opens does so where its master was opened by a
   `ptmx` in a devpts, but not by `/dev/ptmx` or by a `ptmx` that is mounted
-  alone. Once the master's mount is moved, detached or covered by another file
-  system, `TIOCGPTPEER` is `ENOENT`, where Linux opens the terminal (and names it
-  from its devpts's root, `/0`, once detached); with another devpts in the
-  place by then it is `ENODEV`, as on Linux for a master opened by a
-  devtmpfs's `ptmx`, where Linux still opens the terminal of a master opened
-  by the devpts's own. A mount on
+  alone. A mount on
   a terminal's name can still be unmounted by that name once the terminal's
   master is closed, where on Linux the name is gone (`umount2` is `ENOENT`) and
   the devpts below stays in use (`EBUSY`). These are being implemented.

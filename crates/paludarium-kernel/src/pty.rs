@@ -2857,15 +2857,26 @@ fn terminal_ioctl(
             }
             let flags = arg as u32;
             let fd = c.files.reserve(c.group.nofile())?;
-            // The slave in the devpts the master finds now, by the mount it
-            // was opened through (`devpts_mntget`): its own, or none
-            // (`ENODEV`) where the place has another devpts by now. The
-            // place is the one its descriptor's mount shows its node at,
-            // when that is another than the kernel's own.
+            // The slave in the devpts the master finds now (`devpts_mntget`):
+            // on the mount it is on itself, wherever that is and whatever
+            // covers it, if that is of the devpts. That of a `ptmx` of `/dev`
+            // is not: then by the place, its own, or none (`ENODEV`) where
+            // that has another devpts by now. The place is the one its
+            // descriptor's mount shows its node at, when that is another than
+            // the kernel's own.
             let (place, root) = match side {
                 Side::Master(master) => (descriptor.shown.as_deref(), master.devpts.root()),
                 Side::Slave(_) => (None, crate::devices::pts_root(0)),
             };
+            // One of a `ptmx` alone goes up to what it is mounted on first
+            // (`follow_up`), and is the place itself once it was taken off.
+            let alone = [&root[..], b"/ptmx"].concat();
+            let keeps = descriptor.keeps.clone().filter(|pin| {
+                let (mount, off) = (pin.mount(), pin.unmounted());
+                let on = mount.kernels_root();
+                on == Some(&root[..]) || off && on == Some(&alone[..])
+            });
+            let on_it = place.filter(|_| keeps.is_some());
             let its = |kept: Option<&paludarium_vfs::Kept>| match side {
                 Side::Master(master) => master.devpts.is(kept),
                 Side::Slave(_) => true,
@@ -2878,26 +2889,27 @@ fn terminal_ioctl(
                 .or_else(|e| if unplaced { Err(e) } else { Ok(None) })
                 .inspect_err(|_| c.files.unreserve(fd))?
                 .map(|place| {
+                    if let Some(at) = on_it {
+                        return Ok(at.strip_suffix(b"/ptmx").unwrap_or(at).to_vec());
+                    }
                     let (dir, kept) = c.files.namespaced().devpts_of(place, true)?;
                     its(kept.as_ref()).then_some(dir).ok_or(Errno(19))
                 })
                 .transpose()
                 .inspect_err(|_| c.files.unreserve(fd))?;
             let path = [&root[..], format!("/{}", terminal.index).as_bytes()].concat();
-            let shown =
-                devpts.map(|dir| [&dir[..], format!("/{}", terminal.index).as_bytes()].concat());
+            let shown = devpts.map(|dir| {
+                if on_it == Some(&dir[..]) {
+                    return dir;
+                }
+                [&dir[..], format!("/{}", terminal.index).as_bytes()].concat()
+            });
             let place = shown.as_deref().unwrap_or(&path);
             // Landlock is asked before the terminal is.
             let opened = crate::files::landlock_peer(c, &path, place, flags)
                 .and_then(|rights| Ok((open_slave(c, &terminal, flags, false)?, rights)));
             match opened {
                 Ok((slave, rights)) => {
-                    // The mount the master is on, wherever that is now, if it
-                    // is of the devpts: that of a `ptmx` of `/dev` is not.
-                    let keeps = descriptor
-                        .keeps
-                        .clone()
-                        .filter(|pin| pin.mount().kernels_root() == Some(&root[..]));
                     crate::files::fill_peer(c, fd, (slave, rights), (path, shown), keeps, flags);
                     Ok(u64::from(fd))
                 }

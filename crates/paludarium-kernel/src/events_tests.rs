@@ -3726,6 +3726,42 @@ fn veth_fixture() -> Fixture {
     }
     f
 }
+/// A device whose IPv6 is turned off leaves its groups, and joins them as it
+/// is turned on, each told of with that (`ipv6_mc_down`, `ipv6_mc_up`).
+#[test]
+fn a_turn_of_a_device_s_ipv6_tells_of_its_groups() {
+    let mut f = veth_fixture();
+    let hears = f.ret(41, [16, 0x803, 0, 0, 0, 0]);
+    // `RTNLGRP_IPV6_MCADDR`.
+    f.mem.write(GuestAddr(DATA), &38u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(54, [hears, 270, 1, DATA, 4, 0]), 0);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = 10_000_000_000 + millis * 1_000_000;
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    // Its link-local address joins its solicited-node group.
+    at(&mut f, 3_000);
+    netlink_replies(&mut f, hears);
+    for (text, kind, ms) in [(b"1", 57, 6_000), (b"0", 56, 9_000)] {
+        let path = b"/proc/sys/net/ipv6/conf/vb/disable_ipv6\0";
+        f.mem.write(GuestAddr(DATA), path).unwrap();
+        let fd = f.ret(257, [-100i64 as u64, DATA, 1, 0, 0, 0]);
+        f.mem.write(GuestAddr(DATA), text).unwrap();
+        assert_eq!(f.ret(1, [fd, DATA, 1, 0, 0, 0]), 1);
+        assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+        at(&mut f, ms);
+        let told = netlink_replies(&mut f, hears);
+        assert!(!told.is_empty(), "{kind}");
+        for message in told {
+            assert_eq!(
+                (message.0, &message.4[4..8]),
+                (kind, &1001u32.to_le_bytes()[..])
+            );
+        }
+    }
+}
 /// An anycast address `va` joins (`IPV6_JOIN_ANYCAST`) takes packets in
 /// by its route (`RTN_ANYCAST`), as a local one does
 /// (`ip6_rt_get_dev_rcu`): a datagram to it comes to a socket bound to
@@ -7037,28 +7073,6 @@ fn a_read_under_so_rcvlowat_leaves_the_reset_for_the_next() {
         receive_bytes(&mut f, server, 200, 0).map(|b| b.len()),
         Ok(0)
     );
-}
-/// The interface requests that set or delete an address (`SIOCSIFADDR`,
-/// `SIOCSIFBRDADDR`, `SIOCSIFNETMASK`, `SIOCSIFDSTADDR`, `SIOCDIFADDR`)
-/// are not here: `ENOTTY`, on an IPv4 and on an IPv6 socket.
-#[test]
-fn the_requests_that_set_an_interfaces_address_are_not_here() {
-    let mut f = network_fixture(&[]);
-    let mut request = [0u8; 40];
-    request[..2].copy_from_slice(b"lo");
-    request[16] = 2;
-    request[20..24].copy_from_slice(&[127, 0, 0, 2]);
-    for family in [2, 10] {
-        let fd = f.ret(41, [family, 2, 0, 0, 0, 0]);
-        for name in [0x8916u64, 0x891a, 0x891c, 0x8918, 0x8936] {
-            f.mem.write(GuestAddr(DATA), &request).unwrap();
-            assert_eq!(
-                f.ret(16, [fd, name, DATA, 0, 0, 0]) as i64,
-                -25,
-                "{name:#x}"
-            );
-        }
-    }
 }
 /// `SO_RCVLOWAT` is of a connection of the loopback alone: a socket not
 /// connected, a listener, one that has disconnected and a UDP socket refuse
@@ -10889,6 +10903,87 @@ fn netlink_dumps_the_routes_of_a_new_namespaces_loopback() {
         (24, 2, 0x8000_0200, 32)
     );
     assert_eq!(lookup(&mut f, 10, 0, &one, 18), (2, 0, 0, -101));
+}
+/// `SIOCSIFADDR` and the requests beside it, as the guests
+/// `interface-addresses` and `interface-addresses6` measure them.
+#[test]
+fn interface_requests_set_addresses() {
+    const AT: u64 = DATA + 0x400;
+    let mut f = network_fixture(&[]);
+    let error = |n: i32| Errno(n).to_syscall_return();
+    let socket = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let request = |f: &mut Fixture, name: &[u8], command: u64, ip: [u8; 4]| {
+        let mut raw = [0; 40];
+        raw[..name.len()].copy_from_slice(name);
+        raw[16] = 2;
+        raw[20..24].copy_from_slice(&ip);
+        f.mem.write(GuestAddr(AT), &raw).unwrap();
+        let done = f.ret(16, [socket, command, AT, 0, 0, 0]);
+        f.mem.read(GuestAddr(AT + 20), &mut raw[20..24]).unwrap();
+        (done, [raw[20], raw[21], raw[22], raw[23]])
+    };
+    // What each gives: the address, its mask, broadcast address and peer.
+    let of = |f: &mut Fixture, name: &[u8]| {
+        [0x8915, 0x891b, 0x8919, 0x8917].map(|get| request(f, name, get, [0; 4]))
+    };
+    let ok = |values: [[u8; 4]; 4]| values.map(|value| (0, value));
+    // `lo` has no broadcast address of its own.
+    assert_eq!(request(&mut f, b"lo:1", 0x8916, [10, 1, 2, 3]).0, 0);
+    let (local, none) = ([10, 1, 2, 3], [0; 4]);
+    assert_eq!(
+        of(&mut f, b"lo:1"),
+        ok([local, [255, 0, 0, 0], none, local])
+    );
+    for (command, value) in [
+        (0x891c, [255, 255, 255, 0]),
+        (0x891a, [10, 1, 2, 9]),
+        (0x8918, [10, 1, 2, 4]),
+    ] {
+        assert_eq!(request(&mut f, b"lo:1", command, value).0, 0);
+    }
+    let set = ok([local, [255, 255, 255, 0], [10, 1, 2, 9], [10, 1, 2, 4]]);
+    assert_eq!(of(&mut f, b"lo:1"), set);
+    for (name, command, value, gives) in [
+        (&b"lo:1"[..], 0x8916, [224, 0, 0, 1], 22),
+        (b"lo:1", 0x891c, [255, 0, 255, 0], 22),
+        (b"lo:2", 0x891c, [255, 0, 0, 0], 99),
+        (b"none", 0x8916, local, 19),
+        (b"lo:2", 0x8914, none, 99),
+    ] {
+        assert_eq!(request(&mut f, name, command, value).0, error(gives));
+    }
+    assert_eq!(of(&mut f, b"lo:1"), set);
+    // `SIOCSIFFLAGS` of a label, without `IFF_UP` (the family's place).
+    let mut raw = [0; 40];
+    raw[..4].copy_from_slice(b"lo:1");
+    f.mem.write(GuestAddr(AT), &raw).unwrap();
+    assert_eq!(f.ret(16, [socket, 0x8914, AT, 0, 0, 0]), 0);
+    assert_eq!(of(&mut f, b"lo:1")[0].0, error(99));
+    assert_eq!(of(&mut f, b"lo")[0], (0, [127, 0, 0, 1]));
+    // An IPv6 socket's name a device by its index.
+    let socket = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    let mut six = [0; 24];
+    six[..2].copy_from_slice(&[0x20, 1]);
+    (six[16], six[20]) = (64, 1);
+    f.mem.write(GuestAddr(AT), &six).unwrap();
+    for (command, gives) in [
+        (0x8916, 0),
+        (0x8916, error(17)),
+        (0x8936, 0),
+        (0x8936, error(99)),
+        (0x8918, error(19)),
+        (0x8916, 0),
+    ] {
+        assert_eq!(
+            f.ret(16, [socket, command, AT, 0, 0, 0]),
+            gives,
+            "{command:#x}"
+        );
+    }
+    // The length goes before whether the address is there.
+    six[16] = 129;
+    f.mem.write(GuestAddr(AT), &six).unwrap();
+    assert_eq!(f.ret(16, [socket, 0x8916, AT, 0, 0, 0]), error(22));
 }
 #[test]
 fn interface_requests_take_unix_and_netlink_sockets() {

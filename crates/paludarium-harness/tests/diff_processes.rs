@@ -1162,6 +1162,12 @@ mod linux {
         int3 => ("int3", "single-step"),
         // Makes a network namespace and a pair of devices in it
         // (CAP_SYS_ADMIN, CAP_NET_ADMIN), then asks as a user.
+        interface_addresses => ("interface-addresses", "interface-addresses", root),
+        // Makes a network namespace and a pair of devices in it
+        // (CAP_SYS_ADMIN, CAP_NET_ADMIN), then asks as a user.
+        interface_addresses6 => ("interface-addresses6", "interface-addresses6", root),
+        // Makes a network namespace and a pair of devices in it
+        // (CAP_SYS_ADMIN, CAP_NET_ADMIN), then asks as a user.
         interface_requests => ("interface-requests", "interface-requests", root),
         invalid_clone => ("invalid-clone", "process"),
         invalid_wait => ("invalid-wait", "process"),

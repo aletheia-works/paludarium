@@ -518,3 +518,272 @@ fn the_walk_of_the_permissions_stays_at_a_root_in_proc() {
     assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
     assert_eq!([walked(&e, &dir), walked(&e, &below)], [Ok(()); 2]);
 }
+
+/// Makes the directory at `place` the root, as `chroot` does once it has found
+/// and checked it.
+fn enter(e: &mut Env, place: &paludarium_vfs::Route) -> Result<u64, paludarium_types::Errno> {
+    let (k, t) = (&mut *e.k, &mut e.t);
+    k.files.call_begins();
+    let mut c = crate::syscalls::Context {
+        number: CHROOT,
+        tid: t.tid,
+        host: &*k.host,
+        shared_host: &k.host,
+        files: &mut k.files,
+        process: &mut t.state,
+        cpu: &mut t.cpu,
+        mem: &e.m,
+        cancellation: &k.cancellation,
+        inbox: &k.inbox,
+        group: &k.group,
+        processes: &k.processes,
+    };
+    let entered = crate::files::enter_root(&mut c, place);
+    k.files.call_ends();
+    entered
+}
+const CHROOT: u64 = 161;
+const ENOENT: i64 = -2;
+fn link(e: &mut Env, target: &str, at: &str) {
+    let (target, at) = (e.put(0, target), e.put(1, at));
+    assert_eq!(e.call(88, [target, at, 0, 0, 0]), 0);
+}
+/// [`uncovered`], with links to absolute paths and a directory that the cover
+/// has not.
+fn uncovered_with_links() -> Env {
+    let (mut e, _fd) = uncovered();
+    assert_eq!(on(&mut e, 83, "/tmp/t/dir/only"), 0);
+    make(&mut e, "/tmp/t/dir/only/name", "only");
+    link(&mut e, "/name", "/tmp/t/dir/link");
+    link(&mut e, "/../name", "/tmp/t/dir/up");
+    link(&mut e, "/sub", "/tmp/t/dir/to_sub");
+    e
+}
+
+/// A root that is handed with the start of its walk is the directory found from
+/// there, on its mount: its absolute paths and links start in that one, below
+/// what covers it, and a `..` at it goes on into the cover. By the path alone
+/// it is what the path leads to.
+#[test]
+fn a_root_is_the_directory_found_from_the_start_it_is_handed_with() {
+    use paludarium_types::Errno;
+    use paludarium_vfs::Route;
+    let names = [
+        "/name",
+        "//./name",
+        "/sub/name",
+        "/link",
+        "/own",
+        "/cover",
+        "/sub/../name",
+        "/../name",
+        "/up",
+        "/to_sub/../../name",
+    ];
+    for (bind, above) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("bind {bind}, above {above}");
+        let covered = || {
+            let mut e = uncovered_with_links();
+            let dir = Route::from_root("/tmp/t/dir");
+            let held = e.k.files.fs().held_there(&dir).unwrap();
+            cover(&mut e, bind);
+            if above {
+                mount(&mut e, "", "/tmp");
+            }
+            (e, dir, held)
+        };
+        // By the path alone, as on main.
+        let (mut e, dir, held) = covered();
+        let text = enter(&mut e, &dir);
+        if above {
+            assert_eq!(text, Err(Errno::ENOENT), "{what}");
+            assert_eq!(e.k.files.root(), b"/", "{what}");
+        } else {
+            assert_eq!(text, Ok(0), "{what}");
+            assert!(!e.k.files.root_place().keeps_start(), "{what}");
+            assert_ne!(e.k.files.root_keeps(), Some(held.unique()), "{what}");
+            let sizes = names.map(|name| size(&mut e, CWD, name));
+            let top = [5, 5, 5, ENOENT, ENOENT, 0, 5, 5, ENOENT, ENOENT];
+            assert_eq!(sizes, top, "{what}");
+        }
+        let only = dir.join(b"only");
+        assert_eq!(enter(&mut covered().0, &only), Err(Errno::ENOENT), "{what}");
+
+        // From the start.
+        let (mut e, _, held) = covered();
+        let below = Route::on(held.clone(), dir.shown().to_vec());
+        assert_eq!(enter(&mut e, &below), Ok(0), "{what}");
+        assert_eq!(e.k.files.root(), b"/tmp/t/dir", "{what}");
+        assert_eq!(e.k.files.root_place(), below, "{what}");
+        // The file system of the process tells it, through the page cache.
+        assert_eq!(e.k.files.fs().root_place(), below, "{what}");
+        assert_eq!(e.k.files.root_keeps(), Some(held.unique()), "{what}");
+        let on = e.k.files.view().on_mount_at(true, b"/tmp/t/dir");
+        assert_eq!(on, Some(held.unique()), "{what}");
+        let sizes = names.map(|name| size(&mut e, CWD, name));
+        let own = [3, 3, 3, 3, 0, ENOENT, 5, 5, 5, 5];
+        assert_eq!(sizes, own, "{what}");
+        // A path that a check resolves by hand comes to the same files.
+        let resolved = ["link", "up"].map(|name| {
+            let files = &e.k.files;
+            let found = crate::files::looked_up_at(files, &below.join(name.as_bytes()));
+            let found = files.fs().metadata(&found.unwrap(), true);
+            found.map(|stat| stat.size)
+        });
+        assert_eq!(resolved, [Ok(3), Ok(5)], "{what}");
+
+        // A directory below the start, which the cover has not.
+        let (mut e, _, held) = covered();
+        let only = Route::on(held, dir.shown().to_vec()).join(b"only");
+        assert_eq!(enter(&mut e, &only), Ok(0), "{what}");
+        assert_eq!(e.k.files.root(), b"/tmp/t/dir/only", "{what}");
+        let sizes = ["/name", "/../name", "/own"].map(|name| size(&mut e, CWD, name));
+        assert_eq!(sizes, [4, 4, ENOENT], "{what}");
+    }
+}
+
+/// It stays that directory when something is mounted on it or on one above it
+/// later.
+#[test]
+fn a_root_entered_from_a_start_stays_below_a_later_mount() {
+    use paludarium_vfs::Route;
+    for at in ["/tmp/t/dir/only", "/tmp/t/dir", "/tmp"] {
+        let mut e = uncovered_with_links();
+        let tmpfs = Route::from_root("/tmp/t");
+        let held = e.k.files.fs().held_there(&tmpfs).unwrap();
+        let only = Route::on(held.clone(), tmpfs.into_shown()).join(b"dir/only");
+        assert_eq!(enter(&mut e, &only), Ok(0));
+        assert_eq!(size(&mut e, CWD, "/name"), 4);
+        let there = e.k.files.namespaced();
+        there.bind(b"/tmp/t/other", at.as_bytes(), false).unwrap();
+        assert_eq!(size(&mut e, CWD, "/name"), 4, "{at}");
+        let now = Route::on(held, only.into_shown());
+        assert_eq!(e.k.files.root_place(), now, "{at}");
+    }
+}
+
+/// What a caller may do on the way from such a root is asked of the
+/// directories that the walk goes by, not of those of the cover.
+#[test]
+fn the_permissions_on_the_way_from_a_root_are_of_the_directory_it_was_found_as() {
+    use paludarium_vfs::Route;
+    const CHMOD: u64 = 90;
+    const LCHOWN: u64 = 94;
+    const EACCES: i64 = -13;
+    for from_start in [false, true] {
+        let mut e = uncovered_with_links();
+        link(&mut e, "/sub/name", "/tmp/t/dir/to_name");
+        // A directory that anyone writes, with another user's link.
+        assert_eq!(on(&mut e, 83, "/tmp/t/dir/shared"), 0);
+        link(&mut e, "/name", "/tmp/t/dir/shared/theirs");
+        link(&mut e, "/shared/theirs", "/tmp/t/dir/to_theirs");
+        let theirs = e.put(0, "/tmp/t/dir/shared/theirs");
+        assert_eq!(e.call(LCHOWN, [theirs, 1001, 1001, 0, 0]), 0);
+        let shared = e.put(0, "/tmp/t/dir/shared");
+        assert_eq!(e.call(CHMOD, [shared, 0o1777, 0, 0, 0]), 0);
+        let dir = Route::from_root("/tmp/t/dir");
+        let held = e.k.files.fs().held_there(&dir).unwrap();
+        cover(&mut e, false);
+        link(&mut e, "/sub/name", "/tmp/t/dir/to_name");
+        let sub = e.put(0, "/tmp/t/dir/sub");
+        assert_eq!(e.call(CHMOD, [sub, 0o700, 0, 0, 0]), 0);
+        let place = match from_start {
+            true => Route::on(held, dir.into_shown()),
+            false => dir,
+        };
+        assert_eq!(enter(&mut e, &place), Ok(0));
+        let files = &e.k.files;
+        let links = &files.protected_symlinks;
+        links.store(1, std::sync::atomic::Ordering::SeqCst);
+        let credentials = &mut e.t.state.credentials;
+        (credentials.fsuid, credentials.euid, credentials.uid) = (1000, 1000, 1000);
+        credentials.effective = 0;
+        let found = ["/sub/name", "/to_name", "/to_theirs"].map(|name| {
+            let fd = open(&mut e, CWD, name, 0);
+            fd.min(0)
+        });
+        let expected = match from_start {
+            true => [0, 0, EACCES],
+            false => [EACCES, EACCES, ENOENT],
+        };
+        assert_eq!(found, expected, "from the start: {from_start}");
+    }
+}
+
+/// The root of all, covered since, is the one below the cover by its path, and
+/// the cover from a start there.
+#[test]
+fn a_root_on_the_cover_of_the_root_of_all_is_told_by_its_start() {
+    use paludarium_vfs::Route;
+    let covered = || {
+        let (mut e, _fd) = uncovered();
+        let root = Route::from_root("/");
+        let held = e.k.files.fs().held_there(&root).unwrap();
+        mount(&mut e, "/tmp/t/other", "/");
+        let below = Route::on(held, b"/".to_vec());
+        let top = e.k.files.fs().up(&below).unwrap();
+        (e, [root, below, top])
+    };
+    for (i, sizes) in [[ENOENT, 3], [ENOENT, 3], [5, ENOENT]]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut e, places) = covered();
+        assert_eq!(enter(&mut e, &places[i]), Ok(0), "{i}");
+        let files = &e.k.files;
+        assert_eq!(files.root(), b"/", "{i}");
+        assert_eq!(files.root_place(), places[i], "{i}");
+        assert_eq!(files.chrooted(), i > 0, "{i}");
+        let names = ["/name", "/tmp/t/dir/name"];
+        assert_eq!(names.map(|name| size(&mut e, CWD, name)), sizes, "{i}");
+        // A new mount namespace has it by its path.
+        assert_eq!(e.call(272, [0x2_0000, 0, 0, 0, 0]), 0);
+        assert!(!e.k.files.root_place().keeps_start(), "{i}");
+        assert_eq!(
+            names.map(|name| size(&mut e, CWD, name)),
+            [ENOENT, 3],
+            "{i}"
+        );
+    }
+}
+
+/// A root that is handed by its path alone is what that leads to, whatever the
+/// path looks like, in a root too; a path that leads nowhere changes none.
+#[test]
+fn a_root_by_its_path_alone_is_what_that_leads_to() {
+    use paludarium_types::Errno;
+    use paludarium_vfs::Route;
+    const NOENT: Errno = Errno::ENOENT;
+    let (root, dir) = (&b"/"[..], &b"/tmp/t/dir"[..]);
+    for inside in [false, true] {
+        let was = if inside { dir } else { root };
+        for (path, entered, now) in [
+            ("", Ok(0), root),
+            ("/", Ok(0), root),
+            ("//", Ok(0), root),
+            ("tmp/t", Ok(0), b"/tmp/t"),
+            ("/tmp/t/dir", Ok(0), dir),
+            ("/tmp/t/dir/", Ok(0), dir),
+            ("/tmp//t/./dir/sub/..", Ok(0), dir),
+            ("/tmp/t/gone", Err(NOENT), was),
+            ("/proc/sys", Ok(0), b"/proc/sys"),
+            ("gone", Err(NOENT), was),
+        ] {
+            let (mut e, _fd) = uncovered();
+            if inside {
+                assert_eq!(on(&mut e, CHROOT, "/tmp/t/dir"), 0);
+            }
+            let what = format!("{path:?}, inside {inside}");
+            assert_eq!(enter(&mut e, &Route::from_root(path)), entered, "{what}");
+            let files = &e.k.files;
+            assert_eq!(files.root(), now, "{what}");
+            assert!(!files.root_place().keeps_start(), "{what}");
+            assert_eq!(files.chrooted(), now != root, "{what}");
+            let there = files.namespaced();
+            let on = paludarium_vfs::FileSystem::mount_unique(&*there, now);
+            assert_eq!(files.view().on_mount_at(true, now), on, "{what}");
+            let kept = (entered.is_ok() || inside).then_some(on).flatten();
+            assert_eq!(files.root_keeps(), kept, "{what}");
+        }
+    }
+}

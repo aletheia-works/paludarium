@@ -704,3 +704,76 @@ fn a_way_that_is_not_searched_answers_for_a_name_removed_or_moved() {
         assert!(e.there(there), "{there}");
     }
 }
+
+/// The way to a name of the kernel's that a bind mount shows is searched
+/// before a call looks at the name, or at what is written after it: `EACCES`
+/// from every call for a directory on the way that the caller may not search,
+/// and what the name answers where all may be searched.
+#[test]
+fn a_way_through_a_bind_that_is_not_searched_answers_for_every_name() {
+    const EXECVE: u64 = 59;
+    const EXDEV: i64 = -18;
+    let mut e = Env::new();
+    for base in ["/tmp/priv", "/tmp/open"] {
+        e.directory(base, 0o755, 0);
+        for (from, name) in [
+            ("/dev/mqueue", "queues"),
+            ("/proc", "proc"),
+            ("/dev", "dev"),
+            ("/dev/pts", "pts"),
+        ] {
+            let at = format!("{base}/{name}");
+            e.directory(&at, 0o777, 0);
+            assert_eq!(e.bind(from, &at), 0, "{at}");
+        }
+    }
+    assert_eq!(e.on(CHMOD, "/tmp/priv", [0o700, 0]), 0);
+    e.directory("/tmp/made", 0o777, 0);
+    let queue = e.put(8, "/dev/mqueue/there");
+    assert_eq!(e.call(133, [queue, 0o100644, 0, 0, 0]), 0);
+    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+    let mut wrong = Vec::new();
+    for (name, answer, linked) in [
+        ("queues/there", 0, EXDEV),
+        ("queues/none", ENOENT, ENOENT),
+        ("queues/there/x", ENOTDIR, ENOTDIR),
+        ("queues/none/x", ENOENT, ENOENT),
+        ("proc/version", 0, EXDEV),
+        ("proc/none", ENOENT, ENOENT),
+        ("proc/version/x", ENOTDIR, ENOTDIR),
+        ("proc/version/..", ENOTDIR, ENOTDIR),
+        ("proc/none/x", ENOENT, ENOENT),
+        ("dev/null/x", ENOTDIR, ENOTDIR),
+        ("dev/none/x", ENOENT, ENOENT),
+        ("pts/ptmx/x", ENOTDIR, ENOTDIR),
+    ] {
+        for (base, closed) in [("/tmp/priv", true), ("/tmp/open", false)] {
+            let (at, made) = (e.put(8, &format!("{base}/{name}")), e.put(1, "/tmp/made/x"));
+            if !closed && answer != 0 {
+                // listxattr.
+                assert_eq!(e.call(194, [at, 0, 0, 0, 0]), answer, "{name}");
+            }
+            let answers = [
+                // stat, lstat, access, statfs and link.
+                e.call(4, [at, 0x60_8000, 0, 0, 0]),
+                e.call(6, [at, 0x60_8000, 0, 0, 0]),
+                e.call(ACCESS, [at, 0, 0, 0, 0]),
+                e.call(137, [at, 0x60_8000, 0, 0, 0]),
+                e.call(86, [at, made, 0, 0, 0]),
+            ];
+            let wanted = match closed {
+                true => [EACCES; 5],
+                false => [answer, answer, answer, answer, linked],
+            };
+            if answers != wanted {
+                wrong.push(format!("{base}/{name}: {answers:?}, not {wanted:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // A program by the link of a descriptor that is not open.
+    for (base, answer) in [("/tmp/priv", EACCES), ("/tmp/open", ENOENT)] {
+        let program = format!("{base}/proc/self/fd/77");
+        assert_eq!(e.on(EXECVE, &program, [0, 0]), answer, "{program}");
+    }
+}

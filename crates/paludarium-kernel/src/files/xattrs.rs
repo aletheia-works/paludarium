@@ -157,8 +157,9 @@ impl Target {
         if let Some((stat, ..)) = generated_stat(c, &path, follow)? {
             return Ok(Self::Generated { path, follow, stat });
         }
-        // A walk leaves out the last name's status when it does not need it.
-        let stat = match walked {
+        // A walk leaves out the last name's status when it does not need it, and
+        // what it found by a bind mount of the kernel's files is none of theirs.
+        let stat = match walked.filter(|_| !super::generated(&path)) {
             Some(stat) => stat,
             None => match c.files.fs().metadata(&path, follow) {
                 // A link on the way to a file the kernel generates.

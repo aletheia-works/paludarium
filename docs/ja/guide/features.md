@@ -811,6 +811,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `POLLOUT`、`POLLRDNORM`、`POLLWRNORM` を返し（`DEFAULT_POLLMASK`）、`epoll_ctl` は拒みます
   （`EPERM`）。`/dev/random` は `POLLIN` と `POLLRDNORM` を返します。
 
+- `epoll_ctl` が確かめる順は、Linux 7.4 の `do_epoll_ctl_file` と同じです。`EPOLL_CTL_DEL` のほかで
+  読むイベント（`EFAULT`）、2 つの記述子（`EBADF`）、ファイルをポーリングできるか（`EPERM`）の
+  あとで、1 つ目が epoll で、ファイルがそれ自身でないことと、操作（`EINVAL`）を見ます。
+
 - `ppoll`・`select`・`pselect6` も同じように待ちます。Linux と同じく、残りの時間を
   タイムアウトの引数に書き戻し（0 のタイムアウトには書き戻しません）、`ppoll` と
   `pselect6` は一時的なシグナルのマスクを受け取り、ハンドラはそのマスクで動きます。

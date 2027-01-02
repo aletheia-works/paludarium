@@ -7007,6 +7007,38 @@ mod stdin_readiness {
         let mut f = fixture();
         assert_eq!(poll(&mut f, 50), (1, POLLIN as u16, 0));
     }
+    /// `epoll_ctl` looks at the event, the two descriptors, whether the file
+    /// can be polled, and then at the epoll and the operation
+    /// (`do_epoll_ctl_file`, in Linux 7.4's order; `epoll-ctl-order.c`).
+    #[test]
+    fn epoll_ctl_refuses_in_linuxs_order() {
+        let mut f = fixture();
+        let epoll = f.ret(291, &[0]);
+        assert_eq!(f.ret(22, &[DATA + 72]), 0);
+        let pipe = f.mem.read_u64(GuestAddr(DATA + 72)).unwrap() & 0xffff_ffff;
+        let plain = put(&mut f, 0x600, b"/not-polled");
+        let plain = f.ret(2, &[plain, 0o102, 0o600]);
+        let (none, event) = (99, DATA + 512);
+        for (epfd, op, fd, event, expected) in [
+            (none, 1, none, 0, Errno::EFAULT),
+            (pipe, 7, pipe, 0, Errno::EFAULT),
+            (none, 2, none, 0, Errno::EBADF),
+            (pipe, 1, none, event, Errno::EBADF),
+            (none, 1, plain, event, Errno::EBADF),
+            (pipe, 1, plain, event, Errno::EPERM),
+            (epoll, 7, plain, event, Errno::EPERM),
+            (epoll, 2, plain, 0, Errno::EPERM),
+            (pipe, 1, pipe, event, Errno::EINVAL),
+            (epoll, 7, pipe, event, Errno::EINVAL),
+            (epoll, 2, pipe, 0, Errno::ENOENT),
+        ] {
+            assert_eq!(
+                f.ret(233, &[epfd, op, fd, event]),
+                errno(expected),
+                "{epfd} {op} {fd} {event:#x}"
+            );
+        }
+    }
     /// `epoll_wait` for one event, without waiting.
     fn epoll_wait(f: &mut Fixture, epfd: u64) -> u64 {
         f.ret(232, &[epfd, DATA + 512, 1, 0])

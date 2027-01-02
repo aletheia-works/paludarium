@@ -1027,6 +1027,7 @@ mod linux {
         // Only master has unshare's UNSHARE_EMPTY_MNTNS and clone3's
         // CLONE_EMPTY_MNTNS (9d4e752a24f7), which need CAP_SYS_ADMIN.
         empty_mntns => ("empty-mntns", "empty-mntns", root, latest),
+        epoll_ctl_order => ("epoll-ctl-order", "epoll-ctl-order"),
         epoll_tell_calls => ("epoll-tell-calls", "epoll-tell", root),
         epoll_tell_datagrams => ("epoll-tell-datagrams", "epoll-tell", root),
         epoll_tell_neighbours => ("epoll-tell-neighbours", "epoll-tell", root),

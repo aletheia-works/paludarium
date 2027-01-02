@@ -954,6 +954,11 @@ kernel.
   (`DEFAULT_POLLMASK`) and `epoll_ctl` refuses it (`EPERM`); `/dev/random`
   gives `POLLIN` and `POLLRDNORM`.
 
+- `epoll_ctl` checks in the order of Linux 7.4's `do_epoll_ctl_file`: the event
+  it reads for anything but `EPOLL_CTL_DEL` (`EFAULT`), the two descriptors
+  (`EBADF`), whether the file can be polled (`EPERM`), and only then whether the
+  first is an epoll and not the file itself, and the operation (`EINVAL`).
+
 - `ppoll`, `select` and `pselect6` wait the same way. They write the time
   left back to their timeout (not a zero one), as Linux does, and `ppoll` and
   `pselect6` take a temporary signal mask, which a handler runs with.

@@ -693,10 +693,6 @@ impl Route4 {
             fib_flags: 0,
         }
     }
-    /// The same route of the table, whatever its preferred source.
-    fn same(&self, other: &Self) -> bool {
-        self.dst == other.dst && self.len == other.len && self.kind == other.kind
-    }
     /// Where it goes in the trie: by destination, the longer prefix first,
     /// the local table's before the main one's.
     fn place(&self) -> (u32, Reverse<u8>, Reverse<u32>) {
@@ -2807,39 +2803,13 @@ impl Addresses {
         gone.push(target);
         let mut events = Vec::new();
         for address in gone {
-            // `fib_del_ifaddr`'s order: the prefix route, the broadcast ones,
-            // then the local one, each named with no priority.
-            let candidates = self.candidates(&address, true);
-            let (local, rest) = candidates
-                .split_first()
-                .map_or((None, &[][..]), |(l, r)| (Some(l.clone()), r));
-            // The prefix route is local on `lo`, unicast elsewhere.
-            let mut order: Vec<Route4> = rest
-                .iter()
-                .filter(|r| r.kind != Kind::Broadcast)
-                .map(|r| Route4 {
-                    priority: 0,
-                    ..r.clone()
-                })
-                .collect();
-            order.extend(rest.iter().filter(|r| r.kind == Kind::Broadcast).cloned());
-            order.extend(local);
+            let order = self.routes_of_gone(&address);
             if let Some(i) = self.v4.iter().position(|a| *a == address) {
                 self.v4.remove(i);
             }
-            // `fib_del_ifaddr` looks at the device's other addresses.
-            let wanted: Vec<Route4> = self
-                .v4
-                .iter()
-                .filter(|a| a.index == address.index)
-                .flat_map(|a| self.candidates(a, true))
-                .collect();
             events.push(Event::DelAddr4(address.clone()));
             let mut local_gone = false;
             for route in order {
-                if wanted.iter().any(|r| r.same(&route)) {
-                    continue;
-                }
                 local_gone |= route.kind == Kind::Local && route.len == 32;
                 self.kernel_del4(&route, &mut events);
             }
@@ -3189,6 +3159,50 @@ impl Addresses {
                     && !a.tentative()
             })
     }
+    /// The routes that go with `gone`, an address still there, in the order
+    /// `fib_del_ifaddr` removes them: its prefix route, the broadcast ones,
+    /// then the local one, each from its primary address and named with no
+    /// priority. A broadcast or the local one stays for another address of
+    /// its device whose primary is the same address, and only for that: one
+    /// of another is a route of its own, from there.
+    fn routes_of_gone(&self, gone: &V4) -> Vec<Route4> {
+        let prefix = |a: &V4| Ipv4Addr::from(u32::from(a.address) & a.mask());
+        let last = |a: &V4| Ipv4Addr::from(u32::from(a.address) | !a.mask());
+        let source = self.primary_of(gone);
+        let route = |dst, len, kind| Route4::kernel(dst, len, kind, source, gone.oif());
+        let mut routes = Vec::new();
+        let any = prefix(gone);
+        let subnet =
+            !gone.secondary() && !any.is_unspecified() && (any != gone.local || gone.prefix < 32);
+        if subnet && gone.flags & NO_PREFIX_ROUTE == 0 {
+            routes.push(route(any, gone.prefix, gone.prefix_kind()));
+        }
+        let others: Vec<&V4> = self
+            .v4
+            .iter()
+            .filter(|a| a.index == gone.index && *a != gone && self.primary_of(a) == source)
+            .collect();
+        let stays = |to: Ipv4Addr| {
+            others.iter().any(|a| {
+                a.broadcast == Some(to)
+                    || !a.secondary()
+                        && a.prefix < 31
+                        && !prefix(a).is_unspecified()
+                        && (to == last(a) || to == prefix(a))
+            })
+        };
+        let own = gone.broadcast.filter(|b| !b.is_unspecified());
+        let of_subnet = (subnet && gone.prefix < 31).then(|| [last(gone), any]);
+        for to in own.into_iter().chain(of_subnet.into_iter().flatten()) {
+            if !stays(to) {
+                routes.push(route(to, 32, Kind::Broadcast));
+            }
+        }
+        if !others.iter().any(|a| a.local == gone.local) {
+            routes.push(route(gone.local, 32, Kind::Local));
+        }
+        routes
+    }
     /// The primary address whose subnet `secondary` is in, or itself.
     fn primary_of(&self, address: &V4) -> Ipv4Addr {
         if !address.secondary() {
@@ -3416,6 +3430,14 @@ impl Addresses {
     fn kernel_add4(&mut self, mut route: Route4, events: &mut Vec<Event>) {
         route.linkdown = route.scope != SCOPE_HOST && self.no_carrier.contains(&route.oif);
         self.create4(route.table);
+        // `fib_create_info`, as for any route: an address that is a
+        // broadcast route's too is no source.
+        if route
+            .prefsrc
+            .is_some_and(|source| !self.valid_prefsrc4(source, &route))
+        {
+            return;
+        }
         if let Ok(Some(flags)) = self.insert4(route.clone(), F_CREATE | F_APPEND) {
             events.push(Event::NewRoute4(route, flags));
         }
@@ -6038,6 +6060,55 @@ mod tests {
         assert_eq!(a.add_route4(&further, &up).map(|_| ()), Err(ENETUNREACH));
         let route = a.lookup4("10.6.0.9".parse().unwrap()).unwrap();
         assert_eq!(route.gateway, Some("10.0.0.2".parse().unwrap()));
+    }
+    /// A broadcast route goes with the address it is from, though another
+    /// address of the device has one to the same address from itself, and
+    /// stays for another address of the same primary
+    /// (`fib_del_ifaddr`). An address that is a broadcast one already is no
+    /// source of a route (`fib_valid_prefsrc`), but of its local one.
+    #[test]
+    fn a_broadcast_route_goes_with_the_address_it_is_from() {
+        let mut a = Addresses::isolated();
+        a.device_up4(1000);
+        a.device_up4(1002);
+        let mut add = |index: i32, local: &str, prefix: u8, broadcast: &str| {
+            let new = V4 {
+                index,
+                label: b"va".to_vec(),
+                broadcast: Some(broadcast.parse().unwrap()),
+                ..v4(local, prefix)
+            };
+            told(&a.add_v4(new, Lifetimes::FOREVER, false, true, 0).unwrap())
+        };
+        add(1000, "10.0.0.1", 8, "10.255.255.255");
+        add(1000, "10.0.1.1", 16, "10.255.255.255");
+        add(1000, "10.0.1.2", 16, "10.255.255.255");
+        assert_eq!(
+            add(1002, "10.255.255.255", 8, "10.255.255.255"),
+            [
+                "+addr 10.255.255.255/8",
+                "+route 255 10.255.255.255/32 Local 0xc00"
+            ]
+        );
+        let mut del = |local: &str, prefix: u8| {
+            let ip = Some(local.parse().unwrap());
+            told(&a.del_v4(1000, ip, None, prefix, None).unwrap())
+        };
+        // A secondary's own goes alone: the primary's are from there too.
+        assert_eq!(
+            del("10.0.1.2", 16),
+            ["-addr 10.0.1.2/16", "-route 255 10.0.1.2/32 Local"]
+        );
+        assert_eq!(
+            del("10.0.1.1", 16),
+            [
+                "-addr 10.0.1.1/16",
+                "-route 254 10.0.0.0/16 Unicast",
+                "-route 255 10.255.255.255/32 Broadcast",
+                "-route 255 10.0.255.255/32 Broadcast",
+                "-route 255 10.0.1.1/32 Local"
+            ]
+        );
     }
     #[test]
     fn a_veth_ends_addresses_bring_unicast_routes_that_follow_its_state() {

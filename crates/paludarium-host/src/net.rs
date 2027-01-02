@@ -772,12 +772,17 @@ impl Stream {
     /// once this side is shut down, the error of a failed connection,
     /// `ENOMEM` where its memory has no room for them ([`Self::set_memory`]).
     pub fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
-        self.write_ended(buf).map(|(n, _)| n)
+        self.write_ended(buf, |_| {}).map(|(n, _)| n)
     }
     /// [`Self::write`], which also gives where the bytes it queued end in
     /// all this stream has queued to send, as one write sees it however
-    /// others go at once.
-    pub fn write_ended(&self, buf: &[u8]) -> Result<(usize, u64), Errno> {
+    /// others go at once. `queued` hears how many it queued before the
+    /// driver does, and so before the peer has any of them.
+    pub fn write_ended(
+        &self,
+        buf: &[u8],
+        queued: impl FnOnce(usize),
+    ) -> Result<(usize, u64), Errno> {
         let mut s = self.lock();
         let room = Self::sendable(&s)?;
         if room == 0 && !buf.is_empty() {
@@ -790,6 +795,7 @@ impl Stream {
         s.sending.extend(&buf[..n]);
         s.queued_in_all += n as u64;
         let end = s.queued_in_all;
+        queued(n);
         drop(s);
         self.kick();
         Ok((n, end))
@@ -2342,20 +2348,20 @@ mod tests {
     #[test]
     fn a_write_ends_where_all_queued_so_far_ends() {
         let stream = Stream::new("127.0.0.1:80".parse().unwrap());
-        assert_eq!(stream.write_ended(b"x"), Err(Errno::EAGAIN));
+        assert_eq!(stream.write_ended(b"x", |_| {}), Err(Errno::EAGAIN));
         stream.connected(None);
-        assert_eq!(stream.write_ended(b"hello"), Ok((5, 5)));
+        assert_eq!(stream.write_ended(b"hello", |_| {}), Ok((5, 5)));
         assert_eq!(stream.take(3), b"hel");
         assert_eq!(stream.write(b"abc"), Ok(3));
-        assert_eq!(stream.write_ended(b"de"), Ok((2, 10)));
+        assert_eq!(stream.write_ended(b"de", |_| {}), Ok((2, 10)));
         // A write past the room queues and counts what fits; a full
         // buffer takes none.
         let big = vec![7; BUFFER];
         assert_eq!(
-            stream.write_ended(&big),
+            stream.write_ended(&big, |_| {}),
             Ok((BUFFER - 7, BUFFER as u64 + 3))
         );
-        assert_eq!(stream.write_ended(b"x"), Err(Errno::EAGAIN));
+        assert_eq!(stream.write_ended(b"x", |_| {}), Err(Errno::EAGAIN));
     }
 
     #[test]

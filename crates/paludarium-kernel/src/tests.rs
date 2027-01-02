@@ -20224,6 +20224,60 @@ mod old_forms {
     const MAP_SHARED: u64 = 1;
     const MAP_PRIVATE: u64 = 2;
     const MAP_ANONYMOUS: u64 = 0x20;
+    /// Shared memory of no file has the size it was made with, however far a
+    /// mapping of it grows (`shmem_fault`'s `SIGBUS`).
+    #[test]
+    fn a_grown_mapping_of_shared_memory_ends_where_the_memory_does() {
+        let mut f = fixture();
+        let read = |f: &Fixture, addr: u64| {
+            let mut b = [0];
+            let got = f.mem.read(GuestAddr(addr), &mut b);
+            got.map(|()| b[0]).map_err(|fault| fault.bus)
+        };
+        let segment = f.ret(29, &[0, 0x2000, 0o1600]);
+        for segment in [None, Some(segment)] {
+            let at = match segment {
+                Some(id) => f.ret(30, &[id, 0, 0]),
+                None => f.ret(9, &[0, 0x2000, 3, MAP_SHARED | MAP_ANONYMOUS, u64::MAX, 0]),
+            };
+            f.mem.write(GuestAddr(at), b"a").unwrap();
+            f.mem.write(GuestAddr(at + 0x1000), b"b").unwrap();
+            // Within it a mapping grows as it was.
+            assert_eq!(f.ret(25, &[at, 0x2000, 0x1000, 0, 0]), at);
+            let to = f.ret(25, &[at, 0x1000, 0x2000, 1, 0]);
+            assert_eq!(read(&f, to + 0x1000), Ok(b'b'));
+            let to = f.ret(25, &[to, 0x2000, 0x4000, 1, 0]);
+            assert_eq!([0, 0x1000].map(|n| read(&f, to + n)), [Ok(b'a'), Ok(b'b')]);
+            assert_eq!([0x2000, 0x3000].map(|n| read(&f, to + n)), [Err(true); 2]);
+            // A second mapping of it from its second page.
+            let second = f.ret(25, &[to + 0x1000, 0, 0x2000, 1, 0]);
+            assert_eq!(
+                [0, 0x1000].map(|n| read(&f, second + n)),
+                [Ok(b'b'), Err(true)]
+            );
+        }
+        let at = f.ret(9, &[0, 0x2000, 3, MAP_SHARED | MAP_ANONYMOUS, u64::MAX, 0]);
+        assert_eq!(f.ret(216, &[at, 0x2000, 0, 1, 0]), 0);
+        assert_eq!([0, 0x1000].map(|n| read(&f, at + n)), [Ok(0), Err(true)]);
+    }
+    /// A locked private mapping that becomes writable has pages of its own
+    /// at once (`mprotect_fixup`), when a hole then fails the call too.
+    #[test]
+    fn a_locked_mapping_gets_its_own_pages_when_mprotect_fails_later() {
+        let mut f = fixture();
+        let at = f.ret(9, &[0, 0x3000, 1, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0]);
+        assert_eq!(f.ret(11, &[at + 0x2000, 0x1000]), 0);
+        assert_eq!(f.ret(149, &[at, 0x2000]), 0);
+        let own = |f: &Fixture| {
+            f.mem
+                .view()
+                .usage(at, at + 0x2000)
+                .map(|usage| usage.anonymous)
+        };
+        let before = own(&f);
+        assert_eq!(f.ret(10, &[at, 0x3000, 3]), errno(Errno::ENOMEM));
+        assert_eq!((before, own(&f)), (Some(0), Some(2)));
+    }
     #[test]
     fn remap_file_pages_maps_other_pages_of_shared_memory() {
         let mut f = fixture();
@@ -21465,7 +21519,14 @@ mod inotify {
             ("none, no reader", broken, file, 0, 0, Err(pipe)),
             ("from the end, no reader", broken, file, 100, 10, Err(pipe)),
             ("none of a queue, no reader", broken, q, 0, 0, Err(pipe)),
-            ("none of a pipe, full", full, from_full, u64::MAX, 0, Ok(0)),
+            (
+                "none of a pipe, full",
+                full,
+                from_full,
+                u64::MAX,
+                0,
+                Err(again),
+            ),
         ] {
             f.mem.write_u64(GuestAddr(at), from).unwrap();
             let offset = if from == u64::MAX { 0 } else { at };
@@ -21695,6 +21756,74 @@ mod inotify {
                         ));
                     }
                 }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+    /// A `sendfile` from a file that is no regular one: a pipe takes what a
+    /// `splice` of the file gives, after it has answered for its room, and
+    /// anything else only what can be sought in and a `splice` reads, as
+    /// `/dev/zero`; a stream is refused (EINVAL) even with no bytes asked
+    /// for. An eventfd and `/dev/full` have nothing that a splice writes
+    /// with. All are counted. The rows are Linux 7.4's
+    /// (`sendfile-other-files.c`).
+    #[test]
+    fn a_sendfile_from_a_file_of_another_kind_goes_as_a_splice_does() {
+        let mut f = fixture();
+        let outputs = outputs(&mut f);
+        let mut open = |at: u64, name: &[u8]| {
+            let name = put(&f, DATA + at, name);
+            f.ret(2, &[name, 2, 0])
+        };
+        let (zero, null) = (open(0x600, b"/dev/zero"), open(0x640, b"/dev/null"));
+        let no_splice = open(0x680, b"/dev/full");
+        let event = f.ret(290, &[7, 0]);
+        assert_eq!(f.ret(53, &[1, 1, 0, DATA + 0x7a0]), 0);
+        let mut pair = [0; 8];
+        f.mem.read(GuestAddr(DATA + 0x7a0), &mut pair).unwrap();
+        let (stream, other) = (u64::from(pair[0]), u64::from(pair[4]));
+        let text = put(&f, DATA + 0x6c0, b"some text");
+        assert_eq!(f.ret(1, &[other, text, 9]), 9);
+        let (refused, unseekable) = (-(Errno::EINVAL.0 as i64), -(Errno::ESPIPE.0 as i64));
+        let full = -(Errno::EAGAIN.0 as i64);
+        let mut wrong = Vec::new();
+        // What a pipe with room and a file take of 16 bytes, whether the
+        // file can be sought in, and whether it takes an offset.
+        for (name, input, to_pipe, to_file, seeks, offsets) in [
+            ("zero", zero, 16, 16, true, true),
+            ("full", no_splice, 16, 16, true, true),
+            ("null", null, refused, refused, true, true),
+            ("a stream", stream, 9, refused, false, false),
+            ("an eventfd", event, refused, refused, true, false),
+        ] {
+            assert!((input as i64) >= 0, "{name}: {}", input as i64);
+            for (out_name, out) in outputs {
+                for (at, count) in [(false, 0), (false, 16), (true, 16)] {
+                    let result = match out_name {
+                        _ if at && !offsets => unseekable,
+                        "full" => full,
+                        "room" if count == 0 => 0,
+                        "room" => to_pipe,
+                        _ if count == 0 && seeks => 0,
+                        _ => to_file,
+                    };
+                    let counts = [u64::from(result != unseekable); 2];
+                    let got = sent_and_counted(&mut f, out, input, at, count);
+                    if got != (result, counts) {
+                        wrong.push(format!(
+                            "{name} to {out_name}, at {at}, {count}: {got:?}, not {result}"
+                        ));
+                    }
+                }
+            }
+        }
+        let plain = put(&f, DATA + 0x6c0, b"/tmp/some-text");
+        let plain = f.ret(2, &[plain, 0o102, 0o600]);
+        assert_eq!(f.ret(1, &[plain, text, 9]), 9);
+        for (name, out) in [("an eventfd", event), ("/dev/full", no_splice)] {
+            let got = sent_and_counted(&mut f, out, plain, true, 8);
+            if got != (refused, [1; 2]) {
+                wrong.push(format!("a file to {name}: {got:?}"));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -22045,11 +22174,11 @@ mod inotify {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
-    /// Other files that are not plain ones answer a `sendfile` as they did:
-    /// the pipe is not asked first for one that is no regular file, and a
-    /// file of `/proc` with text sends it.
+    /// Other files that are not plain ones answer a `sendfile` with what a
+    /// `splice` of them gives, after the pipe it goes to, and a file of
+    /// `/proc` with text sends it.
     #[test]
-    fn a_sendfile_from_other_special_files_is_as_it_was() {
+    fn a_sendfile_from_other_special_files_asks_its_pipe_first() {
         let mut f = fixture();
         let outputs = outputs(&mut f);
         let event = f.ret(290, &[0, 0]);
@@ -22082,29 +22211,29 @@ mod inotify {
     }
     const OTHER_SPECIAL_FILES: &str = "
 eventfd room false 0: 0 [1, 1]
-eventfd room false 2: -22 [0, 0]
+eventfd room false 2: -22 [1, 1]
 eventfd room true 0: -29 [0, 0]
 eventfd room true 2: -29 [0, 0]
-eventfd full false 0: 0 [1, 1]
-eventfd full false 2: -22 [0, 0]
+eventfd full false 0: -11 [1, 1]
+eventfd full false 2: -11 [1, 1]
 eventfd full true 0: -29 [0, 0]
 eventfd full true 2: -29 [0, 0]
 eventfd file false 0: 0 [1, 1]
-eventfd file false 2: -22 [0, 0]
+eventfd file false 2: -22 [1, 1]
 eventfd file true 0: -29 [0, 0]
 eventfd file true 2: -29 [0, 0]
 zero room false 0: 0 [1, 1]
-zero room false 2: -22 [0, 0]
+zero room false 2: 2 [1, 1]
 zero room true 0: 0 [1, 1]
-zero room true 2: -22 [0, 0]
-zero full false 0: 0 [1, 1]
-zero full false 2: -22 [0, 0]
-zero full true 0: 0 [1, 1]
-zero full true 2: -22 [0, 0]
+zero room true 2: 2 [1, 1]
+zero full false 0: -11 [1, 1]
+zero full false 2: -11 [1, 1]
+zero full true 0: -11 [1, 1]
+zero full true 2: -11 [1, 1]
 zero file false 0: 0 [1, 1]
-zero file false 2: -22 [0, 0]
+zero file false 2: 2 [1, 1]
 zero file true 0: 0 [1, 1]
-zero file true 2: -22 [0, 0]
+zero file true 2: 2 [1, 1]
 comm room false 0: 0 [1, 1]
 comm room false 2: 1 [1, 1]
 comm room true 0: 0 [1, 1]
@@ -22118,15 +22247,15 @@ comm file false 2: 0 [1, 1]
 comm file true 0: 0 [1, 1]
 comm file true 2: 1 [1, 1]
 pipe room false 0: 0 [1, 1]
-pipe room false 2: -22 [0, 0]
+pipe room false 2: -22 [1, 1]
 pipe room true 0: -29 [0, 0]
 pipe room true 2: -29 [0, 0]
-pipe full false 0: 0 [1, 1]
-pipe full false 2: -22 [0, 0]
+pipe full false 0: -11 [1, 1]
+pipe full false 2: -11 [1, 1]
 pipe full true 0: -29 [0, 0]
 pipe full true 2: -29 [0, 0]
-pipe file false 0: 0 [1, 1]
-pipe file false 2: -22 [0, 0]
+pipe file false 0: -22 [1, 1]
+pipe file false 2: -22 [1, 1]
 pipe file true 0: -29 [0, 0]
 pipe file true 2: -29 [0, 0]
 ";
@@ -29974,6 +30103,76 @@ fn a_directory_opened_is_named_as_the_walk_ends() {
             assert_eq!(f.ret(80, &[home]), 0);
         }
         f.ret(3, &[fd]);
+    }
+}
+/// A working directory that `rmdir`, or a rename onto it, removed has no name
+/// in it any more, whatever has its path by now: `getcwd` is `ENOENT` and its
+/// link in `/proc` says that it is deleted, in a process it was copied to as
+/// well. A rename of a directory above it still moves it, and one of what has
+/// its path does not.
+#[test]
+fn a_removed_working_directory_has_no_names() {
+    const ENOENT: i64 = -2;
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        f.mem
+            .write(GuestAddr(DATA), &[text, b"\0"].concat())
+            .unwrap();
+        DATA
+    };
+    let read = |f: &mut Fixture, n: u64| -> Vec<u8> {
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out
+    };
+    let rename = |f: &mut Fixture, from: &[u8], to: &[u8]| {
+        let p = s(f, from);
+        let to = [to, b"\0"].concat();
+        f.mem.write(GuestAddr(DATA + 0x800), &to).unwrap();
+        assert_eq!(f.ret(82, &[p, DATA + 0x800]), 0);
+    };
+    let mut f = fixture();
+    let call = |f: &mut Fixture, number: u64, path: &[u8], more: u64| {
+        let p = s(f, path);
+        f.ret(number, &[p, more, 0]) as i64
+    };
+    // What the link of its `cwd` in `/proc` reads, and what `getcwd` gives.
+    let named = |f: &mut Fixture| {
+        let p = s(f, b"/proc/self/cwd");
+        let n = f.ret(89, &[p, DATA + 0x1000, 256]);
+        let link = read(f, n);
+        (link, f.ret(79, &[DATA + 0x1000, 256]) as i64)
+    };
+    for onto in [false, true] {
+        for dir in [&b"/tmp/d"[..], b"/tmp/d/w"] {
+            assert_eq!(call(&mut f, 83, dir, 0o755), 0);
+        }
+        assert_eq!(call(&mut f, 80, b"/tmp/d/w", 0), 0);
+        if onto {
+            assert_eq!(call(&mut f, 83, b"/tmp/d/v", 0o755), 0);
+            rename(&mut f, b"/tmp/d/v", b"/tmp/d/w");
+        } else {
+            assert_eq!(call(&mut f, 84, b"/tmp/d/w", 0), 0);
+            assert_eq!(named(&mut f), (b"/tmp/d/w (deleted)".to_vec(), ENOENT));
+            assert_eq!(call(&mut f, 83, b"/tmp/d/w", 0o755), 0);
+        }
+        // Another directory has its path now, with a name in it.
+        assert_eq!(call(&mut f, 83, b"/tmp/d/w/in", 0o755), 0);
+        for name in [&b"in"[..], b"./in", b"in/..", b"none"] {
+            assert_eq!(call(&mut f, 21, name, 0), ENOENT, "access {name:?}");
+            assert_eq!(call(&mut f, 83, name, 0o755), ENOENT, "mkdir {name:?}");
+        }
+        assert_eq!(named(&mut f), (b"/tmp/d/w (deleted)".to_vec(), ENOENT));
+        rename(&mut f, b"/tmp/d/w", b"/tmp/d/u");
+        assert_eq!(named(&mut f).0, b"/tmp/d/w (deleted)");
+        rename(&mut f, b"/tmp/d", b"/tmp/e");
+        assert_eq!(named(&mut f).0, b"/tmp/e/w (deleted)");
+        // Another is as any, and the one before is not missed.
+        assert_eq!(call(&mut f, 80, b"/tmp/e/u", 0), 0);
+        assert_eq!(named(&mut f).0, b"/tmp/e/u");
+        assert_eq!(call(&mut f, 84, b"in", 0), 0);
+        assert_eq!(call(&mut f, 80, b"/tmp", 0), 0);
+        assert_eq!(call(&mut f, 84, b"/tmp/e/u", 0), 0);
+        assert_eq!(call(&mut f, 84, b"/tmp/e", 0), 0);
     }
 }
 /// A directory a descriptor holds is named where a rename moved it, by

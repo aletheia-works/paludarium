@@ -1281,6 +1281,8 @@ mod linux {
         // Linux master sends from an MCTP interface with no address (8af20defc4ed);
         // makes a network namespace (CAP_SYS_ADMIN).
         mctp_no_address => ("mctp-no-address", "mctp-no-address", root, latest),
+        // Mounts a tmpfs in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        modification_times => ("modification-times", "modification-times", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         mount_in_use => ("mount-in-use", "mount-in-use", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
@@ -2256,6 +2258,8 @@ mod linux {
         processes_unnamed_names => ("unnamed-names", "unnamed-names", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),
+        // Makes a network namespace as root.
+        processes_urgent_byte_place => ("urgent-byte-place", "urgent-byte-place", root),
         processes_usage => ("usage", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_user_namespaces => ("user-namespaces", "process", root),
@@ -2375,6 +2379,8 @@ mod linux {
         read_write_order => ("read-write-order", "read-write-order", root, latest),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         remount_in_use => ("remount-in-use", "remount-in-use", root),
+        // Becomes another user, and makes a mount namespace.
+        removed_working_directory => ("removed-working-directory", "removed-working-directory", root),
         // Mounts, and becomes another user.
         rename_dots => ("rename-dots", "rename-dots", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);
@@ -2385,6 +2391,7 @@ mod linux {
         // A sendfile with nothing to move, to each kind of pipe and file, with
         // what /proc/self/io counts of it.
         sendfile_none => ("sendfile-none", "sendfile-none"),
+        sendfile_other_files => ("sendfile-other-files", "sendfile-other-files"),
         // A sendfile from files with no read to give, to each kind of pipe and
         // file; opens /proc/self/clear_refs to read (root).
         sendfile_special => ("sendfile-special", "sendfile-special", root),
@@ -2398,6 +2405,7 @@ mod linux {
         // Enters user namespaces other processes made (CAP_SYS_ADMIN).
         setns_pidfd_user => ("setns-pidfd-user", "setns-pidfd-user", root),
         setns_user_dumpable => ("setns-user-dumpable", "setns-user-dumpable", root),
+        shared_memory_end => ("shared-memory-end", "shared-memory-end"),
         signalfd_calls => ("signalfd-calls", "signalfd"),
         signalfd_child => ("signalfd-child", "signalfd"),
         signalfd_edges => ("signalfd-edges", "signalfd"),
@@ -2660,6 +2668,10 @@ mod linux {
         veth_multicast => ("veth-multicast", "veth-multicast", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_neigh => ("veth-neigh", "veth-neigh", root),
+        // Makes network namespaces with a veth pair.
+        veth_over_mtu => ("veth-over-mtu", "veth-over-mtu", root),
+        // Makes network namespaces with a veth pair.
+        veth_over_mtu6 => ("veth-over-mtu6", "veth-over-mtu6", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_path_mtu => ("veth-path-mtu", "veth-path-mtu", root),
         // Only in master has a packet with the don't fragment bit an ID of 0 where it is a

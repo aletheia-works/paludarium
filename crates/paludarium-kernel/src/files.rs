@@ -270,6 +270,8 @@ impl Clone for Starts {
 #[derive(Clone)]
 struct Cwd {
     path: Vec<u8>,
+    /// Whether it was removed ([`FsStruct::removed`]).
+    removed: bool,
     /// The unique ID of the mount it is on ([`OnMounts`]).
     on: Option<u64>,
     /// The mount it left, if it did.
@@ -644,6 +646,7 @@ impl Default for Files {
             protected_symlinks: Arc::default(),
             fs_struct: Arc::new(Mutex::new(FsStruct {
                 cwd: b"/".to_vec(),
+                removed: false,
                 failfs: InFailfs::default(),
                 cwd_task: None,
                 root_task: None,
@@ -715,6 +718,9 @@ struct Lefts {
 struct FsStruct {
     /// The working directory, a path from the machine's root.
     cwd: Vec<u8>,
+    /// Whether the working directory was removed since it was entered: no
+    /// name is found in it, nor made there, whatever has its path by now.
+    removed: bool,
     /// Whether the working directory or the root is failfs's ([`InFailfs`]).
     failfs: InFailfs,
     /// The task of a working directory in its `/proc` directory, as the
@@ -817,6 +823,10 @@ impl FilesView {
             }
         })
         .unwrap_or(false)
+    }
+    /// Whether the working directory was removed.
+    pub(crate) fn cwd_removed(&self) -> bool {
+        self.read(|fs| fs.removed).unwrap_or(false)
     }
     /// Whether the working directory is in failfs ([`InFailfs`]).
     pub(crate) fn cwd_in_failfs(&self) -> bool {
@@ -1272,6 +1282,28 @@ impl Files {
         }
         Renaming { views }
     }
+    /// The file at `path`, as a hold knows it, if it is a directory.
+    fn directory_key(&self, path: &[u8]) -> Option<(u64, u64)> {
+        let (stat, device) = (self.fs().metadata_on(&Route::from_root(path), false)).ok()?;
+        (stat.mode & 0o170_000 == 0o040_000).then_some((device, stat.inode))
+    }
+    /// The directory `key` was removed, by `rmdir` or a rename onto it: each
+    /// process, in whatever mount namespace, whose working directory it is
+    /// keeps it ([`FsStruct::removed`]). The caller holds
+    /// [`crate::page_cache::PageCaches::moving_paths`] since it found the key.
+    fn directory_removed(&self, key: Option<(u64, u64)>) {
+        let Some(key) = key else { return };
+        for view in self.caches.fs_structs() {
+            let held = view.fs_holds.upgrade().is_some_and(|holds| {
+                let holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
+                holds.home.as_ref().is_some_and(|home| home.key() == key)
+            });
+            if held && let Some(cell) = view.fs_struct.upgrade() {
+                cell.lock().unwrap_or_else(PoisonError::into_inner).removed = true;
+            }
+        }
+        self.starts_changed();
+    }
     /// This process's files as [`FilesView`] shows them to others.
     pub(crate) fn view(&self) -> FilesView {
         FilesView {
@@ -1359,6 +1391,7 @@ impl Files {
             let fs = self.fs_struct();
             Cwd {
                 path: fs.cwd.clone(),
+                removed: fs.removed,
                 on: fs.on.cwd,
                 left: fs.left.cwd.clone(),
                 task: fs.cwd_task.clone(),
@@ -1782,6 +1815,7 @@ impl Files {
             None
         };
         fs.cwd = path;
+        fs.removed = false;
         self.starts_changed();
         fs.failfs.cwd = false;
         fs.on.cwd = mount;
@@ -1810,6 +1844,7 @@ impl Files {
         let mut fs = self.fs_struct();
         fs.left.cwd = None;
         self.starts_changed();
+        fs.removed = false;
         fs.failfs.cwd = true;
         fs.on.cwd = None;
         drop(fs);
@@ -1845,6 +1880,9 @@ impl Files {
         let cwd = self.current_cwd();
         if cwd.in_failfs {
             return Err(Errno::EOPNOTSUPP);
+        }
+        if cwd.removed {
+            return Err(Errno::ENOENT);
         }
         Ok((Route::from_root(cwd.path), cwd.on))
     }
@@ -1926,10 +1964,13 @@ impl Files {
     fn root_task(&self) -> Option<crate::proc::Held> {
         self.fs_struct().root_task.clone()
     }
-    /// Whether the working directory is the `/proc` directory of a process
-    /// or a thread that is gone ([`unlinked_with_task`]): `getcwd` finds it
-    /// unlinked (`ENOENT`).
+    /// Whether the working directory was removed, or is the `/proc` directory
+    /// of a process or a thread that is gone ([`unlinked_with_task`]):
+    /// `getcwd` finds it unlinked (`ENOENT`).
     fn cwd_unlinked(&self) -> bool {
+        if self.fs_struct().removed {
+            return true;
+        }
         if !self.cwd_task_gone() {
             return false;
         }
@@ -2854,6 +2895,15 @@ impl Files {
         let base = match from.ok_or(Errno::ENOENT)? {
             WalkFrom::Cwd(place) => {
                 let cwd = place.path;
+                // A removed one has no name in it any more. What goes up from
+                // it goes by its path.
+                if place.removed
+                    && p.split(|&b| b == b'/')
+                        .find(|name| !name.is_empty() && *name != b".")
+                        != Some(b"..")
+                {
+                    return Err(Errno::ENOENT);
+                }
                 if place.task.as_ref().is_some_and(crate::proc::Held::gone) {
                     walk_gone_or(place.task.as_ref(), &cwd, &p, cwd == root, named)?;
                 }
@@ -3020,6 +3070,7 @@ impl Files {
                 let fs = self.fs_struct();
                 FsStruct {
                     cwd: fs.cwd.clone(),
+                    removed: fs.removed,
                     failfs: fs.failfs,
                     cwd_task: fs.cwd_task.clone(),
                     root_task: fs.root_task.clone(),
@@ -5227,7 +5278,11 @@ fn read_link(c: &mut Context<'_>, p: Route) -> Result<Vec<u8>, Errno> {
             // Only a link is checked: another file is `EINVAL`.
             Some(target) => {
                 tasks::check(c, &task, path.entry)?;
-                link_name(c, target?, tasks::left(&task, path.entry))
+                let (left, removed) = (
+                    tasks::left(&task, path.entry),
+                    tasks::removed(&task, path.entry),
+                );
+                deleted(link_name(c, target?, left), removed)
             }
             None if path.entry == crate::proc::TaskEntry::Missing => {
                 return Err(Errno::ENOENT);
@@ -5241,7 +5296,10 @@ fn read_link(c: &mut Context<'_>, p: Route) -> Result<Vec<u8>, Errno> {
         target.to_vec()
     } else if let Some(entry) = own_entry(c, &p) {
         if let Some(target) = own_link(c, entry) {
-            link_name(c, target, own_left(c, entry))
+            deleted(
+                link_name(c, target, own_left(c, entry)),
+                own_removed(c, entry),
+            )
         } else {
             let crate::proc::OwnEntry::Descriptor(n) = entry else {
                 return Err(Errno::EINVAL);
@@ -7274,6 +7332,26 @@ fn seeks_nowhere(file: &dyn std::any::Any) -> Option<Result<u64, Errno>> {
         None
     }
 }
+/// Whether the file can be sought in (`FMODE_LSEEK`), if only to stay where
+/// it is.
+fn can_seek(file: &Arc<dyn FileHandle>) -> bool {
+    match file.as_any().and_then(seeks_nowhere) {
+        Some(answer) => answer.is_ok(),
+        None => file.seek(0, 1).is_ok(),
+    }
+}
+/// Whether the file seeks (Linux's `noop_llseek`, or nowhere at all) but is
+/// not opened with FMODE_PREAD or FMODE_PWRITE.
+fn seeks_without_position(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|any| {
+        any.is::<crate::signalfd::SignalFile>()
+            || any.is::<crate::inotify::Instance>()
+            || any.is::<crate::fanotify::Group>()
+            || any.is::<crate::userfaultfd::UserfaultFile>()
+            || any.is::<crate::bpf::MapFile>()
+            || any.is::<crate::bpf_prog::ProgFile>()
+    })
+}
 /// Whether the file takes a position though it does not seek: a pidfd and a
 /// namespace file, which are opened with FMODE_PREAD and FMODE_PWRITE.
 fn positioned_without_seek(file: &Arc<dyn FileHandle>) -> bool {
@@ -7314,16 +7392,7 @@ fn positioned(
     if !positioned_without_seek(&file) {
         file.seek(0, 1).map_err(|_| Errno::ESPIPE)?;
     }
-    // These seek (Linux's `noop_llseek`, or nowhere at all) but are not
-    // opened with FMODE_PREAD or FMODE_PWRITE.
-    if file.as_any().is_some_and(|any| {
-        any.is::<crate::signalfd::SignalFile>()
-            || any.is::<crate::inotify::Instance>()
-            || any.is::<crate::fanotify::Group>()
-            || any.is::<crate::userfaultfd::UserfaultFile>()
-            || any.is::<crate::bpf::MapFile>()
-            || any.is::<crate::bpf_prog::ProgFile>()
-    }) {
+    if seeks_without_position(&file) {
         return Err(Errno::ESPIPE);
     }
     if write && opened_without_pwrite(&file) {
@@ -7361,6 +7430,10 @@ fn opened_without_pwrite(file: &Arc<dyn FileHandle>) -> bool {
 /// (`EINVAL` without): of `/proc`'s files only those of `/proc/sys` have
 /// one, the others at most a plain `write`, as an eventfd has.
 pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
+    // `/dev/full` has a plain write only.
+    if crate::devices::is(file, crate::devices::Kind::Full) {
+        return false;
+    }
     !file.as_any().is_some_and(|any| {
         any.is::<crate::proc::GeneratedFile>()
             || any.is::<crate::proc::ClearRefsFile>()
@@ -8133,27 +8206,30 @@ pub(crate) fn copy_range(
     Ok(copied)
 }
 /// `sendfile(out_fd, in_fd, offset, count)`, in the order of Linux's
-/// do_sendfile: the input must be a readable regular file, and the output a
-/// writable file without O_APPEND. Given an offset, the input's position
+/// do_sendfile: the input must be readable, and the output a writable file
+/// without O_APPEND. Into a pipe goes what a `splice` of the input gives; to
+/// any other file goes a regular file, or one that can be sought in and a
+/// `splice` reads from (`/dev/zero`). Given an offset, the input's position
 /// stays and the offset is written back, even after an error.
 fn sendfile(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let offset = offset_argument(c, a[2])?;
     let result = send(c, a[0], a[1], offset, a[3]);
     if let Some(start) = offset {
-        let sent = result.as_ref().map_or(0, |sent| *sent);
+        let moved = result.as_ref().map_or(0, |&(_, moved)| moved);
         c.mem
-            .write_u64(GuestAddr(a[2]), start + sent)
+            .write_u64(GuestAddr(a[2]), start + moved)
             .map_err(|_| Errno::EFAULT)?;
     }
-    result
+    result.map(|(sent, _)| sent)
 }
+/// How many bytes went, and by how many the input's position moves.
 fn send(
     c: &mut Context<'_>,
     out: u64,
     fd: u64,
     offset: Option<u64>,
     count: u64,
-) -> Result<u64, Errno> {
+) -> Result<(u64, u64), Errno> {
     let input = c.files.descriptor(fd)?.file;
     if !input.opened_to_read() {
         return Err(Errno::EBADF);
@@ -8163,6 +8239,7 @@ fn send(
     let position = input.seek(0, 1);
     let from = match offset {
         Some(offset) if positioned_without_seek(&input) => offset,
+        Some(_) if seeks_without_position(&input) => return Err(Errno::ESPIPE),
         Some(offset) => position.map(|_| offset).map_err(|_| Errno::ESPIPE)?,
         None => position.unwrap_or(0),
     };
@@ -8227,8 +8304,8 @@ fn send(
     // A pipe answers for its room and its readers though there is nothing
     // to move.
     let nothing = |c: &mut Context<'_>| match pipe {
-        Some(to) => splice::room_for_a_file(c, &output, to).map(|()| 0),
-        None => Ok(0),
+        Some(to) => splice::room_for_a_file(c, &output, to).map(|()| (0, 0)),
+        None => Ok((0, 0)),
     };
     // So it does before a file with no read to give is refused, which
     // counts. None of such a file is 0 to a pipe; to anything else only
@@ -8241,20 +8318,36 @@ fn send(
         }
         nothing(c)?;
         if count == 0 && (pipe.is_some() || !at_all) {
-            return Ok(0);
+            return Ok((0, 0));
         }
         crate::io_accounting::reached();
         return Err(Errno::EINVAL);
     }
-    if count == 0 && pipe.is_none() {
-        return Ok(0);
-    }
     let source = input.stat()?;
+    let other = source.mode & 0o170000 != REGULAR;
+    if other {
+        // The pipe answers for its room and its readers before the file.
+        if let Some(to) = pipe {
+            nothing(c)?;
+            if count == 0 {
+                return Ok((0, 0));
+            }
+            let at = (from, offset.is_some());
+            crate::io_accounting::reached();
+            let sent = splice::file_to_pipe(c, &input, at, &output, to, count)?;
+            return Ok((sent, 0));
+        }
+        area(&output, count, output.seek(0, 1).unwrap_or(0))?;
+        // `splice_direct_to_actor` refuses a stream, even no bytes of it.
+        let refused =
+            !can_seek(&input) || count > 0 && !(splice::gives(&input)? && splice::takes(&output)?);
+        if refused {
+            crate::io_accounting::reached();
+            return Err(Errno::EINVAL);
+        }
+    }
     if count == 0 {
-        return match source.mode & 0o170000 == REGULAR {
-            true => nothing(c),
-            false => Ok(0),
-        };
+        return nothing(c);
     }
     // A message queue's file has only a plain read, which nothing splices:
     // a pipe answers first for its room and its readers
@@ -8263,11 +8356,9 @@ fn send(
     if queue && pipe.is_none() {
         // Linux has come to the file by now, and counts the call.
         crate::io_accounting::reached();
-    }
-    if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {
         return Err(Errno::EINVAL);
     }
-    let limited = match queue {
+    let limited = match queue || other {
         true => count,
         false => count.min(read_limit(&input, &source).saturating_sub(from)),
     };
@@ -8283,11 +8374,12 @@ fn send(
         return nothing(c);
     }
     let count = limited;
-    if !has_write_iter(&*output) {
+    if pipe.is_none() && !splice::takes(&output)? {
+        crate::io_accounting::reached();
         return Err(Errno::EINVAL);
     }
     let sent = if let Some(to) = pipe {
-        splice::file_to_pipe(c, &input, from, &output, to, count)?
+        splice::file_to_pipe(c, &input, (from, true), &output, to, count)?
     } else if output.stat()?.mode & 0o170000 == REGULAR {
         let to = output.seek(0, 1)?;
         let count = count.min(size_room(c, to)?);
@@ -8317,10 +8409,13 @@ fn send(
         }
         sent
     };
+    if other {
+        return Ok((sent, 0));
+    }
     if offset.is_none() {
         input.seek((from + sent) as i64, 0)?;
     }
-    Ok(sent)
+    Ok((sent, sent))
 }
 /// The `struct iovec` array of readv, writev and their positioned forms, as
 /// Linux's `import_iovec` reads it (see [`iovecs_checked`]), each buffer
@@ -12753,7 +12848,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 Vec::new()
             };
+            // A rename of a directory onto itself does nothing.
+            let removed = (flags & 2 == 0)
+                .then(|| c.files.directory_key(&new))
+                .flatten()
+                .filter(|key| c.files.directory_key(&old) != Some(*key));
             c.files.fs().rename_with(&old, &new, flags)?;
+            c.files.directory_removed(removed);
             c.files.detach_mounts(replaced);
             // The paths of descriptors under a name that moved; an exchange
             // moves both names.
@@ -12880,7 +12981,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let caches = Arc::clone(&c.files.caches);
             let moving = caches.moving_paths();
             let on = c.files.namespaced().mounts_elsewhere(&p);
+            let removed = if dir { c.files.directory_key(&p) } else { None };
             c.files.fs().unlink(&p, dir)?;
+            c.files.directory_removed(removed);
             c.files.detach_mounts(on);
             drop(moving);
             Ok(0)
@@ -13165,7 +13268,14 @@ fn truncate_to(
         };
     }
     let (cut, told) = crate::inotify::as_one_change(|| {
-        locked(file, || file.truncate(len))?;
+        // `do_truncate` of a path asks for no new modification time, and
+        // `shmem_setattr` gives one where the size changes or pages may go.
+        let same = |found: FileStat| found.size == len && found.blocks == Some(0);
+        if !by_descriptor && file.stat().is_ok_and(same) {
+            file.notify_change(crate::inotify::MODIFY);
+        } else {
+            locked(file, || file.truncate(len))?;
+        }
         if by_descriptor {
             crate::mqueue::truncated(c, &**file);
         }
@@ -13547,7 +13657,9 @@ impl LinkPath {
         match &self.target {
             LinkTarget::Fixed(target) => Ok(target.clone()),
             LinkTarget::OwnProcess => Ok(own_number(c)?.to_string().into_bytes()),
-            LinkTarget::Task(path) => task_link(c, path),
+            LinkTarget::Task(path) => {
+                task_link(c, path).map(|name| deleted(name, task_link_removed(c, path)))
+            }
         }
     }
     /// What `readlinkat(fd, "")` of the link gives: a symbolic link's text,
@@ -16917,6 +17029,17 @@ fn task_link(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
         return target.map(|_| b"/".to_vec());
     }
     target
+}
+/// Whether the link of a process's `/proc` directory at `path` is the
+/// `cwd` of one whose working directory was removed, which `readlink` marks
+/// ([`deleted`]).
+fn task_link_removed(c: &Context<'_>, path: &[u8]) -> bool {
+    if let Some(entry) = own_entry(c, path) {
+        return own_removed(c, entry);
+    }
+    task_path(c, path).is_some_and(|path| {
+        tasks::find(c, &path).is_ok_and(|task| tasks::removed(&task, path.entry))
+    })
 }
 /// The file that opening guest path `p` gives, and the path its descriptor
 /// records: the generated files, a link in `/proc/self/fd` opened again,
@@ -21162,7 +21285,13 @@ impl Renaming {
             // moment for a reader, from the first change to the last.
             let mut locked = cell.lock().unwrap_or_else(PoisonError::into_inner);
             let fs = &mut *locked;
-            follow(&mut fs.cwd, &mut fs.left.cwd, moves);
+            // What has the path of a removed one is another directory: only
+            // those above it take it along.
+            let there: Vec<Move> = (moves.iter())
+                .filter(|(from, _)| !fs.removed || *from != fs.cwd)
+                .cloned()
+                .collect();
+            follow(&mut fs.cwd, &mut fs.left.cwd, &there);
             let mut at = (fs.root.as_ref()).map_or_else(|| b"/".to_vec(), |root| root.path.clone());
             if !follow(&mut at, &mut fs.left.root, moves) {
                 continue;
@@ -22288,6 +22417,18 @@ fn link_name(c: &Context<'_>, target: Vec<u8>, left: bool) -> Vec<u8> {
     } else {
         from_reader(c, target)
     }
+}
+/// The `name` of a link's file, marked once that is `removed`, as Linux's
+/// `d_path` marks it.
+fn deleted(mut name: Vec<u8>, removed: bool) -> Vec<u8> {
+    if removed {
+        name.extend_from_slice(b" (deleted)");
+    }
+    name
+}
+/// Whether this process's `cwd`, if `entry` is that, was removed.
+fn own_removed(c: &Context<'_>, entry: crate::proc::OwnEntry) -> bool {
+    entry == crate::proc::OwnEntry::Cwd && c.files.current_cwd().removed
 }
 /// Whether this process's `cwd` or `root` `entry` left its mount
 /// ([`Left`]).

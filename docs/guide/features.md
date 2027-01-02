@@ -10576,12 +10576,13 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `EINPROGRESS` and then `SO_ERROR` for a nonblocking socket).
   - **Data**: `read`, `write`, `send`/`recv`, `sendto`/`recvfrom` and
     `sendmsg`/`recvmsg`, with `MSG_PEEK`, `MSG_WAITALL`, `MSG_DONTWAIT` and
-    `MSG_NOSIGNAL`. On TCP a blocking `MSG_PEEK` with `MSG_WAITALL` waits
-    until all the bytes it asks for have come, as Linux's does, and leaves
-    them. Its time, the end of the input, an error, a signal or an urgent
-    byte that is next ends it with fewer, and it ends before bytes for which
-    it cannot write its buffer. `SO_PEEK_OFF` moves on with each part it
-    finds. A write goes on until all is sent. A connection the peer
+    `MSG_NOSIGNAL`. On TCP a blocking receive with `MSG_WAITALL` waits
+    until all the bytes it asks for have come, as Linux's does; with
+    `MSG_PEEK` too it leaves them. Its time, the end of the input, an error, a
+    signal or an urgent byte that is next ends it with fewer, and it ends
+    before bytes for which it cannot write its buffer: the next call finds
+    the error, the urgent byte or those bytes. `SO_PEEK_OFF` moves on with
+    each part a peek finds. A write goes on until all is sent. A connection the peer
     reset gives its error once, then the end of input. Sending on a socket
     that never connected, or after `shutdown(SHUT_WR)`, is `EPIPE` with
     `SIGPIPE`; receiving on one that never connected is `ENOTCONN`, or the

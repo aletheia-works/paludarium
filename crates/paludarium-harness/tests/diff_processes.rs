@@ -1119,6 +1119,8 @@ mod linux {
         inet_peek_off => ("inet-peek-off", "inet-peek-off", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         inet_peek_waitall => ("inet-peek-waitall", "inet-peek-waitall", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        inet_read_waitall => ("inet-read-waitall", "inet-peek-waitall", root),
         inotify_calls => ("inotify-calls", "inotify"),
         inotify_close_order => ("inotify-close-order", "inotify"),
         inotify_content => ("inotify-content", "inotify"),

@@ -9003,7 +9003,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     制御メッセージがその代わりになり、同じケーパビリティが要ります。`IP_TOS` のメッセージも優先度を
     決めます。`SO_RCVMARK` や `SO_RCVPRIORITY` を設定した UDP のソケットは、それらを制御メッセージ
     （`SO_MARK`、`SO_PRIORITY`）として、タイムスタンプの次に受け取ります。TCP と AF_UNIX は両方の
-    オプションを保持するだけで、何も渡しません。`IPV6_V6ONLY` はヌルポインターなら 0 です。
+    オプションを保持するだけで、何も渡しません。データグラムの `IP_PKTINFO` と、IPv4 のアドレスへ
+    送る IPv6 のソケットの `IPV6_PKTINFO` は、ソケットが bind したアドレスの代わりの送信元
+    （`ipi_spec_dst`）と、0 でなければソケットのデバイスの代わりに通るデバイス（`ipi_ifindex`）を
+    決めます。送信元が `0.0.0.0` なら経路のもの、名前空間にないアドレスなら `ENETUNREACH`、
+    グループか制限ブロードキャストのアドレスなら `EINVAL`、ないデバイスなら `ENODEV` です。`IPV6_V6ONLY` はヌルポインターなら 0 です。
     ソケットにないレベルを読むと、IPv4 のソケットでは `EOPNOTSUPP`、IPv6 のソケットでは
     `ENOPROTOOPT` です。`SO_TIMESTAMP` とその仲間、`SO_TIMESTAMPING` は AF_UNIX のソケットと同じく
     設定して読み出せ、`SOF_TIMESTAMPING_OPT_ID` には TCP のソケットの接続が要ります

@@ -57,6 +57,8 @@ fn covered(bind: bool) -> (Arc<NamespacedFs>, Route) {
     }
     base.symlink(b"/a/dir/both", b"/a/dir/absolute").unwrap();
     base.symlink(b"own", b"/a/dir/relative").unwrap();
+    base.symlink(b"/both", b"/a/dir/of_root").unwrap();
+    base.symlink(b"/../both", b"/a/dir/up_of_root").unwrap();
     let lower: Arc<dyn FileSystem> = Arc::new(MountedFs::new(base));
     let table = MountTable::new(&*lower);
     let fs = Arc::new(NamespacedFs::new(lower, table));
@@ -647,5 +649,70 @@ fn a_step_up_comes_to_where_the_walk_does() {
         let names = ["beside", "dir/both", "dir/cover"];
         let found = [Some("beside"), Some("below"), None];
         same(&walks, "a mount not here", &gone, &names, &found);
+    }
+}
+
+/// A file system rooted at a place that keeps the start of its walk has for its
+/// root the directory found from there: an absolute link goes on in that one,
+/// below what covers it, and a `..` at it goes on into the cover. Rooted by the
+/// path alone it is what main has.
+#[test]
+fn a_root_found_from_a_start_is_the_directory_below_the_cover() {
+    for bind in [false, true] {
+        let (fs, dir) = covered(bind);
+        let walks = Walks::new(Arc::clone(&fs) as _);
+        let links = ["of_root", "up_of_root"];
+        let texts = |view: &Arc<dyn FileSystem>, from: &Route| {
+            let view = Walks::new(Arc::clone(view));
+            links.map(|name| text(&view, &from.join(name.as_bytes())))
+        };
+        let some = |text: &str| Some(text.to_owned());
+        let plain = Route::from_root(dir.shown());
+        let by_path = walks.rooted(&plain).unwrap();
+        assert_eq!(by_path.root(), b"/a/dir");
+        assert!(by_path.root_mount().is_none());
+        assert_eq!(Walks::new(Arc::clone(&by_path)).root_place(), plain);
+        let on_top = [some("on top"), some("on top")];
+        assert_eq!(texts(&by_path, &dir), on_top, "bind {bind}");
+
+        let found = walks.rooted(&dir).unwrap();
+        let own = Walks::new(Arc::clone(&found));
+        assert_eq!(
+            (own.root(), own.root_place()),
+            (&b"/a/dir"[..], dir.clone())
+        );
+        let below = [some("below"), some("on top")];
+        assert_eq!(texts(&found, &dir), below, "bind {bind}");
+        // Its other paths are walked as they were.
+        let top = plain.join(b"both");
+        assert_eq!(text(&own, &top).as_deref(), Some("on top"));
+        // A walk that came to the root by a link tells no place of the cover.
+        assert_eq!(own.walk_end(&top, true), Some((top, true)));
+        fs.symlink(b"/both", b"/a/beside_link").unwrap();
+        let link = Route::from_root("/a/beside_link");
+        assert_eq!(text(&own, &link).as_deref(), Some("below"));
+        assert_eq!(own.walk_end(&link, true), None);
+        // So is a `..` at that root: it goes on into the cover.
+        fs.symlink(b"/../both", b"/a/beside_up").unwrap();
+        let up = Route::from_root("/a/beside_up");
+        assert_eq!(text(&own, &up).as_deref(), Some("on top"));
+        let (top_view, end) = (Walks::new(by_path), Route::from_root("/a/dir/both"));
+        assert_eq!(top_view.walk_end(&link, true), Some((end, true)));
+
+        // A directory below the start, which the cover has not.
+        let more = walks.rooted(&dir.join(b"sub/more")).unwrap();
+        let more = Walks::new(more);
+        let on = fs.held_there(b"/a").unwrap().unique();
+        assert_eq!(more.whole().root_mount().map(|on| on.unique()), Some(on));
+        let far = more.root_place().join(b"far");
+        assert_eq!(text(&more, &far).as_deref(), Some("far below"));
+
+        // Once the mount of the start is not here, the root is its path's.
+        let top = Route::on(fs.held_mount(b"/a/dir", true).unwrap(), b"/a/dir".to_vec());
+        let on_cover = Walks::new(walks.rooted(&top).unwrap());
+        assert_eq!(on_cover.root_place(), top);
+        fs.umount(fs.mount_id(b"/a/dir"), false).unwrap();
+        assert_eq!(on_cover.root_place(), plain);
+        assert_eq!(text(&on_cover, &link).as_deref(), Some("below"));
     }
 }

@@ -3117,6 +3117,9 @@ impl FileSystem for CoherentFs {
     fn over(&self, mount: &HeldMount, place: &[u8]) -> Option<HeldMount> {
         self.inner.over(mount, place)
     }
+    fn root_mount(&self) -> Option<HeldMount> {
+        self.inner.root_mount()
+    }
     fn above(&self, mount: &HeldMount, place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {
         self.inner.above(mount, place)
     }

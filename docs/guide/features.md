@@ -7711,7 +7711,11 @@ kernel.
     without its carrier sends none of these: its queueing discipline,
     `noop`, drops each (`noop_enqueue`), and `tx_dropped` counts it, of a
     datagram in fragments the first alone, as that stops the rest
-    (`ip_do_fragment`). What they leave out is in the
+    (`ip_do_fragment`). One whose peer does not let in the datagram's
+    packets, more than 4 bytes longer than the peer's MTU
+    (`is_skb_forwardable`), drops the first so too, which the peer counts as
+    `rx_dropped`; one sent in segments (`UDP_SEGMENT`), which counts as one
+    packet, is let in whatever its length. What they leave out is in the
     [limitations](./limitations).
   - `igmp` (`igmp_mc_seq_show`), each device's IPv4 groups, the newest first,
     with their users, under a line of the device with how many it has and the
@@ -7776,7 +7780,9 @@ kernel.
     full receive buffer (`RcvbufErrors` and `InErrors`), by a socket's
     filter or by a read whose buffer cannot be written up to where the data
     ends (`InErrors`), and broadcast or sent to a group that no socket
-    takes (`IgnoredMulti`), each in the counters of the datagram's own IP
+    takes (`IgnoredMulti`), or dropped by a veth end as they were sent
+    (`SndbufErrors`), which a socket with `IP_RECVERR` or `IPV6_RECVERR`
+    for its errors is told of (`ENOBUFS`), each in the counters of the datagram's own IP
     version, so that an IPv6 socket's to an IPv4-mapped address counts in
     `Udp`. TCP's, of IPv4 and IPv6 together, follow the constants
     `tcp_mib_init` sets: the connections opened with `connect`

@@ -2652,6 +2652,10 @@ mod linux {
         veth_multicast => ("veth-multicast", "veth-multicast", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_neigh => ("veth-neigh", "veth-neigh", root),
+        // Makes network namespaces with a veth pair.
+        veth_over_mtu => ("veth-over-mtu", "veth-over-mtu", root),
+        // Makes network namespaces with a veth pair.
+        veth_over_mtu6 => ("veth-over-mtu6", "veth-over-mtu6", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_path_mtu => ("veth-path-mtu", "veth-path-mtu", root),
         // Only in master has a packet with the don't fragment bit an ID of 0 where it is a

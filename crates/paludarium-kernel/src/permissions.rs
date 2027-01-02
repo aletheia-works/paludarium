@@ -1005,8 +1005,8 @@ fn up_out_of_a_mount(files: &Files, dir: u64, raw: &[u8]) -> Result<Option<Route
     if !raw.windows(2).any(|two| two == b"..") || !namespace.shows_generated() {
         return Ok(None);
     }
-    let root = files.root();
-    let on = |place: &[u8]| {
+    let root = files.root_place();
+    let on = |place: &Route| {
         namespace
             .generated_in(&root, place, false)
             .map(|at| at.mount)
@@ -1022,10 +1022,11 @@ fn up_out_of_a_mount(files: &Files, dir: u64, raw: &[u8]) -> Result<Option<Route
     }
     // How far the start is below the mount's root.
     let mut below = 0_i64;
-    let mut above = &place[..];
-    while let Some(slash) = above.iter().rposition(|&b| b == b'/').filter(|&at| at > 0) {
-        above = &above[..slash];
-        if on(above) != Some(mount) {
+    let fs = files.fs();
+    let mut above = place.clone();
+    while let Some(holder) = fs.holder(&above).filter(|at| *at != b"/") {
+        above = holder;
+        if on(&above) != Some(mount) {
             break;
         }
         below += 1;
@@ -1043,8 +1044,10 @@ fn up_out_of_a_mount(files: &Files, dir: u64, raw: &[u8]) -> Result<Option<Route
 }
 /// Whether a mount shows, at `path`, a file of the kernel's of which `is` holds:
 /// its own path, and the directory and the name in that.
-fn shows(files: &Files, path: &[u8], is: impl Fn(&[u8], (&[u8], &[u8])) -> bool) -> bool {
-    let shown = files.namespaced().generated_in(&files.root(), path, false);
+fn shows(files: &Files, path: &Route, is: impl Fn(&[u8], (&[u8], &[u8])) -> bool) -> bool {
+    let shown = files
+        .namespaced()
+        .generated_in(&files.root_place(), path, false);
     shown.is_some_and(|at| {
         let slash = at.file.iter().rposition(|&b| b == b'/').unwrap_or(0);
         is(&at.file, (&at.file[..slash.max(1)], &at.file[slash + 1..]))
@@ -1198,12 +1201,14 @@ fn searched_in_dev<'a>(
 /// `stat`, which the file system gave for `path`, with the mode and owner
 /// `/dev` or `/dev/pts` has now where a bind mount shows it: the mount holds
 /// what they were when it was made.
-fn as_it_is(files: &Files, path: &[u8], stat: FileStat) -> FileStat {
+fn as_it_is(files: &Files, path: &Route, stat: FileStat) -> FileStat {
     use crate::devices::Entry;
     if stat.mode & TYPE != DIRECTORY {
         return stat;
     }
-    let shown = files.namespaced().generated_in(&files.root(), path, false);
+    let shown = files
+        .namespaced()
+        .generated_in(&files.root_place(), path, false);
     match shown.and_then(|at| Some((crate::devices::entry(&at.file)?, at))) {
         Some((entry @ (Entry::Directory | Entry::Pts), at)) => files.nodes_of(&at.file).stat(entry),
         _ => stat,

@@ -642,10 +642,6 @@ still follow 7.0 and are moving to master
   path (080434cbb0). Unit tests cover them. The differential tests compare
   `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
   latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
-- **A namespace link of a process that may not be looked at**: an open with
-  `O_PATH | O_NOFOLLOW` of `/proc/<pid>/ns/net` is `EACCES`, where Linux 7.4
-  opens the link itself, and one with `O_NOFOLLOW` alone is `EACCES` too,
-  where Linux gives `ELOOP` (in progress).
 - **A new name written with a slash after it, on a way through a magic
   link**: a call that makes a name in `/dev`, `/dev/mqueue` or `/proc` asks
   the way to it first (`EACCES` where a directory on it may not be searched).

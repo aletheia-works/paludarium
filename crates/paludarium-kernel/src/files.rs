@@ -13505,12 +13505,9 @@ impl LinkPath {
             // without its `open`, which is what refuses a reader.
             return match tasks::link(&task, path.entry) {
                 Some(target) => {
-                    use crate::proc::TaskEntry::{Cwd, Exe, Root};
-                    // These are there for anyone: who may not read the
-                    // process is refused where the link is read or followed.
-                    if !matches!(path.entry, Cwd | Root | Exe) {
-                        tasks::check(c, &task, path.entry)?;
-                    }
+                    // Who may not read the process is refused where the link
+                    // is read or followed.
+                    tasks::named(c, &task, path.entry)?;
                     target?;
                     Ok(Some(Self {
                         stat: crate::proc::self_link_stat(),
@@ -15519,6 +15516,17 @@ pub(crate) fn open_with(
         let keeps = keeps.map(|pin| kept_for(&*file, pin, flags)).transpose()?;
         Ok(((file, path), landlock, (shown, keeps, again)))
     });
+    // `do_open` asks for a directory (`ENOTDIR`) before `may_open` refuses a last
+    // link that is not followed (`ELOOP`).
+    let opened = opened.map_err(|error| {
+        let asks = intent.refuses_link() && flags & O_DIRECTORY != 0;
+        let is_link =
+            || named(c, &p, false).is_ok_and(|(stat, ..)| stat.mode & 0o170000 == 0o120000);
+        match error {
+            Errno(40) if asks && is_link() => Errno::ENOTDIR,
+            _ => error,
+        }
+    });
     drop(held);
     match opened {
         Ok(((file, path), landlock, (shown, keeps, again))) => {
@@ -17273,9 +17281,10 @@ fn open_path(
         let file_stat = match () {
             () if link => None,
             () if flags & O_PATH != 0 => match tasks::stat(c, p, &task, path.entry, false) {
-                // The number of an `fdinfo` is closed: its name is not there.
+                // The number of an `fdinfo` is closed: its name is not there. Or
+                // its directory may not be searched.
                 Err(e)
-                    if e == Errno::ENOENT
+                    if matches!(e, Errno::ENOENT | Errno::EACCES)
                         && matches!(path.entry, crate::proc::TaskEntry::DescriptorInfo(_)) =>
                 {
                     return Err(e);
@@ -17295,21 +17304,23 @@ fn open_path(
         if flags & O_PATH == 0 {
             tasks::entered(c, &task, &path)?;
         }
+        // The mode of `ns` lets others search it and not read it.
+        let moded = |stat: &FileStat| {
+            stat.mode & 0o170000 == 0o100000 || path.entry == crate::proc::TaskEntry::Namespaces
+        };
         if flags & O_PATH == 0
-            && let Some(stat) = file_stat.filter(|stat| stat.mode & 0o170000 == 0o100000)
+            && let Some(stat) = file_stat.filter(moded)
         {
             crate::permissions::permission(&c.process.credentials, &stat, open_mask(flags))?;
         }
         // `O_PATH` does not open a file, so it skips the check that an open
         // of `environ` or `maps` makes; a link is checked as it is followed.
         if flags & O_PATH == 0 || link {
-            use crate::proc::TaskEntry::{Cwd, Exe, Root};
-            let checked = tasks::check(c, &task, path.entry);
-            // An open that follows no link does not come to that check.
-            if checked.is_err() && intent.refuses_link() && matches!(path.entry, Cwd | Root | Exe) {
-                return Err(Errno(40)); // ELOOP
+            // An open that follows no link comes only to the check of its name.
+            match intent.may_follow() {
+                true => tasks::check(c, &task, path.entry)?,
+                false => tasks::named(c, &task, path.entry)?,
             }
-            checked?;
         }
         // A link of `ns` leads to its namespace's file, which it opens as
         // Linux's `proc_ns_get_link` does.

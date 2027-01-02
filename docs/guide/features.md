@@ -1293,6 +1293,11 @@ kernel.
   family, protocol or type that has none leaves the array as it was. The
   protocol is 0 or `PF_UNIX`.
 
+- After `shutdown(SHUT_RD)` a stream or packet socket still gives what waits
+  in it, and then the end, also to a call that would wait
+  (`unix_stream_read_generic`, `__skb_wait_for_more_packets`); the other end's
+  sends are `EPIPE`.
+
 - `recvmsg` and `recvfrom` take their flags as Linux's AF_UNIX sockets do:
   `MSG_PEEK` leaves the data, and gives copies of the descriptors it passes;
   `MSG_WAITALL` fills a stream's buffer, unless the stream ends, descriptors
@@ -2696,9 +2701,8 @@ kernel.
 
 - Protection keys answer as Linux does on a CPU without them, which the
   virtual CPU is (`CPUID` reports no PKU): no key is ever allocated, not even
-  the default key 0. `pkey_alloc` gives `ENOSPC`, or `EINVAL` for a flag or
-  for rights other than `PKEY_DISABLE_ACCESS` and `PKEY_DISABLE_WRITE`;
-  `pkey_free` gives `EINVAL`; and `pkey_mprotect` with key `-1` is `mprotect`,
+  the default key 0. `pkey_alloc` gives `EINVAL` whatever its arguments
+  (`arch_set_user_pkey_access`), and so does `pkey_free`; and `pkey_mprotect` with key `-1` is `mprotect`,
   while any other key gives `EINVAL` after the checks Linux makes first (an
   empty range succeeds, an overflowing one gives `ENOMEM`).
 
@@ -6608,6 +6612,11 @@ kernel.
   rename brings it back under that root, and is found where another mount
   shows it; `..` from it, or from a directory below it, is `ENOENT` but at
   the process's root, where it stays, as Linux's `path_connected` refuses.
+  `smaps` counts a page of shared memory (of no file, a tmpfs file, a memfd
+  or System V shared memory) as dirty once a store or a `write` wrote it or
+  `fallocate` allocated it, whichever mapping shows it and whatever `msync`
+  did since, as nothing writes shmem's pages back; one that only a read brought
+  in is clean.
   `smaps_rollup` is what `smaps` counts of every VMA summed under one line,
   from the first VMA's start to the last one's end with no flags, file or
   name but `[rollup]`, as Linux's `show_smaps_rollup` makes it: `Pss` is
@@ -10693,7 +10702,11 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     before bytes for which it cannot write its buffer: the next call finds
     the error, the urgent byte or those bytes. `SO_PEEK_OFF` moves on with
     each part a peek finds. A write goes on until all is sent. A connection the peer
-    reset gives its error once, then the end of input. Sending on a socket
+    reset gives its error once, then the end of input; with the peer's end
+    come before, it gives the end alone (`tcp_recvmsg_locked`). What waits in
+    a connection shut for reading is still read, and more may come: only one
+    shut both ways whose peer has not ended answers bytes with a reset, which
+    fails it too (`ECONNRESET`). Sending on a socket
     that never connected, or after `shutdown(SHUT_WR)`, is `EPIPE` with
     `SIGPIPE`; receiving on one that never connected is `ENOTCONN`, or the
     end of input once it is shut for reading.
@@ -11560,11 +11573,12 @@ one only with an `--allow-net`.
   for the thread already as a frame cannot be restored, the process ends at
   once, which is not as Linux ([Limitations](limitations.md)).
 - An `rt_sigreturn` frame whose instruction pointer is in the kernel's half
-  of the addresses (not in the `vsyscall` page), or is no canonical address,
+  of the addresses, or is no canonical address,
   is no such frame: it is restored, as on Linux, the signals that wait are
   taken, a `SIGSEGV` among them in its turn, and the return is the page fault
   of a fetch at that address, or #GP's `SIGSEGV` (`SI_KERNEL`, trap 13) where
-  the address is not canonical. So it is where a tracer sets such an
+  the address is not canonical; in the `vsyscall` page it runs the entry there,
+  as a call of it does. So it is where a tracer sets such an
   instruction pointer. Not where its floating-point state cannot be read, or its `cs`
   or an `ss` that it says to restore strictly does not load: that one
   cannot be restored, registers and all

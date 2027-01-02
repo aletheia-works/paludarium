@@ -276,6 +276,9 @@ impl FileHandle for MemFile {
             _ => 0,
         }
     }
+    fn dirty_page(&self, index: u64) -> bool {
+        matches!(&lock(&self.node).kind, Kind::File(contents) if contents.dirty(index))
+    }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         set_node_mode(&mut lock(&self.node), mode);
         Ok(())

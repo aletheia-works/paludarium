@@ -1840,21 +1840,21 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             );
             timer.wall = timer.clock == crate::timers::TimerClock::Realtime
                 && (a[1] & TIMER_ABSTIME != 0 || timer.shown.clock != 0);
-            // The clock the deadline is kept on, and the one an absolute
-            // expiry is given on.
-            let (base, now) = match timer.clock {
-                _ if timer.wall => (real, real),
-                crate::timers::TimerClock::Realtime => (mono, real),
-                clock => (base_of(clock), base_of(clock)),
+            // The clock the deadline is kept on. An absolute expiry is given
+            // on it too, and one that has passed stays where it is: the
+            // intervals since then are overruns, and the next one counts
+            // from it, as Linux's `hrtimer_forward` has it.
+            let base = if timer.wall {
+                real
+            } else {
+                base_of(timer.clock)
             };
             timer.deadline = (value != 0).then(|| {
-                let delay = if a[1] & TIMER_ABSTIME != 0 {
+                if a[1] & TIMER_ABSTIME != 0 {
                     crate::namespaces::host_time(offsets, timer.shown.clock, value)
-                        .saturating_sub(now)
                 } else {
-                    value.min((i64::MAX as u64).saturating_sub(base))
-                };
-                base.saturating_add(delay)
+                    base.saturating_add(value.min((i64::MAX as u64).saturating_sub(base)))
+                }
             });
             timer.interval = if value == 0 { 0 } else { interval };
             timer.overrun = 0;

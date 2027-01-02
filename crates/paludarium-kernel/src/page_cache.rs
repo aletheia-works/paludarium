@@ -631,6 +631,14 @@ enum Opened {
     Kept(Option<Arc<paludarium_vfs::NamespacedFs>>),
 }
 
+/// The paths of the open files on the mounts that go from one mount namespace, and
+/// the unique IDs of those mounts ([`PageCaches::detaching`]).
+#[derive(Default)]
+pub(crate) struct OnLeaving {
+    pub(crate) paths: Vec<Vec<u8>>,
+    pub(crate) on: Vec<Option<u64>>,
+}
+
 /// A place, what it was opened in, and the unique ID of the mount it was opened
 /// on ([`PageCaches::places_on`]).
 type Listed = (Arc<Mutex<Place>>, Opened, Option<u64>);
@@ -847,34 +855,35 @@ impl PageCaches {
     /// Runs `detach`, which takes the mounts of `departure` away at once
     /// (`MNT_DETACH`). Each open description and kept place on one stays on
     /// it, now alone, and is named from its root, as Linux's `d_path` names
-    /// a file on a detached mount.
+    /// a file on a detached mount. `detach` is given the open files of each table of
+    /// the departure, and is to let their mounts stay, alone.
     pub(crate) fn detaching<T>(
         &self,
         departure: paludarium_vfs::Departure,
-        detach: impl FnOnce(paludarium_vfs::Departure) -> Result<T, Errno>,
+        detach: impl FnOnce(paludarium_vfs::Departure, &[OnLeaving]) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         let mut moved = Vec::new();
+        let mut opens: Vec<OnLeaving> = Vec::new();
+        opens.resize_with(departure.tables.len(), OnLeaving::default);
         for (place, opened, on) in self.places_on() {
             let here = match opened {
-                // On a mount from start-up, which stays.
-                Opened::Description(_) if on.is_none() => continue,
                 Opened::Description(of) => self.namespaced_of(&of),
                 Opened::Kept(of) => of,
             };
-            let Some(leaving) = here.and_then(|here| {
-                departure
-                    .tables
-                    .iter()
-                    .find(|leaving| Arc::ptr_eq(here.table(), leaving.table()))
+            let Some(table) = here.and_then(|here| {
+                let mut tables = departure.tables.iter();
+                tables.position(|leaving| Arc::ptr_eq(here.table(), leaving.table()))
             }) else {
                 continue;
             };
             let path = Place::at(&place).0;
-            if let Some(alone) = leaving.alone(&path, on) {
+            if let Some(alone) = departure.tables[table].alone(&path, on) {
+                opens[table].paths.push(path);
+                opens[table].on.push(on);
                 moved.push((place, alone));
             }
         }
-        let done = detach(departure)?;
+        let done = detach(departure, &opens)?;
         for (place, (root, file)) in moved {
             let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
             (place.path, place.detached) = (file, Some(root));
@@ -1018,7 +1027,7 @@ impl PageCaches {
             .collect()
     }
     /// [`Self::all_places`], each with the unique ID of the mount it was
-    /// opened on: none for a description on a mount from start-up. A place that
+    /// opened on, if it is known. A place that
     /// several descriptions share is there for each: a rename, which would move
     /// it twice, takes it once ([`once_each`]), of the few that it touches.
     fn places_on(&self) -> Vec<Listed> {
@@ -1030,7 +1039,7 @@ impl PageCaches {
                     Device::Mount(_, _, place, on, of) => Some((
                         Arc::clone(place),
                         Opened::Description(Arc::clone(of)),
-                        on.unique,
+                        on.place_on(),
                     )),
                     Device::Fixed(_) => None,
                 })
@@ -1083,10 +1092,11 @@ impl PageCaches {
     pub(crate) fn mounts_moved(&self, moved: &BTreeMap<u64, (Vec<u8>, Vec<u8>)>) {
         let mut places: Vec<(Arc<Mutex<Place>>, u64)> = {
             let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
-            let on = |on: &OnMount| on.unique.or_else(|| Some(on.held.as_ref()?.unique()));
             (opens.values())
                 .filter_map(|(_, device, _)| match device {
-                    Device::Mount(_, _, place, mount, _) => Some((Arc::clone(place), on(mount)?)),
+                    Device::Mount(_, _, place, mount, _) => {
+                        Some((Arc::clone(place), mount.place_on()?))
+                    }
                     Device::Fixed(_) => None,
                 })
                 .collect()
@@ -2089,6 +2099,10 @@ struct OnMount {
     unique: Option<u64>,
 }
 impl OnMount {
+    /// The unique ID of the mount its [`Place`] is on.
+    fn place_on(&self) -> Option<u64> {
+        (self.unique).or_else(|| Some(self.held.as_ref()?.unique()))
+    }
     /// `mount`, a copy of this one that is in no namespace.
     fn apart(&self, mount: &paludarium_vfs::HeldMount) -> Self {
         Self::on(Some(mount.clone()), self.unique)

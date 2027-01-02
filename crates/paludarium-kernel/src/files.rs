@@ -1167,10 +1167,14 @@ impl Files {
     /// Takes the paths of every process's descriptors along with the mounts that
     /// `moved` ([`crate::page_cache::PageCaches::mounts_moved`]).
     fn descriptors_go_along(&self, moved: &BTreeMap<u64, (Vec<u8>, Vec<u8>)>) {
-        if moved.is_empty() {
-            return;
+        if !moved.is_empty() {
+            self.caches.mounts_moved(moved);
+            self.descriptors_at_places();
         }
-        self.caches.mounts_moved(moved);
+    }
+    /// Gives each process's descriptors the paths that their open files have, once
+    /// mounts moved or went.
+    fn descriptors_at_places(&self) {
         for view in self.caches.fs_structs() {
             let Some(fds) = view.fds.upgrade() else {
                 continue;
@@ -1179,7 +1183,7 @@ impl Files {
             for d in fds.values_mut() {
                 let place = d.file.mount_place();
                 let place = place.and_then(|at| at.downcast::<crate::page_cache::Dentry>().ok());
-                if let Some(place) = place.filter(|at| moved.contains_key(&at.mount.unique())) {
+                if let Some(place) = place {
                     d.path = place.path();
                 }
             }
@@ -1233,13 +1237,12 @@ impl Files {
         propagates: bool,
     ) -> Result<(), Errno> {
         let departure = there.leaving(id, propagates);
-        self.caches.detaching(departure, |departure| {
-            let (users, staying): (Vec<_>, Vec<_>) = departure
-                .tables
-                .iter()
-                .map(|leaving| {
+        self.caches.detaching(departure, |departure, opens| {
+            let (users, staying): (Vec<_>, Vec<_>) = (departure.tables.iter().zip(opens))
+                .map(|(leaving, opens)| {
                     let users = self.users_of(leaving.table());
-                    let staying = leaving.staying(&users.paths, &users.on);
+                    let paths = [&users.paths[..], &opens.paths].concat();
+                    let staying = leaving.staying(&paths, &[&users.on[..], &opens.on].concat());
                     (users, staying)
                 })
                 .unzip();
@@ -1252,7 +1255,9 @@ impl Files {
             }
             drop(kept);
             Ok(())
-        })
+        })?;
+        self.descriptors_at_places();
+        Ok(())
     }
     /// Takes the root `id` of this mount namespace, that of `there`, off the
     /// nullfs below ([`paludarium_vfs::NamespacedFs::detach_root`]), with
@@ -1265,13 +1270,21 @@ impl Files {
         detach: bool,
     ) -> Result<(), Errno> {
         // It propagates nowhere, as `detach_root` takes this table's alone.
-        self.caches.detaching(there.leaving(id, false), |_| {
-            let users = self.users_of(there.table());
-            let (placed, kept) = there.detach_root(id, detach, &users.paths, &users.on)?;
-            self.put(&users, &placed, Relocation::Detach);
-            drop(kept);
-            Ok(())
-        })
+        self.caches
+            .detaching(there.leaving(id, false), |_, opens| {
+                let users = self.users_of(there.table());
+                let (mut paths, mut on) = (users.paths.clone(), users.on.clone());
+                for opens in opens {
+                    paths.extend_from_slice(&opens.paths);
+                    on.extend_from_slice(&opens.on);
+                }
+                let (placed, kept) = there.detach_root(id, detach, &paths, &on)?;
+                self.put(&users, &placed, Relocation::Detach);
+                drop(kept);
+                Ok(())
+            })?;
+        self.descriptors_at_places();
+        Ok(())
     }
     /// The processes on `table`, with where their roots and working
     /// directories are.

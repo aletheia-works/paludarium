@@ -343,7 +343,8 @@ impl<F: OfFiles> Walks<F> {
     /// None for the root, unless the walk started there below what is mounted
     /// on it since: the step stays at the root and goes on into that. None
     /// too for a start that is on a mount here which no directory holds, as
-    /// the root of a tree that was taken off. A start whose mount is not
+    /// the root of a tree that was taken off, and for that root by its text,
+    /// which has one name in it. A start whose mount is not
     /// here is walked by its text, and so is the step up from it.
     #[must_use]
     pub fn up(&self, place: &Route) -> Option<Route> {
@@ -353,7 +354,8 @@ impl<F: OfFiles> Walks<F> {
         let mut above = place.clone();
         above.climb();
         let Some((on, at)) = place.start() else {
-            return Some(above);
+            let taken_off = crate::namespace::detached(&place.path) && above.path == b"/";
+            return (!taken_off).then_some(above);
         };
         if above.path.len() > at.len() {
             return Some(above);

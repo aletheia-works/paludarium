@@ -998,6 +998,7 @@ mod linux {
         covered_calls => ("covered-calls", "covered-calls", root),
         // And takes a root (CAP_SYS_CHROOT).
         covered_places => ("covered-places", "covered-places", root),
+        covered_restricted => ("covered-restricted", "covered-restricted", root),
         // `Mems_allowed` is as wide as the machine's nodes only in master
         // (c4f392a35c4f), so this one does not print how wide it is.
         cpus_allowed => ("cpus-allowed", "cpus-allowed"),

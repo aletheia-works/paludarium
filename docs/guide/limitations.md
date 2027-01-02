@@ -2732,12 +2732,8 @@ still follow 7.0 and are moving to master
   what that `--mount` covers shows the file too, where Linux shows the covered
   directory without it: the file has another device there, and one moved onto
   it there shows in the `--mount` as well. This is being implemented.
-  An `openat2` with a `RESOLVE_*` flag of a name from a directory that
-  something has since been mounted on (its descriptor, or the working
-  directory) looks it up in what covers the directory, where Linux opens the
-  file of the covered one. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where
-  the name leads to a mount on what covers the directory. A name from a directory
-  opened before the process took another mount namespace (`unshare`, `setns`),
+  A name from a directory opened before the process took another mount
+  namespace (`unshare`, `setns`),
   also as the working directory since `fchdir`, is looked up by its path in the
   new namespace, where Linux goes on in the mounts of the old one; so `mount`
   changes the new namespace's mount there, where Linux gives `EINVAL`. This is

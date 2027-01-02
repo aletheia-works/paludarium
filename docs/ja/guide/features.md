@@ -554,7 +554,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   一緒なら `EINVAL` です。`RESOLVE_NO_SYMLINKS` はシンボリック
   リンクを、`RESOLVE_NO_MAGICLINKS` は `/proc/self/fd` のリンクや `exe`・`cwd`・`root` を
   たどりません（`ELOOP`）。`RESOLVE_NO_XDEV` は `/proc` や `/dev` も含めてマウントを
-  越えません（`EXDEV`）。`RESOLVE_BENEATH` では絶対パスや絶対パスへのリンク、
+  越えず、絶対パスへのリンクは `..` のあとか絶対パスの中でだけたどります。Linux の探索が
+  ルートを知るのはそのときからだからです（`EXDEV`）。`RESOLVE_BENEATH` では絶対パスや絶対パスへのリンク、
   ディレクトリの外に出る `..`、マジックリンクが `EXDEV` になり、`RESOLVE_IN_ROOT` は
   ディレクトリをルートとして扱うので、それらはその中にとどまります（マジックリンクは
   `EXDEV`）。両方のスコープのフラグを付けると `EINVAL` です。`RESOLVE_CACHED` は

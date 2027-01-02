@@ -649,3 +649,73 @@ fn two_names_from_covered_directories_are_their_own() {
         assert_eq!(size(&mut e, other, "linked"), 0);
     }
 }
+
+/// A walk with `RESOLVE_*` flags is in the covered directory too, and comes to the
+/// cover by a `..` back to it alone, which is another mount.
+#[test]
+fn a_restricted_walk_from_a_covered_directory_is_in_it() {
+    const EXDEV: i64 = -18;
+    const ELOOP: i64 = -40;
+    for bind in [false, true] {
+        let (mut e, fd) = covered(bind);
+        assert_eq!(e.two(88, "sub/name", "to"), 0);
+        let by_link = format!("/proc/self/fd/{fd}/name");
+        // Of each path: no flag, NO_XDEV, NO_MAGICLINKS, NO_SYMLINKS, BENEATH, IN_ROOT.
+        for (path, expected) in [
+            ("name", [3; 6]),
+            ("./sub/name", [3; 6]),
+            ("own", [0; 6]),
+            ("cover", [ENOENT; 6]),
+            ("to", [3, 3, 3, ELOOP, 3, 3]),
+            ("sub/../name", [5, EXDEV, 5, 5, 5, 5]),
+            ("../dir/name", [5, EXDEV, 5, 5, EXDEV, ENOENT]),
+            ("/tmp/t/dir/name", [5, EXDEV, 5, 5, EXDEV, ENOENT]),
+            (&by_link, [3, EXDEV, ELOOP, ELOOP, EXDEV, ENOENT]),
+        ] {
+            for dir in [CWD, fd] {
+                let got = [0, 1, 2, 4, 8, 16].map(|resolve| {
+                    for (at, word) in [(OUT, 0), (OUT + 8, 0), (OUT + 16, resolve)] {
+                        e.m.write_u64(GuestAddr(at), word).unwrap();
+                    }
+                    let at = e.put(0, path);
+                    let got = e.call(437, [dir, at, OUT, 24, 0]);
+                    if got < 0 {
+                        return got;
+                    }
+                    let empty = e.put(0, "");
+                    assert_eq!(e.call(262, [got as u64, empty, OUT, 0x1000, 0]), 0);
+                    assert_eq!(e.call(3, [got as u64, 0, 0, 0, 0]), 0);
+                    e.m.read_u64(GuestAddr(OUT + 48)).unwrap() as i64
+                });
+                assert_eq!(got, expected, "bind {bind}, {path} from {dir}");
+            }
+        }
+    }
+}
+
+/// With `RESOLVE_NO_XDEV` an absolute link leaves the mount even where it is not
+/// left, unless the walk asked for its root before.
+#[test]
+fn an_absolute_link_leaves_a_walk_that_knows_no_root() {
+    let mut e = Env::new();
+    assert_eq!(on(&mut e, 83, "/tmp/d"), 0);
+    make(&mut e, "/tmp/name", "own");
+    assert_eq!(e.two(88, "/tmp/name", "/tmp/link"), 0);
+    assert_eq!(e.two(88, "../link", "/tmp/d/up"), 0);
+    assert_eq!(on(&mut e, 80, "/tmp"), 0);
+    for (path, resolve, expected) in [
+        ("link", 1, -18),
+        ("./link", 1, -18),
+        ("link", 0, 0),
+        ("d/../link", 1, 0),
+        ("d/up", 1, 0),
+        ("/tmp/link", 1, 0),
+    ] {
+        for (at, word) in [(OUT, 0), (OUT + 8, 0), (OUT + 16, resolve)] {
+            e.m.write_u64(GuestAddr(at), word).unwrap();
+        }
+        let at = e.put(0, path);
+        let got = e.call(437, [CWD, at, OUT, 24, 0]).min(0);
+        assert_eq!(got, expected, "{path} {resolve}");
+    }
+}

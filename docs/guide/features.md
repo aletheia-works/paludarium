@@ -644,7 +644,8 @@ kernel.
   `O_DIRECTORY` or `O_PATH` the flag is `EINVAL`. `RESOLVE_NO_SYMLINKS` follows no symbolic link
   and `RESOLVE_NO_MAGICLINKS` no link in `/proc/self/fd` or `exe`, `cwd` and
   `root` (`ELOOP`); `RESOLVE_NO_XDEV` crosses no mount, `/proc` and `/dev`
-  included (`EXDEV`); `RESOLVE_BENEATH` gives `EXDEV` for an absolute path
+  included, and follows an absolute link only after a `..` or in an absolute
+  path, as Linux knows the walk's root only then (`EXDEV`); `RESOLVE_BENEATH` gives `EXDEV` for an absolute path
   or link, `..` out of the directory and a magic link, and
   `RESOLVE_IN_ROOT` takes the directory as the root, where those stay but
   a magic link (`EXDEV`). With both scoping flags the call is `EINVAL`.

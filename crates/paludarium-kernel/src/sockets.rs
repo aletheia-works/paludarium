@@ -5785,9 +5785,6 @@ impl SocketPairEnd {
             || sides[1 - self.side].write_shutdown;
         let datagram = self.pair.kind == SOCK_DGRAM;
         let own = &mut sides[self.side];
-        if own.read_shutdown && !datagram {
-            return Ok(Received::default());
-        }
         let offset = usize::try_from(own.peek_offset).ok();
         let mut skip = offset.unwrap_or(0);
         let mut start = 0;
@@ -5920,9 +5917,6 @@ impl SocketPairEnd {
             sides[self.side].bytes.len() >= self.pair.window()
         };
         let own = &mut sides[self.side];
-        if own.read_shutdown {
-            return Ok(Received::default());
-        }
         let glue = passes(own);
         let threads = own.pass_pidfd_thread;
         // Past what the call read, the mark ends it.

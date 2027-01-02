@@ -14608,12 +14608,12 @@ impl FileHandle for StandardFile {
     /// becomes ready, and an edge-triggered interest sees that.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         if self.channel != 0 {
-            return Ok((4, 0, 0));
+            return Ok((crate::events::ROOM, 0, 0));
         }
         let mask = match self.host.stdin_state() {
             Some(paludarium_host::StdinState::Waiting) => 0,
-            Some(paludarium_host::StdinState::Ended) => 1 | 0x10,
-            _ => 1,
+            Some(paludarium_host::StdinState::Ended) => crate::events::INPUT | 0x10,
+            _ => crate::events::INPUT,
         };
         let ready = mask != 0;
         if ready && !self.was_ready.swap(true, Ordering::SeqCst) {

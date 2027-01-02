@@ -9,7 +9,7 @@
 //! just before it, and a read takes them as `struct inotify_event` records.
 //!
 //! While no watch exists, a change costs one atomic load.
-use crate::events::{CLOEXEC, IN, NONBLOCK, ReadinessHub};
+use crate::events::{CLOEXEC, INPUT, NONBLOCK, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, Reason, Registration};
 use crate::namespace_counts::{Counted, Item};
 use crate::page_cache::{Key, PageCaches, Place};
@@ -1826,7 +1826,7 @@ pub(crate) fn ioctl(
 impl FileHandle for Instance {
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         let queue = self.queue();
-        Ok((u32::from(!queue.events.is_empty()) * IN, queue.epoch, 0))
+        Ok((u32::from(!queue.events.is_empty()) * INPUT, queue.epoch, 0))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)

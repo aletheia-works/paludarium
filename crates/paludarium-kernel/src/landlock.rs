@@ -366,6 +366,18 @@ pub(crate) fn check_with(
     }
 }
 
+/// [`check`] by the objects of the file and of what is above it.
+pub(crate) fn check_among(
+    c: &Context<'_>,
+    objects: impl Iterator<Item = Object>,
+    request: u64,
+) -> Result<(), Errno> {
+    match &c.process.credentials.landlock.0 {
+        Some(domain) if domain.allowed_among(objects, request) != request => Err(Errno::EACCES),
+        _ => Ok(()),
+    }
+}
+
 /// Whether the caller may reach the unix socket whose file is at the resolved
 /// `path` and which a thread in `server` made (`EACCES`): each layer that
 /// handles `RESOLVE_UNIX` has to allow it there, unless the server is inside
@@ -655,6 +667,17 @@ struct End<'a> {
 pub(crate) fn moved(
     c: &Context<'_>,
     how: Move,
+    old: (&Route, &FileStat),
+    new: (&Route, Option<&FileStat>),
+) -> Result<(), Errno> {
+    moved_as(c, &|p| crate::files::identity(c, p), how, old, new)
+}
+
+/// [`moved`] with the objects that `object` names.
+pub(crate) fn moved_as(
+    c: &Context<'_>,
+    object: &dyn Fn(&Route) -> Option<Object>,
+    how: Move,
     (old, old_stat): (&Route, &FileStat),
     (new, new_stat): (&Route, Option<&FileStat>),
 ) -> Result<(), Errno> {
@@ -675,8 +698,7 @@ pub(crate) fn moved(
         }
     };
     let arriving = arriving | made(old_stat);
-    let object = |p: &Route| crate::files::identity(c, p);
-    let identity = Identity::of(c, &object);
+    let identity = Identity::of(c, object);
     if identity.parent(old) == identity.parent(new) {
         return check_with(
             landlock,

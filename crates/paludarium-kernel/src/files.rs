@@ -7321,8 +7321,9 @@ fn opened_without_pwrite(file: &Arc<dyn FileHandle>) -> bool {
 /// Whether the file has a `write_iter` (and `splice_write`), which an aio
 /// write, and `splice`, `sendfile` and `copy_file_range` into it need
 /// (`EINVAL` without): of `/proc`'s files only those of `/proc/sys` have
-/// one, the others at most a plain `write`, as `/dev/full` has.
+/// one, the others at most a plain `write`.
 pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
+    // `/dev/full` has a plain write only.
     if crate::devices::is(file, crate::devices::Kind::Full) {
         return false;
     }

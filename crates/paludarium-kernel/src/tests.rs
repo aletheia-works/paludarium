@@ -29378,7 +29378,15 @@ fn fchroot_enters_a_detached_tree_and_a_removed_directory() {
     let stat = |f: &mut Fixture, path: &[u8]| -> Result<(u64, u64), u64> {
         let p = s(f, 0, path);
         match f.ret(4, &[p, DATA + 0x200]) {
-            0 => Ok((word(f, 0x208), word(f, 0x210))),
+            0 => {
+                // `st_ino` and `st_nlink`.
+                let mut of = [[0; 8]; 2];
+                for (i, of) in of.iter_mut().enumerate() {
+                    let at = GuestAddr(DATA + 0x208 + 8 * i as u64);
+                    f.mem.read(at, of).unwrap();
+                }
+                Ok((u64::from_le_bytes(of[0]), u64::from_le_bytes(of[1])))
+            }
             e => Err(e),
         }
     };

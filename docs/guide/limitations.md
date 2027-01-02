@@ -2590,13 +2590,9 @@ still follow 7.0 and are moving to master
   `open_tree` belongs to the table of the mount namespace it was made in,
   where Linux gives it an anonymous namespace of its own: after an
   `unshare(CLONE_NEWNS)` its descriptor no longer reaches it, and only a
-  tree from the caller's namespace attaches. Below a directory's
-  descriptor whose mount was unmounted, names are looked up only while something
-  else still uses that mount, from the namespace it was in and in a directory
-  that is not removed; otherwise a path from it is `ENOENT`, where Linux still
-  finds the names. A link in `/proc/<pid>/fd` to any of these directories that
-  another link of `/proc` leads to (`/proc/self/root/proc/self/fd/3/name`) gives
-  `ENOTDIR` for `ENOENT`. This is planned.
+  tree from the caller's namespace attaches. Nor does one
+  of a directory whose mount was unmounted after that: a path from it is
+  `ENOENT`, where Linux still finds the names. This is planned.
   A descriptor of a removed file, whose name another hard
   link of the file took since, is not told as removed: its link in `/proc/self/fd`
   reads the name without `(deleted)`, and the file is bound, and a copy of it

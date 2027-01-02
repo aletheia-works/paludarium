@@ -324,8 +324,8 @@ still follow 7.0 and are moving to master
   and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's
   `OutErrors` and `InCsumErrors`, as no message here fails to go or is
   corrupted; TCP's `InCsumErrors`, as no segment is corrupted; and UDP's
-  `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here never runs
-  out of buffer and no datagram is corrupted or runs out of memory.
+  `InCsumErrors` and `MemErrors`, as no datagram is corrupted or runs out of
+  memory.
   `OutNoRoutes` leaves out a listener's answer to a SYN that finds no route
   back (`inet_csk_route_req`) and an ICMPv6 error that finds none
   (`icmpv6_xrlim_allow`), as here an answer that goes nowhere looks up no

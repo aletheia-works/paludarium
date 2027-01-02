@@ -519,6 +519,57 @@ fn the_walk_of_the_permissions_stays_at_a_root_in_proc() {
     assert_eq!([walked(&e, &dir), walked(&e, &below)], [Ok(()); 2]);
 }
 
+/// Whether a program's set-ID bits and capabilities count is told by the mount
+/// that its path, kept with its start, leads to: by its flags, and by the user
+/// namespace that owns its file system.
+#[test]
+fn whether_a_program_may_set_ids_is_told_from_the_start() {
+    use crate::processes::may_suid;
+    use paludarium_vfs::Route;
+    const UNSHARE: u64 = 272;
+    const NEWUSER_NEWNS: u64 = 0x1002_0000;
+    const NOSUID: u64 = 2;
+    let tmpfs = |e: &mut Env, flags: u64| {
+        let (kind, at) = (e.put(2, "tmpfs"), e.put(1, "/tmp/t/dir"));
+        assert_eq!(e.call(165, [kind, at, kind, flags, 0]), 0);
+        make(e, "/tmp/t/dir/name", "cover");
+    };
+    // By the path alone, and from the directory the last mount covers.
+    let told = |e: &Env, creds: &crate::credentials::Credentials, below: &Route| {
+        let name = |from: &Route| may_suid(&e.k.files, creds, &from.join(b"name"));
+        (name(&Route::from_root("/tmp/t/dir")), name(below))
+    };
+    let below = |e: &Env| {
+        let held = e.k.files.fs().held_there(&Route::from_root("/tmp/t/dir"));
+        Route::on(held.unwrap(), b"/tmp/t/dir".to_vec())
+    };
+
+    // `nosuid` over a mount that allows them, and under one.
+    let (mut e, _fd) = uncovered();
+    let creds = e.t.state.credentials.clone();
+    let first = below(&e);
+    tmpfs(&mut e, NOSUID);
+    assert_eq!(told(&e, &creds, &first), (false, true));
+    let second = below(&e);
+    tmpfs(&mut e, 0);
+    assert_eq!(told(&e, &creds, &second), (true, false));
+
+    // A file system of a user namespace that the caller is not in, over one
+    // of the first and under one of it.
+    let (mut e, _fd) = uncovered();
+    let outside = e.t.state.credentials.clone();
+    assert_eq!(e.call(UNSHARE, [NEWUSER_NEWNS, 0, 0, 0, 0]), 0);
+    let inside = e.t.state.credentials.clone();
+    let first = below(&e);
+    tmpfs(&mut e, 0);
+    assert_eq!(told(&e, &outside, &first), (false, true));
+    assert_eq!(told(&e, &inside, &first), (true, true));
+    let second = below(&e);
+    mount(&mut e, "/tmp/t/other", "/tmp/t/dir");
+    assert_eq!(told(&e, &outside, &second), (true, false));
+    assert_eq!(told(&e, &inside, &second), (true, true));
+}
+
 /// Makes the directory at `place` the root, as `chroot` does once it has found
 /// and checked it.
 fn enter(e: &mut Env, place: &paludarium_vfs::Route) -> Result<u64, paludarium_types::Errno> {

@@ -199,22 +199,8 @@ impl NetlinkSocket {
             attribute(&mut out, UNIX_DIAG_RQLEN, &rqlen);
         }
         if show & UDIAG_SHOW_MEMINFO != 0 {
-            // `sock_diag_put_meminfo`: what it receives is charged to the
-            // sender, so its receive memory is 0, as are its forward
-            // allocation, queued writes, option memory, backlog and drops.
-            let (receive, send) = diag.buffers;
-            let meminfo: [u32; 9] = [
-                0,
-                receive as u32,
-                diag.sent as u32,
-                send as u32,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ];
-            let bytes: Vec<u8> = meminfo.iter().flat_map(|v| v.to_le_bytes()).collect();
+            // `sock_diag_put_meminfo`.
+            let bytes: Vec<u8> = diag.memory.iter().flat_map(|v| v.to_le_bytes()).collect();
             attribute(&mut out, UNIX_DIAG_MEMINFO, &bytes);
         }
         attribute(&mut out, UNIX_DIAG_SHUTDOWN, &[diag.shutdown]);

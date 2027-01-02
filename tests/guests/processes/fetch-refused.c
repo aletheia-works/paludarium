@@ -63,11 +63,19 @@ static char *page_of(int prot) {
     return mmap(room + 4096, 4096, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 }
 
+/* The stack below the caller's, more of it than a handler takes: a page of it
+ * that comes in with the signal's frame is a fault too. */
+__attribute__((noinline)) static void touch_stack(void) {
+    volatile char below[1 << 16];
+    for (unsigned at = 0; at < sizeof below; at += 1024) below[at] = 1;
+}
+
 int main(void) {
     struct sigaction a = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO};
     sigaction(SIGSEGV, &a, NULL);
     sigaction(SIGBUS, &a, NULL);
     /* The handler's own pages come in. */
+    touch_stack();
     if (sigsetjmp(back, 1) == 0) *(volatile char *)page_of(PROT_READ) = 1;
     twice("may be read", page_of(PROT_READ));
     twice("may be read and written", page_of(PROT_READ | PROT_WRITE));

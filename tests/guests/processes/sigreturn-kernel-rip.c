@@ -1,5 +1,6 @@
 /* A return from a handler to an instruction pointer in the kernel's half,
- * where the thread cannot run, and to one that is not mapped: what it gets,
+ * where the thread cannot run, to one that is no canonical address, with four
+ * levels of page tables and with five, and to one that is not mapped: what it gets,
  * in which order with the signals that wait, and what a handler of it sees
  * and returns to. */
 #define _GNU_SOURCE
@@ -123,6 +124,8 @@ int main(void) {
     static const struct { const char *name; uint64_t address; } places[] = {
         {"the last page", 0xfffffffffffff000ull},
         {"the kernel's first", 0xffff800000000000ull},
+        {"no canonical address", 0x8000000000000000ull},
+        {"no canonical address, below", 0x4000000000000000ull},
         {"unmapped", 0x10000ull},
     };
     char name[128];

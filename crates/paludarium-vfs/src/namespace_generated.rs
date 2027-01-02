@@ -1173,8 +1173,9 @@ impl NamespacedFs {
     /// mounts on it gone into, as the kernel told of it ([`Self::telling`]).
     pub fn directory(&self, path: &Route) -> Result<bool, Errno> {
         let entries = self.table.snapshot();
-        let loc = (self.starting_in(path)).walk(&entries, path, true, false, true)?;
-        self.is_directory(&entries, &loc)
+        let there = self.starting_in(path);
+        let loc = there.walk(&entries, path, true, false, true)?;
+        there.is_directory(&entries, &loc)
     }
     /// Whether what is at `loc` is a directory, as the kernel told of it
     /// ([`Self::telling`]) or as its file system says.

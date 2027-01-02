@@ -2758,6 +2758,8 @@ mod linux {
         wait_specific => ("wait-specific", "process"),
         // Makes network and IPC namespaces of its own (CAP_SYS_ADMIN).
         waits_other_ends => ("waits-other-ends", "deadline-moves", root),
+        // Mounts, and changes its root, in a mount namespace of its own.
+        walk_from_removed => ("walk-from-removed", "walk-from-removed", root),
         // Mounts proc file systems and gives up root (CAP_SYS_ADMIN, CAP_SETUID).
         watch_permission => ("watch-permission", "watch-permission", root),
     );

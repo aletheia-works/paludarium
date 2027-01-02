@@ -61,13 +61,14 @@ still follow 7.0 and are moving to master
   sees only those made through the mount it left. A `..` in the target of
   a symbolic link that a call follows as its last name goes up, where
   Linux refuses it.
-- **A removed working directory itself**: from a working directory that was
-  removed, `.` and an empty path with `AT_EMPTY_PATH` are `ENOENT`, where
-  Linux still has the directory, with no name in it. A path that begins with
-  `..` and the `/proc/<pid>/cwd` link go by the path it had: to what has that
-  path by now, or to `ENOENT`, where Linux's `..` goes up from it and its link
-  leads to the removed directory itself. Only a removal by a process of the
-  emulator is seen, not one by another program of the host.
+- **A removed directory of a host folder itself**: in a folder of the host,
+  `.` and an empty path with `AT_EMPTY_PATH` from a working directory that was
+  removed are `ENOENT`, where Linux still has the directory, with no name in it.
+  A path that begins with `..` and the `/proc/<pid>/cwd` link go by the path it
+  had: to what has that path by now, or to `ENOENT`, where Linux's `..` goes up
+  from it and its link leads to the removed directory itself. So it is with an
+  open directory and a root. Only a removal by a process of the emulator is seen,
+  not one by another program of the host.
 - **A file opened from a working directory out of its mount's root**: a
   file opened by a walk from a working directory that a rename moved out of
   the root of the mount it was entered through is named `/`, as on Linux,
@@ -562,8 +563,7 @@ still follow 7.0 and are moving to master
   `cwd/.` and `cwd/..` is `ENOENT`, and so is every call that does not change
   mounts for `cwd/NAME/..`; Linux finds them. `readlink` of a symbolic link to
   such a link followed by `/` gives the target of the link in `/proc`, where
-  Linux gives `EINVAL`. `fchroot` of a removed directory's descriptor is
-  `ENOENT`, where Linux makes it the root.
+  Linux gives `EINVAL`.
 - **`access` in a process's directory, in part**: these answers differ from
   Linux's, and are being implemented. To write `/proc/<pid>` itself is
   `EPERM` on Linux, where here its mode decides. The process's own `fd` and
@@ -2632,9 +2632,9 @@ still follow 7.0 and are moving to master
   `casefold` and `strict_encoding` are not supported (`EINVAL`), where
   Linux's tmpfs can ignore case. A remount read-only of a whole file system
   from start-up (the root, a host folder, `/dev`, or `/dev/mqueue` by a bind mount of it) is not refused for a file that
-  is unlinked but still open (Linux's `s_remove_count`); this is being implemented.
-  Nor is one refused while a process has a removed directory of the file system
-  as its root since `chroot` (`EBUSY` on Linux). A `chmod` or `chown` of a path,
+  is unlinked but still open, or a removed directory still in use (Linux's
+  `s_remove_count`); this is being implemented.
+  A `chmod` or `chown` of a path,
   and an open with `O_TMPFILE`, may still go through just after the mount became
   read-only, where Linux's holds write access to the mount until it is through;
   so may any change by a path in the file systems from start-up where a host

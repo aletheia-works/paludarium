@@ -13340,12 +13340,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let out = left_by(&d);
             // The directory itself, as `fchdir` finds it: its links and
             // renames taken, as the descriptor holds its dentry.
-            let p = match d.shown.clone() {
-                Some(shown) => Route::from_root(shown),
-                None if d.path.is_empty() || generated(&d.path) => Route::from_root(d.path),
-                None => current_path(c.files, &d, stat.inode)
-                    .unwrap_or_else(|| Route::from_root(d.path)),
-            };
+            let p = directory_place(c.files, d);
             enter_root(c, &p, Some(out))
         }
         82 | 264 | 316 => {

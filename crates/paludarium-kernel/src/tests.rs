@@ -29319,10 +29319,10 @@ fn fchroot_makes_a_descriptors_directory_the_root() {
 }
 /// `fchroot` of a detached tree's descriptor from `open_tree`'s
 /// `OPEN_TREE_CLONE` makes its root the root, as on Linux, from where the
-/// working directory, left outside, is unreachable. A removed directory's
-/// descriptor is `ENOENT` here, where Linux makes the directory the root.
+/// working directory, left outside, is unreachable. So it does of a removed
+/// directory's, which has no name in it, whatever has its path by then.
 #[test]
-fn fchroot_enters_a_detached_tree_but_no_removed_directory() {
+fn fchroot_enters_a_detached_tree_and_a_removed_directory() {
     const OPEN_TREE_CLONE_CLOEXEC: u64 = 1 | 0o2000000;
     let mut f = fixture();
     let s = |f: &mut Fixture, at: u64, text: &[u8]| -> u64 {
@@ -29362,7 +29362,10 @@ fn fchroot_enters_a_detached_tree_but_no_removed_directory() {
     let p = s(&mut f, 0, b"/gone");
     let gone = f.ret(2, &[p, 0o10000000 | 0o200000, 0]);
     assert_eq!(f.ret(84, &[p]), 0);
-    assert_eq!(f.ret(472, &[gone, 0]), errno(Errno::ENOENT));
+    assert_eq!(f.ret(83, &[p, 0o700]), 0);
+    let p = s(&mut f, 0, b"/gone/f");
+    let fd = f.ret(2, &[p, 0o101, 0o644]);
+    f.ret(3, &[fd]);
     let p = s(&mut f, 0, b"/t");
     let tree = f.ret(428, &[(-100i64) as u64, p, OPEN_TREE_CLONE_CLOEXEC]);
     assert!((tree as i64) >= 0);
@@ -29371,6 +29374,20 @@ fn fchroot_enters_a_detached_tree_but_no_removed_directory() {
     assert_eq!(read(&mut f, b"/d/f"), b"tree");
     assert_eq!(read(&mut f, b"/../d/f"), b"tree");
     assert_eq!(read(&mut f, b"/t/d/f"), b"errno 2");
+    assert_eq!(f.ret(472, &[gone, 0]), 0);
+    let stat = |f: &mut Fixture, path: &[u8]| -> Result<(u64, u64), u64> {
+        let p = s(f, 0, path);
+        match f.ret(4, &[p, DATA + 0x200]) {
+            0 => Ok((word(f, 0x208), word(f, 0x210))),
+            e => Err(e),
+        }
+    };
+    let root = stat(&mut f, b"/").unwrap();
+    assert_eq!(root.1, 0);
+    assert_eq!(stat(&mut f, b"/../."), Ok(root));
+    for name in [&b"/f"[..], b"/t", b"/../gone"] {
+        assert_eq!(stat(&mut f, name), Err(errno(Errno::ENOENT)));
+    }
 }
 /// Linux master's `fchdir(FD_FAILFS_ROOT)` moves the working directory to
 /// failfs's root, for any caller: every lookup from it, `.` and `..` too,

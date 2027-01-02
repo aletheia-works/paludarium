@@ -3952,7 +3952,11 @@ kernel.
   working directory that `rmdir` or a rename onto it removed, by whatever
   process and in whatever mount namespace, is `ENOENT` to `getcwd` too, its
   `/proc/<pid>/cwd` reads with a space and `(deleted)` after it, and no name is found or
-  made in it, though another directory has its path by then. The generated `/proc` and `/dev` are under
+  made in it, though another directory has its path by then. `.` and its link lead to
+  the directory itself, as do an open one's descriptor and its link and a root that was
+  removed, and `..` goes up to the directory it was in, renamed or removed too as that
+  may be. It lists nothing (`ENOENT`) and takes no mount (`ENOENT`), and its file system
+  is not remounted read-only meanwhile (`EBUSY`). The generated `/proc` and `/dev` are under
   another root only where a bind mount of them or a proc file system
   mounted there puts them.
 
@@ -6543,8 +6547,9 @@ kernel.
   `/proc/self/fd/3/name` is `name` in the directory descriptor 3 holds, by the
   path that names it now, even after a rename, and `..` goes on from there.
   The walk searches only from that directory on, not the directories above
-  it, until `..` leads back into them. A removed directory is `ENOENT`, a
-  descriptor that is not open `ENOENT`, and a file that is not a directory
+  it, until `..` leads back into them. A removed directory is that directory
+  still, with no name in it, a
+  descriptor that is not open is `ENOENT`, and a file that is not a directory
   `ENOTDIR`. So is a link in another process's `fd`
   (`/proc/<pid>/fd/3/name`), for a reader that may look at its descriptors
   (`EACCES`), as Linux's `proc_fd_link` jumps; once the process has ended,

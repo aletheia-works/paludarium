@@ -3924,7 +3924,8 @@ kernel.
   symbolic link's target takes on the way too, but at the root. What is
   opened from it is out of that mount as well and named `/`, and so is a
   working directory that `fchdir` enters through a descriptor out of its
-  mount. A child of `fork` keeps the root, a
+  mount, and a root that `chroot` makes of such a directory. Once a rename
+  brings it back, it is on that mount again. A child of `fork` keeps the root, a
   rename moves it with its directory, and `setns` into a mount namespace
   goes back to the machine's root. `/proc`, `/dev`, `/sys` and the
   directories in them (`/dev/pts`, `/proc/sys`, `/sys/kernel/time`) may be

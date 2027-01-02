@@ -2409,6 +2409,8 @@ mod linux {
         rename_dots => ("rename-dots", "rename-dots", root),
         // Its root in a directory that is renamed is made by chroot.
         rename_spelled => ("rename-spelled", "rename-spelled", root),
+        // Takes a root in a mount namespace of its own (CAP_SYS_ADMIN, CAP_SYS_CHROOT).
+        root_left_mount => ("root-left-mount", "root-left-mount", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);
         // makes a network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         route6_named_device => ("route6-named-device", "route6-named-device", root, latest),

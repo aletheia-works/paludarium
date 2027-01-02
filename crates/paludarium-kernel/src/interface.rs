@@ -2790,7 +2790,7 @@ impl Addresses {
             },
             (None, _) => return done(Err(EADDRNOTAVAIL)),
         };
-        let all = |v: &V4| Some(v.local | !v.netmask()).filter(|_| broadcast && v.prefix < 31);
+        let all = |v: &V4| (broadcast && v.prefix < 31).then(|| v.local | !v.netmask());
         match value {
             Value4::Local(ip) => {
                 let Some(prefix) = class_len(ip) else {

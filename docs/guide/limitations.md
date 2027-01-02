@@ -850,7 +850,9 @@ still follow 7.0 and are moving to master
     and waits for its acknowledgement takes no room of `SO_SNDBUF`, though
     `SIOCOUTQ` counts it. A connection across a veth pair has segments of
     its device's MTU, but the loopback's path MTU, advertised MSS and
-    windows. A segment is lost only when a socket filter drops or cuts it
+    windows; across one whose ends' MTUs differ, with the smaller under 296,
+    both ends send segments of the smaller one's size, where Linux's other
+    end sends 244 bytes. A segment is lost only when a socket filter drops or cuts it
     ([System calls](./features#system-calls)); its recovery is Linux's with its
     default congestion control, cubic, but past the slow start threshold the
     window grows by a segment a window, where cubic's grows with the time
@@ -2972,9 +2974,16 @@ still follow 7.0 and are moving to master
   `AF_UNSPEC` ends loses it. A blocking `MSG_PEEK` under it is not held
   back and takes what there is; with `MSG_WAITALL`, one that found nothing
   at first ends as soon as all it asks for has come. Whether Linux finds such a connection
-  readable before its buffer is full was not compared. `IP_MTU` and
-  `IPV6_MTU` are `ENOPROTOOPT` (this is being implemented), and the path
-  MTU options do not reach a connection the host carries. What a closed
+  readable before its buffer is full was not compared. `IP_MTU`,
+  `IPV6_MTU` and `IPV6_PATHMTU` are `ENOPROTOOPT` of a socket connected to
+  the host's network, whose MTU is not known here, and the path MTU options
+  do not reach a connection the host carries. `IPV6_MTU` is not set, and
+  `IPV6_RECVPATHMTU` is not here (`ENOPROTOOPT`). The own MTU
+  (`RTAX_MTU`) of a local route is what these tell, and does not cut what is
+  sent there. Once the
+  routes have changed, a UDP socket tells of the new one after its next
+  send; Linux looks it up as any call that locks the socket ends, such as
+  most `setsockopt`. What a closed
   side of a connection sends once its end has reached the other side always
   has the don't fragment bit; what Linux does where the other side
   acknowledges that end only together with its own was not measured, nor
@@ -3498,14 +3507,16 @@ still follow 7.0 and are moving to master
   namespace, where Linux takes the time it goes. Making one takes
   only a name, an address and an MTU for each end (`EOPNOTSUPP` for the
   other attributes), and of the `ifinfomsg`s' flags only `IFF_UP`; changing
-  one, only `IFF_UP` and its namespace. A veth end's address without one asked
+  one, only `IFF_UP`, its MTU and its namespace. A veth end's address without one asked
   comes from a sequence of the emulator's own, not the kernel's random
   numbers; its link watch comes at once, where Linux's may come a second
   later, and so its operational state is found as it is told of; it has one
   queue each way, where Linux's has one for each possible CPU, and no
   `IFLA_AF_SPEC`. The interface requests and netlink change no other flag
-  than `IFF_UP`, and no device's MTU once it is made, `lo`'s included
-  (`SIOCSIFMTU` is `ENOTTY`); changing the MTU is being implemented. The
+  than `IFF_UP`, and not `lo`'s MTU (`SIOCSIFMTU` is `ENOTTY`, `IFLA_MTU`
+  `EOPNOTSUPP`). A connection keeps to the MTU its devices had as it was
+  made, where Linux's segments follow a change, and a veth end takes a
+  packet longer than its MTU lets in, which Linux drops. The
   interface requests that set or delete an address (`SIOCSIFADDR`,
   `SIOCSIFBRDADDR`, `SIOCSIFNETMASK`, `SIOCSIFDSTADDR`, `SIOCDIFADDR`) are
   `ENOTTY` too: netlink sets the addresses. So are those that set a name, a

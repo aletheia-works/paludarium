@@ -858,6 +858,13 @@ impl super::Network {
         }
         let (dst, _) = self.veth_link(index.cast_signed());
         let (src, mtu) = self.peer_link(index.cast_signed());
+        // The peer's own route back may have an MTU of its own.
+        let mtu = self
+            .veth_peer(index.cast_signed())
+            .and_then(|(there, _)| there)
+            .map_or(mtu, |(there, at, _)| {
+                there.out_mtu(at, peer.ip(), SocketAddr::new(local, 0), now)
+            });
         Way::Veth {
             index,
             src,

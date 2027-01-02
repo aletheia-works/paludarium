@@ -3597,6 +3597,253 @@ fn a_syn_ack_sent_again_offers_what_the_first_did() {
     at(&mut f, 3_000);
     assert_eq!(tcp_counts(&mut f)[5] - before, 4);
 }
+/// `SIOCSIFMTU` and `IFLA_MTU` of a veth end: what they take, what its
+/// netlink tells, and its IPv6, which it has at 1280 and more.
+#[test]
+fn a_veth_end_takes_another_mtu() {
+    let mut f = veth_fixture();
+    let errno = |e: i32| Errno(e).to_syscall_return();
+    let fd = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let listener = f.ret(41, [16, 3 | 0o4000, 0, 0, 0, 0]);
+    f.mem
+        .write(
+            GuestAddr(DATA + 0x40),
+            &[16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+        )
+        .unwrap();
+    assert_eq!(f.ret(49, [listener, DATA + 0x40, 12, 0, 0, 0]), 0);
+    let ask = |f: &mut Fixture, name: &str, request: u64, mtu: i32| {
+        let mut raw = [0; 40];
+        raw[..name.len()].copy_from_slice(name.as_bytes());
+        raw[16..20].copy_from_slice(&mtu.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        f.ret(16, [fd, request, DATA + 0x400, 0, 0, 0])
+    };
+    let link = |f: &mut Fixture, index: i32, mtu: i32| {
+        let mut payload = [0, index, 0, 0].map(i32::to_le_bytes).concat();
+        payload.extend([8, 0, 4, 0]);
+        payload.extend(mtu.to_le_bytes());
+        let len = netlink_request(f, DATA, 19, 5, 1, &payload);
+        assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+        let answer = netlink_replies(f, route)[0].4[..4].to_vec();
+        i32::from_le_bytes(answer.try_into().unwrap())
+    };
+    // Whether `va` has IPv6: its directory of settings, and its addresses.
+    let ipv6 = |f: &mut Fixture| {
+        let path = b"/proc/sys/net/ipv6/conf/va\0";
+        f.mem.write(GuestAddr(DATA + 0x500), path).unwrap();
+        let open = f.ret(2, [DATA + 0x500, 0, 0, 0, 0, 0]);
+        if open == errno(2) {
+            return false;
+        }
+        assert_eq!(f.ret(3, [open, 0, 0, 0, 0, 0]), 0);
+        true
+    };
+    let mut mtu = 1500;
+    for by_request in [true, false] {
+        for (given, wanted) in [
+            (1400, 0),
+            (1400, 0),
+            (67, 22),
+            (0, 22),
+            (-1, 22),
+            (65_536, 22),
+            (68, 0),
+            (1279, 0),
+            (1280, 0),
+            (65_535, 0),
+            (1000, 0),
+            (1500, 0),
+        ] {
+            let got = if by_request {
+                ask(&mut f, "va", 0x8922, given) as i64
+            } else {
+                i64::from(link(&mut f, 1000, given))
+            };
+            assert_eq!(got, -i64::from(wanted), "{given} {by_request}");
+            let told = f.ret(45, [listener, DATA + 0x800, 0x800, 0, 0, 0]);
+            if wanted == 0 && given != mtu {
+                mtu = given;
+                assert!((told as i64) > 0, "{given} {by_request}");
+                let again = f.ret(45, [listener, DATA + 0x800, 0x800, 0, 0, 0]);
+                assert_eq!(again, errno(11), "{given} {by_request}");
+            } else {
+                assert_eq!(told, errno(11), "{given} {by_request}");
+            }
+            assert_eq!(ask(&mut f, "va", 0x8921, 0), 0);
+            assert_eq!(read_u32(&f, DATA + 0x410), mtu as u32);
+            assert_eq!(ipv6(&mut f), mtu >= 1280, "{given} {by_request}");
+        }
+    }
+    // No such device, the other end, and `lo`, whose does not change.
+    assert_eq!(ask(&mut f, "vx", 0x8922, 1400), errno(19));
+    assert_eq!(link(&mut f, 77, 1400), -19);
+    assert_eq!(ask(&mut f, "vb", 0x8922, 1400), 0);
+    assert_eq!(ask(&mut f, "lo", 0x8922, 1400), errno(25));
+    assert_eq!(link(&mut f, 1, 1400), -95);
+    assert_eq!(ask(&mut f, "va", 0x8921, 0), 0);
+    assert_eq!(read_u32(&f, DATA + 0x410), 1500);
+    // The capability comes before the name.
+    assert_eq!(f.ret(272, [0x1000_0000, 0, 0, 0, 0, 0]), 0);
+    for name in ["va", "vx"] {
+        assert_eq!(ask(&mut f, name, 0x8922, 1400), errno(1));
+    }
+}
+/// `IP_MTU`, `IPV6_MTU` and `IPV6_PATHMTU` tell the MTU of the route a
+/// socket keeps: from its connect, until it disconnects or a send finds
+/// none; to the host's network, which has none known here, nothing.
+#[test]
+fn a_socket_tells_the_mtu_of_the_route_it_keeps() {
+    let mut f = veth_fixture();
+    let tell = |f: &mut Fixture, fd: u64, level: u64, name: u64, room: u32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x308), &room.to_le_bytes())
+            .unwrap();
+        let r = f.ret(55, [fd, level, name, DATA + 0x310, DATA + 0x308, 0]) as i64;
+        if r < 0 {
+            r
+        } else {
+            i64::from(read_u32(f, DATA + 0x310 + u64::from(room) - 4))
+        }
+    };
+    let v4 = |ip: [u8; 4]| {
+        let mut name = vec![2, 0, 0x1b, 0x58];
+        name.extend(ip);
+        name.resize(16, 0);
+        name
+    };
+    let v6 = |ip: [u8; 16]| {
+        let mut name = vec![10, 0, 0x1b, 0x58, 0, 0, 0, 0];
+        name.extend(ip);
+        name.resize(28, 0);
+        name
+    };
+    let connect = |f: &mut Fixture, fd: u64, name: &[u8]| {
+        f.mem.write(GuestAddr(DATA + 0x100), name).unwrap();
+        f.ret(42, [fd, DATA + 0x100, name.len() as u64, 0, 0, 0]) as i64
+    };
+    let request = |f: &mut Fixture, fd: u64, name: u64, value: i32| {
+        let mut raw = [0; 40];
+        raw[..2].copy_from_slice(b"va");
+        raw[16..20].copy_from_slice(&value.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        assert_eq!(f.ret(16, [fd, name, DATA + 0x400, 0, 0, 0]), 0);
+    };
+    let mut there = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+    let fd = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let six = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    let all = |f: &mut Fixture| {
+        [
+            tell(f, fd, 0, 14, 4),
+            tell(f, six, 41, 24, 4),
+            tell(f, six, 41, 61, 32),
+            tell(f, six, 0, 14, 4),
+        ]
+    };
+    assert_eq!(all(&mut f), [-107; 4]);
+    assert_eq!(connect(&mut f, fd, &v4([10, 0, 0, 9])), 0);
+    assert_eq!(connect(&mut f, six, &v6(there)), 0);
+    assert_eq!(all(&mut f), [1500; 4]);
+    assert_eq!(tell(&mut f, six, 41, 61, 31), -22);
+    request(&mut f, fd, 0x8922, 1400);
+    assert_eq!(all(&mut f), [1400; 4]);
+    // Of a route gone with its device's flag, until the next send.
+    request(&mut f, fd, 0x8914, 0);
+    assert_eq!(all(&mut f), [1400; 4]);
+    for fd in [fd, six] {
+        assert_eq!(f.ret(44, [fd, DATA, 1, 0, 0, 0]) as i64, -101);
+    }
+    assert_eq!(all(&mut f), [-107; 4]);
+    // On the loopback, whose MTU no IPv4 packet has.
+    assert_eq!(connect(&mut f, fd, &v4([127, 0, 0, 1])), 0);
+    there = [0; 16];
+    there[15] = 1;
+    assert_eq!(connect(&mut f, six, &v6(there)), 0);
+    assert_eq!(all(&mut f), [65_535, 65_536, 65_536, 65_536]);
+    for fd in [fd, six] {
+        assert_eq!(connect(&mut f, fd, &[0; 16]), 0);
+    }
+    assert_eq!(all(&mut f), [-107; 4]);
+    // To the host's network.
+    let mut f = network_fixture(&["example.com"]);
+    let fd = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    assert_eq!(tell(&mut f, fd, 0, 14, 4), -107);
+    assert_eq!(connect(&mut f, fd, &v4([203, 0, 113, 1])), 0);
+    assert_eq!(tell(&mut f, fd, 0, 14, 4), -92);
+}
+/// A route's own MTU (`RTAX_MTU`) is the longest packet that goes by it,
+/// but for a socket that goes by its device's (`IP_PMTUDISC_PROBE` on), and
+/// the longest segment of a connection.
+#[test]
+fn a_route_s_own_mtu_cuts_what_goes_by_it() {
+    let mut f = veth_fixture();
+    let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    // 10.9.0.0/16 and 2001:db8:9::/48 through `va`, of an MTU of 1300.
+    let attribute = |kind: u16, value: &[u8]| {
+        let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+        out.extend(kind.to_le_bytes());
+        out.extend(value);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    };
+    let mut there = [0; 16];
+    there[..6].copy_from_slice(&[0x20, 1, 0xd, 0xb8, 0, 9]);
+    for (head, to) in [
+        ([2u8, 16, 0, 0, 254, 4, 253, 1], &[10, 9, 0, 0][..]),
+        ([10, 48, 0, 0, 254, 4, 0, 1], &there[..]),
+    ] {
+        let payload = [
+            &head[..],
+            &[0; 4],
+            &attribute(1, to),
+            &attribute(4, &1000u32.to_le_bytes()),
+            &attribute(8, &attribute(2, &1300u32.to_le_bytes())),
+        ]
+        .concat();
+        let len = netlink_request(&f, DATA, 24, 0x605, 1, &payload);
+        assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4]);
+    }
+    let long = f.ret(9, [0, 0x1000, 3, 0x22, u64::MAX, 0]);
+    for (family, level, name, headers) in [(2u64, 0u64, 10u64, 28), (10, 41, 23, 48)] {
+        let mut to = vec![family as u8, 0, 0x1b, 0x58];
+        if family == 2 {
+            to.extend([10, 9, 0, 9]);
+            to.resize(16, 0);
+        } else {
+            there[15] = 9;
+            to.extend([0; 4]);
+            to.extend(there);
+            to.resize(28, 0);
+        }
+        f.mem.write(GuestAddr(DATA + 0x100), &to).unwrap();
+        for connected in [false, true] {
+            let fd = f.ret(41, [family, 2, 0, 0, 0, 0]);
+            let (mut at, mut size) = (DATA + 0x100, to.len() as u64);
+            if connected {
+                assert_eq!(f.ret(42, [fd, at, size, 0, 0, 0]), 0);
+                (at, size) = (0, 0);
+            }
+            for (discover, most) in [(2u32, 1300), (3, 1500), (4, 1500)] {
+                f.mem
+                    .write(GuestAddr(DATA + 0x200), &discover.to_le_bytes())
+                    .unwrap();
+                assert_eq!(f.ret(54, [fd, level, name, DATA + 0x200, 4, 0]), 0);
+                for (len, gives) in [
+                    (most - headers, most - headers),
+                    (most - headers + 1, Errno(90).to_syscall_return()),
+                ] {
+                    assert_eq!(
+                        f.ret(44, [fd, long, len, 0, at, size]),
+                        gives,
+                        "{family} {connected} {discover} {len}"
+                    );
+                }
+            }
+        }
+    }
+}
 /// A veth pair, `va` (1000) and `vb` (1001), both up, in a new network
 /// namespace, with 10.0.0.1/24 and 2001:db8::1/64 on `va`.
 fn veth_fixture() -> Fixture {

@@ -144,7 +144,7 @@ kernel.
 | Administration | `reboot`, `swapon`/`swapoff`, `init_module`/`finit_module`/`delete_module`, `kexec_load`/`kexec_file_load`, `quotactl`/`quotactl_fd` |
 | seccomp | `seccomp` (see below) |
 | BPF | `bpf`, for maps, and `BPF_PROG_LOAD` of socket filters, with a verifier and an interpreter, attached to AF_UNIX, UDP and TCP sockets or run with `BPF_PROG_TEST_RUN` (see below) |
-| I/O | `poll`, `ppoll`, `select`, `pselect6`, `vhangup`, `ioctl` (`TCGETS`, `TIOCGWINSZ`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, `FIOASYNC`, `FIOQSIZE`, `FIGETBSZ`, a socket's `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN` and `SIOCGPGRP`, `SIOCATMARK`, `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`, `SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFTXQLEN`, `SIOCGIFMETRIC` and `SIOCGIFMAP` of the loopback and veth ends, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`, `SIOCGIFDSTADDR` and `SIOCGIFCONF` of their IPv4 addresses, `INOTIFY_IOC_SETNEXTWD`, the seccomp listener's `SECCOMP_IOCTL_NOTIF_*` (see seccomp below), `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_FSSETXATTR`, and the pseudo-terminals' requests below) |
+| I/O | `poll`, `ppoll`, `select`, `pselect6`, `vhangup`, `ioctl` (`TCGETS`, `TIOCGWINSZ`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, `FIOASYNC`, `FIOQSIZE`, `FIGETBSZ`, a socket's `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN` and `SIOCGPGRP`, `SIOCATMARK`, `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`, `SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFMTU`, `SIOCSIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFTXQLEN`, `SIOCGIFMETRIC` and `SIOCGIFMAP` of the loopback and veth ends, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`, `SIOCGIFDSTADDR` and `SIOCGIFCONF` of their IPv4 addresses, `INOTIFY_IOC_SETNEXTWD`, the seccomp listener's `SECCOMP_IOCTL_NOTIF_*` (see seccomp below), `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_FSSETXATTR`, and the pseudo-terminals' requests below) |
 | Events | `eventfd`/`eventfd2`, `timerfd_create`/`timerfd_settime`/`timerfd_gettime`, `signalfd`/`signalfd4`, `inotify_init`/`inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `fanotify_init`, `fanotify_mark`, `epoll_create`/`epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `io_uring_setup`, `io_uring_enter`, `io_uring_register` (see below) |
 | Asynchronous I/O | `io_setup`, `io_destroy`, `io_submit`, `io_cancel`, `io_getevents`, `io_pgetevents` (see below) |
 | Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_USERSOCK`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS`, the sender's pidfd with `SCM_PIDFD` and its thread's with `SCM_PIDFD_THREAD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
@@ -4780,6 +4780,13 @@ kernel.
   follows a `:` is no part of the device's name for the others.
   `SIOCGIFCONF` lists the label and address of every IPv4 address, as many
   whole entries as there is room for, or says how much they take.
+  `SIOCSIFMTU` gives a veth end another MTU, as netlink's `IFLA_MTU` does,
+  from 68 to 65535 (`EINVAL`), with `CAP_NET_ADMIN` (`EPERM`, before the
+  name is looked at), and netlink's listeners are told. Datagrams and new
+  connections go by it from then on, and an IPv6 route's own MTU that is no
+  less, or was the device's, follows it. Below 1280 the end loses its IPv6:
+  its routes, addresses, groups and settings; at 1280 and more it has it
+  again, with the settings of `default` and a link-local address.
 
 - A netlink socket (`AF_NETLINK`, `SOCK_RAW` or `SOCK_DGRAM`, protocol
   `NETLINK_ROUTE`) shows and changes the devices of the network namespace
@@ -11204,7 +11211,11 @@ one only with an `--allow-net`.
   ICMP answer reaches a socket connected there: its next send or receive
   is `ECONNREFUSED`, once, as `SO_ERROR` and `POLLERR` show. A datagram to
   port 53 that no guest socket takes goes to the DNS stub, as before.
-- **Path MTU**: `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` take
+- **Path MTU**: what goes out through a veth end is cut by the MTU of its
+  route (`RTAX_MTU`), which a socket with `IP_PMTUDISC_PROBE`, `INTERFACE` or
+  `OMIT` does not ask, or else by its device's. A connection's segments are
+  as long as the lesser of both sides' as it is made.
+  `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` take
   `IP_PMTUDISC_DONT` to `IP_PMTUDISC_OMIT`. With `DO`, `PROBE` and
   `INTERFACE` a datagram longer than one packet of its device's MTU is
   `EMSGSIZE`, as is any IPv6 one with `IPV6_DONTFRAG`, of the socket or of
@@ -11215,7 +11226,13 @@ one only with an `--allow-net`.
   with `DO` and `WANT`; always a SYN-ACK's, and what a side that closed
   sends once its end has reached the other side. A segment with it, or a datagram that
   may not be fragmented, has an ID of 0, as in Linux master
-  (`ip_select_ident_segs`).
+  (`ip_select_ident_segs`). `IP_MTU`, `IPV6_MTU` and `IPV6_PATHMTU` tell the
+  MTU of the route a connected socket keeps, on the loopback and out through
+  a veth end: the route's `RTAX_MTU` or else its device's MTU as it is
+  then, at most 65535 of an IPv4 route. They are `ENOTCONN` of a socket that
+  keeps none: one not connected, a listener, and one whose last send found no
+  route or whose `connect` to an IPv4 address failed. A change of the routes
+  shows once the socket has sent again.
 - **UDP segments**: `UDP_SEGMENT`, of the socket or of a `sendmsg`'s
   control message (a `u16`, which goes over the socket's), cuts a datagram
   longer than it into segments of that size, the last shorter. It goes as

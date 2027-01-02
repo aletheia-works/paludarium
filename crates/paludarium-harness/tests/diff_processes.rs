@@ -1005,6 +1005,10 @@ mod linux {
         deadline_moves_two => ("deadline-moves-two", "deadline-moves", root),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
         dev_mounts => ("dev-mounts", "dev-mounts", root),
+        // Changes devices' MTUs in network namespaces of its own.
+        device_mtu => ("device-mtu", "device-mtu", root),
+        // Changes devices' MTUs in network namespaces of its own.
+        device_mtu6 => ("device-mtu6", "device-mtu6", root),
         // Mounts devpts file systems in a mount namespace of its own.
         devpts_instances => ("devpts-instances", "devpts-instances", root),
         // Mounts in a user namespace of its own, whose maps take root's number.
@@ -1177,6 +1181,10 @@ mod linux {
         // Connects on the loopback of a network namespace of its own (so as
         // root).
         ip_minttl => ("ip-minttl", "ip-minttl", root),
+        // Makes network namespaces, and changes devices and routes there.
+        ip_mtu => ("ip-mtu", "ip-mtu", root),
+        // Makes network namespaces, and changes devices and routes there.
+        ip_mtu6 => ("ip-mtu6", "ip-mtu6", root),
         // Makes a network namespace (so as root), and its last rows run as
         // nobody, without CAP_NET_RAW or CAP_NET_ADMIN.
         ip_option_checks => ("ip-option-checks", "ip-options", root),
@@ -2379,6 +2387,10 @@ mod linux {
         route6_named_device => ("route6-named-device", "route6-named-device", root, latest),
         // Makes a network namespace with two veth pairs (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         route6_source_device => ("route6-source-device", "route6-source-device", root),
+        // Makes network namespaces, and changes the routes there.
+        route_mtu => ("route-mtu", "route-mtu", root),
+        // Makes network namespaces, and changes the routes there.
+        route_mtu6 => ("route-mtu6", "route-mtu6", root),
         // A sendfile with nothing to move, to each kind of pipe and file, with
         // what /proc/self/io counts of it.
         sendfile_none => ("sendfile-none", "sendfile-none"),

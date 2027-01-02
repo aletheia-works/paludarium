@@ -34875,8 +34875,7 @@ mod transmit_stamps {
 
     /// `IPV6_DONTFRAG` and `IPV6_MTU_DISCOVER` bound a datagram on the
     /// loopback, whose MTU is 65536, by what one packet holds, and a
-    /// message's `IPV6_DONTFRAG` goes over the socket's. `IPV6_MTU` and
-    /// `IP_MTU` are not taken.
+    /// message's `IPV6_DONTFRAG` goes over the socket's.
     #[test]
     fn an_ipv6_datagram_is_as_long_as_its_path_mtu_options_say() {
         let mut f = fixture();
@@ -34936,13 +34935,10 @@ mod transmit_stamps {
             assert_eq!(sent(&mut f, over), expected, "{mode}");
         }
         assert_eq!(option(&mut f, s, (41, 23), 6), errno(Errno::EINVAL));
-        // As before this: no such option.
-        let none = errno(Errno(92));
-        assert_eq!(option(&mut f, s, (41, 24), 1280), none);
-        f.mem.write(GuestAddr(DATA + 0x80), &[4, 0, 0, 0]).unwrap();
-        for (level, name) in [(41, 24), (0, 14)] {
-            let got = f.ret(55, &[s, level, name, DATA + 0x90, DATA + 0x80]);
-            assert_eq!(got, none, "{level} {name}");
+        // `IPV6_MTU` is not set, and no route is kept to tell of.
+        assert_eq!(option(&mut f, s, (41, 24), 1280), errno(Errno(92)));
+        for name in [(41, 24), (0, 14)] {
+            assert_eq!(get_option(&mut f, s, name), errno(Errno(107)));
         }
     }
 

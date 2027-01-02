@@ -770,9 +770,14 @@ pub(crate) struct Flows {
     routes: [(Option<Hop>, Option<Hop>); 2],
 }
 
-/// A route as a socket keeps it for its hop limit: the device it goes out
-/// through and its `RTAX_HOPLIMIT` metric, 0 for none.
-pub(crate) type Hop = (i32, u32);
+/// A route as a socket keeps it for what it tells of it: the device it goes
+/// out through and its `RTAX_HOPLIMIT` and `RTAX_MTU` metrics, 0 for none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Hop {
+    pub device: i32,
+    pub hoplimit: u32,
+    pub mtu: u32,
+}
 
 impl Flows {
     /// A connection whose sides advertise an MSS of `advertised`, made

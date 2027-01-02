@@ -763,8 +763,9 @@ impl Stream {
             return Ok((n, stamp));
         }
         match s.life {
-            Life::Failed(e) => Err(e),
+            // Before the error of a failure since (`SOCK_DONE`).
             _ if s.received_end => Ok((0, None)),
+            Life::Failed(e) => Err(e),
             _ => Err(Errno::EAGAIN),
         }
     }

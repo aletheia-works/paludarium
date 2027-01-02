@@ -75,6 +75,8 @@ pub(crate) struct Link {
     /// When each side's end reached the other, on the host's monotonic
     /// clock, or [`NOT_ENDED`].
     ended: [AtomicU64; 2],
+    /// How long each side, closed, waits in `FIN_WAIT2` ([`Link::orphan`]).
+    orphaned: [AtomicU64; 2],
     /// What each side had written and not sent when its last bytes reached
     /// the other ([`Flows::unsent`]), for its waker, which runs with `flows`
     /// locked.
@@ -242,6 +244,7 @@ impl Link {
             })),
             first: AtomicU8::new(NO_SIDE),
             ended: [AtomicU64::new(NOT_ENDED), AtomicU64::new(NOT_ENDED)],
+            orphaned: [AtomicU64::new(TIME_WAIT), AtomicU64::new(TIME_WAIT)],
             unsent: [AtomicU64::new(0), AtomicU64::new(0)],
             waiting: [AtomicU64::new(0), AtomicU64::new(0)],
             host: Arc::clone(host),
@@ -321,7 +324,7 @@ impl Link {
     /// When the hold of `side`, which ends the connection first and closed
     /// at `closed`, ends: `None` while its bytes still go (`FIN_WAIT1`).
     /// From its end, or its close if later, it waits up to
-    /// `tcp_fin_timeout` for the other side's end (`FIN_WAIT2`), and is in
+    /// `tcp_fin_timeout`, or what it set in its place ([`Self::orphan`]), for the other side's end (`FIN_WAIT2`), and is in
     /// `TIME_WAIT` for `TCP_TIMEWAIT_LEN` from that end, as Linux's
     /// `tcp_time_wait` and `tcp_timewait_state_process` move it on.
     fn holds_until(&self, side: usize, closed: u64) -> Option<u64> {
@@ -329,13 +332,19 @@ impl Link {
         if own == NOT_ENDED {
             return None;
         }
-        let waits = own.max(closed).saturating_add(TIME_WAIT);
+        let orphaned = self.orphaned[side].load(Ordering::SeqCst);
+        let waits = own.max(closed).saturating_add(orphaned);
         let peer = self.ended[1 - side].load(Ordering::SeqCst);
         Some(if peer < waits {
             peer.saturating_add(TIME_WAIT)
         } else {
             waits
         })
+    }
+    /// `side`'s socket closes, and waits `seconds` in `FIN_WAIT2`
+    /// (`tcp_fin_time`).
+    pub(crate) fn orphan(&self, side: usize, seconds: u32) {
+        self.orphaned[side].store(u64::from(seconds) * 1_000_000_000, Ordering::SeqCst);
     }
     /// Whether `side`'s socket has closed and its end has reached the other
     /// side: what it still sends is its hold's, which is no socket's

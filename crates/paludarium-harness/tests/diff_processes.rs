@@ -1690,6 +1690,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_inet_diag => ("inet-diag", "process", root),
         // Brings up the loopback of a network namespace of its own.
+        processes_inet_kept_options => ("inet-kept-options", "inet-kept-options", root),
+        // Brings up the loopback of a network namespace of its own.
         processes_inet_port_options => ("inet-port-options", "inet-port-options", root),
         processes_init_queued => ("init-queued", "init-signals"),
         processes_init_signals => ("init-signals", "init-signals"),

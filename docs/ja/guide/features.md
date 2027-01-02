@@ -8906,6 +8906,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     IPv6 は値を保持するだけです）、`SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_NOTSENT_LOWAT`、`TCP_DEFER_ACCEPT`、
+    `TCP_LINGER2`、`TCP_INQ`（`recvmsg` のたびに、読み残したバイト数を `TCP_CM_INQ` の
+    メッセージで返します。相手の終わりは 1 と数えます）、`TCP_CONGESTION`（既定の `cubic` か
+    `reno`。ほかの名前は `ENOENT`）、`TCP_CC_INFO` と `TCP_ULP`（空で読め、設定できる
+    プロトコルはなく `ENOENT`）、`SO_MAX_PACING_RATE`、`SO_BUF_LOCK`、`SO_NO_CHECK`、
     `TCP_INFO`（読み出しのみ）、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、
     `IP_RECVTOS`、`IP_PKTINFO`、
     `IP_RECVORIGDSTADDR`、`IP_RECVOPTS`（ここのパケットはオプションを持たないので、
@@ -9266,7 +9270,8 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   Linux と同じくポートを持ちます。送ったバイトがまだ届いていない間（`FIN_WAIT1`）、
   そのあと相手の終わりが来るまで、`close` から、またはバイトが届いたのがそれより
   あとならそこから、最大 60 秒（`FIN_WAIT2`、`tcp_fin_timeout`）、そして相手の終わりから
-  60 秒（`TCP_TIMEWAIT_LEN`）です。そこへの `bind` は `EADDRINUSE` で、
+  60 秒（`TCP_TIMEWAIT_LEN`）です。相手の終わりを待つ秒数は `TCP_LINGER2` で変えられ、
+  長くて 120 秒です。負の値なら待たず、待っている間に閉じると接続をリセットします。そこへの `bind` は `EADDRINUSE` で、
   `SO_REUSEADDR` を付けても、閉じたソケットにも付いていなければ同じです（`accept`
   した接続は待ち受けのものを引き継ぎます）。あとから閉じた側は何も持たず、リセット
   （次の項目）は、閉じた側への送信に答えるものも含めて、この保持を終わらせます。

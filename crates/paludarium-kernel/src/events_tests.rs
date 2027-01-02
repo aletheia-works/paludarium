@@ -6644,6 +6644,169 @@ fn loopback_buffers_follow_the_sizes_the_guest_sets() {
     set(&mut f, client, 7, 16384);
     assert_eq!(fill(&mut f, client), 32768 + 4096);
 }
+/// `TCP_LINGER2`: how long a closed socket waits for the other side's end
+/// once its own was acknowledged, and below 0 not at all, when one that is
+/// closed while it waits resets the connection (`__tcp_close`).
+#[test]
+fn a_closed_socket_waits_as_long_for_the_other_end_as_it_is_told() {
+    let mut f = network_fixture(&[]);
+    let at = |f: &mut Fixture, seconds: u64| {
+        let now = seconds * SECOND;
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    let taken = |f: &mut Fixture, port: u16| {
+        let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        inet_address(f, DATA + 0x100, [127, 0, 0, 1], port);
+        let bound = f.ret(49, [fd, DATA + 0x100, 16, 0, 0, 0]);
+        assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+        bound != 0
+    };
+    let (listener, port) = loopback_listener(&mut f, 8);
+    let mut now = 1_000;
+    for (seconds, kept, waits) in [
+        (5, 5, 5),
+        (0, 60, 60),
+        (i32::MAX, 120, 120),
+        (i32::MIN, -1, 0),
+    ] {
+        at(&mut f, now);
+        let client = loopback_client(&mut f, port);
+        let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &seconds.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [client, 6, 8, DATA + 0x280, 4, 0]), 0);
+        assert_eq!(int_option(&mut f, client, 6, 8), (0, kept));
+        let name = name_of(&mut f, 51, client);
+        let own = u16::from_be_bytes([name[2], name[3]]);
+        assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+        if waits > 0 {
+            at(&mut f, now + waits - 1);
+            assert!(taken(&mut f, own), "{seconds}");
+        }
+        at(&mut f, now + waits + 1);
+        assert!(!taken(&mut f, own), "{seconds}");
+        assert_eq!(f.ret(3, [server, 0, 0, 0, 0, 0]), 0);
+        now += 1_000;
+    }
+    // One that ended first resets the connection as it closes; the other
+    // side has the end still, which came before the error.
+    at(&mut f, now);
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    assert_eq!(f.ret(54, [client, 6, 8, DATA + 0x280, 4, 0]), 0);
+    assert_eq!(f.ret(48, [client, 1, 0, 0, 0, 0]), 0);
+    at(&mut f, now + 1);
+    let before = tcp_ext(&mut f, "TCPAbortOnLinger");
+    assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(tcp_ext(&mut f, "TCPAbortOnLinger"), before + 1);
+    assert_eq!(f.ret(45, [server, DATA + 0x2000, 16, 0x40, 0, 0]), 0);
+    assert_eq!(
+        f.ret(44, [server, DATA + 0x2000, 1, 0x4000, 0, 0]),
+        Errno::EPIPE.to_syscall_return()
+    );
+}
+/// `TCP_INQ` tells each `recvmsg` of what is left to read, the other side's
+/// end as one more (`tcp_inq_hint`).
+#[test]
+fn a_tcp_socket_with_tcp_inq_tells_what_is_left() {
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 8);
+    f.mem
+        .write(GuestAddr(DATA + 0x280), &1u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [listener, 6, 36, DATA + 0x280, 4, 0]), 0);
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    assert_eq!(int_option(&mut f, server, 6, 36), (0, 1));
+    // recvmsg of `len` bytes: what it returns and the number it was told.
+    let receive = |f: &mut Fixture, len: u64, flags: u64| {
+        let vector = [DATA + 0x1000, len];
+        let header = [0, 0, DATA + 0x280, 1, DATA + 0x300, 64, 0];
+        for (at, words) in [(0x280, &vector[..]), (0x200, &header[..])] {
+            let raw: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            f.mem.write(GuestAddr(DATA + at), &raw).unwrap();
+        }
+        let got = f.ret(47, [server, DATA + 0x200, flags, 0, 0, 0]);
+        assert_eq!(read_u32(f, DATA + 0x228), 24);
+        let message = [0x300, 0x308, 0x30c, 0x310].map(|at| read_u32(f, DATA + at));
+        assert_eq!(message[..3], [20, 6, 36]);
+        (got, message[3])
+    };
+    assert_eq!(f.ret(1, [client, DATA + 0x1000, 10, 0, 0, 0]), 10);
+    assert_eq!(receive(&mut f, 4, 2), (4, 10));
+    assert_eq!(receive(&mut f, 4, 0), (4, 6));
+    assert_eq!(receive(&mut f, 9, 0), (6, 0));
+    assert_eq!(f.ret(1, [client, DATA + 0x1000, 3, 0, 0, 0]), 3);
+    assert_eq!(f.ret(48, [client, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(receive(&mut f, 2, 0), (2, 2));
+    assert_eq!(receive(&mut f, 2, 0), (1, 1));
+    assert_eq!(receive(&mut f, 2, 0), (0, 1));
+}
+/// `TCP_CONGESTION` takes the names built into Linux, `SO_MAX_PACING_RATE`
+/// 4 bytes or 8, and `SO_BUF_LOCK` tells of a buffer that was sized; an
+/// accepted connection has its listener's.
+#[test]
+fn a_tcp_socket_keeps_how_it_is_to_send() {
+    let mut f = network_fixture(&[]);
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let (listener, port) = loopback_listener(&mut f, 8);
+    let set = |f: &mut Fixture, fd: u64, level: u64, name: u64, value: &[u8]| {
+        f.mem.write(GuestAddr(DATA + 0x280), value).unwrap();
+        let len = value.len() as u64;
+        f.ret(54, [fd, level, name, DATA + 0x280, len, 0])
+    };
+    let get = |f: &mut Fixture, fd: u64, level: u64, name: u64, room: u32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x300), &room.to_le_bytes())
+            .unwrap();
+        let at = [DATA + 0x400, DATA + 0x300];
+        assert_eq!(f.ret(55, [fd, level, name, at[0], at[1], 0]), 0);
+        let mut value = vec![0; read_u32(f, at[1]) as usize];
+        f.mem.read(GuestAddr(at[0]), &mut value).unwrap();
+        value
+    };
+    assert_eq!(
+        get(&mut f, listener, 6, 13, 64),
+        *b"cubic\0\0\0\0\0\0\0\0\0\0\0"
+    );
+    for (name, done) in [
+        (&b""[..], fail(22)),
+        (b"bbr", fail(2)),
+        (b"renox", fail(2)),
+        (b"reno\0x", 0),
+    ] {
+        assert_eq!(set(&mut f, listener, 6, 13, name), done);
+    }
+    assert_eq!(set(&mut f, listener, 6, 31, b"tls"), fail(2));
+    for name in [26, 31] {
+        assert_eq!(get(&mut f, listener, 6, name, 64), b"");
+    }
+    assert_eq!(get(&mut f, listener, 1, 47, 8), [0xff; 8]);
+    assert_eq!(set(&mut f, listener, 1, 47, &[0xff; 4]), 0);
+    assert_eq!(get(&mut f, listener, 1, 47, 8), [0xff; 8]);
+    assert_eq!(set(&mut f, listener, 1, 47, &(1u64 << 33).to_le_bytes()), 0);
+    assert_eq!(get(&mut f, listener, 1, 47, 4), [0xff; 4]);
+    assert_eq!(set(&mut f, listener, 1, 47, &500u32.to_le_bytes()), 0);
+    assert_eq!(get(&mut f, listener, 1, 47, 9), 500u64.to_le_bytes());
+    assert_eq!(int_option(&mut f, listener, 1, 72), (0, 0));
+    assert_eq!(set(&mut f, listener, 1, 8, &9000u32.to_le_bytes()), 0);
+    assert_eq!(int_option(&mut f, listener, 1, 72), (0, 2));
+    assert_eq!(set(&mut f, listener, 1, 72, &4u32.to_le_bytes()), fail(22));
+    assert_eq!(set(&mut f, listener, 1, 72, &1u32.to_le_bytes()), 0);
+
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    assert_eq!(get(&mut f, server, 6, 13, 4), b"reno");
+    assert_eq!(get(&mut f, client, 6, 13, 5), b"cubic");
+    assert_eq!(int_option(&mut f, server, 1, 47), (0, 500));
+    assert_eq!(int_option(&mut f, server, 1, 72), (0, 1));
+    // `tcpi_pacing_rate` and `tcpi_max_pacing_rate`.
+    let (_, info) = tcp_info(&mut f, server, 512);
+    assert_eq!(info[104..120], [500u64, 500].map(u64::to_le_bytes).concat());
+}
 #[test]
 fn loopback_time_wait_holds_the_port_closed_first() {
     let mut f = network_fixture(&[]);

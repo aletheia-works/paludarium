@@ -220,7 +220,10 @@ impl HostFs for MemFs {
         let orphan = child.links == 0;
         drop(child);
         drop(n);
-        if orphan {
+        drop(arc);
+        if directory {
+            t.directory_removed(id, p);
+        } else if orphan {
             t.nodes.remove(&id);
         }
         Ok(())
@@ -452,11 +455,12 @@ impl HostFs for MemFs {
             }
             let orphan = removed.links == 0;
             drop(removed);
-            if orphan {
-                t.nodes.remove(&d);
-            }
+            drop(a);
             if dst_dir {
+                t.directory_removed(d, np);
                 lock(&na).links -= 1;
+            } else if orphan {
+                t.nodes.remove(&d);
             }
         }
         if let Kind::Dir(m) = &mut lock(&oa).kind {
@@ -505,6 +509,12 @@ impl HostFs for MemFs {
     }
 }
 impl FileSystem for MemFs {
+    fn removed_above(&self, inode: u64) -> Option<u64> {
+        let t = lock(&self.tree);
+        let node = t.removed.get(&inode)?.upgrade()?;
+        let above = lock(&node).above.as_ref().map(|(above, _)| *above);
+        above.filter(|above| t.removed.contains_key(above))
+    }
     /// One more than the names lead to: a file with no name is in none of the
     /// tree's lists, and goes with the last that holds it.
     fn removed_in_use(&self) -> bool {

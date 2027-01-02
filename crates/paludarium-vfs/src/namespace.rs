@@ -2230,6 +2230,8 @@ struct Below {
     path: Vec<u8>,
     /// Another directory on that mount, where the other path of a call starts.
     other: Option<Vec<u8>>,
+    /// The number of the directory, where it is one that was removed.
+    removed: Option<u64>,
 }
 impl Below {
     /// What is left of `path` from the directory: none if it does not start
@@ -2248,6 +2250,7 @@ impl Below {
             on: self.on,
             path: other.clone(),
             other: None,
+            removed: None,
         });
         let deeper = other.filter(|other| {
             other.rest(path).is_some()
@@ -2634,6 +2637,18 @@ impl NamespacedFs {
     }
     /// The file system `loc` is on and its path there.
     fn backing<'a>(&'a self, entries: &'a [Entry], loc: &Loc) -> (&'a dyn FileSystem, Vec<u8>) {
+        // A removed directory's path leads nowhere, or to another by now.
+        if let Some(below) = &self.below
+            && let Some(removed) = below.removed
+            && let Some(rest) = below.rest(&loc.path)
+            && self.entry(entries, loc).token.unique == below.on
+        {
+            let (fs, _) = self.files_at(entries, loc);
+            return (fs, [&crate::removed_path(removed)[..], rest].concat());
+        }
+        self.files_at(entries, loc)
+    }
+    fn files_at<'a>(&'a self, entries: &'a [Entry], loc: &Loc) -> (&'a dyn FileSystem, Vec<u8>) {
         // A walk is only ever on a mount `mount` made or the lower
         // filesystem.
         match loc.at.map(|i| &entries[i]) {
@@ -2694,8 +2709,12 @@ impl NamespacedFs {
     /// Whether `loc` is the root of a bind mount whose source is gone. It can
     /// still be looked at, changed as a mount and unmounted; but nothing is
     /// mounted on it, and it is neither bound nor moved (`ENOENT`).
+    /// So it is with a removed directory that a path starts in.
     fn root_is_gone(&self, entries: &[Entry], loc: &Loc) -> bool {
         let on = self.entry(entries, loc);
+        if self.is_removed(&loc.path) {
+            return true;
+        }
         let Some(last) = self.last_seen(entries, loc) else {
             return false;
         };
@@ -5741,6 +5760,7 @@ impl FileSystem for NamespacedFs {
             on: mount.unique(),
             path: start.to_vec(),
             other: None,
+            removed: None,
         };
         below.found(&self.table.snapshot())?;
         Some(Arc::new(self.starting(below)))
@@ -5754,6 +5774,7 @@ impl FileSystem for NamespacedFs {
             on: mount.unique(),
             path: start.to_vec(),
             other: Some(other.to_vec()),
+            removed: None,
         };
         let entries = self.table.snapshot();
         below.found(&entries)?;
@@ -5785,6 +5806,41 @@ impl FileSystem for NamespacedFs {
             source_below: None,
             allowed: Some(writer.clone()),
         }))
+    }
+    fn removed_on(&self, on: u64, place: &[u8], inode: u64) -> Option<HeldMount> {
+        let entries = self.table.snapshot();
+        let held = entries.iter().find(|e| e.token.unique == on)?;
+        let mount = HeldMount(Arc::clone(&held.token) as Arc<dyn Pinned>);
+        self.at_removed(&mount, place, inode)?;
+        Some(mount)
+    }
+    fn at_removed(
+        &self,
+        mount: &HeldMount,
+        start: &[u8],
+        inode: u64,
+    ) -> Option<Arc<dyn FileSystem>> {
+        let removed = Below {
+            on: mount.unique(),
+            path: start.to_vec(),
+            other: None,
+            removed: Some(inode),
+        };
+        let entries = self.table.snapshot();
+        let at = removed.found(&entries)?;
+        let there = self.starting(removed);
+        there.lstat(&entries, &at).ok()?;
+        Some(Arc::new(there))
+    }
+    fn is_removed(&self, path: &[u8]) -> bool {
+        let removed = |below: &&Below| below.removed.is_some() && below.path == path;
+        self.below.as_ref().filter(removed).is_some()
+    }
+    fn removed_above(&self, inode: u64) -> Option<u64> {
+        let below = self.below.as_ref()?;
+        let entries = self.table.snapshot();
+        let (fs, _) = self.files_at(&entries, &below.found(&entries)?);
+        fs.removed_above(inode)
     }
     fn step_up(&self, mount: &HeldMount, place: &[u8]) -> crate::StepUp {
         let entries = self.table.snapshot();

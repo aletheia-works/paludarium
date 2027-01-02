@@ -18,7 +18,13 @@ enum Start {
     Root,
     /// At the first `length` bytes of the path, on `mount`, below whatever
     /// covers that directory since.
-    Mount { mount: HeldMount, length: usize },
+    Mount {
+        mount: HeldMount,
+        length: usize,
+        /// The number of the directory, where it was there and is removed:
+        /// whatever is there by now is another.
+        removed: Option<u64>,
+    },
 }
 /// An absolute path and where its walk starts. The path itself says nothing of
 /// a directory that something was mounted on later: a program in it, or with a
@@ -48,8 +54,33 @@ impl Route {
         }
         let length = path.len();
         Self {
-            start: Start::Mount { mount, length },
+            start: Start::Mount {
+                mount,
+                length,
+                removed: None,
+            },
             path,
+        }
+    }
+    /// The directory numbered `inode` that was at `path` on `mount` and is
+    /// removed. It has no names in it, and is in the directory that it was in.
+    fn removed(mount: HeldMount, path: Vec<u8>, inode: u64) -> Self {
+        let mut route = Self::on(mount, path);
+        if let Start::Mount { removed, .. } = &mut route.start {
+            *removed = Some(inode);
+        }
+        route
+    }
+    /// Whether this is itself a removed directory that is still held, by its
+    /// number ([`Walks::removed`]), and not its path alone.
+    #[must_use]
+    pub fn is_removed(&self) -> bool {
+        self.removed_start().is_some() && self.start().is_some_and(|(_, at)| at == self.path)
+    }
+    pub(crate) fn removed_start(&self) -> Option<u64> {
+        match self.start {
+            Start::Mount { removed, .. } => removed,
+            Start::Root => None,
         }
     }
     /// The path as programs are told it, and by its length: another place may
@@ -171,7 +202,7 @@ impl Route {
     pub(crate) fn start(&self) -> Option<(&HeldMount, &[u8])> {
         match &self.start {
             Start::Root => None,
-            Start::Mount { mount, length } => Some((mount, &self.path[..*length])),
+            Start::Mount { mount, length, .. } => Some((mount, &self.path[..*length])),
         }
     }
 }
@@ -191,7 +222,10 @@ impl<T: AsRef<[u8]> + ?Sized> PartialEq<T> for Route {
 /// Of one path and one start.
 impl PartialEq for Route {
     fn eq(&self, other: &Self) -> bool {
-        let start = |place: &Self| place.start().map(|(on, at)| (on.unique(), at.len()));
+        let start = |place: &Self| {
+            let (on, at) = place.start()?;
+            Some((on.unique(), at.len(), place.removed_start()))
+        };
         self.path == other.path && start(self) == start(other)
     }
 }
@@ -239,8 +273,7 @@ impl Walks {
     /// whose mount this namespace has not is walked from the root.
     #[must_use]
     pub fn at(&self, place: &Route) -> Arc<dyn FileSystem> {
-        let below = place.start().and_then(|(on, at)| self.0.below(on, at));
-        below.unwrap_or_else(|| Arc::clone(&self.0))
+        self.started(place).unwrap_or_else(|| Arc::clone(&self.0))
     }
     /// This one where the mount of `writer` allows the changes to its file
     /// system ([`FileSystem::allowed_by`]).
@@ -266,6 +299,9 @@ impl Walks {
         let mut above = place.clone();
         above.climb();
         if place.path == at {
+            if let Some(above) = self.above_removed(place) {
+                return Some(above);
+            }
             let held = self.0.above(on, at);
             return Some(held.map_or(above, |(on, above)| Route::on(on, above)));
         }
@@ -364,6 +400,9 @@ impl<F: OfFiles> Walks<F> {
             let top = self.0.files().over(on, at).unwrap_or_else(|| on.clone());
             return Some(Route::on(top, at.to_vec()));
         }
+        if let Some(above) = self.above_removed(place) {
+            return Some(above);
+        }
         // One look at the mounts tells which of the three it is.
         match self.0.files().step_up(on, at) {
             StepUp::To(top, above) => Some(Route::on(top, above)),
@@ -372,10 +411,38 @@ impl<F: OfFiles> Walks<F> {
             StepUp::NotHere => Some(above),
         }
     }
+    /// The directory numbered `inode` that was at `path` on the mount of unique
+    /// ID `on` and is removed, where something still holds it
+    /// ([`FileSystem::removed_on`]).
+    #[must_use]
+    pub fn removed(&self, on: u64, path: &[u8], inode: u64) -> Option<Route> {
+        let mount = self.0.files().removed_on(on, path, inode)?;
+        Some(Route::removed(mount, path.to_vec(), inode))
+    }
+    /// The directory that the removed one `place` was in, where that is removed
+    /// too: by its number, as `place` keeps it.
+    fn above_removed(&self, place: &Route) -> Option<Route> {
+        let (on, _) = place.start()?;
+        let inode = place.removed_start()?;
+        let above = self.started(place)?.removed_above(inode)?;
+        let mut at = place.clone();
+        at.climb();
+        Some(Route::removed(on.clone(), at.path, above))
+    }
+    /// The file system that walks from where `route` starts, if not at the root
+    /// and its mount is here.
+    fn started(&self, route: &Route) -> Option<Arc<dyn FileSystem>> {
+        let fs = self.0.files();
+        let (on, at) = route.start()?;
+        match route.removed_start() {
+            Some(inode) => fs.at_removed(on, at, inode),
+            None => fs.below(on, at),
+        }
+    }
     /// `call` on the file system of [`Walks::at`] and the path there.
     fn walked<T>(&self, route: &Route, call: impl FnOnce(&dyn FileSystem, &[u8]) -> T) -> T {
         let fs = self.0.files();
-        match route.start().and_then(|(on, at)| fs.below(on, at)) {
+        match self.started(route) {
             Some(below) => call(&*below, &route.path),
             None => call(fs, &route.path),
         }
@@ -425,7 +492,7 @@ impl<F: OfFiles> Walks<F> {
     /// below a cover, which a walk that is told here has not left.
     pub fn walk_end(&self, route: &Route, follow: bool) -> Option<(Route, bool)> {
         let fs = self.0.files();
-        match route.start().and_then(|(on, at)| fs.below(on, at)) {
+        match self.started(route) {
             Some(below) => {
                 let (path, there) = below.walk_end(&route.path, follow)?;
                 let start = route.start.clone();
@@ -565,7 +632,10 @@ impl<F: OfFiles> Walks<F> {
         call: impl FnOnce(&dyn FileSystem, &[u8], &[u8]) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         const EXDEV: Errno = Errno(18);
-        let start = |route: &Route| route.start().map(|(on, at)| (on.unique(), at.to_vec()));
+        let start = |route: &Route| {
+            let (on, at) = route.start()?;
+            Some((on.unique(), at.to_vec(), route.removed_start()))
+        };
         if start(old) == start(new) {
             return self.walked(old, |fs, _| call(fs, &old.path, &new.path));
         }

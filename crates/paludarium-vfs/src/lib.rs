@@ -266,6 +266,32 @@ pub trait FileSystem: HostFs {
     fn rooted(&self, _root: &[u8]) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// The mount of unique ID `on`, where the directory numbered `inode` that
+    /// was at `place` on it is removed and something still holds it: none for
+    /// one whose file system keeps no such directory.
+    fn removed_on(&self, _on: u64, _place: &[u8], _inode: u64) -> Option<HeldMount> {
+        None
+    }
+    /// This filesystem for the removed directory `inode` on `mount`, which was at
+    /// `start` ([`Self::removed_on`]): that path alone leads to it, whatever is
+    /// there by now.
+    fn at_removed(
+        &self,
+        _mount: &HeldMount,
+        _start: &[u8],
+        _inode: u64,
+    ) -> Option<Arc<dyn FileSystem>> {
+        None
+    }
+    /// Whether `path` leads to a removed directory here ([`Self::at_removed`]).
+    fn is_removed(&self, _path: &[u8]) -> bool {
+        false
+    }
+    /// The directory that the removed directory `inode` was in, where that is
+    /// removed too.
+    fn removed_above(&self, _inode: u64) -> Option<u64> {
+        None
+    }
     /// This filesystem seen by a process whose root is failfs's, which
     /// refuses every lookup (Linux master's `FD_FAILFS_ROOT`): paths from
     /// the machine's root walk as before and `..` stops at it, but a
@@ -552,6 +578,9 @@ struct Node {
     /// `FS_APPEND_FL`, `FS_NODUMP_FL` and `FS_NOATIME_FL`.
     attributes: u32,
     links: u64,
+    /// The directory that a removed one was in, by its number, which it keeps
+    /// as its dentry keeps its parent's on Linux.
+    above: Option<(u64, Arc<Mutex<Node>>)>,
     /// Linux's `I_LINKABLE`: a file `O_TMPFILE` made without `O_EXCL`,
     /// until it is given a name.
     linkable: bool,
@@ -729,6 +758,9 @@ fn set_node_mtime(node: &mut Node, mtime: Option<i128>) {
 }
 struct Tree {
     nodes: BTreeMap<u64, Arc<Mutex<Node>>>,
+    /// The directories removed while something held them, which a path finds
+    /// by their number ([`removed_path`]) until nothing does.
+    removed: BTreeMap<u64, Weak<Mutex<Node>>>,
     /// The pages and inodes the files take, also those of one unlinked but
     /// still open.
     usage: Arc<Usage>,
@@ -742,6 +774,18 @@ struct Tree {
     /// Its files are shmem's (a tmpfs a guest mounted, `/dev/shm`), not
     /// the files a guest has on disk, which the start-up tree stands for.
     shmem: bool,
+}
+/// The path by which the file system that had the removed directory `inode` finds
+/// it. No path a program gives holds its first name.
+pub(crate) fn removed_path(inode: u64) -> Vec<u8> {
+    [b"/\0", inode.to_string().as_bytes()].concat()
+}
+/// The number that [`removed_path`] has, and what is left of `path` after it.
+fn removed_in(path: &[u8]) -> Option<(u64, &[u8])> {
+    let name = path.strip_prefix(b"/\0")?;
+    let end = (name.iter().position(|&b| b == b'/')).unwrap_or(name.len());
+    let id = std::str::from_utf8(&name[..end]).ok()?.parse().ok()?;
+    Some((id, &name[end..]))
 }
 /// What a walk's last name may be.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -817,7 +861,25 @@ impl Tree {
         None
     }
     fn node(&self, id: u64) -> Result<Arc<Mutex<Node>>, Errno> {
-        self.nodes.get(&id).cloned().ok_or(Errno::ENOENT)
+        let removed = || self.removed.get(&id).and_then(Weak::upgrade);
+        let node = self.nodes.get(&id).cloned().or_else(removed);
+        node.ok_or(Errno::ENOENT)
+    }
+    /// The directory `id`, which was in `above`, has no name any more: what still
+    /// holds it finds it, and what it was in.
+    fn directory_removed(&mut self, id: u64, above: u64) {
+        let Some(node) = self.nodes.remove(&id) else {
+            return;
+        };
+        if let Ok(parent) = self.node(above) {
+            lock(&node).above = Some((above, parent));
+        }
+        let kept = Arc::downgrade(&node);
+        drop(node);
+        self.removed.retain(|_, held| held.strong_count() > 0);
+        if kept.strong_count() > 0 {
+            self.removed.insert(id, kept);
+        }
     }
     /// A new inode of `kind`, `ENOSPC` when the file system has no inode
     /// or (for a long symbolic link) page left (`shmem_get_inode`).
@@ -840,6 +902,7 @@ impl Tree {
                 xattrs: Default::default(),
                 attributes: 0,
                 links,
+                above: None,
                 linkable: false,
                 locks: BTreeMap::new(),
                 mtime_ns,
@@ -860,9 +923,14 @@ impl Tree {
         if path[0] != b'/' {
             return Err(Errno::ENOENT);
         }
+        let (start, path) = match removed_in(path) {
+            Some((id, rest)) if self.removed.contains_key(&id) => (id, rest),
+            Some(_) => return Err(Errno::ENOENT),
+            None => (1, path),
+        };
         let mut queue = Pending::new(path);
         let mut stack = Vec::with_capacity(16);
-        stack.push(1);
+        stack.push(start);
         let mut links = 0;
         // Whether the path, or a last link's text, ends in slashes, however
         // many: they ask for a directory.
@@ -938,9 +1006,16 @@ impl Tree {
             return Err(Errno::EINVAL);
         }
         let parent = self.resolve(if pos == 0 { b"/" } else { &trimmed[..pos] }, true)?;
-        if !matches!(lock(&*self.node(parent)?).kind, Kind::Dir(_)) {
+        let node = self.node(parent)?;
+        let node = lock(&node);
+        if !matches!(node.kind, Kind::Dir(_)) {
             return Err(Errno::ENOTDIR);
         }
+        // `IS_DEADDIR`: nothing is made in a removed one.
+        if node.links == 0 {
+            return Err(Errno::ENOENT);
+        }
+        drop(node);
         Ok((parent, name))
     }
     /// Makes a file of `kind` at `path`, with the type and the rest of `new`:
@@ -1087,6 +1162,7 @@ impl MemFs {
             xattrs: Default::default(),
             attributes: 0,
             links: 2,
+            above: None,
             linkable: false,
             locks: BTreeMap::new(),
             mtime_ns: 0,
@@ -1095,6 +1171,7 @@ impl MemFs {
         Self {
             tree: Arc::new(Mutex::new(Tree {
                 nodes: BTreeMap::from([(1, Arc::new(Mutex::new(root)))]),
+                removed: BTreeMap::new(),
                 usage,
                 bpf: false,
                 next: 2,

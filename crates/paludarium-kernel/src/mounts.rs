@@ -2436,6 +2436,10 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
     if !may_mount(c, &namespaces.mnt) {
         return Err(Errno::EPERM);
     }
+    // A removed directory is the root of no mount.
+    if target.as_ref().is_some_and(Route::is_removed) {
+        return Err(Errno::EINVAL);
+    }
     // A proc file system mounted on the kernel's own `/proc` may go again;
     // nothing else there may.
     let on_proc =

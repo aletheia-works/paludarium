@@ -269,6 +269,8 @@ impl Clone for Starts {
         Self::default()
     }
 }
+/// A directory that is removed, as a hold knows it, and what keeps it.
+type RemovedDirectory = ((u64, u64), Option<paludarium_vfs::KeptFile>);
 /// The working directory of one moment.
 #[derive(Clone)]
 struct Cwd {
@@ -653,7 +655,7 @@ impl Default for Files {
             protected_symlinks: Arc::default(),
             fs_struct: Arc::new(Mutex::new(FsStruct {
                 cwd: b"/".to_vec(),
-                removed: false,
+                removed: None,
                 failfs: InFailfs::default(),
                 cwd_task: None,
                 root_task: None,
@@ -762,9 +764,10 @@ struct Lefts {
 struct FsStruct {
     /// The working directory, a path from the machine's root.
     cwd: Vec<u8>,
-    /// Whether the working directory was removed since it was entered: no
-    /// name is found in it, nor made there, whatever has its path by now.
-    removed: bool,
+    /// Whether the working directory was removed: no name is found in it, nor
+    /// made there, whatever has its path by now. With what keeps the directory
+    /// itself, where its file system keeps one ([`Walks::removed`]).
+    removed: Option<Option<paludarium_vfs::KeptFile>>,
     /// Whether the working directory or the root is failfs's ([`InFailfs`]).
     failfs: InFailfs,
     /// The task of a working directory in its `/proc` directory, as the
@@ -888,7 +891,7 @@ impl FilesView {
     }
     /// Whether the working directory was removed.
     pub(crate) fn cwd_removed(&self) -> bool {
-        self.read(|fs| fs.removed).unwrap_or(false)
+        self.read(|fs| fs.removed.is_some()).unwrap_or(false)
     }
     /// Whether the working directory is in failfs ([`InFailfs`]).
     pub(crate) fn cwd_in_failfs(&self) -> bool {
@@ -1479,19 +1482,26 @@ impl Files {
         let (stat, device) = self.fs().metadata_on(path, false).ok()?;
         (stat.mode & 0o170_000 == 0o040_000).then_some((device, stat.inode))
     }
+    /// The directory at `path`, if it is one, which is about to be removed: as a
+    /// hold knows it, and what keeps it once it has no name.
+    fn directory_going(&self, path: &Route) -> Option<RemovedDirectory> {
+        let key = self.directory_key(path)?;
+        Some((key, self.fs().at(path).file_itself(path, false)))
+    }
     /// The directory `key` was removed, by `rmdir` or a rename onto it: each
     /// process, in whatever mount namespace, whose working directory it is
     /// keeps it ([`FsStruct::removed`]). The caller holds
     /// [`crate::page_cache::PageCaches::moving_paths`] since it found the key.
-    fn directory_removed(&self, key: Option<(u64, u64)>) {
-        let Some(key) = key else { return };
+    fn directory_removed(&self, directory: Option<RemovedDirectory>) {
+        let Some((key, kept)) = directory else { return };
         for view in self.caches.fs_structs() {
             let held = view.fs_holds.upgrade().is_some_and(|holds| {
                 let holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
                 holds.home.as_ref().is_some_and(|home| home.key() == key)
             });
             if held && let Some(cell) = view.fs_struct.upgrade() {
-                cell.lock().unwrap_or_else(PoisonError::into_inner).removed = true;
+                let mut fs = cell.lock().unwrap_or_else(PoisonError::into_inner);
+                fs.removed = Some(kept.clone());
             }
         }
         self.starts_changed();
@@ -1598,7 +1608,7 @@ impl Files {
             let fs = self.fs_struct();
             Cwd {
                 path: fs.cwd.clone(),
-                removed: fs.removed,
+                removed: fs.removed.is_some(),
                 on: fs.on.cwd,
                 left: fs.left.cwd.clone(),
                 task: fs.cwd_task.clone(),
@@ -2057,13 +2067,15 @@ impl Files {
         let home = self.caches.hold(&*self.fs().at(&path), &path);
         let machine = Walks::new(self.machine_fs());
         let mount = on.or_else(|| machine.held_mount(&path, true).map(|on| on.unique()));
+        let itself = || self.fs().at(&path).file_itself(&path, false);
+        let removed = path.is_removed().then(itself);
         let path = path.into_shown();
         let root = self.root();
         let mut locked = self.fs_struct();
         let fs = &mut *locked;
         fs.left.cwd = fs.left_at(&path, &root, out);
         fs.cwd = path;
-        fs.removed = false;
+        fs.removed = removed;
         self.starts_changed();
         fs.failfs.cwd = false;
         fs.on.cwd = mount;
@@ -2092,7 +2104,7 @@ impl Files {
         let mut fs = self.fs_struct();
         fs.left.cwd = None;
         self.starts_changed();
-        fs.removed = false;
+        fs.removed = None;
         fs.failfs.cwd = true;
         fs.on.cwd = None;
         drop(fs);
@@ -2129,11 +2141,12 @@ impl Files {
         if cwd.in_failfs {
             return Err(Errno::EOPNOTSUPP);
         }
-        if cwd.removed {
+        let (on, removed) = (cwd.on, cwd.removed);
+        let at = self.cwd_start(cwd);
+        if removed && !at.is_removed() {
             return Err(Errno::ENOENT);
         }
-        let on = cwd.on;
-        Ok((self.cwd_start(cwd), on))
+        Ok((at, on))
     }
     /// Whether a walk from `dir`, a descriptor or `AT_FDCWD`, starts elsewhere
     /// than in the directory that is held as it: a relative path from there is
@@ -2217,7 +2230,7 @@ impl Files {
     /// of a process or a thread that is gone ([`unlinked_with_task`]):
     /// `getcwd` finds it unlinked (`ENOENT`).
     fn cwd_unlinked(&self) -> bool {
-        if self.fs_struct().removed {
+        if self.fs_struct().removed.is_some() {
             return true;
         }
         if !self.cwd_task_gone() {
@@ -3145,11 +3158,11 @@ impl Files {
             WalkFrom::Cwd(place) => {
                 let cwd = &place.path[..];
                 // A removed one has no name in it any more. What goes up from
-                // it goes by its path.
+                // one whose file system does not keep it goes by its path.
                 if place.removed
                     && p.split(|&b| b == b'/')
                         .find(|name| !name.is_empty() && *name != b".")
-                        != Some(b"..")
+                        .is_some_and(|name| name != b"..")
                 {
                     return Err(Errno::ENOENT);
                 }
@@ -3216,13 +3229,44 @@ impl Files {
                 walk_start_of(&self.fs(), &d, base)
             }
         };
+        if base.is_removed() {
+            return self.from_removed(base, &p).map(|(at, _)| at);
+        }
         Ok(base.join(&p))
+    }
+    /// The path `p` from the removed directory `at`, which has no name in it: that
+    /// directory itself, or from the one it was in, by the length of the path of
+    /// which that is.
+    fn from_removed(&self, mut at: Route, p: &[u8]) -> Result<(Route, usize), Errno> {
+        let fs = self.fs();
+        let mut rest = p;
+        while at.is_removed() {
+            let name = rest.iter().position(|&b| b != b'/').unwrap_or(rest.len());
+            rest = &rest[name..];
+            let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+            match &rest[..end] {
+                b"" => break,
+                b"." => {}
+                b".." => at = fs.up(&at).ok_or(Errno::ENOENT)?,
+                _ => return Err(Errno::ENOENT),
+            }
+            rest = &rest[end..];
+        }
+        let name = rest.iter().position(|&b| b != b'/').unwrap_or(rest.len());
+        let rest = &rest[name..];
+        let length = at.len();
+        Ok((if rest.is_empty() { at } else { at.join(rest) }, length))
     }
     /// Where the working directory of one moment is: below what covers it since
     /// on the mount it is on.
     fn cwd_start(&self, cwd: Cwd) -> Route {
         let held = || self.fs_holds().home.as_ref().map(|home| home.key());
         let fs = self.fs();
+        if cwd.removed
+            && let Some(at) = removed_at(&fs, cwd.on, &cwd.path, held)
+        {
+            return at;
+        }
         let below = cwd.on.and_then(|on| covered(&fs, on, &cwd.path, held));
         below.unwrap_or_else(|| Route::from_root(cwd.path))
     }
@@ -3338,7 +3382,7 @@ impl Files {
                 let fs = self.fs_struct();
                 FsStruct {
                     cwd: fs.cwd.clone(),
-                    removed: fs.removed,
+                    removed: fs.removed.clone(),
                     failfs: fs.failfs,
                     cwd_task: fs.cwd_task.clone(),
                     root_task: fs.root_task.clone(),
@@ -3671,6 +3715,11 @@ fn through_links_of(c: &Context<'_>, mut p: Route) -> Result<Route, Errno> {
         // The rest goes on from the directory itself: the root's own `/`
         // is the separator, so no `//` hides the names after it.
         let next = target?;
+        if next.is_removed() {
+            let (on, length) = c.files.from_removed(next, &p[at..])?;
+            (p, landed) = (on, Some(length));
+            continue;
+        }
         landed = Some(next.len());
         let rest = if next.ends_with(b"/") {
             &p[at + 1..]
@@ -3784,7 +3833,11 @@ fn walk_base(d: &Descriptor) -> Vec<u8> {
 /// ([`walk_base`]), below what covers it since on the mount it was opened on.
 fn walk_start_of<F: OfFiles>(fs: &Walks<F>, d: &Descriptor, base: Vec<u8>) -> Route {
     let held = || Some((d.file.mount_device()?, d.file.stat().ok()?.inode));
-    let below = opened_on(d).and_then(|on| covered(fs, on, &base, held));
+    let on = opened_on(d);
+    if let Some(at) = removed_place(fs, d) {
+        return at;
+    }
+    let below = on.and_then(|on| covered(fs, on, &base, held));
     below.unwrap_or_else(|| Route::from_root(base))
 }
 /// The place of the file of `d` at the path it was opened by: below what covers
@@ -3793,6 +3846,30 @@ fn descriptor_at(files: &Files, d: &Descriptor) -> Route {
     let held = || Some((d.file.mount_device()?, d.file.stat().ok()?.inode));
     let below = opened_on(d).and_then(|on| covered_file(&files.fs(), on, &d.path, held));
     below.unwrap_or_else(|| Route::from_root(&d.path[..]))
+}
+/// The removed directory that was at `path` on the mount of unique ID `on`, which
+/// `held` names by its device and its inode, as the start of a walk: none where its
+/// file system does not keep it.
+fn removed_at<F: OfFiles>(
+    fs: &Walks<F>,
+    on: Option<u64>,
+    path: &[u8],
+    held: impl FnOnce() -> Option<(u64, u64)>,
+) -> Option<Route> {
+    let held = held()?;
+    let at = fs.removed(on?, path, held.1)?;
+    leads_to(fs, &at, held).then_some(at)
+}
+/// [`removed_at`] of the directory of `d`, once it is removed.
+fn removed_place<F: OfFiles>(fs: &Walks<F>, d: &Descriptor) -> Option<Route> {
+    let held = || Some((d.file.mount_device()?, d.file.stat().ok()?.inode));
+    removed_at(fs, opened_on(d), &walk_base(d), held).filter(|_| unlinked(d))
+}
+/// Whether the name that the file of `d` was opened by was taken away.
+fn unlinked(d: &Descriptor) -> bool {
+    let place = d.file.mount_place();
+    let dentry = place.and_then(|place| place.downcast::<crate::page_cache::Dentry>().ok());
+    dentry.is_some_and(|dentry| dentry.unlinked())
 }
 /// The unique ID of the mount that the file of `d` was opened on, which it is on
 /// wherever that mount is now.
@@ -3971,6 +4048,9 @@ fn descriptor_directory(c: &Context<'_>, d: &Descriptor) -> Result<Route, Errno>
         return Ok(Route::from_root(shown));
     }
     let path = Route::from_root(d.file.guest_path_hint().unwrap_or_else(|| d.path.clone()));
+    if let Some(removed) = removed_place(&c.files.fs(), d) {
+        return Ok(removed);
+    }
     // Below what covers it since, as a walk from the descriptor itself.
     let held = || Some((d.file.mount_device()?, stat.inode));
     if let Some(below) = opened_on(d).and_then(|on| covered(&c.files.fs(), on, &path, held)) {
@@ -7363,9 +7443,11 @@ fn directory_entries(
     if stat.mode & 0o170000 != 0o040000 {
         return Err(Errno::ENOTDIR);
     }
-    // A removed directory lists nothing, not even `.` and `..`, as Linux's
-    // `iterate_dir` gives a dead directory (`IS_DEADDIR`).
-    let removed = stat.links == 0 && !Generated::of(&d.path).kernels();
+    // A removed directory lists nothing, not even `.` and `..` (`IS_DEADDIR`
+    // in `iterate_dir`).
+    if stat.links == 0 && !Generated::of(&d.path).kernels() {
+        return Err(Errno::ENOENT);
+    }
     // A task's directory lists nothing once the task is gone
     // (`proc_pident_readdir`), and its `net` is `EINVAL`, as without a
     // namespace below.
@@ -7376,7 +7458,6 @@ fn directory_entries(
     }
     let task = task_path(c, &d.path);
     let entries = match own_entry(c, &d.path) {
-        _ if removed => Vec::new(),
         _ if tasks::is_root(&d.path) => tasks::root_entries(c),
         _ if let Some(crate::sysctl::Entry::Directory(directory)) =
             crate::sysctl::entry(c, &d.path) =>
@@ -13305,9 +13386,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             };
             // A rename of a directory onto itself does nothing.
             let removed = (flags & 2 == 0)
-                .then(|| c.files.directory_key(&new))
+                .then(|| c.files.directory_going(&new))
                 .flatten()
-                .filter(|key| c.files.directory_key(&old) != Some(*key));
+                .filter(|(key, _)| c.files.directory_key(&old) != Some(*key));
             c.files.fs().rename_with(&old, &new, flags)?;
             c.files.directory_removed(removed);
             c.files.detach_mounts(replaced);
@@ -13440,7 +13521,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let caches = Arc::clone(&c.files.caches);
             let moving = caches.moving_paths();
             let on = c.files.namespaced().starting_in(&p).mounts_elsewhere(&p);
-            let removed = if dir { c.files.directory_key(&p) } else { None };
+            let removed = dir.then(|| c.files.directory_going(&p)).flatten();
             c.files.fs().unlink(&p, dir)?;
             c.files.directory_removed(removed);
             c.files.detach_mounts(on);
@@ -20444,6 +20525,7 @@ fn directory_place(files: &Files, d: Descriptor) -> Route {
     match d.shown.clone() {
         Some(shown) => Route::from_root(shown),
         None if d.path.is_empty() || generated(&d.path) => Route::from_root(d.path),
+        None if let Some(at) = removed_place(&files.fs(), &d) => at,
         None => d
             .file
             .stat()
@@ -21813,7 +21895,7 @@ impl Renaming {
             // What has the path of a removed one is another directory: only
             // those above it take it along.
             let there: Vec<Move> = (moves.iter())
-                .filter(|taken| !fs.removed || taken.from != fs.cwd)
+                .filter(|taken| fs.removed.is_none() || taken.from != fs.cwd)
                 .cloned()
                 .collect();
             // Looked up with the two locked, as the root is below.

@@ -716,3 +716,66 @@ fn a_root_found_from_a_start_is_the_directory_below_the_cover() {
         assert_eq!(text(&on_cover, &link).as_deref(), Some("below"));
     }
 }
+
+/// A removed directory that something holds is found by its number, on a mount and on
+/// the files from start-up, without a name in it: its `..` is the directory it was in,
+/// by its number too once that is removed, whatever has the two names by now. It goes
+/// with the last that holds it.
+#[test]
+fn a_removed_directory_that_is_held_is_found_by_its_number() {
+    const ENOENT: Errno = Errno::ENOENT;
+    let (fs, _) = covered(false);
+    let walks = Walks::new(Arc::clone(&fs) as Arc<dyn FileSystem>);
+    for at in ["/a/dir/new", "/new"] {
+        let inner = format!("{at}/inner");
+        for dir in [at, &inner] {
+            fs.mkdir(dir.as_bytes(), 0o750).unwrap();
+        }
+        let number = |path: &str| fs.metadata(path.as_bytes(), false).unwrap().inode;
+        let (outer_number, inner_number) = (number(at), number(&inner));
+        let on = fs.held_there(at.as_bytes()).unwrap().unique();
+        let removed = |path: &str, number| walks.removed(on, path.as_bytes(), number);
+        assert!(removed(&inner, inner_number).is_none());
+        let kept = fs.file_itself(inner.as_bytes(), false).unwrap();
+        fs.unlink(inner.as_bytes(), true).unwrap();
+        let place = removed(&inner, inner_number).unwrap();
+        assert!(place.is_removed() && place == inner.as_bytes());
+        let is = |place: &Route, number: u64, links: u64| {
+            let found = walks.metadata(place, true).unwrap();
+            assert_eq!((found.inode, found.links), (number, links), "{place:?}");
+        };
+        is(&place, inner_number, 0);
+        fs.mkdir(inner.as_bytes(), 0o700).unwrap();
+        walks.set_mode(&place, 0o711).unwrap();
+        assert_eq!(walks.metadata(&place, true).unwrap().mode & 0o777, 0o711);
+        assert_eq!(
+            number(&inner),
+            walks
+                .metadata(&Route::from_root(&*inner), true)
+                .unwrap()
+                .inode
+        );
+        // Nothing is made in it, nor found.
+        let name = place.join(b"name");
+        assert_eq!(walks.metadata(&name, true).err(), Some(ENOENT));
+        assert_eq!(walks.mkdir_as(&name, 0o755.into()), Err(ENOENT));
+        assert_eq!(walks.open(&name, 0o102, 0o600).err(), Some(ENOENT));
+        // Above it, by name while that is there.
+        for above in [walks.up(&place).unwrap(), walks.holder(&place).unwrap()] {
+            assert!(!above.is_removed());
+            is(&above, outer_number, 3);
+        }
+        fs.unlink(inner.as_bytes(), true).unwrap();
+        fs.unlink(at.as_bytes(), true).unwrap();
+        fs.mkdir(at.as_bytes(), 0o700).unwrap();
+        for above in [walks.up(&place).unwrap(), walks.holder(&place).unwrap()] {
+            assert!(above.is_removed() && above == at.as_bytes());
+            is(&above, outer_number, 0);
+            assert!(!walks.up(&above).unwrap().is_removed());
+        }
+        drop(kept);
+        assert!(removed(&inner, inner_number).is_none());
+        assert!(removed(at, outer_number).is_none());
+        fs.unlink(at.as_bytes(), true).unwrap();
+    }
+}

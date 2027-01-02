@@ -298,6 +298,9 @@ fn covered(root: &[u8], above: &[u8]) -> bool {
         && (above == b"/" || root.starts_with(above) && root.get(above.len()) == Some(&b'/'))
 }
 impl FileSystem for MountedFs {
+    fn removed_above(&self, inode: u64) -> Option<u64> {
+        self.shared.base.removed_above(inode)
+    }
     fn rooted(&self, root: &[u8]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(MountedFs {
             shared: Arc::clone(&self.shared),

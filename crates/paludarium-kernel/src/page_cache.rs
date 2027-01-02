@@ -348,6 +348,10 @@ impl Dentry {
         let spot = place.spot.as_ref()?;
         Some((spot.at.clone(), spot.missing()))
     }
+    /// Whether its name was taken away.
+    pub(crate) fn unlinked(&self) -> bool {
+        Place::at(&self.place).1
+    }
     /// Where the file is, from the machine's root ([`Place`]).
     pub(crate) fn path(&self) -> Vec<u8> {
         Place::at(&self.place).0
@@ -415,6 +419,11 @@ impl Place {
     /// directory ([`walking_from_out`]).
     fn opened_at(fs: &Arc<dyn FileSystem>, path: &[u8]) -> Self {
         let mut place = Self::new(fs, path);
+        // By the name it lost.
+        if fs.is_removed(path) {
+            place.unlinked = true;
+            place.unresolved = None;
+        }
         place.out = OUT_START.with(|start| {
             let start = start.borrow();
             let start = start.as_ref()?;
@@ -1517,7 +1526,11 @@ impl PageCaches {
     /// A hold on the file at `path` in `fs`, by the key inotify knows it
     /// by; none if it cannot be looked at.
     pub(crate) fn hold(self: &Arc<Self>, fs: &dyn FileSystem, path: &[u8]) -> Option<Hold> {
-        let path = crate::files::resolved_in(fs, path)?;
+        // A removed one has no names to walk by.
+        let path = match fs.is_removed(path) {
+            true => path.to_vec(),
+            false => crate::files::resolved_in(fs, path)?,
+        };
         let (stat, device) = fs.metadata_on(&path, false).ok()?;
         let mut hold = self.hold_of((device, stat.inode));
         hold.in_use = InUse::at(fs, &path);
@@ -3157,6 +3170,27 @@ impl FileSystem for CoherentFs {
             whole: Arc::clone(&self.whole),
             caches: Arc::clone(&self.caches),
         }))
+    }
+    fn removed_on(&self, on: u64, place: &[u8], inode: u64) -> Option<HeldMount> {
+        self.inner.removed_on(on, place, inode)
+    }
+    fn at_removed(
+        &self,
+        mount: &HeldMount,
+        start: &[u8],
+        inode: u64,
+    ) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(CoherentFs {
+            inner: self.inner.at_removed(mount, start, inode)?,
+            whole: Arc::clone(&self.whole),
+            caches: Arc::clone(&self.caches),
+        }))
+    }
+    fn is_removed(&self, path: &[u8]) -> bool {
+        self.inner.is_removed(path)
+    }
+    fn removed_above(&self, inode: u64) -> Option<u64> {
+        self.inner.removed_above(inode)
     }
     fn place(&self, path: &[u8]) -> Result<Option<(HeldMount, Vec<u8>)>, Errno> {
         self.inner.place(path)

@@ -239,9 +239,9 @@ int main(void) {
     }
     puts("without IPv6");
     off("/proc/sys/net/ipv6/conf/two/disable_ipv6", "1");
-    /* The groups are left by work of the kernel's own, which a busy machine
-       does later. */
-    heard(1000);
+    /* The groups are left by work of the kernel's own, up to a second later
+       (MLD's unsolicited report interval), or more on a busy machine. */
+    heard(4000);
     ask(ours, "", SIOCSIFADDR, 1000, "2001:db8:1::1", 64), ask(ours, "", SIOCDIFADDR, 1000, "2001:db8:1::1", 64);
 
     puts("other sockets, and who may");

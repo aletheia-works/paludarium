@@ -2217,10 +2217,11 @@ kernel.
   the waits to change values, each queue in the order its waits began.
   `SEM_UNDO` keeps the adjustments in the process's
   undo list, which `CLONE_SYSVSEM` shares (`pthread_create` passes it) and
-  a `fork` does not; `SETVAL` and `SETALL` clear them. The last thread that
+  a `fork` does not; `SETVAL` and `SETALL` clear them. A call that the set
+  refuses leaves it some too, all 0 (`find_alloc_undo`). The last thread that
   shares the list applies it as it ends, or as it leaves it with `unshare`
   (`CLONE_SYSVSEM` or `CLONE_NEWIPC`) or `setns` to another IPC namespace,
-  cut to 0 and `SEMVMX` as Linux cuts them.
+  cut to 0 and `SEMVMX` as Linux cuts them, and writes the set's `sem_otime`.
 
 - System V message queues (`msgget`, `msgsnd`, `msgrcv`, `msgctl`) belong to
   the thread's IPC namespace too, with Linux's checks in Linux's order (as

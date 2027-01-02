@@ -2083,6 +2083,8 @@ mod linux {
         processes_segment_registers => ("segment-registers", "process"),
         processes_select => ("select", "process"),
         processes_sem => ("sem", "process"),
+        // Changes IDs as root.
+        processes_semaphore_undo_refused => ("semaphore-undo-refused", "semaphore-undo-refused", root),
         processes_seqpacket => ("seqpacket", "process"),
         processes_session => ("session", "process"),
         // Changes IDs as root.

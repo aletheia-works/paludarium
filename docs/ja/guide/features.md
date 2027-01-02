@@ -1923,9 +1923,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   0 を待つものを、次に値を変える待ちを、どの待ち行列も待ち始めた順に試します。
   `SEM_UNDO` の調整値はプロセスの undo リストに持ちます。このリストは `CLONE_SYSVSEM` で
   共有し（`pthread_create` はこれを渡します）、`fork` では共有しません。`SETVAL` と
-  `SETALL` は調整値を消します。リストを共有する最後のスレッドが、終わるとき、または
+  `SETALL` は調整値を消します。セットが断った呼び出しも、すべて 0 の調整値を残します
+  （`find_alloc_undo`）。リストを共有する最後のスレッドが、終わるとき、または
   `unshare`（`CLONE_SYSVSEM` か `CLONE_NEWIPC`）やほかの IPC 名前空間への `setns` で
-  リストを離れるときに、Linux と同じく 0 と `SEMVMX` の間に収めて値に足します。
+  リストを離れるときに、Linux と同じく 0 と `SEMVMX` の間に収めて値に足し、セットの
+  `sem_otime` を書きます。
 
 - System V のメッセージキュー（`msgget`、`msgsnd`、`msgrcv`、`msgctl`）も、スレッドの
   IPC 名前空間のものです。確かめる内容とその順序は Linux の `ipc/msg.c` と同じで、上限は

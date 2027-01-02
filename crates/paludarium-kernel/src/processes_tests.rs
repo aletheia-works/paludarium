@@ -13624,6 +13624,30 @@ mod sem {
         assert_ne!(child, 1);
     }
 
+    /// A call with `SEM_UNDO` that a set refuses leaves the process its
+    /// adjustments there, whose end writes the set's time
+    /// (`semaphore-undo-refused.c`).
+    #[test]
+    fn a_refused_undo_leaves_adjustments() {
+        let (mut k, mut t, m) = setup();
+        for (number, change, error) in [(9, 1, 27), (0, -3, 11), (0, 32767, 34)] {
+            for flag in [0, SEM_UNDO] {
+                let id = semget(&mut k, &mut t, &m, 0, 1, 0o600);
+                assert_eq!(semctl(&mut k, &mut t, &m, id, 0, SETVAL, 1), 0);
+                let time = |k: &mut Kernel, t: &mut Thread| {
+                    assert_eq!(semctl(k, t, &m, id, 0, IPC_STAT, DS), 0);
+                    m.read_u64(GuestAddr(DS + 48)).unwrap()
+                };
+                assert_eq!(time(&mut k, &mut t), 0);
+                let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+                let ops = [(number, change, flag | IPC_NOWAIT)];
+                assert_eq!(semop(&mut c, &mut ct, &cm, id, &ops), e(error));
+                finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+                let wrote = time(&mut k, &mut t) != 0;
+                assert_eq!(wrote, flag != 0, "{number} {change} {flag}");
+            }
+        }
+    }
     #[test]
     fn undo_lists_are_applied_by_the_last_thread_that_shares_them() {
         let (mut k, mut t, m) = setup();

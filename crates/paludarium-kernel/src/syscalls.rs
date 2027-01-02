@@ -12,7 +12,7 @@ use paludarium_mmu::{AddressSpace, Backing, Fit, MappingKind, Placement, Prot, R
 use paludarium_types::{Errno, GuestAddr, USER_ADDRESS_LIMIT};
 
 use crate::signals::SleepClock;
-use crate::{AltStack, SS_DISABLE, SignalAction, ThreadState, credentials, signals};
+use crate::{AltStack, SignalAction, ThreadState, credentials, signals};
 
 /// Linux x86-64 system-call numbers used by the core emulator.
 pub mod nr {
@@ -5616,49 +5616,29 @@ fn sys_exit_group(_: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     Outcome::Exit(exit_code(a[0]))
 }
 
-const SS_ONSTACK: u32 = 1;
-const SS_AUTODISARM: u32 = 1 << 31;
-const MINSIGSTKSZ: u64 = 2048;
-
 fn sys_sigaltstack(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (ss, old) = (a[0], a[1]);
-    let on_stack = signals::on_altstack(c.cpu, c.process.alt_stack);
-    if ss != 0 && on_stack {
-        return err(Errno::EPERM);
-    }
-    let new = if ss != 0 {
-        let w = match read_words::<3>(c.mem, ss) {
-            Ok(w) => w,
-            Err(e) => return err(e),
-        };
-        let flags = w[1] as u32;
-        if flags & !(SS_DISABLE | SS_AUTODISARM) != 0 {
-            return err(Errno::EINVAL);
-        }
-        if flags & SS_DISABLE == 0 && w[2] < MINSIGSTKSZ {
-            return err(Errno::ENOMEM);
-        }
-        Some(if flags & SS_DISABLE != 0 {
-            AltStack::default()
-        } else {
-            AltStack {
+    let sp = c.cpu.gpr[paludarium_cpu::reg::RSP];
+    let current = c.process.alt_stack;
+    if ss != 0 {
+        let taken = read_words::<3>(c.mem, ss).and_then(|w| {
+            let new = AltStack {
                 sp: w[0],
-                flags,
+                flags: w[1] as u32,
                 size: w[2],
-            }
-        })
-    } else {
-        None
-    };
-    if old != 0 {
-        let cur = c.process.alt_stack;
-        let flags = u64::from((cur.flags & !SS_ONSTACK) | u32::from(on_stack));
-        if let Err(e) = write_words(c.mem, old, &[cur.sp, flags, cur.size]) {
+            };
+            signals::take_altstack(c.process, sp, new)
+        });
+        if let Err(e) = taken {
             return err(e);
         }
     }
-    if let Some(new) = new {
-        c.process.alt_stack = new;
+    // The new one stays where the old one cannot be written.
+    if old != 0 {
+        let flags = signals::altstack_state(current, sp) | current.flags & signals::SS_AUTODISARM;
+        if let Err(e) = write_words(c.mem, old, &[current.sp, flags.into(), current.size]) {
+            return err(e);
+        }
     }
     ok(0)
 }

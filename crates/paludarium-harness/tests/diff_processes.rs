@@ -738,6 +738,8 @@ mod linux {
         access_maps => ("access-maps", "access-maps", root),
         // Mounts file systems, and asks as nobody too.
         access_mounts => ("access-mounts", "access-mounts", root),
+        // Gives devices addresses in a network namespace of its own.
+        address_broadcast_routes => ("address-broadcast-routes", "address-broadcast-routes", root),
         aio_calls => ("aio-calls", "aio"),
         aio_copy_out => ("copy-out-aio", "copy-out-ipc"),
         aio_full => ("aio-full", "aio"),
@@ -750,6 +752,7 @@ mod linux {
         aio_signalfd => ("aio-signalfd", "aio"),
         aio_streams => ("aio-streams", "aio"),
         aio_timer => ("aio-timer", "aio"),
+        alternate_stack => ("alternate-stack", "alternate-stack"),
         // Gives files trusted attributes, and a process a number (CAP_SYS_ADMIN).
         attribute_limits => ("attribute-limits", "attribute-limits", root),
         // Linux 7.0 gives 0, not ENODATA, for a trusted attribute (CAP_SYS_ADMIN) of a
@@ -762,6 +765,8 @@ mod linux {
         attributes_socket => ("attributes-socket", "attributes", root, latest),
         bad_elf => ("bad-elf", "process"),
         bad_return => ("bad-return", "bad-return"),
+        // Mounts binds in a namespace of its own, which needs CAP_SYS_ADMIN.
+        behind_binds => ("behind-binds", "behind-binds", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         bind_gone => ("bind-gone", "bind-gone", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
@@ -936,6 +941,8 @@ mod linux {
         by_proc_links_dots_by => ("by-proc-links-dots-by", "by-proc-links", root),
         by_proc_links_dots_more => ("by-proc-links-dots-more", "by-proc-links", root),
         by_proc_links_shm => ("by-proc-links-shm", "by-proc-links", root),
+        // Limits the namespaces and tasks of a user, which needs root.
+        clone_base_order => ("clone-base-order", "clone-base-order", root),
         clone_high_bits => ("clone-high-bits", "process"),
         clone_parent => ("clone-parent", "clone-parent"),
         clone_sighand => ("clone-sighand", "process"),
@@ -1033,6 +1040,7 @@ mod linux {
         epoll_tell_signals => ("epoll-tell-signals", "epoll-tell", root),
         epoll_tell_sleeping => ("epoll-tell-sleeping", "epoll-tell", root),
         epoll_tell_terminals => ("epoll-tell-terminals", "epoll-tell", root),
+        eventfd_writes => ("eventfd-writes", "eventfd-writes"),
         // Mounts, confines itself and marks files for fanotify.
         exec_check => ("exec-check", "exec-check", root),
         exec_fault => ("exec-fault", "process"),
@@ -1096,6 +1104,7 @@ mod linux {
         fdinfo_reads => ("fdinfo-reads", "fdinfo-reads", root),
         // Gives a new process the number of one that ended.
         fdinfo_table => ("fdinfo-table", "fdinfo-table", root),
+        fetch_refused => ("fetch-refused", "fetch-refused"),
         fifo_links => ("fifo-links", "fifo-links"),
         // Makes a network namespace, and its checks depend on CAP_NET_ADMIN.
         freebind => ("freebind", "freebind", root),
@@ -1105,7 +1114,10 @@ mod linux {
         fsmount_namespace => ("fsmount-namespace", "fsmount-namespace", root, latest),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         fspick_gone => ("fspick-gone", "fspick-gone", root),
+        // Takes an address from the loopback of a network namespace of its own.
+        gone_source_address => ("gone-source-address", "gone-source-address", root),
         handler_rax => ("handler-rax", "handler-rax"),
+        handler_registers => ("handler-registers", "handler-registers"),
         // Mounts in namespaces of its own, whose map of root needs root.
         held_in_tree => ("held-in-tree", "held-in-tree", root),
         hw_probe_fxrstor => ("hw-probe-fxrstor", "single-step"),
@@ -1122,6 +1134,8 @@ mod linux {
         inet_peek_off => ("inet-peek-off", "inet-peek-off", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         inet_peek_waitall => ("inet-peek-waitall", "inet-peek-waitall", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        inet_read_waitall => ("inet-read-waitall", "inet-peek-waitall", root),
         inotify_calls => ("inotify-calls", "inotify"),
         inotify_close_order => ("inotify-close-order", "inotify"),
         inotify_content => ("inotify-content", "inotify"),
@@ -1193,6 +1207,8 @@ mod linux {
         ip_ttl => ("ip-ttl", "ip-options", root),
         // Raises the limits of an IPC namespace it makes.
         ipc_large => ("ipc-large", "ipc-large", root),
+        // Mounts in a mount namespace of its own, as root.
+        kept_mount_flags => ("kept-mount-flags", "kept-mount-flags", root),
         // Opens files of /proc and /sys to write that only root may.
         kernel_files => ("kernel-files", "kernel-files", root),
         // Remounts /proc in a mount namespace (so as root), and opens the
@@ -1228,6 +1244,7 @@ mod linux {
         keys_sysctl => ("keys-sysctl", "keys", root),
         // Sets up keyrings as root and becomes other users.
         keys_threads => ("keys-threads", "keys", root),
+        last_fault => ("last-fault", "last-fault"),
         // Marks files for fanotify, which takes CAP_SYS_ADMIN.
         lease_opens => ("lease-opens", "lease-opens", root),
         // Mounts in a mount namespace of its own (CAP_SYS_ADMIN).
@@ -1239,6 +1256,8 @@ mod linux {
         link_mounts => ("link-mounts", "link-mounts", root),
         // Remounts with the mounts its own (CAP_SYS_ADMIN).
         links_into_kernel => ("links-into-kernel", "links-into-kernel", root),
+        // Looks at processes of root and of a user, as both.
+        links_not_followed => ("links-not-followed", "links-not-followed", root),
         // Makes mounts and another root, which need CAP_SYS_ADMIN.
         links_to_make => ("links-to-make", "links-to-make", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
@@ -1259,6 +1278,8 @@ mod linux {
         made_events_more => ("made-events-more", "made-events-more", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         mapped_source => ("mapped-source", "mapped-source", root),
+        // Makes a network namespace.
+        mapped_to_ipv6 => ("mapped-to-ipv6", "mapped-to-ipv6", root),
         // Makes a network namespace (CAP_SYS_ADMIN).
         mctp_full_buffer => ("mctp-full-buffer", "mctp-full-buffer", root),
         // Linux master sends from an MCTP interface with no address (8af20defc4ed);
@@ -1363,6 +1384,8 @@ mod linux {
         netlink_dump_held_latest => ("netlink-dump-held-latest", "netlink-dump-full", root, latest),
         // Makes network namespaces, which needs CAP_SYS_ADMIN.
         netlink_full => ("netlink-full", "netlink-full", root),
+        // Makes network namespaces, and its checks depend on CAP_NET_ADMIN.
+        netlink_groups => ("netlink-groups", "netlink-groups", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         netlink_link_netns => ("netlink-link-netns", "netlink-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
@@ -1400,6 +1423,9 @@ mod linux {
         open_emptypath_latest => ("open-emptypath", "open-emptypath-latest", latest),
         // Mounts, and becomes a user of its own.
         open_mode_3 => ("open-mode-3", "open-mode-3", root),
+        // A ".." out of a bind mount of a directory that the kernel makes. Mounts
+        // in a mount namespace of its own.
+        openat2_up => ("openat2-up", "openat2-up", root),
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount => ("own-mount", "own-mount", root),
         own_mount_calls => ("own-mount-calls", "own-mount-calls", root),
@@ -1721,6 +1747,8 @@ mod linux {
         // LANDLOCK_PERMISSION_CAPABILITY_USE (Landlock's ABI version 12). Uses
         // capabilities, as root.
         processes_landlock_capabilities => ("landlock-capabilities", "landlock-latest", root, latest),
+        // A mount namespace of its own, and AT_EMPTY_PATH, as root.
+        processes_landlock_first_name => ("landlock-first-name", "landlock-first-name", root),
         // Mounts file systems, as root.
         processes_landlock_links => ("landlock-links", "landlock-links", root),
         // LANDLOCK_PERMISSION_NAMESPACE_USE (Landlock's ABI version 12). Makes
@@ -1728,11 +1756,15 @@ mod linux {
         processes_landlock_namespaces => ("landlock-namespaces", "landlock-latest", root, latest),
         // LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS (Landlock's ABI version 11).
         processes_landlock_new_privs => ("landlock-new-privs", "landlock-latest", latest),
+        // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
+        processes_landlock_past_links => ("landlock-past-links", "landlock-past-links", root),
         // Mounts file systems, as root.
         processes_landlock_places => ("landlock-places", "landlock-places", root),
         processes_landlock_proc_memory => ("landlock-proc-memory", "process", root),
         // Mounts file systems, as root.
         processes_landlock_terminal => ("landlock-terminal", "landlock-terminal", root),
+        // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
+        processes_landlock_truncate_links => ("landlock-truncate-links", "landlock-truncate-links", root),
         // UDP ports and the quiet masks (Landlock's ABI version 10). Makes a
         // network namespace, as root.
         processes_landlock_udp => ("landlock-udp", "landlock-latest", root, latest),
@@ -2111,6 +2143,9 @@ mod linux {
         processes_socket_credentials => ("socket-credentials", "process"),
         processes_socket_flags => ("socket-flags", "process"),
         processes_socket_links => ("socket-links", "socket-links"),
+        // Makes a network namespace, and its last rows run as a user without
+        // CAP_NET_RAW or CAP_NET_ADMIN.
+        processes_socket_marks => ("socket-marks", "socket-marks", root),
         processes_socket_oob => ("socket-oob", "process"),
         processes_socket_options => ("socket-options", "process"),
         // Changes IDs as root.
@@ -2450,6 +2485,7 @@ mod linux {
         udp_tx_timestamps => ("udp-tx-timestamps", "udp-tx-timestamps", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         umount_links => ("umount-links", "umount-links", root),
+        unwritable_frame => ("unwritable-frame", "unwritable-frame"),
         uring_bind_listen => ("uring-bind-listen", "uring-files"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_cmd => ("uring-cmd", "uring-cmd", root),
@@ -2509,6 +2545,8 @@ mod linux {
         userfaultfd_events => ("userfaultfd-events", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_faults => ("userfaultfd-faults", "userfaultfd", root),
+        // Its files take the kernel's faults too (CAP_SYS_PTRACE).
+        userfaultfd_fetch => ("userfaultfd-fetch", "userfaultfd-fetch", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_gup => ("userfaultfd-gup", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
@@ -2603,6 +2641,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_ipv6_kept => ("veth-ipv6-kept", "veth-ipv6-kept", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_ipv6_local_route => ("veth-ipv6-local-route", "veth-ipv6-local-route", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_ipv6_multicast => ("veth-ipv6-multicast", "veth-ipv6-multicast", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_ipv6_oif => ("veth-ipv6-oif", "veth-ipv6-oif", root),
@@ -2618,6 +2658,8 @@ mod linux {
         veth_ipv6_traffic => ("veth-ipv6-traffic", "veth-ipv6-traffic", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_links => ("veth-links", "veth", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_made_up => ("veth-made-up", "veth-made-up", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_multicast => ("veth-multicast", "veth-multicast", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

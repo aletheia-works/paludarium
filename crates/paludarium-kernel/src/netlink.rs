@@ -1,8 +1,9 @@
 //! `AF_NETLINK` sockets of `NETLINK_ROUTE`, in the network namespace each
 //! was made in, whose interfaces are its loopback `lo` and its veth ends
 //! ([`veth`]), of
-//! `NETLINK_GENERIC` ([`generic`]) and of `NETLINK_SOCK_DIAG` ([`diag`]),
-//! each protocol with its own ports.
+//! `NETLINK_GENERIC` ([`generic`]), of `NETLINK_SOCK_DIAG` ([`diag`]) and
+//! of `NETLINK_USERSOCK`, which has nothing but what programs send one
+//! another, each protocol with its own ports.
 //!
 //! As Linux's `af_netlink` and `rtnetlink`: a socket is bound to a port ID
 //! (the process's ID, or a negative one when that is taken) by `bind`, or by
@@ -38,8 +39,8 @@
 //! `ifla_policy`, `ifa_ipv4_policy` and the others are ([`parse_policy`]). A
 //! socket with `NETLINK_GET_STRICT_CHK` has its dumps, link requests and
 //! route lookups checked as Linux checks them strictly, and its dumps
-//! narrowed as they ask. A datagram to another socket's port reaches it,
-//! and the members of a group hear of the changes to the link, addresses
+//! narrowed as they ask. A datagram to another socket's port or to a group
+//! reaches it, and the members of a group hear of the changes to the link, addresses
 //! and routes as Linux tells them.
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
 use crate::inet::Network;
@@ -68,6 +69,11 @@ pub(crate) use veth::{ioctl_flags as veth_ioctl_flags, peers_gone, set_up as vet
 
 const AF_NETLINK: u16 = 16;
 const NETLINK_ROUTE: u32 = 0;
+/// For what the sockets of user programs tell one another: the kernel has
+/// none of its own (`netlink_add_usersock_entry`).
+const NETLINK_USERSOCK: u32 = 2;
+/// The groups it has.
+const USERSOCK_GROUPS: u32 = 32;
 const NETLINK_SOCK_DIAG: u32 = 4;
 const NETLINK_GENERIC: u32 = 16;
 const SOCK_DGRAM: u32 = 2;
@@ -433,6 +439,7 @@ const STATS64_LEN: usize = 25 * 8;
 #[derive(Default)]
 pub(crate) struct Ports {
     route: Table,
+    user: Table,
     diag: Table,
     generic: Table,
     /// Its IDs of its peers ([`nsid`]).
@@ -454,7 +461,7 @@ impl Ports {
     /// What `/proc/net/netlink` shows: the sockets bound, protocol by
     /// protocol.
     pub(crate) fn shown(&self) -> Vec<Shown> {
-        [&self.route, &self.diag, &self.generic]
+        [&self.route, &self.user, &self.diag, &self.generic]
             .into_iter()
             .flat_map(Table::members)
             .filter_map(|socket| {
@@ -474,6 +481,7 @@ impl Ports {
         match protocol {
             NETLINK_GENERIC => &self.generic,
             NETLINK_SOCK_DIAG => &self.diag,
+            NETLINK_USERSOCK => &self.user,
             _ => &self.route,
         }
     }
@@ -669,8 +677,7 @@ impl Given {
     }
 }
 
-/// An `AF_NETLINK` socket of `NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` or
-/// `NETLINK_GENERIC`.
+/// An `AF_NETLINK` socket of a protocol that [`socket`] takes.
 pub(crate) struct NetlinkSocket {
     this: Weak<NetlinkSocket>,
     /// Its cookie, made when first asked for (`sock_gen_cookie`).
@@ -761,8 +768,8 @@ fn bpf_capable(credentials: &crate::credentials::Credentials) -> bool {
 
 /// `socket(AF_NETLINK, type, protocol)`, as Linux's `netlink_create`:
 /// `SOCK_RAW` or `SOCK_DGRAM` (`ESOCKTNOSUPPORT`), and only `NETLINK_ROUTE`,
-/// `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC` (`EPROTONOSUPPORT`). Without a
-/// network there is none (`EAFNOSUPPORT`).
+/// `NETLINK_USERSOCK`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`
+/// (`EPROTONOSUPPORT`). Without a network there is none (`EAFNOSUPPORT`).
 pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>, Errno> {
     let kind = a[1] as u32;
     if a[1] > u64::from(u32::MAX) || kind & !(NONBLOCK | CLOEXEC | 0xf) != 0 || kind & 0xf >= 11 {
@@ -775,7 +782,7 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
     let protocol = a[2] as i32 as u32;
     if !matches!(
         protocol,
-        NETLINK_ROUTE | NETLINK_SOCK_DIAG | NETLINK_GENERIC
+        NETLINK_ROUTE | NETLINK_USERSOCK | NETLINK_SOCK_DIAG | NETLINK_GENERIC
     ) {
         return Err(EPROTONOSUPPORT);
     }
@@ -852,13 +859,29 @@ impl NetlinkSocket {
         match self.protocol {
             NETLINK_GENERIC => generic::GROUPS,
             NETLINK_SOCK_DIAG => diag::GROUPS,
+            NETLINK_USERSOCK => USERSOCK_GROUPS,
             _ => GROUPS,
         }
     }
     /// The groups of `mask` only `CAP_NET_ADMIN` may join: none of
-    /// `NETLINK_GENERIC`'s or `NETLINK_SOCK_DIAG`'s.
+    /// `NETLINK_GENERIC`'s or `NETLINK_SOCK_DIAG`'s, and all of
+    /// `NETLINK_USERSOCK`'s (no `NL_CFG_F_NONROOT_RECV`).
     fn privileged(&self, mask: u64) -> bool {
-        self.protocol == NETLINK_ROUTE && mask & u64::from(PRIVILEGED_GROUPS) != 0
+        match self.protocol {
+            NETLINK_ROUTE => mask & u64::from(PRIVILEGED_GROUPS) != 0,
+            NETLINK_USERSOCK => mask != 0,
+            _ => false,
+        }
+    }
+    /// Whether `sender` may name groups to receive at all (`netlink_allowed`
+    /// of `NL_CFG_F_NONROOT_RECV`), which is asked before which they are.
+    fn listens_freely(&self, sender: Sender) -> bool {
+        self.protocol != NETLINK_USERSOCK || sender.current_admin
+    }
+    /// Whether anyone may send to another than the kernel
+    /// (`NL_CFG_F_NONROOT_SEND`), rather than `CAP_NET_ADMIN` alone.
+    fn sends_freely(&self) -> bool {
+        self.protocol == NETLINK_USERSOCK
     }
     fn nonblocking(&self) -> bool {
         self.flags.load(Ordering::SeqCst) & NONBLOCK != 0
@@ -1113,6 +1136,9 @@ impl NetlinkSocket {
     /// (`rtnetlink_bind`, `EPERM`).
     fn bind(&self, raw: &[u8], sender: Sender) -> Result<u64, Errno> {
         let (port, groups) = address(raw)?;
+        if groups != 0 && !self.listens_freely(sender) {
+            return Err(Errno::EPERM);
+        }
         let mut s = self.lock();
         if let Some(own) = s.port
             && own != port
@@ -1131,7 +1157,7 @@ impl NetlinkSocket {
     }
     /// `connect`, as `netlink_connect`: `AF_UNSPEC` forgets the peer; a
     /// port or group other than the kernel's needs `CAP_NET_ADMIN`
-    /// (`EPERM`), as `NETLINK_ROUTE` lets no user send to one.
+    /// (`EPERM`) but for [`Self::sends_freely`].
     fn connect(&self, raw: &[u8], sender: Sender) -> Result<u64, Errno> {
         if raw.len() < 2 {
             return Err(Errno::EINVAL);
@@ -1143,7 +1169,7 @@ impl NetlinkSocket {
         }
         let (port, groups) = address(raw)?;
         // `netlink_allowed` asks the caller alone (`ns_capable`).
-        if (port != 0 || groups != 0) && !sender.current_admin {
+        if (port != 0 || groups != 0) && !sender.current_admin && !self.sends_freely() {
             return Err(Errno::EPERM);
         }
         self.port(&mut s, sender.pid)?;
@@ -1168,8 +1194,8 @@ impl NetlinkSocket {
     }
     /// What `netlink_sendmsg` checks of a send of `len` bytes to `to`
     /// before it copies them, for `sender` as the send takes it: an address
-    /// another than the kernel's needs `CAP_NET_ADMIN` (`EPERM`), the socket
-    /// binds, more than the send buffer takes is `EMSGSIZE`, and to a group
+    /// another than the kernel's needs `CAP_NET_ADMIN` (`EPERM`) but for
+    /// [`Self::sends_freely`], the socket binds, more than the send buffer takes is `EMSGSIZE`, and to a group
     /// more than a head can hold is `ENOBUFS`. Gives the destination's port
     /// and group, the peer's without an address.
     fn checked(
@@ -1181,7 +1207,7 @@ impl NetlinkSocket {
     ) -> Result<(u32, u32), Errno> {
         let to = match to {
             Some((port, groups)) => {
-                if (port != 0 || groups != 0) && !sender.admin {
+                if (port != 0 || groups != 0) && !sender.admin && !self.sends_freely() {
                     return Err(Errno::EPERM);
                 }
                 (port, first_group(groups))
@@ -1198,10 +1224,50 @@ impl NetlinkSocket {
         }
         Ok(to)
     }
+    /// Gives the members of the group of `to` the `bytes` that [`Self::send`]
+    /// then gives its port, as `netlink_sendmsg` does first and once however
+    /// long that waits (`netlink_broadcast`): all but this socket and the one
+    /// that port is of, those of another namespace with the ID of this one.
+    fn tell_group(&self, bytes: &[u8], (to, group): (u32, u32), sender: Sender) {
+        if group == 0 {
+            return;
+        }
+        let from = self.lock().port.unwrap_or(0);
+        let tell = |socket: &Arc<NetlinkSocket>, nsid: Option<i32>| {
+            if core::ptr::eq(self, Arc::as_ptr(socket)) {
+                return;
+            }
+            let mut s = socket.lock();
+            if s.port.unwrap_or(0) != to
+                && s.groups & (1u64 << (group - 1)) != 0
+                && (nsid.is_none() || s.listen_all_nsid)
+            {
+                let route = (from, group);
+                let _ = socket.give(
+                    &mut s,
+                    Given::Notice,
+                    route,
+                    bytes,
+                    nsid,
+                    sender.credentials,
+                );
+            }
+        };
+        for socket in &self.table().members() {
+            tell(socket, None);
+        }
+        for (id, listening) in &listening_elsewhere(&self.network, self.protocol) {
+            for socket in listening {
+                tell(socket, Some(*id));
+            }
+        }
+    }
     /// Sends `bytes` to the kernel, or to the socket at `to`, the port and
-    /// group [`check_send`] gave with `sender`, as `netlink_sendmsg`: another
-    /// socket's port that none has is `ECONNREFUSED`. A send that waits keeps
-    /// them, whatever the socket is connected to meanwhile.
+    /// group [`check_send`] gave with `sender`, as `netlink_sendmsg` does
+    /// once [`Self::tell_group`] has told the group: a port that no
+    /// socket has is `ECONNREFUSED`, as the kernel's own is where it takes
+    /// nothing. A send that waits keeps them, whatever the socket is
+    /// connected to meanwhile.
     fn send(&self, bytes: &[u8], (to, group): (u32, u32), sender: Sender) -> Result<usize, Errno> {
         let mut s = self.lock();
         let port = self.port(&mut s, sender.pid)?;
@@ -1231,6 +1297,9 @@ impl NetlinkSocket {
                 sender.credentials,
             )?;
             return Ok(bytes.len());
+        }
+        if self.protocol == NETLINK_USERSOCK {
+            return Err(ECONNREFUSED);
         }
         let mut notices = Vec::new();
         let deferred = deferring(|| self.take(&mut s, bytes, port, sender, &mut notices));
@@ -2130,6 +2199,7 @@ impl FileHandle for NetlinkSocket {
             return Ok(0);
         }
         let (to, sender) = check_send(self, buf.len(), 0, None, sender)?;
+        self.tell_group(buf, to, sender);
         self.send(buf, to, sender)
     }
     fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
@@ -7372,6 +7442,23 @@ pub(crate) fn set_up(network: &Network, up: bool, now: u64) {
     let notices = link_change(network, up, now);
     notify(network, notices, None);
 }
+/// The sockets of `protocol` that may hear what the groups of `network` are
+/// told though they are of another namespace, which has an ID for it
+/// (`do_one_broadcast`): those whose openers have `CAP_NET_BROADCAST` over
+/// it, where they have `NETLINK_LISTEN_ALL_NSID`, with that ID.
+fn listening_elsewhere(network: &Network, protocol: u32) -> Vec<(i32, Vec<Arc<NetlinkSocket>>)> {
+    let heard_by = network.netlink.ids.heard_by().into_iter();
+    heard_by
+        .filter_map(|peer| {
+            let id = peer.netlink.ids.id_of(network)?;
+            let members = peer.netlink.table(protocol).members().into_iter();
+            let over = |socket: &Arc<NetlinkSocket>| {
+                socket.opener.capable_in(CAP_NET_BROADCAST, network.owner())
+            };
+            Some((id, members.filter(over).collect()))
+        })
+        .collect()
+}
 /// Sends each notification to the namespace's sockets that are members of
 /// its group, each its own datagram, as `netlink_broadcast` does; a socket
 /// whose receive buffer is full loses it, with `ENOBUFS` for its next
@@ -7384,26 +7471,7 @@ fn notify(network: &Network, notices: Vec<Notice>, except: Option<&NetlinkSocket
     // What the change does to the connections across veth pairs.
     crate::inet::recheck_crossings();
     let members = network.netlink.route.members();
-    // `do_one_broadcast` also sends to the sockets with
-    // `NETLINK_LISTEN_ALL_NSID` of each namespace that has an ID for this
-    // one, whose openers have `CAP_NET_BROADCAST` over it, with the ID.
-    let peers: Vec<(i32, Vec<Arc<NetlinkSocket>>)> = network
-        .netlink
-        .ids
-        .heard_by()
-        .into_iter()
-        .filter_map(|peer| {
-            let id = peer.netlink.ids.id_of(network)?;
-            let listening = peer
-                .netlink
-                .route
-                .members()
-                .into_iter()
-                .filter(|socket| socket.opener.capable_in(CAP_NET_BROADCAST, network.owner()))
-                .collect();
-            Some((id, listening))
-        })
-        .collect();
+    let peers = listening_elsewhere(network, NETLINK_ROUTE);
     for notice in notices {
         let bit = 1u64 << (notice.group - 1);
         for socket in &members {
@@ -7678,6 +7746,7 @@ pub(crate) fn write(
     };
     let _resolved = (socket.protocol == NETLINK_ROUTE).then(|| nsid::resolve(c, bytes, false));
     let _maps = (socket.protocol == NETLINK_SOCK_DIAG).then(|| inet_diag::resolve_maps(c, bytes));
+    socket.tell_group(bytes, to, sender);
     Some(crate::files::write_with(
         c,
         file,
@@ -7744,6 +7813,7 @@ fn send(
     let dontwait = flags & MSG_DONTWAIT != 0 || socket.nonblocking();
     let _resolved = (socket.protocol == NETLINK_ROUTE).then(|| nsid::resolve(c, bytes, named));
     let _maps = (socket.protocol == NETLINK_SOCK_DIAG).then(|| inet_diag::resolve_maps(c, bytes));
+    socket.tell_group(bytes, to, sender);
     loop {
         let ticket = c.files.readiness.token.value();
         match socket.send(bytes, to, sender) {
@@ -7892,6 +7962,9 @@ fn set_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
             // `EINVAL`, and joining a multicast routing one needs
             // `CAP_NET_ADMIN` (`rtnetlink_bind`).
             let group = netlink_option(c, at, len)?;
+            if !socket.listens_freely(socket.sender(c)) {
+                return Err(Errno::EPERM);
+            }
             if group == 0 || group > socket.groups() {
                 return Err(Errno::EINVAL);
             }

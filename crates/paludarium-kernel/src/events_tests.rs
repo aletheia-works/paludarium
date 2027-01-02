@@ -13535,6 +13535,113 @@ fn a_sendfile_of_nothing_to_netlink_is_nothing() {
     assert_eq!(f.ret(40, [fd, from, DATA + 0x360, 4096, 0, 0]), 0);
 }
 
+/// A datagram to a group of a netlink protocol reaches its members but for
+/// the sender and the port it is for too, once however long it waits for
+/// that port's room, and then the port, whose answer the send gives.
+#[test]
+fn a_netlink_group_hears_what_a_program_sends_it() {
+    const REFUSED: i64 = -111;
+    // `NETLINK_USERSOCK` has no kernel to send to; the others answer it
+    // what they take for no request.
+    for (protocol, kernel) in [(2, REFUSED), (0, 4), (4, 4), (16, 4)] {
+        let mut f = network_fixture(&[]);
+        let address = |f: &Fixture, port: u32, groups: u32| {
+            let mut raw = [0; 12];
+            raw[0] = 16;
+            raw[4..8].copy_from_slice(&port.to_le_bytes());
+            raw[8..].copy_from_slice(&groups.to_le_bytes());
+            f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        };
+        let [from, member, both, apart] = [(71u32, 4u32), (72, 6), (73, 4), (74, 2)].map(|own| {
+            let fd = f.ret(41, [16, 3 | 0o4000, protocol, 0, 0, 0]);
+            assert!((fd as i64) > 0, "{protocol}");
+            address(&f, own.0, own.1);
+            assert_eq!(f.ret(49, [fd, DATA + 0x400, 12, 0, 0, 0]), 0);
+            fd
+        });
+        let heard = |f: &mut Fixture| {
+            [from, member, both, apart].map(|fd| {
+                let mut got = 0;
+                while f.ret(45, [fd, DATA + 0x500, 64, 0x40, 0, 0]) == 4 {
+                    got += 1;
+                }
+                got
+            })
+        };
+        for (port, groups, result, reaches) in [
+            (0, 0b1100, kernel, [0, 1, 1, 0]),
+            (73, 0b100, 4, [0, 1, 1, 0]),
+            (74, 0b100, 4, [0, 1, 1, 1]),
+            (99, 0b10, REFUSED, [0, 1, 0, 1]),
+            (71, 0b100, 4, [1, 1, 1, 0]),
+        ] {
+            address(&f, port, groups);
+            let sent = f.ret(44, [from, DATA, 4, 0, DATA + 0x400, 12]) as i64;
+            let what = format!("{protocol}: port {port}, groups {groups:#b}");
+            assert_eq!((sent, heard(&mut f)), (result, reaches), "{what}");
+        }
+        // As its peer, for a `write` too.
+        address(&f, 0, 0b100);
+        assert_eq!(f.ret(42, [from, DATA + 0x400, 12, 0, 0, 0]), 0);
+        assert_eq!(f.ret(1, [from, DATA, 4, 0, 0, 0]) as i64, kernel);
+        assert_eq!(heard(&mut f), [0, 1, 1, 0], "{protocol}");
+        // One that finds no room has told the group, and one that waits for
+        // it does so once.
+        let bytes = f.ret(9, [0, 1 << 20, 3, 0x22, u64::MAX, 0]);
+        address(&f, 73, 0);
+        let mut filled = 0;
+        while f.ret(44, [from, bytes, 50_000, 0, DATA + 0x400, 12]) == 50_000 {
+            filled += 1;
+        }
+        assert_eq!(f.ret(72, [from, 4, 0, 0, 0, 0]), 0);
+        address(&f, 73, 0b10);
+        let receiver = f.kernel.files.descriptor(both).unwrap().file;
+        *f.host.action.lock().unwrap() = Some(Box::new(move || {
+            for _ in 0..filled {
+                assert_eq!(receiver.read(&mut [0; 50_000]), Ok(50_000));
+            }
+        }));
+        for (flags, result) in [(0x40, -11), (0, 4)] {
+            let sent = f.ret(44, [from, DATA, 4, flags, DATA + 0x400, 12]) as i64;
+            assert_eq!(sent, result, "{protocol}");
+        }
+        assert!(f.host.action.lock().unwrap().is_none());
+        assert_eq!(heard(&mut f), [0, 2, 1, 2], "{protocol}");
+    }
+}
+
+/// Without `CAP_NET_ADMIN` no group of `NETLINK_USERSOCK` is joined, left or
+/// bound to, whichever it is and whatever else is wrong.
+#[test]
+fn a_usersock_group_needs_cap_net_admin_first() {
+    let mut f = network_fixture(&[]);
+    let fd = f.ret(41, [16, 3, 2, 0, 0, 0]);
+    let bind = |f: &mut Fixture, port: u32, groups: u32| {
+        let mut raw = [0; 12];
+        raw[0] = 16;
+        raw[4..8].copy_from_slice(&port.to_le_bytes());
+        raw[8..].copy_from_slice(&groups.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        f.ret(49, [fd, DATA + 0x400, 12, 0, 0, 0]) as i64
+    };
+    let option = |f: &mut Fixture, name: u64, group: u32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x400), &group.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 270, name, DATA + 0x400, 4, 0]) as i64
+    };
+    assert_eq!(bind(&mut f, 71, 0), 0);
+    assert_eq!(
+        [0, 1, 33].map(|group| option(&mut f, 1, group)),
+        [-22, 0, -22]
+    );
+    assert_eq!(f.ret(105, [1000, 0, 0, 0, 0, 0]), 0);
+    for group in [0, 1, 32, 33] {
+        assert_eq!([1, 2].map(|name| option(&mut f, name, group)), [-1, -1]);
+    }
+    assert_eq!((bind(&mut f, 72, 1), bind(&mut f, 72, 0)), (-1, -22));
+}
+
 /// A netlink send that waits goes where its socket was connected to as it
 /// began, whatever it is connected to meanwhile.
 #[test]

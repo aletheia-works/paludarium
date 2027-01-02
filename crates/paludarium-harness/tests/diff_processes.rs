@@ -1371,6 +1371,8 @@ mod linux {
         netlink_dump_held_latest => ("netlink-dump-held-latest", "netlink-dump-full", root, latest),
         // Makes network namespaces, which needs CAP_SYS_ADMIN.
         netlink_full => ("netlink-full", "netlink-full", root),
+        // Makes network namespaces, and its checks depend on CAP_NET_ADMIN.
+        netlink_groups => ("netlink-groups", "netlink-groups", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         netlink_link_netns => ("netlink-link-netns", "netlink-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

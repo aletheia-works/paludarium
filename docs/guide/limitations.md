@@ -3525,7 +3525,7 @@ still follow 7.0 and are moving to master
   `SIOCSIFFLAGS` takes no address's label (`ENODEV`), by which Linux
   deletes the address. The first namespace shows `lo` alone too, where Linux
   shows the host's interfaces. Netlink has only `NETLINK_ROUTE`,
-  `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC` (`EPROTONOSUPPORT` for the
+  `NETLINK_USERSOCK`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC` (`EPROTONOSUPPORT` for the
   rest). Socket diagnostics tell only of AF_UNIX, TCP and UDP sockets:
   AF_NETLINK and AF_PACKET have no handler (`ENOENT`), nor have raw
   sockets, SCTP and MPTCP, whose handlers Linux loads as modules, and

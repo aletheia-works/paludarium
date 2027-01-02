@@ -430,6 +430,20 @@ pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<()
     }
 }
 
+/// What of [`check`] the lookup of the name asks, as an open that follows no link
+/// comes to: of a link of `fd`, or `exe`, `cwd`, `root` and those of `ns`, not
+/// whether the task may be read, which following it asks.
+pub(super) fn named(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<(), Errno> {
+    match entry {
+        TaskEntry::Descriptor(n) => {
+            descriptors_permission(c, task, crate::permissions::MAY_EXEC)?;
+            descriptor(task, n).map(drop).ok_or(Errno::ENOENT)
+        }
+        TaskEntry::Exe | TaskEntry::Cwd | TaskEntry::Root | TaskEntry::Namespace(_) => Ok(()),
+        _ => check(c, task, entry),
+    }
+}
+
 /// Whether the reader may read (`MAY_READ`) or look in (`MAY_EXEC`) the
 /// task's `fd`, 0500 and its owner's, as Linux's `proc_fd_permission`
 /// decides: by its mode, and always in the reader's own process.

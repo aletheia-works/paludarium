@@ -12,7 +12,7 @@ use paludarium_mmu::{AddressSpace, Backing, Fit, MappingKind, Placement, Prot, R
 use paludarium_types::{Errno, GuestAddr, USER_ADDRESS_LIMIT};
 
 use crate::signals::SleepClock;
-use crate::{AltStack, SS_DISABLE, SignalAction, ThreadState, credentials, signals};
+use crate::{AltStack, SignalAction, ThreadState, credentials, signals};
 
 /// Linux x86-64 system-call numbers used by the core emulator.
 pub mod nr {
@@ -5507,78 +5507,9 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         if let Some(result) = crate::mctp::ioctl(c, &file, a[1], a[2]) {
             return result;
         }
-        // SIOCGIFFLAGS, SIOCSIFFLAGS, SIOCGIFINDEX and SIOCGIFNAME of a
-        // socket's network's devices, its loopback and veth ends: a `struct ifreq`
-        // of 40 bytes, read whole and written back, as Linux's `dev_ioctl`
-        // does for a socket of any family. The network is that of the
-        // namespace the socket was made in (`sock_net`), and setting flags
-        // needs CAP_NET_ADMIN in the user namespace that owns it.
-        let unix_network;
-        let network = if let Some(socket) = crate::inet::of(&file) {
-            Some(socket.network())
-        } else if let Some(socket) = crate::netlink::of(&file) {
-            Some(socket.network())
-        } else if let Some(end) = file
-            .as_any()
-            .and_then(|v| v.downcast_ref::<crate::sockets::SocketPairEnd>())
-        {
-            unix_network = end.unix().and_then(|socket| socket.network().cloned());
-            unix_network.as_ref()
-        } else {
-            None
-        };
-        if let Some(network) = network
-            && matches!(
-                a[1],
-                crate::inet::SIOCGIFFLAGS
-                    | crate::inet::SIOCSIFFLAGS
-                    | crate::inet::SIOCGIFINDEX
-                    | crate::inet::SIOCGIFNAME
-            )
-        {
-            const CAP_NET_ADMIN: u64 = 1 << 12;
-            let mut request = [0; 40];
-            c.mem
-                .read(GuestAddr(a[2]), &mut request)
-                .map_err(|_| Errno::EFAULT)?;
-            // SIOCGIFNAME: the name of the interface `ifr_ifindex` names.
-            if a[1] == crate::inet::SIOCGIFNAME {
-                let index =
-                    i32::from_le_bytes([request[16], request[17], request[18], request[19]]);
-                let Some(name) = network.devices().by_index(index).map(|d| d.name.clone()) else {
-                    return Err(Errno(19));
-                };
-                request[..16].fill(0);
-                request[..name.len()].copy_from_slice(&name);
-                c.mem
-                    .write(GuestAddr(a[2]), &request)
-                    .map_err(|_| Errno::EFAULT)?;
-                return Ok(0);
-            }
-            request[15] = 0;
-            let flags = u16::from_le_bytes([request[16], request[17]]);
-            let admin = c
-                .process
-                .credentials
-                .capable_in(CAP_NET_ADMIN, network.owner());
-            let now = c
-                .host
-                .clock(paludarium_host::ClockId::Monotonic)
-                .unwrap_or(0);
-            let value = network.interface(&request[..16], a[1], flags, admin, now)?;
-            match a[1] {
-                crate::inet::SIOCGIFFLAGS => {
-                    request[16..18].copy_from_slice(&(value as u16).to_le_bytes());
-                }
-                crate::inet::SIOCGIFINDEX => {
-                    request[16..20].copy_from_slice(&value.to_le_bytes());
-                }
-                _ => return Ok(0),
-            }
-            c.mem
-                .write(GuestAddr(a[2]), &request)
-                .map_err(|_| Errno::EFAULT)?;
-            return Ok(0);
+        // A socket's that ask of its network's devices.
+        if let Some(result) = crate::ifreq::ioctl(c, &file, a[1], a[2]) {
+            return result;
         }
         // SIOCATMARK: whether a socket's next read is at its out-of-band mark.
         if a[1] == 0x8905 {
@@ -5682,49 +5613,29 @@ fn sys_exit_group(_: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     Outcome::Exit(exit_code(a[0]))
 }
 
-const SS_ONSTACK: u32 = 1;
-const SS_AUTODISARM: u32 = 1 << 31;
-const MINSIGSTKSZ: u64 = 2048;
-
 fn sys_sigaltstack(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (ss, old) = (a[0], a[1]);
-    let on_stack = signals::on_altstack(c.cpu, c.process.alt_stack);
-    if ss != 0 && on_stack {
-        return err(Errno::EPERM);
-    }
-    let new = if ss != 0 {
-        let w = match read_words::<3>(c.mem, ss) {
-            Ok(w) => w,
-            Err(e) => return err(e),
-        };
-        let flags = w[1] as u32;
-        if flags & !(SS_DISABLE | SS_AUTODISARM) != 0 {
-            return err(Errno::EINVAL);
-        }
-        if flags & SS_DISABLE == 0 && w[2] < MINSIGSTKSZ {
-            return err(Errno::ENOMEM);
-        }
-        Some(if flags & SS_DISABLE != 0 {
-            AltStack::default()
-        } else {
-            AltStack {
+    let sp = c.cpu.gpr[paludarium_cpu::reg::RSP];
+    let current = c.process.alt_stack;
+    if ss != 0 {
+        let taken = read_words::<3>(c.mem, ss).and_then(|w| {
+            let new = AltStack {
                 sp: w[0],
-                flags,
+                flags: w[1] as u32,
                 size: w[2],
-            }
-        })
-    } else {
-        None
-    };
-    if old != 0 {
-        let cur = c.process.alt_stack;
-        let flags = u64::from((cur.flags & !SS_ONSTACK) | u32::from(on_stack));
-        if let Err(e) = write_words(c.mem, old, &[cur.sp, flags, cur.size]) {
+            };
+            signals::take_altstack(c.process, sp, new)
+        });
+        if let Err(e) = taken {
             return err(e);
         }
     }
-    if let Some(new) = new {
-        c.process.alt_stack = new;
+    // The new one stays where the old one cannot be written.
+    if old != 0 {
+        let flags = signals::altstack_state(current, sp) | current.flags & signals::SS_AUTODISARM;
+        if let Err(e) = write_words(c.mem, old, &[current.sp, flags.into(), current.size]) {
+            return err(e);
+        }
     }
     ok(0)
 }

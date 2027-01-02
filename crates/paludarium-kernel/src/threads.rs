@@ -4825,12 +4825,6 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         crate::processes::pidfd_allowed(flags, &a, &parent.state.credentials)?;
-        // CLONE_SETTLS: the fs base, as arch_prctl(ARCH_SET_FS) takes it.
-        if a[1] >= paludarium_types::USER_ADDRESS_LIMIT
-            || flags & 0x80000 != 0 && a[4] >= crate::vsyscall::TASK_SIZE_MAX
-        {
-            return Err(Errno::EPERM);
-        }
         // sched_fork: a deadline thread's child is EAGAIN.
         let forked = self
             .group
@@ -4864,6 +4858,7 @@ impl Kernel {
                 empty != 0,
             )
         });
+        crate::processes::clone_base(flags, a[4])?;
         let set_tid = std::mem::take(&mut self.set_tid);
         let tid = self.processes.allocate_in(
             &child_namespaces.pid,

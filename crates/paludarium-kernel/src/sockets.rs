@@ -1412,10 +1412,14 @@ pub(crate) fn route_file(
             crate::unix::dispatch(c, number, a, &socket)
         }
         // Every AF_UNIX socket is one of those: anything else is no socket,
-        // which a `connect` finds once it has the address.
+        // which a `connect` finds once it has the address, but for a file
+        // held with `O_PATH`.
         42 => {
-            address_to_kernel(c, a[1], a[2])?;
-            Err(no_socket(file))
+            let error = no_socket(file);
+            if error != Errno::EBADF {
+                address_to_kernel(c, a[1], a[2])?;
+            }
+            Err(error)
         }
         43 | 49 | 50 | 51 | 52 | 288 => Err(no_socket(file)),
         48 => {

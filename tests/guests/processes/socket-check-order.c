@@ -81,14 +81,15 @@ int main(void) {
     printf("accept4 with flag 1: %ld\n", flags < 0 ? (long)errno : flags);
 
     /* Families that there are here are in other guests, as which there are is
-     * the machine's. */
+     * the machine's. The pairs' numbers have a place: Linux up to 7.0 looks
+     * for that first. */
     static const int kinds[] = {0, 1, 7, 9, 10, 11, 15, 0x11, 0x801, 0x1001, -1};
     static const long families[] = {46, 47, 99, -1, 0, 1L << 32 | 99};
     for (size_t i = 0; i < sizeof families / sizeof *families; i++) {
         for (int pair = 0; pair < 2; pair++) {
             printf("%s of family %ld:", pair ? "socketpair" : "socket", families[i]);
             for (size_t k = 0; k < sizeof kinds / sizeof *kinds; k++) {
-                long r = syscall(pair ? SYS_socketpair : SYS_socket, families[i], kinds[k], 0, 8);
+                long r = syscall(pair ? SYS_socketpair : SYS_socket, families[i], kinds[k], 0, bytes);
                 printf(" %d", r < 0 ? errno : 0);
             }
             printf("\n");
@@ -102,7 +103,7 @@ int main(void) {
             for (size_t k = 0; k < sizeof wrong / sizeof *wrong; k++) {
                 long r = syscall(SYS_socket, there[i], wrong[k], protocol);
                 printf(" %d", r < 0 ? errno : 0);
-                r = syscall(SYS_socketpair, there[i], wrong[k], protocol, 8);
+                r = syscall(SYS_socketpair, there[i], wrong[k], protocol, bytes);
                 printf("/%d", r < 0 ? errno : 0);
             }
             printf("\n");

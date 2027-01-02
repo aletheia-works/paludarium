@@ -2382,7 +2382,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
-  オプション（`TCP_DEFER_ACCEPT`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）
+  オプション（`TCP_CONGESTION`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）
   です。`SO_RCVLOWAT` があるのは、ループバックの TCP 接続
   だけです。接続していないソケット、リスナー、ホストが運ぶ接続、UDP のソケットでは、設定も読み出しも
   断ります。`AF_UNSPEC` の `connect` で終えた接続では、値がなくなります。この値のもとでも、

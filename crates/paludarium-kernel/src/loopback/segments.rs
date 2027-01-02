@@ -16,6 +16,7 @@
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::snmp::{TCP_ITEMS, Tcp, TcpExt};
 
@@ -36,6 +37,8 @@ const DELAY_MAX: u64 = 200 * MS;
 /// `TCP_TIMEOUT_INIT`, `sysctl_tcp_synack_retries` and
 /// `sysctl_tcp_invalid_ratelimit`.
 const SYNACK: u64 = 1000 * MS;
+/// The longest of them (`TCP_RTO_MAX`).
+const SYNACK_MAX: u64 = 120_000 * MS;
 const SYNACK_RETRIES: u32 = 5;
 const CHALLENGE: u64 = 500 * MS;
 /// The error of a route lookup that finds no route.
@@ -300,15 +303,22 @@ pub(crate) trait Tap: Send + Sync {
 pub(crate) type Room = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// The server's side of a handshake whose last acknowledgement its
-/// listener's filter may drop (`struct request_sock`).
+/// listener's filter may drop, or its listener defers
+/// (`struct request_sock`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Request {
-    /// The handshake ended at once, as it does with no filter.
+    /// The handshake ended at once, as it does with nothing that holds it
+    /// back.
     Never,
-    /// Until `at` the SYN-ACK, sent again `tries` times, waits.
+    /// Until `at` the SYN-ACK waits. Its timer has run `tries` times
+    /// (`num_timeout`) and has sent it again `sent` times (`num_retrans`):
+    /// not while its listener defers a connection whose acknowledgement
+    /// came (`acked`).
     Waits {
         at: u64,
         tries: u32,
+        sent: u32,
+        acked: bool,
     },
     Opened,
     Dropped,
@@ -726,6 +736,9 @@ pub(crate) struct Flows {
     /// For a request, what takes a place for its connection in its
     /// listener's queue, if there is one.
     room: Option<Room>,
+    /// The timeouts its listener defers a request for, until data comes
+    /// (`rskq_defer_accept`), whatever they were as it began.
+    defer: Option<Arc<AtomicU8>>,
     verdicts: [Option<Verdict>; 2],
     /// Where each side's free room ends, counted from the connection's
     /// start, and whether nothing waits there to be read; and whether it
@@ -818,6 +831,7 @@ impl Flows {
             dead: [false; 2],
             request: Request::Never,
             room: None,
+            defer: None,
             verdicts: [None; 2],
             rooms: [(u64::MAX, true); 2],
             refused: [false; 2],
@@ -1125,9 +1139,18 @@ impl Flows {
             .flatten()
             .map(|(at, ..)| at)
     }
+    /// A listener's `TCP_DEFER_ACCEPT`, which a request of its goes by.
+    pub(crate) fn set_defer(&mut self, defer: Arc<AtomicU8>) {
+        self.defer = Some(defer);
+    }
+    fn defers(&self) -> u32 {
+        self.defer
+            .as_ref()
+            .map_or(0, |defer| defer.load(Ordering::SeqCst).into())
+    }
     /// The handshake's last acknowledgement comes to the server's side,
-    /// whose filter is its listener's: until one is kept, the connection is
-    /// the client's alone.
+    /// whose filter is its listener's: until one is kept, and the listener
+    /// no longer waits for data, the connection is the client's alone.
     pub(crate) fn handshake(&mut self, now: u64, room: Room) {
         self.advance(now);
         self.room = Some(room);
@@ -1135,9 +1158,11 @@ impl Flows {
         self.request = Request::Waits {
             at: self.now + SYNACK,
             tries: 0,
+            sent: 0,
+            acked: false,
         };
         let mut packet = self.bare(0);
-        if self.passes(&mut packet) {
+        if self.passes(&mut packet) && !self.deferred(&packet) {
             self.request = Request::Never;
             return;
         }
@@ -1156,22 +1181,51 @@ impl Flows {
         }
         self.stop(1);
     }
-    /// `reqsk_timer_handler`: the SYN-ACK goes again, or the request is
-    /// dropped.
+    /// Whether `packet`, which comes to a request, only acknowledges, and
+    /// is dropped as its listener defers the connection until data comes
+    /// (`tcp_check_req`).
+    fn deferred(&mut self, packet: &Packet) -> bool {
+        let (defer, came) = (self.defers(), self.sides[1].came);
+        let Request::Waits { tries, acked, .. } = &mut self.request else {
+            return false;
+        };
+        if *tries >= defer || packet.end != came {
+            return false;
+        }
+        *acked = true;
+        self.count_ext(1, TcpExt::DeferAcceptDrop);
+        true
+    }
+    /// `reqsk_timer_handler`: the SYN-ACK goes again, unless its
+    /// acknowledgement came and its listener waits for data, or the request
+    /// is dropped (`syn_ack_recalc`).
     fn request_timer(&mut self) {
-        let Request::Waits { at, tries } = self.request else {
+        let Request::Waits {
+            at,
+            tries,
+            sent,
+            acked,
+        } = self.request
+        else {
             return;
         };
+        let defer = self.defers();
         // Each run counts, the last too (`tcp_syn_ack_timeout`).
         self.count_ext(1, TcpExt::Timeouts);
-        if tries >= SYNACK_RETRIES {
+        if tries >= SYNACK_RETRIES && (!acked || tries >= defer) {
             self.forget(false);
             return;
         }
+        let again = !acked || tries + 1 >= defer;
         self.request = Request::Waits {
-            at: at + (SYNACK << (tries + 1)),
+            at: at + (SYNACK << (tries + 1).min(7)).min(SYNACK_MAX),
             tries: tries + 1,
+            sent: sent + u32::from(again),
+            acked,
         };
+        if !again {
+            return;
+        }
         let mut packet = self.bare(1);
         packet.syn = true;
         self.goes(&packet);
@@ -2213,7 +2267,7 @@ impl Flows {
     /// Whether `packet` may go on to the side it comes to, which it opens if
     /// that is a request (`tcp_check_req`); a reset drops one.
     fn opens(&mut self, packet: &Packet) -> bool {
-        let Request::Waits { tries, .. } = self.request else {
+        let Request::Waits { sent, .. } = self.request else {
             return true;
         };
         if packet.to == 0 {
@@ -2222,6 +2276,9 @@ impl Flows {
         if packet.reset {
             self.count(1, Tcp::AttemptFails, 1);
             self.forget(false);
+            return false;
+        }
+        if self.deferred(packet) {
             return false;
         }
         // With its listener's queue full, the acknowledgement is dropped
@@ -2233,7 +2290,7 @@ impl Flows {
         }
         self.count(1, Tcp::PassiveOpens, 1);
         self.request = Request::Opened;
-        self.sides[1].counts.retransmitted = tries;
+        self.sides[1].counts.retransmitted = sent;
         true
     }
     /// A SYN-ACK comes to `side`, which is connected (`TCPSYNChallenge`):

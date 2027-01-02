@@ -10684,7 +10684,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     IPv6 keeps the value), `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_NOTSENT_LOWAT`,
-    `TCP_INFO` (read only), `UDP_CORK`, `UDP_SEGMENT`, `UDP_GRO`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
+    `TCP_DEFER_ACCEPT`, `TCP_INFO` (read only), `UDP_CORK`, `UDP_SEGMENT`, `UDP_GRO`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
     `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVOPTS` (whose options no
     packet here carries, so it adds no message, as `IP_RETOPTS` and
     `IP_CHECKSUM` add none), `IP_RECVERR`,
@@ -11096,6 +11096,15 @@ one only with an `--allow-net`.
   the first connection waiting and its peer's address; they wait unless
   the listener is nonblocking, until `SO_RCVTIMEO` (`EAGAIN`). The
   accepted socket takes the listener's options.
+- **`TCP_DEFER_ACCEPT`**: a listener has a connection only once it has sent
+  data or its end, though `connect` returned at once. The seconds are kept
+  as the timeouts of the SYN-ACK they take, and read as what those last: 1,
+  3, 7, 15, 31, 63 and 127 for 1 to 7, and 120 more for each one past 7, at
+  most 255. After them the SYN-ACK goes again, and the client's answer
+  makes the connection one to accept. Once more connections wait for data
+  than the backlog, the next is answered with a cookie, as on Linux with its
+  default `tcp_syncookies`, and waits for nothing. An accepted socket reads
+  0.
 - **`SO_REUSEPORT`**: listeners that share a port with it, of one family
   and on one address, share its connections, as Linux's
   `reuseport_select_sock`: a hash of both ends' addresses and ports picks

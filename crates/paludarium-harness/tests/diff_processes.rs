@@ -1685,6 +1685,8 @@ mod linux {
         processes_ignored_signal_waited => ("ignored-signal-waited", "ignored-signals"),
         processes_ignored_signal_waits => ("ignored-signal-waits", "ignored-signals"),
         processes_ignored_start => ("ignored-start", "ignored-start"),
+        // Brings up the loopback of a network namespace of its own.
+        processes_inet_defer_accept => ("inet-defer-accept", "inet-defer-accept", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_inet_diag => ("inet-diag", "process", root),
         // Brings up the loopback of a network namespace of its own.

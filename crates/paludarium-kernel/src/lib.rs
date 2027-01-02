@@ -13,6 +13,8 @@
 #![recursion_limit = "256"]
 
 mod admin;
+#[cfg(test)]
+mod argument_order_tests;
 mod arguments;
 #[cfg(test)]
 mod attribute_kinds_tests;

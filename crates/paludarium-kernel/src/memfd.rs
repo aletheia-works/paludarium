@@ -506,6 +506,9 @@ impl FileHandle for Memfd {
     fn cached_pages(&self, first: u64, last: u64) -> u64 {
         self.file.cached_pages(first, last)
     }
+    fn dirty_page(&self, index: u64) -> bool {
+        self.file.dirty_page(index)
+    }
     /// A memfd is shmem's, unless it is secret or on hugetlbfs.
     fn shmem_pages(&self) -> bool {
         !self.secret && self.huge.is_none()

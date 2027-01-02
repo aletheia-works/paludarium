@@ -137,7 +137,10 @@ still follow 7.0 and are moving to master
   shows the same pages.
   `THPeligible` is always 0 and there is no `ProtectionKey`, as there are
   no huge pages and the CPU has no protection keys. A page of a host file
-  that `write` filled is clean (see "Pages `write` filled" below).
+  that `write` filled is clean (see "Pages `write` filled" below). A page that
+  `FALLOC_FL_PUNCH_HOLE` or `MADV_REMOVE` took out of a file is still counted,
+  as the zeros it reads as, where Linux takes its entries away until it is
+  touched again.
 - **Huge pages**: the pool of hugetlbfs is empty and cannot be filled. There
   is no `/proc/sys/vm/nr_hugepages` (so no write to it), no
   `/sys/kernel/mm/hugepages`, and `hugetlbfs` cannot be mounted (`ENODEV`),
@@ -676,18 +679,9 @@ still follow 7.0 and are moving to master
   - `execve` and `execveat` by a path that goes up out of `/proc`
     (`/proc/../tmp/name`), or by a relative one with a `..` after a link there
     (`proc/self/cwd/../name`);
-  - most calls by a path with a dot before a link of `/proc`
-    (`/proc/./self/fd/3/name`);
-  - `chdir` and `open` past a link of a `/proc` mounted at another place
-    (`/tmp/proc/self/fd/3/name`), where `rename` may be `EXDEV` too, and most
-    calls past one of the `/proc` in a process's own root;
-  - calls by a symbolic link whose text has a `..` after such a link there
-    (`/tmp/proc/self/cwd/../name`), and those of mounts and of BPF's pinned
-    objects by such a path itself.
-- **Opens by a symbolic link into a `/proc` mounted at another place**: a slash
-  after the link's text asks for no directory (a link to `/tmp/proc/version/` opens
-  the file), and with `O_CREAT` the open may tell what is wrong past the link
-  where Linux gives `EEXIST` or `EISDIR` (in progress).
+  - calls by a symbolic link whose text has a `..` after a link of a `/proc`
+    mounted at another place (`/tmp/proc/self/cwd/../name`), and those of mounts
+    and of BPF's pinned objects by such a path itself.
 - **How many links a path through `/proc` may have**: Linux follows 40 in all,
   symbolic links and those of `/proc` (`self`, `cwd`, `fd/3`, `exe`) alike, and
   gives `ELOOP` at the next. Here some of those of `/proc` are not counted, and by
@@ -1693,7 +1687,7 @@ still follow 7.0 and are moving to master
   no time slice extension: `RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` gives `EINVAL`
   and `rseq_slice_yield` gives `ENOSYS`, as on a Linux built without it.
 - **Protection keys**: the virtual CPU has none (`CPUID` reports no PKU), so
-  `pkey_alloc` gives `ENOSPC` as Linux does on such a CPU, and programs carry
+  `pkey_alloc` gives `EINVAL` as Linux does on such a CPU, and programs carry
   on without them. `RDPKRU` and `WRPKRU` stop a program with `SIGILL`, as on
   such a CPU.
 - **Segment registers, in part**: `lfs`, `lgs` and `lss`, `lar`, `lsl`,
@@ -2750,9 +2744,10 @@ still follow 7.0 and are moving to master
   new namespace, where Linux goes on in the mounts of the old one; so `mount`
   changes the new namespace's mount there, where Linux gives `EINVAL`. This is
   being implemented.
-  A name opened from a descriptor of a bind mount of `/proc` that goes on past a
-  link of a process's directory (`self/root/etc/passwd`) gives `ENOENT`, where
-  Linux opens the file it leads to. This is being implemented.
+  A name from a descriptor of a bind mount of `/proc` that is unmounted gives
+  `ENOENT` when it goes on past a link of a process's directory
+  (`self/root/etc/passwd`), where Linux finds the file it leads to. This is being
+  implemented.
   Where one `--mount` lies inside another, its place shows the outer one's own
   directory after `pivot_root` to another root and back, and in the namespace
   `open_tree` makes with `OPEN_TREE_NAMESPACE | AT_RECURSIVE`, where Linux shows

@@ -2008,6 +2008,9 @@ impl paludarium_mmu::PageSource for FilePages {
         let index = offset / PAGE_SIZE;
         !self.file.shmem_pages() || self.file.cached_pages(index, index) > 0
     }
+    fn stays_dirty(&self, offset: u64) -> bool {
+        self.file.shmem_pages() && self.file.dirty_page(offset / PAGE_SIZE)
+    }
     /// `secretmem_mmap_prepare` adds `VM_DONTDUMP`; secretmem's pseudo file
     /// system runs nothing.
     fn vma_flags(&self, flags: u64) -> u64 {
@@ -2890,6 +2893,9 @@ impl FileHandle for CoherentFile {
     }
     fn cached_pages(&self, first: u64, last: u64) -> u64 {
         self.inner.cached_pages(first, last)
+    }
+    fn dirty_page(&self, index: u64) -> bool {
+        self.inner.dirty_page(index)
     }
     fn shmem_pages(&self) -> bool {
         self.inner.shmem_pages()

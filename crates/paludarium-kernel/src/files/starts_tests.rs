@@ -422,3 +422,54 @@ fn ring(e: &mut Env, requests: &[(u8, u64, u64, i32)]) -> Vec<i32> {
     }
     results
 }
+
+/// A file the kernel makes is found from where a path starts, below what covers
+/// that directory since: in a bind mount of `/proc`, and in `/proc` itself, which
+/// shows a walk none of its names. The path alone leads into the cover.
+#[test]
+fn a_file_the_kernel_makes_is_found_from_the_start() {
+    use paludarium_vfs::Route;
+    const MOUNT: u64 = 165;
+    const MS_BIND: u64 = 4096;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+    let mount = |e: &mut Env, from: &str, at: &str, kind: &str, flags: u64| {
+        let (from, at, kind) = (e.put(0, from), e.put(1, at), e.put(2, kind));
+        assert_eq!(e.call(MOUNT, [from, at, kind, flags, 0]), 0);
+    };
+    mount(&mut e, "/proc", "/tmp/p", "", MS_BIND);
+    let root = e.k.files.root_place();
+    for at in ["/tmp/p", "/proc"] {
+        let text = Route::from_root(at);
+        let held = e.k.files.fs().held_there(&text).unwrap();
+        let on = held.unique();
+        let start = Route::on(held, text.shown().to_vec());
+        // Another proc file system, which alone may go on `/proc`.
+        mount(&mut e, "proc", at, "proc", 0);
+        let files = &e.k.files;
+        let namespaced = files.namespaced();
+        for name in [&b"uptime"[..], b"sys/kernel/ostype"] {
+            let found =
+                |p: &Route| super::generated_mount_at(&namespaced, &root, &p.join(name)).unwrap();
+            let file = [b"/proc/", name].concat();
+            assert_eq!(found(&start).file, file, "{at}");
+            assert_eq!(found(&text).file, file, "{at}");
+            assert_eq!(found(&start).unique, on, "{at}");
+            assert_ne!(found(&text).unique, on, "{at}");
+        }
+    }
+    // By way of `self` too, where the path alone names what covers it.
+    let text = Route::from_root("/tmp/q");
+    assert_eq!(e.on(MKDIR, "/tmp/q", [0o755, 0]), 0);
+    mount(&mut e, "proc", "/tmp/q", "proc", 0);
+    let held = e.k.files.fs().held_there(&text).unwrap();
+    let start = Route::on(held, text.shown().to_vec());
+    mount(&mut e, "/dev", "/tmp/q", "", MS_BIND);
+    for name in [&b"uptime"[..], b"self/status", b"thread-self/status"] {
+        let (file, place) = (e.k.files)
+            .through_generated(&start.join(name), true)
+            .unwrap();
+        assert_eq!(file.shown(), [b"/proc/", name].concat());
+        assert_eq!(place, start.join(name).shown());
+    }
+}

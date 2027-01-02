@@ -2227,6 +2227,7 @@ mod linux {
         processes_timer_cont => ("timer-cont", "process"),
         processes_timer_ignored => ("timer-ignored", "process"),
         processes_timer_limits => ("timer-limits", "process"),
+        processes_timer_past_expiry => ("timer-past-expiry", "timer-past-expiry"),
         processes_timer_restore_ids => ("timer-restore-ids", "process"),
         processes_timer_thread => ("timer-thread", "process"),
         // Makes a fanotify group and a userfaultfd for the kernel's faults.

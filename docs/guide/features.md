@@ -10261,7 +10261,10 @@ kernel.
   set past one sends its signal, a periodic one counting the periods the
   set went past as overruns. A `SIGEV_NONE` one, which Linux never arms,
   is looked at only as it is read, so a set back shows a one-shot one that
-  had come time left again. Timers are
+  had come time left again. On every clock of real time, a periodic timer set
+  to an absolute time that has passed sends one signal at once, with the
+  intervals since then as its overruns, and keeps to the intervals from the
+  time given. Timers are
   not inherited by `fork` and are deleted by `execve`. `rt_sigtimedwait` also
   takes blocked signals pending for the whole process.
 

@@ -18549,7 +18549,17 @@ fn landlock_before_open(
     if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
         return Ok(Some(crate::landlock::FS));
     }
-    landlock_before_open_at(c, p, flags, named, LANDLOCK_LINKS)
+    landlock_before_open_at(c, &past_links(c, p, flags), flags, named, LANDLOCK_LINKS)
+}
+/// Where an open of `p` with `flags` goes on past the links into `/proc` and
+/// `/dev` on its way ([`linked_generated_path`]): `p` itself where none is, and
+/// where the open finds what is wrong there.
+fn past_links(c: &Context<'_>, p: &Route, flags: u32) -> Route {
+    let follow = crate::permissions::OpenIntent::of(flags).may_follow();
+    // The open's own walk goes into the file systems it comes to.
+    let view = crate::proc_mounts::current();
+    crate::proc_mounts::viewing(view, || linked_generated_path(c, p.clone(), follow))
+        .unwrap_or_else(|_| p.clone())
 }
 /// As many links as a walk follows (`MAXSYMLINKS`); past them the open itself
 /// refuses.
@@ -19011,6 +19021,10 @@ fn landlock_named(c: &Context<'_>, p: &Route) -> Option<(Route, Option<FileStat>
 }
 /// Landlock's check of an open that made the file at `p`.
 fn landlock_after_open(c: &Context<'_>, p: &Route, flags: u32) -> Result<u64, Errno> {
+    if c.process.credentials.landlock == Default::default() {
+        return Ok(crate::landlock::FS);
+    }
+    let p = &past_links(c, p, flags);
     let Some(target) =
         landlock_target(c, p, crate::permissions::OpenIntent::of(flags).may_follow())
     else {

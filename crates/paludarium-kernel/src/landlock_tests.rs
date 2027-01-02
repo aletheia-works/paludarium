@@ -3640,6 +3640,38 @@ fn an_open_by_a_directorys_link_asks_for_the_directory() {
     }
 }
 
+/// An open by a symbolic link that goes on past a link of a process's directory
+/// asks for the file it comes to, and one that makes the file for the directory
+/// of that.
+#[test]
+fn an_open_past_a_link_of_proc_asks_for_where_it_comes_to() {
+    const CHDIR: u64 = 80;
+    const CREAT: u64 = 0o100;
+    let all = READ | WRITE | TRUNCATE | MKFILE;
+    for (rule, allowed) in PLACES {
+        for to in ["/proc/self/cwd/", "/proc/self/fd/3/", "/proc/self/root/a/"] {
+            let mut e = Env::new();
+            e.dirs(&["/a", "/b"]);
+            e.make("/a/f");
+            assert_eq!(e.on(OPEN, "/a", [O_PATH, 0]), 3);
+            assert_eq!(e.on(CHDIR, "/a", [0, 0]), 0);
+            for (name, link) in [("f", "/b/there"), ("new", "/b/none")] {
+                assert_eq!(e.two(SYMLINK, &format!("{to}{name}"), link), 0);
+            }
+            let rights = if rule == "/a/f" { all & !MKFILE } else { all };
+            e.restrict(&[(all, &[(rule, rights)])]);
+            for flags in [0, 1, 2, 0o1001, 2 | CREAT] {
+                let got = e.open("/b/there", flags).min(0);
+                assert_eq!(got, allowed, "{to}, rule on {rule}, {flags:o}");
+            }
+            assert_eq!(e.open("/b/none", 2), ENOENT, "{to}, rule on {rule}");
+            let made = if rule == "/a/f" { EACCES } else { allowed };
+            let got = e.open("/b/none", 2 | CREAT).min(0);
+            assert_eq!(got, made, "{to}, rule on {rule}");
+        }
+    }
+}
+
 /// What a link leads to that has the name of the removed current directory now
 /// needs a rule of its own.
 #[test]

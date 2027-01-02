@@ -733,3 +733,89 @@ fn the_working_directory_is_copied_with_its_hold() {
         assert_eq!(torn, None);
     });
 }
+/// `openat2` of the directory `path` from `from` with the `RESOLVE` flags
+/// `resolve`: the working directory's path once it is that one.
+fn way(e: &mut Env, from: u64, path: &str, resolve: u64) -> Result<String, i64> {
+    const GETCWD: u64 = 79;
+    const FCHDIR: u64 = 81;
+    const OPENAT2: u64 = 437;
+    const PATH: u64 = 0o10_000_000;
+    for (i, word) in [PATH, 0, resolve].into_iter().enumerate() {
+        e.m.write_u64(GuestAddr(OUT + i as u64 * 8), word).unwrap();
+    }
+    let path = e.put(0, path);
+    let fd = e.call(OPENAT2, [from, path, OUT, 24, 0]);
+    if fd < 0 {
+        return Err(fd);
+    }
+    assert_eq!(e.call(FCHDIR, [fd as u64, 0, 0, 0, 0]), 0);
+    e.call(CLOSE, [fd as u64, 0, 0, 0, 0]);
+    let n = e.call(GETCWD, [OUT, 256, 0, 0, 0]);
+    let mut name = vec![0; usize::try_from(n - 1).unwrap()];
+    e.m.read(GuestAddr(OUT), &mut name).unwrap();
+    Ok(String::from_utf8(name).unwrap())
+}
+/// By `openat2`, a `..` at the root of a bind mount of a directory that the
+/// kernel makes goes on above the place it is mounted at, and is refused with
+/// `RESOLVE_NO_XDEV`; in a process whose root is the mount's, it stays there.
+#[test]
+fn openat2_goes_up_from_a_bind_mount_to_where_it_is_mounted() {
+    const FCHDIR: u64 = 81;
+    const CHROOT: u64 = 161;
+    const EXDEV: i64 = -18;
+    // None, RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS
+    const FLAGS: [u64; 4] = [0, 1, 2, 4];
+    let mut wrong = Vec::new();
+    for (from, below) in [
+        ("/dev/pts", None),
+        ("/dev", Some("pts")),
+        ("/proc/sys/kernel", Some("random")),
+        ("/proc", Some("sys")),
+    ] {
+        let mut e = made();
+        assert_eq!(e.on(MKDIR, "/tmp/d/x", [0o755, 0]), 0);
+        assert_eq!(bound(&mut e, from, "/tmp/d/x", 0), 0);
+        let fd = e.on(OPEN, "/tmp/d/x", [0o200_000, 0]);
+        assert!(fd >= 0, "{from}: {fd}");
+        let mut walks = vec![
+            (fd, ".", "/tmp/d/x", false),
+            (fd, "..", "/tmp/d", true),
+            (fd, "../x", "/tmp/d/x", true),
+            (fd, "../../d", "/tmp/d", true),
+            (fd, "../../..", "/", true),
+        ];
+        if let Some(below) = below {
+            let fd = e.on(OPEN, &format!("/tmp/d/x/{below}"), [0o200_000, 0]);
+            assert!(fd >= 0, "{from}: {fd}");
+            walks.push((fd, "..", "/tmp/d/x", false));
+            walks.push((fd, "../..", "/tmp/d", true));
+        }
+        for (dir, path, to, leaves) in walks {
+            for flag in FLAGS {
+                let expected = match flag {
+                    1 if leaves => Err(EXDEV),
+                    _ => Ok(to.to_owned()),
+                };
+                for at in [dir as u64, FDCWD] {
+                    assert_eq!(e.call(FCHDIR, [dir as u64, 0, 0, 0, 0]), 0);
+                    let got = way(&mut e, at, path, flag);
+                    if got != expected {
+                        wrong.push(format!(
+                            "{from}, {at}, {path}, {flag}: {got:?}, not {expected:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(e.on(CHROOT, "/tmp/d/x", [0, 0]), 0);
+        for path in ["..", "../.."] {
+            for flag in FLAGS {
+                let got = way(&mut e, fd as u64, path, flag);
+                if got.as_deref() != Ok("/") {
+                    wrong.push(format!("{from}, its root, {path}, {flag}: {got:?}, not /"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

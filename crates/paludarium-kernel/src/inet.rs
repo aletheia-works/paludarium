@@ -6953,7 +6953,16 @@ impl InetSocket {
                 Some(_) => connected,
                 None => s.routed_source() || matches!(step, Step::Push(..)),
             };
-            self.checked_source(bound, routed, &options)?;
+            if let Err(error) = self.checked_source(bound, routed, &options) {
+                // The route kept went with the address (`sk_dst_check`).
+                if connected
+                    && !plain_to.ip().is_multicast()
+                    && options.route_scope(dont_route) != crate::interface::SCOPE_LINK
+                {
+                    s.kept4 = None;
+                }
+                return Err(error);
+            }
         }
         // Then sendmsg's control messages, by the destination's family
         // (`udp_sendmsg`, `udpv6_sendmsg`).

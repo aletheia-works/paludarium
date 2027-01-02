@@ -687,9 +687,15 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         let refused = crate::files::takes_no_mount(c, to.as_ref(), place, follow_to)?;
         if flags & MOVE_MOUNT_BENEATH == 0 {
             lock_moved(c, from, to.as_ref().map(|to| (to, follow_to)), refused)?;
-        } else if refused && to.is_none() {
+        } else if refused {
             // Beneath a mount there, which there is none of.
-            return Err(Errno::EINVAL);
+            let to = to.as_ref().ok_or(Errno::EINVAL)?;
+            let there = namespaced.starting_in(to);
+            if there.on_unmounted(to) {
+                let refused = there.target(to)?.root;
+                lock_moved(c, from, Some((to, follow_to)), refused)?;
+                return Err(Errno::EINVAL);
+            }
         }
     }
     // A proc file system may go on the kernel's own `/proc`, as `mount`
@@ -820,9 +826,8 @@ fn lock_mount(c: &Context<'_>, refused: bool) -> Result<(), Errno> {
     Ok(())
 }
 /// [`lock_mount`] of the target of a move, after `do_move_mount`'s checks
-/// before it: the mount's root at `source`, which is no directory, as no
-/// `target`, its last link followed with the flag, that is refused is one but
-/// for a removed one (`EINVAL`).
+/// before it: the mount's root at `source`, which is a directory if `target`, its
+/// last link followed with the flag, is one (`EINVAL`).
 fn lock_moved(
     c: &Context<'_>,
     source: &Route,
@@ -831,11 +836,12 @@ fn lock_moved(
 ) -> Result<(), Errno> {
     let namespaced = c.files.namespaced();
     let onto = || {
-        let gone = |(to, follow): (&Route, bool)| {
+        let directory = |(to, follow): (&Route, bool)| {
             let namespaced = namespaced.starting_in(to);
-            namespaced.on_removed_root(to, follow)
+            let gone = namespaced.on_removed_root(to, follow);
+            gone.unwrap_or_else(|| crate::files::mounts_directory(c, to).unwrap_or(false))
         };
-        target.and_then(gone) == Some(true)
+        target.is_some_and(directory)
     };
     if refused
         && (!namespaced.starting_in(source).target(source)?.root
@@ -1198,6 +1204,12 @@ fn pivot_root(c: &mut Context<'_>, new: u64, put_old: u64) -> Result<u64, Errno>
     if !may_mount(c, &namespaces.mnt) || c.process.credentials.landlock.handles_fs() {
         return Err(Errno::EPERM);
     }
+    // Nothing can be mounted on a mount that was unmounted.
+    if let MountDirectory::Here(put_old) = &put_old
+        && (c.files.namespaced().starting_in(put_old)).on_unmounted(put_old)
+    {
+        return Err(Errno::ENOENT);
+    }
     if !check_mnt(c, &namespaces.mnt) {
         return Err(Errno::EINVAL);
     }
@@ -1232,6 +1244,9 @@ fn change_type(c: &Context<'_>, target: &Route, flags: u64, ns: &Namespace) -> R
     }
     let kind = flags & !(MS_REC | MS_SILENT);
     if kind & !(MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE) != 0 || !kind.is_power_of_two() {
+        return Err(Errno::EINVAL);
+    }
+    if found.unmounted {
         return Err(Errno::EINVAL);
     }
     if !may_mount(c, ns) {
@@ -1272,7 +1287,7 @@ fn may_change_locked(found: &Target, flags: u32) -> bool {
 /// (`EPERM`), takes `flags`; making it read-only needs no file open for
 /// writing on it (`EBUSY`).
 fn remount_bind(c: &Context<'_>, found: &Target, flags: u32, ns: &Namespace) -> Result<u64, Errno> {
-    if !check_mnt(c, ns) || !found.root {
+    if !check_mnt(c, ns) || found.unmounted || !found.root {
         return Err(Errno::EINVAL);
     }
     if !may_change_locked(found, flags) {
@@ -1345,7 +1360,7 @@ fn remount(
     data: Option<&[u8]>,
     ns: &Namespace,
 ) -> Result<u64, Errno> {
-    if !check_mnt(c, ns) || !found.root {
+    if !check_mnt(c, ns) || found.unmounted || !found.root {
         return Err(Errno::EINVAL);
     }
     if !may_change_locked(found, flags) {

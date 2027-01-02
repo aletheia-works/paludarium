@@ -1020,8 +1020,24 @@ struct TableUsers {
     views: Vec<FilesView>,
     paths: Vec<Vec<u8>>,
     on: Vec<Option<u64>>,
+    /// Whether each is in the kernel's own `/proc` or `/dev`, which stay where they
+    /// are whatever becomes of the root.
+    stays: Vec<bool>,
 }
 impl FilesView {
+    /// The working directory is where it was, on the mount that is there once the one
+    /// it was on went.
+    fn cwd_stays(&self) {
+        let (Some(space), Some(cell)) = (self.space.upgrade(), self.fs_struct.upgrade()) else {
+            return;
+        };
+        let machine = {
+            let space = space.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(&space.machine)
+        };
+        let mut fs = cell.lock().unwrap_or_else(PoisonError::into_inner);
+        fs.on.cwd = machine.mount_unique(&fs.cwd);
+    }
     /// Puts the root at `root` and the working directory at `cwd`, both
     /// from the machine's root, as the working directory is kept (a path
     /// from the machine's root, under the root or not), with their holds on
@@ -1311,19 +1327,41 @@ impl Files {
             let (root, cwd) = v.on_mounts();
             mounts.extend([root, cwd]);
         }
+        let stays = views.iter().zip(paths.chunks(2)).flat_map(|(v, pair)| {
+            let there = v.space.upgrade().map(|space| {
+                let space = space.lock().unwrap_or_else(PoisonError::into_inner);
+                Arc::clone(&space.namespaced)
+            });
+            (pair.iter())
+                .map(|path| {
+                    Generated::of(path).kernels()
+                        && there
+                            .as_ref()
+                            .is_some_and(|there| there.on_kernel_own(path))
+                })
+                .collect::<Vec<_>>()
+        });
+        let stays = stays.collect();
         TableUsers {
             views,
             paths,
             on: mounts,
+            stays,
         }
     }
     /// Puts the root and then the working directory of each of `users` at
-    /// `placed`, as `how` says.
+    /// `placed`, as `how` says, but for one that stays where it is.
     fn put(&self, users: &TableUsers, placed: &[Vec<u8>], how: Relocation) {
-        let was = users.paths.chunks(2);
-        for ((v, pair), was) in users.views.iter().zip(placed.chunks(2)).zip(was) {
+        let placed = (users.paths.iter().zip(placed).zip(&users.stays))
+            .map(|((was, placed), stays)| if *stays { was.clone() } else { placed.clone() });
+        let placed: Vec<Vec<u8>> = placed.collect();
+        let was = users.paths.chunks(2).zip(users.stays.chunks(2));
+        for ((v, pair), (was, stays)) in users.views.iter().zip(placed.chunks(2)).zip(was) {
             // An unmount leaves alone those not on a mount it takes.
             if how == Relocation::Detach && pair == was {
+                if let [_, true] = stays {
+                    v.cwd_stays();
+                }
                 continue;
             }
             if let [root, cwd] = pair {

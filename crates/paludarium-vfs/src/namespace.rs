@@ -2134,6 +2134,8 @@ pub struct Target {
     /// It is in no namespace: in a detached tree, or left alone by
     /// `MNT_DETACH`.
     pub detached: bool,
+    /// It was unmounted, and is only held.
+    pub unmounted: bool,
     pub locked: bool,
     /// It is in a peer group (`IS_MNT_SHARED`).
     pub shared: bool,
@@ -3731,6 +3733,7 @@ impl NamespacedFs {
                 .get(Self::root_index(entries))
                 .is_some_and(|root| root.id() == id),
             detached: detached(&e.point),
+            unmounted: e.token.unmounted.load(Ordering::SeqCst),
             locked: e.locked,
             shared: e.group != 0,
             covered: entries.iter().any(|c| c.parent == id && c.id() != id),
@@ -4622,6 +4625,10 @@ impl NamespacedFs {
         let new_mnt = self.entry(&entries, &new_loc);
         let old = old_loc.map(|loc| (self.entry(&entries, &loc), loc.path));
         let root_mnt = self.entry(&entries, &root_loc);
+        let unmounted = |e: &Entry| e.token.unmounted.load(Ordering::SeqCst);
+        if unmounted(root_mnt) || unmounted(new_mnt) {
+            return Err(Errno::EINVAL);
+        }
         let shared = |id: u64| Self::by_id(&entries, id).is_some_and(|e| e.group != 0);
         if old.as_ref().is_some_and(|(e, _)| e.group != 0)
             || shared(new_mnt.parent)
@@ -4812,6 +4819,16 @@ impl NamespacedFs {
             None => entries.iter().filter(shown).max_by_key(|e| e.point.len()),
         }
         .filter(|e| shown(e) && tree.contains(&e.id()))
+    }
+    /// Whether `path`, in the kernel's own `/proc` or `/dev` from start-up
+    /// ([`GeneratedSource::shallow`]), shows its files: no other mount is at it or
+    /// above it but the root. Those two stay where they are whatever becomes of the
+    /// root, though the table has them go along with it.
+    #[must_use]
+    pub fn on_kernel_own(&self, path: &[u8]) -> bool {
+        let own = |e: &Entry| matches!(&e.backing, Backing::Generated(fs) if fs.0.shallow);
+        let entries = self.table.snapshot();
+        !(entries.iter()).any(|e| !e.hidden && e.point != b"/" && within(path, &e.point) && !own(e))
     }
     /// Whether `path` is on a mount that was unmounted and is only held,
     /// which takes no mount.
@@ -5286,7 +5303,8 @@ impl NamespacedFs {
     /// read-only with a file open for writing on it `EBUSY`
     /// (`mnt_hold_writers`), changing none. Then each takes `propagation`,
     /// as [`Self::change_type`] gives it. A mount of a detached tree but
-    /// for its root is `EINVAL` (`anon_ns_root`).
+    /// for its root is `EINVAL` (`anon_ns_root`), and so is one that was
+    /// unmounted.
     pub fn set_attributes(
         &self,
         id: u64,
@@ -5299,7 +5317,8 @@ impl NamespacedFs {
         self.swept();
         self.table.update(|entries| {
             let e = Self::by_id(entries, id).ok_or(Errno::EINVAL)?;
-            if detached(&e.point) && e.parent != e.id() {
+            let unmounted = e.token.unmounted.load(Ordering::SeqCst);
+            if unmounted || detached(&e.point) && e.parent != e.id() {
                 return Err(Errno::EINVAL);
             }
             // The first of the tree that fails is the one that tells.

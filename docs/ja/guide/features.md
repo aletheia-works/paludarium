@@ -1329,6 +1329,28 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   するには最初のユーザー名前空間での `CAP_NET_ADMIN` が要り、なければ `EACCES` です。負の
   `SO_BUSY_POLL` は `EINVAL` です。
 
+- Linux で AF_UNIX のソケットには何もしないオプションは、覚えておいてそのまま返します。
+  `SO_RXQ_OVFL`、`SO_WIFI_STATUS`、`SO_NOFCS`、`SO_RCVMARK`、`SO_RCVPRIORITY`、
+  `SO_MAX_PACING_RATE`、`SO_TXTIME`、`SO_BINDTODEVICE`、`SO_BINDTOIFINDEX`、
+  `SO_PREFER_BUSY_POLL` と `SO_BUF_LOCK` です。`SO_BUF_LOCK` は、`SO_SNDBUF` か
+  `SO_RCVBUF` で大きさを決めたときにも有効になります。`SO_BUSY_POLL_BUDGET` と
+  `SO_CNX_ADVICE` は受け付けますが、読み出せません（`ENOPROTOOPT`）。
+  `SO_PREFER_BUSY_POLL` を有効にすることと `SO_BUSY_POLL_BUDGET` を上げることには、
+  インターネットのソケットでも、最初のユーザー名前空間での `CAP_NET_ADMIN` が要ります。
+  `SO_TXTIME` に単調時計でない時計を使うには、ソケットのネットワーク名前空間に対する
+  `CAP_NET_ADMIN` が、すでにデバイスに結び付いたソケットを結び付け直すには `CAP_NET_RAW` が
+  要ります（なければ `EPERM`）。`SO_SELECT_ERR_QUEUE` を有効にすると、データグラムと
+  パケットのソケットのエラーは `POLLPRI` にもなります。Linux が TCP にだけ許すものは
+  断ります。`SO_ZEROCOPY`、`SO_TXREHASH`、`SO_RESERVE_MEM` は `EOPNOTSUPP`、
+  `SO_DEVMEM_DONTNEED` は `EBADF` です。`SO_REUSEPORT` の組のプログラムは、確かめたうえで
+  断ります（`EINVAL`）。このソケットはどの組にも入らないからです。
+
+- AF_UNIX のソケットの `SO_PEERNAME` は `getpeername` と同じアドレスを返し、それより広い
+  場所は受け付けません（`EINVAL`）。`SO_PEERGROUPS` は、相手のプロセスが待ち受け、接続、
+  または組の作成をしたときの補助グループを返します（相手がなければ `ENODATA`、場所が
+  足りなければ必要な長さとともに `ERANGE`）。`SO_MEMINFO` は、`ss` が示すのと同じ、メモリーの
+  大きさと使用量を、`SO_INCOMING_NAPI_ID` は 0 を返します。
+
 - `SO_RCVTIMEO` と `SO_SNDTIMEO`（と `_NEW` の形）は、Linux と同じく、そのソケットでの
   `recv`、`read`、`send`、`write` が待つ時間を限ります。限りを過ぎると `EAGAIN`、または
   そこまでに動かした分を返し、`MSG_WAITALL` もそこで止まります。0 の `timeval` は

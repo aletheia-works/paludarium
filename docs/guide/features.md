@@ -1546,6 +1546,30 @@ kernel.
   `SO_DEBUG` on needs `CAP_NET_ADMIN` in the first user namespace, and is
   `EACCES` without it. A negative `SO_BUSY_POLL` is `EINVAL`.
 
+- The options that do nothing for an AF_UNIX socket on Linux are kept and
+  given back: `SO_RXQ_OVFL`, `SO_WIFI_STATUS`, `SO_NOFCS`, `SO_RCVMARK`,
+  `SO_RCVPRIORITY`, `SO_MAX_PACING_RATE`, `SO_TXTIME`, `SO_BINDTODEVICE`,
+  `SO_BINDTOIFINDEX`, `SO_PREFER_BUSY_POLL` and `SO_BUF_LOCK`, which a size
+  set by `SO_SNDBUF` or `SO_RCVBUF` turns on too. `SO_BUSY_POLL_BUDGET` and
+  `SO_CNX_ADVICE` are taken and cannot be read (`ENOPROTOOPT`). Turning
+  `SO_PREFER_BUSY_POLL` on and raising `SO_BUSY_POLL_BUDGET` need
+  `CAP_NET_ADMIN` in the first user namespace, on an internet socket too; a
+  clock for `SO_TXTIME` but the monotonic one needs it over the socket's
+  network namespace, and binding a socket to another device than it has
+  needs `CAP_NET_RAW` there (`EPERM`). `SO_SELECT_ERR_QUEUE` makes an error
+  of a datagram or packet socket show as `POLLPRI` too. What Linux gives to
+  TCP alone is refused: `SO_ZEROCOPY`, `SO_TXREHASH` and `SO_RESERVE_MEM`
+  with `EOPNOTSUPP`, and `SO_DEVMEM_DONTNEED` with `EBADF`. The program of a
+  `SO_REUSEPORT` group is checked and then refused (`EINVAL`), as the socket
+  is in none.
+
+- `SO_PEERNAME` of an AF_UNIX socket gives the address `getpeername` does,
+  in no more room than it takes (`EINVAL`); `SO_PEERGROUPS` the
+  supplementary groups that the other end's process had when it listened,
+  connected or made the pair (`ENODATA` for no other end, and `ERANGE`, with
+  the length they take, for too little room); `SO_MEMINFO` the sizes and use
+  of its memory, as `ss` shows them; and `SO_INCOMING_NAPI_ID` 0.
+
 - `SO_RCVTIMEO` and `SO_SNDTIMEO` (and their `_NEW` forms) limit how long a
   blocking `recv`, `read`, `send` or `write` on the socket waits, as on
   Linux: past the limit it gives `EAGAIN`, or what it moved, and

@@ -6762,10 +6762,10 @@ mod stdin_readiness {
         assert_eq!(poll(&mut f, 0), (0, 0, 0));
         assert_eq!(poll(&mut f, 50), (0, 0, 50));
         assert_eq!(select(&mut f), 0);
-        // Closed: readable and hung up, as a pipe whose writer is gone, and
-        // read gives its end.
+        // Closed: hung up, as a pipe whose writer is gone, and read gives its
+        // end.
         f.host.close_stdin();
-        assert_eq!(poll(&mut f, 50), (1, (POLLIN | 0x10) as u16, 0));
+        assert_eq!(poll(&mut f, 50), (1, 0x10, 0));
         assert_eq!(select(&mut f), 1);
         assert_eq!(f.ret(0, &[0, DATA + 256, 16]), 0);
     }
@@ -7004,12 +7004,39 @@ mod stdin_readiness {
         f.host.push_stdin(b"c");
         assert_eq!(epoll_wait(&mut f, edge), 1);
         assert_eq!(f.ret(0, &[0, DATA + 256, 16]), 1);
-        // At its end: EPOLLIN | EPOLLHUP.
+        // At its end: EPOLLHUP.
         f.host.close_stdin();
         assert_eq!(epoll_wait(&mut f, level), 1);
         let mut events = [0u8; 4];
         f.mem.read(GuestAddr(DATA + 512), &mut events).unwrap();
-        assert_eq!(u32::from_le_bytes(events), 1 | 0x10);
+        assert_eq!(u32::from_le_bytes(events), 0x10);
+    }
+    /// A regular file and `/dev/null` have no poll: they are ready for
+    /// reading and writing at once, and no epoll takes them. An output stream
+    /// has room unless its reader is behind (`poll-standard-streams.c`).
+    #[test]
+    fn a_poll_of_a_standard_stream_goes_by_the_file_behind_it() {
+        use paludarium_host::StreamId;
+        let mut f = fixture();
+        let polled = |f: &mut Fixture, fd: u64| {
+            f.mem.write_u64(GuestAddr(DATA), fd | 0xffff << 32).unwrap();
+            f.ret(7, &[DATA, 1, 0]);
+            f.mem.read_u64(GuestAddr(DATA)).unwrap() >> 48
+        };
+        f.host.open_stdin();
+        assert_eq!([0, 1, 2].map(|fd| polled(&mut f, fd)), [0, 0x104, 0x104]);
+        f.host.set_output_full(1, true);
+        assert_eq!([1, 2].map(|fd| polled(&mut f, fd)), [0, 0x104]);
+        let mut f = fixture();
+        f.host.make_null(StreamId::Stdin);
+        f.host.make_regular(StreamId::Stdout);
+        assert_eq!([0, 1].map(|fd| polled(&mut f, fd)), [0x145; 2]);
+        let epoll = f.ret(291, &[0]);
+        f.mem.write_u64(GuestAddr(DATA + 448), 1).unwrap();
+        for fd in [0, 1] {
+            let refused = f.ret(233, &[epoll, 1, fd, DATA + 448]);
+            assert_eq!(refused, Errno::EPERM.to_syscall_return(), "{fd}");
+        }
     }
     /// A pipe and a socket give `POLLRDNORM` with `POLLIN` and `POLLWRNORM`
     /// with `POLLOUT`, and a Unix socket `POLLWRBAND` too, to a poll and to an

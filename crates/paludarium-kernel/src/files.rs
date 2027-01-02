@@ -14406,18 +14406,28 @@ impl FileHandle for StandardFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
-    /// For epoll: standard input is readable as `poll` finds it, and hung
-    /// up as well at its end; the output streams are writable. A host stream
-    /// has no generation of its own, so the input's counts each time it
-    /// becomes ready, and an edge-triggered interest sees that.
+    /// A regular file, a directory or a device such as `/dev/null` behind the
+    /// stream has no poll. Standard input is readable with bytes to read, and
+    /// at its end readable and hung up, as a terminal whose other side is
+    /// gone, or as a pipe only hung up (`pipe_poll`); where the host cannot
+    /// tell, always readable. The output streams are writable unless the host
+    /// says that they are full. A host stream has no generation of its own, so
+    /// the input's counts each time it becomes ready, and an edge-triggered
+    /// interest sees that.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
+        use paludarium_host::StdinState;
+        if self.positioned() {
+            return Err(Errno::EPERM);
+        }
         if self.channel != 0 {
-            return Ok((crate::events::ROOM, 0, 0));
+            let full = self.host.output_writable(self.channel) == Some(false);
+            return Ok((if full { 0 } else { crate::events::ROOM }, 0, 0));
         }
         let mask = match self.host.stdin_state() {
-            Some(paludarium_host::StdinState::Waiting) => 0,
-            Some(paludarium_host::StdinState::Ended) => crate::events::INPUT | 0x10,
-            _ => crate::events::INPUT,
+            Some(StdinState::Waiting) => 0,
+            Some(StdinState::Ended) if self.kind() == 0o010_000 => 0x10,
+            Some(StdinState::Ended | StdinState::Last) => crate::events::INPUT | 0x10,
+            Some(StdinState::Readable) | None => crate::events::INPUT,
         };
         let ready = mask != 0;
         if ready && !self.was_ready.swap(true, Ordering::SeqCst) {

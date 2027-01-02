@@ -1463,6 +1463,7 @@ mod linux {
         // Makes a network namespace with its loopback up (CAP_SYS_ADMIN,
         // CAP_NET_ADMIN).
         poll_normal_bits => ("poll-normal-bits", "poll-normal-bits", root),
+        poll_standard_streams => ("poll-standard-streams", "process"),
         // Asks as other users and mounts file systems.
         proc_access => ("proc-access", "proc-access", root),
         // An ended task's directories are root's.

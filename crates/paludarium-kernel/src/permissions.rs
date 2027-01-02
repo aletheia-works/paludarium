@@ -642,7 +642,7 @@ fn may_follow_to(
             return Ok(());
         };
         if target.first() == Some(&b'/') {
-            path = Route::from_root(files.root()).followed_by(&target);
+            path = files.root_place().followed_by(&target);
         } else {
             let at = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
             path = path.prefix(at).followed_by(&target);
@@ -739,7 +739,7 @@ fn walk(
     let climbs = up.is_some();
     let (start, raw) = match jumped {
         Some(at) => (Route::from_root(&raw[..at]), &raw[at..]),
-        None if raw.first() == Some(&b'/') => (Route::from_root(files.root()), raw),
+        None if raw.first() == Some(&b'/') => (files.root_place(), raw),
         None => (files.path(dir, b".".to_vec())?, raw),
     };
     // `/proc`'s own directories have no place in the file system.
@@ -772,7 +772,7 @@ pub(crate) fn walk_on(
             .map(<[u8]>::to_vec)
             .collect()
     };
-    let root = Route::from_root(files.root());
+    let root = files.root_place();
     let mut place = start;
     let led_to = |path: &[u8]| {
         let names = components(path);

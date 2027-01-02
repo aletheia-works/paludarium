@@ -630,10 +630,11 @@ fn notify_child(
     c
 }
 
-/// Waits until the thread `flag` is of blocks in a wait of the host.
-fn until_blocked(flag: &std::sync::atomic::AtomicBool) {
+/// Waits until the thread `flag` is of blocks in a wait of the host: one
+/// that woke and has not gone on yet still shows asleep, but does not wait.
+fn until_blocked(flag: &paludarium_host::blocked::Flag) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+    while !flag.waits() {
         assert!(std::time::Instant::now() < deadline, "never blocked");
         std::thread::yield_now();
     }

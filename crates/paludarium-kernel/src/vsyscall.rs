@@ -266,22 +266,23 @@ impl Kernel {
         mem: &AddressSpace,
         bad: Option<u64>,
     ) -> Next {
-        // SEGV_MAPERR, with the error code of a user write.
-        let (code, addr, trap, error) = match bad {
-            Some(addr) => (1, addr, 14, 6),
-            None => (signals::SI_KERNEL, 0, 0, 0),
+        let segv = |code| signals::PendingSignal {
+            synchronous: true,
+            ..signals::PendingSignal::thread(signal::SIGSEGV, code)
         };
-        signals::queue(
-            &mut thread.state,
-            signals::PendingSignal {
-                target: signals::PendingTarget::Thread,
-                addr,
-                trap,
-                error,
-                synchronous: true,
-                ..signals::PendingSignal::thread(signal::SIGSEGV, code)
-            },
-        );
+        match bad {
+            // SEGV_MAPERR, with the error code of a user write.
+            Some(addr) => signals::queue_fault(
+                &mut thread.state,
+                signals::PendingSignal {
+                    addr,
+                    trap: 14,
+                    error: 6,
+                    ..segv(1)
+                },
+            ),
+            None => signals::queue(&mut thread.state, segv(signals::SI_KERNEL)),
+        }
         self.vsyscall_done(thread, mem)
     }
 }

@@ -3423,6 +3423,10 @@ const SO_PROTOCOL: u32 = 38;
 const SO_DOMAIN: u32 = 39;
 const SO_PEEK_OFF: u32 = 42;
 const SO_BUSY_POLL: u32 = 46;
+/// `SO_RCVMARK` and `SO_RCVPRIORITY`, which give nothing of what an AF_UNIX
+/// socket receives.
+const SO_RCVMARK: u32 = 75;
+const SO_RCVPRIORITY: u32 = 82;
 const SO_INCOMING_CPU: u32 = 49;
 /// `SO_ATTACH_FILTER`, a classic filter, and `SO_GET_FILTER`, which gets
 /// it: one number, set and got.
@@ -3456,6 +3460,8 @@ struct Options {
     send_buffer: i32,
     receive_buffer: i32,
     mark: i32,
+    receive_mark: bool,
+    receive_priority: bool,
     busy_poll: i32,
     incoming_cpu: i32,
     receive_timeout: Timeout,
@@ -3584,6 +3590,8 @@ impl Default for Options {
             send_buffer: DEFAULT_BUFFER,
             receive_buffer: DEFAULT_BUFFER,
             mark: 0,
+            receive_mark: false,
+            receive_priority: false,
             busy_poll: 0,
             incoming_cpu: -1,
             receive_timeout: Timeout::Forever,
@@ -3720,6 +3728,8 @@ fn set_option_on(
         SO_NO_CHECK => options.no_check = on,
         SO_PRIORITY => options.priority = value,
         SO_MARK => options.mark = value,
+        SO_RCVMARK => options.receive_mark = on,
+        SO_RCVPRIORITY => options.receive_priority = on,
         SO_BUSY_POLL => options.busy_poll = value,
         SO_INCOMING_CPU => options.incoming_cpu = value,
         SO_RCVLOWAT => options.receive_low_water = if value < 0 { i32::MAX } else { value.max(1) },
@@ -4030,6 +4040,8 @@ fn get_option_on(
         SO_RCVTIMEO | SO_RCVTIMEO_NEW => options.receive_timeout.timeval().to_vec(),
         SO_SNDTIMEO | SO_SNDTIMEO_NEW => options.send_timeout.timeval().to_vec(),
         SO_MARK => int(options.mark),
+        SO_RCVMARK => int(options.receive_mark.into()),
+        SO_RCVPRIORITY => int(options.receive_priority.into()),
         SO_PEEK_OFF => int(socket.lock_sides()[socket.side].peek_offset),
         SO_BUSY_POLL => int(options.busy_poll),
         SO_INCOMING_CPU => int(options.incoming_cpu),

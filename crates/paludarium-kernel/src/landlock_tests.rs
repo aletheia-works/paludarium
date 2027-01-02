@@ -2213,6 +2213,77 @@ fn an_open_by_a_descriptors_link_asks_for_its_file() {
     }
 }
 
+/// An open by a link of a process's directory, or by a symbolic link to one, asks
+/// for the file it leads to, and for no right on the link: one in no hierarchy
+/// opens without a rule, and a rule on `/proc` takes nothing from the file's.
+#[test]
+fn an_open_by_a_link_of_proc_asks_for_no_right_on_the_link() {
+    const PIPE: u64 = 22;
+    const MEMFD: u64 = 319;
+    const ELOOP: i64 = -40;
+    const NOFOLLOW: u64 = 0o400000;
+    const OPENAT: u64 = 257;
+    const O_EMPTYPATH: u64 = 0o400_000_000;
+    for (rule, allowed) in [("/a", 0), ("/b", EACCES), ("/proc", EACCES), ("", EACCES)] {
+        for links in [false, true] {
+            let mut e = Env::new();
+            for dir in ["/a", "/b"] {
+                assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+            }
+            e.make("/a/f");
+            let fd = e.on(OPEN, "/a/f", [O_PATH, 0]);
+            assert_eq!(e.on(CHDIR, "/a", [0, 0]), 0);
+            let ends = e.put(3, "        ");
+            assert_eq!(e.call(PIPE, [ends, 0, 0, 0, 0]), 0);
+            let mut end = [0; 4];
+            e.m.read(GuestAddr(ends), &mut end).unwrap();
+            let pipe = u32::from_le_bytes(end);
+            let memfd = e.on(MEMFD, "m", [0, 0]);
+            let by_fd = format!("/proc/self/fd/{fd}");
+            assert_eq!(e.two(SYMLINK, &by_fd, "/b/s"), 0);
+            const ALL: u64 = WHOLE | 1 << 3;
+            let ruleset = e.ruleset(&[ALL]);
+            if !rule.is_empty() {
+                assert_eq!(e.beneath(ruleset, rule, ALL), 0);
+            }
+            if links {
+                // It lets nothing be written.
+                assert_eq!(e.beneath(ruleset, "/proc", READ), 0);
+            }
+            e.enforce(ruleset);
+            let what = format!("rule on {rule}, on the links {links}");
+            const DUP2: u64 = 33;
+            assert_eq!(e.call(DUP2, [fd as u64, 0, 0, 0, 0]), 0);
+            for link in [&by_fd, &format!("/dev/fd/{fd}"), "/dev/stdin", "/b/s"] {
+                assert_eq!(e.open(link, 0).min(0), allowed, "{what}: {link}");
+                assert_eq!(e.open(link, 0o1001).min(0), allowed, "{what}: {link}");
+                let again = e.on(OPEN, link, [1, 0]);
+                assert_eq!(again.min(0), allowed, "{what}: {link}");
+                if again >= 0 {
+                    let cut = e.call(FTRUNCATE, [again as u64, 0, 0, 0, 0]);
+                    assert_eq!(cut, 0, "{what}: {link}");
+                }
+                assert_eq!(e.open(link, NOFOLLOW), ELOOP, "{what}: {link}");
+            }
+            assert_eq!(e.open("/proc/self/cwd", 0).min(0), allowed, "{what}");
+            let empty = e.put(0, "");
+            let got = e.call(OPENAT, [fd as u64, empty, O_EMPTYPATH, 0, 0]);
+            assert_eq!(got.min(0), allowed, "{what}: no path");
+            // One may not be cut, which no rule is asked for.
+            let by_pipe = format!("/proc/self/fd/{pipe}");
+            let again = e.on(OPEN, &by_pipe, [2, 0]) as u64;
+            assert_eq!(e.call(FTRUNCATE, [again, 0, 0, 0, 0]), -22, "{what}");
+            for link in [
+                by_pipe.clone(),
+                format!("/dev/fd/{memfd}"),
+                "/proc/self/ns/uts".to_string(),
+            ] {
+                assert!(e.open(&link, 0) >= 0, "{what}: {link}");
+            }
+        }
+    }
+}
+
 /// The open file has no more rights than its file had at the open.
 #[test]
 fn a_file_opened_by_a_link_keeps_its_own_rights() {
@@ -2562,9 +2633,9 @@ fn a_file_of_a_process_that_left_is_in_its_copy() {
     }
 }
 
-/// The check of a link's file only takes away: what the check of the path alone
-/// refuses is refused with the same error, and what it lets through is open with
-/// no more rights, or refused.
+/// The check of a link's file lets through what the check of the link alone
+/// refuses only where a rule reaches the file, or the file is in no hierarchy;
+/// and what that one lets through is open with no more rights, or refused.
 #[test]
 fn the_check_of_a_links_file_lets_nothing_more_through() {
     const MKNOD: u64 = 133;
@@ -2572,7 +2643,7 @@ fn the_check_of_a_links_file_lets_nothing_more_through() {
     const MEMFD: u64 = 319;
     const ALL: u64 = WHOLE | 1 << 3;
     const ETXTBSY: i64 = -26;
-    let (mut kept, mut fewer) = (0, 0);
+    let (mut kept, mut fewer, mut more) = (0, 0, 0);
     // `ruled`: a rule reaches the file where it is now.
     let mut both = |e: &mut Env, what: &str, ruled: bool, call: &mut dyn FnMut(&mut Env) -> i64| {
         // Each on its own descriptor, and what that may do then.
@@ -2593,6 +2664,12 @@ fn the_check_of_a_links_file_lets_nothing_more_through() {
         if path.0 == ETXTBSY && file.0 == EACCES {
             // An open to read empties the file only once it is open.
             assert!(what.ends_with(", 1000") && !ruled, "{what}");
+        } else if path.0 == EACCES && file.0 == 0 {
+            assert!(ruled, "{what}");
+            more += 1;
+        } else if path.0 == EACCES {
+            // Or the open itself refuses it, which is told first.
+            assert!(!ruled || file.0 != EACCES, "{what}");
         } else if path.0 < 0 {
             assert_eq!(file, path, "{what}");
         } else if file.0 == 0 {
@@ -2702,7 +2779,10 @@ fn the_check_of_a_links_file_lets_nothing_more_through() {
             }
         }
     }
-    assert!(kept > 1000 && fewer > 500, "{kept} {fewer}");
+    assert!(
+        kept > 1000 && fewer > 500 && more > 500,
+        "{kept} {fewer} {more}"
+    );
 }
 
 const NEW_MOUNTS: [u64; 5] = [0x20000, 0, 0, 0, 0];

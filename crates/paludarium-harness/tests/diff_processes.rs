@@ -1795,6 +1795,8 @@ mod linux {
         processes_landlock_first_name => ("landlock-first-name", "landlock-first-name", root),
         // Mounts file systems, as root.
         processes_landlock_links => ("landlock-links", "landlock-links", root),
+        // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
+        processes_landlock_links_of_proc => ("landlock-links-of-proc", "landlock-links-of-proc", root),
         // LANDLOCK_PERMISSION_NAMESPACE_USE (Landlock's ABI version 12). Makes
         // namespaces, as root.
         processes_landlock_namespaces => ("landlock-namespaces", "landlock-latest", root, latest),

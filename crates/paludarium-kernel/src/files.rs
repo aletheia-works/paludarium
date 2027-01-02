@@ -13276,19 +13276,20 @@ pub(crate) fn sync_file_range_open(
 }
 /// `do_ftruncate`.
 pub(crate) fn ftruncate_open(c: &mut Context<'_>, d: &Descriptor, len: u64) -> Result<u64, Errno> {
-    // An append-only file is not truncated (EPERM), after the description's
-    // EINVAL, before Landlock's right.
-    if d.file.opened_to_write()
+    // After EINVAL for the size, a description not open for writing and a file
+    // that is not a regular one: an append-only file is not truncated (EPERM),
+    // then Landlock's right kept from the open (`hook_file_truncate`).
+    if i64::try_from(len).is_ok()
+        && d.file.opened_to_write()
         && let Ok(stat) = d.file.stat()
         && stat.mode & 0o170000 == 0o100000
-        && attributes::append_only(&stat)
     {
-        return Err(Errno::EPERM);
-    }
-    // Landlock's right kept from the open (`hook_file_truncate`), for a
-    // description open for writing.
-    if d.file.opened_to_write() && d.landlock & crate::landlock::TRUNCATE == 0 {
-        return Err(Errno::EACCES);
+        if attributes::append_only(&stat) {
+            return Err(Errno::EPERM);
+        }
+        if d.landlock & crate::landlock::TRUNCATE == 0 {
+            return Err(Errno::EACCES);
+        }
     }
     let cut = truncate_to(c, &d.file, len, true)?;
     if let Some(told) = d.told.as_ref().filter(|_| in_proc(&d.path)) {
@@ -15469,6 +15470,7 @@ pub(crate) fn open_with(
     };
     REOPENED.set(None);
     LINKED.set(None);
+    LINK_REFUSED.set(None);
     // An open that may make the file, by a symbolic link into `/proc` or
     // `/dev`: the rest of the open takes the path the walk reached.
     let (reached, makes) = if resolve == 0 && intent.create && shown.is_none() {
@@ -15656,12 +15658,18 @@ pub(crate) fn open_with(
             if flags & (O_PATH | O_DIRECT) == O_DIRECT && !direct_io(&*opened.0, &opened.1, true) {
                 return Err(Errno::EINVAL);
             }
-            let landlock = match landlock {
-                Some(rights) => rights,
-                None => landlock_after_open(c, named_or_made, flags)?,
+            // Of the file a link of a process's directory led to, or else what
+            // was asked for by the path.
+            let landlock = match (LINKED.take(), landlock) {
+                (Some(rights), _) => rights,
+                (None, asked) => {
+                    link_itself()?;
+                    match asked {
+                        Some(rights) => rights,
+                        None => landlock_after_open(c, named_or_made, flags)?,
+                    }
+                }
             };
-            // Those of the link's file too.
-            let landlock = landlock & LINKED.take().unwrap_or(u64::MAX);
             if crate::fanotify::answers(c, pending)? {
                 opened.0.notify_event(crate::inotify::OPEN);
             }
@@ -15684,6 +15692,7 @@ pub(crate) fn open_with(
     }
     crate::proc_mounts::end_own_paths();
     // Taken after a failed open too, which keeps no mount in use.
+    LINK_REFUSED.set(None);
     let reopened = REOPENED.take();
     let opened = opened.and_then(|((file, path), landlock)| {
         // An open by a descriptor's link is at the place that descriptor
@@ -18012,6 +18021,9 @@ thread_local! {
     /// The rights that Landlock's rules give the running open on the file which
     /// a link of a process's directory led it to ([`landlock_linked`]).
     static LINKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Why Landlock's rules refuse the running open the link of a process's
+    /// directory that it comes to ([`landlock_before_open`]).
+    static LINK_REFUSED: std::cell::Cell<Option<Errno>> = const { std::cell::Cell::new(None) };
 }
 /// Whether an open of `p` with `flags` gives the file there, and not one that
 /// a link of a process's directory leads to.
@@ -18440,6 +18452,7 @@ fn reopened_descriptor(
         .and_then(|v| v.downcast_ref::<crate::memfd::Memfd>())
     {
         may_open_linked(c, &memfd.stat()?, flags)?;
+        LINKED.set(Some(crate::landlock::FS));
         // An open for writing counts as a writer, as through
         // `do_dentry_open`, unlike `memfd_create`'s own descriptor.
         let (device, key) = (crate::memfd::device(memfd), memfd.key());
@@ -18474,6 +18487,7 @@ fn reopened_descriptor(
     if let Some(directory) = gone_directory(&d)
         && let Some(opened) = open_gone(c, &directory, flags)
     {
+        link_itself()?;
         return opened.map(|file| (file, d.path));
     }
     // The link leads to the namespace's file, not to the link in `ns` it
@@ -18526,6 +18540,7 @@ fn reopened_descriptor(
         return Err(Errno(30)); // EROFS
     }
     if let Some(held) = left {
+        link_itself()?;
         let file = tasks::reopened(c, &d.file, held.entry, flags, stat)?;
         return Ok((file, d.path));
     }
@@ -18739,6 +18754,9 @@ fn landlock_stat(c: &Context<'_>, path: &Route) -> Option<FileStat> {
 /// directory, in which case the open's own check waits for the file
 /// (`None`, [`landlock_after_open`]). A path that ends in no name (`.`),
 /// not `named`, makes none. `O_PATH` checks nothing.
+///
+/// A link of a process's directory is asked for as its file is found
+/// ([`landlock_linked`]): a refusal of the link is kept for [`link_itself`].
 fn landlock_before_open(
     c: &Context<'_>,
     p: &Route,
@@ -18748,7 +18766,26 @@ fn landlock_before_open(
     if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
         return Ok(Some(crate::landlock::FS));
     }
-    landlock_before_open_at(c, &past_links(c, p, flags), flags, named, LANDLOCK_LINKS)
+    let p = past_links(c, p, flags);
+    let asked = landlock_before_open_at(c, &p, flags, named, LANDLOCK_LINKS);
+    let by_link = || {
+        landlock_asks(c, flags)
+            && crate::permissions::OpenIntent::of(flags).may_follow()
+            && p.normalized()
+                .is_ok_and(|p| in_proc(&p) && crate::proc::leads_out(&p))
+    };
+    match asked {
+        Err(refused) if by_link() => {
+            LINK_REFUSED.set(Some(refused));
+            Ok(Some(crate::landlock::FS))
+        }
+        asked => asked,
+    }
+}
+/// What Landlock's rules say of the link of a process's directory that the
+/// running open came by, where nothing tells more of the file it leads to.
+fn link_itself() -> Result<(), Errno> {
+    LINK_REFUSED.get().map_or(Ok(()), Err)
 }
 /// Where an open of `p` with `flags` goes on past the links into `/proc` and
 /// `/dev` on its way ([`linked_generated_path`]): `p` itself where none is, and
@@ -18758,7 +18795,7 @@ fn past_links(c: &Context<'_>, p: &Route, flags: u32) -> Route {
     // The open's own walk goes into the file systems it comes to.
     let view = crate::proc_mounts::current();
     crate::proc_mounts::viewing(view, || linked_generated_path(c, p.clone(), follow))
-        .unwrap_or_else(|_| p.clone())
+        .map_or_else(|_| p.clone(), |p| dev_followed(&p, follow))
 }
 /// As many links as a walk follows (`MAXSYMLINKS`); past them the open itself
 /// refuses.
@@ -18837,6 +18874,8 @@ fn landlock_before_open_at(
     match found {
         // O_CREAT | O_EXCL on a file that is there is EEXIST first.
         Some(_) if intent.makes_only() => Ok(None),
+        // A link that is not followed is ELOOP first.
+        Some(stat) if !follow && stat.mode & 0o170000 == 0o120000 => Ok(None),
         Some(stat) => {
             let (read, write) = (
                 paludarium_host::fs::lets_read(flags),
@@ -18958,7 +18997,8 @@ thread_local! {
 /// whose own open tells its errors first and changes nothing:
 /// `rights` gives those on the file of an open to read and to write, which the
 /// open's description keeps no more than, or none where nothing tells for certain
-/// where the file is: the check of the link's own path is all there is then. Where
+/// where the file is: what the rules say of the link decides then
+/// ([`link_itself`]). Where
 /// they are too few, what the open itself refuses is told first, in Linux's order:
 /// a directory to write (`EISDIR`), and what `mount` has of a file's mount and
 /// `running` of a program that runs from it.
@@ -18973,7 +19013,7 @@ fn landlock_linked(
     let kind = stat.mode & 0o170000;
     let empties = flags & 0o1000 != 0 && kind == 0o100000;
     let Some(rights) = rights((paludarium_host::fs::lets_read(flags), writes)) else {
-        return Ok(());
+        return link_itself();
     };
     if let Ok(rights) = rights
         && (!empties || rights & crate::landlock::TRUNCATE != 0)
@@ -19006,6 +19046,10 @@ fn landlock_reopened(
     flags: u32,
 ) -> Result<(), Errno> {
     if !landlock_asks(c, flags) {
+        return Ok(());
+    }
+    if d.path.is_empty() && !crate::mqueue::is_queue(&*d.file) {
+        LINKED.set(Some(crate::landlock::FS));
         return Ok(());
     }
     let mount = || crate::permissions::want_write_opened(c.files, d).map(drop);
@@ -22124,6 +22168,8 @@ fn opened_namespace(
         crate::permissions::permission(creds, &stat, open_mask(flags))?;
         attributes::may_open(creds, &stat, flags)?;
     }
+    // It is in no hierarchy, whatever link or mount led to it.
+    LINKED.set(Some(crate::landlock::FS));
     Ok(crate::namespaces::NamespaceFile::new(namespace, flags))
 }
 /// What an open with `flags` asks of a file's mode: to read, to write, or

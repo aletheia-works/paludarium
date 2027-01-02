@@ -10809,7 +10809,10 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `TCP_CM_INQ` message with the bytes left to read, and one more for the
     other side's end), `TCP_CONGESTION` (`cubic`, the default, or `reno`;
     another name is `ENOENT`), `TCP_CC_INFO` and `TCP_ULP` (which read as
-    nothing, and no protocol can be set, `ENOENT`), `SO_MAX_PACING_RATE`,
+    nothing, and no protocol can be set, `ENOENT`), `TCP_FASTOPEN` and
+    `TCP_FASTOPEN_CONNECT` (and a send with `MSG_FASTOPEN` connects first;
+    as with Linux's default `tcp_fastopen`, no listener gives a cookie, so no
+    data goes with a SYN), `SO_MAX_PACING_RATE`,
     `SO_BUF_LOCK`, `SO_NO_CHECK`, `TCP_INFO` (read only), `UDP_CORK`, `UDP_SEGMENT`, `UDP_GRO`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
     `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVOPTS` (whose options no
     packet here carries, so it adds no message, as `IP_RETOPTS` and

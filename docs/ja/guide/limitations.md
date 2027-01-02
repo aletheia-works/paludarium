@@ -122,6 +122,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ページを示します。ヒュージページもプロテクションキーも
   ないので、`THPeligible` はいつも 0 で、`ProtectionKey` はありません。
   `write` で埋めたホストのファイルのページはクリーンです（下の「`write` で埋めたページ」）。
+  `FALLOC_FL_PUNCH_HOLE` や `MADV_REMOVE` がファイルから取り除いたページは、ゼロのページとして
+  数え続けます。Linux は、次に触るまでそのエントリーを取り除きます。
 - **ヒュージページ**：hugetlbfs のプールは空で、増やせません。`/proc/sys/vm/nr_hugepages`
   （書き込む先）も `/sys/kernel/mm/hugepages` もなく、`sysfs` は `hugetlbfs` を並べますが
   マウントはできません（`ENODEV`）。1 GiB のページの `MAP_HUGETLB` と `SHM_HUGETLB` は
@@ -1319,15 +1321,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   延長はありません。それなしでビルドした Linux と同じく、`RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` は
   `EINVAL`、`rseq_slice_yield` は `ENOSYS` です。
 - **保護キー**：仮想 CPU には保護キーがありません（`CPUID` は PKU を報告しません）。そのため
-  `pkey_alloc` は、そういう CPU での Linux と同じく `ENOSPC` を返し、プログラムは保護キーなしで
+  `pkey_alloc` は、そういう CPU での Linux と同じく `EINVAL` を返し、プログラムは保護キーなしで
   続けます。`RDPKRU` と `WRPKRU` は、そういう CPU と同じく `SIGILL` でプログラムを止めます。
 - **セグメントレジスタの一部**：`lfs`、`lgs`、`lss`、`lar`、`lsl`、`verr`、`verw` は
   `SIGILL` でプログラムを止めます。CPU は 64 ビットモードでしか動かないので、互換モードの
   セグメント（`__USER32_CS` や、Linux が 64 ビットにしない `modify_ldt` のコードセグメント）
   への far の `jmp`、`call`、`ret` は、Linux ならそこで 32 ビットのコードを実行するところを、
   移る命令で `SIGILL` になります。`cs` がそれである `rt_sigreturn` のフレームは不正な
-  フレームです。命令ポインターが `vsyscall` のページにあるフレームも、不正なフレームとして
-  扱います。そこへ戻ったときに Linux が何をするかは測っていません。命令ポインターがほかの、
+  フレームです。命令ポインターが
   ユーザー空間より上にあるフレームは戻しますが、その浮動小数点の状態が読めない場合と、`cs` か、厳密に戻すと
   フレームが言う `ss` が読み込めない場合は、フレームのレジスターをどれも戻しません。これは
   Linux と比べていません。フレームを戻せないときに

@@ -3172,7 +3172,8 @@ fn new_lock(c: &Context<'_>, flags: u64, len: u64) -> Result<Option<paludarium_m
 
 fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (addr, len, prot, flags, fd, offset) = (a[0], a[1], a[2], a[3], a[4] as i32, a[5]);
-    let Some(prot) = Prot::from_bits(prot) else {
+    // What else it holds is not looked at (`calc_vm_prot_bits`).
+    let Some(prot) = Prot::from_bits(prot & 7) else {
         return err(Errno::EINVAL);
     };
     if offset & 4095 != 0 {
@@ -3239,7 +3240,8 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     } else {
         &[MAP_SHARED, MAP_PRIVATE, MAP_DROPPABLE]
     };
-    if len == 0 || ((huge.is_none() || huge_file) && !kinds.contains(&(flags & MAP_TYPE))) {
+    let unknown_kind = (huge.is_none() || huge_file) && !kinds.contains(&(flags & MAP_TYPE));
+    if len == 0 || huge_file && unknown_kind {
         return err(Errno::EINVAL);
     }
     // `do_mmap` makes no mapping in a space of more VMAs than
@@ -3392,6 +3394,18 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         Ok(lock) => lock,
         Err(e) => return err(e),
     };
+    // None of the types, which `do_mmap` finds once it has looked whether the
+    // file's mapping ends within the largest file.
+    if unknown_kind {
+        let ends = match &descriptor {
+            Some(d) => check_mappable(d.file.as_ref(), prot, flags, offset, len, noexec),
+            None => Ok(()),
+        };
+        return err(match ends {
+            Err(Errno::EOVERFLOW) => Errno::EOVERFLOW,
+            _ => Errno::EINVAL,
+        });
+    }
     // The file as it was opened: /dev/zero, which maps anonymous memory,
     // has its checks too.
     if let Some(d) = &descriptor
@@ -4768,15 +4782,11 @@ fn mprotect_with_key(c: &mut Context<'_>, a: [u64; 6], allocated: bool) -> Outco
     }
 }
 
-/// `pkey_alloc(flags, access_rights)`: `EINVAL` for a flag (none exists) or
-/// rights other than `PKEY_DISABLE_ACCESS` and `PKEY_DISABLE_WRITE`, else
-/// `ENOSPC`, as Linux on a CPU without protection keys has none to give.
-fn sys_pkey_alloc(_: &mut Context<'_>, a: [u64; 6]) -> Outcome {
-    const PKEY_ACCESS_MASK: u64 = 1 | 2;
-    if a[0] != 0 || a[1] & !PKEY_ACCESS_MASK != 0 {
-        return err(Errno::EINVAL);
-    }
-    err(Errno::ENOSPC)
+/// `pkey_alloc(flags, access_rights)`: `EINVAL` whatever its arguments, as
+/// Linux on a CPU without protection keys, which has a key to give but no
+/// register for its rights (`arch_set_user_pkey_access`).
+fn sys_pkey_alloc(_: &mut Context<'_>, _: [u64; 6]) -> Outcome {
+    err(Errno::EINVAL)
 }
 
 /// `pkey_free(pkey)`: `EINVAL`, as no key is allocated (see
@@ -5154,6 +5164,11 @@ fn sys_mseal(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 /// `munmap(addr, len)`; the `userfaultfd`s that registered some of the
 /// range are told once it is unmapped (`UFFD_EVENT_UNMAP`).
 fn sys_munmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
+    // A range that reaches past user space (`do_vmi_munmap`).
+    const TASK_SIZE: u64 = 0x7fff_ffff_f000;
+    if TASK_SIZE.checked_sub(a[0]).is_none_or(|room| a[1] > room) {
+        return err(Errno::EINVAL);
+    }
     let mut events = crate::userfaultfd::Events::default();
     if let Some(end) = a[0].checked_add(a[1].wrapping_add(4095) & !4095) {
         crate::userfaultfd::unmap(&c.mem.view(), a[0], end, &mut events);
@@ -5945,7 +5960,8 @@ fn affinity_target(
 /// mask, a whole number of 64-bit words.
 fn sys_sched_getaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (pid, len) = (a[0] as u32 as i32, a[1] as u32);
-    if (len as usize) * 8 < crate::cpus::possible(c.host) || len % 8 != 0 {
+    // The bits of it are an `unsigned int`, as the length is.
+    if (len.wrapping_mul(8) as usize) < crate::cpus::possible(c.host) || len % 8 != 0 {
         return err(Errno::EINVAL);
     }
     let (tid, other) = match affinity_target(c, pid) {
@@ -5986,15 +6002,23 @@ fn sys_sched_setaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let words = bytes.as_chunks::<8>().0.iter();
     let mut mask = Set::of(words.map(|word| u64::from_le_bytes(*word)).collect());
     mask.keep(&Set::first(possible(c.host)));
-    // The mask is read first (EFAULT), then the thread found (ESRCH), and
-    // only then is an empty mask refused (EINVAL), as in Linux.
+    // The mask is read first (EFAULT), then the thread found (ESRCH) and the
+    // caller let change it (EPERM), and only then is an empty mask refused
+    // (EINVAL), as in Linux.
     let (tid, other) = match affinity_target(c, pid) {
         Ok(target) => target,
         Err(e) => return err(e),
     };
+    let group = other.as_deref().unwrap_or(c.group);
+    if (tid, &raw const *group) != (c.tid, &raw const *c.group) {
+        let pid = if other.is_some() { tid } else { c.process.pid };
+        let found = group.task_ids(pid, tid);
+        if !c.process.credentials.task_ids().may_set_priority(&found) {
+            return err(Errno::EPERM);
+        }
+    }
     // dl_task_check_affinity: a deadline thread keeps every CPU (EBUSY),
     // unless `kernel.sched_rt_runtime_us` is -1.
-    let group = other.as_deref().unwrap_or(c.group);
     let online = online(c.host);
     if group.sched(tid).deadline_policy()
         && !online.within(&mask)

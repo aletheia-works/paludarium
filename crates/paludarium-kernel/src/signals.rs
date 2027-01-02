@@ -603,14 +603,18 @@ pub(crate) struct LastFault {
     /// That of the last page fault among them.
     pub address: u64,
 }
-/// [`queue`], of the signal of an exception of the thread's own code, which
-/// is its last one from then on, whether the signal is taken or not.
-pub(crate) fn queue_fault(process: &mut ThreadState, signal: PendingSignal) {
+/// Keeps the exception of the thread's own code that `signal` is of as its
+/// last one, whether the signal is taken or not.
+pub(crate) fn note_fault(process: &mut ThreadState, signal: &PendingSignal) {
     let last = &mut process.last_fault;
     (last.trap, last.error) = (signal.trap, signal.error);
     if signal.trap == 14 {
         last.address = signal.addr;
     }
+}
+/// [`queue`], of such a signal ([`note_fault`]).
+pub(crate) fn queue_fault(process: &mut ThreadState, signal: PendingSignal) {
+    note_fault(process, &signal);
     queue(process, signal);
 }
 pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
@@ -1055,7 +1059,7 @@ pub(crate) fn install(
 /// through. A floating-point state that cannot be read leaves the frame's
 /// registers restored, unless the return to them would fault on its cs or
 /// ss, or its instruction pointer is above user space. A frame with such
-/// an instruction pointer (not in the `vsyscall` page) is restored
+/// an instruction pointer is restored
 /// otherwise, and the return to it is the fault of a fetch; with a cs or
 /// an ss that does not load it is one that cannot be restored. A call
 /// that fails gives 0, as the frame of SIGSEGV's handler then shows.
@@ -1118,17 +1122,13 @@ fn restore_read(
     restored.rip = GuestAddr(get(b, SC + 128));
     // An instruction pointer above user space is restored, as Linux does:
     // the return to it is the fault of a fetch there, which the signals that
-    // wait come before. Not one in the `vsyscall` page, whose entries would
-    // run, and not where the segments do not load or the floating-point
+    // wait come before, and which runs an entry of the `vsyscall` page
+    // ([`crate::vsyscall`]). Not where the segments do not load or the floating-point
     // state cannot be read, which were not compared with Linux: those frames
     // cannot be restored. Any stack pointer is restored: an instruction that
     // uses it faults as at any other time, and so does the frame of a signal
     // put below it ([`install`]).
-    let rip = restored.rip.0;
-    if (crate::vsyscall::START..crate::vsyscall::END).contains(&rip) {
-        return Err(());
-    }
-    let fetch_faults = rip >= USER_ADDRESS_LIMIT;
+    let fetch_faults = restored.rip.0 >= USER_ADDRESS_LIMIT;
     let selectors = get(b, SC + 144);
     let cs = selectors as u16 | 3;
     let mut ss = (selectors >> 48) as u16 | 3;

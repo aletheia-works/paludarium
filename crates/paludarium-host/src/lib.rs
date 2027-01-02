@@ -171,7 +171,8 @@ pub mod blocked {
         /// shows asleep between two parts of one.
         #[must_use]
         pub fn waits(&self) -> bool {
-            self.set.load(Ordering::SeqCst) && !self.between.load(Ordering::SeqCst)
+            // `between` first, which the thread clears last as it wakes.
+            !self.between.load(Ordering::SeqCst) && self.set.load(Ordering::SeqCst)
         }
     }
     impl core::ops::Deref for Flag {

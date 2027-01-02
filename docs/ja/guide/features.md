@@ -3690,7 +3690,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `pivot_root(".", ".")` は古いルートを新しいルートの上に重ね、それを
   `umount2(".", MNT_DETACH)` で外せます。
   開いたファイルは、移動のときと同じく、開いたときのマウントと一緒に動きます。そこからの探索、
-  そこへの `fchdir`、`/proc` のリンクは、そのマウントの中に届きます。
+  そこへの `fchdir`、`/proc` のリンクは、そのマウントの中に届きます。`open_tree` の木の中で
+  開いたファイルと、木から実行したプログラムも、`move_mount` で木をつなげたあとは同じです。
+  名前はつなげた先のものになり、そこからマウントを作れます。
 
 - `open_tree`（Linux master の `vfs_open_tree`）は、まずフラグを確かめ（知らない
   もの、写しなしの `AT_RECURSIVE`、再帰的な写しなしの `OPEN_TREE_DROP_MNTNS_MOUNTS`

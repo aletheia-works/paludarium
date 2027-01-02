@@ -2590,26 +2590,19 @@ still follow 7.0 and are moving to master
   `open_tree` belongs to the table of the mount namespace it was made in,
   where Linux gives it an anonymous namespace of its own: after an
   `unshare(CLONE_NEWNS)` its descriptor no longer reaches it, and only a
-  tree from the caller's namespace attaches. Once `move_mount` attached it,
-  a path from a descriptor opened in it before is `ENOENT`, and that
-  descriptor and a program run from it keep the names they had in the tree,
-  where Linux finds the files and names them where the tree is, or as removed
-  once they are; a bind of either, and `move_mount` of a copy that `open_tree`
-  makes of one, is `ENOENT`, where Linux makes the mount. Below a directory's
+  tree from the caller's namespace attaches. Below a directory's
   descriptor whose mount was unmounted, names are looked up only while something
   else still uses that mount, from the namespace it was in and in a directory
   that is not removed; otherwise a path from it is `ENOENT`, where Linux still
   finds the names. A link in `/proc/<pid>/fd` to any of these directories that
   another link of `/proc` leads to (`/proc/self/root/proc/self/fd/3/name`) gives
   `ENOTDIR` for `ENOENT`. This is planned.
-  `move_mount` of such a descriptor, or of one of a file removed in
-  the tree, is `ENOENT` too, where Linux gives `EINVAL` for one that is no
-  mount's root. Nor is a descriptor of a removed file, whose name another hard
-  link of the file took since, told as removed: its link in `/proc/self/fd`
+  A descriptor of a removed file, whose name another hard
+  link of the file took since, is not told as removed: its link in `/proc/self/fd`
   reads the name without `(deleted)`, and the file is bound, and a copy of it
-  attached, where Linux gives `ENOENT` (planned). It goes at the next change of
-  the mounts after its descriptor's last close, not at the close. A detached
-  tree gets no copy of a mount propagated to its peers. The mounts from
+  attached, where Linux gives `ENOENT` (planned). A detached tree goes at the next change of
+  the mounts after its descriptor's last close, not at the close, and
+  gets no copy of a mount propagated to its peers. The mounts from
   start-up are private, where Linux's root is often shared (`shared:1`, and
   `master:1` in a mount namespace of another user namespace). Peer group
   numbers count from 1 among this machine's mounts alone, where Linux's are

@@ -4364,6 +4364,15 @@ impl NamespacedFs {
         }
         within(&path, at)
     }
+    /// Where each mount of the table is, by its unique ID: those of detached trees
+    /// too, whose paths no walk from the root has.
+    #[must_use]
+    pub fn mount_points(&self) -> BTreeMap<u64, Vec<u8>> {
+        self.swept();
+        let entries = self.table.snapshot();
+        let point = |e: &Entry| (e.token.unique, e.point.clone());
+        entries.iter().map(point).collect()
+    }
     /// `MS_MOVE` (`do_move_mount`, Linux master's order): the resolved
     /// `source` is a mount's root (`EINVAL`), a directory goes on a
     /// directory and a file on a file (`EINVAL`), and the mount on top at

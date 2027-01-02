@@ -183,11 +183,7 @@ fn ask(
         if command == SIOCSIFMTU {
             // `dev_ioctl` checks the capability before it looks the name
             // up.
-            let admin = c
-                .process
-                .credentials
-                .capable_in(CAP_NET_ADMIN, network.owner());
-            if !admin {
+            if !administers(c, network) {
                 return Err(Errno::EPERM);
             }
             let mtu = i32::from_le_bytes([value[0], value[1], value[2], value[3]]);

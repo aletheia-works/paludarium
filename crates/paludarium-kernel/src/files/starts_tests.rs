@@ -258,12 +258,14 @@ fn a_request_tells_of_its_name_before_a_full_table() {
 fn a_call_reads_the_working_directory_with_its_own_mount() {
     let mut e = two_directories().0;
     // On neither of the two is the other's path.
-    let (source, at, kind) = (e.put(0, "m"), e.put(1, "/tmp/a"), e.put(2, "tmpfs"));
-    assert_eq!(e.call(165, [source, at, kind, 0, 0]), 0);
+    for at in ["/tmp/a", "/tmp/b"] {
+        let (source, at, kind) = (e.put(0, "m"), e.put(1, at), e.put(2, "tmpfs"));
+        assert_eq!(e.call(165, [source, at, kind, 0, 0]), 0);
+    }
     let other = e.k.files.for_clone(true, true).unwrap();
     let files = &mut e.k.files;
     let machine = files.machine_fs();
-    let places = [&b"/tmp/m"[..], b"/tmp/a"].map(|at| (at.to_vec(), machine.mount_unique(at)));
+    let places = [&b"/tmp/b"[..], b"/tmp/a"].map(|at| (at.to_vec(), machine.mount_unique(at)));
     assert_ne!(places[0].1, places[1].1);
     let relocate = |files: &Files, at: usize| {
         let _moving = files.caches.moving_paths();

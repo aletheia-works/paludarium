@@ -277,7 +277,8 @@ static void linked(int on, const char *self, pid_t other) {
     printf("  another's: mount %d", mount("new", there, "tmpfs", 0, 0) ? errno : 0);
     list(AT_FDCWD, there), list(AT_FDCWD, to), list(AT_FDCWD, T "/a/s");
     printf(" bind %d", mount(there, T "/out/d", 0, MS_BIND, 0) ? errno : 0);
-    printf(" umount %d %d", umount2(to, 0) ? errno : 0, umount2(there, 0) ? errno : 0);
+    printf(" umount %d", umount2(to, 0) ? errno : 0);
+    printf(" %d", umount2(there, 0) ? errno : 0);
     list(AT_FDCWD, there);
     printf(" bind %d", mount(T "/out/out", file_, 0, MS_BIND, 0) ? errno : 0);
     file_at("f", file_), file_at("f", T "/a/f");

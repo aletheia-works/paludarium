@@ -106,8 +106,12 @@ static void *helps(void *x) {
         while (get(&at->ready) < 1 + sibling || state(getpid(), &pending) != (way == IN_VFORK ? 'D' : 'S'))
             usleep(50);
         soon.it_interval.tv_sec = 1000;
+        soon.it_value.tv_nsec = 20000000;
         syscall(SYS_timer_settime, timer, 0, &soon, NULL);
-        do usleep(100);
+        /* This thread, which blocks the signal, sleeps meanwhile: Linux sends it to the
+           thread that the timer's interrupt finds running, if that is of the process, and
+           queues it then, as it is not ignored where it is blocked. */
+        do usleep(40000);
         while (!syscall(SYS_timer_gettime, timer, &soon) && !soon.it_value.tv_sec);
         usleep(1000);
     }

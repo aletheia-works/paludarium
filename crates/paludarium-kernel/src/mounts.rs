@@ -648,7 +648,7 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 e => e,
             }
         })?;
-    let unmovable = raw.is_empty()
+    let mut unmovable = raw.is_empty()
         && empty_from
         && a[0] as i32 != -100
         && crate::files::on_internal_mount(c, a[0])?;
@@ -662,7 +662,19 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let from = if unmovable || unlinked_copy {
         None
     } else {
-        crate::files::mount_at(c, a[0], raw, follow_from, empty_from)?
+        let itself = raw.is_empty();
+        match crate::files::mount_at(c, a[0], raw, follow_from, empty_from) {
+            // A file that no path names is no mount's root.
+            Err(Errno::ENOENT)
+                if itself
+                    && empty_from
+                    && crate::files::unnamed_at(c, a[0], b"", false, false)?.is_some() =>
+            {
+                unmovable = true;
+                None
+            }
+            from => from?,
+        }
     };
     if c.process.credentials.landlock.handles_fs() {
         return Err(Errno::EPERM);

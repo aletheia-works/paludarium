@@ -1214,10 +1214,8 @@ impl Files {
         self.caches.settle_places();
         let users = self.users_of(&self.mount_table());
         let there = self.namespaced();
-        let points = || -> BTreeMap<u64, Vec<u8>> {
-            let mounts = there.mounts().into_iter();
-            mounts.map(|mount| (mount.unique, mount.path)).collect()
-        };
+        // Of detached trees too: a move attaches one.
+        let points = || there.mount_points();
         let before = (how != Relocation::Detach).then(points);
         // The root that `pivot_root` takes away, whose users go to the new one.
         let old_root = (how == Relocation::Pivot).then(|| (self.root(), self.view().on_mounts().0));

@@ -17,7 +17,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define REFUSED 0x7ffffffff000ull
+/* No user address with four-level paging or with five-level. */
+#define REFUSED 0x8000000000000000ull
 #define NEWTIME 0x80
 #define INTO_CGROUP 0x200000000ull
 /* What a thread of this process is made with. */

@@ -367,6 +367,23 @@ impl<F: OfFiles> Walks<F> {
     pub fn root(&self) -> &[u8] {
         self.0.files().root()
     }
+    /// [`Self::root`] as the place a walk from it starts in, an absolute
+    /// link's too: on its mount where [`Self::rooted`] found it from a start,
+    /// else its path.
+    #[must_use]
+    pub fn root_place(&self) -> Route {
+        let fs = self.0.files();
+        let root = fs.root().to_vec();
+        match fs.root_mount() {
+            Some(on) => Route::on(on, root),
+            None => Route::from_root(root),
+        }
+    }
+    /// [`FileSystem::rooted`] at the directory `route` leads to.
+    #[must_use]
+    pub fn rooted(&self, route: &Route) -> Option<Arc<dyn FileSystem>> {
+        self.walked(route, |fs, path| fs.rooted(path))
+    }
     pub fn metadata(&self, route: &Route, follow: bool) -> Result<FileStat, Errno> {
         self.walked(route, |fs, path| fs.metadata(path, follow))
     }

@@ -7724,6 +7724,7 @@ impl Kernel {
             fragment: std::mem::take(&mut thread.state.fragment),
             cpu,
             personality,
+            last_fault: thread.state.last_fault,
             arrivals: thread.state.arrivals,
             process_notices: thread.state.process_notices,
             // exec keeps the seccomp mode and filters.
@@ -7731,6 +7732,11 @@ impl Kernel {
             seccomp_sync: thread.state.seccomp_sync,
             // And PR_SET_NO_NEW_PRIVS, which nothing clears.
             no_new_privs: thread.state.no_new_privs,
+            // `begin_new_exec` leaves `sas_ss_flags`.
+            alt_stack: crate::AltStack {
+                flags: thread.state.alt_stack.flags,
+                ..crate::AltStack::default()
+            },
             // And the task's ptrace state: the call it is in, its ID before,
             // the syscall-exit stop to come.
             ptrace: std::mem::take(&mut thread.state.ptrace),

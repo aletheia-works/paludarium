@@ -5804,11 +5804,19 @@ impl AddressSpaceData {
             // Linux's `handle_pte_marker` gives `VM_FAULT_SIGSEGV` for a
             // guard marker, which x86 reports as `SEGV_MAPERR` on a page
             // that is not present, and which GUP (a system call's copy, a
-            // core dump) takes as `EFAULT`. The loader and the refill of a
-            // discarded file page are not accesses.
+            // core dump) takes as `EFAULT`; an access that the mapping does
+            // not permit is found first (`access_error`), for which a fetch
+            // is a read. The loader and the refill of a discarded file page
+            // are not accesses.
             if access != Access::Setup && self.guarded(page) {
+                let asks = match access {
+                    Access::Fetch => Access::Read,
+                    other => other,
+                };
                 return Err(Fault {
-                    mapped: false,
+                    mapped: self
+                        .mapping_at(page)
+                        .is_some_and(|m| !asks.permitted(m.prot)),
                     present: false,
                     ..fault(at)
                 });
@@ -12438,6 +12446,16 @@ impl AddressSpace {
                 self.read(addr, &mut [0]).is_ok()
             }
         })
+    }
+    /// Brings in the page at `addr` for a fetch of the calling host thread's
+    /// guest code that may not run it: Linux handles such a fault as a
+    /// read's, and refuses the fetch once the page is there. The fault
+    /// counts as the code's own.
+    ///
+    /// # Errors
+    /// The fault of a read there.
+    pub fn bring_in(&self, addr: GuestAddr) -> Result<(), Fault> {
+        faults::taken_as_own(|| self.read(addr, &mut [0]))
     }
     /// Tries the access of the calling host thread's guest code `addr`
     /// again once a `userfaultfd`'s wait for it has ended, as Linux's

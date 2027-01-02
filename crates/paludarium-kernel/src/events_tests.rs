@@ -5727,9 +5727,66 @@ fn a_binding_made_anew_is_checked_as_before() {
     assert_eq!(f.ret(42, [client, DATA + 0x100, 16, 0, 0, 0]), 0);
     assert_eq!(readable(&mut f, listener) & 1, 1);
 }
+/// An IPv6 socket bound to an IPv4-mapped address sends and connects to no
+/// IPv6 one, and `::` is `127.0.0.1` from it, whatever looks at the packet.
+#[test]
+fn an_ipv4_mapped_source_reaches_ipv4_alone() {
+    let name6 = |f: &mut Fixture, number: u64, fd: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x240), &28u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(number, [fd, DATA + 0x280, DATA + 0x240, 0, 0, 0]), 0);
+        let mut name = [0; 28];
+        f.mem.read(GuestAddr(DATA + 0x280), &mut name).unwrap();
+        name
+    };
+    for source in [[127, 0, 0, 1], [0; 4]] {
+        let mut f = network_fixture(&[]);
+        let mut address = [0; 28];
+        address[0] = 10;
+        f.mem.write(GuestAddr(DATA + 0x100), &address).unwrap();
+        let ends = [2, 1].map(|kind| {
+            let end = f.ret(41, [10, kind, 0, 0, 0, 0]);
+            assert_eq!(f.ret(49, [end, DATA + 0x100, 28, 0, 0, 0]), 0);
+            classic_filter(&mut f, end, &[(0x06, 0, 0, 0xffff)]);
+            (kind, end, name6(&mut f, 51, end))
+        });
+        assert_eq!(f.ret(50, [ends[1].1, 4, 0, 0, 0, 0]), 0);
+        for (kind, end, name) in ends {
+            address[18..20].copy_from_slice(&[0xff; 2]);
+            address[20..24].copy_from_slice(&source);
+            f.mem.write(GuestAddr(DATA + 0x100), &address).unwrap();
+            let from = f.ret(41, [10, kind, 0, 0, 0, 0]);
+            assert_eq!(f.ret(49, [from, DATA + 0x100, 28, 0, 0, 0]), 0);
+            let mut to = name;
+            to[23] = 1;
+            f.mem.write(GuestAddr(DATA + 0x140), &to).unwrap();
+            f.mem.write(GuestAddr(DATA + 0x180), &name).unwrap();
+            let refused = Errno(97).to_syscall_return();
+            if kind == 2 {
+                let send = |f: &mut Fixture, to: u64| f.ret(44, [from, DATA, 3, 0, to, 28]);
+                assert_eq!(send(&mut f, DATA + 0x140), refused);
+                assert_eq!(send(&mut f, DATA + 0x180), 3);
+                f.mem
+                    .write(GuestAddr(DATA + 0x200), &28u32.to_le_bytes())
+                    .unwrap();
+                let read = [end, DATA, 64, 0x40, DATA + 0x1c0, DATA + 0x200];
+                assert_eq!(f.ret(45, read), 3);
+                let mut came = [0; 16];
+                f.mem.read(GuestAddr(DATA + 0x1c8), &mut came).unwrap();
+                assert_eq!(came[10..], [0xff, 0xff, 127, 0, 0, 1]);
+            }
+            assert_eq!(f.ret(42, [from, DATA + 0x140, 28, 0, 0, 0]), refused);
+            assert_eq!(name6(&mut f, 51, from)[20..24], source);
+            assert_eq!(f.ret(42, [from, DATA + 0x180, 28, 0, 0, 0]), 0);
+            let peer = name6(&mut f, 52, from);
+            assert_eq!(peer[18..24], [0xff, 0xff, 127, 0, 0, 1]);
+        }
+    }
+}
 /// An IPv6 socket bound to an IPv4-mapped multicast or broadcast address,
-/// which every namespace takes, is not bound elsewhere: what it connects to
-/// answers it.
+/// which every namespace takes, connects to no IPv6 address, as from any
+/// other IPv4-mapped one (`ip6_dst_lookup_tail`).
 #[test]
 fn a_group_or_broadcast_address_is_not_elsewhere() {
     let mut f = network_fixture(&[]);
@@ -5749,8 +5806,9 @@ fn a_group_or_broadcast_address_is_not_elsewhere() {
         let bound = f.ret(49, [client, DATA + 0x100, 28, 0, 0, 0]);
         assert_eq!(bound, 0, "{last:?}");
         loopback6(&f, DATA + 0x100, 10, port);
-        f.ret(42, [client, DATA + 0x100, 28, 0, 0, 0]);
-        assert_eq!(readable(&mut f, listener) & 1, 1, "{last:?}");
+        let connected = f.ret(42, [client, DATA + 0x100, 28, 0, 0, 0]);
+        assert_eq!(connected, Errno(97).to_syscall_return(), "{last:?}");
+        assert_eq!(readable(&mut f, listener) & 1, 0, "{last:?}");
     }
 }
 /// From an address its namespace does not have, a socket sends nothing out

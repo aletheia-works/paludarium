@@ -694,7 +694,8 @@ impl Network {
     /// An IPv6 one with no source yet, whose lookup fails, is
     /// `EADDRNOTAVAIL` where no device has an address to send from, as
     /// `ip6_dst_lookup_tail` picks the source, from every device's
-    /// addresses, before it gives the lookup's error.
+    /// addresses, before it gives the lookup's error. Where a route goes,
+    /// one from an IPv4-mapped source is `EAFNOSUPPORT`, as it ends.
     fn route(
         &self,
         to: SocketAddr,
@@ -710,6 +711,13 @@ impl Network {
             && !self.addresses_at(now).sources6()
         {
             return Err(EADDRNOTAVAIL);
+        }
+        if found.is_ok()
+            && from.is_some_and(|ip| plain(ip).is_ipv4())
+            && plain(to.ip()).is_ipv6()
+            && !to.ip().is_unspecified()
+        {
+            return Err(EAFNOSUPPORT);
         }
         found
     }
@@ -5803,6 +5811,7 @@ impl InetSocket {
         nowait: bool,
     ) -> Result<u64, Errno> {
         let _looks = Looks(&self.signals);
+        let address = address.map(|address| self.meant(address));
         if self.datagram {
             return self.connect_datagram(address);
         }
@@ -6154,6 +6163,22 @@ impl InetSocket {
         match &s.stream {
             Some(stream) if stream.phase() == Phase::Open && !closed(stream) => Ok(stream.peer()),
             _ => Err(ENOTCONN),
+        }
+    }
+
+    /// The address a send or a connection to `to` goes to: `::` is
+    /// `::ffff:127.0.0.1` from a socket bound to an IPv4-mapped address
+    /// (`udpv6_sendmsg`, `tcp_v6_connect`).
+    fn meant(&self, to: SocketAddr) -> SocketAddr {
+        let mapped = || {
+            let s = self.lock();
+            let held = s.bound.map(|bound| bound.ip()).or(s.address);
+            held.is_some_and(|ip| plain(ip).is_ipv4())
+        };
+        if to.is_ipv6() && to.ip().is_unspecified() && mapped() {
+            SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), to.port()))
+        } else {
+            to
         }
     }
 
@@ -10892,7 +10917,10 @@ fn destination(
         (Family::V6, Some(AF_UNSPEC)) => return Ok(None),
         (Family::V6, Some(family @ (AF_INET | AF_INET6))) => {
             let six = if family == AF_INET6 {
-                Some(ipv6_of(raw)?)
+                match socket.meant(SocketAddr::V6(ipv6_of(raw)?)) {
+                    SocketAddr::V6(to) => Some(to),
+                    SocketAddr::V4(_) => None,
+                }
             } else {
                 None
             };

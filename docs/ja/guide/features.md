@@ -9294,7 +9294,8 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   ファミリーは `EAFNOSUPPORT` です。IPv6 のソケットは `AF_INET` のアドレスにも送信と
   接続ができ、名前には IPv4-mapped で出ます（`IPV6_V6ONLY` なら、送信は `ENETUNREACH`、
   接続は `EAFNOSUPPORT`）。送信の `AF_UNSPEC` はアドレスなしと同じで、ほかのファミリーは
-  `EINVAL` です。TCP の送信はアドレスを見ません。
+  `EINVAL` です。IPv4-mapped のアドレスに `bind` したものは、IPv6 のアドレスには送信も接続も
+  できず（`EAFNOSUPPORT`）、`::` は `::ffff:127.0.0.1` になります。TCP の送信はアドレスを見ません。
   データグラムは IPv4 で 65507 バイト、IPv6 で 65527 バイトまでで（超えると
   `EMSGSIZE`）、空でもよく、読み手のバッファに切り詰められます（`MSG_TRUNC`）。
   `FIONREAD` は最初のものの長さです。`MSG_MORE` 付きの送信と、`UDP_CORK` を設定している間の

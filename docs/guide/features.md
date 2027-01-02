@@ -11145,6 +11145,8 @@ one only with an `--allow-net`.
   `AF_INET` address too, which its names show IPv4-mapped (with
   `IPV6_V6ONLY` the send is `ENETUNREACH`, the connect `EAFNOSUPPORT`);
   `AF_UNSPEC` names no address for a send, and another family is `EINVAL`.
+  Bound to an IPv4-mapped address, it sends and connects to no IPv6 address
+  (`EAFNOSUPPORT`), and `::` is `::ffff:127.0.0.1`.
   TCP's sends pass over the address. A datagram holds up to 65507 bytes
   over IPv4 and 65527 over IPv6 (`EMSGSIZE`), may be empty, and is cut to
   the reader's buffer (`MSG_TRUNC`); `FIONREAD` gives the first one's

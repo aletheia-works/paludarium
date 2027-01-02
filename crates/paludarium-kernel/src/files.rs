@@ -13074,24 +13074,20 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     .enter_directory(Route::from_root(end.path), None, None, Some(end.task));
                 return Ok(0);
             }
-            // The mount the descriptor `fchdir` takes left, if it did.
-            let mut out: Option<Option<Left>> = None;
-            // And the one it is on, where another covers its place.
+            // The mount it is on, where another covers its place.
             let mut on = None;
-            let (p, stat) = if n == 80 {
-                let (place, stat, left) = directory_named(c, path(c, a[0])?)?;
-                out = left;
-                (place, stat)
+            let (p, stat, out) = if n == 80 {
+                directory_named(c, path(c, a[0])?)?
             } else {
                 let d = c.files.descriptor(a[0])?;
-                out = Some(left_by(&d));
+                let out = left_by(&d);
                 let held = d.file.mount_held();
                 let entered = descriptor_entered(c, d)?;
                 if let Some(held) = held.filter(|&held| held != mount_of(c, &entered.0)) {
                     let mounts = c.files.fs().mounts();
                     on = mounts.iter().find(|m| m.id == held).map(|m| m.unique);
                 }
-                entered
+                (entered.0, entered.1, Some(out))
             };
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);

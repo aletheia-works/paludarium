@@ -70,9 +70,7 @@ static void output(const char *name, int fd) {
         long wrote = answer(write(fd, one, 8));
         long placed = answer(pwrite(fd, one, 8, 0));
         off_t from = 0;
-        /* An eventfd not set to append takes the bytes of a sendfile here,
-           where Linux refuses them (limitations.md). */
-        long sent = append || strcmp(name, "an eventfd") ? answer(sendfile(fd, file, &from, 8)) : 0;
+        long sent = answer(sendfile(fd, file, &from, 8));
         long spliced = answer(splice(pipes[0], 0, fd, 0, 8, SPLICE_F_NONBLOCK));
         printf("%s, %s: write %ld, pwrite %ld, sendfile %ld, splice %ld\n", name, append ? "set to append" : "not set",
                wrote, placed, sent, spliced);

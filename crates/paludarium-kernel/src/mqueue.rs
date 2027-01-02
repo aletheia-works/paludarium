@@ -37,7 +37,7 @@
 //! queue, or ending, drops the registration; one that ends while another
 //! process shares its descriptors closes none, and its registration stays
 //! until a message or the queue's end.
-use crate::events::{IN, NONBLOCK, OUT, ReadinessHub};
+use crate::events::{INPUT, NONBLOCK, ROOM, ReadinessHub};
 use crate::namespaces::Namespace;
 use crate::processes::Processes;
 use crate::skb::{SKB, SMALL_HEAD};
@@ -776,10 +776,10 @@ impl FileHandle for QueueFile {
         let state = self.queue.lock();
         let mut mask = 0;
         if state.count != 0 {
-            mask |= IN;
+            mask |= INPUT;
         }
         if state.count < self.queue.maxmsg {
-            mask |= OUT;
+            mask |= ROOM;
         }
         Ok((mask, state.epoch, state.epoch))
     }

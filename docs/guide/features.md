@@ -227,7 +227,13 @@ kernel.
   of a file, 2⁶³ - 1 bytes, or 2³¹ - 1 in `/proc`, on, `EINVAL` for an overlap in one file, and
   `EINVAL` for a negative offset); it stops at that size. `RLIMIT_FSIZE` and
   that size count only when there is something to copy.
-  `sendfile` reads a regular file, but not a message queue's (`EINVAL`), into any writable file. A
+  `sendfile` reads a regular file, but not a message queue's (`EINVAL`), into any writable file
+  that a `splice` can write. From a file of another kind it gives a pipe what a `splice` of it
+  gives, such as a socket's or a terminal's bytes, once the pipe has room and a reader, and is
+  `EINVAL` for one that a `splice` does not read, such as a pipe or an eventfd; to any other file
+  it sends only one that can be sought in and that a `splice` reads, such as `/dev/zero`
+  (`splice_direct_to_actor`), and is `EINVAL` for a pipe, a socket or a terminal even with nothing
+  to send. A
   namespace's file, a pidfd, a secret memfd and `/proc/<pid>/clear_refs` have no read to
   give it: a pipe it sends to answers first for its readers and its room, then the call is
   `EINVAL` and counts as a read and a write, but that none of the bytes is 0 to a pipe, and
@@ -424,6 +430,14 @@ kernel.
   a BPF file system. `lseek` moves such a directory from its start or its
   current position only: `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE` are `EINVAL`,
   as on tmpfs.
+
+- A directory in memory is modified when a name in it is made, removed, renamed
+  or linked, both directories when a rename goes from one to the other or
+  exchanges two names, and not when the call fails or a rename finds both names
+  on the same file. A file there is modified by every `ftruncate` and every
+  `fallocate`, also by one that leaves its size, and by a `truncate` of its path
+  that changes the size or finds pages, as on tmpfs (`shmem_setattr`,
+  `shmem_fallocate`).
 
 - A regular file or directory in memory keeps tmpfs's inode flags:
   `FS_IMMUTABLE_FL`, `FS_APPEND_FL`, `FS_NODUMP_FL` and `FS_NOATIME_FL`.
@@ -939,6 +953,11 @@ kernel.
   directory) gives `POLLIN`, `POLLOUT`, `POLLRDNORM` and `POLLWRNORM`
   (`DEFAULT_POLLMASK`) and `epoll_ctl` refuses it (`EPERM`); `/dev/random`
   gives `POLLIN` and `POLLRDNORM`.
+  A pipe, a socket, a POSIX message queue, an inotify instance, a fanotify
+  group and an epoll give `POLLRDNORM` beside `POLLIN` and `POLLWRNORM`
+  beside `POLLOUT`, and every socket but a TCP one `POLLWRBAND` too
+  (`pipe_poll`, `tcp_poll`, `unix_poll`, `datagram_poll`); a wait for one of
+  them alone ends with it.
 
 - `ppoll`, `select` and `pselect6` wait the same way. They write the time
   left back to their timeout (not a zero one), as Linux does, and `ppoll` and
@@ -1878,7 +1897,9 @@ kernel.
 - `mremap` grows a mapping in place when the pages after it are free, and
   otherwise moves it with its contents under `MREMAP_MAYMOVE`; `MREMAP_FIXED`
   and `MREMAP_DONTUNMAP` work too. Shared memory stays shared with a `fork`ed
-  process when it moves. A file mapping grows over more of the file, whose
+  process when it moves. Shared anonymous memory and a System V segment keep the
+  size they were made with: a mapping that grows past it, or that
+  `remap_file_pages` moves over, gives `SIGBUS` there. A file mapping grows over more of the file, whose
   pages it reads when they are first touched, and moving a range that spans
   several mappings with `MREMAP_FIXED`, which recent Linux allows, gives
   `EFAULT`. The rings of AIO, `io_uring` and perf events are fixed mappings
@@ -3905,7 +3926,11 @@ kernel.
   permission (`ESRCH` for the process's directory and `task`, but for an
   `O_PATH` open). `getcwd` in the
   process's or a thread's directory is `ENOENT`, as `proc_flush_pid` takes
-  them out of the dentry cache; in `fd` or `task` it gives the path. The generated `/proc` and `/dev` are under
+  them out of the dentry cache; in `fd` or `task` it gives the path. A
+  working directory that `rmdir` or a rename onto it removed, by whatever
+  process and in whatever mount namespace, is `ENOENT` to `getcwd` too, its
+  `/proc/<pid>/cwd` reads with a space and `(deleted)` after it, and no name is found or
+  made in it, though another directory has its path by then. The generated `/proc` and `/dev` are under
   another root only where a bind mount of them or a proc file system
   mounted there puts them.
 
@@ -7735,7 +7760,11 @@ kernel.
     without its carrier sends none of these: its queueing discipline,
     `noop`, drops each (`noop_enqueue`), and `tx_dropped` counts it, of a
     datagram in fragments the first alone, as that stops the rest
-    (`ip_do_fragment`). What they leave out is in the
+    (`ip_do_fragment`). One whose peer does not let in the datagram's
+    packets, more than 4 bytes longer than the peer's MTU
+    (`is_skb_forwardable`), drops the first so too, which the peer counts as
+    `rx_dropped`; one sent in segments (`UDP_SEGMENT`), which counts as one
+    packet, is let in whatever its length. What they leave out is in the
     [limitations](./limitations).
   - `igmp` (`igmp_mc_seq_show`), each device's IPv4 groups, the newest first,
     with their users, under a line of the device with how many it has and the
@@ -7800,7 +7829,9 @@ kernel.
     full receive buffer (`RcvbufErrors` and `InErrors`), by a socket's
     filter or by a read whose buffer cannot be written up to where the data
     ends (`InErrors`), and broadcast or sent to a group that no socket
-    takes (`IgnoredMulti`), each in the counters of the datagram's own IP
+    takes (`IgnoredMulti`), or dropped by a veth end as they were sent
+    (`SndbufErrors`), which a socket with `IP_RECVERR` or `IPV6_RECVERR`
+    for its errors is told of (`ENOBUFS`), each in the counters of the datagram's own IP
     version, so that an IPv6 socket's to an IPv4-mapped address counts in
     `Udp`. TCP's, of IPv4 and IPv6 together, follow the constants
     `tcp_mib_init` sets: the connections opened with `connect`
@@ -11508,10 +11539,12 @@ one only with an `--allow-net`.
   for the thread already as a frame cannot be restored, the process ends at
   once, which is not as Linux ([Limitations](limitations.md)).
 - An `rt_sigreturn` frame whose instruction pointer is in the kernel's half
-  of the addresses (not in the `vsyscall` page) is no such frame: it is
-  restored, as on Linux, the signals that wait are taken, a `SIGSEGV` among
-  them in its turn, and the return is the page fault of a fetch at that
-  address. Not where its floating-point state cannot be read, or its `cs`
+  of the addresses (not in the `vsyscall` page), or is no canonical address,
+  is no such frame: it is restored, as on Linux, the signals that wait are
+  taken, a `SIGSEGV` among them in its turn, and the return is the page fault
+  of a fetch at that address, or #GP's `SIGSEGV` (`SI_KERNEL`, trap 13) where
+  the address is not canonical. So it is where a tracer sets such an
+  instruction pointer. Not where its floating-point state cannot be read, or its `cs`
   or an `ss` that it says to restore strictly does not load: that one
   cannot be restored, registers and all
   ([Limitations](limitations.md)). Nor is a frame whose stack pointer is

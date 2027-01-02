@@ -596,17 +596,7 @@ pub(super) fn ends_as_its_file(c: &Context<'_>, d: &super::Descriptor) {
     let Some((memory, _)) = memfd.and_then(crate::memfd::Memfd::memory) else {
         return;
     };
-    let gave = crate::shared_memory::end(&memory).is_some_and(|end| memory.end_at(end));
-    if gave {
-        for view in c
-            .processes
-            .pids()
-            .into_iter()
-            .filter_map(|pid| c.processes.view(pid))
-        {
-            view.group.memory_barrier();
-        }
-    }
+    crate::shared_memory::ends(c, &memory);
 }
 /// The link's `stat` in `map_files`: 0400, with 0200 when its file is open
 /// for writing, as Linux's `proc_map_files_instantiate` gives it from the
@@ -2389,6 +2379,11 @@ pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {
         TaskEntry::Root => task.public.files.left(true),
         _ => false,
     }
+}
+/// Whether the task's working directory, for `cwd`, was removed, which
+/// `readlink` marks.
+pub(super) fn removed(task: &Task, entry: TaskEntry) -> bool {
+    entry == TaskEntry::Cwd && task.public.files.cwd_removed()
 }
 /// The namespace a link of the task's `ns` names; none once it has ended,
 /// as Linux's task then has no `nsproxy`. `pid_for_children` names a PID

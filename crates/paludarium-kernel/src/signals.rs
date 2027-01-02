@@ -131,6 +131,10 @@ pub(crate) fn segment_fault(trap: u8, error: u16) -> PendingSignal {
 }
 /// Where the upper half of the canonical addresses, the kernel's, starts.
 const KERNEL_HALF: u64 = !0 << 47;
+/// Whether an address is in neither half of the canonical ones.
+pub(crate) fn no_canonical(address: u64) -> bool {
+    (USER_ADDRESS_LIMIT..KERNEL_HALF).contains(&address)
+}
 /// `uc_flags` bits: the frame's `ss` is the task's (`UC_SIGCONTEXT_SS`),
 /// and `rt_sigreturn` restores it as it is (`UC_STRICT_RESTORE_SS`). With
 /// no XSAVE on the virtual CPU there is no `UC_FP_XSTATE`.
@@ -1049,8 +1053,8 @@ pub(crate) fn install(
 /// that follows ([`forces_bad_frame`]) finds the signals that mask lets
 /// through. A floating-point state that cannot be read leaves the frame's
 /// registers restored, unless the return to them would fault on its cs or
-/// ss, or its instruction pointer is in the kernel's half. A frame with
-/// such an instruction pointer (not in the `vsyscall` page) is restored
+/// ss, or its instruction pointer is above user space. A frame with such
+/// an instruction pointer (not in the `vsyscall` page) is restored
 /// otherwise, and the return to it is the fault of a fetch; with a cs or
 /// an ss that does not load it is one that cannot be restored. A call
 /// that fails gives 0, as the frame of SIGSEGV's handler then shows.
@@ -1111,22 +1115,19 @@ fn restore_read(
         restored.gpr[*reg] = get(b, SC + slot * 8);
     }
     restored.rip = GuestAddr(get(b, SC + 128));
-    // An instruction pointer in the kernel's half is restored, as Linux
-    // does: the return to it is the page fault of a fetch there, which the
-    // signals that wait come before. Not one in the `vsyscall` page, whose
-    // entries would run, nor one that is no canonical address, where the
-    // return is another fault (#GP): those frames cannot be restored. Nor is
-    // one in the kernel's half whose segments do not load or whose
-    // floating-point state cannot be read, which were not compared with
-    // Linux. Any stack pointer is restored: an instruction that uses it
-    // faults as at any other time, and so does the frame of a signal put
-    // below it ([`install`]).
+    // An instruction pointer above user space is restored, as Linux does:
+    // the return to it is the fault of a fetch there, which the signals that
+    // wait come before. Not one in the `vsyscall` page, whose entries would
+    // run, and not where the segments do not load or the floating-point
+    // state cannot be read, which were not compared with Linux: those frames
+    // cannot be restored. Any stack pointer is restored: an instruction that
+    // uses it faults as at any other time, and so does the frame of a signal
+    // put below it ([`install`]).
     let rip = restored.rip.0;
-    let fetch_faults =
-        rip >= KERNEL_HALF && !(crate::vsyscall::START..crate::vsyscall::END).contains(&rip);
-    if rip >= USER_ADDRESS_LIMIT && !fetch_faults {
+    if (crate::vsyscall::START..crate::vsyscall::END).contains(&rip) {
         return Err(());
     }
+    let fetch_faults = rip >= USER_ADDRESS_LIMIT;
     let selectors = get(b, SC + 144);
     let cs = selectors as u16 | 3;
     let mut ss = (selectors >> 48) as u16 | 3;
@@ -1172,7 +1173,7 @@ fn restore_read(
         if !read {
             // A frame whose return would fault on its cs or ss as well is
             // left alone, like any other that cannot be restored; so is
-            // one that returns to the kernel's half.
+            // one that returns to above user space.
             if fault.is_some() || fetch_faults {
                 return Err(());
             }

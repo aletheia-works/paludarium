@@ -5372,8 +5372,7 @@ impl AddressSpaceData {
             // Shared memory of no file is shmem's, whose page cache holds
             // the pages any of its mappings touched.
             None => shared.is_some_and(|shared| {
-                shared.pages.source.is_none()
-                    && shared.pages.contains(page.wrapping_add(shared.shift))
+                shared.pages.source.is_none() && shared.pages.has(page.wrapping_add(shared.shift))
             }),
         }
     }

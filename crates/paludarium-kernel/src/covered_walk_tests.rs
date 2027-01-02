@@ -719,10 +719,10 @@ fn a_mount_in_a_covered_directory_is_covered_with_it() {
         assert_eq!(size(&mut e, inner, "inside"), 2, "{bind}");
         assert_eq!(opened_size(&mut e, inner, "inside"), 2, "{bind}");
         assert_eq!(size(&mut e, inner, "name"), ENOENT, "{bind}");
-        let empty = e.put(0, "");
         assert_eq!(e.call(81, [inner, 0, 0, 0, 0]), 0);
         assert_eq!(size(&mut e, CWD, "inside"), 2, "{bind}");
         assert_eq!(size(&mut e, CWD, "../sub/inside"), ENOENT, "{bind}");
+        let empty = e.put(0, "");
         assert_eq!(e.call(262, [CWD, empty, OUT, 0x1000, 0]), 0);
         make(&mut e, "made", "here");
         assert_eq!(size(&mut e, dir, "sub/made"), 4, "{bind}");

@@ -1027,7 +1027,9 @@ kernel.
   which a description owns, conflicting with each other. A lock on a range
   replaces, splits or merges the owner's own there, as `posix_lock_inode`
   does, and `F_GETLK` reports the first conflicting lock with the PID of the
-  process that set it (-1 for a description's), or `F_UNLCK`. The arguments are checked in the
+  process that set it (-1 for a description's), or `F_UNLCK`. An `F_OFD_GETLK`
+  of `F_UNLCK` reports the description's own first lock there instead
+  (`posix_test_locks_conflict`). The arguments are checked in the
   order of `fcntl_getlk` and `fcntl_setlk` (the whence, the range with
   `EINVAL` or `EOVERFLOW`, the type, `EBADF` for a type the descriptor's
   access does not allow, and an OFD lock's `l_pid`). A table's record locks

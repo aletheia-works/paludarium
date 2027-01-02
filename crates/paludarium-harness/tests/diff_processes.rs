@@ -1421,6 +1421,7 @@ mod linux {
         // A ".." out of a bind mount of a directory that the kernel makes. Mounts
         // in a mount namespace of its own.
         openat2_up => ("openat2-up", "openat2-up", root),
+        own_lock_query => ("own-lock-query", "own-lock-query"),
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount => ("own-mount", "own-mount", root),
         own_mount_calls => ("own-mount-calls", "own-mount-calls", root),

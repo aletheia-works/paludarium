@@ -7105,6 +7105,11 @@ fn ustat(c: &Context<'_>, dev: u32, buf: u64) -> Result<u64, Errno> {
     output_struct(c, buf, &b)?;
     Ok(0)
 }
+/// Whether `flock` knows a request, and `None` for one with `LOCK_MAND`,
+/// whose locks Linux no longer has: it does nothing.
+fn flock_request(request: u64) -> Option<bool> {
+    (request & 32 == 0).then_some(matches!(request as u32 & !4, 1 | 2 | 8))
+}
 /// EBADF for a call that takes its descriptors as Linux's `fdget` does,
 /// which refuses an `O_PATH` one: reads and writes, `lseek`, `flock`,
 /// `getdents`, `sendfile` and `copy_file_range`, and `fcntl` but for the
@@ -7115,8 +7120,10 @@ fn ustat(c: &Context<'_>, dev: u32, buf: u64) -> Result<u64, Errno> {
 fn refuse_path_only(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<(), Errno> {
     let descriptors: &[u64] = match n {
         // read, readv, writev, pread64, pwrite64, preadv, pwritev, preadv2,
-        // pwritev2, lseek, flock, getdents, getdents64
-        0 | 8 | 17 | 18 | 19 | 20 | 73 | 78 | 217 | 295 | 296 | 327 | 328 => &a[..1],
+        // pwritev2, lseek, getdents, getdents64
+        0 | 8 | 17 | 18 | 19 | 20 | 78 | 217 | 295 | 296 | 327 | 328 => &a[..1],
+        // flock, which looks at its request first
+        73 if flock_request(a[1]) == Some(true) => &a[..1],
         // sendfile(out, in), copy_file_range(in, _, out)
         40 => &a[..2],
         326 => &[a[0], a[2]],
@@ -12384,6 +12391,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 _ => Err(Errno::EINVAL),
             }
         }
+        // The request before the descriptor.
+        73 if flock_request(a[1]).is_none() => Ok(0),
+        73 if flock_request(a[1]) == Some(false) => Err(Errno::EINVAL),
         73 => {
             let d = c.files.descriptor(a[0])?;
             // One opened neither to read nor to write takes no lock, though

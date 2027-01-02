@@ -268,8 +268,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   そのランナーと同じく、すべて `kernel` です。
   `snmp` と `snmp6` で数えるのは TCP、UDP、ICMP のカウンターと IP の `OutNoRoutes` だけで、ほかは 0 です。IP のパケット、ICMP の `OutErrors` と
   `InCsumErrors`（ここでは送れないメッセージも、壊れたメッセージもないため）、TCP の `InCsumErrors`（セグメントが壊れないため）、UDP の
-  `SndbufErrors`、`InCsumErrors`、`MemErrors`（ここでは送信がバッファーを使い切ることも、データグラムが壊れたり
-  メモリーが足りなくなったりすることもないため）がそうです。`OutNoRoutes` は、SYN への答えで、戻る経路が
+  `InCsumErrors`、`MemErrors`（データグラムが壊れたりメモリーが足りなくなったりしないため）がそうです。`OutNoRoutes` は、SYN への答えで、戻る経路が
   見つからないもの（`inet_csk_route_req`）と、経路が見つからない ICMPv6 のエラー（`icmpv6_xrlim_allow`）を
   数えません。ここでは、どこにも届かない答えは、自分の経路を探さないためです。
   TCP のセグメントは、ループバックとネットワーク名前空間の間の、ゲスト自身の接続のものです。外部への接続のセグメントは

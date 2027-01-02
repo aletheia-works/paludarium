@@ -2191,7 +2191,7 @@ mod linux {
         processes_slashes => ("slashes", "process"),
         processes_smaps_flags => ("smaps-flags", "process"),
         processes_smaps_rollup => ("smaps-rollup", "process"),
-        processes_smaps_shared_memory => ("smaps-shared-memory", "process"),
+        processes_smaps_shared_memory => ("smaps-shared-memory", "smaps-shared-memory"),
         // Makes a network namespace.
         processes_snmp => ("snmp", "process", root),
         // Makes a network namespace.

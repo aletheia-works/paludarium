@@ -46,7 +46,8 @@ to master ([Which Linux it reproduces](../design/quality#which-linux-it-reproduc
   `arch_prctl`'s `ARCH_SET_FS` and `ARCH_SET_GS`, `PTRACE_ARCH_PRCTL` and
   `CLONE_SETTLS` make the selector of the base they set null; `arch_prctl`
   and `clone` with `CLONE_SETTLS` take a base below `TASK_SIZE_MAX` (a page
-  under bit 47) and refuse another with `EPERM`. A system call
+  under bit 47) and refuse another with `EPERM`, `clone` once its limits and
+  new namespaces are looked at; its stack may be anywhere. A system call
   gives back `__USER_CS` and `__USER_DS` in `%cs` and `%ss`. A signal frame
   shows the task's `%ss`, and its handler runs on it while it still loads
   (`force_valid_ss`); `rt_sigreturn` restores it, and a return to one that
@@ -143,10 +144,10 @@ kernel.
 | Administration | `reboot`, `swapon`/`swapoff`, `init_module`/`finit_module`/`delete_module`, `kexec_load`/`kexec_file_load`, `quotactl`/`quotactl_fd` |
 | seccomp | `seccomp` (see below) |
 | BPF | `bpf`, for maps, and `BPF_PROG_LOAD` of socket filters, with a verifier and an interpreter, attached to AF_UNIX, UDP and TCP sockets or run with `BPF_PROG_TEST_RUN` (see below) |
-| I/O | `poll`, `ppoll`, `select`, `pselect6`, `vhangup`, `ioctl` (`TCGETS`, `TIOCGWINSZ`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, `FIOASYNC`, `FIOQSIZE`, `FIGETBSZ`, a socket's `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN` and `SIOCGPGRP`, `SIOCATMARK`, `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`, `SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCGIFINDEX` and `SIOCGIFNAME` of the loopback and veth ends, `INOTIFY_IOC_SETNEXTWD`, the seccomp listener's `SECCOMP_IOCTL_NOTIF_*` (see seccomp below), `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_FSSETXATTR`, and the pseudo-terminals' requests below) |
+| I/O | `poll`, `ppoll`, `select`, `pselect6`, `vhangup`, `ioctl` (`TCGETS`, `TIOCGWINSZ`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, `FIOASYNC`, `FIOQSIZE`, `FIGETBSZ`, a socket's `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN` and `SIOCGPGRP`, `SIOCATMARK`, `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`, `SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFTXQLEN`, `SIOCGIFMETRIC` and `SIOCGIFMAP` of the loopback and veth ends, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`, `SIOCGIFDSTADDR` and `SIOCGIFCONF` of their IPv4 addresses, `INOTIFY_IOC_SETNEXTWD`, the seccomp listener's `SECCOMP_IOCTL_NOTIF_*` (see seccomp below), `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_FSSETXATTR`, and the pseudo-terminals' requests below) |
 | Events | `eventfd`/`eventfd2`, `timerfd_create`/`timerfd_settime`/`timerfd_gettime`, `signalfd`/`signalfd4`, `inotify_init`/`inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `fanotify_init`, `fanotify_mark`, `epoll_create`/`epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `io_uring_setup`, `io_uring_enter`, `io_uring_register` (see below) |
 | Asynchronous I/O | `io_setup`, `io_destroy`, `io_submit`, `io_cancel`, `io_getevents`, `io_pgetevents` (see below) |
-| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS`, the sender's pidfd with `SCM_PIDFD` and its thread's with `SCM_PIDFD_THREAD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
+| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_USERSOCK`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS`, the sender's pidfd with `SCM_PIDFD` and its thread's with `SCM_PIDFD_THREAD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
 | Randomness | `getrandom` |
 
 - The `struct iovec` array of `readv`, `writev`, their positioned forms,
@@ -655,8 +656,8 @@ kernel.
   `<directory>/#<inode> (deleted)`. `linkat` gives it a name with
   `AT_EMPTY_PATH`, or through that link with `AT_SYMLINK_FOLLOW`, unless it
   was made with `O_EXCL` or its name was removed again (`ENOENT`), once
-  Landlock lets the thread make such a file in the new directory, then that
-  directory's permissions, then the file's own flags allow it. With
+  Landlock lets the thread link a file of the directory it was made in to the
+  new one, then that directory's permissions, then the file's own flags allow it. With
   `AT_EMPTY_PATH` a descriptor opened with other credentials than the
   thread's now, by a parent before `fork` or before the thread changed
   them, links only with `CAP_DAC_READ_SEARCH` (`ENOENT`), as Linux compares
@@ -862,7 +863,10 @@ kernel.
 
 - `futex`, `epoll` and `eventfd` are implemented inside paludarium, not with the
   host's equivalents, so they behave the same on macOS, Windows and in
-  WebAssembly.
+  WebAssembly. An eventfd takes a write of 8 bytes and no others, each part
+  of a `writev` as a write of its own, which a ring's are too; `sendfile`,
+  `splice` and aio into one, and `pwritev2` with flags but `RWF_HIPRI`, are
+  refused as for any file with a plain `write` alone.
 
 - Without a [network](#network), outside a new network namespace, `socket()` returns `EAFNOSUPPORT` for
   `AF_INET`, `AF_INET6`, `AF_NETLINK` and `AF_MCTP`.
@@ -1702,6 +1706,10 @@ kernel.
   `mlock2` and `mlockall` give `EINVAL`. Nothing is ever swapped out, so
   memory stays in place without more being done.
 
+- A run of memory that may be read but not run brings its page in first, as
+  Linux handles that fault as a read's: the `SIGSEGV` is that of a page that
+  is there (`err` 0x15), and past the end of a file it is `SIGBUS`.
+
 - `madvise`: `MADV_DONTNEED` empties private pages and drops their entries.
   Anonymous ones then read as zeros, and those of a file mapping read the
   file again at their next access, as it is then, as Linux faults them in
@@ -1755,7 +1763,8 @@ kernel.
   their errors, VMA by VMA as the other advice goes. `MADV_GUARD_INSTALL`
   makes the pages of the range guard pages, as Linux's guard PTE markers:
   their contents go (a file mapping's read the file again), and an access
-  to one raises `SIGSEGV` with `SEGV_MAPERR`, as one to no mapping would,
+  to one raises `SIGSEGV` with `SEGV_MAPERR`, as one to no mapping would
+  (`SEGV_ACCERR` where the mapping does not permit it),
   and a system call's copy gives `EFAULT`, as do `MADV_POPULATE_READ` and
   `MADV_POPULATE_WRITE`; `mlock`, which cannot bring one in, gives
   `ENOMEM`. Guards split no VMA, stay through `MADV_DONTNEED` and other
@@ -4039,7 +4048,9 @@ kernel.
   directory there binds onto a directory (`/proc`, `/dev` or one below
   them): each path below the mount's place is the kernel's path below the
   directory, so it shows what the kernel generates there, `..` at the
-  mount's root leaves it, and a working directory there is the mount's
+  mount's root leaves it for the directory above the mount's place (from a
+  descriptor and with `openat2`'s flags too, where `RESOLVE_NO_XDEV` gives
+  `EXDEV`), and a working directory there is the mount's
   place, which `getcwd` names (a missing name is `ENOENT` to `chdir` too).
   A mount of a namespace's file (`/proc/<pid>/ns`, or a descriptor of one
   through `/proc/self/fd`) is nsfs's, as `ip netns` and `unshare` make them
@@ -4214,7 +4225,9 @@ kernel.
   program on a `nosuid` mount, or on a superblock of a user namespace the
   caller is not in, runs without its set-user-ID and set-group-ID bits and
   its file capabilities (`mnt_may_suid`); for a script that is its
-  interpreter, the file that runs.
+  interpreter, the file that runs. A descriptor goes by the flags that the
+  mount it was opened on has now, for its link in `/proc/self/fd` too, also
+  of a file the kernel makes: remounted, moved, covered or detached since.
 
 - A read-only mount, or one of a read-only superblock, refuses what writes
   with `EROFS` where Linux's `mnt_want_write` does, after the errors that
@@ -4757,6 +4770,16 @@ kernel.
   namespace without a network has none (`ENOTTY`). Another interface name
   is `ENODEV`. `SIOCGIFNAME` (`if_indextoname`) names the device of the
   index (`ENODEV` for none).
+  `SIOCGIFMTU`, `SIOCGIFHWADDR` and `SIOCGIFTXQLEN` give a device's MTU,
+  its link's type and address and the length of its queue, as netlink shows
+  them, and `SIOCGIFMETRIC` and `SIOCGIFMAP` zeros, on a socket of any
+  family. On an AF_INET one, `SIOCGIFADDR`, `SIOCGIFNETMASK`,
+  `SIOCGIFBRDADDR` and `SIOCGIFDSTADDR` tell of an IPv4 address by its
+  label, such as `eth0` or `eth0:1`: of the one the request gives where the
+  label has it, and else of the label's first, or `EADDRNOTAVAIL`. What
+  follows a `:` is no part of the device's name for the others.
+  `SIOCGIFCONF` lists the label and address of every IPv4 address, as many
+  whole entries as there is room for, or says how much they take.
 
 - A netlink socket (`AF_NETLINK`, `SOCK_RAW` or `SOCK_DGRAM`, protocol
   `NETLINK_ROUTE`) shows and changes the devices of the network namespace
@@ -4769,7 +4792,11 @@ kernel.
     or a negative one when that is taken; `connect` or the first send binds
     an unbound socket the same way; `getsockname` and `getpeername` give
     the port and groups; a datagram to another socket's port reaches it
-    (`ECONNREFUSED` for none). To a group, one of more than 4193984 bytes
+    (`ECONNREFUSED` for none). One to a group, the lowest of the address's
+    or the peer's, reaches the group's members first, but for its sender
+    and the socket at the port it is for as well, as the sender's message,
+    and then that port, where the kernel's takes it as a request: what
+    that gives is the send's result. Of more than 4193984 bytes it
     is `ENOBUFS`. `recvmsg` gives the sender's `sockaddr_nl`,
     `MSG_PEEK` and `MSG_TRUNC` work, and `SO_RCVBUF`, `SO_SNDBUF`,
     `SO_RCVTIMEO`, `NETLINK_PKTINFO`, `NETLINK_BROADCAST_ERROR`,
@@ -4945,7 +4972,11 @@ kernel.
     through the end (`RTA_OIF`); coming up brings them for its addresses
     after its link message, going down takes all but the local ones
     without a word, and while it is up without its carrier they are
-    `RTNH_F_LINKDOWN` (`fib_check_nh_nongw`, `NETDEV_CHANGE`). A route the
+    `RTNH_F_LINKDOWN` (`fib_check_nh_nongw`, `NETDEV_CHANGE`). One taken
+    away takes the routes from its primary address, but for a broadcast or
+    local one that another address of that primary has (`fib_del_ifaddr`).
+    An address that is a broadcast route's already has its local route alone
+    (`fib_valid_prefsrc`). A route the
     guest adds through an end without a gateway is taken as well
     (`ENETDOWN` while the end is down, `ENODEV` for a device there is
     not), and one with a gateway (`RTA_GATEWAY`) goes through the end it
@@ -5094,7 +5125,9 @@ kernel.
     address keeps it as its IPv4 source (`__inet6_bind`), so its routes to
     IPv4 fail: `EINVAL` from a group or the limited broadcast address,
     `ENETUNREACH` from a subnet's, for UDP's `sendto` and `connect` and
-    TCP's `connect`. A group or the
+    TCP's `connect`. So do those of an IPv4 address taken away from the
+    namespace since the `bind`, a connected UDP socket's `send` too, until
+    it is back, but for an `IP_TRANSPARENT` socket. A group or the
     limited broadcast address from a socket bound to an end's address, or
     to `lo`'s while it is up, needs no route: it goes out through that
     device (`ip_route_output_key_hash_rcu`).
@@ -5856,6 +5889,12 @@ kernel.
     any of which anyone may join; `nlctrl`'s `notify` is group 16, which
     hears nothing, as no family comes or goes.
 
+- A netlink socket of protocol `NETLINK_USERSOCK` is for what programs tell
+  one another, with ports of its own and 32 groups. Anyone may send and
+  connect to a port or a group of it, but joining a group takes
+  `CAP_NET_ADMIN` (`EPERM`). The kernel has no socket there, so a send to
+  port 0 is `ECONNREFUSED`, one that reached its group too.
+
 - A socket-diagnostics netlink socket (protocol `NETLINK_SOCK_DIAG`)
   tells of the AF_UNIX, TCP and UDP sockets of the network namespace it was
   made in, as Linux's `sock_diag`, `unix_diag`, `inet_diag`, `tcp_diag` and
@@ -6606,7 +6645,8 @@ kernel.
   in a directory the kernel generates or in `/dev/mqueue`, and for a
   `link`'s new name anywhere once its old name is found. The calls that
   remove such a name or move it (`unlink`, `rmdir`, `rename`) ask the way
-  first too.
+  first too, and so does every call that looks one up, also where a bind
+  mount shows it at another place.
 
 - Slashes at the end of a path, or of the text of the symbolic link it ends
   at, ask for a directory, however many there are: a file there is
@@ -9539,8 +9579,9 @@ kernel.
     is `ETH_P_IP` or `ETH_P_IPV6`; `pkt_type` `PACKET_HOST`,
     `PACKET_BROADCAST` or `PACKET_LOOPBACK`; `ifindex` and
     `ingress_ifindex` the loopback's (1) or the veth end it came in on;
-    `priority` the sender's `SO_PRIORITY`, or 0 across a veth pair
-    (`____dev_forward_skb`); `hash` a connected socket's `sk_txhash`, the
+    `priority` and `mark` the sender's `SO_PRIORITY` and `SO_MARK`, or what
+    its `sendmsg` gave, but 0 across a veth pair (`____dev_forward_skb`),
+    the mark only into another namespace; `hash` a connected socket's `sk_txhash`, the
     flow's for IPv6, else 0; the rest 0. Classic loads see the same, with
     `SKF_AD_HATYPE` `ARPHRD_LOOPBACK` or `ARPHRD_ETHER` and
     `SKF_AD_PAY_OFFSET` 8. The helpers run as the sending task, in whose
@@ -10569,12 +10610,13 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `EINPROGRESS` and then `SO_ERROR` for a nonblocking socket).
   - **Data**: `read`, `write`, `send`/`recv`, `sendto`/`recvfrom` and
     `sendmsg`/`recvmsg`, with `MSG_PEEK`, `MSG_WAITALL`, `MSG_DONTWAIT` and
-    `MSG_NOSIGNAL`. On TCP a blocking `MSG_PEEK` with `MSG_WAITALL` waits
-    until all the bytes it asks for have come, as Linux's does, and leaves
-    them. Its time, the end of the input, an error, a signal or an urgent
-    byte that is next ends it with fewer, and it ends before bytes for which
-    it cannot write its buffer. `SO_PEEK_OFF` moves on with each part it
-    finds. A write goes on until all is sent. A connection the peer
+    `MSG_NOSIGNAL`. On TCP a blocking receive with `MSG_WAITALL` waits
+    until all the bytes it asks for have come, as Linux's does; with
+    `MSG_PEEK` too it leaves them. Its time, the end of the input, an error, a
+    signal or an urgent byte that is next ends it with fewer, and it ends
+    before bytes for which it cannot write its buffer: the next call finds
+    the error, the urgent byte or those bytes. `SO_PEEK_OFF` moves on with
+    each part a peek finds. A write goes on until all is sent. A connection the peer
     reset gives its error once, then the end of input. Sending on a socket
     that never connected, or after `shutdown(SHUT_WR)`, is `EPIPE` with
     `SIGPIPE`; receiving on one that never connected is `ENOTCONN`, or the
@@ -10759,6 +10801,13 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `int`'s (`EINVAL`) and a bad pointer (`EFAULT`) are told of before the
     name is looked at, but for `SO_BINDTODEVICE`. `SO_PRIORITY` is 0 to 6,
     or any value with `CAP_NET_RAW` or `CAP_NET_ADMIN` (`EPERM` else).
+    A packet carries its sender's `SO_MARK` and `SO_PRIORITY`, and a
+    datagram those of its `sendmsg`'s control messages, which need the same
+    capabilities; an `IP_TOS` message sets its priority too. A veth pair
+    clears the priority, and the mark where it leads into another network
+    namespace. A UDP socket with `SO_RCVMARK` or `SO_RCVPRIORITY`
+    receives them as control messages (`SO_MARK`, `SO_PRIORITY`), after a
+    timestamp; TCP and AF_UNIX keep both options and give nothing.
     `IPV6_V6ONLY` of a null pointer is 0. A level the socket does not have
     reads as `EOPNOTSUPP` on an IPv4 socket and as `ENOPROTOOPT` on an IPv6
     one.
@@ -11117,6 +11166,8 @@ one only with an `--allow-net`.
   `AF_INET` address too, which its names show IPv4-mapped (with
   `IPV6_V6ONLY` the send is `ENETUNREACH`, the connect `EAFNOSUPPORT`);
   `AF_UNSPEC` names no address for a send, and another family is `EINVAL`.
+  Bound to an IPv4-mapped address, it sends and connects to no IPv6 address
+  (`EAFNOSUPPORT`), and `::` is `::ffff:127.0.0.1`.
   TCP's sends pass over the address. A datagram holds up to 65507 bytes
   over IPv4 and 65527 over IPv6 (`EMSGSIZE`), may be empty, and is cut to
   the reader's buffer (`MSG_TRUNC`); `FIONREAD` gives the first one's
@@ -11400,6 +11451,10 @@ one only with an `--allow-net`.
   handler has run, which runs with that mask; the original mask is back after
   it. The mask stays through a stop, as on Linux, so a signal that only it
   unblocks, sent while the thread is stopped, is taken as the stop ends.
+- A handler's frame has the `trapno`, `err` and `cr2` of the last exception
+  of the thread's own code that gave a signal, whatever the signal it handles
+  is of, as Linux keeps them for the task: a new thread or process starts
+  with its maker's, and an exec keeps them.
 - On its way back to user space a thread takes every signal it may, as
   Linux's `exit_to_user_mode_loop`: its own pending ones by number, then the
   process's by number (`dequeue_signal`), the synchronous ones (`SIGSEGV`,
@@ -11408,6 +11463,13 @@ one only with an `--allow-net`.
   goes on the one before, with the mask that handler runs with, so the last
   frame's handler runs first, and a signal that mask blocks waits for its
   `rt_sigreturn`. Only the first can restart the call the thread was in.
+- An alternate signal stack has Linux's rules, from `sigaltstack` and from the
+  frame of an `rt_sigreturn`: one that the call would refuse, or that the
+  thread runs on, is left as it is and the frame is restored all the same.
+  The stack's top is on it and its lowest address is not, and a thread is
+  never on one with `SS_AUTODISARM`, which any handler's start takes away. A
+  signal whose frame would leave the alternate stack is not delivered: the
+  thread gets `SIGSEGV`.
 - An `rt_sigreturn` whose frame cannot be restored takes the mask of a
   frame that it could read first, and then forces `SIGSEGV` from the kernel
   (`SI_KERNEL`), as Linux: it goes ahead of the signals that wait and ends
@@ -11428,7 +11490,15 @@ one only with an `--allow-net`.
   address. Not where its floating-point state cannot be read, or its `cs`
   or an `ss` that it says to restore strictly does not load: that one
   cannot be restored, registers and all
-  ([Limitations](limitations.md)).
+  ([Limitations](limitations.md)). Nor is a frame whose stack pointer is
+  above user space: the thread goes on with it, an instruction that uses
+  it faults there.
+- A signal whose handler's frame cannot be written, as on such a stack,
+  becomes a `SIGSEGV` from the kernel, as by Linux's `force_sigsegv`. A
+  handler of `SIGSEGV` with an alternate stack takes it, with the registers
+  and the masks the thread had; with none, or with `SIGSEGV` blocked or
+  ignored, it ends the process, and so does a frame of `SIGSEGV`'s own
+  handler that cannot be written.
 - `sigaction` keeps and shows only the flags Linux knows (`UAPI_SA_FLAGS`:
   `SA_NOCLDSTOP`, `SA_NOCLDWAIT`, `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`,
   `SA_NODEFER`, `SA_RESETHAND`, `SA_EXPOSE_TAGBITS`, `SA_RESTORER`), so a

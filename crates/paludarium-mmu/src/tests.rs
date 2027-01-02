@@ -3473,9 +3473,12 @@ fn mremap_dontunmap_keeps_the_place_it_left_apart_from_the_moved_vma() {
     assert_eq!(m.map_count(), 1);
 }
 
+/// What an `mremap` of several mappings gives, and the moves it made: from
+/// where, to where and how long.
+type Moved = (Result<GuestAddr, Errno>, Vec<(u64, u64, u64)>);
 /// An `mremap` of several VMAs with a gap among them to page 8, which
 /// moves each as far as the others (`remap_move`).
-fn several_to_page_8(m: &AddressSpace) -> (Result<GuestAddr, Errno>, Vec<(u64, u64, u64)>) {
+fn several_to_page_8(m: &AddressSpace) -> Moved {
     let page = |n: u64| GuestAddr(0x40000 + n * PAGE_SIZE);
     let mut moves = Vec::new();
     let how = Remap {

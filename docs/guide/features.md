@@ -11432,6 +11432,11 @@ one only with an `--allow-net`.
   above user space: the thread goes on with it, an instruction that uses
   it faults there, and a signal whose handler would run on that stack
   becomes a `SIGSEGV`.
+- `SA_RESETHAND` makes the action the default as its handler starts, and
+  leaves its flags and its mask.
+- `rt_sigtimedwait` and a signalfd take `SIGSEGV`, `SIGBUS`, `SIGILL`,
+  `SIGTRAP`, `SIGFPE` and `SIGSYS` before a lower number, as a delivery does
+  (`next_signal`'s `SYNCHRONOUS_MASK`).
 - `sigaction` keeps and shows only the flags Linux knows (`UAPI_SA_FLAGS`:
   `SA_NOCLDSTOP`, `SA_NOCLDWAIT`, `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`,
   `SA_NODEFER`, `SA_RESETHAND`, `SA_EXPOSE_TAGBITS`, `SA_RESTORER`), so a

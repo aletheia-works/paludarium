@@ -9528,6 +9528,9 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   戻せないフレームではありません。スレッドはそのスタックポインターで続き、それを使う命令が
   そこでフォールトします。そのスタックで動くはずのハンドラのシグナルは、`SIGSEGV` に
   なります。
+- `SA_RESETHAND` は、ハンドラが始まるときに動作を既定へ戻し、フラグとマスクは残します。
+- `rt_sigtimedwait` と signalfd は、シグナルを届けるときと同じく、`SIGSEGV`、`SIGBUS`、`SIGILL`、`SIGTRAP`、
+  `SIGFPE`、`SIGSYS` を、それより小さい番号のものより先に取ります（`next_signal` の `SYNCHRONOUS_MASK`）。
 - `sigaction` は Linux が知っているフラグ（`UAPI_SA_FLAGS`: `SA_NOCLDSTOP`、`SA_NOCLDWAIT`、
   `SA_SIGINFO`、`SA_ONSTACK`、`SA_RESTART`、`SA_NODEFER`、`SA_RESETHAND`、
   `SA_EXPOSE_TAGBITS`、`SA_RESTORER`）だけを残して見せるので、プログラムは

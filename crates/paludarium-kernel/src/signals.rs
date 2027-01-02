@@ -945,10 +945,11 @@ pub(crate) fn install(
         cpu: cpu.clone(),
         alt_stack: old_stack,
     });
-    if action.flags & SA_RESETHAND != 0 {
-        process
-            .signal_actions
-            .insert(signal.number, SignalAction::default());
+    if action.flags & SA_RESETHAND != 0
+        && let Some(undone) = process.signal_actions.get_mut(&signal.number)
+    {
+        // `get_signal`: its flags and its mask stay.
+        undone.handler = 0;
     }
     process.signal_mask |= action.mask;
     if action.flags & SA_NODEFER == 0 {
@@ -1164,13 +1165,17 @@ pub(crate) struct RealTimer {
     pub deadline: Option<u64>,
     pub interval: u64,
 }
-/// The index of the lowest-numbered signal in `set` (bit n-1 for signal n).
+/// The index of the signal in `set` (bit n-1 for signal n) that
+/// `next_signal` takes: one of [`SYNCHRONOUS_MASK`] first, then the lowest.
 pub(crate) fn lowest_in(pending: &[PendingSignal], set: u64) -> Option<usize> {
     pending
         .iter()
         .enumerate()
         .filter(|(_, s)| (1..=64).contains(&s.number) && set >> (s.number - 1) & 1 != 0)
-        .min_by_key(|(index, s)| (s.number, *index))
+        .min_by_key(|(index, s)| {
+            let first = SYNCHRONOUS_MASK & (1u64 << (s.number - 1)) != 0;
+            (!first, s.number, *index)
+        })
         .map(|(index, _)| index)
 }
 /// Whether signal `number`, of the default action, ends the process as it

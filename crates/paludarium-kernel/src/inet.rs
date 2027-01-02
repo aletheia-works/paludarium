@@ -333,6 +333,7 @@ const MSG_TRUNC: u64 = 0x20;
 const MSG_EOR: u64 = 0x80;
 const MSG_CTRUNC: u32 = 0x8;
 const MSG_DONTWAIT: u64 = 0x40;
+const MSG_FASTOPEN: u64 = 0x2000_0000;
 const MSG_WAITALL: u64 = 0x100;
 const MSG_ERRQUEUE: u64 = 0x2000;
 const MSG_NOSIGNAL: u64 = 0x4000;
@@ -5960,7 +5961,11 @@ impl InetSocket {
             self.renew(&mut self.lock());
             return Ok(0);
         };
-        let mut options = *self.options();
+        let mut options = {
+            let mut options = self.options();
+            options.kept.no_cookie |= options.kept.fast_connect;
+            *options
+        };
         let wait = crate::sockets::wait_for(c, self.timeout(false))?;
         self.settle();
         let stream = {
@@ -8065,7 +8070,6 @@ impl InetSocket {
         to: Option<&[u8]>,
         flags: u64,
     ) -> Result<(), Errno> {
-        const MSG_FASTOPEN: u64 = 0x2000_0000;
         match to {
             Some(to) if self.datagram => self.landlock(c, to, crate::landlock::Names::Send)?,
             Some(to) if flags & MSG_FASTOPEN != 0 => {
@@ -8074,6 +8078,25 @@ impl InetSocket {
             _ => {}
         }
         self.landlock_port(c)
+    }
+    /// A send with `MSG_FASTOPEN` to the address `raw` connects first, as
+    /// it would with no cookie (`tcp_sendmsg_fastopen`): no data goes with
+    /// the SYN. `AF_UNSPEC`, which would disconnect, is `EOPNOTSUPP`.
+    fn fast_open(
+        &self,
+        c: &mut Context<'_>,
+        raw: Option<&[u8]>,
+        nowait: bool,
+    ) -> Result<(), Errno> {
+        if raw.and_then(family_of) == Some(AF_UNSPEC) {
+            return Err(EOPNOTSUPP);
+        }
+        let raw = raw.unwrap_or_default();
+        let address = parse_address(self.family, raw)
+            .map_err(|error| if self.taken() { EISCONN } else { error })?;
+        let nowait = nowait || self.nonblocking();
+        self.options().kept.no_cookie = true;
+        self.connect(c, address, nowait).map(|_| ())
     }
     /// Whether a socket of `options` may bind an address its namespace does
     /// not have (`inet_can_nonlocal_bind`, `ipv6_can_nonlocal_bind`): with
@@ -8781,6 +8804,7 @@ impl InetSocket {
         }
         let child = InetSocket::new(self.family, false, &self.network, &self.host, &self.hub, 0);
         let deferred = std::mem::take(&mut options.defer_accept) != 0;
+        options.kept.accepted();
         *child.options() = options;
         // `sk_clone_lock` copies the listener's `sk_uid` and mark.
         child.signals.own_lowat.store(
@@ -10908,8 +10932,13 @@ impl InetSocket {
     /// monotonic clock: a listener's queue, a handshake's tries, or what
     /// its connection has carried (see [`tcp_info`]).
     fn tcp_info(&self, s: &State, options: &Options, now: Option<u64>) -> TcpInfo {
-        self.unpaced_info(s, now)
-            .paced(options.kept.pacing, s.stream.is_some())
+        let info = self
+            .unpaced_info(s, now)
+            .paced(options.kept.pacing, s.stream.is_some());
+        TcpInfo {
+            no_cookie: options.kept.no_cookie,
+            ..info
+        }
     }
     fn unpaced_info(&self, s: &State, now: Option<u64>) -> TcpInfo {
         let uptime = now.unwrap_or(0) / 1_000_000;
@@ -11107,19 +11136,23 @@ fn parse_address(family: Family, raw: &[u8]) -> Result<Option<SocketAddr>, Errno
     Ok(Some(address))
 }
 /// The address `raw` that a send of `len` bytes names, if any, as the
-/// protocol checks it: TCP passes over it, and UDP sends to no port 0. UDP
+/// protocol checks it: TCP connects to it with `MSG_FASTOPEN` and else
+/// passes over it, and UDP sends to no port 0. UDP
 /// binds a port first, which stays though the send then fails
 /// (`inet_send_prepare`), once Landlock allows the send. An IPv4 socket
 /// takes `AF_UNSPEC` as its own family, for old programs. An IPv6 one takes
 /// an IPv4 address, unless `IPV6_V6ONLY`, and `AF_UNSPEC` as no address.
 fn destination(
-    c: &Context<'_>,
+    c: &mut Context<'_>,
     socket: &InetSocket,
     raw: Option<&[u8]>,
     (len, flags): (usize, u64),
 ) -> Result<Option<SocketAddr>, Errno> {
     socket.landlock_send(c, raw, flags)?;
     if !socket.datagram {
+        if flags & MSG_FASTOPEN != 0 {
+            socket.fast_open(c, raw, flags & MSG_DONTWAIT != 0)?;
+        }
         return Ok(None);
     }
     socket.take_port()?;
@@ -13647,6 +13680,17 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         (1, 16 | 34 | 76 | 83 | 86) => {
             option_int(c, at, len)?;
             return Err(EOPNOTSUPP);
+        }
+        // `TCP_FASTOPEN` and `TCP_FASTOPEN_CONNECT` are of a socket with no
+        // connection, the second of no listener either.
+        (6, 23 | 30)
+            if tcp && {
+                let s = socket.lock();
+                s.stream.is_some() || name == 30 && s.listen.is_some()
+            } =>
+        {
+            option_int(c, at, len)?;
+            return Err(Errno::EINVAL);
         }
         _ if kept::is_kept(level, name, tcp) => {
             let value = if level == 0 {

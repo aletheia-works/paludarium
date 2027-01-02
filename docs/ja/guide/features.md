@@ -8909,7 +8909,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `TCP_LINGER2`、`TCP_INQ`（`recvmsg` のたびに、読み残したバイト数を `TCP_CM_INQ` の
     メッセージで返します。相手の終わりは 1 と数えます）、`TCP_CONGESTION`（既定の `cubic` か
     `reno`。ほかの名前は `ENOENT`）、`TCP_CC_INFO` と `TCP_ULP`（空で読め、設定できる
-    プロトコルはなく `ENOENT`）、`SO_MAX_PACING_RATE`、`SO_BUF_LOCK`、`SO_NO_CHECK`、
+    プロトコルはなく `ENOENT`）、`TCP_FASTOPEN` と `TCP_FASTOPEN_CONNECT`
+    （`MSG_FASTOPEN` を付けた送信は先に接続します。Linux の既定の `tcp_fastopen` と同じく、
+    クッキーを渡す待ち受けはないので、SYN と一緒にデータは送りません）、`SO_MAX_PACING_RATE`、`SO_BUF_LOCK`、`SO_NO_CHECK`、
     `TCP_INFO`（読み出しのみ）、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、
     `IP_RECVTOS`、`IP_PKTINFO`、
     `IP_RECVORIGDSTADDR`、`IP_RECVOPTS`（ここのパケットはオプションを持たないので、

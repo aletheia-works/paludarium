@@ -24,9 +24,11 @@ const SO_TXREHASH: u64 = 74;
 const IP_RETOPTS: u64 = 7;
 const IP_PASSSEC: u64 = 18;
 const IP_CHECKSUM: u64 = 23;
-/// `IPPROTO_TCP`. The first two do something: the socket's close
-/// ([`Kept::orphaned`]) and its receives go by them.
+/// `IPPROTO_TCP`. `TCP_LINGER2` and `TCP_INQ` do something: the socket's
+/// close ([`Kept::orphaned`]) and its receives go by them.
 const TCP_LINGER2: u64 = 8;
+const TCP_FASTOPEN: u64 = 23;
+const TCP_FASTOPEN_CONNECT: u64 = 30;
 const TCP_INQ: u64 = 36;
 const TCP_THIN_LINEAR_TIMEOUTS: u64 = 16;
 const TCP_THIN_DUPACK: u64 = 17;
@@ -54,6 +56,14 @@ pub(super) struct Kept {
     /// Seconds, 0 for the default (`tcp_fin_timeout`), -1 for none.
     linger2: i32,
     pub(super) tell_left: bool,
+    /// `TCP_FASTOPEN`, the most requests that wait with data: with the
+    /// default `tcp_fastopen` no listener takes any.
+    fast_open: u16,
+    /// `TCP_FASTOPEN_CONNECT`: a connect asks for a cookie, which no one
+    /// gives, and goes as any other.
+    pub(super) fast_connect: bool,
+    /// It asked and had none (`TFO_COOKIE_UNAVAILABLE`).
+    pub(super) no_cookie: bool,
     /// `SO_MAX_PACING_RATE`, and the rate that it has come down to on a
     /// socket with no connection (`sk_pacing_rate`): bytes a second. Nothing
     /// sent here waits for it.
@@ -85,6 +95,9 @@ impl Default for Kept {
             checksum: false,
             linger2: 0,
             tell_left: false,
+            fast_open: 0,
+            fast_connect: false,
+            no_cookie: false,
             pacing: (u64::MAX, u64::MAX),
             congestion: 0,
             thin_timeouts: false,
@@ -120,6 +133,8 @@ pub(super) fn is_kept(level: u64, name: u64, tcp: bool) -> bool {
                 name,
                 TCP_LINGER2
                     | TCP_INQ
+                    | TCP_FASTOPEN
+                    | TCP_FASTOPEN_CONNECT
                     | TCP_THIN_LINEAR_TIMEOUTS
                     | TCP_THIN_DUPACK
                     | TCP_RTO_MAX_MS
@@ -148,6 +163,11 @@ fn whole_ms(value: i32) -> Result<i32, Errno> {
     }
 }
 impl Kept {
+    /// What an accepted connection does not take from its listener.
+    pub(super) fn accepted(&mut self) {
+        self.fast_open = 0;
+        self.no_cookie = false;
+    }
     /// How many seconds a closed connection waits for the other side's end
     /// once its own was acknowledged (`FIN_WAIT2`, `TCP_LINGER2`): none for
     /// it to end at once.
@@ -200,6 +220,9 @@ impl Kept {
             (1, SO_TXREHASH) => self.tx_rehash = value == -1 || flag(value)?,
             (6, TCP_LINGER2) => self.linger2 = value.clamp(-1, FIN_TIMEOUT_MAX),
             (6, TCP_INQ) => self.tell_left = flag(value)?,
+            (6, TCP_FASTOPEN) if value < 0 => return Err(Errno::EINVAL),
+            (6, TCP_FASTOPEN) => self.fast_open = value.min(4096) as u16,
+            (6, TCP_FASTOPEN_CONNECT) => self.fast_connect = flag(value)?,
             (6, TCP_THIN_LINEAR_TIMEOUTS) => self.thin_timeouts = flag(value)?,
             // Taken and not kept.
             (6, TCP_THIN_DUPACK) => {
@@ -233,6 +256,8 @@ impl Kept {
             (6, TCP_LINGER2) if self.linger2 == 0 => FIN_TIMEOUT,
             (6, TCP_LINGER2) => self.linger2,
             (6, TCP_INQ) => self.tell_left.into(),
+            (6, TCP_FASTOPEN) => self.fast_open.into(),
+            (6, TCP_FASTOPEN_CONNECT) => self.fast_connect.into(),
             (6, TCP_THIN_LINEAR_TIMEOUTS) => self.thin_timeouts.into(),
             (6, TCP_RTO_MAX_MS) => self.rto_max,
             (6, TCP_RTO_MIN_US) => self.rto_min,

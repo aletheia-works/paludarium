@@ -24,7 +24,9 @@
 enum {
     CONGESTION = 13,
     LINGER2 = 8,
+    FASTOPEN = 23,
     CC_INFO = 26,
+    FASTOPEN_CONNECT = 30,
     ULP = 31,
     INQ = 36,
     NO_CHECK = 11,
@@ -41,6 +43,8 @@ static const struct option {
     {"SO_BUF_LOCK", SOL_SOCKET, BUF_LOCK},
     {"TCP_LINGER2", IPPROTO_TCP, LINGER2},
     {"TCP_INQ", IPPROTO_TCP, INQ},
+    {"TCP_FASTOPEN", IPPROTO_TCP, FASTOPEN},
+    {"TCP_FASTOPEN_CONNECT", IPPROTO_TCP, FASTOPEN_CONNECT},
 };
 #define OPTIONS (sizeof options / sizeof *options)
 
@@ -57,6 +61,8 @@ static void set(const struct option *of, int fd, int value, socklen_t length) {
     printf("    set %d of %u: %s", value, length, result(done));
     get(of, fd);
 }
+static void receive(const char *what, int fd, size_t room, int flags, size_t control);
+
 static void values(int family, int type) {
     static const int values[] = {1,   0,   2,   3,      4,      -1,      59,
                                  120, 121, 255, 100000, 262144, INT_MIN, INT_MAX};
@@ -195,6 +201,50 @@ static void taken(void) {
     }
 }
 
+/* No side has a cookie here, so the connection opens as any. */
+static void fast_open(void) {
+    printf("fast open\n");
+    int ends[2], on = 1;
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in own = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t length = sizeof own;
+    bind(listener, (struct sockaddr *)&own, sizeof own);
+    listen(listener, 4);
+    for (unsigned i = 5; i < 7; i++) {
+        printf("  %s of a listener\n", options[i].name);
+        set(&options[i], listener, 1, 4);
+    }
+    getsockname(listener, (struct sockaddr *)&own, &length);
+    for (int i = 0; i < 2; i++) {
+        ends[0] = socket(AF_INET, SOCK_STREAM, 0);
+        if (i == 0)
+            setsockopt(ends[0], IPPROTO_TCP, FASTOPEN_CONNECT, &on, sizeof on);
+        else
+            printf("  sendto: %zd\n", sendto(ends[0], "abc", 3, MSG_FASTOPEN,
+                                            (struct sockaddr *)&own, sizeof own));
+        if (i == 0)
+            printf("  connect: %s\n", result(connect(ends[0], (struct sockaddr *)&own, sizeof own)));
+        ends[1] = accept(listener, NULL, NULL);
+        for (int end = 0; end < 2; end++) {
+            unsigned char info[256];
+            length = sizeof info;
+            getsockopt(ends[end], IPPROTO_TCP, TCP_INFO, info, &length);
+            printf("  %s: state %u, flags %#x\n", end == 0 ? "connected" : "accepted", info[0],
+                   info[7]);
+            for (unsigned of = 5; of < 7; of++) {
+                printf("  %s\n", options[of].name);
+                set(&options[of], ends[end], 0, 4);
+                set(&options[of], ends[end], 1, 4);
+                set(&options[of], ends[end], 2, 4);
+            }
+        }
+        receive("what came", ends[1], 9, MSG_DONTWAIT, 64);
+        close(ends[0]);
+        close(ends[1]);
+    }
+    close(listener);
+}
+
 static void receive(const char *what, int fd, size_t room, int flags, size_t control) {
     char data[32];
     union {
@@ -291,6 +341,7 @@ int main(void) {
     congestion();
     taken();
     left_to_read();
+    fast_open();
     linger(-1, 1);
     linger(-1, 0);
     linger(5, 1);

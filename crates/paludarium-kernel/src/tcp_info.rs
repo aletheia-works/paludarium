@@ -69,6 +69,9 @@ pub(crate) struct TcpInfo {
     /// `tcpi_snd_wscale` and `tcpi_rcv_wscale`.
     pub(crate) wscale: (u8, u8),
     pub(crate) app_limited: bool,
+    /// `tcpi_fastopen_client_fail`: a connect asked for a cookie and had
+    /// none.
+    pub(crate) no_cookie: bool,
     pub(crate) rto: u32,
     pub(crate) ato: u32,
     pub(crate) snd_mss: u32,
@@ -160,6 +163,7 @@ impl TcpInfo {
             options: 0,
             wscale: (0, 0),
             app_limited: true,
+            no_cookie: false,
             rto: RTO_INIT,
             ato: 0,
             snd_mss: DEFAULT_MSS,
@@ -296,6 +300,7 @@ impl TcpInfo {
             options: OPTIONS,
             wscale: carried.wscale,
             app_limited: true,
+            no_cookie: false,
             rto: counts.rto,
             ato: counts.ato,
             snd_mss: counts.snd_mss,
@@ -357,6 +362,7 @@ impl TcpInfo {
             options: 0,
             wscale: (0, 0),
             app_limited: false,
+            no_cookie: false,
             rto: 0,
             ato: 0,
             snd_mss: 0,
@@ -413,7 +419,7 @@ impl TcpInfo {
         out[4] = self.backoff;
         out[5] = self.options;
         out[6] = self.wscale.0 & 0xf | self.wscale.1 << 4;
-        out[7] = u8::from(self.app_limited);
+        out[7] = u8::from(self.app_limited) | u8::from(self.no_cookie) << 1;
         let words = [
             (8, self.rto),
             (12, self.ato.min(DELACK_MAX)),

@@ -6745,6 +6745,52 @@ fn a_tcp_socket_with_tcp_inq_tells_what_is_left() {
     assert_eq!(receive(&mut f, 2, 0), (1, 1));
     assert_eq!(receive(&mut f, 2, 0), (0, 1));
 }
+/// A send with `MSG_FASTOPEN` connects and then sends, as no one has a
+/// cookie, and `TCP_FASTOPEN_CONNECT` changes nothing of a connect;
+/// `tcpi_fastopen_client_fail` tells of both.
+#[test]
+fn a_fast_open_connects_as_any() {
+    const FASTOPEN: u64 = 0x2000_0000;
+    let mut f = network_fixture(&[]);
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let set = |f: &mut Fixture, fd: u64, name: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 6, name, DATA + 0x280, 4, 0])
+    };
+    let (listener, port) = loopback_listener(&mut f, 8);
+    for (value, kept) in [(5, 5), (5000, 4096)] {
+        assert_eq!(set(&mut f, listener, 23, value), 0);
+        assert_eq!(int_option(&mut f, listener, 6, 23), (0, kept));
+    }
+    assert_eq!(set(&mut f, listener, 23, -1), fail(22));
+    assert_eq!(set(&mut f, listener, 30, 1), fail(22));
+
+    let client = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    f.mem.write(GuestAddr(DATA + 0x180), &[0; 16]).unwrap();
+    let to = |at: u64| [client, DATA + 0x1000, 3, FASTOPEN, DATA + at, 16];
+    assert_eq!(f.ret(44, to(0x180)), fail(95));
+    assert_eq!(
+        f.ret(44, [client, DATA + 0x1000, 3, FASTOPEN, 0, 0]),
+        fail(22)
+    );
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    assert_eq!(f.ret(44, to(0x100)), 3);
+    assert_eq!(f.ret(44, to(0x100)), fail(106));
+    let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    assert_eq!(f.ret(45, [server, DATA + 0x2000, 16, 0x40, 0, 0]), 3);
+    assert_eq!(int_option(&mut f, server, 6, 23), (0, 0));
+    assert_eq!(set(&mut f, server, 23, 1), fail(22));
+
+    let other = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    assert_eq!(set(&mut f, other, 30, 2), fail(22));
+    assert_eq!(set(&mut f, other, 30, 1), 0);
+    assert_eq!(f.ret(42, [other, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(set(&mut f, other, 30, 0), fail(22));
+    let failed = [client, other, server].map(|fd| tcp_info(&mut f, fd, 512).1[7] >> 1);
+    assert_eq!(failed, [1, 1, 0]);
+}
 /// `TCP_CONGESTION` takes the names built into Linux, `SO_MAX_PACING_RATE`
 /// 4 bytes or 8, and `SO_BUF_LOCK` tells of a buffer that was sized; an
 /// accepted connection has its listener's.

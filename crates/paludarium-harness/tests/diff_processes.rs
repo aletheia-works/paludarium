@@ -943,6 +943,7 @@ mod linux {
         by_proc_links_shm => ("by-proc-links-shm", "by-proc-links", root),
         // Limits the namespaces and tasks of a user, which needs root.
         clone_base_order => ("clone-base-order", "clone-base-order", root),
+        clone_flags => ("clone-flags", "clone-flags"),
         clone_high_bits => ("clone-high-bits", "process"),
         clone_parent => ("clone-parent", "clone-parent"),
         clone_sighand => ("clone-sighand", "process"),

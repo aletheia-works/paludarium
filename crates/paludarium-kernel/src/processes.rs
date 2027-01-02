@@ -4256,6 +4256,13 @@ impl Kernel {
             self.processes.changed().notify();
         }
     }
+    /// Lets the thread go on that made this one with `CLONE_VFORK`.
+    pub(crate) fn release_vfork_thread(&self) {
+        if let Some(release) = &self.thread_release {
+            release.store(true, Ordering::SeqCst);
+            self.processes.changed().notify();
+        }
+    }
     pub fn abandon_child(&mut self, pid: u32, tid: u32) {
         if pid == self.process.pid {
             self.abandon_thread(tid);
@@ -4281,7 +4288,11 @@ impl Kernel {
         let _attached = paludarium_host::blocked::attach(self.inbox.blocked_flag());
         loop {
             let ticket = self.processes.changed().value();
-            if release.load(Ordering::SeqCst) || self.group.status().is_some() {
+            // Another thread's exec ends this one, its `SIGKILL` on Linux.
+            if release.load(Ordering::SeqCst)
+                || self.group.status().is_some()
+                || self.group.retired(thread.tid)
+            {
                 return Ok(());
             }
             if kill.load(Ordering::SeqCst) {
@@ -5824,8 +5835,11 @@ impl Kernel {
             group.seccomp_threads().insert(pid, state.seccomp.clone());
         }
         state.clear_child_tid = if flags & 0x200000 != 0 { a[3] } else { 0 };
-        if flags & 0x100 != 0 {
+        // `sas_ss_reset`, but not for a vfork, whose maker sleeps on.
+        if flags & 0x4100 == 0x100 {
             state.alt_stack = crate::AltStack::default();
+        }
+        if flags & 0x100 != 0 {
             // A child sharing the memory registers its own rseq area, as
             // Linux's rseq_fork gives a CLONE_VM child none.
             state.rseq = None;
@@ -5898,6 +5912,7 @@ impl Kernel {
             exec_memory: None,
             exec_closes: None,
             vfork_release: release.clone(),
+            thread_release: None,
             vfork_wait: None,
             unimplemented: self.unimplemented.clone(),
             task: None,
@@ -7769,6 +7784,7 @@ impl Kernel {
         // Its credentials are in force: who asks from here on asks of them.
         drop(looked);
         self.release_vfork();
+        self.release_vfork_thread();
         Ok((closed, image.fails || copy_failed || overcommitted))
     }
 }

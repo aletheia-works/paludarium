@@ -4467,6 +4467,8 @@ impl Kernel {
                 Self::clear_child_tid(&self.group, mem, addr);
             }
         }
+        // `mm_release`.
+        self.release_vfork_thread();
         self.leave_ipc(thread.tid);
         self.leave_deadline(thread.tid);
         // Its CPU time is told for good, to the perf events that count it
@@ -4766,13 +4768,20 @@ impl Kernel {
     ) -> Result<u64, Errno> {
         const VM: u64 = 0x100;
         const SIGHAND: u64 = 0x800;
+        const VFORK: u64 = 0x4000;
         const THREAD: u64 = 0x10000;
         use crate::processes::CLONE_PARENT;
         let flags = a[0];
-        let known = VM
+        // A thread has no exit signal: a signal the low byte says is ignored
+        // (`kernel_clone` refuses what is none). CLONE_PTRACE and
+        // CLONE_UNTRACED are `ptrace_cloned`'s.
+        let known = 0xff
+            | VM
             | 0x200
             | 0x400
             | SIGHAND
+            | 0x2000
+            | VFORK
             | CLONE_PARENT
             | THREAD
             | 0x40000
@@ -4782,6 +4791,7 @@ impl Kernel {
             // musl's pthread clone retains this obsolete, ignored Linux bit.
             // The events Tokio native trace observes it on both worker creations.
             | 0x400000
+            | 0x800000
             | 0x1000000
             | crate::processes::CLONE_PIDFD
             | crate::processes::CLONE_INTO_CGROUP
@@ -4821,7 +4831,7 @@ impl Kernel {
         if flags & THREAD == 0 {
             return Err(Errno::ENOSYS);
         } // Process clone/fork is handled by the processes code.
-        if flags & !known != 0 || flags & VM == 0 {
+        if flags & !known != 0 || flags & VM == 0 || flags & 0xff > 64 {
             return Err(Errno::EINVAL);
         }
         crate::processes::pidfd_allowed(flags, &a, &parent.state.credentials)?;
@@ -4906,7 +4916,10 @@ impl Kernel {
         // Nothing has come for the new thread yet, which its group counts.
         state.arrivals = 0;
         state.frames.clear();
-        state.alt_stack = AltStack::default();
+        // `copy_process`'s `sas_ss_reset`: the maker sleeps on in a vfork.
+        if flags & VFORK == 0 {
+            state.alt_stack = AltStack::default();
+        }
         state.exit_status = None;
         state.clear_child_tid = if flags & 0x200000 != 0 { a[3] } else { 0 };
         // A new thread registers its own rseq area (Linux's rseq_fork).
@@ -4918,6 +4931,8 @@ impl Kernel {
         // Its registers are a copy of this thread's in this call, as Linux's
         // `copy_thread` copies `pt_regs` (`/proc/<pid>/syscall`).
         inbox.enter_kernel(self.inbox.entry());
+        let release =
+            (flags & VFORK != 0).then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let mut child = Kernel {
             host: self.host.clone(),
             process: self.process.clone(),
@@ -4935,6 +4950,7 @@ impl Kernel {
             exec_memory: None,
             exec_closes: None,
             vfork_release: self.vfork_release.clone(),
+            thread_release: release.clone(),
             vfork_wait: None,
             unimplemented: self.unimplemented.clone(),
             task: Some(task),
@@ -5003,6 +5019,7 @@ impl Kernel {
             flags,
         );
         state.cpu.made();
+        self.vfork_wait = release;
         self.pending_child = Some((Box::new(child), Thread { tid, cpu, state }));
         Ok(u64::from(number))
     }

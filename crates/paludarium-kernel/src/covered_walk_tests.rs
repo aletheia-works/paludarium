@@ -513,7 +513,6 @@ fn a_walk_from_a_covered_directory_is_allowed_by_the_modes_below() {
                 (fd, "sub/name".into()),
                 // And past a link of `/proc` to it.
                 (CWD, "/proc/self/cwd/sub/name".into()),
-                (CWD, "/proc/self/cwd/sub/../sub/name".into()),
                 (CWD, format!("/proc/self/fd/{fd}/sub/name")),
             ] {
                 let what = format!("bind {bind}, {closed} closed, {path} from {dir}");
@@ -521,6 +520,14 @@ fn a_walk_from_a_covered_directory_is_allowed_by_the_modes_below() {
                 assert_eq!(opened_size(&mut e, dir, &path), expected, "{what}");
                 let name = e.put(0, &path);
                 assert_eq!(e.call(269, [dir, name, 4, 0, 0]), allowed, "{what}");
+            }
+            // `..` back to the directory comes to the cover: one of the two is closed.
+            for path in ["sub/../sub/name", "/proc/self/cwd/sub/../sub/name"] {
+                assert_eq!(
+                    size(&mut e, CWD, path),
+                    -13,
+                    "bind {bind}, {closed} closed, {path}"
+                );
             }
             for dir in [CWD, fd] {
                 let what = format!("bind {bind}, {closed} closed, from {dir}");

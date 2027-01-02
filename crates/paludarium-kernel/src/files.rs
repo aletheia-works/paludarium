@@ -5808,7 +5808,7 @@ pub(crate) fn marked(
         }
         match &asked.held {
             Some(d) => {
-                let path = descriptor_at(c.files, &d);
+                let path = descriptor_at(c.files, d);
                 (found, path, d.file.mount_held(), asked)
             }
             None => (found, p, None, asked),
@@ -5956,7 +5956,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
                 };
                 mount_says(c.files, &mounted_at, ST_NOEXEC)
             }
-            Some(d) => runs_nothing(c.files, &*d.file, &descriptor_at(c.files, &d)),
+            Some(d) => runs_nothing(c.files, &*d.file, &descriptor_at(c.files, d)),
             // Not `/proc`'s, which runs nothing.
             None if unmounted => false,
             None => mount_says(c.files, &at, ST_NOEXEC),
@@ -6223,8 +6223,8 @@ fn own_file_system(c: &Context<'_>, d: &Descriptor, mounted: bool, mode: u32) ->
 fn unheld_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host::FsStats, Errno> {
     let device = descriptor_device(c, d);
     let fs = c.files.fs();
-    if fs.device(&descriptor_at(c.files, &d)) == device
-        && let Ok(stats) = fs.statfs(&descriptor_at(c.files, &d))
+    if fs.device(&descriptor_at(c.files, d)) == device
+        && let Ok(stats) = fs.statfs(&descriptor_at(c.files, d))
     {
         return Ok(stats);
     }
@@ -6348,7 +6348,7 @@ fn descriptor_statfs_flags(
     }
     match d.file.mount_statfs() {
         Some((stats, flags)) if stats.is_some() || !generated(&d.path) => flags,
-        _ => mount_statfs_flags(c, stats, &descriptor_at(c.files, &d), true),
+        _ => mount_statfs_flags(c, stats, &descriptor_at(c.files, d), true),
     }
 }
 /// Linux's 120-byte `struct statfs` of the file system on `device`, with
@@ -6604,9 +6604,9 @@ fn set_descriptor_times(
     if let Some(inode) = d.file.as_any().and_then(crate::proc::task_inode) {
         return inode.change_mtime(mtime);
     }
-    if fifo_named(c, &*d.file, &descriptor_at(c.files, &d), stat) {
+    if fifo_named(c, &*d.file, &descriptor_at(c.files, d), stat) {
         c.files.fs().allowed_by(writes).set_times(
-            &descriptor_at(c.files, &d),
+            &descriptor_at(c.files, d),
             false,
             atime,
             mtime,
@@ -6695,7 +6695,7 @@ fn mode_after_chown(mode: u32, keeps_sgid: bool) -> Option<u32> {
 }
 /// `fchown(fd, owner, group)` of the descriptor `d`.
 fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64, Errno> {
-    let (file, path) = (&d.file, &descriptor_at(c.files, &d));
+    let (file, path) = (&d.file, &descriptor_at(c.files, d));
     if crate::proc_nodes::kept(path, true) {
         let (uid, gid) = owner_ids(c, uid, gid)?;
         return change_generated_file(c, path, false, Some(d), Change::Owner(uid, gid));
@@ -6935,7 +6935,7 @@ fn link_unnamed(
         let last = name.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
         let named = above.ok_or(Errno::ENOENT)?.join(&name[last..]);
         // The file itself has no name there, which another may have.
-        let old = descriptor_at(c.files, &d);
+        let old = descriptor_at(c.files, d);
         let itself = (descriptor_device(c, d), stat.inode);
         let object = |p: &Route| (*p == old).then_some(itself).or_else(|| identity(c, p));
         let link = crate::landlock::Move::Link;
@@ -12721,7 +12721,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 {
                     enter_own(d);
                     confined(c)?;
-                    let path = descriptor_at(c.files, &d);
+                    let path = descriptor_at(c.files, d);
                     let changed = change_generated_file(c, &path, false, Some(d), Change::Size);
                     return truncate_generated(c, &path, Some(d), a[1], changed);
                 }
@@ -18637,7 +18637,7 @@ fn left_behind(c: &Context<'_>, d: &Descriptor) -> Option<crate::proc::TaskPath>
         }
         let there = task_path(c, &d.path).is_some_and(|path| tasks::there(c, &path))
             || own_entry(c, &d.path).is_some();
-        let same = || match stat(&descriptor_at(c.files, &d)) {
+        let same = || match stat(&descriptor_at(c.files, d)) {
             Ok(Some((now, ..))) => d.file.stat().is_ok_and(|stat| stat.inode == now.inode),
             // Hidden from the caller, among others.
             _ => true,
@@ -22391,7 +22391,7 @@ fn descriptor_stat(c: &Context<'_>, d: &Descriptor) -> Result<FileStat, Errno> {
 /// The change `change` of the file `d` holds when it is one of `/proc`'s own
 /// that keeps it: that of its path.
 fn change_open(c: &Context<'_>, d: &Descriptor, change: Change) -> Option<Result<u64, Errno>> {
-    let path = &descriptor_at(c.files, &d);
+    let path = &descriptor_at(c.files, d);
     let keeps = match change {
         Change::Times { .. } => crate::proc_nodes::times_kept(path, true),
         _ => crate::proc_nodes::kept(path, true),

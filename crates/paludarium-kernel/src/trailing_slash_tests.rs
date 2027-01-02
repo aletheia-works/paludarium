@@ -402,13 +402,12 @@ fn dev_makes_no_name_with_a_slash_or_too_long() {
         let target = e.put(1, "x");
         assert_eq!(e.call(SYMLINK, [target, at, 0, 0, 0]), ENOTDIR);
         assert_eq!(e.call(133, [at, 0o010644, 0, 0, 0]), ENOTDIR);
-        // An old name of `/dev` that is not there comes first. One of
-        // another mount gives `EXDEV`, the answer it had, which is not
-        // Linux's (`ENOENT`).
+        // An old name that is not there comes first, of `/dev` or of
+        // another mount.
         let (old, new) = (e.put(0, "/dev/missing"), e.put(8, &format!("/dev/{long}")));
         assert_eq!(e.call(86, [old, new, 0, 0, 0]), ENOENT);
         let old = e.put(0, "/tmp/m/missing");
-        assert_eq!(e.call(86, [old, new, 0, 0, 0]), EXDEV);
+        assert_eq!(e.call(86, [old, new, 0, 0, 0]), ENOENT);
     }
 }
 

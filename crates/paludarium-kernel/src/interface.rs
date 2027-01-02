@@ -4892,6 +4892,13 @@ impl Addresses {
     pub(crate) fn local6(&self, ip: Ipv6Addr) -> bool {
         self.v6.iter().any(|a| a.address == ip && !a.tentative())
     }
+    /// Whether what is for `ip` is taken in here: an address of this
+    /// namespace's, not tentative, or one of no device that a local route
+    /// covers (`ip -6 route add local`).
+    pub(crate) fn takes6(&self, ip: Ipv6Addr) -> bool {
+        let routed = || self.lookup6(ip).is_ok_and(|r| r.kind == Kind::Local);
+        self.local6(ip) || routed()
+    }
     /// Whether `ip` is an address here, not tentative, that a socket on the
     /// device `index` may bind (`ipv6_chk_addr` without `strict`): one of
     /// global scope of any device, a link-local or loopback one only of

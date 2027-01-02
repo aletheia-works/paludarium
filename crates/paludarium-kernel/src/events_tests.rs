@@ -5886,6 +5886,71 @@ fn a_source_a_connection_took_is_not_one_the_guest_bound() {
     assert_eq!(f.ret(45, [receiver, DATA + 0x1000, 8, 0x40, 0, 0]), 1);
     assert_eq!(f.ret(45, [receiver, DATA + 0x1000, 8, 0x40, 0, 0]), 2);
 }
+/// What a local route covers is here, though no device has the address: a
+/// connection from such an IPv6 one is answered, and waits for nobody once
+/// the route is gone.
+#[test]
+fn an_ipv6_address_that_a_local_route_covers_is_answered() {
+    let mut f = network_fixture(&[]);
+    assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
+    let request = |f: &mut Fixture, kind: u16, flags: u16, payload: &[u8]| {
+        let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+        let len = netlink_request(f, DATA, kind, flags, 1, payload);
+        assert_eq!(f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(f, fd)[0].4[..4], [0; 4], "{kind}");
+    };
+    let up = [0u32, 1, 1, 1].map(u32::to_le_bytes).concat();
+    request(&mut f, 16, 0x405, &up);
+    // `local 2001:db8::/64 dev lo`, in the local table.
+    let mut route = vec![10, 64, 0, 0, 255, 3, 254, 2, 0, 0, 0, 0, 20, 0, 1, 0];
+    route.extend(documentation(0));
+    route.extend([8, 0, 4, 0, 1, 0, 0, 0]);
+    let listener = f.ret(41, [10, 1 | 0o4000, 0, 0, 0, 0]);
+    let at = |f: &Fixture, ip: [u8; 16], port: u16| {
+        let mut raw = [0; 28];
+        raw[0] = 10;
+        raw[2..4].copy_from_slice(&port.to_be_bytes());
+        raw[8..24].copy_from_slice(&ip);
+        f.mem.write(GuestAddr(DATA + 0x100), &raw).unwrap();
+    };
+    let here = core::net::Ipv6Addr::LOCALHOST.octets();
+    at(&f, here, 0);
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 28, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 4, 0, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, listener);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    // One on every address, for a connection to what the route covers.
+    let every = f.ret(41, [10, 1 | 0o4000, 0, 0, 0, 0]);
+    at(&f, [0; 16], 0);
+    assert_eq!(f.ret(49, [every, DATA + 0x100, 28, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [every, 4, 0, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, every);
+    let every_port = u16::from_be_bytes([name[2], name[3]]);
+    for (change, answered) in [(None, 0), (Some(24), 1), (Some(25), 0)] {
+        if let Some(kind) = change {
+            request(&mut f, kind, if kind == 24 { 0x405 } else { 5 }, &route);
+        }
+        let client = f.ret(41, [10, 1 | 0o4000, 0, 0, 0, 0]);
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &1u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [client, 41, 78, DATA + 0x200, 4, 0]), 0);
+        at(&f, documentation(9), 0);
+        assert_eq!(f.ret(49, [client, DATA + 0x100, 28, 0, 0, 0]), 0);
+        at(&f, here, port);
+        f.ret(42, [client, DATA + 0x100, 28, 0, 0, 0]);
+        let heard = [listener, client].map(|fd| readable(&mut f, fd) & 5);
+        assert_eq!(heard, [answered, answered * 4], "{change:?}");
+        assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+        while (f.ret(288, [listener, 0, 0, 0, 0, 0]) as i64) > 0 {}
+        let client = f.ret(41, [10, 1 | 0o4000, 0, 0, 0, 0]);
+        at(&f, documentation(9), every_port);
+        f.ret(42, [client, DATA + 0x100, 28, 0, 0, 0]);
+        assert_eq!(readable(&mut f, every) & 1, answered, "to it, {change:?}");
+        assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+        while (f.ret(288, [every, 0, 0, 0, 0, 0]) as i64) > 0 {}
+    }
+}
 /// Sockets bound, with no option, to an address that is then taken away
 /// have no source to send from: a datagram and a connection are
 /// `ENETUNREACH`, a connected socket's too, but for a datagram that waited,

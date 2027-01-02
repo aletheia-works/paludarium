@@ -616,9 +616,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     ソケットは送るはずですが、比べていません。こうしたソケットについて、ほかに Linux と比べていないもの:
     `IP_TRANSPARENT` のソケットがマルチキャストのグループへ送る場合（ここでは `ENETUNREACH`）、
     拒否する経路へ送る場合、`ENETUNREACH` と制御メッセージのエラーの順番、その `ENETUNREACH` が
-    数えない `OutNoRoutes`。どのデバイスも持たず、local の経路（`ip -6 route add local`）だけが覆う
-    IPv6 のアドレスは、ここでは名前空間にないアドレスです。`IPV6_FREEBIND` でそこに bind したソケットからの
-    接続は時間切れになり、Linux 7.4 では答えられます。ソケットが指定したデバイスとは別のデバイスだけが
+    数えない `OutNoRoutes`。ソケットが指定したデバイスとは別のデバイスだけが
     持つリンクローカルのアドレスと `::1` を「ない」と見るのは `bind` だけで、`bind` は `IP_FREEBIND`、
     `IP_TRANSPARENT`、`ip_nonlocal_bind` か、その IPv6 版があれば取ります。そのあとのソケットは、どれかのデバイスがそのアドレスを持つあいだ、名前空間に
     あるアドレスに bind したソケットと同じに動き、どのデバイスも持たなくなると、名前空間にないアドレスに
@@ -2364,7 +2362,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ローカルの `EMSGSIZE`、UDP のデータグラムと、ループバックか veth のペアを通る TCP の接続の
   送信のタイムスタンプだけです。TCP の接続はそうした ICMP のエラーを積みません。Linux は
   SYN が持ち帰ったものを積みます（`tcp_v4_err`、`tcp_v6_err`）。これは実装中です。`MSG_ZEROCOPY` の通知と、ホストを通る TCP の接続の
-  タイムスタンプは積まず、`SOF_TIMESTAMPING_OPT_STATS` があっても
+  タイムスタンプは積みません。ICMPv6 の no route は、送る側の名前空間の拒否する経路からしか来ません。
+  veth のペアの先の名前空間に経路がないアドレスへのパケットは、ここでは失われ、Linux ではこの
+  エラーが返ります。`SOF_TIMESTAMPING_OPT_STATS` があっても
   `SCM_TIMESTAMPING_OPT_STATS`（`tcp_get_timestamping_opt_stats`）を加えません。バッファーが
   いっぱいで途中で終わったノンブロッキングの TCP の書き込みは、どのバイトにも印を付けません。
   Linux は受け取った最後のバイトに付けます。TCP のタイムスタンプは、そのバイトのバッファーが

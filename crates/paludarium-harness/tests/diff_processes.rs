@@ -2629,6 +2629,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_ipv6_kept => ("veth-ipv6-kept", "veth-ipv6-kept", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_ipv6_local_route => ("veth-ipv6-local-route", "veth-ipv6-local-route", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_ipv6_multicast => ("veth-ipv6-multicast", "veth-ipv6-multicast", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_ipv6_oif => ("veth-ipv6-oif", "veth-ipv6-oif", root),

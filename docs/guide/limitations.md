@@ -753,10 +753,7 @@ still follow 7.0 and are moving to master
     one that sends to a multicast group (`ENETUNREACH` here); one that
     sends into a route that rejects; the order of `ENETUNREACH` and a
     control message's error; and `OutNoRoutes`, which that `ENETUNREACH`
-    does not count. An IPv6 address that no device has and a local route
-    covers (`ip -6 route add local`) is not here: a connection from a
-    socket bound to it with `IPV6_FREEBIND` times out, where Linux 7.4
-    answers it. A link-local address or `::1` that only another device
+    does not count. A link-local address or `::1` that only another device
     than the one the socket names has is missing to `bind` alone, which
     takes it with `IP_FREEBIND`, `IP_TRANSPARENT` or `ip_nonlocal_bind`,
     or IPv6's own of them: the socket then goes on as one
@@ -2954,7 +2951,10 @@ still follow 7.0 and are moving to master
   veth pair. A TCP connection queues none of those ICMP errors, where
   Linux queues those its SYN brings back (`tcp_v4_err`, `tcp_v6_err`);
   this is being implemented. `MSG_ZEROCOPY`'s notices and the stamps of a
-  TCP connection through the host are never queued, `SOF_TIMESTAMPING_OPT_STATS` adds no
+  TCP connection through the host are never queued. ICMPv6's no route comes
+  only of a route of the sender's own that rejects: a packet to an address
+  that the namespace across a veth pair has no route for is lost, where
+  Linux's answers with that error. `SOF_TIMESTAMPING_OPT_STATS` adds no
   `SCM_TIMESTAMPING_OPT_STATS` (`tcp_get_timestamping_opt_stats`), and a
   nonblocking TCP write cut short by a full buffer marks no byte, where
   Linux marks the last it took. A TCP stamp takes of `SO_RCVBUF` what a

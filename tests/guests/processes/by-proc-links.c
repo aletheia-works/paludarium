@@ -495,12 +495,14 @@ static int first_of(const char *top) {
 
 /* Opens that may make the file or not, by a path with a slash at its end or
    without, itself, in a link or in a chain of them, to a file, a directory or
-   nothing, there or past a link of /proc, as root and as a user. */
+   nothing, there or past a link of /proc or of one mounted at another place, as
+   root and as a user. */
 static int slashes(const char *top) {
     static const char *const after[] = {"", "/", "//"};
     static const char *const names[] = {NULL, "t/link", "t/chain", "t/link/", "t/chain//"};
     static const int opens[] = {O_RDONLY, O_CREAT, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW};
     if (mkdir("t", 0777) || mkdir("t/dir", 0755) || mkdir("t/closed", 0755)) return 1;
+    if (mkdir("t/proc", 0755) || mount("/proc", "t/proc", NULL, MS_BIND, NULL)) return 1;
     close(open("t/file", O_WRONLY | O_CREAT, 0666));
     close(open("t/dir/file", O_WRONLY | O_CREAT, 0666));
     close(open("t/closed/file", O_WRONLY | O_CREAT, 0666));
@@ -524,19 +526,22 @@ static int slashes(const char *top) {
         {"closed", closed, "/file", 0},  {"closed", closed, "/none", 1},
     };
     fflush(stdout);
-    for (int user = 0; user < 2; user++) {
-        int status = 1;
+    for (int who = 0; who < 4; who++) {
+        int user = who & 1, elsewhere = who & 2, status = 1;
         pid_t child = fork();
         if (!child) {
             if (user && (setgid(1000) || setuid(1000) || prctl(PR_SET_DUMPABLE, 1))) _exit(3);
             for (size_t e = 0; e < COUNT(ends); e++)
                 for (size_t a = 0; a < COUNT(after); a++) {
                     char to[128];
-                    if (ends[e].at >= 0) sprintf(to, "/proc/self/fd/%d%s%s", ends[e].at, ends[e].rest, after[a]);
-                    else sprintf(to, "%s%s%s%s", *ends[e].name == '/' ? "" : top, *ends[e].name == '/' ? "" : "/", ends[e].name, after[a]);
+                    int in_proc = ends[e].at >= 0 || *ends[e].name == '/';
+                    if (elsewhere && !in_proc) continue;
+                    int start = sprintf(to, "%s%s", in_proc && !elsewhere ? "" : top, in_proc && !elsewhere ? "" : elsewhere ? "/t" : "/");
+                    if (ends[e].at >= 0) sprintf(to + start, "/proc/self/fd/%d%s%s", ends[e].at, ends[e].rest, after[a]);
+                    else sprintf(to + start, "%s%s", ends[e].name, after[a]);
                     if (symlink(to, "t/link") || symlink("link", "t/chain")) _exit(4);
-                    printf("%s %s%s%s%s:", user ? "user" : "root", ends[e].at >= 0 ? "the descriptor of " : "",
-                           ends[e].name, ends[e].rest, after[a]);
+                    printf("%s%s %s%s%s%s:", user ? "user" : "root", elsewhere ? ", T/proc," : "",
+                           ends[e].at >= 0 ? "the descriptor of " : "", ends[e].name, ends[e].rest, after[a]);
                     for (size_t n = 0; n < COUNT(names); n++) {
                         for (size_t i = 0; i < COUNT(opens); i++) {
                             if (i && !*after[a] && ends[e].made) continue;
@@ -560,7 +565,7 @@ static int slashes(const char *top) {
     close(file);
     close(dir);
     close(closed);
-    return 0;
+    return umount2("t/proc", MNT_DETACH) ? 1 : 0;
 }
 
 /* Everything as `user`, whose links root makes first. */

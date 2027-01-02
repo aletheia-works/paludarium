@@ -676,10 +676,6 @@ still follow 7.0 and are moving to master
   - calls by a symbolic link whose text has a `..` after a link of a `/proc`
     mounted at another place (`/tmp/proc/self/cwd/../name`), and those of mounts
     and of BPF's pinned objects by such a path itself.
-- **Opens by a symbolic link into a `/proc` mounted at another place**: a slash
-  after the link's text asks for no directory (a link to `/tmp/proc/version/` opens
-  the file), and with `O_CREAT` the open may tell what is wrong past the link
-  where Linux gives `EEXIST` or `EISDIR` (in progress).
 - **How many links a path through `/proc` may have**: Linux follows 40 in all,
   symbolic links and those of `/proc` (`self`, `cwd`, `fd/3`, `exe`) alike, and
   gives `ELOOP` at the next. Here some of those of `/proc` are not counted, and by

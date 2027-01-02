@@ -3746,12 +3746,21 @@ fn relative_through_magic_links(c: &Context<'_>, raw: &[u8], p: Route) -> Result
             false => p,
         });
     }
-    // One that a mount of the kernel's files led to is not the text itself. One with
-    // a dot before a link, or from a root of its own, was taken through no link yet.
-    if raw.first() == Some(&b'/') && p == *raw && dotted == p && c.files.root() == b"/" {
-        return Ok(p);
+    // One that a mount of the kernel's files led to is not the text itself.
+    if raw.first() == Some(&b'/') && p == *raw && c.files.root() == b"/" {
+        // It was taken through its links as it was read, but for one with a dot
+        // before a link.
+        return Ok(past_dots(c, &p, dotted)?.unwrap_or(p));
     }
     through_links_of(c, dotted)
+}
+/// Where `p`, which its dots lead to `dotted` in `/proc` or `/dev`, goes on once a
+/// link after them leads out: none where no link does, or there are no dots.
+fn past_dots(c: &Context<'_>, p: &Route, dotted: Route) -> Result<Option<Route>, Errno> {
+    if dotted == *p {
+        return Ok(None);
+    }
+    led_past(c, &dotted)
 }
 /// Where the last link of `p` leads when that is past a magic link of a
 /// `/proc` that a mount shows at another place (`/tmp/proc/self/fd/3/f`):
@@ -3957,7 +3966,7 @@ fn parent_named_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Route
     }
     // An absolute way was taken through its links as it was read; where it goes
     // on from a link of a mounted `/proc`, those after that are still to go.
-    if !relative && p == named && named == raw && dotted == p {
+    if !relative && p == named && named == raw && past_dots(c, &p, dotted.clone())?.is_none() {
         return Ok(p);
     }
     // The caller asks whether the mounts let those links be followed.
@@ -15438,17 +15447,40 @@ pub(crate) fn open_with(
     const O_DIRECTORY: u32 = 0o200000;
     const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
     const O_CREAT: u32 = 0o100;
-    let (p, mut shown) = match generated_place(c, &p, intent.may_follow()) {
-        Some((file, shown)) => {
-            let past = none_free_first(
-                c,
-                reserve,
-                led_past(c, &file).map_err(|e| denied_first(c, dir, &raw, flags, e)),
-            )?;
-            match past {
-                Some(past) => (past, None),
-                None => (file, Some(shown)),
+    // One that only makes the file finds a last link itself, and so does one that
+    // may make it with a slash after the link.
+    let slash = raw.ends_with(b"/");
+    let itself = resolve == 0
+        && (intent.makes_only() || intent.create && slash)
+        && is_symlink(
+            c.files,
+            &p.prefix(crate::permissions::trimmed(&p).len().max(1)),
+        );
+    let place = (!itself).then(|| generated_place(c, &p, intent.may_follow()));
+    let (p, mut shown) = match place.flatten() {
+        Some((mut file, shown)) => {
+            let past = if resolve == 0 {
+                let past = led_past(c, &file).map_err(|e| denied_first(c, dir, &raw, flags, e));
+                none_free_first(c, reserve, past)?
+            } else {
+                None
+            };
+            let shown = past.is_none().then_some(shown);
+            file = past.unwrap_or(file);
+            // A slash in the text of a last link asks for a directory, and no file is
+            // made of such a name, whatever the kernel has there.
+            if resolve == 0 && !slash && crate::permissions::slash_ends(&*c.files.fs().at(&p), &p) {
+                if intent.create
+                    && shown.is_some()
+                    && let Ok(Some((holder, ..))) = generated_stat(c, &file.parent(), true)
+                    && holder.mode & 0o170000 == 0o040000
+                {
+                    let error = denied_first(c, dir, &raw, flags, Errno::EISDIR);
+                    return none_free_first(c, reserve, Err(error));
+                }
+                c.files.end_in_slash(&mut file);
             }
+            (file, shown)
         }
         None => (p, None),
     };
@@ -15890,7 +15922,7 @@ fn creating_through_link(
     if Generated::of(p).kernels() {
         return Ok((None, None));
     }
-    let slash = raw.ends_with(b"/");
+    let slash = raw.ends_with(b"/") || p.ends_with(b"/");
     let name = if slash {
         &p.prefix(crate::permissions::trimmed(p).len())
     } else {

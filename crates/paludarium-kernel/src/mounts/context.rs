@@ -245,7 +245,7 @@ impl FileHandle for FsContext {
         Err(Errno::EINVAL)
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn flags(&self) -> u32 {
         self.status.load(Ordering::SeqCst)

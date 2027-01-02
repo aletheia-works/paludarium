@@ -517,15 +517,17 @@ impl Locks {
     /// as it was, with the process that set it. `key` is its file, without
     /// which a new lock is not listed, and `cpu` the CPU the process runs on.
     /// A conflict makes `request`, if any, wait for the first lock in its
-    /// way, unless only a program on the host has one.
+    /// way, unless only a program on the host has one. Returns what the call
+    /// gives: `result`, or for a file that leaves its locks to this table
+    /// (`ENOSYS`), such as a pipe or a socket, what the locks here make of it.
     pub(crate) fn flocked(
         &self,
         (file, key): (&Arc<dyn FileHandle>, Option<Key>),
         (pid, cpu): (u32, u32),
         op: u32,
-        result: Result<(), Errno>,
+        mut result: Result<(), Errno>,
         request: Option<&Request<'_>>,
-    ) {
+    ) -> Result<(), Errno> {
         const LOCK_SH: u32 = 1;
         const LOCK_EX: u32 = 2;
         const LOCK_UN: u32 = 8;
@@ -533,10 +535,10 @@ impl Locks {
             LOCK_SH => Some(Kind::Read),
             LOCK_EX => Some(Kind::Write),
             LOCK_UN => None,
-            _ => return,
+            _ => return result,
         };
-        if result.is_err_and(|e| e != Errno::EAGAIN) {
-            return;
+        if result.is_err_and(|e| e != Errno::EAGAIN && e != Errno::ENOSYS) {
+            return result;
         }
         let this = Arc::downgrade(file);
         let mut flocks = self.flocks.lock().unwrap_or_else(PoisonError::into_inner);
@@ -545,13 +547,24 @@ impl Locks {
         if let (Some(i), Some(kind)) = (had, kind)
             && flocks[i].kind == kind
         {
-            return;
+            return if result == Err(Errno::ENOSYS) {
+                Ok(())
+            } else {
+                result
+            };
         }
         if let Some(i) = had {
             flocks.remove(i);
         }
+        if result == Err(Errno::ENOSYS) {
+            let taken = kind.is_some_and(|kind| {
+                let other = |l: &Flock| Some(l.key) == key && kind.conflicts(l.kind);
+                flocks.iter().any(other)
+            });
+            result = if taken { Err(Errno::EAGAIN) } else { Ok(()) };
+        }
         let (Some(kind), Some(key)) = (kind, key) else {
-            return;
+            return result;
         };
         if result.is_ok() {
             let link = self.link(cpu);
@@ -571,7 +584,7 @@ impl Locks {
                 .filter(|l| l.key == key && kind.conflicts(l.kind))
                 .map(|l| l.link.number);
             if request.asleep(|number| conflicts.clone().any(|n| n == number)) {
-                return;
+                return result;
             }
             match conflicts.next() {
                 Some(number) => request.wait(
@@ -587,6 +600,7 @@ impl Locks {
                 None => request.unlink(),
             }
         }
+        result
     }
     /// The `flock` lock description `file` has, and the process that set it.
     fn flock_of(&self, file: &Arc<dyn FileHandle>) -> Option<(Kind, u32)> {
@@ -1331,12 +1345,23 @@ mod tests {
         let fs = paludarium_vfs::MemFs::new();
         let [a, b, c, d] = [0; 4].map(|_| fs.open(b"/f", 66, 0o600).unwrap());
         let (shared, exclusive, again) = (1, 2, Err(Errno::EAGAIN));
-        locks.flocked((&a, Some(KEY)), (1, 0), shared, Ok(()), None);
+        locks
+            .flocked((&a, Some(KEY)), (1, 0), shared, Ok(()), None)
+            .unwrap();
         let [two, three, four] = [0; 3].map(|_| locks.blocked().request());
-        locks.flocked((&b, Some(KEY)), (2, 0), exclusive, again, Some(&two));
-        locks.flocked((&c, Some(KEY)), (3, 0), exclusive, again, Some(&three));
+        assert_eq!(
+            locks.flocked((&b, Some(KEY)), (2, 0), exclusive, again, Some(&two)),
+            again
+        );
+        assert_eq!(
+            locks.flocked((&c, Some(KEY)), (3, 0), exclusive, again, Some(&three)),
+            again
+        );
         // Not one of the guest's is in its way.
-        locks.flocked((&d, Some((1, 3))), (4, 0), exclusive, again, Some(&four));
+        assert_eq!(
+            locks.flocked((&d, Some((1, 3))), (4, 0), exclusive, again, Some(&four)),
+            again
+        );
         assert!(!two.behind() && three.behind() && !four.asleep(|_| true));
         assert_eq!(
             listed(&locks),
@@ -1346,9 +1371,13 @@ mod tests {
                 " -> FLOCK  WRITE 3 0 EOF"
             ]
         );
-        locks.flocked((&a, Some(KEY)), (1, 0), 8, Ok(()), None);
+        locks
+            .flocked((&a, Some(KEY)), (1, 0), 8, Ok(()), None)
+            .unwrap();
         assert!(three.behind());
-        locks.flocked((&b, Some(KEY)), (2, 0), exclusive, Ok(()), Some(&two));
+        locks
+            .flocked((&b, Some(KEY)), (2, 0), exclusive, Ok(()), Some(&two))
+            .unwrap();
         drop(two);
         assert!(!three.behind());
         assert_eq!(
@@ -1357,7 +1386,9 @@ mod tests {
         );
         // Its description's close ends the lock.
         drop(b);
-        locks.flocked((&c, Some(KEY)), (3, 0), exclusive, Ok(()), Some(&three));
+        locks
+            .flocked((&c, Some(KEY)), (3, 0), exclusive, Ok(()), Some(&three))
+            .unwrap();
         assert_eq!(listed(&locks), ["FLOCK  WRITE 3 0 EOF"]);
     }
 
@@ -1400,7 +1431,9 @@ mod tests {
         let locks = Locks::default();
         let file = paludarium_vfs::MemFs::new().open(b"/f", 66, 0o600).unwrap();
         let flock = |key, op| {
-            locks.flocked((&file, key), (1, 0), op, Ok(()), None);
+            locks
+                .flocked((&file, key), (1, 0), op, Ok(()), None)
+                .unwrap();
             locks.flock_of(&file)
         };
         assert_eq!(flock(None, LOCK_SH), None);

@@ -731,7 +731,8 @@ pub trait FileHandle: Send + Sync {
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno>;
     fn stat(&self) -> Result<FileStat, Errno>;
     fn truncate(&self, size: u64) -> Result<(), Errno>;
-    /// Nonblocking attempt. Kernel owns interruptible blocking retries.
+    /// Nonblocking attempt. Kernel owns interruptible blocking retries, and
+    /// the locks of a file that has none of its own (`ENOSYS`).
     fn flock(&self, op: u32) -> Result<(), Errno>;
     fn flags(&self) -> u32;
     /// Whether it was opened to read (`FMODE_READ`, [`lets_read`]).

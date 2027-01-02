@@ -859,7 +859,7 @@ impl FileHandle for QueueFile {
         }
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn reopens(&self) -> bool {
         true
@@ -1319,7 +1319,7 @@ impl FileHandle for MountedRoot {
         Err(Errno::EISDIR)
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn flags(&self) -> u32 {
         self.status.of(0o200_000)

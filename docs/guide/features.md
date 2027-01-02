@@ -11652,14 +11652,14 @@ one only with an `--allow-net`.
   checks `LANDLOCK_ACCESS_FS_READ_FILE`, `WRITE_FILE`, `READ_DIR` and, for
   `execve` and its interpreters, `EXECUTE`, on the program a path reaches
   (through a link in `/proc`, such as `/proc/self/exe`, too). An open by a link
-  in `/proc/<pid>/fd`, or by a `cwd`, `root` or `exe` link, needs the rights on
-  the file or directory the link leads to as well: a
+  in `/proc/<pid>/fd` or `map_files`, or by a `cwd`, `root` or `exe` link, needs the
+  rights on the file or directory the link leads to, and none on the link: a
   rule counts on the file, on the directories above it on the mount it was
   opened on, and on those above that mount, wherever the mount is now and
   whatever covers it; where another directory covers a working directory or
   a root other than `/`, the open comes to that directory, which is then the one asked for
-  ([limitations](limitations.md)). A pipe, a socket and a
-  memfd are in no hierarchy, so there is no file to ask for. `TIOCGPTPEER`
+  ([limitations](limitations.md)). A pipe, a socket, a memfd and a
+  namespace are in no hierarchy, so they open by such a link without a rule. `TIOCGPTPEER`
   asks as an open of the terminal by its name does, in the devpts its master
   was opened in, and one refused leaves no descriptor and no controlling
   terminal. Making a name checks its

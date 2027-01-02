@@ -4,9 +4,8 @@
    it: it asks for the file the path comes to. A row is a rule on one place and
    a path. Runs as root, in a mount namespace of its own.
 
-   Left out, as the emulator differs there (docs/guide/limitations.md): a path
-   that ends in the link of /proc, where no rule lets that through. And a
-   truncate by one, which landlock-truncate-links has. */
+   Left out: a truncate by a path that ends in the link of /proc, which
+   landlock-truncate-links has. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -113,7 +112,7 @@ int main(void) {
     for (int i = 0; i < LINKS; i++) {
         for (int j = 0; j < 5; j++) {
             printf("%s, a rule on %s:", links[i].name, places[j] ? places[j] : "nothing");
-            for (int lets_links = links[i].ends_in_proc; lets_links < 2; lets_links++) {
+            for (int lets_links = 0; lets_links < 2; lets_links++) {
                 fflush(stdout);
                 pid_t child = fork();
                 if (!child) {

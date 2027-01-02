@@ -810,6 +810,10 @@ impl Model {
     fn reaches(&self, mut on: usize, start: &str, path: &str, resolve: u64) -> bool {
         let (beneath, in_root) = (resolve & 8 != 0, resolve & 0x10 != 0);
         let root = if beneath || in_root { start } else { "/" };
+        // An absolute link leaves a walk that knows no root yet: one from a
+        // directory learns the process's as its first `..` asks for it
+        // (`nd_jump_root`, `handle_dots`).
+        let mut rooted = in_root || path.starts_with('/');
         // A path from the process's root starts there, and not at `start`.
         if path.starts_with('/') && root == "/" {
             on = self.top(0, "/");
@@ -820,7 +824,7 @@ impl Model {
         loop {
             if next.starts_with('/') {
                 // Back to the root, the process's or the walk's own.
-                if beneath || !in_root && self.top(0, "/") != on {
+                if beneath || !rooted || !in_root && self.top(0, "/") != on {
                     return false;
                 }
                 root.clone_into(&mut place);
@@ -828,6 +832,7 @@ impl Model {
             pending.extend(next.rsplit('/').map(str::to_owned));
             next.clear();
             while let Some(name) = pending.pop() {
+                rooted |= name == "..";
                 match &name[..] {
                     "" | "." => continue,
                     ".." if place == root => {

@@ -92,25 +92,6 @@ fn directory_of(files: &Files, dir: u64, raw: &[u8]) -> Option<Route> {
     files.path(dir, parent.to_vec()).ok()
 }
 
-/// The directory that holds the last name of `raw` is there (`ENOENT`) and one
-/// (`ENOTDIR`), as `filename_parentat` finds it. Where the file system tells of
-/// none, as on a way through a link of `/proc`, a name that is there says that
-/// it is.
-fn holder_there(files: &Files, (dir, raw): (u64, &[u8])) -> Result<(), Errno> {
-    let raw = trimmed(raw);
-    let end = raw.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
-    let Ok(holder) = files.path(dir, [&raw[..end], b"."].concat()) else {
-        return Ok(());
-    };
-    let there = |path: Route| files.fs().metadata(&path, false).is_ok();
-    match files.fs().metadata(&holder, true) {
-        Ok(stat) if stat.mode & TYPE != DIRECTORY => Err(Errno::ENOTDIR),
-        Err(Errno::ENOENT) if files.path(dir, raw.to_vec()).is_ok_and(there) => Ok(()),
-        Err(error) => Err(error),
-        Ok(_) => Ok(()),
-    }
-}
-
 /// Whether the last `.` or `..` of `raw` comes after a directory. One that a
 /// link of `/proc` leads to is known by where the whole path does.
 fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
@@ -1697,28 +1678,26 @@ impl RenameAccess {
 /// before the names are looked up), then what `do_renameat2` refuses
 /// before the security hooks see the rename. What the rename then asks of
 /// the caller's permissions comes after those hooks ([`RenameAccess`]),
-/// `None` when it asks nothing.
+/// `None` when it asks nothing. `holder_there` says what is wrong with the
+/// directory that holds the last name of `old`, or, given true, of `new`.
 pub(crate) fn rename(
     at: &(impl Walked + ?Sized),
     creds: &Credentials,
     old: (u64, &[u8]),
     new: (u64, &[u8]),
     flags: u32,
+    holder_there: impl Fn(bool) -> Result<(), Errno>,
     devices: impl Fn() -> bool,
 ) -> Result<Option<RenameAccess>, Errno> {
     let files = at.files();
     let from = search(at, creds, old.0, last_itself(old.1), false)?;
     let to = search(at, creds, new.0, last_itself(new.1), false)
-        .or_else(|e| holder_there(files, old).and(Err(e)))?;
+        .or_else(|e| holder_there(false).and(Err(e)))?;
     let names = Renamed::of(files, old, new)?;
     // Both ways are walked before either last name is looked up.
     if names.is_none() {
-        holder_there(files, old)?;
-        // One that is missing is told of as the names are.
-        match holder_there(files, new) {
-            Err(Errno::ENOENT) => {}
-            found => found?,
-        }
+        holder_there(false)?;
+        holder_there(true)?;
     }
     // `filename_renameat2`: two names in directories of one mount
     // (else EXDEV, which the call finds), then that mount writable.

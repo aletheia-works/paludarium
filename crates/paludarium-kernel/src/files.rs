@@ -1079,21 +1079,22 @@ impl FilesView {
             let last = std::mem::replace(&mut locked().root, new);
             drop(last);
         }
-        // `pivot_root` puts the old root's users on the new root's mount;
-        // a move or an unmount leaves each on the mount it was on.
-        if how == Relocation::Pivot {
-            let on_top = machine.mount_unique(cwd);
-            let mut fs = locked();
-            if fs.on.cwd.is_none() || fs.on.cwd == fs.on.root && fs.cwd == *cwd {
-                fs.on.cwd = on_top;
+        // `pivot_root` puts the old root's users on the new root's mount; anything
+        // else leaves each on the mount it was on, which is above it still.
+        let on_cwd = {
+            let on_top = (how == Relocation::Pivot).then(|| machine.mount_unique(cwd));
+            let fs = locked();
+            let old_root = fs.on.cwd == fs.on.root && fs.cwd == *cwd;
+            let stays = |on: &u64| !old_root && there.mount_above(*on, cwd).is_some();
+            match on_top {
+                Some(on_top) => fs.on.cwd.filter(stays).or(on_top),
+                None => fs.on.cwd,
             }
-            fs.on.root = root_on;
-        }
+        };
         if let Some(holds) = &holds {
             // Below what covers it since, on its own mount.
             let fs = Walks::new(Arc::clone(&machine));
-            let on = locked().on.cwd;
-            let covered = on.and_then(|on| fs.covered(on, cwd));
+            let covered = on_cwd.and_then(|on| fs.covered(on, cwd));
             let hold = match &covered {
                 Some(place) => caches.hold(&*fs.at(place), cwd),
                 None => caches.hold(&*machine, cwd),
@@ -1103,7 +1104,13 @@ impl FilesView {
             drop(holds);
             drop(last);
         }
-        locked().cwd = cwd.to_vec();
+        // Read together.
+        let mut fs = locked();
+        fs.cwd = cwd.to_vec();
+        fs.on.cwd = on_cwd;
+        if how == Relocation::Pivot {
+            fs.on.root = root_on;
+        }
     }
 }
 impl Files {

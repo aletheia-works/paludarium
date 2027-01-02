@@ -29956,6 +29956,46 @@ fn a_directory_opened_is_named_as_the_walk_ends() {
         f.ret(3, &[fd]);
     }
 }
+/// A rename moves the working directory to where the new name is, however
+/// that is spelled: with `..` or a link in it, and when the link goes.
+#[test]
+fn a_rename_spelled_otherwise_moves_the_working_directory() {
+    let mut f = fixture();
+    let call = |f: &mut Fixture, number: u64, first: &[u8], second: &[u8]| {
+        for (at, name) in [(DATA, first), (DATA + 0x800, second)] {
+            f.mem.write(GuestAddr(at), &[name, b"\0"].concat()).unwrap();
+        }
+        let second = if second.is_empty() {
+            0o755
+        } else {
+            DATA + 0x800
+        };
+        f.ret(number, &[DATA, second, 0])
+    };
+    for dir in [&b"/tmp/d"[..], b"/tmp/d/w", b"/tmp/d/w/in"] {
+        assert_eq!(call(&mut f, 83, dir, b""), 0);
+    }
+    assert_eq!(call(&mut f, 88, b"d", b"/tmp/l"), 0);
+    for below in [&b""[..], b"/in"] {
+        assert_eq!(call(&mut f, 80, &[b"/tmp/d/w", below].concat(), b""), 0);
+        for (from, to, at) in [
+            (&b"/tmp/d/w"[..], &b"/tmp/d/../d/v"[..], &b"/tmp/d/v"[..]),
+            (b"/tmp/l/v", b"/tmp/./d//w", b"/tmp/d/w"),
+            (b"/tmp/d/w", b"/tmp/l/v", b"/tmp/d/v"),
+            (b"/tmp/d/../l/v", b"/tmp/d/w", b"/tmp/d/w"),
+        ] {
+            assert_eq!(call(&mut f, 82, from, to), 0);
+            let at = [at, below, b"\0"].concat();
+            assert_eq!(f.ret(79, &[DATA + 0x1000, 256]), at.len() as u64);
+            let mut cwd = vec![0; at.len()];
+            f.mem.read(GuestAddr(DATA + 0x1000), &mut cwd).unwrap();
+            assert_eq!(cwd, at, "{}", String::from_utf8_lossy(to));
+        }
+    }
+    assert_eq!(call(&mut f, 82, b"/tmp/d/w", b"/tmp/l/v"), 0);
+    assert_eq!(call(&mut f, 87, b"/tmp/l", b""), 0);
+    assert_eq!(call(&mut f, 84, b"../in", b""), 0);
+}
 /// A directory a descriptor holds is named where a rename moved it, by
 /// itself or with the directory above it, as Linux's `d_move` moves its
 /// dentry: the descriptor's `/proc/self/fd` link and `getcwd` after

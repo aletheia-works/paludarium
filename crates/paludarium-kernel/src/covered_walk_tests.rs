@@ -657,6 +657,65 @@ fn two_names_from_covered_directories_are_their_own() {
     }
 }
 
+/// A directory that a rename took out of the root of its mount and another brought
+/// back is on that mount again, entered by `fchdir` while it was out too, and as the
+/// root: the next rename moves it where that mount shows it.
+#[test]
+fn a_directory_that_came_back_to_its_mount_goes_on_there() {
+    fn stands(e: &mut Env) -> String {
+        let length = e.call(79, [OUT, 256, 0, 0, 0]);
+        let mut text = vec![0; usize::try_from(length).unwrap()];
+        e.m.read(GuestAddr(OUT), &mut text).unwrap();
+        String::from_utf8(text).unwrap()
+    }
+    for (enters_out, as_root) in [(false, false), (true, false), (false, true)] {
+        let mut e = Env::new();
+        for path in ["/tmp/t", "/tmp/t/dir", "/tmp/t/alias", "/tmp/t/other"] {
+            assert_eq!(on(&mut e, 83, path), 0);
+        }
+        mount(&mut e, "/tmp/t/dir", "/tmp/t/alias");
+        assert_eq!(on(&mut e, 83, "/tmp/t/dir/sub"), 0);
+        make(&mut e, "/tmp/t/dir/sub/name", "abc");
+        let base = open(&mut e, CWD, "/tmp/t", DIRECTORY) as u64;
+        let rename = |e: &mut Env, from: &str, to: &str| {
+            let (from, to) = (e.put(0, from), e.put(1, to));
+            assert_eq!(e.call(264, [base, from, base, to, 0]), 0);
+        };
+        assert_eq!(on(&mut e, 80, "/tmp/t/alias/sub"), 0);
+        if as_root {
+            assert_eq!(on(&mut e, 161, "."), 0);
+        }
+        rename(&mut e, "dir/sub", "other/sub");
+        let out = if as_root { "/\0" } else { "(unreachable)/\0" };
+        assert_eq!(stands(&mut e), out);
+        if enters_out {
+            let here = open(&mut e, CWD, ".", DIRECTORY) as u64;
+            assert_eq!(e.call(81, [base, 0, 0, 0, 0]), 0);
+            assert_eq!(e.call(81, [here, 0, 0, 0, 0]), 0);
+            assert_eq!(stands(&mut e), "(unreachable)/\0");
+        }
+        rename(&mut e, "other/sub", "other/moved");
+        rename(&mut e, "other/moved", "dir/back");
+        rename(&mut e, "dir/back", "dir/home");
+        let told = format!("{enters_out} {as_root}");
+        let at = if as_root {
+            "/\0"
+        } else {
+            "/tmp/t/alias/home\0"
+        };
+        assert_eq!(stands(&mut e), at, "{told}");
+        assert_eq!(size(&mut e, CWD, "name"), 3, "{told}");
+        assert_eq!(
+            size(&mut e, CWD, if as_root { "/name" } else { "../home/name" }),
+            3
+        );
+        rename(&mut e, "dir/home", "other/out");
+        assert_eq!(size(&mut e, CWD, "name"), 3, "{told}");
+        // At the root it stays.
+        assert_eq!(size(&mut e, CWD, "..") == ENOENT, !as_root, "{told}");
+    }
+}
+
 /// A name below a cover is on the mount below it, also where both show the same
 /// directory and so the same files: `statx` gives the mount's ID, by the working
 /// directory, by its descriptor and past a link of `/proc`.

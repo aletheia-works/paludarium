@@ -21586,9 +21586,17 @@ impl Move {
 /// Moves `path`, a working directory or a root on the mount `on`, as the first of `moves`
 /// under which it is takes it, into or out of the mount it was entered
 /// through as `left` says: out of it once it is not under its root, where
-/// another mount shows it, and back at the mount once a rename brings it
-/// under that root again. `false` if no move takes it.
-fn follow(path: &mut Vec<u8>, on: Option<u64>, left: &mut Option<Left>, moves: &[Move]) -> bool {
+/// another mount shows it, and back at the mount, which `mount_at` tells of its
+/// point, once a rename brings it under that root again. One that is out has a path
+/// on that other mount, and moves as what is seen there does. `false` if no move
+/// takes it.
+fn follow(
+    path: &mut Vec<u8>,
+    on: &mut Option<u64>,
+    left: &mut Option<Left>,
+    moves: &[Move],
+    mount_at: impl Fn(&[u8]) -> Option<u64>,
+) -> bool {
     use paludarium_vfs::Shown;
     // Where another mount shows the root of the mount it left goes along.
     if let Some(Left {
@@ -21603,7 +21611,10 @@ fn follow(path: &mut Vec<u8>, on: Option<u64>, left: &mut Option<Left>, moves: &
     }
     let Some((rest, to)) = moves
         .iter()
-        .filter(|taken| taken.takes(on))
+        .filter(|taken| match left {
+            Some(_) => taken.visible,
+            None => taken.takes(*on),
+        })
         .find_map(|taken| Some((below(path, &taken.from)?.to_vec(), &taken.to)))
     else {
         return false;
@@ -21631,6 +21642,7 @@ fn follow(path: &mut Vec<u8>, on: Option<u64>, left: &mut Option<Left>, moves: &
         && let Some(rest) = below(path, root)
     {
         *path = under(point, rest);
+        *on = mount_at(point);
         *left = None;
     }
     true
@@ -21659,10 +21671,13 @@ impl Renaming {
                 .filter(|taken| !fs.removed || taken.from != fs.cwd)
                 .cloned()
                 .collect();
-            let (root_on, cwd_on) = (fs.on.root, fs.on.cwd);
-            follow(&mut fs.cwd, cwd_on, &mut fs.left.cwd, &there);
+            // Looked up with the two locked, as the root is below.
+            let mount_at = |point: &[u8]| namespaced.mount_unique(point);
+            let (cwd_on, cwd_left) = (&mut fs.on.cwd, &mut fs.left.cwd);
+            follow(&mut fs.cwd, cwd_on, cwd_left, &there, mount_at);
             let mut at = (fs.root.as_ref()).map_or_else(|| b"/".to_vec(), |root| root.path.clone());
-            if !follow(&mut at, root_on, &mut fs.left.root, moves) {
+            let (root_on, root_left) = (&mut fs.on.root, &mut fs.left.root);
+            if !follow(&mut at, root_on, root_left, moves, mount_at) {
                 continue;
             }
             // A rename leaves it on its mount, whatever covers that, unless it

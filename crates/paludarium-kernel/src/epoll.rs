@@ -1,6 +1,6 @@
 //! Kernel epoll interests use (descriptor number, open-description identity).
 //! Weak description references do not prolong a guest's last open descriptor.
-use crate::events::{IN, OUT, ReadinessHub, poll_file};
+use crate::events::{IN, INPUT, OUT, ROOM_BAND, ReadinessHub, poll_file};
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat, FirstWakes, WokenQueue};
 use paludarium_types::{Errno, GuestAddr};
@@ -44,6 +44,8 @@ struct Interest {
     /// ([`FileHandle::keyed_wakeups`]), or which of them this one hears
     /// ([`FileHandle::wakes_heard`]).
     keyed: bool,
+    /// The file is a terminal.
+    terminal: bool,
     /// A wake-up it waits for came before it was last polled, and no wait has
     /// reported or dropped it since ([`Self::polling`]).
     woken: bool,
@@ -107,14 +109,15 @@ impl Interest {
     /// master wakes for `EPOLLIN` alone as its packet mode tells of the
     /// output's stop and start, so one that waits for `EPOLLPRI` is not
     /// told of those (`pty_stop`). Nor is one that waits for `EPOLLWRNORM`
-    /// alone told of a terminal's room to write.
+    /// alone told of a terminal's room to write; a pipe's and a socket's
+    /// room wakes for both (`pipe_read`, `sock_def_write_space`).
     fn ready_unwoken(&self, (mask, input, output): (u32, u64, u64)) -> bool {
-        let silent = if self.wakes.is_some() {
-            !(crate::events::PRI | WRNORM)
-        } else {
-            !0
+        let silent = match self.wakes {
+            Some(_) if self.terminal => crate::events::PRI | WRNORM,
+            Some(_) => crate::events::PRI,
+            None => 0,
         };
-        !self.keyed && self.reported((mask & silent, input, output)).is_some()
+        !self.keyed && self.reported((mask & !silent, input, output)).is_some()
     }
     /// When its file first woke for what it waits for since it was last
     /// polled: its place on the ready list, whether or not the file is still
@@ -473,6 +476,7 @@ impl EpollInstance {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !matches!(op, 1..=3) {
+            file.readiness()?;
             return Err(Errno::EINVAL);
         }
         let identity = Self::identity(&file);
@@ -495,7 +499,12 @@ impl EpollInstance {
         match op {
             1 if state.interests.contains_key(&key) => return Err(Errno::EEXIST),
             2 => {
-                state.remove(key).ok_or(Errno::ENOENT)?;
+                if state.remove(key).is_none() {
+                    // Nothing that cannot be polled is here.
+                    drop(state);
+                    file.readiness()?;
+                    return Err(Errno::ENOENT);
+                }
             }
             3 if !state.interests.contains_key(&key) => return Err(Errno::ENOENT),
             _ => {
@@ -523,7 +532,7 @@ impl EpollInstance {
                     i.listed.or_else(woke)
                 });
                 let (mask, input, output) = poll_file(&*file)?;
-                if events & OUT != 0 && mask & OUT == 0 {
+                if events & ROOM_BAND != 0 && mask & OUT == 0 {
                     crate::sockets::polled_full(&file);
                 }
                 let ready = mask & (events | 0x18) & !(ET | ONESHOT) != 0;
@@ -545,6 +554,7 @@ impl EpollInstance {
                     told,
                     keyed: file.keyed_wakeups()
                         || crate::syscalls::passed_by(events) && file.wakes_heard(events).is_some(),
+                    terminal: crate::pty::is_terminal(&file),
                     // One ready now is reported once, edge-triggered or
                     // not, whether or not its file counts what changes, as
                     // a UDP socket does not count room.
@@ -597,7 +607,7 @@ impl EpollInstance {
             state.ready.remove(&(at, key));
         }
         (
-            u32::from(ready) * IN,
+            u32::from(ready) * INPUT,
             u64::from(self.hub.token.value()) + 1,
             0,
         )
@@ -644,7 +654,7 @@ impl EpollInstance {
             let (mask, input, output) = ready;
             i.hear(&*file, (input, output));
             i.looked((input, output));
-            if !unwoken.contains(&key) && i.events & OUT != 0 && mask & OUT == 0 {
+            if !unwoken.contains(&key) && i.events & ROOM_BAND != 0 && mask & OUT == 0 {
                 crate::sockets::polled_full(&file);
             }
             let Some((mask, input, output)) = i.reported(ready) else {
@@ -686,7 +696,7 @@ impl FileHandle for EpollInstance {
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         Ok((
-            u32::from(state.interests.values().any(|i| i.ready().is_some())) * IN,
+            u32::from(state.interests.values().any(|i| i.ready().is_some())) * INPUT,
             u64::from(self.hub.token.value()) + 1,
             0,
         ))
@@ -727,10 +737,12 @@ pub(crate) fn event_from(bytes: &[u8; 12]) -> (u32, u64) {
     )
 }
 
-/// `epoll_ctl(epfd, op, fd, event)`: the epoll descriptor, then the target,
-/// as `fdget` takes them (`EBADF` for `O_PATH`), then the event unless `op`
-/// is `EPOLL_CTL_DEL`. io_uring's `IORING_OP_EPOLL_CTL` read its event
-/// already, so its `event` gives what it read.
+/// `epoll_ctl(epfd, op, fd, event)`: the event unless `op` is
+/// `EPOLL_CTL_DEL`, then the epoll descriptor and the target, as `fdget`
+/// takes them (`EBADF` for `O_PATH`), then whether the target can be polled
+/// (`EPERM`) and the first is an epoll (`EINVAL`, `do_epoll_ctl_file`).
+/// io_uring's `IORING_OP_EPOLL_CTL` read its event already, so its `event`
+/// gives what it read.
 pub(crate) fn control(
     c: &mut Context<'_>,
     epfd: u64,
@@ -738,20 +750,20 @@ pub(crate) fn control(
     fd: u64,
     event: impl FnOnce(&Context<'_>) -> Result<(u32, u64), Errno>,
 ) -> Result<(), Errno> {
+    let (events, data) = if op == 2 { (0, 0) } else { event(c)? };
     let d = c.files.descriptor(epfd)?;
     if d.file.flags() & O_PATH != 0 {
         return Err(Errno::EBADF);
     }
-    let epoll = d
-        .file
-        .as_any()
-        .and_then(|v| v.downcast_ref::<EpollInstance>())
-        .ok_or(Errno::EINVAL)?;
     let target = c.files.descriptor(fd)?;
     if target.file.flags() & O_PATH != 0 {
         return Err(Errno::EBADF);
     }
-    let (events, data) = if op == 2 { (0, 0) } else { event(c)? };
+    let any = d.file.as_any();
+    let Some(epoll) = any.and_then(|v| v.downcast_ref::<EpollInstance>()) else {
+        target.file.readiness()?;
+        return Err(Errno::EINVAL);
+    };
     epoll.control(op, fd as u32, target.file, events, data)
 }
 
@@ -1789,7 +1801,7 @@ mod events_tests {
                 file.half_close();
                 match before {
                     1 => assert_eq!(e.collect_within(1, 0), (vec![], Some(OUT))),
-                    2 => assert_eq!(e.poll().0, IN),
+                    2 => assert_eq!(e.poll().0, crate::events::INPUT),
                     _ => {}
                 }
                 assert_eq!(e.collect(1), vec![(OUT, 1)], "{untold} {before}");

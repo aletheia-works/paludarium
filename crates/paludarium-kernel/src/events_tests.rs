@@ -2105,6 +2105,23 @@ fn readable(f: &mut Fixture, fd: u64) -> u32 {
         .unwrap()
         .0
 }
+/// A TCP socket gives `POLLWRNORM` with `POLLOUT`, a UDP one `POLLWRBAND`
+/// too, and both `POLLRDNORM` with `POLLIN` (`poll-normal-bits.c`).
+#[test]
+fn inet_sockets_give_the_normal_bits_of_a_poll() {
+    let mut f = network_fixture(&[]);
+    let tcp = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    assert_eq!(readable(&mut f, tcp), 0x114);
+    let udp = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    assert_eq!(readable(&mut f, udp), 0x304);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
+    assert_eq!(f.ret(49, [udp, DATA + 0x100, 16, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, udp);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    assert_eq!(f.ret(44, [udp, DATA, 1, 0, DATA + 0x100, 16]), 1);
+    assert_eq!(readable(&mut f, udp), 0x345);
+}
 /// `getsockopt(TCP_INFO)` of `fd` with room for `room` bytes: the length
 /// it gave and the bytes.
 fn tcp_info(f: &mut Fixture, fd: u64, room: u32) -> (u64, Vec<u8>) {
@@ -2258,7 +2275,7 @@ fn loopback_servers_listen_and_accept() {
         Errno::EAGAIN.to_syscall_return()
     );
     let client = loopback_client(&mut f, port);
-    assert_eq!(readable(&mut f, listener), 1);
+    assert_eq!(readable(&mut f, listener), 0x41);
     f.mem
         .write(GuestAddr(DATA + 0x40), &16u32.to_le_bytes())
         .unwrap();
@@ -2431,7 +2448,7 @@ fn loopback_connections_in_progress_and_refused() {
     assert_eq!(readable(&mut f, waiting), 0);
     f.host.now.store(SECOND, Ordering::SeqCst);
     assert_eq!(f.ret(42, [waiting, DATA + 0x100, 16, 0, 0, 0]), 0);
-    assert_eq!(readable(&mut f, listener), 1);
+    assert_eq!(readable(&mut f, listener), 0x41);
     // A port no guest socket listens on: a reset.
     let nobody = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
     inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 9);
@@ -2480,7 +2497,7 @@ fn a_dropped_handshake_is_tried_again_until_it_times_out() {
     let closed = nonblocking(&mut f, port);
     assert_eq!(syns(&f), 1);
     assert_eq!(f.ret(3, [closed, 0, 0, 0, 0, 0]), 0);
-    assert_eq!(readable(&mut f, listener), 1);
+    assert_eq!(readable(&mut f, listener), 0x41);
     assert_eq!(syns(&f), 0);
     // The tries run at their times though no one looks at a socket.
     let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
@@ -3319,7 +3336,7 @@ fn a_listener_s_least_ttl_holds_for_its_requests() {
             let client = waiting(&mut f);
             least(&mut f, value);
             assert_eq!(f.ret(1, [client, DATA, 5, 0, 0, 0]), 5);
-            assert_eq!(readable(&mut f, listener), opens, "{v6} {value}");
+            assert_eq!(readable(&mut f, listener), opens * 0x41, "{v6} {value}");
             if opens == 1 {
                 let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
                 // The accepted socket has what its listener took by then.
@@ -3358,7 +3375,7 @@ fn a_listener_s_filter_sees_the_client_s_ttl_from_the_first() {
         classic_filter(&mut f, listener, &code);
         version_option(&mut f, listener, v6, [(0, 21), (41, 73)], 200);
         let client = connect(&mut f, 200);
-        assert_eq!(readable(&mut f, listener), 1, "{v6}");
+        assert_eq!(readable(&mut f, listener), 0x41, "{v6}");
         assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
     }
 }
@@ -3561,6 +3578,86 @@ fn veth_fixture() -> Fixture {
         assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4], "{kind}");
     }
     f
+}
+/// A veth end drops a packet more than 4 bytes longer than its peer's MTU
+/// (`is_skb_forwardable`): its sender hears of it with `IP_RECVERR`
+/// (`ENOBUFS`), and the two ends and UDP count it.
+#[test]
+fn a_veth_end_drops_what_its_peer_s_mtu_does_not_let_in() {
+    let mut f = veth_fixture();
+    let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let attribute = |kind: u16, value: &[u8]| {
+        let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+        out.extend(kind.to_le_bytes());
+        out.extend(value);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    };
+    let link = |index: u32, flags: u32| [0, index, flags, flags].map(u32::to_le_bytes).concat();
+    // `vc` (1002), whose peer `vd` (1003) has an MTU of 1000.
+    let mut peer = link(1003, 0);
+    peer.extend(attribute(3, b"vd\0"));
+    peer.extend(attribute(4, &1000u32.to_le_bytes()));
+    let mut info = attribute(1, b"veth\0");
+    info.extend(attribute(2, &attribute(1, &peer)));
+    let mut pair = link(1002, 0);
+    pair.extend(attribute(3, b"vc\0"));
+    pair.extend(attribute(18, &info));
+    let address = [
+        &[2, 24, 0, 0][..],
+        &1002u32.to_le_bytes(),
+        &attribute(2, &[10, 2, 0, 1]),
+    ]
+    .concat();
+    for (kind, payload) in [
+        (16, pair),
+        (16, link(1003, 1)),
+        (16, link(1002, 1)),
+        (20, address),
+    ] {
+        let len = netlink_request(&f, DATA, kind, 0x405, 1, &payload);
+        assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4], "{kind}");
+    }
+    let long = f.ret(9, [0, 0x1000, 3, 0x22, u64::MAX, 0]);
+    let fd = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    // To the group 224.0.0.77, out through `vc` (`IP_MULTICAST_IF`).
+    let through = [&[0; 8][..], &1002u32.to_le_bytes()].concat();
+    f.mem.write(GuestAddr(DATA + 0x200), &through).unwrap();
+    assert_eq!(f.ret(54, [fd, 0, 32, DATA + 0x200, 12, 0]), 0);
+    let mut to = vec![2, 0, 0x1b, 0x58, 224, 0, 0, 77];
+    to.resize(16, 0);
+    f.mem.write(GuestAddr(DATA + 0x100), &to).unwrap();
+    let counts = |f: &Fixture| {
+        let file = f.kernel.files.descriptor(fd).unwrap().file;
+        let network = Arc::clone(crate::inet::of(&file).unwrap().network());
+        let devices = network.devices();
+        let of = |index| devices.by_index(index).unwrap().stats64();
+        (of(1002)[1], of(1002)[7], of(1003)[0], of(1003)[6])
+    };
+    let none = Errno(105).to_syscall_return();
+    for (errors, len, gives) in [
+        (0u32, 976, 976),
+        (0, 977, 977),
+        (1, 976, 976),
+        (1, 977, none),
+        (1, 3000, none),
+    ] {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &errors.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 0, 11, DATA + 0x200, 4, 0]), 0);
+        let (packets, dropped, came, lost) = counts(&f);
+        assert_eq!(f.ret(44, [fd, long, len, 0, DATA + 0x100, 16]), gives);
+        let went = u64::from(len == 976);
+        let now = (
+            packets + went,
+            dropped + 1 - went,
+            came + went,
+            lost + 1 - went,
+        );
+        assert_eq!(counts(&f), now, "{errors} {len}");
+    }
 }
 /// An anycast address `va` joins (`IPV6_JOIN_ANYCAST`) takes packets in
 /// by its route (`RTN_ANYCAST`), as a local one does
@@ -7574,6 +7671,43 @@ fn sockets_sharing_a_port_share_its_connections_and_datagrams() {
     assert_eq!(f.ret(44, [peer, DATA, 1, 0, DATA + 0x100, 16]), 1);
     assert_eq!(received(&mut f, c), 1);
 }
+/// What waits in a socket shut for reading is read, then the end. A TCP one
+/// shut both ways fails once bytes come, and the error waits for a read; its
+/// peer, which had its end, reads that alone (`shut-for-reading.c`).
+#[test]
+fn a_socket_shut_for_reading_gives_what_waits() {
+    for (number, kind) in [(53, 1), (53, 5), (288, 1)] {
+        for how in [0, 2] {
+            let mut f = network_fixture(&[]);
+            let [one, other] = if number == 53 {
+                assert_eq!(f.ret(53, [1, kind, 0, DATA + 0x40, 0, 0]), 0);
+                [0x40, 0x44].map(|at| u64::from(read_u32(&f, DATA + at)))
+            } else {
+                let (listener, port) = loopback_listener(&mut f, 4);
+                let client = loopback_client(&mut f, port);
+                [f.ret(43, [listener, 0, 0, 0, 0, 0]), client]
+            };
+            assert_eq!(f.ret(1, [other, DATA, 5, 0, 0, 0]), 5);
+            assert_eq!(f.ret(48, [one, how, 0, 0, 0, 0]), 0);
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), 5);
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), 0);
+            if number == 53 {
+                continue;
+            }
+            assert_eq!(f.ret(1, [other, DATA, 3, 0, 0, 0]), 3);
+            let (got, its) = if how == 0 {
+                (3, None)
+            } else {
+                (Errno(104).to_syscall_return(), Some(0))
+            };
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), got);
+            assert_eq!(f.ret(0, [one, DATA + 8, 16, 0, 0, 0]), 0);
+            if let Some(its) = its {
+                assert_eq!(f.ret(0, [other, DATA + 8, 16, 0, 0, 0]), its);
+            }
+        }
+    }
+}
 #[test]
 fn a_udp_shutdown_ends_reads_and_refuses_sends() {
     let mut f = network_fixture(&[]);
@@ -7587,7 +7721,7 @@ fn a_udp_shutdown_ends_reads_and_refuses_sends() {
         f.ret(48, [a, 0, 0, 0, 0, 0]),
         Errno(107).to_syscall_return()
     );
-    assert_eq!(readable(&mut f, a), 4 | 1 | 0x2000);
+    assert_eq!(readable(&mut f, a), 0x304 | 0x41 | 0x2000);
     // A read that would wait ends with 0; one that would not is EAGAIN.
     assert_eq!(f.ret(0, [a, DATA + 8, 16, 0, 0, 0]), 0);
     assert_eq!(
@@ -9560,6 +9694,143 @@ fn a_unix_socket_s_options_need_their_capabilities() {
             assert_eq!(set(&mut f, fd, name, value), 0, "{name} {value}");
         }
     }
+}
+/// The options that change nothing for an AF_UNIX socket are kept, and
+/// those it refuses are refused, as run on Linux 6.18; some need
+/// `CAP_NET_ADMIN`.
+#[test]
+fn a_unix_socket_keeps_the_options_that_change_nothing_for_it() {
+    const NONE: i32 = i32::MIN;
+    let mut f = Fixture::new();
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let set = |f: &mut Fixture, fd: u64, name: u64, value: u64, len: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 1, name, DATA + 0x280, len, 0])
+    };
+    // Each option's first value, then values with the error and what is
+    // read after; `NONE` for one no `getsockopt` reads.
+    type Rows = &'static [(i32, i32, i32)];
+    let options: [(u64, i32, Rows); 20] = [
+        (40, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (41, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (43, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (45, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (47, -1, &[(5, 0, 5), (-1, 0, -1)]),
+        (51, NONE, &[(0, 22, NONE)]),
+        (52, NONE, &[(-1, 9, NONE)]),
+        (53, NONE, &[(1, 0, NONE)]),
+        (56, 0, &[(1, 92, 0)]),
+        (60, 0, &[(1, 95, 0)]),
+        (61, 0, &[(1, 22, 0)]),
+        (62, 0, &[(5, 0, 5), (-1, 22, 5), (0, 0, 0)]),
+        (68, NONE, &[(0, 22, NONE)]),
+        (69, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (70, NONE, &[(5, 0, NONE), (65536, 22, NONE)]),
+        (72, 0, &[(3, 0, 3), (4, 22, 3), (0, 0, 0)]),
+        (73, 0, &[(5, 95, 0), (-1, 22, 0)]),
+        (75, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (80, NONE, &[(0, 9, NONE)]),
+        (82, 0, &[(5, 0, 1), (0, 0, 0)]),
+    ];
+    for kind in [1, 2] {
+        let fd = f.ret(41, [1, kind, 0, 0, 0, 0]);
+        for (name, first, rows) in options {
+            let reads = |value: i32| match value {
+                NONE => (fail(92), false, 0),
+                value => (0, true, value),
+            };
+            let read = |f: &mut Fixture| {
+                let (r, value) = int_option(f, fd, 1, name);
+                (r, r == 0, if r == 0 { value } else { 0 })
+            };
+            assert_eq!(read(&mut f), reads(first), "{name}");
+            for &(value, errno, after) in rows {
+                let value = u64::from(value.cast_unsigned());
+                let wanted = if errno == 0 { 0 } else { fail(errno) };
+                assert_eq!(set(&mut f, fd, name, value, 4), wanted, "{name} {value}");
+                assert_eq!(read(&mut f), reads(after), "{name} {value}");
+            }
+        }
+        // `SO_TXREHASH` is TCP's.
+        assert_eq!(set(&mut f, fd, 74, 1, 4), fail(95));
+        assert_eq!(int_option(&mut f, fd, 1, 74).0, fail(95));
+        // `SO_TXTIME` takes a clock and flags.
+        assert_eq!(set(&mut f, fd, 61, 3 << 32 | 11, 8), 0);
+        assert_eq!(int_option(&mut f, fd, 1, 61), (0, 11));
+        assert_eq!(set(&mut f, fd, 61, 4 << 32 | 1, 8), fail(22));
+        assert_eq!(set(&mut f, fd, 61, 7, 8), fail(22));
+        // A size set locks it.
+        assert_eq!(set(&mut f, fd, 7, 9000, 4), 0);
+        assert_eq!(int_option(&mut f, fd, 1, 72), (0, 1));
+        assert_eq!(set(&mut f, fd, 8, 9000, 4), 0);
+        assert_eq!(int_option(&mut f, fd, 1, 72), (0, 3));
+        // `SO_BINDTODEVICE`, whose name may be shorter than an `int`.
+        let name = |name: &[u8; 8]| u64::from_le_bytes(*name);
+        assert_eq!(set(&mut f, fd, 25, name(b"none\0\0\0\0"), 5), fail(19));
+        assert_eq!(set(&mut f, fd, 25, name(b"lo\0\0\0\0\0\0"), 2), 0);
+        assert_eq!(int_option(&mut f, fd, 1, 62), (0, 1));
+        assert_eq!(int_option(&mut f, fd, 1, 25).0, fail(22));
+    }
+    let fd = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    let bound = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    assert_eq!(set(&mut f, bound, 62, 1, 4), 0);
+    f.thread.state.credentials = f
+        .thread
+        .state
+        .credentials
+        .setresuid(1000, 1000, 1000)
+        .unwrap();
+    for (fd, name, value, len, errno) in [
+        (fd, 69, 1, 4, 1),
+        (fd, 70, 1, 4, 1),
+        (fd, 61, 0, 8, 1),
+        (bound, 62, 2, 4, 1),
+        (bound, 25, 0, 0, 1),
+    ] {
+        assert_eq!(set(&mut f, fd, name, value, len), fail(errno), "{name}");
+    }
+    assert_eq!(set(&mut f, fd, 61, 1, 8), 0);
+    assert_eq!(set(&mut f, fd, 62, 2, 4), 0);
+}
+/// `SO_PEERNAME` and `SO_PEERGROUPS`: the other end's address, and the
+/// groups its process had as it listened, connected or made the pair; and
+/// what a socket with none refuses first.
+#[test]
+fn a_unix_socket_tells_its_peer_s_name_and_groups() {
+    let mut f = Fixture::new();
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let get = |f: &mut Fixture, fd: u64, name: u64, room: u32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &room.to_le_bytes())
+            .unwrap();
+        let r = f.ret(55, [fd, 1, name, DATA + 0x204, DATA + 0x200, 0]);
+        let len = read_u32(f, DATA + 0x200);
+        let mut raw = vec![0; if r == 0 { len as usize } else { 0 }];
+        f.mem.read(GuestAddr(DATA + 0x204), &mut raw).unwrap();
+        (r, len, raw)
+    };
+    let alone = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    assert_eq!(get(&mut f, alone, 28, 2), (fail(107), 2, vec![]));
+    assert_eq!(get(&mut f, alone, 59, 0), (fail(61), 0, vec![]));
+    // It is not connected: that comes before an address or `MSG_OOB`.
+    f.mem
+        .write(GuestAddr(DATA + 0x300), b"\x01\0\0none")
+        .unwrap();
+    assert_eq!(f.ret(44, [alone, IN, 1, 0, DATA + 0x300, 7]), fail(95));
+    let packets = f.ret(41, [1, 5, 0, 0, 0, 0]);
+    assert_eq!(f.ret(45, [packets, IN, 1, 1, 0, 0]), fail(107));
+    f.thread.state.credentials.groups = vec![10, 20];
+    let (a, _) = pair(&mut f, 53, [1, 1, 0, DATA, 0, 0]);
+    f.thread.state.credentials.groups = vec![30];
+    assert_eq!(get(&mut f, a, 28, 2), (0, 2, vec![1, 0]));
+    assert_eq!(get(&mut f, a, 28, 3), (fail(22), 3, vec![]));
+    assert_eq!(get(&mut f, a, 59, 4), (fail(34), 8, vec![]));
+    assert_eq!(
+        get(&mut f, a, 59, 99),
+        (0, 8, vec![10, 0, 0, 0, 20, 0, 0, 0])
+    );
 }
 #[test]
 fn socket_options_are_kept_as_linux_keeps_them() {

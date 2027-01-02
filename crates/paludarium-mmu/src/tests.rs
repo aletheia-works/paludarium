@@ -3473,6 +3473,122 @@ fn mremap_dontunmap_keeps_the_place_it_left_apart_from_the_moved_vma() {
     assert_eq!(m.map_count(), 1);
 }
 
+/// What an `mremap` of several mappings gives, and the moves it made: from
+/// where, to where and how long.
+type Moved = (Result<GuestAddr, Errno>, Vec<(u64, u64, u64)>);
+/// An `mremap` of several VMAs with a gap among them to page 8, which
+/// moves each as far as the others (`remap_move`).
+fn several_to_page_8(m: &AddressSpace) -> Moved {
+    let page = |n: u64| GuestAddr(0x40000 + n * PAGE_SIZE);
+    let mut moves = Vec::new();
+    let how = Remap {
+        may_move: true,
+        fixed: true,
+        keep_old: false,
+        new_addr: page(8),
+        low: false,
+        overcommit: Overcommit::Always,
+    };
+    let length = 5 * PAGE_SIZE;
+    let got = m.remap_locking(page(0), length, length, how, u64::MAX, &mut moves);
+    let moves = moves
+        .into_iter()
+        .map(|(from, to, len)| {
+            let page = |at: u64| (at - 0x40000) / PAGE_SIZE;
+            (page(from), page(to), len / PAGE_SIZE)
+        })
+        .collect();
+    (got, moves)
+}
+
+/// Pages 0 and 1 of one protection, 2 of another, a gap, and 4.
+fn two_one_gap_one(m: &AddressSpace) {
+    for (at, pages, prot) in [
+        (0, 2, Prot::READ_WRITE),
+        (2, 1, Prot::READ),
+        (4, 1, Prot::READ_WRITE),
+    ] {
+        let at = GuestAddr(0x40000 + at * PAGE_SIZE);
+        m.map_shared(Some(at), pages * PAGE_SIZE, prot, MappingKind::Anonymous)
+            .unwrap();
+    }
+}
+
+#[test]
+fn mremap_moves_several_vmas_and_leaves_what_is_between_their_new_places() {
+    let page = |n: u64| GuestAddr(0x40000 + n * PAGE_SIZE);
+    let m = AddressSpace::new();
+    two_one_gap_one(&m);
+    m.write(page(1), &[1]).unwrap();
+    m.write(page(4), &[4]).unwrap();
+    m.map_shared(
+        Some(page(8)),
+        5 * PAGE_SIZE,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+    )
+    .unwrap();
+    m.write(page(11), &[11]).unwrap();
+    let (got, moves) = several_to_page_8(&m);
+    assert_eq!(got, Ok(page(8)));
+    assert_eq!(moves, [(0, 8, 2), (2, 10, 1), (4, 12, 1)]);
+    let read = |n: u64| {
+        let mut b = [0];
+        m.read(page(n), &mut b).ok().map(|()| b[0])
+    };
+    assert_eq!([0, 2, 4].map(read), [None; 3]);
+    assert_eq!([8, 9, 10, 11, 12].map(read), [0, 1, 0, 11, 4].map(Some));
+    assert_eq!(
+        m.mappings()
+            .find(|found| found.start == page(10))
+            .unwrap()
+            .prot,
+        Prot::READ
+    );
+}
+
+#[test]
+fn mremap_of_several_vmas_stops_at_one_that_refuses() {
+    let page = |n: u64| GuestAddr(0x40000 + n * PAGE_SIZE);
+    // A sealed one after the first, then one of a `userfaultfd` and one
+    // whose file places its mappings, which no other may move with.
+    let m = AddressSpace::new();
+    two_one_gap_one(&m);
+    m.seal_shared(page(2), PAGE_SIZE).unwrap();
+    assert_eq!(several_to_page_8(&m), (Err(Errno::EPERM), vec![(0, 8, 2)]));
+    struct Places;
+    impl PageSource for Places {
+        fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+            buf.fill(0);
+            Ok(buf.len())
+        }
+        fn places(&self) -> bool {
+            true
+        }
+    }
+    let m = AddressSpace::new();
+    two_one_gap_one(&m);
+    let pages = SharedPages::new().with_source(Arc::new(Places));
+    m.share_pages(page(4), PAGE_SIZE, &pages, 0, SharedWrites::Allowed)
+        .unwrap();
+    let before = vec![(0, 8, 2), (2, 10, 1)];
+    assert_eq!(several_to_page_8(&m), (Err(Errno::EFAULT), before));
+    // Alone it moves, and a range that starts in a gap has no first.
+    let alone = Remap {
+        may_move: true,
+        fixed: true,
+        keep_old: false,
+        new_addr: page(20),
+        low: false,
+        overcommit: Overcommit::Always,
+    };
+    assert_eq!(
+        m.remap_shared(page(4), PAGE_SIZE, PAGE_SIZE, alone),
+        Ok(page(20))
+    );
+    assert_eq!(several_to_page_8(&m), (Err(Errno::EFAULT), vec![]));
+}
+
 /// A file of its one byte throughout, which counts its reads.
 struct Filled(u8, std::sync::atomic::AtomicUsize);
 
@@ -3594,28 +3710,49 @@ fn mremap_asks_room_for_what_a_locked_vma_adds_after_the_vma_s_own_checks() {
     };
     // Growing adds a page.
     assert_eq!(
-        m.remap_locking(b, PAGE_SIZE, 2 * PAGE_SIZE, may_move, limit),
+        m.remap_locking(
+            b,
+            PAGE_SIZE,
+            2 * PAGE_SIZE,
+            may_move,
+            limit,
+            &mut Vec::new()
+        ),
         Err(Errno::EAGAIN)
     );
     // A range past the VMA's end is refused first.
     assert_eq!(
-        m.remap_locking(a, 3 * PAGE_SIZE, 4 * PAGE_SIZE, may_move, limit),
+        m.remap_locking(
+            a,
+            3 * PAGE_SIZE,
+            4 * PAGE_SIZE,
+            may_move,
+            limit,
+            &mut Vec::new()
+        ),
         Err(Errno::EFAULT)
     );
     // A move to a shorter length asks none.
     assert_eq!(
-        m.remap_locking(a, 2 * PAGE_SIZE, PAGE_SIZE, move_to, limit),
+        m.remap_locking(a, 2 * PAGE_SIZE, PAGE_SIZE, move_to, limit, &mut Vec::new()),
         Ok(to)
     );
     // One of the same length adds nothing.
     assert_eq!(
-        m.remap_locking(b, PAGE_SIZE, PAGE_SIZE, move_to, limit),
+        m.remap_locking(b, PAGE_SIZE, PAGE_SIZE, move_to, limit, &mut Vec::new()),
         Ok(to)
     );
     // A sealed VMA is refused as sealed first.
     m.seal_shared(to, PAGE_SIZE).unwrap();
     assert_eq!(
-        m.remap_locking(to, PAGE_SIZE, 2 * PAGE_SIZE, may_move, limit),
+        m.remap_locking(
+            to,
+            PAGE_SIZE,
+            2 * PAGE_SIZE,
+            may_move,
+            limit,
+            &mut Vec::new()
+        ),
         Err(Errno::EPERM)
     );
     // A VMA that is not locked asks none.
@@ -3628,7 +3765,7 @@ fn mremap_asks_room_for_what_a_locked_vma_adds_after_the_vma_s_own_checks() {
     )
     .unwrap();
     assert_eq!(
-        m.remap_locking(free, PAGE_SIZE, 2 * PAGE_SIZE, may_move, 0),
+        m.remap_locking(free, PAGE_SIZE, 2 * PAGE_SIZE, may_move, 0, &mut Vec::new()),
         Ok(free)
     );
 }

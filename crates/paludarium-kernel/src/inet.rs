@@ -12,7 +12,7 @@
 //! ([`crate::loopback`]): a connection to a loopback address where a guest
 //! socket listens reaches it in the kernel, whatever the policy allows.
 use crate::deadlines::{Due, NEVER};
-use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
+use crate::events::{CLOEXEC, INPUT, NONBLOCK, ROOM, ROOM_BAND, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, Reason, Registration};
 use crate::interface::{Flow6, Route6};
 use crate::loopback::segments::{Ask, Push, SenderTimer};
@@ -35,7 +35,7 @@ mod crossing;
 pub(crate) use crossing::recheck as recheck_crossings;
 pub(crate) mod frames;
 pub(crate) mod icmp_limit;
-mod kept;
+pub(crate) mod kept;
 mod sources;
 use crate::multicast::{Member4, Member6, Membership, Membership6, Mode};
 use crate::snmp::{Tcp, TcpExt};
@@ -76,6 +76,7 @@ const EADDRNOTAVAIL: Errno = Errno(99);
 const ENETUNREACH: Errno = Errno(101);
 const ECONNABORTED: Errno = Errno(103);
 const ECONNRESET: Errno = Errno(104);
+const ENOBUFS: Errno = Errno(105);
 const EISCONN: Errno = Errno(106);
 const ENOTCONN: Errno = Errno(107);
 const EALREADY: Errno = Errno(114);
@@ -1610,6 +1611,43 @@ impl Network {
             device.tx.drop_one();
         }
     }
+    /// Whether the peer of the veth end `index` takes in a packet of
+    /// `frame` bytes, as [`frames`] has its length: no longer than its MTU
+    /// and a VLAN's header on Ethernet's (`is_skb_forwardable`). Without
+    /// its carrier the end drops it itself ([`Self::send_out`]).
+    fn lets_in(&self, index: i32, frame: usize) -> bool {
+        const VLAN: usize = 4;
+        frame <= self.peer_link(index).1 + frames::ETHERNET + VLAN || !self.carries(index)
+    }
+    /// The first packet of a datagram out through the veth end `index`,
+    /// which its peer does not let in ([`Self::lets_in`]): both drop it, and
+    /// its `NET_XMIT_DROP` stops the rest.
+    fn kept_out(&self, index: i32) {
+        let peer = {
+            let devices = self.devices();
+            let Some(device) = devices.by_index(index) else {
+                return;
+            };
+            device.tx.drop_one();
+            device.veth.as_ref().and_then(|v| v.peer.clone())
+        };
+        if let Some(peer) = peer
+            && let Some(there) = peer.network.upgrade()
+            && let Some(device) = there.devices().by_index(peer.index)
+        {
+            device.rx.drop_one();
+        }
+    }
+    /// Whether the neighbour of a packet to `to` of the flow `flow`, out
+    /// through the veth end `index` at `now`, is valid, so that the packet
+    /// need not wait for it.
+    fn resolved(&self, index: i32, to: IpAddr, flow: &Flow, now: Option<u64>) -> bool {
+        let hop = match plain(to) {
+            IpAddr::V4(to) => self.next_hop4(index, to, flow, now),
+            IpAddr::V6(to) => IpAddr::V6(self.next_hop6(index, to, flow, now)),
+        };
+        self.addresses_at(now).neigh_valid(index, hop)
+    }
     /// Where each side of a TCP connection from `from`, of this namespace,
     /// to a listener in `there` sends its packets ([`crate::loopback::Way`]):
     /// both through the loopback, or, out through the veth end `veth` here,
@@ -2150,7 +2188,7 @@ impl Network {
                     }
                     // Its socket has gone.
                     Some(Unsent::Refused(out, ..)) => self.mib.icmp_unheard(out.v6, 1),
-                    None => {}
+                    Some(Unsent::KeptOut) | None => {}
                 }
             }
         }
@@ -2283,14 +2321,20 @@ impl Network {
             }
             return None;
         }
+        if let Reach::Unanswered(gives_up) = reach {
+            return gives_up.map(|(at, hop)| Unsent::Waits(at, hop, out));
+        }
+        let frames = out.frames();
+        if out.sent.segment == 0 && !self.lets_in(out.index, frames[0]) {
+            self.kept_out(out.index);
+            let buffer = out.buffer.take();
+            Leaving { buffer, stamps }.show();
+            return Some(Unsent::KeptOut);
+        }
         let (there, answer) = match reach {
             Reach::Answered(there, answer) => (there, Some(answer)),
             Reach::OneWay(there) => (there, None),
-            Reach::Unanswered(gives_up) => {
-                return gives_up.map(|(at, hop)| Unsent::Waits(at, hop, out));
-            }
-            Reach::Dropped => {
-                let frames = frames::udp(out.v6, out.len, out.mtu, frames::ETHERNET);
+            Reach::Unanswered(_) | Reach::Dropped => {
                 self.send_out(out.index, &frames);
                 let buffer = out.buffer.take();
                 Leaving { buffer, stamps }.show();
@@ -2316,7 +2360,7 @@ impl Network {
             buffer: _,
         } = out;
         let peer_index = self.peer_index(index);
-        self.count(index, &frames::udp(v6, bytes.len(), mtu, frames::ETHERNET));
+        self.count(index, &frames);
         let receiver = there.ports(true).receiver(to, from, peer_index);
         if receiver.is_none() {
             there.mib.udp(v6, crate::snmp::Udp::NoPorts);
@@ -3610,6 +3654,11 @@ impl Out {
     fn truesizes(&self) -> Vec<usize> {
         packet_truesizes(self.len, self.v6, self.mtu)
     }
+    /// The lengths of its packets ([`frames::datagram`]).
+    fn frames(&self) -> Vec<usize> {
+        let how = (frames::ETHERNET, self.sent.segment != 0);
+        frames::datagram(self.v6, self.len, self.mtu, how)
+    }
 }
 /// What a UDP datagram of `len` bytes, of IPv4 if `v4`, takes of the
 /// receive buffer it comes to: `paged`, one sent with a segment size or a
@@ -3691,6 +3740,8 @@ enum Unsent {
     /// Nobody takes its port, and ICMP's port unreachable comes back, with
     /// the TTL and from the address given.
     Refused(Out, u8, IpAddr),
+    /// The peer does not let it in ([`Network::lets_in`]).
+    KeptOut,
 }
 /// How many bytes of datagrams, by their `truesize`, wait for one
 /// neighbour at most (`unres_qlen_bytes`): the oldest go
@@ -5031,7 +5082,10 @@ impl InetSocket {
     /// for it, and is dropped unsent once that gives up
     /// ([`Self::wait_for_neighbour`]), and ICMP's port unreachable comes
     /// back to this socket for one no socket takes where answers come.
-    fn unicast_out(&self, out: Out, reach: Reach) {
+    ///
+    /// Whether the peer let it in ([`Network::lets_in`]), as far as is known
+    /// now.
+    fn unicast_out(&self, out: Out, reach: Reach) -> bool {
         // Stamped as its first packet goes out through the end: not while
         // it waits for its neighbour, nor once that packet was dropped as it
         // waited.
@@ -5058,8 +5112,10 @@ impl InetSocket {
                 let device = (out.index as u32, packet);
                 self.unreachable(Unreachable::Port(teller), out.to, &out.bytes, device);
             }
+            Some(Unsent::KeptOut) => return false,
             None => {}
         }
+        true
     }
     /// The datagram `out`, whose neighbour has resolved while it waited,
     /// goes now ([`Network::send_waiting`]).
@@ -5515,7 +5571,13 @@ impl InetSocket {
         }
         let ends = !peek && buf.len() > 0;
         let queued = stream.queued().0.saturating_sub(from);
-        if s.read_shut && queued == 0 {
+        // `tcp_recvmsg_locked` with nothing queued: the peer's end, then an
+        // error, then the socket's own shutdown.
+        let ended = s.error.is_some() && stream.ended();
+        if queued == 0 && (s.read_shut || ended) {
+            if !ended && let Some(error) = s.error.take() {
+                return Err(error);
+            }
             s.eof_read |= ends && stream.readiness().read_closed;
             return Ok(Received::bytes(0));
         }
@@ -5759,7 +5821,14 @@ impl InetSocket {
         let written = if bytes.is_empty() && !whole {
             Err(Errno::EAGAIN)
         } else {
-            stream.write_ended(bytes)
+            // Before its bytes reach the peer, which would read the urgent
+            // one with them.
+            stream.write_ended(bytes, |n| {
+                if let Some((link, side)) = Self::joined(&s) {
+                    let last = bytes[..n].last().copied().filter(|_| push.urgent);
+                    link.wrote(side, n, last);
+                }
+            })
         };
         // The memory limit has no room for them: none is queued. A failed
         // connection's error, which may be the same, is not that.
@@ -5773,10 +5842,6 @@ impl InetSocket {
         {
             s.counts.written += n as u64;
             s.counts.wrote = self.now();
-        }
-        if let (Ok(n), Some((link, side))) = (&written, Self::joined(&s)) {
-            let last = bytes[..*n].last().copied().filter(|_| push.urgent);
-            link.wrote(side, *n, last);
         }
         written
             .map(|n| (n, end))
@@ -6161,6 +6226,9 @@ impl InetSocket {
                 Phase::Open => {
                     if how != 1 {
                         s.read_shut = true;
+                        if let Some((link, side)) = Self::joined(&s) {
+                            link.shut_reading(side);
+                        }
                     }
                     if how != 0 {
                         stream.shutdown_write();
@@ -6685,11 +6753,8 @@ impl InetSocket {
             (Some(cork.to), None),
             (cork.ids, true, cork.dont_route),
             (step, &mut buffer),
-        )?;
-        self.network
-            .mib
-            .udp(!cork.v4, crate::snmp::Udp::OutDatagrams);
-        Ok(sent)
+        );
+        self.went(sent, !cork.v4, cork.bytes.len())
     }
     /// Sends a datagram to `to`, or the connected peer: on the loopback to
     /// the guest socket that takes it, if any, as Linux's loopback delivers
@@ -6764,12 +6829,36 @@ impl InetSocket {
             (to, fragment),
             sender,
             (step, &mut None),
-        )?;
-        // `udp_send_skb`'s `OutDatagrams`, of the datagram's IP version.
-        if let Some(v6) = v6 {
-            self.network.mib.udp(v6, crate::snmp::Udp::OutDatagrams);
+        );
+        match v6 {
+            Some(v6) => self.went(sent, v6, bytes.len()),
+            None => sent,
         }
-        Ok(sent)
+    }
+    /// What the send of a datagram of `len` bytes, of IPv6 if `v6`, says of
+    /// what became of it, `sent`, and counts (`udp_send_skb`,
+    /// `udp_v6_send_skb`): one dropped on its way out (`ENOBUFS`) is counted
+    /// so, and is only an error for a socket that asked for the errors of
+    /// its family.
+    fn went(&self, sent: Result<usize, Errno>, v6: bool, len: usize) -> Result<usize, Errno> {
+        use crate::snmp::Udp::{OutDatagrams, SndbufErrors};
+        match sent {
+            Ok(sent) => {
+                self.network.mib.udp(v6, OutDatagrams);
+                Ok(sent)
+            }
+            Err(ENOBUFS) => {
+                self.network.mib.udp(v6, SndbufErrors);
+                let options = self.options();
+                let asked = if v6 {
+                    options.receive_errors6
+                } else {
+                    options.receive_errors
+                };
+                if asked { Err(ENOBUFS) } else { Ok(len) }
+            }
+            Err(error) => Err(error),
+        }
     }
     /// Sends a datagram ([`Self::send_datagram`]), uncounted. With a
     /// `fault`, only its bytes before that could be read: the send is
@@ -7083,9 +7172,16 @@ impl InetSocket {
                     IpAddr::V4(_) => (loops, !group || hops != 0),
                 };
                 let from = SocketAddr::new(plain(from.ip()), from.port());
+                let frames =
+                    frames::datagram(v6, bytes.len(), mtu, (frames::ETHERNET, sent.segment != 0));
+                let kept_out = !on_lo
+                    && leaves
+                    && sent.segment == 0
+                    && !self.network.lets_in(index, frames[0]);
+                let comes = leaves && !kept_out;
                 let copies = self
                     .network
-                    .copies(index, from, plain_to, (loops, leaves), now);
+                    .copies(index, from, plain_to, (loops, comes), now);
                 if on_lo {
                     self.network.output(plain_to.ip(), now);
                 } else if leaves {
@@ -7093,8 +7189,11 @@ impl InetSocket {
                     // Once out through the end, whoever takes it; its own
                     // copy loops back without the driver
                     // (`dev_loopback_xmit`).
-                    let frames = frames::udp(v6, bytes.len(), mtu, frames::ETHERNET);
-                    self.network.send_out(index, &frames);
+                    if kept_out {
+                        self.network.kept_out(index);
+                    } else {
+                        self.network.send_out(index, &frames);
+                    }
                 }
                 // Stamped as it goes out through the loopback or the end;
                 // a copy looped back is not (`dev_loopback_xmit`).
@@ -7135,6 +7234,9 @@ impl InetSocket {
                     stamps,
                 };
                 deliver(copies, from, bytes, (&sent, hold.as_ref()), leaving)?;
+                if kept_out {
+                    return Err(ENOBUFS);
+                }
                 return Ok(bytes.len());
             }
             // Out through `lo`, which takes it in as its own whatever its
@@ -7145,8 +7247,9 @@ impl InetSocket {
                 drop(s);
                 let now = self.now();
                 self.network.output(plain_to.ip(), now);
+                let how = (0, sent.segment != 0);
                 self.network
-                    .count(index, &frames::udp(v6, bytes.len(), mtu, 0));
+                    .count(index, &frames::datagram(v6, bytes.len(), mtu, how));
                 let stamps = marks.map(|marks| {
                     let sent = (&sent, hold.as_ref());
                     self.stamp(marks, sent, bytes, ([0; 6], [0; 6]), (index as u32, mtu))
@@ -7174,9 +7277,12 @@ impl InetSocket {
                 return Ok(bytes.len());
             }
             drop(s);
-            let reach = self
-                .network
-                .reach(index, from.ip(), to.ip(), &flow, self.now());
+            // One that had to wait for its neighbour first leaves later, as
+            // the neighbour resolves, and its send has nothing to say of it.
+            let now = self.now();
+            let resolved = !self.network.lets_in(index, frames::ETHERNET + mtu)
+                && self.network.resolved(index, plain_to.ip(), &flow, now);
+            let reach = self.network.reach(index, from.ip(), to.ip(), &flow, now);
             let out = Out {
                 index,
                 from,
@@ -7193,7 +7299,9 @@ impl InetSocket {
                 page: hold,
                 buffer: buffer.take(),
             };
-            self.unicast_out(out, reach);
+            if !self.unicast_out(out, reach) && resolved {
+                return Err(ENOBUFS);
+            }
             return Ok(bytes.len());
         }
         // Into a rejecting route: sent, and dropped before any device has
@@ -7313,8 +7421,9 @@ impl InetSocket {
             // Through the loopback, whatever own address it is to.
             let lo = crate::netdev::LOOPBACK_INDEX;
             let v6 = dest.is_ipv6();
+            let how = (0, sent.segment != 0);
             self.network
-                .count(lo, &frames::udp(v6, bytes.len(), mtu, 0));
+                .count(lo, &frames::datagram(v6, bytes.len(), mtu, how));
             let dif = self.network.arrival_device(dest, now);
             let receiver = self.ports().receiver(dest, from, dif);
             if let Some(receiver) = receiver {
@@ -10088,7 +10197,8 @@ impl FileHandle for InetSocket {
             let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
             let ends = (u32::from(s.read_shut) * POLLRDHUP)
                 | (u32::from(s.read_shut && s.write_shut) * POLLHUP);
-            return Ok((OUT | (u32::from(ready) * IN) | error | ends, input, output));
+            let ready = u32::from(ready) * INPUT;
+            return Ok((ROOM_BAND | ready | error | ends, input, output));
         }
         self.settle();
         let options = *self.options();
@@ -10098,7 +10208,7 @@ impl FileHandle for InetSocket {
         // (`inet_csk_listen_poll`).
         if let Some(listen) = &s.listen {
             let (input, output) = Self::changes(&s);
-            return Ok((u32::from(listen.waiting() > 0) * IN, input, output));
+            return Ok((u32::from(listen.waiting() > 0) * INPUT, input, output));
         }
         // The stream's readiness, its phase and what it counts are of one
         // moment, as a host connection moves on from connecting to open to
@@ -10116,8 +10226,8 @@ impl FileHandle for InetSocket {
         Self::collect_stamps(&mut s);
         let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
         let (Some(stream), Some((ready, phase))) = (s.stream.clone(), read) else {
-            let read_end = u32::from(s.read_shut) * (IN | POLLRDHUP);
-            let mask = OUT | POLLHUP | read_end | error;
+            let read_end = u32::from(s.read_shut) * (INPUT | POLLRDHUP);
+            let mask = ROOM | POLLHUP | read_end | error;
             return Ok((mask, s.came.others, s.came.others));
         };
         // An urgent byte waiting is `POLLPRI`; not inline, a read at its mark
@@ -10133,7 +10243,7 @@ impl FileHandle for InetSocket {
         }
         let mask = match phase {
             Phase::Connecting => 0,
-            Phase::Failed(_) => IN | OUT | POLLHUP | POLLRDHUP,
+            Phase::Failed(_) => INPUT | ROOM | POLLHUP | POLLRDHUP,
             Phase::Open => {
                 // What is written and not sent must be less than half the
                 // low-water mark too (`tcp_stream_memory_free`, woken).
@@ -10145,8 +10255,8 @@ impl FileHandle for InetSocket {
                 }
                 let read_end = ready.read_closed || s.read_shut;
                 (u32::from(urgent) * crate::events::PRI)
-                    | (u32::from(readable || s.read_shut) * IN)
-                    | (u32::from(writable) * OUT)
+                    | (u32::from(readable || s.read_shut) * INPUT)
+                    | (u32::from(writable) * ROOM)
                     | (u32::from(read_end) * POLLRDHUP)
                     | (u32::from(read_end && write_end) * POLLHUP)
             }
@@ -13438,10 +13548,8 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             } else {
                 option_int(c, at, len)?
             };
-            let admin = c
-                .process
-                .credentials
-                .capable_in(CAP_NET_ADMIN, socket.network.owner());
+            // Over the machine, not the socket's network (`sockopt_capable`).
+            let admin = c.process.credentials.capable(CAP_NET_ADMIN);
             socket
                 .options()
                 .kept

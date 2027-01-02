@@ -3093,6 +3093,14 @@ impl Kernel {
         thread
             .state
             .take_seat(self.inbox.tif(), thread.state.signal_mask);
+        // At an address that is not canonical the return to the program
+        // faults (#GP), not a fetch of a page.
+        let reason = match reason {
+            ExitReason::PageFault {
+                rip, fetch: true, ..
+            } if signals::no_canonical(rip.0) => ExitReason::GeneralProtection { rip },
+            reason => reason,
+        };
         // Running the `vsyscall` page, which Linux emulates before it looks
         // for a VMA (`do_user_addr_fault`).
         if let Some(address) = vsyscall::entered(&reason) {

@@ -917,8 +917,23 @@ impl Tree {
         }
         Ok((parent, name))
     }
-    /// Makes a file of `kind` at `path`, with the type and the rest of `new`.
+    /// Makes a file of `kind` at `path`, with the type and the rest of `new`:
+    /// its directory is modified then (`shmem_mknod`).
     fn insert(&mut self, path: &[u8], kind: Kind, new: New) -> Result<u64, Errno> {
+        self.insert_modifying(path, kind, new, true)
+    }
+    /// [`Self::insert`] for what is there from the start: no directory is
+    /// modified.
+    fn insert_first(&mut self, path: &[u8], kind: Kind, new: New) -> Result<u64, Errno> {
+        self.insert_modifying(path, kind, new, false)
+    }
+    fn insert_modifying(
+        &mut self,
+        path: &[u8],
+        kind: Kind,
+        new: New,
+        modifies: bool,
+    ) -> Result<u64, Errno> {
         let (p, name) = self.parent(path)?;
         let arc = self.node(p)?;
         let mut n = lock(&arc);
@@ -969,6 +984,9 @@ impl Tree {
         children.insert(name, id);
         if directory {
             n.links += 1;
+        }
+        if modifies {
+            n.mtime_ns = lock(&*self.node(id)?).mtime_ns;
         }
         Ok(id)
     }
@@ -1162,11 +1180,11 @@ impl MemFs {
             prefix.push(b'/');
             prefix.extend_from_slice(p);
             if t.resolve(&prefix, true) == Err(Errno::ENOENT) {
-                t.insert(&prefix, Kind::Dir(BTreeMap::new()), 0o040755.into())?;
+                t.insert_first(&prefix, Kind::Dir(BTreeMap::new()), 0o040755.into())?;
             }
         }
         let contents = Contents::with_bytes(&t.usage, &file.content);
-        let id = t.insert(
+        let id = t.insert_first(
             &path,
             Kind::File(contents),
             of_type(0o100000, file.mode.into()),

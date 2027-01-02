@@ -10595,8 +10595,19 @@ fn finish(s: &mut State, abort: bool) -> Option<(Arc<Link>, usize)> {
 
 impl Drop for InetSocket {
     fn drop(&mut self) {
-        let abort = self.options().linger == Some(0);
+        let options = *self.options();
         let mut s = std::mem::take(&mut *self.lock());
+        // `__tcp_close`: in `FIN_WAIT2` it waits no longer, if it is told
+        // not to.
+        let orphaned = options.kept.orphaned();
+        let ended = orphaned.is_none() && Self::half_closed(&s);
+        if ended {
+            self.network.mib.tcp_ext(TcpExt::AbortOnLinger, 1);
+        }
+        if let Some((link, side)) = Self::joined(&s) {
+            link.orphan(side, orphaned.unwrap_or(0));
+        }
+        let abort = options.linger == Some(0) || ended;
         self.network
             .drop4(&s.groups4, self.now().unwrap_or_default());
         self.network.drop6(&s.groups6);
@@ -11121,7 +11132,7 @@ impl InetSocket {
                 .as_ref()
                 .map_or(&self.drops, |listen| &listen.room.drops)
                 .load(Ordering::SeqCst),
-            tcp: (!self.datagram).then(|| self.tcp_info(&s, now)),
+            tcp: (!self.datagram).then(|| self.tcp_info(&s, &options, now)),
             receive_buffer: options.receive_buffer as u32,
             send_buffer: options.send_buffer as u32,
         };
@@ -11378,10 +11389,25 @@ impl InetSocket {
     fn end_waits(s: &State) -> bool {
         Self::joined(s).is_some_and(|(link, side)| link.segments(side).end_waits)
     }
+    /// Whether this side of a connection of the loopback has ended and that
+    /// was acknowledged, and the other has not (`FIN_WAIT2`).
+    fn half_closed(s: &State) -> bool {
+        Self::joined(s).is_some()
+            && !Self::end_waits(s)
+            && s.stream.as_ref().is_some_and(|stream| {
+                let ready = stream.readiness();
+                let open = stream.phase() == Phase::Open && stream.queued().1 == 0;
+                open && ready.write_closed && !ready.read_closed
+            })
+    }
     /// What `tcp_get_info` tells of this socket at `now`, on the host's
     /// monotonic clock: a listener's queue, a handshake's tries, or what
     /// its connection has carried (see [`tcp_info`]).
-    fn tcp_info(&self, s: &State, now: Option<u64>) -> TcpInfo {
+    fn tcp_info(&self, s: &State, options: &Options, now: Option<u64>) -> TcpInfo {
+        self.unpaced_info(s, now)
+            .paced(options.kept.pacing, s.stream.is_some())
+    }
+    fn unpaced_info(&self, s: &State, now: Option<u64>) -> TcpInfo {
         let uptime = now.unwrap_or(0) / 1_000_000;
         let since = |at: Option<u64>| match (now, at) {
             (Some(now), Some(at)) => {
@@ -11986,6 +12012,21 @@ pub(crate) fn dispatch(
                 && (header.control == 0 || timestamps.put(c, &mut room, came))
             {
                 flags |= MSG_CTRUNC;
+            }
+            // `TCP_INQ`: what is left to read, a peek's bytes too, and one
+            // more for the other side's end (`tcp_inq_hint`).
+            if options.kept.tell_left && !socket.datagram {
+                let s = socket.lock();
+                let left = s.stream.as_ref().map_or(0, |stream| {
+                    let ended = stream.readiness().read_closed;
+                    (stream.queued().0 + usize::from(ended)) as i32
+                });
+                drop(s);
+                if header.control == 0
+                    || crate::sockets::put_control_at(c, &mut room, 6, 36, &left.to_le_bytes())
+                {
+                    flags |= MSG_CTRUNC;
+                }
             }
             // Then an IPv6 socket's `IPV6_RECVPKTINFO`, of an IPv4 datagram
             // too (`ip6_datagram_recv_common_ctl`); then `IP_PKTINFO` of an
@@ -13919,6 +13960,25 @@ fn option_int(c: &Context<'_>, at: u64, len: u64) -> Result<i32, Errno> {
         .map_err(|_| Errno::EFAULT)?;
     Ok(i32::from_le_bytes(raw))
 }
+/// The name a TCP option gives, of `len` bytes, 15 at most, or up to its
+/// NUL (`strncpy_from_sockptr`).
+fn option_name(c: &Context<'_>, at: u64, len: u64) -> Result<Vec<u8>, Errno> {
+    if (len as u32 as i32) < 1 {
+        return Err(Errno::EINVAL);
+    }
+    let mut name = Vec::new();
+    for at in (at..).take((len as u32).min(15) as usize) {
+        let mut byte = [0];
+        c.mem
+            .read(GuestAddr(at), &mut byte)
+            .map_err(|_| Errno::EFAULT)?;
+        if byte == [0] {
+            break;
+        }
+        name.extend(byte);
+    }
+    Ok(name)
+}
 /// The `int` `do_ipv6_setsockopt` reads before it looks at the option: 0 for
 /// no pointer or fewer than 4 bytes.
 fn option6_int(c: &Context<'_>, at: u64, len: u64) -> Result<i32, Errno> {
@@ -14173,6 +14233,48 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     .ok_or(ENODEV)?
             };
             bind_to_device(c, socket, &mut socket.options(), index.cast_signed())?;
+        }
+        // `SO_MAX_PACING_RATE`, of 8 bytes where there are as many; all
+        // ones of either length are no rate.
+        (1, 47) => {
+            let rate = option_int(c, at, len)?.cast_unsigned();
+            let mut rate = if rate == u32::MAX {
+                u64::MAX
+            } else {
+                rate.into()
+            };
+            if (len as u32 as i32) >= 8 {
+                let mut raw = [0; 8];
+                c.mem
+                    .read(GuestAddr(at), &mut raw)
+                    .map_err(|_| Errno::EFAULT)?;
+                rate = u64::from_le_bytes(raw);
+            }
+            socket.options().kept.pace(rate);
+        }
+        // `SO_BUF_LOCK`: whether each buffer keeps its size
+        // (`SOCK_SNDBUF_LOCK`, `SOCK_RCVBUF_LOCK`).
+        (1, 72) => {
+            let value = option_int(c, at, len)?;
+            if !(0..=3).contains(&value) {
+                return Err(Errno::EINVAL);
+            }
+            let mut options = socket.options();
+            options.send_buffer_set = value & 1 != 0;
+            options.receive_buffer_set = value & 2 != 0;
+        }
+        // `TCP_CONGESTION`, of those built into Linux, and `TCP_ULP`, of
+        // which there is none.
+        (6, 13) if tcp => {
+            let name = option_name(c, at, len)?;
+            let known = crate::netlink::CONGESTION_CONTROLS
+                .iter()
+                .position(|(_, known)| *known == name);
+            socket.options().kept.congestion = known.ok_or(Errno::ENOENT)? as u8;
+        }
+        (6, 31) if tcp => {
+            option_name(c, at, len)?;
+            return Err(Errno::ENOENT);
         }
         // `IP_TTL`: -1 or 1 to 255, of one byte too, but not of none
         // (`do_ip_setsockopt`).
@@ -14932,7 +15034,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         (6, 11) => {
             socket.settle();
             let s = socket.lock();
-            socket.tcp_info(&s, socket.now()).bytes().to_vec()
+            socket.tcp_info(&s, &options, socket.now()).bytes().to_vec()
         }
         // `SO_BINDTODEVICE` (`sock_getbindtodevice`): nothing for no device,
         // else its name and NUL, in room for a whole name (`EINVAL` for
@@ -14960,6 +15062,23 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             info.extend(socket.kept_mtu()?.to_le_bytes());
             info
         }
+        // `SO_MAX_PACING_RATE`, in 4 bytes the most they hold.
+        (1, 47) if room >= 8 => options.kept.pacing.0.to_le_bytes().to_vec(),
+        (1, 47) => u32::try_from(options.kept.pacing.0)
+            .unwrap_or(u32::MAX)
+            .to_le_bytes()
+            .to_vec(),
+        // `TCP_CONGESTION`, in the 16 bytes of `TCP_CA_NAME_MAX`. Neither
+        // of them tells of itself (`TCP_CC_INFO`), and there is no
+        // `TCP_ULP`.
+        (6, 13) => {
+            let (_, name) =
+                crate::netlink::CONGESTION_CONTROLS[usize::from(options.kept.congestion)];
+            let mut name = name.to_vec();
+            name.resize(16, 0);
+            name
+        }
+        (6, 26 | 31) => Vec::new(),
         // `IP_MULTICAST_IF`: the address, whatever the device.
         (0, 32) => options.multicast4.1.octets().to_vec(),
         (1, 13) => {
@@ -14989,6 +15108,9 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (1, 42) => socket.peek(),
                 (1, 10) => i32::from(options.out_of_band_inline),
                 (1, 12) => options.priority,
+                (1, 72) => {
+                    i32::from(options.send_buffer_set) | i32::from(options.receive_buffer_set) << 1
+                }
                 (1, 15) => i32::from(options.reuse_port),
                 (1, 36) => options.mark,
                 (1, 75) => i32::from(options.receive_mark),

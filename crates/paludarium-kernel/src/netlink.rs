@@ -156,7 +156,7 @@ const RTAX_FEATURE_MASK: u32 = 0x1f;
 /// The congestion controls a route may name (`RTAX_CC_ALGO`), by their
 /// keys: those built into Linux, `cubic`, the one sockets use, and
 /// `reno`, which is always there.
-const CONGESTION_CONTROLS: [(u32, &[u8]); 2] = [(1, b"cubic"), (2, b"reno")];
+pub(crate) const CONGESTION_CONTROLS: [(u32, &[u8]); 2] = [(1, b"cubic"), (2, b"reno")];
 const GROUPS: u32 = 39;
 /// The bits of groups 30 and 31, the multicast routing ones of a full
 /// routing daemon, which need `CAP_NET_ADMIN` (`rtnetlink_bind`).

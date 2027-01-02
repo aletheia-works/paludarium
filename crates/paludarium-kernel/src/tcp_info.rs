@@ -269,6 +269,14 @@ impl TcpInfo {
             ..Counts::default()
         }
     }
+    /// With `SO_MAX_PACING_RATE` at `most`, and its rate come down to
+    /// `reached` before it had a connection.
+    pub(crate) fn paced(mut self, (most, reached): (u64, u64), connected: bool) -> Self {
+        self.max_pacing_rate = most;
+        let rate = if connected { most } else { reached };
+        self.pacing_rate = self.pacing_rate.min(rate);
+        self
+    }
     /// A connection in `state` that has carried `carried`, with `in_flight`
     /// segments of a host's connection not yet acknowledged (its end).
     pub(crate) fn connected(state: u8, carried: &Carried, in_flight: u32) -> Self {

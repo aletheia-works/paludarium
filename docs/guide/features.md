@@ -10805,7 +10805,12 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     IPv6 keeps the value), `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_NOTSENT_LOWAT`,
-    `TCP_DEFER_ACCEPT`, `TCP_INFO` (read only), `UDP_CORK`, `UDP_SEGMENT`, `UDP_GRO`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
+    `TCP_DEFER_ACCEPT`, `TCP_LINGER2`, `TCP_INQ` (each `recvmsg` then has a
+    `TCP_CM_INQ` message with the bytes left to read, and one more for the
+    other side's end), `TCP_CONGESTION` (`cubic`, the default, or `reno`;
+    another name is `ENOENT`), `TCP_CC_INFO` and `TCP_ULP` (which read as
+    nothing, and no protocol can be set, `ENOENT`), `SO_MAX_PACING_RATE`,
+    `SO_BUF_LOCK`, `SO_NO_CHECK`, `TCP_INFO` (read only), `UDP_CORK`, `UDP_SEGMENT`, `UDP_GRO`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
     `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVOPTS` (whose options no
     packet here carries, so it adds no message, as `IP_RETOPTS` and
     `IP_CHECKSUM` add none), `IP_RECVERR`,
@@ -11248,7 +11253,9 @@ one only with an `--allow-net`.
   sent are still on their way (`FIN_WAIT1`), then up to 60 seconds from its
   `close`, or from when those bytes have gone if later, for the other
   side's end (`FIN_WAIT2`, `tcp_fin_timeout`), and 60 seconds from that end
-  (`TCP_TIMEWAIT_LEN`). A `bind` there is `EADDRINUSE`, also with
+  (`TCP_TIMEWAIT_LEN`). `TCP_LINGER2` gives a socket other seconds to wait
+  for that end, at most 120; below 0 it does not wait, and closing it while
+  it waits resets the connection. A `bind` there is `EADDRINUSE`, also with
   `SO_REUSEADDR` unless the closed socket had it too (an accepted one has
   its listener's). The side that closes second holds nothing, and a reset
   (below), also one answering a send to the closed side, ends the hold. A

@@ -2380,7 +2380,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
-  オプション（`TCP_CONGESTION`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）
+  オプション（`TCP_MAXSEG`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）
   です。`SO_RCVLOWAT` があるのは、ループバックの TCP 接続
   だけです。接続していないソケット、リスナー、ホストが運ぶ接続、UDP のソケットでは、設定も読み出しも
   断ります。`AF_UNSPEC` の `connect` で終えた接続では、値がなくなります。この値のもとでも、
@@ -2407,7 +2407,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   あれば送り手のセキュリティラベルを渡します。`TCP_THIN_LINEAR_TIMEOUTS` は、送信中の
   データが少ない接続の再送を等間隔にします。`TCP_RTO_MAX_MS`、`TCP_RTO_MIN_US`、
   `TCP_DELACK_MAX_US` は、再送までの時間と確認応答までの時間の限度を決めます。ここでは
-  どちらも Linux の既定のままです（実装中です）。`SO_BSDCOMPAT`、`SO_NOFCS`、`TCP_THIN_DUPACK` は、
+  どちらも Linux の既定のままです（実装中です）。`SO_MAX_PACING_RATE` は、ここでは送信を
+  遅らせません。`SO_NO_CHECK` は、確かめるチェックサムがないので、データグラムを変えません。
+  `TCP_CONGESTION` で変わるのは名前だけで、どの接続もウィンドウを同じように広げ、経路の
+  `congctl` も効きません。`SO_BSDCOMPAT`、`SO_NOFCS`、`TCP_THIN_DUPACK` は、
   Linux でもこのソケットには何もしません。`SO_DONTROUTE` のソケットは、IPv4 の
   経路を、リンクより狭いスコープのものだけから引きます。次の 3 つは実装中です。
   リスナーの応答は、どの経路でも使います。Linux は狭いスコープのものだけを使います

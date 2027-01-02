@@ -2978,7 +2978,7 @@ still follow 7.0 and are moving to master
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `TCP_CONGESTION` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
+  `TCP_MAXSEG` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
   `UDP_GRO`. `SO_RCVLOWAT`
   is of a TCP connection of the loopback alone: a socket that is not
   connected, a listener, a connection the host carries and a UDP socket
@@ -3015,7 +3015,10 @@ still follow 7.0 and are moving to master
   even intervals, and `TCP_RTO_MAX_MS`, `TCP_RTO_MIN_US` and
   `TCP_DELACK_MAX_US` bound the times until a segment is sent again and
   until one is acknowledged, which stay Linux's defaults here (this is
-  being implemented).
+  being implemented). `SO_MAX_PACING_RATE` holds no send back here,
+  `SO_NO_CHECK` changes no datagram, as none has a checksum to look at, and
+  `TCP_CONGESTION` changes only its name: each connection grows its window
+  the same way, and a route's `congctl` does not set it.
   `SO_BSDCOMPAT`, `SO_NOFCS` and `TCP_THIN_DUPACK` do nothing for such a
   socket on Linux either. `SO_DONTROUTE` keeps a
   socket's IPv4 lookups to routes of link scope or narrower, and these

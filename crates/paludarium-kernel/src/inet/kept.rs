@@ -8,6 +8,9 @@ use paludarium_types::Errno;
 
 /// `SOL_SOCKET`.
 const SO_DEBUG: u64 = 1;
+/// An IPv4 UDP datagram then goes with no checksum, which no one here
+/// looks at.
+const SO_NO_CHECK: u64 = 11;
 const SO_BSDCOMPAT: u64 = 14;
 const SO_WIFI_STATUS: u64 = 41;
 const SO_NOFCS: u64 = 43;
@@ -21,17 +24,26 @@ const SO_TXREHASH: u64 = 74;
 const IP_RETOPTS: u64 = 7;
 const IP_PASSSEC: u64 = 18;
 const IP_CHECKSUM: u64 = 23;
-/// `IPPROTO_TCP`.
+/// `IPPROTO_TCP`. The first two do something: the socket's close
+/// ([`Kept::orphaned`]) and its receives go by them.
+const TCP_LINGER2: u64 = 8;
+const TCP_INQ: u64 = 36;
 const TCP_THIN_LINEAR_TIMEOUTS: u64 = 16;
 const TCP_THIN_DUPACK: u64 = 17;
 const TCP_RTO_MAX_MS: u64 = 44;
 const TCP_RTO_MIN_US: u64 = 45;
 const TCP_DELACK_MAX_US: u64 = 46;
 
+/// Linux's default `tcp_fin_timeout` and the most `TCP_LINGER2` is
+/// (`TCP_FIN_TIMEOUT_MAX`), in seconds.
+const FIN_TIMEOUT: i32 = 60;
+const FIN_TIMEOUT_MAX: i32 = 120;
+
 /// The values kept, which a connection takes from its listener.
 #[derive(Clone, Copy)]
 pub(crate) struct Kept {
     debug: bool,
+    no_check: bool,
     wifi_status: bool,
     no_fcs: bool,
     prefer_busy_poll: bool,
@@ -39,6 +51,15 @@ pub(crate) struct Kept {
     pass_security: bool,
     return_options: bool,
     checksum: bool,
+    /// Seconds, 0 for the default (`tcp_fin_timeout`), -1 for none.
+    linger2: i32,
+    pub(super) tell_left: bool,
+    /// `SO_MAX_PACING_RATE`, and the rate that it has come down to on a
+    /// socket with no connection (`sk_pacing_rate`): bytes a second. Nothing
+    /// sent here waits for it.
+    pub(super) pacing: (u64, u64),
+    /// `TCP_CONGESTION`, by its place among those built into Linux.
+    pub(super) congestion: u8,
     thin_timeouts: bool,
     busy_poll: i32,
     /// `SO_BUSY_POLL_BUDGET`, which no `getsockopt` reads: a thread without
@@ -54,6 +75,7 @@ impl Default for Kept {
     fn default() -> Self {
         Self {
             debug: false,
+            no_check: false,
             wifi_status: false,
             no_fcs: false,
             prefer_busy_poll: false,
@@ -61,6 +83,10 @@ impl Default for Kept {
             pass_security: false,
             return_options: false,
             checksum: false,
+            linger2: 0,
+            tell_left: false,
+            pacing: (u64::MAX, u64::MAX),
+            congestion: 0,
             thin_timeouts: false,
             busy_poll: 0,
             budget: 0,
@@ -79,6 +105,7 @@ pub(crate) fn is_kept(level: u64, name: u64, tcp: bool) -> bool {
         1 => matches!(
             name,
             SO_DEBUG
+                | SO_NO_CHECK
                 | SO_BSDCOMPAT
                 | SO_WIFI_STATUS
                 | SO_NOFCS
@@ -91,7 +118,9 @@ pub(crate) fn is_kept(level: u64, name: u64, tcp: bool) -> bool {
         6 => {
             tcp && matches!(
                 name,
-                TCP_THIN_LINEAR_TIMEOUTS
+                TCP_LINGER2
+                    | TCP_INQ
+                    | TCP_THIN_LINEAR_TIMEOUTS
                     | TCP_THIN_DUPACK
                     | TCP_RTO_MAX_MS
                     | TCP_RTO_MIN_US
@@ -119,6 +148,19 @@ fn whole_ms(value: i32) -> Result<i32, Errno> {
     }
 }
 impl Kept {
+    /// How many seconds a closed connection waits for the other side's end
+    /// once its own was acknowledged (`FIN_WAIT2`, `TCP_LINGER2`): none for
+    /// it to end at once.
+    pub(super) fn orphaned(&self) -> Option<u32> {
+        match self.linger2 {
+            0 => Some(FIN_TIMEOUT.unsigned_abs()),
+            seconds => u32::try_from(seconds).ok(),
+        }
+    }
+    /// Takes a new `SO_MAX_PACING_RATE`.
+    pub(super) fn pace(&mut self, rate: u64) {
+        self.pacing = (rate, self.pacing.1.min(rate));
+    }
     /// Sets one that [`is_kept`] to `value`, for a thread with
     /// `CAP_NET_ADMIN` in the first user namespace where `admin`.
     pub(crate) fn set(
@@ -135,6 +177,7 @@ impl Kept {
             (0, IP_CHECKSUM) => self.checksum = on,
             (1, SO_DEBUG) if on && !admin => return Err(Errno::EACCES),
             (1, SO_DEBUG) => self.debug = on,
+            (1, SO_NO_CHECK) => self.no_check = on,
             // Neither is kept.
             (1, SO_BSDCOMPAT | SO_CNX_ADVICE) => {}
             (1, SO_WIFI_STATUS) => self.wifi_status = on,
@@ -155,6 +198,8 @@ impl Kept {
             (1, SO_TXREHASH) if !tcp => return Err(EOPNOTSUPP),
             // -1 is the namespace's default, `net.core.txrehash`'s 1.
             (1, SO_TXREHASH) => self.tx_rehash = value == -1 || flag(value)?,
+            (6, TCP_LINGER2) => self.linger2 = value.clamp(-1, FIN_TIMEOUT_MAX),
+            (6, TCP_INQ) => self.tell_left = flag(value)?,
             (6, TCP_THIN_LINEAR_TIMEOUTS) => self.thin_timeouts = flag(value)?,
             // Taken and not kept.
             (6, TCP_THIN_DUPACK) => {
@@ -177,6 +222,7 @@ impl Kept {
             (0, IP_RETOPTS) => self.return_options.into(),
             (0, IP_CHECKSUM) => self.checksum.into(),
             (1, SO_DEBUG) => self.debug.into(),
+            (1, SO_NO_CHECK) => self.no_check.into(),
             (1, SO_BSDCOMPAT) | (6, TCP_THIN_DUPACK) => 0,
             (1, SO_WIFI_STATUS) => self.wifi_status.into(),
             (1, SO_NOFCS) => self.no_fcs.into(),
@@ -184,6 +230,9 @@ impl Kept {
             (1, SO_PREFER_BUSY_POLL) => self.prefer_busy_poll.into(),
             (1, SO_TXREHASH) if !tcp => return Err(EOPNOTSUPP),
             (1, SO_TXREHASH) => self.tx_rehash.into(),
+            (6, TCP_LINGER2) if self.linger2 == 0 => FIN_TIMEOUT,
+            (6, TCP_LINGER2) => self.linger2,
+            (6, TCP_INQ) => self.tell_left.into(),
             (6, TCP_THIN_LINEAR_TIMEOUTS) => self.thin_timeouts.into(),
             (6, TCP_RTO_MAX_MS) => self.rto_max,
             (6, TCP_RTO_MIN_US) => self.rto_min,

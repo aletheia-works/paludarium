@@ -1710,7 +1710,7 @@ pub(crate) struct Status<'a> {
     /// numbers the IDs (`ns_of_pid` of the file's mount); none for the
     /// first, the kernel's own `/proc`'s.
     pub from: Option<&'a crate::namespaces::Namespace>,
-    pub descriptors: Option<usize>,
+    pub descriptors: Option<u32>,
     /// Its memory's fields, which a process that no longer has its memory
     /// does not show.
     pub memory: Option<StatusMemory>,
@@ -1761,10 +1761,7 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
             _ => out.push(b),
         }
     }
-    // Linux sizes the descriptor table in powers of two from 64.
-    let fd_size = s
-        .descriptors
-        .map_or(0, |count| count.next_power_of_two().max(64));
+    let fd_size = s.descriptors.unwrap_or(0);
     let umask = s.umask.map_or_else(String::new, |umask| {
         format!("Umask:\t{:04o}\n", umask & 0o777)
     });
@@ -5420,7 +5417,7 @@ mod tests {
             session: 2,
             space: &namespaces.pid,
             from: None,
-            descriptors: Some(70),
+            descriptors: Some(128),
             memory: Some(StatusMemory {
                 size: (40, 30),
                 locked: 3,

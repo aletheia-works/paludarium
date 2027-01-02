@@ -820,6 +820,7 @@ pub(crate) struct FilesView {
     space: std::sync::Weak<Mutex<Space>>,
     umask: std::sync::Weak<AtomicU32>,
     fds: std::sync::Weak<Mutex<BTreeMap<u32, Descriptor>>>,
+    slots: std::sync::Weak<AtomicU32>,
     /// The number of its table, the owner of the POSIX record locks set
     /// through it.
     table: u64,
@@ -969,15 +970,11 @@ impl FilesView {
             fds.lock().unwrap_or_else(PoisonError::into_inner).len()
         })
     }
-    /// One past the highest open descriptor.
-    pub(crate) fn descriptors(&self) -> usize {
-        self.fds.upgrade().map_or(0, |fds| {
-            fds.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .keys()
-                .next_back()
-                .map_or(0, |&fd| fd as usize + 1)
-        })
+    /// How many numbers its table has room for, Linux's `FDSize`.
+    pub(crate) fn slots(&self) -> u32 {
+        self.slots
+            .upgrade()
+            .map_or(0, |slots| slots.load(Ordering::SeqCst))
     }
 }
 /// What change [`Files::relocate`] follows the roots and working
@@ -1353,6 +1350,7 @@ impl Files {
             space: Arc::downgrade(&self.space),
             umask: Arc::downgrade(&self.umask),
             fds: Arc::downgrade(&self.fds),
+            slots: Arc::downgrade(&self.slots),
             table: self.table.0,
         }
     }
@@ -2325,6 +2323,10 @@ impl Files {
     }
     pub(crate) fn stdio_channel(&self, fd: u64) -> Result<Option<u32>, Errno> {
         Ok(self.descriptor(fd)?.file.stdio_channel())
+    }
+    /// How many numbers the table has room for (Linux's `max_fds`).
+    pub(crate) fn slots(&self) -> u32 {
+        self.slots.load(Ordering::SeqCst)
     }
     pub fn uses_original_stdio(&self, fd: u64) -> bool {
         self.descriptor(fd)

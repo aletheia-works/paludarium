@@ -1021,6 +1021,7 @@ mod linux {
         deadline_moves_signal => ("deadline-moves-signal", "deadline-moves", root),
         // Makes deadline tasks.
         deadline_moves_two => ("deadline-moves-two", "deadline-moves", root),
+        descriptor_table_size => ("descriptor-table-size", "descriptor-table-size"),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
         dev_mounts => ("dev-mounts", "dev-mounts", root),
         // Mounts devpts file systems in a mount namespace of its own.

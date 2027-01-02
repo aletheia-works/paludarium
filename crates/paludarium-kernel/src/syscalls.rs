@@ -2949,13 +2949,10 @@ fn sys_pselect6(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     })())
 }
 
-/// The descriptors select looks at: `nfds` is cut to FD_SETSIZE (Linux cuts
-/// it to the descriptor table's size, which grows past 1024 only on demand).
-const FD_SETSIZE: u64 = 1024;
-
 /// The work of select and pselect6: read the three sets, fail with EBADF for
 /// a set bit of a closed descriptor, wait until one is ready, and write the
 /// sets back holding only the ready ones; returns how many bits are set.
+/// `nfds` is cut to the descriptor table's size (`core_sys_select`).
 fn select(
     c: &mut Context<'_>,
     nfds: u64,
@@ -2965,7 +2962,7 @@ fn select(
     if (nfds as i32) < 0 {
         return Err(Errno::EINVAL);
     }
-    let n = u64::from(nfds as u32).min(FD_SETSIZE);
+    let n = u64::from(nfds as u32).min(c.files.slots().into());
     let words = n.div_ceil(64) as usize;
     let mut wanted = [vec![0u64; words], vec![0u64; words], vec![0u64; words]];
     for (set, at) in wanted.iter_mut().zip(sets) {

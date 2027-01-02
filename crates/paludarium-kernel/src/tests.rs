@@ -6703,6 +6703,40 @@ fn select_family_timeouts_and_errors() {
     assert_eq!(f.mem.read_u64(GuestAddr(DATA + 256)).unwrap(), 1);
 }
 
+/// `select` looks at as many descriptors as the table has room for, which are
+/// the `FDSize` of `status`: bits past it are not read, and a descriptor past
+/// 1024 is found (`descriptor-table-size.c`).
+#[test]
+fn a_select_goes_by_the_size_of_the_descriptor_table() {
+    let mut f = fixture();
+    assert_eq!(f.ret(22, &[DATA]), 0);
+    let writer = f.mem.read_u64(GuestAddr(DATA)).unwrap() >> 32;
+    let (set, now) = (DATA + 0x400, DATA + 0x380);
+    let select = |f: &mut Fixture, count: u64, bit: u64| {
+        f.mem.write(GuestAddr(set), &[0; 256]).unwrap();
+        f.mem.write(GuestAddr(now), &[0; 16]).unwrap();
+        let word = set + bit / 64 * 8;
+        f.mem.write_u64(GuestAddr(word), 1 << (bit % 64)).unwrap();
+        let found = f.ret(23, &[count, 0, set, 0, now]);
+        (found, f.mem.read_u64(GuestAddr(word)).unwrap() != 0)
+    };
+    // Past the table's 64 a bit stays as it is.
+    assert_eq!(select(&mut f, 1000, 70), (0, true));
+    assert_eq!(select(&mut f, 1000, 63), (errno(Errno::EBADF), true));
+    assert_eq!(f.ret(33, &[writer, 65]), 65);
+    assert_eq!(select(&mut f, 1000, 70), (errno(Errno::EBADF), true));
+    assert_eq!(select(&mut f, 1000, 130), (0, true));
+    f.mem.write_u64(GuestAddr(DATA + 0x500), 4096).unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 0x508), 4096).unwrap();
+    assert_eq!(f.ret(160, &[7, DATA + 0x500]), 0);
+    assert_eq!(f.ret(33, &[writer, 1500]), 1500);
+    assert_eq!(select(&mut f, 1501, 1500), (1, true));
+    assert_eq!(select(&mut f, 1500, 1500), (0, false));
+    assert_eq!(
+        select(&mut f, 0x7fff_ffff, 1501),
+        (errno(Errno::EBADF), true)
+    );
+}
 #[test]
 fn select_timeval_carries_microseconds() {
     let mut f = fixture();

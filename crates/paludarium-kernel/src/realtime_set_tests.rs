@@ -296,6 +296,41 @@ fn a_set_past_an_absolute_realtime_posix_timer_sends_its_signal() {
     assert_eq!(f.ret(nr::TIMER_GETOVERRUN, &[timer]), 6);
 }
 
+/// An absolute expiry that has passed stays where it is: the intervals since
+/// then are overruns of the first signal, and the next one counts from it,
+/// as Linux's `hrtimer_forward` has it.
+#[test]
+fn an_absolute_expiry_that_has_passed_keeps_its_intervals() {
+    use paludarium_host::{ClockId, Host};
+    const NANOS: u64 = 1_000_000_000;
+    let mut f = fixture();
+    let (set, timeout) = (DATA + 0x400, DATA + 0x410);
+    f.mem.write_u64(GuestAddr(set), 1 << 13).unwrap(); // SIGALRM
+    assert_eq!(f.ret(nr::RT_SIGPROCMASK, &[0, set, 0, 8]), 0);
+    f.mem.write_u64(GuestAddr(timeout), 0).unwrap();
+    f.mem.write_u64(GuestAddr(timeout + 8), 0).unwrap();
+    for (clock, id) in [(0, ClockId::Realtime), (1, ClockId::Monotonic), (7, ClockId::Boottime)] {
+        f.host.set_clock(id, 1_000 * NANOS);
+        let now = f.host.clock(id).unwrap();
+        for signal in [true, false] {
+            let timer = posix_timer(&mut f, clock, signal);
+            let spec = DATA + 0x380;
+            let interval = now / 7 * 2;
+            for (at, value) in [interval / NANOS, interval % NANOS, 0, 1].into_iter().enumerate() {
+                let at = GuestAddr(spec + 8 * at as u64);
+                f.mem.write_u64(at, value).unwrap();
+            }
+            assert_eq!(f.ret(nr::TIMER_SETTIME, &[timer, ABSTIME, spec, 0]), 0);
+            let taken = f.ret(nr::RT_SIGTIMEDWAIT, &[set, 0, timeout, 8]);
+            let overruns = f.ret(nr::TIMER_GETOVERRUN, &[timer]);
+            let wanted = if signal { (14, 3) } else { (errno(Errno::EAGAIN), 0) };
+            assert_eq!((taken, overruns), wanted, "clock {clock}");
+            let left = posix_left(&mut f, timer);
+            assert!(left <= now / 7 / NANOS, "clock {clock}: {left} s left");
+        }
+    }
+}
+
 /// A relative timer on `CLOCK_TAI` stays on that clock, which a set of the
 /// realtime clock moves with it; one on `CLOCK_REALTIME` runs on the
 /// monotonic clock (`__hrtimer_setup`), which no set moves.

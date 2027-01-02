@@ -12739,6 +12739,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (old_dir, &old_raw),
                 (new_dir, &new_raw),
                 flags,
+                |new_one| holder_there(c, if new_one { &new } else { &old }),
                 || mount_of_name(c, &old) == mount_of_name(c, &new),
             )?;
             // A filesystem here refuses RENAME_WHITEOUT (EINVAL), but Linux

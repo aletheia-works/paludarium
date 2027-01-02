@@ -21440,7 +21440,14 @@ mod inotify {
             ("none, no reader", broken, file, 0, 0, Err(pipe)),
             ("from the end, no reader", broken, file, 100, 10, Err(pipe)),
             ("none of a queue, no reader", broken, q, 0, 0, Err(pipe)),
-            ("none of a pipe, full", full, from_full, u64::MAX, 0, Ok(0)),
+            (
+                "none of a pipe, full",
+                full,
+                from_full,
+                u64::MAX,
+                0,
+                Err(again),
+            ),
         ] {
             f.mem.write_u64(GuestAddr(at), from).unwrap();
             let offset = if from == u64::MAX { 0 } else { at };
@@ -21670,6 +21677,74 @@ mod inotify {
                         ));
                     }
                 }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+    /// A `sendfile` from a file that is no regular one: a pipe takes what a
+    /// `splice` of the file gives, after it has answered for its room, and
+    /// anything else only what can be sought in and a `splice` reads, as
+    /// `/dev/zero`; a stream is refused (EINVAL) even with no bytes asked
+    /// for. An eventfd and `/dev/full` have nothing that a splice writes
+    /// with. All are counted. The rows are Linux 7.4's
+    /// (`sendfile-other-files.c`).
+    #[test]
+    fn a_sendfile_from_a_file_of_another_kind_goes_as_a_splice_does() {
+        let mut f = fixture();
+        let outputs = outputs(&mut f);
+        let mut open = |at: u64, name: &[u8]| {
+            let name = put(&f, DATA + at, name);
+            f.ret(2, &[name, 2, 0])
+        };
+        let (zero, null) = (open(0x600, b"/dev/zero"), open(0x640, b"/dev/null"));
+        let no_splice = open(0x680, b"/dev/full");
+        let event = f.ret(290, &[7, 0]);
+        assert_eq!(f.ret(53, &[1, 1, 0, DATA + 0x7a0]), 0);
+        let mut pair = [0; 8];
+        f.mem.read(GuestAddr(DATA + 0x7a0), &mut pair).unwrap();
+        let (stream, other) = (u64::from(pair[0]), u64::from(pair[4]));
+        let text = put(&f, DATA + 0x6c0, b"some text");
+        assert_eq!(f.ret(1, &[other, text, 9]), 9);
+        let (refused, unseekable) = (-(Errno::EINVAL.0 as i64), -(Errno::ESPIPE.0 as i64));
+        let full = -(Errno::EAGAIN.0 as i64);
+        let mut wrong = Vec::new();
+        // What a pipe with room and a file take of 16 bytes, whether the
+        // file can be sought in, and whether it takes an offset.
+        for (name, input, to_pipe, to_file, seeks, offsets) in [
+            ("zero", zero, 16, 16, true, true),
+            ("full", no_splice, 16, 16, true, true),
+            ("null", null, refused, refused, true, true),
+            ("a stream", stream, 9, refused, false, false),
+            ("an eventfd", event, refused, refused, true, false),
+        ] {
+            assert!((input as i64) >= 0, "{name}: {}", input as i64);
+            for (out_name, out) in outputs {
+                for (at, count) in [(false, 0), (false, 16), (true, 16)] {
+                    let result = match out_name {
+                        _ if at && !offsets => unseekable,
+                        "full" => full,
+                        "room" if count == 0 => 0,
+                        "room" => to_pipe,
+                        _ if count == 0 && seeks => 0,
+                        _ => to_file,
+                    };
+                    let counts = [u64::from(result != unseekable); 2];
+                    let got = sent_and_counted(&mut f, out, input, at, count);
+                    if got != (result, counts) {
+                        wrong.push(format!(
+                            "{name} to {out_name}, at {at}, {count}: {got:?}, not {result}"
+                        ));
+                    }
+                }
+            }
+        }
+        let plain = put(&f, DATA + 0x6c0, b"/tmp/some-text");
+        let plain = f.ret(2, &[plain, 0o102, 0o600]);
+        assert_eq!(f.ret(1, &[plain, text, 9]), 9);
+        for (name, out) in [("an eventfd", event), ("/dev/full", no_splice)] {
+            let got = sent_and_counted(&mut f, out, plain, true, 8);
+            if got != (refused, [1; 2]) {
+                wrong.push(format!("a file to {name}: {got:?}"));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -22020,11 +22095,11 @@ mod inotify {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
-    /// Other files that are not plain ones answer a `sendfile` as they did:
-    /// the pipe is not asked first for one that is no regular file, and a
-    /// file of `/proc` with text sends it.
+    /// Other files that are not plain ones answer a `sendfile` with what a
+    /// `splice` of them gives, after the pipe it goes to, and a file of
+    /// `/proc` with text sends it.
     #[test]
-    fn a_sendfile_from_other_special_files_is_as_it_was() {
+    fn a_sendfile_from_other_special_files_asks_its_pipe_first() {
         let mut f = fixture();
         let outputs = outputs(&mut f);
         let event = f.ret(290, &[0, 0]);
@@ -22057,29 +22132,29 @@ mod inotify {
     }
     const OTHER_SPECIAL_FILES: &str = "
 eventfd room false 0: 0 [1, 1]
-eventfd room false 2: -22 [0, 0]
+eventfd room false 2: -22 [1, 1]
 eventfd room true 0: -29 [0, 0]
 eventfd room true 2: -29 [0, 0]
-eventfd full false 0: 0 [1, 1]
-eventfd full false 2: -22 [0, 0]
+eventfd full false 0: -11 [1, 1]
+eventfd full false 2: -11 [1, 1]
 eventfd full true 0: -29 [0, 0]
 eventfd full true 2: -29 [0, 0]
 eventfd file false 0: 0 [1, 1]
-eventfd file false 2: -22 [0, 0]
+eventfd file false 2: -22 [1, 1]
 eventfd file true 0: -29 [0, 0]
 eventfd file true 2: -29 [0, 0]
 zero room false 0: 0 [1, 1]
-zero room false 2: -22 [0, 0]
+zero room false 2: 2 [1, 1]
 zero room true 0: 0 [1, 1]
-zero room true 2: -22 [0, 0]
-zero full false 0: 0 [1, 1]
-zero full false 2: -22 [0, 0]
-zero full true 0: 0 [1, 1]
-zero full true 2: -22 [0, 0]
+zero room true 2: 2 [1, 1]
+zero full false 0: -11 [1, 1]
+zero full false 2: -11 [1, 1]
+zero full true 0: -11 [1, 1]
+zero full true 2: -11 [1, 1]
 zero file false 0: 0 [1, 1]
-zero file false 2: -22 [0, 0]
+zero file false 2: 2 [1, 1]
 zero file true 0: 0 [1, 1]
-zero file true 2: -22 [0, 0]
+zero file true 2: 2 [1, 1]
 comm room false 0: 0 [1, 1]
 comm room false 2: 1 [1, 1]
 comm room true 0: 0 [1, 1]
@@ -22093,15 +22168,15 @@ comm file false 2: 0 [1, 1]
 comm file true 0: 0 [1, 1]
 comm file true 2: 1 [1, 1]
 pipe room false 0: 0 [1, 1]
-pipe room false 2: -22 [0, 0]
+pipe room false 2: -22 [1, 1]
 pipe room true 0: -29 [0, 0]
 pipe room true 2: -29 [0, 0]
-pipe full false 0: 0 [1, 1]
-pipe full false 2: -22 [0, 0]
+pipe full false 0: -11 [1, 1]
+pipe full false 2: -11 [1, 1]
 pipe full true 0: -29 [0, 0]
 pipe full true 2: -29 [0, 0]
-pipe file false 0: 0 [1, 1]
-pipe file false 2: -22 [0, 0]
+pipe file false 0: -22 [1, 1]
+pipe file false 2: -22 [1, 1]
 pipe file true 0: -29 [0, 0]
 pipe file true 2: -29 [0, 0]
 ";

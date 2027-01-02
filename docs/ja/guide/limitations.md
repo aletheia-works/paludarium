@@ -2702,8 +2702,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IN_MODIFY` か `IN_ATTRIB`（アクセス時刻だけなら `IN_ACCESS`）が届きます。
 - **カーネルが作るファイルの `sendfile`、`splice`、`mmap` の一部**：実装中です。`/proc/<pid>/stat`、
   `comm`、`/proc/<pid>/net` のファイルからはバイトを動かしますが、Linux は `EINVAL` です。
-  `/dev/zero` と `/dev/full` からの `sendfile` は `EINVAL` ですが、Linux はゼロを送ります。
-  `/dev/null` からの `splice` は 0 を返しますが、Linux は `EINVAL` です。
   `/proc/loadavg` と `/proc/<pid>/net/dev` の `mmap` は `ENODEV` ですが、Linux は `EIO` です。
 - **パイプを待つ間に伸びたファイルの末尾からの `sendfile`**：ファイルの末尾かその先から始めて、
   パイプの空きを待つ `sendfile` は、パイプに空きができると 0 を返します。Linux は待ったあとで

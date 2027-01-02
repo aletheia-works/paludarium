@@ -227,7 +227,13 @@ kernel.
   of a file, 2⁶³ - 1 bytes, or 2³¹ - 1 in `/proc`, on, `EINVAL` for an overlap in one file, and
   `EINVAL` for a negative offset); it stops at that size. `RLIMIT_FSIZE` and
   that size count only when there is something to copy.
-  `sendfile` reads a regular file, but not a message queue's (`EINVAL`), into any writable file. A
+  `sendfile` reads a regular file, but not a message queue's (`EINVAL`), into any writable file
+  that a `splice` can write. From a file of another kind it gives a pipe what a `splice` of it
+  gives, such as a socket's or a terminal's bytes, once the pipe has room and a reader, and is
+  `EINVAL` for one that a `splice` does not read, such as a pipe or an eventfd; to any other file
+  it sends only one that can be sought in and that a `splice` reads, such as `/dev/zero`
+  (`splice_direct_to_actor`), and is `EINVAL` for a pipe, a socket or a terminal even with nothing
+  to send. A
   namespace's file, a pidfd, a secret memfd and `/proc/<pid>/clear_refs` have no read to
   give it: a pipe it sends to answers first for its readers and its room, then the call is
   `EINVAL` and counts as a read and a write, but that none of the bytes is 0 to a pipe, and

@@ -7332,6 +7332,26 @@ fn seeks_nowhere(file: &dyn std::any::Any) -> Option<Result<u64, Errno>> {
         None
     }
 }
+/// Whether the file can be sought in (`FMODE_LSEEK`), if only to stay where
+/// it is.
+fn can_seek(file: &Arc<dyn FileHandle>) -> bool {
+    match file.as_any().and_then(seeks_nowhere) {
+        Some(answer) => answer.is_ok(),
+        None => file.seek(0, 1).is_ok(),
+    }
+}
+/// Whether the file seeks (Linux's `noop_llseek`, or nowhere at all) but is
+/// not opened with FMODE_PREAD or FMODE_PWRITE.
+fn seeks_without_position(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|any| {
+        any.is::<crate::signalfd::SignalFile>()
+            || any.is::<crate::inotify::Instance>()
+            || any.is::<crate::fanotify::Group>()
+            || any.is::<crate::userfaultfd::UserfaultFile>()
+            || any.is::<crate::bpf::MapFile>()
+            || any.is::<crate::bpf_prog::ProgFile>()
+    })
+}
 /// Whether the file takes a position though it does not seek: a pidfd and a
 /// namespace file, which are opened with FMODE_PREAD and FMODE_PWRITE.
 fn positioned_without_seek(file: &Arc<dyn FileHandle>) -> bool {
@@ -7372,16 +7392,7 @@ fn positioned(
     if !positioned_without_seek(&file) {
         file.seek(0, 1).map_err(|_| Errno::ESPIPE)?;
     }
-    // These seek (Linux's `noop_llseek`, or nowhere at all) but are not
-    // opened with FMODE_PREAD or FMODE_PWRITE.
-    if file.as_any().is_some_and(|any| {
-        any.is::<crate::signalfd::SignalFile>()
-            || any.is::<crate::inotify::Instance>()
-            || any.is::<crate::fanotify::Group>()
-            || any.is::<crate::userfaultfd::UserfaultFile>()
-            || any.is::<crate::bpf::MapFile>()
-            || any.is::<crate::bpf_prog::ProgFile>()
-    }) {
+    if seeks_without_position(&file) {
         return Err(Errno::ESPIPE);
     }
     if write && opened_without_pwrite(&file) {
@@ -7419,6 +7430,10 @@ fn opened_without_pwrite(file: &Arc<dyn FileHandle>) -> bool {
 /// (`EINVAL` without): of `/proc`'s files only those of `/proc/sys` have
 /// one, the others at most a plain `write`, as an eventfd has.
 pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
+    // `/dev/full` has a plain write only.
+    if crate::devices::is(file, crate::devices::Kind::Full) {
+        return false;
+    }
     !file.as_any().is_some_and(|any| {
         any.is::<crate::proc::GeneratedFile>()
             || any.is::<crate::proc::ClearRefsFile>()
@@ -8191,27 +8206,30 @@ pub(crate) fn copy_range(
     Ok(copied)
 }
 /// `sendfile(out_fd, in_fd, offset, count)`, in the order of Linux's
-/// do_sendfile: the input must be a readable regular file, and the output a
-/// writable file without O_APPEND. Given an offset, the input's position
+/// do_sendfile: the input must be readable, and the output a writable file
+/// without O_APPEND. Into a pipe goes what a `splice` of the input gives; to
+/// any other file goes a regular file, or one that can be sought in and a
+/// `splice` reads from (`/dev/zero`). Given an offset, the input's position
 /// stays and the offset is written back, even after an error.
 fn sendfile(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let offset = offset_argument(c, a[2])?;
     let result = send(c, a[0], a[1], offset, a[3]);
     if let Some(start) = offset {
-        let sent = result.as_ref().map_or(0, |sent| *sent);
+        let moved = result.as_ref().map_or(0, |&(_, moved)| moved);
         c.mem
-            .write_u64(GuestAddr(a[2]), start + sent)
+            .write_u64(GuestAddr(a[2]), start + moved)
             .map_err(|_| Errno::EFAULT)?;
     }
-    result
+    result.map(|(sent, _)| sent)
 }
+/// How many bytes went, and by how many the input's position moves.
 fn send(
     c: &mut Context<'_>,
     out: u64,
     fd: u64,
     offset: Option<u64>,
     count: u64,
-) -> Result<u64, Errno> {
+) -> Result<(u64, u64), Errno> {
     let input = c.files.descriptor(fd)?.file;
     if !input.opened_to_read() {
         return Err(Errno::EBADF);
@@ -8221,6 +8239,7 @@ fn send(
     let position = input.seek(0, 1);
     let from = match offset {
         Some(offset) if positioned_without_seek(&input) => offset,
+        Some(_) if seeks_without_position(&input) => return Err(Errno::ESPIPE),
         Some(offset) => position.map(|_| offset).map_err(|_| Errno::ESPIPE)?,
         None => position.unwrap_or(0),
     };
@@ -8285,8 +8304,8 @@ fn send(
     // A pipe answers for its room and its readers though there is nothing
     // to move.
     let nothing = |c: &mut Context<'_>| match pipe {
-        Some(to) => splice::room_for_a_file(c, &output, to).map(|()| 0),
-        None => Ok(0),
+        Some(to) => splice::room_for_a_file(c, &output, to).map(|()| (0, 0)),
+        None => Ok((0, 0)),
     };
     // So it does before a file with no read to give is refused, which
     // counts. None of such a file is 0 to a pipe; to anything else only
@@ -8299,20 +8318,36 @@ fn send(
         }
         nothing(c)?;
         if count == 0 && (pipe.is_some() || !at_all) {
-            return Ok(0);
+            return Ok((0, 0));
         }
         crate::io_accounting::reached();
         return Err(Errno::EINVAL);
     }
-    if count == 0 && pipe.is_none() {
-        return Ok(0);
-    }
     let source = input.stat()?;
+    let other = source.mode & 0o170000 != REGULAR;
+    if other {
+        // The pipe answers for its room and its readers before the file.
+        if let Some(to) = pipe {
+            nothing(c)?;
+            if count == 0 {
+                return Ok((0, 0));
+            }
+            let at = (from, offset.is_some());
+            crate::io_accounting::reached();
+            let sent = splice::file_to_pipe(c, &input, at, &output, to, count)?;
+            return Ok((sent, 0));
+        }
+        area(&output, count, output.seek(0, 1).unwrap_or(0))?;
+        // `splice_direct_to_actor` refuses a stream, even no bytes of it.
+        let refused =
+            !can_seek(&input) || count > 0 && !(splice::gives(&input)? && splice::takes(&output)?);
+        if refused {
+            crate::io_accounting::reached();
+            return Err(Errno::EINVAL);
+        }
+    }
     if count == 0 {
-        return match source.mode & 0o170000 == REGULAR {
-            true => nothing(c),
-            false => Ok(0),
-        };
+        return nothing(c);
     }
     // A message queue's file has only a plain read, which nothing splices:
     // a pipe answers first for its room and its readers
@@ -8321,11 +8356,9 @@ fn send(
     if queue && pipe.is_none() {
         // Linux has come to the file by now, and counts the call.
         crate::io_accounting::reached();
-    }
-    if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {
         return Err(Errno::EINVAL);
     }
-    let limited = match queue {
+    let limited = match queue || other {
         true => count,
         false => count.min(read_limit(&input, &source).saturating_sub(from)),
     };
@@ -8341,11 +8374,12 @@ fn send(
         return nothing(c);
     }
     let count = limited;
-    if !has_write_iter(&*output) {
+    if pipe.is_none() && !splice::takes(&output)? {
+        crate::io_accounting::reached();
         return Err(Errno::EINVAL);
     }
     let sent = if let Some(to) = pipe {
-        splice::file_to_pipe(c, &input, from, &output, to, count)?
+        splice::file_to_pipe(c, &input, (from, true), &output, to, count)?
     } else if output.stat()?.mode & 0o170000 == REGULAR {
         let to = output.seek(0, 1)?;
         let count = count.min(size_room(c, to)?);
@@ -8375,10 +8409,13 @@ fn send(
         }
         sent
     };
+    if other {
+        return Ok((sent, 0));
+    }
     if offset.is_none() {
         input.seek((from + sent) as i64, 0)?;
     }
-    Ok(sent)
+    Ok((sent, sent))
 }
 /// The `struct iovec` array of readv, writev and their positioned forms, as
 /// Linux's `import_iovec` reads it (see [`iovecs_checked`]), each buffer

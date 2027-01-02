@@ -3248,9 +3248,7 @@ still follow 7.0 and are moving to master
   `IN_ACCESS` for the access time alone).
 - **`sendfile`, `splice` and `mmap` of the kernel's own files, in part**: being
   implemented. From `/proc/<pid>/stat`, `comm` and the files of
-  `/proc/<pid>/net` they move bytes, where Linux gives `EINVAL`; `sendfile`
-  from `/dev/zero` or `/dev/full` is `EINVAL`, where Linux sends zeros; and
-  a `splice` from `/dev/null` gives 0, where Linux gives `EINVAL`. An `mmap` of
+  `/proc/<pid>/net` they move bytes, where Linux gives `EINVAL`. An `mmap` of
   `/proc/loadavg` or `/proc/<pid>/net/dev` is `ENODEV`, where Linux gives `EIO`.
 - **`sendfile` from the end of a file that grows while the call waits for a
   pipe**: a `sendfile` that starts at or past the end of its file and waits for

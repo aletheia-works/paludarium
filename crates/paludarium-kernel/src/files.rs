@@ -734,7 +734,7 @@ impl Root {
 /// it is at the mount again. Its path goes on where another mount shows
 /// it, if one does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Left {
+pub(crate) struct Left {
     point: Vec<u8>,
     root: Option<Vec<u8>>,
 }
@@ -781,6 +781,24 @@ struct FsStruct {
     left: Lefts,
     /// The mounts the working directory and the root are on ([`OnMounts`]).
     on: OnMounts,
+}
+impl FsStruct {
+    /// Out of which mount the directory at `path` is that becomes the working
+    /// directory or the root, while that is `root`: with `out` given, a
+    /// descriptor's, of the one that its own place left, as Linux's mark follows the
+    /// dentry and not the path. Else one below the working directory or the root is
+    /// where that is, as a walk from there stays on its mount.
+    fn left_at(&self, path: &[u8], root: &[u8], out: Option<Option<Left>>) -> Option<Left> {
+        match out {
+            Some(Some(out)) => return Some(out),
+            None if below(path, &self.cwd).is_some() && self.left.cwd.is_some() => {
+                return self.left.cwd.clone();
+            }
+            _ => {}
+        }
+        let root = below(path, root).and(self.left.root.as_ref());
+        root.cloned()
+    }
 }
 /// What the working directory and the root keep in use, apart from
 /// [`FsStruct`] as a task that exits lets go of its share of these alone, and
@@ -1744,7 +1762,7 @@ impl Files {
                 drop(last);
             }
         } else {
-            let _ = self.set_root_back(root, false);
+            let _ = self.set_root_back(root, None);
         }
         let cwd = self.fs_struct().cwd.clone();
         // One in failfs stays there: failfs is in no mount namespace.
@@ -1959,11 +1977,12 @@ impl Files {
     }
     /// Makes the directory at the resolved place `root` the root, for every task
     /// that shares it (`set_fs_root`); `EINVAL` where the filesystem cannot keep
-    /// to one. With `back` the root is in the mount it is on again ([`Left`]),
-    /// which is seen together with the new root. One that keeps the start of its
+    /// to one. With `left` the root is another one now, out of the mount that
+    /// [`FsStruct::left_at`] tells of with what that gives, or in its own
+    /// ([`Left`]), which is seen together with the new root. One that keeps the start of its
     /// walk is the directory found from there, on its mount, and paths from it
     /// start in that one; any other is its path.
-    fn set_root_back(&self, root: Route, back: bool) -> Result<(), Errno> {
+    fn set_root_back(&self, root: Route, left: Option<Option<Option<Left>>>) -> Result<(), Errno> {
         let machine = Walks::new(self.machine_fs());
         let held = machine.held_mount(&root, true);
         let pin = held.as_ref().map(paludarium_vfs::HeldMount::pin);
@@ -1972,11 +1991,12 @@ impl Files {
             Some(on) if root.keeps_start() => Route::on(on, root.into_shown()),
             _ => root,
         };
+        let (shown, was) = (root.shown().to_vec(), self.root());
         let root = Root::at(&self.machine_fs(), root)?;
         let last = {
             let mut fs = self.fs_struct();
-            if back {
-                fs.left.root = None;
+            if let Some(out) = left {
+                fs.left.root = fs.left_at(&shown, &was, out);
             }
             std::mem::replace(&mut fs.root, root)
         };
@@ -2041,15 +2061,7 @@ impl Files {
         let root = self.root();
         let mut locked = self.fs_struct();
         let fs = &mut *locked;
-        fs.left.cwd = if let Some(Some(out)) = out {
-            Some(out)
-        } else if out.is_none() && fs.left.cwd.is_some() && below(&path, &fs.cwd).is_some() {
-            fs.left.cwd.take()
-        } else if fs.left.root.is_some() && below(&path, &root).is_some() {
-            fs.left.root.clone()
-        } else {
-            None
-        };
+        fs.left.cwd = fs.left_at(&path, &root, out);
         fs.cwd = path;
         fs.removed = false;
         self.starts_changed();
@@ -13055,14 +13067,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // And the one it is on, where another covers its place.
             let mut on = None;
             let (p, stat) = if n == 80 {
-                directory_named(c, path(c, a[0])?)?
+                let (place, stat, left) = directory_named(c, path(c, a[0])?)?;
+                out = left;
+                (place, stat)
             } else {
                 let d = c.files.descriptor(a[0])?;
-                out = Some(
-                    d.file
-                        .left_mount()
-                        .map(|(point, root)| Left { point, root }),
-                );
+                out = Some(left_by(&d));
                 let held = d.file.mount_held();
                 let entered = descriptor_entered(c, d)?;
                 if let Some(held) = held.filter(|&held| held != mount_of(c, &entered.0)) {
@@ -13106,7 +13116,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // then search permission on it (EACCES), then CAP_SYS_CHROOT in
             // the caller's user namespace (EPERM). The working directory
             // stays where it is.
-            let (p, stat) = directory_named(c, path(c, a[0])?)?;
+            let (p, stat, out) = directory_named(c, path(c, a[0])?)?;
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
@@ -13120,7 +13130,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if !c.process.credentials.may_chroot() {
                 return Err(Errno::EPERM);
             }
-            enter_root(c, &p)
+            enter_root(c, &p, out)
         }
         472 => {
             // fchroot(fd, flags), Linux master's `chroot` of a descriptor's
@@ -13169,6 +13179,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if !c.process.credentials.may_chroot() {
                 return Err(Errno::EPERM);
             }
+            let out = left_by(&d);
             // The directory itself, as `fchdir` finds it: its links and
             // renames taken, as the descriptor holds its dentry.
             let p = match d.shown.clone() {
@@ -13177,7 +13188,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 None => current_path(c.files, &d, stat.inode)
                     .unwrap_or_else(|| Route::from_root(d.path)),
             };
-            enter_root(c, &p)
+            enter_root(c, &p, Some(out))
         }
         82 | 264 | 316 => {
             // renameat2's flags, checked as Linux's do_renameat2 checks them
@@ -20294,10 +20305,18 @@ fn may_follow_task_link(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
     }
     Ok(())
 }
+/// A directory that a call named, its status, and where a descriptor led to it, the
+/// mount that its place left, if it did.
+type Entered = (Route, FileStat, Option<Option<Left>>);
+/// The mount that the place of `d` left, if it did.
+fn left_by(d: &Descriptor) -> Option<Left> {
+    let (point, root) = d.file.left_mount()?;
+    Some(Left { point, root })
+}
 /// The directory the path `raw` names, for a call that goes into it
 /// (`chdir`, `chroot`): where it is, as the mount shows it that the walk
 /// ends in, and its status. The caller tells `ENOTDIR` of another file.
-fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Route, FileStat), Errno> {
+fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<Entered, Errno> {
     let named = named_from(c, AT_FDCWD, &raw);
     let named = searched_first(c, AT_FDCWD, &raw, named)?;
     let shown = match generated_place(c, &named, true) {
@@ -20327,7 +20346,9 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Route, FileStat), E
     // A descriptor's link leads to its directory, looked up once, as another
     // thread may put another file there.
     if linked && let Some(d) = linked_descriptor(c, &p)? {
-        return descriptor_entered(c, d);
+        let left = left_by(&d);
+        let (place, stat) = descriptor_entered(c, d)?;
+        return Ok((place, stat, Some(left)));
     }
     // A magic link to a directory (`/proc/self/cwd`) is jumped through, so
     // the directory is where it leads.
@@ -20336,7 +20357,7 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Route, FileStat), E
         let (file, place) = jumped_place(c, target);
         let stat = path_stat(c, &file, true)?;
         task_directory_entered(c, &file)?;
-        return Ok((place.map_or(file, Route::from_root), stat));
+        return Ok((place.map_or(file, Route::from_root), stat, None));
     }
     if let Some((_, shown)) = shown {
         let (stat, ..) = generated_stat(c, &p, true)?.ok_or(Errno::ENOENT)?;
@@ -20344,7 +20365,7 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Route, FileStat), E
             return Err(Errno::ENOTDIR);
         }
         task_directory_entered(c, &p)?;
-        return Ok((Route::from_root(shown), stat));
+        return Ok((Route::from_root(shown), stat, None));
     }
     let p = if p == b"/" || made.kernels() {
         p
@@ -20360,7 +20381,7 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Route, FileStat), E
     if stat.inode == 0 && !made.kernels() && c.files.namespaced().shows_generated() {
         return Err(Errno(40)); // ELOOP
     }
-    Ok((p, stat))
+    Ok((p, stat, None))
 }
 /// The file at `target`, where a process's `cwd`, `root` or `exe` link
 /// leads: for one the kernel makes, its own path and the place a mount
@@ -22144,13 +22165,18 @@ fn outside_subset(c: &Context<'_>, path: &[u8]) -> bool {
         && crate::proc_mounts::options(c.files).pid_only
 }
 /// Makes the directory at `p`, found and checked by `chroot` or `fchroot`,
-/// the root of every task that shares it (`set_fs_root`). Any directory may
+/// the root of every task that shares it (`set_fs_root`), out of its mount as
+/// [`FsStruct::left_at`] says of `out`. Any directory may
 /// be the root, as on Linux: one the kernel generates (`/proc/sys`,
 /// `/dev/pts`) has no place in the file system below it, and its files are
 /// found by their own paths. `/proc/self` and `/proc/thread-self` lead to
 /// the caller's own directory, which keeps its task: once that is gone, a
 /// walk from the root is refused ([`walk_gone`]).
-pub(crate) fn enter_root(c: &mut Context<'_>, p: &Route) -> Result<u64, Errno> {
+pub(crate) fn enter_root(
+    c: &mut Context<'_>,
+    p: &Route,
+    out: Option<Option<Left>>,
+) -> Result<u64, Errno> {
     let root = match resolved(c.files, p) {
         Some(root) => root,
         None => {
@@ -22164,7 +22190,7 @@ pub(crate) fn enter_root(c: &mut Context<'_>, p: &Route) -> Result<u64, Errno> {
     let task = held_task(c, &root);
     let _entering = c.files.entering();
     // The new root and its cleared mark are seen together.
-    c.files.set_root_back(root, true)?;
+    c.files.set_root_back(root, Some(out))?;
     c.files.set_root_task(task);
     Ok(0)
 }

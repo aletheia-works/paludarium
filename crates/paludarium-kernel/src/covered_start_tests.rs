@@ -590,7 +590,7 @@ fn enter(e: &mut Env, place: &paludarium_vfs::Route) -> Result<u64, paludarium_t
         group: &k.group,
         processes: &k.processes,
     };
-    let entered = crate::files::enter_root(&mut c, place);
+    let entered = crate::files::enter_root(&mut c, place, None);
     k.files.call_ends();
     entered
 }

@@ -270,20 +270,23 @@ impl Kernel {
             synchronous: true,
             ..signals::PendingSignal::thread(signal::SIGSEGV, code)
         };
-        match bad {
+        let fault = match bad {
             // SEGV_MAPERR, with the error code of a user write.
-            Some(addr) => signals::queue_fault(
-                &mut thread.state,
-                signals::PendingSignal {
+            Some(addr) => {
+                let fault = signals::PendingSignal {
                     addr,
                     trap: 14,
                     error: 6,
                     ..segv(1)
-                },
-            ),
-            None => signals::queue(&mut thread.state, segv(signals::SI_KERNEL)),
-        }
-        self.vsyscall_done(thread, mem)
+                };
+                signals::note_fault(&mut thread.state, &fault);
+                fault
+            }
+            None => segv(signals::SI_KERNEL),
+        };
+        thread.state.restart = None;
+        thread.state.syscall_rax = thread.cpu.gpr[reg::RAX];
+        self.force(thread, mem, fault)
     }
 }
 

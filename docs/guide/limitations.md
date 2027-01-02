@@ -137,7 +137,10 @@ still follow 7.0 and are moving to master
   shows the same pages.
   `THPeligible` is always 0 and there is no `ProtectionKey`, as there are
   no huge pages and the CPU has no protection keys. A page of a host file
-  that `write` filled is clean (see "Pages `write` filled" below).
+  that `write` filled is clean (see "Pages `write` filled" below). A page that
+  `FALLOC_FL_PUNCH_HOLE` or `MADV_REMOVE` took out of a file is still counted,
+  as the zeros it reads as, where Linux takes its entries away until it is
+  touched again.
 - **Huge pages**: the pool of hugetlbfs is empty and cannot be filled. There
   is no `/proc/sys/vm/nr_hugepages` (so no write to it), no
   `/sys/kernel/mm/hugepages`, and `hugetlbfs` cannot be mounted (`ENODEV`),
@@ -1684,7 +1687,7 @@ still follow 7.0 and are moving to master
   no time slice extension: `RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` gives `EINVAL`
   and `rseq_slice_yield` gives `ENOSYS`, as on a Linux built without it.
 - **Protection keys**: the virtual CPU has none (`CPUID` reports no PKU), so
-  `pkey_alloc` gives `ENOSPC` as Linux does on such a CPU, and programs carry
+  `pkey_alloc` gives `EINVAL` as Linux does on such a CPU, and programs carry
   on without them. `RDPKRU` and `WRPKRU` stop a program with `SIGILL`, as on
   such a CPU.
 - **Segment registers, in part**: `lfs`, `lgs` and `lss`, `lar`, `lsl`,
@@ -1693,9 +1696,8 @@ still follow 7.0 and are moving to master
   segment (`__USER32_CS`, or any code segment `modify_ldt` writes, which
   Linux never makes 64-bit) is `SIGILL` at the transfer, where Linux runs
   32-bit code there, and an `rt_sigreturn` frame whose `cs` is one is a bad
-  frame. So is a frame whose instruction pointer is in the `vsyscall` page;
-  what a return there does on Linux was not measured. A frame whose
-  instruction pointer is elsewhere above user space is restored, but not where its floating-point state cannot be read, or its `cs` or an `ss`
+  frame. A frame whose
+  instruction pointer is above user space is restored, but not where its floating-point state cannot be read, or its `cs` or an `ss`
   that it says to restore strictly does not load: none of its registers is
   restored then, which was not compared with Linux. Where a `SIGSEGV` waits for the thread already as a frame
   cannot be restored, the process ends at once; on Linux the one that waits

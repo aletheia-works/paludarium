@@ -8258,7 +8258,7 @@ fn copy_bytes(
 /// keeps the size, `FALLOC_FL_PUNCH_HOLE` frees the pages it covers, and the
 /// other modes give `EOPNOTSUPP`.
 fn fallocate(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    let d = c.files.descriptor(a[0])?;
+    let d = opened_descriptor(c, a[0])?;
     fallocate_open(c, &d, a[1] as u32, (a[2] as i64, a[3] as i64))
 }
 /// `vfs_fallocate` of the range from `offset` of `len` bytes.
@@ -8493,11 +8493,8 @@ fn cachestat(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 /// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)`, with the
 /// checks of Linux's generic_copy_file_checks and rw_verify_area in order.
 fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    if a[5] != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let input = c.files.descriptor(a[0])?;
-    let output = c.files.descriptor(a[2])?;
+    let input = opened_descriptor(c, a[0])?;
+    let output = opened_descriptor(c, a[2])?;
     // A file without a position (a pipe) is at 0, and fails as no regular file.
     let from = match offset_argument(c, a[1])? {
         Some(offset) => offset,
@@ -8507,6 +8504,9 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         Some(offset) => offset,
         None => output.file.seek(0, 1).unwrap_or(0),
     };
+    if a[5] as u32 != 0 {
+        return Err(Errno::EINVAL);
+    }
     let copied = copy_range(c, (&input, from), (&output, to), a[4], true)?;
     if copied == 0 {
         return Ok(0);
@@ -11061,18 +11061,19 @@ fn walked_cwd_stat(
 /// do_statx and vfs_statx. As since Linux 6.11, a null path with
 /// AT_EMPTY_PATH names the descriptor like an empty one.
 fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    let (dir, flags, mask, out) = (a[0], a[2], a[3] as u32, a[4]);
-    let raw = if a[1] == 0 && flags & AT_EMPTY_PATH != 0 {
-        Vec::new()
-    } else {
-        path(c, a[1])?
-    };
+    let (dir, flags, mask, out) = (a[0], u64::from(a[2] as u32), a[3] as u32, a[4]);
     if mask & 0x8000_0000 != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE {
         return Err(Errno::EINVAL);
     }
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE) != 0 {
         return Err(Errno::EINVAL);
     }
+    // What is wrong with the path is told as it is walked.
+    let raw = if a[1] == 0 && flags & AT_EMPTY_PATH != 0 {
+        Vec::new()
+    } else {
+        path(c, a[1])?
+    };
     // Whether the file keeps inode flags, as a tmpfs one does, whose
     // `shmem_getattr` gives them as attributes.
     let noop = &mut |_: &mut u32| {};
@@ -12628,10 +12629,18 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         4 | 6 | 262 => {
             let (dir, raw, out, follow) = if n == 262 {
-                if a[3] & !0x1100 != 0 {
+                // `AT_NO_AUTOMOUNT` and `statx`'s `AT_STATX_SYNC_TYPE` too.
+                if a[3] as u32 as u64
+                    & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
+                    != 0
+                {
                     return Err(Errno::EINVAL);
                 }
-                let raw = path(c, a[1])?;
+                // A null path with it is an empty one (`getname_maybe_null`).
+                let raw = match a[1] {
+                    0 if a[3] & AT_EMPTY_PATH != 0 => Vec::new(),
+                    at => path(c, at)?,
+                };
                 // With AT_FDCWD, the working directory itself, as Linux's
                 // `vfs_fstatat` hands a dfd that is no descriptor to statx.
                 if raw.is_empty() && a[3] & 0x1000 != 0 && a[0] as i32 == -100 {
@@ -12941,10 +12950,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                                 )?;
                             }
                             None => {
-                                if let Ok(stat) = c.files.fs().metadata(&p, true)
-                                    && stat.mode & 0o170000 == 0o100000
-                                {
-                                    writable()?;
+                                match c.files.fs().metadata(&p, true) {
+                                    Ok(stat) if stat.mode & 0o170000 == 0o100000 => writable()?,
+                                    // `vfs_truncate`, which opens nothing.
+                                    Ok(stat) if stat.mode & 0o170000 != DIRECTORY => {
+                                        return Err(Errno::EINVAL);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -13364,16 +13376,20 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             Ok(0)
         }
         133 | 259 => {
-            let (dir, raw, mode, dev) = if n == 133 {
-                (
-                    (-100i32) as u64,
-                    name_path(c, a[0])?,
-                    a[1] as u32,
-                    a[2] as u32,
-                )
+            let (dir, ptr, mode, dev) = if n == 133 {
+                ((-100i32) as u64, a[0], a[1], a[2] as u32)
             } else {
-                (a[0], name_path(c, a[1])?, a[2] as u32, a[3] as u32)
+                (a[0], a[1], a[2], a[3] as u32)
             };
+            // A `umode_t`, whose kind is looked at before the path
+            // (`may_mknod`).
+            let mode = u32::from(mode as u16);
+            match mode & 0o170000 {
+                0 | 0o100000 | 0o010000 | 0o140000 | 0o020000 | 0o060000 => {}
+                DIRECTORY => return Err(Errno::EPERM),
+                _ => return Err(Errno::EINVAL),
+            }
+            let raw = name_path(c, ptr)?;
             mknod(c, dir, &raw, mode, dev)?;
             Ok(0)
         }
@@ -13427,6 +13443,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         86 | 265 => link(c, n, a),
         88 | 266 => {
             let target = string(c, a[0])?;
+            if target.is_empty() {
+                return Err(Errno::ENOENT);
+            }
             let (dir, raw) = if n == 88 {
                 ((-100i32) as u64, name_path(c, a[1])?)
             } else {
@@ -14613,6 +14632,9 @@ impl FileHandle for DetachedRoot {
     }
     fn cached_pages(&self, first: u64, last: u64) -> u64 {
         self.file.cached_pages(first, last)
+    }
+    fn dirty_page(&self, index: u64) -> bool {
+        self.file.dirty_page(index)
     }
     fn shmem_pages(&self) -> bool {
         self.file.shmem_pages()
@@ -21692,9 +21714,17 @@ impl Move {
 /// Moves `path`, a working directory or a root on the mount `on`, as the first of `moves`
 /// under which it is takes it, into or out of the mount it was entered
 /// through as `left` says: out of it once it is not under its root, where
-/// another mount shows it, and back at the mount once a rename brings it
-/// under that root again. `false` if no move takes it.
-fn follow(path: &mut Vec<u8>, on: Option<u64>, left: &mut Option<Left>, moves: &[Move]) -> bool {
+/// another mount shows it, and back at the mount, which `mount_at` tells of its
+/// point, once a rename brings it under that root again. One that is out has a path
+/// on that other mount, and moves as what is seen there does. `false` if no move
+/// takes it.
+fn follow(
+    path: &mut Vec<u8>,
+    on: &mut Option<u64>,
+    left: &mut Option<Left>,
+    moves: &[Move],
+    mount_at: impl Fn(&[u8]) -> Option<u64>,
+) -> bool {
     use paludarium_vfs::Shown;
     // Where another mount shows the root of the mount it left goes along.
     if let Some(Left {
@@ -21709,7 +21739,10 @@ fn follow(path: &mut Vec<u8>, on: Option<u64>, left: &mut Option<Left>, moves: &
     }
     let Some((rest, to)) = moves
         .iter()
-        .filter(|taken| taken.takes(on))
+        .filter(|taken| match left {
+            Some(_) => taken.visible,
+            None => taken.takes(*on),
+        })
         .find_map(|taken| Some((below(path, &taken.from)?.to_vec(), &taken.to)))
     else {
         return false;
@@ -21737,6 +21770,7 @@ fn follow(path: &mut Vec<u8>, on: Option<u64>, left: &mut Option<Left>, moves: &
         && let Some(rest) = below(path, root)
     {
         *path = under(point, rest);
+        *on = mount_at(point);
         *left = None;
     }
     true
@@ -21765,10 +21799,13 @@ impl Renaming {
                 .filter(|taken| !fs.removed || taken.from != fs.cwd)
                 .cloned()
                 .collect();
-            let (root_on, cwd_on) = (fs.on.root, fs.on.cwd);
-            follow(&mut fs.cwd, cwd_on, &mut fs.left.cwd, &there);
+            // Looked up with the two locked, as the root is below.
+            let mount_at = |point: &[u8]| namespaced.mount_unique(point);
+            let (cwd_on, cwd_left) = (&mut fs.on.cwd, &mut fs.left.cwd);
+            follow(&mut fs.cwd, cwd_on, cwd_left, &there, mount_at);
             let mut at = (fs.root.as_ref()).map_or_else(|| b"/".to_vec(), |root| root.path.clone());
-            if !follow(&mut at, root_on, &mut fs.left.root, moves) {
+            let (root_on, root_left) = (&mut fs.on.root, &mut fs.left.root);
+            if !follow(&mut at, root_on, root_left, moves, mount_at) {
                 continue;
             }
             // A rename leaves it on its mount, whatever covers that, unless it

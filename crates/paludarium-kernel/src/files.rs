@@ -21217,7 +21217,7 @@ impl Renaming {
             };
             // No mount namespace is entered meanwhile: the caller keeps the
             // paths from being set ([`crate::page_cache::PageCaches::moving_paths`]).
-            let (machine, there) = {
+            let (machine, namespaced) = {
                 let space = space.lock().unwrap_or_else(PoisonError::into_inner);
                 (Arc::clone(&space.machine), Arc::clone(&space.namespaced))
             };
@@ -21233,7 +21233,7 @@ impl Renaming {
             // A rename leaves it on its mount, whatever covers that, unless it
             // is out of that mount's root now.
             let on = fs.on.root.filter(|_| fs.left.root.is_none());
-            let place = Root::moved(fs.root.as_ref(), on, &there, at);
+            let place = Root::moved(fs.root.as_ref(), on, &namespaced, at);
             let last = match Root::at(&machine, place) {
                 Ok(root) => std::mem::replace(&mut fs.root, root),
                 Err(_) => None,

@@ -1784,6 +1784,55 @@ fn signal_nested_altstack_frames_do_not_overlap() {
     f.call(nr::RT_SIGRETURN, &[]);
     assert_eq!(f.thread.cpu.gpr[reg::RSP], DATA + 8192);
 }
+/// The rows of the guest `last-fault`: a handler's frame says of exceptions
+/// what the last one of the thread's own code was, whatever its signal is of.
+#[test]
+fn a_handler_s_frame_shows_the_thread_s_last_exception() {
+    let mut f = signal_fixture();
+    let action = f.thread.state.signal_actions[&10];
+    for number in [4, 11] {
+        f.thread.state.signal_actions.insert(number, action);
+    }
+    f.thread.state.signal_actions.get_mut(&10).unwrap().flags = signals::SA_NODEFER;
+    let rip = GuestAddr(0x400000);
+    let page = |addr: u64, write| ExitReason::PageFault {
+        rip,
+        addr: GuestAddr(addr),
+        write,
+        fetch: false,
+        mapped: false,
+        present: false,
+    };
+    let opcode = ExitReason::InvalidOpcode {
+        rip,
+        bytes: paludarium_types::InstructionBytes::new(&[]),
+    };
+    for (fault, shown) in [
+        (None, [0, 0, 0]),
+        (Some(page(0x10, true)), [6, 14, 0x10]),
+        (Some(page(0x20, false)), [4, 14, 0x20]),
+        // Of a fault that is no page's, cr2 is the last page fault's.
+        (Some(opcode), [0, 6, 0x20]),
+        (Some(ExitReason::GeneralProtection { rip }), [0, 13, 0x20]),
+    ] {
+        let mut signals = vec![10];
+        signals.splice(0..0, fault.is_some().then_some(0));
+        for signal in signals {
+            f.thread.cpu.gpr[reg::RSP] = DATA + 0x2000;
+            f.thread.state.signal_mask = 0;
+            let next = if signal == 0 {
+                f.kernel.handle(&mut f.thread, &f.mem, fault.unwrap())
+            } else {
+                f.kernel.queue_signal(&mut f.thread, signal).unwrap();
+                f.kernel.checkpoint(&mut f.thread, &f.mem)
+            };
+            assert_eq!(next, Next::Resume);
+            let base = f.thread.cpu.gpr[reg::RSP];
+            let said = [152, 160, 176].map(|at| f.mem.read_u64(GuestAddr(base + 48 + at)).unwrap());
+            assert_eq!(said, shown, "{fault:?}, {signal}");
+        }
+    }
+}
 #[test]
 fn default_stop_is_not_process_termination() {
     for number in [19, 20] {

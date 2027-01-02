@@ -1434,6 +1434,8 @@ pub struct ThreadState {
     /// that mask, and the own one, which Linux keeps as `saved_sigmask`.
     pub(crate) wait_own_mask: Option<(u64, u64)>,
     pub alt_stack: AltStack,
+    /// The last exception of the thread's code that gave a signal.
+    pub(crate) last_fault: signals::LastFault,
     pub clear_child_tid: u64,
     pub exit_status: Option<ExitStatus>,
     pub(crate) pending: sigpending::Pending,
@@ -2245,7 +2247,7 @@ impl Kernel {
                 });
         }
         if sigbus {
-            signals::queue(
+            signals::queue_fault(
                 &mut thread.state,
                 signals::PendingSignal {
                     counted: false,
@@ -3409,7 +3411,7 @@ impl Kernel {
             // has it or stopped it meanwhile, and may have mended the fault.
             let lost = signals::blocked_like(&thread.state, number).is_some();
             let stops = thread.state.ptrace.stops;
-            signals::queue(&mut thread.state, fault);
+            signals::queue_fault(&mut thread.state, fault);
             let next = self.checkpoint(thread, mem);
             if lost
                 && next == Next::Resume
@@ -3713,7 +3715,7 @@ impl Kernel {
             // The return to the restored context faults on its SS, as
             // Linux's `iret` does, at the restored instruction.
             syscalls::Outcome::RestoredFault(fault) => {
-                signals::queue(
+                signals::queue_fault(
                     &mut thread.state,
                     signals::segment_fault(fault.trap(), fault.error()),
                 );

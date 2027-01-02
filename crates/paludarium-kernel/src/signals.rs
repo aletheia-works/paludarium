@@ -547,6 +547,26 @@ pub(crate) fn on_altstack(cpu: &CpuState, stack: AltStack) -> bool {
             .checked_sub(stack.sp)
             .is_some_and(|offset| offset < stack.size)
 }
+/// The last exception of a thread's own code that gave it a signal, which
+/// every handler's frame shows (Linux's `thread.trap_nr`, `error_code` and
+/// `cr2`): a new thread or process has its maker's, and an exec keeps it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LastFault {
+    pub trap: u64,
+    pub error: u64,
+    /// That of the last page fault among them.
+    pub address: u64,
+}
+/// [`queue`], of the signal of an exception of the thread's own code, which
+/// is its last one from then on, whether the signal is taken or not.
+pub(crate) fn queue_fault(process: &mut ThreadState, signal: PendingSignal) {
+    let last = &mut process.last_fault;
+    (last.trap, last.error) = (signal.trap, signal.error);
+    if signal.trap == 14 {
+        last.address = signal.addr;
+    }
+    queue(process, signal);
+}
 pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     if signal.number == 18 {
         process.stopped = false;
@@ -919,14 +939,11 @@ pub(crate) fn install(
     put(&mut b, SC + 136, cpu.rflags);
     // cs, gs, fs and ss: gs and fs are 0, as Linux's 64-bit frame has them.
     put(&mut b, SC + 144, u64::from(cs) | u64::from(ss) << 48);
-    put(&mut b, SC + 152, signal.error);
-    put(&mut b, SC + 160, signal.trap);
+    // Of the last exception, whatever the signal is of.
+    put(&mut b, SC + 152, process.last_fault.error);
+    put(&mut b, SC + 160, process.last_fault.trap);
     put(&mut b, SC + 168, process.signal_mask);
-    put(
-        &mut b,
-        SC + 176,
-        if signal.trap == 14 { signal.addr } else { 0 },
-    );
+    put(&mut b, SC + 176, process.last_fault.address);
     put(&mut b, SC + 184, base + fp as u64);
     put(&mut b, MASK, process.signal_mask);
     b[INFO..INFO + 128].copy_from_slice(&siginfo(process, &signal));

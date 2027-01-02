@@ -411,6 +411,7 @@ const MSG_CTRUNC: u32 = 0x8;
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 const EBUSY: Errno = Errno(16);
 const EEXIST: Errno = Errno(17);
+const ENXIO: Errno = Errno(6);
 const ENODEV: Errno = Errno(19);
 const ERANGE: Errno = Errno(34);
 const EADDRNOTAVAIL: Errno = Errno(99);
@@ -4596,8 +4597,14 @@ fn change_address(
         if prefix > 128 {
             return Err(long());
         }
-        if !network.has_device(index) {
+        let Some(dev) = ipv6_device(network, i32::try_from(index).unwrap_or(0)) else {
             return Err(no_device());
+        };
+        if !dev.has {
+            return Err(extack::message(
+                ENXIO,
+                "ipv6: IPv6 is disabled on this device",
+            ));
         }
         return network
             .addresses()
@@ -4613,6 +4620,10 @@ fn change_address(
     let Some(dev) = ipv6_device(network, device) else {
         return Err(no_device());
     };
+    // `ipv6_add_dev`, of a device whose MTU is too small.
+    if !dev.has {
+        return Err(Errno::EINVAL);
+    }
     let flags = flags & crate::interface::V6_ASKED;
     let mut addresses = network.addresses();
     // `ipv6_find_idev`: a device up loads its groups and reports them again
@@ -4660,6 +4671,12 @@ fn change_address(
             return Err(extack::message(
                 EADDRNOTAVAIL,
                 "ipv6: Cannot assign multicast address without \"IFA_F_MCAUTOJOIN\" flag",
+            ));
+        }
+        if ip.is_loopback() && device != LOOPBACK_INDEX {
+            return Err(extack::message(
+                EADDRNOTAVAIL,
+                "ipv6: Cannot assign loopback address on this device",
             ));
         }
     }
@@ -7489,6 +7506,66 @@ pub(crate) fn expire(network: &Network, now: u64) {
     if !events.is_empty() {
         notify(network, told(events, 0, 0, false, false, now), None);
     }
+}
+/// Sets `value` of the address of `label` on `network`'s device of `index`,
+/// as the interface requests do ([`crate::interface::Addresses::set_v4`]),
+/// and tells netlink's members of what comes of it.
+pub(crate) fn set_address4(
+    network: &Network,
+    index: i32,
+    label: &[u8],
+    value: crate::interface::Value4,
+    now: u64,
+) -> Result<(), Errno> {
+    expire(network, now);
+    let (_, up) = device_state(network, index.cast_unsigned()).ok_or(ENODEV)?;
+    // A veth end has `IFF_BROADCAST`, `lo` not.
+    let device = (index, label, index != LOOPBACK_INDEX);
+    let (events, done) = extack::quietly(|| network.addresses().set_v4(device, value, up, now));
+    notify(network, told(events, 0, 0, false, false, now), None);
+    done
+}
+/// Gives `network`'s device of `index` the IPv6 address `ip` in a prefix of
+/// `len`, or takes it away unless `add`, as `addrconf_add_ifaddr` and
+/// `addrconf_del_ifaddr` do for the interface requests: what
+/// [`change_address`] does for a netlink request without flags.
+pub(crate) fn set_address6(
+    network: &Network,
+    add: bool,
+    index: i32,
+    ip: core::net::Ipv6Addr,
+    len: u32,
+    now: u64,
+) -> Result<(), Errno> {
+    expire(network, now);
+    if index <= 0 || !network.has_device(index.cast_unsigned()) {
+        // A removal looks at the length first (`inet6_addr_del`).
+        return Err(if !add && len > 128 {
+            Errno::EINVAL
+        } else {
+            ENODEV
+        });
+    }
+    // Without netlink's look for the address first (`inet6_rtm_newaddr`).
+    if add && len > 128 {
+        return Err(Errno::EINVAL);
+    }
+    let header = Header {
+        len: 0,
+        kind: if add { RTM_NEWADDR } else { RTM_DELADDR },
+        flags: 0,
+        seq: 0,
+    };
+    let mut payload = vec![AF_INET6, u8::try_from(len).unwrap_or(u8::MAX), 0, 0];
+    payload.extend_from_slice(&index.to_le_bytes());
+    attribute(&mut payload, IFA_LOCAL, &ip.octets());
+    let changed = extack::quietly(|| change_address(network, &header, &payload, now));
+    let changed = changed.map(|events| {
+        notify(network, told(events, 0, 0, false, false, now), None);
+    });
+    // Its groups' changes, of a request that fails too.
+    tell_groups(network);
+    changed
 }
 /// The MTU of `device`.
 pub(crate) fn mtu(device: &crate::netdev::Device) -> u32 {

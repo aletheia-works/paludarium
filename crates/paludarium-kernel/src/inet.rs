@@ -2895,6 +2895,12 @@ impl Network {
                         &mut notices,
                     );
                     crate::netlink::notify_link(self, notices);
+                    // The groups that it and its peer then joined or left.
+                    crate::netlink::tell_groups(self);
+                    let peer = device.veth.as_ref().and_then(|v| v.peer.as_ref());
+                    if let Some(network) = peer.and_then(|peer| peer.network.upgrade()) {
+                        crate::netlink::tell_groups(&network);
+                    }
                     Ok(0)
                 }
                 _ => Ok(index.unsigned_abs()),

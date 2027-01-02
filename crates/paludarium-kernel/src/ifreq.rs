@@ -4,6 +4,7 @@
 //! addresses, and the list of every address. The network is that of the
 //! namespace the socket was made in (`sock_net`).
 use crate::inet::{SIOCGIFFLAGS, SIOCGIFINDEX, SIOCSIFFLAGS};
+use crate::interface::Value4;
 use crate::syscalls::Context;
 use paludarium_host::FileHandle;
 use paludarium_types::{Errno, GuestAddr};
@@ -23,6 +24,11 @@ const SIOCGIFHWADDR: u64 = 0x8927;
 const SIOCGIFSLAVE: u64 = 0x8929;
 const SIOCGIFTXQLEN: u64 = 0x8942;
 const SIOCGIFMAP: u64 = 0x8970;
+const SIOCSIFADDR: u64 = 0x8916;
+const SIOCSIFDSTADDR: u64 = 0x8918;
+const SIOCSIFBRDADDR: u64 = 0x891a;
+const SIOCSIFNETMASK: u64 = 0x891c;
+const SIOCDIFADDR: u64 = 0x8936;
 const AF_INET: u16 = 2;
 const ENODEV: Errno = Errno(19);
 const EADDRNOTAVAIL: Errno = Errno(99);
@@ -57,18 +63,24 @@ pub(crate) fn ioctl(
             | SIOCGIFSLAVE
             | SIOCGIFTXQLEN
             | SIOCGIFMAP
+            | SIOCSIFADDR
+            | SIOCSIFDSTADDR
+            | SIOCSIFBRDADDR
+            | SIOCSIFNETMASK
+            | SIOCDIFADDR
     ) {
         return None;
     }
-    let (network, inet) = if let Some(socket) = crate::inet::of(file) {
-        (socket.network().clone(), socket.is_v4())
+    let (network, of) = if let Some(socket) = crate::inet::of(file) {
+        let of = if socket.is_v4() { Of::Ipv4 } else { Of::Ipv6 };
+        (socket.network().clone(), of)
     } else if let Some(socket) = crate::netlink::of(file) {
-        (socket.network().clone(), false)
+        (socket.network().clone(), Of::Other)
     } else {
         let end = file
             .as_any()?
             .downcast_ref::<crate::sockets::SocketPairEnd>()?;
-        (end.unix()?.network().cloned()?, false)
+        (end.unix()?.network().cloned()?, Of::Other)
     };
     let now = c
         .host
@@ -76,9 +88,57 @@ pub(crate) fn ioctl(
         .unwrap_or(0);
     Some(if command == SIOCGIFCONF {
         list(c, &network, arg, now)
+    } else if of == Of::Ipv6 && matches!(command, SIOCSIFADDR | SIOCDIFADDR | SIOCSIFDSTADDR) {
+        set6(c, &network, command, arg, now)
     } else {
-        ask(c, &network, inet, command, arg, now)
+        ask(c, &network, of == Of::Ipv4, command, arg, now)
     })
+}
+/// The family of the socket a request is made on, where that matters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    Ipv4,
+    Ipv6,
+    Other,
+}
+/// Whether the caller may change `network` (`ns_capable`).
+fn administers(c: &Context<'_>, network: &crate::inet::Network) -> bool {
+    const CAP_NET_ADMIN: u64 = 1 << 12;
+    c.process
+        .credentials
+        .capable_in(CAP_NET_ADMIN, network.owner())
+}
+/// `SIOCSIFADDR` and `SIOCDIFADDR` of an IPv6 socket (`inet6_ioctl`), which
+/// give a device an address or take it away: a `struct in6_ifreq` has the
+/// address, the length of its prefix and the device's index. Its
+/// `SIOCSIFDSTADDR` is for a tunnel's device, which there is none of.
+fn set6(
+    c: &mut Context<'_>,
+    network: &Arc<crate::inet::Network>,
+    command: u64,
+    arg: u64,
+    now: u64,
+) -> Result<u64, Errno> {
+    if command != SIOCSIFDSTADDR && !administers(c, network) {
+        return Err(Errno::EPERM);
+    }
+    let mut ip = [0; 16];
+    let mut rest = [0; 8];
+    c.mem
+        .read(GuestAddr(arg), &mut ip)
+        .and_then(|()| c.mem.read(GuestAddr(arg.wrapping_add(16)), &mut rest))
+        .map_err(|_| Errno::EFAULT)?;
+    if command == SIOCSIFDSTADDR {
+        return Err(ENODEV);
+    }
+    let [l0, l1, l2, l3, index @ ..] = rest;
+    let (len, index) = (
+        u32::from_le_bytes([l0, l1, l2, l3]),
+        i32::from_le_bytes(index),
+    );
+    let add = command == SIOCSIFADDR;
+    crate::netlink::set_address6(network, add, index, ip.into(), len, now)?;
+    Ok(0)
 }
 
 /// A request of the device its `struct ifreq` names, which is read whole,
@@ -91,11 +151,14 @@ fn ask(
     arg: u64,
     now: u64,
 ) -> Result<u64, Errno> {
-    const CAP_NET_ADMIN: u64 = 1 << 12;
     let mut request = [0; REQUEST];
     c.mem
         .read(GuestAddr(arg), &mut request)
         .map_err(|_| Errno::EFAULT)?;
+    // Only an IPv6 socket has this one.
+    if command == SIOCDIFADDR {
+        return Err(Errno::ENOTTY);
+    }
     if command == SIOCGIFNAME {
         // The name of the device `ifr_ifindex` names.
         let index = i32::from_le_bytes([request[16], request[17], request[18], request[19]]);
@@ -109,13 +172,12 @@ fn ask(
     } else {
         request[NAME - 1] = 0;
         let (name, value) = request.split_at_mut(NAME);
-        if command == SIOCSIFFLAGS {
-            let admin = c
-                .process
-                .credentials
-                .capable_in(CAP_NET_ADMIN, network.owner());
-            let flags = u16::from_le_bytes([value[0], value[1]]);
-            network.interface(name, command, flags, admin, now)?;
+        if matches!(
+            command,
+            SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFDSTADDR | SIOCSIFBRDADDR | SIOCSIFNETMASK
+        ) {
+            let admin = administers(c, network);
+            set(network, inet, command, (name, value), admin, now)?;
             return Ok(0);
         }
         if command == SIOCSIFMTU {
@@ -139,13 +201,6 @@ fn ask(
     Ok(0)
 }
 
-/// The name of a device in `name`, an `ifr_name`: to its NUL, and without
-/// a `:` and what follows it, which make the label of an address.
-fn device_name(name: &[u8]) -> &[u8] {
-    let label = name.split(|&b| b == 0).next().unwrap_or(name);
-    label.split(|&b| b == b':').next().unwrap_or(label)
-}
-
 /// `SIOCSIFMTU` of the device `name` names, which netlink's listeners are
 /// told of: a veth end's alone is taken, and `ENOTTY` is `lo`'s.
 fn set_mtu(
@@ -156,7 +211,7 @@ fn set_mtu(
 ) -> Result<(), Errno> {
     let device = network
         .devices()
-        .by_name(device_name(name))
+        .by_name(label_of(name).1)
         .cloned()
         .ok_or(ENODEV)?;
     if device.veth.is_none() {
@@ -166,6 +221,56 @@ fn set_mtu(
     let set = crate::netlink::veth_set_mtu(network, network, device.index, mtu, now, &mut notices);
     crate::netlink::notify_link(network, notices);
     set
+}
+
+/// The label that `name`, a `struct ifreq`'s, gives, and the name of its
+/// device, which is what comes before a `:`.
+fn label_of(name: &[u8]) -> (&[u8], &[u8]) {
+    let label = name.split(|&b| b == 0).next().unwrap_or(name);
+    (label, label.split(|&b| b == b':').next().unwrap_or(label))
+}
+
+/// Sets what `command` names of the device that `name` names to what `value`
+/// holds: its flags ([`crate::inet::Network::interface`]), or its first
+/// address of that label or what is of it. Of `SIOCSIFFLAGS` with a label,
+/// an address goes where the flags are without `IFF_UP`.
+fn set(
+    network: &Arc<crate::inet::Network>,
+    inet: bool,
+    command: u64,
+    (name, value): (&[u8], &[u8]),
+    admin: bool,
+    now: u64,
+) -> Result<(), Errno> {
+    const IFF_UP: u16 = 1;
+    let (label, name) = label_of(name);
+    let flags = u16::from_le_bytes([value[0], value[1]]);
+    if command == SIOCSIFFLAGS && (!inet || label == name) {
+        network.interface(name, command, flags, admin, now)?;
+        return Ok(());
+    }
+    // Only AF_INET's own sockets are asked of an address (`inet_ioctl`).
+    if !inet {
+        return Err(Errno::ENOTTY);
+    }
+    if !admin {
+        return Err(Errno::EPERM);
+    }
+    if command != SIOCSIFFLAGS && flags != AF_INET {
+        return Err(Errno::EINVAL);
+    }
+    let device = network.devices().by_name(name).map(|d| d.index);
+    let device = device.ok_or(ENODEV)?;
+    let ip = core::net::Ipv4Addr::new(value[4], value[5], value[6], value[7]);
+    let value = match command {
+        SIOCSIFADDR => Value4::Local(ip),
+        SIOCSIFBRDADDR => Value4::Broadcast(ip),
+        SIOCSIFDSTADDR => Value4::Peer(ip),
+        SIOCSIFNETMASK => Value4::Mask(ip),
+        _ if flags & IFF_UP == 0 => Value4::Gone,
+        _ => Value4::Kept,
+    };
+    crate::netlink::set_address4(network, device, label, value, now)
 }
 
 /// Puts what `command` asks of the device `name` names in `value`, the 24
@@ -178,8 +283,7 @@ fn answer(
     value: &mut [u8],
     now: u64,
 ) -> Result<(), Errno> {
-    let label = name.split(|&b| b == 0).next().unwrap_or(name);
-    let device = device_name(name);
+    let (label, device) = label_of(name);
     let address = matches!(
         command,
         SIOCGIFADDR | SIOCGIFDSTADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK

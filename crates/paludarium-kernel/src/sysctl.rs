@@ -3386,6 +3386,8 @@ impl NetFile {
                                 now,
                             );
                         }
+                        // The groups it left or joined with that.
+                        crate::netlink::tell_groups(&self.network);
                     }
                 }
                 advance(position, taken)

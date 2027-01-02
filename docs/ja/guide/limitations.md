@@ -2800,13 +2800,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ありうる CPU ごとに 1 つです。`IFLA_AF_SPEC` はありません。インターフェースの
   リクエストと netlink は `IFF_UP` のほかのフラグも、`lo` の MTU も変えません（`SIOCSIFMTU` は
   `ENOTTY`、`IFLA_MTU` は `EOPNOTSUPP` です）。接続は、作られたときのデバイスの MTU に従い続けます。
-  Linux では、セグメントの大きさが MTU の変更に従います。また、veth の端は自分の MTU で受け取れる
-  長さを超えたパケットも受け取ります。Linux はこれを捨てます。アドレスを設定したり消したりする
-  インターフェースのリクエスト（`SIOCSIFADDR`、`SIOCSIFBRDADDR`、`SIOCSIFNETMASK`、
-  `SIOCSIFDSTADDR`、`SIOCDIFADDR`）も `ENOTTY` です。アドレスは netlink で設定します。名前、
+  Linux では、セグメントの大きさが MTU の変更に従います。名前、
   ハードウェアアドレス、キューの長さ、マップを設定するリクエストと `SIOCETHTOOL` も `ENOTTY` です。
-  `SIOCSIFFLAGS` はアドレスのラベルを取らず（`ENODEV`）、Linux のようにそのアドレスを消すことは
-  ありません。最初の名前空間でも `lo` しか見えません。
+  最初の名前空間でも `lo` しか見えません。
   Linux ではホストのインターフェースが見えます。
   netlink には `NETLINK_ROUTE`、`NETLINK_USERSOCK`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC` しかありません
   （ほかは `EPROTONOSUPPORT`）。ソケット診断が伝えるのは AF_UNIX、TCP、UDP のソケット

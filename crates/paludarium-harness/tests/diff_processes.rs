@@ -1389,6 +1389,7 @@ mod linux {
         open_emptypath_latest => ("open-emptypath", "open-emptypath-latest", latest),
         // Mounts, and becomes a user of its own.
         open_mode_3 => ("open-mode-3", "open-mode-3", root),
+        own_lock_query => ("own-lock-query", "own-lock-query"),
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount => ("own-mount", "own-mount", root),
         own_mount_calls => ("own-mount-calls", "own-mount-calls", root),

@@ -7834,6 +7834,14 @@ fn netlink_option(c: &Context<'_>, at: u64, len: u64) -> Result<u32, Errno> {
 /// other option is `ENOPROTOOPT`.
 fn set_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len) = (a[1], a[2], a[3], a[4]);
+    // No level takes a negative length, and `SOL_SOCKET` reads its `int`
+    // before it looks at the name, but for `SO_BINDTODEVICE`'s.
+    if (len as u32 as i32) < 0 {
+        return Err(Errno::EINVAL);
+    }
+    if level == SOL_SOCKET && name != 25 {
+        option_int(c, at, len)?;
+    }
     match (level, name) {
         (SOL_SOCKET, 20 | 66) => {
             if (len as u32 as i32) < 16 {

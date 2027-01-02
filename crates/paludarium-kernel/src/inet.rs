@@ -6708,7 +6708,14 @@ impl InetSocket {
         // (`inet_send_prepare`).
         let sport = self.autobind(&mut s, &options)?.port();
         let connected = to.is_none();
-        let to = to.or(s.peer).ok_or(EDESTADDRREQ)?;
+        let to = to.or(s.peer).ok_or_else(|| {
+            // IPv4 looks at the length before it wants an address.
+            if self.family == Family::V4 && bytes.len() > 65_535 {
+                EMSGSIZE
+            } else {
+                EDESTADDRREQ
+            }
+        })?;
         let (raw_control, corks) = match &step {
             Step::Send(control) | Step::Push(control, ..) => (*control, false),
             Step::Cork(control) => (*control, true),

@@ -749,6 +749,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - [ネットワーク](#network)がなければ、新しいネットワーク名前空間の外では、`socket()` は `AF_INET`、`AF_INET6`、`AF_NETLINK`、`AF_MCTP` に
   `EAFNOSUPPORT` を返します。
 
+- `socket` と `socketpair` は、まず種類に付いたフラグ（`EINVAL`）、次にファミリーの番号が
+  `AF_MAX` より小さいか（`EAFNOSUPPORT`）、次に種類（`EINVAL`）、最後にそのファミリーが
+  あるかを確かめます。`connect` は、ファイルがソケットでないとわかる（`ENOTSOCK`）前に
+  アドレスを読みます（`EINVAL`、`EFAULT`）。
+
 - `epoll_wait`・`epoll_pwait`・`epoll_pwait2` は、Linux 6.12 より後のカーネルと同じ順番で引数を
   確かめます（6.12 は記述子より先に `maxevents` を確かめていました）。
   `epoll_pwait2` はまずタイムアウト（`struct timespec`。なければいつまでも待ちます）を読み
@@ -820,7 +825,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `O_PATH` のディスクリプタはパスだけを持ち、Linux の `fdget` と同じく受け付けません。
   読み書き、`lseek`、`flock`、`getdents`、`getdents64`、`sendfile`、`copy_file_range`、`splice`、`tee`、`vmsplice`、`fsync`、
   `fdatasync`、`syncfs`、`sync_file_range`、`fadvise64`、`readahead`、`ftruncate`、`fallocate`、`mmap`、`ioctl`、`f*xattr` の
-  呼び出し、`epoll_ctl`（epoll のディスクリプタとしても対象としても）、`epoll_wait`、`fcntl`（`F_DUPFD`、`F_DUPFD_CLOEXEC`、`F_DUPFD_QUERY`、
+  呼び出し、`epoll_ctl`（epoll のディスクリプタとしても対象としても）、`epoll_wait`、ソケットへの呼び出し、`fcntl`（`F_DUPFD`、`F_DUPFD_CLOEXEC`、`F_DUPFD_QUERY`、
   `F_GETFD`、`F_SETFD`、`F_GETFL` を除く）は `EBADF`、`poll` は `POLLNVAL` で、
   `select` はどの集合でも準備ができたものとみなします。`fstat`、`fstatfs`、`fchdir`、`dup`、
   `close` は受け付け、`*at` の呼び出しではディレクトリになります。これを付けて開くときに効く

@@ -1826,6 +1826,96 @@ fn an_accepted_stream_takes_the_listeners_so_inq() {
         }
     }
 }
+/// What a socket call gives for a file that is no socket (`ENOTSOCK`), one held
+/// with `O_PATH` (`EBADF`), and which of two wrong arguments it tells of first:
+/// `connect` its address before what the file is, and `socket` the type's flags,
+/// then a family there cannot be, then the type, then a family there is not.
+#[test]
+fn a_socket_call_checks_its_arguments_in_linux_s_order() {
+    let error = |n: i32| Errno(n).to_syscall_return();
+    let mut f = network_fixture(&[]);
+    f.mem.write(GuestAddr(DATA), b"/tmp\0").unwrap();
+    let path = f.ret(2, [DATA, 0o10_000_000, 0, 0, 0, 0]);
+    let file = f.ret(2, [DATA, 0, 0, 0, 0, 0]);
+    let at = DATA + 0x100;
+    f.mem.write(GuestAddr(at), &[0; 256]).unwrap();
+    for (number, rest) in [
+        (42, [at, 16, 0, 0, 0]),
+        (43, [0; 5]),
+        (288, [0; 5]),
+        (44, [at, 1, 0, 0, 0]),
+        (45, [at, 1, 0, 0, 0]),
+        (46, [at, 0, 0, 0, 0]),
+        (47, [at, 0, 0, 0, 0]),
+        (48, [2, 0, 0, 0, 0]),
+        (49, [at, 16, 0, 0, 0]),
+        (50, [1, 0, 0, 0, 0]),
+        (51, [at, at + 128, 0, 0, 0]),
+        (52, [at, at + 128, 0, 0, 0]),
+        (54, [1, 2, at, 4, 0]),
+        (55, [1, 2, at, at + 128, 0]),
+        (299, [at, 1, 0, 0, 0]),
+        (307, [at, 1, 0, 0, 0]),
+    ] {
+        for (fd, expected) in [(path, 9), (file, 88), (1000, 9)] {
+            let [a, b, c, d, e] = rest;
+            let got = f.ret(number, [fd, a, b, c, d, e]);
+            assert_eq!(got, error(expected), "{number} of {fd}");
+        }
+    }
+    for (address, len, expected) in [
+        (8, 16, 14),
+        (at, 129, 22),
+        (at, u64::MAX, 22),
+        (8, 0, 88),
+        (at, 1 << 32 | 16, 88),
+    ] {
+        let got = f.ret(42, [file, address, len, 0, 0, 0]);
+        assert_eq!(got, error(expected), "{address:#x} {len:#x}");
+        assert_eq!(f.ret(42, [path, address, len, 0, 0, 0]), error(9));
+    }
+    assert_eq!(f.ret(288, [file, 0, 0, 1, 0, 0]), error(22));
+    for (family, kind, expected) in [
+        (1, 0x11, 22),
+        (99, 0x11, 22),
+        (99, 1, 97),
+        (99, 12, 97),
+        (46, 12, 97),
+        (45, 12, 22),
+        (3, 12, 22),
+        (3, 1, 97),
+        (1, 11, 22),
+        (2, 15, 22),
+        (16, 11, 22),
+        (u64::MAX, 1, 97),
+    ] {
+        for number in [41, 53] {
+            let got = f.ret(number, [family, kind, 0, at, 0, 0]);
+            assert_eq!(got, error(expected), "{number}: {family} {kind:#x}");
+        }
+    }
+    let dirty = f.ret(41, [1 << 32 | 2, 2, 0, 0, 0, 0]);
+    assert!(dirty < 1000, "{dirty:#x}");
+    // A length below 0 comes before the level of an option.
+    let unix = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    for (len, expected) in [(u64::MAX, 22), (4, 95)] {
+        let got = f.ret(54, [unix, 99, 1, at, len, 0]);
+        assert_eq!(got, error(expected), "{len:#x}");
+    }
+    let netlink = f.ret(41, [16, 2, 0, 0, 0, 0]);
+    for (level, len, expected) in [(99, u64::MAX, 22), (1, 3, 22), (1, 4, 92), (99, 3, 92)] {
+        let got = f.ret(54, [netlink, level, 999, at, len, 0]);
+        assert_eq!(got, error(expected), "{level} {len:#x}");
+    }
+    // IPv4 looks at a datagram's length before it wants an address.
+    for (family, expected) in [(2, 90), (10, 89)] {
+        let socket = f.ret(41, [family, 2, 0, 0, 0, 0]);
+        for (len, expected) in [(65_535, 89), (65_536, expected)] {
+            let got = f.ret(44, [socket, DATA, len, 0, 0, 0]);
+            assert_eq!(got, error(expected), "{family} {len}");
+        }
+    }
+}
 #[test]
 fn inet_sockets_need_a_network() {
     let mut f = Fixture::new();

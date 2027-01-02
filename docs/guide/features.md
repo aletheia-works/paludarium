@@ -867,6 +867,11 @@ kernel.
 - Without a [network](#network), outside a new network namespace, `socket()` returns `EAFNOSUPPORT` for
   `AF_INET`, `AF_INET6`, `AF_NETLINK` and `AF_MCTP`.
 
+- `socket` and `socketpair` look at the flags of the type first (`EINVAL`), then
+  whether the family's number is below `AF_MAX` (`EAFNOSUPPORT`), then the type
+  (`EINVAL`), and then whether there is that family. `connect` reads its address
+  (`EINVAL`, `EFAULT`) before it finds its file to be no socket (`ENOTSOCK`).
+
 - `epoll_wait`, `epoll_pwait` and `epoll_pwait2` check their arguments in
   the order of the kernels after Linux 6.12 (6.12 itself checked
   `maxevents` before the descriptor): `epoll_pwait2` reads its timeout (a `struct timespec`, none
@@ -964,7 +969,7 @@ kernel.
   `copy_file_range`, `splice`, `tee`, `vmsplice`, `fsync`, `fdatasync`, `syncfs`, `sync_file_range`,
   `fadvise64`, `readahead`, `ftruncate`,
   `fallocate`, `mmap`, `ioctl`, the `f*xattr` calls, `epoll_ctl` (as the
-  epoll descriptor or the target), `epoll_wait` and `fcntl`
+  epoll descriptor or the target), `epoll_wait`, the calls on a socket and `fcntl`
   (but for `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_DUPFD_QUERY`, `F_GETFD`,
   `F_SETFD` and `F_GETFL`) are `EBADF`, and `poll` gives `POLLNVAL`, while
   `select` finds it ready in every set. `fstat`, `fstatfs`, `fchdir`, `dup` and `close`

@@ -1337,7 +1337,7 @@ fn socket_pair(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 /// (0 or `PF_UNIX`) and type (`SOCK_RAW` a datagram socket), another
 /// family's made as `socket` makes them and then refused.
 fn pair_ends(c: &Context<'_>, a: [u64; 6], kind: u32) -> Result<[Arc<dyn FileHandle>; 2], Errno> {
-    match a[0] {
+    match family(a[0], kind)? {
         1 => {
             if a[2] as u32 > 1 {
                 return Err(Errno(93));
@@ -1411,13 +1411,18 @@ pub(crate) fn route_file(
         {
             crate::unix::dispatch(c, number, a, &socket)
         }
-        // Every AF_UNIX socket is one of those: anything else is no socket.
-        42 | 43 | 49 | 50 | 51 | 52 | 288 => Err(Errno(88)),
+        // Every AF_UNIX socket is one of those: anything else is no socket,
+        // which a `connect` finds once it has the address.
+        42 => {
+            address_to_kernel(c, a[1], a[2])?;
+            Err(no_socket(file))
+        }
+        43 | 49 | 50 | 51 | 52 | 288 => Err(no_socket(file)),
         48 => {
             let socket = file
                 .as_any()
                 .and_then(|v| v.downcast_ref::<SocketPairEnd>())
-                .ok_or(Errno(88))?;
+                .ok_or_else(|| no_socket(file))?;
             socket.shutdown(a[1])?;
             Ok(0)
         }
@@ -1431,9 +1436,29 @@ pub(crate) fn route_file(
     }
 }
 
+/// The family `number` of a socket of the type `kind`, whose flags are looked at
+/// first (`EINVAL`), then whether there can be such a family (`EAFNOSUPPORT`),
+/// and then such a type (`EINVAL`), before whether there is that family.
+fn family(number: u64, kind: u32) -> Result<u64, Errno> {
+    const AF_MAX: u32 = 46;
+    const SOCK_MAX: u32 = 11;
+    if kind & !(NONBLOCK | CLOEXEC | 0xf) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let number = number as u32;
+    if number >= AF_MAX {
+        return Err(Errno(97));
+    }
+    if kind & 0xf >= SOCK_MAX {
+        return Err(Errno::EINVAL);
+    }
+    Ok(u64::from(number))
+}
+
 /// The socket `socket` makes (`__sys_socket_file`): `AF_INET` and
 /// `AF_INET6`, with a network, `AF_UNIX`, `AF_NETLINK` and `AF_MCTP`.
-pub(crate) fn make(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>, Errno> {
+pub(crate) fn make(c: &Context<'_>, mut a: [u64; 6]) -> Result<Arc<dyn FileHandle>, Errno> {
+    a[0] = family(a[0], a[1] as u32)?;
     match a[0] {
         1 => crate::unix::socket(c, a),
         // Counted in the namespace each is made in (`sock_net`), which
@@ -1450,9 +1475,6 @@ pub(crate) fn make(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>, 
         }),
         2 | 10 => {
             let network = c.network().ok_or(Errno(97))?;
-            if a[1] as u32 & !(NONBLOCK | CLOEXEC | 0xf) != 0 {
-                return Err(Errno::EINVAL);
-            }
             crate::inet::socket(c, a, &network)
         }
         _ => Err(Errno(97)),
@@ -1532,7 +1554,7 @@ pub(crate) fn accept_file(
     if crate::netlink::of(file).is_some() || crate::mctp::of(file).is_some() {
         return Err(Errno::EOPNOTSUPP);
     }
-    Err(Errno(88))
+    Err(no_socket(file))
 }
 
 /// `connect` of the socket `file` for an io_uring request
@@ -1623,6 +1645,24 @@ fn store_pending_error(file: &Arc<dyn FileHandle>, error: Errno) {
         socket.store_error(error);
     }
 }
+/// What a call on a socket gives for `file`, which is none: `ENOTSOCK`, and for
+/// one opened with `O_PATH`, which `fdget` does not find, `EBADF`.
+fn no_socket(file: &Arc<dyn FileHandle>) -> Errno {
+    const O_PATH: u32 = 0o10_000_000;
+    if file.flags() & O_PATH != 0 {
+        Errno::EBADF
+    } else {
+        Errno(88)
+    }
+}
+/// `move_addr_to_kernel`: an address of `len` bytes, 0 to 128 (`EINVAL`), which
+/// are there (`EFAULT`).
+fn address_to_kernel(c: &Context<'_>, at: u64, len: u64) -> Result<(), Errno> {
+    let len = usize::try_from(len as u32 as i32).map_err(|_| Errno::EINVAL)?;
+    let mut raw = [0; 128];
+    let raw = raw.get_mut(..len).ok_or(Errno::EINVAL)?;
+    c.mem.read(GuestAddr(at), raw).map_err(|_| Errno::EFAULT)
+}
 /// EBADF for no descriptor, ENOTSOCK for a file that is no socket, as
 /// `sockfd_lookup_light`.
 fn socket_of(c: &Context<'_>, fd: u64) -> Result<(), Errno> {
@@ -1634,7 +1674,7 @@ fn socket_of(c: &Context<'_>, fd: u64) -> Result<(), Errno> {
     {
         Ok(())
     } else {
-        Err(Errno(88))
+        Err(no_socket(&file))
     }
 }
 
@@ -2081,7 +2121,7 @@ fn header_checked(
 fn socket(c: &Context<'_>, fd: u64) -> Result<Arc<dyn FileHandle>, Errno> {
     let file = c.files.descriptor(fd)?.file;
     if !file.as_any().is_some_and(|v| v.is::<SocketPairEnd>()) {
-        return Err(Errno(88));
+        return Err(no_socket(&file));
     }
     Ok(file)
 }
@@ -2100,7 +2140,7 @@ pub(crate) fn closing(file: &Arc<dyn FileHandle>) {
 /// `file`, if it is a socket end ([`socket`] for a file already looked up).
 fn socket_file(file: &Arc<dyn FileHandle>) -> Result<Arc<dyn FileHandle>, Errno> {
     if !file.as_any().is_some_and(|v| v.is::<SocketPairEnd>()) {
-        return Err(Errno(88));
+        return Err(no_socket(file));
     }
     Ok(Arc::clone(file))
 }
@@ -2290,7 +2330,7 @@ pub(crate) fn queued(file: &Arc<dyn FileHandle>, outgoing: bool) -> Option<Resul
 fn as_socket(file: &Arc<dyn FileHandle>) -> Result<&SocketPairEnd, Errno> {
     file.as_any()
         .and_then(|v| v.downcast_ref::<SocketPairEnd>())
-        .ok_or(Errno(88))
+        .ok_or_else(|| no_socket(file))
 }
 /// The descriptors and credentials the control messages pass, as Linux's
 /// `__scm_send` reads them: each header must lie in the buffer (EINVAL),
@@ -3626,11 +3666,14 @@ fn set_option_on(
     file: &Arc<dyn FileHandle>,
 ) -> Result<u64, Errno> {
     let socket = as_socket(file)?;
+    let len = a[4] as u32 as i32;
+    if len < 0 {
+        return Err(Errno::EINVAL);
+    }
     if a[1] as u32 != SOL_SOCKET {
         return Err(Errno(95));
     }
     let name = a[2] as u32;
-    let len = a[4] as u32 as i32;
     if len < 4 || matches!(name, SO_INQ | SO_RIGHTS_NOTRUNC) && len != 4 {
         return Err(Errno::EINVAL);
     }

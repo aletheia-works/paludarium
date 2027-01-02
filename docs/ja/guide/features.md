@@ -365,6 +365,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `lseek` で動かせるのは先頭か今の位置からだけで、`SEEK_END`、`SEEK_DATA`、`SEEK_HOLE` は
   tmpfs と同じく `EINVAL` です。
 
+- メモリ上のディレクトリの更新時刻は、その中の名前を作る、消す、変える、リンクで増やすたびに
+  変わります。別のディレクトリへの `rename` や名前の交換では、両方のディレクトリが変わります。
+  呼び出しが失敗したときと、`rename` の 2 つの名前が同じファイルのときは変わりません。
+  ファイルの更新時刻は、サイズが変わらないときも含めて `ftruncate` と `fallocate` のたびに
+  変わり、パスの `truncate` では、サイズが変わるかページがあるときに変わります。どれも tmpfs
+  （`shmem_setattr`、`shmem_fallocate`）と同じです。
+
 - メモリ上の通常のファイルとディレクトリは、tmpfs と同じ inode フラグを保持します。
   `FS_IMMUTABLE_FL`、`FS_APPEND_FL`、`FS_NODUMP_FL`、`FS_NOATIME_FL` の 4 つです。
   `file_getattr` と `file_setattr`（Linux 6.17）、`FS_IOC_GETFLAGS`・

@@ -170,12 +170,14 @@ impl FileHandle for MemFile {
     /// Allocates the pages of the range, or none with `ENOSPC` when they
     /// would take the file system past its size (the size it was mounted
     /// with, else `MEMORY_BYTES`), as tmpfs refuses to go past its size: a
-    /// range longer than the size at once (`shmem_fallocate`).
+    /// range longer than the size at once (`shmem_fallocate`). The file is
+    /// modified then, whatever pages it had (`file_modified`).
     fn allocate(&self, offset: u64, len: u64) -> Result<(), Errno> {
         let t = lock(&self.tree);
         let used = t.used_blocks();
         let max = t.usage.max_pages();
         let mut n = lock(&self.node);
+        let modified = (n.clock)()?;
         let Kind::File(contents) = &mut n.kind else {
             return Err(Errno::EISDIR);
         };
@@ -188,7 +190,9 @@ impl FileHandle for MemFile {
         if past_memory || (max != 0 && pages > max) {
             return Err(Errno(28));
         }
-        contents.allocate(offset, len)
+        contents.allocate(offset, len)?;
+        n.mtime_ns = i128::from(modified);
+        Ok(())
     }
     fn charge(&self, offset: u64, len: u64) -> Result<(), Errno> {
         let mut n = lock(&self.node);

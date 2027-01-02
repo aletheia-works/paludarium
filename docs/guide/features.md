@@ -425,6 +425,14 @@ kernel.
   current position only: `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE` are `EINVAL`,
   as on tmpfs.
 
+- A directory in memory is modified when a name in it is made, removed, renamed
+  or linked, both directories when a rename goes from one to the other or
+  exchanges two names, and not when the call fails or a rename finds both names
+  on the same file. A file there is modified by every `ftruncate` and every
+  `fallocate`, also by one that leaves its size, and by a `truncate` of its path
+  that changes the size or finds pages, as on tmpfs (`shmem_setattr`,
+  `shmem_fallocate`).
+
 - A regular file or directory in memory keeps tmpfs's inode flags:
   `FS_IMMUTABLE_FL`, `FS_APPEND_FL`, `FS_NODUMP_FL` and `FS_NOATIME_FL`.
   `file_getattr` and `file_setattr` (Linux 6.17) and the `FS_IOC_GETFLAGS`,

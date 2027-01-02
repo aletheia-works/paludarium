@@ -13231,7 +13231,14 @@ fn truncate_to(
         };
     }
     let (cut, told) = crate::inotify::as_one_change(|| {
-        locked(file, || file.truncate(len))?;
+        // `do_truncate` of a path asks for no new modification time, and
+        // `shmem_setattr` gives one where the size changes or pages may go.
+        let same = |found: FileStat| found.size == len && found.blocks == Some(0);
+        if !by_descriptor && file.stat().is_ok_and(same) {
+            file.notify_change(crate::inotify::MODIFY);
+        } else {
+            locked(file, || file.truncate(len))?;
+        }
         if by_descriptor {
             crate::mqueue::truncated(c, &**file);
         }

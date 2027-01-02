@@ -99,3 +99,65 @@ fn mtime_failed_write_keeps_bytes_and_time() {
     assert_eq!(file.stat().unwrap().mtime_ns, 9);
     assert_eq!(&*fs.read_file(b"/a").unwrap(), b"old");
 }
+#[test]
+fn mtime_of_a_directory_changes_with_its_names() {
+    let (mut fs, time) = fixture();
+    // What is there from the start modifies no directory.
+    fs.add_file(GuestFile::new(b"/made/on/the/way".to_vec(), vec![1]))
+        .unwrap();
+    fs.add_entries(&[GuestEntry {
+        path: b"/first".to_vec(),
+        kind: EntryKind::Directory,
+        mode: 0o755,
+        mtime_ns: 5,
+    }])
+    .unwrap();
+    let of = |fs: &MemFs, path: &[u8]| fs.metadata(path, false).unwrap().mtime_ns;
+    assert_eq!((of(&fs, b"/"), of(&fs, b"/first")), (0, 5));
+    fs.mkdir(b"/a", 0o755).unwrap();
+    fs.mkdir(b"/b", 0o755).unwrap();
+    assert_eq!(of(&fs, b"/"), 1_000_000_001);
+    let mut now = 0;
+    // Whether each call changed the time of `/a` and of `/b`.
+    let mut changed = |call: &dyn Fn(&MemFs) -> Result<(), Errno>| {
+        now += 1;
+        time.store(now, Ordering::SeqCst);
+        call(&fs).unwrap();
+        (
+            of(&fs, b"/a") == i128::from(now),
+            of(&fs, b"/b") == i128::from(now),
+        )
+    };
+    let first = (true, false);
+    let second = (false, true);
+    let both = (true, true);
+    let neither = (false, false);
+    assert_eq!(changed(&|fs| fs.open(b"/a/x", 66, 0o644).map(drop)), first);
+    assert_eq!(
+        changed(&|fs| fs.open(b"/a/x", 66 | 512, 0o644).map(drop)),
+        neither
+    );
+    assert_eq!(changed(&|fs| fs.link(b"/a/x", b"/b/x")), second);
+    assert_eq!(
+        changed(&|fs| fs.link_file(&*fs.open(b"/a/x", 0, 0)?, b"/b/y")),
+        second
+    );
+    assert_eq!(changed(&|fs| fs.rename(b"/a/x", b"/b/x")), neither);
+    assert_eq!(changed(&|fs| fs.symlink(b"x", b"/a/l")), first);
+    assert_eq!(changed(&|fs| fs.rename_with(b"/a/l", b"/b/y", 2)), both);
+    assert_eq!(changed(&|fs| fs.rename(b"/a/x", b"/a/z")), first);
+    assert_eq!(changed(&|fs| fs.rename(b"/a/z", b"/b/z")), both);
+    assert_eq!(changed(&|fs| fs.unlink(b"/b/z", false)), second);
+    assert_eq!(changed(&|fs| fs.mkdir(b"/a/d", 0o755)), first);
+    assert_eq!(changed(&|fs| fs.unlink(b"/a/d", true)), first);
+}
+#[test]
+fn mtime_changes_with_an_allocation() {
+    let (fs, time) = fixture();
+    let file = fs.open(b"/a", 66, 0o644).unwrap();
+    for now in [7, 8] {
+        time.store(now, Ordering::SeqCst);
+        file.allocate(0, 1).unwrap();
+        assert_eq!(file.stat().unwrap().mtime_ns, i128::from(now));
+    }
+}

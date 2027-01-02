@@ -1277,6 +1277,8 @@ mod linux {
         // Linux master sends from an MCTP interface with no address (8af20defc4ed);
         // makes a network namespace (CAP_SYS_ADMIN).
         mctp_no_address => ("mctp-no-address", "mctp-no-address", root, latest),
+        // Mounts a tmpfs in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        modification_times => ("modification-times", "modification-times", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         mount_in_use => ("mount-in-use", "mount-in-use", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.

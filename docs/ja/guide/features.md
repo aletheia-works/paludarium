@@ -121,7 +121,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 | 管理 | `reboot`、`swapon`／`swapoff`、`init_module`／`finit_module`／`delete_module`、`kexec_load`／`kexec_file_load`、`quotactl`／`quotactl_fd` |
 | seccomp | `seccomp`（下に書きます） |
 | BPF | `bpf`、マップと、検証器つきのソケットフィルターの `BPF_PROG_LOAD`。インタープリタで動き、AF_UNIX、UDP、TCP のソケットにアタッチするか、`BPF_PROG_TEST_RUN` で走らせます（下を参照） |
-| 入出力 | `poll`、`ppoll`、`select`、`pselect6`、`vhangup`、`ioctl`（`TCGETS`、`TIOCGWINSZ`、`FIOCLEX`、`FIONCLEX`、`FIONBIO`、`FIOASYNC`、`FIOQSIZE`、`FIGETBSZ`、ソケットの `FIOSETOWN`・`SIOCSPGRP`・`FIOGETOWN`・`SIOCGPGRP`、`SIOCATMARK`、`FIONREAD`/`SIOCINQ`、`SIOCOUTQ`、ループバックと veth の端の `SIOCGIFFLAGS`・`SIOCSIFFLAGS`・`SIOCGIFINDEX`・`SIOCGIFNAME`・`SIOCGIFMTU`・`SIOCGIFHWADDR`・`SIOCGIFTXQLEN`・`SIOCGIFMETRIC`・`SIOCGIFMAP`、その IPv4 アドレスの `SIOCGIFADDR`・`SIOCGIFNETMASK`・`SIOCGIFBRDADDR`・`SIOCGIFDSTADDR`・`SIOCGIFCONF`、`INOTIFY_IOC_SETNEXTWD`、seccomp のリスナーの `SECCOMP_IOCTL_NOTIF_*`（後述の seccomp を見てください）、`FS_IOC_GETFLAGS`、`FS_IOC_SETFLAGS`、`FS_IOC_FSGETXATTR`、`FS_IOC_FSSETXATTR`、後述の疑似端末のリクエスト） |
+| 入出力 | `poll`、`ppoll`、`select`、`pselect6`、`vhangup`、`ioctl`（`TCGETS`、`TIOCGWINSZ`、`FIOCLEX`、`FIONCLEX`、`FIONBIO`、`FIOASYNC`、`FIOQSIZE`、`FIGETBSZ`、ソケットの `FIOSETOWN`・`SIOCSPGRP`・`FIOGETOWN`・`SIOCGPGRP`、`SIOCATMARK`、`FIONREAD`/`SIOCINQ`、`SIOCOUTQ`、ループバックと veth の端の `SIOCGIFFLAGS`・`SIOCSIFFLAGS`・`SIOCGIFINDEX`・`SIOCGIFNAME`・`SIOCGIFMTU`・`SIOCSIFMTU`・`SIOCGIFHWADDR`・`SIOCGIFTXQLEN`・`SIOCGIFMETRIC`・`SIOCGIFMAP`、その IPv4 アドレスの `SIOCGIFADDR`・`SIOCGIFNETMASK`・`SIOCGIFBRDADDR`・`SIOCGIFDSTADDR`・`SIOCGIFCONF`、`INOTIFY_IOC_SETNEXTWD`、seccomp のリスナーの `SECCOMP_IOCTL_NOTIF_*`（後述の seccomp を見てください）、`FS_IOC_GETFLAGS`、`FS_IOC_SETFLAGS`、`FS_IOC_FSGETXATTR`、`FS_IOC_FSSETXATTR`、後述の疑似端末のリクエスト） |
 | イベント | `eventfd`／`eventfd2`、`timerfd_create`／`timerfd_settime`／`timerfd_gettime`、`signalfd`／`signalfd4`、`inotify_init`／`inotify_init1`、`inotify_add_watch`、`inotify_rm_watch`、`fanotify_init`、`fanotify_mark`、`epoll_create`／`epoll_create1`、`epoll_ctl`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`io_uring_setup`、`io_uring_enter`、`io_uring_register`（下を参照） |
 | 非同期 I/O | `io_setup`、`io_destroy`、`io_submit`、`io_cancel`、`io_getevents`、`io_pgetevents`（下を参照） |
 | ソケット | `socket`（AF_UNIX のストリーム、パケット、データグラムのソケット。[ネットワーク](#network)があるか新しいネットワーク名前空間の中なら `AF_INET`、`AF_INET6`、`AF_NETLINK`（`NETLINK_ROUTE`、`NETLINK_USERSOCK`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC`）、`AF_MCTP` のデータグラム、なければ `EAFNOSUPPORT`）、`connect`、`getsockname`、`getpeername`、`bind`、`listen`、`accept`、`accept4`（AF_UNIX のストリームとパケットのソケット、ゲスト自身の[ループバック](#loopback-servers)の上の TCP）、`socketpair`（AF_UNIX、`SOCK_STREAM`、`SOCK_SEQPACKET`、`SOCK_DGRAM`。`SOCK_RAW` もデータグラムを作ります。ほかのファミリーのソケットは `EOPNOTSUPP`）、`sendto`、`recvfrom`、`sendmsg` と `recvmsg`（`SCM_RIGHTS` でのディスクリプタ、`SCM_CREDENTIALS` での資格情報、`SCM_PIDFD` での送り手の pidfd、`SCM_PIDFD_THREAD` での送り手のスレッドの pidfd の受け渡し）、`sendmmsg` と `recvmmsg`、`setsockopt` と `getsockopt`（`SOL_SOCKET`）、`shutdown` |
@@ -4017,6 +4017,13 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   アドレスがなければ `EADDRNOTAVAIL` です。ほかの要求では、`:` から後ろはデバイスの名前に
   含めません。`SIOCGIFCONF` は、すべての IPv4 アドレスのラベルとアドレスを、丸ごと入る数だけ
   並べるか、全部でどれだけの大きさになるかを答えます。
+  `SIOCSIFMTU` は、netlink の `IFLA_MTU` と同じように veth の端の MTU を変えます。値は 68 から
+  65535 までで（外れると `EINVAL`）、`CAP_NET_ADMIN` が要ります（なければ、名前を見る前に
+  `EPERM`）。変更は netlink の購読者に伝わります。そのあとのデータグラムと新しい接続は、変えた
+  MTU に従います。IPv6 のルートが自分の MTU を持ち、それが新しい MTU 以上か、変える前のデバイスの
+  MTU と同じなら、そのルートの MTU も変わります。1280 を下回ると、その端の IPv6 はルート、アドレス、
+  グループ、設定ごとなくなります。1280 以上に戻すと、`default` の設定とリンクローカルアドレスで
+  また使えます。
 
 - netlink のソケット（`AF_NETLINK`、`SOCK_RAW` か `SOCK_DGRAM`、プロトコル
   `NETLINK_ROUTE`）は、作られたネットワーク名前空間のデバイス（ループバックと、下の veth の組の

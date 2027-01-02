@@ -1512,11 +1512,7 @@ fn net_entry(rest: &[u8], network: &crate::inet::Network) -> Option<Entry> {
         Some(at) => (&rest[..at], Some(&rest[at + 1..])),
         None => (rest, None),
     };
-    let device = match name {
-        b"all" => Target::All,
-        b"default" => Target::Default,
-        _ => Target::Device(network.devices().by_name(name)?.index),
-    };
+    let device = conf_of(Some(network), v6, name)?;
     let Some(file) = file else {
         return directory(if v6 {
             Directory::Device6(device)
@@ -1636,13 +1632,37 @@ pub(crate) fn entries(c: &Context<'_>, directory: Directory) -> Vec<DirectoryEnt
     entries_of(directory, c.network().as_deref())
 }
 
+/// Whose settings the directory `name` of `ipv6/conf` where `v6`, else of
+/// `ipv4/conf`, shows: a device's that has IPv6, or IPv4.
+fn conf_of(network: Option<&crate::inet::Network>, v6: bool, name: &[u8]) -> Option<Target> {
+    Some(match name {
+        b"all" => Target::All,
+        b"default" => Target::Default,
+        _ => {
+            let devices = network?.devices();
+            let device = devices.by_name(name)?;
+            if v6 && !crate::netconf::has_ipv6(device) {
+                return None;
+            }
+            Target::Device(device.index)
+        }
+    })
+}
+
 /// The entries of `directory`, a device directory's being `network`'s
 /// devices after `all` and `default`, all by name, as Linux's tree of
-/// them keeps them.
+/// them keeps them; of IPv6's, those that have it.
 fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> Vec<DirectoryEntry> {
     let mut devices: Vec<Vec<u8>> = vec![b"all".to_vec(), b"default".to_vec()];
     if let Some(network) = network {
-        devices.extend(network.devices().iter().map(|d| d.name.clone()));
+        let v6 = directory == Directory::Conf6;
+        devices.extend(
+            network
+                .devices()
+                .iter()
+                .filter(|d| !v6 || crate::netconf::has_ipv6(d))
+                .map(|d| d.name.clone()),
+        );
     }
     devices.sort();
     let neighbour_devices: Vec<Vec<u8>>;
@@ -1906,11 +1926,7 @@ fn child(
             _ => None,
         },
         Directory::Conf4 | Directory::Conf6 => {
-            let target = match name {
-                b"all" => Target::All,
-                b"default" => Target::Default,
-                _ => Target::Device(network?.devices().by_name(name)?.index),
-            };
+            let target = conf_of(network, directory == Directory::Conf6, name)?;
             dir(if directory == Directory::Conf4 {
                 Directory::Device4(target)
             } else {

@@ -733,7 +733,7 @@ fn switch(
         tell(own, network, notices, list);
         tell(own, network, notices, own_list);
         // IPv6's `addrconf_ifdown`.
-        let list = super::device_down6(network, index);
+        let list = super::device_down6(network, index, || network.groups_told6());
         tell(own, network, notices, list);
         if let Some((n, i)) = &peer {
             tell(own, n, notices, peer_list.unwrap_or_default());
@@ -743,6 +743,92 @@ fn switch(
             }
         }
     }
+}
+/// Gives `network`'s veth end `index` an MTU of `mtu` bytes
+/// (`netif_set_mtu_ext`): nothing for the one it has, and `EINVAL` past 68
+/// to 65535. It is told of with no change (`NETDEV_CHANGEMTU`). Then
+/// IPv6's `addrconf_notify`: below 1280 the end has no IPv6, whose routes,
+/// neighbours, addresses, groups and settings go as when it is taken away; at 1280 or
+/// more it has it again at `now`, with the settings of `default`, and is
+/// made ready where it is up with its carrier; and where it had and has
+/// it, the MTU of its routes follows
+/// ([`crate::interface::Addresses::device_mtu6`]).
+pub(crate) fn set_mtu(
+    own: &Arc<Network>,
+    network: &Arc<Network>,
+    index: i32,
+    mtu: i32,
+    now: u64,
+    notices: &mut Vec<Notice>,
+) -> Result<(), Errno> {
+    let mut device = network
+        .devices()
+        .by_index(index)
+        .cloned()
+        .ok_or(super::ENODEV)?;
+    let gone = by_family(crate::netconf::unregistered(&device)).1;
+    let veth = device.veth.as_mut().ok_or(super::ENODEV)?;
+    let was = veth.mtu;
+    let wanted = mtu.unsigned_abs();
+    if mtu >= 0 && wanted == was {
+        return Ok(());
+    }
+    if mtu < 0 || wanted < ETH_MIN_MTU {
+        return Err(extack::message(
+            Errno::EINVAL,
+            "mtu less than device minimum",
+        ));
+    }
+    if wanted > ETH_MAX_MTU {
+        return Err(extack::message(
+            Errno::EINVAL,
+            "mtu greater than device maximum",
+        ));
+    }
+    veth.mtu = wanted;
+    let ready = veth.up && veth.carrier;
+    let list = told_of(network, &device, RTM_NEWLINK, 0, false);
+    tell(own, network, notices, list);
+    match (was >= 1280, wanted >= 1280) {
+        (true, false) => {
+            let list = super::device_off6(network, index);
+            tell(own, network, notices, list);
+            network.destroy6(index);
+            let list = super::groups_told(network);
+            tell(own, network, notices, list);
+            change(network, index, |v| v.mtu = wanted);
+            tell_netconf(own, network, notices, gone);
+        }
+        (false, true) => {
+            let settings = {
+                let mut devices = network.devices();
+                let default = (devices.default6, devices.neigh6.parms.copied());
+                let Some(device) = devices.by_index_mut(index) else {
+                    return Err(super::ENODEV);
+                };
+                (device.conf6, device.neigh6) = default;
+                if let Some(v) = device.veth.as_mut() {
+                    v.mtu = wanted;
+                }
+                by_family(crate::netconf::registered(device)).1
+            };
+            tell_netconf(own, network, notices, settings);
+            network.register6(index, now);
+            let list = super::groups_told(network);
+            tell(own, network, notices, list);
+            if ready {
+                let list = super::link_ready6(network, index, now);
+                tell(own, network, notices, list);
+            }
+        }
+        (had, _) => {
+            change(network, index, |v| v.mtu = wanted);
+            if had {
+                network.addresses().device_mtu6(index, was, wanted);
+            }
+        }
+    }
+    Ok(())
 }
 /// Takes the devices of `gone`, each out of its namespace, away as
 /// `unregister_netdevice_many_notify` does: each up is closed first, told
@@ -776,7 +862,8 @@ fn unregister(
                 tell(own, network, notices, list);
                 let list = super::device_changed4(network, device.index, false, false);
                 tell(own, network, notices, list);
-                let list = super::device_down6(network, device.index);
+                let index = device.index;
+                let list = super::device_down6(network, index, || network.sync6_out(device));
                 tell(own, network, notices, list);
                 let list = super::groups_told_out(network, device, false);
                 tell(own, network, notices, list);
@@ -1208,6 +1295,69 @@ mod tests {
                 (link, RTM_DELLINK, 1001),
             ]
         );
+    }
+
+    /// An IPv6 address that goes is told of, then its anycast address, then
+    /// its solicited-node group with the last address of it, as
+    /// `__ipv6_ifa_notify` leaves them, before the next address.
+    #[test]
+    fn an_address_that_goes_leaves_its_group_before_the_next_goes() {
+        const ADDRESS: u32 = super::super::RTNLGRP_IPV6_IFADDR;
+        const DEL: u16 = super::super::RTM_DELADDR;
+        type Case = (&'static str, fn(&Arc<Network>, &mut Vec<Notice>));
+        let cases: [Case; 4] = [
+            ("down", |n, told| set_up(n, n, 1000, false, 0, told)),
+            ("no IPv6", |n, told| {
+                set_mtu(n, n, 1000, 1000, 0, told).unwrap();
+            }),
+            ("gone", |n, told| delete(n, n, 1000, told)),
+            ("off", |n, told| {
+                told.extend(super::super::device_down6(n, 1000, || n.groups_told6()));
+            }),
+        ];
+        for (what, goes) in cases {
+            let network = Arc::new(Network::isolated(crate::users::first()));
+            let (made, _) = create(&network, &pair(b"va\0", 1000, b"vb\0", 1001, &[]));
+            assert_eq!(made, Ok(Some(())));
+            for index in [1000, 1001] {
+                set_up(&network, &network, index, true, 0, &mut Vec::new());
+            }
+            // The first and the last have one group.
+            for (high, low) in [(1, 7), (2, 9), (3, 7)] {
+                let mut payload = vec![10, 64, 2, 0];
+                payload.extend_from_slice(&1000i32.to_le_bytes());
+                let mut address = [0; 16];
+                (address[0], address[5], address[15]) = (0xfd, high, low);
+                attribute(&mut payload, 2, &address);
+                let header = Header {
+                    len: 0,
+                    kind: super::super::RTM_NEWADDR,
+                    flags: 0,
+                    seq: 1,
+                };
+                super::super::change_address(&network, &header, &payload, 0).unwrap();
+            }
+            super::super::groups_told(&network);
+            let mut notices = Vec::new();
+            goes(&network, &mut notices);
+            let told: Vec<_> = notices
+                .iter()
+                .filter(|n| matches!(n.group, ADDRESS | RTNLGRP_IPV6_MCADDR))
+                .map(|n| {
+                    let b = &n.bytes;
+                    (u16::from_le_bytes([b[4], b[5]]), b[43])
+                })
+                .collect();
+            // `va` is link-local too, of its own group, and last.
+            let last = [(DEL, 0x0a), (RTM_DELMULTICAST, 0x0a)];
+            assert_eq!(
+                told[..3],
+                [(DEL, 7), (DEL, 9), (RTM_DELMULTICAST, 9)],
+                "{what}"
+            );
+            assert_eq!(told[3..5], [(DEL, 7), (RTM_DELMULTICAST, 7)], "{what}");
+            assert_eq!(told[5..7], last, "{what}");
+        }
     }
 
     #[test]

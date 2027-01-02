@@ -8774,7 +8774,9 @@ impl InetSocket {
             (from, to),
             (&self.host, &self.hub.deadlines),
             [Arc::clone(notify), child.urgent_notify()],
-            (mtu, names),
+            // No longer than either end's MTU lets one be: a side's own, and
+            // the MSS the other offers it.
+            (mtu.min(mtus[0]), names),
             (
                 ways,
                 [

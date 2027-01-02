@@ -3518,6 +3518,99 @@ fn a_syn_ack_sent_again_offers_what_the_first_did() {
     at(&mut f, 3_000);
     assert_eq!(tcp_counts(&mut f)[5] - before, 4);
 }
+/// `SIOCSIFMTU` and `IFLA_MTU` of a veth end: what they take, what its
+/// netlink tells, and its IPv6, which it has at 1280 and more.
+#[test]
+fn a_veth_end_takes_another_mtu() {
+    let mut f = veth_fixture();
+    let errno = |e: i32| Errno(e).to_syscall_return();
+    let fd = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let listener = f.ret(41, [16, 3 | 0o4000, 0, 0, 0, 0]);
+    f.mem
+        .write(
+            GuestAddr(DATA + 0x40),
+            &[16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+        )
+        .unwrap();
+    assert_eq!(f.ret(49, [listener, DATA + 0x40, 12, 0, 0, 0]), 0);
+    let ask = |f: &mut Fixture, name: &str, request: u64, mtu: i32| {
+        let mut raw = [0; 40];
+        raw[..name.len()].copy_from_slice(name.as_bytes());
+        raw[16..20].copy_from_slice(&mtu.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        f.ret(16, [fd, request, DATA + 0x400, 0, 0, 0])
+    };
+    let link = |f: &mut Fixture, index: i32, mtu: i32| {
+        let mut payload = [0, index, 0, 0].map(i32::to_le_bytes).concat();
+        payload.extend([8, 0, 4, 0]);
+        payload.extend(mtu.to_le_bytes());
+        let len = netlink_request(f, DATA, 19, 5, 1, &payload);
+        assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+        let answer = netlink_replies(f, route)[0].4[..4].to_vec();
+        i32::from_le_bytes(answer.try_into().unwrap())
+    };
+    // Whether `va` has IPv6: its directory of settings, and its addresses.
+    let ipv6 = |f: &mut Fixture| {
+        let path = b"/proc/sys/net/ipv6/conf/va\0";
+        f.mem.write(GuestAddr(DATA + 0x500), path).unwrap();
+        let open = f.ret(2, [DATA + 0x500, 0, 0, 0, 0, 0]);
+        if open == errno(2) {
+            return false;
+        }
+        assert_eq!(f.ret(3, [open, 0, 0, 0, 0, 0]), 0);
+        true
+    };
+    let mut mtu = 1500;
+    for by_request in [true, false] {
+        for (given, wanted) in [
+            (1400, 0),
+            (1400, 0),
+            (67, 22),
+            (0, 22),
+            (-1, 22),
+            (65_536, 22),
+            (68, 0),
+            (1279, 0),
+            (1280, 0),
+            (65_535, 0),
+            (1000, 0),
+            (1500, 0),
+        ] {
+            let got = if by_request {
+                ask(&mut f, "va", 0x8922, given) as i64
+            } else {
+                i64::from(link(&mut f, 1000, given))
+            };
+            assert_eq!(got, -i64::from(wanted), "{given} {by_request}");
+            let told = f.ret(45, [listener, DATA + 0x800, 0x800, 0, 0, 0]);
+            if wanted == 0 && given != mtu {
+                mtu = given;
+                assert!((told as i64) > 0, "{given} {by_request}");
+                let again = f.ret(45, [listener, DATA + 0x800, 0x800, 0, 0, 0]);
+                assert_eq!(again, errno(11), "{given} {by_request}");
+            } else {
+                assert_eq!(told, errno(11), "{given} {by_request}");
+            }
+            assert_eq!(ask(&mut f, "va", 0x8921, 0), 0);
+            assert_eq!(read_u32(&f, DATA + 0x410), mtu as u32);
+            assert_eq!(ipv6(&mut f), mtu >= 1280, "{given} {by_request}");
+        }
+    }
+    // No such device, the other end, and `lo`, whose does not change.
+    assert_eq!(ask(&mut f, "vx", 0x8922, 1400), errno(19));
+    assert_eq!(link(&mut f, 77, 1400), -19);
+    assert_eq!(ask(&mut f, "vb", 0x8922, 1400), 0);
+    assert_eq!(ask(&mut f, "lo", 0x8922, 1400), errno(25));
+    assert_eq!(link(&mut f, 1, 1400), -95);
+    assert_eq!(ask(&mut f, "va", 0x8921, 0), 0);
+    assert_eq!(read_u32(&f, DATA + 0x410), 1500);
+    // The capability comes before the name.
+    assert_eq!(f.ret(272, [0x1000_0000, 0, 0, 0, 0, 0]), 0);
+    for name in ["va", "vx"] {
+        assert_eq!(ask(&mut f, name, 0x8922, 1400), errno(1));
+    }
+}
 /// A veth pair, `va` (1000) and `vb` (1001), both up, in a new network
 /// namespace, with 10.0.0.1/24 and 2001:db8::1/64 on `va`.
 fn veth_fixture() -> Fixture {

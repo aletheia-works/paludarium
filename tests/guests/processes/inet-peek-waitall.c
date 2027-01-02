@@ -10,7 +10,11 @@
    Left out, as the emulator differs there (docs/guide/limitations.md): a
    peek for more than the receive buffer holds, one whose bytes another call
    reads as it sleeps, and one under SO_RCVLOWAT that finds nothing at
-   first. */
+   first.
+
+   inet-read-waitall: a read for all of its buffer, ended by an urgent byte,
+   the end, a reset and a page it cannot write, and what the next calls
+   find. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -294,8 +298,83 @@ static void low_water(void) {
     both();
 }
 
+/* The same reads that take the bytes: what ends one that has some. */
+static void taken(const char *what, size_t len, int flags) {
+    int mark = -1;
+    peek(what, len, flags);
+    ioctl(end[0], SIOCATMARK, &mark);
+    printf("    at the mark %d\n", mark);
+}
+static void reads_urgent(int inl, int low) {
+    static const char *const first[] = {"abc", "abc", "", "abc"};
+    static const char *const then[] = {"X", "dX", "X", "X"};
+    for (int i = 0; i < 4; i++) {
+        printf("an urgent byte, inline %d, SO_RCVLOWAT %d, \"%s\" and then \"%s\"%s\n", inl, low, first[i], then[i], i == 3 ? " there" : "");
+        pair(first[i]);
+        set(end[0], SO_OOBINLINE, inl);
+        set(end[0], SO_RCVLOWAT, low);
+        if (i == 3) sent(then[i], MSG_OOB), sent("de", 0);
+        if (other()) {
+            if (i < 3) step(), sent(then[i], MSG_OOB);
+            step(), sent("fg", 0);
+            step(), shutdown(end[1], SHUT_WR);
+            _exit(0);
+        }
+        taken("read of 9", 9, MSG_WAITALL);
+        taken("the byte", 1, MSG_OOB);
+        taken("read of 9", 9, MSG_WAITALL);
+        taken("read of 9", 9, MSG_WAITALL);
+        both();
+    }
+}
+static void reads_end(int low) {
+    for (int reset = 0; reset < 2; reset++) {
+        printf("%s, SO_RCVLOWAT %d\n", reset ? "a reset" : "the end", low);
+        pair("abc");
+        set(end[0], SO_RCVLOWAT, low);
+        struct linger none = {1, 0};
+        if (reset) setsockopt(end[1], SOL_SOCKET, SO_LINGER, &none, sizeof none);
+        if (other()) {
+            step(), sent("de", 0);
+            step(), close(end[1]);
+            _exit(0);
+        }
+        close(end[1]);
+        peek("read of 9", 9, MSG_WAITALL);
+        peek("read of 9", 9, MSG_WAITALL);
+        peek("read of 9", 9, MSG_WAITALL);
+        both();
+    }
+}
+/* Into a buffer that ends after 5 bytes. */
+static void reads_fault(int low) {
+    static const char *const first[] = {"abc", "abcde", "abcdef"};
+    for (int i = 0; i < 3; i++) {
+        for (int all = 0; all < 2; all++) {
+            pair(first[i]);
+            set(end[0], SO_RCVLOWAT, low);
+            later("ghi", "");
+            long r = result(recv(end[0], edge - 5, 8, all ? MSG_WAITALL : 0));
+            printf("SO_RCVLOWAT %d, %zu there and 3 more, ", low, strlen(first[i]));
+            told(all ? "read for all of 8 into 5" : "read of 8 into 5", r, edge - 5);
+            wait(NULL);
+            peek("the rest", 20, MSG_DONTWAIT);
+            both();
+        }
+    }
+}
+static void reads(void) {
+    for (int low = 1; low < 3; low++) {
+        reads_urgent(0, low);
+        reads_urgent(1, low);
+        reads_end(low);
+        reads_fault(low);
+    }
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2 || strcmp(argv[1], "inet-peek-waitall")) return 99;
+    int takes = argc > 1 && !strcmp(argv[1], "inet-read-waitall");
+    if (!takes && (argc < 2 || strcmp(argv[1], "inet-peek-waitall"))) return 99;
     signal(SIGALRM, late);
     alarm(60);
     if (unshare(CLONE_NEWNET) < 0) cut("unshare");
@@ -308,6 +387,11 @@ int main(int argc, char **argv) {
     if (steps == MAP_FAILED || edge == MAP_FAILED) cut("mmap");
     edge += 4096;
     mprotect(edge, 4096, PROT_NONE);
+    if (takes) {
+        reads();
+        printf("done\n");
+        return 0;
+    }
     waits();
     ends();
     urgent(0);

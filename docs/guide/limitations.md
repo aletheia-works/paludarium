@@ -3272,8 +3272,6 @@ still follow 7.0 and are moving to master
   room in a pipe returns 0 once the pipe has room. Linux looks at the file
   after the wait, and sends what the file grew by meanwhile. (A file with no
   read to give is refused after the wait, as on Linux.)
-- **`sendfile` into an eventfd**: bytes of a file are written to it, as by
-  a `write`, where Linux gives `EINVAL`, as for a `splice` into one.
 - **`O_ASYNC` of a netlink socket**: `F_SETFL` drops it, where Linux keeps
   it; no signal comes of it.
 - **`sendfile` into `/proc/<pid>/mem` opened to append**: at a position

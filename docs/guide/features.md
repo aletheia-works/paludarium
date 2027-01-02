@@ -862,7 +862,10 @@ kernel.
 
 - `futex`, `epoll` and `eventfd` are implemented inside paludarium, not with the
   host's equivalents, so they behave the same on macOS, Windows and in
-  WebAssembly.
+  WebAssembly. An eventfd takes a write of 8 bytes and no others, each part
+  of a `writev` as a write of its own, which a ring's are too; `sendfile`,
+  `splice` and aio into one, and `pwritev2` with flags but `RWF_HIPRI`, are
+  refused as for any file with a plain `write` alone.
 
 - Without a [network](#network), outside a new network namespace, `socket()` returns `EAFNOSUPPORT` for
   `AF_INET`, `AF_INET6`, `AF_NETLINK` and `AF_MCTP`.

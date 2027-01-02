@@ -13065,6 +13065,62 @@ fn f_setfl_is_kept_by_the_files_no_open_makes() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// An eventfd takes writes of 8 bytes and no others, each part of a vector as
+/// one of its own, and no bytes of a `sendfile`, for which a file needs more
+/// than a plain write.
+#[test]
+fn an_eventfd_takes_eight_bytes_a_write() {
+    const EINVAL: i64 = -22;
+    const EFAULT: i64 = -14;
+    let mut f = network_fixture(&[]);
+    let fd = f.ret(290, [0, 0o4000, 0, 0, 0, 0]);
+    for (at, value) in [(0, 1), (8, 2), (16, 3)] {
+        f.mem.write_u64(GuestAddr(DATA + at), value).unwrap();
+    }
+    let counted = |f: &mut Fixture| {
+        f.mem.write_u64(GuestAddr(DATA + 0x80), 0).unwrap();
+        let read = f.ret(0, [fd, DATA + 0x80, 8, 0, 0, 0]) as i64;
+        assert!(read == 8 || read == -11);
+        f.mem.read_u64(GuestAddr(DATA + 0x80)).unwrap()
+    };
+    let none = 8;
+    for (at, len, wrote, count) in [
+        (DATA, 0, EINVAL, 0),
+        (DATA, 4, EINVAL, 0),
+        (DATA, 8, 8, 1),
+        (DATA, 9, EINVAL, 0),
+        (DATA, 16, EINVAL, 0),
+        (none, 8, EFAULT, 0),
+        (none, 16, EINVAL, 0),
+    ] {
+        let gave = f.ret(1, [fd, at, len, 0, 0, 0]) as i64;
+        assert_eq!((gave, counted(&mut f)), (wrote, count), "{at:#x}, {len}");
+    }
+    for (parts, wrote, count) in [
+        (&[(0, 8), (8, 8), (16, 8)][..], 24, 6),
+        (&[(0, 8), (0, 0), (16, 8)], 16, 4),
+        (&[(0, 8), (8, 4)], 8, 1),
+        (&[(0, 0), (8, 8)], EINVAL, 0),
+        (&[(0, 4), (4, 4)], EINVAL, 0),
+        (&[(0, 16)], EINVAL, 0),
+        (&[(0, 0)], 0, 0),
+    ] {
+        for (slot, &(at, len)) in parts.iter().enumerate() {
+            let entry = DATA + 0x100 + slot as u64 * 16;
+            f.mem.write_u64(GuestAddr(entry), DATA + at).unwrap();
+            f.mem.write_u64(GuestAddr(entry + 8), len).unwrap();
+        }
+        let gave = f.ret(20, [fd, DATA + 0x100, parts.len() as u64, 0, 0, 0]) as i64;
+        assert_eq!((gave, counted(&mut f)), (wrote, count), "{parts:?}");
+    }
+    f.mem
+        .write(GuestAddr(DATA + 0x180), b"/proc/version\0")
+        .unwrap();
+    let from = f.ret(2, [DATA + 0x180, 0, 0, 0, 0, 0]);
+    let sent = f.ret(40, [fd, from, 0, 8, 0, 0]) as i64;
+    assert_eq!((sent, counted(&mut f)), (EINVAL, 0));
+}
+
 /// A `sendfile` to a netlink socket from a file at its end sends nothing.
 #[test]
 fn a_sendfile_of_nothing_to_netlink_is_nothing() {

@@ -7352,15 +7352,21 @@ fn opened_without_pwrite(file: &Arc<dyn FileHandle>) -> bool {
 /// Whether the file has a `write_iter` (and `splice_write`), which an aio
 /// write, and `splice`, `sendfile` and `copy_file_range` into it need
 /// (`EINVAL` without): of `/proc`'s files only those of `/proc/sys` have
-/// one, the others at most a plain `write`.
+/// one, the others at most a plain `write`, as an eventfd has.
 pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
     !file.as_any().is_some_and(|any| {
         any.is::<crate::proc::GeneratedFile>()
             || any.is::<crate::proc::ClearRefsFile>()
             || any.is::<crate::proc::MemFile>()
             || any.is::<crate::proc::PagemapFile>()
+            || any.is::<crate::events::EventCounter>()
             || crate::seq::is_file(any)
     })
+}
+/// Whether the file is an eventfd.
+fn is_counter(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any()
+        .is_some_and(|any| any.is::<crate::events::EventCounter>())
 }
 /// Writes `buffers`, at least one byte in all, to a file without a
 /// `write_iter` ([`has_write_iter`]), from `at`, which it moves, or, with none,
@@ -8901,6 +8907,10 @@ fn written_from<'s>(
         socket.check_datagram_send(len)?;
     }
     crate::netlink::check_write(c, file, len)?;
+    // An eventfd refuses all but 8 bytes, wherever they are.
+    if !matches!(len, 0 | 8) && is_counter(file) {
+        return Err(Errno::EINVAL);
+    }
     let appends =
         flags & RWF_APPEND != 0 || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
     let asked = asks_position(c, file, len as u64, flags);
@@ -9560,9 +9570,32 @@ pub(crate) fn ring_transfer(
         access_permission(c, file)?;
     }
     ring_operation(file, write)?;
+    // Each part of a vector is a write of its own (`loop_rw_iter`), of which
+    // an eventfd says itself whether it would wait.
+    let counter = is_counter(file);
+    if let Memory::Guest(parts @ [first, _, ..]) = memory
+        && write
+        && counter
+        && total > 0
+    {
+        let mut done = 0;
+        for part in parts.iter().filter(|part| part.1 > 0 || part == &first) {
+            let part = Memory::Guest(std::slice::from_ref(part));
+            let written = match part.total() {
+                0 => Err(Errno::EINVAL),
+                _ => aio_write(c, file, part, 0, flags | RWF_NOWAIT),
+            };
+            match written {
+                Ok(count) => done += count,
+                Err(e) if done == 0 => return Ok(Err(e)),
+                Err(_) => break,
+            }
+        }
+        return Ok(Ok(done));
+    }
     // Linux hands these to a worker: such a file cannot say whether it
     // would wait.
-    if write && !has_write_iter(&**file) {
+    if write && !has_write_iter(&**file) && !counter {
         if total == 0 {
             return Ok(Ok(0));
         }

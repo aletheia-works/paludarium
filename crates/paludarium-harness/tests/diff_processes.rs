@@ -1277,6 +1277,8 @@ mod linux {
         // Linux master sends from an MCTP interface with no address (8af20defc4ed);
         // makes a network namespace (CAP_SYS_ADMIN).
         mctp_no_address => ("mctp-no-address", "mctp-no-address", root, latest),
+        // Mounts a tmpfs in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        modification_times => ("modification-times", "modification-times", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         mount_in_use => ("mount-in-use", "mount-in-use", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
@@ -2248,6 +2250,8 @@ mod linux {
         processes_unnamed_names => ("unnamed-names", "unnamed-names", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),
+        // Makes a network namespace as root.
+        processes_urgent_byte_place => ("urgent-byte-place", "urgent-byte-place", root),
         processes_usage => ("usage", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_user_namespaces => ("user-namespaces", "process", root),
@@ -2367,6 +2371,8 @@ mod linux {
         read_write_order => ("read-write-order", "read-write-order", root, latest),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         remount_in_use => ("remount-in-use", "remount-in-use", root),
+        // Becomes another user, and makes a mount namespace.
+        removed_working_directory => ("removed-working-directory", "removed-working-directory", root),
         // Mounts, and becomes another user.
         rename_dots => ("rename-dots", "rename-dots", root),
         // Its root in a directory that is renamed is made by chroot.
@@ -2654,6 +2660,10 @@ mod linux {
         veth_multicast => ("veth-multicast", "veth-multicast", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_neigh => ("veth-neigh", "veth-neigh", root),
+        // Makes network namespaces with a veth pair.
+        veth_over_mtu => ("veth-over-mtu", "veth-over-mtu", root),
+        // Makes network namespaces with a veth pair.
+        veth_over_mtu6 => ("veth-over-mtu6", "veth-over-mtu6", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_path_mtu => ("veth-path-mtu", "veth-path-mtu", root),
         // Only in master has a packet with the don't fragment bit an ID of 0 where it is a

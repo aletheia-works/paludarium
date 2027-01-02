@@ -190,6 +190,7 @@ impl HostFs for MemFs {
         };
         let id = *children.get(&name).ok_or(Errno::ENOENT)?;
         let arc = t.node(id)?;
+        let modified = (t.clock)()?;
         let mut child = lock(&arc);
         match &child.kind {
             Kind::Dir(entries) => {
@@ -204,6 +205,7 @@ impl HostFs for MemFs {
             _ => {}
         }
         children.remove(&name);
+        n.mtime_ns = i128::from(modified);
         if directory {
             n.links -= 1;
             child.links = 0;
@@ -284,12 +286,14 @@ impl HostFs for MemFs {
         if new.last() == Some(&b'/') {
             return Err(Errno::ENOENT);
         }
+        let modified = (t.clock)()?;
         let mut node = lock(&file.node);
         // `shmem_link`: a file with no name yet keeps the inode it took.
         if node.links > 0 {
             t.usage.take_inode()?;
         }
         children.insert(name, file.inode);
+        n.mtime_ns = i128::from(modified);
         node.links += 1;
         node.linkable = false;
         drop(node);
@@ -316,9 +320,11 @@ impl HostFs for MemFs {
         if new.last() == Some(&b'/') {
             return Err(Errno::ENOENT);
         }
+        let modified = (t.clock)()?;
         // `shmem_link`: each new name takes an inode, `ENOSPC` past them.
         t.usage.take_inode()?;
         children.insert(name, id);
+        n.mtime_ns = i128::from(modified);
         lock(&arc).links += 1;
         Ok(())
     }
@@ -395,6 +401,8 @@ impl HostFs for MemFs {
         if src_dir && within(&t, id, np)? {
             return Err(Errno::EINVAL);
         }
+        // Both directories are modified (`simple_rename_timestamp`).
+        let modified = i128::from((t.clock)()?);
         if flags == 2 {
             let d = dst.ok_or(Errno::ENOENT)?;
             let dst_dir = matches!(lock(&*t.node(d)?).kind, Kind::Dir(_));
@@ -412,6 +420,8 @@ impl HostFs for MemFs {
                 lock(from).links -= 1;
                 lock(to).links += 1;
             }
+            lock(&oa).mtime_ns = modified;
+            lock(&na).mtime_ns = modified;
             return Ok(());
         }
         if let Some(d) = dst {
@@ -459,6 +469,8 @@ impl HostFs for MemFs {
             lock(&oa).links -= 1;
             lock(&na).links += 1;
         }
+        lock(&oa).mtime_ns = modified;
+        lock(&na).mtime_ns = modified;
         Ok(())
     }
     fn read_dir(&self, path: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {

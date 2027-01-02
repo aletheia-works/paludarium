@@ -29897,6 +29897,76 @@ fn a_directory_opened_is_named_as_the_walk_ends() {
         f.ret(3, &[fd]);
     }
 }
+/// A working directory that `rmdir`, or a rename onto it, removed has no name
+/// in it any more, whatever has its path by now: `getcwd` is `ENOENT` and its
+/// link in `/proc` says that it is deleted, in a process it was copied to as
+/// well. A rename of a directory above it still moves it, and one of what has
+/// its path does not.
+#[test]
+fn a_removed_working_directory_has_no_names() {
+    const ENOENT: i64 = -2;
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        f.mem
+            .write(GuestAddr(DATA), &[text, b"\0"].concat())
+            .unwrap();
+        DATA
+    };
+    let read = |f: &mut Fixture, n: u64| -> Vec<u8> {
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out
+    };
+    let rename = |f: &mut Fixture, from: &[u8], to: &[u8]| {
+        let p = s(f, from);
+        let to = [to, b"\0"].concat();
+        f.mem.write(GuestAddr(DATA + 0x800), &to).unwrap();
+        assert_eq!(f.ret(82, &[p, DATA + 0x800]), 0);
+    };
+    let mut f = fixture();
+    let call = |f: &mut Fixture, number: u64, path: &[u8], more: u64| {
+        let p = s(f, path);
+        f.ret(number, &[p, more, 0]) as i64
+    };
+    // What the link of its `cwd` in `/proc` reads, and what `getcwd` gives.
+    let named = |f: &mut Fixture| {
+        let p = s(f, b"/proc/self/cwd");
+        let n = f.ret(89, &[p, DATA + 0x1000, 256]);
+        let link = read(f, n);
+        (link, f.ret(79, &[DATA + 0x1000, 256]) as i64)
+    };
+    for onto in [false, true] {
+        for dir in [&b"/tmp/d"[..], b"/tmp/d/w"] {
+            assert_eq!(call(&mut f, 83, dir, 0o755), 0);
+        }
+        assert_eq!(call(&mut f, 80, b"/tmp/d/w", 0), 0);
+        if onto {
+            assert_eq!(call(&mut f, 83, b"/tmp/d/v", 0o755), 0);
+            rename(&mut f, b"/tmp/d/v", b"/tmp/d/w");
+        } else {
+            assert_eq!(call(&mut f, 84, b"/tmp/d/w", 0), 0);
+            assert_eq!(named(&mut f), (b"/tmp/d/w (deleted)".to_vec(), ENOENT));
+            assert_eq!(call(&mut f, 83, b"/tmp/d/w", 0o755), 0);
+        }
+        // Another directory has its path now, with a name in it.
+        assert_eq!(call(&mut f, 83, b"/tmp/d/w/in", 0o755), 0);
+        for name in [&b"in"[..], b"./in", b"in/..", b"none"] {
+            assert_eq!(call(&mut f, 21, name, 0), ENOENT, "access {name:?}");
+            assert_eq!(call(&mut f, 83, name, 0o755), ENOENT, "mkdir {name:?}");
+        }
+        assert_eq!(named(&mut f), (b"/tmp/d/w (deleted)".to_vec(), ENOENT));
+        rename(&mut f, b"/tmp/d/w", b"/tmp/d/u");
+        assert_eq!(named(&mut f).0, b"/tmp/d/w (deleted)");
+        rename(&mut f, b"/tmp/d", b"/tmp/e");
+        assert_eq!(named(&mut f).0, b"/tmp/e/w (deleted)");
+        // Another is as any, and the one before is not missed.
+        assert_eq!(call(&mut f, 80, b"/tmp/e/u", 0), 0);
+        assert_eq!(named(&mut f).0, b"/tmp/e/u");
+        assert_eq!(call(&mut f, 84, b"in", 0), 0);
+        assert_eq!(call(&mut f, 80, b"/tmp", 0), 0);
+        assert_eq!(call(&mut f, 84, b"/tmp/e/u", 0), 0);
+        assert_eq!(call(&mut f, 84, b"/tmp/e", 0), 0);
+    }
+}
 /// A rename moves the working directory to where the new name is, however
 /// that is spelled: with `..` or a link in it, and when the link goes.
 #[test]

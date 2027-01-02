@@ -61,9 +61,13 @@ still follow 7.0 and are moving to master
   sees only those made through the mount it left. A `..` in the target of
   a symbolic link that a call follows as its last name goes up, where
   Linux refuses it.
-- **The link of a removed working directory**: a `/proc/<pid>/cwd` link of a
-  working directory that was removed leads to what has its name by now,
-  where on Linux it leads to the removed directory itself.
+- **A removed working directory itself**: from a working directory that was
+  removed, `.` and an empty path with `AT_EMPTY_PATH` are `ENOENT`, where
+  Linux still has the directory, with no name in it. A path that begins with
+  `..` and the `/proc/<pid>/cwd` link go by the path it had: to what has that
+  path by now, or to `ENOENT`, where Linux's `..` goes up from it and its link
+  leads to the removed directory itself. Only a removal by a process of the
+  emulator is seen, not one by another program of the host.
 - **A file opened from a working directory out of its mount's root**: a
   file opened by a walk from a working directory that a rename moved out of
   the root of the mount it was entered through is named `/`, as on Linux,
@@ -324,8 +328,8 @@ still follow 7.0 and are moving to master
   and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's
   `OutErrors` and `InCsumErrors`, as no message here fails to go or is
   corrupted; TCP's `InCsumErrors`, as no segment is corrupted; and UDP's
-  `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here never runs
-  out of buffer and no datagram is corrupted or runs out of memory.
+  `InCsumErrors` and `MemErrors`, as no datagram is corrupted or runs out of
+  memory.
   `OutNoRoutes` leaves out a listener's answer to a SYN that finds no route
   back (`inet_csk_route_req`) and an ICMPv6 error that finds none
   (`icmpv6_xrlim_allow`), as here an answer that goes nowhere looks up no
@@ -1695,13 +1699,9 @@ still follow 7.0 and are moving to master
   segment (`__USER32_CS`, or any code segment `modify_ldt` writes, which
   Linux never makes 64-bit) is `SIGILL` at the transfer, where Linux runs
   32-bit code there, and an `rt_sigreturn` frame whose `cs` is one is a bad
-  frame. So is a frame whose
-  instruction pointer is no canonical address or in the `vsyscall` page,
-  which Linux restores: for an instruction pointer that is no canonical
-  address it takes the signals that wait and lets the return itself fault.
-  What a return to the `vsyscall` page does on Linux was not measured.
-  A frame whose instruction pointer is in the kernel's half is restored, but
-  not where its floating-point state cannot be read, or its `cs` or an `ss`
+  frame. So is a frame whose instruction pointer is in the `vsyscall` page;
+  what a return there does on Linux was not measured. A frame whose
+  instruction pointer is elsewhere above user space is restored, but not where its floating-point state cannot be read, or its `cs` or an `ss`
   that it says to restore strictly does not load: none of its registers is
   restored then, which was not compared with Linux. Where a `SIGSEGV` waits for the thread already as a frame
   cannot be restored, the process ends at once; on Linux the one that waits
@@ -1716,9 +1716,10 @@ still follow 7.0 and are moving to master
   the stack pointer first, and then fault with the stack pointer where it
   was (Linux 7.4 on a Xeon 6975P-C, on an EPYC 9V45 and on an EPYC 7763).
   A relative `jmp`, `call` or conditional jump whose target is not
-  canonical, and running on past the last canonical address, still give
-  the `SIGSEGV` of a page that is not mapped, at the target; Linux was not
-  measured for these, nor for `iret` and `sysret` to such an address. Of
+  canonical gives its `SIGSEGV` at the target, where Linux gives it at the
+  jump (Linux 6.18 on an Intel Xeon), and running on past the last canonical
+  address at the one after it; Linux was not measured for that, nor for
+  `iret` to such an address. Of
   the instructions that read or write at an address that is not canonical,
   Linux was measured for the general-purpose ones, the string instructions,
   `movaps`, `movups` and `fld`; the others follow the same rule unmeasured.

@@ -425,6 +425,14 @@ kernel.
   current position only: `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE` are `EINVAL`,
   as on tmpfs.
 
+- A directory in memory is modified when a name in it is made, removed, renamed
+  or linked, both directories when a rename goes from one to the other or
+  exchanges two names, and not when the call fails or a rename finds both names
+  on the same file. A file there is modified by every `ftruncate` and every
+  `fallocate`, also by one that leaves its size, and by a `truncate` of its path
+  that changes the size or finds pages, as on tmpfs (`shmem_setattr`,
+  `shmem_fallocate`).
+
 - A regular file or directory in memory keeps tmpfs's inode flags:
   `FS_IMMUTABLE_FL`, `FS_APPEND_FL`, `FS_NODUMP_FL` and `FS_NOATIME_FL`.
   `file_getattr` and `file_setattr` (Linux 6.17) and the `FS_IOC_GETFLAGS`,
@@ -3881,7 +3889,11 @@ kernel.
   permission (`ESRCH` for the process's directory and `task`, but for an
   `O_PATH` open). `getcwd` in the
   process's or a thread's directory is `ENOENT`, as `proc_flush_pid` takes
-  them out of the dentry cache; in `fd` or `task` it gives the path. The generated `/proc` and `/dev` are under
+  them out of the dentry cache; in `fd` or `task` it gives the path. A
+  working directory that `rmdir` or a rename onto it removed, by whatever
+  process and in whatever mount namespace, is `ENOENT` to `getcwd` too, its
+  `/proc/<pid>/cwd` reads with a space and `(deleted)` after it, and no name is found or
+  made in it, though another directory has its path by then. The generated `/proc` and `/dev` are under
   another root only where a bind mount of them or a proc file system
   mounted there puts them.
 
@@ -7711,7 +7723,11 @@ kernel.
     without its carrier sends none of these: its queueing discipline,
     `noop`, drops each (`noop_enqueue`), and `tx_dropped` counts it, of a
     datagram in fragments the first alone, as that stops the rest
-    (`ip_do_fragment`). What they leave out is in the
+    (`ip_do_fragment`). One whose peer does not let in the datagram's
+    packets, more than 4 bytes longer than the peer's MTU
+    (`is_skb_forwardable`), drops the first so too, which the peer counts as
+    `rx_dropped`; one sent in segments (`UDP_SEGMENT`), which counts as one
+    packet, is let in whatever its length. What they leave out is in the
     [limitations](./limitations).
   - `igmp` (`igmp_mc_seq_show`), each device's IPv4 groups, the newest first,
     with their users, under a line of the device with how many it has and the
@@ -7776,7 +7792,9 @@ kernel.
     full receive buffer (`RcvbufErrors` and `InErrors`), by a socket's
     filter or by a read whose buffer cannot be written up to where the data
     ends (`InErrors`), and broadcast or sent to a group that no socket
-    takes (`IgnoredMulti`), each in the counters of the datagram's own IP
+    takes (`IgnoredMulti`), or dropped by a veth end as they were sent
+    (`SndbufErrors`), which a socket with `IP_RECVERR` or `IPV6_RECVERR`
+    for its errors is told of (`ENOBUFS`), each in the counters of the datagram's own IP
     version, so that an IPv6 socket's to an IPv4-mapped address counts in
     `Udp`. TCP's, of IPv4 and IPv6 together, follow the constants
     `tcp_mib_init` sets: the connections opened with `connect`
@@ -11484,10 +11502,12 @@ one only with an `--allow-net`.
   for the thread already as a frame cannot be restored, the process ends at
   once, which is not as Linux ([Limitations](limitations.md)).
 - An `rt_sigreturn` frame whose instruction pointer is in the kernel's half
-  of the addresses (not in the `vsyscall` page) is no such frame: it is
-  restored, as on Linux, the signals that wait are taken, a `SIGSEGV` among
-  them in its turn, and the return is the page fault of a fetch at that
-  address. Not where its floating-point state cannot be read, or its `cs`
+  of the addresses (not in the `vsyscall` page), or is no canonical address,
+  is no such frame: it is restored, as on Linux, the signals that wait are
+  taken, a `SIGSEGV` among them in its turn, and the return is the page fault
+  of a fetch at that address, or #GP's `SIGSEGV` (`SI_KERNEL`, trap 13) where
+  the address is not canonical. So it is where a tracer sets such an
+  instruction pointer. Not where its floating-point state cannot be read, or its `cs`
   or an `ss` that it says to restore strictly does not load: that one
   cannot be restored, registers and all
   ([Limitations](limitations.md)). Nor is a frame whose stack pointer is

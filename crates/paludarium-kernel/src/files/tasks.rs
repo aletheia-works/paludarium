@@ -2390,6 +2390,11 @@ pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {
         _ => false,
     }
 }
+/// Whether the task's working directory, for `cwd`, was removed, which
+/// `readlink` marks.
+pub(super) fn removed(task: &Task, entry: TaskEntry) -> bool {
+    entry == TaskEntry::Cwd && task.public.files.cwd_removed()
+}
 /// The namespace a link of the task's `ns` names; none once it has ended,
 /// as Linux's task then has no `nsproxy`. `pid_for_children` names a PID
 /// namespace with no init yet too (since Linux's a3bdc23ba8ea; 7.0 gives

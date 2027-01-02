@@ -953,3 +953,48 @@ fn a_directory_of_an_ended_network_namespace_is_not_there() {
         assert_eq!(u64::from_le_bytes(mtime), 2);
     }
 }
+
+/// Which calls change the modification time of a file that is in memory
+/// (`shmem_setattr`, `shmem_fallocate`), and that of its directory.
+#[test]
+fn a_call_that_leaves_the_size_changes_the_time_as_on_tmpfs() {
+    let mut e = Env::new();
+    assert_eq!(e.on(83, "/tmp/d", [0o755, 0]), 0);
+    let file = e.on(2, "/tmp/d/f", [0o102, 0o644]) as u64;
+    let mut changed = |call: u64, rest: [u64; 3]| {
+        let given: Vec<u8> = [1u64, 5, 2, 6]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        for name in ["/tmp/d", "/tmp/d/f"] {
+            let name = e.put(0, name);
+            e.m.write(GuestAddr(OUT), &given).unwrap();
+            assert_eq!(e.call(280, [-100i64 as u64, name, OUT, 0, 0]), 0);
+        }
+        let name = e.put(0, "/tmp/d/f");
+        let other = e.put(1, "/tmp/d/g");
+        let result = match call {
+            76 => e.call(76, [name, rest[0], 0, 0, 0]),
+            86 => e.call(86, [name, other, 0, 0, 0]),
+            _ => e.call(call, [file, rest[0], rest[1], rest[2], 0]),
+        };
+        assert_eq!(result, 0, "call {call}");
+        ["/tmp/d", "/tmp/d/f"].map(|name| {
+            assert_eq!(e.on(4, name, [OUT, 0]), 0);
+            let mut mtime = [0; 8];
+            e.m.read(GuestAddr(OUT + 88), &mut mtime).unwrap();
+            u64::from_le_bytes(mtime) != 2
+        })
+    };
+    let (of_file, of_directory, neither) = ([false, true], [true, false], [false; 2]);
+    assert_eq!(changed(77, [0; 3]), of_file);
+    assert_eq!(changed(76, [0; 3]), neither);
+    assert_eq!(changed(76, [100, 0, 0]), of_file);
+    assert_eq!(changed(76, [100, 0, 0]), neither);
+    for mode in [0, 1, 0, 3] {
+        assert_eq!(changed(285, [mode, 0, 50]), of_file, "mode {mode}");
+    }
+    assert_eq!(changed(285, [0, 0, 50]), of_file);
+    assert_eq!(changed(76, [100, 0, 0]), of_file);
+    assert_eq!(changed(86, [0; 3]), of_directory);
+}

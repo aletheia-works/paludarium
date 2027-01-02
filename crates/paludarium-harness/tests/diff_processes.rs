@@ -597,6 +597,10 @@ mod linux {
             ) {
                 host.measure_cpu_time();
             }
+            // It looks at the standard input that the native run has.
+            if mode == "poll-standard-streams" {
+                host.make_null(paludarium_host::StreamId::Stdin);
+            }
             // Their IPv6 connections take a path by a random hash each.
             if matches!(mode, "veth-answers" | "veth-ipv6-source") {
                 host.vary_random();
@@ -1027,6 +1031,7 @@ mod linux {
         // Only master has unshare's UNSHARE_EMPTY_MNTNS and clone3's
         // CLONE_EMPTY_MNTNS (9d4e752a24f7), which need CAP_SYS_ADMIN.
         empty_mntns => ("empty-mntns", "empty-mntns", root, latest),
+        epoll_ctl_order => ("epoll-ctl-order", "epoll-ctl-order"),
         epoll_tell_calls => ("epoll-tell-calls", "epoll-tell", root),
         epoll_tell_datagrams => ("epoll-tell-datagrams", "epoll-tell", root),
         epoll_tell_neighbours => ("epoll-tell-neighbours", "epoll-tell", root),
@@ -1277,6 +1282,8 @@ mod linux {
         // Linux master sends from an MCTP interface with no address (8af20defc4ed);
         // makes a network namespace (CAP_SYS_ADMIN).
         mctp_no_address => ("mctp-no-address", "mctp-no-address", root, latest),
+        // Mounts a tmpfs in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        modification_times => ("modification-times", "modification-times", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         mount_in_use => ("mount-in-use", "mount-in-use", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
@@ -1336,6 +1343,7 @@ mod linux {
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_wait => ("mqueue-wait", "mqueue", root),
+        mremap_several => ("mremap-several", "mremap-several"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         multicast_groups => ("multicast-groups", "multicast-groups", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
@@ -1418,6 +1426,7 @@ mod linux {
         // A ".." out of a bind mount of a directory that the kernel makes. Mounts
         // in a mount namespace of its own.
         openat2_up => ("openat2-up", "openat2-up", root),
+        own_lock_query => ("own-lock-query", "own-lock-query"),
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount => ("own-mount", "own-mount", root),
         own_mount_calls => ("own-mount-calls", "own-mount-calls", root),
@@ -1489,6 +1498,10 @@ mod linux {
         perf_wakeup => ("perf-wakeup", "perf", root),
         // Hangs terminals up.
         poll_keys => ("poll-keys", "poll-keys", root),
+        // Makes a network namespace with its loopback up (CAP_SYS_ADMIN,
+        // CAP_NET_ADMIN).
+        poll_normal_bits => ("poll-normal-bits", "poll-normal-bits", root),
+        poll_standard_streams => ("poll-standard-streams", "poll-standard-streams"),
         // Asks as other users and mounts file systems.
         proc_access => ("proc-access", "proc-access", root),
         // An ended task's directories are root's.
@@ -1781,6 +1794,8 @@ mod linux {
         processes_long_waits => ("long-waits", "process"),
         // Becomes an unprivileged user, and its checks depend on CAP_SYS_RAWIO.
         processes_low_segment => ("low-segment", "process", root),
+        // Makes an IPC namespace as root.
+        processes_made_file_status => ("made-file-status", "made-file-status", root),
         processes_madvise_advice => ("madvise-advice", "process"),
         processes_madvise_collapse => ("madvise-collapse", "process"),
         processes_madvise_collapse_shmem => ("madvise-collapse-shmem", "process"),
@@ -2075,6 +2090,8 @@ mod linux {
         processes_segment_registers => ("segment-registers", "process"),
         processes_select => ("select", "process"),
         processes_sem => ("sem", "process"),
+        // Changes IDs as root.
+        processes_semaphore_undo_refused => ("semaphore-undo-refused", "semaphore-undo-refused", root),
         processes_seqpacket => ("seqpacket", "process"),
         processes_session => ("session", "process"),
         // Changes IDs as root.
@@ -2090,6 +2107,8 @@ mod linux {
         processes_shm_hugetlb => ("shm-hugetlb", "process"),
         processes_shmem_fault_charge => ("shmem-fault-charge", "process"),
         processes_shmem_populate => ("shmem-populate", "process"),
+        // Makes a network namespace as root.
+        processes_shut_for_reading => ("shut-for-reading", "shut-for-reading", root),
         // Changes IDs as root.
         processes_sigio_owner => ("sigio-owner", "sigio-owner", root),
         processes_signal => ("signal", "process"),
@@ -2240,6 +2259,8 @@ mod linux {
         // Linux master takes SO_RIGHTS_NOTRUNC, which 7.0 refuses
         // (ENOPROTOOPT).
         processes_unix_rights_notrunc => ("unix-rights-notrunc", "process", latest),
+        // Makes network namespaces, and becomes another user.
+        processes_unix_socket_options => ("unix-socket-options", "unix-socket-options", root),
         processes_unix_socketpair => ("unix-socketpair", "process"),
         // Linux master keeps the thread that wrote or made a pair: 7.0 has no
         // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.
@@ -2248,6 +2269,8 @@ mod linux {
         processes_unnamed_names => ("unnamed-names", "unnamed-names", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),
+        // Makes a network namespace as root.
+        processes_urgent_byte_place => ("urgent-byte-place", "urgent-byte-place", root),
         processes_usage => ("usage", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_user_namespaces => ("user-namespaces", "process", root),
@@ -2367,10 +2390,14 @@ mod linux {
         read_write_order => ("read-write-order", "read-write-order", root, latest),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         remount_in_use => ("remount-in-use", "remount-in-use", root),
+        // Becomes another user, and makes a mount namespace.
+        removed_working_directory => ("removed-working-directory", "removed-working-directory", root),
         // Mounts, and becomes another user.
         rename_dots => ("rename-dots", "rename-dots", root),
         // Mounts a tmpfs in a mount namespace of its own, and becomes another user.
         rename_link_order => ("rename-link-order", "rename-link-order", root),
+        // Its root in a directory that is renamed is made by chroot.
+        rename_spelled => ("rename-spelled", "rename-spelled", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);
         // makes a network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         route6_named_device => ("route6-named-device", "route6-named-device", root, latest),
@@ -2379,6 +2406,7 @@ mod linux {
         // A sendfile with nothing to move, to each kind of pipe and file, with
         // what /proc/self/io counts of it.
         sendfile_none => ("sendfile-none", "sendfile-none"),
+        sendfile_other_files => ("sendfile-other-files", "sendfile-other-files"),
         // A sendfile from files with no read to give, to each kind of pipe and
         // file; opens /proc/self/clear_refs to read (root).
         sendfile_special => ("sendfile-special", "sendfile-special", root),
@@ -2392,6 +2420,7 @@ mod linux {
         // Enters user namespaces other processes made (CAP_SYS_ADMIN).
         setns_pidfd_user => ("setns-pidfd-user", "setns-pidfd-user", root),
         setns_user_dumpable => ("setns-user-dumpable", "setns-user-dumpable", root),
+        shared_memory_end => ("shared-memory-end", "shared-memory-end"),
         signalfd_calls => ("signalfd-calls", "signalfd"),
         signalfd_child => ("signalfd-child", "signalfd"),
         signalfd_edges => ("signalfd-edges", "signalfd"),
@@ -2413,6 +2442,7 @@ mod linux {
         sigpending_timers => ("sigpending-timers", "sigpending", root),
         sigreturn_bad_rsp => ("sigreturn-bad-rsp", "sigreturn-bad-rsp"),
         sigreturn_kernel_rip => ("sigreturn-kernel-rip", "sigreturn-kernel-rip"),
+        sigreturn_to_vsyscall => ("sigreturn-to-vsyscall", "sigreturn-to-vsyscall"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         socket_empty_fault => ("socket-empty-fault", "socket-empty-fault", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
@@ -2475,6 +2505,7 @@ mod linux {
         udp_tx_timestamps => ("udp-tx-timestamps", "udp-tx-timestamps", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         umount_links => ("umount-links", "umount-links", root),
+        undone_action => ("undone-action", "undone-action"),
         unwritable_frame => ("unwritable-frame", "unwritable-frame"),
         uring_bind_listen => ("uring-bind-listen", "uring-files"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
@@ -2654,6 +2685,10 @@ mod linux {
         veth_multicast => ("veth-multicast", "veth-multicast", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_neigh => ("veth-neigh", "veth-neigh", root),
+        // Makes network namespaces with a veth pair.
+        veth_over_mtu => ("veth-over-mtu", "veth-over-mtu", root),
+        // Makes network namespaces with a veth pair.
+        veth_over_mtu6 => ("veth-over-mtu6", "veth-over-mtu6", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_path_mtu => ("veth-path-mtu", "veth-path-mtu", root),
         // Only in master has a packet with the don't fragment bit an ID of 0 where it is a
@@ -2684,6 +2719,7 @@ mod linux {
         wait_any => ("wait-any", "process"),
         wait_clone => ("wait-clone", "wait-clone"),
         wait_fault => ("wait-fault", "process"),
+        wait_faults_first => ("wait-faults-first", "wait-faults-first"),
         wait_interrupt => ("wait-interrupt", "process"),
         wait_restart => ("wait-restart", "process"),
         wait_specific => ("wait-specific", "process"),

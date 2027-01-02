@@ -614,22 +614,12 @@ pub(crate) fn complete_ready(limits: &Limits, hub: &crate::events::ReadinessHub)
 /// a waiter to: none for a file without `poll` (a regular file, a
 /// directory), which gives `DEFAULT_POLLMASK`, and for a file of `/proc/sys`
 /// whose table entry has none; two for a FIFO open to read and write and for
-/// a terminal, which wait on a queue for each. A pipe or
-/// socket that is readable is `POLLRDNORM` too, and one that takes a write
-/// `POLLWRNORM`, as Linux's `pipe_poll` and `unix_poll` say.
+/// a terminal, which wait on a queue for each.
 pub(crate) fn polled(file: &Arc<dyn FileHandle>) -> (u32, u32) {
-    let Ok((mut mask, _, _)) = crate::events::poll_file(&**file) else {
+    let Ok((mask, _, _)) = crate::events::poll_file(&**file) else {
         return (DEFAULT_POLLMASK, 0);
     };
     let kind = file.stat().map_or(0, |stat| stat.mode & S_IFMT);
-    if matches!(kind, S_IFIFO | S_IFSOCK) {
-        if mask & POLLIN != 0 {
-            mask |= POLLRDNORM;
-        }
-        if mask & POLLOUT != 0 {
-            mask |= POLLWRNORM;
-        }
-    }
     let queues = if crate::sysctl::never_wakes(&**file) {
         0
     } else if (kind == S_IFIFO && file.flags() & 3 == 2) || kind == S_IFCHR {

@@ -786,6 +786,7 @@ fn a_root_by_its_path_alone_is_what_that_leads_to() {
             assert_eq!(files.root_keeps(), kept, "{what}");
         }
     }
+}
 
 /// Whether a program's set-ID bits and capabilities count is told by the mount
 /// that its path, kept with its start, leads to: by its flags, and by the user

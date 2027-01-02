@@ -420,7 +420,8 @@ const ECONNREFUSED: Errno = Errno(111);
 const EHOSTUNREACH: Errno = Errno(113);
 /// The loopback's MTU, queue length and GSO limits.
 const LO_MTU: u32 = 65536;
-const LO_TXQLEN: u32 = 1000;
+/// The length of the queue of every device here (`DEFAULT_TX_QUEUE_LEN`).
+pub(crate) const TXQLEN: u32 = 1000;
 const GSO_MAX_SEGS: u32 = 65535;
 const GSO_MAX_SIZE: u32 = 65536;
 /// `struct rtnl_link_stats` (24 `__u32`s) and `rtnl_link_stats64` (25
@@ -3897,7 +3898,7 @@ fn link_message(network: &Network, seq: u32, port: u32, flags: u16, mask: u32) -
     if mask & RTEXT_FILTER_NAME_ONLY != 0 {
         return message(RTM_NEWLINK, flags, seq, port, &body);
     }
-    attribute(&mut body, IFLA_TXQLEN, &u32_of(LO_TXQLEN));
+    attribute(&mut body, IFLA_TXQLEN, &u32_of(TXQLEN));
     let operstate = if up { IF_OPER_UNKNOWN } else { IF_OPER_DOWN };
     attribute(&mut body, IFLA_OPERSTATE, &[operstate]);
     attribute(&mut body, IFLA_LINKMODE, &[0]);
@@ -7352,6 +7353,17 @@ pub(crate) fn expire(network: &Network, now: u64) {
     let events = network.expire(now);
     if !events.is_empty() {
         notify(network, told(events, 0, 0, false, false, now), None);
+    }
+}
+/// The MTU of `device`.
+pub(crate) fn mtu(device: &crate::netdev::Device) -> u32 {
+    device.veth.as_ref().map_or(LO_MTU, |veth| veth.mtu)
+}
+/// The type of `device`'s link (`ARPHRD_*`) and its address on it.
+pub(crate) fn hardware_address(device: &crate::netdev::Device) -> (u16, [u8; 6]) {
+    match &device.veth {
+        Some(veth) => (veth::ARPHRD_ETHER, veth.mac),
+        None => (ARPHRD_LOOPBACK, [0; 6]),
     }
 }
 /// Brings `network`'s loopback up or down, as `SIOCSIFFLAGS` does, and

@@ -45,7 +45,6 @@ use crate::sockets::Filtered;
 pub(crate) const SIOCGIFFLAGS: u64 = 0x8913;
 pub(crate) const SIOCSIFFLAGS: u64 = 0x8914;
 pub(crate) const SIOCGIFINDEX: u64 = 0x8933;
-pub(crate) const SIOCGIFNAME: u64 = 0x8910;
 const AF_UNSPEC: u16 = 0;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
@@ -4521,6 +4520,10 @@ impl InetSocket {
     /// Random bytes from the host.
     fn random<const N: usize>(&self) -> [u8; N] {
         random(&*self.host)
+    }
+    /// Whether it is of AF_INET.
+    pub(crate) fn is_v4(&self) -> bool {
+        self.family == Family::V4
     }
     /// The network it was made in.
     pub(crate) fn network(&self) -> &Arc<Network> {

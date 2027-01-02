@@ -1148,6 +1148,9 @@ mod linux {
         inotify_unnamed_handles => ("inotify-unnamed-handles", "inotify"),
         inotify_wait => ("inotify-wait", "inotify"),
         int3 => ("int3", "single-step"),
+        // Makes a network namespace and a pair of devices in it
+        // (CAP_SYS_ADMIN, CAP_NET_ADMIN), then asks as a user.
+        interface_requests => ("interface-requests", "interface-requests", root),
         invalid_clone => ("invalid-clone", "process"),
         invalid_wait => ("invalid-wait", "process"),
         // Writes net.ipv6.auto_flowlabels in a network namespace of its

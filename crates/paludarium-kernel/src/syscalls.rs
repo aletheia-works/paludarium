@@ -5510,78 +5510,9 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         if let Some(result) = crate::mctp::ioctl(c, &file, a[1], a[2]) {
             return result;
         }
-        // SIOCGIFFLAGS, SIOCSIFFLAGS, SIOCGIFINDEX and SIOCGIFNAME of a
-        // socket's network's devices, its loopback and veth ends: a `struct ifreq`
-        // of 40 bytes, read whole and written back, as Linux's `dev_ioctl`
-        // does for a socket of any family. The network is that of the
-        // namespace the socket was made in (`sock_net`), and setting flags
-        // needs CAP_NET_ADMIN in the user namespace that owns it.
-        let unix_network;
-        let network = if let Some(socket) = crate::inet::of(&file) {
-            Some(socket.network())
-        } else if let Some(socket) = crate::netlink::of(&file) {
-            Some(socket.network())
-        } else if let Some(end) = file
-            .as_any()
-            .and_then(|v| v.downcast_ref::<crate::sockets::SocketPairEnd>())
-        {
-            unix_network = end.unix().and_then(|socket| socket.network().cloned());
-            unix_network.as_ref()
-        } else {
-            None
-        };
-        if let Some(network) = network
-            && matches!(
-                a[1],
-                crate::inet::SIOCGIFFLAGS
-                    | crate::inet::SIOCSIFFLAGS
-                    | crate::inet::SIOCGIFINDEX
-                    | crate::inet::SIOCGIFNAME
-            )
-        {
-            const CAP_NET_ADMIN: u64 = 1 << 12;
-            let mut request = [0; 40];
-            c.mem
-                .read(GuestAddr(a[2]), &mut request)
-                .map_err(|_| Errno::EFAULT)?;
-            // SIOCGIFNAME: the name of the interface `ifr_ifindex` names.
-            if a[1] == crate::inet::SIOCGIFNAME {
-                let index =
-                    i32::from_le_bytes([request[16], request[17], request[18], request[19]]);
-                let Some(name) = network.devices().by_index(index).map(|d| d.name.clone()) else {
-                    return Err(Errno(19));
-                };
-                request[..16].fill(0);
-                request[..name.len()].copy_from_slice(&name);
-                c.mem
-                    .write(GuestAddr(a[2]), &request)
-                    .map_err(|_| Errno::EFAULT)?;
-                return Ok(0);
-            }
-            request[15] = 0;
-            let flags = u16::from_le_bytes([request[16], request[17]]);
-            let admin = c
-                .process
-                .credentials
-                .capable_in(CAP_NET_ADMIN, network.owner());
-            let now = c
-                .host
-                .clock(paludarium_host::ClockId::Monotonic)
-                .unwrap_or(0);
-            let value = network.interface(&request[..16], a[1], flags, admin, now)?;
-            match a[1] {
-                crate::inet::SIOCGIFFLAGS => {
-                    request[16..18].copy_from_slice(&(value as u16).to_le_bytes());
-                }
-                crate::inet::SIOCGIFINDEX => {
-                    request[16..20].copy_from_slice(&value.to_le_bytes());
-                }
-                _ => return Ok(0),
-            }
-            c.mem
-                .write(GuestAddr(a[2]), &request)
-                .map_err(|_| Errno::EFAULT)?;
-            return Ok(0);
+        // A socket's that ask of its network's devices.
+        if let Some(result) = crate::ifreq::ioctl(c, &file, a[1], a[2]) {
+            return result;
         }
         // SIOCATMARK: whether a socket's next read is at its out-of-band mark.
         if a[1] == 0x8905 {

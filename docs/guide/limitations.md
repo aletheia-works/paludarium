@@ -3532,7 +3532,10 @@ still follow 7.0 and are moving to master
   (`SIOCSIFMTU` is `ENOTTY`); changing the MTU is being implemented. The
   interface requests that set or delete an address (`SIOCSIFADDR`,
   `SIOCSIFBRDADDR`, `SIOCSIFNETMASK`, `SIOCSIFDSTADDR`, `SIOCDIFADDR`) are
-  `ENOTTY` too: netlink sets the addresses. The first namespace shows `lo` alone too, where Linux
+  `ENOTTY` too: netlink sets the addresses. So are those that set a name, a
+  hardware address, a queue's length or a map, and `SIOCETHTOOL`, and
+  `SIOCSIFFLAGS` takes no address's label (`ENODEV`), by which Linux
+  deletes the address. The first namespace shows `lo` alone too, where Linux
   shows the host's interfaces. Netlink has only `NETLINK_ROUTE`,
   `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC` (`EPROTONOSUPPORT` for the
   rest). Socket diagnostics tell only of AF_UNIX, TCP and UDP sockets:

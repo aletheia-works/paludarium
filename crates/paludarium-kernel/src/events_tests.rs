@@ -10365,6 +10365,156 @@ fn interface_requests_take_unix_and_netlink_sockets() {
     assert_eq!(f.ret(44, [netlink, DATA, len, 0, 0, 0]), len);
     assert_eq!(netlink_replies(&mut f, netlink).len(), 3);
 }
+/// What the interface requests give of `lo` and of `va`, with an address of
+/// a label of its own, on sockets of each family: the bytes they write after
+/// the name, and none of the others, or their error.
+#[test]
+fn interface_requests_tell_of_devices_and_their_addresses() {
+    const ADDRESS: [u64; 4] = [0x8915, 0x8917, 0x8919, 0x891b];
+    let mut f = veth_fixture();
+    let errno = |e: i32| Errno(e).to_syscall_return();
+    let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    // 10.0.0.2/24 to 10.0.0.9, broadcast 10.0.0.255, labelled `va:1`.
+    let mut payload = vec![2, 24, 0, 0];
+    payload.extend_from_slice(&1000u32.to_le_bytes());
+    for (kind, value) in [
+        (1u16, &[10, 0, 0, 9][..]),
+        (2, &[10, 0, 0, 2]),
+        (4, &[10, 0, 0, 255]),
+        (3, b"va:1\0\0\0\0"),
+    ] {
+        payload.extend_from_slice(&(4 + value.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&kind.to_le_bytes());
+        payload.extend_from_slice(value);
+    }
+    let len = netlink_request(&f, DATA, 20, 0x405, 1, &payload);
+    assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+    assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4]);
+    let inet = |ip: [u8; 4]| [&[2, 0, 0, 0][..], &ip, &[0; 8]].concat();
+    let ask = |f: &mut Fixture, fd: u64, name: &str, request: u64, given: Option<[u8; 4]>| {
+        let mut raw = [0xee; 40];
+        raw[..16].fill(0);
+        raw[..name.len()].copy_from_slice(name.as_bytes());
+        if let Some(ip) = given {
+            raw[16..32].copy_from_slice(&inet(ip));
+        }
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        let answer = f.ret(16, [fd, request, DATA + 0x400, 0, 0, 0]);
+        if answer != 0 {
+            return Err(answer as i64);
+        }
+        f.mem.read(GuestAddr(DATA + 0x400), &mut raw).unwrap();
+        assert_eq!(&raw[..name.len()], name.as_bytes());
+        let end = raw.iter().rposition(|&b| b != 0xee).unwrap() + 1;
+        Ok(raw[16..end].to_vec())
+    };
+    for (family, kind) in [(2, 1), (2, 2), (10, 2), (1, 1), (16, 3)] {
+        let fd = f.ret(41, [family, kind, 0, 0, 0, 0]);
+        for (name, request, wanted) in [
+            ("lo", 0x8921, Ok(65_536u32.to_le_bytes().to_vec())),
+            ("va", 0x8921, Ok(1500u32.to_le_bytes().to_vec())),
+            ("va:", 0x8921, Ok(1500u32.to_le_bytes().to_vec())),
+            ("lo", 0x8942, Ok(1000u32.to_le_bytes().to_vec())),
+            ("va:9", 0x8933, Ok(1000u32.to_le_bytes().to_vec())),
+            ("lo:1", 0x8913, Ok(vec![0x49, 0])),
+            ("lo", 0x891d, Ok(vec![0; 4])),
+            ("lo", 0x8970, Ok(vec![0; 21])),
+            ("lo", 0x8927, Ok(vec![4, 3, 0, 0, 0, 0, 0, 0])),
+            ("lo", 0x8929, Err(-22)),
+            ("lo", 0x891f, Err(-25)),
+            ("v", 0x8921, Err(-19)),
+            ("", 0x8927, Err(-19)),
+        ] {
+            let got = ask(&mut f, fd, name, request, None);
+            assert_eq!(got, wanted, "{name} {request:#x} on {family}");
+        }
+        let link = ask(&mut f, fd, "va", 0x8927, None).unwrap();
+        assert_eq!((link[..2].to_vec(), link.len()), (vec![1, 0], 8));
+        // The addresses, which only AF_INET's sockets tell of.
+        let none = [0; 4];
+        for (name, given, answers) in [
+            (
+                "lo",
+                None,
+                Ok([[127, 0, 0, 1], [127, 0, 0, 1], none, [255, 0, 0, 0]]),
+            ),
+            (
+                "va",
+                Some([10, 0, 0, 2]),
+                Ok([[10, 0, 0, 1], [10, 0, 0, 1], none, [255, 255, 255, 0]]),
+            ),
+            (
+                "va:1",
+                None,
+                Ok([
+                    [10, 0, 0, 2],
+                    [10, 0, 0, 9],
+                    [10, 0, 0, 255],
+                    [255, 255, 255, 0],
+                ]),
+            ),
+            ("vb", None, Err(-99)),
+            ("va:2", Some([10, 0, 0, 1]), Err(-99)),
+            ("none", None, Err(-19)),
+        ] {
+            for (i, request) in ADDRESS.into_iter().enumerate() {
+                let wanted = match family {
+                    2 => answers.map(|ips| inet(ips[i])),
+                    _ => Err(-25),
+                };
+                let got = ask(&mut f, fd, name, request, given);
+                assert_eq!(got, wanted, "{name} {request:#x} on {family}");
+            }
+        }
+        // The list, in each room, and without a buffer.
+        let list: Vec<u8> = [
+            ("lo", [127, 0, 0, 1]),
+            ("va", [10, 0, 0, 1]),
+            ("va:1", [10, 0, 0, 2]),
+        ]
+        .iter()
+        .flat_map(|(label, ip)| {
+            let mut entry = label.as_bytes().to_vec();
+            entry.resize(16, 0);
+            entry.extend(inet(*ip));
+            entry.resize(40, 0);
+            entry
+        })
+        .collect();
+        for (room, buffer, taken) in [
+            (400i32, DATA + 0x500, 120),
+            (120, DATA + 0x500, 120),
+            (119, DATA + 0x500, 80),
+            (39, DATA + 0x500, 0),
+            (-1, DATA + 0x500, 0),
+            (0, 0, 120),
+        ] {
+            f.mem.write(GuestAddr(DATA + 0x500), &[0xee; 400]).unwrap();
+            let mut conf = [0; 16];
+            conf[..4].copy_from_slice(&room.to_le_bytes());
+            conf[8..].copy_from_slice(&buffer.to_le_bytes());
+            f.mem.write(GuestAddr(DATA + 0x400), &conf).unwrap();
+            assert_eq!(f.ret(16, [fd, 0x8912, DATA + 0x400, 0, 0, 0]), 0);
+            assert_eq!(read_u32(&f, DATA + 0x400), taken, "room {room}");
+            let mut got = [0; 400];
+            f.mem.read(GuestAddr(DATA + 0x500), &mut got).unwrap();
+            let written = if buffer == 0 { 0 } else { taken as usize };
+            assert_eq!(got[..written], list[..written]);
+            assert!(got[written..].iter().all(|&b| b == 0xee), "room {room}");
+        }
+        assert_eq!(f.ret(16, [fd, 0x8921, 8, 0, 0, 0]), errno(14));
+        assert_eq!(f.ret(16, [fd, 0x8912, 8, 0, 0, 0]), errno(14));
+        // A buffer at the very end of the addresses, with room and without.
+        for (room, answer) in [(40, errno(14)), (0, 0)] {
+            f.mem
+                .write(GuestAddr(DATA + 0x400), &u64::to_le_bytes(room))
+                .unwrap();
+            f.mem.write(GuestAddr(DATA + 0x408), &[0xff; 8]).unwrap();
+            assert_eq!(f.ret(16, [fd, 0x8912, DATA + 0x400, 0, 0, 0]), answer);
+        }
+        assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+    }
+}
 #[test]
 fn a_unix_socket_asks_after_the_loopback_of_the_namespace_it_was_made_in() {
     let mut f = Fixture::new();

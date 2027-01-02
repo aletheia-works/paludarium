@@ -393,10 +393,12 @@ struct State {
     master_flow: Flow,
     /// Echoes not output yet: those of the input the line discipline is
     /// taking now, which a signal character discards, or made while the
-    /// output is stopped (Linux's echo buffer).
-    echoes: Vec<u8>,
-    /// The bytes being put are echoes.
-    echoing: bool,
+    /// output is stopped.
+    echoes: Echoes,
+    /// How much of `output` the master had as the input being taken now
+    /// began: what came since is still on its way, and a signal character
+    /// takes it back (`pty_flush_buffer`).
+    arrived: usize,
     /// The master's input: the slave's output and the echoes.
     output: VecDeque<u8>,
     /// The session it controls and its foreground group, as Linux's
@@ -451,8 +453,9 @@ const SLAVE_OUT: usize = 1;
 const MASTER_IN: usize = 2;
 const MASTER_OUT: usize = 3;
 
+/// Linux's `iscntrl`: its `_ctype` has nothing for 0x80 to 0x9f.
 fn is_control(c: u8) -> bool {
-    c < 0x20 || (0x7f..=0x9f).contains(&c)
+    c < 0x20 || c == 0x7f
 }
 /// Linux's `isalnum` of its Latin-1 `_ctype`.
 fn is_alphanumeric(c: u8) -> bool {
@@ -465,11 +468,63 @@ fn lower(c: u8) -> u8 {
         c
     }
 }
+/// Linux's `toupper`, whose `_ctype` has 0xdf and 0xff for lower case too.
 fn upper(c: u8) -> u8 {
-    if c.is_ascii_lowercase() || ((0xe0..=0xfe).contains(&c) && c != 0xf7) {
+    if c.is_ascii_lowercase() || (c >= 0xdf && c != 0xf7) {
         c - 32
     } else {
         c
+    }
+}
+
+/// Starts an operation in [`Echoes`]: one of the next three, this byte again
+/// for an echo of 0xff itself, or a control character to show as `^X`.
+const ECHO_OP_START: u8 = 0xff;
+/// A byte of a character that took no column.
+const ECHO_OP_MOVE_BACK_COL: u8 = 0x80;
+/// A line starts at the column the output has come to.
+const ECHO_OP_SET_CANON_COL: u8 = 0x81;
+/// Back over a tab; a byte follows.
+const ECHO_OP_ERASE_TAB: u8 = 0x82;
+/// Echoes wait for their end until this many have come.
+const ECHO_COMMIT_WATERMARK: u64 = 256;
+const ECHO_BLOCK: u64 = 256;
+/// This many echoes that cannot go lose their oldest.
+const ECHO_DISCARD_WATERMARK: u64 = BUFFER as u64 - (ECHO_BLOCK + 32);
+
+/// Linux's echo buffer (`echo_buf`): what is echoed is worked out only as it
+/// goes, as the output then is. The counts are of all bytes ever put in.
+#[derive(Default)]
+struct Echoes {
+    ring: Vec<u8>,
+    head: u64,
+    /// As far as they may go (`echo_commit`), and as the last whole echo ends
+    /// (`echo_mark`).
+    commit: u64,
+    mark: u64,
+    tail: u64,
+}
+
+impl Echoes {
+    fn add(&mut self, byte: u8) {
+        self.ring.resize(BUFFER, 0);
+        let at = Self::place(self.head);
+        self.ring[at] = byte;
+        self.head += 1;
+    }
+    fn place(at: u64) -> usize {
+        at as usize % BUFFER
+    }
+    fn byte(&self, at: u64) -> u8 {
+        self.ring.get(Self::place(at)).copied().unwrap_or(0)
+    }
+    /// Whether the committed ones end at `at`, as Linux tells: a whole buffer
+    /// of them is none.
+    fn end_at(&self, at: u64) -> bool {
+        Self::place(self.commit) == Self::place(at)
+    }
+    fn clear(&mut self) {
+        (self.head, self.commit, self.mark, self.tail) = (0, 0, 0, 0);
     }
 }
 
@@ -495,8 +550,8 @@ impl State {
             canon_column: 0,
             flow: Flow::default(),
             master_flow: Flow::default(),
-            echoes: Vec::new(),
-            echoing: false,
+            echoes: Echoes::default(),
+            arrived: 0,
             output: VecDeque::new(),
             session: None,
             pgrp: None,
@@ -637,21 +692,125 @@ impl State {
     // The slave's output, as `do_output_char` and the echoes put it.
 
     fn put(&mut self, bytes: &[u8]) {
-        if self.echoing {
-            self.echoes.extend_from_slice(bytes);
-        } else {
-            self.output.extend(bytes);
-            self.edge(MASTER_IN);
-            self.kill_fasync(MASTER, Reason::In);
+        self.output.extend(bytes);
+        self.edge(MASTER_IN);
+        self.kill_fasync(MASTER, Reason::In);
+    }
+    /// `pty_write_room`: none while the output is stopped.
+    fn output_room(&self) -> usize {
+        if self.flow.stopped {
+            return 0;
+        }
+        OUTPUT_LIMIT.saturating_sub(self.output.len())
+    }
+    /// `n_tty_process_echo_ops`: the operation at `tail` of the echoes, and
+    /// how long it is; `Some(0)` where there is no room for it, and `None`
+    /// where not all of it is committed.
+    fn echo_operation(&mut self, tail: u64) -> Option<u64> {
+        if self.echoes.end_at(tail + 1) {
+            return None;
+        }
+        let room = self.output_room();
+        match self.echoes.byte(tail + 1) {
+            ECHO_OP_ERASE_TAB => {
+                if self.echoes.end_at(tail + 2) {
+                    return None;
+                }
+                let mut columns = usize::from(self.echoes.byte(tail + 2));
+                // Not after a tab: from where the line starts.
+                if columns & 0x80 == 0 {
+                    columns += self.canon_column;
+                }
+                let back = 8 - (columns & 7);
+                if back > room {
+                    return Some(0);
+                }
+                for _ in 0..back {
+                    self.put(b"\x08");
+                    self.column = self.column.saturating_sub(1);
+                }
+                return Some(3);
+            }
+            ECHO_OP_SET_CANON_COL => self.canon_column = self.column,
+            ECHO_OP_MOVE_BACK_COL => self.column = self.column.saturating_sub(1),
+            ECHO_OP_START => {
+                if room == 0 {
+                    return Some(0);
+                }
+                self.put(&[ECHO_OP_START]);
+                self.column += 1;
+            }
+            control => {
+                if room < 2 {
+                    return Some(0);
+                }
+                self.put(&[b'^', control ^ 0o100]);
+                self.column += 2;
+            }
+        }
+        Some(2)
+    }
+    /// `__process_echoes`: the committed echoes go as far as there is room.
+    /// Those left lose their oldest once the buffer is nearly full.
+    fn go_echoes(&mut self) {
+        let mut tail = self.echoes.tail;
+        while !self.echoes.end_at(tail) {
+            let c = self.echoes.byte(tail);
+            let took = if c == ECHO_OP_START {
+                match self.echo_operation(tail) {
+                    Some(took) => took,
+                    None => {
+                        self.echoes.tail = tail;
+                        return;
+                    }
+                }
+            } else if self.output_flag(OPOST) {
+                u64::from(self.output_char(c, self.output_room()))
+            } else if self.output_room() > 0 {
+                self.put(&[c]);
+                1
+            } else {
+                0
+            };
+            if took == 0 {
+                break;
+            }
+            tail += took;
+        }
+        while self.echoes.commit.saturating_sub(tail) >= ECHO_DISCARD_WATERMARK {
+            tail += match self.echoes.byte(tail) {
+                ECHO_OP_START if self.echoes.byte(tail + 1) == ECHO_OP_ERASE_TAB => 3,
+                ECHO_OP_START => 2,
+                _ => 1,
+            };
+        }
+        self.echoes.tail = tail;
+    }
+    /// `commit_echoes`: an echo is whole. They go only once many wait.
+    fn commit_echoes(&mut self) {
+        let Echoes {
+            head, commit, tail, ..
+        } = self.echoes;
+        self.echoes.mark = head;
+        let (new, old) = (head - tail, commit.saturating_sub(tail));
+        if new < ECHO_COMMIT_WATERMARK || new % ECHO_BLOCK > old % ECHO_BLOCK {
+            return;
+        }
+        self.echoes.commit = head;
+        self.go_echoes();
+    }
+    /// `process_echoes`: the whole echoes go.
+    fn process_echoes(&mut self) {
+        if self.echoes.mark != self.echoes.tail {
+            self.echoes.commit = self.echoes.mark;
+            self.go_echoes();
         }
     }
-    /// `flush_echoes`: the echoes go out, unless the output is stopped.
+    /// `flush_echoes`, after input: all go.
     fn flush_echoes(&mut self) {
-        if !self.flow.stopped && !self.echoes.is_empty() {
-            let echoes = std::mem::take(&mut self.echoes);
-            self.output.extend(echoes);
-            self.edge(MASTER_IN);
-            self.kill_fasync(MASTER, Reason::In);
+        if self.local(ECHO | ECHONL) && self.echoes.commit != self.echoes.head {
+            self.echoes.commit = self.echoes.head;
+            self.go_echoes();
         }
     }
     /// Linux's `do_output_char` with `room` bytes free: false when it does
@@ -719,10 +878,10 @@ impl State {
     }
     /// What the slave writes, as far as it fits: the bytes taken.
     fn write_output(&mut self, bytes: &[u8]) -> usize {
+        self.process_echoes();
         if self.flow.stopped {
             return 0;
         }
-        self.flush_echoes();
         if !self.output_flag(OPOST) {
             let count = bytes
                 .len()
@@ -742,25 +901,25 @@ impl State {
     }
     /// An echo of a byte as it is (`echo_char_raw`).
     fn echo_raw(&mut self, c: u8) {
-        self.echoing = true;
-        if self.output_flag(OPOST) {
-            self.output_char(c, usize::MAX);
-        } else {
-            self.put(&[c]);
+        if c == ECHO_OP_START {
+            self.echoes.add(ECHO_OP_START);
         }
-        self.echoing = false;
+        self.echoes.add(c);
     }
     /// `echo_char`: with `ECHOCTL`, a control character other than a tab
     /// as `^X`.
     fn echo_char(&mut self, c: u8) {
         if self.local(ECHOCTL) && is_control(c) && c != b'\t' {
-            self.echoing = true;
-            self.put(&[b'^', c ^ 0o100]);
-            self.echoing = false;
-            self.column += 2;
+            self.echoes.add(ECHO_OP_START);
+            self.echoes.add(c);
         } else {
             self.echo_raw(c);
         }
+    }
+    /// One of the echoes' operations.
+    fn echo_op(&mut self, operation: u8) {
+        self.echoes.add(ECHO_OP_START);
+        self.echoes.add(operation);
     }
     fn finish_erasing(&mut self) {
         if self.erasing {
@@ -771,22 +930,15 @@ impl State {
     /// `echo_set_canon_col` for the first character of a line.
     fn line_column(&mut self) {
         if self.canon_head == self.head {
-            self.canon_column = self.column;
+            self.echo_op(ECHO_OP_SET_CANON_COL);
         }
     }
-    /// `ECHO_OP_ERASE_TAB`: back over the columns a tab took.
+    /// `echo_erase_tab`: back over the columns a tab took.
     fn erase_tab(&mut self, columns: usize, after_tab: bool) {
-        let columns = if after_tab {
-            columns
-        } else {
-            columns + self.canon_column
-        };
-        self.echoing = true;
-        for _ in 0..8 - (columns & 7) {
-            self.put(b"\x08");
-            self.column = self.column.saturating_sub(1);
-        }
-        self.echoing = false;
+        self.echo_op(ECHO_OP_ERASE_TAB);
+        let columns = (columns & 7) as u8;
+        self.echoes
+            .add(if after_tab { columns | 0x80 } else { columns });
     }
 
     // The line discipline's input.
@@ -806,7 +958,6 @@ impl State {
         self.canon_head = 0;
         self.pushed = false;
         self.erasing = false;
-        self.lnext = false;
     }
     /// Takes the pending input while the buffer has room, as Linux's
     /// `n_tty_receive_buf_common`: a canonical line that fills it keeps
@@ -816,12 +967,19 @@ impl State {
             return;
         }
         let before = self.pending.len();
+        self.arrived = self.output.len();
         while let Some(&c) = self.pending.front() {
-            if self.read.len() >= BUFFER - 1 {
+            // With `PARMRK` a byte may take three, so there is room for a
+            // third as many.
+            let mut room = BUFFER.saturating_sub(self.read.len());
+            if self.input(PARMRK) {
+                room = room.div_ceil(3);
+            }
+            if room <= 1 {
                 if !(self.canonical() && self.canon_head == self.tail) {
                     break;
                 }
-                if self.read.len() >= BUFFER {
+                if room == 0 {
                     self.read.pop_back();
                     self.head -= 1;
                 }
@@ -830,10 +988,10 @@ impl State {
             self.receive_char(c, signals);
         }
         if self.pending.len() != before {
+            self.flush_echoes();
             self.edge(MASTER_OUT);
             self.received();
         }
-        self.flush_echoes();
     }
     /// Whether the line discipline looks at characters at all, rather than
     /// taking them as they come (`ldata->raw`).
@@ -858,19 +1016,25 @@ impl State {
             || (self.local(ISIG) && (is(VINTR) || is(VQUIT) || is(VSUSP)))
     }
     fn receive_char(&mut self, mut c: u8, signals: &mut Signals) {
-        if !self.cooked() {
+        let lowered = self.input(IUCLC) && self.local(IEXTEN);
+        // Something else edits the lines (`EXTPROC`): at most these two are
+        // done here (`preops`).
+        let external = self.local(EXTPROC);
+        if !self.cooked() || external && !self.input(ISTRIP) && !lowered {
             self.queue(c, false);
             return;
         }
         if self.input(ISTRIP) {
             c &= 0x7f;
         }
-        if self.input(IUCLC) && self.local(IEXTEN) {
+        if lowered {
             c = lower(c);
         }
         if self.lnext {
             self.lnext = false;
             self.receive_plain(c);
+        } else if external {
+            self.queue(c, false);
         } else if self.special(c) {
             self.receive_special(c, signals);
         } else {
@@ -881,11 +1045,13 @@ impl State {
     fn receive_plain(&mut self, c: u8) {
         if self.flow.stopped && !self.flow.tco && self.input(IXON) && self.input(IXANY) {
             self.start();
+            self.process_echoes();
         }
         if self.local(ECHO) {
             self.finish_erasing();
             self.line_column();
             self.echo_char(c);
+            self.commit_echoes();
         }
         if c == 0xff && self.input(PARMRK) {
             self.queue(c, false);
@@ -898,6 +1064,7 @@ impl State {
         if self.input(IXON) && (is(self, VSTART) || is(self, VSTOP)) {
             if is(self, VSTART) {
                 self.start();
+                self.process_echoes();
             } else {
                 self.stop();
             }
@@ -913,6 +1080,7 @@ impl State {
         }
         if self.flow.stopped && !self.flow.tco && self.input(IXON) && self.input(IXANY) {
             self.start();
+            self.process_echoes();
         }
         if c == b'\r' {
             if self.input(IGNCR) {
@@ -928,6 +1096,7 @@ impl State {
             let is = |state: &Self, index: usize| state.cc(index) == c;
             if is(self, VERASE) || is(self, VKILL) || (is(self, VWERASE) && self.local(IEXTEN)) {
                 self.eraser(c);
+                self.commit_echoes();
                 return;
             }
             if is(self, VLNEXT) && self.local(IEXTEN) {
@@ -937,6 +1106,7 @@ impl State {
                     if self.local(ECHOCTL) {
                         self.echo_raw(b'^');
                         self.echo_raw(8);
+                        self.commit_echoes();
                     }
                 }
                 return;
@@ -954,11 +1124,13 @@ impl State {
                 for byte in line {
                     self.echo_char(byte);
                 }
+                self.commit_echoes();
                 return;
             }
             if c == b'\n' {
                 if self.local(ECHO) || self.local(ECHONL) {
                     self.echo_raw(b'\n');
+                    self.commit_echoes();
                 }
                 self.end_line(c);
                 return;
@@ -971,6 +1143,7 @@ impl State {
                 if self.local(ECHO) {
                     self.line_column();
                     self.echo_char(c);
+                    self.commit_echoes();
                 }
                 if c == 0xff && self.input(PARMRK) {
                     self.queue(c, false);
@@ -987,6 +1160,7 @@ impl State {
                 self.line_column();
                 self.echo_char(c);
             }
+            self.commit_echoes();
         }
         if c == 0xff && self.input(PARMRK) {
             self.queue(c, false);
@@ -1008,6 +1182,7 @@ impl State {
         }
         if !self.local(NOFLSH) {
             self.echoes.clear();
+            self.output.truncate(self.arrived);
             self.reset();
             self.packet_event(TIOCPKT_FLUSHWRITE | TIOCPKT_FLUSHREAD, 0);
         }
@@ -1016,6 +1191,9 @@ impl State {
         }
         if self.local(ECHO) {
             self.echo_char(c);
+            self.commit_echoes();
+        } else {
+            self.process_echoes();
         }
     }
     /// Notes `set` (clearing `clear`) for a master in packet mode, which
@@ -1039,14 +1217,13 @@ impl State {
             self.packet_event(TIOCPKT_STOP, TIOCPKT_START);
         }
     }
-    /// `start_tty`: the held echoes go out.
+    /// `start_tty`. The echoes held go where its callers have them go.
     fn start(&mut self) {
         if !self.flow.stopped || self.flow.tco {
             return;
         }
         self.flow.stopped = false;
         self.packet_event(TIOCPKT_START, TIOCPKT_STOP);
-        self.flush_echoes();
         self.edge(SLAVE_OUT);
         self.wakeup(SLAVE);
     }
@@ -1124,7 +1301,7 @@ impl State {
                     self.echo_char(ch);
                     for &byte in &erased[1..] {
                         self.echo_raw(byte);
-                        self.column = self.column.saturating_sub(1);
+                        self.echo_op(ECHO_OP_MOVE_BACK_COL);
                     }
                 } else if kind == Kind::Erase && !self.local(ECHOE) {
                     self.echo_char(self.cc(VERASE));
@@ -1266,7 +1443,7 @@ impl State {
             for cell in &mut self.read {
                 cell.end = false;
             }
-            if !self.canonical() || self.read.is_empty() {
+            if !self.local(ICANON) || self.read.is_empty() {
                 self.canon_head = self.tail;
                 self.pushed = false;
             } else {
@@ -1284,6 +1461,7 @@ impl State {
         self.edge_all(SLAVE_IN);
         if !self.input(IXON) && old.iflag & IXON != 0 && !self.flow.tco {
             self.start();
+            self.process_echoes();
         }
     }
 }
@@ -1722,6 +1900,7 @@ impl Terminal {
             state.hangups += 1;
             let released = Self::drop_fasync(&mut state, SLAVE);
             state.reset();
+            state.lnext = false;
             state.echoes.clear();
             state.ldisc_down = true;
             state.termios = Termios::SLAVE;
@@ -2976,15 +3155,22 @@ fn terminal_ioctl(
                             state.cc(index)
                         };
                         if ch != 0 {
-                            if master {
-                                state.pending.push_back(ch);
-                                state.receive(&mut signals);
-                            } else {
-                                state.output.push_back(ch);
-                                state.edge(MASTER_IN);
-                                state.kill_fasync(MASTER, Reason::In);
+                            // `tty_send_xchar`: a stopped side starts for it,
+                            // unless TCOOFF stopped it: then it does not go.
+                            if !master {
+                                let stopped = state.flow.stopped;
+                                state.start();
+                                if !state.flow.stopped {
+                                    state.put(&[ch]);
+                                    if stopped {
+                                        state.stop();
+                                    }
+                                }
                                 // It is a write of the slave's own.
                                 state.edge(SLAVE_OUT);
+                            } else if !state.master_flow.stopped {
+                                state.pending.push_back(ch);
+                                state.receive(&mut signals);
                             }
                         }
                     }
@@ -3062,6 +3248,7 @@ fn terminal_ioctl(
                     state.edge(MASTER_IN);
                     state.kill_fasync(MASTER, Reason::In);
                 } else {
+                    state.arrived = state.output.len();
                     state.receive_char(byte[0], &mut signals);
                     state.received();
                     state.flush_echoes();
@@ -3319,6 +3506,71 @@ mod tests {
         let mut out = [0; 64];
         let n = state.read_line(&mut out);
         out[..n].to_vec()
+    }
+
+    /// The echoes that a stopped output holds go as it starts by `^Q`, but
+    /// by `TCOON` only with what comes next, in the output modes of then, and
+    /// too many lose the oldest (`terminal-echoes.c`).
+    #[test]
+    fn echoes_are_worked_out_as_they_go() {
+        let mut state = state();
+        (state.termios.iflag, state.termios.lflag) = (IXON, ECHO);
+        type_in(&mut state, b"\x13ab");
+        assert!(echoed(&mut state).is_empty());
+        type_in(&mut state, b"\x11");
+        assert_eq!(echoed(&mut state), b"ab");
+        state.flow.tco = true;
+        state.stop();
+        type_in(&mut state, b"ab\n");
+        state.termios.oflag |= OLCUC;
+        state.flow.tco = false;
+        state.start();
+        assert!(echoed(&mut state).is_empty());
+        assert_eq!(state.write_output(b"c"), 1);
+        assert_eq!(echoed(&mut state), b"AB\r\nC");
+        // 4200 echoes: those of each 256 more are tried, and the oldest go.
+        state.stop();
+        for letter in b'a'..=b'u' {
+            type_in(&mut state, &[letter; 200]);
+            assert_eq!(state.read_raw(&mut [0; 200]), 200);
+        }
+        state.start();
+        state.process_echoes();
+        let all = echoed(&mut state);
+        assert_eq!((all.len(), all[0], all[all.len() - 1]), (3807, b'B', b'U'));
+    }
+    /// A signal character takes back the echoes of the same input that are
+    /// on their way to the master, however many they are.
+    #[test]
+    fn a_signal_character_takes_back_what_is_on_its_way() {
+        let mut state = state();
+        type_in(&mut state, b"before");
+        let input = [&[b'a'; 1000][..], b"\x03b"].concat();
+        type_in(&mut state, &input);
+        assert_eq!(echoed(&mut state), b"before^Cb");
+    }
+    /// With `EXTPROC` the input comes as it is, but for `ISTRIP` and `IUCLC`,
+    /// and is not echoed; `PARMRK` leaves room for a third as many bytes.
+    #[test]
+    fn input_processed_elsewhere_comes_as_it_is() {
+        for (input, expected) in [
+            (ICRNL | IXON | PARMRK, *b"A\x03\x13\r\xff\xe1"),
+            (ICRNL | ISTRIP, *b"A\x03\x13\r\x7fa"),
+            (IUCLC, *b"a\x03\x13\r\xff\xe1"),
+        ] {
+            let mut state = state();
+            state.termios.iflag = input;
+            state.termios.lflag |= EXTPROC;
+            type_in(&mut state, b"A\x03\x13\r\xff\xe1");
+            assert!(echoed(&mut state).is_empty());
+            let mut out = [0; 6];
+            assert_eq!(state.read_raw(&mut out), 6);
+            assert_eq!(out, expected);
+        }
+        let mut state = state();
+        (state.termios.iflag, state.termios.lflag) = (PARMRK, 0);
+        type_in(&mut state, &[b'a'; 5000]);
+        assert_eq!(state.read.len(), BUFFER - 3);
     }
 
     #[test]

@@ -6828,6 +6828,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     読みます。スレーブの行規則は、カノニカルモードの行を編集し（`VERASE`、`VWERASE`、
     `VKILL`、`VLNEXT`、`VREPRINT`、`VEOF`、`VEOL`、`VEOL2`）、`ECHO`、`ECHOE`、
     `ECHOK`、`ECHOKE`、`ECHONL`、`ECHOCTL`、`ECHOPRT` のとおりにエコーします。
+    エコーは 4096 バイトのバッファで待ち、出るときの出力モードで形が決まります
+    （`echo_buf`）。止めた出力が持っていたエコーは、`^Q` ではすぐに、`TCOON` では次の
+    入力か書き込みのときに出て、多すぎれば古いものから失われます。`EXTPROC` があれば、
+    `ISTRIP` と `IUCLC` のほかは、入力は来たまま渡します。
     非カノニカルモードでは `VMIN`（64 を超えるときは、Linux のバッファと同じ 64 バイトがそろえば戻ります）と
     `VTIME` のとおりに読みます。入力（`ICRNL`、
     `INLCR`、`IGNCR`、`ISTRIP`、`IUCLC`）と出力（`OPOST`、`ONLCR`、`OCRNL`、

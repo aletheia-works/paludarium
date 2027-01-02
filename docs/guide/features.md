@@ -8163,7 +8163,12 @@ kernel.
     the master reads. The slave's line discipline edits a canonical line
     (`VERASE`, `VWERASE`, `VKILL`, `VLNEXT`, `VREPRINT`, `VEOF`, `VEOL`,
     `VEOL2`) and echoes as `ECHO`, `ECHOE`, `ECHOK`, `ECHOKE`, `ECHONL`,
-    `ECHOCTL` and `ECHOPRT` say; reads in non-canonical mode as `VMIN`
+    `ECHOCTL` and `ECHOPRT` say. The echoes wait in a buffer of 4096 bytes
+    and are worked out as they go, by the output modes of then (`echo_buf`):
+    those that a stopped output holds go at once with `^Q`, with the next
+    input or write after `TCOON`, and too many lose the oldest. With `EXTPROC`
+    the input comes as it is, but for `ISTRIP` and `IUCLC`. It reads in
+    non-canonical mode as `VMIN`
     (with one over 64, a read returns once it has 64 bytes, as many as
     Linux's buffer holds) and
     `VTIME` say; converts input (`ICRNL`, `INLCR`, `IGNCR`, `ISTRIP`,

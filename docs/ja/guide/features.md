@@ -798,15 +798,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `poll` は、どれかの記述子が準備できるか、ミリ秒のタイムアウトが過ぎるか（負の値なら
   過ぎません）、シグナルが届くまで（そのとき準備のできた記述子がなければ `EINTR`）待ちます。配列を読むのは最初の 1 度だけなので、その間に
   ほかのスレッドが書きかえても何も変わりません（`do_sys_poll`）。
-  ホストの標準入力は、Linux の端末やパイプと同じく、読むバイトがあるときか、入力が
+  ホストの標準入力は、パイプ、ソケット、端末なら、読むバイトがあるときか、入力が
   終わったとき（WebAssembly では `Guest.stdin` を閉じたとき、Unix のホストでは記述子が
-  終わったとき）だけ読めるとします。終わったときは切断（`POLLHUP`）も示し、`read` は
+  終わったとき）だけ読めるとします。終わったときは切断（`POLLHUP`）を示し、`read` は
   0 を返します。読むものがない `read` はカーネルの中で待つので、Linux と同じく、
   シグナルが来ると `EINTR` で終わり、`SA_RESTART` なら始め直します。
   `poll` と `ppoll` が受け取る記述子の数は、`RLIMIT_NOFILE` のソフトリミットまでです（超えると `EINVAL`）。
   `poll`・`ppoll`・`select`・`pselect6` と、標準入力を監視できる `epoll`
   は、どれもそう見ます。それを見分けられないホスト（Windows）では、いつも読めると
-  します。出力はいつも書けます。パイプの読み出し側は、読まれていないデータがあるときだけ読めるとし、書き手が
+  します。出力は、ホスト側の読み手が遅れていない限り書けます。普通のファイルや `/dev/null` の標準ストリームは、
+  そのファイルとしてポーリングします。パイプの読み出し側は、読まれていないデータがあるときだけ読めるとし、書き手が
   いなくなると切断だけを示します。Linux の `pipe_poll` と同じです。
   自身のポーリングを持たないファイル（普通のファイル、ディレクトリ、`/dev/null`、`/dev/zero`、
   `/dev/full`、`/dev/urandom`、プロセスの `/proc` のディレクトリのファイル）は `POLLIN`、
@@ -1351,6 +1352,28 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   するには最初のユーザー名前空間での `CAP_NET_ADMIN` が要り、なければ `EACCES` です。負の
   `SO_BUSY_POLL` は `EINVAL` です。
 
+- Linux で AF_UNIX のソケットには何もしないオプションは、覚えておいてそのまま返します。
+  `SO_RXQ_OVFL`、`SO_WIFI_STATUS`、`SO_NOFCS`、`SO_RCVMARK`、`SO_RCVPRIORITY`、
+  `SO_MAX_PACING_RATE`、`SO_TXTIME`、`SO_BINDTODEVICE`、`SO_BINDTOIFINDEX`、
+  `SO_PREFER_BUSY_POLL` と `SO_BUF_LOCK` です。`SO_BUF_LOCK` は、`SO_SNDBUF` か
+  `SO_RCVBUF` で大きさを決めたときにも有効になります。`SO_BUSY_POLL_BUDGET` と
+  `SO_CNX_ADVICE` は受け付けますが、読み出せません（`ENOPROTOOPT`）。
+  `SO_PREFER_BUSY_POLL` を有効にすることと `SO_BUSY_POLL_BUDGET` を上げることには、
+  インターネットのソケットでも、最初のユーザー名前空間での `CAP_NET_ADMIN` が要ります。
+  `SO_TXTIME` に単調時計でない時計を使うには、ソケットのネットワーク名前空間に対する
+  `CAP_NET_ADMIN` が、すでにデバイスに結び付いたソケットを結び付け直すには `CAP_NET_RAW` が
+  要ります（なければ `EPERM`）。`SO_SELECT_ERR_QUEUE` を有効にすると、データグラムと
+  パケットのソケットのエラーは `POLLPRI` にもなります。Linux が TCP にだけ許すものは
+  断ります。`SO_ZEROCOPY`、`SO_TXREHASH`、`SO_RESERVE_MEM` は `EOPNOTSUPP`、
+  `SO_DEVMEM_DONTNEED` は `EBADF` です。`SO_REUSEPORT` の組のプログラムは、確かめたうえで
+  断ります（`EINVAL`）。このソケットはどの組にも入らないからです。
+
+- AF_UNIX のソケットの `SO_PEERNAME` は `getpeername` と同じアドレスを返し、それより広い
+  場所は受け付けません（`EINVAL`）。`SO_PEERGROUPS` は、相手のプロセスが待ち受け、接続、
+  または組の作成をしたときの補助グループを返します（相手がなければ `ENODATA`、場所が
+  足りなければ必要な長さとともに `ERANGE`）。`SO_MEMINFO` は、`ss` が示すのと同じ、メモリーの
+  大きさと使用量を、`SO_INCOMING_NAPI_ID` は 0 を返します。
+
 - `SO_RCVTIMEO` と `SO_SNDTIMEO`（と `_NEW` の形）は、Linux と同じく、そのソケットでの
   `recv`、`read`、`send`、`write` が待つ時間を限ります。限りを過ぎると `EAGAIN`、または
   そこまでに動かした分を返し、`MSG_WAITALL` もそこで止まります。0 の `timeval` は
@@ -1634,9 +1657,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   動かしても `fork` した相手と共有したままです。共有の匿名メモリと System V の共有メモリの
   大きさは作ったときのままで、それより先まで広げたマッピングや、`remap_file_pages` で
   先を映したマッピングは、そこで `SIGBUS` になります。ファイルのマッピングは、ファイルの
-  続きの上へ広げられ、そのページは初めて触れたときに読み込みます。また、複数の
-  マッピングにまたがる範囲を
-  `MREMAP_FIXED` で動かすと、`EFAULT` になります（最近の Linux は動かせます）。
+  続きの上へ広げられ、そのページは初めて触れたときに読み込みます。
+  `MREMAP_FIXED` で長さを変えずに動かすときは、複数のマッピングにまたがる範囲も
+  まとめて動かせます（Linux 6.17）。互いの間隔はそのままで、移った先でその間にあったものは
+  残ります。マッピングのない所から始まる範囲は `EFAULT` です。`userfaultfd` に登録した
+  マッピングと、`io_uring` のリング、BPF マップのマッピングが混じるときも `EFAULT`、
+  `mseal` で封じたマッピングが混じると `EPERM` で、それより前のものは移ったあとです。
   AIO、`io_uring`、perf イベントのリングは固定のマッピング（`VM_DONTEXPAND`）で、広げられず
   （`EFAULT`）、動かして元を残すこともできません（`MREMAP_DONTUNMAP`、`EINVAL`）。
   AIO のリングは、Linux master の `aio_ring_mremap` と同じく丸ごとでなければ動かせず

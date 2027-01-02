@@ -27,7 +27,7 @@ const TCP_DELACK_MAX_US: u64 = 46;
 
 /// The values kept, which a connection takes from its listener.
 #[derive(Clone, Copy)]
-pub(super) struct Kept {
+pub(crate) struct Kept {
     debug: bool,
     wifi_status: bool,
     no_fcs: bool,
@@ -66,7 +66,7 @@ impl Default for Kept {
 
 /// Whether `name` of `level` is an option kept here, of a TCP socket or
 /// (`tcp` false) a UDP one.
-pub(super) fn is_kept(level: u64, name: u64, tcp: bool) -> bool {
+pub(crate) fn is_kept(level: u64, name: u64, tcp: bool) -> bool {
     match level {
         0 => name == IP_PASSSEC,
         1 => matches!(
@@ -113,8 +113,8 @@ fn whole_ms(value: i32) -> Result<i32, Errno> {
 }
 impl Kept {
     /// Sets one that [`is_kept`] to `value`, for a thread with
-    /// `CAP_NET_ADMIN` over the socket's network where `admin`.
-    pub(super) fn set(
+    /// `CAP_NET_ADMIN` in the first user namespace where `admin`.
+    pub(crate) fn set(
         &mut self,
         (level, name): (u64, u64),
         value: i32,
@@ -162,7 +162,7 @@ impl Kept {
         Ok(())
     }
     /// What `getsockopt` gives of one that [`is_kept`].
-    pub(super) fn get(&self, (level, name): (u64, u64), tcp: bool) -> Result<i32, Errno> {
+    pub(crate) fn get(&self, (level, name): (u64, u64), tcp: bool) -> Result<i32, Errno> {
         Ok(match (level, name) {
             (0, IP_PASSSEC) => self.pass_security.into(),
             (1, SO_DEBUG) => self.debug.into(),

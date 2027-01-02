@@ -1312,10 +1312,10 @@ impl Files {
             };
             let mut moves = Vec::new();
             for (from, to, at, places) in &names {
-                let mut shown = Vec::new();
+                let first = moves.len();
                 if let (Some(at), Some((place, to))) = (at, places) {
                     let showings = namespaced.showings(place, to).into_iter();
-                    shown.extend(showings.map(|showing| Move {
+                    moves.extend(showings.map(|showing| Move {
                         // There, or under a mount on it, which goes along.
                         visible: key(&*theirs, &showing.path).as_ref() == Some(at)
                             || (namespaced.place_of(&showing.path)).is_ok_and(|p| p.is(place)),
@@ -1324,8 +1324,11 @@ impl Files {
                         mounts: Some(showing.mounts),
                     }));
                 }
+                // By the text of the names where they tell no place. The new one
+                // may be spelled with `..`, `.` or a link in it, so what the
+                // mounts show comes first.
                 if Arc::ptr_eq(namespaced.table(), ours.table())
-                    && !shown.iter().any(|shown| **from == shown.from)
+                    && !moves[first..].iter().any(|shown| **from == shown.from)
                 {
                     moves.push(Move {
                         from: from.to_vec(),
@@ -1334,7 +1337,6 @@ impl Files {
                         visible: true,
                     });
                 }
-                moves.append(&mut shown);
             }
             // Those that move one of them, or where another mount shows the
             // root of a mount one of them left.
@@ -3963,12 +3965,21 @@ fn relative_through_magic_links(c: &Context<'_>, raw: &[u8], p: Route) -> Result
             false => p,
         });
     }
-    // One that a mount of the kernel's files led to is not the text itself. One with
-    // a dot before a link, or from a root of its own, was taken through no link yet.
-    if raw.first() == Some(&b'/') && p == *raw && dotted == p && c.files.root() == b"/" {
-        return Ok(p);
+    // One that a mount of the kernel's files led to is not the text itself.
+    if raw.first() == Some(&b'/') && p == *raw && c.files.root() == b"/" {
+        // It was taken through its links as it was read, but for one with a dot
+        // before a link.
+        return Ok(past_dots(c, &p, dotted)?.unwrap_or(p));
     }
     through_links_of(c, dotted)
+}
+/// Where `p`, which its dots lead to `dotted` in `/proc` or `/dev`, goes on once a
+/// link after them leads out: none where no link does, or there are no dots.
+fn past_dots(c: &Context<'_>, p: &Route, dotted: Route) -> Result<Option<Route>, Errno> {
+    if dotted == *p {
+        return Ok(None);
+    }
+    led_past(c, &dotted)
 }
 /// Where the last link of `p` leads when that is past a magic link of a
 /// `/proc` that a mount shows at another place (`/tmp/proc/self/fd/3/f`):
@@ -4175,7 +4186,7 @@ fn parent_named_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Route
     }
     // An absolute way was taken through its links as it was read; where it goes
     // on from a link of a mounted `/proc`, those after that are still to go.
-    if !relative && p == named && named == raw && dotted == p {
+    if !relative && p == named && named == raw && past_dots(c, &p, dotted.clone())?.is_none() {
         return Ok(p);
     }
     // The caller asks whether the mounts let those links be followed.
@@ -14861,18 +14872,28 @@ impl FileHandle for StandardFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
-    /// For epoll: standard input is readable as `poll` finds it, and hung
-    /// up as well at its end; the output streams are writable. A host stream
-    /// has no generation of its own, so the input's counts each time it
-    /// becomes ready, and an edge-triggered interest sees that.
+    /// A regular file, a directory or a device such as `/dev/null` behind the
+    /// stream has no poll. Standard input is readable with bytes to read, and
+    /// at its end readable and hung up, as a terminal whose other side is
+    /// gone, or as a pipe only hung up (`pipe_poll`); where the host cannot
+    /// tell, always readable. The output streams are writable unless the host
+    /// says that they are full. A host stream has no generation of its own, so
+    /// the input's counts each time it becomes ready, and an edge-triggered
+    /// interest sees that.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
+        use paludarium_host::StdinState;
+        if self.positioned() {
+            return Err(Errno::EPERM);
+        }
         if self.channel != 0 {
-            return Ok((crate::events::ROOM, 0, 0));
+            let full = self.host.output_writable(self.channel) == Some(false);
+            return Ok((if full { 0 } else { crate::events::ROOM }, 0, 0));
         }
         let mask = match self.host.stdin_state() {
-            Some(paludarium_host::StdinState::Waiting) => 0,
-            Some(paludarium_host::StdinState::Ended) => crate::events::INPUT | 0x10,
-            _ => crate::events::INPUT,
+            Some(StdinState::Waiting) => 0,
+            Some(StdinState::Ended) if self.kind() == 0o010_000 => 0x10,
+            Some(StdinState::Ended | StdinState::Last) => crate::events::INPUT | 0x10,
+            Some(StdinState::Readable) | None => crate::events::INPUT,
         };
         let ready = mask != 0;
         if ready && !self.was_ready.swap(true, Ordering::SeqCst) {
@@ -15658,17 +15679,40 @@ pub(crate) fn open_with(
     const O_DIRECTORY: u32 = 0o200000;
     const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
     const O_CREAT: u32 = 0o100;
-    let (p, mut shown) = match generated_place(c, &p, intent.may_follow()) {
-        Some((file, shown)) => {
-            let past = none_free_first(
-                c,
-                reserve,
-                led_past(c, &file).map_err(|e| denied_first(c, dir, &raw, flags, e)),
-            )?;
-            match past {
-                Some(past) => (past, None),
-                None => (file, Some(shown)),
+    // One that only makes the file finds a last link itself, and so does one that
+    // may make it with a slash after the link.
+    let slash = raw.ends_with(b"/");
+    let itself = resolve == 0
+        && (intent.makes_only() || intent.create && slash)
+        && is_symlink(
+            c.files,
+            &p.prefix(crate::permissions::trimmed(&p).len().max(1)),
+        );
+    let place = (!itself).then(|| generated_place(c, &p, intent.may_follow()));
+    let (p, mut shown) = match place.flatten() {
+        Some((mut file, shown)) => {
+            let past = if resolve == 0 {
+                let past = led_past(c, &file).map_err(|e| denied_first(c, dir, &raw, flags, e));
+                none_free_first(c, reserve, past)?
+            } else {
+                None
+            };
+            let shown = past.is_none().then_some(shown);
+            file = past.unwrap_or(file);
+            // A slash in the text of a last link asks for a directory, and no file is
+            // made of such a name, whatever the kernel has there.
+            if resolve == 0 && !slash && crate::permissions::slash_ends(&*c.files.fs().at(&p), &p) {
+                if intent.create
+                    && shown.is_some()
+                    && let Ok(Some((holder, ..))) = generated_stat(c, &file.parent(), true)
+                    && holder.mode & 0o170000 == 0o040000
+                {
+                    let error = denied_first(c, dir, &raw, flags, Errno::EISDIR);
+                    return none_free_first(c, reserve, Err(error));
+                }
+                c.files.end_in_slash(&mut file);
             }
+            (file, shown)
         }
         None => (p, None),
     };
@@ -16110,7 +16154,7 @@ fn creating_through_link(
     if Generated::of(p).kernels() {
         return Ok((None, None));
     }
-    let slash = raw.ends_with(b"/");
+    let slash = raw.ends_with(b"/") || p.ends_with(b"/");
     let name = if slash {
         &p.prefix(crate::permissions::trimmed(p).len())
     } else {

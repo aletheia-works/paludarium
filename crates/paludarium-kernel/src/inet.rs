@@ -35,7 +35,7 @@ mod crossing;
 pub(crate) use crossing::recheck as recheck_crossings;
 pub(crate) mod frames;
 pub(crate) mod icmp_limit;
-mod kept;
+pub(crate) mod kept;
 mod sources;
 use crate::multicast::{Member4, Member6, Membership, Membership6, Mode};
 use crate::snmp::{Tcp, TcpExt};
@@ -13532,10 +13532,8 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             } else {
                 option_int(c, at, len)?
             };
-            let admin = c
-                .process
-                .credentials
-                .capable_in(CAP_NET_ADMIN, socket.network.owner());
+            // Over the machine, not the socket's network (`sockopt_capable`).
+            let admin = c.process.credentials.capable(CAP_NET_ADMIN);
             socket
                 .options()
                 .kept

@@ -9568,6 +9568,143 @@ fn a_unix_socket_s_options_need_their_capabilities() {
         }
     }
 }
+/// The options that change nothing for an AF_UNIX socket are kept, and
+/// those it refuses are refused, as run on Linux 6.18; some need
+/// `CAP_NET_ADMIN`.
+#[test]
+fn a_unix_socket_keeps_the_options_that_change_nothing_for_it() {
+    const NONE: i32 = i32::MIN;
+    let mut f = Fixture::new();
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let set = |f: &mut Fixture, fd: u64, name: u64, value: u64, len: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 1, name, DATA + 0x280, len, 0])
+    };
+    // Each option's first value, then values with the error and what is
+    // read after; `NONE` for one no `getsockopt` reads.
+    type Rows = &'static [(i32, i32, i32)];
+    let options: [(u64, i32, Rows); 20] = [
+        (40, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (41, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (43, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (45, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (47, -1, &[(5, 0, 5), (-1, 0, -1)]),
+        (51, NONE, &[(0, 22, NONE)]),
+        (52, NONE, &[(-1, 9, NONE)]),
+        (53, NONE, &[(1, 0, NONE)]),
+        (56, 0, &[(1, 92, 0)]),
+        (60, 0, &[(1, 95, 0)]),
+        (61, 0, &[(1, 22, 0)]),
+        (62, 0, &[(5, 0, 5), (-1, 22, 5), (0, 0, 0)]),
+        (68, NONE, &[(0, 22, NONE)]),
+        (69, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (70, NONE, &[(5, 0, NONE), (65536, 22, NONE)]),
+        (72, 0, &[(3, 0, 3), (4, 22, 3), (0, 0, 0)]),
+        (73, 0, &[(5, 95, 0), (-1, 22, 0)]),
+        (75, 0, &[(5, 0, 1), (0, 0, 0)]),
+        (80, NONE, &[(0, 9, NONE)]),
+        (82, 0, &[(5, 0, 1), (0, 0, 0)]),
+    ];
+    for kind in [1, 2] {
+        let fd = f.ret(41, [1, kind, 0, 0, 0, 0]);
+        for (name, first, rows) in options {
+            let reads = |value: i32| match value {
+                NONE => (fail(92), false, 0),
+                value => (0, true, value),
+            };
+            let read = |f: &mut Fixture| {
+                let (r, value) = int_option(f, fd, 1, name);
+                (r, r == 0, if r == 0 { value } else { 0 })
+            };
+            assert_eq!(read(&mut f), reads(first), "{name}");
+            for &(value, errno, after) in rows {
+                let value = u64::from(value.cast_unsigned());
+                let wanted = if errno == 0 { 0 } else { fail(errno) };
+                assert_eq!(set(&mut f, fd, name, value, 4), wanted, "{name} {value}");
+                assert_eq!(read(&mut f), reads(after), "{name} {value}");
+            }
+        }
+        // `SO_TXREHASH` is TCP's.
+        assert_eq!(set(&mut f, fd, 74, 1, 4), fail(95));
+        assert_eq!(int_option(&mut f, fd, 1, 74).0, fail(95));
+        // `SO_TXTIME` takes a clock and flags.
+        assert_eq!(set(&mut f, fd, 61, 3 << 32 | 11, 8), 0);
+        assert_eq!(int_option(&mut f, fd, 1, 61), (0, 11));
+        assert_eq!(set(&mut f, fd, 61, 4 << 32 | 1, 8), fail(22));
+        assert_eq!(set(&mut f, fd, 61, 7, 8), fail(22));
+        // A size set locks it.
+        assert_eq!(set(&mut f, fd, 7, 9000, 4), 0);
+        assert_eq!(int_option(&mut f, fd, 1, 72), (0, 1));
+        assert_eq!(set(&mut f, fd, 8, 9000, 4), 0);
+        assert_eq!(int_option(&mut f, fd, 1, 72), (0, 3));
+        // `SO_BINDTODEVICE`, whose name may be shorter than an `int`.
+        let name = |name: &[u8; 8]| u64::from_le_bytes(*name);
+        assert_eq!(set(&mut f, fd, 25, name(b"none\0\0\0\0"), 5), fail(19));
+        assert_eq!(set(&mut f, fd, 25, name(b"lo\0\0\0\0\0\0"), 2), 0);
+        assert_eq!(int_option(&mut f, fd, 1, 62), (0, 1));
+        assert_eq!(int_option(&mut f, fd, 1, 25).0, fail(22));
+    }
+    let fd = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    let bound = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    assert_eq!(set(&mut f, bound, 62, 1, 4), 0);
+    f.thread.state.credentials = f
+        .thread
+        .state
+        .credentials
+        .setresuid(1000, 1000, 1000)
+        .unwrap();
+    for (fd, name, value, len, errno) in [
+        (fd, 69, 1, 4, 1),
+        (fd, 70, 1, 4, 1),
+        (fd, 61, 0, 8, 1),
+        (bound, 62, 2, 4, 1),
+        (bound, 25, 0, 0, 1),
+    ] {
+        assert_eq!(set(&mut f, fd, name, value, len), fail(errno), "{name}");
+    }
+    assert_eq!(set(&mut f, fd, 61, 1, 8), 0);
+    assert_eq!(set(&mut f, fd, 62, 2, 4), 0);
+}
+/// `SO_PEERNAME` and `SO_PEERGROUPS`: the other end's address, and the
+/// groups its process had as it listened, connected or made the pair; and
+/// what a socket with none refuses first.
+#[test]
+fn a_unix_socket_tells_its_peer_s_name_and_groups() {
+    let mut f = Fixture::new();
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let get = |f: &mut Fixture, fd: u64, name: u64, room: u32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &room.to_le_bytes())
+            .unwrap();
+        let r = f.ret(55, [fd, 1, name, DATA + 0x204, DATA + 0x200, 0]);
+        let len = read_u32(f, DATA + 0x200);
+        let mut raw = vec![0; if r == 0 { len as usize } else { 0 }];
+        f.mem.read(GuestAddr(DATA + 0x204), &mut raw).unwrap();
+        (r, len, raw)
+    };
+    let alone = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    assert_eq!(get(&mut f, alone, 28, 2), (fail(107), 2, vec![]));
+    assert_eq!(get(&mut f, alone, 59, 0), (fail(61), 0, vec![]));
+    // It is not connected: that comes before an address or `MSG_OOB`.
+    f.mem
+        .write(GuestAddr(DATA + 0x300), b"\x01\0\0none")
+        .unwrap();
+    assert_eq!(f.ret(44, [alone, IN, 1, 0, DATA + 0x300, 7]), fail(95));
+    let packets = f.ret(41, [1, 5, 0, 0, 0, 0]);
+    assert_eq!(f.ret(45, [packets, IN, 1, 1, 0, 0]), fail(107));
+    f.thread.state.credentials.groups = vec![10, 20];
+    let (a, _) = pair(&mut f, 53, [1, 1, 0, DATA, 0, 0]);
+    f.thread.state.credentials.groups = vec![30];
+    assert_eq!(get(&mut f, a, 28, 2), (0, 2, vec![1, 0]));
+    assert_eq!(get(&mut f, a, 28, 3), (fail(22), 3, vec![]));
+    assert_eq!(get(&mut f, a, 59, 4), (fail(34), 8, vec![]));
+    assert_eq!(
+        get(&mut f, a, 59, 99),
+        (0, 8, vec![10, 0, 0, 0, 20, 0, 0, 0])
+    );
+}
 #[test]
 fn socket_options_are_kept_as_linux_keeps_them() {
     let mut f = Fixture::new();

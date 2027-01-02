@@ -507,13 +507,23 @@ fn a_walk_from_a_covered_directory_is_allowed_by_the_modes_below() {
             let path = e.put(0, closed);
             assert_eq!(e.call(90, [path, 0, 0, 0, 0]), 0);
             assert_eq!(e.call(105, [1000, 0, 0, 0, 0]), 0);
+            let allowed = if expected < 0 { expected } else { 0 };
+            for (dir, path) in [
+                (CWD, "sub/name".to_owned()),
+                (fd, "sub/name".into()),
+                // And past a link of `/proc` to it.
+                (CWD, "/proc/self/cwd/sub/name".into()),
+                (CWD, "/proc/self/cwd/sub/../sub/name".into()),
+                (CWD, format!("/proc/self/fd/{fd}/sub/name")),
+            ] {
+                let what = format!("bind {bind}, {closed} closed, {path} from {dir}");
+                assert_eq!(size(&mut e, dir, &path), expected, "{what}");
+                assert_eq!(opened_size(&mut e, dir, &path), expected, "{what}");
+                let name = e.put(0, &path);
+                assert_eq!(e.call(269, [dir, name, 4, 0, 0]), allowed, "{what}");
+            }
             for dir in [CWD, fd] {
                 let what = format!("bind {bind}, {closed} closed, from {dir}");
-                assert_eq!(size(&mut e, dir, "sub/name"), expected, "{what}");
-                assert_eq!(opened_size(&mut e, dir, "sub/name"), expected, "{what}");
-                let name = e.put(0, "sub/name");
-                let allowed = if expected < 0 { expected } else { 0 };
-                assert_eq!(e.call(269, [dir, name, 4, 0, 0]), allowed, "{what}");
                 assert_eq!(on(&mut e, 80, "sub").min(0), allowed.min(0), "{what}");
                 assert_eq!(on(&mut e, 80, "/tmp/t/dir"), 0, "{what}");
                 assert_eq!(e.call(81, [fd, 0, 0, 0, 0]), 0, "{what}");

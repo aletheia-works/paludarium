@@ -1691,12 +1691,15 @@ impl Files {
             return None;
         }
         let landed = self.jumped(path)?;
+        let place = self.led_to(&path[..landed]);
+        (place.keeps_start()).then(|| place.followed_by(&path[landed..]))
+    }
+    /// The directory at `path` that a magic link of the call's led to, on its mount
+    /// where that is below what covers it since.
+    pub(crate) fn led_to(&self, path: &[u8]) -> Route {
         let led = self.jumped_to.borrow();
-        let place = led
-            .iter()
-            .rev()
-            .find(|place| place.shown() == &path[..landed])?;
-        Some(place.clone().followed_by(&path[landed..]))
+        let below = led.iter().rev().find(|place| place.shown() == path);
+        below.cloned().unwrap_or_else(|| Route::from_root(path))
     }
     /// A walk of the call is at `path`, `landed` of it a magic link's target.
     fn jumps_to(&self, path: &Route, landed: Option<usize>) {

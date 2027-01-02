@@ -738,7 +738,7 @@ fn walk(
     };
     let climbs = up.is_some();
     let (start, raw) = match jumped {
-        Some(at) => (Route::from_root(&raw[..at]), &raw[at..]),
+        Some(at) => (files.led_to(&raw[..at]), &raw[at..]),
         None if raw.first() == Some(&b'/') => (files.root_place(), raw),
         None => (files.path(dir, b".".to_vec())?, raw),
     };

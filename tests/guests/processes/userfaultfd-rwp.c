@@ -124,6 +124,7 @@ static void *touch(void *arg) {
     case 5: t->ret = madvise(t->at, PAGE, 22); break;
     case 6: t->ret = mlock(t->at, PAGE); break;
     case 7: t->ret = madvise(t->at, PAGE, 23); break;
+    case 9: t->ret = sigsetjmp(back, 1); if (!t->ret) ((void (*)(void))t->at)(); break;
     case 8: {
         char b[4];
         struct iovec l = {b, 4}, r = {t->at, 4};
@@ -363,6 +364,10 @@ int main(void) {
     printf("code register: %s\n", err(reg(fd, code, PAGE, 8, NULL)));
     printf("code protect: %s\n", err(rwp(fd, code, PAGE, 1)));
     serve("fetch", fd, code, (struct toucher){code, 2, 0, 0, 0});
+    /* One that may not be run is waited for, then refused. */
+    mprotect(code, PAGE, RW);
+    printf("code protect: %s\n", err(rwp(fd, code, PAGE, 1)));
+    serve("fetch refused", fd, code, (struct toucher){code, 9, 0, 0, 0});
     /* /proc/self/mem does not wait. */
     int mem = open("/proc/self/mem", O_RDWR);
     char b[4] = "mem";

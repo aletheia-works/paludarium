@@ -34,6 +34,8 @@ const IF_OPER_UP: u8 = 6;
 const ETH_DATA_LEN: u32 = 1500;
 const ETH_MIN_MTU: u32 = 68;
 const ETH_MAX_MTU: u32 = 65535;
+/// What `veth_open` gives an end without a peer.
+const ENOTCONN: Errno = Errno(107);
 /// What `dev_close_many` tells of a device it closes to remove or move it.
 const CLOSED: u32 = IFF_UP | IFF_RUNNING;
 /// `IFLA_NEW_NETNSID`, which a move's `RTM_DELLINK` carries with
@@ -390,7 +392,10 @@ fn supported(tb: &BTreeMap<u16, &[u8]>) -> bool {
 /// Each is named and numbered as [`crate::netdev::Devices::name_for`] and
 /// `index_for` take it (`EINVAL`, `EEXIST`, `EBUSY`); a first end that
 /// cannot be takes the peer away again, told of with `RTM_DELLINK`.
-/// The `ifinfomsg`s' flags are not taken.
+/// Of the flags of each `ifinfomsg`, `IFF_UP` is taken
+/// (`rtnl_configure_link`): the first end comes up as it is made, and is told
+/// of so; the peer, which has no peer of its own yet, cannot (`veth_open`'s
+/// `ENOTCONN`), and the request ends with no end told of.
 pub(super) fn newlink(
     own: &Arc<Network>,
     opener: &Credentials,
@@ -513,6 +518,12 @@ pub(super) fn newlink(
     peer_net.register6(peer_index, now);
     let list = super::groups_told(&peer_net);
     tell(own, &peer_net, notices, list);
+    if peer_info.is_some_and(asks_up) {
+        let gone = peer_net.devices().remove(peer_index);
+        let gone = gone.map(|gone| (Arc::clone(&peer_net), gone));
+        unregister(own, gone.into_iter().collect(), false, notices);
+        return Err(ENOTCONN);
+    }
     let list = told(&peer_net, peer_index, RTM_NEWLINK, u32::MAX, false);
     tell(own, &peer_net, notices, list);
     // Then the first end.
@@ -521,11 +532,8 @@ pub(super) fn newlink(
         Ok(first) => first,
         Err(e) => {
             let gone = peer_net.devices().remove(peer_index);
-            if let Some(gone) = gone {
-                tell_netconf(own, &peer_net, notices, crate::netconf::unregistered(&gone));
-                let list = told_of(&peer_net, &gone, RTM_DELLINK, u32::MAX, true);
-                tell(own, &peer_net, notices, list);
-            }
+            let gone = gone.map(|gone| (Arc::clone(&peer_net), gone));
+            unregister(own, gone.into_iter().collect(), true, notices);
             return Err(e);
         }
     };
@@ -561,9 +569,20 @@ pub(super) fn newlink(
             index: first_index,
         },
     );
-    let list = told(&target, first_index, RTM_NEWLINK, u32::MAX, false);
-    tell(own, &target, notices, list);
+    if asks_up(payload) {
+        switch(own, &target, first_index, true, u32::MAX, now, notices);
+    } else {
+        let list = told(&target, first_index, RTM_NEWLINK, u32::MAX, false);
+        tell(own, &target, notices, list);
+    }
     Ok(Some(()))
+}
+/// Whether the flags and the change mask of an `ifinfomsg` bring up a device
+/// that is down (`rtnl_dev_combine_flags`).
+fn asks_up(info: &[u8]) -> bool {
+    let word = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap_or_default());
+    let (flags, change) = (word(8), word(12));
+    flags & IFF_UP != 0 && (change == 0 || change & IFF_UP != 0)
 }
 
 /// The peer of `network`'s veth end `index`, as it names it.
@@ -601,7 +620,8 @@ pub(crate) fn set_up(
     switch(own, network, index, up, IFF_UP, now, notices);
 }
 /// [`set_up`], telling of the end itself with `told_change`: `IFF_UP`
-/// for `dev_change_flags`, [`CLOSED`] for the `netif_close` of a move; at
+/// for `dev_change_flags`, every flag for one just made, [`CLOSED`] for the
+/// `netif_close` of a move; at
 /// `now`, which a duplicate address detection starting counts from.
 fn switch(
     own: &Arc<Network>,
@@ -656,7 +676,7 @@ fn switch(
             let list = super::device_changed4(n, *i, true, true);
             tell(own, n, notices, list);
         }
-        let list = told(network, index, RTM_NEWLINK, IFF_UP, false);
+        let list = told(network, index, RTM_NEWLINK, told_change, false);
         tell(own, network, notices, list);
         // `NETDEV_UP`, after `__dev_notify_flags` has told of the change:
         // `inetdev_event` joins the group, then `fib_netdev_event` adds
@@ -729,10 +749,12 @@ fn switch(
 /// of with `IFF_UP` and `IFF_RUNNING` changed (`netif_close_many`), its
 /// neighbours flushed, and
 /// only then is each told of, in their order, with `RTM_DELNETCONF` of
-/// its settings (`NETDEV_UNREGISTER`) and then `RTM_DELLINK`.
+/// its settings (`NETDEV_UNREGISTER`) and then, if it was `told` of as it was
+/// made, `RTM_DELLINK`.
 fn unregister(
     own: &Arc<Network>,
     mut gone: Vec<(Arc<Network>, Device)>,
+    told: bool,
     notices: &mut Vec<Notice>,
 ) {
     for (network, device) in &mut gone {
@@ -776,8 +798,10 @@ fn unregister(
         let list = super::groups_told_out(network, device, true);
         tell(own, network, notices, list);
         tell_netconf(own, network, notices, v6);
-        let list = told_of(network, device, RTM_DELLINK, u32::MAX, true);
-        tell(own, network, notices, list);
+        if told {
+            let list = told_of(network, device, RTM_DELLINK, u32::MAX, true);
+            tell(own, network, notices, list);
+        }
     }
 }
 /// What `device`, out of its namespace, tells as it leaves the all-hosts
@@ -816,7 +840,7 @@ pub(super) fn delete(
             gone.push((n, second));
         }
     }
-    unregister(own, gone, notices);
+    unregister(own, gone, true, notices);
 }
 /// The peers, each `index` of its namespace, of the veth ends of a
 /// namespace that goes (`default_device_exit_batch`, one
@@ -834,7 +858,7 @@ pub(crate) fn peers_gone(peers: Vec<(Arc<Network>, i32)>) {
         return;
     };
     let mut notices = Vec::new();
-    unregister(&own, gone, &mut notices);
+    unregister(&own, gone, true, &mut notices);
     // Those of `own` have no `to`; give them it, for one list.
     let notices = notices
         .into_iter()
@@ -1375,6 +1399,46 @@ mod tests {
             kept.iter()
                 .all(|n| n.to.as_ref().is_some_and(|to| Arc::ptr_eq(to, &a)))
         );
+    }
+
+    #[test]
+    fn an_end_comes_up_as_it_is_made_but_not_its_peer() {
+        const MADE: u32 = IFF_BROADCAST | IFF_MULTICAST;
+        // The flags of the request's `ifinfomsg`, and of the peer's in it.
+        let asked = |flags: u32, change: u32, peer: bool| {
+            let mut payload = pair(b"va", 1000, b"vb", 1001, &[]);
+            let name = payload.windows(2).position(|w| w == b"vb").unwrap();
+            let at = if peer { name - 20 } else { 0 };
+            payload[at + 8..at + 12].copy_from_slice(&flags.to_le_bytes());
+            payload[at + 12..at + 16].copy_from_slice(&change.to_le_bytes());
+            payload
+        };
+        for (flags, change, up) in [
+            (IFF_UP, IFF_UP, IFF_UP),
+            (IFF_UP | IFF_MULTICAST, 0, IFF_UP),
+            (IFF_UP | IFF_MULTICAST, IFF_MULTICAST, 0),
+            (0, IFF_UP, 0),
+        ] {
+            let a = Arc::new(Network::isolated(crate::users::first()));
+            let (made, notices) = create(&a, &asked(flags, change, false));
+            assert_eq!(made, Ok(Some(())));
+            assert_eq!(
+                heard(&notices),
+                [
+                    (RTM_NEWLINK, 1001, MADE, u32::MAX),
+                    (RTM_NEWLINK, 1000, MADE | up, u32::MAX),
+                ]
+            );
+        }
+        let a = Arc::new(Network::isolated(crate::users::first()));
+        let (made, notices) = create(&a, &asked(IFF_UP, IFF_UP, true));
+        assert_eq!(made, Err(ENOTCONN));
+        // Its settings and groups come and go, and no link is told of.
+        assert!(!notices.is_empty() && heard(&notices).is_empty());
+        assert!(a.devices().by_name(b"va").is_none() && a.devices().by_name(b"vb").is_none());
+        // And what the request asked for may be made then.
+        let (made, _) = create(&a, &asked(0, 0, true));
+        assert_eq!(made, Ok(Some(())));
     }
 
     #[test]

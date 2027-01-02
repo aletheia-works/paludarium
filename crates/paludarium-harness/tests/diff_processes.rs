@@ -1747,6 +1747,8 @@ mod linux {
         // LANDLOCK_PERMISSION_CAPABILITY_USE (Landlock's ABI version 12). Uses
         // capabilities, as root.
         processes_landlock_capabilities => ("landlock-capabilities", "landlock-latest", root, latest),
+        // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
+        processes_landlock_exec_by_link => ("landlock-exec-by-link", "landlock-exec-by-link", root),
         // A mount namespace of its own, and AT_EMPTY_PATH, as root.
         processes_landlock_first_name => ("landlock-first-name", "landlock-first-name", root),
         // Mounts file systems, as root.

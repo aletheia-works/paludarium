@@ -1787,6 +1787,53 @@ fn an_exec_of_a_file_without_a_path_is_refused() {
     }
 }
 
+/// An exec by a descriptor is asked of the file and of what is above it,
+/// wherever its mount and its directory are by then: a rule there lets it
+/// run, which the file, being no program, ends with `ENOEXEC`.
+#[test]
+fn an_exec_by_a_descriptor_is_asked_of_where_its_file_is() {
+    const EXECVE: u64 = 59;
+    const EXECVEAT: u64 = 322;
+    const CHMOD: u64 = 90;
+    const MOUNT: u64 = 165;
+    const MS_MOVE: u64 = 8192;
+    const ENOEXEC: i64 = -8;
+    for (rule, renamed, want) in [
+        ("/tmp/to", false, ENOEXEC),
+        ("/tmp/to/d", false, ENOEXEC),
+        ("/tmp/to/e", true, ENOEXEC),
+        ("/tmp", false, ENOEXEC),
+        ("/", false, ENOEXEC),
+        ("/tmp/m", false, EACCES),
+        ("/tmp/m", true, EACCES),
+        ("/tmp/to/e", false, EACCES),
+    ] {
+        for by_link in [false, true] {
+            let mut e = Env::new();
+            assert_eq!(e.on(MKDIR, "/tmp/to", [0o755, 0]), 0);
+            e.make("/tmp/m/d/p");
+            assert_eq!(e.on(CHMOD, "/tmp/m/d/p", [0o755, 0]), 0);
+            let fd = e.on(OPEN, "/tmp/m/d/p", [O_PATH, 0]);
+            assert!(fd >= 0, "{fd}");
+            let (from, to) = (e.put(0, "/tmp/m"), e.put(1, "/tmp/to"));
+            assert_eq!(e.call(MOUNT, [from, to, 0, MS_MOVE, 0]), 0);
+            if renamed {
+                assert_eq!(e.two(RENAME, "/tmp/to/d", "/tmp/to/e"), 0);
+            } else {
+                assert_eq!(e.on(MKDIR, "/tmp/to/e", [0o755, 0]), 0);
+            }
+            e.restrict(&[(EXECUTE | READ, &[(rule, EXECUTE | READ)])]);
+            let got = if by_link {
+                e.on(EXECVE, &format!("/proc/self/fd/{fd}"), [0, 0])
+            } else {
+                let none = e.put(0, "");
+                e.call(EXECVEAT, [fd as u64, none, 0, 0, 0x1000])
+            };
+            assert_eq!(got, want, "{rule} {renamed} {by_link}");
+        }
+    }
+}
+
 /// A name for an open file: of the file `O_TMPFILE` made, or of one that has
 /// a name, by an empty path or by its link in `/proc/self/fd`.
 fn name_opened(e: &mut Env, fd: i64, to: &str, by_link: bool) -> i64 {

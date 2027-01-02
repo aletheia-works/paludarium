@@ -18855,7 +18855,11 @@ fn landlock_truncated(
         let stat = descriptor_stat(c, d)?;
         // No walk of the call's own goes to these, so the mounts' expiry marks stay.
         if let Some(objects) = paludarium_vfs::keeping_expiry(|| objects_above(c, h, d, &stat)) {
-            return crate::landlock::check_among(c, objects.into_iter(), crate::landlock::TRUNCATE);
+            return crate::landlock::check_among(
+                &c.process.credentials.landlock,
+                objects.into_iter(),
+                crate::landlock::TRUNCATE,
+            );
         }
     }
     match landlock_target(c, p, true) {
@@ -20068,6 +20072,9 @@ pub(crate) enum Program {
         /// The path a removed file had, whose directories Landlock still
         /// walks from its dentry; none for a memfd.
         removed: Option<Vec<u8>>,
+        /// The objects a Landlock rule on it may name ([`objects_above`]),
+        /// where the caller has a domain and something tells them.
+        above: Option<Vec<crate::landlock::Object>>,
     },
 }
 pub(crate) fn exec_program(
@@ -20156,7 +20163,11 @@ fn program_of(c: &Context<'_>, target: Followed) -> Result<Program, Errno> {
                         .to_vec(),
                 ),
             };
+            let asked = c.process.credentials.landlock.handles_fs() && memfd.is_none();
+            let stat = asked.then(|| d.file.stat()).transpose()?;
+            let above = stat.and_then(|stat| objects_above(c, &Holder::of(c), &d, &stat));
             Program::File {
+                above,
                 removed: memfd.is_none().then(|| d.path.clone()),
                 file: d.file,
                 name,

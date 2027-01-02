@@ -366,13 +366,13 @@ pub(crate) fn check_with(
     }
 }
 
-/// [`check`] by the objects of the file and of what is above it.
+/// [`check_with`] by the objects of the file and of what is above it.
 pub(crate) fn check_among(
-    c: &Context<'_>,
+    landlock: &Landlock,
     objects: impl Iterator<Item = Object>,
     request: u64,
 ) -> Result<(), Errno> {
-    match &c.process.credentials.landlock.0 {
+    match &landlock.0 {
         Some(domain) if domain.allowed_among(objects, request) != request => Err(Errno::EACCES),
         _ => Ok(()),
     }

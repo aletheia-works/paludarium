@@ -2912,7 +2912,10 @@ still follow 7.0 and are moving to master
   mount namespace once a rename took a directory that a mount is on or below
   out of the mount that shows it; a namespace copied from it after that is the
   same. A file the kernel makes in `/proc`, `/dev` or `/sys` is still asked
-  for on a detached mount, by its own path there. These are being implemented.
+  for on a detached mount, by its own path there. An exec by a descriptor's
+  link is asked of the file and of what is above it, and, where nothing
+  tells where the file is, of the directories above the path it was opened
+  at. These are being implemented.
 - **seccomp**: a call that `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` keeps
   waiting for its listener looks for a fatal signal every 10 ms rather than
   waking for it. Nothing is logged (`SECCOMP_FILTER_FLAG_LOG`,

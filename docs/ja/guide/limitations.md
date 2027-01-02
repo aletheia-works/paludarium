@@ -525,9 +525,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   オープンも空のパスを受け付けません（080434cbb0）。どれも単体テストで確かめています。
   `O_EMPTYPATH` は、`openat`、`openat2`、`io_uring` のオープンについて、差分テストでも
   最新のカーネルでだけ比べます。`OPENAT2_REGULAR` は単体テストだけです。
-- **見ることのできないプロセスの名前空間のリンク**：`/proc/<pid>/ns/net` を
-  `O_PATH | O_NOFOLLOW` で開くと `EACCES` です。Linux 7.4 はリンクそのものを開きます。
-  `O_NOFOLLOW` だけでも `EACCES` です。Linux は `ELOOP` を返します（実装中）。
 - **マジックリンクを通る道で、後ろにスラッシュを付けて書いた新しい名前**：`/dev`、`/dev/mqueue`、
   `/proc` に名前を作る呼び出しは、まずその名前までの道を確かめます（道のディレクトリを検索
   できなければ `EACCES`）。マジックリンク（`/proc/self/cwd` など）を通り、スラッシュで終わる
@@ -619,17 +616,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     ソケットは送るはずですが、比べていません。こうしたソケットについて、ほかに Linux と比べていないもの:
     `IP_TRANSPARENT` のソケットがマルチキャストのグループへ送る場合（ここでは `ENETUNREACH`）、
     拒否する経路へ送る場合、`ENETUNREACH` と制御メッセージのエラーの順番、その `ENETUNREACH` が
-    数えない `OutNoRoutes`。どのデバイスも持たず、local の経路（`ip -6 route add local`）だけが覆う
-    IPv6 のアドレスは、ここでは名前空間にないアドレスです。`IPV6_FREEBIND` でそこに bind したソケットからの
-    接続は時間切れになり、Linux 7.4 では答えられます。ソケットが指定したデバイスとは別のデバイスだけが
+    数えない `OutNoRoutes`。ソケットが指定したデバイスとは別のデバイスだけが
     持つリンクローカルのアドレスと `::1` を「ない」と見るのは `bind` だけで、`bind` は `IP_FREEBIND`、
     `IP_TRANSPARENT`、`ip_nonlocal_bind` か、その IPv6 版があれば取ります。そのあとのソケットは、どれかのデバイスがそのアドレスを持つあいだ、名前空間に
     あるアドレスに bind したソケットと同じに動き、どのデバイスも持たなくなると、名前空間にないアドレスに
     bind したソケットとして扱われます。どちらも Linux とは比べていません。
-  - bind したときにあったアドレスがそのあと名前空間から取り除かれても、ソケットはアドレスがあるときと同じに
-    動きます。ループバックの上で、そのアドレスから送り、接続します。Linux 7.4 は、オプションを
-    付けていない IPv4 のソケットの `sendto`、UDP の `connect`、TCP の `connect` に `ENETUNREACH` を
-    返します。`IP_TRANSPARENT` のソケットと IPv6 のソケットは比べていません。
+  - bind したときにあったアドレスがそのあと名前空間から取り除かれても、IPv6 のソケットはアドレスがあるときと
+    同じに動きます。Linux とは比べていません。その前に作った TCP の接続は、IPv4 のものも同じに動きます。
+    Linux では、どちらの側が書いたものも、アドレスが戻るまで届きません。
   - UDP のソケットが届くのは、DNS の代わりと、ループバックの上のゲスト自身のソケット
     だけです。ほかのアドレスへのデータグラムは `ENETUNREACH` です。ポリシーが許さない
     ほかの相手へ接続したソケットと、ホストの経路が見えない WebAssembly で接続した
@@ -1355,12 +1349,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `arch_prctl` は、ビット 47 の 1 ページ下から上の `%fs` と `%gs` のベースを断ります
   （`EPERM`）。5 段の機械（Xeon Platinum 8370C）は、ビット 56 の 2 ページ下のベースを
   受け付け、1 ページ下のベースを断ります。`CLONE_SETTLS` を付けた `clone` もここでは
-  同じ上限で、その間のベースへの答えを測ったのは 4 段の機械だけです。そのような `clone` に
-  ほかの誤りもあるとき、測ったのは 3 つです。`CLONE_SIGHAND` のない `CLONE_THREAD`、
-  `CLONE_VM` のない `CLONE_SIGHAND`、`CLONE_FS` を付けた `CLONE_NEWNS` は、Linux 7.4 でも
-  ここでも `EINVAL` が先です。それ以外の誤りについては、Linux がどちらのエラーを先に返すかを
-  測っていません。ここでは、ベースより後に確かめる誤りはベースの `EPERM` に隠れます。
-  `CLONE_SYSVSEM` を付けた `CLONE_NEWIPC` や、タスク数の上限がそうです。
+  同じ上限で、その間のベースへの答えを測ったのは 4 段の機械だけです。
   REX.W の付いた far の `jmp` と `call` は、Intel の CPU と同じく `m16:64` の
   ポインタを取ります。AMD の CPU は `m16:32` を読みます。
   `set_thread_area` は実装していないので、GDT のスレッドローカルのエントリは空のままで、CPU
@@ -2315,10 +2304,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   システムコールの後から見えます。`/proc/keys` のキーリングは、新しい資格情報をすぐに
   数えます。開くときは、パスが指すファイルを開く前に確かめ（作ったファイルは作った後に
   確かめ）ます。その間に別のスレッドが名前を変えると、確かめたファイルと開いたファイルが
-  違うことがあります。`/proc/<pid>/fd` のリンクや `cwd`・`root`・`exe` の
-  リンクで開くときは、`/proc` にあるリンクへの権利も要ります。Linux は、リンクが指すファイルだけを確かめます。`truncate`、
-  `map_files` のリンク、それにファイルの場所が分からないときは、リンクだけを
-  確かめます。場所が分からないのは次のものです。名前を変えてマウントの外へ出た作業
+  違うことがあります。`/proc/<pid>/fd` や `map_files` のリンク、
+  `cwd`・`root`・`exe` のリンクで開くときは、`/proc` にあるリンクへの権利も要ります。Linux は、リンクが指す
+  ファイルだけを確かめます（そのようなリンクでの `truncate` は、ここでも同じです）。ファイルの場所が
+  分からないときは、リンクだけを確かめます。場所が分からないのは次のものです。名前を変えてマウントの外へ出た作業
   ディレクトリやルート、名前やディレクトリを
   消したファイル、同じ名前に別のファイルがあるファイル、名前を変えてマウントの外へ出た
   ファイル、マウントがどのマウント名前空間にも無くなったファイル（切り離して使うものが残って
@@ -2362,7 +2351,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ローカルの `EMSGSIZE`、UDP のデータグラムと、ループバックか veth のペアを通る TCP の接続の
   送信のタイムスタンプだけです。TCP の接続はそうした ICMP のエラーを積みません。Linux は
   SYN が持ち帰ったものを積みます（`tcp_v4_err`、`tcp_v6_err`）。これは実装中です。`MSG_ZEROCOPY` の通知と、ホストを通る TCP の接続の
-  タイムスタンプは積まず、`SOF_TIMESTAMPING_OPT_STATS` があっても
+  タイムスタンプは積みません。ICMPv6 の no route は、送る側の名前空間の拒否する経路からしか来ません。
+  veth のペアの先の名前空間に経路がないアドレスへのパケットは、ここでは失われ、Linux ではこの
+  エラーが返ります。`SOF_TIMESTAMPING_OPT_STATS` があっても
   `SCM_TIMESTAMPING_OPT_STATS`（`tcp_get_timestamping_opt_stats`）を加えません。バッファーが
   いっぱいで途中で終わったノンブロッキングの TCP の書き込みは、どのバイトにも印を付けません。
   Linux は受け取った最後のバイトに付けます。TCP のタイムスタンプは、そのバイトのバッファーが
@@ -2380,8 +2371,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
-  オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）と、
-  `SO_RCVMARK` です。`SO_RCVMARK` は実装中です。`SO_RCVLOWAT` があるのは、ループバックの TCP 接続
+  オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）
+  です。`SO_RCVLOWAT` があるのは、ループバックの TCP 接続
   だけです。接続していないソケット、リスナー、ホストが運ぶ接続、UDP のソケットでは、設定も読み出しも
   断ります。`AF_UNSPEC` の `connect` で終えた接続では、値がなくなります。この値のもとでも、
   ブロックする `MSG_PEEK` は待たされず、そこにあるだけを返します。`MSG_WAITALL` と一緒で、初めに何も
@@ -2403,9 +2394,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   データが少ない接続の再送を等間隔にします。`TCP_RTO_MAX_MS`、`TCP_RTO_MIN_US`、
   `TCP_DELACK_MAX_US` は、再送までの時間と確認応答までの時間の限度を決めます。ここでは
   どちらも Linux の既定のままです（実装中です）。`SO_BSDCOMPAT`、`SO_NOFCS`、`TCP_THIN_DUPACK` は、
-  Linux でもこのソケットには何もしません。インターネットのソケットの `SO_MARK` は保持しますが、パケットはそれを
-  運びません。ソケットのフィルターが読むパケットのマーク（`SKF_AD_MARK`）は 0 です。Linux の
-  パケットは、送り手のマークを運びます（`skb->mark`）。`SO_DONTROUTE` のソケットは、IPv4 の
+  Linux でもこのソケットには何もしません。`SO_DONTROUTE` のソケットは、IPv4 の
   経路を、リンクより狭いスコープのものだけから引きます。次の 3 つは実装中です。
   リスナーの応答は、どの経路でも使います。Linux は狭いスコープのものだけを使います
   （`inet_csk_route_req`）。ゲストのネットワークの上で、接続したあとにこれを設定した接続は、
@@ -2423,10 +2412,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENETUNREACH` です。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
-  拡張ヘッダー（長さだけ）、`SOL_SOCKET` の `SO_MARK` と
-  `SO_PRIORITY` です。TCP のソケットの `sendmsg` も、
-  `SO_MARK` と `SO_PRIORITY` の 2 つを確かめます。`SO_MARK` のメッセージは、オプションと同じく
-  `CAP_NET_RAW` か `CAP_NET_ADMIN` が要り、なければ、長さを確かめる前に `EPERM` です。
+  拡張ヘッダー（長さだけ）です。
   ホストが運ぶ TCP の接続は、
   `IPV6_UNICAST_HOPS` が -1 のとき、セグメントが今通る経路のホップ数の上限を読みます。
   Linux は持っている経路のものを読みます。
@@ -2708,8 +2694,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   パイプの空きを待つ `sendfile` は、パイプに空きができると 0 を返します。Linux は待ったあとで
   ファイルを見て、その間に伸びた分を送ります。（読み出しを持たないファイルは、Linux と同じく
   待ったあとで断られます。）
-- **eventfd への `sendfile`**：ファイルのバイトを `write` と同じく書き込みます。Linux は、
-  eventfd への `splice` と同じく `EINVAL` を返します。
 - **netlink ソケットの `O_ASYNC`**：`F_SETFL` が落とします。Linux は残します。シグナルは
   届きません。
 - **追記で開いた `/proc/<pid>/mem` への `sendfile`**：最上位ビットの立った位置にあると、
@@ -2804,7 +2788,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   遅延中のものはいつも探査します。消える端のアドレスは、寿命を、その名前空間での最後の netlink の
   要求、読み出し、poll のときのもので伝えます。Linux は消えるときのもので伝えます。
   作るときに取るのはそれぞれの端の名前、アドレス、MTU
-  だけで（ほかの属性は `EOPNOTSUPP`）、`ifinfomsg` のフラグは取りません。変えるときに
+  だけで（ほかの属性は `EOPNOTSUPP`）、`ifinfomsg` のフラグは `IFF_UP` だけを取ります。変えるときに
   取るのは `IFF_UP` と名前空間だけです。アドレスを指さなかった veth の端のアドレスは、
   カーネルの乱数ではなく emulator 自身の列から取ります。リンクの監視はすぐに働きます。
   Linux では 1 秒遅れることがあります。そのため動作状態は、伝えるときに決まります。送受信のキューはそれぞれ 1 つで、Linux では
@@ -2812,9 +2796,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   リクエストと netlink は `IFF_UP` のほかのフラグも、作ったあとのデバイスの MTU（`lo` を含む）も変えません
   （`SIOCSIFMTU` は `ENOTTY` です）。MTU の変更は実装中です。アドレスを設定したり消したりする
   インターフェースのリクエスト（`SIOCSIFADDR`、`SIOCSIFBRDADDR`、`SIOCSIFNETMASK`、
-  `SIOCSIFDSTADDR`、`SIOCDIFADDR`）も `ENOTTY` です。アドレスは netlink で設定します。最初の名前空間でも `lo` しか見えません。
+  `SIOCSIFDSTADDR`、`SIOCDIFADDR`）も `ENOTTY` です。アドレスは netlink で設定します。名前、
+  ハードウェアアドレス、キューの長さ、マップを設定するリクエストと `SIOCETHTOOL` も `ENOTTY` です。
+  `SIOCSIFFLAGS` はアドレスのラベルを取らず（`ENODEV`）、Linux のようにそのアドレスを消すことは
+  ありません。最初の名前空間でも `lo` しか見えません。
   Linux ではホストのインターフェースが見えます。
-  netlink には `NETLINK_ROUTE`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC` しかありません
+  netlink には `NETLINK_ROUTE`、`NETLINK_USERSOCK`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC` しかありません
   （ほかは `EPROTONOSUPPORT`）。ソケット診断が伝えるのは AF_UNIX、TCP、UDP のソケット
   だけです。AF_NETLINK と AF_PACKET にはハンドラーがなく（`ENOENT`）、Linux がモジュール
   として読み込む raw ソケット、SCTP、MPTCP のハンドラーもありません。`SOCK_DESTROY` は

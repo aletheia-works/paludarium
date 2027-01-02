@@ -2700,9 +2700,8 @@ kernel.
 
 - Protection keys answer as Linux does on a CPU without them, which the
   virtual CPU is (`CPUID` reports no PKU): no key is ever allocated, not even
-  the default key 0. `pkey_alloc` gives `ENOSPC`, or `EINVAL` for a flag or
-  for rights other than `PKEY_DISABLE_ACCESS` and `PKEY_DISABLE_WRITE`;
-  `pkey_free` gives `EINVAL`; and `pkey_mprotect` with key `-1` is `mprotect`,
+  the default key 0. `pkey_alloc` gives `EINVAL` whatever its arguments
+  (`arch_set_user_pkey_access`), and so does `pkey_free`; and `pkey_mprotect` with key `-1` is `mprotect`,
   while any other key gives `EINVAL` after the checks Linux makes first (an
   empty range succeeds, an overflowing one gives `ENOMEM`).
 
@@ -6608,6 +6607,11 @@ kernel.
   rename brings it back under that root, and is found where another mount
   shows it; `..` from it, or from a directory below it, is `ENOENT` but at
   the process's root, where it stays, as Linux's `path_connected` refuses.
+  `smaps` counts a page of shared memory (of no file, a tmpfs file, a memfd
+  or System V shared memory) as dirty once a store or a `write` wrote it or
+  `fallocate` allocated it, whichever mapping shows it and whatever `msync`
+  did since, as nothing writes shmem's pages back; one that only a read brought
+  in is clean.
   `smaps_rollup` is what `smaps` counts of every VMA summed under one line,
   from the first VMA's start to the last one's end with no flags, file or
   name but `[rollup]`, as Linux's `show_smaps_rollup` makes it: `Pss` is

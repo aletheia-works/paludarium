@@ -37,6 +37,7 @@ fn runner_ready() {
 /// sorted by test name, and no test name or (mode, guest) is there twice; every
 /// line of it is an entry or a comment, so that none is read past. An entry
 /// marked `latest` has a comment above it, and the test prints their names.
+/// A case whose mode has a guest of its own runs that guest.
 /// `mise run test` runs this one by its name, on every OS.
 #[test]
 fn cases_are_listed_once_in_order() {
@@ -95,6 +96,19 @@ fn cases_are_listed_once_in_order() {
     runs.sort_unstable();
     for pair in runs.windows(2) {
         assert_ne!(pair[0], pair[1], "{:?} is there twice", pair[0]);
+    }
+    // `process` takes a mode it does not know for a plain fork and wait, so a
+    // case of a guest of its own that named it would compare nothing else.
+    let guests =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/guests/processes");
+    let process = std::fs::read_to_string(guests.join("process.c")).unwrap();
+    for (name, (mode, binary)) in entries {
+        assert!(
+            binary != "process"
+                || !guests.join(format!("{mode}.c")).exists()
+                || process.contains(&format!("\"{mode}\"")),
+            "{name}: process.c has no mode {mode:?}, and {mode}.c never runs"
+        );
     }
 }
 
@@ -1547,6 +1561,8 @@ mod linux {
         processes_anon_reopen => ("anon-reopen", "process"),
         processes_anon_thp_placement => ("anon-thp-placement", "process"),
         processes_arch_base_bounds => ("arch-base-bounds", "arch-base-bounds"),
+        // Becomes another user.
+        processes_argument_order => ("argument-order", "argument-order", root),
         processes_autoreap => ("autoreap", "process"),
         processes_beneath => ("beneath", "process"),
         processes_binds => ("binds", "process"),
@@ -1808,7 +1824,7 @@ mod linux {
         processes_map_count => ("map-count", "process", root),
         // Becomes nobody, without CAP_IPC_LOCK.
         processes_map_locked_order => ("map-locked-order", "process", root),
-        processes_maps_in_pieces => ("maps-in-pieces", "process"),
+        processes_maps_in_pieces => ("maps-in-pieces", "maps-in-pieces"),
         // Reads maps across a chroot.
         processes_maps_root => ("maps-root", "process", root),
         processes_max_map_count => ("max-map-count", "process"),
@@ -2142,6 +2158,7 @@ mod linux {
         processes_slashes => ("slashes", "process"),
         processes_smaps_flags => ("smaps-flags", "process"),
         processes_smaps_rollup => ("smaps-rollup", "process"),
+        processes_smaps_shared_memory => ("smaps-shared-memory", "smaps-shared-memory"),
         // Makes a network namespace.
         processes_snmp => ("snmp", "process", root),
         // Makes a network namespace.

@@ -784,7 +784,8 @@ fn a_root_on_the_cover_of_the_root_of_all_is_told_by_its_start() {
         let files = &e.k.files;
         assert_eq!(files.root(), b"/", "{i}");
         assert_eq!(files.root_place(), places[i], "{i}");
-        assert_eq!(files.chrooted(), i > 0, "{i}");
+        // The topmost there is the namespace's own.
+        assert_eq!(files.chrooted(), i == 1, "{i}");
         let names = ["/name", "/tmp/t/dir/name"];
         assert_eq!(names.map(|name| size(&mut e, CWD, name)), sizes, "{i}");
         // A new mount namespace has it on the copy of its mount.

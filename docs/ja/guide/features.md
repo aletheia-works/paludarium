@@ -2323,8 +2323,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 
 - 保護キーは、保護キーのない CPU での Linux と同じ答えを返します。仮想 CPU はそういう CPU
   です（`CPUID` は PKU を報告しません）。キーは、既定のキー 0 も含めて一つも割り当てられて
-  いません。`pkey_alloc` は `ENOSPC` で、フラグや `PKEY_DISABLE_ACCESS` と
-  `PKEY_DISABLE_WRITE` 以外の権利には `EINVAL` です。`pkey_free` は `EINVAL` です。
+  いません。`pkey_alloc` は、引数が何であっても `EINVAL` です
+  （`arch_set_user_pkey_access`）。`pkey_free` も `EINVAL` です。
   `pkey_mprotect` はキーが `-1` なら `mprotect` と同じで、それ以外のキーは、Linux が先に
   行う確認のあとで `EINVAL` です（空の範囲は成功し、あふれる範囲は `ENOMEM` です）。
 
@@ -5549,7 +5549,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   別のマウントからの名前変更で、入ったときのマウントのルートの外へ出た作業ディレクトリと
   ルートは、名前変更でそのルートの下へ戻るまで `/` と読め、ほかのマウントが見せる場所で
   探索されます。そこからの `..` も、その下のディレクトリからの `..` も、Linux の
-  `path_connected` と同じく `ENOENT` です。ただしプロセスのルートではそこにとどまります。`smaps_rollup` は、Linux の
+  `path_connected` と同じく `ENOENT` です。ただしプロセスのルートではそこにとどまります。`smaps` は、共有メモリー（ファイルのないもの、
+  tmpfs のファイル、memfd、System V 共有メモリー）のページを、ストアか `write` が書き込むか
+  `fallocate` が割り当てたあとは、どのマッピングが見せていても、`msync` のあとでも、ダーティーに
+  数えます。shmem のページを書き戻すものはないためです。読み込みだけで入ったページはクリーンです。`smaps_rollup` は、Linux の
   `show_smaps_rollup` と同じく、`smaps` がすべての VMA について数える値を合計して 1 行にまとめた
   ものです。範囲は最初の VMA の先頭から最後の VMA の末尾までで、フラグ、ファイル、名前はなく
   `[rollup]` だけを付けます。`Pss` は kB に丸める前に合計し、ページの種類ごとに分けます

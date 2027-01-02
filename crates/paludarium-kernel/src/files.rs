@@ -2516,7 +2516,7 @@ impl Files {
         if in_proc(p) && crate::proc_mounts::own_paths() {
             return None;
         }
-        let (namespaced, root) = (self.namespaced(), self.root());
+        let (namespaced, root) = (self.namespaced(), self.root_place());
         let mut at = namespaced.generated_in(&root, p, follow)?;
         if held_by_mount(&at) {
             return None;
@@ -2526,7 +2526,8 @@ impl Files {
         // What is mounted on an entry of the caller's own directory covers
         // it by way of `self` and `thread-self` too.
         if let Some(own) = own_place(&at.file, &at.place)
-            && let Some(covering) = namespaced.generated_in(&root, &own, follow)
+            && let Some(covering) =
+                namespaced.generated_in(&root, &on_its_mount(&namespaced, p, &at, own), follow)
             && covering.mount != at.mount
         {
             at = covering;
@@ -2551,7 +2552,7 @@ impl Files {
             } => Some((flags, read_only)),
             crate::proc_mounts::Through::Place(place) => self
                 .namespaced()
-                .generated_in(&self.root(), &place, false)
+                .generated_in(&self.root_place(), &Route::from_root(place), false)
                 .map(|at| (at.flags, at.read_only)),
             crate::proc_mounts::Through::Kept { pin, .. } => {
                 let mount = pin.mount();
@@ -2566,7 +2567,7 @@ impl Files {
     /// [`named_from`] found the walk to lead, and `ENOENT` before it looked:
     /// its text names another file.
     pub(crate) fn named(&self, dir: u64, p: Vec<u8>) -> Result<Route, Errno> {
-        let root = self.root();
+        let root = self.root_place();
         let joined = self.joined(&root, dir, p)?;
         let joined = self
             .up_from_links(&root, joined)
@@ -2588,7 +2589,7 @@ impl Files {
     /// `p`, a path from the machine's root, with what is known of where it goes
     /// up from links of a `/proc` mounted at another place ([`Self::led`]); an
     /// error with the path so far where that is not known.
-    fn up_from_links(&self, root: &[u8], mut p: Route) -> Result<Route, Route> {
+    fn up_from_links(&self, root: &Route, mut p: Route) -> Result<Route, Route> {
         for _ in 0..=40 {
             if !goes_up_anywhere(&p) {
                 return Ok(p);
@@ -2649,7 +2650,7 @@ impl Files {
         let parent = &named.prefix(slash.max(1));
         let backed = self
             .namespaced()
-            .generated_in(&self.root(), parent, true)
+            .generated_in(&self.root_place(), parent, true)
             .is_some_and(|at| at.backed);
         let (file, _) = self.through_generated(parent, true)?;
         let file = file.followed_by(&named[slash..]);
@@ -3035,9 +3036,21 @@ impl Files {
     /// Whether the root is not the mount namespace's, as Linux's
     /// `current_chrooted` finds it.
     pub(crate) fn chrooted(&self) -> bool {
-        // Failfs's root is a `Root` of `/` ([`Self::enter_failfs_root`]).
-        let fs = self.fs_struct();
-        fs.left.root.is_some() || fs.root.is_some()
+        let root = {
+            let fs = self.fs_struct();
+            if fs.left.root.is_some() {
+                return true;
+            }
+            fs.root.clone()
+        };
+        // Failfs's root is a `Root` of `/` ([`Self::enter_failfs_root`]), as is
+        // one found from a start there, which is the namespace's unless
+        // something is mounted on it.
+        root.is_some_and(|root| {
+            let place = Walks::of(&*root.fs).root_place();
+            !(place == b"/" && place.keeps_start())
+                || Walks::new(self.machine_fs()).into_cover(&place).is_some()
+        })
     }
     /// Entering a mount namespace: the working directory is its root, as
     /// Linux's `mntns_install` sets it.
@@ -3343,11 +3356,19 @@ fn name_path(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
 fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     let p = single_slashes(p);
     no_generated_link_followed(c, AT_FDCWD, &p, false)?;
+    through_to_name_by(c, p, through_magic_links)
+}
+/// `p` with the links before its last name followed as `follow` follows them.
+fn through_to_name_by(
+    c: &Context<'_>,
+    p: Vec<u8>,
+    follow: fn(&Context<'_>, Route) -> Result<Route, Errno>,
+) -> Result<Vec<u8>, Errno> {
     let end = p
         .iter()
         .rposition(|&b| b != b'/')
         .map_or(p.len(), |at| at + 1);
-    let through = through_magic_links(c, Route::from_root(&p[..end]))?.into_shown();
+    let through = follow(c, Route::from_root(&p[..end]))?.into_shown();
     let landed = c.files.jumped(&through);
     // A link of `/dev` on the way (`/dev/fd/3`) is followed too, so the
     // name is one of the directory it leads to (`/proc/self/fd`); under a
@@ -3468,7 +3489,7 @@ fn no_generated_link_followed(
         return Ok(());
     };
     let follow = follow || raw.last() == Some(&b'/');
-    let root = c.files.root();
+    let root = c.files.root_place();
     // Where each name ends.
     let ends: Vec<usize> = (1..=p.len())
         .filter(|&i| p[i - 1] != b'/' && (i == p.len() || p[i] == b'/'))
@@ -3480,8 +3501,9 @@ fn no_generated_link_followed(
         }
         // The file a walk reached there, where a symbolic link on the way
         // into `/proc` or `/dev` led ([`into_generated`]).
-        let reached = into_generated(&c.files.fs(), &p.prefix(end), true);
-        let at = generated_mount_at(&namespaced, &root, reached.as_deref().unwrap_or(&p[..end]));
+        let named = p.prefix(end);
+        let reached = into_generated(&c.files.fs(), &named, true).unwrap_or(named);
+        let at = generated_mount_at(&namespaced, &root, &reached);
         let Some(at) = at.filter(|at| at.flags & paludarium_vfs::mount_flags::NOSYMFOLLOW != 0)
         else {
             return false;
@@ -3508,21 +3530,27 @@ fn no_led_link_followed(c: &Context<'_>, dir: u64, raw: &[u8], follow: bool) -> 
     }
     no_generated_link_followed(c, dir, raw, follow)
 }
+/// Where the names of `p` end that come before the last and that its walk looks
+/// up, and where the directory ends that it starts in.
+fn names_from_start(p: &Route) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    let start = p.parted().0.len();
+    (start..p.len()).filter(|&i| p[i] == b'/')
+}
 /// The mount a walk of `p` finds a file the kernel makes on, and the file:
 /// below the kernel's own `/proc` and `/dev`, which show none of their
 /// names to a walk, the names after the last place it found.
 fn generated_mount_at(
     namespaced: &paludarium_vfs::NamespacedFs,
-    root: &[u8],
-    p: &[u8],
+    root: &Route,
+    p: &Route,
 ) -> Option<paludarium_vfs::GeneratedAt> {
     if let Some(at) = namespaced.generated_mount_in(root, p, true) {
         return Some(at);
     }
-    let (at, rest) = (1..p.len())
-        .rev()
-        .filter(|&i| p[i] == b'/')
-        .find_map(|i| Some((namespaced.generated_mount_in(root, &p[..i], true)?, &p[i..])))?;
+    let (at, rest) = names_from_start(p).rev().find_map(|i| {
+        let at = namespaced.generated_mount_in(root, &p.prefix(i), true)?;
+        Some((at, &p[i..]))
+    })?;
     let dots = rest
         .split(|&b| b == b'/')
         .any(|name| name == b"." || name == b"..");
@@ -3774,10 +3802,20 @@ fn relative_through_magic_links(c: &Context<'_>, raw: &[u8], p: Route) -> Result
         });
     }
     // One that a mount of the kernel's files led to is not the text itself.
-    if raw.first() == Some(&b'/') && p == *raw {
-        return Ok(p);
+    if raw.first() == Some(&b'/') && p == *raw && c.files.root() == b"/" {
+        // It was taken through its links as it was read, but for one with a dot
+        // before a link.
+        return Ok(past_dots(c, &p, dotted)?.unwrap_or(p));
     }
     through_links_of(c, dotted)
+}
+/// Where `p`, which its dots lead to `dotted` in `/proc` or `/dev`, goes on once a
+/// link after them leads out: none where no link does, or there are no dots.
+fn past_dots(c: &Context<'_>, p: &Route, dotted: Route) -> Result<Option<Route>, Errno> {
+    if dotted == *p {
+        return Ok(None);
+    }
+    led_past(c, &dotted)
 }
 /// Where the last link of `p` leads when that is past a magic link of a
 /// `/proc` that a mount shows at another place (`/tmp/proc/self/fd/3/f`):
@@ -3789,8 +3827,13 @@ fn last_link_past_magic(c: &Context<'_>, p: &Route) -> Result<Option<Route>, Err
     let Some((file, _)) = c.files.through_generated(p, true) else {
         return Ok(None);
     };
+    led_past(c, &file)
+}
+/// Where `file`, a path of the kernel's own `/proc` or `/dev`, goes on once a
+/// magic link on its way leads out of them: none where no link does.
+fn led_past(c: &Context<'_>, file: &Route) -> Result<Option<Route>, Errno> {
     let through = through_links_of(c, file.clone())?;
-    Ok((through != file).then_some(through))
+    Ok((through != *file).then_some(through))
 }
 /// [`Files::parent_linked`] for a call that makes or removes the
 /// last name, with a relative `raw` that goes up and into `/proc` or `/dev`
@@ -3815,7 +3858,7 @@ fn goes_up_anywhere(p: &[u8]) -> bool {
 /// call takes the very file that was checked. The rest of the call then finds
 /// such a path there too ([`Files::led`]).
 fn named_from(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Errno> {
-    let root = c.files.root();
+    let root = c.files.root_place();
     let mut p = c.files.joined(&root, dir, raw.to_vec())?;
     // As [`Files::named`] finds a path that goes up from nowhere.
     if !goes_up_anywhere(&p) && c.files.led.borrow().is_empty() {
@@ -3840,8 +3883,8 @@ fn named_from(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Errno> {
             continue;
         }
         // The first name on the way that a mount shows a file of the kernel's at.
-        let shown = (1..p.len()).filter(|&i| p[i] == b'/').find_map(|i| {
-            let at = namespaced.generated_in(&root, &p[..i], true)?;
+        let shown = names_from_start(&p).find_map(|i| {
+            let at = namespaced.generated_in(&root, &p.prefix(i), true)?;
             Some((at, i))
         });
         let (at, end) = shown.ok_or(Errno::ENOENT)?;
@@ -3889,7 +3932,7 @@ fn led_by_own_links(c: &Context<'_>, p: &Route) -> Result<Option<LedWay>, Errno>
     let Some((led, _)) = led? else {
         return Ok(None);
     };
-    let at = generated_mount_at(&c.files.namespaced(), &c.files.root(), before);
+    let at = generated_mount_at(&c.files.namespaced(), &c.files.root_place(), &p.prefix(dot));
     if at.is_some_and(|at| at.flags & paludarium_vfs::mount_flags::NOSYMFOLLOW != 0) {
         return Err(Errno(40)); // ELOOP
     }
@@ -3978,10 +4021,11 @@ fn parent_named_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Route
     }
     // An absolute way was taken through its links as it was read; where it goes
     // on from a link of a mounted `/proc`, those after that are still to go.
-    if !relative && p == named && named == raw {
+    if !relative && p == named && named == raw && past_dots(c, &p, dotted.clone())?.is_none() {
         return Ok(p);
     }
-    through_to_name(c, dotted.into_shown()).map(Route::from_root)
+    // The caller asks whether the mounts let those links be followed.
+    through_to_name_by(c, dotted.into_shown(), through_links_of).map(Route::from_root)
 }
 /// `EOPNOTSUPP` for a walk of `p` that follows a link in `/dev` from
 /// failfs's root: each one's target is absolute, and starts again at a
@@ -4917,7 +4961,7 @@ pub(crate) fn takes_no_mount(
             namespaced.on_unmounted(found)
                 || namespaced.on_removed_root(found, follow).is_some()
                 || namespaced
-                    .generated_in(&c.files.root(), found, false)
+                    .generated_in(&c.files.root_place(), &Route::from_root(found), false)
                     .is_some_and(|at| crate::proc::takes_no_mount(&at.file))
         }
         None => crate::proc::takes_no_mount(&place_at(c, dir, raw, follow)?),
@@ -5061,6 +5105,23 @@ fn own_place(file: &[u8], place: &[u8]) -> Option<Vec<u8>> {
     };
     Some([base, own.as_bytes(), b"/", rest].concat())
 }
+/// The path `place` in the mount that a walk of `p` found `at` on: from that
+/// mount's root where `p` has a start, as the mount may be covered since, else by
+/// its text.
+fn on_its_mount(
+    namespaced: &paludarium_vfs::NamespacedFs,
+    p: &Route,
+    at: &paludarium_vfs::GeneratedAt,
+    place: Vec<u8>,
+) -> Route {
+    let from_its_root = || {
+        let root = namespaced.generated_root_on(at.unique)?.place;
+        let rest = place.strip_prefix(&root[..])?;
+        let on = namespaced.mount_above(at.unique, &root)?;
+        Some(Route::on(on, root).join(rest))
+    };
+    (p.keeps_start().then(from_its_root).flatten()).unwrap_or_else(|| Route::from_root(&place[..]))
+}
 /// [`Files::through_generated`], with `/proc/self` and `/proc/thread-self`
 /// on the way followed ([`own_proc`]), as Linux's walk follows them: the
 /// generated file's path, and its place, through the bind mount while it
@@ -5177,14 +5238,9 @@ pub(crate) fn on_internal_mount(c: &Context<'_>, fd: u64) -> Result<bool, Errno>
 /// a file in them, that `mount` made; none for any other path, and for a
 /// file that is not there `ENOENT`.
 fn in_a_mount(c: &Context<'_>, p: &Route, follow: bool) -> Result<Option<Vec<u8>>, Errno> {
-    let root = c.files.root();
-    let made = |p: &[u8]| {
-        c.files
-            .namespaced()
-            .generated_in(&root, p, follow)
-            .is_some_and(|at| !at.kernel_own)
-    };
-    if !made(p) {
+    let root = c.files.root_place();
+    let shown = c.files.namespaced().generated_in(&root, p, follow);
+    if !shown.is_some_and(|at| !at.kernel_own) {
         return Ok(None);
     }
     let Some((file, place)) = generated_place(c, p, follow) else {
@@ -5202,10 +5258,10 @@ fn in_a_mount(c: &Context<'_>, p: &Route, follow: bool) -> Result<Option<Vec<u8>
 /// are files the kernel generates ([`paludarium_vfs::NamespacedFs::telling`]).
 pub(crate) fn telling_types(c: &Context<'_>, paths: &[&[u8]]) -> paludarium_vfs::NamespacedFs {
     let namespaced = c.files.namespaced();
-    let root = c.files.root();
+    let root = c.files.root_place();
     let types = paths.iter().filter_map(|path| {
         let at = namespaced
-            .generated_in(&root, path, true)
+            .generated_in(&root, &Route::from_root(*path), true)
             .filter(|at| !at.kernel_own)?;
         let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
         let stat = crate::proc_mounts::viewing(view, || {
@@ -5235,7 +5291,7 @@ pub(crate) fn seen_where_mounted(
     let generates = |path: &[u8]| {
         c.files
             .namespaced()
-            .generated_in(&c.files.root(), path, true)
+            .generated_in(&c.files.root_place(), &Route::from_root(path), true)
             .is_some()
     };
     if Generated::of(target).made() && !source.is_some_and(generates) {
@@ -6074,7 +6130,8 @@ fn generated_statfs(
     use crate::proc_mounts::Through;
     let holds = |kind: &str| !namespace || kind == "nsfs";
     let on = |place: &[u8]| {
-        generated_mount_at(&c.files.namespaced(), &c.files.root(), place)
+        let (root, place) = (c.files.root_place(), Route::from_root(place));
+        generated_mount_at(&c.files.namespaced(), &root, &place)
             .filter(|at| holds(at.kind))
             .map(|at| (at.flags, at.read_only, at.common))
     };
@@ -6642,7 +6699,7 @@ fn among_the_kernels(c: &Context<'_>, name: &Route) -> bool {
         let place = path.normalized().unwrap_or_else(|_| path.clone());
         !matches!(Generated::of(&place), Generated::Outside | Generated::Shm)
     };
-    let (namespaced, root) = (c.files.namespaced(), c.files.root());
+    let (namespaced, root) = (c.files.namespaced(), c.files.root_place());
     let shown = |path: &Route| namespaced.generated_in(&root, path, true).is_some();
     let parent = name.parent();
     by_path(name) || by_path(&parent) || shown(name) || shown(&parent)
@@ -7888,7 +7945,7 @@ fn copy_bytes(
 /// keeps the size, `FALLOC_FL_PUNCH_HOLE` frees the pages it covers, and the
 /// other modes give `EOPNOTSUPP`.
 fn fallocate(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    let d = c.files.descriptor(a[0])?;
+    let d = opened_descriptor(c, a[0])?;
     fallocate_open(c, &d, a[1] as u32, (a[2] as i64, a[3] as i64))
 }
 /// `vfs_fallocate` of the range from `offset` of `len` bytes.
@@ -8123,11 +8180,8 @@ fn cachestat(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 /// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)`, with the
 /// checks of Linux's generic_copy_file_checks and rw_verify_area in order.
 fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    if a[5] != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let input = c.files.descriptor(a[0])?;
-    let output = c.files.descriptor(a[2])?;
+    let input = opened_descriptor(c, a[0])?;
+    let output = opened_descriptor(c, a[2])?;
     // A file without a position (a pipe) is at 0, and fails as no regular file.
     let from = match offset_argument(c, a[1])? {
         Some(offset) => offset,
@@ -8137,6 +8191,9 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         Some(offset) => offset,
         None => output.file.seek(0, 1).unwrap_or(0),
     };
+    if a[5] as u32 != 0 {
+        return Err(Errno::EINVAL);
+    }
     let copied = copy_range(c, (&input, from), (&output, to), a[4], true)?;
     if copied == 0 {
         return Ok(0);
@@ -10670,7 +10727,7 @@ fn walked_cwd_stat(
     namespaced: &paludarium_vfs::NamespacedFs,
     cwd: &Route,
 ) -> Result<FileStat, Errno> {
-    let root = c.files.root();
+    let root = c.files.root_place();
     let kernels = namespaced
         .generated_mount_in(&root, cwd, true)
         .is_some_and(|at| !held_by_mount(&at));
@@ -10691,18 +10748,19 @@ fn walked_cwd_stat(
 /// do_statx and vfs_statx. As since Linux 6.11, a null path with
 /// AT_EMPTY_PATH names the descriptor like an empty one.
 fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    let (dir, flags, mask, out) = (a[0], a[2], a[3] as u32, a[4]);
-    let raw = if a[1] == 0 && flags & AT_EMPTY_PATH != 0 {
-        Vec::new()
-    } else {
-        path(c, a[1])?
-    };
+    let (dir, flags, mask, out) = (a[0], u64::from(a[2] as u32), a[3] as u32, a[4]);
     if mask & 0x8000_0000 != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE {
         return Err(Errno::EINVAL);
     }
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE) != 0 {
         return Err(Errno::EINVAL);
     }
+    // What is wrong with the path is told as it is walked.
+    let raw = if a[1] == 0 && flags & AT_EMPTY_PATH != 0 {
+        Vec::new()
+    } else {
+        path(c, a[1])?
+    };
     // Whether the file keeps inode flags, as a tmpfs one does, whose
     // `shmem_getattr` gives them as attributes.
     let noop = &mut |_: &mut u32| {};
@@ -12258,10 +12316,18 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         4 | 6 | 262 => {
             let (dir, raw, out, follow) = if n == 262 {
-                if a[3] & !0x1100 != 0 {
+                // `AT_NO_AUTOMOUNT` and `statx`'s `AT_STATX_SYNC_TYPE` too.
+                if a[3] as u32 as u64
+                    & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
+                    != 0
+                {
                     return Err(Errno::EINVAL);
                 }
-                let raw = path(c, a[1])?;
+                // A null path with it is an empty one (`getname_maybe_null`).
+                let raw = match a[1] {
+                    0 if a[3] & AT_EMPTY_PATH != 0 => Vec::new(),
+                    at => path(c, at)?,
+                };
                 // With AT_FDCWD, the working directory itself, as Linux's
                 // `vfs_fstatat` hands a dfd that is no descriptor to statx.
                 if raw.is_empty() && a[3] & 0x1000 != 0 && a[0] as i32 == -100 {
@@ -12571,10 +12637,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                                 )?;
                             }
                             None => {
-                                if let Ok(stat) = c.files.fs().metadata(&p, true)
-                                    && stat.mode & 0o170000 == 0o100000
-                                {
-                                    writable()?;
+                                match c.files.fs().metadata(&p, true) {
+                                    Ok(stat) if stat.mode & 0o170000 == 0o100000 => writable()?,
+                                    // `vfs_truncate`, which opens nothing.
+                                    Ok(stat) if stat.mode & 0o170000 != DIRECTORY => {
+                                        return Err(Errno::EINVAL);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -12881,9 +12950,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 &c.process.credentials,
                 (old_dir, &old_raw),
                 (new_dir, &new_raw),
+                (&old, &new),
                 flags,
-                |new_one| holder_there(c, if new_one { &new } else { &old }),
-                || mount_of_name(c, &old) == mount_of_name(c, &new),
+                (
+                    |new_one| holder_there(c, if new_one { &new } else { &old }),
+                    || mount_of_name(c, &old) == mount_of_name(c, &new),
+                ),
             )?;
             // A filesystem here refuses RENAME_WHITEOUT (EINVAL), but Linux
             // first refuses a name RENAME_NOREPLACE would replace, also for
@@ -12997,16 +13069,20 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             Ok(0)
         }
         133 | 259 => {
-            let (dir, raw, mode, dev) = if n == 133 {
-                (
-                    (-100i32) as u64,
-                    name_path(c, a[0])?,
-                    a[1] as u32,
-                    a[2] as u32,
-                )
+            let (dir, ptr, mode, dev) = if n == 133 {
+                ((-100i32) as u64, a[0], a[1], a[2] as u32)
             } else {
-                (a[0], name_path(c, a[1])?, a[2] as u32, a[3] as u32)
+                (a[0], a[1], a[2], a[3] as u32)
             };
+            // A `umode_t`, whose kind is looked at before the path
+            // (`may_mknod`).
+            let mode = u32::from(mode as u16);
+            match mode & 0o170000 {
+                0 | 0o100000 | 0o010000 | 0o140000 | 0o020000 | 0o060000 => {}
+                DIRECTORY => return Err(Errno::EPERM),
+                _ => return Err(Errno::EINVAL),
+            }
+            let raw = name_path(c, ptr)?;
             mknod(c, dir, &raw, mode, dev)?;
             Ok(0)
         }
@@ -13060,6 +13136,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         86 | 265 => link(c, n, a),
         88 | 266 => {
             let target = string(c, a[0])?;
+            if target.is_empty() {
+                return Err(Errno::ENOENT);
+            }
             let (dir, raw) = if n == 88 {
                 ((-100i32) as u64, name_path(c, a[1])?)
             } else {
@@ -14246,6 +14325,9 @@ impl FileHandle for DetachedRoot {
     }
     fn cached_pages(&self, first: u64, last: u64) -> u64 {
         self.file.cached_pages(first, last)
+    }
+    fn dirty_page(&self, index: u64) -> bool {
+        self.file.dirty_page(index)
     }
     fn shmem_pages(&self) -> bool {
         self.file.shmem_pages()
@@ -15478,8 +15560,41 @@ pub(crate) fn open_with(
     const O_DIRECTORY: u32 = 0o200000;
     const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
     const O_CREAT: u32 = 0o100;
-    let (p, mut shown) = match generated_place(c, &p, intent.may_follow()) {
-        Some((file, shown)) => (file, Some(shown)),
+    // One that only makes the file finds a last link itself, and so does one that
+    // may make it with a slash after the link.
+    let slash = raw.ends_with(b"/");
+    let itself = resolve == 0
+        && (intent.makes_only() || intent.create && slash)
+        && is_symlink(
+            c.files,
+            &p.prefix(crate::permissions::trimmed(&p).len().max(1)),
+        );
+    let place = (!itself).then(|| generated_place(c, &p, intent.may_follow()));
+    let (p, mut shown) = match place.flatten() {
+        Some((mut file, shown)) => {
+            let past = if resolve == 0 {
+                let past = led_past(c, &file).map_err(|e| denied_first(c, dir, &raw, flags, e));
+                none_free_first(c, reserve, past)?
+            } else {
+                None
+            };
+            let shown = past.is_none().then_some(shown);
+            file = past.unwrap_or(file);
+            // A slash in the text of a last link asks for a directory, and no file is
+            // made of such a name, whatever the kernel has there.
+            if resolve == 0 && !slash && crate::permissions::slash_ends(&*c.files.fs().at(&p), &p) {
+                if intent.create
+                    && shown.is_some()
+                    && let Ok(Some((holder, ..))) = generated_stat(c, &file.parent(), true)
+                    && holder.mode & 0o170000 == 0o040000
+                {
+                    let error = denied_first(c, dir, &raw, flags, Errno::EISDIR);
+                    return none_free_first(c, reserve, Err(error));
+                }
+                c.files.end_in_slash(&mut file);
+            }
+            (file, shown)
+        }
         None => (p, None),
     };
     REOPENED.set(None);
@@ -15920,7 +16035,7 @@ fn creating_through_link(
     if Generated::of(p).kernels() {
         return Ok((None, None));
     }
-    let slash = raw.ends_with(b"/");
+    let slash = raw.ends_with(b"/") || p.ends_with(b"/");
     let name = if slash {
         &p.prefix(crate::permissions::trimmed(p).len())
     } else {
@@ -16075,7 +16190,7 @@ fn create_in_sticky(c: &Context<'_>, p: &Route, flags: u32) -> Result<Option<Fil
     // The open has read `p` already: this is no other path of the call's, for
     // which [`Files::jumped`] would take where that one led from it.
     let read = c.files.jumps.borrow().len();
-    let through = through_magic_links(c, p.clone());
+    let through = through_links_of(c, p.clone());
     c.files.jumps.borrow_mut().truncate(read);
     let Ok(p) = through else {
         return Ok(None);
@@ -16967,12 +17082,12 @@ fn resolve_scoped(
 }
 /// Whether the link the kernel makes at `path`, which a walk in `view` came to,
 /// is on a mount that lets none follow it (`nosymfollow`).
-fn follows_none(c: &Context<'_>, path: &[u8], view: &ProcView) -> bool {
+fn follows_none(c: &Context<'_>, path: &Route, view: &ProcView) -> bool {
     match view {
         Some(at) => at.follows_none(),
         None => {
             c.files.generated_nosymfollow()
-                && generated_mount_at(&c.files.namespaced(), &c.files.root(), path)
+                && generated_mount_at(&c.files.namespaced(), &c.files.root_place(), path)
                     .is_some_and(|at| at.flags & paludarium_vfs::mount_flags::NOSYMFOLLOW != 0)
         }
     }
@@ -17198,7 +17313,7 @@ fn is_proc(c: &Context<'_>, p: &Route) -> bool {
     looked_up_at(c.files, p).is_some_and(|p| p[..] == b"/proc"[..])
         && c.files
             .namespaced()
-            .generated_mount_in(b"/", b"/proc", false)
+            .generated_mount_in(&Route::from_root("/"), &Route::from_root("/proc"), false)
             .is_some_and(|on| on.file == b"/proc")
 }
 /// Whether the thread may write and search the kernel's directory at `p` with
@@ -19560,7 +19675,9 @@ pub(crate) fn led_by_magic_links(
         (at.to_vec(), crate::proc_mounts::current())
     } else {
         let namespaced = c.files.namespaced();
-        let Some(shown) = namespaced.generated_in(&c.files.root(), at, false) else {
+        let Some(shown) =
+            namespaced.generated_in(&c.files.root_place(), &Route::from_root(at), false)
+        else {
             return Ok(None);
         };
         // The walk ends at a link that this mount refuses, and searches nothing
@@ -19958,7 +20075,11 @@ fn may_follow_task_link(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
 fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Route, FileStat), Errno> {
     let named = named_from(c, AT_FDCWD, &raw);
     let named = searched_first(c, AT_FDCWD, &raw, named)?;
-    let shown = generated_place(c, &named, true);
+    let shown = match generated_place(c, &named, true) {
+        // A name past a link of a process is looked up as any other is.
+        Some((file, _)) if !matches!(led_past(c, &file), Ok(None)) => None,
+        shown => shown,
+    };
     let p = match &shown {
         Some((file, _)) => {
             // The walk refuses a link of a `nosymfollow` mount, and asks each
@@ -20192,12 +20313,18 @@ fn exec_jumped(
     generated_directories_on_the_way(c, &p, true)?;
     for _ in 0..40 {
         // A symbolic link may have led to a magic link on the way.
-        let through = through_magic_links(c, p.clone())?;
+        let through = through_links_of(c, p.clone())?;
         if through != p {
             p = through;
             jumped = true;
         }
         if !Generated::of(&p).kernels() {
+            // So may one that the path ends in, by a `/proc` mounted elsewhere.
+            if follow && let Some(past) = last_link_past_magic(c, &p)? {
+                p = past;
+                jumped = true;
+                continue;
+            }
             let Err(error) = c.files.fs().metadata(&p, follow) else {
                 return Ok(jumped.then_some(p));
             };

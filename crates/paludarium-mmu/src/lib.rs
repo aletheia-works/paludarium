@@ -3246,6 +3246,13 @@ pub trait PageSource: Send + Sync {
         let _ = offset;
         true
     }
+    /// Whether the file keeps the page at `offset` dirty itself, whatever
+    /// wrote it: shmem's folio of a page that was written or allocated, which
+    /// no write-back cleans.
+    fn stays_dirty(&self, offset: u64) -> bool {
+        let _ = offset;
+        false
+    }
     /// The `vm_flags` ([`vm`]) of a VMA of this memory, from those of a
     /// mapping of an ordinary file: a file's `mmap` may add its own, and one
     /// on a file system that runs nothing (`SB_I_NOEXEC`, as Linux's pseudo
@@ -4863,7 +4870,8 @@ impl AddressSpaceData {
     /// frame of its own is anonymous, and dirty, as Linux's is once written;
     /// a page of a segment is its file's until it is written ([`Page::cache`],
     /// or [`Page::pristine`] without a page cache). The page cache's pages are dirty when a store
-    /// changed them since they were written back. A page that more than one
+    /// changed them since they were written back, by any mapping, and a shmem
+    /// file's for good ([`PageSource::stays_dirty`]). A page that more than one
     /// entry maps ([`FrameCell::maps`]) is shared, and counts in `pss` for
     /// its share, as `smaps_account` takes the precise map count; a page of
     /// memory the whole machine shares ([`PageSource::shared_by_machine`])
@@ -4893,8 +4901,15 @@ impl AddressSpaceData {
                 let written = self.mapping_at(page).is_some_and(|m| m.anon_vma.is_some());
                 let anonymous =
                     !shared && !entry.cache && !entry.pristine && (!entry.file || written);
-                let dirty = anonymous && !entry.lazy
-                    || (shared && bytes.is_some_and(|b| b.dirty.load(Ordering::Acquire)));
+                let dirty = if anonymous {
+                    !entry.lazy
+                } else {
+                    (shared || entry.cache)
+                        && (bytes.is_some_and(|b| b.dirty.load(Ordering::Acquire))
+                            || self
+                                .file_at(page)
+                                .is_some_and(|(source, offset)| source.stays_dirty(offset)))
+                };
                 usage.lazyfree += u64::from(anonymous && entry.lazy);
                 usage.resident += 1;
                 usage.referenced += u64::from(entry.young.load(Ordering::Relaxed));

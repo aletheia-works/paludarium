@@ -1064,31 +1064,37 @@ impl NamespacedFs {
     pub fn generated_nosymfollow(&self) -> bool {
         self.table.generated_nosymfollow.load(Ordering::SeqCst)
     }
-    /// [`Self::generated`] for a process whose root is the resolved
-    /// `root`: an absolute symbolic link on the way starts there, and `..`
-    /// stops there, as the walk of a process under `chroot` goes.
+    /// [`Self::generated`] for a process whose root is the directory `root`:
+    /// an absolute symbolic link on the way starts there, and `..` stops
+    /// there, as the walk of a process under `chroot` goes. It is looked for
+    /// from where `path` starts, below what covers that directory since.
     #[must_use]
-    pub fn generated_in(&self, root: &[u8], path: &[u8], follow: bool) -> Option<GeneratedAt> {
-        if root == self.root.as_slice() {
-            return self.generated_of(path, follow);
+    pub fn generated_in(&self, root: &Route, path: &Route, follow: bool) -> Option<GeneratedAt> {
+        if !self.shows_generated() {
+            return None;
         }
-        self.rooted(root).generated_of(path, follow)
+        self.generated_mount_in(root, path, follow)
     }
     /// Whether a walk of `path` by a process whose root is `root` comes to a
     /// `..` after what may be a link of the kernel's in a mount of its files
     /// (`/tmp/proc/self/cwd/..`), which the text of the path does not tell the
     /// end of. No call of this file system goes on there (`ENOENT`).
     #[must_use]
-    pub fn goes_up_from_a_link(&self, root: &[u8], path: &[u8]) -> bool {
+    pub fn goes_up_from_a_link(&self, root: &Route, path: &Route) -> bool {
         if !self.shows_generated() {
             return false;
         }
         let entries = self.table.snapshot();
         let mut noted = Noted::default();
         // Only what the walk met counts.
-        let _ =
-            self.rooted(root)
-                .walk_noting(&entries, path, false, Last::Missing, true, &mut noted);
+        let _ = self.started_at(root, path).walk_noting(
+            &entries,
+            path,
+            false,
+            Last::Missing,
+            true,
+            &mut noted,
+        );
         noted.up_from_link
     }
     /// [`Self::generated_in`], the kernel's own `/proc` and `/dev` where
@@ -1096,17 +1102,28 @@ impl NamespacedFs {
     #[must_use]
     pub fn generated_mount_in(
         &self,
-        root: &[u8],
-        path: &[u8],
+        root: &Route,
+        path: &Route,
         follow: bool,
     ) -> Option<GeneratedAt> {
-        if root == self.root.as_slice() {
+        if *root == self.root && !root.keeps_start() && !path.keeps_start() {
             return self.generated_mount_of(path, follow);
         }
-        self.rooted(root).generated_mount_of(path, follow)
+        self.started_at(root, path).generated_mount_of(path, follow)
     }
-    /// The same file system for a process whose root is `root`.
-    fn rooted(&self, root: &[u8]) -> Self {
+    /// The same file system for a process whose root is the directory `root`,
+    /// and for paths into where `path` starts.
+    fn started_at(&self, root: &Route, path: &Route) -> Self {
+        let entries = self.table.snapshot();
+        // One whose mount is not here is walked by its text.
+        let below = |place: &Route| {
+            let (on, path) = place.start()?;
+            let below = Below {
+                on: on.unique(),
+                path: path.to_vec(),
+            };
+            below.found(&entries).map(|_| below)
+        };
         // The walk reads only the machine's file system and the table.
         Self {
             lower: Arc::clone(&self.lower),
@@ -1114,11 +1131,11 @@ impl NamespacedFs {
             settled: self.settled.clone(),
             table: Arc::clone(&self.table),
             root: root.to_vec(),
-            root_from: None,
+            root_from: below(root),
             failfs: false,
             lower_devices: self.lower_devices,
             types: Vec::new(),
-            below: self.below.clone(),
+            below: below(path),
             allowed: None,
         }
     }

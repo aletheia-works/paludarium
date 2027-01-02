@@ -1005,8 +1005,8 @@ fn up_out_of_a_mount(files: &Files, dir: u64, raw: &[u8]) -> Result<Option<Route
     if !raw.windows(2).any(|two| two == b"..") || !namespace.shows_generated() {
         return Ok(None);
     }
-    let root = files.root();
-    let on = |place: &[u8]| {
+    let root = files.root_place();
+    let on = |place: &Route| {
         namespace
             .generated_in(&root, place, false)
             .map(|at| at.mount)
@@ -1022,10 +1022,11 @@ fn up_out_of_a_mount(files: &Files, dir: u64, raw: &[u8]) -> Result<Option<Route
     }
     // How far the start is below the mount's root.
     let mut below = 0_i64;
-    let mut above = &place[..];
-    while let Some(slash) = above.iter().rposition(|&b| b == b'/').filter(|&at| at > 0) {
-        above = &above[..slash];
-        if on(above) != Some(mount) {
+    let fs = files.fs();
+    let mut above = place.clone();
+    while let Some(holder) = fs.holder(&above).filter(|at| *at != b"/") {
+        above = holder;
+        if on(&above) != Some(mount) {
             break;
         }
         below += 1;
@@ -1043,8 +1044,10 @@ fn up_out_of_a_mount(files: &Files, dir: u64, raw: &[u8]) -> Result<Option<Route
 }
 /// Whether a mount shows, at `path`, a file of the kernel's of which `is` holds:
 /// its own path, and the directory and the name in that.
-fn shows(files: &Files, path: &[u8], is: impl Fn(&[u8], (&[u8], &[u8])) -> bool) -> bool {
-    let shown = files.namespaced().generated_in(&files.root(), path, false);
+fn shows(files: &Files, path: &Route, is: impl Fn(&[u8], (&[u8], &[u8])) -> bool) -> bool {
+    let shown = files
+        .namespaced()
+        .generated_in(&files.root_place(), path, false);
     shown.is_some_and(|at| {
         let slash = at.file.iter().rposition(|&b| b == b'/').unwrap_or(0);
         is(&at.file, (&at.file[..slash.max(1)], &at.file[slash + 1..]))
@@ -1198,12 +1201,14 @@ fn searched_in_dev<'a>(
 /// `stat`, which the file system gave for `path`, with the mode and owner
 /// `/dev` or `/dev/pts` has now where a bind mount shows it: the mount holds
 /// what they were when it was made.
-fn as_it_is(files: &Files, path: &[u8], stat: FileStat) -> FileStat {
+fn as_it_is(files: &Files, path: &Route, stat: FileStat) -> FileStat {
     use crate::devices::Entry;
     if stat.mode & TYPE != DIRECTORY {
         return stat;
     }
-    let shown = files.namespaced().generated_in(&files.root(), path, false);
+    let shown = files
+        .namespaced()
+        .generated_in(&files.root_place(), path, false);
     match shown.and_then(|at| Some((crate::devices::entry(&at.file)?, at))) {
         Some((entry @ (Entry::Directory | Entry::Pts), at)) => files.nodes_of(&at.file).stat(entry),
         _ => stat,
@@ -1562,12 +1567,17 @@ struct Renamed {
 }
 
 impl Renamed {
-    /// Both names, or `EXDEV` with their directories on two mounts, bind
-    /// mounts of the same files too. None where a directory is not there or
-    /// a last name is no name, which the call finds.
-    fn of(files: &Files, old: (u64, &[u8]), new: (u64, &[u8])) -> Result<Option<Self>, Errno> {
-        let place = |(dir, raw): (u64, &[u8])| -> Option<(Route, Route)> {
-            let parent = crate::files::looked_up_at(files, &directory_of(files, dir, raw)?)?;
+    /// Both names, each as written and where the call found it, or `EXDEV`
+    /// with their directories on two mounts, bind mounts of the same files too.
+    /// None where a directory is not there or a last name is no name, which the
+    /// call finds.
+    fn of(
+        files: &Files,
+        old: (&[u8], &Route),
+        new: (&[u8], &Route),
+    ) -> Result<Option<Self>, Errno> {
+        let place = |(raw, found): (&[u8], &Route)| -> Option<(Route, Route)> {
+            let parent = crate::files::looked_up_at(files, &found.parent())?;
             let stat = files.fs().metadata(&parent, true).ok()?;
             if !last_is_name(raw) || stat.mode & TYPE != DIRECTORY {
                 return None;
@@ -1585,7 +1595,7 @@ impl Renamed {
         Ok(Some(Self {
             old: from,
             new: to,
-            slash: (slash_after_name(old.1), slash_after_name(new.1)),
+            slash: (slash_after_name(old.0), slash_after_name(new.0)),
         }))
     }
     /// What the lookups and a trailing slash say, before any permission to
@@ -1673,7 +1683,8 @@ impl RenameAccess {
     }
 }
 
-/// `rename`'s checks of the names, when both are on one filesystem (else
+/// `rename`'s checks of the names `old` and `new`, which the call found at
+/// `old_found` and `new_found`, when both are on one filesystem (else
 /// EXDEV, which the call finds first): its mount not read-only (`EROFS`,
 /// before the names are looked up), then what `do_renameat2` refuses
 /// before the security hooks see the rename. What the rename then asks of
@@ -1685,15 +1696,15 @@ pub(crate) fn rename(
     creds: &Credentials,
     old: (u64, &[u8]),
     new: (u64, &[u8]),
+    (old_found, new_found): (&Route, &Route),
     flags: u32,
-    holder_there: impl Fn(bool) -> Result<(), Errno>,
-    devices: impl Fn() -> bool,
+    (holder_there, devices): (impl Fn(bool) -> Result<(), Errno>, impl Fn() -> bool),
 ) -> Result<Option<RenameAccess>, Errno> {
     let files = at.files();
     let from = search(at, creds, old.0, last_itself(old.1), false)?;
     let to = search(at, creds, new.0, last_itself(new.1), false)
         .or_else(|e| holder_there(false).and(Err(e)))?;
-    let names = Renamed::of(files, old, new)?;
+    let names = Renamed::of(files, (old.1, old_found), (new.1, new_found))?;
     // Both ways are walked before either last name is looked up.
     if names.is_none() {
         holder_there(false)?;

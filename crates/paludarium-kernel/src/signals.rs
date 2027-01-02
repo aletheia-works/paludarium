@@ -5,7 +5,7 @@ use paludarium_cpu::segments::{self, SegmentFault};
 use paludarium_cpu::{CpuState, FX_WRITTEN, INITIAL_MXCSR, X87, flag, reg};
 use paludarium_host::ClockId;
 use paludarium_mmu::AddressSpace;
-use paludarium_types::{GuestAddr, USER_ADDRESS_LIMIT};
+use paludarium_types::{Errno, GuestAddr, USER_ADDRESS_LIMIT};
 
 pub(crate) const SA_ONSTACK: u64 = 0x0800_0000;
 pub(crate) const SA_NODEFER: u64 = 0x4000_0000;
@@ -35,6 +35,9 @@ pub(crate) fn immutable_set(actions: &std::collections::BTreeMap<i32, SignalActi
         .filter(|(n, a)| (1..=64).contains(*n) && a.flags & SA_IMMUTABLE != 0)
         .fold(0, |set, (n, _)| set | 1 << (n - 1))
 }
+const SS_ONSTACK: u32 = 1;
+pub(crate) const SS_AUTODISARM: u32 = 1 << 31;
+const MINSIGSTKSZ: u64 = 2048;
 const FRAME_SIZE: usize = 1024;
 const UC: usize = 8;
 const SC: usize = UC + 40;
@@ -540,12 +543,71 @@ pub(crate) fn bit(number: i32) -> u64 {
 pub(crate) fn unblockable() -> u64 {
     (1 << 8) | (1 << 18)
 }
-pub(crate) fn on_altstack(cpu: &CpuState, stack: AltStack) -> bool {
-    stack.flags & SS_DISABLE == 0
-        && cpu.gpr[reg::RSP] >= stack.sp
-        && cpu.gpr[reg::RSP]
-            .checked_sub(stack.sp)
-            .is_some_and(|offset| offset < stack.size)
+/// Whether the stack pointer `sp` is in `stack` (`__on_sig_stack`): its top
+/// is, its lowest address is not.
+fn within(stack: AltStack, sp: u64) -> bool {
+    sp > stack.sp && sp - stack.sp <= stack.size
+}
+/// Whether a thread with the stack pointer `sp` runs on `stack`
+/// (`on_sig_stack`): never on one with SS_AUTODISARM.
+pub(crate) fn on_altstack(stack: AltStack, sp: u64) -> bool {
+    stack.flags & SS_AUTODISARM == 0 && within(stack, sp)
+}
+/// What `sigaltstack` says of `stack` to a thread with the stack pointer
+/// `sp` (`sas_ss_flags`).
+pub(crate) fn altstack_state(stack: AltStack, sp: u64) -> u32 {
+    if stack.size == 0 {
+        SS_DISABLE
+    } else {
+        u32::from(on_altstack(stack, sp))
+    }
+}
+/// Takes `new` as the thread's alternate stack, for `sigaltstack` and for
+/// the frame of `rt_sigreturn`, if the thread, whose stack pointer is `sp`,
+/// may have it (`do_sigaltstack`).
+pub(crate) fn take_altstack(
+    process: &mut ThreadState,
+    sp: u64,
+    new: AltStack,
+) -> Result<(), Errno> {
+    if on_altstack(process.alt_stack, sp) {
+        return Err(Errno::EPERM);
+    }
+    // No change is none, though it could not be made, as of no stack with
+    // the flags that an `execve` left.
+    if process.alt_stack == new && matches!(new.flags & !SS_AUTODISARM, 0..=SS_DISABLE) {
+        return Ok(());
+    }
+    process.alt_stack = match new.flags & !SS_AUTODISARM {
+        SS_DISABLE => AltStack {
+            flags: new.flags,
+            ..AltStack::default()
+        },
+        0 | SS_ONSTACK if new.size < MINSIGSTKSZ => return Err(Errno::ENOMEM),
+        0 | SS_ONSTACK => new,
+        _ => return Err(Errno::EINVAL),
+    };
+    Ok(())
+}
+/// The last exception of a thread's own code that gave it a signal, which
+/// every handler's frame shows (Linux's `thread.trap_nr`, `error_code` and
+/// `cr2`): a new thread or process has its maker's, and an exec keeps it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LastFault {
+    pub trap: u64,
+    pub error: u64,
+    /// That of the last page fault among them.
+    pub address: u64,
+}
+/// [`queue`], of the signal of an exception of the thread's own code, which
+/// is its last one from then on, whether the signal is taken or not.
+pub(crate) fn queue_fault(process: &mut ThreadState, signal: PendingSignal) {
+    let last = &mut process.last_fault;
+    (last.trap, last.error) = (signal.trap, signal.error);
+    if signal.trap == 14 {
+        last.address = signal.addr;
+    }
+    queue(process, signal);
 }
 pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     if signal.number == 18 {
@@ -873,12 +935,13 @@ pub(crate) fn install(
     stack_limits: (u64, u64, paludarium_mmu::Overcommit),
 ) -> Result<(), ()> {
     let old_stack = process.alt_stack;
-    let already_on = on_altstack(cpu, old_stack);
-    let top = if action.flags & SA_ONSTACK != 0 && !already_on && old_stack.flags & SS_DISABLE == 0
-    {
-        old_stack.sp.checked_add(old_stack.size).ok_or(())?
+    let sp = cpu.gpr[reg::RSP];
+    let below = sp.wrapping_sub(128);
+    let enters = action.flags & SA_ONSTACK != 0 && altstack_state(old_stack, below) == 0;
+    let top = if enters {
+        old_stack.sp.wrapping_add(old_stack.size)
     } else {
-        cpu.gpr[reg::RSP].checked_sub(128).ok_or(())?
+        sp.checked_sub(128).ok_or(())?
     };
     let base = (top.checked_sub(FRAME_SIZE as u64).ok_or(())? & !15)
         .checked_sub(8)
@@ -888,6 +951,8 @@ pub(crate) fn install(
         .is_none_or(|end| end > USER_ADDRESS_LIMIT)
         || action.handler >= USER_ADDRESS_LIMIT
         || action.restorer >= USER_ADDRESS_LIMIT
+        // A frame that leaves the alternate stack is not written.
+        || (enters || on_altstack(old_stack, sp)) && !within(old_stack, base)
     {
         return Err(());
     }
@@ -906,11 +971,7 @@ pub(crate) fn install(
         },
     );
     put(&mut b, UC + 16, old_stack.sp);
-    put(
-        &mut b,
-        UC + 24,
-        u64::from(old_stack.flags | u32::from(already_on)),
-    );
+    put(&mut b, UC + 24, u64::from(old_stack.flags));
     put(&mut b, UC + 32, old_stack.size);
     for (slot, reg) in REGS.iter().enumerate() {
         put(&mut b, SC + slot * 8, cpu.gpr[*reg]);
@@ -919,14 +980,11 @@ pub(crate) fn install(
     put(&mut b, SC + 136, cpu.rflags);
     // cs, gs, fs and ss: gs and fs are 0, as Linux's 64-bit frame has them.
     put(&mut b, SC + 144, u64::from(cs) | u64::from(ss) << 48);
-    put(&mut b, SC + 152, signal.error);
-    put(&mut b, SC + 160, signal.trap);
+    // Of the last exception, whatever the signal is of.
+    put(&mut b, SC + 152, process.last_fault.error);
+    put(&mut b, SC + 160, process.last_fault.trap);
     put(&mut b, SC + 168, process.signal_mask);
-    put(
-        &mut b,
-        SC + 176,
-        if signal.trap == 14 { signal.addr } else { 0 },
-    );
+    put(&mut b, SC + 176, process.last_fault.address);
     put(&mut b, SC + 184, base + fp as u64);
     put(&mut b, MASK, process.signal_mask);
     b[INFO..INFO + 128].copy_from_slice(&siginfo(process, &signal));
@@ -955,24 +1013,14 @@ pub(crate) fn install(
         process.signal_mask |= 1u64 << (signal.number - 1)
     }
     process.signal_mask &= !unblockable();
-    if old_stack.flags & (1 << 31) != 0
-        && on_altstack(
-            &CpuState {
-                gpr: {
-                    let mut g = cpu.gpr;
-                    g[reg::RSP] = base;
-                    g
-                },
-                ..cpu.clone()
-            },
-            old_stack,
-        )
-    {
+    if old_stack.flags & SS_AUTODISARM != 0 {
         process.alt_stack = AltStack::default();
     }
-    // A handler starts with the x87 and SSE state as after a reset.
+    // A handler starts with the x87 and SSE state, the XMM registers among
+    // it, as after a reset (`fpu__clear_user_states`).
     cpu.x87 = X87::default();
     cpu.mxcsr = INITIAL_MXCSR;
+    cpu.xmm = [0; 16];
     cpu.rip = GuestAddr(action.handler);
     cpu.gpr[reg::RSP] = base;
     cpu.gpr[reg::RDI] = signal.number as u64;
@@ -1020,6 +1068,13 @@ pub(crate) fn restore(
         cpu.gpr[reg::RAX] = 0;
         return Err(());
     }
+    // `restore_altstack`: one that `sigaltstack` would refuse is left.
+    let stack = AltStack {
+        sp: get(&b, UC + 16),
+        flags: get(&b, UC + 24) as u32,
+        size: get(&b, UC + 32),
+    };
+    let _ = take_altstack(process, cpu.gpr[reg::RSP], stack);
     let restored = restore_read(process, cpu, mem, &b);
     if restored.is_err() {
         process.signal_mask = get(&b, MASK) & !unblockable();
@@ -1027,7 +1082,8 @@ pub(crate) fn restore(
     }
     restored
 }
-/// Whether the SIGSEGV of a signal frame that could not be restored is
+/// Whether the SIGSEGV of a signal frame that could not be restored, or not
+/// written, is
 /// forced on the thread as Linux's `force_sig` does it: from the kernel
 /// (`SI_KERNEL`), ahead of the signals that wait, and fatal where the
 /// thread blocks or ignores it ([`crate::rseq::forced_sigsegv`]). Not where
@@ -1103,6 +1159,8 @@ fn restore_read(
     // FS/GS bases are thread state, not members of Linux sigcontext.
     restored.fs_base = cpu.fs_base;
     restored.gs_base = cpu.gs_base;
+    // So is whether the time stamp counter may be read (`TIF_NOTSC`).
+    restored.tsc_faults = cpu.tsc_faults;
     let fp = get(b, SC + 184);
     if fp != 0 {
         let mut f = [0u8; 512];
@@ -1139,21 +1197,7 @@ fn restore_read(
     }) {
         restored.repeat_continuation = None
     }
-    let alt = AltStack {
-        sp: get(b, UC + 16),
-        flags: get(b, UC + 24) as u32 & !1,
-        size: get(b, UC + 32),
-    };
-    if alt.flags & !(SS_DISABLE | (1 << 31)) != 0
-        || alt
-            .sp
-            .checked_add(alt.size)
-            .is_none_or(|end| end > USER_ADDRESS_LIMIT)
-    {
-        return Err(());
-    }
     process.signal_mask = get(b, MASK) & !unblockable();
-    process.alt_stack = alt;
     process.frames.pop();
     *cpu = restored;
     Ok(fault)

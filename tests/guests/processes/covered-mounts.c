@@ -18,6 +18,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef OPEN_TREE_CLONE
+#define OPEN_TREE_CLONE 1
+#endif
+
 #define T "/tmp/covered-mounts"
 #define COUNT(a) (sizeof(a) / sizeof *(a))
 

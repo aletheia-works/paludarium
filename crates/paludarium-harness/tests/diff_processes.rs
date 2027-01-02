@@ -1557,6 +1557,8 @@ mod linux {
         processes_anon_reopen => ("anon-reopen", "process"),
         processes_anon_thp_placement => ("anon-thp-placement", "process"),
         processes_arch_base_bounds => ("arch-base-bounds", "arch-base-bounds"),
+        // Becomes another user.
+        processes_argument_order => ("argument-order", "argument-order", root),
         processes_autoreap => ("autoreap", "process"),
         processes_beneath => ("beneath", "process"),
         processes_binds => ("binds", "process"),
@@ -2117,6 +2119,8 @@ mod linux {
         processes_shm_hugetlb => ("shm-hugetlb", "process"),
         processes_shmem_fault_charge => ("shmem-fault-charge", "process"),
         processes_shmem_populate => ("shmem-populate", "process"),
+        // Makes a network namespace as root.
+        processes_shut_for_reading => ("shut-for-reading", "shut-for-reading", root),
         // Changes IDs as root.
         processes_sigio_owner => ("sigio-owner", "sigio-owner", root),
         processes_signal => ("signal", "process"),
@@ -2150,6 +2154,7 @@ mod linux {
         processes_slashes => ("slashes", "process"),
         processes_smaps_flags => ("smaps-flags", "process"),
         processes_smaps_rollup => ("smaps-rollup", "process"),
+        processes_smaps_shared_memory => ("smaps-shared-memory", "smaps-shared-memory"),
         // Makes a network namespace.
         processes_snmp => ("snmp", "process", root),
         // Makes a network namespace.
@@ -2448,6 +2453,7 @@ mod linux {
         sigpending_timers => ("sigpending-timers", "sigpending", root),
         sigreturn_bad_rsp => ("sigreturn-bad-rsp", "sigreturn-bad-rsp"),
         sigreturn_kernel_rip => ("sigreturn-kernel-rip", "sigreturn-kernel-rip"),
+        sigreturn_to_vsyscall => ("sigreturn-to-vsyscall", "sigreturn-to-vsyscall"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         socket_empty_fault => ("socket-empty-fault", "socket-empty-fault", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).

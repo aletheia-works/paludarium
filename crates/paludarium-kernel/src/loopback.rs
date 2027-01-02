@@ -17,7 +17,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use paludarium_host::net::{Driver, Phase, Stream};
 use paludarium_types::Errno;
 use std::hash::DefaultHasher;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 pub(crate) mod segments;
@@ -75,6 +75,8 @@ pub(crate) struct Link {
     /// When each side's end reached the other, on the host's monotonic
     /// clock, or [`NOT_ENDED`].
     ended: [AtomicU64; 2],
+    /// Whether each side's socket is shut for reading.
+    deaf: [AtomicBool; 2],
     /// What each side had written and not sent when its last bytes reached
     /// the other ([`Flows::unsent`]), for its waker, which runs with `flows`
     /// locked.
@@ -242,6 +244,7 @@ impl Link {
             })),
             first: AtomicU8::new(NO_SIDE),
             ended: [AtomicU64::new(NOT_ENDED), AtomicU64::new(NOT_ENDED)],
+            deaf: Default::default(),
             unsent: [AtomicU64::new(0), AtomicU64::new(0)],
             waiting: [AtomicU64::new(0), AtomicU64::new(0)],
             host: Arc::clone(host),
@@ -279,6 +282,10 @@ impl Link {
         server.connected(Some(server_local));
         client.connected(Some(client_local));
         link
+    }
+    /// `side`'s socket is shut for reading ([`Self::pump`]).
+    pub(crate) fn shut_reading(&self, side: usize) {
+        self.deaf[side].store(true, Ordering::SeqCst);
     }
     /// Closes `side` with a reset, as Linux's `tcp_close` sends one for
     /// unread data or a zero linger time, and `inet_csk_listen_stop` for a
@@ -359,7 +366,8 @@ impl Link {
     /// to the other, as far as the other's buffer takes it, and each side's
     /// end after its bytes ([`Flows`]). A side that sends to a closed peer
     /// gets a reset, as Linux's peer answers data after its close
-    /// (`tcp_rcv_state_process`).
+    /// (`tcp_rcv_state_process`), and so does one that sends to a peer shut
+    /// both ways that has not had its end: that one is reset too.
     fn pump(&self) {
         let mut guard = self.ends.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(ends) = guard.as_mut() else { return };
@@ -409,6 +417,10 @@ impl Link {
             }
             loop {
                 let closed = gone(peer);
+                let deaf = !closed
+                    && !ends.ended[from]
+                    && self.deaf[1 - from].load(Ordering::SeqCst)
+                    && peer.readiness().write_closed;
                 // The bytes leave the sender as they count as moved, which
                 // a filter looks at too.
                 let (bytes, at) = {
@@ -416,7 +428,7 @@ impl Link {
                     let Some((len, at)) = flows.arrival(1 - from) else {
                         break;
                     };
-                    let bytes = if closed {
+                    let bytes = if closed || deaf {
                         Vec::new()
                     } else {
                         // Its waker reads what is left unsent.
@@ -426,7 +438,10 @@ impl Link {
                     flows.gave(1 - from, &bytes);
                     (bytes, at)
                 };
-                if closed {
+                if deaf {
+                    peer.fail(ECONNRESET);
+                }
+                if closed || deaf {
                     // The closed side answers with a reset, which ends its
                     // `TIME_WAIT` too.
                     self.first.store(RESET, Ordering::SeqCst);

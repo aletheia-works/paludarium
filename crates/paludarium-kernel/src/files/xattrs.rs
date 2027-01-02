@@ -184,6 +184,14 @@ impl Target {
     fn at_descriptor(c: &Context<'_>, fd: u64) -> Result<Self, Errno> {
         Self::of(c.files.descriptor(fd)?)
     }
+    /// The open file `fd`, or the working directory for `AT_FDCWD`, as
+    /// `path_setxattrat` and `path_getxattrat` walk no path from a number below 0.
+    fn at_descriptor_or_here(c: &Context<'_>, fd: u64) -> Result<Self, Errno> {
+        if fd as i32 == AT_FDCWD {
+            return Self::found(c, c.files.cwd_path()?, true, None);
+        }
+        Self::at_descriptor(c, fd)
+    }
     /// An open file's: `EBADF` for an `O_PATH` one.
     fn of(d: super::Descriptor) -> Result<Self, Errno> {
         if d.file.flags() & O_PATH != 0 {
@@ -839,7 +847,7 @@ pub(super) fn call(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         ),
         190 => set(
             c,
-            |c| Target::at_descriptor(c, a[0]),
+            |c| Target::at_descriptor_or_here(c, a[0]),
             [a[1], a[2], a[3], a[4]],
         ),
         191 | 192 => get(
@@ -847,7 +855,11 @@ pub(super) fn call(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
             |c| Target::at_path(c, a[0], n == 191),
             [a[1], a[2], a[3]],
         ),
-        193 => get(c, |c| Target::at_descriptor(c, a[0]), [a[1], a[2], a[3]]),
+        193 => get(
+            c,
+            |c| Target::at_descriptor_or_here(c, a[0]),
+            [a[1], a[2], a[3]],
+        ),
         194 | 195 => list(c, &Target::at_path(c, a[0], n == 194)?, a[1], a[2]),
         196 => list(c, &Target::at_descriptor(c, a[0])?, a[1], a[2]),
         197 | 198 => remove(c, |c| Target::at_path(c, a[0], n == 197), a[1]),

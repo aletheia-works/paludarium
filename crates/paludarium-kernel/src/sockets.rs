@@ -3441,13 +3441,15 @@ const SO_BINDTOIFINDEX: u32 = 62;
 const SO_DETACH_REUSEPORT_BPF: u32 = 68;
 const SO_BUF_LOCK: u32 = 72;
 const SO_RESERVE_MEM: u32 = 73;
-const SO_RCVMARK: u32 = 75;
 const SO_DEVMEM_DONTNEED: u32 = 80;
-const SO_RCVPRIORITY: u32 = 82;
 /// `SOCK_SNDBUF_LOCK` and `SOCK_RCVBUF_LOCK`, which `SO_BUF_LOCK` shows: a
 /// size the caller set, which Linux does not tune.
 const SEND_BUFFER_SET: i32 = 1;
 const RECEIVE_BUFFER_SET: i32 = 2;
+/// `SO_RCVMARK` and `SO_RCVPRIORITY`, which give nothing of what an AF_UNIX
+/// socket receives.
+const SO_RCVMARK: u32 = 75;
+const SO_RCVPRIORITY: u32 = 82;
 const SO_INCOMING_CPU: u32 = 49;
 /// `SO_ATTACH_FILTER`, a classic filter, and `SO_GET_FILTER`, which gets
 /// it: one number, set and got.
@@ -3481,6 +3483,8 @@ struct Options {
     send_buffer: i32,
     receive_buffer: i32,
     mark: i32,
+    receive_mark: bool,
+    receive_priority: bool,
     busy_poll: i32,
     incoming_cpu: i32,
     receive_timeout: Timeout,
@@ -3489,11 +3493,9 @@ struct Options {
     receive_low_water: i32,
     /// The options that an internet socket keeps too.
     kept: crate::inet::kept::Kept,
-    /// `SO_RXQ_OVFL`, `SO_RCVMARK` and `SO_RCVPRIORITY`, which make no
-    /// message of an AF_UNIX socket tell anything more.
+    /// `SO_RXQ_OVFL`, which makes no message of an AF_UNIX socket tell
+    /// anything more.
     tell_drops: bool,
-    tell_mark: bool,
-    tell_priority: bool,
     /// `SO_SELECT_ERR_QUEUE`: an error shows as `POLLPRI` too.
     error_is_urgent: bool,
     /// `SO_BUF_LOCK`.
@@ -3626,6 +3628,8 @@ impl Default for Options {
             send_buffer: DEFAULT_BUFFER,
             receive_buffer: DEFAULT_BUFFER,
             mark: 0,
+            receive_mark: false,
+            receive_priority: false,
             busy_poll: 0,
             incoming_cpu: -1,
             receive_timeout: Timeout::Forever,
@@ -3633,8 +3637,6 @@ impl Default for Options {
             receive_low_water: 1,
             kept: crate::inet::kept::Kept::default(),
             tell_drops: false,
-            tell_mark: false,
-            tell_priority: false,
             error_is_urgent: false,
             buffer_lock: 0,
             pacing_rate: u64::MAX,
@@ -3787,13 +3789,13 @@ fn set_option_on(
         SO_NO_CHECK => options.no_check = on,
         SO_PRIORITY => options.priority = value,
         SO_MARK => options.mark = value,
+        SO_RCVMARK => options.receive_mark = on,
+        SO_RCVPRIORITY => options.receive_priority = on,
         SO_BUSY_POLL => options.busy_poll = value,
         SO_INCOMING_CPU => options.incoming_cpu = value,
         SO_RCVLOWAT => options.receive_low_water = if value < 0 { i32::MAX } else { value.max(1) },
         SO_BSDCOMPAT => {}
         SO_RXQ_OVFL => options.tell_drops = on,
-        SO_RCVMARK => options.tell_mark = on,
-        SO_RCVPRIORITY => options.tell_priority = on,
         SO_SELECT_ERR_QUEUE => options.error_is_urgent = on,
         SO_BUF_LOCK if value & !(SEND_BUFFER_SET | RECEIVE_BUFFER_SET) != 0 => {
             return Err(Errno::EINVAL);
@@ -4255,11 +4257,11 @@ fn get_option_on(
         SO_RCVTIMEO | SO_RCVTIMEO_NEW => options.receive_timeout.timeval().to_vec(),
         SO_SNDTIMEO | SO_SNDTIMEO_NEW => options.send_timeout.timeval().to_vec(),
         SO_MARK => int(options.mark),
+        SO_RCVMARK => int(options.receive_mark.into()),
+        SO_RCVPRIORITY => int(options.receive_priority.into()),
         SO_PEEK_OFF => int(socket.lock_sides()[socket.side].peek_offset),
         SO_BUSY_POLL => int(options.busy_poll),
         SO_RXQ_OVFL => int(options.tell_drops.into()),
-        SO_RCVMARK => int(options.tell_mark.into()),
-        SO_RCVPRIORITY => int(options.tell_priority.into()),
         SO_SELECT_ERR_QUEUE => int(options.error_is_urgent.into()),
         SO_ZEROCOPY | SO_RESERVE_MEM | SO_INCOMING_NAPI_ID => int(0),
         SO_MEMINFO => socket

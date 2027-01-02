@@ -1087,7 +1087,7 @@ impl NamespacedFs {
         let entries = self.table.snapshot();
         let mut noted = Noted::default();
         // Only what the walk met counts.
-        let _ = self.from_starts(root, path).walk_noting(
+        let _ = self.started_at(root, path).walk_noting(
             &entries,
             path,
             false,
@@ -1109,12 +1109,11 @@ impl NamespacedFs {
         if *root == self.root && !root.keeps_start() && !path.keeps_start() {
             return self.generated_mount_of(path, follow);
         }
-        self.from_starts(root, path)
-            .generated_mount_of(path, follow)
+        self.started_at(root, path).generated_mount_of(path, follow)
     }
     /// The same file system for a process whose root is the directory `root`,
     /// and for paths into where `path` starts.
-    fn from_starts(&self, root: &Route, path: &Route) -> Self {
+    fn started_at(&self, root: &Route, path: &Route) -> Self {
         let entries = self.table.snapshot();
         // One whose mount is not here is walked by its text.
         let below = |place: &Route| {

@@ -20145,6 +20145,60 @@ mod old_forms {
     const MAP_SHARED: u64 = 1;
     const MAP_PRIVATE: u64 = 2;
     const MAP_ANONYMOUS: u64 = 0x20;
+    /// Shared memory of no file has the size it was made with, however far a
+    /// mapping of it grows (`shmem_fault`'s `SIGBUS`).
+    #[test]
+    fn a_grown_mapping_of_shared_memory_ends_where_the_memory_does() {
+        let mut f = fixture();
+        let read = |f: &Fixture, addr: u64| {
+            let mut b = [0];
+            let got = f.mem.read(GuestAddr(addr), &mut b);
+            got.map(|()| b[0]).map_err(|fault| fault.bus)
+        };
+        let segment = f.ret(29, &[0, 0x2000, 0o1600]);
+        for segment in [None, Some(segment)] {
+            let at = match segment {
+                Some(id) => f.ret(30, &[id, 0, 0]),
+                None => f.ret(9, &[0, 0x2000, 3, MAP_SHARED | MAP_ANONYMOUS, u64::MAX, 0]),
+            };
+            f.mem.write(GuestAddr(at), b"a").unwrap();
+            f.mem.write(GuestAddr(at + 0x1000), b"b").unwrap();
+            // Within it a mapping grows as it was.
+            assert_eq!(f.ret(25, &[at, 0x2000, 0x1000, 0, 0]), at);
+            let to = f.ret(25, &[at, 0x1000, 0x2000, 1, 0]);
+            assert_eq!(read(&f, to + 0x1000), Ok(b'b'));
+            let to = f.ret(25, &[to, 0x2000, 0x4000, 1, 0]);
+            assert_eq!([0, 0x1000].map(|n| read(&f, to + n)), [Ok(b'a'), Ok(b'b')]);
+            assert_eq!([0x2000, 0x3000].map(|n| read(&f, to + n)), [Err(true); 2]);
+            // A second mapping of it from its second page.
+            let second = f.ret(25, &[to + 0x1000, 0, 0x2000, 1, 0]);
+            assert_eq!(
+                [0, 0x1000].map(|n| read(&f, second + n)),
+                [Ok(b'b'), Err(true)]
+            );
+        }
+        let at = f.ret(9, &[0, 0x2000, 3, MAP_SHARED | MAP_ANONYMOUS, u64::MAX, 0]);
+        assert_eq!(f.ret(216, &[at, 0x2000, 0, 1, 0]), 0);
+        assert_eq!([0, 0x1000].map(|n| read(&f, at + n)), [Ok(0), Err(true)]);
+    }
+    /// A locked private mapping that becomes writable has pages of its own
+    /// at once (`mprotect_fixup`), when a hole then fails the call too.
+    #[test]
+    fn a_locked_mapping_gets_its_own_pages_when_mprotect_fails_later() {
+        let mut f = fixture();
+        let at = f.ret(9, &[0, 0x3000, 1, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0]);
+        assert_eq!(f.ret(11, &[at + 0x2000, 0x1000]), 0);
+        assert_eq!(f.ret(149, &[at, 0x2000]), 0);
+        let own = |f: &Fixture| {
+            f.mem
+                .view()
+                .usage(at, at + 0x2000)
+                .map(|usage| usage.anonymous)
+        };
+        let before = own(&f);
+        assert_eq!(f.ret(10, &[at, 0x3000, 3]), errno(Errno::ENOMEM));
+        assert_eq!((before, own(&f)), (Some(0), Some(2)));
+    }
     #[test]
     fn remap_file_pages_maps_other_pages_of_shared_memory() {
         let mut f = fixture();

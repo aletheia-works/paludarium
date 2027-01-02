@@ -3625,6 +3625,7 @@ fn sys_remap_file_pages(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     } else {
         Err(Errno::EOVERFLOW)
     };
+    crate::shared_memory::reaches(c, start, offset.ok(), size);
     match c.mem.remap_shared_pages(GuestAddr(start), size, offset) {
         Ok(()) => {
             // A new VMA has no memory policy.
@@ -4759,19 +4760,18 @@ fn mprotect_with_key(c: &mut Context<'_>, a: [u64; 6], allocated: bool) -> Outco
     } else {
         paludarium_mmu::Overcommit::Always
     };
-    match c
+    let result = c
         .mem
-        .protect_charged(GuestAddr(start), end - start, prot, charge)
-    {
-        Ok(()) => {
-            crate::perf::reprotected(c, start, end, before);
-            if prot.contains(Prot::WRITE) {
-                for (from, to) in copied {
-                    write_range_in(c.mem, from, to);
-                }
-            }
-            ok(0)
+        .protect_charged(GuestAddr(start), end - start, prot, charge);
+    // Those before a hole, or before one that refuses, have changed too.
+    crate::perf::reprotected(c, start, end, before);
+    if prot.contains(Prot::WRITE) {
+        for (from, to) in copied {
+            write_range_in(c.mem, from, to);
         }
+    }
+    match result {
+        Ok(()) => ok(0),
         Err(e) => err(e),
     }
 }
@@ -4968,6 +4968,11 @@ fn sys_mremap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         (limit, false) => limit,
     };
     let events = RemapEvents::new(c, addr, align(old_len), align(new_len), &how);
+    // Shared memory of no file grows over no more of it: its file keeps the
+    // size it was made with.
+    if grows > 0 {
+        crate::shared_memory::reaches(c, addr, None, align(new_len));
+    }
     match c
         .mem
         .remap_locking(GuestAddr(addr), old_len, new_len, how, lock_limit)

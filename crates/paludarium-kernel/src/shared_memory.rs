@@ -7,7 +7,7 @@ use crate::memfd::{HugeMade, Memfd, MemoryFile};
 use crate::syscalls::Context;
 use paludarium_host::{ClockId, FileHandle, FileStat, Host};
 use paludarium_mmu::{FileSize, MemoryMeter, SharedPages};
-use paludarium_types::{Errno, PAGE_SIZE};
+use paludarium_types::{Errno, GuestAddr, PAGE_SIZE};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The device `/proc/<pid>/maps` shows for them: Linux's internal tmpfs
@@ -76,6 +76,36 @@ pub(crate) fn owner(c: &Context<'_>) -> Arc<dyn std::any::Any + Send + Sync> {
 pub(crate) fn end(memory: &SharedPages) -> Option<Arc<FileSize>> {
     let made = memory.file().get()?.downcast_ref::<Made>()?;
     Some(Arc::clone(&made.size))
+}
+
+/// Lets `memory`, if it is one of these, end where its file does from now on,
+/// so that an access past that is a bus error. Nothing reaches past it until
+/// its file can be made shorter or a mapping of it goes further than the file.
+pub(crate) fn ends(c: &Context<'_>, memory: &SharedPages) {
+    if end(memory).is_some_and(|end| memory.end_at(end)) {
+        for view in c
+            .processes
+            .pids()
+            .into_iter()
+            .filter_map(|pid| c.processes.view(pid))
+        {
+            view.group.memory_barrier();
+        }
+    }
+}
+
+/// [`ends`], for the memory mapped at `addr` that a mapping of `len` bytes
+/// from the offset `from` there, or from `addr`'s own, goes past.
+pub(crate) fn reaches(c: &Context<'_>, addr: u64, from: Option<u64>, len: u64) {
+    let Some(memory) = c.mem.view().shared_pages(addr) else {
+        return;
+    };
+    let from = from.or_else(|| c.mem.shared_offset(GuestAddr(addr)).map(|(_, at)| at));
+    if let (Some(from), Some(size)) = (from, end(&memory))
+        && from.saturating_add(len) > size.get()
+    {
+        ends(c, &memory);
+    }
 }
 
 /// The file of `memory`, open for reading and writing as its maker has it;

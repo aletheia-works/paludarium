@@ -596,17 +596,7 @@ pub(super) fn ends_as_its_file(c: &Context<'_>, d: &super::Descriptor) {
     let Some((memory, _)) = memfd.and_then(crate::memfd::Memfd::memory) else {
         return;
     };
-    let gave = crate::shared_memory::end(&memory).is_some_and(|end| memory.end_at(end));
-    if gave {
-        for view in c
-            .processes
-            .pids()
-            .into_iter()
-            .filter_map(|pid| c.processes.view(pid))
-        {
-            view.group.memory_barrier();
-        }
-    }
+    crate::shared_memory::ends(c, &memory);
 }
 /// The link's `stat` in `map_files`: 0400, with 0200 when its file is open
 /// for writing, as Linux's `proc_map_files_instantiate` gives it from the

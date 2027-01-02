@@ -4299,7 +4299,8 @@ kernel.
   is `EPERM`, while a file reached through a link there (`/dev/fd`,
   `/proc/self/fd`) is on its own mount. A `nodev` mount
   opens no device there (`EACCES`, `may_open_dev`, for root too). A
-  program on a `nosuid` mount, or on a superblock of a user namespace the
+  program on a `nosuid` mount, on one that is in no mount namespace (taken off, or
+  the copy `open_tree` makes), or on a superblock of a user namespace the
   caller is not in, runs without its set-user-ID and set-group-ID bits and
   its file capabilities (`mnt_may_suid`); for a script that is its
   interpreter, the file that runs. A descriptor goes by the flags that the

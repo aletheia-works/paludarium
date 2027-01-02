@@ -3600,7 +3600,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   systemd のもとで）と同じく `noexec` のマウントにあります。`/dev/zero` を `PROT_EXEC`
   で `mmap` すると `EPERM` ですが、そこのリンク（`/dev/fd`、`/proc/self/fd`）から
   たどったファイルはそれ自身のマウントにあります。`nodev` のマウントは、そこのデバイスを開きません（`EACCES`。
-  `may_open_dev`。root でも同じです）。`nosuid` のマウントや、呼び出し元がいない
+  `may_open_dev`。root でも同じです）。`nosuid` のマウントや、どのマウント名前空間にもない
+  マウント（切り離したものと、`open_tree` が作る写し）や、呼び出し元がいない
   ユーザー名前空間のスーパーブロックにあるプログラムは、set-user-ID と set-group-ID の
   ビットもファイルケーパビリティもなしに実行します（`mnt_may_suid`）。スクリプトでは、
   実際に動くファイルであるそのインタープリターについてです。

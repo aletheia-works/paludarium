@@ -325,6 +325,7 @@ impl Table {
             gid: self.root.1.load(Ordering::SeqCst),
             links: 2,
             mtime_ns: i128::from(self.mtime.load(Ordering::SeqCst)),
+            blocks: Some(0),
             ..FileStat::default()
         }
     }
@@ -664,8 +665,9 @@ impl Queue {
             mode: S_IFREG | self.mode.load(Ordering::SeqCst),
             uid: self.uid.load(Ordering::SeqCst),
             gid: self.gid.load(Ordering::SeqCst),
-            links: 1,
+            links: u64::from(self.linked.load(Ordering::SeqCst)),
             mtime_ns: i128::from(self.mtime.load(Ordering::SeqCst)),
+            blocks: Some(0),
             ..FileStat::default()
         }
     }

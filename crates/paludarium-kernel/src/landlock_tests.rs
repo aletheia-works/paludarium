@@ -2743,8 +2743,10 @@ fn the_check_of_a_links_file_lets_nothing_more_through() {
             e.enforce(ruleset);
             // What is above each file, none for one in no hierarchy.
             let below = |dir, gone: bool| Some(if gone { vec!["/"] } else { vec![dir, "/"] });
+            // A directory that covers it takes nothing from a descriptor's file,
+            // but a walk to the working directory's path comes to that.
             let covered = state == "covered";
-            let file = below("/a", covered || state == "removed");
+            let file = below("/a", state == "removed");
             let mut links: Vec<(String, Option<Vec<&str>>)> = vec![
                 ("/s".into(), file.clone()),
                 ("/proc/self/cwd".into(), below("/a", covered)),
@@ -2753,10 +2755,10 @@ fn the_check_of_a_links_file_lets_nothing_more_through() {
             ];
             let above = [
                 file,
-                below("/a", covered),
+                below("/a", false),
                 None,
                 Some(vec![]),
-                below("/a", covered),
+                below("/a", false),
                 below("/dev", false),
                 below("/proc", false),
                 below("/proc", false),

@@ -887,6 +887,11 @@ kernel.
 - Without a [network](#network), outside a new network namespace, `socket()` returns `EAFNOSUPPORT` for
   `AF_INET`, `AF_INET6`, `AF_NETLINK` and `AF_MCTP`.
 
+- `socket` and `socketpair` look at the flags of the type first (`EINVAL`), then
+  whether the family's number is below `AF_MAX` (`EAFNOSUPPORT`), then the type
+  (`EINVAL`), and then whether there is that family. `connect` reads its address
+  (`EINVAL`, `EFAULT`) before it finds its file to be no socket (`ENOTSOCK`).
+
 - `epoll_wait`, `epoll_pwait` and `epoll_pwait2` check their arguments in
   the order of the kernels after Linux 6.12 (6.12 itself checked
   `maxevents` before the descriptor): `epoll_pwait2` reads its timeout (a `struct timespec`, none
@@ -940,15 +945,16 @@ kernel.
   passes (a negative one never does) or a signal arrives (`EINTR`, unless a
   descriptor is ready by then). It reads its array once, so what another
   thread writes there meanwhile changes nothing (`do_sys_poll`). The host's
-  standard input is readable only with bytes to read or once it has ended (a closed `Guest.stdin` in WebAssembly, the end of
-  the descriptor on a Unix host), as a Linux terminal or pipe is. At its end
-  it is also hung up (`POLLHUP`), and `read` returns 0. A `read` with
+  standard input, when it is a pipe, a socket or a terminal, is readable only with bytes to read or once it has ended (a closed `Guest.stdin` in WebAssembly, the end of
+  the descriptor on a Unix host). At its end it is hung up (`POLLHUP`), and
+  `read` returns 0. A `read` with
   nothing to read waits in the kernel, so a signal ends it with `EINTR`,
   or restarts it with `SA_RESTART`, as on Linux. `poll` and `ppoll` take as
   many descriptors as the soft `RLIMIT_NOFILE` (`EINVAL` past it). `poll`, `ppoll`,
   `select`, `pselect6` and `epoll`, which can watch it, all see it so. A
   host that cannot tell (Windows) keeps it always readable. The output
-  streams are always writable. A pipe's read end is readable only with unread data, and only hung up once
+  streams are writable unless the host's reader is behind. A standard stream
+  that is a regular file or `/dev/null` is polled as such a file. A pipe's read end is readable only with unread data, and only hung up once
   its writers are gone, as Linux's `pipe_poll` reports.
   A file without a poll of its own (a regular file, a directory, `/dev/null`,
   `/dev/zero`, `/dev/full` and `/dev/urandom`, a file of a process's `/proc`
@@ -970,8 +976,9 @@ kernel.
   left back to their timeout (not a zero one), as Linux does, and `ppoll` and
   `pselect6` take a temporary signal mask, which a handler runs with.
   `select` fails with `EBADF` for a closed descriptor in its sets, and looks
-  at no more than 1024 descriptors (`FD_SETSIZE`), where Linux cuts `nfds` to
-  the size of its descriptor table.
+  at as many descriptors as the process's table has room for, which `FDSize`
+  in `/proc/<pid>/status` gives: 64, or the next power of two once a greater
+  number was used.
 
 - `fcntl`'s `F_GETFL` gives the status flags as Linux keeps them: the open
   flags less `O_CLOEXEC`, `O_CREAT`, `O_EXCL`, `O_NOCTTY` and `O_TRUNC`,
@@ -994,7 +1001,7 @@ kernel.
   `copy_file_range`, `splice`, `tee`, `vmsplice`, `fsync`, `fdatasync`, `syncfs`, `sync_file_range`,
   `fadvise64`, `readahead`, `ftruncate`,
   `fallocate`, `mmap`, `ioctl`, the `f*xattr` calls, `epoll_ctl` (as the
-  epoll descriptor or the target), `epoll_wait` and `fcntl`
+  epoll descriptor or the target), `epoll_wait`, the calls on a socket and `fcntl`
   (but for `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_DUPFD_QUERY`, `F_GETFD`,
   `F_SETFD` and `F_GETFL`) are `EBADF`, and `poll` gives `POLLNVAL`, while
   `select` finds it ready in every set. `fstat`, `fstatfs`, `fchdir`, `dup` and `close`
@@ -1045,7 +1052,10 @@ kernel.
   `locks_wake_up_blocks` does, even before the waiter runs again. A wait
   for a record lock or a `flock` lock that conflicts with an earlier one
   for the same lock is behind that one, which gets the lock first
-  (`__locks_insert_block`). The
+  (`__locks_insert_block`). `flock` takes a file of any kind, and two
+  descriptions of one inode are in each other's way: the two ends of a pipe,
+  two opens of `/dev/null`, and any two of the files that the kernel makes
+  with the one inode they share, such as eventfds and epolls. The
   locks are the guest's own: a program on the host does not see them, nor
   they its. `/proc/locks` lists the record locks, the `flock` locks and the
   leases as `locks_show` prints them: those of each CPU in turn (as `getcpu`
@@ -2670,9 +2680,8 @@ kernel.
 
 - Protection keys answer as Linux does on a CPU without them, which the
   virtual CPU is (`CPUID` reports no PKU): no key is ever allocated, not even
-  the default key 0. `pkey_alloc` gives `ENOSPC`, or `EINVAL` for a flag or
-  for rights other than `PKEY_DISABLE_ACCESS` and `PKEY_DISABLE_WRITE`;
-  `pkey_free` gives `EINVAL`; and `pkey_mprotect` with key `-1` is `mprotect`,
+  the default key 0. `pkey_alloc` gives `EINVAL` whatever its arguments
+  (`arch_set_user_pkey_access`), and so does `pkey_free`; and `pkey_mprotect` with key `-1` is `mprotect`,
   while any other key gives `EINVAL` after the checks Linux makes first (an
   empty range succeeds, an overflowing one gives `ENOMEM`).
 
@@ -8225,7 +8234,12 @@ kernel.
     the master reads. The slave's line discipline edits a canonical line
     (`VERASE`, `VWERASE`, `VKILL`, `VLNEXT`, `VREPRINT`, `VEOF`, `VEOL`,
     `VEOL2`) and echoes as `ECHO`, `ECHOE`, `ECHOK`, `ECHOKE`, `ECHONL`,
-    `ECHOCTL` and `ECHOPRT` say; reads in non-canonical mode as `VMIN`
+    `ECHOCTL` and `ECHOPRT` say. The echoes wait in a buffer of 4096 bytes
+    and are worked out as they go, by the output modes of then (`echo_buf`):
+    those that a stopped output holds go at once with `^Q`, with the next
+    input or write after `TCOON`, and too many lose the oldest. With `EXTPROC`
+    the input comes as it is, but for `ISTRIP` and `IUCLC`. It reads in
+    non-canonical mode as `VMIN`
     (with one over 64, a read returns once it has 64 bytes, as many as
     Linux's buffer holds) and
     `VTIME` say; converts input (`ICRNL`, `INLCR`, `IGNCR`, `ISTRIP`,
@@ -10242,7 +10256,10 @@ kernel.
   set past one sends its signal, a periodic one counting the periods the
   set went past as overruns. A `SIGEV_NONE` one, which Linux never arms,
   is looked at only as it is read, so a set back shows a one-shot one that
-  had come time left again. Timers are
+  had come time left again. On every clock of real time, a periodic timer set
+  to an absolute time that has passed sends one signal at once, with the
+  intervals since then as its overruns, and keeps to the intervals from the
+  time given. Timers are
   not inherited by `fork` and are deleted by `execve`. `rt_sigtimedwait` also
   takes blocked signals pending for the whole process.
 
@@ -10751,7 +10768,8 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_NOTSENT_LOWAT`,
     `TCP_INFO` (read only), `UDP_CORK`, `UDP_SEGMENT`, `UDP_GRO`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
     `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVOPTS` (whose options no
-    packet here carries, so it adds no message), `IP_RECVERR`,
+    packet here carries, so it adds no message, as `IP_RETOPTS` and
+    `IP_CHECKSUM` add none), `IP_RECVERR`,
     `IP_RECVERR_RFC4884`,
     `IPV6_UNICAST_HOPS`, `IPV6_MINHOPCOUNT`, `IPV6_TCLASS`,
     `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`,
@@ -11141,6 +11159,13 @@ one only with an `--allow-net`.
   fails and a UDP one does not, as Linux master puts it back; `EINVAL`
   for one other than the device the socket has, or for none where the
   socket has none (`__ip6_datagram_connect`, `tcp_v6_connect`).
+- **Which port** is taken for a socket: one of 32768 to 60999, or with
+  `IP_LOCAL_PORT_RANGE` of the part of them between its two ends, of which
+  one outside them, or 0, counts for nothing (`EINVAL` for a first past the
+  last). With `IP_BIND_ADDRESS_NO_PORT` a `bind` to port 0 takes the
+  address alone, and may be done again; the `connect`, `listen` or send
+  that needs a port takes it. `IP_PROTOCOL` reads the port, which Linux
+  keeps where a raw socket has its protocol.
 - **`listen`** keeps up to `backlog` + 1 connections waiting (at most
   4096, `net.core.somaxconn`); an unbound socket takes an ephemeral port on
   every address. A listener is readable while a connection waits (for
@@ -11154,7 +11179,10 @@ one only with an `--allow-net`.
   its default `tcp_syn_linear_timeouts` (4) does: the try finds whatever
   listens there then, is dropped again while the queue is still full, is
   refused (`ECONNREFUSED`) where none listens, and at 131 seconds the
-  client gives up with `ETIMEDOUT`. A blocking `connect` waits at most
+  client gives up with `ETIMEDOUT`. `TCP_SYNCNT` (1 to 127, 6 by
+  default) bounds that: the client gives up at the first of those times by
+  which 3, 7, 15, 31, 63 or 127 seconds have passed for 1 to 6, and 120
+  seconds more for each one past 6. A blocking `connect` waits at most
   `SO_SNDTIMEO`, and is then `EINPROGRESS`, or `EALREADY` once one was in
   progress.
 - **`accept`** and **`accept4`** (`SOCK_NONBLOCK`, `SOCK_CLOEXEC`) give
@@ -11675,7 +11703,8 @@ one only with an `--allow-net`.
   directory and `ENOTDIR` for anything else, a link to a directory too,
   once the name is found and before the permission to write its directory;
   `rmdir` asks that permission of the link's own directory first. `rename`
-  is `EXDEV` between two mounts, then looks both names up (`ENOENT`,
+  walks the way to the old name, then the way to the new one (`ENOENT`,
+  `ENOTDIR`), is `EXDEV` between two mounts, then looks both names up (`ENOENT`,
   `EEXIST`), then refuses a directory the other name is in (`EINVAL`,
   `ENOTEMPTY`) and a slash after either name of what is no directory
   (`ENOTDIR`), all before any permission to write the directories.

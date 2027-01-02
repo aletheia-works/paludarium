@@ -2846,8 +2846,9 @@ fn an_io_uring_poll_of_a_terminal_looks_again_where_a_key_is_not_enough() {
         assert_eq!(e.write(m, b"a"), 1);
         assert_eq!(came(&mut e, at, &mut head), Some(POLLIN | POLLOUT | 0x100));
     }
-    // An echo held while the output is stopped: the start wakes the
-    // master's input for its status and for the echo, so the status shows.
+    // An echo held while the output is stopped stays held as `TCOON` starts
+    // it: the start wakes the master's input for its status alone, which
+    // does not show, and the next output brings the echo.
     {
         let mut e = Env::new();
         let (m, s) = e.openpty();
@@ -2863,7 +2864,10 @@ fn an_io_uring_poll_of_a_terminal_looks_again_where_a_key_is_not_enough() {
         assert_eq!(e.write(m, b"a"), 1);
         assert_eq!(came(&mut e, at, &mut head), None);
         assert_eq!(e.ioctl(s, TCXONC, 1), 0);
-        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN | POLLPRI));
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN));
+        assert_eq!(e.read(m, 16).0, 1);
+        assert_eq!(e.write(s, b"b"), 1);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN));
     }
 }
 

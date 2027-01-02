@@ -782,7 +782,7 @@ fn text(
             session: task.view.session,
             space: &task.view.space,
             from: seen.as_ref().and_then(|view| view.space()),
-            descriptors: task.holds().then(|| public.files.descriptors()),
+            descriptors: task.holds().then(|| public.files.slots()),
             memory: task.memory().and_then(|memory| {
                 let mut lines = crate::proc::status_memory(memory, task.code())?;
                 lines.pinned = memory.id().map_or(0, |space| pins.pinned(space));

@@ -6630,6 +6630,41 @@ fn timerfd_counts_expirations() {
     assert_eq!(f.ret(286, &[fd, 0, DATA, 0x1000]), errno(Errno::EFAULT));
 }
 
+/// `flock` of files with no locks of their own: two descriptions of one inode
+/// are in each other's way, which the ends of a pipe have, and all the files
+/// that share the kernel's own (`flock-any-file.c`).
+#[test]
+fn flock_takes_a_file_of_any_kind() {
+    const SHARED: u64 = 1 | 4;
+    const EXCLUSIVE: u64 = 2 | 4;
+    let mut f = fixture();
+    let again = errno(Errno::EAGAIN);
+    assert_eq!(f.ret(22, &[DATA]), 0);
+    let ends = f.mem.read_u64(GuestAddr(DATA)).unwrap();
+    f.mem.write(GuestAddr(DATA), b"/dev/null\0").unwrap();
+    let null = [0; 2].map(|_| f.ret(2, &[DATA, 0]));
+    let made = [f.ret(290, &[0, 0]), f.ret(291, &[0])]; // eventfd2, epoll_create1
+    for [one, other] in [[ends & 0xffff_ffff, ends >> 32], null, made] {
+        let mut flock = |fd, how| f.ret(73, &[fd, how]);
+        assert_eq!(flock(one, SHARED), 0);
+        assert_eq!(flock(other, SHARED), 0);
+        // A change that fails gives up the lock there was.
+        assert_eq!(flock(one, EXCLUSIVE), again);
+        assert_eq!(flock(other, EXCLUSIVE), 0);
+        assert_eq!(flock(one, SHARED), again);
+        assert_eq!(flock(other, 8), 0);
+        assert_eq!(flock(one, EXCLUSIVE), 0);
+        assert_eq!(f.ret(3, &[one]), 0);
+        assert_eq!(f.ret(73, &[other, EXCLUSIVE]), 0);
+        assert_eq!(f.ret(3, &[other]), 0);
+    }
+    // Each socket has an inode of its own.
+    assert_eq!(f.ret(53, &[1, 1, 0, DATA]), 0);
+    let pair = f.mem.read_u64(GuestAddr(DATA)).unwrap();
+    for end in [pair & 0xffff_ffff, pair >> 32] {
+        assert_eq!(f.ret(73, &[end, EXCLUSIVE]), 0);
+    }
+}
 #[test]
 fn select_family_timeouts_and_errors() {
     let mut f = fixture();
@@ -6703,6 +6738,40 @@ fn select_family_timeouts_and_errors() {
     assert_eq!(f.mem.read_u64(GuestAddr(DATA + 256)).unwrap(), 1);
 }
 
+/// `select` looks at as many descriptors as the table has room for, which are
+/// the `FDSize` of `status`: bits past it are not read, and a descriptor past
+/// 1024 is found (`descriptor-table-size.c`).
+#[test]
+fn a_select_goes_by_the_size_of_the_descriptor_table() {
+    let mut f = fixture();
+    assert_eq!(f.ret(22, &[DATA]), 0);
+    let writer = f.mem.read_u64(GuestAddr(DATA)).unwrap() >> 32;
+    let (set, now) = (DATA + 0x400, DATA + 0x380);
+    let select = |f: &mut Fixture, count: u64, bit: u64| {
+        f.mem.write(GuestAddr(set), &[0; 256]).unwrap();
+        f.mem.write(GuestAddr(now), &[0; 16]).unwrap();
+        let word = set + bit / 64 * 8;
+        f.mem.write_u64(GuestAddr(word), 1 << (bit % 64)).unwrap();
+        let found = f.ret(23, &[count, 0, set, 0, now]);
+        (found, f.mem.read_u64(GuestAddr(word)).unwrap() != 0)
+    };
+    // Past the table's 64 a bit stays as it is.
+    assert_eq!(select(&mut f, 1000, 70), (0, true));
+    assert_eq!(select(&mut f, 1000, 63), (errno(Errno::EBADF), true));
+    assert_eq!(f.ret(33, &[writer, 65]), 65);
+    assert_eq!(select(&mut f, 1000, 70), (errno(Errno::EBADF), true));
+    assert_eq!(select(&mut f, 1000, 130), (0, true));
+    f.mem.write_u64(GuestAddr(DATA + 0x500), 4096).unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 0x508), 4096).unwrap();
+    assert_eq!(f.ret(160, &[7, DATA + 0x500]), 0);
+    assert_eq!(f.ret(33, &[writer, 1500]), 1500);
+    assert_eq!(select(&mut f, 1501, 1500), (1, true));
+    assert_eq!(select(&mut f, 1500, 1500), (0, false));
+    assert_eq!(
+        select(&mut f, 0x7fff_ffff, 1501),
+        (errno(Errno::EBADF), true)
+    );
+}
 #[test]
 fn select_timeval_carries_microseconds() {
     let mut f = fixture();
@@ -6853,10 +6922,10 @@ mod stdin_readiness {
         assert_eq!(poll(&mut f, 0), (0, 0, 0));
         assert_eq!(poll(&mut f, 50), (0, 0, 50));
         assert_eq!(select(&mut f), 0);
-        // Closed: readable and hung up, as a pipe whose writer is gone, and
-        // read gives its end.
+        // Closed: hung up, as a pipe whose writer is gone, and read gives its
+        // end.
         f.host.close_stdin();
-        assert_eq!(poll(&mut f, 50), (1, (POLLIN | 0x10) as u16, 0));
+        assert_eq!(poll(&mut f, 50), (1, 0x10, 0));
         assert_eq!(select(&mut f), 1);
         assert_eq!(f.ret(0, &[0, DATA + 256, 16]), 0);
     }
@@ -7127,12 +7196,39 @@ mod stdin_readiness {
         f.host.push_stdin(b"c");
         assert_eq!(epoll_wait(&mut f, edge), 1);
         assert_eq!(f.ret(0, &[0, DATA + 256, 16]), 1);
-        // At its end: EPOLLIN | EPOLLHUP.
+        // At its end: EPOLLHUP.
         f.host.close_stdin();
         assert_eq!(epoll_wait(&mut f, level), 1);
         let mut events = [0u8; 4];
         f.mem.read(GuestAddr(DATA + 512), &mut events).unwrap();
-        assert_eq!(u32::from_le_bytes(events), 1 | 0x10);
+        assert_eq!(u32::from_le_bytes(events), 0x10);
+    }
+    /// A regular file and `/dev/null` have no poll: they are ready for
+    /// reading and writing at once, and no epoll takes them. An output stream
+    /// has room unless its reader is behind (`poll-standard-streams.c`).
+    #[test]
+    fn a_poll_of_a_standard_stream_goes_by_the_file_behind_it() {
+        use paludarium_host::StreamId;
+        let mut f = fixture();
+        let polled = |f: &mut Fixture, fd: u64| {
+            f.mem.write_u64(GuestAddr(DATA), fd | 0xffff << 32).unwrap();
+            f.ret(7, &[DATA, 1, 0]);
+            f.mem.read_u64(GuestAddr(DATA)).unwrap() >> 48
+        };
+        f.host.open_stdin();
+        assert_eq!([0, 1, 2].map(|fd| polled(&mut f, fd)), [0, 0x104, 0x104]);
+        f.host.set_output_full(1, true);
+        assert_eq!([1, 2].map(|fd| polled(&mut f, fd)), [0, 0x104]);
+        let mut f = fixture();
+        f.host.make_null(StreamId::Stdin);
+        f.host.make_regular(StreamId::Stdout);
+        assert_eq!([0, 1].map(|fd| polled(&mut f, fd)), [0x145; 2]);
+        let epoll = f.ret(291, &[0]);
+        f.mem.write_u64(GuestAddr(DATA + 448), 1).unwrap();
+        for fd in [0, 1] {
+            let refused = f.ret(233, &[epoll, 1, fd, DATA + 448]);
+            assert_eq!(refused, Errno::EPERM.to_syscall_return(), "{fd}");
+        }
     }
     /// A pipe and a socket give `POLLRDNORM` with `POLLIN` and `POLLWRNORM`
     /// with `POLLOUT`, and a Unix socket `POLLWRBAND` too, to a poll and to an
@@ -7861,7 +7957,7 @@ mod pkeys {
         assert_eq!(f.ret(330, &[0, 4]), einval);
         assert_eq!(f.ret(330, &[0, 1 << 32]), einval);
         for rights in 0..4 {
-            assert_eq!(f.ret(330, &[0, rights]), errno(Errno::ENOSPC));
+            assert_eq!(f.ret(330, &[0, rights]), einval);
         }
     }
 

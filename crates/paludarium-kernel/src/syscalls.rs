@@ -1838,21 +1838,21 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             );
             timer.wall = timer.clock == crate::timers::TimerClock::Realtime
                 && (a[1] & TIMER_ABSTIME != 0 || timer.shown.clock != 0);
-            // The clock the deadline is kept on, and the one an absolute
-            // expiry is given on.
-            let (base, now) = match timer.clock {
-                _ if timer.wall => (real, real),
-                crate::timers::TimerClock::Realtime => (mono, real),
-                clock => (base_of(clock), base_of(clock)),
+            // The clock the deadline is kept on. An absolute expiry is given
+            // on it too, and one that has passed stays where it is: the
+            // intervals since then are overruns, and the next one counts
+            // from it, as Linux's `hrtimer_forward` has it.
+            let base = if timer.wall {
+                real
+            } else {
+                base_of(timer.clock)
             };
             timer.deadline = (value != 0).then(|| {
-                let delay = if a[1] & TIMER_ABSTIME != 0 {
+                if a[1] & TIMER_ABSTIME != 0 {
                     crate::namespaces::host_time(offsets, timer.shown.clock, value)
-                        .saturating_sub(now)
                 } else {
-                    value.min((i64::MAX as u64).saturating_sub(base))
-                };
-                base.saturating_add(delay)
+                    base.saturating_add(value.min((i64::MAX as u64).saturating_sub(base)))
+                }
             });
             timer.interval = if value == 0 { 0 } else { interval };
             timer.overrun = 0;
@@ -2343,6 +2343,7 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 
 const POLLIN: u16 = 0x1;
 const POLLOUT: u16 = 0x4;
+const POLLERR: u16 = 0x08;
 const POLLHUP: u16 = 0x10;
 const POLLNVAL: u16 = 0x20;
 const POLLPRI: u16 = 0x2;
@@ -2945,13 +2946,10 @@ fn sys_pselect6(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     })())
 }
 
-/// The descriptors select looks at: `nfds` is cut to FD_SETSIZE (Linux cuts
-/// it to the descriptor table's size, which grows past 1024 only on demand).
-const FD_SETSIZE: u64 = 1024;
-
 /// The work of select and pselect6: read the three sets, fail with EBADF for
 /// a set bit of a closed descriptor, wait until one is ready, and write the
 /// sets back holding only the ready ones; returns how many bits are set.
+/// `nfds` is cut to the descriptor table's size (`core_sys_select`).
 fn select(
     c: &mut Context<'_>,
     nfds: u64,
@@ -2961,7 +2959,7 @@ fn select(
     if (nfds as i32) < 0 {
         return Err(Errno::EINVAL);
     }
-    let n = u64::from(nfds as u32).min(FD_SETSIZE);
+    let n = u64::from(nfds as u32).min(c.files.slots().into());
     let words = n.div_ceil(64) as usize;
     let mut wanted = [vec![0u64; words], vec![0u64; words], vec![0u64; words]];
     for (set, at) in wanted.iter_mut().zip(sets) {
@@ -3059,21 +3057,9 @@ fn select(
 /// Asking for POLLOUT of a full datagram socket notes it (`polled_full`).
 /// It polls the file ([`crate::events::poll_file`]).
 fn revents(c: &Context<'_>, fd: i32, events: u16) -> u16 {
-    const INPUT: u16 = crate::events::INPUT as u16;
-    const ROOM: u16 = crate::events::ROOM as u16;
     const WRITES: u16 = crate::events::ROOM_BAND as u16;
     match fd {
         fd if fd < 0 => 0,
-        // The host's standard input is readable with bytes to read, and at
-        // its end readable and hung up, as a pipe or terminal whose other
-        // side is gone; where the host cannot tell, always readable. Its
-        // output streams always take a write.
-        0 if c.files.uses_original_stdio(0) => match c.host.stdin_state() {
-            Some(paludarium_host::StdinState::Waiting) => 0,
-            Some(paludarium_host::StdinState::Ended) => (events & INPUT) | POLLHUP,
-            _ => events & INPUT,
-        },
-        1 | 2 if c.files.uses_original_stdio(fd as u64) => events & ROOM,
         _ => match c.files.descriptor(fd as u64) {
             // `poll` and `select` take it as Linux's `fdget` does, which
             // refuses it, though `select` finds it open.
@@ -3083,7 +3069,7 @@ fn revents(c: &Context<'_>, fd: i32, events: u16) -> u16 {
                     if events & WRITES != 0 && mask as u16 & POLLOUT == 0 {
                         crate::sockets::polled_full(&d.file);
                     }
-                    (mask as u16) & (events | 0x18)
+                    (mask as u16) & (events | POLLERR | POLLHUP)
                 }
                 // A file with no poll.
                 Err(_) => crate::events::DEFAULT_POLLMASK as u16 & events,
@@ -3180,7 +3166,8 @@ fn new_lock(c: &Context<'_>, flags: u64, len: u64) -> Result<Option<paludarium_m
 
 fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (addr, len, prot, flags, fd, offset) = (a[0], a[1], a[2], a[3], a[4] as i32, a[5]);
-    let Some(prot) = Prot::from_bits(prot) else {
+    // What else it holds is not looked at (`calc_vm_prot_bits`).
+    let Some(prot) = Prot::from_bits(prot & 7) else {
         return err(Errno::EINVAL);
     };
     if offset & 4095 != 0 {
@@ -3247,7 +3234,8 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     } else {
         &[MAP_SHARED, MAP_PRIVATE, MAP_DROPPABLE]
     };
-    if len == 0 || ((huge.is_none() || huge_file) && !kinds.contains(&(flags & MAP_TYPE))) {
+    let unknown_kind = (huge.is_none() || huge_file) && !kinds.contains(&(flags & MAP_TYPE));
+    if len == 0 || huge_file && unknown_kind {
         return err(Errno::EINVAL);
     }
     // `do_mmap` makes no mapping in a space of more VMAs than
@@ -3400,6 +3388,18 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         Ok(lock) => lock,
         Err(e) => return err(e),
     };
+    // None of the types, which `do_mmap` finds once it has looked whether the
+    // file's mapping ends within the largest file.
+    if unknown_kind {
+        let ends = match &descriptor {
+            Some(d) => check_mappable(d.file.as_ref(), prot, flags, offset, len, noexec),
+            None => Ok(()),
+        };
+        return err(match ends {
+            Err(Errno::EOVERFLOW) => Errno::EOVERFLOW,
+            _ => Errno::EINVAL,
+        });
+    }
     // The file as it was opened: /dev/zero, which maps anonymous memory,
     // has its checks too.
     if let Some(d) = &descriptor
@@ -4776,15 +4776,11 @@ fn mprotect_with_key(c: &mut Context<'_>, a: [u64; 6], allocated: bool) -> Outco
     }
 }
 
-/// `pkey_alloc(flags, access_rights)`: `EINVAL` for a flag (none exists) or
-/// rights other than `PKEY_DISABLE_ACCESS` and `PKEY_DISABLE_WRITE`, else
-/// `ENOSPC`, as Linux on a CPU without protection keys has none to give.
-fn sys_pkey_alloc(_: &mut Context<'_>, a: [u64; 6]) -> Outcome {
-    const PKEY_ACCESS_MASK: u64 = 1 | 2;
-    if a[0] != 0 || a[1] & !PKEY_ACCESS_MASK != 0 {
-        return err(Errno::EINVAL);
-    }
-    err(Errno::ENOSPC)
+/// `pkey_alloc(flags, access_rights)`: `EINVAL` whatever its arguments, as
+/// Linux on a CPU without protection keys, which has a key to give but no
+/// register for its rights (`arch_set_user_pkey_access`).
+fn sys_pkey_alloc(_: &mut Context<'_>, _: [u64; 6]) -> Outcome {
+    err(Errno::EINVAL)
 }
 
 /// `pkey_free(pkey)`: `EINVAL`, as no key is allocated (see
@@ -5139,6 +5135,11 @@ fn sys_mseal(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 /// `munmap(addr, len)`; the `userfaultfd`s that registered some of the
 /// range are told once it is unmapped (`UFFD_EVENT_UNMAP`).
 fn sys_munmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
+    // A range that reaches past user space (`do_vmi_munmap`).
+    const TASK_SIZE: u64 = 0x7fff_ffff_f000;
+    if TASK_SIZE.checked_sub(a[0]).is_none_or(|room| a[1] > room) {
+        return err(Errno::EINVAL);
+    }
     let mut events = crate::userfaultfd::Events::default();
     if let Some(end) = a[0].checked_add(a[1].wrapping_add(4095) & !4095) {
         crate::userfaultfd::unmap(&c.mem.view(), a[0], end, &mut events);
@@ -5522,6 +5523,8 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // SIOCATMARK: whether a socket's next read is at its out-of-band mark.
         if a[1] == 0x8905 {
             let at_mark = match crate::inet::of(&file) {
+                // `udp_ioctl` does not know it.
+                Some(socket) if socket.is_datagram() => return Err(Errno::ENOTTY),
                 Some(socket) => socket.at_mark(),
                 None => file
                     .as_any()
@@ -5930,7 +5933,8 @@ fn affinity_target(
 /// mask, a whole number of 64-bit words.
 fn sys_sched_getaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (pid, len) = (a[0] as u32 as i32, a[1] as u32);
-    if (len as usize) * 8 < crate::cpus::possible(c.host) || len % 8 != 0 {
+    // The bits of it are an `unsigned int`, as the length is.
+    if (len.wrapping_mul(8) as usize) < crate::cpus::possible(c.host) || len % 8 != 0 {
         return err(Errno::EINVAL);
     }
     let (tid, other) = match affinity_target(c, pid) {
@@ -5971,15 +5975,23 @@ fn sys_sched_setaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let words = bytes.as_chunks::<8>().0.iter();
     let mut mask = Set::of(words.map(|word| u64::from_le_bytes(*word)).collect());
     mask.keep(&Set::first(possible(c.host)));
-    // The mask is read first (EFAULT), then the thread found (ESRCH), and
-    // only then is an empty mask refused (EINVAL), as in Linux.
+    // The mask is read first (EFAULT), then the thread found (ESRCH) and the
+    // caller let change it (EPERM), and only then is an empty mask refused
+    // (EINVAL), as in Linux.
     let (tid, other) = match affinity_target(c, pid) {
         Ok(target) => target,
         Err(e) => return err(e),
     };
+    let group = other.as_deref().unwrap_or(c.group);
+    if (tid, &raw const *group) != (c.tid, &raw const *c.group) {
+        let pid = if other.is_some() { tid } else { c.process.pid };
+        let found = group.task_ids(pid, tid);
+        if !c.process.credentials.task_ids().may_set_priority(&found) {
+            return err(Errno::EPERM);
+        }
+    }
     // dl_task_check_affinity: a deadline thread keeps every CPU (EBUSY),
     // unless `kernel.sched_rt_runtime_us` is -1.
-    let group = other.as_deref().unwrap_or(c.group);
     let online = online(c.host);
     if group.sched(tid).deadline_policy()
         && !online.within(&mask)

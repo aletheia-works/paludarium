@@ -1003,6 +1003,7 @@ mod linux {
         deadline_moves_signal => ("deadline-moves-signal", "deadline-moves", root),
         // Makes deadline tasks.
         deadline_moves_two => ("deadline-moves-two", "deadline-moves", root),
+        descriptor_table_size => ("descriptor-table-size", "descriptor-table-size"),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
         dev_mounts => ("dev-mounts", "dev-mounts", root),
         // Changes devices' MTUs in network namespaces of its own.
@@ -1107,6 +1108,8 @@ mod linux {
         fdinfo_table => ("fdinfo-table", "fdinfo-table", root),
         fetch_refused => ("fetch-refused", "fetch-refused"),
         fifo_links => ("fifo-links", "fifo-links"),
+        // Makes a network namespace for its internet and netlink sockets.
+        flock_any_file => ("flock-any-file", "flock-any-file", root),
         forced_signal_traced => ("forced-signal-traced", "forced-signal-traced"),
         // Makes a network namespace, and its checks depend on CAP_NET_ADMIN.
         freebind => ("freebind", "freebind", root),
@@ -1515,6 +1518,7 @@ mod linux {
         // Makes a network namespace with its loopback up (CAP_SYS_ADMIN,
         // CAP_NET_ADMIN).
         poll_normal_bits => ("poll-normal-bits", "poll-normal-bits", root),
+        poll_standard_streams => ("poll-standard-streams", "poll-standard-streams"),
         // Asks as other users and mounts file systems.
         proc_access => ("proc-access", "proc-access", root),
         // An ended task's directories are root's.
@@ -1560,6 +1564,8 @@ mod linux {
         processes_anon_reopen => ("anon-reopen", "process"),
         processes_anon_thp_placement => ("anon-thp-placement", "process"),
         processes_arch_base_bounds => ("arch-base-bounds", "arch-base-bounds"),
+        // Becomes another user.
+        processes_argument_order => ("argument-order", "argument-order", root),
         processes_autoreap => ("autoreap", "process"),
         processes_beneath => ("beneath", "process"),
         processes_binds => ("binds", "process"),
@@ -1713,6 +1719,8 @@ mod linux {
         processes_ignored_start => ("ignored-start", "ignored-start"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_inet_diag => ("inet-diag", "process", root),
+        // Brings up the loopback of a network namespace of its own.
+        processes_inet_port_options => ("inet-port-options", "inet-port-options", root),
         processes_init_queued => ("init-queued", "init-signals"),
         processes_init_signals => ("init-signals", "init-signals"),
         processes_interpreter_links => ("interpreter-links", "interpreter-links"),
@@ -2207,6 +2215,7 @@ mod linux {
         processes_sysinfo => ("sysinfo", "process"),
         // Makes IPC and PID namespaces, for its IDs and PIDs.
         processes_sysvipc_proc => ("sysvipc-proc", "process", root),
+        processes_terminal_echoes => ("terminal-echoes", "terminal-echoes"),
         processes_thread_caps_status => ("thread-caps-status", "process"),
         processes_thread_name => ("thread-name", "process"),
         processes_thread_own_counters => ("thread-own-counters", "process"),
@@ -2223,6 +2232,7 @@ mod linux {
         processes_timer_cont => ("timer-cont", "process"),
         processes_timer_ignored => ("timer-ignored", "process"),
         processes_timer_limits => ("timer-limits", "process"),
+        processes_timer_past_expiry => ("timer-past-expiry", "timer-past-expiry"),
         processes_timer_restore_ids => ("timer-restore-ids", "process"),
         processes_timer_thread => ("timer-thread", "process"),
         // Makes a fanotify group and a userfaultfd for the kernel's faults.
@@ -2405,6 +2415,8 @@ mod linux {
         removed_working_directory => ("removed-working-directory", "removed-working-directory", root),
         // Mounts, and becomes another user.
         rename_dots => ("rename-dots", "rename-dots", root),
+        // Mounts a tmpfs in a mount namespace of its own, and becomes another user.
+        rename_link_order => ("rename-link-order", "rename-link-order", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);
         // makes a network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         route6_named_device => ("route6-named-device", "route6-named-device", root, latest),
@@ -2455,6 +2467,8 @@ mod linux {
         sigreturn_bad_state => ("sigreturn-bad-state", "sigreturn-bad-state"),
         sigreturn_kernel_rip => ("sigreturn-kernel-rip", "sigreturn-kernel-rip"),
         sigreturn_to_vsyscall => ("sigreturn-to-vsyscall", "sigreturn-to-vsyscall"),
+        // Makes a network namespace for its internet sockets.
+        socket_check_order => ("socket-check-order", "socket-check-order", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         socket_empty_fault => ("socket-empty-fault", "socket-empty-fault", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).

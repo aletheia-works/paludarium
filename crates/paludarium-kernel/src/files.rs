@@ -784,6 +784,7 @@ pub(crate) struct FilesView {
     space: std::sync::Weak<Mutex<Space>>,
     umask: std::sync::Weak<AtomicU32>,
     fds: std::sync::Weak<Mutex<BTreeMap<u32, Descriptor>>>,
+    slots: std::sync::Weak<AtomicU32>,
     /// The number of its table, the owner of the POSIX record locks set
     /// through it.
     table: u64,
@@ -933,15 +934,11 @@ impl FilesView {
             fds.lock().unwrap_or_else(PoisonError::into_inner).len()
         })
     }
-    /// One past the highest open descriptor.
-    pub(crate) fn descriptors(&self) -> usize {
-        self.fds.upgrade().map_or(0, |fds| {
-            fds.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .keys()
-                .next_back()
-                .map_or(0, |&fd| fd as usize + 1)
-        })
+    /// How many numbers its table has room for, Linux's `FDSize`.
+    pub(crate) fn slots(&self) -> u32 {
+        self.slots
+            .upgrade()
+            .map_or(0, |slots| slots.load(Ordering::SeqCst))
     }
 }
 /// What change [`Files::relocate`] follows the roots and working
@@ -1313,6 +1310,7 @@ impl Files {
             space: Arc::downgrade(&self.space),
             umask: Arc::downgrade(&self.umask),
             fds: Arc::downgrade(&self.fds),
+            slots: Arc::downgrade(&self.slots),
             table: self.table.0,
         }
     }
@@ -2287,6 +2285,10 @@ impl Files {
     }
     pub(crate) fn stdio_channel(&self, fd: u64) -> Result<Option<u32>, Errno> {
         Ok(self.descriptor(fd)?.file.stdio_channel())
+    }
+    /// How many numbers the table has room for (Linux's `max_fds`).
+    pub(crate) fn slots(&self) -> u32 {
+        self.slots.load(Ordering::SeqCst)
     }
     pub fn uses_original_stdio(&self, fd: u64) -> bool {
         self.descriptor(fd)
@@ -6708,7 +6710,13 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     let follow = flags & AT_SYMLINK_FOLLOW != 0;
     let old_raw = path(c, old_ptr)?;
     if !(old_raw.is_empty() && flags & AT_EMPTY_PATH != 0) {
-        let new_raw = name_path(c, new_ptr)?;
+        // What is wrong with the new path is told once the old one is found.
+        let new_raw = name_path(c, new_ptr).and_then(|raw| match raw.is_empty() {
+            true => Err(Errno::ENOENT),
+            false => Ok(raw),
+        });
+        let new_raw = new_raw
+            .or_else(|e| link_old_there(c, (old_dir, &old_raw, follow), None).and(Err(e)))?;
         let old_path = path_from(c, old_dir, &old_raw);
         let old_path = searched_first(c, old_dir, &old_raw, old_path)?;
         let old_name = queue_name(&old_path);
@@ -6788,6 +6796,10 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
             None if follow && c.files.fs().metadata(&old, true).err() == Some(Errno::ENOTDIR) => {
                 return Err(Errno::ENOTDIR);
             }
+            None if follow && generated_stat(c, &old, true)?.is_some() => Followed::Path {
+                path: old,
+                follow: false,
+            },
             // A dangling symbolic link leads nowhere (ENOENT).
             None if follow => Followed::Path {
                 path: looked_up_at(c.files, &old).ok_or_else(|| {
@@ -6854,12 +6866,15 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     };
     let new_seen = c.files.beside_a_node(&new, &old);
     if let Some(error) = generated_names::link_to(c, new_dir, &old, &new_raw, &new_seen) {
+        if !generated(&old) {
+            c.files.fs().metadata(&old, false)?;
+        }
         return Err(error);
     }
     // A file of `/proc` or `/dev` (a link in `/proc/self/fd` not followed)
     // is on procfs or devtmpfs, which the new name is not.
     if generated(&old) {
-        new_name_free(c, new_dir, &new_raw, &new)?;
+        new_name_alone(c, new_dir, &new_raw, &new)?;
         return Err(EXDEV);
     }
     crate::bpf_fs::lookup(c, &new)?;
@@ -6901,13 +6916,17 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         crate::landlock::moved(c, link, (&old_path, &old_stat), (&new_path, None))?;
     }
     // `vfs_link`: no link to an append-only or immutable file (EPERM).
-    if let Some(source) = &source
-        && one_mount
-    {
-        attributes::unchangeable(source)?;
+    let linked = match &source {
+        Some(source) if one_mount => attributes::unchangeable(source),
+        _ => Ok(()),
     }
-    c.files.fs().link(&old, &new)?;
-    Ok(0)
+    .and_then(|()| c.files.fs().link(&old, &new));
+    // A new name that is there comes before what refuses the old one's file, as
+    // a directory (`EPERM`) or one on another mount (`EXDEV`).
+    if linked.is_err() && source.is_some() {
+        new_name_free(c, new_dir, &new_raw, new_name)?;
+    }
+    linked.map(|()| 0)
 }
 /// `getdents` and `getdents64(fd, buf, count)`: the directory's entries
 /// from its position on, as many as fit in `count` bytes, as Linux's
@@ -7833,7 +7852,7 @@ fn copy_bytes(
 /// keeps the size, `FALLOC_FL_PUNCH_HOLE` frees the pages it covers, and the
 /// other modes give `EOPNOTSUPP`.
 fn fallocate(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    let d = c.files.descriptor(a[0])?;
+    let d = opened_descriptor(c, a[0])?;
     fallocate_open(c, &d, a[1] as u32, (a[2] as i64, a[3] as i64))
 }
 /// `vfs_fallocate` of the range from `offset` of `len` bytes.
@@ -8068,11 +8087,8 @@ fn cachestat(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 /// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)`, with the
 /// checks of Linux's generic_copy_file_checks and rw_verify_area in order.
 fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    if a[5] != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let input = c.files.descriptor(a[0])?;
-    let output = c.files.descriptor(a[2])?;
+    let input = opened_descriptor(c, a[0])?;
+    let output = opened_descriptor(c, a[2])?;
     // A file without a position (a pipe) is at 0, and fails as no regular file.
     let from = match offset_argument(c, a[1])? {
         Some(offset) => offset,
@@ -8082,6 +8098,9 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         Some(offset) => offset,
         None => output.file.seek(0, 1).unwrap_or(0),
     };
+    if a[5] as u32 != 0 {
+        return Err(Errno::EINVAL);
+    }
     let copied = copy_range(c, (&input, from), (&output, to), a[4], true)?;
     if copied == 0 {
         return Ok(0);
@@ -10636,18 +10655,19 @@ fn walked_cwd_stat(
 /// do_statx and vfs_statx. As since Linux 6.11, a null path with
 /// AT_EMPTY_PATH names the descriptor like an empty one.
 fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    let (dir, flags, mask, out) = (a[0], a[2], a[3] as u32, a[4]);
-    let raw = if a[1] == 0 && flags & AT_EMPTY_PATH != 0 {
-        Vec::new()
-    } else {
-        path(c, a[1])?
-    };
+    let (dir, flags, mask, out) = (a[0], u64::from(a[2] as u32), a[3] as u32, a[4]);
     if mask & 0x8000_0000 != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE {
         return Err(Errno::EINVAL);
     }
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE) != 0 {
         return Err(Errno::EINVAL);
     }
+    // What is wrong with the path is told as it is walked.
+    let raw = if a[1] == 0 && flags & AT_EMPTY_PATH != 0 {
+        Vec::new()
+    } else {
+        path(c, a[1])?
+    };
     // Whether the file keeps inode flags, as a tmpfs one does, whose
     // `shmem_getattr` gives them as attributes.
     let noop = &mut |_: &mut u32| {};
@@ -12203,10 +12223,18 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         4 | 6 | 262 => {
             let (dir, raw, out, follow) = if n == 262 {
-                if a[3] & !0x1100 != 0 {
+                // `AT_NO_AUTOMOUNT` and `statx`'s `AT_STATX_SYNC_TYPE` too.
+                if a[3] as u32 as u64
+                    & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
+                    != 0
+                {
                     return Err(Errno::EINVAL);
                 }
-                let raw = path(c, a[1])?;
+                // A null path with it is an empty one (`getname_maybe_null`).
+                let raw = match a[1] {
+                    0 if a[3] & AT_EMPTY_PATH != 0 => Vec::new(),
+                    at => path(c, at)?,
+                };
                 // With AT_FDCWD, the working directory itself, as Linux's
                 // `vfs_fstatat` hands a dfd that is no descriptor to statx.
                 if raw.is_empty() && a[3] & 0x1000 != 0 && a[0] as i32 == -100 {
@@ -12410,12 +12438,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let locks = processes.locks();
             let request = (a[1] & 4 == 0).then(|| locks.blocked().request());
             loop {
-                let result = d.file.flock(a[1] as u32);
-                locks.flocked(
+                let result = locks.flocked(
                     (&d.file, key),
                     (c.process.pid, crate::syscalls::cpu(c)),
                     a[1] as u32,
-                    result,
+                    d.file.flock(a[1] as u32),
                     request.as_ref(),
                 );
                 let Some(request) = &request else {
@@ -12516,10 +12543,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                                 )?;
                             }
                             None => {
-                                if let Ok(stat) = c.files.fs().metadata(&p, true)
-                                    && stat.mode & 0o170000 == 0o100000
-                                {
-                                    writable()?;
+                                match c.files.fs().metadata(&p, true) {
+                                    Ok(stat) if stat.mode & 0o170000 == 0o100000 => writable()?,
+                                    // `vfs_truncate`, which opens nothing.
+                                    Ok(stat) if stat.mode & 0o170000 != DIRECTORY => {
+                                        return Err(Errno::EINVAL);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -12771,14 +12801,17 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // it moves found and moved, with no other change of one between.
             let caches = Arc::clone(&c.files.caches);
             let _moving = caches.moving_paths();
-            let ((old_dir, old_raw), (new_dir, new_raw)) = if n == 82 {
-                (
-                    ((-100i32) as u64, name_path(c, a[0])?),
-                    ((-100i32) as u64, name_path(c, a[1])?),
-                )
+            let ((old_dir, old_ptr), (new_dir, new_ptr)) = if n == 82 {
+                (((-100i32) as u64, a[0]), ((-100i32) as u64, a[1]))
             } else {
-                ((a[0], name_path(c, a[1])?), (a[2], name_path(c, a[3])?))
+                ((a[0], a[1]), (a[2], a[3]))
             };
+            let old_raw = name_path(c, old_ptr)?;
+            // What is wrong with the new path is told as its walk begins.
+            let new_raw = name_path(c, new_ptr).or_else(|e| {
+                let old = (!old_raw.is_empty()).then_some((old_dir, &old_raw[..]));
+                holder_mount(c, old.ok_or(Errno::ENOENT)?).and(Err(e))
+            })?;
             renames_no_dots(c, (old_dir, &old_raw), (new_dir, &new_raw), flags)?;
             let old = named_parent_through(c, old_dir, old_raw.clone())?;
             let new = named_parent_through(c, new_dir, new_raw.clone())?;
@@ -12938,16 +12971,20 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             Ok(0)
         }
         133 | 259 => {
-            let (dir, raw, mode, dev) = if n == 133 {
-                (
-                    (-100i32) as u64,
-                    name_path(c, a[0])?,
-                    a[1] as u32,
-                    a[2] as u32,
-                )
+            let (dir, ptr, mode, dev) = if n == 133 {
+                ((-100i32) as u64, a[0], a[1], a[2] as u32)
             } else {
-                (a[0], name_path(c, a[1])?, a[2] as u32, a[3] as u32)
+                (a[0], a[1], a[2], a[3] as u32)
             };
+            // A `umode_t`, whose kind is looked at before the path
+            // (`may_mknod`).
+            let mode = u32::from(mode as u16);
+            match mode & 0o170000 {
+                0 | 0o100000 | 0o010000 | 0o140000 | 0o020000 | 0o060000 => {}
+                DIRECTORY => return Err(Errno::EPERM),
+                _ => return Err(Errno::EINVAL),
+            }
+            let raw = name_path(c, ptr)?;
             mknod(c, dir, &raw, mode, dev)?;
             Ok(0)
         }
@@ -13001,6 +13038,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         86 | 265 => link(c, n, a),
         88 | 266 => {
             let target = string(c, a[0])?;
+            if target.is_empty() {
+                return Err(Errno::ENOENT);
+            }
             let (dir, raw) = if n == 88 {
                 ((-100i32) as u64, name_path(c, a[1])?)
             } else {
@@ -14612,18 +14652,28 @@ impl FileHandle for StandardFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
-    /// For epoll: standard input is readable as `poll` finds it, and hung
-    /// up as well at its end; the output streams are writable. A host stream
-    /// has no generation of its own, so the input's counts each time it
-    /// becomes ready, and an edge-triggered interest sees that.
+    /// A regular file, a directory or a device such as `/dev/null` behind the
+    /// stream has no poll. Standard input is readable with bytes to read, and
+    /// at its end readable and hung up, as a terminal whose other side is
+    /// gone, or as a pipe only hung up (`pipe_poll`); where the host cannot
+    /// tell, always readable. The output streams are writable unless the host
+    /// says that they are full. A host stream has no generation of its own, so
+    /// the input's counts each time it becomes ready, and an edge-triggered
+    /// interest sees that.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
+        use paludarium_host::StdinState;
+        if self.positioned() {
+            return Err(Errno::EPERM);
+        }
         if self.channel != 0 {
-            return Ok((crate::events::ROOM, 0, 0));
+            let full = self.host.output_writable(self.channel) == Some(false);
+            return Ok((if full { 0 } else { crate::events::ROOM }, 0, 0));
         }
         let mask = match self.host.stdin_state() {
-            Some(paludarium_host::StdinState::Waiting) => 0,
-            Some(paludarium_host::StdinState::Ended) => crate::events::INPUT | 0x10,
-            _ => crate::events::INPUT,
+            Some(StdinState::Waiting) => 0,
+            Some(StdinState::Ended) if self.kind() == 0o010_000 => 0x10,
+            Some(StdinState::Ended | StdinState::Last) => crate::events::INPUT | 0x10,
+            Some(StdinState::Readable) | None => crate::events::INPUT,
         };
         let ready = mask != 0;
         if ready && !self.was_ready.swap(true, Ordering::SeqCst) {
@@ -20633,39 +20683,42 @@ fn queue_path(name: &[u8]) -> Route {
 /// A path as a call's walk takes it: the directory it starts from
 /// (`AT_FDCWD` or a descriptor) and the path as given.
 type Walk<'a> = (u64, &'a [u8]);
+/// The mount of the directory that holds the last name of a path, as a walk
+/// comes to it (`filename_parentat`).
+fn holder_mount(c: &Context<'_>, (dir, raw): Walk<'_>) -> Result<u64, Errno> {
+    let raw = crate::permissions::trimmed(raw);
+    let end = raw.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    let holds = if raw.is_empty() {
+        b"/.".to_vec()
+    } else {
+        [&raw[..end], b"."].concat()
+    };
+    let found =
+        lookup_linked(c, dir, holds, true).and_then(|(p, _)| path_stat(c, &p, true).map(|_| p));
+    match found {
+        Ok(p) => Ok(c.files.fs().mount_id_at(&p, true)),
+        // A directory that is gone still leads to itself and up.
+        Err(Errno::ENOENT) => mount_of_a_gone_start(c, (dir, raw))?.ok_or(Errno::ENOENT),
+        Err(e) => Err(e),
+    }
+}
 /// What a rename gives when one of its paths ends in `.` or `..`, or is a root,
 /// wherever it leads: the walks to the two directories come first, then two
 /// mounts (`EXDEV`), and then the old path (`EBUSY`) and the new one, which is
-/// there for `RENAME_NOREPLACE` (`EEXIST`).
+/// there for `RENAME_NOREPLACE` (`EEXIST`). An empty one is `ENOENT` as its turn
+/// to be walked comes.
 fn renames_no_dots(c: &Context<'_>, old: Walk<'_>, new: Walk<'_>, flags: u32) -> Result<(), Errno> {
     use crate::permissions::last_is_name;
-    // Copied before either is walked.
-    if old.1.is_empty() || new.1.is_empty() {
+    if old.1.is_empty() {
         return Err(Errno::ENOENT);
+    }
+    if new.1.is_empty() {
+        return holder_mount(c, old).and(Err(Errno::ENOENT));
     }
     if last_is_name(old.1) && last_is_name(new.1) {
         return Ok(());
     }
-    let mount = |(dir, raw): Walk<'_>| -> Result<u64, Errno> {
-        // The directory that holds the last name, as a walk comes to it.
-        let raw = crate::permissions::trimmed(raw);
-        let end = raw.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
-        let holds = [&raw[..end], b"."].concat();
-        let holds = if raw.is_empty() {
-            b"/.".to_vec()
-        } else {
-            holds
-        };
-        let found =
-            lookup_linked(c, dir, holds, true).and_then(|(p, _)| path_stat(c, &p, true).map(|_| p));
-        match found {
-            Ok(p) => Ok(c.files.fs().mount_id_at(&p, true)),
-            // A directory that is gone still leads to itself and up.
-            Err(Errno::ENOENT) => mount_of_a_gone_start(c, (dir, raw))?.ok_or(Errno::ENOENT),
-            Err(e) => Err(e),
-        }
-    };
-    if mount(old)? != mount(new)? {
+    if holder_mount(c, old)? != holder_mount(c, new)? {
         return Err(Errno(18));
     }
     if !last_is_name(old.1) || flags & 1 == 0 {

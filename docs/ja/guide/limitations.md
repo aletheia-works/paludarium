@@ -1327,7 +1327,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   延長はありません。それなしでビルドした Linux と同じく、`RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` は
   `EINVAL`、`rseq_slice_yield` は `ENOSYS` です。
 - **保護キー**：仮想 CPU には保護キーがありません（`CPUID` は PKU を報告しません）。そのため
-  `pkey_alloc` は、そういう CPU での Linux と同じく `ENOSPC` を返し、プログラムは保護キーなしで
+  `pkey_alloc` は、そういう CPU での Linux と同じく `EINVAL` を返し、プログラムは保護キーなしで
   続けます。`RDPKRU` と `WRPKRU` は、そういう CPU と同じく `SIGILL` でプログラムを止めます。
 - **セグメントレジスタの一部**：`lfs`、`lgs`、`lss`、`lar`、`lsl`、`verr`、`verw` は
   `SIGILL` でプログラムを止めます。CPU は 64 ビットモードでしか動かないので、互換モードの
@@ -2375,7 +2375,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
-  オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）
+  オプション（`TCP_DEFER_ACCEPT`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）
   です。`SO_RCVLOWAT` があるのは、ループバックの TCP 接続
   だけです。接続していないソケット、リスナー、ホストが運ぶ接続、UDP のソケットでは、設定も読み出しも
   断ります。`AF_UNSPEC` の `connect` で終えた接続では、値がなくなります。この値のもとでも、
@@ -3084,8 +3084,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ありません。それが一杯のとき、スレーブが自分の出力を捨てても（`TCOFLUSH`、`TCIOFLUSH`）
   一杯のままです。Linux では空きができます。また、スレーブの termios で `ECHO` を有効にすると、
   マスターの出力の待ちに空きを知らせ、たまっていた分はエコーしません。Linux はそれをエコーし、
-  入力の待ちにだけ知らせます。`TCOON` で止めていたスレーブの出力を再び始めると、止めていた
-  エコーがすぐに出ます。Linux ではまだ出ません。また、どちらかの側の
+  入力の待ちにだけ知らせます。また、どちらかの側の
   `TIOCVHANGUP` は、反対側の出力のエッジトリガーの待ちに知らせます。Linux は知らせません
   （スレーブの切断で、マスターがパケットモードのときは除きます）。`/dev/console` がないので、`TIOCCONS` の行き先に書かれることは
   ありません。制御端末がホストのものなら、`vhangup` は何もしません。Linux なら

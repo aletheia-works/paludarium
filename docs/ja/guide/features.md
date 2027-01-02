@@ -765,6 +765,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - [ネットワーク](#network)がなければ、新しいネットワーク名前空間の外では、`socket()` は `AF_INET`、`AF_INET6`、`AF_NETLINK`、`AF_MCTP` に
   `EAFNOSUPPORT` を返します。
 
+- `socket` と `socketpair` は、まず種類に付いたフラグ（`EINVAL`）、次にファミリーの番号が
+  `AF_MAX` より小さいか（`EAFNOSUPPORT`）、次に種類（`EINVAL`）、最後にそのファミリーが
+  あるかを確かめます。`connect` は、ファイルがソケットでないとわかる（`ENOTSOCK`）前に
+  アドレスを読みます（`EINVAL`、`EFAULT`）。
+
 - `epoll_wait`・`epoll_pwait`・`epoll_pwait2` は、Linux 6.12 より後のカーネルと同じ順番で引数を
   確かめます（6.12 は記述子より先に `maxevents` を確かめていました）。
   `epoll_pwait2` はまずタイムアウト（`struct timespec`。なければいつまでも待ちます）を読み
@@ -798,15 +803,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `poll` は、どれかの記述子が準備できるか、ミリ秒のタイムアウトが過ぎるか（負の値なら
   過ぎません）、シグナルが届くまで（そのとき準備のできた記述子がなければ `EINTR`）待ちます。配列を読むのは最初の 1 度だけなので、その間に
   ほかのスレッドが書きかえても何も変わりません（`do_sys_poll`）。
-  ホストの標準入力は、Linux の端末やパイプと同じく、読むバイトがあるときか、入力が
+  ホストの標準入力は、パイプ、ソケット、端末なら、読むバイトがあるときか、入力が
   終わったとき（WebAssembly では `Guest.stdin` を閉じたとき、Unix のホストでは記述子が
-  終わったとき）だけ読めるとします。終わったときは切断（`POLLHUP`）も示し、`read` は
+  終わったとき）だけ読めるとします。終わったときは切断（`POLLHUP`）を示し、`read` は
   0 を返します。読むものがない `read` はカーネルの中で待つので、Linux と同じく、
   シグナルが来ると `EINTR` で終わり、`SA_RESTART` なら始め直します。
   `poll` と `ppoll` が受け取る記述子の数は、`RLIMIT_NOFILE` のソフトリミットまでです（超えると `EINVAL`）。
   `poll`・`ppoll`・`select`・`pselect6` と、標準入力を監視できる `epoll`
   は、どれもそう見ます。それを見分けられないホスト（Windows）では、いつも読めると
-  します。出力はいつも書けます。パイプの読み出し側は、読まれていないデータがあるときだけ読めるとし、書き手が
+  します。出力は、ホスト側の読み手が遅れていない限り書けます。普通のファイルや `/dev/null` の標準ストリームは、
+  そのファイルとしてポーリングします。パイプの読み出し側は、読まれていないデータがあるときだけ読めるとし、書き手が
   いなくなると切断だけを示します。Linux の `pipe_poll` と同じです。
   自身のポーリングを持たないファイル（普通のファイル、ディレクトリ、`/dev/null`、`/dev/zero`、
   `/dev/full`、`/dev/urandom`、プロセスの `/proc` のディレクトリのファイル）は `POLLIN`、
@@ -824,8 +830,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `ppoll`・`select`・`pselect6` も同じように待ちます。Linux と同じく、残りの時間を
   タイムアウトの引数に書き戻し（0 のタイムアウトには書き戻しません）、`ppoll` と
   `pselect6` は一時的なシグナルのマスクを受け取り、ハンドラはそのマスクで動きます。
-  `select` は、集合の中の閉じた記述子に `EBADF` を返し、見る記述子は 1024 個
-  （`FD_SETSIZE`）までです。Linux は `nfds` を記述子の表の大きさで切ります。
+  `select` は、集合の中の閉じた記述子に `EBADF` を返し、プロセスの記述子の
+  表に入る数までを見ます。その大きさは `/proc/<pid>/status` の `FDSize` が示し、64 から始まって、
+  それより大きい番号を使うと次の 2 の累乗になります。
 
 - `fcntl` の `F_GETFL` は、Linux が持つのと同じ状態フラグを返します。開いたときの
   フラグから `O_CLOEXEC`、`O_CREAT`、`O_EXCL`、`O_NOCTTY`、`O_TRUNC` を除き、パスで
@@ -844,7 +851,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `O_PATH` のディスクリプタはパスだけを持ち、Linux の `fdget` と同じく受け付けません。
   読み書き、`lseek`、`flock`、`getdents`、`getdents64`、`sendfile`、`copy_file_range`、`splice`、`tee`、`vmsplice`、`fsync`、
   `fdatasync`、`syncfs`、`sync_file_range`、`fadvise64`、`readahead`、`ftruncate`、`fallocate`、`mmap`、`ioctl`、`f*xattr` の
-  呼び出し、`epoll_ctl`（epoll のディスクリプタとしても対象としても）、`epoll_wait`、`fcntl`（`F_DUPFD`、`F_DUPFD_CLOEXEC`、`F_DUPFD_QUERY`、
+  呼び出し、`epoll_ctl`（epoll のディスクリプタとしても対象としても）、`epoll_wait`、ソケットへの呼び出し、`fcntl`（`F_DUPFD`、`F_DUPFD_CLOEXEC`、`F_DUPFD_QUERY`、
   `F_GETFD`、`F_SETFD`、`F_GETFL` を除く）は `EBADF`、`poll` は `POLLNVAL` で、
   `select` はどの集合でも準備ができたものとみなします。`fstat`、`fstatfs`、`fchdir`、`dup`、
   `close` は受け付け、`*at` の呼び出しではディレクトリになります。これを付けて開くときに効く
@@ -884,7 +891,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   数えられるのは、待っているロックがある間だけです。そのロックを外す、削る、閉じると、
   `locks_wake_up_blocks` と同じく、待つ側がまだ動き出す前でもその待ちはすぐ数えられなく
   なります。レコードロックや `flock` のロックの待ちは、同じロックを先に待つものとぶつかるなら
-  その後ろに付き、先のものが先にロックを取ります（`__locks_insert_block`）。ロックはゲストだけのもので、ホストの
+  その後ろに付き、先のものが先にロックを取ります（`__locks_insert_block`）。`flock` はどの種類のファイルにも
+  掛けられ、同じ inode を開いた 2 つのファイル記述は互いにぶつかります。パイプの両端、`/dev/null` を
+  2 回開いたもの、eventfd や epoll のように 1 つの inode を分け合うカーネルのファイルどうしがそうです。
+  ロックはゲストだけのもので、ホストの
   プログラムからは見えず、ゲストからもホストのロックは見えません。`/proc/locks` は、
   レコードロック、`flock` のロック、リースを `locks_show` と同じ形で並べます。CPU
   （ロックを掛けたところで `getcpu` が返す番号）の順で、それぞれ新しいものからです。まとめた
@@ -2297,8 +2307,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 
 - 保護キーは、保護キーのない CPU での Linux と同じ答えを返します。仮想 CPU はそういう CPU
   です（`CPUID` は PKU を報告しません）。キーは、既定のキー 0 も含めて一つも割り当てられて
-  いません。`pkey_alloc` は `ENOSPC` で、フラグや `PKEY_DISABLE_ACCESS` と
-  `PKEY_DISABLE_WRITE` 以外の権利には `EINVAL` です。`pkey_free` は `EINVAL` です。
+  いません。`pkey_alloc` は、引数が何であっても `EINVAL` です
+  （`arch_set_user_pkey_access`）。`pkey_free` も `EINVAL` です。
   `pkey_mprotect` はキーが `-1` なら `mprotect` と同じで、それ以外のキーは、Linux が先に
   行う確認のあとで `EINVAL` です（空の範囲は成功し、あふれる範囲は `ENOMEM` です）。
 
@@ -6881,6 +6891,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     読みます。スレーブの行規則は、カノニカルモードの行を編集し（`VERASE`、`VWERASE`、
     `VKILL`、`VLNEXT`、`VREPRINT`、`VEOF`、`VEOL`、`VEOL2`）、`ECHO`、`ECHOE`、
     `ECHOK`、`ECHOKE`、`ECHONL`、`ECHOCTL`、`ECHOPRT` のとおりにエコーします。
+    エコーは 4096 バイトのバッファで待ち、出るときの出力モードで形が決まります
+    （`echo_buf`）。止めた出力が持っていたエコーは、`^Q` ではすぐに、`TCOON` では次の
+    入力か書き込みのときに出て、多すぎれば古いものから失われます。`EXTPROC` があれば、
+    `ISTRIP` と `IUCLC` のほかは、入力は来たまま渡します。
     非カノニカルモードでは `VMIN`（64 を超えるときは、Linux のバッファと同じ 64 バイトがそろえば戻ります）と
     `VTIME` のとおりに読みます。入力（`ICRNL`、
     `INLCR`、`IGNCR`、`ISTRIP`、`IUCLC`）と出力（`OPOST`、`ONLCR`、`OCRNL`、
@@ -8523,7 +8537,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   の相対時間のタイマーは realtime の時計で数えます。時計を戻すと遅れ、越えて進めるとシグナルを
   送り、周期のあるタイマーは設定で越えた周期をオーバーランに数えます。Linux が動かさない
   `SIGEV_NONE` のタイマーは読むときだけ見るので、満了した一度きりのタイマーも、時計を戻すと
-  また残り時間を示します。タイマーは
+  また残り時間を示します。実時間のどの時計でも、過ぎた絶対時刻に設定した周期のあるタイマーは、
+  すぐにシグナルを 1 つ送り、それまでに過ぎた周期をそのオーバーランに数え、与えた時刻からの周期を
+  保ちます。タイマーは
   `fork` では受け継がれず、`execve` で消えます。`rt_sigtimedwait` は、プロセス全体に
   届いてブロックされているシグナルも受け取ります。
 
@@ -8966,7 +8982,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、
     `IP_RECVTOS`、`IP_PKTINFO`、
     `IP_RECVORIGDSTADDR`、`IP_RECVOPTS`（ここのパケットはオプションを持たないので、
-    メッセージを加えません）、`IP_RECVERR`、`IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
+    メッセージを加えません。`IP_RETOPTS` と `IP_CHECKSUM` も同じです）、`IP_RECVERR`、
+    `IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
     `IPV6_MINHOPCOUNT`、`IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
     `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_RECVERR_RFC4884`、
     `IPV6_V6ONLY`、下の経路 MTU のオプション。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
@@ -9284,6 +9301,12 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   残り、UDP では Linux master と同じく元に戻ります。
   ソケットが持つデバイスと違うスコープ ID と、ソケットにデバイスがなくスコープ ID も
   ないときは `EINVAL` です（`__ip6_datagram_connect`、`tcp_v6_connect`）。
+- **どのポートを取るか**：ソケットのために選ぶポートは 32768 から 60999 のどれかです。
+  `IP_LOCAL_PORT_RANGE` があれば、その両端のあいだから選びます。この範囲にない端と 0 の端は
+  ないものとして扱い、最初が最後より大きければ `EINVAL` です。`IP_BIND_ADDRESS_NO_PORT` が
+  あれば、ポート 0 への `bind` はアドレスだけを取り、やり直すこともできます。ポートは、それが
+  要る `connect`、`listen`、送信が取ります。`IP_PROTOCOL` はポートを返します。Linux は、raw
+  ソケットのプロトコルと同じ場所にポートを置くからです。
 - **`listen`** は `backlog` + 1 本までの接続を待たせます（多くて 4096、
   `net.core.somaxconn`）。`bind` していないソケットは、すべてのアドレスで一時的な
   ポートを取ります。待ち受けているソケットは、接続が待っている間は読めます
@@ -9296,7 +9319,10 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   するのと同じく、始めてから 1、2、3、4、5、7、11、19、35、67 秒後に試し直します。
   試し直しは、そのときそこで待ち受けているものに届き、列がまだいっぱいならまた
   捨てられ、待ち受けがなければ拒まれ（`ECONNREFUSED`）、131 秒でクライアントは
-  `ETIMEDOUT` であきらめます。ブロッキングの `connect` が待つのは `SO_SNDTIMEO`
+  `ETIMEDOUT` であきらめます。これは `TCP_SYNCNT`
+  （1 から 127、既定は 6）で変えられます。上の時刻のうち、1 から 6 ならそれぞれ
+  3、7、15、31、63、127 秒が過ぎた最初の時点で、6 より大きければ 1 つごとに 120 秒遅く
+  あきらめます。ブロッキングの `connect` が待つのは `SO_SNDTIMEO`
   までで、そのあとは `EINPROGRESS`、すでに進んでいたなら `EALREADY` です。
 - **`accept`** と **`accept4`**（`SOCK_NONBLOCK`、`SOCK_CLOEXEC`）は、最初に
   待っている接続と相手のアドレスを返します。待ち受けているソケットがノンブロッキング
@@ -9734,6 +9760,7 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   スラッシュがあると、`unlink` は、名前が見つかったあと、そのディレクトリに書く許可より
   先に、ディレクトリなら `EISDIR`、それ以外ならディレクトリへのリンクでも `ENOTDIR` を
   返します。`rmdir` は、先にリンクのあるディレクトリに書く許可を確かめます。`rename` は、
+  古い名前までの道、新しい名前までの道の順にたどり（`ENOENT`、`ENOTDIR`）、
   二つのマウントの間では `EXDEV` を返し、次に両方の名前を探し（`ENOENT`、`EEXIST`）、
   もう一方の名前を中に持つディレクトリ（`EINVAL`、`ENOTEMPTY`）と、ディレクトリでない
   ものの名前のあとのスラッシュ（`ENOTDIR`）を断ります。どれも、ディレクトリに書く許可

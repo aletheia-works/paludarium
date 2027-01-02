@@ -1040,6 +1040,9 @@ pub(crate) struct Binding {
     /// it takes only what comes in on it, and shares its port with sockets
     /// bound to others.
     pub(crate) device: u32,
+    /// The first and last port one it takes with port 0 is of
+    /// (`IP_LOCAL_PORT_RANGE`), 0 for the namespace's.
+    pub(crate) range: (u16, u16),
     pub(crate) owner: Weak<InetSocket>,
     /// A closed connection's hold in `TIME_WAIT`, after its socket has
     /// gone.
@@ -1262,10 +1265,15 @@ impl Ports {
     pub(crate) fn bind(&mut self, mut binding: Binding) -> Result<SocketAddr, Errno> {
         self.live();
         if binding.address.port() == 0 {
-            let count = EPHEMERAL.len();
+            // `inet_sk_get_local_port_range`.
+            let of = |port: u16, or: u16| if EPHEMERAL.contains(&port) { port } else { or };
+            let first = of(binding.range.0, *EPHEMERAL.start());
+            let last = of(binding.range.1, *EPHEMERAL.end());
+            let count = usize::from(last.saturating_sub(first)) + usize::from(first <= last);
+            let next = self.next.checked_sub(first).filter(|_| self.next <= last);
             let free = (0..count).find_map(|i| {
-                let offset = (usize::from(self.next - EPHEMERAL.start()) + i) % count;
-                let port = EPHEMERAL.start() + offset as u16;
+                let offset = (usize::from(next.unwrap_or(0)) + i) % count;
+                let port = first + offset as u16;
                 binding.address.set_port(port);
                 (!self.host.contains(&port)
                     && !self
@@ -1687,6 +1695,7 @@ mod tests {
             peer: None,
             old_peer: None,
             device: 0,
+            range: (0, 0),
             owner: Weak::new(),
             time_wait: None,
         }

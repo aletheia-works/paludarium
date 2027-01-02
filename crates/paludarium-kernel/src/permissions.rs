@@ -92,6 +92,17 @@ fn directory_of(files: &Files, dir: u64, raw: &[u8]) -> Option<Route> {
     files.path(dir, parent.to_vec()).ok()
 }
 
+/// The directory that holds the last name of `raw` is there (`ENOENT`) and one
+/// (`ENOTDIR`), as `filename_parentat` finds it.
+fn holder_there(files: &Files, (dir, raw): (u64, &[u8])) -> Result<(), Errno> {
+    match directory_of(files, dir, raw) {
+        Some(holder) if files.fs().metadata(&holder, true)?.mode & TYPE != DIRECTORY => {
+            Err(Errno::ENOTDIR)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether the last `.` or `..` of `raw` comes after a directory. One that a
 /// link of `/proc` leads to is known by where the whole path does.
 fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
@@ -1689,8 +1700,14 @@ pub(crate) fn rename(
 ) -> Result<Option<RenameAccess>, Errno> {
     let files = at.files();
     let from = search(at, creds, old.0, last_itself(old.1), false)?;
-    let to = search(at, creds, new.0, last_itself(new.1), false)?;
+    let to = search(at, creds, new.0, last_itself(new.1), false)
+        .or_else(|e| holder_there(files, old).and(Err(e)))?;
     let names = Renamed::of(files, old, new)?;
+    // Both ways are walked before either last name is looked up.
+    if names.is_none() {
+        holder_there(files, old)?;
+        holder_there(files, new)?;
+    }
     // `filename_renameat2`: two names in directories of one mount
     // (else EXDEV, which the call finds), then that mount writable.
     if files.fs().any_read_only()

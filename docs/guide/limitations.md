@@ -1692,7 +1692,7 @@ still follow 7.0 and are moving to master
   no time slice extension: `RSEQ_FLAG_SLICE_EXT_DEFAULT_ON` gives `EINVAL`
   and `rseq_slice_yield` gives `ENOSYS`, as on a Linux built without it.
 - **Protection keys**: the virtual CPU has none (`CPUID` reports no PKU), so
-  `pkey_alloc` gives `ENOSPC` as Linux does on such a CPU, and programs carry
+  `pkey_alloc` gives `EINVAL` as Linux does on such a CPU, and programs carry
   on without them. `RDPKRU` and `WRPKRU` stop a program with `SIGILL`, as on
   such a CPU.
 - **Segment registers, in part**: `lfs`, `lgs` and `lss`, `lar`, `lsl`,
@@ -2970,7 +2970,7 @@ still follow 7.0 and are moving to master
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
+  `TCP_DEFER_ACCEPT` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
   `UDP_GRO`. `SO_RCVLOWAT`
   is of a TCP connection of the loopback alone: a socket that is not
   connected, a listener, a connection the host carries and a UDP socket
@@ -3862,8 +3862,7 @@ still follow 7.0 and are moving to master
   leaves it full, where Linux makes room; and as the slave's termios turns
   `ECHO` on, a wait for the master's output is told of room and nothing is
   echoed of what waited, where Linux echoes it and tells only a wait for
-  input. As `TCOON` starts the slave's stopped output, the echoes it held go
-  out at once, where Linux still holds them; and a `TIOCVHANGUP`
+  input. A `TIOCVHANGUP`
   of either side tells an edge-triggered wait for the other's output, which
   Linux does not (of the slave, unless the master is in packet mode). There is
   no `/dev/console`, so a `TIOCCONS` redirect is never written to, and

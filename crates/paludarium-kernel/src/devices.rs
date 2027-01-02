@@ -537,7 +537,7 @@ impl FileHandle for Device {
         Err(Errno::EINVAL)
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
-        Ok(())
+        Err(Errno::ENOSYS)
     }
     fn flags(&self) -> u32 {
         self.flags.load(Ordering::SeqCst)

@@ -2762,17 +2762,13 @@ still follow 7.0 and are moving to master
   mounts, and in an empty namespace (`UNSHARE_EMPTY_MNTNS`,
   `CLONE_EMPTY_MNTNS`), where Linux has none, though a listing of its root
   shows neither. `umount2` of either gives `EINVAL`, where Linux unmounts
-  it. A move or a `pivot_root` takes the roots and working directories
-  along, but an open descriptor keeps the path it was opened at for what it
-  does by path (`fchdir`, a lookup from it).
-  A detached
-  mount's open files keep working, and so does a working directory or a
-  root on it, but a descriptor of a directory in it is used by its path,
-  which no longer leads there (`fchdir` to it, a lookup from it).
-  `umount2`, `mount` and the calls beside them take a link in
-  `/proc/<pid>/fd` by that path too: once the mount the file was opened on is
-  moved or detached and another is in its place, they act on that one, where
-  Linux acts on the moved one and gives `EINVAL` for a detached one. A mount on
+  it. So a working directory in one of the two is still named from the root there
+  after `pivot_root` (`/proc`), where Linux names it below `put_old`.
+  A descriptor of a directory of a proc, devpts or sysfs mount that is not the
+  kernel's own, or of a bind mount of a directory in `/proc` or `/dev`, keeps the
+  path it was opened at for what it does by path: once the mount is moved or
+  detached, a lookup from it is `ENOENT` or finds what is there now, where Linux
+  goes on in the mount (being implemented). A mount on
   a directory that a rename in another mount namespace takes out of the
   directory a bind mount shows stays listed in `/proc/self/mountinfo` at its
   old place, also after a rename brings the directory back under another name;

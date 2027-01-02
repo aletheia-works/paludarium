@@ -232,8 +232,6 @@ static void one(const char *name) {
     errno = 0;
     long r = call(name);
     printf(" %d\n", r < 0 ? errno : 0);
-    /* A descriptor is used by the path it was opened at, which `pivot_root` changes. */
-    if (!strcmp(name, "pivot m")) return;
     printf("  below");
     list(covered, "."), list(covered, "s"), list(covered, "d"), list(covered, "m");
     printf("\n  from the root");

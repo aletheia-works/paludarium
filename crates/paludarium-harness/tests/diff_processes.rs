@@ -1307,6 +1307,8 @@ mod linux {
         mountpoint_busy_below => ("mountpoint-busy-below", "mountpoint-busy", root, latest),
         // The same as mountpoint_busy, on files of a host directory.
         mountpoint_busy_host => ("mountpoint-busy-host", "mountpoint-busy", root),
+        // Moves and detaches mounts in a mount namespace of its own (CAP_SYS_ADMIN).
+        moved_mounts => ("moved-mounts", "moved-mounts", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_accounts => ("mqueue-accounts", "mqueue", root),

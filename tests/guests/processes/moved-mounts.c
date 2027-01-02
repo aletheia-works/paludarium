@@ -176,7 +176,8 @@ static int call(const char *name) {
     waitpid(child, &status, 0);
     return errno = WEXITSTATUS(status), status;
 }
-static void one(const char *name) {
+static void one(size_t i) {
+    const char *name = calls[i];
     if (unshare(CLONE_NEWNS) || mount("none", "/", 0, MS_REC | MS_PRIVATE, 0)) exit(1);
     mount("base", T, "tmpfs", 0, 0);
     tree(T, "base");
@@ -203,22 +204,77 @@ static void one(const char *name) {
     printf("  by path:"), text(AT_FDCWD, T "/m/in/f"), text(AT_FDCWD, T "/n/in/f"), events(), printf("\n");
     mounts();
 }
+/* Every mount call on a mount that was unmounted, by its descriptors, as `root` says
+   the one that was this process's root. */
+static void unmounted(size_t root) {
+    if (unshare(CLONE_NEWNS) || mount("none", "/", 0, MS_REC | MS_PRIVATE, 0)) exit(1);
+    mount("base", T, "tmpfs", 0, 0);
+    mkdir(T "/m", 0755), mkdir(T "/new", 0755);
+    mount("m", T "/m", "tmpfs", 0, 0);
+    mount("new", T "/new", "tmpfs", 0, 0);
+    tree(T "/m", "m");
+    mkdir(T "/m/made", 0755), mkdir(T "/new/to", 0755), mkdir(T "/new/from", 0755);
+    mount("made", T "/m/made", "tmpfs", 0, 0);
+    mount("from", T "/new/from", "tmpfs", 0, 0);
+    proc = open("/proc/self", O_PATH);
+    int from = open(T "/new/from", O_PATH), to = open(T "/new/to", O_PATH), made = open(T "/m/made", O_PATH);
+    static const char *const names[] = {"root", "directory", "file", "mount in it"};
+    const int on[] = {open(T "/m", O_PATH), open(T "/m/in", O_PATH), open(T "/m/f", O_PATH), made};
+    if (root) {
+        printf("the root unmounted: %d", chdir(T "/new") ? errno : 0);
+        printf(" %d", syscall(SYS_pivot_root, ".", ".") ? errno : 0);
+        printf(" %d\n", umount2(".", MNT_DETACH) ? errno : 0);
+    } else
+        printf("unmounted: %d\n", umount2(T "/m", MNT_DETACH) ? errno : 0);
+    /* The working directory is in /proc, where a descriptor's link has a short path. */
+    if (fchdir(proc)) exit(2);
+    char from_path[16], to_path[16], path[16];
+    sprintf(from_path, "fd/%d", from), sprintf(to_path, "fd/%d", to);
+    for (size_t i = 0; i < COUNT(on); i++) {
+        unsigned long read_only[4] = {1, 0, 0, 0}, private[4] = {0, 0, MS_PRIVATE, 0};
+        sprintf(path, "fd/%d", on[i]);
+        printf("  %s:", names[i]);
+#define TOLD(what, call) printf(" " what " %d", (call) < 0 ? errno : 0)
+        TOLD("remount", mount(0, path, 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0));
+        TOLD("superblock", mount(0, path, 0, MS_REMOUNT, 0));
+        TOLD("private", mount(0, path, 0, MS_PRIVATE, 0));
+        TOLD("mount", mount("new", path, "tmpfs", 0, 0));
+        TOLD("bind onto", mount(to_path, path, 0, MS_BIND, 0));
+        TOLD("bind", mount(path, to_path, 0, MS_BIND, 0));
+        TOLD("move onto", mount(from_path, path, 0, MS_MOVE, 0));
+        TOLD("move", mount(path, to_path, 0, MS_MOVE, 0));
+        TOLD("move_mount onto", syscall(SYS_move_mount, from, "", on[i], "", 4 | 0x40));
+        TOLD("from it", syscall(SYS_move_mount, on[i], "", to, "", 4 | 0x40));
+        TOLD("one onto another", syscall(SYS_move_mount, made, "", on[i], "", 4 | 0x40));
+        TOLD("beneath", syscall(SYS_move_mount, from, "", on[i], "", 4 | 0x40 | 0x200));
+        TOLD("open_tree", syscall(SYS_open_tree, on[i], "", AT_EMPTY_PATH | 1));
+        TOLD("no copy", syscall(SYS_open_tree, on[i], "", AT_EMPTY_PATH));
+        TOLD("mount_setattr", syscall(442, on[i], "", AT_EMPTY_PATH, read_only, sizeof read_only));
+        TOLD("and", syscall(442, on[i], "", AT_EMPTY_PATH, private, sizeof private));
+        TOLD("umount2", umount2(path, 0));
+        TOLD("and", umount2(path, MNT_DETACH));
+        TOLD("pivot_root", syscall(SYS_pivot_root, path, path));
+        printf("\n");
+    }
+}
+static void apart(void (*asked)(size_t), size_t i) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        asked(i);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    waitpid(child, &status, 0);
+    if (status) printf("status %x\n", status);
+}
 int main(void) {
     setvbuf(stdout, 0, _IOLBF, 0);
     mkdir(T, 0755);
     mkdir(T "-above", 0755);
-    for (size_t i = 0; i < COUNT(calls); i++) {
-        fflush(stdout);
-        pid_t child = fork();
-        if (!child) {
-            one(calls[i]);
-            fflush(stdout);
-            _exit(0);
-        }
-        int status;
-        waitpid(child, &status, 0);
-        if (status) printf("status %x\n", status);
-    }
+    for (size_t i = 0; i < COUNT(calls); i++) apart(one, i);
+    for (size_t i = 0; i < 2; i++) apart(unmounted, i);
     rmdir(T "-above");
     rmdir(T);
     return 0;

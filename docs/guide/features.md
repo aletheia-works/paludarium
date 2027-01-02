@@ -4390,6 +4390,8 @@ kernel.
   old root is then on the new one (`chroot_fs_refs`), and the others' stay
   with their mounts. `pivot_root(".", ".")` stacks the old root on the new
   one, which `umount2(".", MNT_DETACH)` then takes off.
+  Each open file goes along with the mount it was opened on, as with a move: what is
+  looked up from it, `fchdir` to it and its link in `/proc` lead into that mount.
 
 - `open_tree` (Linux master's `vfs_open_tree`) checks its flags first
   (`EINVAL` for an unknown one, `AT_RECURSIVE` without a copy, and
@@ -4591,7 +4593,9 @@ kernel.
   `/proc/<pid>/fd` and `maps`, each apart from the mount it was
   on (`umount_mnt`): a working directory or a root on one stays there,
   where names from it still lead, and `getcwd` marks it `(unreachable)`
-  when the root is not on it. Each is on the mount it was entered on, as
+  when the root is not on it, and so does an open directory. Nothing is mounted on
+  such a mount (`ENOENT`), and none of it is moved, bound, remounted or changed
+  (`EINVAL`). Each is on the mount it was entered on, as
   Linux's `struct path` keeps it: one entered before the mount was put on
   top stays on the mount under it. `MNT_EXPIRE` (`EINVAL` with
   `MNT_FORCE` or `MNT_DETACH`, or of the caller's root) marks a mount no one

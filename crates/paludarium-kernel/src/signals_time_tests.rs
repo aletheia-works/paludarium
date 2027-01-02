@@ -1765,6 +1765,31 @@ fn default_stop_is_not_process_termination() {
         assert_eq!(f.thread.cpu, before);
     }
 }
+/// The rows of the guest `fetch-refused`: a fetch from memory that may be
+/// read but not run brings the page in, and is refused as a page that is
+/// there; from memory that may not be read either, as one that is not.
+#[test]
+fn a_fetch_that_is_refused_brings_its_page_in_first() {
+    let mut f = signal_fixture();
+    let action = f.thread.state.signal_actions[&10];
+    f.thread.state.signal_actions.insert(11, action);
+    for (prot, error, there) in [(1, 0x15, true), (0, 0x14, false)] {
+        let page = f.ret(nr::MMAP, &[0, 4096, prot, 0x22, u64::MAX, 0]);
+        for again in [false, true] {
+            f.thread.cpu.gpr[reg::RSP] = DATA + 0x2000;
+            f.thread.state.signal_mask = 0;
+            let mut cpu = f.thread.cpu.clone();
+            cpu.rip = GuestAddr(page);
+            let fault = paludarium_cpu::run(&mut cpu, &f.mem, 1);
+            let was = matches!(fault, ExitReason::PageFault { present: true, .. });
+            assert_eq!(was, there && again, "{prot}");
+            assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, fault), Next::Resume);
+            let base = f.thread.cpu.gpr[reg::RSP];
+            let said = f.mem.read_u64(GuestAddr(base + 48 + 152)).unwrap();
+            assert_eq!(said, error, "{prot} {again}");
+        }
+    }
+}
 #[test]
 fn blocked_tstp_defers_stop_until_unmask() {
     let mut f = fixture();

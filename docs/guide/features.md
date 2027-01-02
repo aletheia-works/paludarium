@@ -1706,6 +1706,10 @@ kernel.
   `mlock2` and `mlockall` give `EINVAL`. Nothing is ever swapped out, so
   memory stays in place without more being done.
 
+- A run of memory that may be read but not run brings its page in first, as
+  Linux handles that fault as a read's: the `SIGSEGV` is that of a page that
+  is there (`err` 0x15), and past the end of a file it is `SIGBUS`.
+
 - `madvise`: `MADV_DONTNEED` empties private pages and drops their entries.
   Anonymous ones then read as zeros, and those of a file mapping read the
   file again at their next access, as it is then, as Linux faults them in
@@ -1759,7 +1763,8 @@ kernel.
   their errors, VMA by VMA as the other advice goes. `MADV_GUARD_INSTALL`
   makes the pages of the range guard pages, as Linux's guard PTE markers:
   their contents go (a file mapping's read the file again), and an access
-  to one raises `SIGSEGV` with `SEGV_MAPERR`, as one to no mapping would,
+  to one raises `SIGSEGV` with `SEGV_MAPERR`, as one to no mapping would
+  (`SEGV_ACCERR` where the mapping does not permit it),
   and a system call's copy gives `EFAULT`, as do `MADV_POPULATE_READ` and
   `MADV_POPULATE_WRITE`; `mlock`, which cannot bring one in, gives
   `ENOMEM`. Guards split no VMA, stay through `MADV_DONTNEED` and other

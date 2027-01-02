@@ -771,6 +771,8 @@ mod linux {
         aio_streams => ("aio-streams", "aio"),
         aio_timer => ("aio-timer", "aio"),
         alternate_stack => ("alternate-stack", "alternate-stack"),
+        // Attaches a tree in a mount namespace of its own (CAP_SYS_ADMIN).
+        attached_tree => ("attached-tree", "attached-tree", root),
         // Gives files trusted attributes, and a process a number (CAP_SYS_ADMIN).
         attribute_limits => ("attribute-limits", "attribute-limits", root),
         // Linux 7.0 gives 0, not ENODATA, for a trusted attribute (CAP_SYS_ADMIN) of a

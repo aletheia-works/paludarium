@@ -4398,7 +4398,10 @@ kernel.
   with their mounts. `pivot_root(".", ".")` stacks the old root on the new
   one, which `umount2(".", MNT_DETACH)` then takes off.
   Each open file goes along with the mount it was opened on, as with a move: what is
-  looked up from it, `fchdir` to it and its link in `/proc` lead into that mount.
+  looked up from it, `fchdir` to it and its link in `/proc` lead into that mount. So
+  does one opened in a tree of `open_tree`, and a program that runs from it, once
+  `move_mount` attaches the tree: each is named where the tree is then, and a mount
+  can be made of it.
 
 - `open_tree` (Linux master's `vfs_open_tree`) checks its flags first
   (`EINVAL` for an unknown one, `AT_RECURSIVE` without a copy, and

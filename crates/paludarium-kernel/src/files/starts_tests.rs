@@ -124,7 +124,7 @@ fn a_call_keeps_its_root() {
     files.call_begins();
     assert_eq!(path(files), b"/name");
     other
-        .set_root_back(super::Route::from_root("/tmp/b"), false)
+        .set_root_back(super::Route::from_root("/tmp/b"), None)
         .unwrap();
     assert_eq!(
         (path(files).into_shown(), files.root()),

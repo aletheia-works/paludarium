@@ -2857,7 +2857,7 @@ fn an_open_file_is_below_its_own_mount() {
     let mut wrong = Vec::new();
     type Rules = &'static [(&'static str, bool)];
     // Where a name of the file's path is gone, another file has it, the file is
-    // out of its mount, or its mount is in no tree of mounts any more: the link
+    // out of its mount, or its mount was in a namespace that ended: the link
     // alone is asked for there, as before, whatever the rule is on.
     let left = [
         "out of its mount, in what has the name of its root",
@@ -2870,7 +2870,6 @@ fn an_open_file_is_below_its_own_mount() {
         "renamed unseen",
         "a link by its old name in a new directory",
         "in a namespace that ended",
-        "unmounted",
     ];
     let states: [(&str, Rules); 35] = [
         (

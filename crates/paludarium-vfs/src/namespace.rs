@@ -499,6 +499,11 @@ impl Drop for MountPin {
         if token.pins.fetch_sub(1, Ordering::SeqCst) == 1 {
             let kept = lock(&token.kept).take();
             drop(kept);
+            if token.unmounted.load(Ordering::SeqCst) {
+                for table in token.numbers.tables() {
+                    table.table().let_go(token.id);
+                }
+            }
         }
         if self.1 {
             token.writers.fetch_sub(1, Ordering::SeqCst);
@@ -1034,6 +1039,10 @@ impl Entry {
     /// The path in its file system of `path`, a path in the mount.
     fn inside(&self, path: &[u8]) -> Vec<u8> {
         joined(&self.root, &relative(&self.point, path))
+    }
+    /// Whether an open file, a working directory or a root keeps it in use.
+    fn pinned(&self) -> bool {
+        self.token.pins.load(Ordering::SeqCst) != 0
     }
     /// Whether a file is open for writing on it, which keeps it from becoming
     /// read-only. Asked, and the flags set, with [`SuperState::changing`] held.
@@ -1905,6 +1914,20 @@ impl MountTable {
         self.numbers.spellings.changed();
         Ok(out)
     }
+    /// The unmounted mount `id` goes, if it is here and nothing keeps it in use any
+    /// more (`mntput_no_expire`'s `cleanup_mnt`), and so may its file system.
+    fn let_go(&self, id: u64) {
+        // What goes is dropped with the table unlocked.
+        let before = self.snapshot();
+        let gone =
+            |e: &Entry| e.id() == id && e.token.unmounted.load(Ordering::SeqCst) && !e.pinned();
+        if before.iter().any(gone) {
+            let _ = self.update(|entries| {
+                entries.retain(|e| !gone(e));
+                Ok(())
+            });
+        }
+    }
     /// A peer group's number, the lowest free one (`mnt_alloc_group_id`).
     fn new_group(&self) -> u64 {
         Numbers::take(&self.numbers.groups, 1)
@@ -2071,14 +2094,18 @@ impl Leaving {
         let file = joined(&root, &relative(&e.point, path));
         Some((root, file))
     }
-    /// Those that stay, each alone, for a path of `paths`, the root and
+    /// Those that stay, each alone: what an open file keeps in use, and what a
+    /// path of `paths` is on, the root and
     /// working directory of each process on the table, from the machine's
     /// root; `on` are the unique IDs of the mounts they are on
     /// ([`NamespacedFs::held_on`]).
     #[must_use]
     pub fn staying(&self, paths: &[Vec<u8>], on: &[Option<u64>]) -> Staying {
         let on = on.iter().copied().chain(std::iter::repeat(None));
-        let mut held: Vec<Entry> = Vec::new();
+        let mut held: Vec<Entry> = (self.entries.iter())
+            .filter(|e| self.tree.contains(&e.id()) && e.pinned())
+            .cloned()
+            .collect();
         let mut placed = Vec::with_capacity(paths.len());
         for (path, unique) in paths.iter().zip(on) {
             let e = NamespacedFs::held_on(&self.entries, &self.tree, path, unique);
@@ -4757,6 +4784,8 @@ impl NamespacedFs {
                 .collect();
             let mut kept: BTreeSet<u64> = on.iter().flatten().map(|(id, _)| *id).collect();
             kept.insert(id);
+            let pinned = entries.iter().filter(|e| e.pinned()).map(Entry::id);
+            kept.extend(pinned.filter(|id| tree.contains(id)));
             let placed = paths
                 .iter()
                 .zip(&on)

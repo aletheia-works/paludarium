@@ -1308,6 +1308,8 @@ mod linux {
         // The same as mountpoint_busy, on files of a host directory.
         mountpoint_busy_host => ("mountpoint-busy-host", "mountpoint-busy", root),
         // Moves and detaches mounts in a mount namespace of its own (CAP_SYS_ADMIN).
+        moved_kernel_mounts => ("moved-kernel-mounts", "moved-kernel-mounts", root),
+        // The same, of tmpfs mounts, and asks every mount call of an unmounted one.
         moved_mounts => ("moved-mounts", "moved-mounts", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.

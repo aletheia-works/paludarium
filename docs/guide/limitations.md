@@ -2514,9 +2514,7 @@ still follow 7.0 and are moving to master
   `source` among the options of a `mount` that names no source is taken but
   not shown. The option `max=0` is `EINVAL`, as on Linux 7.4; the Linux 7.0
   of CI's runners takes it, so the differential test leaves it out and a
-  unit test has it. Once its mount is detached, an open directory of it still lists
-  its names, but `openat` and the other calls that take that directory's
-  descriptor find none (`ENOENT`), where Linux opens them (in progress). `statmount` by a
+  unit test has it. `statmount` by a
   descriptor (`STATMOUNT_BY_FD`) of a file of a devpts `mount` or `fsopen`
   made describes the mount the descriptor keeps, but is `ENOENT` once that
   mount is detached, where Linux 7.4 still describes it, and before
@@ -2764,11 +2762,7 @@ still follow 7.0 and are moving to master
   shows neither. `umount2` of either gives `EINVAL`, where Linux unmounts
   it. So a working directory in one of the two is still named from the root there
   after `pivot_root` (`/proc`), where Linux names it below `put_old`.
-  A descriptor of a directory of a proc, devpts or sysfs mount that is not the
-  kernel's own, or of a bind mount of a directory in `/proc` or `/dev`, keeps the
-  path it was opened at for what it does by path: once the mount is moved or
-  detached, a lookup from it is `ENOENT` or finds what is there now, where Linux
-  goes on in the mount (being implemented). A mount on
+  A mount on
   a directory that a rename in another mount namespace takes out of the
   directory a bind mount shows stays listed in `/proc/self/mountinfo` at its
   old place, also after a rename brings the directory back under another name;
@@ -2883,9 +2877,8 @@ still follow 7.0 and are moving to master
   is asked for where nothing tells where the file is: for a working directory or a
   root that a rename took out of its mount, a
   file whose name or whose directory was removed, one that another file has the
-  name of, one that a rename took out of its mount, one whose mount is in no mount
-  namespace any more (detached with nothing left that uses it, or of a
-  namespace that has ended), and one that another program of the host
+  name of, one that a rename took out of its mount, one whose mount was in a mount
+  namespace that has ended, and one that another program of the host
   renamed or removed in a `--mount` folder. So it is, too, for every file of a
   mount namespace once a rename took a directory that a mount is on or below
   out of the mount that shows it; a namespace copied from it after that is the

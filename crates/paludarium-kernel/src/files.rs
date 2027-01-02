@@ -1195,8 +1195,15 @@ impl Files {
             let Some(fds) = view.fds.upgrade() else {
                 continue;
             };
+            let there = view.space.upgrade().map(|space| {
+                let space = space.lock().unwrap_or_else(PoisonError::into_inner);
+                Arc::clone(&space.namespaced)
+            });
             let mut fds = fds.lock().unwrap_or_else(PoisonError::into_inner);
             for d in fds.values_mut() {
+                if let Some(now) = shown_by_kept(d, || there.clone()) {
+                    d.shown = Some(now);
+                }
                 let place = d.file.mount_place();
                 let place = place.and_then(|at| at.downcast::<crate::page_cache::Dentry>().ok());
                 if let Some(place) = place {
@@ -1253,12 +1260,11 @@ impl Files {
         propagates: bool,
     ) -> Result<(), Errno> {
         let departure = there.leaving(id, propagates);
-        self.caches.detaching(departure, |departure, opens| {
-            let (users, staying): (Vec<_>, Vec<_>) = (departure.tables.iter().zip(opens))
-                .map(|(leaving, opens)| {
+        self.caches.detaching(departure, |departure| {
+            let (users, staying): (Vec<_>, Vec<_>) = (departure.tables.iter())
+                .map(|leaving| {
                     let users = self.users_of(leaving.table());
-                    let paths = [&users.paths[..], &opens.paths].concat();
-                    let staying = leaving.staying(&paths, &[&users.on[..], &opens.on].concat());
+                    let staying = leaving.staying(&users.paths, &users.on);
                     (users, staying)
                 })
                 .unzip();
@@ -1286,19 +1292,13 @@ impl Files {
         detach: bool,
     ) -> Result<(), Errno> {
         // It propagates nowhere, as `detach_root` takes this table's alone.
-        self.caches
-            .detaching(there.leaving(id, false), |_, opens| {
-                let users = self.users_of(there.table());
-                let (mut paths, mut on) = (users.paths.clone(), users.on.clone());
-                for opens in opens {
-                    paths.extend_from_slice(&opens.paths);
-                    on.extend_from_slice(&opens.on);
-                }
-                let (placed, kept) = there.detach_root(id, detach, &paths, &on)?;
-                self.put(&users, &placed, Relocation::Detach);
-                drop(kept);
-                Ok(())
-            })?;
+        self.caches.detaching(there.leaving(id, false), |_| {
+            let users = self.users_of(there.table());
+            let (placed, kept) = there.detach_root(id, detach, &users.paths, &users.on)?;
+            self.put(&users, &placed, Relocation::Detach);
+            drop(kept);
+            Ok(())
+        })?;
         self.descriptors_at_places();
         Ok(())
     }
@@ -2586,7 +2586,7 @@ impl Files {
             .cloned()
             .ok_or(Errno::EBADF)?;
         crate::proc_mounts::enter(d.proc_view.clone());
-        if let Some(now) = self.shown_by_kept(&d) {
+        if let Some(now) = shown_by_kept(&d, || Some(self.namespaced())) {
             d.shown = Some(now);
         }
         // Its mount is the one it was opened through, with the flags that
@@ -2607,22 +2607,6 @@ impl Files {
             crate::proc_mounts::reach(&d.path, through);
         }
         Ok(d)
-    }
-    /// Where the mount that `d` keeps shows its file now, for a file of a
-    /// devpts `mount` or `fsopen` made: the mount may have a place since the open, or
-    /// another (`move_mount`). Read from the mount each time; none for any
-    /// other file, and while the caller's namespace has no such mount,
-    /// where [`Descriptor::shown`] stays what the open noted.
-    fn shown_by_kept(&self, d: &Descriptor) -> Option<Vec<u8>> {
-        crate::devices::pts_made(&d.path)?;
-        let root = (self.namespaced()).generated_root_on(d.keeps.as_ref()?.unique())?;
-        let below = crate::permissions::trimmed(&d.path).strip_prefix(&root.file[..])?;
-        match below {
-            [] => Some(root.place),
-            [b'/', ..] if root.place == b"/" => Some(below.to_vec()),
-            [b'/', ..] => Some([&root.place[..], below].concat()),
-            _ => None,
-        }
     }
     /// Whether another thread or process may close a descriptor here while a
     /// call uses it: it has the same table.
@@ -3924,6 +3908,29 @@ fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Route, Er
         }
     }
 }
+/// Where the mount that `d` keeps shows its file now, for a file that the kernel
+/// makes and that was opened through another mount than its own, or is of a
+/// devpts `mount` or `fsopen` made: the mount may have a place since the open, or
+/// another (`move_mount`), or be unmounted. Read from the mount each time; none for
+/// any other file, and while the caller's namespace has no such mount,
+/// where [`Descriptor::shown`] stays what the open noted.
+fn shown_by_kept(
+    d: &Descriptor,
+    there: impl FnOnce() -> Option<Arc<paludarium_vfs::NamespacedFs>>,
+) -> Option<Vec<u8>> {
+    if d.shown.is_none() {
+        crate::devices::pts_made(&d.path)?;
+    }
+    let on = d.keeps.as_ref()?.unique();
+    let root = there()?.generated_root_on(on)?;
+    let below = crate::permissions::trimmed(&d.path).strip_prefix(&root.file[..])?;
+    match below {
+        [] => Some(root.place),
+        [b'/', ..] if root.place == b"/" => Some(below.to_vec()),
+        [b'/', ..] => Some([&root.place[..], below].concat()),
+        _ => None,
+    }
+}
 /// The directory descriptor `d` holds, which a path going on through its
 /// link goes on in: by the path that names it now, `ENOENT` once it is
 /// removed, and `ENOTDIR` for a file that is not a directory.
@@ -3932,6 +3939,8 @@ fn descriptor_directory(c: &Context<'_>, d: &Descriptor) -> Result<Route, Errno>
     if stat.mode & 0o170000 != 0o040000 || d.file.as_any().is_some_and(|v| v.is::<LinkPath>()) {
         return Err(Errno::ENOTDIR);
     }
+    // One that another mount than the kernel's own shows goes on at that mount, as
+    // the kernel's own may be elsewhere by now.
     // One of a devpts `mount` or `fsopen` made goes on where an `openat` from it does
     // ([`walk_base`]): at the place its mount shows it, which finds its
     // files on that mount again.
@@ -3940,12 +3949,14 @@ fn descriptor_directory(c: &Context<'_>, d: &Descriptor) -> Result<Route, Errno>
     // goes on by the kernel's own name, with no place.
     if crate::devices::pts_made(&d.path).is_some() {
         let mut now = d.clone();
-        if let Some(shown) = c.files.shown_by_kept(d) {
+        if let Some(shown) = shown_by_kept(d, || Some(c.files.namespaced())) {
             now.shown = Some(shown);
         }
         if shows_its_devpts(c.files, &now) {
             return Ok(Route::from_root(walk_base(&now)));
         }
+    } else if let Some(shown) = shown_by_kept(d, || Some(c.files.namespaced())) {
+        return Ok(Route::from_root(shown));
     }
     let path = Route::from_root(d.file.guest_path_hint().unwrap_or_else(|| d.path.clone()));
     // Below what covers it since, as a walk from the descriptor itself.

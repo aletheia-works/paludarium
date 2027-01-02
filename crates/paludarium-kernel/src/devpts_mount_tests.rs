@@ -689,6 +689,27 @@ fn a_mount_of_one_file_of_a_devpts_is_a_place_of_it() {
     assert_eq!(e.stat("/a/0"), 0);
 }
 
+/// A device on a mount that is `nodev` opens for nobody: not by its name,
+/// and not by the link of a descriptor that is open on it, while the mount
+/// is there and once it is detached (the guest `kept-mount-flags`).
+#[test]
+fn a_device_on_a_nodev_mount_opens_by_no_link_of_a_descriptor() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/p", [0o755, 0]), 0);
+    assert_eq!(e.bind("/dev/pts", "/p"), 0);
+    let (none, at) = (e.put(0, ""), e.put(1, "/p"));
+    // `MS_REMOUNT | MS_BIND | MS_NODEV`.
+    assert_eq!(e.call(MOUNT, [none, at, none, 32 | 4096 | 4, 0]), 0);
+    let held = e.on(OPEN, "/p/ptmx", [O_PATH, 0]);
+    assert!(held >= 0, "{held}");
+    assert_eq!(e.on(OPEN, "/p/ptmx", [RDWR_NOCTTY, 0]), EACCES);
+    let link = format!("/proc/self/fd/{held}");
+    assert_eq!(e.on(OPEN, &link, [RDWR_NOCTTY, 0]), EACCES);
+    let at = e.put(1, "/p");
+    assert_eq!(e.call(UMOUNT2, [at, MNT_DETACH, 0, 0, 0]), 0);
+    assert_eq!(e.on(OPEN, &link, [RDWR_NOCTTY, 0]), EACCES);
+}
+
 /// What `statmount` by the descriptor `fd` (`STATMOUNT_BY_FD`) gives, and
 /// the ID of the mount it describes.
 fn described(e: &mut Env, fd: i64) -> (i64, u64) {

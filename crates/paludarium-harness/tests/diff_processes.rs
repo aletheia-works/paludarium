@@ -2433,7 +2433,7 @@ mod linux {
         sigreturn_bad_rsp => ("sigreturn-bad-rsp", "sigreturn-bad-rsp"),
         sigreturn_kernel_rip => ("sigreturn-kernel-rip", "sigreturn-kernel-rip"),
         // Makes a network namespace for its internet sockets.
-        socket_check_order => ("socket-check-order", "process", root),
+        socket_check_order => ("socket-check-order", "socket-check-order", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         socket_empty_fault => ("socket-empty-fault", "socket-empty-fault", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).

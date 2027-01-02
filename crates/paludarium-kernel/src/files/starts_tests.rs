@@ -262,6 +262,8 @@ fn a_call_reads_the_working_directory_with_its_own_mount() {
         let (source, at, kind) = (e.put(0, "m"), e.put(1, at), e.put(2, "tmpfs"));
         assert_eq!(e.call(165, [source, at, kind, 0, 0]), 0);
     }
+    // On its mount from the start, as one on the root's stays there.
+    assert_eq!(e.on(CHDIR, "/tmp/b", [0, 0]), 0);
     let other = e.k.files.for_clone(true, true).unwrap();
     let files = &mut e.k.files;
     let machine = files.machine_fs();
@@ -274,7 +276,6 @@ fn a_call_reads_the_working_directory_with_its_own_mount() {
             .view()
             .relocate(&files.caches, b"/".to_vec(), &places[at].0, pivot);
     };
-    relocate(files, 0);
     let over = AtomicBool::new(false);
     std::thread::scope(|threads| {
         let (over, relocate) = (&over, &relocate);

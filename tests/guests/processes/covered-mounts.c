@@ -58,8 +58,9 @@ static void list(int dir, const char *path) {
     printf("]");
 }
 /* Where each mount below `T` is, its root there, source and flags. */
-static void mounts(const char *proc) {
-    FILE *in = fopen(proc, "r");
+static void mounts(int proc) {
+    int table = openat(proc, "mountinfo", O_RDONLY);
+    FILE *in = table < 0 ? 0 : fdopen(table, "r");
     printf("  mounts:");
     char line[1024];
     while (in && fgets(line, sizeof line, in)) {
@@ -241,9 +242,7 @@ static void one(const char *name) {
     list(outer, &T "/a/m"[1]), list(outer, &T "/out"[1]), list(outer, &T "/out/m"[1]);
     printf("\n");
     if (fchdir(outer) || chroot(".")) printf("back %d\n", errno);
-    char proc[64];
-    sprintf(proc, "/proc/self/fd/%d/mountinfo", self);
-    mounts(proc);
+    mounts(self);
 }
 /* What the link `at` leads to: one of the files by its size. */
 static void file_at(const char *what, const char *at) {
@@ -283,7 +282,9 @@ static void linked(int on, const char *self, pid_t other) {
     printf(" bind %d", mount(T "/out/out", file_, 0, MS_BIND, 0) ? errno : 0);
     file_at("f", file_), file_at("f", T "/a/f");
     printf("\n");
-    mounts("/proc/self/mountinfo");
+    int proc = open("/proc/self", O_RDONLY | O_DIRECTORY);
+    mounts(proc);
+    close(proc);
 }
 static void program(int on, const char *self) {
     int ready[2], done[2];

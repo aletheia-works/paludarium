@@ -1,6 +1,6 @@
 //! AF_UNIX socket pairs, and pipes built on them, with the signals their
 //! `O_ASYNC` sends. Buffers and peer lifetime belong to the Kernel.
-use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, PRI, ReadinessHub};
+use crate::events::{CLOEXEC, IN, INPUT, NONBLOCK, PRI, ROOM, ROOM_BAND, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
 use crate::files::{O_APPEND, O_DIRECT, O_NOATIME};
 use crate::net_core::File;
@@ -358,9 +358,9 @@ mod pipe_tests {
         let both = w.reopen(2 | NONBLOCK).unwrap();
         assert_eq!(both.flags(), 2 | NONBLOCK);
         // Writable with room, readable once it holds data, never hung up.
-        assert_eq!(both.readiness().unwrap().0, OUT);
+        assert_eq!(both.readiness().unwrap().0, ROOM);
         assert_eq!(both.write(b"ab"), Ok(2));
-        assert_eq!(both.readiness().unwrap().0, IN | OUT);
+        assert_eq!(both.readiness().unwrap().0, INPUT | ROOM);
         let mut byte = [0];
         assert_eq!(both.read(&mut byte), Ok(1));
         assert_eq!(r.read(&mut byte), Ok(1));
@@ -369,7 +369,7 @@ mod pipe_tests {
         // the pipe, and no EPIPE.
         drop((r, w));
         assert_eq!(both.read(&mut byte), Err(Errno::EAGAIN));
-        assert_eq!(both.readiness().unwrap().0, OUT);
+        assert_eq!(both.readiness().unwrap().0, ROOM);
         assert_eq!(both.write(b"c"), Ok(1));
         assert_eq!(both.read(&mut byte), Ok(1));
         assert_eq!(byte, *b"c");
@@ -381,7 +381,7 @@ mod pipe_tests {
         // Full, it is readable and not writable, as Linux's `pipe_poll`.
         let block = vec![0; 4096];
         while both.write(&block).is_ok() {}
-        assert_eq!(both.readiness().unwrap().0, IN);
+        assert_eq!(both.readiness().unwrap().0, INPUT);
         assert_eq!(both.write(b"e"), Err(Errno::EAGAIN));
     }
     #[test]
@@ -418,11 +418,11 @@ mod pipe_tests {
     fn readiness_transition() {
         let [r, w] = pair();
         assert_eq!(r.readiness().unwrap().0, 0);
-        assert_eq!(w.readiness().unwrap().0, OUT);
+        assert_eq!(w.readiness().unwrap().0, ROOM);
         w.write(b"x").unwrap();
-        assert_eq!(r.readiness().unwrap().0, IN);
+        assert_eq!(r.readiness().unwrap().0, INPUT);
         drop(w);
-        assert_eq!(r.readiness().unwrap().0, IN | 0x10);
+        assert_eq!(r.readiness().unwrap().0, INPUT | 0x10);
     }
     #[test]
     fn buffered_bytes_before_eof() {
@@ -1187,8 +1187,12 @@ impl FileHandle for PipeEnd {
         // with room, and never hung up, as it is itself the other end.
         if let Some(writer) = &self.writer {
             let (room, _, output) = writer.readiness()?;
-            let unread = if self.endpoint.unread() == 0 { 0 } else { IN };
-            return Ok((mask & unread | room & OUT, input, output));
+            let unread = if self.endpoint.unread() == 0 {
+                0
+            } else {
+                INPUT
+            };
+            return Ok((mask & unread | room & ROOM, input, output));
         }
         // Unlike a socket, a pipe at end of file is not readable: Linux's
         // `pipe_poll` sets POLLIN only for unread data, and POLLHUP alone once
@@ -1197,10 +1201,10 @@ impl FileHandle for PipeEnd {
             mask & if self.endpoint.unread() == 0 {
                 0x10
             } else {
-                IN | 0x10
+                INPUT | 0x10
             }
         } else {
-            mask & (OUT | 8)
+            mask & (ROOM | 8)
         };
         Ok((mask, input, output))
     }
@@ -6526,11 +6530,11 @@ impl FileHandle for SocketPairEnd {
             .any(|write| write.piece == Piece::OutOfBand);
         if self.pair.kind == SOCK_DGRAM {
             // Only this side's own shutdowns show; a closed peer does not.
-            let shut = (u32::from(own.read_shutdown) * (IN | 0x2000))
+            let shut = (u32::from(own.read_shutdown) * (INPUT | 0x2000))
                 | (u32::from(own.read_shutdown && own.write_shutdown) * 0x10);
             let writable = self.writable();
-            let mask = (u32::from(writable) * OUT)
-                | (u32::from(readable) * IN)
+            let mask = (u32::from(writable) * ROOM_BAND)
+                | (u32::from(readable) * INPUT)
                 | (u32::from(own.error.is_some()) * 0x8)
                 | shut;
             return Ok((mask, own.input_epoch, own.output_epoch));
@@ -6552,8 +6556,8 @@ impl FileHandle for SocketPairEnd {
             && (own.read_shutdown || peer.write_shutdown)
             && (own.write_shutdown || peer.read_shutdown);
         let mask = (u32::from(own.error.is_some() || unread) * 0x8)
-            | (u32::from(writable) * OUT)
-            | (u32::from(readable || eof) * IN)
+            | (u32::from(writable) * if self.is_pipe() { ROOM } else { ROOM_BAND })
+            | (u32::from(readable || eof) * INPUT)
             | (u32::from(urgent) * PRI)
             | (u32::from(hung_up) * 0x10)
             | if peer.closed {
@@ -7477,10 +7481,10 @@ mod events_tests {
             let e = crate::epoll::EpollInstance::new(Arc::clone(&hub));
             let [writer, _reader] = SocketPairEnd::pair(kind, hub).unwrap();
             let waiting = writer.charge(writer.send_buffer()).unwrap();
-            e.control(1, 3, writer.clone(), OUT, 5).unwrap();
+            e.control(1, 3, writer.clone(), ROOM, 5).unwrap();
             assert!(e.collect(1).is_empty());
             drop(waiting);
-            assert_eq!(e.collect(1), vec![(OUT, 5)], "{kind}");
+            assert_eq!(e.collect(1), vec![(ROOM, 5)], "{kind}");
         }
     }
     #[test]
@@ -7856,14 +7860,14 @@ mod events_tests {
         assert_eq!(a.write(&bytes), Ok(SEND_WINDOW + 1));
         assert_eq!(a.write(&[1]), Err(Errno::EAGAIN));
         let full = a.readiness().unwrap();
-        assert_eq!(full.0 & OUT, 0);
+        assert_eq!(full.0 & ROOM, 0);
         // A part read only in part keeps its room.
         assert_eq!(b.read(&mut [0; 1]), Ok(1));
         assert_eq!(a.write(&[1]), Err(Errno::EAGAIN));
         let mut rest = vec![0; SEND_WINDOW];
         assert_eq!(b.read(&mut rest), Ok(SEND_WINDOW));
         let ready = a.readiness().unwrap();
-        assert_ne!(ready.0 & OUT, 0);
+        assert_ne!(ready.0 & ROOM, 0);
         assert!(ready.2 > full.2);
         assert_eq!(a.write(&[1]), Ok(1));
     }
@@ -7994,18 +7998,18 @@ mod events_tests {
         a.shutdown(1).unwrap();
         assert_eq!(a.write(b"x"), Err(Errno(32)));
         assert_eq!(b.read(&mut bytes), Err(Errno::EAGAIN));
-        assert_eq!(b.readiness().unwrap().0, OUT);
+        assert_eq!(b.readiness().unwrap().0, ROOM_BAND);
         assert_eq!(b.write(b"y"), Ok(1));
         assert_eq!(a.read(&mut bytes), Ok(1));
         // Its own SHUT_RD ends only a blocking read.
         b.shutdown(0).unwrap();
-        assert_eq!(b.readiness().unwrap().0, OUT | IN | 0x2000);
+        assert_eq!(b.readiness().unwrap().0, ROOM_BAND | INPUT | 0x2000);
         assert_eq!(b.read(&mut bytes), Err(Errno::EAGAIN));
         b.set_flags(0).unwrap();
         assert_eq!(b.read(&mut bytes), Ok(0));
         assert_eq!(a.write(b"z"), Err(Errno(32)));
         b.shutdown(1).unwrap();
-        assert_eq!(b.readiness().unwrap().0, OUT | IN | 0x2000 | 0x10);
+        assert_eq!(b.readiness().unwrap().0, ROOM_BAND | INPUT | 0x2000 | 0x10);
     }
     #[test]
     fn datagram_peer_close_refuses_then_disconnects() {
@@ -8016,7 +8020,7 @@ mod events_tests {
         let mut bytes = [0; 8];
         assert_eq!(a.read(&mut bytes), Ok(2));
         assert_eq!(a.read(&mut bytes), Err(Errno::EAGAIN));
-        assert_eq!(a.readiness().unwrap().0, OUT);
+        assert_eq!(a.readiness().unwrap().0, ROOM_BAND);
         // The full queue went with the peer, so the send reaches the peer check.
         assert_eq!(a.write(&[1; 64]), Err(Errno(111)));
         assert_eq!(a.write(b"q"), Err(Errno(107)));

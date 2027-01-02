@@ -952,7 +952,7 @@ enum Returned {
 enum Spoilt {
     /// Its floating-point state cannot be read.
     State,
-    /// Its instruction pointer is no canonical address.
+    /// Its instruction pointer is in the `vsyscall` page.
     Address,
     /// Its instruction pointer is this address above user space.
     At(u64),
@@ -1016,7 +1016,10 @@ fn bad_return_of(
     f.mem.write_u64(GuestAddr(base + 48 + 104), 7).unwrap();
     match how {
         Spoilt::State => f.mem.write_u64(GuestAddr(base + 48 + 184), 8).unwrap(),
-        Spoilt::Address => f.mem.write_u64(GuestAddr(base + 48 + 128), 1 << 63).unwrap(),
+        Spoilt::Address => {
+            let at = crate::vsyscall::START;
+            f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap();
+        }
         Spoilt::At(at) => f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap(),
         Spoilt::Both(at) => {
             f.mem.write_u64(GuestAddr(base + 48 + 128), at).unwrap();
@@ -1128,11 +1131,10 @@ fn bad_return_of(
         next => panic!("{next:?} at {:?}", f.thread.cpu.rip),
     }
 }
-/// The frames above user space that are not restored, as before: an
-/// instruction pointer that is no canonical address or in the `vsyscall`
-/// page, whatever the stack pointer, and one in the kernel's half whose floating-point state cannot be read or whose cs
-/// does not load. Each gives what a frame with bit 63 alone as its
-/// instruction pointer does.
+/// The frames that go to above user space and are not restored: an
+/// instruction pointer in the `vsyscall` page, whatever the stack pointer, and
+/// any other whose floating-point state cannot be read or whose cs does not
+/// load. Each gives what the first address of that page does.
 #[test]
 fn a_return_to_an_address_that_is_not_taken_is_as_it_was() {
     use Spoilt::{Address, At, Both, CodeAt, StateAt};
@@ -1140,16 +1142,13 @@ fn a_return_to_an_address_that_is_not_taken_is_as_it_was() {
     const HANDLER: u64 = 0x400300;
     let (gate, last) = (crate::vsyscall::START, 0xffff_ffff_ffff_f000);
     let spoilt = [
-        At(1 << 56),
-        At(1 << 62),
-        At(1 << 47),
-        At((!0 << 47) - 1),
-        At(gate),
         At(gate + 0x400),
         At(gate + 0xfff),
-        Both(1 << 63),
+        Both(gate),
         StateAt(last),
         CodeAt(last),
+        StateAt(1 << 63),
+        CodeAt(1 << 63),
     ];
     for how in spoilt {
         for frame in [0, SEGV] {
@@ -1307,25 +1306,35 @@ fn a_frame_that_cannot_be_written_is_a_sigsegv_for_its_handler() {
     }
 }
 /// The rows of the guest `sigreturn-kernel-rip` for an instruction pointer
-/// in the kernel's half, which Linux 7.4 gives so for the first two of
-/// these addresses (the others are not in the guest): the frame is
-/// restored, mask and registers, the signals that wait are taken, and the
-/// return is the page fault of a fetch at that address. The fault itself is
-/// made up here; that a fetch there gives it is the guest's to show.
+/// above user space: the frame is restored, mask and registers, the signals
+/// that wait are taken, and the return is the page fault of a fetch at that
+/// address, or #GP's SIGSEGV where it is not canonical. The guest has the
+/// first two of each. The fetch is made up here; that one is made there is
+/// the guest's to show.
 #[test]
-fn a_return_to_the_kernel_s_half_restores_the_frame_and_faults_there() {
+fn a_return_to_above_user_space_restores_the_frame_and_faults_there() {
     use Returned::{Ends, Handler, Other};
     use Spoilt::At;
     const SEGV: u64 = 1 << 10;
     const HANDLER: u64 = 0x400300;
     let gate = crate::vsyscall::START;
-    for at in [0xffff_ffff_ffff_f000, !0 << 47, gate - 1, gate + 0x1000, !0] {
+    for (code, at) in [
+        (1, 0xffff_ffff_ffff_f000),
+        (1, !0 << 47),
+        (1, gate - 1),
+        (1, gate + 0x1000),
+        (1, !0),
+        (0x80, 1 << 63),
+        (0x80, 1 << 62),
+        (0x80, 1 << 47),
+        (0x80, (!0 << 47) - 1),
+    ] {
         // Nothing waits: the fault's SIGSEGV, fatal with no handler, where
         // ignored and where the frame blocks it.
         assert_eq!(bad_return(At(at), 0, 0, &[], &[]), Ends(11));
         assert_eq!(bad_return(At(at), 0, 1, &[], &[]), Ends(11));
         assert_eq!(bad_return(At(at), SEGV, HANDLER, &[], &[]), Ends(11));
-        assert_eq!(bad_return(At(at), 0, HANDLER, &[], &[]), Handler(1, true, at));
+        assert_eq!(bad_return(At(at), 0, HANDLER, &[], &[]), Handler(code, true, at));
         // A SIGSEGV that waits is taken first, its handler's frame going
         // back to the address; one the frame blocks waits on.
         assert_eq!(bad_return(At(at), 0, 0, &[11], &[]), Ends(11));
@@ -1341,7 +1350,7 @@ fn a_return_to_the_kernel_s_half_restores_the_frame_and_faults_there() {
             let kept = 1 << (other - 1);
             assert_eq!(
                 bad_return(At(at), kept, HANDLER, &[other], &[other]),
-                Handler(1, true, at)
+                Handler(code, true, at)
             );
         }
     }
@@ -1402,13 +1411,13 @@ fn a_return_that_cannot_be_done_takes_the_mask_and_forces_sigsegv() {
             assert_eq!(bad_return(Gone(24), frame, segv, &[11, 8], &[]), Ends(11));
         }
     }
-    // Nor as Linux, which restores an instruction pointer that is no
-    // canonical address, takes the signals that wait and lets the return
-    // fault: such a frame is one that cannot be restored, registers and all.
+    // An instruction pointer in the `vsyscall` page, for which Linux was not
+    // measured: such a frame is one that cannot be restored, registers and
+    // all.
     assert_eq!(bad_return(Address, SEGV, 0, &[], &[]), Ends(11));
     assert!(matches!(
         bad_return(Address, 0, HANDLER, &[], &[]),
-        Handler(0x80, true, at) if at != 1 << 63
+        Handler(0x80, true, at) if at != crate::vsyscall::START
     ));
     assert_eq!(bad_return(Address, SEGV, HANDLER, &[], &[]), Ends(11));
     assert_eq!(bad_return(Address, SEGV, 0, &[8], &[]), Ends(11));
@@ -1920,6 +1929,37 @@ fn signal_nested_altstack_frames_do_not_overlap() {
     f.thread.cpu.gpr[reg::RSP] += 8;
     f.call(nr::RT_SIGRETURN, &[]);
     assert_eq!(f.thread.cpu.gpr[reg::RSP], DATA + 8192);
+}
+/// `SA_RESETHAND` makes the action the default as its handler starts, with
+/// the flags and the mask it had (`get_signal`; `undone-action.c`).
+#[test]
+fn an_undone_action_keeps_its_flags_and_mask() {
+    let mut f = signal_fixture();
+    let action = f.thread.state.signal_actions.get_mut(&10).unwrap();
+    action.flags = signals::SA_RESETHAND | signals::SA_NODEFER;
+    action.mask = 1 << 11;
+    let was = *action;
+    f.kernel.queue_signal(&mut f.thread, 10).unwrap();
+    f.kernel.checkpoint(&mut f.thread, &f.mem);
+    assert_eq!(f.thread.cpu.rip.0, was.handler);
+    let left = SignalAction { handler: 0, ..was };
+    assert_eq!(f.thread.state.signal_actions[&10], left);
+    f.kernel.checkpoint(&mut f.thread, &f.mem);
+    assert_eq!(f.thread.state.signal_actions[&10], left);
+}
+/// `rt_sigtimedwait` and a signalfd take what a fault raises first, then the
+/// lowest number, as `next_signal` does (`wait-faults-first.c`).
+#[test]
+fn a_wait_takes_the_signals_of_faults_first() {
+    let mut f = fixture();
+    f.thread.state.signal_mask = !0;
+    for number in [1, 15, 8, 31, 11, 10, 7] {
+        f.kernel.queue_signal(&mut f.thread, number).unwrap();
+    }
+    f.mem.write_u64(GuestAddr(DATA), !0).unwrap();
+    f.mem.write(GuestAddr(DATA + 16), &[0; 16]).unwrap();
+    let took = [(); 7].map(|()| f.ret(nr::RT_SIGTIMEDWAIT, &[DATA, 0, DATA + 16, 8]));
+    assert_eq!(took, [7, 8, 11, 31, 1, 10, 15]);
 }
 /// The rows of the guest `last-fault`: a handler's frame says of exceptions
 /// what the last one of the thread's own code was, whatever its signal is of.

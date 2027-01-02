@@ -227,7 +227,13 @@ kernel.
   of a file, 2⁶³ - 1 bytes, or 2³¹ - 1 in `/proc`, on, `EINVAL` for an overlap in one file, and
   `EINVAL` for a negative offset); it stops at that size. `RLIMIT_FSIZE` and
   that size count only when there is something to copy.
-  `sendfile` reads a regular file, but not a message queue's (`EINVAL`), into any writable file. A
+  `sendfile` reads a regular file, but not a message queue's (`EINVAL`), into any writable file
+  that a `splice` can write. From a file of another kind it gives a pipe what a `splice` of it
+  gives, such as a socket's or a terminal's bytes, once the pipe has room and a reader, and is
+  `EINVAL` for one that a `splice` does not read, such as a pipe or an eventfd; to any other file
+  it sends only one that can be sought in and that a `splice` reads, such as `/dev/zero`
+  (`splice_direct_to_actor`), and is `EINVAL` for a pipe, a socket or a terminal even with nothing
+  to send. A
   namespace's file, a pidfd, a secret memfd and `/proc/<pid>/clear_refs` have no read to
   give it: a pipe it sends to answers first for its readers and its room, then the call is
   `EINVAL` and counts as a read and a write, but that none of the bytes is 0 to a pipe, and
@@ -421,9 +427,19 @@ kernel.
   each name in it (a BPF file system's has 0, and so has a symbolic link
   there, as on Linux). It takes no blocks (`st_blocks`), and a symbolic link
   there takes a page only where its target is 128 bytes or longer, and none in
-  a BPF file system. `lseek` moves such a directory from its start or its
+  a BPF file system. What the kernel makes in `/proc`, `/sys` and a POSIX
+  message queue takes none either, whatever size it tells.
+  `lseek` moves such a directory from its start or its
   current position only: `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE` are `EINVAL`,
   as on tmpfs.
+
+- A directory in memory is modified when a name in it is made, removed, renamed
+  or linked, both directories when a rename goes from one to the other or
+  exchanges two names, and not when the call fails or a rename finds both names
+  on the same file. A file there is modified by every `ftruncate` and every
+  `fallocate`, also by one that leaves its size, and by a `truncate` of its path
+  that changes the size or finds pages, as on tmpfs (`shmem_setattr`,
+  `shmem_fallocate`).
 
 - A regular file or directory in memory keeps tmpfs's inode flags:
   `FS_IMMUTABLE_FL`, `FS_APPEND_FL`, `FS_NODUMP_FL` and `FS_NOATIME_FL`.
@@ -939,6 +955,16 @@ kernel.
   directory) gives `POLLIN`, `POLLOUT`, `POLLRDNORM` and `POLLWRNORM`
   (`DEFAULT_POLLMASK`) and `epoll_ctl` refuses it (`EPERM`); `/dev/random`
   gives `POLLIN` and `POLLRDNORM`.
+  A pipe, a socket, a POSIX message queue, an inotify instance, a fanotify
+  group and an epoll give `POLLRDNORM` beside `POLLIN` and `POLLWRNORM`
+  beside `POLLOUT`, and every socket but a TCP one `POLLWRBAND` too
+  (`pipe_poll`, `tcp_poll`, `unix_poll`, `datagram_poll`); a wait for one of
+  them alone ends with it.
+
+- `epoll_ctl` checks in the order of Linux 7.4's `do_epoll_ctl_file`: the event
+  it reads for anything but `EPOLL_CTL_DEL` (`EFAULT`), the two descriptors
+  (`EBADF`), whether the file can be polled (`EPERM`), and only then whether the
+  first is an epoll and not the file itself, and the operation (`EINVAL`).
 
 - `ppoll`, `select` and `pselect6` wait the same way. They write the time
   left back to their timeout (not a zero one), as Linux does, and `ppoll` and
@@ -1854,7 +1880,9 @@ kernel.
 - `mremap` grows a mapping in place when the pages after it are free, and
   otherwise moves it with its contents under `MREMAP_MAYMOVE`; `MREMAP_FIXED`
   and `MREMAP_DONTUNMAP` work too. Shared memory stays shared with a `fork`ed
-  process when it moves. A file mapping grows over more of the file, whose
+  process when it moves. Shared anonymous memory and a System V segment keep the
+  size they were made with: a mapping that grows past it, or that
+  `remap_file_pages` moves over, gives `SIGBUS` there. A file mapping grows over more of the file, whose
   pages it reads when they are first touched, and moving a range that spans
   several mappings with `MREMAP_FIXED`, which recent Linux allows, gives
   `EFAULT`. The rings of AIO, `io_uring` and perf events are fixed mappings
@@ -2189,10 +2217,11 @@ kernel.
   the waits to change values, each queue in the order its waits began.
   `SEM_UNDO` keeps the adjustments in the process's
   undo list, which `CLONE_SYSVSEM` shares (`pthread_create` passes it) and
-  a `fork` does not; `SETVAL` and `SETALL` clear them. The last thread that
+  a `fork` does not; `SETVAL` and `SETALL` clear them. A call that the set
+  refuses leaves it some too, all 0 (`find_alloc_undo`). The last thread that
   shares the list applies it as it ends, or as it leaves it with `unshare`
   (`CLONE_SYSVSEM` or `CLONE_NEWIPC`) or `setns` to another IPC namespace,
-  cut to 0 and `SEMVMX` as Linux cuts them.
+  cut to 0 and `SEMVMX` as Linux cuts them, and writes the set's `sem_otime`.
 
 - System V message queues (`msgget`, `msgsnd`, `msgrcv`, `msgctl`) belong to
   the thread's IPC namespace too, with Linux's checks in Linux's order (as
@@ -3881,7 +3910,11 @@ kernel.
   permission (`ESRCH` for the process's directory and `task`, but for an
   `O_PATH` open). `getcwd` in the
   process's or a thread's directory is `ENOENT`, as `proc_flush_pid` takes
-  them out of the dentry cache; in `fd` or `task` it gives the path. The generated `/proc` and `/dev` are under
+  them out of the dentry cache; in `fd` or `task` it gives the path. A
+  working directory that `rmdir` or a rename onto it removed, by whatever
+  process and in whatever mount namespace, is `ENOENT` to `getcwd` too, its
+  `/proc/<pid>/cwd` reads with a space and `(deleted)` after it, and no name is found or
+  made in it, though another directory has its path by then. The generated `/proc` and `/dev` are under
   another root only where a bind mount of them or a proc file system
   mounted there puts them.
 
@@ -11490,10 +11523,12 @@ one only with an `--allow-net`.
   for the thread already as a frame cannot be restored, the process ends at
   once, which is not as Linux ([Limitations](limitations.md)).
 - An `rt_sigreturn` frame whose instruction pointer is in the kernel's half
-  of the addresses (not in the `vsyscall` page) is no such frame: it is
-  restored, as on Linux, the signals that wait are taken, a `SIGSEGV` among
-  them in its turn, and the return is the page fault of a fetch at that
-  address. Not where its floating-point state cannot be read, or its `cs`
+  of the addresses (not in the `vsyscall` page), or is no canonical address,
+  is no such frame: it is restored, as on Linux, the signals that wait are
+  taken, a `SIGSEGV` among them in its turn, and the return is the page fault
+  of a fetch at that address, or #GP's `SIGSEGV` (`SI_KERNEL`, trap 13) where
+  the address is not canonical. So it is where a tracer sets such an
+  instruction pointer. Not where its floating-point state cannot be read, or its `cs`
   or an `ss` that it says to restore strictly does not load: that one
   cannot be restored, registers and all
   ([Limitations](limitations.md)). Nor is a frame whose stack pointer is
@@ -11505,6 +11540,11 @@ one only with an `--allow-net`.
   and the masks the thread had; with none, or with `SIGSEGV` blocked or
   ignored, it ends the process, and so does a frame of `SIGSEGV`'s own
   handler that cannot be written.
+- `SA_RESETHAND` makes the action the default as its handler starts, and
+  leaves its flags and its mask.
+- `rt_sigtimedwait` and a signalfd take `SIGSEGV`, `SIGBUS`, `SIGILL`,
+  `SIGTRAP`, `SIGFPE` and `SIGSYS` before a lower number, as a delivery does
+  (`next_signal`'s `SYNCHRONOUS_MASK`).
 - `sigaction` keeps and shows only the flags Linux knows (`UAPI_SA_FLAGS`:
   `SA_NOCLDSTOP`, `SA_NOCLDWAIT`, `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`,
   `SA_NODEFER`, `SA_RESETHAND`, `SA_EXPOSE_TAGBITS`, `SA_RESTORER`), so a

@@ -11,7 +11,7 @@
 //! takes options as a `socketpair` end does, through that end, which the file
 //! shows as itself. A datagram socket's end is only its receive queue, which
 //! what any socket sends to it joins ([`UnixSocket::receive_datagram`]).
-use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
+use crate::events::{CLOEXEC, NONBLOCK, ReadinessHub};
 use crate::sockets::SocketPairEnd;
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
@@ -1214,16 +1214,17 @@ impl FileHandle for UnixSocket {
                 && !to.connected_to(self)
                 && to.end.queue_full(MAX_DGRAM_QLEN)
             {
-                mask &= !OUT;
+                mask &= !crate::events::ROOM_BAND;
             }
             return Ok((mask, input, output));
         }
         let s = self.lock();
         if let Some(listen) = &s.listen {
-            return Ok((u32::from(!listen.queue.is_empty()) * IN, listen.arrivals, 0));
+            let mask = u32::from(!listen.queue.is_empty()) * crate::events::INPUT;
+            return Ok((mask, listen.arrivals, 0));
         }
         if s.peer.is_none() {
-            return Ok((OUT | POLLHUP, 0, 0));
+            return Ok((crate::events::ROOM_BAND | POLLHUP, 0, 0));
         }
         drop(s);
         self.end.readiness()

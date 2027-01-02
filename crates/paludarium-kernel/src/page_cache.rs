@@ -13,7 +13,7 @@ use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs, New
 use paludarium_mmu::{FileSize, MemoryMeter, SharedPages};
 use paludarium_types::{Errno, PAGE_SIZE};
 use paludarium_vfs::{FileSystem, HeldMount, MountPoint};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
@@ -348,6 +348,10 @@ impl Dentry {
         let spot = place.spot.as_ref()?;
         Some((spot.at.clone(), spot.missing()))
     }
+    /// Where the file is, from the machine's root ([`Place`]).
+    pub(crate) fn path(&self) -> Vec<u8> {
+        Place::at(&self.place).0
+    }
     /// The file with the key `file` and each directory above it up to the root of
     /// its mount, then those above that mount where it is now, by `fs`, as Linux's
     /// dentry of it and its mount lead up. None where nothing
@@ -375,6 +379,23 @@ impl Dentry {
     }
 }
 impl Place {
+    /// Its mount was at `was` and is at `now`.
+    fn go_along(&mut self, was: &[u8], now: &[u8]) {
+        let moved = |path: &[u8]| {
+            let rest = below(path, was.strip_suffix(b"/").unwrap_or(was))?;
+            let now = now.strip_suffix(b"/").unwrap_or(now);
+            let path = [now, rest].concat();
+            Some(if path.is_empty() { b"/".to_vec() } else { path })
+        };
+        if let Some(path) = moved(&self.path) {
+            self.path = path;
+        }
+        if let Some(out) = &mut self.out
+            && let Some(point) = moved(&out.point)
+        {
+            out.point = point;
+        }
+    }
     /// The place of an open of `path` in `fs`.
     fn new(fs: &Arc<dyn FileSystem>, path: &[u8]) -> Self {
         Place {
@@ -1054,6 +1075,35 @@ impl PageCaches {
             };
             let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
             place.settle(table.as_deref());
+        }
+    }
+    /// Takes the path of each open file along with its mount, as `moved` tells where
+    /// each mount that moved was and now is, by its unique ID. Called once the
+    /// mounts have moved, after [`Self::settle_places`] before that.
+    pub(crate) fn mounts_moved(&self, moved: &BTreeMap<u64, (Vec<u8>, Vec<u8>)>) {
+        let mut places: Vec<(Arc<Mutex<Place>>, u64)> = {
+            let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
+            let on = |on: &OnMount| on.unique.or_else(|| Some(on.held.as_ref()?.unique()));
+            (opens.values())
+                .filter_map(|(_, device, _)| match device {
+                    Device::Mount(_, _, place, mount, _) => Some((Arc::clone(place), on(mount)?)),
+                    Device::Fixed(_) => None,
+                })
+                .collect()
+        };
+        {
+            let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let on = kept
+                .iter()
+                .filter_map(|(_, place, _, on)| place.upgrade().zip(*on));
+            places.extend(on);
+        }
+        once_each(&mut places, |(place, _)| place);
+        for (place, on) in &places {
+            if let Some((was, now)) = moved.get(on) {
+                let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+                place.go_along(was, now);
+            }
         }
     }
     /// Has every open file's place resolved by now, as a mount has become

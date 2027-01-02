@@ -1147,9 +1147,36 @@ impl Files {
                     *placed = under(now, rest.trim_suffix(b"/"));
                 }
             }
+            let mut before = before;
+            let moved = now.into_iter().filter_map(|(on, now)| {
+                let was = before.remove(&on).filter(|was| *was != now)?;
+                Some((on, (was, now)))
+            });
+            self.descriptors_go_along(&moved.collect());
         }
         self.put(&users, &placed, how);
         Ok(())
+    }
+    /// Takes the paths of every process's descriptors along with the mounts that
+    /// `moved` ([`crate::page_cache::PageCaches::mounts_moved`]).
+    fn descriptors_go_along(&self, moved: &BTreeMap<u64, (Vec<u8>, Vec<u8>)>) {
+        if moved.is_empty() {
+            return;
+        }
+        self.caches.mounts_moved(moved);
+        for view in self.caches.fs_structs() {
+            let Some(fds) = view.fds.upgrade() else {
+                continue;
+            };
+            let mut fds = fds.lock().unwrap_or_else(PoisonError::into_inner);
+            for d in fds.values_mut() {
+                let place = d.file.mount_place();
+                let place = place.and_then(|at| at.downcast::<crate::page_cache::Dentry>().ok());
+                if let Some(place) = place.filter(|at| moved.contains_key(&at.mount.unique())) {
+                    d.path = place.path();
+                }
+            }
+        }
     }
     /// Takes away the mounts `gone` of other namespaces, which were on a
     /// file that is now removed or replaced

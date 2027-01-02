@@ -5571,7 +5571,13 @@ impl InetSocket {
         }
         let ends = !peek && buf.len() > 0;
         let queued = stream.queued().0.saturating_sub(from);
-        if s.read_shut && queued == 0 {
+        // `tcp_recvmsg_locked` with nothing queued: the peer's end, then an
+        // error, then the socket's own shutdown.
+        let ended = s.error.is_some() && stream.ended();
+        if queued == 0 && (s.read_shut || ended) {
+            if !ended && let Some(error) = s.error.take() {
+                return Err(error);
+            }
             s.eof_read |= ends && stream.readiness().read_closed;
             return Ok(Received::bytes(0));
         }
@@ -6220,6 +6226,9 @@ impl InetSocket {
                 Phase::Open => {
                     if how != 1 {
                         s.read_shut = true;
+                        if let Some((link, side)) = Self::joined(&s) {
+                            link.shut_reading(side);
+                        }
                     }
                     if how != 0 {
                         stream.shutdown_write();

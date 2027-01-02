@@ -1220,6 +1220,12 @@ impl Stream {
         let end = at.saturating_add(max).min(s.sending.len());
         s.sending.range(at.min(end)..end).copied().collect()
     }
+    /// Whether the peer's end came, as Linux's `SOCK_DONE` tells it, also
+    /// where the connection failed after it.
+    #[must_use]
+    pub fn ended(&self) -> bool {
+        self.lock().received_end
+    }
     /// Whether nothing is queued and the guest has shut its sending down,
     /// and whether it has closed the stream.
     #[must_use]

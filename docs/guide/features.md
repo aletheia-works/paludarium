@@ -1292,6 +1292,11 @@ kernel.
   family, protocol or type that has none leaves the array as it was. The
   protocol is 0 or `PF_UNIX`.
 
+- After `shutdown(SHUT_RD)` a stream or packet socket still gives what waits
+  in it, and then the end, also to a call that would wait
+  (`unix_stream_read_generic`, `__skb_wait_for_more_packets`); the other end's
+  sends are `EPIPE`.
+
 - `recvmsg` and `recvfrom` take their flags as Linux's AF_UNIX sockets do:
   `MSG_PEEK` leaves the data, and gives copies of the descriptors it passes;
   `MSG_WAITALL` fills a stream's buffer, unless the stream ends, descriptors
@@ -10688,7 +10693,11 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     before bytes for which it cannot write its buffer: the next call finds
     the error, the urgent byte or those bytes. `SO_PEEK_OFF` moves on with
     each part a peek finds. A write goes on until all is sent. A connection the peer
-    reset gives its error once, then the end of input. Sending on a socket
+    reset gives its error once, then the end of input; with the peer's end
+    come before, it gives the end alone (`tcp_recvmsg_locked`). What waits in
+    a connection shut for reading is still read, and more may come: only one
+    shut both ways whose peer has not ended answers bytes with a reset, which
+    fails it too (`ECONNRESET`). Sending on a socket
     that never connected, or after `shutdown(SHUT_WR)`, is `EPIPE` with
     `SIGPIPE`; receiving on one that never connected is `ENOTCONN`, or the
     end of input once it is shut for reading.

@@ -2107,6 +2107,8 @@ mod linux {
         processes_shm_hugetlb => ("shm-hugetlb", "process"),
         processes_shmem_fault_charge => ("shmem-fault-charge", "process"),
         processes_shmem_populate => ("shmem-populate", "process"),
+        // Makes a network namespace as root.
+        processes_shut_for_reading => ("shut-for-reading", "shut-for-reading", root),
         // Changes IDs as root.
         processes_sigio_owner => ("sigio-owner", "sigio-owner", root),
         processes_signal => ("signal", "process"),

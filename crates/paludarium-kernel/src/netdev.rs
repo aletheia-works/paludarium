@@ -131,7 +131,9 @@ pub(crate) struct Tally {
     bytes: AtomicU64,
     /// What was dropped as it was to go (`tx_dropped`): by a veth end
     /// without its carrier, whose queueing discipline is `noop`
-    /// (`noop_enqueue`'s `dev_core_stats_tx_dropped_inc`).
+    /// (`noop_enqueue`'s `dev_core_stats_tx_dropped_inc`), or whose peer
+    /// does not let it in (`veth_xmit`); or as it came (`rx_dropped`), by
+    /// that peer (`____dev_forward_skb`).
     dropped: AtomicU64,
 }
 impl Tally {
@@ -195,8 +197,8 @@ pub(crate) struct Device {
 
 impl Device {
     /// Its statistics (`struct rtnl_link_stats64`, `dev_get_stats`): what
-    /// it has taken in and sent, and dropped as it was to send; no error,
-    /// other drop or multicast is counted.
+    /// it has taken in and sent, and dropped of each; no error or multicast
+    /// is counted.
     pub(crate) fn stats64(&self) -> [u64; 25] {
         let mut stats = [0; 25];
         let (rx, tx) = (self.rx.read(), self.tx.read());
@@ -204,6 +206,7 @@ impl Device {
         stats[1] = tx.0;
         stats[2] = rx.1;
         stats[3] = tx.1;
+        stats[6] = self.rx.dropped();
         stats[7] = self.tx.dropped();
         stats
     }

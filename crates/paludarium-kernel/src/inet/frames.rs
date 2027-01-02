@@ -57,6 +57,18 @@ pub(crate) fn udp(v6: bool, data: usize, mtu: usize, link: usize) -> Vec<usize> 
     frames
 }
 
+/// [`udp`]'s packets of a datagram through a device whose header is `link`
+/// bytes, or, where it goes in segments (`UDP_SEGMENT`), the one that the
+/// device takes to cut it (`NETIF_F_GSO_UDP_L4`).
+pub(crate) fn datagram(
+    v6: bool,
+    data: usize,
+    mtu: usize,
+    (link, segmented): (usize, bool),
+) -> Vec<usize> {
+    udp(v6, data, if segmented { usize::MAX } else { mtu }, link)
+}
+
 /// An ICMP error, of IPv6 if `v6`, that answers a packet of `past` bytes
 /// past its IP header, with as much of it as it quotes, out through a
 /// device whose header is `link` bytes.

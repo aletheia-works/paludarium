@@ -2248,6 +2248,8 @@ mod linux {
         processes_unnamed_names => ("unnamed-names", "unnamed-names", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),
+        // Makes a network namespace as root.
+        processes_urgent_byte_place => ("urgent-byte-place", "urgent-byte-place", root),
         processes_usage => ("usage", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_user_namespaces => ("user-namespaces", "process", root),
@@ -2654,6 +2656,10 @@ mod linux {
         veth_multicast => ("veth-multicast", "veth-multicast", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_neigh => ("veth-neigh", "veth-neigh", root),
+        // Makes network namespaces with a veth pair.
+        veth_over_mtu => ("veth-over-mtu", "veth-over-mtu", root),
+        // Makes network namespaces with a veth pair.
+        veth_over_mtu6 => ("veth-over-mtu6", "veth-over-mtu6", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_path_mtu => ("veth-path-mtu", "veth-path-mtu", root),
         // Only in master has a packet with the don't fragment bit an ID of 0 where it is a

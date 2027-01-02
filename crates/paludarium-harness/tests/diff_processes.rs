@@ -1728,6 +1728,8 @@ mod linux {
         processes_landlock_proc_memory => ("landlock-proc-memory", "process", root),
         // Mounts file systems, as root.
         processes_landlock_terminal => ("landlock-terminal", "landlock-terminal", root),
+        // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
+        processes_landlock_truncate_links => ("landlock-truncate-links", "landlock-truncate-links", root),
         // UDP ports and the quiet masks (Landlock's ABI version 10). Makes a
         // network namespace, as root.
         processes_landlock_udp => ("landlock-udp", "landlock-latest", root, latest),

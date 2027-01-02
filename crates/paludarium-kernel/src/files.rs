@@ -12336,24 +12336,29 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // after the break of its leases (`vfs_truncate`), but for a
                 // file the kernel generates, which has none, before its
                 // change.
-                let confined = |c: &Context<'_>| match landlock_target(c, &p, true) {
-                    Some(target) => crate::landlock::check(c, &target, crate::landlock::TRUNCATE),
-                    None => Ok(()),
-                };
+                let linked = linked_open_file(c, &p)?;
+                let confined = |c: &Context<'_>| landlock_truncated(c, &p, linked.as_ref());
                 let generated = |path: &[u8]| Generated::of(path).kernels();
                 // An open setting of `/proc/sys` keeps who may write it, and an
                 // open directory of it is one wherever the caller is by now.
                 // So is one of the kernel's own that knows its mount.
-                if let Some(d) = linked_descriptor(c, &p)?
-                    && (truncated_as_held(c, &d) || crate::sysctl::opened_gone(&*d.file).is_some())
+                if let Some((_, d)) = &linked
+                    && (truncated_as_held(c, d) || crate::sysctl::opened_gone(&*d.file).is_some())
                 {
-                    enter_own(&d);
+                    enter_own(d);
                     confined(c)?;
                     let path = Route::from_root(&d.path[..]);
-                    let changed = change_generated_file(c, &path, false, Some(&d), Change::Size);
-                    return truncate_generated(c, &path, Some(&d), a[1], changed);
+                    let changed = change_generated_file(c, &path, false, Some(d), Change::Size);
+                    return truncate_generated(c, &path, Some(d), a[1], changed);
                 }
-                let file = match reached(c, &p, true)? {
+                let reached = match &linked {
+                    Some((_, d)) => {
+                        enter_own(d);
+                        Some(descriptor_followed(c.files, d.clone())?)
+                    }
+                    None => reached(c, &p, true)?,
+                };
+                let file = match reached {
                     // A link in `/proc/self/fd` leads to the descriptor's
                     // file, which the call opens for writing again, as
                     // does a queue's path in `/dev/mqueue`.
@@ -17449,7 +17454,7 @@ fn open_path(
                 return Err(Errno(40)); // ELOOP
             }
             let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
-            return reopen_descriptor(c, &holder, d, flags, mode, true);
+            return reopen_descriptor(c, &holder, d, flags, mode);
         }
         // A link of `map_files` opens the mapping's file again, for a
         // caller that may follow it (`EPERM`), as Linux's
@@ -17468,7 +17473,7 @@ fn open_path(
             let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
             tasks::ends_as_its_file(c, &d);
             let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
-            return reopen_descriptor(c, &holder, d, flags, mode, false);
+            return reopen_descriptor(c, &holder, d, flags, mode);
         }
         if let Some(content) = tasks::content(c, &task, path.entry) {
             let file = crate::proc::GeneratedFile::open(content, flags);
@@ -17502,7 +17507,7 @@ fn open_path(
                     return Err(Errno::EEXIST);
                 }
                 let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
-                return reopen_descriptor(c, &holder, d, flags, mode, true);
+                return reopen_descriptor(c, &holder, d, flags, mode);
             } else {
                 // The mount of the directory the link led to, not of one
                 // the task went to since.
@@ -17603,7 +17608,7 @@ fn open_path(
                     return Err(Errno::EEXIST);
                 }
                 let holder = Holder::of(c);
-                return reopen_descriptor(c, &holder, d, flags, mode, true);
+                return reopen_descriptor(c, &holder, d, flags, mode);
             }
             let on = match entry {
                 crate::proc::OwnEntry::Cwd => c.files.current_cwd().on,
@@ -18025,7 +18030,7 @@ fn reopen(
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     let d = own_followed(c, n)?;
     let holder = Holder::of(c);
-    reopen_descriptor(c, &holder, d, flags, mode, true)
+    reopen_descriptor(c, &holder, d, flags, mode)
 }
 /// `may_open` of the file with status `stat` that a link of `/proc` leads
 /// to, as `permissions::open` has it for a file a path names: the caller
@@ -18185,21 +18190,17 @@ fn held_inode(d: &Descriptor) -> Option<crate::proc::Owner> {
 }
 /// [`reopen`] of descriptor `d`, this process's or another's. The link leads
 /// to the file's inode, whose owner then decides who may open it, and no
-/// name is looked up, whether the open succeeds or not. `numbered` for a link
-/// of `fd` and for `exe`, which Landlock is asked for the file of
-/// ([`landlock_reopened`]), not for one of `map_files`.
+/// name is looked up, whether the open succeeds or not. Landlock is asked for
+/// that file ([`landlock_reopened`]).
 fn reopen_descriptor(
     c: &mut Context<'_>,
     h: &Holder,
     d: Descriptor,
     flags: u32,
     mode: u32,
-    numbered: bool,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     let inode = held_inode(&d);
-    crate::proc::by_open_file(inode, || {
-        reopened_descriptor(c, h, d, flags, mode, numbered)
-    })
+    crate::proc::by_open_file(inode, || reopened_descriptor(c, h, d, flags, mode))
 }
 fn reopened_descriptor(
     c: &mut Context<'_>,
@@ -18207,7 +18208,6 @@ fn reopened_descriptor(
     d: Descriptor,
     flags: u32,
     mode: u32,
-    numbered: bool,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     const ENXIO: Errno = Errno(6);
     // Whatever it holds, a symbolic link itself too: what is opened is of the
@@ -18327,7 +18327,7 @@ fn reopened_descriptor(
         && in_proc(&d.path)
         && stat.mode & 0o170000 != 0o010000
         && !crate::mqueue::is_queue(&*d.file);
-    if numbered && !of_proc {
+    if !of_proc {
         landlock_reopened(c, h, &d, &stat, flags)?;
     }
     // A FIFO a path opened: its node opened again, at the same dentry.
@@ -18370,7 +18370,7 @@ fn reopened_descriptor(
         _ if d.path.is_empty() => Err(ENXIO),
         _ if generated(&d.path) => {
             let opened = open_path(c, &Route::from_root(&d.path[..]), flags, mode.into())?;
-            if numbered && of_proc {
+            if of_proc {
                 landlock_reopened(c, h, &d, &stat, flags)?;
             }
             Ok(opened)
@@ -18806,6 +18806,31 @@ fn landlock_reopened(
             (read, write, false),
         ))
     })
+}
+/// Landlock's check of a `truncate` by the path `p`, which for a link of a
+/// process's directory is the `linked` open file: of that file, where it is by
+/// now, and of the link alone where nothing tells where that is
+/// ([`objects_above`]). One in no hierarchy is not asked for.
+fn landlock_truncated(
+    c: &Context<'_>,
+    p: &Route,
+    linked: Option<&(Holder, Descriptor)>,
+) -> Result<(), Errno> {
+    if let Some((h, d)) = linked.filter(|_| landlock_asks(c, 1)) {
+        let any = d.file.as_any();
+        if d.path.is_empty() || any.is_some_and(|v| v.is::<crate::memfd::Memfd>()) {
+            return Ok(());
+        }
+        let stat = descriptor_stat(c, d)?;
+        // No walk of the call's own goes to these, so the mounts' expiry marks stay.
+        if let Some(objects) = paludarium_vfs::keeping_expiry(|| objects_above(c, h, d, &stat)) {
+            return crate::landlock::check_among(c, objects.into_iter(), crate::landlock::TRUNCATE);
+        }
+    }
+    match landlock_target(c, p, true) {
+        Some(target) => crate::landlock::check(c, &target, crate::landlock::TRUNCATE),
+        None => Ok(()),
+    }
 }
 /// The mount the kernel's own file at `path` is on, where nothing else is noted.
 fn kernels_mount(c: &Context<'_>, path: &[u8]) -> Option<paludarium_vfs::HeldMount> {
@@ -19645,6 +19670,31 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
         TaskEntry::Descriptor(n) => tasks::descriptor(&task, n).ok_or(Errno::ENOENT).map(Some),
         _ => Ok(tasks::program(&task).ok_or(Errno::ENOENT)?.descriptor()),
     }
+}
+/// The open file that the link `p` of a process's directory leads to, and the
+/// process that has it open: [`linked_descriptor`]'s, and that of a mapping for
+/// a link of `map_files`, which the caller has to be let follow (`EPERM`).
+fn linked_open_file(c: &Context<'_>, p: &[u8]) -> Result<Option<(Holder, Descriptor)>, Errno> {
+    let path = task_path(c, p);
+    if let Some(path) = &path
+        && let crate::proc::TaskEntry::MappedFile(start, end) = path.entry
+    {
+        let task = tasks::find(c, path)?;
+        tasks::check(c, &task, path.entry)?;
+        let vma = tasks::mapped_file(&task, start, end).ok_or(Errno::ENOENT)?;
+        tasks::may_follow_mapped(c)?;
+        let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
+        tasks::ends_as_its_file(c, &d);
+        return Ok(Some((tasks::holder(&task).ok_or(Errno::ENOENT)?, d)));
+    }
+    let Some(d) = linked_descriptor(c, p)? else {
+        return Ok(None);
+    };
+    let holder = match path.filter(|_| own_entry(c, p).is_none()) {
+        Some(path) => tasks::holder(&tasks::find(c, &path)?).ok_or(Errno::ENOENT)?,
+        None => Holder::of(c),
+    };
+    Ok(Some((holder, d)))
 }
 /// Whether `p` is the `exe` link of the caller or of another process.
 fn leads_to_program(c: &Context<'_>, p: &[u8]) -> bool {

@@ -2914,10 +2914,10 @@ still follow 7.0 and are moving to master
   keyrings in `/proc/keys` count their new credentials at once. An open
   checks the file its path reaches before it opens it (and the file it made
   after), so another thread renaming the name in between can make the two
-  differ. An open by a link in `/proc/<pid>/fd`, or by a `cwd`, `root` or `exe` link,
-  needs the rights on the link in `/proc` too, where Linux asks for the file it leads to alone. The link alone
-  is asked for by `truncate`, by the links of `map_files`,
-  and where nothing tells where the file is: for a working directory or a
+  differ. An open by a link in `/proc/<pid>/fd` or `map_files`, or by a `cwd`, `root` or
+  `exe` link, needs the rights on the link in `/proc` too, where Linux asks for the
+  file it leads to alone, as `truncate` by such a link does here. The link alone
+  is asked for where nothing tells where the file is: for a working directory or a
   root that a rename took out of its mount, a
   file whose name or whose directory was removed, one that another file has the
   name of, one that a rename took out of its mount, one whose mount is in no mount

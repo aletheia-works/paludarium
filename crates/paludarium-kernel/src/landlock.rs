@@ -366,6 +366,18 @@ pub(crate) fn check_with(
     }
 }
 
+/// [`check`] by the objects of the file and of what is above it.
+pub(crate) fn check_among(
+    c: &Context<'_>,
+    objects: impl Iterator<Item = Object>,
+    request: u64,
+) -> Result<(), Errno> {
+    match &c.process.credentials.landlock.0 {
+        Some(domain) if domain.allowed_among(objects, request) != request => Err(Errno::EACCES),
+        _ => Ok(()),
+    }
+}
+
 /// Whether the caller may reach the unix socket whose file is at the resolved
 /// `path` and which a thread in `server` made (`EACCES`): each layer that
 /// handles `RESOLVE_UNIX` has to allow it there, unless the server is inside

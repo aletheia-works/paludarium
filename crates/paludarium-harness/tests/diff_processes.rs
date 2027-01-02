@@ -597,6 +597,10 @@ mod linux {
             ) {
                 host.measure_cpu_time();
             }
+            // It looks at the standard input that the native run has.
+            if mode == "poll-standard-streams" {
+                host.make_null(paludarium_host::StreamId::Stdin);
+            }
             // Their IPv6 connections take a path by a random hash each.
             if matches!(mode, "veth-answers" | "veth-ipv6-source") {
                 host.vary_random();

@@ -67,7 +67,9 @@ int main(void) {
         clockid_t clock;
     } clocks[] = {{"realtime", CLOCK_REALTIME}, {"monotonic", CLOCK_MONOTONIC}, {"boottime", CLOCK_BOOTTIME}};
     for (int i = 0; i < 3; i++) {
-        /* Short enough for a machine that has just started. */
+        /* The clock has run for longer than that by then. */
+        struct timespec started = {8, 0};
+        clock_nanosleep(clocks[i].clock, TIMER_ABSTIME, &started, NULL);
         past(clocks[i].name, clocks[i].clock, SIGEV_SIGNAL, 7, 2);
         past(clocks[i].name, clocks[i].clock, SIGEV_SIGNAL, 7, 0);
         past(clocks[i].name, clocks[i].clock, SIGEV_NONE, 7, 2);

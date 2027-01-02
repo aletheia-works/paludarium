@@ -3530,7 +3530,7 @@ fn a_deferred_connection_is_accepted_once_it_has_data() {
         (1, 1),
         (4, 7),
         (128, 247),
-        (i32::MAX, 29887),
+        (i32::MAX, 14527),
         (2, 3),
     ] {
         defer(&mut f, listener, seconds);

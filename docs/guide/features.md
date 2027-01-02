@@ -427,7 +427,9 @@ kernel.
   each name in it (a BPF file system's has 0, and so has a symbolic link
   there, as on Linux). It takes no blocks (`st_blocks`), and a symbolic link
   there takes a page only where its target is 128 bytes or longer, and none in
-  a BPF file system. `lseek` moves such a directory from its start or its
+  a BPF file system. What the kernel makes in `/proc`, `/sys` and a POSIX
+  message queue takes none either, whatever size it tells.
+  `lseek` moves such a directory from its start or its
   current position only: `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE` are `EINVAL`,
   as on tmpfs.
 

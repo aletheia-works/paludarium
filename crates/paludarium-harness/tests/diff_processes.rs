@@ -1787,6 +1787,8 @@ mod linux {
         processes_long_waits => ("long-waits", "process"),
         // Becomes an unprivileged user, and its checks depend on CAP_SYS_RAWIO.
         processes_low_segment => ("low-segment", "process", root),
+        // Makes an IPC namespace as root.
+        processes_made_file_status => ("made-file-status", "made-file-status", root),
         processes_madvise_advice => ("madvise-advice", "process"),
         processes_madvise_collapse => ("madvise-collapse", "process"),
         processes_madvise_collapse_shmem => ("madvise-collapse-shmem", "process"),

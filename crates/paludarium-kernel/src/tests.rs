@@ -25877,6 +25877,35 @@ mod admin {
         assert_eq!(f.ret(443, &[99, info, 0, 0]), errno(Errno::EBADF));
     }
 }
+/// Files that the kernel makes take no blocks whatever their size; a directory
+/// of `/proc/sys` has one link, and a message queue without its name none
+/// (`made-file-status.c`).
+#[test]
+fn files_that_the_kernel_makes_take_no_blocks() {
+    let mut f = fixture();
+    // st_nlink, st_size and st_blocks.
+    let status =
+        |f: &Fixture| [16, 48, 64].map(|at| f.mem.read_u64(GuestAddr(DATA + 0x200 + at)).unwrap());
+    for (path, expected) in [
+        (&b"/proc/mounts"[..], [1, 11, 0]),
+        (b"/proc/self/fd/1", [1, 64, 0]),
+        (b"/proc/sys/kernel", [1, 0, 0]),
+        (b"/sys/devices/system/cpu/online", [1, 4096, 0]),
+    ] {
+        let name = put(&mut f, 0, path);
+        // lstat
+        assert_eq!(f.ret(6, &[name, DATA + 0x200]), 0);
+        assert_eq!(status(&f), expected, "{}", path.escape_ascii());
+    }
+    let name = put(&mut f, 0, b"queue");
+    let queue = f.ret(240, &[name, 0x42, 0o600, 0]);
+    for links in [1, 0] {
+        assert_eq!(f.ret(5, &[queue, DATA + 0x200]), 0);
+        assert_eq!(status(&f), [links, 80, 0]);
+        // mq_unlink
+        f.ret(241, &[name]);
+    }
+}
 /// Writes `text` and a 0 at `DATA + at`, for a call's string argument.
 fn put(f: &mut Fixture, at: u64, text: &[u8]) -> u64 {
     let mut bytes = text.to_vec();

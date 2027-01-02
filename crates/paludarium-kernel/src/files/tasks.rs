@@ -603,8 +603,10 @@ pub(super) fn ends_as_its_file(c: &Context<'_>, d: &super::Descriptor) {
 /// file's `f_mode`, and of size 64. Shared anonymous memory's file is open
 /// for both; another mapping not of an ordinary file, as a `shmat`'s, is
 /// taken as its `VM_MAYWRITE` tells, which a shared mapping has only when it
-/// is.
+/// is. A private one, as the program's own of the file `execve` opened to
+/// read, tells nothing by it and is taken as open to read.
 fn mapped_link_stat(task: &Task, vma: &paludarium_mmu::Vma) -> FileStat {
+    const WRITTEN: u64 = paludarium_mmu::vm::MAYSHARE | paludarium_mmu::vm::MAYWRITE;
     let shared_memory = |d: &super::Descriptor| {
         let any = d.file.as_any();
         any.and_then(|v| v.downcast_ref::<crate::memfd::Memfd>())
@@ -613,14 +615,14 @@ fn mapped_link_stat(task: &Task, vma: &paludarium_mmu::Vma) -> FileStat {
     let writes = match mapped_open_file(task, vma).filter(|d| !shared_memory(d)) {
         Some(d) => d.file.flags() & 3 != 0,
         None => {
-            vma.file.as_ref().is_some_and(|file| !file.source)
-                || vma.flags & paludarium_mmu::vm::MAYWRITE != 0
+            vma.file.as_ref().is_some_and(|file| !file.source) || vma.flags & WRITTEN == WRITTEN
         }
     };
     FileStat {
         mode: 0o120_400 | if writes { 0o200 } else { 0 },
         links: 1,
         size: 64,
+        blocks: Some(0),
         ..FileStat::default()
     }
 }
@@ -2597,7 +2599,8 @@ pub(super) fn stat(
             check(c, task, entry)?;
             let vma = mapped_file(task, start, end).ok_or(Errno::ENOENT)?;
             if !follow {
-                return Ok((mapped_link_stat(task, &vma), device(c, path), BLOCK_SIZE));
+                let stat = mapped_link_stat(task, &vma);
+                return Ok((stat, device(c, path), SMALL_BLOCK_SIZE));
             }
             may_follow_mapped(c)?;
             let d = mapped_open_file(task, &vma).ok_or(Errno::ENOENT)?;

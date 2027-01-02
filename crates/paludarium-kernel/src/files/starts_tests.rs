@@ -123,7 +123,9 @@ fn a_call_keeps_its_root() {
     let path = |files: &Files| files.path(FDCWD, b"/name".to_vec()).unwrap();
     files.call_begins();
     assert_eq!(path(files), b"/name");
-    other.set_root(b"/tmp/b".to_vec()).unwrap();
+    other
+        .set_root_back(super::Route::from_root("/tmp/b"), false)
+        .unwrap();
     assert_eq!(
         (path(files).into_shown(), files.root()),
         (b"/name".to_vec(), b"/".to_vec())

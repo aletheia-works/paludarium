@@ -2903,6 +2903,10 @@ impl paludarium_mmu::PageSource for Mapped {
     fn fixed(&self) -> bool {
         true
     }
+    /// `bpf_get_unmapped_area`.
+    fn places(&self) -> bool {
+        true
+    }
     fn vma_flags(&self, flags: u64) -> u64 {
         use paludarium_mmu::vm;
         (flags | vm::DONTEXPAND | vm::MIXEDMAP) & !vm::MAYEXEC

@@ -1001,6 +1001,15 @@ impl NamespacedFs {
         let e = entries.iter().find(|e| e.token.unique == unique)?;
         Some(MountPin::new(&e.token))
     }
+    /// The mount whose unique ID is `unique`, whatever is mounted on top of it
+    /// now, where `path` is on it or below it: `None` where the namespace has no
+    /// such mount, or has it elsewhere.
+    #[must_use]
+    pub fn mount_above(&self, unique: u64, path: &[u8]) -> Option<HeldMount> {
+        let entries = self.table.snapshot();
+        let e = (entries.iter()).find(|e| e.token.unique == unique && within(path, &e.point))?;
+        Some(HeldMount(Arc::clone(&e.token) as Arc<dyn Pinned>))
+    }
     /// The file of the kernel's at `place` on the mount `e`, if `e` shows
     /// those.
     fn generated_at(e: &Entry, place: Vec<u8>) -> Option<GeneratedAt> {

@@ -1498,6 +1498,8 @@ impl Files {
             // Failfs's root stays, seen now through the new table's mounts.
             let _ = self.enter_failfs_root();
         } else if root == b"/" {
+            // By its path, as any other is set below.
+            self.put_root(None);
             let machine = self.machine_fs();
             let on = machine.mount_unique(&root);
             self.fs_struct().on.root = on;
@@ -1625,6 +1627,15 @@ impl Files {
         self.current_root()
             .map_or_else(|| b"/".to_vec(), |root| root.path)
     }
+    /// [`Self::root`] as the place its absolute paths start in: on its mount
+    /// where it was found from a start ([`Self::set_root_back`]), else its
+    /// path.
+    pub(crate) fn root_place(&self) -> Route {
+        self.current_root().map_or_else(
+            || Route::from_root("/"),
+            |root| Walks::of(&*root.fs).root_place(),
+        )
+    }
     /// `path`, from the machine's root, as a path from the process's root:
     /// `None` when it is not under the root.
     pub(crate) fn seen_from_root(&self, path: &[u8]) -> Option<Vec<u8>> {
@@ -1673,19 +1684,27 @@ impl Files {
     /// that shares it (`set_fs_root`); `EINVAL` where the filesystem cannot
     /// keep to one.
     pub(crate) fn set_root(&self, path: Vec<u8>) -> Result<(), Errno> {
-        self.set_root_back(path, false)
+        self.set_root_back(Route::from_root(path), false)
     }
-    /// [`Self::set_root`], and with `back` the root is in the mount it is on
-    /// again ([`Left`]), which is seen together with the new root.
-    fn set_root_back(&self, path: Vec<u8>, back: bool) -> Result<(), Errno> {
-        let machine = self.machine_fs();
-        let pin = machine.held_mount(&path, true).map(|mount| mount.pin());
-        let on = machine.mount_unique(&path);
-        self.fs_struct().on.root = on;
-        let root = if path == b"/" {
+    /// [`Self::set_root`] of the place `root`, and with `back` the root is in
+    /// the mount it is on again ([`Left`]), which is seen together with the new
+    /// root. One that keeps the start of its walk is the directory found from
+    /// there, on its mount, and paths from it start in that one; any other is
+    /// its path.
+    fn set_root_back(&self, root: Route, back: bool) -> Result<(), Errno> {
+        let machine = Walks::new(self.machine_fs());
+        let held = machine.held_mount(&root, true);
+        let pin = held.as_ref().map(paludarium_vfs::HeldMount::pin);
+        self.fs_struct().on.root = held.as_ref().map(paludarium_vfs::HeldMount::unique);
+        let root = match held {
+            Some(on) if root.keeps_start() => Route::on(on, root.into_shown()),
+            _ => root,
+        };
+        let root = if root == b"/" && !root.keeps_start() {
             None
         } else {
-            let fs = machine.rooted(&path).ok_or(Errno::EINVAL)?;
+            let fs = machine.rooted(&root).ok_or(Errno::EINVAL)?;
+            let path = root.into_shown();
             Some(Root { path, fs })
         };
         let last = {
@@ -2565,7 +2584,7 @@ impl Files {
     /// is no directory, too many links) gives a path that ends at the same
     /// name, for the call's own lookup to report, after the permissions on
     /// the way.
-    fn climbed(&self, root: &[u8], joined: &[u8]) -> Route {
+    fn climbed(&self, root: &[u8], joined: &Route) -> Route {
         const DIRECTORY: u32 = 0o040000;
         const SYMLINK: u32 = 0o120000;
         let names = |path: &[u8]| -> std::collections::VecDeque<Vec<u8>> {
@@ -2575,12 +2594,12 @@ impl Files {
                 .collect()
         };
         let fs = self.fs();
-        let mut left = names(joined);
+        let (mut at, rest) = joined.parted();
+        let mut left = names(rest);
         let mut ups = left.iter().filter(|part| *part == b"..").count();
         // Of a link's target, how many names are still to be walked.
         let mut linked = 0_usize;
         let mut links = 0;
-        let mut at = Route::from_root("/");
         while ups > 0 || linked > 0 {
             let Some(part) = left.pop_front() else {
                 break;
@@ -2606,9 +2625,13 @@ impl Files {
                     .is_ok_and(|stat| stat.mode & 0o170000 == DIRECTORY)
             {
                 if up {
-                    if at != root && at != b"/" {
-                        at.climb();
-                    }
+                    // At the root it stays, and where the walk started there goes
+                    // on into what covers it since.
+                    let next = match at == root {
+                        true => fs.into_cover(&at),
+                        false => fs.up(&at),
+                    };
+                    at = next.unwrap_or(at);
                     continue;
                 }
                 if part == b"." {
@@ -2626,7 +2649,7 @@ impl Files {
                             && !target.is_empty()
                         {
                             if target[0] == b'/' {
-                                at = Route::from_root(root);
+                                at = self.root_place();
                             }
                             let target = names(&target);
                             linked += target.len();
@@ -2805,7 +2828,8 @@ impl Files {
             if root_left.is_some() {
                 walk_out(&*self.machine_fs(), root, root, &p, true)?;
             }
-            if root == b"/" {
+            let at = self.root_place();
+            if root == b"/" && !at.keeps_start() {
                 return Ok(Route::from_root(p));
             }
             if self.root_task_gone() {
@@ -2813,7 +2837,6 @@ impl Files {
             }
             let start = p.iter().position(|&b| b != b'/').unwrap_or(p.len());
             let rest = &p[start..];
-            let at = Route::from_root(root);
             return Ok(if rest.is_empty() { at } else { at.join(rest) });
         }
         let base = match from.ok_or(Errno::ENOENT)? {
@@ -19066,7 +19089,7 @@ fn resolved_stat<F: OfFiles>(
 ) -> Option<(Route, Option<FileStat>)> {
     const SYMLINK: u32 = 0o120000;
     // A `..` at the root stays, and an absolute link starts there.
-    let root = Route::from_root(fs.root());
+    let root = fs.root_place();
     let (mut at, mut pending) = Pending::of(path);
     let mut links = 0;
     let mut last = None;
@@ -21357,7 +21380,7 @@ fn outside_subset(c: &Context<'_>, path: &[u8]) -> bool {
 /// found by their own paths. `/proc/self` and `/proc/thread-self` lead to
 /// the caller's own directory, which keeps its task: once that is gone, a
 /// walk from the root is refused ([`walk_gone`]).
-fn enter_root(c: &mut Context<'_>, p: &Route) -> Result<u64, Errno> {
+pub(crate) fn enter_root(c: &mut Context<'_>, p: &Route) -> Result<u64, Errno> {
     let root = match resolved(c.files, p) {
         Some(root) => root,
         None => {
@@ -21371,7 +21394,7 @@ fn enter_root(c: &mut Context<'_>, p: &Route) -> Result<u64, Errno> {
     let task = held_task(c, &root);
     let _entering = c.files.entering();
     // The new root and its cleared mark are seen together.
-    c.files.set_root_back(root.into_shown(), true)?;
+    c.files.set_root_back(root, true)?;
     c.files.set_root_task(task);
     Ok(0)
 }

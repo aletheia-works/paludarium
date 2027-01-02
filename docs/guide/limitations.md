@@ -2988,7 +2988,7 @@ still follow 7.0 and are moving to master
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
+  `TCP_DEFER_ACCEPT` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
   `UDP_GRO`, and `SO_RCVMARK`, which is being implemented. `SO_RCVLOWAT`
   is of a TCP connection of the loopback alone: a socket that is not
   connected, a listener, a connection the host carries and a UDP socket

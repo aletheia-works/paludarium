@@ -104,9 +104,10 @@ struct Fail {
     start: u64,
     at: u64,
     error: Errno,
-    /// How many of [`SYN_RETRIES`] it has made.
+    /// How many of `most` it has made.
     tries: usize,
-    /// How many of [`SYN_RETRIES`]' timeouts have passed and been counted
+    most: SynTries,
+    /// How many of `most`'s timeouts have passed and been counted
     /// (`TCPTimeouts`): the timer runs at each, whether or not a SYN goes
     /// again, as one waiting for its neighbour does not.
     timeouts: usize,
@@ -159,7 +160,7 @@ enum Tried {
     Unheard,
 }
 /// A SYN sent again ([`InetSocket::repath`]): the connecting stream, when
-/// its first SYN went, and how many of [`SYN_RETRIES`] it has made.
+/// its first SYN went, and how many of its [`SynTries`] it has made.
 type Retrying<'a> = (&'a Arc<Stream>, u64, usize);
 impl Fail {
     /// When its SYN is next sent again, if that comes before it fails. None
@@ -172,7 +173,7 @@ impl Fail {
         if !self.repath {
             return None;
         }
-        let seconds = SYN_RETRIES.get(self.tries)?;
+        let seconds = self.most.at(self.tries)?;
         let at = self.start.saturating_add(seconds * 1_000_000_000);
         (at < self.at).then_some(at)
     }
@@ -180,7 +181,7 @@ impl Fail {
     /// the neighbour's last probe does, where both end at once.
     fn next_timeout(&self) -> Option<u64> {
         let last = u64::from(self.hop.is_some());
-        let seconds = SYN_RETRIES.get(self.timeouts)?;
+        let seconds = self.most.at(self.timeouts)?;
         let at = self.start.saturating_add(seconds * 1_000_000_000);
         (at < self.at + last).then_some(at)
     }
@@ -206,14 +207,14 @@ impl Fail {
         const SECOND: u64 = 1_000_000_000;
         self.tried_until(self.at);
         let after = |seconds: u64| self.start.saturating_add(seconds * SECOND);
-        let syn = SYN_RETRIES.into_iter().find(|&at| after(at) > self.at);
+        let syn = self.most.all().find(|&at| after(at) > self.at);
         self.asks = syn.map(|syn| Asks {
             at: after(syn),
             again: true,
         });
         (self.at, self.error) = match syn {
             Some(syn) => (after(syn + ARP_TIMEOUT), EHOSTUNREACH),
-            None => (after(SYN_TIMEOUT), ETIMEDOUT),
+            None => (after(self.most.over()), ETIMEDOUT),
         };
         // The neighbour dropped the SYN as it gave up.
         self.hop = None;
@@ -234,13 +235,13 @@ impl Fail {
     /// Its last SYN waits for no neighbour: no error comes for it, and
     /// those sent again after it run out.
     fn waits_for_none(&mut self) {
-        let over = self.start.saturating_add(SYN_TIMEOUT * 1_000_000_000);
+        let over = self.start.saturating_add(self.most.over() * 1_000_000_000);
         (self.at, self.error) = (over, ETIMEDOUT);
         self.hop = None;
     }
     /// Its next SYN sent again looks its route up anew, if one is left.
     fn asks_next(&mut self) {
-        self.asks = SYN_RETRIES.get(self.tries).map(|&syn| Asks {
+        self.asks = self.most.at(self.tries).map(|syn| Asks {
             at: self.start.saturating_add(syn * 1_000_000_000),
             again: true,
         });
@@ -248,7 +249,7 @@ impl Fail {
     /// The tries whose time had come at `at` are over, as its SYN waited.
     fn tried_until(&mut self, at: u64) {
         let after = |seconds: u64| self.start.saturating_add(seconds * 1_000_000_000);
-        let past = SYN_RETRIES.into_iter().filter(|&syn| after(syn) <= at);
+        let past = self.most.all().filter(|&syn| after(syn) <= at);
         self.tries = self.tries.max(past.count());
     }
 }
@@ -272,14 +273,50 @@ type Client<'a> = (
 /// handshake waiting on it, whenever it began, learns of it from ICMP's
 /// host unreachable (`arp_error_report`, `tcp_v4_err`).
 const ARP_TIMEOUT: u64 = 3;
-/// When a client sends a dropped handshake again, in seconds after its
-/// first: Linux's 1-second `TCP_TIMEOUT_INIT`, the first four times as it
-/// is (`tcp_syn_linear_timeouts`), then doubled each time.
-const SYN_RETRIES: [u64; 10] = [1, 2, 3, 4, 5, 7, 11, 19, 35, 67];
-/// When the client gives up with `ETIMEDOUT`, in seconds after its first:
-/// the next try's time, past the 127 seconds that `tcp_syn_retries` (6)
-/// allows (`retransmits_timed_out`).
-const SYN_TIMEOUT: u64 = 131;
+/// When a client sends a dropped handshake again, and gives up: after as
+/// long as `TCP_SYNCNT` says, by default `tcp_syn_retries`' 6, with the
+/// four of `tcp_syn_linear_timeouts`.
+#[derive(Clone, Copy)]
+struct SynTries(u8);
+impl SynTries {
+    const DEFAULT: u8 = 6;
+    /// When the try `index` from 0, or the timeout after the last, comes,
+    /// in seconds after the first SYN: Linux's 1-second `TCP_TIMEOUT_INIT`,
+    /// the first four times as it is, then doubled each time up to
+    /// `TCP_RTO_MAX`.
+    fn second(index: usize) -> u64 {
+        let linear = index.min(4) as u64;
+        let doubled = (0..index.saturating_sub(4) + 1).map(|k| (1 << k.min(7)).min(120));
+        if index < 4 {
+            linear + 1
+        } else {
+            linear + doubled.sum::<u64>()
+        }
+    }
+    /// How many tries there are before it gives up: at the first timeout at
+    /// which as long has passed as so many doubled ones would take
+    /// (`retransmits_timed_out`), which the linear ones come to sooner.
+    fn count(self) -> usize {
+        let most = match self.0 {
+            count @ 0..=6 => (2 << count) - 1,
+            count => 127 + (u64::from(count) - 6) * 120,
+        };
+        (1..)
+            .find(|&index| Self::second(index) >= most)
+            .unwrap_or(1)
+    }
+    /// When the try `index` comes, `None` past the last.
+    fn at(self, index: usize) -> Option<u64> {
+        (index < self.count()).then(|| Self::second(index))
+    }
+    fn all(self) -> impl Iterator<Item = u64> {
+        (0..self.count()).map(Self::second)
+    }
+    /// When the client gives up with `ETIMEDOUT`: the next try's time.
+    fn over(self) -> u64 {
+        Self::second(self.count())
+    }
+}
 const EMSGSIZE: Errno = Errno(90);
 /// A stamp's `ee_errno` (`__skb_complete_tx_timestamp`).
 const ENOMSG: Errno = Errno(42);
@@ -2861,6 +2898,8 @@ pub(crate) fn socket(
         (SOCK_STREAM, 0 | IPPROTO_TCP) => false,
         (SOCK_DGRAM, 0 | IPPROTO_UDP) => true,
         (SOCK_DGRAM, IPPROTO_ICMP | IPPROTO_ICMPV6) => return Err(Errno(13)),
+        // As an `int`, below 0 or from `IPPROTO_MAX` (`inet_create`).
+        (_, 263..) => return Err(Errno::EINVAL),
         (SOCK_STREAM | SOCK_DGRAM, _) => return Err(EPROTONOSUPPORT),
         (SOCK_RAW, _) => return Err(Errno(1)),
         _ => return Err(ESOCKTNOSUPPORT),
@@ -3068,9 +3107,10 @@ struct State {
     /// The address a disconnect kept without its port, which the next
     /// automatic bind takes.
     address: Option<IpAddr>,
-    /// The port a listener that ended gave up, 0 for none: its name shows it
-    /// until it has another, though others may take it.
-    listened_on: u16,
+    /// The port a TCP socket gave up as its connection or its listening
+    /// ended, 0 for none: its name shows it until it has another
+    /// (`inet_sport`), though others may take it.
+    last_port: u16,
     listen: Option<Listen>,
     /// The loopback connection the stream is a side of, once its listener
     /// has taken it.
@@ -3410,7 +3450,7 @@ impl Room {
 }
 /// A loopback connection whose handshake found the listener's queue full,
 /// which Linux drops (`tcp_conn_request`): the client sends it again at
-/// [`SYN_RETRIES`] after `start`, to whatever listens at `to` then.
+/// [`SynTries`] after `start`, to whatever listens at `to` then.
 struct Syn {
     stream: Weak<Stream>,
     /// The namespace whose listener it knocks at: this one's, or that of
@@ -3428,8 +3468,9 @@ struct Syn {
     /// The connecting socket, whose SYN each try is.
     client: Weak<InetSocket>,
     start: u64,
-    /// How many of [`SYN_RETRIES`] it has made.
+    /// How many of `most` it has made.
     tries: usize,
+    most: SynTries,
 }
 impl Syn {
     /// Its client's stream, while it still waits to connect.
@@ -3440,7 +3481,7 @@ impl Syn {
     }
     /// When it is next tried, or after the last try given up.
     fn next(&self) -> u64 {
-        let seconds = SYN_RETRIES.get(self.tries).copied().unwrap_or(SYN_TIMEOUT);
+        let seconds = SynTries::second(self.tries);
         self.start.saturating_add(seconds * 1_000_000_000)
     }
 }
@@ -3864,6 +3905,14 @@ struct Options {
     keep_count: i32,
     quick_ack: bool,
     user_timeout: i32,
+    /// `TCP_SYNCNT` ([`SynTries`]), 0 for the namespace's default.
+    syn_count: u8,
+    /// `IP_BIND_ADDRESS_NO_PORT`: a `bind` to port 0 takes no port, which
+    /// the connect or send that needs one does.
+    port_later: bool,
+    /// `IP_LOCAL_PORT_RANGE`: the first and last port that one taken for
+    /// the socket is of, where the namespace's range has them, 0 for its.
+    port_range: (u16, u16),
     type_of_service: i32,
     /// `IPV6_TCLASS`: the traffic class of what an IPv6 socket sends.
     traffic_class: u8,
@@ -3969,6 +4018,13 @@ struct Options {
 const WANT: u8 = 1;
 const DO: u8 = 2;
 impl Options {
+    /// How often a connection's SYN is sent again.
+    fn syn_tries(&self) -> SynTries {
+        SynTries(match self.syn_count {
+            0 => SynTries::DEFAULT,
+            count => count,
+        })
+    }
     /// The receive buffer, and whether the guest set it (`SOCK_RCVBUF_LOCK`).
     fn receive_space(&self) -> (i32, bool) {
         (self.receive_buffer, self.receive_buffer_set)
@@ -4052,6 +4108,9 @@ impl Default for Options {
             keep_count: 9,
             quick_ack: true,
             user_timeout: 0,
+            syn_count: 0,
+            port_later: false,
+            port_range: (0, 0),
             type_of_service: 0,
             traffic_class: 0,
             v6_only: false,
@@ -5880,7 +5939,7 @@ impl InetSocket {
                                 from,
                                 bound,
                             };
-                            let failing = (SYN_TIMEOUT, ETIMEDOUT);
+                            let failing = (options.syn_tries().over(), ETIMEDOUT);
                             Some(self.unanswered(ends, &options, failing, (None, false, None)))
                         }
                         Dest::Away => None,
@@ -6093,6 +6152,19 @@ impl InetSocket {
         self.hub.changed();
         result
     }
+    /// The port it has (`inet_num`), 0 for none.
+    fn held_port(&self) -> u16 {
+        let s = self.lock();
+        let connected = s.stream.as_ref().and_then(|stream| stream.local());
+        connected.or(s.bound).map_or(0, |own| own.port())
+    }
+    /// Whether it listens or is connected.
+    fn taken(&self) -> bool {
+        self.settle();
+        let mut s = self.lock();
+        s.note();
+        s.listen.is_some() || matches!(s.connection, Connection::Connected)
+    }
     /// The socket's own address: the host's once connected, or the
     /// loopback connection's, else the one it is bound to, else the
     /// unspecified one with port 0.
@@ -6103,7 +6175,7 @@ impl InetSocket {
             .as_ref()
             .and_then(|stream| stream.local())
             .or(s.bound)
-            .unwrap_or_else(|| SocketAddr::new(ip(), s.listened_on))
+            .unwrap_or_else(|| SocketAddr::new(ip(), s.last_port))
     }
     /// The peer's address: `ENOTCONN` unless the connection is open.
     fn peer(&self) -> Result<SocketAddr, Errno> {
@@ -7774,6 +7846,7 @@ impl InetSocket {
             peer: None,
             old_peer: None,
             device: options.device,
+            range: options.port_range,
             owner: Weak::clone(&self.this),
             time_wait: None,
         }
@@ -7986,18 +8059,24 @@ impl InetSocket {
         // fails.
         let only = matches!(address, SocketAddr::V6(a) if !a.ip().is_unspecified());
         options.v6_only |= only;
-        s.bound = Some(self.ports().bind(Binding {
-            locked: address.port() != 0,
-            old_peer: s.old_peer,
-            ..self.binding(address, &options)
-        })?);
+        if address.port() == 0 && options.port_later {
+            // Its address alone, as a disconnect may keep it.
+            s.address = Some(address.ip()).filter(|ip| !ip.is_unspecified());
+            s.last_port = 0;
+        } else {
+            s.address = None;
+            s.bound = Some(self.ports().bind(Binding {
+                locked: address.port() != 0,
+                old_peer: s.old_peer,
+                ..self.binding(address, &options)
+            })?);
+        }
         s.port_locked = address.port() != 0;
         s.address_locked = !address.ip().is_unspecified();
         s.device_source = match address.ip() {
             IpAddr::V4(ip) if self.family == Family::V4 => self.network.broadcast4(ip, self.now()),
             _ => false,
         };
-        s.address = None;
         s.absent = absent.get();
         drop(s);
         if only {
@@ -8244,7 +8323,7 @@ impl InetSocket {
                 syns.swap_remove(i);
                 continue;
             };
-            if syn.tries == SYN_RETRIES.len() {
+            if syn.tries >= syn.most.count() {
                 self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
                 self.gives_up(&stream, ETIMEDOUT);
                 syns.swap_remove(i);
@@ -9051,7 +9130,7 @@ impl InetSocket {
             return Ok(Some(self.unanswered(
                 Ends { to, from, bound },
                 options,
-                (SYN_TIMEOUT, ETIMEDOUT),
+                (options.syn_tries().over(), ETIMEDOUT),
                 (None, false, None),
             )));
         }
@@ -9093,7 +9172,7 @@ impl InetSocket {
         Ok(self.unanswered(
             Ends { to, from, bound },
             options,
-            (SYN_TIMEOUT, ETIMEDOUT),
+            (options.syn_tries().over(), ETIMEDOUT),
             (None, true, None),
         ))
     }
@@ -9175,11 +9254,13 @@ impl InetSocket {
                 }
                 return Ok(joined);
             }
-            Reach::OneWay(_) | Reach::Dropped => (SYN_TIMEOUT, ETIMEDOUT, true, None),
+            Reach::OneWay(_) | Reach::Dropped => {
+                (options.syn_tries().over(), ETIMEDOUT, true, None)
+            }
             Reach::Unanswered(waits) if waits.is_some() || self.network.is_up() => {
                 (ARP_TIMEOUT, EHOSTUNREACH, false, waits)
             }
-            Reach::Unanswered(_) => (SYN_TIMEOUT, ETIMEDOUT, false, None),
+            Reach::Unanswered(_) => (options.syn_tries().over(), ETIMEDOUT, false, None),
         };
         // A SYN that leaves through a veth end goes out, and is lost
         // there or past its peer; one waiting for its neighbour does not.
@@ -9265,6 +9346,7 @@ impl InetSocket {
                     at,
                     error: failing.1,
                     tries: 0,
+                    most: options.syn_tries(),
                     timeouts: 0,
                     sends,
                     ends,
@@ -9286,6 +9368,12 @@ impl InetSocket {
         match bound {
             None => self.ports().unbind(&self.this),
             Some(bound) => self.ports().rebind(&self.this, bound),
+        }
+        if bound.is_none()
+            && let Some(given) = s.bound
+        {
+            s.last_port = given.port();
+            s.address = s.address_locked.then_some(given.ip());
         }
         s.bound = bound;
     }
@@ -9437,6 +9525,7 @@ impl InetSocket {
                 client: Weak::clone(&self.this),
                 start,
                 tries,
+                most: options.syn_tries(),
             };
             // Those whose client has gone or stopped connecting are forgotten.
             syns.retain(|syn| syn.waiting().is_some());
@@ -9677,6 +9766,15 @@ impl InetSocket {
     /// reset comes once connect has returned.
     fn refused(&self, s: &mut State, address: SocketAddr) -> Result<u64, Errno> {
         s.role = Role::Connector;
+        if s.bound.is_none() {
+            // It took a port, and gave it back.
+            let options = *self.options();
+            let ip = s.address.unwrap_or(self.unspecified());
+            let port = self.binding(SocketAddr::new(ip, 0), &options);
+            let taken = self.ports().bind(port).map_err(|_| EADDRNOTAVAIL)?;
+            self.ports().unbind(&self.this);
+            s.last_port = taken.port();
+        }
         if !self.nonblocking() {
             return Err(ECONNREFUSED);
         }
@@ -9723,11 +9821,7 @@ impl InetSocket {
             self.ports().stop_listening(&self.this);
         }
         self.keep_locked(s, &old);
-        s.listened_on = match old.bound {
-            Some(bound) if old.listen.is_some() => bound.port(),
-            Some(_) => 0,
-            None => old.listened_on,
-        };
+        s.last_port = old.bound.map_or(old.last_port, |bound| bound.port());
         if let Some(listen) = old.listen.take() {
             listen.stop();
             self.hub.changed();
@@ -10803,10 +10897,6 @@ fn destination(
         return Ok(None);
     }
     socket.take_port()?;
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let named = family_of(raw);
     // What `udp_sendmsg` checks before the address.
     let over_ipv4 = || {
         if len > 65_535 {
@@ -10817,6 +10907,13 @@ fn destination(
         }
         Ok(())
     };
+    let Some(raw) = raw else {
+        if socket.family == Family::V4 {
+            over_ipv4()?;
+        }
+        return Ok(None);
+    };
+    let named = family_of(raw);
     let to = match (socket.family, named) {
         (Family::V4, _) => {
             over_ipv4()?;
@@ -11315,7 +11412,11 @@ pub(crate) fn connect_raw(
 ) -> Result<u64, Errno> {
     socket.landlock(c, raw, crate::landlock::Names::Connect)?;
     if !socket.datagram {
-        return socket.connect(c, parse_address(socket.family, raw)?, nowait);
+        let address = parse_address(socket.family, raw).map_err(|error| {
+            // `__inet_stream_connect` looks at the state first.
+            if socket.taken() { EISCONN } else { error }
+        })?;
+        return socket.connect(c, address, nowait);
     }
     // An IPv6 one takes an IPv4 address too (`__ip6_datagram_connect`).
     let address = if socket.family == Family::V6 && family_of(raw) == Some(AF_INET) {
@@ -13737,9 +13838,9 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         // `SO_RCVLOWAT` is of a connection of the loopback alone.
         (1, 18) if socket.marked().is_none() => return Err(ENOPROTOOPT),
         (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 18 | 32 | 33 | 36 | 42 | 62)
-        | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18 | 25)
+        | (6, 1 | 3 | 4 | 5 | 6 | 7 | 12 | 18 | 25)
         | (17, 1 | 103 | 104)
-        | (0, 1)
+        | (0, 1 | 5 | 24 | 51)
         | (41, 26) => {
             let value = match level {
                 0 => option4_int(c, at, len)?,
@@ -13865,6 +13966,8 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                         link.set_quick(side, value);
                     }
                 }
+                (6, 7) if !(1..=127).contains(&value) => return Err(Errno::EINVAL),
+                (6, 7) => options.syn_count = value as u8,
                 (6, 18) if value < 0 => return Err(Errno::EINVAL),
                 (6, 18) => {
                     options.user_timeout = value;
@@ -13886,6 +13989,18 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                         socket.signals.space();
                     }
                     socket.hub.changed();
+                }
+                // `IP_ROUTER_ALERT` is a raw socket's.
+                (0, 5) => return Err(Errno::EINVAL),
+                (0, 24) => options.port_later = value != 0,
+                // The first port in the lower half, the last in the upper.
+                (0, 51) if len as u32 != 4 => return Err(Errno::EINVAL),
+                (0, 51) => {
+                    let range = (value as u16, (value.cast_unsigned() >> 16) as u16);
+                    if range.0 != 0 && range.1 != 0 && range.0 > range.1 {
+                        return Err(Errno::EINVAL);
+                    }
+                    options.port_range = range;
                 }
                 // A new type of service sets the priority too
                 // (`__ip_sock_set_tos`, `rt_tos2priority`); TCP keeps its own
@@ -14119,6 +14234,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (6, 6) => options.keep_count,
                 (6, 12) => i32::from(options.quick_ack),
                 (6, 18) => options.user_timeout,
+                (6, 7) => options.syn_tries().0.into(),
                 (6, 25) => socket
                     .signals
                     .own_lowat
@@ -14197,6 +14313,15 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (0, 49) => i32::from(options.multicast_all),
                 // `IP_UNICAST_IF`, in network byte order.
                 (0, 50) => i32::from_le_bytes(options.unicast4.to_be_bytes()),
+                // `IP_ROUTER_ALERT` and `IP_NODEFRAG` are a raw socket's.
+                (0, 5 | 22) => 0,
+                (0, 24) => i32::from(options.port_later),
+                (0, 51) => {
+                    let (first, last) = options.port_range;
+                    (u32::from(last) << 16 | u32::from(first)).cast_signed()
+                }
+                // `IP_PROTOCOL` gives what a raw socket has for its port.
+                (0, 52) => i32::from(socket.held_port()),
                 (0, 15) => i32::from(options.freebind),
                 (0, 19) => i32::from(options.transparent),
                 (41, 78) if socket.family == Family::V6 => i32::from(options.freebind),

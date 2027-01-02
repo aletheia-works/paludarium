@@ -2924,6 +2924,151 @@ fn a_priority_over_6_needs_a_capability() {
     }
     assert_eq!(int_option(&mut f, fd, 1, 12), (0, 6));
 }
+/// `IP_LOCAL_PORT_RANGE` bounds the port taken for a socket, and with
+/// `IP_BIND_ADDRESS_NO_PORT` a `bind` to port 0 leaves it to the connect;
+/// `IP_PROTOCOL` shows the port, as Linux keeps both in one place.
+#[test]
+fn a_socket_s_port_comes_of_its_range_and_when_it_is_needed() {
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let set = |f: &mut Fixture, fd: u64, level: u64, name: u64, value: u32, len: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, level, name, DATA + 0x280, len, 0])
+    };
+    let port = |f: &mut Fixture, fd: u64| {
+        let name = name_of(f, 51, fd);
+        (u16::from_be_bytes([name[2], name[3]]), name[4..8].to_vec())
+    };
+    let bind = |f: &mut Fixture, fd: u64, last: u8| {
+        inet_address(f, DATA + 0x100, [127, 0, 0, last], 0);
+        f.ret(49, [fd, DATA + 0x100, 16, 0, 0, 0])
+    };
+    let mut f = network_fixture(&[]);
+    let (_listener, listening) = loopback_listener(&mut f, 4);
+    for kind in [1, 2] {
+        let range = 40001 << 16 | 40000;
+        let mut taken: Vec<u16> = (0..2)
+            .map(|_| {
+                let fd = f.ret(41, [2, kind, 0, 0, 0, 0]);
+                assert_eq!(set(&mut f, fd, 0, 51, range, 4), 0);
+                assert_eq!(bind(&mut f, fd, 1), 0);
+                port(&mut f, fd).0
+            })
+            .collect();
+        taken.sort_unstable();
+        assert_eq!(taken, [40000, 40001]);
+        let fd = f.ret(41, [2, kind, 0, 0, 0, 0]);
+        assert_eq!(set(&mut f, fd, 0, 51, range, 4), 0);
+        assert_eq!(int_option(&mut f, fd, 0, 51), (0, range.cast_signed()));
+        assert_eq!(bind(&mut f, fd, 1), fail(98));
+        assert_eq!(set(&mut f, fd, 0, 51, 40000 << 16 | 40001, 4), fail(22));
+        assert_eq!(set(&mut f, fd, 0, 51, 0, 2), fail(22));
+        // An end that the namespace's range does not have counts for nothing.
+        assert_eq!(set(&mut f, fd, 0, 51, 32768 << 16 | 80, 4), 0);
+        assert_eq!(bind(&mut f, fd, 2), 0);
+        assert_eq!(port(&mut f, fd).0, 32768);
+
+        let fd = f.ret(41, [2, kind, 0, 0, 0, 0]);
+        assert_eq!(set(&mut f, fd, 0, 24, 5, 4), 0);
+        assert_eq!(int_option(&mut f, fd, 0, 24), (0, 1));
+        for last in [2, 3] {
+            assert_eq!(bind(&mut f, fd, last), 0);
+            assert_eq!(port(&mut f, fd), (0, vec![127, 0, 0, last]));
+        }
+        assert_eq!(int_option(&mut f, fd, 0, 52), (0, 0));
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], listening);
+        assert_eq!(f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]), 0);
+        let (own, ip) = port(&mut f, fd);
+        assert!(own >= 32768);
+        assert_eq!(ip, [127, 0, 0, 3]);
+        assert_eq!(int_option(&mut f, fd, 0, 52), (0, own.into()));
+        assert_eq!(bind(&mut f, fd, 4), fail(22));
+        for name in [5, 22] {
+            assert_eq!(int_option(&mut f, fd, 0, name), (0, 0));
+        }
+        assert_eq!(set(&mut f, fd, 0, 5, 1, 4), fail(22));
+        assert_eq!(set(&mut f, fd, 0, 22, 1, 4), fail(92));
+        // A disconnect gives the port back, which a TCP socket's name shows
+        // still (`inet_sport`).
+        let shown = if kind == 1 { own } else { 0 };
+        f.mem.write(GuestAddr(DATA + 0x180), &[0; 16]).unwrap();
+        assert_eq!(f.ret(42, [fd, DATA + 0x180, 16, 0, 0, 0]), 0);
+        assert_eq!(port(&mut f, fd), (shown, vec![127, 0, 0, 3]));
+        assert_eq!(int_option(&mut f, fd, 0, 52), (0, 0));
+        let other = f.ret(41, [2, kind, 0, 0, 0, 0]);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 3], own);
+        assert_eq!(f.ret(49, [other, DATA + 0x100, 16, 0, 0, 0]), 0);
+    }
+    // As one that was refused does, which took a port.
+    let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 9);
+    assert_eq!(f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]), fail(111));
+    let (own, ip) = port(&mut f, fd);
+    assert!(own >= 32768);
+    assert_eq!(ip, [0; 4]);
+    assert_eq!(int_option(&mut f, fd, 0, 52), (0, 0));
+}
+/// What a socket refuses first: a protocol there cannot be, a datagram's
+/// length and `MSG_OOB` before it has no address, and for a listener that it
+/// is one, whatever the address.
+#[test]
+fn an_internet_socket_s_errors_come_in_linux_s_order() {
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let mut f = network_fixture(&[]);
+    for kind in [1, 2, 3] {
+        for protocol in [u64::MAX, u64::from(u32::MAX), 263] {
+            assert_eq!(f.ret(41, [2, kind, protocol, 0, 0, 0]), fail(22));
+        }
+    }
+    assert_eq!(f.ret(41, [2, 1, 99, 0, 0, 0]), fail(93));
+    let udp = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    assert_eq!(f.ret(44, [udp, DATA, 1, 1, 0, 0]), fail(95));
+    assert_eq!(f.ret(44, [udp, DATA, 1, 0, 0, 0]), fail(89));
+    assert_eq!(f.ret(16, [udp, 0x8905, DATA, 0, 0, 0]), fail(25));
+    f.mem.write(GuestAddr(DATA + 0x100), &[10, 0]).unwrap();
+    let tcp = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    assert_eq!(f.ret(42, [tcp, DATA + 0x100, 16, 0, 0, 0]), fail(97));
+    let (listener, _) = loopback_listener(&mut f, 4);
+    f.mem.write(GuestAddr(DATA + 0x100), &[10, 0]).unwrap();
+    assert_eq!(f.ret(42, [listener, DATA + 0x100, 16, 0, 0, 0]), fail(106));
+}
+/// `TCP_SYNCNT` bounds how long a connection's SYN is sent again: until as
+/// long has passed as so many doubled timeouts would take, as run on Linux
+/// 6.18 for 1 to 3.
+#[test]
+fn a_syn_is_sent_again_as_often_as_the_socket_says() {
+    const SECOND: u64 = 1_000_000_000;
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let mut f = network_fixture(&[]);
+    let (_listener, port) = loopback_listener(&mut f, 0);
+    let _held = loopback_client(&mut f, port);
+    let set = |f: &mut Fixture, fd: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 6, 7, DATA + 0x280, 4, 0])
+    };
+    let start = f.host.now.load(Ordering::SeqCst);
+    for (count, over) in [(1, 3), (2, 7), (3, 19), (6, 131), (8, 371)] {
+        let fd = f.ret(41, [2, 0x801, 0, 0, 0, 0]);
+        assert_eq!(int_option(&mut f, fd, 6, 7), (0, 6));
+        assert_eq!(set(&mut f, fd, 0), fail(22));
+        assert_eq!(set(&mut f, fd, 128), fail(22));
+        assert_eq!(set(&mut f, fd, count), 0);
+        assert_eq!(int_option(&mut f, fd, 6, 7), (0, count));
+        f.host.now.store(start, Ordering::SeqCst);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]), fail(115));
+        f.host
+            .now
+            .store(start + (over - 1) * SECOND, Ordering::SeqCst);
+        assert_eq!(readable(&mut f, fd) & 8, 0, "{count}");
+        f.host.now.store(start + over * SECOND, Ordering::SeqCst);
+        assert_eq!(readable(&mut f, fd) & 8, 8, "{count}");
+        assert_eq!(int_option(&mut f, fd, 1, 4), (0, 110));
+    }
+}
 /// The options kept that change nothing ([`crate::inet`]'s `kept`): what
 /// each reads as first and after each value, as run on Linux 7.4.
 #[test]
@@ -2944,8 +3089,10 @@ fn options_with_no_effect_are_kept_as_linux_keeps_them() {
     // Each option's first value, then values with the error or what is read
     // after; `NONE` for one no `getsockopt` reads.
     type Rows = &'static [(i32, i32, i32)];
-    let options: [((u64, u64), i32, Rows); 15] = [
+    let options: [((u64, u64), i32, Rows); 17] = [
+        ((0, 7), 0, &[(5, 0, 1), (0, 0, 0)]),
         ((0, 18), 0, &[(5, 0, 1), (0, 0, 0)]),
+        ((0, 23), 0, &[(5, 0, 1), (0, 0, 0)]),
         ((1, 1), 0, &[(5, 0, 1), (0, 0, 0)]),
         ((1, 14), 0, &[(1, 0, 0)]),
         ((1, 41), 0, &[(-1, 0, 1), (0, 0, 0)]),

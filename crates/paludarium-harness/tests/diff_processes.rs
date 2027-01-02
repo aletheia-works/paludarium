@@ -1658,6 +1658,8 @@ mod linux {
         processes_ignored_start => ("ignored-start", "ignored-start"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_inet_diag => ("inet-diag", "process", root),
+        // Brings up the loopback of a network namespace of its own.
+        processes_inet_port_options => ("inet-port-options", "process", root),
         processes_init_queued => ("init-queued", "init-signals"),
         processes_init_signals => ("init-signals", "init-signals"),
         processes_interpreter_links => ("interpreter-links", "interpreter-links"),

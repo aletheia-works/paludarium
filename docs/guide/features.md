@@ -10644,7 +10644,8 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_NOTSENT_LOWAT`,
     `TCP_INFO` (read only), `UDP_CORK`, `UDP_SEGMENT`, `UDP_GRO`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
     `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVOPTS` (whose options no
-    packet here carries, so it adds no message), `IP_RECVERR`,
+    packet here carries, so it adds no message, as `IP_RETOPTS` and
+    `IP_CHECKSUM` add none), `IP_RECVERR`,
     `IP_RECVERR_RFC4884`,
     `IPV6_UNICAST_HOPS`, `IPV6_MINHOPCOUNT`, `IPV6_TCLASS`,
     `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`,
@@ -11016,6 +11017,13 @@ one only with an `--allow-net`.
   fails and a UDP one does not, as Linux master puts it back; `EINVAL`
   for one other than the device the socket has, or for none where the
   socket has none (`__ip6_datagram_connect`, `tcp_v6_connect`).
+- **Which port** is taken for a socket: one of 32768 to 60999, or with
+  `IP_LOCAL_PORT_RANGE` of the part of them between its two ends, of which
+  one outside them, or 0, counts for nothing (`EINVAL` for a first past the
+  last). With `IP_BIND_ADDRESS_NO_PORT` a `bind` to port 0 takes the
+  address alone, and may be done again; the `connect`, `listen` or send
+  that needs a port takes it. `IP_PROTOCOL` reads the port, which Linux
+  keeps where a raw socket has its protocol.
 - **`listen`** keeps up to `backlog` + 1 connections waiting (at most
   4096, `net.core.somaxconn`); an unbound socket takes an ephemeral port on
   every address. A listener is readable while a connection waits (for
@@ -11029,7 +11037,10 @@ one only with an `--allow-net`.
   its default `tcp_syn_linear_timeouts` (4) does: the try finds whatever
   listens there then, is dropped again while the queue is still full, is
   refused (`ECONNREFUSED`) where none listens, and at 131 seconds the
-  client gives up with `ETIMEDOUT`. A blocking `connect` waits at most
+  client gives up with `ETIMEDOUT`. `TCP_SYNCNT` (1 to 127, 6 by
+  default) bounds that: the client gives up at the first of those times by
+  which 3, 7, 15, 31, 63 or 127 seconds have passed for 1 to 6, and 120
+  seconds more for each one past 6. A blocking `connect` waits at most
   `SO_SNDTIMEO`, and is then `EINPROGRESS`, or `EALREADY` once one was in
   progress.
 - **`accept`** and **`accept4`** (`SOCK_NONBLOCK`, `SOCK_CLOEXEC`) give

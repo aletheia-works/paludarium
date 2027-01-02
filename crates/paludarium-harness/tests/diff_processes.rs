@@ -1182,6 +1182,8 @@ mod linux {
         ip_ttl => ("ip-ttl", "ip-options", root),
         // Raises the limits of an IPC namespace it makes.
         ipc_large => ("ipc-large", "ipc-large", root),
+        // Mounts in a mount namespace of its own, as root.
+        kept_mount_flags => ("kept-mount-flags", "kept-mount-flags", root),
         // Opens files of /proc and /sys to write that only root may.
         kernel_files => ("kernel-files", "kernel-files", root),
         // Remounts /proc in a mount namespace (so as root), and opens the

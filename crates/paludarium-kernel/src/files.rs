@@ -2318,7 +2318,15 @@ impl Files {
             .as_ref()
             .filter(|_| Generated::of(&d.path).kernels())
         {
-            crate::proc_mounts::reach(&d.path, crate::proc_mounts::Through::Place(shown.clone()));
+            use crate::proc_mounts::Through;
+            // By the mount it keeps, wherever that is by now; one that
+            // keeps none by the mount at its place.
+            let place = shown.clone();
+            let through = match d.keeps.clone() {
+                Some(pin) => Through::Kept { pin, place },
+                None => Through::Place(place),
+            };
+            crate::proc_mounts::reach(&d.path, through);
         }
         Ok(d)
     }
@@ -2466,6 +2474,10 @@ impl Files {
                 .namespaced()
                 .generated_in(&self.root(), &place, false)
                 .map(|at| (at.flags, at.read_only)),
+            crate::proc_mounts::Through::Kept { pin, .. } => {
+                let mount = pin.mount();
+                Some((mount.flags(), mount.read_only()))
+            }
         }
     }
     /// [`Self::path`] as written, a bind mount's place itself and not the
@@ -5978,6 +5990,13 @@ fn generated_statfs(
             ..
         }) => holds(kind).then_some((flags, read_only, common)),
         Some(Through::Place(place)) => on(&place),
+        // A namespace's file is asked for where it shows, which tells
+        // whether a mount of nsfs has it.
+        Some(Through::Kept { place, .. }) if namespace => on(&place),
+        Some(Through::Kept { pin, .. }) => {
+            let mount = pin.mount();
+            Some((mount.flags(), mount.read_only(), mount.common()))
+        }
         None if opened => None,
         None => on(path),
     };
@@ -17848,6 +17867,7 @@ fn mount_reached(
     }
     let namespaced = c.files.namespaced();
     let pin = match (shown, crate::proc_mounts::reached(p)) {
+        (Some(_), Some(Through::Kept { pin, .. })) => return Some(pin),
         (Some(_), Some(Through::Mount { unique, .. })) => namespaced.pin_on(unique),
         (Some(place), _) => namespaced.held_mount(place, true).map(|mount| mount.pin()),
         (None, _) => namespaced.kernels_own(base?).map(|mount| mount.pin()),

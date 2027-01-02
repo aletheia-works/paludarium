@@ -4214,7 +4214,9 @@ kernel.
   program on a `nosuid` mount, or on a superblock of a user namespace the
   caller is not in, runs without its set-user-ID and set-group-ID bits and
   its file capabilities (`mnt_may_suid`); for a script that is its
-  interpreter, the file that runs.
+  interpreter, the file that runs. A descriptor goes by the flags that the
+  mount it was opened on has now, for its link in `/proc/self/fd` too, also
+  of a file the kernel makes: remounted, moved, covered or detached since.
 
 - A read-only mount, or one of a read-only superblock, refuses what writes
   with `EROFS` where Linux's `mnt_want_write` does, after the errors that

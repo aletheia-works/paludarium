@@ -935,6 +935,11 @@ kernel.
   directory) gives `POLLIN`, `POLLOUT`, `POLLRDNORM` and `POLLWRNORM`
   (`DEFAULT_POLLMASK`) and `epoll_ctl` refuses it (`EPERM`); `/dev/random`
   gives `POLLIN` and `POLLRDNORM`.
+  A pipe, a socket, a POSIX message queue, an inotify instance, a fanotify
+  group and an epoll give `POLLRDNORM` beside `POLLIN` and `POLLWRNORM`
+  beside `POLLOUT`, and every socket but a TCP one `POLLWRBAND` too
+  (`pipe_poll`, `tcp_poll`, `unix_poll`, `datagram_poll`); a wait for one of
+  them alone ends with it.
 
 - `ppoll`, `select` and `pselect6` wait the same way. They write the time
   left back to their timeout (not a zero one), as Linux does, and `ppoll` and

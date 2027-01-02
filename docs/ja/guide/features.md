@@ -796,6 +796,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `/dev/full`、`/dev/urandom`、プロセスの `/proc` のディレクトリのファイル）は `POLLIN`、
   `POLLOUT`、`POLLRDNORM`、`POLLWRNORM` を返し（`DEFAULT_POLLMASK`）、`epoll_ctl` は拒みます
   （`EPERM`）。`/dev/random` は `POLLIN` と `POLLRDNORM` を返します。
+  パイプ、ソケット、POSIX メッセージキュー、inotify、fanotify、epoll は、`POLLIN` とともに
+  `POLLRDNORM`、`POLLOUT` とともに `POLLWRNORM` を返し、
+  TCP のほかのソケットは `POLLWRBAND` も返します（`pipe_poll`、`tcp_poll`、`unix_poll`、
+  `datagram_poll`）。どれか 1 つだけを待っても、それで待ちが終わります。
 
 - `ppoll`・`select`・`pselect6` も同じように待ちます。Linux と同じく、残りの時間を
   タイムアウトの引数に書き戻し（0 のタイムアウトには書き戻しません）、`ppoll` と

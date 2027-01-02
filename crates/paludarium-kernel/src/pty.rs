@@ -3532,7 +3532,7 @@ mod tests {
         state.stop();
         for letter in b'a'..=b'u' {
             type_in(&mut state, &[letter; 200]);
-            state.reset();
+            assert_eq!(state.read_raw(&mut [0; 200]), 200);
         }
         state.start();
         state.process_echoes();
@@ -3563,7 +3563,9 @@ mod tests {
             state.termios.lflag |= EXTPROC;
             type_in(&mut state, b"A\x03\x13\r\xff\xe1");
             assert!(echoed(&mut state).is_empty());
-            assert_eq!(line(&mut state), expected);
+            let mut out = [0; 6];
+            assert_eq!(state.read_raw(&mut out), 6);
+            assert_eq!(out, expected);
         }
         let mut state = state();
         (state.termios.iflag, state.termios.lflag) = (PARMRK, 0);
